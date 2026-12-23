@@ -1041,16 +1041,18 @@ fn page_crossing_bounce_buffer_handles_read_write_rmw_and_second_page_fault_atom
 /// slow us down for that, or end us. So this CPU stops its neighbours, and the host locks nothing but a copy.
 #[test]
 fn a_lock_across_two_lines_isnt_the_hosts() {
-    // With RAX as the address, RCX as the operand, and the size. The last one stores nothing but what it read.
+    // With RAX as the address, RCX as the operand, and the size. The two that compare store nothing but what they read.
     type Case = (&'static [u8], u64, fn(u64) -> u64);
-    let cases: [Case; 7] = [
+    let cases: [Case; 9] = [
         (&[0x66, 0xf0, 0xff, 0x00], 2, |old| old + 1), // lock inc word ptr [rax]
         (&[0xf0, 0xff, 0x00], 4, |old| old + 1),       // lock inc dword ptr [rax]
         (&[0xf0, 0x48, 0xff, 0x00], 8, |old| old + 1), // lock inc qword ptr [rax]
         (&[0xf0, 0x48, 0x0f, 0xc1, 0x08], 8, |old| old + 5), // lock xadd [rax], rcx
         (&[0x48, 0x87, 0x08], 8, |_| 5),               // xchg [rax], rcx
         (&[0xf0, 0x0f, 0xb3, 0x08], 4, |old| old & !(1 << 5)), // lock btr dword ptr [rax], ecx
+        (&[0xf0, 0x48, 0x0f, 0xab, 0x08], 8, |old| old | 1 << 60), // lock bts [rax], rcx
         (&[0xf0, 0x48, 0x0f, 0xb1, 0x08], 8, |old| old), // lock cmpxchg [rax], rcx
+        (&[0xf0, 0x0f, 0xc7, 0x08], 8, |old| old),     // lock cmpxchg8b [rax]
     ];
     let (line, page) = (0x0080_0040, 0x0080_1000);
     let start = 0x0000_0000_1234_5678_u64;
@@ -1058,12 +1060,18 @@ fn a_lock_across_two_lines_isnt_the_hosts() {
         let bytes = [code, &[0x0f, 0x05]].concat();
         let (mut cpu, mut mem, va) = setup_snippet(&bytes);
         let end = va + code.len() as u64;
+        // The number of a bit can lead to another word: bit 700 is bit 60 of the tenth one.
+        let (operand, ahead) = if code.contains(&0xab) {
+            (700, 80)
+        } else {
+            (5, 0)
+        };
         let mut run = |at: u64| {
             mem.write_direct(at - 8, &[0xee; 32]);
             mem.write_direct(at, &start.to_le_bytes()[..size as usize]);
             let ctx = cpu.context_mut();
             ctx.rip = va;
-            (ctx.gpr[reg::RAX], ctx.gpr[reg::RCX]) = (at, 5);
+            (ctx.gpr[reg::RAX], ctx.gpr[reg::RCX]) = (at - ahead, operand);
             let before = ctx.times_alone();
             step_ok(&mut cpu, &mut mem, sys(end, end + 2));
             let mut want = [0xee; 32];

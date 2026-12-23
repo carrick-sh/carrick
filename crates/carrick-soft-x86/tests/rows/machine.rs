@@ -167,7 +167,7 @@ pub struct Run<'a> {
 pub struct End {
     /// Why it didn't come to its end, if it didn't.
     pub why: Option<String>,
-    /// That was only the time. Nothing was wrong, and every CPU still got on.
+    /// That was only the time. Nothing was wrong, every CPU still got on, and all came back.
     pub too_slow: bool,
     pub took: Duration,
     pub note: String,
@@ -312,6 +312,8 @@ impl Machine {
             .map(|id| (progress(id), start))
             .collect();
         let mut give_up = start + LIMIT;
+        // Where each was when the time was over.
+        let mut late: Option<Vec<u32>> = None;
         while out.contains(&true) {
             match news.recv_timeout(Duration::from_millis(50)) {
                 Ok((id, end, said)) => {
@@ -341,8 +343,15 @@ impl Machine {
                 give_up = now + STUCK;
                 watch.kick();
             }
+            if why.is_none() && late.is_none() && now > give_up {
+                late = Some((0..out.len()).map(progress).collect());
+                give_up = now + 2 * STUCK;
+            }
+            // Too slow, or does one hang? That shows only when each has got on once more, or one hasn't for so long.
+            let all_get_on = (late.as_ref())
+                .is_some_and(|then| (0..out.len()).all(|id| !out[id] || progress(id) != then[id]));
             let stuck = seen.iter().position(|(_, since)| now - *since > STUCK);
-            if why.is_none() && (stuck.is_some() || now > give_up) {
+            if why.is_none() && (stuck.is_some() || all_get_on) {
                 let mut story = match stuck {
                     Some(id) => format!("CPU {id} got no further for {STUCK:?}"),
                     None => format!("it wasn't over after {LIMIT:?}"),
@@ -365,6 +374,13 @@ impl Machine {
                 break;
             }
         }
+        // It may have come to its end just after the time.
+        if late.is_some() && why.is_none() {
+            why = Some(format!("it wasn't over after {LIMIT:?}"));
+            too_slow = true;
+        }
+        let mut wrong = run.must_be_0.iter().map(|&at| self.ram().word(SH + at));
+        too_slow &= !out.contains(&true) && wrong.all(|count| count.load(Relaxed) == 0);
         End {
             why,
             too_slow,
