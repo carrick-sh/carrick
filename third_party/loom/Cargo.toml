@@ -44,6 +44,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(carrick_planted)"] }
 [lints.clippy]
 disallowed_types = "allow"
 disallowed_methods = "allow"
+disallowed_macros = "allow"
 arc_with_non_send_sync = "allow"
 enum_variant_names = "allow"
 manual_next_back = "allow"
