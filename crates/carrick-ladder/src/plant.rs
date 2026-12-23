@@ -4,11 +4,13 @@
 //! whatever else keeps a mistake from being tried. A test that fails for a reason of its own has noticed
 //! nothing, so each says which words to look for.
 use carrick_wire::{Planted, Witness};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     io::{Read, pipe},
     os::unix::process::CommandExt,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc::channel,
     thread,
@@ -86,11 +88,14 @@ fn parse_cargo_duration(s: &str) -> Option<Duration> {
     }
 }
 
-/// Runs what runs a single test, and kills it with all that it has started if it takes too long.
-///
-/// # Panics
-/// If it can't be started or killed.
-pub fn watch(mut command: Command, limit: Duration) -> Ran {
+struct RawRun {
+    ended: bool,
+    succeeded: bool,
+    said: String,
+    took: Duration,
+}
+
+fn watch_raw(mut command: Command, limit: Duration) -> RawRun {
     let started = Instant::now();
     let (mut from, to) = pipe().expect("a pipe");
     let too = to.try_clone().expect("its other end again");
@@ -121,11 +126,308 @@ pub fn watch(mut command: Command, limit: Duration) -> Ran {
     let status = child.wait().expect("our own child");
     let said = reader.join().expect("a reader that doesn't panic");
     let took = started.elapsed();
-    let how = if ended {
-        verdict(&said, status.success())
+    RawRun {
+        ended,
+        succeeded: status.success(),
+        said,
+        took,
+    }
+}
+
+/// Runs what runs a single test, and kills it with all that it has started if it takes too long.
+///
+/// # Panics
+/// If it can't be started or killed.
+pub fn watch(command: Command, limit: Duration) -> Ran {
+    let raw = watch_raw(command, limit);
+    let how = if raw.ended {
+        verdict(&raw.said, raw.succeeded)
     } else {
         How::NeverEnded(limit)
     };
+    Ran {
+        how,
+        said: raw.said,
+        took: raw.took,
+    }
+}
+
+/// One built test executable and the tests it contains.
+#[derive(Clone, Debug)]
+pub struct TestBinary {
+    pub package: String,
+    pub target: String,
+    pub exe: PathBuf,
+    pub manifest_dir: PathBuf,
+    pub manifest_path: PathBuf,
+    pub tests: BTreeSet<String>,
+}
+
+/// Timing for building, signing, and indexing the test binaries before any mistake runs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PrepTiming {
+    pub build: Duration,
+    pub sign: Duration,
+    pub list: Duration,
+    pub binaries: usize,
+    pub tests: usize,
+}
+
+/// Parses `cargo metadata --no-deps --format-version=1` JSON into `package_id -> package_name`.
+pub fn parse_package_ids(metadata_json: &str) -> Result<BTreeMap<String, String>, String> {
+    let value: Value = serde_json::from_str(metadata_json)
+        .map_err(|why| format!("parse cargo metadata JSON: {why}"))?;
+    let packages = value
+        .get("packages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "cargo metadata JSON has no `packages` array".to_owned())?;
+    let mut ids = BTreeMap::new();
+    for pkg in packages {
+        let id = pkg
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "cargo metadata package has no `id`".to_owned())?;
+        let name = pkg
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "cargo metadata package has no `name`".to_owned())?;
+        ids.insert(id.to_owned(), name.to_owned());
+    }
+    Ok(ids)
+}
+
+/// Parses `cargo test --no-run --message-format=json` output into built test binaries (with empty `tests`).
+pub fn parse_artifacts(
+    messages_json: &str,
+    package_ids: &BTreeMap<String, String>,
+) -> Result<Vec<TestBinary>, String> {
+    let mut binaries = Vec::new();
+    for line in messages_json.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let msg: Value = serde_json::from_str(line)
+            .map_err(|why| format!("parse cargo message JSON: {why}\n{line}"))?;
+        if msg.get("reason").and_then(Value::as_str) != Some("compiler-artifact") {
+            continue;
+        }
+        if msg
+            .get("profile")
+            .and_then(|p| p.get("test"))
+            .and_then(Value::as_bool)
+            != Some(true)
+        {
+            continue;
+        }
+        let Some(exe) = msg.get("executable").and_then(Value::as_str) else {
+            continue;
+        };
+        let package_id = msg
+            .get("package_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "compiler-artifact has no `package_id`".to_owned())?;
+        let package = package_ids
+            .get(package_id)
+            .ok_or_else(|| format!("unknown package_id {package_id:?}"))?;
+        let target = msg
+            .get("target")
+            .and_then(|t| t.get("name"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| "compiler-artifact has no `target.name`".to_owned())?;
+        let manifest_path = msg
+            .get("manifest_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "compiler-artifact has no `manifest_path`".to_owned())?;
+        let manifest_path = PathBuf::from(manifest_path);
+        let manifest_dir = manifest_path
+            .parent()
+            .ok_or_else(|| format!("manifest path has no parent: {}", manifest_path.display()))?
+            .to_path_buf();
+        binaries.push(TestBinary {
+            package: package.clone(),
+            target: target.to_owned(),
+            exe: PathBuf::from(exe),
+            manifest_dir,
+            manifest_path,
+            tests: BTreeSet::new(),
+        });
+    }
+    Ok(binaries)
+}
+
+/// Parses libtest's `--list --format terse` output into test paths.
+pub fn parse_test_list(said: &str) -> BTreeSet<String> {
+    said.lines()
+        .filter_map(|line| line.strip_suffix(": test"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Lists the tests compiled into `exe`.
+pub fn list_tests(exe: &Path, limit: Duration) -> Result<BTreeSet<String>, String> {
+    let mut cmd = Command::new(exe);
+    cmd.args(["--list", "--format", "terse"]);
+    let raw = watch_raw(cmd, limit);
+    if !raw.ended {
+        return Err(format!(
+            "listing tests in {} timed out after {limit:?}",
+            exe.display()
+        ));
+    }
+    if !raw.succeeded {
+        return Err(format!(
+            "listing tests in {} failed:\n{}",
+            exe.display(),
+            raw.said
+        ));
+    }
+    Ok(parse_test_list(&raw.said))
+}
+
+/// Signs one built test executable before it is executed (used once per binary on macOS).
+pub type Signer<'a> = &'a dyn Fn(&Path) -> Result<(), String>;
+
+/// Builds all test binaries for `packages` in one Cargo invocation, signs each once if `sign` is given,
+/// and lists the tests in each binary.
+pub fn build_tests(
+    root: &Path,
+    packages: &BTreeSet<&str>,
+    cargo: &str,
+    list_limit: Duration,
+    sign: Option<Signer<'_>>,
+) -> Result<(Vec<TestBinary>, PrepTiming), String> {
+    let meta_out = Command::new(cargo)
+        .args(["metadata", "--no-deps", "--offline", "--format-version=1"])
+        .current_dir(root)
+        .output()
+        .map_err(|why| format!("run cargo metadata: {why}"))?;
+    if !meta_out.status.success() {
+        return Err(format!(
+            "cargo metadata failed:\n{}",
+            String::from_utf8_lossy(&meta_out.stderr)
+        ));
+    }
+    let meta_json = String::from_utf8(meta_out.stdout)
+        .map_err(|why| format!("cargo metadata stdout is not UTF-8: {why}"))?;
+    let package_ids = parse_package_ids(&meta_json)?;
+
+    let build_started = Instant::now();
+    let mut cmd = Command::new(cargo);
+    cmd.args([
+        "test",
+        "--locked",
+        "--no-fail-fast",
+        "--tests",
+        "--no-run",
+        "--message-format=json",
+    ])
+    .current_dir(root)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::inherit());
+    for pkg in packages {
+        cmd.args(["-p", pkg]);
+    }
+    let build_out = cmd
+        .output()
+        .map_err(|why| format!("run cargo test --no-run: {why}"))?;
+    let build = build_started.elapsed();
+    if !build_out.status.success() {
+        return Err(format!(
+            "cargo test --no-run failed with {}",
+            build_out.status
+        ));
+    }
+    let messages_json = String::from_utf8(build_out.stdout)
+        .map_err(|why| format!("cargo test --no-run stdout is not UTF-8: {why}"))?;
+    let mut binaries = parse_artifacts(&messages_json, &package_ids)?;
+
+    let mut sign_took = Duration::ZERO;
+    if let Some(sign_one) = sign {
+        let sign_started = Instant::now();
+        let mut seen = BTreeSet::new();
+        for bin in &binaries {
+            if seen.insert(bin.exe.clone()) {
+                sign_one(&bin.exe)?;
+            }
+        }
+        sign_took = sign_started.elapsed();
+    }
+
+    let list_started = Instant::now();
+    let mut tests = 0usize;
+    for bin in &mut binaries {
+        bin.tests = list_tests(&bin.exe, list_limit)?;
+        tests += bin.tests.len();
+    }
+    let list = list_started.elapsed();
+
+    let timing = PrepTiming {
+        build,
+        sign: sign_took,
+        list,
+        binaries: binaries.len(),
+        tests,
+    };
+    Ok((binaries, timing))
+}
+
+/// Runs a single witness directly against its built test binary (or binaries, if more than one matches).
+pub fn run_built(
+    binaries: &[TestBinary],
+    test: &str,
+    plant: Option<&str>,
+    cargo: &str,
+    extra_args: &[&str],
+    limit: Duration,
+) -> Ran {
+    let Some((package, path)) = test.split_once(' ') else {
+        panic!("expected `package test::path`, got {test:?}");
+    };
+    let matches: Vec<&TestBinary> = binaries
+        .iter()
+        .filter(|bin| bin.package == package && bin.tests.contains(path))
+        .collect();
+    if matches.is_empty() {
+        return Ran {
+            how: How::NotOne(0),
+            said: format!("no test `{path}` in package `{package}`\n"),
+            took: Duration::ZERO,
+        };
+    }
+    let run_one = |bin: &TestBinary| {
+        let mut cmd = Command::new(&bin.exe);
+        cmd.args(extra_args)
+            .args(["--exact", path])
+            .current_dir(&bin.manifest_dir)
+            .env("CARGO", cargo)
+            .env("CARGO_MANIFEST_DIR", &bin.manifest_dir)
+            .env("CARGO_MANIFEST_PATH", &bin.manifest_path);
+        match plant {
+            Some(name) => cmd.env("CARRICK_PLANTED", name),
+            None => cmd.env_remove("CARRICK_PLANTED"),
+        };
+        watch(cmd, limit)
+    };
+    if let [only] = matches.as_slice() {
+        return run_one(only);
+    }
+    let mut said = String::new();
+    let mut took = Duration::ZERO;
+    let mut all_passed = true;
+    let mut never_ended = None;
+    for bin in matches {
+        let ran = run_one(bin);
+        took += ran.took;
+        said.push_str(&ran.said);
+        if let How::NeverEnded(d) = ran.how {
+            never_ended.get_or_insert(d);
+        }
+        if ran.how != How::Passed {
+            all_passed = false;
+        }
+    }
+    let how = never_ended.map_or_else(|| verdict(&said, all_passed), How::NeverEnded);
     Ran { how, said, took }
 }
 /// From the line in which each test program sums up. A package has several, and all but one find no test

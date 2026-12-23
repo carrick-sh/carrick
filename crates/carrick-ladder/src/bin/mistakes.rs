@@ -10,17 +10,17 @@ fn main() -> ExitCode {
 
 #[cfg(carrick_planted)]
 fn main() -> ExitCode {
-    use carrick_ladder::plant::{Ran, Took, check, forgotten, watch};
+    use carrick_ladder::plant::{Ran, Signer, Took, build_tests, check, forgotten, run_built};
     use std::{
         collections::{BTreeMap, BTreeSet},
         env, fs,
         path::Path,
-        process::Command,
         time::{Duration, Instant},
     };
 
     /// Far longer than any test takes. Each has a limit of its own, and says what it waited for.
     const LIMIT: Duration = Duration::from_secs(300);
+    const LIST_LIMIT: Duration = Duration::from_secs(60);
 
     let all = [
         carrick::mistakes::MISTAKES,
@@ -39,23 +39,66 @@ fn main() -> ExitCode {
     ]
     .concat();
 
-    // As CI runs it, but for its name.
+    let cpu = env::consts::ARCH;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let cargo = env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
+    let packages: BTreeSet<&str> = all
+        .iter()
+        .filter(|m| m.only_on.is_none_or(|only| only == cpu))
+        .flat_map(|m| m.tests)
+        .map(|w| w.test.split_once(' ').expect("`package test::path`").0)
+        .collect();
+
     let started = Instant::now();
-    let run = |test: &str, plant: Option<&str>| -> Ran {
-        let (package, path) = test.split_once(' ').expect("`package test::path`");
-        let mut cargo = Command::new(env!("CARGO"));
-        cargo.args(["test", "--locked", "--no-fail-fast", "--tests", "-p"]);
-        cargo.args([package, "--", "--exact", path]);
-        match plant {
-            Some(name) => cargo.env("CARRICK_PLANTED", name),
-            None => cargo.env_remove("CARRICK_PLANTED"),
-        };
-        watch(cargo, LIMIT)
+    #[cfg(target_os = "macos")]
+    let sign_script = root.join("scripts/run-signed.sh");
+    #[cfg(target_os = "macos")]
+    let sign_fn = |exe: &Path| -> Result<(), String> {
+        let out = std::process::Command::new("sh")
+            .arg(&sign_script)
+            .args(["--sign-only"])
+            .arg(exe)
+            .output()
+            .map_err(|why| format!("sign {}: {why}", exe.display()))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "signing {} failed:\n{}{}",
+                exe.display(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ))
+        }
     };
-    let mut report = check(&all, env::consts::ARCH, &run);
+    #[cfg(target_os = "macos")]
+    let sign: Option<Signer<'_>> = Some(&sign_fn);
+    #[cfg(not(target_os = "macos"))]
+    let sign: Option<Signer<'_>> = None;
+
+    let (binaries, prep) = match build_tests(&root, &packages, &cargo, LIST_LIMIT, sign) {
+        Ok(built) => built,
+        Err(why) => {
+            eprintln!("{why}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "built {} test binaries for {} packages in {:.2}s (signed in {:.2}s, listed {} tests in {:.2}s)",
+        prep.binaries,
+        packages.len(),
+        prep.build.as_secs_f64(),
+        prep.sign.as_secs_f64(),
+        prep.tests,
+        prep.list.as_secs_f64(),
+    );
+
+    let run = |test: &str, plant: Option<&str>| -> Ran {
+        run_built(&binaries, test, plant, &cargo, &[], LIMIT)
+    };
+    let mut report = check(&all, cpu, &run);
     let wall = started.elapsed();
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let have_a_list: BTreeSet<String> = ["crates", "third_party"]
         .iter()
         .flat_map(|dir| fs::read_dir(root.join(dir)).expect("our crates"))
