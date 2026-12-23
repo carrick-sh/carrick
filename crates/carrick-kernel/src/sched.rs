@@ -128,6 +128,8 @@ unsafe impl<A: Arch> Platform for Real<A> {
     ) {
         if wrong!(ParksOnItsOwnStack) {
             let sleeps = park();
+            // It does harm only if the host takes the CPU away here, as it may at any time.
+            (0..1_000).for_each(|_| spin_loop());
             // SAFETY: none. That's the mistake.
             return unsafe { leave::<A>(seat, Left::sleeps(&mut ManuallyDrop::new(|| sleeps))) };
         }
@@ -509,9 +511,12 @@ impl<A: Arch> Desk<A> {
             if !self.cpu.drain_list.is_empty() && !wrong!(IdleSleepsOnErrands) {
                 continue; // it was an object's time
             }
-            let seat = again.or_else(|| self.queue.with(at, |queue, _| queue.take()));
-            if seat.is_some() {
-                return seat;
+            if again.is_some() {
+                return again;
+            }
+            if let Some(seat) = self.queue.with(at, |queue, _| queue.take()) {
+                count::<Real<A>>(Count::Switch);
+                return Some(seat);
             }
             // Nobody interrupts a CPU for a flush that has no space. And its last one may end now.
             if !wrong!(IdleKeepsItsSpace) && self.cpu.leave_space() {
@@ -549,7 +554,6 @@ impl<A: Arch> Desk<A> {
             // SAFETY: the thread has a count on it, for as long as it says so.
             unsafe { self.cpu.enter(space) }
         }
-        count::<Real<A>>(Count::Switch);
         trace::<Real<A>>(Event::Switch, thread.id().0, 0);
         // SAFETY: whoever ran it last has saved it, or `start` has. This stack waits for the thread to leave.
         unsafe { A::switch(self.own.as_ptr(), this.saved.get()) }

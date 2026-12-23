@@ -5,7 +5,8 @@ carrick_wire::mistakes! {
     /// A CPU finds nothing to run and goes to sleep, though a thread has come meanwhile.
     SleepsBesideAThread => ["carrick-kernel sched::tests::no_cpu_sleeps_beside_a_thread"
         says "a CPU sleeps beside a thread"];
-    /// A thread says that it sleeps while it still stands on its stack. Another CPU may run it then.
+    /// A thread says that it sleeps while it still stands on its stack, and is held up there. Another CPU may
+    /// run it then.
     ParksOnItsOwnStack => ["carrick-ladder two_threads_pass_a_token"
         says "a thread was queued before it was saved"];
     /// A thread that ends keeps its stack.

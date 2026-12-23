@@ -21,8 +21,13 @@ fn each_cpu_ran_a_thread() {
 #[test]
 fn two_threads_pass_a_token() {
     let end = passes("two_threads_pass_a_token", 1_000_000);
-    let [_, _, switches, wakes, ..] = end.out;
+    let [_, _, switches, wakes, asleep, awake, ..] = end.out;
     println!("{switches} switches, and {wakes} times a CPU was woken for a thread");
+    println!(
+        "the token came {asleep} times just after a thread had gone to sleep, {awake} just before"
+    );
+    // It's half and half. But a busy host may take one of the two CPUs away again and again.
+    assert!(asleep.min(awake) > 1_000, "they never met in between");
 }
 #[test]
 fn a_load_that_fails_ends_the_process() {

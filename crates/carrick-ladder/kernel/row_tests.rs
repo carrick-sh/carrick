@@ -24,7 +24,7 @@ use core::{
     panic::PanicInfo,
     ptr::{self, null_mut},
     sync::atomic::{
-        AtomicBool, AtomicPtr, AtomicU32,
+        AtomicBool, AtomicI32, AtomicPtr, AtomicU32,
         Ordering::{AcqRel, Acquire, Relaxed, Release},
     },
 };
@@ -174,10 +174,10 @@ impl Row<'_, '_, '_> {
 
     fn two_threads_pass_a_token(&mut self) {
         let times = rounds().div_ceil(4);
+        // The first is woken just while it goes to sleep: see `AIM`.
+        self.together([Does::Pass(0, times), Does::PassAwake(1, times)]);
         // Here one CPU does nearly all of it. The other wakes, and finds nothing.
         self.together([Does::Pass(0, times), Does::Pass(1, times)]);
-        // Here the first is often woken just while it goes to sleep.
-        self.together([Does::Pass(0, times), Does::PassAwake(1, times)]);
     }
     fn a_load_that_fails_ends_the_process(&mut self) {
         for _ in 0..rounds() {
@@ -332,7 +332,7 @@ enum Does {
     Meet,
     /// Waits for its turn and hands it to the other one, so many times. They are 0 and 1.
     Pass(u32, u32),
-    /// The same, but it never sleeps.
+    /// The same, but it never sleeps, and [aims](AIM) at the moment when the other goes to sleep.
     PassAwake(u32, u32),
     /// Gives the first thread its turn, and sleeps until it's its own again.
     SleepOnce,
@@ -390,6 +390,17 @@ impl State for Never {
     fn take(&mut self, _: &()) {}
 }
 
+/// Between a thread that passes the token and one that does so awake: how much later the second hands it
+/// back. If it's negative, the first goes to sleep so much later. Each time they move it towards the moment
+/// when the first has just parked, because they know on which side of that they were. So they meet there on
+/// any CPU, however fast.
+static AIM: AtomicI32 = AtomicI32::new(0);
+/// Whether the first had to sleep last time.
+static SLEPT: AtomicBool = AtomicBool::new(false);
+fn loiter(steps: i32) {
+    (0..steps).for_each(|n| _ = black_box(n))
+}
+
 /// The CPU where a program last did [`Does::SleepOnce`].
 static SLEPT_ON: AtomicU32 = AtomicU32::new(0);
 
@@ -415,17 +426,29 @@ impl Rows {
         round_done()
     }
     fn pass(&self, cx: &mut Cx<'_, Machine>, who: u32) -> Result<(), StartError> {
+        loiter(-AIM.load(Relaxed));
+        let before = total(Count::Switch);
         let mine = turn().wait(&mut cx.at, &cx.me, who, Until::default());
         mine.or(Err(StartError::Killed))?;
+        // Only we ever switch while the other one stays awake.
+        let slept = total(Count::Switch) != before;
+        SLEPT.store(slept, Relaxed);
         self.hand_on(cx, who);
         Ok(())
     }
-    fn pass_awake(&self, cx: &mut Cx<'_, Machine>, who: u32, n: u32) {
+    fn pass_awake(&self, cx: &mut Cx<'_, Machine>, who: u32) {
         while turn().try_now(&mut cx.at, &who).is_none() {
             spin_loop()
         }
-        // At another moment each time: the other one is going to sleep meanwhile.
-        (0..n % 256).for_each(|n| _ = black_box(n));
+        let aim = AIM.load(Relaxed);
+        loiter(aim);
+        let (closer, side) = if SLEPT.load(Relaxed) {
+            (aim - 1, 4)
+        } else {
+            (aim + 1, 5)
+        };
+        AIM.store(closer, Relaxed);
+        shared().out[side].fetch_add(1, Relaxed);
         self.hand_on(cx, who)
     }
     fn sleep_once(&self, cx: &mut Cx<'_, Machine>) -> Result<(), StartError> {
@@ -460,7 +483,7 @@ impl Personality<Machine> for Rows {
         match Does::read(&what.payload) {
             Does::Meet => self.meet(),
             Does::Pass(who, times) => (0..times).try_for_each(|_| self.pass(cx, who))?,
-            Does::PassAwake(who, times) => (0..times).for_each(|n| self.pass_awake(cx, who, n)),
+            Does::PassAwake(who, times) => (0..times).for_each(|_| self.pass_awake(cx, who)),
             Does::SleepOnce => self.sleep_once(cx)?,
             Does::End(why) => return Err(why),
             Does::Panic => panic!("a program's thread gives up"),
