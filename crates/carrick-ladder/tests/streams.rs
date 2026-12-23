@@ -199,39 +199,54 @@ fn a_stream_holds_as_much_as_a_pipe() {
 /// write as they always do.
 #[test]
 fn a_stream_in_memory_that_is_all_in_pieces() {
-    alone("a_stream_in_memory_that_is_all_in_pieces", || {
-        // The control thread takes the only neighbours, before it asks for a command.
-        let mut host = in_pieces::<{ 12 << 20 }>(2);
-        // Less than two pages. If the ring were longer than its buffer, they would end in the frame behind it, which
-        // is nobody's.
-        let again = Step::Repeat { back: 1, times: 7 };
-        let code = code(&[write(CODE, 1000), again, LEAVE]);
-        for job in 1..=3 {
-            let mut slow = Slow::new(ROOM);
-            launch(&mut host, job, [0, 1, 0], &code);
-            let open = slow.keep_the_open(&mut host);
-            slow.serve(&mut host, |_, _| ());
-            slow.take(&mut host, open);
-            slow.serve(&mut host, |_, request| {
-                if let Request::Send { from, .. } = request {
-                    assert!(from.len as usize <= PAGE, "more than its buffer: {from:?}")
-                }
-            });
-            assert_eq!(slow.news, [(job, News::Loaded), (job, EXITED)]);
-            assert_eq!(slow.closed, [page(&code)[..1000].repeat(8)]);
-        }
-        stop(host)
-    })
+    alone("a_stream_in_memory_that_is_all_in_pieces", as_long_as::<1>)
 }
-/// A program and its child write into one stream, and the program ends first. Each one's lines are whole and in
-/// order, and the stream closes when the second one is over. The child comes with its first line while the
+/// Or it has four, and so has a stream: neither one nor all that it would like.
+#[test]
+fn a_stream_as_long_as_the_longest_run() {
+    alone("a_stream_as_long_as_the_longest_run", as_long_as::<4>)
+}
+/// The longest run has so many frames.
+fn as_long_as<const RUN: usize>() {
+    // The control thread takes the only longer one, before it asks for a command.
+    let mut host = in_pieces::<{ 12 << 20 }, RUN>(2);
+    // More than the stream holds, and less than twice that. If the ring were longer than its buffer, they would end in
+    // the frames behind it, which are nobody's.
+    let lines = 8 * RUN;
+    let times = lines as u64 - 1;
+    let code = code(&[write(CODE, 1000), Step::Repeat { back: 1, times }, LEAVE]);
+    for job in 1..=3 {
+        let mut slow = Slow::new(ROOM);
+        launch(&mut host, job, [0, 1, 0], &code);
+        let open = slow.keep_the_open(&mut host);
+        slow.serve(&mut host, |_, _| ());
+        // The program sleeps, because the stream is full.
+        slow.take(&mut host, open);
+        let mut most = 0;
+        slow.serve(&mut host, |_, request| {
+            if let Request::Send { from, .. } = request {
+                let len = from.len as usize;
+                assert!(len <= RUN * PAGE, "more than its buffer: {from:?}");
+                most = most.max(len)
+            }
+        });
+        assert_eq!(most, RUN * PAGE, "all that was in the stream");
+        assert_eq!(slow.news, [(job, News::Loaded), (job, EXITED)]);
+        assert_eq!(slow.closed, [page(&code)[..1000].repeat(lines)]);
+    }
+    stop(host)
+}
+/// A program and its child write into one stream, and the program ends first. None of their bytes is lost, and each
+/// one's come in order. The stream closes when the second one is over. The child comes with its first line while the
 /// program copies its own.
+///
+/// It doesn't look whether a line is whole. Today one that finds too little room is torn: #4623.
 #[test]
 fn two_writers_keep_their_lines_whole() {
-    // More than a stream holds, if that is one page.
+    // More than the one page that a stream holds here.
     const LINES: u64 = if cfg!(miri) { 50 } else { 400 };
     alone("two_writers_keep_their_lines_whole", || {
-        let mut host = in_pieces::<{ 12 << 20 }>(2);
+        let mut host = in_pieces::<{ 12 << 20 }, 1>(2);
         let mut slow = Slow::new(1000);
         host.hold(WAIT);
         launch(&mut host, 1, [0, 1, 0], &writers(LINES, 2 * LINES));
@@ -489,7 +504,7 @@ fn no_stream_left_is_no_memory() {
     const AT_ONCE: usize = 10;
     alone("no_stream_left_is_no_memory", || {
         // Here nearly every stream has one page. With 64 KiB for each, the memory would come to an end first.
-        let mut host = in_pieces::<{ 64 << 20 }>(2);
+        let mut host = in_pieces::<{ 64 << 20 }, 1>(2);
         let code = code(&[LEAVE]);
         let mut closes = Vec::new();
         let run = |host: &mut Host, closes: &mut Vec<Asked>, programs: usize| {
@@ -568,7 +583,7 @@ fn a_host_that_answers_in_any_order() {
 #[test]
 fn a_host_that_answers_in_any_order_with_short_streams() {
     let name = "a_host_that_answers_in_any_order_with_short_streams";
-    alone(name, || in_any_order(in_pieces::<{ 128 << 20 }>(4)))
+    alone(name, || in_any_order(in_pieces::<{ 128 << 20 }, 1>(4)))
 }
 fn in_any_order(mut host: Host) {
     const JOBS: u32 = if cfg!(miri) { 4 } else { 400 };

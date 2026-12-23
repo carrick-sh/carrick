@@ -1152,7 +1152,8 @@ The host remembers jobs, offers and streams as `carrick`'s own does (`fake_cpu/b
 | `writes_share_a_send` | it opens the stream only when the kernel sleeps |
 | `a_stream_holds_as_much_as_a_pipe` | it holds its answer to the `Open` back. The program writes 64 KiB and goes on, so it hasn't slept once, and sleeps at the next byte. No clock decides that. Then all of it goes in one piece |
 | `a_stream_in_memory_that_is_all_in_pieces` | the same, in a kernel where no two free frames are neighbours. Programs start, and each has a stream of one page |
-| `two_writers_keep_their_lines_whole` | it is slow, and two programs have one stream, of a single page. The second one comes while the first one copies |
+| `a_stream_as_long_as_the_longest_run` | the same, in a kernel that has at most four free frames side by side. Each program has a stream of four pages |
+| `two_writers_keep_their_lines_whole` | it is slow, and two programs have one stream, of a single page. The second one comes while the first one copies. No byte is lost, and each one's come in order. Whether a line is whole it doesn't say yet (#4623) |
 | `the_last_end_closes_after_the_bytes` | the same, and the first program is over long before the second one |
 | `a_write_that_faults_halfway` | nothing odd. The program's buffer ends where nothing is mapped |
 | `an_open_that_the_host_refuses` | it wants nothing |
@@ -1164,7 +1165,7 @@ The host remembers jobs, offers and streams as `carrick`'s own does (`fake_cpu/b
 
 At the end of each that doesn't stop the kernel, the kernel looks whether every slot and number is back. Two more were planned, and others do their work. `LooksThenClears` loses a reply before the sleep, and `a_host_that_closes_beside_a_writer` notices that too. An object that must run before its CPU idles is in `a_wait_ends_in_time_on_an_idle_cpu`, on real CPUs.
 
-*Planted:* the eight that T6 tried and that no test of its own noticed, and `ClosesBeforeTheBytes`. The review added the plain slips beside them: `OneByteLess`, `StderrIsForgotten`, `ReportBeforeTheOpen`, `ClosedTakesSomething` and `BytesForNothingPass`. They are in `carrick-kernel/src/mistakes.rs`. The larger stream added `ARingLongerThanItsBuffer`, and `ABufferIsAllOrNothing` in `carrick-mem`.
+*Planted:* the eight that T6 tried and that no test of its own noticed, and `ClosesBeforeTheBytes`. The review added the plain slips beside them: `OneByteLess`, `StderrIsForgotten`, `ReportBeforeTheOpen`, `ClosedTakesSomething` and `BytesForNothingPass`. They are in `carrick-kernel/src/mistakes.rs`. The larger stream added `ARingLongerThanItsBuffer` and `OnlyOnePageIsShort`, and `ABufferIsAllOrNothing` in `carrick-mem`.
 
 *Under Miri:* four of these where two CPUs or two programs meet, with fewer lines and jobs. An x86 machine keeps most orders of memory by itself, and Miri doesn't. So a reply, or the command that came with it, can be there too early. **What that finds is luck:** with `TailRelaxed` or `LookRelaxed` planted in the ring, `the_last_end_closes_after_the_bytes` failed with one seed of four, and in another run with `TailRelaxed` with one of sixteen. The ring's own model is what holds those two. Miri's borrow rules are off, because they take minutes for the table of 16,384 slots. So nobody knows yet whether the whole kernel keeps them.
 
@@ -1231,6 +1232,7 @@ A job is an object, not a thread. Every step is a grant:
 | `a_child_that_faults_is_no_success`, for the toy that has started it | – |
 | `a_failed_launch_holds_up_nobody` | `WaitsForTheOpens` |
 | `no_memory_for_a_launch_is_reported`, at each of its allocations in turn | `IdLeaksOnFailure` |
+| `the_streams_of_a_launch_take_theirs_first`: with free frames side by side, a launch with two outputs needs 30 more than with frames that lie apart | – |
 | `stop_ends_everything_and_halts`, children too | `StopEndsOneProgram` |
 | `a_stop_beside_a_launch`, `a_stop_before_a_child_has_a_thread`, `a_child_comes_while_programs_are_ended` | `StartsBesideTheStop`, `JoinsWhatHasEnded`, `ClosesAfterTheWalk` |
 | `kills_at_any_time`: 400 programs on four CPUs, killed at random, and a `Stop` in the middle | – |

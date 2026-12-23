@@ -65,12 +65,13 @@ pub fn boot_with(cpus: u32, ram: u64, main: fn(&'static BootRecord, CpuId) -> !)
     };
     Host::boot(setup, main)
 }
-/// A machine that has run for long may have no two free frames side by side. In this one nobody ever gets every second
-/// frame, so a stream has one page. The only neighbours are where the list of all frames was: 64 KiB, and as much for
-/// each 32 MiB of RAM beyond the first. The control thread needs 64 KiB in one piece, before it asks for a command.
-pub fn in_pieces<const RAM: usize>(cpus: u32) -> Host {
+/// A machine that has run for long may have few free frames side by side. In this one there are never more than `RUN`,
+/// which is a power of two, because nobody ever gets the next `RUN` of them. So a stream has as many pages. The only
+/// longer run is where the list of all frames was: 64 KiB, and as much for each 32 MiB of RAM beyond the first. The
+/// control thread needs 64 KiB in one piece, before it asks for a command.
+pub fn in_pieces<const RAM: usize, const RUN: usize>(cpus: u32) -> Host {
     type S = Real<FakeCpu>;
-    fn all_in_pieces<const RAM: usize>(
+    fn all_in_pieces<const RAM: usize, const RUN: usize>(
         kinds: &mut Kinds<S>,
         at: &mut At<'_, Top>,
     ) -> Result<(), NoMemory> {
@@ -81,7 +82,7 @@ pub fn in_pieces<const RAM: usize>(cpus: u32) -> Host {
             all.push(frame).ok().expect("no more than there are")
         }
         while let Some(frame) = all.pop() {
-            if frame.frame().0.is_multiple_of(2) {
+            if (frame.frame().0 as usize / RUN).is_multiple_of(2) {
                 mem::forget(frame);
                 // In the end the host wants all that are out to have come back, and these never do.
                 S::count(Count::FrameBack)
@@ -93,7 +94,7 @@ pub fn in_pieces<const RAM: usize>(cpus: u32) -> Host {
         kinds.add(at, Toy::new(|| ()))
     }
     boot_with(cpus, RAM as u64, |record, cpu| {
-        run::<FakeCpu>(record, cpu, all_in_pieces::<RAM>)
+        run::<FakeCpu>(record, cpu, all_in_pieces::<RAM, RUN>)
     })
 }
 /// Which CPU is held there.

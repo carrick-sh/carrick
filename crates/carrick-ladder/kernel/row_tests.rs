@@ -13,7 +13,7 @@ use carrick_kernel::{
     run_with,
 };
 use carrick_ladder::{
-    hoard::{ENOUGH, Hoard, SIZES},
+    hoard::{ENOUGH, Free, Hoard, SIZES},
     kernels::ROWS,
     meeting::Meeting,
     one_each::Cpu,
@@ -337,11 +337,11 @@ impl Row<'_, '_, '_> {
         // A frame for its space, one for each page of its stack, and one for the table that maps those.
         let frames = 1 + KernelStack::PAGES + 1;
         for few in 0..frames {
-            all.leave(self.at, few, Some(0), None);
+            all.leave(self.at, Free::Apart(few), Some(0), None);
             let failed = self.launch_or_fail();
             assert!(failed.is_some(), "with {few} frames it doesn't fail");
         }
-        all.leave(self.at, frames, Some(0), None);
+        all.leave(self.at, Free::Apart(frames), Some(0), None);
         assert_eq!(self.launch_or_fail(), None, "it needs no more");
 
         // The rest are pieces of the heap, of any size. One that is missing isn't missed if there is a frame
@@ -350,7 +350,7 @@ impl Row<'_, '_, '_> {
         for frames in [0, 1] {
             for size in 0..SIZES {
                 for few in 0..ENOUGH {
-                    all.leave(self.at, frames, Some(1), Some((size, few)));
+                    all.leave(self.at, Free::Apart(frames), Some(1), Some((size, few)));
                     places |= self.launch_or_fail().map_or(0, |place| 1 << place);
                 }
             }

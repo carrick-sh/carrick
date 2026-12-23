@@ -174,6 +174,9 @@ carrick_wire::mistakes! {
     /// A stream got fewer frames than it had asked for, and doesn't look how many. It writes behind them.
     ARingLongerThanItsBuffer => ["carrick-ladder a_stream_in_memory_that_is_all_in_pieces"
         says "more than its buffer"];
+    /// It looks only whether it got a single one. If it got some, it takes them for all.
+    OnlyOnePageIsShort => ["carrick-ladder a_stream_as_long_as_the_longest_run"
+        says "more than its buffer"];
     /// A program's file is never given back. The machine is a small one, so there is soon no memory left.
     APayloadIsKept => ["carrick-ladder nothing_is_left_after_two_thousand_programs" says "NoMemory"];
     /// The host takes no more, and the program never hears of it.

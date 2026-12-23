@@ -285,7 +285,11 @@ impl<S: Sys> Outgoing<S> {
         if wrong!(ARingLongerThanItsBuffer) {
             return (PAGE as u64) << FRAMES;
         }
-        self.buffer.bytes() as u64
+        let bytes = self.buffer.bytes();
+        if wrong!(OnlyOnePageIsShort) && bytes != PAGE {
+            return (PAGE as u64) << FRAMES;
+        }
+        bytes as u64
     }
     /// Up to `len` bytes that lie in one piece, beginning with number `from`.
     fn piece(&self, from: u64, len: u64) -> Span {

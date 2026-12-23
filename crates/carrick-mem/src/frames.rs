@@ -473,8 +473,9 @@ impl<S: Sys> Drop for Run<S> {
 /// Neighbouring frames for bytes on their way between a program and the host.
 pub struct Buffer<S: Sys>(Run<S>);
 impl<S: Sys> Buffer<S> {
-    /// 2ⁿ frames, or fewer if there aren't that many side by side. So this fails only if there is no memory at
-    /// all, however long the machine has run and whatever pieces its memory is in.
+    /// 2ⁿ frames, or fewer if there aren't that many side by side. So this needs only one, however long the machine has
+    /// run and whatever pieces its memory is in. But it takes all 2ⁿ if they are there, and leaves nothing for
+    /// whoever comes next.
     pub fn new<H: MaySleep>(at: &mut At<'_, H>, n: u8) -> Result<Buffer<S>, NoMemory> {
         let least = if wrong!(ABufferIsAllOrNothing) { n } else { 0 };
         let run = S::memory().frames.take_longest(at, least..=n)?;

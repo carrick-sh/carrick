@@ -13,6 +13,14 @@ pub struct Hoard<S: Sys> {
     /// Pieces of the heap, 64 bytes long, 128, and so on up to a page.
     pieces: [Array<Bytes<S>, S>; SIZES],
 }
+/// So many frames that a hoard leaves.
+#[derive(Clone, Copy, Debug)]
+pub enum Free {
+    /// No two are neighbours, so whatever wants several takes just one.
+    Apart(usize),
+    /// All are neighbours. So whatever would like several gets them, and those that come after it don't.
+    SideBySide(usize),
+}
 /// How many sizes a piece of the heap can have.
 pub const SIZES: usize = 7;
 /// More pieces than a launch needs of any size.
@@ -36,14 +44,14 @@ impl<S: Sys> Hoard<S> {
         }
         all
     }
-    /// Takes all that there is, and then leaves just so much: these frames, of which no two are side by side, these
-    /// spare stacks, and enough pieces of all sizes but one. Without a number, the spare stacks stay where they
+    /// Takes all that there is, and then leaves just so much: these frames, these spare stacks, and enough pieces of
+    /// all sizes but one. Without a number, the spare stacks stay where they
     /// are. Only a test in which some CPU is busy until [`give_back`](Hoard::give_back) may take them: the idle
     /// check wants a thread for each stack that is out (STACK).
     pub fn leave(
         &mut self,
         at: &mut At<'_, Top>,
-        frames: usize,
+        frames: Free,
         stacks: Option<usize>,
         short: Option<(usize, usize)>,
     ) {
@@ -69,10 +77,14 @@ impl<S: Sys> Hoard<S> {
             let few = short.filter(|short| short.0 == size);
             (0..few.map_or(ENOUGH, |short| short.1)).for_each(|_| drop(pieces.pop()))
         }
+        let (frames, each) = match frames {
+            Free::Apart(frames) => (frames, 2),
+            Free::SideBySide(frames) => (frames, 1),
+        };
         let mut left = 0;
         while left < frames {
             let frame = self.frames.pop().expect("a frame");
-            if frame.frame().0.is_multiple_of(2) {
+            if frame.frame().0.is_multiple_of(each) {
                 drop(frame);
                 left += 1
             } else {
