@@ -1,7 +1,7 @@
 //! Mistakes that are made on purpose, to see that a test notices them.
 //!
 //! They exist only in a build with `--cfg carrick_planted`. There every hook is in the code, and at most
-//! one is on. In every other build [`wrong!`](crate::wrong!) is `false`, and nobody compiles a list.
+//! one is on. In every other build [`wrong!`](crate::wrong!) is `false`, and only a test compiles a list.
 
 /// One mistake, and the tests that must notice it.
 #[derive(Clone, Copy, Debug)]
@@ -135,7 +135,7 @@ macro_rules! mistakes {
             #[expect(non_upper_case_globals, reason = "a mistake is called the same everywhere")]
             pub const $name: u32 = $crate::mistake_number($crate::mistakes!(@name $name));
         )+
-        #[cfg(carrick_planted)]
+        #[cfg(any(carrick_planted, test))]
         pub const MISTAKES: &[&[$crate::Planted]] = &[&[$($crate::Planted {
             name: $crate::mistakes!(@name $name),
             list: module_path!(),
@@ -155,6 +155,22 @@ macro_rules! mistakes {
     (@known $cpu:tt) => {
         compile_error!("a mistake shows only on \"aarch64\", on \"x86_64\", or under \"miri\"");
     };
+}
+
+/// The mistakes of one of the lists that [`mistakes_of!`](crate::mistakes_of!) joins. If that joins others itself, it
+/// doesn't compile, because all of them but one would get lost:
+/// ```compile_fail,E0080
+/// const BOTH: &[carrick_wire::Planted] = carrick_wire::not_joined(&[&[], &[]]);
+/// ```
+#[expect(
+    clippy::panic,
+    reason = "it stops the build, and nothing calls it later"
+)]
+pub const fn not_joined(list: &'static [&'static [Planted]]) -> &'static [Planted] {
+    match list {
+        [all] => all,
+        _ => panic!("this list joins others itself: join those here instead"),
+    }
 }
 
 /// The mistakes of a crate that has a list for each part of its code. [`wrong!`](crate::wrong!) finds a name in any of
@@ -178,8 +194,8 @@ macro_rules! mistakes {
 macro_rules! mistakes_of {
     ($($list:ident),+ $(,)?) => {
         $(#[cfg(carrick_planted)] pub use $list::*;)+
-        #[cfg(carrick_planted)]
-        pub const MISTAKES: &[&[$crate::Planted]] = &[$($list::MISTAKES[0]),+];
+        #[cfg(any(carrick_planted, test))]
+        pub const MISTAKES: &[&[$crate::Planted]] = &[$($crate::not_joined($list::MISTAKES)),+];
     };
 }
 
