@@ -43,6 +43,7 @@ fn main() -> ExitCode {
         ("carrick::StartHasNoEnd", 0),
         ("carrick::CopiesUnderTheLock", 0),
         // Measured on x86_64 KVM: 1.00 core (one spinning guest or host loop).
+        ("carrick::SlotGivenBackLate", 1),
         ("carrick_kernel::QueueDoesntWake", 1),
         ("carrick_kernel::NudgeWakesNobody", 1),
         ("carrick_kernel::OnlyItsFirstCpuIsKnown", 1),
