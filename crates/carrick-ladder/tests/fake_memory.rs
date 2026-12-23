@@ -19,7 +19,7 @@ use carrick_mem::{
     Pooled, Ref, Sys, Vacant,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
-use carrick_wire::Count;
+use carrick_wire::{Count, bytes_of};
 use cx::Cx;
 use memory_tests::{free_frames, out};
 use space_tests::{Active, READ, RUN, Space, WRITE, map, protect, range, unmap, va};
@@ -810,7 +810,7 @@ fn a_cut_mappings_code_is_published() {
                 map(cx, &space, Some(va(SOMEWHERE)), 8, WRITE).expect("room");
                 for page in 0..8 {
                     let words = Step::Call([page + 1, 0, 0]).words();
-                    let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+                    let mut code = bytes_of(&words).to_vec();
                     let at = pages(page, 1).start.get();
                     space_tests::put(cx, &space, at, &mut code).expect("it may be written")
                 }
