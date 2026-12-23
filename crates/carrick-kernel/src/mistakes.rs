@@ -74,6 +74,9 @@ carrick_wire::mistakes! {
     /// Nobody hears of a program's fault, and it's back at the same instruction for ever.
     FaultEndsNobody => ["carrick-ladder a_fault_ends_only_its_program"
         says "a program computes that should have ended"];
+    /// There is no memory for a program's page, and the program hears that it has made a mistake.
+    NoMemoryIsAFault => ["carrick-ladder no_memory_for_a_page_ends_the_program"
+        says "how: Faulted"];
     /// A thread waits for a time, and a program has taken its CPU. The alarm rings, and nobody looks why.
     ProgramHidesTheClock => [
         "carrick-ladder a_deadline_passes_while_a_program_runs"
@@ -161,7 +164,7 @@ carrick_wire::mistakes! {
         "carrick-ladder the_trips_of_one_line" says "trips to the host",
         "carrick-ladder hello_makes_exactly_these_requests" says "trips to the host"];
     /// The host may have stopped looking, and nobody tells it that there is more.
-    NobodyRings => ["carrick-ladder the_first_line" says "it is still waiting for the kernel"];
+    NobodyRings => ["carrick-ladder the_first_line" says "the kernel wasn't up in"];
     /// A CPU takes the replies, and only then clears the note that brought it there.
     LooksThenClears => ["carrick-ladder many_programs_side_by_side" says "it is still waiting for the kernel"];
     /// The last program has let go of a stream, and nobody tells the host.
@@ -174,9 +177,22 @@ carrick_wire::mistakes! {
         says "SLOT: a stream went while a request was out for it"];
     /// What goes to the host always begins where the buffer does, however much has gone already.
     SendsFromTheStart => ["carrick-ladder a_full_stream_makes_the_writer_wait"
-        says "the program's output is wrong"];
+        says "no more than the ring holds: BadSlot"];
+    /// A stream got fewer frames than it had asked for, and doesn't look how many. It writes behind them.
+    ARingLongerThanItsBuffer => ["carrick-ladder a_stream_in_memory_that_is_all_in_pieces"
+        says "more than its buffer"];
+    /// It looks only whether it got a single one. If it got some, it takes them for all.
+    OnlyOnePageIsShort => ["carrick-ladder a_stream_as_long_as_the_longest_run"
+        says "more than its buffer"];
     /// A program's file is never given back. The machine is a small one, so there is soon no memory left.
     APayloadIsKept => ["carrick-ladder nothing_is_left_after_two_thousand_programs" says "NoMemory"];
+    /// The host has a request, and doesn't hear that more has come since.
+    WritesInSilence => ["carrick-ladder what_comes_meanwhile_needs_no_request"
+        says "it doesn't find the second line"];
+    /// A writer says how much there is once it has let go of the lock. Another one may have come and gone meanwhile, and
+    /// has said more.
+    CountsOutsideTheLock => ["carrick-ladder the_count_never_goes_back"
+        says "somebody has put a lower number there"];
     /// The host takes no more, and the program never hears of it.
     HostErrorForgotten => ["carrick-ladder a_closed_host_end_is_an_error_and_no_hang"
         says "it is still waiting for the kernel"];
@@ -215,9 +231,24 @@ carrick_wire::mistakes! {
         "carrick-ladder a_report_that_is_refused_stops_the_kernel" says "passes, and should stop",
         "carrick-ladder a_close_that_is_refused_stops_the_kernel" says "passes, and should stop"];
     /// Two writers copy into the same room.
-    NoTurnForWriters => ["carrick-ladder two_writers_keep_their_lines_whole"
-        says "two writers got in each other's way"];
-    /// A write faults halfway, and nobody hears what had gone before.
+    NoTurnForWriters => ["carrick-ladder the_count_never_goes_back" says "the lines are wrong"];
+    /// A writer goes on as soon as one byte is free, and the rest of its line comes later.
+    AByteIsRoomEnough => ["carrick-ladder a_line_waits_until_all_of_it_fits" says "a line is torn"];
+    /// It writes only up to the end of the ring, and gives its turn back there.
+    StopsAtTheEndOfTheRing => ["carrick-ladder a_line_waits_until_all_of_it_fits" says "a line is torn"];
+    /// Whoever wants less room goes past a writer that waits for more.
+    NobodyWaitsBehindTheFirst => ["carrick-ladder a_page_beside_a_flood_of_lines"
+        says "the page doesn't come right after the child's turn"];
+    /// It is killed while it waits for room, and nobody else ever writes.
+    KilledWriterKeepsItsTurn => ["carrick-ladder a_turn_that_ends_without_room"
+        says "the child never got its turn"];
+    /// The host closes its end, whoever waited for room hears of that, and nobody behind it does.
+    BrokenKeepsTheTurn => ["carrick-ladder a_turn_that_ends_without_room"
+        says "one of the two still waits"];
+    /// A short write runs into a hole, and the bytes before it go.
+    HalfALineGoes => ["carrick-ladder a_line_that_faults_halfway" says "half a line has gone",
+        "carrick-ladder a_write_stops_at_a_hole" says "carrick's answers to"];
+    /// A long write faults halfway, and nobody hears what had gone before.
     PartialCopyLost => ["carrick-ladder a_write_that_faults_halfway"
         says "the program didn't hear that its bytes are gone"];
     /// The last program has let go of a stream, and it's closed at once, with bytes still queued.

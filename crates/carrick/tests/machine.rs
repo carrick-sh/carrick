@@ -37,7 +37,7 @@ fn alone(test: impl FnOnce() + Send + 'static) {
     carrick_bare::alone(LIMIT, test)
 }
 fn machine() -> Machine {
-    builder(KERNEL.clone()).start(LIMIT).expect("a machine")
+    builder(KERNEL.clone()).start(LIMIT / 2).expect("a machine")
 }
 fn builder(kernel: Vec<u8>) -> Builder {
     Machine::builder(System::from_kernel_file(kernel)).memory(RAM)
@@ -45,12 +45,29 @@ fn builder(kernel: Vec<u8>) -> Builder {
 
 #[repr(align(128))]
 struct Bytes([u8; 128]);
-/// The request, as it lies in its slot.
+/// The request, as it lies in its slot. What it sends fills its ring.
 fn slot(request: Request) -> [u8; 128] {
+    if let Request::Send { ring, first, .. } = request {
+        slot_after(first + u64::from(ring.len), request)
+    } else {
+        slot_after(0, request)
+    }
+}
+/// Its stream has had so many bytes in all.
+fn slot_after(written: u64, request: Request) -> [u8; 128] {
     let mut bytes = Bytes([0; 128]);
     let place = Racy::of(&mut bytes.0);
-    place.view::<Slot>(0).expect("aligned").ask(&request);
+    let place = place.view::<Slot>(0).expect("aligned");
+    place.ask(&request);
+    place.wrote(written);
     bytes.0
+}
+fn send_all(stream: u32, ring: Span) -> Request {
+    Request::Send {
+        stream: StreamId(stream),
+        ring,
+        first: 0,
+    }
 }
 /// Bytes of [`data`].
 fn span(at: u32, len: u32) -> Span {
@@ -157,9 +174,7 @@ fn each_slot_is_answered_once() {
                 all = all.on(cpu);
                 let slots = 100 * (cpu + 1)..100 * (cpu + 1) + EACH;
                 for n in slots.clone() {
-                    let stream = StreamId(2 + n % 2);
-                    let from = span(0, 1 + n);
-                    all = all.ask(n, Request::Send { stream, from });
+                    all = all.ask(n, send_all(2 + n % 2, span(0, 1 + n)));
                 }
                 all = all.ring().wait(EACH);
                 for n in slots {
@@ -205,10 +220,6 @@ fn a_malformed_slot_stops_the_machine() {
             bytes
         };
         let next = |into| Request::NextCommand { into };
-        let send = |stream, from| Request::Send {
-            stream: StreamId(stream),
-            from,
-        };
         let open = |stream, offer| Request::Open {
             stream: StreamId(stream),
             offer: Offer(offer),
@@ -218,8 +229,19 @@ fn a_malformed_slot_stops_the_machine() {
             news,
         };
         let last_byte = Gpa(RAM_END - 1);
-        let outside = |at, len| send(2, Span { at, len });
+        let outside = |at, len| send_all(2, Span { at, len });
         let room = span(0, COMMAND_LEN);
+        // Its ring has 8 bytes, and the host has taken 5 of the stream.
+        let sends_after = |written| {
+            let (stream, ring) = (StreamId(2), span(0, 8));
+            let send = Request::Send {
+                stream,
+                ring,
+                first: 5,
+            };
+            let send = slot_after(written, send);
+            script().open(2, 1).step(Step::WRITE, 5, &send).push(5)
+        };
         #[rustfmt::skip]
         let cases = [
             ("an operation nobody knows", script().step(Step::WRITE, 5, &unknown).push(5), "slot 5, which makes no sense"),
@@ -238,7 +260,10 @@ fn a_malformed_slot_stops_the_machine() {
             ("an offer that was opened", script().open(2, 1).ask(5, open(3, 1)), "opens 1, which nobody offers"),
             ("an offer that was never made", script().ask(5, open(2, 3)), "opens 3, which nobody offers"),
             ("an offer of a program that is over", good().ask(5, open(2, 1)), "opens 1, which nobody offers"),
-            ("sending to nowhere", script().ask(5, send(2, span(0, 1))), "stream 2, which isn't open"),
+            ("sending nothing", sends_after(5), "sends no bytes at all"),
+            ("sending more than there is room for", sends_after(5 + 9), "a ring of 8 bytes, or more than fits"),
+            ("sending what has gone already", sends_after(4), "has less than nothing in a ring of 8 bytes"),
+            ("sending to nowhere", script().ask(5, send_all(2, span(0, 1))), "stream 2, which isn't open"),
             ("reading from nowhere", script().ask(5, Request::Recv { stream: StreamId(2), into: span(0, 1) }), "stream 2, which isn't open"),
             ("closing twice", script().open(2, 1).close(2).ask(5, Request::Close { stream: StreamId(2) }), "stream 2, which isn't open"),
             ("a program that nobody started", script().ask(5, report(2, News::Loaded)), "job 2, which nobody started"),
@@ -277,10 +302,7 @@ fn a_malformed_slot_stops_the_machine() {
 fn captured_bytes_come_out_in_order() {
     alone(|| {
         let text: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
-        let send = |stream, at, len| Request::Send {
-            stream: StreamId(stream),
-            from: span(at, len),
-        };
+        let send = |stream, at, len| send_all(stream, span(at, len));
         let mut all = script().put(0, &text).loaded(1).open(2, 1).open(3, 2);
         // Many short ones in one burst, from one CPU and then from the other, and then a long one.
         let mut at = 0;
@@ -328,10 +350,7 @@ fn a_program_that_prints_for_ever() {
     alone(|| {
         const MOST: usize = 10_000;
         let text: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
-        let send = |stream, len| Request::Send {
-            stream: StreamId(stream),
-            from: span(0, len),
-        };
+        let send = |stream, len| send_all(stream, span(0, len));
         let closed = Some(HostError::Closed);
         let machine = machine();
         let all = script().put(0, &text).loaded(1).open(2, 1).open(3, 2);
@@ -419,10 +438,7 @@ fn an_error_of_a_program_is_only_its_own() {
 fn a_ring_that_is_full() {
     alone(|| {
         let machine = machine();
-        let send = Request::Send {
-            stream: StreamId(2),
-            from: span(0, 1),
-        };
+        let send = send_all(2, span(0, 1));
         let all = script().loaded(1).open(2, 1).put(0, b"x");
         let all = all.step(Step::ALL, 0, &slot(send)).ring();
         let all = all.wait(SLOTS as u32).close(2).ended(1);
@@ -455,11 +471,8 @@ fn a_kernel_that_never_stops_sending() {
 fn what_a_machine_starts_with() {
     alone(|| {
         let seed_of = |builder: Builder| {
-            let machine = builder.start(LIMIT).unwrap();
-            let send = Request::Send {
-                stream: StreamId(2),
-                from: span(0, 32),
-            };
+            let machine = builder.start(LIMIT / 2).unwrap();
+            let send = send_all(2, span(0, 32));
             let all = script().step(Step::SEED, 0, &[]).loaded(1).open(2, 1);
             let all = all.call(send, 32, None).close(2).ended(1);
             let output = machine.run(all.end()).unwrap().wait_with_output();
@@ -473,7 +486,7 @@ fn what_a_machine_starts_with() {
         assert_ne!(one, [0; 32]);
 
         // Without a builder, there are two CPUs. A third one's step would stop the kernel.
-        let machine = Machine::new(System::from_kernel_file(KERNEL.clone()), LIMIT).unwrap();
+        let machine = Machine::new(System::from_kernel_file(KERNEL.clone()), LIMIT / 2).unwrap();
         let program = machine.run(script().on(1).loaded(1).on(0).ended(1).end());
         assert_eq!(program.unwrap().wait().unwrap(), DONE);
         let program = machine.run(script().on(2).end()).unwrap();
@@ -516,10 +529,7 @@ fn a_program_that_nobody_waits_for() {
     alone(|| {
         let machine = machine();
         let into = span(0, COMMAND_LEN);
-        let send = Request::Send {
-            stream: StreamId(2),
-            from: span(0, 5),
-        };
+        let send = send_all(2, span(0, 5));
         // It goes on when the next command comes.
         let first = script().loaded(1).open(2, 1);
         let first = (first.ask(5, Request::NextCommand { into }).ring()).wait(1);
@@ -602,7 +612,7 @@ fn a_cpu_that_cant_be_made_is_an_error() {
         for cpus in [1, 4] {
             let why = builder(kernel.clone())
                 .cpus(cpus)
-                .start(LIMIT)
+                .start(LIMIT / 2)
                 .err()
                 .unwrap();
             let words = why.to_string();
@@ -629,7 +639,7 @@ fn a_cpu_without_a_thread_is_an_error() {
         unsafe { libc::alarm(LIMIT.as_secs() as u32) };
         let mut kernel = Vec::new();
         stdin().read_to_end(&mut kernel).unwrap();
-        let why = builder(kernel).cpus(4).start(LIMIT).err().unwrap();
+        let why = builder(kernel).cpus(4).start(LIMIT / 2).err().unwrap();
         assert!(matches!(why, Error::Host(_)), "{why}");
         let words = why.to_string();
         assert!(words.contains("CPU 0 couldn't be made"), "{words}");
@@ -653,7 +663,8 @@ fn a_cpu_without_a_thread_is_an_error() {
 #[test]
 fn what_no_machine_can_be() {
     alone(|| {
-        let start = |change: fn(Builder) -> Builder| change(builder(KERNEL.clone())).start(LIMIT);
+        let start =
+            |change: fn(Builder) -> Builder| change(builder(KERNEL.clone())).start(LIMIT / 2);
         for (what, start) in [
             ("no CPU", start(|b| b.cpus(0))),
             ("too many CPUs", start(|b| b.cpus(65))),
@@ -682,7 +693,7 @@ fn what_no_machine_can_be() {
             words,
             format!("this machine needs at least {least} bytes of memory")
         );
-        let text = builder(b"not a kernel".to_vec()).start(LIMIT).err();
+        let text = builder(b"not a kernel".to_vec()).start(LIMIT / 2).err();
         assert!(matches!(text, Some(Error::BadKernel(_))), "{text:?}");
     });
 }
@@ -697,7 +708,7 @@ fn nothing_is_left(what: &str) {
 }
 #[cfg(target_os = "macos")]
 fn nothing_is_left(what: &str) {
-    drop(builder(KERNEL.clone()).start(LIMIT).expect(what));
+    drop(builder(KERNEL.clone()).start(LIMIT / 2).expect(what));
 }
 
 /// Each CPU's thread has the machine open for as long as it runs.
@@ -705,7 +716,7 @@ fn nothing_is_left(what: &str) {
 fn shutdown_joins_every_thread() {
     alone(|| {
         for round in 0..30 {
-            let first = builder(KERNEL.clone()).cpus(4).start(LIMIT).unwrap();
+            let first = builder(KERNEL.clone()).cpus(4).start(LIMIT / 2).unwrap();
             let program = first.run(good().end()).unwrap();
             assert_eq!(program.wait().unwrap(), DONE);
             let clone = first.clone();

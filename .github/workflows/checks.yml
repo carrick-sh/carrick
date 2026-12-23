@@ -2,7 +2,7 @@ name: checks
 
 on:
   pull_request:
-    branches: [next, 'slice*/**']
+    branches: [main, next, 'slice*/**']
 
 permissions:
   contents: read
@@ -50,6 +50,29 @@ jobs:
       - run: rustup toolchain install --no-self-update
       - run: cargo test --locked -p carrick-ladder --bin sort_probes
 
+  # What needs no guest to run.
+  lint:
+    needs: what
+    if: needs.what.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # `rust-toolchain.toml` names the version and the bare targets.
+      - run: rustup toolchain install --no-self-update
+      - run: cargo fmt --all --check
+      # Every lint, for every target. DESIGN.md 3.1 has the reasons.
+      - run: scripts/lint.sh
+      - run: cargo doc --locked --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo check --locked --target x86_64-unknown-none $GUEST_CRATES -p carrick-cpu-x86
+      - run: cargo check --locked --target aarch64-unknown-none-softfloat $GUEST_CRATES -p carrick-cpu-arm64
+      # The bare guest has to link, not only type-check.
+      - run: cargo build --locked --release --target aarch64-unknown-none-softfloat -p carrick-bare
+
   checks:
     needs: what
     if: needs.what.outputs.code == 'true'
@@ -68,32 +91,35 @@ jobs:
           for dump in /sys/module/kvm_intel/parameters/dump_invalid_vmcs /sys/module/kvm_amd/parameters/dump_invalid_vmcb; do
             if [ -e "$dump" ]; then echo Y | sudo tee "$dump"; fi
           done
-      # `rust-toolchain.toml` names the version and the bare targets.
       - run: rustup toolchain install --no-self-update
-      - run: cargo fmt --all --check
-      # Every lint, for every target. DESIGN.md 3.1 has the reasons.
-      - run: scripts/lint.sh
       # The shared bare tests boot this file.
       - run: cargo build --locked --release --target x86_64-unknown-none -p carrick-bare
-      - run: cargo test --locked --workspace --all-targets
+      # The job `sync` has the one that is left out.
+      - run: cargo test --locked --workspace --exclude carrick-sync --all-targets
       # Only with this variable does a stable compiler check that a `compile_fail` test fails with
       # the error it names.
       - run: cargo test --locked --workspace --doc
         env:
           RUSTC_BOOTSTRAP: 1
-      - run: cargo doc --locked --workspace --no-deps
-        env:
-          RUSTDOCFLAGS: -D warnings
-      - run: cargo check --locked --target x86_64-unknown-none $GUEST_CRATES -p carrick-cpu-x86
-      - run: cargo check --locked --target aarch64-unknown-none-softfloat $GUEST_CRATES -p carrick-cpu-arm64
-      # The bare guest has to link, not only type-check.
-      - run: cargo build --locked --release --target aarch64-unknown-none-softfloat -p carrick-bare
       # What machine this was, and what its KVM had to say.
       - if: failure()
         run: |
           uname -a
           lscpu
           sudo dmesg | tail -300
+
+  # Cargo runs one test program after the other, and the model in this crate alone takes up to three minutes.
+  sync:
+    needs: what
+    if: needs.what.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - run: cargo test --locked -p carrick-sync --all-targets
 
   # Plants each mistake that our crates list. The tests that it names must fail.
   mistakes:
@@ -139,7 +165,50 @@ jobs:
         env:
           STORM_SECS: 2
           MIRIFLAGS: -Zmiri-env-forward=STORM_SECS -Zmiri-tree-borrows
-      # The fake CPU, in 32 different orders.
+      - run: >-
+          scripts/miri-each.sh fake_memory
+          a_ref_dropped_under_a_lock
+          a_heap_that_doesnt_add_up_is_named
+          a_stack_in_use_is_measured_too
+          a_map_keeps_its_order
+          rows::two_cpus_break_one_page
+          rows::parent_and_child_write_at_once
+          rows::two_forks_of_one_space
+        env:
+          MIRIFLAGS: -Zmiri-ignore-leaks
+      # Kernel threads that really change their CPU. A switch orders nothing by itself, and only Miri can tell.
+      - run: >-
+          scripts/miri-each.sh fake_threads
+          two_cpus_switch_threads
+          a_stack_lives_twice
+          a_kernel_starts_as_on_a_real_cpu
+          whatever_isnt_done_is_the_result
+        env:
+          MIRIFLAGS: -Zmiri-ignore-leaks -Zmiri-many-seeds=0..4
+      # Whoever drops the last reference has to see what the others did, and no x86-64 CPU shows it if not.
+      - run: >-
+          scripts/miri-each.sh last_count
+          the_last_ref_sees_what_the_others_did
+          the_last_count_on_a_frame_sees_what_the_others_did
+          the_last_owner_sees_what_the_others_did
+        env:
+          MIRIFLAGS: -Zmiri-ignore-leaks
+      # A helper that ordered memory would hide a missing barrier from the tests that use it.
+      - run: cargo +nightly-2026-12-22 miri test --locked -p carrick-bare --test meeting
+      # The planted mistakes that show only here. The job `mistakes` leaves them out.
+      - run: scripts/mistakes.sh miri
+
+  # The fake CPU, in 32 different orders.
+  miri-cpu:
+    needs: what
+    if: needs.what.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly-2026-12-22 --profile minimal -c miri -c rust-src
       - run: >-
           scripts/miri-each.sh fake_cpu
           a_cpu_is_told_nothing_that_nobody_promised
@@ -155,51 +224,41 @@ jobs:
           memory_is_where_it_should_be
         env:
           MIRIFLAGS: -Zmiri-ignore-leaks -Zmiri-many-seeds=0..32
-      - run: >-
-          scripts/miri-each.sh fake_memory
-          a_ref_dropped_under_a_lock
-          a_heap_that_doesnt_add_up_is_named
-          a_stack_in_use_is_measured_too
-          a_map_keeps_its_order
-        env:
-          MIRIFLAGS: -Zmiri-ignore-leaks
-      # Its page tables and its programs, in 4 orders.
-      - run: >-
-          scripts/miri-each.sh fake_programs
-          a_stale_translation_is_used_until_the_flush
-          a_flush_is_for_what_changed_before_it
-          a_cpu_may_look_before_a_page_is_used
-          nobody_is_left_in_an_old_page
-          a_copy_stops_at_a_hole
-          a_write_needs_the_right_to_write
-          a_new_page_is_there_once_it_is_published
-          a_new_page_may_be_there_too_early
-          code_runs_as_it_was_published
-          a_page_that_may_not_run_faults
-          a_program_may_come_back_for_nothing
-          a_program_does_its_steps
-          a_register_stays_until_the_kernel_loads_another
-          a_flush_that_began_earlier_leaves_a_new_page
+
+  # Its page tables and its programs, in 4 orders. `a_copy_stops_at_a_hole` alone takes a third of the time.
+  miri-programs:
+    needs: what
+    if: needs.what.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        tests:
+          - >-
+            a_cpu_may_look_before_a_page_is_used
+            a_copy_stops_at_a_hole
+            a_write_needs_the_right_to_write
+            a_page_that_may_not_run_faults
+            a_register_stays_until_the_kernel_loads_another
+          - >-
+            a_stale_translation_is_used_until_the_flush
+            a_flush_is_for_what_changed_before_it
+            nobody_is_left_in_an_old_page
+            a_new_page_is_there_once_it_is_published
+            a_new_page_may_be_there_too_early
+            code_runs_as_it_was_published
+            a_program_may_come_back_for_nothing
+            a_program_does_its_steps
+            a_flush_that_began_earlier_leaves_a_new_page
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly-2026-12-22 --profile minimal -c miri -c rust-src
+      - run: scripts/miri-each.sh fake_programs ${{ matrix.tests }}
         env:
           MIRIFLAGS: -Zmiri-ignore-leaks -Zmiri-many-seeds=0..4
-      # Kernel threads that really change their CPU. A switch orders nothing by itself, and only Miri can tell.
-      - run: >-
-          scripts/miri-each.sh fake_threads
-          two_cpus_switch_threads
-          a_stack_lives_twice
-          a_kernel_starts_as_on_a_real_cpu
-          whatever_isnt_done_is_the_result
-        env:
-          MIRIFLAGS: -Zmiri-ignore-leaks -Zmiri-many-seeds=0..4
-      # Whoever drops the last reference has to see what the others did, and no x86-64 CPU shows it if not.
-      - run: >-
-          scripts/miri-each.sh last_count
-          the_last_ref_sees_what_the_others_did
-          the_last_count_on_a_frame_sees_what_the_others_did
-        env:
-          MIRIFLAGS: -Zmiri-ignore-leaks
-      # The planted mistakes that show only here. The job `mistakes` leaves them out.
-      - run: scripts/mistakes.sh miri
 
   # The kernel that ships, whole, with a host, on CPUs that promise no more than a real one. The borrow rules would
   # take minutes for the table of slots alone, so they are off here. The job `miri` has them for the parts.
@@ -207,25 +266,26 @@ jobs:
     needs: what
     if: needs.what.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        tests:
+          - streams a_host_that_answers_in_any_order the_last_end_closes_after_the_bytes
+          - streams a_host_that_closes_beside_a_writer two_writers_keep_their_lines_whole
+          - streams a_turn_that_ends_without_room
+          - >-
+            fake_kernel
+            a_thread_is_whole_on_the_next_cpu
+            a_cpu_that_wakes_waits_for_the_one_that_looks
+            a_kill_meets_a_programs_own_end
+            a_call_wakes_the_kernels_own_thread
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install nightly-2026-12-22 --profile minimal -c miri -c rust-src
-      - run: >-
-          scripts/miri-each.sh streams
-          two_writers_keep_their_lines_whole
-          the_last_end_closes_after_the_bytes
-          a_host_that_closes_beside_a_writer
-          a_host_that_answers_in_any_order
-        env:
-          MIRIFLAGS: -Zmiri-ignore-leaks -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
-      - run: >-
-          scripts/miri-each.sh fake_kernel
-          a_thread_is_whole_on_the_next_cpu
-          a_cpu_that_wakes_waits_for_the_one_that_looks
-          a_kill_meets_a_programs_own_end
+      - run: scripts/miri-each.sh ${{ matrix.tests }}
         env:
           MIRIFLAGS: -Zmiri-ignore-leaks -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
 
@@ -242,7 +302,11 @@ jobs:
           - a_killed_writer_leaves_its_room stop_ends_everything_and_halts a_stop_beside_a_launch
           - two_programs_that_end_at_once_are_both_reported a_command_comes_as_a_wait_ends
           - kills_at_any_time
-          - a_program_kills_another_one a_killer_keeps_its_cpu an_answer_without_an_interrupt
+          - >-
+            a_program_kills_another_one
+            a_killer_keeps_its_cpu
+            an_answer_without_an_interrupt
+            a_kill_while_every_cpu_computes
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -267,3 +331,22 @@ jobs:
       - run: cargo test --locked -p carrick-linux-abi -- --nocapture
       - run: cargo test --locked -p carrick-guest-linux --tests -- --nocapture
       - run: cargo test --locked -p carrick-ladder --test linux -- --nocapture
+
+  # GitHub stops a job at its limit, and then nobody hears what it would have said. This warns once a job has used more
+  # than 70% of it. `always`, because it has to run after a job that was stopped too, but not for documents alone. It
+  # names every other job, and `tests/limits.rs` notices if one is missing.
+  limits:
+    if: always() && needs.what.outputs.code != 'false'
+    needs: [what, documents, lint, checks, sync, mistakes, miri, miri-cpu, miri-programs, miri-kernel, miri-jobs, native-arm64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/limits.sh
+        env:
+          GH_TOKEN: ${{ github.token }}

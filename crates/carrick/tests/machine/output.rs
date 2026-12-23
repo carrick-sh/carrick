@@ -13,8 +13,7 @@ pub fn piped(script: Script) -> LaunchSpec {
     }
 }
 pub fn send(stream: u32, len: u32) -> Request {
-    let (stream, from) = (StreamId(stream), span(0, len));
-    Request::Send { stream, from }
+    send_all(stream, span(0, len))
 }
 /// The kernel asks for its next command in the middle of a script. Its place is behind all that is sent here.
 pub fn next_command() -> Request {
@@ -160,7 +159,7 @@ fn a_stop_cuts_no_output_in_silence() {
         let all = all.killed().ask(10, next_command()).ring().wait(2);
         let all = all.expect(21, 0, CLOSED).ended(1);
         let all = all.step(Step::HALT, HaltCode::DONE.0, &[]);
-        let machine = builder(KERNEL.clone()).cpus(1).start(LIMIT).unwrap();
+        let machine = builder(KERNEL.clone()).cpus(1).start(LIMIT / 2).unwrap();
         let program = machine.run(piped(all)).unwrap();
         machine.shutdown(Duration::ZERO).unwrap();
         let output = program.wait_with_output().unwrap();
@@ -184,7 +183,7 @@ fn a_stop_waits_for_no_reader() {
             let all = all.ask(10, next_command()).ring().wait(2);
             let all = all.expect(21, 0, CLOSED);
             let all = all.step(Step::HALT, HaltCode::DONE.0, &[]);
-            let machine = builder(KERNEL.clone()).cpus(1).start(LIMIT).unwrap();
+            let machine = builder(KERNEL.clone()).cpus(1).start(LIMIT / 2).unwrap();
             let mut program = machine.run(piped(all)).unwrap();
             machine.shutdown(Duration::ZERO).unwrap();
             let mut all = Vec::new();
@@ -205,7 +204,7 @@ fn a_kill_waits_for_no_reader() {
             // The kernel says that it has done it, and only then the bytes have their answer.
             let all = all.ask(10, next_command()).ring().wait(1);
             let all = all.expect(21, 0, CLOSED).close(2).ended_and_stopped();
-            let machine = builder(KERNEL.clone()).cpus(1).start(LIMIT).unwrap();
+            let machine = builder(KERNEL.clone()).cpus(1).start(LIMIT / 2).unwrap();
             let mut program = machine.run(piped(all)).unwrap();
             let reader = taken.then(|| program.take_stdout().unwrap());
             program.kill().unwrap();
@@ -229,7 +228,7 @@ fn a_stop_waits_for_nobody_who_reads_later() {
         let all = all.ask(10, next_command()).ring().wait(1);
         let all = all.open(2, 1).fill(2).call(send(2, 5), 0, CLOSED);
         let all = all.step(Step::HALT, HaltCode::DONE.0, &[]);
-        let machine = builder(KERNEL.clone()).cpus(1).start(LIMIT).unwrap();
+        let machine = builder(KERNEL.clone()).cpus(1).start(LIMIT / 2).unwrap();
         let program = machine.run(piped(all)).unwrap();
         machine.shutdown(Duration::ZERO).unwrap();
         drop(program);

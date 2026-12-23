@@ -194,6 +194,14 @@ fn trace_of(cpu: u32) -> &'static TraceRing {
     unsafe { rings.add(cpu as usize).as_ref() }
 }
 
+/// What this CPU has noted last. [`Event::EnterUser`] comes after its last look at what others have told it. So from
+/// there on only an interrupt gets it out of its program.
+fn last_event(cpu: u32) -> u32 {
+    let ring = trace_of(cpu);
+    let last = (ring.next.load(Acquire) - 1) as usize;
+    ring.entries[last % ring.entries.len()].event.load(Relaxed)
+}
+
 struct Row<'a, 'b, 'c> {
     at: &'a mut At<'b, Top>,
     me: &'a Current<'c, Machine>,
@@ -638,10 +646,14 @@ impl Pooled for Mark {
 }
 
 /// Keeps this CPU until another one has done something.
-fn spin_until(mut done: impl FnMut() -> bool) {
+fn spin_until(done: impl FnMut() -> bool) {
+    spin_until_or(ONE_WAITS, done)
+}
+/// The same. If that never happens, it stops with `why`.
+fn spin_until_or(why: &str, mut done: impl FnMut() -> bool) {
     let too_late = too_late();
     while !done() {
-        assert!(Cpu::now() < too_late, "{ONE_WAITS}");
+        assert!(Cpu::now() < too_late, "{why}");
         spin_loop()
     }
 }

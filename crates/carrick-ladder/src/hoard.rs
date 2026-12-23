@@ -7,9 +7,19 @@ use carrick_sync::{At, Top};
 
 pub struct Hoard<S: Sys> {
     frames: Array<Counted<S>, S>,
+    /// Those beside one that is free.
+    between: Array<Counted<S>, S>,
     stacks: Array<KernelStack, S>,
     /// Pieces of the heap, 64 bytes long, 128, and so on up to a page.
     pieces: [Array<Bytes<S>, S>; SIZES],
+}
+/// So many frames that a hoard leaves.
+#[derive(Clone, Copy, Debug)]
+pub enum Free {
+    /// No two are neighbours, so whatever wants several takes just one.
+    Apart(usize),
+    /// All are neighbours. So whatever would like several gets them, and those that come after it don't.
+    SideBySide(usize),
 }
 /// How many sizes a piece of the heap can have.
 pub const SIZES: usize = 7;
@@ -20,11 +30,14 @@ impl<S: Sys> Hoard<S> {
     pub fn new(at: &mut At<'_, Top>, ram: u64) -> Hoard<S> {
         let mut all = Hoard {
             frames: Array::new(),
+            between: Array::new(),
             stacks: Array::new(),
             pieces: [const { Array::new() }; SIZES],
         };
         let frames = (ram / PAGE as u64) as usize;
-        all.frames.reserve(at, frames).expect("room for the frames");
+        for all in [&mut all.frames, &mut all.between] {
+            all.reserve(at, frames).expect("room for the frames")
+        }
         all.stacks.reserve(at, 64).expect("room for the stacks");
         for pieces in &mut all.pieces {
             pieces.reserve(at, 8_192).expect("room for the pieces")
@@ -32,13 +45,13 @@ impl<S: Sys> Hoard<S> {
         all
     }
     /// Takes all that there is, and then leaves just so much: these frames, these spare stacks, and enough pieces of
-    /// all sizes but one. Without a number, the spare stacks stay where they are. Only a test in which some CPU is
-    /// busy until [`give_back`](Hoard::give_back) may take them: the idle check wants a thread for each stack that
-    /// is out (STACK).
+    /// all sizes but one. Without a number, the spare stacks stay where they
+    /// are. Only a test in which some CPU is busy until [`give_back`](Hoard::give_back) may take them: the idle
+    /// check wants a thread for each stack that is out (STACK).
     pub fn leave(
         &mut self,
         at: &mut At<'_, Top>,
-        frames: usize,
+        frames: Free,
         stacks: Option<usize>,
         short: Option<(usize, usize)>,
     ) {
@@ -64,7 +77,20 @@ impl<S: Sys> Hoard<S> {
             let few = short.filter(|short| short.0 == size);
             (0..few.map_or(ENOUGH, |short| short.1)).for_each(|_| drop(pieces.pop()))
         }
-        (0..frames).for_each(|_| drop(self.frames.pop().expect("a frame")));
+        let (frames, each) = match frames {
+            Free::Apart(frames) => (frames, 2),
+            Free::SideBySide(frames) => (frames, 1),
+        };
+        let mut left = 0;
+        while left < frames {
+            let frame = self.frames.pop().expect("a frame");
+            if frame.frame().0.is_multiple_of(each) {
+                drop(frame);
+                left += 1
+            } else {
+                self.between.push(frame).ok().expect("room")
+            }
+        }
         for _ in 0..stacks.unwrap_or(0) {
             memory.stacks.give(
                 &mut at.lend(),

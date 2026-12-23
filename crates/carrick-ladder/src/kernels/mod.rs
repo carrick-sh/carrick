@@ -8,6 +8,7 @@ mod idle_check;
 mod load;
 mod memory;
 mod programs;
+mod shared;
 mod space;
 mod threads;
 
@@ -19,9 +20,15 @@ const OF_ROWS: &[&[TestSpec]] = &[
     idle_check::ROWS,
     family::ROWS,
 ];
-/// `carrick-mem` on a real CPU: `kernel/memory.rs`, started by `tests/{memory,space,code,load}.rs`.
+/// `carrick-mem` on a real CPU: `kernel/memory.rs`, started by `tests/{memory,space,shared,code,load}.rs`.
 pub const MEMORY: &[TestSpec] = &joined::<{ all_of(OF_MEMORY) }>(OF_MEMORY);
-const OF_MEMORY: &[&[TestSpec]] = &[memory::ROWS, space::ROWS, code::ROWS, load::ROWS];
+const OF_MEMORY: &[&[TestSpec]] = &[
+    memory::ROWS,
+    space::ROWS,
+    shared::ROWS,
+    code::ROWS,
+    load::ROWS,
+];
 
 const fn all_of(lists: &[&[TestSpec]]) -> usize {
     let (mut all, mut list) = (0, 0);

@@ -221,7 +221,7 @@ impl<S: Sys> Cx<'_, S> {
 | `give_way` or `breathe` with a turn that others wait for, such as 2.5's `copying_in` | whoever takes the turn. The others would wait for a program that computes |
 | `AccessError::NoMemory`: which space had none | whoever began the copy. A page of the running program ends it. A page of a space that `execve` is still making only fails the call |
 | A shared page that a CPU may still write through an old entry | F2, in `Space::duplicate`: the flush comes before the child gets the page |
-| A page that is given back before every CPU has flushed | F2, and there the types can say it. Today `take_out` swaps a slot and then hands the old page to the `Shootdown` itself *(code)*. If one function does both, and is the only way to change a slot, nobody can drop the old page early |
+| A page that is given back before every CPU has flushed | F2: `Slots::replace` changes a slot and hands the old page to the `Shootdown`, and there's no other way to change one |
 | A shared page that two threads repair | F2, in `Space::resolve`: it holds the layout lock alone (section 4, item 1). The signature stays |
 
 *Checked by* a draft of F3's and F5's bodies, which isn't in the tree. A signature over a `todo!` compiles even if nobody could ever write its body: one of F0's own had to return a `Killed`, which only `carrick-sync` can make. With the draft, everything below still builds. Every launch in it goes through a container, and is queued as the last spinlock opens, and the 30 tests of `fake_kernel` and `jobs` pass. No fork has run, because `Space::duplicate` is F2's.
@@ -244,43 +244,35 @@ impl<S: Sys> Cx<'_, S> {
 
 ### F2 A page that two processes share (B)
 
-*Files:* `carrick-mem/src/{space,tables,frames,transfer}.rs`; `carrick-ladder/kernel/space_tests.rs`, `tests/fake_memory.rs`.
+*Files:* `carrick-mem/src/{space,tables,frames,transfer}.rs`; `carrick-ladder/kernel/shared_tests.rs`, `tests/fake_memory.rs`. **Built.** #4596 has the reasons, every state of a page, and each meeting of two CPUs.
 
 ```rust
-/// What a program may do with a page now. The only function that decides it: `map`, `protect`, `resolve` and `duplicate` all ask here.
-fn rights_now<S: Sys>(mapping: Rights, page: &PageSlot<S>) -> Rights;      // no write while anybody else counts the page
+/// What a program may do with this page now. `Tables::fill` and `Tables::change` ask it whenever they write an entry, and nobody else writes one.
+fn rights_now<S: Sys>(mapping: Rights, page: &PageSlot<S>) -> Rights;      // no write while anybody else has the page
 impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageSlot<S>; }
 ```
 
-- **`duplicate`** takes the layout lock alone. It takes write access away from every private page, flushes once, waits, and only then shares the pages. The child gets the same mappings, a set of pages of its own for each of the parent's sets, and empty page tables. If memory runs out, the half-made child is dropped, and the parent's next writes simply fault.
-- **`protect` and `show` have to change.** Today they give an entry exactly the rights that were asked for *(code)*. Once pages are shared, a child's `mprotect` would let it write into its parent's page. The old carrick had that bug (#3121).
-- **A write to a shared page,** with the layout lock held alone: take the old entry out, flush, wait, copy, put the new page into the set, fill the entry. An entry never goes straight from one page to another. Section 4, item 1 has the reason for "alone".
-- **If nobody else has the page any more,** the entry only gets its right back, with a flush.
-- **If the entry already allows the access, `resolve` changes nothing and says `Ok`.** An Arm CPU may refuse what another CPU has just mapped (T6's note in D7).
+- **`duplicate`** takes the layout lock alone, and all its memory before it changes anything. It takes write access away from every private page, flushes once, waits, and only then shares the pages. The child gets the same mappings, a set of pages of its own for each of the parent's sets, and empty page tables. If memory runs out, the parent is as it was: no flush, and no faults afterwards.
+- **An entry's rights** come from `rights_now`, page by page, in `map`, in `protect` and in a repair. So a child's `mprotect` can't let it write into its parent's page. The old carrick had that bug (#3121). Where a child has no page tables yet, `protect` makes no entry, and the first touch does.
+- **A write to a shared page,** with the layout lock held alone: take a frame and the page tables that are missing, copy the page, take the old entry out, flush, wait, fill in the new one. The slot changes in the same step in which the old page goes to the `Shootdown`, and there is no other way to change it. An entry never goes straight from one page to another. Section 4, item 1 has the reason for "alone".
+- **If nobody else has the page any more,** it's the same without the copy.
+- **If the entry already allows the access, `resolve` changes nothing and says `Ok`.** An Arm CPU may refuse what another CPU has just mapped (T6's note in D7), so there's a barrier for the kernel's own copy.
 - **A copied page that may be executed** is published as code before it is filled in.
-- **The kernel's own copies repair pages too.** After a fork the child's page tables are empty and the parent's pages can't be written. Today `Transfer` tries a refused copy once more and then says `Fault` *(code)*, which a program sees as EFAULT. So a child couldn't `write` a text that it hasn't touched, and `wait4` couldn't put a status into a page that is still shared. From here on, a copy that the CPU refuses calls `resolve` for the page where it stopped, and goes on from there. Only what `resolve` refuses is an error, and `Fault` still says how much was copied before. A fork may take the page away again before the CPU is back at it. Then the copy asks again. 2.1 closes that gap.
+- **The kernel's own copies repair pages too.** After a fork the child's page tables are empty and the parent's pages can't be written, so without that a child couldn't `write` a text that it hasn't touched, and `wait4` couldn't put a status into a page that is still shared. A copy that the CPU refuses repairs the page where it stopped, and the CPU copies up to its end in the same hold. No fork gets in between. Only what can't be repaired is an error, and `Fault` still says how much was copied before.
 
 *In this first cut* a page that was never touched is still made by `map`, as today. That is 2.1's.
 
-*Tests, on both real machines and on the fake CPU:* `a_child_sees_what_was_there`, `both_write_and_neither_sees_it`, `the_last_one_keeps_the_page` (no copy, counted), `a_right_never_opens_a_shared_page`, `a_fork_without_memory_leaves_the_parent` (at each allocation), `a_fork_beside_a_writer`, `two_cpus_break_one_page`, `a_reader_never_sees_the_old_page`, `a_copied_page_runs_its_own_code` (arm64), `a_fork_gives_back_every_frame`, `a_child_writes_from_a_page_it_never_touched`, `a_status_goes_into_a_shared_page` (and the other side still reads what was there).
+*Tests, on both real machines and on the fake CPU:* `a_child_sees_what_was_there`, `both_write_and_neither_sees_it`, `each_step_costs_what_it_must`, `the_last_one_keeps_the_page`, `a_right_never_opens_a_shared_page`, `a_child_opens_what_it_never_touched`, `a_cut_mapping_forks_its_pages_once`, `a_fork_gives_back_every_frame`, `a_child_writes_from_a_page_it_never_touched`, `a_status_goes_into_a_shared_page`. *With two CPUs or three,* which really meet in every round: `a_fork_beside_a_writer`, `two_forks_of_one_space`, `two_cpus_break_one_page`, `a_reader_never_sees_the_old_page`, `an_old_page_goes_after_the_flush`, `parent_and_child_write_at_once`, `a_fork_beside_a_copy`, `a_copy_finds_what_another_cpu_has_mapped`. *Only on the fake CPU:* `a_fork_without_memory_leaves_the_parent`, `a_kill_ends_a_fork_within_a_turn`, `a_repair_without_memory_changes_nothing`, `a_copied_page_runs_its_own_code`, `a_child_runs_code_that_it_never_touched`, `no_memory_for_a_page_ends_the_program`. *Under Miri:* `the_last_owner_sees_what_the_others_did`. *Two models* check the rule, and not the code: `carrick-mem/tests/shared_page.rs` and `shared_count.rs`.
 
-| Planted | Caught by |
-|---|---|
-| `SharesBeforeTheFlush` | `a_fork_beside_a_writer` |
-| `ProtectOpensSharedPages` | `a_right_never_opens_a_shared_page` |
-| `BreaksBesideAnother`: the layout lock is only shared | `two_cpus_break_one_page` |
-| `BreakDoesntFlush` | `a_reader_never_sees_the_old_page` |
-| `RaisedRightDoesntFlush` | `the_last_one_keeps_the_page`, by its count. The fake CPU shows it too |
-| `LastHolderCopies` | the same test, by its count of frames |
-| `CopiedCodeNotPublished` | `a_copied_page_runs_its_own_code`, only on arm64 |
-| `RefusedReadIsAFault`: `Transfer::get` doesn't call `resolve` | `a_child_writes_from_a_page_it_never_touched` |
-| `RefusedWriteIsAFault`: `Transfer::put` doesn't | `a_status_goes_into_a_shared_page` |
+*Planted:* `carrick-mem/src/mistakes.rs` has them, from `ACopyTriesOnce` to `ACopyKeepsTheOldPage`. Two of the plan's names are gone. `RefusedReadIsAFault` and `RefusedWriteIsAFault` are one line of code, `ACopyTriesOnce`, with a test for each direction. `SharesBeforeTheFlush` harms nobody as long as the flush comes before `duplicate` returns, because nobody has the child until then. `ForkDoesntFlush` does.
 
-*It checks itself:* no entry allows a write to a page that anybody else counts. A test build looks whenever the lock on the page tables opens.
+*It checks itself:* no entry allows a write to a page that anybody else counts. A test build looks at every entry after each fork. Later ones can't be wrong, because `Tables` works out the rights itself.
 
-*Exact counts:* a fork makes 1 flush. A write afterwards makes 1 fault and 1 new frame, and 1 more flush if its old entry was still there (section 4, item 2).
+*Exact counts, as faults, flushes and copies:* a fork makes 1 flush, and none if no entry could be written since the last one. A parent's write to a shared page costs 1, 1, 1. A child's first touch costs 1, 0, 1 if it's a write and 1, 0, 0 if it's a read. The last one that has a page pays 1, 1, 0, or 1, 0, 0 without an entry.
 
-*Done when* these pass, and `rewrite`'s pattern has been measured on both machines for section 4, item 3.
+*Time:* `a_big_space_is_written_again` prints it, for a program that writes to each of 6,000 pages after a fork.
+
+*How long it holds the lock:* a fork has the layout lock from its first page to its last. On nested KVM that took 20 ms for 1 GiB of touched pages, about as long as on Linux there. #4596 has the numbers. Another thread that needs the lock waits for so long. A kill doesn't: before each 64 pages, and before each mapping, `duplicate` looks for one, and stops with `NoFork::Killed`. What it has changed by then is flushed. The new space goes, and a page that has lost the right to write gets it back at the next write.
 
 ### F3 A second process, and the container that both are in (C)
 
@@ -357,7 +349,7 @@ enum Got { Child(Pid, WaitStatus), Nobody }                // `Nobody` is ECHILD
 - **The order of an exit:** let go of the files and run what that leaves behind; then `FamilyL`; then the status goes into the parent's gate, which grants its wait. `LastOut` and `drain_here` allow that already *(code)*.
 - **A number is free again only after the wait that took it has returned under `FamilyL`.** The grant itself holds the later `ObjectL`, so it can't do that.
 
-*Tests, on both machines:* `the_first_child`, a hundred machines one after another. `a_child_that_ends_first`, `a_wait_that_comes_first`, `a_wait_without_children`. *Planted:* `StatusBeforeTheFiles`, `NobodyIsForgotten` (a wait with no child left sleeps for ever), `NumberStaysTaken`.
+*Tests, on both machines:* `the_first_child`, a hundred machines one after another. `a_child_that_ends_first`, `a_wait_that_comes_first`, `a_wait_without_children`. *On the fake CPU:* `no_memory_for_a_childs_write`. Only a child has page tables that are still empty, so only there can `write` run out of memory. F2 ends the program then, and no test shows that yet. *Planted:* `StatusBeforeTheFiles`, `NobodyIsForgotten` (a wait with no child left sleeps for ever), `NumberStaysTaken`.
 
 *Yardstick:* `first_child`, in all the forms that DOOR asks for and that this slice has: as the first process, and in a forked child.
 
@@ -419,7 +411,7 @@ A list like that is in the crates too: `carrick-kernel/src/mistakes.rs` had 38. 
 
 Counts and names must be the same, but for step 3's new file for `poll`, which has no tests. The comparison first has to notice a test that we took out, a mistake that we took out, and one that we renamed. Then every mistake is planted, the Miri ones too, and each is caught. The pull request shows the counts. No list is committed.
 
-**What a new syscall family needs.** The door can't do without its lists: `Call` is matched in full, so a call without a place doesn't build. So **one small pull request by the keeper gives the family its place,** as F1 did for this slice: its calls in `Call` with both CPUs' numbers, their lines in `door.rs`, its part in `LinuxProcess` and `LinuxThread`, and its own empty files for code, mistakes, tests and programs. All its calls answer "unwritten". From then on the family edits only its own files.
+**What a new syscall family needs.** The door can't do without its lists: `Call` is matched in full, so a call without a place doesn't build. So **one small pull request by the keeper gives the family its place,** as F1 did for this slice: its calls in `Call` with both CPUs' numbers, their lines in `door.rs`, its part in `LinuxProcess` and `LinuxThread`, and its own files for code, mistakes, tests and programs, which are empty but for the declaration of each call's arguments (`SLICES.md`, 1.5b). All its calls answer "unwritten". From then on the family edits only its own files.
 
 ### 2.1 Pages that come when they are touched (B)
 
@@ -428,7 +420,7 @@ Counts and names must be the same, but for step 3's new file for `poll`, which h
 - **`map` takes addresses, and no memory for pages.** A page's place is empty until the first touch. The table of 512 places, too, comes with the first touch in its 2 MiB. `mmapcage` reserves 8 GiB, and its tables alone would take 16 MiB otherwise.
 - **`PROT_NONE` is a private mapping without rights,** not `Mapped::Reserved`, because a program may open it later with `mprotect`. Today `Reserved` refuses that *(code)*.
 - **Nothing is allocated under a lock.** `resolve` looks, lets go, takes what was missing, and looks again. Each round follows an allocation that worked.
-- **A copy that the CPU refuses is made while the page is held.** F2 repairs the page and lets the CPU try again, so a fork by another thread can come in between, again and again. This replaces that. `Transfer` makes the page present and moves the bytes through the kernel's own window, with the layout lock held and no spinlock:
+- **A copy into another space is made while the page is held,** as F2 does it for the CPU's own copies. `Transfer` makes the page present and moves the bytes through the kernel's own window, with the layout lock held and no spinlock:
 
 ```rust
 /// Calls `f` with the program's page at `va`. No fork, no unmap and no repair can get in between. `f` only moves bytes.
@@ -509,6 +501,8 @@ pub(crate) struct WriteEnd<S: Sys>(Ref<Pipe<S>>);
 
 - **Bytes leave the pipe only after they have been copied out.** So a page that has to be repaired, or a kill in the middle, loses none. It is the pattern of T6's `Outgoing` *(code)*, in both directions.
 - **Nobody holds a spinlock while bytes move.** `copying_in` and `copying_out` keep others out, and every way out clears them.
+- **A writer has its turn before it waits for room,** as in a stream (`Stream::turn`, #4623). A gate lets anyone go who finds what they want. So short writes could go past one of 4,096 bytes for ever. *One thing differs, seen on Linux 7.0:* a write of 5 bytes goes past one of 4,096 that sleeps, if the pipe's last page has room for them. With a turn it waits until somebody reads.
+- **A write of up to 4,096 bytes goes in whole or not at all,** also if it runs into a hole: EFAULT, and nothing is in the pipe *(seen on Linux 7.0, also if the pipe wasn't empty)*. With `O_NONBLOCK` it is EAGAIN if there isn't room for all of it, or if somebody else has the turn: `Gate::try_now`, and never a turn without room.
 - **A pipe that nobody reads** answers EPIPE. The signal that goes with it comes with 2.7.
 - `O_NONBLOCK`, `F_GETPIPE_SZ` and `F_SETPIPE_SZ` as in pipe(7).
 
@@ -571,7 +565,7 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 
 *Files:* `carrick-cpu-model/src/lib.rs`, `carrick-cpu-x86/src/note.rs`, `carrick-cpu-arm64/`, `carrick-bare`.
 
-- **UMIP** is shown to programs and switched on where the host has it. Today it is in neither the table nor `CR4` *(code)*.
+- **UMIP** is shown to programs and switched on where the host has it. Each CPU does that as it starts: a CPU without it refuses the bit, so it can't be among the kernel file's first registers. On a host without it a program can read where the tables are, as on any kernel. With it, the five instructions are a fault. Real Linux makes up answers for them instead, and that is the personality's job (#4645).
 - **A page that another CPU has just mapped:** a row in which one CPU maps and another touches at once, a million times on the m4. The answer is F2's.
 - **Address-space ids: not yet.** Every switch drops the whole space today, on both CPUs *(code)*. That is right for any number of processes. D7 lists the ids as part of this slice, but they only make it faster. Section 4, item 4.
 
@@ -609,11 +603,11 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 
 ## 4. What must be decided or measured first
 
-**1. How two threads repair the same shared page. This is the most serious gap I found in the design.** To break a shared page, the old entry must go, every CPU must flush, and only then may the new page come. Nobody may wait for a flush under a spinlock (D4.5). So for a moment no spinlock protects the page. `core.md` 6.3 had a state for that, `Busy`. D4.5's slot has no room for it *(code)*, and the only repair that D5 traces holds the layout lock *shared*. Two threads that write to one page can then both copy it. One thread's writes are lost, or the kernel stops on its own check that an entry never goes from one page to another. In this slice each program has one thread, **so everything would pass, and slice 4 would find it.** *My recommendation:* a repair of a shared page holds the layout lock alone, and looks again once it has it. That needs no new state and no new kind of waiter. If slice 4's counts show threads queueing there, a `Busy` place in the slot can replace it inside `carrick-mem`.
+**1. How two threads repair the same shared page. This is the most serious gap I found in the design.** To break a shared page, the old entry must go, every CPU must flush, and only then may the new page come. Nobody may wait for a flush under a spinlock (D4.5). So for a moment no spinlock protects the page. `core.md` 6.3 had a state for that, `Busy`. D4.5's slot has no room for it *(code)*, and the only repair that D5 traces holds the layout lock *shared*. Two threads that write to one page can then both copy it. One thread's writes are lost, or the kernel stops on its own check that an entry never goes from one page to another. In this slice each program has one thread, **so everything would pass, and slice 4 would find it.** *My recommendation:* a repair of a shared page holds the layout lock alone, and looks again once it has it. That needs no new state and no new kind of waiter. If slice 4's counts show threads queueing there, a `Busy` place in the slot can replace it inside `carrick-mem`. *(F2 is built so.)*
 
-**2. The predicted count of a fork is wrong.** D7 says "1 flush, and 1 new frame for each page written afterwards". But the parent's old entries are still there without write access, and changing an entry that was there needs a flush (T3b, with both CPU makers' manuals). So each page that the parent writes costs a flush of its own. `rewrite` makes 16,384 of them in each round. *The alternative:* the fork removes the entries. Then a write needs no flush, but every page that the parent only reads faults once. *I'd lower the rights, as `core.md` 6.5 does, and count both.* If `rewrite` is over twice Docker's time, try the other.
+**2. The predicted count of a fork is wrong.** D7 says "1 flush, and 1 new frame for each page written afterwards". But the parent's old entries are still there without write access, and changing an entry that was there needs a flush (T3b, with both CPU makers' manuals). So each page that the parent writes costs a flush of its own. `rewrite` makes 16,384 of them in each round. *The alternative:* the fork removes the entries. Then a write needs no flush, but every page that the parent only reads faults once. *I'd lower the rights, as `core.md` 6.5 does, and count both.* If `rewrite` is over twice Docker's time, try the other. *(F2 lowers the rights and counts both.)*
 
-**3. Copies: the CPU's own first, or only while the page is held.** The design wants this measured before the first page is repaired, with `carrick-bare`'s row `copies`. **Nobody has written that row** *(code: `copies.rs` tests where a copy stops)*, and the bare guest has no mappings to hold. The design also compares with the wrong thing: it expects held copies to queue behind the one kernel lock, because `core.md` copies under the lock on the page tables. The layout lock is enough: a fork, an unmap and a repair all need it alone. So bytes can move with no spinlock held. *My recommendation:* build the held path in 2.1, which needs it anyway for other spaces, and for refused copies beside a fork. (F2 only repairs the page and tries again.) Measure it there against the CPU's own, with 1 byte and 64 KiB, on 1, 4 and 8 CPUs. Keep D6.1's rule: if held copies are within 20% everywhere, the first try goes. I expect it to stay, because a held copy takes the kernel lock twice for each page *(inferred)*.
+**3. Copies: the CPU's own first, or only while the page is held.** The design wants this measured before the first page is repaired, with `carrick-bare`'s row `copies`. **Nobody has written that row** *(code: `copies.rs` tests where a copy stops)*, and the bare guest has no mappings to hold. The design also compares with the wrong thing: it expects held copies to queue behind the one kernel lock, because `core.md` copies under the lock on the page tables. The layout lock is enough: a fork, an unmap and a repair all need it alone. So bytes can move with no spinlock held. *My recommendation:* build the held path in 2.1, which needs it anyway for other spaces, and for refused copies beside a fork. *(F2 has it for refused copies already.)* Measure it there against the CPU's own, with 1 byte and 64 KiB, on 1, 4 and 8 CPUs. Keep D6.1's rule: if held copies are within 20% everywhere, the first try goes. I expect it to stay, because a held copy takes the kernel lock twice for each page *(inferred)*.
 
 **4. Three things that are only faster. Measure before building.**
 
@@ -654,9 +648,9 @@ With one kernel lock, each lock hold is one step. What can go wrong lies between
 | **2** | Two CPUs break the same page | One copy, and both writes are in it | Fake, Real: F2 |
 | **3** | A repaired page beside another CPU's old entry | Once the writer goes on, nobody reads the old page | Fake: F2 |
 | **4** | A right that comes back beside a CPU that still has the weaker one | Its fault ends with `Ok`, and not in a loop: it waits for the layout lock, and so for the flush | Fake: F2 |
-| **5** | Parent and child break one page at once; the count falls to 1 during the copy | Nobody writes into a page that another still reads. The one who sees 1 also sees all that the others did | **Model:** the count alone, `fetch_sub(Release)` beside the load in `is_shared`. Planted: that load is relaxed |
-| **6** | Fork beside a kernel copy into the page | The bytes are in the parent's page, whole, and in the child's only if they came before | Fake: 2.1. A copy after the fork: F2 |
-| **7** | A page mapped just now, touched by another Arm CPU | At most one more fault, never SIGSEGV | Fake, and a million times on the m4: 2.9 |
+| **5** | Parent and child break one page at once; the count falls to 1 during the copy | Nobody writes into a page that another still reads. The one who sees 1 also sees all that the others did | **Model:** the count alone, `fetch_sub(Release)` beside the load in `is_shared`. The same in the code under Miri: F2. Planted: that load is relaxed |
+| **6** | Fork beside a kernel copy into the page | The bytes are in the parent's page, whole, and in the child's only if they came before | Fake, Real: F2 |
+| **7** | A page mapped just now, touched by another Arm CPU | At most one more fault, never SIGSEGV | Fake: F2, for the kernel's own copy too. A million times on the m4: 2.9 |
 | **8** | A freed frame in another process, beside an old translation | Nobody reads or writes it through the old one | Fake: F2, with the poison |
 | **9** | Fork beside a kill of the parent | No child without its parent's death being seen, and no child that the kill missed | **Model:** `commit`, `end` and the link, at each order. Real: F3 |
 | **10** | Fork beside the container's end | The child is in it and dies, or never was | **Model,** the same one. Real: `init` |

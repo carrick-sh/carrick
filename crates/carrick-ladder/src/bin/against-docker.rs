@@ -121,7 +121,8 @@ fn on_carrick(kernel: &System, spec: &Spec) -> Run {
         let machine = Machine::builder(kernel.clone()).cpus(CPUS);
         let machine = machine.start(LIMIT).expect("a machine");
         let launch = LaunchSpec {
-            stdout: Stdio::Captured { most: 1 << 27 },
+            // As in Docker, where `times` reads a pipe.
+            stdout: Stdio::Piped,
             ..launch(spec, &[])
         };
         let (start, busy) = (Instant::now(), cpu_time());

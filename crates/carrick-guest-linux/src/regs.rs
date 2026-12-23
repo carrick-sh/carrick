@@ -3,9 +3,10 @@
 //! On x86-64 Linux, a program can also make a 32-bit call, with `int 0x80`. Here that is a fault: the CPU
 //! layer lets a program through no gate but the breakpoint's.
 use crate::Arg;
-use carrick_arch::UserRegs;
+use carrick_arch::{Arch, UserRegs};
 use carrick_elf::Machine;
 use carrick_linux_abi::{Answer, Call, Cpu};
+use carrick_mem::Sys;
 use core::ffi::CStr;
 
 pub trait LinuxRegs: UserRegs {
@@ -19,11 +20,15 @@ pub trait LinuxRegs: UserRegs {
     fn call(&self) -> (Call, [Arg; 6]);
     fn answer(&mut self, a: Answer);
 }
+/// The one that a program of this machine runs on.
+pub(crate) type CpuOf<S> = <<<S as Sys>::A as Arch>::Regs as LinuxRegs>::Cpu;
+
 #[cfg(any(target_arch = "x86_64", not(target_os = "none")))]
 impl LinuxRegs for carrick_cpu_x86::Regs {
     type Cpu = carrick_linux_abi::X86_64;
     const MACHINE: Machine = Machine::X86_64;
     const PLATFORM: &'static CStr = c"x86_64";
+    #[inline]
     fn call(&self) -> (Call, [Arg; 6]) {
         let args = [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9];
         carrick_linux_abi::x86_64::call(self.rax, args.map(Arg::new))
@@ -37,6 +42,7 @@ impl LinuxRegs for carrick_cpu_arm64::Regs {
     type Cpu = carrick_linux_abi::Aarch64;
     const MACHINE: Machine = Machine::AARCH64;
     const PLATFORM: &'static CStr = c"aarch64";
+    #[inline]
     fn call(&self) -> (Call, [Arg; 6]) {
         let [x0, x1, x2, x3, x4, x5, _, _, x8, ..] = self.general;
         let args = [x0, x1, x2, x3, x4, x5];

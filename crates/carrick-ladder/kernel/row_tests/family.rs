@@ -3,7 +3,7 @@
 use super::*;
 use carrick_kernel::ForkReady;
 use carrick_ladder::{
-    hoard::{ENOUGH, Hoard, SIZES},
+    hoard::{ENOUGH, Free, Hoard, SIZES},
     toy::{EXIT, PASS, ToyRegs},
 };
 use carrick_mem::NoFork;
@@ -529,17 +529,17 @@ impl KinThread {
         let mut all = Hoard::<Machine>::new(&mut cx.at, record().ram_len);
         // First without frames. There are enough pieces of the heap, and no stack.
         let mut frames = 0;
-        all.leave(&mut cx.at, frames, Some(0), None);
+        all.leave(&mut cx.at, Free::Apart(frames), Some(0), None);
         while self.fork_or_fail(cx).is_some() {
             frames += 1;
-            all.leave(&mut cx.at, frames, Some(0), None)
+            all.leave(&mut cx.at, Free::Apart(frames), Some(0), None)
         }
         // Then without pieces, of any size. One that is missing isn't missed if there is a frame to cut.
         let mut places = 0_u64;
         for frames in 0..=frames {
             for size in 0..SIZES {
                 for few in 0..ENOUGH {
-                    all.leave(&mut cx.at, frames, Some(1), Some((size, few)));
+                    all.leave(&mut cx.at, Free::Apart(frames), Some(1), Some((size, few)));
                     let Some(place) = self.fork_or_fail(cx) else {
                         break;
                     };

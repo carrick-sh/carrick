@@ -5,7 +5,7 @@
 //! nothing is on its way to one, only the host can go on, and [`Host::next_request`] says so.
 //!
 //! It remembers what the kernel has asked for, and a request that breaks a rule of the protocol ends the test.
-use super::{FakeCpu, Machine, Power, Setup, book::Book, here, machine, threads};
+use super::{Machine, Power, Setup, book::Book, here, machine, place, threads};
 use carrick_arch::*;
 use carrick_machine::{counts, crashes};
 use carrick_wire::{
@@ -42,7 +42,7 @@ pub(super) struct Inbox {
 }
 
 impl Host {
-    /// Starts a machine as [`FakeCpu::boot`] does, and doesn't wait for its end.
+    /// Starts a machine as [`FakeCpu::boot`](super::FakeCpu::boot) does, and doesn't wait for its end.
     pub fn boot(setup: Setup, main: fn(&'static BootRecord, CpuId) -> !) -> Host {
         let (machine, _) = threads::start(setup, main, true);
         Host { machine }
@@ -206,6 +206,15 @@ impl Host {
         from.copy_to(&mut to);
         to
     }
+    /// What a `Send` has for the host now, behind the bytes that it took already. The program may write more meanwhile.
+    pub fn waiting(&self, send: &Asked, taken: usize) -> Vec<u8> {
+        let Request::Send { ring, first, .. } = send.request else {
+            panic!("it sends nothing: {send:?}")
+        };
+        let slot = self.machine.slot(send.slot);
+        let piece = slot.waiting(ring, first + taken as u64);
+        self.bytes(piece.expect("no more than the ring holds"))
+    }
     /// How often a CPU has rung for the host.
     pub fn bells(&self) -> u64 {
         self.machine.power().inbox.bells
@@ -297,7 +306,7 @@ impl Machine {
         self.hosted.get().expect("this kernel has no host")
     }
     fn table(&self) -> &'static SlotTable {
-        let table = FakeCpu::window(Frame(self.record().slots / PAGE as u64));
+        let table = place(Frame(self.record().slots / PAGE as u64));
         // SAFETY: the loader put it at the start of a page, for ever, and all its uses are atomic.
         unsafe { table.cast().as_ref() }
     }

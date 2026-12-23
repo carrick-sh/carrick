@@ -1,5 +1,5 @@
 //! How `kernel/memory.rs` starts and ends.
-use crate::{code_tests, cx::Cx, load_tests, memory_tests, space_tests};
+use crate::{code_tests, cx::Cx, load_tests, memory_tests, shared_tests, space_tests};
 use carrick_arch::{Arch, CpuId, Frame, Gpa, HaltCode, PAGE};
 use carrick_bare::Shared;
 #[cfg(target_arch = "aarch64")]
@@ -23,7 +23,7 @@ use core::{
 };
 
 static RECORD: AtomicPtr<BootRecord> = AtomicPtr::new(null_mut());
-fn record() -> &'static BootRecord {
+pub fn record() -> &'static BootRecord {
     // SAFETY: `kernel_main` stored it first of all, and nobody writes to it.
     unsafe { &*RECORD.load(Relaxed) }
 }
@@ -50,6 +50,7 @@ fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
     let rows = [
         memory_tests::row,
         space_tests::row,
+        shared_tests::row,
         code_tests::row,
         load_tests::row,
     ];

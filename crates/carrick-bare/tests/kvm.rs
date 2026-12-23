@@ -7,6 +7,7 @@ use carrick_bare::{
 use carrick_kvm::{Kvm, KvmOptions};
 use carrick_machine::{CpuId, HaltCode};
 use std::{
+    arch::x86_64::__cpuid_count,
     env, fs,
     mem::zeroed,
     path::PathBuf,
@@ -312,6 +313,24 @@ fn x86_last_word() {
 #[test]
 fn x86_local_table() {
     passes::<Kvm>(&guest(), opts(), "x86_local_table", 1, 1);
+}
+
+/// `SGDT`, `SIDT`, `SLDT`, `STR` and `SMSW`, on every CPU. Without UMIP on the host the row shows only what a program
+/// sees there, so it says which of the two it was.
+#[test]
+fn a_program_cant_read_the_tables_places() {
+    let kernel = guest();
+    let host_has_it = __cpuid_count(7, 0).ecx & 1 << 2 != 0;
+    for cpus in [1, 2, 4] {
+        let test = "a_program_cant_read_the_tables_places";
+        let end = passes::<Kvm>(&kernel, opts(), test, cpus, 200);
+        let with_umip = end.out[0];
+        println!("{test}: {with_umip} of {cpus} CPUs have UMIP, and the host's: {host_has_it}");
+        assert!(
+            with_umip == u64::from(cpus) || !host_has_it && with_umip == 0,
+            "the host has UMIP ({host_has_it}), and {with_umip} of {cpus} CPUs show it: {end}"
+        );
+    }
 }
 
 #[test]

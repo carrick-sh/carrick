@@ -206,6 +206,7 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
         asm!("wrgsbase {}", in(reg) cpu);
         asm!("xsetbv", in("ecx") 0, in("eax") Extra::PARTS as u32, in("edx") 0);
     }
+    segments::hide_tables();
     // After `segments::load` and `wrgsbase`, because `holds` asks `here()` which CPU this is.
     crash::holds(
         record

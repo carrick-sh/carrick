@@ -1,20 +1,20 @@
-//! Sorts the test programs of the old carrick (`conformance-probes/` on `main`) by the first slice of
+//! Sorts the test programs of the old carrick (`conformance-probes/` on `old`) by the first slice of
 //! `docs/design/DESIGN.md` that has every call and every file they use.
 //!
 //! It builds each program, traces it once, and runs it many times in a container. What it measures goes to
 //! `linux-tests.json`. What a person decided stays in `linux-tests-notes.json`. `docs/design/linux-tests.md` shows both.
 //!
-//! Linux only. It needs Docker, `strace`, and a clean checkout of `main` for `--probes`, not under `/tmp`:
+//! Linux only. It needs Docker, `strace`, and a clean checkout of `old` for `--probes`, not under `/tmp`:
 //!
 //! ```text
-//! cargo run --release -p carrick-ladder --bin sort_probes -- --probes ../main/conformance-probes
+//! cargo run --release -p carrick-ladder --bin sort_probes -- --probes ../old/conformance-probes
 //! ```
 //!
 //! | Option | |
 //! |---|---|
 //! | `--only NAME,NAME` | Measure only these again, and keep the other rows |
 //! | `--render-only` | Write the page again, after a note or `DESIGN.md` has changed |
-//! | `--compare-with COMMIT` | Say which programs have changed on `main` since the last run, and fail if any has |
+//! | `--compare-with COMMIT` | Say which programs have changed on `old` since the last run, and fail if any has |
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -173,7 +173,7 @@ mod linux {
 
     #[derive(Clone, Debug, Serialize, Deserialize)]
     struct Report {
-        /// The commit of `main` whose programs these are.
+        /// The commit of `old` whose programs these are.
         commit: String,
         arch: String,
         kernel: String,
@@ -503,7 +503,7 @@ mod linux {
             .find_map(|(slice, files)| files.contains(&file).then_some(slice))
     }
 
-    /// Which programs differ between two commits of `main`, with git's letter for what happened to each.
+    /// Which programs differ between two commits of `old`, with git's letter for what happened to each.
     fn changed_programs(repository: &Path, from: &str, to: &str) -> Result<String, String> {
         let out = Command::new("git")
             .arg("-C")
@@ -2441,8 +2441,8 @@ mod linux {
         let count = |of: &dyn Fn(&Sorted) -> bool| sorted.iter().filter(|p| of(p)).count();
         say("# The old carrick's Linux programs, and when carrick next must run them\n");
         say(&format!(
-            "**carrick runs Linux programs in a virtual machine of their own.** The old carrick is on the branch `main`. *carrick next* is \
-             the new one, written from the start on the branch `next`. It is built in steps, and `DESIGN.md` calls them *slices*. Each slice \
+            "**carrick runs Linux programs in a virtual machine of their own.** The old carrick is on the branch `old`. *carrick next* is \
+             the new one, written from the start on the branch `main`. It is built in steps, and `DESIGN.md` calls them *slices*. Each slice \
              can run more programs than the one before.\n\n\
              The old carrick has {} small programs in `conformance-probes/`. Each tries one thing that Linux does, such as a fork or a signal, \
              and prints what it saw. We take them along, because they already know where Linux is surprising. **This page says which slice each \
@@ -2488,10 +2488,10 @@ mod linux {
              A trace doesn't show everything. For example, no call is made for what a program does only on arm64. So a person can write a note, in \
              `crates/carrick-ladder/native/linux-tests-notes.json`, and the note decides. If it puts a program into an earlier slice than the \
              trace does, it must say why.\n\n\
-             The programs are those of `main` at `{}`. Before a slice takes its list from here, this says which have changed since:\n\n\
+             The programs are those of `old` at `{}`. Before a slice takes its list from here, this says which have changed since:\n\n\
              ```text\n\
-             git fetch origin main\n\
-             cargo run -p carrick-ladder --bin sort_probes -- --compare-with origin/main\n\
+             git fetch origin old\n\
+             cargo run -p carrick-ladder --bin sort_probes -- --compare-with origin/old\n\
              ```\n",
             report.commit
         ));

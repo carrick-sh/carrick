@@ -228,6 +228,8 @@ impl Common {
         }
     }
     /// How much of an object's memory lies in front of it.
+    ///
+    /// Bare: a count of bytes.
     fn front(&self) -> usize {
         if self.list.is_some() {
             size_of::<Links>()
@@ -306,6 +308,8 @@ impl<T: Pooled> Pool<T> {
 }
 impl<T> Pool<T> {
     /// How many haven't ended. Exact only when every CPU is idle.
+    ///
+    /// Bare: a count of objects.
     pub fn live(&self) -> usize {
         self.common.live.load(Relaxed)
     }

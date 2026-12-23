@@ -6,9 +6,11 @@ use core::ptr::NonNull;
 struct Link {
     next: Option<NonNull<Link>>,
     before: Option<NonNull<Link>>,
+    /// Bare: a sum over the two links, only to compare with another.
     seal: usize,
 }
 impl Link {
+    /// Bare: a sum over the two links, only to compare with another.
     fn seal(&self) -> usize {
         let at = |link: Option<NonNull<Link>>| link.map_or(0, |link| link.addr().get());
         at(self.next) ^ at(self.before).rotate_left(32) ^ POISON
@@ -68,6 +70,8 @@ impl FreeList {
     }
     /// Shows `each` all that are on the list, and says how many there are. Unlike the others, this doesn't
     /// stop at a broken link.
+    ///
+    /// Bare: a count of pieces.
     pub(crate) fn walk(
         &self,
         mut each: impl FnMut(NonNull<u8>) -> Result<(), &'static str>,
@@ -119,6 +123,8 @@ const WRITTEN: &str = "PAGE: somebody wrote to memory after it was given back";
 ///
 /// # Safety
 /// The `len` bytes from `piece` are the caller's, and both are multiples of 8.
+///
+/// Bare: a count of bytes.
 pub(crate) unsafe fn poison(piece: NonNull<u8>, len: usize) {
     if cfg!(debug_assertions) {
         for i in (0..len).step_by(8) {
@@ -131,6 +137,8 @@ pub(crate) unsafe fn poison(piece: NonNull<u8>, len: usize) {
 ///
 /// # Safety
 /// As for [`poison`], which filled it.
+///
+/// Bare: a count of bytes.
 pub(crate) unsafe fn check_poison(piece: NonNull<u8>, len: usize) {
     if cfg!(debug_assertions) {
         for i in (0..len).step_by(8) {

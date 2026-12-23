@@ -1,6 +1,6 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    First, Kernel, Launch, Personality, Process, ThisCpu, ThreadRole, Trouble, drain_here,
+    First, Kernel, Kill, Launch, Personality, Process, ThisCpu, ThreadRole, Trouble, drain_here,
     trace::{count, trace},
 };
 use carrick_arch::{Arch, Trap, UserRegs, UserVa};
@@ -373,8 +373,14 @@ impl<'a, S: Sys> Cx<'a, S> {
                         }
                     }
                     Err(AccessError::Killed(_)) => {} // it won't go on
+                    Err(AccessError::NoMemory) if wrong!(NoMemoryIsAFault) => {
+                        role.trouble(self, Trouble::Memory { va, access })
+                    }
                     // Whoever needed the page dies of it, until slice 5 picks a better victim.
-                    Err(AccessError::NoMemory) => todo!("slice 2, F2: it ends as `OutOfMemory`"),
+                    Err(AccessError::NoMemory) => {
+                        let process = &self.program.process;
+                        process.end(&mut self.at, Kill::OutOfMemory)
+                    }
                 }
             }
             Trap::Fault(fault) => role.trouble(self, Trouble::Cpu(fault)),
@@ -421,6 +427,8 @@ impl<S: Sys> Exiting<'_, S> {
         self.at.lend()
     }
     /// Uses a reserve of frames that nothing else can. Returns how many bytes were *not* written.
+    ///
+    /// Bare: a count of bytes.
     pub fn put(&mut self, to: UserRange, from: &Racy<'_>) -> usize {
         todo!("slice 4: exit's reserve")
     }
