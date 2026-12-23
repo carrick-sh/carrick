@@ -13,6 +13,9 @@ carrick_wire::mistakes! {
     /// A page is cut into pieces for the heap, and the last one is forgotten.
     CutLosesAPiece => ["carrick-ladder as_many_frames_after_2n_rounds"
         says "PAGE: a piece of the heap got lost"];
+    /// Whoever had a piece of the heap lets go of it, and nobody gives it back.
+    APieceIsForgotten => ["carrick-ladder nothing_is_left_after_a_program"
+        says "pieces of the heap never came back"];
     /// A long run of frames is split, and nobody has the half that was too much.
     SplitLosesAHalf => ["carrick-ladder as_many_frames_after_2n_rounds" says "PAGE: a frame got lost"];
     /// The last count on a frame goes, and nobody gives the frame back.

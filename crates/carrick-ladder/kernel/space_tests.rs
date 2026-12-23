@@ -357,7 +357,7 @@ pub fn a_space_gives_back_every_frame(cx: &mut Cx) {
             0,
             "a frame stayed behind"
         );
-        assert_eq!(out(Count::ObjectMade, Count::ObjectEnded), 0);
+        assert_eq!(out(Count::PieceOut, Count::PieceBack), 0);
         cx.meet();
         cx.round_done();
     }

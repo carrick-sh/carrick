@@ -159,6 +159,12 @@ fn the_idle_check_asks_each_process() {
     let says = "a law of this process's own doesn't hold: (in a process of the rows')";
     assert!(crash.why.contains(says), "{crash:?}");
 }
+#[test]
+fn the_idle_check_looks_at_the_memory() {
+    let crash = machine::stops(&KERNEL, "the_idle_check_looks_at_the_memory", 2);
+    let says = "STACK: a thread used more than 12 KiB of its stack";
+    assert!(crash.why.contains(says), "{crash:?}");
+}
 /// The machine's first thread has number 1. It launches this program after the two that show that every CPU
 /// runs one.
 #[test]

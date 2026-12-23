@@ -540,7 +540,7 @@ fn the_last_ref_ends_at_a_drain_point(cx: &mut Cx) {
         cx.meet();
     }
     cx.meet();
-    assert_eq!(out(Count::ObjectMade, Count::ObjectEnded), 0);
+    assert_eq!(out(Count::PieceOut, Count::PieceBack), 0);
     if cx.cpu.0 == 0 {
         let before = free_frames(cx);
         for _ in 0..200 {
@@ -798,5 +798,5 @@ fn an_empty_space_gives_back_its_root(cx: &mut Cx) {
         0,
         "a table stayed behind"
     );
-    assert_eq!(out(Count::ObjectMade, Count::ObjectEnded), 0);
+    assert_eq!(out(Count::PieceOut, Count::PieceBack), 0);
 }

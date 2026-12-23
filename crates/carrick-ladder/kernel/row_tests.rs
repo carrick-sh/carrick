@@ -163,6 +163,7 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
         "the_idle_check_counts_every_object" => row.the_idle_check_counts_every_object(),
         "the_idle_check_counts_no_object_twice" => row.the_idle_check_counts_no_object_twice(),
         "the_idle_check_asks_each_process" => row.the_idle_check_asks_each_process(),
+        "the_idle_check_looks_at_the_memory" => row.the_idle_check_looks_at_the_memory(),
         "nobody_leaves_idle_during_the_check" => row.nobody_leaves_idle_during_the_check(),
         "a_late_nudge_waits_for_the_check" => row.a_late_nudge_waits_for_the_check(),
         other => panic!("{other} isn't in this kernel file"),
@@ -177,7 +178,7 @@ fn quiet(_: &mut AllIdle<'_, Machine>) {
     );
     for (what, made, gone) in [
         ("frames", Count::FrameOut, Count::FrameBack),
-        ("objects", Count::ObjectMade, Count::ObjectEnded),
+        ("pieces of the heap", Count::PieceOut, Count::PieceBack),
         ("kernel stacks", Count::StackOut, Count::StackBack),
     ] {
         let left = left(made, gone);
@@ -323,7 +324,7 @@ impl Row<'_, '_, '_> {
     /// If it fails, says at which place: how much the launch had got by then.
     fn launch_or_fail(&mut self) -> Option<u64> {
         let stacks = left(Count::StackOut, Count::StackBack);
-        let got = || total(Count::ObjectMade) + total(Count::FrameOut);
+        let got = || total(Count::PieceOut) + total(Count::FrameOut);
         let before = got();
         let does = Does::End(StartError::BadProgram).words();
         let Ok(payload) = Bytes::new(self.at, bytes_of(&does)) else {
@@ -342,7 +343,7 @@ impl Row<'_, '_, '_> {
             }
             Err(why) => {
                 assert_eq!(why, StartError::NoMemory);
-                Some(1 + got() - before)
+                Some(got() - before)
             }
         }
     }
@@ -505,6 +506,15 @@ impl Row<'_, '_, '_> {
         shared().out[1].store(met.into(), Relaxed);
         // The host may hold a CPU up, and it goes to sleep too late. But not every other time.
         assert!(met > rounds() / 2, "they met only {met} times");
+    }
+    /// Everybody who waits does so rightly, but some thread has nearly filled its stack.
+    fn the_idle_check_looks_at_the_memory(&mut self) {
+        let stacks = &Machine::memory().stacks;
+        let stack = stacks.take(self.at).expect("a stack");
+        // SAFETY: as deep as 12 KiB and one word. It is ours, and nobody runs on it.
+        unsafe { stack.lowest().add(PAGE - 8).cast().write(7_u64) };
+        stacks.give(&mut self.at.lend(), stack);
+        self.wait_for_turn(NOBODYS)
     }
     /// Somebody tells a thread something, and the interrupt is late: the thread has heard it by itself, and its CPU
     /// sleeps. So that CPU wakes, though nobody has taken it off the list of those that sleep. And just then

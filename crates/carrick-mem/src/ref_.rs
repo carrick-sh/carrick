@@ -10,7 +10,7 @@ use crate::{
 };
 use carrick_arch::PAGE;
 use carrick_sync::{At, Drain, Errand, Keep, LayoutL, Locked, MaySleep};
-use carrick_wire::{Count, check, must, stop, wrong};
+use carrick_wire::{check, must, stop, wrong};
 use core::{
     alloc::Layout,
     cell::Cell,
@@ -88,7 +88,6 @@ impl<T: Pooled> Ref<T> {
             unsafe { live.join(&mut at.lend(), piece.cast()) }
         }
         pool.live.fetch_add(1, Relaxed);
-        (pool.count)(Count::ObjectMade);
         Ok(Ref(place))
     }
 }
@@ -109,7 +108,6 @@ unsafe fn end<T: Pooled>(errand: NonNull<Errand>, at: &mut At<'_, Drain>) {
         inner.as_mut().value.last(at);
         inner.drop_in_place();
         pool.live.fetch_sub(1, Relaxed);
-        (pool.count)(Count::ObjectEnded);
         (pool.give)(at, piece, pool.size)
     }
 }
@@ -195,7 +193,6 @@ struct Common {
     give: unsafe fn(&mut At<'_, Drain>, NonNull<u8>, Size),
     /// Puts an object whose last `Ref` has gone on this CPU's drain list.
     bury: unsafe fn(NonNull<Errand>),
-    count: fn(Count),
     live: AtomicUsize,
 }
 impl Common {
@@ -223,7 +220,6 @@ impl Common {
                 // use, and it stays until its errand has run.
                 unsafe { S::drain_list(|list| list.push(errand)) }
             },
-            count: S::count,
             live: AtomicUsize::new(0),
         }
     }

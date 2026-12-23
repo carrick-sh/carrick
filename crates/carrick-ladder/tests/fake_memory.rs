@@ -189,11 +189,11 @@ const MAKERS: [(&str, Make); 5] = [
         Bytes::<Fake>::new(at, &[1; 5 * PAGE]).map(drop)
     }),
 ];
-/// What is out: frames, objects and stacks.
+/// What is out: frames, pieces of the heap and stacks.
 fn left() -> [u64; 3] {
     [
         out(Count::FrameOut, Count::FrameBack),
-        out(Count::ObjectMade, Count::ObjectEnded),
+        out(Count::PieceOut, Count::PieceBack),
         out(Count::StackOut, Count::StackBack),
     ]
 }

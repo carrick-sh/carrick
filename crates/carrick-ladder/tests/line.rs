@@ -70,11 +70,11 @@ fn stop(machine: Machine) -> Counts {
         .shutdown_counted(Duration::ZERO)
         .expect("both CPUs halt")
 }
-/// How many frames, objects and kernel stacks are still out in the end.
+/// How many frames, pieces of the heap and kernel stacks are still out in the end.
 fn left(counts: &Counts) -> [u64; 3] {
     [
         (Count::FrameOut, Count::FrameBack),
-        (Count::ObjectMade, Count::ObjectEnded),
+        (Count::PieceOut, Count::PieceBack),
         (Count::StackOut, Count::StackBack),
     ]
     .map(|(out, back)| counts.kernel[out as usize] - counts.kernel[back as usize])
@@ -120,7 +120,11 @@ fn a_second_program_leaves_no_more_than_the_first() {
             (0..programs).for_each(|_| says_hello(&machine));
             left(&stop(machine))
         };
-        assert_eq!(after(1), after(2), "frames, objects and kernel stacks");
+        assert_eq!(
+            after(1),
+            after(2),
+            "frames, pieces of the heap and kernel stacks"
+        );
     })
 }
 /// Two launches that fail, each in a part of the kernel of its own. Both programs have two streams.

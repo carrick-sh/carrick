@@ -23,6 +23,9 @@ impl StallReport {
             len: 0,
         }
     }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
     pub(crate) fn clear(&mut self) {
         self.len = 0
     }
@@ -61,7 +64,7 @@ impl Display for StallReport {
     }
 }
 
-/// Should anybody have gone on? The first one that it finds is in the report.
+/// Should anybody have gone on, and does the memory add up? The first thing that it finds is in the report.
 pub(crate) fn audit<S: Sys>(idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
     let kernel = idle.kernel;
     idle.each(&kernel.threads, |thread, idle| {
@@ -76,7 +79,7 @@ pub(crate) fn audit<S: Sys>(idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
     idle.each(&kernel.processes, |process, idle| {
         idle.report.clear();
         process.role().audit(idle).inspect_err(|_| {
-            let gap = if idle.report.len == 0 { "" } else { " " };
+            let gap = if idle.report.is_empty() { "" } else { " " };
             idle.report.say(format_args!("{gap}(in "));
             process.role().describe(&mut idle.report);
             idle.report.say(format_args!(")"))
@@ -95,5 +98,8 @@ pub(crate) fn audit<S: Sys>(idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
             "somebody shows an object twice"
         }));
     }
-    Ok(())
+    idle.report.clear();
+    // SAFETY: that's what an `AllIdle` says. No CPU goes to sleep with anything on its drain list, and none makes
+    // a stack now.
+    unsafe { S::memory().check(&mut idle.at()) }.map_err(Finding)
 }

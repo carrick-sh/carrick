@@ -2,9 +2,9 @@
 //! run side by side, and there is no "which kind" to ask.
 use crate::{AllIdle, Cx, Exiting, Finding, LastOut, StallReport, Stream};
 use carrick_arch::{Access, UserFault, UserVa};
-use carrick_mem::{Array, Bytes, NoMemory, Ref, Sys};
+use carrick_mem::{Bytes, NoMemory, Ref, Sys};
 use carrick_sync::{Alerts, At, Top};
-use carrick_wire::{End, PersonalityName, StartError};
+use carrick_wire::{End, MAX_PERSONALITIES, PersonalityName, StartError, must};
 
 pub trait ThreadRole<S: Sys>: Send + Sync {
     /// Every call from every thread comes here (DOOR). `imm` is the number in the instruction.
@@ -42,19 +42,19 @@ pub trait Personality<S: Sys>: Send + Sync {
 
 /// The personalities in one kernel file.
 pub struct Kinds<S: Sys> {
-    kinds: Array<&'static dyn Personality<S>, S>,
+    kinds: [Option<&'static dyn Personality<S>>; MAX_PERSONALITIES],
 }
 impl<S: Sys> Kinds<S> {
     pub(crate) fn new() -> Self {
         Kinds {
-            kinds: Array::new(),
+            kinds: [None; MAX_PERSONALITIES],
         }
     }
     pub(crate) fn find(&self, name: PersonalityName) -> Option<&'static dyn Personality<S>> {
-        self.kinds.iter().find(|kind| kind.name() == name).copied()
+        self.each().find(|kind| kind.name() == name)
     }
     pub(crate) fn each(&self) -> impl Iterator<Item = &'static dyn Personality<S>> {
-        self.kinds.iter().copied()
+        self.kinds.iter().copied().flatten()
     }
     /// Keeps it for ever.
     pub fn add<P: Personality<S> + 'static>(
@@ -62,9 +62,10 @@ impl<S: Sys> Kinds<S> {
         at: &mut At<'_, Top>,
         p: P,
     ) -> Result<(), NoMemory> {
-        self.kinds.reserve(at, 1)?;
-        let p: &'static dyn Personality<S> = S::memory().keep(at, p)?;
-        self.kinds.push(p).or(Err(NoMemory))
+        let place = self.kinds.iter_mut().find(|place| place.is_none());
+        let place = must(place, "a kernel file has too many personalities");
+        *place = Some(S::memory().keep(at, p)?);
+        Ok(())
     }
 }
 

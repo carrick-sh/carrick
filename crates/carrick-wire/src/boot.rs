@@ -3,9 +3,11 @@ use crate::{laid_out, record};
 
 /// Compared for equality: the kernel and the monitor ship together. Raise it with any layout, and, once
 /// a kernel file sends slots, with any number that changes its meaning.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 /// The most CPUs a machine can have.
 pub const MAX_CPUS: usize = 64;
+/// So many personalities may be in one kernel file.
+pub const MAX_PERSONALITIES: usize = 4;
 
 /// One of the machine's CPUs, counted from 0.
 #[repr(transparent)]
@@ -59,7 +61,7 @@ record! {
 }
 const _: () = {
     use core::mem::offset_of;
-    laid_out(size_of::<BootRecord>() == 152 && PROTOCOL == 1);
+    laid_out(size_of::<BootRecord>() == 152 && PROTOCOL == 2);
     laid_out(offset_of!(BootRecord, protocol) == 0 && offset_of!(BootRecord, bytes) == 4);
     laid_out(offset_of!(BootRecord, cpus) == 8);
     laid_out(offset_of!(BootRecord, ram_base) == 16 && offset_of!(BootRecord, ram_len) == 24);
@@ -78,14 +80,14 @@ record! {
         /// The ELF machine number, checked again.
         pub machine: u32,
         /// Unused places have an empty name.
-        pub personalities: [PersonalityName; 4],
+        pub personalities: [PersonalityName; MAX_PERSONALITIES],
         /// What the first instruction expects to find.
         pub registers: [RegisterValue; 12],
     }
 }
 const _: () = {
     use core::mem::offset_of;
-    laid_out(size_of::<KernelNote>() == 264 && PROTOCOL == 1);
+    laid_out(size_of::<KernelNote>() == 264 && PROTOCOL == 2);
     laid_out(offset_of!(KernelNote, protocol) == 0 && offset_of!(KernelNote, machine) == 4);
     laid_out(offset_of!(KernelNote, personalities) == 8 && offset_of!(KernelNote, registers) == 72);
     laid_out(offset_of!(RegisterValue, register) == 0 && offset_of!(RegisterValue, value) == 8);
@@ -116,7 +118,7 @@ impl ElfNote {
 }
 const NOTE_LEN: u32 = 264;
 const _: () = laid_out(size_of::<KernelNote>() == NOTE_LEN as usize);
-const _: () = laid_out(size_of::<ElfNote>() == 20 + 264 && PROTOCOL == 1);
+const _: () = laid_out(size_of::<ElfNote>() == 20 + 264 && PROTOCOL == 2);
 
 record! {
     /// A register's number means something only to a leaf and to the adapters for the same CPU.

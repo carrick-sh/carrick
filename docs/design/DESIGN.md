@@ -91,7 +91,7 @@ Cite them by name in review. *Type* means it doesn't compile. *Check* means the 
 | **NUMBER** | Every id, error code and address has a type of its own, and so has every size that isn't in bytes. What a program or the host sends becomes one at the door, and never travels on as a bare integer. Each type is defined once. In what an embedder builds, each sum says what happens when it doesn't fit | Type: the door's raw argument has no way to read its number, and `Errno` can't be made from one. Lint: `arithmetic_side_effects` |
 | **BYTES** | Nobody slices or indexes into bytes by hand, or reads a number at an offset they worked out. Each record, header and message has one type that knows its layout, and everything else is a cursor that takes typed pieces from the front | Type: `Record` and `Cursor` in `carrick-wire`. A record with a gap doesn't build. Lint: turning bytes into numbers, or back, anywhere else |
 | **STACK** | No kernel stack uses more than 12 of its 16 KiB. No recursion, and no page-sized locals | Test: the idle check reads how deep every stack has ever been. Lint: large frames |
-| **CLEAN** | Nothing is left behind. After 2N rounds of a workload the kernel has as many frames, stacks, objects and slots out as after N | Test: exact, on every workload of the ladder. It counts when the last CPU goes idle: no thread runs then, and every drain list is empty |
+| **CLEAN** | Nothing is left behind. After 2N rounds of a workload the kernel has as many frames, pieces of the heap, stacks and slots out as after N | Test: exact, on every workload of the ladder. It counts when the last CPU goes idle: no thread runs then, and every drain list is empty |
 
 **How a release works.** Locks and turns are closures, so `?` can't skip the release. The few values that must be spent (`Shootdown`, `Runnable`, `Loan`, `OldSpace`, `ForkReady`) have a method that takes `at`. Dropping one stops a checked build: one with debug assertions, which hosted tests have, and the ladder's own kernel. In the product a dropped `Shootdown` finishes on the spot, because a flush and a last count need no token. The others carry an errand of their own, which goes on the drain list.
 
@@ -99,7 +99,7 @@ Cite them by name in review. *Type* means it doesn't compile. *Check* means the 
 
 **How STACK is measured.** `Stacks` fills a new stack with a pattern before its first use, and never again. The deepest use wipes the pattern, and stacks are never unmapped, so the mark lasts as long as the machine. The idle check walks every stack ever mapped, including those in use: a leaf knows where each place is by a sum. Each CPU leaf answers for its own start and trap stacks. No thread pays for this when it ends.
 
-**How CLEAN is counted.** Each CPU counts what it takes and what it gives back (4.1). The difference, summed when every CPU is idle, is what's out. Pages that the kernel's heap keeps for its next object aren't out, because how many it keeps depends on how many threads once ran at the same moment. For those the idle check has a law of its own: used plus spare equals made. All pools take from that one heap, so one place can check them all.
+**How CLEAN is counted.** Each CPU counts what it takes and what it gives back (4.1). The difference, summed when every CPU is idle, is what's out. Of the kernel's heap, each piece that somebody has is counted: an object is one, and so is an entry of a map. The heap's own pages aren't out, because how many it keeps for later depends on how many threads once ran at the same moment. For those the idle check has a law of its own: used plus spare equals made. **It can't see a piece that everybody has forgotten,** because that still counts as used. Only the count of pieces shows it (#4539). What is made with `keep` lives as long as the machine, and isn't counted.
 
 **How BYTES works.** `Record` is a trait of ours beside `Atomics`: numbers in a fixed order, with no gaps, where any bytes are a value. The macro `record!` defines one, and the compiler makes one out of its fields. That proves that it has no others, and that each begins where the one before it ends.
 
@@ -179,7 +179,7 @@ pub enum How { Exited, Faulted, Killed, OutOfMemory }
 // record.rs: one of each per CPU, at the boot record's `trace` and `crash`
 #[repr(C)] pub struct Entry { time: AtomicU64, event: AtomicU32, thread: AtomicU32, a: AtomicU64, b: AtomicU64 }
 #[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; 15], entries: [Entry; 2048] }  // slice 1: `counts` was padding
-pub enum Count { Call, UnknownCall, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, FrameOut, FrameBack, ObjectMade, ObjectEnded, StackOut, StackBack }
+pub enum Count { Call, UnknownCall, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack }
 #[repr(C, align(512))] pub struct CrashRecord {
     text_len: AtomicU32, _pad: AtomicU32, thread: AtomicU64,
     site: [AtomicU64; 5],  // pc, sp, frame, cause, address; all zero for a panic

@@ -748,7 +748,8 @@ impl<A: Arch> Desk<A> {
         }
         let mut idle = AllIdle::new(at.lend(), kernel, waiting);
         if let Err(Finding(what)) = audit(&mut idle) {
-            last_words::<A>(self.crash, format_args!("{what}: {}", idle.report))
+            let gap = if idle.report.is_empty() { "" } else { ": " };
+            last_words::<A>(self.crash, format_args!("{what}{gap}{}", idle.report))
         }
     }
     /// Returns once the thread has left this CPU again.
