@@ -59,15 +59,15 @@ pub fn stop_at_a_hole(cx: &mut Cx) {
                     from.write(new(i));
                     to.write(old);
                 }
-                let (mine, theirs) = (kernel.add(skip), at as *mut u8);
+                let (mine, theirs) = (kernel.add(skip), user(at));
                 let left = if into_program {
-                    A::copy_user(theirs, mine, len)
+                    A::write_user(theirs, mine, len)
                 } else {
-                    A::copy_user(mine, theirs, len)
+                    A::read_user(mine, theirs, len)
                 };
                 assert!(
                     programs::kernel_is_kept_out(),
-                    "kernel flags dirty after copy_user"
+                    "kernel flags dirty after a copy"
                 );
                 let what = (round, into_program, at, len, skip);
                 assert_eq!(left, len - fits, "{what:x?}");
@@ -84,7 +84,9 @@ pub fn stop_at_a_hole(cx: &mut Cx) {
                     } else {
                         old
                     };
-                    assert_eq!(to.read(), want, "{what:x?} byte {i:#x}");
+                    #[expect(clippy::disallowed_methods, reason = "one byte, which assembly wrote")]
+                    let is = to.read();
+                    assert_eq!(is, want, "{what:x?} byte {i:#x}");
                 }
             }
         }

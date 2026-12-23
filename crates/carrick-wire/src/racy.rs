@@ -1,9 +1,10 @@
 //! Memory that a program, another CPU or the host may be writing right now.
 #![expect(
     clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
     reason = "this is where bytes are copied by hand, so that nobody else has to"
 )]
-use crate::{Record, bytes::filled, bytes_of, must};
+use crate::{Record, bytes::filled, bytes_of, check, must};
 use core::{
     cell::Cell,
     marker::PhantomData,
@@ -32,6 +33,8 @@ pub struct Racy<'a> {
     life: PhantomData<&'a Cell<u8>>,
 }
 
+const LENGTHS: &str = "a copy from one length to another";
+
 impl<'a> Racy<'a> {
     /// # Safety
     /// The bytes stay mapped, readable and writable for `'a`. No reference to them exists, except to
@@ -55,12 +58,19 @@ impl<'a> Racy<'a> {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+    /// For the CPU's own copy to and from a program. Whoever uses it says why nobody has a reference
+    /// to what is there.
+    pub const fn as_ptr(&self) -> NonNull<u8> {
+        self.at
+    }
     /// The lengths must match, here and below.
     pub fn copy_to(&self, out: &mut [u8]) {
-        assert_eq!(self.len, out.len());
+        check(self.len == out.len(), LENGTHS);
         let mut i = 0;
         while i < self.len {
-            if let Some(word) = self.view::<AtomicU64>(i) {
+            if let Some(word) = self.view::<AtomicU64>(i)
+                && !crate::wrong!(WordsInPieces)
+            {
                 out[i..i + 8].copy_from_slice(bytes_of(&word.load(Relaxed)));
                 i += 8;
             } else {
@@ -70,7 +80,7 @@ impl<'a> Racy<'a> {
         }
     }
     pub fn copy_from(&self, src: &[u8]) {
-        assert_eq!(self.len, src.len());
+        check(self.len == src.len(), LENGTHS);
         let mut i = 0;
         while i < self.len {
             if let (Some(word), Some(new)) =
@@ -87,7 +97,7 @@ impl<'a> Racy<'a> {
     /// Words arrive together only if both sides line up. If the two overlap, what arrives is some
     /// mix of old and new bytes.
     pub fn move_to(&self, to: &Racy<'_>) {
-        assert_eq!(self.len, to.len);
+        check(self.len == to.len, LENGTHS);
         let mut i = 0;
         while i < self.len {
             if let (Some(from), Some(to)) = (self.view::<AtomicU64>(i), to.view::<AtomicU64>(i)) {

@@ -1,7 +1,7 @@
 //! The CPU's interrupt controller (x2APIC), its timer and its clock.
 use super::{X86, crash, here, read_msr, spaces, write_msr};
 use carrick_arch::{Arch, CpuHead, CpuId, HaltCode};
-use carrick_wire::x86::HOST_VECTOR;
+use carrick_wire::{check, wrong, x86::HOST_VECTOR};
 use core::{arch::asm, sync::atomic::Ordering::*};
 
 const HOST: u64 = HOST_VECTOR as u64;
@@ -29,20 +29,30 @@ pub(super) fn init() {
     here().head.pending.fetch_or(CpuHead::HOST, SeqCst);
 }
 
-/// On every interrupt, with interrupts masked. It only says what came, and never waits.
-pub(super) fn on_interrupt(cause: u64) {
+/// On every interrupt, with interrupts masked. It only says what came, and never waits. `at` is what it
+/// interrupted: `[pc, sp, frame]`.
+pub(super) fn on_interrupt(cause: u64, at: [u64; 3]) {
     let what = match cause {
         HOST => CpuHead::HOST,
         WAKE => 0, // whoever sent it has set the bit
         FLUSH => {
-            spaces::answer();
+            let heard = spaces::asked();
+            if !wrong!(NobodyAnswersAFlush) {
+                spaces::answer()
+            }
+            // Whoever asked waits for this. KVM may end that wait instead, so nobody else might notice.
+            check(
+                spaces::done() >= heard,
+                "a CPU heard of a flush, and didn't do it",
+            );
             0
         }
         ALARM => CpuHead::ALARM,
         SPURIOUS => return,
         _ => {
             // Not `stop`, which has no place for the number.
-            let site = [0, 0, 0, cause, 0];
+            let [pc, sp, frame] = at;
+            let site = [pc, sp, frame, cause << 32, 0];
             crash::write(here().head.id, site, "nobody sends this interrupt");
             X86::halt(HaltCode::FATAL)
         }

@@ -10,13 +10,23 @@ use std::{
     sync::LazyLock,
 };
 
-/// Who is linted, their letter in [`WHERE`], and which examples nobody finds there. `SLICES.md` 1.0c
+/// Who is linted, their letter in [`WORDS`], and which examples nobody finds there. `SLICES.md` 1.0c
 /// says why.
-const ROWS: [(&str, char, &[&[&str]]); 5] = [
-    ("tests", 'T', &[TESTS_MAY, GUEST_ONLY, DOOR_ONLY]),
-    ("the host", 'H', &[GUEST_ONLY, DOOR_ONLY]),
-    ("the guest", 'G', &[DOOR_ONLY]),
-    ("a CPU leaf", 'L', &[&["indexing_slicing"], DOOR_ONLY]),
+const ROWS: [(&str, char, &[&[&str]]); 7] = [
+    (
+        "tests",
+        'T',
+        &[TESTS_MAY, GUEST_ONLY, KERNEL_ONLY, DOOR_ONLY],
+    ),
+    ("the host", 'H', &[GUEST_ONLY, KERNEL_ONLY, DOOR_ONLY]),
+    ("what an embedder builds", 'E', &[GUEST_ONLY, KERNEL_ONLY]),
+    ("the guest", 'G', &[KERNEL_ONLY, DOOR_ONLY]),
+    (
+        "a CPU leaf",
+        'L',
+        &[&["indexing_slicing"], KERNEL_ONLY, DOOR_ONLY],
+    ),
+    ("whoever has locks for its state", 'K', &[DOOR_ONLY]),
     ("whoever takes a program's numbers", 'N', &[]),
 ];
 const TESTS_MAY: &[&str] = &[
@@ -34,29 +44,25 @@ const GUEST_ONLY: &[&str] = &[
     "expect_used",
     "unreachable",
     "unimplemented",
+    "disallowed_macros",
     "large_stack_frames",
 ];
-const DOOR_ONLY: &[&str] = &["arithmetic_side_effects", "disallowed_types"];
+const KERNEL_ONLY: &[&str] = &["disallowed_types"];
+const DOOR_ONLY: &[&str] = &["arithmetic_side_effects"];
 
-/// Where each crate is linted, and as whom. The columns are [`TARGETS`]. `t` has the rules for tests,
-/// but its tests aren't linted there. `*` takes along what the crate depends on, with the features that
-/// it asks for.
-const WHERE: &str = "
-carrick-arch       TH  T   T   G   G
-carrick-bare       T   T   T   t*  t*
-carrick-cpu-arm64  T   T   T   -   L
-carrick-cpu-model  TH  T   T   -   -
-carrick-cpu-x86    T   T   T   L   -
-carrick-elf        TH  T   T   G   G
-carrick-hvf        TH  TH  T   -   -
-carrick-kernel     TH  T   T   -   -
-carrick-kvm        TH  T   T   -   -
-carrick-ladder     T   T   T   -   -
-carrick-linux-abi  TH  T   T   N   N
-carrick-machine    TH  TH  T   -   -
-carrick-mem        TH  T   T   -   -
-carrick-sync       TH  T   T   G   G
-carrick-wire       TH  T   T   G   G
+/// What a crate can say in its `Cargo.toml`, as `linted = [..]` under `[package.metadata.carrick]`, and as whom
+/// it is then linted for each of [`TARGETS`]. All are linted as tests, and a crate that is nothing else says
+/// that. `t` has the rules for tests, but its tests aren't linted there. `*` takes along what the crate depends
+/// on, with the features that it asks for.
+const WORDS: &str = "
+tests        T  T  T  -   -
+guest-tests  -  -  -  t*  t*
+host         H  -  -  -   -
+embedder     E  E  -  -   -
+guest        -  -  -  G   G
+kernel       -  -  -  K   K
+leaf         -  -  -  L   L
+personality  -  -  -  N   N
 ";
 const TARGETS: [&str; 5] = [
     "x86_64-unknown-linux-gnu",
@@ -91,6 +97,7 @@ fn script(fail_at: usize) -> (ExitStatus, Vec<String>) {
             format!("{}:{path}", examples().parent().unwrap().display()),
         )
         .env("CARGO_LINES", &lines)
+        .env("RUSTFLAGS", "")
         .env("FAIL_AT", fail_at.to_string())
         .status()
         .unwrap();
@@ -98,17 +105,25 @@ fn script(fail_at: usize) -> (ExitStatus, Vec<String>) {
     (done, lines.lines().map(str::to_owned).collect())
 }
 
-/// Every line of the script: what is linted, and as whom.
-static LINES: LazyLock<Vec<(String, char)>> = LazyLock::new(|| {
+/// Everything that the script asks for: as the tree is, and with the planted mistakes.
+static CALLS: LazyLock<[Vec<String>; 2]> = LazyLock::new(|| {
     let (done, lines) = script(0);
     assert!(done.success(), "{done}");
+    let (planted, ordinary): (Vec<_>, Vec<_>) = lines
+        .into_iter()
+        .partition(|line| line.starts_with("--cfg carrick_planted "));
+    [ordinary, planted]
+});
+
+/// Every line of the script: what is linted, and as whom.
+static LINES: LazyLock<Vec<(String, char)>> = LazyLock::new(|| {
     let mut known = BTreeMap::new();
     let line = |line: &String| {
         let (what, flags) = line.split_once(" -- ").expect("flags for clippy");
         let who = known.entry(flags.to_owned()).or_insert_with(|| who(flags));
         (what.to_owned(), *who)
     };
-    lines.iter().map(line).collect()
+    CALLS[0].iter().map(line).collect()
 });
 
 /// Lints the examples with these flags, as a crate in a workspace that has our `Cargo.toml` and our
@@ -117,9 +132,13 @@ fn lint(flags: &str) -> BTreeMap<String, Findings> {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("habits");
     let krate = dir.join("crates/examples");
     fs::create_dir_all(&krate).unwrap();
-    for file in ["Cargo.toml", "clippy.toml", "rust-toolchain.toml"] {
+    for file in ["clippy.toml", "rust-toolchain.toml"] {
         fs::copy(root().join(file), dir.join(file)).unwrap();
     }
+    // Cargo wants every member to be there, and here is only this one.
+    let ours = fs::read_to_string(root().join("Cargo.toml")).unwrap();
+    let alone = ours.replace(r#", "third_party/*"]"#, "]");
+    fs::write(dir.join("Cargo.toml"), alone).unwrap();
     let manifest = format!(
         "[package]\nname = 'examples'\nversion = '0.0.0'\nedition.workspace = true\n\
          [lints]\nworkspace = true\n[lib]\npath = '{}'\n",
@@ -196,7 +215,18 @@ fn every_habit_is_caught() {
     }
     // `cargo clippy` without any flags also shows what nobody has written yet.
     let by_hand: Findings = lint("").into_values().flatten().collect();
-    assert_eq!(by_hand, marked(&[GUEST_ONLY, DOOR_ONLY], true));
+    assert_eq!(by_hand, marked(&[GUEST_ONLY, KERNEL_ONLY, DOOR_ONLY], true));
+}
+
+/// Without its `cfg` nobody would lint a planted mistake, and that looks clean too.
+#[test]
+fn the_planted_build_is_linted_too() {
+    let what = |line: &String| line.split_once("clippy").expect("only clippy").1.to_owned();
+    let [ordinary, planted] = CALLS
+        .each_ref()
+        .map(|calls| calls.iter().map(what).collect::<Vec<_>>());
+    assert!(!ordinary.is_empty());
+    assert_eq!(planted, ordinary);
 }
 
 /// How this line of the script lints a crate for a target, if it does.
@@ -214,44 +244,69 @@ fn linted((what, who): &(String, char), krate: &str, target: &str) -> Option<Str
     })
 }
 
+/// What each crate says, as Cargo reads it. The script only looks for a line of text.
+fn says() -> BTreeMap<String, Vec<String>> {
+    let out = Command::new(env!("CARGO"))
+        .args(["metadata", "--no-deps", "--offline", "--format-version=1"])
+        .current_dir(root())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let all: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let crates = all["packages"].as_array().unwrap().iter().map(|krate| {
+        let words = krate["metadata"]["carrick"]["linted"].as_array();
+        let words = words.into_iter().flatten().map(text).collect();
+        (text(&krate["name"]), words)
+    });
+    crates.collect()
+}
+fn text(value: &serde_json::Value) -> String {
+    value.as_str().unwrap().to_owned()
+}
+
 /// A crate that is left out of a line gets none of its lints, and looks clean.
 #[test]
-fn every_crate_is_linted_where_its_code_is() {
-    let mut crates: Vec<_> = fs::read_dir(root().join("crates"))
-        .unwrap()
-        .map(|krate| krate.unwrap().file_name().into_string().unwrap())
-        .collect();
-    crates.sort();
-    let mut found = String::new();
-    for krate in &crates {
-        found += &format!("\n{krate:18}");
-        for target in TARGETS {
-            let whom: String = LINES
+fn every_crate_is_linted_as_it_says() {
+    let rows = WORDS.trim().lines().map(|row| {
+        let mut row = row.split_whitespace();
+        (row.next().unwrap(), row.collect::<Vec<_>>())
+    });
+    let words: BTreeMap<_, _> = rows.collect();
+    for (krate, says) in says() {
+        assert!(!says.is_empty(), "{krate} doesn't say as whom it is linted");
+        for (n, target) in TARGETS.iter().enumerate() {
+            let as_it_says = says
                 .iter()
-                .filter_map(|l| linted(l, krate, target))
-                .collect();
-            let whom = if whom.is_empty() { "-" } else { &whom };
-            found += &format!(" {whom:3}");
+                .map(String::as_str)
+                .chain(["tests"])
+                .map(|word| {
+                    let row = words.get(word);
+                    row.unwrap_or_else(|| panic!("{krate} says {word:?}, and nobody is linted so"))
+                        [n]
+                });
+            let wanted: BTreeSet<_> = as_it_says.filter(|who| *who != "-").collect();
+            let lines = LINES.iter().filter_map(|line| linted(line, &krate, target));
+            let is: BTreeSet<_> = lines.collect();
+            assert!(
+                is.iter().eq(&wanted),
+                "{krate} says {says:?}, so for {target} it should be linted as {wanted:?}, and is as {is:?}"
+            );
         }
-        found.truncate(found.trim_end().len());
     }
-    found += "\n";
-    assert!(
-        found == WHERE,
-        "`WHERE` differs from what `scripts/lint.sh` does:\n{found}"
-    );
 }
 
 /// A finding that doesn't stop the script is one that nobody sees.
 #[test]
 fn every_line_can_fail() {
-    for (n, (what, _)) in (1..).zip(LINES.iter()) {
-        let (done, _) = script(n);
+    for n in 1..=CALLS.iter().map(Vec::len).sum() {
+        let (done, lines) = script(n);
+        let what = &lines[n - 1];
         assert!(!done.success(), "the script passes when this fails: {what}");
     }
 }
 
-/// A crate that doesn't ask for the workspace's lints gets none of them, and looks clean.
+/// A crate that doesn't ask for the workspace's lints gets none of them, and looks clean. What others
+/// wrote, in `third_party`, has a list of its own in its `Cargo.toml`.
 #[test]
 fn every_crate_takes_the_lints() {
     for krate in fs::read_dir(root().join("crates")).unwrap() {

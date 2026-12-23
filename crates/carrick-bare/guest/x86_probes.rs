@@ -104,7 +104,7 @@ mod imp {
     }
 
     /// The top page of the 47-bit user half is reserved as a guard page (AMD pub 55449 erratum
-    /// 1058), `user_u32` refuses the last three bytes, and `copy_user` recovers cleanly on both the
+    /// 1058), `user_u32` refuses the last three bytes, and `read_user` recovers cleanly on both the
     /// guard page and the canonical boundary.
     pub fn last_word(cx: &mut Cx) {
         const CANONICAL_USER_END: u64 = 1 << 47;
@@ -136,7 +136,7 @@ mod imp {
         // Crossing from the last usable page into the guard page stops at UserVa::END.
         let mut buf = [0x99u8; 8];
         // SAFETY: `UserVa::END - 4` is in the user half and `buf` is 8 writable bytes.
-        let left = unsafe { A::copy_user(buf.as_mut_ptr(), (UserVa::END - 4) as *const u8, 8) };
+        let left = unsafe { A::read_user(buf.as_mut_ptr(), user(UserVa::END - 4), 8) };
         assert_eq!(left, 4, "copy past UserVa::END did not stop at guard page");
         assert_eq!(&buf[..4], &[0; 4]);
         // Entering user mode with a non-canonical PC must return `OutOfReach` without letting
@@ -247,12 +247,13 @@ mod imp {
             let mut got = 0u64;
             let to = (&raw mut got).cast();
             // SAFETY: writers wait for `READERS_READY`, so every page is still mapped.
-            let left = unsafe { A::copy_user(to, (STORM_VA + PAGE as u64 * page) as *const u8, 8) };
+            let left = unsafe { A::read_user(to, user(STORM_VA + PAGE as u64 * page), 8) };
             assert_eq!(left, 0, "initial storm read faulted");
             assert_eq!(got, 0, "initial storm read saw {got:#x}");
             READERS_READY.fetch_add(1, AcqRel);
             let mut my_reads = 0u64;
             while STORM_STOP.load(Acquire) == 0 {
+                cx.follow_first();
                 let i = cx.chance.below(SPACES as u64) as usize;
                 let page = cx.chance.below(PAGES);
                 spaces[i].activate();
@@ -261,9 +262,7 @@ mod imp {
                     let mut got = 0u64;
                     let to = (&raw mut got).cast();
                     // SAFETY: user address in active space, 8-byte kernel local.
-                    let left = unsafe {
-                        A::copy_user(to, (STORM_VA + PAGE as u64 * page) as *const u8, 8)
-                    };
+                    let left = unsafe { A::read_user(to, user(STORM_VA + PAGE as u64 * page), 8) };
                     assert!(
                         left != 0 || (got >= floor && got >> 48 == 0),
                         "got={got:#x}, floor={floor:#x}"
@@ -338,6 +337,56 @@ mod imp {
         }
     }
 
+    /// Its own number is the only thing that a CPU writes here (Intel SDM Vol. 3, "SELF IPI Register").
+    const SEND_TO_SELF: u32 = 0x83f;
+    const UNKNOWN: u32 = 0x44;
+
+    /// The crash record names the place where it came, which `out` has from 1 on: `[pc, sp, frame]`.
+    pub fn unknown_interrupt(cx: &mut Cx) {
+        let out = cx.shared.out[1].as_ptr();
+        // SAFETY: `out` has room for the three, and nothing comes back.
+        unsafe {
+            core::arch::asm!(
+                "lea rsi, [rip + 2f]",
+                "mov [rdi], rsi",
+                "mov [rdi + 8], rsp",
+                "mov [rdi + 16], rbp",
+                "wrmsr",
+                "2: jmp 2b",
+                in("rdi") out,
+                in("ecx") SEND_TO_SELF,
+                in("eax") UNKNOWN,
+                in("edx") 0,
+                options(noreturn)
+            )
+        }
+    }
+    /// As above, but it comes while a program runs.
+    pub fn unknown_interrupt_in_a_program(cx: &mut Cx) {
+        make_space(&[0xeb, 0xfe]); // jumps to itself
+        let mut regs = start();
+        regs.rbp = 0x1234_5678;
+        for (out, value) in cx.shared.out[1..].iter().zip([CODE, SP, regs.rbp]) {
+            out.store(value, Relaxed);
+        }
+        programs::with_interrupts_masked(|| {
+            // Or the kernel would turn back before the program runs.
+            A::cpu().pending.store(0, SeqCst);
+            // SAFETY: it waits until the program runs, because interrupts are off until then.
+            unsafe {
+                core::arch::asm!(
+                    "wrmsr",
+                    in("ecx") SEND_TO_SELF,
+                    in("eax") UNKNOWN,
+                    in("edx") 0,
+                    options(nostack)
+                )
+            }
+            let trap = A::enter_user(&mut regs);
+            panic!("it came back with {trap:?}")
+        })
+    }
+
     const MASKED_VA: u64 = 0x56_0000_0000;
     const GOOD: u64 = 0x5555_5555_5555_5555;
     const POISON: u64 = 0xaaaa_aaaa_aaaa_aaaa;
@@ -391,8 +440,8 @@ mod imp {
                 unsafe { A::window(old).cast::<AtomicU64>().as_ref() }.store(POISON, Release);
                 pte.store(Pte::encode(Entry::Page(new, RO)), Release);
                 MASKED_POISONED.store(round + 1, Release);
+                cx.record_done(round + 1);
             }
-            cx.record_done(rounds);
         } else if cx.cpu == CpuId(1) {
             let space = loop {
                 let addr = MASKED_SPACE.load(Acquire);
@@ -411,8 +460,7 @@ mod imp {
                 programs::with_interrupts_masked(|| {
                     let mut val = 0u64;
                     // SAFETY: user address in active space, 8-byte kernel local.
-                    left_first =
-                        unsafe { A::copy_user((&raw mut val).cast(), MASKED_VA as *const u8, 8) };
+                    left_first = unsafe { A::read_user((&raw mut val).cast(), user(MASKED_VA), 8) };
                     if left_first == 0 && val == POISON {
                         saw_poison = true;
                     }
@@ -429,8 +477,7 @@ mod imp {
                     }
                     let mut after = 0u64;
                     // SAFETY: user address in active space, 8-byte kernel local.
-                    let left =
-                        unsafe { A::copy_user((&raw mut after).cast(), MASKED_VA as *const u8, 8) };
+                    let left = unsafe { A::read_user((&raw mut after).cast(), user(MASKED_VA), 8) };
                     if left == 0 && after == POISON {
                         saw_poison = true;
                     }
@@ -485,6 +532,18 @@ pub fn flush_storm(cx: &mut Cx) {
 pub fn flush_waits_out_masked_section(cx: &mut Cx) {
     #[cfg(target_arch = "x86_64")]
     imp::flush_waits_out_masked_section(cx);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = cx;
+}
+pub fn unknown_interrupt(cx: &mut Cx) {
+    #[cfg(target_arch = "x86_64")]
+    imp::unknown_interrupt(cx);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = cx;
+}
+pub fn unknown_interrupt_in_a_program(cx: &mut Cx) {
+    #[cfg(target_arch = "x86_64")]
+    imp::unknown_interrupt_in_a_program(cx);
     #[cfg(not(target_arch = "x86_64"))]
     let _ = cx;
 }

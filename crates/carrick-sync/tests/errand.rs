@@ -1,0 +1,202 @@
+//! An errand may be left on one CPU's list while its object waits again. Then either CPU, the one that
+//! grants it there and the one that has the list, may free the object as soon as the node's own lock
+//! opens, while the other is still on its way out. An ordinary run can't see whether they rely on it.
+//! Miri does: `cargo +nightly miri test -p carrick-sync --test errand`.
+use carrick_sync::*;
+use std::{
+    cell::{Cell, UnsafeCell},
+    ops::Deref,
+    ptr::NonNull,
+    sync::{
+        Arc, Barrier,
+        atomic::{
+            AtomicBool, AtomicPtr, AtomicU64,
+            Ordering::{self, Acquire, Release},
+        },
+    },
+    thread,
+};
+
+/// A CPU that is slow to leave: the next time it opens a lock it says so, and goes on only once the
+/// object has gone.
+#[derive(Clone, Copy)]
+struct Leaving {
+    opened: &'static AtomicBool,
+    gone: &'static AtomicBool,
+}
+thread_local! {
+    static LIST: DrainList = const { DrainList::new() };
+    static LEAVING: Cell<Option<Leaving>> = const { Cell::new(None) };
+}
+fn wait_for(what: &AtomicBool) {
+    while !what.load(Acquire) {
+        thread::yield_now()
+    }
+}
+
+struct Slow(AtomicU64);
+impl AtomU64 for Slow {
+    fn new(v: u64) -> Self {
+        Slow(AtomicU64::new(v))
+    }
+    fn load(&self, o: Ordering) -> u64 {
+        self.0.load(o)
+    }
+    fn store(&self, v: u64, o: Ordering) {
+        self.0.store(v, o);
+        if let Some(Leaving { opened, gone }) = LEAVING.take() {
+            opened.store(true, Release);
+            wait_for(gone)
+        }
+    }
+    fn cas(&self, old: u64, new: u64, ok: Ordering, err: Ordering) -> Result<u64, u64> {
+        self.0.compare_exchange(old, new, ok, err)
+    }
+}
+struct Lock(SpinLock<Os>);
+impl RawLock for Lock {
+    const ONE: bool = false;
+    fn new() -> Self {
+        Lock(SpinLock::new())
+    }
+    unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+        // SAFETY: the caller's.
+        unsafe { self.0.hold_with(|_| thread::yield_now(), f) }
+    }
+}
+struct Os;
+// SAFETY: a lock is a real lock, a list belongs to one thread, and nobody sleeps.
+unsafe impl Platform for Os {
+    type U64 = Slow;
+    type Ptr<T> = AtomicPtr<T>;
+    type Cell<T> = UnsafeCell<T>;
+    type Lock = Lock;
+    type Seat = ();
+    unsafe fn switch_away<H: MaySleep>(_: &(), _: &mut At<'_, H>, _: impl FnOnce() -> bool) {
+        unreachable!("nobody sleeps")
+    }
+    unsafe fn queue(_: *const (), _: &mut At<'_, Drain>) {
+        unreachable!("nobody sleeps")
+    }
+    fn nudge(_: &()) {
+        unreachable!("nobody sleeps")
+    }
+    unsafe fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R {
+        LIST.with(f)
+    }
+    fn clock() -> &'static Timers<Self> {
+        unreachable!("nobody has a deadline")
+    }
+    fn try_again(_: u32) -> bool {
+        unreachable!("nobody wants a sleeping lock")
+    }
+}
+fn top() -> At<'static, Top> {
+    // SAFETY: no thread here holds a lock between two calls.
+    unsafe { At::enter() }
+}
+fn drain() {
+    LIST.with(|list| list.run(&mut top().lend()));
+}
+
+/// Its alignment leaves padding between a lock and what it guards.
+#[derive(Clone, Copy)]
+#[repr(align(16))]
+struct Wide;
+struct Tokens(u32);
+impl State for Tokens {
+    type Want = ();
+    type Got = Wide;
+    const NAME: &'static str = "tokens";
+    fn ready(&self, _: &()) -> bool {
+        self.0 > 0
+    }
+    fn take(&mut self, _: &()) -> Wide {
+        self.0 -= 1;
+        Wide
+    }
+}
+type Tray = Gate<Tokens, ObjectL, Os>;
+fn add(tray: &Tray) {
+    tray.with(&mut top(), |tokens, _| tokens.0 += 1)
+}
+struct Taker {
+    node: Node<Tokens, ObjectL, Os>,
+}
+impl Observer<Tokens> for Taker {
+    type Ref = Shared;
+    fn granted(_: &Shared, _: &mut At<'_, Drain>, _: Wide) {}
+}
+#[derive(Clone)]
+struct Shared(Arc<Taker>);
+impl Deref for Shared {
+    type Target = Taker;
+    fn deref(&self) -> &Taker {
+        &self.0
+    }
+}
+// SAFETY: an `Arc`'s value stays where it is until the last count has gone.
+unsafe impl Keep<Taker> for Shared {
+    fn into_raw(self) -> NonNull<Taker> {
+        NonNull::new(Arc::into_raw(self.0).cast_mut()).expect("an `Arc` is never null")
+    }
+    unsafe fn from_raw(raw: NonNull<Taker>) -> Self {
+        // SAFETY: the caller's.
+        Shared(unsafe { Arc::from_raw(raw.as_ptr()) })
+    }
+}
+
+/// The taker's errand is on this CPU's list, and it waits at the second tray. Nobody else has a count.
+/// `list` and `other` say what each CPU does then.
+fn waits_again(list: impl FnOnce() + Send, other: impl FnOnce(&Tray)) {
+    let trays = [Gate::new(Tokens(0)), Gate::new(Tokens(0))];
+    let taker = Shared(Arc::new(Taker { node: Node::new() }));
+    trays[0].enrol(&mut top(), &taker, |t: &Taker| &t.node, ());
+    let (listed, again) = (Barrier::new(2), Barrier::new(2));
+    thread::scope(|s| {
+        s.spawn(|| {
+            add(&trays[0]);
+            listed.wait();
+            again.wait();
+            list()
+        });
+        listed.wait();
+        assert!(trays[0].withdraw(&mut top(), &taker.node).is_some());
+        trays[1].enrol(&mut top(), &taker, |t: &Taker| &t.node, ());
+        drop(taker);
+        again.wait();
+        other(&trays[1])
+    })
+}
+
+#[test]
+fn a_taker_may_be_gone_before_its_granter_has_left() {
+    static OPENED: AtomicBool = AtomicBool::new(false);
+    static GONE: AtomicBool = AtomicBool::new(false);
+    let (opened, gone) = (&OPENED, &GONE);
+    let list = move || {
+        wait_for(opened);
+        drain();
+        gone.store(true, Release)
+    };
+    waits_again(list, |tray| {
+        LEAVING.set(Some(Leaving { opened, gone }));
+        add(tray)
+    })
+}
+#[test]
+fn a_taker_may_be_gone_before_its_errand_has_returned() {
+    static OPENED: AtomicBool = AtomicBool::new(false);
+    static GONE: AtomicBool = AtomicBool::new(false);
+    let (opened, gone) = (&OPENED, &GONE);
+    let list = move || {
+        LEAVING.set(Some(Leaving { opened, gone }));
+        drain()
+    };
+    waits_again(list, |tray| {
+        wait_for(opened);
+        add(tray);
+        drain();
+        gone.store(true, Release)
+    })
+}

@@ -1,0 +1,24 @@
+//! What can go wrong in this crate, and who notices. It builds everywhere, unlike the rest, so that the
+//! runner can read it.
+carrick_wire::mistakes! {
+    /// A system call doesn't switch interrupts off on its way in, so one can come while the stack
+    /// pointer is still the program's (#4431).
+    SyscallLeavesInterruptsOn => ["carrick-bare user_registers_survive_a_trap"
+        says "kernel flags dirty"] only_on "x86_64";
+    /// `stack_at` forgets that the CPUs' own stacks come first, so it isn't where `map_stack` put the
+    /// stack (#4433).
+    StackAtIsShifted => ["carrick-bare concurrent_map_stack_loses_no_table"
+        says "`stack_at` isn't where `map_stack` put it"] only_on "x86_64";
+    /// `Flush::wait` returns before other CPUs finish their flush, so a reader with interrupts masked
+    /// still sees the page being replaced (#4457).
+    FlushReturnsEarly => ["carrick-bare x86_flush_waits_out_masked_section"
+        says "Flush::wait returned early while reader had IF=0"] only_on "x86_64";
+    /// A CPU hears another's request to flush, and doesn't do it. KVM hides that from the other: it ends the
+    /// wait once it takes the CPU off its core.
+    NobodyAnswersAFlush => ["carrick-bare the_fault_path_answers_a_flush"
+        says "a CPU heard of a flush, and didn't do it"] only_on "x86_64";
+    /// Interrupts stay masked after a program's fault. Then a CPU that waits for a lock on its fault path
+    /// doesn't answer a flush.
+    TrapLeavesInterruptsOff => ["carrick-bare the_fault_path_answers_a_flush"
+        says "interrupts are masked after a fault"] only_on "x86_64";
+}

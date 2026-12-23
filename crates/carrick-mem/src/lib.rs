@@ -1,9 +1,14 @@
 //! Counted pointers, frames, address spaces, and the only way to touch user memory.
 #![no_std]
-#![expect(dead_code, unused_variables, reason = "the bodies are still `todo!()`")]
+// What comes later is a `todo!()` with a name, under an exemption that names it too.
+#![deny(clippy::todo)]
 
 mod collections;
 mod frames;
+mod free_list;
+mod heap;
+#[cfg(carrick_planted)]
+pub mod mistakes;
 mod ref_;
 mod space;
 mod stacks;

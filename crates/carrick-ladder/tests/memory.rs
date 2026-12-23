@@ -1,0 +1,114 @@
+//! `carrick-mem` on this machine's real CPUs: `kernel/memory.rs` says what each test does.
+#![cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+mod machine;
+
+use carrick_bare::{End, TestKernel};
+use carrick_ladder::kernels::MEMORY;
+use std::sync::LazyLock;
+
+static KERNEL: LazyLock<TestKernel> = LazyLock::new(|| machine::kernel("memory", MEMORY));
+fn passes(test: &str, rounds: u32) -> End {
+    machine::passes(&KERNEL, test, rounds)
+}
+
+#[test]
+fn freed_frames_are_never_read() {
+    passes("freed_frames_are_never_read", 20_000);
+}
+/// The allocator itself stops the machine, and says why.
+fn stops(test: &str, why: &str) {
+    let crash = machine::stops(&KERNEL, test, 1);
+    assert!(crash.why.contains(why), "{crash:?}");
+}
+const WRITTEN: &str = "wrote to memory after it was given back";
+#[test]
+fn control_written_after_it_was_freed() {
+    stops("control_written_after_it_was_freed", WRITTEN);
+}
+#[test]
+fn control_link_written_after_it_was_freed() {
+    stops("control_link_written_after_it_was_freed", WRITTEN);
+}
+#[test]
+fn control_piece_written_after_it_was_freed() {
+    stops("control_piece_written_after_it_was_freed", WRITTEN);
+}
+#[test]
+fn control_frame_given_back_twice() {
+    stops(
+        "control_frame_given_back_twice",
+        "came back that wasn't out",
+    );
+}
+#[test]
+fn a_frame_that_claims_to_be_free() {
+    passes("a_frame_that_claims_to_be_free", 200);
+}
+#[test]
+fn stacks_are_reused() {
+    passes("stacks_are_reused", 5_000);
+}
+#[test]
+fn neighbouring_frames_or_no_memory() {
+    let end = passes("neighbouring_frames_or_no_memory", 1_000);
+    let [_, _, refused, long, single, ..] = end.out;
+    println!("{refused} refused; then {long} of 2 MiB, or {single} single frames");
+}
+#[test]
+fn the_last_ref_ends_at_a_drain_point() {
+    passes("the_last_ref_ends_at_a_drain_point", 5_000);
+}
+#[test]
+fn collections_keep_what_they_hold() {
+    passes("collections_keep_what_they_hold", 20);
+}
+#[test]
+fn an_empty_space_gives_back_its_root() {
+    passes("an_empty_space_gives_back_its_root", 20_000);
+}
+#[test]
+fn a_right_goes_everywhere() {
+    passes("a_right_goes_everywhere", 20_000);
+}
+#[test]
+fn a_change_costs_one_flush() {
+    passes("a_change_costs_one_flush", 100);
+}
+#[test]
+fn a_right_that_is_added_works_at_once() {
+    passes("a_right_that_is_added_works_at_once", 20_000);
+}
+#[test]
+fn a_space_gives_back_every_frame() {
+    passes("a_space_gives_back_every_frame", 300);
+}
+#[test]
+fn a_transfer_stops_at_a_hole() {
+    passes("a_transfer_stops_at_a_hole", 5_000);
+}
+#[test]
+fn a_copy_carries_on_where_it_stopped() {
+    passes("a_copy_carries_on_where_it_stopped", 1_000);
+}
+#[test]
+fn control_copy_into_another_space() {
+    stops(
+        "control_copy_into_another_space",
+        "slice 2: another program's memory",
+    );
+}
+#[test]
+fn what_a_space_refuses() {
+    passes("what_a_space_refuses", 100);
+}
+#[test]
+fn code_runs_whichever_way_it_comes() {
+    passes("code_runs_whichever_way_it_comes", 5_000);
+}
+#[test]
+fn code_runs_once_it_may() {
+    passes("code_runs_once_it_may", 5_000);
+}

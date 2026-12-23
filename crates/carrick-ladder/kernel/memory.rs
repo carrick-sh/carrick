@@ -1,0 +1,13 @@
+//! `carrick-mem` on a real CPU, before there is a kernel. `tests/memory.rs` starts it.
+#![cfg_attr(target_os = "none", no_std, no_main)]
+
+#[cfg(target_os = "none")]
+mod memory_tests;
+#[cfg(target_os = "none")]
+mod space_tests;
+#[cfg(target_os = "none")]
+mod start;
+
+/// It only runs in a machine of its own.
+#[cfg(not(target_os = "none"))]
+fn main() {}

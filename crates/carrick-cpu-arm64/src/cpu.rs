@@ -5,7 +5,7 @@ mod crash;
 use crate::{Extra, Pte, Regs, pte, trap};
 use arm::{read, write};
 use carrick_arch::*;
-use carrick_wire::{BootRecord, MAX_CPUS, arm64, must, stop};
+use carrick_wire::{BootRecord, MAX_CPUS, arm64, check, must, stop, wrong};
 use core::{
     arch::{asm, global_asm},
     mem::offset_of,
@@ -20,7 +20,9 @@ pub struct Arm64;
 const DIRECT: u64 = 0xffff_0000_0000_0000;
 const WINDOW_LEN: u64 = 512 << 30;
 fn window(at: Gpa) -> NonNull<u8> {
-    debug_assert!(at.0 < WINDOW_LEN, "outside the window");
+    if cfg!(debug_assertions) {
+        check(at.0 < WINDOW_LEN, "outside the window");
+    }
     let there = NonNull::new((DIRECT + at.0) as *mut u8);
     must(there, "the window is at zero")
 }
@@ -130,8 +132,8 @@ unsafe extern "C" {
     fn enter_user_asm(regs: *mut Regs) -> Stopped;
     fn switch_asm(from: *mut SavedSp, to: SavedSp);
     fn thread_start();
-    fn copy_in_asm(to: *mut u8, from: *const u8, len: usize) -> usize;
-    fn copy_out_asm(to: *mut u8, from: *const u8, len: usize) -> usize;
+    fn copy_in_asm(to: *mut u8, from: u64, len: usize) -> usize;
+    fn copy_out_asm(to: u64, from: *const u8, len: usize) -> usize;
     fn user_load_asm(at: u64) -> u64;
     fn user_swap_asm(at: u64, old: u32, new: u32) -> u64;
 }
@@ -144,32 +146,33 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
     static READY: AtomicBool = AtomicBool::new(false);
     write!("tpidr_el1", &raw const CPUS[id as usize] as u64);
     write!("vbar_el1", &raw const vectors as u64);
-    assert!(
+    check(
         record
             .0
             .checked_add(size_of::<BootRecord>() as u64)
             .is_some_and(|end| end <= WINDOW_LEN),
-        "boot record outside the direct window"
+        "boot record outside the direct window",
     );
     // SAFETY: the loader wrote it before any CPU ran, and nobody writes it again.
     let record = unsafe { &*window(record).as_ptr().cast::<BootRecord>() };
-    assert!(
+    carrick_wire::plant(record.planted);
+    check(
         record
             .ram_base
             .checked_add(record.ram_len)
             .is_some_and(|end| end <= WINDOW_LEN),
-        "guest RAM outside the direct window"
+        "guest RAM outside the direct window",
     );
-    assert!(
+    check(
         record
             .images_base
             .checked_add(record.images_len)
             .is_some_and(|end| end <= WINDOW_LEN),
-        "guest image area outside the direct window"
+        "guest image area outside the direct window",
     );
-    assert!(
+    check(
         record.cpus as usize <= MAX_CPUS,
-        "more CPUs than static slots"
+        "more CPUs than static slots",
     );
     // Programs may use the vector registers, the counter, and nothing else of this kind. The
     // kernel may never touch their memory by accident.
@@ -288,10 +291,13 @@ unsafe impl Arch for Arm64 {
         pages: [Frame; KernelStack::PAGES],
         table: Frame,
     ) -> (KernelStack, Option<Frame>) {
-        const _: () = assert!(STACK == KernelStack::LEN);
-        assert!(
+        const _: () = check(
+            STACK == KernelStack::LEN,
+            "the assembler makes stacks of another size",
+        );
+        check(
             place < Self::STACKS,
-            "there is no room for so many kernel stacks"
+            "there is no room for so many kernel stacks",
         );
         let place = place + MAX_CPUS;
         // SAFETY: the assembler made it, and all its uses are atomic.
@@ -319,7 +325,12 @@ unsafe impl Arch for Arm64 {
     }
 
     fn stack_at(place: usize) -> NonNull<u8> {
-        lowest(place + MAX_CPUS)
+        let before = if wrong!(StackAtIsShifted) {
+            0
+        } else {
+            MAX_CPUS
+        };
+        lowest(place + before)
     }
 
     fn enter_user(regs: &mut Regs) -> Trap {
@@ -328,12 +339,13 @@ unsafe impl Arch for Arm64 {
             arm::unmask();
             return Trap::Pending;
         }
-        // SAFETY: what the kernel wrote to a page table is there before the program looks.
-        unsafe { asm!("dsb ishst") };
         // SAFETY: nothing in `regs` can keep the kernel, and it is ours until this returns.
         let Stopped { cause, address } = unsafe { enter_user_asm(regs) };
         if cause == INTERRUPTED.cast_unsigned() {
             return Trap::Pending;
+        }
+        if wrong!(TrapLeavesInterruptsOff) {
+            arm::mask()
         }
         trap::from_user(cause, address, regs.sp).unwrap_or_else(|| {
             let site = [regs.pc, regs.sp, regs.general[29], cause, address];
@@ -415,6 +427,9 @@ unsafe impl Arch for Arm64 {
         arm::start_flush(ID, range.start.get(), range.pages.0);
         Flushing(())
     }
+    fn publish_entries() {
+        arm::publish_entries()
+    }
     fn publish_code(frame: Frame) {
         arm::publish_code(frame)
     }
@@ -422,15 +437,13 @@ unsafe impl Arch for Arm64 {
         window(frame.start())
     }
 
-    unsafe fn copy_user(to: *mut u8, from: *const u8, len: usize) -> usize {
-        // SAFETY: the caller's promise. The kernel's addresses are in the upper half.
-        unsafe {
-            if (to as u64) < DIRECT {
-                copy_out_asm(to, from, len)
-            } else {
-                copy_in_asm(to, from, len)
-            }
-        }
+    unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize {
+        // SAFETY: the caller's promise.
+        unsafe { copy_in_asm(to, from.get(), len) }
+    }
+    unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usize {
+        // SAFETY: the caller's promise.
+        unsafe { copy_out_asm(to.get(), from, len) }
     }
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused> {
         if at.get() > UserVa::END - 4 {

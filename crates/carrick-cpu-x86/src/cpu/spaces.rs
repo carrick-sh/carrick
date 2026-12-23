@@ -8,7 +8,7 @@ use crate::flush_protocol::{self, FlushOps};
 use carrick_arch::CpuId;
 use carrick_arch::{Flush, Frame, Gpa, PAGE, VaRange};
 use carrick_wire::{
-    BootRecord,
+    BootRecord, wrong,
     x86::{FLUSHES_PARKED, StealTime},
 };
 use core::{
@@ -172,6 +172,14 @@ pub(super) fn answer() {
     let me = here().head.id.0 as usize;
     let Ok(()) = flush_protocol::answer(&HardwareOps { range: None }, me);
 }
+/// How many flushes anybody has asked for so far. That is the last one's number.
+pub(super) fn asked() -> u64 {
+    ASKED.load(SeqCst)
+}
+/// The number of the last one that this CPU says it has done.
+pub(super) fn done() -> u64 {
+    here().active.seen.load(SeqCst)
+}
 
 #[cfg(feature = "programs")]
 static SKIPPED_PARKED: AtomicU64 = AtomicU64::new(0);
@@ -239,6 +247,9 @@ fn drop_here(range: VaRange) {
 }
 impl Flush for Flushing {
     fn wait(self) {
+        if wrong!(FlushReturnsEarly) {
+            return;
+        }
         let Ok(()) = flush_protocol::wait_flush(
             &HardwareOps { range: None },
             self.root.0,

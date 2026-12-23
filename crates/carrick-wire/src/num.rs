@@ -1,8 +1,11 @@
-//! From a 64-bit number to a shorter one, where the rest is meant to go or can't be there.
-const _: () = assert!(usize::BITS == 64, "both sides are 64-bit");
+//! From a 64-bit number to a shorter one, where the rest is meant to go or can't be there. And from a
+//! number to what it stands for.
+use crate::check;
+
+const _: () = check(usize::BITS == 64, "both sides are 64-bit");
 
 /// A length or a place, to use as an index. Nothing is lost.
-#[expect(clippy::cast_possible_truncation, reason = "the assertion above")]
+#[expect(clippy::cast_possible_truncation, reason = "the check above")]
 pub const fn index(n: u64) -> usize {
     n as usize
 }
@@ -22,3 +25,26 @@ pub const fn low_half(n: u64) -> u32 {
 pub const fn low_byte(n: u64) -> u8 {
     n as u8
 }
+
+/// Cases that cross the wire as numbers. None is 0, which is what a place holds that nobody has written.
+///
+/// There is one list, so a case that can be sent can also be read.
+macro_rules! numbered {
+    ($(#[$about:meta])* pub enum $name:ident { $($(#[$what:meta])* $case:ident = $number:literal,)+ }) => {
+        $(#[$about])*
+        #[repr(u32)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name { $($(#[$what])* $case = $number,)+ }
+        impl $name {
+            /// The case with this number. `None` if there is none.
+            pub const fn numbered(number: u32) -> Option<$name> {
+                match number {
+                    $($number => Some($name::$case),)+
+                    _ => None,
+                }
+            }
+        }
+        const _: () = $crate::check($name::numbered(0).is_none(), "0 is no case");
+    };
+}
+pub(crate) use numbered;

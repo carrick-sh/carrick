@@ -54,11 +54,15 @@ fn copies_move_exactly_their_bytes() {
 fn a_copy_of_another_length_is_refused() {
     let refused = |copy: fn(Racy<'_>)| {
         let copy = || copy(Racy::of(&mut [0; 8]));
-        catch_unwind(copy).is_err()
+        let why = catch_unwind(copy).unwrap_err();
+        assert_eq!(
+            why.downcast_ref::<String>().map(String::as_str),
+            Some("a copy from one length to another")
+        );
     };
-    assert!(refused(|racy| racy.copy_from(&[0; 9])));
-    assert!(refused(|racy| racy.copy_to(&mut [0; 9])));
-    assert!(refused(|racy| racy.move_to(&Racy::of(&mut [0; 9]))));
+    refused(|racy| racy.copy_from(&[0; 9]));
+    refused(|racy| racy.copy_to(&mut [0; 9]));
+    refused(|racy| racy.move_to(&Racy::of(&mut [0; 9])));
 }
 
 #[test]
@@ -95,7 +99,8 @@ fn an_aligned_word_never_arrives_in_pieces() {
         for i in 0..2 * ROUNDS {
             [&one, &two][i as usize % 2].racy().copy_to(&mut copy[1..]);
             for word in copy[1..].chunks_exact(8) {
-                assert!(word.iter().all(|b| *b == word[0]), "{word:x?}");
+                let whole = word.iter().all(|b| *b == word[0]);
+                assert!(whole, "a word in pieces: {word:x?}");
             }
         }
     });

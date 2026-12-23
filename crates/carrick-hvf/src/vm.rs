@@ -35,7 +35,8 @@ impl Backend for Hvf {
             return Err(CreateError::Lacks("room for that many CPUs"));
         }
         check_gic(cfg.cpus.get())?;
-        let reach = 1 << bits;
+        let reach = 1u64.checked_shl(bits);
+        let reach = reach.ok_or(CreateError::Lacks("a size of guest addresses that we know"))?;
         let images = Images::after(cfg.ram, reach)?;
         let ram = Arc::new(GuestRam::new(RAM_BASE, cfg.ram)?);
         let facts = HostFacts {
@@ -77,9 +78,10 @@ impl Backend for Hvf {
     }
     fn interrupt(&self, cpu: CpuId) {
         self.kick_of(cpu); // there is one
+        let line = HOST_INTERRUPT.saturating_add(cpu.0);
         // SAFETY: any thread may call it. An interrupt sent before the guest enables its
         // controller is dropped (measured 0 taken on M4, matching `Backend::interrupt`).
-        let raised = check(unsafe { hv_gic_set_spi(HOST_INTERRUPT + cpu.0, true) });
+        let raised = check(unsafe { hv_gic_set_spi(line, true) });
         debug_assert!(raised.is_ok(), "{raised:?}");
     }
     fn kick(&self, cpu: CpuId) {
@@ -94,6 +96,9 @@ impl Backend for Hvf {
         });
         let sent = check(sent);
         debug_assert!(sent.is_ok(), "{sent:?}");
+    }
+    fn entry_refusals(&self) -> u64 {
+        0
     }
 }
 impl Hvf {
@@ -248,8 +253,10 @@ fn counter_hz() -> NonZeroU64 {
     let mut tick = libc::mach_timebase_info { numer: 0, denom: 0 };
     // SAFETY: it writes the length of a tick, in nanoseconds.
     unsafe { libc::mach_timebase_info(&mut tick) };
-    let hz = 1_000_000_000 * u64::from(tick.denom) / u64::from(tick.numer);
-    NonZeroU64::new(hz).expect("the counter runs")
+    // It can't overflow: both are 32 bits.
+    let hz = 1_000_000_000u64.saturating_mul(tick.denom.into());
+    let hz = hz.checked_div(tick.numer.into());
+    hz.and_then(NonZeroU64::new).expect("the counter runs")
 }
 const _: () = assert!(HOST_INTERRUPT as usize + MAX_CPUS <= 128);
 

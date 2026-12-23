@@ -1,10 +1,10 @@
 //! What the embedder asks of the kernel, and what the kernel tells it. Only the layout is here: the
 //! kernel's control thread and the host library each write one side of it.
 //!
-//! The control thread keeps one [`NextCommand`](crate::ControlOp::NextCommand) out, with a buffer.
-//! The host answers it with a [`Command`] at the start of that buffer, and its payload right after.
-//! What became of a job goes the other way, in the `args` of a [`Report`](crate::ControlOp::Report).
-use crate::{PersonalityName, record};
+//! The control thread keeps one [`NextCommand`](crate::Request::NextCommand) out, with a buffer. The
+//! host answers it with a [`Command`] at the start of that buffer, and its payload right after. What
+//! became of a job goes the other way, in a [`Report`](crate::Request::Report).
+use crate::{End, How, PersonalityName, StartError, laid_out, low_half, numbered, record};
 use core::mem::offset_of;
 
 record! {
@@ -22,16 +22,17 @@ impl Offer {
     pub const NONE: Offer = Offer(0);
 }
 
-#[repr(u32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Verb {
-    /// Start a program. [`News::Loaded`] or [`News::NotStarted`] says how it went.
-    Launch = 1,
-    /// End the job's program, whatever it is doing. One that has ended already is no mistake.
-    Kill,
-    /// End every program. When all have been reported, halt with
-    /// [`HaltCode::DONE`](crate::HaltCode::DONE).
-    Stop,
+numbered! {
+    /// What a [`Command`] wants.
+    pub enum Verb {
+        /// Start a program. [`News::Loaded`] or [`News::NotStarted`] says how it went.
+        Launch = 1,
+        /// End the job's program, whatever it is doing. One that has ended already is no mistake.
+        Kill = 2,
+        /// End every program. When all have been reported, halt with
+        /// [`HaltCode::DONE`](crate::HaltCode::DONE).
+        Stop = 3,
+    }
 }
 
 record! {
@@ -52,22 +53,46 @@ record! {
     }
 }
 const _: () = {
-    assert!(size_of::<Command>() == 40);
-    assert!(offset_of!(Command, verb) == 0 && offset_of!(Command, job) == 4);
-    assert!(offset_of!(Command, personality) == 8);
-    assert!(offset_of!(Command, stdio) == 24 && offset_of!(Command, payload) == 36);
+    laid_out(size_of::<Command>() == 40);
+    laid_out(offset_of!(Command, verb) == 0 && offset_of!(Command, job) == 4);
+    laid_out(offset_of!(Command, personality) == 8);
+    laid_out(offset_of!(Command, stdio) == 24 && offset_of!(Command, payload) == 36);
 };
 
-/// What became of a job. `args[0]` of the `Report` is the [`JobId`], and `args[1]` is one of these.
-#[repr(u32)]
+/// What became of a job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum News {
     /// It has loaded, and runs from now on.
-    Loaded = 1,
-    /// It never ran, and nothing more will be said of it. `args[2]` is a
-    /// [`StartError`](crate::StartError).
-    NotStarted,
-    /// It has ended, and the host has taken all its output. `args[2]` is a [`How`](crate::How), and
-    /// `args[3]` the code.
-    Ended,
+    Loaded,
+    /// It never ran, and nothing more will be said of it.
+    NotStarted(StartError),
+    /// It has ended, and the host has taken all its output.
+    Ended(End),
+}
+const LOADED: u32 = 1;
+const NOT_STARTED: u32 = 2;
+const ENDED: u32 = 3;
+impl News {
+    /// As it lies in a slot, right after the job. What it doesn't use is 0.
+    pub(crate) fn words(self) -> [u64; 3] {
+        let [kind, why, code] = match self {
+            News::Loaded => [LOADED, 0, 0],
+            News::NotStarted(why) => [NOT_STARTED, why as u32, 0],
+            News::Ended(End { how, code }) => [ENDED, how as u32, code],
+        };
+        [kind.into(), why.into(), code.into()]
+    }
+    /// The news that these words look like. Whoever asks writes them again, and compares.
+    pub(crate) fn like(words: [u64; 3]) -> Option<News> {
+        let [kind, why, code] = words.map(low_half);
+        Some(match kind {
+            LOADED => News::Loaded,
+            NOT_STARTED => News::NotStarted(StartError::numbered(why)?),
+            ENDED => News::Ended(End {
+                how: How::numbered(why)?,
+                code,
+            }),
+            _ => return None,
+        })
+    }
 }

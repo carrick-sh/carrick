@@ -7,13 +7,17 @@
 
 mod kick;
 mod loader;
+#[cfg(carrick_planted)]
+pub mod mistakes;
 mod ram;
 mod roster;
+mod wreck;
 
 pub use kick::{AlreadyListening, Kick};
 pub use loader::*;
 pub use ram::*;
 pub use roster::*;
+pub use wreck::*;
 
 pub use carrick_elf::Machine;
 pub use carrick_wire::{CpuId, Gpa, HaltCode, RegisterValue};
@@ -50,6 +54,8 @@ pub trait Backend: Sized + Send + Sync + 'static {
     /// # Panics
     /// Panics before touching anything if `cpu` is not a CPU of this machine.
     fn kick(&self, cpu: CpuId);
+    /// How many times the host refused to enter a guest and the backend entered again.
+    fn entry_refusals(&self) -> u64;
 }
 
 /// One CPU. It is made, run and dropped on one thread.

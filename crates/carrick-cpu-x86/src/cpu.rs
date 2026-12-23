@@ -7,7 +7,7 @@ pub(crate) mod spaces;
 use crate::{Extra, Pte, Regs, pte, trap};
 use carrick_arch::*;
 use carrick_wire::{
-    BootRecord, MAX_CPUS, must,
+    BootRecord, MAX_CPUS, check, must, wrong,
     x86::{DOORBELL_PORT, HALT_PORT, StealTime},
 };
 use core::{
@@ -27,7 +27,9 @@ pub struct X86;
 /// The kernel sees guest address `n` at `DIRECT + n`.
 const DIRECT: u64 = 0xffff_8000_0000_0000;
 fn window(at: Gpa) -> NonNull<u8> {
-    debug_assert!(at.0 < 512 << 30, "outside the window");
+    if cfg!(debug_assertions) {
+        check(at.0 < 512 << 30, "outside the window");
+    }
     let there = NonNull::new((DIRECT + at.0) as *mut u8);
     must(there, "the window is at zero")
 }
@@ -148,6 +150,7 @@ unsafe extern "C" {
     fn enter_user_asm(regs: *mut Regs, flags: u64) -> Stopped;
     fn switch_asm(from: *mut SavedSp, to: SavedSp);
     fn thread_start();
+    /// Either side may be the program's.
     fn copy_user_asm(to: *mut u8, from: *const u8, len: usize) -> usize;
     fn user_load_asm(at: u64) -> u64;
     fn user_swap_asm(at: u64, old: u32, new: u32) -> u64;
@@ -172,7 +175,7 @@ fn write_msr(register: u32, value: u64) {
 }
 
 /// Top of the canonical lower half (47 bits). `UserVa::END` stops one page lower, leaving a guard
-/// page that `copy_user` and `user_u32` still recover from if crossed.
+/// page that the copies and `user_u32` still recover from if crossed.
 const USER_HALF_END: u64 = 1 << 47;
 const WINDOW_LEN: u64 = 512 << 30;
 
@@ -183,6 +186,7 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
     // instead of faulting recursively while writing the crash record.
     let record = unsafe { &*window(record).as_ptr().cast::<BootRecord>() };
     crash::init(record);
+    carrick_wire::plant(record.planted);
     let cpu = &CPUS[id as usize];
     if id == 0 {
         segments::init_gates();
@@ -197,25 +201,25 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
         asm!("wrgsbase {}", in(reg) cpu);
         asm!("xsetbv", in("ecx") 0, in("eax") Extra::PARTS as u32, in("edx") 0);
     }
-    // Check boot limits after `segments::load` and `wrgsbase` so a failing assert writes a crash
+    // Check boot limits after `segments::load` and `wrgsbase` so a broken limit writes a crash
     // record via `here()` instead of resetting silently.
-    assert!(
+    check(
         record
             .ram_base
             .checked_add(record.ram_len)
             .is_some_and(|end| end <= WINDOW_LEN),
-        "guest RAM outside the 512 GiB direct window"
+        "guest RAM outside the 512 GiB direct window",
     );
-    assert!(
+    check(
         record
             .images_base
             .checked_add(record.images_len)
             .is_some_and(|end| end <= WINDOW_LEN),
-        "guest image area outside the 512 GiB direct window"
+        "guest image area outside the 512 GiB direct window",
     );
-    assert!(
+    check(
         record.cpus as usize <= MAX_CPUS,
-        "more CPUs than static slots"
+        "more CPUs than static slots",
     );
     spaces::init(record);
     interrupts::init();
@@ -238,7 +242,7 @@ struct Interrupted {
 }
 extern "C" fn on_kernel_trap(frame: &mut Interrupted, rbp: u64) {
     if trap::is_interrupt(frame.cause) {
-        return interrupts::on_interrupt(frame.cause);
+        return interrupts::on_interrupt(frame.cause, [frame.rip, frame.sp, rbp]);
     }
     let address = fault_address();
     // Only instructions in the recovery table touching the canonical user half (including the
@@ -318,11 +322,13 @@ unsafe impl Arch for X86 {
         // Another fault, in a copy, would change it.
         let address = fault_address();
         if trap::is_interrupt(cause) {
-            interrupts::on_interrupt(cause);
+            interrupts::on_interrupt(cause, [regs.rip, regs.rsp, regs.rbp]);
             unmask();
             return Trap::Pending;
         }
-        unmask();
+        if !wrong!(TrapLeavesInterruptsOff) {
+            unmask()
+        }
         trap::from_user(cause, error, address).unwrap_or_else(|| {
             let site = [regs.rip, regs.rsp, regs.rbp, cause << 32 | error, address];
             crash::write(here().head.id, site, "a program broke the machine");
@@ -416,9 +422,9 @@ unsafe impl Arch for X86 {
         pages: [Frame; KernelStack::PAGES],
         table: Frame,
     ) -> (KernelStack, Option<Frame>) {
-        assert!(
+        check(
             place < Self::STACKS,
-            "there is no room for so many kernel stacks"
+            "there is no room for so many kernel stacks",
         );
         let place = place + MAX_CPUS;
         // SAFETY: the assembler made it, and all its uses are atomic.
@@ -443,7 +449,12 @@ unsafe impl Arch for X86 {
     }
 
     fn stack_at(place: usize) -> NonNull<u8> {
-        lowest(place + MAX_CPUS)
+        let before = if wrong!(StackAtIsShifted) {
+            0
+        } else {
+            MAX_CPUS
+        };
+        lowest(place + before)
     }
 
     unsafe fn new_root(table: Frame) -> Root {
@@ -459,6 +470,10 @@ unsafe impl Arch for X86 {
     fn flush(root: &Root, range: VaRange) -> Flushing {
         spaces::flush(root, range)
     }
+    fn publish_entries() {
+        // Nothing to do. The CPU remembers nothing about an absent entry (Intel SDM Vol. 3, 5.10.4.3,
+        // "Optional Invalidation").
+    }
     fn publish_code(_: Frame) {
         // This CPU's caches follow its stores, and so do the other CPUs'.
     }
@@ -466,9 +481,13 @@ unsafe impl Arch for X86 {
         window(frame.start())
     }
 
-    unsafe fn copy_user(to: *mut u8, from: *const u8, len: usize) -> usize {
+    unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize {
         // SAFETY: the caller's promise.
-        unsafe { copy_user_asm(to, from, len) }
+        unsafe { copy_user_asm(to, from.get() as *const u8, len) }
+    }
+    unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usize {
+        // SAFETY: the caller's promise.
+        unsafe { copy_user_asm(to.get() as *mut u8, from, len) }
     }
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused> {
         if at.get() > UserVa::END - 4 {

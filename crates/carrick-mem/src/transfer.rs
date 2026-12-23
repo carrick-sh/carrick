@@ -1,19 +1,21 @@
 //! Copies to and from a program.
 use crate::{AccessError, Counted, Space, Sys};
-use carrick_arch::UserVa;
+use carrick_arch::{Arch, UserVa};
 use carrick_sync::{At, Current, MayWaitForever};
-use carrick_wire::Racy;
+use carrick_wire::{Racy, check, wrong};
 
-/// Bytes in the user half.
+/// Bytes in the user half, or none at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UserRange {
-    start: UserVa,
+    /// Not a [`UserVa`], because a range that is used up may end at the very top.
+    start: u64,
     len: usize,
 }
 impl UserRange {
     /// `None` if any of it is outside the user half.
     pub fn new(start: u64, len: usize) -> Option<UserRange> {
-        todo!()
+        let end = start.checked_add(len as u64)?;
+        (end <= UserVa::END).then_some(UserRange { start, len })
     }
 }
 
@@ -25,6 +27,7 @@ pub struct Transfer<'s, S: Sys> {
     left: UserRange,
     done: usize,
     /// Taken before any lock, so that nothing inside one can run out of memory.
+    #[expect(dead_code, reason = "slice 2: a page that has to be made")]
     spare: Option<Counted<S>>,
 }
 impl<'s, S: Sys> Transfer<'s, S> {
@@ -42,19 +45,56 @@ impl<'s, S: Sys> Transfer<'s, S> {
     /// Writes all of `from` to the program.
     pub fn put<H: MayWaitForever>(
         &mut self,
-        at: &mut At<'_, H>,
-        me: &Current<'_, S>,
+        _: &mut At<'_, H>,
+        _: &Current<'_, S>,
         from: &Racy<'_>,
     ) -> Result<(), AccessError> {
-        todo!()
+        self.copy(from, |program, ours, len| {
+            // SAFETY: `copy` says so. The CPU's own copy needs no reference to either side.
+            unsafe { S::A::write_user(program, ours, len) }
+        })
     }
     /// Fills `to` from the program.
     pub fn get<H: MayWaitForever>(
         &mut self,
-        at: &mut At<'_, H>,
-        me: &Current<'_, S>,
+        _: &mut At<'_, H>,
+        _: &Current<'_, S>,
         to: &Racy<'_>,
     ) -> Result<(), AccessError> {
-        todo!()
+        self.copy(to, |program, ours, len| {
+            // SAFETY: as above.
+            unsafe { S::A::read_user(ours, program, len) }
+        })
+    }
+    /// `cpu` gets the program's address, ours and the length, and says how much it hasn't copied. Every
+    /// page is there and every CPU knows its rights, so what the CPU refuses is the program's mistake.
+    ///
+    /// The program's address is in the active space, and all of the range is in the user half. Ours is
+    /// valid for the length, and nobody has a reference to it.
+    fn copy(
+        &mut self,
+        ours: &Racy<'_>,
+        cpu: impl FnOnce(UserVa, *mut u8, usize) -> usize,
+    ) -> Result<(), AccessError> {
+        let len = ours.len();
+        check(len <= self.left.len, "a copy longer than what is left");
+        #[expect(clippy::todo, reason = "slice 2: another program's memory")]
+        if !self.space.is_active() && !wrong!(CopiesIntoAnySpace) {
+            todo!("slice 2: another program's memory")
+        }
+        // An empty range may end where the user half does, and that is no program's address.
+        let Some(program) = UserVa::new(self.left.start) else {
+            return Ok(());
+        };
+        let copied = len - cpu(program, ours.as_ptr().as_ptr(), len);
+        if copied == len || !wrong!(CopyStartsAgain) {
+            self.left.start += copied as u64;
+        }
+        self.left.len -= copied;
+        self.done += copied;
+        if copied < len {
+            return Err(AccessError::Fault { done: self.done });
+        }
+        Ok(())
     }
 }

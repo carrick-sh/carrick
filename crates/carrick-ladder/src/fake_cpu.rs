@@ -34,7 +34,7 @@ unsafe impl Platform for Fake {
     ) {
         todo!()
     }
-    unsafe fn queue(seat: &FakeSeat, at: &mut At<'_, Drain>) {
+    unsafe fn queue(seat: *const FakeSeat, at: &mut At<'_, Drain>) {
         todo!()
     }
     fn nudge(seat: &FakeSeat) {
@@ -110,11 +110,15 @@ unsafe impl Arch for FakeCpu {
     fn flush(root: &FakeRoot, range: VaRange) -> FakeFlush {
         todo!()
     }
+    fn publish_entries() {}
     fn publish_code(_: Frame) {}
     fn window(frame: Frame) -> NonNull<u8> {
         todo!()
     }
-    unsafe fn copy_user(to: *mut u8, from: *const u8, len: usize) -> usize {
+    unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize {
+        todo!()
+    }
+    unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usize {
         todo!()
     }
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused> {

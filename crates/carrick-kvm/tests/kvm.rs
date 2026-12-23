@@ -184,6 +184,14 @@ struct Machine {
     rings: Arc<Rings>,
     cpus: CpuCount,
 }
+impl Drop for Machine {
+    fn drop(&mut self) {
+        let refusals = self.kvm.entry_refusals();
+        if refusals > 0 {
+            println!("kvm test machine: host refused entry {refusals} time(s)");
+        }
+    }
+}
 fn config(cpus: u32) -> VmConfig {
     let cpus = CpuCount::new(cpus).unwrap();
     VmConfig { cpus, ram: RAM }
@@ -285,7 +293,8 @@ impl Machine {
             thread::spawn(move || {
                 let _done = done;
                 let vm_kick = vm.clone();
-                run_cpu(vm, roster, seat, &entry, &|id, stop| {
+                run_cpu(vm, roster, seat, &entry, &|cpu, stop| {
+                    let id = cpu.seat().id();
                     if !matches!(stop, Stop::Kicked) {
                         failed
                             .lock()

@@ -1,8 +1,11 @@
 //! Requests to the host. Each waits in a numbered slot, and is answered exactly once (SLOT).
-use crate::{Atomics, Gpa, MAX_CPUS};
+//!
+//! Nothing in a slot says when it is ready. Its number goes through a [`Ring`] after it has been written,
+//! and whoever takes the number out sees all of it.
+use crate::{Atomics, Gpa, JobId, MAX_CPUS, News, Offer, Ring, laid_out, low_half, numbered};
 use core::{
     mem::offset_of,
-    sync::atomic::{AtomicU32, AtomicU64},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
 };
 
 /// How many requests a machine can have out at once.
@@ -17,42 +20,6 @@ pub struct SlotId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamId(pub u32);
 
-/// What to do with a stream. `args` that aren't named here are 0, and `data` is empty.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StreamOp {
-    /// Gives the host's stream this id. `args[0]` is the [`Offer`](crate::Offer) to open. Slice 8
-    /// adds addresses.
-    Open,
-    /// Answered when there are bytes. `data` is where they go, and `count` is how many came. A
-    /// `count` of 0 without an error is the end of the stream.
-    Recv,
-    /// `data` is the bytes, and `count` is how many the host took. If `args[0]` is 1, they are the
-    /// last ones.
-    Send,
-    /// Answered when somebody connects. `args[0]` is the [`StreamId`] that the connection gets.
-    Accept,
-    /// `args[0]` is the option, and `args[1]` its value. Slice 8 lists them.
-    Option,
-    /// The host forgets the id. It answers everything else that is out for this stream first, each
-    /// with what had moved.
-    Close,
-}
-/// What the control thread asks. `args` that aren't named here are 0, and `data` is empty.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ControlOp {
-    /// Answered when the embedder wants something. `data` is one buffer, which gets a
-    /// [`Command`](crate::Command) and its payload. `count` is the length of both.
-    NextCommand,
-    /// `args` are the [`JobId`](crate::JobId), the [`News`](crate::News), and what that says about
-    /// the other two. Answered at once.
-    Report,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Op {
-    Stream(StreamId, StreamOp),
-    Control(ControlOp),
-}
-
 /// Guest memory that the host may touch until it answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
@@ -60,34 +27,133 @@ pub struct Span {
     pub len: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct Request {
-    pub op: Op,
-    pub args: [u64; 4],
-    /// Unused places have length 0.
-    pub data: [Span; 3],
+/// What the guest wants. Each says only what it needs, so a slot that says more is malformed. Slice 8 adds
+/// addresses, connections and options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// Gives the host's stream this id.
+    Open { stream: StreamId, offer: Offer },
+    /// The host forgets the id. It answers everything else that is out for this stream first, each
+    /// with what had moved.
+    Close { stream: StreamId },
+    /// Answered when there are bytes, and `count` is how many came. A `count` of 0 without an error is
+    /// the end of the stream.
+    Recv { stream: StreamId, into: Span },
+    /// `count` is how many bytes the host took.
+    Send { stream: StreamId, from: Span },
+    /// Answered when the embedder wants something. The buffer gets a [`Command`](crate::Command) and its
+    /// payload, and `count` is the length of both.
+    NextCommand { into: Span },
+    /// What became of a job. Answered at once.
+    Report { job: JobId, news: News },
+}
+
+// Never 0, so that a slot that nobody has written is malformed.
+const OPEN: u32 = 1;
+const CLOSE: u32 = 2;
+const RECV: u32 = 3;
+const SEND: u32 = 4;
+const NEXT_COMMAND: u32 = 5;
+const REPORT: u32 = 6;
+
+/// A request as it lies in its slot. What it doesn't use is 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Words {
+    op: u32,
+    stream: u32,
+    args: [u64; 4],
+    /// Where some bytes are, and how many.
+    data: [[u64; 2]; 3],
+}
+impl Words {
+    fn new(op: u32, stream: StreamId, args: [u64; 4], data: Option<Span>) -> Words {
+        let data = data.map_or([0; 2], |span| [span.at.0, span.len.into()]);
+        Words {
+            op,
+            stream: stream.0,
+            args,
+            data: [data, [0; 2], [0; 2]],
+        }
+    }
+}
+impl Request {
+    fn words(&self) -> Words {
+        let nobody = StreamId(0);
+        match *self {
+            Request::Open { stream, offer } => {
+                Words::new(OPEN, stream, [offer.0.into(), 0, 0, 0], None)
+            }
+            Request::Close { stream } => Words::new(CLOSE, stream, [0; 4], None),
+            Request::Recv { stream, into } => Words::new(RECV, stream, [0; 4], Some(into)),
+            Request::Send { stream, from } => Words::new(SEND, stream, [0; 4], Some(from)),
+            Request::NextCommand { into } => Words::new(NEXT_COMMAND, nobody, [0; 4], Some(into)),
+            Request::Report { job, news } => {
+                let [kind, why, code] = news.words();
+                Words::new(REPORT, nobody, [job.0.into(), kind, why, code], None)
+            }
+        }
+    }
+    /// The request that these words look like. It has looked at no others, and at no more of each than it
+    /// needs.
+    fn like(words: &Words) -> Option<Request> {
+        let stream = StreamId(words.stream);
+        let [first, news @ ..] = words.args;
+        let [[at, len], ..] = words.data;
+        // Nobody asks to open nothing, or to move no bytes.
+        let offer = Some(Offer(low_half(first))).filter(|offer| *offer != Offer::NONE);
+        let span = Some(Span {
+            at: Gpa(at),
+            len: low_half(len),
+        })
+        .filter(|span| span.len != 0);
+        Some(match words.op {
+            OPEN => Request::Open {
+                stream,
+                offer: offer?,
+            },
+            CLOSE => Request::Close { stream },
+            RECV => Request::Recv {
+                stream,
+                into: span?,
+            },
+            SEND => Request::Send {
+                stream,
+                from: span?,
+            },
+            NEXT_COMMAND => Request::NextCommand { into: span? },
+            REPORT => Request::Report {
+                job: JobId(low_half(first)),
+                news: News::like(news)?,
+            },
+            _ => return None,
+        })
+    }
 }
 
 /// How much happened, and why it stopped. Both can be set.
-#[derive(Clone, Copy, Debug)]
+///
+/// Whoever asked knows how much there was to do, and holds the host to it: a `count` that is higher makes
+/// no sense either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reply {
     pub count: u64,
     pub error: Option<HostError>,
 }
 
-/// Slice 8 adds what only a network can say.
-#[repr(u32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HostError {
-    Closed = 1,
-    Denied,
-    Unsupported,
-    /// The host dropped the request without an answer.
-    Unanswered,
-    Failed,
+numbered! {
+    /// Slice 8 adds what only a network can say.
+    pub enum HostError {
+        Closed = 1,
+        Denied = 2,
+        Unsupported = 3,
+        /// The host dropped the request without an answer.
+        Unanswered = 4,
+        Failed = 5,
+    }
 }
 
-/// One request and its reply, in RAM.
+/// One request and its reply, in RAM. Everything up to `data` is the request. The reply that lies behind it
+/// is still the last one while the next request is out, and nobody reads the padding.
 #[repr(C, align(128))]
 pub struct Slot {
     op: AtomicU32,
@@ -99,52 +165,58 @@ pub struct Slot {
     _pad: [AtomicU32; 7],
 }
 
-/// A request that makes no sense, or a slot number that is too high. Only a broken or captured
-/// kernel writes one, so the machine stops.
+/// A slot, or the number of one, that makes no sense. No correct kernel writes such a request, and no
+/// correct host such a reply. So the machine stops, or the kernel does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BadSlot;
 
 impl Slot {
-    /// Guest side.
-    pub fn ask(&self, r: &Request) {
-        todo!()
+    /// Guest side. Writes every word, so nothing is left of an earlier request.
+    pub fn ask(&self, request: &Request) {
+        let words = request.words();
+        self.op.store(words.op, Relaxed);
+        self.stream.store(words.stream, Relaxed);
+        for (place, word) in self.args.iter().zip(words.args) {
+            place.store(word, Relaxed);
+        }
+        for (place, word) in self.data.iter().flatten().zip(words.data.iter().flatten()) {
+            place.store(*word, Relaxed);
+        }
     }
-    /// Host side. Copies the slot once and parses the copy.
+    /// Host side. Copies the slot once, and looks only at the copy.
+    ///
+    /// A slot is parsed by writing it again. If the request that it looks like isn't written as exactly
+    /// these words, it says something that we wouldn't have read.
+    ///
+    /// Whether the bytes are in RAM, or the stream is open, is for whoever knows that.
     pub fn asked(&self) -> Result<Request, BadSlot> {
-        todo!()
+        let words = Words {
+            op: self.op.load(Relaxed),
+            stream: self.stream.load(Relaxed),
+            args: self.args.each_ref().map(|word| word.load(Relaxed)),
+            data: (self.data.each_ref()).map(|span| span.each_ref().map(|word| word.load(Relaxed))),
+        };
+        let request = Request::like(&words).ok_or(BadSlot)?;
+        if request.words() == words || crate::wrong!(SpareWordPasses) {
+            Ok(request)
+        } else {
+            Err(BadSlot)
+        }
     }
     /// Host side.
-    pub fn answer(&self, r: Reply) {
-        todo!()
+    pub fn answer(&self, reply: Reply) {
+        self.count.store(reply.count, Relaxed);
+        self.error
+            .store(reply.error.map_or(0, |why| why as u32), Relaxed);
     }
     /// Guest side.
-    pub fn answered(&self) -> Reply {
-        todo!()
-    }
-}
-
-/// Slot numbers on their way from one side to the other. It has a place for every slot and a slot
-/// is in one ring at most, so it can't overflow.
-#[repr(C, align(128))]
-pub struct Ring {
-    /// Written by the sender.
-    tail: AtomicU32,
-    _pad: [AtomicU32; 31],
-    /// Written by the receiver.
-    head: AtomicU32,
-    _pad2: [AtomicU32; 31],
-    slots: [AtomicU32; SLOTS],
-}
-impl Ring {
-    /// One sender at a time. True if the other side may have stopped looking, and must be told.
-    #[must_use]
-    pub fn push(&self, slot: SlotId) -> bool {
-        todo!()
-    }
-    /// One receiver. After `None`, the next `push` is sure to return true. What it returns is always
-    /// below [`SLOTS`].
-    pub fn pop(&self) -> Result<Option<SlotId>, BadSlot> {
-        todo!()
+    pub fn answered(&self) -> Result<Reply, BadSlot> {
+        let count = self.count.load(Relaxed);
+        let error = match self.error.load(Relaxed) {
+            0 => None,
+            why => Some(HostError::numbered(why).ok_or(BadSlot)?),
+        };
+        Ok(Reply { count, error })
     }
 }
 
@@ -165,15 +237,14 @@ pub struct CpuRings {
 // padding.
 unsafe impl Atomics for SlotTable {}
 const _: () = {
-    assert!(size_of::<Slot>() == 128);
-    assert!(offset_of!(Slot, op) == 0 && offset_of!(Slot, stream) == 4);
-    assert!(offset_of!(Slot, args) == 8 && offset_of!(Slot, data) == 40);
-    assert!(offset_of!(Slot, count) == 88 && offset_of!(Slot, error) == 96);
-    assert!(offset_of!(Ring, tail) == 0 && offset_of!(Ring, head) == 128);
-    assert!(offset_of!(Ring, slots) == 256 && size_of::<Ring>() == 256 + SLOTS * 4);
-    assert!(offset_of!(CpuRings, outbox) == 0);
-    assert!(offset_of!(CpuRings, replies) == size_of::<Ring>());
-    assert!(size_of::<CpuRings>() == 2 * size_of::<Ring>());
-    assert!(offset_of!(SlotTable, slots) == 0 && offset_of!(SlotTable, cpus) == SLOTS * 128);
-    assert!(size_of::<SlotTable>() == SLOTS * 128 + MAX_CPUS * size_of::<CpuRings>());
+    laid_out(size_of::<Slot>() == 128);
+    laid_out(offset_of!(Slot, op) == 0 && offset_of!(Slot, stream) == 4);
+    laid_out(offset_of!(Slot, args) == 8 && offset_of!(Slot, data) == 40);
+    laid_out(offset_of!(Slot, count) == 88 && offset_of!(Slot, error) == 96);
+    laid_out(offset_of!(CpuRings, outbox) == 0);
+    laid_out(offset_of!(CpuRings, replies) == size_of::<Ring>());
+    laid_out(size_of::<CpuRings>() == size_of::<[Ring; 2]>());
+    laid_out(offset_of!(SlotTable, slots) == 0 && offset_of!(SlotTable, cpus) == SLOTS * 128);
+    let rings = size_of::<SlotTable>().wrapping_sub(SLOTS * 128);
+    laid_out(rings == size_of::<[CpuRings; MAX_CPUS]>());
 };

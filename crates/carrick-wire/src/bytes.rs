@@ -3,6 +3,7 @@
 //! A [`Record`] is a plain value, and reading one always copies it. So whoever checks it checks what
 //! nobody can change any more. [`Racy::read`](crate::Racy::read) does the same for memory that
 //! somebody else may be writing. What both sides use *in place* is [`Atomics`](crate::Atomics).
+use crate::check;
 use core::{ffi::CStr, mem, slice};
 
 /// Numbers in a fixed order. [`record!`](crate::record!) makes them, and checks what is promised
@@ -20,9 +21,9 @@ numbers!(u8 u16 u32 u64);
 // SAFETY: neighbours in an array have no gap between them.
 unsafe impl<T: Record, const N: usize> Record for [T; N] {}
 
-const _: () = assert!(
+const _: () = check(
     cfg!(target_endian = "little"),
-    "every record is little-endian, and so are we"
+    "every record is little-endian, and so are we",
 );
 
 /// Defines records, either with names for the fields or around a single one. It builds only if every
@@ -55,7 +56,7 @@ macro_rules! record {
             };
             // Only a union can be made of one field and have others. Safe code can't read it.
             let _ = ($(all.$field,)*);
-            $crate::for_record::assert!(
+            $crate::check(
                 $crate::for_record::size_of::<$name>() == end,
                 "a gap after the last field"
             );
@@ -100,7 +101,6 @@ macro_rules! record {
 #[doc(hidden)]
 pub mod for_record {
     pub use core::{
-        assert,
         clone::Clone,
         cmp::{Eq, Ord, PartialEq, PartialOrd},
         fmt::Debug,
@@ -112,8 +112,9 @@ pub mod for_record {
 
     /// A field that begins at `at`, which must be where the one before it ended.
     pub const fn field<T: super::Record>(at: usize, end: &mut usize) -> T {
-        assert!(at == *end, "a gap before this field");
-        *end += size_of::<T>();
+        super::check(at == *end, "a gap before this field");
+        // Both lie in one struct, so it can't wrap.
+        *end = end.wrapping_add(size_of::<T>());
         // SAFETY: any bytes are a value, and so are zeros.
         unsafe { super::mem::zeroed() }
     }
@@ -174,7 +175,7 @@ impl<'a> Cursor<'a> {
     pub fn bytes(&mut self, n: usize) -> Option<&'a [u8]> {
         let (piece, rest) = self.rest.split_at_checked(n)?;
         // It can't wrap: together they are the length of a slice.
-        (self.rest, self.at) = (rest, self.at + n);
+        (self.rest, self.at) = (rest, self.at.wrapping_add(n));
         Some(piece)
     }
     /// Up to the next zero, and past it. `None` if there's no zero.
@@ -188,7 +189,7 @@ impl<'a> Cursor<'a> {
     /// [`starting`](Cursor::starting). `None` if that's past the end, or `n` is 0.
     #[must_use]
     pub fn align(&mut self, n: usize) -> Option<()> {
-        let skip = self.at.checked_next_multiple_of(n)? - self.at;
+        let skip = (self.at.checked_next_multiple_of(n)?).checked_sub(self.at)?;
         self.bytes(skip).map(drop)
     }
     pub fn is_empty(&self) -> bool {

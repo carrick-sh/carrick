@@ -59,6 +59,40 @@ jobs:
           lscpu
           sudo dmesg | tail -300
 
+  # Plants each mistake that our crates list. The tests that it names must fail.
+  mistakes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Hosted runners have KVM, but only root may open it.
+      - run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - run: rustup toolchain install --no-self-update
+      - run: scripts/mistakes.sh
+
+  # Undefined behaviour that no ordinary run can see, in both of Miri's models of who may use what.
+  miri:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly-2026-12-22 --profile minimal -c miri -c rust-src
+      - run: cargo +nightly-2026-12-22 miri test --locked -p carrick-sync --test park --test errand --test storm
+        env:
+          STORM_SECS: 2
+          MIRIFLAGS: -Zmiri-env-forward=STORM_SECS
+      - run: cargo +nightly-2026-12-22 miri test --locked -p carrick-sync --test park --test errand --test storm
+        env:
+          STORM_SECS: 2
+          MIRIFLAGS: -Zmiri-env-forward=STORM_SECS -Zmiri-tree-borrows
+
   # Real Linux on real arm64: what its numbers are, and what it answers.
   native-arm64:
     runs-on: ubuntu-24.04-arm

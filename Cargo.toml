@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/*"]
+members = ["crates/*", "third_party/*"]
 resolver = "3"
 
 [workspace.package]
@@ -23,6 +23,8 @@ carrick-machine = { path = "crates/carrick-machine" }
 carrick-mem = { path = "crates/carrick-mem" }
 carrick-sync = { path = "crates/carrick-sync" }
 carrick-wire = { path = "crates/carrick-wire" }
+# A model checker for tests. Ours, because the published one skips orders. MIT
+loom = { path = "third_party/loom" }
 
 # Code that only a planted mistake switches on.
 [workspace.lints.rust]
@@ -32,9 +34,13 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(carrick_planted)"] }
 [workspace.lints.clippy]
 # A crate denies this once its piece has landed.
 todo = "warn"
-# `clippy.toml` lists the types. `scripts/lint.sh` turns it on for the crates that may not use them.
+# `clippy.toml` lists them. `scripts/lint.sh` turns each on for the crates that may not use them.
 disallowed_types = "allow"
+disallowed_macros = "allow"
 # Bytes. `clippy.toml` has the functions.
+little_endian_bytes = "warn"
+host_endian_bytes = "warn"
+big_endian_bytes = "warn"
 indexing_slicing = "warn"
 # Numbers.
 cast_possible_truncation = "warn"
@@ -70,6 +76,9 @@ opt-level = 3
 [profile.dev.package.generator]
 opt-level = 3
 [profile.dev.package.carrick-sync]
+opt-level = 3
+# Its ring misses a fence for a few nanoseconds only. Unoptimised, the receiver never came in time to show it.
+[profile.dev.package.carrick-wire]
 opt-level = 3
 
 # The exhaustive flush model of `carrick-cpu-x86` explores millions of states; optimise its tests.

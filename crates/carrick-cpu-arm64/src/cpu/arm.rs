@@ -1,7 +1,7 @@
 //! The CPU's own registers, its interrupt controller (GICv3), its timer, and its caches.
 use super::{MASKS, here, window};
 use carrick_arch::{CpuHead, CpuId, Frame, Gpa, PAGE};
-use carrick_wire::{BootRecord, arm64};
+use carrick_wire::{BootRecord, arm64, check, wrong};
 use core::{
     arch::asm,
     sync::atomic::{AtomicBool, Ordering::*},
@@ -149,7 +149,7 @@ pub(super) fn init_interrupts(record: &BootRecord, id: CpuId) -> u64 {
         if kind >> 32 == affinity {
             break;
         }
-        assert!(kind & 0x10 == 0, "this CPU has no redistributor");
+        check(kind & 0x10 == 0, "this CPU has no redistributor");
         mine = mine.at(if kind & 2 == 0 { 0x2_0000 } else { 0x4_0000 });
     }
     // SAFETY: `mine` is this CPU's own redistributor (`GICR_WAKER.ProcessorSleep`).
@@ -243,8 +243,16 @@ pub(super) fn start_flush(id: u64, first: u64, pages: usize) {
     }
 }
 pub(super) fn finish_flush() {
+    if wrong!(FlushSkipsBarrier) {
+        return;
+    }
     // SAFETY: only waits.
     unsafe { asm!("dsb ish; isb") }
+}
+pub(super) fn publish_entries() {
+    // SAFETY: only waits. The first makes the entries visible to every CPU's walks, and the second
+    // makes this CPU's next instructions look after that.
+    unsafe { asm!("dsb ishst; isb") }
 }
 /// Makes `table` the program's half of the address space, on this CPU.
 ///

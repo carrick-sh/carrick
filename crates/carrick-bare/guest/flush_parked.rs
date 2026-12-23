@@ -104,6 +104,7 @@ mod imp {
                 if rv0 & 1 == 0 && rv0 == rv1 && reads1 > reads0 {
                     fair += 1;
                 }
+                cx.record_done(if wait_parked { g } else { fair } as u32);
             }
             words[3].store(1, SeqCst);
             while READER_DONE.load(Acquire) == 0 {
@@ -118,7 +119,6 @@ mod imp {
             );
             cx.shared.out[4].store(fair, Relaxed);
             cx.shared.out[5].store(g, Relaxed);
-            cx.record_done(rounds as u32);
         } else if cx.cpu == CpuId(1) {
             let space = loop {
                 let addr = SPACE.load(Acquire);
@@ -132,6 +132,8 @@ mod imp {
             let mut regs = Regs::start(user(CODE), user(0));
             regs.rdi = WINDOW;
             regs.rsi = STATUS;
+            // It counts nothing while its program runs. The first CPU waits until it's back.
+            cx.record_done(cx.rounds());
             READER_READY.store(1, Release);
             loop {
                 match A::enter_user(&mut regs) {
@@ -146,7 +148,6 @@ mod imp {
                 }
             }
             READER_DONE.store(1, Release);
-            cx.record_done(cx.rounds());
         } else {
             cx.record_done(cx.rounds());
         }
@@ -189,6 +190,16 @@ static WAIT_SPACE: AtomicU64 = AtomicU64::new(0);
 static WAIT_READY: AtomicU32 = AtomicU32::new(0);
 static WAIT_STOP: AtomicU32 = AtomicU32::new(0);
 static WAIT_READERS_DONE: AtomicU32 = AtomicU32::new(0);
+static WAIT_FULL_READS: AtomicU64 = AtomicU64::new(0);
+
+#[repr(C, align(64))]
+struct SeqCell(AtomicU64);
+/// Even = outside `read_user`, odd = inside `read_user`. One cache line per reader avoids false
+/// sharing on high CPU counts.
+static WAIT_SEQS: [SeqCell; carrick_wire::MAX_CPUS] =
+    [const { SeqCell(AtomicU64::new(0)) }; carrick_wire::MAX_CPUS];
+static WAIT_SNAP: [AtomicU64; carrick_wire::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; carrick_wire::MAX_CPUS];
 
 fn fill_frame(frame: Frame, word: u64) {
     // SAFETY: frame holds PAGE bytes and all accesses here are atomic u64 words.
@@ -199,9 +210,11 @@ fn fill_frame(frame: Frame, word: u64) {
     core::sync::atomic::fence(Release);
 }
 
-/// Peers copy two contiguous pages in a loop while CPU 0 unmaps the second page, flushes, and
-/// immediately poisons the unmapped frame. Catches a `Flush::wait` that returns before every reader
-/// has dropped the old translation (#4422 P0.5).
+/// Peers copy two contiguous pages in a loop while CPU 0 unmaps the second page, flushes, poisons
+/// the unmapped frame, and holds page 2 absent until every in-flight reader leaves `read_user`.
+/// Each round waits until page 2 has been read into a reader's TLB and at least one reader is
+/// inside `read_user` before unmapping, so a `Flush::wait` that returns early is aimed at an active
+/// reader and remapping `new` cannot hide a late read of `old` (#4422 P0.5, #4457).
 pub fn waits_for_readers(cx: &mut Cx) {
     assert!(
         cx.cpus >= 2,
@@ -232,23 +245,57 @@ pub fn waits_for_readers(cx: &mut Cx) {
             start: user(WAIT_VA_SECOND),
             pages: Pages(1),
         };
+        let readers = cx.cpus as usize;
+        let mut prev_reads = 0u64;
+        let mut aimed = 0u64;
         for round in 0..rounds {
             let old = frames[(round & 1) as usize];
             let new = frames[((round + 1) & 1) as usize];
             fill_frame(new, GOOD_WORD);
+            // Wait until page 2 has been read into a reader's TLB and at least one reader is
+            // inside its `read_user` critical section before unmapping and flushing.
+            let mut in_flight = false;
+            loop {
+                if WAIT_FULL_READS.load(Acquire) > prev_reads {
+                    for id in 1..readers {
+                        let s = WAIT_SEQS[id].0.load(SeqCst);
+                        WAIT_SNAP[id].store(s, Relaxed);
+                        if s & 1 == 1 {
+                            in_flight = true;
+                        }
+                    }
+                    if in_flight {
+                        break;
+                    }
+                }
+                core::hint::spin_loop();
+            }
+            prev_reads = WAIT_FULL_READS.load(Relaxed);
+            aimed += 1;
             pte.store(Pte::encode(Entry::Absent), Release);
             A::flush(space.root(), range).wait();
             // Poison immediately after `wait()` returns: any reader still using a stale TLB entry
-            // for `old` sees `0xaa` instead of `0x55`.
+            // for `old` sees `0xaa` instead of `0x55`. Hold page 2 absent until every in-flight
+            // reader exits `read_user` so remapping `new` cannot hide a late read of `old`.
             fill_frame(old, POISON_WORD);
+            for id in 1..readers {
+                let before = WAIT_SNAP[id].load(Relaxed);
+                if before & 1 == 1 {
+                    while WAIT_SEQS[id].0.load(Acquire) == before {
+                        core::hint::spin_loop();
+                    }
+                }
+            }
             pte.store(Pte::encode(Entry::Page(new, RO)), Release);
+            A::publish_entries();
             cx.shared.out[0].store(u64::from(round + 1), Relaxed);
+            cx.record_done(round + 1);
         }
         WAIT_STOP.store(1, Release);
         while WAIT_READERS_DONE.load(Acquire) < cx.cpus - 1 {
             core::hint::spin_loop();
         }
-        cx.record_done(rounds);
+        cx.shared.out[2].store(aimed, Relaxed);
     } else {
         let space = loop {
             let addr = WAIT_SPACE.load(Acquire);
@@ -264,15 +311,21 @@ pub fn waits_for_readers(cx: &mut Cx) {
         let there = NonNull::new(buf).expect("the window isn't at zero");
         // SAFETY: nobody frees it, and only this CPU has it.
         let copy = unsafe { Racy::new(there, 2 * PAGE) };
+        let seq = &WAIT_SEQS[cx.cpu.0 as usize].0;
         let mut full_reads = 0u64;
         WAIT_READY.fetch_add(1, AcqRel);
         while WAIT_STOP.load(Acquire) == 0 {
+            cx.follow_first();
+            let before = seq.load(Relaxed);
+            seq.store(before + 1, SeqCst);
             // SAFETY: `WAIT_VA_FIRST..WAIT_VA_FIRST + 2 * PAGE` is in the user half, and `buf` is
             // valid kernel memory of length `2 * PAGE`.
-            let left = unsafe { A::copy_user(buf, WAIT_VA_FIRST as *const u8, 2 * PAGE) };
+            let left = unsafe { A::read_user(buf, user(WAIT_VA_FIRST), 2 * PAGE) };
+            seq.store(before + 2, SeqCst);
             let copied = 2 * PAGE - left;
             if copied > PAGE {
                 full_reads += 1;
+                WAIT_FULL_READS.fetch_add(1, Release);
                 for i in 0..(copied - PAGE) / 8 {
                     let word = copy.view::<AtomicU64>(PAGE + i * 8).unwrap().load(Relaxed);
                     assert_eq!(

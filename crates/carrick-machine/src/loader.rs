@@ -1,9 +1,12 @@
 //! The kernel file: an ordinary ELF file with one note.
-use crate::{GuestRam, Machine, OutsideRam, RegisterValue};
+use crate::{CpuCount, GuestRam, HostFacts, Machine, OutsideRam, RegisterValue};
 use carrick_elf::{BadElf, Elf, SegmentKind};
-use carrick_wire::{BootRecord, Cursor, Gpa, KernelNote, PROTOCOL, bytes_of};
+use carrick_wire::{
+    BootRecord, CrashRecord, Cursor, Gpa, KernelNote, PROTOCOL, SlotTable, TraceRing, bytes_of,
+    planted, wrong,
+};
 
-/// The record gets a page of its own.
+/// Whatever both sides use starts on a page of its own.
 const PAGE: u64 = 4096;
 
 pub struct KernelFile {
@@ -16,6 +19,24 @@ struct Segment {
     /// What the file has. The rest of `len` is zero.
     bytes: Vec<u8>,
     len: u64,
+}
+/// What the kernel file can't know.
+#[derive(Clone, Copy, Debug)]
+pub struct Start<'a> {
+    pub cpus: CpuCount,
+    pub facts: &'a HostFacts,
+    pub seed: [u8; 32],
+    /// So many bytes for whoever starts the machine, such as a test. No kernel looks there.
+    pub own: u64,
+}
+/// A kernel that is ready to run.
+#[derive(Clone, Debug)]
+pub struct Loaded {
+    pub entry: EntryState,
+    /// As the kernel will read it.
+    pub record: BootRecord,
+    /// Where [`Start::own`] is.
+    pub own: Gpa,
 }
 impl KernelFile {
     /// Parses a kernel file for `ours`, which is [`Backend::MACHINE`](crate::Backend::MACHINE).
@@ -62,36 +83,80 @@ impl KernelFile {
     pub fn note(&self) -> &KernelNote {
         &self.note
     }
-    /// Copies the kernel and the record into RAM that nobody has touched yet, so that it is still
-    /// zero. It fills in what only it knows: the protocol, the record's size, where RAM is, and
-    /// where the free part begins.
-    pub fn load(&self, ram: &GuestRam, record: BootRecord) -> Result<EntryState, BadKernel> {
-        let mut end = ram.base().0;
+    /// Puts the kernel, and all that both sides use, into RAM that nobody has touched yet, so that the rest
+    /// of it is zero.
+    ///
+    /// In this order: the kernel, the boot record, a crash record for each CPU, the slot table, a trace
+    /// ring for each CPU, [`Start::own`]. What follows is free.
+    pub fn load(&self, ram: &GuestRam, start: &Start<'_>) -> Result<Loaded, BadKernel> {
+        let mut places = Places {
+            ram,
+            end: ram.base(),
+        };
         for s in &self.segments {
-            ram.bytes(s.at, s.len)?;
+            places.keep(s.at, s.len)?;
             write(ram, s.at, &s.bytes)?;
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             forget_old_code(ram, s.at, s.bytes.len());
-            end = end.max(s.at.0 + s.len);
         }
-        // RAM is whole pages, so where the record fits, its page does.
-        let at = Gpa(end.next_multiple_of(PAGE));
+        let cpus = start.cpus.get();
+        let at = places.next::<BootRecord>(1)?;
+        let crash = places.next::<CrashRecord>(cpus.into())?;
+        let slots = places.next::<SlotTable>(1)?;
+        let rings = if wrong!(RingsForOneCpu) { 1 } else { cpus };
+        let trace = places.next::<TraceRing>(rings.into())?;
+        let own = places.next::<u8>(start.own)?;
+        let free = places.next::<u8>(0)?;
         let record = BootRecord {
             protocol: PROTOCOL,
             bytes: u32::try_from(size_of::<BootRecord>()).expect("the record is small"),
+            planted: planted(),
+            cpus,
             ram_base: ram.base().0,
             ram_len: ram.len(),
-            free_base: at.0 + PAGE,
-            ..record
+            free_base: free.0,
+            images_base: start.facts.images_base.0,
+            images_len: start.facts.images_len,
+            counter_hz: start.facts.counter_hz.get(),
+            slots: slots.0,
+            trace: trace.0,
+            crash: crash.0,
+            platform: start.facts.platform,
+            seed: start.seed,
         };
         write(ram, at, bytes_of(&record))?;
-        Ok(EntryState {
+        let entry = EntryState {
             pc: self.entry,
             record: at.0,
             registers: (self.note.registers.into_iter())
                 .filter(|r| r.register != 0)
                 .collect(),
-        })
+        };
+        Ok(Loaded { entry, record, own })
+    }
+}
+/// Hands out RAM from the front.
+struct Places<'a> {
+    ram: &'a GuestRam,
+    /// Nobody has anything from here on.
+    end: Gpa,
+}
+impl Places<'_> {
+    /// Somebody else has chosen this place.
+    fn keep(&mut self, at: Gpa, len: u64) -> Result<(), OutsideRam> {
+        self.ram.bytes(at, len)?;
+        let end = at.0.checked_add(len).ok_or(OutsideRam)?;
+        self.end = self.end.max(Gpa(end));
+        Ok(())
+    }
+    /// Room for `n` of them side by side, from the next page on.
+    fn next<T>(&mut self, n: u64) -> Result<Gpa, OutsideRam> {
+        const { assert!(align_of::<T>() as u64 <= PAGE) };
+        let at = self.end.0.checked_next_multiple_of(PAGE);
+        let at = Gpa(at.ok_or(OutsideRam)?);
+        let len = n.checked_mul(size_of::<T>() as u64).ok_or(OutsideRam)?;
+        self.keep(at, len)?;
+        Ok(at)
     }
 }
 /// An arm64 Mac's CPUs may still have what was there before in their instruction caches, and the
@@ -171,6 +236,3 @@ pub struct EntryState {
     pub record: u64,
     pub registers: Vec<RegisterValue>,
 }
-/// One CPU's registers, for a crash report.
-#[derive(Clone, Debug)]
-pub struct RegisterFile(pub Vec<RegisterValue>);

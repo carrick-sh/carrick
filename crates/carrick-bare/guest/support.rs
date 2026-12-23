@@ -32,6 +32,14 @@ impl Cx {
     pub fn bump_done(&self) {
         self.shared.done[self.cpu.0 as usize].fetch_add(1, Release);
     }
+    /// For a CPU without rounds of its own: it's still there in the first CPU's round. It writes only when
+    /// that is a new one, because all CPUs share the line.
+    pub fn follow_first(&self) {
+        let now = self.shared.done[0].load(Relaxed);
+        if self.shared.done[self.cpu.0 as usize].load(Relaxed) != now {
+            self.record_done(now);
+        }
+    }
     /// Does nothing for a while, up to `most` turns of a loop.
     pub fn spin(&mut self, most: u64) {
         for _ in 0..self.chance.below(most) {
@@ -58,7 +66,6 @@ impl Chance {
     }
 }
 
-/// The host's page comes first, then the free frames.
 static HOST_PAGE: AtomicU64 = AtomicU64::new(0);
 static NEXT_FREE: AtomicU64 = AtomicU64::new(0);
 static FRAME_LIMIT: AtomicU64 = AtomicU64::new(0);
@@ -87,21 +94,16 @@ pub fn set_crash_thread(cpu: CpuId, thread: u64) {
 
 #[unsafe(no_mangle)]
 fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
-    // Every CPU stores the same number, and the test starts with the frame after it.
-    let host_page = record.free_base / PAGE as u64;
+    // Every CPU stores the same numbers.
+    let host_page = Shared::at(record).0 / PAGE as u64;
     let ram_end = record
         .ram_base
         .checked_add(record.ram_len)
         .expect("guest RAM overflows u64");
-    let frame_limit = if record.crash >= record.free_base && record.crash < ram_end {
-        record.crash
-    } else {
-        ram_end
-    };
     HOST_PAGE.store(host_page, Release);
     CRASH_RECORDS.store(record.crash, Release);
-    FRAME_LIMIT.store(frame_limit / PAGE as u64, Release);
-    NEXT_FREE.fetch_max(host_page + 1, SeqCst);
+    FRAME_LIMIT.store(ram_end / PAGE as u64, Release);
+    NEXT_FREE.fetch_max(record.free_base / PAGE as u64, SeqCst);
     let shared = shared();
     assert!(record.cpus > 0, "record.cpus is 0");
     assert!(shared.rounds.load(Relaxed) > 0, "test asked for 0 rounds");
@@ -199,6 +201,7 @@ impl Space {
     pub fn map(&self, at: u64, frame: Frame, rights: Rights) {
         let page = Entry::Page(frame, rights);
         self.entry(user(at)).store(Pte::encode(page), Release);
+        A::publish_entries();
     }
     pub fn unmap(&self, at: u64) {
         self.entry(user(at))

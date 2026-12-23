@@ -5,7 +5,7 @@ use loom::{
     cell::UnsafeCell,
     sync::{
         Mutex,
-        atomic::{AtomicPtr, AtomicU64, AtomicUsize},
+        atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize},
     },
     thread::{Thread, current, park, yield_now},
 };
@@ -18,7 +18,7 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering, Ordering::*},
+        atomic::{Ordering, Ordering::*},
     },
     vec::Vec,
 };
@@ -89,7 +89,8 @@ pub fn no_lock_is_held(what: &str) {
     assert_eq!(HELD.with(|h| h.get()), 0, "{what} with a lock held")
 }
 
-/// `saved` stands for the registers. Whoever queues the thread reads them.
+/// `saved` stands for the registers. Whoever queues the thread reads them. The two flags are loom's,
+/// because `queue` and `nudge` promise more than that somebody comes: he sees what we did before.
 pub struct Seat {
     saved: UnsafeCell<Option<Thread>>,
     queued: AtomicBool,
@@ -182,20 +183,24 @@ unsafe impl<const ONE: bool> Platform for Loom<ONE> {
         }
         CPU.with(|c| c.set(seat.moves_to.get()));
     }
-    unsafe fn queue(seat: &Seat, _: &mut At<'_, Drain>) {
+    unsafe fn queue(seat: *const Seat, _: &mut At<'_, Drain>) {
         no_lock_is_held("a thread is queued");
+        // SAFETY: here a word lives as long as its `World`.
+        let seat = unsafe { &*seat };
         seat.run_queue.fetch_add(1, AcqRel);
-        assert!(!seat.queued.swap(true, SeqCst), "I5: queued twice");
         // SAFETY: loom checks it.
         let thread = seat.saved.with(|s| unsafe { (*s).clone() });
-        thread
-            .expect("I5: queued before its registers were saved")
-            .unpark();
+        let thread = thread.expect("I5: queued before its registers were saved");
+        // From here on it may run, and save them again.
+        let before = order!(SeqCst, QueueCarriesNothing);
+        assert!(!seat.queued.swap(true, before), "I5: queued twice");
+        thread.unpark();
         // It may run, and wait again, before we go on.
         seat.run_queue.fetch_add(1, AcqRel);
     }
     fn nudge(seat: &Seat) {
-        seat.interrupted.store(true, SeqCst);
+        seat.interrupted
+            .store(true, order!(SeqCst, NudgeCarriesNothing));
         if let Some(t) = seat.thread.get() {
             t.unpark()
         }
@@ -322,6 +327,7 @@ impl<T> Grave<T> {
         // SAFETY: both are used once, and `begin` frees the memory.
         unsafe {
             let at: *mut ManuallyDrop<T> = Box::into_raw(ManuallyDrop::take(&mut old.0));
+            #[expect(clippy::disallowed_methods, reason = "it is moved, not made of bytes")]
             let value = ManuallyDrop::into_inner(at.read());
             at.cast::<u8>().write_bytes(1, size_of::<T>());
             GRAVES.with(|g| g.borrow_mut().push((at.cast(), Layout::new::<T>())));

@@ -1,6 +1,7 @@
 //! Lock order, checked by the compiler (RANK).
 //!
 //! A wrong order fails in `cargo build`, not in `cargo check`.
+use crate::check;
 use core::marker::PhantomData;
 
 mod sealed {
@@ -82,7 +83,10 @@ impl MayWaitForever for SizeL {}
 macro_rules! spin {
     ($($level:ty)*) => {$(
         impl Spin for $level {}
-        const _: () = assert!(<$level>::RANK > Drain::RANK);
+        const _: () = check(
+            <$level>::RANK > Drain::RANK,
+            "the drain list comes before every spinlock",
+        );
     )*};
 }
 spin!(FamilyL SignalsL MembersL ObjectL FrontL PagesL TablesL TimerL CpuL HeapL NodeL);
@@ -106,15 +110,15 @@ impl<L: Level> At<'_, L> {
     /// from "no spinlock" to a spinlock's level: under one kernel lock, that level says it's held.
     pub fn lend<To: Level>(&mut self) -> At<'_, To> {
         const {
-            assert!(L::RANK <= To::RANK, "a token lent as an earlier level");
-            assert!(!spins::<To>() || spins::<L>(), "no spinlock is held here");
+            check(L::RANK <= To::RANK, "a token lent as an earlier level");
+            check(!spins::<To>() || spins::<L>(), "no spinlock is held here");
         }
         At(PhantomData)
     }
 
     /// What each method that takes a lock at `To` calls first.
     pub(crate) fn take<To: Level>(&mut self) -> At<'_, To> {
-        const { assert!(L::RANK < To::RANK, "lock taken out of order") };
+        const { check(L::RANK < To::RANK, "lock taken out of order") };
         At(PhantomData)
     }
 
