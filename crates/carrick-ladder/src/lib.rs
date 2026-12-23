@@ -1,17 +1,16 @@
 //! The test runner, and what tests need: a CPU made of host threads, a real CPU without a kernel, and
 //! a second personality.
 #![cfg_attr(target_os = "none", no_std)]
-#![cfg_attr(
-    not(target_os = "none"),
-    expect(dead_code, unused_variables, reason = "the bodies are still `todo!()`")
-)]
 
+#[cfg(not(target_os = "none"))]
+pub mod alone;
 #[cfg(not(target_os = "none"))]
 pub mod fake_cpu;
 pub mod kernels;
+#[cfg(carrick_planted)]
+pub mod mistakes;
 #[cfg(not(target_os = "none"))]
 pub mod native;
-#[cfg(target_os = "none")]
 pub mod one_each;
 #[cfg(not(target_os = "none"))]
 pub mod plant;

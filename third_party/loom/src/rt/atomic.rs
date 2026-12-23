@@ -210,7 +210,7 @@ impl<T: Numeric> Atomic<T> {
 
             trace!(state = ?self.state, "Atomic::unsync_load");
 
-            let index = state.newest(&execution.threads);
+            let index = state.newest(&execution.threads, &mut execution.path);
             T::from_u64(state.stores[index].value)
         })
     }
@@ -298,7 +298,7 @@ impl<T: Numeric> Atomic<T> {
     ///
     /// `with_mut` must happen-after all stores to the cell.
     pub(crate) fn with_mut<R>(&mut self, location: Location, f: impl FnOnce(&mut T) -> R) -> R {
-        let value = super::execution(|execution| {
+        let (value, index) = super::execution(|execution| {
             let state = self.state.get_mut(&mut execution.objects);
 
             state
@@ -310,11 +310,11 @@ impl<T: Numeric> Atomic<T> {
 
             trace!(state = ?self.state, "Atomic::with_mut");
 
-            let index = state.newest(&execution.threads);
-            T::from_u64(state.stores[index].value)
+            let index = state.newest(&execution.threads, &mut execution.path);
+            (T::from_u64(state.stores[index].value), index)
         });
 
-        struct Reset<T: Numeric>(T, object::Ref<State>);
+        struct Reset<T: Numeric>(T, object::Ref<State>, usize);
 
         impl<T: Numeric> Drop for Reset<T> {
             fn drop(&mut self) {
@@ -327,8 +327,7 @@ impl<T: Numeric> Atomic<T> {
 
                     // The value may have been mutated, so it must be placed
                     // back.
-                    let index = state.newest(&execution.threads);
-                    state.stores[index].value = T::into_u64(self.0);
+                    state.stores[self.2].value = T::into_u64(self.0);
 
                     if !std::thread::panicking() {
                         state.track_unsync_mut(&execution.threads);
@@ -338,7 +337,7 @@ impl<T: Numeric> Atomic<T> {
         }
 
         // Unset on exit
-        let mut reset = Reset(value, self.state);
+        let mut reset = Reset(value, self.state, index);
         f(&mut reset.0)
     }
 
@@ -505,19 +504,25 @@ impl State {
         self.known_to(&threads.active().causality)
     }
 
-    /// The newest value, for a thread that knows of every store. That isn't always the one that ran last,
-    /// because a read-modify-write may have taken an old value since. If nothing says which of two is
-    /// newer, it's the one that ran later. In another order that is the other one.
-    fn newest(&mut self, threads: &thread::Set) -> usize {
+    /// The newest value, for a thread that knows of every store. That isn't always the one that ran last. If
+    /// nothing says which of two is newer, each has its turn, as for a load. From then on it is settled.
+    fn newest(&mut self, threads: &thread::Set, path: &mut rt::Path) -> usize {
         if wrong!(LastIsNewest) {
             return index(self.cnt - 1);
         }
-        let from = (self.cnt as usize).saturating_sub(self.stores.len()) as u16;
-        let newest = (from..self.cnt)
-            .rev()
-            .map(index)
-            .find(|i| self.is_readable(threads, *i))
-            .expect("[loom internal bug] every store comes before another");
+        if path.is_traversed() {
+            let mut seed = [0; MAX_ATOMIC_HISTORY];
+            let mut n = self.matching(&mut seed, |i| self.is_readable(threads, i));
+            if wrong!(TheLaterOneIsNewest) {
+                let age = |i: &u8| {
+                    (index(self.cnt - 1) + self.stores.len() - *i as usize) % self.stores.len()
+                };
+                seed[0] = *seed[..n].iter().min_by_key(|i| age(i)).unwrap();
+                n = 1;
+            }
+            path.push_load(&seed[..n]);
+        }
+        let newest = path.branch_load();
         self.order.add(self.seen(threads), newest);
         newest
     }

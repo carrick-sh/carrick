@@ -6,6 +6,7 @@ use crate::{
     list::{Place, Who},
     stop,
     word::say,
+    wrong,
 };
 use core::{
     cell::Cell,
@@ -97,8 +98,9 @@ impl<T: State> Count<T> {
                 if let Some((got, at)) = granted {
                     O::granted(&this, at, got)
                 }
-                #[cfg(test)]
+                #[cfg(carrick_planted)]
                 if wrong!(CountNeverGivenBack) {
+                    #[expect(clippy::mem_forget, reason = "that's the mistake")]
                     core::mem::forget(this)
                 }
             },
@@ -131,18 +133,18 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
         gate: &Gate<T, L, P>,
         want: T::Want,
     ) {
-        #[cfg(test)]
+        #[cfg(carrick_planted)]
         let looked = wrong!(ObjectChecksThenEnrols) && !gate.hold(at, |w, _| w.may_go(&want));
         let count = Count::of::<O>(owner);
-        #[cfg(test)]
+        #[cfg(carrick_planted)]
         if wrong!(NodeTakesNoCount) {
             // SAFETY: none. That's the mistake.
             drop(unsafe { O::Ref::from_raw(count.owner.cast()) });
         }
         let old = gate.hold_raw(at, |w, at| {
-            #[cfg(test)]
+            #[cfg(carrick_planted)]
             let lawless = looked || wrong!(ObjectNobodyChecks);
-            #[cfg(not(test))]
+            #[cfg(not(carrick_planted))]
             let lawless = false;
             // Asked before it joins, because a FIFO gate lets nobody go past its queue.
             let goes = w.may_go(&want);
@@ -189,18 +191,18 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
                         let first = self.leave(w, gate);
                         (Stage::Withdrawn(count), None, None, first)
                     }
-                    #[cfg(test)]
+                    #[cfg(carrick_planted)]
                     Stage::Granted(count, got) if wrong!(ObjectRunsTwice) => {
                         #[expect(clippy::disallowed_methods, reason = "that's the mistake")]
                         // SAFETY: none, for the same reason.
                         let copy = unsafe { ptr::read(&got) };
                         (Stage::Granted(count, got), None, Some(copy), false)
                     }
-                    #[cfg(test)]
+                    #[cfg(carrick_planted)]
                     Stage::Granted(count, _) if wrong!(ResultDropped) => {
                         (Stage::Withdrawn(count), None, None, false)
                     }
-                    #[cfg(test)]
+                    #[cfg(carrick_planted)]
                     Stage::Granted(count, got) if wrong!(WithdrawFreesALinkedNode) => {
                         (Stage::Free, Some(count), Some(got), false)
                     }
@@ -263,7 +265,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
     /// The errand of a node, which `grant` put on a list, now taken off it.
     unsafe fn run(errand: NonNull<Errand>, at: &mut At<'_, Drain>) {
         let node = errand.cast::<Self>().as_ptr();
-        #[cfg(test)]
+        #[cfg(carrick_planted)]
         if wrong!(AnErrandFollowsItsGate) {
             // SAFETY: none. That's the mistake.
             unsafe { &*(*node).place.home() }.hold(at, |_, _| ())
@@ -272,7 +274,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
             let (next, count, got) = match replace(stage, Stage::Free) {
                 Stage::Granted(count, got) => (Stage::Free, Some(count), Some(got)),
                 Stage::Withdrawn(count) => (Stage::Free, Some(count), None),
-                #[cfg(test)]
+                #[cfg(carrick_planted)]
                 Stage::Again(count) if wrong!(ErrandTakesTheNewCount) => {
                     (Stage::Free, Some(count), None)
                 }
@@ -287,11 +289,12 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
         let (count, got) = unsafe { Locked::hold_and_part(&raw const (*node).stage, at, look) };
         // From here on, somebody else may grant the node, or take it away.
         if let Some(count) = count {
-            #[cfg(test)]
+            #[cfg(carrick_planted)]
             if wrong!(ClearsAfterGranted) {
                 count.spend(got.map(|got| (got, &mut *at)));
                 // SAFETY: none. That's the mistake.
                 return unsafe { &(*node).stage }.hold(at, |stage, _| {
+                    #[expect(clippy::mem_forget, reason = "the count has been given back already")]
                     core::mem::forget(replace(stage, Stage::Free))
                 });
             }
@@ -320,7 +323,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
             }
         })
     }
-    #[cfg(test)]
+    #[cfg(carrick_planted)]
     pub(crate) fn home(&self) -> *const Gate<T, L, P> {
         self.place.home()
     }

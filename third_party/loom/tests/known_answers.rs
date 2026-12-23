@@ -3,7 +3,7 @@
 //! to reach each of them, and nothing else. `random_programs` does the same with many more programs,
 //! whose outcomes a second program works out.
 //!
-//! loom 0.7.3 fails 21 of these 28.
+//! loom 0.7.3 fails 23 of these 30.
 
 use loom::cell::UnsafeCell;
 use loom::sync::atomic::{fence, AtomicU32, Ordering::*};
@@ -118,6 +118,41 @@ fn whoever_has_it_alone_finds_the_newest_value() {
     for (what, look) in looks {
         let got = at_the_end(look);
         assert_eq!(got, BTreeSet::from([(0, 1), (1, 2)]), "{what}");
+    }
+}
+
+/// If nothing says which of two stores is newer, either may be. Here they always run in the same order.
+#[test]
+fn whoever_has_it_alone_finds_either_of_two() {
+    for alone in [false, true] {
+        let all = Arc::new(StdMutex::new(BTreeSet::new()));
+        let seen = all.clone();
+        loom::model(move || {
+            let s = Arc::new((AtomicU32::new(0), AtomicU32::new(0)));
+            let (one, two) = (s.clone(), s.clone());
+            let first = thread::spawn(move || {
+                one.0.store(1, Relaxed);
+                one.1.store(1, Relaxed);
+            });
+            let second = thread::spawn(move || {
+                let later = two.1.load(Relaxed);
+                two.0.store(2, Relaxed);
+                later
+            });
+            first.join().unwrap();
+            let later = second.join().unwrap();
+            let mut s = Arc::try_unwrap(s).unwrap();
+            // SAFETY: nobody else has it.
+            let last = if alone {
+                s.0.with_mut(|x| *x)
+            } else {
+                unsafe { s.0.unsync_load() }
+            };
+            assert_eq!(s.0.load(Relaxed), last, "it changes afterwards");
+            seen.lock().unwrap().insert((later, last));
+        });
+        let want = BTreeSet::from([(0, 1), (0, 2), (1, 1), (1, 2)]);
+        assert_eq!(*all.lock().unwrap(), want, "with_mut: {alone}");
     }
 }
 
@@ -614,6 +649,29 @@ fn whoever_has_waited_can_still_come_before_a_later_step() {
         ],
         [[0, 1, 0, 5], [4, 0, 0, 5]],
     );
+}
+
+/// A thread that waits for others, because it has yielded so often, may still have to come before what one
+/// of them did. With a limit, only an earlier point of the search leads there. Found with random programs.
+#[test]
+fn whoever_has_to_wait_is_still_in_the_search() {
+    let stores: Body = |s| {
+        (0..2).for_each(|_| thread::yield_now());
+        s.y.store(2, Relaxed);
+        thread::yield_now();
+        s.x.store(1, Relaxed);
+        0
+    };
+    let waits: Body = |s| {
+        (0..5).for_each(|_| thread::yield_now());
+        let first = s.x.load(Relaxed);
+        thread::yield_now();
+        both(first, s.x.load(Relaxed))
+    };
+    let adds: Body = |s| s.y.fetch_add(10, Relaxed);
+    let got = outcomes(Some(0), [|_| 0, adds, stores, waits, |s| s.y.load(Relaxed)]);
+    let there = got.contains(&vec![0, 2, 0, 0, 12, 1]);
+    assert!(there, "it doesn't reach [0, 2, 0, 0, 12, 1], only {got:?}");
 }
 
 #[test]
