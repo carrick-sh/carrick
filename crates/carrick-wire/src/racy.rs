@@ -1,6 +1,7 @@
 //! Memory that a program, another CPU or the host may be writing right now.
 #![expect(
     clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
     reason = "this is where bytes are copied by hand, so that nobody else has to"
 )]
 use crate::{Record, bytes::filled, bytes_of, check, must};

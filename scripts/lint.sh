@@ -54,6 +54,5 @@ for target in x86_64-unknown-none aarch64-unknown-none-softfloat; do
     lint --no-deps --target $target $(as personality) -- $guest $door -W clippy::disallowed_types
     lint --no-deps --target $target $(as kernel) -- $guest -W clippy::disallowed_types
 done
-# T2 lets carrick-wire say "embedder" too.
 # T5 adds a word for `carrick`:  -- $all $door -W clippy::expect_used -W clippy::panic -W clippy::exit
 #           -W clippy::print_stdout -W clippy::print_stderr
