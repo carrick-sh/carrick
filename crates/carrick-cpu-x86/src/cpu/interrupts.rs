@@ -16,7 +16,6 @@ const BASE: u32 = 0x1b;
 const LOWEST_PRIORITY: u32 = 0x808;
 const END: u32 = 0x80b;
 const SPURIOUS_AND_ON: u32 = 0x80f;
-const SEND: u32 = 0x830;
 const TIMER: u32 = 0x832;
 const DEADLINE: u32 = 0x6e0;
 
@@ -57,8 +56,18 @@ pub(super) fn on_interrupt(cause: u64, at: [u64; 3]) {
 }
 
 const NOW: u64 = 1 << 14;
+/// Sends an interrupt; `SEND` stays private here so every write is fenced.
+///
+/// Intel SDM Vol. 3A ("MSR Access in x2APIC Mode", doc. 325384) requires `mfence; lfence` before
+/// `WRMSR` to `0x830` so prior stores are visible first; AMD64 APM Vol. 2 (pub. 24593) requires `mfence`.
+fn send(value: u64) {
+    const SEND: u32 = 0x830;
+    // SAFETY: orders prior memory stores ahead of the non-serializing x2APIC ICR `WRMSR`.
+    unsafe { asm!("mfence; lfence", options(nostack, preserves_flags)) };
+    write_msr(SEND, value);
+}
 pub(super) fn wake(cpu: CpuId) {
-    write_msr(SEND, (cpu.0 as u64) << 32 | NOW | WAKE);
+    send((cpu.0 as u64) << 32 | NOW | WAKE);
 }
 /// One bit for each CPU. One write reaches sixteen of them.
 pub(super) fn ask_for_flush(cpus: u64) {
@@ -66,7 +75,7 @@ pub(super) fn ask_for_flush(cpus: u64) {
     for group in 0..4 {
         let some = cpus >> (16 * group) & 0xffff;
         if some != 0 {
-            write_msr(SEND, (group << 16 | some) << 32 | BY_BIT | NOW | FLUSH);
+            send((group << 16 | some) << 32 | BY_BIT | NOW | FLUSH);
         }
     }
 }
