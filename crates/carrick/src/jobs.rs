@@ -393,6 +393,11 @@ impl Board {
         let mut now = self.now();
         now.doorbells = now.doorbells.saturating_add(1);
     }
+    /// A CPU came back from the guest.
+    pub fn count_stop(&self) {
+        let mut now = self.now();
+        now.stops = now.stops.saturating_add(1);
+    }
     pub fn is_stopping(&self) -> bool {
         self.now().stopping
     }

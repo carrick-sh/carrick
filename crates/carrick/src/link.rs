@@ -62,6 +62,7 @@ impl Link {
         self.left(roster);
     }
     fn on_stop(&self, cpu: &mut <Vm as Backend>::Cpu, stop: Stop) -> Next {
+        self.board.count_stop();
         let id = cpu.seat().id();
         let why = match stop {
             Stop::Kicked if !self.board.is_leaving() => return Next::Again,

@@ -341,3 +341,52 @@ impl std::error::Error for ShutdownError {
         Some(why)
     }
 }
+
+#[cfg(all(
+    test,
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+mod tests {
+    use super::*;
+    use carrick_machine::CpuId;
+
+    /// Rings once, and then falls off.
+    struct Loose(Arc<Link>, Mutex<bool>);
+    impl Bell for Loose {
+        fn ring(&self, cpu: CpuId) {
+            let rang = std::mem::replace(&mut *lock(&self.1), true);
+            assert!(!rang, "the bell fell off");
+            self.0.ring(cpu);
+        }
+    }
+
+    /// It panics on a CPU's own thread, inside `Cpu::run`, so no stop ever tells of it.
+    #[test]
+    fn a_panic_in_the_bell_is_an_error() {
+        let kernel = System::from_kernel_file(carrick_bare::build_kernel("carrick-bare", "peer"));
+        let builder = Machine::builder(kernel).memory(64 << 20);
+        let machine = builder
+            .start_with(|link| Arc::new(Loose(link, Mutex::new(false))))
+            .expect("the first ring is a good one");
+        // It has nothing to do, so the kernel rings for the next command.
+        let program = machine.run(LaunchSpec {
+            personality: carrick_bare::peer::PERSONALITY,
+            payload: Vec::new(),
+            stdout: Stdio::Null,
+            stderr: Stdio::Null,
+        });
+        let why = program
+            .expect("it was launched")
+            .wait()
+            .expect_err("no bell");
+        let Error::Kernel(wreck) = why else {
+            panic!("{why}")
+        };
+        assert_eq!(wreck.why, "the thread of CPU 0 panicked: the bell fell off");
+        let stopped = machine.shutdown(Duration::ZERO);
+        assert!(stopped.is_err(), "it was broken before");
+    }
+}

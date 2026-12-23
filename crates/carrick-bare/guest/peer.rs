@@ -115,11 +115,12 @@ mod guest {
 
         /// Each CPU goes through all steps, and does those that are its own.
         fn follow(self, steps: &Racy<'_>) {
-            assert!(steps.len().is_multiple_of(size_of::<Step>()), "half a step");
             let mut turn = CpuId(0);
-            for i in 0..(steps.len() / size_of::<Step>()) as u32 {
-                let at = i as usize * size_of::<Step>();
-                let step: Step = steps.read(at).expect("it is there");
+            for i in 0.. {
+                let step = steps.read::<Step>(i as usize * size_of::<Step>());
+                let Some(step) = step.filter(|step| step.what != Step::END) else {
+                    return;
+                };
                 if turn == self.cpu {
                     self.sleep_until(|| DONE.load(Acquire) == i);
                     self.act(&step);

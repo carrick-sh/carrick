@@ -5,7 +5,8 @@ use carrick_wire::{BootRecord, Gpa, PersonalityName};
 carrick_wire::record! {
     /// One thing to do. A launch's payload is a list of them.
     ///
-    /// CPU 0 begins. When the list ends, `peer` asks for the next command.
+    /// CPU 0 begins. The list ends at the first step that is all zero, or where no whole step is left. Then
+    /// `peer` asks for the next command.
     pub struct Step {
         /// One of the constants below.
         pub what: u32,
@@ -14,6 +15,7 @@ carrick_wire::record! {
     }
 }
 impl Step {
+    pub const END: u32 = 0;
     /// From here on, CPU `n` goes on. It has seen everything that was done before.
     pub const ON: u32 = 1;
     /// The bytes go into slot `n` as they are.
