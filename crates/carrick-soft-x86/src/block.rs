@@ -124,9 +124,11 @@ fn fetch_code_chunk<M: SoftMmuMemory>(
         carrick_soft::linger();
     }
     if let Some(page) = pages.iter_mut().find(|page| page.va == page_va) {
-        return if read(ctx, page, dst) {
-            Ok(())
-        } else if wrong!(BlockMixesVersions) {
+        if read(ctx, page, dst) {
+            return Ok(());
+        }
+        ctx.moved_under_a_block += 1;
+        return if wrong!(BlockMixesVersions) {
             page.version = ctx.seat.code().version(page.frame);
             Ok(())
         } else {

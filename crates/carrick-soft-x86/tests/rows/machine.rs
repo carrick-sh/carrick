@@ -28,7 +28,7 @@ use std::{
 /// some milliseconds.
 const STUCK: Duration = Duration::from_secs(10);
 /// No row takes nearly as long.
-const LIMIT: Duration = Duration::from_secs(120);
+pub const LIMIT: Duration = Duration::from_secs(120);
 
 const RAM: u64 = 64 << 20;
 const PML4: u64 = 0x1000;
@@ -169,6 +169,8 @@ pub struct End {
     pub why: Option<String>,
     /// That was only the time. Nothing was wrong, every CPU still got on, and all came back.
     pub too_slow: bool,
+    /// How often a page changed while one of the CPUs was in the middle of a block from it.
+    pub cut_short: u32,
     pub took: Duration,
     pub note: String,
 }
@@ -281,13 +283,15 @@ impl Machine {
                 let end = run_cpu(&mut cpu, id, &watch, leaves_often);
                 let c = cpu.cpu();
                 let note = format!(
-                    " [CPU {id}: {} blocks made, {} entered, {} by a link]",
+                    " [CPU {id}: {} blocks made, {} cut short, {} entered, {} by a link]",
                     c.translation_count(),
+                    c.context().moved_under_a_block(),
                     c.dispatch_count(),
                     c.chained_block_count()
                 );
                 // The watchdog may have given up on us.
-                let _ = tell.send((id, end, note));
+                let cut_short = u32::try_from(c.context().moved_under_a_block()).unwrap();
+                let _ = tell.send((id, end, note, cut_short));
             });
         }
         ready.wait();
@@ -303,6 +307,7 @@ impl Machine {
         let mut note = String::new();
         let mut why: Option<String> = None;
         let mut too_slow = false;
+        let mut cut_short = 0;
         let mut out = vec![true; run.cpus.len()];
         let progress = |id: usize| {
             let at = SH + shared::PROGRESS + 64 * id as u64;
@@ -316,8 +321,9 @@ impl Machine {
         let mut late: Option<Vec<u32>> = None;
         while out.contains(&true) {
             match news.recv_timeout(Duration::from_millis(50)) {
-                Ok((id, end, said)) => {
+                Ok((id, end, said, cut)) => {
                     out[id] = false;
+                    cut_short += cut;
                     note += &said;
                     if let Err(reason) = end {
                         why.get_or_insert(format!("CPU {id} {reason}"));
@@ -384,6 +390,7 @@ impl Machine {
         End {
             why,
             too_slow,
+            cut_short,
             took: start.elapsed(),
             note,
         }
