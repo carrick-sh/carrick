@@ -20,6 +20,21 @@ carrick_wire::mistakes! {
         says "every thread sleeps, and the row isn't over"];
     /// An idle CPU keeps the last space that it had, and all its memory, though the process is long gone.
     IdleKeepsItsSpace => ["carrick-ladder an_idle_cpu_keeps_no_space" says "never came back"];
+    /// A CPU takes a thread, and keeps the space of the one before it.
+    SpaceNotSwitched => ["carrick-ladder two_programs_pass_a_token"
+        says "a CPU runs a program, and has another space than the program's"];
+    /// A thread sleeps, and other programs use the vector registers and the thread pointer. It gets what they
+    /// have left there.
+    ExtraStaysBehind => ["carrick-ladder a_program_keeps_its_registers"
+        says "left: End { how: Exited, code: 2 }"];
+    /// A new program can read what the last one on its CPU has computed.
+    NewProgramSeesOldVectors => ["carrick-ladder a_program_keeps_its_registers"
+        says "left: End { how: Exited, code: 3 }"];
+    /// Nobody hears of a program's fault, and it's back at the same instruction for ever.
+    FaultEndsNobody => ["carrick-ladder a_fault_ends_only_its_program" says "on 2 CPUs: stuck: "];
+    /// A thread waits for a time, and a program has taken its CPU. The alarm rings, and nobody looks why.
+    ProgramHidesTheClock => ["carrick-ladder a_deadline_passes_while_a_program_runs"
+        says "on 2 CPUs: stuck: "];
     /// The crash record doesn't say which thread ran.
     PanicHasNoThread => ["carrick-ladder a_panic_is_recorded" says "thread: 0, why: "];
     /// A load fails, and its process doesn't end.

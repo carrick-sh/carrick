@@ -31,6 +31,8 @@ pub struct ThisCpu<S: Sys> {
     pub host: HostPort<S>,
     /// For the threads that went to sleep here, and the objects that enrolled here.
     timers: Timers<S>,
+    /// What this CPU's alarm is set to, until it has rung. On x86-64 each change leaves the machine.
+    alarm: Cell<Option<Ticks>>,
     drain_list: DrainList,
     /// The space that is active here. So a space outlives every CPU that is on it.
     space: Cell<Option<Ref<Space<S>>>>,
@@ -58,6 +60,7 @@ impl<S: Sys> ThisCpu<S> {
         ThisCpu {
             host: HostPort::new(ground.requests, S::A::cpu().id),
             timers: Timers::new(Clock::new(now)),
+            alarm: Cell::new(None),
             drain_list: DrainList::new(),
             space: Cell::new(None),
             ground,
@@ -74,6 +77,27 @@ impl<S: Sys> ThisCpu<S> {
         let this = NonNull::new(S::A::cpu().kernel().cast::<ThisCpu<S>>());
         // SAFETY: `install` put it there, and it stays.
         unsafe { must(this, "this CPU has no record yet").as_ref() }
+    }
+    /// Does all that others want of this CPU, and looks at its clock. Returns the next time that somebody
+    /// here waits for, and has set the alarm to it. So whatever comes from now on is in
+    /// [`CpuHead::pending`], which ends a program's turn, and an idle CPU's sleep.
+    pub(crate) fn catch_up(&self, at: &mut At<'_, Drain>) -> Option<Ticks> {
+        loop {
+            // First of all, or we'd lose what comes while we look.
+            let came = S::A::cpu().pending.swap(0, SeqCst);
+            if came & CpuHead::ALARM != 0 {
+                self.alarm.set(None); // it's off now, even if it came too early
+            }
+            drain_here::<S>(at);
+            let first = self.timers.tick(at, S::A::now());
+            if !self.drain_list.is_empty() && !wrong!(IdleSleepsOnErrands) {
+                continue; // it was an object's time
+            }
+            if self.alarm.replace(first) != first {
+                S::A::alarm(first);
+            }
+            return first;
+        }
     }
     /// This CPU's user addresses mean `space` from now on.
     ///
@@ -126,15 +150,28 @@ unsafe impl<A: Arch> Platform for Real<A> {
         _: &mut At<'_, H>,
         park: impl FnOnce() -> bool,
     ) {
+        // SAFETY: the running thread's own seat.
+        let thread = unsafe { seat.thread::<A>().as_ref() };
+        // The kernel itself never uses these registers. So only a program can miss them.
+        let mut extra = None;
+        if !thread.space.load(Relaxed).is_null() {
+            A::save_extra(extra.insert(A::Extra::default()))
+        }
         if wrong!(ParksOnItsOwnStack) {
             let sleeps = park();
             // It does harm only if the host takes the CPU away here, as it may at any time.
             (0..1_000).for_each(|_| spin_loop());
             // SAFETY: none. That's the mistake.
-            return unsafe { leave::<A>(seat, Left::sleeps(&mut ManuallyDrop::new(|| sleeps))) };
+            unsafe { leave::<A>(seat, Left::sleeps(&mut ManuallyDrop::new(|| sleeps))) }
+        } else {
+            // SAFETY: as above. `park` stays on this stack until it has been called.
+            unsafe { leave::<A>(seat, Left::sleeps(&mut ManuallyDrop::new(park))) }
         }
-        // SAFETY: the running thread's own seat. `park` stays on this stack until it has been called.
-        unsafe { leave::<A>(seat, Left::sleeps(&mut ManuallyDrop::new(park))) }
+        if let Some(extra) = extra
+            && !wrong!(ExtraStaysBehind)
+        {
+            A::load_extra(&extra)
+        }
     }
     unsafe fn queue(seat: *const Seat, at: &mut At<'_, Drain>) {
         // SAFETY: the caller's. `park` said yes, so the thread has been saved.
@@ -431,8 +468,6 @@ pub(crate) struct Desk<A: Arch> {
     own: Cell<SavedSp>,
     /// How the last thread left.
     left: Cell<Option<Left>>,
-    /// What this CPU's alarm is set to, until it has rung. On x86-64 each change leaves the machine.
-    alarm: Cell<Option<Ticks>>,
 }
 impl<A: Arch> Desk<A> {
     /// # Safety
@@ -450,7 +485,6 @@ impl<A: Arch> Desk<A> {
             seat: Cell::new(None),
             own: Cell::new(SavedSp(0)),
             left: Cell::new(None),
-            alarm: Cell::new(None),
         };
         // SAFETY: the caller's.
         unsafe {
@@ -501,16 +535,7 @@ impl<A: Arch> Desk<A> {
     fn next(&self, at: &mut At<'_, Drain>, again: Option<NonNull<Seat>>) -> Option<NonNull<Seat>> {
         let id = self.cpu.id();
         loop {
-            // First of all, so that whatever comes from now on ends the sleep below.
-            let came = A::cpu().pending.swap(0, SeqCst);
-            if came & CpuHead::ALARM != 0 {
-                self.alarm.set(None); // it's off now, even if it came too early
-            }
-            drain_here::<Real<A>>(at);
-            let first = self.cpu.timers.tick(at, A::now());
-            if !self.cpu.drain_list.is_empty() && !wrong!(IdleSleepsOnErrands) {
-                continue; // it was an object's time
-            }
+            let first = self.cpu.catch_up(at);
             if again.is_some() {
                 return again;
             }
@@ -523,9 +548,6 @@ impl<A: Arch> Desk<A> {
                 continue;
             }
             let alarm = first.filter(|_| !wrong!(IdleForgetsTheAlarm));
-            if self.alarm.replace(alarm) != alarm {
-                A::alarm(alarm);
-            }
             match self.queue.with(at, |queue, _| queue.sleep(id, alarm)) {
                 Rest::No => continue,
                 Rest::Sleep => {}
@@ -550,7 +572,9 @@ impl<A: Arch> Desk<A> {
         this.cpu.store(self.cpu.id().0, Relaxed);
         self.seat.set(Some(seat));
         self.name(thread.id().0);
-        if let Some(space) = NonNull::new(thread.space.load(Relaxed)) {
+        if let Some(space) = NonNull::new(thread.space.load(Relaxed))
+            && !wrong!(SpaceNotSwitched)
+        {
             // SAFETY: the thread has a count on it, for as long as it says so.
             unsafe { self.cpu.enter(space) }
         }

@@ -51,6 +51,26 @@ fn a_wait_ends_in_time_on_an_idle_cpu() {
     let end = passes("a_wait_ends_in_time_on_an_idle_cpu", 2_000);
     println!("at most {} us late", end.out[1]);
 }
+#[test]
+fn two_programs_pass_a_token() {
+    passes("two_programs_pass_a_token", 1_000_000);
+}
+#[test]
+fn a_fault_ends_only_its_program() {
+    passes("a_fault_ends_only_its_program", 100_000);
+}
+#[test]
+fn a_program_keeps_its_registers() {
+    passes("a_program_keeps_its_registers", 400_000);
+}
+#[test]
+fn a_deadline_passes_while_a_program_runs() {
+    let end = passes("a_deadline_passes_while_a_program_runs", 500);
+    println!(
+        "after {} programs, and at most {} us late",
+        end.out[1], end.out[4]
+    );
+}
 /// The machine's first thread has number 1. It launches this program after the two that show that every CPU
 /// runs one.
 #[test]

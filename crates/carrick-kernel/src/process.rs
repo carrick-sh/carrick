@@ -49,6 +49,10 @@ impl<S: Sys> Process<S> {
             }
         })
     }
+    /// Its own program says so, or has made a mistake. The first one wins.
+    pub(crate) fn ends_itself(&self, at: &mut At<'_, Top>, end: End) {
+        self.members.with(at, |members, _| members.end(end))
+    }
     pub(crate) fn current_space(&self, at: &mut At<'_, Top>) -> Ref<Space<S>> {
         let space = self.space.with(at, |space, _| space.0.clone());
         must(space, "a process whose thread runs has a space")
