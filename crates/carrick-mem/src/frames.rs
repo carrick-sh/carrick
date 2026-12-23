@@ -163,6 +163,10 @@ impl<S: Sys> Frames<S> {
         const PAGE64: u64 = PAGE as u64;
         let whole = free.start.0.is_multiple_of(PAGE64) && free.end.0.is_multiple_of(PAGE64);
         check(whole, "free memory isn't whole frames");
+        check(
+            free.start.0 <= free.end.0,
+            "free memory ends before it starts",
+        );
         let (start, end) = (free.start.0 / PAGE64, free.end.0 / PAGE64);
         // A frame of the table has room for 1,024 others.
         let words = PAGE64 / 4;

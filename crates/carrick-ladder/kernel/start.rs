@@ -65,9 +65,10 @@ static CRASHES: AtomicU64 = AtomicU64::new(0);
 #[unsafe(no_mangle)]
 fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
     CRASHES.store(record.crash, Relaxed);
-    // The runner's page comes first, then everything up to the crash records is free.
-    let page = Frame(record.free_base / PAGE as u64);
-    let free = Gpa(record.free_base + PAGE as u64)..Gpa(record.crash);
+    let page = Frame(Shared::at(record).0 / PAGE as u64);
+    // Without the last ones, so that the end isn't a round number: RAM may have any size.
+    let end = record.ram_base + record.ram_len - 212 * PAGE as u64;
+    let free = Gpa(record.free_base)..Gpa(end);
     // SAFETY: the runner put it there before any CPU ran, and all its uses are atomic.
     let shared: &'static Shared = unsafe { Cpu::window(page).cast().as_ref() };
     // SAFETY: the first thing that every CPU does. Nobody has used what is free.

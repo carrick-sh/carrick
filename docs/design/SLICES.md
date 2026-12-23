@@ -41,6 +41,7 @@ For builders. You don't need the debates behind this. **D4.3** means section 4.3
 15. **Read the workflow file after a merge.** One merge dropped the arm64 checks.
 16. **Tests that pin CPUs or share the process take one lock.**
 17. **Compile an interface before you hand it out,** with stubs, for every target. Seven signatures of slice 1 read well and couldn't be built.
+18. **A test in which two CPUs meet arranges the meeting and counts it.** It never waits for luck. `the_fault_path_answers_a_flush` met 100,000 times in seconds on nested KVM. On a quiet M4, 128 million rounds gave 12,619 meetings, and the test ran out of time. Three tests before it had the same fault.
 
 **Prototype code**
 
@@ -212,7 +213,7 @@ The acceptance test for any backend: a guest that uses only `Arch`, and rows tha
 | `kick_before_entry_runs_nothing` | new | no guest instruction runs |
 | `flush_never_late` | `flush` | no use of a page after its flush, 2 to 16 CPUs |
 | `a_parked_cpu_is_flushed` | `flush-parked`. Start from `520802385a` or later | x86-64: 0 late when KVM is asked. The control, which asks nobody, is late. On nested KVM a pass is not proof (the hypervisor may flush the guest TLB on reschedule), so `control_parked_cpu_not_flushed` stays ignored in hosted CI; the director runs both rows on bare-metal x86-64 KVM for every head that touches `carrick-kvm`, `carrick-cpu-x86`, or the flush |
-| `the_fault_path_answers_a_flush` | the deadlock in `on_fault` | no hang in 100,000 rounds |
+| `the_fault_path_answers_a_flush` | the deadlock in `on_fault` | no hang in 1,000 rounds. In each, all CPUs have faulted before the first flush, and an interrupt has reached each of them there. KVM hides the deadlock itself once it takes a waiting CPU off its core |
 | `ids_are_reused_safely` | `spaces` | nothing stale |
 | `rewritten_code_runs_new` | `code` | nothing stale, on the same CPU and on another |
 | `first_touch_makes_no_exit` | `memory` | no exits, and new memory is written before it's read |
@@ -865,7 +866,7 @@ T3a and T3b say what the first cut has. **1.1b** finishes `ref_`, `heap`, `frame
 - **`resolve` returns `Fault`.** Every page is mapped up front.
 - **It counts** frames, objects, stacks and flushes through `Sys::count`.
 
-*Tests:* `a_space_gives_back_every_frame`, `a_transfer_stops_at_a_hole`, `ids_are_reused_safely` (0.7's row), `unmap_beside_a_copy`, `a_dropped_shootdown_stops_a_checked_build`, `a_dropped_shootdown_still_flushes` (built without debug assertions), `freed_frames_are_never_read` (poisoned), `memory_runs_out_at_each_allocation`, `stacks_are_reused`, `a_deep_stack_is_named`, `a_stack_in_use_is_measured_too`, `neighbouring_frames_or_no_memory`, `more_than_64_pages_go_in_turns`, `the_last_ref_ends_at_a_drain_point`, `a_ref_dropped_under_a_lock`, `a_heap_that_doesnt_add_up_is_named`, `a_map_keeps_its_order`, `as_many_frames_after_2n_rounds`.
+*Tests:* `a_space_gives_back_every_frame`, `a_transfer_stops_at_a_hole`, `ids_are_reused_safely` (0.7's row), `unmap_beside_a_copy`, `a_dropped_shootdown_stops_a_checked_build`, `a_dropped_shootdown_still_flushes` (built without debug assertions), `freed_frames_are_never_read` (poisoned), `memory_runs_out_at_each_allocation`, `no_place_for_a_stack_is_no_memory`, `stacks_are_reused`, `a_deep_stack_is_named`, `a_stack_in_use_is_measured_too`, `neighbouring_frames_or_no_memory`, `more_than_64_pages_go_in_turns`, `the_last_ref_ends_at_a_drain_point`, `a_ref_dropped_under_a_lock`, `a_heap_that_doesnt_add_up_is_named`, `a_map_keeps_its_order`, `as_many_frames_after_2n_rounds`.
 
 *Later:* `duplicate`, repairing a fault, and a `Transfer`'s spare frame: slice 2. `Mapped::Private(Some(..))`, `Mapped::Shared` and `MemObject`: slice 3.
 

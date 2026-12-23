@@ -12,14 +12,19 @@ use std::{
 
 /// Who is linted, their letter in [`WHERE`], and which examples nobody finds there. `SLICES.md` 1.0c
 /// says why.
-const ROWS: [(&str, char, &[&[&str]]); 6] = [
-    ("tests", 'T', &[TESTS_MAY, GUEST_ONLY, TYPES, DOOR_ONLY]),
-    ("the host", 'H', &[GUEST_ONLY, TYPES, DOOR_ONLY]),
-    ("the guest", 'G', &[TYPES, DOOR_ONLY]),
+const ROWS: [(&str, char, &[&[&str]]); 7] = [
+    (
+        "tests",
+        'T',
+        &[TESTS_MAY, GUEST_ONLY, KERNEL_ONLY, DOOR_ONLY],
+    ),
+    ("the host", 'H', &[GUEST_ONLY, KERNEL_ONLY, DOOR_ONLY]),
+    ("what an embedder builds", 'E', &[GUEST_ONLY, KERNEL_ONLY]),
+    ("the guest", 'G', &[KERNEL_ONLY, DOOR_ONLY]),
     (
         "a CPU leaf",
         'L',
-        &[&["indexing_slicing"], TYPES, DOOR_ONLY],
+        &[&["indexing_slicing"], KERNEL_ONLY, DOOR_ONLY],
     ),
     ("whoever has locks for its state", 'K', &[DOOR_ONLY]),
     ("whoever takes a program's numbers", 'N', &[]),
@@ -42,7 +47,7 @@ const GUEST_ONLY: &[&str] = &[
     "disallowed_macros",
     "large_stack_frames",
 ];
-const TYPES: &[&str] = &["disallowed_types"];
+const KERNEL_ONLY: &[&str] = &["disallowed_types"];
 const DOOR_ONLY: &[&str] = &["arithmetic_side_effects"];
 
 /// Where each crate is linted, and as whom. The columns are [`TARGETS`]. `t` has the rules for tests,
@@ -52,15 +57,15 @@ const WHERE: &str = "
 carrick-arch       TH  T   T   G   G
 carrick-bare       T   T   T   t*  t*
 carrick-cpu-arm64  T   T   T   -   L
-carrick-cpu-model  TH  T   T   -   -
+carrick-cpu-model  THE T   T   -   -
 carrick-cpu-x86    T   T   T   L   -
-carrick-elf        TH  T   T   G   G
-carrick-hvf        TH  TH  T   -   -
+carrick-elf        THE T   T   G   G
+carrick-hvf        TH  TE  T   -   -
 carrick-kernel     TH  T   T   G   G
-carrick-kvm        TH  T   T   -   -
+carrick-kvm        THE T   T   -   -
 carrick-ladder     T   T   T   t*  t*
 carrick-linux-abi  TH  T   T   N   N
-carrick-machine    TH  TH  T   -   -
+carrick-machine    THE TE  T   -   -
 carrick-mem        TH  T   T   K   K
 carrick-sync       TH  T   T   G   G
 carrick-wire       TH  T   T   G   G
@@ -212,7 +217,7 @@ fn every_habit_is_caught() {
     }
     // `cargo clippy` without any flags also shows what nobody has written yet.
     let by_hand: Findings = lint("").into_values().flatten().collect();
-    assert_eq!(by_hand, marked(&[GUEST_ONLY, TYPES, DOOR_ONLY], true));
+    assert_eq!(by_hand, marked(&[GUEST_ONLY, KERNEL_ONLY, DOOR_ONLY], true));
 }
 
 /// Without its `cfg` nobody would lint a planted mistake, and that looks clean too.

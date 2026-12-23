@@ -3,7 +3,7 @@
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
-use carrick_bare::{End, passes_of, run_of};
+use carrick_bare::{End, TestKernel, passes as passes_on, run as run_on};
 #[cfg(target_os = "macos")]
 use carrick_hvf::Hvf as Machine;
 #[cfg(target_os = "linux")]
@@ -18,7 +18,7 @@ use std::{
 
 /// It is built here, as the ladder's own kernel files are: as fast as the product, and with every
 /// check on.
-static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| {
+static KERNEL: LazyLock<TestKernel> = LazyLock::new(|| {
     let target = if cfg!(target_arch = "x86_64") {
         "x86_64-unknown-none"
     } else {
@@ -43,7 +43,10 @@ static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| {
         let said: serde_json::Value = serde_json::from_str(line).expect("each line is JSON");
         Some(said["executable"].as_str()?.to_owned())
     });
-    fs::read(file.expect("cargo says where it is")).expect("read it")
+    TestKernel {
+        file: fs::read(file.expect("cargo says where it is")).expect("read it"),
+        tests: MEMORY,
+    }
 });
 
 #[cfg(target_os = "linux")]
@@ -60,7 +63,7 @@ fn alone<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 fn passes(test: &str, rounds: u32) -> End {
-    let end = alone(|| passes_of::<Machine>(MEMORY, &KERNEL, OPTIONS, test, 2, rounds));
+    let end = alone(|| passes_on::<Machine>(&KERNEL, OPTIONS, test, 2, rounds));
     println!("{test}: {end}");
     end
 }
@@ -69,19 +72,33 @@ fn passes(test: &str, rounds: u32) -> End {
 fn freed_frames_are_never_read() {
     passes("freed_frames_are_never_read", 20_000);
 }
-#[test]
-fn control_written_after_it_was_freed() {
-    let test = "control_written_after_it_was_freed";
-    let end = alone(|| run_of::<Machine>(MEMORY, &KERNEL, OPTIONS, test, 1, 1));
+/// The allocator itself stops the machine, and says why.
+fn stops(test: &str, why: &str) {
+    let end = alone(|| run_on::<Machine>(&KERNEL, OPTIONS, test, 1, 1));
     assert_eq!(end.halt, HaltCode::FATAL, "{end}");
     let [crash] = &end.crashes[..] else {
         panic!("one CPU stops: {end}")
     };
-    assert!(
-        crash
-            .why
-            .contains("wrote to memory after it was given back"),
-        "{end}"
+    assert!(crash.why.contains(why), "{end}");
+}
+const WRITTEN: &str = "wrote to memory after it was given back";
+#[test]
+fn control_written_after_it_was_freed() {
+    stops("control_written_after_it_was_freed", WRITTEN);
+}
+#[test]
+fn control_link_written_after_it_was_freed() {
+    stops("control_link_written_after_it_was_freed", WRITTEN);
+}
+#[test]
+fn control_piece_written_after_it_was_freed() {
+    stops("control_piece_written_after_it_was_freed", WRITTEN);
+}
+#[test]
+fn control_frame_given_back_twice() {
+    stops(
+        "control_frame_given_back_twice",
+        "came back that wasn't out",
     );
 }
 #[test]
@@ -113,6 +130,10 @@ fn an_empty_space_gives_back_its_root() {
 #[test]
 fn a_right_goes_everywhere() {
     passes("a_right_goes_everywhere", 20_000);
+}
+#[test]
+fn a_change_costs_one_flush() {
+    passes("a_change_costs_one_flush", 100);
 }
 #[test]
 fn a_right_that_is_added_works_at_once() {

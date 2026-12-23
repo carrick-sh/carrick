@@ -24,6 +24,9 @@ pub fn run(cx: &mut Cx) {
     match test {
         "freed_frames_are_never_read" => freed_frames_are_never_read(cx),
         "control_written_after_it_was_freed" => control_written_after_it_was_freed(cx),
+        "control_link_written_after_it_was_freed" => control_link_written_after_it_was_freed(cx),
+        "control_piece_written_after_it_was_freed" => control_piece_written_after_it_was_freed(cx),
+        "control_frame_given_back_twice" => control_frame_given_back_twice(cx),
         "a_frame_that_claims_to_be_free" => a_frame_that_claims_to_be_free(cx),
         "stacks_are_reused" => stacks_are_reused(cx),
         "neighbouring_frames_or_no_memory" => neighbouring_frames_or_no_memory(cx),
@@ -31,6 +34,7 @@ pub fn run(cx: &mut Cx) {
         "collections_keep_what_they_hold" => collections_keep_what_they_hold(cx),
         "an_empty_space_gives_back_its_root" => an_empty_space_gives_back_its_root(cx),
         "a_right_goes_everywhere" => a_right_goes_everywhere(cx),
+        "a_change_costs_one_flush" => a_change_costs_one_flush(cx),
         "a_right_that_is_added_works_at_once" => a_right_that_is_added_works_at_once(cx),
         "a_space_gives_back_every_frame" => a_space_gives_back_every_frame(cx),
         "a_transfer_stops_at_a_hole" => a_transfer_stops_at_a_hole(cx),
@@ -134,6 +138,36 @@ fn control_written_after_it_was_freed(cx: &mut Cx) {
     // SAFETY: none. That's the mistake.
     unsafe { place.add(cx.below(PAGE / 8)).write(7) };
     let _again = memory().frames.take(&mut cx.at);
+}
+
+/// The same for the seal of its link, which nothing else would miss.
+fn control_link_written_after_it_was_freed(cx: &mut Cx) {
+    let frame = memory().frames.take(&mut cx.at).expect("a frame");
+    let place = Cpu::window(frame.frame()).cast::<u64>();
+    drop(frame);
+    cx.drain();
+    // SAFETY: none. That's the mistake.
+    unsafe { place.add(2).write(7) };
+    let _again = memory().frames.take(&mut cx.at);
+}
+/// The same for a piece of the heap, past its link.
+fn control_piece_written_after_it_was_freed(cx: &mut Cx) {
+    let piece = Bytes::<OneEach>::new(&mut cx.at, &[1; 64]).expect("room");
+    let place = piece.as_ptr().cast::<u64>().cast_mut();
+    drop(piece);
+    cx.drain();
+    // SAFETY: none. That's the mistake.
+    unsafe { place.add(3 + cx.below(5)).write(7) };
+    let _again = Bytes::<OneEach>::new(&mut cx.at, &[1; 64]);
+}
+/// And it finds out who gives a frame back that isn't out any more.
+fn control_frame_given_back_twice(cx: &mut Cx) {
+    let frame = memory().frames.take(&mut cx.at).expect("a frame");
+    #[expect(clippy::disallowed_methods, reason = "a second owner is the mistake")]
+    // SAFETY: none. That's the mistake.
+    let same = unsafe { ptr::from_ref(&frame).read() };
+    drop(frame);
+    drop(same);
 }
 
 /// A program can write anything in its page, also what a free one looks like. When its neighbour comes
@@ -271,6 +305,27 @@ fn how_many(cx: &mut Cx) -> usize {
     cx.drain();
     n
 }
+/// The longest runs that can be had once every CPU has given back what it had, and then single frames.
+/// Only the first CPU knows.
+fn what_is_there(cx: &mut Cx) -> (usize, usize) {
+    cx.drain();
+    cx.meet();
+    let mut there = (0, 0);
+    if cx.cpu.0 == 0 {
+        assert_eq!(out(Count::FrameOut, Count::FrameBack), 0);
+        there = (how_many(cx), free_frames(cx));
+        // A loss that has taken all of them can't take more, and then two counts are the same. The
+        // frame table and the first few pages may lie in one of them.
+        let long = LONGEST as u64;
+        let whole = cx.free.end.0 / long - cx.free.start.0.div_ceil(long);
+        assert!(
+            there.0 as u64 + 1 >= whole,
+            "memory got lost: {there:?} of {whole}"
+        );
+    }
+    cx.meet();
+    there
+}
 /// Near the end of RAM, a run is free, but only its first frame was ever used. It counts as one run.
 fn half_new(cx: &mut Cx) {
     let mut long_ones = Array::<Long, OneEach>::new();
@@ -314,7 +369,13 @@ fn neighbouring_frames_or_no_memory(cx: &mut Cx) {
     }
     cx.meet();
     let mut held: [Option<(Long, u64)>; 6] = [const { None }; 6];
+    let mut before = (0, 0);
     for round in 0..cx.rounds() {
+        if round == cx.rounds() / 2 {
+            // Not sooner, because counting uses them all, and nobody would compete for new ones.
+            held.fill_with(|| None);
+            before = what_is_there(cx);
+        }
         let slot = cx.below(held.len());
         if let Some((run, mark)) = held[slot].take() {
             assert!(run.iter().all(|&w| w == mark), "two have this memory");
@@ -340,15 +401,14 @@ fn neighbouring_frames_or_no_memory(cx: &mut Cx) {
         cx.round_done();
     }
     drop(held);
-    cx.drain();
-    cx.meet();
+    let after = what_is_there(cx);
+    assert_eq!(after, before, "memory got lost");
     if cx.cpu.0 == 0 {
-        assert_eq!(out(Count::FrameOut, Count::FrameBack), 0);
         assert!(
             long(cx, LONGEST + 1).is_err(),
             "nothing is longer than 2 MiB"
         );
-        let first = how_many(cx);
+        let (first, _) = after;
         cx.shared.out[3].store(first as u64, Relaxed);
         for _ in 0..4 {
             // Every single frame, and then all of them back, in another order.
@@ -554,8 +614,14 @@ fn hold_things(cx: &mut Cx) {
     assert!(array.iter().map(|t| t.0).eq(0..600));
     assert_eq!(array.pop().map(|t| t.0), Some(599));
     assert_eq!(all.load(Relaxed), (0..599).sum());
+    assert!(array.reserve(&mut cx.at, usize::MAX).is_err());
+    assert_eq!(array.len(), 599, "it keeps what it has");
     drop(array);
     assert_eq!(all.load(Relaxed), 0);
+    // What has no size needs no room, but it is counted.
+    let mut units = Array::<(), OneEach>::new();
+    units.reserve(&mut cx.at, 1000).expect("room");
+    assert!((0..1000).all(|_| units.push(()).is_ok()));
 
     // In order, which would make a tree without balance as deep as it's long, and overflow this
     // stack. Then by chance, beside a list that can't be wrong.
@@ -568,31 +634,34 @@ fn hold_things(cx: &mut Cx) {
                 .is_none()
         );
     }
-    let mut there = [true; KEYS];
+    // How often each key came since it was last gone, and so what is there.
+    let mut there = [1u8; KEYS];
+    let value = |key: usize, n: u8| Some((key + KEYS * usize::from(n.checked_sub(1)?)) as u64);
     for _ in 0..KEYS {
         let key = cx.below(KEYS);
         if cx.below(3) == 0 {
             let room = Vacant::new(&mut cx.at).expect("room");
-            let old = map.insert(room, key, Tally::new(key as u64, &all));
-            assert_eq!(old.is_some(), there[key]);
-            there[key] = true;
+            let new = value(key, there[key] + 1).expect("it came");
+            let old = map.insert(room, key, Tally::new(new, &all));
+            assert_eq!(old.map(|t| t.0), value(key, there[key]));
+            there[key] += 1;
         } else {
             let old = map.remove(&key);
-            assert_eq!(old.map(|t| t.0), there[key].then_some(key as u64));
-            there[key] = false;
+            assert_eq!(old.map(|t| t.0), value(key, there[key]));
+            there[key] = 0;
         }
         // So the same memory is used again, however often a key goes and comes.
         cx.drain();
     }
-    let sum = |there: &[bool]| (0..).zip(there).filter(|t| *t.1).map(|t| t.0).sum::<u64>();
-    assert_eq!(all.load(Relaxed), sum(&there));
-    for (key, &is) in there.iter().enumerate() {
-        let is = is.then_some(key as u64);
-        assert_eq!(map.get(&key).map(|t| t.0), is);
-        assert_eq!(map.get_mut(&key).map(|t| t.0), is);
+    let sum = (0..KEYS).filter_map(|key| value(key, there[key])).sum();
+    assert_eq!(all.load(Relaxed), sum);
+    for key in 0..KEYS {
+        let want = value(key, there[key]);
+        assert_eq!(map.get(&key).map(|t| t.0), want);
+        assert_eq!(map.get_mut(&key).map(|t| t.0), want);
         // Its neighbours, itself included.
-        let below = there[..=key].iter().rposition(|&is| is);
-        let above = there[key..].iter().position(|&is| is).map(|n| key + n);
+        let below = there[..=key].iter().rposition(|&n| n > 0);
+        let above = there[key..].iter().position(|&n| n > 0).map(|n| key + n);
         let keys = [map.up_to(&key), map.starting_at(&key)].map(|e| e.map(|e| *e.0));
         assert_eq!(keys, [below, above]);
     }

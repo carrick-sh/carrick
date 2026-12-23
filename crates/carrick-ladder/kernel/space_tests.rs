@@ -216,13 +216,21 @@ fn use_until_the_end(cx: &mut Cx, space: &Space, places: [u64; 2], reads: bool) 
 }
 /// Once `protect` returns, no CPU writes there any more.
 pub fn a_right_goes_everywhere(cx: &mut Cx) {
-    change_rights(cx, &[Some(READ), None], false);
-    if cx.cpu.0 == 0 {
-        flush_once(cx)
-    }
+    change_rights(cx, &[Some(READ), None], false)
 }
 /// It costs one flush, however many pages there are, and none if no CPU can remember anything. And this
 /// CPU, which has just used them all, does in each of them as the new rights say.
+///
+/// Only the first CPU does anything, because the flushes of all are counted.
+pub fn a_change_costs_one_flush(cx: &mut Cx) {
+    for _ in 0..cx.rounds() {
+        if cx.cpu.0 == 0 {
+            flush_once(cx)
+        }
+        cx.drain();
+        cx.round_done()
+    }
+}
 fn flush_once(cx: &mut Cx) {
     let space = Active::own(cx);
     let at = map(cx, &space, None, MANY, WRITE).expect("room");

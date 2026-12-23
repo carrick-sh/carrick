@@ -1,12 +1,14 @@
-//! Links a kernel file the way its CPU leaf says. `carrick-ladder` uses it too.
+//! Links a kernel file the way its CPU leaf says. A package in `crates` whose program is one has
+//! `build = "../../build/kernel-file.rs"`.
 use std::env;
 
 fn main() {
+    println!("cargo:rerun-if-changed=../../build/kernel-file.rs");
     let var = |name| env::var(name).unwrap_or_default();
     let leaf = match var("CARGO_CFG_TARGET_ARCH").as_str() {
         "aarch64" => "carrick-cpu-arm64",
         "x86_64" => "carrick-cpu-x86",
-        _ => return println!("cargo:rerun-if-changed=Cargo.toml"),
+        _ => return,
     };
     if var("CARGO_CFG_TARGET_OS") == "none" {
         let script = format!("{}/../{leaf}/kernel.ld", var("CARGO_MANIFEST_DIR"));

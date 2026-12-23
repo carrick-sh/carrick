@@ -154,7 +154,8 @@ fn live(bind: Bind, on_stop: fn(CpuId, u32) -> Next) -> Lived {
             thread::spawn(move || {
                 let _done = done;
                 let stops = std::cell::Cell::new(0);
-                run_cpu(vm.clone(), roster, seat, &entry(), &|id, stop| {
+                run_cpu(vm.clone(), roster, seat, &entry(), &|cpu, stop| {
+                    let id = cpu.seat().id();
                     assert!(matches!(stop, Stop::Kicked));
                     stops.set(stops.get() + 1);
                     let next = on_stop(id, stops.get());
@@ -194,8 +195,8 @@ fn run_with_vm(
             thread::spawn(move || {
                 let _done = done_tx;
                 let r = roster.clone();
-                run_cpu(vm, roster, seat, &entry(), &|id, stop| {
-                    on_stop(&r, id, stop)
+                run_cpu(vm, roster, seat, &entry(), &|cpu, stop| {
+                    on_stop(&r, cpu.seat().id(), stop)
                 });
             })
         })

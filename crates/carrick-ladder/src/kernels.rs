@@ -14,6 +14,18 @@ pub const MEMORY: &[TestSpec] = &[
         name: "control_written_after_it_was_freed",
         rule: TestRule::Fatal,
     },
+    TestSpec {
+        name: "control_link_written_after_it_was_freed",
+        rule: TestRule::Fatal,
+    },
+    TestSpec {
+        name: "control_piece_written_after_it_was_freed",
+        rule: TestRule::Fatal,
+    },
+    TestSpec {
+        name: "control_frame_given_back_twice",
+        rule: TestRule::Fatal,
+    },
     each_cpu("a_frame_that_claims_to_be_free"),
     each_cpu("stacks_are_reused"),
     each_cpu("neighbouring_frames_or_no_memory"),
@@ -21,6 +33,7 @@ pub const MEMORY: &[TestSpec] = &[
     each_cpu("collections_keep_what_they_hold"),
     each_cpu("an_empty_space_gives_back_its_root"),
     each_cpu("a_right_goes_everywhere"),
+    each_cpu("a_change_costs_one_flush"),
     each_cpu("a_right_that_is_added_works_at_once"),
     each_cpu("a_space_gives_back_every_frame"),
     each_cpu("a_transfer_stops_at_a_hole"),

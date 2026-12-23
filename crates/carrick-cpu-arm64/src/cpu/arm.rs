@@ -1,7 +1,7 @@
 //! The CPU's own registers, its interrupt controller (GICv3), its timer, and its caches.
 use super::{MASKS, here, window};
 use carrick_arch::{CpuHead, CpuId, Frame, Gpa, PAGE};
-use carrick_wire::{BootRecord, arm64, check};
+use carrick_wire::{BootRecord, arm64, check, wrong};
 use core::{
     arch::asm,
     sync::atomic::{AtomicBool, Ordering::*},
@@ -243,6 +243,9 @@ pub(super) fn start_flush(id: u64, first: u64, pages: usize) {
     }
 }
 pub(super) fn finish_flush() {
+    if wrong!(FlushSkipsBarrier) {
+        return;
+    }
     // SAFETY: only waits.
     unsafe { asm!("dsb ish; isb") }
 }
