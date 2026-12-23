@@ -83,21 +83,45 @@ fn a_word_is_aligned_and_inside() {
 
 #[test]
 fn an_aligned_word_never_arrives_in_pieces() {
-    const ROUNDS: u32 = if cfg!(miri) { 20 } else { 200_000 };
+    const ROUNDS: u32 = if cfg!(miri) { 40 } else { 400_000 };
+    const CHANGES: u32 = if cfg!(miri) { 1 } else { 100 };
+    /// The other threads go on until this one has seen enough, or fails.
+    struct Done<'a>(&'a AtomicBool);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, SeqCst);
+        }
+    }
     let (one, two) = (Shared::new(), Shared::new());
+    let done = AtomicBool::new(false);
     thread::scope(|s| {
+        let _done = Done(&done);
         s.spawn(|| {
             // One byte past a word, as a buffer on the stack may well be.
             let bytes =
                 [Aligned([0; 64]), Aligned([0xff; 64])].map(|a| [[0; 1].as_slice(), &a.0].concat());
-            for i in 0..ROUNDS {
-                one.racy().copy_from(&bytes[i as usize % 2][1..]);
+            for bytes in bytes.iter().cycle() {
+                one.racy().copy_from(&bytes[1..]);
+                if done.load(SeqCst) {
+                    break;
+                }
             }
         });
-        s.spawn(|| (0..ROUNDS).for_each(|_| one.racy().move_to(&two.racy())));
-        let mut copy = [0; 65];
-        for i in 0..2 * ROUNDS {
-            [&one, &two][i as usize % 2].racy().copy_to(&mut copy[1..]);
+        s.spawn(|| {
+            while !done.load(SeqCst) {
+                one.racy().move_to(&two.racy());
+            }
+        });
+        let mut copies = [[0; 65]; 2];
+        // On a busy machine the others may not run at first, and then there is nothing to see.
+        let (mut rounds, mut changes) = (0, 0);
+        while rounds < ROUNDS || changes < CHANGES {
+            let which = rounds as usize % 2;
+            let copy = &mut copies[which];
+            let before = copy[1];
+            [&one, &two][which].racy().copy_to(&mut copy[1..]);
+            rounds += 1;
+            changes += u32::from(copy[1] != before);
             for word in copy[1..].chunks_exact(8) {
                 let whole = word.iter().all(|b| *b == word[0]);
                 assert!(whole, "a word in pieces: {word:x?}");
