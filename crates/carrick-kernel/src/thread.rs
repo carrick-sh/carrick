@@ -331,10 +331,6 @@ impl<'a, S: Sys> Cx<'a, S> {
         let mut exiting = Exiting { at, me, thread };
         program.role.ending(&mut exiting);
         let Exiting { mut at, .. } = exiting;
-        // What it has dropped ends now. So a pipe's last writer goes before the process's role ends.
-        if !wrong!(ThreadsErrandsWait) {
-            drain_here::<S>(&mut at.lend())
-        }
         space.leave(thread, &mut at);
         program.process.last_out(at);
     }

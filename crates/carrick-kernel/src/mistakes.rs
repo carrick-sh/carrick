@@ -41,8 +41,8 @@ carrick_wire::mistakes! {
     /// A thread is made, and never comes into the run queue.
     NewThreadIsntQueued => ["carrick-ladder a_thread_is_whole_on_the_next_cpu"
         says "a thread could run, and nobody has queued it"];
-    /// What a thread's role has dropped is still there when its process's role ends.
-    ThreadsErrandsWait => ["carrick-ladder a_process_ends_in_order" says "left: 1324"];
+    /// What a thread's role has dropped is still there when its process's role ends, and so is the program's memory.
+    ThreadsErrandsWait => ["carrick-ladder a_process_ends_in_order" says "left: 13924"];
     /// A process is over, and its space isn't.
     ProcessKeepsItsSpace => ["carrick-ladder a_process_ends_in_order" says "left: 12394"];
     /// The CPU that a process has left still has its space.

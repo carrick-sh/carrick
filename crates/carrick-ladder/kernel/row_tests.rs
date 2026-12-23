@@ -9,8 +9,7 @@ use carrick_cpu_arm64::note;
 use carrick_cpu_x86::note;
 use carrick_kernel::{
     AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kill, Kinds, LastOut, Launch, Personality, Process,
-    ProcessRole, Real, Roles, StallReport, Thread, ThreadRole, Trouble, drain_here, panicked,
-    run_with,
+    ProcessRole, Real, Roles, StallReport, Thread, ThreadRole, Trouble, panicked, run_with,
 };
 use carrick_ladder::{
     hoard::{ENOUGH, Hoard, SIZES},
@@ -1538,8 +1537,8 @@ impl ProcessRole<Machine> for Role {
         if let Some(mark) = self.mark(&mut cx.at()) {
             loiter(LONG);
             note_step(3);
-            // The space goes here, unless somebody still has it. Nobody else has any frames.
-            drain_here::<Machine>(&mut cx.at());
+            // The space has gone before this, or whoever hears of the end from us still finds its pages. Nobody else
+            // has any frames.
             if left(Count::FrameOut, Count::FrameBack) > 0 {
                 note_step(9)
             }

@@ -124,6 +124,11 @@ impl<S: Sys> Process<S> {
         if !wrong!(ProcessKeepsItsSpace) {
             drop(self.space.with(&mut at, |space, _| space.0.take()))
         }
+        // All that the thread has dropped ends now, and the program's memory. The process's role tells others of the
+        // end. By then a pipe's last writer has gone, and no page counts for this process any more.
+        if !wrong!(ThreadsErrandsWait) {
+            drain_here::<S>(&mut at.lend())
+        }
         let mut last = LastOut { at, process: self };
         self.role.ending(&mut last, end);
         let LastOut { mut at, .. } = last;
