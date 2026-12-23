@@ -106,16 +106,22 @@ pub trait RawLock {
     unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R;
 }
 
+// `inline`, or each of them would be a call from the kernel, which is another crate. The kernel's lock takes three
+// of them each time.
 impl AtomU64 for AtomicU64 {
+    #[inline]
     fn new(v: u64) -> Self {
         AtomicU64::new(v)
     }
+    #[inline]
     fn load(&self, o: Ordering) -> u64 {
         self.load(o)
     }
+    #[inline]
     fn store(&self, v: u64, o: Ordering) {
         self.store(v, o)
     }
+    #[inline]
     fn cas(&self, old: u64, new: u64, ok: Ordering, err: Ordering) -> Result<u64, u64> {
         self.compare_exchange(old, new, ok, err)
     }

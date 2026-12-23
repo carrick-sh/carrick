@@ -184,15 +184,30 @@ carrick_wire::mistakes! {
     /// Whoever finds a lock left to somebody else takes it.
     NobodyHoldsBack => ["carrick-sync whoever_waits_goes_first"
         says "somebody new has gone first"];
-    /// Whoever has waited for long doesn't say so.
-    NobodyAsks => ["carrick-sync whoever_waits_goes_first"
+    /// Whoever is in line doesn't say its number.
+    NobodySaysANumber => ["carrick-sync whoever_waits_goes_first"
         says "somebody new has gone first"];
-    /// Whoever has seen the lock open, and was too late, doesn't say that they wait.
-    AsksOnlyIfItIsHeld => ["carrick-sync whoever_is_too_late_asks"
-        says "too late each time, and it never asks"];
-    /// Somebody new gets in while others wait for long, and takes back their question.
-    TakesBackWhatOthersAsk => ["carrick-sync somebody_new_leaves_the_question_there"
-        says "the question is gone"];
+    /// Of those in line, the first to see the lock left takes it.
+    AnybodyInLineGoesFirst => ["carrick-sync whoever_has_waited_longest_goes_first"
+        says "whoever came later has gone first"];
+    /// Whoever has seen the lock open, and was too late, doesn't get in line.
+    InLineOnlyIfItIsHeld => ["carrick-sync whoever_is_too_late_gets_in_line"
+        says "too late each time, and it never gets in line"];
+    /// Somebody takes back what others have said, and they never say it again.
+    SaysItOnlyOnce => ["carrick-sync whoever_still_waits_says_it_again"
+        says "it hasn't said its number again"];
+    /// Somebody new finds the lock open, and takes back the number of one who waits.
+    TakesBackAnothersNumber => ["carrick-sync somebody_new_leaves_the_number_there"
+        says "the number is gone"];
+    /// Whoever was in line leaves its number there. So the lock waits for somebody who has gone.
+    NobodyTakesANumberBack => [
+        "carrick-sync model::locks::many::spinlock"
+            says "a number is left behind",
+        "carrick-sync a_stopped_cpu_holds_nobody_up_twice"
+            says "left: [50, 50, 50]"];
+    /// Whoever has opened the lock still does something with it. By then it may be gone.
+    TouchesAnOpenLock => ["carrick-sync whoever_is_too_late_gets_in_line"
+        says "it touches a lock that it has opened"];
     /// A requeue whose two words share a gate.
     LocksOneGateTwice => ["carrick-sync model::threads::many::requeue_same_gate"
         says "a thread sleeps for ever"];
