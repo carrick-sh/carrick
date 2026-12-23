@@ -24,6 +24,7 @@
 //! On bare hardware `Yield` is `core::convert::Infallible`, so every `?` optimizes away. The
 //! exhaustive model in `tests/flush_model.rs` uses `Yield` to pause between individual operations
 //! and explore every interleaving of these exact functions.
+use carrick_wire::wrong;
 
 /// Primitive operations on the flush protocol's shared words and CPU state.
 pub trait FlushOps {
@@ -115,6 +116,9 @@ pub fn wait_flush<O: FlushOps>(
         }
         while ops.load_seen(id)? < number && has(ops, id, space)? && !ops.flush_if_parked(id)? {
             ops.wait_hint()?;
+        }
+        if wrong!(AFlushWaitsForOne) {
+            break;
         }
     }
     Ok(())
