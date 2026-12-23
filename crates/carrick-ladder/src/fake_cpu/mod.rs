@@ -11,7 +11,7 @@ mod threads;
 
 pub use crate::one_each::OneEach as Fake;
 pub use memory::{FakeFlush, FakePte, FakeRoot};
-pub use programs::FakeRegs;
+pub use programs::{FakeRegs, Step};
 
 use crate::one_each::{Errands, OwnSeat, errands};
 use carrick_arch::*;
@@ -51,6 +51,7 @@ pub struct Machine {
 }
 struct One {
     head: CpuHead,
+    user: Mutex<memory::User>,
     woken: Condvar,
 }
 /// What decides whether a CPU goes on.
@@ -86,6 +87,7 @@ impl Machine {
             cpus: (0..setup.cpus)
                 .map(|cpu| One {
                     head: CpuHead::new(CpuId(cpu)),
+                    user: Mutex::default(),
                     woken: Condvar::new(),
                 })
                 .collect(),
