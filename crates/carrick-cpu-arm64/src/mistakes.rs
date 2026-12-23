@@ -9,4 +9,7 @@ carrick_wire::mistakes! {
     /// word before the invalidation completes (#4457).
     FlushSkipsBarrier => ["carrick-bare flush_waits_for_readers"
         says "saw stale word"] only_on "aarch64";
+    /// Interrupts stay masked after a program's fault, so a CPU that waits there hears from nobody.
+    TrapLeavesInterruptsOff => ["carrick-bare the_fault_path_answers_a_flush"
+        says "interrupts are masked after a fault"] only_on "aarch64";
 }

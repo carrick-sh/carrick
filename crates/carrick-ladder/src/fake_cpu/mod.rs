@@ -324,6 +324,8 @@ unsafe impl Arch for FakeCpu {
     fn flush(root: &FakeRoot, range: VaRange) -> FakeFlush {
         memory::flush(root, range)
     }
+    /// No CPU remembers that nothing was there.
+    fn publish_entries() {}
     /// It keeps no copy of any code.
     fn publish_code(_: Frame) {}
     fn window(frame: Frame) -> NonNull<u8> {

@@ -4,6 +4,8 @@
 #[cfg(target_os = "none")]
 mod memory_tests;
 #[cfg(target_os = "none")]
+mod space_tests;
+#[cfg(target_os = "none")]
 mod start;
 
 /// It only runs in a machine of its own.
