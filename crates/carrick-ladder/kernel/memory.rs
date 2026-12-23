@@ -11,6 +11,8 @@ mod load_tests;
 #[cfg(target_os = "none")]
 mod memory_tests;
 #[cfg(target_os = "none")]
+mod shared_tests;
+#[cfg(target_os = "none")]
 mod space_tests;
 #[cfg(target_os = "none")]
 mod start;

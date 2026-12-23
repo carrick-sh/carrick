@@ -74,6 +74,9 @@ carrick_wire::mistakes! {
     /// Nobody hears of a program's fault, and it's back at the same instruction for ever.
     FaultEndsNobody => ["carrick-ladder a_fault_ends_only_its_program"
         says "a program computes that should have ended"];
+    /// There is no memory for a program's page, and the program hears that it has made a mistake.
+    NoMemoryIsAFault => ["carrick-ladder no_memory_for_a_page_ends_the_program"
+        says "how: Faulted"];
     /// A thread waits for a time, and a program has taken its CPU. The alarm rings, and nobody looks why.
     ProgramHidesTheClock => [
         "carrick-ladder a_deadline_passes_while_a_program_runs"
@@ -150,7 +153,6 @@ carrick_wire::mistakes! {
         says "nobody sends what a stream may have"];
     /// A launch fails, and the host hears of that before it hears of the program's streams.
     FailsBeforeTheOpens => [
-        "carrick-ladder many_programs_that_never_run" says ", which nobody offers",
         "carrick-ladder a_launch_that_fails_beside_a_slow_host" says "is over, and an `Open` of it isn't answered"];
     /// Each way out of the kernel rings for the host, whether there is anything for it or not.
     RingsForNothing => [
