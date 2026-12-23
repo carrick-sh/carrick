@@ -49,12 +49,12 @@ carrick-cpu-model  TH  T   T   -   -
 carrick-cpu-x86    T   T   T   L   -
 carrick-elf        TH  T   T   G   G
 carrick-hvf        TH  TH  T   -   -
-carrick-kernel     TH  T   T   -   -
+carrick-kernel     TH  T   T   G   G
 carrick-kvm        TH  T   T   -   -
 carrick-ladder     T   T   T   -   -
 carrick-linux-abi  TH  T   T   N   N
 carrick-machine    TH  TH  T   -   -
-carrick-mem        TH  T   T   -   -
+carrick-mem        TH  T   T   G   G
 carrick-sync       TH  T   T   G   G
 carrick-wire       TH  T   T   G   G
 ";
@@ -91,6 +91,7 @@ fn script(fail_at: usize) -> (ExitStatus, Vec<String>) {
             format!("{}:{path}", examples().parent().unwrap().display()),
         )
         .env("CARGO_LINES", &lines)
+        .env("RUSTFLAGS", "")
         .env("FAIL_AT", fail_at.to_string())
         .status()
         .unwrap();
@@ -98,17 +99,25 @@ fn script(fail_at: usize) -> (ExitStatus, Vec<String>) {
     (done, lines.lines().map(str::to_owned).collect())
 }
 
-/// Every line of the script: what is linted, and as whom.
-static LINES: LazyLock<Vec<(String, char)>> = LazyLock::new(|| {
+/// Everything that the script asks for: as the tree is, and with the planted mistakes.
+static CALLS: LazyLock<[Vec<String>; 2]> = LazyLock::new(|| {
     let (done, lines) = script(0);
     assert!(done.success(), "{done}");
+    let (planted, ordinary): (Vec<_>, Vec<_>) = lines
+        .into_iter()
+        .partition(|line| line.starts_with("--cfg carrick_planted "));
+    [ordinary, planted]
+});
+
+/// Every line of the script: what is linted, and as whom.
+static LINES: LazyLock<Vec<(String, char)>> = LazyLock::new(|| {
     let mut known = BTreeMap::new();
     let line = |line: &String| {
         let (what, flags) = line.split_once(" -- ").expect("flags for clippy");
         let who = known.entry(flags.to_owned()).or_insert_with(|| who(flags));
         (what.to_owned(), *who)
     };
-    lines.iter().map(line).collect()
+    CALLS[0].iter().map(line).collect()
 });
 
 /// Lints the examples with these flags, as a crate in a workspace that has our `Cargo.toml` and our
@@ -199,6 +208,17 @@ fn every_habit_is_caught() {
     assert_eq!(by_hand, marked(&[GUEST_ONLY, DOOR_ONLY], true));
 }
 
+/// Without its `cfg` nobody would lint a planted mistake, and that looks clean too.
+#[test]
+fn the_planted_build_is_linted_too() {
+    let what = |line: &String| line.split_once("clippy").expect("only clippy").1.to_owned();
+    let [ordinary, planted] = CALLS
+        .each_ref()
+        .map(|calls| calls.iter().map(what).collect::<Vec<_>>());
+    assert!(!ordinary.is_empty());
+    assert_eq!(planted, ordinary);
+}
+
 /// How this line of the script lints a crate for a target, if it does.
 fn linted((what, who): &(String, char), krate: &str, target: &str) -> Option<String> {
     let words: Vec<_> = what.split(' ').collect();
@@ -245,9 +265,13 @@ fn every_crate_is_linted_where_its_code_is() {
 /// A finding that doesn't stop the script is one that nobody sees.
 #[test]
 fn every_line_can_fail() {
-    for (n, (what, _)) in (1..).zip(LINES.iter()) {
-        let (done, _) = script(n);
-        assert!(!done.success(), "the script passes when this fails: {what}");
+    for n in 1..=CALLS.iter().map(Vec::len).sum() {
+        let (done, lines) = script(n);
+        let last = lines.last();
+        assert!(
+            !done.success(),
+            "the script passes when this fails: {last:?}"
+        );
     }
 }
 

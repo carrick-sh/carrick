@@ -5,7 +5,7 @@ mod crash;
 use crate::{Extra, Pte, Regs, pte, trap};
 use arm::{read, write};
 use carrick_arch::*;
-use carrick_wire::{BootRecord, MAX_CPUS, arm64, must, stop};
+use carrick_wire::{BootRecord, MAX_CPUS, arm64, must, stop, wrong};
 use core::{
     arch::{asm, global_asm},
     mem::offset_of,
@@ -153,6 +153,7 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
     );
     // SAFETY: the loader wrote it before any CPU ran, and nobody writes it again.
     let record = unsafe { &*window(record).as_ptr().cast::<BootRecord>() };
+    carrick_wire::plant(record.planted);
     assert!(
         record
             .ram_base
@@ -319,7 +320,12 @@ unsafe impl Arch for Arm64 {
     }
 
     fn stack_at(place: usize) -> NonNull<u8> {
-        lowest(place + MAX_CPUS)
+        let before = if wrong!(StackAtIsShifted) {
+            0
+        } else {
+            MAX_CPUS
+        };
+        lowest(place + before)
     }
 
     fn enter_user(regs: &mut Regs) -> Trap {
