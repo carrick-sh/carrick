@@ -769,6 +769,7 @@ unsafe impl Arch for FakeCpu {
         machine().idle(machine().cpu(here()))
     }
     fn wake(cpu: CpuId) {
+        machine().stop_if_held(Host::WAKES + u64::from(here().0), 1);
         machine().wake(cpu)
     }
     fn doorbell() {
