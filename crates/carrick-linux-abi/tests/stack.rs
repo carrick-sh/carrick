@@ -122,26 +122,6 @@ fn dumper(more: &[Segment]) -> Vec<u8> {
     file.extend_from_within(..PAGE);
     file
 }
-/// Programs whose headers are in memory once, twice, in part or not at all.
-fn dumpers() -> Vec<(&'static str, Vec<u8>)> {
-    let headers = |offset, at, len| load(SegmentFlags::READ, offset, at, len, P);
-    let early = headers(0, AT, P);
-    vec![
-        ("in one part", dumper(&[early])),
-        ("nowhere", dumper(&[])),
-        (
-            "in two parts, the lower one last",
-            dumper(&[early, headers(0, AT - 4 * P, P)]),
-        ),
-        ("the first of them only", dumper(&[headers(0, AT, 0x60)])),
-        ("where the file has none", dumper(&[headers(0, AT, 0x40)])),
-        (
-            "only in a second copy, which the file doesn't name",
-            dumper(&[headers(2 * P, AT, P)]),
-        ),
-    ]
-}
-
 /// Whatever the strings are, a program can read them, and the rest is where its own keys say.
 #[test]
 fn a_program_can_read_its_first_stack() {
@@ -228,6 +208,26 @@ mod linux {
             sp: at.take().expect("it writes its sp first"),
             bytes: at.rest().to_vec(),
         }
+    }
+
+    /// Programs whose headers are in memory once, twice, in part or not at all.
+    fn dumpers() -> Vec<(&'static str, Vec<u8>)> {
+        let headers = |offset, at, len| load(SegmentFlags::READ, offset, at, len, P);
+        let early = headers(0, AT, P);
+        vec![
+            ("in one part", dumper(&[early])),
+            ("nowhere", dumper(&[])),
+            (
+                "in two parts, the lower one last",
+                dumper(&[early, headers(0, AT - 4 * P, P)]),
+            ),
+            ("the first of them only", dumper(&[headers(0, AT, 0x60)])),
+            ("where the file has none", dumper(&[headers(0, AT, 0x40)])),
+            (
+                "only in a second copy, which the file doesn't name",
+                dumper(&[headers(2 * P, AT, P)]),
+            ),
+        ]
     }
 
     /// What Linux says and we don't: see [`FirstStack`].
