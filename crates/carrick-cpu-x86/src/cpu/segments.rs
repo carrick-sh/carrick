@@ -4,7 +4,7 @@ use super::write_msr;
 use crate::trap;
 use carrick_wire::{MAX_CPUS, check, wrong, x86::*};
 use core::{
-    arch::asm,
+    arch::{asm, x86_64::__cpuid_count},
     sync::atomic::{AtomicU64, Ordering::*},
 };
 
@@ -103,7 +103,30 @@ pub(super) fn load(id: usize, task: &'static TaskState) {
             zero = in(reg) 0u32,
         );
     }
+    hide_tables();
     init_syscall();
+}
+/// Without this, a program can ask where these tables are, and what `CR0` says. `CR4.UMIP` takes `SGDT`, `SIDT`,
+/// `SLDT`, `STR` and `SMSW` away from it, and each is a general-protection fault then (Intel SDM Vol. 3A, 2.5 and
+/// Table 2-3). A CPU that doesn't have it refuses the bit, so it can't be in the kernel file's first registers.
+/// There a program can read them, as on Linux.
+fn hide_tables() {
+    const UMIP: u64 = 1 << 11;
+    let has = __cpuid_count(7, 0).ecx & 1 << 2 != 0;
+    if !has || wrong!(UmipStaysOff) {
+        return;
+    }
+    // SAFETY: the CPU says that it has this bit, and the kernel uses none of the five in a program's name.
+    unsafe {
+        asm!(
+            "mov {all}, cr4",
+            "or {all}, {umip}",
+            "mov cr4, {all}",
+            all = out(reg) _,
+            umip = const UMIP,
+            options(nostack),
+        )
+    }
 }
 /// The SYSCALL instruction has gates of its own.
 fn init_syscall() {

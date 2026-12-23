@@ -557,7 +557,7 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 
 *Files:* `carrick-cpu-model/src/lib.rs`, `carrick-cpu-x86/src/note.rs`, `carrick-cpu-arm64/`, `carrick-bare`.
 
-- **UMIP** is shown to programs and switched on where the host has it. Today it is in neither the table nor `CR4` *(code)*.
+- **UMIP** is shown to programs and switched on where the host has it. Each CPU does that as it starts: a CPU without it refuses the bit, so it can't be among the kernel file's first registers. On a host without it a program can read where the tables are, as on any kernel. With it, the five instructions are a fault. Real Linux makes up answers for them instead, and that is the personality's job (#4645).
 - **A page that another CPU has just mapped:** a row in which one CPU maps and another touches at once, a million times on the m4. The answer is F2's.
 - **Address-space ids: not yet.** Every switch drops the whole space today, on both CPUs *(code)*. That is right for any number of processes. D7 lists the ids as part of this slice, but they only make it faster. Section 4, item 4.
 

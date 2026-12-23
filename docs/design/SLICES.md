@@ -1601,7 +1601,7 @@ The `#![expect]` goes, but for the casts and `indexing_slicing`: an instruction'
 | The Linux crates, the build script, the panic handler, the thread in the crash record | 1.5a and 1.5b; the script is T1's; `panicked` and the thread are T4a's |
 | No names for registers | 1.3e: the adapter supplies them |
 | CPUID leaves for topology and frequency | **Slice 4,** when a program can ask how many CPUs there are |
-| UMIP missing from the CPU table | **Slice 2,** with the first C programs. No secret is behind it, only an address |
+| UMIP missing from the CPU table | **Slice 2,** 2.9. No secret is behind it, only an address |
 | Four rows of 0.7 that I find neither on `next` nor in #4431 | None holds up T3a. **`the_fault_path_answers_a_flush`** comes with T1, which is in `carrick-bare` anyway, and T4b waits for it. **`ids_are_reused_safely`** comes with 1.1e, **`first_touch_makes_no_exit`** with 1.6b, before anything is timed. **`copies`** is measured before slice 2 repairs its first page. Until then the CPU's own copy is all there is |
 | No Mac in CI | **Done:** the status `mac-m4` on every head |
 | The Mac's host interrupt has never met the arm64 CPU layer | T5, with `peer` |
