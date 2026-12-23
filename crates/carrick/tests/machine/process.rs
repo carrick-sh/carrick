@@ -242,27 +242,48 @@ fn a_slow_lent_descriptor_stops_nothing_else() {
     drop(stdout);
 }
 
-/// Neither ours nor the one that we were lent, though this process does with the signal what every C program does.
+/// The embedder doesn't read a program's pipe. Its process does with the signal what every C program does.
 #[test]
-fn a_broken_pipe_ends_no_process() {
-    let Some(mut child) = again("a_broken_pipe_ends_no_process") else {
+fn a_pipe_that_nobody_reads_ends_no_process() {
+    let Some(mut child) = again("a_pipe_that_nobody_reads_ends_no_process") else {
         here(|| {
             handle(libc::SIGPIPE, libc::SIG_DFL);
-            let all = script().loaded(1).open(2, 1).open(3, 2);
+            let all = script().loaded(1).open(2, 1);
             let all = all.ask(10, next_command()).ring().wait(1);
-            let all = (all.call(send(2, 5), 0, CLOSED)).call(send(3, 5), 0, CLOSED);
-            let all = all.close(2).close(3).loaded(2).ended(2).ended(1);
-            wait_for_the_other();
+            let all = all.call(send(2, 5), 0, CLOSED).close(2);
+            let all = all.loaded(2).ended(2).ended(1);
             let machine = machine();
-            let first = machine.run(LaunchSpec {
-                stdout: Stdio::Inherit,
-                ..piped(all)
-            });
-            let mut first = first.unwrap();
-            drop(first.take_stderr());
+            let mut first = machine.run(piped(all)).unwrap();
+            drop(first.take_stdout());
             assert_eq!(machine.run(second()).unwrap().wait().unwrap(), DONE);
             assert_eq!(first.wait().unwrap(), DONE);
             machine.shutdown(Duration::ZERO).unwrap();
+        })
+    };
+    went_well(child.stdout(To::null()).spawn().unwrap());
+}
+/// Nobody reads our standard output any more. The program hears of it. On a Mac the process does too, and that is
+/// what `Stdio::Inherit` says.
+#[test]
+fn a_lent_pipe_that_nobody_reads() {
+    const MAC: bool = cfg!(target_os = "macos");
+    let Some(mut child) = again("a_lent_pipe_that_nobody_reads") else {
+        here(|| {
+            handle(libc::SIGPIPE, if MAC { count() } else { libc::SIG_DFL });
+            let all = script().loaded(1).open(2, 1);
+            let all = all.call(send(2, 5), 0, CLOSED).close(2).ended(1);
+            wait_for_the_other();
+            let machine = machine();
+            let program = machine.run(LaunchSpec {
+                stdout: Stdio::Inherit,
+                ..all.end()
+            });
+            assert_eq!(program.unwrap().wait().unwrap(), DONE);
+            machine.shutdown(Duration::ZERO).unwrap();
+            // It's another thread that takes it.
+            while MAC && HANDLED.load(Relaxed) == 0 {
+                thread::yield_now();
+            }
         })
     };
     let mut child = child.spawn().unwrap();
@@ -343,8 +364,9 @@ fn a_handler_installed_later_never_runs_for_a_kick() {
 /// Everything that a whole process shares.
 #[derive(Debug, PartialEq)]
 struct Shared {
-    /// What is done with each signal, and what it blocks meanwhile.
-    handlers: Vec<(usize, i32, Vec<bool>)>,
+    /// What is done with each signal, and what it blocks meanwhile. A Mac doesn't say it of two that nobody can
+    /// change.
+    handlers: Vec<Option<(usize, i32, Vec<bool>)>>,
     limits: Vec<Option<(u64, u64)>>,
     umask: libc::mode_t,
     directory: std::path::PathBuf,
@@ -358,13 +380,16 @@ impl Shared {
             let mut now = MaybeUninit::<libc::sigaction>::uninit();
             // SAFETY: it only fills in what there is.
             let done = unsafe { libc::sigaction(signal, null(), now.as_mut_ptr()) };
+            if [libc::SIGKILL, libc::SIGSTOP].contains(&signal) && done != 0 {
+                return None;
+            }
             assert_eq!(done, 0, "signal {signal}");
             // SAFETY: as it did.
             let now = unsafe { now.assume_init() };
             // SAFETY: a good set.
             let blocks = |other| unsafe { libc::sigismember(&now.sa_mask, other) } == 1;
             let blocks = (1..32).map(blocks).collect();
-            (now.sa_sigaction, now.sa_flags, blocks)
+            Some((now.sa_sigaction, now.sa_flags, blocks))
         });
         let limits = (0..16).map(|which| {
             let mut now = MaybeUninit::<libc::rlimit>::uninit();

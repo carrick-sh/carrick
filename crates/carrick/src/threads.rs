@@ -6,15 +6,19 @@ use std::{
     thread::{Builder, JoinHandle},
 };
 
-/// Starts one that hears no signals, from its first moment on. So the embedder's handlers run on the
-/// embedder's threads.
-///
-/// Those that a thread gets for a mistake of its own stay open. If they were blocked, the process would end
-/// without a word to whoever writes its crash reports.
+/// Starts one that hears no signals, from its first moment on.
 pub(crate) fn spawn(
     name: String,
     life: impl FnOnce() + Send + 'static,
 ) -> io::Result<JoinHandle<()>> {
+    deaf(|| Builder::new().name(name).spawn(life))?
+}
+/// Whatever threads this starts, none of them hears a signal. So the embedder's handlers run on the embedder's
+/// threads.
+///
+/// Those that a thread gets for a mistake of its own stay open. If they were blocked, the process would end
+/// without a word to whoever writes its crash reports.
+pub(crate) fn deaf<T>(starts: impl FnOnce() -> T) -> io::Result<T> {
     const OWN_MISTAKES: [i32; 6] = [
         libc::SIGSEGV,
         libc::SIGBUS,
@@ -37,9 +41,9 @@ pub(crate) fn spawn(
     if wrong!(OurThreadsTakeSignals) {
         mask(&mine)?;
     }
-    let thread = Builder::new().name(name).spawn(life);
+    let done = starts();
     mask(&mine)?;
-    thread
+    Ok(done)
 }
 /// This thread's mask from now on. Says what it was before.
 fn mask(set: &libc::sigset_t) -> io::Result<libc::sigset_t> {

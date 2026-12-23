@@ -202,11 +202,10 @@ impl Builder {
         let board = Arc::new(Board::new(cpus.get()));
         let link = Arc::new(Link::new(board.clone()));
         let ram = self.memory;
-        let (vm, facts) = backend::create(
-            &VmConfig { cpus, ram },
-            self.kick_signal,
-            bell(link.clone()),
-        )?;
+        let (cfg, bell) = (VmConfig { cpus, ram }, bell(link.clone()));
+        // Apple's library starts a thread of its own for this.
+        let made = threads::deaf(|| backend::create(&cfg, self.kick_signal, bell));
+        let (vm, facts) = made.map_err(Error::Host)??;
         let first = Start {
             cpus,
             facts: &facts,
@@ -291,6 +290,11 @@ pub enum Stdio {
     Piped,
     /// Where this process's own goes, as it is when the program is launched. If standard output and error go to the
     /// same place, what the program writes to both keeps its order.
+    ///
+    /// If nobody reads it any more, the program hears of that. On a Mac your process does too, as after a write of
+    /// its own: `SIGPIPE` goes to the whole process there, and ends it unless you ignore the signal or handle it. A
+    /// program in Rust ignores it from the start. Only a flag on the open file would prevent that, and everybody
+    /// who shares the file would have it.
     Inherit,
 }
 
