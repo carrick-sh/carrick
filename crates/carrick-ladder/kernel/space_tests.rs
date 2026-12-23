@@ -1,7 +1,7 @@
 //! The tests of `kernel/memory.rs` about spaces: mappings, rights, and copies to and from a program.
 use crate::{
+    cx::Cx,
     memory_tests::{free_frames, out},
-    start::Cx,
 };
 use carrick_arch::{Access, Arch, PAGE, Pages, Rights, Trap, UserRegs, UserVa, VaRange};
 use carrick_ladder::one_each::{Cpu, OneEach};
@@ -19,7 +19,25 @@ use core::{
     },
 };
 
-type Space = AnySpace<OneEach>;
+/// False if `test` isn't in this file.
+pub fn row(cx: &mut Cx, test: &str) -> bool {
+    match test {
+        "a_right_goes_everywhere" => a_right_goes_everywhere(cx),
+        "a_change_costs_one_flush" => a_change_costs_one_flush(cx),
+        "a_right_that_is_added_works_at_once" => a_right_that_is_added_works_at_once(cx),
+        "a_space_gives_back_every_frame" => a_space_gives_back_every_frame(cx),
+        "a_transfer_stops_at_a_hole" => a_transfer_stops_at_a_hole(cx),
+        "a_copy_carries_on_where_it_stopped" => a_copy_carries_on_where_it_stopped(cx),
+        "control_copy_into_another_space" => control_copy_into_another_space(cx),
+        "what_a_space_refuses" => what_a_space_refuses(cx),
+        "code_runs_once_it_may" => code_runs_once_it_may(cx),
+        "code_runs_whichever_way_it_comes" => code_runs_whichever_way_it_comes(cx),
+        _ => return false,
+    }
+    true
+}
+
+pub type Space = AnySpace<OneEach>;
 const READ: Rights = Rights {
     write: false,
     execute: false,
@@ -34,7 +52,7 @@ const RUN: Rights = Rights {
 };
 
 /// The space that this CPU's user addresses mean.
-struct Active(Option<Ref<Space>>);
+pub struct Active(Option<Ref<Space>>);
 impl Active {
     fn new(space: Ref<Space>) -> Active {
         // SAFETY: `drop` calls `deactivate` before the space goes.
@@ -42,7 +60,7 @@ impl Active {
         Active(Some(space))
     }
     /// One for this CPU alone.
-    fn own(cx: &mut Cx) -> Active {
+    pub fn own(cx: &mut Cx) -> Active {
         Active::new(Space::new(&mut cx.at).expect("room"))
     }
     /// The same one for everybody. The first CPU makes it.
@@ -101,12 +119,12 @@ fn protect(cx: &mut Cx, space: &Space, range: VaRange, to: Option<Rights>) -> Re
     space.protect(&mut cx.at, &cx.me, range, to)
 }
 /// Whether all of it was written. If not, how much was.
-fn put(cx: &mut Cx, space: &Space, at: u64, bytes: &mut [u8]) -> Result<(), usize> {
+pub fn put(cx: &mut Cx, space: &Space, at: u64, bytes: &mut [u8]) -> Result<(), usize> {
     let range = UserRange::new(at, bytes.len()).expect("in the user half");
     let done = Transfer::new(space, range).put(&mut cx.at, &cx.me, &Racy::of(bytes));
     done.map_err(how_far)
 }
-fn get(cx: &mut Cx, space: &Space, at: u64, bytes: &mut [u8]) -> Result<(), usize> {
+pub fn get(cx: &mut Cx, space: &Space, at: u64, bytes: &mut [u8]) -> Result<(), usize> {
     let range = UserRange::new(at, bytes.len()).expect("in the user half");
     let done = Transfer::new(space, range).get(&mut cx.at, &cx.me, &Racy::of(bytes));
     done.map_err(how_far)
