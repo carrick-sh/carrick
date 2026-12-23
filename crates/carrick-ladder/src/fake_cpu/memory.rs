@@ -99,9 +99,11 @@ pub struct FakeRoot {
 }
 impl Drop for FakeRoot {
     fn drop(&mut self) {
-        // They have to be there still, because a CPU could look until now.
+        let mut spaces = spaces();
+        // Its tables have to be there still, because a CPU could look until now.
         each_page(self.table, |_, _, _| {});
-        spaces().there.remove(&self.space);
+        spaces.there.remove(&self.space);
+        drop(spaces);
         for cpu in &machine().cpus {
             let mut user = lock(cpu);
             let gone = user.active.is_none_or(|(_, space)| space != self.space);
@@ -159,8 +161,8 @@ fn beside(area: &GuestRam, frame: Frame) -> NonNull<u8> {
     // SAFETY: as long as RAM, where the frame is.
     unsafe { area.mapping().0.add(at) }
 }
-/// Gives `each` what the entry of every page says now, and what CPUs find instead. Only the pages that have a
-/// table. Those tables are copied from here on. The caller has [`spaces`], or the only root.
+/// Gives `each` what the entry of every page says now, and what CPUs find instead, but for those where both say
+/// nothing. CPUs find every table that there is from now on. The caller has [`spaces`].
 fn each_page(first: Frame, mut each: impl FnMut(Page, u64, &AtomicU64)) {
     let mut todo = vec![(3, 0, first)];
     while let Some((level, start, table)) = todo.pop() {

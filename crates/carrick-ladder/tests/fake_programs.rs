@@ -273,29 +273,26 @@ fn nobody_is_left_in_an_old_page() {
         let both = Barrier::new(2);
         Fake::run(setup(2), |cpu, at, _| {
             if cpu == CpuId(0) {
-                let pages = [frame(at), frame(at)];
+                // With the number of the last copy that may have used it.
+                let mut pages = [0; 3].map(|last| (frame(at), last));
                 let space = SPACE.get_or_init(|| Space::new(at));
-                space.map(at, va(HERE), Entry::Page(pages[0], READ));
-                space.flush(va(HERE));
+                space.show(at, va(HERE), Entry::Page(pages[0].0, READ));
                 both.wait();
-                let mut meetings = 0;
-                for round in 0.. {
-                    let (old, new) = (pages[round % 2], pages[(round + 1) % 2]);
+                let (mut meetings, mut round) = (0, 0);
+                while meetings < MEETINGS {
+                    let (old, (new, last)) = (round % 3, pages[(round + 1) % 3]);
+                    // By now a copy that is still in there has had time to notice.
+                    while COPIES[1].load(SeqCst) < last {
+                        thread::yield_now()
+                    }
                     page(new).copy_from(&[0; PAGE]);
                     space.map(at, va(HERE), Entry::Page(new, READ));
                     let [begun, ended] = [0, 1].map(|n| COPIES[n].load(SeqCst));
+                    meetings += usize::from(begun > ended);
                     space.flush(va(HERE));
-                    page(old).copy_from(&[0xbd; PAGE]);
-                    if begun > ended {
-                        meetings += 1;
-                        // Whatever it read, it has it now. Only then does the old page become the new one.
-                        while COPIES[1].load(SeqCst) < begun {
-                            thread::yield_now()
-                        }
-                    }
-                    if meetings == MEETINGS {
-                        break;
-                    }
+                    page(pages[old].0).copy_from(&[0xbd; PAGE]);
+                    pages[old].1 = COPIES[0].load(SeqCst);
+                    round += 1
                 }
                 OVER.store(true, SeqCst)
             } else {
