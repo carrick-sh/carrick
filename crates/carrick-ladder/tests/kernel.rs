@@ -38,6 +38,10 @@ fn a_launch_without_memory() {
     passes("a_launch_without_memory", 1);
 }
 #[test]
+fn a_process_ends_in_order() {
+    passes("a_process_ends_in_order", 1_000);
+}
+#[test]
 fn nothing_is_left_after_a_program() {
     passes("nothing_is_left_after_a_program", 1_000);
 }

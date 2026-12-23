@@ -437,7 +437,8 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 | `two_threads_pass_a_token`, a million times. Half of them against a thread that never sleeps. It aims at the moment when the other goes to sleep, and the row counts on which side it came. Between two that sleep, one CPU does nearly all of it | `QueueDoesntWake`, `ParksOnItsOwnStack` |
 | `each_cpu_ran_a_thread`. Two threads each stay on their CPU until they have seen the other. Every row starts with that | – |
 | `a_load_that_fails_ends_the_process` | `FailedLoadStaysOpen` |
-| `a_launch_without_memory`, at every place where one can fail | – |
+| `a_launch_without_memory`, at each of the 12 places where one can fail. It takes all memory, and gives back so many frames, and so many pieces of the heap of one size | `LaunchLosesItsStack` |
+| `a_process_ends_in_order`: the thread's role, what that has dropped, the process's role, what that has dropped, and only then can anybody see it closed. No frame of its space is out by then (since T4b) | `ThreadsErrandsWait`, `ProcessKeepsItsSpace`, `CpuKeepsADeadSpace`, `ClosedBeforeItsRoleEnds`, `ClosedBesideErrands` |
 | `a_panic_is_recorded` | `PanicHasNoThread` |
 | `nothing_is_left_after_a_program`: frames, objects and stacks, by their counts. Every row ends with that | `StackNotGivenBack` |
 | `an_idle_cpu_keeps_no_space`. A program sleeps on a CPU, and goes on elsewhere | `IdleKeepsItsSpace` |

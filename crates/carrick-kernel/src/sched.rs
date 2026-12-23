@@ -48,7 +48,7 @@ impl<S: Sys> ThisCpu<S> {
     ///
     /// # Safety
     /// `place` is this CPU's alone, and stays there for as long as the machine runs. `ground` is the
-    /// same on every CPU.
+    /// same on every CPU. `S` isn't [`Real`], whose CPUs each have a whole [`Desk`] there.
     pub unsafe fn install(place: NonNull<ThisCpu<S>>, now: Ticks, ground: Ground<S>) {
         // SAFETY: the caller's.
         unsafe {
