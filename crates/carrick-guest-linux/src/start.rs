@@ -146,7 +146,8 @@ const PIECE: usize = 512;
 /// getrandom(2). The flags (EINVAL) come before the buffer (EFAULT), which is a `buffer_of_getrandom`.
 ///
 /// If there is a hole in the buffer, the program gets every byte before it, and hears how many. It's EFAULT only if that
-/// is none. `write` isn't like that: it takes a page whole or not at all.
+/// is none. So it is on Linux, but on arm64 that may stop a few bytes earlier. `write` is another matter: it takes a page
+/// whole or not at all.
 pub(crate) fn getrandom<S: Sys>(
     cx: &mut Cx<'_, S>,
     _: &LinuxThread<S>,

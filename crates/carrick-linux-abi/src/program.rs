@@ -39,8 +39,8 @@ const STACK: SegmentKind = SegmentKind(0x6474_e551);
 /// its heap and for what it maps, and its own lowest address may be 0.
 ///
 /// The ELF specification wants a multiple of every alignment that the file asks for. This is one of all that Linux can meet
-/// on x86-64 too: there it kills a program that wants 2^47. It's the same in every run. Linux takes another place each time, so that nobody
-/// can guess it.
+/// on x86-64 too: there it kills a program that wants 2^47. It's the same in every run. Linux takes another place each
+/// time, so that nobody can guess it.
 const MOVED: u64 = 1 << 46;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

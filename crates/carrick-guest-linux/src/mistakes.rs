@@ -40,7 +40,8 @@ carrick_wire::mistakes! {
     PiecesHaveNoLimitTogether => ["carrick-guest-linux writev_looks_at_all_its_pieces_first"
         says "together"];
     /// `arch_prctl` says that a thread pointer into the kernel's half is set, and it isn't.
-    ABadPointerIsForgotten => ["carrick-ladder a_program_sets_its_thread_pointers" says "carrick's answers to"];
+    ABadPointerIsForgotten => ["carrick-ladder a_program_sets_its_thread_pointers"
+        says "carrick's answers to"] only_on "x86_64";
     /// A long `getrandom` gives the same bytes again and again.
     EveryPieceIsTheSame => ["carrick-ladder on_carrick::a_buffer_full_of_random_bytes"
         says "the same 16 bytes twice"];

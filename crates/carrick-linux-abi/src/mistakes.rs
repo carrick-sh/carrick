@@ -44,7 +44,7 @@ carrick_wire::mistakes! {
     /// `dup3` the same.
     Dup3TakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "dup3"];
     /// `arch_prctl` takes the thread pointer for the other one.
-    FsIsGs => ["carrick-ladder a_program_sets_its_thread_pointers" says "the first wrong one is"];
+    FsIsGs => ["carrick-ladder a_program_sets_its_thread_pointers" says "the first wrong one is"] only_on "x86_64";
     /// `getrandom` gives random bytes of a kind that it doesn't know.
     GetrandomTakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "getrandom"];
     /// `poll` says that whatever was asked for is ready.

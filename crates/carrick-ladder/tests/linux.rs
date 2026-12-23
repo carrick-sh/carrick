@@ -467,15 +467,23 @@ fn a_write_to_nowhere_looks_at_nothing() {
     ])]);
 }
 
-/// Up to a hole, the program gets every single byte, and hears how many that were. `write` isn't like that.
+/// So many bytes are there, and then comes a hole. The program asks for one more, and for many more.
+fn random_holes(there: impl IntoIterator<Item = u64>) -> Vec<(Call, i64)> {
+    let more = |there| [there + 1, 2 * LEN, 1 << 40, u64::MAX].map(|len| (there, len));
+    let all = there.into_iter().flat_map(more);
+    all.map(|(there, len)| (getrandom(*END - there, len, 0), there as i64))
+        .collect()
+}
+/// Holes behind an odd number of bytes. There Linux has given all of them on x86-64, and up to 9 fewer on arm64.
+const ODD: [u64; 8] = {
+    const P: u64 = PAGE as u64;
+    [1, 8, 33, 511, 513, P - 1, P + 1, 5000]
+};
+/// Up to a hole, the program gets the bytes and hears how many. `write` isn't like that.
 #[test]
 fn random_bytes_stop_at_a_hole() {
     const P: u64 = PAGE as u64;
-    let holes = [1, 8, 33, 511, 512, 513, P - 1, P, P + 1, 5000, LEN];
-    let holes = holes
-        .into_iter()
-        .flat_map(|there| [there + 1, 2 * LEN, 1 << 40, u64::MAX].map(|len| (there, len)));
-    let holes = holes.map(|(there, len)| (getrandom(*END - there, len, 0), there as i64));
+    let holes = random_holes([16, 512, 1024, P, 2 * P, LEN]);
     let others = [
         (getrandom(*END, 1, 0), EFAULT),
         (getrandom(0, 1, 0), EFAULT),
@@ -486,8 +494,22 @@ fn random_bytes_stop_at_a_hole() {
         (getrandom(KERNELS, 0, 0), EFAULT),
         (getrandom(*END - LEN, LEN, 0), LEN as i64),
     ];
-    let all: Vec<_> = holes.chain(others).collect();
-    everywhere([Case::into_nothing(&all)]);
+    everywhere([Case::into_nothing(&[&holes[..], &others].concat())]);
+}
+/// How many it gives before an odd hole depends on how the CPU copies. It's never more than there are.
+#[test]
+#[cfg(target_os = "linux")]
+fn linux_may_lose_a_few_random_bytes() {
+    let all = random_holes(ODD);
+    let mut asks = natively::command(&Case::into_nothing(&all));
+    let got = asks.output().expect("Linux runs it").stderr;
+    let got = String::from_utf8(got).expect("numbers");
+    let got: Vec<i64> = got.lines().map(|n| n.parse().expect("a number")).collect();
+    assert_eq!(got.len(), all.len());
+    for (answer, (call, there)) in got.iter().zip(&all) {
+        let fine = *answer > 0 && (there - 15..=*there).contains(answer);
+        assert!(fine, "{answer} of {there}, asked for {:#x}", call.at);
+    }
 }
 /// Any flag that Linux has, but not all of them together. The flags come before the place, and only their low half counts.
 #[test]
@@ -1070,6 +1092,11 @@ mod on_carrick {
                 gone(&two, next, "the key before this one");
             }
         })
+    }
+    /// Wherever the hole is, the program gets all that are before it.
+    #[test]
+    fn a_hole_costs_no_random_byte() {
+        check(vec![Case::into_nothing(&random_holes(ODD))]);
     }
     #[test]
     fn a_buffer_full_of_random_bytes() {
