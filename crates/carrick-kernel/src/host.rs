@@ -353,7 +353,7 @@ pub(crate) fn moved_nothing(reply: &Reply) {
 pub(crate) fn only_done(reply: &Reply) {
     moved_nothing(reply);
     check(
-        reply.error.is_none(),
+        reply.error.is_none() || wrong!(RefusedReportPasses),
         "SLOT: the host refused what it can't refuse",
     )
 }

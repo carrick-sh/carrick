@@ -94,4 +94,28 @@ carrick_wire::mistakes! {
     /// The host takes no more, and the program never hears of it.
     HostErrorForgotten => ["carrick-ladder a_closed_host_end_is_an_error_and_no_hang"
         says "it is still waiting for the kernel"];
+    /// A job doesn't look whether the host has the bytes.
+    TakenDoesntCount => ["carrick-ladder the_exit_report_follows_the_output"
+        says "the program is over, and its output isn't here"];
+    /// The host takes a part, and all that it was asked to take counts as gone.
+    TakenNotCounted => ["carrick-ladder the_exit_report_follows_the_output"
+        says "the program is over, and its output isn't here"];
+    /// A job waits for the first of its streams, and not for the others.
+    EmptyOneOnly => ["carrick-ladder the_exit_report_follows_the_output"
+        says "the program is over, and its output isn't here"];
+    /// The host never opened a stream, and is asked to close it.
+    CloseUnknown => ["carrick-ladder an_open_that_the_host_refuses" says "the host knows no such stream"];
+    /// The host closes its end while somebody copies, and those bytes stay queued.
+    WroteAfterBroken => ["carrick-ladder a_host_that_closes_beside_a_writer"
+        says "the host takes no more, and gets more"];
+    /// An error for a report or a `Close` is thrown away.
+    RefusedReportPasses => [
+        "carrick-ladder a_report_that_is_refused_stops_the_kernel" says "passes, and should stop",
+        "carrick-ladder a_close_that_is_refused_stops_the_kernel" says "passes, and should stop"];
+    /// Two writers copy into the same room.
+    NoTurnForWriters => ["carrick-ladder two_writers_keep_their_lines_whole"
+        says "two writers got in each other's way"];
+    /// A write faults halfway, and nobody hears what had gone before.
+    PartialCopyLost => ["carrick-ladder a_write_that_faults_halfway"
+        says "the program didn't hear that its bytes are gone"];
 }
