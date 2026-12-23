@@ -8,13 +8,6 @@
 //! priority), D13.2.120 TCR_EL1 and D13.2.116 SCTLR_EL1. No other
 //! implementation was consulted.
 //!
-//! The descriptor encoding constants are the ones this module tree already
-//! defines for the production editors (`super::VALID`, `TYPE_*`, `AP_*`,
-//! `ACCESS_FLAG`, `NON_GLOBAL`, `UXN`, `PA_MASK_*`): there is one ARM
-//! descriptor format in this crate, and this walk decodes it through
-//! [`DescriptorFormat::decode`]. Owner and editor walks keep their own
-//! software-state policy; they never decide CPU permissions.
-//!
 //! Profile (admitted by [`Aarch64Regime::new`]; anything else is a typed
 //! [`UnsupportedRegime`], never a silent reinterpretation): 4 KiB granule
 //! on both ranges, T0SZ/T1SZ in 16..=39, IPS up to 48 bits, software
@@ -24,15 +17,27 @@
 //! SCTLR_EL1.EPAN is RES0 and ignored. Contiguous hints are kept in the
 //! leaf and never widen its span.
 
-use carrick_guest_arch::{FrameGpa, GuestVa};
-
-use super::{
-    ACCESS_FLAG, AP_EL0_ACCESS, AP_READ_ONLY, NON_GLOBAL, PA_MASK_1GIB, PA_MASK_2MIB, PA_MASK_4KIB,
-    PA_MASK_TABLE, TYPE_BITS, TYPE_BLOCK, TYPE_TABLE_OR_PAGE, UXN, VALID,
+use carrick_soft::{
+    FrameGpa, GuestVa, LeafAccess, LeafSpan, LiveDescriptorWords, Stage1Leaf, Stage1Walker,
+    WalkError,
 };
-use crate::live_descriptor_words::LiveDescriptorWords;
-use crate::stage1::{LeafAccess, LeafSpan, Stage1Leaf, Stage1Walker, WalkError};
 
+// D5.3.1 and D5.3.3, the 4 KiB granule.
+const VALID: u64 = 1 << 0;
+const TYPE_BITS: u64 = 0b11;
+/// A next table at L0 to L2, or a page at L3.
+const TYPE_TABLE_OR_PAGE: u64 = 0b11;
+const TYPE_BLOCK: u64 = 0b01;
+/// AP[1]: EL0 may use the page at all. AP[2]: nobody may write it.
+const AP_EL0_ACCESS: u64 = 1 << 6;
+const AP_READ_ONLY: u64 = 1 << 7;
+const ACCESS_FLAG: u64 = 1 << 10;
+const NON_GLOBAL: u64 = 1 << 11;
+const UXN: u64 = 1 << 54;
+const PA_MASK_1GIB: u64 = 0x0000_ffff_c000_0000;
+const PA_MASK_2MIB: u64 = 0x0000_ffff_ffe0_0000;
+const PA_MASK_4KIB: u64 = 0x0000_ffff_ffff_f000;
+const PA_MASK_TABLE: u64 = 0x0000_ffff_ffff_f000;
 /// D5.3.3 block/page PXN, bit 53.
 const PXN: u64 = 1 << 53;
 /// D5.3.3 contiguous hint, bit 52.

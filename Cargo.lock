@@ -187,6 +187,7 @@ dependencies = [
  "carrick-machine",
  "carrick-mem",
  "carrick-soft",
+ "carrick-soft-arm64",
  "carrick-soft-x86",
  "carrick-sync",
  "carrick-wire",
@@ -250,6 +251,16 @@ dependencies = [
  "carrick-wire",
  "libc",
  "loom",
+]
+
+[[package]]
+name = "carrick-soft-arm64"
+version = "0.0.0"
+dependencies = [
+ "carrick-machine",
+ "carrick-soft",
+ "carrick-wire",
+ "libc",
 ]
 
 [[package]]

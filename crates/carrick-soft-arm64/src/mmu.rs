@@ -1,6 +1,6 @@
 //! Stage-1 translation for the copy-through engine: once SCTLR_EL1.M is set,
 //! handler data accesses and block fetches share the
-//! AArch64 walker, `carrick_mmu_core::aarch64::stage1_walk::Aarch64Walker`
+//! AArch64 walker, [`Aarch64Walker`](crate::stage1_walk::Aarch64Walker)
 //! (Arm ARM DDI0487G.a D5), over descriptors read from guest physical memory.
 //! A walker fault is an architectural abort taken to EL1 (D1.10, ESR/FAR via
 //! `exception::syndrome`); a descriptor read the memory cannot serve, or a
@@ -10,17 +10,17 @@
 //! The dispatcher can cache successful translations during a single run.
 use core::cell::RefCell;
 
-use carrick_guest_arch::GuestVa;
-use carrick_mmu_core::aarch64::stage1_walk::{
-    Aarch64AccessClass, Aarch64El, Aarch64Fault, Aarch64FaultKind, Aarch64Leaf, Aarch64Level,
-    Aarch64Regime, Aarch64WalkContext, Aarch64Walker, UnsupportedRegime,
+use carrick_soft::{
+    DescriptorRefusal, GuestVa, LeafAccess, LiveDescriptorWords, Stage1Leaf, Stage1Walker,
+    WalkError,
 };
-use carrick_mmu_core::descriptor_refusal::DescriptorRefusal;
-use carrick_mmu_core::live_descriptor_words::LiveDescriptorWords;
-use carrick_mmu_core::stage1::{LeafAccess, Stage1Leaf, Stage1Walker, WalkError};
 
 use crate::exception::{Access, Exception, FaultStatus, LeafLevel, TableLevel};
 use crate::handler::GuestMemory;
+use crate::stage1_walk::{
+    Aarch64AccessClass, Aarch64El, Aarch64Fault, Aarch64FaultKind, Aarch64Leaf, Aarch64Level,
+    Aarch64Regime, Aarch64WalkContext, Aarch64Walker, UnsupportedRegime,
+};
 use crate::state::{CpuState, ExceptionLevel, VirtualAddress};
 
 /// The instruction class of a data access (D5.4.3): LDTR*/STTR* are
@@ -205,15 +205,10 @@ impl<M: GuestMemory> LiveDescriptorWords for PhysicalWords<'_, M> {
             .map_err(|_| DescriptorRefusal::MissingTable)?;
         Ok(u64::from_le_bytes(bytes))
     }
-    // HA=HD=0 in the admitted profile: the walk never updates or publishes.
+    // HA=HD=0 in the admitted profile: the walk never changes a table, so nobody asks.
     fn compare_exchange(&self, _: u64, _: u64, _: u64) -> Result<bool, DescriptorRefusal> {
-        Err(DescriptorRefusal::PermissionDenied)
+        Err(DescriptorRefusal::BadRange)
     }
-    fn store_unlinked(&self, _: u64, _: u64) -> Result<(), DescriptorRefusal> {
-        Err(DescriptorRefusal::PermissionDenied)
-    }
-    fn publish_barrier(&self) {}
-    fn invalidate_range(&self, _: u64, _: u64) {}
 }
 
 /// Translate one access at `va` (which must not cross a 4 KiB page) for the
@@ -231,7 +226,7 @@ pub fn translate_with_type(
     }
     memory
         .translate_stage1_with_type(cpu, GuestVa::new(va), access, class)
-        .map(|(pa, mem_type)| (pa.raw(), mem_type))
+        .map(|(pa, mem_type)| (pa.0, mem_type))
 }
 
 /// Translate one access at `va` (which must not cross a 4 KiB page) for the

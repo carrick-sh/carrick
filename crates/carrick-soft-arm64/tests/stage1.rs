@@ -2,32 +2,39 @@
 //! fetch (#2480): known answers from the Arm ARM DDI0487G.a D5 (translation,
 //! permissions, PAN/UAO/LDTR), D13.2.37 (ESR_EL1 ISS) and D1.10 (exception
 //! entry), against hand-built tables and the production carrick-mem tables.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-use carrick_softcpu_aarch64::dispatch::{ExecuteBlock, Stop, run};
-use carrick_softcpu_aarch64::exception::Syndrome;
-use carrick_softcpu_aarch64::handler::{
-    AtomicOrdering, Event, ExclusiveGranuleTable, ExclusiveMonitor, ExclusiveShape, ExclusiveToken,
-    ExclusiveValue, GuestMemory, MemoryFault, Outcome, execute,
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#![expect(
+    clippy::disallowed_methods,
+    clippy::little_endian_bytes,
+    reason = "imported from spike/4398-arm at 49f34e65f8: 1.7c"
+)]
+use carrick_soft_arm64::dispatch::{
+    AARCH64_RESIDENCY, DispatchCache, ExecuteBlock, Report, RunControl, Stop, run,
 };
-use carrick_softcpu_aarch64::mmu::Stage1Error;
-use carrick_softcpu_aarch64::state::*;
-use carrick_softcpu_aarch64::translate::{BlockLimits, GuestInstruction, TranslatedBlock};
-use carrick_softcpu_aarch64::{Gpr, OperandRegister};
-use carrick_softmmu::ExclusiveFrame;
+use carrick_soft_arm64::exception::Syndrome;
+use carrick_soft_arm64::handler::{
+    AtomicOrdering, Event, ExclusiveMonitor, ExclusiveRefusal, ExclusiveShape, ExclusiveValue,
+    GuestMemory, MemoryFault, Outcome, RunMemory, execute,
+};
+use carrick_soft_arm64::mmu::Stage1Error;
+use carrick_soft_arm64::state::*;
+use carrick_soft_arm64::translate::{BlockLimits, GuestInstruction, TranslatedBlock};
+use carrick_soft_arm64::{Gpr, OperandRegister};
 use std::collections::BTreeMap;
+
+mod support;
 
 const PAGE: u64 = 4096;
 
-/// One backed page, aligned so a naturally aligned exclusive access is
-/// aligned on the host too.
-#[repr(C, align(64))]
 struct Page([u8; PAGE as usize]);
 
-/// Page-granular guest physical memory backed by `ExclusiveGranuleTable`.
+/// Page-granular guest physical memory.
 #[derive(Default)]
 struct Physical {
     pages: BTreeMap<u64, Box<Page>>,
-    granules: ExclusiveGranuleTable,
 }
 
 impl Physical {
@@ -52,12 +59,6 @@ impl Physical {
                 address: VirtualAddress(a),
             })
     }
-    fn read_raw(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
-        for (i, b) in bytes.iter_mut().enumerate() {
-            *b = *self.byte(address.0 + i as u64)?;
-        }
-        Ok(())
-    }
 }
 
 impl GuestMemory for Physical {
@@ -78,7 +79,6 @@ impl GuestMemory for Physical {
         for (i, b) in bytes.iter().enumerate() {
             *self.byte(address.0 + i as u64)? = *b;
         }
-        self.granules.bump_write_range(address.0, bytes.len());
         Ok(())
     }
     fn exclusive_load(
@@ -86,67 +86,42 @@ impl GuestMemory for Physical {
         address: VirtualAddress,
         shape: ExclusiveShape,
         _ordering: AtomicOrdering,
-    ) -> Result<(ExclusiveValue, ExclusiveToken), MemoryFault> {
-        let mut buf = [0u8; 16];
-        self.read_raw(address, &mut buf[..shape.bytes()])?;
-        let page = self
-            .pages
-            .get_mut(&(address.0 & !(PAGE - 1)))
-            .ok_or(MemoryFault { address })?;
-        // SAFETY: `read_raw` proved the bytes are backed; the boxed page backs
-        // frame `address & !0xfff` and stays live while `self` is borrowed;
-        // this memory's writers run on this thread.
-        let frame = unsafe {
-            ExclusiveFrame::new(
-                carrick_guest_arch::FrameGpa::new(address.0 & !(PAGE - 1)),
-                core::ptr::NonNull::from(&mut page.0),
-            )
-        };
-        self.granules
-            .exclusive_load(address.0, &frame, shape)
-            .ok_or(MemoryFault { address })
+    ) -> Result<ExclusiveValue, ExclusiveRefusal> {
+        Ok(support::load(self, address, shape)?)
     }
     fn exclusive_store(
         &mut self,
         address: VirtualAddress,
-        token: ExclusiveToken,
         shape: ExclusiveShape,
         value: ExclusiveValue,
         _ordering: AtomicOrdering,
     ) -> Result<bool, MemoryFault> {
-        for i in 0..shape.bytes() as u64 {
-            self.byte(address.0 + i)?;
-        }
-        let committed = self.granules.try_exclusive_commit(address.0, token, || {
-            let mut buf = [0u8; 16];
-            match (shape, value) {
-                (ExclusiveShape::Scalar(width), ExclusiveValue::Scalar(v)) => {
-                    buf[..width.bytes()].copy_from_slice(&v.to_le_bytes()[..width.bytes()]);
-                }
-                (ExclusiveShape::PairU64, ExclusiveValue::PairU64(lo, hi)) => {
-                    buf[0..4].copy_from_slice(&lo.to_le_bytes());
-                    buf[4..8].copy_from_slice(&hi.to_le_bytes());
-                }
-                (ExclusiveShape::PairU128, ExclusiveValue::PairU128(lo, hi)) => {
-                    buf[0..8].copy_from_slice(&lo.to_le_bytes());
-                    buf[8..16].copy_from_slice(&hi.to_le_bytes());
-                }
-                _ => return Ok(()),
-            }
-            let pages = &mut self.pages;
-            for (i, b) in buf[..shape.bytes()].iter().enumerate() {
-                let a = address.0 + i as u64;
-                pages
-                    .get_mut(&(a & !(PAGE - 1)))
-                    .ok_or(MemoryFault {
-                        address: VirtualAddress(a),
-                    })?
-                    .0[(a % PAGE) as usize] = *b;
-            }
-            Ok(())
-        })?;
-        Ok(committed.is_some())
+        support::store(self, address, shape, value)
     }
+}
+
+impl RunMemory<'_> for Physical {}
+
+/// [`run`] with a new cache, and nobody who asks for anything.
+fn run_afresh<X: ExecuteBlock>(
+    cpu: &mut CpuState,
+    monitor: &mut ExclusiveMonitor,
+    memory: &mut Physical,
+    executor: &mut X,
+    limits: BlockLimits,
+    budget: u64,
+) -> Report<X::Error> {
+    let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
+    run(
+        cpu,
+        monitor,
+        memory,
+        executor,
+        limits,
+        budget,
+        &RunControl::default(),
+        &mut cache,
+    )
 }
 
 // D5.3 encodings.
@@ -415,7 +390,7 @@ impl ExecuteBlock for NoBlocks {
 fn fetch_from_an_unmapped_page_takes_an_instruction_abort() {
     let mut r = Rig::el1();
     r.cpu.pc = ProgramCounter(HOLE);
-    let report = run(
+    let report = run_afresh(
         &mut r.cpu,
         &mut r.monitor,
         &mut r.memory,
@@ -439,7 +414,7 @@ fn fetch_from_an_unmapped_page_takes_an_instruction_abort() {
     // not: a lower-EL instruction abort, permission L3 (EC 0x20).
     let mut r = Rig::el0();
     r.cpu.pc = ProgramCounter(CODE);
-    run(
+    run_afresh(
         &mut r.cpu,
         &mut r.monitor,
         &mut r.memory,
@@ -500,7 +475,7 @@ fn tlbi_invalidates_a_loaded_translation_before_the_next_load() {
     write_guest_words(&mut r.memory, CODE_PA, &code);
     // HVC #3 at the current-EL SPx abort vector.
     write_guest_words(&mut r.memory, CODE_PA + 0xa00, &[0xd400_0062]);
-    let report = run(
+    let report = run_afresh(
         &mut r.cpu,
         &mut r.monitor,
         &mut r.memory,
@@ -556,7 +531,7 @@ fn dispatcher_tlb_checks_ttbr_asid_and_pan_after_a_hit() {
         CODE_PA + ROOT_B_OFFSET + 0xa00,
         &[0xd400_0062],
     );
-    let report = run(
+    let report = run_afresh(
         &mut r.cpu,
         &mut r.monitor,
         &mut r.memory,
@@ -607,7 +582,7 @@ fn dispatcher_discards_stage1_when_translation_is_disabled() {
         CODE_PA + 20,
         &[0xf940_0005, 0xd400_0042], // ldr x5, [x0]; hvc #2
     );
-    let report = run(
+    let report = run_afresh(
         &mut r.cpu,
         &mut r.monitor,
         &mut r.memory,
@@ -625,70 +600,6 @@ fn dispatcher_discards_stage1_when_translation_is_disabled() {
     assert_eq!([r.get(1), r.get(5)], [0xfeed; 2]);
     assert_eq!(report.pc, ProgramCounter(CODE + 28));
     assert_eq!(report.work.stage1_walks, 4);
-}
-
-mod production {
-    use super::*;
-    use carrick_mem::arch_sysregs::{SCTLR_EL1_BOOTSTRAP, TCR_EL1_BOOTSTRAP};
-    use carrick_mem::memory::{
-        LINUX_KERNEL_REGION_BASE, LINUX_NULL_GUARD_END, LINUX_PAGE_TABLES_BASE,
-        stage1_identity_page_tables,
-    };
-
-    /// The production boot tables at their physical base, the bootstrap
-    /// TCR/SCTLR and both TTBRs on the table base, as the HAL programs them.
-    fn production() -> Rig {
-        let mut r = Rig::el1();
-        let tables = stage1_identity_page_tables();
-        for (i, chunk) in tables.chunks(PAGE as usize).enumerate() {
-            let pa = LINUX_PAGE_TABLES_BASE + i as u64 * PAGE;
-            r.memory.back(pa);
-            r.memory.write(VirtualAddress(pa), chunk).unwrap();
-        }
-        r.cpu.el1.tcr = SystemValue(TCR_EL1_BOOTSTRAP);
-        r.cpu.el1.sctlr = Sctlr(SCTLR_EL1_BOOTSTRAP);
-        r.cpu.named.ttbr0 = SystemValue(LINUX_PAGE_TABLES_BASE);
-        r.cpu.named.ttbr1 = SystemValue(LINUX_PAGE_TABLES_BASE);
-        r
-    }
-
-    #[test]
-    fn production_tables_drive_ldtr_pan_and_kernel_accesses() {
-        let user = LINUX_NULL_GUARD_END + 0x100;
-        let kernel = LINUX_KERNEL_REGION_BASE + 0x1F_F000;
-        // Identity: back the physical pages the accesses reach.
-        let mut r = production();
-        r.memory.back(user);
-        r.memory.back(kernel);
-        r.memory.put(user, 0x5150);
-        r.cpu.pstate.pan = true;
-        r.set(0, user);
-        assert_eq!(r.run(LDTR_X1_X0), Outcome::Continue);
-        assert_eq!(r.get(1), 0x5150, "HardwareUserWord-style LDTR under PAN");
-        r.cpu.pc = ProgramCounter(CODE);
-        r.set(0, kernel);
-        r.set(1, 0xfeed);
-        assert_eq!(r.run(STR_X1_X0), Outcome::Continue);
-        assert_eq!(r.memory.get(kernel), 0xfeed);
-        // PAN denies the ordinary load from the user page: permission, L3.
-        r.cpu.pc = ProgramCounter(CODE);
-        r.set(0, user);
-        assert_eq!(r.run(LDR_X1_X0), Outcome::Fault);
-        assert_eq!(r.cpu.el1.esr, Syndrome(0x9600_000f));
-        assert_eq!(r.cpu.el1.far, VirtualAddress(user));
-        // The null guard: an EL1 LDTR (user copy) of address 0 takes a
-        // translation fault at L3.
-        let mut r = production();
-        r.set(0, 0);
-        assert_eq!(r.run(LDTR_X1_X0), Outcome::Fault);
-        assert_eq!(r.cpu.el1.esr, Syndrome(0x9600_0007));
-        assert_eq!(r.cpu.el1.far, VirtualAddress(0));
-        // An LDTR into the kernel block is checked as EL0: permission, L2.
-        let mut r = production();
-        r.set(0, kernel);
-        assert_eq!(r.run(LDTR_X1_X0), Outcome::Fault);
-        assert_eq!(r.cpu.el1.esr, Syndrome(0x9600_000e));
-    }
 }
 
 #[test]
@@ -774,7 +685,7 @@ fn el0_dc_clean_traps_or_translates_with_cache_maintenance_syndrome() {
 
 #[test]
 fn el0_q_store_crossing_a_stage1_hole_writes_neither_half() {
-    use carrick_softcpu_aarch64::VectorRegister;
+    use carrick_soft_arm64::VectorRegister;
     let mut r = Rig::el0();
     let address = HOLE - 8;
     let q31 = VectorRegister::new(31).unwrap();

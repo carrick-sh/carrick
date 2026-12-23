@@ -1,14 +1,18 @@
 //! Copy-through translator witnesses: splitter classes, emitted host words and
 //! stubs. Expected words are hand-encoded from Arm ARM DDI0487G.a C6.2; with
 //! CARRICK_LLVM_OBJDUMP set they are also checked against llvm-objdump text.
-// Test helpers outside #[test] fns fail loudly on malformed fixtures.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-use carrick_softcpu_aarch64::state::{
-    CpuState, ExceptionLevel, ProgramCounter, StackSelect, SystemValue,
-};
-use carrick_softcpu_aarch64::translate::*;
-use carrick_softcpu_aarch64::{ExceptionKind, Hint, Instruction, RegisterBranch, SystemDirection};
-use std::collections::BTreeMap;
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#![expect(
+    clippy::disallowed_methods,
+    clippy::little_endian_bytes,
+    reason = "imported from spike/4398-arm at 49f34e65f8: 1.7c"
+)]
+use carrick_soft_arm64::state::ProgramCounter;
+use carrick_soft_arm64::translate::*;
+use carrick_soft_arm64::{ExceptionKind, Hint, RegisterBranch};
 use std::process::Command;
 
 const PC: ProgramCounter = ProgramCounter(0x2d04_0010_0f00);
@@ -485,8 +489,8 @@ fn every_exit_site_branches_to_the_common_exit() {
 
 #[test]
 fn frame_round_trips_the_observable_registers() {
-    use carrick_softcpu_aarch64::state::*;
-    use carrick_softcpu_aarch64::{Gpr, OperandRegister};
+    use carrick_soft_arm64::state::*;
+    use carrick_soft_arm64::{Gpr, OperandRegister};
     let mut cpu = CpuState::default();
     cpu.pstate.el = ExceptionLevel::El1;
     cpu.pstate.sp = StackSelect::El1;
@@ -540,145 +544,6 @@ fn verbatim_words_never_name_the_stack_pointer() {
 }
 
 // ---- production witnesses (env-gated, no pinned counts) -------------------
-
-fn code_spans(bytes: &[u8]) -> Vec<(u64, Vec<u32>)> {
-    let u16_at = |o: usize| u16::from_le_bytes(bytes[o..o + 2].try_into().unwrap()) as usize;
-    let u32_at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
-    let u64_at = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
-    assert_eq!(&bytes[..6], b"\x7fELF\x02\x01");
-    assert_eq!(u16_at(18), 183, "not AArch64");
-    let table = u64_at(bytes, 40) as usize;
-    let sections: Vec<&[u8]> = (0..u16_at(60))
-        .map(|i| &bytes[table + i * 64..table + (i + 1) * 64])
-        .collect();
-    let mut marks: BTreeMap<(usize, u64), bool> = BTreeMap::new();
-    for s in &sections {
-        if u32_at(s, 4) != 2 {
-            continue;
-        }
-        let strings = sections[u32_at(s, 40)];
-        let strings = &bytes
-            [u64_at(strings, 24) as usize..(u64_at(strings, 24) + u64_at(strings, 32)) as usize];
-        let off = u64_at(s, 24) as usize;
-        for sym in bytes[off..off + u64_at(s, 32) as usize].chunks_exact(24) {
-            let name = &strings[u32_at(sym, 0)..];
-            let name = &name[..name.iter().position(|&b| b == 0).unwrap()];
-            let code = match name {
-                b"$x" => true,
-                b"$d" => false,
-                n if n.starts_with(b"$x.") => true,
-                n if n.starts_with(b"$d.") => false,
-                _ => continue,
-            };
-            let shndx = u16::from_le_bytes(sym[6..8].try_into().unwrap()) as usize;
-            marks.insert((shndx, u64_at(sym, 8)), code);
-        }
-    }
-    let mut spans = Vec::new();
-    for (index, s) in sections.iter().enumerate() {
-        if u64_at(s, 8) & 4 == 0 || u64_at(s, 32) == 0 {
-            continue;
-        }
-        let (start, size, off) = (u64_at(s, 16), u64_at(s, 32), u64_at(s, 24));
-        let mut points: Vec<(u64, bool)> = marks
-            .range((index, start)..(index, start + size))
-            .map(|(&(_, a), &c)| (a, c))
-            .collect();
-        assert_eq!(
-            points.first().map(|p| p.0),
-            Some(start),
-            "missing mapping symbol"
-        );
-        points.push((start + size, false));
-        for pair in points.windows(2) {
-            if pair[0].1 {
-                let lo = (off + pair[0].0 - start) as usize;
-                let hi = (off + pair[1].0 - start) as usize;
-                let words = bytes[lo..hi]
-                    .chunks_exact(4)
-                    .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
-                    .collect();
-                spans.push((pair[0].0, words));
-            }
-        }
-    }
-    spans
-}
-
-fn measure(name: &str, spans: &[(u64, Vec<u32>)]) {
-    let mut words = 0usize;
-    let mut classes: BTreeMap<String, usize> = BTreeMap::new();
-    let mut blocks = 0usize;
-    let mut sizes: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut emitted = 0usize;
-    let mut sysreg_accesses = 0;
-    for (base, span) in spans {
-        for block in split_span(ProgramCounter(*base), span, BlockLimits::default()) {
-            for i in block.instructions() {
-                words += 1;
-                let key = match i.class() {
-                    InstructionClass::Copy(k) => format!("Copy({k:?})"),
-                    InstructionClass::Exit(r) => format!("Exit({r:?})"),
-                    InstructionClass::Branch(b) => format!("Branch({b:?})"),
-                };
-                *classes.entry(key).or_default() += 1;
-                if let Instruction::SystemAccess(access) = i.instruction() {
-                    let mut cpu = CpuState::default();
-                    cpu.pstate.el = ExceptionLevel::El1;
-                    cpu.pstate.sp = StackSelect::El1;
-                    let result = match access.direction {
-                        SystemDirection::Read => cpu.mrs(access.encoding, access.rt).map(|_| ()),
-                        SystemDirection::Write => {
-                            cpu.msr(access.encoding, access.rt, SystemValue(0))
-                        }
-                    };
-                    assert!(
-                        result.is_ok(),
-                        "{name}: EL1h register bank rejects {access:?} at {:#x}: {result:?}",
-                        i.pc().0
-                    );
-                    sysreg_accesses += 1;
-                }
-            }
-            blocks += 1;
-            *sizes.entry(block.instructions().len()).or_default() += 1;
-            let t = emit_block(&block).expect("every production block translates");
-            emitted += t.words().len();
-            // Determinism: translating twice yields the same host words.
-            assert_eq!(emit_block(&block).unwrap(), t);
-        }
-    }
-    assert!(words > 0, "no code measured");
-    let undefined = classes.get("Exit(Undefined)").copied().unwrap_or(0);
-    let max = sizes.keys().last().copied().unwrap_or(0);
-    println!(
-        "{name}: {words} words, {blocks} blocks, mean {:.2} max {max} guest words/block, \
-         {emitted} host words, {sysreg_accesses} EL1h system-register accesses; classes {classes:?}",
-        words as f64 / blocks as f64
-    );
-    assert_eq!(undefined, 0, "{name}: undefined production words");
-}
-
-#[test]
-#[ignore = "requires CARRICK_A64_ELF pointing to the rebuilt production EL1 ELF"]
-fn production_el1_code_splits_and_translates_with_no_undefined_word() {
-    let path = std::env::var_os("CARRICK_A64_ELF").expect("set CARRICK_A64_ELF");
-    let bytes = std::fs::read(path).expect("valid production ELF fixture");
-    measure("production EL1 ELF", &code_spans(&bytes));
-}
-
-#[test]
-#[ignore = "requires CARRICK_A64_LOADER_SPANS generated from production loader/vector builders"]
-fn production_loader_vector_spans_split_and_translate_with_no_undefined_word() {
-    let path = std::env::var_os("CARRICK_A64_LOADER_SPANS").expect("set CARRICK_A64_LOADER_SPANS");
-    let bytes = std::fs::read(path).expect("loader span file");
-    assert_eq!(bytes.len() % 4, 0);
-    let words = bytes
-        .chunks_exact(4)
-        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
-        .collect();
-    measure("loader/vector spans", &[(0, words)]);
-}
 
 #[test]
 fn isb_prevents_fetching_the_following_instruction_in_the_same_block() {

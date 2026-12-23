@@ -1,5 +1,9 @@
 //! Arm ARM DDI0487 C4.1, Data Processing — SIMD and Floating Point.
-use carrick_softcpu_aarch64::{
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use carrick_soft_arm64::{
     state::ProgramCounter,
     translate::{CopyKind, ExitReason, GuestInstruction, InstructionClass},
 };

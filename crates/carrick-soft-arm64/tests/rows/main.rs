@@ -1,661 +1,334 @@
-//! Spike #4398: can the soft arm64 engine run several CPUs at once with
-//! correct atomics, and at what cost? Throwaway; it doesn't land on main.
+//! Two and three soft CPUs at the same time, on the same few bytes. Each row is a small guest in `guest.s` without a
+//! kernel, and asks one question. It follows `carrick-soft-x86/tests/rows`.
 //!
-//! Two host threads, two engine instances, one shared guest RAM, no kernel and
-//! no zone, seat or lifecycle code. Every guest program is position-independent
-//! and is also called natively, on the same memory, as the comparison.
-//!
-//! cargo test --release -p carrick-softcpu-aarch64-host --test spike_smp -- \
-//!     --ignored --nocapture --test-threads=1
-#![cfg(all(target_arch = "aarch64", target_os = "linux"))]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+//! - **A row counts how often its CPUs met,** and goes on until they have done so often enough. If they never ran at the
+//!   same moment, it has shown nothing.
+//! - **Each row runs twice:** by itself, and under `loaded` beside twice as many busy threads as there are CPUs.
+//! - **No two CPUs of a row share one of the host's.**
+//! - **`sb_plain` shows that the CPUs run at the same moment.** Each stores and then loads what the other stores, and it
+//!   must happen that neither sees the other's. In turns, however short, whoever loads last sees it. So if the engine let
+//!   its CPUs take turns, this row would fail.
+//! - **`add_plain` must go wrong too.** It shows that the rows which add would notice a lost add. It says nothing about
+//!   turns: a turn may end between its load and its store.
+//! - **If the host has too few CPUs there is no race.** The row only checks its answers then, and says "NO RACE TRIED". In
+//!   CI, where `CI` is set, such a row fails.
+//! - **A row that hangs is over in seconds,** and says how far each CPU got.
+#![cfg(all(target_os = "linux", target_arch = "aarch64"))]
 
-#[path = "spike_smp/machine.rs"]
 mod machine;
-#[path = "spike_smp/programs.rs"]
-mod programs;
 
-use machine::{Atomics, BASE, Engine, Flush, NOWHERE, Native, PAGE, Ram, Runner, Today};
-use programs as p;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::time::Instant;
+use machine::{BASE, Machine, NODES, SH};
+use std::{
+    hint,
+    io::Write as _,
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    thread,
+    time::{Duration, Instant},
+};
 
-/// Guest addresses the programs use, all identity-mapped.
-const X: u64 = BASE + 0x20_0000;
-const Y: u64 = BASE + 0x24_0000;
-const RESULTS: [u64; 2] = [BASE + 0x28_0000, BASE + 0x2c_0000];
-const FLAGS: [u64; 2] = [BASE + 0x30_0000, BASE + 0x30_1000];
-const NODES: u64 = BASE + 0x31_0000;
-const JIT: u64 = BASE + 0x32_0000;
-/// The page the unmap rows take away, and the frame behind it.
-const WINDOW: u64 = BASE + 0x34_0000;
-const FRAME: u64 = BASE + 0x35_0000;
+std::arch::global_asm!(include_str!("guest.s"), options(raw));
 
-fn rounds(n: u64) -> u64 {
-    let scale: f64 = std::env::var("SPIKE_SCALE")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1.0);
-    ((n as f64 * scale) as u64).max(n.min(64))
-}
+/// Where the guest's code begins, and each label in it.
+const BLOB: u64 = BASE + 0x1_0000;
 
-/// Run `f` idle, then with two busy threads per host CPU.
-fn idle_and_loaded(mut f: impl FnMut(&str)) {
-    f("idle");
-    let stop = AtomicBool::new(false);
-    std::thread::scope(|s| {
-        for _ in 0..2 * std::thread::available_parallelism().unwrap().get() {
-            s.spawn(|| {
-                while !stop.load(Relaxed) {
-                    std::hint::spin_loop();
-                }
-            });
+/// The guest-physical address of a label in `guest.s`.
+macro_rules! at {
+    ($label:ident) => {{
+        unsafe extern "C" {
+            static guest_start: u8;
+            static $label: u8;
         }
-        f("loaded");
-        stop.store(true, Relaxed);
-    });
+        let (start, label) = (&raw const guest_start, &raw const $label);
+        $crate::BLOB + (label.addr() - start.addr()) as u64
+    }};
+}
+use at;
+
+/// What a row looks at when its CPUs are through.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Check {
+    /// What they say themselves.
+    Answers,
+    /// That, and whether each add is in the word.
+    Sum,
+    /// It must have lost an add.
+    LosesAdds,
+    /// It must have gone wrong.
+    GoesWrong,
+    /// Each node must be there once.
+    Nodes,
+    /// Their answers. Only the engine can tell how often they met: a page changed while it made a block from it.
+    CutShort,
+}
+use Check::*;
+
+struct Row {
+    name: &'static str,
+    cpus: Vec<u64>,
+    /// How many rounds one machine runs, and how often its CPUs must meet, in as many machines as it takes.
+    rounds: u64,
+    met: u64,
+    check: Check,
+    /// What it means if it goes wrong.
+    says: &'static str,
 }
 
-/// Every test owns the one guest RAM while it runs, however many test threads
-/// the caller asked for.
-fn alone() -> std::sync::MutexGuard<'static, ()> {
-    static RAM: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    RAM.lock().unwrap_or_else(|failed| failed.into_inner())
+/// Rows run one at a time, or they would keep each other's CPUs apart.
+static ONE: Mutex<()> = Mutex::new(());
+fn one() -> impl Drop {
+    ONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
+/// How long a row may look for what it must lose.
+const LOSES_WITHIN: Duration = Duration::from_secs(30);
+const COUNT: u64 = 8;
 
-fn row(name: &str, load: &str, who: &str, text: String) {
-    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-    let last = LAST.lock().unwrap().replace(Instant::now());
-    let took = last.map_or(0.0, |at| at.elapsed().as_secs_f64());
-    println!("SPIKE {name:<22} {load:<6} {who:<22} {text} took={took:.1}s");
-}
-
-/// The runners each correctness row compares.
-fn runners() -> Vec<Box<dyn Runner>> {
-    vec![
-        Box::new(Native::new()),
-        Box::new(Engine::new(Atomics::Native, Flush::Rendezvous)),
-    ]
-}
-
-/// Two CPUs add to one word; the total must be exact.
-fn counter(r: &dyn Runner, a: &p::Prog, b: &p::Prog, n: u64) -> (i64, f64) {
-    r.ram().zero();
-    let t = Instant::now();
-    r.pair([(a, vec![X, n]), (b, vec![X, n])]);
-    let ns = t.elapsed().as_nanos() as f64 / (2 * n) as f64;
-    (r.ram().get(X) as i64 - 2 * n as i64, ns)
-}
-
-#[test]
-#[ignore = "spike #4398: needs a Linux arm64 host"]
-fn spike_1_counters_are_exact() {
-    let _alone = alone();
-    let mut bad = 0;
-    idle_and_loaded(|load| {
-        for r in runners() {
-            for (name, a, b) in [
-                ("ldxr+ldxr", &p::ADD_LLSC, &p::ADD_LLSC),
-                ("ldxr+lse", &p::ADD_LLSC, &p::ADD_LSE),
-                ("lse+lse", &p::ADD_LSE, &p::ADD_LSE),
-                ("cas+ldxr", &p::ADD_CAS, &p::ADD_LLSC),
-                ("spinlock", &p::ADD_LOCKED, &p::ADD_LOCKED),
-            ] {
-                let n = rounds(2_000_000);
-                let (off, ns) = counter(&*r, a, b, n);
-                bad += u64::from(off != 0 && r.name() != "native");
-                row(
-                    name,
-                    load,
-                    r.name(),
-                    format!("adds={} off_by={off} ns/add={ns:.1} {}", 2 * n, r.stops()),
-                );
-            }
-        }
-    });
-    assert_eq!(bad, 0);
-}
-
-/// One CPU adds 1 to a word with LDXR/STXR; the other plainly stores `k << 32`
-/// to it (and scribbles on its neighbour) and reads it back. A store lost
-/// under a store-exclusive reads back as an older `k`.
-fn lost_stores(r: &dyn Runner, n: u64) -> String {
-    r.ram().zero();
-    let out = r.pair([
-        (&p::ADD_UNTIL, vec![X, FLAGS[0]]),
-        (&p::STORE_CHECK, vec![X, n, FLAGS[0]]),
-    ]);
-    format!(
-        "stores={n} lost={} adds={} {}",
-        out[1][0],
-        out[0][0],
-        r.stops()
-    )
-}
-
-#[test]
-#[ignore = "spike #4398: needs a Linux arm64 host"]
-fn spike_2_plain_stores_are_not_lost() {
-    let _alone = alone();
-    let mut bad = 0;
-    idle_and_loaded(|load| {
-        for r in runners() {
-            let text = lost_stores(&*r, rounds(2_000_000));
-            bad += u64::from(!text.contains("lost=0 ") && r.name() != "native");
-            row("store-vs-ldxr", load, r.name(), text);
-        }
-    });
-    // The deliberate bug, and the reason today's engine needs its lock: the
-    // reservation table never hears about a peer's inline stores.
-    let r = Engine::new(Atomics::Table, Flush::Rendezvous);
-    let text = lost_stores(&r, rounds(2_000_000));
-    row("store-vs-ldxr", "idle", "BUG today's-table", text.clone());
-    assert!(
-        !text.contains("lost=0 "),
-        "the harness must catch the table"
-    );
-    assert_eq!(bad, 0);
-}
-
-/// A lock-free stack whose pop reads `head->next` inside the window: right
-/// under LL/SC, corrupt under value compare-and-swap (A-B-A).
-fn stack(r: &dyn Runner, n: u64) -> (u64, String) {
-    const COUNT: u64 = 8;
-    r.ram().zero();
-    let node = |i: u64| NODES + 128 * i;
-    for i in 0..COUNT {
-        r.ram()
-            .put(NODES + 128 * i, if i + 1 < COUNT { node(i + 1) } else { 0 });
-    }
-    r.ram().put(X, node(0));
-    let t = Instant::now();
-    let out = r.pair([(&p::STACK, vec![X, n]), (&p::STACK, vec![X, n])]);
-    let ns = t.elapsed().as_nanos() as f64 / (2 * n) as f64;
-    // Walk what is left: every node exactly once.
-    let mut seen = [0u64; COUNT as usize];
-    let (mut at, mut steps) = (r.ram().get(X), 0);
-    while at != 0 && steps < 4 * COUNT {
-        let i = at.wrapping_sub(node(0)) / 128;
-        if i >= COUNT {
-            break;
-        }
-        seen[i as usize] += 1;
-        at = r.ram().get(NODES + 128 * i);
-        steps += 1;
-    }
-    let wrong = out[0][0] + out[1][0] + seen.iter().filter(|s| **s != 1).count() as u64;
-    (
-        wrong,
-        format!(
-            "rounds={} corrupt={wrong} ns/round={ns:.0} {}",
-            2 * n,
-            r.stops()
-        ),
-    )
-}
-
-#[test]
-#[ignore = "spike #4398: needs a Linux arm64 host"]
-fn spike_3_a_stack_survives_aba() {
-    let _alone = alone();
-    let mut bad = 0;
-    idle_and_loaded(|load| {
-        for r in runners() {
-            let (wrong, text) = stack(&*r, rounds(if load == "idle" { 100_000 } else { 10_000 }));
-            bad += u64::from(wrong != 0 && r.name() != "native");
-            row("aba-stack", load, r.name(), text);
-        }
-    });
-    let (wrong, text) = stack(
-        &Engine::new(Atomics::ValueCas, Flush::Rendezvous),
-        rounds(400_000),
-    );
-    row("aba-stack", "idle", "BUG value-cas", text);
-    assert!(wrong != 0, "the harness must catch value compare-and-swap");
-    assert_eq!(bad, 0);
-}
-
-/// CPU 0 opens a reservation, tells CPU 1, and waits for it before storing.
-/// CPU 1 does `what` in between. Counts store-exclusives that succeeded.
-fn held(r: &dyn Runner, what: u64, n: u64) -> String {
-    r.ram().zero();
-    let out = r.pair([
-        (&p::HOLD, vec![X, FLAGS[0], FLAGS[1], n]),
-        (&p::DISTURB, vec![X, FLAGS[0], FLAGS[1], n, what]),
-    ]);
-    format!("windows={n} stxr_ok={}", out[0][0])
-}
-
-#[test]
-#[ignore = "spike #4398: needs a Linux arm64 host"]
-fn spike_4_a_peer_store_breaks_an_open_reservation() {
-    let _alone = alone();
-    let mut bad = 0;
-    for r in runners() {
-        // What it stores is what was there: only the reservation can tell.
-        let same = held(&*r, 1, rounds(20_000));
-        bad += u64::from(!same.ends_with("stxr_ok=0") && r.name() != "native");
-        row("held:same-value", "idle", r.name(), same);
-        row(
-            "held:nothing",
-            "idle",
-            r.name(),
-            held(&*r, 0, rounds(20_000)),
-        );
-    }
-    let text = held(
-        &Engine::new(Atomics::ValueCas, Flush::Rendezvous),
-        1,
-        rounds(20_000),
-    );
-    row("held:same-value", "idle", "BUG value-cas", text.clone());
-    assert!(
-        !text.ends_with("stxr_ok=0"),
-        "the harness must catch value-cas"
-    );
-
-    // One CPU: the page moves to another frame between the two halves.
-    let r = Engine::new(Atomics::Native, Flush::Rendezvous);
-    r.ram().zero();
-    r.ram().map(WINDOW, Some(FRAME));
-    let n = rounds(20_000);
-    let pte = r.ram().pte_at(WINDOW);
-    let (a, b) = (Ram::leaf(FRAME), Ram::leaf(FRAME + PAGE));
-    // Mapping the same frame again is the control: the same window can pass.
-    let [moved, same] = [("held:recycled-page", b), ("held:same-page", a)].map(|(name, to)| {
-        let ok = r.one(&p::RECYCLE, vec![WINDOW, pte, a, to, n])[0];
-        row(name, "idle", r.name(), format!("windows={n} stxr_ok={ok}"));
-        ok
-    });
-    assert_eq!((bad, moved), (0, 0));
-    assert!(same != 0, "a window that never passes proves nothing");
-}
-
-/// CPU 0 unmaps a page, poisons its frame through another mapping, then maps
-/// it back; CPU 1 reads the page throughout. Poison seen through the page is a
-/// read that outlived the unmap.
-fn unmap(r: &dyn Runner, n: u64) -> (u64, String) {
-    r.ram().zero();
-    // Start unmapped: the reader must never cache the identity mapping.
-    r.ram().map(WINDOW, None);
-    let t = Instant::now();
-    let (stale, reads, faults) = r.unmap_race(WINDOW, FRAME, FLAGS[0], n);
-    let us = t.elapsed().as_micros() as f64 / n as f64;
-    (
-        stale,
-        format!(
-            "unmaps={n} good_reads={reads} faults={faults} stale={stale} us/round={us:.2} {}",
-            r.stops()
-        ),
-    )
-}
-
-#[test]
-#[ignore = "spike #4398: needs a Linux arm64 host"]
-fn spike_5_an_unmap_waits_for_the_peer() {
-    let _alone = alone();
-    let mut bad = 0;
-    idle_and_loaded(|load| {
-        for r in runners() {
-            let (stale, text) = unmap(&*r, rounds(if load == "idle" { 50_000 } else { 1_000 }));
-            bad += stale + u64::from(r.name() != "native" && !text.ends_with("intruded=0"));
-            row("unmap-vs-reader", load, r.name(), text);
-        }
-    });
-    // A reader that enters the engine again for every block it runs.
-    for (flush, name) in [
-        (Flush::Rendezvous, "engine"),
-        (Flush::NoLook, "BUG no second look"),
-    ] {
-        let r = Engine::new(Atomics::Native, flush).bouncing();
-        let (stale, text) = unmap(&r, rounds(50_000));
-        // The rule itself: a stop is over only when nobody else is inside.
-        let kept = text.ends_with("intruded=0");
-        bad += stale * u64::from(flush == Flush::Rendezvous);
-        row("unmap-vs-entering", "idle", name, text);
-        assert_eq!(kept, flush == Flush::Rendezvous, "{name}");
-    }
-    // Not waiting only shows when the peer is preempted inside a block, so
-    // both deliberate bugs run under load.
-    let mut missed = 0;
-    idle_and_loaded(|load| {
-        for (flush, name) in [
-            (Flush::NoWait, "BUG no wait"),
-            (Flush::Skip, "BUG no flush"),
-        ] {
-            let (stale, text) = unmap(&Engine::new(Atomics::Native, flush), rounds(1_000));
-            let caught = stale != 0 || !text.ends_with("intruded=0");
-            row("unmap-vs-reader", load, name, text);
-            missed += u64::from(load == "loaded" && !caught);
-        }
-    });
-    assert_eq!(missed, 0, "the harness must catch both deliberate bugs");
-    assert_eq!(bad, 0);
-}
-
-/// CPU 0 retargets a branch, does the architecture's cache maintenance and
-/// publishes a version; CPU 1 reads the version, takes an ISB and calls it.
-/// Landing on a target older than the version is a stale block.
-fn rewrite(r: &dyn Runner, runners: usize, n: u64) -> (u64, String) {
-    r.ram().zero();
-    p::write_targets(r.ram(), JIT);
-    let t = Instant::now();
-    let mut work = vec![(&p::CALL_LATEST, vec![JIT, X, n]); runners];
-    work.insert(0, (&p::REWRITE, vec![JIT, X, n]));
-    let out = r.team(&work);
-    let [stale, calls] = [0, 1].map(|i| out[1..].iter().map(|cpu| cpu[i]).sum::<u64>());
-    let us = t.elapsed().as_micros() as f64 / n as f64;
-    let first = out[1..].iter().map(|cpu| cpu[2]).find(|&first| first != 0);
-    let first = first.map_or(String::new(), |f| {
-        let [version, behind, passed] = [f >> 32, f >> 8 & 0xff, f & 0xff];
-        format!(" first: version={version} code-behind={behind} passed-meanwhile={passed}")
-    });
-    (
-        stale,
-        format!(
-            "rewrites={n} calls={calls} stale={stale}{first} us/rewrite={us:.2} {}",
-            r.stops()
-        ),
-    )
-}
-
-/// Which chip the native rows ran on: whether it runs stale code may depend on
-/// that. Linux lets a program read both registers.
-#[cfg(target_os = "linux")]
-fn chip() -> String {
-    let (midr, ctr): (u64, u64);
-    // SAFETY: reads two identification registers.
-    unsafe {
-        std::arch::asm!("mrs {}, midr_el1", "mrs {}, ctr_el0", out(reg) midr, out(reg) ctr);
-    }
-    let (maker, part) = (midr >> 24 & 0xff, midr >> 4 & 0xfff);
-    let (variant, revision) = (midr >> 20 & 15, midr & 15);
-    let clean = |bit: u32| ctr >> bit & 1 == 1;
-    let [no_clean, no_invalidate] = [28, 29].map(clean);
-    format!(
-        "maker={maker:#x} part={part:#x} r{variant}p{revision} ctr={ctr:#x} \
-         needs-clean={} needs-invalidate={}",
-        !no_clean, !no_invalidate
-    )
-}
-
-#[test]
-#[ignore = "spike #4398: needs a Linux arm64 host"]
-fn spike_6_rewritten_code_is_never_stale() {
-    let _alone = alone();
-    let mut bad = 0;
-    idle_and_loaded(|load| {
-        for r in runners() {
-            let (stale, text) =
-                rewrite(&*r, 1, rounds(if load == "idle" { 50_000 } else { 1_000 }));
-            bad += stale;
-            row("rewrite-vs-runner", load, r.name(), text);
-        }
-    });
-    let (stale, text) = rewrite(
-        &Engine::new(Atomics::Native, Flush::Skip),
-        1,
-        rounds(20_000),
-    );
-    row("rewrite-vs-runner", "idle", "BUG no flush", text);
-    assert!(stale != 0, "the harness must catch a skipped code flush");
-    assert_eq!(bad, 0);
-}
-
-/// Each rewrite makes the page data again. Two CPUs reach it as it becomes
-/// code, and mark it without waiting for the third, which still writes it.
-/// IC IVAU may stop the others or not: only a CPU's own ISB must see the change.
-#[test]
-#[ignore = "spike #4398: needs a Linux arm64 host"]
-fn spike_6b_a_page_becoming_code_is_never_stale() {
-    let _alone = alone();
-    #[cfg(target_os = "linux")]
-    row("chip", "", "native", chip());
-    let engine = |marks, late_tag, flush| {
-        let today = Today {
-            marks,
-            late_tag,
-            ..Today::default()
+impl Row {
+    fn run(self, loaded: bool) {
+        let _one = one();
+        let host = thread::available_parallelism().unwrap().get();
+        let busy = if loaded { 2 * host } else { 0 };
+        // Beside a load, each round takes much longer, and longer still if three CPUs must run at once.
+        let part = match (loaded, self.cpus.len()) {
+            (false, _) => 1,
+            (true, 1 | 2) => 8,
+            (true, _) => 40,
         };
-        Box::new(Engine::new(Atomics::Native, flush).like_today(today))
-    };
-    let mut bad = 0;
-    idle_and_loaded(|load| {
-        let n = rounds(if load == "idle" { 1_000_000 } else { 1_000 });
-        let rows: [(Box<dyn Runner>, _); 6] = [
-            (Box::new(Native::new()), "native"),
-            (engine(true, false, Flush::Rendezvous), "marks, IC stops"),
-            (
-                engine(false, false, Flush::Rendezvous),
-                "no marks, IC stops",
-            ),
-            (engine(true, false, Flush::NoWait), "marks, no stop"),
-            (engine(false, false, Flush::NoWait), "no marks, no stop"),
-            (engine(false, true, Flush::NoWait), "BUG late version tag"),
-        ];
-        for (r, name) in rows {
-            let (stale, text) = rewrite(&*r, 2, n);
-            row("becoming-code", load, name, text);
-            if name.starts_with("BUG") {
-                assert!(load == "loaded" || stale != 0, "{name} wasn't caught");
-            } else {
-                bad += stale;
-            }
+        let races = host >= self.cpus.len().max(2);
+        if !races {
+            let name = if loaded { "loaded::" } else { "" }.to_owned() + self.name;
+            // Past the test harness, which would show it only for a row that fails.
+            writeln!(
+                std::io::stderr(),
+                "NO RACE TRIED: {name} has only {host} CPUs here"
+            )
+            .expect("a green row that has shown nothing must say so");
+            let ci = std::env::var_os("CI").is_some();
+            assert!(!ci, "{name} can't race on {host} CPUs, and in CI it must");
         }
-    });
-    assert_eq!(bad, 0);
-}
-
-/// `DC CVAU` translates its address: it faults where a read would.
-#[test]
-#[ignore = "spike #4398: needs a Linux arm64 host"]
-fn spike_6d_a_cache_clean_faults_like_a_read() {
-    let _alone = alone();
-    let faults = runners().into_iter().map(|r| {
-        r.ram().zero();
-        let [mapped, unmapped] = [X, NOWHERE].map(|va| r.one(&p::CLEAN, vec![va])[0]);
-        let text = format!("faults: mapped={mapped} unmapped={unmapped}");
-        row("clean-by-address", "idle", r.name(), text);
-        [mapped, unmapped]
-    });
-    assert_eq!(faults.collect::<Vec<_>>(), [[0, 1]; 2]);
-}
-
-/// Two CPUs take turns storing the next number through the slow store path. A
-/// store that lands twice wipes out the peer's answer. That leaves the word at
-/// `w`, the CPU that stored it waiting for `w + 1`, and the CPU that had
-/// answered it waiting for `w + 2`. Both then leave, and the pair starts again.
-#[test]
-#[ignore = "spike #4398: needs a Linux arm64 host"]
-fn spike_6c_a_slow_store_writes_once() {
-    let _alone = alone();
-    let engine = |memcpy, twice| {
-        Engine::new(Atomics::Native, Flush::Rendezvous).like_today(Today {
-            memcpy,
-            twice,
-            slow_page: X,
-            ..Today::default()
-        })
-    };
-    let pair = |r: &Engine, n, misses| {
-        r.ram().put(X, 0);
-        let out = r.pair([0, 1].map(|first| (&p::TURNS, vec![X, first, n, misses])));
-        (r.ram().get(X), out)
-    };
-    let sve = std::arch::is_aarch64_feature_detected!("sve");
-    let n = rounds(100_000_000);
-    for (memcpy, planted, name, n) in [
-        (false, false, "engine", n),
-        (false, true, "BUG stores 1000 twice", 1_500),
-        (true, false, "today's memcpy", n),
-    ] {
-        let r = engine(memcpy, planted);
-        r.ram().zero();
-        let (mut done, mut twice, mut other, mut first) = (0, 0, 0, String::new());
-        while done < n {
-            let (word, out) = pair(&r, n - done, 1);
-            done += word.max(1);
-            if out[0][0] + out[1][0] != 0 {
-                let waits = [out[0][1], out[1][1]];
-                let doubled = waits.iter().min() == Some(&(word + 1))
-                    && waits.iter().max() == Some(&(word + 2));
-                *(if doubled { &mut twice } else { &mut other }) += 1;
-                if twice + other == 1 {
-                    first = format!(" first: word={word} waits={waits:?}");
-                }
-            }
-        }
-        row(
-            "slow-store-turns",
-            "idle",
-            name,
-            format!("turns={n} doubled={twice} other={other} sve={sve}{first}"),
-        );
-        assert_eq!(other, 0);
-        assert!(memcpy || twice == u64::from(planted));
-    }
-    // How long a pair that goes on after one doubled store stays out of step.
-    let r = engine(false, true);
-    r.ram().zero();
-    let (word, out) = pair(&r, 1_000_000, 32);
-    row(
-        "slow-store-turns",
-        "idle",
-        "BUG twice, goes on",
-        format!("word={word} [misses, waits, saw]={out:?}"),
-    );
-}
-
-/// Message passing and store buffering. `weak` counts the outcome barriers
-/// must forbid; without barriers the architecture allows it.
-fn litmus(r: &dyn Runner, a: &p::Prog, b: &p::Prog, sb: bool, passes: u64) -> (u64, u64) {
-    const SLOTS: u64 = 1024;
-    let (mut weak, mut total) = (0, 0);
-    r.ram().zero();
-    for _ in 0..passes {
-        for i in 0..SLOTS {
-            let slot = [X + 256 * i, Y + 256 * i];
-            let results = RESULTS.map(|at| [at + 16 * i, at + 16 * i + 8]);
-            for at in slot.into_iter().chain(results.into_iter().flatten()) {
-                r.ram().put(at, 0);
-            }
-        }
-        FLAGS.iter().for_each(|at| r.ram().put(*at, 0));
-        r.pair([
-            (a, vec![X, Y, RESULTS[0], FLAGS[0], FLAGS[1], SLOTS]),
-            (b, vec![X, Y, RESULTS[1], FLAGS[1], FLAGS[0], SLOTS]),
-        ]);
-        for i in 0..SLOTS {
-            let [r0, r1] = RESULTS.map(|at| r.ram().get(at + 16 * i));
-            let r1b = r.ram().get(RESULTS[1] + 16 * i + 8);
-            weak += u64::from(if sb {
-                r0 == 0 && r1 == 0
-            } else {
-                r1 == 1 && r1b == 0
-            });
-            total += 1;
-        }
-    }
-    (weak, total)
-}
-
-#[test]
-#[ignore = "spike #4398: needs a Linux arm64 host"]
-fn spike_7_barriers_order_memory() {
-    let _alone = alone();
-    let mut bad = 0;
-    idle_and_loaded(|load| {
-        for r in runners() {
-            for (name, a, b, sb, forbidden) in [
-                ("mp:plain", &p::MP_W, &p::MP_R, false, false),
-                ("mp:dmb", &p::MP_W_DMB, &p::MP_R_DMB, false, true),
-                ("mp:stlr+ldar", &p::MP_W_REL, &p::MP_R_ACQ, false, true),
-                ("sb:plain", &p::SB_0, &p::SB_1, true, false),
-                ("sb:dmb", &p::SB_0_DMB, &p::SB_1_DMB, true, true),
-                ("sb:stlr+ldar", &p::SB_0_SC, &p::SB_1_SC, true, true),
-            ] {
-                let passes = rounds(if load == "idle" { 1000 } else { 30 });
-                let (weak, total) = litmus(&*r, a, b, sb, passes);
-                bad += u64::from(forbidden && weak != 0);
-                let rule = if forbidden { "forbidden" } else { "allowed" };
-                row(
-                    name,
-                    load,
-                    r.name(),
-                    format!("runs={total} weak={weak} ({rule})"),
-                );
-            }
-        }
-    });
-    assert_eq!(bad, 0);
-}
-
-/// A kick that lands before entry returns before any guest instruction.
-#[test]
-#[ignore = "spike #4398: needs a Linux arm64 host"]
-fn spike_8_a_kick_before_entry_runs_nothing() {
-    let _alone = alone();
-    let r = Engine::new(Atomics::Native, Flush::Rendezvous);
-    r.ram().zero();
-    let blocks = r.kick_then_run(&p::ADD_LSE, vec![X, 1000]);
-    row(
-        "kick-before-entry",
-        "idle",
-        r.name(),
-        format!("blocks={blocks} adds={}", r.ram().get(X)),
-    );
-    assert_eq!((blocks, r.ram().get(X)), (0, 0));
-}
-
-#[test]
-#[ignore = "spike #4398: needs a Linux arm64 host"]
-fn spike_9_speed() {
-    let _alone = alone();
-    let today = || Engine::new(Atomics::Today, Flush::Rendezvous);
-    let new = || Engine::new(Atomics::Native, Flush::Rendezvous);
-    for (name, prog, per_loop, n) in [
-        ("alu", &p::LOOP_ALU, 8, 40_000_000),
-        ("load/store", &p::LOOP_MEM, 8, 20_000_000),
-        ("call/ret", &p::LOOP_CALL, 5, 20_000_000),
-        ("ldxr/stxr", &p::ADD_LLSC, 6, 10_000_000),
-        ("ldadd", &p::ADD_LSE, 3, 10_000_000),
-    ] {
-        let rate = |r: &dyn Runner, cpus: usize, n: u64| {
-            let n = rounds(n);
-            // Best of three; each CPU on its own data.
-            let best = (0..3)
-                .map(|_| {
-                    r.ram().zero();
-                    let t = Instant::now();
-                    if cpus == 1 {
-                        r.one(prog, vec![X, n]);
-                    } else {
-                        r.pair([(prog, vec![X, n]), (prog, vec![Y, n])]);
+        let (rounds, want) = match races {
+            true => (self.rounds / part, (self.met / part).max(1)),
+            false => (100, 0),
+        };
+        let quit = AtomicBool::new(false);
+        let end = thread::scope(|s| {
+            for _ in 0..busy {
+                s.spawn(|| {
+                    while !quit.load(Relaxed) {
+                        hint::spin_loop()
                     }
-                    t.elapsed().as_secs_f64()
-                })
-                .fold(f64::MAX, f64::min);
-            (cpus as u64 * per_loop * n) as f64 / best / 1e6
-        };
-        let native = Native::new();
-        let (n1, n2) = (rate(&native, 1, n), rate(&native, 2, n));
-        let slow = if name.starts_with("ld") && !name.contains("store") {
-            n / 10
-        } else {
-            n
-        };
-        let t1 = rate(&today(), 1, slow);
-        let (e1, e2) = (rate(&new(), 1, n), rate(&new(), 2, n));
-        row(
-            &format!("speed:{name}"),
-            "idle",
-            "Mips",
-            format!(
-                "native 1cpu={n1:.0} 2cpu={n2:.0} | today 1cpu={t1:.0} | spike 1cpu={e1:.0} \
-                 2cpu={e2:.0} | native/spike={:.1}x spike/today={:.1}x",
-                n1 / e1,
-                e1 / t1
-            ),
-        );
+                });
+            }
+            let end = self.go_on(rounds, want, races, LOSES_WITHIN);
+            quit.store(true, Relaxed);
+            end
+        });
+        if let Err(why) = end {
+            panic!("{}: {why}", self.name);
+        }
     }
+
+    /// Runs machines until they have met `want` times, and a row that must lose has lost.
+    fn go_on(
+        &self,
+        rounds: u64,
+        want: u64,
+        races: bool,
+        loses_within: Duration,
+    ) -> Result<(), String> {
+        let must_lose = races && matches!(self.check, LosesAdds | GoesWrong);
+        let start = Instant::now();
+        let (mut met, mut lost, mut machines) = (0, 0, 0);
+        loop {
+            let (met_now, wrong) = self.once(rounds)?;
+            machines += 1;
+            met += met_now;
+            let took = start.elapsed();
+            let so_far =
+                format!("met {met} times, wrong {wrong}, in {machines} machines and {took:.2?}");
+            match self.check {
+                LosesAdds | GoesWrong => lost += wrong,
+                _ if wrong != 0 => return Err(format!("{}: {so_far}", self.says)),
+                Answers | Sum | Nodes | CutShort => {}
+            }
+            if met >= want && (lost > 0 || !must_lose) {
+                println!("{}: {so_far}, lost {lost}", self.name);
+                return Ok(());
+            }
+            if must_lose && lost == 0 && took > loses_within {
+                return Err(format!(
+                    "it has to go wrong, and never did: {}: {so_far}",
+                    self.says
+                ));
+            }
+            if took > machine::LIMIT {
+                return Err(format!(
+                    "too slow, and nothing was wrong: {so_far}, and not {want}"
+                ));
+            }
+        }
+    }
+
+    /// One machine, from its start to its end: how often its CPUs met, and how much was wrong.
+    fn once(&self, rounds: u64) -> Result<(u64, u64), String> {
+        let machine = Machine::new();
+        let node = |i: u64| NODES + 128 * i;
+        if self.check == Nodes {
+            machine.put(SH, node(0));
+            (1..COUNT).for_each(|i| machine.put(node(i - 1), node(i)));
+        }
+        let said = machine
+            .run(&self.cpus, rounds)
+            .map_err(|why| format!("{}: {why}", self.says))?;
+        let wrong: u64 = said.iter().map(|cpu| cpu.wrong).sum();
+        let met = said.iter().map(|cpu| {
+            if self.check == CutShort {
+                cpu.cut_short
+            } else {
+                cpu.met
+            }
+        });
+        let adds: u64 = said.iter().map(|cpu| cpu.rounds).sum();
+        let lost = match self.check {
+            Sum | LosesAdds => adds.abs_diff(machine.get(SH)),
+            Nodes => {
+                let mut left = [1; COUNT as usize];
+                let mut at = machine.get(SH);
+                for _ in 0..2 * COUNT {
+                    let i = (0..COUNT).find(|&i| node(i) == at);
+                    let Some(i) = i else { break };
+                    left[i as usize] -= 1;
+                    at = machine.get(at);
+                }
+                left.iter().filter(|&&left: &&i32| left != 0).count() as u64
+            }
+            Answers | GoesWrong | CutShort => 0,
+        };
+        Ok((met.sum(), wrong + lost))
+    }
+}
+
+/// `name: labels, rounds, how often they must meet, what to look at, what it says if that is wrong`.
+macro_rules! rows {
+    ($($(#[$about:meta])* $name:ident: [$($label:ident)+], $rounds:expr, $met:expr, $check:expr, $says:literal;)+) => {
+        mod row {
+            use super::*;
+            $($(#[$about])* pub fn $name() -> Row {
+                Row {
+                    name: stringify!($name),
+                    cpus: vec![$(at!($label)),+],
+                    rounds: $rounds,
+                    met: $met,
+                    check: $check,
+                    says: $says,
+                }
+            })+
+        }
+        $(#[test] fn $name() { row::$name().run(false) })+
+        mod loaded {
+            $(#[test] fn $name() { super::row::$name().run(true) })+
+        }
+    };
+}
+
+/// Rounds of the rows whose CPUs wait for each other in each one.
+const N: u64 = 10_000;
+/// Rounds of the others. They meet only now and then.
+const MANY: u64 = 400_000;
+/// So often a page must change while the engine makes a block from it.
+const CUT: u64 = 10;
+rows! {
+    // The guest's exclusives and atomics. Arm ARM B2.9.
+    ldxr_ldxr: [add_ldxr add_ldxr], MANY, N, Sum, "an add was lost";
+    ldxr_lse: [add_ldxr add_lse], MANY, N, Sum, "an add was lost";
+    lse_lse: [add_lse add_lse], MANY, N, Sum, "an add was lost";
+    cas_ldxr: [add_cas add_ldxr], MANY, N, Sum, "an add was lost";
+    lock: [add_locked add_locked], MANY, N, Sum, "two had the lock";
+    pair: [add_pair add_pair], MANY, N, Sum, "half of a pair was old";
+    /// The engine can't copy this window, so it stops the other CPU.
+    long_ldxr: [add_long add_ldxr], N, N / 10, Sum, "an add was lost";
+    long_long: [add_long add_long], N, N / 10, Sum, "an add was lost";
+    long_lse: [add_long add_lse], N, N / 10, Sum, "an add was lost";
+    store_vs_ldxr: [add_until store_check], MANY, N, Answers, "a store was lost";
+    store_vs_long: [add_until_long store_check], MANY, N / 10, Answers, "a store was lost";
+    stack: [stack stack], N, N / 10, Nodes, "two had the same node";
+    held: [held_0 held_1], N / 4, N / 4, Answers, "it stored after somebody else had";
+
+    // Pages that move. D5.10, "TLB maintenance requirements".
+    unmap: [unmap_0 unmap_1], N, N, Answers, "it read a page that was gone";
+
+    // Code that changes. B2.4.4.
+    rewrite: [rewrite_page call_latest], N, N, Answers, "it called code that was gone";
+    rewrite_all: [rewrite_all call_latest], N, N, Answers, "it called code that was gone";
+    first_run: [rewrite_page call_latest call_latest], N, CUT, CutShort, "it called code that was gone";
+
+    // One store is one store. B2.2.1, "Single-copy atomicity".
+    turns_simd: [turns_simd_0 turns_simd_1], MANY / 4, MANY / 4, Answers, "a second store wiped out the answer";
+    turns_odd: [turns_odd_0 turns_odd_1], MANY / 4, MANY / 4, Answers, "a second store wiped out the answer";
+    tear: [tear_0 tear_1], MANY, N, Answers, "it saw half of a store";
+
+    // Which store is seen first. B2.3.
+    mp_dmb: [mp_dmb_0 mp_dmb_1], MANY, N, Answers, "it saw the second store and not the first";
+    mp_acquire: [mp_acquire_0 mp_acquire_1], MANY, N, Answers, "it saw the second store and not the first";
+    sb_dmb: [sb_dmb_0 sb_dmb_1], 5 * N, 5 * N, Answers, "both missed the other's store";
+    sb_acquire: [sb_acquire_0 sb_acquire_1], 5 * N, 5 * N, Answers, "both missed the other's store";
+
+    // These two must go wrong. The top of this file says why.
+    add_plain: [add_plain add_plain], MANY, N, LosesAdds, "without an atomic no add was lost";
+    sb_plain: [sb_plain_0 sb_plain_1], N / 4, 5 * N, GoesWrong, "without a barrier each saw the other's store";
+}
+
+/// If `sb_plain` can't lose, it must fail and not go on for good. So here it gets the CPUs of `sb_dmb`, and little time.
+#[test]
+fn a_row_that_cant_lose_fails() {
+    let _one = one();
+    let fenced = Row {
+        cpus: row::sb_dmb().cpus,
+        ..row::sb_plain()
+    };
+    let end = fenced.go_on(100, 100, true, Duration::from_millis(300));
+    let why =
+        end.expect_err("a load went before a barrier, or nobody asked whether anything was lost");
+    assert!(why.contains("it has to go wrong, and never did"), "{why}");
+}
+
+/// Between the two halves of an exclusive, its page gets another frame. The store-exclusive must fail. If it gets the same one
+/// again, it may pass, and does now and then.
+#[test]
+fn an_exclusive_is_of_a_frame() {
+    let _one = one();
+    let [other, same] = [at!(recycle_other), at!(recycle_same)].map(|entry| {
+        let said = Machine::new().run(&[entry], N / 10).unwrap();
+        (said[0].wrong, said[0].met)
+    });
+    assert_eq!(other, (0, 0), "it stored into a frame that it hadn't read");
+    assert!(same.1 > 0, "a window that never passes shows nothing");
+}
+
+/// `DC CVAU` translates its address, so it faults where a load would.
+#[test]
+fn a_clean_faults_like_a_load() {
+    let _one = one();
+    let said = Machine::new().run(&[at!(clean)], 1).unwrap();
+    assert_eq!(
+        (said[0].met, said[0].wrong),
+        (0, 1),
+        "faults with a page, and without one"
+    );
+}
+
+/// A kick that is there already when somebody enters the CPU.
+#[test]
+fn kick_before_entry() {
+    let _one = one();
+    let entered = Machine::new().enter_kicked(at!(add_lse));
+    assert_eq!(entered, (0, false), "it ran a block after a kick");
+}
+
+#[test]
+fn a_kick_ends_a_loop() {
+    let _one = one();
+    assert_eq!(Machine::new().kick_a_loop(at!(spin)), "Kicked");
 }

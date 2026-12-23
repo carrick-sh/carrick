@@ -1,27 +1,30 @@
 //! Exit-handler known answers, derived from the Arm ARM DDI0487G.a
 //! instruction pseudocode (C6.2) and exception entry/return (D1.10/D1.11).
-// Test helpers outside #[test] fns fail loudly on malformed fixtures.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-use carrick_guest_arch::FrameGpa;
-use carrick_softcpu_aarch64::exception::Syndrome;
-use carrick_softcpu_aarch64::handler::{
-    AtomicOrdering, AtomicWidth, Event, ExclusiveGranuleTable, ExclusiveMonitor, ExclusiveShape,
-    ExclusiveToken, ExclusiveValue, GuestMemory, MemoryFault, Outcome, execute,
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#![expect(
+    clippy::disallowed_methods,
+    clippy::little_endian_bytes,
+    reason = "imported from spike/4398-arm at 49f34e65f8: 1.7c"
+)]
+use carrick_soft_arm64::exception::Syndrome;
+use carrick_soft_arm64::handler::{
+    AtomicOrdering, Event, ExclusiveMonitor, ExclusiveRefusal, ExclusiveShape, ExclusiveValue,
+    GuestMemory, MemoryFault, Outcome, execute,
 };
-use carrick_softcpu_aarch64::state::*;
-use carrick_softcpu_aarch64::translate::GuestInstruction;
-use carrick_softcpu_aarch64::{Gpr, Hint, OperandRegister, TlbiOperation};
-use carrick_softmmu::ExclusiveFrame;
-use core::ptr::NonNull;
+use carrick_soft_arm64::state::*;
+use carrick_soft_arm64::translate::GuestInstruction;
+use carrick_soft_arm64::{Gpr, Hint, OperandRegister, TlbiOperation};
 use std::collections::BTreeMap;
+
+mod support;
 
 const PC: u64 = 0x2d04_0000_1000;
 const VBAR: u64 = 0x2d04_0000_8000;
 
-/// One 4 KiB page of test memory, aligned so a naturally aligned exclusive
-/// access is aligned on the host too (`ExclusiveGranuleTable::exclusive_load`
-/// reads it in place).
-#[repr(C, align(64))]
+/// One 4 KiB page of test memory.
 struct TestPage([u8; TEST_PAGE as usize]);
 const TEST_PAGE: u64 = 4096;
 
@@ -40,29 +43,10 @@ fn page_set(map: &mut TestPages, a: u64, v: u8) {
         .0[(a % TEST_PAGE) as usize] = v;
 }
 
-/// `a`'s (now backed) page, vouched as the backing of its frame for an
-/// exclusive load, as a memory provider does.
-fn page_frame(map: &mut TestPages, a: u64) -> ExclusiveFrame<'_> {
-    let page = map
-        .entry(a & !(TEST_PAGE - 1))
-        .or_insert_with(|| Box::new(TestPage([0; TEST_PAGE as usize])));
-    // SAFETY: the boxed page backs frame `a & !0xfff` in this test memory and
-    // stays live while `map` is borrowed; its writers run on this thread.
-    unsafe {
-        ExclusiveFrame::new(
-            FrameGpa::new(a & !(TEST_PAGE - 1)),
-            NonNull::from(&mut page.0),
-        )
-    }
-}
-
-/// Flat byte-addressed guest memory over [0x10000, 0x20000) plus the code page,
-/// backed by `ExclusiveGranuleTable` so every peer write advances the 64-byte
-/// reservation granule generation.
+/// Flat byte-addressed guest memory over [0x10000, 0x20000) plus the code page.
 #[derive(Default)]
 struct Flat {
     bytes: TestPages,
-    granules: ExclusiveGranuleTable,
 }
 
 impl Flat {
@@ -112,64 +96,27 @@ impl Flat {
 
 impl GuestMemory for Flat {
     fn read(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
-        let map = &self.bytes;
-        self.granules.with_read_range(address.0, bytes.len(), || {
-            Self::read_raw(map, address, bytes)
-        })
+        Self::read_raw(&self.bytes, address, bytes)
     }
     fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
-        let map = &mut self.bytes;
-        self.granules.with_write_range(address.0, bytes.len(), || {
-            Self::write_raw(map, address, bytes)
-        })
+        Self::write_raw(&mut self.bytes, address, bytes)
     }
     fn exclusive_load(
         &mut self,
         address: VirtualAddress,
         shape: ExclusiveShape,
         _ordering: AtomicOrdering,
-    ) -> Result<(ExclusiveValue, ExclusiveToken), MemoryFault> {
-        Self::unmapped(address, shape.bytes())?;
-        let frame = page_frame(&mut self.bytes, address.0);
-        self.granules
-            .exclusive_load(address.0, &frame, shape)
-            .ok_or(MemoryFault { address })
+    ) -> Result<ExclusiveValue, ExclusiveRefusal> {
+        Ok(support::load(self, address, shape)?)
     }
     fn exclusive_store(
         &mut self,
         address: VirtualAddress,
-        token: ExclusiveToken,
         shape: ExclusiveShape,
         value: ExclusiveValue,
         _ordering: AtomicOrdering,
     ) -> Result<bool, MemoryFault> {
-        if let Some(a) = (address.0..address.0 + shape.bytes() as u64).find(|a| !Self::mapped(*a)) {
-            return Err(MemoryFault {
-                address: VirtualAddress(a),
-            });
-        }
-        let map = &mut self.bytes;
-        let committed =
-            self.granules
-                .try_exclusive_commit(address.0, token, || match (shape, value) {
-                    (ExclusiveShape::Scalar(width), ExclusiveValue::Scalar(v)) => {
-                        Self::write_raw(map, address, &v.to_le_bytes()[..width.bytes()])
-                    }
-                    (ExclusiveShape::PairU64, ExclusiveValue::PairU64(lo, hi)) => {
-                        let mut buf = [0u8; 8];
-                        buf[0..4].copy_from_slice(&lo.to_le_bytes());
-                        buf[4..8].copy_from_slice(&hi.to_le_bytes());
-                        Self::write_raw(map, address, &buf)
-                    }
-                    (ExclusiveShape::PairU128, ExclusiveValue::PairU128(lo, hi)) => {
-                        let mut buf = [0u8; 16];
-                        buf[0..8].copy_from_slice(&lo.to_le_bytes());
-                        buf[8..16].copy_from_slice(&hi.to_le_bytes());
-                        Self::write_raw(map, address, &buf)
-                    }
-                    _ => Ok(()),
-                })?;
-        Ok(committed.is_some())
+        support::store(self, address, shape, value)
     }
 }
 
@@ -673,7 +620,7 @@ fn tlbi_is_an_event_at_el1_and_undefined_at_el0() {
     let mut r = Rig::el1();
     assert_eq!(
         r.run(0xd508871f),
-        Outcome::Event(Event::Tlbi(carrick_softcpu_aarch64::handler::TlbiNotice {
+        Outcome::Event(Event::Tlbi(carrick_soft_arm64::handler::TlbiNotice {
             operation: TlbiOperation::Vmalle1,
             operand: 0,
         }))
@@ -682,12 +629,12 @@ fn tlbi_is_an_event_at_el1_and_undefined_at_el0() {
     // TLBI VAE1, X3 (0xd508_8723): must capture Xt (X3) accurately before advancing PC.
     let tlbi_arg = (0x0012u64 << 48) | (0x0000_0000_0040_5000u64 >> 12);
     r.cpu.write_operand(
-        carrick_softcpu_aarch64::OperandRegister::Gpr(Gpr::new(3).unwrap()),
+        carrick_soft_arm64::OperandRegister::Gpr(Gpr::new(3).unwrap()),
         RegisterValue(tlbi_arg),
     );
     assert_eq!(
         r.run(0xd5088723),
-        Outcome::Event(Event::Tlbi(carrick_softcpu_aarch64::handler::TlbiNotice {
+        Outcome::Event(Event::Tlbi(carrick_soft_arm64::handler::TlbiNotice {
             operation: TlbiOperation::Vae1,
             operand: tlbi_arg,
         }))
@@ -767,8 +714,8 @@ fn higher_el_tlbi_and_at_are_undefined_at_el1() {
 #[test]
 fn el1_ic_iallu_retires_and_el0_ic_iallu_is_undefined() {
     for (word, expected) in [
-        (0xd508_711f, carrick_softcpu_aarch64::IcOperation::Ialluis),
-        (0xd508_751f, carrick_softcpu_aarch64::IcOperation::Iallu),
+        (0xd508_711f, carrick_soft_arm64::IcOperation::Ialluis),
+        (0xd508_751f, carrick_soft_arm64::IcOperation::Iallu),
     ] {
         let mut r = Rig::el1();
         assert_eq!(r.run(word), Outcome::Event(Event::Ic(expected)));
@@ -1233,251 +1180,6 @@ fn el0_physical_counter_obeys_cntkctl_and_uses_the_virtual_clock() {
 }
 
 #[test]
-fn store_exclusive_fails_when_memory_changes_between_ldxr_and_stxr() {
-    // Every exclusive width (1, 2, 4, 8, 2x4, 2x8 bytes) must compare against
-    // the value observed by LDXR/LDXP and fail (status = 1) without clobbering
-    // a concurrent writer's value (#4164).
-    let mut r = Rig::el1();
-    let addr = 0x10000u64;
-    r.set(0, addr);
-
-    // 1-byte LDXRB / STXRB
-    r.memory.write(VirtualAddress(addr), &[0x81]).unwrap();
-    assert_eq!(r.run(0x085f_7c01), Outcome::Continue); // ldxrb w1, [x0]
-    assert_eq!(r.get(1), 0x81);
-    r.memory.write(VirtualAddress(addr), &[0xa5]).unwrap(); // concurrent peer write
-    r.set(1, 0xff);
-    assert_eq!(r.run(0x0802_7c01), Outcome::Continue); // stxrb w2, w1, [x0]
-    assert_eq!(r.get(2), 1, "stxrb must fail after concurrent byte write");
-    assert_eq!(r.memory.get(addr) & 0xff, 0xa5, "peer byte must survive");
-    assert!(!r.monitor.is_open());
-
-    // 2-byte LDXRH / STXRH
-    r.memory
-        .write(VirtualAddress(addr), &0x8001u16.to_le_bytes())
-        .unwrap();
-    assert_eq!(r.run(0x485f_7c01), Outcome::Continue); // ldxrh w1, [x0]
-    assert_eq!(r.get(1), 0x8001);
-    r.memory
-        .write(VirtualAddress(addr), &0xbeefu16.to_le_bytes())
-        .unwrap();
-    r.set(1, 0xcafe);
-    assert_eq!(r.run(0x4802_7c01), Outcome::Continue); // stxrh w2, w1, [x0]
-    assert_eq!(
-        r.get(2),
-        1,
-        "stxrh must fail after concurrent halfword write"
-    );
-    assert_eq!(
-        r.memory.get(addr) & 0xffff,
-        0xbeef,
-        "peer halfword must survive"
-    );
-
-    // 4-byte LDAXR W / STLXR W
-    r.memory
-        .write(VirtualAddress(addr), &0x8000_0042u32.to_le_bytes())
-        .unwrap();
-    assert_eq!(r.run(0x885f_fc01), Outcome::Continue); // ldaxr w1, [x0]
-    assert_eq!(r.get(1), 0x8000_0042);
-    r.memory
-        .write(VirtualAddress(addr), &0xdead_beefu32.to_le_bytes())
-        .unwrap();
-    r.set(1, 0x9999_8888);
-    assert_eq!(r.run(0x8802_fc01), Outcome::Continue); // stlxr w2, w1, [x0]
-    assert_eq!(r.get(2), 1, "stlxr W must fail after concurrent word write");
-    assert_eq!(
-        r.memory.get(addr) & 0xffff_ffff,
-        0xdead_beef,
-        "peer word must survive"
-    );
-
-    // 8-byte LDAXR X / STLXR X
-    r.memory.put(addr, 0x8000_1111_2222_3333);
-    assert_eq!(r.run(0xc85f_fc01), Outcome::Continue); // ldaxr x1, [x0]
-    assert_eq!(r.get(1), 0x8000_1111_2222_3333);
-    r.memory.put(addr, 0x8000_cafe_babe_0001);
-    r.set(1, 0x9000_dead_beef_0002);
-    assert_eq!(r.run(0xc802_fc01), Outcome::Continue); // stlxr w2, x1, [x0]
-    assert_eq!(r.get(2), 1, "stlxr X must fail after concurrent u64 write");
-    assert_eq!(
-        r.memory.get(addr),
-        0x8000_cafe_babe_0001,
-        "peer u64 must survive"
-    );
-
-    // 2x4-byte LDAXP W / STLXP W (high half changes)
-    r.memory.put(addr, 0x8000_0002_8000_0001);
-    assert_eq!(r.run(0x887f_8c01), Outcome::Continue); // ldaxp w1, w3, [x0]
-    assert_eq!((r.get(1), r.get(3)), (0x8000_0001, 0x8000_0002));
-    r.memory.put(addr, 0x8000_0099_8000_0001);
-    r.set(1, 0x7777_0001);
-    r.set(3, 0x7777_0002);
-    assert_eq!(r.run(0x8822_8c01), Outcome::Continue); // stlxp w2, w1, w3, [x0]
-    assert_eq!(
-        r.get(2),
-        1,
-        "stlxp W must fail when upper 32-bit half changes"
-    );
-    assert_eq!(
-        r.memory.get(addr),
-        0x8000_0099_8000_0001,
-        "peer 2x32 pair must survive"
-    );
-
-    // 2x8-byte LDAXP X / STLXP X (upper 64-bit word changes)
-    r.memory.put(addr, 0x8000_aaaa_bbbb_0001);
-    r.memory.put(addr + 8, 0x8000_cccc_dddd_0002);
-    assert_eq!(r.run(0xc87f_8c01), Outcome::Continue); // ldaxp x1, x3, [x0]
-    assert_eq!(
-        (r.get(1), r.get(3)),
-        (0x8000_aaaa_bbbb_0001, 0x8000_cccc_dddd_0002)
-    );
-    r.memory.put(addr + 8, 0x9000_eeee_ffff_0003);
-    r.set(1, 0x1111_2222_3333_4444);
-    r.set(3, 0x5555_6666_7777_8888);
-    assert_eq!(r.run(0xc822_8c01), Outcome::Continue); // stlxp w2, x1, x3, [x0]
-    assert_eq!(
-        r.get(2),
-        1,
-        "stlxp X must fail when upper 64-bit word changes"
-    );
-    assert_eq!(
-        (r.memory.get(addr), r.memory.get(addr + 8)),
-        (0x8000_aaaa_bbbb_0001, 0x9000_eeee_ffff_0003),
-        "peer 128-bit pair must survive"
-    );
-
-    // Same-vCPU ordinary store to the same 64-byte granule invalidates the
-    // local monitor even if it writes back the identical value (ABA local store).
-    r.memory.put(addr, 0x8000_4444_5555_6666);
-    assert_eq!(r.run(0xc85f_fc01), Outcome::Continue); // ldaxr x1, [x0]
-    r.set(3, 0x8000_4444_5555_6666);
-    assert_eq!(r.run(0xf900_0003), Outcome::Continue); // str x3, [x0]
-    assert!(
-        !r.monitor.is_open(),
-        "local store to reserved granule must clear ExclusiveMonitor"
-    );
-    r.set(1, 0x9999_0000_1111_2222);
-    assert_eq!(r.run(0xc802_fc01), Outcome::Continue); // stlxr w2, x1, [x0]
-    assert_eq!(
-        r.get(2),
-        1,
-        "stlxr after local same-granule store must fail"
-    );
-    assert_eq!(r.memory.get(addr), 0x8000_4444_5555_6666);
-}
-
-#[test]
-fn store_exclusive_fails_on_aba_and_same_granule_peer_writes() {
-    // Arm ARM DDI 0487 B2.9.2 / B2.9.4: any coherent observer write to the
-    // 64-byte Exclusives Reservation Granule (including A->B->A restoring the
-    // original value, or a write to another word in the same 64-byte granule)
-    // must clear the reservation and cause STXR/STXP to return status = 1
-    // without modifying memory. A write to a different 64-byte granule must
-    // still allow STXR to succeed.
-    let mut r = Rig::el1();
-    let addr = 0x10000u64;
-    r.set(0, addr);
-
-    // 1. A->B->A peer write on 1-byte LDXRB/STXRB.
-    r.memory.write(VirtualAddress(addr), &[0x81]).unwrap();
-    assert_eq!(r.run(0x085f_7c01), Outcome::Continue); // ldxrb w1, [x0]
-    assert_eq!(r.get(1), 0x81);
-    r.memory.write(VirtualAddress(addr), &[0xa5]).unwrap(); // A -> B
-    r.memory.write(VirtualAddress(addr), &[0x81]).unwrap(); // B -> A
-    r.set(1, 0xff);
-    assert_eq!(r.run(0x0802_7c01), Outcome::Continue); // stxrb w2, w1, [x0]
-    assert_eq!(r.get(2), 1, "stxrb must fail after A->B->A peer writes");
-    assert_eq!(r.memory.get(addr) & 0xff, 0x81);
-    assert!(!r.monitor.is_open());
-
-    // 2. A->B->A peer write on 8-byte LDAXR/STLXR.
-    let orig = 0x8000_1111_2222_3333u64;
-    r.memory
-        .write(VirtualAddress(addr), &orig.to_le_bytes())
-        .unwrap();
-    assert_eq!(r.run(0xc85f_fc01), Outcome::Continue); // ldaxr x1, [x0]
-    assert_eq!(r.get(1), orig);
-    r.memory
-        .write(
-            VirtualAddress(addr),
-            &0x9000_cafe_babe_0001u64.to_le_bytes(),
-        )
-        .unwrap();
-    r.memory
-        .write(VirtualAddress(addr), &orig.to_le_bytes())
-        .unwrap();
-    r.set(1, 0xaaaa_bbbb_cccc_dddd);
-    assert_eq!(r.run(0xc802_fc01), Outcome::Continue); // stlxr w2, x1, [x0]
-    assert_eq!(r.get(2), 1, "stlxr X must fail after A->B->A peer writes");
-    assert_eq!(r.memory.get(addr), orig);
-
-    // 3. A->B->A peer write on 128-bit LDAXP/STLXP.
-    let lo = 0x8000_aaaa_bbbb_0001u64;
-    let hi = 0x8000_cccc_dddd_0002u64;
-    r.memory
-        .write(VirtualAddress(addr), &lo.to_le_bytes())
-        .unwrap();
-    r.memory
-        .write(VirtualAddress(addr + 8), &hi.to_le_bytes())
-        .unwrap();
-    assert_eq!(r.run(0xc87f_8c01), Outcome::Continue); // ldaxp x1, x3, [x0]
-    r.memory
-        .write(
-            VirtualAddress(addr + 8),
-            &0x9000_ffff_eeee_0003u64.to_le_bytes(),
-        )
-        .unwrap();
-    r.memory
-        .write(VirtualAddress(addr + 8), &hi.to_le_bytes())
-        .unwrap();
-    r.set(1, 0x1111_2222_3333_4444);
-    r.set(3, 0x5555_6666_7777_8888);
-    assert_eq!(r.run(0xc822_8c01), Outcome::Continue); // stlxp w2, x1, x3, [x0]
-    assert_eq!(r.get(2), 1, "stlxp X must fail after A->B->A peer writes");
-    assert_eq!((r.memory.get(addr), r.memory.get(addr + 8)), (lo, hi));
-
-    // 4. Same-granule, different-word peer write (addr + 56, inside 64B granule).
-    r.memory
-        .write(VirtualAddress(addr), &orig.to_le_bytes())
-        .unwrap();
-    assert_eq!(r.run(0xc85f_fc01), Outcome::Continue); // ldaxr x1, [x0]
-    r.memory
-        .write(
-            VirtualAddress(addr + 56),
-            &0xdead_beef_cafe_0001u64.to_le_bytes(),
-        )
-        .unwrap();
-    r.set(1, 0x7777_6666_5555_4444);
-    assert_eq!(r.run(0xc802_fc01), Outcome::Continue); // stlxr w2, x1, [x0]
-    assert_eq!(
-        r.get(2),
-        1,
-        "stlxr must fail after peer write to another word in the same 64-byte granule"
-    );
-    assert_eq!(r.memory.get(addr), orig);
-
-    // 5. Different 64-byte granule peer write (addr + 64) still permits STLXR.
-    assert_eq!(r.run(0xc85f_fc01), Outcome::Continue); // ldaxr x1, [x0]
-    r.memory
-        .write(
-            VirtualAddress(addr + 64),
-            &0x1234_5678_9abc_def0u64.to_le_bytes(),
-        )
-        .unwrap();
-    let updated = 0x8000_9999_8888_7777u64;
-    r.set(1, updated);
-    assert_eq!(r.run(0xc802_fc01), Outcome::Continue); // stlxr w2, x1, [x0]
-    assert_eq!(
-        r.get(2),
-        0,
-        "stlxr must succeed when peer writes a different 64-byte granule"
-    );
-    assert_eq!(r.memory.get(addr), updated);
-}
-
-#[test]
 fn lse_cas_and_rmw_operations_execute_architecturally_and_gate_el0() {
     let mut r = Rig::el1();
     let addr = 0x10000u64;
@@ -1599,392 +1301,5 @@ fn lse_cas_and_rmw_operations_execute_architecturally_and_gate_el0() {
         el0_swp.cpu.el1.esr.0 >> 26,
         0x00,
         "EL0 SWP without ATOMICS must raise EC=0x00"
-    );
-}
-
-/// Guest memory backed by a shared `Arc<ExclusiveGranuleTable>` covering
-/// `[0x10000, 0x40000)` so a witness can drive the production `execute` entry
-/// at `addr` while another thread or peer writes at `addr + 0x10000` (the exact
-/// 64 KiB stripe alias of 1024 × 64-byte stripes).
-struct SharedStripeMem {
-    granules: std::sync::Arc<ExclusiveGranuleTable>,
-    bytes: TestPages,
-}
-
-impl SharedStripeMem {
-    fn new(granules: std::sync::Arc<ExclusiveGranuleTable>) -> Self {
-        Self {
-            granules,
-            bytes: TestPages::new(),
-        }
-    }
-
-    fn get_u64(&self, addr: u64) -> u64 {
-        u64::from_le_bytes(core::array::from_fn(|i| {
-            page_byte(&self.bytes, addr + i as u64)
-        }))
-    }
-}
-
-impl GuestMemory for SharedStripeMem {
-    fn read(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
-        let map = &self.bytes;
-        self.granules.with_read_range(address.0, bytes.len(), || {
-            for (i, b) in bytes.iter_mut().enumerate() {
-                *b = page_byte(map, address.0 + i as u64);
-            }
-            Ok(())
-        })
-    }
-
-    fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
-        let map = &mut self.bytes;
-        self.granules.with_write_range(address.0, bytes.len(), || {
-            for (i, b) in bytes.iter().enumerate() {
-                page_set(map, address.0 + i as u64, *b);
-            }
-            Ok(())
-        })
-    }
-
-    fn exclusive_load(
-        &mut self,
-        address: VirtualAddress,
-        shape: ExclusiveShape,
-        _ordering: AtomicOrdering,
-    ) -> Result<(ExclusiveValue, ExclusiveToken), MemoryFault> {
-        let ExclusiveShape::Scalar(_) = shape else {
-            panic!("unexpected exclusive shape {shape:?}");
-        };
-        let frame = page_frame(&mut self.bytes, address.0);
-        self.granules
-            .exclusive_load(address.0, &frame, shape)
-            .ok_or(MemoryFault { address })
-    }
-
-    fn exclusive_store(
-        &mut self,
-        address: VirtualAddress,
-        token: ExclusiveToken,
-        shape: ExclusiveShape,
-        value: ExclusiveValue,
-        _ordering: AtomicOrdering,
-    ) -> Result<bool, MemoryFault> {
-        let (ExclusiveShape::Scalar(width), ExclusiveValue::Scalar(val)) = (shape, value) else {
-            panic!("unexpected exclusive store {shape:?} {value:?}");
-        };
-        let map = &mut self.bytes;
-        let committed = self.granules.try_exclusive_commit(
-            address.0,
-            token,
-            || -> Result<(), MemoryFault> {
-                let raw = val.to_le_bytes();
-                for (i, b) in raw[..width.bytes()].iter().enumerate() {
-                    page_set(map, address.0 + i as u64, *b);
-                }
-                Ok(())
-            },
-        )?;
-        Ok(committed.is_some())
-    }
-}
-
-/// #4168 round 5: a token is minted only from the provider-vouched backing
-/// of `pa`'s own frame. A frame that backs another page, or a cell that is not
-/// naturally aligned in it, is refused with no watch registered.
-#[test]
-fn exclusive_load_refuses_a_frame_that_does_not_back_the_address() {
-    let table = ExclusiveGranuleTable::new();
-    let mut pages = TestPages::new();
-    let scalar = ExclusiveShape::Scalar(AtomicWidth::U64);
-    let frame = page_frame(&mut pages, 0x1_0000);
-    assert!(
-        table.exclusive_load(0x1_1008, &frame, scalar).is_none(),
-        "a frame backing 0x10000 must not mint a token for 0x11008"
-    );
-    assert!(
-        table.exclusive_load(0x1_0004, &frame, scalar).is_none(),
-        "a misaligned 8-byte cell must be refused"
-    );
-    assert!(
-        table
-            .exclusive_load(0x1_0008, &frame, ExclusiveShape::PairU128)
-            .is_none(),
-        "a 16-byte pair must be 16-byte aligned"
-    );
-    let (value, token) = table
-        .exclusive_load(0x1_0008, &frame, scalar)
-        .expect("the frame's own aligned cell");
-    assert_eq!(value, ExclusiveValue::Scalar(0));
-    assert_eq!(
-        table
-            .try_exclusive_commit(0x1_0008, token, || -> Result<(), ()> { Ok(()) })
-            .unwrap(),
-        Some(()),
-        "the refusals registered no watch that could disturb this one"
-    );
-}
-
-/// P0 #2 witness: an unrelated write to `addr + 0x10000` (which hashes to the
-/// exact same stripe `(pa >> 6) & 1023` as `addr`) MUST NOT invalidate an open
-/// `LDAXR` reservation on `addr`, neither for a single write nor under a
-/// continuous concurrent writer hammering `addr + 0x10000`.
-#[test]
-fn exclusive_reservation_survives_64k_stripe_alias_and_continuous_unrelated_writer() {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Arc, Barrier};
-
-    let granules = Arc::new(ExclusiveGranuleTable::new());
-    let mut mem = SharedStripeMem::new(Arc::clone(&granules));
-    let mut cpu = CpuState::default();
-    cpu.pstate.el = ExceptionLevel::El1;
-    cpu.pstate.sp = StackSelect::El1;
-    cpu.pc = ProgramCounter(PC);
-    let mut monitor = ExclusiveMonitor::default();
-
-    let addr = 0x10000u64;
-    let alias_addr = addr + 0x10000; // 64 KiB away: exact same stripe index mod 1024
-    let init = 0x8000_1111_2222_3333u64;
-    mem.write(VirtualAddress(addr), &init.to_le_bytes())
-        .unwrap();
-    mem.write(VirtualAddress(alias_addr), &0u64.to_le_bytes())
-        .unwrap();
-
-    // 1. Single write at `addr + 0x10000` between LDAXR and STLXR at `addr`.
-    let exec_word = |cpu: &mut CpuState,
-                     monitor: &mut ExclusiveMonitor,
-                     mem: &mut SharedStripeMem,
-                     word: u32| {
-        let instr = GuestInstruction::decode(cpu.pc, word);
-        execute(cpu, monitor, mem, &instr)
-    };
-    const LDAXR_X1_X0: u32 = 0xc85f_fc01;
-    const STLXR_W2_X1_X0: u32 = 0xc802_fc01;
-
-    cpu.write_operand(
-        OperandRegister::Gpr(Gpr::new(0).unwrap()),
-        RegisterValue(addr),
-    );
-    assert_eq!(
-        exec_word(&mut cpu, &mut monitor, &mut mem, LDAXR_X1_X0),
-        Outcome::Continue
-    );
-    assert_eq!(
-        cpu.read_operand(OperandRegister::Gpr(Gpr::new(1).unwrap()))
-            .0,
-        init
-    );
-
-    // Peer writes `addr + 0x10000` (different 64-byte granule, same stripe).
-    let alias_val = 0xdead_beef_cafe_babeu64;
-    mem.write(VirtualAddress(alias_addr), &alias_val.to_le_bytes())
-        .unwrap();
-
-    let updated = 0x9000_4444_5555_6666u64;
-    cpu.write_operand(
-        OperandRegister::Gpr(Gpr::new(1).unwrap()),
-        RegisterValue(updated),
-    );
-    assert_eq!(
-        exec_word(&mut cpu, &mut monitor, &mut mem, STLXR_W2_X1_X0),
-        Outcome::Continue
-    );
-    assert_eq!(
-        cpu.read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap()))
-            .0,
-        0,
-        "STLXR at addr must succeed (status = 0) after write to +0x10000 stripe alias"
-    );
-    assert_eq!(mem.get_u64(addr), updated);
-    assert_eq!(mem.get_u64(alias_addr), alias_val);
-
-    // 2. Two simultaneous reservations on `addr` and `addr + 0x10000`: writing
-    //    `addr + 0x10000` invalidates only `addr + 0x10000`, never `addr`.
-    let mut monitor_alias = ExclusiveMonitor::default();
-    let mut cpu_alias = CpuState::default();
-    cpu_alias.pstate.el = ExceptionLevel::El1;
-    cpu_alias.pstate.sp = StackSelect::El1;
-    cpu_alias.pc = ProgramCounter(PC);
-    cpu_alias.write_operand(
-        OperandRegister::Gpr(Gpr::new(0).unwrap()),
-        RegisterValue(alias_addr),
-    );
-
-    assert_eq!(
-        exec_word(&mut cpu, &mut monitor, &mut mem, LDAXR_X1_X0),
-        Outcome::Continue
-    );
-    assert_eq!(
-        exec_word(&mut cpu_alias, &mut monitor_alias, &mut mem, LDAXR_X1_X0),
-        Outcome::Continue
-    );
-    mem.write(VirtualAddress(alias_addr), &0x1111_2222u64.to_le_bytes())
-        .unwrap();
-
-    // Alias reservation must fail (its granule was written), while `addr` succeeds.
-    cpu_alias.write_operand(
-        OperandRegister::Gpr(Gpr::new(1).unwrap()),
-        RegisterValue(0x3333_4444),
-    );
-    assert_eq!(
-        exec_word(&mut cpu_alias, &mut monitor_alias, &mut mem, STLXR_W2_X1_X0),
-        Outcome::Continue
-    );
-    assert_eq!(
-        cpu_alias
-            .read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap()))
-            .0,
-        1,
-        "STLXR at alias_addr must fail after write to alias_addr"
-    );
-
-    let updated2 = 0xa000_7777_8888_9999u64;
-    cpu.write_operand(
-        OperandRegister::Gpr(Gpr::new(1).unwrap()),
-        RegisterValue(updated2),
-    );
-    assert_eq!(
-        exec_word(&mut cpu, &mut monitor, &mut mem, STLXR_W2_X1_X0),
-        Outcome::Continue
-    );
-    assert_eq!(
-        cpu.read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap()))
-            .0,
-        0,
-        "STLXR at addr must still succeed after write to co-resident +0x10000 reservation"
-    );
-    assert_eq!(mem.get_u64(addr), updated2);
-
-    // 3. Continuous unrelated writer hammering `addr + 0x10000` concurrently
-    //    while guest executes 500 LDAXR/STLXR commits at `addr`.
-    let stop = Arc::new(AtomicBool::new(false));
-    let writer_ops = Arc::new(AtomicU64::new(0));
-    let started = Arc::new(Barrier::new(2));
-    let g_writer = Arc::clone(&granules);
-    let stop_w = Arc::clone(&stop);
-    let ops_w = Arc::clone(&writer_ops);
-    let started_w = Arc::clone(&started);
-    let writer = std::thread::spawn(move || {
-        started_w.wait();
-        let mut seq = 0u64;
-        while !stop_w.load(Ordering::Relaxed) {
-            let _ = g_writer.with_write_range(alias_addr, 8, || -> Result<(), ()> {
-                seq = seq.wrapping_add(1);
-                Ok(())
-            });
-            ops_w.fetch_add(1, Ordering::Relaxed);
-        }
-    });
-
-    started.wait();
-    // Wait until the unrelated writer has actually executed at least one write
-    // on the same stripe before beginning the guest loop.
-    while writer_ops.load(Ordering::Relaxed) == 0 {
-        std::hint::spin_loop();
-    }
-
-    let mut cur = updated2;
-    for step in 0..500u64 {
-        assert_eq!(
-            exec_word(&mut cpu, &mut monitor, &mut mem, LDAXR_X1_X0),
-            Outcome::Continue
-        );
-        assert_eq!(
-            cpu.read_operand(OperandRegister::Gpr(Gpr::new(1).unwrap()))
-                .0,
-            cur
-        );
-        let next = cur.wrapping_add(1);
-        cpu.write_operand(
-            OperandRegister::Gpr(Gpr::new(1).unwrap()),
-            RegisterValue(next),
-        );
-        assert_eq!(
-            exec_word(&mut cpu, &mut monitor, &mut mem, STLXR_W2_X1_X0),
-            Outcome::Continue
-        );
-        let status = cpu
-            .read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap()))
-            .0;
-        assert_eq!(
-            status, 0,
-            "step {step}: continuous unrelated writes to +0x10000 must never fail STLXR at addr"
-        );
-        cur = next;
-    }
-
-    stop.store(true, Ordering::Relaxed);
-    writer.join().unwrap();
-    assert!(
-        writer_ops.load(Ordering::Relaxed) > 0,
-        "unrelated writer must have performed concurrent stripe writes"
-    );
-    assert_eq!(mem.get_u64(addr), updated2.wrapping_add(500));
-
-    // 4. Negative check: presenting a linear token minted for `addr` to
-    //    `addr + 0x10000` (same stripe, wrong granule) must be refused without
-    //    running `f`, and an open watch for `addr` must remain intact.
-    let scalar = ExclusiveShape::Scalar(AtomicWidth::U64);
-    let (_, token_wrong) = mem
-        .exclusive_load(VirtualAddress(addr), scalar, AtomicOrdering::Relaxed)
-        .unwrap();
-    let (_, token_ok) = mem
-        .exclusive_load(VirtualAddress(addr), scalar, AtomicOrdering::Relaxed)
-        .unwrap();
-    let mut wrong_granule_called = false;
-    let refused = granules
-        .try_exclusive_commit(alias_addr, token_wrong, || -> Result<(), ()> {
-            wrong_granule_called = true;
-            Ok(())
-        })
-        .unwrap();
-    assert!(
-        refused.is_none(),
-        "token for addr must be refused at +0x10000"
-    );
-    assert!(
-        !wrong_granule_called,
-        "refused commit must not invoke commit closure"
-    );
-    let ok = granules
-        .try_exclusive_commit(addr, token_ok, || -> Result<u64, ()> { Ok(42) })
-        .unwrap();
-    assert_eq!(ok, Some(42), "original watch for addr must still commit");
-
-    // 5. Negative check: presenting a token minted by table A to a second
-    //    independent table B that registered the exact same granule PA must be
-    //    refused without running `f` and without disturbing table B's watch.
-    let table_a = ExclusiveGranuleTable::new();
-    let table_b = ExclusiveGranuleTable::new();
-    let mut pages = TestPages::new();
-    let scalar = ExclusiveShape::Scalar(AtomicWidth::U64);
-    let (_, token_a) = table_a
-        .exclusive_load(addr, &page_frame(&mut pages, addr), scalar)
-        .unwrap();
-    let (_, token_b) = table_b
-        .exclusive_load(addr, &page_frame(&mut pages, addr), scalar)
-        .unwrap();
-    let mut foreign_called = false;
-    let foreign_refused = table_b
-        .try_exclusive_commit(addr, token_a, || -> Result<u64, ()> {
-            foreign_called = true;
-            Ok(7)
-        })
-        .unwrap();
-    assert_eq!(
-        foreign_refused, None,
-        "token minted by table A must be refused by table B"
-    );
-    assert!(
-        !foreign_called,
-        "foreign token refusal must not invoke commit closure"
-    );
-    let own_ok = table_b
-        .try_exclusive_commit(addr, token_b, || -> Result<u64, ()> { Ok(0xfeed_0007) })
-        .unwrap();
-    assert_eq!(
-        own_ok,
-        Some(0xfeed_0007),
-        "foreign token refusal must leave table B's own watch intact"
     );
 }

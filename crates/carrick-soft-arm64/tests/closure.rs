@@ -1,4 +1,13 @@
-use carrick_softcpu_aarch64::*;
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#![expect(
+    clippy::disallowed_methods,
+    clippy::little_endian_bytes,
+    reason = "imported from spike/4398-arm at 49f34e65f8: 1.7c"
+)]
+use carrick_soft_arm64::*;
 
 #[test]
 fn barrier_closure_red_witness() {

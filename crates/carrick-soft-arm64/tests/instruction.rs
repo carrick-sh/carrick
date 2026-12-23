@@ -1,4 +1,8 @@
-use carrick_softcpu_aarch64::{Instruction, decode_instruction};
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use carrick_soft_arm64::{Instruction, decode_instruction};
 
 #[test]
 fn baseline_hints_are_typed() {
@@ -105,7 +109,7 @@ fn logical_reserved_masks_and_shifts_fail_shut() {
 
 #[test]
 fn logical_masks_rotate_and_replicate() {
-    use carrick_softcpu_aarch64::LogicalOperand;
+    use carrick_soft_arm64::LogicalOperand;
     for (word, mask) in [
         (0x92401c20, 255),
         (0x320083ff, 0x10001),
@@ -134,7 +138,7 @@ fn move_wide_forms_have_typed_operands() {
 
 #[test]
 fn move_wide_retains_halfword_and_reserved_selectors() {
-    use carrick_softcpu_aarch64::MoveWideOperation;
+    use carrick_soft_arm64::MoveWideOperation;
     let Instruction::MoveWide(m) = decode_instruction(0xf2e24680) else {
         panic!("missing move-wide")
     };

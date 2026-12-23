@@ -1,23 +1,13 @@
 //! Known answers for the AArch64 stage-1 walk. Hand-built descriptors use
 //! the Arm ARM D5.3 encodings directly (independent expected values, not
-//! this crate's constants); the production witnesses walk the bytes
-//! `carrick_mem::memory::stage1_identity_page_tables` builds for the
-//! hardware profile, under the registers `carrick_mem::arch_sysregs`
-//! programs.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+//! this crate's constants).
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::vec::Vec;
 
 use super::*;
-use crate::descriptor_refusal::DescriptorRefusal;
-use carrick_mem::arch_sysregs::{SCTLR_EL1_BOOTSTRAP, TCR_EL1_BOOTSTRAP};
-use carrick_mem::memory::{
-    LINUX_KERNEL_REGION_BASE, LINUX_NULL_GUARD_END, LINUX_PAGE_TABLES_BASE, LINUX_ROSETTA_IPA_BASE,
-    LINUX_ROSETTA_VA_BASE, stage1_identity_page_tables,
-};
-
+use carrick_soft::DescriptorRefusal;
 /// Descriptor words keyed by physical address; anything absent reads 0
 /// unless it lies outside every admitted table, which refuses.
 struct Words {
@@ -55,38 +45,6 @@ impl LiveDescriptorWords for Words {
     fn compare_exchange(&self, _: u64, _: u64, _: u64) -> Result<bool, DescriptorRefusal> {
         panic!("the AArch64 walk with HA=HD=0 never updates a descriptor")
     }
-    fn store_unlinked(&self, _: u64, _: u64) -> Result<(), DescriptorRefusal> {
-        panic!("the walk never stores")
-    }
-    fn publish_barrier(&self) {}
-    fn invalidate_range(&self, _: u64, _: u64) {}
-}
-
-/// The production image's table bytes at their guest-physical base.
-struct ImageWords {
-    base: u64,
-    bytes: Vec<u8>,
-}
-
-impl LiveDescriptorWords for ImageWords {
-    fn load(&self, pa: u64) -> Result<u64, DescriptorRefusal> {
-        let offset = pa
-            .checked_sub(self.base)
-            .ok_or(DescriptorRefusal::TableOutsidePrimary)? as usize;
-        let word = self
-            .bytes
-            .get(offset..offset + 8)
-            .ok_or(DescriptorRefusal::TableOutsidePrimary)?;
-        Ok(u64::from_le_bytes(word.try_into().unwrap()))
-    }
-    fn compare_exchange(&self, _: u64, _: u64, _: u64) -> Result<bool, DescriptorRefusal> {
-        panic!("no descriptor update with HA=HD=0")
-    }
-    fn store_unlinked(&self, _: u64, _: u64) -> Result<(), DescriptorRefusal> {
-        panic!("the walk never stores")
-    }
-    fn publish_barrier(&self) {}
-    fn invalidate_range(&self, _: u64, _: u64) {}
 }
 
 // D5.3 encodings, written out independently of the module's constants.
@@ -613,8 +571,9 @@ fn descriptor_memory_refusal_is_not_a_guest_fault() {
 
 #[test]
 fn regime_admission_refuses_what_the_profile_does_not_implement() {
-    assert!(Aarch64Regime::new(TCR_EL1_BOOTSTRAP, 0, 0, SCTLR_EL1_BOOTSTRAP).is_ok());
-    assert_eq!(TCR_EL1_BOOTSTRAP, TCR_48 | (0x3f << 8) | (0x3f << 24));
+    // MMU, caches, `DC ZVA`, `CTR_EL0` and `DC CVAU` for EL0, and shareable tables that the caches may hold.
+    let sctlr = 1 | (1 << 2) | (1 << 12) | (1 << 14) | (1 << 15) | (1 << 26);
+    assert!(Aarch64Regime::new(TCR_48 | (0x3f << 8) | (0x3f << 24), 0, 0, sctlr).is_ok());
     let refuse = |tcr| Aarch64Regime::new(tcr, 0, 0, 0).unwrap_err();
     assert_eq!(
         refuse(TCR_48 | (0b10 << 14)),
@@ -677,135 +636,4 @@ fn fault_status_codes_are_the_esr_fsc_values() {
     assert_eq!(f(AccessFlag, L3), 0x0b);
     assert_eq!(f(Permission, L2), 0x0e);
     assert_eq!(f(Permission, L3), 0x0f);
-}
-
-fn production() -> (ImageWords, Aarch64Regime) {
-    let words = ImageWords {
-        base: LINUX_PAGE_TABLES_BASE,
-        bytes: stage1_identity_page_tables(),
-    };
-    // Bootstrap programs both TTBRs to the table base (ASID 0).
-    let regime = Aarch64Regime::new(
-        TCR_EL1_BOOTSTRAP,
-        LINUX_PAGE_TABLES_BASE,
-        LINUX_PAGE_TABLES_BASE,
-        SCTLR_EL1_BOOTSTRAP,
-    )
-    .unwrap();
-    (words, regime)
-}
-
-#[test]
-fn production_identity_tables_enforce_the_hardware_permissions() {
-    use Aarch64AccessClass::{Ordinary, Unprivileged};
-    use LeafAccess::{Execute, Read, Write};
-    let (words, regime) = production();
-    let c = |el, class, pan| Aarch64WalkContext {
-        regime,
-        el,
-        pan,
-        uao: false,
-        class,
-    };
-    let el0 = c(Aarch64El::El0, Ordinary, false);
-    let el1 = c(Aarch64El::El1, Ordinary, false);
-    let el1_pan = c(Aarch64El::El1, Ordinary, true);
-    let ldtr_pan = c(Aarch64El::El1, Unprivileged, true);
-    let perm = |level| Some((Aarch64FaultKind::Permission, level));
-    // The null guard is unmapped at L3.
-    for va in [0, 0x8000, LINUX_NULL_GUARD_END - 1] {
-        assert_eq!(
-            fault_of(walk(&words, &el0, va, Read)),
-            Some((Aarch64FaultKind::Translation, Aarch64Level::L3)),
-            "{va:#x}"
-        );
-    }
-    // The first user page after the guard: EL0 RW + exec, EL1 no exec.
-    let user = LINUX_NULL_GUARD_END;
-    let leaf = walk(&words, &el0, user, Write).unwrap();
-    assert_eq!(
-        (leaf.output().raw(), leaf.level()),
-        (user, Aarch64Level::L3)
-    );
-    assert!(walk(&words, &el0, user, Execute).is_ok());
-    assert_eq!(
-        fault_of(walk(&words, &el1, user, Execute)),
-        perm(Aarch64Level::L3)
-    );
-    // PAN: privileged data access to a user page faults; LDTR does not.
-    assert_eq!(
-        fault_of(walk(&words, &el1_pan, user, Read)),
-        perm(Aarch64Level::L3)
-    );
-    assert!(walk(&words, &ldtr_pan, user, Read).is_ok());
-    assert!(walk(&words, &el1, user, Write).is_ok());
-    // The kernel hole's first 2 MiB: EL1 RW + exec, EL0 nothing.
-    let kernel = LINUX_KERNEL_REGION_BASE;
-    let leaf = walk(&words, &el1, kernel, Execute).unwrap();
-    assert_eq!(leaf.level(), Aarch64Level::L2);
-    assert_eq!(leaf.span().bytes(), 1 << 21);
-    assert!(walk(&words, &el1_pan, kernel, Write).is_ok());
-    for access in [Read, Write, Execute] {
-        assert_eq!(
-            fault_of(walk(&words, &el0, kernel, access)),
-            perm(Aarch64Level::L2)
-        );
-    }
-    // An LDTR from EL1 into the kernel hole is checked as EL0.
-    assert_eq!(
-        fault_of(walk(&words, &ldtr_pan, kernel, Read)),
-        perm(Aarch64Level::L2)
-    );
-    // The Rosetta alias: a nonidentity L2 user block high in the lower range.
-    let rosetta = walk(&words, &el0, LINUX_ROSETTA_VA_BASE + 0x1234, Read).unwrap();
-    assert_eq!(rosetta.output().raw(), LINUX_ROSETTA_IPA_BASE + 0x1234);
-    assert_eq!(rosetta.level(), Aarch64Level::L2);
-    // Boot leaves are global (nG clear).
-    assert!(rosetta.global());
-    // The upper range uses TTBR1 (here the same root): VA bit 55 set,
-    // bits 47:39 index L0[511], which the boot tables leave empty.
-    assert_eq!(
-        fault_of(walk(&words, &el1, 0xffff_ff80_0000_0000, Read)),
-        Some((Aarch64FaultKind::Translation, Aarch64Level::L0))
-    );
-}
-
-#[test]
-fn production_walk_agrees_with_the_existing_raw_walk_on_outputs() {
-    let (words, regime) = production();
-    let context = Aarch64WalkContext {
-        regime,
-        el: Aarch64El::El1,
-        pan: false,
-        uao: false,
-        class: Aarch64AccessClass::Ordinary,
-    };
-    let mut va = 0u64;
-    let mut checked = 0;
-    // Sample the low 2 MiB pages, the kernel L2 region and 1 GiB blocks.
-    let mut samples: Vec<u64> = (0..512).map(|i| i << 12).collect();
-    samples.extend((0..512).map(|i| LINUX_KERNEL_REGION_BASE + (i << 21) + 0x40));
-    samples.extend((1..512).map(|i| (i << 30) + 0x123));
-    samples.push(LINUX_ROSETTA_VA_BASE + 0x777);
-    for sample in samples {
-        va = sample;
-        let raw = super::super::walk_descriptors(&words.bytes, words.base, va);
-        let (level, descriptor) = super::super::terminal_entry(raw);
-        let ours = walk(&words, &context, va, LeafAccess::Read);
-        if descriptor & 1 == 0 {
-            assert!(
-                matches!(ours, Err(WalkError::Fault(f)) if f.kind == Aarch64FaultKind::Translation && f.level as usize == level),
-                "{va:#x}: {ours:?}"
-            );
-            continue;
-        }
-        let leaf = ours.unwrap_or_else(|e| panic!("{va:#x}: {e:?}"));
-        assert_eq!(leaf.level() as usize, level, "{va:#x}");
-        assert_eq!(leaf.descriptor(), descriptor, "{va:#x}");
-        checked += 1;
-    }
-    assert!(
-        checked > 1000,
-        "{checked} translations compared, last {va:#x}"
-    );
 }

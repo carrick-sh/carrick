@@ -3,11 +3,13 @@
 //! backing lifetime. The provider still checks and serves the physical access.
 
 use alloc::{boxed::Box, vec};
-use carrick_guest_arch::{Gpa, GuestVa};
-use carrick_mmu_core::stage1::LeafAccess;
+use carrick_soft::{
+    GuestVa, LeafAccess, PAGE_BASE_MASK_4K, PAGE_OFFSET_MASK_4K, SOFT_TLB_ENTRIES, SoftTlb, VaMatch,
+};
+use carrick_wire::Gpa;
 
-use crate::domains::{PAGE_BASE_MASK_4K, PAGE_OFFSET_MASK_4K};
-use crate::tlb::{SOFT_TLB_ENTRIES, SoftTlb, VaMatch};
+/// Each [`LeafAccess`] has entries of its own.
+const ACCESSES: usize = 3;
 
 #[derive(Clone, Copy)]
 struct Entry<Mode, Attr> {
@@ -65,7 +67,7 @@ impl<Regime, Mode: Copy, Attr: Copy> RegimeBank<Regime, Mode, Attr> {
 /// memory attributes:
 ///
 /// ```compile_fail,E0451
-/// use carrick_softmmu::physical_tlb::PhysicalTlb;
+/// use carrick_soft::physical_tlb::PhysicalTlb;
 ///
 /// let _ = PhysicalTlb::<u64, u8, bool> {
 ///     banks: [],
@@ -130,6 +132,7 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
         self.lru_clock
     }
 
+    #[cfg(test)]
     /// Number of translation regimes currently resident in the pool.
     #[must_use]
     pub fn occupied_regimes(&self) -> usize {
@@ -195,7 +198,7 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
         let guest_page = GuestVa::new(va.raw() & PAGE_BASE_MASK_4K);
         if entry.guest_page == guest_page && entry.mode == mode {
             Some((
-                Gpa::new(entry.physical_page.raw() | (va.raw() & PAGE_OFFSET_MASK_4K)),
+                Gpa(entry.physical_page.0 | (va.raw() & PAGE_OFFSET_MASK_4K)),
                 entry.attr,
                 entry.leaf_shift,
             ))
@@ -204,6 +207,7 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
         }
     }
 
+    #[cfg(test)]
     /// Install or select `regime` and probe its page, permission mode, and attribute.
     pub fn probe_with_attr(
         &mut self,
@@ -216,6 +220,7 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
             .map(|(gpa, attr, _)| (gpa, attr))
     }
 
+    #[cfg(test)]
     /// Install or select `regime` and probe its page and permission mode.
     pub fn probe(
         &mut self,
@@ -234,7 +239,7 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
     /// Validate-then-mutate: returns `false` without mutating state if no
     /// regime is active, `leaf_shift` is invalid, or `va`/`output` page offsets
     /// disagree.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "imported")]
     pub fn fill_with_leaf(
         &mut self,
         va: GuestVa,
@@ -251,14 +256,14 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
         if !matches!(leaf_shift, 12 | 21 | 30) {
             return false;
         }
-        if (va.raw() & PAGE_OFFSET_MASK_4K) != (output.raw() & PAGE_OFFSET_MASK_4K) {
+        if (va.raw() & PAGE_OFFSET_MASK_4K) != (output.0 & PAGE_OFFSET_MASK_4K) {
             return false;
         }
         let idx = Self::index(va, access);
         let bank = &mut self.banks[bank_idx];
-        let entries = bank.entries.get_or_insert_with(|| {
-            vec![None; SOFT_TLB_ENTRIES * LeafAccess::ALL.len()].into_boxed_slice()
-        });
+        let entries = bank
+            .entries
+            .get_or_insert_with(|| vec![None; SOFT_TLB_ENTRIES * ACCESSES].into_boxed_slice());
         if let Some(prev) = entries[idx]
             && prev.leaf_shift > 12
         {
@@ -269,7 +274,7 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
         }
         entries[idx] = Some(Entry {
             guest_page: GuestVa::new(va.raw() & PAGE_BASE_MASK_4K),
-            physical_page: Gpa::new(output.raw() & PAGE_BASE_MASK_4K),
+            physical_page: Gpa(output.0 & PAGE_BASE_MASK_4K),
             mode,
             attr,
             leaf_shift,
@@ -278,6 +283,7 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
         true
     }
 
+    #[cfg(test)]
     /// Fill the regime installed by the preceding probe with an attribute and
     /// default 4 KiB non-global metadata.
     pub fn fill_with_attr(
@@ -290,15 +296,6 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
     ) {
         let ok = self.fill_with_leaf(va, access, mode, output, attr, 12, false);
         debug_assert!(ok, "PhysicalTlb::fill_with_attr preconditions violated");
-    }
-
-    /// Fill the regime installed by the preceding probe, after its walk
-    /// succeeded for this permission mode and access plane.
-    pub fn fill(&mut self, va: GuestVa, access: LeafAccess, mode: Mode, output: Gpa)
-    where
-        Attr: Default,
-    {
-        self.fill_with_attr(va, access, mode, output, Attr::default());
     }
 
     /// Narrowly evict translations covering `va` across all pooled regimes
@@ -324,7 +321,7 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
             let Some(entries) = bank.entries.as_deref_mut() else {
                 continue;
             };
-            for plane in 0..LeafAccess::ALL.len() {
+            for plane in 0..ACCESSES {
                 let idx = plane * SOFT_TLB_ENTRIES + slot_offset;
                 if let Some(entry) = entries[idx]
                     && (entry.global || regime_matches)
@@ -400,18 +397,14 @@ mod tests {
         // Fill 4 distinct regimes mapping the exact same VA to 4 distinct GPAs.
         for asid in 1u16..=4 {
             assert_eq!(tlb.probe(asid, shared_va, LeafAccess::Read, 1), None);
-            let gpa = Gpa::new(u64::from(asid) * 0x10_0000 + 0x234);
+            let gpa = Gpa(u64::from(asid) * 0x10_0000 + 0x234);
             assert!(tlb.fill_with_leaf(shared_va, LeafAccess::Read, 1, gpa, asid as u8, 12, false));
         }
         assert_eq!(tlb.occupied_regimes(), 4);
 
         // All 4 regimes hit simultaneously with strict isolation.
         for asid in [1u16, 2, 3, 4, 2, 1, 4, 3] {
-            let expected = (
-                Gpa::new(u64::from(asid) * 0x10_0000 + 0x234),
-                asid as u8,
-                12,
-            );
+            let expected = (Gpa(u64::from(asid) * 0x10_0000 + 0x234), asid as u8, 12);
             assert_eq!(
                 tlb.probe_with_leaf(asid, shared_va, LeafAccess::Read, 1),
                 Some(expected)
@@ -421,30 +414,22 @@ mod tests {
         // Touch order ended with [2, 1, 4, 3] -> ASID 2 is LRU.
         // Adding ASID 5 must evict ONLY ASID 2 while keeping 1, 4, 3 warm.
         assert_eq!(tlb.probe(5, shared_va, LeafAccess::Read, 1), None);
-        assert!(tlb.fill_with_leaf(
-            shared_va,
-            LeafAccess::Read,
-            1,
-            Gpa::new(0x50_0234),
-            5,
-            12,
-            false
-        ));
+        assert!(tlb.fill_with_leaf(shared_va, LeafAccess::Read, 1, Gpa(0x50_0234), 5, 12, false));
         assert_eq!(
             tlb.probe(1, shared_va, LeafAccess::Read, 1),
-            Some(Gpa::new(0x10_0234))
+            Some(Gpa(0x10_0234))
         );
         assert_eq!(
             tlb.probe(3, shared_va, LeafAccess::Read, 1),
-            Some(Gpa::new(0x30_0234))
+            Some(Gpa(0x30_0234))
         );
         assert_eq!(
             tlb.probe(4, shared_va, LeafAccess::Read, 1),
-            Some(Gpa::new(0x40_0234))
+            Some(Gpa(0x40_0234))
         );
         assert_eq!(
             tlb.probe(5, shared_va, LeafAccess::Read, 1),
-            Some(Gpa::new(0x50_0234))
+            Some(Gpa(0x50_0234))
         );
         assert_eq!(
             tlb.probe(2, shared_va, LeafAccess::Read, 1),
@@ -469,7 +454,7 @@ mod tests {
                 va_global,
                 LeafAccess::Execute,
                 0,
-                Gpa::new(0x10_0000),
+                Gpa(0x10_0000),
                 (),
                 12,
                 true, // global (nG=0)
@@ -478,7 +463,7 @@ mod tests {
                 va_private,
                 LeafAccess::Read,
                 0,
-                Gpa::new(u64::from(asid) * 0x20_0000),
+                Gpa(u64::from(asid) * 0x20_0000),
                 (),
                 12,
                 false,
@@ -487,7 +472,7 @@ mod tests {
                 va_keep,
                 LeafAccess::Read,
                 0,
-                Gpa::new(u64::from(asid) * 0x30_0000),
+                Gpa(u64::from(asid) * 0x30_0000),
                 (),
                 12,
                 false,
@@ -498,7 +483,7 @@ mod tests {
             va_2m_sub,
             LeafAccess::Execute,
             0,
-            Gpa::new(0x80_5000),
+            Gpa(0x80_5000),
             (),
             21,
             false,
@@ -507,7 +492,7 @@ mod tests {
             va_tbi_tagged,
             LeafAccess::Read,
             0,
-            Gpa::new(0x90_0000),
+            Gpa(0x90_0000),
             (),
             12,
             false,
@@ -530,7 +515,7 @@ mod tests {
         assert_eq!(tlb.probe(1, va_private, LeafAccess::Read, 0), None);
         assert_eq!(
             tlb.probe(2, va_private, LeafAccess::Read, 0),
-            Some(Gpa::new(0x40_0000))
+            Some(Gpa(0x40_0000))
         );
 
         // 3. Evicting a different 4 KiB subpage of the 2 MiB leaf evicts va_2m_sub.
@@ -553,7 +538,7 @@ mod tests {
         assert_eq!(tlb.probe(2, va_keep, LeafAccess::Read, 0), None);
         assert_eq!(
             tlb.probe(1, va_keep, LeafAccess::Read, 0),
-            Some(Gpa::new(0x30_0000))
+            Some(Gpa(0x30_0000))
         );
     }
 
@@ -562,25 +547,25 @@ mod tests {
         let mut tlb: PhysicalTlb<u16, u8, (), 2> = PhysicalTlb::default();
         let va = GuestVa::new(0x1000);
         // Unprobed fill must refuse without creating an active slot.
-        assert!(!tlb.fill_with_leaf(va, LeafAccess::Read, 0, Gpa::new(0x2000), (), 12, false));
+        assert!(!tlb.fill_with_leaf(va, LeafAccess::Read, 0, Gpa(0x2000), (), 12, false));
         assert_eq!(tlb.occupied_regimes(), 0);
 
         let _ = tlb.probe(1, va, LeafAccess::Read, 0);
-        assert!(tlb.fill_with_leaf(va, LeafAccess::Read, 0, Gpa::new(0x2000), (), 12, false));
+        assert!(tlb.fill_with_leaf(va, LeafAccess::Read, 0, Gpa(0x2000), (), 12, false));
         // Invalid leaf_shift and mismatched page offset must refuse and leave existing entry byte-identical.
-        assert!(!tlb.fill_with_leaf(va, LeafAccess::Read, 0, Gpa::new(0x3000), (), 16, false));
+        assert!(!tlb.fill_with_leaf(va, LeafAccess::Read, 0, Gpa(0x3000), (), 16, false));
         assert!(!tlb.fill_with_leaf(
             GuestVa::new(0x1004),
             LeafAccess::Read,
             0,
-            Gpa::new(0x3000),
+            Gpa(0x3000),
             (),
             12,
             false
         ));
         assert_eq!(
             tlb.probe_with_leaf(1, va, LeafAccess::Read, 0),
-            Some((Gpa::new(0x2000), (), 12))
+            Some((Gpa(0x2000), (), 12))
         );
     }
 
@@ -597,9 +582,9 @@ mod tests {
         let arm_regime_a = (0x10_0000, 0x10, 0x1, 0x00_ff);
         let arm_regime_b = (0x10_0000, 0x10, 0x1, 0x00_00); // MAIR changed
         let normal_va = GuestVa::new(0x1_0037);
-        let normal_pa = Gpa::new(0x8_0037);
+        let normal_pa = Gpa(0x8_0037);
         let device_va = GuestVa::new(0x1_1045);
-        let device_pa = Gpa::new(0x9_0045);
+        let device_pa = Gpa(0x9_0045);
 
         assert_eq!(
             arm_tlb.probe_with_attr(arm_regime_a, normal_va, LeafAccess::Read, 1),
@@ -615,11 +600,11 @@ mod tests {
         // Hits preserve exact offset and typed attribute on their own access plane.
         assert_eq!(
             arm_tlb.probe_with_attr(arm_regime_a, GuestVa::new(0x1_0abc), LeafAccess::Read, 1),
-            Some((Gpa::new(0x8_0abc), MemAttr::Normal))
+            Some((Gpa(0x8_0abc), MemAttr::Normal))
         );
         assert_eq!(
             arm_tlb.probe_with_attr(arm_regime_a, GuestVa::new(0x1_1def), LeafAccess::Write, 1),
-            Some((Gpa::new(0x9_0def), MemAttr::Device))
+            Some((Gpa(0x9_0def), MemAttr::Device))
         );
         // Plane isolation: Read fill never authorizes Write or Execute.
         assert_eq!(

@@ -28,6 +28,7 @@ carrick-machine = { path = "crates/carrick-machine" }
 carrick-mem = { path = "crates/carrick-mem" }
 carrick-model = { path = "crates/carrick-model" }
 carrick-soft = { path = "crates/carrick-soft" }
+carrick-soft-arm64 = { path = "crates/carrick-soft-arm64" }
 carrick-soft-x86 = { path = "crates/carrick-soft-x86" }
 carrick-sync = { path = "crates/carrick-sync" }
 carrick-wire = { path = "crates/carrick-wire" }
@@ -92,6 +93,8 @@ opt-level = 3
 # The soft CPU compares thousands of instructions with this machine's own, and its CPUs must run fast enough to
 # meet each other.
 [profile.dev.package.carrick-soft]
+opt-level = 3
+[profile.dev.package.carrick-soft-arm64]
 opt-level = 3
 [profile.dev.package.carrick-soft-x86]
 opt-level = 3

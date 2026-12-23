@@ -1,0 +1,529 @@
+// The guests of the rows. Each label is where one CPU begins, at EL1, with the MMU on and no kernel.
+//
+// x0  the page that they share           x1  this CPU's flag   x2  the other CPU's
+// x3  a page that comes and goes         x4  its table entry   x5, x6  two entries for it
+// x7  the frame behind x5, elsewhere     x8  a page of code    x28 how many rounds
+//
+// What they say when they are through: x19 rounds done, x20 how often the two met, x21 wrong answers. x19 also shows
+// the watchdog that the CPU gets on.
+        .arch   armv8.1-a
+        .text
+        .balign 2048
+        .globl  guest_start
+guest_start:
+// Only a data abort is expected, and only where x16 isn't 0. It counts them and skips the instruction.
+vectors:
+        .skip   0x200
+        mrs     x17, esr_el1
+        lsr     x17, x17, #26
+        cmp     x17, #0x25
+        b.ne    9f
+        cbz     x16, 9f
+        mrs     x17, elr_el1
+        add     x17, x17, #4
+        msr     elr_el1, x17
+        add     x16, x16, #1
+        eret
+9:      hvc     #3
+        .balign 2048
+
+        .macro  through
+        hvc     #2
+        .endm
+        .macro  again, label
+        add     x19, x19, #1
+        cmp     x19, x28
+        b.lo    \label
+        through
+        .endm
+// \old is what this CPU found, and \new what it left. If it finds something else than it left, the other was there.
+        .macro  met_if_changed, old, new
+        cmp     \old, x27
+        cinc    x20, x20, ne
+        mov     x27, \new
+        .endm
+// Waits until the other CPU's flag is at least \value.
+        .macro  await, value
+77:     ldar    x26, [x2]
+        cmp     x26, \value
+        b.lo    77b
+        .endm
+
+// Both add 1 to the word at x0.
+        .globl  add_ldxr
+add_ldxr:
+1:      ldxr    x9, [x0]
+        add     x10, x9, #1
+        stxr    w11, x10, [x0]
+        cbnz    w11, 1b
+        met_if_changed x9, x10
+        again   1b
+
+// More instructions between the two halves than the engine copies.
+        .globl  add_long
+add_long:
+1:      ldxr    x9, [x0]
+        .rept   16
+        nop
+        .endr
+        add     x10, x9, #1
+        stxr    w11, x10, [x0]
+        cbnz    w11, 1b
+        met_if_changed x9, x10
+        again   1b
+
+        .globl  add_lse
+add_lse:
+        mov     x13, #1
+1:      ldadd   x13, x9, [x0]
+        add     x10, x9, #1
+        met_if_changed x9, x10
+        again   1b
+
+        .globl  add_cas
+add_cas:
+1:      ldr     x9, [x0]
+2:      add     x10, x9, #1
+        mov     x11, x9
+        cas     x11, x10, [x0]
+        cmp     x11, x9
+        mov     x9, x11
+        b.ne    2b
+        met_if_changed x9, x10
+        again   1b
+
+// A lock at 64 guards the word. The way back from a taken lock leaves its load-exclusive open.
+        .globl  add_locked
+add_locked:
+        add     x22, x0, #64
+        mov     w12, #1
+1:      ldaxr   w9, [x22]
+        cbnz    w9, 1b
+        stxr    w10, w12, [x22]
+        cbnz    w10, 1b
+        ldr     x9, [x0]
+        add     x10, x9, #1
+        str     x10, [x0]
+        stlr    wzr, [x22]
+        met_if_changed x9, x10
+        again   1b
+
+        .globl  add_plain
+add_plain:
+1:      ldr     x9, [x0]
+        add     x10, x9, #1
+        str     x10, [x0]
+        met_if_changed x9, x10
+        again   1b
+
+// Two words at once. They are always the same.
+        .globl  add_pair
+add_pair:
+1:      ldxp    x9, x10, [x0]
+        add     x11, x9, #1
+        add     x12, x10, #1
+        stxp    w13, x11, x12, [x0]
+        cbnz    w13, 1b
+        cmp     x9, x10
+        cinc    x21, x21, ne
+        met_if_changed x9, x11
+        again   1b
+
+// Adds until the other CPU says at 128 that it's through.
+        .globl  add_until
+add_until:
+1:      ldxr    x9, [x0]
+        add     x9, x9, #1
+        stxr    w10, x9, [x0]
+        cbnz    w10, 1b
+        add     x19, x19, #1
+        ldr     x11, [x0, #128]
+        cbz     x11, 1b
+        through
+
+        .globl  add_until_long
+add_until_long:
+1:      ldxr    x9, [x0]
+        .rept   16
+        nop
+        .endr
+        add     x9, x9, #1
+        stxr    w10, x9, [x0]
+        cbnz    w10, 1b
+        add     x19, x19, #1
+        ldr     x11, [x0, #128]
+        cbz     x11, 1b
+        through
+
+// Stores a number in the word's upper half, and looks whether it stays. The adds only change the lower half.
+        .globl  store_check
+store_check:
+1:      add     x9, x19, #1
+        lsl     x10, x9, #32
+        str     x10, [x0]
+        dmb     ish
+        mov     x11, #16
+2:      ldr     x12, [x0]
+        lsr     x13, x12, #32
+        cmp     x13, x9
+        b.ne    3f
+        subs    x11, x11, #1
+        b.ne    2b
+        cmp     w12, #0
+        cinc    x20, x20, ne
+        b       4f
+3:      add     x21, x21, #1
+4:      add     x19, x19, #1
+        cmp     x19, x28
+        b.lo    1b
+        str     x28, [x0, #128]
+        through
+
+// A stack of nodes without a lock: the word at x0 is its head. In a node, 0 is the next one, and 8 says that somebody
+// has it. Each round takes two and gives both back, in the same order. So a head may be the same as before and
+// have another node after it.
+        .macro  pop, node
+1:      ldaxr   \node, [x0]
+        cbz     \node, 2f
+        ldr     x10, [\node]
+        stxr    w11, x10, [x0]
+        cbz     w11, 3f
+        b       1b
+// It is never empty for long.
+2:      clrex
+        add     x23, x23, #1
+        tbz     x23, #26, 1b
+        add     x21, x21, #1
+        through
+3:
+        .endm
+        .macro  push, node
+1:      ldr     x10, [x0]
+        str     x10, [\node]
+        ldxr    x12, [x0]
+        cmp     x12, x10
+        b.ne    1b
+        stlxr   w11, \node, [x0]
+        cbnz    w11, 1b
+        .endm
+        .globl  stack
+stack:
+7:      mov     x23, #0
+        pop     x9
+        cmp     x9, x27
+        cinc    x20, x20, ne
+        pop     x13
+        ldr     x12, [x9, #8]
+        ldr     x14, [x13, #8]
+        orr     x12, x12, x14
+        cmp     x12, #0
+        cinc    x21, x21, ne
+        str     x28, [x9, #8]
+        str     x28, [x13, #8]
+        dmb     ish
+        str     xzr, [x9, #8]
+        str     xzr, [x13, #8]
+        push    x9
+        push    x13
+        mov     x27, x13
+        again   7b
+
+// Between the two halves, the other CPU stores what is there already.
+        .globl  held_0
+held_0:
+1:      add     x22, x19, #1
+        ldxr    x9, [x0]
+        stlr    x22, [x1]
+        await   x22
+        stxr    w11, x9, [x0]
+        cmp     w11, #0
+        cinc    x21, x21, eq
+        add     x20, x20, #1
+        again   1b
+        .globl  held_1
+held_1:
+1:      add     x22, x19, #1
+        await   x22
+        ldr     x9, [x0]
+        str     x9, [x0]
+        dmb     ish
+        stlr    x22, [x1]
+        again   1b
+
+// Between the two halves, the page gets another frame, or the same one again.
+        .macro  recycle, to, count
+        str     x5, [x4]
+        dsb     ish
+        lsr     x10, x3, #12
+1:      ldxr    x9, [x3]
+        str     \to, [x4]
+        dsb     ishst
+        tlbi    vae1is, x10
+        dsb     ish
+        isb
+        stxr    w11, x9, [x3]
+        cmp     w11, #0
+        cinc    \count, \count, eq
+        str     x5, [x4]
+        dsb     ishst
+        tlbi    vae1is, x10
+        dsb     ish
+        isb
+        again   1b
+        .endm
+        .globl  recycle_other
+recycle_other:
+        recycle x6, x21
+        .globl  recycle_same
+recycle_same:
+        recycle x5, x20
+
+// Takes the page away, and then writes 1 to its frame. Whoever still sees that used an old translation. It goes on when
+// the reader has tried again twice.
+        .globl  unmap_0
+unmap_0:
+        lsr     x10, x3, #12
+        mov     x9, #1
+1:      str     x5, [x4]
+        dsb     ish
+        ldr     x11, [x0, #64]
+        add     x11, x11, #2
+2:      ldr     x12, [x0, #64]
+        cmp     x12, x11
+        b.lo    2b
+        str     xzr, [x4]
+        dsb     ishst
+        tlbi    vae1is, x10
+        dsb     ish
+        isb
+        str     x9, [x7]
+        dsb     ish
+        ldr     x11, [x0, #192]
+        add     x11, x11, #2
+3:      ldr     x12, [x0, #192]
+        cmp     x12, x11
+        b.lo    3b
+        str     xzr, [x7]
+        dsb     ish
+        add     x20, x20, #1
+        add     x19, x19, #1
+        cmp     x19, x28
+        b.lo    1b
+        str     x9, [x0, #128]
+        through
+        .globl  unmap_1
+unmap_1:
+        mov     x16, #1
+        mov     x10, #0
+1:      mov     x9, #2
+        ldr     x9, [x3]
+        cmp     x9, #1
+        cinc    x21, x21, eq
+        cbnz    x9, 2f
+        add     x10, x10, #1
+        str     x10, [x0, #64]
+2:      add     x19, x19, #1
+        str     x19, [x0, #192]
+        ldr     x11, [x0, #128]
+        cbz     x11, 1b
+        through
+
+// The page at x8 begins with a branch to one of 64 functions, and each returns its number. This changes the branch as the
+// manual says (B2.4.4), and then says so. It goes on when somebody has called it since.
+        .macro  rewrite, tell:vararg
+1:      ldr     x11, [x0, #64]
+2:      ldr     x12, [x0, #64]
+        cmp     x12, x11
+        b.eq    2b
+        add     x9, x19, #1
+        and     x10, x9, #63
+        lsl     x10, x10, #1
+        add     x10, x10, #16
+        movz    w11, #0x1400, lsl #16
+        orr     w11, w11, w10
+        str     w11, [x8]
+        dc      cvau, x8
+        dsb     ish
+        \tell
+        dsb     ish
+        isb
+        stlr    x9, [x0]
+        add     x20, x20, #1
+        again   1b
+        .endm
+        .globl  rewrite_page
+rewrite_page:
+        rewrite ic ivau, x8
+        .globl  rewrite_all
+rewrite_all:
+        rewrite ic ialluis
+        .globl  call_latest
+call_latest:
+1:      ldar    x9, [x0]
+        isb
+        blr     x8
+        ldar    x11, [x0]
+        // How new was it, and how new may it have been? After 62 changes in one call nobody knows.
+        sub     x12, x15, x9
+        and     x12, x12, #63
+        sub     x13, x11, x9
+        add     x13, x13, #1
+        cmp     x13, #62
+        b.hi    2f
+        cmp     x12, x13
+        cinc    x21, x21, hi
+2:      add     x19, x19, #1
+        str     x19, [x0, #64]
+        cmp     x9, x28
+        b.lo    1b
+        through
+
+// One stores a number at 0 and then at 64. The other reads them the other way round. It must not find the second newer.
+        .macro  writes, store, fence:vararg
+1:      add     x9, x19, #1
+        add     x22, x0, #64
+        str     x9, [x0]
+        \fence
+        \store  x9, [x22]
+        again   1b
+        .endm
+        .macro  reads, load, fence:vararg
+        add     x22, x0, #64
+1:      \load   x9, [x22]
+        \fence
+        ldr     x10, [x0]
+        cmp     x10, x9
+        cinc    x21, x21, lo
+        met_if_changed x9, x9
+        add     x19, x19, #1
+        cmp     x9, x28
+        b.lo    1b
+        through
+        .endm
+        .globl  mp_dmb_0
+mp_dmb_0:
+        writes  str, dmb ishst
+        .globl  mp_dmb_1
+mp_dmb_1:
+        reads   ldr, dmb ishld
+        .globl  mp_acquire_0
+mp_acquire_0:
+        writes  stlr
+        .globl  mp_acquire_1
+mp_acquire_1:
+        reads   ldar
+
+// Each stores to its own word and then reads the other's. It is wrong if both miss the store. CPU 0 counts that.
+        .macro  buffer, mine, other, store, load, counts, fence:vararg
+        add     x23, x0, #\mine
+        add     x24, x0, #\other
+1:      add     x22, x19, #1
+        stlr    x22, [x1]
+        await   x22
+        \store  x22, [x23]
+        \fence
+        \load   x9, [x24]
+        cmp     x9, x22
+        cset    x10, lo
+        orr     x11, x10, x22, lsl #1
+        str     x11, [x1, #8]
+        dmb     ish
+2:      ldr     x12, [x2, #8]
+        cmp     x12, x22, lsl #1
+        b.lo    2b
+        and     x10, x10, x12
+        .if     \counts
+        add     x21, x21, x10
+        .endif
+        add     x20, x20, #1
+        again   1b
+        .endm
+        .globl  sb_plain_0
+sb_plain_0:
+        buffer  0, 64, str, ldr, 1
+        .globl  sb_plain_1
+sb_plain_1:
+        buffer  64, 0, str, ldr, 0
+        .globl  sb_dmb_0
+sb_dmb_0:
+        buffer  0, 64, str, ldr, 1, dmb ish
+        .globl  sb_dmb_1
+sb_dmb_1:
+        buffer  64, 0, str, ldr, 0, dmb ish
+        .globl  sb_acquire_0
+sb_acquire_0:
+        buffer  0, 64, stlr, ldar, 1
+        .globl  sb_acquire_1
+sb_acquire_1:
+        buffer  64, 0, stlr, ldar, 0
+
+// They take turns: each waits for its number and stores the next one. A second store wipes out the answer, and then both
+// wait for good. The engine runs these stores in Rust.
+        .macro  turns, first, at, store:vararg
+        mov     x9, #\first
+        add     x22, x0, #\at
+1:      ldur    x11, [x0, #\at]
+        cmp     x11, x9
+        b.ne    1b
+        add     x10, x9, #1
+        fmov    d0, x10
+        \store
+        add     x9, x9, #2
+        add     x20, x20, #1
+        again   1b
+        .endm
+        .globl  turns_simd_0
+turns_simd_0:
+        turns   0, 0, st1 {v0.1d}, [x22]
+        .globl  turns_simd_1
+turns_simd_1:
+        turns   1, 0, st1 {v0.1d}, [x22]
+        .globl  turns_odd_0
+turns_odd_0:
+        turns   0, 3, str x10, [x22]
+        .globl  turns_odd_1
+turns_odd_1:
+        turns   1, 3, str x10, [x22]
+
+// All four quarters of what one stores are the same.
+        .globl  tear_0
+tear_0:
+        mov     x12, #0x0001000100010001
+1:      and     x9, x19, #0xffff
+        mul     x9, x9, x12
+        fmov    d0, x9
+        st1     {v0.1d}, [x0]
+        add     x19, x19, #1
+        cmp     x19, x28
+        b.lo    1b
+        str     x28, [x0, #128]
+        through
+        .globl  tear_1
+tear_1:
+1:      ldr     x9, [x0]
+        ror     x10, x9, #16
+        cmp     x9, x10
+        cinc    x21, x21, ne
+        met_if_changed x9, x9
+        add     x19, x19, #1
+        ldr     x11, [x0, #128]
+        cbz     x11, 1b
+        through
+
+// `DC CVAU` where a page is, and where none is. x20 and x21 say how many faults each took.
+        .globl  clean
+clean:
+        mov     x16, #1
+        dc      cvau, x0
+        sub     x20, x16, #1
+        mov     x16, #1
+        dc      cvau, x3
+        sub     x21, x16, #1
+        through
+
+        .globl  spin
+spin:
+        add     x19, x19, #1
+        b       spin
+        .globl  guest_end
+guest_end:

@@ -253,6 +253,13 @@ mod tests {
         gic
     }
 
+    /// What to write to `ICC_SGI1R_EL1` to reach the CPU with this `MPIDR_EL1` (GIC specification, 12.11).
+    fn sgi_target_of(mpidr: u64) -> u64 {
+        let level = |n: u32| (mpidr >> n) & 0xff;
+        let own = level(0);
+        (1 << (own & 0xf)) | (own >> 4) << 44 | level(8) << 16 | level(16) << 32 | level(32) << 48
+    }
+
     #[test]
     fn reset_interface_signals_nothing() {
         let mut gic = GicCpuInterface::default();
@@ -300,7 +307,7 @@ mod tests {
     #[test]
     fn sgi1r_targets_follow_affinity_and_irm() {
         let mpidr = 0x8000_0000 | (2 << 8) | 0x13;
-        let own = carrick_guest_arch::sgi_target_of(mpidr);
+        let own = sgi_target_of(mpidr);
         assert_eq!(
             GicCpuInterface::sgi_for_self(own | (u64::from(RESCHED) << 24), mpidr),
             Some(RESCHED)
@@ -320,7 +327,7 @@ mod tests {
         let writer = 0x8000_0000;
         let sibling = 0x8000_0001;
         let far = 0x8000_0100;
-        let to_sibling = carrick_guest_arch::sgi_target_of(sibling) | (u64::from(RESCHED) << 24);
+        let to_sibling = sgi_target_of(sibling) | (u64::from(RESCHED) << 24);
         assert_eq!(
             GicCpuInterface::sgi_for(to_sibling, writer, sibling),
             Some(RESCHED)
@@ -329,7 +336,7 @@ mod tests {
         assert_eq!(GicCpuInterface::sgi_for(to_sibling, writer, far), None);
         assert!(GicCpuInterface::sgi_reaches_another(to_sibling, writer));
         // Only the writer's own bit: nothing leaves it.
-        let to_self = carrick_guest_arch::sgi_target_of(writer);
+        let to_self = sgi_target_of(writer);
         assert!(!GicCpuInterface::sgi_reaches_another(to_self, writer));
         // The writer's own list bit in another cluster is another PE.
         assert!(GicCpuInterface::sgi_reaches_another(

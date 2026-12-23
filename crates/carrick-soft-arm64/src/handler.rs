@@ -11,7 +11,9 @@
 use crate::exception::{
     DataAccess, Exception, ExceptionOutcome, ProviderExit, WaitInstruction, eret, take_exception,
 };
+use crate::memory::MachineId;
 use crate::mmu::{self, AccessClass, Stage1Error, Stage1MemoryType};
+use crate::stage1_walk::Aarch64Fault;
 use crate::state::{
     CpuState, DC_ZVA_BYTES, ExceptionLevel, InterruptMasks, ProgramCounter, RegisterValue,
     StackSelect, SystemAccessException, SystemValue, VirtualAddress,
@@ -24,31 +26,27 @@ use crate::{
     PstateField, RegisterBranch, StructureLayout, StructureMemory, StructureWriteback,
     SystemDirection, SystemRegister, TlbiOperation, Width,
 };
-use alloc::boxed::Box;
-use alloc::vec::Vec;
-use carrick_guest_arch::{FrameGpa, Gpa, GuestVa};
-use carrick_mmu_core::aarch64::stage1_walk::Aarch64Fault;
-use carrick_mmu_core::stage1::{LeafAccess, Stage1Leaf};
-use carrick_softmmu::ExclusiveFrame;
-#[cfg(not(all(test, feature = "loom")))]
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering as HostOrdering};
-#[cfg(all(test, feature = "loom"))]
-use loom::sync::atomic::{AtomicBool, AtomicU64, Ordering as HostOrdering};
-
-#[inline]
-fn exclusive_spin_hint() {
-    #[cfg(all(test, feature = "loom"))]
-    loom::thread::yield_now();
-    #[cfg(not(all(test, feature = "loom")))]
-    core::hint::spin_loop();
-}
-
+use carrick_soft::{FrameGpa, GuestVa, InlineRamPage, LeafAccess, Stage1Leaf};
+use carrick_wire::Gpa;
 /// A guest access guest memory cannot serve (an unbacked physical address,
 /// such as MMIO). Not an architectural abort: stage-1 faults are delivered
 /// as aborts through `mmu`; this is the provider's boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryFault {
     pub address: VirtualAddress,
+}
+
+/// Why a load-exclusive didn't run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExclusiveRefusal {
+    /// The other CPUs run. The provider stops them, and then the CPU runs the instruction again.
+    NotAlone,
+    Memory(MemoryFault),
+}
+impl From<MemoryFault> for ExclusiveRefusal {
+    fn from(fault: MemoryFault) -> Self {
+        Self::Memory(fault)
+    }
 }
 
 /// Identifies the bytes and backing of one guest-physical code frame.
@@ -182,18 +180,7 @@ pub const fn apply_atomic_rmw(width: AtomicWidth, op: AtomicRmwOp, old: u64, ope
 /// 64-byte Exclusives Reservation Granule size (Arm ARM DDI 0487 B2.9.2,
 /// matching `DC_ZVA_BYTES` and within `CTR_EL0.ERG = 0`'s `[16, 2048]` bound).
 pub const EXCLUSIVE_GRANULE_BYTES: u64 = 64;
-const EXCLUSIVE_GRANULE_SHIFT: u32 = 6;
 const EXCLUSIVE_GRANULE_MASK: u64 = !(EXCLUSIVE_GRANULE_BYTES - 1);
-
-#[cfg(not(all(test, feature = "loom")))]
-const EXCLUSIVE_STRIPE_COUNT: usize = 1024;
-#[cfg(all(test, feature = "loom"))]
-const EXCLUSIVE_STRIPE_COUNT: usize = 4;
-
-#[cfg(not(all(test, feature = "loom")))]
-const EXCLUSIVE_WATCH_SLOTS: usize = 8;
-#[cfg(all(test, feature = "loom"))]
-const EXCLUSIVE_WATCH_SLOTS: usize = 2;
 
 /// Width and layout of an Armv8-A Load-Exclusive / Store-Exclusive transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,7 +190,7 @@ pub enum ExclusiveShape {
     /// so shared memory never overlaps an `AtomicU64` with `AtomicU32`.
     PairU64,
     /// 128-bit exclusive pair (`LDXP X` / `STXP X`): two distinct 64-bit halves
-    /// synchronized under `ExclusiveGranuleTable`, never casting to `AtomicU128`.
+    /// that nobody else touches in between, because the CPU is alone.
     PairU128,
 }
 
@@ -224,569 +211,6 @@ pub enum ExclusiveValue {
     Scalar(u64),
     PairU64(u32, u32),
     PairU128(u64, u64),
-}
-
-/// Opaque, linear, unforgeable proof of the 64-byte granule generation
-/// observed by [`GuestMemory::exclusive_load`] in one exact
-/// [`ExclusiveGranuleTable`].
-///
-/// External crates cannot construct, clone, copy, or double-spend a granule
-/// generation token:
-///
-/// ```compile_fail,E0423
-/// use carrick_softcpu_aarch64::handler::ExclusiveToken;
-/// let _ = ExclusiveToken(0);
-/// ```
-///
-/// ```compile_fail,E0451
-/// use carrick_softcpu_aarch64::handler::ExclusiveToken;
-/// let _ = ExclusiveToken { 0: 0 };
-/// ```
-///
-/// ```compile_fail,E0599
-/// use carrick_softcpu_aarch64::handler::ExclusiveToken;
-/// let token = ExclusiveToken::unprovable();
-/// let _ = token.clone();
-/// ```
-///
-/// ```compile_fail,E0382
-/// use carrick_guest_arch::FrameGpa;
-/// use carrick_softcpu_aarch64::handler::{AtomicWidth, ExclusiveGranuleTable, ExclusiveShape};
-/// use carrick_softmmu::{ExclusiveFrame, PAGE_SIZE_4K_USIZE};
-/// #[repr(align(4096))]
-/// struct Page([u8; PAGE_SIZE_4K_USIZE]);
-/// let mut page = Page([0; PAGE_SIZE_4K_USIZE]);
-/// // SAFETY: `page` lives for the example and nothing else writes it.
-/// let frame =
-///     unsafe { ExclusiveFrame::new(FrameGpa::new(0x1000), core::ptr::NonNull::from(&mut page.0)) };
-/// let table = ExclusiveGranuleTable::new();
-/// let shape = ExclusiveShape::Scalar(AtomicWidth::U64);
-/// let (_, token) = table.exclusive_load(0x1000, &frame, shape).unwrap();
-/// let _ = table.try_exclusive_commit(0x1000, token, || -> Result<(), ()> { Ok(()) });
-/// let _ = table.try_exclusive_commit(0x1000, token, || -> Result<(), ()> { Ok(()) });
-/// ```
-#[derive(Debug, PartialEq, Eq)]
-pub struct ExclusiveToken(ExclusiveTokenInner);
-
-#[derive(Debug, PartialEq, Eq)]
-enum ExclusiveTokenInner {
-    /// Exact 64-byte granule reservation watch in one specific
-    /// [`ExclusiveGranuleTable`], keyed by the owning table's unique non-zero
-    /// identity, aligned granule PA, stripe watch slot, and monotonic
-    /// non-zero ticket.
-    Granule {
-        table_id: core::num::NonZeroU64,
-        granule: u64,
-        ticket: u64,
-        slot: u8,
-    },
-    /// Exclusivity cannot be proven (e.g., a host-shared ABI page mutated by
-    /// raw host atomics outside [`ExclusiveGranuleTable`]): `StoreExclusive`
-    /// fails closed (`status = 1`) without mutating memory.
-    Unprovable,
-}
-
-impl ExclusiveToken {
-    /// Token marking a reservation whose exclusivity cannot be proven against
-    /// uncoordinated observers. Any `StoreExclusive` presenting this token
-    /// returns `Ok(false)` (`status = 1`) without mutating memory.
-    #[must_use]
-    pub const fn unprovable() -> Self {
-        Self(ExclusiveTokenInner::Unprovable)
-    }
-
-    #[must_use]
-    pub const fn is_unprovable(&self) -> bool {
-        matches!(self.0, ExclusiveTokenInner::Unprovable)
-    }
-}
-
-static NEXT_EXCLUSIVE_TABLE_ID: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(1);
-
-fn next_exclusive_table_id() -> core::num::NonZeroU64 {
-    loop {
-        let id = NEXT_EXCLUSIVE_TABLE_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if let Some(nz) = core::num::NonZeroU64::new(id) {
-            return nz;
-        }
-    }
-}
-
-enum StripeLockSet {
-    Empty,
-    One(usize),
-    Two([usize; 2]),
-    Many(Vec<usize>),
-}
-
-impl StripeLockSet {
-    fn for_range(pa: u64, len: usize) -> Self {
-        if len == 0 {
-            return Self::Empty;
-        }
-        let first_g = pa >> EXCLUSIVE_GRANULE_SHIFT;
-        let last_g = pa.saturating_add(len as u64 - 1) >> EXCLUSIVE_GRANULE_SHIFT;
-        let count = last_g - first_g + 1;
-        let mask = EXCLUSIVE_STRIPE_COUNT - 1;
-        if count == 1 {
-            return Self::One((first_g as usize) & mask);
-        }
-        if count == 2 {
-            let a = (first_g as usize) & mask;
-            let b = (last_g as usize) & mask;
-            return if a < b {
-                Self::Two([a, b])
-            } else {
-                Self::Two([b, a])
-            };
-        }
-        if count >= EXCLUSIVE_STRIPE_COUNT as u64 {
-            return Self::Many((0..EXCLUSIVE_STRIPE_COUNT).collect());
-        }
-        let mut idxs: Vec<usize> = (first_g..=last_g).map(|g| (g as usize) & mask).collect();
-        idxs.sort_unstable();
-        idxs.dedup();
-        Self::Many(idxs)
-    }
-}
-
-enum HeldStripes {
-    Empty,
-    One(usize),
-    Two([usize; 2]),
-    Many(Vec<usize>),
-}
-
-struct StripeGuard<'a> {
-    table: &'a ExclusiveGranuleTable,
-    held: HeldStripes,
-    /// When `Some((first_granule, last_granule))`, drop invalidates every active
-    /// watch slot in the held stripes whose exact 64-byte granule PA falls
-    /// within `[first_granule, last_granule]` before releasing the stripe locks.
-    invalidate_granules: Option<(u64, u64)>,
-}
-
-impl Drop for StripeGuard<'_> {
-    fn drop(&mut self) {
-        let invalidate = |idx: usize| {
-            let stripe = &self.table.stripes[idx];
-            if let Some((first_granule, last_granule)) = self.invalidate_granules {
-                stripe.invalidate_range_locked(first_granule, last_granule);
-            }
-            stripe.lock.store(false, HostOrdering::Release);
-        };
-        match &self.held {
-            HeldStripes::Empty => {}
-            HeldStripes::One(idx) => invalidate(*idx),
-            HeldStripes::Two([i0, i1]) => {
-                invalidate(*i1);
-                invalidate(*i0);
-            }
-            HeldStripes::Many(entries) => {
-                for &idx in entries.iter().rev() {
-                    invalidate(idx);
-                }
-            }
-        }
-    }
-}
-
-/// One active 64-byte granule reservation slot inside an [`ExclusiveStripe`].
-///
-/// Accessed exclusively while the owning stripe's `lock` is held, using
-/// `Relaxed` atomics so `carrick-softcpu-aarch64` stays `#![forbid(unsafe_code)]`
-/// and `loom`-verifiable.
-#[derive(Debug)]
-struct GranuleWatchSlot {
-    /// Aligned 64-byte granule PA (`pa & EXCLUSIVE_GRANULE_MASK`), valid iff
-    /// `ticket != 0`.
-    granule: AtomicU64,
-    /// Non-zero monotonic ticket within the stripe; `0` means vacant/invalidated.
-    ticket: AtomicU64,
-}
-
-impl GranuleWatchSlot {
-    fn new() -> Self {
-        Self {
-            granule: AtomicU64::new(0),
-            ticket: AtomicU64::new(0),
-        }
-    }
-}
-
-/// One hash stripe of [`ExclusiveGranuleTable`]: mutual exclusion for all
-/// guest accesses hashing to this stripe plus a fixed bank of exact-granule
-/// reservation watches so writes to a different granule (`+64 KiB`) never
-/// alias or revoke an unrelated open reservation.
-#[derive(Debug)]
-struct ExclusiveStripe {
-    lock: AtomicBool,
-    next_ticket: AtomicU64,
-    evict_cursor: AtomicU64,
-    watches: [GranuleWatchSlot; EXCLUSIVE_WATCH_SLOTS],
-}
-
-impl ExclusiveStripe {
-    fn new() -> Self {
-        Self {
-            lock: AtomicBool::new(false),
-            next_ticket: AtomicU64::new(0),
-            evict_cursor: AtomicU64::new(0),
-            watches: core::array::from_fn(|_| GranuleWatchSlot::new()),
-        }
-    }
-
-    fn acquire_watch_locked(&self, granule: u64) -> (u8, u64) {
-        let mut vacant = None;
-        for (slot, watch) in self.watches.iter().enumerate() {
-            let ticket = watch.ticket.load(HostOrdering::Relaxed);
-            if ticket != 0 {
-                if watch.granule.load(HostOrdering::Relaxed) == granule {
-                    return (slot as u8, ticket);
-                }
-            } else if vacant.is_none() {
-                vacant = Some(slot);
-            }
-        }
-        let slot = match vacant {
-            Some(slot) => slot,
-            None => {
-                let cursor = self.evict_cursor.load(HostOrdering::Relaxed);
-                self.evict_cursor
-                    .store(cursor.wrapping_add(1), HostOrdering::Relaxed);
-                (cursor as usize) % EXCLUSIVE_WATCH_SLOTS
-            }
-        };
-        let next = self.next_ticket.load(HostOrdering::Relaxed).wrapping_add(1);
-        let ticket = if next == 0 { 1 } else { next };
-        self.next_ticket.store(ticket, HostOrdering::Relaxed);
-        self.watches[slot]
-            .granule
-            .store(granule, HostOrdering::Relaxed);
-        self.watches[slot]
-            .ticket
-            .store(ticket, HostOrdering::Relaxed);
-        (slot as u8, ticket)
-    }
-
-    fn invalidate_range_locked(&self, first_granule: u64, last_granule: u64) {
-        for watch in &self.watches {
-            if watch.ticket.load(HostOrdering::Relaxed) != 0 {
-                let g = watch.granule.load(HostOrdering::Relaxed);
-                if g >= first_granule && g <= last_granule {
-                    watch.ticket.store(0, HostOrdering::Relaxed);
-                }
-            }
-        }
-    }
-}
-
-/// Shared striped 64-byte granule monitor and mutual-exclusion table
-/// (Arm ARM DDI 0487 B2.9.4 Global Exclusive Monitor).
-///
-/// Every stripe holds a mutual-exclusion lock plus a bank of exact-granule
-/// reservation watches keyed by aligned 64-byte physical granule PA and a
-/// monotonic non-zero ticket. Any write to `[pa, pa + len)` acquires every
-/// touched stripe in ascending index order and invalidates ONLY active watches
-/// whose granule PA falls within `[first_granule, last_granule]`:
-/// - Writes to the same 64-byte granule (including A→A, A→B→A, and writes to
-///   other words in the same 64-byte granule) always invalidate the watch.
-/// - Writes to a different 64-byte granule that hashes to the same stripe
-///   (e.g. `+64 KiB`) leave the watch untouched and never cause false `STLXR`
-///   failures or livelock under a continuous unrelated writer.
-///
-/// Each table owns a unique non-zero identity and cannot be cloned, so
-/// [`ExclusiveToken`] proofs minted by one table can never commit in another:
-///
-/// ```compile_fail,E0599
-/// use carrick_softcpu_aarch64::handler::ExclusiveGranuleTable;
-/// let table = ExclusiveGranuleTable::new();
-/// let _ = table.clone();
-/// ```
-#[derive(Debug)]
-pub struct ExclusiveGranuleTable {
-    id: core::num::NonZeroU64,
-    stripes: Box<[ExclusiveStripe]>,
-}
-
-impl Default for ExclusiveGranuleTable {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ExclusiveGranuleTable {
-    #[must_use]
-    pub fn new() -> Self {
-        let mut stripes = Vec::with_capacity(EXCLUSIVE_STRIPE_COUNT);
-        for _ in 0..EXCLUSIVE_STRIPE_COUNT {
-            stripes.push(ExclusiveStripe::new());
-        }
-        Self {
-            id: next_exclusive_table_id(),
-            stripes: stripes.into_boxed_slice(),
-        }
-    }
-
-    #[inline]
-    const fn stripe_index(pa: u64) -> usize {
-        ((pa >> EXCLUSIVE_GRANULE_SHIFT) as usize) & (EXCLUSIVE_STRIPE_COUNT - 1)
-    }
-
-    #[inline]
-    const fn granule_range(pa: u64, len: usize) -> Option<(u64, u64)> {
-        if len == 0 {
-            return None;
-        }
-        let first = pa & EXCLUSIVE_GRANULE_MASK;
-        let last = pa.saturating_add(len as u64 - 1) & EXCLUSIVE_GRANULE_MASK;
-        Some((first, last))
-    }
-
-    fn lock_stripe(&self, idx: usize) {
-        let lock = &self.stripes[idx].lock;
-        while lock
-            .compare_exchange_weak(false, true, HostOrdering::Acquire, HostOrdering::Relaxed)
-            .is_err()
-        {
-            while lock.load(HostOrdering::Relaxed) {
-                exclusive_spin_hint();
-            }
-        }
-    }
-
-    fn lock_range(&self, pa: u64, len: usize) -> StripeGuard<'_> {
-        let held = match StripeLockSet::for_range(pa, len) {
-            StripeLockSet::Empty => HeldStripes::Empty,
-            StripeLockSet::One(idx) => {
-                self.lock_stripe(idx);
-                HeldStripes::One(idx)
-            }
-            StripeLockSet::Two([i0, i1]) => {
-                self.lock_stripe(i0);
-                self.lock_stripe(i1);
-                HeldStripes::Two([i0, i1])
-            }
-            StripeLockSet::Many(idxs) => {
-                let mut locked = Vec::with_capacity(idxs.len());
-                for idx in idxs {
-                    self.lock_stripe(idx);
-                    locked.push(idx);
-                }
-                HeldStripes::Many(locked)
-            }
-        };
-        StripeGuard {
-            table: self,
-            held,
-            invalidate_granules: None,
-        }
-    }
-
-    /// Perform a `LoadExclusive` of `shape` at guest physical `pa`, reading
-    /// it in place from `frame`, the provider-vouched host backing of `pa`'s
-    /// frame: under the 64-byte granule's stripe lock, register the
-    /// exact-granule watch, read, and return the value read with the
-    /// [`ExclusiveToken`] bound to `(table, granule, slot, ticket)`.
-    ///
-    /// This is the only way to mint a committable token, and the read that
-    /// earns it runs here, in the owning crate, never in a caller closure.
-    /// It refuses (`None`, with no watch registered) a `frame` that does not
-    /// back `pa`, and an access that is not naturally aligned in it. Only the
-    /// memory provider can build an [`ExclusiveFrame`] (its constructor is
-    /// `unsafe`), so safe code cannot hand in a buffer of its own. The
-    /// closure entry that handed out the token is gone:
-    ///
-    /// ```compile_fail,E0599
-    /// use carrick_softcpu_aarch64::handler::ExclusiveGranuleTable;
-    /// let table = ExclusiveGranuleTable::new();
-    /// let token = table.with_read_lock(0x1000, |token| token);
-    /// ```
-    ///
-    /// and so is the public view a caller could build over its own atomic:
-    ///
-    /// ```compile_fail,E0603
-    /// use carrick_softcpu_aarch64::handler::ExclusiveView;
-    /// ```
-    #[must_use]
-    pub fn exclusive_load(
-        &self,
-        pa: u64,
-        frame: &ExclusiveFrame<'_>,
-        shape: ExclusiveShape,
-    ) -> Option<(ExclusiveValue, ExclusiveToken)> {
-        if frame.frame().raw() != pa & !PAGE_OFFSET_MASK {
-            return None;
-        }
-        let view = ExclusiveView::of(frame, (pa & PAGE_OFFSET_MASK) as usize, shape)?;
-        Some(self.exclusive_load_locked(pa, || view.read()))
-    }
-
-    /// The `LoadExclusive` critical section: `read` runs under the granule's
-    /// stripe lock, after the watch is registered, and the token is minted
-    /// here. Private, so only this crate's reads earn a token; the loom models
-    /// drive it with an instrumented read.
-    fn exclusive_load_locked<V>(&self, pa: u64, read: impl FnOnce() -> V) -> (V, ExclusiveToken) {
-        let granule = pa & EXCLUSIVE_GRANULE_MASK;
-        let idx = Self::stripe_index(granule);
-        self.lock_stripe(idx);
-        let _guard = StripeGuard {
-            table: self,
-            held: HeldStripes::One(idx),
-            invalidate_granules: None,
-        };
-        let (slot, ticket) = self.stripes[idx].acquire_watch_locked(granule);
-        let value = read();
-        (
-            value,
-            ExclusiveToken(ExclusiveTokenInner::Granule {
-                table_id: self.id,
-                granule,
-                ticket,
-                slot,
-            }),
-        )
-    }
-
-    /// Acquire every granule stripe covering `[pa, pa + len)` in ascending
-    /// order for a synchronized read, releasing without invalidating watches.
-    pub fn with_read_range<R>(&self, pa: u64, len: usize, f: impl FnOnce() -> R) -> R {
-        let _guard = self.lock_range(pa, len);
-        f()
-    }
-
-    /// Acquire every granule stripe covering `[pa, pa + len)` in ascending
-    /// order for a write. Invalidates exact-granule watches overlapping
-    /// `[pa, pa + len)` iff `f` returns `Ok`; on `Err` or panic, unlocks
-    /// without invalidating any watch.
-    pub fn with_write_range<R, E>(
-        &self,
-        pa: u64,
-        len: usize,
-        f: impl FnOnce() -> Result<R, E>,
-    ) -> Result<R, E> {
-        let mut guard = self.lock_range(pa, len);
-        let value = f()?;
-        guard.invalidate_granules = Self::granule_range(pa, len);
-        Ok(value)
-    }
-
-    /// Invalidate exact-granule watches overlapping `[pa, pa + len)` (used
-    /// after a host-shared ABI atomic write so any guest monitor observing
-    /// those granules is invalidated).
-    pub fn bump_write_range(&self, pa: u64, len: usize) {
-        let mut guard = self.lock_range(pa, len);
-        guard.invalidate_granules = Self::granule_range(pa, len);
-    }
-
-    /// Attempt to commit a `StoreExclusive` at `pa` under linear `token`.
-    ///
-    /// Returns `Ok(None)` without calling `f` or mutating table state if
-    /// `token` is unprovable, belongs to a different [`ExclusiveGranuleTable`],
-    /// if `pa`'s 64-byte granule does not match `token`, or if ANY observer
-    /// wrote ANY byte in that exact 64-byte granule since `token` was minted
-    /// (including A→B→A and writes to another word in the granule).
-    /// Otherwise holds exclusive mutual exclusion on the granule's stripe while
-    /// `f` runs, invalidating the granule watch iff `f` returns `Ok`.
-    pub fn try_exclusive_commit<R, E>(
-        &self,
-        pa: u64,
-        token: ExclusiveToken,
-        f: impl FnOnce() -> Result<R, E>,
-    ) -> Result<Option<R>, E> {
-        let ExclusiveTokenInner::Granule {
-            table_id,
-            granule,
-            ticket,
-            slot,
-        } = token.0
-        else {
-            return Ok(None);
-        };
-        let target_granule = pa & EXCLUSIVE_GRANULE_MASK;
-        let slot_idx = usize::from(slot);
-        if table_id != self.id
-            || target_granule != granule
-            || slot_idx >= EXCLUSIVE_WATCH_SLOTS
-            || ticket == 0
-        {
-            return Ok(None);
-        }
-        let idx = Self::stripe_index(granule);
-        self.lock_stripe(idx);
-        let mut guard = StripeGuard {
-            table: self,
-            held: HeldStripes::One(idx),
-            invalidate_granules: None,
-        };
-        let watch = &self.stripes[idx].watches[slot_idx];
-        if watch.ticket.load(HostOrdering::Relaxed) != ticket
-            || watch.granule.load(HostOrdering::Relaxed) != granule
-        {
-            return Ok(None);
-        }
-        let value = f()?;
-        guard.invalidate_granules = Some((granule, granule));
-        Ok(Some(value))
-    }
-}
-
-const PAGE_OFFSET_MASK: u64 = 0xfff;
-
-/// Same-width atomic views of the guest bytes a `LoadExclusive` reads, taken
-/// from a provider-vouched [`ExclusiveFrame`]: a 4-byte read stays an
-/// `AtomicU32` access, as the host's shared futex word is, and a pair reads
-/// two distinct halves, never one wider access. Private: only
-/// [`ExclusiveGranuleTable::exclusive_load`] builds one.
-#[derive(Debug, Clone, Copy)]
-enum ExclusiveView<'a> {
-    U8(&'a core::sync::atomic::AtomicU8),
-    U16(&'a core::sync::atomic::AtomicU16),
-    U32(&'a core::sync::atomic::AtomicU32),
-    U64(&'a core::sync::atomic::AtomicU64),
-    PairU64(
-        &'a core::sync::atomic::AtomicU32,
-        &'a core::sync::atomic::AtomicU32,
-    ),
-    PairU128(
-        &'a core::sync::atomic::AtomicU64,
-        &'a core::sync::atomic::AtomicU64,
-    ),
-}
-
-impl<'a> ExclusiveView<'a> {
-    /// The view of `shape` at `offset` in `frame`, when it is in the page and
-    /// naturally aligned.
-    fn of(frame: &'a ExclusiveFrame<'_>, offset: usize, shape: ExclusiveShape) -> Option<Self> {
-        Some(match shape {
-            ExclusiveShape::Scalar(AtomicWidth::U8) => Self::U8(frame.u8_at(offset)?),
-            ExclusiveShape::Scalar(AtomicWidth::U16) => Self::U16(frame.u16_at(offset)?),
-            ExclusiveShape::Scalar(AtomicWidth::U32) => Self::U32(frame.u32_at(offset)?),
-            ExclusiveShape::Scalar(AtomicWidth::U64) => Self::U64(frame.u64_at(offset)?),
-            ExclusiveShape::PairU64 if offset.is_multiple_of(8) => {
-                Self::PairU64(frame.u32_at(offset)?, frame.u32_at(offset + 4)?)
-            }
-            ExclusiveShape::PairU128 if offset.is_multiple_of(16) => {
-                Self::PairU128(frame.u64_at(offset)?, frame.u64_at(offset + 8)?)
-            }
-            ExclusiveShape::PairU64 | ExclusiveShape::PairU128 => return None,
-        })
-    }
-
-    /// Relaxed loads: the caller holds the stripe lock, whose acquire orders
-    /// them after every table write to the granule.
-    fn read(self) -> ExclusiveValue {
-        use core::sync::atomic::Ordering::Relaxed;
-        match self {
-            Self::U8(v) => ExclusiveValue::Scalar(u64::from(v.load(Relaxed))),
-            Self::U16(v) => ExclusiveValue::Scalar(u64::from(v.load(Relaxed))),
-            Self::U32(v) => ExclusiveValue::Scalar(u64::from(v.load(Relaxed))),
-            Self::U64(v) => ExclusiveValue::Scalar(v.load(Relaxed)),
-            Self::PairU64(lo, hi) => ExclusiveValue::PairU64(lo.load(Relaxed), hi.load(Relaxed)),
-            Self::PairU128(lo, hi) => ExclusiveValue::PairU128(lo.load(Relaxed), hi.load(Relaxed)),
-        }
-    }
 }
 
 /// Guest memory as the handlers see it. Little-endian data. Addresses are
@@ -856,17 +280,15 @@ pub trait GuestMemory {
         Ok(old)
     }
 
-    /// Load-Exclusive (`LDXR`/`LDAXR`/`LDXP`/`LDAXP`) returning the loaded
-    /// value and an unforgeable [`ExclusiveToken`] bound to the 64-byte granule
-    /// generation. Defaults fail closed (`ExclusiveToken::unprovable()`) so
-    /// providers that do not wire an [`ExclusiveGranuleTable`] never silently
-    /// fall back to value-CAS.
+    /// Load-Exclusive (`LDXR`/`LDAXR`/`LDXP`/`LDAXP`), for a window that the engine couldn't copy as it is. Memory
+    /// that several CPUs share serves it only while this CPU is alone, and refuses with
+    /// [`ExclusiveRefusal::NotAlone`] otherwise.
     fn exclusive_load(
         &mut self,
         address: VirtualAddress,
         shape: ExclusiveShape,
         ordering: AtomicOrdering,
-    ) -> Result<(ExclusiveValue, ExclusiveToken), MemoryFault> {
+    ) -> Result<ExclusiveValue, ExclusiveRefusal> {
         let value = match shape {
             ExclusiveShape::Scalar(width) => {
                 ExclusiveValue::Scalar(self.atomic_load(address, width, ordering)?)
@@ -890,16 +312,14 @@ pub trait GuestMemory {
                 ExclusiveValue::PairU128(lo, hi)
             }
         };
-        Ok((value, ExclusiveToken::unprovable()))
+        Ok(value)
     }
 
-    /// Store-Exclusive (`STXR`/`STLXR`/`STXP`/`STLXP`) committing `value` iff
-    /// `token` still matches the 64-byte granule generation with zero
-    /// intervening observer writes. Defaults fail closed (`Ok(false)`).
+    /// Store-Exclusive (`STXR`/`STLXR`/`STXP`/`STLXP`), if the CPU has been alone since its load-exclusive. False
+    /// means that it stored nothing, which the architecture always allows.
     fn exclusive_store(
         &mut self,
         _address: VirtualAddress,
-        _token: ExclusiveToken,
         _shape: ExclusiveShape,
         _value: ExclusiveValue,
         _ordering: AtomicOrdering,
@@ -915,49 +335,11 @@ pub trait GuestMemory {
         self.read(address, bytes)
     }
 
-    /// Resolve one 4 KiB guest-physical RAM frame to a lifetime-bound,
-    /// non-`Copy`, permission-typed [`carrick_softmmu::InlineRamPage`] tied
-    /// directly to `&self`.
-    ///
-    /// Borrowing `&self` ensures safe code cannot unmap, re-protect, or drop
-    /// `self` while the returned loan exists. For exclusive dispatcher runs
-    /// that also mutate guest memory (`read`/`write`/`mark_code_page`),
-    /// providers expose pinned run-scoped loans through
-    /// [`Self::enter_inline_run`] / [`InlineRunMemory::inline_ram_page_for_run`].
-    fn inline_ram_page(
-        &self,
-        _frame: FrameGpa,
-        _writable: bool,
-    ) -> Option<carrick_softmmu::InlineRamPage<'_>> {
-        None
-    }
-
-    /// Enter an exclusive dispatch run over `&mut self` with a rank-2 scoped
-    /// [`InlineRunMemory<'run>`] view whose lifetime `'run` strictly confines
-    /// any pinned [`carrick_softmmu::InlineRamPage<'run>`] loans to the body
-    /// of `f`.
-    ///
-    /// Default wraps `&mut self` in an unpinned view whose
-    /// [`InlineRunMemory::inline_ram_page_for_run`] returns `None`. Audited
-    /// stage-2 providers (`SoftStage2`, `SoftMemory`) override this with a
-    /// private run view that holds `&'run mut Self` exclusively and exposes no
-    /// unmap or permission-downgrade methods during `'run`.
-    fn enter_inline_run<R>(
-        &mut self,
-        f: impl for<'a, 'run> FnOnce(&'a mut (dyn InlineRunMemory<'run> + 'a)) -> R,
-    ) -> R
-    where
-        Self: Sized,
-    {
-        let mut view = UnpinnedRunView(self);
-        f(&mut view)
-    }
-
     /// Identify the inventory whose code generations stay valid across
     /// dispatcher calls. The dispatcher still rechecks the execute mapping
     /// and frame generation at every cold entry. Memory without this
     /// guarantee keeps residency scoped to one dispatcher call.
-    fn code_cache_domain(&self) -> Option<carrick_softmmu::ExtentTableId> {
+    fn code_cache_domain(&self) -> Option<MachineId> {
         None
     }
 
@@ -997,11 +379,8 @@ pub trait GuestMemory {
         Ok(false)
     }
 
-    /// Activate tracking for a frame before publishing a resident block.
-    /// Owners that already track every frame can return the current generation.
-    fn mark_code_page(&mut self, frame: FrameGpa) -> Option<CodeGeneration> {
-        self.code_generation(frame)
-    }
+    /// `IC IALLU` and `IC IALLUIS`: no translation of any page is good any more, on any CPU.
+    fn invalidate_all_code(&mut self) {}
 
     /// Whether this provider serves one local stage-1 seat for the duration
     /// of a dispatcher run. Shared providers must leave this disabled until
@@ -1027,7 +406,7 @@ pub trait GuestMemory {
     {
         mmu::walk(cpu, self, va.raw(), access, class).map(|leaf| {
             (
-                Gpa::from_frame_gpa(leaf.output()),
+                Gpa(leaf.output().raw()),
                 Stage1MemoryType::from_mair(cpu.el1.mair.0, leaf.attr_index()),
             )
         })
@@ -1054,269 +433,18 @@ pub trait GuestMemory {
     fn record_stage1_walk(&mut self) {}
 }
 
-/// Guest-memory view active for one rank-2 exclusive dispatch run `'run`
-/// entered through [`GuestMemory::enter_inline_run`].
-///
-/// Deliberately does **not** extend [`GuestMemory`] and exposes **no**
-/// `mark_code_page`, unmap, permission-downgrade, or drop operations. Because
-/// `'run` is universally quantified (`for<'run>`) and nothing reachable through
-/// `InlineRunMemory<'run>` can unmap a frame, downgrade stage-2 permissions,
-/// or transition a writable non-code frame into a code-tracked frame, every
-/// [`carrick_softmmu::InlineRamPage<'run>`] returned by
-/// [`Self::inline_ram_page_for_run`] remains valid for the entire run `'run`
-/// and can never escape the closure or outlive a code-page transition.
-pub trait InlineRunMemory<'run> {
-    fn read(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault>;
-    fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault>;
-
-    fn atomic_load(
-        &mut self,
-        address: VirtualAddress,
-        width: AtomicWidth,
-        _ordering: AtomicOrdering,
-    ) -> Result<u64, MemoryFault> {
-        let mut bytes = [0u8; 8];
-        self.read(address, &mut bytes[..width.bytes()])?;
-        Ok(u64::from_le_bytes(bytes))
-    }
-
-    fn atomic_store(
-        &mut self,
-        address: VirtualAddress,
-        width: AtomicWidth,
-        value: u64,
-        _ordering: AtomicOrdering,
-    ) -> Result<(), MemoryFault> {
-        self.write(address, &value.to_le_bytes()[..width.bytes()])
-    }
-
-    fn atomic_compare_exchange_value(
-        &mut self,
-        address: VirtualAddress,
-        width: AtomicWidth,
-        expected: u64,
-        desired: u64,
-        _success: AtomicOrdering,
-        _failure: AtomicOrdering,
-    ) -> Result<u64, MemoryFault> {
-        let current = self.atomic_load(address, width, AtomicOrdering::Relaxed)?;
-        if current == (expected & width.mask()) {
-            self.atomic_store(address, width, desired, AtomicOrdering::Relaxed)?;
-        }
-        Ok(current)
-    }
-
-    fn atomic_rmw(
-        &mut self,
-        address: VirtualAddress,
-        width: AtomicWidth,
-        op: AtomicRmwOp,
-        operand: u64,
-        _ordering: AtomicOrdering,
-    ) -> Result<u64, MemoryFault> {
-        let old = self.atomic_load(address, width, AtomicOrdering::Relaxed)?;
-        let next = apply_atomic_rmw(width, op, old, operand);
-        self.atomic_store(address, width, next, AtomicOrdering::Relaxed)?;
-        Ok(old)
-    }
-
-    fn exclusive_load(
-        &mut self,
-        address: VirtualAddress,
-        shape: ExclusiveShape,
-        ordering: AtomicOrdering,
-    ) -> Result<(ExclusiveValue, ExclusiveToken), MemoryFault> {
-        let value = match shape {
-            ExclusiveShape::Scalar(width) => {
-                ExclusiveValue::Scalar(self.atomic_load(address, width, ordering)?)
-            }
-            ExclusiveShape::PairU64 => {
-                let lo = self.atomic_load(address, AtomicWidth::U32, ordering)? as u32;
-                let hi = self.atomic_load(
-                    VirtualAddress(address.0.wrapping_add(4)),
-                    AtomicWidth::U32,
-                    ordering,
-                )? as u32;
-                ExclusiveValue::PairU64(lo, hi)
-            }
-            ExclusiveShape::PairU128 => {
-                let lo = self.atomic_load(address, AtomicWidth::U64, ordering)?;
-                let hi = self.atomic_load(
-                    VirtualAddress(address.0.wrapping_add(8)),
-                    AtomicWidth::U64,
-                    ordering,
-                )?;
-                ExclusiveValue::PairU128(lo, hi)
-            }
-        };
-        Ok((value, ExclusiveToken::unprovable()))
-    }
-
-    fn exclusive_store(
-        &mut self,
-        _address: VirtualAddress,
-        _token: ExclusiveToken,
-        _shape: ExclusiveShape,
-        _value: ExclusiveValue,
-        _ordering: AtomicOrdering,
-    ) -> Result<bool, MemoryFault> {
-        Ok(false)
-    }
-
-    fn fetch(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
-        self.read(address, bytes)
-    }
-
-    fn code_cache_domain(&self) -> Option<carrick_softmmu::ExtentTableId> {
+/// Memory that the dispatcher runs over. `'ram` is how long its pages stay where they are.
+pub trait RunMemory<'ram>: GuestMemory {
+    /// The host's page behind one guest page, for translated code to use without asking again. None means that each
+    /// access comes to the handler.
+    fn inline_ram_page(&self, _frame: FrameGpa, _writable: bool) -> Option<InlineRamPage<'ram>> {
         None
     }
 
-    fn code_epoch(&self) -> u64 {
-        0
-    }
-
-    fn tlb_generation(&self) -> u64 {
-        0
-    }
-
-    fn record_tlbi(&mut self) {}
-
-    fn code_generation(&self, _frame: FrameGpa) -> Option<CodeGeneration> {
-        None
-    }
-
-    fn invalidate_code_frame(&mut self, _frame: FrameGpa) -> Result<bool, MemoryFault> {
-        Ok(false)
-    }
-
-    fn stage1_is_local(&self) -> bool {
+    /// Must the CPU stop before its next block? Because another one wants to be alone, or because this one has run a
+    /// `TLBI` or an `IC` that the others must hear of first.
+    fn must_go_out(&self) -> bool {
         false
-    }
-
-    fn record_stage1_walk(&mut self) {}
-
-    /// Resolve one 4 KiB RAM frame into a pinned loan valid for the entire
-    /// rank-2 run `'run`, or `None` when stage-2 lacks the requested
-    /// permission, the frame is code-tracked on a write request, or the
-    /// provider does not pin RAM across runs.
-    fn inline_ram_page_for_run(
-        &self,
-        _frame: FrameGpa,
-        _writable: bool,
-    ) -> Option<carrick_softmmu::InlineRamPage<'run>> {
-        None
-    }
-}
-
-pub(crate) struct UnpinnedRunView<'a, M: ?Sized>(pub(crate) &'a mut M);
-
-impl<M: GuestMemory + ?Sized> InlineRunMemory<'_> for UnpinnedRunView<'_, M> {
-    fn read(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
-        self.0.read(address, bytes)
-    }
-
-    fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
-        self.0.write(address, bytes)
-    }
-
-    fn atomic_load(
-        &mut self,
-        address: VirtualAddress,
-        width: AtomicWidth,
-        ordering: AtomicOrdering,
-    ) -> Result<u64, MemoryFault> {
-        self.0.atomic_load(address, width, ordering)
-    }
-
-    fn atomic_store(
-        &mut self,
-        address: VirtualAddress,
-        width: AtomicWidth,
-        value: u64,
-        ordering: AtomicOrdering,
-    ) -> Result<(), MemoryFault> {
-        self.0.atomic_store(address, width, value, ordering)
-    }
-
-    fn atomic_compare_exchange_value(
-        &mut self,
-        address: VirtualAddress,
-        width: AtomicWidth,
-        expected: u64,
-        desired: u64,
-        success: AtomicOrdering,
-        failure: AtomicOrdering,
-    ) -> Result<u64, MemoryFault> {
-        self.0
-            .atomic_compare_exchange_value(address, width, expected, desired, success, failure)
-    }
-
-    fn atomic_rmw(
-        &mut self,
-        address: VirtualAddress,
-        width: AtomicWidth,
-        op: AtomicRmwOp,
-        operand: u64,
-        ordering: AtomicOrdering,
-    ) -> Result<u64, MemoryFault> {
-        self.0.atomic_rmw(address, width, op, operand, ordering)
-    }
-
-    fn exclusive_load(
-        &mut self,
-        address: VirtualAddress,
-        shape: ExclusiveShape,
-        ordering: AtomicOrdering,
-    ) -> Result<(ExclusiveValue, ExclusiveToken), MemoryFault> {
-        self.0.exclusive_load(address, shape, ordering)
-    }
-
-    fn exclusive_store(
-        &mut self,
-        address: VirtualAddress,
-        token: ExclusiveToken,
-        shape: ExclusiveShape,
-        value: ExclusiveValue,
-        ordering: AtomicOrdering,
-    ) -> Result<bool, MemoryFault> {
-        self.0
-            .exclusive_store(address, token, shape, value, ordering)
-    }
-
-    fn fetch(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
-        self.0.fetch(address, bytes)
-    }
-
-    fn code_cache_domain(&self) -> Option<carrick_softmmu::ExtentTableId> {
-        self.0.code_cache_domain()
-    }
-
-    fn code_epoch(&self) -> u64 {
-        self.0.code_epoch()
-    }
-
-    fn tlb_generation(&self) -> u64 {
-        self.0.tlb_generation()
-    }
-
-    fn record_tlbi(&mut self) {
-        self.0.record_tlbi();
-    }
-
-    fn code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
-        self.0.code_generation(frame)
-    }
-
-    fn invalidate_code_frame(&mut self, frame: FrameGpa) -> Result<bool, MemoryFault> {
-        self.0.invalidate_code_frame(frame)
-    }
-
-    fn stage1_is_local(&self) -> bool {
-        self.0.stage1_is_local()
-    }
-
-    fn record_stage1_walk(&mut self) {
-        self.0.record_stage1_walk();
     }
 }
 
@@ -1325,27 +453,15 @@ struct ExclusiveReservation {
     va: u64,
     pa: u64,
     shape: ExclusiveShape,
-    token: ExclusiveToken,
 }
 
-/// The virtual per-CPU exclusive monitor (Arm ARM DDI 0487 B2.9.2 local
-/// monitor): records the guest VA, translated physical address, access shape,
-/// and linear [`ExclusiveToken`] minted by the provider's
-/// [`ExclusiveGranuleTable`] so `StoreExclusive` commits iff no observer wrote
-/// any byte in the 64-byte Exclusives Reservation Granule in between.
-///
-/// The monitor owns a linear [`ExclusiveToken`] and cannot be cloned or copied
-/// to duplicate an open reservation:
-///
-/// ```compile_fail,E0599
-/// use carrick_softcpu_aarch64::handler::ExclusiveMonitor;
-/// let monitor = ExclusiveMonitor::default();
-/// let _ = monitor.clone();
-/// ```
+/// The CPU's own note of an open load-exclusive (Arm ARM DDI 0487 B2.9.2, local monitor), for a window that runs in
+/// Rust. The windows that the engine copies as they are use the host's monitor. While a note is open the CPU is alone,
+/// so nobody else can have stored there.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ExclusiveMonitor {
     reservation: Option<ExclusiveReservation>,
-    /// Spike #4398: the next load-exclusive takes the handler.
+    /// The next load-exclusive takes the handler.
     pub(crate) whole_window: bool,
 }
 
@@ -1404,6 +520,8 @@ pub enum Event {
     /// Not retired: the stage-1 walk could not run (descriptor memory
     /// refused, or translation enabled under an unadmitted TCR_EL1).
     Translation(Stage1Error),
+    /// Not retired: a load-exclusive that needs the other CPUs stopped ([`ExclusiveRefusal::NotAlone`]).
+    NotAlone,
     /// Not retired: decoded, but not implemented by this slice.
     Unsupported,
 }
@@ -1656,6 +774,9 @@ pub fn execute(
             ..
         }) => {
             // B2.3.4: the next guest fetch must occur after this boundary.
+            // The dispatcher asks for the code's version now, which is a load. What the guest loaded before it, such as
+            // a flag that says "the code is new", has to come first.
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
             next(cpu);
             Outcome::Continue
         }
@@ -1736,6 +857,7 @@ fn finish_memory(cpu: &mut CpuState, result: Result<Option<()>, MemoryAccessErro
         }
         Ok(None) => Outcome::Event(Event::Unsupported),
         Err(MemoryAccessError::Provider(fault)) => Outcome::Event(Event::MemoryFault(fault)),
+        Err(MemoryAccessError::NotAlone) => Outcome::Event(Event::NotAlone),
         Err(MemoryAccessError::Alignment { access, address }) => {
             enter_memory_exception(cpu, Some(Exception::Alignment { access, address }))
         }
@@ -2024,6 +1146,7 @@ fn set_memory_register(
 
 enum MemoryAccessError {
     Provider(MemoryFault),
+    NotAlone,
     Alignment {
         access: DataAccess,
         address: VirtualAddress,
@@ -2035,6 +1158,15 @@ enum MemoryAccessError {
 impl From<MemoryFault> for MemoryAccessError {
     fn from(fault: MemoryFault) -> Self {
         Self::Provider(fault)
+    }
+}
+
+impl From<ExclusiveRefusal> for MemoryAccessError {
+    fn from(refusal: ExclusiveRefusal) -> Self {
+        match refusal {
+            ExclusiveRefusal::NotAlone => Self::NotAlone,
+            ExclusiveRefusal::Memory(fault) => Self::Provider(fault),
+        }
     }
 }
 
@@ -2325,8 +1457,7 @@ fn memory_operation(
                         (Some(_), AtomicWidth::U64) => ExclusiveShape::PairU128,
                         (Some(_), _) => return Ok(None),
                     };
-                    let (value, token) =
-                        memory.exclusive_load(VirtualAddress(pa), shape, ordering)?;
+                    let value = memory.exclusive_load(VirtualAddress(pa), shape, ordering)?;
                     match (t.second, value) {
                         (None, ExclusiveValue::Scalar(val)) => set_operand(cpu, t.first, val),
                         (Some(second), ExclusiveValue::PairU64(lo, hi)) => {
@@ -2343,7 +1474,6 @@ fn memory_operation(
                         va: address,
                         pa,
                         shape,
-                        token,
                     });
                 }
                 AtomicTransferKind::StoreExclusive { release, status } => {
@@ -2384,10 +1514,9 @@ fn memory_operation(
                                 }
                                 _ => return Ok(None),
                             };
-                            if let Some(res) = monitor.reservation.take() {
+                            if monitor.reservation.take().is_some() {
                                 memory.exclusive_store(
                                     VirtualAddress(pa),
-                                    res.token,
                                     shape,
                                     desired,
                                     success_ord,
@@ -2464,252 +1593,4 @@ fn memory_operation(
         _ => return Ok(None),
     }
     Ok(Some(()))
-}
-
-#[cfg(all(test, feature = "loom"))]
-mod loom_models {
-    use super::*;
-    use loom::sync::{Arc, Mutex};
-    use loom::thread;
-
-    /// Exhaustively verify under Loom that concurrent 128-bit `LDXP`/`STXP`
-    /// (two 64-bit halves under `ExclusiveGranuleTable`) racing against a
-    /// 64-bit upper-word write never overlaps in the critical section
-    /// (`try_lock` succeeds on every interleaving -> strict happens-before,
-    /// zero mixed-size concurrent access) and loses zero updates.
-    #[test]
-    fn loom_pair128_exclusive_vs_u64_peer_is_race_free_and_lossless() {
-        loom::model(|| {
-            let table = Arc::new(ExclusiveGranuleTable::new());
-            let storage = Arc::new(Mutex::new([0u8; 128]));
-
-            let t_peer = Arc::clone(&table);
-            let s_peer = Arc::clone(&storage);
-            let peer = thread::spawn(move || {
-                // Coherent 64-bit increment on upper word (+8) of granule 0.
-                t_peer
-                    .with_write_range(8, 8, || -> Result<(), ()> {
-                        let mut bytes = s_peer
-                            .try_lock()
-                            .expect("DATA RACE: concurrent write inside granule stripe lock");
-                        let hi = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-                        bytes[8..16].copy_from_slice(&hi.wrapping_add(1).to_le_bytes());
-                        Ok(())
-                    })
-                    .unwrap();
-            });
-
-            // Guest 128-bit LDAXP/STLXP retry loop on [0..16] incrementing both
-            // lo (+0) and hi (+8) atomically as two 64-bit halves under the
-            // granule stripe lock.
-            loop {
-                let ((lo, hi), token) = table.exclusive_load_locked(0, || {
-                    let bytes = storage
-                        .try_lock()
-                        .expect("DATA RACE: concurrent read inside granule stripe lock");
-                    let lo = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-                    let hi = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-                    (lo, hi)
-                });
-                let committed = table
-                    .try_exclusive_commit(0, token, || -> Result<(), ()> {
-                        let mut bytes = storage
-                            .try_lock()
-                            .expect("DATA RACE: concurrent STXP inside granule stripe lock");
-                        bytes[0..8].copy_from_slice(&lo.wrapping_add(1).to_le_bytes());
-                        bytes[8..16].copy_from_slice(&hi.wrapping_add(1).to_le_bytes());
-                        Ok(())
-                    })
-                    .unwrap();
-                if committed.is_some() {
-                    break;
-                }
-            }
-
-            peer.join().unwrap();
-            let bytes = storage.try_lock().expect("quiesced after join");
-            let lo = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-            let hi = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-            assert_eq!((lo, hi), (1, 2));
-        });
-    }
-
-    /// Exhaustively verify under Loom that an intervening A->B->A peer write
-    /// and a peer write to another word in the same 64-byte granule ALWAYS
-    /// invalidate `try_exclusive_commit`, while a write to a different granule
-    /// (+64) lets `try_exclusive_commit` succeed.
-    #[test]
-    fn loom_aba_and_same_granule_other_word_always_fail_stxr() {
-        loom::model(|| {
-            let table = Arc::new(ExclusiveGranuleTable::new());
-            let storage = Arc::new(Mutex::new([0u8; 128]));
-
-            // Seed initial value A = 0x11 at offset 0.
-            table
-                .with_write_range(0, 1, || -> Result<(), ()> {
-                    storage.try_lock().expect("seed lock")[0] = 0x11;
-                    Ok(())
-                })
-                .unwrap();
-
-            // Guest LDXRB samples token before peer runs.
-            let (obs, token) =
-                table.exclusive_load_locked(0, || storage.try_lock().expect("read lock")[0]);
-            assert_eq!(obs, 0x11);
-
-            let t_peer = Arc::clone(&table);
-            let s_peer = Arc::clone(&storage);
-            let peer = thread::spawn(move || {
-                // Peer writes A -> B -> A on byte 0.
-                t_peer
-                    .with_write_range(0, 1, || -> Result<(), ()> {
-                        s_peer.try_lock().expect("peer B lock")[0] = 0x22;
-                        Ok(())
-                    })
-                    .unwrap();
-                t_peer
-                    .with_write_range(0, 1, || -> Result<(), ()> {
-                        s_peer.try_lock().expect("peer A lock")[0] = 0x11;
-                        Ok(())
-                    })
-                    .unwrap();
-            });
-            peer.join().unwrap();
-
-            // Guest STXRB MUST fail even though byte 0 is 0x11 again.
-            let committed = table
-                .try_exclusive_commit(0, token, || -> Result<(), ()> {
-                    storage.try_lock().expect("commit lock")[0] = 0xff;
-                    Ok(())
-                })
-                .unwrap();
-            assert!(committed.is_none(), "STXRB must fail after A->B->A");
-            assert_eq!(storage.try_lock().expect("check A")[0], 0x11);
-
-            // Same-granule different-word (+56) must invalidate reservation on 0.
-            let token2 = table.exclusive_load_locked(0, || ()).1;
-            let t_peer2 = Arc::clone(&table);
-            let s_peer2 = Arc::clone(&storage);
-            let peer2 = thread::spawn(move || {
-                t_peer2
-                    .with_write_range(56, 8, || -> Result<(), ()> {
-                        s_peer2.try_lock().expect("same-granule lock")[56..64]
-                            .copy_from_slice(&0xdead_beefu64.to_le_bytes());
-                        Ok(())
-                    })
-                    .unwrap();
-            });
-            peer2.join().unwrap();
-            let committed2 = table
-                .try_exclusive_commit(0, token2, || -> Result<(), ()> {
-                    storage.try_lock().expect("commit2 lock")[0] = 0xee;
-                    Ok(())
-                })
-                .unwrap();
-            assert!(
-                committed2.is_none(),
-                "STXR must fail after same-granule different-word write"
-            );
-
-            // Different granule (+64) must allow commit.
-            let token3 = table.exclusive_load_locked(0, || ()).1;
-            let t_peer3 = Arc::clone(&table);
-            let s_peer3 = Arc::clone(&storage);
-            let peer3 = thread::spawn(move || {
-                t_peer3
-                    .with_write_range(64, 8, || -> Result<(), ()> {
-                        s_peer3.try_lock().expect("other-granule lock")[64..72]
-                            .copy_from_slice(&0xcafe_babeu64.to_le_bytes());
-                        Ok(())
-                    })
-                    .unwrap();
-            });
-            peer3.join().unwrap();
-            let committed3 = table
-                .try_exclusive_commit(0, token3, || -> Result<(), ()> {
-                    storage.try_lock().expect("commit3 lock")[0] = 0x77;
-                    Ok(())
-                })
-                .unwrap();
-            assert!(
-                committed3.is_some(),
-                "STXR must succeed after different-granule write"
-            );
-            assert_eq!(storage.try_lock().expect("check committed")[0], 0x77);
-        });
-    }
-
-    /// P0 #2 loom witness: a concurrent write to a different 64-byte granule
-    /// that aliases the EXACT same stripe (`+ EXCLUSIVE_STRIPE_COUNT * 64`)
-    /// MUST NEVER invalidate an open reservation on granule 0, in any
-    /// interleaving.
-    #[test]
-    fn loom_stripe_aliased_unrelated_granule_never_invalidates_reservation() {
-        loom::model(|| {
-            let table = Arc::new(ExclusiveGranuleTable::new());
-            let alias_pa = (EXCLUSIVE_STRIPE_COUNT as u64) << EXCLUSIVE_GRANULE_SHIFT;
-            assert_eq!(
-                ExclusiveGranuleTable::stripe_index(0),
-                ExclusiveGranuleTable::stripe_index(alias_pa),
-                "test setup must hash both granules to the exact same stripe"
-            );
-
-            let token = table.exclusive_load_locked(0, || ()).1;
-            let t_peer = Arc::clone(&table);
-            let peer = thread::spawn(move || {
-                t_peer
-                    .with_write_range(alias_pa, 8, || -> Result<(), ()> { Ok(()) })
-                    .unwrap();
-            });
-
-            let committed = table
-                .try_exclusive_commit(0, token, || -> Result<u64, ()> { Ok(0xfeed_face) })
-                .unwrap();
-            peer.join().unwrap();
-            assert_eq!(
-                committed,
-                Some(0xfeed_face),
-                "stripe-aliased write to different granule must never fail exclusive commit"
-            );
-        });
-    }
-
-    /// Foreign-table authority witness: an `ExclusiveToken` minted by table A
-    /// must be refused by table B even when table B independently registered
-    /// the exact same granule PA in the same watch slot with the same ticket,
-    /// leaving table B's own watch untouched.
-    #[test]
-    fn loom_foreign_table_exclusive_token_is_refused_without_mutating_target() {
-        loom::model(|| {
-            let table_a = ExclusiveGranuleTable::new();
-            let table_b = ExclusiveGranuleTable::new();
-            let token_a = table_a.exclusive_load_locked(0x1000, || ()).1;
-            let token_b = table_b.exclusive_load_locked(0x1000, || ()).1;
-
-            let mut foreign_called = false;
-            let refused = table_b
-                .try_exclusive_commit(0x1000, token_a, || -> Result<u64, ()> {
-                    foreign_called = true;
-                    Ok(7)
-                })
-                .unwrap();
-            assert_eq!(
-                refused, None,
-                "foreign ExclusiveToken from table A must be refused by table B"
-            );
-            assert!(
-                !foreign_called,
-                "refused foreign ExclusiveToken must not invoke commit closure"
-            );
-
-            let own = table_b
-                .try_exclusive_commit(0x1000, token_b, || -> Result<u64, ()> { Ok(99) })
-                .unwrap();
-            assert_eq!(
-                own,
-                Some(99),
-                "refused foreign token must leave table B's own reservation intact"
-            );
-        });
-    }
 }

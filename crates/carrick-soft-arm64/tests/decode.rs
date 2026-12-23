@@ -1,4 +1,8 @@
-use carrick_softcpu_aarch64::{A64Class, classify};
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use carrick_soft_arm64::{A64Class, classify};
 
 #[test]
 fn census_top_twenty() {
@@ -81,7 +85,7 @@ fn neighboring_unallocated_leaves() {
 
 #[test]
 fn operands_preserve_width_registers_and_operation() {
-    use carrick_softcpu_aarch64::{Decoded, Shift, Unary, Width, decode};
+    use carrick_soft_arm64::{Decoded, Shift, Unary, Width, decode};
     for (sf, width) in [(0, Width::W32), (1 << 31, Width::X64)] {
         for (opcode, expected) in [
             (8, Shift::Lsl),
@@ -166,7 +170,7 @@ fn operands_preserve_width_registers_and_operation() {
 
 #[test]
 fn sys_operands_and_reserved_namespace() {
-    use carrick_softcpu_aarch64::{Decoded, Translation, decode};
+    use carrick_soft_arm64::{Decoded, Translation, decode};
     let forms = [
         (0, 8, 0, Translation::S1E1R),
         (0, 8, 1, Translation::S1E1W),
@@ -203,9 +207,7 @@ fn sys_operands_and_reserved_namespace() {
             }
         }
     }
-    use carrick_softcpu_aarch64::{
-        Instruction, OperandRegister, TlbiOperation, decode_instruction,
-    };
+    use carrick_soft_arm64::{Instruction, OperandRegister, TlbiOperation, decode_instruction};
     for (crm, operations) in [
         (
             3,
@@ -248,7 +250,7 @@ fn sys_operands_and_reserved_namespace() {
 
 #[test]
 fn tlbi_has_one_public_representation() {
-    use carrick_softcpu_aarch64::{Instruction, decode, decode_instruction};
+    use carrick_soft_arm64::{Instruction, decode, decode_instruction};
     for crm in [3, 7] {
         for op2 in [1, 2, 3, 5, 7] {
             for rt in 0..32 {

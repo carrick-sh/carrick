@@ -18,6 +18,7 @@ use crate::{
     RegisterBranch, ScalarMemory, decode_instruction,
 };
 use alloc::vec::Vec;
+use carrick_wire::wrong;
 
 /// How a copy-through word reaches the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +92,9 @@ pub fn classify_instruction(instruction: Instruction) -> InstructionClass {
             kind: BarrierKind::Isb,
             ..
         }) => InstructionClass::Exit(ExitReason::InstructionSynchronization),
+        Instruction::Barrier(_) if wrong!(BarrierDropped) => {
+            InstructionClass::Copy(CopyKind::NoOperation)
+        }
         Instruction::MoveWide(_)
         | Instruction::Bitfield(_)
         | Instruction::Extract(_)
@@ -151,7 +155,7 @@ pub fn classify_instruction(instruction: Instruction) -> InstructionClass {
 ///
 /// The raw word and its decoded classification are inseparable.
 /// ```compile_fail
-/// use carrick_softcpu_aarch64::{state::ProgramCounter, translate::GuestInstruction};
+/// use carrick_soft_arm64::{state::ProgramCounter, translate::GuestInstruction};
 /// let mut instruction = GuestInstruction::decode(ProgramCounter(0), 0xd503_201f);
 /// instruction.word = 0;
 /// ```
@@ -261,7 +265,7 @@ impl InlineAccessPolicy {
 /// boundary or an unfetchable word, and falls through to `next_pc`.
 /// Only the splitter constructs blocks, enforcing page and terminator boundaries.
 /// ```compile_fail
-/// use carrick_softcpu_aarch64::{state::ProgramCounter, translate::GuestBlock};
+/// use carrick_soft_arm64::{state::ProgramCounter, translate::GuestBlock};
 /// let _ = GuestBlock { start: ProgramCounter(0), instructions: vec![] };
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -582,40 +586,6 @@ fn inline_op(i: &GuestInstruction, policy: InlineAccessPolicy) -> Option<InlineM
     }
 }
 
-/// Whether `i` is admitted to the inline scalar/pair/acquire-release path, and
-/// if so whether it is a store (`Some(true)`) or a load (`Some(false)`).
-/// `DataCacheZero` returns `None` here so slow-path `DC ZVA` exits stay
-/// classified under `MemoryExitCause::DataCacheZero` (`dc_zva`).
-pub(crate) fn is_inline_memory_op(i: &GuestInstruction) -> Option<bool> {
-    inline_op(
-        i,
-        InlineAccessPolicy {
-            enabled: true,
-            align_check: false,
-            dze_allowed: false,
-            native_atomics: false,
-        },
-    )
-    .and_then(|op| match op {
-        InlineMemory::Scalar(ScalarMemory {
-            operation: MemoryOperation::Store,
-            ..
-        })
-        | InlineMemory::Pair(PairMemory {
-            operation: MemoryOperation::Store,
-            ..
-        })
-        | InlineMemory::AcquireRelease(AtomicTransfer {
-            kind: AtomicTransferKind::StoreRelease,
-            ..
-        }) => Some(true),
-        InlineMemory::Scalar(_) | InlineMemory::Pair(_) | InlineMemory::AcquireRelease(_) => {
-            Some(false)
-        }
-        InlineMemory::DataCacheZero(_) | InlineMemory::Lse { .. } => None,
-    })
-}
-
 /// Partition a linear code span into consecutive blocks, each starting where
 /// the previous one ended. An unaligned base yields no blocks. Used to
 /// measure real images.
@@ -684,8 +654,8 @@ pub mod frame {
 }
 
 const _: () = {
-    use carrick_softmmu::block_cache::TargetRecord;
-    use carrick_softmmu::{SOFT_TLB_BITS, SoftTlbEntry, TLB_TAG_INVALID};
+    use carrick_soft::block_cache::TargetRecord;
+    use carrick_soft::{SOFT_TLB_BITS, SoftTlbEntry, TLB_TAG_INVALID};
     assert!(TargetRecord::SIZE == 16);
     assert!(TargetRecord::ALIGN == 8);
     assert!(TargetRecord::SHIFT == 4);
@@ -801,7 +771,7 @@ pub enum Terminator {
 /// x0 and returning the exit index in x0) plus its exit table.
 /// Only the emitter constructs blocks that a native runner can execute.
 /// ```compile_fail
-/// use carrick_softcpu_aarch64::{
+/// use carrick_soft_arm64::{
 ///     state::ProgramCounter,
 ///     translate::{BlockLimits, Terminator, TranslatedBlock, split_block},
 /// };
@@ -1468,7 +1438,6 @@ impl Emitter {
             if magnitude >= 1 << 24 {
                 return Err(TranslateError::Encoding(i.word));
             }
-            let magnitude = magnitude as u32;
             let step = |rd, rn, imm12| step_by(offset < 0, rd, rn, imm12);
             let base_reg = if magnitude >= 4096 {
                 w.push(step(address, base_reg, magnitude >> 12) | (1 << 22));
@@ -1518,24 +1487,19 @@ impl Emitter {
         } else {
             None
         };
-        // Direct-mapped 1,024-entry `carrick_softmmu::SoftTlbPlane` probe,
+        // Direct-mapped 1,024-entry `carrick_soft::SoftTlbPlane` probe,
         // preserving guest NZCV. Valid entries store `tag = va_page` (bit 0
         // clear) and `addend = host_page - va_page`; invalid entries store
         // `TLB_TAG_INVALID` (bit 0 set, rejecting even `0xffff_ffff_ffff_fxxx`).
         w.push(encode::ldr(entry_ptr, SP, tlb_slot));
         let no_tlb = w.len();
         w.push(0);
-        w.push(encode::ubfx(
-            temp,
-            address,
-            12,
-            carrick_softmmu::SOFT_TLB_BITS,
-        ));
+        w.push(encode::ubfx(temp, address, 12, carrick_soft::SOFT_TLB_BITS));
         w.push(encode::add_shift(entry_ptr, entry_ptr, temp, 4));
         w.push(encode::ldr(
             temp,
             entry_ptr,
-            carrick_softmmu::SoftTlbEntry::TAG_OFFSET as u32,
+            carrick_soft::SoftTlbEntry::TAG_OFFSET as u32,
         ));
         let invalid_miss = w.len();
         w.push(0);
@@ -1546,7 +1510,7 @@ impl Emitter {
         w.push(encode::ldr(
             temp,
             entry_ptr,
-            carrick_softmmu::SoftTlbEntry::ADDEND_OFFSET as u32,
+            carrick_soft::SoftTlbEntry::ADDEND_OFFSET as u32,
         ));
         w.push(encode::add(address, address, temp));
         // Reuse the admitted opcode with the translated base and immediate
@@ -1656,17 +1620,12 @@ impl Emitter {
         w.push(encode::ldr(entry, SP, frame::INLINE_WRITE_TLB));
         let no_tlb = w.len();
         w.push(0);
-        w.push(encode::ubfx(
-            temp,
-            address,
-            12,
-            carrick_softmmu::SOFT_TLB_BITS,
-        ));
+        w.push(encode::ubfx(temp, address, 12, carrick_soft::SOFT_TLB_BITS));
         w.push(encode::add_shift(entry, entry, temp, 4));
         w.push(encode::ldr(
             temp,
             entry,
-            carrick_softmmu::SoftTlbEntry::TAG_OFFSET as u32,
+            carrick_soft::SoftTlbEntry::TAG_OFFSET as u32,
         ));
         let invalid = w.len();
         w.push(0);
@@ -1677,7 +1636,7 @@ impl Emitter {
         w.push(encode::ldr(
             temp,
             entry,
-            carrick_softmmu::SoftTlbEntry::ADDEND_OFFSET as u32,
+            carrick_soft::SoftTlbEntry::ADDEND_OFFSET as u32,
         ));
         w.push(encode::add(address, address, temp));
         w.push(encode::ldr(entry, SP, frame::SCRATCH_2));
@@ -2211,7 +2170,7 @@ mod inline_pair_tests {
     }
 
     /// #4078: inline loads and stores probe the shared 1,024-entry direct-mapped
-    /// `carrick_softmmu::SoftTlbPlane` (`INLINE_READ_TLB` / `INLINE_WRITE_TLB`),
+    /// `carrick_soft::SoftTlbPlane` (`INLINE_READ_TLB` / `INLINE_WRITE_TLB`),
     /// testing `TLB_TAG_INVALID` bit 0 via `TBNZ x10, #0, slow` (pinning both
     /// `b5` bit 31 and `b40` bits 23:19 as 0, and distinguishing the slow-path
     /// handler exit from the successful access path's `skip` branch) and
@@ -2297,7 +2256,7 @@ mod inline_pair_tests {
         let read_block = emit_translated(0xc8df_fc00); // ldar x0, [x0]
         let read_words = read_block.words();
         assert!(read_words.contains(&encode::ldr(11, SP, frame::INLINE_READ_TLB)));
-        assert!(read_words.contains(&encode::ubfx(10, 9, 12, carrick_softmmu::SOFT_TLB_BITS)));
+        assert!(read_words.contains(&encode::ubfx(10, 9, 12, carrick_soft::SOFT_TLB_BITS)));
         assert!(read_words.contains(&encode::add_shift(11, 11, 10, 4)));
         assert!(read_words.contains(&encode::add(9, 9, 10)));
         assert_tbnz_bit0_targets_slow(&read_block, "read");
@@ -2305,7 +2264,7 @@ mod inline_pair_tests {
         let write_block = emit_translated(0xc89f_fc41); // stlr x1, [x2]
         let write_words = write_block.words();
         assert!(write_words.contains(&encode::ldr(11, SP, frame::INLINE_WRITE_TLB)));
-        assert!(write_words.contains(&encode::ubfx(10, 9, 12, carrick_softmmu::SOFT_TLB_BITS)));
+        assert!(write_words.contains(&encode::ubfx(10, 9, 12, carrick_soft::SOFT_TLB_BITS)));
         assert!(write_words.contains(&encode::add_shift(11, 11, 10, 4)));
         assert!(write_words.contains(&encode::add(9, 9, 10)));
         assert_tbnz_bit0_targets_slow(&write_block, "write");
@@ -2495,8 +2454,6 @@ mod inline_pair_tests {
     ///   stores.
     /// - Refused when `dze_allowed = false` (`EL0 && !DZE`), staying a
     ///   block-terminating `BlockExit::Handler`.
-    /// - `is_inline_memory_op` returns `None` so slow-path exits remain
-    ///   classified as `MemoryExitCause::DataCacheZero`.
     #[test]
     fn inline_dc_zva_honours_dze_policy_and_emits_dczid_block_zero() {
         const DC_ZVA_X3: u32 = 0xd50b_7423;
@@ -2513,10 +2470,6 @@ mod inline_pair_tests {
             ProgramCounter(0x1000),
             DC_ZVA_X3,
             ExceptionLevel::El0,
-        );
-        assert!(
-            is_inline_memory_op(&decoded).is_none(),
-            "DC ZVA must stay classified as DataCacheZero rather than InlineWrite*"
         );
         assert!(
             inline_op(&decoded, policy_no_dze).is_none(),

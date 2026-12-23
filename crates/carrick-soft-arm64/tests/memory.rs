@@ -1,4 +1,8 @@
-use carrick_softcpu_aarch64::{Instruction, decode_instruction};
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use carrick_soft_arm64::{Instruction, decode_instruction};
 
 #[test]
 fn scalar_memory_forms_are_typed() {
@@ -32,7 +36,7 @@ fn scalar_reserved_neighbours_fail_shut() {
 
 #[test]
 fn scalar_literal_offset_does_not_include_rt() {
-    use carrick_softcpu_aarch64::{
+    use carrick_soft_arm64::{
         MemoryAddress, MemoryIndex, MemoryOperation, MemoryRegister, MemorySize, Width,
     };
     for rt in 0..32 {
@@ -140,7 +144,7 @@ fn atomic_transfer_reserved_fields_fail_shut() {
 /// its default printer distinguishes them. Both encodings stay supported.
 #[test]
 fn q_register_offset_preserves_the_architectural_scale_bit() {
-    use carrick_softcpu_aarch64::{Extend, MemoryAddress, MemorySize};
+    use carrick_soft_arm64::{Extend, MemoryAddress, MemorySize};
     for (word, expected_scaled) in [(0x3ca06800, false), (0x3ca07800, true)] {
         let Instruction::ScalarMemory(m) = decode_instruction(word) else {
             panic!("Q register-offset transfer missing");

@@ -6,36 +6,34 @@
 use crate::AtomicRmwOp;
 use crate::exception::{Exception, take_exception};
 use crate::handler::{
-    self, AtomicOrdering, AtomicWidth, CodeGeneration, Event, ExclusiveMonitor, ExclusiveShape,
-    ExclusiveToken, ExclusiveValue, GuestMemory, InlineRunMemory, MemoryFault, Outcome, TlbiNotice,
+    self, AtomicOrdering, AtomicWidth, CodeGeneration, Event, ExclusiveMonitor, ExclusiveRefusal,
+    ExclusiveShape, ExclusiveValue, GuestMemory, MemoryFault, Outcome, RunMemory, TlbiNotice,
 };
+use crate::memory::MachineId;
 use crate::mmu::{
     self, AccessClass, PermissionMode, Stage1Error, Stage1MemoryType, Stage1Registers,
 };
+use crate::physical_tlb::PhysicalTlb;
 use crate::state::{CpuState, ExceptionLevel, ProgramCounter, VirtualAddress};
 use crate::translate::{
     BlockExit, BlockLimits, CODE_PAGE_BYTES, ExitReason, GuestInstruction, InlineAccessPolicy,
     InstructionClass, Terminator, TranslateError, TranslatedBlock, emit_block_for_run,
-    is_inline_memory_op, is_load_exclusive, is_store_exclusive, split_block_for_run,
+    is_load_exclusive, is_store_exclusive, split_block_for_run,
 };
 use alloc::{sync::Arc, vec::Vec};
-use carrick_guest_arch::{FrameGpa, Gpa, GuestVa};
-use carrick_mmu_core::stage1::{LeafAccess, Stage1Leaf};
-use carrick_softmmu::block_cache::{
-    BlockCache, BlockCacheL1Stats, CodeBytes, CodeFootprint, DEFAULT_REGIME_SLOTS,
+use carrick_soft::block_cache::{
+    BlockCache, BlockCacheL1Stats, CHAIN_QUANTUM, CodeBytes, CodeFootprint, DEFAULT_REGIME_SLOTS,
     RegimeChainGeneration, RegimeChainState, RegimeChainTransition, ResidencyBudget,
     ResidencyCensus, ResidentBlocks, SlotMask, block_cache_l1_hash,
 };
-use carrick_softmmu::physical_tlb::PhysicalTlb;
-use carrick_softmmu::slow_path::{
-    ChainWorkCounters, LinkDropCause, Privilege, SlowPathCensus, SlowPathClass,
+use carrick_soft::slow_path::{ChainWorkCounters, LinkDropCause};
+use carrick_soft::{
+    FrameGpa, GuestVa, InlineReadLease, InlineReadTlbStorage, InlineWriteLease,
+    InlineWriteTlbStorage, LeafAccess, ReadTlbView, Stage1Leaf, VaMatch, WriteTlbView,
 };
-use carrick_softmmu::{
-    ExtentTableId, InlineReadLease, InlineReadTlbStorage, InlineWriteLease, InlineWriteTlbStorage,
-    ReadTlbView, VaMatch, WriteTlbView,
-};
+use carrick_wire::{Gpa, wrong};
 use core::fmt;
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 /// Sealed, permission-checked direct-mapped inline TLB views, borrowed for one
@@ -46,7 +44,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 /// non-empty `BlockMemory` or swap a read plane into the write slot:
 ///
 /// ```compile_fail,E0451
-/// use carrick_softcpu_aarch64::dispatch::BlockMemory;
+/// use carrick_soft_arm64::dispatch::BlockMemory;
 ///
 /// let _ = BlockMemory {
 ///     read_tlb: None,
@@ -92,11 +90,6 @@ impl<'a> BlockMemory<'a> {
     }
 }
 
-/// The maximum block grant for a chained launch with the exclusive monitor
-/// open. Closed-monitor launches use the run and tenure budgets and poll
-/// [`RunControl`] at each link (#4171).
-pub use carrick_softmmu::block_cache::CHAIN_QUANTUM;
-
 /// Asynchronous requests for a single run seat. The dispatcher owns delivery.
 /// The soft AArch64 facade handles virtual timers and SGIs at the run
 /// boundary (#4191).
@@ -106,8 +99,7 @@ pub struct RunControl(AtomicU8);
 impl RunControl {
     const KICK: u8 = 1;
     const IRQ: u8 = 2;
-    const HANDOFF: u8 = 4;
-    const RESCHEDULE: u8 = 8;
+    const RESCHEDULE: u8 = 4;
 
     /// Break a running chain to let the provider present an owed scheduler
     /// interrupt. A host cancellation remains independently deliverable.
@@ -117,21 +109,6 @@ impl RunControl {
 
     pub fn kick(&self) {
         self.0.fetch_or(Self::KICK, Ordering::Release);
-    }
-
-    /// Ask the run to give up what it holds at a block boundary where its
-    /// [`Tenure`] makes the hand-off due, stopping as [`Stop::Handoff`]. A
-    /// run that waits for what this run holds asks. The request stays set
-    /// while a hand-off is withheld; only the boundary that serves it takes
-    /// it.
-    pub fn request_handoff(&self) {
-        self.0.fetch_or(Self::HANDOFF, Ordering::Release);
-    }
-
-    /// Drop a hand-off request a run no longer holds anything for: the
-    /// run that takes what was asked for withdraws the stale request first.
-    pub fn withdraw_handoff(&self) {
-        self.0.fetch_and(!Self::HANDOFF, Ordering::AcqRel);
     }
 
     /// Request an IRQ at a dispatcher boundary with IRQs unmasked. The
@@ -146,11 +123,6 @@ impl RunControl {
         self.0.load(Ordering::Acquire) & (Self::KICK | Self::IRQ | Self::RESCHEDULE) != 0
     }
 
-    /// Whether a hand-off request is outstanding, without taking it.
-    pub fn handoff_requested(&self) -> bool {
-        self.pending(Self::HANDOFF)
-    }
-
     fn take(&self, mask: u8) -> bool {
         self.pending(mask) && self.0.fetch_and(!mask, Ordering::AcqRel) & mask != 0
     }
@@ -160,188 +132,11 @@ impl RunControl {
     }
 }
 
-/// How long a run keeps what it took before a hand-off is due (#3392 item 2;
-/// `carrick-model`'s `soft_smp` hand-off rule, with its `Q` and `CAP`).
-///
-/// At a block boundary the hand-off is due when it is requested, the run has
-/// executed `quantum` blocks since it took what it holds, and its exclusive
-/// monitor is closed or the hand-off was already withheld `cap` times.
-/// Otherwise, with the monitor open, the boundary withholds it once and
-/// leaves the request set: an LDXR/STXR window is not split by a hand-off,
-/// which would clear the monitor and fail the STXR.
-///
-/// **Stated limit:** `cap` counts dispatcher boundaries, not blocks. While a
-/// hand-off is withheld a native chain does not exit for it, so one withheld
-/// boundary can span up to [`CHAIN_QUANTUM`] chained blocks, and a waiter
-/// waits at most `quantum + cap * CHAIN_QUANTUM` blocks of a run it asked.
-/// A guest window longer than `cap` boundaries is cut (a *forced* hand-off),
-/// and its STXR fails; under contention such a guest can livelock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HandoffRule {
-    /// `Q`: blocks run since taking what it holds before a hand-off is due.
-    /// At least 1, so two runs that ask each other cannot both stop before
-    /// either runs.
-    pub quantum: NonZeroU64,
-    /// `CAP`: boundaries at which an open monitor may withhold a hand-off.
-    pub cap: u32,
-}
-
-impl HandoffRule {
-    /// The production `Q`, from the LL/SC contract's paired A/B (#3392, W9
-    /// at Q = 1, 16, 256 and 4096, ten interleaved rounds on one host:
-    /// medians 419, 114, 82 and 90 ms). Q = 1 hands off nearly every block
-    /// (5x); past one chain quantum nothing is gained.
-    pub const DEFAULT_QUANTUM: NonZeroU64 = NonZeroU64::new(CHAIN_QUANTUM).unwrap();
-    /// The production `CAP`: an LL/SC window is two to four boundaries (a
-    /// CAS loop's LDXR, compare and STXR, plus a load), with room to spare.
-    pub const DEFAULT_CAP: u32 = 8;
-    pub const DEFAULT: Self = Self {
-        quantum: Self::DEFAULT_QUANTUM,
-        cap: Self::DEFAULT_CAP,
-    };
-}
-
-impl Default for HandoffRule {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
-
-/// What a run did since it took what it holds: blocks run (saturating at
-/// `Q`) and hand-offs withheld. [`Self::acquire`] resets both when the run
-/// takes it again; [`Self::withheld`] counts every withheld boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Tenure {
-    rule: HandoffRule,
-    ran: u64,
-    deferred: u32,
-    withheld: u64,
-}
-
-/// What a block boundary does with a hand-off request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Boundary {
-    /// Run on: nothing asked, or the run has not had its quantum.
-    Run,
-    /// Asked, but the monitor is open: withheld once, the request kept.
-    Withhold,
-    /// Due: serve it.
-    HandOff,
-}
-
-impl Tenure {
-    #[must_use]
-    pub const fn new(rule: HandoffRule) -> Self {
-        Self {
-            rule,
-            ran: 0,
-            deferred: 0,
-            withheld: 0,
-        }
-    }
-
-    /// The run took what it holds (again): its tenure starts over.
-    pub fn acquire(&mut self) {
-        self.ran = 0;
-        self.deferred = 0;
-    }
-
-    #[must_use]
-    pub const fn rule(&self) -> HandoffRule {
-        self.rule
-    }
-
-    /// Boundaries that withheld a hand-off, across every tenure.
-    #[must_use]
-    pub const fn withheld(&self) -> u64 {
-        self.withheld
-    }
-
-    /// Hand-offs withheld since the run took what it holds.
-    #[must_use]
-    pub const fn deferred(&self) -> u32 {
-        self.deferred
-    }
-
-    fn has_quantum(&self) -> bool {
-        self.ran >= self.rule.quantum.get()
-    }
-
-    /// Blocks left before the quantum is met.
-    fn quantum_left(&self) -> u64 {
-        self.rule.quantum.get().saturating_sub(self.ran)
-    }
-
-    fn may_hand_off(&self, monitor_open: bool) -> bool {
-        self.has_quantum() && (!monitor_open || self.deferred >= self.rule.cap)
-    }
-
-    fn ran_blocks(&mut self, blocks: u64) {
-        self.ran = self.ran.saturating_add(blocks).min(self.rule.quantum.get());
-    }
-
-    /// One block boundary: counts a withheld hand-off, never the request.
-    fn boundary(&mut self, requested: bool, monitor_open: bool) -> Boundary {
-        if !requested || !self.has_quantum() {
-            Boundary::Run
-        } else if self.may_hand_off(monitor_open) {
-            Boundary::HandOff
-        } else {
-            self.deferred = self.deferred.saturating_add(1);
-            self.withheld = self.withheld.saturating_add(1);
-            Boundary::Withhold
-        }
-    }
-}
-
 /// The remaining guest step budget and the requests this launch can service.
 pub struct ChainBudget<'a> {
     pub steps: u64,
     pub pending: Option<&'a AtomicU8>,
     pub poll_mask: u8,
-}
-
-/// The steps one chained launch may run, and what set them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LaunchBound {
-    steps: u64,
-    /// [`CHAIN_QUANTUM`] set `steps`, not the run budget or the tenure.
-    quantum: bool,
-}
-
-/// How far one chained launch may run before it returns to the dispatcher
-/// (#4171).
-///
-/// A launch polls kicks, unmasked `RunControl` IRQ requests and due hand-offs
-/// at each link. Guest SGI writes, GIC and timer accesses, `ISB`, `TLBI`,
-/// `IC` and guest code writes enter handlers that end the launch. Another
-/// seat or a host borrower asks for a hand-off before editing stage 2.
-/// With the monitor closed, the run budget (`budget_left`) and the tenure
-/// quantum (`until_quantum`) set the launch's block budget.
-///
-/// The polled IRQ is the [`RunControl`] request. No production timer or SGI
-/// sender sets it today: a seat samples its virtual timer and absorbs SGIs
-/// before each `run_controlled` call, so their latency is bounded by the run,
-/// not by a link (#4191).
-///
-/// The one request a launch cannot see is a hand-off withheld while the
-/// exclusive monitor is open: the poll mask drops it so that each block does
-/// not count one more withheld boundary. [`CHAIN_QUANTUM`] still bounds such
-/// a launch, which keeps [`HandoffRule`]'s stated limit: a waiter waits at
-/// most `quantum + cap * CHAIN_QUANTUM` blocks.
-fn launch_bound(budget_left: u64, until_quantum: u64, monitor_open: bool) -> LaunchBound {
-    let run = budget_left.min(until_quantum);
-    if monitor_open && CHAIN_QUANTUM < run {
-        LaunchBound {
-            steps: CHAIN_QUANTUM,
-            quantum: true,
-        }
-    } else {
-        LaunchBound {
-            steps: run,
-            quantum: false,
-        }
-    }
 }
 
 /// Exit of the final block. The intermediate successful edges have already
@@ -388,18 +183,8 @@ pub trait ExecuteBlock {
         true
     }
 
-    /// Spike #4398: whether this host runs exclusive windows and LSE atomics
-    /// as its own.
-    fn native_atomics(&self) -> bool {
-        false
-    }
-
-    /// Spike #4398, a deliberate bug: read a block's generation after its
-    /// fetch, as the engine did before.
-    fn late_code_tag(&self) -> bool {
-        false
-    }
-
+    /// Whether translated code reaches RAM by itself. Then the host also runs the exclusive windows and the atomic
+    /// instructions as its own.
     fn inline_memory(&self) -> bool {
         false
     }
@@ -467,17 +252,6 @@ pub trait ExecuteBlock {
     ) -> Result<usize, Self::Error>;
 }
 
-/// An [`ExecuteBlock`] the soft carrier can build again for a sibling vCPU.
-/// The carrier keeps only the [`Self::Spawner`] (configuration or shared
-/// handles, never a built executor) and builds the sibling's executor when
-/// the sibling is seated.
-pub trait SpawnExecutor: ExecuteBlock + Sized {
-    type Spawner: Send + 'static;
-    /// What a later [`Self::spawn`] needs, taken from the root's executor.
-    fn spawner(&self) -> Self::Spawner;
-    fn spawn(spawner: &Self::Spawner) -> Result<Self, Self::Error>;
-}
-
 /// Why `run` returned. `cpu` holds the exact state at that point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop<E> {
@@ -485,15 +259,13 @@ pub enum Stop<E> {
     Kicked,
     /// Recheck the slot's scheduler interrupt without cancelling this run.
     Reschedule,
-    /// A run waiting for what this run holds asked it to hand it on, at a
-    /// guest block boundary. Not a kick: the guest is owed nothing, so the
-    /// owner gives up what it holds and runs on (#3392).
-    Handoff,
     /// The block before `cpu.pc` wrote `ICC_SGI1R_EL1` with a target set
     /// that reaches another PE (`cpu.sgi_writes` holds it). The provider
     /// routes it to the other seats before this PE runs another block, and
     /// keeps what it holds: not a kick, not a hand-off (#3409).
     SgiSent,
+    /// The memory asks for it ([`RunMemory::must_go_out`]). Do what it owes, and go on.
+    GoOut,
     /// The block budget was spent; `cpu.pc` is the next block.
     Budget,
     /// The first word of a block could not be fetched.
@@ -524,6 +296,8 @@ pub struct RunWork {
     pub stage1_walks: u64,
     /// Exits into a scalar, pair, atomic or cache-zero memory handler.
     pub memory_exits: u64,
+    /// How often a page got a new version while a block was made from it.
+    pub moved_under_a_block: u64,
     /// Whole-cache discards of resident code: an `IC IALLU`/`IC IALLUIS`
     /// event, or a call that found its resident code under another context.
     pub code_flushes: u64,
@@ -531,7 +305,7 @@ pub struct RunWork {
     pub tlb_invalidations: u64,
     /// Chained launches that ran every step [`CHAIN_QUANTUM`] gave them and
     /// returned to the dispatcher for nothing else: no handler, table miss,
-    /// request, run budget or tenure quantum ended them (#4171).
+    /// request or run budget ended them (#4171).
     pub quantum_exits: u64,
     /// Shared target-table and chaining counters (#3863).
     pub chain: ChainWorkCounters,
@@ -548,6 +322,7 @@ impl RunWork {
             emitted_blocks,
             stage1_walks,
             memory_exits,
+            moved_under_a_block,
             code_flushes,
             tlb_invalidations,
             quantum_exits,
@@ -562,6 +337,7 @@ impl RunWork {
         self.emitted_blocks = self.emitted_blocks.saturating_add(emitted_blocks);
         self.stage1_walks = self.stage1_walks.saturating_add(stage1_walks);
         self.memory_exits = self.memory_exits.saturating_add(memory_exits);
+        self.moved_under_a_block = self.moved_under_a_block.saturating_add(moved_under_a_block);
         self.code_flushes = self.code_flushes.saturating_add(code_flushes);
         self.tlb_invalidations = self.tlb_invalidations.saturating_add(tlb_invalidations);
         self.quantum_exits = self.quantum_exits.saturating_add(quantum_exits);
@@ -590,7 +366,7 @@ impl<E: fmt::Debug> fmt::Display for Report<E> {
         match self.stop {
             Stop::Kicked => write!(f, "stops at a host kick"),
             Stop::Reschedule => write!(f, "stops for a scheduler interrupt"),
-            Stop::Handoff => write!(f, "stops to hand off at a block boundary"),
+            Stop::GoOut => write!(f, "stops because another CPU wants to be alone"),
             Stop::SgiSent => write!(f, "stops to route an SGI to another PE"),
             Stop::Budget => write!(f, "stops at the block budget"),
             Stop::Fetch(a) => write!(f, "fails at: instruction fetch from {:#x}", a.0),
@@ -650,7 +426,7 @@ fn fetch_address_with_leaf(
     pc: ProgramCounter,
 ) -> Result<(Gpa, u8), Stage1Error> {
     if !mmu::enabled(cpu) {
-        return Ok((Gpa::new(pc.0), 12));
+        return Ok((Gpa(pc.0), 12));
     }
     memory.translate_stage1_with_leaf(
         cpu,
@@ -672,12 +448,12 @@ fn fetch_address(
         LeafAccess::Execute,
         AccessClass::Ordinary,
     )
-    .map(Gpa::new)
+    .map(Gpa)
 }
 
 fn read_word(memory: &mut impl GuestMemory, pa: Gpa) -> Result<u32, MemoryFault> {
     let mut bytes = [0; 4];
-    memory.fetch(VirtualAddress(pa.raw()), &mut bytes)?;
+    memory.fetch(VirtualAddress(pa.0), &mut bytes)?;
     Ok(u32::from_le_bytes(bytes))
 }
 
@@ -728,7 +504,7 @@ impl<C> ResidentBlock<C> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CacheContext {
-    domain: ExtentTableId,
+    domain: MachineId,
     limits: BlockLimits,
     chaining: bool,
     inline_memory: bool,
@@ -745,161 +521,6 @@ pub const AARCH64_RESIDENCY: ResidencyBudget = ResidencyBudget::use_aware(
     CodeBytes::new(128 << 20),
 );
 
-/// Why a guest memory instruction left native block execution for the Rust
-/// handler.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum MemoryExitCause {
-    InlineReadMiss,
-    InlineWriteMiss,
-    InlineReadNoLoan,
-    InlineWriteNoLoan,
-    InlineReadCodePageReload,
-    InlineWriteCodePageReload,
-    InlineWriteMonitorOpen,
-    InlineNoTlb,
-    AtomicTransfer,
-    AtomicRmw,
-    AtomicCas,
-    SimdScalarOrPair,
-    StructureMemory,
-    DataCacheZero,
-    Unprivileged,
-    Prefetch,
-    OtherScalarOrPair,
-    OtherMemory,
-}
-
-impl MemoryExitCause {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::InlineReadMiss => "inline_read_miss",
-            Self::InlineWriteMiss => "inline_write_miss",
-            Self::InlineReadNoLoan => "inline_read_no_loan",
-            Self::InlineWriteNoLoan => "inline_write_no_loan",
-            Self::InlineReadCodePageReload => "inline_read_code_page_reload",
-            Self::InlineWriteCodePageReload => "inline_write_code_page_reload",
-            Self::InlineWriteMonitorOpen => "inline_write_monitor_open",
-            Self::InlineNoTlb => "inline_no_tlb",
-            Self::AtomicTransfer => "atomic_transfer",
-            Self::AtomicRmw => "atomic_rmw",
-            Self::AtomicCas => "atomic_cas",
-            Self::SimdScalarOrPair => "simd_scalar_or_pair",
-            Self::StructureMemory => "structure_memory",
-            Self::DataCacheZero => "dc_zva",
-            Self::Unprivileged => "unprivileged",
-            Self::Prefetch => "prefetch",
-            Self::OtherScalarOrPair => "other_scalar_or_pair",
-            Self::OtherMemory => "other_memory",
-        }
-    }
-}
-
-impl SlowPathClass for MemoryExitCause {
-    const ALL: &'static [Self] = &[
-        Self::InlineReadMiss,
-        Self::InlineWriteMiss,
-        Self::InlineReadNoLoan,
-        Self::InlineWriteNoLoan,
-        Self::InlineReadCodePageReload,
-        Self::InlineWriteCodePageReload,
-        Self::InlineWriteMonitorOpen,
-        Self::InlineNoTlb,
-        Self::AtomicTransfer,
-        Self::AtomicRmw,
-        Self::AtomicCas,
-        Self::SimdScalarOrPair,
-        Self::StructureMemory,
-        Self::DataCacheZero,
-        Self::Unprivileged,
-        Self::Prefetch,
-        Self::OtherScalarOrPair,
-        Self::OtherMemory,
-    ];
-
-    fn index(self) -> usize {
-        self as usize
-    }
-
-    fn name(self) -> &'static str {
-        Self::name(self)
-    }
-}
-
-/// Per-cause and top-PC breakdown of memory handler exits accumulated on a
-/// [`DispatchCache`]: the shared soft-CPU [`SlowPathCensus`] over A64
-/// memory-exit causes.
-pub type MemoryExitCensus = SlowPathCensus<MemoryExitCause>;
-
-fn record_memory_exit(
-    census: &mut MemoryExitCensus,
-    el: ExceptionLevel,
-    i: &GuestInstruction,
-    cause: MemoryExitCause,
-) {
-    let privilege = match el {
-        ExceptionLevel::El0 => Privilege::User,
-        ExceptionLevel::El1 => Privilege::Kernel,
-    };
-    census.record(privilege, i.pc().0, u64::from(i.word()), cause);
-}
-
-fn classify_memory_exit(
-    el: ExceptionLevel,
-    i: &GuestInstruction,
-    memory: &MeasuredMemory<'_, '_, '_>,
-    monitor: &ExclusiveMonitor,
-) -> MemoryExitCause {
-    if let Some(is_store) = is_inline_memory_op(i) {
-        if !memory.retain_stage1 {
-            return MemoryExitCause::InlineNoTlb;
-        }
-        let bank = &memory.inline_banks[memory.inline_pool.active_slot]
-            [usize::from(el == ExceptionLevel::El1)];
-        if is_store {
-            if monitor.is_open() {
-                return MemoryExitCause::InlineWriteMonitorOpen;
-            }
-            if bank.write.is_empty() {
-                if *bank.write_flushed_by_code_page {
-                    return MemoryExitCause::InlineWriteCodePageReload;
-                }
-                return MemoryExitCause::InlineWriteNoLoan;
-            }
-            return MemoryExitCause::InlineWriteMiss;
-        }
-        if bank.read.is_empty() {
-            if *bank.read_flushed_by_code_page {
-                return MemoryExitCause::InlineReadCodePageReload;
-            }
-            return MemoryExitCause::InlineReadNoLoan;
-        }
-        return MemoryExitCause::InlineReadMiss;
-    }
-    match i.instruction() {
-        crate::Instruction::AtomicTransfer(_) => MemoryExitCause::AtomicTransfer,
-        crate::Instruction::AtomicRmw(_) => MemoryExitCause::AtomicRmw,
-        crate::Instruction::AtomicCas(_) => MemoryExitCause::AtomicCas,
-        crate::Instruction::ScalarMemory(op)
-            if matches!(op.register, crate::MemoryRegister::Vector { .. }) =>
-        {
-            MemoryExitCause::SimdScalarOrPair
-        }
-        crate::Instruction::PairMemory(op)
-            if matches!(op.first, crate::MemoryRegister::Vector { .. }) =>
-        {
-            MemoryExitCause::SimdScalarOrPair
-        }
-        crate::Instruction::ScalarMemory(_) | crate::Instruction::PairMemory(_) => {
-            MemoryExitCause::OtherScalarOrPair
-        }
-        crate::Instruction::StructureMemory(_) => MemoryExitCause::StructureMemory,
-        crate::Instruction::DataCacheZero(_) => MemoryExitCause::DataCacheZero,
-        crate::Instruction::UnprivilegedMemory(_) => MemoryExitCause::Unprivileged,
-        crate::Instruction::Prefetch => MemoryExitCause::Prefetch,
-        _ => MemoryExitCause::OtherMemory,
-    }
-}
-
 type InlineRegimeKey = (Stage1Registers, PermissionMode, PermissionMode);
 
 /// One privilege bank (`EL0` or `EL1`) of permission-typed inline RAM TLB
@@ -909,8 +530,6 @@ struct InlineBankStorage {
     regime: Option<InlineRegimeKey>,
     read: InlineReadTlbStorage,
     write: InlineWriteTlbStorage,
-    read_flushed_by_code_page: bool,
-    write_flushed_by_code_page: bool,
 }
 
 impl InlineBankStorage {
@@ -919,8 +538,6 @@ impl InlineBankStorage {
             regime: None,
             read: InlineReadTlbStorage::new(),
             write: InlineWriteTlbStorage::new(),
-            read_flushed_by_code_page: false,
-            write_flushed_by_code_page: false,
         }
     }
 
@@ -928,24 +545,14 @@ impl InlineBankStorage {
         self.read.flush();
         self.write.flush();
         self.regime = None;
-        self.read_flushed_by_code_page = false;
-        self.write_flushed_by_code_page = false;
     }
 
-    fn lease<'storage, 'run>(
-        &'storage mut self,
-        read_code_reload: bool,
-        write_code_reload: bool,
-    ) -> InlineBankLease<'storage, 'run> {
+    fn lease<'storage, 'run>(&'storage mut self) -> InlineBankLease<'storage, 'run> {
         self.regime = None;
-        self.read_flushed_by_code_page = read_code_reload;
-        self.write_flushed_by_code_page = write_code_reload;
         InlineBankLease {
             regime: &mut self.regime,
             read: self.read.lease(),
             write: self.write.lease(),
-            read_flushed_by_code_page: &mut self.read_flushed_by_code_page,
-            write_flushed_by_code_page: &mut self.write_flushed_by_code_page,
         }
     }
 }
@@ -958,8 +565,6 @@ struct InlineBankLease<'storage, 'run> {
     regime: &'storage mut Option<InlineRegimeKey>,
     read: InlineReadLease<'storage, 'run>,
     write: InlineWriteLease<'storage, 'run>,
-    read_flushed_by_code_page: &'storage mut bool,
-    write_flushed_by_code_page: &'storage mut bool,
 }
 
 impl InlineBankLease<'_, '_> {
@@ -967,15 +572,11 @@ impl InlineBankLease<'_, '_> {
         self.read.flush();
         self.write.flush();
         *self.regime = None;
-        *self.read_flushed_by_code_page = false;
-        *self.write_flushed_by_code_page = false;
     }
 
     fn flush_keeping_regime(&mut self) {
         self.read.flush();
         self.write.flush();
-        *self.read_flushed_by_code_page = false;
-        *self.write_flushed_by_code_page = false;
     }
 
     fn evict_va(&mut self, va: GuestVa) {
@@ -986,7 +587,7 @@ impl InlineBankLease<'_, '_> {
 
 const A64_REGIME_SLOTS: usize = DEFAULT_REGIME_SLOTS;
 
-type A64ChainDomain = (Option<ExtentTableId>, bool);
+type A64ChainDomain = (Option<MachineId>, bool);
 type A64ChainGeneration = RegimeChainGeneration<A64ChainDomain, Stage1Registers, BlockLimits>;
 type A64ChainState =
     RegimeChainState<A64ChainDomain, Stage1Registers, BlockLimits, A64_REGIME_SLOTS>;
@@ -1002,13 +603,12 @@ fn unlink_executor_slots<X: ExecuteBlock>(
     removed
 }
 
-#[allow(clippy::too_many_arguments)]
 fn record_broadcast_tlbi<X: ExecuteBlock>(
     memory: &mut MeasuredMemory<'_, '_, '_>,
     executor: &mut X,
     chain_state: &mut A64ChainState,
-    tlb_epoch: &mut Option<(ExtentTableId, u64)>,
-    persist_domain: Option<ExtentTableId>,
+    tlb_epoch: &mut Option<(MachineId, u64)>,
+    persist_domain: Option<MachineId>,
     chaining: bool,
     work: &mut RunWork,
 ) {
@@ -1082,232 +682,12 @@ fn classify_tlbi(notice: TlbiNotice, tcr: u64) -> TlbiScope {
 struct DispatchState<C> {
     context: Option<CacheContext>,
     blocks: BlockCache<BlockKey, Arc<ResidentBlock<C>>>,
-    memory_exits: MemoryExitCensus,
     tlb: PhysicalTlb<Stage1Registers, PermissionMode, Stage1MemoryType, A64_REGIME_SLOTS>,
-    tlb_epoch: Option<(ExtentTableId, u64)>,
+    tlb_epoch: Option<(MachineId, u64)>,
     /// Shared multi-regime chain-lifecycle state machine (`carrick-softmmu`)
     /// governing persistent `TargetTable` links across ASIDs, quanta, and
     /// narrow `TLBI` maintenance (#4036, #4038).
     chain_state: A64ChainState,
-}
-
-/// Opaque, linear, session-bound request emitted by
-/// [`InlineRunSession::run_controlled`] when a cold block hits an untracked
-/// code frame.
-///
-/// The type is non-`Copy`, non-`Clone`, keeps its payload private, and is
-/// invariant in the active rank-2 `'run` lifetime of
-/// [`DispatchCache::with_inline_session`], so a request minted by one memory
-/// owner's inline session can never be forged, copied, escaped, or replayed
-/// against another memory owner or session.
-///
-/// External code cannot construct a request directly:
-///
-/// ```compile_fail,E0451
-/// use carrick_guest_arch::FrameGpa;
-/// use carrick_softcpu_aarch64::dispatch::MarkCodePageRequest;
-/// let _ = MarkCodePageRequest {
-///     frame: FrameGpa::new(0x1000),
-///     _brand: core::marker::PhantomData,
-/// };
-/// ```
-///
-/// A legitimately returned request cannot be replayed against another memory
-/// owner (Daybreak #4105 P0 probe verbatim with `bool`, rejected for both
-/// non-`Copy` move out of `FnMut` and invariant `'run` mismatch):
-///
-/// ```compile_fail,E0507
-/// #![forbid(unsafe_code)]
-/// use carrick_softcpu_aarch64::dispatch::{
-///     DispatchCache, InlineSessionStep, MarkCodePageRequest,
-/// };
-/// use carrick_softcpu_aarch64::handler::{GuestMemory, MemoryFault};
-/// use carrick_softcpu_aarch64::state::VirtualAddress;
-///
-/// struct OtherMemory;
-/// impl GuestMemory for OtherMemory {
-///     fn read(&mut self, _: VirtualAddress, _: &mut [u8]) -> Result<(), MemoryFault> { Ok(()) }
-///     fn write(&mut self, _: VirtualAddress, _: &[u8]) -> Result<(), MemoryFault> { Ok(()) }
-/// }
-///
-/// fn replay(request: MarkCodePageRequest<'_>) {
-///     let mut cache = DispatchCache::<()>::default();
-///     let mut other_memory = OtherMemory;
-///     let mut first = true;
-///     cache.with_inline_session(&mut other_memory, |_| {
-///         if first {
-///             first = false;
-///             InlineSessionStep::MarkCodePage(request)
-///         } else {
-///             InlineSessionStep::Done(())
-///         }
-///     });
-/// }
-/// ```
-///
-/// Even taking the request once via `Option::take` is rejected because `'run`
-/// is invariant and universally quantified over the target session:
-///
-/// ```compile_fail
-/// #![forbid(unsafe_code)]
-/// use carrick_softcpu_aarch64::dispatch::{
-///     DispatchCache, InlineSessionStep, MarkCodePageRequest,
-/// };
-/// use carrick_softcpu_aarch64::handler::{GuestMemory, MemoryFault};
-/// use carrick_softcpu_aarch64::state::VirtualAddress;
-///
-/// struct OtherMemory;
-/// impl GuestMemory for OtherMemory {
-///     fn read(&mut self, _: VirtualAddress, _: &mut [u8]) -> Result<(), MemoryFault> { Ok(()) }
-///     fn write(&mut self, _: VirtualAddress, _: &[u8]) -> Result<(), MemoryFault> { Ok(()) }
-/// }
-///
-/// fn replay(request: MarkCodePageRequest<'_>) {
-///     let mut cache = DispatchCache::<()>::default();
-///     let mut other_memory = OtherMemory;
-///     let mut pending = Some(request);
-///     cache.with_inline_session(&mut other_memory, |_| {
-///         if let Some(req) = pending.take() {
-///             InlineSessionStep::MarkCodePage(req)
-///         } else {
-///             InlineSessionStep::Done(())
-///         }
-///     });
-/// }
-/// ```
-///
-/// A request emitted by [`InlineRunSession::run_controlled`] cannot escape the
-/// originating [`DispatchCache::with_inline_session`] closure either via
-/// [`InlineSessionStep::Done`] or via an outer `Option`:
-///
-/// ```compile_fail,E0521
-/// #![forbid(unsafe_code)]
-/// use carrick_softcpu_aarch64::dispatch::{
-///     Controls, DispatchCache, ExecuteBlock, InlineSessionStep, MarkCodePageRequest,
-///     SessionRun,
-/// };
-/// use carrick_softcpu_aarch64::handler::{ExclusiveMonitor, GuestMemory, MemoryFault};
-/// use carrick_softcpu_aarch64::state::{CpuState, VirtualAddress};
-/// use carrick_softcpu_aarch64::translate::BlockLimits;
-///
-/// struct OtherMemory;
-/// impl GuestMemory for OtherMemory {
-///     fn read(&mut self, _: VirtualAddress, _: &mut [u8]) -> Result<(), MemoryFault> { Ok(()) }
-///     fn write(&mut self, _: VirtualAddress, _: &[u8]) -> Result<(), MemoryFault> { Ok(()) }
-/// }
-///
-/// fn escape_request<X: ExecuteBlock<Code = ()>>(
-///     cache: &mut DispatchCache<()>,
-///     mem: &mut OtherMemory,
-///     cpu: &mut CpuState,
-///     monitor: &mut ExclusiveMonitor,
-///     exec: &mut X,
-///     controls: Controls<'_>,
-/// ) {
-///     let mut escaped: Option<MarkCodePageRequest<'_>> = None;
-///     cache.with_inline_session(mem, |session| {
-///         let ctl = Controls {
-///             control: controls.control,
-///             tenure: &mut *controls.tenure,
-///         };
-///         match session.run_controlled(cpu, monitor, exec, BlockLimits::default(), 1, ctl) {
-///             SessionRun::MarkCodePage { request, .. } => {
-///                 escaped = Some(request);
-///                 InlineSessionStep::Done(())
-///             }
-///             SessionRun::Finished(_) => InlineSessionStep::Done(()),
-///         }
-///     });
-///     let _ = escaped;
-/// }
-/// ```
-///
-/// Nor can a request minted inside one live session be replayed into a nested
-/// session over another memory owner, or copied for reuse:
-///
-/// ```compile_fail,E0382
-/// #![forbid(unsafe_code)]
-/// use carrick_softcpu_aarch64::dispatch::MarkCodePageRequest;
-///
-/// fn duplicate<'r>(req: MarkCodePageRequest<'r>) -> (MarkCodePageRequest<'r>, MarkCodePageRequest<'r>) {
-///     (req, req)
-/// }
-/// ```
-///
-/// ```compile_fail,E0521
-/// #![forbid(unsafe_code)]
-/// use carrick_softcpu_aarch64::dispatch::{
-///     DispatchCache, InlineSessionStep, MarkCodePageRequest,
-/// };
-/// use carrick_softcpu_aarch64::handler::{GuestMemory, MemoryFault};
-/// use carrick_softcpu_aarch64::state::VirtualAddress;
-///
-/// struct OtherMemory;
-/// impl GuestMemory for OtherMemory {
-///     fn read(&mut self, _: VirtualAddress, _: &mut [u8]) -> Result<(), MemoryFault> { Ok(()) }
-///     fn write(&mut self, _: VirtualAddress, _: &[u8]) -> Result<(), MemoryFault> { Ok(()) }
-/// }
-///
-/// fn escape_and_replay_nested<'outer>(
-///     cache1: &mut DispatchCache<()>,
-///     mem1: &mut OtherMemory,
-///     cache2: &mut DispatchCache<()>,
-///     mem2: &mut OtherMemory,
-///     make_req: impl FnOnce() -> MarkCodePageRequest<'outer>,
-/// ) {
-///     let mut pending = Some(make_req());
-///     cache1.with_inline_session(mem1, |_| {
-///         cache2.with_inline_session(mem2, |_| {
-///             if let Some(req) = pending.take() {
-///                 InlineSessionStep::MarkCodePage(req)
-///             } else {
-///                 InlineSessionStep::Done(())
-///             }
-///         });
-///         InlineSessionStep::Done(())
-///     });
-/// }
-/// ```
-#[derive(Debug, PartialEq, Eq)]
-pub struct MarkCodePageRequest<'run> {
-    frame: FrameGpa,
-    _brand: core::marker::PhantomData<fn(&'run ()) -> &'run ()>,
-}
-
-impl<'run> MarkCodePageRequest<'run> {
-    const fn new(frame: FrameGpa) -> Self {
-        Self {
-            frame,
-            _brand: core::marker::PhantomData,
-        }
-    }
-}
-
-/// Outcome of one [`InlineRunSession::run_controlled`] call inside
-/// [`DispatchCache::with_inline_session`].
-pub enum SessionRun<'run, E> {
-    /// Execution paused before a cold block on an untracked code page; return
-    /// [`InlineSessionStep::MarkCodePage`] so [`DispatchCache::with_inline_session`]
-    /// exits `enter_inline_run` (dropping and flushing all inline TLB leases),
-    /// calls `GuestMemory::mark_code_page`, and re-enters the closure.
-    MarkCodePage {
-        request: MarkCodePageRequest<'run>,
-        blocks: u64,
-        work: RunWork,
-    },
-    /// The bounded run step completed normally.
-    Finished(Report<E>),
-}
-
-/// Control decision returned by the closure passed to
-/// [`DispatchCache::with_inline_session`].
-pub enum InlineSessionStep<'run, R> {
-    /// Exit the rank-2 inline-memory lease, mark the requested code page after
-    /// all inline TLB leases drop and flush, then re-enter the closure.
-    MarkCodePage(MarkCodePageRequest<'run>),
-    /// End the inline-memory session, dropping and flushing all inline TLB
-    /// leases, and return `R`.
-    Done(R),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1332,111 +712,13 @@ impl InlineBankPoolState {
     }
 }
 
-/// Active rank-2 inline-memory session entered through
-/// [`DispatchCache::with_inline_session`].
-///
-/// Holds exclusively leased EL0/EL1 inline TLB banks whose backing lifetime
-/// `'run` is universally quantified (`for<'run>`), paired privately with
-/// `&mut dyn InlineRunMemory<'run>`. Because `InlineRunMemory<'run>` exposes no
-/// `mark_code_page`, unmap, or permission-downgrade operations and the closure
-/// cannot escape the `&mut InlineRunSession` reference, every borrowed inline
-/// pointer stays valid for `'run` and is unconditionally flushed on exit or
-/// unwind.
-///
-/// External callers cannot construct an `InlineRunSession` directly:
-///
-/// ```compile_fail,E0451
-/// use carrick_softcpu_aarch64::dispatch::InlineRunSession;
-/// fn forge<'c, 'a, 'run>() -> InlineRunSession<'c, 'a, 'run, ()> {
-///     InlineRunSession {
-///         inline_banks: todo!(),
-///         inline_pool: todo!(),
-///         state: todo!(),
-///         memory: todo!(),
-///         tried_mark_frame: None,
-///     }
-/// }
-/// ```
-///
-/// Nor can an external caller access the underlying `memory` from a session:
-///
-/// ```compile_fail,E0599
-/// use carrick_softcpu_aarch64::dispatch::InlineRunSession;
-/// fn steal(session: &mut InlineRunSession<'_, '_, '_, ()>) {
-///     let _ = session.memory();
-/// }
-/// ```
-pub struct InlineRunSession<'c, 'a, 'run, C> {
-    // Declared before `memory` so all pooled EL0/EL1 RAII inline TLB leases
-    // drop and flush every borrowed host pointer before the rank-2 run view is
-    // released (including on unwind).
-    inline_banks: [[InlineBankLease<'c, 'run>; 2]; A64_REGIME_SLOTS],
-    inline_pool: InlineBankPoolState,
-    state: &'c mut DispatchState<C>,
-    memory: &'a mut (dyn InlineRunMemory<'run> + 'a),
-    tried_mark_frame: Option<FrameGpa>,
-}
-
 /// Compiled code, stage-1 [`PhysicalTlb`], EL0/EL1 inline TLB storage, and
-/// shared [`RegimeChainState`] kept across [`run_controlled`] calls and
-/// [`Self::with_inline_session`] quanta.
+/// shared [`RegimeChainState`] kept across [`run`] calls.
 ///
 /// Code, stage-1 translations, and native chain links persist across quanta and
 /// clean provider exits only while `GuestMemory::code_cache_domain`, non-zero
 /// `code_epoch`, and non-zero `tlb_generation` match; any domain, code-epoch,
 /// or TLB-generation change invalidates immediately, and `0` fails closed.
-///
-/// While [`Self::with_inline_session`] is active, the underlying `GuestMemory`
-/// is exclusively borrowed inside `enter_inline_run`, so mutating or dropping
-/// `memory` inside the closure is rejected at compile time:
-///
-/// ```compile_fail,E0499
-/// #![forbid(unsafe_code)]
-/// use carrick_guest_arch::FrameGpa;
-/// use carrick_softcpu_aarch64::dispatch::{
-///     AARCH64_RESIDENCY, DispatchCache, InlineSessionStep,
-/// };
-/// use carrick_softcpu_aarch64::handler::{GuestMemory, MemoryFault};
-/// use carrick_softcpu_aarch64::state::VirtualAddress;
-///
-/// struct DummyMem;
-/// impl GuestMemory for DummyMem {
-///     fn read(&mut self, _: VirtualAddress, _: &mut [u8]) -> Result<(), MemoryFault> { Ok(()) }
-///     fn write(&mut self, _: VirtualAddress, _: &[u8]) -> Result<(), MemoryFault> { Ok(()) }
-/// }
-///
-/// let mut cache = DispatchCache::<()>::new(AARCH64_RESIDENCY);
-/// let mut mem = DummyMem;
-/// cache.with_inline_session(&mut mem, |_session| {
-///     let _ = mem.mark_code_page(FrameGpa::new(0x1000));
-///     InlineSessionStep::Done(())
-/// });
-/// ```
-///
-/// Dropping `memory` while inside `with_inline_session` is also rejected at
-/// compile time:
-///
-/// ```compile_fail,E0505
-/// #![forbid(unsafe_code)]
-/// use carrick_softcpu_aarch64::dispatch::{
-///     AARCH64_RESIDENCY, DispatchCache, InlineSessionStep,
-/// };
-/// use carrick_softcpu_aarch64::handler::{GuestMemory, MemoryFault};
-/// use carrick_softcpu_aarch64::state::VirtualAddress;
-///
-/// struct DummyMem;
-/// impl GuestMemory for DummyMem {
-///     fn read(&mut self, _: VirtualAddress, _: &mut [u8]) -> Result<(), MemoryFault> { Ok(()) }
-///     fn write(&mut self, _: VirtualAddress, _: &[u8]) -> Result<(), MemoryFault> { Ok(()) }
-/// }
-///
-/// let mut cache = DispatchCache::<()>::new(AARCH64_RESIDENCY);
-/// let mut mem = DummyMem;
-/// cache.with_inline_session(&mut mem, |_session| {
-///     drop(mem);
-///     InlineSessionStep::Done(())
-/// });
-/// ```
 pub struct DispatchCache<C> {
     state: DispatchState<C>,
     /// Pooled `[regime_slot][el1]` direct-mapped inline RAM banks so up to 4
@@ -1456,7 +738,6 @@ impl<C> DispatchCache<C> {
             state: DispatchState {
                 context: None,
                 blocks: BlockCache::new(budget),
-                memory_exits: MemoryExitCensus::with_sites(),
                 tlb: PhysicalTlb::default(),
                 tlb_epoch: None,
                 chain_state: RegimeChainState::new(VaMatch::Low56),
@@ -1479,12 +760,6 @@ impl<C> DispatchCache<C> {
         self.state.blocks.l1_stats()
     }
 
-    /// Memory-exit breakdown accumulated across runs sharing this cache.
-    #[must_use]
-    pub fn memory_exit_census(&self) -> &MemoryExitCensus {
-        &self.state.memory_exits
-    }
-
     /// Whether all read-side inline TLB storage banks hold zero borrowed
     /// entries (must always hold outside an active run).
     #[must_use]
@@ -1505,103 +780,6 @@ impl<C> DispatchCache<C> {
             .all(|bank| bank.write.is_empty())
     }
 
-    /// Enter a rank-2 inline-memory session over `memory`, keeping pooled
-    /// EL0/EL1 inline TLB leases alive across repeated
-    /// [`InlineRunSession::run_controlled`] quanta while automatically dropping
-    /// and flushing all inline leases before invoking
-    /// `GuestMemory::mark_code_page` on [`InlineSessionStep::MarkCodePage`].
-    pub fn with_inline_session<M, R>(
-        &mut self,
-        memory: &mut M,
-        mut f: impl for<'s, 'a, 'run> FnMut(
-            &'s mut InlineRunSession<'_, 'a, 'run, C>,
-        ) -> InlineSessionStep<'run, R>,
-    ) -> R
-    where
-        M: GuestMemory,
-    {
-        enum ResolvedStep<R> {
-            MarkCodePage(FrameGpa),
-            Done(R),
-        }
-
-        let mut tried_mark_frame: Option<FrameGpa> = None;
-        let mut read_code_reload = [[false; 2]; A64_REGIME_SLOTS];
-        let mut write_code_reload = [[false; 2]; A64_REGIME_SLOTS];
-        let mut inline_pool = InlineBankPoolState::default();
-        loop {
-            let state = &mut self.state;
-            let [[s0_0, s0_1], [s1_0, s1_1], [s2_0, s2_1], [s3_0, s3_1]] = &mut self.inline_banks;
-            let (step, next_read_reload, next_write_reload, next_pool) =
-                memory.enter_inline_run(|run_mem| {
-                    let mut session = InlineRunSession {
-                        inline_banks: [
-                            [
-                                s0_0.lease(read_code_reload[0][0], write_code_reload[0][0]),
-                                s0_1.lease(read_code_reload[0][1], write_code_reload[0][1]),
-                            ],
-                            [
-                                s1_0.lease(read_code_reload[1][0], write_code_reload[1][0]),
-                                s1_1.lease(read_code_reload[1][1], write_code_reload[1][1]),
-                            ],
-                            [
-                                s2_0.lease(read_code_reload[2][0], write_code_reload[2][0]),
-                                s2_1.lease(read_code_reload[2][1], write_code_reload[2][1]),
-                            ],
-                            [
-                                s3_0.lease(read_code_reload[3][0], write_code_reload[3][0]),
-                                s3_1.lease(read_code_reload[3][1], write_code_reload[3][1]),
-                            ],
-                        ],
-                        inline_pool,
-                        state,
-                        memory: run_mem,
-                        tried_mark_frame,
-                    };
-                    let step = match f(&mut session) {
-                        InlineSessionStep::Done(value) => ResolvedStep::Done(value),
-                        InlineSessionStep::MarkCodePage(request) => {
-                            ResolvedStep::MarkCodePage(request.frame)
-                        }
-                    };
-                    let r_occ = core::array::from_fn(|slot| {
-                        [
-                            !session.inline_banks[slot][0].read.is_empty()
-                                || *session.inline_banks[slot][0].read_flushed_by_code_page,
-                            !session.inline_banks[slot][1].read.is_empty()
-                                || *session.inline_banks[slot][1].read_flushed_by_code_page,
-                        ]
-                    });
-                    let w_occ = core::array::from_fn(|slot| {
-                        [
-                            !session.inline_banks[slot][0].write.is_empty()
-                                || *session.inline_banks[slot][0].write_flushed_by_code_page,
-                            !session.inline_banks[slot][1].write.is_empty()
-                                || *session.inline_banks[slot][1].write_flushed_by_code_page,
-                        ]
-                    });
-                    let next_pool = session.inline_pool;
-                    drop(session);
-                    (step, r_occ, w_occ, next_pool)
-                });
-            match step {
-                ResolvedStep::Done(value) => return value,
-                ResolvedStep::MarkCodePage(frame) => {
-                    // All pooled EL0/EL1 read and write inline TLB leases
-                    // dropped and flushed when `enter_inline_run` returned;
-                    // `memory` is mutably owned again. Always record
-                    // `tried_mark_frame` so a provider whose `code_generation`
-                    // stays `None` cannot livelock.
-                    let _ = memory.mark_code_page(frame);
-                    tried_mark_frame = Some(frame);
-                    read_code_reload = next_read_reload;
-                    write_code_reload = next_write_reload;
-                    inline_pool = next_pool;
-                }
-            }
-        }
-    }
-
     /// Drop all resident code, persistent stage-1 translations, inline TLB
     /// banks, and chain lifecycle state.
     pub fn clear(&mut self) {
@@ -1619,7 +797,7 @@ impl<C> DispatchCache<C> {
 struct MeasuredMemory<'a, 'b, 'run> {
     inline_banks: &'a mut [[InlineBankLease<'b, 'run>; 2]; A64_REGIME_SLOTS],
     inline_pool: &'a mut InlineBankPoolState,
-    inner: &'a mut (dyn InlineRunMemory<'run> + 'a),
+    inner: &'a mut (dyn RunMemory<'run> + 'a),
     walks: u64,
     retain_stage1: bool,
     inline_memory: bool,
@@ -1682,10 +860,6 @@ impl MeasuredMemory<'_, '_, '_> {
         let el_idx = Self::bank_index(cpu);
         let bank = &mut self.inline_banks[slot][el_idx];
         if *bank.regime != Some(key) {
-            // Preserve `*bank.{read,write}_flushed_by_code_page` on initial
-            // empty-bank entry (`bank.regime.is_none()`) so cross-bank
-            // `MarkCodePage` reloads classify accurately; flush on any real
-            // permission-mode switch (`Some(prev) != Some(key)`).
             if bank.regime.is_some() {
                 bank.flush();
             }
@@ -1754,7 +928,7 @@ impl MeasuredMemory<'_, '_, '_> {
                 (pa, mem_type, shift)
             } else {
                 let leaf = mmu::walk(cpu, self, va.raw(), access, class)?;
-                let pa = Gpa::from_frame_gpa(leaf.output());
+                let pa = Gpa(leaf.output().raw());
                 let mem_type = Stage1MemoryType::from_mair(cpu.el1.mair.0, leaf.attr_index());
                 let shift = mmu::leaf_shift(leaf.level());
                 let _ =
@@ -1765,7 +939,7 @@ impl MeasuredMemory<'_, '_, '_> {
         } else {
             let leaf = mmu::walk(cpu, self, va.raw(), access, class)?;
             (
-                Gpa::from_frame_gpa(leaf.output()),
+                Gpa(leaf.output().raw()),
                 Stage1MemoryType::from_mair(cpu.el1.mair.0, leaf.attr_index()),
                 mmu::leaf_shift(leaf.level()),
             )
@@ -1776,26 +950,20 @@ impl MeasuredMemory<'_, '_, '_> {
         if self.inline_memory && class == AccessClass::Ordinary && mem_type.is_normal() {
             let (slot, idx) = self.sync_inline_regime(cpu);
             let va_page = GuestVa::new(va.raw() & !(CODE_PAGE_BYTES - 1));
-            let frame = FrameGpa::new(pa.raw() & !(CODE_PAGE_BYTES - 1));
+            let frame = FrameGpa::new(pa.0 & !(CODE_PAGE_BYTES - 1));
             match access {
                 LeafAccess::Read => {
-                    if let Some(page) = self.inner.inline_ram_page_for_run(frame, false)
-                        && self.inline_banks[slot][idx]
+                    if let Some(page) = self.inner.inline_ram_page(frame, false) {
+                        let _ = self.inline_banks[slot][idx]
                             .read
-                            .install_pinned_with_leaf_shift(va_page, page, leaf_shift)
-                            .is_some()
-                    {
-                        *self.inline_banks[slot][idx].read_flushed_by_code_page = false;
+                            .install_pinned_with_leaf_shift(va_page, page, leaf_shift);
                     }
                 }
                 LeafAccess::Write => {
-                    if let Some(page) = self.inner.inline_ram_page_for_run(frame, true)
-                        && self.inline_banks[slot][idx]
+                    if let Some(page) = self.inner.inline_ram_page(frame, true) {
+                        let _ = self.inline_banks[slot][idx]
                             .write
-                            .install_pinned_with_leaf_shift(va_page, page, leaf_shift)
-                            .is_some()
-                    {
-                        *self.inline_banks[slot][idx].write_flushed_by_code_page = false;
+                            .install_pinned_with_leaf_shift(va_page, page, leaf_shift);
                     }
                 }
                 LeafAccess::Execute => {}
@@ -1908,22 +1076,19 @@ impl GuestMemory for MeasuredMemory<'_, '_, '_> {
         address: VirtualAddress,
         shape: ExclusiveShape,
         ordering: AtomicOrdering,
-    ) -> Result<(ExclusiveValue, ExclusiveToken), MemoryFault> {
+    ) -> Result<ExclusiveValue, ExclusiveRefusal> {
         self.inner.exclusive_load(address, shape, ordering)
     }
 
     fn exclusive_store(
         &mut self,
         address: VirtualAddress,
-        token: ExclusiveToken,
         shape: ExclusiveShape,
         value: ExclusiveValue,
         ordering: AtomicOrdering,
     ) -> Result<bool, MemoryFault> {
         self.record_code_write_range(address, shape.bytes());
-        let result = self
-            .inner
-            .exclusive_store(address, token, shape, value, ordering);
+        let result = self.inner.exclusive_store(address, shape, value, ordering);
         self.code_write_failed |= result.is_err();
         result
     }
@@ -1955,845 +1120,657 @@ impl GuestMemory for MeasuredMemory<'_, '_, '_> {
     }
 }
 
-/// Run at most `budget` blocks from `cpu.pc`.
-pub fn run<X: ExecuteBlock>(
+/// Run at most `budget` blocks from `cpu.pc`, and look for requests in `control` between them. `cache` carries what
+/// the CPU has translated from one call to the next.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is a part of the CPU, and `Cpu` puts them together"
+)]
+pub fn run<'ram, X: ExecuteBlock>(
     cpu: &mut CpuState,
     monitor: &mut ExclusiveMonitor,
-    memory: &mut impl GuestMemory,
+    memory: &mut (dyn RunMemory<'ram> + '_),
     executor: &mut X,
     limits: BlockLimits,
     budget: u64,
+    control: &RunControl,
+    dispatch_cache: &mut DispatchCache<X::Code>,
 ) -> Report<X::Error> {
-    // A plain run keeps code only for its own duration.
-    let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
-    run_with_cache(
-        cpu, monitor, memory, executor, limits, budget, None, &mut cache,
-    )
-}
+    let state = &mut dispatch_cache.state;
+    // Dropping these leases clears every address that this run has borrowed.
+    let mut inline_banks = (dispatch_cache.inline_banks)
+        .each_mut()
+        .map(|slot| slot.each_mut().map(InlineBankStorage::lease));
+    let mut inline_pool = InlineBankPoolState::default();
+    let retain_blocks = executor.retain_blocks();
+    let retain_stage1 = executor.retain_stage1() && memory.stage1_is_local();
+    let chaining = retain_blocks && retain_stage1 && executor.chain_blocks();
+    let inline_memory = retain_stage1 && executor.inline_memory();
+    let native_atomics = inline_memory && !wrong!(ExclusivesCompareValues);
+    // The window whose write translation the last exit filled: a second
+    // miss there means the page can't be lent, and takes the handler.
+    let mut filled: Option<(ProgramCounter, u64)> = None;
+    let mut blocks = 0;
+    let mut work = RunWork::default();
 
-/// The requests a controlled run services, and its tenure of what it holds.
-pub struct Controls<'a> {
-    pub control: &'a RunControl,
-    pub tenure: &'a mut Tenure,
-}
-
-/// Like [`run`], with asynchronous requests serviced at block boundaries,
-/// and a hand-off served when `controls.tenure` makes it due.
-/// `cache` carries compiled code, persistent `PhysicalTlb`, and `ChainState`
-/// from one call to the next when the memory owner supplies a domain and
-/// non-zero `code_epoch`/`tlb_generation`.
-#[allow(clippy::too_many_arguments)]
-pub fn run_controlled<X: ExecuteBlock>(
-    cpu: &mut CpuState,
-    monitor: &mut ExclusiveMonitor,
-    memory: &mut impl GuestMemory,
-    executor: &mut X,
-    limits: BlockLimits,
-    budget: u64,
-    controls: Controls<'_>,
-    cache: &mut DispatchCache<X::Code>,
-) -> Report<X::Error> {
-    run_with_cache(
-        cpu,
-        monitor,
-        memory,
-        executor,
-        limits,
-        budget,
-        Some(controls),
-        cache,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_with_cache<X: ExecuteBlock>(
-    cpu: &mut CpuState,
-    monitor: &mut ExclusiveMonitor,
-    memory: &mut impl GuestMemory,
-    executor: &mut X,
-    limits: BlockLimits,
-    budget: u64,
-    mut controls: Option<Controls<'_>>,
-    cache: &mut DispatchCache<X::Code>,
-) -> Report<X::Error> {
-    let mut remaining = budget;
-    let mut total_blocks = 0u64;
-    let mut total_work = RunWork::default();
-    let initial_undefined = cpu.undefined_el0_deliveries;
-    let mut resuming_mark_code = false;
-    cache.with_inline_session(memory, |session| {
-        match session.run_inner(
-            cpu,
-            monitor,
-            executor,
+    let persist_domain = memory.code_cache_domain();
+    let context = if retain_blocks {
+        persist_domain.map(|domain| CacheContext {
+            domain,
             limits,
-            remaining,
-            controls.as_mut(),
-            resuming_mark_code,
-        ) {
-            SessionRun::MarkCodePage {
-                request,
-                blocks,
-                work,
-            } => {
-                total_blocks += blocks;
-                remaining = remaining.saturating_sub(blocks);
-                total_work.accumulate(work);
-                resuming_mark_code = true;
-                InlineSessionStep::MarkCodePage(request)
-            }
-            SessionRun::Finished(mut report) => {
-                report.blocks += total_blocks;
-                total_work.accumulate(report.work);
-                report.work = total_work;
-                report.undefined_el0_deliveries =
-                    cpu.undefined_el0_deliveries.wrapping_sub(initial_undefined);
-                InlineSessionStep::Done(report)
-            }
+            chaining,
+            inline_memory,
+        })
+    } else {
+        None
+    };
+    if context.is_none() || state.context != context {
+        if state.blocks.census().blocks > 0 {
+            work.code_flushes += 1;
         }
-    })
-}
+        state.blocks.clear();
+        state.tlb.invalidate();
+        state.tlb_epoch = None;
+        for bank in inline_banks.iter_mut().flatten() {
+            bank.flush();
+        }
+        inline_pool.reset();
+        if chaining && executor.unlink(None) {
+            work.chain.record_link_drop(None);
+        }
+        state.chain_state.reset();
+    }
+    state.context = context;
 
-impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
-    /// Run at most `budget` blocks inside this rank-2 inline-memory session,
-    /// preserving EL0/EL1 inline TLB leases across `Stop::Budget` and
-    /// `Stop::SgiSent` quanta.
-    #[allow(clippy::too_many_arguments)]
-    pub fn run_controlled<X: ExecuteBlock<Code = C>>(
-        &mut self,
-        cpu: &mut CpuState,
-        monitor: &mut ExclusiveMonitor,
-        executor: &mut X,
-        limits: BlockLimits,
-        budget: u64,
-        mut controls: Controls<'_>,
-    ) -> SessionRun<'run, X::Error> {
-        self.run_inner(
-            cpu,
-            monitor,
-            executor,
-            limits,
-            budget,
-            Some(&mut controls),
-            false,
-        )
+    let entry_tlb_gen = memory.tlb_generation();
+    let entry_code_epoch = memory.code_epoch();
+    let can_persist = retain_stage1
+        && persist_domain.is_some()
+        && entry_tlb_gen != 0
+        && (!chaining || entry_code_epoch != 0);
+
+    if can_persist {
+        let expected_epoch = persist_domain.map(|d| (d, entry_tlb_gen));
+        if state.tlb_epoch != expected_epoch {
+            state.tlb.invalidate();
+            for bank in inline_banks.iter_mut().flatten() {
+                bank.flush();
+            }
+            inline_pool.reset();
+            state.tlb_epoch = expected_epoch;
+        }
+    } else {
+        state.tlb.invalidate();
+        state.tlb_epoch = None;
+        for bank in inline_banks.iter_mut().flatten() {
+            bank.flush();
+        }
+        inline_pool.reset();
+        if chaining && executor.unlink(None) {
+            work.chain.record_link_drop(None);
+        }
+        state.chain_state.reset();
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn run_inner<X: ExecuteBlock<Code = C>>(
-        &mut self,
-        cpu: &mut CpuState,
-        monitor: &mut ExclusiveMonitor,
-        executor: &mut X,
-        limits: BlockLimits,
-        budget: u64,
-        controls: Option<&mut Controls<'_>>,
-        resuming_mark_code: bool,
-    ) -> SessionRun<'run, X::Error> {
-        let (control, mut tenure) = match controls {
-            Some(Controls { control, tenure }) => (Some(*control), Some(&mut **tenure)),
-            None => (None, None),
-        };
-        let retain_blocks = executor.retain_blocks();
-        let retain_stage1 = executor.retain_stage1() && self.memory.stage1_is_local();
-        let chaining = retain_blocks && retain_stage1 && executor.chain_blocks();
-        let inline_memory = retain_stage1 && executor.inline_memory();
-        let native_atomics = inline_memory && executor.native_atomics();
-        // The window whose write translation the last exit filled: a second
-        // miss there means the page can't be lent, and takes the handler.
-        let mut filled: Option<(ProgramCounter, u64)> = None;
-        let mut blocks = 0;
-        let mut work = RunWork::default();
+    let initial_undefined = cpu.undefined_el0_deliveries;
 
-        let persist_domain = self.memory.code_cache_domain();
-        let context = if retain_blocks {
-            persist_domain.map(|domain| CacheContext {
+    let mut measured = MeasuredMemory {
+        inline_banks: &mut inline_banks,
+        inline_pool: &mut inline_pool,
+        inner: memory,
+        walks: 0,
+        retain_stage1,
+        inline_memory,
+        tlb: &mut state.tlb,
+        code_writes: chaining.then(Vec::new),
+        code_write_failed: false,
+    };
+    let memory = &mut measured;
+    let cache = &mut state.blocks;
+    let chain_state = &mut state.chain_state;
+    let tlb_epoch = &mut state.tlb_epoch;
+
+    let stop = loop {
+        if blocks >= budget {
+            break Stop::Budget;
+        }
+        if memory.inner.must_go_out() {
+            break Stop::GoOut;
+        }
+        // An SGI to another PE is owed to it now (12.2.21), not when this
+        // launch ends: the next block waits until the provider routes it.
+        if !cpu.sgi_writes.is_empty() {
+            break Stop::SgiSent;
+        }
+        if control.take(RunControl::KICK) && !wrong!(KickIsForgotten) {
+            break Stop::Kicked;
+        }
+        if control.take(RunControl::RESCHEDULE) {
+            break Stop::Reschedule;
+        }
+        // D1.13.4: an unmasked IRQ is taken at the next instruction
+        // boundary, from the provider's line or the GIC CPU interface.
+        if !cpu.pstate.daif.irq_masked() && (control.take(RunControl::IRQ) || cpu.irq_pending()) {
+            monitor.clear();
+            take_exception(cpu, Exception::Irq);
+        }
+        // DDI0487G.a D1.12.4: PC alignment precedes instruction aborts
+        // and illegal execution state, so both checks precede block fetch.
+        if !cpu.pc.0.is_multiple_of(4) {
+            take_exception(cpu, Exception::PcAlignment);
+        } else if cpu.pstate.il {
+            take_exception(cpu, Exception::IllegalExecutionState);
+        }
+        // D5.8: an instruction abort on the block's first word is taken at
+        // that PC; later words that fault end the block before them, and
+        // fault as the first word of the next block.
+        let (pa, fetch_leaf_shift) = match fetch_address_with_leaf(cpu, memory, cpu.pc) {
+            Ok(found) => found,
+            Err(Stage1Error::Abort(fault)) => match mmu::fault_exception(fault) {
+                Some(exception) => {
+                    // A taken abort spends one budget step, so a vector that
+                    // itself faults cannot spin without bound.
+                    take_exception(cpu, exception);
+                    blocks += 1;
+                    continue;
+                }
+                None => break Stop::Fetch(VirtualAddress(cpu.pc.0)),
+            },
+            Err(_) => break Stop::Fetch(VirtualAddress(cpu.pc.0)),
+        };
+        let key = BlockKey::for_cpu(cpu);
+        let mut active_handle = None;
+        if chaining {
+            let (domain, enabled, cur_code_epoch, cur_tlb_gen) = if can_persist {
+                let cur_code_epoch = memory.inner.code_epoch();
+                let cur_tlb_gen = memory.inner.tlb_generation();
+                (
+                    (persist_domain, inline_memory),
+                    cur_tlb_gen != 0,
+                    cur_code_epoch,
+                    cur_tlb_gen,
+                )
+            } else {
+                ((None, inline_memory), true, 1, 1)
+            };
+            let was_empty = chain_state.occupied_count() == 0;
+            let generation = A64ChainGeneration {
                 domain,
+                regime: key.registers,
+                code_epoch: cur_code_epoch,
+                tlb_generation: cur_tlb_gen,
                 limits,
-                chaining,
-                inline_memory,
-            })
+            };
+            match chain_state.reconcile(enabled, generation) {
+                RegimeChainTransition::Active {
+                    handle,
+                    unlink,
+                    cause,
+                    reused_existing,
+                } => {
+                    if !unlink.is_empty() && unlink_executor_slots(executor, unlink) {
+                        work.chain.record_link_drop(cause);
+                    } else if was_empty && !reused_existing {
+                        // Fresh binding on this DispatchCache: clear any stale
+                        // entries if the executor was previously used elsewhere.
+                        let _ = executor.unlink(None);
+                    }
+                    executor.select_chain_slot(handle.slot_index());
+                    active_handle = Some(handle);
+                }
+                RegimeChainTransition::DisabledDrop { unlink, cause } => {
+                    if unlink_executor_slots(executor, unlink) {
+                        work.chain.record_link_drop(Some(cause));
+                    }
+                }
+                RegimeChainTransition::Disabled => {
+                    if executor.unlink(None) {
+                        work.chain.record_link_drop(Some(LinkDropCause::Off));
+                    }
+                }
+            }
+        }
+        let frame = FrameGpa::new(pa.0 & !(CODE_PAGE_BYTES - 1));
+        let code = if retain_blocks {
+            memory
+                .code_generation(frame)
+                .map(|generation| CodeIdentity { frame, generation })
         } else {
             None
         };
-        if !resuming_mark_code && (context.is_none() || self.state.context != context) {
-            if self.state.blocks.census().blocks > 0 {
-                work.code_flushes += 1;
-            }
-            self.state.blocks.clear();
-            self.state.tlb.invalidate();
-            self.state.tlb_epoch = None;
-            for bank in self.inline_banks.iter_mut().flatten() {
-                bank.flush();
-            }
-            self.inline_pool.reset();
-            if chaining && executor.unlink(None) {
-                work.chain.record_link_drop(None);
-            }
-            self.state.chain_state.reset();
-        }
-        self.state.context = context;
-
-        let entry_tlb_gen = self.memory.tlb_generation();
-        let entry_code_epoch = self.memory.code_epoch();
-        let can_persist = retain_stage1
-            && persist_domain.is_some()
-            && entry_tlb_gen != 0
-            && (!chaining || entry_code_epoch != 0);
-
-        if can_persist {
-            let expected_epoch = persist_domain.map(|d| (d, entry_tlb_gen));
-            if self.state.tlb_epoch != expected_epoch {
-                self.state.tlb.invalidate();
-                for bank in self.inline_banks.iter_mut().flatten() {
-                    bank.flush();
-                }
-                self.inline_pool.reset();
-                self.state.tlb_epoch = expected_epoch;
-            }
-        } else if !resuming_mark_code {
-            self.state.tlb.invalidate();
-            self.state.tlb_epoch = None;
-            for bank in self.inline_banks.iter_mut().flatten() {
-                bank.flush();
-            }
-            self.inline_pool.reset();
-            if chaining && executor.unlink(None) {
-                work.chain.record_link_drop(None);
-            }
-            self.state.chain_state.reset();
-        }
-
-        let initial_undefined = cpu.undefined_el0_deliveries;
-        let tried_mark_frame = self.tried_mark_frame;
-
-        let mut measured = MeasuredMemory {
-            inline_banks: &mut self.inline_banks,
-            inline_pool: &mut self.inline_pool,
-            inner: self.memory,
-            walks: 0,
-            retain_stage1,
-            inline_memory,
-            tlb: &mut self.state.tlb,
-            code_writes: chaining.then(Vec::new),
-            code_write_failed: false,
-        };
-        let memory = &mut measured;
-        let cache = &mut self.state.blocks;
-        let chain_state = &mut self.state.chain_state;
-        let tlb_epoch = &mut self.state.tlb_epoch;
-        let memory_exits = &mut self.state.memory_exits;
-
-        enum RunStep<E> {
-            Done(Stop<E>),
-            MarkCodePage(FrameGpa),
-        }
-
-        let step = loop {
-            if blocks >= budget {
-                break RunStep::Done(Stop::Budget);
-            }
-            if let Some(control) = control {
-                // An SGI to another PE is owed to it now (12.2.21), not when this
-                // launch ends: the next block waits until the provider routes it.
-                if !cpu.sgi_writes.is_empty() {
-                    break RunStep::Done(Stop::SgiSent);
-                }
-                if control.take(RunControl::KICK) {
-                    break RunStep::Done(Stop::Kicked);
-                }
-                if control.take(RunControl::RESCHEDULE) {
-                    break RunStep::Done(Stop::Reschedule);
-                }
-                if let Some(tenure) = tenure.as_deref_mut() {
-                    match tenure.boundary(control.pending(RunControl::HANDOFF), monitor.is_open()) {
-                        Boundary::HandOff if control.take(RunControl::HANDOFF) => {
-                            break RunStep::Done(Stop::Handoff);
-                        }
-                        // A withheld hand-off keeps the request: a take-then-
-                        // decline would lose the hand-off owed once the window
-                        // closes (#3391's lost hand-off again).
-                        Boundary::Withhold | Boundary::HandOff | Boundary::Run => {}
-                    }
-                }
-            }
-            // D1.13.4: an unmasked IRQ is taken at the next instruction
-            // boundary, from the provider's line or the GIC CPU interface.
-            if !cpu.pstate.daif.irq_masked()
-                && (control.is_some_and(|control| control.take(RunControl::IRQ))
-                    || cpu.irq_pending())
+        let uncached;
+        let key_hash = block_cache_l1_hash(cpu.pc.0, u64::from(key.el1));
+        let cached = cache.get_hashed(&key, key_hash);
+        let (resident, (block, executable)) = if let Some(resident) =
+            cached.filter(|r| Some(r.identity) == code)
+        {
+            (Some(resident), resident.prepared())
+        } else {
+            if chaining
+                && !can_persist
+                && let Some(stale) = cached
+                && executor.unlink(Some(stale.identity.frame))
             {
-                monitor.clear();
-                take_exception(cpu, Exception::Irq);
+                work.chain.record_link_drop(Some(LinkDropCause::Code));
             }
-            // DDI0487G.a D1.12.4: PC alignment precedes instruction aborts
-            // and illegal execution state, so both checks precede block fetch.
-            if !cpu.pc.0.is_multiple_of(4) {
-                take_exception(cpu, Exception::PcAlignment);
-            } else if cpu.pstate.il {
-                take_exception(cpu, Exception::IllegalExecutionState);
-            }
-            // D5.8: an instruction abort on the block's first word is taken at
-            // that PC; later words that fault end the block before them, and
-            // fault as the first word of the next block.
-            let (pa, fetch_leaf_shift) = match fetch_address_with_leaf(cpu, memory, cpu.pc) {
-                Ok(found) => found,
-                Err(Stage1Error::Abort(fault)) => match mmu::fault_exception(fault) {
-                    Some(exception) => {
-                        // A taken abort spends one budget step, so a vector that
-                        // itself faults cannot spin without bound.
-                        take_exception(cpu, exception);
-                        blocks += 1;
-                        if let Some(tenure) = tenure.as_deref_mut() {
-                            tenure.ran_blocks(1);
-                        }
-                        continue;
-                    }
-                    None => break RunStep::Done(Stop::Fetch(VirtualAddress(cpu.pc.0))),
-                },
-                Err(_) => break RunStep::Done(Stop::Fetch(VirtualAddress(cpu.pc.0))),
+            let Ok(first) = read_word(memory, pa) else {
+                break Stop::Fetch(VirtualAddress(cpu.pc.0));
             };
-            let key = BlockKey::for_cpu(cpu);
-            let mut active_handle = None;
-            if chaining {
-                let (domain, enabled, cur_code_epoch, cur_tlb_gen) = if can_persist {
-                    let cur_code_epoch = memory.inner.code_epoch();
-                    let cur_tlb_gen = memory.inner.tlb_generation();
-                    (
-                        (persist_domain, inline_memory),
-                        cur_tlb_gen != 0,
-                        cur_code_epoch,
-                        cur_tlb_gen,
-                    )
+            let mut fetched_whole_block = true;
+            let inline_policy = InlineAccessPolicy::for_cpu(cpu, inline_memory, native_atomics);
+            let guest = split_block_for_run(cpu.pc, limits, cpu.pstate.el, inline_policy, |pc| {
+                let word = if pc == cpu.pc {
+                    Some(first)
                 } else {
-                    ((None, inline_memory), true, 1, 1)
+                    fetch_address(cpu, memory, pc)
+                        .ok()
+                        .and_then(|pa| read_word(memory, pa).ok())
                 };
-                let was_empty = chain_state.occupied_count() == 0;
-                let generation = A64ChainGeneration {
-                    domain,
-                    regime: key.registers,
-                    code_epoch: cur_code_epoch,
-                    tlb_generation: cur_tlb_gen,
-                    limits,
-                };
-                match chain_state.reconcile(enabled, generation) {
-                    RegimeChainTransition::Active {
-                        handle,
-                        unlink,
-                        cause,
-                        reused_existing,
-                    } => {
-                        if !unlink.is_empty() && unlink_executor_slots(executor, unlink) {
-                            work.chain.record_link_drop(cause);
-                        } else if was_empty && !reused_existing {
-                            // Fresh binding on this DispatchCache: clear any stale
-                            // entries if the executor was previously used elsewhere.
-                            let _ = executor.unlink(None);
-                        }
-                        executor.select_chain_slot(handle.slot_index());
-                        active_handle = Some(handle);
-                    }
-                    RegimeChainTransition::DisabledDrop { unlink, cause } => {
-                        if unlink_executor_slots(executor, unlink) {
-                            work.chain.record_link_drop(Some(cause));
-                        }
-                    }
-                    RegimeChainTransition::Disabled => {
-                        if executor.unlink(None) {
-                            work.chain.record_link_drop(Some(LinkDropCause::Off));
-                        }
-                    }
-                }
-            }
-            let frame = Gpa::new(pa.raw() & !(CODE_PAGE_BYTES - 1)).to_frame_gpa();
-            let code = if retain_blocks {
-                memory
-                    .code_generation(frame)
-                    .map(|generation| CodeIdentity { frame, generation })
-            } else {
-                None
+                fetched_whole_block &= word.is_some();
+                word
+            });
+            work.decoded_blocks += 1;
+            work.emitted_blocks += 1;
+            let block = match emit_block_for_run(&guest, chaining) {
+                Ok(block) => block,
+                Err(error) => break Stop::Translate(error),
             };
-            let uncached;
-            let key_hash = block_cache_l1_hash(cpu.pc.0, u64::from(key.el1));
-            let cached = cache.get_hashed(&key, key_hash);
-            let (resident, (block, executable)) = if let Some(resident) =
-                cached.filter(|r| Some(r.identity) == code)
-            {
+            let executable = match executor.prepare(&block) {
+                Ok(code) => code,
+                Err(error) => break Stop::Execute(error),
+            };
+            let prepared = (block, executable);
+            // The version from before the fetch: one read now could
+            // belong to words that another CPU wrote since (#4397's bug 1).
+            if wrong!(LateVersion) {
+                carrick_soft::linger();
+            }
+            let after = memory
+                .code_generation(frame)
+                .map(|generation| CodeIdentity { frame, generation });
+            work.moved_under_a_block += u64::from(after != code);
+            let tag = if wrong!(LateVersion) { after } else { code };
+            let identity = tag.filter(|_| fetched_whole_block);
+            if let Some(identity) = identity {
+                let bytes = prepared.1.code_bytes();
+                let resident = cache.insert_hashed(
+                    key,
+                    key_hash,
+                    Arc::new(ResidentBlock {
+                        identity,
+                        el1: key.el1,
+                        prepared,
+                    }),
+                    bytes,
+                );
                 (Some(resident), resident.prepared())
             } else {
-                if chaining
-                    && !can_persist
-                    && let Some(stale) = cached
-                    && executor.unlink(Some(stale.identity.frame))
-                {
-                    work.chain.record_link_drop(Some(LinkDropCause::Code));
-                }
-                let Ok(first) = read_word(memory, pa) else {
-                    break RunStep::Done(Stop::Fetch(VirtualAddress(cpu.pc.0)));
-                };
-                let mut fetched_whole_block = true;
-                let inline_policy = InlineAccessPolicy::for_cpu(cpu, inline_memory, native_atomics);
-                let guest =
-                    split_block_for_run(cpu.pc, limits, cpu.pstate.el, inline_policy, |pc| {
-                        let word = if pc == cpu.pc {
-                            Some(first)
-                        } else {
-                            fetch_address(cpu, memory, pc)
-                                .ok()
-                                .and_then(|pa| read_word(memory, pa).ok())
-                        };
-                        fetched_whole_block &= word.is_some();
-                        word
-                    });
-                if retain_blocks
-                    && fetched_whole_block
-                    && memory.inner.code_generation(frame).is_none()
-                    && tried_mark_frame != Some(frame)
-                {
-                    // Exit `enter_inline_run` so all EL0/EL1 RAII inline TLB
-                    // leases drop and flush every borrowed host pointer BEFORE
-                    // `mark_code_page` transitions `frame` from writable data
-                    // to code-tracked.
-                    break RunStep::MarkCodePage(frame);
-                }
-                work.decoded_blocks += 1;
-                work.emitted_blocks += 1;
-                let block = match emit_block_for_run(&guest, chaining) {
-                    Ok(block) => block,
-                    Err(error) => break RunStep::Done(Stop::Translate(error)),
-                };
-                let executable = match executor.prepare(&block) {
-                    Ok(code) => code,
-                    Err(error) => break RunStep::Done(Stop::Execute(error)),
-                };
-                let prepared = (block, executable);
-                // The generation from before the fetch: one read now could
-                // belong to words another CPU wrote since (#4397's bug 1).
-                let tag = if retain_blocks && executor.late_code_tag() {
-                    memory
-                        .code_generation(frame)
-                        .map(|generation| CodeIdentity { frame, generation })
-                } else {
-                    code
-                };
-                let identity = tag.filter(|_| fetched_whole_block);
-                if let Some(identity) = identity {
-                    let bytes = prepared.1.code_bytes();
-                    let resident = cache.insert_hashed(
-                        key,
-                        key_hash,
-                        Arc::new(ResidentBlock {
-                            identity,
-                            el1: key.el1,
-                            prepared,
-                        }),
-                        bytes,
-                    );
-                    (Some(resident), resident.prepared())
-                } else {
-                    uncached = prepared;
-                    (None, (&uncached.0, &uncached.1))
-                }
-            };
-            if chaining
-                && let Some(handle) = active_handle
-                && let Some(resident) = resident
-                && chain_state
-                    .record_exec_page(handle, GuestVa::new(cpu.pc.0), fetch_leaf_shift)
-                    .is_ok()
-                && executor.link_block(resident)
-            {
-                work.chain.record_link_written();
+                uncached = prepared;
+                (None, (&uncached.0, &uncached.1))
             }
-            work.dispatches += 1;
-            // Every successor inherits these loans. The memory owner refuses
-            // writable loans to all tracked code, including other linked pages.
-            let chain_exit = chaining && !matches!(block.terminator(), Terminator::Handler(_));
-            // The steps this launch was given, and whether the chain quantum
-            // (not the run budget or the tenure) set them.
-            let mut launch_steps = 1;
-            let mut launch_quantum_bound = false;
-            let inline_ram = if block.has_inline_memory()
-                || (chain_exit && inline_memory && mmu::enabled(cpu))
-            {
-                // Only code-tracked blocks (`resident.is_some()`) allow inline
-                // writes: `RunStep::MarkCodePage` already exited
-                // `enter_inline_run` (dropping and flushing every inline write
-                // lease before `mark_code_page`), and `inline_ram_page_for_run(..., true)`
-                // refuses code-tracked frames.
+        };
+        if chaining
+            && let Some(handle) = active_handle
+            && let Some(resident) = resident
+            && chain_state
+                .record_exec_page(handle, GuestVa::new(cpu.pc.0), fetch_leaf_shift)
+                .is_ok()
+            && executor.link_block(resident)
+        {
+            work.chain.record_link_written();
+        }
+        work.dispatches += 1;
+        // Every successor inherits these loans. The memory owner refuses
+        // writable loans to all tracked code, including other linked pages.
+        let chain_exit = chaining && !matches!(block.terminator(), Terminator::Handler(_));
+        // The steps this launch was given, and whether the chain quantum
+        // (not the run budget) set them.
+        let mut launch_steps = 1;
+        let mut launch_quantum_bound = false;
+        let inline_ram =
+            if block.has_inline_memory() || (chain_exit && inline_memory && mmu::enabled(cpu)) {
                 memory.inline_ram(cpu, resident.is_some(), monitor)
             } else {
                 BlockMemory::default()
             };
-            let result = if chain_exit {
-                // A chained launch runs at least one block. It exits for a
-                // hand-off request only where the next boundary would serve it:
-                // not while the monitor withholds it (each exit would be one
-                // more withheld boundary), and not before the quantum, which
-                // instead bounds the launch to end where the quantum is met.
-                let handoff = tenure
-                    .as_deref()
-                    .is_some_and(|tenure| tenure.may_hand_off(monitor.is_open()));
-                let poll_mask = RunControl::KICK
-                    | RunControl::RESCHEDULE
-                    | if handoff { RunControl::HANDOFF } else { 0 }
-                    | if cpu.pstate.daif.irq_masked() {
-                        0
-                    } else {
-                        RunControl::IRQ
-                    };
-                let until_quantum =
-                    tenure
-                        .as_deref()
-                        .map_or(u64::MAX, |tenure| match tenure.quantum_left() {
-                            0 => u64::MAX,
-                            left => left,
-                        });
-                let bound = launch_bound(budget - blocks, until_quantum, monitor.is_open());
-                launch_quantum_bound = resident.is_some() && bound.quantum;
-                launch_steps = if resident.is_some() { bound.steps } else { 1 };
-                executor.execute_chain(
-                    block,
-                    executable,
-                    cpu,
-                    inline_ram,
-                    ChainBudget {
-                        steps: launch_steps,
-                        pending: control.map(|control| &control.0),
-                        poll_mask,
-                    },
-                )
+        let result = if chain_exit {
+            // It comes back after a few hundred blocks at the latest, because
+            // another CPU may want to be alone, or a timer may be due.
+            let poll_mask = RunControl::KICK
+                | RunControl::RESCHEDULE
+                | if cpu.pstate.daif.irq_masked() {
+                    0
+                } else {
+                    RunControl::IRQ
+                };
+            let left = budget - blocks;
+            launch_quantum_bound = resident.is_some() && CHAIN_QUANTUM < left;
+            launch_steps = if resident.is_some() {
+                left.min(CHAIN_QUANTUM)
             } else {
-                executor
-                    .execute_with_memory(block, executable, cpu, inline_ram)
-                    .map(|exit| ChainExit::single(exit, cpu.pc))
+                1
             };
-            let result = match result {
-                Ok(result) => result,
-                Err(e) => break RunStep::Done(Stop::Execute(e)),
-            };
-            blocks += 1 + result.preceding_blocks;
-            if let Some(tenure) = tenure.as_deref_mut() {
-                tenure.ran_blocks(1 + result.preceding_blocks);
+            executor.execute_chain(
+                block,
+                executable,
+                cpu,
+                inline_ram,
+                ChainBudget {
+                    steps: launch_steps,
+                    pending: Some(&control.0),
+                    poll_mask,
+                },
+            )
+        } else {
+            executor
+                .execute_with_memory(block, executable, cpu, inline_ram)
+                .map(|exit| ChainExit::single(exit, cpu.pc))
+        };
+        let result = match result {
+            Ok(result) => result,
+            Err(e) => break Stop::Execute(e),
+        };
+        blocks += 1 + result.preceding_blocks;
+        work.executed_blocks += result.preceding_blocks;
+        work.retired_instructions += result.preceding_instructions;
+        if chain_exit {
+            work.chain.record_table_hits(result.preceding_blocks);
+            if result.table_miss {
+                work.chain.record_table_misses(1);
             }
-            work.executed_blocks += result.preceding_blocks;
-            work.retired_instructions += result.preceding_instructions;
-            if chain_exit {
-                work.chain.record_table_hits(result.preceding_blocks);
-                if result.table_miss {
-                    work.chain.record_table_misses(1);
-                }
+        }
+        let block = result.last.as_ref().map_or(block, |last| last.prepared().0);
+        let index = result.exit;
+        let Some(exit) = block.exits().get(index).copied() else {
+            break Stop::BadExit(index);
+        };
+        work.executed_blocks += 1;
+        if launch_quantum_bound
+            && !result.table_miss
+            && result.preceding_blocks + 1 == launch_steps
+            && matches!(exit, BlockExit::Continue(_) | BlockExit::Indirect)
+        {
+            work.quantum_exits += 1;
+        }
+        let instructions = block.guest().instructions().len() as u64;
+        match exit {
+            BlockExit::Continue(pc) => {
+                work.retired_instructions += instructions;
+                cpu.pc = pc;
             }
-            let block = result.last.as_ref().map_or(block, |last| last.prepared().0);
-            let index = result.exit;
-            let Some(exit) = block.exits().get(index).copied() else {
-                break RunStep::Done(Stop::BadExit(index));
-            };
-            work.executed_blocks += 1;
-            if launch_quantum_bound
-                && !result.table_miss
-                && result.preceding_blocks + 1 == launch_steps
-                && matches!(exit, BlockExit::Continue(_) | BlockExit::Indirect)
-            {
-                work.quantum_exits += 1;
+            BlockExit::Indirect => {
+                work.retired_instructions += instructions;
+                cpu.pc = result.indirect_target;
             }
-            let instructions = block.guest().instructions().len() as u64;
-            match exit {
-                BlockExit::Continue(pc) => {
-                    work.retired_instructions += instructions;
-                    cpu.pc = pc;
-                }
-                BlockExit::Indirect => {
-                    work.retired_instructions += instructions;
-                    cpu.pc = result.indirect_target;
-                }
-                BlockExit::Handler(i) => {
-                    // The generated block retires the prefix before the handler.
-                    work.retired_instructions += i.pc().0.wrapping_sub(block.guest().start().0) / 4;
-                    if native_atomics
-                        && !monitor.whole_window
-                        && block.guest().window_at(i.pc())
-                        && let crate::Instruction::AtomicTransfer(t) = i.instruction()
+            BlockExit::Handler(i) => {
+                // The generated block retires the prefix before the handler.
+                work.retired_instructions += i.pc().0.wrapping_sub(block.guest().start().0) / 4;
+                if native_atomics
+                    && !monitor.whole_window
+                    && block.guest().window_at(i.pc())
+                    && let crate::Instruction::AtomicTransfer(t) = i.instruction()
+                {
+                    // The load didn't run. Lend its page for writing (the
+                    // store-exclusive needs that) and run the window again.
+                    monitor.clear();
+                    let va = handler::operand(cpu, t.base);
+                    let site = (i.pc(), va & !(CODE_PAGE_BYTES - 1));
+                    if filled != Some(site)
+                        && memory
+                            .translate_stage1_with_type(
+                                cpu,
+                                GuestVa::new(va),
+                                LeafAccess::Write,
+                                AccessClass::Ordinary,
+                            )
+                            .is_ok()
                     {
-                        // The load didn't run. Lend its page for writing (the
-                        // store-exclusive needs that) and run the window again.
-                        monitor.clear();
-                        let va = handler::operand(cpu, t.base);
-                        let site = (i.pc(), va & !(CODE_PAGE_BYTES - 1));
-                        if filled != Some(site)
-                            && memory
-                                .translate_stage1_with_type(
-                                    cpu,
-                                    GuestVa::new(va),
-                                    LeafAccess::Write,
-                                    AccessClass::Ordinary,
-                                )
-                                .is_ok()
-                        {
-                            filled = Some(site);
-                            cpu.pc = i.pc();
-                            continue;
-                        }
-                        filled = None;
+                        filled = Some(site);
+                        cpu.pc = i.pc();
+                        continue;
                     }
-                    let monitor_was_open = monitor.is_open();
-                    if i.class() == InstructionClass::Exit(ExitReason::Memory)
-                        || matches!(i.instruction(), crate::Instruction::DataCacheZero(_))
-                    {
-                        work.memory_exits += 1;
-                        let cause = classify_memory_exit(cpu.pstate.el, &i, memory, monitor);
-                        record_memory_exit(memory_exits, cpu.pstate.el, &i, cause);
+                    filled = None;
+                }
+                let monitor_was_open = monitor.is_open();
+                if i.class() == InstructionClass::Exit(ExitReason::Memory)
+                    || matches!(i.instruction(), crate::Instruction::DataCacheZero(_))
+                {
+                    work.memory_exits += 1;
+                }
+                cpu.pc = i.pc();
+                let prev_code_epoch = memory.inner.code_epoch();
+                let prev_tlb_gen = memory.inner.tlb_generation();
+                let outcome = handler::execute(cpu, monitor, memory, &i);
+                if native_atomics {
+                    // A store-exclusive the handler met with no reservation
+                    // belongs to a load a native window ran and left by a
+                    // side exit. It failed, which is allowed once; the next
+                    // load goes through the handler so its store can pass.
+                    if is_store_exclusive(&i) && !monitor_was_open {
+                        monitor.whole_window = true;
+                    } else if is_load_exclusive(&i) && monitor.is_open() {
+                        monitor.whole_window = false;
                     }
-                    cpu.pc = i.pc();
-                    let prev_code_epoch = memory.inner.code_epoch();
-                    let prev_tlb_gen = memory.inner.tlb_generation();
-                    let outcome = handler::execute(cpu, monitor, memory, &i);
-                    if native_atomics {
-                        // A store-exclusive the handler met with no reservation
-                        // belongs to a load a native window ran and left by a
-                        // side exit. It failed, which is allowed once; the next
-                        // load goes through the handler so its store can pass.
-                        if is_store_exclusive(&i) && !monitor_was_open {
-                            monitor.whole_window = true;
-                        } else if is_load_exclusive(&i) && monitor.is_open() {
-                            monitor.whole_window = false;
-                        }
-                    }
-                    let cur_tlb_gen = memory.inner.tlb_generation();
-                    if cur_tlb_gen != prev_tlb_gen {
-                        // A memory write during `handler::execute` altered
-                        // host-shared inline-loan eligibility (e.g., EL1
-                        // dynamically published a new `ResidencySegment`
-                        // extension or `ReservationNode` bank). Evict all
-                        // inline RAM loans before the next guest instruction
-                        // can hit a stale `SoftTlbPlane` entry.
-                        memory.flush_inline();
-                        *tlb_epoch = persist_domain
-                            .and_then(|d| (cur_tlb_gen != 0).then_some((d, cur_tlb_gen)));
-                        if chaining {
-                            let mask = chain_state.invalidate_all();
-                            if unlink_executor_slots(executor, mask) {
-                                work.chain.record_link_drop(Some(LinkDropCause::Tlb));
-                            }
+                }
+                let cur_tlb_gen = memory.inner.tlb_generation();
+                if cur_tlb_gen != prev_tlb_gen {
+                    // A memory write during `handler::execute` altered
+                    // host-shared inline-loan eligibility (e.g., EL1
+                    // dynamically published a new `ResidencySegment`
+                    // extension or `ReservationNode` bank). Evict all
+                    // inline RAM loans before the next guest instruction
+                    // can hit a stale `SoftTlbPlane` entry.
+                    memory.flush_inline();
+                    *tlb_epoch =
+                        persist_domain.and_then(|d| (cur_tlb_gen != 0).then_some((d, cur_tlb_gen)));
+                    if chaining {
+                        let mask = chain_state.invalidate_all();
+                        if unlink_executor_slots(executor, mask) {
+                            work.chain.record_link_drop(Some(LinkDropCause::Tlb));
                         }
                     }
-                    if let Some(frames) = &mut memory.code_writes {
-                        let mut unlinked = false;
-                        for frame in frames.drain(..) {
-                            if executor.unlink(Some(frame)) {
-                                work.chain.record_link_drop(Some(LinkDropCause::Code));
-                                unlinked = true;
-                            }
-                        }
-                        if core::mem::take(&mut memory.code_write_failed) && executor.unlink(None) {
+                }
+                if let Some(frames) = &mut memory.code_writes {
+                    let mut unlinked = false;
+                    for frame in frames.drain(..) {
+                        if executor.unlink(Some(frame)) {
                             work.chain.record_link_drop(Some(LinkDropCause::Code));
-                            let _ = chain_state.invalidate_all();
-                            unlinked = false;
-                        }
-                        if unlinked {
-                            let new_code_epoch = memory.inner.code_epoch();
-                            let _ = chain_state
-                                .advance_code_epoch_checked(prev_code_epoch, new_code_epoch);
+                            unlinked = true;
                         }
                     }
-                    match outcome {
-                        Outcome::Continue => {
-                            work.retired_instructions += 1;
-                            // A flat access bypasses the TLB. Drop the previous
-                            // regime now, even if the guest later restores its
-                            // exact register values before re-enabling stage 1.
-                            if !mmu::enabled(cpu) {
-                                memory.tlb.invalidate();
-                                memory.flush_inline();
-                            }
+                    if core::mem::take(&mut memory.code_write_failed) && executor.unlink(None) {
+                        work.chain.record_link_drop(Some(LinkDropCause::Code));
+                        let _ = chain_state.invalidate_all();
+                        unlinked = false;
+                    }
+                    if unlinked {
+                        let new_code_epoch = memory.inner.code_epoch();
+                        let _ =
+                            chain_state.advance_code_epoch_checked(prev_code_epoch, new_code_epoch);
+                    }
+                }
+                match outcome {
+                    Outcome::Continue => {
+                        work.retired_instructions += 1;
+                        // A flat access bypasses the TLB. Drop the previous
+                        // regime now, even if the guest later restores its
+                        // exact register values before re-enabling stage 1.
+                        if !mmu::enabled(cpu) {
+                            memory.tlb.invalidate();
+                            memory.flush_inline();
                         }
-                        Outcome::Fault => {}
-                        Outcome::Event(event) => {
-                            match event {
-                                Event::Ic(_) => {
-                                    work.code_flushes += 1;
-                                    cache.clear();
-                                    let _ = chain_state.invalidate_all();
-                                    if chaining && executor.unlink(None) {
-                                        work.chain.record_link_drop(Some(LinkDropCause::Code));
-                                    }
+                    }
+                    Outcome::Fault => {}
+                    Outcome::Event(event) => {
+                        match event {
+                            Event::Ic(_) => {
+                                work.code_flushes += 1;
+                                cache.clear();
+                                memory.inner.invalidate_all_code();
+                                let _ = chain_state.invalidate_all();
+                                if chaining && executor.unlink(None) {
+                                    work.chain.record_link_drop(Some(LinkDropCause::Code));
                                 }
-                                Event::IcFrame(frame) if chaining => {
-                                    if executor.unlink(Some(frame)) {
-                                        work.chain.record_link_drop(Some(LinkDropCause::Code));
-                                    }
-                                    let new_code_epoch = memory.inner.code_epoch();
-                                    let _ = chain_state.advance_code_epoch_checked(
-                                        prev_code_epoch,
-                                        new_code_epoch,
-                                    );
+                            }
+                            Event::IcFrame(frame) if chaining => {
+                                if executor.unlink(Some(frame)) {
+                                    work.chain.record_link_drop(Some(LinkDropCause::Code));
                                 }
-                                Event::Tlbi(notice) => {
-                                    work.tlb_invalidations += 1;
-                                    match classify_tlbi(notice, cpu.el1.tcr.0) {
-                                        TlbiScope::VaAsid {
-                                            va,
-                                            asid,
-                                            broadcast,
-                                        } => {
-                                            let _ = memory
-                                                .tlb
-                                                .evict_va(va, VaMatch::Low56, |r| r.asid() == asid);
-                                            memory.evict_inline_va(va);
-                                            if chaining {
-                                                // Invalidate EVERY pooled regime whose executable
-                                                // tracker covers `va` (covering both ASID-local and
-                                                // global `nG=0` code pages; 0 drops on data pages).
-                                                let mask = chain_state.invalidate_va(va, |_| true);
-                                                if unlink_executor_slots(executor, mask) {
-                                                    work.chain
-                                                        .record_link_drop(Some(LinkDropCause::Tlb));
-                                                }
-                                            }
-                                            if broadcast {
-                                                record_broadcast_tlbi(
-                                                    memory,
-                                                    executor,
-                                                    chain_state,
-                                                    tlb_epoch,
-                                                    persist_domain,
-                                                    chaining,
-                                                    &mut work,
-                                                );
-                                            }
-                                        }
-                                        TlbiScope::VaAllAsid { va, broadcast } => {
-                                            let _ =
-                                                memory.tlb.evict_va(va, VaMatch::Low56, |_| true);
-                                            memory.evict_inline_va(va);
-                                            if chaining {
-                                                let mask = chain_state.invalidate_va(va, |_| true);
-                                                if unlink_executor_slots(executor, mask) {
-                                                    work.chain
-                                                        .record_link_drop(Some(LinkDropCause::Tlb));
-                                                }
-                                            }
-                                            if broadcast {
-                                                record_broadcast_tlbi(
-                                                    memory,
-                                                    executor,
-                                                    chain_state,
-                                                    tlb_epoch,
-                                                    persist_domain,
-                                                    chaining,
-                                                    &mut work,
-                                                );
-                                            }
-                                        }
-                                        TlbiScope::Asid { asid, broadcast } => {
-                                            let _ = memory
-                                                .tlb
-                                                .evict_non_global_where(|r| r.asid() == asid);
-                                            memory.flush_inline_asid(asid);
-                                            if chaining {
-                                                let mask = chain_state
-                                                    .invalidate_where(|r| r.asid() == asid);
-                                                if unlink_executor_slots(executor, mask) {
-                                                    work.chain
-                                                        .record_link_drop(Some(LinkDropCause::Tlb));
-                                                }
-                                            }
-                                            if broadcast {
-                                                record_broadcast_tlbi(
-                                                    memory,
-                                                    executor,
-                                                    chain_state,
-                                                    tlb_epoch,
-                                                    persist_domain,
-                                                    chaining,
-                                                    &mut work,
-                                                );
-                                            }
-                                        }
-                                        TlbiScope::Global => {
-                                            memory.inner.record_tlbi();
-                                            let new_tlb_gen = memory.inner.tlb_generation();
-                                            let _ = chain_state.invalidate_all();
-                                            if chaining && executor.unlink(None) {
+                                let new_code_epoch = memory.inner.code_epoch();
+                                let _ = chain_state
+                                    .advance_code_epoch_checked(prev_code_epoch, new_code_epoch);
+                            }
+                            Event::Tlbi(notice) => {
+                                work.tlb_invalidations += 1;
+                                match classify_tlbi(notice, cpu.el1.tcr.0) {
+                                    TlbiScope::VaAsid {
+                                        va,
+                                        asid,
+                                        broadcast,
+                                    } => {
+                                        let _ = memory
+                                            .tlb
+                                            .evict_va(va, VaMatch::Low56, |r| r.asid() == asid);
+                                        memory.evict_inline_va(va);
+                                        if chaining {
+                                            // Invalidate EVERY pooled regime whose executable
+                                            // tracker covers `va` (covering both ASID-local and
+                                            // global `nG=0` code pages; 0 drops on data pages).
+                                            let mask = chain_state.invalidate_va(va, |_| true);
+                                            if unlink_executor_slots(executor, mask) {
                                                 work.chain
                                                     .record_link_drop(Some(LinkDropCause::Tlb));
                                             }
-                                            memory.tlb.invalidate();
-                                            memory.flush_inline();
-                                            *tlb_epoch = persist_domain.and_then(|d| {
-                                                (new_tlb_gen != 0).then_some((d, new_tlb_gen))
-                                            });
+                                        }
+                                        if broadcast {
+                                            record_broadcast_tlbi(
+                                                memory,
+                                                executor,
+                                                chain_state,
+                                                tlb_epoch,
+                                                persist_domain,
+                                                chaining,
+                                                &mut work,
+                                            );
                                         }
                                     }
+                                    TlbiScope::VaAllAsid { va, broadcast } => {
+                                        let _ = memory.tlb.evict_va(va, VaMatch::Low56, |_| true);
+                                        memory.evict_inline_va(va);
+                                        if chaining {
+                                            let mask = chain_state.invalidate_va(va, |_| true);
+                                            if unlink_executor_slots(executor, mask) {
+                                                work.chain
+                                                    .record_link_drop(Some(LinkDropCause::Tlb));
+                                            }
+                                        }
+                                        if broadcast {
+                                            record_broadcast_tlbi(
+                                                memory,
+                                                executor,
+                                                chain_state,
+                                                tlb_epoch,
+                                                persist_domain,
+                                                chaining,
+                                                &mut work,
+                                            );
+                                        }
+                                    }
+                                    TlbiScope::Asid { asid, broadcast } => {
+                                        let _ =
+                                            memory.tlb.evict_non_global_where(|r| r.asid() == asid);
+                                        memory.flush_inline_asid(asid);
+                                        if chaining {
+                                            let mask =
+                                                chain_state.invalidate_where(|r| r.asid() == asid);
+                                            if unlink_executor_slots(executor, mask) {
+                                                work.chain
+                                                    .record_link_drop(Some(LinkDropCause::Tlb));
+                                            }
+                                        }
+                                        if broadcast {
+                                            record_broadcast_tlbi(
+                                                memory,
+                                                executor,
+                                                chain_state,
+                                                tlb_epoch,
+                                                persist_domain,
+                                                chaining,
+                                                &mut work,
+                                            );
+                                        }
+                                    }
+                                    TlbiScope::Global => {
+                                        memory.inner.record_tlbi();
+                                        let new_tlb_gen = memory.inner.tlb_generation();
+                                        let _ = chain_state.invalidate_all();
+                                        if chaining && executor.unlink(None) {
+                                            work.chain.record_link_drop(Some(LinkDropCause::Tlb));
+                                        }
+                                        memory.tlb.invalidate();
+                                        memory.flush_inline();
+                                        *tlb_epoch = persist_domain.and_then(|d| {
+                                            (new_tlb_gen != 0).then_some((d, new_tlb_gen))
+                                        });
+                                    }
                                 }
-                                _ => {}
                             }
-                            if matches!(
+                            _ => {}
+                        }
+                        if matches!(
+                            event,
+                            Event::ProviderExit(_)
+                                | Event::Tlbi(_)
+                                | Event::Ic(_)
+                                | Event::IcFrame(_)
+                                | Event::Hint(_)
+                        ) {
+                            work.retired_instructions += 1;
+                        }
+                        if !absorbed(event) {
+                            break Stop::Event {
+                                instruction: i,
                                 event,
-                                Event::ProviderExit(_)
-                                    | Event::Tlbi(_)
-                                    | Event::Ic(_)
-                                    | Event::IcFrame(_)
-                                    | Event::Hint(_)
-                            ) {
-                                work.retired_instructions += 1;
-                            }
-                            if !absorbed(event) {
-                                break RunStep::Done(Stop::Event {
-                                    instruction: i,
-                                    event,
-                                });
-                            }
+                            };
                         }
                     }
                 }
             }
-        };
-
-        work.stage1_walks = measured.walks;
-        let end_tlb_gen = measured.inner.tlb_generation();
-        let end_code_epoch = measured.inner.code_epoch();
-        drop(measured);
-
-        match step {
-            RunStep::MarkCodePage(frame) => SessionRun::MarkCodePage {
-                request: MarkCodePageRequest::new(frame),
-                blocks,
-                work,
-            },
-            RunStep::Done(stop) => {
-                let end_persist = retain_stage1
-                    && persist_domain.is_some()
-                    && end_tlb_gen != 0
-                    && (!chaining || end_code_epoch != 0);
-                if !end_persist {
-                    if chaining && executor.unlink(None) {
-                        work.chain.record_link_drop(None);
-                    }
-                    self.state.chain_state.reset();
-                    self.state.tlb.invalidate();
-                    self.state.tlb_epoch = None;
-                    for bank in self.inline_banks.iter_mut().flatten() {
-                        bank.flush();
-                    }
-                    self.inline_pool.reset();
-                }
-                if context.is_none() {
-                    // Without an inventory identity the code is not valid past this call.
-                    self.state.context = None;
-                    self.state.blocks.clear();
-                }
-                SessionRun::Finished(Report {
-                    blocks,
-                    work,
-                    undefined_el0_deliveries: cpu
-                        .undefined_el0_deliveries
-                        .wrapping_sub(initial_undefined),
-                    pc: cpu.pc,
-                    stop,
-                })
-            }
         }
+    };
+
+    work.stage1_walks = measured.walks;
+    let end_tlb_gen = measured.inner.tlb_generation();
+    let end_code_epoch = measured.inner.code_epoch();
+    drop(measured);
+
+    let end_persist = retain_stage1
+        && persist_domain.is_some()
+        && end_tlb_gen != 0
+        && (!chaining || end_code_epoch != 0);
+    if !end_persist {
+        if chaining && executor.unlink(None) {
+            work.chain.record_link_drop(None);
+        }
+        state.chain_state.reset();
+        state.tlb.invalidate();
+        state.tlb_epoch = None;
+        for bank in inline_banks.iter_mut().flatten() {
+            bank.flush();
+        }
+        inline_pool.reset();
+    }
+    if context.is_none() {
+        // Without an inventory identity the code is not valid past this call.
+        state.context = None;
+        state.blocks.clear();
+    }
+    Report {
+        blocks,
+        work,
+        undefined_el0_deliveries: cpu.undefined_el0_deliveries.wrapping_sub(initial_undefined),
+        pc: cpu.pc,
+        stop,
     }
 }
 
@@ -2928,6 +1905,7 @@ mod tests {
             }
         }
     }
+    impl RunMemory<'_> for Flat {}
     impl GuestMemory for Flat {
         fn read(&mut self, a: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
             for (i, b) in bytes.iter_mut().enumerate() {
@@ -2957,13 +1935,35 @@ mod tests {
         cpu
     }
 
+    /// [`run`] with a new cache, and nobody who asks for anything.
+    fn run_afresh<X: ExecuteBlock>(
+        cpu: &mut CpuState,
+        monitor: &mut ExclusiveMonitor,
+        memory: &mut dyn RunMemory<'_>,
+        executor: &mut X,
+        limits: BlockLimits,
+        budget: u64,
+    ) -> Report<X::Error> {
+        let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
+        run(
+            cpu,
+            monitor,
+            memory,
+            executor,
+            limits,
+            budget,
+            &RunControl::default(),
+            &mut cache,
+        )
+    }
+
     fn go<X: ExecuteBlock>(
         cpu: &mut CpuState,
         m: &mut Flat,
         x: &mut X,
         budget: u64,
     ) -> Report<X::Error> {
-        run(
+        run_afresh(
             cpu,
             &mut ExclusiveMonitor::default(),
             m,
@@ -2996,6 +1996,7 @@ mod tests {
                 decoded_blocks: 1,
                 emitted_blocks: 1,
                 stage1_walks: 0,
+                moved_under_a_block: 0,
                 memory_exits: 1,
                 code_flushes: 0,
                 tlb_invalidations: 0,
@@ -3028,89 +2029,6 @@ mod tests {
             }
         ));
         assert_eq!(r.work.retired_instructions, 2);
-    }
-
-    /// #3935: every memory exit the dispatcher takes lands in the cache's
-    /// shared slow-path census under its cause, privilege and site, so the
-    /// census totals equal `RunWork::memory_exits` across runs that share
-    /// one [`DispatchCache`].
-    #[test]
-    fn memory_exit_census_counts_each_exit_by_cause_privilege_and_site() {
-        let mut m = Flat::default();
-        // movz x1, #0; ldr x2, [x1]; ldadd x3, x4, [x1]; hvc #2
-        m.code(ENTRY, &[0xd280_0001, 0xf940_0022, 0xf823_0024, 0xd400_0042]);
-        m.code(0, &[42, 0]);
-        let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
-        let mut total = 0;
-        for _ in 0..3 {
-            let control = RunControl::default();
-            let mut tenure = Tenure::new(HandoffRule::DEFAULT);
-            let r = run_controlled(
-                &mut el1(),
-                &mut ExclusiveMonitor::default(),
-                &mut m,
-                &mut GuestSemantics,
-                BlockLimits::default(),
-                10,
-                Controls {
-                    control: &control,
-                    tenure: &mut tenure,
-                },
-                &mut cache,
-            );
-            total += r.work.memory_exits;
-        }
-        assert_eq!(total, 6);
-        let census = cache.memory_exit_census();
-        assert_eq!(census.total(), total);
-        // Each exit sits under its own cause: the inline load without a
-        // TLB, and the atomic add that always leaves translated code.
-        let mut classes = census.by_class();
-        classes.sort();
-        let mut expected = [
-            (Privilege::Kernel, MemoryExitCause::InlineNoTlb, 3),
-            (Privilege::Kernel, MemoryExitCause::AtomicRmw, 3),
-        ];
-        expected.sort();
-        assert_eq!(classes, expected);
-        for cause in [MemoryExitCause::InlineNoTlb, MemoryExitCause::AtomicRmw] {
-            assert_eq!(census.count(Privilege::User, cause), 0);
-        }
-        let mut sites: Vec<_> = census
-            .top_sites(4)
-            .iter()
-            .map(|s| (s.privilege, s.class, s.pc, s.encoding, s.count))
-            .collect();
-        sites.sort();
-        let mut expected = [
-            (
-                Privilege::Kernel,
-                MemoryExitCause::InlineNoTlb,
-                ENTRY + 4,
-                0xf940_0022,
-                3,
-            ),
-            (
-                Privilege::Kernel,
-                MemoryExitCause::AtomicRmw,
-                ENTRY + 8,
-                0xf823_0024,
-                3,
-            ),
-        ];
-        expected.sort();
-        assert_eq!(sites, expected);
-    }
-
-    #[test]
-    fn memory_exit_cause_table_matches_its_index() {
-        for (i, cause) in MemoryExitCause::ALL.iter().enumerate() {
-            assert_eq!(cause.index(), i, "{}", cause.name());
-        }
-        assert_eq!(
-            MemoryExitCause::ALL.last().map(|c| c.index()),
-            Some(MemoryExitCause::OtherMemory as usize)
-        );
     }
 
     /// D1.13.4: the GIC's IRQ output is taken at a block boundary while
@@ -3195,42 +2113,6 @@ mod tests {
         let x = |n| cpu.read_operand(crate::OperandRegister::field(n, false)).0;
         assert_eq!((x(0), x(1)), (0, 7));
         assert_eq!(cpu.pstate.nzcv & 0b0100, 0b0100, "Z from the last subs");
-    }
-
-    /// #3392 item 2: a hand-off requested before the run starts is served
-    /// only once the run has executed its quantum of blocks, `Q`, since it
-    /// took what it holds: never before a block (two runs that ask each
-    /// other would both stop before either ran), and not later.
-    #[test]
-    fn a_requested_hand_off_waits_for_the_quantum() {
-        for q in [1_u64, 3] {
-            let mut m = Flat::default();
-            m.code(ENTRY, &[0x14000000]); // b . (self loop)
-            let control = RunControl::default();
-            control.request_handoff();
-            let mut tenure = Tenure::new(HandoffRule {
-                quantum: NonZeroU64::new(q).unwrap(),
-                ..HandoffRule::DEFAULT
-            });
-            let r = run_controlled(
-                &mut el1(),
-                &mut ExclusiveMonitor::default(),
-                &mut m,
-                &mut GuestSemantics,
-                BlockLimits::default(),
-                10,
-                Controls {
-                    control: &control,
-                    tenure: &mut tenure,
-                },
-                &mut DispatchCache::new(AARCH64_RESIDENCY),
-            );
-            assert_eq!(
-                (r.stop, r.blocks),
-                (Stop::Handoff, q),
-                "Q = {q}: the hand-off waits for the run's quantum of blocks"
-            );
-        }
     }
 
     #[test]
@@ -3415,53 +2297,8 @@ mod tests {
     }
 
     #[test]
-    fn production_el0_entry_trampoline_drops_to_el0_and_enters_lower_el_svc_vector() {
-        use crate::state::{InterruptMasks, SavedPstate};
-        let trampoline = carrick_mem::memory::el0_trampoline_bytes();
-        let words: std::vec::Vec<u32> = trampoline
-            .chunks_exact(4)
-            .take(8)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect();
-        let tramp_base = carrick_mem::memory::LINUX_EL0_TRAMPOLINE_BASE;
-        let user_entry = 0x21_0120;
-        let mut m = Flat::default();
-        m.code(tramp_base, &words);
-        // Unmodified EL0 SVC #0 at user entry.
-        m.code(user_entry, &[0xd400_0001]);
-        // Current-EL sync fault vector (hvc #3) vs Lower-EL sync vector (hvc #2).
-        m.code(VBAR + 0x200, &[0xd400_0062]);
-        m.code(VBAR + 0x400, &[0xd400_0042]);
-
-        let mut cpu = el1();
-        cpu.pc = ProgramCounter(tramp_base);
-        cpu.pstate.daif = InterruptMasks::ALL;
-        cpu.el1.elr = ProgramCounter(user_entry);
-        // SPSR_EL1 = EL0t with DAIF masked (0x3c0), matching StagedCpu::initial_root.
-        cpu.el1.spsr = SavedPstate(0x3c0);
-
-        let r = go(&mut cpu, &mut m, &mut GuestSemantics, 16);
-        let Stop::Event {
-            instruction,
-            event: Event::ProviderExit(exit),
-        } = r.stop
-        else {
-            panic!("{r}");
-        };
-        assert_eq!(
-            (instruction.pc().0, exit.immediate.value()),
-            (VBAR + 0x400, 2),
-            "expected lower-EL SVC vector (HVC #2), got ESR={:#x} ELR={:#x}: {r}",
-            cpu.el1.esr.0,
-            cpu.el1.elr.0
-        );
-        assert_eq!(cpu.el1.elr, ProgramCounter(user_entry + 4));
-        assert_eq!(cpu.el1.esr.0, (0x15 << 26) | (1 << 25));
-    }
-
-    #[test]
     fn direct_mapped_inline_plane_retains_six_pages_and_flushes_on_regime_or_code_mark() {
-        use carrick_softmmu::{InlineReadPage, InlineWritePage, SoftTlb};
+        use carrick_soft::{InlineReadPage, InlineWritePage, SoftTlb};
 
         let mut read_storage = InlineReadTlbStorage::new();
         let mut write_storage = InlineWriteTlbStorage::new();
@@ -3528,11 +2365,9 @@ mod tests {
     /// Restored consumer-side permission invariant (#4098 P0-1): a read-only
     /// `InlinePage::Read` can populate `InlineReadLease` but is refused by
     /// `InlineWriteLease`, leaving the write TLB slot `SoftTlbEntry::INVALID`.
-    /// (The pinned `InlineRamPage` buggy-provider witness runs through
-    /// production `run_controlled` in `carrick-softcpu-aarch64-host::memory::tests`.)
     #[test]
     fn inline_ram_slots_refuses_write_pointer_for_read_only_page() {
-        use carrick_softmmu::{
+        use carrick_soft::{
             InlinePage, InlineReadTlbStorage, InlineWriteTlbStorage, SoftTlb, SoftTlbEntry,
         };
 
@@ -3581,13 +2416,14 @@ mod tests {
 
     #[test]
     fn measured_memory_refuses_write_tlb_when_monitor_open_or_uncached_and_flushes_on_code_mark() {
-        use carrick_softmmu::{InlineReadPage, InlineWritePage, SoftTlb};
+        use carrick_soft::{InlineReadPage, InlineWritePage, SoftTlb};
 
         struct CodeTrackMemory {
             code_frame: FrameGpa,
             code_marked: bool,
         }
 
+        impl RunMemory<'_> for CodeTrackMemory {}
         impl GuestMemory for CodeTrackMemory {
             fn read(&mut self, _: VirtualAddress, _: &mut [u8]) -> Result<(), MemoryFault> {
                 Ok(())
@@ -3597,12 +2433,6 @@ mod tests {
             }
             fn code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
                 (frame == self.code_frame && self.code_marked).then_some(CodeGeneration(1))
-            }
-            fn mark_code_page(&mut self, frame: FrameGpa) -> Option<CodeGeneration> {
-                if frame == self.code_frame {
-                    self.code_marked = true;
-                }
-                Some(CodeGeneration(1))
             }
         }
 
@@ -3618,10 +2448,10 @@ mod tests {
             core::array::from_fn(|_| [InlineBankStorage::new(), InlineBankStorage::new()]);
         let [[s0_0, s0_1], [s1_0, s1_1], [s2_0, s2_1], [s3_0, s3_1]] = &mut bank_storages;
         let mut bank_leases = [
-            [s0_0.lease(false, false), s0_1.lease(false, false)],
-            [s1_0.lease(false, false), s1_1.lease(false, false)],
-            [s2_0.lease(false, false), s2_1.lease(false, false)],
-            [s3_0.lease(false, false), s3_1.lease(false, false)],
+            [s0_0.lease(), s0_1.lease()],
+            [s1_0.lease(), s1_1.lease()],
+            [s2_0.lease(), s2_1.lease()],
+            [s3_0.lease(), s3_1.lease()],
         ];
         let mut tlb = PhysicalTlb::default();
         let mut cpu = el1();
@@ -3630,12 +2460,12 @@ mod tests {
         let ro_va = GuestVa::new(0x10000);
         let rw_va = GuestVa::new(0x20000);
         let data_va = GuestVa::new(0x30000);
-        let mut view = handler::UnpinnedRunView(&mut inner);
+        let view = &mut inner;
         let mut pool = InlineBankPoolState::default();
         let mut mm = MeasuredMemory {
             inline_banks: &mut bank_leases,
             inline_pool: &mut pool,
-            inner: &mut view,
+            inner: view,
             walks: 0,
             retain_stage1: true,
             inline_memory: true,
@@ -3705,7 +2535,7 @@ mod tests {
     /// fails this test.
     #[test]
     fn inline_lease_drop_flushes_populated_read_and_write_planes() {
-        use carrick_softmmu::{InlineReadPage, InlineWritePage, SoftTlb};
+        use carrick_soft::{InlineReadPage, InlineWritePage, SoftTlb};
 
         let ro_buf = [0x11u8; CODE_PAGE_BYTES as usize];
         let mut rw_buf0 = [0x22u8; CODE_PAGE_BYTES as usize];
@@ -3716,7 +2546,7 @@ mod tests {
         let mut banks = [InlineBankStorage::new(), InlineBankStorage::new()];
         {
             let [el0, el1] = &mut banks;
-            let mut leases = [el0.lease(false, false), el1.lease(false, false)];
+            let mut leases = [el0.lease(), el1.lease()];
             leases[0]
                 .read
                 .install_read_page_4k(ro_va, InlineReadPage::new(&ro_buf))
@@ -3766,7 +2596,7 @@ mod tests {
     /// planes immediately before drop.
     #[test]
     fn inline_regime_switch_flushes_both_populated_read_and_write_planes() {
-        use carrick_softmmu::{InlineReadPage, InlineWritePage, SoftTlb, SoftTlbEntry};
+        use carrick_soft::{InlineReadPage, InlineWritePage, SoftTlb, SoftTlbEntry};
 
         let ro_buf = [0x11u8; CODE_PAGE_BYTES as usize];
         let mut rw_bufs = [[0x22u8; CODE_PAGE_BYTES as usize]; 3];
@@ -3777,20 +2607,20 @@ mod tests {
             core::array::from_fn(|_| [InlineBankStorage::new(), InlineBankStorage::new()]);
         let [[s0_0, s0_1], [s1_0, s1_1], [s2_0, s2_1], [s3_0, s3_1]] = &mut bank_storages;
         let mut bank_leases = [
-            [s0_0.lease(false, false), s0_1.lease(false, false)],
-            [s1_0.lease(false, false), s1_1.lease(false, false)],
-            [s2_0.lease(false, false), s2_1.lease(false, false)],
-            [s3_0.lease(false, false), s3_1.lease(false, false)],
+            [s0_0.lease(), s0_1.lease()],
+            [s1_0.lease(), s1_1.lease()],
+            [s2_0.lease(), s2_1.lease()],
+            [s3_0.lease(), s3_1.lease()],
         ];
         let mut tlb = PhysicalTlb::default();
         let mut flat = Flat::default();
         let monitor = ExclusiveMonitor::default();
-        let mut view = handler::UnpinnedRunView(&mut flat);
+        let view = &mut flat;
         let mut pool = InlineBankPoolState::default();
         let mut mm = MeasuredMemory {
             inline_banks: &mut bank_leases,
             inline_pool: &mut pool,
-            inner: &mut view,
+            inner: view,
             walks: 0,
             retain_stage1: true,
             inline_memory: true,
@@ -3942,119 +2772,6 @@ mod tests {
         assert_el1_both_flushed(&mut mm, &cpu, "PAN");
     }
 
-    /// #4105 by-cause witness: when `with_inline_session` handles
-    /// `InlineSessionStep::MarkCodePage`, all populated EL0/EL1 inline banks
-    /// drop and flush BEFORE `memory.mark_code_page` runs, and upon re-entry
-    /// previously-populated EL0 banks classify reloads as
-    /// `InlineReadCodePageReload` / `InlineWriteCodePageReload` while
-    /// previously-empty EL1 banks still classify cold fills as
-    /// `InlineReadNoLoan` / `InlineWriteNoLoan`.
-    #[test]
-    fn code_page_activation_cross_bank_write_flush_classifies_reload_by_cause() {
-        use carrick_softmmu::InlineReadPage;
-
-        static EL0_RO: [u8; CODE_PAGE_BYTES as usize] = [0x11u8; CODE_PAGE_BYTES as usize];
-
-        struct TwoCodeMemory {
-            marked: std::collections::BTreeSet<FrameGpa>,
-        }
-        impl GuestMemory for TwoCodeMemory {
-            fn read(&mut self, _: VirtualAddress, _: &mut [u8]) -> Result<(), MemoryFault> {
-                Ok(())
-            }
-            fn write(&mut self, _: VirtualAddress, _: &[u8]) -> Result<(), MemoryFault> {
-                Ok(())
-            }
-            fn code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
-                self.marked.contains(&frame).then_some(CodeGeneration(1))
-            }
-            fn mark_code_page(&mut self, frame: FrameGpa) -> Option<CodeGeneration> {
-                self.marked.insert(frame);
-                Some(CodeGeneration(1))
-            }
-        }
-
-        let mut mem = TwoCodeMemory {
-            marked: std::collections::BTreeSet::new(),
-        };
-        let mut cache = DispatchCache::<()>::new(AARCH64_RESIDENCY);
-        let monitor = ExclusiveMonitor::default();
-        let ldr_insn =
-            crate::translate::split_block(ProgramCounter(ENTRY), BlockLimits::default(), |_| {
-                Some(0xf940_0144u32) // ldr x4, [x10]
-            })
-            .instructions()[0];
-        let str_insn =
-            crate::translate::split_block(ProgramCounter(ENTRY), BlockLimits::default(), |_| {
-                Some(0xf900_0144u32) // str x4, [x10]
-            })
-            .instructions()[0];
-        let vbar_frame = FrameGpa::new(0x8000);
-        let mut phase = 0u8;
-        cache.with_inline_session(&mut mem, |session| {
-            let mm = MeasuredMemory {
-                inline_banks: &mut session.inline_banks,
-                inline_pool: &mut session.inline_pool,
-                inner: session.memory,
-                walks: 0,
-                retain_stage1: true,
-                inline_memory: true,
-                tlb: &mut session.state.tlb,
-                code_writes: None,
-                code_write_failed: false,
-            };
-            if phase == 0 {
-                assert_eq!(
-                    classify_memory_exit(ExceptionLevel::El0, &ldr_insn, &mm, &monitor),
-                    MemoryExitCause::InlineReadNoLoan
-                );
-                assert_eq!(
-                    classify_memory_exit(ExceptionLevel::El0, &str_insn, &mm, &monitor),
-                    MemoryExitCause::InlineWriteNoLoan
-                );
-                mm.inline_banks[0][0]
-                    .read
-                    .install_read_page_4k(GuestVa::new(0x2_1000), InlineReadPage::new(&EL0_RO))
-                    .expect("install EL0 read");
-                // Mark EL0 write bank as flushed by a prior code-page activation
-                // to verify carry-forward across consecutive MarkCodePage exits.
-                *mm.inline_banks[0][0].write_flushed_by_code_page = true;
-                phase = 1;
-                InlineSessionStep::MarkCodePage(MarkCodePageRequest::new(vbar_frame))
-            } else {
-                assert!(
-                    mm.inline_banks[0][0].read.is_empty(),
-                    "cross-bank MarkCodePage must drop and flush EL0 read bank"
-                );
-                assert!(
-                    mm.inline_banks[0][0].write.is_empty(),
-                    "cross-bank MarkCodePage must drop and flush EL0 write bank"
-                );
-                assert_eq!(
-                    classify_memory_exit(ExceptionLevel::El0, &ldr_insn, &mm, &monitor),
-                    MemoryExitCause::InlineReadCodePageReload,
-                    "EL0 read reload after cross-bank MarkCodePage flush must classify as InlineReadCodePageReload"
-                );
-                assert_eq!(
-                    classify_memory_exit(ExceptionLevel::El0, &str_insn, &mm, &monitor),
-                    MemoryExitCause::InlineWriteCodePageReload,
-                    "EL0 write reload after cross-bank MarkCodePage flush must classify as InlineWriteCodePageReload"
-                );
-                assert_eq!(
-                    classify_memory_exit(ExceptionLevel::El1, &ldr_insn, &mm, &monitor),
-                    MemoryExitCause::InlineReadNoLoan
-                );
-                assert_eq!(
-                    classify_memory_exit(ExceptionLevel::El1, &str_insn, &mm, &monitor),
-                    MemoryExitCause::InlineWriteNoLoan
-                );
-                InlineSessionStep::Done(())
-            }
-        });
-        assert_eq!(phase, 1);
-        assert!(mem.code_generation(vbar_frame).is_some());
-    }
-
     /// A chaining executor whose launch runs a resident self loop for as many
     /// steps as the dispatcher grants, stopping early only where `chain_tail`
     /// does: a request the poll mask names, or an edge it has not linked. It
@@ -4165,6 +2882,7 @@ mod tests {
 
     /// Resident, chained memory: one local stage 1 and one code generation.
     struct ChainFlat(Flat);
+    impl RunMemory<'_> for ChainFlat {}
     impl GuestMemory for ChainFlat {
         fn read(&mut self, a: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
             self.0.read(a, bytes)
@@ -4174,9 +2892,6 @@ mod tests {
         }
         fn stage1_is_local(&self) -> bool {
             true
-        }
-        fn mark_code_page(&mut self, _: FrameGpa) -> Option<CodeGeneration> {
-            Some(CodeGeneration(1))
         }
         fn code_generation(&self, _: FrameGpa) -> Option<CodeGeneration> {
             Some(CodeGeneration(1))
@@ -4189,23 +2904,17 @@ mod tests {
     }
 
     const SELF_LOOP: [u32; 2] = [0x9100_04a5, 0x17ff_ffff]; // add x5, x5, #1; b to add.
-    const LDXR_X1_X0: u32 = 0xc85f_7c01;
-    const EXCLUSIVE_DATA: u64 = 0x9000;
 
-    /// #4171: with the exclusive monitor closed, a chained launch is bounded
-    /// by the run budget and the tenure quantum, not by [`CHAIN_QUANTUM`]. A
-    /// resident self loop runs `8 * CHAIN_QUANTUM + 3` blocks in one launch
-    /// uncontrolled, and in two controlled launches (the first ends where the
-    /// tenure quantum is met). Before #4171 each took one dispatch per chain
-    /// quantum.
+    /// A launch is over after [`CHAIN_QUANTUM`] blocks at the latest, however long the chain is. Another CPU may wait
+    /// for this one to come out.
     #[test]
-    fn a_closed_monitor_chain_runs_to_its_budget_in_one_launch() {
-        const BUDGET: u64 = 8 * CHAIN_QUANTUM + 3;
+    fn a_chain_comes_back_after_each_quantum() {
+        const BUDGET: u64 = 3 * CHAIN_QUANTUM + 3;
         let mut mem = ChainFlat(Flat::default());
         mem.0.code(ENTRY, &SELF_LOOP);
         let mut exec = SelfLoopChain::new();
         let mut cpu = el1();
-        let report = run(
+        let report = run_afresh(
             &mut cpu,
             &mut ExclusiveMonitor::default(),
             &mut mem,
@@ -4218,48 +2927,18 @@ mod tests {
         assert_eq!(report.work.retired_instructions, 2 * BUDGET);
         assert_eq!(
             exec.granted,
-            [BUDGET],
-            "one launch, granted the whole budget"
+            [CHAIN_QUANTUM, CHAIN_QUANTUM, CHAIN_QUANTUM, 3]
         );
-        assert_eq!((report.work.dispatches, report.work.quantum_exits), (1, 0));
-
-        let mut exec = SelfLoopChain::new();
-        let mut cpu = el1();
-        let control = RunControl::default();
-        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
-        let report = run_controlled(
-            &mut cpu,
-            &mut ExclusiveMonitor::default(),
-            &mut mem,
-            &mut exec,
-            BlockLimits::default(),
-            BUDGET,
-            Controls {
-                control: &control,
-                tenure: &mut tenure,
-            },
-            &mut DispatchCache::new(AARCH64_RESIDENCY),
-        );
-        assert_eq!(report.stop, Stop::Budget);
-        assert_eq!((report.blocks, xreg(&cpu, 5)), (BUDGET, BUDGET));
-        let q = HandoffRule::DEFAULT_QUANTUM.get();
-        assert_eq!(
-            exec.granted,
-            [q, BUDGET - q],
-            "the tenure quantum, then the rest of the budget"
-        );
-        assert_eq!((report.work.dispatches, report.work.quantum_exits), (2, 0));
+        assert_eq!((report.work.dispatches, report.work.quantum_exits), (4, 3));
     }
 
-    /// #4171: what bounds a closed-monitor launch granted the whole budget is
-    /// the per-link poll. A kick, or an IRQ request with `PSTATE.I` clear,
-    /// raised while the chain spins (as another thread's would be) ends the
-    /// launch at its next link, and the dispatcher serves it there, exactly
-    /// one block after it landed and far inside the budget.
+    /// A kick, or an IRQ request with `PSTATE.I` clear, raised while the chain
+    /// spins (as another thread's would be) ends the launch at its next link,
+    /// and the dispatcher serves it there, exactly one block after it landed.
     #[test]
-    fn a_request_landing_mid_chain_ends_a_closed_monitor_launch_at_the_next_link() {
+    fn a_request_landing_mid_chain_ends_the_launch_at_the_next_link() {
         const BUDGET: u64 = 1 << 20;
-        const AT: u64 = 1000;
+        const AT: u64 = CHAIN_QUANTUM / 2;
         for (request, stop) in [
             (RunControl::kick as fn(&RunControl), Some(Stop::Kicked)),
             (RunControl::request_reschedule, Some(Stop::Reschedule)),
@@ -4273,28 +2952,17 @@ mod tests {
             exec.request_at = Some((AT, Arc::clone(&control), request));
             let mut cpu = el1();
             cpu.pstate.daif.0 &= !2;
-            let mut tenure = Tenure::new(HandoffRule {
-                quantum: NonZeroU64::MIN,
-                ..HandoffRule::DEFAULT
-            });
-            let report = run_controlled(
+            let report = run(
                 &mut cpu,
                 &mut ExclusiveMonitor::default(),
                 &mut mem,
                 &mut exec,
                 BlockLimits::default(),
                 BUDGET,
-                Controls {
-                    control: &control,
-                    tenure: &mut tenure,
-                },
+                &control,
                 &mut DispatchCache::new(AARCH64_RESIDENCY),
             );
-            assert_eq!(
-                exec.granted,
-                [1, BUDGET - 1],
-                "the tenure quantum, then the whole budget"
-            );
+            assert_eq!(exec.granted, [CHAIN_QUANTUM]);
             assert_eq!(xreg(&cpu, 5), AT, "the chain stopped at the next link");
             assert_eq!(report.work.quantum_exits, 0);
             if let Some(stop) = stop {
@@ -4317,114 +2985,8 @@ mod tests {
         }
     }
 
-    /// #4171: while the exclusive monitor is open the launch does not poll a
-    /// withheld hand-off, so [`CHAIN_QUANTUM`] still bounds it; the census
-    /// counts each launch the quantum ended.
     #[test]
-    fn an_open_monitor_chain_is_still_bounded_by_the_chain_quantum() {
-        const LOOP: u64 = ENTRY + 4;
-        let mut mem = ChainFlat(Flat::default());
-        mem.0.code(ENTRY, &[LDXR_X1_X0]);
-        mem.0.code(LOOP, &SELF_LOOP);
-        mem.0
-            .write(VirtualAddress(EXCLUSIVE_DATA), &[0; 8])
-            .unwrap();
-        let mut exec = SelfLoopChain::new();
-        let mut cpu = el1();
-        cpu.write_operand(
-            crate::OperandRegister::Gpr(crate::Gpr::new(0).unwrap()),
-            crate::state::RegisterValue(EXCLUSIVE_DATA),
-        );
-        let mut monitor = ExclusiveMonitor::default();
-        let control = RunControl::default();
-        let mut tenure = Tenure::new(HandoffRule {
-            quantum: NonZeroU64::MIN,
-            ..HandoffRule::DEFAULT
-        });
-        let report = run_controlled(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            BlockLimits::default(),
-            1 + 4 * CHAIN_QUANTUM,
-            Controls {
-                control: &control,
-                tenure: &mut tenure,
-            },
-            &mut DispatchCache::new(AARCH64_RESIDENCY),
-        );
-        assert_eq!(report.stop, Stop::Budget);
-        assert!(monitor.is_open(), "no STXR closed the window");
-        assert_eq!(xreg(&cpu, 5), 4 * CHAIN_QUANTUM);
-        assert_eq!(exec.granted, [CHAIN_QUANTUM; 4]);
-        assert_eq!(
-            (report.work.dispatches, report.work.quantum_exits),
-            (5, 3),
-            "the LDXR, then four quantum launches; the last met the budget too"
-        );
-    }
-
-    /// #4171 negative row: a hand-off withheld under an open monitor is still
-    /// served within `cap` chain quanta. The window outlasts `cap` boundaries,
-    /// so the hand-off is forced and the STXR never runs.
-    #[test]
-    fn a_withheld_hand_off_is_forced_within_cap_chain_quanta() {
-        const LOOP: u64 = ENTRY + 4;
-        let mut mem = ChainFlat(Flat::default());
-        mem.0.code(ENTRY, &[LDXR_X1_X0]);
-        mem.0.code(LOOP, &SELF_LOOP);
-        mem.0
-            .write(VirtualAddress(EXCLUSIVE_DATA), &[0; 8])
-            .unwrap();
-        let mut exec = SelfLoopChain::new();
-        let mut cpu = el1();
-        cpu.write_operand(
-            crate::OperandRegister::Gpr(crate::Gpr::new(0).unwrap()),
-            crate::state::RegisterValue(EXCLUSIVE_DATA),
-        );
-        let mut monitor = ExclusiveMonitor::default();
-        let control = RunControl::default();
-        control.request_handoff();
-        let rule = HandoffRule {
-            quantum: NonZeroU64::MIN,
-            ..HandoffRule::DEFAULT
-        };
-        let mut tenure = Tenure::new(rule);
-        let budget = 64 * CHAIN_QUANTUM;
-        let report = run_controlled(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            BlockLimits::default(),
-            budget,
-            Controls {
-                control: &control,
-                tenure: &mut tenure,
-            },
-            &mut DispatchCache::new(AARCH64_RESIDENCY),
-        );
-        assert_eq!(report.stop, Stop::Handoff, "{report}");
-        assert_eq!(tenure.withheld(), u64::from(rule.cap));
-        let bound = rule.quantum.get() + u64::from(rule.cap) * CHAIN_QUANTUM;
-        assert!(
-            report.blocks <= bound,
-            "the waiter waited {} blocks (bound Q + CAP * CHAIN_QUANTUM = {bound})",
-            report.blocks
-        );
-        assert!(monitor.is_open(), "the forced hand-off cut the window");
-        // The LDXR, `CAP - 1` withheld quantum launches, then the forced
-        // launch, which stops after one block for the polled hand-off.
-        assert_eq!(report.work.quantum_exits, u64::from(rule.cap) - 1);
-        assert_eq!(
-            report.blocks,
-            1 + (u64::from(rule.cap) - 1) * CHAIN_QUANTUM + 1
-        );
-    }
-
-    #[test]
-    fn run_controlled_accounts_chain_table_hits_misses_links_and_drop_causes() {
+    fn a_run_accounts_chain_table_hits_misses_links_and_drop_causes() {
         struct ChainRecording {
             linked: std::collections::BTreeSet<u64>,
         }
@@ -4484,6 +3046,7 @@ mod tests {
         }
 
         struct LocalFlat(Flat);
+        impl RunMemory<'_> for LocalFlat {}
         impl GuestMemory for LocalFlat {
             fn read(&mut self, a: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
                 self.0.read(a, bytes)
@@ -4493,9 +3056,6 @@ mod tests {
             }
             fn stage1_is_local(&self) -> bool {
                 true
-            }
-            fn mark_code_page(&mut self, _: FrameGpa) -> Option<CodeGeneration> {
-                Some(CodeGeneration(1))
             }
             fn code_generation(&self, _: FrameGpa) -> Option<CodeGeneration> {
                 Some(CodeGeneration(1))
@@ -4528,18 +3088,14 @@ mod tests {
         };
         let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
         let control = RunControl::default();
-        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
-        let report = run_controlled(
+        let report = run(
             &mut cpu,
             &mut monitor,
             &mut mem,
             &mut exec,
             BlockLimits::default(),
             32,
-            Controls {
-                control: &control,
-                tenure: &mut tenure,
-            },
+            &control,
             &mut cache,
         );
         assert!(
@@ -4587,7 +3143,7 @@ mod tests {
     }
 
     /// #4078 Factor #1 AArch64 dispatcher witness: a 1,024-block working set
-    /// executed through `run_controlled` with `retain_blocks = true` must hit
+    /// executed through `run` with `retain_blocks = true` must hit
     /// the shared 4,096-entry `BlockCache` L1 index at >=75% in steady state
     /// (proves both 4K L1 capacity and full 12-bit hashing without `>> 56`
     /// truncation).
@@ -4595,8 +3151,9 @@ mod tests {
     fn dispatch_cache_l1_holds_1024_hot_blocks_without_thrashing() {
         struct DomainFlat {
             flat: Flat,
-            domain: ExtentTableId,
+            domain: MachineId,
         }
+        impl RunMemory<'_> for DomainFlat {}
         impl GuestMemory for DomainFlat {
             fn read(&mut self, a: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
                 self.flat.read(a, bytes)
@@ -4604,23 +3161,19 @@ mod tests {
             fn write(&mut self, a: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
                 self.flat.write(a, bytes)
             }
-            fn code_cache_domain(&self) -> Option<ExtentTableId> {
+            fn code_cache_domain(&self) -> Option<MachineId> {
                 Some(self.domain)
             }
             fn code_generation(&self, _: FrameGpa) -> Option<CodeGeneration> {
-                Some(CodeGeneration(1))
-            }
-            fn mark_code_page(&mut self, _: FrameGpa) -> Option<CodeGeneration> {
                 Some(CodeGeneration(1))
             }
         }
 
         const BLOCKS: usize = 1024;
         const PASSES: u64 = 4;
-        let table = carrick_softmmu::ExtentTable::new().expect("extent table");
         let mut mem = DomainFlat {
             flat: Flat::default(),
-            domain: table.identity(),
+            domain: MachineId::new(),
         };
         // 1,023 `b .+4` blocks, then `subs x1, x1, #1; b.ne ENTRY`, then `hvc #2`.
         let mut words = alloc::vec![0x1400_0001u32; BLOCKS - 1];
@@ -4640,19 +3193,15 @@ mod tests {
         let mut monitor = ExclusiveMonitor::default();
         let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
         let control = RunControl::default();
-        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
         // Warm pass (1 iteration).
-        let warm = run_controlled(
+        let warm = run(
             &mut cpu,
             &mut monitor,
             &mut mem,
             &mut GuestSemantics,
             BlockLimits::default(),
             (BLOCKS as u64) * 4,
-            Controls {
-                control: &control,
-                tenure: &mut tenure,
-            },
+            &control,
             &mut cache,
         );
         assert!(matches!(
@@ -4670,17 +3219,14 @@ mod tests {
             crate::OperandRegister::Gpr(crate::Gpr::new(1).unwrap()),
             crate::state::RegisterValue(PASSES),
         );
-        let steady_run = run_controlled(
+        let steady_run = run(
             &mut cpu,
             &mut monitor,
             &mut mem,
             &mut GuestSemantics,
             BlockLimits::default(),
             (BLOCKS as u64) * (PASSES + 2),
-            Controls {
-                control: &control,
-                tenure: &mut tenure,
-            },
+            &control,
             &mut cache,
         );
         assert!(matches!(
@@ -4710,9 +3256,7 @@ mod tests {
     ///   `PhysicalTlb` and flushes both `INLINE_READ_TLB` and `INLINE_WRITE_TLB`.
     #[test]
     fn measured_memory_refuses_device_inline_loans_and_flushes_on_mair_change() {
-        use carrick_softmmu::{
-            InlineRamPage, InlineReadPage, InlineWritePage, SoftTlb, SoftTlbEntry,
-        };
+        use carrick_soft::{InlineRamPage, InlineReadPage, InlineWritePage, SoftTlb, SoftTlbEntry};
         use core::sync::atomic::{AtomicU64, Ordering};
 
         const PAGE: u64 = CODE_PAGE_BYTES;
@@ -4731,14 +3275,16 @@ mod tests {
 
         struct SpyRunView<'run>(&'run mut SpyStage1Mem);
 
-        impl<'run> InlineRunMemory<'run> for SpyRunView<'run> {
+        impl GuestMemory for SpyRunView<'_> {
             fn read(&mut self, a: VirtualAddress, b: &mut [u8]) -> Result<(), MemoryFault> {
                 self.0.flat.read(a, b)
             }
             fn write(&mut self, a: VirtualAddress, b: &[u8]) -> Result<(), MemoryFault> {
                 self.0.flat.write(a, b)
             }
-            fn inline_ram_page_for_run(
+        }
+        impl<'run> RunMemory<'run> for SpyRunView<'run> {
+            fn inline_ram_page(
                 &self,
                 frame: FrameGpa,
                 _writable: bool,
@@ -4807,13 +3353,13 @@ mod tests {
             let mut bank_leases: [[InlineBankLease<'_, '_>; 2]; A64_REGIME_SLOTS] =
                 bank_storages.each_mut().map(|pair| {
                     let [el0, el1] = pair;
-                    [el0.lease(false, false), el1.lease(false, false)]
+                    [el0.lease(), el1.lease()]
                 });
-            let mut view = SpyRunView(&mut backing);
+            let view = &mut SpyRunView(&mut backing);
             let mut mm = MeasuredMemory {
                 inline_banks: &mut bank_leases,
                 inline_pool: &mut inline_pool,
-                inner: &mut view,
+                inner: view,
                 walks: 0,
                 retain_stage1: true,
                 inline_memory: true,
@@ -4831,10 +3377,7 @@ mod tests {
                     AccessClass::Ordinary,
                 )
                 .expect("normal read walk");
-            assert_eq!(
-                (pa_r, ty_r),
-                (Gpa::new(NORMAL_PA + 3), Stage1MemoryType::Normal)
-            );
+            assert_eq!((pa_r, ty_r), (Gpa(NORMAL_PA + 3), Stage1MemoryType::Normal));
             let (pa_w, ty_w) = mm
                 .translate_stage1_with_type(
                     &cpu,
@@ -4843,10 +3386,7 @@ mod tests {
                     AccessClass::Ordinary,
                 )
                 .expect("normal write walk");
-            assert_eq!(
-                (pa_w, ty_w),
-                (Gpa::new(NORMAL_PA + 5), Stage1MemoryType::Normal)
-            );
+            assert_eq!((pa_w, ty_w), (Gpa(NORMAL_PA + 5), Stage1MemoryType::Normal));
             // Populate safe inline read/write entries under the active Normal regime.
             let active_slot = mm.inline_pool.active_slot;
             mm.inline_banks[active_slot][1]
@@ -4870,7 +3410,7 @@ mod tests {
                 .expect("device read walk");
             assert_eq!(
                 (dpa_r, dty_r),
-                (Gpa::new(DEVICE_PA + 3), Stage1MemoryType::Device)
+                (Gpa(DEVICE_PA + 3), Stage1MemoryType::Device)
             );
             let (dpa_w, dty_w) = mm
                 .translate_stage1_with_type(
@@ -4882,7 +3422,7 @@ mod tests {
                 .expect("device write walk");
             assert_eq!(
                 (dpa_w, dty_w),
-                (Gpa::new(DEVICE_PA + 5), Stage1MemoryType::Device)
+                (Gpa(DEVICE_PA + 5), Stage1MemoryType::Device)
             );
             assert_eq!(mm.walks, walks_before_dev + 2);
             // Second probe hits PhysicalTlb (zero new walks) and preserves Stage1MemoryType::Device!
@@ -4896,7 +3436,7 @@ mod tests {
                 .expect("device cached hit");
             assert_eq!(
                 (dpa_hit, dty_hit),
-                (Gpa::new(DEVICE_PA + 9), Stage1MemoryType::Device),
+                (Gpa(DEVICE_PA + 9), Stage1MemoryType::Device),
                 "cached PhysicalTlb hit must preserve Stage1MemoryType::Device"
             );
             assert_eq!(
@@ -4935,7 +3475,7 @@ mod tests {
                 .expect("remapped normal->device walk");
             assert_eq!(
                 (remap_pa, remap_ty),
-                (Gpa::new(NORMAL_PA + 3), Stage1MemoryType::Device)
+                (Gpa(NORMAL_PA + 3), Stage1MemoryType::Device)
             );
             assert_eq!(
                 mm.walks,
@@ -4957,12 +3497,12 @@ mod tests {
 
     /// Minimal persistent stage-1 guest memory for AArch64 dispatcher tests:
     /// provides a stable `ExtentTableId`, non-zero `code_epoch` / `tlb_generation`,
-    /// and a 4-level stage-1 page table backing so `run_controlled` exercises
+    /// and a 4-level stage-1 page table backing so `run` exercises
     /// real `PhysicalTlb`, `ChainState`, and `TLBI`/`MSR TTBR0_EL1` paths on
     /// every host architecture (both x86_64 and arm64).
     struct Stage1PersistentMem {
         flat: Flat,
-        domain: ExtentTableId,
+        domain: MachineId,
         code_epoch: u64,
         tlb_generation: u64,
         tlbi_step: u64,
@@ -4971,10 +3511,9 @@ mod tests {
 
     impl Stage1PersistentMem {
         fn new() -> Self {
-            let table = carrick_softmmu::ExtentTable::new().expect("extent table");
             Self {
                 flat: Flat::default(),
-                domain: table.identity(),
+                domain: MachineId::new(),
                 code_epoch: 1,
                 tlb_generation: 1,
                 tlbi_step: 1,
@@ -5005,22 +3544,21 @@ mod tests {
         }
     }
 
+    impl RunMemory<'_> for Stage1PersistentMem {}
     impl GuestMemory for Stage1PersistentMem {
         fn read(&mut self, a: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
             self.flat.read(a, bytes)
         }
         fn write(&mut self, a: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
             let frame = FrameGpa::new(a.0 & !0xfff);
-            if let Some(code_gen) = self.code_gens.get_mut(&frame) {
-                *code_gen += 1;
-                self.code_epoch += 1;
-            }
+            *self.code_gens.entry(frame).or_insert(1) += 1;
+            self.code_epoch += 1;
             self.flat.write(a, bytes)
         }
         fn stage1_is_local(&self) -> bool {
             true
         }
-        fn code_cache_domain(&self) -> Option<ExtentTableId> {
+        fn code_cache_domain(&self) -> Option<MachineId> {
             Some(self.domain)
         }
         fn code_epoch(&self) -> u64 {
@@ -5032,12 +3570,10 @@ mod tests {
         fn record_tlbi(&mut self) {
             self.tlb_generation += self.tlbi_step;
         }
-        fn mark_code_page(&mut self, frame: FrameGpa) -> Option<CodeGeneration> {
-            let entry = self.code_gens.entry(frame).or_insert(1);
-            Some(CodeGeneration(*entry))
-        }
         fn code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
-            self.code_gens.get(&frame).copied().map(CodeGeneration)
+            Some(CodeGeneration(
+                self.code_gens.get(&frame).copied().unwrap_or(1),
+            ))
         }
     }
 
@@ -5210,18 +3746,14 @@ mod tests {
         let mut exec = SlotChainExecutor::new();
         let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
         let control = RunControl::default();
-        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
-        let report = run_controlled(
+        let report = run(
             &mut cpu,
             &mut monitor,
             &mut mem,
             &mut exec,
             BlockLimits::default(),
             2000,
-            Controls {
-                control: &control,
-                tenure: &mut tenure,
-            },
+            &control,
             &mut cache,
         );
         assert!(
@@ -5267,17 +3799,14 @@ mod tests {
         mem.set_l3_leaf(ROOT, DATA_VA, leaf(DATA_PA_2));
         cpu.pc = ProgramCounter(CODE_VA);
         cpu.write_operand(OperandRegister::Gpr(Gpr::new(1).unwrap()), RegisterValue(1));
-        let r2 = run_controlled(
+        let r2 = run(
             &mut cpu,
             &mut monitor,
             &mut mem,
             &mut exec,
             BlockLimits::default(),
             200,
-            Controls {
-                control: &control,
-                tenure: &mut tenure,
-            },
+            &control,
             &mut cache,
         );
         assert_eq!(
@@ -5296,17 +3825,14 @@ mod tests {
             OperandRegister::Gpr(Gpr::new(10).unwrap()),
             RegisterValue((1u64 << 48) | (TARGET_VA >> 12)),
         );
-        let r3 = run_controlled(
+        let r3 = run(
             &mut cpu,
             &mut monitor,
             &mut mem,
             &mut exec,
             BlockLimits::default(),
             200,
-            Controls {
-                control: &control,
-                tenure: &mut tenure,
-            },
+            &control,
             &mut cache,
         );
         assert_eq!(
@@ -5421,18 +3947,14 @@ mod tests {
         let mut exec = SlotChainExecutor::new();
         let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
         let control = RunControl::default();
-        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
-        let report = run_controlled(
+        let report = run(
             &mut cpu,
             &mut monitor,
             &mut mem,
             &mut exec,
             BlockLimits::default(),
             4000,
-            Controls {
-                control: &control,
-                tenure: &mut tenure,
-            },
+            &control,
             &mut cache,
         );
         assert!(
@@ -5704,7 +4226,6 @@ mod tests {
         let mut exec = SlotChainExecutor::new();
         let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
         let control = RunControl::default();
-        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
 
         let set_x = |cpu: &mut CpuState, reg: u8, val: u64| {
             cpu.write_operand(
@@ -5720,19 +4241,15 @@ mod tests {
                         monitor: &mut ExclusiveMonitor,
                         mem: &mut Stage1PersistentMem,
                         exec: &mut SlotChainExecutor,
-                        cache: &mut DispatchCache<()>,
-                        tenure: &mut Tenure| {
-            let r = run_controlled(
+                        cache: &mut DispatchCache<()>| {
+            let r = run(
                 cpu,
                 monitor,
                 mem,
                 exec,
                 BlockLimits::default(),
                 2000,
-                Controls {
-                    control: &control,
-                    tenure,
-                },
+                &control,
                 cache,
             );
             assert!(
@@ -5754,28 +4271,14 @@ mod tests {
         cpu.pc = ProgramCounter(TRAMP_VA);
         set_x(&mut cpu, 10, (1u64 << 48) | ROOT_A);
         set_x(&mut cpu, 1, 4);
-        let r = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let r = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert_eq!(get_x(&cpu, 2), 0x111);
         assert_eq!(r.work.chain.link_drops(), 0);
 
         cpu.pc = ProgramCounter(TRAMP_VA);
         set_x(&mut cpu, 10, (2u64 << 48) | ROOT_B);
         set_x(&mut cpu, 1, 4);
-        let r = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let r = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert_eq!(get_x(&cpu, 2), 0x111);
         assert_eq!(r.work.chain.link_drops(), 0);
 
@@ -5785,14 +4288,7 @@ mod tests {
         set_x(&mut cpu, 13, ALIAS_RW_VA);
         set_x(&mut cpu, 14, u64::from(movz_x2(0x222)));
         set_x(&mut cpu, 1, 1);
-        let r_smc1 = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let r_smc1 = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert_eq!(
             get_x(&cpu, 2),
             0x222,
@@ -5807,14 +4303,7 @@ mod tests {
         cpu.pc = ProgramCounter(TRAMP_VA);
         set_x(&mut cpu, 10, (2u64 << 48) | ROOT_B);
         set_x(&mut cpu, 1, 3);
-        let _ = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let _ = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert_eq!(
             get_x(&cpu, 2),
             0x222,
@@ -5825,14 +4314,7 @@ mod tests {
         cpu.pc = ProgramCounter(TRAMP_VA);
         set_x(&mut cpu, 10, (1u64 << 48) | ROOT_A);
         set_x(&mut cpu, 1, 3);
-        let _ = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let _ = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert_eq!(get_x(&cpu, 2), 0x222);
 
         // 2. Shared global (`nG=0`) code page narrow `TLBI VAE1` in ASID 1 ONLY:
@@ -5846,14 +4328,7 @@ mod tests {
         set_x(&mut cpu, 10, (1u64 << 48) | ROOT_A);
         set_x(&mut cpu, 15, (1u64 << 48) | (WORK_VA >> 12));
         set_x(&mut cpu, 1, 1);
-        let r_g1 = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let r_g1 = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert_eq!(
             get_x(&cpu, 2),
             0x333,
@@ -5867,14 +4342,7 @@ mod tests {
         cpu.pc = ProgramCounter(TRAMP_VA);
         set_x(&mut cpu, 10, (2u64 << 48) | ROOT_B);
         set_x(&mut cpu, 1, 1);
-        let _ = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let _ = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert_eq!(
             get_x(&cpu, 2),
             0x333,
@@ -5891,28 +4359,14 @@ mod tests {
         cpu.named.ttbr0 = SystemValue((1u64 << 48) | ROOT_A);
         cpu.pc = ProgramCounter(TTBR1_CODE_VA);
         set_x(&mut cpu, 1, 4);
-        let _ = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let _ = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert_eq!(get_x(&cpu, 2), 0x444);
 
         mem.set_l3_leaf(ROOT_TTBR1, TTBR1_TARGET_VA, ng_leaf(TTBR1_TARGET_NEW_PA));
         cpu.pc = ProgramCounter(TTBR1_CODE_VA + 0x10);
         set_x(&mut cpu, 15, ttbr1_operand);
         set_x(&mut cpu, 1, 1);
-        let r_ttbr1 = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let r_ttbr1 = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert_eq!(
             get_x(&cpu, 2),
             0x555,
@@ -5926,28 +4380,14 @@ mod tests {
         // 4. 2 MiB L2 block executable leaf remapped + narrow `TLBI VAE1` on sibling subpage +0x5000:
         cpu.pc = ProgramCounter(L2_CODE_VA);
         set_x(&mut cpu, 1, 4);
-        let _ = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let _ = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert_eq!(get_x(&cpu, 2), 0x666);
 
         mem.write_u64(ROOT_A + 0x2000 + 8, l2_block(L2_NEW_PA));
         cpu.pc = ProgramCounter(TRAMP_VA + 0xa0);
         set_x(&mut cpu, 15, (1u64 << 48) | (L2_SUBPAGE_VA >> 12));
         set_x(&mut cpu, 1, 1);
-        let r_2m = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let r_2m = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert_eq!(
             get_x(&cpu, 2),
             0x777,
@@ -5963,40 +4403,19 @@ mod tests {
         mem.set_l3_leaf(ROOT_A, WORK_VA, ng_leaf(WORK_NG_A1));
         mem.set_l3_leaf(ROOT_B, WORK_VA, ng_leaf(WORK_NG_B1));
         cpu.pc = ProgramCounter(TRAMP_VA + 0xd0); // TLBI VMALLE1
-        let _ = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let _ = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
 
         // Warm ASID 1 (0x811) and ASID 2 (0x821).
         cpu.pc = ProgramCounter(TRAMP_VA);
         set_x(&mut cpu, 10, (1u64 << 48) | ROOT_A);
         set_x(&mut cpu, 1, 3);
-        let _ = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let _ = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert_eq!(get_x(&cpu, 2), 0x811);
 
         cpu.pc = ProgramCounter(TRAMP_VA);
         set_x(&mut cpu, 10, (2u64 << 48) | ROOT_B);
         set_x(&mut cpu, 1, 3);
-        let _ = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let _ = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert_eq!(get_x(&cpu, 2), 0x821);
 
         // Remap BOTH roots without bumping code_epoch, then issue `TLBI ASIDE1` for ASID 1 ONLY.
@@ -6004,14 +4423,7 @@ mod tests {
         mem.set_l3_leaf(ROOT_B, WORK_VA, ng_leaf(WORK_NG_B2));
         cpu.pc = ProgramCounter(TRAMP_VA + 0xc0);
         set_x(&mut cpu, 15, 1u64 << 48); // ASID 1 only
-        let r_aside = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let r_aside = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert!(
             r_aside.work.chain.link_drops_for(LinkDropCause::Tlb) >= 1,
             "TLBI ASIDE1 on ASID 1 must drop ASID 1 links"
@@ -6021,27 +4433,13 @@ mod tests {
         cpu.pc = ProgramCounter(TRAMP_VA);
         set_x(&mut cpu, 10, (1u64 << 48) | ROOT_A);
         set_x(&mut cpu, 1, 1);
-        let _ = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let _ = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert_eq!(get_x(&cpu, 2), 0x812, "TLBI ASIDE1 must invalidate ASID 1");
 
         cpu.pc = ProgramCounter(TRAMP_VA);
         set_x(&mut cpu, 10, (2u64 << 48) | ROOT_B);
         set_x(&mut cpu, 1, 1);
-        let r_asid2_warm = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let r_asid2_warm = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert_eq!(
             get_x(&cpu, 2),
             0x821,
@@ -6054,14 +4452,7 @@ mod tests {
 
         // Global TLBI VMALLE1 clears ALL pooled slots, so ASID 2 now observes 0x822!
         cpu.pc = ProgramCounter(TRAMP_VA + 0xd0);
-        let r_vmall = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let r_vmall = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert!(
             r_vmall.work.chain.link_drops_for(LinkDropCause::Tlb) >= 1,
             "TLBI VMALLE1 must drop remaining warm slots"
@@ -6069,14 +4460,7 @@ mod tests {
         cpu.pc = ProgramCounter(TRAMP_VA);
         set_x(&mut cpu, 10, (2u64 << 48) | ROOT_B);
         set_x(&mut cpu, 1, 1);
-        let _ = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let _ = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert_eq!(
             get_x(&cpu, 2),
             0x822,
@@ -6085,27 +4469,13 @@ mod tests {
 
         // 5-ASID LRU rotation across 4 pooled slots:
         cpu.pc = ProgramCounter(TRAMP_VA + 0xd0); // start from clean pool
-        let _ = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let _ = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         let mut lru_id_drops = 0u64;
         for (idx, &(asid, root, expected_tag)) in lru_roots.iter().enumerate() {
             cpu.pc = ProgramCounter(TRAMP_VA);
             set_x(&mut cpu, 10, (asid << 48) | root);
             set_x(&mut cpu, 1, 3);
-            let r_lru = run_step(
-                &mut cpu,
-                &mut monitor,
-                &mut mem,
-                &mut exec,
-                &mut cache,
-                &mut tenure,
-            );
+            let r_lru = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
             assert_eq!(get_x(&cpu, 2), expected_tag, "ASID {asid} tag mismatch");
             if idx < 3 {
                 assert_eq!(
@@ -6125,14 +4495,7 @@ mod tests {
         cpu.pc = ProgramCounter(TRAMP_VA);
         set_x(&mut cpu, 10, (asid11 << 48) | root11);
         set_x(&mut cpu, 1, 2);
-        let _ = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let _ = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert_eq!(get_x(&cpu, 2), tag11);
     }
 
@@ -6296,19 +4659,15 @@ mod tests {
                         monitor: &mut ExclusiveMonitor,
                         mem: &mut Stage1PersistentMem,
                         exec: &mut SlotChainExecutor,
-                        cache: &mut DispatchCache<()>,
-                        tenure: &mut Tenure| {
-            let r = run_controlled(
+                        cache: &mut DispatchCache<()>| {
+            let r = run(
                 cpu,
                 monitor,
                 mem,
                 exec,
                 BlockLimits::default(),
                 2000,
-                Controls {
-                    control: &control,
-                    tenure,
-                },
+                &control,
                 cache,
             );
             assert!(
@@ -6330,13 +4689,11 @@ mod tests {
         let mut mon1 = ExclusiveMonitor::default();
         let mut exec1 = SlotChainExecutor::new();
         let mut cache1 = DispatchCache::new(AARCH64_RESIDENCY);
-        let mut tenure1 = Tenure::new(HandoffRule::DEFAULT);
 
         let mut cpu2 = make_cpu();
         let mut mon2 = ExclusiveMonitor::default();
         let mut exec2 = SlotChainExecutor::new();
         let mut cache2 = DispatchCache::new(AARCH64_RESIDENCY);
-        let mut tenure2 = Tenure::new(HandoffRule::DEFAULT);
 
         for (idx, &(name, _, _, all_asid, asid_wide, broadcast)) in ops.iter().enumerate() {
             // Reset roots to OLD and clear both vCPUs cleanly before each variant.
@@ -6345,23 +4702,9 @@ mod tests {
             mem.set_l3_leaf(ROOT_A, KEEP_VA, ng_leaf(KEEP_A_OLD));
             mem.set_l3_leaf(ROOT_B, KEEP_VA, ng_leaf(KEEP_B_OLD));
             cpu1.pc = ProgramCounter(TRAMP_VA + 0x80);
-            let _ = run_vcpu(
-                &mut cpu1,
-                &mut mon1,
-                &mut mem,
-                &mut exec1,
-                &mut cache1,
-                &mut tenure1,
-            );
+            let _ = run_vcpu(&mut cpu1, &mut mon1, &mut mem, &mut exec1, &mut cache1);
             cpu2.pc = ProgramCounter(TRAMP_VA + 0x80);
-            let _ = run_vcpu(
-                &mut cpu2,
-                &mut mon2,
-                &mut mem,
-                &mut exec2,
-                &mut cache2,
-                &mut tenure2,
-            );
+            let _ = run_vcpu(&mut cpu2, &mut mon2, &mut mem, &mut exec2, &mut cache2);
 
             // Warm vCPU #1 on ASID 1 (WORK_VA + KEEP_VA) and ASID 2 (WORK_VA + KEEP_VA),
             // and warm sibling vCPU #2 on ASID 1 WORK_VA.
@@ -6374,27 +4717,13 @@ mod tests {
                 cpu1.pc = ProgramCounter(pc);
                 set_x(&mut cpu1, 10, ttbr0);
                 set_x(&mut cpu1, 1, 3);
-                let _ = run_vcpu(
-                    &mut cpu1,
-                    &mut mon1,
-                    &mut mem,
-                    &mut exec1,
-                    &mut cache1,
-                    &mut tenure1,
-                );
+                let _ = run_vcpu(&mut cpu1, &mut mon1, &mut mem, &mut exec1, &mut cache1);
                 assert_eq!(get_x(&cpu1, 2), want, "{name}: warm vcpu1 failed");
             }
             cpu2.pc = ProgramCounter(TRAMP_VA);
             set_x(&mut cpu2, 10, (1u64 << 48) | ROOT_A);
             set_x(&mut cpu2, 1, 3);
-            let _ = run_vcpu(
-                &mut cpu2,
-                &mut mon2,
-                &mut mem,
-                &mut exec2,
-                &mut cache2,
-                &mut tenure2,
-            );
+            let _ = run_vcpu(&mut cpu2, &mut mon2, &mut mem, &mut exec2, &mut cache2);
             assert_eq!(get_x(&cpu2, 2), 0x111, "{name}: warm sibling vcpu2 failed");
 
             // For VA-narrow ops, first prove targeting DATA_VA drops ZERO links on vCPU #1.
@@ -6407,14 +4736,7 @@ mod tests {
                     (1u64 << 48) | (DATA_VA >> 12)
                 };
                 set_x(&mut cpu1, 15, data_op);
-                let r_data = run_vcpu(
-                    &mut cpu1,
-                    &mut mon1,
-                    &mut mem,
-                    &mut exec1,
-                    &mut cache1,
-                    &mut tenure1,
-                );
+                let r_data = run_vcpu(&mut cpu1, &mut mon1, &mut mem, &mut exec1, &mut cache1);
                 assert_eq!(
                     r_data.work.chain.link_drops(),
                     0,
@@ -6430,14 +4752,7 @@ mod tests {
                     cpu2.pc = ProgramCounter(TRAMP_VA);
                     set_x(&mut cpu2, 10, (1u64 << 48) | ROOT_A);
                     set_x(&mut cpu2, 1, 3);
-                    let _ = run_vcpu(
-                        &mut cpu2,
-                        &mut mon2,
-                        &mut mem,
-                        &mut exec2,
-                        &mut cache2,
-                        &mut tenure2,
-                    );
+                    let _ = run_vcpu(&mut cpu2, &mut mon2, &mut mem, &mut exec2, &mut cache2);
                     assert_eq!(get_x(&cpu2, 2), 0x111);
                 }
             }
@@ -6459,14 +4774,7 @@ mod tests {
                 (1u64 << 48) | (WORK_VA >> 12) // ASID 1 + WORK_VA
             };
             set_x(&mut cpu1, 15, operand);
-            let r_tlbi = run_vcpu(
-                &mut cpu1,
-                &mut mon1,
-                &mut mem,
-                &mut exec1,
-                &mut cache1,
-                &mut tenure1,
-            );
+            let r_tlbi = run_vcpu(&mut cpu1, &mut mon1, &mut mem, &mut exec1, &mut cache1);
             assert!(
                 r_tlbi.work.chain.link_drops_for(LinkDropCause::Tlb) >= 1,
                 "{name}: code-target TLBI must drop links with LinkDropCause::Tlb"
@@ -6481,14 +4789,7 @@ mod tests {
             cpu1.pc = ProgramCounter(TRAMP_VA);
             set_x(&mut cpu1, 10, (1u64 << 48) | ROOT_A);
             set_x(&mut cpu1, 1, 1);
-            let _ = run_vcpu(
-                &mut cpu1,
-                &mut mon1,
-                &mut mem,
-                &mut exec1,
-                &mut cache1,
-                &mut tenure1,
-            );
+            let _ = run_vcpu(&mut cpu1, &mut mon1, &mut mem, &mut exec1, &mut cache1);
             assert_eq!(
                 get_x(&cpu1, 2),
                 0x112,
@@ -6499,14 +4800,7 @@ mod tests {
             cpu1.pc = ProgramCounter(TRAMP_VA);
             set_x(&mut cpu1, 10, (2u64 << 48) | ROOT_B);
             set_x(&mut cpu1, 1, 1);
-            let r_asid2 = run_vcpu(
-                &mut cpu1,
-                &mut mon1,
-                &mut mem,
-                &mut exec1,
-                &mut cache1,
-                &mut tenure1,
-            );
+            let r_asid2 = run_vcpu(&mut cpu1, &mut mon1, &mut mem, &mut exec1, &mut cache1);
             if all_asid {
                 assert_eq!(
                     get_x(&cpu1, 2),
@@ -6534,14 +4828,7 @@ mod tests {
             cpu1.pc = ProgramCounter(TRAMP_VA + 0x20);
             set_x(&mut cpu1, 10, keep_ttbr0);
             set_x(&mut cpu1, 1, 1);
-            let r_keep = run_vcpu(
-                &mut cpu1,
-                &mut mon1,
-                &mut mem,
-                &mut exec1,
-                &mut cache1,
-                &mut tenure1,
-            );
+            let r_keep = run_vcpu(&mut cpu1, &mut mon1, &mut mem, &mut exec1, &mut cache1);
             assert_eq!(get_x(&cpu1, 2), keep_tag, "{name}: KEEP_VA tag mismatch");
             assert_eq!(
                 r_keep.work.stage1_walks, 0,
@@ -6554,14 +4841,7 @@ mod tests {
             cpu2.pc = ProgramCounter(TRAMP_VA);
             set_x(&mut cpu2, 10, (1u64 << 48) | ROOT_A);
             set_x(&mut cpu2, 1, 1);
-            let r_sib = run_vcpu(
-                &mut cpu2,
-                &mut mon2,
-                &mut mem,
-                &mut exec2,
-                &mut cache2,
-                &mut tenure2,
-            );
+            let r_sib = run_vcpu(&mut cpu2, &mut mon2, &mut mem, &mut exec2, &mut cache2);
             if broadcast {
                 assert_eq!(
                     get_x(&cpu2, 2),
@@ -6586,39 +4866,18 @@ mod tests {
         //    and flush vCPU #1's local KEEP_VA even when vCPU #1 only targeted DATA_VA.
         mem.set_l3_leaf(ROOT_A, KEEP_VA, ng_leaf(KEEP_A_OLD));
         cpu1.pc = ProgramCounter(TRAMP_VA + 0x80);
-        let _ = run_vcpu(
-            &mut cpu1,
-            &mut mon1,
-            &mut mem,
-            &mut exec1,
-            &mut cache1,
-            &mut tenure1,
-        );
+        let _ = run_vcpu(&mut cpu1, &mut mon1, &mut mem, &mut exec1, &mut cache1);
         cpu1.pc = ProgramCounter(TRAMP_VA + 0x20);
         set_x(&mut cpu1, 10, (1u64 << 48) | ROOT_A);
         set_x(&mut cpu1, 1, 3);
-        let _ = run_vcpu(
-            &mut cpu1,
-            &mut mon1,
-            &mut mem,
-            &mut exec1,
-            &mut cache1,
-            &mut tenure1,
-        );
+        let _ = run_vcpu(&mut cpu1, &mut mon1, &mut mem, &mut exec1, &mut cache1);
         assert_eq!(get_x(&cpu1, 2), 0x331);
 
         mem.set_l3_leaf(ROOT_A, KEEP_VA, ng_leaf(KEEP_A_NEW));
         mem.tlbi_step = 2; // simulate concurrent sibling TLBI bump
         cpu1.pc = ProgramCounter(stub_slot(3)); // vae1is on DATA_VA
         set_x(&mut cpu1, 15, (1u64 << 48) | (DATA_VA >> 12));
-        let r_conc = run_vcpu(
-            &mut cpu1,
-            &mut mon1,
-            &mut mem,
-            &mut exec1,
-            &mut cache1,
-            &mut tenure1,
-        );
+        let r_conc = run_vcpu(&mut cpu1, &mut mon1, &mut mem, &mut exec1, &mut cache1);
         mem.tlbi_step = 1;
         assert!(
             r_conc.work.chain.link_drops_for(LinkDropCause::Tlb) >= 1,
@@ -6627,14 +4886,7 @@ mod tests {
         cpu1.pc = ProgramCounter(TRAMP_VA + 0x20);
         set_x(&mut cpu1, 10, (1u64 << 48) | ROOT_A);
         set_x(&mut cpu1, 1, 1);
-        let _ = run_vcpu(
-            &mut cpu1,
-            &mut mon1,
-            &mut mem,
-            &mut exec1,
-            &mut cache1,
-            &mut tenure1,
-        );
+        let _ = run_vcpu(&mut cpu1, &mut mon1, &mut mem, &mut exec1, &mut cache1);
         assert_eq!(
             get_x(&cpu1, 2),
             0x332,
@@ -6718,7 +4970,6 @@ mod tests {
         let mut exec = SlotChainExecutor::new();
         let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
         let control = RunControl::default();
-        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
 
         let set_x = |cpu: &mut CpuState, reg: u8, val: u64| {
             cpu.write_operand(
@@ -6734,19 +4985,15 @@ mod tests {
                         monitor: &mut ExclusiveMonitor,
                         mem: &mut Stage1PersistentMem,
                         exec: &mut SlotChainExecutor,
-                        cache: &mut DispatchCache<()>,
-                        tenure: &mut Tenure| {
-            let r = run_controlled(
+                        cache: &mut DispatchCache<()>| {
+            let r = run(
                 cpu,
                 monitor,
                 mem,
                 exec,
                 BlockLimits::default(),
                 2000,
-                Controls {
-                    control: &control,
-                    tenure,
-                },
+                &control,
                 cache,
             );
             assert!(
@@ -6766,26 +5013,12 @@ mod tests {
 
         // 1. Warm KEEP_VA and chained 1 GiB leaf at L1_CODE_VA (0xa11).
         cpu.pc = ProgramCounter(KEEP_VA);
-        let _ = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let _ = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert_eq!(get_x(&cpu, 2), 0x505);
 
         cpu.pc = ProgramCounter(L1_CODE_VA);
         set_x(&mut cpu, 1, 4);
-        let _ = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let _ = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert_eq!(get_x(&cpu, 2), 0xa11);
 
         // 2. Remap L1 1 GiB block -> L1_NEW_PA without bumping code_epoch, then execute
@@ -6796,14 +5029,7 @@ mod tests {
 
         cpu.pc = ProgramCounter(TRAMP_VA);
         set_x(&mut cpu, 15, (1u64 << 48) | (L1_DISTANT_SUBPAGE_VA >> 12));
-        let r_tlbi = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let r_tlbi = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert!(
             r_tlbi.work.chain.link_drops_for(LinkDropCause::Tlb) >= 1,
             "narrow TLBI VAE1 on distant (+4 MiB) subpage of 1 GiB L1 block must drop links"
@@ -6812,14 +5038,7 @@ mod tests {
         // 3. L1_CODE_VA must now execute remapped 0xa22, while KEEP_VA stays warm with 0 walks!
         cpu.pc = ProgramCounter(L1_CODE_VA);
         set_x(&mut cpu, 1, 2);
-        let _ = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let _ = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert_eq!(
             get_x(&cpu, 2),
             0xa22,
@@ -6827,14 +5046,7 @@ mod tests {
         );
 
         cpu.pc = ProgramCounter(KEEP_VA);
-        let r_keep = run_step(
-            &mut cpu,
-            &mut monitor,
-            &mut mem,
-            &mut exec,
-            &mut cache,
-            &mut tenure,
-        );
+        let r_keep = run_step(&mut cpu, &mut monitor, &mut mem, &mut exec, &mut cache);
         assert_eq!(get_x(&cpu, 2), 0x505);
         assert_eq!(
             r_keep.work.stage1_walks, 0,

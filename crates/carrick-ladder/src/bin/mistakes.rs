@@ -85,6 +85,7 @@ fn main() -> ExitCode {
         carrick_machine::mistakes::MISTAKES,
         carrick_mem::mistakes::MISTAKES,
         carrick_soft::mistakes::MISTAKES,
+        carrick_soft_arm64::mistakes::MISTAKES,
         carrick_soft_x86::mistakes::MISTAKES,
         carrick_sync::mistakes::MISTAKES,
         carrick_wire::mistakes::MISTAKES,

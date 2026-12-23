@@ -1,6 +1,10 @@
 //! Known answers: DDI0487G.a D1 exception entry/return and D13.2 ESR_EL1;
 //! A2's scalar stage-1 examples plus an EL1 instruction permission abort.
-use carrick_softcpu_aarch64::{exception::*, state::*};
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use carrick_soft_arm64::{exception::*, state::*};
 
 #[test]
 fn scalar_abort_known_answers() {
@@ -56,10 +60,7 @@ fn vectors_banking_and_return() {
         (ExceptionLevel::El1, StackSelect::El1, 0x200),
     ] {
         for (event, extra) in [
-            (
-                Exception::Svc(carrick_softcpu_aarch64::Immediate16::new(9)),
-                0,
-            ),
+            (Exception::Svc(carrick_soft_arm64::Immediate16::new(9)), 0),
             (Exception::Irq, 0x80),
             (Exception::Fiq, 0x100),
             (Exception::SError, 0x180),
@@ -102,10 +103,10 @@ fn hvc_preserves_saved_exception_and_illegal_return_sets_il() {
     assert_eq!(
         take_exception(
             &mut cpu,
-            Exception::Hvc(carrick_softcpu_aarch64::Immediate16::new(3))
+            Exception::Hvc(carrick_soft_arm64::Immediate16::new(3))
         ),
         ExceptionOutcome::ProviderExit(ProviderExit {
-            immediate: carrick_softcpu_aarch64::Immediate16::new(3)
+            immediate: carrick_soft_arm64::Immediate16::new(3)
         })
     );
     assert_eq!(cpu.el1, saved);
@@ -130,9 +131,9 @@ fn illegal_return_restores_unconditional_fields() {
     assert_eq!(cpu.pstate.sp, StackSelect::El1);
 }
 
-fn sys(fields: (u8, u8, u8, u8, u8)) -> carrick_softcpu_aarch64::SystemRegister {
+fn sys(fields: (u8, u8, u8, u8, u8)) -> carrick_soft_arm64::SystemRegister {
     let (op0, op1, crn, crm, op2) = fields;
-    carrick_softcpu_aarch64::SystemRegister {
+    carrick_soft_arm64::SystemRegister {
         op0,
         op1,
         crn,
@@ -146,7 +147,7 @@ fn el0_privileged_register_is_undefined_not_a_system_trap() {
     let error = cpu
         .mrs(
             sys((3, 0, 4, 0, 1)),
-            carrick_softcpu_aarch64::OperandRegister::Zr,
+            carrick_soft_arm64::OperandRegister::Zr,
         )
         .unwrap_err();
     assert_eq!(error.syndrome, Syndrome(0x0200_0000));
@@ -154,7 +155,7 @@ fn el0_privileged_register_is_undefined_not_a_system_trap() {
 
 #[test]
 fn system_register_roundtrips_and_access_syndromes() {
-    use carrick_softcpu_aarch64::{Instruction, OperandRegister, decode_instruction};
+    use carrick_soft_arm64::{Instruction, OperandRegister, decode_instruction};
     let mut cpu = CpuState::default();
     cpu.pstate.el = ExceptionLevel::El1;
     cpu.pstate.sp = StackSelect::El1;
@@ -246,75 +247,6 @@ fn pan_span_and_saved_status_known_answers() {
     }
 }
 
-/// Optional real-vector smoke: generate raw spans through carrick_mem::memory
-/// (the CLI census's production builders), never a committed word inventory.
-#[test]
-fn generated_vectors_drive_state_transitions() {
-    use carrick_softcpu_aarch64::{
-        ExceptionKind, Instruction, SystemDirection, decode_instruction,
-    };
-    let Some(path) = std::env::var_os("CARRICK_A64_LOADER_SPANS") else {
-        return;
-    };
-    let bytes = std::fs::read(path).unwrap();
-    assert!(!bytes.is_empty());
-    assert_eq!(bytes.len() % 4, 0);
-    let mut seen = [0; 5];
-    for word in bytes.chunks_exact(4) {
-        let decoded = decode_instruction(u32::from_le_bytes(word.try_into().unwrap()));
-        let mut cpu = CpuState::default();
-        cpu.pstate.el = ExceptionLevel::El1;
-        cpu.pstate.sp = StackSelect::El1;
-        cpu.el1.vbar = VirtualAddress(0x8000);
-        match decoded {
-            Instruction::Eret => {
-                cpu.el1.elr = ProgramCounter(0x1000);
-                eret(&mut cpu).unwrap();
-                assert_eq!(cpu.pc, ProgramCounter(0x1000));
-                seen[0] += 1;
-            }
-            Instruction::ExceptionGeneration(e) if e.kind == ExceptionKind::Hvc => {
-                let saved = cpu.el1.clone();
-                assert!(matches!(
-                    take_exception(
-                        &mut cpu,
-                        Exception::Hvc(carrick_softcpu_aarch64::Immediate16::new(e.immediate))
-                    ),
-                    ExceptionOutcome::ProviderExit(_)
-                ));
-                assert_eq!(cpu.el1, saved);
-                seen[1] += 1;
-            }
-            Instruction::ExceptionGeneration(e) if e.kind == ExceptionKind::Svc => {
-                cpu.pstate.el = ExceptionLevel::El0;
-                take_exception(
-                    &mut cpu,
-                    Exception::Svc(carrick_softcpu_aarch64::Immediate16::new(e.immediate)),
-                );
-                assert_eq!(cpu.pc, ProgramCounter(0x8400));
-                seen[2] += 1;
-            }
-            Instruction::SystemAccess(a) => match a.direction {
-                SystemDirection::Read => {
-                    cpu.mrs(a.encoding, a.rt).unwrap();
-                    seen[3] += 1;
-                }
-                SystemDirection::Write => {
-                    cpu.msr(a.encoding, a.rt, SystemValue(0)).unwrap();
-                    seen[4] += 1;
-                }
-            },
-            _ => (),
-        }
-    }
-    assert!(
-        seen[0] > 0 && seen[1] > 0 && seen[3] > 0 && seen[4] > 0,
-        "{seen:?}"
-    );
-    // Loader vectors do not necessarily contain SVC, which originates in EL0.
-    // SVC itself is exercised by the default known-answer vector matrix.
-}
-
 #[test]
 fn hvc_at_el0_is_undefined_and_cannot_exit_provider() {
     let mut cpu = CpuState::default();
@@ -322,7 +254,7 @@ fn hvc_at_el0_is_undefined_and_cannot_exit_provider() {
     assert_eq!(
         take_exception(
             &mut cpu,
-            Exception::Hvc(carrick_softcpu_aarch64::Immediate16::new(1))
+            Exception::Hvc(carrick_soft_arm64::Immediate16::new(1))
         ),
         ExceptionOutcome::Entered
     );
@@ -332,7 +264,7 @@ fn hvc_at_el0_is_undefined_and_cannot_exit_provider() {
 
 #[test]
 fn irq_preserves_syndrome_and_access_trap_enters_restart_vector() {
-    use carrick_softcpu_aarch64::OperandRegister;
+    use carrick_soft_arm64::OperandRegister;
     let mut cpu = CpuState::default();
     cpu.pc = ProgramCounter(0x1000);
     cpu.el1.esr = Syndrome(0x1234);
@@ -351,7 +283,7 @@ fn irq_preserves_syndrome_and_access_trap_enters_restart_vector() {
 
 #[test]
 fn decoded_svc_enters_real_vector_group_then_decoded_eret_restores() {
-    use carrick_softcpu_aarch64::{ExceptionKind, Instruction, decode_instruction};
+    use carrick_soft_arm64::{ExceptionKind, Instruction, decode_instruction};
     // C4.1.3 / C6 SVC immediate encoding, generated across its full field.
     for immediate in [0u16, 1, 0x1234, 0xffff] {
         let word = 0xd400_0001 | (u32::from(immediate) << 5);
@@ -364,7 +296,7 @@ fn decoded_svc_enters_real_vector_group_then_decoded_eret_restores() {
         cpu.el1.vbar = VirtualAddress(0x8000);
         take_exception(
             &mut cpu,
-            Exception::Svc(carrick_softcpu_aarch64::Immediate16::new(e.immediate)),
+            Exception::Svc(carrick_soft_arm64::Immediate16::new(e.immediate)),
         );
         assert_eq!(cpu.pc, ProgramCounter(0x8400));
         assert_eq!(cpu.el1.esr, Syndrome(0x5600_0000 | u64::from(immediate)));
@@ -375,54 +307,10 @@ fn decoded_svc_enters_real_vector_group_then_decoded_eret_restores() {
     }
 }
 
-/// The legacy table is a production census input: lower-EL SVC -> HVC ->
-/// ERET can run entirely through these state transitions. Other vector variants
-/// contain memory/arithmetic instructions that belong to the A3 translator.
-#[test]
-fn svc_roundtrip_through_generated_production_vector_table() {
-    use carrick_softcpu_aarch64::{ExceptionKind, Instruction, decode_instruction};
-    let Some(path) = std::env::var_os("CARRICK_A64_VECTOR_TABLE") else {
-        return;
-    };
-    let table = std::fs::read(path).unwrap();
-    let mut cpu = CpuState::default();
-    cpu.pc = ProgramCounter(0x1000);
-    cpu.el1.vbar = VirtualAddress(0x8000);
-    let Instruction::ExceptionGeneration(svc) = decode_instruction(0xd400_0001) else {
-        panic!("SVC")
-    };
-    take_exception(
-        &mut cpu,
-        Exception::Svc(carrick_softcpu_aarch64::Immediate16::new(svc.immediate)),
-    );
-    let offset = usize::try_from(cpu.pc.0 - cpu.el1.vbar.0).unwrap();
-    assert_eq!(offset, 0x400);
-    let word = |offset| u32::from_le_bytes(table[offset..offset + 4].try_into().unwrap());
-    let Instruction::ExceptionGeneration(hvc) = decode_instruction(word(offset)) else {
-        panic!("production HVC")
-    };
-    assert_eq!(hvc.kind, ExceptionKind::Hvc);
-    let saved = cpu.el1.clone();
-    assert!(matches!(
-        take_exception(
-            &mut cpu,
-            Exception::Hvc(carrick_softcpu_aarch64::Immediate16::new(hvc.immediate))
-        ),
-        ExceptionOutcome::ProviderExit(_)
-    ));
-    assert_eq!(cpu.el1, saved);
-    // A3 resumes after the provider boundary; no host HVC is executed.
-    cpu.pc = ProgramCounter(cpu.pc.0 + 4);
-    assert_eq!(decode_instruction(word(offset + 4)), Instruction::Eret);
-    eret(&mut cpu).unwrap();
-    assert_eq!(cpu.pc, ProgramCounter(0x1004));
-    assert_eq!(cpu.pstate.el, ExceptionLevel::El0);
-}
-
 /// D13.2.116 UMA is bit 9, independent of neighbouring controls.
 #[test]
 fn el0_daif_access_obeys_uma_bit_nine() {
-    use carrick_softcpu_aarch64::OperandRegister;
+    use carrick_soft_arm64::OperandRegister;
     for control in [0, 1 << 8, 1 << 9, 1 << 10, !0u64 ^ (1 << 9)] {
         let mut cpu = CpuState::default();
         cpu.el1.sctlr = Sctlr(control);
@@ -448,7 +336,7 @@ fn el0_daif_access_obeys_uma_bit_nine() {
 /// C5.2 SP_EL0 access is UNDEFINED while it is the active stack pointer.
 #[test]
 fn sp_el0_access_is_undefined_at_el1_using_sp_zero() {
-    use carrick_softcpu_aarch64::OperandRegister;
+    use carrick_soft_arm64::OperandRegister;
     let mut cpu = CpuState::default();
     cpu.pstate.el = ExceptionLevel::El1;
     cpu.sp_el0 = StackPointer(0x1230);
@@ -477,7 +365,7 @@ fn sp_el0_access_is_undefined_at_el1_using_sp_zero() {
 /// D13.2.140 VBAR_EL1[10:0] is RES0, on register writes and vector use.
 #[test]
 fn vbar_low_bits_are_res0() {
-    use carrick_softcpu_aarch64::OperandRegister;
+    use carrick_soft_arm64::OperandRegister;
     for base in [0x8000, 0xffff_0000_1234_5800] {
         for low in 0..=0x7ff {
             let mut cpu = CpuState::default();
