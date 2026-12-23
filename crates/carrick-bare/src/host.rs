@@ -8,6 +8,7 @@ use carrick_wire::{Atomics, BootRecord, CrashRecord, MAX_CPUS};
 use std::{
     any::Any,
     fmt,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*},
@@ -23,6 +24,19 @@ const PAGE: u64 = 4096;
 const STUCK: Duration = Duration::from_secs(60);
 /// How long to wait for kicked CPU threads to leave `run_cpu` before giving up and naming them.
 const JOIN_WAIT: Duration = Duration::from_secs(10);
+
+/// How the guest is built that a test boots. A planted test needs a planted guest.
+pub const GUEST_PROFILE: &str = if cfg!(carrick_planted) {
+    "checked"
+} else {
+    "release"
+};
+/// Where Cargo puts the guest for `target`: beside the test's own `CARGO_TARGET_TMPDIR`, so that no test
+/// ever takes the guest of another build.
+pub fn guest_file(tmpdir: &str, target: &str) -> PathBuf {
+    let ours = Path::new(tmpdir).parent().expect("a target directory");
+    ours.join(target).join(GUEST_PROFILE).join("guest")
+}
 
 /// How a guest stopped, and what it left behind.
 #[derive(Debug)]
@@ -311,7 +325,7 @@ fn run_inner<B: Backend>(
         // The loader fills in the first ones.
         protocol: 0,
         bytes: 0,
-        _pad: 0,
+        planted: 0,
         ram_base: 0,
         ram_len: 0,
         free_base: 0,

@@ -2,7 +2,8 @@
 use crate::{Counted, PageRef, Ref, Space, Sys};
 use carrick_arch::{Rights, UserVa, VaRange};
 use carrick_sync::{At, Law, Level, MaySleep};
-use core::marker::PhantomData;
+use carrick_wire::wrong;
+use core::{marker::PhantomData, mem::ManuallyDrop};
 
 pub(crate) struct Tables<S: Sys> {
     /// The first table, which the space's root names.
@@ -12,6 +13,9 @@ pub(crate) struct Tables<S: Sys> {
 }
 impl<S: Sys> Tables<S> {
     pub(crate) fn new(first: Counted<S>) -> Tables<S> {
+        if wrong!(RootStaysOut) {
+            let _once_more = ManuallyDrop::new(first.clone());
+        }
         Tables {
             first,
             tables: PhantomData,

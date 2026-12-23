@@ -10,7 +10,7 @@ use crate::{
 };
 use carrick_arch::{Arch, Frame, PAGE};
 use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MaySleep};
-use carrick_wire::{Atomics, Count, Gpa, StartError, check, index, low_byte, must};
+use carrick_wire::{Atomics, Count, Gpa, StartError, check, index, low_byte, must, wrong};
 use core::{
     alloc::Layout,
     array,
@@ -209,7 +209,9 @@ impl<S: Sys> Frames<S> {
             // SAFETY: it was free, and now it's ours.
             unsafe {
                 check_poison(place, run.bytes());
-                place.write_bytes(0, run.bytes())
+                if !wrong!(FrameNotZeroed) {
+                    place.write_bytes(0, run.bytes())
+                }
             }
         }
         Ok(run)
@@ -228,7 +230,8 @@ impl<S: Sys> Frames<S> {
                 self.set(first, Now::Out(1));
                 return Some((first, true));
             }
-            let first = free.untouched.next_multiple_of(size);
+            let aligned = if wrong!(RunNotAligned) { 1 } else { size };
+            let first = free.untouched.next_multiple_of(aligned);
             let fits = first + size <= free.end;
             // Those before it are free. If it doesn't fit, all the rest is, and there may be a run that
             // is partly in the lists already.

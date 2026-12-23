@@ -9,6 +9,8 @@ mod frames;
 mod free_list;
 #[deny(clippy::todo)]
 mod heap;
+#[cfg(carrick_planted)]
+pub mod mistakes;
 #[deny(clippy::todo)]
 mod ref_;
 #[expect(dead_code, unused_variables, reason = "the bodies are still `todo!()`")]

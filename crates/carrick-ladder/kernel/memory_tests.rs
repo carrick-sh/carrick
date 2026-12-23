@@ -248,6 +248,9 @@ type Long = Array<u64, OneEach>;
 fn long(cx: &mut Cx, pages: usize) -> Result<Long, NoMemory> {
     let mut long = Long::new();
     long.reserve(&mut cx.at, pages * PAGE / 8)?;
+    let at = long.as_ptr().addr();
+    let aligned = at.is_multiple_of((pages * PAGE).next_power_of_two());
+    assert!(aligned, "{pages} pages at {at:#x} aren't aligned");
     Ok(long)
 }
 /// As many of the longest as there are, given back at once.
@@ -327,11 +330,6 @@ fn neighbouring_frames_or_no_memory(cx: &mut Cx) {
         while run.push(mark).is_ok() {}
         let size = (pages * PAGE).next_power_of_two();
         assert_eq!(run.len() * 8, size);
-        let at = run.as_ptr().addr();
-        assert!(
-            at.is_multiple_of(size),
-            "{pages} pages at {at:#x} aren't aligned"
-        );
         held[slot] = Some((run, mark));
         cx.round_done();
     }
@@ -605,7 +603,11 @@ fn an_empty_space_gives_back_its_root(cx: &mut Cx) {
     let mut byte = 0u8;
     // SAFETY: into our own byte. The CPU refuses, because nothing is mapped.
     let mut reads = |at: usize| unsafe { Cpu::copy_user(&raw mut byte, at as *const u8, 1) == 0 };
-    let new = |cx: &mut Cx| Space::<OneEach>::new(&mut cx.at).expect("room");
+    // There are never more than a few at once.
+    let new = |cx: &mut Cx| {
+        let space = Space::<OneEach>::new(&mut cx.at);
+        space.expect("the tables of old spaces came back")
+    };
     let mut spaces = [new(cx), new(cx)];
     for round in 0..cx.rounds() {
         // SAFETY: `spaces` keeps it until the next one is active.
