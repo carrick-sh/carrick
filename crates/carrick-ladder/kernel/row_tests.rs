@@ -31,7 +31,7 @@ use core::{
     panic::PanicInfo,
     ptr::{self, null_mut},
     sync::atomic::{
-        AtomicBool, AtomicI32, AtomicPtr, AtomicU32,
+        AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64,
         Ordering::{AcqRel, Acquire, Relaxed, Release},
     },
 };
@@ -243,27 +243,22 @@ impl Row<'_, '_, '_> {
         assert_eq!(record().cpus, 2, "these rows are for two CPUs");
         self.together([Does::Meet, Does::Meet])
     }
-    /// Each of the two CPUs has a program's thread in its own trace. Nobody has written much there yet.
+    /// Each of the two CPUs has the program that it ran in its own trace. Nobody has written much there yet.
     fn each_cpu_wrote_that_down(&self) {
-        /// They have the first numbers after the first thread's.
-        const PROGRAMS: [u64; 2] = [2, 3];
-        let ran = [0, 1].map(|cpu| {
-            let ring = trace_of(cpu);
+        for (cpu, ran) in (0..).zip(&MET_ON) {
+            let (ring, ran) = (trace_of(cpu), ran.load(Relaxed));
             let written = ring.next.load(Acquire) as usize;
             assert!(written <= ring.entries.len(), "it began again");
-            PROGRAMS.map(|program| {
-                let mut all = ring.entries[..written].iter();
-                all.any(|entry| {
-                    let [event, thread] = [&entry.event, &entry.thread].map(|n| n.load(Relaxed));
-                    let to = entry.a.load(Relaxed);
-                    (event, thread, to) == (Event::Switch as u32, program as u32, program)
-                })
-            })
-        });
-        assert!(
-            ran.iter().all(|its| its.contains(&true)),
-            "it ran a program, and its trace has nothing of that: {ran:?}"
-        );
+            let noted = ring.entries[..written].iter().any(|entry| {
+                let [event, thread] = [&entry.event, &entry.thread].map(|n| n.load(Relaxed));
+                let to = entry.a.load(Relaxed);
+                (event, u64::from(thread), to) == (Event::Switch as u32, ran, ran)
+            });
+            assert!(
+                noted,
+                "CPU {cpu} ran thread {ran}, and its trace has nothing of that"
+            );
+        }
     }
 
     fn two_threads_pass_a_token(&mut self) {
@@ -910,6 +905,8 @@ fn loiter(steps: i32) {
     (0..steps).for_each(|n| _ = black_box(n))
 }
 
+/// The thread that last did [`Does::Meet`] on each of the two CPUs.
+static MET_ON: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The CPU where a program last did [`Does::SleepOnce`].
 static SLEPT_ON: AtomicU32 = AtomicU32::new(0);
 /// The CPU where a program of [`Does::Calls`] was last heard of, or where one has loaded that computes.
@@ -1034,7 +1031,10 @@ impl Personality<Machine> for Rows {
     /// A program that has done all it does here says that it never loaded.
     fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
         match Does::read(&what.payload) {
-            Does::Meet => self.meet(),
+            Does::Meet => {
+                MET_ON[Cpu::cpu().id.0 as usize].store(cx.thread().id().0, Relaxed);
+                self.meet()
+            }
             Does::Pass(who, times) => (0..times).try_for_each(|_| self.pass(cx, who))?,
             Does::PassAwake(who, times) => (0..times).for_each(|_| self.pass_awake(cx, who)),
             Does::SleepOnce => self.sleep_once(cx)?,

@@ -4,7 +4,10 @@ carrick_wire::mistakes! {
     QueueDoesntWake => ["carrick-ladder two_threads_pass_a_token" says "on 2 CPUs: stuck: "];
     /// All CPUs write into the first one's trace, over each other. The counts still add up.
     AllTraceIntoOneRing => ["carrick-ladder each_cpu_ran_a_thread"
-        says "it ran a program, and its trace has nothing of that"];
+        says ", and its trace has nothing of that"];
+    /// Two CPUs write into each other's trace. Each is whole, and a crash report shows the wrong CPU's.
+    TraceIntoTheNextRing => ["carrick-ladder each_cpu_ran_a_thread"
+        says ", and its trace has nothing of that"];
     /// A CPU finds nothing to run and goes to sleep, though a thread has come meanwhile.
     SleepsBesideAThread => ["carrick-kernel sched::tests::no_cpu_sleeps_beside_a_thread"
         says "a CPU sleeps beside a thread"];
