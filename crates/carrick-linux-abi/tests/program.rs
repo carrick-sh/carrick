@@ -3,23 +3,12 @@
 use carrick_arch::{PAGE, Rights, UserVa};
 use carrick_elf::*;
 use carrick_linux_abi::{BadProgram, Program};
-use carrick_wire::Writer;
 use std::ops::Range;
 
-const P: u64 = PAGE as u64;
-const HEADER: usize = size_of::<FileHeader>();
-const SEGMENT: usize = size_of::<Segment>();
-const RX: SegmentFlags = SegmentFlags(5);
-const OURS: Machine = if cfg!(target_arch = "aarch64") {
-    Machine::AARCH64
-} else {
-    Machine::X86_64
-};
-/// Where most programs are.
-const AT: u64 = 0x40_0000;
+mod build;
+use build::*;
 
-/// A page that ends the program with 7 wherever it starts, as long as that's at a multiple of 16 below
-/// [`LAST`].
+/// A page that ends the program with 7, if it starts at a multiple of 16.
 fn code() -> Vec<u8> {
     #[cfg(target_arch = "aarch64")]
     // mov x0, 7; mov x8, 94; svc 0; nop
@@ -30,48 +19,12 @@ fn code() -> Vec<u8> {
     exit.repeat(PAGE / 16)
 }
 
-fn header(entry: u64, segments: usize) -> FileHeader {
-    FileHeader {
-        ident: Ident::ELF64,
-        kind: FileKind::FIXED,
-        machine: OURS,
-        version: 1,
-        entry: Address(entry),
-        segments: FileOffset(HEADER as u64),
-        sections: FileOffset(0),
-        flags: 0,
-        own_len: HEADER as u16,
-        segment_len: SEGMENT as u16,
-        segment_count: segments as u16,
-        section_len: 0,
-        section_count: 0,
-        section_names: 0,
-    }
-}
-fn load(flags: SegmentFlags, offset: u64, at: u64, file_len: u64, memory_len: u64) -> Segment {
-    Segment {
-        kind: SegmentKind::LOAD,
-        flags,
-        offset: FileOffset(offset),
-        address: Address(at),
-        physical: Address(at),
-        file_len,
-        memory_len,
-        align: P,
-    }
-}
-/// The headers with zeros behind them, up to a whole page, and then so many pages of code.
-fn file(header: &FileHeader, segments: &[Segment], pages: usize) -> Vec<u8> {
-    let front = (HEADER + segments.len() * SEGMENT).next_multiple_of(PAGE);
-    let mut file = vec![0; front];
-    let mut to = Writer::new(&mut file);
-    to.put(header).unwrap();
-    segments.iter().for_each(|s| to.put(s).unwrap());
-    file.extend(code().repeat(pages));
-    file
-}
 fn program(entry: u64, segments: &[Segment], pages: usize) -> Vec<u8> {
-    file(&header(entry, segments.len()), segments, pages)
+    file(
+        &header(entry, segments.len()),
+        segments,
+        &code().repeat(pages),
+    )
 }
 
 /// What a file should give.
@@ -325,7 +278,7 @@ fn random(chance: &mut Chance) -> Vec<u8> {
     if chance.one_in(40) {
         header.kind = FileKind(chance.of(&[0, 1, 3, 3, 4]));
     }
-    let mut file = file(&header, &segments, PAGES as usize);
+    let mut file = file(&header, &segments, &code().repeat(PAGES as usize));
     if chance.one_in(40) {
         file.truncate(chance.below(file.len() as u64 + 1) as usize);
     }
@@ -413,9 +366,7 @@ fn a_part_has_the_rights_that_the_file_asks_for() {
 mod linux {
     use super::*;
     use std::{
-        fs::File,
-        io::Write,
-        os::fd::{AsRawFd, FromRawFd},
+        os::fd::AsRawFd,
         process::{Command, Stdio},
         ptr,
     };
@@ -437,16 +388,8 @@ mod linux {
         }
     }
 
-    /// From a file that has no name. It may be run while it is open for writing. One with a name may not,
-    /// and then a process that another test starts at that moment would be in the way.
     fn ask(file: &[u8]) -> Linux {
-        // SAFETY: the name ends with a zero, and nobody else has the new descriptor.
-        let mut program = unsafe {
-            let fd = libc::memfd_create(c"program".as_ptr(), libc::MFD_CLOEXEC);
-            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
-            File::from_raw_fd(fd)
-        };
-        program.write_all(file).unwrap();
+        let program = nameless(file);
         let ended = Command::new(format!("/proc/self/fd/{}", program.as_raw_fd()))
             .env_clear()
             .stdin(Stdio::null())
@@ -489,7 +432,7 @@ mod linux {
                 kind,
                 ..header(AT, 1)
             };
-            file(&header, &[good], 1)
+            file(&header, &[good], &code())
         };
         let spoilt = |at: usize, value: u8| {
             let mut file = one(good, AT);

@@ -24,6 +24,8 @@ const PAGE: u64 = PAGE_LEN as u64;
 const MOST_SEGMENTS: usize = PAGE_LEN / size_of::<Segment>();
 /// Below it, Linux maps nothing, so that a null pointer finds nothing (proc_sys_vm(5), `mmap_min_addr`).
 const LOWEST: u64 = 1 << 16;
+/// `PT_GNU_STACK`.
+const STACK: SegmentKind = SegmentKind(0x6474_e551);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BadProgram {
@@ -70,6 +72,28 @@ impl<'a> Program<'a> {
         let elf = Elf::parse(file, ours).map_err(BadProgram::Elf)?;
         let entry = check(&elf)?;
         Ok(Program { entry, elf })
+    }
+    /// How many segments the file has, and where the program finds their headers: in the last part whose bytes
+    /// they begin in. `None` if they are in none of them.
+    pub fn headers(&self) -> (Option<UserVa>, u16) {
+        let header = self.elf.header();
+        let there = |s: Segment| {
+            let into = header.segments.0.checked_sub(s.offset.0)?;
+            let there = (into < s.file_len).then_some(s.address.0.checked_add(into)?);
+            there.and_then(UserVa::new)
+        };
+        let at = loaded(&self.elf).filter_map(there).last();
+        (at, header.segment_count)
+    }
+    /// What the program may do with its stack. The file says so in the flags of a segment of its own, elf(5),
+    /// and the last one counts. It can always be written.
+    pub fn stack(&self) -> Rights {
+        let segments = self.elf.segments().filter(|s| s.kind == STACK);
+        let last = segments.last();
+        Rights {
+            write: true,
+            execute: last.is_some_and(|s| s.flags.has(SegmentFlags::EXECUTE)),
+        }
     }
     /// In the file's order.
     pub fn parts(&self) -> impl Iterator<Item = Part<'a>> + use<'a> {
