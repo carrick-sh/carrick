@@ -8,36 +8,94 @@ use carrick_ladder::{
     fake_cpu::{Asked, Host, Step},
     hosted::{
         CODE, DONE, Dice, EXITED, HERE, LEAVE, OWN_LINE, PAGE, Slow, THERE, WAIT, boot, code,
-        launch, only_one_is_at, page, refused, right, sorted, stop, took, write, writers,
+        launch, launch_as, only_one_is_at, page, refused, right, sorted, stop, took, write,
+        writers, writers_to,
     },
-    toy::{Refusal, START_BESIDE},
+    toy::{Refusal, START_BESIDE, WRITE_ERROR, WRITE_LINE},
 };
-use carrick_wire::{HostError, JobId, News, Offer, Reply, Request, StartError, StreamId};
+use carrick_wire::{
+    HostError, JobId, News, Offer, PersonalityName, Reply, Request, StartError, StreamId,
+};
 use std::collections::BTreeMap;
 
-/// Whoever hears that a program is over has all of its output. Its output is its second stream here, so a job
-/// that only looks after its first one shows too.
+/// Whoever hears that a program is over has all of its output, down to the last byte, and from both its outputs.
+/// Its standard input is a stream too, so a job that only looks after its first one also shows.
 #[test]
 fn the_exit_report_follows_the_output() {
+    /// The host takes 1000 bytes at a time, so the last byte comes alone.
+    const LAST: usize = 1001;
+    const FEW: usize = 100;
     alone("the_exit_report_follows_the_output", || {
         let mut host = boot(2);
-        let code = code(&[write(CODE, PAGE), write(CODE, PAGE), write(CODE, 10), LEAVE]);
-        let all = [&*page(&code), &page(&code), &code[..10]].concat();
-        launch(&mut host, 1, [1, 2, 0], &code);
-        let mut slow = Slow::new(1000);
-        slow.serve(&mut host, |slow, request| {
-            if let Request::Report { news: EXITED, .. } = request {
-                let has: usize = slow.open.values().chain(&slow.closed).map(Vec::len).sum();
-                assert_eq!(
-                    has,
-                    all.len(),
-                    "the program is over, and its output isn't here"
-                );
-            }
-        });
-        assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)]);
-        slow.closed.sort_by_key(Vec::len);
-        assert!(slow.closed == [vec![], all], "the output is wrong");
+        // Once each output is the one that the host has to wait for.
+        for (job, few, many) in [(1, WRITE_LINE, WRITE_ERROR), (2, WRITE_ERROR, WRITE_LINE)] {
+            let write = |call: u64, len: usize| Step::Call([call, CODE, len as u64]);
+            let code = code(&[
+                write(few, FEW),
+                write(many, PAGE),
+                write(many, PAGE),
+                write(many, LAST),
+                LEAVE,
+            ]);
+            let page = page(&code);
+            let all = [&*page, &page, &page[..LAST]].concat();
+            launch(&mut host, job, [1, 2, 3], &code);
+            let mut slow = Slow::new(1000);
+            slow.serve(&mut host, |slow, request| {
+                if let Request::Report { news: EXITED, .. } = request {
+                    let has: usize = slow.open.values().chain(&slow.closed).map(Vec::len).sum();
+                    assert_eq!(
+                        has,
+                        FEW + all.len(),
+                        "the program is over, and its output isn't here"
+                    );
+                }
+            });
+            assert_eq!(slow.news, [(job, News::Loaded), (job, EXITED)]);
+            slow.closed.sort_by_key(Vec::len);
+            let wanted = [vec![], page[..FEW].to_vec(), all];
+            assert!(slow.closed == wanted, "the output is wrong");
+        }
+        stop(host)
+    })
+}
+fn is_open(_: &Slow, request: &Request) -> bool {
+    matches!(request, Request::Open { .. })
+}
+/// The host forgets the offers of a job that is over. So it hears of that only once it has opened them, though
+/// this program has written nothing that it could wait for.
+#[test]
+fn a_report_waits_for_the_open() {
+    alone("a_report_waits_for_the_open", || {
+        let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
+        host.hold(WAIT);
+        launch(&mut host, 1, [0, 1, 0], &code(&[Step::Load(WAIT), LEAVE]));
+        let mut opens = slow.keep(&mut host, is_open);
+        only_one_is_at(&host, WAIT);
+        host.let_go(WAIT);
+        assert!(host.next_request().is_none(), "the stream isn't open yet");
+        assert_eq!(slow.news, [(1, News::Loaded)]);
+        slow.take(&mut host, opens.pop().expect("it has one stream"));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news[1..], [(1, EXITED)]);
+        stop(host)
+    })
+}
+/// The same for a program that there never is. The host opens one of its streams, and takes its time over the
+/// other.
+#[test]
+fn a_launch_that_fails_beside_a_slow_host() {
+    alone("a_launch_that_fails_beside_a_slow_host", || {
+        let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
+        launch_as(&mut host, NOBODY, 1, [0, 1, 2], &code(&[LEAVE]));
+        let opens = slow.keep(&mut host, is_open);
+        assert_eq!(opens.len(), 2, "it has two streams");
+        for open in opens {
+            assert_eq!(slow.news, [], "a stream isn't open yet");
+            slow.take(&mut host, open);
+            slow.serve(&mut host, |_, _| ())
+        }
+        assert_eq!(slow.news, [(1, NEVER_RAN)]);
         stop(host)
     })
 }
@@ -198,6 +256,28 @@ fn a_write_that_faults_halfway() {
         stop(host)
     })
 }
+/// Nobody wants the output any more, so the host takes none of it. The library answers so to every program whose
+/// output nobody keeps.
+#[test]
+fn a_host_that_takes_nothing() {
+    alone("a_host_that_takes_nothing", || {
+        let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
+        let until_it_fails = Step::Until {
+            back: 1,
+            n: Refusal::NoOutput as u64,
+        };
+        let code = code(&[write(CODE, 100), until_it_fails, LEAVE]);
+        launch(&mut host, 1, [0, 1, 0], &code);
+        let is_send = |_: &Slow, asked: &Request| matches!(asked, Request::Send { .. });
+        for send in slow.keep(&mut host, is_send) {
+            host.answer(send, refused(HostError::Closed))
+        }
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.sent, 0, "the host takes no more, and gets more");
+        assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)]);
+        stop(host)
+    })
+}
 /// A program copies its line into a stream, and the host closes its end just then. Those bytes will never go, and
 /// nobody waits for them. Another program has the stream too, and the host answers what that one has sent.
 #[test]
@@ -289,6 +369,21 @@ fn a_reply_of_nothing_stops_the_kernel() {
         lie(|request| matches!(request, Request::Send { .. }), DONE)
     })
 }
+const FOR_NOTHING: &str = "SLOT: the host moved bytes that nobody asked for";
+#[test]
+fn an_open_that_moves_bytes_stops_the_kernel() {
+    let name = "an_open_that_moves_bytes_stops_the_kernel";
+    stops(name, FOR_NOTHING, || {
+        lie(|request| matches!(request, Request::Open { .. }), took(1))
+    })
+}
+#[test]
+fn a_report_that_moves_bytes_stops_the_kernel() {
+    let name = "a_report_that_moves_bytes_stops_the_kernel";
+    stops(name, FOR_NOTHING, || {
+        lie(|request| matches!(request, Request::Report { .. }), took(1))
+    })
+}
 const CANT: &str = "SLOT: the host refused what it can't refuse";
 #[test]
 fn a_report_that_is_refused_stops_the_kernel() {
@@ -346,20 +441,37 @@ fn no_stream_left_is_no_memory() {
     })
 }
 
+const NOBODY: PersonalityName = PersonalityName::of(b"nobody");
+const NEVER_RAN: News = News::NotStarted(StartError::NoPersonality);
+
 /// What the host knows of a program.
 struct Known {
-    times: u64,
-    child: u64,
-    loaded: bool,
+    end: News,
+    stdio: [u32; 3],
+    /// With which call each of the two writes, and how many lines.
+    writers: [(u64, u64); 2],
 }
-/// Its streams' offers have the job's number.
+impl Known {
+    /// How many lines of each go into the stream with this offer.
+    fn lines(&self, offer: Offer) -> [u64; 2] {
+        self.writers.map(|(call, times)| {
+            let its = if call == WRITE_LINE { 1 } else { 2 };
+            if self.stdio[its] == offer.0 { times } else { 0 }
+        })
+    }
+}
 struct Out {
     job: u32,
+    offer: Offer,
     bytes: Vec<u8>,
     closed: bool,
 }
-/// Many programs side by side, on four CPUs. The host answers in any order, takes parts, refuses streams and
-/// closes them. What it does take is right, and it is there before it hears that the program is over.
+/// Many programs side by side, on four CPUs. They write to one output, to both, or to both with one stream for
+/// them, and some never start. The host answers in any order, takes nothing, a part or all but one byte, refuses
+/// streams and closes them. What it does take is right, and it is there before it hears that the program is over.
+///
+/// A real host answers a report at once, and there is one slot for them. So while this one keeps a report back,
+/// the next one waits in the kernel, and a job that is over too early doesn't show. It does so only now and then.
 #[test]
 fn a_host_that_answers_in_any_order() {
     const JOBS: u32 = if cfg!(miri) { 4 } else { 400 };
@@ -368,21 +480,36 @@ fn a_host_that_answers_in_any_order() {
         let mut host = boot(4);
         let mut dice = Dice(4434);
         let mut kept: Vec<Asked> = Vec::new();
-        let (mut jobs, mut open) = (BTreeMap::new(), BTreeMap::new());
+        let mut jobs = BTreeMap::new();
+        let mut open = BTreeMap::<u32, Out>::new();
         let (mut over, mut next) = (0, 1);
         loop {
             let running = next - 1 - over;
-            if next <= JOBS && running < 20 && dice.below(4) == 0 {
+            // After a launch that has failed, it wants no other one until the host has answered.
+            let may = next <= JOBS && running < 20 && dice.below(4) == 0;
+            if may && host.wants_command() {
                 let times = 1 + dice.below(LINES) as u64;
                 let child = (dice.below(3) * LINES / 3) as u64;
-                let stdio = [0, next, [0, next][dice.below(2)]];
-                launch(&mut host, next, stdio, &writers(times, child));
-                let new = Known {
-                    times,
-                    child,
-                    loaded: false,
+                let calls = [(); 2].map(|()| [WRITE_LINE, WRITE_ERROR][dice.below(2)]);
+                let stdout = 2 * next;
+                let stdio = [0, stdout, [0, stdout, stdout + 1][dice.below(3)]];
+                let code = writers_to(calls, times, child);
+                let known = if dice.below(8) > 0 {
+                    launch(&mut host, next, stdio, &code);
+                    Known {
+                        end: EXITED,
+                        stdio,
+                        writers: [(calls[0], times), (calls[1], child)],
+                    }
+                } else {
+                    launch_as(&mut host, NOBODY, next, stdio, &code);
+                    Known {
+                        end: NEVER_RAN,
+                        stdio,
+                        writers: calls.map(|call| (call, 0)),
+                    }
                 };
-                jobs.insert(next, new);
+                jobs.insert(next, known);
                 next += 1;
             }
             let more = if kept.is_empty() || dice.below(3) > 0 {
@@ -391,7 +518,28 @@ fn a_host_that_answers_in_any_order() {
                 None
             };
             if let Some(asked) = more {
-                kept.push(asked);
+                let Request::Report { job, news } = asked.request else {
+                    kept.push(asked);
+                    continue;
+                };
+                if news != News::Loaded {
+                    let known = &jobs[&job.0];
+                    assert_eq!(news, known.end);
+                    for out in open.values().filter(|out| out.job == job.0 && !out.closed) {
+                        let [times, child] = known.lines(out.offer);
+                        let [(got, wanted), _] = sorted(&out.bytes, times, child);
+                        assert!(
+                            got == wanted,
+                            "the program is over, and its output isn't here"
+                        )
+                    }
+                    over += 1
+                }
+                if dice.below(8) == 0 {
+                    kept.push(asked)
+                } else {
+                    host.answer(asked, DONE)
+                }
                 continue;
             }
             if kept.is_empty() {
@@ -410,50 +558,29 @@ fn a_host_that_answers_in_any_order() {
                         reply = refused(HostError::Denied)
                     } else {
                         let new = Out {
-                            job: offer.0,
+                            job: offer.0 / 2,
+                            offer,
                             bytes: Vec::new(),
                             closed: false,
                         };
-                        assert!(open.insert(stream.0, new).is_none(), "it's open already")
+                        open.insert(stream.0, new);
                     }
                 }
                 Request::Send { stream, from } => {
-                    let out = open
-                        .get_mut(&stream.0)
-                        .expect("the host knows no such stream");
-                    assert!(!out.closed, "the host takes no more, and gets more");
-                    let mut bytes = host.bytes(from);
-                    if dice.below(2) == 0 {
-                        bytes.truncate(1 + dice.below(bytes.len()))
-                    }
+                    let out = open.get_mut(&stream.0).expect("it's open");
                     out.closed = dice.below(20) == 0;
+                    let mut bytes = host.bytes(from);
+                    let (least, all) = (usize::from(!out.closed), bytes.len());
+                    let some = least + dice.below(all + 1 - least);
+                    bytes.truncate([least, some, least.max(all - 1), all][dice.below(4)]);
                     out.bytes.extend(&bytes);
                     reply = took(bytes.len());
                     reply.error = out.closed.then_some(HostError::Closed)
                 }
-                Request::Report { job, news } => {
-                    let known: &mut Known = jobs.get_mut(&job.0).expect("a job that isn't over");
-                    if news == News::Loaded {
-                        assert!(!known.loaded, "it's loaded twice");
-                        known.loaded = true
-                    } else {
-                        assert!(known.loaded && news == EXITED, "{news:?}");
-                        for out in open.values().filter(|out| out.job == job.0 && !out.closed) {
-                            let [(got, wanted), _] = sorted(&out.bytes, known.times, known.child);
-                            assert!(
-                                got == wanted,
-                                "the program is over, and its output isn't here"
-                            )
-                        }
-                        over += 1
-                    }
-                }
                 Request::Close { stream } => {
-                    let out = open
-                        .remove(&stream.0)
-                        .expect("the host knows no such stream");
-                    let known = &jobs[&out.job];
-                    for (got, wanted) in sorted(&out.bytes, known.times, known.child) {
+                    let out = open.remove(&stream.0).expect("it's open");
+                    let [times, child] = jobs[&out.job].lines(out.offer);
+                    for (got, wanted) in sorted(&out.bytes, times, child) {
                         let right = if out.closed {
                             wanted.starts_with(&got)
                         } else {
@@ -462,11 +589,11 @@ fn a_host_that_answers_in_any_order() {
                         assert!(right, "the stream closed with the wrong bytes")
                     }
                 }
+                Request::Report { .. } => {}
                 Request::Recv { .. } | Request::NextCommand { .. } => unreachable!("nobody reads"),
             }
             host.answer(asked, reply)
         }
-        assert!(open.is_empty(), "streams that nobody has closed");
         stop(host)
     })
 }

@@ -8,6 +8,7 @@ use crate::{
     Kernel, Launch, OutWant, Requests, Stream,
     job::{Job, report},
 };
+use carrick_arch::PAGE;
 use carrick_mem::{Bytes, NoMemory, Ref, Sys};
 use carrick_sync::{At, Current, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
@@ -48,9 +49,10 @@ pub(crate) fn control<S: Sys>(
 }
 /// The same bytes, for us and for the host.
 fn shared<S: Sys>(words: &'static [AtomicU64]) -> (Racy<'static>, Span) {
+    // So they begin with a page, and not somewhere in it.
+    const { check(ROOM > PAGE, "a command's buffer has pages of its own") };
     let first = NonNull::from(words).cast::<u8>();
     let len = size_of_val(words);
-    // More than a page, so they begin with one.
     let frame = S::memory().frames.frame_at(first);
     let span = Span {
         at: frame.start(),

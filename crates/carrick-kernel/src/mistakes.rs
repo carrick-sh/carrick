@@ -94,7 +94,9 @@ carrick_wire::mistakes! {
     /// ended, and may ask for its output too early.
     ReportBeforeTheBytes => ["carrick-ladder the_first_line" says "the program's output"];
     /// A launch fails, and the host hears of that before it hears of the program's streams.
-    FailsBeforeTheOpens => ["carrick-ladder many_programs_that_never_run" says ", which nobody offers"];
+    FailsBeforeTheOpens => [
+        "carrick-ladder many_programs_that_never_run" says ", which nobody offers",
+        "carrick-ladder a_launch_that_fails_beside_a_slow_host" says "is over, and an `Open` of it isn't answered"];
     /// Each way out of the kernel rings for the host, whether there is anything for it or not.
     RingsForNothing => ["carrick-ladder the_first_line" says "it rings when there is nothing"];
     /// Each request rings for itself, though more of them come at once.
@@ -126,6 +128,22 @@ carrick_wire::mistakes! {
     /// A job waits for the first of its streams, and not for the others.
     EmptyOneOnly => ["carrick-ladder the_exit_report_follows_the_output"
         says "the program is over, and its output isn't here"];
+    /// The same, but for its standard error only.
+    StderrIsForgotten => ["carrick-ladder the_exit_report_follows_the_output"
+        says "the program is over, and its output isn't here"];
+    /// A job is reported while the host still has to take the very last byte.
+    OneByteLess => ["carrick-ladder the_exit_report_follows_the_output"
+        says "the program is over, and its output isn't here"];
+    /// A job that has written nothing is reported before the host has opened its streams.
+    ReportBeforeTheOpen => ["carrick-ladder a_report_waits_for_the_open"
+        says "is over, and an `Open` of it isn't answered"];
+    /// The host takes none of the bytes and says that it's closed, and the kernel takes that for nonsense.
+    ClosedTakesSomething => ["carrick-ladder a_host_that_takes_nothing"
+        says "SLOT: the host took no bytes, and doesn't say why"];
+    /// The host claims to have moved bytes for a request that has none.
+    BytesForNothingPass => [
+        "carrick-ladder an_open_that_moves_bytes_stops_the_kernel" says "passes, and should stop",
+        "carrick-ladder a_report_that_moves_bytes_stops_the_kernel" says "passes, and should stop"];
     /// The host never opened a stream, and is asked to close it.
     CloseUnknown => ["carrick-ladder an_open_that_the_host_refuses" says "the host knows no such stream"];
     /// The host closes its end while somebody copies, and those bytes stay queued.

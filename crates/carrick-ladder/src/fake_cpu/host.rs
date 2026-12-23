@@ -4,15 +4,18 @@
 //! So nobody has to wait for some time to see that a kernel does *not* do something. When every CPU sleeps and
 //! nothing is on its way to one, only the host can go on, and [`Host::next_request`] says so.
 //!
-//! Not for Miri, where nobody knows who sleeps.
-use super::{FakeCpu, Machine, Power, Setup, here, machine, threads};
+//! It remembers what the kernel has asked for, and a request that breaks a rule of the protocol ends the test.
+use super::{FakeCpu, Machine, Power, Setup, book::Book, here, machine, threads};
 use carrick_arch::*;
 use carrick_wire::{
     BootRecord, Command, CpuRings, Reply, Request, Slot, SlotId, SlotTable, Span, bytes_of,
 };
 use std::{
     collections::VecDeque,
-    sync::atomic::Ordering::{Acquire, Release},
+    sync::{
+        MutexGuard,
+        atomic::Ordering::{Acquire, Release},
+    },
 };
 
 /// The test's end of a machine that runs a kernel. There is one, so a ring has one sender.
@@ -33,6 +36,7 @@ pub(super) struct Inbox {
     asked: VecDeque<Asked>,
     /// How often a CPU has rung.
     bells: u64,
+    book: Book,
 }
 
 impl Host {
@@ -70,20 +74,25 @@ impl Host {
         self.take(|request| !matches!(request, Request::NextCommand { .. }))
     }
     fn take(&mut self, wanted: fn(&Request) -> bool) -> Option<Asked> {
+        let (mut power, first) = self.find(wanted)?;
+        power.inbox.asked.remove(first)
+    }
+    fn find(&self, wanted: fn(&Request) -> bool) -> Option<(MutexGuard<'_, Power>, usize)> {
         let first = |power: &Power| {
             let mut asked = power.inbox.asked.iter();
             asked.position(|asked| wanted(&asked.request))
         };
-        let mut power = self.machine.wait_while(|power| {
+        let power = self.machine.wait_while(|power| {
             first(power).is_none()
                 && power.halted.is_empty()
                 && !self.machine.waits_for_a_host(power)
         });
         let first = first(&power)?;
-        power.inbox.asked.remove(first)
+        Some((power, first))
     }
     pub fn answer(&mut self, asked: Asked, reply: Reply) {
-        let Asked { cpu, slot, .. } = asked;
+        let Asked { cpu, slot, request } = asked;
+        self.machine.power().inbox.book.answers(&request, &reply);
         self.machine.slot(slot).answer(reply);
         if self.machine.rings(cpu).replies.push(slot) {
             let one = self.machine.cpu(cpu);
@@ -91,6 +100,12 @@ impl Host {
                 self.machine.interrupt(one)
             }
         }
+    }
+    /// Waits until the kernel wants a command, which it doesn't get yet. False as for [`command`](Host::command).
+    #[must_use]
+    pub fn wants_command(&self) -> bool {
+        let question = self.find(|request| matches!(request, Request::NextCommand { .. }));
+        question.is_some()
     }
     /// Once the kernel wants a command. False if it sleeps, and doesn't want one before the host has answered
     /// something else.
@@ -105,6 +120,7 @@ impl Host {
         };
         let into = self.machine.ram.bytes(into.at, into.len.into());
         let into = into.expect("a buffer in RAM");
+        self.machine.power().inbox.book.tells(command);
         let mut len = 0;
         for part in [bytes_of(command), payload] {
             into.part(len, part.len())
@@ -135,7 +151,11 @@ impl Host {
             .wait_while(|power| power.halted.len() < cpus && !self.machine.waits_for_a_host(power));
         let codes: Vec<_> = power.halted.iter().map(|(_, code)| *code).collect();
         assert_eq!(codes, vec![HaltCode::DONE; cpus], "how the CPUs halted");
-        assert!(power.inbox.asked.is_empty(), "requests that nobody took")
+        assert!(power.inbox.asked.is_empty(), "requests that nobody took");
+        assert!(
+            power.inbox.book.is_empty(),
+            "a job or a stream that the kernel has forgotten"
+        )
     }
 }
 
@@ -160,6 +180,9 @@ pub(super) fn doorbell() {
     }
     assert!(!new.is_empty(), "a CPU rings, and there is nothing");
     let mut power = machine.power();
+    for asked in &new {
+        power.inbox.book.hears(&asked.request)
+    }
     power.inbox.bells += 1;
     power.inbox.asked.extend(new);
     machine.over.notify_one()

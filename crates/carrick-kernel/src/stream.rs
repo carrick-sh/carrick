@@ -283,7 +283,7 @@ impl<S: Sys> Outgoing<S> {
             "SLOT: the host took more bytes than there were",
         );
         check(
-            reply.count > 0 || reply.error.is_some(),
+            reply.count > 0 || reply.error.is_some() && !wrong!(ClosedTakesSomething),
             "SLOT: the host took no bytes, and doesn't say why",
         );
         self.slot = Some(slot);
@@ -345,7 +345,10 @@ impl<S: Sys> State for Outgoing<S> {
                 let bytes = self.queued() > 0 && !wrong!(ReportBeforeTheBytes);
                 answered && self.slot.is_some() && (bytes || self.hung_up)
             }
-            OutWant::Taken(n) => answered && (self.taken >= *n || wrong!(TakenDoesntCount)),
+            OutWant::Taken(n) => {
+                let answered = answered || wrong!(ReportBeforeTheOpen);
+                answered && (self.taken >= *n || wrong!(TakenDoesntCount))
+            }
         }
     }
     fn take(&mut self, want: &OutWant) -> OutGot {

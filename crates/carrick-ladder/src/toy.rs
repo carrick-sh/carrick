@@ -1,5 +1,5 @@
-//! A second personality, with five calls: write a line, exit, start a program and wait for it or not, and pass a
-//! token. It shows that nothing in the core belongs to Linux.
+//! A second personality, with six calls: write a line to one of two outputs, exit, start a program and wait for it
+//! or not, and pass a token. It shows that nothing in the core belongs to Linux.
 #[cfg(not(target_os = "none"))]
 use crate::fake_cpu::FakeRegs;
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserRegs, UserVa, VaRange};
@@ -11,6 +11,7 @@ use core::fmt::Write;
 
 pub const TOY: PersonalityName = PersonalityName::of(b"toy");
 
+/// Answers with how many bytes went out. If some did and the rest can't, only the next call hears why.
 pub const WRITE_LINE: u64 = 1;
 pub const EXIT: u64 = 2;
 pub const START: u64 = 3;
@@ -19,6 +20,8 @@ pub const START: u64 = 3;
 pub const PASS: u64 = 4;
 /// As `START`, and answers 0 at once. Both programs have the same streams.
 pub const START_BESIDE: u64 = 5;
+/// As `WRITE_LINE`, but to standard error.
+pub const WRITE_ERROR: u64 = 6;
 /// Bytes in a toy program. They cross the kernel's stack, which is small.
 pub const MAX_CODE: usize = 256;
 
@@ -238,8 +241,13 @@ impl<S: Sys> Pooled for ToyThread<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl<S: Sys> ToyThread<S> {
-    fn write_line(&self, cx: &mut Cx<'_, S>, line: UserRange) -> Result<u64, Early> {
-        let out = self.process.stdio[1].as_ref().ok_or(Refusal::NoOutput)?;
+    fn write_line(
+        &self,
+        cx: &mut Cx<'_, S>,
+        out: &Option<Ref<Stream<S>>>,
+        line: UserRange,
+    ) -> Result<u64, Early> {
+        let out = out.as_ref().ok_or(Refusal::NoOutput)?;
         let mut from = Transfer::new(&cx.space, line);
         let mut done = 0;
         while from.left() > 0 {
@@ -298,7 +306,8 @@ where
         let [call, a, b] = cx.regs().call();
         let range = UserRange::new(a, b as usize).ok_or(Early::Refused(Refusal::BadAddress));
         let answer = match call {
-            WRITE_LINE => range.and_then(|line| self.write_line(cx, line)),
+            WRITE_LINE => range.and_then(|line| self.write_line(cx, &self.process.stdio[1], line)),
+            WRITE_ERROR => range.and_then(|line| self.write_line(cx, &self.process.stdio[2], line)),
             EXIT => {
                 return cx.end_process(End {
                     how: How::Exited,
