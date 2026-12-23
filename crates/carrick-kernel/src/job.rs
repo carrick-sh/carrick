@@ -161,8 +161,11 @@ impl<S: Sys> Job<S> {
             let streams = now.streams.iter().enumerate();
             let streams = streams.take(if wrong!(StderrIsForgotten) { 2 } else { 3 });
             let mut rest = streams.skip(now.empty);
-            let step = if wrong!(EmptyOneOnly) { 3 } else { 1 };
-            let next = rest.find_map(|(n, stream)| Some((n + step, stream.clone()?)));
+            let next = if wrong!(EmptyOneOnly) && now.empty > 0 {
+                None
+            } else {
+                rest.find_map(|(n, stream)| Some((n + 1, stream.clone()?)))
+            };
             let next = next.map(|(empty, stream)| {
                 now.empty = empty;
                 stream
