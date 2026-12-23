@@ -37,8 +37,9 @@ pub struct Span {
 pub enum Request {
     /// Gives the host's stream this id.
     Open { stream: StreamId, offer: Offer },
-    /// The host forgets the id. It answers everything else that is out for this stream first, each
-    /// with what had moved.
+    /// The host forgets the id. It answers everything else that it has taken for this stream first, each with
+    /// what had moved. If something is still in another CPU's outbox, the host may see it too late, and then
+    /// that stream isn't open.
     Close { stream: StreamId },
     /// Answered when there are bytes, and `count` is how many came. A `count` of 0 without an error is
     /// the end of the stream.

@@ -44,6 +44,8 @@ struct Now {
     leaving: bool,
     /// What went wrong first.
     fault: Option<String>,
+    /// The kernel isn't up, and the caller waits no longer. Any other reason is a better one.
+    late: Option<String>,
     registers: Vec<(CpuId, RegisterFile)>,
     /// How many CPUs' threads are still there.
     here: u32,
@@ -95,6 +97,26 @@ impl State {
 struct Sink {
     job: JobId,
     pipe: Weak<Pipe>,
+    /// How many times the host has taken something for it, and hasn't answered yet.
+    sending: u32,
+    /// The kernel uses it no more, and wants to hear when all of that has been answered.
+    closing: bool,
+}
+/// Bytes that are on their way. Whoever closes the stream waits until this goes.
+pub(crate) struct Sending<'a> {
+    board: &'a Board,
+    stream: StreamId,
+}
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        let mut now = self.board.now();
+        if let Some(sink) = now.streams.get_mut(&self.stream.0) {
+            sink.sending = sink.sending.saturating_sub(1);
+            if sink.closing {
+                self.board.changed.notify_all();
+            }
+        }
+    }
 }
 /// Keeps what one stream of a program says, up to a limit.
 pub(crate) struct Pipe {
@@ -158,6 +180,7 @@ impl Board {
                 stopping: false,
                 leaving: false,
                 fault: None,
+                late: None,
                 registers: Vec::new(),
                 here: cpus,
                 over: None,
@@ -339,11 +362,25 @@ impl Now {
         let pipes = offers.map(|(offer, pipe)| {
             if offer != Offer::NONE {
                 let its = Arc::downgrade(&pipe);
-                self.offers.insert(offer.0, Sink { job, pipe: its });
+                let sink = Sink {
+                    job,
+                    pipe: its,
+                    sending: 0,
+                    closing: false,
+                };
+                self.offers.insert(offer.0, sink);
             }
             pipe
         });
         Ok(((job, pipes), command))
+    }
+    fn has_failed(&self) -> bool {
+        self.fault.is_some() || self.late.is_some()
+    }
+    /// The stream, if the kernel may use it.
+    fn stream(&mut self, id: StreamId) -> Result<&mut Sink, String> {
+        let sink = self.streams.get_mut(&id.0).filter(|it| !it.closing);
+        sink.ok_or_else(|| format!("uses stream {}, which isn't open", id.0))
     }
     /// Lets go of whatever nobody needs of a program that is over.
     fn clear(&mut self, job: JobId) {
@@ -386,27 +423,40 @@ impl Board {
         now.streams.insert(stream.0, sink);
         Ok(TAKEN)
     }
+    /// If another CPU's thread still copies for this stream, it waits: for one copy of each at most.
     pub fn close(&self, stream: StreamId) -> Result<Reply, String> {
-        let closed = self.now().streams.remove(&stream.0);
-        closed.map(|_| TAKEN).ok_or_else(|| not_open(stream))
+        let mut now = self.now();
+        now.stream(stream)?.closing = true;
+        let sending = |now: &mut Now| {
+            let sink = now.streams.get(&stream.0);
+            sink.is_some_and(|sink| sink.sending > 0) && !wrong!(CloseOvertakesSend)
+        };
+        let now = self.changed.wait_while(now, sending);
+        let mut now = now.unwrap_or_else(PoisonError::into_inner);
+        now.streams.remove(&stream.0);
+        Ok(TAKEN)
     }
     /// Nobody can lend a stream that has anything to read yet.
     pub fn recv(&self, stream: StreamId) -> Result<Reply, String> {
-        if self.now().streams.contains_key(&stream.0) {
-            Ok(refused(HostError::Unsupported))
-        } else {
-            Err(not_open(stream))
-        }
+        self.now().stream(stream)?;
+        Ok(refused(HostError::Unsupported))
     }
-    /// Copies up to [`MOST_BYTES`](carrick_wire::MOST_BYTES), and nobody else has to wait for that.
-    pub fn send(&self, stream: StreamId, from: &GuestBuf) -> Result<Reply, String> {
+    /// Copies up to [`MOST_BYTES`](carrick_wire::MOST_BYTES), and only a `Close` of this stream has to wait for
+    /// that. The answer goes out before the [`Sending`] does.
+    pub fn send(&self, stream: StreamId, from: &GuestBuf) -> Result<(Reply, Sending<'_>), String> {
         let pipe = {
-            let now = self.now();
-            let sink = now.streams.get(&stream.0).ok_or_else(|| not_open(stream))?;
+            let mut now = self.now();
+            let sink = now.stream(stream)?;
+            sink.sending = sink.sending.saturating_add(1);
             sink.pipe.upgrade()
         };
+        let sending = Sending {
+            board: self,
+            stream,
+        };
         let _held = wrong!(CopiesUnderTheLock).then(|| self.now());
-        Ok(pipe.map_or(refused(HostError::Closed), |pipe| pipe.send(from)))
+        let reply = pipe.map_or(refused(HostError::Closed), |pipe| pipe.send(from));
+        Ok((reply, sending))
     }
     pub fn report(&self, job: JobId, news: News) -> Result<Reply, String> {
         let mut now = self.now();
@@ -428,9 +478,6 @@ impl Board {
         self.changed.notify_all();
         Ok(TAKEN)
     }
-}
-fn not_open(stream: StreamId) -> String {
-    format!("uses stream {}, which isn't open", stream.0)
 }
 
 #[cfg(all(
@@ -472,12 +519,16 @@ impl Board {
         self.now().stopping
     }
     pub fn has_failed(&self) -> bool {
-        self.now().fault.is_some()
+        self.now().has_failed()
     }
     /// Whatever the kernel still sends, nobody needs it.
     pub fn is_ending(&self) -> bool {
         let now = self.now();
-        now.leaving || now.fault.is_some()
+        now.leaving || now.has_failed()
+    }
+    /// The kernel had so much time to come up, and hasn't. Whoever calls it kicks the CPUs after that.
+    pub fn note_late(&self, why: String) {
+        self.now().late = Some(why);
     }
     /// The first one counts, and the others follow from it.
     pub fn note_fault(&self, why: String) {
@@ -504,11 +555,12 @@ impl Board {
                 registers,
             }))
         };
-        now.over = Some(match (now.fault.take(), no_cpu) {
-            (Some(why), _) => wreck(why),
-            (None, Some((cpu, CpuError(why)))) => Over::NoCpu(cpu, why),
-            (None, None) if now.stopping => Over::Stopped,
-            (None, None) => wreck("every CPU has left, and nobody said why".into()),
+        now.over = Some(match (now.fault.take(), no_cpu, now.late.take()) {
+            (Some(why), _, _) => wreck(why),
+            (None, Some((cpu, CpuError(why))), _) => Over::NoCpu(cpu, why),
+            (None, None, Some(late)) => wreck(late),
+            (None, None, None) if now.stopping => Over::Stopped,
+            (None, None, None) => wreck("every CPU has left, and nobody said why".into()),
         });
         let asking = now.asking.take();
         drop(now);
@@ -522,8 +574,17 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use carrick_wire::How;
-    use std::{hint::spin_loop, sync::mpsc, thread, time::Instant};
+    use carrick_machine::{GuestRam, RAM_BASE};
+    use carrick_wire::{How, MOST_BYTES, Span};
+    use std::{
+        hint::spin_loop,
+        sync::{
+            atomic::{AtomicBool, Ordering::Relaxed},
+            mpsc,
+        },
+        thread,
+        time::Instant,
+    };
 
     const ROUNDS: u32 = 100;
     const JOB: JobId = JobId(1);
@@ -599,6 +660,73 @@ mod tests {
             board.end(None, Vec::new());
             assert!(matches!(stop.hears(), Err(Error::Stopped)));
         }
+    }
+
+    /// One CPU closes a stream while the thread of another still copies what the program wrote last.
+    #[test]
+    fn a_close_waits_for_the_bytes() {
+        let stream = StreamId(2);
+        let board = board();
+        let pipe = Pipe::new(MOST_BYTES as usize);
+        let its = Arc::downgrade(&pipe);
+        let sink = Sink {
+            job: JOB,
+            pipe: its,
+            sending: 0,
+            closing: false,
+        };
+        board.now().streams.insert(stream.0, sink);
+        let answered = Arc::new(AtomicBool::new(false));
+
+        let copying = lock(&pipe.kept);
+        let its = answered.clone();
+        let sends = Waits::new(&board, move |board| {
+            let ram = GuestRam::new(RAM_BASE, 2 << 20).unwrap();
+            let (at, len) = (RAM_BASE, MOST_BYTES);
+            let from = GuestBuf::of(Arc::new(ram), Span { at, len });
+            let (reply, _sending) = board.send(stream, &from).unwrap();
+            its.store(true, Relaxed);
+            reply
+        });
+        while Arc::strong_count(&pipe) == 1 {
+            thread::yield_now();
+        }
+        let closes = Waits::new(&board, move |board| {
+            board.close(stream).unwrap();
+            answered.load(Relaxed)
+        });
+        // Until it waits, or has been wrong.
+        let is_open = |sink: &Sink| !sink.closing;
+        while board.now().streams.get(&stream.0).is_some_and(is_open) {
+            thread::yield_now();
+        }
+        // Meanwhile nobody else may use it.
+        let again = Waits::new(&board, move |board| board.close(stream));
+        assert!(again.hears().is_err(), "it was closed twice");
+        drop(copying);
+        assert!(closes.hears(), "it was closed before its bytes came");
+        let (count, error) = (MOST_BYTES.into(), None);
+        assert_eq!(sends.hears(), Reply { count, error });
+        assert_eq!(lock(&pipe.kept).bytes.len(), MOST_BYTES as usize);
+        assert_eq!(board.now().streams.len(), 0);
+    }
+
+    /// The caller gave the kernel too little time, but that isn't what was wrong.
+    #[test]
+    fn a_kernel_that_is_late_may_have_a_reason() {
+        let ends = |fault: Option<&str>, no_cpu: Option<&'static str>| {
+            let board = board();
+            board.note_late("too late".into());
+            if let Some(why) = fault {
+                board.note_fault(why.into());
+            }
+            let no_cpu = no_cpu.map(|why| (CpuId(3), CpuError(io::Error::other(why))));
+            board.end(no_cpu, Vec::new());
+            board.ended(JOB).unwrap_err().to_string()
+        };
+        assert!(ends(None, None).contains("too late"));
+        assert!(ends(None, Some("no room")).contains("CPU 3 couldn't be made: no room"));
+        assert!(ends(Some("it broke"), None).contains("it broke"));
     }
 
     #[test]
