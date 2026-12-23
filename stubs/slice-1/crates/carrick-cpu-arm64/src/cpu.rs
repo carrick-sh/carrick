@@ -408,6 +408,10 @@ unsafe impl Arch for Arm64 {
         arm::start_flush(ID, range.start.get(), range.pages.0);
         Flushing(())
     }
+    fn publish_entries() {
+        // SAFETY: only orders. The ISB is for this CPU's own copies.
+        unsafe { asm!("dsb ishst; isb") }
+    }
     fn publish_code(frame: Frame) {
         arm::publish_code(frame)
     }

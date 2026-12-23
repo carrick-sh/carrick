@@ -63,6 +63,7 @@ unsafe impl Arch for FakeCpu {
         memory::flush(root, range)
     }
     fn publish_code(_: Frame) {}
+    fn publish_entries() {}
     unsafe fn copy_user(to: *mut u8, from: *const u8, len: usize) -> usize {
         // SAFETY: the caller's.
         unsafe { memory::copy(to, from, len) }

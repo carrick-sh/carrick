@@ -387,6 +387,7 @@ unsafe impl Arch for X86 {
     fn flush(root: &Root, range: VaRange) -> Flushing {
         spaces::flush(root, range)
     }
+    fn publish_entries() {} // it never keeps an absent entry, and finds its own stores
     fn publish_code(_: Frame) {
         // This CPU's caches follow its stores, and so do the other CPUs'.
     }

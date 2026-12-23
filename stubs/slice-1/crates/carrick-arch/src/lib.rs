@@ -95,6 +95,9 @@ pub unsafe trait Arch: Sized + 'static {
     fn flush(root: &Self::Root, range: VaRange) -> Self::Flush;
     /// Call it before a frame is first mapped executable.
     fn publish_code(frame: Frame);
+    /// Once it returns, every CPU's next look at a page table finds the entries that this CPU wrote before.
+    /// For entries that were absent. A changed one needs [`flush`](Arch::flush), which does this too.
+    fn publish_entries();
     /// Where the kernel sees this frame. The address never changes.
     fn window(frame: Frame) -> NonNull<u8>;
 
