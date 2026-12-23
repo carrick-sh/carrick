@@ -47,9 +47,10 @@ impl<S: Sys> Container<S> {
     /// end. If somebody else has begun with this already, the container has ended for their reason, and so does
     /// everybody in it.
     ///
-    /// There may be thousands, so they go in portions, each in a hold of its own. Nobody can fork out of it
-    /// meanwhile, because it's marked first: a child is in it by then and dies too, or
-    /// [`commit`](crate::ForkReady::commit) sees the mark.
+    /// There may be thousands, so they go in portions, each in a hold of its own. It's marked first, and nobody
+    /// joins what is marked. So the list only gets shorter meanwhile, however fast they fork, and a launch whose
+    /// first process comes later hears of it. A child that is in it by then dies too: its number is higher than
+    /// its parent's, and this goes by the numbers.
     ///
     /// Not under any lock: there is one under all of them, and the portions would be one long hold.
     pub fn end(&self, at: &mut At<'_, Top>, why: Kill) {
