@@ -1,15 +1,15 @@
 //! Rows about programs: what they call, how they lose their CPU, and what ends them.
 use super::{
-    Does, FAULTED, FIRST, GOES_ON, HAS_SET, KILLED, Machine, NOBODYS, NOWHERE, RANG, RING, RUNS_ON,
-    Row, SEVEN, SLEEP, SLEPT_ON, WELL, late, loiter, record, round_done, rounds, rounds_done,
-    shared, spin_until, turn,
+    BEGAN_ON, Does, FAULTED, FIRST, GOES_ON, HAS_SET, KILLED, Machine, NOBODYS, NOWHERE, RANG,
+    RING, RUNS_ON, Row, SEVEN, SLEEP, SLEPT_ON, WELL, last_event, late, loiter, record, round_done,
+    rounds, rounds_done, shared, spin_until, turn,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Kill, Process, Thread};
 use carrick_ladder::one_each::Cpu;
 use carrick_mem::Ref;
 use carrick_sync::{Ticks, Until};
-use carrick_wire::StartError;
+use carrick_wire::{Event, StartError};
 use core::sync::atomic::Ordering::{Acquire, Relaxed};
 
 /// Whether `test` is one of these. Then it has passed.
@@ -152,8 +152,9 @@ impl Row<'_, '_, '_> {
             "how a killed program ended"
         );
     }
-    /// It sleeps on our CPU, goes on at the other one, and computes there. So nobody gets it back but an
-    /// interrupt at its new CPU. In some rounds the kill comes just before it begins to compute.
+    /// It begins on our CPU and sleeps there. It goes on at the other one, and computes. So nobody gets it back but
+    /// an interrupt at its new CPU. In every second round the kill waits until it computes for certain, and in the
+    /// others it may come just before that.
     fn a_kill_finds_a_program_at_its_new_cpu(&mut self) {
         for n in 0..rounds() {
             loop {
@@ -163,15 +164,20 @@ impl Row<'_, '_, '_> {
                 self.wait_for_turn(FIRST);
                 let here = Cpu::cpu().id.0;
                 let slept_here = SLEPT_ON.load(Relaxed) == here;
+                // Otherwise it goes back to its first CPU, and whoever knows only that one finds it too.
+                let is_new = slept_here && BEGAN_ON.load(Relaxed) == here;
                 self.give_turn_to(0);
                 if slept_here {
                     // We keep our CPU, so only the other one can take it.
                     spin_until(|| RUNS_ON.load(Acquire) != NOWHERE);
                     assert_ne!(RUNS_ON.load(Relaxed), here, "it hasn't moved");
+                    if n % 2 == 0 {
+                        spin_until(|| last_event(1 - here) == Event::EnterUser as u32)
+                    }
                 }
                 self.kill_it_computes(&process, n);
                 self.give_turn_to(NOBODYS);
-                if slept_here {
+                if is_new {
                     break;
                 }
             }

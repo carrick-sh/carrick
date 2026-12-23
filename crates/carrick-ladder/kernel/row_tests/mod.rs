@@ -193,6 +193,14 @@ fn trace_of(cpu: u32) -> &'static TraceRing {
     unsafe { rings.add(cpu as usize).as_ref() }
 }
 
+/// What this CPU has noted last. [`Event::EnterUser`] comes after its last look at what others have told it. So from
+/// there on only an interrupt gets it out of its program.
+fn last_event(cpu: u32) -> u32 {
+    let ring = trace_of(cpu);
+    let last = (ring.next.load(Acquire) - 1) as usize;
+    ring.entries[last % ring.entries.len()].event.load(Relaxed)
+}
+
 struct Row<'a, 'b, 'c> {
     at: &'a mut At<'b, Top>,
     me: &'a Current<'c, Machine>,
@@ -566,6 +574,8 @@ fn loiter(steps: i32) {
 
 /// The thread that last did [`Does::Meet`] on each CPU.
 static MET_ON: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The CPU where a program last began with [`Does::SleepAndCompute`].
+static BEGAN_ON: AtomicU32 = AtomicU32::new(0);
 /// The CPU where a program last did [`Does::SleepOnce`].
 static SLEPT_ON: AtomicU32 = AtomicU32::new(0);
 /// The CPU where a program of [`Does::Calls`] was last heard of, or where one has loaded that computes.
@@ -774,6 +784,7 @@ impl Personality<Machine> for Rows {
             Does::PassAwake(who, times) => (0..times).for_each(|_| self.pass_awake(cx, who)),
             Does::SleepOnce => self.sleep_once(cx)?,
             Does::SleepAndCompute => {
+                BEGAN_ON.store(Cpu::cpu().id.0, Relaxed);
                 self.sleep_once(cx)?;
                 load_code(cx, toy!("toy_spins"))?;
                 RUNS_ON.store(Cpu::cpu().id.0, Release);
