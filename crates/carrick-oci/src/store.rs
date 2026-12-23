@@ -4,7 +4,9 @@
 //! name. `partial` has what isn't whole yet. All three are flat: no name of an image ever becomes a folder. `lock.rs`
 //! says what the two locks are for.
 use crate::{
-    Digest, Error, Limits, Packed, Platform, Reference, Settings, Step, Watch, What, go_on,
+    Digest, Error, Limits, Packed, Platform, Reference, Settings, Step, Watch, What,
+    digest::Hash,
+    go_on,
     lock::{How, Lock},
     manifest::{Blob, Document, Manifest, choose},
     partial::{self, Whole},
@@ -156,6 +158,7 @@ impl Store {
                 return Err(Error::Damaged { file: dir, why });
             }
         }
+        partial::sync(root)?;
         Ok(store)
     }
 
@@ -278,7 +281,7 @@ impl Store {
         let mut fit: Vec<_> = self.entries()?.into_iter().flatten().collect();
         fit.retain(|it| !start.is_empty() && it.manifest.hex().starts_with(start));
         let ids: BTreeSet<_> = fit.iter().map(|it| it.manifest.clone()).collect();
-        let (Some(id), Some(_)) = (ids.first(), fit.first()) else {
+        let Some(id) = ids.first() else {
             return Err(Error::NotThere(what.to_owned()));
         };
         if ids.len() > 1 && !wrong!(EveryImageThatFits) {
@@ -435,10 +438,20 @@ impl Store {
         let there = fs::metadata(self.blob(&blob.digest));
         there.is_ok_and(|it| it.is_file() && it.len() == blob.size)
     }
+    /// It's here, and nothing has become of its bytes since it came.
+    fn has_it_whole(&self, blob: &Blob) -> bool {
+        if wrong!(LengthIsEnough) {
+            return self.has(blob);
+        }
+        let open = File::open(self.blob(&blob.digest));
+        let there = open.and_then(|mut file| Hash::of(&mut file));
+        there.is_ok_and(|(size, digest)| size == blob.size && digest == blob.digest)
+    }
 
-    /// Gets a blob from the registry, unless it's here already.
+    /// Gets a blob from the registry, unless it's here already. Somebody may pull again to mend what is damaged, so
+    /// this reads all of it.
     fn get(&self, blob: &Blob, registry: &mut Registry, watch: Watch<'_>) -> Result<(), Error> {
-        if self.has(blob) {
+        if self.has_it_whole(blob) {
             return go_on(watch, Step::Known(&blob.digest));
         }
         let mut from = registry.blob(&blob.digest)?;

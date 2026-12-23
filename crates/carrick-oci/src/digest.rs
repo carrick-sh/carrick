@@ -2,7 +2,11 @@
 use crate::Error;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use std::{fmt, str::FromStr};
+use std::{
+    fmt,
+    io::{self, Read},
+    str::FromStr,
+};
 
 const DIGITS: usize = 64;
 
@@ -64,6 +68,12 @@ impl From<Digest> for String {
 pub(crate) struct Hash(Sha256);
 
 impl Hash {
+    /// How many bytes are left in there, and their digest.
+    pub(crate) fn of(from: &mut dyn Read) -> io::Result<(u64, Digest)> {
+        let mut all = Hash::default();
+        let size = io::copy(from, &mut all.0)?;
+        Ok((size, all.digest()))
+    }
     pub(crate) fn add(&mut self, bytes: &[u8]) {
         self.0.update(bytes);
     }

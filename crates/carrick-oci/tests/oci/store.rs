@@ -190,6 +190,41 @@ fn a_damaged_image_stops_the_clean_up() {
     }
 }
 
+/// Somebody pulls an image again because it's damaged. A blob that only looks right isn't good enough then, and other
+/// images may share it, so a clean-up would never take it away.
+#[test]
+fn a_pull_mends_a_damaged_image() {
+    let made = image(CPU, &["a layer", "another"]);
+    let all = made.blobs.iter().chain([&made.manifest]);
+    for bytes in all {
+        // Other bytes, fewer bytes, and none at all.
+        let rotten: Vec<u8> = bytes.iter().map(|byte| byte ^ 1).collect();
+        for damage in [Some(&rotten[..]), Some(&bytes[..3]), None] {
+            let (registry, folder) = (Registry::new(), Folder::new());
+            registry.add("a", "1", &made);
+            let store = Store::open(folder.path()).unwrap();
+            pull(&store, &registry, "a:1").unwrap();
+            let file = blob_file(&folder, &Digest::of(bytes));
+            match damage {
+                Some(damage) => fs::write(&file, damage).unwrap(),
+                None => fs::remove_file(&file).unwrap(),
+            }
+            pull(&store, &registry, "a:1").unwrap();
+            let what = String::from_utf8_lossy(bytes);
+            assert!(
+                fs::read(&file).unwrap() == *bytes,
+                "it's still damaged: {what}"
+            );
+            // And only that one came again.
+            let path = format!("/blobs/{}", Digest::of(bytes));
+            let again = usize::from(*bytes != made.manifest);
+            let asked = registry.asked();
+            assert_eq!(Registry::count(&asked, "/blobs/"), made.blobs.len() + again);
+            assert_eq!(Registry::count(&asked, &path), 2 * again);
+        }
+    }
+}
+
 /// `foo:bar` was once a folder, and `foo/bar:baz` was in it (#4368).
 #[test]
 fn a_removal_takes_nobody_else_along() {

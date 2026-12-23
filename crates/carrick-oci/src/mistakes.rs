@@ -52,4 +52,6 @@ carrick_wire::mistakes! {
     LeavesHttps => ["carrick-oci registry::tests::an_address_is_looked_at_first" says "http://ghcr.io/x: Ok("];
     /// An image that has no list is taken for any CPU.
     AnyCpuWillDo => ["carrick-oci pull::an_image_for_another_cpu_is_an_error" says "it should have been refused"];
+    /// A pull takes a file in the store for good if it's as long as it should be. So it never mends one.
+    LengthIsEnough => ["carrick-oci store::a_pull_mends_a_damaged_image" says "bytes have another digest than its name says"];
 }
