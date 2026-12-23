@@ -66,6 +66,7 @@ const STACKS: usize = 0xffff_0080_0000_0000;
 const SLOT: usize = 2 * STACK;
 const STACK: usize = 4 * PAGE;
 /// As `map.s` lays out a CPU's place.
+const TRAP_STACK: usize = PAGE;
 const TRAP_STACK_END: usize = 3 * PAGE;
 /// How many places one table of the last level covers.
 const PLACES: usize = 512 * PAGE / SLOT;
@@ -156,6 +157,7 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
     // SAFETY: the loader wrote it before any CPU ran, and nobody writes it again.
     let record = unsafe { &*window(record).as_ptr().cast::<BootRecord>() };
     carrick_wire::plant(record.planted);
+    fill_own_stacks(CpuId(id));
     check(
         record
             .ram_base
@@ -259,6 +261,43 @@ fn lowest(place: usize) -> NonNull<u8> {
     must(there, "the stacks are at zero")
 }
 
+/// This CPU's own two stacks, by their lowest byte and their length: the one that it starts on, and the one for
+/// traps.
+fn own_stacks(cpu: CpuId) -> [(NonNull<u8>, usize); 2] {
+    let place = cpu.0 as usize;
+    let trap = NonNull::new((STACKS + place * SLOT + TRAP_STACK) as *mut u8);
+    [
+        (lowest(place), STACK),
+        (
+            must(trap, "the stacks are at zero"),
+            TRAP_STACK_END - TRAP_STACK,
+        ),
+    ]
+}
+/// Before anything uses much of them. Nobody is on the trap stack yet. Of the other one, all that lies below
+/// this function's own frame is free.
+fn fill_own_stacks(cpu: CpuId) {
+    if wrong!(StackNotFilled) {
+        return;
+    }
+    let [(start, _), (trap, len)] = own_stacks(cpu);
+    // SAFETY: from the lowest byte up to where the stack pointer is now. The compiler keeps nothing below it,
+    // because the kernel's target has no red zone, and interrupts are masked.
+    unsafe {
+        asm!(
+            "mov {end}, sp",
+            "2: str {word}, [{at}], #8",
+            "cmp {at}, {end}",
+            "b.lo 2b",
+            end = out(reg) _,
+            word = in(reg) KernelStack::UNUSED,
+            at = inout(reg) start.as_ptr() => _,
+        )
+    }
+    // SAFETY: `map.s` maps it, and nothing has trapped yet.
+    unsafe { StackUse::start(trap, len) }
+}
+
 impl Arm64 {
     const ALL_PLACES: usize = 512 * PLACES;
 }
@@ -331,6 +370,12 @@ unsafe impl Arch for Arm64 {
             MAX_CPUS
         };
         lowest(place + before)
+    }
+    fn own_stack_use() -> StackUse {
+        // SAFETY: `map.s` maps both for good, and `boot` has filled them.
+        let used = |(lowest, len)| unsafe { StackUse::of(lowest, len) };
+        let [start, trap] = own_stacks(here().head.id).map(used);
+        start.fuller(trap)
     }
 
     fn enter_user(regs: &mut Regs) -> Trap {

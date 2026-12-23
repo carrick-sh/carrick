@@ -208,6 +208,13 @@ fn control_flush_without_flush() {
 }
 
 #[test]
+fn a_leafs_own_stacks_are_measured() {
+    for cpus in [1, 2, 4] {
+        run("a_leafs_own_stacks_are_measured", cpus, 200);
+    }
+}
+
+#[test]
 fn a_cpu_flushes_its_own_range() {
     run("a_cpu_flushes_its_own_range", 1, 200);
 }

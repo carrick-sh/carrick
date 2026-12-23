@@ -195,4 +195,8 @@ pub const TESTS: &[TestSpec] = &[
         name: "the_fault_path_answers_a_flush",
         rule: TestRule::Done(CountRule::EachCpu),
     },
+    TestSpec {
+        name: "a_leafs_own_stacks_are_measured",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
 ];

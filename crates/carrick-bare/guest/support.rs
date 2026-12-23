@@ -119,6 +119,8 @@ fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
         shared,
         chance: Chance::new(cpu.0 as u64),
     });
+    let used = A::own_stack_use();
+    assert!(used.leaves_a_quarter(), "STACK: too full: {used:?}");
     if cpu == FIRST {
         while FINISHED.load(Acquire) < record.cpus - 1 {
             core::hint::spin_loop();

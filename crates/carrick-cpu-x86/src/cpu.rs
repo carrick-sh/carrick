@@ -87,6 +87,7 @@ fn here() -> &'static Cpu {
 const STACKS: usize = 0xffff_8080_0000_0000;
 const SLOT: usize = 2 * KernelStack::LEN;
 /// As `map.s` lays out a CPU's place.
+const TRAP_STACK: usize = PAGE;
 const TRAP_STACK_END: usize = 3 * PAGE;
 /// How many places one table of the last level covers, and how many there are.
 const PLACES: usize = 512 * PAGE / SLOT;
@@ -187,6 +188,7 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
     let record = unsafe { &*window(record).as_ptr().cast::<BootRecord>() };
     crash::init(record);
     carrick_wire::plant(record.planted);
+    fill_own_stacks(CpuId(id));
     let cpu = &CPUS[id as usize];
     if id == 0 {
         segments::init_gates();
@@ -290,6 +292,43 @@ fn fault_address() -> u64 {
 fn lowest(place: usize) -> NonNull<u8> {
     let there = NonNull::new((STACKS + place * SLOT + (SLOT - KernelStack::LEN)) as *mut u8);
     must(there, "the stacks are at zero")
+}
+
+/// This CPU's own two stacks, by their lowest byte and their length: the one that it starts on, and the one for
+/// traps.
+fn own_stacks(cpu: CpuId) -> [(NonNull<u8>, usize); 2] {
+    let place = cpu.0 as usize;
+    let trap = NonNull::new((STACKS + place * SLOT + TRAP_STACK) as *mut u8);
+    [
+        (lowest(place), KernelStack::LEN),
+        (
+            must(trap, "the stacks are at zero"),
+            TRAP_STACK_END - TRAP_STACK,
+        ),
+    ]
+}
+/// Before anything uses much of them. Nobody is on the trap stack yet. Of the other one, all that lies below
+/// this function's own frame is free.
+fn fill_own_stacks(cpu: CpuId) {
+    if wrong!(StackNotFilled) {
+        return;
+    }
+    let [(start, _), (trap, len)] = own_stacks(cpu);
+    // SAFETY: from the lowest byte up to where the stack pointer is now. The compiler keeps nothing below it,
+    // because the kernel's targets have no red zone, and interrupts are masked.
+    unsafe {
+        asm!(
+            "mov rcx, rsp",
+            "sub rcx, rdi",
+            "shr rcx, 3",
+            "rep stosq",
+            inout("rdi") start.as_ptr() => _,
+            out("rcx") _,
+            in("rax") KernelStack::UNUSED,
+        )
+    }
+    // SAFETY: `map.s` maps it, and nothing has trapped yet.
+    unsafe { StackUse::start(trap, len) }
 }
 
 // SAFETY: `here` is this CPU's own entry, the window is one fixed distance, and `spaces` has the
@@ -455,6 +494,12 @@ unsafe impl Arch for X86 {
             MAX_CPUS
         };
         lowest(place + before)
+    }
+    fn own_stack_use() -> StackUse {
+        // SAFETY: `map.s` maps both for good, and `boot` has filled them.
+        let used = |(lowest, len)| unsafe { StackUse::of(lowest, len) };
+        let [start, trap] = own_stacks(here().head.id).map(used);
+        start.fuller(trap)
     }
 
     unsafe fn new_root(table: Frame) -> Root {

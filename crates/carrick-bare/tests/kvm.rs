@@ -181,6 +181,20 @@ fn control_flush_without_flush() {
 }
 
 #[test]
+fn a_leafs_own_stacks_are_measured() {
+    let kernel = guest();
+    for cpus in [1, 2, 4] {
+        passes::<Kvm>(
+            &kernel,
+            opts(),
+            "a_leafs_own_stacks_are_measured",
+            cpus,
+            200,
+        );
+    }
+}
+
+#[test]
 fn a_cpu_flushes_its_own_range() {
     passes::<Kvm>(&guest(), opts(), "a_cpu_flushes_its_own_range", 1, 200);
 }

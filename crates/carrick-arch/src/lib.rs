@@ -63,6 +63,9 @@ pub unsafe trait Arch: Sized + 'static {
     /// The lowest byte of the stack that `map_stack` mapped at `place`. Only a sum, so it may be
     /// asked for a stack that another thread is using.
     fn stack_at(place: usize) -> NonNull<u8>;
+    /// How much this CPU has ever used of the stacks that are its own and no thread's: the one that it starts
+    /// on, and the one for traps. Of the two, the fuller one.
+    fn own_stack_use() -> StackUse;
 
     /// Turns a frame into the root of a new space, with the kernel's own part filled in.
     ///
@@ -300,6 +303,57 @@ impl KernelStack {
     }
     pub const fn lowest(&self) -> NonNull<u8> {
         self.lowest
+    }
+}
+/// How much of a stack was ever used, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StackUse {
+    pub deepest: usize,
+    pub len: usize,
+}
+impl StackUse {
+    /// Fills a stack that nobody is on yet, so that [`of`](StackUse::of) can see how deep it is used.
+    ///
+    /// # Safety
+    /// The `len` bytes from `lowest` are whole words, mapped, writable, and nobody's.
+    pub unsafe fn start(lowest: NonNull<u8>, len: usize) {
+        for i in (0..len).step_by(8) {
+            // SAFETY: the caller's promise.
+            unsafe { lowest.add(i).cast().write(KernelStack::UNUSED) }
+        }
+    }
+    /// Whatever lies above the lowest word that has changed was used, or may have been.
+    ///
+    /// # Safety
+    /// The `len` bytes from `lowest` are whole words, and stay mapped. They were all
+    /// [`KernelStack::UNUSED`] before the first use. Somebody may be on that stack now.
+    pub unsafe fn of(lowest: NonNull<u8>, len: usize) -> StackUse {
+        let unused = |&i: &usize| {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "it looks for what somebody else wrote"
+            )]
+            // SAFETY: the caller's promise.
+            let word = unsafe { lowest.add(i).cast::<u64>().read_volatile() };
+            word == KernelStack::UNUSED
+        };
+        let untouched = (0..len).step_by(8).take_while(unused).count() * 8;
+        StackUse {
+            deepest: len - untouched,
+            len,
+        }
+    }
+    /// The one with less room left, for its size.
+    pub fn fuller(self, other: StackUse) -> StackUse {
+        if self.deepest * other.len >= other.deepest * self.len {
+            self
+        } else {
+            other
+        }
+    }
+    /// STACK: a quarter is never used. That is 4 of a thread's 16 KiB.
+    pub fn leaves_a_quarter(self) -> bool {
+        self.deepest <= self.len / 4 * 3
     }
 }
 // SAFETY: it is plain memory, with one owner.

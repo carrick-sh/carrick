@@ -101,6 +101,9 @@ unsafe impl Arch for FakeCpu {
     fn stack_at(place: usize) -> NonNull<u8> {
         todo!()
     }
+    fn own_stack_use() -> StackUse {
+        todo!()
+    }
     unsafe fn new_root(table: Frame) -> FakeRoot {
         FakeRoot(table)
     }
