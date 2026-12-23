@@ -1,0 +1,16 @@
+{
+  "program": "waitpgid",
+  "arch": "x86_64",
+  "program_sha256": "1dd288e479e1e69d6b2150d3d727eb672043c71e05d31db6a3eb22d984f9d817",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 83,
+  "stdout_sha256": "da0204e7447260c80c6c5a21468270173ac2cccf432ef1ba0ad03cf511ef7c2d",
+  "stdout": "waitpid_intmin_esrch=true\nwaitpid_badflags_einval=true\nwaitpid_nochild_echild=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

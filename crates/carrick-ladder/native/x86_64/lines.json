@@ -1,0 +1,15 @@
+{
+  "program": "lines",
+  "arch": "x86_64",
+  "program_sha256": "f12ee695195d2c6b175df46e7aba1bfd102892b42da2ac8469ee9783e100fb1c",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 92000000,
+  "stdout_sha256": "133bea28801a9626b3dad0eaf920501cafa253452ea7acdc4b1c588543ffb036",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

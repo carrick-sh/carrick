@@ -1,0 +1,19 @@
+{
+  "program": "first_program",
+  "arch": "aarch64",
+  "program_sha256": "200927422f68ca571238dd0ec4488ae02a695e236f0c689912088ca7f3589d3f",
+  "brings": {
+    "second_program": "2ed8214c632ad1387a67195be638e8992b236f8221624e7c8fb2f783ceee30c1"
+  },
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 189,
+  "stdout_sha256": "c4e741d10a9b1fc3501576ec59c1d93f9a9fcadcb4fe3898a307962b47915ab6",
+  "stdout": "child: no such program is -2\nsecond: argument second_program\nsecond: argument one\nsecond: argument and two\nsecond: environment A=1\nsecond: its page has zeros\nparent: the child ended with 7\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
