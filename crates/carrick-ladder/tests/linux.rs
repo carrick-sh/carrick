@@ -791,6 +791,13 @@ mod on_carrick {
             assert_eq!(programs(Some(one)), same, "the same seed");
             let seeds = [Some(other), Some(last), None, None];
             let mut all = [vec![same], seeds.map(programs).into()].concat().concat();
+            for place in 0..16 {
+                let changes = all.iter().any(|one| one[place] != all[0][place]);
+                assert!(
+                    changes,
+                    "byte {place} is the same in every program: {all:x?}"
+                );
+            }
             all.extend([[7; 16], [8; 16], [0; 16]]);
             let how_many = all.len();
             all.sort();
