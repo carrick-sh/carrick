@@ -100,7 +100,10 @@ impl<S: Sys> ForkReady<'_, S> {
             child,
             place,
         } = self;
-        look(at)?;
+        match look(at) {
+            Err(_) if wrong!(RefusalIsIgnored) => {}
+            looked => looked?,
+        }
         let program = must(child.program.as_ref(), "a copy of a program is one");
         let process = program.process.clone();
         process.container().census.with(at, |census, at| {

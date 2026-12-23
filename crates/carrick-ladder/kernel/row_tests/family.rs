@@ -134,10 +134,11 @@ fn a_child_killed_before_its_first_step(row: &mut Row<'_, '_, '_>) {
         round_done()
     }
 }
-/// Under no lock, under one, and after a sleep in which every CPU was idle. The idle check looks at it then.
+/// Under no lock, under one, and after a sleep in which every CPU was idle. The idle check looks at it then. Or the
+/// family refuses it, in the middle of its commit.
 fn an_abandoned_child_leaves_nothing(row: &mut Row<'_, '_, '_>) {
     for n in 0..rounds() {
-        let parent = launch_with(row, Kins::GivesUp, n % 3);
+        let parent = launch_with(row, Kins::GivesUp, n % 4);
         assert_eq!(empty(row, &parent), WELL, "how the parent left");
         round_done()
     }
@@ -529,6 +530,11 @@ impl KinThread {
         match self.how {
             0 => drop(ready),
             1 => self.kin.family.with(&mut cx.at, |_, _| drop(ready)),
+            // It would run once this lock is open.
+            2 => self.kin.family.with(&mut cx.at, |_, at| {
+                let made = ready.commit(at, |_| Err(None::<Killed>));
+                assert!(matches!(made, Err(None)), "the family refuses")
+            }),
             _ => {
                 let until = Until {
                     deadline: Some(Ticks(Cpu::now().0 + soon())),

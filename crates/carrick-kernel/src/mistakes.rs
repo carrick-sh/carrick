@@ -293,6 +293,9 @@ carrick_wire::mistakes! {
     /// The vector registers and the thread pointer of a copy are those that the last program here has left.
     ChildSeesOldVectors => ["carrick-ladder a_copy_goes_on_where_it_was"
         says "how the copy left"];
+    /// The personality has news for the whole family, so there can't be a child just now. There is one all the same.
+    RefusalIsIgnored => ["carrick-ladder an_abandoned_child_leaves_nothing"
+        says "the family refuses"];
     /// Its parent has been killed, and the child is there nevertheless.
     CommitsBesideAKill => ["carrick-ladder a_parent_killed_before_the_commit_has_no_child"
         says "it has a child"];

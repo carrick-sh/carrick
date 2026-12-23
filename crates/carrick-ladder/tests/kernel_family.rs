@@ -46,7 +46,12 @@ fn an_abandoned_child_leaves_nothing() {
 #[test]
 fn a_fork_without_memory_leaves_nothing() {
     let end = passes("a_fork_without_memory_leaves_nothing", 1);
-    println!("a fork can fail at {} places", end.out[1]);
+    let places = end.out[1];
+    println!("a fork can fail at {places} places");
+    // A change that gives a fork more to allocate, or less, changes this number too. Nobody has read an Arm CPU's yet.
+    if cfg!(target_arch = "x86_64") {
+        assert_eq!(places, 18, "at so many places a fork can fail")
+    }
 }
 #[test]
 fn a_container_ends_with_its_first_process() {
