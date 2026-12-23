@@ -1,0 +1,272 @@
+//! Rows about programs: what they call, how they lose their CPU, and what ends them.
+use super::{
+    Does, FAULTED, FIRST, GOES_ON, HAS_SET, KILLED, Machine, NOBODYS, NOWHERE, RANG, RING, RUNS_ON,
+    Row, SEVEN, SLEEP, SLEPT_ON, WELL, late, loiter, record, round_done, rounds, rounds_done,
+    shared, spin_until, turn,
+};
+use carrick_arch::Arch;
+use carrick_kernel::{Kill, Process, Thread};
+use carrick_ladder::one_each::Cpu;
+use carrick_mem::Ref;
+use carrick_sync::{Ticks, Until};
+use carrick_wire::StartError;
+use core::sync::atomic::Ordering::{Acquire, Relaxed};
+
+/// Whether `test` is one of these. Then it has passed.
+pub fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
+    match test {
+        "nothing_is_left_after_a_program" => row.nothing_is_left_after_a_program(),
+        "two_programs_pass_a_token" => row.two_programs_pass_a_token(),
+        "a_fault_ends_only_its_program" => row.a_fault_ends_only_its_program(),
+        "a_program_keeps_its_registers" => row.a_program_keeps_its_registers(),
+        "a_deadline_passes_while_a_program_runs" => row.a_deadline_passes_while_a_program_runs(),
+        "a_kill_ends_a_program" => row.a_kill_ends_a_program(),
+        "a_kill_finds_a_program_at_its_new_cpu" => row.a_kill_finds_a_program_at_its_new_cpu(),
+        "killed_programs_leave_the_token" => row.killed_programs_leave_the_token(),
+        "a_call_ends_its_own_program" => row.a_call_ends_its_own_program(),
+        "the_first_to_end_a_process_wins" => row.the_first_to_end_a_process_wins(),
+        "an_alert_reaches_a_program" => row.an_alert_reaches_a_program(),
+        "a_call_sets_a_time" => row.a_call_sets_a_time(),
+        _ => return false,
+    }
+    true
+}
+
+impl Row<'_, '_, '_> {
+    fn nothing_is_left_after_a_program(&mut self) {
+        for n in 0..rounds() {
+            // By turns, or a kernel that never gives a stack back would run out of memory before the end.
+            if n % 2 == 0 {
+                self.together([
+                    Does::Pass(0, 3),
+                    Does::Pass(1, 3),
+                    Does::End(StartError::NoMemory),
+                ]);
+            } else {
+                self.toys([toy!("toy_keeps"), toy!("toy_lost"), toy!("toy_keeps")]);
+            }
+            round_done();
+        }
+    }
+
+    fn two_programs_pass_a_token(&mut self) {
+        let ends = self.toys([toy!("toy_token"); 2]);
+        assert_eq!(ends, [WELL; 2], "how the programs left");
+    }
+    /// The other two pass a token all the while.
+    fn a_fault_ends_only_its_program(&mut self) {
+        // First each alone, so that there is a CPU for us if nobody hears of the fault.
+        for code in [toy!("toy_lost"), toy!("toy_undefined")] {
+            let process = self.toy(code);
+            assert_eq!(self.end_in_time(&process), FAULTED, "how the program left");
+        }
+        while rounds_done() < rounds() {
+            let ends = self.toys([
+                toy!("toy_keeps"),
+                toy!("toy_lost"),
+                toy!("toy_undefined"),
+                toy!("toy_keeps"),
+            ]);
+            assert_eq!(
+                ends,
+                [WELL, FAULTED, FAULTED, WELL],
+                "how the programs left"
+            );
+        }
+    }
+    fn a_program_keeps_its_registers(&mut self) {
+        while rounds_done() < rounds() {
+            let ends = self.toys([toy!("toy_keeps"); 2]);
+            for left in ends {
+                assert_eq!(left, WELL, "a program doesn't find what it has left");
+            }
+        }
+    }
+    /// We sleep until some time, and our CPU takes a program meanwhile, which goes on until we're back. So
+    /// nobody but that program's own thread could hear the alarm. And that rings too early at first.
+    fn a_deadline_passes_while_a_program_runs(&mut self) {
+        let mut latest = 0;
+        for _ in 0..rounds() {
+            loop {
+                shared().out[1].fetch_add(1, Relaxed);
+                RUNS_ON.store(NOWHERE, Relaxed);
+                // Or it would end at its first call, and nothing would run while we sleep.
+                self.give_turn_to(NOBODYS);
+                let process = self.launch(Does::Calls);
+                let here = Cpu::cpu().id.0;
+                let deadline = Ticks(Cpu::now().0 + record().counter_hz / 2_000);
+                self.sleep_until(deadline);
+                let late = late(deadline);
+                let there = RUNS_ON.load(Relaxed);
+                self.give_turn_to(0);
+                assert_eq!(self.end_of(&process), SEVEN);
+                // Otherwise the other CPU has taken it, and ours was idle.
+                if there == here {
+                    latest = latest.max(late);
+                    break;
+                }
+            }
+            round_done();
+        }
+        shared().out[4].store(latest * 1_000_000 / record().counter_hz, Relaxed);
+    }
+
+    /// Wherever it is when the kill comes.
+    fn a_kill_ends_a_program(&mut self) {
+        for n in 0..rounds() {
+            // It waits for the token, which nobody else will ever pass on.
+            let waits = self.toy(toy!("toy_passes"));
+            self.has_loaded(&waits);
+            self.kill(&waits, n);
+            // It never calls, so only an interrupt gets its CPU back.
+            let computes = self.toy(toy!("toy_spins"));
+            self.has_loaded(&computes);
+            self.kill_it_computes(&computes, n);
+            // It loads, and waits meanwhile.
+            let loads = self.launch(Does::SleepOnce);
+            self.wait_for_turn(FIRST);
+            self.give_turn_to(NOBODYS);
+            self.kill(&loads, n);
+            let loaded = loads.loaded(self.at, self.me, Until::default());
+            let loaded = loaded.expect("nobody kills the first thread");
+            assert_eq!(loaded, Err(StartError::Killed));
+            // Perhaps it hasn't even begun.
+            let new = self.toy(toy!("toy_spins"));
+            self.kill_it_computes(&new, n);
+            round_done();
+        }
+    }
+    /// After a while that is different in each round.
+    fn kill(&mut self, process: &Process<Machine>, n: u32) {
+        loiter(n as i32 % 64 * 64);
+        process.end(self.at, Kill::Asked);
+        assert_eq!(self.end_of(process), KILLED, "how a killed program ended");
+    }
+    /// The same for a program that may be computing.
+    fn kill_it_computes(&mut self, process: &Process<Machine>, n: u32) {
+        loiter(n as i32 % 64 * 64);
+        process.end(self.at, Kill::Asked);
+        assert_eq!(
+            self.end_in_time(process),
+            KILLED,
+            "how a killed program ended"
+        );
+    }
+    /// It sleeps on our CPU, goes on at the other one, and computes there. So nobody gets it back but an
+    /// interrupt at its new CPU. In some rounds the kill comes just before it begins to compute.
+    fn a_kill_finds_a_program_at_its_new_cpu(&mut self) {
+        for n in 0..rounds() {
+            loop {
+                shared().out[1].fetch_add(1, Relaxed);
+                RUNS_ON.store(NOWHERE, Relaxed);
+                let process = self.launch(Does::SleepAndCompute);
+                self.wait_for_turn(FIRST);
+                let here = Cpu::cpu().id.0;
+                let slept_here = SLEPT_ON.load(Relaxed) == here;
+                self.give_turn_to(0);
+                if slept_here {
+                    // We keep our CPU, so only the other one can take it.
+                    spin_until(|| RUNS_ON.load(Acquire) != NOWHERE);
+                    assert_ne!(RUNS_ON.load(Relaxed), here, "it hasn't moved");
+                }
+                self.kill_it_computes(&process, n);
+                self.give_turn_to(NOBODYS);
+                if slept_here {
+                    break;
+                }
+            }
+            round_done();
+        }
+    }
+    /// Three programs on two CPUs pass a token when the kills come. One may just have got it, or be the next.
+    fn killed_programs_leave_the_token(&mut self) {
+        for n in 0..rounds() {
+            let all = [(); 3].map(|()| self.toy(toy!("toy_passes")));
+            all.iter().for_each(|process| self.has_loaded(process));
+            loiter(n as i32 % 256 * 16);
+            for process in &all {
+                process.end(self.at, Kill::Asked)
+            }
+            for process in &all {
+                assert_eq!(self.end_of(process), KILLED, "how a killed program ended");
+            }
+            round_done();
+        }
+        // None of them has taken it along.
+        let ends = self.toys([toy!("toy_keeps"); 2]);
+        assert_eq!(ends, [WELL; 2], "how the programs left");
+    }
+    /// A kill, and its own exit.
+    fn the_first_to_end_a_process_wins(&mut self) {
+        for n in 0..rounds() {
+            // Or it would end at its first call.
+            self.give_turn_to(NOBODYS);
+            let process = self.launch(Does::Calls);
+            self.has_loaded(&process);
+            // It may have given way to us, and the kill would come before its first call. We keep our CPU, so it
+            // calls at the other one.
+            let here = Cpu::cpu().id.0;
+            RUNS_ON.store(here, Relaxed);
+            spin_until(|| RUNS_ON.load(Relaxed) != here);
+            self.give_turn_to(0);
+            loiter(n as i32 % 256 * 16);
+            process.end(self.at, Kill::Asked);
+            process.end(self.at, Kill::OutOfMemory);
+            let end = self.end_of(&process);
+            match end {
+                KILLED => shared().out[1].fetch_add(1, Relaxed),
+                SEVEN => shared().out[4].fetch_add(1, Relaxed),
+                _ => panic!("the first one to end it hasn't won: {end:?}"),
+            };
+            // It's over, and stays so.
+            process.end(self.at, Kill::OutOfMemory);
+            assert_eq!(self.end_of(&process), end, "it has ended twice");
+            round_done();
+        }
+    }
+    fn an_alert_reaches_a_program(&mut self) {
+        for n in 0..rounds() {
+            // Its program never calls, so only an interrupt gets it here.
+            let (process, thread) = self.listener(false);
+            thread.post(self.at, RING);
+            self.wait_for_turn(FIRST);
+            self.kill_it_computes(&process, n);
+            // Its role is still busy with an alert when the kill comes.
+            let (process, thread) = self.listener(true);
+            thread.post(self.at, SLEEP);
+            self.wait_for_turn(FIRST);
+            self.kill(&process, n);
+            round_done();
+        }
+    }
+    fn listener(&mut self, calls: bool) -> (Ref<Process<Machine>>, Ref<Thread<Machine>>) {
+        GOES_ON.store(true, Relaxed);
+        self.give_turn_to(NOBODYS);
+        let process = self.launch(Does::Listen(calls));
+        self.has_loaded(&process);
+        let thread = turn().with(self.at, |turn, _| turn.1.take());
+        (process, thread.expect("it has left itself there"))
+    }
+    /// A program's first call has an object wait for a time, and the program computes until long after that.
+    fn a_call_sets_a_time(&mut self) {
+        for n in 0..rounds() {
+            RANG.store(false, Relaxed);
+            HAS_SET.store(false, Relaxed);
+            let process = self.launch(Does::SetsATime(n % 3));
+            assert_eq!(self.end_of(&process), WELL);
+            round_done();
+        }
+        let tried = shared().out[1].load(Relaxed);
+        assert!(tried > 0, "whoever has set a time doesn't try for a lock");
+    }
+    /// A program's first call has an object wait for a time, and that one ends the program: on the call's way
+    /// back, or while it computes. Whoever ends it is on its own CPU, so nobody sends an interrupt.
+    fn a_call_ends_its_own_program(&mut self) {
+        for n in 0..rounds() {
+            HAS_SET.store(false, Relaxed);
+            let process = self.launch(Does::SetsItsEnd(n % 3));
+            assert_eq!(self.end_of(&process), KILLED, "how a killed program ended");
+            round_done();
+        }
+    }
+}

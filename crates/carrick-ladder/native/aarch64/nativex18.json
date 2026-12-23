@@ -1,0 +1,16 @@
+{
+  "program": "nativex18",
+  "arch": "aarch64",
+  "program_sha256": "196f6c6035aaed9a7e3878f61f75f77af054c5000211324256a1a05932ec7f45",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 70,
+  "stdout_sha256": "84276004ec80e9e930e6d14773e8c028189bc125d0143010220f5efb620d2434",
+  "stdout": "setup_ok=true\nguarded_load_ok=true\nx18_preserved=true\niterations=1024\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

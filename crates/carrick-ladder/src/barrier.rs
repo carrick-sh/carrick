@@ -1,14 +1,15 @@
-//! How threads of a test meet, each on a CPU of its own.
+//! A place where all threads of a test wait for each other, each on a CPU of its own. What happens at one moment, in
+//! the middle of something, takes a [`Meeting`](carrick_bare::Meeting).
 use core::sync::atomic::{
     AtomicU32,
     Ordering::{AcqRel, Acquire},
 };
 
 /// How many have come so far, to one meeting after another.
-pub struct Meeting(AtomicU32);
-impl Meeting {
-    pub const fn new() -> Meeting {
-        Meeting(AtomicU32::new(0))
+pub struct Barrier(AtomicU32);
+impl Barrier {
+    pub const fn new() -> Barrier {
+        Barrier(AtomicU32::new(0))
     }
     /// Waits for the others on this CPU. True once `all` of them are here at once. If `stays` says no before that,
     /// it's as if this one had never come.
@@ -28,8 +29,8 @@ impl Meeting {
         true
     }
 }
-impl Default for Meeting {
-    fn default() -> Meeting {
-        Meeting::new()
+impl Default for Barrier {
+    fn default() -> Barrier {
+        Barrier::new()
     }
 }

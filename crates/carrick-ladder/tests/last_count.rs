@@ -2,6 +2,7 @@
 //! CI also runs these under Miri. The rows on real CPUs can't show it either: there a lock is around the last
 //! drop, and that orders the CPUs by itself.
 use carrick_arch::{Arch, CpuId};
+use carrick_bare::{Comes, Meeting, Stays};
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{Fake, FakeCpu, Setup},
@@ -21,19 +22,23 @@ use std::{
 const ROUNDS: u32 = if cfg!(miri) { 20 } else { 2_000 };
 
 /// In each round CPU 0 makes something, and both CPUs have a count on it. Each does `with` it what it likes,
-/// and lets go under no lock.
+/// and lets go under no lock, at the same moment as the other.
 fn both_let_go<T: Clone + Send>(
     new: impl Fn(&mut At<'_, Top>) -> T + Sync,
     with: impl Fn(CpuId, &T) + Sync,
     after: impl Fn(u32) + Sync,
 ) {
     let shelf = Mutex::new(None);
+    // It orders nothing. Or whoever lets go last would see what the other did with it because of that.
+    let both = Meeting::new("both let go of it at the same moment");
     let setup = Setup {
         cpus: 2,
         ram: 2 << 20,
         drain: own_errands,
     };
     Fake::run(setup, |cpu, at, _| {
+        let mut stays = (cpu == CpuId(0)).then(|| both.stays(ROUNDS));
+        let mut comes = (cpu != CpuId(0)).then(|| both.comes(ROUNDS));
         for round in 0..ROUNDS {
             let mine = if cpu == CpuId(0) {
                 let new = new(at);
@@ -51,6 +56,8 @@ fn both_let_go<T: Clone + Send>(
                 }
             };
             with(cpu, &mine);
+            stays.iter_mut().for_each(Stays::stay);
+            comes.iter_mut().for_each(Comes::come);
             drop(mine);
             own_errands(&mut at.lend());
             after(round)

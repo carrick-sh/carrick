@@ -1,0 +1,16 @@
+{
+  "program": "getrandomflags",
+  "arch": "aarch64",
+  "program_sha256": "310ea5bb1995099bbf2fd53717d3adceff7359903be67c222d9897a1c87312d0",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 113,
+  "stdout_sha256": "6241d40b25007b6dc3813d858e5c20ed40517fce8975ef47366877e778120629",
+  "stdout": "valid_no_flags_ok=true\nvalid_nonblock_ok=true\nvalid_random_ok=true\ninvalid_flag_einval=true\nall_bits_einval=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

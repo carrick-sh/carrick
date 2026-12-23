@@ -1,0 +1,16 @@
+{
+  "program": "forksnapshot",
+  "arch": "x86_64",
+  "program_sha256": "a002583df7c79922db5011b203194706c6b2f77a1c4f1643837540ccca62fa89",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 65,
+  "stdout_sha256": "a9201a06ca41ffbe13cfa98c41892831f9fb75cf82a536c63cb93cc9a7fab09f",
+  "stdout": "fork_private_stack_snapshot=true\nfork_private_mmap_snapshot=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

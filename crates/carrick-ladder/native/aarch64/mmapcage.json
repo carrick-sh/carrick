@@ -1,0 +1,16 @@
+{
+  "program": "mmapcage",
+  "arch": "aarch64",
+  "program_sha256": "ae5481c4229e63d11f8cfa174d4d5756173e2bd57eb3919c32b34f7f1d829923",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 159,
+  "stdout_sha256": "d7bc1fa1173d6ec75cebfecedbed5b1d99e0a4a8fcae833e435507d0e41a80a5",
+  "stdout": "reserved_oversized_prot_none=true\ntrimmed_head=true\ntrimmed_tail=true\naligned_region_survives=true\ncommitted_inside_reservation=true\ncommitted_reads_zero=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

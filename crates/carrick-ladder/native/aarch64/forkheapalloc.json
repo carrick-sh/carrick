@@ -1,0 +1,16 @@
+{
+  "program": "forkheapalloc",
+  "arch": "aarch64",
+  "program_sha256": "84926b9bb034a89dd0f5b77b8f6a6847bb6ae1d0837d51e03a27e2ccc4c68c36",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 57,
+  "stdout_sha256": "d53ef86b6b9b3ebe97db72a2dcf51cc0e78daf3ba678ced7d871f100dc6ac574",
+  "stdout": "seed_ok=true\nchild_reaped=true\npost_fork_heap_alloc=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
