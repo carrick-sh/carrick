@@ -22,7 +22,6 @@ use carrick_sync::{At, Current, Top, Word};
 use carrick_wire::{MAX_CPUS, wrong};
 use std::{
     cell::Cell,
-    mem::transmute,
     panic, process,
     ptr::NonNull,
     sync::{Condvar, Mutex, MutexGuard, OnceLock, atomic::Ordering::SeqCst},
@@ -191,10 +190,7 @@ impl Fake {
     ) -> &'static Machine {
         let machine = Machine::new(&setup);
         let end = Gpa(RAM_BASE.0 + setup.ram);
-        let cpu: &(dyn Body + '_) = &cpu;
-        // SAFETY: only the lifetime changes. Nobody uses it once every CPU has finished, and until then we
-        // don't return.
-        let body = Lent(unsafe { transmute::<*const (dyn Body + '_), *const dyn Body>(cpu) });
+        let body = Lent::new(&cpu);
         for id in (0..setup.cpus).map(CpuId) {
             let run = move || {
                 HERE.set(Some(id));
@@ -203,7 +199,8 @@ impl Fake {
                 let word = Word::new(OwnSeat::default());
                 // SAFETY: it's this thread's, which never ends.
                 let me = unsafe { Current::new(&word) };
-                body.run(id, &mut at, &me);
+                // SAFETY: `Fake::run` returns only once every CPU has finished, so `cpu` is still there.
+                unsafe { body.run(id, &mut at, &me) };
                 errands(&mut at.lend());
                 machine.power().finished += 1;
                 machine.finished.notify_one();
@@ -224,18 +221,36 @@ impl Fake {
     }
 }
 
-trait Body: Fn(CpuId, &mut At<'_, Top>, &Current<'_, Fake>) + Sync {}
-impl<F: Fn(CpuId, &mut At<'_, Top>, &Current<'_, Fake>) + Sync> Body for F {}
 /// What the CPUs do once. A pointer, because a reference in a host thread's closure would have to be good for
 /// as long as that thread runs, which is for ever.
 #[derive(Clone, Copy)]
-struct Lent(*const dyn Body);
-// SAFETY: a `Body` is `Sync`.
+struct Lent {
+    what: *const (),
+    call: unsafe fn(*const (), CpuId, &mut At<'_, Top>, &Current<'_, Fake>),
+}
+// SAFETY: `new` wants something that every thread may use.
 unsafe impl Send for Lent {}
 impl Lent {
-    fn run(self, id: CpuId, at: &mut At<'_, Top>, me: &Current<'_, Fake>) {
-        // SAFETY: `Fake::run` waits until every CPU is back from here.
-        unsafe { (*self.0)(id, at, me) }
+    fn new<F: Fn(CpuId, &mut At<'_, Top>, &Current<'_, Fake>) + Sync>(what: &F) -> Lent {
+        unsafe fn call<F: Fn(CpuId, &mut At<'_, Top>, &Current<'_, Fake>)>(
+            what: *const (),
+            id: CpuId,
+            at: &mut At<'_, Top>,
+            me: &Current<'_, Fake>,
+        ) {
+            // SAFETY: `new` made it from an `F`, and the caller knows that it's still there.
+            unsafe { (*what.cast::<F>())(id, at, me) }
+        }
+        Lent {
+            what: (&raw const *what).cast(),
+            call: call::<F>,
+        }
+    }
+    /// # Safety
+    /// What `new` got is still there.
+    unsafe fn run(self, id: CpuId, at: &mut At<'_, Top>, me: &Current<'_, Fake>) {
+        // SAFETY: the caller's.
+        unsafe { (self.call)(self.what, id, at, me) }
     }
 }
 

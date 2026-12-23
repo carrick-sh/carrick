@@ -60,7 +60,7 @@ fn the_drain_list_follows_the_cpu() {
                 LOOKED.store(true, Release);
                 return;
             }
-            drop(Ref::new(at, &POOL, Dropped).ok().expect("room for one"));
+            drop(Ref::new(at, &POOL, Dropped).expect("room for one"));
             PUT.store(true, Release);
             wait_for(&LOOKED);
             FakeCpu::on_another_thread(|| {
@@ -189,9 +189,9 @@ fn memory_is_where_it_should_be() {
         static WROTE: AtomicU32 = AtomicU32::new(0);
         let ram = Fake::run(setup(1), |_, at, _| {
             let frame = Fake::memory().frames.take(at).expect("room for one");
-            let place = FakeCpu::window(frame.frame()).cast::<u64>();
+            let place = FakeCpu::window(frame.frame()).cast::<[u8; 8]>();
             // SAFETY: the frame is ours.
-            unsafe { place.write(0x1234) };
+            unsafe { place.write(*b"from CPU") };
             WROTE.store(frame.frame().0 as u32, SeqCst);
             let next = FakeCpu::window(Frame(frame.frame().0 + 1));
             assert_eq!(next.addr().get() - place.addr().get(), PAGE);
@@ -209,7 +209,7 @@ fn memory_is_where_it_should_be() {
         let at = Frame(WROTE.load(SeqCst).into()).start();
         let mut bytes = [0; 8];
         ram.ram().bytes(at, 8).expect("in RAM").copy_to(&mut bytes);
-        assert_eq!(u64::from_ne_bytes(bytes), 0x1234);
+        assert_eq!(&bytes, b"from CPU");
     })
 }
 

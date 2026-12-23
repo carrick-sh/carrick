@@ -22,10 +22,9 @@ pub fn alone(name: &str, test: impl FnOnce()) {
 }
 /// The same for a test that must stop its kernel, or its own thread, and say `why`.
 pub fn stops(name: &str, why: &str, test: impl FnOnce()) {
-    assert!(
-        !cfg!(miri),
-        "Miri can't start a process, and this one stops"
-    );
+    if cfg!(miri) {
+        panic!("Miri can't start a process, and this one stops")
+    }
     if let Some(Ran { how, said }) = in_a_child(name, test) {
         let last_words = said.find("panicked at").map_or("", |at| &said[at..]);
         assert!(
