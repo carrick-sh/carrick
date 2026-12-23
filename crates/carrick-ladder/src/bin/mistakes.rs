@@ -52,6 +52,7 @@ fn main() -> ExitCode {
         ("carrick::CutWaitsForTheWrite", 0),
         ("carrick::TheEndWaitsForAHang", 0),
         ("carrick::GivingUpWaitsForTheKernel", 0),
+        ("carrick::NobodyCatchesTheLastStep", 0),
         // Measured on x86_64 KVM: 1.00 core (one spinning guest or host loop).
         ("carrick::SlotGivenBackLate", 1),
         ("carrick::CloseWaitsForAReader", 1),

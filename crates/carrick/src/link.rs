@@ -107,13 +107,15 @@ impl Link {
             return;
         }
         // It was the last one, so nothing changes any more.
-        let failed = if wrong!(FailureNotLookedAt) {
-            None
-        } else {
-            roster.failure()
-        };
-        let crashes = self.wire.get().map(|wire| wire.disconnect());
-        self.board.end(failed, crashes.unwrap_or_default());
+        self.board.end_with(|| {
+            let failed = if wrong!(FailureNotLookedAt) {
+                None
+            } else {
+                roster.failure()
+            };
+            let crashes = self.wire.get().map(|wire| wire.disconnect());
+            self.board.end(failed, crashes.unwrap_or_default());
+        })
     }
     pub fn entry_refusals(&self) -> u64 {
         self.wire.get().map_or(0, |wire| wire.entry_refusals())
@@ -220,7 +222,7 @@ impl Bell for Link {
     }
 }
 /// What a panic says, if it says anything.
-fn words(panic: &(dyn Any + Send)) -> &str {
+pub(crate) fn words(panic: &(dyn Any + Send)) -> &str {
     let text = panic.downcast_ref::<String>().map(String::as_str);
     text.or_else(|| panic.downcast_ref::<&str>().copied())
         .unwrap_or("it didn't say why")

@@ -58,6 +58,8 @@ carrick_wire::mistakes! {
     /// they go by themselves.
     StopKillsNobody => ["carrick jobs::tests::the_kernel_ends_a_program_before_its_pipe_goes"
         says "only after a kill the kernel says that it's done"];
+    /// The last CPU's thread panics before it has told anybody that the machine is over. So everybody waits for ever.
+    NobodyCatchesTheLastStep => ["carrick jobs::tests::a_panic_in_the_last_step_is_heard" says "nobody told it"];
     /// Every CPU has left, and what didn't fit into a pipe is lost in silence.
     TheEndLetsGoOfNobody => ["carrick jobs::tests::the_end_of_the_machine_lets_go_of_every_pipe"
         says "it waits for whoever reads it"];

@@ -4,7 +4,7 @@
 //! program writes has a lock of its own.
 use crate::{
     Error, Kept, LaunchSpec, Lent, Stdio,
-    link::{Bad, GuestBuf, ReplyTo},
+    link::{Bad, GuestBuf, ReplyTo, words},
     lock,
     question::{Ended, Question},
     reactor::{Known, Near, Reactor, Wake, Woken, refused},
@@ -20,6 +20,7 @@ use std::{
     fs::File,
     io::{self, PipeReader},
     mem::{replace, take},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
     thread::{self, JoinHandle},
     time::Duration,
@@ -776,6 +777,18 @@ impl Board {
         now.here = now.here.saturating_sub(1);
         now.here > 0
     }
+    /// The last step of the last CPU's thread, which calls [`Board::end`]. If it panics on the way there, everybody
+    /// hears of that, or of what was wrong before. Or they would wait for ever.
+    pub fn end_with(&self, last: impl FnOnce()) {
+        if wrong!(NobodyCatchesTheLastStep) {
+            return last();
+        }
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(last)) {
+            let why = words(panic.as_ref());
+            self.note_fault(format!("the last CPU's thread panicked: {why}"));
+            self.end(None, Vec::new());
+        }
+    }
     /// All have left. Whoever waits for anything hears of it, and by then the last words of the programs are in
     /// their pipes.
     pub fn end(&self, no_cpu: Option<(CpuId, CpuError)>, crashes: Vec<Crash>) {
@@ -788,7 +801,8 @@ impl Board {
                 registers,
             }))
         };
-        let over = match (now.fault.take(), no_cpu, now.late.take()) {
+        // They stay, in case we panic and come again.
+        let over = match (now.fault.clone(), no_cpu, now.late.clone()) {
             (Some(why), _, _) => wreck(why),
             (None, Some((cpu, CpuError(why))), _) => Over::NoCpu(cpu, why),
             (None, None, Some(late)) => wreck(late),
@@ -819,7 +833,7 @@ impl Board {
         }
 
         let mut now = self.now();
-        now.over = Some(over);
+        now.over.get_or_insert(over);
         let readers = now.jobs.values().filter_map(|job| job.reader.as_ref());
         if !wrong!(ReadersMissTheMachinesEnd) {
             readers.for_each(Wake::wake);
@@ -1152,6 +1166,24 @@ mod tests {
         assert!(ends(None, None).contains("too late"));
         assert!(ends(None, Some("no room")).contains("CPU 3 couldn't be made: no room"));
         assert!(ends(Some("it broke"), None).contains("it broke"));
+    }
+
+    /// The last CPU's thread panics before it has told anybody.
+    #[test]
+    fn a_panic_in_the_last_step_is_heard() {
+        for before in [None, Some("it broke")] {
+            let board = board();
+            let ended = Waits::new(&board, |board| board.ended(JOB));
+            if let Some(why) = before {
+                board.note_fault(why.into());
+            }
+            let last = board.clone();
+            let last = thread::spawn(move || last.end_with(|| panic!("on purpose")));
+            let caught = last.join().is_ok();
+            let why = ended.hears().unwrap_err().to_string();
+            assert!(why.contains(before.unwrap_or("on purpose")), "{why}");
+            assert!(caught);
+        }
     }
 
     #[test]
