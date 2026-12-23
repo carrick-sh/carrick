@@ -185,6 +185,12 @@ impl Row<'_, '_, '_> {
     /// Launches toy programs, and says how each has ended.
     fn toys<const N: usize>(&mut self, all: [&[u8]; N]) -> [End; N] {
         let all = all.map(|code| self.try_to_launch(TOY, code).expect("a toy program"));
+        // One that isn't there never passes the token on, and the others would wait for ever.
+        for process in &all {
+            let loaded = process.loaded(self.at, self.me, Until::default());
+            let loaded = loaded.expect("nobody kills the first thread");
+            loaded.expect("a toy program");
+        }
         all.map(|process| self.end_of(&process))
     }
     fn end_of(&mut self, process: &Process<Machine>) -> End {
@@ -280,13 +286,17 @@ impl Row<'_, '_, '_> {
         drain_here::<Machine>(&mut self.at.lend())
     }
     fn nothing_is_left_after_a_program(&mut self) {
-        for _ in 0..rounds() {
-            self.together([
-                Does::Pass(0, 3),
-                Does::Pass(1, 3),
-                Does::End(StartError::NoMemory),
-            ]);
-            self.toys([toy!("toy_keeps"), toy!("toy_lost"), toy!("toy_keeps")]);
+        for n in 0..rounds() {
+            // By turns, or a kernel that never gives a stack back would run out of memory before the end.
+            if n % 2 == 0 {
+                self.together([
+                    Does::Pass(0, 3),
+                    Does::Pass(1, 3),
+                    Does::End(StartError::NoMemory),
+                ]);
+            } else {
+                self.toys([toy!("toy_keeps"), toy!("toy_lost"), toy!("toy_keeps")]);
+            }
             round_done();
         }
     }
