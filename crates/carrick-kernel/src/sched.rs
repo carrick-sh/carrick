@@ -188,7 +188,7 @@ unsafe impl<A: Arch> Platform for Real<A> {
     }
     fn nudge(seat: &Seat) {
         let cpu = CpuId(seat.cpu.to_interrupt());
-        // On our own CPU it can only be the caller, who looks at its word before it leaves the kernel.
+        // On our own CPU no program runs just now. Whoever goes on to one here looks at its word first.
         if cpu != A::cpu().id && !wrong!(NudgeWakesNobody) {
             A::wake(cpu)
         }
