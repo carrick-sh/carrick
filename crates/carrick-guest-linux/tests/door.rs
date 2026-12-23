@@ -3,7 +3,7 @@
 use carrick_arch::{UserRegs, UserVa};
 use carrick_guest_linux::{Arg, Argument, Dup3Fds, LinuxRegs, pieces_of_writev};
 use carrick_linux_abi::{
-    Aarch64, Access, Answer, ByteCount, Call, Errno, Fd, FromArg, Iovec, Limit, OpenFlag,
+    Aarch64, Access, Answer, ByteCount, Call, Errno, Fd, Feature, FromArg, Iovec, Limit, OpenFlag,
     OpenFlags, Pid, PollFd, ReadyCount, Rlimit, Signal, SignalSet, Tid, Whom, Word, X86_64,
     aarch64, x86_64,
 };
@@ -66,6 +66,24 @@ fn each_argument_has_its_own_register() {
         both([64, 1], [0; 6]).map(|(call, _)| call),
         [Call::Unknown(64), Call::Unknown(1)]
     );
+}
+/// Each CPU has its own register for the call's number, and its own numbers. The other registers name no call.
+#[test]
+fn a_call_is_its_features_on_both_cpus() {
+    const ARGS: [u64; 6] = [OTHER; 6];
+    for &feature in Feature::ALL {
+        for call in feature.entry().calls {
+            let regs = x86(call.x86_64.into(), ARGS);
+            assert_eq!(regs.feature(), Some(feature), "{} on x86-64", call.name);
+            if let Some(number) = call.aarch64 {
+                let regs = arm(number.into(), ARGS);
+                assert_eq!(regs.feature(), Some(feature), "{} on arm64", call.name);
+            }
+        }
+    }
+    let [on_x86, on_arm] = WRITE;
+    assert_eq!(x86(on_x86, ARGS).feature(), None, "write on x86-64");
+    assert_eq!(arm(on_arm, ARGS).feature(), None, "write on arm64");
 }
 /// The first two rows are those of slices 1 and 2 in DESIGN.md, D7. No program asks for a call of the third row there,
 /// but #4438 has all of them.

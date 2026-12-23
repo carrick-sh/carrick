@@ -34,7 +34,8 @@ pub struct Numbered {
     /// `None` if only x86-64 has it.
     pub aarch64: Option<u32>,
 }
-/// A flag, a command or an address family. Whoever writes the call asks [`Features::has`] before it takes one of these.
+/// A flag, a command, an address family, or an operation that `io_uring` does without the call of its own. The same one is
+/// here once for each call that takes it. Whoever writes the call asks [`Features::has`] before it takes one of these.
 #[derive(Clone, Copy, Debug)]
 pub struct Flag {
     pub call: &'static str,
@@ -110,7 +111,13 @@ features! {
             socketpair 53 199, setsockopt 54 208, getsockopt 55 209, accept4 288 242, recvmmsg 299 243,
             sendmmsg 307 269,;
         x86_64: ;
-        flags: ;
+        flags: io_uring_enter IORING_OP_SOCKET open, io_uring_enter IORING_OP_BIND open,
+            io_uring_enter IORING_OP_LISTEN open, io_uring_enter IORING_OP_ACCEPT open,
+            io_uring_enter IORING_OP_CONNECT open, io_uring_enter IORING_OP_SHUTDOWN open,
+            io_uring_enter IORING_OP_SEND open, io_uring_enter IORING_OP_SENDMSG open,
+            io_uring_enter IORING_OP_SEND_ZC open, io_uring_enter IORING_OP_SENDMSG_ZC open,
+            io_uring_enter IORING_OP_RECV open, io_uring_enter IORING_OP_RECVMSG open,
+            io_uring_enter IORING_OP_RECV_ZC open,;
         files: "/proc/sys/net/core/somaxconn",;
     }
     /// Sockets of the internet: TCP and UDP, over IPv4 and IPv6.
@@ -118,7 +125,8 @@ features! {
         needs: Sockets;
         both: ;
         x86_64: ;
-        flags: socket AF_INET EAFNOSUPPORT, socket AF_INET6 EAFNOSUPPORT,;
+        flags: socket AF_INET EAFNOSUPPORT, socket AF_INET6 EAFNOSUPPORT, io_uring_enter AF_INET EAFNOSUPPORT,
+            io_uring_enter AF_INET6 EAFNOSUPPORT,;
         files: "/proc/net/igmp6",;
     }
     /// Terminals, and pairs of them that a program makes itself.
@@ -134,7 +142,7 @@ features! {
         needs: ;
         both: epoll_ctl 233 21, epoll_pwait 281 22, epoll_create1 291 20, epoll_pwait2 441 441,;
         x86_64: epoll_create 213, epoll_wait 232,;
-        flags: ;
+        flags: io_uring_enter IORING_OP_EPOLL_CTL open, io_uring_enter IORING_OP_EPOLL_WAIT open,;
         files: ;
     }
     /// Counters, signals and timers that are descriptors.
@@ -150,7 +158,7 @@ features! {
         needs: ;
         both: pidfd_send_signal 424 424, pidfd_open 434 434, pidfd_getfd 438 438,;
         x86_64: ;
-        flags: clone CLONE_PIDFD open, waitid P_PIDFD open,;
+        flags: clone CLONE_PIDFD open, clone3 CLONE_PIDFD open, waitid P_PIDFD open, io_uring_enter P_PIDFD open,;
         files: ;
     }
     /// News of changed files.
@@ -182,7 +190,7 @@ features! {
         needs: ;
         both: ptrace 101 117, process_vm_readv 310 270, process_vm_writev 311 271,;
         x86_64: ;
-        flags: clone CLONE_PTRACE open,;
+        flags: clone CLONE_PTRACE open, clone3 CLONE_PTRACE open,;
         files: "/proc/<pid>/mem",;
     }
     /// Filters for a program's own calls.
@@ -207,7 +215,8 @@ features! {
         both: shmget 29 194, shmat 30 196, shmctl 31 195, semget 64 190, semop 65 193, semctl 66 191, shmdt 67 197,
             msgget 68 186, msgsnd 69 189, msgrcv 70 188, msgctl 71 187, semtimedop 220 192,;
         x86_64: ;
-        flags: clone CLONE_NEWIPC EINVAL, clone CLONE_SYSVSEM open,;
+        flags: clone CLONE_NEWIPC EINVAL, clone CLONE_SYSVSEM open, clone3 CLONE_NEWIPC EINVAL,
+            clone3 CLONE_SYSVSEM open, unshare CLONE_NEWIPC EINVAL, unshare CLONE_SYSVSEM open,;
         files: "/proc/sysvipc",;
     }
     /// Groups of processes with limits, and their files.
@@ -215,7 +224,8 @@ features! {
         needs: ;
         both: ;
         x86_64: ;
-        flags: clone CLONE_NEWCGROUP open,;
+        flags: clone CLONE_NEWCGROUP open, clone3 CLONE_NEWCGROUP open, clone3 CLONE_INTO_CGROUP open,
+            unshare CLONE_NEWCGROUP open,;
         files: "/proc/<pid>/cgroup", "/proc/cgroups", "/sys/fs/cgroup",;
     }
     /// Short pieces of code that begin again if another thread gets the CPU.
