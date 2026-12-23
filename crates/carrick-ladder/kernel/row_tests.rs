@@ -26,6 +26,7 @@ use carrick_wire::{
     BootRecord, Count, Cursor, ElfNote, End, How, PersonalityName, StartError, TraceRing, bytes_of,
 };
 use core::{
+    fmt::Write as _,
     hint::{black_box, spin_loop},
     panic::PanicInfo,
     ptr::{self, null_mut},
@@ -144,6 +145,8 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
         "a_time_on_another_cpus_clock" => row.together([0, 1].map(Does::SharesAClock)),
         "the_idle_check_names_a_lost_wake" => row.the_idle_check_names_a_lost_wake(),
         "the_idle_check_counts_every_object" => row.the_idle_check_counts_every_object(),
+        "the_idle_check_counts_no_object_twice" => row.the_idle_check_counts_no_object_twice(),
+        "the_idle_check_asks_each_process" => row.the_idle_check_asks_each_process(),
         "nobody_leaves_idle_during_the_check" => row.nobody_leaves_idle_during_the_check(),
         other => panic!("{other} isn't in this kernel file"),
     }
@@ -442,6 +445,20 @@ impl Row<'_, '_, '_> {
         let bell = new_bell(self.at, hidden.expect("room"), false);
         let later = Ticks(Cpu::now().0 + record().counter_hz);
         ring_at(self.at, &bell, Machine::clock(), later);
+        self.wait_for_turn(NOBODYS)
+    }
+    /// The same, and it is shown twice.
+    fn the_idle_check_counts_no_object_twice(&mut self) {
+        SHOWN_TWICE.store(true, Relaxed);
+        let bell = self.bell(false);
+        let later = Ticks(Cpu::now().0 + record().counter_hz);
+        ring_at(self.at, &bell, Machine::clock(), later);
+        self.wait_for_turn(NOBODYS)
+    }
+    /// Nobody waits in vain, but a process finds something wrong with itself.
+    fn the_idle_check_asks_each_process(&mut self) {
+        BREAKS_ITS_LAW.store(true, Relaxed);
+        let _asleep = self.launch(Does::Pass(NOBODYS, 1));
         self.wait_for_turn(NOBODYS)
     }
     /// Both CPUs sleep until the same moment, and the last of them looks at everything until long after that. The
@@ -865,6 +882,10 @@ impl State for Lost {
 }
 static LOST: AtomicPtr<Gate<Lost, ObjectL, Machine>> = AtomicPtr::new(null_mut());
 
+/// What the rows' personality tells the idle check: every bell twice, and that a process has broken a law.
+static SHOWN_TWICE: AtomicBool = AtomicBool::new(false);
+static BREAKS_ITS_LAW: AtomicBool = AtomicBool::new(false);
+
 /// When both CPUs wake. And whether one of them looks at everything just then, and how often it did.
 static WAKES: AtomicU64 = AtomicU64::new(0);
 static LOOKING: AtomicBool = AtomicBool::new(false);
@@ -1090,15 +1111,16 @@ impl Personality<Machine> for Rows {
             MET.fetch_add(1, Relaxed);
             LOOKING.store(false, Release)
         }
-        let mut last = None;
-        while let Some(bell) = bells().after(&mut idle.at(), last.as_ref()) {
+        idle.each(bells(), |bell, idle| {
             // SAFETY: no clock ever goes away.
-            if let Some(clock) = unsafe { bell.clock.load(Relaxed).as_ref() } {
+            let Some(clock) = (unsafe { bell.clock.load(Relaxed).as_ref() }) else {
+                return Ok(());
+            };
+            if SHOWN_TWICE.load(Relaxed) {
                 idle.look(clock, &bell.node)?
             }
-            last = Some(bell)
-        }
-        Ok(())
+            idle.look(clock, &bell.node)
+        })
     }
 }
 /// Nobody asks it anything.
@@ -1190,7 +1212,12 @@ impl ProcessRole<Machine> for Role {
         1
     }
     fn audit(&self, _: &mut AllIdle<'_, Machine>) -> Result<(), Finding> {
+        if BREAKS_ITS_LAW.load(Relaxed) {
+            return Err(Finding("a law of this process's own doesn't hold"));
+        }
         Ok(())
     }
-    fn describe(&self, _: &mut StallReport) {}
+    fn describe(&self, out: &mut StallReport) {
+        write!(out, "a process of the rows'").expect("room for that")
+    }
 }

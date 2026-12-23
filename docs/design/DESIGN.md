@@ -483,7 +483,7 @@ pub trait Personality<A: Arch>: Send + Sync {
     fn name(&self) -> PersonalityName;
     fn admit(&'static self, at: &mut At<Top>, what: &Launch) -> Result<Roles<A>, StartError>;  // it lives as long as the machine
     fn load(&self, cx: &mut Cx<A>, what: &Launch) -> Result<(), StartError>;  // on the new process's first thread
-    fn audit(&self, idle: &mut AllIdle<A>) -> Result<(), Finding>;  // for what isn't one process's alone
+    fn audit(&self, idle: &mut AllIdle<A>) -> Result<(), Finding>;  // for what two processes may share
 }
 pub struct Launch { pub personality: PersonalityName, pub payload: Bytes, pub stdio: [Option<Ref<Stream>>; 3] }
 ```

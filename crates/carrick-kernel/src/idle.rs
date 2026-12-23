@@ -1,6 +1,6 @@
 //! The moment when no CPU has anything to do.
 use crate::{Finding, Kernel, StallReport};
-use carrick_mem::Sys;
+use carrick_mem::{Pool, Pooled, Sys};
 use carrick_sync::{At, Drain, Gate, Node, Spin, State, Waits};
 
 /// Every CPU is idle, and none can leave until this is dropped. No operation is half done.
@@ -10,7 +10,7 @@ pub struct AllIdle<'k, S: Sys> {
     pub(crate) report: StallReport,
     /// How many objects wait, says the CPUs' own count, and how many of them somebody has shown us.
     pub(crate) waiting: isize,
-    pub(crate) seen: isize,
+    pub(crate) shown: isize,
 }
 impl<'k, S: Sys> AllIdle<'k, S> {
     pub(crate) fn new(at: At<'k, Drain>, kernel: &'k Kernel<S>, waiting: isize) -> Self {
@@ -19,15 +19,29 @@ impl<'k, S: Sys> AllIdle<'k, S> {
             kernel,
             report: StallReport::new(),
             waiting,
-            seen: 0,
+            shown: 0,
         }
     }
     /// Good for any spinlock.
     pub fn at(&mut self) -> At<'_, Drain> {
         self.at.lend()
     }
+    /// All live objects of a [`listed`](Pool::listed) pool, until one is a finding.
+    pub fn each<T: Pooled>(
+        &mut self,
+        pool: &Pool<T>,
+        mut look: impl FnMut(&T, &mut Self) -> Result<(), Finding>,
+    ) -> Result<(), Finding> {
+        let mut last = None;
+        while let Some(next) = pool.after(&mut self.at, last.as_ref()) {
+            look(&next, self)?;
+            last = Some(next)
+        }
+        Ok(())
+    }
     /// Should the object that `node` belongs to have gone on? Each one is to be shown here once, by whoever
-    /// keeps it. If somebody forgets one, the count says so.
+    /// keeps it. If somebody forgets one, or shows it twice, the count says so. That's why a process mustn't show
+    /// what it may share with another, such as a pipe. [`Personality::audit`](crate::Personality::audit) does.
     pub fn look<T: State, L: Spin>(
         &mut self,
         gate: &Gate<T, L, S>,
@@ -37,7 +51,7 @@ impl<'k, S: Sys> AllIdle<'k, S> {
         match gate.check(&mut self.at, node, &mut self.report) {
             Waits::No => Ok(()),
             Waits::Rightly => {
-                self.seen += 1;
+                self.shown += 1;
                 Ok(())
             }
             Waits::Overlooked => Err(Finding("an object sleeps that should have gone on")),

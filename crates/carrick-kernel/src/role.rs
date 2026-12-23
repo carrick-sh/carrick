@@ -23,7 +23,7 @@ pub trait ProcessRole<S: Sys>: Send + Sync {
     fn ask(&self, at: &mut At<'_, Top>, what: Ask);
     /// How good a victim it is when memory runs out. 0 is the last to go.
     fn oom_weight(&self) -> u8;
-    /// Checks the process's own laws while every CPU is idle.
+    /// Checks the process's own laws while every CPU is idle, and shows what waits and is its alone.
     fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding>;
     fn describe(&self, out: &mut StallReport);
 }
@@ -35,8 +35,8 @@ pub trait Personality<S: Sys>: Send + Sync {
     -> Result<Roles<S>, StartError>;
     /// Runs on the new process's first thread, which then enters user mode.
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError>;
-    /// Checks whatever isn't one process's alone, while every CPU is idle. That goes for every object that waits:
-    /// see [`AllIdle::look`].
+    /// Checks whatever isn't one process's alone, while every CPU is idle. Every object that waits and may have
+    /// more than one owner is shown to [`AllIdle::look`] here, once.
     fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding>;
 }
 

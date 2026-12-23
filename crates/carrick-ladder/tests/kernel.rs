@@ -131,7 +131,19 @@ fn the_idle_check_names_a_lost_wake() {
 #[test]
 fn the_idle_check_counts_every_object() {
     let crash = machine::stops(&KERNEL, "the_idle_check_counts_every_object", 2);
-    let says = "objects wait that nobody looks after: 1 wait, and 0 were found";
+    let says = "objects wait that nobody shows: 1 wait, and 0 were shown";
+    assert!(crash.why.contains(says), "{crash:?}");
+}
+#[test]
+fn the_idle_check_counts_no_object_twice() {
+    let crash = machine::stops(&KERNEL, "the_idle_check_counts_no_object_twice", 2);
+    let says = "somebody shows an object twice: 1 wait, and 2 were shown";
+    assert!(crash.why.contains(says), "{crash:?}");
+}
+#[test]
+fn the_idle_check_asks_each_process() {
+    let crash = machine::stops(&KERNEL, "the_idle_check_asks_each_process", 2);
+    let says = "a law of this process's own doesn't hold:  (in a process of the rows')";
     assert!(crash.why.contains(says), "{crash:?}");
 }
 /// The machine's first thread has number 1. It launches this program after the two that show that every CPU

@@ -32,6 +32,8 @@ pub const ROWS: &[TestSpec] = &[
     fatal("a_time_on_another_cpus_clock"),
     fatal("the_idle_check_names_a_lost_wake"),
     fatal("the_idle_check_counts_every_object"),
+    fatal("the_idle_check_counts_no_object_twice"),
+    fatal("the_idle_check_asks_each_process"),
 ];
 
 const fn fatal(name: &'static str) -> TestSpec {

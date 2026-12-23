@@ -143,6 +143,12 @@ impl<S: Sys> Console<S> {
     }
 }
 
+/// What a personality's [`audit`](Personality::audit) does. A process's own mustn't: two processes may have this
+/// console, and it would be shown twice.
+fn show_all<S: Sys>(all: &Pool<Console<S>>, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+    idle.each(all, Console::audit)
+}
+
 /// `exec`'s commit: the process and the CPU change together, and then a vfork parent may go on.
 fn exec<S: Sys>(cx: &mut Cx<'_, S>, new: Ref<Space<S>>) -> Result<(), Ended> {
     let process = cx.process();
@@ -234,7 +240,7 @@ fn trace_1_builds_in_full() {
     let _: fn(&Console<Fake>, &mut At<'_, Drain>, OwnedSlot, Reply) = Console::<Fake>::sent;
     let _: fn(&mut Cx<'_, Fake>, Ref<Space<Fake>>) -> _ = exec::<Fake>;
     let _: fn(&mut Kinds<Fake>, &mut At<'_, Top>) -> _ = |kinds, at| kinds.add(at, Toy::new(|| {}));
-    let _: fn(&Console<Fake>, &mut AllIdle<'_, Fake>) -> _ = Console::audit;
+    let _: fn(&Pool<Console<Fake>>, &mut AllIdle<'_, Fake>) -> _ = show_all;
     let _: fn(&Stream<Fake>, &mut Cx<'_, Fake>, UserRange, Alert, Ticks) -> _ = sys_read::<Fake>;
     let _: fn(&mut WriteEnd<Fake>, &mut At<'_, Drain>) = WriteEnd::last;
     let _: fn(&mut At<'_, Drain>) = set_alarm::<Fake>;

@@ -23,9 +23,12 @@ impl StallReport {
             len: 0,
         }
     }
+    pub(crate) fn clear(&mut self) {
+        self.len = 0
+    }
     /// It's about something else now.
     pub(crate) fn about(&mut self, what: fmt::Arguments<'_>) {
-        self.len = 0;
+        self.clear();
         self.say(what)
     }
     pub(crate) fn say(&mut self, what: fmt::Arguments<'_>) {
@@ -61,32 +64,33 @@ impl Display for StallReport {
 /// Should anybody have gone on? The first one that it finds is in the report.
 pub(crate) fn audit<S: Sys>(idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
     let kernel = idle.kernel;
-    let mut last = None;
-    while let Some(thread) = kernel.threads.after(&mut idle.at(), last.as_ref()) {
+    idle.each(&kernel.threads, |thread, idle| {
         let AllIdle { at, report, .. } = idle;
         report.about(format_args!("thread {} waits for ", thread.id().0));
         // SAFETY: that's what an `AllIdle` says, and the run queue's lock has carried over what each CPU did.
-        let waits = unsafe { thread.word().check(at, report) };
-        if waits == Waits::Overlooked {
-            return Err(Finding("a thread sleeps that should have gone on"));
+        match unsafe { thread.word().check(at, report) } {
+            Waits::No | Waits::Rightly => Ok(()),
+            Waits::Overlooked => Err(Finding("a thread sleeps that should have gone on")),
         }
-        last = Some(thread)
-    }
-    let mut last = None;
-    while let Some(process) = kernel.processes.after(&mut idle.at(), last.as_ref()) {
-        if let Err(finding) = process.role().audit(idle) {
-            idle.report.say(format_args!(", in "));
+    })?;
+    idle.each(&kernel.processes, |process, idle| {
+        idle.report.clear();
+        process.role().audit(idle).inspect_err(|_| {
+            idle.report.say(format_args!(" (in "));
             process.role().describe(&mut idle.report);
-            return Err(finding);
-        }
-        last = Some(process)
-    }
+            idle.report.say(format_args!(")"))
+        })
+    })?;
     kernel.kinds.each().try_for_each(|kind| kind.audit(idle))?;
-    let (all, seen) = (idle.waiting, idle.seen);
-    if all != seen {
-        let what = format_args!("{all} wait, and {seen} were found");
+    let (all, shown) = (idle.waiting, idle.shown);
+    if all != shown {
+        let what = format_args!("{all} wait, and {shown} were shown");
         idle.report.about(what);
-        return Err(Finding("objects wait that nobody looks after"));
+        return Err(Finding(if shown < all {
+            "objects wait that nobody shows"
+        } else {
+            "somebody shows an object twice"
+        }));
     }
     Ok(())
 }

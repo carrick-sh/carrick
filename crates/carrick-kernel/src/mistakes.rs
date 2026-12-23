@@ -19,7 +19,7 @@ carrick_wire::mistakes! {
         says "an earlier time waited for the later alarm"];
     /// The clock has let an object go, and the CPU sleeps before it has told it.
     IdleSleepsOnErrands => ["carrick-ladder a_wait_ends_in_time_on_an_idle_cpu"
-        says "every thread sleeps, and the row isn't over"];
+        says "an object waits for nothing: it was granted, and it never ran"];
     /// An idle CPU keeps the last space that it had, and all its memory, though the process is long gone.
     IdleKeepsItsSpace => ["carrick-ladder an_idle_cpu_keeps_no_space" says "never came back"];
     /// There is no memory for a thread, and the stack that was for it is lost.
