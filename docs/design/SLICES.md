@@ -81,7 +81,7 @@ crates/carrick-machine/src/  lib ram roster loader
 crates/carrick-ladder/src/   lib fake_cpu toy        tests/ layers.rs interface.rs fits.rs
 ```
 
-- Rust 1.96.0, edition 2024, targets `x86_64-unknown-none` and `aarch64-unknown-none-softfloat`.
+- Rust 1.96.0, edition 2024, targets `x86_64-unknown-none` and `aarch64-unknown-none-softfloat`. The second one is built with `+lse`, so that an atomic operation is one instruction. `.cargo/config.toml` says so, and `carrick-cpu-arm64` doesn't build without it.
 - **Every module is declared now,** so nobody edits a `lib.rs` later.
 - Bodies are `todo!()`. The lint `clippy::todo` warns, and each crate turns it into an error when its piece lands.
 - `clippy.toml` disallows `alloc`'s `Vec`, `Box`, `String` and maps. `carrick-files`, `-net` and `-guest-linux` will turn that lint on.
