@@ -684,7 +684,7 @@ struct DispatchState<C> {
     blocks: BlockCache<BlockKey, Arc<ResidentBlock<C>>>,
     tlb: PhysicalTlb<Stage1Registers, PermissionMode, Stage1MemoryType, A64_REGIME_SLOTS>,
     tlb_epoch: Option<(MachineId, u64)>,
-    /// Shared multi-regime chain-lifecycle state machine (`carrick-softmmu`)
+    /// Shared multi-regime chain-lifecycle state machine (`carrick-soft`)
     /// governing persistent `TargetTable` links across ASIDs, quanta, and
     /// narrow `TLBI` maintenance (#4036, #4038).
     chain_state: A64ChainState,
@@ -712,7 +712,7 @@ impl InlineBankPoolState {
     }
 }
 
-/// Compiled code, stage-1 [`PhysicalTlb`], EL0/EL1 inline TLB storage, and
+/// Compiled code, stage-1 `PhysicalTlb`, EL0/EL1 inline TLB storage, and
 /// shared [`RegimeChainState`] kept across [`run`] calls.
 ///
 /// Code, stage-1 translations, and native chain links persist across quanta and

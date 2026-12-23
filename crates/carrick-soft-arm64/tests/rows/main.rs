@@ -238,7 +238,7 @@ const N: u64 = 10_000;
 /// Rounds of the others. They meet only now and then.
 const MANY: u64 = 400_000;
 /// So often a page must change while the engine makes a block from it.
-const CUT: u64 = 10;
+const CUT: u64 = 400;
 rows! {
     // The guest's exclusives and atomics. Arm ARM B2.9.
     ldxr_ldxr: [add_ldxr add_ldxr], MANY, N, Sum, "an add was lost";

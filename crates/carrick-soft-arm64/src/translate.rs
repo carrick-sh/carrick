@@ -154,7 +154,7 @@ pub fn classify_instruction(instruction: Instruction) -> InstructionClass {
 /// One decoded guest instruction at its guest address.
 ///
 /// The raw word and its decoded classification are inseparable.
-/// ```compile_fail
+/// ```compile_fail,E0616
 /// use carrick_soft_arm64::{state::ProgramCounter, translate::GuestInstruction};
 /// let mut instruction = GuestInstruction::decode(ProgramCounter(0), 0xd503_201f);
 /// instruction.word = 0;

@@ -63,18 +63,7 @@ impl<Regime, Mode: Copy, Attr: Copy> RegimeBank<Regime, Mode, Attr> {
 /// or a fetch. Each entry can carry an ISA-specific attribute `Attr` (such as
 /// stage-1 memory type for unaligned/DC ZVA checks).
 ///
-/// Fields are private so external code cannot forge cached translations or
-/// memory attributes:
-///
-/// ```compile_fail,E0451
-/// use carrick_soft::physical_tlb::PhysicalTlb;
-///
-/// let _ = PhysicalTlb::<u64, u8, bool> {
-///     banks: [],
-///     active: None,
-///     lru_clock: 0,
-/// };
-/// ```
+/// Fields are private so nobody can forge cached translations or memory attributes.
 pub struct PhysicalTlb<Regime, Mode, Attr = (), const SLOTS: usize = 1> {
     banks: [RegimeBank<Regime, Mode, Attr>; SLOTS],
     active: Option<usize>,

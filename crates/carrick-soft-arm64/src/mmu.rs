@@ -1,6 +1,6 @@
 //! Stage-1 translation for the copy-through engine: once SCTLR_EL1.M is set,
 //! handler data accesses and block fetches share the
-//! AArch64 walker, [`Aarch64Walker`](crate::stage1_walk::Aarch64Walker)
+//! AArch64 walker, [`Aarch64Walker`]
 //! (Arm ARM DDI0487G.a D5), over descriptors read from guest physical memory.
 //! A walker fault is an architectural abort taken to EL1 (D1.10, ESR/FAR via
 //! `exception::syndrome`); a descriptor read the memory cannot serve, or a

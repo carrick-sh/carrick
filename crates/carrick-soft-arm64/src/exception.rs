@@ -67,8 +67,8 @@ pub enum WaitInstruction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Exception immediates use the same typed domain as decoded operands.
-/// ```compile_fail
-/// use carrick_softcpu_aarch64::exception::Exception;
+/// ```compile_fail,E0308
+/// use carrick_soft_arm64::exception::Exception;
 /// let _ = Exception::Svc(1);
 /// ```
 pub enum Exception {
@@ -84,8 +84,8 @@ pub enum Exception {
     Fiq,
     SError,
     /// Alignment cannot be combined with instruction fetch.
-    /// ```compile_fail
-    /// use carrick_softcpu_aarch64::{exception::*, state::VirtualAddress};
+    /// ```compile_fail,E0308
+    /// use carrick_soft_arm64::{exception::*, state::VirtualAddress};
     /// let _ = Exception::Alignment { access: Access::Fetch, address: VirtualAddress(0) };
     /// ```
     Alignment {
