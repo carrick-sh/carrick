@@ -14,6 +14,9 @@ carrick_wire::mistakes! {
         says "somebody came back from the dead"];
     /// A machine is over at the first halt, whatever the other CPUs still do.
     TheFirstHaltEndsIt => ["carrick-ladder a_crash_after_a_halt_counts" says "passes, and should stop"];
+    /// What a CPU was told before it began is wiped out when it begins. That takes a quick waker, so the mistake
+    /// waits there until one has come.
+    AnEarlyWakeIsLost => ["carrick-ladder a_crash_after_a_halt_counts" says "passes, and should stop"];
     /// One CPU says that all is well, and nobody looks at what the others said.
     OneDoneIsEnough => ["carrick-ladder whatever_isnt_done_is_the_result"
         says "one CPU hid what another said"];
@@ -30,6 +33,9 @@ carrick_wire::mistakes! {
     /// Of two flushes that overlap, whichever ends last says what a CPU finds.
     AnOldFlushBringsItBack => ["carrick-ladder a_flush_is_for_what_changed_before_it"
         says "an old flush brought back an old page"];
+    /// A flush that ends after a new page was published, and began before, says that nothing is there.
+    AFlushTakesAwayANewPage => ["carrick-ladder a_flush_that_began_earlier_leaves_a_new_page"
+        says "a page has gone that is there for everybody"];
     /// A CPU looks at an entry only when a program uses the page.
     NobodyLooksAhead => ["carrick-ladder a_cpu_may_look_before_a_page_is_used"
         says "didn't look before it used the page"];

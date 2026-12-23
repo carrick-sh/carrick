@@ -225,6 +225,38 @@ fn a_flush_is_for_what_changed_before_it() {
     })
 }
 
+/// Two flushes overlap, and once the first is over, somebody puts a new page there. The other has seen that
+/// nothing was there, and mustn't say so when it ends. On a real CPU, whoever finds nothing remembers nothing.
+#[test]
+fn a_flush_that_began_earlier_leaves_a_new_page() {
+    alone("a_flush_that_began_earlier_leaves_a_new_page", || {
+        Fake::run(setup(1), |_, at, _| {
+            let [one, two, _] = numbered(at);
+            let here = va(0x1000);
+            // The second time, no CPU has had the space before the page is there.
+            for new in [false, true] {
+                let space = Space::new(at);
+                space.show(at, here, Entry::Page(one, READ));
+                if !new {
+                    space.activate();
+                    assert_eq!(load(here), Ok(ONE))
+                }
+                space.map(at, here, Entry::Absent);
+                let first = space.start_flush(here);
+                let second = space.start_flush(here);
+                first.wait();
+                space.show(at, here, Entry::Page(two, READ));
+                space.activate();
+                let why = "a page has gone that is there for everybody";
+                assert_eq!(load(here), Ok(TWO), "{why}");
+                second.wait();
+                assert_eq!(load(here), Ok(TWO), "{why}");
+                FakeCpu::activate_kernel()
+            }
+        });
+    })
+}
+
 /// So a page that nobody has used yet needs a flush like any other. But as long as no CPU has had the space,
 /// nobody can have looked.
 #[test]
@@ -258,7 +290,8 @@ fn a_cpu_may_look_before_a_page_is_used() {
     })
 }
 
-/// A copy that began before the flush is over when `wait` returns. So the old page may be used again.
+/// A copy that began before the flush is over when `wait` returns. So the old page may be used again. Each copy
+/// stops for a moment when it has found the page, so a flush that doesn't wait is over by then.
 #[test]
 fn nobody_is_left_in_an_old_page() {
     alone("nobody_is_left_in_an_old_page", || {
@@ -272,6 +305,7 @@ fn nobody_is_left_in_an_old_page() {
         static COPIES: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
         let both = Barrier::new(2);
         Fake::run(setup(2), |cpu, at, _| {
+            FakeCpu::dawdle();
             if cpu == CpuId(0) {
                 // With the number of the last copy that may have used it.
                 let mut pages = [0; 3].map(|last| (frame(at), last));
