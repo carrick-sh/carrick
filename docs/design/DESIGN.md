@@ -767,7 +767,7 @@ The sizes help us share out the work. No slice stops or closes because of one.
 
 Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which the census never saw. They belong to slice 2, too. Any other call that isn't in the table gets its slice when the first program needs it. **A name alone isn't enough to sort by,** because some calls come in stages: `clone` makes threads from slice 4 on, handlers run and `poll` waits from slice 5 on, and `fcntl` locks records from slice 7 on.
 
-**The old carrick's Linux test programs,** 564 in `conformance-probes/` on `main`, are sorted by slice in #4438. **From slice 2 on, a slice names its programs from that table before its code is written,** with fresh records from real Linux on both CPUs, and it closes only when all of them pass. A program is in a slice's list and must pass, or it isn't in the list. There is no list of known gaps.
+**The old carrick's Linux test programs,** 564 in `conformance-probes/` on `old`, are sorted by slice in #4438. **From slice 2 on, a slice names its programs from that table before its code is written,** with fresh records from real Linux on both CPUs, and it closes only when all of them pass. A program is in a slice's list and must pass, or it isn't in the list. There is no list of known gaps.
 
 - **The records are taken as carrick will run the program:** as process 1 of its own PID namespace, because eight programs answer differently there; with `/dev/null` as standard input; with files that root really owns, on a read-only root until slice 6; and with fixed limits.
 - **No vDSO, until a timed program needs one.** Every C library falls back to the system call when there is none. Slice 4 brings the clocks and measures: if clock calls alone put one of its timed programs over twice Docker's time, it builds the vDSO, and says so. Until then the seven programs that look for one are under "later", in no slice's list.
@@ -891,11 +891,11 @@ Pull requests install from a recorded copy of the package mirror, so that somebo
 **Not there yet.** The runner of the mistakes can't pick a lane's before L1, so until then every pull request plants all of them, which takes about 6 minutes. The job `miri` alone takes about 20, and L1 splits it.
 
 - **A batch that fails is split.** Its parts run again by themselves. The healthy pieces land without the one that failed. That one goes back to its lane, and whatever needs it waits.
-- **`next` is always green.** No baseline, no list of known failures. A required lane that didn't run is red. Each run includes one program that must fail, and a list of programs that must have run.
+- **`main` is always green.** No baseline, no list of known failures. A required lane that didn't run is red. Each run includes one program that must fail, and a list of programs that must have run.
 - **Linux first.** A program that has never run on real Linux can't be merged as a test.
 - **A verdict never comes from a clock,** except the comparison with Docker when a slice closes. The idle check names a hang.
 - **One script for the lints,** `scripts/lint.sh`, the same here and in CI (3.1). The tree has no findings.
-- **The m4 answers with a status, `mac-m4`,** on every head of `next` and of a slice branch. It counts the tests that ran. No test ran is a failure.
+- **The m4 answers with a status, `mac-m4`,** on every head of `main` and of a slice branch. It counts the tests that ran. No test ran is a failure.
 - **One mechanism per pull request,** with the program it makes pass.
 - **Planted mistakes stay in the tree.** Each is a hook in the code, and names the test that must catch it. They exist only in a build with `--cfg carrick_planted`, for hosted crates, loom models and bare guests alike. A pull request plants its lane's: those in the code that it owns, and those that its tests must catch, because a test can lose what it caught when only the test changes. If it touches another lane's files, it plants that lane's too. Every landing plants all of them.
 - **Code checks its own invariants in test builds,** when it lets go of its lock. Then a test only has to cause trouble.
@@ -993,7 +993,7 @@ The owner approved this design on 2026-12-22. The charter records each decision.
 | 10 | **At most twice Docker's time,** on KVM and the Mac. Counts block every change, and times block the close of a slice | I had only a few limits, for single programs |
 | 11 | **Soft CPUs finish the proof inside a limit,** set from measurements | I proposed under 10 times native for calls |
 | 12 | **NUMBER, BYTES, STACK and CLEAN** join the rules, and tools catch the habits of 3.1 | new |
-| 13 | **Pull requests start from `next` and never stack.** At most four builders at a time | I had planned seven at once |
+| 13 | **Pull requests start from `main` and never stack.** At most four builders at a time | I had planned seven at once |
 | 14 | **macOS 15 stays the promise,** though we have tested only macOS 27 on an M4 | I had asked whether to narrow it |
 | 15 | **Slice 9 decides** how live folders and the speed target fit together | I had asked now |
 

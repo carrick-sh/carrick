@@ -2,7 +2,7 @@ name: checks
 
 on:
   pull_request:
-    branches: [next, 'slice*/**']
+    branches: [main, next, 'slice*/**']
 
 permissions:
   contents: read
