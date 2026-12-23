@@ -379,7 +379,12 @@ impl<S: Sys> Front<S> {
         )]
         // SAFETY: a frame each. The set keeps the old one, and nobody else has the new one.
         unsafe {
-            S::A::window(old).copy_to_nonoverlapping(S::A::window(new.frame()), PAGE)
+            let bytes = if wrong!(ACopyIsHalfAPage) {
+                PAGE / 2
+            } else {
+                PAGE
+            };
+            S::A::window(old).copy_to_nonoverlapping(S::A::window(new.frame()), bytes)
         };
         S::count(Count::PageCopied);
         // Before any entry says that it may run.
@@ -710,34 +715,48 @@ impl<S: Sys> Space<S> {
         me: &Current<'_, S>,
     ) -> Result<Ref<Space<S>>, NoFork> {
         let new = Space::new(at)?;
-        let theirs = self.layout.write(at, me, |layout, at| {
-            let mut old = Shootdown::new(self);
-            if wrong!(ForkLowersFirst) {
-                self.freeze(at, layout, &mut old);
-                old.release(at)
-            }
-            let (theirs, sets) = layout.like_this(at)?;
-            self.freeze(at, layout, &mut old);
-            if wrong!(ForkDoesntFlush) {
-                old.pretend()
-            } else {
-                old.release(at)
-            }
-            let mut next = null();
-            while let Some((set, (ours, new))) = sets.starting_at(&next) {
-                if !wrong!(ChildGetsEmptyPages) {
-                    ours.share(at, new)
-                }
-                next = set.wrapping_byte_add(1)
-            }
-            if cfg!(debug_assertions) {
-                self.audit(at, layout)
-            }
-            Ok::<_, NoMemory>(theirs)
-        })?;
+        // Alone, until every CPU has flushed. A second fork would find nothing to flush, and share pages that a CPU may
+        // still write to.
+        let theirs = if wrong!(ForksGoTogether) {
+            self.layout
+                .read(at, me, |layout, at| self.share_all(at, layout))
+        } else {
+            self.layout
+                .write(at, me, |layout, at| self.share_all(at, layout))
+        }?;
         // Nobody else has it yet.
         new.layout.write(at, me, |layout, _| *layout = theirs);
         Ok(new)
+    }
+    /// The mappings of a new space, which has all our pages too. If it fails, nothing has changed.
+    fn share_all(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        layout: &Layout<S>,
+    ) -> Result<Layout<S>, NoMemory> {
+        let mut old = Shootdown::new(self);
+        if wrong!(ForkLowersFirst) {
+            self.freeze(at, layout, &mut old);
+            old.release(at)
+        }
+        let (theirs, sets) = layout.like_this(at)?;
+        self.freeze(at, layout, &mut old);
+        if wrong!(ForkDoesntFlush) {
+            old.pretend()
+        } else {
+            old.release(at)
+        }
+        let mut next = null();
+        while let Some((set, (ours, new))) = sets.starting_at(&next) {
+            if !wrong!(ChildGetsEmptyPages) {
+                ours.share(at, new)
+            }
+            next = set.wrapping_byte_add(1)
+        }
+        if cfg!(debug_assertions) {
+            self.audit(at, layout)
+        }
+        Ok(theirs)
     }
     /// No entry allows a write to a page that anybody else has.
     fn audit(&self, at: &mut At<'_, LayoutL>, layout: &Layout<S>) {

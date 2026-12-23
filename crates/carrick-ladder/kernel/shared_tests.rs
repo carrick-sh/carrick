@@ -11,10 +11,13 @@ use carrick_bare::Meeting;
 use carrick_ladder::one_each::{Cpu, OneEach, Place};
 use carrick_mem::{AccessError, NoFork, Ref};
 use carrick_wire::Count;
-use core::sync::atomic::{
-    AtomicU32,
-    Ordering::{Acquire, SeqCst},
-    fence,
+use core::{
+    array,
+    sync::atomic::{
+        AtomicU32,
+        Ordering::{Acquire, SeqCst},
+        fence,
+    },
 };
 
 /// False if `test` isn't in this file.
@@ -33,6 +36,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         }
         "a_status_goes_into_a_shared_page" => a_status_goes_into_a_shared_page(cx),
         "a_fork_beside_a_writer" => a_fork_beside_a_writer(cx),
+        "two_forks_of_one_space" => two_forks_of_one_space(cx),
         "two_cpus_break_one_page" => two_cpus_break_one_page(cx),
         "a_reader_never_sees_the_old_page" => a_reader_never_sees_the_old_page(cx),
         "an_old_page_goes_after_the_flush" => an_old_page_goes_after_the_flush(cx),
@@ -145,31 +149,57 @@ pub fn a_child_sees_what_was_there(cx: &mut Cx) {
         cx.round_done()
     }
 }
-/// First the parent writes and then the child, or the other way round. And both still share what nobody has
-/// written to.
+/// Piece `n` of a page that is full of marks. No two of them are alike, and none begins with a small number.
+fn marks(n: usize) -> [u8; 256] {
+    array::from_fn(|byte| (100 + n + byte) as u8)
+}
+const PIECES: usize = PAGE / 256;
+fn piece_of(page: usize, n: usize) -> u64 {
+    place(page).get() + (n * 256) as u64
+}
+/// First the parent writes and then the child, or the other way round. Each keeps all other bytes of the page, and both
+/// still share what nobody has written to.
 pub fn both_write_and_neither_sees_it(cx: &mut Cx) {
     const PAGES: [usize; 3] = [0, 1, 2];
+    let [mark, ..] = marks(0);
+    let look = |cx: &mut Cx, space: &Space, wrote: u8| {
+        let was = see(cx, space, PAGES);
+        let want = [wrote, mark, mark];
+        assert_eq!(was, want, "one of them sees what the other wrote");
+        for (page, first) in PAGES.into_iter().zip(want) {
+            for n in 0..PIECES {
+                let (mut was, mut want) = ([0; 256], marks(n));
+                get(cx, space, piece_of(page, n), &mut was).expect("it may be read");
+                if n == 0 {
+                    want[0] = first
+                }
+                assert!(was == want, "bytes of page {page} got lost, in piece {n}")
+            }
+        }
+    };
     for round in 0..cx.rounds() {
         let parent = Active::own(cx).leave();
         let child = Active::with(cx, &parent, |cx, space| {
             map(cx, space, Some(place(0)), PAGES.len(), WRITE).expect("room");
             for page in PAGES {
-                write(cx, space, place(page), 1).expect("it may be written");
+                for n in 0..PIECES {
+                    put(cx, space, piece_of(page, n), &mut marks(n)).expect("it may be written")
+                }
             }
             fork(cx, space)
         });
-        let mut turns = [(&parent, 2, [2, 1, 1]), (&child, 3, [3, 1, 1])];
+        let mut turns = [(&parent, 2), (&child, 3)];
         if round % 2 == 1 {
             turns.reverse()
         }
-        for (space, byte, _) in turns {
+        for (space, byte) in turns {
             Active::with(cx, space, |cx, space| {
-                write(cx, space, place(0), byte).expect("it may be written")
-            });
+                write(cx, space, place(0), byte).expect("it may be written");
+                look(cx, space, byte)
+            })
         }
-        for (space, _, want) in turns {
-            let was = Active::with(cx, space, |cx, space| see(cx, space, PAGES));
-            assert_eq!(was, want, "one of them sees what the other wrote")
+        for (space, byte) in turns {
+            Active::with(cx, space, |cx, space| look(cx, space, byte))
         }
         drop((parent, child));
         cx.drain();
@@ -592,6 +622,58 @@ fn a_fork_beside_a_writer(cx: &mut Cx) {
         assert_eq!(see(cx, &space), 4, "a write got lost");
         drop(child);
         cx.drain();
+        cx.round_done()
+    }
+}
+/// Two threads of one program fork at once. When the second one comes, the first has taken away everybody's right to
+/// write, and is only about to flush. So the second finds nothing to flush, but its own CPU may still write. It has to
+/// wait.
+fn two_forks_of_one_space(cx: &mut Cx) {
+    static FLUSH: Meeting = Meeting::new("a second fork comes when the first is about to flush");
+    assert_eq!(cx.cpus, 2, "each has a part of its own");
+    let space = Active::shared(cx).leave();
+    let at = place(0);
+    let mut stays = (cx.cpu.0 == 0).then(|| FLUSH.stays(cx.rounds()));
+    let mut comes = (cx.cpu.0 == 1).then(|| FLUSH.comes(cx.rounds()));
+    for _ in 0..cx.rounds() {
+        let child = Active::with(cx, &space, |cx, space| {
+            if stays.is_some() {
+                map(cx, space, Some(at), 1, WRITE).expect("room");
+            }
+            cx.meet();
+            if comes.is_some() {
+                // So it remembers that it may.
+                write(cx, space, at, 1).expect("it may be written");
+            }
+            cx.meet();
+            let mut child = None;
+            if let Some(flush) = &mut stays {
+                let there = Place::Counts(Count::Flush);
+                child = OneEach::during(there, &mut || flush.stay(), || Some(fork(cx, space)))
+            }
+            if let Some(flush) = &mut comes {
+                flush.wait();
+                let mut waited = false;
+                let mut come = || {
+                    waited = true;
+                    flush.come()
+                };
+                child = OneEach::during(Place::HasToWait, &mut come, || Some(fork(cx, space)));
+                let dared = dares(at, 2);
+                assert!(!dared, "a thread writes to a page that its child has");
+                assert!(waited, "a fork begins when another one is about to flush")
+            }
+            cx.meet();
+            write(cx, space, at, 3).expect("it may be written");
+            cx.meet();
+            child.expect("each has forked")
+        });
+        let was = eight(cx, &child)[0];
+        assert_eq!(was, 1, "a child sees what came after the fork");
+        assert_eq!(eight(cx, &space)[0], 3, "a write got lost");
+        drop(child);
+        cx.drain();
+        cx.meet();
         cx.round_done()
     }
 }

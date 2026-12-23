@@ -127,6 +127,7 @@ mod rows {
         a_child_writes_from_a_page_it_never_touched: 20;
         a_status_goes_into_a_shared_page: 100;
         a_fork_beside_a_writer: 100;
+        two_forks_of_one_space: 100;
         two_cpus_break_one_page: 100;
         a_reader_never_sees_the_old_page: 100;
         parent_and_child_write_at_once: 100;

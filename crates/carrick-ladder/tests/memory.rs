@@ -189,6 +189,10 @@ fn a_fork_beside_a_writer() {
     passes("a_fork_beside_a_writer", 5_000);
 }
 #[test]
+fn two_forks_of_one_space() {
+    passes("two_forks_of_one_space", 5_000);
+}
+#[test]
 fn two_cpus_break_one_page() {
     passes("two_cpus_break_one_page", 5_000);
 }

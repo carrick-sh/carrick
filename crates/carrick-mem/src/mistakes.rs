@@ -96,6 +96,8 @@ carrick_wire::mistakes! {
         says "one of them sees what the other wrote"];
     /// The last one that has a page copies it, for nobody.
     LastHolderCopies => ["carrick-ladder rows::the_last_one_keeps_the_page" says "it was the last one's"];
+    /// Whoever writes to a shared page gets only a part of it.
+    ACopyIsHalfAPage => ["carrick-ladder rows::both_write_and_neither_sees_it" says "bytes of page 0 got lost"];
     /// Whoever keeps its page may write to it again, and the CPUs aren't told.
     RaisedRightDoesntFlush => ["carrick-ladder rows::the_last_one_keeps_the_page"
         says "a fault that never ends"];
@@ -124,6 +126,9 @@ carrick_wire::mistakes! {
     /// No CPU hears that it may not write any more, because the page has two owners now.
     ForkDoesntFlush => ["carrick-ladder rows::a_fork_beside_a_writer"
         says "the child sees what came after the fork"];
+    /// Two threads fork at once. The second finds nothing to flush, and doesn't wait until the first has.
+    ForksGoTogether => ["carrick-ladder rows::two_forks_of_one_space"
+        says "a thread writes to a page that its child has"];
     /// Whoever repairs a page only keeps the mappings from changing, and not the other repairs.
     BreaksBesideAnother => ["carrick-ladder rows::two_cpus_break_one_page"
         says "copies of one page"];

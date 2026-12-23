@@ -96,6 +96,7 @@ pub const MEMORY: &[TestSpec] = &[
     each_cpu("a_child_writes_from_a_page_it_never_touched"),
     each_cpu("a_status_goes_into_a_shared_page"),
     each_cpu("a_fork_beside_a_writer"),
+    each_cpu("two_forks_of_one_space"),
     each_cpu("two_cpus_break_one_page"),
     each_cpu("a_reader_never_sees_the_old_page"),
     each_cpu("an_old_page_goes_after_the_flush"),
