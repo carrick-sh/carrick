@@ -23,9 +23,10 @@ carrick_wire::mistakes! {
     /// Nobody asks whether looking for a message could come before it was sent. 0.7.3 had this one.
     LookingIsNoStep => ["loom whoever_only_looks_for_a_message_can_find_one_or_none"
         says "try_recv: only {"];
-    /// A `compare_exchange` that fails sees only the newest value. 0.7.3 had this one.
-    FailureSeesTheNewest => ["loom a_compare_exchange_that_fails_may_see_an_old_value"
-        says "compare_exchange: the model doesn't reach [["];
+    /// A `compare_exchange` that fails can't see a value that a read-modify-write has taken, although it
+    /// takes nothing itself. In 0.7.3 it saw only the newest.
+    FailureSeesNoTakenValue => ["loom a_compare_exchange_that_fails_may_see_an_old_value"
+        says "beside a fetch_add: the model doesn't reach [[0, 10, 1]]"];
     /// One that succeeds takes only the newest value. 0.7.3 had this one.
     ReadModifyWriteTakesTheNewest => ["loom a_read_modify_write_may_take_an_old_value"
         says "load, swap: the model doesn't reach [[0, 10, 1]]"];
