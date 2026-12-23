@@ -20,12 +20,10 @@ use carrick_wire::{
     SlotId, SlotTable, Span, index, wrong,
 };
 use std::{
-    any::Any,
     collections::TryReserveError,
     hint, io,
-    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, Mutex, OnceLock, PoisonError, RwLock,
+        Arc, Mutex, OnceLock, PoisonError, RwLock, Weak,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -46,26 +44,33 @@ pub(crate) struct Link {
     wire: OnceLock<Arc<Wire>>,
 }
 impl Link {
-    pub fn new(board: Arc<Board>) -> Link {
-        Link {
-            board,
-            wire: OnceLock::new(),
-        }
+    /// With its board, whose threads tell it if they panic. That doesn't keep it: once it has gone, nobody waits for
+    /// anything any more.
+    pub fn new(cpus: u32) -> Arc<Link> {
+        Arc::new_cyclic(|link: &Weak<Link>| {
+            let link = link.clone();
+            let alarm = Arc::new(move |why| {
+                if let Some(link) = link.upgrade() {
+                    link.fail(why)
+                }
+            });
+            Link {
+                board: Arc::new(Board::new(cpus, alarm)),
+                wire: OnceLock::new(),
+            }
+        })
+    }
+    pub fn board(&self) -> &Arc<Board> {
+        &self.board
     }
     /// Once, before any CPU runs.
     pub fn connect(&self, vm: Arc<Vm>, record: BootRecord) {
         self.wire.get_or_init(|| Arc::new(Wire::new(vm, record)));
     }
-    /// One CPU's whole life, on its own thread. However it ends, somebody hears of it.
+    /// One CPU's whole life, on its own thread. [`Link::left`] comes after it.
     pub fn run(&self, vm: Arc<Vm>, roster: &Arc<Roster>, seat: Seat, entry: &EntryState) {
-        let id = seat.id();
         let on_stop = |cpu: &mut <Vm as Backend>::Cpu, stop| self.on_stop(cpu, stop);
-        let life = || run_cpu(vm, roster.clone(), seat, entry, &on_stop);
-        if let Err(panic) = catch_unwind(AssertUnwindSafe(life)) {
-            let why = words(panic.as_ref());
-            self.fail(format!("the thread of CPU {} panicked: {why}", id.0));
-        }
-        self.left(roster);
+        run_cpu(vm, roster.clone(), seat, entry, &on_stop);
     }
     fn on_stop(&self, cpu: &mut <Vm as Backend>::Cpu, stop: Stop) -> Next {
         self.board.count_stop();
@@ -221,13 +226,6 @@ impl Bell for Link {
         self.fail(format!("the kernel on CPU {} never stops sending", cpu.0));
     }
 }
-/// What a panic says, if it says anything.
-pub(crate) fn words(panic: &(dyn Any + Send)) -> &str {
-    let text = panic.downcast_ref::<String>().map(String::as_str);
-    text.or_else(|| panic.downcast_ref::<&str>().copied())
-        .unwrap_or("it didn't say why")
-}
-
 /// The hypervisor's side of the machine.
 enum Hypervisor {
     Here(Arc<Vm>),
@@ -521,6 +519,12 @@ pub(crate) mod fake {
             let there = self.0.bytes(Span { at, len }).unwrap();
             there.fill([bytes, &[]]).unwrap();
             there
+        }
+        /// They lie before its memory. The host looks at that when the kernel sends them, and never later. So
+        /// whoever copies these panics.
+        pub fn no_bytes(&self) -> GuestBuf {
+            let (at, len) = (Gpa(0), 4);
+            GuestBuf::of(self.0.ram.clone(), Span { at, len })
         }
         /// What the host has sent, if the first bytes are where the kernel wants its next command.
         pub fn command(&self) -> Command {

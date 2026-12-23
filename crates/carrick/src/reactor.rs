@@ -13,7 +13,7 @@
 //! the other it learns from [`Known`].
 use crate::{
     link::{GuestBuf, ReplyTo},
-    threads,
+    threads::{self, Alarm},
 };
 use carrick_wire::{HostError, Reply, wrong};
 use std::{
@@ -103,10 +103,36 @@ enum Ask {
 struct Errand {
     /// Without bytes, the kernel uses this stream no more.
     from: Option<GuestBuf>,
-    reply: ReplyTo,
+    /// Until it's answered.
+    reply: Option<ReplyTo>,
+    known: Arc<Known>,
+}
+impl Errand {
+    fn answer(mut self, done: Reply) {
+        if done.error.is_some() {
+            self.is_lost();
+        }
+        if let Some(reply) = self.reply.take() {
+            reply.send(done);
+        }
+    }
+    /// Before the kernel hears of it, and can say that the program is over.
+    fn is_lost(&self) {
+        if !wrong!(LostInSilence) {
+            self.known.lost.store(true, Relaxed);
+        }
+    }
+}
+/// Nobody will do it any more, because the thread has gone. The kernel hears of that from the [`ReplyTo`].
+impl Drop for Errand {
+    fn drop(&mut self) {
+        if self.reply.is_some() && self.from.is_some() && !wrong!(DroppedInSilence) {
+            self.is_lost();
+        }
+    }
 }
 impl Reactor {
-    pub fn start() -> io::Result<(Arc<Reactor>, JoinHandle<()>)> {
+    pub fn start(alarm: &Alarm) -> io::Result<(Arc<Reactor>, JoinHandle<()>)> {
         let (asks, asked) = mpsc::channel();
         let (wake, woken) = Wake::new()?;
         let desk = Desk {
@@ -114,16 +140,19 @@ impl Reactor {
             woken,
             lines: Vec::new(),
         };
-        let thread = threads::spawn("carrick pipes".into(), move || desk.run())?;
+        let thread = threads::spawn("carrick pipes".into(), alarm, desk, Desk::run, drop)?;
         Ok((Arc::new(Reactor { asks, wake }), thread))
     }
     pub fn send(&self, to: Arc<Near>, from: GuestBuf, reply: ReplyTo) {
-        let from = Some(from);
-        self.ask(Ask::Do(to, Errand { from, reply }));
+        self.put(to, Some(from), reply);
     }
     /// The answer comes after those to all that was sent before, and none of them waits for the reader any more.
     pub fn close(&self, to: Arc<Near>, reply: ReplyTo) {
-        self.ask(Ask::Do(to, Errand { from: None, reply }));
+        self.put(to, None, reply);
+    }
+    fn put(&self, to: Arc<Near>, from: Option<GuestBuf>, reply: ReplyTo) {
+        let (reply, known) = (Some(reply), to.known.clone());
+        self.ask(Ask::Do(to, Errand { from, reply, known }));
     }
     /// From now on, this pipe takes what fits, and refuses the rest.
     pub fn let_go(&self, of: &Known) {
@@ -154,7 +183,7 @@ struct Line {
     errands: VecDeque<Errand>,
 }
 impl Desk {
-    fn run(mut self) {
+    fn run(&mut self) {
         let mut bytes = Vec::new();
         loop {
             if !wrong!(LooksBeforeItEmpties) {
@@ -217,12 +246,8 @@ impl Line {
             } else {
                 refused(HostError::Closed)
             };
-            if done.error.is_some() && !wrong!(LostInSilence) {
-                // Before the kernel hears of it, and can say that the program is over.
-                known.lost.store(true, Relaxed);
-            }
-            if let Some(Errand { reply, .. }) = self.errands.pop_front() {
-                reply.send(done);
+            if let Some(errand) = self.errands.pop_front() {
+                errand.answer(done);
             }
         }
         false
@@ -357,8 +382,11 @@ mod tests {
         thread: JoinHandle<()>,
     }
     fn pipes() -> Pipes {
+        pipes_with(threads::no_alarm())
+    }
+    fn pipes_with(alarm: Alarm) -> Pipes {
         let kernel = Kernel::new();
-        let (reactor, thread) = Reactor::start().unwrap();
+        let (reactor, thread) = Reactor::start(&alarm).unwrap();
         Pipes {
             kernel,
             reactor,
@@ -528,6 +556,46 @@ mod tests {
         reader.read_to_end(&mut all).unwrap();
         assert_eq!(all.len(), there);
         assert_eq!(pipes.kernel.hears(), (1, 0, CLOSED));
+    }
+    /// The thread panics, with something for another pipe still to write. The machine hears of that before the kernel
+    /// has any answer, and whoever reads either pipe hears that something is missing. So it is for all that comes later.
+    #[test]
+    fn a_panic_loses_nothing_in_silence() {
+        let (tell, hears) = mpsc::channel();
+        let (goes, waits) = mpsc::channel::<()>();
+        let waits = std::sync::Mutex::new(waits);
+        let pipes = pipes_with(Arc::new(move |why| {
+            tell.send(why).unwrap();
+            waits.lock().unwrap().recv().unwrap();
+        }));
+        let ((full, mut reader), (other, _)) = (pipe(), pipe());
+        let there = pipes.fill(&full);
+        pipes.send(&full, 1, b"it waits");
+        let (none, reply) = (pipes.kernel.no_bytes(), pipes.kernel.reply_to(2));
+        pipes.reactor.send(other.clone(), none, reply);
+        let why = hears.recv_timeout(Duration::from_secs(20));
+        let why = why.expect("nobody hears of the panic");
+        assert!(
+            why.starts_with("the thread carrick pipes panicked: "),
+            "{why}"
+        );
+        let early = pipes.kernel.hears_within(Duration::from_millis(50));
+        assert_eq!(early, None, "the kernel goes on before the machine stops");
+        goes.send(()).unwrap();
+
+        const NOBODY: Option<HostError> = Some(HostError::Unanswered);
+        let mut both = [pipes.kernel.hears(), pipes.kernel.hears()];
+        both.sort_by_key(|(slot, ..)| *slot);
+        assert_eq!(both, [(1, 0, NOBODY), (2, 0, NOBODY)]);
+        let lost = [&full, &other].map(|near| near.known.has_lost());
+        assert_eq!(lost, [true; 2], "nobody says that it is lost");
+        let (late, _reader) = pipe();
+        pipes.send(&late, 3, b"too late");
+        assert_eq!(pipes.kernel.hears(), (3, 0, NOBODY));
+        assert!(late.known.has_lost(), "nobody says that it is lost");
+        pipes.thread.join().unwrap();
+        drop(full);
+        assert_eq!(reader.read_to_end(&mut Vec::new()).unwrap(), there);
     }
     /// They may say why it broke. The thread sleeps when they come, and the end comes right behind them.
     #[test]

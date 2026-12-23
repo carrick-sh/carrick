@@ -4,11 +4,12 @@
 //! program writes has a lock of its own.
 use crate::{
     Error, Kept, LaunchSpec, Lent, Stdio,
-    link::{Bad, GuestBuf, ReplyTo, words},
+    link::{Bad, GuestBuf, ReplyTo},
     lock,
     question::{Ended, Question},
     reactor::{Known, Near, Reactor, Wake, Woken, refused},
     stdio::{Desk, Lenders, are_one},
+    threads::{Alarm, words},
 };
 use carrick_machine::{CpuError, CpuId, Crash, RegisterFile, Wreck};
 use carrick_wire::{
@@ -30,6 +31,8 @@ use std::{
 pub(crate) struct Board {
     now: Mutex<Now>,
     changed: Condvar,
+    /// For each thread of the machine.
+    alarm: Alarm,
 }
 struct Now {
     /// The kernel's [`NextCommand`](carrick_wire::Request::NextCommand). It keeps one out all the time.
@@ -266,7 +269,7 @@ pub(crate) const TAKEN: Reply = Reply {
 };
 
 impl Board {
-    pub fn new(cpus: u32) -> Board {
+    pub fn new(cpus: u32, alarm: Alarm) -> Board {
         Board {
             now: Mutex::new(Now {
                 asking: None,
@@ -289,7 +292,11 @@ impl Board {
                 stops: 0,
             }),
             changed: Condvar::new(),
+            alarm,
         }
+    }
+    pub fn alarm(&self) -> &Alarm {
+        &self.alarm
     }
     fn now(&self) -> MutexGuard<'_, Now> {
         lock(&self.now)
@@ -347,7 +354,7 @@ impl Board {
             if spec.payload.len() > most {
                 return Some(Err(Error::TooBig { most }));
             }
-            let (launched, command) = match now.launch(spec, fresh.take()?) {
+            let (launched, command) = match now.launch(spec, fresh.take()?, &self.alarm) {
                 Ok(new) => new,
                 // The kernel goes on asking.
                 Err(why) => return Some(Err(why)),
@@ -509,6 +516,7 @@ impl Now {
         &mut self,
         spec: &LaunchSpec,
         fresh: [Fresh; 2],
+        alarm: &Alarm,
     ) -> Result<(Launched, Command), Error> {
         let next = |last: &mut u32| -> Result<u32, Error> {
             let all_used = || Error::Host(io::Error::other("this machine has started too much"));
@@ -535,10 +543,10 @@ impl Now {
                 }
                 Fresh::Pipe(near, reader) => {
                     *theirs = Theirs::Pipe(Some(reader), near.known.clone());
-                    To::Thread(Way::Pipe(self.reactor()?, Arc::new(near)))
+                    To::Thread(Way::Pipe(self.reactor(alarm)?, Arc::new(near)))
                 }
                 Fresh::Lent(lent, file) => {
-                    let desk = self.lenders.desk(lent).map_err(Error::Host)?;
+                    let desk = self.lenders.desk(lent, alarm).map_err(Error::Host)?;
                     To::Thread(Way::Lent(desk, Arc::new(file)))
                 }
             };
@@ -570,11 +578,11 @@ impl Now {
         self.jobs.insert(job.0, new);
         Ok(((job, theirs), command))
     }
-    fn reactor(&mut self) -> Result<Arc<Reactor>, Error> {
+    fn reactor(&mut self, alarm: &Alarm) -> Result<Arc<Reactor>, Error> {
         if let Some((reactor, _)) = &self.reactor {
             return Ok(reactor.clone());
         }
-        let new = Reactor::start().map_err(Error::Host)?;
+        let new = Reactor::start(alarm).map_err(Error::Host)?;
         Ok(self.reactor.insert(new).0.clone())
     }
     fn has_failed(&self) -> bool {
@@ -730,6 +738,21 @@ impl Board {
     pub fn use_up_the_numbers(&self) {
         self.now().last_job = u32::MAX;
     }
+    /// The thread for the pipes panics, or the one for what we lend: these bytes aren't in any RAM.
+    pub fn break_the_thread(&self, of: Option<Lent>) {
+        let way = match of {
+            None => {
+                let (near, _) = Near::new().unwrap();
+                Way::Pipe(self.now().reactor(&self.alarm).unwrap(), Arc::new(near))
+            }
+            Some(lent) => {
+                let desk = self.now().lenders.desk(lent, &self.alarm).unwrap();
+                Way::Lent(desk, Arc::new(lent.file().unwrap()))
+            }
+        };
+        let kernel = crate::link::fake::Kernel::new();
+        way.send(kernel.no_bytes(), kernel.reply_to(1));
+    }
     /// Lets go of the kernel's question without a word.
     pub fn drop_the_question(&self) {
         let asked = self.now().asking.take();
@@ -793,22 +816,6 @@ impl Board {
     /// their pipes.
     pub fn end(&self, no_cpu: Option<(CpuId, CpuError)>, crashes: Vec<Crash>) {
         let mut now = self.now();
-        let registers = take(&mut now.registers);
-        let wreck = |why| {
-            Over::Wreck(Arc::new(Wreck {
-                why,
-                crashes,
-                registers,
-            }))
-        };
-        // They stay, in case we panic and come again.
-        let over = match (now.fault.clone(), no_cpu, now.late.clone()) {
-            (Some(why), _, _) => wreck(why),
-            (None, Some((cpu, CpuError(why))), _) => Over::NoCpu(cpu, why),
-            (None, None, Some(late)) => wreck(late),
-            (None, None, None) if now.stopping => Over::Stopped,
-            (None, None, None) => wreck("every CPU has left, and nobody said why".into()),
-        };
         // Without this, nothing starts any more. Its answer isn't among the last words: nobody waits for that.
         let asking = now.asking.take();
         if !wrong!(TheEndLetsGoOfNobody) {
@@ -833,6 +840,22 @@ impl Board {
         }
 
         let mut now = self.now();
+        let registers = take(&mut now.registers);
+        let wreck = |why| {
+            Over::Wreck(Arc::new(Wreck {
+                why,
+                crashes,
+                registers,
+            }))
+        };
+        // They stay, in case we panic and come again. The thread for the pipes may have panicked just now.
+        let over = match (now.fault.clone(), no_cpu, now.late.clone()) {
+            (Some(why), _, _) => wreck(why),
+            (None, Some((cpu, CpuError(why))), _) => Over::NoCpu(cpu, why),
+            (None, None, Some(late)) => wreck(late),
+            (None, None, None) if now.stopping => Over::Stopped,
+            (None, None, None) => wreck("every CPU has left, and nobody said why".into()),
+        };
         now.over.get_or_insert(over);
         let readers = now.jobs.values().filter_map(|job| job.reader.as_ref());
         if !wrong!(ReadersMissTheMachinesEnd) {
@@ -868,7 +891,7 @@ mod tests {
 
     /// With one program in it, that has been launched.
     fn board() -> Arc<Board> {
-        let board = Board::new(1);
+        let board = Board::new(1, crate::threads::no_alarm());
         let job = Job {
             state: State::Launched,
             wanted: true,
@@ -1001,7 +1024,7 @@ mod tests {
     fn full(board: &Board, kernel: &Kernel) -> (Arc<Known>, PipeReader) {
         let (near, reader) = Near::new().unwrap();
         let known = near.known.clone();
-        let way = Way::Pipe(board.now().reactor().unwrap(), Arc::new(near));
+        let way = Way::Pipe(board.now().reactor(&board.alarm).unwrap(), Arc::new(near));
         let much = kernel.bytes(1 << 20, &[b'x'; 1 << 20]);
         way.clone().send(much, kernel.reply_to(1));
         assert!(matches!(kernel.hears(), (1, 1.., None)));
@@ -1127,7 +1150,7 @@ mod tests {
         let (board, kernel) = (board(), Kernel::new());
         let (near, mut reader) = Near::new().unwrap();
         dont_block(&reader).unwrap();
-        let reactor = board.now().reactor().unwrap();
+        let reactor = board.now().reactor(&board.alarm).unwrap();
         let near = Arc::new(near);
         // It waits with its first answer, so it comes to the second only after that.
         let first = kernel.holds_up_answers();

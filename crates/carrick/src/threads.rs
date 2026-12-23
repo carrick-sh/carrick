@@ -1,17 +1,50 @@
 //! Threads of our own, in somebody else's process.
 use carrick_wire::wrong;
 use std::{
+    any::Any,
     io,
     mem::MaybeUninit,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
     thread::{Builder, JoinHandle},
 };
 
-/// Starts one that hears no signals, from its first moment on.
-pub(crate) fn spawn(
+/// Hears that one of a machine's threads has panicked, and ends the machine with these words. It doesn't keep the
+/// machine: a thread that hangs in a write has this too.
+pub(crate) type Alarm = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Starts one that hears no signals, from its first moment on. This is the only way to start one, so none of them
+/// panics without a word.
+///
+/// `life` may end in a panic. The machine hears of that first, and only then `last` lets go of whatever others wait
+/// for. The other way round, a program could go on with an answer that it should never have had.
+pub(crate) fn spawn<T: Send + 'static>(
     name: String,
-    life: impl FnOnce() + Send + 'static,
+    alarm: &Alarm,
+    mut its: T,
+    life: impl FnOnce(&mut T) + Send + 'static,
+    last: impl FnOnce(T) + Send + 'static,
 ) -> io::Result<JoinHandle<()>> {
-    deaf(|| Builder::new().name(name).spawn(life))?
+    let (who, alarm) = (name.clone(), alarm.clone());
+    let all = move || {
+        heard(&who, &alarm, || life(&mut its));
+        heard(&who, &alarm, || last(its));
+    };
+    deaf(|| Builder::new().name(name).spawn(all))?
+}
+fn heard(who: &str, alarm: &Alarm, step: impl FnOnce()) {
+    if wrong!(PanicsInSilence) {
+        return step();
+    }
+    if let Err(panic) = catch_unwind(AssertUnwindSafe(step)) {
+        alarm(format!("the thread {who} panicked: {}", words(&*panic)));
+    }
+}
+/// What a panic says, if it says anything.
+pub(crate) fn words(panic: &(dyn Any + Send)) -> &str {
+    let text = panic.downcast_ref::<String>().map(String::as_str);
+    text.or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("it didn't say why")
 }
 /// Whatever threads this starts, none of them hears a signal. So the embedder's handlers run on the embedder's
 /// threads.
@@ -62,6 +95,14 @@ fn mask(set: &libc::sigset_t) -> io::Result<libc::sigset_t> {
     }
 }
 
+/// For a test in which no thread panics.
+#[cfg(test)]
+pub(crate) fn no_alarm() -> Alarm {
+    Arc::new(|why| {
+        eprintln!("{why}");
+        std::process::abort()
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,8 +126,9 @@ mod tests {
     fn a_thread_hears_only_of_its_own_mistakes() {
         let before = blocked();
         let (tell, hear) = mpsc::channel();
-        let life = move || tell.send(blocked()).unwrap();
-        spawn("a test".into(), life).unwrap().join().unwrap();
+        let life = |tell: &mut mpsc::Sender<_>| tell.send(blocked()).unwrap();
+        let thread = spawn("a test".into(), &no_alarm(), tell, life, drop);
+        thread.unwrap().join().unwrap();
         let there = hear.recv().unwrap();
         // Nobody can block these two.
         let always = [libc::SIGKILL, libc::SIGSTOP];

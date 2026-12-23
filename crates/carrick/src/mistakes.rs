@@ -58,6 +58,14 @@ carrick_wire::mistakes! {
     /// they go by themselves.
     StopKillsNobody => ["carrick jobs::tests::the_kernel_ends_a_program_before_its_pipe_goes"
         says "only after a kill the kernel says that it's done"];
+    /// A thread of ours panics, and nobody hears of it. So the machine goes on without it.
+    PanicsInSilence => ["carrick api::tests::a_panic_on_any_thread_is_an_error"
+        says "it is still waiting for the kernel"];
+    /// The thread for the pipes has panicked, and with it goes what was still to be written.
+    DroppedInSilence => ["carrick reactor::tests::a_panic_loses_nothing_in_silence"
+        says "nobody says that it is lost"];
+    /// The thread for our own output has panicked, and whoever has something in its line waits for it.
+    AnOrphanedLine => ["carrick stdio::tests::a_panic_holds_up_nobody" says "nobody answers"];
     /// The last CPU's thread panics before it has told anybody that the machine is over. So everybody waits for ever.
     NobodyCatchesTheLastStep => ["carrick jobs::tests::a_panic_in_the_last_step_is_heard" says "nobody told it"];
     /// Every CPU has left, and what didn't fit into a pipe is lost in silence.

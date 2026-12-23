@@ -136,7 +136,7 @@ impl Up {
             drop(threads);
         }
         for thread in all {
-            // `Link::run` catches a panic, and the machine's error has its words. If the caller is on its
+            // `threads::spawn` catches a panic, and the machine's error has its words. If the caller is on its
             // way out of a panic too, a second one would end the whole process.
             let good = thread.join().is_ok() || thread::panicking();
             debug_assert!(good, "a CPU's thread panicked on its way out");
@@ -205,8 +205,8 @@ impl Builder {
             Some(seed) => seed,
             None => chance().map_err(Error::Host)?,
         };
-        let board = Arc::new(Board::new(cpus.get()));
-        let link = Arc::new(Link::new(board.clone()));
+        let link = Link::new(cpus.get());
+        let board = link.board().clone();
         let ram = self.memory;
         let (cfg, bell) = (VmConfig { cpus, ram }, bell(link.clone()));
         // Apple's library starts a thread of its own for this.
@@ -227,8 +227,12 @@ impl Builder {
             let id = seat.id();
             let (vm, entry) = (vm.clone(), loaded.entry.clone());
             let (its_link, its_roster) = (link.clone(), roster.clone());
-            let life = move || its_link.run(vm, &its_roster, seat, &entry);
-            match threads::spawn(format!("carrick CPU {}", id.0), life) {
+            let life = move |(link, roster): &mut (Arc<Link>, Arc<Roster>)| {
+                link.run(vm, roster, seat, &entry)
+            };
+            let last = |(link, roster): (Arc<Link>, Arc<Roster>)| link.left(&roster);
+            let (name, its) = (format!("carrick CPU {}", id.0), (its_link, its_roster));
+            match threads::spawn(name, board.alarm(), its, life, last) {
                 Ok(thread) => Some(thread),
                 Err(why) => {
                     roster.abort(id, CpuError(why));
@@ -660,7 +664,7 @@ mod tests {
         let Error::Kernel(wreck) = why else {
             panic!("{why}")
         };
-        let words = "the thread of CPU 0 panicked: the bell fell off";
+        let words = "the thread carrick CPU 0 panicked: the bell fell off";
         assert_eq!(wreck.why, words);
     }
 
@@ -680,6 +684,32 @@ mod tests {
             match machine.shutdown(Duration::ZERO).expect_err("it broke") {
                 ShutdownError::Failed(why) => fell_off(why),
                 stuck => panic!("{stuck}"),
+            }
+        });
+    }
+
+    /// The same goes for the threads that write the programs' output. Whoever waits hears which it was.
+    #[test]
+    fn a_panic_on_any_thread_is_an_error() {
+        alone(|| {
+            for (of, name) in [
+                (None, "carrick pipes"),
+                (Some(Lent::Stdout), "carrick Stdout"),
+                (Some(Lent::Stderr), "carrick Stderr"),
+            ] {
+                eprintln!("{name}:");
+                let machine = machine();
+                let program = machine.run(nothing()).expect("it was launched");
+                machine.0.board.break_the_thread(of);
+                let words = format!("the thread {name} panicked: these bytes are in RAM");
+                let why = program.wait().expect_err("a thread is broken").to_string();
+                assert!(why.contains(&words), "{why}");
+                match machine.shutdown(Duration::ZERO).expect_err("it broke") {
+                    ShutdownError::Failed(why) => {
+                        assert!(why.to_string().contains(&words), "{why}")
+                    }
+                    stuck => panic!("{stuck}"),
+                }
             }
         });
     }

@@ -12,7 +12,7 @@ use crate::{
     link::{GuestBuf, ReplyTo},
     lock,
     reactor::{refused, until_ready, went, write_some},
-    threads,
+    threads::{self, Alarm},
 };
 use carrick_wire::{HostError, wrong};
 use std::{
@@ -58,7 +58,7 @@ pub(crate) struct Lenders {
     stderr: Option<Lender>,
 }
 impl Lenders {
-    pub fn desk(&mut self, which: Lent) -> io::Result<Arc<Desk>> {
+    pub fn desk(&mut self, which: Lent, alarm: &Alarm) -> io::Result<Arc<Desk>> {
         let its = match which {
             Lent::Stdout => &mut self.stdout,
             Lent::Stderr => &mut self.stderr,
@@ -66,7 +66,7 @@ impl Lenders {
         if let Some(there) = its {
             return Ok(there.desk.clone());
         }
-        Ok(its.insert(Lender::start(which)?).desk.clone())
+        Ok(its.insert(Lender::start(which, alarm)?).desk.clone())
     }
     pub fn desks(&self) -> Vec<Arc<Desk>> {
         let there = [&self.stdout, &self.stderr].into_iter().flatten();
@@ -149,6 +149,14 @@ impl Desk {
             self.write(&to, from, &mut bytes);
         }
     }
+    /// The last that the thread does. If it has panicked, somebody may still wait for it.
+    fn leave(&self) {
+        if wrong!(AnOrphanedLine) {
+            return;
+        }
+        lock(&self.now).busy = false;
+        self.cut();
+    }
     fn write(&self, to: &File, from: GuestBuf, bytes: &mut Vec<u8>) {
         let copied = from.copy_to(bytes);
         // It has all of the guest's memory with it, and the write may hang for ever.
@@ -209,10 +217,14 @@ fn write(to: &File, bytes: &[u8]) -> io::Result<usize> {
     }
 }
 impl Lender {
-    fn start(which: Lent) -> io::Result<Lender> {
+    fn start(which: Lent, alarm: &Alarm) -> io::Result<Lender> {
         let desk = Arc::<Desk>::default();
         let its = desk.clone();
-        let thread = threads::spawn(format!("carrick {which:?}"), move || its.run())?;
+        let (life, last) = (
+            |its: &mut Arc<Desk>| its.run(),
+            |its: Arc<Desk>| its.leave(),
+        );
+        let thread = threads::spawn(format!("carrick {which:?}"), alarm, its, life, last)?;
         Ok(Lender { desk, thread })
     }
     /// False if the thread is in a write. Then nobody waits for it.
@@ -252,8 +264,11 @@ mod tests {
     }
     impl Lending {
         fn new() -> Lending {
+            Lending::with(threads::no_alarm())
+        }
+        fn with(alarm: Alarm) -> Lending {
             let kernel = Kernel::new();
-            let lender = Lender::start(Lent::Stdout).unwrap();
+            let lender = Lender::start(Lent::Stdout, &alarm).unwrap();
             Lending { kernel, lender }
         }
         fn send(&self, to: &Arc<File>, slot: u32, bytes: &[u8]) {
@@ -321,6 +336,29 @@ mod tests {
         let mut all = Vec::new();
         reader.read_to_end(&mut all).unwrap();
         assert_eq!(all, [b'x'; MUCH - 1], "and nothing that was cut");
+    }
+    /// The thread panics, and nobody waits for it: not for that write, nor for those behind it and all that come later.
+    /// Nor does it count as one that hangs.
+    #[test]
+    fn a_panic_holds_up_nobody() {
+        let (tell, hears) = std::sync::mpsc::channel();
+        let lending = Lending::with(Arc::new(move |why| tell.send(why).unwrap()));
+        let (file, _reader) = lent();
+        let (none, reply) = (lending.kernel.no_bytes(), lending.kernel.reply_to(1));
+        lending.lender.desk.send(file.clone(), none, reply);
+        lending.send(&file, 2, b"behind it");
+        let why = hears.recv_timeout(Duration::from_secs(20));
+        let why = why.expect("nobody hears of the panic");
+        assert!(
+            why.starts_with("the thread carrick Stdout panicked: "),
+            "{why}"
+        );
+        for slot in [1, 2] {
+            assert_eq!(lending.kernel.hears(), (slot, 0, CLOSED));
+        }
+        lending.send(&file, 3, b"too late");
+        assert_eq!(lending.kernel.hears(), (3, 0, CLOSED));
+        assert!(lending.lender.end(), "it doesn't hang");
     }
     /// The machine was given up, so nobody has cut anything before.
     #[test]
