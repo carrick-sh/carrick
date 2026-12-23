@@ -54,6 +54,9 @@ impl<S: Sys> Container<S> {
     pub fn end(&self, at: &mut At<'_, Top>, why: Kill) {
         let mut next = Some(ThreadId(0));
         while let Some(from) = next {
+            if wrong!(EndsOnePortion) && from != ThreadId(0) {
+                return;
+            }
             next = self.census.with(at, |census, at| {
                 census.ended = census.ended.or(Some(why));
                 let mut from = from;
@@ -82,7 +85,7 @@ impl<S: Sys> Container<S> {
         let first = self
             .census
             .with(at, |census, _| census.first == First::Is(number));
-        if first {
+        if first && !wrong!(ContainerOutlivesItsFirst) {
             self.end(at, Kill::Asked)
         }
     }
@@ -165,6 +168,10 @@ impl<S: Sys> Census<S> {
         place: Vacant<ThreadId, Ref<Process<S>>, S>,
         thread: &Ref<Thread<S>>,
     ) {
+        check(
+            self.ended.is_none(),
+            "a process joins a container that has ended",
+        );
         let program = must(thread.program.as_ref(), "a process begins with its thread");
         let number = thread.id();
         if self.first == First::Comes {
@@ -194,7 +201,7 @@ impl<S: Sys> State for Census<S> {
     type Got = End;
     const NAME: &'static str = "the last process of a container";
     fn ready(&self, (): &()) -> bool {
-        matches!(self.first, First::Left(_)) && self.is_empty()
+        matches!(self.first, First::Left(_)) && (self.is_empty() || wrong!(EmptyWithTheFirst))
     }
     fn take(&mut self, (): &()) -> End {
         match self.first {

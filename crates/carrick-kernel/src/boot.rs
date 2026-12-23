@@ -4,8 +4,8 @@
     reason = "it says that the kernel is there, before there is a lock"
 )]
 use crate::{
-    AllIdle, Begin, Channel, Checker, Container, Ground, Kinds, Owners, Process, Program, Requests,
-    Seat, ThisCpu, Thread, ThreadId,
+    AllIdle, Begin, Channel, Checker, Container, Copied, Ground, Kinds, Owners, Process, Program,
+    Requests, Seat, ThisCpu, Thread, ThreadId,
     control::{ROOM, control},
     job::Job,
     random::Random,
@@ -15,8 +15,7 @@ use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE};
 use carrick_mem::{Memory, NoMemory, Pool, Pooled, Ref, Sys};
 use carrick_sync::{At, CpuL, Current, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top};
 use carrick_wire::{
-    BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Seed, SlotTable, StartError, check, index,
-    must, wrong,
+    BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Seed, SlotTable, check, index, must, wrong,
 };
 use core::{
     ptr::NonNull,
@@ -94,7 +93,8 @@ pub fn run_with<A: Arch>(
         );
         // SAFETY: nobody reads it before `ready`.
         unsafe { (&raw mut (*home).kernel).write(kernel) };
-        let thread = kernel.new_thread(&mut at, None, Begin::Kernel(first));
+        let id = kernel.next_id(&mut at);
+        let thread = kernel.new_thread(&mut at, id, None, Begin::Kernel(first));
         Thread::start(
             &must(thread.ok(), "no memory for the first thread"),
             &mut at,
@@ -114,6 +114,7 @@ pub struct Kernel<S: Sys> {
     pub(crate) threads: &'static Pool<Thread<S>>,
     pub(crate) jobs: &'static Pool<Job<S>>,
     pub(crate) channels: &'static Pool<Channel<S>>,
+    pub(crate) copies: &'static Pool<Copied<S>>,
     pub(crate) requests: &'static Requests<S>,
     last: Locked<LastId, ObjectL, S>,
     random: Random<S>,
@@ -131,11 +132,21 @@ pub(crate) struct Scheduler<S: Sys> {
     pub(crate) unused_stack: fn(&S::Seat) -> Option<KernelStack>,
     pub(crate) give_way: fn(&mut At<'_, Top>),
     pub(crate) hurry: fn(&S::Seat, &mut At<'_, MembersL>),
-    /// For the idle check.
+    /// For the idle check, and so is the next one.
     pub(crate) has_stack: fn(&S::Seat) -> bool,
+    pub(crate) is_started: fn(&S::Seat) -> bool,
 }
-/// `None` once the machine is to stop: then nobody gets a number any more.
-struct LastId(Option<u64>);
+struct LastId {
+    id: ThreadId,
+    /// The machine is to stop, and nothing is launched any more.
+    closed: bool,
+}
+impl LastId {
+    fn next(&mut self) -> ThreadId {
+        self.id.0 += 1;
+        self.id
+    }
+}
 impl Law for LastId {
     /// Nothing waits for a number.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
@@ -162,8 +173,12 @@ impl<A: Arch> Kernel<Real<A>> {
             threads: pool::<Real<A>, _>(at)?,
             jobs: pool::<Real<A>, _>(at)?,
             channels: pool::<Real<A>, _>(at)?,
+            copies: Real::<A>::memory().keep(at, Pool::new::<Real<A>>())?,
             requests: ThisCpu::here(at).0.ground.requests,
-            last: Locked::new(LastId(Some(0))),
+            last: Locked::new(LastId {
+                id: ThreadId(0),
+                closed: false,
+            }),
             random: Random::new(),
             sched: const {
                 &Scheduler {
@@ -174,6 +189,7 @@ impl<A: Arch> Kernel<Real<A>> {
                     give_way: give_way::<A>,
                     hurry: hurry::<A>,
                     has_stack: Seat::has_stack,
+                    is_started: Seat::is_started,
                 }
             },
         })
@@ -193,15 +209,10 @@ impl<S: Sys> Kernel<S> {
     pub(crate) fn new_thread(
         &'static self,
         at: &mut At<'_, Top>,
+        id: ThreadId,
         program: Option<Program<S>>,
         begin: Begin<S>,
-    ) -> Result<Ref<Thread<S>>, StartError> {
-        let id = self.last.with(at, |last, _| {
-            let last = last.0.as_mut()?;
-            *last += 1;
-            Some(ThreadId(*last))
-        });
-        let id = id.ok_or(StartError::Killed)?;
+    ) -> Result<Ref<Thread<S>>, NoMemory> {
         let thread = Thread::new(self, id, (self.sched.seat)(), program, begin);
         let stacks = &S::memory().stacks;
         let mut early = None;
@@ -217,10 +228,20 @@ impl<S: Sys> Kernel<S> {
         (self.sched.prepare)(thread.seat(), stack);
         Ok(thread)
     }
-    /// No thread starts from now on.
+    /// For a new thread. Also after [`start_no_more`](Kernel::start_no_more), because a fork needs one then too: its
+    /// container is about to end, and whoever forks hears of it from that.
+    pub(crate) fn next_id(&self, at: &mut At<'_, Top>) -> ThreadId {
+        self.last.with(at, |last, _| last.next())
+    }
+    /// For the thread of a launch. `None` once the machine is to stop.
+    pub(crate) fn id_for_a_launch(&self, at: &mut At<'_, Top>) -> Option<ThreadId> {
+        self.last
+            .with(at, |last, _| (!last.closed).then(|| last.next()))
+    }
+    /// Nothing is launched from now on.
     pub(crate) fn start_no_more(&self, at: &mut At<'_, Top>) -> NoMoreStarts {
         if !wrong!(StartsBesideTheStop) {
-            self.last.with(at, |last, _| last.0 = None)
+            self.last.with(at, |last, _| last.closed = true)
         }
         NoMoreStarts(())
     }

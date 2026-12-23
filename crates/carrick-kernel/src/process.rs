@@ -49,16 +49,18 @@ impl<S: Sys> Pooled for Process<S> {
     }
 }
 impl<S: Sys> Process<S> {
-    /// One without a thread. The container doesn't know it yet.
-    fn new(
+    /// One without a thread. The container doesn't know it yet. `load` is how the load went, if it's over. That of
+    /// a copy is: its program has been running.
+    pub(crate) fn new(
         role: Ref<dyn ProcessRole<S>>,
         space: Ref<Space<S>>,
         container: Ref<Container<S>>,
+        load: Option<Result<(), StartError>>,
     ) -> Process<S> {
         Process {
             members: Gate::new(Members {
                 phase: Phase::Open,
-                load: None,
+                load,
                 thread: None,
             }),
             space: Locked::new(CurrentSpace(Some(space))),
@@ -246,14 +248,15 @@ impl<S: Sys> Kernel<S> {
         let kind = kind.ok_or(StartError::NoPersonality)?;
         let Roles { process, thread } = kind.admit(at, &what)?;
         let container = Ref::new(at, self.containers, Container::new())?;
-        let process = Process::new(process, Space::new(at)?, container.clone());
+        let process = Process::new(process, Space::new(at)?, container.clone(), None);
         let process = Ref::new(at, self.processes, process)?;
         let program = Program {
             process: process.clone(),
             role: thread,
         };
         let place = Vacant::new(at)?;
-        let thread = self.new_thread(at, Some(program), Begin::Load(kind, what))?;
+        let id = self.id_for_a_launch(at).ok_or(StartError::Killed)?;
+        let thread = self.new_thread(at, id, Some(program), Begin::Load(kind, what))?;
         container.begin(at, place, &thread)?;
         Ok(process)
     }

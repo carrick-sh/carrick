@@ -253,6 +253,30 @@ carrick_wire::mistakes! {
     /// It goes on although its program has been killed.
     LongLoopIsDeaf => ["carrick-ladder a_long_loop_breathes"
         says "the loop of a killed program goes on"];
+    /// The vector registers and the thread pointer of a copy are those that the last program here has left.
+    ChildSeesOldVectors => ["carrick-ladder a_copy_goes_on_where_it_was"
+        says "how the copy left"];
+    /// Its parent has been killed, and the child is there nevertheless.
+    CommitsBesideAKill => ["carrick-ladder a_parent_killed_before_the_commit_has_no_child"
+        says "it has a child"];
+    /// A child begins with its program, and only then looks whether it has been killed.
+    ChildSkipsTheLook => ["carrick-ladder a_child_killed_before_its_first_step"
+        says "a killed child runs its program"];
+    /// A container is being ended, and hasn't come to a process yet that forks.
+    JoinsWhileEnding => ["carrick-ladder a_container_ends_as_a_process_forks"
+        says "a process joins a container that has ended"];
+    /// The first process of a container goes, and nobody ends the others.
+    ContainerOutlivesItsFirst => ["carrick-ladder a_container_ends_with_its_first_process"
+        says "every thread sleeps, and the row isn't over"];
+    /// The first process has gone, and nobody waits for the others.
+    EmptyWithTheFirst => ["carrick-ladder a_container_ends_with_its_first_process"
+        says "how many children had left by then"];
+    /// Only the first few processes of a container hear that it ends.
+    EndsOnePortion => ["carrick-ladder a_container_ends_as_a_process_forks"
+        says "a container has ended, and a process in it hasn't heard of it"];
+    /// The idle check takes a child for lost that its parent hasn't committed yet.
+    UncommittedIsLost => ["carrick-ladder an_abandoned_child_leaves_nothing"
+        says "a thread could run, and nobody has queued it"];
     /// A personality changes its program's thread pointer, and the CPU never hears of it.
     ExtraIsOnlyLookedAt => ["carrick-ladder a_personality_changes_a_thread_pointer"
         says "how the program with another thread pointer left"];

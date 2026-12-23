@@ -4,7 +4,7 @@ use crate::{
     trace::{count, trace},
 };
 use carrick_arch::{Arch, Trap, UserRegs, UserVa};
-use carrick_mem::{AccessError, Pooled, Ref, Space, Sys, UserRange};
+use carrick_mem::{AccessError, NoMemory, Pooled, Ref, Space, Sys, UserRange};
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, Current, Drain, Keep, Killed, Law, Level, Locked, MembersL,
     ObjectL, Top, Word,
@@ -45,6 +45,23 @@ pub(crate) enum Begin<S: Sys> {
     Kernel(First<S>),
     /// It loads a program into its new process, and then runs it.
     Load(&'static dyn Personality<S>, Launch<S>),
+    /// It goes on as a copy of another program.
+    Copy(<S::A as Arch>::Regs, Ref<Copied<S>>),
+}
+/// The vector state and the thread pointer that a copy begins with. They are large, and only a fork has them. In the
+/// [`Thread`] itself every thread would pay for them all its life.
+pub(crate) struct Copied<S: Sys>(<S::A as Arch>::Extra);
+impl<S: Sys> Copied<S> {
+    /// Those that this CPU has now. A function of its own, because they are on the stack twice while they move.
+    #[inline(never)]
+    pub(crate) fn new(at: &mut At<'_, Top>, kernel: &Kernel<S>) -> Result<Ref<Self>, NoMemory> {
+        let mut extra = Default::default();
+        S::A::save_extra(&mut extra);
+        Ref::new(at, kernel.copies, Copied(extra))
+    }
+}
+impl<S: Sys> Pooled for Copied<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 /// Here until the thread begins.
 struct NotYet<S: Sys>(Option<Begin<S>>);
@@ -128,38 +145,33 @@ impl<S: Sys> Thread<S> {
         match must(begin, "a thread began twice") {
             Begin::Kernel(first) => first(&mut at, &me, this.kernel),
             Begin::Load(kind, what) => {
-                let program = must(this.program.as_ref(), "a thread loads, and has no process");
-                Self::run_program(this, at, me, program, kind, what);
+                let nowhere = must(UserVa::new(0), "zero is a user address");
+                let mut regs = UserRegs::start(nowhere, nowhere);
+                Self::run_program(this, at, me, &mut regs, |cx| cx.load(kind, what));
+            }
+            Begin::Copy(mut regs, copied) => {
+                Self::run_program(this, at, me, &mut regs, |cx| cx.go_on(copied));
             }
         }
     }
+    /// `begin` says whether there is a program to run.
     fn run_program<'a>(
         this: &'a Ref<Self>,
         mut at: At<'a, Top>,
         me: Current<'a, S>,
-        program: &'a Program<S>,
-        kind: &dyn Personality<S>,
-        what: Launch<S>,
+        regs: &'a mut <S::A as Arch>::Regs,
+        begin: impl FnOnce(&mut Cx<'a, S>) -> bool,
     ) {
-        let nowhere = must(UserVa::new(0), "zero is a user address");
-        let mut regs = UserRegs::start(nowhere, nowhere);
+        let program = must(this.program.as_ref(), "it runs a program, and has none");
         let mut cx = Cx {
             space: ActiveSpace::enter(this, &mut at, &program.process),
             at,
             me,
             thread: this,
             program,
-            regs: &mut regs,
+            regs,
         };
-        let loaded = kind.load(&mut cx, &what);
-        let Launch { payload, stdio, .. } = what;
-        drop(stdio);
-        if wrong!(APayloadIsKept) {
-            let _for_ever = ManuallyDrop::new(payload);
-        } else {
-            drop(payload)
-        }
-        if program.process.has_loaded(&mut cx.at, loaded).is_ok() {
+        if begin(&mut cx) {
             cx.run()
         }
         cx.leave()
@@ -267,11 +279,36 @@ impl<'a, S: Sys> Cx<'a, S> {
         }
         self.me.word().alive()
     }
-    /// The program runs, and whatever stops it is seen to, until its process has ended.
-    fn run(&mut self) {
+    /// Says whether the new program may run.
+    fn load(&mut self, kind: &dyn Personality<S>, what: Launch<S>) -> bool {
+        let loaded = kind.load(self, &what);
+        let Launch { payload, stdio, .. } = what;
+        drop(stdio);
+        if wrong!(APayloadIsKept) {
+            let _for_ever = ManuallyDrop::new(payload);
+        } else {
+            drop(payload)
+        }
         if !wrong!(NewProgramSeesOldVectors) {
             S::A::load_extra(&Default::default())
         }
+        let process = self.process();
+        process.has_loaded(&mut self.at, loaded).is_ok()
+    }
+    /// From where the other program was. It may have been killed by now, and [`run`](Cx::run) sees that.
+    fn go_on(&mut self, copied: Ref<Copied<S>>) -> bool {
+        if !wrong!(ChildSeesOldVectors) {
+            S::A::load_extra(&copied.0)
+        }
+        drop(copied);
+        if wrong!(ChildSkipsTheLook) {
+            let trap = S::A::enter_user(self.regs);
+            self.see_to(trap)
+        }
+        true
+    }
+    /// The program runs, and whatever stops it is seen to, until its process has ended.
+    fn run(&mut self) {
         while self.may_go_on() {
             check(
                 self.space.is_active(),
