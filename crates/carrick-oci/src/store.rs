@@ -1,9 +1,11 @@
 //! The images on disk.
 //!
 //! `blobs` has manifests, settings and layers, and each is called what its digest is. `names` has a small file for each
-//! name. `partial` has what isn't whole yet. All three are flat: no name of an image ever becomes a folder.
+//! name. `partial` has what isn't whole yet. All three are flat: no name of an image ever becomes a folder. `lock.rs`
+//! says what the two locks are for.
 use crate::{
     Digest, Error, Limits, Packed, Platform, Reference, Settings, Step, Watch, What, go_on,
+    lock::{How, Lock},
     manifest::{Blob, Document, Manifest, choose},
     partial::{self, Whole},
     registry::Registry,
@@ -16,6 +18,8 @@ use std::{
     fmt,
     fs::{self, File},
     io::{self, Read},
+    marker::PhantomData,
+    ops::ControlFlow,
     path::{Path, PathBuf},
 };
 
@@ -25,12 +29,16 @@ pub struct Store {
     root: PathBuf,
 }
 
-/// An image that is there, with all that it needs.
+/// An image that is there, with all that it needs. As long as somebody has one of these, every clean-up waits, also in
+/// another process. So drop it once its layers are unpacked.
 #[derive(Debug)]
-pub struct Image {
+pub struct Image<'store> {
     id: Digest,
     settings: Settings,
     layers: Vec<Layer>,
+    _blobs_stay: Lock,
+    /// Whoever has it open can't ask the same store for a clean-up, and then wait for themselves.
+    _store: PhantomData<&'store Store>,
 }
 
 /// One layer of an image: a tar, packed as it came.
@@ -89,7 +97,7 @@ impl fmt::Display for Name {
     }
 }
 
-impl Image {
+impl Image<'_> {
     /// The digest of its manifest.
     pub fn id(&self) -> &Digest {
         &self.id
@@ -158,7 +166,7 @@ impl Store {
         platform: Platform,
         limits: &Limits,
         watch: Watch<'_>,
-    ) -> Result<Image, Error> {
+    ) -> Result<Image<'_>, Error> {
         let mut registry = Registry::new(name, *limits)?;
         let (id, bytes) = find(&mut registry, name, platform, limits)?;
         let Document::One(manifest) = Document::read(&bytes, limits)? else {
@@ -174,6 +182,8 @@ impl Store {
             name: name.clone(),
             platform,
         };
+        // From before the first look at what is there already.
+        let blobs_stay = Lock::take(&self.blobs_lock(), How::Shared, watch)?;
         self.keep(&itself, &mut &*bytes, &|why| registry.failed(why), watch)?;
         if wrong!(NameFirst) {
             self.give(&name, &id, watch)?;
@@ -184,25 +194,30 @@ impl Store {
         for (layer, _) in &manifest.layers {
             self.get(layer, &mut registry, watch)?;
         }
-        let image = self.put_together(&id, platform)?;
+        let image = self.put_together(&id, platform, blobs_stay)?;
         self.give(&name, &id, watch)?;
         Ok(image)
     }
 
     /// The image that has this name here. It asks no registry.
-    pub fn image(&self, name: &Reference, platform: Platform) -> Result<Option<Image>, Error> {
+    pub fn image(&self, name: &Reference, platform: Platform) -> Result<Option<Image<'_>>, Error> {
         let name = Name {
             name: name.clone(),
             platform,
         };
+        let blobs_stay = Lock::take(&self.blobs_lock(), How::Shared, &mut wait)?;
         match self.entry(&self.name(&name))? {
-            Some(entry) => self.put_together(&entry.manifest, platform).map(Some),
+            Some(entry) => {
+                let image = self.put_together(&entry.manifest, platform, blobs_stay);
+                image.map(Some)
+            }
             None => Ok(None),
         }
     }
 
     /// All images, in the order of their names.
     pub fn list(&self) -> Result<Listing, Error> {
+        let _blobs_stay = Lock::take(&self.blobs_lock(), How::Shared, &mut wait)?;
         let mut all = Listing {
             images: Vec::new(),
             damaged: Vec::new(),
@@ -230,6 +245,11 @@ impl Store {
     ///
     /// The blobs stay until the next [`Store::clean_up`].
     pub fn remove(&self, what: &str) -> Result<Vec<Name>, Error> {
+        // From the look at what a name means until it's gone. Else a pull could give it another image in between.
+        let names_stay = Lock::take(&self.names_lock(), How::Alone, &mut wait)?;
+        if wrong!(RemovesBesideOthers) {
+            names_stay.let_go();
+        }
         if let Ok(name) = what.parse::<Reference>() {
             let mut gone = Vec::new();
             for platform in Platform::ALL {
@@ -278,8 +298,29 @@ impl Store {
         Ok(names)
     }
 
-    /// Deletes every blob that no image needs. If one image can't be read, it deletes nothing.
-    pub fn clean_up(&mut self) -> Result<Freed, Error> {
+    /// Deletes every blob that no image needs, and what killed pulls have left. If one image can't be read, it deletes
+    /// nothing.
+    ///
+    /// It waits until every pull is over and nobody has an [`Image`] of this store open, in any process.
+    /// [`Step::Waits`] says so. Within one [`Store`] the compiler sees to that:
+    ///
+    /// ```compile_fail,E0502
+    /// # use carrick_oci::{Error, Platform, Reference, Store};
+    /// # use std::ops::ControlFlow;
+    /// fn waits_for_itself(store: &mut Store, name: &Reference) -> Result<(), Error> {
+    ///     let image = store.image(name, Platform::Arm64)?;
+    ///     store.clean_up(&mut |_| ControlFlow::Continue(()))?;
+    ///     drop(image);
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn clean_up(&mut self, watch: Watch<'_>) -> Result<Freed, Error> {
+        let how = if wrong!(CleansUpBesideOthers) {
+            How::Shared
+        } else {
+            How::Alone
+        };
+        let _nobody_else = Lock::take(&self.blobs_lock(), how, watch)?;
         let mut used = BTreeSet::new();
         let mut unreadable = Vec::new();
         for entry in self.entries()? {
@@ -295,9 +336,11 @@ impl Store {
         if !unreadable.is_empty() {
             return Err(Error::Unreadable(unreadable));
         }
+        // A name that has just gone must not come back when the power goes, once its blobs are gone.
+        partial::sync(&self.names())?;
         let mut freed = Freed::default();
         for (file, _) in files(&self.partial())? {
-            freed.delete(&file)?;
+            freed.delete(&file, watch)?;
         }
         for (file, name) in files(&self.blobs())? {
             // Whatever has another name isn't ours.
@@ -305,14 +348,22 @@ impl Store {
                 continue;
             };
             if !used.contains(&digest) {
-                freed.delete(&file)?;
+                freed.delete(&file, watch)?;
             }
         }
         Ok(freed)
     }
 
     /// Everything that a manifest names, if it's there.
-    fn put_together(&self, id: &Digest, platform: Platform) -> Result<Image, Error> {
+    fn put_together(
+        &self,
+        id: &Digest,
+        platform: Platform,
+        blobs_stay: Lock,
+    ) -> Result<Image<'_>, Error> {
+        if wrong!(ImagesLetGo) {
+            blobs_stay.let_go();
+        }
         let manifest = self.manifest(id)?;
         let (settings, unpacked) = self.settings(&manifest, platform)?;
         let layers = manifest.layers.into_iter().zip(unpacked);
@@ -334,6 +385,8 @@ impl Store {
             id: id.clone(),
             settings,
             layers: layers.collect::<Result<_, _>>()?,
+            _blobs_stay: blobs_stay,
+            _store: PhantomData,
         })
     }
 
@@ -404,7 +457,8 @@ impl Store {
             size: blob.size,
             to: &self.blob(&blob.digest),
         };
-        partial::write(&self.partial(), &whole, from, failed, watch)
+        partial::write(&self.partial(), &whole, from, failed, watch)?.gets_its_name()?;
+        go_on(watch, Step::Kept(whole.what))
     }
     /// Gives an image its name. From then on it's there for everybody.
     fn give(&self, name: &Name, id: &Digest, watch: Watch<'_>) -> Result<(), Error> {
@@ -421,13 +475,12 @@ impl Store {
             size: length(&entry),
             to,
         };
-        partial::write(
-            &self.partial(),
-            &whole,
-            &mut &*entry,
-            &disk("write", to),
-            watch,
-        )
+        let from = &mut &*entry;
+        let checked = partial::write(&self.partial(), &whole, from, &disk("write", to), watch)?;
+        let names_stay = Lock::take(&self.names_lock(), How::Alone, watch)?;
+        checked.gets_its_name()?;
+        drop(names_stay);
+        go_on(watch, Step::Kept(whole.what))
     }
 
     /// Not `blobs/sha256`, which would make the store look like an OCI layout. Then a clean-up of somebody else's
@@ -444,6 +497,12 @@ impl Store {
     }
     fn names(&self) -> PathBuf {
         self.root.join("names")
+    }
+    fn blobs_lock(&self) -> PathBuf {
+        self.root.join("blobs.lock")
+    }
+    fn names_lock(&self) -> PathBuf {
+        self.root.join("names.lock")
     }
     /// The file for a name. It's called after a digest, so that no name is a part of another, or differs from it only
     /// in capitals, which a Mac's disk takes for the same.
@@ -492,7 +551,8 @@ impl Store {
 }
 
 impl Freed {
-    fn delete(&mut self, file: &Path) -> Result<(), Error> {
+    fn delete(&mut self, file: &Path, watch: Watch<'_>) -> Result<(), Error> {
+        go_on(watch, Step::Deletes(file))?;
         let size = fs::symlink_metadata(file)
             .map_err(disk("look at", file))?
             .len();
@@ -530,6 +590,11 @@ fn find(
         Document::One(_) => Ok((id, bytes)),
         Document::Each(all) => get(registry, choose(&all, platform)?),
     }
+}
+
+/// For a lock that nobody has for long.
+fn wait(_: Step<'_>) -> ControlFlow<()> {
+    ControlFlow::Continue(())
 }
 
 /// What is in a folder, with its name.

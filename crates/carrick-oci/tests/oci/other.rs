@@ -1,0 +1,71 @@
+//! A second process, that a test can stop at each of its steps.
+use super::registry::Folder;
+use carrick_oci::Reference;
+use std::{
+    env,
+    io::{self, BufRead, BufReader, Read, Write},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+};
+
+/// Says to that process which folder and which image are meant.
+const FOLDER: &str = "CARRICK_OCI_FOLDER";
+const IMAGE: &str = "CARRICK_OCI_IMAGE";
+
+/// This program once more, with nothing but this one test, which then does something else.
+pub struct Other {
+    it: Child,
+    says: Box<dyn Iterator<Item = String>>,
+}
+impl Other {
+    pub fn new(test: &str, folder: &Folder, image: &str) -> Other {
+        let mut it = Command::new(env::current_exe().unwrap());
+        it.args(["--exact", test, "--nocapture"]);
+        it.env(FOLDER, folder.path()).env(IMAGE, image);
+        it.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut it = it.spawn().unwrap();
+        let lines = BufReader::new(it.stdout.take().unwrap()).lines();
+        // The test program says a few things of its own.
+        let ours = |line: io::Result<String>| Some(line.unwrap().split_once('@')?.1.to_owned());
+        Other {
+            it,
+            says: Box::new(lines.filter_map(ours)),
+        }
+    }
+    /// What it has just done. It waits after that until it hears [`Other::go`].
+    pub fn step(&mut self) -> String {
+        self.says.next().expect("the other process ended early")
+    }
+    pub fn go(&mut self) {
+        self.it.stdin.as_mut().unwrap().write_all(b".").unwrap();
+    }
+    /// Lets it go on until it says this.
+    pub fn go_until(&mut self, end: &str) {
+        loop {
+            self.go();
+            if self.step() == end {
+                break;
+            }
+        }
+    }
+    /// With the signal that nobody can catch.
+    pub fn kill(mut self) {
+        self.it.kill().unwrap();
+        self.it.wait().unwrap();
+    }
+}
+/// In that process: the folder of its store. In every other one there is none.
+pub fn that_folder() -> Option<PathBuf> {
+    env::var_os(FOLDER).map(Into::into)
+}
+/// In that process: the image that is meant.
+pub fn that_name() -> Reference {
+    env::var(IMAGE).unwrap().parse().unwrap()
+}
+/// In that process: says what has happened, and waits.
+pub fn say(what: &str) {
+    let mut out = io::stdout().lock();
+    writeln!(out, "@{what}").unwrap();
+    out.flush().unwrap();
+    io::stdin().lock().read_exact(&mut [0]).unwrap();
+}

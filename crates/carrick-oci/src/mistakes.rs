@@ -22,4 +22,18 @@ carrick_wire::mistakes! {
     EveryImageThatFits => ["carrick-oci store::an_id_that_fits_two_images_removes_none" says "it removed something"];
     /// An ID removes all names that the image has.
     EveryNameOfIt => ["carrick-oci store::an_id_with_two_names_keeps_both" says "it removed something"];
+    /// Whoever pulls or reads takes no lock, and a clean-up deletes what a pull has just written (#4367).
+    NobodyShares => [
+        "carrick-oci locks::a_clean_up_waits_for_a_pull" says "it doesn't wait for a pull",
+        "carrick-oci locks::a_pull_waits_for_a_clean_up" says "it doesn't wait for a clean-up",
+    ];
+    /// A clean-up goes on beside those who pull or read.
+    CleansUpBesideOthers => [
+        "carrick-oci locks::a_clean_up_waits_for_a_pull" says "it doesn't wait for a pull",
+        "carrick-oci locks::a_pull_waits_for_a_clean_up" says "it doesn't wait for a clean-up",
+    ];
+    /// The lock ends with the pull, though the image that it gave is still open.
+    ImagesLetGo => ["carrick-oci locks::a_clean_up_waits_for_an_open_image" says "it doesn't wait for an image"];
+    /// Between the look at an ID and the removal of its name, a pull can give that name another image.
+    RemovesBesideOthers => ["carrick-oci locks::a_removal_by_id_never_takes_what_came_since" says "the new image has gone"];
 }

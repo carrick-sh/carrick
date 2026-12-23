@@ -44,12 +44,6 @@ impl Partial {
     fn path(&self) -> &Path {
         self.0.as_deref().unwrap_or(Path::new(""))
     }
-    /// Its old name is free from then on, and may be somebody else's a moment later. So it forgets that at once.
-    fn gets_its_name(mut self, to: &Path) -> Result<(), Error> {
-        fs::rename(self.path(), to).map_err(disk("rename", self.path()))?;
-        self.0 = None;
-        Ok(())
-    }
 }
 
 impl Drop for Partial {
@@ -66,17 +60,34 @@ impl Drop for Partial {
     }
 }
 
-/// Writes a file, and looks at every byte on its way. It gets its name if it's as long as it should be and has the
-/// digest that it should have. The power may go at any moment: a file that has its name is on the disk.
+/// A file that is on the disk, and is what it should be. Only its name is missing.
+pub(crate) struct Checked<'a> {
+    partial: Partial,
+    to: &'a Path,
+}
+
+impl Checked<'_> {
+    /// The power may go at any moment: whoever sees the name after that finds the whole file.
+    pub(crate) fn gets_its_name(mut self) -> Result<(), Error> {
+        let path = self.partial.path();
+        fs::rename(path, self.to).map_err(disk("rename", path))?;
+        // From now on that is free, and may be somebody else's a moment later.
+        self.partial.0 = None;
+        self.to.parent().map_or(Ok(()), sync)
+    }
+}
+
+/// Writes a file, and looks at every byte on its way: is it as long as it should be, and does it have the digest that
+/// it should have?
 ///
 /// `failed` says what it means when no more bytes come.
-pub(crate) fn write(
+pub(crate) fn write<'a>(
     folder: &Path,
-    whole: &Whole<'_>,
+    whole: &Whole<'a>,
     from: &mut dyn Read,
     failed: &dyn Fn(std::io::Error) -> Error,
     watch: Watch<'_>,
-) -> Result<(), Error> {
+) -> Result<Checked<'a>, Error> {
     let &Whole {
         what,
         digest,
@@ -137,11 +148,7 @@ pub(crate) fn write(
     }
     file.sync_all().map_err(disk("write", partial.path()))?;
     go_on(watch, Step::Checked(what))?;
-    partial.gets_its_name(to)?;
-    if let Some(folder) = to.parent() {
-        sync(folder)?;
-    }
-    go_on(watch, Step::Kept(what))
+    Ok(Checked { partial, to })
 }
 
 /// The names in a folder are on the disk after this.

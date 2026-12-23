@@ -22,6 +22,7 @@
 
 mod digest;
 mod error;
+mod lock;
 mod manifest;
 #[cfg(carrick_planted)]
 pub mod mistakes;
@@ -42,7 +43,7 @@ pub use {
     store::{Freed, Image, Layer, Listed, Listing, Name, Store},
 };
 
-use std::{ops::ControlFlow, time::Duration};
+use std::{ops::ControlFlow, path::Path, time::Duration};
 
 /// How much of what a registry sends we take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +87,11 @@ pub enum Step<'a> {
     Kept(What<'a>),
     /// The store had this blob already.
     Known(&'a Digest),
+    /// Others are at work in the store, and this goes on once they are done. If one of them is this very thread, with
+    /// another [`Store`] for the same folder, that never happens. So whoever can't be sure stops here.
+    Waits,
+    /// No image needs this file, and it's about to go.
+    Deletes(&'a Path),
 }
 
 /// What a step is about.

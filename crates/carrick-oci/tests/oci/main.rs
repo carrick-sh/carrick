@@ -5,6 +5,8 @@ mod registry;
 
 mod hostile;
 mod kill;
+mod locks;
+mod other;
 mod pull;
 mod store;
 
@@ -20,11 +22,11 @@ fn on(_: Step<'_>) -> ControlFlow<()> {
 fn name(registry: &Registry, rest: &str) -> Reference {
     registry.name(rest).parse().unwrap()
 }
-fn pull(store: &Store, registry: &Registry, rest: &str) -> Result<Image, Error> {
+fn pull<'a>(store: &'a Store, registry: &Registry, rest: &str) -> Result<Image<'a>, Error> {
     store.pull(&name(registry, rest), CPU, &Limits::default(), &mut on)
 }
 /// What is in an image's layers, the lowest one first.
-fn contents(image: &Image) -> Vec<String> {
+fn contents(image: &Image<'_>) -> Vec<String> {
     let layers = image.layers().iter().map(|layer| {
         let mut text = String::new();
         layer.open().unwrap().read_to_string(&mut text).unwrap();

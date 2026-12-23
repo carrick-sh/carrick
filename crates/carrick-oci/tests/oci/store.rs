@@ -57,12 +57,12 @@ fn a_clean_up_deletes_what_nobody_needs() {
     let (registry, folder) = (Registry::new(), Folder::new());
     let two: [(&str, &[&str]); 2] = [("a:1", &["both", "only a"]), ("b:1", &["both", "only b"])];
     let mut store = filled(&registry, &folder, &two);
-    assert_eq!(store.clean_up().unwrap().files, 0);
+    assert_eq!(store.clean_up(&mut on).unwrap().files, 0);
     // Somebody else's, and not ours to delete.
     fs::write(folder.path().join("blobs/.DS_Store"), "").unwrap();
     assert_eq!(store.remove(&registry.name("a:1")).unwrap().len(), 1);
     let gone = image(CPU, two[0].1);
-    let freed = store.clean_up().unwrap();
+    let freed = store.clean_up(&mut on).unwrap();
     // Its manifest, its settings and its own layer. The settings of the two are the same.
     let size = gone.manifest.len() + "only a".len();
     assert_eq!((freed.files, freed.bytes), (2, size as u64));
@@ -170,7 +170,7 @@ fn a_damaged_image_stops_the_clean_up() {
         damage(&folder, &image(CPU, &["a"]).id());
         let before = folder.files("blobs");
 
-        let why = store.clean_up().expect_err(what);
+        let why = store.clean_up(&mut on).expect_err(what);
         assert!(
             matches!(&why, Error::Unreadable(all) if all.len() == 1),
             "{what}: {why}"
@@ -185,7 +185,7 @@ fn a_damaged_image_stops_the_clean_up() {
         // Whoever pulls it again has it again, and then the rest can go.
         pull(&store, &registry, "a:1").unwrap();
         assert_eq!(there(&store, &registry, "a:1").unwrap(), ["a"], "{what}");
-        assert_eq!(store.clean_up().unwrap().files, 1, "{what}");
+        assert_eq!(store.clean_up(&mut on).unwrap().files, 1, "{what}");
         assert!(!unused.exists(), "{what}");
     }
 }
@@ -215,7 +215,7 @@ fn a_removal_takes_nobody_else_along() {
             };
             let gone = store.remove(&what).unwrap();
             assert_eq!(gone.iter().map(short).collect::<Vec<_>>(), [goes]);
-            store.clean_up().unwrap();
+            store.clean_up(&mut on).unwrap();
             for name in all {
                 let wanted = (name != goes).then(|| vec![name.to_owned()]);
                 assert_eq!(
@@ -296,7 +296,7 @@ fn nothing_is_deleted_through_a_link() {
     let entry = link(name_file(&folder), "name");
     let layer = link(blob_file(&folder, &Digest::of(b"one")), "layer");
     store.remove(&registry.name("a:1")).unwrap();
-    store.clean_up().unwrap();
+    store.clean_up(&mut on).unwrap();
     assert!(entry.exists() && layer.exists());
     assert_eq!(folder.files("blobs"), [""; 0]);
 
