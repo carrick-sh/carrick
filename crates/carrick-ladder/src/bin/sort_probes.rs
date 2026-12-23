@@ -36,6 +36,16 @@ mod linux {
     const RUN_TIMEOUT: Duration = Duration::from_secs(10);
     const STRACE_TIMEOUT: Duration = Duration::from_secs(20);
     const BUILD_BATCH: usize = 64;
+    /// Maximum stdout size stored inline next to `output_digest` in `linux-tests.json`.
+    const MAX_INLINE_OUTPUT_BYTES: usize = 64 * 1024;
+    const FIXED_HOSTNAME: &str = "carrick";
+    const FIXED_PASSWD: &str = "root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n";
+    const FIXED_GROUP: &str = "root:x:0:\nnogroup:x:65534:\n";
+    const FIXED_HOSTS: &str = "127.0.0.1 localhost\n127.0.1.1 carrick\n::1 localhost\n";
+    const FIXED_NSSWITCH: &str = "hosts: files dns\n";
+    const FIXED_RESOLV_CONF: &str = "nameserver 127.0.0.1\n";
+    const FIXED_LIMITS_DESC: &str = "NOFILE 1024:524288, STACK 8192 KiB:unlimited, CORE 0:unlimited, DATA unlimited:unlimited, AS unlimited:unlimited, FSIZE unlimited:unlimited, CPU unlimited:unlimited (MEMLOCK, NPROC, MSGQUEUE, and RTPRIO stay at host limits because unprivileged user namespaces cannot raise them above host hard limits)";
+    const ROOTFS_HELPER_BINS: &[&str] = &["/bin/sh", "/bin/true", "/bin/sleep"];
 
     /// Startup calls made by static musl + Rust `std` on every probe (verified on `clockgetres`).
     const BASELINE_CALLS: &[&str] = &[
@@ -104,6 +114,8 @@ mod linux {
         has_arm_code: bool,
         lines: usize,
         output_digest: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
     }
 
     #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -130,6 +142,12 @@ mod linux {
         fcntl_cmds: Vec<String>,
         ioctl_cmds: Vec<String>,
         open_writes: bool,
+        has_mmap_shared: bool,
+        poll_waits: bool,
+        sigsegv_handlers: u64,
+        sigbus_handlers: u64,
+        other_signal_handler: bool,
+        successful_execves: u64,
         needs_proc: bool,
         needs_sys: bool,
         needs_dev_pty: bool,
@@ -149,6 +167,12 @@ mod linux {
                 fcntl_cmds: Vec::new(),
                 ioctl_cmds: Vec::new(),
                 open_writes: false,
+                has_mmap_shared: false,
+                poll_waits: false,
+                sigsegv_handlers: 0,
+                sigbus_handlers: 0,
+                other_signal_handler: false,
+                successful_execves: 0,
                 needs_proc: false,
                 needs_sys: false,
                 needs_dev_pty: false,
@@ -388,6 +412,7 @@ mod linux {
         assert_outside_tmp(&args.probes_dir, "probes directory");
         assert_outside_tmp(&args.work_dir, "work directory");
         fs::create_dir_all(&args.work_dir).expect("create work directory");
+        let static_rootfs = prepare_rootfs(&args.work_dir.join("rootfs-static"), &[]);
 
         let bin_src_dir = args.probes_dir.join("src/bin");
         let mut names: Vec<String> = fs::read_dir(&bin_src_dir)
@@ -443,6 +468,16 @@ mod linux {
             .join("target")
             .join(&args.dynamic_target)
             .join("release");
+        let dyn_extra_bins: Vec<PathBuf> = vdso_names
+            .iter()
+            .filter(|n| !dyn_errs.contains_key(*n))
+            .map(|n| dyn_bin_dir.join(n))
+            .collect();
+        let dyn_rootfs = if dyn_extra_bins.is_empty() {
+            static_rootfs.clone()
+        } else {
+            prepare_rootfs(&args.work_dir.join("rootfs-dynamic"), &dyn_extra_bins)
+        };
         let vdso_set: BTreeSet<String> = vdso_names.into_iter().collect();
 
         let total = names.len();
@@ -451,11 +486,15 @@ mod linux {
         let workers = 4.min(total.max(1));
         let next_idx = Arc::new(AtomicU64::new(0));
         let work_dir_arc = Arc::new(args.work_dir.clone());
+        let static_rootfs_arc = Arc::new(static_rootfs);
+        let dyn_rootfs_arc = Arc::new(dyn_rootfs);
         let mut handles = Vec::new();
         for _ in 0..workers {
             let names = names_arc.clone();
             let next_idx = next_idx.clone();
             let work_dir = work_dir_arc.clone();
+            let static_rootfs = static_rootfs_arc.clone();
+            let dyn_rootfs = dyn_rootfs_arc.clone();
             let musl_bin_dir = musl_bin_dir.clone();
             let dyn_bin_dir = dyn_bin_dir.clone();
             let bin_src_dir = bin_src_dir.clone();
@@ -474,6 +513,8 @@ mod linux {
                     let row = evaluate_probe(
                         name,
                         &work_dir,
+                        &static_rootfs,
+                        &dyn_rootfs,
                         &bin_src_dir,
                         &musl_bin_dir,
                         &dyn_bin_dir,
@@ -736,26 +777,231 @@ mod linux {
         }
     }
 
-    /// Runs `exe` inside its own user, mount (fresh `/tmp` and `/dev/shm`), and network (`lo` up)
-    /// namespace so probes never collide over temp paths or TCP/UDP ports.
-    fn isolated_cmd(cwd: &Path, exe: &Path, trace_file: Option<&Path>) -> Command {
-        assert_outside_tmp(exe, "probe binary");
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .unwrap_or_else(|e| panic!("chmod {mode:o} {}: {e}", path.display()));
+    }
+
+    fn write_rootfs_file(root: &Path, rel: &str, contents: &str, mode: u32) {
+        let dst = root.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).expect("create rootfs file parent");
+        }
+        fs::write(&dst, contents)
+            .unwrap_or_else(|e| panic!("write rootfs file {}: {e}", dst.display()));
+        set_mode(&dst, mode);
+    }
+
+    fn copy_with_mode(src: &Path, dst: &Path, mode: u32) {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).expect("create rootfs copy parent");
+        }
+        fs::copy(src, dst)
+            .unwrap_or_else(|e| panic!("copy {} -> {}: {e}", src.display(), dst.display()));
+        set_mode(dst, mode);
+    }
+
+    fn parse_ldd_libs(ldd_stdout: &str) -> Vec<PathBuf> {
+        let mut libs = Vec::new();
+        for line in ldd_stdout.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.contains("not a dynamic executable") {
+                continue;
+            }
+            let path = if let Some((_, rhs)) = line.split_once("=>") {
+                rhs.split_whitespace().next()
+            } else {
+                line.split_whitespace().next()
+            };
+            if let Some(p) = path
+                && p.starts_with('/')
+            {
+                libs.push(PathBuf::from(p));
+            }
+        }
+        libs
+    }
+
+    fn copy_ldd_libs(root: &Path, bin: &Path, copied: &mut BTreeSet<PathBuf>) {
+        let out = Command::new("ldd")
+            .arg(bin)
+            .output()
+            .unwrap_or_else(|e| panic!("run ldd on {}: {e}", bin.display()));
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("not a dynamic executable") {
+                return;
+            }
+            panic!(
+                "ldd failed on {}: status={} stderr={}",
+                bin.display(),
+                out.status,
+                stderr.trim()
+            );
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for lib in parse_ldd_libs(&stdout) {
+            if !copied.insert(lib.clone()) {
+                continue;
+            }
+            let rel = lib.strip_prefix("/").expect("absolute lib path");
+            copy_with_mode(&lib, &root.join(rel), 0o755);
+        }
+    }
+
+    /// Creates a minimal root directory owned by the invoking host user (mapped to uid/gid 0
+    /// inside `--user --map-root-user`) with fixed files and helper binaries. Shared libraries
+    /// are copied only for non-static binaries (`ROOTFS_HELPER_BINS` and any `dynamic_bins`).
+    fn prepare_rootfs(root: &Path, dynamic_bins: &[PathBuf]) -> PathBuf {
+        assert_outside_tmp(root, "rootfs directory");
+        let _ = fs::remove_dir_all(root);
+        for (rel, mode) in [
+            ("bin", 0o755),
+            ("dev", 0o755),
+            ("dev/pts", 0o755),
+            ("dev/shm", 0o1777),
+            ("etc", 0o755),
+            ("lib", 0o755),
+            ("lib64", 0o755),
+            ("proc", 0o555),
+            ("root", 0o700),
+            ("sys", 0o555),
+            ("tmp", 0o1777),
+            ("usr", 0o755),
+            ("usr/bin", 0o755),
+            ("usr/lib", 0o755),
+            ("var", 0o755),
+            ("var/cache", 0o755),
+            ("var/cache/apt", 0o755),
+            ("work", 0o755),
+        ] {
+            let p = root.join(rel);
+            fs::create_dir_all(&p).unwrap_or_else(|e| panic!("mkdir {}: {e}", p.display()));
+            set_mode(&p, mode);
+        }
+        for dev in ["null", "zero", "random", "urandom", "tty"] {
+            write_rootfs_file(root, &format!("dev/{dev}"), "", 0o644);
+        }
+        std::os::unix::fs::symlink("pts/ptmx", root.join("dev/ptmx"))
+            .expect("symlink /dev/ptmx -> pts/ptmx");
+        write_rootfs_file(root, "probe", "", 0o755);
+        write_rootfs_file(root, "etc/passwd", FIXED_PASSWD, 0o644);
+        write_rootfs_file(root, "etc/group", FIXED_GROUP, 0o644);
+        write_rootfs_file(root, "etc/hostname", &format!("{FIXED_HOSTNAME}\n"), 0o644);
+        write_rootfs_file(root, "etc/hosts", FIXED_HOSTS, 0o644);
+        write_rootfs_file(root, "etc/nsswitch.conf", FIXED_NSSWITCH, 0o644);
+        write_rootfs_file(root, "etc/resolv.conf", FIXED_RESOLV_CONF, 0o644);
+
+        let mut copied_libs = BTreeSet::new();
+        for helper in ROOTFS_HELPER_BINS {
+            let src = Path::new(helper);
+            let rel = src.strip_prefix("/").expect("absolute helper path");
+            copy_with_mode(src, &root.join(rel), 0o755);
+            copy_ldd_libs(root, src, &mut copied_libs);
+        }
+        for dyn_bin in dynamic_bins {
+            copy_ldd_libs(root, dyn_bin, &mut copied_libs);
+        }
+        root.to_path_buf()
+    }
+
+    /// Runs `exe` as PID 1 inside its own user, mount (read-only root-owned rootfs, fresh `/tmp`,
+    /// `/dev/shm`, `/work`, `/dev/pts`, `/proc`, bound `/dev/*` and `/sys`), UTS (`carrick`), and
+    /// network (`lo` up) namespace with fixed resource limits.
+    fn isolated_cmd(cwd: &Path, rootfs: &Path, exe: &Path, trace_file: Option<&Path>) -> Command {
+        let rootfs = fs::canonicalize(rootfs).unwrap_or_else(|_| rootfs.to_path_buf());
+        let exe = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+        assert_outside_tmp(&rootfs, "rootfs directory");
+        assert_outside_tmp(&exe, "probe binary");
+        let setup = concat!(
+            "set -e; ",
+            "r=\"$1\"; exe=\"$2\"; ",
+            "mount --bind \"$r\" \"$r\"; ",
+            "mount -o remount,bind,ro \"$r\"; ",
+            "mount -t tmpfs -o mode=1777 tmpfs \"$r/tmp\"; ",
+            "mount -t tmpfs -o mode=1777 tmpfs \"$r/dev/shm\"; ",
+            "mount -t tmpfs -o mode=0755 tmpfs \"$r/work\"; ",
+            "for d in null zero random urandom tty; do mount --bind \"/dev/$d\" \"$r/dev/$d\"; done; ",
+            "mount -t devpts -o newinstance,ptmxmode=0666 devpts \"$r/dev/pts\"; ",
+            "mount --rbind /sys \"$r/sys\"; ",
+            "mount --bind \"$exe\" \"$r/probe\"; ",
+            "mount -o remount,bind,ro \"$r/probe\"; ",
+            "ip link set lo up; ",
+            "hostname carrick; ",
+            "ulimit -Sn 1024; ulimit -Hn 524288; ",
+            "ulimit -Ss 8192; ulimit -Hs unlimited; ",
+            "ulimit -Sc 0; ulimit -Hc unlimited; ",
+            "ulimit -Sd unlimited; ulimit -Hd unlimited; ",
+            "ulimit -Sv unlimited; ulimit -Hv unlimited; ",
+            "ulimit -Sf unlimited; ulimit -Hf unlimited; ",
+            "ulimit -St unlimited; ulimit -Ht unlimited; ",
+        );
         let mut cmd = Command::new("unshare");
-        cmd.args(["--user", "--map-root-user", "--mount", "--net", "sh", "-c"]);
+        cmd.args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--net",
+            "--uts",
+            "sh",
+            "-c",
+        ]);
         if let Some(tf) = trace_file {
-            assert_outside_tmp(tf, "trace file");
-            cmd.arg(
-                "mount -t tmpfs tmpfs /tmp && mount -t tmpfs tmpfs /dev/shm && ip link set lo up && exec strace -f -qq -s 64 -e trace=all -o \"$1\" \"$2\"",
-            );
-            cmd.arg("sh").arg(tf).arg(exe);
+            let tf = resolve_with_ancestor(tf);
+            assert_outside_tmp(&tf, "trace file");
+            cmd.arg(format!(
+                "{setup} exec strace -f -qq -s 64 -e trace=all -o \"$3\" unshare --pid --fork sh -c 'set -e; mount -t proc proc \"$1/proc\" && cd \"$1/work\" && exec /usr/sbin/chroot \"$1\" /probe' sh \"$r\""
+            ));
+            cmd.arg("sh").arg(&rootfs).arg(&exe).arg(&tf);
         } else {
-            cmd.arg(
-                "mount -t tmpfs tmpfs /tmp && mount -t tmpfs tmpfs /dev/shm && ip link set lo up && exec \"$1\"",
-            );
-            cmd.arg("sh").arg(exe);
+            cmd.arg(format!(
+                "{setup} exec unshare --pid --fork sh -c 'set -e; mount -t proc proc \"$1/proc\" && cd \"$1/work\" && exec /usr/sbin/chroot \"$1\" /probe' sh \"$r\""
+            ));
+            cmd.arg("sh").arg(&rootfs).arg(&exe);
         }
         cmd.current_dir(cwd);
         cmd
+    }
+
+    /// Strips `unshare`, inner `sh`, `mount`, and `chroot` setup syscalls from a trace recorded
+    /// outside `--pid --fork`, returning only lines starting at `execve("/probe", ...)` and
+    /// excluding lines emitted by the outer `unshare` parent process.
+    fn slice_probe_trace(raw: &str) -> Result<String, &'static str> {
+        let mut outer_pid: Option<String> = None;
+        let mut probe_start: Option<usize> = None;
+        let lines: Vec<&str> = raw.lines().collect();
+        for (i, raw_line) in lines.iter().enumerate() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with("---") || line.starts_with("+++") {
+                continue;
+            }
+            let (pid, rest) = split_pid_prefix(line);
+            if rest.starts_with("---") || rest.starts_with("+++") {
+                continue;
+            }
+            if outer_pid.is_none() {
+                outer_pid = pid.map(str::to_owned);
+            }
+            if rest.starts_with("execve(\"/probe\",") {
+                probe_start = Some(i);
+                break;
+            }
+        }
+        let start = probe_start.ok_or("trace never executed /probe")?;
+        let mut out = String::new();
+        for raw_line in &lines[start..] {
+            let line = raw_line.trim();
+            if let Some(op) = outer_pid.as_deref() {
+                let (pid, _) = split_pid_prefix(line);
+                if pid == Some(op) {
+                    continue;
+                }
+            }
+            out.push_str(raw_line);
+            out.push('\n');
+        }
+        Ok(out)
     }
 
     fn split_pid_prefix(line: &str) -> (Option<&str>, &str) {
@@ -828,20 +1074,89 @@ mod linux {
         }
     }
 
+    fn call_args(after: &str) -> &str {
+        let mut depth = 1usize;
+        let mut in_str = false;
+        let mut esc = false;
+        for (i, ch) in after.char_indices() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_str = true,
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &after[..i];
+                    }
+                }
+                _ => {}
+            }
+        }
+        after
+    }
+
+    fn top_level_args(args: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut esc = false;
+        for (i, ch) in args.char_indices() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_str = true,
+                '[' | '{' | '(' => depth += 1,
+                ']' | '}' | ')' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    out.push(args[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        if start <= args.len() {
+            out.push(args[start..].trim());
+        }
+        out
+    }
+
     fn parse_strace(text: &str, timed_out: bool) -> TraceInfo {
         let mut info = TraceInfo::empty();
         info.timed_out = timed_out;
         for raw in text.lines() {
             let line = raw.trim();
-            if line.is_empty()
-                || line.starts_with("---")
-                || line.starts_with("+++")
-                || line.starts_with('<')
-            {
+            if line.is_empty() || line.starts_with("---") || line.starts_with("+++") {
                 continue;
             }
             let rest = strip_pid_prefix(line);
-            if rest.starts_with("---") || rest.starts_with("+++") || rest.starts_with('<') {
+            if rest.starts_with("---") || rest.starts_with("+++") {
+                continue;
+            }
+            if rest.starts_with("<... execve resumed>") {
+                if rest.rsplit_once('=').map(|(_, rc)| rc.trim()) == Some("0") {
+                    info.successful_execves += 1;
+                }
+                continue;
+            }
+            if rest.starts_with('<') {
                 continue;
             }
             let Some((name, after)) = rest.split_once('(') else {
@@ -851,8 +1166,47 @@ mod linux {
                 continue;
             }
             *info.counts.entry(name.to_owned()).or_insert(0) += 1;
-            let args = after.rsplit_once(')').map_or(after, |(a, _)| a);
+            let unfinished = after.contains("<unfinished ...>");
+            let args = call_args(after);
             match name {
+                "execve" => {
+                    if !unfinished && rest.rsplit_once('=').map(|(_, rc)| rc.trim()) == Some("0") {
+                        info.successful_execves += 1;
+                    }
+                }
+                "mmap" => {
+                    if args.contains("MAP_SHARED") {
+                        info.has_mmap_shared = true;
+                    }
+                }
+                "poll" => {
+                    let parts = top_level_args(args);
+                    if unfinished || parts.get(2).copied() != Some("0") {
+                        info.poll_waits = true;
+                    }
+                }
+                "ppoll" => {
+                    let parts = top_level_args(args);
+                    if unfinished || parts.get(2).copied() != Some("{tv_sec=0, tv_nsec=0}") {
+                        info.poll_waits = true;
+                    }
+                }
+                "rt_sigaction" => {
+                    let parts = top_level_args(args);
+                    let sig = parts.first().copied().unwrap_or("");
+                    let act = parts.get(1).copied().unwrap_or("");
+                    let installs_fn = act.contains("sa_sigaction=")
+                        || (act.contains("sa_handler=")
+                            && !act.contains("sa_handler=SIG_DFL")
+                            && !act.contains("sa_handler=SIG_IGN"));
+                    if (unfinished && parts.len() < 2) || installs_fn {
+                        match sig {
+                            "SIGSEGV" => info.sigsegv_handlers += 1,
+                            "SIGBUS" => info.sigbus_handlers += 1,
+                            _ => info.other_signal_handler = true,
+                        }
+                    }
+                }
                 "clone" | "clone3" => info.clone_flags.push(args.to_owned()),
                 "kill" | "tgkill" | "tkill" => info.kill_sigs.push(args.to_owned()),
                 "prctl" => info.prctl_ops.push(args.to_owned()),
@@ -906,16 +1260,25 @@ mod linux {
 
     fn run_many(
         work_dir: &Path,
+        rootfs: &Path,
         exe: &Path,
         runs: usize,
-    ) -> (bool, Vec<i32>, Vec<String>, usize, String, String) {
+    ) -> (
+        bool,
+        Vec<i32>,
+        Vec<String>,
+        usize,
+        String,
+        String,
+        Option<String>,
+    ) {
         let seq = runs / 2;
         let par = runs - seq;
         let mut outs = Vec::with_capacity(runs);
         let mut timeouts = 0usize;
         for _ in 0..seq {
             let cwd = unique_cwd(work_dir, "seq");
-            let r = run_with_timeout(isolated_cmd(&cwd, exe, None), RUN_TIMEOUT);
+            let r = run_with_timeout(isolated_cmd(&cwd, rootfs, exe, None), RUN_TIMEOUT);
             let _ = fs::remove_dir_all(&cwd);
             if r.code == -999 {
                 timeouts += 1;
@@ -929,10 +1292,11 @@ mod linux {
             let mut hs = Vec::new();
             for _ in 0..par {
                 let exe = exe.to_path_buf();
+                let rootfs = rootfs.to_path_buf();
                 let work_dir = work_dir.to_path_buf();
                 hs.push(thread::spawn(move || {
                     let cwd = unique_cwd(&work_dir, "par");
-                    let r = run_with_timeout(isolated_cmd(&cwd, &exe, None), RUN_TIMEOUT);
+                    let r = run_with_timeout(isolated_cmd(&cwd, &rootfs, &exe, None), RUN_TIMEOUT);
                     let _ = fs::remove_dir_all(&cwd);
                     r
                 }));
@@ -968,14 +1332,21 @@ mod linux {
             .find(|o| o.code != 0)
             .map(|o| o.stderr.lines().next().unwrap_or("").trim().to_owned())
             .unwrap_or_default();
+        let lines = ref_lines.len();
         let digest = carrick_ladder::native::sha256_hex(outs[0].stdout.as_bytes());
+        let saved_output = if outs[0].stdout.len() <= MAX_INLINE_OUTPUT_BYTES {
+            Some(outs.swap_remove(0).stdout)
+        } else {
+            None
+        };
         (
             repeatable,
             codes,
             diff.into_iter().collect(),
-            ref_lines.len(),
+            lines,
             sample_err,
             digest,
+            saved_output,
         )
     }
 
@@ -1012,6 +1383,7 @@ mod linux {
         let mut slice = "2";
         let mut reasons = Vec::new();
 
+        let execve_ok = info.successful_execves.max(1);
         for (call, &count) in &info.counts {
             match call.as_str() {
                 "execve" => {
@@ -1019,18 +1391,26 @@ mod linux {
                         bump(&mut slice, &mut reasons, "3", format!("execve x{count}"));
                     }
                 }
+                "mmap" => {
+                    if info.has_mmap_shared {
+                        bump(&mut slice, &mut reasons, "3", "mmap(MAP_SHARED)".to_owned());
+                    }
+                }
                 "poll" | "ppoll" => {
-                    if count > 1 {
-                        bump(&mut slice, &mut reasons, "5", format!("{call} x{count}"));
+                    if info.poll_waits {
+                        bump(&mut slice, &mut reasons, "5", format!("{call} (waits)"));
                     }
                 }
                 "rt_sigaction" => {
-                    if count > 5 {
+                    if info.other_signal_handler
+                        || info.sigsegv_handlers > execve_ok
+                        || info.sigbus_handlers > execve_ok
+                    {
                         bump(
                             &mut slice,
                             &mut reasons,
                             "5",
-                            format!("rt_sigaction x{count}"),
+                            "rt_sigaction (handler)".to_owned(),
                         );
                     }
                 }
@@ -1411,6 +1791,8 @@ mod linux {
     fn evaluate_probe(
         name: &str,
         work_dir: &Path,
+        static_rootfs: &Path,
+        dyn_rootfs: &Path,
         bin_src_dir: &Path,
         musl_bin_dir: &Path,
         dyn_bin_dir: &Path,
@@ -1453,6 +1835,7 @@ mod linux {
                 has_arm_code,
                 lines: 0,
                 output_digest: String::new(),
+                output: None,
             };
         }
 
@@ -1460,10 +1843,10 @@ mod linux {
         let trace_cwd = unique_cwd(work_dir, "trace");
         let trace_file = trace_cwd.join("trace.log");
         let tr = run_with_timeout(
-            isolated_cmd(&trace_cwd, &exe, Some(&trace_file)),
+            isolated_cmd(&trace_cwd, static_rootfs, &exe, Some(&trace_file)),
             STRACE_TIMEOUT,
         );
-        let trace_text = fs::read_to_string(&trace_file).unwrap_or_else(|e| {
+        let raw_trace = fs::read_to_string(&trace_file).unwrap_or_else(|e| {
             panic!(
                 "{name}: failed to read trace {} (exit={}, stderr={:?}): {e}",
                 trace_file.display(),
@@ -1472,6 +1855,13 @@ mod linux {
             )
         });
         let _ = fs::remove_dir_all(&trace_cwd);
+        let trace_text = slice_probe_trace(&raw_trace).unwrap_or_else(|e| {
+            panic!(
+                "{name}: failed to locate /probe in trace (exit={}, stderr={:?}): {e}",
+                tr.code,
+                tr.stderr.trim()
+            )
+        });
         validate_trace(&trace_text).unwrap_or_else(|e| {
             panic!(
                 "{name}: invalid trace (exit={}, stderr={:?}): {e}",
@@ -1495,8 +1885,8 @@ mod linux {
             slice_reasons.push("strace timed out".to_owned());
         }
 
-        let (repeatable, exit_codes, diff_lines, lines, sample_err, digest) =
-            run_many(work_dir, &exe, runs);
+        let (repeatable, exit_codes, diff_lines, lines, sample_err, digest, output) =
+            run_many(work_dir, static_rootfs, &exe, runs);
 
         let dynamic_run = if is_vdso {
             if let Some(err) = dyn_err {
@@ -1509,7 +1899,8 @@ mod linux {
                 })
             } else {
                 let dexe = dyn_bin_dir.join(name);
-                let (drep, dcodes, ddiff, dlines, derr, _) = run_many(work_dir, &dexe, runs);
+                let (drep, dcodes, ddiff, dlines, derr, _, _) =
+                    run_many(work_dir, dyn_rootfs, &dexe, runs);
                 Some(DynamicResult {
                     exit_codes: dcodes,
                     repeatable: drep,
@@ -1598,6 +1989,7 @@ mod linux {
             has_arm_code,
             lines,
             output_digest: digest,
+            output,
         }
     }
 
@@ -1621,10 +2013,19 @@ mod linux {
     }
 
     fn render_markdown(report: &Report, path: &Path) {
+        let out = render_markdown_string(report);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create markdown parent dir");
+        }
+        let mut f = fs::File::create(path).expect("create markdown");
+        f.write_all(out.as_bytes()).expect("write markdown");
+    }
+
+    fn render_markdown_string(report: &Report) -> String {
         let mut out = String::new();
         out.push_str("# Linux test programs (from `origin/main:conformance-probes/`)\n\n");
         out.push_str(&format!(
-            "Generated by `cargo run -p carrick-ladder --bin sort_probes` on `{}` (kernel `{}`, paging `{}`), target `{}` (dynamic vDSO fallback `{}`), **{} runs per probe** ({} sequential + {} parallel, each in its own user/mount/network namespace with a fresh `/tmp`, fresh `/dev/shm`, and `lo` up).\n\n",
+            "Generated by `cargo run -p carrick-ladder --bin sort_probes` on `{}` (kernel `{}`, paging `{}`), target `{}` (dynamic vDSO fallback `{}`), **{} runs per probe** ({} sequential + {} parallel, each run as PID 1 inside its own user/mount/PID/UTS/network namespace with `lo` up, hostname `{FIXED_HOSTNAME}`, a read-only root-owned rootfs, fresh writable `/tmp`, `/dev/shm`, `/work`, `/dev/pts`, and `/proc`, and fixed limits).\n\n",
             report.arch,
             if report.kernel.is_empty() {
                 "unknown"
@@ -1641,6 +2042,9 @@ mod linux {
             report.runs_per_probe,
             report.runs_per_probe / 2,
             report.runs_per_probe - report.runs_per_probe / 2
+        ));
+        out.push_str(&format!(
+            "Isolation contract (what `carrick next` must match for programs that depend on it): fixed limits are {FIXED_LIMITS_DESC}. Read-only rootfs (owned by mapped root `0:0`) contains `/etc/passwd` (`root` and `nobody` only, mode `0644`), `/etc/group` (`root` and `nogroup`, mode `0644`), `/etc/hostname` (`{FIXED_HOSTNAME}`), `/etc/hosts` (`127.0.0.1 localhost`, `127.0.1.1 {FIXED_HOSTNAME}`, `::1 localhost`), `/etc/nsswitch.conf` (`hosts: files dns`), `/etc/resolv.conf` (`nameserver 127.0.0.1`), empty root-owned directories `/usr`, `/usr/bin`, `/usr/lib`, `/var`, `/var/cache`, `/var/cache/apt`, `/root` (`0700`), `/bin/sh`, `/bin/true`, `/bin/sleep` (plus `ldd` shared libraries only for those non-static binaries and, in a separate rootfs, for non-static vDSO probes), bind-mounted `/dev/{{null,zero,random,urandom,tty}}`, `/dev/ptmx -> pts/ptmx` with a fresh `devpts` on `/dev/pts`, `/sys` (rbind), `/proc` (fresh in the PID namespace), writable `tmpfs` on `/tmp`, `/dev/shm`, and `/work`, and the probe executable bound read-only at `/probe`.\n\n"
         ));
         out.push_str("Machine-readable data lives in `crates/carrick-ladder/native/linux-tests.json`; manual slice decisions and notes live in `crates/carrick-ladder/native/linux-tests-notes.json`; re-render with `--render-only`.\n\n");
         out.push_str(
@@ -1808,11 +2212,7 @@ mod linux {
             ));
         }
 
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("create markdown parent dir");
-        }
-        let mut f = fs::File::create(path).expect("create markdown");
-        f.write_all(out.as_bytes()).expect("write markdown");
+        out
     }
 
     fn print_summary(report: &Report) {
@@ -1862,18 +2262,97 @@ mod linux {
     }
 
     #[test]
-    fn checked_in_report_and_notes_leave_no_slice1_or_check_by_hand_rows() {
-        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("native");
-        let text = fs::read_to_string(base.join("linux-tests.json")).expect("read data JSON");
-        let mut report: Report = serde_json::from_str(&text).expect("parse data JSON");
+    fn slice_probe_trace_keeps_only_probe_and_drops_outer_unshare() {
+        let raw = concat!(
+            "100 execve(\"/usr/bin/unshare\", [\"unshare\"], 0) = 0\n",
+            "100 clone(child_stack=NULL, flags=CLONE_NEWPID|SIGCHLD) = 101\n",
+            "101 execve(\"/usr/sbin/chroot\", [\"chroot\"], 0) = 0\n",
+            "101 execve(\"/probe\", [\"/probe\"], 0) = 0\n",
+            "101 getpid() = 1\n",
+            "101 exit_group(0) = ?\n",
+            "100 wait4(101, [{WIFEXITED(s)}], 0, NULL) = 101\n",
+            "100 exit_group(0) = ?\n",
+        );
+        let sliced = slice_probe_trace(raw).expect("slice probe trace");
+        assert!(validate_trace(&sliced).is_ok());
+        assert!(!sliced.contains("unshare"));
+        assert!(!sliced.contains("chroot"));
+        assert!(!sliced.contains("wait4"));
+        assert!(sliced.contains("getpid()"));
+        assert!(slice_probe_trace("100 execve(\"/usr/bin/unshare\", [], 0) = 0\n").is_err());
+    }
+
+    #[test]
+    fn parse_strace_reads_mmap_poll_and_sigaction_arguments() {
+        let base = concat!(
+            "execve(\"/p\", [\"/p\"], 0) = 0\n",
+            "poll([{fd=0, events=0}], 1, 0) = 0 (Timeout)\n",
+            "rt_sigaction(SIGPIPE, {sa_handler=SIG_IGN, sa_mask=[]}, NULL, 8) = 0\n",
+            "rt_sigaction(SIGSEGV, {sa_handler=0x1000, sa_mask=[]}, NULL, 8) = 0\n",
+            "rt_sigaction(SIGBUS, {sa_handler=0x1000, sa_mask=[]}, NULL, 8) = 0\n",
+            "mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x1000\n",
+            "execve(\"/p\", [\"/p\", \"2\"], 0) = 0\n",
+            "poll([{fd=0, events=0}], 1, 0) = 0 (Timeout)\n",
+            "rt_sigaction(SIGSEGV, {sa_handler=0x2000, sa_mask=[]}, NULL, 8) = 0\n",
+            "rt_sigaction(SIGBUS, {sa_handler=0x2000, sa_mask=[]}, NULL, 8) = 0\n",
+            "ppoll([{fd=0, events=0}], 1, {tv_sec=0, tv_nsec=0}, NULL, 8) = 0\n",
+            "rt_sigaction(SIGUSR1, NULL, {sa_handler=SIG_DFL}, 8) = 0\n",
+        );
+        let (sl, _) = classify_slice(&parse_strace(base, false));
         assert_eq!(
-            report.probes.iter().filter(|p| p.slice == "1").count(),
+            sl, "3",
+            "two successful execves with startup poll/ppoll/sigaction and MAP_PRIVATE stay in slice 3"
+        );
+
+        let failed_exec = format!(
+            "{base}execve(\"/missing\", [\"/missing\"], 0) = -1 ENOENT\nrt_sigaction(SIGSEGV, {{sa_handler=0x3000, sa_mask=[]}}, NULL, 8) = 0\n"
+        );
+        assert_eq!(
+            classify_slice(&parse_strace(&failed_exec, false)).0,
+            "5",
+            "a failed execve does not grant an extra baseline SIGSEGV handler"
+        );
+
+        let shared = format!(
+            "{base}mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS, -1, 0) = 0x1000\n"
+        );
+        assert!(parse_strace(&shared, false).has_mmap_shared);
+
+        let waits = format!("{base}poll([{{fd=3, events=POLLIN}}], 1, -1) = 1\n");
+        assert_eq!(classify_slice(&parse_strace(&waits, false)).0, "5");
+
+        let ppoll_waits = format!(
+            "{base}ppoll([{{fd=3, events=POLLIN}}], 1, {{tv_sec=1, tv_nsec=0}}, NULL, 8) = 0\n"
+        );
+        assert_eq!(classify_slice(&parse_strace(&ppoll_waits, false)).0, "5");
+
+        let handler = format!(
+            "{base}rt_sigaction(SIGUSR1, {{sa_handler=0x3000, sa_mask=[]}}, NULL, 8) = 0\n"
+        );
+        assert_eq!(classify_slice(&parse_strace(&handler, false)).0, "5");
+
+        let siginfo_handler = format!(
+            "{base}rt_sigaction(SIGSEGV, {{sa_sigaction=0x3000, sa_flags=SA_SIGINFO}}, NULL, 8) = 0\n"
+        );
+        assert_eq!(
+            classify_slice(&parse_strace(&siginfo_handler, false)).0,
+            "5"
+        );
+    }
+
+    #[test]
+    fn checked_in_report_notes_and_page_hold_together() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let base = manifest.join("native");
+        let text = fs::read_to_string(base.join("linux-tests.json")).expect("read data JSON");
+        let raw: Report = serde_json::from_str(&text).expect("parse data JSON");
+        assert_eq!(
+            raw.probes.iter().filter(|p| p.slice == "1").count(),
             0,
             "checked-in linux-tests.json must have no slice 1 rows"
         );
         assert_eq!(
-            report
-                .probes
+            raw.probes
                 .iter()
                 .filter(|p| p.slice == "check by hand")
                 .count(),
@@ -1881,8 +2360,54 @@ mod linux {
             "checked-in linux-tests.json must have no check by hand rows"
         );
         let notes = load_notes(&base.join("linux-tests-notes.json"));
-        apply_notes(&mut report.probes, &notes, true);
-        for p in &report.probes {
+        let before: Vec<_> = raw
+            .probes
+            .iter()
+            .map(|p| {
+                (
+                    p.name.as_str(),
+                    p.slice.as_str(),
+                    p.action.as_str(),
+                    p.needs.clone(),
+                )
+            })
+            .collect();
+        let mut applied = raw.clone();
+        apply_notes(&mut applied.probes, &notes, true);
+        let after: Vec<_> = applied
+            .probes
+            .iter()
+            .map(|p| {
+                (
+                    p.name.as_str(),
+                    p.slice.as_str(),
+                    p.action.as_str(),
+                    p.needs.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            before, after,
+            "linux-tests.json disagrees with linux-tests-notes.json; re-run sort_probes --reapply-notes"
+        );
+        for p in &applied.probes {
+            let overridden = notes.get(&p.name).is_some_and(|n| n.slice.is_some());
+            if !overridden && !p.slice_reasons.is_empty() {
+                let max_reason = p
+                    .slice_reasons
+                    .iter()
+                    .filter_map(|r| r.split_once(':').map(|(s, _)| slice_rank(s.trim())))
+                    .max()
+                    .unwrap_or(2);
+                assert_eq!(
+                    slice_rank(&p.slice),
+                    max_reason,
+                    "{}: slice {:?} disagrees with slice_reasons {:?}",
+                    p.name,
+                    p.slice,
+                    p.slice_reasons
+                );
+            }
             if matches!(p.slice.as_str(), "2" | "3") && p.action != "leave" {
                 let arm_unbuilt = !p.build_ok && p.needs.iter().any(|n| n == "aarch64");
                 assert!(
@@ -1913,6 +2438,13 @@ mod linux {
                 }
             }
         }
+        let page_path = manifest.join("../../docs/design/linux-tests.md");
+        let page = fs::read_to_string(&page_path).expect("read linux-tests.md");
+        let rendered = render_markdown_string(&applied);
+        assert_eq!(
+            page, rendered,
+            "docs/design/linux-tests.md is out of sync with data and notes; re-run sort_probes --render-only"
+        );
     }
 
     #[test]
