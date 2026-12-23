@@ -178,13 +178,16 @@ impl<S: Sys> Census<S> {
         );
         let program = must(thread.program.as_ref(), "a process begins with its thread");
         let number = thread.id();
-        if self.first == First::Comes {
+        let is_a_child = self.first != First::Comes;
+        if !is_a_child {
             self.first = First::Is(number)
         }
         let twice = self.all.insert(place, number, program.process.clone());
         check(twice.is_none(), "two processes have the same number");
         program.process.gets(at, thread);
-        Thread::start(thread, at)
+        if !(is_a_child && wrong!(ChildNeverStarts)) {
+            Thread::start(thread, at)
+        }
     }
     /// Somebody ends the container just now, and may not have come to this member yet. So it hears of that here.
     pub(crate) fn tell(&self, at: &mut At<'_, ContainerL>, member: &Thread<S>) {

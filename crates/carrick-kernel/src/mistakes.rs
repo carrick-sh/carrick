@@ -314,6 +314,9 @@ carrick_wire::mistakes! {
     /// Whoever waits until a copy has loaded waits for ever, because it never loads anything.
     CopyNeverLoads => ["carrick-ladder a_container_ends_with_its_first_process"
         says "every thread sleeps, and the row isn't over"];
+    /// A child is in its container, and nobody gives it to a CPU.
+    ChildNeverStarts => ["carrick-ladder a_container_ends_with_its_first_process"
+        says "a thread could run, and nobody has queued it"];
     /// The first process of a container goes, and nobody ends the others.
     ContainerOutlivesItsFirst => ["carrick-ladder a_container_ends_with_its_first_process"
         says "every thread sleeps, and the row isn't over"];

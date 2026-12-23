@@ -313,13 +313,13 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 | `a_parent_killed_before_the_commit_has_no_child`, at every step of a fork | `CommitsBesideAKill` |
 | `a_child_killed_before_its_first_step` | `ChildSkipsTheLook` |
 | `a_container_ends_as_a_process_forks`, with more members than one portion. Somebody ends it, or its first process leaves. It goes on until a kill has come in the middle of a commit 8 times in each way | `JoinsWhileEnding`, `EndsOnePortion`, `TellsNoReason` |
-| `a_container_ends_with_its_first_process`, and is empty once the others have left. A copy counts as loaded | `ContainerOutlivesItsFirst`, `EmptyWithTheFirst`, `CopyNeverLoads` |
+| `a_container_ends_with_its_first_process`, and is empty once the others have left. A copy counts as loaded | `ContainerOutlivesItsFirst`, `EmptyWithTheFirst`, `CopyNeverLoads`, `ChildNeverStarts` |
 | `a_container_ends_for_one_reason`, on the fake CPU: two end it at once, and one overtakes the other between two portions | `EachEndHasItsReason` |
 | `the_job_ends_with_its_last_process` | `JobWaitsForTheFirst` |
 | `who_gives_way_goes_last` | `ProgramKeepsItsCpu` |
 | `a_long_loop_breathes`: it's killed by a thread that needs its CPU | `LongLoopKeepsItsCpu`, `LongLoopKeepsErrands`, `LongLoopIsDeaf` |
 | `a_personality_changes_a_thread_pointer` | `ExtraIsOnlyLookedAt` |
-| `an_abandoned_child_leaves_nothing`, also after a sleep with it in hand | `UnusedStackIsLost`, `UncommittedIsLost` |
+| `an_abandoned_child_leaves_nothing`, also after a sleep with it in hand, and if its family refuses it | `UnusedStackIsLost`, `UncommittedIsLost`, `RefusalIsIgnored` |
 | `a_fork_without_memory_leaves_nothing`, at each place where it can fail | `LaunchLosesItsStack` |
 
 *It checks itself:* a container that is empty has no process, and one that goes was empty. A process whose container has ended has been told. Nobody joins a container that has ended.
