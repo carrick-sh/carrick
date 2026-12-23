@@ -88,7 +88,7 @@ pub fn run_with<A: Arch>(
         // SAFETY: the loader made it, and all its uses are atomic.
         let seed = unsafe { seen::<A>(record.seed).cast::<Seed>().as_ref() };
         let kernel = must(
-            Kernel::<Real<A>>::new(&mut at, kinds, seed).ok(),
+            Kernel::new(&mut at, kinds, &Real::<A>::SCHEDULER, seed).ok(),
             "no memory for the kernel",
         );
         // SAFETY: nobody reads it before `ready`.
@@ -123,9 +123,9 @@ pub struct Kernel<S: Sys> {
 /// What the scheduler does for the others. A personality doesn't know which machine it runs on, and it launches
 /// programs too.
 pub(crate) struct Scheduler<S: Sys> {
-    seat: fn() -> S::Seat,
+    pub(crate) seat: fn() -> S::Seat,
     /// Where the thread will begin.
-    prepare: fn(&S::Seat, KernelStack),
+    pub(crate) prepare: fn(&S::Seat, KernelStack),
     /// Its stack is prepared. Now somebody may queue it.
     pub(crate) may_run: fn(Ref<Thread<S>>),
     /// The stack of a thread that nobody has ever started.
@@ -151,47 +151,54 @@ impl Law for LastId {
     /// Nothing waits for a number.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
-impl<A: Arch> Kernel<Real<A>> {
-    fn new(
+impl<A: Arch> Real<A> {
+    const SCHEDULER: Scheduler<Self> = Scheduler {
+        seat: Seat::new,
+        prepare: prepare::<A>,
+        may_run: may_run::<A>,
+        unused_stack: Seat::unused_stack,
+        give_way: give_way::<A>,
+        hurry: hurry::<A>,
+        has_stack: Seat::has_stack,
+        is_started: Seat::is_started,
+    };
+}
+impl<S: Sys> Kernel<S> {
+    /// This CPU has its record already.
+    pub(crate) fn new(
         at: &mut At<'_, Top>,
-        kinds: Add<Real<A>>,
+        kinds: Add<S>,
+        sched: &'static Scheduler<S>,
         seed: &Seed,
     ) -> Result<&'static Self, NoMemory> {
-        let kernel = Self::parts(at, kinds)?;
-        let kernel = Real::<A>::memory().keep(at, kernel)?;
+        let kernel = Self::parts(at, kinds, sched)?;
+        let kernel = S::memory().keep(at, kernel)?;
         kernel.random.begin(at, seed);
         Ok(kernel)
     }
     /// A function of its own, because both need much of the stack.
-    fn parts(at: &mut At<'_, Top>, kinds: Add<Real<A>>) -> Result<Self, NoMemory> {
+    fn parts(
+        at: &mut At<'_, Top>,
+        kinds: Add<S>,
+        sched: &'static Scheduler<S>,
+    ) -> Result<Self, NoMemory> {
         let mut all = Kinds::new();
         kinds(&mut all, at)?;
         Ok(Kernel {
             kinds: all,
-            containers: pool::<Real<A>, _>(at)?,
-            processes: pool::<Real<A>, _>(at)?,
-            threads: pool::<Real<A>, _>(at)?,
-            jobs: pool::<Real<A>, _>(at)?,
-            channels: pool::<Real<A>, _>(at)?,
-            copies: Real::<A>::memory().keep(at, Pool::new::<Real<A>>())?,
+            containers: pool::<S, _>(at)?,
+            processes: pool::<S, _>(at)?,
+            threads: pool::<S, _>(at)?,
+            jobs: pool::<S, _>(at)?,
+            channels: pool::<S, _>(at)?,
+            copies: S::memory().keep(at, Pool::new::<S>())?,
             requests: ThisCpu::here(at).0.ground.requests,
             last: Locked::new(LastId {
                 id: ThreadId(0),
                 closed: false,
             }),
             random: Random::new(),
-            sched: const {
-                &Scheduler {
-                    seat: Seat::new,
-                    prepare: prepare::<A>,
-                    may_run: may_run::<A>,
-                    unused_stack: Seat::unused_stack,
-                    give_way: give_way::<A>,
-                    hurry: hurry::<A>,
-                    has_stack: Seat::has_stack,
-                    is_started: Seat::is_started,
-                }
-            },
+            sched,
         })
     }
 }
