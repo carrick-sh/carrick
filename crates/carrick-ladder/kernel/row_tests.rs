@@ -213,8 +213,11 @@ impl Row<'_, '_, '_> {
     }
     /// Each waits on its CPU until the others are there, so no CPU can have run two of them.
     fn each_cpu_runs_one(&mut self) {
-        assert_eq!(record().cpus, 2, "these rows are for two CPUs");
-        self.together([Does::Meet, Does::Meet])
+        match record().cpus {
+            2 => self.together([(); 2].map(|()| Does::Meet)),
+            4 => self.together([(); 4].map(|()| Does::Meet)),
+            n => panic!("no row is for {n} CPUs"),
+        }
     }
 
     fn two_threads_pass_a_token(&mut self) {
@@ -399,16 +402,21 @@ impl Row<'_, '_, '_> {
             "an earlier time waited for the later alarm: only {in_time} were in time"
         );
     }
-    /// The other CPU opens a lock and wants it again at once, all the while. We need it now and then.
+    /// All other CPUs open a lock and want it again at once, all the while. We need it now and then.
     ///
-    /// The host may stop either CPU at any time, so no wait can have a limit in time. So we count how often the
-    /// other one has had the lock again since our last look. However long somebody is stopped, that's once.
+    /// The host may stop any CPU at any time, so no wait can have a limit in time. So we count how often the
+    /// others have had the lock again since our last look. However long we are stopped, that's once.
     fn a_busy_lock_is_left_to_whoever_waits(&mut self) {
         let lock = Machine::memory().keep(self.at, SpinLock::new());
         let lock: &'static SpinLock<Machine> = lock.expect("room for a lock");
         BUSY.store(ptr::from_ref(lock).cast_mut(), Release);
-        let other = self.launch(Does::KeepsALockBusy);
-        while TAKEN.load(Relaxed) == 0 {
+        // One for each of the other CPUs, because none of them ever sleeps.
+        let others = [(); 3].map(|()| Cell::new(None));
+        let others = &others[..record().cpus as usize - 1];
+        for other in others {
+            other.set(Some(self.launch(Does::KeepsALockBusy)))
+        }
+        while BUSY_CPUS.load(Relaxed) as usize != others.len() {
             spin_loop()
         }
         let mut longest = 0;
@@ -429,11 +437,13 @@ impl Row<'_, '_, '_> {
             round_done();
         }
         BUSY.store(null_mut(), Relaxed);
-        self.end_of(&other);
+        for other in others {
+            self.end_of(&other.take().expect("we have launched it"));
+        }
         shared().out[1].store(longest, Relaxed);
         assert!(
             longest <= 1_000,
-            "a CPU waits for a lock, and another one has had it again {longest} times"
+            "a CPU waits for a lock, and others have had it again {longest} times"
         );
     }
     fn sleep_until(&mut self, deadline: Ticks) {
@@ -718,8 +728,9 @@ static SLEPT_ON: AtomicU32 = AtomicU32::new(0);
 /// The CPU where a program of [`Does::Calls`] was last heard of.
 static RUNS_ON: AtomicU32 = AtomicU32::new(NOWHERE);
 const NOWHERE: u32 = u32::MAX;
-/// For [`Does::KeepsALockBusy`], and how often it has had it.
+/// For [`Does::KeepsALockBusy`], how many do that, and how often they have had it.
 static BUSY: AtomicPtr<SpinLock<Machine>> = AtomicPtr::new(null_mut());
+static BUSY_CPUS: AtomicU32 = AtomicU32::new(0);
 static TAKEN: AtomicU64 = AtomicU64::new(0);
 
 /// The steps of a program's end so far, a digit for each: its thread's role ends (1), then what that has dropped
@@ -773,7 +784,8 @@ impl Rows {
     }
     fn meet(&self) {
         let n = self.met.fetch_add(1, AcqRel);
-        let all = (n / 2 + 1) * 2;
+        let cpus = record().cpus;
+        let all = (n / cpus + 1) * cpus;
         while self.met.load(Acquire) < all {
             spin_loop()
         }
@@ -839,6 +851,7 @@ impl Personality<Machine> for Rows {
         match Does::read(&what.payload) {
             Does::Meet => self.meet(),
             Does::KeepsALockBusy => {
+                BUSY_CPUS.fetch_add(1, Relaxed);
                 // SAFETY: the first thread has made it, and it stays.
                 while let Some(lock) = unsafe { BUSY.load(Acquire).as_ref() } {
                     let take = || TAKEN.store(TAKEN.load(Relaxed) + 1, Relaxed);

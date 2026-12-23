@@ -62,8 +62,16 @@ fn an_earlier_time_moves_the_alarm() {
 }
 #[test]
 fn a_busy_lock_is_left_to_whoever_waits() {
-    let end = passes("a_busy_lock_is_left_to_whoever_waits", 5_000);
-    println!("another CPU has had it again at most {} times", end.out[1]);
+    a_busy_lock(2)
+}
+/// With one other CPU, a question is always our own.
+#[test]
+fn a_lock_that_three_others_want_is_left_to_whoever_waits() {
+    a_busy_lock(4)
+}
+fn a_busy_lock(cpus: u32) {
+    let end = machine::passes_with(&KERNEL, "a_busy_lock_is_left_to_whoever_waits", cpus, 5_000);
+    println!("others have had it again at most {} times", end.out[1]);
 }
 #[test]
 fn two_programs_pass_a_token() {
