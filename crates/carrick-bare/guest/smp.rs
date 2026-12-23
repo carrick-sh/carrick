@@ -134,6 +134,7 @@ fn flush_test(cx: &mut Cx, do_flush: bool) {
             unsafe { A::window(old).cast::<AtomicU32>().as_ref() }
                 .store(0xbad0_0000 | round as u32, Release);
             pte.store(Pte::encode(Entry::Page(new, RO)), Release);
+            A::publish_entries();
             if do_flush {
                 let got = load_once_mapped(FLUSH_VA);
                 assert_eq!(got, round as u32, "this CPU's own old page");

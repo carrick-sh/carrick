@@ -110,6 +110,7 @@ unsafe impl Arch for FakeCpu {
     fn flush(root: &FakeRoot, range: VaRange) -> FakeFlush {
         todo!()
     }
+    fn publish_entries() {}
     fn publish_code(_: Frame) {}
     fn window(frame: Frame) -> NonNull<u8> {
         todo!()

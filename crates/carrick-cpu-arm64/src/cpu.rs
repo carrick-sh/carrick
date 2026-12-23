@@ -339,12 +339,13 @@ unsafe impl Arch for Arm64 {
             arm::unmask();
             return Trap::Pending;
         }
-        // SAFETY: what the kernel wrote to a page table is there before the program looks.
-        unsafe { asm!("dsb ishst") };
         // SAFETY: nothing in `regs` can keep the kernel, and it is ours until this returns.
         let Stopped { cause, address } = unsafe { enter_user_asm(regs) };
         if cause == INTERRUPTED.cast_unsigned() {
             return Trap::Pending;
+        }
+        if wrong!(TrapLeavesInterruptsOff) {
+            arm::mask()
         }
         trap::from_user(cause, address, regs.sp).unwrap_or_else(|| {
             let site = [regs.pc, regs.sp, regs.general[29], cause, address];
@@ -425,6 +426,9 @@ unsafe impl Arch for Arm64 {
     fn flush(_: &Root, range: VaRange) -> Flushing {
         arm::start_flush(ID, range.start.get(), range.pages.0);
         Flushing(())
+    }
+    fn publish_entries() {
+        arm::publish_entries()
     }
     fn publish_code(frame: Frame) {
         arm::publish_code(frame)
