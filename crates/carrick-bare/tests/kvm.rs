@@ -227,6 +227,12 @@ fn flush_waits_for_readers() {
     for (cpus, rounds) in [(4, 1000), (8, 1000), (16, 400), (20, 200)] {
         let end = passes::<Kvm>(&elf, opts(), "flush_waits_for_readers", cpus, rounds);
         assert!(end.out[1] > 0, "readers never copied page 2 on {cpus} CPUs");
+        assert_eq!(
+            end.out[2],
+            u64::from(rounds),
+            "only {} of {rounds} rounds aimed at an active reader on {cpus} CPUs",
+            end.out[2]
+        );
     }
 }
 
