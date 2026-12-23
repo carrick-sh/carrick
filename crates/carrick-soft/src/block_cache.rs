@@ -92,6 +92,20 @@ impl CodeBytes {
     }
 }
 
+/// The host's memory that a resident value keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Kept {
+    pub code: CodeBytes,
+    /// Everything but the code, such as what the CPU has to know about each instruction. It is counted, but no budget
+    /// bounds it yet (#4592).
+    pub beside: usize,
+}
+impl From<CodeBytes> for Kept {
+    fn from(code: CodeBytes) -> Kept {
+        Kept { code, beside: 0 }
+    }
+}
+
 /// The host footprint of an owner's prepared code.
 pub trait CodeFootprint {
     fn code_bytes(&self) -> CodeBytes;
@@ -163,6 +177,9 @@ pub struct ResidencyCensus {
     pub code_bytes: CodeBytes,
     pub peak_blocks: usize,
     pub peak_code_bytes: CodeBytes,
+    /// See [`Kept::beside`].
+    pub beside: usize,
+    pub peak_beside: usize,
     pub evictions: u64,
 }
 
@@ -239,7 +256,7 @@ impl BlockCacheL1Stats {
 struct Slot<K, V> {
     key: K,
     value: V,
-    bytes: CodeBytes,
+    kept: Kept,
     referenced: Cell<bool>,
 }
 
@@ -364,9 +381,9 @@ impl<K: Copy + Ord, V> BlockCache<K, V> {
         key: K,
         hash: usize,
         value: V,
-        bytes: CodeBytes,
+        kept: impl Into<Kept>,
     ) -> BlockLink {
-        let link = self.insert_link(key, value, bytes);
+        let link = self.insert_link(key, value, kept);
         if link != BlockLink::NONE {
             self.l1[hash & BLOCK_CACHE_L1_MASK].set(link.0);
         }
@@ -376,8 +393,8 @@ impl<K: Copy + Ord, V> BlockCache<K, V> {
     /// Insert or replace `key` and seed the direct-mapped L1 slot index for
     /// `hash` so the next lookup hits L1 immediately without a second `BTreeMap`
     /// probe.
-    pub fn insert_hashed(&mut self, key: K, hash: usize, value: V, bytes: CodeBytes) -> &V {
-        let link = self.insert_hashed_link(key, hash, value, bytes);
+    pub fn insert_hashed(&mut self, key: K, hash: usize, value: V, kept: impl Into<Kept>) -> &V {
+        let link = self.insert_hashed_link(key, hash, value, kept);
         let Some(slot) = self.slots.get(link.0).and_then(Option::as_ref) else {
             unreachable!("the inserted slot is occupied");
         };
@@ -385,8 +402,8 @@ impl<K: Copy + Ord, V> BlockCache<K, V> {
     }
 
     /// Insert or replace `key`, returning the entry's [`BlockLink`].
-    pub fn insert_link(&mut self, key: K, value: V, bytes: CodeBytes) -> BlockLink {
-        self.insert(key, value, bytes);
+    pub fn insert_link(&mut self, key: K, value: V, kept: impl Into<Kept>) -> BlockLink {
+        self.insert(key, value, kept);
         match self.index.get(&key) {
             Some(&at) => BlockLink(at),
             None => BlockLink::NONE,
@@ -396,15 +413,18 @@ impl<K: Copy + Ord, V> BlockCache<K, V> {
     /// Insert or replace `key`. A replacement keeps its slot, so repeated
     /// changes to one block do not evict its peers. The new value is never
     /// the victim of its own insert.
-    pub fn insert(&mut self, key: K, value: V, bytes: CodeBytes) -> &V {
+    pub fn insert(&mut self, key: K, value: V, kept: impl Into<Kept>) -> &V {
+        let kept = kept.into();
+        let bytes = kept.code;
         let slot = match self.index.get(&key) {
             Some(&at) => {
                 let Some(old) = self.slots[at].as_mut() else {
                     unreachable!("an indexed slot is occupied");
                 };
-                self.census.code_bytes = CodeBytes(self.census.code_bytes.0 - old.bytes.0);
+                self.census.code_bytes = CodeBytes(self.census.code_bytes.0 - old.kept.code.0);
+                self.census.beside -= old.kept.beside;
                 old.value = value;
-                old.bytes = bytes;
+                old.kept = kept;
                 at
             }
             None => {
@@ -416,7 +436,7 @@ impl<K: Copy + Ord, V> BlockCache<K, V> {
                 self.slots[at] = Some(Slot {
                     key,
                     value,
-                    bytes,
+                    kept,
                     referenced: Cell::new(false),
                 });
                 self.index.insert(key, at);
@@ -430,6 +450,8 @@ impl<K: Copy + Ord, V> BlockCache<K, V> {
         self.census.blocks = self.index.len();
         self.census.peak_blocks = self.census.peak_blocks.max(self.census.blocks);
         self.census.peak_code_bytes = self.census.peak_code_bytes.max(self.census.code_bytes);
+        self.census.beside += kept.beside;
+        self.census.peak_beside = self.census.peak_beside.max(self.census.beside);
         let Some(slot) = self.slots[slot].as_ref() else {
             unreachable!("the inserted slot is occupied");
         };
@@ -459,7 +481,8 @@ impl<K: Copy + Ord, V> BlockCache<K, V> {
             }
             if let Some(victim) = self.slots[at].take() {
                 self.index.remove(&victim.key);
-                self.census.code_bytes = CodeBytes(self.census.code_bytes.0 - victim.bytes.0);
+                self.census.code_bytes = CodeBytes(self.census.code_bytes.0 - victim.kept.code.0);
+                self.census.beside -= victim.kept.beside;
                 self.census.evictions += 1;
             }
             self.vacant.push(at);
@@ -474,6 +497,7 @@ impl<K: Copy + Ord, V> BlockCache<K, V> {
         self.hand = 0;
         self.census.blocks = 0;
         self.census.code_bytes = CodeBytes::ZERO;
+        self.census.beside = 0;
     }
 }
 
@@ -2543,6 +2567,28 @@ mod tests {
         cache.clear();
         assert_eq!(Rc::strong_count(&live), 1);
         assert_eq!(cache.census().code_bytes, CodeBytes::ZERO);
+    }
+
+    /// Whatever comes in beside the code goes out again: with a new value for the same key, with a victim, and with all.
+    #[test]
+    fn what_is_kept_beside_the_code_is_counted() {
+        let kept = |beside| Kept {
+            code: CodeBytes::new(4096),
+            beside,
+        };
+        let mut cache = BlockCache::new(budget(2, usize::MAX));
+        let mut counts = Vec::new();
+        for (key, beside) in [(1, 100), (2, 20), (2, 3), (3, 4000)] {
+            cache.insert(key, (), kept(beside));
+            counts.push(cache.census().beside);
+        }
+        // The last one took the place of the first.
+        assert_eq!(counts, [100, 120, 103, 4003]);
+        cache.clear();
+        assert_eq!(
+            (cache.census().beside, cache.census().peak_beside),
+            (0, 4003)
+        );
     }
 
     #[test]

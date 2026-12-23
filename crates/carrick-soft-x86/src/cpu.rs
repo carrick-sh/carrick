@@ -1,7 +1,7 @@
 //! Level 0 `SoftCpu` execution engine and executable code-buffer management.
 
 use carrick_soft::block_cache::{
-    BlockCache, BlockCacheL1Stats, BlockLink, ChainSlot, ChainSlots, CodeBytes,
+    BlockCache, BlockCacheL1Stats, BlockLink, ChainSlot, ChainSlots, CodeBytes, Kept,
     RegimeChainGeneration, RegimeChainState, RegimeChainTransition, RegimeHandle, ResidencyBudget,
     ResidencyCensus, ResidentBlocks, SlotMask, block_cache_l1_hash,
 };
@@ -94,7 +94,8 @@ const fn block_key_hash(rip: u64, mode: ModeKey, regime: RegimeKey) -> usize {
 /// The x86 soft CPU's resident code budget (#2717): use-aware eviction.
 /// Each block owns one slot of the CPU's shared code arena (#3710), and
 /// `CodeBytes` counts that slot: the block's code rounded up to a host cache
-/// line.
+/// line. What a block keeps besides is more than that. [`SoftCpu::code_residency`]
+/// counts it, but this doesn't bound it yet (#4592).
 ///
 /// The block bound is sized to a language runtime's working set (#3863). An
 /// x86 block ends at every branch, so the same code needs several times the
@@ -173,6 +174,21 @@ struct PendingChainSite {
 }
 
 impl CachedBlock {
+    /// The host's memory that it keeps. The links into it are missing: a few bytes each, and they change.
+    fn kept(&self) -> Kept {
+        fn room<T>(list: &Vec<T>) -> usize {
+            list.capacity() * size_of::<T>()
+        }
+        Kept {
+            code: CodeBytes::new(self._code.slot_bytes()),
+            beside: size_of::<CachedBlock>()
+                + room(&self.plan.code_pages)
+                + room(&self.plan.insns)
+                + room(&self.plan.insn_bytes)
+                + size_of_val(&*self.prepared.insns),
+        }
+    }
+
     #[inline(always)]
     fn successor(&self, key: &BlockKey) -> Option<BlockLink> {
         self.successors
@@ -1166,25 +1182,21 @@ impl SoftCpu {
                 if let Some(chain) = chain.as_mut() {
                     chain.entry = entry.raw() as u64;
                 }
-                let bytes = CodeBytes::new(code.slot_bytes());
-                this_link = self.blocks.insert_hashed_link(
-                    key,
-                    key_hash,
-                    CachedBlock {
-                        plan,
-                        prepared,
-                        _code: code,
-                        entry,
-                        // The epoch read before planning: a peer write that
-                        // landed while this block was planned moved the epoch
-                        // past it, so the next entry re-checks the generation.
-                        validated_epoch: core::cell::Cell::new(domain_code_epoch),
-                        successors: Default::default(),
-                        next_successor: core::cell::Cell::new(false),
-                        chain,
-                    },
-                    bytes,
-                );
+                let block = CachedBlock {
+                    plan,
+                    prepared,
+                    _code: code,
+                    entry,
+                    // The epoch read before planning: a peer write that
+                    // landed while this block was planned moved the epoch
+                    // past it, so the next entry re-checks the generation.
+                    validated_epoch: core::cell::Cell::new(domain_code_epoch),
+                    successors: Default::default(),
+                    next_successor: core::cell::Cell::new(false),
+                    chain,
+                };
+                let kept = block.kept();
+                this_link = self.blocks.insert_hashed_link(key, key_hash, block, kept);
                 // An insert never evicts the value it inserted. Read it back
                 // without marking it used: a block is hot once it is entered
                 // again, not when it is first translated.

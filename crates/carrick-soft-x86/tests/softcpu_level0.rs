@@ -7558,3 +7558,25 @@ fn an_opcode_that_is_gone_needs_no_second_byte() {
     cpu.context_mut().rip = va + 4095;
     step_ok(&mut cpu, &mut mem, ud(va + 4095));
 }
+
+/// A block keeps more than its code: each instruction as the decoder left it, and what the CPU must know to run it. That is
+/// most of what a full cache weighs, so whoever asks must see it.
+#[test]
+fn the_census_sees_more_than_the_code() {
+    let weight = |nops: usize| {
+        let mut code = vec![0x90; nops];
+        code.extend([0x0f, 0x05]);
+        let (mut cpu, mut mem, va) = setup_snippet(&code);
+        let rip = va + nops as u64;
+        let done = SoftCpuExit::Syscall {
+            rip,
+            next_rip: rip + 2,
+        };
+        step_ok(&mut cpu, &mut mem, done);
+        let census = cpu.code_residency();
+        assert_eq!((census.blocks, census.peak_beside), (1, census.beside));
+        census.beside
+    };
+    let each = size_of::<carrick_soft_x86::DecodedInsn>() + 15;
+    assert!(weight(60) >= weight(1) + 59 * each);
+}
