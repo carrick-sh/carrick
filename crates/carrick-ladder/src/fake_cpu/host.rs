@@ -115,6 +115,12 @@ impl Host {
             }
         }
     }
+    /// The kernel takes the answer by itself just before the host looks whether it has. So there's no interrupt, as
+    /// `carrick`'s host sends none then. The test sees to it that the CPU is about to look.
+    pub fn answer_without_interrupt(&mut self, asked: Asked, reply: Reply) {
+        let too_early = !self.hand_over(&asked, reply);
+        assert!(!too_early, "the CPU has yet to look for another answer")
+    }
     /// True if the CPU may have stopped looking, and wants an interrupt.
     fn hand_over(&mut self, asked: &Asked, reply: Reply) -> bool {
         let mut power = self.machine.power();
@@ -150,15 +156,13 @@ impl Host {
         self.answer(asked, reply);
         true
     }
-    /// The same, and the kernel takes the answer by itself just before the host looks whether it has. So there's no
-    /// interrupt, as `carrick`'s host sends none then. The test sees to it that some CPU is about to look.
+    /// The same, [without an interrupt](Host::answer_without_interrupt).
     #[must_use]
     pub fn command_without_interrupt(&mut self, command: &Command) -> bool {
         let Some((asked, reply)) = self.write(command, &[]) else {
             return false;
         };
-        let too_early = !self.hand_over(&asked, reply);
-        assert!(!too_early, "the CPU has yet to look for another answer");
+        self.answer_without_interrupt(asked, reply);
         true
     }
     fn write(&mut self, command: &Command, payload: &[u8]) -> Option<(Asked, Reply)> {

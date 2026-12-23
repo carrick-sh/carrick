@@ -1005,7 +1005,7 @@ struct Home<A: Arch> { ready: AtomicU32, /* then, each written once: memory, loc
 | `a_kill_finds_a_program_at_its_new_cpu`. It sleeps on our CPU. We wake it and stay awake, so it goes on at the other one, and computes there. Each round is such a meeting: if it slept elsewhere, the round begins again | `OnlyItsFirstCpuIsKnown` |
 | `a_call_ends_its_own_program`: a call has an object wait for a time, and that one ends the program, on the way back or while it computes. Its own CPU does that, so nobody sends an interrupt | `LooksBeforeItDrains` |
 | `killed_programs_leave_the_token`. Three programs pass a token on two CPUs, and die at a moment that is another one each time. Two more then pass it on. They call all the time, so they need no interrupt | – |
-| `the_first_to_end_a_process_wins`: a kill, a second one with another reason, and the program's own exit with 7 | `TheSecondEndWins` |
+| `the_first_to_end_a_process_wins`: a kill, a second one with another reason, and the program's own exit with 7. The program makes calls at the other CPU by then, or the kill would always be the first | `TheSecondEndWins` |
 | `an_alert_reaches_a_program` that never calls. And a kill comes while its role is busy with one | `EntersWithoutLookingAgain` |
 
 *In loom, in `carrick-sync`:* `user_mode_on_another_cpu`. A thread goes on at another CPU, and is killed meanwhile. *Planted:* `MovesWithoutFence`. And `user_mode_on_its_first_turn`, for a thread that has never slept. *Planted:* both that one and `NudgeWithoutFence`. **Only the second scenario needs the fence in `nudge`.** A thread that wakes writes to its own word, so whoever kills it after that sees its new CPU anyway. The model's interrupt carries what `Arch::wake` promises. While it carried nothing, the fence was missed for a reason that no real CPU has.
@@ -1195,7 +1195,7 @@ A job is an object, not a thread. Every step is a grant:
 - **A child may keep the stream open.** The job doesn't wait for that. It waits only for bytes written before the program ended.
 - **A launch that fails is the job's business too.** The host has to know each stream before it hears of the failure. The job waits for that, and the control thread goes on. Only if there's no memory for the job itself does the control thread send the report.
 - **`Kill`** ends the job's own program, and not its children. In slice 2 a container ends with its first process, and then they go too. If the program still loads, the host hears `NotStarted(Killed)`, whatever the personality has made of its broken load.
-- **`Stop`** ends every program, waits for every report, and halts with `DONE`. First it closes the counter that gives each new thread its number, so nothing starts any more. Then it walks the list of all processes. A process that is there and has no thread yet can't get one: `join` refuses. A program may hear that its child was `Killed` a moment before it is ended itself.
+- **`Stop`** ends every program, waits for every report, and halts with `DONE`. First it closes the counter that gives each new thread its number, so nothing starts any more. Then it walks the list of all processes. The other way round, a program that starts between the last look at the list and the closing would get away. No test can hold the kernel just there, so a type sees to it: the walk wants a `NoMoreStarts`, and only the closing makes one. A process that is there and has no thread yet can't get one: `join` refuses. A program may hear that its child was `Killed` a moment before it is ended itself.
 - **A command that makes no sense stops the kernel,** because only a broken host sends one. A `Kill` for a job that has ended is no mistake.
 - **A busy machine still takes commands:** D4.6, `give_way`.
 - **A kill is done once the kernel asks for its next command,** and `Running::kill` waits for that. From then on the program can't end by itself any more, whatever the host does. 1.4 needs this: after a kill, nobody waits for a reader, and the kernel hears `Closed`. If it heard that before the kill, the program could leave because of it. That happened to 44 of 900.
@@ -1210,7 +1210,10 @@ A job is an object, not a thread. Every step is a grant:
 | `a_command_gets_a_cpu`. One CPU, and programs that only compute. A kill for one that runs, one that is ready and one that sleeps | `ProgramKeepsItsCpu`, `CommandsWaitTheirTurn`, `KilledWaitsItsTurn`, `KilledSleeperWaitsItsTurn` |
 | `a_command_comes_in_the_middle_of_a_call` | `CallsTakeTheInterrupt` |
 | `a_command_comes_as_a_wait_ends`. Two CPUs. The thread that is about to leave its CPU goes on there after all, and computes | `WhoGoesOnForgetsTheOthers` |
-| `a_command_without_an_interrupt`. A call takes the answer before the host looks whether it has to interrupt the CPU | `OnlyInterruptsCount` |
+| `a_command_without_an_interrupt`. A call takes the answer before the host looks whether it has to interrupt the CPU | – |
+| `an_answer_without_an_interrupt`. The same for a program that waits to write. It doesn't go to the front, so only the mark for the answer helps it | `OnlyInterruptsCount` |
+| `a_program_kills_another_one` from a call, and then computes. One that sleeps, and one that has yet to run | `KillerForgetsWhoSlept`, `KillerForgetsWhoWaits`, `StaysOnItsWay` |
+| `a_killer_keeps_its_cpu`, because the other one sleeps, and is woken for the killed one. `==` | `EachWakerGivesWay` |
 | `a_time_comes_before_its_alarm`. The test stops the clock and moves it on | `LateAlarmsDontCount` |
 | `a_program_that_gives_way_keeps_its_registers`. Two programs on one CPU | `GivesWayWithoutItsRegisters` |
 | `an_interrupt_for_nobody_is_no_switch`, and `a_switch_for_three_passes` of the toy's token. `==`, on one CPU | `GivesWayToNobody`, `GivesWayForNothing` |

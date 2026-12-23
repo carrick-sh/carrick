@@ -1,7 +1,7 @@
 //! Processes: who is in one, and how it ends (LEAVE).
 use crate::{
-    ActiveSpace, Begin, Kernel, Launch, ProcessRole, Program, Roles, ThisCpu, Thread, ThreadId,
-    drain_here,
+    ActiveSpace, Begin, Kernel, Launch, NoMoreStarts, ProcessRole, Program, Roles, ThisCpu, Thread,
+    ThreadId, drain_here,
 };
 use carrick_mem::{Pooled, Ref, Space, Sys};
 use carrick_sync::{
@@ -230,9 +230,12 @@ impl<S: Sys> Kernel<S> {
         if wrong!(ClosesAfterTheWalk) {
             return self.end_all_and_then_close(at);
         }
-        if !wrong!(StartsBesideTheStop) {
-            self.start_no_more(at)
-        }
+        let closed = self.start_no_more(at);
+        self.end_each(at, &closed)
+    }
+    /// Ends all that are there. That's all of them only if nothing starts any more: one that comes just after the
+    /// last look at the list would get away.
+    fn end_each(&self, at: &mut At<'_, Top>, _: &NoMoreStarts) {
         let mut last = None;
         while let Some(process) = self.processes.after(&mut at.lend(), last.as_ref()) {
             process.end(at, Kill::Asked);
@@ -261,7 +264,7 @@ impl<S: Sys> Kernel<S> {
         while new.members.with(at, |new, _| new.thread.is_none()) {
             spin_loop()
         }
-        self.start_no_more(at)
+        self.start_no_more(at);
     }
 }
 

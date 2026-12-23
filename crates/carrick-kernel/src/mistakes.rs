@@ -243,8 +243,8 @@ carrick_wire::mistakes! {
     WhoGoesOnForgetsTheOthers => ["carrick-ladder a_command_comes_as_a_wait_ends"
         says "a command waits for a program whose wait is over"];
     /// The CPU has taken an answer of the host by itself, and waits for an interrupt that never comes.
-    OnlyInterruptsCount => ["carrick-ladder a_command_without_an_interrupt"
-        says "a command waits, and no interrupt comes"];
+    OnlyInterruptsCount => ["carrick-ladder an_answer_without_an_interrupt"
+        says "its answer is here, and no interrupt comes"];
     /// A sleeper's time has come, and its alarm hasn't rung yet when the CPU looks. Nobody remembers that it was woken.
     LateAlarmsDontCount => ["carrick-ladder a_time_comes_before_its_alarm"
         says "it still sleeps, beside a program that computes"];
@@ -267,6 +267,19 @@ carrick_wire::mistakes! {
     /// The same, for a program that slept when it was killed.
     KilledSleeperWaitsItsTurn => ["carrick-ladder a_command_gets_a_cpu"
         says "a command waits for programs that compute"];
+    /// A program kills one that sleeps, and goes on. Nobody looks for the other one until something interrupts the CPU.
+    KillerForgetsWhoSlept => ["carrick-ladder a_program_kills_another_one"
+        says "waits for the one that has killed it: it slept"];
+    /// The same, for one that waits for the CPU.
+    KillerForgetsWhoWaits => ["carrick-ladder a_program_kills_another_one"
+        says "waits for the one that has killed it: it is new"];
+    /// A program wakes a thread that goes first. It leaves its CPU for that one, though another CPU has been woken and
+    /// is on its way.
+    EachWakerGivesWay => ["carrick-ladder a_killer_keeps_its_cpu"
+        says "only the child needs a CPU"];
+    /// A CPU has been woken and has a thread now. The others still count on it.
+    StaysOnItsWay => ["carrick-ladder a_program_kills_another_one"
+        says "waits for the one that has killed it: it slept"];
     /// A kill comes for a job that is over, and the kernel stops.
     FinishedJobIsAMistake => ["carrick-ladder a_kill_for_a_finished_job_is_no_mistake"
         says "a kill for a job that isn't there"];

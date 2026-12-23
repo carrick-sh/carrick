@@ -291,14 +291,15 @@ fn a_cpu_may_look_before_a_page_is_used() {
 }
 
 /// A copy that began before the flush is over when `wait` returns. So the old page may be used again. Each copy
-/// stops for a moment when it has found the page, so a flush that doesn't wait is over by then.
+/// stops for a moment when it has found the page, so a flush that doesn't wait is over by then. It is of one word,
+/// because a CPU finds the page anew for every word, and a page has 512 of them.
 #[test]
 fn nobody_is_left_in_an_old_page() {
     alone("nobody_is_left_in_an_old_page", || {
         const HERE: u64 = 0x1000;
         /// So often a flush has to begin while the other CPU copies.
         const MEETINGS: usize = if cfg!(miri) { 2 } else { 200 };
-        const LEN: usize = if cfg!(miri) { 64 } else { PAGE };
+        const LEN: usize = size_of::<u64>();
         static SPACE: OnceLock<Space> = OnceLock::new();
         static OVER: AtomicBool = AtomicBool::new(false);
         // How many copies have begun, and how many have ended.
