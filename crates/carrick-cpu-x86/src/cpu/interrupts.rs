@@ -50,8 +50,19 @@ pub(super) fn on_interrupt(cause: u64) {
 }
 
 const NOW: u64 = 1 << 14;
+/// Sends an interrupt via the x2APIC command register (`0x830`).
+///
+/// Intel SDM Vol. 3A, "MSR Access in x2APIC Mode" (doc. 325384), relaxes `WRMSR` serialization for
+/// x2APIC MSRs and asks for `mfence; lfence` before writing `0x830` so earlier memory stores are
+/// visible to the receiver before it handles the interrupt. On AMD64 (APM Vol. 2, pub. 24593,
+/// x2APIC), `mfence` orders prior stores before the `WRMSR`; `mfence; lfence` satisfies both.
+fn send(value: u64) {
+    // SAFETY: orders prior memory stores ahead of the non-serializing x2APIC ICR `WRMSR`.
+    unsafe { asm!("mfence; lfence", options(nostack, preserves_flags)) };
+    write_msr(SEND, value);
+}
 pub(super) fn wake(cpu: CpuId) {
-    write_msr(SEND, (cpu.0 as u64) << 32 | NOW | WAKE);
+    send((cpu.0 as u64) << 32 | NOW | WAKE);
 }
 /// One bit for each CPU. One write reaches sixteen of them.
 pub(super) fn ask_for_flush(cpus: u64) {
@@ -59,7 +70,7 @@ pub(super) fn ask_for_flush(cpus: u64) {
     for group in 0..4 {
         let some = cpus >> (16 * group) & 0xffff;
         if some != 0 {
-            write_msr(SEND, (group << 16 | some) << 32 | BY_BIT | NOW | FLUSH);
+            send((group << 16 | some) << 32 | BY_BIT | NOW | FLUSH);
         }
     }
 }
