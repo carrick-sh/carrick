@@ -1,4 +1,5 @@
-//! What the host hands over to start a program: its arguments, its environment, and the program itself.
+//! What the host hands over to start a program: its features, its arguments, its environment, and the program itself.
+use crate::{Features, features::FeatureWord};
 use carrick_wire::{Cursor, Writer, index, record, wrong};
 use core::{ffi::CStr, iter};
 
@@ -10,6 +11,7 @@ record! {
     struct Head {
         args: u32,
         env: u32,
+        features: FeatureWord,
         program_len: u64,
     }
 }
@@ -23,17 +25,20 @@ pub struct Payload<'a> {
     strings: Cursor<'a>,
     args: u32,
     env: u32,
+    /// What the program and its children have of Linux.
+    pub features: Features,
     /// Nobody has looked at it: that's for [`Program::parse`](crate::Program::parse).
     pub program: &'a [u8],
 }
 impl<'a> Payload<'a> {
-    /// `None` if anything is missing or left over. Every number may be wrong, and that costs no more than
+    /// `None` if anything is missing or left over, or if no [`Features`] are like that. Every number may be wrong, and that costs no more than
     /// to look through `from` once.
     ///
     /// Bare: the host's bytes, and this makes the type of them.
     pub fn read(from: &'a [u8]) -> Option<Payload<'a>> {
         let mut at = Cursor::new(from);
         let head: Head = at.take()?;
+        let features = head.features.features()?;
         let strings = at;
         // Each has a byte at least, so this ends with `from`, whatever the numbers say.
         for _ in (0..head.args).chain(0..head.env) {
@@ -45,6 +50,7 @@ impl<'a> Payload<'a> {
             strings,
             args: head.args,
             env: head.env,
+            features,
             program,
         })
     }
@@ -75,11 +81,18 @@ impl<'a> Payload<'a> {
     /// that much.
     ///
     /// Bare: a file's bytes, room for the payload's, and a count of bytes.
-    pub fn write(args: &[&CStr], env: &[&CStr], program: &[u8], into: &mut [u8]) -> Option<usize> {
+    pub fn write(
+        features: Features,
+        args: &[&CStr],
+        env: &[&CStr],
+        program: &[u8],
+        into: &mut [u8],
+    ) -> Option<usize> {
         let mut to = Writer::new(into);
         to.put(&Head {
             args: args.len().try_into().ok()?,
             env: env.len().try_into().ok()?,
+            features: features.into(),
             program_len: program.len().try_into().ok()?,
         })?;
         for text in args.iter().chain(env) {

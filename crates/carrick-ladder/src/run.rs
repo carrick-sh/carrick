@@ -5,7 +5,7 @@ use crate::{
     toy::TOY,
 };
 use carrick::{End, Error, LaunchSpec, Machine, Stdio};
-use carrick_linux::Program;
+use carrick_linux::{Features, Program};
 use carrick_linux_abi::Status;
 use std::ffi::CString;
 
@@ -20,20 +20,27 @@ fn file(spec: &Spec) -> Vec<u8> {
 }
 /// With these arguments behind its name, and all of its output kept. The toy's programs have no arguments.
 pub fn launch(spec: &Spec, args: &[&str]) -> LaunchSpec {
+    launch_with(Features::default(), spec, args)
+}
+fn launch_with(features: Features, spec: &Spec, args: &[&str]) -> LaunchSpec {
     let file = file(spec);
     match spec.kind {
-        ProgramKind::Linux | ProgramKind::Std => launch_file(file, spec.name, args),
+        ProgramKind::Linux | ProgramKind::Std => linux(features, file, spec.name, args),
         ProgramKind::Toy => with_output(LaunchSpec::new(TOY, file)),
     }
 }
 /// The same for a Linux program that isn't on any list.
 pub fn launch_file(file: Vec<u8>, name: &str, args: &[&str]) -> LaunchSpec {
+    linux(Features::default(), file, name, args)
+}
+fn linux(features: Features, file: Vec<u8>, name: &str, args: &[&str]) -> LaunchSpec {
     let args = [name].into_iter().chain(args.iter().copied());
     let args = args.map(|arg| CString::new(arg).expect("no zeros"));
     with_output(LaunchSpec::from(Program {
         file,
         args: args.collect(),
         env: Vec::new(),
+        features,
     }))
 }
 fn with_output(launch: LaunchSpec) -> LaunchSpec {
@@ -43,9 +50,11 @@ fn with_output(launch: LaunchSpec) -> LaunchSpec {
         ..launch
     }
 }
-/// What it did on carrick.
-pub fn on_carrick(machine: &Machine, spec: &Spec) -> Result<RunDigest, Error> {
-    let output = machine.run(launch(spec, &[]))?.wait_with_output()?;
+/// What it did on carrick, with these features.
+pub fn on_carrick(machine: &Machine, features: Features, spec: &Spec) -> Result<RunDigest, Error> {
+    let output = machine
+        .run(launch_with(features, spec, &[]))?
+        .wait_with_output()?;
     let (out, err) = (output.stdout.bytes, output.stderr.bytes);
     Ok(RunDigest::of(status(output.end), &out, &err))
 }

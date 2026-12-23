@@ -9,7 +9,7 @@ use carrick_arch::{Access, Arch, PAGE, Rights, Trap, UserFault, UserRegs, UserVa
 use carrick_elf::*;
 use carrick_guest_linux::{LinuxRegs, Start, place};
 use carrick_ladder::one_each::Cpu;
-use carrick_linux_abi::{ByteCount, Call, Fd, FirstStack, Payload, Program};
+use carrick_linux_abi::{ByteCount, Call, Fd, Features, FirstStack, Payload, Program};
 use carrick_mem::Transfer;
 use carrick_wire::{Count, Racy, StartError, Writer};
 use core::{
@@ -67,7 +67,7 @@ fn start(
 ) -> (Active, Result<Start, StartError>) {
     let space = Active::own(cx);
     let mut buffer = [0; SMALL];
-    let len = Payload::write(args, env, file, &mut buffer).expect("room");
+    let len = Payload::write(Features::default(), args, env, file, &mut buffer).expect("room");
     let payload = Payload::read(&buffer[..len]).expect("we wrote it");
     let start = place(&space, &mut cx.at, &cx.me, &payload, RANDOM);
     if let Ok(start) = &start {

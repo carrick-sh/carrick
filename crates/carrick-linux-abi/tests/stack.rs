@@ -2,7 +2,7 @@
 //! Linux gives to the same program.
 use carrick_arch::{PAGE, UserVa};
 use carrick_elf::*;
-use carrick_linux_abi::{AuxKey, FirstStack, Payload, Program};
+use carrick_linux_abi::{AuxKey, Features, FirstStack, Payload, Program};
 use carrick_wire::Cursor;
 use std::{
     collections::BTreeMap,
@@ -77,7 +77,7 @@ impl Stack {
 /// The stack that we make, at `sp`.
 fn ours(file: &[u8], args: &[&CStr], env: &[&CStr], random: [u8; 16], sp: u64) -> Stack {
     let mut payload = vec![0; Payload::len(args, env, file).unwrap()];
-    Payload::write(args, env, file, &mut payload).unwrap();
+    Payload::write(Features::default(), args, env, file, &mut payload).unwrap();
     let payload = Payload::read(&payload).unwrap();
     let program = Program::parse(payload.program, OURS).ok().unwrap();
     let first = FirstStack::new(&payload, &program, PLATFORM, random).unwrap();
