@@ -60,6 +60,9 @@ pub trait Backend: Sized + Send + Sync + 'static {
     fn kick(&self, cpu: CpuId);
     /// How many times the host refused to enter a guest and the backend entered again.
     fn entry_refusals(&self) -> u64;
+    /// How many times a CPU came back from the guest, whatever for: also when the backend saw to it and went on by
+    /// itself. A refused entry isn't one, because no guest ran.
+    fn exits(&self) -> u64;
 }
 
 /// One CPU. It is made, run and dropped on one thread.

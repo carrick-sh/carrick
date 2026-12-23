@@ -81,6 +81,10 @@ pub const LINUX: &[Spec] = &[
         name: "lines",
         kind: ProgramKind::Linux,
     },
+    Spec {
+        name: "touches",
+        kind: ProgramKind::Linux,
+    },
 ];
 
 pub const TOY: &[Spec] = &[
@@ -128,6 +132,10 @@ pub const TOY: &[Spec] = &[
         name: "toy_computes",
         kind: ProgramKind::Toy,
     },
+    Spec {
+        name: "toy_meets",
+        kind: ProgramKind::Toy,
+    },
 ];
 
 /// For Linux too, but what it does is for its arguments to say. So there is no record of it.
@@ -136,9 +144,15 @@ pub const ASKS: Spec = Spec {
     kind: ProgramKind::Linux,
 };
 
+/// Runs another one on real Linux and says how long that took: for `against-docker`.
+pub const TIMES: Spec = Spec {
+    name: "times",
+    kind: ProgramKind::Linux,
+};
+
 /// Every committed program.
 pub fn all() -> impl Iterator<Item = &'static Spec> {
-    LINUX.iter().chain(TOY).chain([&ASKS])
+    LINUX.iter().chain(TOY).chain([&ASKS, &TIMES])
 }
 
 #[derive(Debug)]

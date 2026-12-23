@@ -40,8 +40,9 @@ pub struct ThisCpu<S: Sys> {
     /// The number of the thread that runs here, for the trace. 0 is none.
     pub(crate) thread: Cell<u64>,
     /// An interrupt, an answer of the host or a time has come here since this CPU last looked for a thread, and may
-    /// have made one ready. It looks before it goes on with a program, however long the thread that it has now stays
-    /// in the kernel. An interrupt that was only for the CPU itself, such as a flush, doesn't count.
+    /// have made one ready. Or somebody here has put a [prompt](Thread::is_prompt) thread first in the queue, and no
+    /// other CPU was about to take it. This CPU looks before it goes on with a program, however long the thread that
+    /// it has now stays in the kernel. An interrupt that was only for the CPU itself, such as a flush, doesn't count.
     pub(crate) came: Cell<bool>,
 }
 impl<S: Sys> ThisCpu<S> {
@@ -314,10 +315,13 @@ impl Seat {
 pub(crate) struct RunQueue {
     first: Option<NonNull<Seat>>,
     last: Option<NonNull<Seat>>,
-    /// All of the machine's CPUs, a bit for each. So are the next two.
+    /// All of the machine's CPUs, a bit for each. So are the next three.
     all: u64,
     /// These found nothing to run and sleep, and nobody has woken them since.
     asleep: u64,
+    /// These have been woken, and have neither taken a thread yet nor gone to sleep again. Each takes the first one
+    /// that it finds, and the next one after that. So no [prompt](Thread::is_prompt) thread needs another CPU.
+    coming: u64,
     /// These of them will wake by themselves: they have set their alarm, or the host owes them a reply.
     expecting: u64,
     life: Life,
@@ -378,6 +382,7 @@ impl RunQueue {
             last: None,
             all: u64::MAX >> (u64::BITS - cpus),
             asleep: 0,
+            coming: 0,
             expecting: 0,
             life: Life::Goes,
             waiting: 0,
@@ -425,8 +430,11 @@ impl RunQueue {
         self.awake(cpu);
         Some(cpu)
     }
-    fn take(&mut self) -> Option<NonNull<Seat>> {
+    fn take(&mut self, cpu: CpuId) -> Option<NonNull<Seat>> {
         let seat = self.first?;
+        if !wrong!(StaysOnItsWay) {
+            self.coming &= !bit(cpu)
+        }
         // SAFETY: it is in the queue.
         let this = unsafe { seat.as_ref() };
         self.first = this.next.take();
@@ -436,8 +444,8 @@ impl RunQueue {
         this.state.set(SeatState::Saved);
         Some(seat)
     }
-    /// It is the next to run, if it's here at all.
-    fn hurry(&mut self, seat: NonNull<Seat>) {
+    /// It is the next to run, if it's here at all. Says whether a CPU has to look here for it that has a thread.
+    fn hurry(&mut self, seat: NonNull<Seat>) -> bool {
         let mut before: Option<NonNull<Seat>> = None;
         let mut next = self.first;
         while let Some(this) = next {
@@ -455,8 +463,13 @@ impl RunQueue {
                 }
                 at.next.set(self.first.replace(this))
             }
-            return;
+            return self.nobody_comes();
         }
+        false
+    }
+    /// Then each CPU may have a program that never calls, and the first thread here would wait for that.
+    fn nobody_comes(&self) -> bool {
+        self.coming == 0 || wrong!(EachWakerGivesWay)
     }
     /// `more` is how many objects have enrolled on this CPU since it last slept, less those that it has granted or
     /// taken back.
@@ -465,6 +478,7 @@ impl RunQueue {
             return Rest::No;
         }
         self.asleep |= bit(cpu);
+        self.coming &= !bit(cpu);
         if wakes == Wakes::ByItself {
             self.expecting |= bit(cpu);
         }
@@ -487,6 +501,7 @@ impl RunQueue {
     fn awake(&mut self, cpu: CpuId) {
         self.asleep &= !bit(cpu);
         self.expecting &= !bit(cpu);
+        self.coming |= bit(cpu);
     }
 }
 
@@ -608,17 +623,21 @@ unsafe fn leave<A: Arch>(seat: *const Seat, left: Left) {
 /// # Safety
 /// As for [`RunQueue::put`]. From here on the thread may end at any time, and take `seat` with it.
 unsafe fn ready<A: Arch>(seat: NonNull<Seat>, at: &mut At<'_, Drain>) {
-    let queue = Desk::<A>::here().queue;
+    let desk = Desk::<A>::here();
     // SAFETY: the caller's.
-    let cpu = queue.with(at, |queue, _| unsafe {
+    let (cpu, looks) = desk.queue.with(at, |queue, _| unsafe {
         // In here, because whoever ends its process looks here after that. So one of the two sees the other.
         let joins = if seat.as_ref().thread::<A>().as_ref().is_prompt() {
             Joins::AtTheFront
         } else {
             Joins::AtTheEnd
         };
-        queue.put(seat, joins)
+        let cpu = queue.put(seat, joins);
+        (cpu, joins == Joins::AtTheFront && queue.nobody_comes())
     });
+    if looks && !wrong!(KillerForgetsWhoSlept) {
+        desk.cpu.came.set(true)
+    }
     if let Some(cpu) = cpu
         && !wrong!(QueueDoesntWake)
     {
@@ -631,8 +650,13 @@ unsafe fn ready<A: Arch>(seat: NonNull<Seat>, at: &mut At<'_, Drain>) {
 /// The thread has just been killed. If it waits for a CPU, it's the next to get one.
 pub(crate) fn hurry<A: Arch>(seat: &Seat, at: &mut At<'_, MembersL>) {
     if !wrong!(KilledWaitsItsTurn) {
-        let queue = Desk::<A>::here().queue;
-        queue.with(at, |queue, _| queue.hurry(NonNull::from(seat)))
+        let desk = Desk::<A>::here();
+        let looks = desk
+            .queue
+            .with(at, |queue, _| queue.hurry(NonNull::from(seat)));
+        if looks && !wrong!(KillerForgetsWhoWaits) {
+            desk.cpu.came.set(true)
+        }
     }
 }
 
@@ -796,7 +820,7 @@ impl<A: Arch> Desk<A> {
                 return Ok(again);
             }
             self.cpu.came.set(false);
-            if let Some(seat) = self.queue.with(at, |queue, _| queue.take()) {
+            if let Some(seat) = self.queue.with(at, |queue, _| queue.take(id)) {
                 count::<Real<A>>(Count::Switch);
                 return Ok(seat);
             }
@@ -969,7 +993,7 @@ mod tests {
         let mut queue = RunQueue::new(3);
         let all = [LAST_ON_1; 4].map(seat);
         assert_eq!(put(&mut queue, &all[0]), None, "nobody sleeps");
-        assert_eq!(queue.take(), Some(NonNull::from(&all[0])));
+        assert_eq!(queue.take(CpuId(0)), Some(NonNull::from(&all[0])));
         for cpu in [2, 0, 1] {
             // The third sleeps too, and isn't the last word: it wakes by itself.
             let (wakes, rest) = if cpu == 1 {
@@ -982,15 +1006,15 @@ mod tests {
         // Each is woken once, and the first to come is the first to run.
         let woken = [0, 1, 2, 3].map(|n| put(&mut queue, &all[n]).map(|cpu| cpu.0));
         assert_eq!(woken, [Some(1), Some(0), Some(2), None]);
-        let order = [0, 1, 2, 3].map(|n| queue.take() == Some(NonNull::from(&all[n])));
+        let order = [0, 1, 2, 3].map(|n| queue.take(CpuId(0)) == Some(NonNull::from(&all[n])));
         assert_eq!(order, [true; 4]);
-        assert_eq!(queue.take(), None);
+        assert_eq!(queue.take(CpuId(0)), None);
     }
     #[test]
     fn no_cpu_sleeps_beside_a_thread() {
         let mut queue = RunQueue::new(2);
         let thread = seat(LAST_ON_1);
-        assert_eq!(queue.take(), None);
+        assert_eq!(queue.take(CpuId(0)), None);
         // It comes just before the CPU goes to sleep, and there's nobody to wake.
         assert_eq!(put(&mut queue, &thread), None);
         let rest = queue.sleep(CpuId(0), Wakes::IfAnotherWants, 0);
@@ -1020,7 +1044,7 @@ mod tests {
     /// Takes all that are there.
     fn order(queue: &mut RunQueue, all: &[Seat]) -> [Option<usize>; 4] {
         [(); 4].map(|()| {
-            let next = queue.take()?;
+            let next = queue.take(CpuId(0))?;
             all.iter().position(|one| next == NonNull::from(one))
         })
     }
@@ -1038,7 +1062,8 @@ mod tests {
             for one in &all[..3] {
                 put(&mut queue, one);
             }
-            queue.hurry(NonNull::from(&all[killed]));
+            let looks = queue.hurry(NonNull::from(&all[killed]));
+            assert_eq!(looks, killed < 3, "{killed} is in the queue");
             put(&mut queue, &all[3]);
             assert_eq!(
                 order(&mut queue, &all),
