@@ -224,6 +224,11 @@ fn native_linux_agrees_with_the_record() {
                             assert_eq!(run.stdout_bytes, 4_000_000 * 23);
                             assert_eq!(run.stderr_bytes, 0);
                         }
+                        "touches" => {
+                            assert_eq!(run.status, RecordStatus::Exited(0));
+                            assert_eq!(run.stdout.as_deref(), Some("25600 pages\n"));
+                            assert_eq!(run.stderr_bytes, 0);
+                        }
                         other => panic!("unexpected program {other}"),
                     }
                 }

@@ -5,15 +5,14 @@
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 use carrick::{Counts, Machine, Output, Running, System};
-use carrick_arch::PAGE;
 use carrick_bare::build_kernel;
-use carrick_elf::{Elf, FileHeader, Segment, SegmentKind};
+use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
     native::{NativeRecord, RecordStatus, compare_run, sha256_hex},
     programs::{self, LINUX, Spec},
     run::{launch, launch_file, on_carrick, on_linux},
 };
-use carrick_wire::{Count, Cursor, End, How, bytes_of};
+use carrick_wire::{Count, End, How};
 use std::{
     env,
     sync::{
@@ -79,7 +78,8 @@ fn every_listed_program_ran() {
                 continue;
             }
             let linux = on_linux(spec);
-            let machine = machine(2);
+            // `touches` has 100 MiB of its own.
+            let machine = with_memory(2, 256 << 20);
             let counts = match on_carrick(&machine, spec) {
                 Ok(carrick) => {
                     if let Err(why) = compare_run(&linux, &linux.kernel, &carrick) {
@@ -93,7 +93,7 @@ fn every_listed_program_ran() {
                 }
             };
             eprintln!("{}: {counts:?}", spec.name);
-            assert_eq!(counts.stops, 2, "each CPU leaves the guest once, to halt");
+            leaves_only_for_that(&counts, 2);
             ran += 1;
         }
         assert!(wrong.is_empty(), "not as on Linux: {wrong:#?}");
@@ -140,6 +140,10 @@ fn a_program_that_must_fail_fails() {
     })
 }
 
+/// A CPU leaves the guest for each doorbell, and each of them once more, to halt. Nothing else takes it out.
+fn leaves_only_for_that(counts: &Counts, cpus: u64) {
+    assert_eq!(counts.exits, counts.doorbells + cpus, "{counts:?}");
+}
 fn count(counts: &Counts, what: Count) -> u64 {
     counts.kernel[what as usize]
 }
@@ -185,7 +189,7 @@ fn hello_makes_exactly_these_requests() {
             assert_eq!(count(&counts, Count::Reply), 10, "replies");
             assert_eq!(count(&counts, Count::Doorbell), counts.doorbells);
             assert!(counts.doorbells <= 10, "it rings when there is nothing");
-            assert_eq!(counts.stops, 2, "each CPU leaves the guest once, to halt");
+            leaves_only_for_that(&counts, 2);
         }
         // On one CPU nothing depends on who is faster, and some of the ten go together.
         for _ in 0..10 {
@@ -216,9 +220,7 @@ fn a_call_that_does_nothing_costs_nothing() {
             assert_eq!(more, all, "{what:?}");
             calls.kernel[what as usize] -= all;
         }
-        assert_eq!(calls.kernel, nothing.kernel);
-        let trips = |counts: &Counts| (counts.doorbells, counts.stops);
-        assert_eq!(trips(&calls), trips(&nothing));
+        assert_eq!(calls, nothing);
     })
 }
 /// The program ends with 0 as soon as it begins. All else in its file stays, so it needs as much of the kernel.
@@ -440,42 +442,20 @@ impl Chance {
     }
 }
 
-/// Memory that nobody has used before is there as soon as somebody touches it, and no CPU leaves the guest for that.
+/// Memory that nobody has used before is there as soon as a program writes to it. No CPU leaves the guest for that, and
+/// the kernel does nothing for it either.
 #[test]
 fn first_touch_makes_no_exit() {
     alone(|| {
-        let program = programs::ASKS;
-        let host = programs::TargetArch::host().expect("one of our two CPUs");
-        let mut large = programs::committed_bytes(&program, host).expect("its file");
-        let more = 100 << 20;
-        grow(&mut large, more);
-        let life = |launch| {
+        let life = |args: &[&str], says: &[u8]| {
             let machine = with_memory(1, 256 << 20);
-            let running = machine.run(launch).expect("a launch");
-            assert_eq!(ends_well(running).end.code, 0);
+            let output = ends_well(start(&machine, "touches", args));
+            assert_eq!((output.end.code, &output.stdout.bytes[..]), (0, says));
             stop(machine)
         };
-        let small = life(launch(&program, &[]));
-        let large = life(launch_file(large, "asks", &[]));
-        let frames = [&large, &small].map(|counts| count(counts, Count::FrameOut));
-        // The memory. And for each 2 MiB of it a page table, and a page for what the kernel knows of its pages.
-        let more = more / PAGE as u64;
-        assert_eq!(frames[0] - frames[1], more + 2 * (more / 512));
-        assert_eq!(
-            (large.doorbells, large.stops),
-            (small.doorbells, small.stops)
-        );
+        let all = life(&[], b"25600 pages\n");
+        let none = life(&["none"], b"00000 pages\n");
+        assert_eq!(all, none, "it isn't the same with the 100 MiB as without");
+        leaves_only_for_that(&all, 1);
     })
-}
-/// The program's last part gets so much more memory than its file has for it.
-fn grow(file: &mut [u8], more: u64) {
-    let header: FileHeader = Cursor::new(file).take().expect("a header");
-    let parts = 0..usize::from(header.segment_count);
-    let mut parts = parts.map(|n| header.segments.0 as usize + n * size_of::<Segment>());
-    let read = |at: usize| Cursor::new(&file[at..]).take::<Segment>().expect("a part");
-    let last = parts.rfind(|at| read(*at).kind == SegmentKind::LOAD);
-    let last = last.expect("a program has a part to load");
-    let mut part = read(last);
-    part.memory_len += more;
-    file[last..][..size_of::<Segment>()].copy_from_slice(bytes_of(&part));
 }

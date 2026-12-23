@@ -838,6 +838,9 @@ mod tests {
         fn entry_refusals(&self) -> u64 {
             0
         }
+        fn exits(&self) -> u64 {
+            0
+        }
     }
     impl Cpu for ToyCpu {
         fn seat(&self) -> &Seated {

@@ -81,6 +81,10 @@ pub const LINUX: &[Spec] = &[
         name: "lines",
         kind: ProgramKind::Linux,
     },
+    Spec {
+        name: "touches",
+        kind: ProgramKind::Linux,
+    },
 ];
 
 pub const TOY: &[Spec] = &[

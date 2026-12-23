@@ -52,7 +52,6 @@ struct Now {
     over: Option<Over>,
 
     doorbells: u64,
-    stops: u64,
 }
 /// Why there is no machine any more.
 enum Over {
@@ -185,7 +184,6 @@ impl Board {
                 here: cpus,
                 over: None,
                 doorbells: 0,
-                stops: 0,
             }),
             changed: Condvar::new(),
         }
@@ -321,10 +319,9 @@ impl Board {
         now.stopping = true;
         now.leaving = true;
     }
-    /// How often a CPU rang, and how often one came back from running the guest.
-    pub fn doorbells_and_stops(&self) -> (u64, u64) {
-        let now = self.now();
-        (now.doorbells, now.stops)
+    /// How often a CPU rang.
+    pub fn doorbells(&self) -> u64 {
+        self.now().doorbells
     }
 }
 /// A program, and where its standard output and error go.
@@ -507,11 +504,6 @@ impl Board {
     pub fn count_doorbell(&self) {
         let mut now = self.now();
         now.doorbells = now.doorbells.saturating_add(1);
-    }
-    /// A CPU came back from the guest.
-    pub fn count_stop(&self) {
-        let mut now = self.now();
-        now.stops = now.stops.saturating_add(1);
     }
     pub fn is_stopping(&self) -> bool {
         self.now().stopping

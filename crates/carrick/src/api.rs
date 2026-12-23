@@ -87,11 +87,10 @@ impl Machine {
         let up = &self.0;
         up.board.stop(grace).map_err(ShutdownError::Failed)?;
         up.join();
-        let (doorbells, stops) = up.board.doorbells_and_stops();
         Ok(Counts {
             kernel: up.link.counts(),
-            doorbells,
-            stops,
+            doorbells: up.board.doorbells(),
+            exits: up.link.exits(),
         })
     }
 }
@@ -298,14 +297,15 @@ pub struct Kept {
 }
 /// What happened in a machine's life. Exact, because it has stopped.
 #[doc(hidden)]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Counts {
     /// In the order of `carrick_wire::Count`.
     pub kernel: [u64; Count::ALL],
     /// How often a CPU called for the host.
     pub doorbells: u64,
-    /// How often a CPU came back from running the guest.
-    pub stops: u64,
+    /// How often a CPU came back from the guest, whatever for: once for each doorbell, and once to halt. A signal for
+    /// its thread would be one more.
+    pub exits: u64,
 }
 
 #[derive(Debug)]
