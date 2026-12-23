@@ -1,13 +1,25 @@
 //! Every kind of instruction on the engine and on this host's own CPU. Both start with the same registers and the same
-//! memory, at the same addresses, and must end alike. There are two tests.
+//! memory, at the same addresses, and must end alike: with the same numbers, or with the same fault. There are two tests.
 //!
-//! - **Every size.** A prefix can change the size of the operand (`66`), of the address (`67`), or of both. Whoever takes
-//!   one of them for fixed shows up here.
+//! - **Every size, and every place.** A prefix can change the size of the operand (`66`), of the address (`67`), or of both.
+//!   Others add FS or GS, a lock, or R8 to R15, and some do nothing. The operand may lie at an odd address, across two pages,
+//!   and where a page is missing or can't be written. The x87 may have exceptions that wait.
 //! - **Hard numbers,** for SSE and AVX: infinite, too small to be normal, or none at all. And the program may want a trap
 //!   for some of what goes wrong with them.
 //!
-//! What they leave out: `DIV` and `IDIV`, because most of their operands are faults. AVX with an operand in memory, which
-//! `softcpu_level0` compares. And whatever ends a block, but for the branches that count and the state of the x87.
+//! **What they leave out:**
+//!
+//! - What ends a block, but for the branches that ask for a flag or for RCX, and what saves or loads the x87's state. So:
+//!   jumps, calls, returns, interrupts, segment registers, and all that only a kernel may run.
+//! - What the engine refuses. It says `#UD`, and the host isn't asked. `softcpu_level0` has the list.
+//! - AVX with an operand in memory. `softcpu_level0` compares that.
+//! - Code that lies across two pages, or on one that is missing.
+//! - More than three rounds of a string instruction, and an alignment check (`EFLAGS.AC`).
+//! - Flags that the manual leaves undefined ([`defined`]), and which byte of a long operand a page fault names.
+//! - What this CPU does otherwise than Intel's manual says ([`comparable`]), and two flags of MXCSR after a trap (#4593).
+//! - An address that is canonical only after FS or GS is added. The manual allows it, and AMD's CPUs give `#GP`.
+//! - The flags after a fault in the middle of `REPE CMPS` and its like. The manual has those from before the instruction,
+//!   and so does the engine. AMD's CPUs give those of the last comparison.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use carrick_machine::GuestRam;
@@ -30,17 +42,22 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
-/// Both have the same 4 MiB here: code in the first half, data in the second. An address of 32 bits reaches it.
+/// Both have the same 8 MiB here: first the code, and data in the last 2. An address of 32 bits reaches it.
 const BASE: u64 = 0x5000_0000;
-const DATA: u64 = BASE + (2 << 20);
+const BIG_PAGE: u64 = 2 << 20;
+const DATA: u64 = BASE + 3 * BIG_PAGE + PAGE;
 const DATA_LEN: usize = 0x1_0000;
 /// Where the operand lies in it.
 const OPERAND: usize = 0x2000;
+/// Behind the data there is no page. In front of it is one that nobody may write.
+const HOLE: u64 = DATA + DATA_LEN as u64;
+const FIXED: u64 = DATA - PAGE;
+const PAGE: u64 = 0x1000;
 /// The same as a whole address, for the forms that have one in them.
 const ABSOLUTE: u64 = DATA + OPERAND as u64;
 /// What the host's CPU needs besides: see [`Native`].
 const NATIVE: u64 = DATA + 0x2_0000;
-const WINDOW: usize = 4 << 20;
+const WINDOW: usize = 4 * BIG_PAGE as usize;
 /// Each case has its own place in the code, so nothing that has run is ever changed.
 const SLOT: u64 = 48;
 
@@ -50,6 +67,9 @@ const SLOT: u64 = 48;
 struct Regs {
     gpr: [u64; 16],
     flags: u64,
+    /// Where FS and GS begin.
+    fs: u64,
+    gs: u64,
     unused: u64,
     /// As `FXSAVE64` writes it.
     fp: [u8; 512],
@@ -61,11 +81,22 @@ struct Regs {
 struct Native {
     regs: Regs,
     host_fp: [u8; 512],
-    host: [u64; 3],
+    host: [u64; 5],
     entry: u64,
     back: u64,
-    /// A signal came.
-    trapped: bool,
+    /// A signal came, and this was why.
+    fault: Option<Fault>,
+}
+
+/// Why an instruction ended before it was done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fault {
+    vector: u8,
+    error: u64,
+    /// The address that it wanted, if that's what was wrong.
+    cr2: Option<u64>,
+    /// Behind the instruction or in front of it.
+    rip: u64,
 }
 
 const fn at(offset: usize) -> u64 {
@@ -73,6 +104,8 @@ const fn at(offset: usize) -> u64 {
 }
 const GPR: u64 = at(offset_of!(Native, regs) + offset_of!(Regs, gpr));
 const FLAGS: u64 = at(offset_of!(Native, regs) + offset_of!(Regs, flags));
+const FS: u64 = at(offset_of!(Native, regs) + offset_of!(Regs, fs));
+const GS: u64 = at(offset_of!(Native, regs) + offset_of!(Regs, gs));
 const FP: u64 = at(offset_of!(Native, regs) + offset_of!(Regs, fp));
 const HIGH: u64 = at(offset_of!(Native, regs) + offset_of!(Regs, high));
 const HOST_FP: u64 = at(offset_of!(Native, host_fp));
@@ -109,28 +142,53 @@ impl Host {
             )
         };
         assert_eq!(window as u64, BASE, "somebody else has this address");
+        // SAFETY: it only asks.
+        let more = unsafe { libc::getauxval(libc::AT_HWCAP2) };
+        assert!(more & 2 != 0, "this host's kernel doesn't allow WRFSBASE");
+        // SAFETY: `arrived` fits these flags, and it leaves every signal alone that isn't from the window.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = arrived as *const () as usize;
+            action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            for signal in [libc::SIGFPE, libc::SIGSEGV, libc::SIGBUS, libc::SIGILL] {
+                let set = libc::sigaction(signal, &action, std::ptr::null_mut());
+                assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+            }
+        }
         Host {
             // SAFETY: it stays mapped until `drop`, `at` lends no part for longer, and nobody has a reference to it.
             window: unsafe { Racy::new(NonNull::new(window.cast()).unwrap(), WINDOW) },
             _one: one,
         }
     }
+    /// From here on, two pages are as the guest has them: one is gone, and one stays as it is.
+    fn protect(&self) {
+        for (page, how) in [(HOLE, libc::PROT_NONE), (FIXED, libc::PROT_READ)] {
+            // SAFETY: both are in the window, and nobody has a reference to either.
+            let set = unsafe { libc::mprotect(page as *mut _, PAGE as usize, how) };
+            assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+        }
+    }
     fn at(&self, at: u64, len: usize) -> Racy<'_> {
         self.window.part((at - BASE) as usize, len).unwrap()
     }
-    /// Runs the code at `entry`, which ends with a jump through [`BACK`]. Says whether it ended before, in a trap.
-    fn run(&self, entry: u64, regs: &mut Regs) -> bool {
+    /// Runs the code at `entry`, which ends with a jump through [`BACK`]. Says why, if it ended before.
+    fn run(&self, entry: u64, regs: &mut Regs) -> Option<Fault> {
         let native = NATIVE as *mut Native;
         // SAFETY: it lies in the window, and so does every address that the code gets. The code returns here with
         // whatever registers it likes, and this puts the host's back. While it runs there are no signals.
         unsafe {
             (*native).regs = *regs;
             (*native).entry = entry;
-            (*native).trapped = false;
+            (*native).fault = None;
             asm!(
                 "mov [{host}], rsp",
                 "mov [{host} + 8], rbx",
                 "mov [{host} + 16], rbp",
+                "rdfsbase rax",
+                "mov [{host} + 24], rax",
+                "rdgsbase rax",
+                "mov [{host} + 32], rax",
                 "lea rax, [rip + 2f]",
                 "mov [{back}], rax",
                 "fxsave64 [{host_fp}]",
@@ -138,6 +196,10 @@ impl Host {
                 ".irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15",
                 "vinsertf128 ymm\\i, ymm\\i, [{high} + 16 * \\i], 1",
                 ".endr",
+                "mov rax, [{fs}]",
+                "wrfsbase rax",
+                "mov rax, [{gs}]",
+                "wrgsbase rax",
                 "push qword ptr [{flags}]",
                 "popfq",
                 "mov rax, [{gpr}]",
@@ -174,6 +236,14 @@ impl Host {
                 "mov [{gpr} + 104], r13",
                 "mov [{gpr} + 112], r14",
                 "mov [{gpr} + 120], r15",
+                "rdfsbase rax",
+                "mov [{fs}], rax",
+                "rdgsbase rax",
+                "mov [{gs}], rax",
+                "mov rax, [{host} + 24]",
+                "wrfsbase rax",
+                "mov rax, [{host} + 32]",
+                "wrgsbase rax",
                 "mov rsp, [{host}]",
                 "pushfq",
                 "pop qword ptr [{flags}]",
@@ -192,6 +262,8 @@ impl Host {
                 fp = const FP,
                 high = const HIGH,
                 flags = const FLAGS,
+                fs = const FS,
+                gs = const GS,
                 gpr = const GPR,
                 entry = const ENTRY,
                 out("rax") _, out("rcx") _, out("rdx") _, out("rsi") _, out("rdi") _,
@@ -199,15 +271,15 @@ impl Host {
                 out("r12") _, out("r13") _, out("r14") _, out("r15") _,
             );
             *regs = (*native).regs;
-            (*native).trapped
+            (*native).fault
         }
     }
 }
 
 const PML4: u64 = 0x1000;
 /// Where the window lies in the guest's RAM.
-const FRAME: u64 = 4 << 20;
-const RAM: u64 = 8 << 20;
+const FRAME: u64 = 8 << 20;
+const RAM: u64 = 16 << 20;
 const GEN: OwnerGeneration = OwnerGeneration::FIRST;
 
 /// The engine's memory: the window, and nothing else.
@@ -223,9 +295,17 @@ impl Guest {
         // Present, writable, and the program's.
         put(PML4, 0x2000 | 7);
         put(0x2000 + (BASE >> 30) * 8, 0x3000 | 7);
-        for big in 0..2 {
-            let entry = 0x3000 + (((BASE >> 21) & 0x1ff) + big) * 8;
-            put(entry, (FRAME + (big << 21)) | 1 << 7 | 7);
+        for code in (BASE..FIXED).step_by(BIG_PAGE as usize) {
+            let entry = 0x3000 + ((code >> 21) & 0x1ff) * 8;
+            put(entry, (code - BASE + FRAME) | 1 << 7 | 7);
+        }
+        put(0x3000 + ((FIXED >> 21) & 0x1ff) * 8, 0x4000 | 7);
+        for page in (FIXED..HOLE).step_by(PAGE as usize) {
+            let writable = if page == FIXED { 0 } else { 2 };
+            put(
+                0x4000 + ((page >> 12) & 0x1ff) * 8,
+                (page - BASE + FRAME) | 5 | writable,
+            );
         }
         let mut extents = ExtentTable::new();
         assert!(extents.install(ExtentRecord::new(FrameGpa::new(0), RAM, GEN)));
@@ -271,7 +351,17 @@ impl Random {
         self.0
     }
     fn bytes<const N: usize>(&mut self) -> [u8; N] {
-        std::array::from_fn(|_| self.next() as u8)
+        let mut all = [0; N];
+        for part in all.chunks_mut(8) {
+            part.copy_from_slice(&bytes_of(&self.next())[..part.len()]);
+        }
+        all
+    }
+    fn below(&mut self, end: u64) -> u64 {
+        self.next() % end
+    }
+    fn one_of<T: Copy, const N: usize>(&mut self, all: [T; N]) -> T {
+        all[self.next() as usize % N]
     }
 }
 
@@ -293,8 +383,83 @@ impl Case {
 /// What a branch jumps over, if it does: `mov $1, %r15d`.
 const JUMPED_OVER: [u8; 6] = [0x41, 0xbf, 1, 0, 0, 0];
 
+fn is_prefix(byte: &u8) -> bool {
+    matches!(
+        byte,
+        0x26 | 0x2e | 0x36 | 0x3e | 0x64..=0x67 | 0xf0 | 0xf2 | 0xf3
+    )
+}
+
+/// Does it write or read all that the x87 has, or most of it?
+fn keeps_state(case: &Case) -> bool {
+    use Mnemonic::*;
+    matches!(
+        case.insn.mnemonic(),
+        Fxsave | Fxsave64 | Fxrstor | Fxrstor64 | Fnsave | Frstor | Fnstenv | Fldenv
+    )
+}
+/// `CMPS` or `SCAS` with `REPE` or `REPNE`?
+fn compares_again_and_again(case: &Case) -> bool {
+    use Mnemonic::*;
+    (case.insn.has_repe_prefix() || case.insn.has_repne_prefix())
+        && case.insn.is_string_instruction()
+        && matches!(
+            case.insn.mnemonic(),
+            Cmpsb | Cmpsw | Cmpsd | Cmpsq | Scasb | Scasw | Scasd | Scasq
+        )
+}
+/// What comes behind the prefixes and `REX`.
+fn opcode(bytes: &[u8]) -> &[u8] {
+    match bytes {
+        [first, rest @ ..] if is_prefix(first) || matches!(first, 0x40..=0x4f) => opcode(rest),
+        all => all,
+    }
+}
+
+/// The same instruction with something in front that it needn't have: FS or GS, `LOCK`, a prefix that mostly means nothing,
+/// and a `REX` that turns some of its registers into R8 to R15. `None` if it became something that we can't aim.
+fn dressed(bytes: &[u8], random: &mut Random) -> Option<(Instruction, Vec<u8>)> {
+    let (front, rest) = bytes.split_at(bytes.iter().take_while(|b| is_prefix(b)).count());
+    let (rex, rest) = match rest {
+        [rex @ 0x40..=0x4f, rest @ ..] => (*rex, rest),
+        _ => (0, rest),
+    };
+    let segment = random.one_of([&[][..], &[], &[0x64], &[0x65]]);
+    let lock = random.one_of([&[][..], &[], &[], &[0xf0]]);
+    let idle = random.one_of([
+        &[][..],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[0x2e],
+        &[0x3e],
+        &[0x26],
+        &[0x36],
+        &[0xf2],
+        &[0xf3],
+    ]);
+    let more = random.one_of([0, 0x40, 0x41, 0x42, 0x44, 0x45, 0x46, 0x47]);
+    let rex = [rex | more];
+    let rex = if rex == [0] { &[][..] } else { &rex };
+    let new = [segment, idle, lock, front, rex, rest].concat();
+    let insn = Decoder::with_ip(64, &new, 0, DecoderOptions::NONE).decode();
+    if insn.is_invalid() {
+        // `#UD`, or `#GP` if it's too long. Neither looks at an operand.
+        return (!lock.is_empty() || new.len() > 15).then_some((insn, new));
+    }
+    let (base, index) = (insn.memory_base(), insn.memory_index());
+    let fits = base == Register::None
+        || base != index && [3, 4, 11, 12].contains(&carrick_soft_x86::gpr_index(base)?);
+    (insn.len() == new.len() && wanted(&insn) && (fits || insn.mnemonic() == Mnemonic::Lea))
+        .then_some((insn, new))
+}
+/// How many times each case is dressed up.
+const DRESSED: usize = 4;
+
 /// Every kind of instruction, in every size: with registers, and with memory at `[RBX]`, at `[RBX+RDX-0x78]`, on the
-/// stack, at an address of its own, and at a distance from itself.
+/// stack, at an address of its own, and at a distance from itself. And each of them [`dressed`].
 fn cases() -> Vec<Case> {
     let mut all = BTreeMap::new();
     let mut add = |bytes: Vec<u8>| {
@@ -368,8 +533,16 @@ fn cases() -> Vec<Case> {
             }
         }
     }
-    (all.into_values().enumerate())
-        .filter(|(_, (insn, _))| wanted(insn))
+    let mut random = Random(0x9e37_79b9_7f4a_7c15);
+    let all: Vec<_> = (all.into_values().filter(|(insn, _)| wanted(insn)))
+        .flat_map(|(insn, bytes)| {
+            let more: Vec<_> = (0..DRESSED)
+                .filter_map(|_| dressed(&bytes, &mut random))
+                .collect();
+            [(insn, bytes)].into_iter().chain(more)
+        })
+        .collect();
+    (all.into_iter().enumerate())
         .map(|(i, (_, mut bytes))| {
             let at = BASE + i as u64 * SLOT;
             let mut decoder = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE);
@@ -386,22 +559,32 @@ fn cases() -> Vec<Case> {
 }
 
 fn wanted(insn: &Instruction) -> bool {
-    use Mnemonic::*;
-    if insn.is_invalid() || insn.encoding() != EncodingKind::Legacy {
-        return false;
-    }
-    if matches!(insn.mnemonic(), Div | Idiv) {
-        return false;
-    }
-    true
+    !insn.is_invalid() && insn.encoding() == EncodingKind::Legacy
 }
 /// Can both run it, and can we compare what they did?
 fn comparable(case: &Case) -> bool {
+    // Where this AMD CPU isn't as Intel's manual says, and the engine is one of Intel's:
+    let amd = match opcode(&case.bytes) {
+        // `LOCK VERW` with memory is `#GP`, and `LOCK MOV CR0` is `MOV CR8`. Both should be `#UD`.
+        [0x0f, 0x00, modrm, ..] => case.insn.is_invalid() && modrm >> 3 & 7 == 5,
+        [0x0f, 0x20 | 0x22, modrm, ..] => case.insn.is_invalid() && modrm >> 3 & 7 == 0,
+        // `MOVSXD` to 16 bits reads 32 from memory. It should be 16.
+        [0x63, modrm, ..] => case.insn.op0_register().size() == 2 && *modrm < 0xc0,
+        _ => false,
+    };
+    if amd {
+        return false;
+    }
     match classify(&case.bytes, 0).unwrap().class {
         // The engine refuses it, and must say so.
         InsnClass::Body | InsnClass::InvalidOpcode => true,
-        // With `66`, AMD's CPUs jump to an address of 16 bits, and Intel's don't. The engine is one of Intel's.
-        InsnClass::ControlFlow(CflowKind::ConditionalBranch { .. }) => !case.bytes.contains(&0x66),
+        // With `66`, AMD's CPUs jump to an address of 16 bits, and Intel's don't. And this one takes `F2` and `F3` before
+        // `LOOPE` and `LOOPNE` for something that the manual doesn't tell of.
+        InsnClass::ControlFlow(CflowKind::ConditionalBranch { .. }) => {
+            let repeats = case.bytes.iter().any(|b| matches!(b, 0xf2 | 0xf3));
+            let special = case.bytes.contains(&0x66) || repeats && case.insn.is_loopcc();
+            !special
+        }
         InsnClass::ControlFlow(_) | InsnClass::Syscall => false,
         InsnClass::Sensitive(op) => matches!(
             op,
@@ -415,24 +598,82 @@ fn comparable(case: &Case) -> bool {
     }
 }
 
-/// What both begin with. `None` if this instruction would reach out of the data.
+/// Somewhere near `normal`, or where a page ends and the next one is gone or can't be written.
+fn place(random: &mut Random, size: u64, normal: u64) -> u64 {
+    let mut back = random.below(2 * size + 2);
+    if random.below(2) == 0 {
+        back &= !0xf;
+    }
+    match random.below(8) {
+        0 | 1 => normal,
+        2 | 3 => normal + random.below(64),
+        // `normal` begins a page, so this is across two.
+        4 | 5 => normal - back,
+        6 => HOLE - back,
+        _ => DATA - back,
+    }
+}
+/// What the register holds: a number, or where a segment begins.
+fn value(regs: &Regs, r: Register) -> u64 {
+    if r == Register::FS {
+        regs.fs
+    } else if r == Register::GS {
+        regs.gs
+    } else {
+        let whole = carrick_soft_x86::gpr_index(r).map_or(0, |i| regs.gpr[i]);
+        whole & (u64::MAX >> (64 - 8 * r.size().max(1)))
+    }
+}
+/// The x87's control and status word. The status says that an exception waits if there is one that isn't masked.
+fn x87_state(random: &mut Random) -> [u16; 2] {
+    if random.below(2) == 0 {
+        return [0x37f, 0];
+    }
+    let control = random.next() as u16 & 0xf3f | 0x40;
+    let status = random.next() as u16 & 0x7f7f;
+    let waits = status & !control & 0x3f != 0;
+    [control, status | if waits { 0x8080 } else { 0 }]
+}
+
+/// What both begin with. `None` if this instruction would reach out of the data and the two pages beside it, or if its
+/// address is canonical only with FS or GS.
 fn start(case: &Case, random: &mut Random) -> Option<(Regs, Box<Data>)> {
     let insn = &case.insn;
     let mut data = Box::new(random.bytes::<DATA_LEN>());
+    let canonical = |random: &mut Random| (random.next().cast_signed() >> 16).cast_unsigned();
     let mut regs = Regs {
+        fs: canonical(random),
+        gs: canonical(random),
         gpr: std::array::from_fn(|_| random.next()),
         flags: 0x202 | random.next() & 0xcd5,
         unused: 0,
         fp: [0; 512],
         high: random.bytes(),
     };
+    let mut factory = InstructionInfoFactory::new();
+    let memory = factory.info(insn).used_memory();
+    let used = |memory: &&UsedMemory| memory.access() != OpAccess::NoMemAccess;
+    let size = |memory: &UsedMemory| memory.memory_size().size() as u64;
+    let largest = memory.iter().filter(used).map(size).max().unwrap_or(0);
+    if matches!(insn.mnemonic(), Mnemonic::Div | Mnemonic::Idiv) && random.below(4) != 0 {
+        // Mostly numbers whose quotient fits.
+        let low = regs.gpr[reg::RAX].cast_signed() >> random.below(64);
+        let high = if insn.mnemonic() == Mnemonic::Div {
+            0
+        } else {
+            low >> 63
+        };
+        regs.gpr[reg::RAX] = low.cast_unsigned();
+        regs.gpr[reg::RDX] = high.cast_unsigned();
+    }
     // Everything that is an address by itself points into the data.
     for (i, r) in [reg::RBX, reg::RSP, reg::RBP, reg::RSI, reg::RDI]
         .into_iter()
         .enumerate()
     {
-        regs.gpr[r] = DATA + OPERAND as u64 * (i as u64 + 1);
+        regs.gpr[r] = place(random, largest, DATA + OPERAND as u64 * (i as u64 + 1));
     }
+    let operand = regs.gpr[reg::RBX];
     let counts =
         insn.is_string_instruction() || insn.is_loop() || insn.is_loopcc() || insn.is_jcx_short();
     if counts {
@@ -442,52 +683,94 @@ fn start(case: &Case, random: &mut Random) -> Option<(Regs, Box<Data>)> {
             regs.gpr[reg::RCX] &= 3;
         }
     }
+    let of = carrick_soft_x86::gpr_index;
+    let (base, index) = (insn.memory_base(), insn.memory_index());
     if matches!(
         insn.mnemonic(),
         Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc
     ) {
         // It counts bits from the operand's address on, as far as the register says.
         for r in 0..16 {
-            if insn.op1_kind() == OpKind::Register && ![reg::RBX, reg::RSP].contains(&r) {
+            if insn.op1_kind() == OpKind::Register && ![of(base), Some(reg::RSP)].contains(&Some(r))
+            {
                 regs.gpr[r] &= 0xff;
             }
         }
     }
-    let value = |regs: &Regs, r: Register| {
-        let whole = carrick_soft_x86::gpr_index(r).map_or(0, |i| regs.gpr[i]);
-        whole & (u64::MAX >> (64 - 8 * r.size().max(1)))
-    };
-    // Base, index and displacement make the address together, and it may wrap around.
-    let rest = value(&regs, insn.memory_index()).wrapping_add(insn.memory_displacement64());
-    regs.gpr[reg::RBX] = regs.gpr[reg::RBX].wrapping_sub(rest);
-    let mut factory = InstructionInfoFactory::new();
-    let memory = factory.info(insn).used_memory();
+    // Nobody else needs RSP where it is, so any other base can make up for an index and a segment anywhere.
+    let movable = of(base).filter(|b| *b != reg::RSP);
+    if movable.is_none()
+        && let Some(index) = of(index)
+    {
+        regs.gpr[index] = random.below(64);
+    }
+    if movable.is_none() || base.size() != 8 {
+        for (segment, begins) in [(Register::FS, &mut regs.fs), (Register::GS, &mut regs.gs)] {
+            if insn.segment_prefix() == segment {
+                *begins = random.below(64);
+            }
+        }
+    }
+    if let Some(base) = movable {
+        // They make the address together, and it may wrap around.
+        let rest = value(&regs, index)
+            .wrapping_mul(insn.memory_index_scale().into())
+            .wrapping_add(insn.memory_displacement64())
+            .wrapping_add(value(&regs, insn.segment_prefix()));
+        regs.gpr[base] = operand.wrapping_sub(rest);
+        // The manual adds FS or GS first, and then asks whether the address is canonical (volume 3A, 3.4.4 and 4.5.1). AMD's
+        // CPUs also ask before.
+        let before = operand.wrapping_sub(value(&regs, insn.segment_prefix()));
+        let canonical = |va: u64| va.wrapping_add(1 << 47) >> 48 == 0;
+        if !canonical(before) || !canonical(before.wrapping_add(largest.max(64))) {
+            return None;
+        }
+    }
     // An address of 32 bits doesn't look at the rest of the register.
     if memory.iter().any(|m| m.address_size() == CodeSize::Code32) {
-        for r in [reg::RBX, reg::RSI, reg::RDI] {
+        for r in [movable.unwrap_or(reg::RBX), reg::RSI, reg::RDI] {
             regs.gpr[r] = regs.gpr[r] & 0xffff_ffff | random.next() << 32;
+        }
+    }
+    if matches!(insn.mnemonic(), Mnemonic::Wrfsbase | Mnemonic::Wrgsbase) {
+        // An address, or one that is none with 57 bits either.
+        if let Some(from) = of(insn.op0_register()) {
+            regs.gpr[from] = match random.below(4) {
+                0 => regs.gpr[from] | 1 << 63 & !(1 << 62),
+                _ => canonical(random),
+            };
         }
     }
     if matches!(insn.mnemonic(), Mnemonic::Popf | Mnemonic::Popfq) {
         // Not those that stop the program: TF, NT and AC.
-        let top = (regs.gpr[reg::RSP] - DATA) as usize;
-        data[top + 1] &= !0x41;
-        data[top + 2] &= !4;
+        let top = regs.gpr[reg::RSP].wrapping_sub(DATA) as usize;
+        for (byte, bits) in [(1, 0x41), (2, 4)] {
+            if let Some(byte) = data.get_mut(top.wrapping_add(byte)) {
+                *byte &= !bits;
+            }
+        }
     }
-    regs.fp[..2].copy_from_slice(bytes_of(&0x37fu16));
+    let [control, status] = x87_state(random);
+    regs.fp[..2].copy_from_slice(bytes_of(&control));
+    regs.fp[2..4].copy_from_slice(bytes_of(&status));
     regs.fp[4] = random.next() as u8;
     regs.fp[24..28].copy_from_slice(bytes_of(&0x1f80u32));
     for register in 0..8 {
         let at = 32 + register * 16;
-        regs.fp[at..at + 8].copy_from_slice(bytes_of(&(random.next() | 1 << 63)));
-        regs.fp[at + 8..at + 10].copy_from_slice(bytes_of(&(0x3ff0 + random.next() as u16 % 32)));
+        // Mostly numbers near 1. And infinite ones, some that are none, and 0 or nearly.
+        let (exponent, fraction) = match random.below(8) {
+            0 => (0x7fff, random.next() >> random.one_of([1, 63]) | 1 << 63),
+            1 => (0, random.next() >> random.one_of([1, 63])),
+            _ => (0x3ff0 + random.next() as u16 % 32, random.next() | 1 << 63),
+        };
+        let sign = (random.below(2) as u16) << 15;
+        regs.fp[at..at + 8].copy_from_slice(bytes_of(&fraction));
+        regs.fp[at + 8..at + 10].copy_from_slice(bytes_of(&(sign | exponent)));
     }
     regs.fp[160..416].copy_from_slice(&random.bytes::<256>());
-    let used = |memory: &&UsedMemory| memory.access() != OpAccess::NoMemAccess;
     let inside = memory.iter().filter(used).all(|memory| {
         let from = memory.virtual_address(0, |r, _, _| Some(value(&regs, r)));
-        let inside = DATA + 0x400..DATA + DATA_LEN as u64 - 0x400;
-        from.is_some_and(|from| inside.contains(&from))
+        from.is_some_and(|from| FIXED <= from && from + size(memory) <= HOLE + PAGE)
     });
     // What the engine refuses never gets that far.
     let refused = classify(&case.bytes, 0).unwrap().class == InsnClass::InvalidOpcode;
@@ -514,10 +797,7 @@ fn defined(insn: &Instruction) -> u64 {
 #[derive(Debug)]
 enum Ended {
     Done,
-    /// Nobody promised it.
-    Undefined,
-    /// `#XM`: a floating-point exception that the program wants to know of.
-    Trapped,
+    Fault(Fault),
     /// The engine doesn't have it, and says so.
     Lacks,
     Otherwise(SoftCpuExit),
@@ -528,6 +808,8 @@ fn run(cpu: &mut SoftCpu, guest: &mut Guest, case: &Case, regs: &mut Regs) -> En
     ctx.rflags = regs.flags;
     ctx.fxsave.0 = regs.fp;
     ctx.ymm_hi128 = regs.high;
+    ctx.set_fs_base(regs.fs).unwrap();
+    ctx.set_gs_base(regs.gs).unwrap();
     (ctx.x87_code_selector, ctx.x87_data_selector) = (0, 0);
     ctx.rip = case.at;
     let ended = loop {
@@ -540,15 +822,16 @@ fn run(cpu: &mut SoftCpu, guest: &mut Guest, case: &Case, regs: &mut Regs) -> En
             {
                 break Ended::Lacks;
             }
-            SoftCpuExit::Exception(e) if e.vector == X86ExceptionVector::InvalidOpcode => {
-                break Ended::Undefined;
-            }
-            SoftCpuExit::Exception(e) if e.vector == X86ExceptionVector::SimdFloatingPoint => {
-                break Ended::Trapped;
+            SoftCpuExit::Exception(e) => {
+                break Ended::Fault(Fault {
+                    vector: e.vector as u8,
+                    error: e.error_code.unwrap_or(0).into(),
+                    cr2: e.cr2,
+                    rip: e.rip,
+                });
             }
             other @ (SoftCpuExit::Hlt { .. }
             | SoftCpuExit::Sensitive { .. }
-            | SoftCpuExit::Exception(_)
             | SoftCpuExit::SoftwareInterrupt { .. }) => break Ended::Otherwise(other),
         }
     };
@@ -557,6 +840,7 @@ fn run(cpu: &mut SoftCpu, guest: &mut Guest, case: &Case, regs: &mut Regs) -> En
     regs.flags = ctx.rflags;
     regs.fp = ctx.fxsave.0;
     regs.high = ctx.ymm_hi128;
+    (regs.fs, regs.gs) = (ctx.fs_base(), ctx.gs_base());
     ended
 }
 
@@ -566,6 +850,11 @@ fn differences(case: &Case, soft: (&Regs, &Data), real: (&Regs, &Data)) -> Optio
     for (i, (a, b)) in soft.0.gpr.iter().zip(&real.0.gpr).enumerate() {
         if a != b {
             write!(text, " r{i} is {a:x}, not {b:x};").unwrap();
+        }
+    }
+    for (name, a, b) in [("FS", soft.0.fs, real.0.fs), ("GS", soft.0.gs, real.0.gs)] {
+        if a != b {
+            write!(text, " {name} begins at {a:x}, not {b:x};").unwrap();
         }
     }
     let flags = defined(&case.insn);
@@ -593,7 +882,8 @@ fn differences(case: &Case, soft: (&Regs, &Data), real: (&Regs, &Data)) -> Optio
         )
         .unwrap();
     }
-    if let Some(i) = (0..DATA_LEN).find(|&i| soft.1[i] != real.1[i]) {
+    if soft.1 != real.1 {
+        let i = (0..DATA_LEN).find(|&i| soft.1[i] != real.1[i]).unwrap();
         write!(text, " data+{i:x} is {:x}, not {:x};", soft.1[i], real.1[i]).unwrap();
     }
     (!text.is_empty()).then(|| format!("{}:{text}", case.text()))
@@ -602,7 +892,7 @@ fn differences(case: &Case, soft: (&Regs, &Data), real: (&Regs, &Data)) -> Optio
 /// Puts the code of every case where both find it.
 fn load(all: &[Case], host: &Host, guest: &Guest) {
     for case in all {
-        assert!(case.at + SLOT <= DATA, "too much code");
+        assert!(case.at + SLOT <= FIXED, "too much code");
         let mut code = case.bytes.clone();
         if let InsnClass::ControlFlow(_) = classify(&case.bytes, 0).unwrap().class {
             code.extend(JUMPED_OVER);
@@ -624,58 +914,96 @@ fn every_size_of_every_instruction_is_the_real_cpus() {
     let mut guest = Guest::new();
     let all: Vec<_> = cases().into_iter().filter(comparable).collect();
     load(&all, &host, &guest);
+    let mut random = Random(0x853c_49e6_748f_ea9b);
+    // None of these bits stops a program, wherever POPF finds them.
+    let fixed = random.bytes::<{ PAGE as usize }>().map(|b| b & 0xba);
+    guest.at(FIXED, fixed.len()).copy_from(&fixed);
+    host.at(FIXED, fixed.len()).copy_from(&fixed);
+    host.protect();
     let mut cpu = SoftCpu::new(&guest.extents).unwrap();
     cpu.context_mut().cr3 = PML4;
-    let mut random = Random(0x853c_49e6_748f_ea9b);
+    cpu.context_mut().cr4 |= 1 << 16; // FSGSBASE, as the host's kernel has it
     let (mut compared, mut lacking, mut undefined) = (0, 0, 0);
+    let mut faults = BTreeMap::new();
     let mut wrong = Vec::new();
     for case in &all {
         let mut ran = false;
-        for _ in 0..4 {
+        for _ in 0..RUNS {
             let Some((regs, data)) = start(case, &mut random) else {
                 continue;
             };
             let mut soft = regs;
             guest.at(DATA, DATA_LEN).copy_from(&*data);
             ran = true;
-            match run(&mut cpu, &mut guest, case, &mut soft) {
-                Ended::Done => {}
+            let fault = match run(&mut cpu, &mut guest, case, &mut soft) {
+                Ended::Done => None,
+                Ended::Fault(fault) if fault.vector == 6 && !case.insn.is_invalid() => {
+                    undefined += 1;
+                    break;
+                }
+                Ended::Fault(fault) => Some(fault),
                 Ended::Lacks => {
                     lacking += 1;
                     break;
                 }
-                Ended::Undefined => {
-                    undefined += 1;
-                    break;
-                }
-                exit @ (Ended::Trapped | Ended::Otherwise(_)) => {
+                exit @ Ended::Otherwise(_) => {
                     wrong.push(format!("{}: {exit:?}", case.text()));
                     break;
                 }
-            }
+            };
             let mut real = regs;
             host.at(DATA, DATA_LEN).copy_from(&*data);
-            host.run(case.at, &mut real);
+            let really = host.run(case.at, &mut real);
             compared += 1;
+            if let Some(fault) = really {
+                *faults.entry(fault.vector).or_insert(0) += 1;
+            }
+            let masked = case.insn.mnemonic() == Mnemonic::Maskmovdqu;
+            if masked && fault.is_none() && really.is_some() {
+                // A CPU may look at a page although the mask leaves it out.
+                continue;
+            }
+            // Of what is long, the manual doesn't say which byte a fault names. It is in the same page.
+            let page = |fault: Fault| Fault {
+                cr2: fault.cr2.map(|at| at & !(PAGE - 1)),
+                ..fault
+            };
+            let same = if masked || keeps_state(case) {
+                fault.map(page) == really.map(page)
+            } else {
+                fault == really
+            };
+            if !same {
+                wrong.push(format!("{}: {fault:x?}, not {really:x?}", case.text()));
+                break;
+            }
             let (mut ours, mut theirs) = (data.clone(), data);
             guest.at(DATA, DATA_LEN).copy_to(&mut *ours);
             host.at(DATA, DATA_LEN).copy_to(&mut *theirs);
             if matches!(case.insn.mnemonic(), Mnemonic::Fxsave | Mnemonic::Fxsave64) {
                 // Which bits of MXCSR there are: AMD's CPUs have one more, 17, and the engine is one of Intel's. And what is
                 // behind the last register. That is reserved, and this CPU leaves it alone.
-                let on_stack = [Register::RSP, Register::ESP].contains(&case.insn.memory_base());
-                let area = if on_stack {
-                    (regs.gpr[reg::RSP] - DATA) as usize + 0x10
-                } else {
-                    OPERAND
-                };
+                let area = (case.insn).virtual_address(0, 0, |r, _, _| Some(value(&regs, r)));
                 for part in [28..32, 416..464] {
-                    let part = area + part.start..area + part.end;
-                    theirs[part.clone()].copy_from_slice(&ours[part]);
+                    for byte in part {
+                        let at = (area.unwrap() + byte).wrapping_sub(DATA) as usize;
+                        if let (Some(a), Some(b)) = (ours.get(at), theirs.get_mut(at)) {
+                            *b = *a;
+                        }
+                    }
                 }
             }
+            if fault.is_some() && compares_again_and_again(case) && soft.flags == regs.flags {
+                // The manual has the flags as they were before the instruction, and the engine does that. AMD's CPUs leave
+                // those of the last comparison.
+                real.flags = soft.flags;
+            }
             if let Some(text) = differences(case, (&soft, &ours), (&real, &theirs)) {
-                wrong.push(text);
+                wrong.push(format!("{text} {fault:x?}"));
+                break;
+            }
+            if case.insn.is_invalid() {
+                // It never looks at its numbers.
                 break;
             }
         }
@@ -683,17 +1011,27 @@ fn every_size_of_every_instruction_is_the_real_cpus() {
             wrong.push(format!("{}: it never ran", case.text()));
         }
     }
+    println!("on {}", cpu_name());
     println!(
-        "{} cases, {compared} runs. {lacking} lacking, {undefined} undefined",
+        "{} cases, {compared} runs. {lacking} lacking, {undefined} undefined. Faults: {faults:?}",
         all.len()
     );
     assert!(
         wrong.is_empty(),
-        "{} are wrong:\n{}",
+        "{} are not as on {}:\n{}",
         wrong.len(),
+        cpu_name(),
         wrong.join("\n")
     );
 }
+/// Two CPUs can differ where the manual leaves something open.
+fn cpu_name() -> String {
+    let all = std::fs::read_to_string("/proc/cpuinfo").unwrap();
+    let name = all.lines().find(|line| line.starts_with("model name"));
+    name.unwrap_or("a CPU without a name").to_owned()
+}
+/// How often each case runs, each time with other numbers and somewhere else.
+const RUNS: usize = 4;
 
 /// Every kind of instruction that has only vector registers, general ones and numbers: SSE and AVX, in every size.
 fn vector_cases() -> Vec<Case> {
@@ -760,14 +1098,27 @@ fn hard(random: &mut Random, width: usize) -> u64 {
     (sign << exponent | exponent_is) << fraction | fraction_is
 }
 
-/// `#XM` arrives as this. It goes on where the code would have jumped to.
-extern "C" fn floating_point(_: i32, _: *mut libc::siginfo_t, context: *mut libc::c_void) {
+/// The CPU's fault arrives as a signal. The program goes on where the code would have jumped to.
+extern "C" fn arrived(signal: i32, _: *mut libc::siginfo_t, context: *mut libc::c_void) {
     // SAFETY: the kernel's promise, and `Host::run` has written `back`.
     unsafe {
         let native = NATIVE as *mut Native;
         let context = context.cast::<libc::ucontext_t>();
-        (*context).uc_mcontext.gregs[libc::REG_RIP as usize] = (*native).back as i64;
-        (*native).trapped = true;
+        let regs = &mut (*context).uc_mcontext.gregs;
+        let rip = regs[libc::REG_RIP as usize].cast_unsigned();
+        if !(BASE..FIXED).contains(&rip) {
+            // Not ours. It comes again, and ends the process.
+            libc::signal(signal, libc::SIG_DFL);
+            return;
+        }
+        let vector = regs[libc::REG_TRAPNO as usize] as u8;
+        (*native).fault = Some(Fault {
+            vector,
+            error: regs[libc::REG_ERR as usize].cast_unsigned(),
+            cr2: (vector == 14).then_some(regs[libc::REG_CR2 as usize].cast_unsigned()),
+            rip,
+        });
+        regs[libc::REG_RIP as usize] = (*native).back.cast_signed();
     }
 }
 
@@ -779,16 +1130,6 @@ fn hard_numbers_are_as_hard_as_on_the_real_cpu() {
     let mut guest = Guest::new();
     let all = vector_cases();
     load(&all, &host, &guest);
-    // SAFETY: `floating_point` fits these flags, and only one test uses the signal.
-    unsafe {
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = floating_point as *const () as usize;
-        action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-        assert_eq!(
-            libc::sigaction(libc::SIGFPE, &action, std::ptr::null_mut()),
-            0
-        );
-    }
     let mut cpu = SoftCpu::new(&guest.extents).unwrap();
     cpu.context_mut().cr3 = PML4;
     cpu.context_mut().xcr0 = 7;
@@ -811,6 +1152,8 @@ fn hard_numbers_are_as_hard_as_on_the_real_cpu() {
             let mut regs = Regs {
                 gpr: [0; 16],
                 flags: 0x202,
+                fs: 0,
+                gs: 0,
                 unused: 0,
                 fp: [0; 512],
                 high: [0; 256],
@@ -829,9 +1172,9 @@ fn hard_numbers_are_as_hard_as_on_the_real_cpu() {
             let (mut soft, mut real) = (regs, regs);
             let ended = run(&mut cpu, &mut guest, case, &mut soft);
             let trapped = match ended {
-                Ended::Done => false,
-                Ended::Trapped => true,
-                Ended::Lacks | Ended::Undefined => {
+                Ended::Done => None,
+                Ended::Fault(fault) if fault.vector != 6 => Some(fault),
+                Ended::Lacks | Ended::Fault(_) => {
                     refused += 1;
                     break;
                 }
@@ -842,16 +1185,16 @@ fn hard_numbers_are_as_hard_as_on_the_real_cpu() {
             };
             let really = host.run(case.at, &mut real);
             compared += 1;
-            traps += u32::from(really);
+            traps += u32::from(really.is_some());
             if trapped != really {
                 wrong.push(format!(
-                    "{}: with {control:x}, a trap is {trapped}, not {really}",
+                    "{}: with {control:x}, {trapped:x?}, not {really:x?}",
                     case.text()
                 ));
                 break;
             }
             let mxcsr = |regs: &Regs| Cursor::new(&regs.fp[24..]).take::<u32>().unwrap();
-            if really {
+            if really.is_some() {
                 // There is always a trap when there must be one. But two flags aren't always right then (#4593):
                 // - The number is too large, or too small. Was it inexact as well? The CPU answers that for the number
                 //   as it would have been. The engine lets the host compute without a trap, which changes the number.
@@ -873,7 +1216,7 @@ fn hard_numbers_are_as_hard_as_on_the_real_cpu() {
             if let Some(text) = differences(case, (&soft, &data), (&real, &data)) {
                 let (a, b) = (mxcsr(&soft), mxcsr(&real));
                 let text =
-                    format!("{text} MXCSR was {control:x} and is {a:x}, not {b:x}; trap {really}");
+                    format!("{text} MXCSR was {control:x} and is {a:x}, not {b:x}; {really:x?}");
                 wrong.push(text);
                 break;
             }

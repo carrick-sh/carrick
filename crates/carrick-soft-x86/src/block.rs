@@ -211,25 +211,21 @@ fn is_gone(bytes: &[u8]) -> bool {
 }
 
 /// The decoder calls these bytes invalid. Is it because there would be a sixteenth? It never looks for one. But it says
-/// that it has too few bytes if it gets less than 15. So this takes one prefix away, one that changes nothing about the length.
+/// that it has too few bytes if it gets less than 15. So this leaves out every prefix that changes nothing about the length.
 /// An instruction that is too long always has one.
+///
+/// `F2` and `F3` make another instruction of some. If there is none like that, its length is that of the one without.
 fn is_too_long(bytes: &[u8; MAX_INSN_BYTES]) -> bool {
-    let mut rest = bytes.to_vec();
-    let prefixes = prefixes(bytes);
-    let spare = (0..prefixes).find(|&i| {
-        let mut later = bytes[i + 1..prefixes].iter();
-        match bytes[i] {
-            size @ (0x66 | 0x67) => later.any(|b| *b == size),
-            // The last of these two counts.
-            0xf2 | 0xf3 => later.any(|b| matches!(b, 0xf2 | 0xf3)),
-            _ => true,
-        }
-    });
-    spare.is_some_and(|i| {
-        rest.remove(i);
-        let mut decoder = Decoder::new(64, &rest, DecoderOptions::NONE);
+    let (front, rest) = bytes.split_at(prefixes(bytes));
+    // Of several, the last one counts.
+    let last = |of: &[u8]| front.iter().rev().find(|b| of.contains(b)).copied();
+    let sizes = [last(&[0x66]), last(&[0x67])].into_iter().flatten();
+    [last(&[0xf2, 0xf3]), None].into_iter().any(|repeat| {
+        let front = sizes.clone().chain(repeat);
+        let short: Vec<u8> = front.chain(rest.iter().copied()).collect();
+        let mut decoder = Decoder::new(64, &short, DecoderOptions::NONE);
         let _ = decoder.decode();
-        decoder.last_error() == DecoderError::NoMoreBytes
+        short.len() < MAX_INSN_BYTES && decoder.last_error() == DecoderError::NoMoreBytes
     })
 }
 
