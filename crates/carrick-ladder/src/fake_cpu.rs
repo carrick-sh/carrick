@@ -47,6 +47,9 @@ unsafe impl Platform for Fake {
     fn clock() -> &'static Timers<Fake> {
         todo!()
     }
+    fn earlier(clock: &Timers<Fake>) {
+        todo!()
+    }
     fn try_again(tries: u32) -> bool {
         todo!()
     }

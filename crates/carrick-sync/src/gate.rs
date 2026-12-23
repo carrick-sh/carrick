@@ -9,6 +9,7 @@ use crate::{
     wrong,
 };
 use core::{
+    any::{Any, TypeId},
     convert::Infallible,
     fmt::{self, Debug},
     marker::PhantomData,
@@ -63,7 +64,7 @@ impl<T: State, L: Spin, P: Platform> Drop for Waiting<T, L, P> {
 
 /// `Some` if `T` is [`Clock`], whose `Want` is [`Ticks`].
 fn as_ticks<T: State>(want: &T::Want) -> Option<Ticks> {
-    (core::any::TypeId::of::<T>() == core::any::TypeId::of::<Clock>()).then(|| {
+    (TypeId::of::<T>() == TypeId::of::<Clock>()).then(|| {
         // SAFETY: `T` is `Clock`, so `T::Want` is `Ticks`.
         unsafe { *ptr::from_ref(want).cast::<Ticks>() }
     })
@@ -99,13 +100,13 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         // SAFETY: the caller's.
         unsafe { place.inner(|i| i.waiter = Some((who, want))) };
         // SAFETY: the caller's.
-        unsafe { self.link(place, want) }
+        unsafe { self.link(home, place, want) }
     }
-    /// Links `place` into the queue: sorted by deadline for [`Clock`], and at the back otherwise.
+    /// Links `place` into the queue of `home`: sorted by deadline for [`Clock`], and at the back otherwise.
     ///
     /// # Safety
     /// As for `queue_up`. `place` has its waiter and its home already.
-    unsafe fn link(&mut self, place: &Place<T, L, P>, want: T::Want) {
+    unsafe fn link(&mut self, home: &Gate<T, L, P>, place: &Place<T, L, P>, want: T::Want) {
         if let Some(deadline) = as_ticks::<T>(&want)
             && !wrong!(TickLooksAtOne)
         {
@@ -134,8 +135,14 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 }
                 prev
             };
+            let earlier = prev.is_none()
+                && !self.state.ready(&want) // or the caller settles it now
+                && (self.queue.is_empty() || !wrong!(OnlyTheFirstTimeTells));
             // SAFETY: the caller's.
             unsafe { self.queue.insert_after(prev, place) };
+            if earlier && let Some(clock) = (home as &dyn Any).downcast_ref::<Timers<P>>() {
+                P::earlier(clock)
+            }
         } else {
             // SAFETY: the caller's.
             unsafe { self.queue.push(place) };
@@ -290,8 +297,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 place.inner(|i| i.waiter = Some((who, want)));
                 place.move_to(home);
                 match &mut to {
-                    Some(to) => to.link(place, want),
-                    None => self.link(place, want),
+                    Some(to) => to.link(home, place, want),
+                    None => self.link(home, place, want),
                 }
             }
             moved += 1;
