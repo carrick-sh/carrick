@@ -7,8 +7,8 @@ use carrick_ladder::{
     alone::{alone, stops},
     fake_cpu::{Asked, Host, Step},
     hosted::{
-        CODE, DONE, EXITED, HERE, LEAVE, PAGE, Slow, THERE, WAIT, boot, code, launch,
-        only_one_is_at, page, refused, right, stop, took, write,
+        CODE, DONE, Dice, EXITED, HERE, LEAVE, OWN_LINE, PAGE, Slow, THERE, WAIT, boot, code,
+        launch, only_one_is_at, page, refused, right, sorted, stop, took, write, writers,
     },
     toy::{Refusal, START_BESIDE},
 };
@@ -95,45 +95,6 @@ fn writes_share_a_send() {
         assert_eq!(slow.sent, 1, "how often ten writes went to the host");
         assert_eq!(slow.closed, [page(&code)[..300].repeat(10)]);
         stop(host)
-    })
-}
-/// What a writer writes again and again. The first writer's bytes are small numbers, and the second one's are big.
-fn line(first: u8) -> Vec<u8> {
-    const LINE: u8 = 32;
-    (first..first + LINE).collect()
-}
-const FIRST: u8 = 1;
-const SECOND: u8 = 200;
-/// A program that writes its line so many times. If `child` isn't 0, it has a child that writes the other line so
-/// many times, into the same stream. It comes to `WAIT` first, and to `OWN_LINE` with its first line.
-fn writers(times: u64, child: u64) -> Vec<u8> {
-    let writer = |line_at: usize, line: &[u8], times: u64| {
-        let back = Step::Repeat {
-            back: 1,
-            times: times - 1,
-        };
-        code(&[write(CODE + line_at as u64, line.len()), back, LEAVE])
-    };
-    let steps = |n: usize| n * Step::LEN as usize;
-    if child == 0 {
-        return [writer(steps(3), &line(FIRST), times), line(FIRST)].concat();
-    }
-    let child = [writer(steps(3), &line(SECOND), child), line(SECOND)].concat();
-    let start = [START_BESIDE, CODE + steps(5) as u64, child.len() as u64];
-    let own_line = steps(5) + child.len();
-    assert_eq!(CODE + own_line as u64, OWN_LINE);
-    let own = writer(own_line, &line(FIRST), times);
-    let first = code(&[Step::Load(WAIT), Step::Call(start)]);
-    [first, own, child, line(FIRST)].concat()
-}
-/// Behind eight steps and the child's line. The child's own code and line are shorter than that.
-const OWN_LINE: u64 = CODE + 8 * Step::LEN + 32;
-/// What each of the two has written, in the order in which it came. And what each should have written.
-fn sorted(all: &[u8], times: u64, child: u64) -> [(Vec<u8>, Vec<u8>); 2] {
-    [(FIRST, times), (SECOND, child)].map(|(first, times)| {
-        let its = |byte: &u8| (*byte >= SECOND) == (first == SECOND);
-        let got = all.iter().copied().filter(its).collect();
-        (got, line(first).repeat(times as usize))
     })
 }
 /// A program and its child write into one stream, and the program ends first. Each one's lines are whole and in
@@ -382,17 +343,6 @@ fn no_stream_left_is_no_memory() {
     })
 }
 
-/// The same numbers each time. Which request comes when is still up to the CPUs.
-struct Dice(u64);
-impl Dice {
-    /// Less than `n`. This is Marsaglia's xorshift.
-    fn below(&mut self, n: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 % n as u64) as usize
-    }
-}
 /// What the host knows of a program.
 struct Known {
     times: u64,
