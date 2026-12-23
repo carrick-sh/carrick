@@ -29,9 +29,6 @@ carrick_wire::mistakes! {
         says "an object waits for nothing: it was granted, and it never ran"];
     /// An idle CPU keeps the last space that it had, and all its memory, though the process is long gone.
     IdleKeepsItsSpace => ["carrick-ladder an_idle_cpu_keeps_no_space" says "never came back"];
-    /// A thread is made, and never comes into the run queue.
-    NewThreadIsntQueued => ["carrick-ladder a_thread_is_whole_on_the_next_cpu"
-        says "a thread could run, and nobody has queued it"];
     /// A CPU takes a thread, and keeps the space of the one before it.
     SpaceNotSwitched => [
         "carrick-ladder two_programs_pass_a_token"
@@ -83,8 +80,11 @@ carrick_wire::mistakes! {
     /// A CPU takes the replies, and only then clears the note that brought it there.
     LooksThenClears => ["carrick-ladder many_programs_side_by_side" says "it is still waiting for the kernel"] only_waits 0;
     /// A thread waits for a CPU, and the program that an interrupt has stopped goes on.
-    ProgramKeepsItsCpu => ["carrick-ladder a_command_gets_a_cpu"
-        says "the kernel sleeps, and wants no command"];
+    ProgramKeepsItsCpu => [
+        "carrick-ladder a_command_gets_a_cpu"
+            says "the kernel sleeps, and wants no command",
+        "carrick-ladder who_gives_way_goes_last"
+            says "they ran in this order"];
     /// An interrupt comes for a CPU, and a thread that didn't sleep after all goes on there. Nobody remembers the
     /// interrupt.
     WhoGoesOnForgetsTheOthers => ["carrick-ladder a_command_comes_as_a_wait_ends"

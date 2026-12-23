@@ -1,0 +1,22 @@
+//! What can go wrong in `args.rs`, and who notices.
+carrick_wire::mistakes! {
+    /// A record is copied out of a program's memory a second time, and what was checked isn't what is used.
+    ARecordIsFetchedTwice => ["carrick-ladder a_record_is_copied_once" says "copies for a record, twice"];
+    /// `writev` looks where its pieces are, although there are none.
+    NoPiecesNeedAPlace => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
+        says ": 0 pieces at 0x1000"];
+    /// `dup3` finds that a descriptor is bad before it sees that both are the same.
+    TheSameTwiceIsABadDescriptor => ["carrick-guest-linux dup3_wants_two_descriptors" says "dup3's two"];
+    /// `poll` takes as many descriptors as the process could allow itself, and not as many as it may have open.
+    PollGoesByTheHardLimit => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
+        says "1001 descriptors at 0x1000"];
+    /// `getrandom` with a very long length is a bad address, and not as many bytes as there is room for.
+    GetrandomTakesAllOfItsLength => ["carrick-guest-linux a_length_is_read_as_its_call_does"
+        says "getrandom, 0x7ffff001 bytes"];
+    /// `writev` answers EFAULT to a negative length.
+    ANegativePieceIsAFault => ["carrick-guest-linux writev_looks_at_all_its_pieces_first"
+        says "a negative length"];
+    /// Each piece of `writev`'s stays within the limit, and together they don't. So its answer isn't what it wrote.
+    PiecesHaveNoLimitTogether => ["carrick-guest-linux writev_looks_at_all_its_pieces_first"
+        says "together"];
+}

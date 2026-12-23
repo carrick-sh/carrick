@@ -32,6 +32,10 @@ carrick_wire::mistakes! {
     AFlagStaysSet => ["carrick-linux-abi a_flag_is_set_or_not" says "without"];
     /// `O_CLOEXEC` gets lost, and nobody hears of it.
     HalfOfTheOpenFlags => ["carrick-linux-abi a_flag_is_set_or_not" says "got lost"];
+    /// `pipe2` makes a pipe although it doesn't know what it was asked for.
+    PipeTakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "pipe2"];
+    /// `dup3` the same.
+    Dup3TakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "dup3"];
     /// `poll` says that whatever was asked for is ready.
     OnlyAddsThemAll => ["carrick-linux-abi a_record_has_a_flag_or_not" says "only"];
     /// A stack for signals that is disabled and in use at the same time.
@@ -40,4 +44,6 @@ carrick_wire::mistakes! {
     ZeroIsAChild => ["carrick-linux-abi whom_waitid_means" says "1 and 0x0"];
     /// A parent that asks how its child ended hears that signal 7 killed it, and not that its code was 7.
     ACodeLooksLikeASignal => ["carrick-linux-abi a_parent_hears_how_its_child_ended" says "after code"];
+    /// An address keeps only its low half. Every test program that is small enough goes on working.
+    HalfOfAnAddress => ["carrick-guest-linux an_address_is_in_the_user_half" says "0x7fff00001000"];
 }

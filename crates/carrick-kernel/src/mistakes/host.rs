@@ -10,7 +10,7 @@ carrick_wire::mistakes! {
         "carrick-ladder the_trips_of_one_line" says "trips to the host",
         "carrick-ladder hello_makes_exactly_these_requests" says "trips to the host"];
     /// The host may have stopped looking, and nobody tells it that there is more.
-    NobodyRings => ["carrick-ladder the_first_line" says "it is still waiting for the kernel"] only_waits 0;
+    NobodyRings => ["carrick-ladder the_first_line" says "the kernel wasn't up in"] only_waits 0;
     /// A stream's last slot is the next one's first.
     StreamsShareASlot => ["carrick-kernel host::tests::every_stream_has_slots_of_its_own"
         says "has two owners, and one is 1"];

@@ -1,5 +1,5 @@
-//! A second personality, with eight calls: write a line to one of two outputs, exit, start a program and wait for it
-//! or not, kill it, and pass a token in two ways. It shows that nothing in the core belongs to Linux.
+//! A second personality, with ten calls: write a line to one of two outputs, or 16 times over, look at an output, exit, start a program
+//! and wait for it or not, kill it, and pass a token in two ways. It shows that nothing in the core belongs to Linux.
 #[cfg(not(target_os = "none"))]
 use crate::fake_cpu::FakeRegs;
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserRegs, UserVa, VaRange};
@@ -33,6 +33,15 @@ pub const KILL: u64 = 7;
 /// As `PASS`, but answers with how often two CPUs have met at the token: one was told to wait for it while another was
 /// already on its way to hand it on. On one CPU that never happens.
 pub const MEET: u64 = 8;
+/// As `WRITE_LINE`, but all of the line [`AGAIN`] times. A program has two pages, and this way one call can still write
+/// more than a stream holds.
+pub const WRITE_AGAIN: u64 = 9;
+pub const AGAIN: usize = 16;
+/// Takes nothing. Ends the program, and its exit code is what a look at its standard output has found: [`HAS_ROOM`] and
+/// [`IS_BROKEN`], or 0.
+pub const LOOK: u64 = 10;
+pub const HAS_ROOM: u32 = 1;
+pub const IS_BROKEN: u32 = 2;
 /// Bytes in a toy program. They cross the kernel's stack, which is small.
 pub const MAX_CODE: usize = 256;
 
@@ -83,6 +92,8 @@ pub enum Refusal {
 /// Why a call returned early. A dying thread gets no answer, because nobody will read it.
 enum Early {
     Refused(Refusal),
+    /// A page of the program itself has no memory. So the program ends.
+    OutOfMemory,
     Dying,
 }
 impl From<Refusal> for Early {
@@ -109,7 +120,7 @@ impl From<StreamEnd> for Early {
             StreamEnd::Ended(e) => e.into(),
             StreamEnd::Fault => Early::Refused(Refusal::BadAddress),
             StreamEnd::Host(_) => Early::Refused(Refusal::NoOutput),
-            StreamEnd::NoMemory => todo!("slice 2, F2: the program ends"),
+            StreamEnd::NoMemory => Early::OutOfMemory,
         }
     }
 }
@@ -303,18 +314,21 @@ impl<S: Sys> ToyThread<S> {
         cx: &mut Cx<'_, S>,
         out: &Option<Ref<Stream<S>>>,
         line: UserRange,
+        times: usize,
     ) -> Result<u64, Early> {
         let Some(out) = out else {
-            return Ok(line.len() as u64);
+            return Ok((line.len() * times) as u64);
         };
-        let mut from = Transfer::new(&cx.space, line);
         let mut done = 0;
-        while from.left() > 0 {
-            match out.write(&mut cx.at, &cx.me, &mut from, Until::default()) {
-                Ok(n) => done += n,
-                // The next call hears why.
-                Err(_) if done > 0 => break,
-                Err(why) => return Err(why.into()),
+        for _ in 0..times {
+            let mut from = Transfer::new(&cx.space, line);
+            while from.left() > 0 {
+                match out.write(&mut cx.at, &cx.me, &mut from, Until::default()) {
+                    Ok(n) => done += n,
+                    // The next call hears why.
+                    Err(_) if done > 0 => return Ok(done as u64),
+                    Err(why) => return Err(why.into()),
+                }
             }
         }
         Ok(done as u64)
@@ -395,15 +409,26 @@ where
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let [call, a, b] = cx.regs().call();
         let range = UserRange::new(a, b as usize).ok_or(Early::Refused(Refusal::BadAddress));
+        let [_, out, error] = &self.process.stdio;
         let answer = match call {
-            WRITE_LINE => range.and_then(|line| self.write_line(cx, &self.process.stdio[1], line)),
-            WRITE_ERROR => range.and_then(|line| self.write_line(cx, &self.process.stdio[2], line)),
+            WRITE_LINE => range.and_then(|line| self.write_line(cx, out, line, 1)),
+            WRITE_AGAIN => range.and_then(|line| self.write_line(cx, out, line, AGAIN)),
+            WRITE_ERROR => range.and_then(|line| self.write_line(cx, error, line, 1)),
             EXIT => {
                 return cx.end_process(End {
                     how: How::Exited,
                     code: a as u32,
                 });
             }
+            LOOK => match out {
+                Some(out) => {
+                    let Look { room, broken } = out.look(&mut cx.at);
+                    let code = u32::from(room) * HAS_ROOM + u32::from(broken) * IS_BROKEN;
+                    let how = How::Exited;
+                    return cx.end_process(End { how, code });
+                }
+                None => Err(Early::Refused(Refusal::NoOutput)),
+            },
             START => range.and_then(|program| self.start(cx, program)),
             START_BESIDE => range.and_then(|program| self.start_beside(cx, program).map(|_| 0)),
             PASS => self.pass(cx),
@@ -417,6 +442,7 @@ where
         match answer {
             Ok(n) => cx.regs().answer(n),
             Err(Early::Refused(why)) => cx.regs().answer(why as u64),
+            Err(Early::OutOfMemory) => cx.process().end(&mut cx.at, Kill::OutOfMemory),
             Err(Early::Dying) => {}
         }
     }

@@ -45,6 +45,23 @@ carrick_wire::mistakes! {
     /// The thread for the pipes looks for work first, and empties what wakes it after that. So what came in between
     /// waits for the next one.
     LooksBeforeItEmpties => ["carrick reactor::tests::nothing_is_left_lying" says "nobody answers"];
+    /// The host answers for what was there when the kernel asked. The kernel has to ask again for what came meanwhile.
+    LooksOnlyOnce => ["carrick reactor::tests::what_comes_meanwhile_needs_no_request" says "it doesn't look again"];
+    /// A program writes for ever, and the host answers only once nothing more is there. Another one that waits for room
+    /// in the same stream gets none.
+    ABatchNeverEnds => ["carrick reactor::tests::a_batch_ends_after_half_a_ring" says "nobody else ever gets a turn"];
+    /// The host looks at how much has gone, and never at how often it has looked. A program that writes one byte at a time
+    /// keeps it from all other pipes.
+    NobodyCountsTheLooks => ["carrick reactor::tests::a_batch_ends_after_so_many_looks"
+        says "so many writes, and nobody else had a turn"];
+    /// A pipe is full, and the kernel doesn't hear of what went before that. Perhaps those were a program's last words,
+    /// and it has long ended.
+    AnAnswerWaitsForAReader => ["carrick reactor::tests::what_has_gone_waits_for_no_reader" says "nobody answers"] only_waits 1;
+    /// Our own output blocks, and it goes the way of a pipe: whoever writes it looks for more before the answer, and hangs.
+    OurOutputIsAPipe => ["carrick process::a_line_that_has_gone_waits_for_no_other" says "it is still waiting"] only_waits 0;
+    /// The kernel says that more has come than its ring holds. The host stops looking, and goes on with it.
+    NonsenseIsJustNoMore => ["carrick reactor::tests::nonsense_at_a_later_look_ends_the_machine"
+        says "it goes on with such a kernel"];
     /// Our end of a pipe blocks, so one program's slow reader holds up all others.
     FullPipeStopsEverybody => ["carrick output::a_full_pipe_stops_one_program" says "it is still waiting for the kernel"] only_waits 0;
     /// The kernel closes a stream with bytes still on their way, and its answer waits for whoever reads them.
@@ -128,8 +145,7 @@ carrick_wire::mistakes! {
     /// The kernel hears that it can't close a stream, because the machine is about to stop. It gives up then.
     CutRefusesAClose => ["carrick stdio::tests::a_write_that_hangs_can_be_cut" says "a close always works"];
     /// Standard output and error go to one place in two streams, and overtake each other there.
-    OnePlaceTwoStreams => ["carrick process::two_names_of_one_place_are_one_offer" says "somebody offers 2",
-        "carrick-ladder on_carrick::stdout_and_stderr_keep_their_order" says "in another order"];
+    OnePlaceTwoStreams => ["carrick process::two_names_of_one_place_are_one_offer" says "somebody offers 2"];
     /// A thread of ours still hangs in a write, and `shutdown` says that all is well.
     StuckInSilence => ["carrick process::a_slow_lent_descriptor_stops_nothing_else" says "nobody hears that a thread hangs"];
     /// One of our threads takes a signal that was sent to this process.

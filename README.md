@@ -1,12 +1,123 @@
-# carrick (next)
+# carrick
 
-A ground-up redesign of carrick: a small virtual machine, used as a Rust library,
-with a kernel of its own that runs unmodified Linux programs.
+Carrick runs unmodified Linux programs in a small virtual machine that lives
+inside your own process. There is no Linux kernel in it. The machine's kernel is
+carrick's own, written in Rust, and it owns every process, thread and wait. You
+use it as a Rust library.
 
-**This is an experiment at its very beginning.** It runs small static programs
-that write, fail and exit, on x86-64 Linux with KVM and on Macs with Apple
-silicon. A program can't start another one yet, open a file or use the network.
-Nobody has reviewed its security, so don't run code in it that you don't trust.
+> [!WARNING]
+> **This is an experiment, and it is at the very beginning.** It runs tiny test
+> programs. Nobody has reviewed its security, so **never run untrusted code in
+> it.** Everything here may change.
 
-Read [CHARTER.md](CHARTER.md) first: it says what this is, what is decided and
-what is out of scope. Agents also read [AGENTS.md](AGENTS.md).
+## Looking for the carrick that runs containers?
+
+This is a new design, started from an empty branch in December 2026. The older
+carrick can do much more: it runs container images, shells and package managers
+on a Mac. It is on the branch
+[`old`](https://github.com/carrick-sh/carrick/tree/old), with its whole history.
+Work on it has stopped. It is an experiment too, and it isn't safe for untrusted
+code either.
+
+A link to a file on `main` from before the change now looks in the new project.
+Put `old` in place of `main` in the address.
+
+[CHARTER.md](CHARTER.md) says why we started again.
+
+## What works today
+
+Each line is what tests check for every change, on x86-64 Linux with KVM and on
+an Apple M4 with macOS.
+
+- **A static Linux `hello` runs.** It gets its arguments and its environment,
+  writes to standard output and standard error, and ends with its exit code.
+- **Writing answers as on Linux,** also for bad addresses and closed outputs. The
+  tests run the same program on real Linux and compare.
+- **A program that crashes ends alone.** Its fault is reported with the signal
+  that Linux would use.
+- **Many programs run side by side** in one machine with several CPUs. Any of
+  them can be killed, and so can the whole machine.
+- **A second kind of program** runs on the same kernel. It is a toy, there to
+  keep Linux out of the kernel's core.
+
+## How fast it is
+
+Two small programs ran by turns on carrick and in Docker, with 2 CPUs each. One
+makes 25 million system calls, the other prints many lines into a pipe. The
+numbers are carrick's time divided by Docker's, so below 1 carrick was faster:
+
+| | Apple M4 | x86-64 |
+|---|---|---|
+| System calls | 0.72 | 0.70 |
+| Lines into a pipe | 0.47 | 0.97 to 1.39 |
+
+The x86-64 numbers come from inside a virtual machine. The one for lines isn't
+steady there, and we don't know why yet. Two programs say little about others.
+[SLICES.md](docs/design/SLICES.md) has the details in section 1.6b.
+
+## What doesn't work yet
+
+Nearly everything else. A program can't start another one: child processes are
+what slice 2 is about. It also can't open a file, read its input, catch a signal,
+start a thread or use the network. Programs must be static and built for fixed
+addresses. There are no container images, no terminal and no command line. No
+soft CPU runs programs yet either, so you need KVM or a Mac.
+
+## Try it
+
+There is nothing to install. You can run the tests. You need
+[rustup](https://rustup.rs), which fetches the right compiler by itself, and one
+of these:
+
+- **Linux on x86-64,** where you may open `/dev/kvm`.
+- **A Mac with Apple silicon.** We test on an M4 only. macOS 15 or later should
+  do, but we have only tried macOS 27. Cargo signs the test programs for you.
+
+```sh
+git clone https://github.com/carrick-sh/carrick
+cd carrick
+cargo test --locked -p carrick-ladder --test linux --test line
+```
+
+`linux` runs the Linux programs, and `line` runs the toy's. The programs are in
+[`crates/carrick-ladder/programs`](crates/carrick-ladder/programs). To see how a
+Rust program starts a machine, look at the example at the top of
+[`crates/carrick-linux/src/lib.rs`](crates/carrick-linux/src/lib.rs).
+
+## Where it is going
+
+We build in slices, and each one ends with real programs that run. The first goal
+is what we call the proof. It has two halves:
+
+- **A stress test:** processes, threads, signals and pipes on several CPUs, for
+  30 minutes, with no failure that we can't explain.
+- **A real session:** an unmodified Debian image where you use a shell, install
+  `git` and `gcc` from the internet, then compile and run a program.
+
+Both have to pass on x86-64 and on arm64, with hardware virtualization and with a
+soft CPU.
+
+| Slice | What it shows |
+|---|---|
+| 1 | A static `hello` beside a program of another kind |
+| 2 | A C program that starts many children |
+| 3 | A shell pipeline from a container image |
+| 4 | A dynamically linked program with threads |
+| 5 | The stress test: the first half of the proof |
+| 6 | `find`, `sort`, `tar` and a build in a Debian image |
+| 7 | A terminal with job control, and packages from local files |
+| 8 | Packages from the internet, then compile and run: the proof |
+
+**Slice 1 is done, and we are working on slice 2.** There are no dates. The plan
+is in [docs/design/DESIGN.md](docs/design/DESIGN.md).
+
+## Taking part
+
+[CHARTER.md](CHARTER.md) says what belongs in the project, and
+[AGENTS.md](AGENTS.md) has the rules for changes. One of them matters before you
+start: never read the source of Linux, glibc, QEMU or other copyleft code for
+this work.
+
+## Licence
+
+Apache-2.0 or MIT, as you prefer.

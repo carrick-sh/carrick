@@ -3,7 +3,7 @@
 //! A [`Record`] is a plain value, and reading one always copies it. So whoever checks it checks what
 //! nobody can change any more. [`Racy::read`](crate::Racy::read) does the same for memory that
 //! somebody else may be writing. What both sides use *in place* is [`Atomics`](crate::Atomics).
-use crate::check;
+use crate::{Racy, check};
 use core::{ffi::CStr, mem, slice};
 
 /// Numbers in a fixed order. [`record!`](crate::record!) makes them, and checks what is promised
@@ -132,17 +132,32 @@ pub fn bytes_of<T: Record>(record: &T) -> &[u8] {
 }
 /// A record whose bytes come from elsewhere, maybe in pieces, such as from memory that another CPU
 /// is writing.
+// It starts as zeros. For the few bytes of today's records that hardly matters: look again before a large one is fetched.
+pub(crate) fn filled<T: Record>(fill: impl FnOnce(&mut [u8])) -> T {
+    // SAFETY: any bytes are a value, and so are zeros.
+    let mut record: T = unsafe { mem::zeroed() };
+    fill(bytes_of_mut(&mut record));
+    record
+}
 #[expect(
     clippy::disallowed_methods,
     reason = "this is where bytes become a record, so that nobody else has to"
 )]
-pub(crate) fn filled<T: Record>(fill: impl FnOnce(&mut [u8])) -> T {
-    // SAFETY: any bytes are a value, and so are zeros.
-    let mut record: T = unsafe { mem::zeroed() };
-    // SAFETY: all of it, and nobody else has it. There are no gaps, so every byte has been written,
-    // and it stays a value whatever is written now.
-    fill(unsafe { slice::from_raw_parts_mut((&raw mut record).cast(), size_of::<T>()) });
-    record
+fn bytes_of_mut<T: Record>(record: &mut T) -> &mut [u8] {
+    // SAFETY: all of it, and nobody else has it while it is borrowed. There are no gaps, so every byte
+    // has been written, and it stays a value whatever is written now.
+    unsafe { slice::from_raw_parts_mut((&raw mut *record).cast(), size_of::<T>()) }
+}
+/// A record that `copy` brings here from somewhere else, such as a program's memory. It goes straight into its place,
+/// so it is copied once. If that fails, nobody sees what has come.
+pub fn received<T: Record, E>(copy: impl FnOnce(&Racy<'_>) -> Result<(), E>) -> Result<T, E> {
+    let mut done = Ok(());
+    let record = filled(|to| done = copy(&Racy::of(to)));
+    done.map(|()| record)
+}
+/// The other way: `copy` takes the record from here to somewhere else.
+pub fn sent<T: Record, R>(mut record: T, copy: impl FnOnce(&Racy<'_>) -> R) -> R {
+    copy(&Racy::of(bytes_of_mut(&mut record)))
 }
 
 /// Takes typed pieces from the front of some bytes. It can't go back, nor past the end. What doesn't

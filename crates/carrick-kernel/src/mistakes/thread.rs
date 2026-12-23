@@ -1,7 +1,11 @@
 //! What can go wrong in `thread.rs`, and who notices.
 carrick_wire::mistakes! {
-    /// What a thread's role has dropped is still there when its process's role ends.
-    ThreadsErrandsWait => ["carrick-ladder a_process_ends_in_order" says "left: 1324"];
+    /// There is no thread for a new process after all, or it may not run. The stack that it had is lost.
+    UnusedStackIsLost => ["carrick-ladder a_stop_before_a_child_has_a_thread"
+        says "STACK: the threads don't have the stacks that are out"];
+    /// A thread is made, and never comes into the run queue.
+    NewThreadIsntQueued => ["carrick-ladder a_thread_is_whole_on_the_next_cpu"
+        says "a thread could run, and nobody has queued it"];
     /// The CPU that a process has left still has its space.
     CpuKeepsADeadSpace => ["carrick-ladder a_process_ends_in_order" says "left: 12394"];
     /// A new program can read what the last one on its CPU has computed.
@@ -10,6 +14,9 @@ carrick_wire::mistakes! {
     /// Nobody hears of a program's fault, and it's back at the same instruction for ever.
     FaultEndsNobody => ["carrick-ladder a_fault_ends_only_its_program"
         says "a program computes that should have ended"] only_waits 1;
+    /// There is no memory for a program's page, and the program hears that it has made a mistake.
+    NoMemoryIsAFault => ["carrick-ladder no_memory_for_a_page_ends_the_program"
+        says "how: Faulted"];
     /// A thread waits for a time, and a program has taken its CPU. The alarm rings, and nobody looks why.
     ProgramHidesTheClock => [
         "carrick-ladder a_deadline_passes_while_a_program_runs"
@@ -26,6 +33,18 @@ carrick_wire::mistakes! {
         says "a killed program goes on"];
     /// A program's file is never given back. The machine is a small one, so there is soon no memory left.
     APayloadIsKept => ["carrick-ladder nothing_is_left_after_two_thousand_programs" says "NoMemory"];
+    /// A long loop in the kernel never lets anybody else have its CPU.
+    LongLoopKeepsItsCpu => ["carrick-ladder a_long_loop_breathes"
+        says "nobody else has had this CPU"];
+    /// What it drops stays on this CPU's list until it's over.
+    LongLoopKeepsErrands => ["carrick-ladder a_long_loop_breathes"
+        says "what the loop has dropped is still there"];
+    /// It goes on although its program has been killed.
+    LongLoopIsDeaf => ["carrick-ladder a_long_loop_breathes"
+        says "the loop of a killed program goes on"];
+    /// A personality changes its program's thread pointer, and the CPU never hears of it.
+    ExtraIsOnlyLookedAt => ["carrick-ladder a_personality_changes_a_thread_pointer"
+        says "how the program with another thread pointer left"];
     /// A command comes in the middle of a call. The kernel sees it on the way out, and the program goes on.
     CallsTakeTheInterrupt => ["carrick-ladder a_command_comes_in_the_middle_of_a_call"
         says "a command waits for a program that has called"];

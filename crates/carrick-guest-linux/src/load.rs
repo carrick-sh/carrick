@@ -29,6 +29,8 @@ const WRITE: Rights = Rights {
 /// `random` is for this program alone, which can read it.
 ///
 /// If it fails, some of that may be mapped already. It goes with the space.
+///
+/// Bare: `random` means nothing to anybody.
 pub fn place<S: Sys>(
     space: &Space<S>,
     at: &mut At<'_, Top>,
@@ -79,6 +81,8 @@ fn put_part<S: Sys>(
     (space.protect(at, me, part.pages, rights)).map_err(no_map)
 }
 /// Returns the program's `sp`.
+///
+/// Bare: `random` means nothing to anybody.
 fn put_stack<S: Sys>(
     space: &Space<S>,
     at: &mut At<'_, Top>,
@@ -129,6 +133,7 @@ fn map<S: Sys>(
     };
     space.map(at, me, new).map(drop).map_err(no_map)
 }
+/// Bare: a part of the file or of the stack, which means something only to the program.
 fn put<S: Sys>(
     to: &mut Transfer<'_, S>,
     at: &mut At<'_, Top>,

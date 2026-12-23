@@ -167,18 +167,23 @@ impl Link {
                 Err(why) => Err(why),
             },
             Request::Recv { stream, into } => wire.bytes(into).and_then(|_| board.recv(stream)),
-            Request::Send { stream, from } => {
-                match (wire.bytes(from)).and_then(|from| board.send(stream, from)) {
+            Request::Send {
+                stream,
+                ring,
+                first,
+            } => {
+                let batch = Batch::new(ring, first, reply)?;
+                return match board.send(stream, &batch.piece) {
                     Ok(Sent::Here(done, _sending)) => {
-                        reply.send(done);
-                        return Ok(());
+                        batch.once().1.send(done);
+                        Ok(())
                     }
-                    Ok(Sent::There(way, from)) => {
-                        way.send(from, reply);
-                        return Ok(());
+                    Ok(Sent::There(way)) => {
+                        way.send(batch);
+                        Ok(())
                     }
-                    Err(why) => Err(why),
-                }
+                    Err(why) => bad(why, batch.once().1),
+                };
             }
             Request::Report { job, news } => board.report(job, news),
         };
@@ -401,6 +406,19 @@ impl ReplyTo {
     pub fn send(mut self, reply: Reply) {
         self.reply = reply;
     }
+    /// For a `Send`: what its ring has from byte `from` on, as far as it lies in one piece. Only for as long as the
+    /// kernel has no answer, because it may use that place again then.
+    fn waiting(&self, ring: Span, from: u64) -> Result<Option<GuestBuf>, String> {
+        self.wire.bytes(ring)?;
+        match self.wire.slot(self.slot).waiting(ring, from) {
+            Ok(Span { len: 0, .. }) => Ok(None),
+            Ok(piece) => self.wire.bytes(piece).map(Some),
+            Err(BadSlot) => Err(format!(
+                "has less than nothing in a ring of {} bytes, or more than fits",
+                ring.len
+            )),
+        }
+    }
 }
 impl Drop for ReplyTo {
     fn drop(&mut self) {
@@ -415,6 +433,76 @@ impl GuestBuf {
         GuestBuf { ram, span }
     }
 }
+/// The host answers after so many looks, however little each one has found. A program that writes one byte at a time, as
+/// fast as we take it, would otherwise have 32,768 writes before half of its ring has gone, and all other pipes would
+/// wait for that. On an M4 a turn has about 160 looks on average (#4570), so this hardly ever ends one there.
+const MOST_LOOKS: u32 = 1024;
+
+/// What a stream has for us, piece by piece, and the right to say once how much of it went.
+///
+/// The program writes on meanwhile. After an answer, the kernel would have to ask again for that, with an interrupt for
+/// one side and an exit for the other (#4570). So whoever can't get stuck looks for more before it answers.
+pub(crate) struct Batch {
+    ring: Span,
+    /// The number of the next byte to go.
+    next: u64,
+    /// How many have gone since the kernel asked.
+    gone: u64,
+    /// How often it has looked.
+    looks: u32,
+    /// What to take now.
+    pub piece: GuestBuf,
+    reply: ReplyTo,
+}
+impl Batch {
+    /// No correct kernel sends anything before there is something.
+    pub fn new(ring: Span, first: u64, reply: ReplyTo) -> Result<Batch, Bad> {
+        let why = match reply.waiting(ring, first) {
+            Ok(Some(piece)) => {
+                return Ok(Batch {
+                    ring,
+                    next: first,
+                    gone: 0,
+                    looks: 1,
+                    piece,
+                    reply,
+                });
+            }
+            Ok(None) => "sends no bytes at all".into(),
+            Err(why) => why,
+        };
+        let reply = Some(reply);
+        Err(Bad { why, reply })
+    }
+    /// So many of the piece went. Is there more now? No, if it's time to answer: the pipe is full, or half a ring has
+    /// gone, and a program that waits for room gets it only with the answer. Or it was the last of [`MOST_LOOKS`].
+    pub fn went(&mut self, count: u64) -> Result<bool, String> {
+        self.next = self.next.wrapping_add(count);
+        self.gone = self.gone.saturating_add(count);
+        let is_full = count < self.piece.len().into();
+        let is_enough = self.gone >= u64::from(self.ring.len / 2) && !wrong!(ABatchNeverEnds);
+        let is_last = self.looks >= MOST_LOOKS && !wrong!(NobodyCountsTheLooks);
+        if is_full || is_enough || is_last || wrong!(LooksOnlyOnce) {
+            return Ok(false);
+        }
+        self.looks = self.looks.saturating_add(1);
+        let more = self.reply.waiting(self.ring, self.next)?;
+        Ok(more.map(|piece| self.piece = piece).is_some())
+    }
+    pub fn has_gone(&self) -> bool {
+        self.gone > 0
+    }
+    /// What went, and why no more will.
+    pub fn answer(self, error: Option<HostError>) {
+        let count = self.gone;
+        self.reply.send(Reply { count, error })
+    }
+    /// For whoever takes the first piece, and never looks again.
+    pub fn once(self) -> (GuestBuf, ReplyTo) {
+        (self.piece, self.reply)
+    }
+}
+
 /// The bytes of a request. They are in RAM, which stays for as long as this does.
 pub(crate) struct GuestBuf {
     ram: Arc<GuestRam>,
@@ -528,11 +616,31 @@ pub(crate) mod fake {
             there.fill([bytes, &[]]).unwrap();
             there
         }
+        /// Asks us to take these bytes. They fill their ring.
+        pub fn sends(&self, slot: u32, bytes: &[u8]) -> Batch {
+            let mut stream = self.stream(slot, bytes.len());
+            stream.write(bytes);
+            stream.send(0)
+        }
         /// They lie before its memory. The host looks at that when the kernel sends them, and never later. So
         /// whoever copies these panics.
-        pub fn no_bytes(&self) -> GuestBuf {
-            let (at, len) = (Gpa(0), 4);
-            GuestBuf::of(self.0.ram.clone(), Span { at, len })
+        pub fn no_bytes(&self, slot: u32) -> Batch {
+            let mut batch = self.sends(slot, b"none");
+            batch.piece.span.at = Gpa(0);
+            batch
+        }
+        /// Sends with this slot, and has a ring of so many bytes. Nothing is in there.
+        pub fn stream(&self, slot: u32, len: usize) -> FakeStream<'_> {
+            let ring = Span {
+                at: Gpa(RAM_BASE.0 + BYTES as u64 + (u64::from(slot) << 20)),
+                len: len as u32,
+            };
+            FakeStream {
+                kernel: self,
+                slot,
+                ring,
+                written: 0,
+            }
         }
         /// What the host has sent, if the first bytes are where the kernel wants its next command.
         pub fn command(&self) -> Command {
@@ -568,6 +676,37 @@ pub(crate) mod fake {
                 }
                 thread::yield_now();
             }
+        }
+    }
+
+    /// One of its streams, and the program that writes into it.
+    pub struct FakeStream<'a> {
+        kernel: &'a Kernel,
+        slot: u32,
+        ring: Span,
+        written: u64,
+    }
+    impl FakeStream<'_> {
+        /// Around the end of the ring too, and over whatever lies there.
+        pub fn write(&mut self, mut bytes: &[u8]) {
+            while !bytes.is_empty() {
+                let piece = self.ring.piece(self.written, bytes.len() as u64);
+                let (some, more) = bytes.split_at(piece.len as usize);
+                let place = self.kernel.0.bytes(piece).unwrap();
+                place.fill([some, &[]]).unwrap();
+                self.claim(self.written + some.len() as u64);
+                bytes = more;
+            }
+        }
+        /// Says that it has had so many bytes in all.
+        pub fn claim(&mut self, written: u64) {
+            self.written = written;
+            self.kernel.0.slot(SlotId(self.slot)).wrote(written)
+        }
+        /// Asks us to take what there is from number `first` on.
+        pub fn send(&self, first: u64) -> Batch {
+            let batch = Batch::new(self.ring, first, self.kernel.reply_to(self.slot));
+            batch.unwrap_or_else(|bad| panic!("the kernel {}", bad.why))
         }
     }
 }

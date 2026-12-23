@@ -20,7 +20,7 @@ use core::{
     cell::Cell,
     marker::PhantomData,
     mem::ManuallyDrop,
-    ops::Range,
+    ops::{Range, RangeInclusive},
     ptr::NonNull,
     slice,
     sync::atomic::{
@@ -98,6 +98,8 @@ impl<S: Sys> Memory<S> {
         }
     }
     /// The same for what is too big for a stack, up to 2 MiB. It starts as zeros.
+    ///
+    /// Bare: a count of values.
     #[expect(
         clippy::disallowed_methods,
         reason = "an array of its own, not bytes that mean something"
@@ -125,24 +127,30 @@ enum Now {
     /// Nobody has had it yet, or it isn't the first frame of its run. The word is 0.
     Nothing,
     /// A free run of 2ⁿ frames starts here.
-    Free(u8),
-    /// Out, and so many share it. A run that is out counts as one.
-    Out(u32),
+    Free(
+        /// Bare until #4616: how long a run is, as a power of two.
+        u8,
+    ),
+    /// Out. How many share it isn't said here, because this look sees nothing of what they have done.
+    /// [`is_shared`](Frames::is_shared) does. A run that is out counts as one.
+    Out,
 }
 impl Now {
     const FREE: u32 = 1 << 31;
+    /// Bare: a word of the table, and this makes the type of it.
     const fn read(word: u32) -> Now {
         match word {
             0 => Now::Nothing,
             n if n & Now::FREE != 0 => Now::Free(low_byte(n as u64)),
-            n => Now::Out(n),
+            _ => Now::Out,
         }
     }
+    /// Bare: a word of the table.
     const fn word(self) -> u32 {
         match self {
             Now::Nothing => 0,
             Now::Free(n) => Now::FREE | n as u32,
-            Now::Out(n) => n,
+            Now::Out => 1,
         }
     }
 }
@@ -153,10 +161,16 @@ const DIFFER: &str = "PAGE: the table and the lists of free frames don't agree";
 #[derive(Default)]
 struct Table {
     /// How many free runs there are of each length.
+    ///
+    /// Bare: a count of runs for each length.
     runs: [usize; LARGEST as usize + 1],
     /// So many frames are in them.
+    ///
+    /// Bare: a count of frames.
     spare: u64,
     /// How many runs are out.
+    ///
+    /// Bare: a count of runs.
     out: u64,
 }
 
@@ -171,10 +185,16 @@ struct FreeFrames {
     /// Runs of 2ⁿ neighbours, each aligned to its own size.
     runs: [FreeList; LARGEST as usize + 1],
     /// Nobody has had this frame yet, nor any after it up to `end`. So they are still zero.
+    ///
+    /// Bare until #4616: a frame's number.
     untouched: u64,
+    /// Bare until #4616: a frame's number.
     end: u64,
     /// How many somebody has, and in how many runs.
+    ///
+    /// Bare: a count of frames.
     out: u64,
+    /// Bare: a count of runs.
     runs_out: u64,
 }
 impl Law for FreeFrames {
@@ -182,6 +202,7 @@ impl Law for FreeFrames {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl FreeFrames {
+    /// Bare until #4616: how long a run is, as a power of two.
     fn runs(&mut self, n: u8) -> &mut FreeList {
         must(self.runs.get_mut(usize::from(n)), "no run is that long")
     }
@@ -231,22 +252,36 @@ impl<S: Sys> Frames<S> {
     }
     /// 2ⁿ neighbours, already zeroed, aligned to their own size. `NoMemory` if there aren't that many
     /// side by side.
+    ///
+    /// Bare until #4616: how long a run is, as a power of two.
     pub(crate) fn take_run<H: MaySleep>(
         &self,
         at: &mut At<'_, H>,
         n: u8,
     ) -> Result<Run<S>, NoMemory> {
-        if n > LARGEST {
+        self.take_longest(at, n..=n)
+    }
+    /// The same, for the greatest of these `n` that there is.
+    ///
+    /// Bare until #4616: how long a run is, as a power of two.
+    fn take_longest<H: MaySleep>(
+        &self,
+        at: &mut At<'_, H>,
+        lengths: RangeInclusive<u8>,
+    ) -> Result<Run<S>, NoMemory> {
+        if *lengths.end() > LARGEST {
             return Err(NoMemory);
         }
         let found = self.free.with(at, |free, _| {
+            let longest = |n| self.find(free, n).map(|found| (found, n));
             // All memory comes from here, so this is the one place where it runs out.
-            let found = S::may_allocate().then(|| self.find(free, n)).flatten()?;
-            free.out += 1 << n;
+            let may = S::may_allocate();
+            let found = may.then(|| lengths.rev().find_map(longest)).flatten()?;
+            free.out += 1 << found.1;
             free.runs_out += 1;
             Some(found)
         });
-        let (first, used) = found.ok_or(NoMemory)?;
+        let ((first, used), n) = found.ok_or(NoMemory)?;
         let run = Run {
             first,
             n,
@@ -265,6 +300,8 @@ impl<S: Sys> Frames<S> {
         Ok(run)
     }
     /// The run is out from now on. True if somebody may have had it before.
+    ///
+    /// Bare until #4616: how long a run is, as a power of two.
     fn find(&self, free: &mut FreeFrames, n: u8) -> Option<(Frame, bool)> {
         let size = 1 << n;
         loop {
@@ -277,7 +314,7 @@ impl<S: Sys> Frames<S> {
                         self.link(free, Frame(first.0 + (1 << m)), m)
                     }
                 }
-                self.set(first, Now::Out(1));
+                self.set(first, Now::Out);
                 return Some((first, true));
             }
             let aligned = if wrong!(RunNotAligned) { 1 } else { size };
@@ -298,12 +335,14 @@ impl<S: Sys> Frames<S> {
             }
             if fits {
                 free.untouched = first + size;
-                self.set(Frame(first), Now::Out(1));
+                self.set(Frame(first), Now::Out);
                 return Some((Frame(first), false));
             }
         }
     }
     /// Joins the run to its other half, as long as that is free too. Then it is free.
+    ///
+    /// Bare until #4616: how long a run is, as a power of two.
     fn give(&self, free: &mut FreeFrames, mut first: Frame, mut n: u8) {
         while n < LARGEST {
             let other = Frame(first.0 ^ 1 << n);
@@ -324,6 +363,7 @@ impl<S: Sys> Frames<S> {
         }
         self.link(free, first, n)
     }
+    /// Bare until #4616: how long a run is, as a power of two.
     fn link(&self, free: &mut FreeFrames, first: Frame, n: u8) {
         self.set(first, Now::Free(n));
         if wrong!(AFreeFrameIsOnNoList) {
@@ -351,6 +391,8 @@ impl<S: Sys> Frames<S> {
         })
     }
     /// What it says about all frames before `untouched`.
+    ///
+    /// Bare until #4616: a frame's number.
     fn look_through(&self, untouched: u64) -> Result<Table, &'static str> {
         let mut table = Table::default();
         let mut next = self.first.0;
@@ -359,7 +401,7 @@ impl<S: Sys> Frames<S> {
             next += 1;
             let n = match self.now(Frame(start)).ok_or(DIFFER)? {
                 Now::Free(n) => n,
-                Now::Out(_) => {
+                Now::Out => {
                     table.out += 1;
                     continue;
                 }
@@ -405,7 +447,7 @@ impl<S: Sys> Frames<S> {
         let order = order!(Release, AFrameGoesInSilence);
         let old = self.count_of(frame).fetch_sub(1, order);
         check(
-            matches!(Now::read(old), Now::Out(_)),
+            Now::read(old) == Now::Out,
             "PAGE: a frame came back that wasn't out",
         );
         if old == 1 && !wrong!(TheLastOnAFrameLooksAtNothing) {
@@ -413,11 +455,24 @@ impl<S: Sys> Frames<S> {
         }
         old == 1
     }
+    /// One more has it.
+    fn share(&self, frame: Frame) {
+        let old = self.count_of(frame).fetch_add(1, Relaxed);
+        let fits = Now::read(old) == Now::Out && old < Now::FREE - 1;
+        check(fits, "PAGE: a frame's count is wrong")
+    }
+    /// Only for whoever has it. It acquires what [`let_go`](Frames::let_go) releases, so the only one left may write
+    /// there.
+    fn is_shared(&self, frame: Frame) -> bool {
+        let order = order!(Acquire, TheLastOwnerDoesntLook);
+        self.count_of(frame).load(order) > 1
+    }
 }
 
 /// 2ⁿ neighbouring frames with one owner. Dropped, it goes back at the next drain point.
 pub(crate) struct Run<S: Sys> {
     first: Frame,
+    /// Bare until #4616: how long a run is, as a power of two.
     n: u8,
     from: PhantomData<fn() -> S>,
 }
@@ -425,11 +480,19 @@ impl<S: Sys> Run<S> {
     pub(crate) fn first(&self) -> Frame {
         self.first
     }
+    /// Bare: a count of frames.
     pub(crate) fn frames(&self) -> usize {
         1 << self.n
     }
+    /// Bare: a count of bytes.
     fn bytes(&self) -> usize {
         self.frames() * PAGE
+    }
+    /// Each of its frames, for whoever counts them.
+    pub(crate) fn count(&self, what: Count) {
+        for _ in 0..self.frames() {
+            S::count(what)
+        }
     }
     /// Its owner keeps the frames from now on.
     pub(crate) fn into_first(self) -> Frame {
@@ -454,10 +517,42 @@ impl<S: Sys> Drop for Run<S> {
     }
 }
 
+/// Neighbouring frames for bytes on their way between a program and the host.
+pub struct Buffer<S: Sys>(Run<S>);
+impl<S: Sys> Buffer<S> {
+    /// 2ⁿ frames, or fewer if there aren't that many side by side. So this needs only one, however long the machine has
+    /// run and whatever pieces its memory is in. But it takes all 2ⁿ if they are there, and leaves nothing for
+    /// whoever comes next.
+    ///
+    /// Bare until #4616: how long a run is, as a power of two.
+    pub fn new<H: MaySleep>(at: &mut At<'_, H>, n: u8) -> Result<Buffer<S>, NoMemory> {
+        let least = if wrong!(ABufferIsAllOrNothing) { n } else { 0 };
+        let run = S::memory().frames.take_longest(at, least..=n)?;
+        run.count(Count::FrameOut);
+        Ok(Buffer(run))
+    }
+    pub fn start(&self) -> Gpa {
+        self.0.first().start()
+    }
+    /// How many it holds.
+    ///
+    /// Bare: a count of bytes.
+    pub fn bytes(&self) -> usize {
+        self.0.bytes()
+    }
+}
+impl<S: Sys> Drop for Buffer<S> {
+    fn drop(&mut self) {
+        self.0.count(Count::FrameBack)
+    }
+}
+
 /// Takes no token, because `Drop` has none. The run goes back at this CPU's next drain point.
 ///
 /// # Safety
 /// Nobody uses the run any more: the last count has gone, and with it every page-table entry (PAGE).
+///
+/// Bare until #4616: how long a run is, as a power of two.
 unsafe fn bury<S: Sys>(first: Frame, n: u8) {
     /// What a dead run says about itself, in its own first bytes.
     #[repr(C)]
@@ -504,6 +599,10 @@ impl<S: Sys> Counted<S> {
     pub fn frame(&self) -> Frame {
         self.frame
     }
+    /// Does somebody else have the frame, too? If not, whatever the others did with it is over, and this sees it.
+    pub fn is_shared(&self) -> bool {
+        S::memory().frames.is_shared(self.frame)
+    }
     /// Its owner keeps the count from now on.
     pub(crate) fn into_frame(self) -> Frame {
         ManuallyDrop::new(self).frame
@@ -519,12 +618,7 @@ impl<S: Sys> Counted<S> {
 }
 impl<S: Sys> Clone for Counted<S> {
     fn clone(&self) -> Self {
-        let count = S::memory().frames.count_of(self.frame);
-        let old = Now::read(count.fetch_add(1, Relaxed));
-        check(
-            matches!(old, Now::Out(n) if n < Now::FREE - 1),
-            "PAGE: a frame's count is wrong",
-        );
+        S::memory().frames.share(self.frame);
         Counted {
             frame: self.frame,
             from: PhantomData,
@@ -578,12 +672,30 @@ impl<S: Sys> PageSlot<S> {
     pub(crate) fn frame(&self) -> Option<Frame> {
         (self.word != 0).then_some(Frame(self.word >> 1))
     }
+    /// Its frame of RAM, which is counted.
+    fn counted(&self) -> Option<Frame> {
+        self.frame().filter(|_| self.word & 1 == 0)
+    }
+    /// Would a write there reach anybody else? An image's page is everybody's.
+    pub(crate) fn is_shared(&self) -> bool {
+        let shared = |frame| S::memory().frames.is_shared(frame);
+        self.word != 0 && self.counted().is_none_or(shared) && !wrong!(NobodyCounts)
+    }
+    /// The same page for one more. From now on nobody may write there. So every CPU has already forgotten that
+    /// it could (PAGE).
+    pub(crate) fn share(&self) -> PageSlot<S> {
+        if let Some(frame) = self.counted() {
+            S::memory().frames.share(frame)
+        }
+        PageSlot {
+            word: self.word,
+            from: PhantomData,
+        }
+    }
 }
 impl<S: Sys> Drop for PageSlot<S> {
     fn drop(&mut self) {
-        if let Some(frame) = self.frame()
-            && self.word & 1 == 0
-        {
+        if let Some(frame) = self.counted() {
             // SAFETY: `new` got it from `into_frame`, and the slot goes with it.
             drop(unsafe { Counted::<S>::from_frame(frame) })
         }

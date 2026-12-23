@@ -30,7 +30,11 @@ pub(crate) fn last_words<A: Arch>(mine: &'static CrashRecord, words: fmt::Argume
     A::halt(HaltCode::FATAL)
 }
 /// The record, and how many bytes there are.
-struct Words(&'static CrashRecord, u32);
+struct Words(
+    &'static CrashRecord,
+    /// Bare: a count of bytes.
+    u32,
+);
 impl Write for Words {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for byte in s.bytes() {

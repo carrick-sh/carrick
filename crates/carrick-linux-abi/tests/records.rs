@@ -510,7 +510,8 @@ fn clone_takes_its_arguments_in_this_cpus_order() {
     // Each says which of our arguments comes in that register.
     let (call, ours) = host::call(host::SYS_CLONE.into(), [0usize, 1, 2, 3, 4, 5]);
     assert_eq!(call, Call::Clone);
-    let (mut parent, mut inside) = (TidWord::GONE, 0i32);
+    let nobody = Cursor::new(&[0; 4]).take::<ParentTid>().unwrap();
+    let (mut parent, mut inside) = (nobody, 0i32);
     let (nothing, unused) = (0, 0x7777);
     let flags = libc::CLONE_PARENT_SETTID | libc::CLONE_CHILD_SETTID | libc::SIGCHLD;
     // As clone(2) has them on x86-64: flags, stack, parent_tid, child_tid, tls.
@@ -535,7 +536,7 @@ fn clone_takes_its_arguments_in_this_cpus_order() {
             libc::_exit((me != Ok(there)).into())
         }
         let child = Tid::from_arg(answer).expect("a thread");
-        assert_eq!(parent, TidWord::from(child));
+        assert_eq!(parent, ParentTid::from(child));
     }
     assert_eq!(
         code_of(answer as i32),
@@ -551,7 +552,7 @@ fn a_mask_has_nine_bits() {
         for raw in [0, 0o22, 0o777, 0o1777, 1 << 32 | 0o27, u64::MAX] {
             let set = ask(host::SYS_UMASK, [raw]);
             let before = set.and_then(|_| ask(host::SYS_UMASK, [0]));
-            let ours = Umask::from_arg(raw).map(|mask| Answer::from(mask).register());
+            let ours = Some(Answer::from(Umask::from_any_arg(raw)).register());
             if before.ok() != ours {
                 return 1;
             }
@@ -567,7 +568,7 @@ fn a_descriptor_has_one_flag() {
     for raw in [0, 1, 2, 3, 0xffff_fffe, 1 << 32, 1 << 32 | 1, u64::MAX] {
         assert_eq!(ask(host::SYS_FCNTL, [fd, libc::F_SETFD as u64, raw]), Ok(0));
         let says = ask(host::SYS_FCNTL, [fd, libc::F_GETFD as u64]).unwrap();
-        let ours = CloseOnExec::from_arg(raw).unwrap();
+        let ours = CloseOnExec::from_any_arg(raw);
         assert_eq!(Answer::from(ours).register(), says, "{raw:#x}");
         assert_eq!(ours.0, says == libc::FD_CLOEXEC as u64);
     }

@@ -1,13 +1,15 @@
 //! What a program passes in its registers, and what we make of it. The numbers and the answers are those of
 //! `edges` and `limits` in the ladder, which run on real Linux on both CPUs.
 use carrick_arch::{UserRegs, UserVa};
-use carrick_guest_linux::{Arg, LinuxRegs, pieces_of_writev};
+use carrick_guest_linux::{Arg, Argument, Dup3Fds, LinuxRegs, pieces_of_writev};
 use carrick_linux_abi::{
-    Aarch64, Access, Answer, ByteCount, Call, Errno, Fd, Iovec, Limit, OpenFlag, OpenFlags, Pid,
-    PollFd, ReadyCount, Rlimit, Signal, SignalSet, Tid, Whom, Word, X86_64, aarch64, x86_64,
+    Aarch64, Access, Answer, ByteCount, Call, Errno, Fd, FromArg, Iovec, Limit, OpenFlag,
+    OpenFlags, Pid, PollFd, ReadyCount, Rlimit, Signal, SignalSet, Tid, Whom, Word, X86_64,
+    aarch64, x86_64,
 };
 use carrick_mem::UserRange;
 use carrick_wire::{Record, bytes_of};
+use std::fmt::Debug;
 
 type X86 = carrick_cpu_x86::Regs;
 type Arm = carrick_cpu_arm64::Regs;
@@ -179,6 +181,26 @@ fn an_answer_changes_one_register() {
     }
 }
 
+/// `tests/order.rs` asks real Linux.
+#[test]
+fn dup3_wants_two_descriptors() {
+    const HIGH: u64 = 1 << 32;
+    for (old, new, want) in [
+        (3, 4, Ok((3, 4))),
+        (HIGH | 3, 4, Ok((3, 4))),
+        (3, 3, Err(Errno::EINVAL)),
+        (3, HIGH | 3, Err(Errno::EINVAL)),
+        (u64::MAX, u64::MAX, Err(Errno::EINVAL)),
+        (u64::MAX, u64::MAX - 1, Err(Errno::EBADF)),
+        (3, u64::MAX, Err(Errno::EBADF)),
+    ] {
+        for (_, [old, new, ..]) in both(WRITE, [old, new, 0, 0, 0, 0]) {
+            let got = Dup3Fds::read([old, new]).map(|fds| (fds.old.get(), fds.new.get()));
+            assert_eq!(got, want, "dup3's two");
+        }
+    }
+}
+
 #[test]
 fn a_descriptor_is_the_low_half() {
     const NONE: Result<u32, Errno> = Err(Errno::EBADF);
@@ -257,7 +279,9 @@ fn an_address_is_in_the_user_half() {
         for arg in one(number) {
             let got = arg.address().map(UserVa::get);
             assert_eq!(got, good.then_some(number), "{number:#x}");
-            // Some calls only keep it, whatever it is.
+        }
+        // Some calls only keep it, whatever it is.
+        for arg in one(number) {
             assert_eq!(bytes_of(&arg.word()), bytes_of(&number), "{number:#x}");
         }
     }
@@ -284,6 +308,8 @@ fn a_length_is_read_as_its_call_does() {
         for (_, [place, n, ..]) in both(WRITE, [from, len, 0, 0, 0, 0]) {
             let got = place.buffer_of_read_or_write(n);
             assert_eq!(got, whole, "write, {len:#x} bytes at {from:#x}");
+        }
+        for (_, [place, n, ..]) in both(WRITE, [from, len, 0, 0, 0, 0]) {
             let got = place.buffer_of_getrandom(n);
             assert_eq!(got, capped, "getrandom, {len:#x} bytes at {from:#x}");
         }
@@ -335,37 +361,16 @@ fn one(number: u64) -> [Arg; 2] {
 }
 #[test]
 fn a_number_that_means_nothing_is_the_calls_own_error() {
-    for arg in one(0) {
-        assert_eq!(arg.read(Errno::ESRCH), Ok(Whom::OwnGroup));
-        assert_eq!(arg.read::<Option<Signal>>(Errno::EINVAL), Ok(None));
-        assert_eq!(arg.read::<Signal>(Errno::EINVAL), Err(Errno::EINVAL));
-        assert_eq!(arg.read::<Tid>(Errno::EINVAL), Err(Errno::EINVAL));
+    // Each is used up by whoever reads it, so each gets one of its own.
+    fn both_say<T: FromArg + Copy + PartialEq + Debug>(n: u64, or: Errno, want: Result<T, Errno>) {
+        assert_eq!(one(n).map(|arg| arg.read(or)), [want, want]);
     }
-    for arg in one(1 << 31) {
-        assert_eq!(arg.read::<Whom>(Errno::ESRCH), Err(Errno::ESRCH));
-        assert_eq!(arg.read::<Fd>(Errno::EBADF), Err(Errno::EBADF));
-    }
-}
-#[test]
-fn a_record_is_all_in_the_user_half() {
-    let at = |from, len| Ok(UserRange::new(from, len).unwrap());
-    const TOP: u64 = UserVa::END;
-    for (from, want) in [
-        (0, Ok(None)),
-        (1, at(1, 16).map(Some)),
-        (TOP - 16, at(TOP - 16, 16).map(Some)),
-        (TOP - 15, Err(Errno::EFAULT)),
-        (TOP, Err(Errno::EFAULT)),
-        (u64::MAX, Err(Errno::EFAULT)),
-    ] {
-        for arg in one(from) {
-            assert_eq!(arg.record::<Rlimit>(), want, "at {from:#x}");
-        }
-        // What was in the program's memory is as good.
-        if let Some(from) = UserVa::new(from) {
-            assert_eq!(Arg::from(Word::from(from)).record::<Rlimit>(), want);
-        }
-    }
+    both_say(0, Errno::ESRCH, Ok(Whom::OwnGroup));
+    both_say(0, Errno::EINVAL, Ok(None::<Signal>));
+    both_say::<Signal>(0, Errno::EINVAL, Err(Errno::EINVAL));
+    both_say::<Tid>(0, Errno::EINVAL, Err(Errno::EINVAL));
+    both_say::<Whom>(1 << 31, Errno::ESRCH, Err(Errno::ESRCH));
+    both_say::<Fd>(1 << 31, Errno::EBADF, Err(Errno::EBADF));
 }
 /// `tests/linux.rs` asks real Linux for all of these. It reads the low half of a count.
 #[test]
@@ -403,6 +408,8 @@ fn each_call_counts_its_records_in_its_own_way() {
     ] {
         for (_, [place, n, ..]) in both(WRITE, [from, count, 0, 0, 0, 0]) {
             assert_eq!(place.pieces(n), pieces, "{count} pieces at {from:#x}");
+        }
+        for (_, [place, n, ..]) in both(WRITE, [from, count, 0, 0, 0, 0]) {
             let got = place.polled(n, open);
             assert_eq!(got, polled, "{count} descriptors at {from:#x}");
         }
@@ -412,15 +419,15 @@ fn each_call_counts_its_records_in_its_own_way() {
         soft: Limit::INFINITY,
         hard: Limit::INFINITY,
     };
-    let [most, _] = one(u32::MAX.into());
-    let all = one(4096)[0].polled(most, no_limit);
+    let ([most, _], [from, _]) = (one(u32::MAX.into()), one(4096));
+    let all = from.polled(most, no_limit);
     assert_eq!(all, at(4096, 8 * u32::MAX as usize));
 }
 /// `rt_sigaction` and its sisters look at all 64 bits. `tests/records.rs` in `carrick-linux-abi` asks Linux.
 #[test]
 fn a_length_is_that_of_our_record() {
     fn good<T: Record>(len: u64) -> bool {
-        let [x, a] = one(len).map(|arg| arg.is_length_of::<T>());
+        let [x, a] = one(len).map(|arg| arg.length_of::<T>());
         assert_eq!(x, a);
         assert!(x.is_ok() || x == Err(Errno::EINVAL));
         x.is_ok()

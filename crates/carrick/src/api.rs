@@ -352,6 +352,10 @@ impl Running {
     }
     /// The program's standard output, if it is [`Stdio::Piped`] and nobody has it yet. It ends once the program has
     /// let go of it, and all that it has started, or with the machine.
+    ///
+    /// Expect many small reads, however large your buffer is. What a program writes comes at once, and not when there is
+    /// enough of it. So one that prints short lines without a pause can take hundreds of thousands of reads for a few
+    /// million lines. If you do something costly with each of them, such as to draw or to send, collect some first.
     pub fn take_stdout(&mut self) -> Option<PipeReader> {
         let [stdout, _] = &mut self.output;
         stdout.take()
@@ -596,7 +600,7 @@ mod tests {
         Machine::builder(System::from_kernel_file(KERNEL.clone())).memory(RAM)
     }
     fn machine() -> Machine {
-        builder().start(LIMIT).expect("a machine")
+        builder().start(LIMIT / 2).expect("a machine")
     }
     /// Whatever the seed is, programs get random bytes that differ. So nobody else notices one that is easy to
     /// guess. That a byte is the same in all of these by chance happens once in 2^72 runs, for one place.
@@ -623,7 +627,7 @@ mod tests {
         struct Bytes([u8; 128]);
         let (stream, offer) = (StreamId(2), Offer(1));
         let (at, len) = (RAM_BASE, MOST_BYTES);
-        let from = Span { at, len };
+        let (ring, first) = (Span { at, len }, 0);
         let into = Span {
             at: data(RAM_BASE.0 + RAM),
             len: COMMAND_LEN,
@@ -632,13 +636,20 @@ mod tests {
             Request::NextCommand { into },
             Request::Open { stream, offer },
         ];
-        let all = (all.into_iter()).chain((0..times).map(|_| Request::Send { stream, from }));
+        let send = Request::Send {
+            stream,
+            ring,
+            first,
+        };
+        let all = (all.into_iter()).chain((0..times).map(|_| send));
         let mut steps = Vec::new();
         let mut step = |what, n, bytes| steps.push(Step { what, n, bytes });
         for (request, n) in all.zip(10..) {
             let mut slot = Bytes([0; 128]);
             let place = Racy::of(&mut slot.0);
-            place.view::<Slot>(0).expect("aligned").ask(&request);
+            let place = place.view::<Slot>(0).expect("aligned");
+            place.ask(&request);
+            place.wrote(len.into());
             step(Step::WRITE, n, slot.0);
             step(Step::PUSH, n, [0; 128]);
             if let Request::NextCommand { .. } = request {
@@ -745,7 +756,7 @@ mod tests {
     #[test]
     fn a_machine_can_have_so_much_memory_and_no_more() {
         alone(|| {
-            let with = |bytes| builder().memory(bytes).start(LIMIT);
+            let with = |bytes| builder().memory(bytes).start(LIMIT / 2);
             let most = |bytes| match with(bytes).err() {
                 Some(Error::TooMuchMemory { most }) => most,
                 other => panic!("{bytes:#x} bytes: {other:?}"),
@@ -772,7 +783,7 @@ mod tests {
         };
         alone(move || {
             handle(nothing as extern "C" fn(i32) as usize);
-            let why = builder().start(LIMIT).err();
+            let why = builder().start(LIMIT / 2).err();
             handle(libc::SIG_DFL);
             assert!(
                 matches!(why, Some(Error::SignalInUse(libc::SIGSTKFLT))),
@@ -787,7 +798,7 @@ mod tests {
     fn a_second_machine_is_refused_by_name() {
         alone(|| {
             let first = machine();
-            let why = builder().start(LIMIT).err();
+            let why = builder().start(LIMIT / 2).err();
             assert!(matches!(why, Some(Error::OneMachinePerProcess)), "{why:?}");
             first.shutdown(Duration::ZERO).expect("it stops");
             machine().shutdown(Duration::ZERO).expect("it stops");

@@ -1,5 +1,7 @@
 //! What can go wrong in `process.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// What a thread's role has dropped is still there when its process's role ends, and so is the program's memory.
+    ThreadsErrandsWait => ["carrick-ladder a_process_ends_in_order" says "left: 13924"];
     /// A process is over, and its space isn't.
     ProcessKeepsItsSpace => ["carrick-ladder a_process_ends_in_order" says "left: 12394"];
     /// Somebody sees that a process is closed, and its role hasn't ended.
@@ -29,7 +31,4 @@ carrick_wire::mistakes! {
     /// `Stop` ends every program first, and one that comes just after that still starts.
     ClosesAfterTheWalk => ["carrick-ladder a_child_comes_while_programs_are_ended"
         says "LEAVE: the machine is over, and a program isn't"];
-    /// A process is ended before it has a thread, and then the thread comes and never hears of it.
-    JoinsWhatHasEnded => ["carrick-ladder a_stop_before_a_child_has_a_thread"
-        says "a process ends, and its thread hasn't heard of it"];
 }

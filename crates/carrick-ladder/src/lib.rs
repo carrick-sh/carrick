@@ -574,8 +574,9 @@ pub mod must_not_compile {
     /// ```
     pub mod a_child_committed_without_a_look {}
 
-    /// It ends each of them, and so it takes this lock itself.
-    /// ```compile_fail,E0080
+    /// It ends each of them, and so it takes this lock itself. And it goes from portion to portion, which any lock
+    /// would turn into one long hold.
+    /// ```compile_fail,E0308
     /// use carrick_kernel::{Container, Kill};
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
@@ -584,15 +585,15 @@ pub mod must_not_compile {
     /// }
     /// let _: fn(&mut At<MembersL>, &_) = f;
     /// ```
-    /// Before it:
+    /// With no lock:
     /// ```
     /// use carrick_kernel::{Container, Kill};
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// fn f(at: &mut At<SignalsL>, container: &Container<Fake>) {
+    /// fn f(at: &mut At<Top>, container: &Container<Fake>) {
     ///     container.end(at, Kill::Asked)
     /// }
-    /// let _: fn(&mut At<SignalsL>, &_) = f;
+    /// let _: fn(&mut At<Top>, &_) = f;
     /// ```
     pub mod a_container_ended_under_its_members {}
 }

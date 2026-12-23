@@ -52,7 +52,8 @@ const EXIT_GROUP: u64 = 94;
 
 const AT_RANDOM: u64 = 25;
 const PAGE: usize = 4096;
-const LEN: usize = 6 * PAGE;
+/// More than a pipe of Linux holds, or a stream of ours.
+const LEN: usize = 20 * PAGE;
 #[repr(C, align(4096))]
 struct Buffer([u8; LEN]);
 static mut BUFFER: Buffer = Buffer([0; LEN]);

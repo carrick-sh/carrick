@@ -66,6 +66,8 @@ pub struct Part<'a> {
     /// Where its first byte goes.
     pub at: UserVa,
     /// What it begins with. Everything else in its pages is zero.
+    ///
+    /// Bare: a part of the file, which means something only to the program.
     pub bytes: &'a [u8],
     /// All that it lies in. At least one.
     pub pages: VaRange,
@@ -74,6 +76,8 @@ pub struct Part<'a> {
 }
 impl<'a> Program<'a> {
     /// Every number in the file may be wrong.
+    ///
+    /// Bare: a whole file, and this makes the type of it.
     pub fn parse(file: &'a [u8], ours: Machine) -> Result<Program<'a>, BadProgram> {
         let elf = Elf::parse(file, ours).map_err(BadProgram::Elf)?;
         let entry = check(&elf)?;
@@ -81,6 +85,8 @@ impl<'a> Program<'a> {
     }
     /// How many segments the file has, and where the program finds their headers: in the last part whose bytes
     /// they begin in. `None` if they are in none of them.
+    ///
+    /// Bare: a count of segments.
     pub fn headers(&self) -> (Option<UserVa>, u16) {
         let header = self.elf.header();
         let there = |s: Segment| {
@@ -126,6 +132,8 @@ fn check(elf: &Elf<'_>) -> Result<UserVa, BadProgram> {
     entry.ok_or(BadProgram::BadEntry(header.entry))
 }
 /// Whether the program starts in this part, before which there are `n` others.
+///
+/// Bare: a count of parts.
 fn check_part(elf: &Elf<'_>, n: usize, segment: &Segment) -> Result<bool, BadProgram> {
     let part = part(elf, segment)?;
     if meets_earlier(elf, n, part.pages) {
@@ -162,7 +170,7 @@ fn part<'a>(elf: &Elf<'a>, segment: &Segment) -> Result<Part<'a>, BadProgram> {
     if file_len > memory_len || file_len > 0 && !same_place {
         return Err(BadProgram::BadPart(*segment));
     }
-    let place = UserVa::new(address.0).zip(pages(address.0, memory_len));
+    let place = UserVa::new(address.0).zip(pages(segment));
     let (at, pages) = place.ok_or(BadProgram::OutOfReach(*segment))?;
     Ok(Part {
         at,
@@ -171,10 +179,11 @@ fn part<'a>(elf: &Elf<'a>, segment: &Segment) -> Result<Part<'a>, BadProgram> {
         rights: rights(segment.flags),
     })
 }
-/// Those that these bytes lie in. `None` if one of them is where a null pointer points, or outside the user
+/// Those that a segment lies in. `None` if one of them is where a null pointer points, or outside the user
 /// half.
-fn pages(at: u64, len: u64) -> Option<VaRange> {
-    let end = at.checked_add(len)?;
+fn pages(segment: &Segment) -> Option<VaRange> {
+    let at = segment.address.0;
+    let end = at.checked_add(segment.memory_len)?;
     let start = at.checked_sub(at % PAGE)?;
     let pages = end.checked_sub(start)?.div_ceil(PAGE);
     (start >= UserVa::LOWEST.get() && end <= UserVa::END).then_some(VaRange {
@@ -183,6 +192,8 @@ fn pages(at: u64, len: u64) -> Option<VaRange> {
     })
 }
 /// Whether one of the first `n` parts has a page of these.
+///
+/// Bare: a count of parts.
 fn meets_earlier(elf: &Elf<'_>, n: usize, pages: VaRange) -> bool {
     let first = if wrong!(OnlyNeighboursMeet) {
         n.saturating_sub(1)

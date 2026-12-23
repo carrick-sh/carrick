@@ -43,7 +43,7 @@ fn machine(cpus: u32) -> Machine {
 fn with_memory(cpus: u32, bytes: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
     let machine = Machine::builder(kernel).cpus(cpus).memory(bytes);
-    machine.start(LIMIT).expect("a machine")
+    machine.start(LIMIT / 2).expect("a machine")
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 fn stop(machine: Machine) -> Counts {
@@ -199,7 +199,7 @@ fn hello_makes_exactly_these_requests() {
         }
     })
 }
-/// Ten million calls, and the machine has done nothing that it doesn't do for the same program without them.
+/// 25 million calls, and the machine has done nothing that it doesn't do for the same program without them.
 #[test]
 fn a_call_that_does_nothing_costs_nothing() {
     alone(|| {
@@ -214,7 +214,7 @@ fn a_call_that_does_nothing_costs_nothing() {
         let mut calls = life(file.clone());
         only_exit(&mut file);
         let nothing = life(file);
-        let all = 10_000_000;
+        let all = 25_000_000;
         for what in [Count::Call, Count::UnknownCall] {
             let more = count(&calls, what) - count(&nothing, what);
             assert_eq!(more, all, "{what:?}");
@@ -452,7 +452,8 @@ fn first_touch_makes_no_exit() {
             assert_eq!((output.end.code, &output.stdout.bytes[..]), (0, says));
             stop(machine)
         };
-        let all = life(&[], b"25600 pages\n");
+        // A word as long as the other, or the first stack is made of fewer pieces, and each is a copy.
+        let all = life(&["each"], b"25600 pages\n");
         let none = life(&["none"], b"00000 pages\n");
         assert_eq!(all, none, "it isn't the same with the 100 MiB as without");
         leaves_only_for_that(&all, 1);
