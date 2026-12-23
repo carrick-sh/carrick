@@ -1204,6 +1204,7 @@ impl<'a> Program<'a> {
 - **No two parts share a page,** because a page has one set of rights. Linux runs such a file, and so far we don't.
 - **At most 73 segments,** a page of them. Each part is compared with all those before it.
 - **#4427's cases are here,** in a table with what Linux does with each. On Linux, on both CPUs, the test runs the files. Beside the table there are random files: we may take none that Linux refuses, and may refuse one that it runs only for a reason that is written down.
+- **Whether there is room is for 1.5d.** So we do take a program that is too big for any memory, or whose parts leave no room for a stack. Linux kills that one as it starts.
 
 *Tests:* `a_damaged_program_is_refused_and_never_panics`, `a_payload_comes_out_as_it_went_in`, `a_payload_with_something_left_over_is_refused`.
 

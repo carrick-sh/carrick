@@ -55,7 +55,8 @@ impl<'a> Payload<'a> {
         let mut at = self.strings;
         iter::from_fn(move || at.text())
     }
-    /// How many bytes [`write`](Payload::write) needs. `None` if no payload can hold that much.
+    /// How many bytes [`write`](Payload::write) needs. `None` if there is no such number. It doesn't look at
+    /// how many strings there are, and `write` does.
     pub fn len(args: &[&CStr], env: &[&CStr], program: &[u8]) -> Option<usize> {
         let strings = args.iter().chain(env);
         let mut lens = strings.map(|text| text.to_bytes_with_nul().len());
