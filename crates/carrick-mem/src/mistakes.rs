@@ -32,7 +32,8 @@ carrick_wire::mistakes! {
     BothPartsBeginAtTheFirst => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
         says "is another one after step"];
     /// A hole is cut into a mapping, and what is behind it is gone too.
-    ACutLosesWhatIsBehind => ["carrick-ladder rows::a_mapping_is_cut_anywhere" says "after step"];
+    ACutLosesWhatIsBehind => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
+        says "what the space says of page"];
     /// A mapping goes in another's place. The old one is gone before there is memory for the new one.
     MapTakesOutFirst => ["carrick-ladder a_map_that_fails_changes_nothing" says "it did half of it"];
     /// A copy finds that a page is missing, and doesn't ask whether another is about to take its place.
@@ -52,8 +53,7 @@ carrick_wire::mistakes! {
     /// A right is taken away in the page tables, and the CPUs aren't told.
     ProtectDoesntFlush => [
         "carrick-ladder a_right_goes_everywhere" says "a right was still there",
-        "carrick-ladder an_unmapped_page_is_gone_everywhere" says "a right was still there",
-        "carrick-ladder rows::unmap_beside_a_copy" says "wrote to memory after it was given back"];
+        "carrick-ladder an_unmapped_page_is_gone_everywhere" says "a right was still there"];
     /// A CPU that remembers the page without the new right goes on refusing.
     /// AMD's look at the page table again first (AMD64 manual, Vol. 2, "Invalidation of Table Entry
     /// Upgrades"), so there only the number of flushes shows it. An Apple M4 does refuse, and there

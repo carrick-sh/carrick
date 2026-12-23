@@ -661,6 +661,16 @@ pub fn a_mapping_is_cut_anywhere(cx: &mut Cx) {
             for (page, want) in want.iter_mut().enumerate() {
                 let at = place(page).get();
                 let (rights, byte) = want.unwrap_or_default();
+                let may = rights.is_some_and(|rights| rights.write);
+                let says = [Access::Read, Access::Write, Access::Execute].map(|access| {
+                    let says = space.resolve(&mut cx.at, &cx.me, place(page), access);
+                    says.is_ok()
+                });
+                assert_eq!(
+                    says,
+                    [rights.is_some(), may, false],
+                    "what the space says of page {page} after step {step}"
+                );
                 let mut was = [0];
                 let reads = get(cx, &space, at, &mut was).is_ok();
                 assert_eq!(reads, rights.is_some(), "page {page} after step {step}");
@@ -668,7 +678,6 @@ pub fn a_mapping_is_cut_anywhere(cx: &mut Cx) {
                     assert_eq!(was[0], byte, "page {page} is another one after step {step}")
                 }
                 let writes = put(cx, &space, at, &mut [step]).is_ok();
-                let may = rights.is_some_and(|rights| rights.write);
                 assert_eq!(writes, may, "page {page} after step {step}");
                 if writes {
                     *want = Some((rights, step))
