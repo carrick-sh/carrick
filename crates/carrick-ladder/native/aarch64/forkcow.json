@@ -1,0 +1,16 @@
+{
+  "program": "forkcow",
+  "arch": "aarch64",
+  "program_sha256": "42f1780e629f2ff79743b6b36464a4711446a1caa6b244f44732a4b333daa9f1",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 97,
+  "stdout_sha256": "1841e23937dd3bcf8beecae25b101f0e6ce673bd6b89c98c746bcfb07524fa70",
+  "stdout": "child_ended_well=true\ndata_isolated=true\nbss_isolated=true\nheap_isolated=true\nmmap_isolated=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

@@ -12,6 +12,12 @@ carrick_wire::mistakes! {
         "carrick-soft-x86 pte_flip" says "it ran the page that was there before the flush",
         "carrick-soft-x86 unmap" says "it reached a page that was gone"] only_on "x86_64";
     KickWaitsForABlock => ["carrick-soft-x86 kick_before_entry" says "it ran a block after a kick"] only_on "x86_64";
+    /// The host gets a locked access across two cache lines. Some hosts take a hundred times as long for it.
+    HostLocksTwoLines => ["carrick-soft-x86 a_lock_across_two_lines_isnt_the_hosts" says "across two"] only_on "x86_64";
+    /// A locked access across two lines or two pages works on a copy, and stops nobody meanwhile.
+    CopyIsntLocked => [
+        "carrick-soft-x86 lock_cross_line" says "an update across two lines was lost",
+        "carrick-soft-x86 split_vs_split" says "an update across two pages was lost"] only_on "x86_64";
     /// `LOCK INC` loses its lock when it is written anew.
     LockPrefixDropped => ["carrick-soft-x86 lock_line" says "a locked add was lost"] only_on "x86_64";
 }

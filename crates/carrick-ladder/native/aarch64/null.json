@@ -1,0 +1,16 @@
+{
+  "program": "null",
+  "arch": "aarch64",
+  "program_sha256": "92dc29e35a0247f170d591b020e3491afc3393bbf94ede3d7510529d92828c00",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 260,
+  "stdout_sha256": "e13a77b0a5aa369791f2d78aee2d6f90089efe5e6f393ec9ec84fc1fc274166f",
+  "stdout": "fstat 0\n  mode 8630\n  links 1\n  user 0\n  group 0\n  which device 259\n  size 0\n  a block 4096\n  blocks 0\nfstat, nowhere to tell -14\nfstat, a missing descriptor -9\nits own flags 0\nits file's flags 131072\nread 0\nread, nowhere to put it 0\nwrite -9\npoll 1\n  found 5\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

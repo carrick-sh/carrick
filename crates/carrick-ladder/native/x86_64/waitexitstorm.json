@@ -1,0 +1,16 @@
+{
+  "program": "waitexitstorm",
+  "arch": "x86_64",
+  "program_sha256": "518e67aa003aff444df270bee2bf9eba2414a98ca14c89b7e0e86c2c7384b43e",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 16,
+  "stdout_sha256": "794852b84a9bd266db9c1c97f30b1512fb8c4edd898e8008a131fd3e30d9a220",
+  "stdout": "all_reaped=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

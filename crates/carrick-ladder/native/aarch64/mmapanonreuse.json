@@ -1,0 +1,16 @@
+{
+  "program": "mmapanonreuse",
+  "arch": "aarch64",
+  "program_sha256": "961c60db891f71ba2777dfb5f8dad45eac499fd6402b1e022e3668786698b8ac",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 20,
+  "stdout_sha256": "84ae1d79f856343d720362c22afd3ad2ccc46d854fc50d7646d2b7f5040989e3",
+  "stdout": "mmapanonreuse=CLEAN\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

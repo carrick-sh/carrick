@@ -4,8 +4,8 @@ mod stub;
 
 use carrick_ladder::plant::{
     How, Ran, Report, Schedule, TestBinary, WAITS, check, check_scheduled, errors_of, forgotten,
-    left_to_nobody, list_tests, parse_artifacts, parse_package_ids, parse_test_list, run_built,
-    symbol_links_vm, test_uses_vm, uses_vm, watch,
+    left_to_nobody, list_tests, listed, parse_artifacts, parse_package_ids, parse_test_list,
+    run_built, symbol_links_vm, test_uses_vm, uses_vm, watch,
 };
 use carrick_wire::{Planted, Witness, mistake_number};
 use std::{
@@ -344,6 +344,66 @@ fn what_no_step_of_ci_tries_is_reported() {
     let error = left_to_nobody(&miri, &gone).expect("nobody runs it");
     assert!(error.contains("no step"), "{error}");
     assert_eq!(left_to_nobody(&[planted("a::B", &[])], &gone), None);
+}
+
+/// Whoever moves the lists compares this before and after. So nothing may be missing from it.
+#[test]
+fn a_list_says_all_about_each_mistake() {
+    const TWO: &[Witness] = &[
+        Witness {
+            test: "p b::one",
+            says: "a \"word\"",
+        },
+        Witness {
+            test: "p a::two",
+            says: "another",
+        },
+    ];
+    let [first, second] = [planted("b::B", TWO), planted("a::A", &TWO[..1])];
+    let before = listed(&[first, second]);
+    assert_eq!(
+        before,
+        "a::A: p b::one says \"a \\\"word\\\"\"\n\
+         b::B: p a::two says \"another\"\n\
+         b::B: p b::one says \"a \\\"word\\\"\"\n"
+    );
+    assert_eq!(listed(&[second, first]), before, "in another order");
+    const OTHER_WORDS: &[Witness] = &[Witness {
+        test: "p b::one",
+        says: "a",
+    }];
+    let changes = [
+        ("a mistake is gone", vec![first]),
+        ("it's there twice", vec![first, second, second]),
+        (
+            "it has another name",
+            vec![first, planted("a::C", second.tests)],
+        ),
+        ("a test is gone", vec![planted("b::B", &TWO[..1]), second]),
+        ("no test is left", vec![first, planted("a::A", &[])]),
+        (
+            "it has other words",
+            vec![first, planted("a::A", OTHER_WORDS)],
+        ),
+        (
+            "it's for another CPU",
+            vec![
+                first,
+                Planted {
+                    only_on: Some("miri"),
+                    ..second
+                },
+            ],
+        ),
+    ];
+    for (what, after) in changes {
+        assert_ne!(
+            listed(&after),
+            before,
+            "{what}, and the list doesn't say so"
+        )
+    }
+    assert!(listed(&[planted("a::A", &[])]).contains("no test"));
 }
 
 #[test]
