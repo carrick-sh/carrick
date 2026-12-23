@@ -103,14 +103,19 @@ fn a_reader_that_goes_is_an_error_of_that_program() {
 }
 
 /// More than fits into either pipe, one after the other. Whoever read only one of them would wait for ever.
+///
+/// Each piece goes as a whole or not at all, because it has less than `PIPE_BUF` bytes. That is 512 on a Mac, and nowhere
+/// less. Of a longer one a pipe that is nearly full takes a part, and the kernel hears how much. That's no mistake: it
+/// sends the rest again. But this script has no answer for it, and how much it is depends on who reads how fast.
 #[test]
 fn whoever_waits_for_the_output_gets_all_of_it() {
     alone(|| {
+        const PIECE: u32 = 500;
         let speaks = || script().put(0, b"it says").loaded(1).open(2, 1).open(3, 2);
         let much = |all: Script, stream| {
-            let all = all.step(Step::WRITE, 20, &slot(send(stream, 1000)));
-            (0..200).fold(all, |all, _| {
-                all.push(20).ring().wait(1).expect(20, 1000, None)
+            let all = all.step(Step::WRITE, 20, &slot(send(stream, PIECE)));
+            (0..400).fold(all, |all, _| {
+                all.push(20).ring().wait(1).expect(20, PIECE.into(), None)
             })
         };
         let all = much(much(speaks(), 2), 3).close(2).close(3).ended(1);
@@ -119,7 +124,8 @@ fn whoever_waits_for_the_output_gets_all_of_it() {
         assert_eq!(output.end, DONE);
         for Kept { bytes, cut } in [output.stdout, output.stderr] {
             assert_eq!((bytes.len(), cut), (200_000, false));
-            assert!(bytes.chunks(1000).all(|part| part.starts_with(b"it says")));
+            let mut pieces = bytes.chunks(PIECE as usize);
+            assert!(pieces.all(|piece| piece.starts_with(b"it says")));
         }
         machine.shutdown(Duration::ZERO).unwrap();
     });

@@ -391,6 +391,7 @@ mod tests {
         let ((full, mut reader), (free, mut other)) = (pipe(), pipe());
         let there = pipes.fill(&full);
         assert!(there < MUCH, "a pipe that holds {there} bytes");
+        assert!(!full.known.has_lost(), "the kernel sends the rest again");
         // In this order.
         pipes.send(&full, 1, b"one ");
         pipes.send(&full, 2, b"two");
