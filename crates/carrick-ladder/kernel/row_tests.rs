@@ -379,14 +379,16 @@ impl Row<'_, '_, '_> {
         let after = |us: u64| Ticks(Cpu::now().0 + record().counter_hz * us / 1_000_000);
         let mut in_time = 0;
         for _ in 0..rounds() {
-            let later = after(10_000);
+            let (half, later) = (after(5_000), after(10_000));
             // This CPU's. In the first round we may change ours.
             let clock = Machine::clock();
             clock.enrol(self.at, &bell, |bell: &Bell| &bell.node, later);
             turn().with(self.at, |turn, _| turn.0 = 1);
             self.wait_for_turn(0);
             self.sleep_until(after(100));
-            in_time += u32::from(Cpu::now() < later);
+            in_time += u32::from(Cpu::now() < half);
+            // Or its alarm could still be set in the next round, and wake us there.
+            self.sleep_until(later);
             clock.withdraw(self.at, &bell.node);
         }
         self.end_of(&other);
