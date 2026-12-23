@@ -20,6 +20,25 @@ fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
+/// Calls `what` with each of them, on four threads. A panic ends only the thread that it is in.
+#[cfg(target_os = "linux")]
+fn side_by_side<T: Sync>(all: &[T], what: impl Fn(&T) + Sync) {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering::Relaxed},
+        thread,
+    };
+    let next = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while let Some(one) = all.get(next.fetch_add(1, Relaxed)) {
+                    what(one)
+                }
+            });
+        }
+    });
+}
+
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn the_programs_are_built_from_their_source() {
@@ -31,7 +50,8 @@ fn the_programs_are_built_from_their_source() {
         let dir1 = unique_temp_dir("repro-a");
         let dir2 = unique_temp_dir("repro-b");
         let rustc = programs::rustc_version(&dir1);
-        for spec in programs::all() {
+        let specs: Vec<_> = programs::all().collect();
+        side_by_side(&specs, |spec| {
             let src = programs::source_path(spec);
             let fmt = Command::new("rustfmt")
                 .args(["--edition", "2024", "--check"])
@@ -94,7 +114,7 @@ fn the_programs_are_built_from_their_source() {
                     );
                 }
             }
-        }
+        });
         let _ = fs::remove_dir_all(&dir1);
         let _ = fs::remove_dir_all(&dir2);
     }
@@ -131,13 +151,7 @@ fn native_linux_agrees_with_the_record() {
             native::{self, Linux, record_from_run, record_of, record_path},
             programs::{Case, LINUX, SLICE_2, TargetArch},
         };
-        use std::{
-            sync::{
-                Mutex,
-                atomic::{AtomicUsize, Ordering::Relaxed},
-            },
-            thread,
-        };
+        use std::sync::Mutex;
 
         let arch = TargetArch::host().expect("supported Linux architecture");
         let kernel = native::linux_kernel_release().expect("read kernel release");
@@ -180,17 +194,8 @@ fn native_linux_agrees_with_the_record() {
             compare_run(&record, &kernel, &run)
                 .unwrap_or_else(|e| panic!("native run diverged for {}: {e:?}", case.name));
         };
-        // Each has a container of its own, so they can run side by side. One that fails takes nobody else along.
-        let next = AtomicUsize::new(0);
-        thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(|| {
-                    while let Some(case) = cases.get(next.fetch_add(1, Relaxed)) {
-                        check(case)
-                    }
-                });
-            }
-        });
+        // Each has a container of its own.
+        side_by_side(&cases, |case| check(case));
 
         let missing = missing.into_inner().expect("nobody panics with it");
         assert!(

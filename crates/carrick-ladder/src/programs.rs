@@ -146,6 +146,17 @@ pub const CHILDREN: &[Spec] = &[
     linux("first_child"),
     linux("first_program"),
     linux("second_program"),
+    linux("kills"),
+    linux("init"),
+    linux("exitfork"),
+    linux("subshell"),
+    linux("rewrite"),
+    linux("untouched"),
+    linux("pipes"),
+    linux("thousand"),
+    linux("storm"),
+    linux("forks"),
+    linux("pingpong"),
 ];
 
 const fn linux(name: &'static str) -> Spec {
@@ -210,6 +221,33 @@ pub const SLICE_2: &[Case] = &[
         brings: Some("second_program"),
         ..Case::plain("first_program")
     },
+    Case::plain("kills"),
+    Case {
+        name: "kills-sigpipe",
+        args: &["sigpipe"],
+        ..Case::plain("kills")
+    },
+    Case {
+        name: "kills-abort",
+        args: &["abort"],
+        ..Case::plain("kills")
+    },
+    Case {
+        name: "kills-fault",
+        args: &["fault"],
+        ..Case::plain("kills")
+    },
+    Case::plain("init"),
+    Case::plain("exitfork"),
+    Case::plain("subshell"),
+    Case::plain("rewrite"),
+    Case::plain("untouched"),
+    Case::plain("pipes"),
+    Case::plain("thousand"),
+    Case::plain("storm"),
+    // The next two are for timing: more than a second each in Docker.
+    Case::plain("forks"),
+    Case::plain("pingpong"),
 ];
 
 #[derive(Debug)]
