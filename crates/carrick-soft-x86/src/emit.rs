@@ -1,5 +1,6 @@
 //! Level 0 x86_64 block translator and soft-TLB probe emitter.
 
+use carrick_soft::block_cache::{ChainSlot, ChainSlots};
 use carrick_wire::wrong;
 use iced_x86::{
     Code, ConditionCode, Encoder, Instruction, InstructionInfoFactory, MemoryOperand, Mnemonic,
@@ -77,9 +78,9 @@ pub(crate) struct ChainEmit<'a> {
     /// indexes them. They must stay where they are while the code lives.
     pub(crate) insns_ptr: u64,
     pub(crate) insns_len: u64,
-    pub(crate) slots: &'a carrick_soft::block_cache::ChainSlots,
-    /// The link words this block's exits jump through.
-    pub(crate) allocated: Vec<carrick_soft::block_cache::ChainSlot>,
+    pub(crate) slots: &'a ChainSlots,
+    /// The link words that this block's exits may jump through. Each exit takes the next one.
+    pub(crate) exits: core::array::IntoIter<ChainSlot, { ChainSlots::EXITS }>,
 }
 
 /// Translate `block` into Level 0 x86_64 machine code. Every exit returns
@@ -1179,12 +1180,7 @@ fn emit_plain_exit(
     chain: Option<&mut ChainEmit<'_>>,
 ) {
     let word = chain.and_then(|chain| {
-        let slot = chain.slots.allocate()?;
-        let Some(address) = chain.slots.word_address(slot) else {
-            chain.slots.release(slot);
-            return None;
-        };
-        chain.allocated.push(slot);
+        let address = chain.slots.word_address(chain.exits.next()?)?;
         Some(address as u64)
     });
     let Some(word) = word else {

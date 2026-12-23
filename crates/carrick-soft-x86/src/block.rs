@@ -1,5 +1,6 @@
 //! Variable-length x86_64 basic-block planner for `carrick-soft-x86`.
 
+use carrick_soft::arena::Placed;
 use carrick_soft::{Checked, code::Open};
 use carrick_wire::wrong;
 use iced_x86::{Decoder, DecoderError, DecoderOptions, Instruction};
@@ -62,7 +63,7 @@ pub enum BlockFetchFault {
     PageFault { rip: u64, fault: SoftPageFault },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct CodePage {
     pub va: crate::mmu::GuestVa,
     pub frame: crate::mmu::AuthenticatedGpa,
@@ -86,15 +87,16 @@ pub struct PlannedBlock {
 /// What stays of a plan once it is translated. The instructions aren't in it: a block that nobody plans anew needs only
 /// those that a helper runs, and [`PreparedBlock`](crate::context::PreparedBlock) has them.
 pub(crate) struct KeptPlan {
-    pub(crate) code_pages: Box<[CodePage]>,
+    pub(crate) code_pages: Placed<[CodePage]>,
     pub(crate) start: u64,
     pub(crate) exit: BlockExit,
 }
 
 impl PlannedBlock {
-    pub(crate) fn translated(self) -> KeptPlan {
+    /// `code_pages` is a copy of this plan's.
+    pub(crate) fn translated(self, code_pages: Placed<[CodePage]>) -> KeptPlan {
         KeptPlan {
-            code_pages: self.code_pages.into_boxed_slice(),
+            code_pages,
             start: self.start,
             exit: self.exit,
         }

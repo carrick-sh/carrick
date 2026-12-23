@@ -1,6 +1,7 @@
 //! Per-vCPU execution context (`SoftCpuContext`), gateway machine-code trampolines,
 //! slow-path soft-TLB/bounce helpers, and checked complex instruction helpers.
 
+use carrick_soft::arena::Placed;
 use std::mem::offset_of;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -40,8 +41,8 @@ pub(crate) struct ActiveInsn {
 
 /// What the CPU must know about a block besides its code, for as long as the block lives.
 pub(crate) struct PreparedBlock {
-    /// The instructions that a helper runs, and no others.
-    pub(crate) insns: Box<[ActiveInsn]>,
+    /// The instructions that a helper runs, and no others. `None` if there aren't any.
+    pub(crate) helped: Option<Placed<[ActiveInsn]>>,
     /// Precomputed check for `CR0.EM`/`CR0.TS` legacy XMM trapping on the first
     /// instruction of the block.
     pub(crate) first_is_legacy_xmm: bool,
@@ -1209,12 +1210,13 @@ impl SoftCpuContext {
         self.pending_exception = None;
         self.active_mem_ptr = Some(NonNull::from(mem).cast());
         self.active_translate_fn = Some(translate_for_mem::<M>);
-        self.active_block_insns_ptr = prepared.insns.as_ptr();
-        self.active_block_insns_len = prepared.insns.len();
+        let helped = prepared.helped();
+        self.active_block_insns_ptr = helped.as_ptr();
+        self.active_block_insns_len = helped.len();
         self.block_uses_simd = u8::from(prepared.uses_native_simd);
         let guard = Guard(self);
         // SAFETY: the CPU owns entry, mem stays exclusively borrowed, and
-        // `prepared.insns` outlives this call while Guard clears the pointer on exit.
+        // `prepared.helped` outlives this call while Guard clears the pointer on exit.
         unsafe { softcpu_enter_translated(guard.0, gateway) }
     }
 
@@ -2624,10 +2626,11 @@ impl HostCode {
     }
 }
 
-/// What stays of `planned` besides its code, and its leaves. [`PreparedBlock::bind`] says where those are.
+/// What stays of `planned` besides its code, the instructions that a helper runs, and their leaves. The caller finds a place
+/// for the instructions, and [`PreparedBlock::bind`] says where the leaves are.
 pub(crate) fn prepare_block(
     planned: &crate::block::PlannedBlock,
-) -> Result<(PreparedBlock, Leaves), EmitError> {
+) -> Result<(PreparedBlock, Vec<ActiveInsn>, Leaves), EmitError> {
     let mut leaves = Leaves::default();
     let mut insns = Vec::new();
     let first_is_legacy_xmm = planned.insns.first().is_some_and(|first| {
@@ -2703,14 +2706,18 @@ pub(crate) fn prepare_block(
         });
     }
     let prepared = PreparedBlock {
-        insns: insns.into_boxed_slice(),
+        helped: None,
         first_is_legacy_xmm,
         uses_native_simd,
     };
-    Ok((prepared, leaves))
+    Ok((prepared, insns, leaves))
 }
 
 impl PreparedBlock {
+    pub(crate) fn helped(&self) -> &[ActiveInsn] {
+        self.helped.as_deref().unwrap_or_default()
+    }
+
     /// Say where the leaves are, now that the block's code has its place.
     ///
     /// # Safety
@@ -2718,9 +2725,10 @@ impl PreparedBlock {
     /// `leaves` came with this block from [`prepare_block`], its code begins at `at`, and stays there, executable, as long
     /// as anybody runs the block.
     pub(crate) unsafe fn bind(&mut self, leaves: &Leaves, at: crate::mmu::HostVa) {
+        let helped = self.helped.as_deref_mut().unwrap_or_default();
         for &(insn, offset) in &leaves.at {
             let leaf = at.raw() + offset;
-            let insn = &mut self.insns[insn];
+            let insn = &mut helped[insn];
             // SAFETY: the caller says that the code is there. `prepare_block` made it for this function type: the AVX image
             // for an AVX instruction, and the other one for the rest.
             unsafe {
