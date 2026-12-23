@@ -115,6 +115,7 @@ dependencies = [
  "carrick-cpu-x86",
  "carrick-elf",
  "carrick-kernel",
+ "carrick-ladder",
  "carrick-linux-abi",
  "carrick-mem",
  "carrick-sync",

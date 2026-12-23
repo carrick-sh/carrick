@@ -46,4 +46,43 @@ carrick_wire::mistakes! {
     NobodyIsForgotten => ["carrick-ladder a_wait_without_children" says "it is still waiting for the kernel"];
     /// A parent has waited for its child, and nobody gets the child's number again.
     NumberStaysTaken => ["carrick-ladder the_first_child" says "a number is still taken"];
+    /// `fstat` says that a program's output and its errors are the same file.
+    EveryOutputIsOneFile => ["carrick-guest-linux descriptors::tests::what_a_file_is"
+        says "two outputs"];
+    /// A new descriptor gets a number above all others, and not the lowest free one.
+    NumberFromTheTop => ["carrick-guest-linux descriptors::tests::the_lowest_free_number"
+        says "from 2 on"];
+    /// A closed number isn't found again, because the search begins above it.
+    CloseHidesTheNumber => ["carrick-guest-linux descriptors::tests::each_number_is_the_lowest"
+        says "the lowest from"];
+    /// After a search from a higher number, the free ones below it count as taken.
+    GapIsForgotten => ["carrick-guest-linux descriptors::tests::each_number_is_the_lowest"
+        says "the lowest from"];
+    /// A new descriptor's number is looked up before its memory is there, so another CPU can take it meanwhile.
+    NumberBeforeItsRoom => ["carrick-guest-linux descriptors::tests::two_never_get_one_number"
+        says "a free number has no file"];
+    /// `close` takes the number away, but the file stays for ever.
+    CloseLeavesTheFile => ["carrick-guest-linux descriptors::tests::a_descriptor_outlives_its_number"
+        says "files that nobody has"];
+    /// `dup2` looks up the old number, and puts it over the new one some time later.
+    DupOverInTwoSteps => ["carrick-guest-linux descriptors::tests::two_that_dup_crosswise"
+        says "one file twice"];
+    /// `dup2` without memory says so, but has closed what had the number.
+    NoRoomClosesTheOld => ["carrick-guest-linux descriptors::tests::no_memory_for_a_descriptor"
+        says "after ENOMEM"];
+    /// A second number for a file is closed on exec because the first one is.
+    DupKeepsCloseOnExec => ["carrick-guest-linux descriptors::tests::close_on_exec_belongs_to_the_number"
+        says "close on exec"];
+    /// A child gets as many descriptors as there were when the fork began, although more have come since.
+    CopyForgetsTheNewest => ["carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment"
+        says "the child's"];
+    /// A child's copy looks at one descriptor after the other, and others change the table in between.
+    CopyInSteps => ["carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment"
+        says "the child's"];
+    /// The same, but it has got all its memory before it looks at the first one.
+    CopyInManyHolds => ["carrick-guest-linux descriptors::tests::a_file_on_the_move_is_in_every_copy"
+        says "a child has lost a file"];
+    /// What has close-on-exec stays open.
+    ExecClosesNothing => ["carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked"
+        says "open after an exec"];
 }

@@ -121,6 +121,8 @@ pub struct End {
     pub halt: HaltCode,
     /// The backend's `HostFacts::platform` words.
     pub platform: [u64; 4],
+    /// How fast the guest's clock runs.
+    pub counter_hz: u64,
     /// How many rounds each CPU reported completing, indexed by `CpuId`.
     pub done: Vec<u32>,
     /// What a failed test says about itself.
@@ -690,6 +692,7 @@ fn read_end(
     End {
         halt: HaltCode::FATAL,
         platform: record.platform,
+        counter_hz: record.counter_hz,
         done: shared.done[..record.cpus as usize]
             .iter()
             .map(|slot| slot.load(Acquire))

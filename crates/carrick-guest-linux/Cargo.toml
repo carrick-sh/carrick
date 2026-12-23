@@ -21,6 +21,10 @@ carrick-mem.workspace = true
 carrick-sync.workspace = true
 carrick-wire.workspace = true
 
+[dev-dependencies]
+# For its fake CPU.
+carrick-ladder.workspace = true
+
 # On the host it knows both, for its tests.
 [target.'cfg(any(target_arch = "aarch64", not(target_os = "none")))'.dependencies]
 carrick-cpu-arm64.workspace = true

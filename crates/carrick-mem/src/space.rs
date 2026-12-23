@@ -917,6 +917,9 @@ impl<S: Sys> Space<S> {
             // Somebody else has repaired it, or this CPU refused by what it still knew. A program that comes back
             // to it looks again. The kernel's own copy goes on at once, and an Arm CPU without FEAT_ETS2 needs a
             // barrier before that (DESIGN.md D7; Arm DDI 0487N.a, D8.2.6.1, R_NNFPF).
+            if wrong!(StaleRefusalIsAFault) {
+                return Err(NO);
+            }
             if !wrong!(ACopyGoesOnWithoutABarrier) {
                 S::A::publish_entries()
             }

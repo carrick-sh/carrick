@@ -51,6 +51,8 @@ pub mod msr;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod privileged;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod segment;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod span;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod tables;
