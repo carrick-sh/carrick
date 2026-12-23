@@ -216,19 +216,26 @@ fn is_gone(bytes: &[u8]) -> bool {
 /// that it has too few bytes if it gets less than 15. So this leaves out every prefix that changes nothing about the length.
 /// An instruction that is too long always has one.
 ///
-/// `F2` and `F3` make another instruction of some. If there is none like that, its length is that of the one without.
+/// `F2` and `F3` make another instruction of some. If there is none like that, its length is that of the one without. And
+/// some opcodes are only there with a `66`. Without it they are none, but as long as with it (seen on a Zen 4).
 fn is_too_long(bytes: &[u8; MAX_INSN_BYTES]) -> bool {
     let (front, rest) = bytes.split_at(prefixes(bytes));
     // Of several, the last one counts.
     let last = |of: &[u8]| front.iter().rev().find(|b| of.contains(b)).copied();
-    let sizes = [last(&[0x66]), last(&[0x67])].into_iter().flatten();
-    [last(&[0xf2, 0xf3]), None].into_iter().any(|repeat| {
-        let front = sizes.clone().chain(repeat);
+    let (size, address, repeat) = (last(&[0x66]), last(&[0x67]), last(&[0xf2, 0xf3]));
+    for (size, repeat) in [(size, repeat), (size, None), (Some(0x66), None)] {
+        let front = [size, address, repeat].into_iter().flatten();
         let short: Vec<u8> = front.chain(rest.iter().copied()).collect();
         let mut decoder = Decoder::new(64, &short, DecoderOptions::NONE);
         let _ = decoder.decode();
-        short.len() < MAX_INSN_BYTES && decoder.last_error() == DecoderError::NoMoreBytes
-    })
+        match decoder.last_error() {
+            // This is what the CPU takes it for, and it has an end.
+            DecoderError::None => return false,
+            DecoderError::NoMoreBytes if short.len() < MAX_INSN_BYTES => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn fetch_one_insn<M: SoftMmuMemory>(

@@ -5301,8 +5301,8 @@ const LACKING_MMX: &str = "
     Psignb_mm_mmm64 Psignw_mm_mmm64 Psignd_mm_mmm64 Pmulhrsw_mm_mmm64 Pabsb_mm_mmm64 Pabsw_mm_mmm64 Pabsd_mm_mmm64
     Palignr_mm_mmm64_imm8
 ";
-/// String I/O, far calls and returns, `ENTER` with 16 bits, everything with FS and GS, `PREFETCHW`'s neighbours, and four leftovers of the
-/// first coprocessors.
+/// String I/O, far calls and returns, `ENTER` with 16 bits, `PUSH`, `POP`, `LFS` and `LGS` for FS and GS, `LSS`, `PREFETCHW`
+/// with a register, and four leftovers of the first coprocessors.
 const LACKING: &str = "
     Insb_m8_DX Insw_m16_DX Insd_m32_DX Outsb_DX_m8 Outsw_DX_m16 Outsd_DX_m32 Retfw_imm16 Retfd_imm16 Retfq_imm16
     Retfw Retfd Retfq Enterw_imm16_imm8 Fstpnce_sti Fneni Fndisi Fnsetpm Call_m1616 Call_m1632 Call_m1664 Jmp_m1616 Jmp_m1632 Jmp_m1664
