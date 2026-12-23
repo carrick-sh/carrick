@@ -26,6 +26,20 @@ carrick_wire::mistakes! {
     /// A `compare_exchange` that fails sees only the newest value. 0.7.3 had this one.
     FailureSeesTheNewest => ["loom a_compare_exchange_that_fails_may_see_an_old_value"
         says "compare_exchange: the model doesn't reach [["];
+    /// One that succeeds takes only the newest value. 0.7.3 had this one.
+    ReadModifyWriteTakesTheNewest => ["loom a_read_modify_write_may_take_an_old_value"
+        says "load, swap: the model doesn't reach [[0, 10, 1]]"];
+    /// One that isn't a release itself ends what a release before it began.
+    ReadModifyWriteEndsARelease => ["loom a_read_modify_write_goes_on_with_a_release"
+        says "it sees 2 without the message: {"];
+    /// `with_mut` and `unsync_load` return the value that was stored last, even if it isn't the newest.
+    /// 0.7.3 had this one.
+    LastIsNewest => ["loom whoever_has_it_alone_finds_the_newest_value"
+        says "it changes afterwards"];
+    /// An acquire fence also takes over what was before a store that only another thread has read. 0.7.3
+    /// had this one.
+    FenceKnowsWhatOthersRead => ["loom an_acquire_fence_knows_only_what_its_thread_has_read"
+        says "doesn't reach [0, 1, 20, 2], only {"];
     /// Another store may come between a value and the read-modify-write that took it. 0.7.3 had this one.
     StoreGetsLost => ["loom a_store_beside_a_read_modify_write_is_not_lost"
         says "store, fetch_add: the model doesn't reach [], and reaches [["];
@@ -38,6 +52,14 @@ carrick_wire::mistakes! {
     UnparkEndsAJoin => ["loom a_token_ends_a_park_and_nothing_else" says "assertion failed: state.notified"];
     /// Counting the owners of an `Arc` doesn't depend on who has let go of it.
     CountIgnoresDrops => ["loom a_count_can_come_before_or_after_a_drop" says "strong_count: only {"];
+    /// Nobody asks which of two lets go of an `Arc` last.
+    DropsIgnoreDrops => ["loom either_of_two_can_be_the_last_to_drop"
+        says "the last to drop is main: only {"];
+    /// Nobody asks whether a notification could come before the wait.
+    CondvarIsNoStep => ["loom a_notification_can_come_too_early" says "nobody missed the notification"];
+    /// Whoever yields twice waits for the others.
+    NoPatience => ["loom a_thread_may_yield_four_times_while_another_does_nothing"
+        says "four yields: the model doesn't reach [[1, 0, 0, 1]]"];
     /// Two threads that spin take turns for ever.
     NobodyIsFair => ["loom acq_rel" says "Model exceeded maximum number of branches"];
 }

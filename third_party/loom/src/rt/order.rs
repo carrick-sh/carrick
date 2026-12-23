@@ -38,6 +38,11 @@ impl Order {
         self.later[store] == 0
     }
 
+    /// Has a read-modify-write taken its value from this store? Then no other can.
+    pub(super) fn is_taken(&self, store: usize) -> bool {
+        self.next[store].is_some()
+    }
+
     /// Is one of these known to come later than `store`?
     pub(super) fn is_before_any(&self, store: usize, of: Stores) -> bool {
         self.later[store] & of != 0

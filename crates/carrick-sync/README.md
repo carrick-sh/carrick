@@ -105,4 +105,5 @@ RUSTFLAGS="--cfg carrick_planted" CARGO_TARGET_DIR=target/planted CARRICK_PLANTE
 MODEL_LIMIT=3 cargo test -p carrick-sync --lib many::next_wait
 ```
 
-Loom doesn't explore load buffering, so a pass isn't a proof for every C11 execution.
+Loom doesn't explore load buffering, nor all that can happen beside a `yield_now`. So a pass isn't a proof
+for every C11 execution.

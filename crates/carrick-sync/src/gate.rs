@@ -199,7 +199,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                         let got = self.state.take(&want);
                         // SAFETY: a node in our queue holds a count on its owner. After this, the
                         // object may run on another CPU, and be gone.
-                        unsafe { (*node).grant(at, got) };
+                        unsafe { Node::grant(node, at, got) };
                         granted = true;
                     }
                 }

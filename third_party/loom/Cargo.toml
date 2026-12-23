@@ -13,6 +13,9 @@ categories = ["concurrency", "data-structures"]
 rust-version = "1.73"
 publish = false
 
+[package.metadata.carrick]
+linted = ["tests"]
+
 [features]
 default = []
 checkpoint = ["serde", "serde_json"]

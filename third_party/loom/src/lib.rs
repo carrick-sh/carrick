@@ -374,6 +374,7 @@ pub mod alloc;
 pub mod cell;
 pub mod hint;
 pub mod lazy_static;
+#[cfg(carrick_planted)]
 pub mod mistakes;
 pub mod model;
 pub mod sync;

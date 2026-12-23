@@ -61,10 +61,25 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         at: &mut At<'_, H>,
         f: impl FnOnce(&mut T, &mut At<'_, L>) -> R,
     ) -> R {
+        // SAFETY: the reference is good until this returns.
+        unsafe { Self::hold_and_part(self, at, f) }
+    }
+    /// `hold`, for a lock that may be freed as soon as it opens. So this gets a pointer, as
+    /// [`crate::Word`]'s `park` does: beside the lock and the value there may be padding.
+    ///
+    /// # Safety
+    /// `this` is valid until the lock opens.
+    pub(crate) unsafe fn hold_and_part<H: Level, R>(
+        this: *const Self,
+        at: &mut At<'_, H>,
+        f: impl FnOnce(&mut T, &mut At<'_, L>) -> R,
+    ) -> R {
         let mut inner = at.take::<L>();
-        let r = shut::<H, P, R>(&self.raw, || {
+        // SAFETY: the caller's. All of both is in cells, and nobody uses them once the lock is open.
+        let (raw, value) = unsafe { (&(*this).raw, &(*this).value) };
+        let r = shut::<H, P, R>(raw, || {
             // SAFETY: we hold `raw`.
-            self.value.with(|v| f(unsafe { &mut *v }, &mut inner))
+            value.with(|v| f(unsafe { &mut *v }, &mut inner))
         });
         queue_woken::<H, P>(at);
         r
