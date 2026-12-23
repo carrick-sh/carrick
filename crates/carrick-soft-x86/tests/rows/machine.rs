@@ -182,6 +182,33 @@ struct Watch {
 pub struct Machine {
     memory: Memory,
 }
+/// Gives this thread its own share of the host's cores, so that no two of a machine's CPUs are ever on the same one. With
+/// fewer cores than `shares` it changes nothing.
+///
+/// The scheduler wouldn't see to it. Beside a load, three threads on one core and two on each other one are as even as it
+/// gets, so it may leave both CPUs on one core for minutes. They never meet then.
+fn stay_apart(share: usize, shares: usize) {
+    // SAFETY: it's a list of bits, and none of them need be set.
+    let [mut all, mut mine]: [libc::cpu_set_t; 2] = unsafe { std::mem::zeroed() };
+    // SAFETY: 0 is this thread, and `all` is as long as we say.
+    let got = unsafe { libc::sched_getaffinity(0, size_of_val(&all), &raw mut all) };
+    assert_eq!(got, 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: a set has a bit for each of these.
+    let cores =
+        (0..libc::CPU_SETSIZE as usize).filter(|&core| unsafe { libc::CPU_ISSET(core, &all) });
+    let cores: Vec<usize> = cores.collect();
+    if cores.len() < shares {
+        return;
+    }
+    for &core in cores.iter().skip(share).step_by(shares) {
+        // SAFETY: as above.
+        unsafe { libc::CPU_SET(core, &mut mine) };
+    }
+    // SAFETY: as for asking.
+    let set = unsafe { libc::sched_setaffinity(0, size_of_val(&mine), &raw const mine) };
+    assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+}
+
 impl Machine {
     pub fn new(ram: Ram) -> Machine {
         let mut extents = ExtentTable::new();
@@ -239,12 +266,15 @@ impl Machine {
             nodes: Mutex::new(Vec::new()),
         });
         let (tell, news) = channel();
+        // Whoever takes frames away is one more that the CPU must meet.
+        let shares = run.cpus.len() + usize::from(run.host_retires.is_some());
         for (id, &entry) in run.cpus.iter().enumerate() {
             let (watch, ready, tell) = (watch.clone(), ready.clone(), tell.clone());
             let mut cpu = self.cpu(&cluster, id, entry);
             watch.nodes.lock().unwrap().push(cpu.apic_node());
             let leaves_often = run.host_retires.is_some();
             thread::spawn(move || {
+                stay_apart(id, shares);
                 ready.wait();
                 let end = run_cpu(&mut cpu, id, &watch, leaves_often);
                 let c = cpu.cpu();
@@ -262,7 +292,10 @@ impl Machine {
         let start = Instant::now();
         if let Some(times) = run.host_retires {
             let (mut memory, watch) = (self.memory.clone(), watch.clone());
-            thread::spawn(move || retire_frames(&mut memory, times, &watch.stop));
+            thread::spawn(move || {
+                stay_apart(shares - 1, shares);
+                retire_frames(&mut memory, times, &watch.stop)
+            });
         }
 
         let mut note = String::new();

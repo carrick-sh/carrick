@@ -4,6 +4,9 @@
 //! - **A row counts how often its CPUs met,** and wants to see so many meetings. If they never ran at the same
 //!   moment, it has shown nothing.
 //! - **Each row runs twice:** by itself, and under `loaded` beside twice as many busy threads as there are CPUs.
+//! - **No two CPUs of a row share a core.** Each has a share of the host's cores for itself.
+//! - **With too few cores there is no race.** The CPUs run in turns then, so a row only checks its answers. It says so
+//!   on the terminal, even if it passes: "NO RACE TRIED". `first_run` and `second_run` need three cores, the others two.
 //! - **A row that hangs is over in seconds,** and says how far each CPU got.
 //! - **Two rows must go wrong:** `inc_plain` and `sb_plain`. They show that this machine really runs two CPUs at
 //!   once, and that a loss would be seen.
@@ -14,6 +17,7 @@ mod machine;
 use machine::{Machine, Ram, Run};
 use std::{
     hint,
+    io::Write as _,
     sync::{
         Mutex, PoisonError,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -95,7 +99,17 @@ impl Row {
         };
         // With fewer cores than CPUs they run in turns, and each time that one waits for another costs a time slice.
         // No race shows then, and they needn't meet. Every answer must be right all the same.
-        let turns = host < self.cpus.len().max(2);
+        let needs = self.cpus.len().max(2);
+        let turns = host < needs;
+        if turns {
+            // Past the test harness, which would show it only for a row that fails.
+            let name = if loaded { "loaded::" } else { "" }.to_owned() + self.name;
+            let said = writeln!(
+                std::io::stderr(),
+                "NO RACE TRIED: {name} needs {needs} cores and this host has {host}. Its CPUs ran in turns."
+            );
+            said.expect("a green row that has shown nothing must say so");
+        }
         let (rounds, want) = match turns {
             true => (TURNS, 0),
             false => (self.rounds / part, self.met / part),
