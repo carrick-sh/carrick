@@ -24,7 +24,8 @@ carrick_wire::mistakes! {
         says "flushes, once the rights are Some(Rights { write: true"];
     /// Only the first of the pages that changed is flushed. An x86-64 CPU drops everything if there are many,
     /// so it takes a few.
-    FlushesOnePage => ["carrick-ladder a_change_costs_one_flush" says ", with Some(Rights { write: false"];
+    /// At which change it shows is up to the CPU, which may drop a page by itself.
+    FlushesOnePage => ["carrick-ladder a_change_costs_one_flush" says ", with "];
     /// The CPU's own copy goes to the program that runs here, whichever was meant.
     CopiesIntoAnySpace => ["carrick-ladder control_copy_into_another_space" says "it went somewhere"];
     /// A copy that was stopped goes on, and writes to its beginning once more.
