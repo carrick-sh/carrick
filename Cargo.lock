@@ -138,6 +138,7 @@ dependencies = [
  "carrick-hvf",
  "carrick-kernel",
  "carrick-kvm",
+ "carrick-linux-abi",
  "carrick-machine",
  "carrick-mem",
  "carrick-sync",
@@ -153,6 +154,8 @@ dependencies = [
 name = "carrick-linux-abi"
 version = "0.0.0"
 dependencies = [
+ "carrick-arch",
+ "carrick-elf",
  "carrick-wire",
  "libc",
 ]
