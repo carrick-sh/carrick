@@ -410,7 +410,7 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 
 - **`protect` can't wait:** the toy writes its code into a page and then makes it runnable. It calls `publish_code` first if the pages become executable, writes each entry once with its new rights, and flushes once if any entry that was there has changed.
 - **A right that is only added needs that flush, too.** A CPU may still have the weaker entry, and would refuse what the tables allow. Both makers say so: Intel's manual (SDM Vol. 3, 5.10.4.3, "a spurious page-fault exception"), and Arm's guide to memory management (101811, section 8), which names "from read-only to read-write" among the changes that need an invalidate. Only an entry that was absent needs none. In this slice such a fault would end an innocent program.
-- **A new entry has to be published.** On arm64 the CPU may not see its own new entry before a barrier. `enter_user` has one, but `copy_user` has none, and the toy's `load` maps a page and writes to it at once. A refused copy would end an innocent program. So `Space::new` and `map` call `publish_entries` before they let go of their lock. `Tables` remembers in test builds that something was written, and stops if the lock opens first. Then `enter_user` no longer needs its own barrier, once `carrick-bare`'s own `map` publishes too.
+- **A new entry has to be published.** On arm64 the CPU may not see its own new entry before a barrier. `enter_user` has one, but `copy_user` has none, and the toy's `load` maps a page and writes to it at once. A refused copy would end an innocent program. So `Space::new` and `map` call `publish_entries` before they let go of their lock. `Tables` remembers in test builds that something was written, and stops if the lock opens first. Then `enter_user` no longer needs its own barrier, once `carrick-bare` publishes too, in its own `map` and in `replace` in `guest/faults.rs`. Without that, `the_fault_path_answers_a_flush` could see a second fault on arm64 after the repair.
 - **Nothing is allocated under a spinlock.** `map` counts the tables that it can need at most, and takes them first. What is left over goes back.
 - **Private pages in two levels:** a frame of 512 slots for each 2 MiB, and an array that names those frames. In one long array, 64 MiB would need 32 free frames side by side.
 - **A `Transfer` is the CPU's own copy, and nothing else.** Every page is there already, and `protect` has flushed. So what the CPU refuses is the program's mistake. Copying into a space that isn't active on this CPU, and trying again after a repair, stay `todo!("slice 2")`.
@@ -450,11 +450,15 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 
 **Interrupts and kicks get their promise here** (D4.3), before the first reply rests on it. Each adapter puts a full fence before the hypervisor's call, unless its maker's documentation promises as much. Apple's text for `hv_gic_set_spi` says nothing about it. `Kick::send` becomes a `swap`: by Rust's rules, a second kicker's plain `store` cuts off what the first one did.
 
+**Not every way out goes through `on_stop`.** T1's review listed them. So T5 looks in three places, and an `Error` can come from each: `on_stop`; `Roster::failure`, for a CPU that couldn't be made; and how each CPU's thread ended, for a panic in `run`, in the bell or in `on_stop` itself. A crash's text comes from a kernel that may be broken, so `Crash` prints it with `escape_debug`.
+
+**An embedder can read how often the host refused to run the guest:** `Machine::entry_refusals` passes on what the adapter counts (D4.2, #4436).
+
 **`Captured` needs no thread.** Copying bytes into a `Vec` is no I/O, so the CPU's own thread does it and answers. That stays when the reactor comes.
 
 **`peer` is here from the start.** It is the first guest that uses the host's interrupt and the doorbell through our own CPU layers. On the m4 those two have never met. Better here than in T6.
 
-*Tests, on both:* `each_slot_is_answered_once`, `a_malformed_slot_stops_the_machine` (one case; 1.4 has the table), `captured_bytes_come_out_in_order`, `a_kernel_that_panics_says_why`, `shutdown_joins_every_thread`. *Planted:* `ReplyDoesntInterrupt`, `SlotNotChecked`. *It checks itself:* only a slot that is out gets an answer.
+*Tests, on both:* `each_slot_is_answered_once`, `a_malformed_slot_stops_the_machine` (one case; 1.4 has the table), `captured_bytes_come_out_in_order`, `a_kernel_that_panics_says_why`, `a_panic_in_the_bell_is_an_error`, `a_cpu_that_cant_be_made_is_an_error`, `shutdown_joins_every_thread`. *Planted:* `ReplyDoesntInterrupt`, `SlotNotChecked`, `FailureNotLookedAt`. *It checks itself:* only a slot that is out gets an answer.
 
 ### T6 Output and commands: the line (B)
 
@@ -867,7 +871,7 @@ T3a and T3b say what the first cut has. **1.1b** finishes `ref_`, `heap`, `frame
 - **`resolve` returns `Fault`.** Every page is mapped up front.
 - **It counts** frames, objects, stacks and flushes through `Sys::count`.
 
-*Tests:* `a_space_gives_back_every_frame`, `a_transfer_stops_at_a_hole`, `ids_are_reused_safely` (0.7's row), `unmap_beside_a_copy`, `a_dropped_shootdown_stops_a_checked_build`, `a_dropped_shootdown_still_flushes` (built without debug assertions), `freed_frames_are_never_read` (poisoned), `memory_runs_out_at_each_allocation`, `stacks_are_reused`, `a_deep_stack_is_named`, `a_stack_in_use_is_measured_too`, `neighbouring_frames_or_no_memory`, `more_than_64_pages_go_in_turns`, `the_last_ref_ends_at_a_drain_point`, `a_ref_dropped_under_a_lock`, `a_heap_that_doesnt_add_up_is_named`, `a_map_keeps_its_order`, `as_many_frames_after_2n_rounds`.
+*Tests:* `a_space_gives_back_every_frame`, `a_transfer_stops_at_a_hole`, `ids_are_reused_safely` (0.7's row), `unmap_beside_a_copy`, `a_dropped_shootdown_stops_a_checked_build`, `a_dropped_shootdown_still_flushes` (built without debug assertions), `freed_frames_are_never_read` (poisoned), `memory_runs_out_at_each_allocation`, `no_place_for_a_stack_is_no_memory`, `stacks_are_reused`, `a_deep_stack_is_named`, `a_stack_in_use_is_measured_too`, `neighbouring_frames_or_no_memory`, `more_than_64_pages_go_in_turns`, `the_last_ref_ends_at_a_drain_point`, `a_ref_dropped_under_a_lock`, `a_heap_that_doesnt_add_up_is_named`, `a_map_keeps_its_order`, `as_many_frames_after_2n_rounds`.
 
 *Later:* `duplicate`, repairing a fault, and a `Transfer`'s spare frame: slice 2. `Mapped::Private(Some(..))`, `Mapped::Shared` and `MemObject`: slice 3.
 
@@ -1069,7 +1073,7 @@ pub struct Machine;                         // `Clone`. The last one to go stops
 impl Machine {
     pub fn new(system: System) -> Result<Machine, Error>;          pub fn builder(system: System) -> Builder;
     pub fn run(&self, what: impl Into<LaunchSpec>) -> Result<Running, Error>;
-    pub fn shutdown(self, grace: Duration) -> Result<(), ShutdownError>;
+    pub fn shutdown(self, grace: Duration) -> Result<(), ShutdownError>;   pub fn entry_refusals(&self) -> u64;
     #[doc(hidden)] pub fn shutdown_counted(self, grace: Duration) -> Result<Counts, ShutdownError>;   // for exact tests
 }
 impl Builder {                              // two CPUs and 1 GiB, unless told otherwise
