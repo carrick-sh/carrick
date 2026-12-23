@@ -3,6 +3,7 @@
 /// A law of the kernel's own is broken, so nothing that it would do next can be trusted.
 #[cold]
 #[track_caller]
+#[expect(clippy::panic, reason = "this is the one that all others call")]
 pub fn stop(law: &'static str) -> ! {
     panic!("{law}")
 }

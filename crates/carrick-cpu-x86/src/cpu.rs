@@ -7,7 +7,7 @@ pub(crate) mod spaces;
 use crate::{Extra, Pte, Regs, pte, trap};
 use carrick_arch::*;
 use carrick_wire::{
-    BootRecord, MAX_CPUS, wrong,
+    BootRecord, MAX_CPUS, must, wrong,
     x86::{DOORBELL_PORT, HALT_PORT, StealTime},
 };
 use core::{
@@ -28,7 +28,8 @@ pub struct X86;
 const DIRECT: u64 = 0xffff_8000_0000_0000;
 fn window(at: Gpa) -> NonNull<u8> {
     debug_assert!(at.0 < 512 << 30, "outside the window");
-    NonNull::new((DIRECT + at.0) as *mut u8).expect("the window isn't at zero")
+    let there = NonNull::new((DIRECT + at.0) as *mut u8);
+    must(there, "the window is at zero")
 }
 
 /// What this CPU's entry code and other CPUs need to find. GS is its address.
@@ -246,6 +247,10 @@ extern "C" fn on_kernel_trap(frame: &mut Interrupted, rbp: u64) {
     if frame.cause == trap::PAGE_FAULT && address < USER_HALF_END {
         let (start, end) = (&raw const recovery, &raw const recovery_end);
         let len = (end as usize - start as usize) / size_of::<[u64; 2]>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "only the assembler knows how long its table is"
+        )]
         // SAFETY: the assembler wrote the table, and nothing changes it.
         let table = unsafe { core::slice::from_raw_parts(start.cast::<[u64; 2]>(), len) };
         if let Some(row) = table.iter().find(|row| row[0] == frame.rip) {
@@ -280,8 +285,8 @@ fn fault_address() -> u64 {
 
 /// The lowest byte of a stack. The CPUs' own come first.
 fn lowest(place: usize) -> NonNull<u8> {
-    NonNull::new((STACKS + place * SLOT + (SLOT - KernelStack::LEN)) as *mut u8)
-        .expect("the area isn't at zero")
+    let there = NonNull::new((STACKS + place * SLOT + (SLOT - KernelStack::LEN)) as *mut u8);
+    must(there, "the stacks are at zero")
 }
 
 // SAFETY: `here` is this CPU's own entry, the window is one fixed distance, and `spaces` has the
