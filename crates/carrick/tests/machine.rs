@@ -15,8 +15,14 @@ use carrick_wire::{
 };
 use std::{
     sync::{Arc, LazyLock},
+    thread,
     time::{Duration, Instant},
 };
+
+#[path = "machine/output.rs"]
+mod output;
+#[path = "machine/process.rs"]
+mod process;
 
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-bare", "peer"));
 const RAM: u64 = 64 << 20;
@@ -716,5 +722,40 @@ fn a_program_may_go_on_for_a_while() {
         let program = second.run(good().end()).unwrap();
         program.wait().unwrap();
         second.shutdown(LIMIT * 100).unwrap();
+    });
+}
+
+/// The kernel has a program, and never asks for another. So nobody ever gets an answer.
+#[test]
+fn giving_up_ends_every_wait() {
+    alone(|| {
+        for round in 0..20 {
+            let machine = machine();
+            let program = machine.run(script().loaded(1).wait(1).end()).unwrap();
+            program.loaded().unwrap();
+            let other = machine.clone();
+            let runs = thread::spawn(move || other.run(good().end()).err().unwrap());
+            let waits = thread::spawn(move || program.wait().unwrap_err());
+            let other = machine.clone();
+            let stops = thread::spawn(move || match other.shutdown(Duration::ZERO) {
+                Err(ShutdownError::Failed(why)) => why,
+                other => panic!("it stopped: {other:?}"),
+            });
+            // Some of them wait already, and some come later.
+            thread::sleep(Duration::from_micros(50) * round);
+            let own = machine.give_up();
+            nothing_is_left("after giving up");
+            let others = [runs, waits, stops].map(|other| other.join().unwrap());
+            for why in [own].into_iter().chain(others) {
+                let wreck = match why {
+                    Error::Kernel(wreck) => wreck,
+                    // It came after the one that shuts the machine down.
+                    Error::Stopped => continue,
+                    other => panic!("{other}"),
+                };
+                assert_eq!(wreck.why, "the embedder has given up on it");
+                assert_eq!(wreck.registers.len(), 2, "{wreck}");
+            }
+        }
     });
 }
