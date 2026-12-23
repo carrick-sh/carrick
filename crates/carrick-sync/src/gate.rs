@@ -278,15 +278,19 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         while let Some(place) = next
             && moved < n
         {
-            let looks_later = wrong!(RequeueMovesTwice) || wrong!(TheLastWaiterMustMove);
-            next = if ptr::eq(place, last) && !looks_later {
+            next = if ptr::eq(place, last) && !wrong!(RequeueMovesTwice) {
                 None
             } else {
                 self.queue.after(place)
             };
             // SAFETY: we hold the lock, and it is in our queue.
             let (who, want) = unsafe { place.waiter() };
-            let Some(want) = pick(&want) else { continue };
+            let Some(want) = pick(&want) else {
+                if wrong!(TheLastWaiterMustMove) {
+                    next = self.queue.after(place) // it only stops at one that has moved
+                }
+                continue;
+            };
             let Who::Thread(word, _) = who else {
                 // It would have to be withdrawn from a gate that it never joined.
                 stop("an object can't be moved to another gate")
@@ -307,9 +311,6 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 }
             }
             moved += 1;
-            if wrong!(TheLastWaiterMustMove) && ptr::eq(place, last) {
-                break;
-            }
         }
         moved
     }
