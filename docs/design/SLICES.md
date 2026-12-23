@@ -274,7 +274,7 @@ After 0.1 lands, 0.4, 0.5, 0.7 and 0.8 share no files. **Slice 0 ends** when eve
 | **1.0b** | The signatures that several pieces share, in both CPU layers too (#4433) | C | #4418 |
 | **1.0c** | The lints (#4434) | B | nothing |
 | **1.0e** | Planted mistakes: the one mechanism | C | 1.0a, 1.0b |
-| **1.0g** | A loom that skips no orders, checked with known answers (#4444) | D | nothing |
+| **1.0g** | A corrected loom, checked with known answers (#4444) | D | nothing |
 | **1.0f** | The gate checks itself, and `carrick-sync`'s mistakes move over | C | 1.0e, 1.0g |
 | **1.6a** | Test programs, and what real Linux says (#4428) | A | nothing |
 | **T1** | The loader's places, and one runner for every kernel file | A | 1.0a, 1.0b |
@@ -1003,7 +1003,7 @@ pub fn drain_here<S: Sys>(at: &mut At<'_, Drain>);                   // the whol
 | `TrueIsIgnored`: nobody interrupts | `a_cpu_goes_to_sleep_as_a_reply_comes` |
 | `LooksThenClears`: drains, then clears `HOST` | `a_cpu_clears_its_interrupt_as_a_reply_comes` |
 
-It runs on 1.0g's copy of loom, whose known answers cover the shape of this ring: a load, then a store to the same number. Loom handles the full fence exactly, and treats `SeqCst` loads and stores as acquire and release. It doesn't try load buffering. Say so in the result.
+It runs on 1.0g's copy of loom, whose known answers cover the shape of this ring: a load, then a store to the same number. The full fence does what the C++ standard says, and `SeqCst` loads and stores count as acquire and release. It doesn't try load buffering, nor what a `yield_now` hides (`third_party/loom/WHAT_WE_CHANGED.md`). Say so in the result.
 
 *More tests:* T2's `every_malformed_slot_is_refused` tries each operation and each spare word. *1.3e's:* `more_than_the_window_is_refused`, `a_dead_cpu_shows_its_registers`.
 

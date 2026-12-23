@@ -23,6 +23,7 @@ fn main() -> ExitCode {
         carrick_machine::mistakes::MISTAKES,
         carrick_mem::mistakes::MISTAKES,
         carrick_wire::mistakes::MISTAKES,
+        loom::mistakes::MISTAKES,
     ]
     .concat();
 
@@ -40,9 +41,10 @@ fn main() -> ExitCode {
     };
     let mut report = check(&all, env::consts::ARCH, &run);
 
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let have_a_list: BTreeSet<String> = fs::read_dir(crates)
-        .expect("our crates")
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let have_a_list: BTreeSet<String> = ["crates", "third_party"]
+        .iter()
+        .flat_map(|dir| fs::read_dir(root.join(dir)).expect("our crates"))
         .map(|krate| krate.expect("a crate"))
         .filter(|krate| krate.path().join("src/mistakes.rs").exists())
         .map(|krate| krate.file_name().into_string().expect("a crate's name"))
