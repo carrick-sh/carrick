@@ -51,8 +51,8 @@ const TABLE: &[Row] = &[
     ("carrick-cli", &["carrick-oci", "carrick-linux"], NONE),
     // From `SLICES.md`: a kernel file, where a CPU and its personalities meet, and the bare guest
     // with its rows.
-    ("carrick-kernel-linux", &["carrick-guest-linux", "carrick-kernel", "carrick-cpu-x86",
-        "carrick-cpu-arm64", "carrick-wire"], NONE),
+    ("carrick-kernel-linux", &["carrick-guest-linux", "carrick-kernel", "carrick-linux-abi",
+        "carrick-cpu-x86", "carrick-cpu-arm64", "carrick-wire"], NONE),
     ("carrick-bare", &["carrick-arch", "carrick-cpu-x86", "carrick-cpu-arm64", "carrick-machine",
         "carrick-kvm", "carrick-hvf", "carrick-wire"], NONE),
     // Only tests use these two. `loom` is our copy of somebody else's crate.

@@ -17,6 +17,20 @@ impl UserRange {
         let end = start.checked_add(len as u64)?;
         (end <= UserVa::END).then_some(UserRange { start, len })
     }
+    pub fn len(self) -> usize {
+        self.len
+    }
+    pub fn is_empty(self) -> bool {
+        self.len == 0
+    }
+    /// The first `n` bytes, and the rest. `None` if there aren't that many.
+    pub fn split_at(self, n: usize) -> Option<(UserRange, UserRange)> {
+        let rest = UserRange {
+            start: self.start.checked_add(n as u64)?,
+            len: self.len.checked_sub(n)?,
+        };
+        Some((UserRange { len: n, ..self }, rest))
+    }
 }
 
 /// One copy in progress, and the only way kernel code touches user memory. It remembers how far it

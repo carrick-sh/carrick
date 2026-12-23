@@ -2,7 +2,7 @@
 use super::{
     platform::*,
     scenarios,
-    threads::{Event, FOREVER, Tokens, add},
+    threads::{Event, FOREVER, SOON, Tokens, add},
 };
 use crate::*;
 use std::sync::Arc;
@@ -13,6 +13,8 @@ scenarios! {
     mutex = mutex(0, 3), Some(3);
     mutex_tries_first = mutex(1, 3), Some(3);
     mutex_killed = mutex_killed(), Some(3);
+    mutex_gives_up = mutex_gives_up(), Some(3);
+    mutex_hears_a_signal = mutex_hears_a_signal(), Some(3);
     mutex_kill_meets_handover = mutex_kill_meets_handover(), Some(4);
     rw_mutex = rw_mutex(), Some(3);
     readers_share = readers_share(), None;
@@ -104,6 +106,39 @@ fn mutex_killed<const ONE: bool>() {
     let end = m.with(&mut top(), &w.me(2), FOREVER, |n, _| *n).unwrap();
     assert_eq!(end, 1 + went);
     assert!(n <= end);
+}
+/// The time is over while somebody else has the lock, and sleeps.
+fn mutex_gives_up<const ONE: bool>() {
+    let ended = while_it_is_held::<ONE>(SOON, |w| w.tick());
+    assert!(matches!(ended, Ended::TimedOut), "{ended:?}")
+}
+/// A signal comes then, and the wait accepts it.
+fn mutex_hears_a_signal<const ONE: bool>() {
+    const SIG: Alert = Alert::new(1);
+    let until = Until {
+        accept: Alerts::NONE.with(SIG),
+        ..FOREVER
+    };
+    let ended = while_it_is_held::<ONE>(until, |w| w.word[1].post(&mut top(), SIG));
+    assert!(matches!(ended, Ended::Attention(_)), "{ended:?}")
+}
+/// How a wait for the lock ends. The holder sleeps inside until it has, so nothing but `end` can end it.
+fn while_it_is_held<const ONE: bool>(until: Until, end: impl FnOnce(&World<ONE>)) -> Ended {
+    let (w, inside) = (World::<ONE>::new(), gate(Event(None)));
+    let m = Arc::new(Mutex::<u32, NameL, Loom<ONE>>::new(0));
+    let holder = go!([w, m, inside] {
+        m.with(&mut top(), &w.me(0), FOREVER, |_, at| {
+            inside.wait(at, &w.me(0), (), FOREVER).unwrap()
+        })
+        .unwrap()
+    });
+    until_parked(1);
+    let waits = go!([w, m] m.with(&mut top(), &w.me(1), until, |_, _| ()));
+    end(&w);
+    let ended = join(waits).expect_err("somebody else had it all the time");
+    inside.with(&mut top(), |e, _| e.0 = Some(1));
+    join(holder);
+    ended
 }
 fn rw_mutex<const ONE: bool>() {
     let w = World::<ONE>::new();

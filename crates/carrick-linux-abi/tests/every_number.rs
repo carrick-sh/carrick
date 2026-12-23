@@ -60,8 +60,16 @@ fn every_number_is_linuxs() {
         assert_eq!(Answer::from(WriteCount::capped(0)).register(), 0);
         assert_eq!(Answer::from(WriteCount::capped(7)).register(), 7);
 
-        assert_eq!(i32::from(Signal::SIGKILL.get()), libc::SIGKILL);
-        assert_eq!(i32::from(Signal::SIGSEGV.get()), libc::SIGSEGV);
+        for (signal, want) in [
+            (Signal::SIGILL, libc::SIGILL),
+            (Signal::SIGTRAP, libc::SIGTRAP),
+            (Signal::SIGBUS, libc::SIGBUS),
+            (Signal::SIGFPE, libc::SIGFPE),
+            (Signal::SIGKILL, libc::SIGKILL),
+            (Signal::SIGSEGV, libc::SIGSEGV),
+        ] {
+            assert_eq!(i32::from(signal.get()), want);
+        }
 
         assert_eq!(Fd::STDIN.get(), u32::try_from(libc::STDIN_FILENO).unwrap());
         assert_eq!(

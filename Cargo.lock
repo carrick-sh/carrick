@@ -114,6 +114,7 @@ dependencies = [
  "carrick-cpu-arm64",
  "carrick-cpu-x86",
  "carrick-elf",
+ "carrick-kernel",
  "carrick-linux-abi",
  "carrick-mem",
  "carrick-sync",
@@ -143,6 +144,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "carrick-kernel-linux"
+version = "0.0.0"
+dependencies = [
+ "carrick-cpu-arm64",
+ "carrick-cpu-x86",
+ "carrick-guest-linux",
+ "carrick-kernel",
+ "carrick-linux-abi",
+ "carrick-wire",
+]
+
+[[package]]
 name = "carrick-kvm"
 version = "0.0.0"
 dependencies = [
@@ -168,6 +181,7 @@ dependencies = [
  "carrick-hvf",
  "carrick-kernel",
  "carrick-kvm",
+ "carrick-linux",
  "carrick-linux-abi",
  "carrick-machine",
  "carrick-mem",
@@ -180,6 +194,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "carrick-linux"
+version = "0.0.0"
+dependencies = [
+ "carrick",
+ "carrick-linux-abi",
 ]
 
 [[package]]

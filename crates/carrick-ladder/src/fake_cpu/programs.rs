@@ -22,6 +22,10 @@ pub enum Step {
     Repeat { back: u64, times: u64 },
     /// Goes so many steps back until the last answer is `n`.
     Until { back: u64, n: u64 },
+    /// Puts it into [`FakeExtra`]'s register.
+    Keep(u64),
+    /// Reads that. It goes where a call's answer would.
+    Kept,
 }
 /// What a step begins with. A call's number is added to the first one.
 const CALL: u64 = 1 << 62;
@@ -29,6 +33,8 @@ const LOAD: u64 = 1 << 63;
 const STORE: u64 = LOAD + 1;
 const REPEAT: u64 = LOAD + 2;
 const UNTIL: u64 = LOAD + 3;
+const KEEP: u64 = LOAD + 4;
+const KEPT: u64 = LOAD + 5;
 impl Step {
     /// How many bytes a step has.
     pub const LEN: u64 = 24;
@@ -43,6 +49,8 @@ impl Step {
             Step::Store(at, what) => [STORE, at, what],
             Step::Repeat { back, times } => [REPEAT, back, times],
             Step::Until { back, n } => [UNTIL, back, n],
+            Step::Keep(what) => [KEEP, what, 0],
+            Step::Kept => [KEPT, 0, 0],
         }
     }
     /// `None` if nobody would write it so.
@@ -53,6 +61,8 @@ impl Step {
             [STORE, at, what] => Step::Store(at, what),
             [REPEAT, back, times] => Step::Repeat { back, times },
             [UNTIL, back, n] => Step::Until { back, n },
+            [KEEP, what, 0] => Step::Keep(what),
+            [KEPT, 0, 0] => Step::Kept,
             _ => return None,
         })
     }
@@ -81,12 +91,30 @@ impl UserRegs for FakeRegs {
     }
 }
 
-/// Every other time it comes back for nothing, as a real CPU does after an interrupt that was only for the CPU
-/// itself.
+/// The one register that a trap leaves as it is, as a real CPU leaves its vector registers and thread pointers.
+/// It belongs to the CPU, so whoever runs there next finds it, whatever thread or program that is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FakeExtra(pub u64);
+impl FakeExtra {
+    /// What is there when a machine starts.
+    pub const LEFT_OVER: u64 = 0xdead_beef;
+}
+pub(super) fn save_extra(out: &mut FakeExtra) {
+    out.0 = machine().cpu(here()).extra.load(Relaxed)
+}
+pub(super) fn load_extra(from: &FakeExtra) {
+    machine().cpu(here()).extra.store(from.0, Relaxed)
+}
+
+/// Every third time it comes back for nothing, as a real CPU does after an interrupt that was only for the CPU
+/// itself. If it were every second time, and two programs took turns, it would always be the same one's.
 pub(super) fn enter_user(regs: &mut FakeRegs) -> Trap {
     let before = machine().cpu(here()).entered.fetch_add(1, Relaxed);
-    if before.is_multiple_of(2) && !wrong!(NobodyComesBackForNothing) {
+    if before.is_multiple_of(3) && !wrong!(NobodyComesBackForNothing) {
         return Trap::Pending;
+    }
+    if wrong!(EveryProgramStartsClean) {
+        load_extra(&FakeExtra::default())
     }
     loop {
         if FakeCpu::cpu().pending.load(SeqCst) != 0 {
@@ -122,6 +150,12 @@ fn step(regs: &mut FakeRegs) -> Result<(), Trap> {
         Step::Repeat { .. } => regs.turns = 0,
         Step::Until { back, n } if regs.call[0] != n => next = before(back),
         Step::Until { .. } => {}
+        Step::Keep(what) => load_extra(&FakeExtra(what)),
+        Step::Kept => {
+            let mut kept = FakeExtra::default();
+            save_extra(&mut kept);
+            regs.call[0] = kept.0
+        }
     }
     regs.pc = next;
     Ok(())

@@ -37,6 +37,10 @@ impl ExitCode {
 pub struct Signal(u8);
 
 impl Signal {
+    pub const SIGILL: Signal = Signal(4);
+    pub const SIGTRAP: Signal = Signal(5);
+    pub const SIGBUS: Signal = Signal(7);
+    pub const SIGFPE: Signal = Signal(8);
     pub const SIGKILL: Signal = Signal(9);
     pub const SIGSEGV: Signal = Signal(11);
 
