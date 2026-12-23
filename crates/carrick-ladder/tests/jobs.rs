@@ -8,11 +8,11 @@ use carrick_kernel::{AllIdle, Cx, Finding, Launch, Personality, Roles, run};
 use carrick_ladder::{
     alone::{alone, stops},
     fake_cpu::{Asked, FakeCpu, Host, Step},
-    hoard::{ENOUGH, Hoard, SIZES, in_pieces},
+    hoard::{ENOUGH, Hoard, SIZES},
     hosted::{
         CODE, DONE, Dice, EXITED, HERE, LEAVE, PAGE, ROOM, Slow, THERE, WAIT, boot, boot_with,
-        code, fill, kill, kill_without_interrupt, launch, launch_as, only_one_is_at, page, refused,
-        short, sorted, stop, stop_beside, took, write, writers,
+        code, fill, in_pieces, kill, kill_without_interrupt, launch, launch_as, only_one_is_at,
+        page, refused, short, sorted, stop, stop_beside, took, write, writers,
     },
     toy::{PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
 };

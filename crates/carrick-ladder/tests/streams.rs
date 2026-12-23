@@ -6,11 +6,10 @@
 use carrick_ladder::{
     alone::{alone, stops},
     fake_cpu::{Asked, Host, Step},
-    hoard::in_pieces,
     hosted::{
         CODE, DONE, Dice, EXITED, HERE, LEAVE, OWN_LINE, PAGE, ROOM, Slow, THERE, WAIT, boot, code,
-        launch, launch_as, only_one_is_at, page, refused, right, sorted, stop, took, write,
-        writers, writers_to,
+        in_pieces, launch, launch_as, only_one_is_at, page, refused, right, sorted, stop, took,
+        write, writers, writers_to,
     },
     toy::{Refusal, START_BESIDE, WRITE_ERROR, WRITE_LINE},
 };

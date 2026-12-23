@@ -1,16 +1,9 @@
 //! Memory that a test has taken, so that nobody else gets it. So whoever allocates fails exactly where the test
-//! wants that. And [memory in pieces](in_pieces), where nobody gets two pages side by side.
-use crate::{
-    fake_cpu::{FakeCpu, Host},
-    hosted::boot_with,
-    toy::Toy,
-};
+//! wants that.
 use carrick_arch::{KernelStack, PAGE};
-use carrick_kernel::{Kinds, Real, drain_here, run};
-use carrick_mem::{Array, Bytes, Counted, NoMemory, Sys};
+use carrick_kernel::drain_here;
+use carrick_mem::{Array, Bytes, Counted, Sys};
 use carrick_sync::{At, Top};
-use carrick_wire::Count;
-use std::mem;
 
 pub struct Hoard<S: Sys> {
     frames: Array<Counted<S>, S>,
@@ -99,36 +92,4 @@ impl<S: Sys> Hoard<S> {
             S::memory().stacks.give(&mut at.lend(), stack)
         }
     }
-}
-
-/// A machine that has run for long may have no two free frames side by side. In this one nobody ever gets every second
-/// frame, so a stream has one page. The only neighbours are where the list of all frames was: 64 KiB, and as much for
-/// each 32 MiB of RAM beyond the first. The control thread needs 64 KiB in one piece, before it asks for a command.
-pub fn in_pieces<const RAM: usize>(cpus: u32) -> Host {
-    type S = Real<FakeCpu>;
-    fn all_in_pieces<const RAM: usize>(
-        kinds: &mut Kinds<S>,
-        at: &mut At<'_, Top>,
-    ) -> Result<(), NoMemory> {
-        let frames = &S::memory().frames;
-        let mut all = Array::<_, S>::new();
-        all.reserve(at, (RAM / PAGE).max(8192))?;
-        while let Ok(frame) = frames.take(at) {
-            all.push(frame).ok().expect("no more than there are")
-        }
-        while let Some(frame) = all.pop() {
-            if frame.frame().0.is_multiple_of(2) {
-                mem::forget(frame);
-                // In the end the host wants all that are out to have come back, and these never do.
-                S::count(Count::FrameBack)
-            }
-        }
-        // The list too, or it goes back when this CPU drains next, and another one may have begun by then.
-        drop(all);
-        drain_here::<S>(&mut at.lend());
-        kinds.add(at, Toy::new(|| ()))
-    }
-    boot_with(cpus, RAM as u64, |record, cpu| {
-        run::<FakeCpu>(record, cpu, all_in_pieces::<RAM>)
-    })
 }
