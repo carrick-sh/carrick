@@ -44,6 +44,10 @@ carrick_wire::mistakes! {
         says "in every program"];
     /// A process without children waits for one, for ever.
     NobodyIsForgotten => ["carrick-ladder a_wait_without_children" says "it is still waiting for the kernel"];
+    /// A parent waits for a child that still runs, and hears that it has none.
+    LivingIsNobody => ["carrick-ladder a_wait_that_comes_first" says "carrick's answers to"];
+    /// A parent waits for one child, and gets the end of another one that ended first.
+    AnyChildWillDo => ["carrick-ladder a_child_that_ends_first" says "carrick's answers to"];
     /// A parent has waited for its child, and nobody gets the child's number again.
     NumberStaysTaken => ["carrick-ladder the_first_child" says "a number is still taken"];
     /// `fstat` says that a program's output and its errors are the same file.

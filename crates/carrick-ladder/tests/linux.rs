@@ -283,6 +283,18 @@ mod carrick {
         let (out, err) = (got.stdout.bytes, got.stderr.bytes);
         is("carrick", case, &out, &err, case.status);
     }
+    /// Each has a machine of its own.
+    pub fn check_alone_on(cpus: u32, cases: Vec<Case>) {
+        alone(move || {
+            for case in &cases {
+                let kernel = System::from_kernel_file(BOTH.clone());
+                let machine = Machine::builder(kernel).cpus(cpus).memory(64 << 20);
+                let machine = machine.start(LIMIT / 2).expect("a machine");
+                runs(&machine, case);
+                stop(machine);
+            }
+        })
+    }
     pub fn check(cases: Vec<Case>) {
         alone(move || {
             let machine = machine();
@@ -940,4 +952,30 @@ fn a_wait_without_children() {
         (wait(-1, 4), EINVAL),
         (wait(i32::MIN, 4), EINVAL),
     ])])
+}
+
+/// Two children end at once, and their parent waits for the first of them, or for the `second`. Then for the other one.
+fn two_children(second: bool) {
+    let [one, other] = if second { [9, 7] } else { [7, 9] };
+    let case = || Case {
+        err: format!("{}\n{}\n", one << 8, other << 8),
+        ..Case::asks([format!("children:7,9,{}", u8::from(second))])
+    };
+    #[cfg(target_os = "linux")]
+    natively::check(&case());
+    #[cfg(any(target_os = "macos", target_arch = "x86_64"))]
+    for cpus in [1, 2] {
+        carrick::check_alone_on(cpus, (0..50).map(|_| case()).collect())
+    }
+}
+/// On one CPU the parent sleeps before either child has taken a step: a fork doesn't give the CPU away.
+#[test]
+fn a_wait_that_comes_first() {
+    two_children(false)
+}
+/// On one CPU the first child has ended by the time that the second one does, because each goes behind whoever waits for
+/// the CPU already.
+#[test]
+fn a_child_that_ends_first() {
+    two_children(true)
 }

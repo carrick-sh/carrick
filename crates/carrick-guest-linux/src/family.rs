@@ -364,11 +364,16 @@ impl<S: Sys> State for Children<S> {
     type Got = Got;
     const NAME: &'static str = "the end of a child";
     fn ready(&self, who: &Who) -> bool {
-        let nobody = self.meant(*who).next().is_none();
+        let nobody = self.meant(*who).next().is_none() || wrong!(LivingIsNobody);
         self.over(*who).is_some() || nobody && !wrong!(NobodyIsForgotten)
     }
     fn take(&mut self, who: &Who) -> Got {
-        match self.over(*who) {
+        let who = if wrong!(AnyChildWillDo) {
+            Who::Any
+        } else {
+            *who
+        };
+        match self.over(who) {
             Some((pid, how)) => {
                 self.all.remove(&pid);
                 Got::Child(pid, how)
