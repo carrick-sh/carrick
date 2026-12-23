@@ -2,7 +2,7 @@
 use crate::{AccessError, Counted, Space, Sys};
 use carrick_arch::{Arch, UserVa};
 use carrick_sync::{At, Current, MayWaitForever};
-use carrick_wire::{Racy, check, must, wrong};
+use carrick_wire::{Count, Racy, check, must, wrong};
 
 /// Bytes in the user half, or none at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +105,9 @@ impl<'s, S: Sys> Transfer<'s, S> {
         let Some(program) = UserVa::new(self.left.start) else {
             return Ok(());
         };
+        if len > 0 {
+            S::count(Count::Copy)
+        }
         let ours = ours.as_ptr().as_ptr();
         let mut copied = len - cpu(program, ours, len);
         if copied < len && !wrong!(ACopyTriesOnce) {
