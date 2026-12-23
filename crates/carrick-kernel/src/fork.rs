@@ -7,10 +7,10 @@
 //! | may it be there at all? | the personality, under its own lock | as above |
 //! | it is in the container, and will run | [`ForkReady::commit`], in the same hold | this step sees it, or the child is there and hears it too |
 //! | its family knows it | the personality, in the same hold | it finds both |
-use crate::{Cx, Process, Roles, Thread, ThreadId};
+use crate::{Begin, Copied, Cx, Extra, Process, Program, Roles, Thread, ThreadId};
 use carrick_arch::Arch;
 use carrick_mem::{NoFork, Ref, Sys, Vacant};
-use carrick_sync::{At, Killed, Spin};
+use carrick_sync::{At, Killed, Locked, Spin};
 use carrick_wire::must;
 
 /// A whole second process that nobody can see, and all the memory that its commit needs.
@@ -47,7 +47,22 @@ impl<'a, S: Sys> Cx<'a, S> {
         child: Roles<S>,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
     ) -> Result<ForkReady<'a, S>, NoFork> {
-        todo!("slice 2, F3")
+        let kernel = self.kernel();
+        let place = Vacant::new(&mut self.at)?;
+        let extra = Ref::new(&mut self.at, &kernel.copies, Copied(Locked::new(Extra(Default::default()))))?;
+        extra.0.with(&mut self.at, |extra, _| S::A::save_extra(&mut extra.0));
+        let space = self.space.duplicate(&mut self.at, &self.me)?;
+        let process = Process::new(child.process, space, self.process().container().clone());
+        let process = Ref::new(&mut self.at, &kernel.processes, process)?;
+        let program = Program { process, role: child.thread };
+        let mut regs = self.regs().clone();
+        change(&mut regs);
+        let id = must(kernel.next_id(&mut self.at), "a fork gets one after a stop too");
+        let thread = Thread::new(kernel, id, kernel.seat(), Some(program), Begin::Copy(regs, extra));
+        let thread = Ref::new(&mut self.at, &kernel.threads, thread)?;
+        let stack = S::memory().stacks.take(&mut self.at)?;
+        thread.keep_stack(&mut self.at, stack);
+        Ok(ForkReady { parent: self.thread(), child: thread, place })
     }
 }
 impl<S: Sys> ForkReady<'_, S> {

@@ -636,8 +636,16 @@ pub(crate) fn hurry<A: Arch>(seat: &Seat, at: &mut At<'_, MembersL>) {
 pub(crate) fn start<A: Arch>(
     at: &mut At<'_, Drain>,
     thread: Ref<Thread<Real<A>>>,
-    mut stack: KernelStack,
+    stack: KernelStack,
 ) {
+    let again = thread.clone();
+    prepare(thread, stack);
+    if !wrong!(NewThreadIsntQueued) {
+        // SAFETY: nobody has queued it before.
+        unsafe { ready::<A>(NonNull::from(again.seat()), at) }
+    }
+}
+pub(crate) fn prepare<A: Arch>(thread: Ref<Thread<Real<A>>>, mut stack: KernelStack) {
     let saved = A::prepare_stack(&mut stack, begin::<A>, 0);
     let thread = thread.into_raw();
     // SAFETY: the count that we have just taken over.
@@ -649,10 +657,6 @@ pub(crate) fn start<A: Arch>(
     seat.saved.set(saved);
     seat.stack.set(Some(stack));
     seat.thread.set(thread.as_ptr().cast());
-    if !wrong!(NewThreadIsntQueued) {
-        // SAFETY: nobody has queued it before.
-        unsafe { ready::<A>(NonNull::from(seat), at) }
-    }
 }
 
 /// The first thing on a new stack. The thread finds itself through this CPU.

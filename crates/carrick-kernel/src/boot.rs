@@ -4,12 +4,12 @@
     reason = "it says that the kernel is there, before there is a lock"
 )]
 use crate::{
-    AllIdle, Begin, Channel, Checker, Ground, Kinds, Owners, Process, Program, Requests, Seat,
+    AllIdle, Begin, Channel, Checker, Container, Ground, Kinds, Owners, Process, Program, Requests, Seat,
     ThisCpu, Thread, ThreadId,
     control::{ROOM, control},
     job::Job,
     random::Random,
-    sched::{Desk, Real, RunQueue, give_way, hurry, start},
+    sched::{Desk, Real, RunQueue, give_way, hurry, prepare, start},
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE};
 use carrick_mem::{Memory, NoMemory, Pool, Ref, Sys};
@@ -105,6 +105,8 @@ pub fn run_with<A: Arch>(
 pub struct Kernel<S: Sys> {
     pub(crate) kinds: Kinds<S>,
     pub(crate) processes: Pool<Process<S>>,
+    pub(crate) containers: Pool<Container<S>>,
+    pub(crate) copies: Pool<crate::Copied<S>>,
     pub(crate) threads: Pool<Thread<S>>,
     pub(crate) jobs: Pool<Job<S>>,
     pub(crate) channels: Pool<Channel<S>>,
@@ -118,6 +120,7 @@ pub struct Kernel<S: Sys> {
 pub(crate) struct Scheduler<S: Sys> {
     seat: fn() -> S::Seat,
     start: fn(&mut At<'_, Drain>, Ref<Thread<S>>, KernelStack),
+    pub(crate) prepare: fn(Ref<Thread<S>>, KernelStack),
     pub(crate) give_way: fn(&mut At<'_, Top>),
     pub(crate) hurry: fn(&S::Seat, &mut At<'_, MembersL>),
     /// For the idle check.
@@ -147,6 +150,8 @@ impl<A: Arch> Kernel<Real<A>> {
         Ok(Kernel {
             kinds: all,
             processes: Pool::listed::<Real<A>, _>(at)?,
+            containers: Pool::listed::<Real<A>, _>(at)?,
+            copies: Pool::new::<Real<A>>(),
             threads: Pool::listed::<Real<A>, _>(at)?,
             jobs: Pool::listed::<Real<A>, _>(at)?,
             channels: Pool::listed::<Real<A>, _>(at)?,
@@ -157,6 +162,7 @@ impl<A: Arch> Kernel<Real<A>> {
                 &Scheduler {
                     seat: Seat::new,
                     start: start::<A>,
+                    prepare: prepare::<A>,
                     give_way: give_way::<A>,
                     hurry: hurry::<A>,
                     has_stack: Seat::has_stack,
@@ -166,6 +172,16 @@ impl<A: Arch> Kernel<Real<A>> {
     }
 }
 impl<S: Sys> Kernel<S> {
+    pub(crate) fn next_id(&self, at: &mut At<'_, Top>) -> Option<ThreadId> {
+        self.last.with(at, |last, _| {
+            let last = last.0.as_mut()?;
+            *last += 1;
+            Some(ThreadId(*last))
+        })
+    }
+    pub(crate) fn seat(&self) -> S::Seat {
+        (self.sched.seat)()
+    }
     /// Fills it with random bytes that nobody else gets.
     pub fn random<H: Level>(&self, at: &mut At<'_, H>, into: &mut [u8]) {
         self.random.fill(at, into)
@@ -190,15 +206,20 @@ impl<S: Sys> Kernel<S> {
             early = Some(stacks.take(at)?)
         }
         let thread = Ref::new(at, &self.threads, thread)?;
+        let place = carrick_mem::Vacant::new(at)?;
         let stack = match early {
             Some(stack) => stack,
             None => stacks.take(at)?,
         };
-        if let Some(program) = &thread.program
-            && let Err(why) = program.process.join(at, thread.clone())
-        {
-            stacks.give(&mut at.lend(), stack);
-            return Err(why);
+        if let Some(program) = &thread.program {
+            thread.keep_stack(at, stack);
+            return program.process.container().census.with(at, |census, at| {
+                if census.ended {
+                    return Err(StartError::Killed);
+                }
+                census.add(at, place, &thread);
+                Ok(())
+            });
         }
         (self.sched.start)(&mut at.lend(), thread, stack);
         Ok(())

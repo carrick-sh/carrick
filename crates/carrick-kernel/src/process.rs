@@ -15,6 +15,7 @@ pub struct Process<S: Sys> {
     pub(crate) members: Gate<Members<S>, MembersL, S>,
     space: Locked<CurrentSpace<S>, ObjectL, S>,
     role: Ref<dyn ProcessRole<S>>,
+    container: Ref<Container<S>>,
 }
 
 /// Why anybody else ends a process. That it has exited or made a mistake, only its own program can say.
@@ -46,6 +47,21 @@ impl<S: Sys> Pooled for Process<S> {
     }
 }
 impl<S: Sys> Process<S> {
+    pub(crate) fn new(role: Ref<dyn ProcessRole<S>>, space: Ref<Space<S>>, container: Ref<Container<S>>) -> Self {
+        Process {
+            members: Gate::new(Members {
+                phase: Phase::Open,
+                load: None,
+                thread: None,
+            }),
+            space: Locked::new(CurrentSpace(Some(space))),
+            role,
+            container,
+        }
+    }
+    pub(crate) fn begin<H: Level>(&self, at: &mut At<'_, H>, thread: Ref<Thread<S>>) {
+        self.members.with(at, |members, _| members.thread = Some(thread))
+    }
     /// Anyone who has a `Ref` may. The first one wins, and its code is 0.
     pub fn end<H: Level>(&self, at: &mut At<'_, H>, why: Kill) {
         let how = match why {
@@ -131,7 +147,9 @@ impl<S: Sys> Process<S> {
             drain_here::<S>(&mut at.lend())
         }
         if !wrong!(ClosedBeforeItsRoleEnds) {
-            drop(self.members.with(&mut at, |members, _| members.close()))
+            let me = self.members.with(&mut at, |members, _| members.close());
+            let me = must(me, "it was in here");
+            self.container.leave(&mut at, me.id(), end)
         }
     }
     /// Waits until the program has loaded, or never will.
@@ -148,7 +166,7 @@ impl<S: Sys> Process<S> {
     }
     /// The one that it's in for life.
     pub fn container(&self) -> &Ref<Container<S>> {
-        todo!("slice 2, F3")
+        &self.container
     }
     /// Waits until the last thread has left.
     pub fn closed(
@@ -171,17 +189,30 @@ impl<S: Sys> Cx<'_, S> {
     /// Ends every other thread of the process, and returns once they have gone. It only fails if the process is
     /// ending.
     pub fn narrow(&mut self) -> Result<Sole, Killed> {
-        todo!("slice 2, F5")
+        let id = self.thread().id();
+        let members = &self.process().members;
+        members.with(&mut self.at, |members, _| if members.phase == Phase::Open { members.phase = Phase::Narrowing(id) });
+        match members.wait(&mut self.at, &self.me, Want::Sole(id), Until::default()) {
+            Ok(Got::Sole(sole)) => Ok(sole),
+            Ok(_) => stop(ANOTHER),
+            Err(Ended::Killed(why)) => Err(why),
+            Err(_) => stop("nothing else ends it"),
+        }
     }
     /// The process's space, this CPU's, and this thread's own change together: the one in [`space`](Cx::space), and
     /// the one that the scheduler reads. No drain point and no sleep comes between, so nothing sees one without
     /// the others.
     pub fn commit_space(&mut self, sole: &Sole, new: Ref<Space<S>>) -> OldSpace<S> {
-        todo!("slice 2, F5")
+        let process = self.process();
+        let first = process.space.with(&mut self.at, |space, _| space.0.replace(new.clone()));
+        let thread = self.thread();
+        let old = self.space.change(thread, &mut self.at, new);
+        drop(first);
+        OldSpace { space: old, loan: None }
     }
     /// The process may have more threads again. A kill that has come since [`narrow`](Cx::narrow) stays.
     pub fn reopen(&mut self, sole: Sole) {
-        todo!("slice 2, F5")
+        self.process().members.with(&mut self.at, |members, _| if members.phase == Phase::Narrowing(sole.0) { members.phase = Phase::Open })
     }
 }
 /// How a process ended that never became its program. Whoever wants to know why asks [`Process::loaded`].
@@ -208,15 +239,9 @@ impl<S: Sys> Kernel<S> {
         let kind = self.kinds.find(what.personality);
         let kind = kind.ok_or(StartError::NoPersonality)?;
         let Roles { process, thread } = kind.admit(at, &what)?;
-        let process = Process {
-            members: Gate::new(Members {
-                phase: Phase::Open,
-                load: None,
-                thread: None,
-            }),
-            space: Locked::new(CurrentSpace(Some(Space::new(at)?))),
-            role: process,
-        };
+        let container = Ref::new(at, &self.containers, Container::new())?;
+        let space = Space::new(at)?;
+        let process = Process::new(process, space, container);
         let process = Ref::new(at, &self.processes, process)?;
         let program = Program {
             process: process.clone(),
@@ -239,7 +264,7 @@ impl<S: Sys> Kernel<S> {
         }
         let mut last = None;
         while let Some(process) = self.processes.after(&mut at.lend(), last.as_ref()) {
-            process.end(at, Kill::Asked);
+            process.container().end(at, Kill::Asked);
             last = Some(process);
             if wrong!(StopEndsOneProgram) {
                 break;

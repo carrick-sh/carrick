@@ -428,6 +428,13 @@ impl<P: Platform> Word<P> {
             "it always may",
         );
     }
+    /// It has never run. It's queued as this CPU opens its last spinlock.
+    ///
+    /// # Safety
+    /// Once for each word, with its thread ready to run, and `_` says that a lock will open.
+    pub unsafe fn begin<L: Spin>(&self, _: &mut At<'_, L>) {
+        self.woken()
+    }
     /// It was asleep, and we have claimed it.
     fn woken(&self) {
         // SAFETY: only one claim wins, so it is on no list. A thread that isn't queued doesn't run,

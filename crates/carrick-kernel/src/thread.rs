@@ -3,11 +3,11 @@ use crate::{
     First, Kernel, Launch, Personality, Process, ThisCpu, ThreadRole, Trouble, drain_here,
     trace::{count, trace},
 };
-use carrick_arch::{Arch, Trap, UserRegs, UserVa};
+use carrick_arch::{Arch, KernelStack, Trap, UserRegs, UserVa};
 use carrick_mem::{AccessError, Pooled, Ref, Space, Sys, UserRange};
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, Current, Drain, Keep, Killed, Law, Level, Locked, MembersL,
-    ObjectL, Top, Word,
+    ObjectL, Spin, Top, Word,
 };
 use carrick_wire::{Count, End, Event, Racy, check, must, wrong};
 use core::{
@@ -44,15 +44,27 @@ pub(crate) enum Begin<S: Sys> {
     Kernel(First<S>),
     /// It loads a program into its new process, and then runs it.
     Load(&'static dyn Personality<S>, Launch<S>),
+    Copy(<S::A as Arch>::Regs, Ref<Copied<S>>),
+}
+pub struct Copied<S: Sys>(pub(crate) Locked<Extra<S>, ObjectL, S>);
+pub(crate) struct Extra<S: Sys>(pub(crate) <S::A as Arch>::Extra);
+impl<S: Sys> Law for Extra<S> {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl<S: Sys> Pooled for Copied<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 /// Here until the thread begins.
-struct NotYet<S: Sys>(Option<Begin<S>>);
+struct NotYet<S: Sys>(Option<Begin<S>>, Option<KernelStack>);
 impl<S: Sys> Law for NotYet<S> {
     /// Nothing waits for it.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> Pooled for Thread<S> {
-    fn last(&mut self, _: &mut At<'_, Drain>) {
+    fn last(&mut self, at: &mut At<'_, Drain>) {
+        if let Some(stack) = self.begin.with(at, |begin, _| begin.1.take()) {
+            S::memory().stacks.give(at, stack)
+        }
         check(
             self.space.load(Relaxed).is_null(),
             "a thread went and kept its space",
@@ -72,7 +84,7 @@ impl<S: Sys> Thread<S> {
             word: Word::new(seat),
             kernel,
             program,
-            begin: Locked::new(NotYet(Some(begin))),
+            begin: Locked::new(NotYet(Some(begin), None)),
             space: S::Ptr::new(null_mut()),
         }
     }
@@ -116,6 +128,21 @@ impl<S: Sys> Thread<S> {
             Begin::Load(kind, what) => {
                 let program = must(this.program.as_ref(), "a thread loads, and has no process");
                 Self::run_program(this, at, me, program, kind, what);
+            }
+            Begin::Copy(mut regs, extra) => {
+                let program = must(this.program.as_ref(), "a thread loads, and has no process");
+                let mut cx = Cx {
+                    space: ActiveSpace::enter(this, &mut at, &program.process),
+                    at,
+                    me,
+                    thread: this,
+                    program,
+                    regs: &mut regs,
+                };
+                extra.0.with(&mut cx.at, |extra, _| S::A::load_extra(&extra.0));
+                drop(extra);
+                cx.run();
+                cx.leave()
             }
         }
     }
@@ -184,6 +211,26 @@ impl<S: Sys> Deref for ActiveSpace<S> {
     }
 }
 
+impl<S: Sys> ActiveSpace<S> {
+    pub(crate) fn change(&mut self, thread: &Thread<S>, at: &mut At<'_, Top>, new: Ref<Space<S>>) -> Ref<Space<S>> {
+        let new = new.into_raw();
+        thread.space.store(new.as_ptr(), Relaxed);
+        let (cpu, _) = ThisCpu::here(at);
+        // SAFETY: as in `enter`.
+        unsafe {
+            cpu.enter(new);
+            core::mem::replace(&mut self.space, Ref::from_raw(new))
+        }
+    }
+}
+impl<S: Sys> Thread<S> {
+    pub(crate) fn keep_stack(&self, at: &mut At<'_, Top>, stack: KernelStack) {
+        self.begin.with(at, |begin, _| begin.1 = Some(stack))
+    }
+    pub(crate) fn take_stack<H: Level>(&self, at: &mut At<'_, H>) -> Option<KernelStack> {
+        self.begin.with(at, |begin, _| begin.1.take())
+    }
+}
 /// A thread in the kernel, on behalf of its program. The token, the thread and its space are fields,
 /// so that one call can borrow all three: `out.write(&mut cx.at, &cx.me, &mut from, ..)`, where
 /// `from` is a copy out of `cx.space`.
@@ -218,16 +265,21 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// The program's vector state and its thread pointer. They are in the CPU while it's in the kernel, and not in
     /// [`regs`](Cx::regs).
     pub fn extra(&mut self, change: impl FnOnce(&mut <S::A as Arch>::Extra)) {
-        todo!("slice 2, F3")
+        let mut extra = Default::default();
+        S::A::save_extra(&mut extra);
+        change(&mut extra);
+        S::A::load_extra(&extra)
     }
     /// Behind everybody who is ready. Returns at once if nobody is. It doesn't look for a kill, because whoever
     /// goes back to its program does.
     pub fn give_way(&mut self) {
-        todo!("slice 2, F3")
+        (self.kernel().sched.give_way)(&mut self.at)
     }
     /// For long loops. A drain point, then [`give_way`](Cx::give_way), and then a look for a kill.
     pub fn breathe(&mut self) -> Result<(), Killed> {
-        todo!("slice 2, F3")
+        drain_here::<S>(&mut self.at.lend());
+        self.give_way();
+        self.me.word().alive()
     }
     /// The program runs, and whatever stops it is seen to, until its process has ended.
     fn run(&mut self) {
@@ -351,5 +403,12 @@ impl<S: Sys> Exiting<'_, S> {
     /// Uses a reserve of frames that nothing else can. Returns how many bytes were *not* written.
     pub fn put(&mut self, to: UserRange, from: &Racy<'_>) -> usize {
         todo!("slice 4: exit's reserve")
+    }
+}
+impl<S: Sys> Thread<S> {
+    pub(crate) fn start_soon<L: Spin>(this: &Ref<Self>, at: &mut At<'_, L>, stack: KernelStack) {
+        (this.kernel.sched.prepare)(this.clone(), stack);
+        // SAFETY: once, and just prepared.
+        unsafe { this.word.begin(at) }
     }
 }
