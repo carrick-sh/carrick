@@ -107,6 +107,10 @@ mod for_tests {
         NextReadLate,
         /// Nobody interrupts a thread in user mode.
         NoNudge,
+        /// The interrupt comes before what it is about. Not in this crate: a kernel's `nudge`.
+        NudgeCarriesNothing,
+        /// The thread runs before what it was queued for is there. A kernel's `queue`.
+        QueueCarriesNothing,
         /// Opening the last lock doesn't queue the threads that were woken under it.
         WokenNeverQueued,
         /// The clock's next deadline is that of the first in its queue, which came first.
