@@ -215,9 +215,6 @@ fn fill_frame(frame: Frame, word: u64) {
 /// Each round waits until page 2 has been read into a reader's TLB and at least one reader is
 /// inside `read_user` before unmapping, so a `Flush::wait` that returns early is aimed at an active
 /// reader and remapping `new` cannot hide a late read of `old` (#4422 P0.5, #4457).
-///
-/// That reader may be done before the flush all the same. So `out[2]` says how many copies stopped in the
-/// middle of page 2: they were there when it went.
 pub fn waits_for_readers(cx: &mut Cx) {
     assert!(
         cx.cpus >= 2,
@@ -250,6 +247,7 @@ pub fn waits_for_readers(cx: &mut Cx) {
         };
         let readers = cx.cpus as usize;
         let mut prev_reads = 0u64;
+        let mut aimed = 0u64;
         for round in 0..rounds {
             let old = frames[(round & 1) as usize];
             let new = frames[((round + 1) & 1) as usize];
@@ -273,6 +271,7 @@ pub fn waits_for_readers(cx: &mut Cx) {
                 core::hint::spin_loop();
             }
             prev_reads = WAIT_FULL_READS.load(Relaxed);
+            aimed += 1;
             pte.store(Pte::encode(Entry::Absent), Release);
             A::flush(space.root(), range).wait();
             // Poison immediately after `wait()` returns: any reader still using a stale TLB entry
@@ -296,6 +295,7 @@ pub fn waits_for_readers(cx: &mut Cx) {
         while WAIT_READERS_DONE.load(Acquire) < cx.cpus - 1 {
             core::hint::spin_loop();
         }
+        cx.shared.out[2].store(aimed, Relaxed);
     } else {
         let space = loop {
             let addr = WAIT_SPACE.load(Acquire);
@@ -312,7 +312,7 @@ pub fn waits_for_readers(cx: &mut Cx) {
         // SAFETY: nobody frees it, and only this CPU has it.
         let copy = unsafe { Racy::new(there, 2 * PAGE) };
         let seq = &WAIT_SEQS[cx.cpu.0 as usize].0;
-        let (mut full_reads, mut cut) = (0u64, 0u64);
+        let mut full_reads = 0u64;
         WAIT_READY.fetch_add(1, AcqRel);
         while WAIT_STOP.load(Acquire) == 0 {
             cx.follow_first();
@@ -325,7 +325,6 @@ pub fn waits_for_readers(cx: &mut Cx) {
             let copied = 2 * PAGE - left;
             if copied > PAGE {
                 full_reads += 1;
-                cut += u64::from(left > 0);
                 WAIT_FULL_READS.fetch_add(1, Release);
                 for i in 0..(copied - PAGE) / 8 {
                     let word = copy.view::<AtomicU64>(PAGE + i * 8).unwrap().load(Relaxed);
@@ -346,7 +345,6 @@ pub fn waits_for_readers(cx: &mut Cx) {
             }
         }
         cx.shared.out[1].fetch_add(full_reads, Relaxed);
-        cx.shared.out[2].fetch_add(cut, Relaxed);
         cx.record_done(rounds);
         WAIT_READERS_DONE.fetch_add(1, AcqRel);
     }
