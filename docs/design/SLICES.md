@@ -878,7 +878,7 @@ It takes the place of `crates/carrick-ladder/src/fake_cpu.rs`, whose bodies are 
 |---|---|---|---|
 | **1.1a** (D) | `alone.rs`, `fake_cpu/mod.rs` | The process for each test, the machine and its RAM, `Fake`, which is T3a's `OneEach` on this CPU, `cpu`, `window`, `now`, `idle`, `wake`, `alarm`, `map_stack`, `stack_at` | `the_drain_list_follows_the_cpu`, `idle_returns_for_a_wake_that_came_first`, `a_seat_may_go_before_queue_returns` (under Miri too), `a_stop_fails_its_own_test_only` |
 | **1.1c** (D) | `fake_cpu/{memory,programs}.rs` | Page tables, translations, flushes, user copies, `Step` and `enter_user` | `a_stale_translation_is_used_until_the_flush`, `a_flush_is_for_what_changed_before_it`, `a_cpu_may_look_before_a_page_is_used`, `nobody_is_left_in_an_old_page`, `a_copy_stops_at_a_hole`, `a_write_needs_the_right_to_write`, `a_page_that_may_not_run_faults` |
-| **1.1d** (D) | `fake_cpu/threads.rs` | `switch`, `prepare_stack`, `FakeCpu::boot`, `halt` | `two_cpus_switch_threads`, `a_stack_lives_twice` |
+| **1.1d** (D) | `fake_cpu/threads.rs` | `switch`, `prepare_stack`, `FakeCpu::boot`, `halt`, and the register that `Extra` is | `two_cpus_switch_threads`, `a_stack_lives_twice`, `a_crash_after_a_halt_counts`, `whatever_isnt_done_is_the_result`, `a_register_stays_until_the_kernel_loads_another` |
 
 ```rust
 // alone.rs. A process for each test. 1.6b uses it too
@@ -895,9 +895,10 @@ pub struct Setup { pub cpus: u32, pub ram: u64, pub drain: Errands }
 impl Fake { pub fn run(setup: Setup, cpu: impl Fn(CpuId, &mut At<'_, Top>, &Current<'_, Fake>) + Sync) -> &'static Machine; }
 impl Machine { pub fn ram(&self) -> &GuestRam; }
 impl FakeCpu { pub fn boot(setup: Setup, main: fn(&'static BootRecord, CpuId) -> !) -> (HaltCode, &'static BootRecord); }   // as a CPU leaf does
-pub enum Step { Call([u64; 3]), Load(u64), Store(u64, u64), Repeat { back: u64, times: u64 }, Until { back: u64, n: u64 } }
+pub enum Step { Call([u64; 3]), Load(u64), Store(u64, u64), Repeat { back: u64, times: u64 }, Until { back: u64, n: u64 }, Keep(u64), Kept }
 impl Step { pub const fn words(self) -> [u64; 3];  pub const fn read(words: [u64; 3]) -> Option<Step>; }
 pub struct FakeRegs { pub pc: u64, pub sp: u64, pub call: [u64; 3], pub turns: u64 }
+pub struct FakeExtra(pub u64);                                        // each CPU has one such register, and only `load_extra` and `Step::Keep` change it
 ```
 
 **One machine for each process.** The kernel hands out `&'static` references into its memory. So the machine is never freed, its host threads never end, and a kernel that stops ends the process. In a process of its own, none of that can hurt another test, and two tests can't see each other's counts. This is what the models do already, and the ladder will. *Miri can't start processes:* there `alone` runs the test itself, and we ask for one test at a time.
@@ -915,8 +916,11 @@ pub struct FakeRegs { pub pc: u64, pub sp: u64, pub call: [u64; 3], pub turns: u
 - **RAM is a `GuestRam`,** 2 MiB blocks from 4 GiB on. So a test's host side uses the same code as the real one. `window` is a sum. Page tables are real four-level ones in there: bit 0 says that there is something, bit 1 a table, bit 2 may write, bit 3 may run, and the frame's number starts at bit 12.
 - **A CPU finds the oldest entry that it may still have.** A real one may look at any entry at any time, and keep it. So there is a copy of the tables beside RAM, with what CPUs find. A new entry gets there when somebody publishes it. One that has changed gets there after a flush, as it was *when the flush began*. So a flush that is missing, that begins before the entries change, or that nobody waits for, always shows. Before a new entry is published, every second one that a CPU meets is there already.
 - **A kernel stack is a host thread that never ends.** `switch` gives the CPU to the other one and parks this one. When `prepare_stack` gets a stack for the second time, its host thread is still parked in its last `switch`, and starts the new life from there. So its host stack grows a little with each life. Give it 64 MiB of address space, and stop with a clear word before it runs out.
-- **`map_stack`** gives 16 KiB from an area beside RAM. The host thread doesn't run on it, so nothing wears the pattern off but the test that wants to.
-- **A user program is a list of `Step`s** of three words each. A first word below 2⁶³ is a system call, and the numbers above are the CPU's own. Every other time, `enter_user` comes back with `Pending` for nothing, as x86-64 does after a flush interrupt. Otherwise it looks at `pending` first. Then it reads the next step through the tables, from a page that must be executable, else it's a `PageFault` or `OutOfReach`. `Load` and `Store` fault as an instruction would. A step that isn't one is `Undefined`.
+- **`boot` returns once every CPU has come to rest:** at least one has halted, and each of the others has too, or sleeps and has nothing left to do. A CPU that stops until then stops the test. Whatever a CPU said that isn't `DONE` is the result, in whatever order they said it.
+- **A switch leaves `Extra` as it is,** and so does a trap. The next program finds what the last one left there, until the kernel loads something else.
+- **A second has 24 million ticks,** so that nobody takes a tick for a nanosecond.
+- **`map_stack`** gives 16 KiB from an area beside RAM. The host thread doesn't run on it, so nothing wears the pattern off but the test that wants to, and `prepare_stack`, which leaves 96 bytes at the end as arm64 does.
+- **A user program is a list of `Step`s** of three words each. A first word below 2⁶³ is a system call, and the numbers above are the CPU's own. Every third time, `enter_user` comes back with `Pending` for nothing, as x86-64 does after a flush interrupt. Otherwise it looks at `pending` first. Then it reads the next step through the tables, from a page that must be executable, else it's a `PageFault` or `OutOfReach`. `Load` and `Store` fault as an instruction would. A step that isn't one is `Undefined`.
 - **`write_user` and `user_u32`** need `Rights::write` to write, and stop at the first byte that is refused.
 
 ### 1.1b and 1.1e `carrick-mem`
