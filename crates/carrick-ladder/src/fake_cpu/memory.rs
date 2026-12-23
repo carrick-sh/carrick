@@ -1,23 +1,31 @@
 //! What a page table means to a fake CPU.
 //!
-//! The tables are real ones in the machine's RAM: four levels of 512 entries. A CPU remembers every
-//! translation that it has used, and never forgets one by itself. Only a flush that was waited for takes
-//! them out. So a flush that is missing, or that nobody waits for, always shows. Some real CPUs also keep
-//! the old rights when only a right was added, so this one does.
+//! The tables are real ones in the machine's RAM: four levels of 512 entries. But a CPU doesn't find what they
+//! say now. **It finds the oldest that the contract allows,** because a real CPU may look at any entry of a
+//! space at any time, long before a program uses the page, and keep what it saw:
 //!
-//! It also remembers that nothing was at a page, until somebody publishes what they have put there. And a
-//! program runs what was in its frame when somebody last published that as code. Real CPUs do both only for
-//! a moment, or not at all.
+//! - *An entry that has changed* stays the old one until somebody has waited for a flush. After that a CPU has
+//!   what was there when the flush began, because it may have looked again at once.
+//! - *An entry that is new* counts once somebody has published it. Until then a CPU may have seen it or not. So
+//!   of those that it meets, the first isn't there, the second is, and so on.
+//!
+//! So a flush that is missing, that begins too early, or that nobody waits for, always shows. What a real CPU
+//! may do as well, and this one never does: forget an entry by itself.
+//!
+//! For all that there's a copy of the tables beside RAM, which has what a CPU finds. And a program runs what was
+//! in its frame when somebody last published that as code.
 use super::{FakeCpu, here, machine};
 use carrick_arch::*;
+use carrick_machine::GuestRam;
 use carrick_wire::{Racy, check, index, wrong};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    ops::Range,
     ptr::NonNull,
     sync::{
         MutexGuard,
         atomic::{
-            AtomicU32, AtomicU64,
+            AtomicBool, AtomicU32, AtomicU64,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
     },
@@ -31,6 +39,8 @@ const TABLE: u64 = 2;
 const WRITE: u64 = 4;
 const RUN: u64 = 8;
 const FRAME: u32 = 12;
+/// In a first table, for whatever isn't the program's.
+const KERNELS: u64 = 1 << 63;
 impl PteFormat for FakePte {
     fn encode(entry: Entry) -> u64 {
         let (frame, bits) = match entry {
@@ -55,37 +65,170 @@ impl PteFormat for FakePte {
                     execute: bits & RUN != 0,
                 },
             ),
+            _ if raw == KERNELS => panic!("this entry is the kernel's, and no program's"),
             _ => panic!("nobody wrote {raw:#x} as a page-table entry"),
         }
     }
 }
 
-/// A space's first table, and a number that no other space ever has. So what a CPU remembers of a space
-/// that is gone never fits a new one.
+const ENTRIES: usize = PAGE / 8;
+/// So many entries of a first table are the program's.
+const PROGRAMS: usize = index(UserVa::END / PAGE as u64 / (ENTRIES as u64).pow(3)) + 1;
+
+/// No other space ever has the same number. So what a CPU remembers of one that is gone never fits a new one.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SpaceId(u64);
+/// A program's page, by number.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Page(u64);
+impl Page {
+    fn of(at: u64) -> Page {
+        Page(at / PAGE as u64)
+    }
+    /// Where its entry is in a table of this level.
+    fn place(self, level: u32) -> usize {
+        index(self.0 / (ENTRIES as u64).pow(level)) % ENTRIES
+    }
+}
+
 pub struct FakeRoot {
     table: Frame,
-    space: u64,
+    space: SpaceId,
+    /// Some CPU has had it, and [`Spaces`] knows.
+    used: AtomicBool,
 }
 impl Drop for FakeRoot {
     fn drop(&mut self) {
+        let mut spaces = spaces();
+        // Its tables have to be there still, because a CPU could look until now.
+        each_page(self.table, |_, _, _| {});
+        spaces.there.remove(&self.space);
+        drop(spaces);
         for cpu in &machine().cpus {
             let mut user = lock(cpu);
             let gone = user.active.is_none_or(|(_, space)| space != self.space);
             assert!(gone, "a space goes while CPU {} uses it", cpu.head.id.0);
             user.known.retain(|(space, _), _| *space != self.space);
-            user.nothing.retain(|(space, _), _| *space != self.space);
+            user.nothing.retain(|(space, _)| *space != self.space);
         }
+    }
+}
+
+/// All spaces that there are. Whoever changes what CPUs find in their tables has this lock. Whoever only looks
+/// doesn't, so that two CPUs that look don't hear of each other.
+#[derive(Default)]
+pub(super) struct Spaces {
+    there: HashMap<SpaceId, Space>,
+    /// How many flushes have begun.
+    flushes: u64,
+}
+struct Space {
+    first: Frame,
+    /// Before any CPU has had it, nobody can have seen an entry, and nobody needs a flush.
+    used: bool,
+    /// The number of the last flush for each page.
+    flushed: HashMap<Page, u64>,
+}
+fn spaces() -> MutexGuard<'static, Spaces> {
+    machine().spaces.lock().expect("a panic ends the process")
+}
+impl Spaces {
+    /// It can't tell which CPU wrote an entry, so it publishes them all.
+    fn publish(&self) {
+        for space in self.there.values() {
+            each_page(space.first, |_, now, found| {
+                if found.load(Relaxed) == 0 || !space.used {
+                    found.store(now, Release)
+                }
+            })
+        }
+    }
+}
+
+/// Where a table is.
+fn in_ram(table: Frame) -> &'static [AtomicU64; ENTRIES] {
+    // SAFETY: a whole frame, there for ever, and all uses of an entry are atomic.
+    unsafe { FakeCpu::window(table).cast().as_ref() }
+}
+/// Where its copy is.
+fn as_found(table: Frame) -> &'static [AtomicU64; ENTRIES] {
+    // SAFETY: as above.
+    unsafe { beside(machine().found(), table).cast().as_ref() }
+}
+/// `frame`'s place in what is as long as RAM.
+fn beside(area: &GuestRam, frame: Frame) -> NonNull<u8> {
+    let at = FakeCpu::window(frame).addr().get() - machine().ram().mapping().0.addr().get();
+    // SAFETY: as long as RAM, where the frame is.
+    unsafe { area.mapping().0.add(at) }
+}
+/// Gives `each` what the entry of every page says now, and what CPUs find instead, but for those where both say
+/// nothing. CPUs find every table that there is from now on. The caller has [`spaces`].
+fn each_page(first: Frame, mut each: impl FnMut(Page, u64, &AtomicU64)) {
+    let mut todo = vec![(3, 0, first)];
+    while let Some((level, start, table)) = todo.pop() {
+        let programs = if level == 3 { PROGRAMS } else { ENTRIES };
+        let both = in_ram(table).iter().zip(as_found(table)).take(programs);
+        for (n, (now, found)) in (start..).zip(both) {
+            let (now, old) = (now.load(Acquire), found.load(Relaxed));
+            if (now, old) == (0, 0) {
+                continue;
+            }
+            if level == 0 {
+                each(Page(n), now, found);
+                continue;
+            }
+            let Entry::Table(next) = FakePte::decode(now) else {
+                panic!("a table is gone, and its space is still there")
+            };
+            if old == 0 {
+                // It may be left from another space's table.
+                as_found(next)
+                    .iter()
+                    .for_each(|entry| entry.store(0, Relaxed));
+                found.store(now, Release)
+            }
+            todo.push((level - 1, n * ENTRIES as u64, next))
+        }
+    }
+}
+/// The entry for `page` in tables that lie at `at`. `None` if a table is missing on the way.
+fn entry(
+    first: Frame,
+    page: Page,
+    at: fn(Frame) -> &'static [AtomicU64; ENTRIES],
+) -> Option<&'static AtomicU64> {
+    let mut table = first;
+    for level in [3, 2, 1] {
+        table = match FakePte::decode(at(table)[page.place(level)].load(Acquire)) {
+            Entry::Table(next) => next,
+            Entry::Absent => return None,
+            Entry::Page(..) => panic!("a page is where a table should be"),
+        }
+    }
+    Some(&at(table)[page.place(0)])
+}
+fn look_up(
+    first: Frame,
+    page: Page,
+    at: fn(Frame) -> &'static [AtomicU64; ENTRIES],
+) -> Option<(Frame, Rights)> {
+    match FakePte::decode(entry(first, page, at)?.load(Acquire)) {
+        Entry::Page(frame, rights) => Some((frame, rights)),
+        Entry::Absent => None,
+        Entry::Table(_) => panic!("a table is where a page should be"),
     }
 }
 
 /// What a CPU knows about programs' memory.
 #[derive(Default)]
 pub(super) struct User {
-    active: Option<(Frame, u64)>,
-    /// By the space's number and the page's.
-    known: HashMap<(u64, u64), (Frame, Rights)>,
-    /// Where nothing was, and how often somebody had published anything when it looked.
-    nothing: HashMap<(u64, u64), u64>,
+    active: Option<(Frame, SpaceId)>,
+    /// What it has used. Until a flush it finds nothing else there anyway, unless nobody has published it.
+    known: HashMap<(SpaceId, Page), (Frame, Rights)>,
+    /// Where it has found nothing. It goes on like that until somebody publishes what is there.
+    nothing: HashSet<(SpaceId, Page)>,
+    /// The last entry that it met before anybody had published it wasn't there. The next one is.
+    refused: bool,
 }
 fn lock(cpu: &super::One) -> MutexGuard<'_, User> {
     cpu.user.lock().expect("a panic ends the process")
@@ -95,7 +238,7 @@ impl User {
     fn find(&mut self, at: u64, access: Access) -> Result<Frame, Refused> {
         let (first, space) = self.active.ok_or(Refused)?;
         UserVa::new(at).ok_or(Refused)?;
-        let which = (space, at / PAGE as u64);
+        let which = (space, Page::of(at));
         let known = self.known.get(&which).copied();
         let known = known.filter(|_| !wrong!(NothingIsRemembered));
         let found = known.or_else(|| self.look(first, which));
@@ -108,41 +251,30 @@ impl User {
         if may { Ok(frame) } else { Err(Refused) }
     }
     /// At a page that it doesn't know.
-    fn look(&mut self, first: Frame, which: (u64, u64)) -> Option<(Frame, Rights)> {
-        // Before it looks. If somebody publishes in between, it looks again the next time.
-        let published = machine().published.load(Acquire);
-        if self.nothing.get(&which) == Some(&published) && !wrong!(AnEmptyEntryIsReadAgain) {
-            return None;
-        }
-        let found = look_up(first, which.1);
+    fn look(&mut self, first: Frame, which: (SpaceId, Page)) -> Option<(Frame, Rights)> {
+        let now = || look_up(first, which.1, in_ram);
+        let found = if wrong!(NothingIsRemembered) || wrong!(NobodyLooksAhead) {
+            now()
+        } else {
+            look_up(first, which.1, as_found).or_else(|| self.too_early(which, now()))
+        };
         match found {
             Some(found) => drop(self.known.insert(which, found)),
-            None => drop(self.nothing.insert(which, published)),
+            None => drop(self.nothing.insert(which)),
         }
         found
     }
-}
-/// What the tables say now.
-fn look_up(first: Frame, page: u64) -> Option<(Frame, Rights)> {
-    const ENTRIES: u64 = (PAGE / 8) as u64;
-    let entry = |table: Frame, level: u32| {
-        let n = index(page / ENTRIES.pow(level) % ENTRIES);
-        // SAFETY: inside the table's frame, and all uses of an entry are atomic.
-        let raw = unsafe { FakeCpu::window(table).cast::<AtomicU64>().add(n).as_ref() };
-        FakePte::decode(raw.load(Acquire))
-    };
-    let mut table = first;
-    for level in [3, 2, 1] {
-        table = match entry(table, level) {
-            Entry::Table(next) => next,
-            Entry::Absent => return None,
-            Entry::Page(..) => panic!("a page is where a table should be"),
+    /// There may be something that nobody has published. Whether this CPU sees that is up to the CPU.
+    fn too_early<T>(&mut self, which: (SpaceId, Page), new: Option<T>) -> Option<T> {
+        if wrong!(AnEmptyEntryIsReadAgain) {
+            return new;
         }
-    }
-    match entry(table, 0) {
-        Entry::Page(frame, rights) => Some((frame, rights)),
-        Entry::Absent => None,
-        Entry::Table(_) => panic!("a table is where a page should be"),
+        if self.nothing.contains(&which) || wrong!(NothingIsThereTooEarly) {
+            return None;
+        }
+        let new = new?;
+        self.refused = !self.refused;
+        (!self.refused).then_some(new)
     }
 }
 
@@ -158,55 +290,125 @@ pub(super) fn reach<R>(
     let mut user = lock(machine().cpu(here()));
     let frame = user.find(at, access)?;
     let start = if access == Access::Execute && !wrong!(NewCodeRunsAtOnce) {
-        code_of(frame)
+        beside(machine().code(), frame)
     } else {
         FakeCpu::window(frame)
     };
-    // SAFETY: inside the frame. It stays mapped, and a program's page is never plain bytes to anybody.
-    Ok(f(unsafe { Racy::new(start.add(within), len) }))
+    // SAFETY: inside the frame, which stays mapped. That a program's page is never plain bytes to anybody is the
+    // kernel's to keep. If it gives a page away too early, this is a data race in the test's own process.
+    let there = unsafe { Racy::new(start.add(within), len) };
+    #[cfg(carrick_planted)]
+    if wrong!(ThePageIsLetGoTooEarly) {
+        // It is so slow then that the page is somebody else's before it goes on.
+        drop(user);
+        let first = there.view::<AtomicU64>(0).expect("a whole page");
+        let before = first.load(Acquire);
+        while first.load(Acquire) == before {
+            std::thread::yield_now()
+        }
+    }
+    Ok(f(there))
 }
 
 /// # Safety
 /// As [`Arch::new_root`].
 pub(super) unsafe fn new_root(table: Frame) -> FakeRoot {
     static SPACES: AtomicU64 = AtomicU64::new(0);
+    let space = SpaceId(SPACES.fetch_add(1, Relaxed));
+    let (kernels, found) = (in_ram(table).iter().skip(PROGRAMS), as_found(table));
+    if !wrong!(TheKernelsPartIsEmpty) {
+        kernels.for_each(|entry| entry.store(KERNELS, Relaxed));
+    }
+    found.iter().for_each(|entry| entry.store(0, Relaxed));
+    let new = Space {
+        first: table,
+        used: false,
+        flushed: HashMap::new(),
+    };
+    spaces().there.insert(space, new);
     FakeRoot {
         table,
-        space: SPACES.fetch_add(1, Relaxed),
+        space,
+        used: AtomicBool::new(false),
     }
 }
 /// # Safety
 /// As [`Arch::activate`].
 pub(super) unsafe fn activate(root: &FakeRoot) {
+    // Only the first time, so that it doesn't tell a CPU what others have done.
+    if !root.used.load(Relaxed) {
+        let mut spaces = spaces();
+        let space = spaces.there.get_mut(&root.space);
+        space.expect("it has a root").used = true;
+        root.used.store(true, Relaxed)
+    }
     lock(machine().cpu(here())).active = Some((root.table, root.space))
 }
 pub(super) fn activate_kernel() {
     lock(machine().cpu(here())).active = None
 }
 
+/// Every CPU has been told to flush, and has looked at the entries again at once.
 pub struct FakeFlush {
-    space: u64,
-    range: VaRange,
+    space: SpaceId,
+    pages: Range<u64>,
+    number: u64,
+    /// What was there.
+    seen: Vec<(Page, u64)>,
 }
 pub(super) fn flush(root: &FakeRoot, range: VaRange) -> FakeFlush {
-    FakeFlush {
+    let mut spaces = spaces();
+    spaces.publish();
+    spaces.flushes += 1;
+    let start = Page::of(range.start.get()).0;
+    let mut flush = FakeFlush {
         space: root.space,
-        range,
+        pages: start..start + range.pages.0 as u64,
+        number: spaces.flushes,
+        seen: Vec::new(),
+    };
+    flush.look(root.table);
+    flush
+}
+impl FakeFlush {
+    fn look(&mut self, first: Frame) {
+        self.seen.clear();
+        each_page(first, |page, now, _| {
+            if self.pages.contains(&page.0) {
+                self.seen.push((page, now))
+            }
+        })
     }
 }
 impl Flush for FakeFlush {
-    /// Whatever a CPU was doing with an old translation is over once we have had its lock.
-    fn wait(self) {
-        let start = self.range.start.get() / PAGE as u64;
-        let pages = start..start + self.range.pages.0 as u64;
+    fn wait(mut self) {
+        let mut spaces = spaces();
+        if let Some(space) = spaces.there.get_mut(&self.space) {
+            if wrong!(AFlushLooksWhenItIsOver) {
+                self.look(space.first)
+            }
+            for (page, was) in self.seen {
+                let last = space.flushed.entry(page).or_default();
+                // Whoever has waited for a later one has nothing from before that.
+                if *last < self.number || wrong!(AnOldFlushBringsItBack) {
+                    *last = self.number;
+                    let found = entry(space.first, page, as_found);
+                    found.expect("it had a table").store(was, Release)
+                }
+            }
+        }
+        drop(spaces);
+        // Only now, or a CPU could find the old entry once more. And whatever one was doing with that is over
+        // once we have had its lock.
         for cpu in &machine().cpus {
             if wrong!(FlushForgetsTheOthers) && cpu.head.id != here() {
                 continue;
             }
-            let old = |(space, page): &(u64, u64)| *space == self.space && pages.contains(page);
+            let old = |(space, page): &(SpaceId, Page)| {
+                *space == self.space && self.pages.contains(&page.0)
+            };
             lock(cpu).known.retain(|which, _| !old(which));
         }
-        publish_entries()
     }
 }
 
@@ -217,22 +419,16 @@ pub(super) unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize {
     // SAFETY: the caller's.
     unsafe { copy(from, to, len, Access::Read, read) }
 }
-/// This orders whoever looks after us, and not the other way round.
+/// Whoever looks after this sees what we did before. Two CPUs that publish hear of each other too, which is
+/// more than they may count on.
 pub(super) fn publish_entries() {
-    machine().published.fetch_add(1, Release);
+    spaces().publish()
 }
 /// Whoever runs it finds out in the page table, and that orders the two.
 pub(super) fn publish_code(frame: Frame) {
     // SAFETY: a whole frame each, there for ever, and nobody has a reference to plain bytes in them.
     let page = |at| unsafe { Racy::new(at, PAGE) };
-    page(FakeCpu::window(frame)).move_to(&page(code_of(frame)))
-}
-/// What a program finds in `frame` if it runs that.
-fn code_of(frame: Frame) -> NonNull<u8> {
-    let (ram, code) = (machine().ram(), machine().code());
-    let at = FakeCpu::window(frame).addr().get() - ram.mapping().0.addr().get();
-    // SAFETY: as long as RAM, where the frame is.
-    unsafe { code.mapping().0.add(at) }
+    page(FakeCpu::window(frame)).move_to(&page(beside(machine().code(), frame)))
 }
 /// # Safety
 /// As [`Arch::write_user`].

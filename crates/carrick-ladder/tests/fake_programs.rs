@@ -12,8 +12,9 @@ use std::{
     mem,
     sync::{
         Barrier, Mutex, OnceLock,
-        atomic::{AtomicU32, AtomicU64, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
     },
+    thread,
 };
 
 const fn setup(cpus: u32) -> Setup {
@@ -67,7 +68,12 @@ impl Space {
         // SAFETY: the tables are there for ever, and the tests keep the root.
         unsafe { FakeCpu::activate(&self.root) }
     }
-    /// Without a flush.
+    /// A new entry, for everybody.
+    fn show(&self, at: &mut At<'_, Top>, va: UserVa, to: Entry) {
+        self.map(at, va, to);
+        FakeCpu::publish_entries()
+    }
+    /// Only writes it.
     fn map(&self, at: &mut At<'_, Top>, va: UserVa, to: Entry) {
         let mut table = self.first;
         for level in [3, 2, 1, 0] {
@@ -98,6 +104,15 @@ impl Space {
 fn load(at: UserVa) -> Result<u32, Refused> {
     FakeCpu::user_u32(at, UserOp::Load)
 }
+/// As a kernel does it: whoever comes back for nothing goes in again.
+fn enter(regs: &mut FakeRegs) -> Trap {
+    loop {
+        let why = FakeCpu::enter_user(regs);
+        if why != Trap::Pending || FakeCpu::cpu().pending.load(SeqCst) != 0 {
+            return why;
+        }
+    }
+}
 
 /// Also for as long as a flush has only begun, or was for another page or another space.
 #[test]
@@ -124,32 +139,121 @@ fn a_stale_translation_is_used_until_the_flush() {
                 page(old).copy_from(&[1; PAGE]);
                 page(new).copy_from(&[2; PAGE]);
                 let space = Space::new(at);
-                space.map(at, here, Entry::Page(old, READ));
-                space.map(at, behind, Entry::Page(old, READ));
+                space.show(at, here, Entry::Page(old, READ));
+                space.show(at, behind, Entry::Page(old, READ));
                 assert!(SPACE.set(space).is_ok());
             }
             both.wait();
             let space = SPACE.get().expect("CPU 0 made it");
             let other = Space::new(at);
             space.activate();
-            let (one, two) = (0x0101_0101, 0x0202_0202);
-            step(&mut || (), one, "has something else");
+            step(&mut || (), ONE, "has something else");
             let mut change = || {
                 space.map(at, here, Entry::Page(new, READ));
                 space.map(at, behind, Entry::Page(new, READ))
             };
-            step(&mut change, one, "forgot the old page by itself");
-            step(&mut || other.flush(here), one, "took another space's flush");
+            step(&mut change, ONE, "forgot the old page by itself");
+            step(&mut || other.flush(here), ONE, "took another space's flush");
             let mut begin = || drop(space.start_flush(here));
-            step(&mut begin, one, "flushed before anybody waited");
+            step(&mut begin, ONE, "flushed before anybody waited");
             both.wait();
             if cpu == CpuId(0) {
                 space.flush(here)
             }
             both.wait();
-            assert_eq!(load(here), Ok(two), "CPU {} still has the old page", cpu.0);
-            assert_eq!(load(behind), Ok(one), "CPU {} flushed too much", cpu.0);
-            step(&mut || space.flush(behind), two, "still has the old page");
+            assert_eq!(load(here), Ok(TWO), "CPU {} still has the old page", cpu.0);
+            assert_eq!(load(behind), Ok(ONE), "CPU {} flushed too much", cpu.0);
+            step(&mut || space.flush(behind), TWO, "still has the old page");
+        });
+    })
+}
+
+/// What a frame of these holds, in every byte.
+const ONE: u32 = 0x0101_0101;
+const TWO: u32 = 0x0202_0202;
+const THREE: u32 = 0x0303_0303;
+/// Frames full of [`ONE`], [`TWO`] and [`THREE`].
+fn numbered(at: &mut At<'_, Top>) -> [Frame; 3] {
+    [1, 2, 3].map(|n| {
+        let new = frame(at);
+        page(new).copy_from(&[n; PAGE]);
+        new
+    })
+}
+
+/// A real CPU drops the entry when it is told to, and may look again at once. If the entry changes only then, it
+/// keeps the old one, however long anybody waits.
+#[test]
+fn a_flush_is_for_what_changed_before_it() {
+    alone("a_flush_is_for_what_changed_before_it", || {
+        Fake::run(setup(1), |_, at, _| {
+            let [one, two, three] = numbered(at);
+            for (here, used) in [(va(0x1000), true), (va(0x40_0000), false)] {
+                let space = Space::new(at);
+                space.activate();
+                let to =
+                    |at: &mut At<'_, Top>, frame| space.map(at, here, Entry::Page(frame, READ));
+                to(at, one);
+                FakeCpu::publish_entries();
+                if used {
+                    assert_eq!(load(here), Ok(ONE))
+                }
+                let early = space.start_flush(here);
+                to(at, two);
+                early.wait();
+                assert_eq!(
+                    load(here),
+                    Ok(ONE),
+                    "a flush reached what changed after it began"
+                );
+                space.flush(here);
+                assert_eq!(load(here), Ok(TWO));
+
+                // Two at once. When the later one is over, nobody has anything from before it.
+                let early = space.start_flush(here);
+                to(at, three);
+                space.flush(here);
+                early.wait();
+                assert_eq!(
+                    load(here),
+                    Ok(THREE),
+                    "an old flush brought back an old page"
+                );
+                FakeCpu::activate_kernel()
+            }
+        });
+    })
+}
+
+/// So a page that nobody has used yet needs a flush like any other. But as long as no CPU has had the space,
+/// nobody can have looked.
+#[test]
+fn a_cpu_may_look_before_a_page_is_used() {
+    alone("a_cpu_may_look_before_a_page_is_used", || {
+        static SPACE: OnceLock<Space> = OnceLock::new();
+        let both = Barrier::new(2);
+        Fake::run(setup(2), |cpu, at, _| {
+            let here = va(0x1000);
+            let [one, two, three] = numbered(at);
+            if cpu == CpuId(0) {
+                let space = SPACE.get_or_init(|| Space::new(at));
+                for new in [one, two] {
+                    space.show(at, here, Entry::Page(new, READ))
+                }
+                space.activate();
+                space.show(at, here, Entry::Page(three, READ))
+            }
+            both.wait();
+            let space = SPACE.get().expect("CPU 0 made it");
+            space.activate();
+            let why = "didn't look before it used the page";
+            assert_eq!(load(here), Ok(TWO), "CPU {} {why}", cpu.0);
+            both.wait();
+            if cpu == CpuId(0) {
+                space.flush(here)
+            }
+            both.wait();
+            assert_eq!(load(here), Ok(THREE))
         });
     })
 }
@@ -159,35 +263,50 @@ fn a_stale_translation_is_used_until_the_flush() {
 fn nobody_is_left_in_an_old_page() {
     alone("nobody_is_left_in_an_old_page", || {
         const HERE: u64 = 0x1000;
-        const ROUNDS: usize = if cfg!(miri) { 20 } else { 20_000 };
+        /// So often a flush has to begin while the other CPU copies.
+        const MEETINGS: usize = if cfg!(miri) { 2 } else { 200 };
         const LEN: usize = if cfg!(miri) { 64 } else { PAGE };
         static SPACE: OnceLock<Space> = OnceLock::new();
-        static DONE: AtomicU32 = AtomicU32::new(0);
+        static OVER: AtomicBool = AtomicBool::new(false);
+        // How many copies have begun, and how many have ended.
+        static COPIES: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
         let both = Barrier::new(2);
         Fake::run(setup(2), |cpu, at, _| {
             if cpu == CpuId(0) {
-                let pages = [frame(at), frame(at)];
+                // With the number of the last copy that may have used it.
+                let mut pages = [0; 3].map(|last| (frame(at), last));
                 let space = SPACE.get_or_init(|| Space::new(at));
-                space.map(at, va(HERE), Entry::Page(pages[0], READ));
+                space.show(at, va(HERE), Entry::Page(pages[0].0, READ));
                 both.wait();
-                for round in 0..ROUNDS {
-                    let (old, new) = (pages[round % 2], pages[(round + 1) % 2]);
+                let (mut meetings, mut round) = (0, 0);
+                while meetings < MEETINGS {
+                    let (old, (new, last)) = (round % 3, pages[(round + 1) % 3]);
+                    // By now a copy that is still in there has had time to notice.
+                    while COPIES[1].load(SeqCst) < last {
+                        thread::yield_now()
+                    }
                     page(new).copy_from(&[0; PAGE]);
                     space.map(at, va(HERE), Entry::Page(new, READ));
+                    let [begun, ended] = [0, 1].map(|n| COPIES[n].load(SeqCst));
+                    meetings += usize::from(begun > ended);
                     space.flush(va(HERE));
-                    page(old).copy_from(&[0xbd; PAGE])
+                    page(pages[old].0).copy_from(&[0xbd; PAGE]);
+                    pages[old].1 = COPIES[0].load(SeqCst);
+                    round += 1
                 }
-                DONE.store(1, SeqCst)
+                OVER.store(true, SeqCst)
             } else {
                 both.wait();
                 SPACE.get().expect("CPU 0 made it").activate();
                 let mut bytes = [0; LEN];
-                while DONE.load(SeqCst) == 0 {
+                while !OVER.load(SeqCst) {
+                    COPIES[0].fetch_add(1, SeqCst);
                     // SAFETY: a page of ours, and in the user half.
                     let left = unsafe { FakeCpu::read_user(bytes.as_mut_ptr(), va(HERE), LEN) };
                     assert_eq!(left, 0);
                     let old = bytes.iter().any(|byte| *byte != 0);
-                    assert!(!old, "a copy went on in a page that was gone")
+                    assert!(!old, "a copy went on in a page that was gone");
+                    COPIES[1].fetch_add(1, SeqCst);
                 }
             }
         });
@@ -205,10 +324,10 @@ fn a_copy_stops_at_a_hole() {
             // A hole of one page, and one more behind it.
             let behind = START + (LEN + PAGE) as u64;
             for (n, to) in [START, START + PAGE as u64].into_iter().zip(pages) {
-                space.map(at, va(n), Entry::Page(to, WRITE))
+                space.show(at, va(n), Entry::Page(to, WRITE))
             }
             let last = frame(at);
-            space.map(at, va(behind), Entry::Page(last, WRITE));
+            space.show(at, va(behind), Entry::Page(last, WRITE));
             page(last).copy_from(&[0xee; PAGE]);
             space.activate();
 
@@ -254,8 +373,8 @@ fn a_write_needs_the_right_to_write() {
             let (here, code) = (va(0x1000), va(0x2000));
             let space = Space::new(at);
             let (data, program) = (frame(at), frame(at));
-            space.map(at, here, Entry::Page(data, READ));
-            space.map(at, code, Entry::Page(program, RUN));
+            space.show(at, here, Entry::Page(data, READ));
+            space.show(at, code, Entry::Page(program, RUN));
             write_steps(
                 program,
                 &[Step::Store(here.get(), 3), Step::Call([9, 0, 0])],
@@ -278,13 +397,13 @@ fn a_write_needs_the_right_to_write() {
                 assert_eq!(write(), 4, "{WHY}");
                 assert_eq!(swap(0, 1), Err(Refused), "{WHY}");
                 assert_eq!(swap(5, 1), Err(Refused), "{WHY}");
-                assert_eq!(FakeCpu::enter_user(&mut regs), fault, "{WHY}");
+                assert_eq!(enter(&mut regs), fault, "{WHY}");
                 assert_eq!(regs.pc, code.get());
                 // The second time, the CPU doesn't know about this yet.
                 space.map(at, here, Entry::Page(data, WRITE));
             }
             space.flush(here);
-            assert_eq!(FakeCpu::enter_user(&mut regs), Trap::Syscall { imm: 0 });
+            assert_eq!(enter(&mut regs), Trap::Syscall { imm: 0 });
             assert_eq!(swap(5, 1), Ok(3), "it wasn't there, so nothing changes");
             assert_eq!(swap(3, 1), Ok(3));
             assert_eq!(load(here), Ok(1));
@@ -349,6 +468,53 @@ fn a_new_page_is_there_once_it_is_published() {
     })
 }
 
+/// A real CPU may see a new entry before anybody has published it, or after. So whoever shows a page has to be
+/// ready for both.
+#[test]
+fn a_new_page_may_be_there_too_early() {
+    alone("a_new_page_may_be_there_too_early", || {
+        Fake::run(setup(1), |_, at, _| {
+            let space = Space::new(at);
+            space.activate();
+            let [one, two, _] = numbered(at);
+            let pages = [0x1000, 0x2000, 0x40_0000, 0x40_1000].map(va);
+            for here in pages {
+                space.map(at, here, Entry::Page(one, READ))
+            }
+            let found = || pages.map(|here| load(here).is_ok());
+            let now = found();
+            assert!(now.contains(&false), "found what nobody has published");
+            assert!(now.contains(&true), "never saw a page too early");
+            assert_eq!(found(), now, "a CPU changed its mind by itself");
+            // Whoever has seen one needs a flush to forget it, though nobody has published it.
+            for here in pages {
+                space.map(at, here, Entry::Page(two, READ))
+            }
+            FakeCpu::publish_entries();
+            let want = now.map(|early| Ok(if early { ONE } else { TWO }));
+            assert_eq!(pages.map(load), want);
+            FakeCpu::activate_kernel()
+        });
+    })
+}
+
+/// A first table has entries that aren't the program's. On x86-64 they name the kernel's own tables.
+#[test]
+fn the_kernels_part_is_no_programs() {
+    let why = "this entry is the kernel's, and no program's";
+    stops("the_kernels_part_is_no_programs", why, || {
+        Fake::run(setup(1), |_, at, _| {
+            let space = Space::new(at);
+            let entry = |n: usize| {
+                let entry = page(space.first).view::<AtomicU64>(n * 8);
+                FakePte::decode(entry.expect("an entry").load(SeqCst))
+            };
+            assert!((0..256).all(|n| entry(n) == Entry::Absent));
+            entry(256);
+        });
+    })
+}
+
 #[test]
 fn code_runs_as_it_was_published() {
     alone("code_runs_as_it_was_published", || {
@@ -357,11 +523,11 @@ fn code_runs_as_it_was_published() {
             let code = va(0x1000);
             let space = Space::new(at);
             let program = frame(at);
-            space.map(at, code, Entry::Page(program, RUN));
+            space.show(at, code, Entry::Page(program, RUN));
             space.activate();
             let run = || {
                 let mut regs = FakeRegs::start(code, va(0));
-                (FakeCpu::enter_user(&mut regs), regs.call[0])
+                (enter(&mut regs), regs.call[0])
             };
             let says = |n| (Trap::Syscall { imm: 0 }, n);
             write_words(program, &[Step::Call([1, 0, 0]).words()]);
@@ -389,27 +555,27 @@ fn a_page_that_may_not_run_faults() {
             let space = Space::new(at);
             let program = frame(at);
             write_steps(program, &[Step::Call([9, 8, 7])]);
-            space.map(at, code, Entry::Page(program, WRITE));
+            space.show(at, code, Entry::Page(program, WRITE));
             space.activate();
-            let enter = |pc: u64| {
+            let run = |pc: u64| {
                 let mut regs = FakeRegs::start(code, va(0));
                 regs.pc = pc;
-                let why = FakeCpu::enter_user(&mut regs);
+                let why = enter(&mut regs);
                 (why, regs)
             };
             let access = Access::Execute;
             let fault = |va| Trap::PageFault { va, access };
-            assert_eq!(enter(code.get()).0, fault(code), "ran what may not run");
-            assert_eq!(enter(0x9000).0, fault(va(0x9000)), "nothing is there");
+            assert_eq!(run(code.get()).0, fault(code), "ran what may not run");
+            assert_eq!(run(0x9000).0, fault(va(0x9000)), "nothing is there");
 
             space.map(at, code, Entry::Page(program, RUN));
             space.flush(code);
-            let (why, regs) = enter(code.get());
+            let (why, regs) = run(code.get());
             assert_eq!(why, Trap::Syscall { imm: 0 });
             assert_eq!((regs.call, regs.pc), ([9, 8, 7], code.get() + Step::LEN));
             // The next step reaches into a page that isn't there.
             let last = 0x1000 + PAGE as u64 - 8;
-            assert_eq!(enter(last).0, fault(va(0x2000)));
+            assert_eq!(run(last).0, fault(va(0x2000)));
             for (at, why) in [
                 (
                     UserVa::END,
@@ -427,8 +593,36 @@ fn a_page_that_may_not_run_faults() {
                 ),
                 (0x1004, UserFault::Unaligned { va: 0x1004 }),
             ] {
-                assert_eq!(enter(at).0, Trap::Fault(why))
+                assert_eq!(run(at).0, Trap::Fault(why))
             }
+            FakeCpu::activate_kernel()
+        });
+    })
+}
+
+/// As after an interrupt that was only for the CPU. Then nothing is in `pending`, and nothing has changed.
+#[test]
+fn a_program_may_come_back_for_nothing() {
+    alone("a_program_may_come_back_for_nothing", || {
+        Fake::run(setup(1), |_, at, _| {
+            let (code, program) = (va(0x1000), frame(at));
+            let space = Space::new(at);
+            space.show(at, code, Entry::Page(program, RUN));
+            write_steps(program, &[Step::Call([9, 0, 0])]);
+            space.activate();
+            let mut calls = 0;
+            for _ in 0..4 {
+                let mut regs = FakeRegs::start(code, va(0));
+                match FakeCpu::enter_user(&mut regs) {
+                    Trap::Syscall { imm: 0 } => calls += 1,
+                    why => {
+                        assert_eq!((why, regs.pc), (Trap::Pending, code.get()));
+                        assert_eq!(FakeCpu::cpu().pending.load(SeqCst), 0)
+                    }
+                }
+            }
+            assert!(calls < 4, "never came back for nothing");
+            assert!(calls > 0, "came back for nothing each time");
             FakeCpu::activate_kernel()
         });
     })
@@ -444,8 +638,8 @@ fn a_program_does_its_steps() {
             static SHARED: OnceLock<Frame> = OnceLock::new();
             let space = Space::new(at);
             let (data, program) = (*SHARED.get_or_init(|| frame(at)), frame(at));
-            space.map(at, code, Entry::Page(program, RUN));
-            space.map(at, va(DATA), Entry::Page(data, WRITE));
+            space.show(at, code, Entry::Page(program, RUN));
+            space.show(at, va(DATA), Entry::Page(data, WRITE));
             let steps = if cpu == CpuId(0) {
                 [
                     Step::Call([1, 2, 3]),
@@ -470,7 +664,7 @@ fn a_program_does_its_steps() {
             let mut regs = FakeRegs::start(code, va(0));
             let mut calls = [0; 5];
             loop {
-                assert_eq!(FakeCpu::enter_user(&mut regs), Trap::Syscall { imm: 0 });
+                assert_eq!(enter(&mut regs), Trap::Syscall { imm: 0 });
                 calls[regs.call[0] as usize] += 1;
                 if regs.call[0] == 4 {
                     break;
@@ -485,7 +679,7 @@ fn a_program_does_its_steps() {
             let end = [Step::Until { back: 0, n: 0 }];
             write_steps(program, &end);
             regs.pc = code.get();
-            assert_eq!(FakeCpu::enter_user(&mut regs), Trap::Pending);
+            assert_eq!(enter(&mut regs), Trap::Pending);
             assert_eq!(regs.pc, code.get());
             FakeCpu::cpu().pending.swap(0, SeqCst);
 
@@ -495,7 +689,7 @@ fn a_program_does_its_steps() {
                 write_words(program, &[wrong]);
                 FakeCpu::publish_code(program);
                 let undefined = Trap::Fault(UserFault::Undefined);
-                assert_eq!(FakeCpu::enter_user(&mut regs), undefined);
+                assert_eq!(enter(&mut regs), undefined);
                 assert_eq!(regs.pc, code.get())
             }
             for step in steps {
