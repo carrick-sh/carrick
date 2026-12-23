@@ -91,6 +91,9 @@ carrick_wire::mistakes! {
     /// Another CPU has repaired the page, and the kernel's own copy goes on at once. An Arm CPU may still refuse.
     ACopyGoesOnWithoutABarrier => ["carrick-ladder rows::a_copy_finds_what_another_cpu_has_mapped"
         says "PAGE: a CPU refuses a page that is there"];
+    /// A CPU refuses a page that another one has mapped meanwhile, and the kernel takes that for the program's mistake.
+    StaleRefusalIsAFault => ["carrick-ladder a_page_mapped_just_now"
+        says "a refusal that is out of date isn't the program's mistake"];
     /// A child has its parent's mappings, and none of the pages.
     ChildGetsEmptyPages => ["carrick-ladder rows::a_child_sees_what_was_there"
         says "PAGE: an entry for a page that isn't there"];

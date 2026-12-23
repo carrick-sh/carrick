@@ -1,16 +1,18 @@
 //! The tests of `kernel/memory.rs` that run a program's machine code. So only a real CPU can.
 use crate::{
     cx::Cx,
-    shared_tests,
-    space_tests::{self, Active, RUN, WRITE, map, protect, put, range, va},
+    shared_tests::{self, dares, glances},
+    space_tests::{self, Active, RUN, Space, WRITE, map, protect, put, range, unmap, va},
     start,
 };
 use carrick_arch::{Access, Arch, PAGE, Ticks, Trap, UserRegs, UserVa};
-use carrick_ladder::one_each::Cpu;
-use carrick_wire::bytes_of;
+use carrick_bare::Meeting;
+use carrick_ladder::one_each::{Cpu, OneEach};
+use carrick_wire::{Count, bytes_of};
 use core::sync::atomic::{
     AtomicU64,
-    Ordering::{Relaxed, SeqCst},
+    Ordering::{Acquire, Relaxed, Release, SeqCst},
+    fence,
 };
 
 /// False if `test` isn't in this file.
@@ -19,6 +21,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "code_runs_once_it_may" => code_runs_once_it_may(cx),
         "code_runs_whichever_way_it_comes" => code_runs_whichever_way_it_comes(cx),
         "a_big_space_is_written_again" => a_big_space_is_written_again(cx),
+        "a_page_mapped_just_now" => a_page_mapped_just_now(cx),
         _ => return false,
     }
     true
@@ -214,4 +217,127 @@ fn a_big_space_is_written_again(cx: &mut Cx) {
         (0..cx.rounds()).for_each(|_| cx.round_done())
     }
     cx.meet()
+}
+
+/// A program that waits until the byte at one address is the one in its register, and at once reads the byte at
+/// another. There is no barrier between the two, and the kernel has no part in it. Then it calls the kernel.
+#[cfg(target_arch = "x86_64")]
+const READS_WHEN_TOLD: [u64; 3] = [
+    0x050f_078a_fc75_0638, // l: cmp [rsi], al; jne l; mov al, [rdi]; syscall
+    0,
+    0,
+];
+#[cfg(target_arch = "aarch64")]
+const READS_WHEN_TOLD: [u64; 3] = [
+    0x6b00_007f_3940_0043, // l: ldrb w3, [x2]; cmp w3, w0
+    0x3940_0020_54ff_ffc1, // b.ne l; ldrb w0, [x1]
+    0xd400_0001,           // svc 0
+];
+/// The register that such a program compares, and later reads into.
+fn byte_of(regs: &mut <Cpu as Arch>::Regs) -> &mut u64 {
+    #[cfg(target_arch = "x86_64")]
+    return &mut regs.rax;
+    #[cfg(target_arch = "aarch64")]
+    return &mut regs.general[0];
+}
+/// One CPU maps a page, and another one's program touches it. That CPU may refuse although the page is there by now. Then
+/// the kernel changes nothing, and the program reads the page at its second try.
+///
+/// Each round has it twice. First the refusal is out of date for certain: the page comes after it, and before the
+/// kernel looks. Then the program itself hears of the page, from the other CPU's plain write, and reads it with its
+/// very next instruction. An Arm CPU without FEAT_ETS2 may refuse that (DESIGN.md D7), and `out[0]` says how often it
+/// did.
+fn a_page_mapped_just_now(cx: &mut Cx) {
+    static REFUSED: Meeting = Meeting::new("a page comes when a CPU has just refused it");
+    assert_eq!(cx.cpus, 2, "each has a part of its own");
+    let space = Active::shared(cx);
+    let page = |n: usize| va((1 << 21) + (n * PAGE) as u64);
+    let [code, told, at] = [page(0), page(1), page(2)];
+    // Never the same in two rounds that follow each other, and never 0, which is what the page has.
+    let word = |round: u32| (round % 255) as u8 + 1;
+    if cx.cpu.0 == 0 {
+        map(cx, &space, Some(code), 2, WRITE).expect("room");
+        let mut bytes = [0; 24];
+        bytes.copy_from_slice(bytes_of(&READS_WHEN_TOLD));
+        put(cx, &space, code.get(), &mut bytes).expect("it may be written");
+        put(cx, &space, told.get(), &mut [word(0)]).expect("it may be written");
+        protect(cx, &space, range(code, 1), Some(RUN)).expect("it's mapped");
+        let mut refused = REFUSED.comes(cx.rounds());
+        for round in 1..=cx.rounds() {
+            cx.meet();
+            refused.wait();
+            map(cx, &space, Some(at), 1, WRITE).expect("room");
+            // The other side counts what was done from here on.
+            fence(Release);
+            refused.come();
+            cx.meet();
+            unmap(cx, &space, range(at, 1)).expect("it's mapped");
+            cx.drain();
+            cx.meet();
+            cx.meet();
+            map(cx, &space, Some(at), 1, WRITE).expect("room");
+            assert!(dares(told, word(round)), "it may be written");
+            cx.meet();
+            unmap(cx, &space, range(at, 1)).expect("it's mapped");
+            cx.drain();
+            cx.round_done()
+        }
+        return;
+    }
+    let mut refused = REFUSED.stays(cx.rounds());
+    let mut late = 0;
+    for round in 1..=cx.rounds() {
+        cx.meet();
+        let faults = reads_when_told(cx, &space, [code, at, told], word(round - 1), || {
+            refused.stay();
+            fence(Acquire)
+        });
+        assert_eq!(faults, 1, "nothing was there at first");
+        cx.meet();
+        cx.meet();
+        assert_eq!(glances(at), None, "the page has gone");
+        cx.meet();
+        late += reads_when_told(cx, &space, [code, at, told], word(round), || {});
+        cx.shared.out[0].store(late, Relaxed);
+        cx.meet();
+        cx.round_done()
+    }
+}
+/// Runs that program until it has read the page, and returns how often the CPU refused: never twice. `refused` comes
+/// before the kernel looks at a refusal. By then the page is there.
+fn reads_when_told(
+    cx: &mut Cx,
+    space: &Space,
+    [code, at, told]: [UserVa; 3],
+    word: u8,
+    mut refused: impl FnMut(),
+) -> u64 {
+    let mut regs = regs(code, at, told.get());
+    *byte_of(&mut regs) = u64::from(word);
+    let mut faults = 0;
+    loop {
+        match Cpu::enter_user(&mut regs) {
+            Trap::PageFault { va, access } => {
+                assert_eq!((va, access), (at, Access::Read), "another fault");
+                faults += 1;
+                assert_eq!(faults, 1, "a CPU goes on refusing a page that is there");
+                refused();
+                let done = || {
+                    let counts = OneEach::counts();
+                    [Count::Flush, Count::FrameOut, Count::PageCopied].map(|c| counts[c as usize])
+                };
+                let before = done();
+                space
+                    .resolve(&mut cx.at, &cx.me, va, access)
+                    .expect("a refusal that is out of date isn't the program's mistake");
+                assert_eq!(done(), before, "flushes, frames and copies for nothing")
+            }
+            Trap::Pending => _ = Cpu::cpu().pending.swap(0, SeqCst),
+            Trap::Syscall { .. } => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    let read = *byte_of(&mut regs) as u8;
+    assert_eq!(read, 0, "a new page is empty");
+    faults
 }

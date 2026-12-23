@@ -32,3 +32,9 @@ fn a_big_space_is_written_again() {
          and shared with nobody any more {last}"
     );
 }
+#[test]
+fn a_page_mapped_just_now() {
+    let end = passes("a_page_mapped_just_now", 1_000_000);
+    let [refused, ..] = end.out;
+    println!("a CPU refused a page that was there already, in {refused} of 1,000,000 rounds");
+}
