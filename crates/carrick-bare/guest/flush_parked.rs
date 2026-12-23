@@ -209,6 +209,9 @@ static WAIT_SEQS: [SeqCell; carrick_wire::MAX_CPUS] =
     [const { SeqCell(AtomicU64::new(0)) }; carrick_wire::MAX_CPUS];
 static WAIT_SNAP: [AtomicU64; carrick_wire::MAX_CPUS] =
     [const { AtomicU64::new(0) }; carrick_wire::MAX_CPUS];
+/// How far each reader was once the pages were there.
+static WAIT_THERE: [AtomicU64; carrick_wire::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; carrick_wire::MAX_CPUS];
 
 /// The first word that this reader gets from the pages that go. All zero until it does.
 fn first_that_goes(reader: usize) -> &'static AtomicU64 {
@@ -230,10 +233,10 @@ fn fill_frame(frame: Frame, word: u64) {
 /// those, flushes and poisons the frame. Nobody gets them back until every copy that had begun is over, or a late read
 /// of the old frame could find the new one (#4422, #4457).
 ///
-/// In each round it unmaps them once it sees the first word from there in somebody's copy. So that CPU remembers the
-/// page, and is in the middle of them, unless it's very quick. `out[2]` says how many copies ended in the middle of a
-/// page: the flush took it from under them. At a page's end, a copy may just find that the next one is gone or not
-/// there yet.
+/// In each round it unmaps them once somebody has copied all of them, and is in the middle of them again: the first
+/// word from there is in its copy. So that CPU remembers each page, and goes on until the flush, unless it's very
+/// quick. `out[2]` says how many copies ended in the middle of a page: the flush took it from under them. At a page's
+/// end, a copy may just find that the next one is gone or not there yet.
 pub fn waits_for_readers(cx: &mut Cx) {
     assert!(
         cx.cpus >= 2,
@@ -280,8 +283,11 @@ pub fn waits_for_readers(cx: &mut Cx) {
                 for id in 1..readers {
                     let s = WAIT_SEQS[id].0.load(SeqCst);
                     WAIT_SNAP[id].store(s, Relaxed);
+                    // A copy that began later than that is over, and this is another one.
+                    let remembers_all = s > WAIT_THERE[id].load(Relaxed) + 3;
                     // It clears this word before each copy, and says after that that it has begun.
-                    in_the_middle |= s & 1 == 1 && first_that_goes(id).load(Acquire) != 0;
+                    let begun = s & 1 == 1 && first_that_goes(id).load(Acquire) != 0;
+                    in_the_middle |= remembers_all && begun;
                 }
                 if in_the_middle {
                     break;
@@ -304,6 +310,9 @@ pub fn waits_for_readers(cx: &mut Cx) {
             }
             map(Entry::Page(new, RO));
             A::publish_entries();
+            for id in 1..readers {
+                WAIT_THERE[id].store(WAIT_SEQS[id].0.load(SeqCst), Relaxed);
+            }
             cx.shared.out[0].store(u64::from(round + 1), Relaxed);
             cx.record_done(round + 1);
         }
