@@ -1,5 +1,5 @@
 //! Linux file descriptors, checked once at the syscall door, and how a file is open.
-use crate::{Answer, Cpu, FromArg, call::only_here::OnlyHere};
+use crate::{Answer, Cpu, FromAnyArg, FromArg, call::only_here::OnlyHere};
 use carrick_wire::{check, low_half, record, wrong};
 use core::marker::PhantomData;
 
@@ -58,9 +58,9 @@ impl From<Fd> for FdWord {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CloseOnExec(pub bool);
 impl OnlyHere for CloseOnExec {}
-impl FromArg for CloseOnExec {
-    fn from_arg(raw: u64) -> Option<CloseOnExec> {
-        Some(CloseOnExec(raw & 1 != 0))
+impl FromAnyArg for CloseOnExec {
+    fn from_any_arg(raw: u64) -> CloseOnExec {
+        CloseOnExec(raw & 1 != 0)
     }
 }
 impl From<CloseOnExec> for Answer {
@@ -173,16 +173,16 @@ impl<C: Cpu> OpenFlags<C> {
     }
 }
 impl<C: Cpu> OnlyHere for OpenFlags<C> {}
-impl<C: Cpu> FromArg for OpenFlags<C> {
+impl<C: Cpu> FromAnyArg for OpenFlags<C> {
     /// Any bits of the low half. Which ones it takes is for each call to say.
-    fn from_arg(raw: u64) -> Option<Self> {
+    fn from_any_arg(raw: u64) -> Self {
         let bits = low_half(raw);
         let kept = if wrong!(HalfOfTheOpenFlags) {
             0xffff
         } else {
             u32::MAX
         };
-        Some(OpenFlags(bits & kept, PhantomData))
+        OpenFlags(bits & kept, PhantomData)
     }
 }
 /// `F_GETFL`.

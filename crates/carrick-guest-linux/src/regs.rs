@@ -3,9 +3,10 @@
 //! On x86-64 Linux, a program can also make a 32-bit call, with `int 0x80`. Here that is a fault: the CPU
 //! layer lets a program through no gate but the breakpoint's.
 use crate::Arg;
-use carrick_arch::UserRegs;
+use carrick_arch::{Arch, UserRegs};
 use carrick_elf::Machine;
 use carrick_linux_abi::{Answer, Call, Cpu};
+use carrick_mem::Sys;
 use core::ffi::CStr;
 
 pub trait LinuxRegs: UserRegs {
@@ -19,6 +20,9 @@ pub trait LinuxRegs: UserRegs {
     fn call(&self) -> (Call, [Arg; 6]);
     fn answer(&mut self, a: Answer);
 }
+/// The one that a program of this machine runs on.
+pub(crate) type CpuOf<S> = <<<S as Sys>::A as Arch>::Regs as LinuxRegs>::Cpu;
+
 #[cfg(any(target_arch = "x86_64", not(target_os = "none")))]
 impl LinuxRegs for carrick_cpu_x86::Regs {
     type Cpu = carrick_linux_abi::X86_64;

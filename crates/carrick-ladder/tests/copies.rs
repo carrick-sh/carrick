@@ -1,0 +1,191 @@
+//! How often a call's data is copied: a record once, and whoever checks it checks that copy. The bytes of a `write` once
+//! too, from the program's memory to where the host takes them.
+use carrick_arch::{Arch, Pages, Rights, UserVa};
+use carrick_guest_linux::{Arg, Arguments, Place, arguments};
+use carrick_kernel::{
+    AllIdle, Cx, Exiting, Finding, Launch, Personality, Real, Roles, ThreadRole, Trouble, run,
+};
+use carrick_ladder::{
+    alone::alone,
+    fake_cpu::{FakeCpu, Step},
+    hosted::{CODE, EXITED, LEAVE, PAGE, Slow, boot_with, code, launch, stop},
+    toy::{EXIT, TOY, Toy, ToyRegs, load_code},
+};
+use carrick_linux_abi::{Rlimit, Word};
+use carrick_mem::{AccessError, Mapped, NewMapping, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_sync::{Alerts, At, Drain, Top};
+use carrick_wire::{Count, End, How, PersonalityName, StartError, bytes_of};
+
+arguments! {
+    /// Takes a record from one place to another.
+    struct MoveArgs { from: Place<Rlimit>, to: Place<Rlimit> }
+}
+const MOVE: u64 = 100;
+/// Copies nothing.
+const NOTHING: u64 = 101;
+/// A page of zeros that the program may write to.
+const ROOM: u64 = CODE + 16 * PAGE as u64;
+
+/// The toy, but its threads have calls with a declaration.
+struct Mover<S: Sys> {
+    toy: Toy<S>,
+    threads: Pool<Thread>,
+}
+struct Thread;
+impl Pooled for Thread {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl<S: Sys> Personality<S> for Mover<S>
+where
+    <S::A as Arch>::Regs: ToyRegs,
+{
+    fn name(&self) -> PersonalityName {
+        TOY
+    }
+    fn admit(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<S>,
+    ) -> Result<Roles<S>, StartError> {
+        let process = self.toy.admit(at, what)?.process;
+        let thread = Ref::new(at, &self.threads, Thread)?;
+        let thread = as_dyn!(thread, dyn ThreadRole<S>);
+        Ok(Roles { process, thread })
+    }
+    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+        let room = NewMapping {
+            at: UserVa::new(ROOM),
+            pages: Pages(1),
+            rights: Rights {
+                write: true,
+                execute: false,
+            },
+            what: Mapped::Private(None),
+        };
+        let mapped = cx.space.map(&mut cx.at, &cx.me, room);
+        mapped.or(Err(StartError::NoMemory))?;
+        load_code(cx, &what.payload)
+    }
+    fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        Ok(())
+    }
+}
+/// What a program has for us.
+const RECORD: [u64; 2] = [0x1111, 0x2222];
+fn moves<S: Sys>(cx: &mut Cx<'_, S>, args: MoveArgs) -> Result<(), AccessError> {
+    let [from, to] = [args.from, args.to].map(|at| at.read().expect("in the user half"));
+    let record = from.get(cx)?;
+    assert_eq!(bytes_of(&record), bytes_of(&RECORD), "what came");
+    to.put(cx, record)
+}
+impl<S: Sys> ThreadRole<S> for Thread
+where
+    <S::A as Arch>::Regs: ToyRegs,
+{
+    fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
+        let [call, a, b] = cx.regs().call();
+        let answer = match call {
+            MOVE => {
+                let all = [a, b, 0, 0, 0, 0].map(|n| Arg::from(Word::from(n)));
+                moves(cx, MoveArgs::of(all)).expect("both are there");
+                0
+            }
+            NOTHING => 0,
+            EXIT => {
+                let (how, code) = (How::Exited, a as u32);
+                return cx.end_process(End { how, code });
+            }
+            _ => unreachable!("it has three calls"),
+        };
+        cx.regs().answer(answer)
+    }
+    fn trouble(&self, cx: &mut Cx<'_, S>, _: Trouble) {
+        let (how, code) = (How::Faulted, 0);
+        cx.end_process(End { how, code })
+    }
+    fn attention(&self, _: &mut Cx<'_, S>, _: Alerts) {
+        unreachable!("nobody posts any")
+    }
+    fn ending(&self, _: &mut Exiting<'_, S>) {}
+}
+
+/// Once out of the program and once back. The second time it's taken from where the first has put it.
+#[test]
+fn a_record_is_copied_once() {
+    alone("a_record_is_copied_once", || {
+        let mut host = boot_with(1, 64 << 20, |record, cpu| {
+            run::<FakeCpu>(record, cpu, |kinds, at| {
+                let (toy, threads) = (Toy::new(|| ()), Pool::new::<Real<FakeCpu>>());
+                kinds.add(at, Mover { toy, threads })
+            })
+        });
+        let mut slow = Slow::new(PAGE);
+        let mut copies = |job, call| {
+            let from = CODE + 3 * Step::LEN;
+            let steps = [
+                Step::Call([call, from, ROOM]),
+                Step::Call([call, ROOM, ROOM + 16]),
+                LEAVE,
+            ];
+            let before = host.counts()[Count::Copy as usize];
+            let code = [&code(&steps), bytes_of(&RECORD)].concat();
+            launch(&mut host, job, [0; 3], &code);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(slow.news.last(), Some(&(job, EXITED)));
+            host.counts()[Count::Copy as usize] - before
+        };
+        let (without, with) = (copies(1, NOTHING), copies(2, MOVE));
+        assert_eq!(with - without, 4, "copies for a record, twice");
+        stop(host)
+    })
+}
+
+/// `asks` writes 100 bytes to standard output, or none. All else that it does is the same.
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+mod on_carrick {
+    use carrick::{Machine, System};
+    use carrick_bare::{alone, build_kernel};
+    use carrick_elf::{Elf, Machine as Cpu};
+    use carrick_ladder::{
+        programs::{ASKS, TargetArch, committed_bytes},
+        run::launch_file,
+    };
+    use carrick_wire::{Count, How};
+    use std::time::Duration;
+
+    /// Each piece has two: its last byte, to see whether all of it is there, and the piece.
+    #[test]
+    fn a_write_copies_each_piece_once() {
+        alone(Duration::from_secs(30), || {
+            let host = TargetArch::host().expect("one of our two CPUs");
+            let file = committed_bytes(&ASKS, host).expect("its file");
+            let (cpu, write) = if cfg!(target_arch = "x86_64") {
+                (Cpu::X86_64, 1)
+            } else {
+                (Cpu::AARCH64, 64)
+            };
+            let elf = Elf::parse(&file, cpu).expect("a program");
+            let text = elf.header().entry.0;
+            let kernel = build_kernel("carrick-ladder", "kernel-test");
+            let life = |len: usize| {
+                let machine = Machine::builder(System::from_kernel_file(kernel.clone()));
+                let machine = machine.cpus(1).memory(64 << 20);
+                let machine = machine.start(Duration::from_secs(30)).expect("a machine");
+                let call = format!("call:{write:x},1,{text:x},{len:x}");
+                let running = machine.run(launch_file(file.clone(), "asks", &[&call]));
+                let output = running.expect("a launch").wait_with_output();
+                let output = output.expect("it runs");
+                assert_eq!(
+                    (output.end.how, output.stdout.bytes.len()),
+                    (How::Exited, len)
+                );
+                let counts = machine.shutdown_counted(Duration::ZERO);
+                counts.expect("the CPU halts").kernel[Count::Copy as usize]
+            };
+            assert_eq!(life(100) - life(0), 2, "copies for a write");
+        })
+    }
+}

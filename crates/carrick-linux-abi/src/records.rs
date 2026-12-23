@@ -3,7 +3,8 @@
 //! A program may have written anything into a record that it passes. So its fields are types that any bits are a
 //! value of, and a call makes something else of them.
 use crate::{
-    Answer, Cpu, FdWord, FromArg, Pid, Signal, SignalSet, Status, call::only_here::OnlyHere,
+    Answer, Cpu, FdWord, FromAnyArg, FromArg, Pid, Signal, SignalSet, Status,
+    call::only_here::OnlyHere,
 };
 use carrick_arch::UserVa;
 use carrick_wire::{Record, Writer, check, low_half, record, wrong};
@@ -71,6 +72,12 @@ impl Word {
 /// Any number is one.
 impl From<u64> for Word {
     fn from(raw: u64) -> Word {
+        Word(raw)
+    }
+}
+impl OnlyHere for Word {}
+impl FromAnyArg for Word {
+    fn from_any_arg(raw: u64) -> Word {
         Word(raw)
     }
 }
@@ -194,9 +201,9 @@ record! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Umask(u32);
 impl OnlyHere for Umask {}
-impl FromArg for Umask {
-    fn from_arg(raw: u64) -> Option<Umask> {
-        Some(Umask(low_half(raw) & 0o777))
+impl FromAnyArg for Umask {
+    fn from_any_arg(raw: u64) -> Umask {
+        Umask(low_half(raw) & 0o777)
     }
 }
 impl From<Umask> for Answer {

@@ -19,7 +19,7 @@ fn flags<C: Cpu>(direct: u64, large: u64) -> [(OpenFlag<C>, u64); 5] {
     ]
 }
 fn open<C: Cpu>(number: u64) -> OpenFlags<C> {
-    OpenFlags::from_arg(number).expect("any bits are flags")
+    OpenFlags::from_any_arg(number)
 }
 fn number<C: Cpu>(flags: OpenFlags<C>) -> u64 {
     Answer::from(flags).register()

@@ -551,7 +551,7 @@ fn a_mask_has_nine_bits() {
         for raw in [0, 0o22, 0o777, 0o1777, 1 << 32 | 0o27, u64::MAX] {
             let set = ask(host::SYS_UMASK, [raw]);
             let before = set.and_then(|_| ask(host::SYS_UMASK, [0]));
-            let ours = Umask::from_arg(raw).map(|mask| Answer::from(mask).register());
+            let ours = Some(Answer::from(Umask::from_any_arg(raw)).register());
             if before.ok() != ours {
                 return 1;
             }
@@ -567,7 +567,7 @@ fn a_descriptor_has_one_flag() {
     for raw in [0, 1, 2, 3, 0xffff_fffe, 1 << 32, 1 << 32 | 1, u64::MAX] {
         assert_eq!(ask(host::SYS_FCNTL, [fd, libc::F_SETFD as u64, raw]), Ok(0));
         let says = ask(host::SYS_FCNTL, [fd, libc::F_GETFD as u64]).unwrap();
-        let ours = CloseOnExec::from_arg(raw).unwrap();
+        let ours = CloseOnExec::from_any_arg(raw);
         assert_eq!(Answer::from(ours).register(), says, "{raw:#x}");
         assert_eq!(ours.0, says == libc::FD_CLOEXEC as u64);
     }

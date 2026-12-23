@@ -1,6 +1,6 @@
 //! Linux exit codes, how a process ended, and conversion between [`Status`] and the neutral [`End`].
 
-use crate::Signal;
+use crate::{FromAnyArg, Signal, call::only_here::OnlyHere};
 use carrick_wire::{End, How, record, wrong};
 
 /// A Linux exit code (`0..=255`).
@@ -29,6 +29,13 @@ impl ExitCode {
 
     pub const fn get(self) -> u8 {
         self.0
+    }
+}
+
+impl OnlyHere for ExitCode {}
+impl FromAnyArg for ExitCode {
+    fn from_any_arg(raw: u64) -> ExitCode {
+        ExitCode::from_arg(raw)
     }
 }
 

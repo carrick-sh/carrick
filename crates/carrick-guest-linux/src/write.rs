@@ -3,13 +3,13 @@
 //! It finds a program's mistakes in Linux's order: first the descriptor, then whether the whole buffer is in the
 //! user half, then whether anybody reads, and only then the bytes.
 use crate::{
-    Arg,
-    linux::{Early, LinuxProcess},
+    ReadOrWriteBuffer, arguments,
+    linux::{Early, LinuxThread},
 };
 use carrick_arch::PAGE;
 use carrick_kernel::{Cx, Stream, StreamEnd};
 use carrick_linux_abi::{ByteCount, Errno, Fd};
-use carrick_mem::{Sys, Transfer, UserRange};
+use carrick_mem::{AccessError, Sys, Transfer, UserRange};
 use carrick_sync::{Ended, Until};
 use carrick_wire::{HostError, Racy, must, stop, wrong};
 
@@ -19,28 +19,42 @@ use carrick_wire::{HostError, Racy, must, stop, wrong};
 /// but that depends on the reader.
 const PIECE: usize = PAGE;
 
+arguments! {
+    pub(crate) struct WriteArgs { fd: Fd | EBADF, data(from, len): ReadOrWriteBuffer }
+}
+/// write(2)
+///
+/// It's part of the door, so that the arguments are read out of registers and don't go over the stack first.
+#[inline]
 pub(crate) fn write<S: Sys>(
     cx: &mut Cx<'_, S>,
-    process: &LinuxProcess<S>,
-    fd: Arg,
-    from: Arg,
-    len: Arg,
+    me: &LinuxThread<S>,
+    args: WriteArgs,
 ) -> Result<ByteCount, Early> {
-    if wrong!(AddressBeforeDescriptor) {
-        from.buffer_of_read_or_write(len)?;
-    }
-    let to = match fd.fd()? {
-        Fd::STDOUT => &process.out[0],
-        Fd::STDERR => &process.out[1],
-        _ => return Err(Errno::EBADF.into()),
+    let [out, err] = &me.process.out;
+    let place = |fd| match fd {
+        Fd::STDOUT => Ok(out),
+        Fd::STDERR => Ok(err),
+        _ => Err(Errno::EBADF),
     };
-    let all = from.buffer_of_read_or_write(len)?;
+    let (to, all) = if wrong!(AddressBeforeDescriptor) {
+        let all = args.data.read()?;
+        (place(args.fd.read()?)?, all)
+    } else {
+        (place(args.fd.read()?)?, args.data.read()?)
+    };
     let most = ByteCount::capped(all.len());
-    let Some(to) = to else {
+    match to {
+        Some(to) => send_all(cx, to, split(all, most.get()).0),
         // As into `/dev/null`, which takes everything and looks at nothing.
-        return Ok(most);
-    };
-    let (mut rest, _) = split(all, most.get());
+        None => Ok(most),
+    }
+}
+fn send_all<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    to: &Stream<S>,
+    mut rest: UserRange,
+) -> Result<ByteCount, Early> {
     let mut done = 0usize;
     while !rest.is_empty() {
         let (piece, later) = split(rest, PIECE);
@@ -73,6 +87,16 @@ fn send<S: Sys>(
         let reads = to.write(&mut cx.at, &cx.me, &mut nothing, Until::default());
         return (0, reads.and(Err(why.into())));
     }
+    if wrong!(APieceIsCopiedOutFirst) {
+        let (some, _) = split(piece, 64);
+        let mut buffer = [0; 64];
+        let buffer = Racy::of(&mut buffer);
+        let buffer = must(buffer.part(0, some.len()), "at most as long as the buffer");
+        let copied = Transfer::new(&cx.space, some).get(&mut cx.at, &cx.me, &buffer);
+        if let Err(why) = copied {
+            return (0, Err(why.into()));
+        }
+    }
     let mut from = Transfer::new(&cx.space, piece);
     let mut sent = Ok(0);
     while from.left() > 0 && sent.is_ok() {
@@ -84,6 +108,12 @@ fn send<S: Sys>(
 fn split(all: UserRange, n: usize) -> (UserRange, UserRange) {
     let parts = all.split_at(n.min(all.len()));
     must(parts, "a range is as long as it says")
+}
+/// For a record that the program's memory should have, or take.
+impl From<AccessError> for Early {
+    fn from(why: AccessError) -> Self {
+        StreamEnd::from(why).into()
+    }
 }
 impl From<StreamEnd> for Early {
     fn from(why: StreamEnd) -> Self {

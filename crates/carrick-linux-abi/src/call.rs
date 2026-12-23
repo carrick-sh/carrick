@@ -5,7 +5,7 @@
 //! stack for signals has to be.
 use crate::{Errno, Fd, FileInfo, Pid, StatArm, StatX86, Tid};
 use carrick_arch::UserVa;
-use carrick_wire::Record;
+use carrick_wire::{Record, low_half, wrong};
 use core::fmt::Debug;
 
 /// A Linux system call that has a place in the kernel, whether or not it does anything there yet.
@@ -254,6 +254,23 @@ pub(crate) mod only_here {
 pub trait FromArg: Sized + only_here::OnlyHere {
     /// `None` if it means nothing. What Linux answers then depends on the call.
     fn from_arg(raw: u64) -> Option<Self>;
+}
+/// The same for a type that any number is one of. So there is no error to choose, and whoever reads one gets it.
+pub trait FromAnyArg: only_here::OnlyHere {
+    fn from_any_arg(raw: u64) -> Self;
+}
+/// `None` if it's outside the user half. Whether anything is there is for somebody else.
+///
+/// Some calls only keep an address, and look at it later or never: `set_robust_list`, and the `tls` of `clone`. Linux
+/// takes any number there and gives the same one back, so that is a [`Word`](crate::Word).
+impl only_here::OnlyHere for Option<UserVa> {}
+impl FromAnyArg for Option<UserVa> {
+    fn from_any_arg(raw: u64) -> Option<UserVa> {
+        if wrong!(HalfOfAnAddress) {
+            return UserVa::new(low_half(raw).into());
+        }
+        UserVa::new(raw)
+    }
 }
 
 /// How many bytes a call has moved: `write`, `writev`, `read` and `getrandom`. It's bounded at Linux's `0x7fff_f000`

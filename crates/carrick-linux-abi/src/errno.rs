@@ -19,24 +19,48 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Errno(u16);
 
-impl Errno {
-    pub const EPERM: Errno = Errno(1);
-    pub const ESRCH: Errno = Errno(3);
-    pub const EINTR: Errno = Errno(4);
-    pub const EIO: Errno = Errno(5);
-    pub const EBADF: Errno = Errno(9);
-    pub const ECHILD: Errno = Errno(10);
-    pub const EAGAIN: Errno = Errno(11);
-    pub const ENOMEM: Errno = Errno(12);
-    pub const EACCES: Errno = Errno(13);
-    pub const EFAULT: Errno = Errno(14);
-    pub const EBUSY: Errno = Errno(16);
-    pub const EEXIST: Errno = Errno(17);
-    pub const EINVAL: Errno = Errno(22);
-    pub const EMFILE: Errno = Errno(24);
-    pub const EPIPE: Errno = Errno(32);
-    pub const ENOSYS: Errno = Errno(38);
+macro_rules! errors {
+    ($($name:ident = $number:literal,)+) => {
+        impl Errno { $(pub const $name: Errno = Errno($number);)+ }
+        /// Each error as a type, for a declaration that says which one a call answers to an argument that means nothing.
+        pub mod or {
+            use super::{Errno, Refusal};
+            $(#[expect(
+                clippy::upper_case_acronyms,
+                reason = "these are the names that every man page has for them"
+            )]
+            #[doc = concat!("[`Errno::", stringify!($name), "`]")]
+            pub enum $name {}
+            impl Refusal for $name {
+                const WHY: Errno = Errno::$name;
+            })+
+        }
+    };
+}
+errors! {
+    EPERM = 1,
+    ESRCH = 3,
+    EINTR = 4,
+    EIO = 5,
+    EBADF = 9,
+    ECHILD = 10,
+    EAGAIN = 11,
+    ENOMEM = 12,
+    EACCES = 13,
+    EFAULT = 14,
+    EBUSY = 16,
+    EEXIST = 17,
+    EINVAL = 22,
+    EMFILE = 24,
+    EPIPE = 32,
+    ENOSYS = 38,
+}
+/// What a call answers to an argument that means nothing. The types in [`or`] are the only ones.
+pub trait Refusal {
+    const WHY: Errno;
+}
 
+impl Errno {
     /// Crate-private so callers cannot feed an error code into a success count.
     pub(crate) const fn code(self) -> u16 {
         self.0

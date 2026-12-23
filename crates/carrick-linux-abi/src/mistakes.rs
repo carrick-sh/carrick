@@ -40,4 +40,6 @@ carrick_wire::mistakes! {
     ZeroIsAChild => ["carrick-linux-abi whom_waitid_means" says "1 and 0x0"];
     /// A parent that asks how its child ended hears that signal 7 killed it, and not that its code was 7.
     ACodeLooksLikeASignal => ["carrick-linux-abi a_parent_hears_how_its_child_ended" says "after code"];
+    /// An address keeps only its low half. Every test program that is small enough goes on working.
+    HalfOfAnAddress => ["carrick-guest-linux an_address_is_in_the_user_half" says "0x7fff00001000"];
 }
