@@ -32,8 +32,8 @@ macro_rules! flags {
 }
 
 record! {
-    /// An address or a length as the program wrote it, so any number at all. The door makes an argument of it, and
-    /// treats it like one from a register.
+    /// An address or a length as the program wrote it, so any number at all. The door makes an argument of it, as if it
+    /// had come in a register. What a length may be is for the call: a piece of `writev`'s isn't read like `write`'s.
     pub struct Word(u64);
 }
 impl Word {
@@ -81,7 +81,7 @@ impl FromArg for Many {
 
 // Files.
 record! {
-    /// One piece of what writev(2) writes. There are 16 bytes to each.
+    /// One piece of what writev(2) writes. There are 16 bytes to each. `pieces_of_writev`, beside the door, reads them.
     pub struct Iovec {
         pub base: Word,
         pub len: Word,

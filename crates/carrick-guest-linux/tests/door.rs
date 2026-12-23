@@ -1,13 +1,13 @@
 //! What a program passes in its registers, and what we make of it. The numbers and the answers are those of
 //! `edges` and `limits` in the ladder, which run on real Linux on both CPUs.
 use carrick_arch::{UserRegs, UserVa};
-use carrick_guest_linux::{Arg, LinuxRegs};
+use carrick_guest_linux::{Arg, LinuxRegs, pieces_of_writev};
 use carrick_linux_abi::{
-    Aarch64, Answer, Call, Errno, Fd, Limit, OpenFlags, Pid, PollFd, Rlimit, Signal, SignalSet,
-    Whom, Word, WriteCount, X86_64, aarch64, x86_64,
+    Aarch64, Answer, Call, Errno, Fd, Iovec, Limit, OpenFlags, Pid, PollFd, Rlimit, Signal,
+    SignalSet, Whom, Word, WriteCount, X86_64, aarch64, x86_64,
 };
 use carrick_mem::UserRange;
-use carrick_wire::Record;
+use carrick_wire::{Cursor, Record, bytes_of};
 
 type X86 = carrick_cpu_x86::Regs;
 type Arm = carrick_cpu_arm64::Regs;
@@ -225,8 +225,80 @@ fn a_buffer_is_all_in_the_user_half() {
         for (_, [_, buffer, count, ..]) in both(WRITE, [1, at, len, 0, 0, 0]) {
             let want = good.then(|| UserRange::new(at, len as usize).unwrap());
             let want = want.ok_or(Errno::EFAULT);
-            assert_eq!(buffer.buffer(count), want, "{len:#x} bytes at {at:#x}");
+            assert_eq!(
+                buffer.buffer_of_read_or_write(count),
+                want,
+                "{len:#x} bytes at {at:#x}"
+            );
         }
+    }
+}
+
+/// `tests/linux.rs` asks real Linux for these two as well.
+#[test]
+fn a_length_is_read_as_its_call_does() {
+    const MOST: u64 = WriteCount::MAX as u64;
+    const TOP: u64 = UserVa::END;
+    let at = |from, len| Ok(UserRange::new(from, len as usize).unwrap());
+    let bad = Err(Errno::EFAULT);
+    for (from, len, whole, capped) in [
+        (4096, 0, at(4096, 0), at(4096, 0)),
+        (4096, 100, at(4096, 100), at(4096, 100)),
+        (4096, MOST + 1, at(4096, MOST + 1), at(4096, MOST)),
+        (4096, 1 << 62, bad, at(4096, MOST)),
+        (4096, u64::MAX, bad, at(4096, MOST)),
+        (TOP - MOST, 1 << 62, bad, at(TOP - MOST, MOST)),
+        // What is left after the cut is still too much here.
+        (TOP - 4096, 1 << 62, bad, bad),
+        (TOP + 1, 0, bad, bad),
+        (u64::MAX, 1, bad, bad),
+    ] {
+        for (_, [place, n, ..]) in both(WRITE, [from, len, 0, 0, 0, 0]) {
+            let got = place.buffer_of_read_or_write(n);
+            assert_eq!(got, whole, "write, {len:#x} bytes at {from:#x}");
+            let got = place.buffer_of_getrandom(n);
+            assert_eq!(got, capped, "getrandom, {len:#x} bytes at {from:#x}");
+        }
+    }
+}
+fn word(number: u64) -> Word {
+    Cursor::new(bytes_of(&number)).take().unwrap()
+}
+#[test]
+fn writev_looks_at_all_its_pieces_first() {
+    const MOST: u64 = WriteCount::MAX as u64;
+    const KERNELS: u64 = 0xffff_8000_0000_0000;
+    let (bad, negative) = (Err(Errno::EFAULT), Err(Errno::EINVAL));
+    let long = 1 << 46;
+    let rows: &[(&str, &[(u64, u64)], Result<&[(u64, u64)], Errno>)] = &[
+        ("none", &[], Ok(&[])),
+        ("two", &[(4096, 5), (1, 0)], Ok(&[(4096, 5), (1, 0)])),
+        ("a negative length", &[(4096, u64::MAX)], negative),
+        (
+            "and a bad address",
+            &[(KERNELS, 1), (4096, 1 << 63)],
+            negative,
+        ),
+        ("alone", &[(4096, 1 << 62)], Ok(&[(4096, MOST)])),
+        ("in company", &[(4096, 0), (4096, 1 << 62)], bad),
+        ("a bad address", &[(4096, 1), (KERNELS, 0)], bad),
+        ("behind the limit", &[(4096, long), (KERNELS, 1)], bad),
+        (
+            "together",
+            &[(4096, 6), (8192, long), (1, 3)],
+            Ok(&[(4096, 6), (8192, MOST - 6), (1, 0)]),
+        ),
+    ];
+    for (what, pieces, want) in rows {
+        let of = |&(base, len): &(u64, u64)| Iovec {
+            base: word(base),
+            len: word(len),
+        };
+        let all: Vec<_> = pieces.iter().map(of).collect();
+        let got = pieces_of_writev(&all).map(|parts| parts.collect::<Vec<_>>());
+        let range = |&(from, len): &(u64, u64)| UserRange::new(from, len as usize).unwrap();
+        let want = want.map(|parts| parts.iter().map(range).collect::<Vec<_>>());
+        assert_eq!(got, want, "{what}: {pieces:x?}");
     }
 }
 

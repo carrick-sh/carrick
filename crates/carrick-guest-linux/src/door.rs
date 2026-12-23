@@ -12,9 +12,10 @@ use carrick_arch::{Arch, UserVa};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Answer, Call, Errno, ExitCode, Fd, FromArg, Iovec, Limit, Many, PollFd, Status, Word,
+    WriteCount,
 };
 use carrick_mem::{Sys, UserRange};
-use carrick_wire::{Count, Record, index, wrong};
+use carrick_wire::{Count, Record, index, must, wrong};
 
 pub(crate) fn enter<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>)
 where
@@ -113,8 +114,23 @@ impl Arg {
     /// `len` bytes from here on, all in the user half. Whether anything is there is for whoever copies them.
     ///
     /// Without any bytes the address still has to be in the user half, or just behind it.
-    pub fn buffer(self, len: Arg) -> Result<UserRange, Errno> {
-        UserRange::new(self.0, index(len.0)).ok_or(Errno::EFAULT)
+    fn range(self, len: u64) -> Result<UserRange, Errno> {
+        UserRange::new(self.0, index(len)).ok_or(Errno::EFAULT)
+    }
+    /// What read(2) and write(2) are given, and no other call: all of `len` counts, although they never move more than
+    /// [`WriteCount::MAX`]. So a negative length is EFAULT.
+    pub fn buffer_of_read_or_write(self, len: Arg) -> Result<UserRange, Errno> {
+        self.range(len.0)
+    }
+    /// What getrandom(2) is given: at most [`WriteCount::MAX`] bytes, and only those have to be in the user half. A
+    /// negative length is a very long one.
+    pub fn buffer_of_getrandom(self, len: Arg) -> Result<UserRange, Errno> {
+        let most = if wrong!(GetrandomTakesAllOfItsLength) {
+            len.0
+        } else {
+            len.0.min(WriteCount::MAX as u64)
+        };
+        self.range(most)
     }
     /// The same for a record. `None` is a null pointer, which is an error for some calls, and others then leave the
     /// record out.
@@ -122,24 +138,24 @@ impl Arg {
         if self.0 == 0 {
             return Ok(None);
         }
-        self.buffer(Arg(size_of::<T>() as u64)).map(Some)
+        self.range(size_of::<T>() as u64).map(Some)
     }
-    /// The pieces of writev(2): so many [`Iovec`]s, one behind the other. More than 1024 are EINVAL, wherever they are.
+    /// Where the list of writev(2) is, and [`pieces_of_writev`] is for what's in it: so many [`Iovec`]s, one behind the other. More than 1024 are EINVAL, wherever they are.
     /// And if there are none, nobody looks at the address.
     pub fn pieces(self, count: Arg) -> Result<UserRange, Errno> {
         let count = count.read::<Many>(Errno::EINVAL)?;
         let count = count.up_to(Many::MOST_PIECES).ok_or(Errno::EINVAL)?;
         if count.is_none() && !wrong!(NoPiecesNeedAPlace) {
-            return Arg(0).buffer(Arg(0));
+            return Arg(0).range(0);
         }
-        self.buffer(Arg(count.bytes_of::<Iovec>() as u64))
+        self.range(count.bytes_of::<Iovec>() as u64)
     }
     /// What poll(2) and ppoll(2) are asked: so many [`PollFd`]s. More than the process may have open (the soft
     /// `RLIMIT_NOFILE`) are EINVAL, wherever they are. Unlike in `writev`, a bad address is EFAULT with none too.
     pub fn polled(self, count: Arg, may_be_open: Limit) -> Result<UserRange, Errno> {
         let count = count.read::<Many>(Errno::EINVAL)?;
         let count = count.up_to(may_be_open).ok_or(Errno::EINVAL)?;
-        self.buffer(Arg(count.bytes_of::<PollFd>() as u64))
+        self.range(count.bytes_of::<PollFd>() as u64)
     }
     /// Some calls want to hear how long a record is, and answer EINVAL to any other length than ours.
     pub fn is_length_of<T: Record>(self) -> Result<(), Errno> {
@@ -157,7 +173,36 @@ impl Arg {
         ExitCode::from_arg(self.0)
     }
 }
-/// What a program left in its memory is as good as what it passes in a register.
+/// The bytes that writev(2) writes, piece by piece, and no more than [`WriteCount::MAX`] of them. It wants the whole list
+/// at once, in the kernel's own memory, because Linux looks at all of it before anything moves:
+///
+/// 1. A negative length anywhere is EINVAL, whatever is wrong with an address.
+/// 2. Then each piece has to be in the user half with all of its length, or it's EFAULT. That goes for those behind the
+///    last byte that will move, too. Only a piece without company is cut first, as in `getrandom`.
+pub fn pieces_of_writev(all: &[Iovec]) -> Result<impl Iterator<Item = UserRange>, Errno> {
+    let negative = |piece: &Iovec| piece.len.get().cast_signed() < 0;
+    if all.iter().any(negative) && !wrong!(ANegativePieceIsAFault) {
+        return Err(Errno::EINVAL);
+    }
+    if let [one] = all {
+        Arg::from(one.base).buffer_of_getrandom(one.len.into())?;
+    } else {
+        for piece in all {
+            Arg::from(piece.base).range(piece.len.get())?;
+        }
+    }
+    let mut left = WriteCount::MAX as u64;
+    Ok(all.iter().map(move |piece| {
+        let len = piece.len.get().min(left);
+        if !wrong!(PiecesHaveNoLimitTogether) {
+            left = left.saturating_sub(len)
+        }
+        let part = UserRange::new(piece.base.get(), index(len));
+        must(part, "the whole piece is in the user half")
+    }))
+}
+/// What a program left in its memory, as if it had come in a register. It's no better than that. And what a length means
+/// there depends on the call too.
 impl From<Word> for Arg {
     fn from(word: Word) -> Arg {
         Arg(word.get())

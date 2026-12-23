@@ -193,7 +193,10 @@ fn run(cx: &mut Cx, space: &Space, start: Start, says: [&[u8]; 2]) {
         if call == Call::Write {
             let fd = a.fd().expect("one that may be open");
             let to = &mut left[usize::from(fd == Fd::STDERR)];
-            let mut from = Transfer::new(space, b.buffer(c).expect("in the user half"));
+            let mut from = Transfer::new(
+                space,
+                b.buffer_of_read_or_write(c).expect("in the user half"),
+            );
             let n = from.left();
             let mut text = [0; 64];
             let text = &mut text[..n];

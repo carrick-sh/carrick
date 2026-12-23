@@ -2,7 +2,7 @@
 //! on arm64 in `native-arm64`.
 #![cfg(target_os = "linux")]
 use carrick_arch::{PAGE, UserRegs, UserVa};
-use carrick_guest_linux::{Arg, LinuxRegs};
+use carrick_guest_linux::{Arg, LinuxRegs, pieces_of_writev};
 #[cfg(target_arch = "aarch64")]
 use carrick_linux_abi::aarch64 as host;
 #[cfg(target_arch = "x86_64")]
@@ -79,6 +79,9 @@ impl Room {
         assert!(at < 1 << 46, "a program of ours has no memory at {at:#x}");
         Room(at)
     }
+    fn end(&self) -> u64 {
+        self.0 + Self::LEN as u64
+    }
     /// As many of these as it has room for.
     fn fill<T: Copy>(&self, with: T) {
         let first: *mut T = std::ptr::with_exposed_provenance_mut(self.0 as usize);
@@ -148,5 +151,89 @@ fn linux_counts_records_as_we_do() {
             #[cfg(target_arch = "x86_64")]
             assert_eq!(linux(host::SYS_POLL, [at, count, 0]), got, "{count:#x}");
         }
+    }
+}
+
+/// `/dev/null` takes whatever is in the user half, and `/dev/zero` gives as much as there is room for.
+#[test]
+fn linux_reads_a_length_as_we_do() {
+    let (null, room) = (null(), Room::new());
+    let zero = File::open("/dev/zero").expect("everybody's");
+    let [null, zero] = [&null, &zero].map(|file| file.as_raw_fd() as u64);
+    // One page, and then the hole.
+    let last = room.end() - PAGE as u64;
+    let most = WriteCount::MAX as u64;
+    let lengths = [
+        0,
+        1,
+        PAGE as u64,
+        most,
+        most + 1,
+        HIGH,
+        HIGH | 1,
+        1 << 62,
+        1 << 63,
+        u64::MAX,
+    ];
+    for at in [last, KERNELS] {
+        for len in lengths {
+            let got = arg(at).buffer_of_read_or_write(arg(len));
+            let moves = got.map(|all| WriteCount::capped(all.len()).get());
+            let says = linux(host::SYS_WRITE, [null, at, len]);
+            assert_eq!(says, ours(moves), "write, {len:#x} bytes at {at:#x}");
+            // Only one page is there, and neither of these says anything about the rest.
+            let there = |n: usize| n.min(PAGE);
+            let says = linux(host::SYS_READ, [zero, at, len]);
+            assert_eq!(
+                says,
+                ours(got.map(|all| there(all.len()))),
+                "read, {len:#x} bytes at {at:#x}"
+            );
+
+            let got = arg(at).buffer_of_getrandom(arg(len));
+            let says = linux(host::SYS_GETRANDOM, [at, len, 0]);
+            assert_eq!(
+                says,
+                ours(got.map(|all| there(all.len()))),
+                "getrandom, {len:#x} bytes at {at:#x}"
+            );
+        }
+    }
+}
+#[test]
+fn linux_reads_the_pieces_as_we_do() {
+    let (null, room) = (null(), Room::new());
+    let (fd, at) = (null.as_raw_fd() as u64, room.0);
+    let long = 1 << 45;
+    let lists: &[&[(u64, u64)]] = &[
+        &[(at, 5)],
+        &[(at, 1 << 62)],
+        &[(at, u64::MAX)],
+        &[(at, 1 << 63)],
+        &[(KERNELS, 0)],
+        &[(KERNELS, 1)],
+        &[(KERNELS, u64::MAX)],
+        &[(at, 0), (at, 1 << 62)],
+        &[(at, 1 << 62), (at, 0)],
+        &[(KERNELS, 0), (at, 1)],
+        &[(at, 1), (KERNELS, 0)],
+        &[(KERNELS, 1), (at, u64::MAX)],
+        &[(at, u64::MAX), (KERNELS, 1)],
+        &[(at, long), (at, long)],
+        &[(at, 6), (at, long), (at, 3)],
+        &[(at, long), (KERNELS, 1)],
+        &[(at, long), (at, 1 << 62)],
+        &[(at, long), (at, u64::MAX)],
+    ];
+    for list in lists {
+        let of = |&(base, len): &(u64, u64)| Iovec {
+            base: word(base),
+            len: word(len),
+        };
+        let all: Vec<_> = list.iter().map(of).collect();
+        let got = pieces_of_writev(&all).map(|parts| parts.map(|part| part.len()).sum());
+        let place = all.as_ptr().expose_provenance() as u64;
+        let says = linux(host::SYS_WRITEV, [fd, place, all.len() as u64]);
+        assert_eq!(says, ours(got), "{list:x?}");
     }
 }

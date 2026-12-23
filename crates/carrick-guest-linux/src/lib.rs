@@ -22,7 +22,7 @@ mod signal;
 mod start;
 mod write;
 
-pub use door::Arg;
+pub use door::{Arg, pieces_of_writev};
 pub use linux::Linux;
 pub use load::{Start, place};
 pub use regs::LinuxRegs;

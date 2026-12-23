@@ -27,14 +27,14 @@ pub(crate) fn write<S: Sys>(
     len: Arg,
 ) -> Result<WriteCount, Early> {
     if wrong!(AddressBeforeDescriptor) {
-        from.buffer(len)?;
+        from.buffer_of_read_or_write(len)?;
     }
     let to = match fd.fd()? {
         Fd::STDOUT => &process.out[0],
         Fd::STDERR => &process.out[1],
         _ => return Err(Errno::EBADF.into()),
     };
-    let all = from.buffer(len)?;
+    let all = from.buffer_of_read_or_write(len)?;
     let most = WriteCount::capped(all.len());
     let Some(to) = to else {
         // As into `/dev/null`, which takes everything and looks at nothing.

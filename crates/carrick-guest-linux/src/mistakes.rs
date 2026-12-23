@@ -21,6 +21,15 @@ carrick_wire::mistakes! {
     /// `writev` looks where its pieces are, although there are none.
     NoPiecesNeedAPlace => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
         says ": 0 pieces at 0x1000"];
+    /// `getrandom` with a very long length is a bad address, and not as many bytes as there is room for.
+    GetrandomTakesAllOfItsLength => ["carrick-guest-linux a_length_is_read_as_its_call_does"
+        says "getrandom, 0x7ffff001 bytes"];
+    /// `writev` answers EFAULT to a negative length.
+    ANegativePieceIsAFault => ["carrick-guest-linux writev_looks_at_all_its_pieces_first"
+        says "a negative length"];
+    /// Each piece of `writev`'s stays within the limit, and together they don't. So its answer isn't what it wrote.
+    PiecesHaveNoLimitTogether => ["carrick-guest-linux writev_looks_at_all_its_pieces_first"
+        says "together"];
     /// Half of a program's 16 random bytes are always zero.
     HalfOfThemAreZero => ["carrick-ladder on_carrick::every_program_gets_random_bytes_of_its_own"
         says "in every program"];
