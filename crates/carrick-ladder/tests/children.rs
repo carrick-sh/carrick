@@ -10,6 +10,7 @@ use carrick_ladder::{
     programs::{self, Case, TargetArch},
     run::{launch, status},
 };
+use carrick_wire::Count;
 use std::{sync::LazyLock, time::Duration};
 
 /// It checks its own laws.
@@ -58,15 +59,79 @@ fn as_on_linux(cpus: u32, case: &Case) -> Counts {
     stop(machine)
 }
 
+/// What a machine has done in its life, from its start to its end.
+#[derive(Debug, PartialEq, Eq)]
+struct Work {
+    calls: u64,
+    /// Because one of two processes writes to a page that both have.
+    pages_copied: u64,
+    frames: u64,
+    /// The rest depends on who is faster, so it's only there with one CPU. On two, parent and child may have a fault for one
+    /// page at the same moment, and two lines may go to the host together.
+    alone: Option<Alone>,
+}
+#[derive(Debug, PartialEq, Eq)]
+struct Alone {
+    faults: u64,
+    flushes: u64,
+    requests: u64,
+    doorbells: u64,
+}
+impl Work {
+    fn of(counts: &Counts, cpus: u32) -> Work {
+        let count = |what: Count| counts.kernel[what as usize];
+        Work {
+            calls: count(Count::Call),
+            pages_copied: count(Count::PageCopied),
+            frames: count(Count::FrameOut),
+            alone: (cpus == 1).then(|| Alone {
+                faults: count(Count::Fault),
+                flushes: count(Count::Flush),
+                requests: count(Count::Request),
+                doorbells: counts.doorbells,
+            }),
+        }
+    }
+}
 /// It forks, and both write to a page that they had together. As the first process of its container, and in a child of that.
+///
+/// Each time that costs exactly the same. If a change makes it cost something else, the numbers here change with it, and
+/// whoever reads that change sees it.
 #[test]
 fn the_first_child() {
-    alone(|| {
+    let first = |alone| Work {
+        calls: 7,
+        pages_copied: 2,
+        frames: 106,
+        alone,
+    };
+    let second = |alone| Work {
+        calls: 10,
+        pages_copied: 4,
+        frames: 120,
+        alone,
+    };
+    let hosts = |faults, flushes| Alone {
+        faults,
+        flushes,
+        requests: 11,
+        doorbells: 7,
+    };
+    alone(move || {
         for round in 0..100 {
-            for name in ["first_child", "first_child-child"] {
-                let counts = as_on_linux(1 + round % 2, case(name));
-                if round < 2 {
-                    eprintln!("{name}, {} CPUs: {counts:?}", 1 + round % 2)
+            let cpus = 1 + round % 2;
+            let alone = |faults, flushes| (cpus == 1).then(|| hosts(faults, flushes));
+            for (name, work) in [
+                ("first_child", first(alone(5, 4))),
+                ("first_child-child", second(alone(10, 6))),
+            ] {
+                let counts = as_on_linux(cpus, case(name));
+                let did = Work::of(&counts, cpus);
+                if cfg!(target_arch = "x86_64") {
+                    assert_eq!(did, work, "{name} on {cpus} CPUs: {counts:?}")
+                } else if round < 2 {
+                    // Another file, and another number of pages. Nobody has run this on a Mac yet.
+                    eprintln!("{name} on {cpus} CPUs: {did:?}")
                 }
             }
         }
