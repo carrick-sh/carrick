@@ -511,7 +511,7 @@ pub struct Launch { pub personality: PersonalityName, pub payload: Bytes, pub st
 /// Each says only what it needs, so a slot that says more is malformed. Slice 8 adds addresses, `Accept` and options.
 pub enum Request {
     Open { stream: StreamId, offer: Offer },          Close { stream: StreamId },
-    Recv { stream: StreamId, into: Span },            Send { stream: StreamId, from: Span },
+    Recv { stream: StreamId, into: Span },            Send { stream: StreamId, ring: Span, first: u64 },
     NextCommand { into: Span },                       Report { job: JobId, news: News },
 }
 pub struct Reply { pub count: u64, pub error: Option<HostError> }  // how much happened, and why it stopped
@@ -538,6 +538,13 @@ pub(crate) struct ReplyTo { /* slot, CPU, link */ }  // dropped unanswered, it a
 **Slots have fixed owners.** The control thread has slots 0 and 1. Stream *n* has 2+3n, 3+3n and 4+3n, for receiving, sending and control. So nothing ever waits for a slot, nobody hands them out, and a machine can have 5,460 streams. Slice 9 takes its slots from the top, 64 for each folder, so that one dead folder can't stop another.
 
 **A stream holds 64 KiB,** as a pipe of Linux does (pipe(7)). With one page, a program that writes short lines is asleep far more often than it need be (#4570). The bytes lie in neighbouring frames, so one `Send` can carry all of them. If the memory is in pieces, the stream gets the longest run there is, down to one page, and its size is the length of that run. So a launch fails only when there is no memory, and not for want of neighbours.
+
+**The host looks again before it answers a `Send`.** An answer costs the kernel an interrupt, and then a trip to ask for what the program has written meanwhile. On bare metal and on an M4 there nearly always was something (#4570). So a `Send` names the stream's whole ring and the number of its first byte, and one word of the slot says how many bytes the stream has had in all. The kernel raises that word with each write while the `Send` is out. The host takes what is there, looks at the word again, and answers once for all of it.
+
+- **It answers as soon as nothing waits.** So a single line is answered as early as before.
+- **And after half a ring at the latest,** or a program that never stops writing would sleep on a full stream that the host has long emptied. The same if whoever gets the bytes takes fewer than there are, or refuses.
+- **The word is only a hint for when to look, and no authority.** It can't be less than what the host has taken, nor more than a ring ahead of that. If it is when the `Send` comes, the machine stops, and later the host just stops looking. The kernel accepts an answer only for bytes that it has.
+- **Nothing is lost between the last look and the answer.** Whatever comes then waits in the ring, and the kernel asks for it when the answer comes, as it always did.
 
 **The outbox is a ring in RAM,** and only `ring` decides whether an exit is needed. It rings by exiting, which is level with KVM's own doorbell and works the same on both machines.
 
