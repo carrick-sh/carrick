@@ -165,7 +165,8 @@ impl<S: Sys> Process<S> {
 }
 const ANOTHER: &str = "a wait for a process got what it hadn't asked for";
 
-/// `exec`. All of it is the running thread's, so it can't be done to another process, or with another's [`Sole`].
+/// `exec`. All of it is the running thread's, so it can't be done to another process. Another's [`Sole`] would build,
+/// because it says whose it is only by its number. So both that take one [`check`] that it's this thread's.
 /// Whatever can fail comes before [`narrow`](Cx::narrow).
 impl<S: Sys> Cx<'_, S> {
     /// Ends every other thread of the process, and returns once they have gone. It only fails if the process is
@@ -346,7 +347,7 @@ impl<S: Sys> carrick_sync::Law for CurrentSpace<S> {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 
-/// Proof that its thread is the only one left. Spend it with [`Cx::reopen`].
+/// Proof that its thread, the one with this number, is the only one left in its process. Spend it with [`Cx::reopen`].
 #[must_use]
 pub struct Sole(ThreadId);
 

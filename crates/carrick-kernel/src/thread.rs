@@ -222,10 +222,14 @@ impl<'a, S: Sys> Cx<'a, S> {
     }
     /// Behind everybody who is ready. Returns at once if nobody is. It doesn't look for a kill, because whoever
     /// goes back to its program does.
+    ///
+    /// Not while the caller has a turn that others wait for, such as a flag in a gate that says who copies. The locks
+    /// can't tell. Those others would wait for whatever program runs next, and that may compute for ever.
     pub fn give_way(&mut self) {
         todo!("slice 2, F3")
     }
-    /// For long loops. A drain point, then [`give_way`](Cx::give_way), and then a look for a kill.
+    /// For long loops. A drain point, then [`give_way`](Cx::give_way), and then a look for a kill. So it's
+    /// also not for anybody who has a turn that others wait for.
     pub fn breathe(&mut self) -> Result<(), Killed> {
         todo!("slice 2, F3")
     }
