@@ -12,6 +12,7 @@ use carrick_sync::{
 use carrick_wire::{Count, End, Event, Racy, check, must, wrong};
 use core::{
     marker::PhantomData,
+    mem::ManuallyDrop,
     ops::Deref,
     ptr::null_mut,
     sync::atomic::Ordering::{Relaxed, SeqCst},
@@ -125,7 +126,13 @@ impl<S: Sys> Thread<S> {
             regs: &mut regs,
         };
         let loaded = kind.load(&mut cx, &what);
-        drop(what);
+        let Launch { payload, stdio, .. } = what;
+        drop(stdio);
+        if wrong!(APayloadIsKept) {
+            let _for_ever = ManuallyDrop::new(payload);
+        } else {
+            drop(payload)
+        }
         program.process.has_loaded(&mut cx.at, loaded);
         if loaded.is_ok() {
             cx.run()
