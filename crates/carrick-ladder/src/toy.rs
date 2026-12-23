@@ -87,6 +87,8 @@ pub enum Refusal {
 /// Why a call returned early. A dying thread gets no answer, because nobody will read it.
 enum Early {
     Refused(Refusal),
+    /// A page of the program itself has no memory. So the program ends.
+    OutOfMemory,
     Dying,
 }
 impl From<Refusal> for Early {
@@ -113,7 +115,7 @@ impl From<StreamEnd> for Early {
             StreamEnd::Ended(e) => e.into(),
             StreamEnd::Fault => Early::Refused(Refusal::BadAddress),
             StreamEnd::Host(_) => Early::Refused(Refusal::NoOutput),
-            StreamEnd::NoMemory => todo!("slice 2, F2: the program ends"),
+            StreamEnd::NoMemory => Early::OutOfMemory,
         }
     }
 }
@@ -426,6 +428,7 @@ where
         match answer {
             Ok(n) => cx.regs().answer(n),
             Err(Early::Refused(why)) => cx.regs().answer(why as u64),
+            Err(Early::OutOfMemory) => cx.process().end(&mut cx.at, Kill::OutOfMemory),
             Err(Early::Dying) => {}
         }
     }
