@@ -4,18 +4,16 @@
     reason = "it says that the kernel is there, before there is a lock"
 )]
 use crate::{
-    AllIdle, Begin, Channel, Checker, Ground, Kinds, Owners, Process, Program, Requests, Seat,
-    ThisCpu, Thread, ThreadId,
+    AllIdle, Begin, Channel, Checker, Container, Ground, Kinds, Owners, Process, Program, Requests,
+    Seat, ThisCpu, Thread, ThreadId,
     control::{ROOM, control},
     job::Job,
     random::Random,
-    sched::{Desk, Real, RunQueue, give_way, hurry, start},
+    sched::{Desk, Real, RunQueue, give_way, hurry, may_run, prepare},
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE};
-use carrick_mem::{Memory, NoMemory, Pool, Ref, Sys};
-use carrick_sync::{
-    At, CpuL, Current, Drain, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
-};
+use carrick_mem::{Memory, NoMemory, Pool, Pooled, Ref, Sys};
+use carrick_sync::{At, CpuL, Current, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top};
 use carrick_wire::{
     BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Seed, SlotTable, StartError, check, index,
     must, wrong,
@@ -47,6 +45,10 @@ fn all_is_over<S: Sys>(idle: &mut AllIdle<'_, S>) {
     check(
         kernel.processes.live() == 0,
         "LEAVE: the machine is over, and a program isn't",
+    );
+    check(
+        kernel.containers.live() == 0,
+        "LEAVE: the machine is over, and a container isn't",
     );
     check(
         kernel.jobs.live() == 0,
@@ -92,8 +94,11 @@ pub fn run_with<A: Arch>(
         );
         // SAFETY: nobody reads it before `ready`.
         unsafe { (&raw mut (*home).kernel).write(kernel) };
-        let thread = kernel.start(&mut at, None, Begin::Kernel(first));
-        must(thread.ok(), "no memory for the first thread");
+        let thread = kernel.new_thread(&mut at, None, Begin::Kernel(first));
+        Thread::start(
+            &must(thread.ok(), "no memory for the first thread"),
+            &mut at,
+        );
         ready.store(1, Release);
         (1..record.cpus).for_each(|other| A::wake(CpuId(other)));
     }
@@ -104,10 +109,11 @@ pub fn run_with<A: Arch>(
 /// One machine's kernel. CPU 0 builds it, and it lives as long as the machine.
 pub struct Kernel<S: Sys> {
     pub(crate) kinds: Kinds<S>,
-    pub(crate) processes: Pool<Process<S>>,
-    pub(crate) threads: Pool<Thread<S>>,
-    pub(crate) jobs: Pool<Job<S>>,
-    pub(crate) channels: Pool<Channel<S>>,
+    pub(crate) containers: &'static Pool<Container<S>>,
+    pub(crate) processes: &'static Pool<Process<S>>,
+    pub(crate) threads: &'static Pool<Thread<S>>,
+    pub(crate) jobs: &'static Pool<Job<S>>,
+    pub(crate) channels: &'static Pool<Channel<S>>,
     pub(crate) requests: &'static Requests<S>,
     last: Locked<LastId, ObjectL, S>,
     random: Random<S>,
@@ -117,7 +123,12 @@ pub struct Kernel<S: Sys> {
 /// programs too.
 pub(crate) struct Scheduler<S: Sys> {
     seat: fn() -> S::Seat,
-    start: fn(&mut At<'_, Drain>, Ref<Thread<S>>, KernelStack),
+    /// Where the thread will begin.
+    prepare: fn(&S::Seat, KernelStack),
+    /// Its stack is prepared. Now somebody may queue it.
+    pub(crate) may_run: fn(Ref<Thread<S>>),
+    /// The stack of a thread that nobody has ever started.
+    pub(crate) unused_stack: fn(&S::Seat) -> Option<KernelStack>,
     pub(crate) give_way: fn(&mut At<'_, Top>),
     pub(crate) hurry: fn(&S::Seat, &mut At<'_, MembersL>),
     /// For the idle check.
@@ -146,17 +157,20 @@ impl<A: Arch> Kernel<Real<A>> {
         kinds(&mut all, at)?;
         Ok(Kernel {
             kinds: all,
-            processes: Pool::listed::<Real<A>, _>(at)?,
-            threads: Pool::listed::<Real<A>, _>(at)?,
-            jobs: Pool::listed::<Real<A>, _>(at)?,
-            channels: Pool::listed::<Real<A>, _>(at)?,
+            containers: pool::<Real<A>, _>(at)?,
+            processes: pool::<Real<A>, _>(at)?,
+            threads: pool::<Real<A>, _>(at)?,
+            jobs: pool::<Real<A>, _>(at)?,
+            channels: pool::<Real<A>, _>(at)?,
             requests: ThisCpu::here(at).0.ground.requests,
             last: Locked::new(LastId(Some(0))),
             random: Random::new(),
             sched: const {
                 &Scheduler {
                     seat: Seat::new,
-                    start: start::<A>,
+                    prepare: prepare::<A>,
+                    may_run: may_run::<A>,
+                    unused_stack: Seat::unused_stack,
                     give_way: give_way::<A>,
                     hurry: hurry::<A>,
                     has_stack: Seat::has_stack,
@@ -165,18 +179,25 @@ impl<A: Arch> Kernel<Real<A>> {
         })
     }
 }
+/// One that knows who is live. It isn't in the [`Kernel`] itself, which has to fit on a stack while it's made.
+fn pool<S: Sys, T: Pooled>(at: &mut At<'_, Top>) -> Result<&'static Pool<T>, NoMemory> {
+    let pool = Pool::listed::<S, _>(at)?;
+    S::memory().keep(at, pool)
+}
 impl<S: Sys> Kernel<S> {
     /// Fills it with random bytes that nobody else gets.
+    ///
+    /// Bare: random bytes, which mean nothing until the caller says so.
     pub fn random<H: Level>(&self, at: &mut At<'_, H>, into: &mut [u8]) {
         self.random.fill(at, into)
     }
-    /// A new thread, which any CPU may run from now on. All that can fail comes first.
-    pub(crate) fn start(
+    /// A new thread with its stack, which nobody runs before [`Thread::start`]. To give it up, drop it.
+    pub(crate) fn new_thread(
         &'static self,
         at: &mut At<'_, Top>,
         program: Option<Program<S>>,
         begin: Begin<S>,
-    ) -> Result<(), StartError> {
+    ) -> Result<Ref<Thread<S>>, StartError> {
         let id = self.last.with(at, |last, _| {
             let last = last.0.as_mut()?;
             *last += 1;
@@ -189,19 +210,14 @@ impl<S: Sys> Kernel<S> {
         if wrong!(LaunchLosesItsStack) {
             early = Some(stacks.take(at)?)
         }
-        let thread = Ref::new(at, &self.threads, thread)?;
+        let thread = Ref::new(at, self.threads, thread)?;
+        // Last of all. Until the thread has it, nobody would give it back.
         let stack = match early {
             Some(stack) => stack,
             None => stacks.take(at)?,
         };
-        if let Some(program) = &thread.program
-            && let Err(why) = program.process.join(at, thread.clone())
-        {
-            stacks.give(&mut at.lend(), stack);
-            return Err(why);
-        }
-        (self.sched.start)(&mut at.lend(), thread, stack);
-        Ok(())
+        (self.sched.prepare)(thread.seat(), stack);
+        Ok(thread)
     }
     /// No thread starts from now on.
     pub(crate) fn start_no_more(&self, at: &mut At<'_, Top>) -> NoMoreStarts {
@@ -299,6 +315,8 @@ impl<A: Arch> Home<A> {
     }
 }
 /// Where the kernel sees an address that the loader has chosen.
+///
+/// Bare until #4616: an address of the guest, as the boot record or the ring has it.
 pub(crate) fn seen<A: Arch>(at: u64) -> NonNull<u8> {
     let page = A::window(Frame(at / PAGE as u64));
     // SAFETY: inside that page.

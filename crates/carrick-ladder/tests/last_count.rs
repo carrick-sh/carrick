@@ -20,6 +20,29 @@ use std::{
 };
 
 const ROUNDS: u32 = if cfg!(miri) { 20 } else { 2_000 };
+const SETUP: Setup = Setup {
+    cpus: 2,
+    ram: 2 << 20,
+    drain: own_errands,
+};
+
+/// CPU 0 makes something, and each CPU gets a count on it.
+fn each_gets_one<T: Clone>(cpu: CpuId, shelf: &Mutex<Option<T>>, new: impl FnOnce() -> T) -> T {
+    if cpu != CpuId(0) {
+        loop {
+            if let Some(its) = shelf.lock().unwrap().take() {
+                return its;
+            }
+            thread::yield_now()
+        }
+    }
+    let new = new();
+    while shelf.lock().unwrap().is_some() {
+        thread::yield_now()
+    }
+    *shelf.lock().unwrap() = Some(new.clone());
+    new
+}
 
 /// In each round CPU 0 makes something, and both CPUs have a count on it. Each does `with` it what it likes,
 /// and lets go under no lock, at the same moment as the other.
@@ -31,30 +54,11 @@ fn both_let_go<T: Clone + Send>(
     let shelf = Mutex::new(None);
     // It orders nothing. Or whoever lets go last would see what the other did with it because of that.
     let both = Meeting::new("both let go of it at the same moment");
-    let setup = Setup {
-        cpus: 2,
-        ram: 2 << 20,
-        drain: own_errands,
-    };
-    Fake::run(setup, |cpu, at, _| {
+    Fake::run(SETUP, |cpu, at, _| {
         let mut stays = (cpu == CpuId(0)).then(|| both.stays(ROUNDS));
         let mut comes = (cpu != CpuId(0)).then(|| both.comes(ROUNDS));
         for round in 0..ROUNDS {
-            let mine = if cpu == CpuId(0) {
-                let new = new(at);
-                while shelf.lock().unwrap().is_some() {
-                    thread::yield_now()
-                }
-                *shelf.lock().unwrap() = Some(new.clone());
-                new
-            } else {
-                loop {
-                    if let Some(its) = shelf.lock().unwrap().take() {
-                        break its;
-                    }
-                    thread::yield_now()
-                }
-            };
+            let mine = each_gets_one(cpu, &shelf, || new(at));
             with(cpu, &mine);
             stays.iter_mut().for_each(Stays::stay);
             comes.iter_mut().for_each(Comes::come);
@@ -92,6 +96,29 @@ fn the_last_ref_sees_what_the_others_did() {
         both_let_go(new, write, |round| {
             while ENDED.load(Relaxed) <= round {
                 thread::yield_now()
+            }
+        });
+    })
+}
+/// Whoever is the last one that has a page writes there, and doesn't copy it. So it looks how many have it, and then it
+/// has to see what the others did there.
+#[test]
+fn the_last_owner_sees_what_the_others_did() {
+    alone("the_last_owner_sees_what_the_others_did", || {
+        let shelf = Mutex::new(None);
+        Fake::run(SETUP, |cpu, at, _| {
+            for _ in 0..ROUNDS {
+                let new = || Fake::memory().frames.take(at).expect("room for a few");
+                let mine = each_gets_one(cpu, &shelf, new);
+                // Both write to the same word: the second CPU as long as it has the frame, and then the first.
+                while cpu == CpuId(0) && mine.is_shared() {
+                    thread::yield_now()
+                }
+                let word = FakeCpu::window(mine.frame()).cast::<u64>();
+                // SAFETY: inside the frame. Nobody else writes there at the same time.
+                unsafe { word.add(100).write(7) }
+                drop(mine);
+                own_errands(&mut at.lend())
             }
         });
     })

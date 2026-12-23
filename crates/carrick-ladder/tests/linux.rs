@@ -74,8 +74,9 @@ static FILE: LazyLock<Vec<u8>> = LazyLock::new(|| {
 const X86: bool = cfg!(target_arch = "x86_64");
 const WRITE: u64 = if X86 { 1 } else { 64 };
 const EXIT_GROUP: u64 = if X86 { 231 } else { 94 };
-/// How long the program's own buffer is, and where it ends. Behind it there is a hole.
-const LEN: u64 = 6 * PAGE as u64;
+/// How long the program's own buffer is, and where it ends. Behind it there is a hole. No stream holds as much, so
+/// whoever writes all of it waits for the host in between.
+const LEN: u64 = 20 * PAGE as u64;
 static END: LazyLock<u64> = LazyLock::new(|| {
     let (_, end) = *parts().last().expect("it has a buffer");
     end
@@ -223,7 +224,7 @@ mod carrick {
     });
     /// Far longer than any test takes.
     const LIMIT: Duration = Duration::from_secs(30);
-    const ALL: Stdio = Stdio::Captured { most: 1 << 20 };
+    const ALL: Stdio = Stdio::Captured { most: 4 << 20 };
 
     pub fn start(kernel: &[u8], seed: Option<[u8; 32]>) -> Machine {
         let machine = Machine::builder(System::from_kernel_file(kernel.to_vec()));
@@ -231,7 +232,10 @@ mod carrick {
             Some(seed) => machine.seed(seed),
             None => machine,
         };
-        machine.memory(64 << 20).start(LIMIT).expect("a machine")
+        machine
+            .memory(64 << 20)
+            .start(LIMIT / 2)
+            .expect("a machine")
     }
     pub fn machine() -> Machine {
         start(&BOTH, None)
@@ -604,10 +608,16 @@ mod on_carrick {
     }
     /// Whoever sends both to one place, such as a terminal or `2>&1`, reads them in the order of the calls. The program
     /// writes to one and then its answer to the other, 300 times.
+    ///
+    /// Two streams instead of one show here only by luck: in 100 runs, between none and 288 of the 300 answers came too
+    /// early. To make that certain, somebody would have to hold the first write until the second has gone. But with one
+    /// stream the second waits for the first, and nobody outside can see that it does. So the witness of
+    /// `OnePlaceTwoStreams` is `two_names_of_one_place_are_one_offer` in `carrick`, which counts the streams.
     #[test]
     fn stdout_and_stderr_keep_their_order() {
         const INSIDE: &str = "CARRICK_INSIDE";
-        let all: Vec<_> = (1..=300).map(|n| (good(n, n), n as i64)).collect();
+        let lengths = (1..=300).map(|n| 100 * n);
+        let all: Vec<_> = lengths.map(|n| (good(n, n), n as i64)).collect();
         let case = Case::calls(all.clone());
         if env::var_os(INSIDE).is_some() {
             return alone(move || {

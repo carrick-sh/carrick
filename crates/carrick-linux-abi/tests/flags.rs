@@ -19,7 +19,7 @@ fn flags<C: Cpu>(direct: u64, large: u64) -> [(OpenFlag<C>, u64); 5] {
     ]
 }
 fn open<C: Cpu>(number: u64) -> OpenFlags<C> {
-    OpenFlags::from_arg(number).expect("any bits are flags")
+    OpenFlags::from_any_arg(number)
 }
 fn number<C: Cpu>(flags: OpenFlags<C>) -> u64 {
     Answer::from(flags).register()
@@ -87,6 +87,31 @@ fn a_flag_is_set_or_not() {
     }
     on(flags::<X86_64>(0x4000, 0x8000));
     on(flags::<Aarch64>(0x10000, 0x20000));
+}
+
+/// `linux_refuses_what_isnt_a_flag_of_the_call` asks Linux.
+#[test]
+fn a_call_knows_its_own_flags() {
+    const CLOEXEC: u64 = 0x80000;
+    fn pipe2<C: Cpu>(raw: u64) -> Option<OpenFlags<C>> {
+        PipeFlags::from_arg(raw).map(PipeFlags::flags)
+    }
+    for raw in [0, 0x800, CLOEXEC, CLOEXEC | 0x800, 0x4800] {
+        assert_eq!(pipe2::<X86_64>(raw), Some(open(raw)), "pipe2, {raw:#x}");
+    }
+    assert_eq!(pipe2::<Aarch64>(0x10000), Some(open(0x10000)));
+    for raw in [1, 2, 0x400, 0x10000, 0x8000_0000, CLOEXEC | 1] {
+        assert_eq!(pipe2::<X86_64>(raw), None, "pipe2, {raw:#x}");
+    }
+    assert_eq!(pipe2::<Aarch64>(0x4000), None);
+
+    let dup3 = |raw| Dup3Flags::from_arg(raw).map(Dup3Flags::closes);
+    for (raw, closes) in [(0, false), (CLOEXEC, true), (CLOEXEC | 1 << 32, true)] {
+        assert_eq!(dup3(raw), Some(CloseOnExec(closes)), "dup3, {raw:#x}");
+    }
+    for raw in [1, 3, 0x800, CLOEXEC | 0x800, 0x8000_0000] {
+        assert_eq!(dup3(raw), None, "dup3, {raw:#x}");
+    }
 }
 
 fn read<T: Record>(bits: &impl Record) -> T {
@@ -187,16 +212,28 @@ mod linux {
             );
         }
     }
-    /// dup3(2) knows one flag. It says EINVAL to any other bit, and to an access.
+    /// dup3(2) knows one flag, and pipe2(2) three. They say EINVAL to any other bit, and to an access.
     #[test]
     fn linux_refuses_what_isnt_a_flag_of_the_call() {
         let null = std::fs::File::open("/dev/null").expect("everybody's");
         let other = null.try_clone().unwrap();
         let [from, to] = [&null, &other].map(|file| file.as_raw_fd() as u64);
         for raw in (0..64).map(|bit| 1 << bit).chain([0, 3, 0x80001, 0x80800]) {
-            let known = open::<Host>(raw).is_only(&[OpenFlag::CLOEXEC]);
+            let known = Dup3Flags::from_arg(raw).is_some();
             let want = if known { Ok(to) } else { Err(libc::EINVAL) };
             assert_eq!(ask(host::SYS_DUP3, [from, to, raw]), want, "{raw:#x}");
+            // `O_EXCL` is for something that we don't have.
+            if raw == libc::O_EXCL as u64 {
+                continue;
+            }
+            // Nobody can write there, so there is no pipe to close afterwards.
+            let known = PipeFlags::<Host>::from_arg(raw).is_some();
+            let want = if known { libc::EFAULT } else { libc::EINVAL };
+            assert_eq!(
+                ask(host::SYS_PIPE2, [0, raw, 0]),
+                Err(want),
+                "pipe2, {raw:#x}"
+            );
         }
     }
     /// In a thread of its own, because each has its own stack for signals.

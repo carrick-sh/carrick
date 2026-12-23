@@ -7,7 +7,7 @@ use super::{
 use carrick_arch::{Arch, KernelStack};
 use carrick_kernel::Launch;
 use carrick_ladder::{
-    hoard::{ENOUGH, Hoard, SIZES},
+    hoard::{ENOUGH, Free, Hoard, SIZES},
     one_each::Cpu,
 };
 use carrick_mem::{Bytes, Sys};
@@ -72,11 +72,11 @@ impl Row<'_, '_, '_> {
         // A frame for its space, one for each page of its stack, and one for the table that maps those.
         let frames = 1 + KernelStack::PAGES + 1;
         for few in 0..frames {
-            all.leave(self.at, few, Some(0), None);
+            all.leave(self.at, Free::Apart(few), Some(0), None);
             let failed = self.launch_or_fail();
             assert!(failed.is_some(), "with {few} frames it doesn't fail");
         }
-        all.leave(self.at, frames, Some(0), None);
+        all.leave(self.at, Free::Apart(frames), Some(0), None);
         assert_eq!(self.launch_or_fail(), None, "it needs no more");
 
         // The rest are pieces of the heap, of any size. One that is missing isn't missed if there is a frame
@@ -85,13 +85,14 @@ impl Row<'_, '_, '_> {
         for frames in [0, 1] {
             for size in 0..SIZES {
                 for few in 0..ENOUGH {
-                    all.leave(self.at, frames, Some(1), Some((size, few)));
+                    all.leave(self.at, Free::Apart(frames), Some(1), Some((size, few)));
                     places |= self.launch_or_fail().map_or(0, |place| 1 << place);
                 }
             }
         }
-        // Its payload, both roles, the space's frame and the space, the process and the thread.
-        assert_eq!(places, 0b111_1111, "a launch has failed at these places");
+        // Its payload, both roles, the container, the space's frame and the space, the process, its place in the
+        // container, and the thread.
+        assert_eq!(places, 0b1_1111_1111, "a launch has failed at these places");
         all.give_back(self.at);
         round_done()
     }

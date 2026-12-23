@@ -11,8 +11,7 @@ use carrick_cpu_arm64::note;
 use carrick_cpu_x86::note;
 use carrick_kernel::{
     AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kill, Kinds, LastOut, Launch, Personality, Process,
-    ProcessRole, Real, Roles, StallReport, Thread, ThreadRole, Trouble, drain_here, panicked,
-    run_with,
+    ProcessRole, Real, Roles, StallReport, Thread, ThreadRole, Trouble, panicked, run_with,
 };
 use carrick_ladder::{
     barrier::Barrier,
@@ -57,6 +56,7 @@ macro_rules! toy {
     };
 }
 
+mod family;
 mod idle_check;
 mod programs;
 mod threads;
@@ -81,6 +81,7 @@ fn add(kinds: &mut Kinds<Machine>, at: &mut At<'_, Top>) -> Result<(), NoMemory>
     let bells = Machine::memory().keep(at, bells)?;
     BELLS.store(ptr::from_ref(bells).cast_mut(), Relaxed);
     kinds.add(at, Rows::new())?;
+    kinds.add(at, family::Kin::new())?;
     kinds.add(at, Toy::new(passed))
 }
 /// Programs take turns through this, and the first thread too.
@@ -106,7 +107,7 @@ fn panic(info: &PanicInfo<'_>) -> ! {
 }
 #[used]
 #[unsafe(link_section = ".note.carrick")]
-static NOTE: ElfNote = note([ROW, TOY, NOBODY, NOBODY]);
+static NOTE: ElfNote = note([ROW, family::KIN, TOY, NOBODY]);
 const ROW: PersonalityName = PersonalityName::of(b"row");
 const NOBODY: PersonalityName = PersonalityName::of(b"");
 
@@ -153,7 +154,7 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
     // The runner wants to see every CPU, and which one gets the next thread is anybody's guess.
     row.each_cpu_runs_one();
     row.each_cpu_wrote_that_down();
-    let rows = [threads::row, programs::row, idle_check::row];
+    let rows = [threads::row, programs::row, idle_check::row, family::row];
     let known = rows.iter().any(|one| one(&mut row, test));
     assert!(known, "{test} isn't in this kernel file");
     OVER.store(true, Release);
@@ -191,6 +192,14 @@ fn trace_of(cpu: u32) -> &'static TraceRing {
     let rings = Cpu::window(Frame(record().trace / PAGE as u64)).cast::<TraceRing>();
     // SAFETY: the loader made one for each CPU, on whole pages, and all their uses are atomic.
     unsafe { rings.add(cpu as usize).as_ref() }
+}
+
+/// What this CPU has noted last. [`Event::EnterUser`] comes after its last look at what others have told it. So from
+/// there on only an interrupt gets it out of its program.
+fn last_event(cpu: u32) -> u32 {
+    let ring = trace_of(cpu);
+    let last = (ring.next.load(Acquire) - 1) as usize;
+    ring.entries[last % ring.entries.len()].event.load(Relaxed)
 }
 
 struct Row<'a, 'b, 'c> {
@@ -637,10 +646,14 @@ impl Pooled for Mark {
 }
 
 /// Keeps this CPU until another one has done something.
-fn spin_until(mut done: impl FnMut() -> bool) {
+fn spin_until(done: impl FnMut() -> bool) {
+    spin_until_or(ONE_WAITS, done)
+}
+/// The same. If that never happens, it stops with `why`.
+fn spin_until_or(why: &str, mut done: impl FnMut() -> bool) {
     let too_late = too_late();
     while !done() {
-        assert!(Cpu::now() < too_late, "{ONE_WAITS}");
+        assert!(Cpu::now() < too_late, "{why}");
         spin_loop()
     }
 }
@@ -964,8 +977,8 @@ impl ProcessRole<Machine> for Role {
         if let Some(mark) = self.mark(&mut cx.at()) {
             loiter(LONG);
             note_step(3);
-            // The space goes here, unless somebody still has it. Nobody else has any frames.
-            drain_here::<Machine>(&mut cx.at());
+            // The space has gone before this, or whoever hears of the end from us still finds its pages. Nobody else
+            // has any frames.
             if left(Count::FrameOut, Count::FrameBack) > 0 {
                 note_step(9)
             }

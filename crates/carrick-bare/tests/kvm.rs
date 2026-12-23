@@ -3,10 +3,12 @@
 use carrick_bare::{
     End, GUEST_PROFILE, TESTS, TestKernel, assert_passed, guest_file, passes, passes_with, run,
     run_with,
+    switch_cost::{self, SwitchCost},
 };
 use carrick_kvm::{Kvm, KvmOptions};
 use carrick_machine::{CpuId, HaltCode};
 use std::{
+    arch::x86_64::__cpuid_count,
     env, fs,
     mem::zeroed,
     path::PathBuf,
@@ -314,6 +316,24 @@ fn x86_local_table() {
     passes::<Kvm>(&guest(), opts(), "x86_local_table", 1, 1);
 }
 
+/// `SGDT`, `SIDT`, `SLDT`, `STR` and `SMSW`, on every CPU. Without UMIP on the host the row shows only what a program
+/// sees there, so it says which of the two it was.
+#[test]
+fn a_program_cant_read_the_tables_places() {
+    let kernel = guest();
+    let host_has_it = __cpuid_count(7, 0).ecx & 1 << 2 != 0;
+    for cpus in [1, 2, 4] {
+        let test = "a_program_cant_read_the_tables_places";
+        let end = passes::<Kvm>(&kernel, opts(), test, cpus, 200);
+        let with_umip = end.out[0];
+        println!("{test}: {with_umip} of {cpus} CPUs have UMIP, and the host's: {host_has_it}");
+        assert!(
+            with_umip == u64::from(cpus) || !host_has_it && with_umip == 0,
+            "the host has UMIP ({host_has_it}), and {with_umip} of {cpus} CPUs show it: {end}"
+        );
+    }
+}
+
 #[test]
 fn x86_step_over_syscall() {
     passes::<Kvm>(&guest(), opts(), "x86_step_over_syscall", 1, 1000);
@@ -502,4 +522,16 @@ fn control_flush_tell_nobody() {
         late > 0,
         "control saw 0 stale reads in {fair} fair rounds; test is blind"
     );
+}
+
+/// Only a machine that does nothing else gives numbers that mean something, and on x86-64 only bare metal. Here it
+/// just has to run. `CARRICK_SWITCH_ROUNDS=1000` with `--nocapture` measures.
+#[test]
+fn what_a_switch_costs() {
+    let _pinned = PINNED_ROWS.lock().unwrap_or_else(PoisonError::into_inner);
+    let test = "what_a_switch_costs";
+    let end = passes_with::<Kvm>(&guest(), opts(), test, 1, switch_cost::rounds(), |_| pin(1));
+    for cost in SwitchCost::all(&end) {
+        println!("what_a_switch_costs: {cost}");
+    }
 }

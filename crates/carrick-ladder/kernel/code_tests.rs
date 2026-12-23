@@ -1,17 +1,27 @@
 //! The tests of `kernel/memory.rs` that run a program's machine code. So only a real CPU can.
 use crate::{
     cx::Cx,
-    space_tests::{self, Active, RUN, WRITE, map, protect, put, range, va},
+    shared_tests::{self, dares, glances},
+    space_tests::{self, Active, RUN, Space, WRITE, map, protect, put, range, unmap, va},
+    start,
 };
-use carrick_arch::{Access, PAGE, Trap, UserVa};
-use carrick_wire::bytes_of;
-use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use carrick_arch::{Access, Arch, PAGE, Ticks, Trap, UserRegs, UserVa};
+use carrick_bare::Meeting;
+use carrick_ladder::one_each::{Cpu, OneEach};
+use carrick_wire::{Count, bytes_of};
+use core::sync::atomic::{
+    AtomicU64,
+    Ordering::{Acquire, Relaxed, Release, SeqCst},
+    fence,
+};
 
 /// False if `test` isn't in this file.
 pub fn row(cx: &mut Cx, test: &str) -> bool {
     match test {
         "code_runs_once_it_may" => code_runs_once_it_may(cx),
         "code_runs_whichever_way_it_comes" => code_runs_whichever_way_it_comes(cx),
+        "a_big_space_is_written_again" => a_big_space_is_written_again(cx),
+        "a_page_mapped_just_now" => a_page_mapped_just_now(cx),
         _ => return false,
     }
     true
@@ -112,4 +122,237 @@ pub fn code_runs_whichever_way_it_comes(cx: &mut Cx) {
         cx.drain();
         cx.round_done();
     }
+}
+
+/// A program that writes one byte into each page from one address up to another, and calls the kernel.
+#[cfg(target_arch = "x86_64")]
+const WRITES_EACH_PAGE: [u64; 3] = [
+    0x0010_00c7_8148_0788, // l: mov [rdi], al; add rdi, 4096
+    0x050f_f272_f739_4800, // cmp rdi, rsi; jb l; syscall
+    0,
+];
+#[cfg(target_arch = "aarch64")]
+const WRITES_EACH_PAGE: [u64; 3] = [
+    0x9140_0421_3900_0020, // l: strb w0, [x1]; add x1, x1, 4096
+    0x54ff_ffa3_eb02_003f, // cmp x1, x2; b.lo l
+    0xd400_0001,           // svc 0
+];
+fn regs(code: UserVa, from: UserVa, to: u64) -> <Cpu as Arch>::Regs {
+    let mut regs = <Cpu as Arch>::Regs::start(code, code);
+    #[cfg(target_arch = "x86_64")]
+    let [first, end] = [&mut regs.rdi, &mut regs.rsi];
+    #[cfg(target_arch = "aarch64")]
+    let [_, first, end, ..] = &mut regs.general;
+    (*first, *end) = (from.get(), to);
+    regs
+}
+/// How long a program needs for one page if its space is large and it writes to each: when the page is its own, when it
+/// has a child that has them all too, and when that child has gone. It prints nanoseconds, and wants nothing but the
+/// right number of faults, because a machine that is busy with something else would fail it.
+fn a_big_space_is_written_again(cx: &mut Cx) {
+    const PAGES: usize = 6_000;
+    let nanos = |from: Ticks| {
+        let ticks = u128::from(Cpu::now().0 - from.0);
+        let each = ticks * 1_000_000_000 / u128::from(start::record().counter_hz) / PAGES as u128;
+        each as u64
+    };
+    if cx.cpu.0 == 0 {
+        let parent = Active::own(cx).leave();
+        let code = va(1 << 21);
+        let first = va(1 << 30);
+        Active::with(cx, &parent, |cx, space| {
+            map(cx, space, Some(code), 1, WRITE).expect("room");
+            let mut bytes = [0; 24];
+            bytes.copy_from_slice(bytes_of(&WRITES_EACH_PAGE));
+            put(cx, space, code.get(), &mut bytes).expect("it may be written");
+            protect(cx, space, range(code, 1), Some(RUN)).expect("it's mapped");
+            map(cx, space, Some(first), PAGES, WRITE).expect("room")
+        });
+        // Returns how many faults it had, and how long each page took.
+        let writes = |cx: &mut Cx| {
+            Active::with(cx, &parent, |cx, space| {
+                let end = first.get() + (PAGES * PAGE) as u64;
+                let mut regs = regs(code, first, end);
+                let (from, mut faults) = (Cpu::now(), 0);
+                loop {
+                    match Cpu::enter_user(&mut regs) {
+                        Trap::PageFault { va, access } => {
+                            faults += 1;
+                            space
+                                .resolve(&mut cx.at, &cx.me, va, access)
+                                .expect("it may do that");
+                            // As a kernel does it before it goes back.
+                            cx.drain()
+                        }
+                        Trap::Pending => _ = Cpu::cpu().pending.swap(0, SeqCst),
+                        Trap::Syscall { .. } => break,
+                        other => panic!("{other:?}"),
+                    }
+                }
+                (faults, nanos(from))
+            })
+        };
+        writes(cx);
+        for _ in 0..cx.rounds() {
+            let (own, own_ns) = writes(cx);
+            let from = Cpu::now();
+            let child = shared_tests::fork(cx, &parent);
+            let fork_ns = nanos(from);
+            let (shared, shared_ns) = writes(cx);
+            drop(child);
+            cx.drain();
+            drop(shared_tests::fork(cx, &parent));
+            cx.drain();
+            let (last, last_ns) = writes(cx);
+            assert_eq!([own, shared, last], [0, PAGES, PAGES], "faults");
+            for (out, ns) in (cx.shared.out.iter()).zip([own_ns, fork_ns, shared_ns, last_ns]) {
+                let least = out.load(Relaxed);
+                if least == 0 || ns < least {
+                    out.store(ns, Relaxed)
+                }
+            }
+            cx.round_done()
+        }
+    } else {
+        (0..cx.rounds()).for_each(|_| cx.round_done())
+    }
+    cx.meet()
+}
+
+/// A program that waits until the byte at one address is the one in its register, and at once reads the byte at
+/// another. There is no barrier between the two, and the kernel has no part in it. Then it calls the kernel. It counts
+/// how often it has looked at the first one.
+#[cfg(target_arch = "x86_64")]
+const READS_WHEN_TOLD: [u64; 3] = [
+    0x078a_fa75_0638_c2ff, // l: inc edx; cmp [rsi], al; jne l; mov al, [rdi]
+    0x050f,                // syscall
+    0,
+];
+#[cfg(target_arch = "aarch64")]
+const READS_WHEN_TOLD: [u64; 3] = [
+    0x3940_0043_9100_0484, // l: add x4, x4, 1; ldrb w3, [x2]
+    0x54ff_ffa1_6b00_007f, // cmp w3, w0; b.ne l
+    0xd400_0001_3940_0020, // ldrb w0, [x1]; svc 0
+];
+/// The register that such a program compares, and later reads into.
+fn byte_of(regs: &mut <Cpu as Arch>::Regs) -> &mut u64 {
+    #[cfg(target_arch = "x86_64")]
+    return &mut regs.rax;
+    #[cfg(target_arch = "aarch64")]
+    return &mut regs.general[0];
+}
+/// How often it has looked.
+fn looks_of(regs: &<Cpu as Arch>::Regs) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    return regs.rdx;
+    #[cfg(target_arch = "aarch64")]
+    return regs.general[4];
+}
+/// One CPU maps a page, and another one's program touches it. That CPU may refuse although the page is there by now. Then
+/// the kernel changes nothing, and the program reads the page at its second try.
+///
+/// Each round has it twice. First the refusal is out of date for certain: the page comes after it, and before the
+/// kernel looks. Then the program itself hears of the page, from the other CPU's plain write, and reads it with its
+/// very next instruction. An Arm CPU may refuse that, and `out[0]` says how often it did. That says nothing about
+/// FEAT_ETS2 (DESIGN.md D7): a branch doesn't order the two reads, so a CPU that has it may look for the page too early
+/// as well. A program that must be sure reads the byte with `ldarb`.
+///
+/// The second case is one only if the program is waiting already when the byte comes. Otherwise the way into it is the
+/// barrier that shall be missing. `out[1]` says in how many rounds it had looked in vain before.
+fn a_page_mapped_just_now(cx: &mut Cx) {
+    static REFUSED: Meeting = Meeting::new("a page comes when a CPU has just refused it");
+    assert_eq!(cx.cpus, 2, "each has a part of its own");
+    let space = Active::shared(cx);
+    let page = |n: usize| va((1 << 21) + (n * PAGE) as u64);
+    let [code, told, at] = [page(0), page(1), page(2)];
+    // Never the same in two rounds that follow each other, and never 0, which is what the page has.
+    let word = |round: u32| (round % 255) as u8 + 1;
+    if cx.cpu.0 == 0 {
+        map(cx, &space, Some(code), 2, WRITE).expect("room");
+        let mut bytes = [0; 24];
+        bytes.copy_from_slice(bytes_of(&READS_WHEN_TOLD));
+        put(cx, &space, code.get(), &mut bytes).expect("it may be written");
+        put(cx, &space, told.get(), &mut [word(0)]).expect("it may be written");
+        protect(cx, &space, range(code, 1), Some(RUN)).expect("it's mapped");
+        let mut refused = REFUSED.comes(cx.rounds());
+        for round in 1..=cx.rounds() {
+            cx.meet();
+            refused.wait();
+            map(cx, &space, Some(at), 1, WRITE).expect("room");
+            // The other side counts what was done from here on.
+            fence(Release);
+            refused.come();
+            cx.meet();
+            unmap(cx, &space, range(at, 1)).expect("it's mapped");
+            cx.drain();
+            cx.meet();
+            cx.meet();
+            map(cx, &space, Some(at), 1, WRITE).expect("room");
+            assert!(dares(told, word(round)), "it may be written");
+            cx.meet();
+            unmap(cx, &space, range(at, 1)).expect("it's mapped");
+            cx.drain();
+            cx.round_done()
+        }
+        return;
+    }
+    let mut refused = REFUSED.stays(cx.rounds());
+    let (mut late, mut waited) = (0, 0);
+    for round in 1..=cx.rounds() {
+        cx.meet();
+        let (faults, _) = reads_when_told(cx, &space, [code, at, told], word(round - 1), || {
+            refused.stay();
+            fence(Acquire)
+        });
+        assert_eq!(faults, 1, "nothing was there at first");
+        cx.meet();
+        cx.meet();
+        assert_eq!(glances(at), None, "the page has gone");
+        cx.meet();
+        let (faults, looks) = reads_when_told(cx, &space, [code, at, told], word(round), || {});
+        late += faults;
+        waited += u64::from(looks > 1);
+        cx.shared.out[0].store(late, Relaxed);
+        cx.shared.out[1].store(waited, Relaxed);
+        cx.meet();
+        cx.round_done()
+    }
+}
+/// Runs that program until it has read the page, and returns how often the CPU refused, never twice, and how often the
+/// program looked at the byte. `refused` comes before the kernel looks at a refusal. By then the page is there.
+fn reads_when_told(
+    cx: &mut Cx,
+    space: &Space,
+    [code, at, told]: [UserVa; 3],
+    word: u8,
+    mut refused: impl FnMut(),
+) -> (u64, u64) {
+    let mut regs = regs(code, at, told.get());
+    *byte_of(&mut regs) = u64::from(word);
+    let mut faults = 0;
+    loop {
+        match Cpu::enter_user(&mut regs) {
+            Trap::PageFault { va, access } => {
+                assert_eq!((va, access), (at, Access::Read), "another fault");
+                faults += 1;
+                assert_eq!(faults, 1, "a CPU goes on refusing a page that is there");
+                refused();
+                let done = || {
+                    let counts = OneEach::counts();
+                    [Count::Flush, Count::FrameOut, Count::PageCopied].map(|c| counts[c as usize])
+                };
+                let before = done();
+                space
+                    .resolve(&mut cx.at, &cx.me, va, access)
+                    .expect("a refusal that is out of date isn't the program's mistake");
+                assert_eq!(done(), before, "flushes, frames and copies for nothing")
+            }
+            Trap::Pending => _ = Cpu::cpu().pending.swap(0, SeqCst),
+            Trap::Syscall { .. } => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    let read = *byte_of(&mut regs) as u8;
+    assert_eq!(read, 0, "a new page is empty");
+    (faults, looks_of(&regs))
 }

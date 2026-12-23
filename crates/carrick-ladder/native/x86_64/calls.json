@@ -1,7 +1,7 @@
 {
   "program": "calls",
   "arch": "x86_64",
-  "program_sha256": "3ddeb768f0e5c3e2a52ccac6f99d9651be82339e92527bae548c81f9cce50fc7",
+  "program_sha256": "276f5961940a96b60e31229c1d3ead5b38636e8f6f36e680ac5ca4d75539d8c1",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

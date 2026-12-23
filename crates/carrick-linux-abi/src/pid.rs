@@ -16,12 +16,15 @@ impl Pid {
     /// The first process of a container. Orphans go to it: pid_namespaces(7).
     pub const FIRST: Pid = Pid(1);
     /// `None` for 0, and for whatever is negative in C's `pid_t`.
+    ///
+    /// Bare: what the type is made of.
     pub const fn new(number: u32) -> Option<Pid> {
         if number == 0 || number > i32::MAX as u32 {
             return None;
         }
         Some(Pid(number))
     }
+    /// Bare: the number itself.
     pub const fn get(self) -> u32 {
         self.0
     }
@@ -52,27 +55,38 @@ impl Tid {
         Tid(process.0)
     }
     /// `None` for 0, and for whatever is negative in C's `pid_t`.
+    ///
+    /// Bare: what the type is made of.
     pub const fn new(number: u32) -> Option<Tid> {
         match Pid::new(number) {
             Some(Pid(number)) => Some(Tid(number)),
             None => None,
         }
     }
+    /// Bare: the number itself.
     pub const fn get(self) -> u32 {
         self.0
     }
 }
 record! {
-    /// A thread's number in a program's memory. `clone` leaves it there for `CLONE_PARENT_SETTID` and
-    /// `CLONE_CHILD_SETTID`, and 0 is for `CLONE_CHILD_CLEARTID`.
-    pub struct TidWord(u32);
+    /// A new thread's number in its parent's memory, where `clone` leaves it for `CLONE_PARENT_SETTID`.
+    pub struct ParentTid(u32);
+    /// The same number in the child's own memory, for `CLONE_CHILD_SETTID`. It's another type, because `clone` has a
+    /// place for each, and nothing else would tell them apart.
+    pub struct ChildTid(u32);
 }
-impl TidWord {
-    pub const GONE: TidWord = TidWord(0);
+impl ChildTid {
+    /// For `CLONE_CHILD_CLEARTID`.
+    pub const GONE: ChildTid = ChildTid(0);
 }
-impl From<Tid> for TidWord {
-    fn from(thread: Tid) -> TidWord {
-        TidWord(thread.0)
+impl From<Tid> for ParentTid {
+    fn from(thread: Tid) -> ParentTid {
+        ParentTid(thread.0)
+    }
+}
+impl From<Tid> for ChildTid {
+    fn from(thread: Tid) -> ChildTid {
+        ChildTid(thread.0)
     }
 }
 
