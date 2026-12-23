@@ -14,7 +14,7 @@ use crate::{
     reactor::{refused, until_ready, went},
     threads,
 };
-use carrick_wire::HostError;
+use carrick_wire::{HostError, wrong};
 use std::{
     collections::VecDeque,
     fs::File,
@@ -139,8 +139,10 @@ impl Desk {
             now.cut = true;
             (take(&mut now.line), now.writing.take())
         };
-        if let Some(reply) = writing {
-            reply.send(refused(HostError::Closed));
+        match writing {
+            Some(reply) if wrong!(CutWaitsForTheWrite) => lock(&self.now).writing = Some(reply),
+            Some(reply) => reply.send(refused(HostError::Closed)),
+            None => {}
         }
         line.into_iter().for_each(Errand::cut);
     }
@@ -190,6 +192,7 @@ impl Errand {
     fn cut(self) {
         // To let go of a stream always works.
         let done = self.write.map(|_| refused(HostError::Closed));
+        let done = done.or_else(|| wrong!(CutRefusesAClose).then_some(refused(HostError::Closed)));
         self.reply.send(done.unwrap_or(went(Ok(0))));
     }
 }
@@ -301,7 +304,7 @@ mod tests {
         assert_eq!(lending.kernel.hears(), (0, 0, CLOSED));
         assert_eq!(lending.kernel.hears(), (1, 0, CLOSED));
         // Whoever refuses this stops the kernel.
-        assert_eq!(lending.kernel.hears(), (2, 0, None));
+        assert_eq!(lending.kernel.hears(), (2, 0, None), "a close always works");
         // And so is everything that comes later.
         lending.send(&file, 3, b"too late");
         lending.close(4);

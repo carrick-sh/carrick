@@ -19,7 +19,7 @@ use std::{
     convert::Infallible,
     fs::File,
     io::{self, PipeReader},
-    mem::{replace, take},
+    mem::{forget, replace, take},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -169,7 +169,9 @@ impl Fresh {
         ];
         Ok(match all {
             // One stream, so that what goes to either keeps its order.
-            [Fresh::Lent(lent, out), Fresh::Lent(_, err)] if are_one(&out, &err)? => {
+            [Fresh::Lent(lent, out), Fresh::Lent(_, err)]
+                if are_one(&out, &err)? && !wrong!(OnePlaceTwoStreams) =>
+            {
                 [Fresh::Lent(lent, out), Fresh::Same]
             }
             all => all,
@@ -719,7 +721,11 @@ impl Board {
         // It answers, and there is nobody left to hear it.
         drop(asking);
         // Nobody else asks the reactor for anything. It closes the pipes, waits for nobody, and ends.
-        drop(sinks);
+        if wrong!(ReadersFindNoEnd) {
+            forget(sinks);
+        } else {
+            drop(sinks);
+        }
         if let Some((reactor, thread)) = reactor {
             drop(reactor);
             drop(thread.join());

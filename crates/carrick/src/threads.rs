@@ -1,4 +1,5 @@
 //! Threads of our own, in somebody else's process.
+use carrick_wire::wrong;
 use std::{
     io,
     mem::MaybeUninit,
@@ -33,6 +34,9 @@ pub(crate) fn spawn(
     };
     // A thread is born with the mask of whoever makes it.
     let mine = mask(&most)?;
+    if wrong!(OurThreadsTakeSignals) {
+        mask(&mine)?;
+    }
     let thread = Builder::new().name(name).spawn(life);
     mask(&mine)?;
     thread

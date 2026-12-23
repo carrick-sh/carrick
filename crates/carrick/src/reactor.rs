@@ -20,7 +20,8 @@ use std::{
         atomic::{AtomicBool, Ordering::Relaxed},
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
-    thread::JoinHandle,
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 /// Our end of the pipe into which one program's output goes. When it goes, the reader finds the end.
@@ -33,7 +34,9 @@ impl Near {
     /// And the end that is the embedder's.
     pub fn new() -> io::Result<(Near, PipeReader)> {
         let (theirs, file) = io::pipe()?;
-        dont_block(&file)?;
+        if !wrong!(FullPipeStopsEverybody) {
+            dont_block(&file)?;
+        }
         let hurry = AtomicBool::new(false);
         Ok((Near { file, hurry }, theirs))
     }
@@ -73,12 +76,12 @@ impl Reactor {
     /// The answer comes after those to all that was sent before, and none of them waits for the reader any more:
     /// the kernel uses the stream no longer, so nobody could tell us to hurry later.
     pub fn close(&self, to: Arc<Near>, reply: ReplyTo) {
-        to.hurry.store(true, Relaxed);
+        to.hurry.store(!wrong!(CloseWaitsForAReader), Relaxed);
         self.ask(Some((to, Errand { from: None, reply })));
     }
     /// From now on, this pipe takes what fits, and refuses the rest.
     pub fn hurry(&self, to: &Near) {
-        to.hurry.store(true, Relaxed);
+        to.hurry.store(!wrong!(NobodyHurries), Relaxed);
         self.ask(None);
     }
     fn ask(&self, what: Ask) {
@@ -115,6 +118,11 @@ impl Desk {
                 }
             }
             if wrong!(LooksBeforeItEmpties) {
+                // Time enough for somebody to ask, even if they have to share a CPU with us.
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_micros(50) {
+                    thread::yield_now();
+                }
                 self.empty();
             }
             self.lines.retain_mut(|line| line.go_on(&mut bytes));
@@ -214,11 +222,6 @@ pub(crate) fn until_ready<const N: usize>(
 mod tests {
     use super::*;
     use crate::link::fake::Kernel;
-    use std::{
-        hint,
-        time::{Duration, Instant},
-    };
-
     const CLOSED: Option<HostError> = Some(HostError::Closed);
     /// More than any pipe holds.
     const MUCH: usize = 1 << 20;
@@ -294,7 +297,7 @@ mod tests {
             pipes.reactor.hurry(&other);
             let start = Instant::now();
             while start.elapsed() < Duration::from_nanos(100) * (round % 400) {
-                hint::spin_loop();
+                std::hint::spin_loop();
             }
             pipes.send(&near, 1, b"x");
             assert_eq!(pipes.kernel.hears(), (1, 1, None));

@@ -11,11 +11,11 @@ use carrick_machine::{
     Backend, BadKernel, Bell, CpuCount, CpuError, CreateError, KernelFile, LoadError, Roster,
     Start, VmConfig, Wreck,
 };
-use carrick_wire::{Count, End, JobId, PersonalityName, StartError};
+use carrick_wire::{Count, End, JobId, PersonalityName, StartError, wrong};
 use std::{
     fmt,
     io::{self, PipeReader},
-    mem::take,
+    mem::{forget, take},
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -100,7 +100,7 @@ impl Machine {
         let up = &self.0;
         let left = up.board.stop(grace).map_err(ShutdownError::Failed)?;
         let hang = up.join(left);
-        if !hang.is_empty() {
+        if !hang.is_empty() && !wrong!(StuckInSilence) {
             return Err(ShutdownError::Stuck(hang));
         }
         let (doorbells, stops) = up.board.doorbells_and_stops();
@@ -115,7 +115,9 @@ impl Up {
     /// Without asking the kernel. This is why, unless there is a better reason.
     fn end_now(&self, why: String) -> Error {
         self.board.note_late(why);
-        self.link.kick_all();
+        if !wrong!(GivingUpWaitsForTheKernel) {
+            self.link.kick_all();
+        }
         let why = self.board.over();
         self.join(Duration::ZERO);
         why
@@ -124,7 +126,12 @@ impl Up {
     /// of them hang.
     fn join(&self, left: Duration) -> Vec<Lent> {
         // Whoever comes second waits for the first, so that nothing is left for either.
-        for thread in lock(&self.threads).drain(..) {
+        let mut threads = lock(&self.threads);
+        let all = take(&mut *threads);
+        if wrong!(SecondDoesntWait) {
+            drop(threads);
+        }
+        for thread in all {
             // `Link::run` catches a panic, and the machine's error has its words. If the caller is on its
             // way out of a panic too, a second one would end the whole process.
             let good = thread.join().is_ok() || thread::panicking();
@@ -321,7 +328,12 @@ impl Running {
     }
     /// If nobody has taken a pipe by now, nobody will, so it is closed first.
     pub fn wait_with_output(mut self) -> Result<Output, Error> {
-        drop([self.take_stdout(), self.take_stderr()]);
+        let nobodys = [self.take_stdout(), self.take_stderr()];
+        if wrong!(NobodyReadsAndNobodyKnows) {
+            forget(nobodys);
+        } else {
+            drop(nobodys);
+        }
         let end = self.wait()?;
         let written = |its: &Theirs| match its {
             Theirs::Memory(pipe) => take(&mut *lock(&pipe.kept)),

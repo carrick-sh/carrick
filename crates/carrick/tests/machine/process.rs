@@ -179,8 +179,11 @@ fn two_names_of_one_place_are_one_offer() {
     let Some(mut child) = again("two_names_of_one_place_are_one_offer") else {
         here(|| {
             let machine = machine();
-            let program = machine.run(inherits(script().open(2, 1).open(3, 2)));
-            let why = program.unwrap().wait().unwrap_err().to_string();
+            let program = machine.run(inherits(script().open(2, 1).open(3, 2).loaded(1).ended(1)));
+            let Err(why) = program.unwrap().wait() else {
+                panic!("somebody offers 2")
+            };
+            let why = why.to_string();
             assert!(why.contains("opens 2, which nobody offers"), "{why}");
         })
     };
@@ -217,7 +220,8 @@ fn a_slow_lent_descriptor_stops_nothing_else() {
             let output = machine.run(script().end()).unwrap().wait_with_output();
             assert_eq!(output.unwrap().stdout.bytes.len(), 5);
             let (grace, start) = (Duration::from_millis(100), Instant::now());
-            let why = machine.shutdown(grace).unwrap_err();
+            let why = machine.shutdown(grace);
+            let why = why.expect_err("nobody hears that a thread hangs");
             // The program has had it, and then whoever reads.
             assert!(start.elapsed() >= 2 * grace, "{:?}", start.elapsed());
             assert_eq!(
@@ -292,7 +296,8 @@ fn no_signal_comes_to_our_threads() {
                 libc::sigpending(pending.as_mut_ptr());
                 libc::sigismember(pending.as_ptr(), SIGNAL)
             };
-            assert_eq!((waits, HANDLED.load(Relaxed)), (1, 0));
+            let now = (waits, HANDLED.load(Relaxed));
+            assert_eq!(now, (1, 0), "a thread of ours took it");
             mask(libc::SIG_UNBLOCK, &[SIGNAL]);
             assert_eq!(HANDLED.load(Relaxed), 1, "it was for us");
         })
