@@ -16,12 +16,14 @@ use std::mem::offset_of;
 use std::sync::atomic::{Ordering::SeqCst, fence};
 
 use crate::GuestCpuidView;
-use crate::block::{BlockExit, BlockFetchFault, PlannedBlock, plan_block_from_memory};
+#[cfg(test)]
+use crate::block::PlannedBlock;
+use crate::block::{BlockExit, BlockFetchFault, KeptPlan, plan_block_from_memory};
 use crate::cflow::{compute_effective_va, resolve_cflow};
 use crate::context::{
     EXIT_REASON_CFLOW, EXIT_REASON_CONTINUE, EXIT_REASON_RESTART, EXIT_REASON_SENSITIVE,
     EXIT_REASON_SYSCALL, GUEST_MXCSR_MASK, GatewayTrampolines, HostCode, SoftCpuContext,
-    X86Exception, X86ExceptionVector, reg,
+    X86Exception, X86ExceptionVector, prepare_block, reg,
 };
 use crate::cpuid::CpuidAuthority;
 use crate::decode::{Lacking, SensitiveOp};
@@ -111,7 +113,7 @@ pub const X86_RESIDENCY: ResidencyBudget = ResidencyBudget::use_aware(
 const X86_RESIDENT_BLOCKS: usize = 64 * 1024;
 
 struct CachedBlock {
-    plan: PlannedBlock,
+    plan: KeptPlan,
     prepared: crate::context::PreparedBlock,
     _code: carrick_soft::arena::ArenaCode,
     entry: crate::mmu::HostVa,
@@ -176,15 +178,10 @@ struct PendingChainSite {
 impl CachedBlock {
     /// The host's memory that it keeps. The links into it are missing: a few bytes each, and they change.
     fn kept(&self) -> Kept {
-        fn room<T>(list: &Vec<T>) -> usize {
-            list.capacity() * size_of::<T>()
-        }
         Kept {
             code: CodeBytes::new(self._code.slot_bytes()),
             beside: size_of::<CachedBlock>()
-                + room(&self.plan.code_pages)
-                + room(&self.plan.insns)
-                + room(&self.plan.insn_bytes)
+                + size_of_val(&*self.plan.code_pages)
                 + size_of_val(&*self.prepared.insns),
         }
     }
@@ -1125,10 +1122,10 @@ impl SoftCpu {
         // The block runs borrowed from its cache slot: nothing between here
         // and its exit can reach the cache, so the entry needs no reference
         // count of its own (two atomic pairs a block, #3644).
-        let (block, translated) = match cached {
+        let block = match cached {
             Some(block) => {
                 self.linked_entries += u64::from(was_linked);
-                (block, false)
+                block
             }
             None => {
                 self.translations += 1;
@@ -1146,10 +1143,8 @@ impl SoftCpu {
                     }
                 };
                 self.preparations += 1;
-                let prepared = self.host.prepare_block(&self.ctx, &plan)?;
-                // A block prepared again on every entry has no fixed
-                // instruction table for a chained entry to publish.
-                let mut chain_emit = (chainable && !prepared.has_deferred_avx).then(|| ChainEmit {
+                let (mut prepared, leaves) = prepare_block(&plan)?;
+                let mut chain_emit = chainable.then(|| ChainEmit {
                     insns_ptr: prepared.insns.as_ptr() as u64,
                     insns_len: prepared.insns.len() as u64,
                     slots: &self.chain_slots,
@@ -1164,8 +1159,9 @@ impl SoftCpu {
                     incoming: core::cell::RefCell::new(Vec::new()),
                     entry: 0,
                 });
-                let emitted = emitted?;
+                let mut emitted = emitted?;
                 self.emissions += 1;
+                let leaves_from = leaves.append_to(&mut emitted.code);
                 if emitted.code.len() > DEFAULT_JIT_CAPACITY {
                     return Err(EmitError::EncodeFailed {
                         va: rip,
@@ -1179,11 +1175,15 @@ impl SoftCpu {
                     }
                 })?;
                 let entry = crate::mmu::HostVa::new(code.entry() as usize);
+                // SAFETY: the leaves were appended to this code, which lives as long as the block that has both.
+                unsafe {
+                    prepared.bind(&leaves, crate::mmu::HostVa::new(entry.raw() + leaves_from));
+                }
                 if let Some(chain) = chain.as_mut() {
                     chain.entry = entry.raw() as u64;
                 }
                 let block = CachedBlock {
-                    plan,
+                    plan: plan.translated(),
                     prepared,
                     _code: code,
                     entry,
@@ -1206,7 +1206,7 @@ impl SoftCpu {
                         detail: "translated block is not resident".to_string(),
                     });
                 };
-                (block, true)
+                block
             }
         };
         if !was_linked && let Some(from) = self.blocks.peek_linked(pred) {
@@ -1251,15 +1251,7 @@ impl SoftCpu {
         }
         let single_step = self.ctx.rflags & (1 << 8) != 0;
         let had_sti_shadow = self.ctx.interrupt_shadow;
-        let deferred;
-        let prepared = if block.prepared.has_deferred_avx && !translated {
-            self.preparations += 1;
-            deferred = self.host.prepare_block(&self.ctx, &block.plan)?;
-            &deferred
-        } else {
-            &block.prepared
-        };
-        let launch_simd = prepared.uses_native_simd;
+        let launch_simd = block.prepared.uses_native_simd;
         // Fuel above one lets translated code follow links: only where the
         // links are valid (`chainable`) and the block has chained exits.
         let fuel = if chainable && block.chain.is_some() {
@@ -1274,7 +1266,8 @@ impl SoftCpu {
             last_exit_plain: &mut self.last_exit_plain,
             cflow: &mut self.cflow,
         };
-        let launched = engine.launch_block_at(&block.plan, prepared, mem, block.entry, gateway);
+        let launched =
+            engine.launch_block_at(&block.plan, &block.prepared, mem, block.entry, gateway);
         // Chained blocks are counted before anything reads a counter.
         let (chained, left_through) = engine.ctx.finish_chain();
         self.chained_blocks = chained;
@@ -1363,7 +1356,10 @@ impl SoftCpu {
         planned: &PlannedBlock,
         mem: &mut M,
     ) -> Result<SoftCpuExit, EmitError> {
-        let emitted = emit_block_chained(planned, None)?;
+        self.preparations += 1;
+        let (mut prepared, leaves) = prepare_block(planned)?;
+        let mut emitted = emit_block_chained(planned, None)?;
+        let leaves_from = leaves.append_to(&mut emitted.code);
         let entry = self
             .jit
             .publish(&emitted.code)
@@ -1372,17 +1368,13 @@ impl SoftCpu {
                 detail: "test translation publication failed".to_string(),
             })?;
         let gateway = self.host.gateway(self.ctx.rip)?;
-        self.preparations += 1;
-        let prepared = self.host.prepare_block(&self.ctx, planned)?;
+        let entry = crate::mmu::HostVa::new(entry as usize);
+        // SAFETY: the leaves were appended to this code, and nothing is published over it before it has run.
+        unsafe { prepared.bind(&leaves, crate::mmu::HostVa::new(entry.raw() + leaves_from)) };
+        let planned = &planned.clone().translated();
         self.ctx.arm_chain(1, 0);
         let mut engine = self.engine();
-        let launched = engine.launch_block_at(
-            planned,
-            &prepared,
-            mem,
-            crate::mmu::HostVa::new(entry as usize),
-            gateway,
-        );
+        let launched = engine.launch_block_at(planned, &prepared, mem, entry, gateway);
         let _ = engine.ctx.finish_chain();
         match launched? {
             Launched::Left(raw_exit) => engine.conclude_block(planned, raw_exit, false, mem),
@@ -1422,35 +1414,37 @@ impl Engine<'_> {
     /// of the launch (this one, or one it chained to) leaves.
     fn launch_block_at<M: SoftMmuMemory>(
         &mut self,
-        planned: &PlannedBlock,
+        planned: &KeptPlan,
         prepared: &crate::context::PreparedBlock,
         mem: &mut M,
         exec_addr: crate::mmu::HostVa,
         gateway: GatewayTrampolines,
     ) -> Result<Launched, EmitError> {
-        if (self.ctx.cr0 & 0xc) != 0
-            && prepared.first_is_legacy_xmm
-            && let Some(first) = planned.insns.first()
-        {
+        if (self.ctx.cr0 & 0xc) != 0 && prepared.first_is_legacy_xmm {
             if (self.ctx.cr0 & (1 << 2)) != 0 {
                 return self
-                    .raise(X86Exception::invalid_opcode(first.va))
+                    .raise(X86Exception::invalid_opcode(planned.start))
                     .map(Launched::Refused);
             }
             if (self.ctx.cr0 & (1 << 3)) != 0 {
                 return self
-                    .raise(X86Exception::device_not_available(first.va))
+                    .raise(X86Exception::device_not_available(planned.start))
                     .map(Launched::Refused);
             }
         }
         // SAFETY: entry belongs to an RX buffer owned by this CPU for this call,
-        // `gateway` and the leaves in `prepared` to its `HostCode`, and
+        // the leaves in `prepared` too, `gateway` to its `HostCode`, and
         // `prepared.insns` outlives the call. Every block a chain reaches
         // is resident for the whole call (nothing can reach the cache) and
         // publishes its own instruction table on entry.
         let raw_exit = unsafe {
-            self.ctx
-                .execute(mem, exec_addr.raw() as u64, planned, prepared, gateway)
+            self.ctx.execute(
+                mem,
+                exec_addr.raw() as u64,
+                planned.start,
+                prepared,
+                gateway,
+            )
         };
         Ok(Launched::Left(raw_exit))
     }
@@ -1459,7 +1453,7 @@ impl Engine<'_> {
     /// `chained` says the launch reached it through a link.
     fn conclude_block<M: SoftMmuMemory>(
         &mut self,
-        planned: &PlannedBlock,
+        planned: &KeptPlan,
         raw_exit: u64,
         chained: bool,
         mem: &mut M,

@@ -100,6 +100,7 @@ pub(crate) fn emit_block_chained(
     let mut info_factory = InstructionInfoFactory::new();
     let mut cold_paths: Vec<ColdSlowPath> = Vec::new();
 
+    let mut helped = 0;
     for (idx, decoded) in block.insns.iter().enumerate() {
         let insn = &decoded.raw;
         if !supported_body(insn) {
@@ -116,8 +117,10 @@ pub(crate) fn emit_block_chained(
                 &mut info_factory,
                 &mut cold_paths,
             )?;
-        } else if is_routed_to_complex_helper(insn) {
-            emit_complex_call(&mut code, idx as u32);
+        } else if needs_help(insn) {
+            // The block keeps only these instructions, in this order.
+            emit_complex_call(&mut code, helped);
+            helped += 1;
         } else if matches!(
             insn.mnemonic(),
             Mnemonic::Nop | Mnemonic::Reservednop | Mnemonic::Endbr64 | Mnemonic::Endbr32
@@ -447,6 +450,12 @@ fn emit_inline_call_push(
         MemoryOperand::with_base_displ(Register::RSP, -8),
     ))?;
     emit_lea(code, &adjust, va, info_factory)
+}
+
+/// Whether a helper runs this instruction, one step of [`softcpu_step_complex`](crate::context). The helper needs to know
+/// the instruction as long as the block lives. For all others the block's code is enough.
+pub(crate) fn needs_help(insn: &Instruction) -> bool {
+    supported_body(insn) && InlineStackOp::of(insn).is_none() && is_routed_to_complex_helper(insn)
 }
 
 fn is_routed_to_complex_helper(insn: &Instruction) -> bool {

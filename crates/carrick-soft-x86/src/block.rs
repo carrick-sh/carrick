@@ -83,6 +83,24 @@ pub struct PlannedBlock {
     pub exit: BlockExit,
 }
 
+/// What stays of a plan once it is translated. The instructions aren't in it: a block that nobody plans anew needs only
+/// those that a helper runs, and [`PreparedBlock`](crate::context::PreparedBlock) has them.
+pub(crate) struct KeptPlan {
+    pub(crate) code_pages: Box<[CodePage]>,
+    pub(crate) start: u64,
+    pub(crate) exit: BlockExit,
+}
+
+impl PlannedBlock {
+    pub(crate) fn translated(self) -> KeptPlan {
+        KeptPlan {
+            code_pages: self.code_pages.into_boxed_slice(),
+            start: self.start,
+            exit: self.exit,
+        }
+    }
+}
+
 /// Why there are no bytes.
 enum NoBytes {
     Fault(BlockFetchFault),
