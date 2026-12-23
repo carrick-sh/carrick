@@ -1106,7 +1106,6 @@ pub fn drain_here<S: Sys>(at: &mut At<'_, Drain>);                   // the whol
 | `TailRelaxed`, `LookRelaxed` | `a_request_is_whole`, `a_reply_is_whole` |
 | `CountersStopAtTheTable` | `the_counters_wrap` |
 | `WrittenIsRelaxed`, `WaitingIsRelaxed` | `a_line_beside_the_last_look`, `room_comes_with_the_answer` |
-| `AnAnswerWaitsForAReader`: waits for the reader, though something has gone | `a_line_that_has_gone_waits_for_no_reader` |
 
 Four more were in code of the model's own until somebody used the ring. T6 has them now, where they'd be made: `AnswerAfterPush` and `TwoSendersNoLock` in the host library, `LooksThenClears` in the kernel, and nobody who interrupts or rings as `ReplyDoesntInterrupt` and `NobodyRings`.
 

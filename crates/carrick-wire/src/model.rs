@@ -14,7 +14,7 @@
 //! - That the host answers a `Send` after half a ring at the latest. That is so that others get their turn, and no
 //!   order of anything depends on it.
 extern crate std;
-use crate::{BadSlot, Ends, Gpa, Shared, Span, Written, index, wrong};
+use crate::{BadSlot, Ends, Gpa, Shared, Span, Written, index};
 use loom::{
     sync::{
         Arc, Condvar, Mutex,
@@ -391,8 +391,7 @@ impl Stream {
             loop {
                 let waiting = Written(&self.written).waiting(RING, first + taken);
                 let piece = waiting.expect("no more than a ring holds");
-                let has_an_answer = taken > 0 && !wrong!(AnAnswerWaitsForAReader);
-                if piece.len == 0 || room == 0 && has_an_answer {
+                if piece.len == 0 || room == 0 && taken > 0 {
                     break;
                 }
                 if room == 0 {

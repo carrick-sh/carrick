@@ -12,7 +12,7 @@
 //! keeps its output open. So whoever sleeps in `poll` is woken by a byte ([`Wake`]), and what one end has to know of
 //! the other it learns from [`Known`].
 use crate::{
-    link::{GuestBuf, ReplyTo},
+    link::{Batch, ReplyTo},
     threads::{self, Alarm},
 };
 use carrick_wire::{HostError, Reply, wrong};
@@ -42,8 +42,13 @@ impl Near {
         if !wrong!(FullPipeStopsEverybody) {
             dont_block(&file)?;
         }
+        Ok((Near::from(file), theirs))
+    }
+}
+impl From<PipeWriter> for Near {
+    fn from(file: PipeWriter) -> Near {
         let known = Arc::default();
-        Ok((Near { file, known }, theirs))
+        Near { file, known }
     }
 }
 /// What the ends of such a pipe know of each other.
@@ -101,19 +106,24 @@ enum Ask {
 }
 /// Something that the kernel wants to hear of.
 struct Errand {
-    /// Without bytes, the kernel uses this stream no more.
-    from: Option<GuestBuf>,
     /// Until it's answered.
-    reply: Option<ReplyTo>,
+    what: Option<What>,
     known: Arc<Known>,
 }
+enum What {
+    Send(Batch),
+    /// The kernel uses this stream no more.
+    Close(ReplyTo),
+}
 impl Errand {
-    fn answer(mut self, done: Reply) {
-        if done.error.is_some_and(is_loss) {
+    fn answer(mut self, error: Option<HostError>) {
+        if error.is_some_and(is_loss) {
             self.is_lost();
         }
-        if let Some(reply) = self.reply.take() {
-            reply.send(done);
+        match self.what.take() {
+            Some(What::Send(batch)) => batch.answer(error),
+            Some(What::Close(reply)) => reply.send(went(Ok(0))),
+            None => {}
         }
     }
     /// Before the kernel hears of it, and can say that the program is over.
@@ -130,7 +140,7 @@ fn is_loss(why: HostError) -> bool {
 /// Nobody will do it any more, because the thread has gone. The kernel hears of that from the [`ReplyTo`].
 impl Drop for Errand {
     fn drop(&mut self) {
-        if self.reply.is_some() && self.from.is_some() && !wrong!(DroppedInSilence) {
+        if matches!(self.what, Some(What::Send(_))) && !wrong!(DroppedInSilence) {
             self.is_lost();
         }
     }
@@ -143,20 +153,21 @@ impl Reactor {
             asked,
             woken,
             lines: Vec::new(),
+            alarm: alarm.clone(),
         };
         let thread = threads::spawn("carrick pipes".into(), alarm, desk, Desk::run, drop)?;
         Ok((Arc::new(Reactor { asks, wake }), thread))
     }
-    pub fn send(&self, to: Arc<Near>, from: GuestBuf, reply: ReplyTo) {
-        self.put(to, Some(from), reply);
+    pub fn send(&self, to: Arc<Near>, batch: Batch) {
+        self.put(to, What::Send(batch));
     }
     /// The answer comes after those to all that was sent before, and none of them waits for the reader any more.
     pub fn close(&self, to: Arc<Near>, reply: ReplyTo) {
-        self.put(to, None, reply);
+        self.put(to, What::Close(reply));
     }
-    fn put(&self, to: Arc<Near>, from: Option<GuestBuf>, reply: ReplyTo) {
-        let (reply, known) = (Some(reply), to.known.clone());
-        self.ask(Ask::Do(to, Errand { from, reply, known }));
+    fn put(&self, to: Arc<Near>, what: What) {
+        let (what, known) = (Some(what), to.known.clone());
+        self.ask(Ask::Do(to, Errand { what, known }));
     }
     /// From now on, this pipe takes what fits, and refuses the rest. There are two reasons for it: its program has been
     /// ended, and then the board wants an `Ended` first, or its reader has gone for good.
@@ -182,6 +193,7 @@ struct Desk {
     woken: Woken,
     /// Those with something left to do.
     lines: Vec<Line>,
+    alarm: Alarm,
 }
 struct Line {
     to: Arc<Near>,
@@ -209,7 +221,7 @@ impl Desk {
                 let_others_run();
                 self.woken.empty();
             }
-            (self.lines).retain_mut(|line| line.go_on(&mut bytes));
+            (self.lines).retain_mut(|line| line.go_on(&mut bytes, &self.alarm));
             if over {
                 // Every reader finds the end now.
                 return;
@@ -233,29 +245,67 @@ impl Desk {
 }
 impl Line {
     /// As far as there is room. False once nothing is left to do.
-    fn go_on(&mut self, bytes: &mut Vec<u8>) -> bool {
+    fn go_on(&mut self, bytes: &mut Vec<u8>, alarm: &Alarm) -> bool {
         // Nothing comes after a `Close`.
-        let closes = self.errands.back().is_some_and(|last| last.from.is_none());
+        let is_close = |last: &Errand| matches!(last.what, Some(What::Close(_)));
+        let closes = self.errands.back().is_some_and(is_close);
         let known = &self.to.known;
         let waits = !known.let_go.load(Relaxed) && (!closes || wrong!(CloseWaitsForAReader));
-        while let Some(Errand { from, .. }) = self.errands.front() {
-            let done = from.as_ref().map_or(Ok(0), |from| {
-                from.copy_to(bytes)?;
-                write_some(&self.to.file, bytes)
-            });
-            let is_full = |why: &io::Error| why.kind() == ErrorKind::WouldBlock;
-            let done = if !done.as_ref().is_err_and(is_full) {
-                went(done)
-            } else if waits {
-                return true;
-            } else {
-                refused(HostError::Closed)
+        while let Some(errand) = self.errands.front_mut() {
+            let became = match &mut errand.what {
+                Some(What::Send(batch)) => write_all(&self.to.file, batch, bytes),
+                Some(What::Close(_)) | None => Became::Answer(None),
+            };
+            let error = match became {
+                Became::Full if waits => return true,
+                Became::Full => Some(HostError::Closed),
+                Became::Answer(error) => error,
+                Became::Nonsense(why) => {
+                    // First the machine hears of it, and then the kernel gets an answer, as with a panic.
+                    alarm(format!("the kernel {why}"));
+                    self.errands.pop_front();
+                    continue;
+                }
             };
             if let Some(errand) = self.errands.pop_front() {
-                errand.answer(done);
+                errand.answer(error);
             }
         }
         false
+    }
+}
+/// What became of a batch.
+enum Became {
+    /// It's time to answer, perhaps because of an error.
+    Answer(Option<HostError>),
+    /// There is no room, and nothing has gone. So nobody misses an answer if it waits for the reader.
+    Full,
+    /// The kernel says something that can't be.
+    Nonsense(String),
+}
+/// Writes what is there, and then what has come meanwhile.
+fn write_all(mut to: impl Write, batch: &mut Batch, bytes: &mut Vec<u8>) -> Became {
+    loop {
+        let done = batch.piece.copy_to(bytes);
+        let done = done.and_then(|()| write_some(&mut to, bytes));
+        if done
+            .as_ref()
+            .is_err_and(|why| why.kind() == ErrorKind::WouldBlock)
+        {
+            let has_an_answer = batch.has_gone() && !wrong!(AnAnswerWaitsForAReader);
+            return if has_an_answer {
+                Became::Answer(None)
+            } else {
+                Became::Full
+            };
+        }
+        let Reply { count, error } = went(done);
+        match batch.went(count) {
+            Ok(true) => {}
+            Ok(false) => return Became::Answer(error),
+            Err(_) if wrong!(NonsenseIsJustNoMore) => return Became::Answer(error),
+            Err(why) => return Became::Nonsense(why),
+        }
     }
 }
 
@@ -404,8 +454,7 @@ mod tests {
     }
     impl Pipes {
         fn send(&self, to: &Arc<Near>, slot: u32, bytes: &[u8]) {
-            let from = self.kernel.bytes(u64::from(slot) << 20, bytes);
-            (self.reactor).send(to.clone(), from, self.kernel.reply_to(slot));
+            (self.reactor).send(to.clone(), self.kernel.sends(slot, bytes));
         }
         /// Says how much was in there.
         fn fill(&self, to: &Arc<Near>) -> usize {
@@ -445,6 +494,111 @@ mod tests {
         pipes.thread.join().unwrap();
         other.read_to_end(&mut all).unwrap();
         assert_eq!(all[there + 7..], *b"three");
+    }
+    /// A program that writes on while the host is at what it wrote before.
+    struct Meanwhile<F>(Vec<u8>, F);
+    impl<F: FnMut()> Write for Meanwhile<F> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.extend(bytes);
+            (self.1)();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    /// It writes its second line while the host is at the first, and the third while it's at the second. No line waits
+    /// for the next one, and one answer is enough for all of them.
+    #[test]
+    fn what_comes_meanwhile_needs_no_request() {
+        let kernel = Kernel::new();
+        let mut stream = kernel.stream(1, 64);
+        stream.write(b"one ");
+        let mut batch = stream.send(0);
+        let mut lines = [&b"two "[..], b"three"].into_iter();
+        let mut to = Meanwhile(vec![], || {
+            lines.next().into_iter().for_each(|l| stream.write(l))
+        });
+        let became = write_all(&mut to, &mut batch, &mut vec![]);
+        assert!(matches!(became, Became::Answer(None)));
+        assert_eq!(to.0, b"one two three", "it doesn't look again");
+        assert_eq!(kernel.hears_within(Duration::ZERO), None, "it's too early");
+        batch.answer(None);
+        assert_eq!(kernel.hears(), (1, 13, None));
+    }
+    /// It never stops, and whoever waits for room in the same stream gets it only with an answer. So do the other pipes
+    /// get their turn.
+    #[test]
+    fn a_batch_ends_after_half_a_ring() {
+        let kernel = Kernel::new();
+        let mut stream = kernel.stream(1, 16);
+        stream.write(b"abc");
+        let mut batch = stream.send(0);
+        let mut times = 0;
+        let mut to = Meanwhile(vec![], || {
+            times += 1;
+            assert!(times < 100, "nobody else ever gets a turn");
+            stream.write(b"abc")
+        });
+        write_all(&mut to, &mut batch, &mut vec![]);
+        batch.answer(None);
+        assert_eq!(kernel.hears(), (1, 9, None));
+        assert_eq!(to.0, b"abcabcabc");
+    }
+    /// The bytes lie around the end of their ring, and there is room for the first of the two pieces, to the byte. The
+    /// kernel hears of that one, though nobody reads. Only the other one waits.
+    #[test]
+    fn what_has_gone_waits_for_no_reader() {
+        let pipes = pipes();
+        let (near, mut reader) = pipe();
+        // Linux gives room back by the page, and a pipe has 16 of them.
+        let mut all = vec![0; pipes.fill(&near)];
+        let room = all.len() / 16;
+        reader.read_exact(&mut all[..room]).unwrap();
+        let mut stream = pipes.kernel.stream(1, MUCH);
+        let first = (MUCH - room) as u64;
+        stream.claim(first);
+        stream.write(&vec![b'1'; room]);
+        stream.write(b"the rest");
+        (pipes.reactor).send(near.clone(), stream.send(first));
+        assert_eq!(pipes.kernel.hears(), (1, room as u64, None));
+        (pipes.reactor).send(near, stream.send(MUCH as u64));
+        let early = pipes.kernel.hears_within(Duration::from_millis(50));
+        assert_eq!(early, None, "there is no room");
+        reader.read_exact(&mut all).unwrap();
+        assert!(all.ends_with(&vec![b'1'; room]));
+        assert_eq!(pipes.kernel.hears(), (1, 8, None));
+        reader.read_exact(&mut all[..8]).unwrap();
+        assert_eq!(all[..8], *b"the rest");
+    }
+    /// The first look was good, and the next one finds more than the ring can hold. That's no kernel to go on with.
+    #[test]
+    fn nonsense_at_a_later_look_ends_the_machine() {
+        let (tell, hears) = mpsc::channel();
+        let pipes = pipes_with(Arc::new(move |why| tell.send(why).unwrap()));
+        let (near, mut reader) = pipe();
+        dont_block(&reader).unwrap();
+        let mut stream = pipes.kernel.stream(1, 64);
+        stream.write(b"good");
+        let batch = stream.send(0);
+        stream.claim(4 + 65);
+        (pipes.reactor).send(near.clone(), batch);
+        assert_eq!(
+            pipes.kernel.hears(),
+            (1, 0, Some(HostError::Unanswered)),
+            "it goes on with such a kernel"
+        );
+        assert_eq!(
+            hears.try_recv().unwrap(),
+            "the kernel has less than nothing in a ring of 64 bytes, or more than fits"
+        );
+        assert!(near.known.has_lost(), "nobody says that it is lost");
+        let mut all = [0; 9];
+        assert_eq!(reader.read(&mut all).unwrap(), 4);
+        // Nobody else hears anything of it.
+        let (other, _reader) = pipe();
+        pipes.send(&other, 2, b"good");
+        assert_eq!(pipes.kernel.hears(), (2, 4, None));
     }
     /// Something else has just woken the thread. In each round this comes a little later: before it looks, while it
     /// does, and once it sleeps again.
@@ -511,8 +665,8 @@ mod tests {
         let there = pipes.fill(&full);
         pipes.send(&full, 1, b"it waits");
         // The thread has tried the one before it answers this. So now only a wake can tell it to try again.
-        pipes.send(&free, 4, b"");
-        assert_eq!(pipes.kernel.hears(), (4, 0, None));
+        pipes.send(&free, 4, b"free ");
+        assert_eq!(pipes.kernel.hears(), (4, 5, None));
         pipes.reactor.let_go(&full.known);
         assert_eq!(pipes.kernel.hears(), (1, 0, CLOSED));
         pipes.send(&full, 2, b"it won't");
@@ -525,7 +679,7 @@ mod tests {
         reader.read_to_end(&mut all).unwrap();
         assert_eq!(all.len(), there);
         other.read_to_end(&mut all).unwrap();
-        assert_eq!(all[there..], *b"it fits");
+        assert_eq!(all[there..], *b"free it fits");
     }
     /// Somebody still reads just then, a little further in each round. Whatever the kernel hears that it went has
     /// come, and of the rest we know that it's lost.
@@ -591,8 +745,7 @@ mod tests {
         let ((full, mut reader), (other, _)) = (pipe(), pipe());
         let there = pipes.fill(&full);
         pipes.send(&full, 1, b"it waits");
-        let (none, reply) = (pipes.kernel.no_bytes(), pipes.kernel.reply_to(2));
-        pipes.reactor.send(other.clone(), none, reply);
+        (pipes.reactor).send(other.clone(), pipes.kernel.no_bytes(2));
         let why = hears.recv_timeout(Duration::from_secs(20));
         let why = why.expect("nobody hears of the panic");
         assert!(

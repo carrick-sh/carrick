@@ -173,7 +173,8 @@ fn what_comes_meanwhile_needs_no_request() {
         launch(&mut host, 1, [0, 1, 0], &code);
         slow.serve(&mut host, |_, _| ());
         // On its way to its first line, the program's CPU hears that the stream is open.
-        [HERE, THERE].map(|at| host.hold(at));
+        host.hold(HERE);
+        host.hold(THERE);
         host.let_go(WAIT);
         let is_send = |_: &Slow, asked: &Request| matches!(asked, Request::Send { .. });
         let mut sends = slow.keep(&mut host, is_send);

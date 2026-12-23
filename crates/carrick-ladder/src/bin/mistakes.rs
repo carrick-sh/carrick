@@ -44,6 +44,7 @@ fn main() -> ExitCode {
         ("carrick::CopiesUnderTheLock", 0),
         ("carrick::FullPipeStopsEverybody", 0),
         ("carrick::NobodyHurries", 0),
+        ("carrick::OurOutputIsAPipe", 0),
         ("carrick::TheDeadWaitForAReader", 0),
         ("carrick::ReadersFindNoEnd", 0),
         ("carrick::NobodyReadsAndNobodyKnows", 0),
@@ -57,6 +58,7 @@ fn main() -> ExitCode {
         // Measured on x86_64 KVM: 1.00 core (one spinning guest or host loop).
         ("carrick::SlotGivenBackLate", 1),
         ("carrick::CloseWaitsForAReader", 1),
+        ("carrick::AnAnswerWaitsForAReader", 1),
         ("carrick::AnOrphanedLine", 1),
         ("carrick::WaitsForThePipesEnd", 1),
         ("carrick_kernel::QueueDoesntWake", 1),

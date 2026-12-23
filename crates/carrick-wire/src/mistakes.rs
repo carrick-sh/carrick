@@ -63,10 +63,6 @@ crate::mistakes! {
     WaitingIsRelaxed => [
         "carrick-wire model::holds::a_line_beside_the_last_look" says "not what the program wrote",
         "carrick-wire model::holds::room_comes_with_the_answer" says "not what the program wrote"];
-    /// The host waits for a pipe's reader, and the kernel doesn't hear of what has gone already. It is in the model's
-    /// host until the real one looks more than once.
-    AnAnswerWaitsForAReader => [
-        "carrick-wire model::holds::a_line_that_has_gone_waits_for_no_reader" says "a thread sleeps for ever"];
     /// The kernel claims to have written more than its ring holds, or less than the host has taken.
     MoreThanARingPasses => ["carrick-wire a_look_finds_what_was_written" says "Err(BadSlot)"];
 }

@@ -239,6 +239,37 @@ fn a_slow_lent_descriptor_stops_nothing_else() {
     went_well(child.stdout(To::null()).spawn().unwrap());
 }
 
+/// The program's last line has gone to our own output. A child of it writes more to the same stream, and nobody reads
+/// that. The program is over all the same, and whoever waits for it hears that.
+#[test]
+fn a_line_that_has_gone_waits_for_no_other() {
+    let Some(mut child) = again("a_line_that_has_gone_waits_for_no_other") else {
+        here(|| {
+            // They lie around the end of their ring: the line, and then far more than any pipe holds.
+            const LINE: u32 = 5;
+            let (stream, ring) = (StreamId(2), span(0, MUCH));
+            let send = |first: u32| Request::Send {
+                stream,
+                ring,
+                first: first.into(),
+            };
+            let all = script().loaded(1).open(2, 1);
+            let all = all.call(send(MUCH - LINE), LINE.into(), None);
+            let all = all.ask(20, send(MUCH)).ring().ended(1);
+            // The command to stop, and the answer to the rest.
+            let all = all.ask(10, next_command()).ring().wait(2);
+            let all = all.expect(20, 0, CLOSED);
+            let all = inherits(all.step(Step::HALT, HaltCode::DONE.0, &[]));
+            let machine = one_cpu();
+            let (program, [mut reader, _]) = with_pipes_for_ours(|| machine.run(all));
+            assert_eq!(program.unwrap().wait().unwrap(), DONE);
+            reader.read_exact(&mut [0; LINE as usize + 1]).unwrap();
+            machine.shutdown(Duration::ZERO).unwrap_err();
+        })
+    };
+    went_well(child.stdout(To::null()).spawn().unwrap());
+}
+
 /// A write to our standard output hangs, and one to our standard error. However the machine ends, nobody waits for
 /// those two, and nothing is left of it but their threads. These go once the writes are over.
 #[test]
