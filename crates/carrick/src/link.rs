@@ -6,7 +6,11 @@
 //! ```
 //! Nothing that a slot says is believed. The host has its own list of the slots that are out, and of the
 //! streams and offers. What no correct kernel can send stops the machine (`DESIGN.md` 4.8).
-use crate::{backend::Vm, jobs::Board, lock};
+use crate::{
+    backend::Vm,
+    jobs::{Board, Sent, TAKEN},
+    lock,
+};
 use carrick_machine::{
     Backend, BackendFault, Bell, Cpu, CpuId, Crash, EntryState, GuestRam, HaltCode, Next, Roster,
     Seat, Stop, counts, crashes, run_cpu,
@@ -16,12 +20,10 @@ use carrick_wire::{
     SlotId, SlotTable, Span, index, wrong,
 };
 use std::{
-    any::Any,
     collections::TryReserveError,
-    hint,
-    panic::{AssertUnwindSafe, catch_unwind},
+    hint, io,
     sync::{
-        Arc, Mutex, OnceLock, PoisonError, RwLock,
+        Arc, Mutex, OnceLock, PoisonError, RwLock, Weak,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -42,26 +44,33 @@ pub(crate) struct Link {
     wire: OnceLock<Arc<Wire>>,
 }
 impl Link {
-    pub fn new(board: Arc<Board>) -> Link {
-        Link {
-            board,
-            wire: OnceLock::new(),
-        }
+    /// With its board, whose threads tell it if they panic. That doesn't keep it: once it has gone, nobody waits for
+    /// anything any more.
+    pub fn new(cpus: u32) -> Arc<Link> {
+        Arc::new_cyclic(|link: &Weak<Link>| {
+            let link = link.clone();
+            let alarm = Arc::new(move |why| {
+                if let Some(link) = link.upgrade() {
+                    link.fail(why)
+                }
+            });
+            Link {
+                board: Arc::new(Board::new(cpus, alarm)),
+                wire: OnceLock::new(),
+            }
+        })
+    }
+    pub fn board(&self) -> &Arc<Board> {
+        &self.board
     }
     /// Once, before any CPU runs.
     pub fn connect(&self, vm: Arc<Vm>, record: BootRecord) {
         self.wire.get_or_init(|| Arc::new(Wire::new(vm, record)));
     }
-    /// One CPU's whole life, on its own thread. However it ends, somebody hears of it.
+    /// One CPU's whole life, on its own thread. [`Link::left`] comes after it.
     pub fn run(&self, vm: Arc<Vm>, roster: &Arc<Roster>, seat: Seat, entry: &EntryState) {
-        let id = seat.id();
         let on_stop = |cpu: &mut <Vm as Backend>::Cpu, stop| self.on_stop(cpu, stop);
-        let life = || run_cpu(vm, roster.clone(), seat, entry, &on_stop);
-        if let Err(panic) = catch_unwind(AssertUnwindSafe(life)) {
-            let why = words(panic.as_ref());
-            self.fail(format!("the thread of CPU {} panicked: {why}", id.0));
-        }
-        self.left(roster);
+        run_cpu(vm, roster.clone(), seat, entry, &on_stop);
     }
     fn on_stop(&self, cpu: &mut <Vm as Backend>::Cpu, stop: Stop) -> Next {
         let id = cpu.seat().id();
@@ -102,13 +111,15 @@ impl Link {
             return;
         }
         // It was the last one, so nothing changes any more.
-        let failed = if wrong!(FailureNotLookedAt) {
-            None
-        } else {
-            roster.failure()
-        };
-        let crashes = self.wire.get().map(|wire| wire.disconnect());
-        self.board.end(failed, crashes.unwrap_or_default());
+        self.board.end_with(|| {
+            let failed = if wrong!(FailureNotLookedAt) {
+                None
+            } else {
+                roster.failure()
+            };
+            let crashes = self.wire.get().map(|wire| wire.disconnect());
+            self.board.end(failed, crashes.unwrap_or_default());
+        })
     }
     pub fn entry_refusals(&self) -> u64 {
         self.wire.get().map_or(0, |wire| wire.entries().refused)
@@ -147,12 +158,23 @@ impl Link {
                 Err(why) => Err(why),
             },
             Request::Open { stream, offer } => board.open(stream, offer),
-            Request::Close { stream } => board.close(stream),
+            Request::Close { stream } => match board.close(stream) {
+                Ok(Some(way)) => {
+                    way.close(reply);
+                    return Ok(());
+                }
+                Ok(None) => Ok(TAKEN),
+                Err(why) => Err(why),
+            },
             Request::Recv { stream, into } => wire.bytes(into).and_then(|_| board.recv(stream)),
             Request::Send { stream, from } => {
-                match (wire.bytes(from)).and_then(|from| board.send(stream, &from)) {
-                    Ok((done, _sending)) => {
+                match (wire.bytes(from)).and_then(|from| board.send(stream, from)) {
+                    Ok(Sent::Here(done, _sending)) => {
                         reply.send(done);
+                        return Ok(());
+                    }
+                    Ok(Sent::There(way, from)) => {
+                        way.send(from, reply);
                         return Ok(());
                     }
                     Err(why) => Err(why),
@@ -207,13 +229,6 @@ impl Bell for Link {
         self.fail(format!("the kernel on CPU {} never stops sending", cpu.0));
     }
 }
-/// What a panic says, if it says anything.
-fn words(panic: &(dyn Any + Send)) -> &str {
-    let text = panic.downcast_ref::<String>().map(String::as_str);
-    text.or_else(|| panic.downcast_ref::<&str>().copied())
-        .unwrap_or("it didn't say why")
-}
-
 /// The hypervisor's side of the machine.
 enum Hypervisor {
     Here(Arc<Vm>),
@@ -427,6 +442,12 @@ impl GuestBuf {
         some.copy_to(to.split_at_mut(old).1);
         Ok(some.len())
     }
+    /// All of them, and nothing else.
+    pub fn copy_to(&self, to: &mut Vec<u8>) -> io::Result<()> {
+        to.clear();
+        self.append_to(to, usize::MAX)?;
+        Ok(())
+    }
     /// One behind the other from the start, and how many bytes that were. `None` if they don't fit.
     pub fn fill(&self, parts: [&[u8]; 2]) -> Option<u64> {
         let all = self.all();
@@ -440,19 +461,19 @@ impl GuestBuf {
     }
 }
 
+/// The kernel's end of the wire, without a machine.
 #[cfg(test)]
-pub(crate) mod tests {
+pub(crate) mod fake {
     use super::*;
     use carrick_machine::RAM_BASE;
-    use std::{
-        array,
-        sync::{Barrier, atomic::Ordering::SeqCst},
-        thread,
-    };
+    use carrick_wire::{Command, Cursor};
+    use std::thread;
 
+    /// Behind the slot table.
+    const BYTES: usize = size_of::<SlotTable>().next_multiple_of(2 << 20);
     /// Its machine has gone already, so nobody is interrupted.
-    fn wire() -> Arc<Wire> {
-        let len = size_of::<SlotTable>().next_multiple_of(2 << 20);
+    pub(super) fn wire() -> Arc<Wire> {
+        let len = BYTES + 4 * (2 << 20);
         let ram = GuestRam::new(RAM_BASE, len as u64).unwrap();
         let record = BootRecord {
             protocol: 0,
@@ -480,24 +501,84 @@ pub(crate) mod tests {
         })
     }
 
-    /// A kernel asks for its next command, and never looks at the answer.
-    pub(crate) fn question() -> (GuestBuf, ReplyTo) {
-        const LEN: u32 = 4096;
-        let wire = wire();
-        let end = wire.record.ram_base + wire.record.ram_len;
-        let at = Gpa(end - u64::from(LEN));
-        let into = GuestBuf::of(wire.ram.clone(), Span { at, len: LEN });
-        let reply = ReplyTo {
-            wire,
-            slot: SlotId(0),
-            cpu: CpuId(0),
-            reply: Reply {
-                count: 0,
-                error: None,
-            },
-        };
-        (into, reply)
+    /// It has sent every slot, and waits for the answers.
+    pub struct Kernel(Arc<Wire>);
+    impl Kernel {
+        pub fn new() -> Kernel {
+            Kernel(wire())
+        }
+        pub fn reply_to(&self, slot: u32) -> ReplyTo {
+            let slot = SlotId(slot);
+            self.0.is_out(slot).store(true, Relaxed);
+            ReplyTo {
+                wire: self.0.clone(),
+                slot,
+                cpu: CpuId(0),
+                reply: Reply {
+                    count: 0,
+                    error: Some(HostError::Unanswered),
+                },
+            }
+        }
+        /// These bytes, somewhere in guest memory.
+        pub fn bytes(&self, at: u64, bytes: &[u8]) -> GuestBuf {
+            let at = Gpa(RAM_BASE.0 + BYTES as u64 + at);
+            let len = bytes.len() as u32;
+            let there = self.0.bytes(Span { at, len }).unwrap();
+            there.fill([bytes, &[]]).unwrap();
+            there
+        }
+        /// They lie before its memory. The host looks at that when the kernel sends them, and never later. So
+        /// whoever copies these panics.
+        pub fn no_bytes(&self) -> GuestBuf {
+            let (at, len) = (Gpa(0), 4);
+            GuestBuf::of(self.0.ram.clone(), Span { at, len })
+        }
+        /// What the host has sent, if the first bytes are where the kernel wants its next command.
+        pub fn command(&self) -> Command {
+            let mut there = Vec::new();
+            let at = Gpa(RAM_BASE.0 + BYTES as u64);
+            let len = size_of::<Command>() as u32;
+            let from = self.0.bytes(Span { at, len }).unwrap();
+            from.copy_to(&mut there).unwrap();
+            Cursor::new(&there).take().unwrap()
+        }
+        /// Until this goes, whoever answers waits.
+        pub fn holds_up_answers(&self) -> std::sync::MutexGuard<'_, ()> {
+            lock(self.0.sender(CpuId(0)))
+        }
+        pub fn ram(&self) -> std::sync::Weak<GuestRam> {
+            Arc::downgrade(&self.0.ram)
+        }
+        /// The next answer: to which slot, how many bytes, and what was wrong.
+        pub fn hears(&self) -> (u32, u64, Option<HostError>) {
+            let next = self.hears_within(Duration::from_secs(20));
+            next.expect("nobody answers")
+        }
+        /// If there is one in that time.
+        pub fn hears_within(&self, limit: Duration) -> Option<(u32, u64, Option<HostError>)> {
+            let start = Instant::now();
+            loop {
+                if let Some(slot) = self.0.rings(CpuId(0)).replies.pop().unwrap() {
+                    let Reply { count, error } = self.0.slot(slot).answered().unwrap();
+                    return Some((slot.0, count, error));
+                }
+                if start.elapsed() > limit {
+                    return None;
+                }
+                thread::yield_now();
+            }
+        }
     }
+}
+#[cfg(test)]
+mod tests {
+    use super::{fake::wire, *};
+    use std::{
+        array,
+        sync::{Barrier, atomic::Ordering::SeqCst},
+        thread,
+    };
 
     #[test]
     fn each_answer_comes_once_and_whole() {

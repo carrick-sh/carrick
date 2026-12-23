@@ -1,7 +1,12 @@
 //! Starts a machine inside your own process, and runs programs in it.
 //!
 //! This is an experiment. The programs, their files and their network come with later pieces. What is here
-//! starts a kernel file, launches a payload, keeps its output and says how it ended.
+//! starts a kernel file, launches a payload, passes on its output and says how it ended.
+//!
+//! Your process stays as it was: its signal handlers and masks, its limits, its working directory, its
+//! environment, and every descriptor that isn't ours. A machine has a few threads of its own, and they take none of
+//! your signals, but for the six that a thread gets for a mistake of its own, such as `SIGSEGV`. On Linux one signal has to be free for them ([`Builder::kick_signal`]). If you lend a program your
+//! own output on a Mac, read about `SIGPIPE` at [`Stdio::Inherit`].
 //!
 //! ```no_run
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -29,10 +34,15 @@ mod jobs;
 mod link;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+mod question;
+mod reactor;
+mod stdio;
+mod threads;
 
 pub use api::*;
 pub use carrick_machine::{BadKernel, Crash, RegisterFile, Wreck};
 pub use carrick_wire::{End, How, NameTooLong, PersonalityName, StartError};
+pub use stdio::Lent;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
