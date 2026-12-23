@@ -809,8 +809,15 @@ impl Row<'_, '_, '_> {
     /// A kill, and its own exit.
     fn the_first_to_end_a_process_wins(&mut self) {
         for n in 0..rounds() {
+            // Or it would end at its first call.
+            self.give_turn_to(NOBODYS);
             let process = self.launch(Does::Calls);
             self.has_loaded(&process);
+            // It may have given way to us, and the kill would come before its first call. We keep our CPU, so it
+            // calls at the other one.
+            let here = Cpu::cpu().id.0;
+            RUNS_ON.store(here, Relaxed);
+            spin_until(|| RUNS_ON.load(Relaxed) != here);
             self.give_turn_to(0);
             loiter(n as i32 % 256 * 16);
             process.end(self.at, Kill::Asked);
@@ -824,7 +831,6 @@ impl Row<'_, '_, '_> {
             // It's over, and stays so.
             process.end(self.at, Kill::OutOfMemory);
             assert_eq!(self.end_of(&process), end, "it has ended twice");
-            self.give_turn_to(NOBODYS);
             round_done();
         }
     }

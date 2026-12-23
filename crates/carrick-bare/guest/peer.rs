@@ -77,8 +77,26 @@ mod guest {
     }
 
     impl Cx {
-        /// Asks for a command, and waits for it. `None` is the end.
+        /// Asks for a command, and waits for it. `None` is the end. There are no programs here, so there is nothing
+        /// to do for a kill.
         fn next_script(self) -> Option<Racy<'static>> {
+            loop {
+                let command = self.next_command();
+                match Verb::numbered(command.verb) {
+                    Some(Verb::Launch) => {
+                        assert_eq!(command.personality, PERSONALITY);
+                        return Some(self.payload());
+                    }
+                    Some(Verb::Stop) => {
+                        assert_eq!(command.job.0, 0, "stop has no job");
+                        return None;
+                    }
+                    Some(Verb::Kill) => assert_ne!(command.job.0, 0, "kill has a job"),
+                    None => panic!("nobody knows verb {}", command.verb),
+                }
+            }
+        }
+        fn next_command(self) -> Command {
             let into = Span {
                 at: commands(self.record),
                 len: COMMAND_LEN,
@@ -93,17 +111,7 @@ mod guest {
             let command = self.command();
             let len = size_of::<Command>() as u64 + u64::from(command.payload);
             assert_eq!(reply.count, len, "a command of another length");
-            match Verb::numbered(command.verb) {
-                Some(Verb::Launch) => {
-                    assert_eq!(command.personality, PERSONALITY);
-                    Some(self.payload())
-                }
-                Some(Verb::Stop) => {
-                    assert_eq!(command.job.0, 0, "stop has no job");
-                    None
-                }
-                other => panic!("{other:?} isn't for us"),
-            }
+            command
         }
         fn command(self) -> Command {
             let all = self.ram(commands(self.record), COMMAND_LEN as usize);

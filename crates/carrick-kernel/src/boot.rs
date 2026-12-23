@@ -218,10 +218,15 @@ impl<S: Sys> Kernel<S> {
         Ok(thread)
     }
     /// No thread starts from now on.
-    pub(crate) fn start_no_more(&self, at: &mut At<'_, Top>) {
-        self.last.with(at, |last, _| last.0 = None)
+    pub(crate) fn start_no_more(&self, at: &mut At<'_, Top>) -> NoMoreStarts {
+        if !wrong!(StartsBesideTheStop) {
+            self.last.with(at, |last, _| last.0 = None)
+        }
+        NoMoreStarts(())
     }
 }
+/// Says that [`Kernel::start_no_more`] has been called. That can't be taken back, so it's true for ever.
+pub(crate) struct NoMoreStarts(());
 
 /// All that the machine has one of. It lies where free memory starts, so every CPU finds it by itself,
 /// and there is no writable static. What is free starts behind it.

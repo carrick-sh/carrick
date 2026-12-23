@@ -224,6 +224,11 @@ fn native_linux_agrees_with_the_record() {
                             assert_eq!(run.stdout_bytes, 4_000_000 * 23);
                             assert_eq!(run.stderr_bytes, 0);
                         }
+                        "touches" => {
+                            assert_eq!(run.status, RecordStatus::Exited(0));
+                            assert_eq!(run.stdout.as_deref(), Some("25600 pages\n"));
+                            assert_eq!(run.stderr_bytes, 0);
+                        }
                         other => panic!("unexpected program {other}"),
                     }
                 }
@@ -248,6 +253,104 @@ fn native_linux_agrees_with_the_record() {
         assert!(
             missing.is_empty(),
             "missing real arm64 native records (printed above): {missing:?}"
+        );
+    }
+}
+
+/// Waits for it, and says how long CPUs were busy for it and for all that it has waited for: getrusage(2).
+#[cfg(target_os = "linux")]
+fn busy(child: std::process::Child) -> std::time::Duration {
+    // SAFETY: zeros are a `rusage`.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    let mut status = 0;
+    // SAFETY: it writes to these two, and the child is ours. Nobody else waits for it.
+    let ended = unsafe { libc::wait4(child.id() as i32, &mut status, 0, &mut usage) };
+    assert_eq!((ended, status), (child.id() as i32, 0));
+    [usage.ru_utime, usage.ru_stime]
+        .map(|t| std::time::Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000))
+        .iter()
+        .sum()
+}
+/// `against-docker` believes it. So here it says how a program ended, how much it wrote, how long all of that took,
+/// and how long CPUs were busy for it.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn times_says_what_a_program_did() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            programs::{LINUX, TIMES, TargetArch, committed_path},
+            times::Run,
+        };
+        use std::{
+            io::{Read as _, Write as _},
+            path::Path,
+            process::{Command, Output, Stdio},
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let time = |program: &Path| {
+            let mut times = Command::new(committed_path(&TIMES, arch));
+            times.arg(program);
+            times
+        };
+        let read = |ran: Output| {
+            assert!(ran.status.success(), "{ran:?}");
+            let words = String::from_utf8(ran.stdout).expect("text");
+            Run::read(&words).unwrap_or_else(|| panic!("it says {words:?}"))
+        };
+        for (program, status, bytes) in [
+            ("hello", RecordStatus::Exited(7), 19),
+            ("fault", RecordStatus::Signalled(11), 0),
+        ] {
+            let spec = LINUX.iter().find(|spec| spec.name == program);
+            let program = committed_path(spec.expect(program), arch);
+            let run = read(time(&program).output().expect("Linux runs it"));
+            assert_eq!((run.status, run.bytes), (status, bytes), "{program:?}");
+        }
+        let nothing = time(Path::new("/no/such/program")).output();
+        let status = read(nothing.expect("Linux runs it")).status;
+        assert_eq!(status, RecordStatus::Exited(127));
+
+        // `cat` ends when we want it to. So here we know what the time can't be less than, nor more.
+        let start = Instant::now();
+        let mut cat = time(Path::new("/bin/cat"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("Linux runs it");
+        let mut to_cat = cat.stdin.take().expect("its input");
+        // So much that starting `times` takes no time beside it.
+        let all = vec![b'x'; 256 << 20];
+        // The first part is more than a pipe holds. Once it is written, `cat` runs, and has read some.
+        let (first, rest) = all.split_at(1 << 20);
+        to_cat.write_all(first).expect("it reads");
+        let runs = Instant::now();
+        to_cat.write_all(rest).expect("it reads");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "nobody waits: it makes the time long"
+        )]
+        thread::sleep(Duration::from_millis(100));
+        let least = runs.elapsed();
+        drop(to_cat);
+        let mut words = String::new();
+        let output = cat.stdout.as_mut().expect("its output");
+        output.read_to_string(&mut words).expect("text");
+        let run = Run::read(&words).unwrap_or_else(|| panic!("it says {words:?}"));
+        let busy = busy(cat);
+        let most = start.elapsed();
+        assert_eq!(run.status, RecordStatus::Exited(0));
+        assert_eq!(run.bytes, all.len() as u64);
+        assert!(
+            (least..=most).contains(&run.took),
+            "{run:?} isn't {least:?} to {most:?}"
+        );
+        assert!(
+            (busy / 2..=busy).contains(&run.cpu),
+            "{run:?}, and Linux says {busy:?} for all of `times`"
         );
     }
 }
