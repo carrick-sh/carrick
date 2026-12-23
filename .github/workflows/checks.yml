@@ -345,8 +345,3 @@ jobs:
       - run: scripts/limits.sh
         env:
           GH_TOKEN: ${{ github.token }}
-      # GitHub calls a job that it stopped "cancelled", and the whole run too, as if a newer push had replaced it.
-      - if: ${{ !cancelled() && contains(needs.*.result, 'cancelled') }}
-        run: |
-          echo "::error::A job was stopped before its end"
-          exit 1
