@@ -52,8 +52,13 @@ carrick_wire::mistakes! {
     /// Somebody sees that a process is closed, and what its role has dropped is still there.
     ClosedBesideErrands => ["carrick-ladder a_process_ends_in_order" says "it was closed after"];
     /// A CPU takes a thread, and keeps the space of the one before it.
-    SpaceNotSwitched => ["carrick-ladder two_programs_pass_a_token"
-        says "a CPU runs a program, and has another space than the program's"];
+    SpaceNotSwitched => [
+        "carrick-ladder two_programs_pass_a_token"
+            says "a CPU runs a program, and has another space than the program's",
+        "carrick-ladder the_toy_beside_hello"
+            says "a CPU runs a program, and has another space than the program's",
+        "carrick-ladder a_token_beside_hello"
+            says "a CPU runs a program, and has another space than the program's"];
     /// A thread sleeps, and other programs use the vector registers and the thread pointer. It gets what they
     /// have left there.
     ExtraStaysBehind => ["carrick-ladder a_program_keeps_its_registers"
@@ -143,9 +148,14 @@ carrick_wire::mistakes! {
         "carrick-ladder many_programs_that_never_run" says ", which nobody offers",
         "carrick-ladder a_launch_that_fails_beside_a_slow_host" says "is over, and an `Open` of it isn't answered"];
     /// Each way out of the kernel rings for the host, whether there is anything for it or not.
-    RingsForNothing => ["carrick-ladder the_first_line" says "it rings when there is nothing"];
+    RingsForNothing => [
+        "carrick-ladder the_first_line" says "it rings when there is nothing",
+        "carrick-ladder hello_makes_exactly_these_requests" says "it rings when there is nothing",
+        "carrick-ladder a_write_to_an_idle_stream_is_one_trip" says "a write costs more than one request and one trip"];
     /// Each request rings for itself, though more of them come at once.
-    EachRequestRings => ["carrick-ladder the_trips_of_one_line" says "trips to the host"];
+    EachRequestRings => [
+        "carrick-ladder the_trips_of_one_line" says "trips to the host",
+        "carrick-ladder hello_makes_exactly_these_requests" says "trips to the host"];
     /// The host may have stopped looking, and nobody tells it that there is more.
     NobodyRings => ["carrick-ladder the_first_line" says "it is still waiting for the kernel"];
     /// A CPU takes the replies, and only then clears the note that brought it there.
@@ -161,6 +171,8 @@ carrick_wire::mistakes! {
     /// What goes to the host always begins where the buffer does, however much has gone already.
     SendsFromTheStart => ["carrick-ladder a_full_stream_makes_the_writer_wait"
         says "the program's output is wrong"];
+    /// A program's file is never given back. The machine is a small one, so there is soon no memory left.
+    APayloadIsKept => ["carrick-ladder nothing_is_left_after_two_thousand_programs" says "NoMemory"];
     /// The host takes no more, and the program never hears of it.
     HostErrorForgotten => ["carrick-ladder a_closed_host_end_is_an_error_and_no_hang"
         says "it is still waiting for the kernel"];
@@ -231,8 +243,8 @@ carrick_wire::mistakes! {
     WhoGoesOnForgetsTheOthers => ["carrick-ladder a_command_comes_as_a_wait_ends"
         says "a command waits for a program whose wait is over"];
     /// The CPU has taken an answer of the host by itself, and waits for an interrupt that never comes.
-    OnlyInterruptsCount => ["carrick-ladder a_command_without_an_interrupt"
-        says "a command waits, and no interrupt comes"];
+    OnlyInterruptsCount => ["carrick-ladder an_answer_without_an_interrupt"
+        says "its answer is here, and no interrupt comes"];
     /// A sleeper's time has come, and its alarm hasn't rung yet when the CPU looks. Nobody remembers that it was woken.
     LateAlarmsDontCount => ["carrick-ladder a_time_comes_before_its_alarm"
         says "it still sleeps, beside a program that computes"];
@@ -255,6 +267,19 @@ carrick_wire::mistakes! {
     /// The same, for a program that slept when it was killed.
     KilledSleeperWaitsItsTurn => ["carrick-ladder a_command_gets_a_cpu"
         says "a command waits for programs that compute"];
+    /// A program kills one that sleeps, and goes on. Nobody looks for the other one until something interrupts the CPU.
+    KillerForgetsWhoSlept => ["carrick-ladder a_program_kills_another_one"
+        says "waits for the one that has killed it: it slept"];
+    /// The same, for one that waits for the CPU.
+    KillerForgetsWhoWaits => ["carrick-ladder a_program_kills_another_one"
+        says "waits for the one that has killed it: it is new"];
+    /// A program wakes a thread that goes first. It leaves its CPU for that one, though another CPU has been woken and
+    /// is on its way.
+    EachWakerGivesWay => ["carrick-ladder a_killer_keeps_its_cpu"
+        says "only the child needs a CPU"];
+    /// A CPU has been woken and has a thread now. The others still count on it.
+    StaysOnItsWay => ["carrick-ladder a_program_kills_another_one"
+        says "waits for the one that has killed it: it slept"];
     /// A kill comes for a job that is over, and the kernel stops.
     FinishedJobIsAMistake => ["carrick-ladder a_kill_for_a_finished_job_is_no_mistake"
         says "a kill for a job that isn't there"];

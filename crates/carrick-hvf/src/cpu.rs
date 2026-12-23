@@ -5,7 +5,11 @@ use carrick_machine::{
     BackendFault, Cpu, CpuError, EntryState, HaltCode, RegisterFile, Sealed, Seat, Seated, Stop,
 };
 use carrick_wire::arm64::{HVC_BELL, HVC_HALT, START_FLAGS};
-use std::{io, ptr::null_mut, sync::Arc};
+use std::{
+    io,
+    ptr::null_mut,
+    sync::{Arc, atomic::Ordering::Relaxed},
+};
 
 const _: () = assert!(size_of::<hv_exit_reason_t>() == size_of::<u32>());
 
@@ -155,6 +159,7 @@ impl Cpu for HvfCpu {
             if let Err(why) = check(unsafe { hv_vcpu_run(self.cpu) }) {
                 return Stop::Broken(BackendFault(why.to_string()));
             }
+            self.vm.exits.fetch_add(1, Relaxed);
             if self.exit_reason() == hv_exit_reason_t::CANCELED as u32 {
                 continue; // a kick, or the rest of one that was taken before it got here
             }
