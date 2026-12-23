@@ -61,7 +61,7 @@ impl<S: Sys> ForkReady<'_, S> {
     /// `|_| Ok::<_, Killed>(())`.
     ///
     /// Otherwise it only fails if the parent has been killed. Either way there never was a child. A container that
-    /// ends has killed everybody in it in one hold, so the look at the parent finds that too.
+    /// ends may not have come to the parent yet. Then the parent is killed here, so the look at it finds that too.
     ///
     /// **Whoever calls this has to hold the lock under which news goes round the family,** from before this call until
     /// the child is known. No type says so, because the core doesn't know that lock. Under a later one, such as that
