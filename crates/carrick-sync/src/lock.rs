@@ -320,7 +320,7 @@ impl<P: Platform> SpinLock<P> {
     /// needs one look of its own, and the cache line has to go there and back: less than a microsecond, even
     /// between two sockets. A look is a pause of 7 to 50 ns. More does little harm: if the host has stopped the
     /// one who has asked, this is lost once and not each time, because whoever takes the lock takes that back.
-    pub const PATIENCE: u32 = if cfg!(test) { 1 } else { 50 };
+    pub const PATIENCE: u32 = if cfg!(test) { 1 } else { 1_000 };
 
     pub fn new() -> Self {
         SpinLock {
@@ -366,7 +366,8 @@ impl<P: Platform> SpinLock<P> {
                 _ => {
                     // Each time, because whoever gets in takes it back, for all of us.
                     if self.asked.load(Relaxed) == 0 && !wrong!(NobodyAsks) {
-                        has_asked |= self.asked.cas(0, 1, Relaxed, Relaxed).is_ok()
+                        self.asked.store(1, Relaxed);
+                        has_asked = true
                     }
                     false
                 }
@@ -378,7 +379,7 @@ impl<P: Platform> SpinLock<P> {
             n = n.saturating_add(1);
         }
         if self.asked.load(Relaxed) != 0 {
-            _ = self.asked.cas(1, 0, Relaxed, Relaxed)
+            self.asked.store(0, Relaxed)
         }
     }
 }
