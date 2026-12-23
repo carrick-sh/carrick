@@ -29,6 +29,8 @@ carrick_wire::mistakes! {
     /// One that succeeds takes only the newest value. 0.7.3 had this one.
     ReadModifyWriteTakesTheNewest => ["loom a_read_modify_write_may_take_an_old_value"
         says "load, swap: the model doesn't reach [[0, 10, 1]]"];
+    /// After a yield it may take an old value that its thread has seen before, again and again.
+    SwapStaysBehind => ["loom a_spin_lock_with_swap_ends" says "Model leaves outcomes out"];
     /// One that isn't a release itself ends what a release before it began.
     ReadModifyWriteEndsARelease => ["loom a_read_modify_write_goes_on_with_a_release"
         says "it sees 2 without the message: {"];

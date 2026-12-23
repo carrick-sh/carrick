@@ -3,7 +3,7 @@
 //! to reach each of them, and nothing else. `random_programs` does the same with many more programs,
 //! whose outcomes a second program works out.
 //!
-//! loom 0.7.3 fails 19 of these 26.
+//! loom 0.7.3 fails 20 of these 27.
 
 use loom::cell::UnsafeCell;
 use loom::sync::atomic::{fence, AtomicU32, Ordering::*};
@@ -572,6 +572,22 @@ fn a_thread_may_yield_four_times_while_another_does_nothing() {
         [looks, |s| yields(5, s), goes_on],
         [[0, 0, 0, 1]],
     );
+}
+
+/// Each `swap` that finds the lock shut leaves a value of its own, just after the one that it took, and so
+/// before the other thread's unlock. After a yield it has to go on from there, or it would never end.
+#[test]
+fn a_spin_lock_with_swap_ends() {
+    let locks: Body = |s| {
+        while s.x.swap(1, Acquire) == 1 {
+            thread::yield_now();
+        }
+        let seen = s.y.load(Relaxed);
+        s.y.store(seen + 1, Relaxed);
+        s.x.store(0, Release);
+        seen
+    };
+    check("swap", None, [locks, locks], [[0, 1, 0], [1, 0, 0]]);
 }
 
 /// The one that has to wait does so only until the other has made one step. All of its yields can come
