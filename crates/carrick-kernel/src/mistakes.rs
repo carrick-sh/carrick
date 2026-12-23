@@ -175,7 +175,7 @@ carrick_wire::mistakes! {
         says "SLOT: a stream went while a request was out for it"];
     /// What goes to the host always begins where the buffer does, however much has gone already.
     SendsFromTheStart => ["carrick-ladder a_full_stream_makes_the_writer_wait"
-        says "has less than nothing in a ring of 65536 bytes, or more than fits"];
+        says "no more than the ring holds: BadSlot"];
     /// A stream got fewer frames than it had asked for, and doesn't look how many. It writes behind them.
     ARingLongerThanItsBuffer => ["carrick-ladder a_stream_in_memory_that_is_all_in_pieces"
         says "more than its buffer"];

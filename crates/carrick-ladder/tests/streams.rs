@@ -11,7 +11,7 @@ use carrick_ladder::{
         are_whole, boot, code, in_pieces, kill, launch, launch_as, only_one_is_at, page, refused,
         right, sorted, stop, took, write, writers, writers_to,
     },
-    toy::{Refusal, START_BESIDE, WRITE_ERROR, WRITE_LINE},
+    toy::{AGAIN, Refusal, START_BESIDE, WRITE_AGAIN, WRITE_ERROR, WRITE_LINE},
 };
 use carrick_wire::{
     HostError, JobId, News, Offer, PersonalityName, Reply, Request, StartError, StreamId,
@@ -280,6 +280,37 @@ fn a_stream_holds_as_much_as_a_pipe() {
         };
         let right = all[..] == [&bytes.repeat(64)[..], &bytes[..1]].concat();
         assert!(right, "it wrote something else");
+        stop(host)
+    })
+}
+/// One call writes twice as much as the stream holds. The host looks only when the kernel sleeps, and takes a part. So
+/// each time the program has filled the stream to the last byte and waits, and it goes on as soon as there is room.
+/// Nothing here depends on who is faster.
+#[test]
+fn a_full_stream_makes_the_writer_wait() {
+    /// Not a whole number of pages, so each line begins somewhere else in the ring. Neither does the host take one.
+    const LINE: usize = 2 * PAGE - 15;
+    const PART: usize = 10_000;
+    alone("a_full_stream_makes_the_writer_wait", || {
+        let (mut host, mut slow) = (boot(2), Slow::new(ROOM));
+        let code = code(&[Step::Call([WRITE_AGAIN, CODE, LINE as u64]), LEAVE]);
+        launch(&mut host, 1, [0, 1, 0], &code);
+        let mut line = page(&code);
+        line.resize(LINE, 0);
+        let (all, mut got) = (line.repeat(AGAIN), Vec::new());
+        let is_send = |_: &Slow, asked: &Request| matches!(asked, Request::Send { .. });
+        while let Some(send) = slow.keep(&mut host, is_send).pop() {
+            // Up to the ring's end, and then from its beginning.
+            let mut bytes = host.waiting(&send, 0);
+            bytes.extend(host.waiting(&send, bytes.len()));
+            let wanted = ROOM.min(all.len() - got.len());
+            assert_eq!(bytes.len(), wanted, "it waits, and the stream isn't full");
+            let part = &bytes[..PART.min(wanted)];
+            got.extend_from_slice(part);
+            host.answer(send, took(part.len()))
+        }
+        assert!(got == all, "it wrote something else");
+        assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)]);
         stop(host)
     })
 }

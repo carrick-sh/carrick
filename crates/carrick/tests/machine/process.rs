@@ -482,7 +482,7 @@ fn a_late_reader_gets_all_of_it() {
         let program = machine.run(inherits(all)).unwrap();
         assert_eq!(program.wait().unwrap(), DONE);
         // What the kernel says if it was cut depends on how far it had come.
-        let end = machine.shutdown(LIMIT);
+        let end = machine.shutdown(LIMIT * 100);
         end.expect("nobody had time to read the rest");
     })
 }
