@@ -182,6 +182,11 @@ fn a_write_that_waits() {
             flag(&to, Some(then));
             drop(reader);
             let done = there.join().unwrap();
+            // The signal comes to another thread, so it may come later.
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(300) {
+                thread::yield_now();
+            }
             say(&format!("flag {first}, then {then}: {done:?}, {}", who()));
         }
     })
@@ -286,5 +291,42 @@ fn a_signal_with_a_kernel_built_with_it_open() {
         KERNEL.len();
         mask(libc::SIG_BLOCK, &[SIGNAL]);
         send_it("no machine");
+    })
+}
+
+/// Another way to write, which might not send the signal.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_aio_write() {
+    if show("an_aio_write") {
+        return;
+    }
+    here(|| {
+        handle(libc::SIGPIPE, note());
+        for gone in [false, true] {
+            let (reader, to) = pipe().unwrap();
+            let reader = (!gone).then_some(reader);
+            let mut byte = *b"x";
+            // SAFETY: zeros are a good one, but for what we fill in.
+            let mut it: libc::aiocb = unsafe { std::mem::zeroed() };
+            it.aio_fildes = to.as_raw_fd();
+            it.aio_buf = byte.as_mut_ptr().cast();
+            it.aio_nbytes = 1;
+            it.aio_sigevent.sigev_notify = libc::SIGEV_NONE;
+            // SAFETY: the byte and the block stay until it's done.
+            let begun = unsafe { libc::aio_write(&mut it) };
+            let why = io::Error::last_os_error();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(300) {
+                thread::yield_now();
+            }
+            // SAFETY: the same block.
+            let (error, done) = unsafe { (libc::aio_error(&it), libc::aio_return(&mut it)) };
+            say(&format!(
+                "reader gone: {gone}: begun {begun} ({why}), error {error}, returned {done}, {}",
+                who()
+            ));
+            drop(reader);
+        }
     })
 }
