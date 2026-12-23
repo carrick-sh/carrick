@@ -305,13 +305,15 @@ const STAYS: &str = "a CPU has left, and another one looks at everything";
 
 /// One CPU's alarm rings, and just then the other one goes to sleep, as the last. The first has woken, but hasn't
 /// said so. It may have seen that nobody looks at anything yet. So it has to look again when it says so.
+///
+/// Not for Miri: there they never met in the few rounds that it has time for.
 #[test]
 fn a_cpu_wakes_just_as_the_last_one_goes_to_sleep() {
     /// So often the check has begun while the other CPU was between waking and saying so.
-    const ENOUGH: u32 = if cfg!(miri) { 0 } else { 20 };
+    const ENOUGH: u32 = 20;
     /// At least. Half of them are for a CPU that takes long to say so.
-    const ROUNDS: u32 = if cfg!(miri) { 4 } else { 200 };
-    const SOON: u64 = if cfg!(miri) { 2_000_000 } else { 2_400 };
+    const ROUNDS: u32 = 200;
+    const SOON: u64 = FakeCpu::HZ / 10_000;
     static MET: AtomicU32 = AtomicU32::new(0);
     /// Which CPU the program sleeps on, and until when.
     static SLEEPS_ON: AtomicU32 = AtomicU32::new(0);
@@ -460,8 +462,8 @@ fn a_kill_meets_a_programs_own_end() {
 /// Returns when both threads are here, so each has a CPU.
 fn meet(at: &mut At<'_, Top>, me: &Current<'_, Machine>) {
     static HERE: Meeting = Meeting::new();
-    /// 0.1 ms.
-    const MOMENT: u64 = FakeCpu::HZ / 10_000;
+    /// 0.1 ms. Miri has a clock of its own, on which a thread needs that long for a few steps.
+    const MOMENT: u64 = FakeCpu::HZ / if cfg!(miri) { 10 } else { 10_000 };
     loop {
         let leaves = FakeCpu::now().0 + MOMENT;
         let stays = || {
