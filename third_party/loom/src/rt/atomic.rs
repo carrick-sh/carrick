@@ -210,8 +210,7 @@ impl<T: Numeric> Atomic<T> {
 
             trace!(state = ?self.state, "Atomic::unsync_load");
 
-            // Return the value
-            let index = index(state.cnt - 1);
+            let index = state.newest(&execution.threads);
             T::from_u64(state.stores[index].value)
         })
     }
@@ -295,7 +294,7 @@ impl<T: Numeric> Atomic<T> {
         })
     }
 
-    /// Access a mutable reference to value most recently stored.
+    /// Access a mutable reference to the newest value.
     ///
     /// `with_mut` must happen-after all stores to the cell.
     pub(crate) fn with_mut<R>(&mut self, location: Location, f: impl FnOnce(&mut T) -> R) -> R {
@@ -311,8 +310,7 @@ impl<T: Numeric> Atomic<T> {
 
             trace!(state = ?self.state, "Atomic::with_mut");
 
-            // Return the value of the most recent store
-            let index = index(state.cnt - 1);
+            let index = state.newest(&execution.threads);
             T::from_u64(state.stores[index].value)
         });
 
@@ -329,7 +327,7 @@ impl<T: Numeric> Atomic<T> {
 
                     // The value may have been mutated, so it must be placed
                     // back.
-                    let index = index(state.cnt - 1);
+                    let index = state.newest(&execution.threads);
                     state.stores[index].value = T::into_u64(self.0);
 
                     if !std::thread::panicking() {
@@ -501,6 +499,20 @@ impl State {
     /// or read them.
     fn seen(&self, threads: &thread::Set) -> Stores {
         self.known_to(&threads.active().causality)
+    }
+
+    /// The newest value, for a thread that knows of every store. That isn't always the one that ran last,
+    /// because a read-modify-write may have taken an old value since. If nothing says which of two is
+    /// newer, it's the one that ran later. In another order that is the other one.
+    fn newest(&mut self, threads: &thread::Set) -> usize {
+        let from = (self.cnt as usize).saturating_sub(self.stores.len()) as u16;
+        let newest = (from..self.cnt)
+            .rev()
+            .map(index)
+            .find(|i| self.is_readable(threads, *i))
+            .expect("[loom internal bug] every store comes before another");
+        self.order.add(self.seen(threads), newest);
+        newest
     }
 
     fn known_to(&self, causality: &VersionVec) -> Stores {
@@ -692,11 +704,13 @@ impl State {
         })
     }
 
-    /// Unlike `match_load_to_stores`, rmw operations only load "newest" stores, in terms of
-    /// modification order.
+    /// A read-modify-write may take any value that a load may see, unless another has taken it. It then
+    /// comes before every later store.
     fn match_rmw_to_stores(&self, threads: &thread::Set, dst: &mut [u8]) -> usize {
         self.matching(dst, |i| {
-            self.order.is_newest(i) && self.is_readable(threads, i)
+            let stale =
+                !self.order.is_newest(i) && self.stores[i].first_seen.is_seen_before_yield(threads);
+            !stale && !self.order.is_taken(i) && self.is_readable(threads, i)
         })
     }
 
@@ -714,7 +728,8 @@ impl State {
     /// Takes over what came before each store that this thread has seen.
     pub(super) fn fence_acq(&mut self, threads: &mut thread::Set) {
         for store in self.stores_mut() {
-            if store.first_seen.is_known_to(&threads.active().causality) {
+            // Only what this thread itself has read, [atomics.fences] 4.
+            if store.first_seen.0[threads.active_id().as_usize()] != u16::MAX {
                 store.sync.sync_load(threads, Ordering::Acquire);
             }
         }

@@ -4,8 +4,8 @@
 //! 14, [atomics.order] 2, 3, 4 and 11, [atomics.fences] 2 to 4. Rust's atomics follow them.
 //!
 //! One thing is left out, as in loom: a thread's load never changes places with a later store of its
-//! own. So there is no cycle of "comes before in its thread" and "is read by". That also covers a
-//! read-modify-write that goes ahead of a store which the load would have to see.
+//! own. So there is no cycle of "comes before in its thread" and "is read by": `extend` only lets an
+//! event read from one that it has added before.
 use super::program::{Op, ATOMICS};
 use super::run::Outcome;
 use std::collections::BTreeSet;
@@ -186,7 +186,6 @@ impl Executions<'_> {
 
         for modified in modification_orders(events, &happens) {
             if !is_coherent(events, &happens, &modified)
-                || swaps_a_load_with_a_store(events, &sequenced, &modified)
                 || !has_one_order_of_all_seq_cst(events, &happens, &strongly, &modified)
             {
                 continue;
@@ -384,23 +383,6 @@ fn is_coherent(events: &[Event], happens: &Before, modified: &[usize]) -> bool {
                 modified[b] > before
             }
         })
-}
-
-/// See the top of this file.
-fn swaps_a_load_with_a_store(events: &[Event], sequenced: &Before, modified: &[usize]) -> bool {
-    let mut order = sequenced.clone();
-    for (e, event) in events.iter().enumerate().filter(|(_, e)| e.reads()) {
-        order.add(event.from, e);
-        if event.kind == Kind::ReadModifyWrite {
-            let later = |w: &usize| {
-                events[*w].writes() && events[*w].place == event.place && modified[*w] > modified[e]
-            };
-            (0..events.len())
-                .filter(later)
-                .for_each(|w| order.add(e, w));
-        }
-    }
-    order.closed().has_a_cycle()
 }
 
 /// [atomics.order] 3 and 4.

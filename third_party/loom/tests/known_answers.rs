@@ -72,6 +72,76 @@ fn check<const N: usize, const M: usize, const K: usize>(
     );
 }
 
+/// A read-modify-write may take a value that isn't the newest, and then comes before every later one.
+/// Nothing orders the two stores here, and arm64 may make them visible in the other order.
+#[test]
+fn a_read_modify_write_may_take_an_old_value() {
+    let sends: Body = |s| {
+        s.x.store(1, Relaxed);
+        s.y.store(1, Relaxed);
+        0
+    };
+    let takes: Body = |s| 10 * s.y.load(Relaxed) + s.x.swap(2, Relaxed);
+    let want = [[0, 0, 1], [0, 1, 2], [0, 10, 1], [0, 11, 2]];
+    check("load, swap", None, [sends, takes], want);
+}
+
+/// The newest value isn't always the one that was stored last. A read-modify-write that took an old one
+/// comes before the store that it missed.
+#[test]
+fn whoever_has_it_alone_finds_the_newest_value() {
+    fn at_the_end(look: fn(&mut AtomicU32) -> u32) -> BTreeSet<(u32, u32)> {
+        let all = Arc::new(StdMutex::new(BTreeSet::new()));
+        let seen = all.clone();
+        loom::model(move || {
+            let shared = loom::sync::Arc::new(AtomicU32::new(0));
+            let other = {
+                let shared = shared.clone();
+                thread::spawn(move || shared.store(1, Relaxed))
+            };
+            let took = shared.swap(2, Relaxed);
+            other.join().unwrap();
+            let mut alone = loom::sync::Arc::try_unwrap(shared).unwrap();
+            let last = look(&mut alone);
+            assert_eq!(alone.load(Relaxed), last, "it changes afterwards");
+            seen.lock().unwrap().insert((took, last));
+        });
+        let all = all.lock().unwrap().clone();
+        all
+    }
+    let looks: [(&str, fn(&mut AtomicU32) -> u32); 2] = [
+        ("with_mut", |x| x.with_mut(|x| *x)),
+        // SAFETY: nobody else has it.
+        ("unsync_load", |x| unsafe { x.unsync_load() }),
+    ];
+    for (what, look) in looks {
+        let got = at_the_end(look);
+        assert_eq!(got, BTreeSet::from([(0, 1), (1, 2)]), "{what}");
+    }
+}
+
+/// An acquire fence takes over what was before the stores that its own thread has read, and no others.
+#[test]
+fn an_acquire_fence_knows_only_what_its_thread_has_read() {
+    let writes: Body = |s| {
+        s.y.store(1, Relaxed);
+        s.x.store(1, Release);
+        0
+    };
+    let hands_on: Body = |s| {
+        let old = s.x.load(Relaxed);
+        s.x.store(2, Release);
+        old
+    };
+    let reads: Body = |s| {
+        let new = s.x.load(Acquire);
+        fence(Acquire);
+        10 * new + s.y.load(Relaxed)
+    };
+    let got = outcomes(None, [writes, hands_on, reads]);
+    assert!(got.contains(&vec![0, 1, 20, 2]), "{got:?}");
+}
+
 /// The table of carrick#4444, and three more of the kind.
 #[test]
 fn a_thread_that_reads_before_it_writes_hides_nobody() {
