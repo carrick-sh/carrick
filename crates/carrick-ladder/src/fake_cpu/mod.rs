@@ -17,7 +17,10 @@ pub use crate::one_each::OneEach as Fake;
 pub use memory::{FakeFlush, FakePte, FakeRoot};
 pub use programs::{FakeExtra, FakeRegs, Step};
 
-use crate::one_each::{Errands, OwnSeat, errands};
+use crate::{
+    alone,
+    one_each::{Errands, OwnSeat, errands},
+};
 use carrick_arch::*;
 use carrick_machine::{GuestRam, RAM_BASE};
 #[cfg(carrick_planted)]
@@ -63,6 +66,8 @@ pub struct Machine {
     /// For each frame that is a page table, what CPUs find in it.
     found: OnceLock<GuestRam>,
     spaces: Mutex<memory::Spaces>,
+    /// See [`FakeCpu::dawdle`].
+    dawdles: AtomicBool,
     started: Instant,
     cpus: Vec<One>,
     /// How many have done what [`Fake::run`] gave them.
@@ -122,6 +127,15 @@ fn machine() -> &'static Machine {
 fn here() -> CpuId {
     HERE.get().expect("this host thread has no CPU")
 }
+/// The test itself has found that something is wrong with its machine. The CPUs may still use what the test
+/// lent them, so this must end the process, as if one of them had stopped, and not only the test.
+fn stop(why: &str) -> ! {
+    HERE.set(Some(CpuId(0)));
+    panic!("{why}")
+}
+
+/// A bit less than [`alone`](crate::alone::alone) gives a test, so that the machine can still say why.
+const LIMIT: Duration = Duration::from_secs(alone::LIMIT.as_secs() - 10);
 
 impl Machine {
     /// The machine, with no CPU running yet. From here on, a thread that has a CPU and panics ends the
@@ -134,6 +148,7 @@ impl Machine {
             code: OnceLock::new(),
             found: OnceLock::new(),
             spaces: Mutex::default(),
+            dawdles: AtomicBool::new(false),
             started: Instant::now(),
             cpus: (0..setup.cpus)
                 .map(|cpu| One {
@@ -321,8 +336,17 @@ impl Machine {
             return;
         }
         let goes_on = |power: &mut Power| !self.is_over(power);
-        let over = self.over.wait_while(self.power(), goes_on);
-        drop(over.expect("a panic ends the process"))
+        let over = self.over.wait_timeout_while(self.power(), LIMIT, goes_on);
+        let (power, late) = over.expect("a panic ends the process");
+        if late.timed_out() {
+            let what = |one: &One| match one.head.id {
+                id if power.has_halted(one) => format!("CPU {} has halted", id.0),
+                id if power.idle[id.0 as usize] => format!("CPU {} sleeps", id.0),
+                id => format!("CPU {} runs", id.0),
+            };
+            let all: Vec<String> = self.cpus.iter().map(what).collect();
+            stop(&format!("after {LIMIT:?}, {}", all.join(", ")))
+        }
     }
     /// Under a mistake, nobody waits for this thread any more. So it never goes on. If it did, the test could
     /// still see what it does next before the process has ended, and then the mistake would go unnoticed.
@@ -383,7 +407,8 @@ impl Fake {
                 let word = Word::new(OwnSeat::default());
                 // SAFETY: it's this thread's, which never ends.
                 let me = unsafe { Current::new(&word) };
-                // SAFETY: `Fake::run` returns only once every CPU has finished, so `cpu` is still there.
+                // SAFETY: `Fake::run` returns only once every CPU has finished, and never unwinds, so `cpu` is
+                // still there.
                 unsafe { body.run(id, &mut at, &me) };
                 errands(&mut at.lend());
                 machine.finished.fetch_add(1, Release);
@@ -400,19 +425,15 @@ impl Fake {
             let name = format!("cpu {}", id.0);
             let new = thread::Builder::new().name(name).spawn(run);
             if let Err(why) = new {
-                // The others use `cpu` already, so this must end the process and not only the test.
-                HERE.set(Some(id));
-                panic!("no host thread for CPU {}: {why}", id.0)
+                stop(&format!("no host thread for CPU {}: {why}", id.0))
             }
         }
         machine.wait_until_over();
         #[cfg(carrick_planted)]
         machine.returned.store(true, SeqCst);
-        let halted = !machine.power().halted.is_empty();
-        assert!(
-            !halted,
-            "a CPU has halted, and what it should do isn't done"
-        );
+        if !machine.power().halted.is_empty() {
+            stop("a CPU has halted, and what it should do isn't done")
+        }
         machine
     }
 }
@@ -489,6 +510,11 @@ impl FakeCpu {
     /// How many ticks a second has. It isn't one for each nanosecond, for a kernel that takes one for the other
     /// would be right only here.
     pub const HZ: u64 = 24_000_000;
+    /// From now on, every CPU stops for a moment between finding a program's page and using it. On a real one,
+    /// an interrupt of the host may come there.
+    pub fn dawdle() {
+        machine().dawdles.store(true, Relaxed)
+    }
     /// Another host thread has this CPU while `f` runs, and this one waits. Whatever belongs to the CPU is
     /// there too.
     pub fn on_another_thread<R: Send>(f: impl FnOnce() -> R + Send) -> R {
