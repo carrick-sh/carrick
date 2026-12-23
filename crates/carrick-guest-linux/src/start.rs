@@ -6,7 +6,7 @@ use crate::{
     linux::{Early, LinuxThread},
 };
 use carrick_kernel::Cx;
-use carrick_linux_abi::{Tid, WriteCount};
+use carrick_linux_abi::{ByteCount, Tid};
 use carrick_mem::Sys;
 
 #[derive(Default)]
@@ -67,7 +67,7 @@ pub(crate) fn getrandom<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
     &[_to, _len, _flags, ..]: &[Arg; 6],
-) -> Result<WriteCount, Early> {
+) -> Result<ByteCount, Early> {
     Err(Early::Unwritten)
 }
 /// uname(2)

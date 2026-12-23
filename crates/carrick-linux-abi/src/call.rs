@@ -260,38 +260,38 @@ pub trait FromArg: Sized + only_here::OnlyHere {
 /// limit so a success can never collide with a negated [`Errno`]. read(2) has that in its "Notes".
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct WriteCount(u32);
+pub struct ByteCount(u32);
 
-impl WriteCount {
+impl ByteCount {
     pub const MAX: usize = 0x7fff_f000;
 
     /// Returns `None` if `count` exceeds [`Self::MAX`].
-    pub const fn new(count: usize) -> Option<WriteCount> {
+    pub const fn new(count: usize) -> Option<ByteCount> {
         if count <= Self::MAX {
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "bounded to 0..=0x7fff_f000 above"
             )]
-            Some(WriteCount(count as u32))
+            Some(ByteCount(count as u32))
         } else {
             None
         }
     }
 
     /// Caps `count` at [`Self::MAX`], matching Linux `write`.
-    pub const fn capped(count: usize) -> WriteCount {
+    pub const fn capped(count: usize) -> ByteCount {
         if count > Self::MAX {
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "Self::MAX is 0x7fff_f000, which fits in u32"
             )]
-            WriteCount(Self::MAX as u32)
+            ByteCount(Self::MAX as u32)
         } else {
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "bounded to <= 0x7fff_f000 above"
             )]
-            WriteCount(count as u32)
+            ByteCount(count as u32)
         }
     }
 
@@ -340,8 +340,8 @@ impl From<Errno> for Answer {
         Answer(u64::from(e.code()).wrapping_neg())
     }
 }
-impl From<WriteCount> for Answer {
-    fn from(count: WriteCount) -> Self {
+impl From<ByteCount> for Answer {
+    fn from(count: ByteCount) -> Self {
         Answer::number(count.0)
     }
 }

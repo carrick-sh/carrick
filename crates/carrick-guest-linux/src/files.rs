@@ -6,7 +6,7 @@ use crate::{
     linux::{Early, LinuxThread},
 };
 use carrick_kernel::Cx;
-use carrick_linux_abi::{Answer, Fd, ReadyCount, Umask, WriteCount};
+use carrick_linux_abi::{Answer, ByteCount, Fd, ReadyCount, Umask};
 use carrick_mem::Sys;
 
 #[derive(Default)]
@@ -19,7 +19,7 @@ pub(crate) fn read<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
     &[_fd, _to, _len, ..]: &[Arg; 6],
-) -> Result<WriteCount, Early> {
+) -> Result<ByteCount, Early> {
     Err(Early::Unwritten)
 }
 /// writev(2). `Arg::pieces` is where the list is, and `pieces_of_writev` reads it.
@@ -27,7 +27,7 @@ pub(crate) fn writev<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
     &[_fd, _pieces, _count, ..]: &[Arg; 6],
-) -> Result<WriteCount, Early> {
+) -> Result<ByteCount, Early> {
     Err(Early::Unwritten)
 }
 /// close(2)

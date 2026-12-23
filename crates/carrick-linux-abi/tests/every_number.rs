@@ -2,7 +2,7 @@
 //!
 //! Run on x86-64 in `checks` and on arm64 in `native-arm64`.
 
-use carrick_linux_abi::{Answer, Call, WriteCount, aarch64, x86_64};
+use carrick_linux_abi::{Answer, ByteCount, Call, aarch64, x86_64};
 
 /// Verifies both CPUs' syscall decoders handle bits 31, 32 and 63 regardless of host architecture.
 #[test]
@@ -29,16 +29,16 @@ fn both_cpus_decode_the_low_32_bits() {
         );
     }
 
-    assert_eq!(WriteCount::MAX, 0x7fff_f000);
+    assert_eq!(ByteCount::MAX, 0x7fff_f000);
     assert_eq!(
-        WriteCount::new(WriteCount::MAX).map(WriteCount::get),
+        ByteCount::new(ByteCount::MAX).map(ByteCount::get),
         Some(0x7fff_f000)
     );
-    assert_eq!(WriteCount::new(WriteCount::MAX + 1), None);
-    assert_eq!(WriteCount::capped(WriteCount::MAX + 1).get(), 0x7fff_f000);
-    assert_eq!(WriteCount::capped(usize::MAX).get(), 0x7fff_f000);
+    assert_eq!(ByteCount::new(ByteCount::MAX + 1), None);
+    assert_eq!(ByteCount::capped(ByteCount::MAX + 1).get(), 0x7fff_f000);
+    assert_eq!(ByteCount::capped(usize::MAX).get(), 0x7fff_f000);
     assert_eq!(
-        Answer::from(WriteCount::capped(usize::MAX)).register(),
+        Answer::from(ByteCount::capped(usize::MAX)).register(),
         0x7fff_f000
     );
 }
@@ -202,8 +202,8 @@ fn every_number_is_linuxs() {
     {
         use carrick_linux_abi::{ExitCode, Fd};
 
-        assert_eq!(Answer::from(WriteCount::capped(0)).register(), 0);
-        assert_eq!(Answer::from(WriteCount::capped(7)).register(), 7);
+        assert_eq!(Answer::from(ByteCount::capped(0)).register(), 0);
+        assert_eq!(Answer::from(ByteCount::capped(7)).register(), 7);
 
         assert_eq!(Fd::STDIN.get(), u32::try_from(libc::STDIN_FILENO).unwrap());
         assert_eq!(

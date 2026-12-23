@@ -11,8 +11,7 @@ use crate::{
 use carrick_arch::{Arch, UserVa};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    Answer, Call, Errno, ExitCode, Fd, FromArg, Iovec, Limit, Many, PollFd, Status, Word,
-    WriteCount,
+    Answer, ByteCount, Call, Errno, ExitCode, Fd, FromArg, Iovec, Limit, Many, PollFd, Status, Word,
 };
 use carrick_mem::{Sys, UserRange};
 use carrick_wire::{Count, Record, index, low_half, must, wrong};
@@ -118,17 +117,17 @@ impl Arg {
         UserRange::new(self.0, index(len)).ok_or(Errno::EFAULT)
     }
     /// What read(2) and write(2) are given, and no other call: all of `len` counts, although they never move more than
-    /// [`WriteCount::MAX`]. So a negative length is EFAULT.
+    /// [`ByteCount::MAX`]. So a negative length is EFAULT.
     pub fn buffer_of_read_or_write(self, len: Arg) -> Result<UserRange, Errno> {
         self.range(len.0)
     }
-    /// What getrandom(2) is given: at most [`WriteCount::MAX`] bytes, and only those have to be in the user half. A
+    /// What getrandom(2) is given: at most [`ByteCount::MAX`] bytes, and only those have to be in the user half. A
     /// negative length is a very long one.
     pub fn buffer_of_getrandom(self, len: Arg) -> Result<UserRange, Errno> {
         let most = if wrong!(GetrandomTakesAllOfItsLength) {
             len.0
         } else {
-            len.0.min(WriteCount::MAX as u64)
+            len.0.min(ByteCount::MAX as u64)
         };
         self.range(most)
     }
@@ -183,7 +182,7 @@ impl Arg {
         ExitCode::from_arg(self.0)
     }
 }
-/// The bytes that writev(2) writes, piece by piece, and no more than [`WriteCount::MAX`] of them. It wants the whole list
+/// The bytes that writev(2) writes, piece by piece, and no more than [`ByteCount::MAX`] of them. It wants the whole list
 /// at once, in the kernel's own memory, because Linux looks at all of it before anything moves:
 ///
 /// 1. A negative length anywhere is EINVAL, whatever is wrong with an address.
@@ -201,7 +200,7 @@ pub fn pieces_of_writev(all: &[Iovec]) -> Result<impl Iterator<Item = UserRange>
             Arg::from(piece.base).range(piece.len.get())?;
         }
     }
-    let mut left = WriteCount::MAX as u64;
+    let mut left = ByteCount::MAX as u64;
     Ok(all.iter().map(move |piece| {
         let len = piece.len.get().min(left);
         if !wrong!(PiecesHaveNoLimitTogether) {

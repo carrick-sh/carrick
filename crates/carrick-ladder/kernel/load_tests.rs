@@ -9,7 +9,7 @@ use carrick_arch::{Access, Arch, PAGE, Rights, Trap, UserFault, UserRegs, UserVa
 use carrick_elf::*;
 use carrick_guest_linux::{LinuxRegs, Start, place};
 use carrick_ladder::one_each::Cpu;
-use carrick_linux_abi::{Call, Fd, FirstStack, Payload, Program, WriteCount};
+use carrick_linux_abi::{ByteCount, Call, Fd, FirstStack, Payload, Program};
 use carrick_mem::Transfer;
 use carrick_wire::{Count, Racy, StartError, Writer};
 use core::{
@@ -203,7 +203,7 @@ fn run(cx: &mut Cx, space: &Space, start: Start, says: [&[u8]; 2]) {
             let got = from.get(&mut cx.at, &cx.me, &Racy::of(text));
             assert!(got.is_ok(), "it's there");
             *to = to.strip_prefix(&*text).expect("it says something else");
-            regs.answer(WriteCount::capped(n).into());
+            regs.answer(ByteCount::capped(n).into());
         } else {
             assert_eq!(call, Call::ExitGroup, "it makes another call");
             assert_eq!(a.exit_code().get(), 7);

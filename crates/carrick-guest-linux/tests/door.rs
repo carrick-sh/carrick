@@ -3,8 +3,8 @@
 use carrick_arch::{UserRegs, UserVa};
 use carrick_guest_linux::{Arg, LinuxRegs, pieces_of_writev};
 use carrick_linux_abi::{
-    Aarch64, Access, Answer, Call, Errno, Fd, Iovec, Limit, OpenFlag, OpenFlags, Pid, PollFd,
-    ReadyCount, Rlimit, Signal, SignalSet, Tid, Whom, Word, WriteCount, X86_64, aarch64, x86_64,
+    Aarch64, Access, Answer, ByteCount, Call, Errno, Fd, Iovec, Limit, OpenFlag, OpenFlags, Pid,
+    PollFd, ReadyCount, Rlimit, Signal, SignalSet, Tid, Whom, Word, X86_64, aarch64, x86_64,
 };
 use carrick_mem::UserRange;
 use carrick_wire::{Record, bytes_of};
@@ -143,7 +143,7 @@ fn an_answer_changes_one_register() {
         UserVa::new(UserVa::END - 1).unwrap(),
     );
     let answers: [(Answer, u64); 14] = [
-        (WriteCount::new(12).unwrap().into(), 12),
+        (ByteCount::new(12).unwrap().into(), 12),
         (Errno::EFAULT.into(), 14u64.wrapping_neg()),
         (().into(), 0),
         (Pid::new(1234).unwrap().into(), 1234),
@@ -265,7 +265,7 @@ fn an_address_is_in_the_user_half() {
 /// `tests/linux.rs` asks real Linux for these two as well.
 #[test]
 fn a_length_is_read_as_its_call_does() {
-    const MOST: u64 = WriteCount::MAX as u64;
+    const MOST: u64 = ByteCount::MAX as u64;
     const TOP: u64 = UserVa::END;
     let at = |from, len| Ok(UserRange::new(from, len as usize).unwrap());
     let bad = Err(Errno::EFAULT);
@@ -291,7 +291,7 @@ fn a_length_is_read_as_its_call_does() {
 }
 #[test]
 fn writev_looks_at_all_its_pieces_first() {
-    const MOST: u64 = WriteCount::MAX as u64;
+    const MOST: u64 = ByteCount::MAX as u64;
     const KERNELS: u64 = 0xffff_8000_0000_0000;
     let (bad, negative) = (Err(Errno::EFAULT), Err(Errno::EINVAL));
     let long = 1 << 46;

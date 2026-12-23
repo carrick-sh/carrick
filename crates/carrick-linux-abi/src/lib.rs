@@ -33,7 +33,7 @@ mod signal;
 mod stack;
 mod status;
 
-pub use call::{Aarch64, Answer, Call, Cpu, FromArg, WriteCount, X86_64, aarch64, x86_64};
+pub use call::{Aarch64, Answer, ByteCount, Call, Cpu, FromArg, X86_64, aarch64, x86_64};
 pub use errno::Errno;
 pub use fd::{Access, CloseOnExec, Fd, FdWord, OpenFlag, OpenFlags};
 pub use payload::Payload;

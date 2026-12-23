@@ -180,7 +180,7 @@ fn linux_reads_a_length_as_we_do() {
     let [null, zero] = [&null, &zero].map(|file| file.as_raw_fd() as u64);
     // One page, and then the hole.
     let last = room.end() - PAGE as u64;
-    let most = WriteCount::MAX as u64;
+    let most = ByteCount::MAX as u64;
     let lengths = [
         0,
         1,
@@ -196,7 +196,7 @@ fn linux_reads_a_length_as_we_do() {
     for at in [last, KERNELS] {
         for len in lengths {
             let got = arg(at).buffer_of_read_or_write(arg(len));
-            let moves = got.map(|all| WriteCount::capped(all.len()).get());
+            let moves = got.map(|all| ByteCount::capped(all.len()).get());
             let says = linux(host::SYS_WRITE, [null, at, len]);
             assert_eq!(says, ours(moves), "write, {len:#x} bytes at {at:#x}");
             // Only one page is there, and neither of these says anything about the rest.
