@@ -533,7 +533,7 @@ mod on_carrick {
     use carrick_elf::*;
     use carrick_ladder::programs::{LINUX as PROGRAMS, TOY};
     use carrick_linux_abi::LINUX;
-    use carrick_wire::{Count, How, Writer};
+    use carrick_wire::{Count, How, Writer, bytes_of};
 
     fn program(name: &str) -> Vec<u8> {
         let spec = PROGRAMS.iter().chain(TOY).find(|spec| spec.name == name);
@@ -715,6 +715,64 @@ mod on_carrick {
         let got = run(machine, spec(&FILE, &Case::asks(["random"]))).expect("it runs");
         got.stdout.bytes.try_into().expect("16 bytes")
     }
+    /// Where in memory something of this key is. Two neighbouring words are enough, because with a part of a key the
+    /// rest is soon found.
+    fn traces(memory: &[u8], key: &[u32; 8]) -> Vec<usize> {
+        const PAGE: usize = 4096;
+        let parts: Vec<&[u8]> = bytes_of(key).windows(8).step_by(4).collect();
+        let pages = memory.chunks(PAGE).zip(0..);
+        // Most of them were never used.
+        let pages = pages.filter(|(page, _)| *page != [0; PAGE]);
+        let all = pages.flat_map(|(page, n)| {
+            let words = page.windows(8).step_by(4).zip(0..);
+            words.map(move |(at, word)| (at, n * PAGE + 4 * word))
+        });
+        let found = all.filter(|(at, _)| parts.contains(at));
+        found.map(|(_, at)| at).collect()
+    }
+    /// With the seed or an old key, whoever reads the kernel's memory can work out what programs got long before.
+    #[test]
+    fn no_old_key_is_left() {
+        // The first block of ChaCha20 with a key of zeros: RFC 8439, A.1, test vector 1. Half of it is the second
+        // key, and the other half is the first program's own.
+        #[rustfmt::skip]
+        const FIRST: [[u32; 8]; 2] = [
+            [0xade0b876, 0x903df1a0, 0xe56a5d40, 0x28bd8653, 0xb819d2bd, 0x1aed8da0, 0xccef36a8, 0xc70d778b],
+            [0x7c5941da, 0x8d485751, 0x3fe02477, 0x374ad8b8, 0xf4b8436a, 0x1ca11815, 0x69b687c3, 0x8665eeb2],
+        ];
+        alone(|| {
+            let ships = "carrick-kernel-linux";
+            for kernel in [
+                build_kernel("carrick-ladder", "kernel-test"),
+                build_kernel_as("release", ships, ships),
+            ] {
+                let after = |seed: &[u32; 8], programs| {
+                    let seed = bytes_of(seed).try_into().expect("32 bytes");
+                    let machine = start(&kernel, Some(seed));
+                    (0..programs).for_each(|_| _ = random(&machine));
+                    let memory = machine.memory().expect("it has started");
+                    stop(machine);
+                    memory
+                };
+                let gone = |memory: &[u8], key, what| {
+                    let left = traces(memory, key);
+                    assert!(left.is_empty(), "{what} is still at {left:x?}");
+                };
+                let seed = std::array::from_fn(|n| 0x9e37_79b9_u32.wrapping_mul(n as u32 + 1));
+                gone(&after(&seed, 1), &seed, "the seed");
+
+                let [next, own] = &FIRST;
+                let one = after(&[0; 8], 1);
+                // The kernel needs this one, so it shows that a key is found where there is one.
+                let there = traces(&one, next);
+                assert_eq!(there.len(), 7, "seven pairs of the next key: {there:x?}");
+                gone(&one, own, "the first program's key");
+                let two = after(&[0; 8], 2);
+                gone(&two, own, "the first program's key");
+                gone(&two, next, "the key before this one");
+            }
+        })
+    }
     /// All of a machine's chance comes from its seed, and a program never sees the seed.
     #[test]
     fn every_program_gets_random_bytes_of_its_own() {
@@ -726,9 +784,13 @@ mod on_carrick {
                 all
             };
             let [one, other] = [[7; 32], [8; 32]];
+            // All 32 bytes count.
+            let mut last = one;
+            last[31] = 8;
             let same = programs(Some(one));
             assert_eq!(programs(Some(one)), same, "the same seed");
-            let mut all = [same, programs(Some(other)), programs(None), programs(None)].concat();
+            let seeds = [Some(other), Some(last), None, None];
+            let mut all = [vec![same], seeds.map(programs).into()].concat().concat();
             all.extend([[7; 16], [8; 16], [0; 16]]);
             let how_many = all.len();
             all.sort();

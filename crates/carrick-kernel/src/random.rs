@@ -3,23 +3,32 @@
 //! They are ChaCha20's, from RFC 8439. Each request takes one block under the lock. Half of it is the next key,
 //! so what is kept here never tells what somebody got before. The other half is a key for this request alone,
 //! which makes its bytes outside the lock. So a long request holds up nobody.
+//!
+//! **An old key is nowhere in memory.** The seed goes straight from its place into the first key, and leaves
+//! zeros. Every key and every block stays where it was made, and is wiped when it's done.
 #![deny(clippy::todo)]
 use carrick_mem::Sys;
 use carrick_sync::{At, Law, Level, Locked, ObjectL};
-use carrick_wire::{Cursor, bytes_of, must, wrong};
+use carrick_wire::{Seed, bytes_of, wrong};
+use core::ptr;
 
 pub(crate) struct Random<S: Sys> {
     next: Locked<Key, ObjectL, S>,
 }
 impl<S: Sys> Random<S> {
-    pub(crate) fn new(seed: [u8; 32]) -> Self {
-        let key = must(Cursor::new(&seed).take(), "a key is as long as a seed");
+    /// It has no key until [`begin`](Self::begin). First it moves to its place for good, and with a key it would
+    /// leave a copy behind.
+    pub(crate) fn new() -> Self {
         Random {
-            next: Locked::new(Key(key)),
+            next: Locked::new(Key([0; 8])),
         }
     }
+    pub(crate) fn begin<H: Level>(&self, at: &mut At<'_, H>, seed: &Seed) {
+        self.next.with(at, |next, _| seed.take(&mut next.0))
+    }
     pub(crate) fn fill<H: Level>(&self, at: &mut At<'_, H>, into: &mut [u8]) {
-        let mine = self.next.with(at, |next, _| next.another());
+        let mut mine = Key([0; 8]);
+        self.next.with(at, |next, _| next.another(&mut mine));
         mine.fill(into)
     }
 }
@@ -29,63 +38,77 @@ impl Law for Key {
     /// Nobody waits for a key.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
-impl Key {
-    /// Turns into the next key, and gives one away that nobody else gets.
-    fn another(&mut self) -> Key {
-        let block = self.block(0);
-        let mut halves = Cursor::new(bytes_of(&block));
-        let mut half = || must(halves.take(), "a block is two keys");
-        let (next, other) = (half(), half());
-        if !wrong!(EverybodyGetsTheSame) {
-            self.0 = next;
-        }
-        Key(other)
+impl Drop for Key {
+    fn drop(&mut self) {
+        wipe(&mut self.0)
     }
-    fn fill(self, into: &mut [u8]) {
-        for (piece, n) in into.chunks_mut(size_of::<Block>()).zip(0..) {
-            let block = self.block(if wrong!(EveryBlockIsTheFirst) { 0 } else { n });
-            let (some, _) = bytes_of(&block).split_at(piece.len());
-            piece.copy_from_slice(some);
+}
+impl Key {
+    /// Turns into the next key, and makes `other` one that nobody else gets.
+    fn another(&mut self, other: &mut Key) {
+        let mut block = Block([[0; 4]; 4]);
+        self.block(0, &mut block);
+        let mut unused = [0; 8];
+        let next = if wrong!(EverybodyGetsTheSame) {
+            &mut unused
+        } else {
+            &mut self.0
+        };
+        let both = next.iter_mut().chain(&mut other.0);
+        both.zip(block.0.as_flattened())
+            .for_each(|(to, from)| *to = *from);
+    }
+    fn fill(&self, into: &mut [u8]) {
+        let mut left = into.iter_mut();
+        for n in 0.. {
+            if left.len() == 0 {
+                return;
+            }
+            let mut block = Block([[0; 4]; 4]);
+            self.block(if wrong!(EveryBlockIsTheFirst) { 0 } else { n }, &mut block);
+            let bytes = bytes_of(&block.0).iter();
+            bytes.zip(&mut left).for_each(|(from, to)| *to = *from);
         }
     }
     /// The block function: RFC 8439, 2.3. The nonce is always 0, because no key makes a block twice.
-    fn block(&self, counter: u32) -> Block {
-        let [k0, k1, k2, k3, k4, k5, k6, k7] = self.0;
+    fn block(&self, counter: u32, to: &mut Block) {
         // "expand 32-byte k"
-        let [c0, c1, c2, c3] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
-        #[rustfmt::skip]
-        let start = [
-            c0, c1, c2, c3,
-            k0, k1, k2, k3,
-            k4, k5, k6, k7,
-            counter, 0, 0, 0,
-        ];
-        let [mut a, mut b, mut c, mut d] = rows(start);
+        const NAME: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
+        let last = [counter, 0, 0, 0];
+        let start = || NAME.iter().chain(&self.0).chain(&last);
+        let words = to.0.as_flattened_mut().iter_mut();
+        words.zip(start()).for_each(|(word, start)| *word = *start);
+        let [a, b, c, d] = &mut to.0;
         for _ in 0..10 {
-            quarters(&mut a, &mut b, &mut c, &mut d);
+            quarters(a, b, c, d);
             // The same again, along the diagonals.
             b.rotate_left(1);
             c.rotate_left(2);
             d.rotate_left(3);
-            quarters(&mut a, &mut b, &mut c, &mut d);
+            quarters(a, b, c, d);
             b.rotate_right(1);
             c.rotate_right(2);
             d.rotate_right(3);
         }
-        let mut end = [a, b, c, d];
-        let words = end.as_flattened_mut().iter_mut();
+        let words = to.0.as_flattened_mut().iter_mut();
         words
-            .zip(start)
-            .for_each(|(word, start)| *word = word.wrapping_add(start));
-        end
+            .zip(start())
+            .for_each(|(word, start)| *word = word.wrapping_add(*start));
     }
 }
 type Row = [u32; 4];
-type Block = [Row; 4];
-fn rows(all: [u32; 16]) -> Block {
-    let mut rows = [[0; 4]; 4];
-    rows.as_flattened_mut().copy_from_slice(&all);
-    rows
+/// It is the next key and somebody's own, or the bytes that somebody gets.
+struct Block([Row; 4]);
+impl Drop for Block {
+    fn drop(&mut self) {
+        wipe(self.0.as_flattened_mut())
+    }
+}
+fn wipe(words: &mut [u32]) {
+    for word in words {
+        // SAFETY: it's a word of ours. As nobody reads it again, the compiler would leave out any other write.
+        unsafe { ptr::from_mut(word).write_volatile(0) }
+    }
 }
 /// The quarter round of each column: RFC 8439, 2.1.
 fn quarters(a: &mut Row, b: &mut Row, c: &mut Row, d: &mut Row) {
@@ -104,6 +127,8 @@ fn step(to: &mut Row, from: &Row, turned: &mut Row, by: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use carrick_wire::Cursor;
+    use core::{array, mem::ManuallyDrop};
 
     /// RFC 8439, A.1: a key, the counter, and the state at the end. The nonce of these four is 0.
     #[rustfmt::skip]
@@ -146,10 +171,15 @@ mod tests {
     fn read(seed: &[u8; 32]) -> Key {
         Key(Cursor::new(seed).take().unwrap())
     }
+    fn block(key: &Key, counter: u32) -> [u32; 16] {
+        let mut block = Block([[0; 4]; 4]);
+        key.block(counter, &mut block);
+        array::from_fn(|n| block.0.as_flattened()[n])
+    }
     #[test]
     fn a_block_is_what_the_rfc_says() {
         for (seed, counter, want) in VECTORS {
-            assert_eq!(read(&seed).block(counter), rows(want));
+            assert_eq!(block(&read(&seed), counter), want);
         }
     }
     /// The first two vectors have the same key, and are one after the other.
@@ -168,12 +198,24 @@ mod tests {
     /// block that the first half makes.
     #[test]
     fn no_two_requests_have_a_key_in_common() {
-        let mut keys = read(&VECTORS[0].0);
-        let first = VECTORS[0].2;
-        let Key(got) = keys.another();
-        assert_eq!((&keys.0[..], &got[..]), first.split_at(8));
-        let second = keys.block(0);
-        let Key(got) = keys.another();
-        assert_eq!((&keys.0[..], &got[..]), second.as_flattened().split_at(8));
+        let (mut keys, mut own) = (read(&VECTORS[0].0), read(&VECTORS[2].0));
+        for want in [
+            VECTORS[0].2,
+            block(&Key(VECTORS[0].2[..8].try_into().unwrap()), 0),
+        ] {
+            keys.another(&mut own);
+            assert_eq!((&keys.0[..], &own.0[..]), want.split_at(8));
+        }
+    }
+    #[test]
+    fn a_key_is_gone_when_it_is_done() {
+        let mut key = ManuallyDrop::new(Key(array::from_fn(|n| n as u32 + 1)));
+        let mut block = ManuallyDrop::new(Block([[1, 2, 3, 4]; 4]));
+        // SAFETY: once, and zeros are a key and a block too.
+        unsafe {
+            ManuallyDrop::drop(&mut key);
+            ManuallyDrop::drop(&mut block);
+        }
+        assert_eq!((key.0, block.0), ([0; 8], [[0; 4]; 4]));
     }
 }
