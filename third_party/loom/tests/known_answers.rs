@@ -90,7 +90,8 @@ fn a_read_modify_write_may_take_an_old_value() {
 /// comes before the store that it missed.
 #[test]
 fn whoever_has_it_alone_finds_the_newest_value() {
-    fn at_the_end(look: fn(&mut AtomicU32) -> u32) -> BTreeSet<(u32, u32)> {
+    type Look = fn(&mut AtomicU32) -> u32;
+    fn at_the_end(look: Look) -> BTreeSet<(u32, u32)> {
         let all = Arc::new(StdMutex::new(BTreeSet::new()));
         let seen = all.clone();
         loom::model(move || {
@@ -109,7 +110,7 @@ fn whoever_has_it_alone_finds_the_newest_value() {
         let all = all.lock().unwrap().clone();
         all
     }
-    let looks: [(&str, fn(&mut AtomicU32) -> u32); 2] = [
+    let looks: [(&str, Look); 2] = [
         ("with_mut", |x| x.with_mut(|x| *x)),
         // SAFETY: nobody else has it.
         ("unsync_load", |x| unsafe { x.unsync_load() }),
