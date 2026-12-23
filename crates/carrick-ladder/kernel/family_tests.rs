@@ -604,6 +604,19 @@ impl KinThread {
         const N: usize = 1000;
         static ALL: [AtomicU32; N] = [const { AtomicU32::new(0) }; N];
         static OWN: [AtomicU32; N] = [const { AtomicU32::new(0) }; N];
+        // As much as a program of 8 MiB has.
+        let rights = carrick_arch::Rights {
+            write: true,
+            execute: false,
+        };
+        let what = carrick_mem::Mapped::Private(None);
+        let more = carrick_mem::NewMapping {
+            at: None,
+            pages: carrick_arch::Pages(2048),
+            rights,
+            what,
+        };
+        assert!(cx.space.map(&mut cx.at, &cx.me, more).is_ok());
         for (all, own) in ALL.iter().zip(&OWN) {
             let start = Cpu::now().0;
             let child = self.fork(cx, Kins::Leaves, |_| {});
