@@ -111,8 +111,11 @@ pub struct Kernel<S: Sys> {
     pub(crate) requests: &'static Requests<S>,
     last: Locked<LastId, ObjectL, S>,
     random: Random<S>,
-    /// These five are the scheduler's. A personality doesn't know which machine it runs on, and it launches
-    /// programs too.
+    pub(crate) sched: &'static Scheduler<S>,
+}
+/// What the scheduler does for the others. A personality doesn't know which machine it runs on, and it launches
+/// programs too.
+pub(crate) struct Scheduler<S: Sys> {
     seat: fn() -> S::Seat,
     start: fn(&mut At<'_, Drain>, Ref<Thread<S>>, KernelStack),
     pub(crate) give_way: fn(&mut At<'_, Top>),
@@ -150,11 +153,15 @@ impl<A: Arch> Kernel<Real<A>> {
             requests: ThisCpu::here(at).0.ground.requests,
             last: Locked::new(LastId(Some(0))),
             random: Random::new(),
-            seat: Seat::new,
-            start: start::<A>,
-            give_way: give_way::<A>,
-            hurry: hurry::<A>,
-            has_stack: Seat::has_stack,
+            sched: const {
+                &Scheduler {
+                    seat: Seat::new,
+                    start: start::<A>,
+                    give_way: give_way::<A>,
+                    hurry: hurry::<A>,
+                    has_stack: Seat::has_stack,
+                }
+            },
         })
     }
 }
@@ -176,7 +183,7 @@ impl<S: Sys> Kernel<S> {
             Some(ThreadId(*last))
         });
         let id = id.ok_or(StartError::Killed)?;
-        let thread = Thread::new(self, id, (self.seat)(), program, begin);
+        let thread = Thread::new(self, id, (self.sched.seat)(), program, begin);
         let stacks = &S::memory().stacks;
         let mut early = None;
         if wrong!(LaunchLosesItsStack) {
@@ -193,7 +200,7 @@ impl<S: Sys> Kernel<S> {
             stacks.give(&mut at.lend(), stack);
             return Err(why);
         }
-        (self.start)(&mut at.lend(), thread, stack);
+        (self.sched.start)(&mut at.lend(), thread, stack);
         Ok(())
     }
     /// No thread starts from now on.

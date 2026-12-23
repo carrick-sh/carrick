@@ -285,7 +285,7 @@ carrick_wire::mistakes! {
         says "LEAVE: the machine is over, and a program isn't"];
     /// A process is ended before it has a thread, and then the thread comes and never hears of it.
     JoinsWhatHasEnded => ["carrick-ladder a_stop_before_a_child_has_a_thread"
-        says "LEAVE: the machine is over, and a program isn't"];
+        says "a process ends, and its thread hasn't heard of it"];
     /// Whoever asks for random bytes leaves the key as it was, so the next one gets the same bytes.
     EverybodyGetsTheSame => ["carrick-ladder on_carrick::every_program_gets_random_bytes_of_its_own"
         says "two are the same"];

@@ -95,7 +95,7 @@ impl<S: Sys> Thread<S> {
     }
     /// It has been killed by somebody else, and may wait for a CPU. Nobody goes before it.
     pub(crate) fn hurry(&self, at: &mut At<'_, MembersL>) {
-        (self.kernel.hurry)(self.seat(), at)
+        (self.kernel.sched.hurry)(self.seat(), at)
     }
     /// It never keeps a CPU for long: it is the kernel's own, or on its way out. So the scheduler lets it go
     /// first. Whoever runs programs that only compute can still end them.
@@ -267,7 +267,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             if !ThisCpu::<S>::mine().came.take() {
                 return true;
             }
-            (self.kernel().give_way)(&mut self.at)
+            (self.kernel().sched.give_way)(&mut self.at)
         }
     }
     fn see_to(&mut self, trap: Trap) {
