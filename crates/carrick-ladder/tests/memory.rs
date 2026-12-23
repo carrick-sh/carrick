@@ -114,7 +114,7 @@ fn a_mapping_is_cut_anywhere() {
 }
 #[test]
 fn every_cpu_cuts_one_space() {
-    passes("every_cpu_cuts_one_space", 300);
+    passes("every_cpu_cuts_one_space", 1_800);
 }
 #[test]
 fn unmap_beside_a_copy() {

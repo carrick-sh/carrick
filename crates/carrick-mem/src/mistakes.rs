@@ -53,10 +53,11 @@ carrick_wire::mistakes! {
     /// New entries are written, but no barrier follows before the lock opens.
     EntriesNotPublished => ["carrick-ladder a_space_gives_back_every_frame"
         says "new entries weren't published"];
-    /// A right is taken away in the page tables, and the CPUs aren't told.
+    /// A right or a page is taken away in the page tables, and the CPUs aren't told.
     ProtectDoesntFlush => [
         "carrick-ladder a_right_goes_everywhere" says "a right was still there",
-        "carrick-ladder an_unmapped_page_is_gone_everywhere" says "a right was still there"];
+        "carrick-ladder an_unmapped_page_is_gone_everywhere" says "a right was still there",
+        "carrick-ladder a_mapping_takes_anothers_place" says "a page of before"];
     /// A CPU that remembers the page without the new right goes on refusing.
     /// AMD's look at the page table again first (AMD64 manual, Vol. 2, "Invalidation of Table Entry
     /// Upgrades"), so there only the number of flushes shows it. An Apple M4 does refuse, and there

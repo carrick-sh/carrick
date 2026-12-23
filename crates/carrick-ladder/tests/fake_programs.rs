@@ -313,6 +313,50 @@ fn nobody_is_left_in_an_old_page() {
     })
 }
 
+/// Another page takes the old one's place while a CPU copies. No real CPU promises that a copy is of one page.
+#[test]
+fn a_copy_may_have_parts_of_two_pages() {
+    alone("a_copy_may_have_parts_of_two_pages", || {
+        const HERE: u64 = 0x1000;
+        static SPACE: OnceLock<Space> = OnceLock::new();
+        static COPIES: AtomicUsize = AtomicUsize::new(0);
+        static MIXED: AtomicUsize = AtomicUsize::new(0);
+        static DONE: AtomicBool = AtomicBool::new(false);
+        let both = Barrier::new(2);
+        Fake::run(setup(2), |cpu, at, _| {
+            if cpu == CpuId(0) {
+                let pages = [frame(at), frame(at)];
+                page(pages[1]).copy_from(&[1; PAGE]);
+                let space = SPACE.get_or_init(|| Space::new(at));
+                space.show(at, va(HERE), Entry::Page(pages[0], READ));
+                both.wait();
+                for round in 1..=100 {
+                    let copies = COPIES.load(SeqCst);
+                    while COPIES.load(SeqCst) == copies {
+                        thread::yield_now()
+                    }
+                    space.map(at, va(HERE), Entry::Page(pages[round % 2], READ));
+                    space.flush(va(HERE));
+                }
+                DONE.store(true, SeqCst)
+            } else {
+                both.wait();
+                SPACE.get().expect("CPU 0 made it").activate();
+                let mut bytes = [0; PAGE];
+                while !DONE.load(SeqCst) {
+                    // SAFETY: a page of ours, and in the user half.
+                    let left = unsafe { FakeCpu::read_user(bytes.as_mut_ptr(), va(HERE), PAGE) };
+                    assert_eq!(left, 0);
+                    let mixed = bytes.contains(&0) && bytes.contains(&1);
+                    MIXED.fetch_add(usize::from(mixed), SeqCst);
+                    COPIES.fetch_add(1, SeqCst);
+                }
+            }
+        });
+        assert!(MIXED.load(SeqCst) > 0, "each copy had one page")
+    })
+}
+
 #[test]
 fn a_copy_stops_at_a_hole() {
     alone("a_copy_stops_at_a_hole", || {

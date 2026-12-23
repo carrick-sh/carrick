@@ -691,7 +691,8 @@ pub fn a_mapping_is_cut_anywhere(cx: &mut Cx) {
     }
 }
 /// One mapping, whose pages belong to the CPUs in turn. Each does what it likes with its own, all at the same time,
-/// and finds there what it left. So every change cuts what another CPU is just cutting too.
+/// and finds there what it left. So a change may cut what another CPU is just cutting too. Nothing puts two parts
+/// together again, so that is over after some steps, and a round has only a few.
 pub fn every_cpu_cuts_one_space(cx: &mut Cx) {
     const EACH: usize = 12;
     let space = Active::shared(cx);
@@ -705,7 +706,7 @@ pub fn every_cpu_cuts_one_space(cx: &mut Cx) {
         cx.meet();
         // May it be written, and what was.
         let mut want = [Some((true, 0)); EACH];
-        for step in 1..=60_u8 {
+        for step in 1..=10_u8 {
             let mine = cx.below(EACH);
             let here = range(place(mine), 1);
             let writes = cx.below(2) == 0;
@@ -802,8 +803,9 @@ static LOOKED: AtomicU32 = AtomicU32::new(0);
 /// A copy never finds that a page is missing while another mapping takes its place. It finds what is there now,
 /// and nothing older than what was there when it began.
 ///
-/// Nothing makes a CPU read these four bytes at once, so one copy may have some of them from the old page and some
-/// from the new one. An Apple M4 does that. So each byte is judged alone.
+/// One copy may have some of its bytes from the old page and some from the new one. arm64 reads these four one by
+/// one, and a copy that finds nothing at the second goes on there once the new page has come. An Apple M4 shows it.
+/// So each byte is judged alone.
 pub fn a_mapping_takes_anothers_place(cx: &mut Cx) {
     let space = Active::shared(cx);
     let here = va(1 << 21);
