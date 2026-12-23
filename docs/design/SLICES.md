@@ -1495,7 +1495,7 @@ T6's `the_first_line` stays as the smallest row. **One machine at a time in a pr
 | `carrick-softcpu-x86/src` | `carrick-soft-x86` | the example, which needs `goblin` |
 | `carrick-softmmu/src` | `carrick-soft` | `arbiter.rs`, and the four switches: `CARRICK_SOFT_CHAIN`, `_JIT_CHAIN`, `_CODE_RESIDENCY` and `_CENSUS`, the census with it. What is the default today stays |
 | `carrick-host-jit/src` | `carrick-soft/src/arena.rs` | the `test-hooks` feature and its two statics |
-| `carrick-core`'s `invalidation.rs` with its loom models, `carrick-core-abi`'s `served.rs`, and the six lines of `InvalidationProof` | `carrick-soft` | the rest of `retirement.rs`. Each engine counts its own nonces, so nothing is global |
+| `carrick-core`'s `invalidation.rs` with its loom models, `carrick-core-abi`'s `served.rs`, and the six lines of `InvalidationProof` | `carrick-soft` | the rest of `retirement.rs`. Each table gets a number from one count for the whole process. A completion can outlive its table, and no later table may take it for its own |
 | `carrick-mmu-core`: `stage1.rs`, the trait `LiveDescriptorWords`, and `DescriptorRefusal` | `carrick-soft` | everything else in that crate |
 | `carrick-mmu-core/src/x86/descriptor_txn.rs`, only the walk that the hardware does: `HardwareWalker` and what it uses | `carrick-soft-x86/src/tables.rs` | the transactions, and every bit that was the old kernel's own: `COW`, `PRIVATE`, `PREPARED`, `RETIRED`, `MAY_WRITE`, `MAY_EXEC`. A CPU knows nothing of them |
 | `carrick-guest-arch` | nothing | `Gpa` and `CpuId` are `carrick-wire`'s. `GuestVa`, `FrameGpa`, `RootGpa` and `HostVa` get their one definition in `carrick-soft/src/domains.rs` |
@@ -1546,6 +1546,7 @@ impl GuestRam { pub fn tell(&self, who: Weak<dyn CodeWatch>); }           // onc
 
 - **`Soft` implements `Backend`,** whose `Options` are `()`, and its CPU implements `Cpu`. `SoftMachine` becomes private.
 - **`GuestRam` and `Images` take over** from `SoftMmuMemory`, `LinearPlacement` and the extents. RAM never moves and never leaves in this design. So nothing retires a frame of the host's, and the row `retire` goes, with `NoWait`.
+- **What a block keeps beside its code gets a bound** (#4592). 1.7a counts it: up to some 800 MiB for each CPU, and nothing stops it there.
 - **The x2APIC** replaces the memory-mapped one, `apic.rs` and all. The tests in `softcpu_apic_timer` keep what they say about timers and interrupts, and reach the controller through its registers. The bare guest's own x86-64 layer is the first user.
 
 *Done when* every shared row of `carrick-bare` passes on it, with 1, 2 and 4 CPUs.

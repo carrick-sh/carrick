@@ -4,6 +4,9 @@
 //! choose the same on every host: x86-64-v3, and AES where the host has it. Anything newer stays
 //! hidden, such as AVX-512, whose state the kernel doesn't save.
 //!
+//! The table never leaves out what the ABI promises to every x86-64 program, whatever the soft CPU can't do yet. The
+//! loader compares the two, and starts nothing if one bit is missing.
+//!
 //! Sources: Intel's Software Developer's Manual, volume 2A, `CPUID`. AMD's Architecture
 //! Programmer's Manual, volume 3, appendix E. The levels are in the System V ABI for AMD64, 3.1.2.
 #![no_std]
