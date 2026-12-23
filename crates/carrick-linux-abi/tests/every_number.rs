@@ -121,12 +121,49 @@ fn every_number_is_linuxs() {
             assert_eq!(high63, 0);
             assert_eq!(bit31, -i64::from(libc::ENOSYS));
             assert_eq!(fd_high32, 0);
-            for (at, want) in [
-                (x86_64::USER_END, 0),
-                (x86_64::USER_END + 1, -i64::from(libc::EFAULT)),
-            ] {
-                assert_eq!(raw_syscall(u64::from(x86_64::SYS_WRITE), 1, at), want);
-            }
+            // `USER_END` is accepted on both 4-level (2^47) and 5-level (2^56) kernels.
+            // `USER_END + 1` faults only when user space ends at 2^47; probe 1<<48 with
+            // `MAP_FIXED_NOREPLACE` (ENOMEM means 4-level).
+            assert_eq!(
+                raw_syscall(u64::from(x86_64::SYS_WRITE), 1, x86_64::USER_END),
+                0
+            );
+            let probe_addr = (1u64 << 48) as *mut libc::c_void;
+            // SAFETY: `MAP_FIXED_NOREPLACE` cannot replace any existing mapping; `PROT_NONE` touches no memory.
+            let mapped = unsafe {
+                libc::mmap(
+                    probe_addr,
+                    4096,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                    -1,
+                    0,
+                )
+            };
+            let five_level = if mapped == libc::MAP_FAILED {
+                // SAFETY: `__errno_location` returns this thread's valid errno slot after `MAP_FAILED`.
+                match unsafe { *libc::__errno_location() } {
+                    libc::ENOMEM => false,
+                    libc::EEXIST => true,
+                    other => {
+                        panic!("unexpected errno {other} from mmap(1<<48) on kernel={release}")
+                    }
+                }
+            } else {
+                // SAFETY: unmaps the single `PROT_NONE` page created above.
+                assert_eq!(unsafe { libc::munmap(mapped, 4096) }, 0);
+                true
+            };
+            let want_past = if five_level {
+                0
+            } else {
+                -i64::from(libc::EFAULT)
+            };
+            assert_eq!(
+                raw_syscall(u64::from(x86_64::SYS_WRITE), 1, x86_64::USER_END + 1),
+                want_past,
+                "write(1, USER_END + 1, 0) differed (five_level={five_level}; kernel={release})"
+            );
         }
 
         #[cfg(target_arch = "aarch64")]

@@ -33,7 +33,7 @@ jobs:
             if [ -e "$dump" ]; then echo Y | sudo tee "$dump"; fi
           done
       # `rust-toolchain.toml` names the version and the bare targets.
-      - run: rustup toolchain install --no-self-update && rustup target add aarch64-apple-darwin aarch64-unknown-linux-gnu
+      - run: rustup toolchain install --no-self-update
       - run: cargo fmt --all --check
       # Every lint, for every target. DESIGN.md 3.1 has the reasons.
       - run: scripts/lint.sh

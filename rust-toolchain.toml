@@ -1,4 +1,11 @@
 [toolchain]
 channel = "1.96.0"
 components = ["rustfmt", "clippy"]
-targets = ["x86_64-unknown-none", "aarch64-unknown-none-softfloat"]
+# The guest's two, and the three that `scripts/lint.sh` lints the host's code for.
+targets = [
+    "x86_64-unknown-none",
+    "aarch64-unknown-none-softfloat",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+]

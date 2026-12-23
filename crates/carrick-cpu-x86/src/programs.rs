@@ -21,6 +21,10 @@ macro_rules! program {
             ".popsection",
         );
         $(#[$doc])*
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "only the assembler knows how long the program is"
+        )]
         pub fn $name() -> &'static [u8] {
             unsafe extern "C" {
                 #[link_name = concat!("program_", stringify!($name))]
@@ -397,9 +401,8 @@ pub const PROBE_FLAGS_MASK: u64 = !(1 << 8);
 /// # Safety
 /// `frame` must be a live RAM frame that no CPU is executing from.
 pub unsafe fn write_code_tag(frame: Frame, tag: u16) {
-    let [lo, hi] = tag.to_le_bytes();
-    // mov edi, imm32; syscall; nop
-    let code = u64::from_le_bytes([0xbf, lo, hi, 0, 0, 0x0f, 0x05, 0x90]);
+    // From the lowest byte: mov edi, imm32 (0xbf and the four bytes of `tag`); syscall; nop
+    let code = 0x9005_0f00_0000_00bf | u64::from(tag) << 8;
     // SAFETY: caller guarantees `frame` is live and idle.
     unsafe { X86::window(frame).cast::<AtomicU64>().as_ref() }.store(code, SeqCst);
 }

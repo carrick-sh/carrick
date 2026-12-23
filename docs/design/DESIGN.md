@@ -117,7 +117,7 @@ A lint is here only if it finds real mistakes and little else. **A rule that peo
 | **Numbers that wrap unnoticed** | In what *we* build, which is the kernel file and our tests, overflow checks stay on, so a wrap stops with its line. Code that means to wrap says so with `wrapping_add`. **An embedder's build has his profile and not ours,** and in release that has no such checks. So the crates that he builds get `arithmetic_side_effects`: `machine`, `kvm`, `hvf`, `elf`, `cpu-model`, `wire` and `carrick`. A sum that can fail returns an error there. That's better than a stop anyway, because it's his process |
 | **Casts that lose bits or the sign** | `cast_possible_truncation`, `cast_sign_loss`, `cast_possible_wrap`. `carrick_wire::index` turns 64 bits into an index, because both sides are 64-bit and an assertion says so |
 | **A stop nobody meant** | Everywhere: `unwrap_used`. In guest code also `expect_used`, `panic`, `unreachable` and `unimplemented`, so `stop` is the only way |
-| **Bytes read by hand** | `little_endian_bytes`, `host_endian_bytes` and `big_endian_bytes`; `disallowed_methods` for `from_raw_parts`, `transmute` and `read_unaligned`; `indexing_slicing`. Only `bytes.rs` and `racy.rs` in `carrick-wire` expect them. The CPU leaves may index, because their tables are the CPU's. The soft engines may too. What came with them from `main` is exempt from more until 1.7c, before a kernel runs on them |
+| **Bytes read by hand** | `disallowed_methods` for `from_le_bytes`, `to_le_bytes` and their like, `from_raw_parts`, `align_to`, `transmute` and `read_unaligned`, which only `bytes.rs` in `carrick-wire` expects. (`little_endian_bytes` and its two sisters don't see a number behind a reference, nor a function that is handed on by name.) `indexing_slicing`, which only `racy.rs` expects. Both let the assembler's own tables and programs through, each with an `#[expect]`. The CPU leaves may index, because their tables are the CPU's. The soft engines may too. What came with them from `main` is exempt from more until 1.7c, before a kernel runs on them |
 | **A program's number that stops the kernel** | `arithmetic_side_effects`, in the crates that take what a program or the guest sent: `linux-abi`, `guest-linux`, `files`, `net`, and `carrick`. And `indexing_slicing`, above |
 | **A match that swallows a new case** | `wildcard_enum_match_arm` |
 | **Results thrown away** | `let_underscore_must_use`, `unused_result_ok`. The compiler already warns about the rest, and CI refuses a warning |
@@ -127,7 +127,7 @@ A lint is here only if it finds real mistakes and little else. **A rule that peo
 | **Big locals** | `large_stack_frames` at 2 KiB, in guest code. It counts before the optimizer runs, so it says too much rather than too little |
 | **Bools that change places** | `fn_params_excessive_bools`, with none allowed. Use an enum |
 | **Hiding a finding** | `allow_attributes`, `allow_attributes_without_reason`. An `#[expect]` complains when its reason has gone. An `#[allow]` stays for ever |
-| **Tests that sleep, change the process, or don't run** | `disallowed_methods` for `thread::sleep`, `set_var` and `set_current_dir`; `ignore_without_reason` |
+| **Tests that sleep, change the process, write a program to run it, or don't run** | `disallowed_methods` for `thread::sleep`, `set_var`, `set_current_dir`, and what makes a file a program; `ignore_without_reason` |
 | **A library that talks or quits** | `print_stdout`, `print_stderr` and `exit`, in `carrick` |
 
 **Left out, because they would mostly be noise:** `as_conversions` (an enum's number and a pointer have no other way), `cast_ptr_alignment` (every look through the kernel's window), `multiple_unsafe_ops_per_block` (one reason often covers a pair of steps that are only safe together), `large_types_passed_by_value` (it sees only `Copy` types), `map_err_ignore`, `must_use_candidate`. `unreachable_pub` was half of all findings on today's guest crates, and not one was a mistake. Outside the crates that take a program's numbers, `arithmetic_side_effects` is out too: there an overflow stops loudly already.
@@ -143,6 +143,7 @@ A lint is here only if it finds real mistakes and little else. **A rule that peo
 7. No recursion.
 8. A constant index into a fixed array of bytes, such as `vectors[24]`. It can't panic, so no lint sees it, and it breaks BYTES all the same. The same goes for a pointer that is cast and read.
 9. In a crate that an embedder builds: `<<` by a variable, `sum`, `product`, `pow`, `abs`, `next_multiple_of` and `next_power_of_two`. They wrap silently there, and `arithmetic_side_effects` doesn't see them. Use `checked_shl`, `checked_next_multiple_of` or a `try_fold`, or say why it fits.
+10. A call that starts something on another CPU or on the host says what the other side then sees (4.3). A model's platform gives exactly what the contract says, and nothing for free.
 
 ## 4. The interfaces
 
@@ -258,6 +259,7 @@ pub unsafe trait Arch: Sized + 'static {  // the kernel's memory depends on its 
     unsafe fn activate(root: &Self::Root);  fn activate_kernel();  // only `Space::activate` and `deactivate` call these
     fn flush(root: &Self::Root, range: VaRange) -> Self::Flush;
     fn publish_code(frame: Frame);  fn window(frame: Frame) -> NonNull<u8>;  // where the kernel sees it
+    fn publish_entries();  // slice 1: after writing page-table entries that were absent
     unsafe fn copy_user(to: *mut u8, from: *const u8, len: usize) -> usize;  // bytes not copied; never sleeps
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused>;  // load, or compare and swap
     fn cpu() -> &'static CpuHead;  // id, the `pending` word (ALARM | WAKE | HOST), and what the kernel and `mem` keep there
@@ -277,6 +279,25 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 - **Address-space ids.** The M4 has 16-bit ids. An M1 may have only 8, and macOS 15 runs on it. So the arm64 leaf reads the width at boot and rolls over. With ids capped at 255, 800,000 switches on 8 CPUs left nothing stale.
 - **Instruction caches.** The M4's is physically indexed, so `publish_code` clears by the address it wrote: nothing stale in 16,000 runs. If the CPU reports any other kind, as M1 boot logs do, it clears the whole cache.
 - **Kernel stacks.** `map_stack` maps one with nothing below it, so an overflow faults. A place is mapped once and never unmapped, so no CPU ever flushes a kernel address. `table` is a zeroed frame that comes back if it wasn't needed. `carrick-mem`'s `Stacks` owns the stacks and reuses them. A `KernelStack` is private inside, because `prepare_stack` writes to whatever it's given.
+
+**What the other side sees.** A call that reaches another CPU or the host makes one promise: *whatever the caller did before is visible to whoever it reaches.* The contract has to say so, and from which moment. `nudge` didn't, and the loom model gave it for free, so nobody noticed (#4444). *(slice 1: these lines go into the traits' own documentation)*
+
+| Call | The promise |
+|---|---|
+| `Arch::wake` | Visible to that CPU once the interrupt has come, and once it has taken WAKE out of `pending`, also if a bit was set already and no second interrupt was sent. It takes all bits with one `swap`, and only then looks at what they are for. arm64 keeps it with `dsb sy; isb` before the send. x86-64 lacks the fence that Intel's manual asks for: #4455 |
+| `Platform::nudge` | The same, for the CPU that the thread is on. If the thread has just come to another CPU, it sees the alert there before it goes back to its program |
+| `Platform::queue` | Visible to the thread when its `switch_away` returns |
+| `Arch::enter_user` | With a bit in `pending` it returns `Pending`, and the program runs no instruction |
+| `Arch::publish_entries` | Every CPU's next look at a page table finds the entries that this CPU wrote before. A flush does this too |
+| `Flush::wait` | When it returns, no CPU reaches an old page, and everything that was written through an old entry is visible to the caller. Fork copies pages right after it |
+| `Arch::publish_code` | When it returns, every CPU that runs this frame runs the bytes that were there at the call, if the frame becomes executable only afterwards |
+| `Arch::map_stack` | When it returns, every CPU can use the stack |
+| `Arch::doorbell`, and `Bell::ring` | `ring` sees everything that this CPU did before |
+| `Arch::halt`, and `Stop::Halted` | The same, for this CPU only. Another CPU may still be writing. So a reader of crash records loads `text_len` first, with acquire, and takes a record only if it isn't 0. The counts are exact once every CPU's thread has ended |
+| `Backend::interrupt` | As for `wake`. One that merges with an earlier one counts for both. Otherwise the guest could find its ring empty and go to sleep |
+| `Backend::kick` | Visible to whoever gets `Stop::Kicked`, for every kick that merged into it |
+| `Ring::push` and `pop` | Whoever takes a number sees its slot, and the bytes that the slot speaks of, as the sender left them. In both directions |
+| `GuestRam::wrote` | Called before the answer goes out. When it returns, no soft CPU still runs what was there before |
 
 ### 4.4 Waiting (`carrick-sync`)
 

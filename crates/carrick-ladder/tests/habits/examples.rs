@@ -46,11 +46,113 @@ pub fn overflows(sent: u64) -> u64 {
 pub fn index(bytes: &[u8], at: usize) -> u8 {
     bytes[at] //~ indexing_slicing
 }
+/// Called, called through a reference, and handed on by name.
+pub fn a_number_from_bytes(bytes: [u8; 4]) -> u32 {
+    u32::from_le_bytes(bytes) //~ disallowed_methods
+}
+pub fn bytes_from_a_number(n: &u32) -> [u8; 4] {
+    n.to_le_bytes() //~ disallowed_methods
+}
+pub fn every_number() {
+    let _ = u16::from_le_bytes; //~ disallowed_methods
+    let _ = u16::from_be_bytes; //~ disallowed_methods
+    let _ = u16::from_ne_bytes; //~ disallowed_methods
+    let _ = u16::to_le_bytes; //~ disallowed_methods
+    let _ = u16::to_be_bytes; //~ disallowed_methods
+    let _ = u16::to_ne_bytes; //~ disallowed_methods
+    let _ = u32::from_le_bytes; //~ disallowed_methods
+    let _ = u32::from_be_bytes; //~ disallowed_methods
+    let _ = u32::from_ne_bytes; //~ disallowed_methods
+    let _ = u32::to_le_bytes; //~ disallowed_methods
+    let _ = u32::to_be_bytes; //~ disallowed_methods
+    let _ = u32::to_ne_bytes; //~ disallowed_methods
+    let _ = u64::from_le_bytes; //~ disallowed_methods
+    let _ = u64::from_be_bytes; //~ disallowed_methods
+    let _ = u64::from_ne_bytes; //~ disallowed_methods
+    let _ = u64::to_le_bytes; //~ disallowed_methods
+    let _ = u64::to_be_bytes; //~ disallowed_methods
+    let _ = u64::to_ne_bytes; //~ disallowed_methods
+    let _ = u128::from_le_bytes; //~ disallowed_methods
+    let _ = u128::from_be_bytes; //~ disallowed_methods
+    let _ = u128::from_ne_bytes; //~ disallowed_methods
+    let _ = u128::to_le_bytes; //~ disallowed_methods
+    let _ = u128::to_be_bytes; //~ disallowed_methods
+    let _ = u128::to_ne_bytes; //~ disallowed_methods
+    let _ = usize::from_le_bytes; //~ disallowed_methods
+    let _ = usize::from_be_bytes; //~ disallowed_methods
+    let _ = usize::from_ne_bytes; //~ disallowed_methods
+    let _ = usize::to_le_bytes; //~ disallowed_methods
+    let _ = usize::to_be_bytes; //~ disallowed_methods
+    let _ = usize::to_ne_bytes; //~ disallowed_methods
+    let _ = i16::from_le_bytes; //~ disallowed_methods
+    let _ = i16::from_be_bytes; //~ disallowed_methods
+    let _ = i16::from_ne_bytes; //~ disallowed_methods
+    let _ = i16::to_le_bytes; //~ disallowed_methods
+    let _ = i16::to_be_bytes; //~ disallowed_methods
+    let _ = i16::to_ne_bytes; //~ disallowed_methods
+    let _ = i32::from_le_bytes; //~ disallowed_methods
+    let _ = i32::from_be_bytes; //~ disallowed_methods
+    let _ = i32::from_ne_bytes; //~ disallowed_methods
+    let _ = i32::to_le_bytes; //~ disallowed_methods
+    let _ = i32::to_be_bytes; //~ disallowed_methods
+    let _ = i32::to_ne_bytes; //~ disallowed_methods
+    let _ = i64::from_le_bytes; //~ disallowed_methods
+    let _ = i64::from_be_bytes; //~ disallowed_methods
+    let _ = i64::from_ne_bytes; //~ disallowed_methods
+    let _ = i64::to_le_bytes; //~ disallowed_methods
+    let _ = i64::to_be_bytes; //~ disallowed_methods
+    let _ = i64::to_ne_bytes; //~ disallowed_methods
+    let _ = i128::from_le_bytes; //~ disallowed_methods
+    let _ = i128::from_be_bytes; //~ disallowed_methods
+    let _ = i128::from_ne_bytes; //~ disallowed_methods
+    let _ = i128::to_le_bytes; //~ disallowed_methods
+    let _ = i128::to_be_bytes; //~ disallowed_methods
+    let _ = i128::to_ne_bytes; //~ disallowed_methods
+    let _ = isize::from_le_bytes; //~ disallowed_methods
+    let _ = isize::from_be_bytes; //~ disallowed_methods
+    let _ = isize::from_ne_bytes; //~ disallowed_methods
+    let _ = isize::to_le_bytes; //~ disallowed_methods
+    let _ = isize::to_be_bytes; //~ disallowed_methods
+    let _ = isize::to_ne_bytes; //~ disallowed_methods
+}
+/// # Safety
+/// None. It's what the lint is for.
+pub unsafe fn bytes_through_a_pointer(from: *const u32, to: *mut u32, bytes: &mut [u8]) {
+    let there = core::ptr::NonNull::from(&mut *bytes).cast::<u32>();
+    // SAFETY: as above.
+    unsafe {
+        let _it = core::slice::from_raw_parts(from, 1); //~ disallowed_methods
+        let _it = core::slice::from_raw_parts_mut(to, 1); //~ disallowed_methods
+        let _it = bytes.align_to::<u32>(); //~ disallowed_methods
+        let _it = bytes.align_to_mut::<u32>(); //~ disallowed_methods
+        let _it = core::mem::transmute::<u32, Spent>(1); //~ disallowed_methods
+        let _it = core::mem::transmute_copy::<u32, Spent>(&1); //~ disallowed_methods
+        let _it = core::ptr::read_unaligned(from); //~ disallowed_methods
+        let _it = from.read_unaligned(); //~ disallowed_methods
+        let _it = to.read_unaligned(); //~ disallowed_methods
+        let _it = there.read_unaligned(); //~ disallowed_methods
+        core::ptr::write_unaligned(to, 1); //~ disallowed_methods
+        to.write_unaligned(1); //~ disallowed_methods
+        there.write_unaligned(1); //~ disallowed_methods
+    }
+}
 
 // ---- stops, cases and results -------------------------------------------------------------------
 
 pub fn stops(n: Option<u32>) -> u32 {
     n.unwrap() //~ unwrap_used
+}
+pub fn stops_with_a_text(n: Option<u32>) -> u32 {
+    n.expect("there") //~ expect_used
+}
+pub fn stops_by_hand() {
+    panic!("here") //~ panic
+}
+pub fn stops_as_if_it_never_did() {
+    unreachable!("nobody comes here") //~ unreachable
+}
+pub fn stops_until_somebody_writes_it() {
+    unimplemented!("not here") //~ unimplemented
 }
 pub fn swallows_a_case(shape: &Shape) -> u32 {
     match shape {
@@ -149,6 +251,13 @@ pub fn changes_the_process() -> std::io::Result<()> {
     unsafe { std::env::remove_var("A") }; //~ disallowed_methods
     std::env::set_current_dir("/") //~ disallowed_methods
 }
+pub fn writes_a_program() -> std::fs::Permissions {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    std::fs::OpenOptions::new().mode(0o755); //~ disallowed_methods
+    let mut may_run = std::fs::Permissions::from_mode(0o755); //~ disallowed_methods
+    may_run.set_mode(0o700); //~ disallowed_methods
+    may_run
+}
 
 // ---- types that `clippy.toml` lists -------------------------------------------------------------
 
@@ -171,6 +280,8 @@ pub type P = core::sync::atomic::AtomicI32; //~ disallowed_types
 pub type Q = core::sync::atomic::AtomicI64; //~ disallowed_types
 pub type R = core::sync::atomic::AtomicIsize; //~ disallowed_types
 pub type S = core::sync::atomic::AtomicPtr<u8>; //~ disallowed_types
+pub type T = core::sync::atomic::AtomicI8; //~ disallowed_types
+pub type U = core::sync::atomic::AtomicI16; //~ disallowed_types
 
 // ---- tests that don't run -----------------------------------------------------------------------
 

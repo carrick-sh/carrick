@@ -3,7 +3,10 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use carrick_kvm::{Kvm, KvmCpu, KvmOptions};
 use carrick_machine::*;
-use carrick_wire::x86::{FLUSHES_PARKED, StealTime};
+use carrick_wire::{
+    Cursor, bytes_of,
+    x86::{FLUSHES_PARKED, StealTime},
+};
 use std::{
     arch::{
         global_asm,
@@ -137,7 +140,7 @@ global_asm!(
     ".balign 4096",
 );
 unsafe extern "C" {
-    static guest: u8;
+    static guest: [u8; 4096];
     static guest_end: u8;
     static halt_with_registers: u8;
     static spin: u8;
@@ -207,8 +210,7 @@ impl Machine {
             "guest stubs exceeded one page"
         );
         // SAFETY: the page of code above.
-        let code = unsafe { std::slice::from_raw_parts(&raw const guest, 4096) };
-        m.bytes(CODE, 4096).copy_from(code);
+        m.bytes(CODE, 4096).copy_from(unsafe { &guest });
         m.set(ROOT, ROOT + 0x1000 + 3);
         m.set(ROOT + 0x1000 + (CODE >> 30) * 8, ROOT + 0x2000 + 3);
         for i in 0..512 {
@@ -237,12 +239,10 @@ impl Machine {
         self.kvm.ram().bytes(Gpa(at), len).unwrap()
     }
     fn set(&self, at: u64, word: u64) {
-        self.bytes(at, 8).copy_from(&word.to_le_bytes());
+        self.bytes(at, 8).write(0, &word).unwrap();
     }
     fn get(&self, at: u64) -> u64 {
-        let mut word = [0; 8];
-        self.bytes(at, 8).copy_to(&mut word);
-        u64::from_le_bytes(word)
+        self.bytes(at, 8).read(0).unwrap()
     }
     fn entry(&self, program: u64) -> EntryState {
         let register = |register, value| RegisterValue {
@@ -583,7 +583,7 @@ fn image(word: u64) -> (ImageFile, File) {
     let path = std::env::temp_dir().join(format!("carrick-kvm-{}", name.join("-")));
     let mut bytes = vec![0; BLOCK as usize];
     bytes[..6].copy_from_slice(&[0xb8, 0x34, 0x12, 0, 0, 0xc3]);
-    bytes[0x1000..0x1008].copy_from_slice(&word.to_le_bytes());
+    bytes[0x1000..0x1008].copy_from_slice(bytes_of(&word));
     let mut file = File::create_new(&path).unwrap();
     file.write_all(&bytes).unwrap();
     let files = [(); 2].map(|_| File::open(&path).unwrap());
@@ -613,7 +613,8 @@ fn an_image_can_be_read_and_run_but_not_written() {
     assert_eq!(m.get(DATA + 24), 0, "it went on after the write");
     let mut now = [0; 8];
     std::os::unix::fs::FileExt::read_exact_at(&file, &mut now, 0x1000).unwrap();
-    assert_eq!(u64::from_le_bytes(now), 0x5555_6666_7777_8888, "the file");
+    let now: Option<u64> = Cursor::new(&now).take();
+    assert_eq!(now, Some(0x5555_6666_7777_8888), "the file");
 }
 
 #[test]

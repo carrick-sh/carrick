@@ -3,7 +3,7 @@
     clippy::indexing_slicing,
     reason = "this is where bytes are copied by hand, so that nobody else has to"
 )]
-use crate::{Record, bytes::filled, bytes_of};
+use crate::{Record, bytes::filled, bytes_of, must};
 use core::{
     cell::Cell,
     marker::PhantomData,
@@ -61,7 +61,7 @@ impl<'a> Racy<'a> {
         let mut i = 0;
         while i < self.len {
             if let Some(word) = self.view::<AtomicU64>(i) {
-                out[i..i + 8].copy_from_slice(&word.load(Relaxed).to_ne_bytes());
+                out[i..i + 8].copy_from_slice(bytes_of(&word.load(Relaxed)));
                 i += 8;
             } else {
                 out[i] = self.byte(i).load(Relaxed);
@@ -73,8 +73,10 @@ impl<'a> Racy<'a> {
         assert_eq!(self.len, src.len());
         let mut i = 0;
         while i < self.len {
-            if let (Some(word), Some(new)) = (self.view::<AtomicU64>(i), src[i..].first_chunk()) {
-                word.store(u64::from_ne_bytes(*new), Relaxed);
+            if let (Some(word), Some(new)) =
+                (self.view::<AtomicU64>(i), src[i..].first_chunk::<8>())
+            {
+                word.store(filled(|to| to.copy_from_slice(new)), Relaxed);
                 i += 8;
             } else {
                 self.byte(i).store(src[i], Relaxed);
@@ -133,7 +135,7 @@ impl<'a> Racy<'a> {
         Some(unsafe { there.as_ref() })
     }
     fn byte(&self, at: usize) -> &'a AtomicU8 {
-        self.view(at).expect("inside, and a byte is always aligned")
+        must(self.view(at), "a byte lies outside the memory it is in")
     }
 }
 
