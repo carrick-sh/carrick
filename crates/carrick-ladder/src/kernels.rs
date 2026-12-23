@@ -31,6 +31,7 @@ pub const ROWS: &[TestSpec] = &[
     in_all("an_alert_reaches_a_program"),
     in_all("a_call_sets_a_time"),
     in_all("nobody_leaves_idle_during_the_check"),
+    in_all("a_late_nudge_waits_for_the_check"),
     fatal("a_time_on_another_cpus_clock"),
     fatal("the_idle_check_names_a_lost_wake"),
     fatal("the_idle_check_counts_every_object"),

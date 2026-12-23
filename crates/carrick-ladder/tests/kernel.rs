@@ -132,6 +132,10 @@ fn nobody_leaves_idle_during_the_check() {
     );
 }
 #[test]
+fn a_late_nudge_waits_for_the_check() {
+    passes("a_late_nudge_waits_for_the_check", 500);
+}
+#[test]
 fn the_idle_check_names_a_lost_wake() {
     let crash = machine::stops(&KERNEL, "the_idle_check_names_a_lost_wake", 2);
     let says = "a thread sleeps that should have gone on: thread 1 waits for what nobody tells it of (()), which is there";

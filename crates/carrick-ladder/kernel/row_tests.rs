@@ -164,6 +164,7 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
         "the_idle_check_counts_no_object_twice" => row.the_idle_check_counts_no_object_twice(),
         "the_idle_check_asks_each_process" => row.the_idle_check_asks_each_process(),
         "nobody_leaves_idle_during_the_check" => row.nobody_leaves_idle_during_the_check(),
+        "a_late_nudge_waits_for_the_check" => row.a_late_nudge_waits_for_the_check(),
         other => panic!("{other} isn't in this kernel file"),
     }
     OVER.store(true, Release);
@@ -494,6 +495,18 @@ impl Row<'_, '_, '_> {
         shared().out[1].store(met.into(), Relaxed);
         // The host may hold a CPU up, and it goes to sleep too late. But not every other time.
         assert!(met > rounds() / 2, "they met only {met} times");
+    }
+    /// Somebody tells a thread something, and the interrupt is late: the thread has heard it by itself, and its CPU
+    /// sleeps. So that CPU wakes, though nobody has taken it off the list of those that sleep. And just then
+    /// another one looks at everything. The check itself sends the interrupt, so they meet each time.
+    fn a_late_nudge_waits_for_the_check(&mut self) {
+        for n in 1..=rounds() {
+            while NUDGES.load(Relaxed) < n {
+                NUDGE_IS_LATE.store(true, Relaxed);
+                self.sleep_until(Ticks(Cpu::now().0 + soon()));
+            }
+            round_done();
+        }
     }
 
     fn two_programs_pass_a_token(&mut self) {
@@ -962,6 +975,9 @@ static BREAKS_ITS_LAW: AtomicBool = AtomicBool::new(false);
 static WAKES: AtomicU64 = AtomicU64::new(0);
 static LOOKING: AtomicBool = AtomicBool::new(false);
 static MET: AtomicU32 = AtomicU32::new(0);
+/// Whether the next check is to send a late nudge, and how many have been sent.
+static NUDGE_IS_LATE: AtomicBool = AtomicBool::new(false);
+static NUDGES: AtomicU32 = AtomicU32::new(0);
 /// 0.2 ms, on the CPUs' clock.
 fn soon() -> u64 {
     record().counter_hz / 5_000
@@ -1194,6 +1210,17 @@ impl Personality<Machine> for Rows {
             }
             MET.fetch_add(1, Relaxed);
             LOOKING.store(false, Release)
+        }
+        if NUDGE_IS_LATE.swap(false, Relaxed) {
+            let others = (0..record().cpus).map(CpuId);
+            others
+                .filter(|cpu| *cpu != Cpu::cpu().id)
+                .for_each(Cpu::wake);
+            let long_enough = Cpu::now().0 + soon();
+            while Cpu::now().0 < long_enough {
+                spin_loop()
+            }
+            NUDGES.fetch_add(1, Relaxed);
         }
         idle.each(bells(), |bell, idle| {
             // SAFETY: no clock ever goes away.
