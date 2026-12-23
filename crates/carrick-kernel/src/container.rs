@@ -13,7 +13,7 @@ pub struct Container<S: Sys> {
     pub(crate) census: Gate<Census<S>, ContainerL, S>,
 }
 /// So many processes are killed in one hold of the lock. Every other CPU may be waiting for that.
-const AT_ONCE: usize = 16;
+pub static AT_ONCE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(16);
 
 impl<S: Sys> Container<S> {
     /// Nobody is in it yet.
@@ -56,7 +56,7 @@ impl<S: Sys> Container<S> {
             next = self.census.with(at, |census, at| {
                 census.ended = census.ended.or(Some(why));
                 let mut from = from;
-                for _ in 0..AT_ONCE {
+                for _ in 0..AT_ONCE.load(core::sync::atomic::Ordering::Relaxed) {
                     let (number, process) = census.all.starting_at(&from)?;
                     process.end(at, why);
                     from = ThreadId(number.0 + 1)

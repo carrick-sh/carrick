@@ -34,6 +34,7 @@ pub const ROWS: &[TestSpec] = &[
     in_all("a_call_sets_a_time"),
     in_all("nobody_leaves_idle_during_the_check"),
     in_all("a_late_nudge_waits_for_the_check"),
+    in_all("measure_the_end"),
     in_all("who_gives_way_goes_last"),
     in_all("a_long_loop_breathes"),
     in_all("a_personality_changes_a_thread_pointer"),

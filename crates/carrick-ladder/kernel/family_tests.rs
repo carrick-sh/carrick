@@ -8,6 +8,7 @@ pub const KIN: PersonalityName = PersonalityName::of(b"kin");
 /// Runs the row, if it's one of these.
 pub(super) fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
     match test {
+        "measure_the_end" => measure_the_end(row),
         "who_gives_way_goes_last" => who_gives_way_goes_last(row),
         "a_long_loop_breathes" => a_long_loop_breathes(row),
         "a_personality_changes_a_thread_pointer" => a_personality_changes_a_thread_pointer(row),
@@ -97,6 +98,8 @@ enum Kins {
     Third,
     /// In the kernel, until its program is killed.
     Loops,
+    Sleeps,
+    Meters,
     /// Loads `toy_keeps`. At every second call its role looks at the thread pointer.
     Keeps,
     /// The same, and once its role changes it.
@@ -110,6 +113,8 @@ impl Kins {
             Kins::Second,
             Kins::Third,
             Kins::Loops,
+            Kins::Sleeps,
+            Kins::Meters,
             Kins::Keeps,
             Kins::Changes,
         ];
@@ -190,6 +195,22 @@ impl Personality<Machine> for Kin {
             Kins::Second => self.takes_turns(cx, 2),
             Kins::Third => self.takes_turns(cx, 3),
             Kins::Loops => self.loops(cx),
+            Kins::Sleeps => {
+                if ASLEEP.fetch_add(1, Relaxed) + 1 == MEMBERS {
+                    turn().with(&mut cx.at, |turn, _| turn.0 = FIRST)
+                }
+                _ = turn().wait(&mut cx.at, &cx.me, NOBODYS, Until::default());
+            }
+            Kins::Meters => {
+                let any = Locked::<Nothing, ObjectL, Machine>::new(Nothing);
+                KEPT.store(true, Release);
+                while KEEPS.load(Relaxed) {
+                    let asks = Cpu::now().0;
+                    let has = any.with(&mut cx.at, |_, _| Cpu::now().0);
+                    LONGEST.fetch_max(has - asks, Relaxed);
+                    SAMPLES.fetch_add(1, Release);
+                }
+            }
             Kins::Keeps | Kins::Changes => return load_code(cx, toy!("toy_keeps")),
         }
         Err(StartError::BadProgram)
@@ -268,4 +289,74 @@ impl ProcessRole<Machine> for KinProcess {
     fn describe(&self, out: &mut StallReport) {
         write!(out, "a process of slice 2's rows").expect("room for that")
     }
+}
+
+const MEMBERS: u32 = 2_000;
+static ASLEEP: AtomicU32 = AtomicU32::new(0);
+static LONGEST: AtomicU64 = AtomicU64::new(0);
+static SAMPLES: AtomicU64 = AtomicU64::new(0);
+struct Nothing;
+impl Law for Nothing {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+/// `rounds` is the portion times two, and 1 more if the members sleep.
+fn measure_the_end(row: &mut Row<'_, '_, '_>) {
+    let ns = |ticks: u64| ticks * 1_000 / (record().counter_hz / 1_000_000);
+    let (portion, asleep) = (rounds() / 2, rounds() % 2 == 1);
+    carrick_kernel::AT_ONCE.store(portion as usize, Relaxed);
+    const RUNS: usize = 41;
+    let (mut waits, mut times, mut quiet) = ([0; RUNS], [0; RUNS], [0; RUNS]);
+    for run in 0..RUNS {
+        ASLEEP.store(0, Relaxed);
+        KEEPS.store(true, Relaxed);
+        let meter = launch(row, Kins::Meters);
+        spin_until(|| KEPT.load(Acquire));
+        let first = launch(row, Kins::Sleeps);
+        for _ in 1..MEMBERS {
+            let what = Launch {
+                personality: KIN,
+                payload: Bytes::new(row.at, bytes_of(&[Kins::Sleeps as u32])).unwrap(),
+                stdio: [None, None, None],
+            };
+            drop(
+                row.kernel
+                    .launch_into(row.at, what, first.container())
+                    .unwrap(),
+            )
+        }
+        if asleep {
+            row.wait_for_turn(FIRST);
+            turn().with(row.at, |turn, _| turn.0 = 0)
+        }
+        let two_more = || {
+            let seen = SAMPLES.load(Acquire);
+            spin_until(|| SAMPLES.load(Acquire) > seen + 1);
+        };
+        // All sleepers are in one queue, and whoever gave the turn back has just walked past them.
+        two_more();
+        LONGEST.store(0, Relaxed);
+        let from = Cpu::now().0;
+        while Cpu::now().0 - from < record().counter_hz / 1_000 {
+            spin_loop()
+        }
+        let alone = LONGEST.swap(0, Relaxed);
+        let from = Cpu::now().0;
+        first.container().end(row.at, Kill::Asked);
+        let took = Cpu::now().0 - from;
+        // The one that began before the end was over has been written down after that.
+        two_more();
+        (waits[run], times[run], quiet[run]) = (LONGEST.load(Relaxed), took, alone);
+        let_go(row, &meter);
+        let all = first.container().empty(row.at, row.me, Until::default());
+        assert_eq!(all.ok(), Some(KILLED));
+    }
+    [&mut waits, &mut times, &mut quiet].map(|all| all.sort_unstable());
+    shared().out[1].store(ns(quiet[RUNS / 2]), Relaxed);
+    shared().out[4].store(ns(waits[RUNS / 2]), Relaxed);
+    shared().out[5].store(
+        ns(waits[RUNS / 10]) << 32 | ns(waits[RUNS * 9 / 10]),
+        Relaxed,
+    );
+    shared().out[6].store(ns(times[RUNS / 2]), Relaxed);
+    (0..rounds()).for_each(|_| round_done());
 }

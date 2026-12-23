@@ -257,6 +257,27 @@ impl<S: Sys> Kernel<S> {
         container.begin(at, place, &thread)?;
         Ok(process)
     }
+    /// Only to measure: one more process for a container that is there.
+    pub fn launch_into(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: Launch<S>,
+        container: &Ref<Container<S>>,
+    ) -> Result<Ref<Process<S>>, StartError> {
+        let kind = self.kinds.find(what.personality);
+        let kind = kind.ok_or(StartError::NoPersonality)?;
+        let Roles { process, thread } = kind.admit(at, &what)?;
+        let process = Process::new(process, Space::new(at)?, container.clone());
+        let process = Ref::new(at, self.processes, process)?;
+        let program = Program {
+            process: process.clone(),
+            role: thread,
+        };
+        let place = Vacant::new(at)?;
+        let thread = self.new_thread(at, Some(program), Begin::Load(kind, what))?;
+        container.begin(at, place, &thread)?;
+        Ok(process)
+    }
     /// Ends every container, and so every program, whoever has started it. Nothing starts after that.
     ///
     /// Somebody may be starting one just now. If its thread has a number already, its container was in the list

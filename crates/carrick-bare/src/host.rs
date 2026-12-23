@@ -23,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const RAM: u64 = 64 << 20;
+const RAM: u64 = 512 << 20;
 /// How long a CPU may take for one round. Far longer than it needs, however busy the host is. A whole test
 /// may take longer.
 const STUCK: Duration = Duration::from_secs(60);

@@ -291,3 +291,20 @@ fn a_kernel_without_room() {
         );
     }
 }
+
+#[test]
+fn measure_the_end() {
+    for asleep in [false, true] {
+        for portion in [1, 4, 16, 64, 5_000] {
+            let end = passes("measure_the_end", portion * 2 + u32::from(asleep));
+            println!(
+                "MEASURED asleep={asleep} portion={portion}: another CPU's longest wait, 41 runs: median {} ns, 10 % {}, 90 % {}. Without an end, in 1 ms: median {}. The end took {} ns",
+                end.out[4],
+                end.out[5] >> 32,
+                end.out[5] as u32,
+                end.out[1],
+                end.out[6]
+            );
+        }
+    }
+}
