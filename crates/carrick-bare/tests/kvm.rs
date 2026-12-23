@@ -3,6 +3,7 @@
 use carrick_bare::{
     End, GUEST_PROFILE, TESTS, TestKernel, assert_passed, guest_file, passes, passes_with, run,
     run_with,
+    switch_cost::{self, SwitchCost},
 };
 use carrick_kvm::{Kvm, KvmOptions};
 use carrick_machine::{CpuId, HaltCode};
@@ -521,4 +522,16 @@ fn control_flush_tell_nobody() {
         late > 0,
         "control saw 0 stale reads in {fair} fair rounds; test is blind"
     );
+}
+
+/// Only a machine that does nothing else gives numbers that mean something, and on x86-64 only bare metal. Here it
+/// just has to run. `CARRICK_SWITCH_ROUNDS=1000` with `--nocapture` measures.
+#[test]
+fn what_a_switch_costs() {
+    let _pinned = PINNED_ROWS.lock().unwrap_or_else(PoisonError::into_inner);
+    let test = "what_a_switch_costs";
+    let end = passes_with::<Kvm>(&guest(), opts(), test, 1, switch_cost::rounds(), |_| pin(1));
+    for cost in SwitchCost::all(&end) {
+        println!("what_a_switch_costs: {cost}");
+    }
 }

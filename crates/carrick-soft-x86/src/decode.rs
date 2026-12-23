@@ -422,9 +422,6 @@ fn classify_insn(insn: &Instruction, next_va: u64) -> InsnClass {
                 return InsnClass::Sensitive(SensitiveOp::MovSegment);
             }
         }
-        Mnemonic::Rdfsbase | Mnemonic::Rdgsbase | Mnemonic::Wrfsbase | Mnemonic::Wrgsbase => {
-            return InsnClass::InvalidOpcode;
-        }
         _ => {}
     }
 
@@ -647,6 +644,7 @@ pub(crate) fn supported_body(insn: &Instruction) -> bool {
         | Mnemonic::Pshuflw | Mnemonic::Pshufw | Mnemonic::Pmovmskb | Mnemonic::Pinsrw | Mnemonic::Maskmovdqu
         | Mnemonic::Lfence | Mnemonic::Sfence | Mnemonic::Mfence | Mnemonic::Prefetchnta
         | Mnemonic::Prefetcht0 | Mnemonic::Prefetcht1 | Mnemonic::Prefetcht2
+        | Mnemonic::Rdfsbase | Mnemonic::Rdgsbase | Mnemonic::Wrfsbase | Mnemonic::Wrgsbase
     )
 }
 

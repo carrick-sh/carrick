@@ -18,6 +18,12 @@ carrick_wire::mistakes! {
     CopyIsntLocked => [
         "carrick-soft-x86 lock_cross_line" says "an update across two lines was lost",
         "carrick-soft-x86 split_vs_split" says "an update across two pages was lost"] only_on "x86_64";
+    /// The engine takes a break in a long `REPE SCAS`. If it faults after that, the flags are those of the last comparison.
+    BreakShowsInTheFlags => ["carrick-soft-x86 a_fault_in_the_middle_of_a_comparison_keeps_the_flags"
+        says "the flags after 4096 rounds"] only_on "x86_64";
+    /// The flags go back to what they were not only at a fault, but at the comparison's end too.
+    EndLosesTheFlags => ["carrick-soft-x86 a_fault_in_the_middle_of_a_comparison_keeps_the_flags"
+        says "the program's end after 1 rounds"] only_on "x86_64";
     /// `LOCK INC` loses its lock when it is written anew.
     LockPrefixDropped => ["carrick-soft-x86 lock_line" says "a locked add was lost"] only_on "x86_64";
 }

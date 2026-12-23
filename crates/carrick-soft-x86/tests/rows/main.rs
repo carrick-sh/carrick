@@ -3,13 +3,18 @@
 //!
 //! - **A row counts how often its CPUs met,** and wants to see so many meetings. If they never ran at the same
 //!   moment, it has shown nothing.
+//!   `first_run` and `second_run` ask what becomes of a block if its page changes while the engine makes it. The guest
+//!   can't see that moment, so the engine counts it, and they go on until there have been enough.
 //! - **Each row runs twice:** by itself, and under `loaded` beside twice as many busy threads as there are CPUs.
-//! - **No two CPUs of a row share a core.** Each has a share of the host's cores for itself.
-//! - **With too few cores there is no race.** The CPUs run in turns then, so a row only checks its answers. It says so
-//!   on the terminal, even if it passes: "NO RACE TRIED". `first_run` and `second_run` need three cores, the others two.
+//! - **No two CPUs of a row share one of the host's.** Each has a share of them for itself. The host's CPUs are the logical
+//!   ones that Linux counts, so two of them may be threads of one core.
+//! - **If the host has too few CPUs there is no race.** The row's CPUs run in turns then, so it only checks its answers. It
+//!   says so on the terminal, even if it passes: "NO RACE TRIED". `first_run` and `second_run` need three, the others two.
+//!   In CI, where `CI` is set, such a row fails: nobody reads the terminal there.
 //! - **A row that hangs is over in seconds,** and says how far each CPU got.
 //! - **Two rows must go wrong:** `inc_plain` and `sb_plain`. They show that this machine really runs two CPUs at
-//!   once, and that a loss would be seen.
+//!   once, and that a loss would be seen. How often that happens is up to the host's CPUs, so these two go on as well
+//!   until it has. If it never does, they fail.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 mod machine;
@@ -23,6 +28,7 @@ use std::{
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 std::arch::global_asm!(include_str!("guest.s"), options(att_syntax, raw));
@@ -83,6 +89,14 @@ struct Row {
     says: &'static str,
 }
 
+/// What one machine has shown.
+struct Seen {
+    /// How often its CPUs met.
+    met: u32,
+    /// How often something was lost. Only in a row that must [`Lose`].
+    lost: u32,
+}
+
 /// Rows run one at a time, or they would keep each other's CPUs apart.
 static ONE: Mutex<()> = Mutex::new(());
 
@@ -97,25 +111,29 @@ impl Row {
             (true, 1 | 2) => 8,
             (true, _) => 40,
         };
-        // With fewer cores than CPUs they run in turns, and each time that one waits for another costs a time slice.
+        // If the host has fewer CPUs than the row they run in turns, and each time that one waits for another costs a time slice.
         // No race shows then, and they needn't meet. Every answer must be right all the same.
-        let needs = self.cpus.len().max(2);
-        let turns = host < needs;
+        let (needs, turns) = (self.needs(), self.takes_turns(host));
         if turns {
             // Past the test harness, which would show it only for a row that fails.
             let name = if loaded { "loaded::" } else { "" }.to_owned() + self.name;
             let said = writeln!(
                 std::io::stderr(),
-                "NO RACE TRIED: {name} needs {needs} cores and this host has {host}. Its CPUs ran in turns."
+                "NO RACE TRIED: {name} needs {needs} logical CPUs and this host has {host}. Its CPUs run in turns."
             );
             said.expect("a green row that has shown nothing must say so");
+            let ci = std::env::var_os("CI").is_some();
+            assert!(
+                !ci,
+                "{name} can't race here, and in CI it must: it needs {needs} logical CPUs, not {host}"
+            );
         }
         let (rounds, want) = match turns {
             true => (TURNS, 0),
-            false => (self.rounds / part, self.met / part),
+            false => (self.rounds / part, (self.met / part).max(1)),
         };
         let quit = AtomicBool::new(false);
-        thread::scope(|s| {
+        let end = thread::scope(|s| {
             for _ in 0..busy {
                 s.spawn(|| {
                     while !quit.load(Relaxed) {
@@ -123,56 +141,122 @@ impl Row {
                     }
                 });
             }
-            let ram = Ram::new();
-            ram.load(self.cpus.len());
-            ram.word(SH + shared::ROUNDS).store(rounds, Relaxed);
-            ram.word(SH + shared::WANT).store(want, Relaxed);
-            let machine = Machine::new(ram);
-            let counts = [shared::FAIL_A, shared::FAIL_B, shared::FAIL_C];
-            let end = machine.run(&Run {
-                cpus: &self.cpus,
-                host_retires: (self.name == "retire").then_some(rounds),
-                must_be_0: match self.must {
-                    BeRight => &counts,
-                    NotBeRubbish => &counts[1..],
-                    Lose => &[],
-                },
-            });
+            let end = self.go_on(rounds, want, host, busy, machine::LIMIT);
             quit.store(true, Relaxed);
-            let get = |at| machine.ram().word(SH + at).load(Relaxed);
-            let wrong = counts.map(get);
-            let met = get(shared::MET);
-            let Row { name, says, .. } = self;
-            let report = format!(
-                "met {met} times, wrong {wrong:?}, {} CPUs {} {host}, {busy} busy threads, {:.2?}",
-                self.cpus.len(),
-                if turns { "in turns on" } else { "on" },
-                end.took,
-            );
-            println!("{name}: {report}");
-            let report = format!(
-                "{report}, the last {:#x} against {:#x}{}",
-                get(shared::BADV),
-                get(shared::BADF),
-                end.note,
-            );
-            // Whoever reads "an update was lost" looks for a lost update.
-            let says = if end.too_slow {
-                "too slow, and nothing was wrong"
-            } else {
-                says
-            };
-            if let Some(why) = end.why {
-                panic!("{name}: {says}: {why}; {report}");
-            }
-            let right = match self.must {
-                BeRight => wrong == [0; 3],
-                NotBeRubbish => wrong[1..] == [0; 2],
-                Lose => wrong[0] > 0 || turns,
-            };
-            assert!(right, "{name}: {says}: {report}");
-            assert!(met >= want, "{name}: they never met: {report}");
+            end
         });
+        if let Err(why) = end {
+            panic!("{why}");
+        }
+    }
+
+    /// Runs the row once. Two things can't be told while it runs: how often a page changed while the engine made a block, and
+    /// whether a row has lost what it must lose. Then it runs until that has happened often enough.
+    fn go_on(
+        &self,
+        rounds: u32,
+        want: u32,
+        host: usize,
+        busy: usize,
+        limit: Duration,
+    ) -> Result<(), String> {
+        let name = self.name;
+        let engine_counts = matches!(name, "first_run" | "second_run");
+        let must_lose = self.must == Lose && !self.takes_turns(host);
+        let start = Instant::now();
+        let (mut met, mut lost, mut machines) = (0, 0, 0);
+        loop {
+            machines += 1;
+            let seen = self.once(rounds, want, host, busy)?;
+            met += seen.met;
+            lost += seen.lost;
+            if met >= want && (lost > 0 || !must_lose) {
+                return Ok(());
+            }
+            let took = start.elapsed();
+            let so_far = format!("met {met} times, in {machines} machines and {took:.2?}");
+            if met < want && !engine_counts {
+                return Err(format!("{name}: they must meet {want} times: {so_far}"));
+            }
+            if took > limit {
+                return Err(if must_lose {
+                    let says = self.says;
+                    format!("{name}: it has to go wrong, and never did: {says}: {so_far}")
+                } else {
+                    format!("{name}: too slow, and nothing was wrong: {so_far}, and not {want}")
+                });
+            }
+        }
+    }
+
+    /// Whether the host has too few cores for a race.
+    fn takes_turns(&self, host: usize) -> bool {
+        host < self.needs()
+    }
+    fn needs(&self) -> usize {
+        self.cpus.len().max(2)
+    }
+
+    /// One machine, from its start to its end.
+    fn once(&self, rounds: u32, want: u32, host: usize, busy: usize) -> Result<Seen, String> {
+        let ram = Ram::new();
+        ram.load(self.cpus.len());
+        ram.word(SH + shared::ROUNDS).store(rounds, Relaxed);
+        ram.word(SH + shared::WANT).store(want, Relaxed);
+        let machine = Machine::new(ram);
+        let counts = [shared::FAIL_A, shared::FAIL_B, shared::FAIL_C];
+        let end = machine.run(&Run {
+            cpus: &self.cpus,
+            host_retires: (self.name == "retire").then_some(rounds),
+            must_be_0: match self.must {
+                BeRight => &counts,
+                NotBeRubbish => &counts[1..],
+                Lose => &[],
+            },
+        });
+        let get = |at| machine.ram().word(SH + at).load(Relaxed);
+        let wrong = counts.map(get);
+        let met = get(shared::MET) + end.cut_short;
+        let Row { name, says, .. } = self;
+        let report = format!(
+            "met {met} times, wrong {wrong:?}, {} CPUs {} {host}, {busy} busy threads, {:.2?}",
+            self.cpus.len(),
+            if self.takes_turns(host) {
+                "in turns on"
+            } else {
+                "on"
+            },
+            end.took,
+        );
+        println!("{name}: {report}");
+        let report = format!(
+            "{report}, the last {:#x} against {:#x}{}",
+            get(shared::BADV),
+            get(shared::BADF),
+            end.note,
+        );
+        // Whoever reads "an update was lost" looks for a lost update.
+        let says = if end.too_slow {
+            "too slow, and nothing was wrong"
+        } else {
+            says
+        };
+        if let Some(why) = end.why {
+            return Err(format!("{name}: {says}: {why}; {report}"));
+        }
+        let right = match self.must {
+            BeRight => wrong == [0; 3],
+            NotBeRubbish => wrong[1..] == [0; 2],
+            Lose => true,
+        };
+        if right {
+            Ok(Seen {
+                met,
+                lost: wrong[0],
+            })
+        } else {
+            Err(format!("{name}: {says}: {report}"))
+        }
     }
 }
 
@@ -201,9 +285,12 @@ macro_rules! rows {
 
 /// Rounds of the rows whose fault shows often enough. A round takes some microseconds.
 const N: u32 = 10_000;
+/// So often a page must change while the engine makes a block from it. If the block keeps old bytes, each of these gives one
+/// wrong answer.
+const CUT: u32 = 10;
 /// And of those where it hides between two instructions of the host.
 const MANY: u32 = 250_000;
-/// And of all of them, if the host has too few cores for a race.
+/// And of all of them, if the host has too few CPUs for a race.
 const TURNS: u32 = 100;
 rows! {
     // Code that changes. Intel's manual, volume 3A, "Handling Self- and Cross-Modifying Code".
@@ -215,9 +302,9 @@ rows! {
     smc_nobar: [smc_nobar_0 smc_nobar_1], N, N, NotBeRubbish, "it ran what nobody has written";
     smc_rep: [smc_rep_0 smc_rep_1], N / 4, N / 4, BeRight, "it ran the old code of one of three pages";
     smc_mutual: [smc_mutual_0 smc_mutual_1], 0, N, BeRight, "two that change one page lost a change";
-    first_run: [first_run_0 first_run_1 first_run_1], N, N, BeRight,
+    first_run: [first_run_0 first_run_1 first_run_1], N, CUT, BeRight,
         "it ran an instruction that was gone before the page was finished";
-    second_run: [second_run_0 second_run_1 first_run_1], N, N, BeRight,
+    second_run: [second_run_0 second_run_1 first_run_1], N, CUT, BeRight,
         "it ran a page that somebody could still write";
 
     // Pages that move. The same volume, "Propagation of Paging-Structure Changes to Multiple Processors".
@@ -258,6 +345,24 @@ rows! {
     sb_fence: [sb_fence_0 sb_fence_1], N, N, BeRight, "a load went before the fence";
     sb_cpuid: [sb_cpuid_0 sb_cpuid_1], N, N, BeRight, "a load went before CPUID";
     sb_invlpg: [sb_invlpg_0 sb_invlpg_1], N, N, BeRight, "a load went before INVLPG";
+}
+
+/// `sb_plain` goes on until each CPU has missed the other's store once. If that can't happen, it must fail and not go on for
+/// good. So here it gets the CPUs of `sb_fence`, and little time.
+#[test]
+fn a_row_that_cant_lose_fails() {
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let Row { must, says, .. } = row::sb_plain();
+    let fenced = Row {
+        must,
+        says,
+        ..row::sb_fence()
+    };
+    // As if there were two cores: with one, it wouldn't have to lose.
+    let end = fenced.go_on(TURNS, TURNS, 2, 0, Duration::from_millis(300));
+    let why =
+        end.expect_err("a load went before a fence, or nobody asked whether anything was lost");
+    assert!(why.contains("it has to go wrong, and never did"), "{why}");
 }
 
 /// A kick that is there already when somebody enters the CPU.

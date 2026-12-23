@@ -1326,7 +1326,12 @@ impl SoftCpu {
             // suppress an instruction breakpoint on the returned-to instruction.
             self.ctx.rflags &= !(1 << 16);
         }
-        if single_step && matches!(result, SoftCpuExit::Continue { .. }) {
+        // The next instruction loads RSP for the new stack segment, and nobody stops between the two (volume 3A, "Masking
+        // Exceptions and Interrupts When Switching Stacks").
+        let stack_is_half_new = matches!(last_exit,
+            BlockExit::Sensitive { op: SensitiveOp::MovSegment, raw, .. }
+                if raw.op0_register() == iced_x86::Register::SS);
+        if single_step && !stack_is_half_new && matches!(result, SoftCpuExit::Continue { .. }) {
             self.ctx.dr[6] = (self.ctx.dr[6] & !0xf) | (1 << 14) | 0xffff_0ff0;
             self.ctx.dr[7] &= !(1 << 13);
             return self.raise(X86Exception::debug(self.ctx.rip));

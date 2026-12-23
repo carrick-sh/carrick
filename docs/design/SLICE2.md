@@ -583,10 +583,10 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 *Files:* `carrick-cpu-model/src/lib.rs`, `carrick-cpu-x86/src/note.rs`, `carrick-cpu-arm64/`, `carrick-bare`.
 
 - **UMIP** is shown to programs and switched on where the host has it. Each CPU does that as it starts: a CPU without it refuses the bit, so it can't be among the kernel file's first registers. On a host without it a program can read where the tables are, as on any kernel. With it, the five instructions are a fault. Real Linux makes up answers for them instead, and that is the personality's job (#4645).
-- **A page that another CPU has just mapped:** a row in which one CPU maps and another touches at once, a million times on the m4. The answer is F2's.
-- **Address-space ids: not yet.** Every switch drops the whole space today, on both CPUs *(code)*. That is right for any number of processes. D7 lists the ids as part of this slice, but they only make it faster. Section 4, item 4.
+- **A page that another CPU has just mapped:** a row in which one CPU maps and another one's program touches the page, a million times on the m4. The answer is F2's. Each round has two cases. In the first the refusal is out of date for certain, because the page comes after it and before the kernel looks. In the second the program itself hears of the page from the other CPU's plain write, and reads it with its next instruction. The kernel has no part in that, because a return to a program would be the very barrier that is missing. How often a CPU refuses there is counted, and it may be never.
+- **Address-space ids: not yet.** Every switch drops the whole space today, on both CPUs *(code)*. That is right for any number of processes. D7 lists the ids as part of this slice, but they only make it faster. Section 4, item 4. `carrick-bare`'s row `what_a_switch_costs` measures the most that they could save, on a machine that does nothing else: `CARRICK_SWITCH_ROUNDS=1000 cargo test --locked -p carrick-bare what_a_switch_costs -- --nocapture`. #4644 has the rule for reading it.
 
-*Tests:* `a_program_cant_read_the_tables_places` (x86-64), `a_page_mapped_just_now` (arm64). *Planted:* `UmipStaysOff`, `StaleRefusalIsAFault`.
+*Tests:* `a_program_cant_read_the_tables_places` (x86-64), `a_page_mapped_just_now` (both). *Planted:* `UmipStaysOff`, `StaleRefusalIsAFault`.
 
 *Done when* both rows pass on real machines, and the measurement of item 4 is posted.
 

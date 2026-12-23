@@ -1,7 +1,7 @@
 //! Machine code for `carrick-bare`'s tests, and what it should do. Every CPU leaf has a module
 //! like this with the same names, so that the tests name no CPU.
 use crate::{Extra, Regs, X86, regs::USER_FLAGS};
-use carrick_arch::{Arch, CpuId, Frame, SavedSp, Trap, UserFault, VaRange};
+use carrick_arch::{Arch, CpuId, Frame, PAGE, Pages, SavedSp, Trap, UserFault, UserVa, VaRange};
 use core::{
     arch::{asm, global_asm},
     sync::atomic::{AtomicU64, Ordering::*},
@@ -537,4 +537,26 @@ pub fn with_interrupts_masked<R>(f: impl FnOnce() -> R) -> R {
     // SAFETY: restores interrupts after the closure finishes.
     unsafe { asm!("sti; nop", options(nostack)) };
     out
+}
+
+program!(
+    /// Reads one word in each of so many pages, each a cache line further into its page than the last. With the same
+    /// place in all pages, most of the time would go to a few sets of the data cache.
+    touch,
+    "1:",
+    "mov eax, [rdi]",
+    "add rdi, 4160",
+    "dec rsi",
+    "jnz 1b",
+    "syscall",
+);
+/// How far `touch` goes with each step.
+const STEP: usize = PAGE + 64;
+/// Makes [`touch`] read `pages` pages from `at` on. All of [`room_to_touch`] must be there.
+pub fn set_touch(regs: &mut Regs, at: UserVa, Pages(pages): Pages) {
+    (regs.rdi, regs.rsi) = (at.get(), pages as u64);
+}
+/// The pages that [`touch`] reaches into. It leaves a few of them out.
+pub fn room_to_touch(Pages(pages): Pages) -> Pages {
+    Pages((pages * STEP).div_ceil(PAGE))
 }
