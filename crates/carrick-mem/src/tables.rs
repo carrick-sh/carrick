@@ -285,10 +285,13 @@ impl<'s, S: Sys> Shootdown<'s, S> {
         self.flush()
     }
     /// For the mistakes: it says that every CPU has flushed, and none has. Its pages never come back.
-    pub(crate) fn pretend(self) {
+    pub(crate) fn pretend(&mut self) {
         S::count(Count::Flush);
-        #[expect(clippy::mem_forget, reason = "that's the mistake")]
-        mem::forget(self)
+        (self.range, self.used) = (None, 0);
+        for page in &mut self.pages {
+            #[expect(clippy::mem_forget, reason = "that's the mistake")]
+            mem::forget(mem::replace(page, PageSlot::empty()))
+        }
     }
     fn flush(&mut self) {
         if let Some(range) = self.range.take() {

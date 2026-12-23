@@ -350,8 +350,8 @@ impl<S: Sys> Front<S> {
                 }
             });
             new.slots.with(at, |slots, _| {
-                for (n, page) in (first..).zip(pages) {
-                    slots.put(Nth(n), page)
+                for (n, page) in (first..).zip(&mut pages) {
+                    slots.put(Nth(n), mem::replace(page, PageSlot::empty()))
                 }
             })
         }
@@ -711,11 +711,13 @@ impl<S: Sys> Space<S> {
     ) -> Result<Ref<Space<S>>, NoFork> {
         let new = Space::new(at)?;
         let theirs = self.layout.write(at, me, |layout, at| {
+            let mut old = Shootdown::new(self);
             if wrong!(ForkLowersFirst) {
-                self.freeze(at, layout).release(at)
+                self.freeze(at, layout, &mut old);
+                old.release(at)
             }
             let (theirs, sets) = layout.like_this(at)?;
-            let mut old = self.freeze(at, layout);
+            self.freeze(at, layout, &mut old);
             if wrong!(ForkDoesntFlush) {
                 old.pretend()
             } else {
@@ -761,17 +763,15 @@ impl<S: Sys> Space<S> {
             }
         }
     }
-    /// Nobody may write to any page, once the [`Shootdown`] is released.
-    fn freeze(&self, at: &mut At<'_, LayoutL>, layout: &Layout<S>) -> Shootdown<'_, S> {
-        let mut old = Shootdown::new(self);
+    /// Nobody may write to any page, once `old` is released.
+    fn freeze(&self, at: &mut At<'_, LayoutL>, layout: &Layout<S>, old: &mut Shootdown<'_, S>) {
         for (start, mapping) in layout.each() {
             let to = mapping.rights.map(|rights| Rights {
                 write: false,
                 ..rights
             });
-            self.change(at, start, mapping, to, &mut old)
+            self.change(at, start, mapping, to, old)
         }
-        old
     }
     /// After a CPU has refused this access: makes it possible, or says why it can't be. `Fault` is the program's
     /// own mistake.
@@ -833,8 +833,10 @@ impl<S: Sys> Space<S> {
             return Ok(());
         }
         // All that can fail comes before anything changes.
+        let mut old = Shootdown::new(self);
         if wrong!(BreakTakesOutFirst) {
-            self.take_entry(at, front, n, va, None).release(at)
+            self.take_entry(at, front, n, va, None, &mut old);
+            old.release(at)
         }
         let mut spare = Spare::new(at, there.err().unwrap_or(Missing(0)))?;
         let own = match access {
@@ -845,7 +847,7 @@ impl<S: Sys> Space<S> {
             Some(_) => wrong!(BreakDoesntFlush),
             None => wrong!(RaisedRightDoesntFlush),
         };
-        let mut old = self.take_entry(at, front, n, va, own);
+        self.take_entry(at, front, n, va, own, &mut old);
         if forgets {
             old.pretend()
         } else {
@@ -867,17 +869,15 @@ impl<S: Sys> Space<S> {
         n: Nth,
         va: UserVa,
         new: Option<Counted<S>>,
-    ) -> Shootdown<'_, S> {
-        let mut old = Shootdown::new(self);
+        old: &mut Shootdown<'_, S>,
+    ) {
         front.slots.with(at, |slots, at| {
-            self.tables.with(at, |tables, _| {
-                tables.change(va, slots.slot(n), None, &mut old)
-            });
+            self.tables
+                .with(at, |tables, _| tables.change(va, slots.slot(n), None, old));
             if let Some(new) = new {
-                slots.replace(n, PageSlot::new(PageRef::Ram(new)), &mut old)
+                slots.replace(n, PageSlot::new(PageRef::Ram(new)), old)
             }
-        });
-        old
+        })
     }
 }
 
