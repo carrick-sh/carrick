@@ -1219,6 +1219,48 @@ fn string_instructions_rep_movsb_stosb_cmpsb_work_across_pages() {
     );
 }
 
+/// If `REPE SCAS` meets a missing page half way, whoever serves the fault sees the flags as they were before the
+/// instruction (Intel's manual, volume 2B, "REPE/REPZ"). The registers say how far it came. Then the page is there, and the
+/// program goes on to the right end. The engine takes a break after 4096 rounds, and nothing of all this may show it.
+#[test]
+fn a_fault_in_the_middle_of_a_comparison_keeps_the_flags() {
+    let code = [0xf3, 0xae, 0x0f, 0x05]; // repe scasb; syscall
+    let (data, before) = (0x1000_0000_u64, 0x202 | 0x881); // OF, SF and CF. A comparison of equal bytes gives ZF and PF
+    for good in [1, 100, 4095, 4096, 4097, 9000] {
+        let (mut cpu, mut mem, va) = setup_snippet(&code);
+        mem.map_range(data, 3 * 4096, PagePerms::USER_RW);
+        let hole = data + 3 * 4096;
+        let ctx = cpu.context_mut();
+        ctx.rflags = before;
+        (ctx.gpr[reg::RAX], ctx.gpr[reg::RCX]) = (0, good + 7);
+        ctx.gpr[reg::RDI] = hole - good;
+        let run = |cpu: &mut SoftCpu, mem: &mut TestSoftMmuMemory| {
+            loop {
+                match cpu.step_block(mem).unwrap() {
+                    SoftCpuExit::Continue { .. } => {}
+                    end => break end,
+                }
+            }
+        };
+        assert_eq!(run(&mut cpu, &mut mem), pf(va, PF_ERR_USER, hole));
+        let ctx = cpu.context();
+        assert_eq!((ctx.gpr[reg::RDI], ctx.gpr[reg::RCX]), (hole, 7));
+        assert_eq!(ctx.rflags, before, "the flags after {good} rounds");
+
+        // The fourth byte of the page is another one: 0 less 1 gives CF, PF, AF and SF.
+        mem.map_range(hole, 4096, PagePerms::USER_RW);
+        mem.write_direct(hole, &[0, 0, 0, 1, 0]);
+        assert_eq!(run(&mut cpu, &mut mem), sys(va + 2, va + 4));
+        let ctx = cpu.context();
+        let end = (ctx.gpr[reg::RDI], ctx.gpr[reg::RCX], ctx.rflags);
+        assert_eq!(
+            end,
+            (hole + 4, 3, 0x202 | 0x95),
+            "the program's end after {good} rounds"
+        );
+    }
+}
+
 #[test]
 fn alias_writes_advance_code_frame_generation() {
     let (mut cpu, mut mem, code_va) = setup_snippet(&[0x48, 0x89, 0x07, 0x0F, 0x05]);
@@ -1938,23 +1980,33 @@ fn sse_helper_validates_memory_before_arithmetic() {
     }
 }
 
+/// The engine gives up on what it can't do for a kernel, and the machine with it. A program must never get that far:
+/// whatever it runs, it goes on or gets a fault.
 #[test]
-fn descriptor_queries_exit_without_host_state() {
-    for bytes in [&[0x0f, 0x02, 0xc0][..], &[0x0f, 0x03, 0xc0]] {
-        let decoded = carrick_soft_x86::classify(bytes, 0x400000).unwrap();
-        assert!(matches!(
-            decoded.class,
-            carrick_soft_x86::InsnClass::Sensitive(_)
-        ));
-        let (mut cpu, mut mem, va) = setup_snippet(bytes);
-        cpu.context_mut().gpr[reg::RAX] = 0x33;
-        let flags = cpu.context_mut().rflags;
-        assert!(
-            matches!(cpu.step_block(&mut mem).unwrap(),SoftCpuExit::Sensitive { rip,next_rip,.. } if rip==va && next_rip==va+3)
-        );
-        assert_eq!(cpu.context_mut().gpr[reg::RAX], 0x33);
-        assert_eq!(cpu.context_mut().rflags, flags);
+fn no_instruction_of_a_program_stops_the_machine() {
+    let kinds = one_of_every_kind();
+    let mut stops = Vec::new();
+    for (kind, bytes) in &kinds {
+        for registers in [0, 0x33, 0x0080_0000, u64::MAX] {
+            let (mut cpu, mut mem, _) = setup_snippet(bytes);
+            cpu.context_mut().gpr = [registers; 16];
+            match cpu.step_block(&mut mem) {
+                Ok(SoftCpuExit::Sensitive { .. }) | Err(_) => {
+                    stops.push(format!("{kind:?}"));
+                    break;
+                }
+                Ok(
+                    SoftCpuExit::Continue { .. }
+                    | SoftCpuExit::Syscall { .. }
+                    | SoftCpuExit::SoftwareInterrupt { .. }
+                    | SoftCpuExit::Exception(_)
+                    | SoftCpuExit::Hlt { .. },
+                ) => {}
+            }
+        }
     }
+    println!("{} kinds", kinds.len());
+    assert!(stops.is_empty(), "these stop it: {stops:?}");
 }
 #[test]
 fn unsupported_implicit_address_forms_refuse_before_mutation() {
@@ -2245,8 +2297,7 @@ fn alignment_check_covers_cold_and_warm_memory_paths() {
 
 #[test]
 fn cpl3_sensitive_vector_table_matches_sdm() {
-    // Emulated system queries read only guest architectural state when UMIP=0,
-    // while unemulated segment/descriptor queries leave via Sensitive. Host
+    // System queries read only guest architectural state when UMIP=0. Host
     // system state must never be read by any instruction.
     let cases: &[(&str, &[u8], Option<u8>)] = &[
         ("clac", &[0x0f, 0x01, 0xca], Some(6)),
@@ -2263,8 +2314,6 @@ fn cpl3_sensitive_vector_table_matches_sdm() {
         ("verw", &[0x0f, 0x00, 0xe8], None),
         ("mov from ds", &[0x8c, 0xd8], None),
         ("mov to ds", &[0x8e, 0xd8], None),
-        ("mov memory from ds", &[0x8c, 0x1f], None),
-        ("mov ds from memory", &[0x8e, 0x1f], None),
         ("icebp", &[0xf1], Some(1)),
     ];
     let mut failures = Vec::new();
@@ -2279,9 +2328,7 @@ fn cpl3_sensitive_vector_table_matches_sdm() {
                     && e.rip == va + if v == 1 { bytes.len() as u64 } else { 0 }
                     && e.error_code == if v == 13 { Some(0) } else { None }
             }
-            (None, SoftCpuExit::Sensitive { rip, next_rip, .. }) => {
-                rip == va && next_rip == va + bytes.len() as u64
-            }
+            (None, SoftCpuExit::Continue { next_rip }) => next_rip == va + bytes.len() as u64,
             _ => false,
         };
         if !correct {
@@ -2714,10 +2761,8 @@ fn umip_only_restricts_the_five_system_queries() {
         if restricted {
             step_ok(&mut cpu, &mut mem, gp(va));
         } else {
-            assert!(matches!(
-                cpu.step_block(&mut mem).unwrap(),
-                SoftCpuExit::Sensitive { .. }
-            ));
+            let next_rip = va + bytes.len() as u64;
+            step_ok(&mut cpu, &mut mem, SoftCpuExit::Continue { next_rip });
         }
     }
 }
@@ -5262,8 +5307,7 @@ const LACKING: &str = "
     Insb_m8_DX Insw_m16_DX Insd_m32_DX Outsb_DX_m8 Outsw_DX_m16 Outsd_DX_m32 Retfw_imm16 Retfd_imm16 Retfq_imm16
     Retfw Retfd Retfq Enterw_imm16_imm8 Fstpnce_sti Fneni Fndisi Fnsetpm Call_m1616 Call_m1632 Call_m1664 Jmp_m1616 Jmp_m1632 Jmp_m1664
     Reservednop_rm16_r16_0F0D Reservednop_rm32_r32_0F0D Reservednop_rm64_r64_0F0D Pushw_FS Pushq_FS Popw_FS Popq_FS
-    Pushw_GS Pushq_GS Popw_GS Popq_GS Rdfsbase_r32 Rdfsbase_r64 Rdgsbase_r32 Rdgsbase_r64 Wrfsbase_r32 Wrfsbase_r64
-    Wrgsbase_r32 Wrgsbase_r64 Lss_r16_m1616 Lss_r32_m1632 Lss_r64_m1664 Lfs_r16_m1616 Lfs_r32_m1632 Lfs_r64_m1664
+    Pushw_GS Pushq_GS Popw_GS Popq_GS Lss_r16_m1616 Lss_r32_m1632 Lss_r64_m1664 Lfs_r16_m1616 Lfs_r32_m1632 Lfs_r64_m1664
     Lgs_r16_m1616 Lgs_r32_m1632 Lgs_r64_m1664
 ";
 
@@ -7605,6 +7649,64 @@ fn sixteen_bytes_are_no_instruction() {
             next_rip: end + 2,
         };
         step_ok(&mut cpu, &mut mem, expected.map_or(done, |fault| fault(va)));
+    }
+}
+
+/// With `LOCK`, a control or debug register is `#UD`. But the length comes first: a sixteenth byte is `#GP`, as on a Ryzen 9
+/// 7950X3D. Where that takes `LOCK MOV CR0` for `CR8`, this CPU is one of Intel's.
+#[test]
+fn a_locked_control_register_can_be_too_long_as_well() {
+    for op in [
+        [0x0f, 0x20, 0xc0],
+        [0x0f, 0x22, 0xc0],
+        [0x0f, 0x20, 0xd8],
+        [0x0f, 0x22, 0xd8],
+        [0x0f, 0x20, 0xc8],
+        [0x0f, 0x21, 0xc0],
+        [0x0f, 0x23, 0xc0],
+    ] {
+        for others in [0xf0, 0x66, 0x2e] {
+            for (prefixes, fault) in [(1, ud as fn(u64) -> _), (12, ud), (13, gp), (17, gp)] {
+                let mut code = vec![others; prefixes];
+                code[0] = 0xf0;
+                code.extend(op);
+                let (mut cpu, mut mem, va) = setup_snippet(&code);
+                let exit = cpu.step_block(&mut mem).unwrap();
+                assert_eq!(exit, fault(va), "{code:02x?}");
+            }
+        }
+    }
+}
+
+/// A `REX` counts only right in front of the opcode. Before another prefix it does nothing, but it's one of the 15 bytes.
+#[test]
+fn a_rex_that_does_nothing_makes_it_longer() {
+    let cases: [(&[u8], usize, &[u8], _); 9] = [
+        (&[0x48], 13, &[0x89, 0xc0], None),
+        (&[0x48], 14, &[0x89, 0xc0], Some(gp as fn(u64) -> _)),
+        (&[0x48, 0x2e], 6, &[0x48, 0x89, 0xc0], None),
+        (&[0x48, 0x2e], 7, &[0x89, 0xc0], Some(gp)),
+        (&[0x2e, 0x48], 7, &[0x89, 0xc0], Some(gp)),
+        // `PUSH ES`.
+        (&[0x40], 14, &[0x06], Some(ud)),
+        (&[0x40], 15, &[0x06], Some(gp)),
+        (&[0x40, 0x2e], 7, &[0x06], Some(ud)),
+        (&[0x2e, 0x40], 8, &[0x06], Some(gp)),
+    ];
+    for (prefixes, times, rest, expected) in cases {
+        let code = [&prefixes.repeat(times), rest].concat();
+        let (mut cpu, mut mem, va) = setup_snippet(&[&code[..], &[0x0f, 0x05]].concat());
+        let rip = va + code.len() as u64;
+        let done = SoftCpuExit::Syscall {
+            rip,
+            next_rip: rip + 2,
+        };
+        let exit = cpu.step_block(&mut mem).unwrap();
+        assert_eq!(
+            exit,
+            expected.map_or(done, |fault| fault(va)),
+            "{code:02x?}"
+        );
     }
 }
 

@@ -18,7 +18,7 @@ use crate::cpuid::CpuidAuthority;
 use crate::decode::SensitiveOp;
 use crate::emit::EmitError;
 use crate::mmu::{SoftMmuMemory, is_canonical_va, read_system_bytes, write_idt_stack_frame};
-use crate::privileged::load_gdt_code_or_data_descriptor;
+use crate::segment::{Selector, load_segment_descriptor};
 
 const RFLAGS_TF: u64 = 1 << 8;
 const RFLAGS_IF: u64 = 1 << 9;
@@ -844,28 +844,25 @@ fn deliver_idt_vector<M: SoftMmuMemory>(
         return Err(X86Exception::general_protection(fault_va, ext));
     }
 
-    if (target_cs_sel & 0xfffc) == 0 {
+    let target_cs = Selector::new(target_cs_sel);
+    if target_cs.is_null() {
         return Err(X86Exception::general_protection(fault_va, ext));
     }
-    let cs_err = u32::from(target_cs_sel & 0xfffc) | ext;
-    let mut cs_loaded =
-        load_gdt_code_or_data_descriptor(ctx, mem, fault_va, target_cs_sel, cs_err)?;
+    let cs_err = target_cs.error() | ext;
+    let mut cs_loaded = load_segment_descriptor(ctx, mem, fault_va, target_cs, cs_err)?;
     let cs_desc = cs_loaded.desc;
-    let cs_type = ((cs_desc >> 40) & 0xf) as u8;
-    let cs_s = ((cs_desc >> 44) & 1) != 0;
-    let cs_dpl = ((cs_desc >> 45) & 3) as u8;
-    let cs_p = ((cs_desc >> 47) & 1) != 0;
-    let cs_l = ((cs_desc >> 53) & 1) != 0;
-    let cs_db = ((cs_desc >> 54) & 1) != 0;
-    if !cs_s || (cs_type & 0x8) == 0 || !cs_l || cs_db || cs_dpl > ctx.cpl {
+    if !cs_desc.is_code64() || cs_desc.dpl() > ctx.cpl {
         return Err(X86Exception::general_protection(fault_va, cs_err));
     }
-    if !cs_p {
+    if !cs_desc.is_present() {
         return Err(X86Exception::segment_not_present(fault_va, cs_err));
     }
-    let conforming = (cs_type & 0x4) != 0;
-    let new_cpl = if conforming { ctx.cpl } else { cs_dpl };
-    cs_loaded.seg.selector = (target_cs_sel & 0xfffc) | u16::from(new_cpl);
+    let new_cpl = if cs_desc.is_conforming() {
+        ctx.cpl
+    } else {
+        cs_desc.dpl()
+    };
+    cs_loaded.seg.selector = target_cs.with_rpl(new_cpl).bits();
 
     let old_cpl = ctx.cpl;
     let old_rsp = ctx.gpr[reg::RSP];

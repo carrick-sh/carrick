@@ -380,8 +380,8 @@ impl SoftSegment {
     }
 }
 
-/// Fixed architectural MXCSR mask: DAZ is optional on x86_64 and is not exposed.
-pub const GUEST_MXCSR_MASK: u32 = 0x0000_ffbf;
+/// The bits that MXCSR has. "Denormals are zero", bit 6, came after the first CPUs with SSE. Whatever has 64-bit mode has it.
+pub const GUEST_MXCSR_MASK: u32 = 0x0000_ffff;
 
 /// A CPU locks a cache line. It has 64 bytes in every CPU of x86-64.
 pub(crate) const LINE: usize = 64;
@@ -1666,6 +1666,33 @@ extern "sysv64" fn softcpu_step_complex(ctx: &mut SoftCpuContext, insn_idx: u64)
     }
 }
 
+/// The kernel must have allowed these in CR4. With 32 bits, the others are 0.
+fn step_segment_base(
+    ctx: &mut SoftCpuContext,
+    insn: &Instruction,
+    insn_va: u64,
+) -> Result<(), X86Exception> {
+    if ctx.cr4 & (1 << 16) == 0 {
+        return Err(X86Exception::invalid_opcode(insn_va));
+    }
+    let register = insn.op0_register();
+    let new = read_reg_sized(ctx, register).0;
+    let written = match insn.mnemonic() {
+        Mnemonic::Wrfsbase => ctx.set_fs_base(new),
+        Mnemonic::Wrgsbase => ctx.set_gs_base(new),
+        read => {
+            let base = if read == Mnemonic::Rdfsbase {
+                ctx.fs_base()
+            } else {
+                ctx.gs_base()
+            };
+            write_reg_sized(ctx, register, base);
+            Ok(())
+        }
+    };
+    written.map_err(|_| X86Exception::general_protection(insn_va, 0))
+}
+
 fn step_complex_inner(
     ctx: &mut SoftCpuContext,
     insn: &Instruction,
@@ -1734,6 +1761,9 @@ fn step_complex_inner(
         _ if crate::decode::is_x87(insn) || crate::decode::is_mmx(insn) => {
             let entry = fp_leaf.ok_or_else(|| X86Exception::invalid_opcode(insn_va))?;
             step_x87(ctx, insn, insn_va, entry, x87_opcode)
+        }
+        Mnemonic::Rdfsbase | Mnemonic::Rdgsbase | Mnemonic::Wrfsbase | Mnemonic::Wrgsbase => {
+            step_segment_base(ctx, insn, insn_va)
         }
         Mnemonic::Div => step_div(ctx, insn, insn_va, false),
         Mnemonic::Idiv => step_div(ctx, insn, insn_va, true),
@@ -2409,9 +2439,13 @@ fn step_string_op(
     } else {
         REP_ITERATION_BUDGET
     };
-    let mut completed = 0;
+    let (mut completed, before) = (0, ctx.rflags);
     while !has_rep || ctx.gpr[reg::RCX] != 0 {
         if completed == budget {
+            if kind >= 3 && before & (1 << 8) == 0 && !wrong!(BreakShowsInTheFlags) {
+                // Only the engine takes a break here. If the rest faults, the flags must be those from before all of it.
+                ctx.rflags = before;
+            }
             ctx.rip = insn_va;
             ctx.exit_insn_va = insn_va;
             ctx.exit_reason = EXIT_REASON_RESTART;
@@ -2485,6 +2519,9 @@ fn step_string_op(
         if kind >= 3 && ((insn.has_repe_prefix() && !zf) || (insn.has_repne_prefix() && zf)) {
             break;
         }
+    }
+    if kind >= 3 && wrong!(EndLosesTheFlags) {
+        ctx.rflags = before;
     }
     Ok(())
 }

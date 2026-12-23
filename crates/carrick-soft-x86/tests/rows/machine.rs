@@ -186,11 +186,11 @@ struct Watch {
 pub struct Machine {
     memory: Memory,
 }
-/// Gives this thread its own share of the host's cores, so that no two of a machine's CPUs are ever on the same one. With
-/// fewer cores than `shares` it changes nothing.
+/// Gives this thread its own share of the host's logical CPUs, so that no two of a machine's CPUs are ever on the same one.
+/// If there are fewer than `shares` it changes nothing. Two of them may still be threads of one core.
 ///
-/// The scheduler wouldn't see to it. Beside a load, three threads on one core and two on each other one are as even as it
-/// gets, so it may leave both CPUs on one core for minutes. They never meet then.
+/// The scheduler wouldn't see to it. Beside a load, three threads on one CPU and two on each other one are as even as it
+/// gets, so it may leave both of a machine's on one for minutes. They never meet then.
 fn stay_apart(share: usize, shares: usize) {
     // SAFETY: it's a list of bits, and none of them need be set.
     let [mut all, mut mine]: [libc::cpu_set_t; 2] = unsafe { std::mem::zeroed() };
@@ -198,15 +198,14 @@ fn stay_apart(share: usize, shares: usize) {
     let got = unsafe { libc::sched_getaffinity(0, size_of_val(&all), &raw mut all) };
     assert_eq!(got, 0, "{}", std::io::Error::last_os_error());
     // SAFETY: a set has a bit for each of these.
-    let cores =
-        (0..libc::CPU_SETSIZE as usize).filter(|&core| unsafe { libc::CPU_ISSET(core, &all) });
-    let cores: Vec<usize> = cores.collect();
-    if cores.len() < shares {
+    let host = (0..libc::CPU_SETSIZE as usize).filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &all) });
+    let host: Vec<usize> = host.collect();
+    if host.len() < shares {
         return;
     }
-    for &core in cores.iter().skip(share).step_by(shares) {
+    for &cpu in host.iter().skip(share).step_by(shares) {
         // SAFETY: as above.
-        unsafe { libc::CPU_SET(core, &mut mine) };
+        unsafe { libc::CPU_SET(cpu, &mut mine) };
     }
     // SAFETY: as for asking.
     let set = unsafe { libc::sched_setaffinity(0, size_of_val(&mine), &raw const mine) };
