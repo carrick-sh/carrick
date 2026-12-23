@@ -164,6 +164,8 @@ carrick_wire::mistakes! {
         says "a command waits for a program that has called"];
     /// Nobody waits for the CPU, and each interrupt costs a trip to the scheduler and back all the same.
     GivesWayToNobody => ["carrick-ladder an_interrupt_for_nobody_is_no_switch" says "it gives way to nobody"];
+    /// An interrupt was only for the CPU itself, as for a flush. The program leaves the CPU all the same.
+    GivesWayForNothing => ["carrick-ladder a_switch_for_three_passes" says "switches for 2 * 9,999 passes"];
     /// The control thread goes behind all the programs that are ready.
     CommandsWaitTheirTurn => ["carrick-ladder a_command_gets_a_cpu"
         says "the kernel sleeps, and wants no command"];

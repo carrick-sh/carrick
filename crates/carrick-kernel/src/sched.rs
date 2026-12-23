@@ -40,6 +40,13 @@ pub struct ThisCpu<S: Sys> {
     /// The number of the thread that runs here, for the trace. 0 is none.
     pub(crate) thread: Cell<u64>,
 }
+/// What an interrupt has left in [`CpuHead::pending`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Came {
+    /// It was only for the CPU itself, such as a flush.
+    Nothing,
+    Something,
+}
 impl<S: Sys> ThisCpu<S> {
     pub(crate) fn id(&self) -> CpuId {
         S::A::cpu().id
@@ -78,11 +85,12 @@ impl<S: Sys> ThisCpu<S> {
         // SAFETY: `install` put it there, and it stays.
         unsafe { must(this, "this CPU has no record yet").as_ref() }
     }
-    /// Does all that others want of this CPU, and looks at its clock. Returns the next time that somebody
-    /// here waits for, and has set the alarm to it. So whatever comes from now on is in
+    /// Does all that others want of this CPU, and looks at its clock. Returns whether anything had come, and the
+    /// next time that somebody here waits for. It has set the alarm to that. So whatever comes from now on is in
     /// [`CpuHead::pending`], which ends a program's turn, and an idle CPU's sleep. That goes for an earlier
     /// time too, which a call may set, or an errand.
-    pub(crate) fn catch_up(&self, at: &mut At<'_, Drain>) -> Option<Ticks> {
+    pub(crate) fn catch_up(&self, at: &mut At<'_, Drain>) -> (Came, Option<Ticks>) {
+        let mut any = Came::Nothing;
         loop {
             if wrong!(LooksThenClears) {
                 drain_here::<S>(at);
@@ -90,6 +98,9 @@ impl<S: Sys> ThisCpu<S> {
             }
             // First of all, or we'd lose what comes while we look.
             let came = S::A::cpu().pending.swap(0, SeqCst);
+            if came != 0 {
+                any = Came::Something
+            }
             if came & CpuHead::ALARM != 0 && !wrong!(RungAlarmStaysSet) {
                 self.alarm.set(None); // it's off now, even if it came too early
             }
@@ -105,7 +116,7 @@ impl<S: Sys> ThisCpu<S> {
                 self.alarm.set(first);
                 S::A::alarm(first);
             }
-            return first;
+            return (any, first);
         }
     }
     /// This CPU's user addresses mean `space` from now on.
@@ -689,7 +700,7 @@ impl<A: Arch> Desk<A> {
     fn next(&self, at: &mut At<'_, Drain>, again: Option<NonNull<Seat>>) -> Option<NonNull<Seat>> {
         let id = self.cpu.id();
         loop {
-            let first = self.cpu.catch_up(at);
+            let (_, first) = self.cpu.catch_up(at);
             if again.is_some() {
                 return again;
             }

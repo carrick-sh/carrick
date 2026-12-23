@@ -1,6 +1,7 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
     First, Kernel, Launch, Personality, Process, ThisCpu, ThreadRole, Trouble, drain_here,
+    sched::Came,
     trace::{count, trace},
 };
 use carrick_arch::{Arch, Trap, UserRegs, UserVa};
@@ -281,10 +282,11 @@ impl<'a, S: Sys> Cx<'a, S> {
             }
             Trap::Pending => {
                 let (cpu, mut at) = ThisCpu::<S>::here(&mut self.at);
-                cpu.catch_up(&mut at);
+                let (came, _) = cpu.catch_up(&mut at);
                 // That may have made a thread ready, and each CPU may have a program that never calls. So the
                 // control thread gets a CPU for every command. If the program itself was killed, it leaves.
-                if self.me.word().alive().is_ok() {
+                let gives_way = came == Came::Something || wrong!(GivesWayForNothing);
+                if gives_way && self.me.word().alive().is_ok() {
                     (self.kernel().give_way)(&mut self.at)
                 }
             }
