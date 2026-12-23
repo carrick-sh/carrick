@@ -153,14 +153,14 @@ carrick_wire::mistakes! {
     NoNudge => ["carrick-sync model::threads::many::user_mode"
         says "a thread sleeps for ever"];
     /// `nudge` reads the thread's CPU, and what it has told the thread isn't there yet.
-    NudgeWithoutFence => [
-        "carrick-sync model::threads::many::user_mode"
-            says "a thread sleeps for ever",
-        "carrick-sync model::threads::many::user_mode_on_another_cpu"
-            says "a thread sleeps for ever"];
-    /// A thread comes to a CPU and looks at its word before anybody can know that it's there.
-    MovesWithoutFence => ["carrick-sync model::threads::many::user_mode_on_another_cpu"
+    NudgeWithoutFence => ["carrick-sync model::threads::many::user_mode_on_its_first_turn"
         says "a thread sleeps for ever"];
+    /// A thread comes to a CPU and looks at its word before anybody can know that it's there.
+    MovesWithoutFence => [
+        "carrick-sync model::threads::many::user_mode_on_another_cpu"
+            says "a thread sleeps for ever",
+        "carrick-sync model::threads::many::user_mode_on_its_first_turn"
+            says "a thread sleeps for ever"];
     /// The thread runs before what it was queued for is there. A kernel's `queue`.
     QueueCarriesNothing => [
         "carrick-sync model::threads::many::kill"

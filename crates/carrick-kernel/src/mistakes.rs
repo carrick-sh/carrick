@@ -68,6 +68,15 @@ carrick_wire::mistakes! {
         says "every thread sleeps, and the row isn't over"];
     /// A thread is told something while its program computes, and nobody interrupts its CPU.
     NudgeWakesNobody => ["carrick-ladder a_kill_ends_a_program" says "on 2 CPUs: stuck: "];
+    /// A thread has slept and goes on at another CPU, and nobody hears of it. Its next alert goes to the old one.
+    OnlyItsFirstCpuIsKnown => ["carrick-ladder a_kill_finds_a_program_at_its_new_cpu"
+        says "on 2 CPUs: stuck: "];
+    /// A thread looks whether it has been killed, and only then does what its call has left to do.
+    LooksBeforeItDrains => ["carrick-ladder a_call_ends_its_own_program"
+        says "a killed program goes on"];
+    /// Whoever has just set a time for its CPU goes to sleep at once if a lock is taken.
+    EarlierTimeEndsTheTries => ["carrick-ladder a_call_sets_a_time"
+        says "whoever has set a time doesn't try for a lock"];
     /// Two want to end a process, and the second one says how it has ended.
     TheSecondEndWins => ["carrick-ladder the_first_to_end_a_process_wins"
         says "the first one to end it hasn't won"];
@@ -80,6 +89,9 @@ carrick_wire::mistakes! {
     FailedLoadStaysOpen => ["carrick-ladder a_load_that_fails_ends_the_process"
         says "LEAVE: the last thread left a process that hadn't ended"];
     /// A CPU that wakes goes on, and doesn't ask whether another one is looking at everything.
-    LeavesDuringTheCheck => ["carrick-ladder nobody_leaves_idle_during_the_check"
-        says "a CPU goes on while another one looks at everything"];
+    LeavesDuringTheCheck => [
+        "carrick-ladder nobody_leaves_idle_during_the_check"
+            says "a CPU goes on while another one looks at everything",
+        "carrick-ladder a_late_nudge_waits_for_the_check"
+            says "a CPU goes on while another one looks at everything"];
 }

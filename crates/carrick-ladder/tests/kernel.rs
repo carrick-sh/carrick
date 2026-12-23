@@ -85,8 +85,17 @@ fn a_kill_ends_a_program() {
     passes("a_kill_ends_a_program", 1_000);
 }
 #[test]
-fn a_kill_finds_a_thread_that_moves() {
-    passes("a_kill_finds_a_thread_that_moves", 2_000);
+fn a_kill_finds_a_program_at_its_new_cpu() {
+    let end = passes("a_kill_finds_a_program_at_its_new_cpu", 1_000);
+    println!("it took {} programs", end.out[1]);
+}
+#[test]
+fn killed_programs_leave_the_token() {
+    passes("killed_programs_leave_the_token", 2_000);
+}
+#[test]
+fn a_call_ends_its_own_program() {
+    passes("a_call_ends_its_own_program", 1_000);
 }
 #[test]
 fn the_first_to_end_a_process_wins() {
@@ -121,6 +130,10 @@ fn nobody_leaves_idle_during_the_check() {
         "both alarms rang during the check {} times of 500",
         end.out[1]
     );
+}
+#[test]
+fn a_late_nudge_waits_for_the_check() {
+    passes("a_late_nudge_waits_for_the_check", 500);
 }
 #[test]
 fn the_idle_check_names_a_lost_wake() {
