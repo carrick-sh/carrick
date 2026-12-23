@@ -9,6 +9,7 @@ use carrick_wire::{Atomics, BootRecord, Gpa, bytes_of, wrong};
 use std::{
     any::Any,
     fmt,
+    fs::File,
     panic::resume_unwind,
     path::{Path, PathBuf},
     process::Command,
@@ -74,6 +75,10 @@ pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
     // A test's own program is in `<all of it>/<profile>/deps`.
     let test = std::env::current_exe().expect("this program");
     let all = test.ancestors().nth(3).expect("a target directory");
+    // Cargo takes the file away for a moment, even if nothing is new (seen on a Mac), and other tests ask for theirs
+    // meanwhile. So one at a time, from the build to the read.
+    let turn = File::create(all.join("kernel.lock")).and_then(|file| file.lock().map(|()| file));
+    let _turn = turn.expect("a turn");
     let built = Command::new(env!("CARGO"))
         .args(["build", "--locked", "--profile", profile])
         .args(["--target", target, "--package", package, "--bin", program])
@@ -736,6 +741,19 @@ mod tests {
     };
     use carrick_wire::{ElfNote, KernelNote, PROTOCOL, PersonalityName, RegisterValue};
     use std::num::NonZeroU64;
+
+    /// As the tests of several packages do. On a Mac, Cargo puts the file there anew each time.
+    #[test]
+    fn many_ask_for_a_kernel_at_once() {
+        let kernels = thread::scope(|all| {
+            let asks = || (0..5).map(|_| build_kernel("carrick-bare", "peer"));
+            let each = [(); 8].map(|()| all.spawn(move || asks().collect::<Vec<_>>()));
+            each.map(|one| one.join().expect("a kernel each time"))
+        });
+        let mut kernels = kernels.iter().flatten();
+        let first = kernels.next().expect("some");
+        assert!(kernels.all(|kernel| kernel == first), "not the whole file");
+    }
 
     const MACHINE: Machine = if cfg!(target_arch = "x86_64") {
         Machine::X86_64

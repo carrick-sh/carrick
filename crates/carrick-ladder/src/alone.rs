@@ -16,7 +16,7 @@ pub(crate) const LIMIT: Duration = Duration::from_secs(120);
 /// Runs `test` in a child of this process, and passes if the child does. `name` is the whole name of the
 /// `#[test]` that calls this, which does nothing else.
 pub fn alone(name: &str, test: impl FnOnce()) {
-    if let Some(Ran { how, said }) = in_a_child(name, test) {
+    if let Some(Ran { how, said, .. }) = in_a_child(name, test) {
         assert!(how == How::Passed, "{name} {how}:\n{}", indented(&said))
     }
 }
@@ -25,7 +25,7 @@ pub fn stops(name: &str, why: &str, test: impl FnOnce()) {
     if cfg!(miri) {
         panic!("Miri can't start a process, and this one stops")
     }
-    if let Some(Ran { how, said }) = in_a_child(name, test) {
+    if let Some(Ran { how, said, .. }) = in_a_child(name, test) {
         // The first panic's own. Another CPU's may follow before the process has ended.
         let last_words = said.split("panicked at").nth(1).unwrap_or_default();
         assert!(
