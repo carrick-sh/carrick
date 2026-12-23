@@ -132,7 +132,7 @@ const _: () = {
 #[cfg(target_os = "none")]
 #[used]
 #[unsafe(link_section = ".note.carrick")]
-static NOTE: carrick_wire::ElfNote = leaf::note([carrick_wire::PersonalityName::new("bare"); 4]);
+static NOTE: carrick_wire::ElfNote = leaf::note([carrick_wire::PersonalityName::of(b"bare"); 4]);
 
 /// The guest only runs in a machine of its own.
 #[cfg(not(target_os = "none"))]
