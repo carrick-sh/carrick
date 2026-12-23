@@ -7,6 +7,7 @@ use crate::{
     MemObject, Pool, Space, Stacks, Sys,
     free_list::{FreeList, check_poison, poison},
     heap::{Heap, Room},
+    space::Front,
 };
 use carrick_arch::{Arch, Frame, PAGE};
 use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MaySleep};
@@ -44,6 +45,7 @@ pub struct Memory<S: Sys> {
     pub stacks: Stacks<S>,
     pub(crate) heap: Heap<S>,
     pub(crate) spaces: Pool<Space<S>>,
+    pub(crate) fronts: Pool<Front<S>>,
     #[expect(dead_code, reason = "nothing makes a `MemObject` yet")]
     pub(crate) objects: Pool<MemObject<S>>,
 }
@@ -61,6 +63,7 @@ impl<S: Sys> Memory<S> {
             stacks: Stacks::new(),
             heap: Heap::new(),
             spaces: Pool::new::<S>(),
+            fronts: Pool::new::<S>(),
             objects: Pool::new::<S>(),
         }
     }

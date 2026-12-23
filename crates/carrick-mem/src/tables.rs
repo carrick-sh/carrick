@@ -3,7 +3,11 @@
     clippy::disallowed_types,
     reason = "an entry's partner is the CPU, which reads it at any time"
 )]
-use crate::{Array, Counted, NoMemory, Space, Sys, frames::PageSlot, space::page_of};
+use crate::{
+    Array, Counted, NoMemory, Space, Sys,
+    frames::PageSlot,
+    space::{AT_ONCE, page_of},
+};
 use carrick_arch::{Arch, Entry, Flush, Frame, PAGE, Pages, PteFormat, Rights, UserVa, VaRange};
 use carrick_sync::{At, Law, Level, MaySleep};
 use carrick_wire::{Count, check, index, must, stop, wrong};
@@ -94,10 +98,10 @@ impl<S: Sys> Tables<S> {
         va: UserVa,
         page: &PageSlot<S>,
         to: Rights,
-        spare: &mut Spare<S>,
+        spare: Option<&mut Spare<S>>,
     ) {
         let page = must(page.frame(), "PAGE: an entry for a page that isn't there");
-        let entry = must(self.entry(va, Some(spare)), "every table was made");
+        let entry = must(self.entry(va, spare), "every table was made");
         let old = Pte::<S>::decode(entry.load(Relaxed));
         check(
             old == Entry::Absent,
@@ -185,10 +189,34 @@ impl<S: Sys> Spare<S> {
 pub struct Shootdown<'s, S: Sys> {
     space: &'s Space<S>,
     range: Option<VaRange>,
+    /// Out of the tables and out of their mapping. A CPU may still use them.
+    pages: [PageSlot<S>; AT_ONCE],
+    used: usize,
 }
 impl<'s, S: Sys> Shootdown<'s, S> {
     pub(crate) fn new(space: &'s Space<S>) -> Shootdown<'s, S> {
-        Shootdown { space, range: None }
+        Shootdown {
+            space,
+            range: None,
+            pages: [const { PageSlot::empty() }; AT_ONCE],
+            used: 0,
+        }
+    }
+    /// For so many pages more.
+    pub(crate) fn room(&self) -> usize {
+        AT_ONCE - self.used
+    }
+    /// Keeps `page` until every CPU has flushed. Gives it back if there's no room.
+    pub(crate) fn add(&mut self, page: PageSlot<S>) -> Result<(), PageSlot<S>> {
+        if wrong!(PagesDontWait) {
+            return Ok(());
+        }
+        match self.pages.get_mut(self.used) {
+            Some(place) => *place = page,
+            None => return Err(page),
+        }
+        self.used += 1;
+        Ok(())
     }
     /// Something in `r` has changed. One flush does for all of it.
     fn note(&mut self, r: VaRange) {
@@ -206,13 +234,28 @@ impl<'s, S: Sys> Shootdown<'s, S> {
         let pages = Pages(index((end - start.get()) / PAGE as u64));
         self.range = Some(VaRange { start, pages });
     }
-    /// Flushes, and waits for every CPU. Nobody waits for that while holding a spinlock.
-    pub fn release<H: MaySleep>(self, _: &mut At<'_, H>) {
-        if let Some(range) = self.range {
+    /// Flushes, waits for every CPU, and gives back the pages. Nobody waits for that while holding a
+    /// spinlock.
+    pub fn release<H: MaySleep>(mut self, _: &mut At<'_, H>) {
+        if !wrong!(ShootdownIsDropped) {
+            self.flush()
+        }
+    }
+    fn flush(&mut self) {
+        if let Some(range) = self.range.take() {
             S::count(Count::Flush);
             if !wrong!(ProtectDoesntFlush) {
                 S::A::flush(self.space.root(), range).wait()
             }
         }
+    }
+}
+impl<S: Sys> Drop for Shootdown<'_, S> {
+    /// The pages go after this, with their fields.
+    fn drop(&mut self) {
+        if cfg!(debug_assertions) {
+            check(self.range.is_none(), "PAGE: nobody released a shootdown");
+        }
+        self.flush()
     }
 }
