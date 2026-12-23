@@ -13,8 +13,7 @@ pub fn piped(script: Script) -> LaunchSpec {
     }
 }
 pub fn send(stream: u32, len: u32) -> Request {
-    let (stream, from) = (StreamId(stream), span(0, len));
-    Request::Send { stream, from }
+    send_all(stream, span(0, len))
 }
 /// The kernel asks for its next command in the middle of a script. Its place is behind all that is sent here.
 pub fn next_command() -> Request {

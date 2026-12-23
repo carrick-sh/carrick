@@ -8,13 +8,16 @@
 //!   what was there when the flush began, because it may have looked again at once.
 //! - *An entry that is new* counts once somebody has published it. Until then a CPU may have seen it or not. So
 //!   of those that it meets, the first isn't there, the second is, and so on.
+//! - *A CPU that has found nothing* may have looked long before it says so. So it goes on finding nothing until it has
+//!   a barrier of its own, though another CPU has published the entry meanwhile: an Arm CPU without FEAT_ETS2 may
+//!   do that. Entering a program is a barrier, and so are a flush and `publish_entries`.
 //!
 //! So a flush that is missing, that begins too early, or that nobody waits for, always shows. What a real CPU
 //! may do as well, and this one never does: forget an entry by itself.
 //!
 //! For all that there's a copy of the tables beside RAM, which has what a CPU finds. And a program runs what was
 //! in its frame when somebody last published that as code.
-use super::{FakeCpu, here, machine};
+use super::{here, machine, place};
 use carrick_arch::*;
 use carrick_machine::GuestRam;
 use carrick_wire::{Racy, check, index, wrong};
@@ -110,6 +113,7 @@ impl Drop for FakeRoot {
             assert!(gone, "a space goes while CPU {} uses it", cpu.head.id.0);
             user.known.retain(|(space, _), _| *space != self.space);
             user.nothing.retain(|(space, _)| *space != self.space);
+            user.looked.retain(|(space, _)| *space != self.space);
         }
     }
 }
@@ -153,7 +157,7 @@ impl Spaces {
 /// Where a table is.
 fn in_ram(table: Frame) -> &'static [AtomicU64; ENTRIES] {
     // SAFETY: a whole frame, there for ever, and all uses of an entry are atomic.
-    unsafe { FakeCpu::window(table).cast().as_ref() }
+    unsafe { place(table).cast().as_ref() }
 }
 /// Where its copy is.
 fn as_found(table: Frame) -> &'static [AtomicU64; ENTRIES] {
@@ -162,7 +166,7 @@ fn as_found(table: Frame) -> &'static [AtomicU64; ENTRIES] {
 }
 /// `frame`'s place in what is as long as RAM.
 fn beside(area: &GuestRam, frame: Frame) -> NonNull<u8> {
-    let at = FakeCpu::window(frame).addr().get() - machine().ram().mapping().0.addr().get();
+    let at = place(frame).addr().get() - machine().ram().mapping().0.addr().get();
     // SAFETY: as long as RAM, where the frame is.
     unsafe { area.mapping().0.add(at) }
 }
@@ -232,6 +236,8 @@ pub(super) struct User {
     known: HashMap<(SpaceId, Page), (Frame, Rights)>,
     /// Where it has found nothing. It goes on like that until somebody publishes what is there.
     nothing: HashSet<(SpaceId, Page)>,
+    /// The same, since its last barrier.
+    looked: HashSet<(SpaceId, Page)>,
     /// The last entry that it met before anybody had published it wasn't there. The next one is.
     refused: bool,
 }
@@ -261,12 +267,16 @@ impl User {
         let found = match look_up(first, which.1, as_found) {
             _ if wrong!(NothingIsRemembered) => now(),
             _ if wrong!(NobodyLooksAhead) => now(),
+            Some(_) if self.looked.contains(&which) && !wrong!(NobodyNeedsABarrier) => None,
             Some(found) => Some(found),
             None => self.too_early(which, now()),
         };
         match found {
             Some(found) => drop(self.known.insert(which, found)),
-            None => drop(self.nothing.insert(which)),
+            None => {
+                self.nothing.insert(which);
+                self.looked.insert(which);
+            }
         }
         found
     }
@@ -300,7 +310,7 @@ pub(super) fn reach<R>(
     let start = if access == Access::Execute && !wrong!(NewCodeRunsAtOnce) {
         beside(machine.code(), frame)
     } else {
-        FakeCpu::window(frame)
+        place(frame)
     };
     let _until_the_end = (!wrong!(ThePageIsLetGoTooEarly)).then_some(user);
     if machine.dawdles.load(Relaxed) {
@@ -343,6 +353,7 @@ pub(super) unsafe fn activate(root: &FakeRoot) {
         space.expect("it has a root").used = true;
         root.used.store(true, Relaxed)
     }
+    barrier();
     lock(machine().cpu(here())).active = Some((root.table, root.space))
 }
 pub(super) fn activate_kernel() {
@@ -400,6 +411,7 @@ impl Flush for FakeFlush {
             }
         }
         drop(spaces);
+        barrier();
         // Only now, or a CPU could find the old entry once more. And whatever one was doing with that is over
         // once we have had its lock.
         for cpu in &machine().cpus {
@@ -424,13 +436,18 @@ pub(super) unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize {
 /// Whoever looks after this sees what we did before. Two CPUs that publish hear of each other too, which is
 /// more than they may count on.
 pub(super) fn publish_entries() {
-    spaces().publish()
+    spaces().publish();
+    barrier()
+}
+/// Whatever this CPU does from now on, it looks for the entry again.
+pub(super) fn barrier() {
+    lock(machine().cpu(here())).looked.clear()
 }
 /// Whoever runs it finds out in the page table, and that orders the two.
 pub(super) fn publish_code(frame: Frame) {
     // SAFETY: a whole frame each, there for ever, and nobody has a reference to plain bytes in them.
     let page = |at| unsafe { Racy::new(at, PAGE) };
-    page(FakeCpu::window(frame)).move_to(&page(beside(machine().code(), frame)))
+    page(place(frame)).move_to(&page(beside(machine().code(), frame)))
 }
 /// # Safety
 /// As [`Arch::write_user`].

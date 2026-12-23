@@ -405,11 +405,11 @@ impl<S: Sys> Space<S> {
     pub fn map(&self, at: &mut At<Top>, me: &Current<S>, m: NewMapping<S>) -> Result<UserVa, MapError>;  // if one of the three fails, nothing has changed
     pub fn unmap(&self, at: &mut At<Top>, me: &Current<S>, range: VaRange) -> Result<(), MapError>;
     pub fn protect(&self, at: &mut At<Top>, me: &Current<S>, range: VaRange, to: Option<Rights>) -> Result<(), MapError>;
-    pub fn duplicate(&self, at: &mut At<Top>, me: &Current<S>) -> Result<Ref<Space<S>>, NoFork>;  // child tables empty
+    pub fn duplicate(&self, at: &mut At<Top>, me: &Current<S>) -> Result<Ref<Space<S>>, NoFork>;  // child tables empty. If it fails, no program sees a difference
     pub fn resolve<H: MayWaitForever>(&self, at: &mut At<H>, me: &Current<S>, va: UserVa, k: Access) -> Result<(), AccessError>;
 }
 /// The only way kernel code touches user memory.
-pub struct Transfer<'s, S: Sys> { space: &'s Space<S>, left: UserRange, done: usize, spare: Option<Counted<S>> }
+pub struct Transfer<'s, S: Sys> { space: &'s Space<S>, left: UserRange, done: usize }
 impl<S: Sys> Transfer<'_, S> {
     pub fn put<H: MayWaitForever>(&mut self, at: &mut At<H>, me: &Current<S>, from: &Racy<'_>) -> Result<(), AccessError>;
     pub fn get<H: MayWaitForever>(&mut self, at: &mut At<H>, me: &Current<S>, to: &Racy<'_>) -> Result<(), AccessError>;
@@ -433,8 +433,10 @@ impl<S: Sys> Shootdown<'_, S> { pub fn release<H: MaySleep>(&mut self, at: &mut 
 - **It is released where a thread may sleep,** although nothing sleeps there. Waiting for a flush gives up no CPU: it takes microseconds, and interrupts stay on, so two CPUs that wait for each other both answer. Under a spinlock it doesn't build, because everybody else would wait too. At a drain point it doesn't build either, and nobody needs it there.
 - **An object ends in `Pooled::last`,** at a drain point, with a token. Rust's `Drop` gets none, so it couldn't tell a pipe's readers that the last writer has gone.
 - **A long array needs frames that lie side by side,** because the kernel sees RAM at one fixed distance. The allocator hands out runs of 1, 2, 4 and so on up to 512 frames. If none is free, that's `NoMemory`, like any other.
-- **A copy tries the CPU's own copy instruction once,** if its space is the active one. If the page is refused, `resolve` makes it present and copies in that same hold, so a fork can't get in between. In slice 1 every page is there, except while another mapping takes its place. So the copy tries the rest once more while no mapping can change, and what is refused then is the program's mistake. After a fork that is no longer so. Slice 2's F2 lets a refused copy call `resolve` and try again, and 2.1 then copies in the same hold.
+- **A copy tries the CPU's own copy instruction once,** if its space is the active one. If the page is refused, `resolve` makes it present and copies in that same hold, so a fork can't get in between. In slice 1 every page is there, except while another mapping takes its place. So the copy tries the rest once more while no mapping can change, and what is refused then is the program's mistake. After a fork that is no longer so. So since slice 2 a refused copy repairs that one page, and the CPU copies up to its end in the same hold. If the CPU still refuses then, the kernel is wrong and stops (PAGE).
 - **Every change to an entry that was there needs a flush,** also one that only adds a right. A CPU may still have the old entry and refuse what is allowed now. Intel's manual and Arm's guide both say so (`SLICES.md` T3b).
+- **Who may write to a page is decided where its entry is written,** and nowhere else: never while anybody else has the page, whatever rights the mapping has. A mapping's rights and a page's owners change at different times, so `map`, `protect`, `duplicate` and a repair all go through `Tables::fill` and `Tables::change`, which ask. (In the old carrick a child's `mprotect` opened its parent's page, #3121.)
+- **A write to a shared page copies it.** With the layout lock held alone: take the memory, copy, take the old entry out, flush, fill in the new page. If it's the last one that has the page, it keeps it, and there is nothing to copy. Whoever looks how many have a page acquires what they released, so the last one also sees all that they did there.
 - **Page tables are a cache** of the page maps. An entry never goes from one page straight to another. Table pages are freed only when the space dies.
 - **Every frame is zeroed before it's handed out,** because it may hold somebody else's data. Frames are handed out densely, so that the host can back them with 2 MiB pages.
 - **A mapping's private pages are never split.** `munmap` or `mprotect` in the middle makes two mappings with offsets into one set, and a fork copies each set once. The pages that `munmap` takes out are freed at once, and the set itself with its last mapping.
@@ -528,7 +530,7 @@ pub struct Launch { pub personality: PersonalityName, pub payload: Bytes, pub st
 /// Each says only what it needs, so a slot that says more is malformed. Slice 8 adds addresses, `Accept` and options.
 pub enum Request {
     Open { stream: StreamId, offer: Offer },          Close { stream: StreamId },
-    Recv { stream: StreamId, into: Span },            Send { stream: StreamId, from: Span },
+    Recv { stream: StreamId, into: Span },            Send { stream: StreamId, ring: Span, first: u64 },
     NextCommand { into: Span },                       Report { job: JobId, news: News },
 }
 pub struct Reply { pub count: u64, pub error: Option<HostError> }  // how much happened, and why it stopped
@@ -553,6 +555,19 @@ pub(crate) struct ReplyTo { /* slot, CPU, link */ }  // dropped unanswered, it a
 *(`Channel` is slice 1. The code has a `Stream` that waits at its own gate. Such an object never ends by itself, so its owner has to be told that the last user has gone.)*
 
 **Slots have fixed owners.** The control thread has slots 0 and 1. Stream *n* has 2+3n, 3+3n and 4+3n, for receiving, sending and control. So nothing ever waits for a slot, nobody hands them out, and a machine can have 5,460 streams. Slice 9 takes its slots from the top, 64 for each folder, so that one dead folder can't stop another.
+
+**A stream holds 64 KiB,** as a pipe of Linux does (pipe(7)). With one page, a program that writes short lines is asleep far more often than it need be (#4570). The bytes lie in neighbouring frames, so one `Send` can carry all of them. If the memory is in pieces, the stream gets the longest run there is, down to one page, and its size is the length of that run. So a launch never fails for want of neighbours. **But its streams take their frames first,** 128 KiB for two outputs if that is there, and leave nothing for the rest of the launch. A small program starts with 13 free frames if they lie apart, and may need up to 43 if they lie side by side. So shortly before the memory runs out, a launch is refused that would work with shorter streams.
+
+**The host looks again before it answers what goes into a pipe.** An answer costs the kernel an interrupt, and then a trip to ask for what the program has written meanwhile. On bare metal and on an M4 there nearly always was something (#4570). So a `Send` names the stream's whole ring and the number of its first byte, and one word of the slot says how many bytes the stream has had in all. The kernel raises that word as the program writes, and the host reads it again after each write.
+
+- **It answers as soon as nothing more is there.** So a single line is answered as early as before.
+- **It never waits for a reader while the kernel hasn't heard of what has gone.** That may have been a program's last line. If something else fills the pipe behind it, for example a child, the program's end would never be reported. So the host answers when a pipe is full, and only a request of which nothing has gone waits.
+- **It looks no further once half a ring has gone.** Whoever waits for room gets that only with an answer, so this one comes earlier. The last piece may still be nearly a whole ring. A correct kernel gets no room before the answer, so its turn never has more than one ring. For a kernel that lies, this is the limit.
+- **It answers after 1,024 looks too.** Or a program that writes one byte at a time, just as fast as the host takes them, would get 32,768 writes before anybody else has a turn. On an M4 a turn had about 160 on average, so there this hardly ever ends one.
+- **Only our own pipes are looked at again.** A write to what the embedder lent may hang, and nobody knows before. So that is one write for each answer.
+- **The word is no authority.** If it says that more has come than the ring holds, or less than the host has taken, the machine ends, at the first look and at every later one. The kernel accepts an answer only for bytes that it has.
+- **Nothing is lost between the last look and the answer.** Whatever comes then waits in the ring, and the kernel asks for it when it has the answer.
+- **What it costs: the embedder reads more often, and less each time.** For 4 million short lines, that was 1.6 times as often on an M4 with 2 CPUs, 3 to 4 times on bare-metal x86-64 with 2 CPUs, and 20 times on a VM inside a VM. On the M4, the time fell from 1.45 to 0.53 s all the same, and the CPU time by half, the reader's included. To look again only from 4 KiB on kept the reads few, and showed no clear gain (#4570).
 
 **The outbox is a ring in RAM,** and only `ring` decides whether an exit is needed. It rings by exiting, which is level with KVM's own doorbell and works the same on both machines.
 
@@ -809,7 +824,7 @@ The counts beyond slice 1 are my predictions. The builder who first measures one
 **Slice 2. Children.**
 - *The plan* is `SLICE2.md`.
 - *Built:* faults, copy-on-write, `duplicate`, fork's commit, `execve` of a program that came with the launch (`narrow`, `commit_space`, `reopen`), families, `wait4`, pipes, collections that can fail, address-space rollover, "not yet" injection.
-- *A refusal can be out of date.* As soon as two threads share a space, one can touch a page that the other has just mapped, and an Arm CPU without FEAT_ETS2 (`ID_AA64MMFR1_EL1.ETS` below 2) may refuse it (D4.3). So if the mapping allows the access and the entry is there, `resolve` changes nothing and returns `Ok`, and the program tries again. The refusal took the CPU into the kernel, so its next look finds the entry. Sources: arXiv 2203.00642, which quotes the Arm manual's D5.2.5, and arXiv 2412.15140. **A copy's second try has no such entry between:** `Transfer` takes the layout lock and tries again at once, so the CPU may still go by what it saw before. It needs a barrier after the lock. Nobody has seen this. It comes from reading (#4530).
+- *A refusal can be out of date.* As soon as two threads share a space, one can touch a page that the other has just mapped, and an Arm CPU without FEAT_ETS2 (`ID_AA64MMFR1_EL1.ETS` below 2) may refuse it (D4.3). So if the mapping allows the access and the entry is there, `resolve` changes nothing and returns `Ok`, and the program tries again. The refusal took the CPU into the kernel, so its next look finds the entry. Sources: the Arm manual (DDI 0487N.a, D8.2.6.1, R_NNFPF) promises the order only with FEAT_ETS2; arXiv 2203.00642 and arXiv 2412.15140. **The kernel's own copy has no such entry between:** it takes the layout lock and goes on at once, so the CPU may still go by what it saw before. So `resolve` has a barrier there, `publish_entries`, when another CPU has already repaired the page. No real CPU has shown this. It comes from reading (#4530), and the fake CPU does it on purpose (`ACopyGoesOnWithoutABarrier`).
 - *For ordinary static programs:* the x86-64 ones are position-independent (`static-pie`), so the loader picks their place. The first stack tells them where their program headers are (`AT_PHDR`, `AT_PHENT`, `AT_PHNUM`), or they crash before `main`. They have about 440 KB, so the control thread's buffer grows from 64 KiB to 2 MiB, the longest run of frames.
 - *Descriptor 0* is there and open: the null device, which slice 3 then also finds at `/dev/null`. Without it, Rust's start-up calls `open`, which is slice 3's.
 - *Process 1* is the program that was launched, in a container of its own, as with `docker run`. Orphans go to it. A signal from inside its container reaches it only if it has a handler, SIGKILL included, so in this slice none does (pid_namespaces(7)).
