@@ -36,6 +36,10 @@ fn a_page_comes_at_the_first_touch() {
     passes("a_page_comes_at_the_first_touch", 200);
 }
 #[test]
+fn two_cpus_touch_one_new_page() {
+    passes("two_cpus_touch_one_new_page", 5_000);
+}
+#[test]
 fn a_large_mapping_costs_nothing() {
     passes("a_large_mapping_costs_nothing", 200);
 }

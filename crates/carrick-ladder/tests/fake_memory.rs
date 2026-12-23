@@ -113,6 +113,7 @@ mod rows {
         a_right_that_is_added_works_at_once: 1_000;
         a_space_gives_back_every_frame: 3;
         a_page_comes_at_the_first_touch: 5;
+        two_cpus_touch_one_new_page: 100;
         a_large_mapping_costs_nothing: 5;
         memory_runs_out_at_a_touch: 2;
         a_transfer_stops_at_a_hole: 200;
@@ -142,6 +143,10 @@ mod rows {
         a_reader_never_sees_the_old_page: 100;
         parent_and_child_write_at_once: 100;
         a_copy_finds_what_another_cpu_has_mapped: 100;
+        a_child_touches_what_its_parent_never_had: 20;
+        parent_and_child_touch_a_new_page_at_once: 100;
+        a_fork_in_the_middle_of_a_touch: 100;
+        a_touch_waits_for_a_fork: 100;
     }
     #[test]
     fn an_old_page_goes_after_the_flush() {

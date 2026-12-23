@@ -434,9 +434,11 @@ fn with_page<H: MayWaitForever, R>(&self, at: &mut At<'_, H>, me: &Current<'_, S
 
 - **The same path reaches a space that isn't active.** `control_copy_into_another_space`, which expected the kernel to stop there, is now the ordinary test `a_copy_into_another_space`.
 - **No memory for a page ends the program** that needed it, with `How::OutOfMemory` (section 4, item 6).
-- **What could never be there all at once isn't begun.** One writable private mapping that is larger than all of the machine's memory is refused, as `NoMemory`. Real Linux 7.0 does so: it refuses to start a program with 4,000 GB of zeros on a machine with less, and starts one with 1 GB *(record)*. The loader has this rule, and not `Space::map`, because it's Linux's. A smaller program may start, and may end later as `OutOfMemory`. (Decided on 2026-12-23, in the review of #4679.)
+- **What could never be there all at once isn't begun.** One writable private mapping that is larger than all of the machine's memory is refused, as `NoMemory`. Real Linux 7.0 does so: it refuses to start a program with 4,000 GB of zeros on a machine with less, and starts one with 1 GB *(record)*. What nobody can write to has no limit, there or here (#4701, fact 2). The loader has this rule, and not `Space::map`, because it's Linux's. A smaller program may start, and may end later as `OutOfMemory`. (Decided on 2026-12-23, in the review of #4679.)
 
-*Tests:* `a_page_comes_at_the_first_touch` (counted), `a_large_mapping_costs_nothing`, `a_copy_into_an_untouched_page`, `a_copy_beside_a_fork`, `a_copy_beside_an_unmap`, `a_copy_into_another_space`, `memory_runs_out_at_a_touch`. *Planted:* `TouchTakesTwoFrames`, `ZerosNotPublished`, `StartsWhatNeverFits`, `RepairForgetsTheRest`. Two of the plan's names were there already: `FreshPageNotZeroed` is `FrameNotZeroed`, because only `Frames` zeroes, and `HeldCopyLetsGo` (the lock opens between the repair and the bytes) is F2's `RepairLetsGoBeforeTheBytes`.
+*Where it meets a fork:* rows 21 to 23 of section 5, and row 24 for two touches. A fork and a touch both hold the list alone. So a fork can only come between two rounds of a touch, and a touch never comes into a fork.
+
+*Tests:* `a_page_comes_at_the_first_touch` (counted), `a_large_mapping_costs_nothing`, `a_copy_into_an_untouched_page`, `a_copy_beside_a_fork`, `a_copy_beside_an_unmap`, `a_copy_into_another_space`, `memory_runs_out_at_a_touch`, `a_program_too_big_for_memory_is_not_started`, and the five of section 5. *Planted:* `TouchTakesTwoFrames`, `ZerosNotPublished`, `StartsWhatNeverFits`, `RefusesWhatIsOnlyRead`, `AStackAlwaysFits`, `ATouchLooksOnce`, `AnUntouchedSetGoesToBoth`, `AForkFlushesAlone`, `RepairForgetsTheRest`. Two of the plan's names were there already: `FreshPageNotZeroed` is `FrameNotZeroed`, because only `Frames` zeroes, and `HeldCopyLetsGo` (the lock opens between the repair and the bytes) is F2's `RepairLetsGoBeforeTheBytes`.
 
 *Yardstick, together with 2.2 and 2.4:* `mmapzerofill`, `mmapreuse`, `mmapanonreuse`, `mmaprecl`, `mmapcage`, `pagetablegrow`, `bigallocfree`, and our `untouched`.
 
@@ -683,6 +685,10 @@ With one kernel lock, each lock hold is one step. What can go wrong lies between
 | **18** | The last writer closes as the reader falls asleep | The reader wakes and finds the end | Fake, Real: 2.5. The close is an errand on the *writer's* CPU |
 | **19** | A signal at each moment of a blocked call | It is heard at once | `carrick-sync`'s models have the wait. Real: 2.7 |
 | **20** | A signal to a group beside a fork | Parent and child both get it, or it came before the fork | **Model,** with 9. Real: 2.7 |
+| **21** | Parent and child touch a page that nobody had before the fork, one after the other or both at once | Each gets a page of its own, and it's all zeros | Fake, Real: 2.1, `a_child_touches_what_its_parent_never_had` and `parent_and_child_touch_a_new_page_at_once` |
+| **22** | A fork in the middle of a touch: another CPU has a frame for the page, and holds nothing | The touch looks again. If somebody else brought the page meanwhile and the child has it too, a write copies it into the frame that is there. If the page isn't needed any more, the frame goes back | Fake, Real: 2.1, `a_fork_in_the_middle_of_a_touch` |
+| **23** | A touch while a fork is about to flush | It waits. The fork holds the list from its first look at the pages until the child has them all. A new page in between would be in no block of the child's | Fake, Real: 2.1, `a_touch_waits_for_a_fork` |
+| **24** | Two CPUs touch one new page | One page, and both writes are in it | Fake, Real: 2.1, `two_cpus_touch_one_new_page` |
 
 **One new model, `families`,** covers 9, 10, 14, 16 and 20. It runs the shipped `commit`, `end` and family code over loom's platform, with small numbers: three processes, one fork, one exit, one kill. If the shipped code can't run there because it needs memory, the steps go behind a small trait, as the ring's did.
 

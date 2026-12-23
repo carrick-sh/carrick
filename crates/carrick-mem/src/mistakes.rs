@@ -91,6 +91,9 @@ carrick_wire::mistakes! {
     /// A CPU refuses a page that another one has mapped meanwhile, and the kernel takes that for the program's mistake.
     StaleRefusalIsAFault => ["carrick-ladder a_page_mapped_just_now"
         says "a refusal that is out of date isn't the program's mistake"];
+    /// Whoever has taken a frame for a page puts it there, and doesn't look what came meanwhile.
+    ATouchLooksOnce => ["carrick-ladder rows::two_cpus_touch_one_new_page" says "a write got lost",
+        "carrick-ladder rows::a_fork_in_the_middle_of_a_touch" says "a write got lost"];
     /// The first touch of a page takes a frame that nobody needs. It comes back, so nothing is lost but time.
     TouchTakesTwoFrames => ["carrick-ladder rows::a_page_comes_at_the_first_touch"
         says "a page, a block and three tables"];
@@ -116,6 +119,14 @@ carrick_wire::mistakes! {
     /// A mapping gets rights in a child that has no page tables there yet, and the kernel counts on them.
     AMappingHasItsTables => ["carrick-ladder rows::a_child_opens_what_it_never_touched"
         says "every table was made"];
+    /// Nobody has touched anything in a mapping, so a fork finds nothing to copy and gives the child the same set.
+    AnUntouchedSetGoesToBoth => ["carrick-ladder rows::a_child_touches_what_its_parent_never_had"
+            says "one of them sees what the other wrote",
+        "carrick-ladder rows::parent_and_child_touch_a_new_page_at_once"
+            says "one of them sees what the other wrote"];
+    /// A fork lets go of the mappings while the CPUs flush, and takes them again to share the pages.
+    AForkFlushesAlone => ["carrick-ladder rows::a_touch_waits_for_a_fork"
+        says "a touch begins when a fork is about to flush"];
     /// Each part of a mapping that was cut gets a copy of all its pages.
     ForkCopiesASetTwice => ["carrick-ladder rows::a_cut_mapping_forks_its_pages_once"
         says "frames for a set in three parts"];

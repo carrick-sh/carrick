@@ -8,6 +8,7 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("a_right_that_is_added_works_at_once"),
     each_cpu("a_space_gives_back_every_frame"),
     each_cpu("a_page_comes_at_the_first_touch"),
+    each_cpu("two_cpus_touch_one_new_page"),
     each_cpu("a_large_mapping_costs_nothing"),
     each_cpu("memory_runs_out_at_a_touch"),
     each_cpu("a_transfer_stops_at_a_hole"),

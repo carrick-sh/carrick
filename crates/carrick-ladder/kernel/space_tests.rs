@@ -30,6 +30,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_right_that_is_added_works_at_once" => a_right_that_is_added_works_at_once(cx),
         "a_space_gives_back_every_frame" => a_space_gives_back_every_frame(cx),
         "a_page_comes_at_the_first_touch" => a_page_comes_at_the_first_touch(cx),
+        "two_cpus_touch_one_new_page" => two_cpus_touch_one_new_page(cx),
         "a_large_mapping_costs_nothing" => a_large_mapping_costs_nothing(cx),
         "memory_runs_out_at_a_touch" => memory_runs_out_at_a_touch(cx),
         "a_transfer_stops_at_a_hole" => a_transfer_stops_at_a_hole(cx),
@@ -496,6 +497,49 @@ pub fn a_page_comes_at_the_first_touch(cx: &mut Cx) {
             assert_eq!(wrote, [0, 0], "the page is there already")
         }
     })
+}
+/// Two threads of one program touch a new page. The second comes when the first has found nothing there and has a frame
+/// for it, and is done before the first goes on. There is one page, both have written to it, and what the first one took
+/// for nothing goes back.
+pub fn two_cpus_touch_one_new_page(cx: &mut Cx) {
+    static BOTH: Meeting = Meeting::new("two CPUs touch one new page");
+    let mut stays = (cx.cpu.0 == 0).then(|| BOTH.stays(cx.rounds()));
+    let mut comes = (cx.cpu.0 == 1).then(|| BOTH.comes(cx.rounds()));
+    for _ in 0..cx.rounds() {
+        let space = Active::shared(cx);
+        let at = 1 << 21;
+        if stays.is_some() {
+            map(cx, &space, Some(va(at)), 1, WRITE).expect("room");
+        }
+        cx.meet();
+        if let Some(both) = &mut stays {
+            let has_a_frame = Place::Counts(Count::FrameOut);
+            OneEach::during(
+                has_a_frame,
+                || both.stay(),
+                || put(cx, &space, at, &mut [1]),
+            )
+            .expect("it may be written")
+        } else if let Some(both) = &mut comes {
+            both.wait();
+            put(cx, &space, at + 1, &mut [2]).expect("it may be written");
+            both.come()
+        }
+        cx.meet();
+        let mut was = [9; 4];
+        get(cx, &space, at, &mut was).expect("it may be read");
+        assert_eq!(was, [1, 2, 0, 0], "a write got lost");
+        cx.drain();
+        cx.meet();
+        // The space's first table, a page, a block and three tables.
+        let has = out(Count::FrameOut, Count::FrameBack);
+        assert_eq!(has, 1 + 5, "frames for one page");
+        cx.meet();
+        drop(space);
+        cx.drain();
+        cx.meet();
+        cx.round_done()
+    }
 }
 /// Whatever is done with a terabyte that nobody has touched takes no frame and no flush, and no time that depends on
 /// its length. If one page of it was touched, it costs what one page does.

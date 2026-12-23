@@ -70,7 +70,7 @@ fn put_part<S: Sys>(
 ) -> Result<(), StartError> {
     // A writable part that could never be there all at once isn't begun, as on Linux. What is smaller may start, and may
     // find no memory later.
-    let writes = part.rights.is_some_and(|rights| rights.write);
+    let writes = part.rights.is_some_and(|rights| rights.write) || wrong!(RefusesWhatIsOnlyRead);
     let too_big = part.pages.pages.0 > S::memory().frames.all().0;
     if writes && too_big && !wrong!(StartsWhatNeverFits) {
         return Err(StartError::NoMemory);
@@ -110,6 +110,9 @@ where
     let len = stack.len();
     let pages = len.checked_add(ROOM).map(|all| Pages(all.div_ceil(PAGE)));
     let range = pages.and_then(|pages| hole(program, pages));
+    if wrong!(AStackAlwaysFits) {
+        must(range, "there is always room for a stack");
+    }
     let range = range.ok_or(StartError::NoMemory)?;
     map(space, at, me, range)?;
     let sp = range.end().checked_sub(len as u64);

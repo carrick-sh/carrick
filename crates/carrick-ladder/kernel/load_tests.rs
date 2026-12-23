@@ -391,15 +391,20 @@ fn a_program_too_big_for_memory_is_not_started(cx: &mut Cx) {
 /// they are only addresses, and come when they are touched. What the loader writes needs memory at once.
 fn run_out(cx: &mut Cx) {
     const FAR: u64 = 1 << 32;
-    let sized = |pages: usize| Made::new(CODE_AT, PUSHES, &[memory(FAR, (pages * PAGE) as u64)]);
-    let load = |cx: &mut Cx, space: &Space, pages: usize| {
+    let zeros = |pages: usize| memory(FAR, (pages * PAGE) as u64);
+    let only_read = |part: Segment| Segment {
+        flags: SegmentFlags::READ,
+        ..part
+    };
+    let load_with = |cx: &mut Cx, space: &Space, part: Segment| {
         let mut buffer = [0; SMALL];
-        let made = sized(pages);
+        let made = Made::new(CODE_AT, PUSHES, &[part]);
         let len = Payload::write(Features::default(), &[c"p"], &[], made.file(), &mut buffer)
             .expect("room");
         let payload = Payload::read(&buffer[..len]).expect("we wrote it");
         place(space, &mut cx.at, &cx.me, &payload, RANDOM).map(drop)
     };
+    let load = |cx: &mut Cx, space: &Space, pages: usize| load_with(cx, space, zeros(pages));
     let all = (UserVa::END - FAR) as usize / PAGE;
     let Pages(most) = OneEach::memory().frames.all();
     // The heap keeps its own pages, so it gets them before anything is counted.
@@ -431,15 +436,24 @@ fn run_out(cx: &mut Cx) {
         cx.drain();
         assert_eq!(free_frames(cx), free, "it kept something");
     }
-    // Its parts take all there is, and leave no room for a stack.
+    // Nobody can fill what may only be read. So that can be as large as there are addresses, as on Linux.
+    for pages in [most + 1, all / 2] {
+        let space = Active::own(cx);
+        let done = load_with(cx, &space, only_read(zeros(pages)));
+        assert_eq!(done, Ok(()), "{pages} that can only be read");
+        drop(space);
+        cx.drain();
+        assert_eq!(free_frames(cx), free, "it kept something");
+    }
+    // But if its parts have all addresses, there is no room for a stack.
     let lowest = UserVa::LOWEST.get();
     let after = CODE_AT + PAGE as u64;
     let all = [
-        memory(lowest, CODE_AT - lowest),
-        memory(after, UserVa::END - after),
+        only_read(memory(lowest, CODE_AT - lowest)),
+        only_read(memory(after, UserVa::END - after)),
     ];
     let (space, none) = start(cx, &[c"p"], &[], Made::new(CODE_AT, PUSHES, &all).file());
-    assert_eq!(none, Err(StartError::NoMemory));
+    assert_eq!(none, Err(StartError::NoMemory), "no room for a stack");
     drop(space);
     cx.drain();
     assert_eq!(free_frames(cx), free, "it kept something");

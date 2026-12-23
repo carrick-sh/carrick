@@ -216,7 +216,11 @@ impl<S: Sys> Layout<S> {
             let holds = match &mapping.holds {
                 Holds::Nothing => Holds::Nothing,
                 Holds::Private { front, first } => Holds::Private {
-                    front: Layout::set_like(at, front, &mut sets)?,
+                    front: if wrong!(AnUntouchedSetGoesToBoth) && front.is_untouched(at) {
+                        front.clone()
+                    } else {
+                        Layout::set_like(at, front, &mut sets)?
+                    },
                     first: *first,
                 },
             };
@@ -424,6 +428,10 @@ impl<S: Sys> Front<S> {
         let blocks = Map::new();
         let slots = Locked::new(Slots { blocks });
         Ref::new(at, &S::memory().fronts, Front { slots })
+    }
+    /// Nobody has touched any page of it.
+    fn is_untouched(&self, at: &mut At<'_, LayoutL>) -> bool {
+        (self.slots).with(at, |slots, _| slots.block_from(BlockNr(0)).is_none())
     }
     /// Its pages are those of `new` too from now on, which has none yet. Nobody may write to any of them any more,
     /// and every CPU knows.
@@ -816,8 +824,14 @@ impl<S: Sys> Space<S> {
         me: &Current<'_, S>,
     ) -> Result<Ref<Space<S>>, NoFork> {
         let new = Space::new(at)?;
+        #[cfg(carrick_planted)]
+        if wrong!(AForkFlushesAlone) {
+            let theirs = self.share_in_two_holds(at, me)?;
+            new.layout.write(at, me, |layout, _| *layout = theirs);
+            return Ok(new);
+        }
         // Alone, until every CPU has flushed. A second fork would find nothing to flush, and share pages that a CPU may
-        // still write to.
+        // still write to. And whoever touched a new page in between would bring a block that the child hasn't got.
         let theirs = if wrong!(ForksGoTogether) {
             self.layout
                 .read(at, me, |layout, at| self.share_all(at, me, layout))
@@ -828,6 +842,34 @@ impl<S: Sys> Space<S> {
         // Nobody else has it yet.
         new.layout.write(at, me, |layout, _| *layout = theirs);
         Ok(new)
+    }
+    /// As [`share_all`](Space::share_all), but the list is let go while the CPUs flush. Only for mappings that nobody
+    /// has cut.
+    #[cfg(carrick_planted)]
+    fn share_in_two_holds(
+        &self,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+    ) -> Result<Layout<S>, NoFork> {
+        let mut old = Shootdown::new(self);
+        let theirs = self.layout.write(at, me, |layout, at| {
+            let (theirs, _) = layout.like_this(at, me)?;
+            self.freeze(at, me, layout, &mut old)?;
+            Ok::<_, NoFork>(theirs)
+        })?;
+        old.release(at);
+        self.layout.write(at, me, |layout, at| {
+            for (start, mapping) in layout.each() {
+                let (_, other) = must(theirs.at(start), "each has one like it");
+                if let (Holds::Private { front: ours, .. }, Holds::Private { front: new, .. }) =
+                    (&mapping.holds, &other.holds)
+                {
+                    ours.share(at, me, new)?
+                }
+            }
+            Ok::<_, NoFork>(())
+        })?;
+        Ok(theirs)
     }
     /// The mappings of a new space, which has all our pages too.
     fn share_all(
@@ -991,7 +1033,8 @@ impl<S: Sys> Space<S> {
             n: Nth(first.0 + n),
         };
         let there = self.tables.with(at, |tables, _| tables.look(page.va));
-        if there.is_ok_and(|now| now.is_some_and(|now| may(now, access))) {
+        let trusts = wrong!(ATouchLooksOnce) && has.page.is_some();
+        if !trusts && there.is_ok_and(|now| now.is_some_and(|now| may(now, access))) {
             // Somebody else has repaired it, or this CPU refused by what it still knew. A program that comes back
             // to it looks again (DESIGN.md D7).
             if wrong!(StaleRefusalIsAFault) {
@@ -999,7 +1042,10 @@ impl<S: Sys> Space<S> {
             }
             return Ok(self.frame_of(at, &page));
         }
-        let found = front.slots.with(at, |slots, _| slots.find(page.n));
+        let mut found = front.slots.with(at, |slots, _| slots.find(page.n));
+        if trusts && !matches!(found, Found::NoBlock) {
+            found = Found::Nothing
+        }
         let needs = Needs {
             page: match found {
                 Found::NoBlock | Found::Nothing => true,
