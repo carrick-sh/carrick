@@ -28,6 +28,7 @@ use carrick_wire::{
 use core::{
     fmt::Write as _,
     hint::{black_box, spin_loop},
+    mem,
     panic::PanicInfo,
     ptr::{self, null_mut},
     sync::atomic::{
@@ -504,10 +505,21 @@ impl Row<'_, '_, '_> {
     /// other one wakes meanwhile. It has to stay.
     fn nobody_leaves_idle_during_the_check(&mut self) {
         let other = self.launch(Does::SleepsAsLong(rounds()));
-        for _ in 0..rounds() {
+        let (mut ahead, mut met) = (soon(), 0);
+        for round in 0..rounds() {
             meet();
-            // Both are awake, and this is long enough for them to go to sleep.
-            WAKES.store(Cpu::now().0 + soon(), Relaxed);
+            // Both are awake, and have this long to go to sleep. How long they need is up to the host: it may run
+            // both CPUs on one of its own, in turns. So after a round in which one came too late they get twice
+            // as long, and a bit less after each other one.
+            let before = mem::replace(&mut met, MET.load(Relaxed));
+            ahead = if round > 0 && met == before {
+                ahead * 2
+            } else {
+                (ahead - ahead / 8).max(soon())
+            };
+            assert!(ahead < record().counter_hz, "one is too late each time");
+            AHEAD.store(ahead, Relaxed);
+            WAKES.store(Cpu::now().0 + ahead, Relaxed);
             meet();
             self.sleep_until(Ticks(WAKES.load(Relaxed)));
             assert!(!LOOKING.load(Acquire), "{STAYS}")
@@ -515,7 +527,6 @@ impl Row<'_, '_, '_> {
         self.end_of(&other);
         let met = MET.load(Relaxed);
         shared().out[1].store(met.into(), Relaxed);
-        // The host may hold a CPU up, and it goes to sleep too late. But not every other time.
         assert!(met > rounds() / 2, "they met only {met} times");
     }
     /// Everybody who waits does so rightly, but some thread has nearly filled its stack.
@@ -1051,6 +1062,8 @@ fn go_down(more: u32) {
 
 /// When both CPUs wake. And whether one of them looks at everything just then, and how often it did.
 static WAKES: AtomicU64 = AtomicU64::new(0);
+/// How long before that they set out to sleep, and how long after it the check still goes on.
+static AHEAD: AtomicU64 = AtomicU64::new(0);
 static LOOKING: AtomicBool = AtomicBool::new(false);
 static MET: AtomicU32 = AtomicU32::new(0);
 /// Whether the next check is to send a late nudge, and how many have been sent.
@@ -1305,7 +1318,7 @@ impl Personality<Machine> for Rows {
         if Cpu::now().0 < wakes {
             LOOKING.store(true, Release);
             // Long enough for the other CPU to wake.
-            while Cpu::now().0 < wakes + soon() {
+            while Cpu::now().0 < wakes + AHEAD.load(Relaxed) {
                 spin_loop()
             }
             MET.fetch_add(1, Relaxed);
