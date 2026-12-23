@@ -471,3 +471,73 @@ fn flush_protocol_holds_for_one_and_two_askers() {
     println!("flush_model states (direct flush_protocol): one={one} same={same} diff={diff}");
     assert!(one > 0 && same > 0 && diff > 0);
 }
+
+/// The model has one reader. Here three CPUs have the space, and the last one takes its time.
+#[test]
+fn a_flush_waits_for_every_reader() {
+    use std::{cell::Cell, convert::Infallible};
+    const SPACE: u64 = 1;
+    #[derive(Default)]
+    struct Readers {
+        seen: [Cell<u64>; 4],
+        told: Cell<u64>,
+        looks: Cell<u32>,
+    }
+    impl FlushOps for Readers {
+        type Yield = Infallible;
+        fn mask(&self) {}
+        fn unmask(&self) {}
+        fn load_asked(&self) -> Result<u64, Infallible> {
+            Ok(0)
+        }
+        fn fetch_add_asked(&self) -> Result<u64, Infallible> {
+            Ok(0)
+        }
+        fn load_next(&self, _: usize) -> Result<u64, Infallible> {
+            Ok(0)
+        }
+        fn store_next(&self, _: usize, _: u64) -> Result<(), Infallible> {
+            unreachable!()
+        }
+        fn load_active(&self, cpu: usize) -> Result<u64, Infallible> {
+            Ok(if cpu == 0 { 0 } else { SPACE })
+        }
+        fn store_active(&self, _: usize, _: u64) -> Result<(), Infallible> {
+            unreachable!()
+        }
+        fn load_seen(&self, cpu: usize) -> Result<u64, Infallible> {
+            Ok(self.seen[cpu].get())
+        }
+        fn store_seen(&self, _: usize, _: u64) -> Result<(), Infallible> {
+            unreachable!()
+        }
+        fn load_table(&self, _: u64) -> Result<(), Infallible> {
+            unreachable!()
+        }
+        fn reload_current_table(&self) -> Result<(), Infallible> {
+            unreachable!()
+        }
+        fn flush_local(&self) {
+            unreachable!()
+        }
+        fn flush_if_parked(&self, _: usize) -> Result<bool, Infallible> {
+            Ok(false)
+        }
+        fn send_flush_ipi(&self, mask: u64) -> Result<(), Infallible> {
+            self.told.set(mask);
+            Ok(())
+        }
+        /// Each time, one more CPU answers.
+        fn wait_hint(&self) -> Result<(), Infallible> {
+            self.looks.set(self.looks.get() + 1);
+            self.seen[self.looks.get() as usize].set(1);
+            Ok(())
+        }
+    }
+    let readers = Readers::default();
+    let Ok((asked, number)) = flush_protocol::start_flush(&readers, 0, SPACE, 4);
+    assert_eq!((readers.told.get(), asked, number), (0b1110, 0b1110, 1));
+    let Ok(()) = flush_protocol::wait_flush(&readers, SPACE, asked, number, 4);
+    let seen = readers.seen.each_ref().map(Cell::get);
+    assert_eq!(seen, [0, 1, 1, 1], "it went on before all had answered");
+}

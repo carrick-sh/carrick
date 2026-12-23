@@ -2,7 +2,7 @@
 use super::{
     platform::*,
     scenarios,
-    threads::{Event, FOREVER, Tokens, add},
+    threads::{Event, FOREVER, SOON, Tokens, add},
 };
 use crate::{story, *};
 use std::sync::Arc;
@@ -13,6 +13,8 @@ scenarios! {
     mutex = mutex(0, 3), Some(3);
     mutex_tries_first = mutex(1, 3), Some(3);
     mutex_killed = mutex_killed(), Some(3);
+    mutex_gives_up = mutex_gives_up(), Some(3);
+    mutex_hears_a_signal = mutex_hears_a_signal(), Some(3);
     mutex_kill_meets_handover = mutex_kill_meets_handover(), Some(4);
     rw_mutex = rw_mutex(), Some(3);
     readers_share = readers_share(), None;
@@ -189,4 +191,28 @@ fn until_parked(n: usize) {
     while !parked(n) {
         loom::thread::yield_now()
     }
+}
+
+/// The holder sleeps for as long as the scenario likes. Whoever waits for the lock has a deadline.
+fn mutex_gives_up<const ONE: bool>() {
+    while_it_is_held::<ONE>(SOON, |w| w.tick(), |e| matches!(e, Ended::TimedOut))
+}
+/// Or it accepts a signal, and gets one.
+fn mutex_hears_a_signal<const ONE: bool>() {
+    const SIG: Alert = Alert::new(1);
+    let until = Until { deadline: None, accept: Alerts::NONE.with(SIG) };
+    while_it_is_held::<ONE>(until, |w| w.word[1].post(&mut top(), SIG), |e| matches!(e, Ended::Attention(_)))
+}
+fn while_it_is_held<const ONE: bool>(until: Until, end: fn(&World<ONE>), right: fn(Ended) -> bool) {
+    let (w, g) = (World::<ONE>::new(), gate(Tokens::<false>(0)));
+    let m = Arc::new(Mutex::<u32, NameL, Loom<ONE>>::new(0));
+    let holder = go!([w, g, m] {
+        m.with(&mut top(), &w.me(0), FOREVER, |_, at| g.wait(at, &w.me(0), 1, FOREVER).unwrap()).unwrap()
+    });
+    until_parked(1);
+    let waits = go!([w, m] m.with(&mut top(), &w.me(1), until, |_, _| ()));
+    end(&w);
+    assert!(right(join(waits).expect_err("it was held all the time")));
+    add(&g);
+    join(holder);
 }

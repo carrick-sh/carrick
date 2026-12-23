@@ -395,3 +395,69 @@ impl GuestBuf {
         Some(end as u64)
     }
 }
+
+#[cfg(test)]
+mod gap_tests {
+    use super::*;
+    use carrick_machine::RAM_BASE;
+    use carrick_wire::Cursor;
+    use std::{sync::mpsc, thread, time::Duration};
+
+    /// Without a machine: every CPU has left, so nobody interrupts anybody.
+    fn wire() -> Arc<Wire> {
+        let ram = Arc::new(GuestRam::new(RAM_BASE, 16 << 20).unwrap());
+        let zeros = [0; size_of::<BootRecord>()];
+        let record: BootRecord = Cursor::new(&zeros).take().unwrap();
+        let (cpus, slots) = (1, RAM_BASE.0);
+        Arc::new(Wire {
+            vm: RwLock::new(Hypervisor::Gone { entry_refusals: 0 }),
+            ram,
+            record: BootRecord { cpus, slots, ..record },
+            out: (0..SLOTS).map(|_| AtomicBool::new(false)).collect(),
+            senders: vec![Mutex::default()],
+        })
+    }
+
+    /// The embedder's thread answers a CPU while that CPU's own thread does too. The kernel sends a slot again
+    /// as soon as it has it back.
+    #[test]
+    fn two_threads_answer_one_cpu() {
+        const ROUNDS: u32 = 100_000;
+        const CPU: CpuId = CpuId(0);
+        let wire = wire();
+        let (failed, news) = mpsc::channel();
+        let kernel = wire.clone();
+        thread::spawn(move || {
+            let answerers = [0, 1].map(|_| {
+                let (give, take) = mpsc::channel::<ReplyTo>();
+                thread::spawn(move || {
+                    for reply in take {
+                        reply.send(Reply { count: 1, error: None })
+                    }
+                });
+                give
+            });
+            let ask = |n: u32| {
+                let reply = kernel.take(CPU, SlotId(n)).map_err(|bad| bad.why)?;
+                answerers[n as usize].send(reply).map_err(|_| "an answerer has gone".to_owned())
+            };
+            let all = || -> Result<(), String> {
+                ask(0)?;
+                ask(1)?;
+                for _ in 0..ROUNDS {
+                    let slot = loop {
+                        if let Some(slot) = kernel.rings(CPU).replies.pop().map_err(|_| "a bad ring")? {
+                            break slot;
+                        }
+                        std::hint::spin_loop();
+                    };
+                    ask(slot.0)?;
+                }
+                Ok(())
+            };
+            let _ = failed.send(all());
+        });
+        let end = news.recv_timeout(Duration::from_secs(20)).expect("a reply got lost");
+        assert_eq!(end, Ok(()));
+    }
+}

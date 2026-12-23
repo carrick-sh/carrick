@@ -613,7 +613,7 @@ fn hold_things(cx: &mut Cx) {
     }
     assert!(array.iter().map(|t| t.0).eq(0..600));
     assert_eq!(array.pop().map(|t| t.0), Some(599));
-    assert_eq!(all.load(Relaxed), (0..599).sum());
+    assert_eq!(all.load(Relaxed), (0..599).sum::<u64>());
     assert!(array.reserve(&mut cx.at, usize::MAX).is_err());
     assert_eq!(array.len(), 599, "it keeps what it has");
     drop(array);
@@ -653,7 +653,7 @@ fn hold_things(cx: &mut Cx) {
         // So the same memory is used again, however often a key goes and comes.
         cx.drain();
     }
-    let sum = (0..KEYS).filter_map(|key| value(key, there[key])).sum();
+    let sum = (0..KEYS).filter_map(|key| value(key, there[key])).sum::<u64>();
     assert_eq!(all.load(Relaxed), sum);
     for key in 0..KEYS {
         let want = value(key, there[key]);

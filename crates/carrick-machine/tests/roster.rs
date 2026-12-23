@@ -66,17 +66,20 @@ fn nobody_leaves_before_the_last_cpu_stops() {
 fn one_failed_bind_stops_all() {
     let (roster, seats) = Roster::new(CpuCount::new(CPUS).unwrap());
     let why = |text: &str| CpuError(io::Error::other(text.to_owned()));
-    thread::scope(|s| {
-        let (bad, good) = seats.split_first().unwrap();
-        let waiting: Vec<_> = good
-            .iter()
-            .map(|_| s.spawn(|| roster.all_bound().map(drop)))
-            .collect();
-        roster.abort(bad.id(), why("no room"));
-        for thread in waiting {
-            assert_eq!(thread.join().unwrap(), Err(StartAborted));
-        }
-    });
+    let (bad, good) = seats.split_first().unwrap();
+    let (back, news) = channel();
+    for _ in good {
+        let (back, roster) = (back.clone(), roster.clone());
+        thread::spawn(move || back.send(roster.all_bound().map(drop)));
+    }
+    // All of them wait by then.
+    let early = news.recv_timeout(TOO_EARLY);
+    assert_eq!(early, Err(RecvTimeoutError::Timeout), "ran without CPU 0");
+    roster.abort(bad.id(), why("no room"));
+    for _ in good {
+        let heard = news.recv_timeout(Duration::from_secs(20));
+        assert_eq!(heard.expect("nobody told it"), Err(StartAborted));
+    }
     // One that comes late learns it too, and the first reason stays.
     assert_eq!(roster.all_bound().map(drop), Err(StartAborted));
     roster.abort(CpuId(2), why("no room either"));

@@ -300,7 +300,9 @@ impl Fake {
         cpu: impl Fn(CpuId, &mut At<'_, Top>, &Current<'_, Fake>) + Sync,
     ) -> &'static Machine {
         let machine = Machine::new(&setup);
-        let end = Gpa(RAM_BASE.0 + setup.ram);
+        // Scratch: as `kernel/start.rs` does, for `gap_memory`.
+        let less = if setup.ram >= 64 << 20 { 212 * PAGE as u64 } else { 0 };
+        let end = Gpa(RAM_BASE.0 + setup.ram - less);
         let body = Lent::new(&cpu);
         for id in (0..setup.cpus).map(CpuId) {
             let run = move || {

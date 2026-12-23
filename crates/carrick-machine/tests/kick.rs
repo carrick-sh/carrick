@@ -21,9 +21,12 @@ fn kick_before_listen_is_kept_and_stop_clears_target() {
 
     kick.listen(0x42).unwrap();
     let mut got = None;
-    kick.send(|target| got = Some(target));
+    kick.send(|target| {
+        assert!(kick.wanted(), "the CPU is out, and nobody had asked for that");
+        got = Some(target)
+    });
     assert_eq!(got, Some(0x42));
-    assert!(kick.wanted());
+    assert!(!kick.wanted());
 
     kick.stop_listening();
     kick.send(|_| {

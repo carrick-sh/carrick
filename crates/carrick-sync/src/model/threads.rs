@@ -64,6 +64,8 @@ scenarios! {
     any_after_a_requeue = any_after_a_requeue(false), Some(3);
     any_after_a_requeue_reversed = any_after_a_requeue(true), Some(3);
     idle_check = idle_check(), None;
+    any_killed = any_killed(), None;
+    requeue_to_the_same_word = requeue_to_the_same_word(), Some(3);
     thread_joins_behind_a_dead_head = thread_joins_behind_a_dead_head(), Some(4);
     old_result_of_a_watch_that_never_joined = old_result_of_a_watch_that_never_joined(), None;
     take_lets_somebody_go_try_now = take_lets_somebody_go(0), None;
@@ -735,10 +737,14 @@ impl State for Peeks {
 fn idle_check<const ONE: bool>() {
     let (w, flag) = (World::<ONE>::new(), Arc::new(Plain::new(0)));
     let (peek, tokens) = (gate(Peeks(flag.clone())), gate(Tokens::<false>(0)));
+    // An earlier wait, which is over before it has slept. Nobody may look for its places any more.
+    w.tick();
+    assert!(tokens.wait(&mut top(), &w.me(0), 3, SOON).is_err());
     let t = go!([w, peek, tokens] {
         let me = w.me(0);
         let (x, y) = (pin!(Watch::new(&**peek, &me, "at it")), pin!(Watch::new(&**tokens, &me, 2)));
-        let _ = wait_any(&mut top(), &me, &[x.as_ref(), y.as_ref()], SOON);
+        let later = Until { deadline: Some(Ticks(9)), accept: Alerts::NONE };
+        let _ = wait_any(&mut top(), &me, &[y.as_ref(), x.as_ref()], later);
     });
     while !did_anyone("parks") {
         loom::thread::yield_now()
@@ -751,17 +757,39 @@ fn idle_check<const ONE: bool>() {
         let waits = unsafe { w.word[0].check(&mut top().lend(), &mut out) };
         (waits, out)
     };
-    let text = "the clock (Ticks(5)), or tokens (2), or a peek (\"at it\")";
+    let text = "the clock (Ticks(9)), or a peek (\"at it\"), or tokens (2)";
     assert_eq!(check(), (Waits::Rightly, text.into()));
     flag.store(1, SeqCst);
-    let text = "the clock (Ticks(5)), or tokens (2), or a peek (\"at it\"), which is there";
+    let text = "the clock (Ticks(9)), or a peek (\"at it\"), which is there, or tokens (2)";
     assert_eq!(check(), (Waits::Overlooked, text.into()));
     flag.store(0, SeqCst);
     // SAFETY: as above.
     let other = unsafe { w.word[1].check(&mut top().lend(), &mut std::string::String::new()) };
     assert_eq!(other, Waits::No);
-    w.tick();
+    w.clock(0).tick(&mut top(), Ticks(9));
     join(t);
+}
+/// It has no deadline, so only the kill can end it.
+fn any_killed<const ONE: bool>() {
+    let (w, never) = (World::<ONE>::new(), gate(Event(None)));
+    let t = go!([w, never] {
+        let me = w.me(0);
+        let x = pin!(Watch::new(&**never, &me, ()));
+        let r = wait_any(&mut top(), &me, &[x.as_ref()], FOREVER);
+        assert!(matches!(r, Err(Ended::Killed(_))));
+    });
+    w.kill(0);
+    join(t);
+}
+/// A program may move a word's waiters to that same word. Each of them moves once.
+fn requeue_to_the_same_word<const ONE: bool>() {
+    let (w, f) = (World::<ONE>::new(), gate(Bucket::default()));
+    let t = [0, 1].map(|i| go!([w, f] f.wait(&mut top(), &w.me(i), 1, FOREVER).unwrap()));
+    until_parked(1);
+    until_parked(2);
+    assert_eq!(requeue(&f, 1, &f, 1, 9), 2, "a waiter was moved twice");
+    f.with(&mut top(), |b, _| b.open = true);
+    let _ = t.map(join);
 }
 fn did_anyone(what: &str) -> bool {
     story::story().iter().any(|(_, did)| *did == what)
