@@ -418,17 +418,18 @@ impl Chance {
         let any = self.next();
         self.one([near, near.wrapping_add(off), near.wrapping_sub(off), any])
     }
-    /// Any call but the one that ends the program, and `write` more often than all others.
+    /// Any call but the two that end the program, and `write` more often than all others.
     fn call(&mut self) -> String {
         const WRITE: u64 = if cfg!(target_arch = "x86_64") { 1 } else { 64 };
-        const EXIT_GROUP: u64 = if cfg!(target_arch = "x86_64") {
-            231
+        /// `exit` and `exit_group`.
+        const ENDS: [u64; 2] = if cfg!(target_arch = "x86_64") {
+            [60, 231]
         } else {
-            94
+            [93, 94]
         };
         let (high, small, any) = (self.next() << 32, self.next() % 500, self.next());
         let call = self.one([WRITE, WRITE, WRITE, WRITE | high, small, any]);
-        if call as u32 as u64 == EXIT_GROUP {
+        if ENDS.contains(&u64::from(call as u32)) {
             return self.call();
         }
         let (odd, small) = (self.number(), self.next() % 4);
