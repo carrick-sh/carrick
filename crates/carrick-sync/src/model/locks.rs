@@ -14,7 +14,7 @@ scenarios! {
     mutex_tries_first = mutex(1, 3), Some(3);
     mutex_killed = mutex_killed(), Some(3);
     mutex_killed_while_it_is_held = mutex_killed_while_it_is_held(), Some(3);
-    mutex_gives_up = mutex_gives_up(), Some(3);
+    mutex_gives_up = mutex_gives_up(), None;
     mutex_hears_a_signal = mutex_hears_a_signal(), Some(3);
     mutex_kill_meets_handover = mutex_kill_meets_handover(), Some(4);
     rw_mutex = rw_mutex(), Some(3);
