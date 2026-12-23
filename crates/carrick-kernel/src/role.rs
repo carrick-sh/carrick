@@ -42,6 +42,14 @@ pub struct Kinds<S: Sys> {
     kinds: Array<&'static dyn Personality<S>, S>,
 }
 impl<S: Sys> Kinds<S> {
+    pub(crate) fn new() -> Self {
+        Kinds {
+            kinds: Array::new(),
+        }
+    }
+    pub(crate) fn find(&self, name: PersonalityName) -> Option<&'static dyn Personality<S>> {
+        self.kinds.iter().find(|kind| kind.name() == name).copied()
+    }
     /// Keeps it for ever.
     pub fn add<P: Personality<S> + 'static>(
         &mut self,

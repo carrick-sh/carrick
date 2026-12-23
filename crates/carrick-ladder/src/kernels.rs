@@ -1,6 +1,28 @@
 //! What can be asked of each of the ladder's own kernel files, in `kernel/`.
 use carrick_bare::{CountRule, TestRule, TestSpec};
 
+const fn in_all(name: &'static str) -> TestSpec {
+    TestSpec {
+        name,
+        rule: TestRule::Done(CountRule::TotalInOut0),
+    }
+}
+/// `carrick-kernel` on a real CPU: `kernel/rows.rs`, started by `tests/kernel.rs`.
+pub const ROWS: &[TestSpec] = &[
+    each_cpu("each_cpu_ran_a_thread"),
+    in_all("two_threads_pass_a_token"),
+    in_all("a_load_that_fails_ends_the_process"),
+    in_all("a_launch_without_memory"),
+    TestSpec {
+        name: "a_panic_is_recorded",
+        rule: TestRule::Fatal,
+    },
+    in_all("nothing_is_left_after_a_program"),
+    in_all("an_idle_cpu_keeps_no_space"),
+    in_all("a_wait_ends_in_time_on_an_idle_cpu"),
+    in_all("an_earlier_time_moves_the_alarm"),
+];
+
 const fn each_cpu(name: &'static str) -> TestSpec {
     TestSpec {
         name,

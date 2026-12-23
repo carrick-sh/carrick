@@ -5,10 +5,14 @@
 #![expect(dead_code, unused_variables, reason = "the bodies are still `todo!()`")]
 
 mod audit;
+mod boot;
 mod control;
 mod drain;
 mod host;
 mod idle;
+#[cfg(carrick_planted)]
+pub mod mistakes;
+mod panic;
 mod process;
 mod role;
 mod sched;
@@ -17,8 +21,11 @@ mod thread;
 mod trace;
 
 pub use audit::*;
+pub use boot::*;
+pub use drain::*;
 pub use host::*;
 pub use idle::*;
+pub use panic::*;
 pub use process::*;
 pub use role::*;
 pub use sched::*;
