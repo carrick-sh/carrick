@@ -288,11 +288,23 @@ impl Turn {
 }
 impl Prompt for Turn {}
 
-/// Test and set. In a queued lock, the host could stop the CPU that is next in line.
-pub struct SpinLock<P: Platform>(P::U64);
+/// Test and set. In a queued lock, the host could stop the CPU that is next in line. But whoever waits says so,
+/// and whoever comes after that lets them go first, for a moment. So a CPU that takes the lock again and again
+/// can't shut the others out.
+pub struct SpinLock<P: Platform> {
+    held: P::U64,
+    /// Somebody has looked in vain, and still waits. Only a hint: it guards nothing.
+    wanted: P::U64,
+}
 impl<P: Platform> SpinLock<P> {
+    /// How often a CPU looks before it stops being polite. It's far longer than a CPU that runs takes to see
+    /// the open lock, and short beside the time for which the host may have stopped one.
+    const PATIENCE: u32 = if cfg!(test) { 1 } else { 50 };
     pub fn new() -> Self {
-        SpinLock(P::U64::new(0))
+        SpinLock {
+            held: P::U64::new(0),
+            wanted: P::U64::new(0),
+        }
     }
     /// `relax` is told how long it has been spinning.
     ///
@@ -300,14 +312,30 @@ impl<P: Platform> SpinLock<P> {
     /// As for [`RawLock::hold`].
     pub unsafe fn hold_with<R>(&self, relax: impl Fn(u32), f: impl FnOnce() -> R) -> R {
         let mut n = 0;
-        while self.0.cas(0, 1, Acquire, Relaxed).is_err() {
-            while self.0.load(Relaxed) != 0 {
+        while n < Self::PATIENCE && self.wanted.load(Relaxed) != 0 {
+            relax(n);
+            n += 1;
+        }
+        let mut said = false;
+        while self.held.cas(0, 1, Acquire, Relaxed).is_err() {
+            loop {
+                // Again and again, because whoever gets in takes it back, for all of us.
+                if self.wanted.load(Relaxed) == 0 {
+                    self.wanted.store(1, Relaxed);
+                    said = true;
+                }
+                if self.held.load(Relaxed) == 0 {
+                    break;
+                }
                 relax(n);
                 n = n.saturating_add(1);
             }
         }
+        if said {
+            self.wanted.store(0, Relaxed);
+        }
         let r = f();
-        self.0.store(0, order!(Release, UnlockRelaxed));
+        self.held.store(0, order!(Release, UnlockRelaxed));
         r
     }
 }

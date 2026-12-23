@@ -1,0 +1,249 @@
+//! An experiment: how long does a CPU wait for a lock that another one takes again and again?
+use crate::support::*;
+use carrick_arch::*;
+use core::{arch::asm, hint::spin_loop};
+
+#[repr(C, align(128))]
+struct Line {
+    word: AtomicU64,
+    wanted: AtomicU64,
+    data: [AtomicU64; 14],
+}
+static L: Line = Line {
+    word: AtomicU64::new(0),
+    wanted: AtomicU64::new(0),
+    data: [const { AtomicU64::new(0) }; 14],
+};
+static OVER: AtomicU32 = AtomicU32::new(0);
+static TAKES: AtomicU64 = AtomicU64::new(0);
+
+const LLSC: u32 = 0;
+const CASA: u32 = 1;
+const SWPA: u32 = 2;
+const TICKET: u32 = 3;
+const POLITE: u32 = 4;
+const POLITE50: u32 = 5;
+const POLITE50_WEAK: u32 = 6;
+
+#[inline(always)]
+fn cas(llsc: bool) -> bool {
+    let at = L.word.as_ptr();
+    let mut was: u64;
+    // SAFETY: this test's own word.
+    unsafe {
+        if llsc {
+            asm!("2: ldaxr {w}, [{at}]", "cbnz {w}, 3f", "stxr {f:w}, {one}, [{at}]", "cbnz {f:w}, 2b", "b 4f",
+                "3: clrex", "4:", w = out(reg) was, f = out(reg) _, one = in(reg) 1u64, at = in(reg) at);
+        } else {
+            was = 0;
+            asm!(".arch_extension lse", "casa {w}, {one}, [{at}]", w = inout(reg) was, one = in(reg) 1u64, at = in(reg) at);
+        }
+    }
+    was == 0
+}
+/// The two steps, once.
+#[inline(always)]
+fn try_once() -> bool {
+    let (mut was, mut failed): (u64, u64);
+    // SAFETY: as above.
+    unsafe {
+        asm!("mov {f}, #1", "ldaxr {w}, [{at}]", "cbnz {w}, 3f", "stxr {f:w}, {one}, [{at}]", "b 4f", "3: clrex", "4:",
+            w = out(reg) was, f = out(reg) failed, one = in(reg) 1u64, at = in(reg) L.word.as_ptr());
+    }
+    let _ = &mut was;
+    let _ = &mut failed;
+    was == 0 && failed == 0
+}
+#[inline(always)]
+fn hold<const K: u32>(f: impl FnOnce()) {
+    match K {
+        LLSC | CASA => {
+            while !cas(K == LLSC) {
+                while L.word.load(Relaxed) != 0 {
+                    spin_loop()
+                }
+            }
+        }
+        SWPA => loop {
+            let was: u64;
+            // SAFETY: as above.
+            unsafe { asm!(".arch_extension lse", "swpa {o}, {w}, [{at}]", o = in(reg) 1u64, w = out(reg) was, at = in(reg) L.word.as_ptr()) };
+            if was == 0 {
+                break;
+            }
+            while L.word.load(Relaxed) != 0 {
+                spin_loop()
+            }
+        },
+        TICKET => {
+            let mine: u64;
+            // SAFETY: as above. The high half is the next ticket, the low half is served now.
+            unsafe { asm!(".arch_extension lse", "ldadda {o}, {m}, [{at}]", o = in(reg) 1u64 << 32, m = out(reg) mine, at = in(reg) L.word.as_ptr()) };
+            while L.word.load(Acquire) as u32 != (mine >> 32) as u32 {
+                spin_loop()
+            }
+        }
+        _ => {
+            // Whoever comes while somebody waits lets them go first, but not for long.
+            let patience = if K == POLITE { 200 } else { 50 };
+            let mut n = 0;
+            while n < patience && L.wanted.load(Relaxed) != 0 {
+                n += 1;
+                spin_loop()
+            }
+            let mut marked = false;
+            while !(if K == POLITE50_WEAK { try_once() } else { cas(false) }) {
+                loop {
+                    if L.wanted.load(Relaxed) == 0 {
+                        L.wanted.store(1, Relaxed);
+                        marked = true
+                    }
+                    if L.word.load(Relaxed) == 0 {
+                        break;
+                    }
+                    spin_loop()
+                }
+            }
+            if marked {
+                L.wanted.store(0, Relaxed)
+            }
+        }
+    }
+    f();
+    if K == TICKET {
+        // SAFETY: the holder's own half.
+        let served = unsafe { AtomicU32::from_ptr(L.word.as_ptr().cast()) };
+        served.store(served.load(Relaxed).wrapping_add(1), Release)
+    } else {
+        L.word.store(0, Release)
+    }
+}
+#[inline(always)]
+fn turns(n: u32) {
+    for n in 0..n {
+        core::hint::black_box(n);
+    }
+}
+/// `rounds` is: how often (low 16 bits), the kind (4 bits), then how long the busy CPUs rest between two holds
+/// (12 bits, turns of a loop).
+pub fn lock_wait(cx: &mut Cx) {
+    match cx.rounds() >> 16 & 15 {
+        LLSC => run::<LLSC>(cx),
+        CASA => run::<CASA>(cx),
+        SWPA => run::<SWPA>(cx),
+        TICKET => run::<TICKET>(cx),
+        POLITE => run::<POLITE>(cx),
+        POLITE50 => run::<POLITE50>(cx),
+        _ => run::<POLITE50_WEAK>(cx),
+    }
+}
+fn run<const K: u32>(cx: &mut Cx) {
+    let (times, rest) = (cx.rounds() & 0xffff, cx.rounds() >> 20);
+    if cx.cpu != FIRST {
+        cx.bump_done();
+        let mut n = 0u64;
+        while OVER.load(Relaxed) == 0 {
+            hold::<K>(|| turns(8));
+            n += 1;
+            spin_loop();
+            turns(rest);
+        }
+        TAKES.fetch_add(n, Relaxed);
+        cx.bump_done();
+        OVER.fetch_add(1, Release);
+        return;
+    }
+    let out = &cx.shared.out;
+    let begin = A::now().0;
+    for n in 0..times {
+        let next = A::now().0 + 2_400;
+        while A::now().0 < next {
+            spin_loop()
+        }
+        let asked = A::now().0;
+        hold::<K>(|| ());
+        let waited = A::now().0 - asked;
+        out[0].fetch_max(waited, Relaxed);
+        out[1].fetch_add(waited, Relaxed);
+        for (place, limit) in [(2, 240), (3, 2_400), (4, 24_000), (5, 120_000)] {
+            if waited > limit {
+                out[place].fetch_add(1, Relaxed);
+            }
+        }
+        cx.record_done(n + 1);
+    }
+    let all = A::now().0 - begin;
+    OVER.store(1, Release);
+    while OVER.load(Acquire) < cx.cpus {
+        spin_loop()
+    }
+    out[6].store(TAKES.load(Relaxed) * 1000 / all, Relaxed);
+    // What it costs when nobody else wants it.
+    let begin = A::now().0;
+    for _ in 0..1_000_000 {
+        hold::<K>(|| ());
+    }
+    out[7].store(A::now().0 - begin, Relaxed);
+}
+
+/// No lock at all: arm for 10 ms, sleep, be woken by another CPU, arm for 0.1 ms, sleep, and look at the clock.
+/// `rounds` is how often (low 16 bits), and whether the other CPU spins (0) or not matters nothing here.
+static ASLEEP: AtomicU32 = AtomicU32::new(0);
+pub fn alarm_moves(cx: &mut Cx) {
+    let times = cx.rounds() & 0xffff;
+    let long = u64::from(cx.rounds() >> 16) * 2_400; // tenths of a ms
+    if cx.cpu != FIRST {
+        cx.bump_done();
+        for n in 1..=times {
+            while ASLEEP.load(Acquire) != n {
+                spin_loop()
+            }
+            let until = A::now().0 + 2_400; // it's long asleep by then
+            while A::now().0 < until {
+                spin_loop()
+            }
+            A::wake(FIRST);
+        }
+        return;
+    }
+    let out = &cx.shared.out;
+    let pending = &A::cpu().pending;
+    if cx.cpus == 1 {
+        // One plain sleep after another.
+        for n in 1..=times {
+            pending.swap(0, SeqCst);
+            let due = A::now().0 + long;
+            A::alarm(Some(Ticks(due)));
+            while pending.swap(0, SeqCst) & CpuHead::ALARM == 0 {
+                A::idle()
+            }
+            let late = A::now().0 - due;
+            out[0].fetch_max(late, Relaxed);
+            out[1].fetch_add(late, Relaxed);
+            cx.record_done(n);
+        }
+        return;
+    }
+    for n in 1..=times {
+        pending.swap(0, SeqCst);
+        A::alarm(Some(Ticks(A::now().0 + long)));
+        ASLEEP.store(n, Release);
+        A::idle();
+        let why = pending.swap(0, SeqCst);
+        out[6].fetch_add(u64::from(why & CpuHead::ALARM != 0), Relaxed);
+        let due = A::now().0 + 2_400;
+        A::alarm(Some(Ticks(due)));
+        while pending.swap(0, SeqCst) & CpuHead::ALARM == 0 {
+            A::idle()
+        }
+        let late = A::now().0 - due;
+        out[0].fetch_max(late, Relaxed);
+        out[1].fetch_add(late, Relaxed);
+        for (place, limit) in [(2, 2_400), (3, 24_000), (4, 48_000), (5, 120_000)] {
+            if late > limit {
+                out[place].fetch_add(1, Relaxed);
+            }
+        }
+        cx.record_done(n);
+    }
+}
