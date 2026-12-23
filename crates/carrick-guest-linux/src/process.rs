@@ -15,7 +15,7 @@ use carrick_linux_abi::{
 };
 use carrick_mem::{NoFork, NoMemory, Ref, Sys};
 use carrick_sync::{Ended, Killed};
-use carrick_wire::stop;
+use carrick_wire::{stop, wrong};
 
 pub(crate) struct OfProcess<S: Sys> {
     pub(crate) member: Ref<Member<S>>,
@@ -221,7 +221,8 @@ pub(crate) fn getppid<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
 ) -> Result<Option<Pid>, Early> {
-    Ok(me.process.family.member.parent(&mut cx.at))
+    let parent = me.process.family.member.parent(&mut cx.at);
+    Ok(parent.filter(|_| !wrong!(NobodyHasAParent)))
 }
 /// gettid(2)
 pub(crate) fn gettid<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Tid, Early> {

@@ -42,6 +42,9 @@ carrick_wire::mistakes! {
     /// Half of a program's 16 random bytes are always zero.
     HalfOfThemAreZero => ["carrick-ladder on_carrick::every_program_gets_random_bytes_of_its_own"
         says "in every program"];
+    /// A child asks for its parent's number, and hears that this is outside its container.
+    NobodyHasAParent => ["carrick-ladder a_process_knows_who_it_is"
+        says "what two processes hear"];
     /// There is no memory for a page that a program writes from, and it hears that its address is bad.
     NoMemoryIsABadPlace => ["carrick-ladder no_memory_for_a_childs_write"
         says "a child without memory is killed"];

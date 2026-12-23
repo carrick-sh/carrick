@@ -75,6 +75,9 @@ const X86: bool = cfg!(target_arch = "x86_64");
 const WRITE: u64 = if X86 { 1 } else { 64 };
 const EXIT_GROUP: u64 = if X86 { 231 } else { 94 };
 const WAIT4: u64 = if X86 { 61 } else { 260 };
+const CLONE: u64 = if X86 { 56 } else { 220 };
+/// All that `fork` asks of `clone`: a signal when the child ends.
+const SIGCHLD: u64 = 17;
 /// How long the program's own buffer is, and where it ends. Behind it there is a hole. No stream holds as much, so
 /// whoever writes all of it waits for the host in between.
 const LEN: u64 = 20 * PAGE as u64;
@@ -935,6 +938,40 @@ mod on_carrick {
     }
 }
 
+/// A container's first process is number 1, and its parent is outside, so that has no number: pid_namespaces(7). Its first
+/// child is number 2. Real Linux isn't asked, because a program's numbers there are anybody's guess.
+///
+/// Both processes make the same calls, and each says what it hears.
+#[test]
+#[cfg(any(target_os = "macos", target_arch = "x86_64"))]
+fn a_process_knows_who_it_is() {
+    let numbers = if X86 {
+        [39, 186, 110, 218]
+    } else {
+        [172, 178, 173, 96]
+    };
+    let [getpid, gettid, getppid, set_tid_address] = numbers;
+    let call = |n, fd| format!("call:{n:x},{fd:x}");
+    let who = [getpid, gettid, set_tid_address, getppid].map(|n| call(n, 0));
+    let wait = call(WAIT4, u32::MAX.into());
+    let asks = [&[call(CLONE, SIGCHLD)], &who[..], &[wait]].concat();
+    carrick::alone(move || {
+        let machine = carrick::machine();
+        for _ in 0..50 {
+            let spec = carrick::spec(&FILE, &Case::asks(&asks));
+            let output = carrick::run(&machine, spec).expect("it runs");
+            let said = String::from_utf8(output.stderr.bytes).expect("numbers");
+            let mut said: Vec<i64> = said.lines().map(|n| n.parse().unwrap()).collect();
+            said.sort();
+            // Of the clone, then who it is, three times, then its parent, and in the end the wait.
+            let (parent, child) = ([2, 1, 1, 1, 0, 2], [0, 2, 2, 2, 1, ECHILD]);
+            let mut want = [parent, child].concat();
+            want.sort();
+            assert_eq!(said, want, "what two processes hear, in no order");
+        }
+        carrick::stop(machine);
+    })
+}
 /// Whoever has no child, or not that one, hears so at once. Before that come the options, and then whom.
 #[test]
 fn a_wait_without_children() {
