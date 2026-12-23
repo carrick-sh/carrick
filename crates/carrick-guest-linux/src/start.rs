@@ -6,7 +6,7 @@ use crate::{
     linux::{Early, LinuxThread},
 };
 use carrick_kernel::Cx;
-use carrick_linux_abi::{Pid, WriteCount};
+use carrick_linux_abi::{Tid, WriteCount};
 use carrick_mem::Sys;
 
 #[derive(Default)]
@@ -27,7 +27,7 @@ pub(crate) fn set_tid_address<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
     &[_at, ..]: &[Arg; 6],
-) -> Result<Pid, Early> {
+) -> Result<Tid, Early> {
     Err(Early::Unwritten)
 }
 /// set_robust_list(2)
@@ -38,7 +38,7 @@ pub(crate) fn set_robust_list<S: Sys>(
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }
-/// get_robust_list(2)
+/// get_robust_list(2). An `Option<Tid>` says whose, and `None` is the caller.
 pub(crate) fn get_robust_list<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
@@ -54,7 +54,7 @@ pub(crate) fn rseq<S: Sys>(
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }
-/// prlimit(2)
+/// prlimit(2). An `Option<Tid>` says whose, and `None` is the caller.
 pub(crate) fn prlimit64<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,

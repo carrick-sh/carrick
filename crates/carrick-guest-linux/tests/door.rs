@@ -4,7 +4,7 @@ use carrick_arch::{UserRegs, UserVa};
 use carrick_guest_linux::{Arg, LinuxRegs, pieces_of_writev};
 use carrick_linux_abi::{
     Aarch64, Answer, Call, Errno, Fd, Iovec, Limit, OpenFlags, Pid, PollFd, Rlimit, Signal,
-    SignalSet, Whom, Word, WriteCount, X86_64, aarch64, x86_64,
+    SignalSet, Tid, Whom, Word, WriteCount, X86_64, aarch64, x86_64,
 };
 use carrick_mem::UserRange;
 use carrick_wire::{Cursor, Record, bytes_of};
@@ -142,11 +142,13 @@ fn an_answer_changes_one_register() {
         UserVa::new(0x40_0000).unwrap(),
         UserVa::new(UserVa::END - 1).unwrap(),
     );
-    let answers: [(Answer, u64); 11] = [
+    let answers: [(Answer, u64); 13] = [
         (WriteCount::new(12).unwrap().into(), 12),
         (Errno::EFAULT.into(), 14u64.wrapping_neg()),
         (().into(), 0),
         (Pid::new(1234).unwrap().into(), 1234),
+        (Tid::new(1235).unwrap().into(), 1235),
+        (Tid::first_of(Pid::new(1236).unwrap()).into(), 1236),
         (Some(Pid::FIRST).into(), 1),
         // `wait4` when nobody has ended yet, and `getppid` when nobody is there.
         (None::<Pid>.into(), 0),
@@ -312,7 +314,7 @@ fn a_number_that_means_nothing_is_the_calls_own_error() {
         assert_eq!(arg.read(Errno::ESRCH), Ok(Whom::OwnGroup));
         assert_eq!(arg.read::<Option<Signal>>(Errno::EINVAL), Ok(None));
         assert_eq!(arg.read::<Signal>(Errno::EINVAL), Err(Errno::EINVAL));
-        assert_eq!(arg.read::<Pid>(Errno::EINVAL), Err(Errno::EINVAL));
+        assert_eq!(arg.read::<Tid>(Errno::EINVAL), Err(Errno::EINVAL));
     }
     for arg in one(1 << 31) {
         assert_eq!(arg.read::<Whom>(Errno::ESRCH), Err(Errno::ESRCH));

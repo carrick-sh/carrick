@@ -6,7 +6,7 @@ use crate::{
     linux::{Early, LinuxThread},
 };
 use carrick_kernel::Cx;
-use carrick_linux_abi::Pid;
+use carrick_linux_abi::{Pid, Tid};
 use carrick_mem::Sys;
 
 #[derive(Default)]
@@ -14,12 +14,13 @@ pub(crate) struct OfProcess {}
 #[derive(Default)]
 pub(crate) struct OfThread {}
 
-/// clone(2), in x86-64's order on both CPUs. The parent hears who the child is.
+/// clone(2), in x86-64's order on both CPUs. The parent hears which thread is new. If that is in a process of its own,
+/// it's [`Tid::first_of`] that.
 pub(crate) fn clone<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
     &[_flags, _stack, _parent_tid, _child_tid, _tls, _]: &[Arg; 6],
-) -> Result<Pid, Early> {
+) -> Result<Tid, Early> {
     Err(Early::Unwritten)
 }
 /// fork(2)
@@ -59,7 +60,7 @@ pub(crate) fn getppid<S: Sys>(_: &mut Cx<'_, S>, _: &LinuxThread<S>) -> Result<O
     Err(Early::Unwritten)
 }
 /// gettid(2)
-pub(crate) fn gettid<S: Sys>(_: &mut Cx<'_, S>, _: &LinuxThread<S>) -> Result<Pid, Early> {
+pub(crate) fn gettid<S: Sys>(_: &mut Cx<'_, S>, _: &LinuxThread<S>) -> Result<Tid, Early> {
     Err(Early::Unwritten)
 }
 /// sched_yield(2)

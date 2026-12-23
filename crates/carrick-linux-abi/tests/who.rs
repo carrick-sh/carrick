@@ -31,7 +31,7 @@ fn whom_a_number_means() {
     assert_eq!(Group::made_by(pid(7)).maker().get(), 7);
 }
 #[test]
-fn a_process_has_a_positive_number() {
+fn a_process_or_a_thread_has_a_positive_number() {
     for (number, there, or_me) in [
         (0, None, Some(None)),
         (1, Some(1), Some(Some(1))),
@@ -41,9 +41,14 @@ fn a_process_has_a_positive_number() {
         (1 << 32, None, Some(None)),
         (1 << 32 | 3, Some(3), Some(Some(3))),
     ] {
-        assert_eq!(Pid::from_arg(number).map(Pid::get), there, "{number:#x}");
-        let got = Option::<Pid>::from_arg(number);
-        assert_eq!(got.map(|who| who.map(Pid::get)), or_me, "{number:#x}");
+        assert_eq!(Tid::from_arg(number).map(Tid::get), there, "{number:#x}");
+        let got = Option::<Tid>::from_arg(number);
+        assert_eq!(got.map(|who| who.map(Tid::get)), or_me, "{number:#x}");
+        let low = number as u32;
+        assert_eq!(Pid::new(low).map(Pid::get), there, "{number:#x}");
+        assert_eq!(Tid::new(low).map(Tid::get), there, "{number:#x}");
+        let first = Pid::new(low).map(|process| Tid::first_of(process).get());
+        assert_eq!(first, there, "{number:#x}");
     }
 }
 #[test]
@@ -160,7 +165,7 @@ mod linux {
             );
         }
         for who in [0, u64::MAX, LOWEST] {
-            assert!(Pid::from_arg(who).is_none());
+            assert!(Tid::from_arg(who).is_none());
             assert_eq!(ask(host::SYS_TKILL, [who, 0, 0, 0]), libc::EINVAL);
         }
         let files = libc::RLIMIT_NOFILE as u64;
@@ -171,7 +176,37 @@ mod linux {
             (u64::MAX, libc::ESRCH),
         ] {
             assert_eq!(ask(host::SYS_PRLIMIT64, [who, files, 0, 0]), want);
+            let (mut head, mut len) = (0u64, 0u64);
+            let [head, len] = [&mut head, &mut len].map(|to| (&raw mut *to).addr() as u64);
+            let list = ask(host::SYS_GET_ROBUST_LIST, [who, head, len, 0]);
+            assert_eq!(list, want, "{who:#x}");
         }
+    }
+    /// So it has a type of its own. A mix-up would show only once a process has a second thread.
+    #[test]
+    fn a_threads_number_is_no_process() {
+        let me = std::process::id();
+        let other = std::thread::spawn(move || {
+            // SAFETY: it only answers.
+            let raw = unsafe { libc::syscall(host::SYS_GETTID.into()) } as u64;
+            let thread = Tid::from_arg(raw).expect("a thread");
+            assert_ne!(thread, Tid::first_of(pid(me)));
+            // These find it.
+            assert_eq!(ask(host::SYS_TKILL, [raw, 0, 0, 0]), 0);
+            let files = libc::RLIMIT_NOFILE as u64;
+            assert_eq!(ask(host::SYS_PRLIMIT64, [raw, files, 0, 0]), 0);
+            let (mut head, mut len) = (0u64, 0u64);
+            let [head, len] = [&mut head, &mut len].map(|to| (&raw mut *to).addr() as u64);
+            assert_eq!(ask(host::SYS_GET_ROBUST_LIST, [raw, head, len, 0]), 0);
+            // It finds the thread's process.
+            assert_eq!(ask(host::SYS_KILL, [raw, 0, 0, 0]), 0);
+            // And this one finds nobody.
+            let wnohang = libc::WNOHANG as u64;
+            assert_eq!(ask(host::SYS_WAIT4, [raw, 0, wnohang, 0]), libc::ECHILD);
+        });
+        other.join().unwrap();
+        // The first thread of a process has its number.
+        assert_eq!(ask(host::SYS_TKILL, [me.into(), 0, 0, 0]), 0);
     }
     /// The C library says which signals a thread holds back, after Linux has taken our set.
     #[test]

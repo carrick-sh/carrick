@@ -37,7 +37,7 @@ pub use call::{Aarch64, Answer, Call, Cpu, FromArg, WriteCount, X86_64, aarch64,
 pub use errno::Errno;
 pub use fd::{Fd, FdWord, OpenFlags};
 pub use payload::Payload;
-pub use pid::{Group, Pid, Whom};
+pub use pid::{Group, Pid, Tid, TidWord, Whom};
 pub use program::{BadProgram, Part, Program};
 pub use records::*;
 pub use signal::{Signal, SignalSet};

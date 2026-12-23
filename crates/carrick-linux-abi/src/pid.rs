@@ -1,9 +1,14 @@
 //! Who is who: processes, threads and groups. credentials(7).
 use crate::{FromArg, call::only_here::OnlyHere};
-use carrick_wire::{low_half, wrong};
+use carrick_wire::{low_half, record, wrong};
 
-/// The number of a process, or of a thread. Linux takes both from one row, and a process has the number of its first
-/// thread: gettid(2).
+/// The number of a process. A thread's is a [`Tid`], although Linux takes both from one row.
+///
+/// No argument is read as one of these. `kill` and `wait4` take a [`Whom`], and the others a [`Tid`]:
+/// ```compile_fail,E0599
+/// use carrick_linux_abi::{FromArg, Pid};
+/// let _ = Pid::from_arg(1);
+/// ```
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Pid(u32);
@@ -19,6 +24,55 @@ impl Pid {
     }
     pub const fn get(self) -> u32 {
         self.0
+    }
+}
+
+/// The number of a thread: gettid(2). While each process has only one, it's always that of the process, so no test would
+/// notice if somebody took one for the other. That is why it has a type of its own.
+///
+/// `tkill`, `prlimit64` and `get_robust_list` find any thread by it. `wait4` finds only children, and says ECHILD to
+/// the number of another thread.
+///
+/// Linux makes one of the other in one place, [`first_of`](Tid::first_of). There is no way back. Which process a thread
+/// belongs to is something to look up:
+/// ```compile_fail,E0277
+/// use carrick_linux_abi::{Pid, Tid};
+/// fn f(thread: Tid) -> Pid { thread.into() }
+/// ```
+/// ```compile_fail,E0308
+/// use carrick_linux_abi::{Tid, Whom};
+/// fn f(thread: Tid) -> Whom { Whom::One(thread) }
+/// ```
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Tid(u32);
+impl Tid {
+    /// A process has the number of its first thread.
+    pub const fn first_of(process: Pid) -> Tid {
+        Tid(process.0)
+    }
+    /// `None` for 0, and for whatever is negative in C's `pid_t`.
+    pub const fn new(number: u32) -> Option<Tid> {
+        match Pid::new(number) {
+            Some(Pid(number)) => Some(Tid(number)),
+            None => None,
+        }
+    }
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+record! {
+    /// A thread's number in a program's memory. `clone` leaves it there for `CLONE_PARENT_SETTID` and
+    /// `CLONE_CHILD_SETTID`, and 0 is for `CLONE_CHILD_CLEARTID`.
+    pub struct TidWord(u32);
+}
+impl TidWord {
+    pub const GONE: TidWord = TidWord(0);
+}
+impl From<Tid> for TidWord {
+    fn from(thread: Tid) -> TidWord {
+        TidWord(thread.0)
     }
 }
 
@@ -38,6 +92,8 @@ impl Group {
 /// Whom kill(2) and wait4(2) mean by their first argument.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Whom {
+    /// `wait4` means a child by it. `kill` also takes the number of a thread that isn't its process's first, and then
+    /// means the whole process. Nobody has such a thread before slice 4.
     One(Pid),
     /// Everybody in the caller's own group.
     OwnGroup,
@@ -61,19 +117,19 @@ impl FromArg for Whom {
     }
 }
 /// `tkill` answers EINVAL if it's none.
-impl OnlyHere for Pid {}
-impl FromArg for Pid {
-    fn from_arg(raw: u64) -> Option<Pid> {
-        Pid::new(low_half(raw))
+impl OnlyHere for Tid {}
+impl FromArg for Tid {
+    fn from_arg(raw: u64) -> Option<Tid> {
+        Tid::new(low_half(raw))
     }
 }
 /// 0 is the caller: prlimit(2), get_robust_list(2). Both answer ESRCH to a negative number.
-impl OnlyHere for Option<Pid> {}
-impl FromArg for Option<Pid> {
-    fn from_arg(raw: u64) -> Option<Option<Pid>> {
+impl OnlyHere for Option<Tid> {}
+impl FromArg for Option<Tid> {
+    fn from_arg(raw: u64) -> Option<Option<Tid>> {
         match low_half(raw) {
             0 => Some(None),
-            number => Pid::new(number).map(Some),
+            number => Tid::new(number).map(Some),
         }
     }
 }

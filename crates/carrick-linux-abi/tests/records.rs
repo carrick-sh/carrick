@@ -497,7 +497,7 @@ fn clone_takes_its_arguments_in_this_cpus_order() {
     // Each says which of our arguments comes in that register.
     let (call, ours) = host::call(host::SYS_CLONE.into(), [0usize, 1, 2, 3, 4, 5]);
     assert_eq!(call, Call::Clone);
-    let (mut parent, mut inside) = (0i32, 0i32);
+    let (mut parent, mut inside) = (TidWord::GONE, 0i32);
     let (nothing, unused) = (0, 0x7777);
     let flags = libc::CLONE_PARENT_SETTID | libc::CLONE_CHILD_SETTID | libc::SIGCHLD;
     // As clone(2) has them on x86-64: flags, stack, parent_tid, child_tid, tls.
@@ -521,7 +521,8 @@ fn clone_takes_its_arguments_in_this_cpus_order() {
             let there = inside as u64;
             libc::_exit((me != Ok(there)).into())
         }
-        assert_eq!(parent as u64, answer);
+        let child = Tid::from_arg(answer).expect("a thread");
+        assert_eq!(parent, TidWord::from(child));
     }
     assert_eq!(
         code_of(answer as i32),

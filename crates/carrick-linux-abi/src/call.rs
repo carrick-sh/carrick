@@ -2,7 +2,7 @@
 //!
 //! What Linux does differently on its two CPUs is in this crate, and nobody outside it knows of any other
 //! difference: the numbers, the order of `clone`'s arguments, `struct stat`, and a few flags of an open file.
-use crate::{Errno, Fd, FileInfo, Pid, StatArm, StatX86};
+use crate::{Errno, Fd, FileInfo, Pid, StatArm, StatX86, Tid};
 use carrick_arch::UserVa;
 use carrick_wire::Record;
 use core::fmt::Debug;
@@ -350,6 +350,11 @@ impl From<()> for Answer {
 }
 impl From<Pid> for Answer {
     fn from(who: Pid) -> Self {
+        Answer::number(who.get())
+    }
+}
+impl From<Tid> for Answer {
+    fn from(who: Tid) -> Self {
         Answer::number(who.get())
     }
 }

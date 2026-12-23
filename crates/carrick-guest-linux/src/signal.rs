@@ -21,7 +21,7 @@ pub(crate) fn kill<S: Sys>(
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }
-/// tkill(2)
+/// tkill(2). The first argument is a `Tid`.
 pub(crate) fn tkill<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
