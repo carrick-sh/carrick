@@ -13,11 +13,7 @@ use std::{
 const CPUS: u32 = 3;
 /// Neither the first nor the last.
 const DYING: CpuId = CpuId(1);
-const PC: RegisterValue = RegisterValue {
-    register: 0x10,
-    _pad: 0,
-    value: 0xffff_8000_0000_1234,
-};
+const PC: (&str, u64) = ("PC", 0xffff_8000_0000_1234);
 
 fn record() -> BootRecord {
     let zero = [0; size_of::<BootRecord>()];
@@ -156,7 +152,7 @@ fn a_crash_is_read_after_the_halt() {
     assert_eq!(crash.site, [1, 2, 3, 4, 5]);
     let want = "halt 1\n\
         cpu 1 thread 0xfeed crashed: a fault in the kernel (pc=0x1 sp=0x2 fp=0x3 cause=0x4 addr=0x5)\n\
-        cpu 1 registers: 0x10=0xffff800000001234";
+        cpu 1 registers: PC=0xffff800000001234";
     assert_eq!(wreck.to_string(), want);
 }
 

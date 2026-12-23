@@ -475,6 +475,32 @@ fn what_a_machine_starts_with() {
     });
 }
 
+/// In the tests above, only CPU 0 ever sleeps until a reply comes. Here it's CPU 1, which asks for the next command.
+/// There is none before CPU 0 reports that the last one has ended, and CPU 0 does that once CPU 1 sleeps.
+#[test]
+fn a_reply_wakes_the_cpu_that_asked() {
+    alone(|| {
+        const TIMES: u32 = 50;
+        let machine = machine();
+        let into = span(0, COMMAND_LEN);
+        let next = |all: Script| all.on(1).ask(5, Request::NextCommand { into }).ring();
+        let mut all = next(script().loaded(1)).wait(1).on(0).loaded(2);
+        for job in (2..).map(JobId).take(TIMES as usize) {
+            let news = News::Ended(DONE);
+            let ended = slot(Request::Report { job, news });
+            all = next(all.step(Step::WRITE, 6, &ended));
+            all = all.step(Step::SLEEP, 6, &[]).on(0).loaded(job.0 + 1);
+        }
+        let first = machine.run(all.ended(2 + TIMES).ended(1).end()).unwrap();
+        for _ in 0..=TIMES {
+            let program = machine.run(script().end()).unwrap();
+            assert_eq!(program.wait().unwrap(), DONE);
+        }
+        assert_eq!(first.wait().unwrap(), DONE);
+        machine.shutdown(Duration::ZERO).unwrap();
+    });
+}
+
 /// It goes on, and nobody will ever read its output.
 #[test]
 fn a_program_that_nobody_waits_for() {
@@ -634,9 +660,14 @@ fn what_no_machine_can_be() {
             }
         }
         let small = start(|b| b.memory(2 << 20)).err();
-        assert!(
-            matches!(small, Some(Error::BadKernel(BadKernel::TooBig))),
-            "{small:?}"
+        let small = small.expect("no kernel fits in there");
+        let words = small.to_string();
+        let Error::TooLittleMemory { least } = small else {
+            panic!("{words}")
+        };
+        assert_eq!(
+            words,
+            format!("this machine needs at least {least} bytes of memory")
         );
         let text = builder(b"not a kernel".to_vec()).start(LIMIT).err();
         assert!(matches!(text, Some(Error::BadKernel(_))), "{text:?}");

@@ -46,6 +46,9 @@ impl Step {
     /// This CPU sends slot `n`, waits for the answer, and sends it again, until the answer has an error. After
     /// a thousand times it panics.
     pub const REPEAT: u32 = 14;
+    /// Sleeps until one more reply has come to this CPU. CPU 0 sends slot `n` once this one has looked and found
+    /// nothing, and waits for its own answer. So if that is what the reply waits for, it has to wake this CPU.
+    pub const SLEEP: u32 = 15;
 }
 
 pub const PERSONALITY: PersonalityName = PersonalityName::of(b"peer");

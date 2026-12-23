@@ -43,6 +43,11 @@ crate::mistakes! {
     LookRelaxed => [
         "carrick-wire model::holds::a_request_is_whole" says "a request in pieces",
         "carrick-wire model::holds::a_reply_is_whole" says "a reply that isn't there yet"];
+    /// The model's numbers get their orders, and the CPU's own don't. An x86-64 CPU keeps them anyway.
+    RealLoadsAreRelaxed => ["carrick-wire what_belongs_to_a_number_comes_with_it"
+        says "Data race detected"] only_on "miri";
+    RealStoresAreRelaxed => ["carrick-wire what_belongs_to_a_number_comes_with_it"
+        says "Data race detected"] only_on "miri";
     /// The counts wrap at the number of places. So a full ring looks empty. And the model starts just below
     /// 2³², where the tail then seems to be further ahead than there are places.
     CountersStopAtTheTable => ["carrick-wire model::holds::the_counters_wrap"
