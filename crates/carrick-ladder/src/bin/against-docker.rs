@@ -16,8 +16,10 @@ use carrick_ladder::{
     times::{Run, TURNS, Times, judge},
 };
 use std::{
-    env,
-    process::{Command, ExitCode, Stdio as Pipe},
+    array, env,
+    process::{Command, ExitCode, Stdio as Pipe, exit},
+    sync::mpsc::{RecvTimeoutError, channel},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -25,10 +27,16 @@ use std::{
 const TIMED: [(&str, u64); 2] = [("calls", 0), ("lines", 4_000_000 * 23)];
 /// On each side.
 const CPUS: u32 = 2;
-/// Far longer than a machine needs to start.
-const LIMIT: Duration = Duration::from_secs(60);
+/// Whoever hasn't come back by then hangs. Far longer than any step takes.
+const LIMIT: Duration = Duration::from_secs(600);
 
 fn main() -> ExitCode {
+    if cfg!(debug_assertions) {
+        eprintln!(
+            "Only a build with `--release` is a measure. In this one carrick's own threads are slow."
+        );
+        return ExitCode::FAILURE;
+    }
     let asked: Vec<String> = env::args().skip(1).collect();
     let known = |name: &String| TIMED.iter().any(|(timed, _)| timed == name);
     if let Some(name) = asked.iter().find(|name| !known(name)) {
@@ -50,7 +58,14 @@ fn main() -> ExitCode {
     println!("{}", said(&mut Command::new("uptime")).trim());
     let about = "Docker {{.ServerVersion}} on Linux {{.KernelVersion}} with {{.NCPU}} CPUs";
     println!("{}", docker(&["info", "--format", about]).trim());
-    println!("{CPUS} CPUs for each side. carrick's own threads on this host come on top of them.");
+    let options = docker(&["info", "--format", "{{.SecurityOptions}}"]);
+    println!(
+        "Each side has {CPUS} CPUs. For Docker that is as much time as so many have, on any of this host's: `--cpus`.
+For carrick it is a machine with so many, and its own threads on this host come on top.
+Docker runs its containers as it does for everybody: {}.
+Where that has `seccomp`, and not `unconfined`, Linux looks at each of their calls first.",
+        options.trim()
+    );
 
     let ships = "carrick-kernel-linux";
     let kernel = System::from_kernel_file(build_kernel_as("release", ships, ships));
@@ -58,8 +73,15 @@ fn main() -> ExitCode {
     let mut good = true;
     for &(spec, bytes) in timed {
         println!("\n{}, {TURNS} times each, by turns:", spec.name);
-        let turns = [(); TURNS].map(|()| {
-            let sides = [image.run(spec), on_carrick(&kernel, spec)];
+        let turns: [_; TURNS] = array::from_fn(|turn| {
+            // Whoever goes second has a warmer CPU, so each does that as often as the other.
+            let sides = if turn.is_multiple_of(2) {
+                let docker = image.run(spec);
+                [docker, on_carrick(&kernel, spec)]
+            } else {
+                let carrick = on_carrick(&kernel, spec);
+                [image.run(spec), carrick]
+            };
             let right = (RecordStatus::Exited(0), bytes);
             for run in sides {
                 assert_eq!((run.status, run.bytes), right, "{} went wrong", spec.name);
@@ -95,23 +117,25 @@ fn listed(name: &str) -> &'static Spec {
 /// On a machine of its own, so that nothing of ours runs while it is Docker's turn. Starting and stopping that
 /// isn't in the time, as starting a container isn't.
 fn on_carrick(kernel: &System, spec: &Spec) -> Run {
-    let machine = Machine::builder(kernel.clone()).cpus(CPUS);
-    let machine = machine.start(LIMIT).expect("a machine");
-    let launch = LaunchSpec {
-        stdout: Stdio::Captured { most: 1 << 27 },
-        ..launch(spec, &[])
-    };
-    let (start, busy) = (Instant::now(), cpu_time());
-    let output = machine.run(launch).and_then(Running::wait_with_output);
-    let (took, cpu) = (start.elapsed(), cpu_time() - busy);
-    let output = output.expect("it runs");
-    machine.shutdown(Duration::ZERO).expect("every CPU halts");
-    Run {
-        took,
-        cpu,
-        status: status(output.end),
-        bytes: output.stdout.bytes.len() as u64,
-    }
+    within(&format!("carrick, with `{}`,", spec.name), || {
+        let machine = Machine::builder(kernel.clone()).cpus(CPUS);
+        let machine = machine.start(LIMIT).expect("a machine");
+        let launch = LaunchSpec {
+            stdout: Stdio::Captured { most: 1 << 27 },
+            ..launch(spec, &[])
+        };
+        let (start, busy) = (Instant::now(), cpu_time());
+        let output = machine.run(launch).and_then(Running::wait_with_output);
+        let (took, cpu) = (start.elapsed(), cpu_time() - busy);
+        let output = output.expect("it runs");
+        machine.shutdown(Duration::ZERO).expect("every CPU halts");
+        Run {
+            took,
+            cpu,
+            status: status(output.end),
+            bytes: output.stdout.bytes.len() as u64,
+        }
+    })
 }
 
 /// How long this process has had a CPU, with all its threads and the machine's CPUs.
@@ -179,9 +203,26 @@ fn file(spec: &Spec) -> String {
 fn docker(args: &[&str]) -> String {
     said(Command::new("docker").args(args))
 }
+/// Does this step. If it hangs, everything ends here, and says whose fault that is. What hangs in Docker stays there, for
+/// somebody to look at.
+fn within<T>(who: &str, step: impl FnOnce() -> T) -> T {
+    let (done, over) = channel::<()>();
+    thread::scope(|all| {
+        all.spawn(move || {
+            if over.recv_timeout(LIMIT) == Err(RecvTimeoutError::Timeout) {
+                eprintln!("{who} hasn't come back after {LIMIT:?}");
+                exit(1)
+            }
+        });
+        let did = step();
+        drop(done);
+        did
+    })
+}
 /// What it writes. What it complains about goes where our own complaints go.
 fn said(command: &mut Command) -> String {
-    let ran = command.stderr(Pipe::inherit()).output();
+    command.stderr(Pipe::inherit());
+    let ran = within(&format!("{command:?}"), || command.output());
     let ran = ran.unwrap_or_else(|why| panic!("{command:?}: {why}"));
     assert!(ran.status.success(), "{command:?}: {}", ran.status);
     String::from_utf8(ran.stdout).expect("text")

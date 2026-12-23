@@ -322,11 +322,13 @@ fn times_says_what_a_program_did() {
             .spawn()
             .expect("Linux runs it");
         let mut to_cat = cat.stdin.take().expect("its input");
-        // Far more than a pipe holds. Once it is written, `cat` runs, and has read some. And so much that starting
-        // `times` takes no time beside it.
+        // So much that starting `times` takes no time beside it.
         let all = vec![b'x'; 256 << 20];
-        to_cat.write_all(&all).expect("it reads");
+        // The first part is more than a pipe holds. Once it is written, `cat` runs, and has read some.
+        let (first, rest) = all.split_at(1 << 20);
+        to_cat.write_all(first).expect("it reads");
         let runs = Instant::now();
+        to_cat.write_all(rest).expect("it reads");
         #[expect(
             clippy::disallowed_methods,
             reason = "nobody waits: it makes the time long"
