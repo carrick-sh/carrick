@@ -195,8 +195,10 @@ pub(crate) fn until_ready<const N: usize>(
     let bytes = bytes.into_iter().map(on(libc::POLLIN));
     let room = room.into_iter().map(on(libc::POLLOUT));
     let mut all: Vec<_> = bytes.chain(room).collect();
-    // SAFETY: so many of them, and it changes nothing else. Whatever it says, the caller looks at all of them.
-    unsafe { libc::poll(all.as_mut_ptr(), all.len() as libc::nfds_t, -1) };
+    // There are never so many. The caller looks at all of them in any case.
+    let len = libc::nfds_t::try_from(all.len()).unwrap_or(0);
+    // SAFETY: there are as many of them, and it changes nothing else.
+    unsafe { libc::poll(all.as_mut_ptr(), len, -1) };
 }
 
 #[cfg(test)]
