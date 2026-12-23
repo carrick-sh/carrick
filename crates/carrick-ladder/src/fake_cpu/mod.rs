@@ -4,7 +4,7 @@
 //! [`alone`](crate::alone::alone). What belongs to a CPU is in the machine's record of that CPU, or in
 //! [`Fake`]'s. A host thread knows only which CPU it has now.
 //!
-//! [`Fake::run`] starts a machine with one thread for each CPU.
+//! [`Fake::run`] starts a machine with one thread for each CPU, and [`FakeCpu::boot`] one with a kernel.
 //!
 //! **It promises no more than a real CPU.** Under Miri, `wake`, `idle` and `alarm` order only what
 //! [`Arch`] says, so Miri finds an order that the kernel forgot. In an ordinary run the lock on `Power`
@@ -15,7 +15,7 @@ mod threads;
 
 pub use crate::one_each::OneEach as Fake;
 pub use memory::{FakeFlush, FakePte, FakeRoot};
-pub use programs::FakeRegs;
+pub use programs::{FakeRegs, Step};
 
 use crate::one_each::{Errands, OwnSeat, errands};
 use carrick_arch::*;
@@ -31,7 +31,7 @@ use std::{
     sync::{
         Condvar, Mutex, MutexGuard, OnceLock,
         atomic::{
-            AtomicBool, AtomicUsize,
+            AtomicBool, AtomicU64, AtomicUsize,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
     },
@@ -43,7 +43,7 @@ pub struct Setup {
     pub cpus: u32,
     /// In whole blocks of 2 MiB.
     pub ram: u64,
-    /// What a CPU does at a drain point.
+    /// What a CPU of [`Fake`] does at a drain point. A kernel has its own.
     pub drain: Errands,
 }
 
@@ -51,19 +51,25 @@ pub struct Machine {
     ram: GuestRam,
     /// The kernel's stacks. Only a test runs on one, if it wants to see how deep it went.
     stacks: OnceLock<GuestRam>,
+    /// For each frame, what was in it when somebody last published it as code.
+    code: OnceLock<GuestRam>,
+    /// How often somebody has published page-table entries.
+    published: AtomicU64,
     started: Instant,
     cpus: Vec<One>,
     /// How many have done what [`Fake::run`] gave them.
     finished: AtomicUsize,
     power: Mutex<Power>,
-    /// All have finished, and nobody has anything left to do.
+    /// All have finished, and nobody has anything left to do. Or one has halted.
     over: Condvar,
     /// [`Fake::run`] has seen that.
     #[cfg(carrick_planted)]
     returned: AtomicBool,
+    threads: threads::Threads,
 }
 struct One {
     head: CpuHead,
+    user: Mutex<memory::User>,
     woken: Condvar,
     /// How many interrupts have come.
     #[cfg(carrick_planted)]
@@ -80,9 +86,11 @@ impl One {
         self.alarm.lock().expect("a panic ends the process")
     }
 }
-/// Who sleeps. Nobody touches it under Miri.
+/// Who sleeps. Under Miri no CPU touches it until it halts.
 struct Power {
     idle: [bool; MAX_CPUS],
+    /// What the first one that halted said.
+    halted: Option<HaltCode>,
 }
 
 static MACHINE: OnceLock<Machine> = OnceLock::new();
@@ -106,10 +114,13 @@ impl Machine {
         let new = Machine {
             ram: GuestRam::new(RAM_BASE, setup.ram).expect("RAM in whole blocks"),
             stacks: OnceLock::new(),
+            code: OnceLock::new(),
+            published: AtomicU64::new(0),
             started: Instant::now(),
             cpus: (0..setup.cpus)
                 .map(|cpu| One {
                     head: CpuHead::new(CpuId(cpu)),
+                    user: Mutex::default(),
                     woken: Condvar::new(),
                     #[cfg(carrick_planted)]
                     rang: AtomicUsize::new(0),
@@ -121,10 +132,12 @@ impl Machine {
             finished: AtomicUsize::new(0),
             power: Mutex::new(Power {
                 idle: [false; MAX_CPUS],
+                halted: None,
             }),
             over: Condvar::new(),
             #[cfg(carrick_planted)]
             returned: AtomicBool::new(false),
+            threads: threads::Threads::new(setup.cpus),
         };
         let first = MACHINE.set(new).is_ok();
         assert!(first, "one machine for each process: use `alone`");
@@ -149,6 +162,11 @@ impl Machine {
         let len = (FakeCpu::STACKS * 2 * KernelStack::LEN) as u64;
         self.stacks
             .get_or_init(|| GuestRam::new(Gpa(0), len).expect("room for the stacks"))
+    }
+    fn code(&self) -> &GuestRam {
+        let len = self.ram.mapping().1;
+        self.code
+            .get_or_init(|| GuestRam::new(Gpa(0), len).expect("room for the code"))
     }
     fn cpu(&self, cpu: CpuId) -> &One {
         let one = self.cpus.get(cpu.0 as usize);
