@@ -337,9 +337,13 @@ unsafe impl Arch for FakeCpu {
         // SAFETY: inside the mapping.
         unsafe { start.add(at as usize) }
     }
-    unsafe fn copy_user(to: *mut u8, from: *const u8, len: usize) -> usize {
+    unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize {
         // SAFETY: the caller's.
-        unsafe { memory::copy_user(to, from, len) }
+        unsafe { memory::read_user(to, from, len) }
+    }
+    unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usize {
+        // SAFETY: the caller's.
+        unsafe { memory::write_user(to, from, len) }
     }
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused> {
         memory::user_u32(at, op)
