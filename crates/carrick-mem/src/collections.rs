@@ -116,7 +116,6 @@ impl<T, S: Sys> Deref for Array<T, S> {
 
 /// One value in a piece of the heap.
 struct Own<T, S: Sys> {
-    at: NonNull<T>,
     memory: Piece<S>,
     from: PhantomData<T>,
 }
@@ -136,21 +135,22 @@ impl<T, S: Sys> Own<T, S> {
     }
     /// `memory` came from `room`.
     fn new(memory: Piece<S>, v: T) -> Own<T, S> {
-        let at = memory.at().cast::<T>();
         // SAFETY: it has the right size, and is ours alone.
-        unsafe { at.write(v) };
+        unsafe { memory.at().cast().write(v) };
         Own {
-            at,
             memory,
             from: PhantomData,
         }
+    }
+    fn at(&self) -> NonNull<T> {
+        self.memory.at().cast()
     }
     fn into_inner(self) -> T {
         let this = mem::ManuallyDrop::new(self);
         // SAFETY: each is moved out once, and `this` isn't dropped. The value goes first, because its
         // memory is written to as soon as it's given back.
         unsafe {
-            let v = this.at.read();
+            let v = this.at().read();
             drop(NonNull::from(&this.memory).read());
             v
         }
@@ -159,20 +159,20 @@ impl<T, S: Sys> Own<T, S> {
 impl<T, S: Sys> Drop for Own<T, S> {
     fn drop(&mut self) {
         // SAFETY: it is a value, and nobody uses it after this. Then its memory goes.
-        unsafe { self.at.drop_in_place() }
+        unsafe { self.at().drop_in_place() }
     }
 }
 impl<T, S: Sys> Deref for Own<T, S> {
     type Target = T;
     fn deref(&self) -> &T {
         // SAFETY: it is a value, and ours.
-        unsafe { self.at.as_ref() }
+        unsafe { self.at().as_ref() }
     }
 }
 impl<T, S: Sys> DerefMut for Own<T, S> {
     fn deref_mut(&mut self) -> &mut T {
         // SAFETY: as above.
-        unsafe { self.at.as_mut() }
+        unsafe { self.at().as_mut() }
     }
 }
 
@@ -180,8 +180,7 @@ impl<T, S: Sys> DerefMut for Own<T, S> {
 pub struct Map<K: Ord, V, S: Sys> {
     top: Tree<K, V, S>,
 }
-/// Lower keys are on the left. The two sides differ in height by at most one, so nothing here is
-/// deeper than one and a half times the logarithm of how many there are.
+/// Lower keys are on the left. The two sides differ in height by at most one.
 struct Entry<K, V, S: Sys> {
     key: K,
     value: V,
@@ -191,6 +190,49 @@ struct Entry<K, V, S: Sys> {
 }
 type Owned<K, V, S> = Own<Entry<K, V, S>, S>;
 type Tree<K, V, S> = Option<Owned<K, V, S>>;
+#[derive(Clone, Copy)]
+enum Side {
+    Left,
+    Right,
+}
+impl<K, V, S: Sys> Entry<K, V, S> {
+    fn side(&mut self, side: Side) -> &mut Tree<K, V, S> {
+        match side {
+            Side::Left => &mut self.left,
+            Side::Right => &mut self.right,
+        }
+    }
+}
+
+/// The way down from the top of a map, a bit for each turn. No map is 64 high, because it would have
+/// more entries than there are bytes of RAM.
+struct Way {
+    turns: u32,
+    /// Bit `n` is set if turn `n` goes to the right.
+    right: u64,
+}
+impl Way {
+    const fn new() -> Way {
+        Way { turns: 0, right: 0 }
+    }
+    fn turn(&mut self, side: Side) {
+        self.right |= (side as u64) << self.turns;
+        self.turns += 1
+    }
+    fn follow<'a, K, V, S: Sys>(&self, top: &'a mut Tree<K, V, S>) -> &'a mut Tree<K, V, S> {
+        let mut place = top;
+        for turn in 0..self.turns {
+            let side = if self.right >> turn & 1 == 0 {
+                Side::Left
+            } else {
+                Side::Right
+            };
+            place = must(place.as_mut(), "the way leaves the map").side(side)
+        }
+        place
+    }
+}
+
 /// An entry with its memory, but not yet in a map.
 pub struct Vacant<K: Ord, V, S: Sys> {
     memory: Piece<S>,
@@ -210,13 +252,10 @@ impl<K: Ord, V, S: Sys> Map<K, V, S> {
     }
     /// Can't fail. Returns what was there.
     pub fn insert(&mut self, room: Vacant<K, V, S>, key: K, v: V) -> Option<V> {
-        let mut place = &mut self.top;
-        while let Some(entry) = place {
-            place = match key.cmp(&entry.key) {
-                Ordering::Less => &mut entry.left,
-                Ordering::Greater => &mut entry.right,
-                Ordering::Equal => return Some(mem::replace(&mut entry.value, v)),
-            }
+        let way = self.way_to(&key);
+        let place = way.follow(&mut self.top);
+        if let Some(entry) = place {
+            return Some(mem::replace(&mut entry.value, v));
         }
         let new = Entry {
             key,
@@ -225,8 +264,8 @@ impl<K: Ord, V, S: Sys> Map<K, V, S> {
             left: None,
             right: None,
         };
-        let new = Own::new(room.memory, new);
-        self.top = Some(add(self.top.take(), new));
+        *place = Some(Own::new(room.memory, new));
+        self.level_above(way);
         None
     }
     pub fn get(&self, key: &K) -> Option<&V> {
@@ -241,69 +280,79 @@ impl<K: Ord, V, S: Sys> Map<K, V, S> {
         None
     }
     pub fn remove(&mut self, key: &K) -> Option<V> {
-        let (rest, found) = take_out(self.top.take(), key);
-        self.top = rest;
-        Some(found?.into_inner().value)
+        let mut way = self.way_to(key);
+        let place = way.follow(&mut self.top);
+        let mut found = place.take()?;
+        let (left, mut right) = (found.left.take(), found.right.take());
+        *place = if right.is_none() {
+            left
+        } else {
+            // The next higher one takes its place. That's the lowest on its right.
+            way.turn(Side::Right);
+            let (mut lowest, mut down) = (&right, Way::new());
+            while let Some(entry) = lowest
+                && entry.left.is_some()
+            {
+                way.turn(Side::Left);
+                down.turn(Side::Left);
+                lowest = &entry.left
+            }
+            let lowest = down.follow(&mut right);
+            let mut next = must(lowest.take(), "there is one on the right");
+            *lowest = next.right.take();
+            next.left = left;
+            next.right = right;
+            next.height = found.height;
+            Some(next)
+        };
+        self.level_above(way);
+        Some(found.into_inner().value)
+    }
+    /// To where the key is, or would be.
+    fn way_to(&self, key: &K) -> Way {
+        let (mut place, mut way) = (&self.top, Way::new());
+        while let Some(entry) = place {
+            if cfg!(debug_assertions) {
+                let (left, right) = (height(&entry.left), height(&entry.right));
+                let level = left.abs_diff(right) <= 1 && entry.height == left.max(right) + 1;
+                check(level, "a map isn't level");
+            }
+            let side = match key.cmp(&entry.key) {
+                Ordering::Less => Side::Left,
+                Ordering::Greater => Side::Right,
+                Ordering::Equal => break,
+            };
+            way.turn(side);
+            place = match side {
+                Side::Left => &entry.left,
+                Side::Right => &entry.right,
+            }
+        }
+        way
+    }
+    /// Something came or went where `way` ends. So this looks at each entry above it, from the lowest
+    /// up, until one is as high as it was.
+    fn level_above(&mut self, mut way: Way) {
+        while let Some(turns) = way.turns.checked_sub(1) {
+            way.turns = turns;
+            let place = way.follow(&mut self.top);
+            let entry = must(place.take(), "the way leaves the map");
+            let before = entry.height;
+            let entry = level(entry);
+            let same = entry.height == before;
+            *place = Some(entry);
+            if same {
+                break;
+            }
+        }
     }
 }
 fn height<K, V, S: Sys>(tree: &Tree<K, V, S>) -> u32 {
     tree.as_ref().map_or(0, |entry| entry.height)
 }
-/// `new`'s key isn't in the tree.
-fn add<K: Ord, V, S: Sys>(tree: Tree<K, V, S>, new: Owned<K, V, S>) -> Owned<K, V, S> {
-    let Some(mut entry) = tree else { return new };
-    let side = if new.key < entry.key {
-        &mut entry.left
-    } else {
-        &mut entry.right
-    };
-    *side = Some(add(side.take(), new));
-    level(entry)
-}
-/// The tree without that entry, and the entry.
-fn take_out<K: Ord, V, S: Sys>(tree: Tree<K, V, S>, key: &K) -> (Tree<K, V, S>, Tree<K, V, S>) {
-    let Some(mut entry) = tree else {
-        return (None, None);
-    };
-    let side = match key.cmp(&entry.key) {
-        Ordering::Less => &mut entry.left,
-        Ordering::Greater => &mut entry.right,
-        Ordering::Equal => {
-            let (left, right) = (entry.left.take(), entry.right.take());
-            let Some(right) = right else {
-                return (left, Some(entry));
-            };
-            let (rest, mut next) = first_of(right);
-            next.left = left;
-            next.right = rest;
-            return (Some(level(next)), Some(entry));
-        }
-    };
-    let (rest, found) = take_out(side.take(), key);
-    *side = rest;
-    (Some(level(entry)), found)
-}
-/// The tree without its lowest entry, and that one.
-fn first_of<K: Ord, V, S: Sys>(mut entry: Owned<K, V, S>) -> (Tree<K, V, S>, Owned<K, V, S>) {
-    let Some(left) = entry.left.take() else {
-        return (entry.right.take(), entry);
-    };
-    let (rest, first) = first_of(left);
-    entry.left = rest;
-    (Some(level(entry)), first)
-}
 /// One side may have become two higher than the other. Turns them until it isn't, and notes the
 /// height.
-fn level<K, V, S: Sys>(entry: Owned<K, V, S>) -> Owned<K, V, S> {
-    let top = turn(entry);
-    if cfg!(debug_assertions) {
-        let (left, right) = (height(&top.left), height(&top.right));
-        let known = top.height == left.max(right) + 1;
-        check(known && left.abs_diff(right) <= 1, "a map isn't level");
-    }
-    top
-}
-fn turn<K, V, S: Sys>(mut entry: Owned<K, V, S>) -> Owned<K, V, S> {
+fn level<K, V, S: Sys>(mut entry: Owned<K, V, S>) -> Owned<K, V, S> {
     const HIGH: &str = "the higher side has an entry";
     let (left, right) = (height(&entry.left), height(&entry.right));
     entry.height = left.max(right) + 1;
@@ -346,6 +395,22 @@ fn turn_left<K, V, S: Sys>(mut entry: Owned<K, V, S>) -> Owned<K, V, S> {
     top.height = height(&top.right).max(entry.height) + 1;
     top.left = Some(entry);
     top
+}
+impl<K: Ord, V, S: Sys> Drop for Map<K, V, S> {
+    /// One by one. While the top has a left side, that goes on top of it.
+    fn drop(&mut self) {
+        let mut tree = self.top.take();
+        while let Some(mut entry) = tree {
+            tree = match entry.left.take() {
+                Some(mut left) => {
+                    entry.left = left.right.take();
+                    left.right = Some(entry);
+                    Some(left)
+                }
+                None => entry.right.take(),
+            }
+        }
+    }
 }
 impl<K: Ord, V, S: Sys> Default for Map<K, V, S> {
     fn default() -> Self {
