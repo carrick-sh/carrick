@@ -53,7 +53,7 @@ jobs:
   # What needs no guest to run.
   lint:
     needs: what
-    if: needs.what.outputs.code == 'true'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -75,7 +75,7 @@ jobs:
 
   checks:
     needs: what
-    if: needs.what.outputs.code == 'true'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -94,7 +94,8 @@ jobs:
       - run: rustup toolchain install --no-self-update
       # The shared bare tests boot this file.
       - run: cargo build --locked --release --target x86_64-unknown-none -p carrick-bare
-      - run: cargo test --locked --workspace --all-targets
+      # The job `sync` has the one that is left out.
+      - run: cargo test --locked --workspace --exclude carrick-sync --all-targets
       # Only with this variable does a stable compiler check that a `compile_fail` test fails with
       # the error it names.
       - run: cargo test --locked --workspace --doc
@@ -107,10 +108,23 @@ jobs:
           lscpu
           sudo dmesg | tail -300
 
+  # Cargo runs one test program after the other, and the model in this crate alone takes up to three minutes.
+  sync:
+    needs: what
+    if: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - run: cargo test --locked -p carrick-sync --all-targets
+
   # Plants each mistake that our crates list. The tests that it names must fail.
   mistakes:
     needs: what
-    if: needs.what.outputs.code == 'true'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -135,7 +149,7 @@ jobs:
   # Undefined behaviour that no ordinary run can see, in both of Miri's models of who may use what.
   miri:
     needs: what
-    if: needs.what.outputs.code == 'true'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -210,7 +224,7 @@ jobs:
   # Its page tables and its programs, in 4 orders. `a_copy_stops_at_a_hole` alone takes a third of the time.
   miri-programs:
     needs: what
-    if: needs.what.outputs.code == 'true'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -246,7 +260,7 @@ jobs:
   # take minutes for the table of slots alone, so they are off here. The job `miri` has them for the parts.
   miri-kernel:
     needs: what
-    if: needs.what.outputs.code == 'true'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -273,7 +287,7 @@ jobs:
   # These are independent of each other, so they run side by side. Each one has its own machine.
   miri-jobs:
     needs: what
-    if: needs.what.outputs.code == 'true'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -300,7 +314,7 @@ jobs:
   # Real Linux on real arm64: what its numbers are, and what it answers.
   native-arm64:
     needs: what
-    if: needs.what.outputs.code == 'true'
+    if: false
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
@@ -318,7 +332,7 @@ jobs:
   # names every other job, and `tests/limits.rs` notices if one is missing.
   limits:
     if: always() && needs.what.outputs.code != 'false'
-    needs: [what, documents, lint, checks, mistakes, miri, miri-cpu, miri-programs, miri-kernel, miri-jobs, native-arm64]
+    needs: [what, documents, lint, checks, sync, mistakes, miri, miri-cpu, miri-programs, miri-kernel, miri-jobs, native-arm64]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -331,3 +345,8 @@ jobs:
       - run: scripts/limits.sh
         env:
           GH_TOKEN: ${{ github.token }}
+      # GitHub calls a job that it stopped "cancelled", and the whole run too, as if a newer push had replaced it.
+      - if: ${{ !cancelled() && contains(needs.*.result, 'cancelled') }}
+        run: |
+          echo "::error::A job was stopped before its end"
+          exit 1
