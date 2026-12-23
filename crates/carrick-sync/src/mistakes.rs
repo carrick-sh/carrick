@@ -131,6 +131,18 @@ carrick_wire::mistakes! {
     /// `wait_any` lets an alert hide a ready gate.
     AnyRefusedBlind => ["carrick-sync model::threads::many::any_ready_and_signalled"
         says "a pending signal hid a ready descriptor"];
+    /// Waiting on several, a kill is only noted.
+    AnyIgnoresAKill => ["carrick-sync model::threads::many::any_killed"
+        says "a thread sleeps for ever"];
+    /// A requeue comes to the waiters that it has just put at the end of the same queue.
+    RequeueMovesTwice => ["carrick-sync model::threads::many::requeue_to_the_same_word"
+        says "I9: a waiter was moved more than once"];
+    /// A thread waits in several places. The idle check goes by the last one that it looks at.
+    TheLastPlaceDecides => ["carrick-sync model::threads::many::idle_check"
+        says "nobody saw that a wake was lost"];
+    /// A wait is over, and the idle check still looks where it was.
+    OldPlacesStay => ["carrick-sync model::threads::many::idle_check"
+        says "it doesn't say what the thread waits for"];
     /// A `take` that lets an earlier waiter go isn't noticed.
     OnePass => [
         "carrick-sync model::threads::many::two_passes"
@@ -179,6 +191,12 @@ carrick_wire::mistakes! {
     LooksThenClears => ["carrick-sync model::threads::many::signal"
         says "a thread sleeps for ever"];
     // Locks.
+    /// Whoever waits for a sleeping lock never gives up.
+    MutexForgetsTheDeadline => ["carrick-sync model::locks::many::mutex_gives_up"
+        says "a thread sleeps for ever"];
+    /// Or can't be told anything there.
+    MutexIsDeaf => ["carrick-sync model::locks::many::mutex_hears_a_signal"
+        says "a thread sleeps for ever"];
     UnlockRelaxed => ["carrick-sync model::locks::many::spinlock"
         says "Causality violation: Concurrent write accesses"];
     /// A requeue whose two words share a gate.
