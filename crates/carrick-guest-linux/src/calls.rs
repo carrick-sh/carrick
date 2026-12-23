@@ -240,8 +240,8 @@ fn a_nonblocking_write_doesnt_wait() {
     })
 }
 
-/// There's nothing before the page of data, and nothing behind it. A length that is wrong comes before a hole, but only if
-/// Linux has seen it by then. Linux 7.0 said all of these, for a pipe and for the null device.
+/// There's nothing before the page of data, and nothing behind it. The first piece that is wrong counts. Linux 7.0 (x86-64)
+/// said all of these, for a pipe, a file and the null device.
 #[test]
 fn a_list_that_runs_into_a_hole() {
     alone("calls::a_list_that_runs_into_a_hole", || {
@@ -281,10 +281,10 @@ fn a_list_that_runs_into_a_hole() {
             (at_the_end(&[[KERNELS, 1], bad]), 3, invalid),
             (torn(&[bad]), 2, invalid),
             (torn(&[good]), 2, fault),
-            // Only an address is missing, and Linux hasn't looked for it yet.
-            (at_the_start(LEN, &[negative]), 1, invalid),
+            // An address is missing, so nobody looks at the length beside it, or at any behind that.
+            (at_the_start(LEN, &[negative]), 1, fault),
             (at_the_start(LEN, &[1]), 1, fault),
-            (at_the_start(LEN, &[1, bad[0], bad[1]]), 2, invalid),
+            (at_the_start(LEN, &[1, bad[0], bad[1]]), 2, fault),
             // Here a length is missing.
             (at_the_start(PIECE, &bad), 2, fault),
         ]) {

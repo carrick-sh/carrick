@@ -320,6 +320,20 @@ pub(crate) fn list<S: Sys, T: Record>(
     cx: &mut Cx<'_, S>,
     range: UserRange,
 ) -> Result<Array<T, S>, Early> {
+    let Copied { all, done } = as_far_as_it_goes(cx, range)?;
+    done?;
+    Ok(all)
+}
+/// The records of a list before the first one that isn't all there, and why it ends with them.
+struct Copied<T, S: Sys> {
+    all: Array<T, S>,
+    done: Result<(), NotCopied>,
+}
+/// The same as [`list`], but it has whatever comes before a record that isn't all there.
+fn as_far_as_it_goes<S: Sys, T: Record>(
+    cx: &mut Cx<'_, S>,
+    range: UserRange,
+) -> Result<Copied<T, S>, Early> {
     let count = must(
         range.len().checked_div(size_of::<T>()),
         "a record has a size",
@@ -333,37 +347,22 @@ pub(crate) fn list<S: Sys, T: Record>(
         check(all.push(one).is_ok(), "there is room for all of them");
         Ok(())
     });
-    done.map_err(|why| not_copied(cx, why))?;
-    Ok(all)
+    let done = done.map_err(|why| not_copied(cx, why));
+    Ok(Copied { all, done })
 }
-/// The list of writev(2). If a part of it isn't there, a negative length can still come first: Linux 7.0 looks at every
-/// length before it looks at any address. So 8 bytes of a hole are EFAULT, unless a length before them is wrong.
-///
-/// The lengths are read again for that. It only decides which error the program hears, and nothing is written.
+/// The list of writev(2). The first piece that is wrong counts: if its length is negative, that is EINVAL, also if a later
+/// piece isn't there. Linux 7.0 (x86-64) said so of 5112 lists that begin or end in a hole.
 pub(crate) fn list_of_writev<S: Sys>(
     cx: &mut Cx<'_, S>,
     range: UserRange,
 ) -> Result<Array<Iovec, S>, Early> {
-    const AT: usize = offset_of!(Iovec, len);
-    const WHOLE: &str = "a list of whole pieces";
-    let got = list(cx, range);
-    if !matches!(got, Err(Early::Refused(Errno::EFAULT))) || wrong!(AHoleHidesALength) {
-        return got;
+    let Copied::<Iovec, S> { all, done } = as_far_as_it_goes(cx, range)?;
+    let negative = all.iter().any(|piece| is_negative(piece.len));
+    if done == Err(NotCopied::Fault) && negative && !wrong!(AHoleHidesALength) {
+        return Err(Errno::EINVAL.into());
     }
-    let mut rest = range;
-    while !rest.is_empty() {
-        let (this, later) = must(rest.split_at(size_of::<Iovec>()), WHOLE);
-        let (_, len) = must(this.split_at(AT), WHOLE);
-        let len = Place {
-            range: Some(len),
-            what: PhantomData,
-        };
-        if is_negative(len.get(cx)?) {
-            return Err(Errno::EINVAL.into());
-        }
-        rest = later
-    }
-    Err(Errno::EFAULT.into())
+    done?;
+    Ok(all)
 }
 fn is_negative(len: Word) -> bool {
     left_in_memory(len).0.cast_signed() < 0
