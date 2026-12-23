@@ -85,7 +85,7 @@ jobs:
   # Undefined behaviour that no ordinary run can see, in both of Miri's models of who may use what.
   miri:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -184,6 +184,26 @@ jobs:
           a_thread_is_whole_on_the_next_cpu
           a_cpu_that_wakes_waits_for_the_one_that_looks
           a_kill_meets_a_programs_own_end
+        env:
+          MIRIFLAGS: -Zmiri-ignore-leaks -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
+
+  # These are independent of each other, so they run side by side. Each one has its own machine.
+  miri-jobs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        tests:
+          - a_killed_writer_leaves_its_room stop_ends_everything_and_halts a_stop_beside_a_launch
+          - two_programs_that_end_at_once_are_both_reported a_command_comes_as_a_wait_ends
+          - kills_at_any_time
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly-2026-12-22 --profile minimal -c miri -c rust-src
+      - run: scripts/miri-each.sh jobs ${{ matrix.tests }}
         env:
           MIRIFLAGS: -Zmiri-ignore-leaks -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
 

@@ -1,5 +1,8 @@
 //! What the [`Host`](super::Host) remembers, as `carrick`'s own does: which jobs run, what they were offered, and
 //! which streams are open. So every test looks whether the kernel keeps its side of `carrick-wire`'s protocol.
+//!
+//! And it looks after three rules of the kernel's own, which `carrick` doesn't ask for: a stream has one `Send` out
+//! at a time, no `Close` beside it, and no other one after an error.
 use carrick_wire::{Command, JobId, News, Offer, Reply, Request, StreamId, Verb};
 use std::collections::BTreeMap;
 
@@ -11,6 +14,8 @@ pub(super) struct Book {
     offers: BTreeMap<u32, JobId>,
     /// From the kernel's `Open` until the host has answered its `Close`.
     streams: BTreeMap<u32, Stream>,
+    /// The kernel's question for a command is out.
+    asking: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Job {
@@ -30,6 +35,8 @@ enum End {
     Open,
     /// The host takes no more.
     Closed,
+    /// Its `Close` isn't answered.
+    Closing,
 }
 
 impl Book {
@@ -71,20 +78,24 @@ impl Book {
                 self.stream(stream);
             }
             Request::Close { stream } => {
-                let sending = self.stream(stream).sending;
+                let its = self.stream(stream);
                 assert!(
-                    !sending,
+                    !its.sending,
                     "it closes {stream:?} while the host takes its bytes"
-                )
+                );
+                its.state = End::Closing
             }
             Request::Report { job, news } => self.hears_news(job, news),
-            Request::NextCommand { .. } => {}
+            Request::NextCommand { .. } => {
+                assert!(!self.asking, "it asks for two commands at once");
+                self.asking = true
+            }
         }
     }
-    /// The host has answered its `Open`, and not its `Close`.
+    /// The host has answered its `Open`, and the kernel hasn't asked for its `Close`.
     fn stream(&mut self, id: StreamId) -> &mut Stream {
         let its = self.streams.get_mut(&id.0);
-        its.filter(|its| its.state != End::Asked)
+        its.filter(|its| !matches!(its.state, End::Asked | End::Closing))
             .expect("the host knows no such stream")
     }
     fn hears_news(&mut self, id: JobId, news: News) {
@@ -129,11 +140,73 @@ impl Book {
             Request::Close { stream } => {
                 self.streams.remove(&stream.0);
             }
-            Request::Recv { .. } | Request::Report { .. } | Request::NextCommand { .. } => {}
+            Request::NextCommand { .. } => self.asking = false,
+            Request::Recv { .. } | Request::Report { .. } => {}
         }
     }
     /// Once the machine is over.
     pub(super) fn is_empty(&self) -> bool {
         self.jobs.is_empty() && self.offers.is_empty() && self.streams.is_empty()
+    }
+}
+
+/// What no kernel here does yet, so no other test would miss these.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carrick_wire::{Gpa, PersonalityName, Span};
+
+    const DONE: Reply = Reply {
+        count: 0,
+        error: None,
+    };
+    const STREAM: StreamId = StreamId(7);
+    const SOME: Span = Span { at: Gpa(0), len: 1 };
+    const QUESTION: Request = Request::NextCommand { into: SOME };
+    const CLOSE: Request = Request::Close { stream: STREAM };
+
+    /// One stream is open.
+    fn book() -> Book {
+        let mut book = Book::default();
+        book.tells(&Command {
+            verb: Verb::Launch as u32,
+            job: JobId(1),
+            personality: PersonalityName::of(b"toy"),
+            stdio: [Offer::NONE, Offer(1), Offer::NONE],
+            payload: 0,
+        });
+        let open = Request::Open {
+            stream: STREAM,
+            offer: Offer(1),
+        };
+        book.hears(&open);
+        book.answers(&open, &DONE);
+        book
+    }
+    #[test]
+    #[should_panic = "the host knows no such stream"]
+    fn a_send_beside_a_close() {
+        let mut book = book();
+        book.hears(&CLOSE);
+        book.hears(&Request::Send {
+            stream: STREAM,
+            from: SOME,
+        })
+    }
+    #[test]
+    #[should_panic = "the host knows no such stream"]
+    fn two_closes_at_once() {
+        let mut book = book();
+        book.hears(&CLOSE);
+        book.hears(&CLOSE)
+    }
+    #[test]
+    #[should_panic = "it asks for two commands at once"]
+    fn two_questions_at_once() {
+        let mut book = book();
+        book.hears(&QUESTION);
+        book.answers(&QUESTION, &DONE);
+        book.hears(&QUESTION);
+        book.hears(&QUESTION)
     }
 }

@@ -48,6 +48,9 @@ fn main() -> ExitCode {
         ("carrick_kernel::NudgeWakesNobody", 1),
         ("carrick_kernel::OnlyItsFirstCpuIsKnown", 1),
         ("carrick_kernel::HostErrorForgotten", 1),
+        ("carrick_kernel::FaultEndsNobody", 1),
+        ("carrick_kernel::ProgramHidesTheClock", 1),
+        ("carrick_kernel::RungAlarmStaysSet", 1),
         // Measured on x86_64 KVM: 2.00 cores (peer flood + host drain).
         ("carrick::RingNeverEnds", 2),
     ];

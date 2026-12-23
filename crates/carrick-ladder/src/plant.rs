@@ -1031,8 +1031,13 @@ pub fn check_scheduled(
     );
     report.phases.vm_waits_planted = started.elapsed();
     report.phases.vm_waits_planted_runs = runs;
-    let waited = waited.into_inner().unwrap_or_else(PoisonError::into_inner);
-    report.hardly_waited = waited
+    // One of its tests may see it at once. It's here for the one that has to wait.
+    let mut longest = BTreeMap::new();
+    for (name, took) in waited.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        let known = longest.entry(name).or_insert(took);
+        *known = took.max(*known)
+    }
+    report.hardly_waited = longest
         .into_iter()
         .filter(|(_, took)| *took < WAITS)
         .collect();

@@ -7,8 +7,8 @@ use crate::{
 use carrick_arch::CpuId;
 use carrick_kernel::run;
 use carrick_wire::{
-    Command, End, HostError, How, JobId, News, Offer, PersonalityName, Reply, Request, Span,
-    StreamId, Verb, bytes_of,
+    BootRecord, Command, End, HostError, How, JobId, News, Offer, PersonalityName, Reply, Request,
+    Span, StreamId, Verb, bytes_of,
 };
 use std::collections::BTreeMap;
 
@@ -50,14 +50,18 @@ pub fn right(request: &Request) -> Reply {
 }
 
 pub fn boot(cpus: u32) -> Host {
-    let setup = Setup {
-        cpus,
-        ram: 64 << 20,
-        drain: |_| unreachable!("the kernel has its own"),
-    };
-    Host::boot(setup, |record, cpu| {
+    boot_with(cpus, 64 << 20, |record, cpu| {
         run::<FakeCpu>(record, cpu, |kinds, at| kinds.add(at, Toy::new(|| ())))
     })
+}
+/// A kernel that has other personalities, or less memory.
+pub fn boot_with(cpus: u32, ram: u64, main: fn(&'static BootRecord, CpuId) -> !) -> Host {
+    let setup = Setup {
+        cpus,
+        ram,
+        drain: |_| unreachable!("the kernel has its own"),
+    };
+    Host::boot(setup, main)
 }
 /// Which CPU is held there.
 pub fn only_one_is_at(host: &Host, at: u64) -> CpuId {
@@ -68,6 +72,19 @@ pub fn only_one_is_at(host: &Host, at: u64) -> CpuId {
 }
 pub fn write(at: u64, len: usize) -> Step {
     Step::Call([WRITE_LINE, at, len as u64])
+}
+/// How much a stream holds, unless the memory is in pieces. As much as a pipe of Linux does: pipe(7).
+pub const ROOM: usize = 16 * PAGE;
+/// Writes two pages more than that. So the program waits until the host has taken some.
+pub fn fill() -> [Step; 2] {
+    let more = (ROOM / PAGE + 1) as u64;
+    [
+        write(CODE, PAGE),
+        Step::Repeat {
+            back: 1,
+            times: more,
+        },
+    ]
 }
 pub const LEAVE: Step = Step::Call([EXIT, 0, 0]);
 pub fn code(steps: &[Step]) -> Vec<u8> {
@@ -100,20 +117,40 @@ pub fn launch_as(
         payload: code.len() as u32,
     };
     let wanted = host.command(&command, code);
-    assert!(wanted, "the kernel sleeps, and wants no command")
+    assert!(wanted, "{NOT_WANTED}")
 }
-/// The kernel says itself whether every slot and every stream's number is back.
+pub fn kill(host: &mut Host, job: u32) {
+    tell(host, Verb::Kill, job)
+}
+/// See [`Host::command_without_interrupt`].
+pub fn kill_without_interrupt(host: &mut Host, job: u32) {
+    let wanted = host.command_without_interrupt(&short(Verb::Kill, job));
+    assert!(wanted, "{NOT_WANTED}")
+}
+/// The kernel may still have programs, and then they send more.
+pub fn stop_beside(host: &mut Host) {
+    tell(host, Verb::Stop, 0)
+}
+/// When no program is there any more. The kernel says itself whether every slot and every stream's number is
+/// back.
 pub fn stop(mut host: Host) {
-    let command = Command {
-        verb: Verb::Stop as u32,
-        job: JobId(0),
+    stop_beside(&mut host);
+    host.wait_for_the_end()
+}
+fn tell(host: &mut Host, verb: Verb, job: u32) {
+    let wanted = host.command(&short(verb, job), &[]);
+    assert!(wanted, "{NOT_WANTED}")
+}
+const NOT_WANTED: &str = "the kernel sleeps, and wants no command";
+/// It has nothing but a verb and a job.
+pub fn short(verb: Verb, job: u32) -> Command {
+    Command {
+        verb: verb as u32,
+        job: JobId(job),
         personality: PersonalityName::of(b""),
         stdio: [Offer::NONE; 3],
         payload: 0,
-    };
-    let wanted = host.command(&command, &[]);
-    assert!(wanted, "the kernel sleeps, and wants no command");
-    host.wait_for_the_end()
+    }
 }
 
 /// What a writer writes again and again. The first writer's bytes are small numbers, and the second one's are big.
@@ -214,6 +251,17 @@ impl Slow {
             } else {
                 return kept;
             }
+        }
+    }
+    /// Until this has been said of that job. Some program may go on for ever, so nobody can wait for the kernel
+    /// to sleep.
+    pub fn serve_until(&mut self, host: &mut Host, job: u32, news: News) {
+        while !self.news.contains(&(job, news)) {
+            let asked = host.next_request();
+            self.take(
+                host,
+                asked.expect("the kernel sleeps, and hasn't said that"),
+            )
         }
     }
     /// Without an answer. Another CPU may have sent its report before that.

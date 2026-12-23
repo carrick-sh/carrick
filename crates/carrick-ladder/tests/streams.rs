@@ -3,23 +3,21 @@
 //!
 //! The host answers when a test says so. So "the kernel doesn't do that yet" is a kernel that sleeps, and not
 //! some time in which nothing came.
-use carrick_kernel::{Kinds, Real, drain_here, run};
 use carrick_ladder::{
     alone::{alone, stops},
-    fake_cpu::{Asked, FakeCpu, Host, Setup, Step},
+    fake_cpu::{Asked, Host, Step},
+    hoard::in_pieces,
     hosted::{
-        CODE, DONE, Dice, EXITED, HERE, LEAVE, OWN_LINE, PAGE, Slow, THERE, WAIT, boot, code,
+        CODE, DONE, Dice, EXITED, HERE, LEAVE, OWN_LINE, PAGE, ROOM, Slow, THERE, WAIT, boot, code,
         launch, launch_as, only_one_is_at, page, refused, right, sorted, stop, took, write,
         writers, writers_to,
     },
-    toy::{Refusal, START_BESIDE, Toy, WRITE_ERROR, WRITE_LINE},
+    toy::{Refusal, START_BESIDE, WRITE_ERROR, WRITE_LINE},
 };
-use carrick_mem::{Array, NoMemory, Sys};
-use carrick_sync::{At, Top};
 use carrick_wire::{
     HostError, JobId, News, Offer, PersonalityName, Reply, Request, StartError, StreamId,
 };
-use std::{collections::BTreeMap, mem};
+use std::collections::BTreeMap;
 
 /// Whoever hears that a program is over has all of its output, down to the last byte, and from both its outputs.
 /// Its standard input is a stream too, so a job that only looks after its first one also shows.
@@ -158,8 +156,6 @@ fn writes_share_a_send() {
         stop(host)
     })
 }
-/// As much as a pipe of Linux holds: pipe(7).
-const ROOM: usize = 16 * PAGE;
 /// The host takes nothing yet, and the program goes on until the stream is full. Then it waits, and all of that goes
 /// in one piece.
 #[test]
@@ -198,40 +194,6 @@ fn a_stream_holds_as_much_as_a_pipe() {
         let right = all[..] == [&bytes.repeat(64)[..], &bytes[..1]].concat();
         assert!(right, "it wrote something else");
         stop(host)
-    })
-}
-/// A kernel in which every second frame is somebody's for ever, so a stream gets one page. The only neighbours are where
-/// the list of all frames was: 64 KiB, and as much for each 32 MiB of RAM beyond the first. The control thread needs
-/// 64 KiB in one piece.
-fn in_pieces<const RAM: usize>(cpus: u32) -> Host {
-    type S = Real<FakeCpu>;
-    fn all_in_pieces<const RAM: usize>(
-        kinds: &mut Kinds<S>,
-        at: &mut At<'_, Top>,
-    ) -> Result<(), NoMemory> {
-        let frames = &S::memory().frames;
-        let mut all = Array::<_, S>::new();
-        all.reserve(at, (RAM / PAGE).max(8192))?;
-        while let Ok(frame) = frames.take(at) {
-            all.push(frame).ok().expect("no more than there are")
-        }
-        while let Some(frame) = all.pop() {
-            if frame.frame().0 % 2 == 0 {
-                mem::forget(frame)
-            }
-        }
-        // The list too, or it goes back when this CPU drains next, and another one may have begun by then.
-        drop(all);
-        drain_here::<S>(&mut at.lend());
-        kinds.add(at, Toy::new(|| ()))
-    }
-    let setup = Setup {
-        cpus,
-        ram: RAM as u64,
-        drain: |_| unreachable!("the kernel has its own"),
-    };
-    Host::boot(setup, |record, cpu| {
-        run::<FakeCpu>(record, cpu, all_in_pieces::<RAM>)
     })
 }
 /// A machine that has run for long may have no two free frames side by side. Its programs start all the same, and
@@ -504,6 +466,17 @@ fn a_close_that_is_refused_stops_the_kernel() {
     stops("a_close_that_is_refused_stops_the_kernel", CANT, || {
         let failed = refused(HostError::Failed);
         lie(|request| matches!(request, Request::Close { .. }), failed)
+    })
+}
+
+#[test]
+fn a_question_for_a_command_that_is_dropped_stops_the_kernel() {
+    let why = "SLOT: the host dropped the question for a command";
+    let name = "a_question_for_a_command_that_is_dropped_stops_the_kernel";
+    stops(name, why, || {
+        let mut host = boot(1);
+        host.drop_the_question();
+        while host.next_request().is_some() {}
     })
 }
 
