@@ -353,31 +353,49 @@ impl Linux {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let number = NEXT.fetch_add(1, Relaxed);
         let name = format!("carrick-ladder-{}-{number}-{}", process::id(), case.name);
-        let mut command = Command::new("docker");
-        command
-            .args(["run", "--rm", "--name", &name])
-            .args(["--network", "none", "--read-only", "--log-driver", "none"])
+        let mut create = Command::new("docker");
+        create
+            .args([
+                "create",
+                "--name",
+                &name,
+                "--network",
+                "none",
+                "--read-only",
+            ])
+            .args(["--log-driver", "none"])
             // Linux has to answer, and not what Docker puts before it.
             .args(["--security-opt", "seccomp=unconfined"])
             .args(["--security-opt", "apparmor=unconfined"]);
         for limit in LIMITS {
-            command.args(["--ulimit", limit]);
+            create.args(["--ulimit", limit]);
         }
-        command
+        create
             .args([&self.image, &format!("/{}", START.name)])
             .args(case.env)
             .arg(format!("/{}", case.program))
             .args(case.args);
-        let run = watch(command, most, || {
-            docker(Command::new("docker").args(["kill", &name])).map(drop)
-        })?;
-        Ok(RunDigest {
-            status: status(run.status).map_err(|why| {
-                let said = run.stderr.as_deref().unwrap_or_default();
-                io::Error::other(format!("{}: {why}: {said}", case.name))
-            })?,
-            ..run
-        })
+        // The time starts when there is a container. `docker run` can take seconds to make one, and until then there is
+        // nothing to stop.
+        docker(&mut create)?;
+        let mut start = Command::new("docker");
+        start.args(["start", "--attach", &name]);
+        let run = watch(start, most);
+        let why_not =
+            docker(Command::new("docker").args(["inspect", "--format", "{{.State.Error}}", &name]));
+        // This also ends what still runs.
+        docker(Command::new("docker").args(["rm", "--force", &name]))?;
+        let (run, why_not) = (run?, why_not?);
+        let said = run.stderr.as_deref().unwrap_or_default();
+        if !why_not.is_empty() {
+            return Err(io::Error::other(format!(
+                "{}: {why_not}: {said}",
+                case.name
+            )));
+        }
+        let status = status(run.status)
+            .map_err(|why| io::Error::other(format!("{}: {why}: {said}", case.name)))?;
+        Ok(RunDigest { status, ..run })
     }
 }
 impl Drop for Linux {
@@ -398,7 +416,7 @@ fn docker(command: &mut Command) -> io::Result<String> {
     Ok(said.trim_end().to_owned())
 }
 
-/// How process 1 ended, from the code that `docker run` ends with. That is 128 and the number of a signal if one
+/// How process 1 ended, from the code that `docker start` ends with. That is 128 and the number of a signal if one
 /// ended it. 125 to 127 are Docker's own, or say that `start` found no such program. So none of ours may end by
 /// itself with 125 or more.
 fn status(docker: RecordStatus) -> Result<RecordStatus, String> {
@@ -407,18 +425,14 @@ fn status(docker: RecordStatus) -> Result<RecordStatus, String> {
         RecordStatus::Exited(code @ 129..=192) => {
             Ok(RecordStatus::Signalled(i32::from(code) - 128))
         }
-        RecordStatus::Exited(code) => Err(format!("`docker run` ended with {code}")),
-        RecordStatus::Signalled(signal) => Err(format!("signal {signal} ended `docker run`")),
+        RecordStatus::Exited(code) => Err(format!("`docker start` ended with {code}")),
+        RecordStatus::Signalled(signal) => Err(format!("signal {signal} ended `docker start`")),
     }
 }
 
-/// Runs a command, and reads both of its outputs. After `most` it calls `stop`, and that is an error.
+/// Runs a command, and reads both of its outputs. It is an error if that isn't over after `most`.
 #[cfg(unix)]
-fn watch(
-    mut command: Command,
-    most: Duration,
-    stop: impl FnOnce() -> io::Result<()>,
-) -> io::Result<RunDigest> {
+fn watch(mut command: Command, most: Duration) -> io::Result<RunDigest> {
     use std::os::unix::process::ExitStatusExt;
 
     let mut child = command
@@ -473,14 +487,10 @@ fn watch(
                 if err.is_none() {
                     waiting.push("stderr");
                 }
-                let stopped = match stop() {
-                    Ok(()) => String::new(),
-                    Err(why) => format!(", and it can't be stopped: {why}"),
-                };
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
-                        "after {} ms there is no {} yet{stopped}: {command:?}",
+                        "after {} ms there is no {} yet: {command:?}",
                         most.as_millis(),
                         waiting.join(", ")
                     ),
