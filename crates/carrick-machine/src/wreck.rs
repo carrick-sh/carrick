@@ -20,13 +20,18 @@ pub struct Crash {
 impl fmt::Display for Crash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let [pc, sp, fp, cause, addr] = self.site;
+        // It comes from a kernel that may be broken, and may be on its way to a terminal. A quote does
+        // nothing there, and many words have one.
+        let why = self.why.chars().map(|c| match c {
+            '\'' | '"' => c.to_string(),
+            c => c.escape_debug().to_string(),
+        });
         write!(
             f,
             "cpu {} thread {:#x} crashed: {} (pc={pc:#x} sp={sp:#x} fp={fp:#x} cause={cause:#x} addr={addr:#x})",
             self.cpu.0,
             self.thread,
-            // It comes from a kernel that may be broken, and may be on its way to a terminal.
-            self.why.escape_debug(),
+            why.collect::<String>(),
         )
     }
 }
