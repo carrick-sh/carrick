@@ -357,7 +357,8 @@ fn a_stack_ends_at_a_hole(cx: &mut Cx) {
             panic!("it goes on without a stack")
         };
         assert_eq!(access, Access::Write);
-        let used = expected - va.get();
+        // It may also be too high, and that isn't an overflow of ours.
+        let used = expected.wrapping_sub(va.get());
         let all = (NEEDS - 1) * PAGE as u64;
         assert!(
             (all + 1..=all + 16).contains(&used),
