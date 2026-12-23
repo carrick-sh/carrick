@@ -29,6 +29,36 @@ carrick_wire::mistakes! {
     CopiesUnderTheLock => ["carrick api::tests::a_long_copy_holds_up_nobody" says "it is still waiting for the kernel"];
     /// A stream is closed while its last bytes are still being copied, and the kernel hears of that first.
     CloseOvertakesSend => ["carrick jobs::tests::a_close_waits_for_the_bytes" says "it was closed before its bytes came"];
+    /// The thread for the pipes looks for work first, and empties what wakes it after that. So what came in between
+    /// waits for the next one.
+    LooksBeforeItEmpties => ["carrick reactor::tests::nothing_is_left_lying" says "nobody answers"];
+    /// Our end of a pipe blocks, so one program's slow reader holds up all others.
+    FullPipeStopsEverybody => ["carrick output::a_full_pipe_stops_one_program" says "it is still waiting for the kernel"];
+    /// The kernel closes a stream with bytes still on their way, and its answer waits for whoever reads them.
+    CloseWaitsForAReader => ["carrick reactor::tests::a_close_waits_for_no_reader" says "nobody answers"];
+    /// The machine should stop, and still waits for whoever reads a pipe.
+    NobodyHurries => ["carrick output::a_stop_waits_for_no_reader" says "it is still waiting for the kernel"];
+    /// Whoever reads a pipe waits for ever once the machine has gone.
+    ReadersFindNoEnd => ["carrick output::a_reader_hears_that_the_machine_has_gone"
+        says "it is still waiting for the kernel"];
+    /// Nobody has taken the program's pipe, and we wait for its end all the same.
+    NobodyReadsAndNobodyKnows => ["carrick output::whoever_waits_for_the_output_reads_no_pipe"
+        says "it is still waiting for the kernel"];
+    /// A write to this process's own output hangs, and the kernel waits for it though the machine should stop.
+    CutWaitsForTheWrite => ["carrick process::a_slow_lent_descriptor_stops_nothing_else" says "it is still waiting"];
+    /// The kernel hears that it can't close a stream, because the machine is about to stop. It gives up then.
+    CutRefusesAClose => ["carrick stdio::tests::a_write_that_hangs_can_be_cut" says "a close always works"];
+    /// Standard output and error go to one place in two streams, and overtake each other there.
+    OnePlaceTwoStreams => ["carrick process::two_names_of_one_place_are_one_offer" says "somebody offers 2",
+        "carrick-ladder on_carrick::stdout_and_stderr_keep_their_order" says "in another order"];
+    /// A thread of ours still hangs in a write, and `shutdown` says that all is well.
+    StuckInSilence => ["carrick process::a_slow_lent_descriptor_stops_nothing_else" says "nobody hears that a thread hangs"];
+    /// One of our threads takes a signal that was sent to this process.
+    OurThreadsTakeSignals => ["carrick process::no_signal_comes_to_our_threads" says "a thread of ours took it"];
+    /// The embedder gives up on a kernel that says nothing, and then waits for it.
+    GivingUpWaitsForTheKernel => ["carrick giving_up_ends_every_wait" says "it is still waiting for the kernel"];
+    /// Two give up at once, and the second goes on while threads of the machine are still there.
+    SecondDoesntWait => ["carrick api::tests::the_second_to_give_up_waits_too" says "a thread is left"];
     /// A kernel that never asks for a program keeps the embedder for ever.
     StartHasNoEnd => ["carrick api::tests::a_machine_has_until_then_to_start" says "it is still waiting for the kernel"];
 }

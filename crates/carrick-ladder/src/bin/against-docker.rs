@@ -7,7 +7,7 @@
 //! ```
 //!
 //! It needs Docker, and nothing from the internet. Nothing else may run beside it.
-use carrick::{LaunchSpec, Machine, Running, Stdio, System};
+use carrick::{LaunchSpec, Machine, Stdio, System};
 use carrick_bare::build_kernel_as;
 use carrick_ladder::{
     native::RecordStatus,
@@ -17,6 +17,7 @@ use carrick_ladder::{
 };
 use std::{
     env,
+    io::Read,
     process::{Command, ExitCode, Stdio as Pipe},
     time::{Duration, Instant},
 };
@@ -94,18 +95,28 @@ fn on_carrick(kernel: &System, spec: &Spec) -> Run {
     let machine = Machine::builder(kernel.clone()).cpus(CPUS);
     let machine = machine.start(LIMIT).expect("a machine");
     let launch = LaunchSpec {
-        stdout: Stdio::Captured { most: 1 << 27 },
+        stdout: Stdio::Piped,
         ..launch(spec, &[])
     };
+    // As much as `times` reads at once.
+    let mut buffer = vec![0; 64 << 10];
+    let mut bytes = 0;
     let start = Instant::now();
-    let output = machine.run(launch).and_then(Running::wait_with_output);
+    let mut running = machine.run(launch).expect("a launch");
+    let mut stdout = running.take_stdout().expect("it is a pipe");
+    loop {
+        match stdout.read(&mut buffer).expect("a pipe can be read") {
+            0 => break,
+            more => bytes += more as u64,
+        }
+    }
+    let end = running.wait().expect("it runs");
     let took = start.elapsed();
-    let output = output.expect("it runs");
     machine.shutdown(Duration::ZERO).expect("every CPU halts");
     Run {
         took,
-        status: status(output.end),
-        bytes: output.stdout.bytes.len() as u64,
+        status: status(end),
+        bytes,
     }
 }
 

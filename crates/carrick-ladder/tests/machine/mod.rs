@@ -1,10 +1,11 @@
 //! Builds one of the ladder's own kernel files, and starts machines with it.
-use carrick_bare::{End, TestKernel, TestSpec, build_kernel, passes as passes_on, run as run_on};
+use carrick_bare::{End, TestKernel, TestSpec, build_kernel, passes as passes_on, run_told};
 #[cfg(target_os = "macos")]
 use carrick_hvf::Hvf as Machine;
 #[cfg(target_os = "linux")]
 use carrick_kvm::{Kvm as Machine, KvmOptions};
 use carrick_machine::{Backend, Crash, HaltCode};
+use carrick_wire::BootRecord;
 use std::sync::{Mutex, PoisonError};
 
 pub fn kernel(bin: &str, tests: &'static [TestSpec]) -> TestKernel {
@@ -34,8 +35,18 @@ pub fn passes(kernel: &TestKernel, test: &str, rounds: u32) -> End {
 }
 /// The guest itself stops the machine. Returns what the CPU that did so has left.
 pub fn stops(kernel: &TestKernel, test: &str, cpus: u32) -> Crash {
-    let mut end = alone(|| run_on::<Machine>(kernel, OPTIONS, test, cpus, 1));
+    let mut crashes = stops_with(kernel, test, cpus, |_| {});
+    assert_eq!(crashes.len(), 1, "one CPU stops: {crashes:?}");
+    crashes.remove(0)
+}
+/// The same, with a boot record that the test has changed. Several CPUs may stop at once.
+pub fn stops_with(
+    kernel: &TestKernel,
+    test: &str,
+    cpus: u32,
+    change: fn(&mut BootRecord),
+) -> Vec<Crash> {
+    let end = alone(|| run_told::<Machine>(kernel, OPTIONS, test, cpus, change));
     assert_eq!(end.halt, HaltCode::FATAL, "{end}");
-    assert_eq!(end.crashes.len(), 1, "one CPU stops: {end}");
-    end.crashes.remove(0)
+    end.crashes
 }

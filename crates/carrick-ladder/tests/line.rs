@@ -6,18 +6,28 @@
 ))]
 use carrick::{Counts, Error, Kept, LaunchSpec, Machine, StartError, Stdio, System};
 use carrick_bare::build_kernel;
+use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
     programs::{TOY as PROGRAMS, TargetArch, committed_bytes},
     toy::TOY,
 };
-use carrick_wire::{Count, End, How, PersonalityName};
-use std::{sync::LazyLock, thread, time::Duration};
+use carrick_machine::{CpuCount, GuestRam, HostFacts, KernelFile, RAM_BASE, Start};
+use carrick_wire::{Count, End, How, KERNEL_NEEDS, PersonalityName, bytes_of, index};
+use std::{io::Read, num::NonZeroU64, sync::LazyLock, thread, time::Duration};
 
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
+
+const OURS: carrick_elf::Machine = if cfg!(target_arch = "x86_64") {
+    carrick_elf::Machine::X86_64
+} else {
+    carrick_elf::Machine::AARCH64
+};
 
 /// Far longer than any test takes.
 const LIMIT: Duration = Duration::from_secs(30);
 fn alone(test: impl FnOnce() + Send + 'static) {
+    // A build that waits for another one isn't what the test is timed for.
+    LazyLock::force(&KERNEL);
     carrick_bare::alone(LIMIT, test)
 }
 fn machine() -> Machine {
@@ -189,16 +199,59 @@ fn standard_error_is_a_stream_of_its_own() {
     })
 }
 
+/// What `toy_pages` writes.
+fn pages() -> Vec<u8> {
+    let mut one = program("toy_pages").payload;
+    one.resize(4096, 0);
+    one.extend((0..512_u64).flat_map(|n| bytes_of(&n).to_vec()));
+    one.truncate(8177);
+    one.repeat(100)
+}
 /// Each call writes twice as much as the stream holds, so the writer has to wait for the host in between.
 #[test]
 fn a_full_stream_makes_the_writer_wait() {
     alone(|| {
-        let mut wanted = program("toy_pages").payload;
-        wanted.resize(4096, 0);
-        wanted.extend((0..512_u64).flat_map(|n| carrick_wire::bytes_of(&n).to_vec()));
-        wanted.truncate(8177);
         let machine = machine();
-        says(&machine, "toy_pages", &wanted.repeat(100));
+        says(&machine, "toy_pages", &pages());
+        assert_eq!(left(&stop(machine)), NOTHING);
+    })
+}
+/// Much more than any pipe holds, and it comes out whole.
+#[test]
+fn a_pipe_brings_everything() {
+    alone(|| {
+        let wanted = pages();
+        let machine = machine();
+        let running = machine.run(LaunchSpec {
+            stdout: Stdio::Piped,
+            ..program("toy_pages")
+        });
+        let mut running = running.expect("a launch");
+        let mut all = Vec::new();
+        let mut stdout = running.take_stdout().expect("a pipe");
+        stdout.read_to_end(&mut all).expect("all of it");
+        is(&all, &wanted);
+        assert_eq!(running.wait().expect("it ends"), EXITED);
+        assert_eq!(left(&stop(machine)), NOTHING);
+    })
+}
+/// The program finds out at its next write, as it would on any system.
+#[test]
+fn a_reader_that_goes_ends_a_program_that_prints_for_ever() {
+    alone(|| {
+        let machine = machine();
+        let running = machine.run(LaunchSpec {
+            stdout: Stdio::Piped,
+            ..program("toy_endless")
+        });
+        let mut running = running.expect("a launch");
+        let mut first = [0; 11];
+        let mut stdout = running.take_stdout().expect("a pipe");
+        stdout.read_exact(&mut first).expect("the first line");
+        is(&first, b"still here\n");
+        drop(stdout);
+        assert_eq!(running.wait().expect("it ends"), EXITED);
+        says_hello(&machine);
         assert_eq!(left(&stop(machine)), NOTHING);
     })
 }
@@ -285,5 +338,73 @@ fn many_programs_side_by_side() {
         assert_eq!(left(&counts), NOTHING);
         // For each: a command, `Open`, `Send`, `Close`, `Loaded` and `Ended`. And one more command.
         assert_eq!(counts.kernel[Count::Request as usize], 6 * 800 + 1);
+    })
+}
+
+/// This kernel, but it takes `more` bytes of RAM behind everything else that it has.
+fn longer(more: u64) -> Vec<u8> {
+    let mut kernel = KERNEL.clone();
+    let elf = Elf::parse(&kernel, OURS).expect("our kernel");
+    let load = (elf.segments().zip(0..)).filter(|(s, _)| s.kind == SegmentKind::LOAD);
+    let (last, nth) = load.max_by_key(|(s, _)| s.physical.0).expect("a segment");
+    let at = index(elf.header().segments.0) + nth * size_of::<Segment>();
+    let last = Segment {
+        memory_len: last.memory_len + more,
+        ..last
+    };
+    kernel[at..at + size_of::<Segment>()].copy_from_slice(bytes_of(&last));
+    kernel
+}
+/// How much RAM is left over behind this kernel and what it needs.
+fn left_over(ram: u64, cpus: u32) -> u64 {
+    let start = Start {
+        cpus: CpuCount::new(cpus).expect("a possible number"),
+        facts: &HostFacts {
+            counter_hz: NonZeroU64::MIN,
+            max_ram: ram,
+            images_base: RAM_BASE,
+            images_len: 0,
+            platform: [0; 4],
+        },
+        seed: [0; 32],
+        own: 0,
+    };
+    let ram = GuestRam::new(RAM_BASE, ram).expect("RAM");
+    let kernel = KernelFile::parse(&KERNEL, OURS).expect("our kernel");
+    let record = kernel.load(&ram, &start).expect("room").record;
+    record.ram_base + record.ram_len - record.free_base - KERNEL_NEEDS
+}
+/// A machine with a page too little is refused, and hears how much would do. With that page the kernel starts, and
+/// it can run a program.
+#[test]
+fn a_machine_has_enough_memory_or_is_refused() {
+    alone(|| {
+        const RAM: u64 = 64 << 20;
+        const BLOCK: u64 = 2 << 20;
+        const PAGE: u64 = 4096;
+        for cpus in [1, 2, 64] {
+            let start = |kernel, memory| {
+                let machine = Machine::builder(System::from_kernel_file(kernel));
+                machine.cpus(cpus).memory(memory).start(LIMIT)
+            };
+            let least = |kernel, memory| match start(kernel, memory).err() {
+                Some(Error::TooLittleMemory { least }) => least,
+                other => panic!("{cpus} CPUs, {memory} bytes: {other:?}"),
+            };
+            let works = |kernel, memory| {
+                let machine = start(kernel, memory).expect("enough memory");
+                says_hello(&machine);
+                stop(machine);
+            };
+            let full = left_over(RAM, cpus);
+            works(longer(full), RAM);
+            assert_eq!(least(longer(full + PAGE), RAM), RAM + BLOCK);
+            works(longer(full + PAGE), RAM + BLOCK);
+
+            // And the kernel as it is.
+            let small = least(KERNEL.clone(), BLOCK);
+            assert_eq!(least(KERNEL.clone(), small - BLOCK), small);
+            works(KERNEL.clone(), small);
+        }
     })
 }

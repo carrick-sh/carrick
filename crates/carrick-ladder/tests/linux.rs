@@ -208,13 +208,19 @@ fn everywhere(cases: impl IntoIterator<Item = Case>) {
 mod carrick {
     use super::*;
     use ::carrick::{Counts, Error, LaunchSpec, Machine, Output, Stdio, System};
-    use carrick_bare::build_kernel;
+    use carrick_bare::{build_kernel, build_kernel_as};
     use carrick_linux::Program;
     use carrick_wire::End;
     use std::{ffi::CString, time::Duration};
 
-    static BOTH: LazyLock<Vec<u8>> =
+    /// It has the toy beside Linux.
+    pub static BOTH: LazyLock<Vec<u8>> =
         LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
+    /// As it ships.
+    pub static SHIPS: LazyLock<Vec<u8>> = LazyLock::new(|| {
+        let ships = "carrick-kernel-linux";
+        build_kernel_as("release", ships, ships)
+    });
     /// Far longer than any test takes.
     const LIMIT: Duration = Duration::from_secs(30);
     const ALL: Stdio = Stdio::Captured { most: 1 << 20 };
@@ -231,6 +237,9 @@ mod carrick {
         start(&BOTH, None)
     }
     pub fn alone(test: impl FnOnce() + Send + 'static) {
+        // A build that waits for another one isn't what the test is timed for.
+        LazyLock::force(&BOTH);
+        LazyLock::force(&SHIPS);
         carrick_bare::alone(LIMIT, test)
     }
     pub fn stop(machine: Machine) -> Counts {
@@ -529,11 +538,15 @@ fn linux_looks_for_a_reader_before_the_bytes() {
 mod on_carrick {
     use super::{carrick::*, *};
     use ::carrick::{Error, LaunchSpec, StartError, Stdio};
-    use carrick_bare::{build_kernel, build_kernel_as};
     use carrick_elf::*;
     use carrick_ladder::programs::{LINUX as PROGRAMS, TOY};
     use carrick_linux_abi::LINUX;
     use carrick_wire::{Count, How, Writer, bytes_of};
+    use std::{
+        env,
+        io::{self, Read},
+        process::Command,
+    };
 
     fn program(name: &str) -> Vec<u8> {
         let spec = PROGRAMS.iter().chain(TOY).find(|spec| spec.name == name);
@@ -544,12 +557,8 @@ mod on_carrick {
     #[test]
     fn hello_prints_both_its_lines() {
         alone(|| {
-            let ships = "carrick-kernel-linux";
-            for (which, kernel) in [
-                ("as it ships", build_kernel_as("release", ships, ships)),
-                ("with a toy", build_kernel("carrick-ladder", "kernel-test")),
-            ] {
-                let machine = start(&kernel, None);
+            for (which, kernel) in [("as it ships", &SHIPS), ("with a toy", &BOTH)] {
+                let machine = start(kernel, None);
                 for _ in 0..3 {
                     let got = run(&machine, spec(&program("hello"), &Case::asks([""; 0])));
                     let got = got.expect("it runs");
@@ -569,6 +578,59 @@ mod on_carrick {
                 }
             }
         })
+    }
+    /// Whoever sends both to one place, such as a terminal or `2>&1`, reads them in the order of the calls. The program
+    /// writes to one and then its answer to the other, 300 times.
+    #[test]
+    fn stdout_and_stderr_keep_their_order() {
+        const INSIDE: &str = "CARRICK_INSIDE";
+        let all: Vec<_> = (1..=300).map(|n| (good(n, n), n as i64)).collect();
+        let case = Case::calls(all.clone());
+        if env::var_os(INSIDE).is_some() {
+            return alone(move || {
+                let machine = machine();
+                let both = LaunchSpec {
+                    stdout: Stdio::Inherit,
+                    stderr: Stdio::Inherit,
+                    ..spec(&FILE, &case)
+                };
+                let end = machine.run(both).expect("it runs").wait();
+                assert_eq!(end.expect("it ends"), case.status.into());
+                stop(machine);
+            });
+        }
+        let into_one = |mut command: Command| {
+            let (mut reader, writer) = io::pipe().expect("a pipe");
+            let other = writer.try_clone().expect("another");
+            let child = command.stdout(other).stderr(writer).spawn();
+            // It has the other end too.
+            drop(command);
+            let mut said = Vec::new();
+            reader.read_to_end(&mut said).expect("all of it");
+            let end = child.expect("it runs").wait().expect("it ends");
+            assert!(end.success(), "{}", String::from_utf8_lossy(&said));
+            said
+        };
+        let wanted = all.iter().flat_map(|(call, n)| {
+            let answer = format!("{n}\n").into_bytes();
+            [call.bytes(*n), answer].concat()
+        });
+        let wanted: Vec<u8> = wanted.collect();
+        #[cfg(target_os = "linux")]
+        assert!(into_one(natively::command(&case)) == wanted, "real Linux");
+
+        let mut again = Command::new(env::current_exe().expect("this file"));
+        let name = "on_carrick::stdout_and_stderr_keep_their_order";
+        again.args(["--exact", name, "--nocapture"]);
+        let said = into_one({
+            again.env(INSIDE, "1");
+            again
+        });
+        // The harness says something before and after that.
+        let there = said.windows(wanted.len()).any(|part| part == wanted);
+        // Indented, or whoever counts tests would take the one in there for another.
+        let said = String::from_utf8_lossy(&said).replace('\n', "\n    ");
+        assert!(there, "it came in another order: {said}");
     }
     /// It would end with 1 if a write failed. The host hears that it has loaded and that it has ended, after a
     /// command. And there is one more command.
@@ -741,14 +803,10 @@ mod on_carrick {
             [0x7c5941da, 0x8d485751, 0x3fe02477, 0x374ad8b8, 0xf4b8436a, 0x1ca11815, 0x69b687c3, 0x8665eeb2],
         ];
         alone(|| {
-            let ships = "carrick-kernel-linux";
-            for kernel in [
-                build_kernel("carrick-ladder", "kernel-test"),
-                build_kernel_as("release", ships, ships),
-            ] {
+            for kernel in [&BOTH, &SHIPS] {
                 let after = |seed: &[u32; 8], programs| {
                     let seed = bytes_of(seed).try_into().expect("32 bytes");
-                    let machine = start(&kernel, Some(seed));
+                    let machine = start(kernel, Some(seed));
                     (0..programs).for_each(|_| _ = random(&machine));
                     let memory = machine.memory().expect("it has started");
                     stop(machine);
@@ -778,7 +836,7 @@ mod on_carrick {
     fn every_program_gets_random_bytes_of_its_own() {
         alone(|| {
             let programs = |seed| {
-                let machine = start(&build_kernel("carrick-ladder", "kernel-test"), seed);
+                let machine = start(&BOTH, seed);
                 let all: Vec<_> = (0..3).map(|_| random(&machine)).collect();
                 stop(machine);
                 all

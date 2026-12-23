@@ -16,4 +16,6 @@ carrick_wire::mistakes! {
     /// used.
     StackNotFilled => ["carrick-bare a_leafs_own_stacks_are_measured"
         says "nobody has filled this CPU's stacks"] only_on "aarch64";
+    /// The CPU layer finds a boot record that can't be, and stops without saying what is wrong with it.
+    LawBreaksInSilence => ["carrick-ladder a_law_that_breaks_before_the_kernel" says "nobody says why"] only_on "aarch64";
 }
