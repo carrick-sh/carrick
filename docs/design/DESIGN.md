@@ -296,7 +296,7 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 | `Platform::nudge` | The same, for the CPU that the thread is on. If the thread has just come to another CPU, it sees the alert there before it goes back to its program |
 | `Platform::queue` | Visible to the thread when its `switch_away` returns |
 | `Arch::enter_user` | With a bit in `pending` it returns `Pending`, and the program runs no instruction |
-| `Arch::publish_entries` | Every CPU's next look at a page table finds the entries that this CPU wrote before. A flush does this too |
+| `Arch::publish_entries` | Every CPU's next look at a page table finds the entries that this CPU wrote before. A flush does this too. **An Arm CPU without FEAT_ETS2 may have looked already:** it can still refuse the page, until it next enters or leaves the kernel. Nothing in slice 1 notices: the writer has its own `isb`, and a program with one thread reaches another CPU only through the kernel. Slice 2 has the answer |
 | `Flush::wait` | When it returns, no CPU reaches an old page, and everything that was written through an old entry is visible to the caller. Fork copies pages right after it |
 | `Arch::publish_code` | When it returns, every CPU that runs this frame runs the bytes that were there at the call, if the frame becomes executable only afterwards |
 | `Arch::map_stack` | When it returns, every CPU can use the stack |
@@ -746,6 +746,7 @@ The counts beyond slice 1 are my predictions. The builder who first measures one
 
 **Slice 2. Children.**
 - *Built:* faults, copy-on-write, `duplicate`, fork's commit, families, `wait4`, pipes, collections that can fail, address-space rollover, "not yet" injection.
+- *A refusal can be out of date.* As soon as two threads share a space, one can touch a page that the other has just mapped, and an Arm CPU without FEAT_ETS2 (`ID_AA64MMFR1_EL1.ETS` below 2) may refuse it (D4.3). So if the mapping allows the access and the entry is there, `resolve` changes nothing and returns `Ok`, and the program tries again. The refusal took the CPU into the kernel, so its next look finds the entry. Sources: arXiv 2203.00642, which quotes the Arm manual's D5.2.5, and arXiv 2412.15140.
 - *For ordinary static programs:* the x86-64 ones are position-independent (`static-pie`), so the loader picks their place. The first stack tells them where their program headers are (`AT_PHDR`, `AT_PHENT`, `AT_PHNUM`), or they crash before `main`. They have about 440 KB, so the control thread's buffer grows from 64 KiB to 2 MiB, the longest run of frames.
 - *Descriptor 0* is there and open: the null device, which slice 3 then also finds at `/dev/null`. Without it, Rust's start-up calls `open`, which is slice 3's.
 - *Process 1* is the program that was launched, in a container of its own, as with `docker run`. Orphans go to it. A signal from inside its container reaches it only if it has a handler, SIGKILL included, so in this slice none does (pid_namespaces(7)).
