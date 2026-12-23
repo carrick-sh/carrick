@@ -22,7 +22,8 @@ pub(crate) fn read<S: Sys>(
 ) -> Result<ByteCount, Early> {
     Err(Early::Unwritten)
 }
-/// writev(2). `Arg::pieces` is where the list is, and `pieces_of_writev` reads it.
+/// writev(2). `Arg::pieces` is where the list is, and `pieces_of_writev` reads it. The list can be 16 KiB, so it never
+/// goes on the stack.
 pub(crate) fn writev<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,

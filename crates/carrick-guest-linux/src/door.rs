@@ -140,8 +140,8 @@ impl Arg {
         }
         self.range(size_of::<T>() as u64).map(Some)
     }
-    /// Where the list of writev(2) is, and [`pieces_of_writev`] is for what's in it: so many [`Iovec`]s, one behind the other. More than 1024 are EINVAL, wherever they are.
-    /// And if there are none, nobody looks at the address.
+    /// Where the list of writev(2) is: so many [`Iovec`]s, one behind the other. [`pieces_of_writev`] is for what's in it.
+    /// More than 1024 are EINVAL, wherever they are. And if there are none, nobody looks at the address.
     pub fn pieces(self, count: Arg) -> Result<UserRange, Errno> {
         let count = count.read::<Many>(Errno::EINVAL)?;
         let count = count.up_to(Many::MOST_PIECES).ok_or(Errno::EINVAL)?;
@@ -190,8 +190,11 @@ impl Arg {
         ExitCode::from_arg(self.0)
     }
 }
-/// The bytes that writev(2) writes, piece by piece, and no more than [`ByteCount::MAX`] of them. It wants the whole list
-/// at once, in the kernel's own memory, because Linux looks at all of it before anything moves:
+/// The bytes that writev(2) writes, piece by piece, and no more than [`ByteCount::MAX`] of them.
+///
+/// **Never put the list on the stack.** It's up to 16 KiB, as much as a whole kernel stack. Copy it into a
+/// `carrick_mem::Array`, which takes its memory from the heap. And don't pass it in parts: Linux looks at all of it
+/// before anything moves.
 ///
 /// 1. A negative length anywhere is EINVAL, whatever is wrong with an address.
 /// 2. Then each piece has to be in the user half with all of its length, or it's EFAULT. That goes for those behind the
