@@ -134,6 +134,8 @@ pub enum StreamEnd {
     Ended(Ended),
     /// The program's buffer isn't there.
     Fault,
+    /// There is no memory for the program's buffer. It ends, as [`Kill::OutOfMemory`](crate::Kill::OutOfMemory).
+    NoMemory,
     Host(HostError),
 }
 impl From<Ended> for StreamEnd {
@@ -146,6 +148,7 @@ impl From<AccessError> for StreamEnd {
         match e {
             AccessError::Killed(k) => StreamEnd::Ended(Ended::Killed(k)),
             AccessError::Fault { .. } => StreamEnd::Fault,
+            AccessError::NoMemory => StreamEnd::NoMemory,
         }
     }
 }

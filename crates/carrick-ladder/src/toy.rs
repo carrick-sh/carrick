@@ -1,13 +1,19 @@
-//! A second personality, with seven calls: write a line to one of two outputs, or 16 times over, exit, start a program
-//! and wait for it or not, and pass a token. It shows that nothing in the core belongs to Linux.
+//! A second personality, with nine calls: write a line to one of two outputs, or 16 times over, exit, start a program
+//! and wait for it or not, kill it, and pass a token in two ways. It shows that nothing in the core belongs to Linux.
 #[cfg(not(target_os = "none"))]
 use crate::fake_cpu::FakeRegs;
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserRegs, UserVa, VaRange};
 use carrick_kernel::*;
 use carrick_mem::*;
-use carrick_sync::{Alerts, At, Drain, Ended, Gate, ObjectL, State, Top, Until};
+use carrick_sync::{
+    Alerts, At, Drain, Ended, Gate, Law, Level, Locked, ObjectL, State, Top, Until,
+};
 use carrick_wire::{End, How, PersonalityName, Racy, StartError};
-use core::fmt::Write;
+use core::{
+    convert::Infallible,
+    fmt::Write,
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
+};
 
 pub const TOY: PersonalityName = PersonalityName::of(b"toy");
 
@@ -22,9 +28,14 @@ pub const PASS: u64 = 4;
 pub const START_BESIDE: u64 = 5;
 /// As `WRITE_LINE`, but to standard error.
 pub const WRITE_ERROR: u64 = 6;
+/// Takes nothing. Kills the program that it has started last, if there is one, and answers 0 at once.
+pub const KILL: u64 = 7;
+/// As `PASS`, but answers with how often two CPUs have met at the token: one was told to wait for it while another was
+/// already on its way to hand it on. On one CPU that never happens.
+pub const MEET: u64 = 8;
 /// As `WRITE_LINE`, but all of the line [`AGAIN`] times. A program has two pages, and this way one call can still write
 /// more than a stream holds.
-pub const WRITE_AGAIN: u64 = 7;
+pub const WRITE_AGAIN: u64 = 9;
 pub const AGAIN: usize = 16;
 /// Bytes in a toy program. They cross the kernel's stack, which is small.
 pub const MAX_CODE: usize = 256;
@@ -102,6 +113,7 @@ impl From<StreamEnd> for Early {
             StreamEnd::Ended(e) => e.into(),
             StreamEnd::Fault => Early::Refused(Refusal::BadAddress),
             StreamEnd::Host(_) => Early::Refused(Refusal::NoOutput),
+            StreamEnd::NoMemory => todo!("slice 2, F2: the program ends"),
         }
     }
 }
@@ -112,6 +124,8 @@ pub struct Toy<S: Sys> {
     token: Gate<Token, ObjectL, S>,
     never: Gate<Never, ObjectL, S>,
     passed: fn(),
+    /// How many are in `MEET` and haven't had the token's lock yet.
+    coming: AtomicU32,
 }
 impl<S: Sys> Toy<S> {
     /// Calls `passed` each time that somebody has handed the token on.
@@ -122,6 +136,7 @@ impl<S: Sys> Toy<S> {
             token: Gate::new(Token::default()),
             never: Gate::new(Never),
             passed,
+            coming: AtomicU32::new(0),
         }
     }
 }
@@ -134,20 +149,30 @@ struct Token {
     last: u64,
     /// How many threads there ever were. Each has its number from here.
     threads: u64,
+    /// What `MEET` answers with.
+    meetings: u64,
+}
+/// What the token said when it was handed on.
+struct Handed {
+    passes: u64,
+    meetings: u64,
 }
 impl State for Token {
     /// The number of the thread that wants it.
     type Want = u64;
-    type Got = u64;
+    type Got = Handed;
     const NAME: &'static str = "the toy's token";
     fn ready(&self, who: &u64) -> bool {
         self.last != *who
     }
     /// Whoever gets it has handed it on at once.
-    fn take(&mut self, who: &u64) -> u64 {
+    fn take(&mut self, who: &u64) -> Handed {
         self.last = *who;
         self.passes += 1;
-        self.passes
+        Handed {
+            passes: self.passes,
+            meetings: self.meetings,
+        }
     }
 }
 /// What a load waits for that is stuck.
@@ -191,6 +216,7 @@ where
                 toy: self,
                 number,
                 process: process.clone(),
+                child: Locked::new(Child(None)),
             },
         )?;
         Ok(Roles {
@@ -264,6 +290,13 @@ struct ToyThread<S: Sys> {
     toy: &'static Toy<S>,
     number: u64,
     process: Ref<ToyProcess<S>>,
+    child: Locked<Child<S>, ObjectL, S>,
+}
+/// The program that it has started last.
+struct Child<S: Sys>(Option<Ref<Process<S>>>);
+impl<S: Sys> Law for Child<S> {
+    /// Nobody waits for it here.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> Pooled for ToyThread<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -295,9 +328,29 @@ impl<S: Sys> ToyThread<S> {
     }
     fn pass(&self, cx: &mut Cx<'_, S>) -> Result<u64, Early> {
         let token = &self.toy.token;
-        let passes = token.wait(&mut cx.at, &cx.me, self.number, Until::default())?;
+        let handed = token.wait(&mut cx.at, &cx.me, self.number, Until::default())?;
         (self.toy.passed)();
-        Ok(passes)
+        Ok(handed.passes)
+    }
+    /// Nothing interrupts a thread between its two steps here. So if one is refused while another has done only the
+    /// first, that one is on another CPU, and is the next to hand the token on. A gate that looks and queues in two
+    /// holds of its lock would let it in between them.
+    fn meet(&self, cx: &mut Cx<'_, S>) -> Result<u64, Early> {
+        let Toy { token, coming, .. } = self.toy;
+        coming.fetch_add(1, Relaxed);
+        let look = |token: &mut Token, _: &mut At<'_, ObjectL>| {
+            let others = coming.fetch_sub(1, Relaxed) > 1;
+            if others && !token.ready(&self.number) {
+                token.meetings += 1
+            }
+            Ok(())
+        };
+        let until = Until::default();
+        let Ok::<_, Infallible>(handed) =
+            token.wait_unless(&mut cx.at, &cx.me, self.number, until, look);
+        let handed = handed?;
+        (self.toy.passed)();
+        Ok(handed.meetings)
     }
     /// The program is code in the caller's memory. Returns its exit code once it has ended.
     fn start(&self, cx: &mut Cx<'_, S>, program: UserRange) -> Result<u64, Early> {
@@ -331,7 +384,15 @@ impl<S: Sys> ToyThread<S> {
                 },
             )
             .or(Err(Refusal::NoStart))?;
+        self.child
+            .with(&mut cx.at, |last, _| last.0 = Some(child.clone()));
         Ok(child)
+    }
+    fn kill(&self, cx: &mut Cx<'_, S>) {
+        let child = self.child.with(&mut cx.at, |last, _| last.0.clone());
+        if let Some(child) = child {
+            child.end(&mut cx.at, Kill::Asked)
+        }
     }
 }
 impl<S: Sys> ThreadRole<S> for ToyThread<S>
@@ -355,6 +416,11 @@ where
             START => range.and_then(|program| self.start(cx, program)),
             START_BESIDE => range.and_then(|program| self.start_beside(cx, program).map(|_| 0)),
             PASS => self.pass(cx),
+            MEET => self.meet(cx),
+            KILL => {
+                self.kill(cx);
+                Ok(0)
+            }
             _ => Err(Early::Refused(Refusal::NoSuchCall)),
         };
         match answer {

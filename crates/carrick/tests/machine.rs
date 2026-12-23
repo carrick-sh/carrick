@@ -173,7 +173,7 @@ fn each_slot_is_answered_once() {
         // first command.
         assert_eq!(counts.doorbells, u64::from(LAUNCHES * (6 + 2 + 1) + 1));
         // Each CPU has halted once, and there was no other reason to leave.
-        assert_eq!(counts.stops, 2);
+        assert_eq!(counts.exits, counts.doorbells + 2);
     });
 }
 
