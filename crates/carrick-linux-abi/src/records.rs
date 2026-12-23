@@ -62,9 +62,16 @@ record! {
 }
 impl Word {
     pub const ZERO: Word = Word(0);
-    /// For the door.
+    /// For the door, which has to compare it. Rust can't say that nobody else may, so this is the one place where a
+    /// program's bare number gets out. Go through an `Arg` instead.
     pub const fn get(self) -> u64 {
         self.0
+    }
+}
+/// Any number is one.
+impl From<u64> for Word {
+    fn from(raw: u64) -> Word {
+        Word(raw)
     }
 }
 impl From<UserVa> for Word {

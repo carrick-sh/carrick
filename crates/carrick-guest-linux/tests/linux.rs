@@ -8,7 +8,6 @@ use carrick_linux_abi::aarch64 as host;
 #[cfg(target_arch = "x86_64")]
 use carrick_linux_abi::x86_64 as host;
 use carrick_linux_abi::*;
-use carrick_wire::{Cursor, bytes_of};
 use std::{
     fs::File,
     os::fd::AsRawFd,
@@ -51,9 +50,6 @@ fn arg(number: u64) -> Arg {
     (regs.rdi = number);
     let (_, [first, ..]) = regs.call();
     first
-}
-fn word(number: u64) -> Word {
-    Cursor::new(bytes_of(&number)).take().unwrap()
 }
 
 /// Memory where our own programs have theirs. On arm64 this test's is higher up than a [`UserVa`] goes. Behind it
@@ -129,8 +125,8 @@ fn linux_counts_records_as_we_do() {
     for at in [room.0, KERNELS] {
         for count in counts {
             room.fill(Iovec {
-                base: word(room.0),
-                len: word(1),
+                base: Word::from(room.0),
+                len: Word::from(1),
             });
             let got = arg(at).pieces(arg(count));
             let got = ours(got.map(|all| all.len() / size_of::<Iovec>()));
@@ -154,6 +150,28 @@ fn linux_counts_records_as_we_do() {
     }
 }
 
+/// A list in the kernel's half is no error, and Linux gives back the same number. So whoever keeps it wants a [`Word`].
+#[test]
+fn linux_keeps_an_address_that_it_never_looks_at() {
+    let other = std::thread::spawn(|| {
+        let kept = KERNELS | 0x1234;
+        let (mut head, mut len) = (0u64, 0u64);
+        let [to, len_to] =
+            [&mut head, &mut len].map(|to| (&raw mut *to).expose_provenance() as u64);
+        let mine = [0, to, len_to];
+        assert_eq!(linux(host::SYS_GET_ROBUST_LIST, mine), 0);
+        // SAFETY: Linux has written it.
+        let before = unsafe { (&raw const head).read_volatile() };
+        assert_eq!(linux(host::SYS_SET_ROBUST_LIST, [kept, 24]), 0);
+        assert_eq!(linux(host::SYS_GET_ROBUST_LIST, mine), 0);
+        // SAFETY: as above.
+        let now = unsafe { (&raw const head).read_volatile() };
+        assert_eq!(linux(host::SYS_SET_ROBUST_LIST, [before, 24]), 0);
+        assert_eq!((now, arg(kept).address()), (kept, None));
+        assert_eq!(arg(kept).word(), Word::from(now));
+    });
+    other.join().unwrap()
+}
 /// `/dev/null` takes whatever is in the user half, and `/dev/zero` gives as much as there is room for.
 #[test]
 fn linux_reads_a_length_as_we_do() {
@@ -227,8 +245,8 @@ fn linux_reads_the_pieces_as_we_do() {
     ];
     for list in lists {
         let of = |&(base, len): &(u64, u64)| Iovec {
-            base: word(base),
-            len: word(len),
+            base: Word::from(base),
+            len: Word::from(len),
         };
         let all: Vec<_> = list.iter().map(of).collect();
         let got = pieces_of_writev(&all).map(|parts| parts.map(|part| part.len()).sum());

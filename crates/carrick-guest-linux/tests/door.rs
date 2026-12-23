@@ -7,7 +7,7 @@ use carrick_linux_abi::{
     Rlimit, Signal, SignalSet, Tid, Whom, Word, WriteCount, X86_64, aarch64, x86_64,
 };
 use carrick_mem::UserRange;
-use carrick_wire::{Cursor, Record, bytes_of};
+use carrick_wire::{Record, bytes_of};
 
 type X86 = carrick_cpu_x86::Regs;
 type Arm = carrick_cpu_arm64::Regs;
@@ -240,6 +240,27 @@ fn a_buffer_is_all_in_the_user_half() {
     }
 }
 
+#[test]
+fn an_address_is_in_the_user_half() {
+    for (number, good) in [
+        (0, true),
+        (1, true),
+        (0x7fff_0000_1000, true),
+        (UserVa::END - 1, true),
+        (UserVa::END, false),
+        (1 << 47, false),
+        (1 << 63 | 0x1000, false),
+        (0xffff_8000_0000_1234, false),
+        (u64::MAX, false),
+    ] {
+        for arg in one(number) {
+            let got = arg.address().map(UserVa::get);
+            assert_eq!(got, good.then_some(number), "{number:#x}");
+            // Some calls only keep it, whatever it is.
+            assert_eq!(bytes_of(&arg.word()), bytes_of(&number), "{number:#x}");
+        }
+    }
+}
 /// `tests/linux.rs` asks real Linux for these two as well.
 #[test]
 fn a_length_is_read_as_its_call_does() {
@@ -266,9 +287,6 @@ fn a_length_is_read_as_its_call_does() {
             assert_eq!(got, capped, "getrandom, {len:#x} bytes at {from:#x}");
         }
     }
-}
-fn word(number: u64) -> Word {
-    Cursor::new(bytes_of(&number)).take().unwrap()
 }
 #[test]
 fn writev_looks_at_all_its_pieces_first() {
@@ -297,8 +315,8 @@ fn writev_looks_at_all_its_pieces_first() {
     ];
     for (what, pieces, want) in rows {
         let of = |&(base, len): &(u64, u64)| Iovec {
-            base: word(base),
-            len: word(len),
+            base: Word::from(base),
+            len: Word::from(len),
         };
         let all: Vec<_> = pieces.iter().map(of).collect();
         let got = pieces_of_writev(&all).map(|parts| parts.collect::<Vec<_>>());

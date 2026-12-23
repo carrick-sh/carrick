@@ -31,7 +31,7 @@ carrick_wire::mistakes! {
     /// `F_SETFL` can't take `O_NONBLOCK` away any more.
     AFlagStaysSet => ["carrick-linux-abi a_flag_is_set_or_not" says "without"];
     /// `O_CLOEXEC` gets lost, and nobody hears of it.
-    HalfOfTheOpenFlags => ["carrick-linux-abi a_flag_is_set_or_not" says "0x80000"];
+    HalfOfTheOpenFlags => ["carrick-linux-abi a_flag_is_set_or_not" says "got lost"];
     /// `poll` says that whatever was asked for is ready.
     OnlyAddsThemAll => ["carrick-linux-abi a_record_has_a_flag_or_not" says "only"];
     /// A stack for signals that is disabled and in use at the same time.

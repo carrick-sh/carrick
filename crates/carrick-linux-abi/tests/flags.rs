@@ -45,6 +45,11 @@ fn a_file_is_open_for_reading_or_writing() {
 fn a_flag_is_set_or_not() {
     fn on<C: Cpu>(flags: [(OpenFlag<C>, u64); 5]) {
         let every = flags.iter().fold(0, |all, (_, bit)| all | bit);
+        assert_eq!(
+            number(open::<C>(every)),
+            every,
+            "some of {every:#x} got lost"
+        );
         for (flag, bit) in flags {
             for access in 0..4 {
                 let alone = open::<C>(access | bit);

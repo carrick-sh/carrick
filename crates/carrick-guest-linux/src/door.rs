@@ -15,7 +15,7 @@ use carrick_linux_abi::{
     WriteCount,
 };
 use carrick_mem::{Sys, UserRange};
-use carrick_wire::{Count, Record, index, must, wrong};
+use carrick_wire::{Count, Record, index, low_half, must, wrong};
 
 pub(crate) fn enter<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>)
 where
@@ -166,8 +166,18 @@ impl Arg {
         }
     }
     /// `None` if it's outside the user half. Whether anything is there is for somebody else.
+    ///
+    /// Some calls only keep an address, and look at it later or never: `set_robust_list`, and the `tls` of `clone`. Linux
+    /// takes any number there and gives the same one back, so that is a [`word`](Arg::word).
     pub fn address(self) -> Option<UserVa> {
+        if wrong!(HalfOfAnAddress) {
+            return UserVa::new(low_half(self.0).into());
+        }
         UserVa::new(self.0)
+    }
+    /// As it came, all 64 bits. It means nothing yet.
+    pub fn word(self) -> Word {
+        Word::from(self.0)
     }
     pub fn exit_code(self) -> ExitCode {
         ExitCode::from_arg(self.0)
