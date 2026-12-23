@@ -534,6 +534,11 @@ mod on_carrick {
     use carrick_ladder::programs::{LINUX as PROGRAMS, TOY};
     use carrick_linux_abi::LINUX;
     use carrick_wire::{Count, How, Writer, bytes_of};
+    use std::{
+        env,
+        io::{self, Read},
+        process::Command,
+    };
 
     fn program(name: &str) -> Vec<u8> {
         let spec = PROGRAMS.iter().chain(TOY).find(|spec| spec.name == name);
@@ -569,6 +574,57 @@ mod on_carrick {
                 }
             }
         })
+    }
+    /// Whoever sends both to one place, such as a terminal or `2>&1`, reads them in the order of the calls. The program
+    /// writes to one and then its answer to the other, 300 times.
+    #[test]
+    fn stdout_and_stderr_keep_their_order() {
+        const INSIDE: &str = "CARRICK_INSIDE";
+        let all: Vec<_> = (1..=300).map(|n| (good(n, n), n as i64)).collect();
+        let case = Case::calls(all.clone());
+        if env::var_os(INSIDE).is_some() {
+            return alone(move || {
+                let machine = machine();
+                let both = LaunchSpec {
+                    stdout: Stdio::Inherit,
+                    stderr: Stdio::Inherit,
+                    ..spec(&FILE, &case)
+                };
+                let end = machine.run(both).expect("it runs").wait();
+                assert_eq!(end.expect("it ends"), case.status.into());
+                stop(machine);
+            });
+        }
+        let into_one = |mut command: Command| {
+            let (mut reader, writer) = io::pipe().expect("a pipe");
+            let other = writer.try_clone().expect("another");
+            let child = command.stdout(other).stderr(writer).spawn();
+            // It has the other end too.
+            drop(command);
+            let mut said = Vec::new();
+            reader.read_to_end(&mut said).expect("all of it");
+            let end = child.expect("it runs").wait().expect("it ends");
+            assert!(end.success(), "{}", String::from_utf8_lossy(&said));
+            said
+        };
+        let wanted = all.iter().flat_map(|(call, n)| {
+            let answer = format!("{n}\n").into_bytes();
+            [call.bytes(*n), answer].concat()
+        });
+        let wanted: Vec<u8> = wanted.collect();
+        #[cfg(target_os = "linux")]
+        assert!(into_one(natively::command(&case)) == wanted, "real Linux");
+
+        let mut again = Command::new(env::current_exe().expect("this file"));
+        let name = "on_carrick::stdout_and_stderr_keep_their_order";
+        again.args(["--exact", name, "--nocapture"]);
+        let said = into_one({
+            again.env(INSIDE, "1");
+            again
+        });
+        // The harness says something before and after that.
+        let there = said.windows(wanted.len()).any(|part| part == wanted);
+        assert!(there, "{}", String::from_utf8_lossy(&said));
     }
     /// It would end with 1 if a write failed. The host hears that it has loaded and that it has ended, after a
     /// command. And there is one more command.

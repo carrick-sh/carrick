@@ -13,7 +13,7 @@ use carrick_ladder::{
 };
 use carrick_machine::{CpuCount, GuestRam, HostFacts, KernelFile, RAM_BASE, Start};
 use carrick_wire::{Count, End, How, KERNEL_NEEDS, PersonalityName, bytes_of, index};
-use std::{num::NonZeroU64, sync::LazyLock, thread, time::Duration};
+use std::{io::Read, num::NonZeroU64, sync::LazyLock, thread, time::Duration};
 
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
 
@@ -197,16 +197,59 @@ fn standard_error_is_a_stream_of_its_own() {
     })
 }
 
+/// What `toy_pages` writes.
+fn pages() -> Vec<u8> {
+    let mut one = program("toy_pages").payload;
+    one.resize(4096, 0);
+    one.extend((0..512_u64).flat_map(|n| bytes_of(&n).to_vec()));
+    one.truncate(8177);
+    one.repeat(100)
+}
 /// Each call writes twice as much as the stream holds, so the writer has to wait for the host in between.
 #[test]
 fn a_full_stream_makes_the_writer_wait() {
     alone(|| {
-        let mut wanted = program("toy_pages").payload;
-        wanted.resize(4096, 0);
-        wanted.extend((0..512_u64).flat_map(|n| carrick_wire::bytes_of(&n).to_vec()));
-        wanted.truncate(8177);
         let machine = machine();
-        says(&machine, "toy_pages", &wanted.repeat(100));
+        says(&machine, "toy_pages", &pages());
+        assert_eq!(left(&stop(machine)), NOTHING);
+    })
+}
+/// Much more than any pipe holds, and it comes out whole.
+#[test]
+fn a_pipe_brings_everything() {
+    alone(|| {
+        let wanted = pages();
+        let machine = machine();
+        let running = machine.run(LaunchSpec {
+            stdout: Stdio::Piped,
+            ..program("toy_pages")
+        });
+        let mut running = running.expect("a launch");
+        let mut all = Vec::new();
+        let mut stdout = running.take_stdout().expect("a pipe");
+        stdout.read_to_end(&mut all).expect("all of it");
+        is(&all, &wanted);
+        assert_eq!(running.wait().expect("it ends"), EXITED);
+        assert_eq!(left(&stop(machine)), NOTHING);
+    })
+}
+/// The program finds out at its next write, as it would on any system.
+#[test]
+fn a_reader_that_goes_ends_a_program_that_prints_for_ever() {
+    alone(|| {
+        let machine = machine();
+        let running = machine.run(LaunchSpec {
+            stdout: Stdio::Piped,
+            ..program("toy_endless")
+        });
+        let mut running = running.expect("a launch");
+        let mut first = [0; 11];
+        let mut stdout = running.take_stdout().expect("a pipe");
+        stdout.read_exact(&mut first).expect("the first line");
+        is(&first, b"still here\n");
+        drop(stdout);
+        assert_eq!(running.wait().expect("it ends"), EXITED);
+        says_hello(&machine);
         assert_eq!(left(&stop(machine)), NOTHING);
     })
 }
