@@ -1,16 +1,18 @@
 //! The images on disk.
 use crate::{
-    Digest, Error, Limits, Packed, Platform, Reference, Settings, Step, Watch, go_on,
+    Digest, Error, Limits, Packed, Platform, Reference, Settings, Step, Watch, What, go_on,
     manifest::{Blob, Document, Manifest, choose},
+    partial::{self, Whole},
     registry::Registry,
     settings,
 };
+use carrick_wire::wrong;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fmt,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -121,16 +123,22 @@ impl Layer {
 }
 
 /// For `map_err`: what we were doing, and with which file.
-fn disk(doing: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Error {
-    let path = path.to_owned();
-    move |why| Error::Disk { doing, path, why }
+pub(crate) fn disk(doing: &'static str, path: &Path) -> impl Fn(io::Error) -> Error {
+    move |why| Error::Disk {
+        doing,
+        path: path.into(),
+        why,
+    }
+}
+fn length(bytes: &[u8]) -> u64 {
+    u64::try_from(bytes.len()).unwrap_or(u64::MAX)
 }
 
 impl Store {
     /// The store in this folder. If there is none, it makes an empty one.
     pub fn open(root: &Path) -> Result<Store, Error> {
         let store = Store { root: root.into() };
-        for dir in [store.pool(), store.names()] {
+        for dir in [store.pool(), store.names(), store.partial()] {
             fs::create_dir_all(&dir).map_err(disk("make the folder", &dir))?;
         }
         Ok(store)
@@ -152,33 +160,25 @@ impl Store {
             ));
         };
         let itself = Blob {
-            size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            size: length(&bytes),
             digest: id.clone(),
         };
-        self.keep(&itself, &mut &*bytes, &registry, watch)?;
-        for (n, blob) in manifest.blobs().enumerate() {
-            if self.has(blob) {
-                go_on(watch, Step::Known(&blob.digest))?;
-            } else {
-                let mut from = registry.blob(&blob.digest)?;
-                self.keep(blob, &mut from, &registry, watch)?;
-            }
-            // Those are first. If they are for another CPU, nobody needs the layers.
-            if n == 0 {
-                self.settings(&manifest, platform)?;
-            }
-        }
-        let image = self.put_together(&id, platform)?;
         let name = Name {
             name: name.clone(),
             platform,
         };
-        let dir = self.folder(&name);
-        fs::create_dir_all(&dir).map_err(disk("make the folder", &dir))?;
-        let entry = serde_json::to_vec_pretty(&Entry { name, manifest: id });
-        let file = dir.join(ENTRY);
-        let entry = entry.map_err(|why| disk("write", &file)(why.into()))?;
-        fs::write(&file, entry).map_err(disk("write", &file))?;
+        self.keep(&itself, &mut &*bytes, &|why| registry.failed(why), watch)?;
+        if wrong!(NameFirst) {
+            self.give(&name, &id, watch)?;
+        }
+        // If these are for another CPU, nobody needs the layers.
+        self.get(&manifest.settings, &mut registry, watch)?;
+        self.settings(&manifest, platform)?;
+        for (layer, _) in &manifest.layers {
+            self.get(layer, &mut registry, watch)?;
+        }
+        let image = self.put_together(&id, platform)?;
+        self.give(&name, &id, watch)?;
         Ok(image)
     }
 
@@ -272,6 +272,9 @@ impl Store {
             return Err(Error::Unreadable(unreadable));
         }
         let mut freed = Freed::default();
+        for (file, _) in files(&self.partial())? {
+            freed.delete(&file)?;
+        }
         for (file, name) in files(&self.pool())? {
             // Whatever has another name isn't ours.
             let Some(digest) = Digest::from_hex(&name) else {
@@ -335,7 +338,13 @@ impl Store {
     fn short(&self, digest: &Digest) -> Result<Vec<u8>, Error> {
         let file = self.blob(digest);
         let mut bytes = Vec::new();
-        let open = File::open(&file).map_err(disk("open", &file))?;
+        let open = match File::open(&file) {
+            Err(why) if why.kind() == io::ErrorKind::NotFound => {
+                let why = "it isn't there".into();
+                return Err(Error::Damaged { file, why });
+            }
+            open => open.map_err(disk("open", &file))?,
+        };
         let mut some = open.take(Limits::DOCUMENT);
         some.read_to_end(&mut bytes).map_err(disk("read", &file))?;
         if Digest::of(&bytes) != *digest {
@@ -350,40 +359,53 @@ impl Store {
         there.is_ok_and(|it| it.is_file() && it.len() == blob.size)
     }
 
-    /// Writes a blob to the disk.
+    /// Gets a blob from the registry, unless it's here already.
+    fn get(&self, blob: &Blob, registry: &mut Registry, watch: Watch<'_>) -> Result<(), Error> {
+        if self.has(blob) {
+            return go_on(watch, Step::Known(&blob.digest));
+        }
+        let mut from = registry.blob(&blob.digest)?;
+        self.keep(blob, &mut from, &|why| registry.failed(why), watch)
+    }
     fn keep(
         &self,
         blob: &Blob,
         from: &mut dyn Read,
-        registry: &Registry,
+        failed: &dyn Fn(io::Error) -> Error,
         watch: Watch<'_>,
     ) -> Result<(), Error> {
-        let mut bytes = Vec::new();
-        from.read_to_end(&mut bytes)
-            .map_err(|why| registry.failed(why))?;
-        let got = Digest::of(&bytes);
-        if got != blob.digest {
-            let wanted = blob.digest.clone();
-            return Err(Error::WrongDigest { wanted, got });
-        }
-        let path = self.blob(&blob.digest);
-        let mut file = File::create(&path).map_err(disk("make", &path))?;
-        let (digest, size) = (&blob.digest, blob.size);
-        go_on(watch, Step::Begins { blob: digest, size })?;
-        let mut there = 0u64;
-        for some in bytes.chunks(64 << 10) {
-            file.write_all(some).map_err(disk("write", &path))?;
-            there = there.saturating_add(u64::try_from(some.len()).unwrap_or(u64::MAX));
-            go_on(
-                watch,
-                Step::Has {
-                    blob: digest,
-                    bytes: there,
-                    size,
-                },
-            )?;
-        }
-        go_on(watch, Step::Kept(digest))
+        let whole = Whole {
+            what: What::Blob(&blob.digest),
+            digest: &blob.digest,
+            size: blob.size,
+            to: &self.blob(&blob.digest),
+        };
+        partial::write(&self.partial(), &whole, from, failed, watch)
+    }
+    /// Gives an image its name. From then on it's there for everybody.
+    fn give(&self, name: &Name, id: &Digest, watch: Watch<'_>) -> Result<(), Error> {
+        let dir = self.folder(name);
+        fs::create_dir_all(&dir).map_err(disk("make the folder", &dir))?;
+        let to = &dir.join(ENTRY);
+        let entry = Entry {
+            name: name.clone(),
+            manifest: id.clone(),
+        };
+        let entry =
+            serde_json::to_vec_pretty(&entry).map_err(|why| disk("write", to)(why.into()))?;
+        let whole = Whole {
+            what: What::Name(name),
+            digest: &Digest::of(&entry),
+            size: length(&entry),
+            to,
+        };
+        partial::write(
+            &self.partial(),
+            &whole,
+            &mut &*entry,
+            &disk("write", to),
+            watch,
+        )
     }
 
     fn pool(&self) -> PathBuf {
@@ -391,6 +413,10 @@ impl Store {
     }
     fn blob(&self, digest: &Digest) -> PathBuf {
         self.pool().join(digest.hex())
+    }
+    /// What a pull is still writing.
+    fn partial(&self) -> PathBuf {
+        self.root.join("partial")
     }
     fn names(&self) -> PathBuf {
         self.root.join("images")

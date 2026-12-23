@@ -23,6 +23,9 @@
 mod digest;
 mod error;
 mod manifest;
+#[cfg(carrick_planted)]
+pub mod mistakes;
+mod partial;
 mod platform;
 mod reference;
 mod registry;
@@ -69,18 +72,29 @@ impl Default for Limits {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Step<'a> {
-    /// There is a file for this blob, and nothing in it yet.
-    Begins { blob: &'a Digest, size: u64 },
+    /// There is a file for this, and nothing in it yet.
+    Begins { what: What<'a>, size: u64 },
     /// So many of its bytes are there.
     Has {
-        blob: &'a Digest,
+        what: What<'a>,
         bytes: u64,
         size: u64,
     },
-    /// All of it is there and has its name.
-    Kept(&'a Digest),
-    /// The store had it already.
+    /// All of it is there, on the disk, and it is what it should be. Nobody can find it yet.
+    Checked(What<'a>),
+    /// It has its name. With the image's own name, the pull is done.
+    Kept(What<'a>),
+    /// The store had this blob already.
     Known(&'a Digest),
+}
+
+/// What a step is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum What<'a> {
+    /// A manifest, the settings or a layer.
+    Blob(&'a Digest),
+    /// The image's name.
+    Name(&'a Name),
 }
 
 /// Whoever wants to know how far it is.

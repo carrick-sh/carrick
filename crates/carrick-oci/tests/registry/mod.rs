@@ -4,7 +4,7 @@ use serde_json::json;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process,
@@ -24,6 +24,12 @@ pub const SETTINGS: &str = "application/vnd.oci.image.config.v1+json";
 #[derive(Clone, Debug)]
 pub enum Reply {
     Bytes(Vec<u8>),
+    /// So many bytes that nobody should keep them in memory, and none of them does.
+    Many(u64),
+    /// It says that there are more, and closes the connection after these.
+    Cut(Vec<u8>),
+    /// It doesn't say how many there are.
+    Unsized(Vec<u8>),
     /// It never ends.
     Endless,
     Status(u16),
@@ -192,6 +198,18 @@ impl State {
                 to.write_all(sized(bytes.len() as u64).as_bytes())?;
                 to.write_all(&bytes)
             }
+            Reply::Many(size) => {
+                to.write_all(sized(size).as_bytes())?;
+                std::io::copy(&mut many(size), &mut to).map(|_| ())
+            }
+            Reply::Cut(bytes) => {
+                to.write_all(sized(bytes.len() as u64 + 1).as_bytes())?;
+                to.write_all(&bytes)
+            }
+            Reply::Unsized(bytes) => {
+                to.write_all(head(200, "").as_bytes())?;
+                to.write_all(&bytes)
+            }
             Reply::Endless => {
                 to.write_all(head(200, "").as_bytes())?;
                 loop {
@@ -219,6 +237,11 @@ impl State {
             }
         }
     }
+}
+
+/// So many bytes, one piece at a time.
+pub fn many(size: u64) -> impl Read {
+    std::io::repeat(b'x').take(size)
 }
 
 /// An image as a registry has it.

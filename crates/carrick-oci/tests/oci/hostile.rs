@@ -15,6 +15,11 @@ fn refused_with(registry: &Registry, folder: &Folder, limits: &Limits) -> Error 
     let why = why.expect_err("it should have been refused");
     assert!(store.image(&name, CPU).unwrap().is_none());
     folder.check_blobs();
+    assert_eq!(
+        folder.files("partial"),
+        [""; 0],
+        "a failed pull leaves something"
+    );
     // Whatever goes wrong, nobody hears a token.
     let words = format!("{why} {why:?}");
     assert!(!words.contains("secret"), "{words}");
@@ -99,6 +104,36 @@ fn a_registry_that_says_no_is_quoted() {
         .pull(&name, CPU, &Limits::default(), &mut on)
         .unwrap_err();
     assert!(matches!(why, Error::Unreachable { .. }), "{why}");
+}
+
+/// What the manifest says about a size is a promise. Whoever breaks it is stopped at once.
+#[test]
+fn a_layer_of_another_size_is_refused() {
+    let layer = b"layer";
+    let of_size = |size: u64| json!({"mediaType": GZIP, "digest": Digest::of(layer), "size": size});
+    let whole = Reply::Bytes(layer.into());
+    for (size, reply, words) in [
+        (4, whole.clone(), "should have 4 bytes, and more came"),
+        (4, Reply::Endless, "should have 4 bytes, and more came"),
+        (0, whole.clone(), "should have 0 bytes, and more came"),
+        (6, whole, "only 5 of the 6 bytes"),
+        (6, Reply::Unsized(layer.into()), "only 5 of the 6 bytes"),
+        // The connection ends in the middle, whatever the registry has said.
+        (5, Reply::Cut(b"lay".into()), "only 3 of the 5 bytes"),
+        (5, Reply::Unsized(b"lay".into()), "only 3 of the 5 bytes"),
+        (5, Reply::Bytes(Vec::new()), "only 0 of the 5 bytes"),
+    ] {
+        let (registry, folder) = (Registry::new(), Folder::new());
+        says(&registry, &of_size(size));
+        registry.reply(&blob_path(layer), reply);
+        let why = refused(&registry, &folder);
+        assert!(why.to_string().contains(words), "{size}: {why}");
+    }
+    // All of it came, and the registry says that there is more. That is good enough.
+    let (registry, folder) = (Registry::new(), Folder::new());
+    says(&registry, &of_size(5));
+    registry.reply(&blob_path(layer), Reply::Cut(layer.into()));
+    pull(&Store::open(folder.path()).unwrap(), &registry, "a:1").unwrap();
 }
 
 /// Large registries keep their blobs somewhere else. Whoever has them there must not see the token.

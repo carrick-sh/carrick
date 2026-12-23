@@ -1,8 +1,10 @@
 //! Pulls from a registry of our own, and what the store does with that.
 #[path = "../registry/mod.rs"]
+#[expect(dead_code, reason = "the test of the memory uses the rest of it")]
 mod registry;
 
 mod hostile;
+mod kill;
 mod pull;
 mod store;
 
@@ -32,6 +34,7 @@ fn contents(image: &Image) -> Vec<String> {
 }
 /// The image that has this name here, and all that is in it.
 fn there(store: &Store, registry: &Registry, rest: &str) -> Option<Vec<String>> {
-    let image = store.image(&name(registry, rest), CPU).unwrap();
+    let image = store.image(&name(registry, rest), CPU);
+    let image = image.expect("an image that is there is whole");
     image.as_ref().map(contents)
 }

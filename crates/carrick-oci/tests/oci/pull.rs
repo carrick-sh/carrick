@@ -125,3 +125,59 @@ fn a_name_follows_its_tag() {
         "it was here already"
     );
 }
+
+#[test]
+fn whoever_watches_can_stop_it() {
+    let (registry, folder) = (Registry::new(), Folder::new());
+    registry.add("a", "1", &image(CPU, &["one"]));
+    let store = Store::open(folder.path()).unwrap();
+    let name = name(&registry, "a:1");
+    let mut steps = 0;
+    let mut stops_at = 0;
+    loop {
+        let mut left = stops_at;
+        let done = store.pull(&name, CPU, &Limits::default(), &mut |_| {
+            steps += 1;
+            left -= 1;
+            if left < 0 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        match done {
+            Err(Error::Stopped) => stops_at += 1,
+            Err(why) => panic!("{why}"),
+            Ok(_) => break,
+        }
+        folder.check_blobs();
+    }
+    assert!(steps > 6, "{steps}");
+}
+
+/// Two pulls of one image at once, and the second one comes and goes at each step of the first.
+#[test]
+fn a_pull_in_the_middle_of_another() {
+    let registry = Registry::new();
+    registry.add("a", "1", &image(CPU, &["one", "two"]));
+    let name = name(&registry, "a:1");
+    let (mut at, mut steps) = (0, 1);
+    while at < steps {
+        let folder = Folder::new();
+        let store = Store::open(folder.path()).unwrap();
+        let mut so_far = 0;
+        let first = store.pull(&name, CPU, &Limits::default(), &mut |_| {
+            if so_far == at {
+                pull(&store, &registry, "a:1").expect("both of them end well");
+            }
+            so_far += 1;
+            ControlFlow::Continue(())
+        });
+        let first = first.expect("both of them end well");
+        assert_eq!(contents(&first), ["one", "two"]);
+        folder.check_blobs();
+        assert_eq!(folder.files("partial"), [""; 0]);
+        (at, steps) = (at + 1, so_far);
+    }
+    assert!(at > 10, "{at}");
+}
