@@ -359,7 +359,7 @@ carrick_wire::mistakes! {
         says "LEAVE: the machine is over, and a program isn't"];
     /// A container is ended before anybody is in it, and then its first process comes and never hears of it.
     StartsInWhatHasEnded => ["carrick-ladder a_stop_before_a_child_has_a_thread"
-        says "a container has ended, and a process in it hasn't heard of it"];
+        says "a process joins a container that has ended"];
     /// Whoever asks for random bytes leaves the key as it was, so the next one gets the same bytes.
     EverybodyGetsTheSame => ["carrick-ladder on_carrick::every_program_gets_random_bytes_of_its_own"
         says "two are the same"];

@@ -471,7 +471,9 @@ impl KinThread {
         assert_eq!(made.is_ok(), self.how == 3, "it has a child");
         kill_if(&mut cx.at.lend(), 3)
     }
+    /// The page tables of a copy are empty. So if it took one step, that would be a page fault.
     fn kills_its_child(&self, cx: &mut Cx<'_, Machine>) {
+        let faults = total(Count::Fault);
         let ready = self.fork(cx, Kins::IsKilled, |_| {});
         let ready = ready.expect("nobody kills the parent");
         let child = self.kin.family.with(&mut cx.at, |_, at| {
@@ -484,6 +486,8 @@ impl KinThread {
         child.end(&mut cx.at, Kill::Asked);
         let end = child.closed(&mut cx.at, &cx.me, Until::default());
         assert_eq!(end.ok(), Some(KILLED), "how the child left");
+        let steps = total(Count::Fault) - faults;
+        assert_eq!(steps, 0, "a killed child runs its program");
         cx.end_process(WELL)
     }
     fn gives_up(&self, cx: &mut Cx<'_, Machine>) {
