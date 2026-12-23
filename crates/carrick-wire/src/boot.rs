@@ -1,7 +1,8 @@
 //! What each side tells the other before the first instruction runs.
 use crate::{laid_out, record};
 
-/// Compared for equality: the kernel and the monitor ship together. Raise it with any layout here.
+/// Compared for equality: the kernel and the monitor ship together. Raise it with any layout, and, once
+/// a kernel file sends slots, with any number that changes its meaning.
 pub const PROTOCOL: u32 = 1;
 /// The most CPUs a machine can have.
 pub const MAX_CPUS: usize = 64;

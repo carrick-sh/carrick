@@ -59,7 +59,7 @@ const SPAN: Span = Span {
     len: 5,
 };
 const THE_SPAN: [(usize, May); 3] = [(10, BeAnything), (11, BeAnything), (12, BeAnythingButZero)];
-const ERRORS: May = Be(&[1, 2, 3, 4]);
+const WHYS: May = Be(&[1, 2, 3, 4]);
 
 /// Each kind of request, with the pieces that it uses. A piece is 32 bits: the operation, the stream,
 /// two for each of four numbers, and four for each of three spans. All others are spare.
@@ -102,12 +102,7 @@ fn requests() -> Vec<(Request, Vec<(usize, May)>)> {
         ),
         (
             report(News::NotStarted(StartError::BadProgram)),
-            vec![
-                (0, Be(&[6])),
-                (2, BeAnything),
-                (4, Be(&[2, 3])),
-                (6, ERRORS),
-            ],
+            vec![(0, Be(&[6])), (2, BeAnything), (4, Be(&[2, 3])), (6, WHYS)],
         ),
         (
             report(News::Ended(End {
@@ -118,9 +113,17 @@ fn requests() -> Vec<(Request, Vec<(usize, May)>)> {
                 (0, Be(&[6])),
                 (2, BeAnything),
                 (4, Be(&[3])),
-                (6, ERRORS),
+                // Only a program that ends itself has a code.
+                (6, Be(&[1, 2])),
                 (8, BeAnything),
             ],
+        ),
+        (
+            report(News::Ended(End {
+                how: How::Killed,
+                code: 0,
+            })),
+            vec![(0, Be(&[6])), (2, BeAnything), (4, Be(&[2, 3])), (6, WHYS)],
         ),
     ]
 }
@@ -137,11 +140,14 @@ fn every_malformed_slot_is_refused() {
     assert_eq!(slot.asked(), Err(BadSlot), "nobody has asked anything yet");
     // An earlier request that used every word.
     pieces.iter().for_each(|piece| piece.store(!0, Relaxed));
-    for (request, uses) in requests() {
+    // `Recv` and `Send` may each have the other's number below, so this says which is whose.
+    let numbers = [1, 2, 3, 4, 5, 6, 6, 6, 6];
+    for ((request, uses), number) in requests().into_iter().zip(numbers) {
         let may = |piece| uses.iter().find(|used| used.0 == piece).map(|used| used.1);
         slot.ask(&request);
         assert_eq!(slot.asked(), Ok(request));
         let written = now();
+        assert_eq!(written[0], number, "{request:?} has another number");
         for (i, value) in written.into_iter().enumerate() {
             let right = may(i).map_or(value == 0, |may| may.be(value));
             assert!(right, "{request:?} has {value:#x} in piece {i}");

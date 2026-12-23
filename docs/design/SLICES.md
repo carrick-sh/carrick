@@ -375,7 +375,7 @@ It still comes, right after the line and before we widen. Only there can a test 
 
 ### T2 The wire's slots, ring and commands (D)
 
-*Files:* `carrick-wire/src/{slot,ring,command}.rs`. **Every body of 1.3a's table, whole.** Nothing is thin here, because a wrong slot would look like everybody else's mistake. *Test:* `every_malformed_slot_is_refused`. *Planted:* `SpareWordPasses`. It adds `carrick-wire` to T1's line for `door`: 12 findings, 7 of them in the copy loops of `racy.rs`, which expects the lint once, at its top.
+*Files:* `carrick-wire/src/{slot,ring,command}.rs`. **Every body of 1.3a's table, whole.** Nothing is thin here, because a wrong slot would look like everybody else's mistake. *Tests:* `every_malformed_slot_is_refused`, `a_ring_that_makes_no_sense_is_refused`, `a_reply_says_how_much_and_why`. *Planted:* `SpareWordPasses`, `TailTooFarPasses`, `NoSuchSlotPasses`, `UnknownErrorPasses`. It adds `carrick-wire` to T1's line for `door`: 12 findings, 7 of them in the copy loops of `racy.rs`, which expects the lint once, at its top.
 
 The model (1.3a) follows at once, and T6 waits for it. T5 may use the ring before that, because its guest only plays a script.
 
@@ -450,7 +450,7 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 
 **Interrupts and kicks get their promise here** (D4.3), before the first reply rests on it. Each adapter puts a full fence before the hypervisor's call, unless its maker's documentation promises as much. Apple's text for `hv_gic_set_spi` says nothing about it. `Kick::send` becomes a `swap`: by Rust's rules, a second kicker's plain `store` cuts off what the first one did.
 
-**Not every way out goes through `on_stop`.** T1's review listed them. So T5 looks in three places, and an `Error` can come from each: `on_stop`; `Roster::failure`, for a CPU that couldn't be made; and how each CPU's thread ended, for a panic in `run`, in the bell or in `on_stop` itself. A crash's text comes from a kernel that may be broken, so `Crash` prints it with `escape_debug`.
+**Not every way out goes through `on_stop`.** T1's review listed them. So T5 looks in three places, and an `Error` can come from each: `on_stop`; `Roster::failure`, for a CPU that couldn't be made; and how each CPU's thread ended, for a panic in `run`, in the bell or in `on_stop` itself. A crash's text comes from a kernel that may be broken, so `Crash` prints it with `escape_debug`, all but the quotes.
 
 **An embedder can read how often the host refused to run the guest:** `Machine::entry_refusals` passes on what the adapter counts (D4.2, #4436).
 

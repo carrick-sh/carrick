@@ -214,6 +214,7 @@ impl Slot {
         let count = self.count.load(Relaxed);
         let error = match self.error.load(Relaxed) {
             0 => None,
+            why if crate::wrong!(UnknownErrorPasses) => HostError::numbered(why),
             why => Some(HostError::numbered(why).ok_or(BadSlot)?),
         };
         Ok(Reply { count, error })

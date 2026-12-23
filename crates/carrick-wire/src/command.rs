@@ -88,10 +88,11 @@ impl News {
         Some(match kind {
             LOADED => News::Loaded,
             NOT_STARTED => News::NotStarted(StartError::numbered(why)?),
-            ENDED => News::Ended(End {
-                how: How::numbered(why)?,
-                code,
-            }),
+            ENDED => match How::numbered(why)? {
+                // Somebody else ended it, so it has no code of its own.
+                How::Killed | How::OutOfMemory if code != 0 => return None,
+                how => News::Ended(End { how, code }),
+            },
             _ => return None,
         })
     }
