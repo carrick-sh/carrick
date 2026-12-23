@@ -145,7 +145,6 @@ carrick_wire::mistakes! {
         says "nobody sends what a stream may have"];
     /// A launch fails, and the host hears of that before it hears of the program's streams.
     FailsBeforeTheOpens => [
-        "carrick-ladder many_programs_that_never_run" says ", which nobody offers",
         "carrick-ladder a_launch_that_fails_beside_a_slow_host" says "is over, and an `Open` of it isn't answered"];
     /// Each way out of the kernel rings for the host, whether there is anything for it or not.
     RingsForNothing => [

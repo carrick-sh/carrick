@@ -42,7 +42,7 @@ For builders. You don't need the debates behind this. **D4.3** means section 4.3
 15. **Read the workflow file after a merge.** One merge dropped the arm64 checks.
 16. **Tests that pin CPUs or share the process take one lock.**
 17. **Compile an interface before you hand it out,** with stubs, for every target. Seven signatures of slice 1 read well and couldn't be built.
-18. **A test in which two CPUs meet arranges the meeting and counts it.** It never waits for luck. `the_fault_path_answers_a_flush` met 100,000 times in seconds on nested KVM. On a quiet M4, 128 million rounds gave 12,619 meetings, and the test ran out of time. Three tests before it had the same fault.
+18. **A test in which two CPUs meet arranges the meeting and counts it.** It never waits for luck. `the_fault_path_answers_a_flush` met 100,000 times in seconds on nested KVM. On a quiet M4, 128 million rounds gave 12,619 meetings, and the test ran out of time. Three tests before it had the same fault. `carrick_bare::Meeting` does both, and a test in which nobody met fails with the meeting's name. It orders no memory, so it hides no missing barrier.
 
 **Prototype code**
 
@@ -516,7 +516,7 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 | `the_trips_of_one_line`: exactly 5 doorbells for the 7 requests, on one CPU, where nothing depends on who is faster | `EachRequestRings` |
 | `a_second_program_leaves_no_more_than_the_first` | – |
 | `a_program_that_never_runs_is_reported`: nobody's personality, and code that is no program | – |
-| `many_programs_that_never_run`, 3,200 of them, side by side. The host must hear of a stream before it hears of the failure | `FailsBeforeTheOpens` |
+| `many_programs_that_never_run`, 3,200 of them, side by side. The host must hear of a stream before it hears of the failure. Which CPU is faster is luck, so `a_launch_that_fails_beside_a_slow_host` notices the mistake | – |
 | `standard_error_is_a_stream_of_its_own`: a program has both outputs, and writes to one | – |
 | `a_full_stream_makes_the_writer_wait`. Each call writes twice what a stream holds, and begins somewhere else in its buffer | `SendsFromTheStart` |
 | `a_closed_host_end_is_an_error_and_no_hang` | `HostErrorForgotten` |
@@ -948,7 +948,7 @@ T3a and T3b say what the first cut has. **1.1b** finishes `ref_`, `heap`, `frame
 - **A right that comes back needs no memory** (1.1e). After `protect(.., None)` every page and table is still there, so `show` takes no tables.
 - **It counts** frames, pieces of the heap, stacks and flushes through `Sys::count`.
 
-*Tests:* `a_space_gives_back_every_frame`, `a_transfer_stops_at_a_hole`, `ids_are_reused_safely` (0.7's row), `unmap_beside_a_copy`, `a_mapping_takes_anothers_place`, `an_unmapped_page_is_gone_everywhere` (a `Shootdown` that somebody drops stops it in a checked build: planted `ShootdownIsDropped`), `a_dropped_shootdown_still_flushes` (the same mistake in the product, so `checks.yml` has a step of its own for it), `a_mapping_is_cut_anywhere`, `every_cpu_cuts_one_space`, `a_cut_mappings_code_is_published`, `a_reserved_page_is_nobodys`, `freed_frames_are_never_read` (poisoned), `memory_runs_out_at_each_allocation`, `no_place_for_a_stack_is_no_memory`, `stacks_are_reused`, `a_deep_stack_is_named`, `a_stack_in_use_is_measured_too`, `neighbouring_frames_or_no_memory`, `more_than_64_pages_go_in_turns`, `the_last_ref_ends_at_a_drain_point`, `a_ref_dropped_under_a_lock`, `a_heap_that_doesnt_add_up_is_named`, `a_map_keeps_its_order`, `as_many_frames_after_2n_rounds`.
+*Tests:* `a_space_gives_back_every_frame`, `a_transfer_stops_at_a_hole`, `ids_are_reused_safely` (0.7's row), `unmap_beside_a_copy` (planted: `PagesGoBeforeTheFlush`), `a_mapping_takes_anothers_place`, `an_unmapped_page_is_gone_everywhere` (a `Shootdown` that somebody drops stops it in a checked build: planted `ShootdownIsDropped`), `a_dropped_shootdown_still_flushes` (the same mistake in the product, so `checks.yml` has a step of its own for it), `a_mapping_is_cut_anywhere`, `every_cpu_cuts_one_space`, `a_cut_mappings_code_is_published`, `a_reserved_page_is_nobodys`, `freed_frames_are_never_read` (poisoned), `memory_runs_out_at_each_allocation`, `no_place_for_a_stack_is_no_memory`, `stacks_are_reused`, `a_deep_stack_is_named`, `a_stack_in_use_is_measured_too`, `neighbouring_frames_or_no_memory`, `more_than_64_pages_go_in_turns`, `the_last_ref_ends_at_a_drain_point`, `a_ref_dropped_under_a_lock`, `a_heap_that_doesnt_add_up_is_named`, `a_map_keeps_its_order`, `as_many_frames_after_2n_rounds`.
 
 *Later:* `duplicate`, repairing a fault, and a `Transfer`'s spare frame: slice 2. An Arm CPU without FEAT_ETS2 may refuse what another CPU has just mapped. `resolve` says `Ok` then, so the program tries again. But a copy's second try needs an answer of its own (`DESIGN.md`, slice 2). `Mapped::Private(Some(..))`, `Mapped::Shared` and `MemObject`: slice 3.
 

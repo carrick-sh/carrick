@@ -6,9 +6,9 @@ use carrick_kernel::{
 };
 use carrick_ladder::{
     alone::alone,
+    barrier::Barrier,
     fake_cpu::{FakeCpu, Setup, Step},
     hosted::code,
-    meeting::Meeting,
     toy::load_code,
 };
 use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, as_dyn};
@@ -529,7 +529,7 @@ fn a_kill_meets_a_programs_own_end() {
 
 /// Returns when both threads are here, so each has a CPU.
 fn meet(at: &mut At<'_, Top>, me: &Current<'_, Machine>) {
-    static HERE: Meeting = Meeting::new();
+    static HERE: Barrier = Barrier::new();
     /// 0.1 ms. Miri has a clock of its own, on which a thread needs that long for a few steps.
     const MOMENT: u64 = FakeCpu::HZ / if cfg!(miri) { 10 } else { 10_000 };
     loop {
