@@ -235,10 +235,10 @@ carrick_wire::mistakes! {
     NobodyWaitsBehindTheFirst => ["carrick-ladder a_page_beside_a_flood_of_lines"
         says "the page doesn't come right after the child's turn"];
     /// It is killed while it waits for room, and nobody else ever writes.
-    KilledWriterKeepsItsTurn => ["carrick-ladder a_writer_that_is_killed_in_its_turn"
+    KilledWriterKeepsItsTurn => ["carrick-ladder a_turn_that_ends_without_room"
         says "the child never got its turn"];
     /// The host closes its end, whoever waited for room hears of that, and nobody behind it does.
-    BrokenKeepsTheTurn => ["carrick-ladder a_host_that_closes_beside_two_that_wait"
+    BrokenKeepsTheTurn => ["carrick-ladder a_turn_that_ends_without_room"
         says "one of the two still waits"];
     /// A short write runs into a hole, and the bytes before it go.
     HalfALineGoes => ["carrick-ladder a_line_that_faults_halfway" says "half a line has gone",

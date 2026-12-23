@@ -437,14 +437,14 @@ fn a_page_beside_a_flood_of_lines() {
         stop(host)
     })
 }
-/// A program has its turn, and is killed while it waits for room. Its child stands behind it, and goes on.
+/// A program has its turn and waits for room, and its child stands behind it. Once the program is killed there, and the
+/// child goes on. Once the host closes its end, and both hear of it. It's one test, because Miri takes longest to boot.
 #[test]
-fn a_writer_that_is_killed_in_its_turn() {
+fn a_turn_that_ends_without_room() {
     // Not all of the page, or the program itself would be held at `WAIT`.
     const HALF: usize = PAGE / 2;
-    alone("a_writer_that_is_killed_in_its_turn", || {
-        let mut host = in_pieces::<{ 12 << 20 }, 1>(2);
-        let child = code(&[Step::Load(WAIT), write(CODE, 100), LEAVE]);
+    /// Until both wait. Returns the stream's `Open`, which the host hasn't answered, and the program.
+    fn both_wait(host: &mut Host, slow: &mut Slow, job: u32, child: &[u8]) -> (Asked, Vec<u8>) {
         let start = [START_BESIDE, CODE + 5 * Step::LEN, child.len() as u64];
         let own = [
             write(CODE, HALF),
@@ -453,61 +453,45 @@ fn a_writer_that_is_killed_in_its_turn() {
             write(CODE, HALF),
             LEAVE,
         ];
-        let program = [code(&own), child.clone()].concat();
+        let program = [&code(&own), child].concat();
         host.hold(WAIT);
-        launch(&mut host, 1, [0, 1, 0], &program);
-        let mut slow = Slow::new(PAGE);
-        let open = slow.keep_the_open(&mut host);
-        slow.serve(&mut host, |_, _| ());
-        only_one_is_at(&host, WAIT);
+        launch(host, job, [0, 1, 0], &program);
+        // While a CPU is held, it hears no answer. So the stream opens only once both wait.
+        let open = slow.keep_the_open(host);
+        slow.serve(host, |_, _| ());
+        only_one_is_at(host, WAIT);
         host.let_go(WAIT);
-        slow.serve(&mut host, |_, _| ());
+        slow.serve(host, |_, _| ());
+        assert_eq!(host.held(), [], "both wait");
+        (open, program)
+    }
+    alone("a_turn_that_ends_without_room", || {
+        let mut host = in_pieces::<{ 12 << 20 }, 1>(2);
+
+        let mut slow = Slow::new(PAGE);
+        let child = code(&[Step::Load(WAIT), write(CODE, 100), LEAVE]);
+        let (open, program) = both_wait(&mut host, &mut slow, 1, &child);
         kill(&mut host, 1);
         slow.serve(&mut host, |_, _| ());
         slow.take(&mut host, open);
         slow.serve(&mut host, |_, _| ());
         let all = [&page(&program)[..HALF].repeat(2), &page(&child)[..100]].concat();
         assert!(slow.closed == [all], "the child never got its turn");
-        stop(host)
-    })
-}
-/// A program has its turn and waits for room, its child stands behind it, and the host closes its end. Both hear of it.
-#[test]
-fn a_host_that_closes_beside_two_that_wait() {
-    // Not all of the page, or the program itself would be held at `WAIT`.
-    const HALF: usize = PAGE / 2;
-    alone("a_host_that_closes_beside_two_that_wait", || {
-        let mut host = in_pieces::<{ 12 << 20 }, 1>(2);
+
+        let mut slow = Slow::new(PAGE);
         let until_it_fails = Step::Until {
             back: 1,
             n: Refusal::NoOutput as u64,
         };
         let child = code(&[Step::Load(WAIT), write(CODE, 100), until_it_fails, LEAVE]);
-        let start = [START_BESIDE, CODE + 5 * Step::LEN, child.len() as u64];
-        let own = [
-            write(CODE, HALF),
-            Step::Repeat { back: 1, times: 1 },
-            Step::Call(start),
-            write(CODE, HALF),
-            LEAVE,
-        ];
-        host.hold(WAIT);
-        launch(&mut host, 1, [0, 1, 0], &[code(&own), child].concat());
-        let mut slow = Slow::new(PAGE);
-        // While a CPU is held, it hears no answer. So the stream opens only once both wait.
-        let open = slow.keep_the_open(&mut host);
-        slow.serve(&mut host, |_, _| ());
-        only_one_is_at(&host, WAIT);
-        host.let_go(WAIT);
-        slow.serve(&mut host, |_, _| ());
-        assert_eq!(host.held(), [], "both wait");
+        let (open, _) = both_wait(&mut host, &mut slow, 2, &child);
         slow.take(&mut host, open);
         let is_send = |_: &Slow, asked: &Request| matches!(asked, Request::Send { .. });
         let send = slow.keep(&mut host, is_send).pop().expect("a page");
         host.answer(send, refused(HostError::Closed));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.sent, 0, "the host takes no more, and gets more");
-        assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)]);
+        assert_eq!(slow.news, [(2, News::Loaded), (2, EXITED)]);
         assert_eq!(slow.closed, [b""], "one of the two still waits");
         stop(host)
     })
