@@ -1263,7 +1263,7 @@ impl Running {
 }
 pub struct Output { pub end: End, pub stdout: Kept, pub stderr: Kept }          // empty unless captured
 pub struct Kept { pub bytes: Vec<u8>, pub cut: bool }                           // `cut`: the program wrote more than this
-pub struct Counts { pub kernel: [u64; Count::ALL], pub doorbells: u64, pub stops: u64 }   // `stops`: how often `Cpu::run` returned
+pub struct Counts { pub kernel: [u64; Count::ALL], pub doorbells: u64, pub exits: u64 }   // `exits`: how often a CPU came back from the guest
 pub enum Error { NoHypervisor, NoPermission, OneMachinePerProcess, TooManyMachines, SignalInUse(i32), TooMuchMemory { most: u64 }, TooLittleMemory { least: u64 },
                  HostLacks(&'static str), BadKernel(BadKernel), TooBig { most: usize }, NotStarted(StartError), Kernel(Arc<Wreck>), Stopped, Host(io::Error) }
 impl From<CreateError> for Error;                                   // one for one, so nothing has to be guessed
@@ -1422,6 +1422,8 @@ pub struct Program { pub file: Vec<u8>, pub args: Vec<CString>, pub env: Vec<CSt
 | `fault` | reads address 0 |
 | `asks` | does what its arguments say (1.5b), so there is no record of it |
 | `calls`, `lines` | the timed ones (D7) |
+| `touches` | writes a byte into each page of 100 MiB that nobody has used before, and says how many that were. `touches none` writes into none |
+| `times` | runs another one, and says how long that took: Docker's side of `against-docker` (1.6b) |
 | `toy_hello`, `toy_token` | for the toy, as flat code of at most 256 bytes. The linker writes it: `-C link-arg=--oformat=binary`. 1.2b says what `toy_token` relies on. T4b adds `toy_keeps`, `toy_lost`, `toy_undefined`, `toy_calls` and `toy_computes`, and 1.2b `toy_spins` and `toy_passes` |
 | `toy_pages`, `toy_endless` | for the toy too. One writes more than a stream holds, the other writes until its output is refused (T6) |
 
@@ -1441,25 +1443,41 @@ Don't take `x86_hello.S` from `main`: it ends with `exit`, which this slice does
 
 ### 1.6b The rows on carrick
 
-*Files:* `src/{run,compare}.rs`, `tests/ladder.rs`, `src/bin/against-docker.rs`. It runs a program on real Linux where the host allows, else reads the record, then runs it on carrick, and compares both outputs and the status. It prints the counts.
+*Files:* `src/run.rs`, `tests/ladder.rs`, and for the times `src/times.rs`, `src/bin/against-docker.rs` and `programs/times.rs`. It runs a program on real Linux where the host allows, else reads the record, then runs it on carrick, and `native.rs` compares both outputs and the status. It prints the counts.
 
-T6's `the_first_line` stays as the smallest row. **Every machine gets a process of its own, on both hosts.** The runner starts itself again for each run, as the models do. A Mac allows no other way, a crash takes nobody else with it, and a signed program stays signed.
+T6's `the_first_line` stays as the smallest row. **One machine at a time in a process,** as in the tests of 1.4 and 1.5b, because a Mac allows no other way. Only `two_machines_at_once` has two, on Linux. The kernel is `kernel-test`, a checked build, so 1.2a's idle check looks at every program whenever no CPU has anything to do.
 
 | Test | What it shows |
 |---|---|
-| `hello`, `edges`, `fault` | the same as real Linux |
+| `every_listed_program_ran` | `hello`, `edges`, `fault`, `calls` and `touches` do the same as on real Linux, each on a machine of its own with two CPUs. A program of the list either runs, or the test names it and says why not: `limits` makes a pipe of its own, and `lines` is for `against-docker` |
+| `a_program_that_must_fail_fails` | the comparison sees another status, another signal, other words, words that are missing, and another program's record |
 | `the_toy_beside_hello` | two kinds in one kernel |
-| `a_token_between_two_cpus` | `toy_token` again, now with the host library and Linux beside it |
-| `hello_makes_exactly_these_requests` | 10: two `NextCommand`, two `Open`, two `Send`, two `Close`, `Loaded` and `Ended`. At most that many doorbells. And `stops` is one for each CPU, the halt. All of it is in `Counts`, less what a machine that runs nothing counts |
-| `a_call_that_does_nothing_costs_nothing` | no request, switch or flush in a million |
-| `nothing_is_left_after_two_thousand_programs` | CLEAN: a machine that ran 1,000 `hello`s and one that ran 2,000 have as much out when they halt: `FrameOut` less `FrameBack`, and the same for pieces of the heap and stacks |
-| `nothing_a_program_passes_stops_the_kernel` | `edges`, with random numbers from a printed seed |
+| `a_token_between_two_cpus` | `toy_token` again, now with the host library. Mostly both programs share a CPU, so it counts how often the other CPU was woken for the token, and goes on until that is 100 times |
+| `a_token_beside_hello` | the same while 100 `hello`s or more come and go |
+| `hello_makes_exactly_these_requests` | 10: two `NextCommand`, two `Open`, two `Send`, two `Close`, `Loaded` and `Ended`. At most that many doorbells, and on one CPU exactly 6. A CPU leaves the guest for each doorbell, and each CPU once more, to halt: nothing else takes it out |
+| `a_write_to_an_idle_stream_is_one_trip` | what a line costs with `Stdio::Captured`: one request and one trip, and never more |
+| `a_call_that_does_nothing_costs_nothing` | ten million calls, and every count but that of the calls is as in the same file when its first instructions end the program |
+| `nothing_is_left_after_two_thousand_programs` | CLEAN: a machine that ran 1,000 `hello`s and one that ran 2,000 have nothing out when they halt: `FrameOut` less `FrameBack`, and the same for pieces of the heap and stacks. The machine is the smallest that starts, so what a program keeps for ever runs it out of memory |
+| `nothing_a_program_passes_stops_the_kernel` | 10,000 calls with random numbers, from a printed seed. `CARRICK_SEED` runs one again |
 | `two_machines_at_once` (KVM) | two in one process |
-| `first_touch_makes_no_exit` | 0.7's row, before anything is timed |
-| `a_program_that_must_fail_fails` | one record is wrong on purpose |
-| `every_listed_program_ran` | the list, the count and the CPUs |
+| `first_touch_makes_no_exit` | 0.7's row, before anything is timed. `touches` and `touches none` have the same counts of everything, and a CPU leaves the guest only for the doorbells and its halt |
 
-**`against-docker`** runs `calls` and `lines` as D7 says. The director runs it on a bare-metal KVM host and on the m4 when the slice closes.
+**What waits for another piece, and belongs here all the same:** **`no_old_key_is_left` (1.5b) must look while a program runs,** as soon as 1.3c can kill one. It looks at the memory once its programs have ended. By then their kernel stack has been used again, so a key that was left there has gone: four ways to forget the wiping passed it (#4533). The program should make no call before the test looks, and none that ends it.
+
+**`against-docker`** runs `calls` and `lines` as D7 says. The director runs it on a bare-metal KVM host and on the m4 when the slice closes: `cargo run --locked --release -p carrick-ladder --bin against-docker`.
+
+- **It times the program alone,** from its start until all it wrote has been read and it has ended. In Docker `times`, a program of our own, does that inside the container. From outside, starting a container took about a second on a busy VM, and `docker run` 18.7 s to carry `lines`' 92 MB out. The image is made of our own files, so nothing is downloaded.
+- **Each side has 2 CPUs, and carrick's threads on the host come on top.** For Docker that is `--cpus 2`, a share of time and not two CPUs. And Docker's own filter looks at every call, as it does for everybody. The output says all of that, and beside the time it says how long CPUs were busy on each side. On a busy machine that is the better number: Docker's containers have a share of the CPUs of their own, and carrick shares one with whatever else runs in its session.
+- **Whoever goes first changes with every turn,** because the other one has the warmer CPU. It takes no debug build, and after 10 minutes it ends and says who hangs. After that, or after Ctrl-C, its image is still in Docker: a few KB, and `docker images` shows it.
+- **`lines` goes through a real pipe** once 1.4 is there, because that is what a user compares. Until then it is `Captured`, where every line is a trip.
+
+**The first times,** taken by hand and not by turns, on a busy machine (#4570). So they only suggest a ratio:
+
+| | carrick, bare-metal KVM | Linux beside it | carrick, M4 |
+|---|---|---|---|
+| `calls` | 2.42 to 2.50 s | 2.94 to 3.37 s | 0.66 s |
+| `lines`, a pipe | 5.4 to 7.1 s | 2.67 to 3.24 s | 1.03 to 1.09 s |
+| `lines`, `Captured` | 40.8 s | | 6.0 s |
 
 ## 1.7 The x86-64 soft engine (D)
 
