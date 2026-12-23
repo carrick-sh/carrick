@@ -604,8 +604,10 @@ mod on_carrick {
         })
     }
     /// Whoever sends both to one place, such as a terminal or `2>&1`, reads them in the order of the calls. The program
-    /// writes to one and then its answer to the other, 300 times. Most writes go to the host in several pieces. So if
-    /// each output had a stream of its own, an answer would come before the last piece, however fast the host is.
+    /// writes to one and then its answer to the other, 300 times. All of that is far more than a stream holds.
+    ///
+    /// If each output had a stream of its own, an answer would mostly come too early, but not if the host is always
+    /// faster than the program. `two_names_of_one_place_are_one_offer` counts the streams.
     #[test]
     fn stdout_and_stderr_keep_their_order() {
         const INSIDE: &str = "CARRICK_INSIDE";
