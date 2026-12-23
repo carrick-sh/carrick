@@ -1211,10 +1211,13 @@ A job is an object, not a thread. Every step is a grant:
 | `a_command_gets_a_cpu`. One CPU, and programs that only compute. A kill for one that runs, one that is ready and one that sleeps | `ProgramKeepsItsCpu`, `CommandsWaitTheirTurn`, `KilledWaitsItsTurn`, `KilledSleeperWaitsItsTurn` |
 | `a_command_comes_in_the_middle_of_a_call` | `CallsTakeTheInterrupt` |
 | `a_command_comes_as_a_wait_ends`. Two CPUs. The thread that is about to leave its CPU goes on there after all, and computes | `WhoGoesOnForgetsTheOthers` |
-| `a_command_without_an_interrupt`. A call takes the answer before the host looks whether it has to interrupt the CPU | – |
+| `a_command_without_an_interrupt`. A call takes the answer before the host looks whether it has to interrupt the CPU | – (the answer sets the mark, and so does the control thread as it is queued. Either is enough) |
+| `a_call_wakes_the_kernels_own_thread`, in `fake_kernel.rs`. One CPU, and nothing else sets the mark there | `CallerForgetsTheKernel` |
 | `an_answer_without_an_interrupt`. The same for a program that waits to write. It doesn't go to the front, so only the mark for the answer helps it | `OnlyInterruptsCount` |
 | `a_program_kills_another_one` from a call, and then computes. One that sleeps, and one that has yet to run | `KillerForgetsWhoSlept`, `KillerForgetsWhoWaits`, `StaysOnItsWay` |
+| `a_kill_while_every_cpu_computes`. Two CPUs, and the killed one has yet to run | `KillerForgetsWhoWaits`, `StaysOnItsWay` |
 | `a_killer_keeps_its_cpu`, because the other one sleeps, and is woken for the killed one. `==` | `EachWakerGivesWay` |
+| `a_kill_needs_no_cpu_while_another_one_comes`, a unit test of the queue. Two CPUs have been woken, and one after the other takes a thread | `EachWakerGivesWay`, `OneArrivalIsAll` |
 | `a_time_comes_before_its_alarm`. The test stops the clock and moves it on | `LateAlarmsDontCount` |
 | `a_program_that_gives_way_keeps_its_registers`. Two programs on one CPU | `GivesWayWithoutItsRegisters` |
 | `an_interrupt_for_nobody_is_no_switch`, and `a_switch_for_three_passes` of the toy's token. `==`, on one CPU | `GivesWayToNobody`, `GivesWayForNothing` |
