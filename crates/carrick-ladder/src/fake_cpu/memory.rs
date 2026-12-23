@@ -36,8 +36,13 @@ pub fn flush(_: &FakeRoot, _: VaRange) -> FakeFlush {
     todo!("1.1c: flushes")
 }
 /// # Safety
-/// As [`Arch::copy_user`].
-pub unsafe fn copy_user(_: *mut u8, _: *const u8, _: usize) -> usize {
+/// As [`Arch::read_user`].
+pub unsafe fn read_user(_: *mut u8, _: UserVa, _: usize) -> usize {
+    todo!("1.1c: user copies")
+}
+/// # Safety
+/// As [`Arch::write_user`].
+pub unsafe fn write_user(_: UserVa, _: *const u8, _: usize) -> usize {
     todo!("1.1c: user copies")
 }
 pub fn user_u32(_: UserVa, _: UserOp) -> Result<u32, Refused> {

@@ -51,7 +51,7 @@ impl<'s, S: Sys> Transfer<'s, S> {
     ) -> Result<(), AccessError> {
         self.copy(from, |program, ours, len| {
             // SAFETY: `copy` says so. The CPU's own copy needs no reference to either side.
-            unsafe { S::A::copy_user(program, ours, len) }
+            unsafe { S::A::write_user(program, ours, len) }
         })
     }
     /// Fills `to` from the program.
@@ -63,7 +63,7 @@ impl<'s, S: Sys> Transfer<'s, S> {
     ) -> Result<(), AccessError> {
         self.copy(to, |program, ours, len| {
             // SAFETY: as above.
-            unsafe { S::A::copy_user(ours, program, len) }
+            unsafe { S::A::read_user(ours, program, len) }
         })
     }
     /// `cpu` gets the program's address, ours and the length, and says how much it hasn't copied. Every
@@ -74,7 +74,7 @@ impl<'s, S: Sys> Transfer<'s, S> {
     fn copy(
         &mut self,
         ours: &Racy<'_>,
-        cpu: impl FnOnce(*mut u8, *mut u8, usize) -> usize,
+        cpu: impl FnOnce(UserVa, *mut u8, usize) -> usize,
     ) -> Result<(), AccessError> {
         let len = ours.len();
         check(len <= self.left.len, "a copy longer than what is left");
@@ -82,7 +82,10 @@ impl<'s, S: Sys> Transfer<'s, S> {
         if !self.space.is_active() && !wrong!(CopiesIntoAnySpace) {
             todo!("slice 2: another program's memory")
         }
-        let program = self.left.start as *mut u8;
+        // An empty range may end where the user half does, and that is no program's address.
+        let Some(program) = UserVa::new(self.left.start) else {
+            return Ok(());
+        };
         let copied = len - cpu(program, ours.as_ptr().as_ptr(), len);
         if copied == len || !wrong!(CopyStartsAgain) {
             self.left.start += copied as u64;
