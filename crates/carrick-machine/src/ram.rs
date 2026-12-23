@@ -43,7 +43,12 @@ impl GuestRam {
     pub fn new(base: Gpa, len: u64) -> Result<GuestRam, CreateError> {
         let fits = base.0.checked_add(len).is_some();
         if len == 0 || !fits || !whole_blocks(base.0) || !whole_blocks(len) {
-            return Err(CreateError::Host(io::ErrorKind::InvalidInput.into()));
+            let what =
+                format!("a machine can't have {len} bytes of memory, only whole blocks of 2 MiB");
+            return Err(CreateError::Host(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                what,
+            )));
         }
         let len = usize::try_from(len).map_err(|e| CreateError::Host(io::Error::other(e)))?;
         let host = reserve(len).map_err(CreateError::Host)?;
