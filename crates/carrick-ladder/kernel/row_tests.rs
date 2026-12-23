@@ -123,6 +123,8 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
         "a_wait_ends_in_time_on_an_idle_cpu" => row.a_wait_ends_in_time_on_an_idle_cpu(),
         "an_earlier_time_moves_the_alarm" => row.an_earlier_time_moves_the_alarm(),
         "a_busy_lock_is_left_to_whoever_waits" => row.a_busy_lock_is_left_to_whoever_waits(),
+        "spike_as_it_is" => row.spike(0),
+        "spike_until_seen" => row.spike(1),
         "two_programs_pass_a_token" => row.two_programs_pass_a_token(),
         "a_fault_ends_only_its_program" => row.a_fault_ends_only_its_program(),
         "a_program_keeps_its_registers" => row.a_program_keeps_its_registers(),
@@ -445,6 +447,86 @@ impl Row<'_, '_, '_> {
             longest <= 1_000,
             "a CPU waits for a lock, and others have had it again {longest} times"
         );
+    }
+    /// SPIKE. As above, but it notes what comes after a question: how often the others have had the lock again.
+    fn spike(&mut self, how: u32) {
+        carrick_sync::HOW.store(how, Relaxed);
+        let lock = Machine::memory().keep(self.at, SpinLock::new());
+        let lock: &'static SpinLock<Machine> = lock.expect("room for a lock");
+        BUSY.store(ptr::from_ref(lock).cast_mut(), Release);
+        let others = [(); 3].map(|()| Cell::new(None));
+        let others = &others[..record().cpus as usize - 1];
+        for other in others {
+            other.set(Some(self.launch(Does::KeepsALockBusy)))
+        }
+        while BUSY_CPUS.load(Relaxed) as usize != others.len() {
+            spin_loop()
+        }
+        let ns = |ticks: u64| ticks * 1_000 / (record().counter_hz / 1_000_000);
+        let two = |low: u64, high: u64| low.min(u32::MAX.into()) | high << 32;
+        let (mut longest, mut asked, mut over_10, mut worst, mut until_seen) = (0, 0, 0, 0, (0, 0));
+        for _ in 0..rounds() {
+            let next = Cpu::now().0 + record().counter_hz / 100_000;
+            while Cpu::now().0 < next {
+                spin_loop()
+            }
+            let (seen, again) = (Cell::new(TAKEN.load(Relaxed)), Cell::new(0_u64));
+            // Of the first question: when it was, how often the others had had the lock, at our last look and by
+            // now, and which look it was.
+            let first = Cell::new(None);
+            let (questions, last) = (Cell::new(0_u64), Cell::new(0_u32));
+            let seen_by_all = Cell::new((0, 0));
+            let look = |n: u32| {
+                let now = TAKEN.load(Relaxed);
+                if n & carrick_sync::ASKED != 0 {
+                    questions.set(questions.get() + 1);
+                    if first.get().is_none() {
+                        first.set(Some((
+                            Cpu::now().0,
+                            again.get(),
+                            now,
+                            n & !carrick_sync::ASKED,
+                        )))
+                    }
+                    return;
+                }
+                if n & carrick_sync::SEEN != 0 {
+                    if let Some((then, _, had, _)) = first.get()
+                        && questions.get() == 1
+                    {
+                        seen_by_all.set((Cpu::now().0 - then, now - had))
+                    }
+                    return;
+                }
+                last.set(n);
+                again.set(again.get() + u64::from(now != seen.replace(now)));
+                spin_loop()
+            };
+            // SAFETY: we hold no other lock, and don't sleep with this one.
+            unsafe { lock.hold_with(look, || ()) };
+            let end = Cpu::now().0;
+            longest = longest.max(again.get());
+            until_seen = until_seen.max(seen_by_all.get());
+            if let Some((then, before, _, look)) = first.get() {
+                let after = again.get() - before;
+                asked += 1;
+                over_10 += u64::from(after > 10);
+                if after > worst {
+                    worst = after;
+                    shared().out[5].store(two(after, questions.get()), Relaxed);
+                    shared().out[6]
+                        .store(two(ns(end - then), u64::from(last.get() - look)), Relaxed);
+                }
+            }
+            round_done();
+        }
+        BUSY.store(null_mut(), Relaxed);
+        for other in others {
+            self.end_of(&other.take().expect("we have launched it"));
+        }
+        shared().out[1].store(longest, Relaxed);
+        shared().out[4].store(two(asked, over_10), Relaxed);
+        shared().out[7].store(two(ns(until_seen.0), until_seen.1), Relaxed);
     }
     fn sleep_until(&mut self, deadline: Ticks) {
         let never = Gate::<Never, ObjectL, Machine>::new(Never);

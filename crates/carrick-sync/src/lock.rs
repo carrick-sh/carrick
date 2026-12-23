@@ -288,6 +288,12 @@ impl Turn {
 }
 impl Prompt for Turn {}
 
+/// SPIKE. 0: as it is. 1: whoever asks then waits until everybody can see that.
+pub static HOW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// SPIKE. `relax` is told that we have just asked, and that everybody can see it now.
+pub const ASKED: u32 = 1 << 31;
+pub const SEEN: u32 = 1 << 30;
+
 /// Nobody is inside.
 const OPEN: u64 = 0;
 /// Somebody is.
@@ -379,7 +385,12 @@ impl<P: Platform> SpinLock<P> {
             };
             // Again and again, because whoever gets in after a long wait takes the question back, for all of us.
             if long && asks && self.asked.load(Relaxed) == 0 {
-                self.asked.store(1, Relaxed)
+                self.asked.store(1, Relaxed);
+                relax(n | ASKED);
+                if HOW.load(Relaxed) == 1 {
+                    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                    relax(n | SEEN)
+                }
             }
             relax(n);
             n = n.saturating_add(1);

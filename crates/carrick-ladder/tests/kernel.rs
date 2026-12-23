@@ -108,3 +108,29 @@ fn a_panic_is_recorded() {
     );
     assert_eq!(crash.thread, 4, "{crash:?}");
 }
+
+fn spike(test: &str, cpus: u32) {
+    let rounds = std::env::var("SPIKE_ROUNDS").map_or(200_000, |r| r.parse().unwrap());
+    let [_, longest, _, _, many, asked, since, seen] =
+        machine::passes_with(&KERNEL, test, cpus, rounds).out;
+    let two = |n: u64| (n as u32, n >> 32);
+    let ((asked_at_all, over_10), (after, questions)) = (two(many), two(asked));
+    let ((ns, looks), (seen_ns, seen_taken)) = (two(since), two(seen));
+    println!(
+        "SPIKE {test} cpus={cpus} waits={rounds} longest_wait={longest} | waits_that_asked={asked_at_all} \
+         more_than_10_times_after_asking={over_10} | worst_after_asking: again={after} questions={questions} \
+         ns={ns} looks={looks} | longest_until_seen: ns={seen_ns} taken_meanwhile={seen_taken}"
+    );
+}
+#[test]
+fn spike_as_it_is() {
+    [2, 4]
+        .into_iter()
+        .for_each(|cpus| spike("spike_as_it_is", cpus));
+}
+#[test]
+fn spike_until_seen() {
+    [2, 4]
+        .into_iter()
+        .for_each(|cpus| spike("spike_until_seen", cpus));
+}
