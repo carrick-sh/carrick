@@ -20,6 +20,7 @@ pub const ROWS: &[TestSpec] = &[
     in_all("an_idle_cpu_keeps_no_space"),
     in_all("a_wait_ends_in_time_on_an_idle_cpu"),
     in_all("an_earlier_time_moves_the_alarm"),
+    in_all("a_busy_lock_is_left_to_whoever_waits"),
     in_all("two_programs_pass_a_token"),
     in_all("a_fault_ends_only_its_program"),
     in_all("a_program_keeps_its_registers"),

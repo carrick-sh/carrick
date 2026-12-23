@@ -58,7 +58,26 @@ fn a_wait_ends_in_time_on_an_idle_cpu() {
 #[test]
 fn an_earlier_time_moves_the_alarm() {
     let end = passes("an_earlier_time_moves_the_alarm", 200);
-    println!("{} of 200 times", end.out[1]);
+    println!(
+        "{} of 200 times, and once only {} us late",
+        end.out[1], end.out[4]
+    );
+}
+#[test]
+fn a_busy_lock_is_left_to_whoever_waits() {
+    a_busy_lock(2)
+}
+/// With one other CPU, a number is always our own.
+#[test]
+fn a_lock_that_three_others_want_is_left_to_whoever_waits() {
+    a_busy_lock(4)
+}
+fn a_busy_lock(cpus: u32) {
+    let end = machine::passes_with(&KERNEL, "a_busy_lock_is_left_to_whoever_waits", cpus, 1_000);
+    println!(
+        "others have had it again at most {} times, and {} if each keeps it for 5 us",
+        end.out[1], end.out[4]
+    );
 }
 #[test]
 fn two_programs_pass_a_token() {

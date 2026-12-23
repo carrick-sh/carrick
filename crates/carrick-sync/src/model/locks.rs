@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 scenarios! {
     spinlock = spinlock(), None;
+    spinlock_somebody_new = spinlock_somebody_new(), Some(8);
     threads_queue_after_the_outer_lock = threads_queue_after_the_outer_lock(), Some(5);
     mutex = mutex(0, 3), Some(3);
     mutex_tries_first = mutex(1, 3), Some(3);
@@ -35,6 +36,24 @@ fn spinlock<const ONE: bool>() {
     bump(&l, &data);
     // SAFETY: as above.
     data.with(|d| assert_eq!(unsafe { *d }, 3));
+    assert!(l.is_as_new(), "a number is left behind");
+}
+/// Each wants it again at once. So one comes to a lock that is left to the other, and holds back.
+fn spinlock_somebody_new<const ONE: bool>() {
+    let l = Arc::new(SpinLock::<Loom<ONE>>::new());
+    let data = Arc::new(Mem::new(0));
+    let bump_twice = |l: &SpinLock<Loom<ONE>>, d: &Mem<u32>| {
+        for _ in 0..2 {
+            // SAFETY: as above.
+            unsafe { l.hold_with(|_| loom::thread::yield_now(), || d.with(|d| *d += 1)) }
+        }
+    };
+    let t = go!([l, data] bump_twice(&l, &data));
+    bump_twice(&l, &data);
+    join(t);
+    // SAFETY: as above.
+    data.with(|d| assert_eq!(unsafe { *d }, 4));
+    assert!(l.is_as_new(), "a number is left behind");
 }
 
 struct Count(u32);

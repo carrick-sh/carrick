@@ -445,6 +445,7 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 | `an_idle_cpu_keeps_no_space`. A program sleeps on a CPU, and goes on elsewhere | `IdleKeepsItsSpace` |
 | `a_wait_ends_in_time_on_an_idle_cpu`, a thread's and an object's | `IdleForgetsTheAlarm`, `IdleSleepsOnErrands` |
 | `an_earlier_time_moves_the_alarm`. The CPU has slept with its alarm set for later | `KeepsTheLaterAlarm` |
+| `a_busy_lock_is_left_to_whoever_waits`, on real CPUs, and the same with three others who want it. Each has two halves: the lock is held for a moment, and for 5 µs, because a CPU may be shut out in only one of them. Every CPU counts how often others have the lock again while it waits, and begins again when the host has stopped it, because no rule helps against that (#4521) | `carrick-sync`'s own `NobodyHoldsBack`, `NobodySaysANumber`, `AnybodyInLineGoesFirst`, `InLineOnlyIfItIsHeld`, `SaysItOnlyOnce`, `TakesBackAnothersNumber` and `NobodyTakesANumberBack` are noticed in `tests/spin.rs`, where nothing is left to chance |
 
 *Hosted:* the run queue by itself. *Planted:* `SleepsBesideAThread`. *It checks itself:* a thread parks only once its CPU is off its stack. It is on the run queue once, and has been saved.
 
