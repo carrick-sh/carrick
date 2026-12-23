@@ -124,59 +124,84 @@ DOOR says that an unwritten *call* answers ENOSYS and is counted. In this slice 
 
 Signatures and `todo!` bodies only, compiled for hosted tests and both bare targets before anybody builds on them. Slice 1's 1.0b did the same, and seven signatures there read well and couldn't be built.
 
-*Files:* `carrick-sync/src/level.rs`, `carrick-mem/src/{space,collections}.rs`, `carrick-kernel/src/{fork,container,random}.rs` (new), `thread.rs`, `process.rs`, `carrick-ladder/tests/interface.rs`.
+*Files:* `carrick-sync/src/level.rs`, `carrick-mem/src/space.rs`, `carrick-kernel/src/{fork,container}.rs` (new), `thread.rs`, `process.rs`, `carrick-ladder/tests/interface.rs` and `interface/family.rs` (new).
+
+**This is what compiles.** The comments on the signatures say what a type can't, and who has to look instead.
 
 ```rust
 // carrick-sync
-pub type ContainerL = Rank<45>;            // new. Before `MembersL`, because ending a container ends processes
+pub type ContainerL = Rank<45>;            // before `MembersL`, because ending a container ends processes
 
 // carrick-mem
 pub enum AccessError { Killed(Killed), NoMemory, Fault { done: usize } }   // `NoMemory` is new
-impl<K: Ord, V, S: Sys> Map<K, V, S> {
-    /// The value, and the memory of its entry. So it can move to another map where nothing may allocate.
-    pub fn take_out(&mut self, key: &K) -> Option<(Vacant<K, V, S>, V)>;
-}
 
 // carrick-kernel/src/fork.rs. It isn't Linux's `fork`: it knows no parent, no number and no signal
-/// A whole second process that nobody can see. All that can fail is behind it.
-#[must_use = "commit it, or call `abandon`"]
-pub struct ForkReady<S: Sys> { /* process, thread, kernel stack */ }
+/// A whole second process that nobody can see, and all the memory that its commit needs. To give it up, drop it.
+pub struct ForkReady<'a, S: Sys> { /* the parent's thread, the child's, and its place in the container */ }
+/// Both halves of a child that is in its container and will run, for its family.
+pub struct Forked<S: Sys> { pub process: Ref<Process<S>>, pub thread: Ref<Thread<S>> }
+impl<'a, S: Sys> Cx<'a, S> {
+    pub fn fork(&mut self, child: Roles<S>, change: impl FnOnce(&mut <S::A as Arch>::Regs)) -> Result<ForkReady<'a, S>, NoFork>;
+}
+impl<S: Sys> ForkReady<'_, S> {
+    /// In the lock hold that also makes the child known to its family. The child runs once the last lock is open.
+    pub fn commit<H: Spin>(self, at: &mut At<'_, H>) -> Result<Forked<S>, Killed>;
+}
+
+// carrick-kernel/src/thread.rs
 impl<S: Sys> Cx<'_, S> {
-    /// A copy of this program: its memory, its vector state, and its registers as `change` leaves them.
-    pub fn fork(&mut self, child: Roles<S>, change: impl FnOnce(&mut <S::A as Arch>::Regs)) -> Result<ForkReady<S>, NoFork>;
-    /// Behind everybody who is ready. Returns at once if nobody is.
-    pub fn give_way(&mut self);
-    /// The vector state and the thread pointer, which are in the CPU just now.
-    pub fn extra(&mut self, change: impl FnOnce(&mut <S::A as Arch>::Extra));
+    pub fn give_way(&mut self);            // behind everybody who is ready. Returns at once if nobody is
+    pub fn extra(&mut self, change: impl FnOnce(&mut <S::A as Arch>::Extra));   // vector state and thread pointer
 }
-impl<S: Sys> ForkReady<S> {
-    pub fn process(&self) -> &Ref<Process<S>>;
-    /// Called in the lock hold that also makes the child known to its family.
-    pub fn commit<H: Spin>(self, at: &mut At<'_, H>, parent: &Current<'_, S>) -> Result<Runnable<S>, (ForkReady<S>, NotNow)>;
-    pub fn abandon(self, at: &mut At<'_, Top>);
-}
-pub enum NotNow { ParentHasNews, ContainerIsEnding }        // a kill or an alert waits for the parent
-/// Known to everybody, and on no CPU yet.
-#[must_use = "a child that nobody starts: call `place`"]
-pub struct Runnable<S: Sys> { /* the thread and its stack */ }
-impl<S: Sys> Runnable<S> { pub fn place(self, at: &mut At<'_, Drain>); }
 
 // carrick-kernel/src/container.rs
 /// Every process is in one for life: a launch makes one, and a fork stays in its parent's.
-pub struct Container<S: Sys> { census: Gate<Census<S>, ContainerL, S> }     // open, ending, or empty; and who is in it
+pub struct Container<S: Sys> { census: Gate<Census<S>, ContainerL, S> }     // who is in it, and how the first one ended
 impl<S: Sys> Container<S> {
-    /// Nobody can join any more, and everybody in it is killed. The first call wins.
-    pub fn end<H: Level>(&self, at: &mut At<'_, H>, how: How);
+    /// Kills everybody in it in one hold. So nobody can fork out of it.
+    pub fn end<H: Level>(&self, at: &mut At<'_, H>, why: Kill);
     /// Waits until the last process has left. How the first one ended.
     pub fn empty(&self, at: &mut At<'_, Top>, me: &Current<'_, S>, until: Until) -> Result<End, Ended>;
 }
 impl<S: Sys> Process<S> { pub fn container(&self) -> &Ref<Container<S>>; }
 
-// random.rs. ChaCha20 (RFC 8439) from the boot record's seed. For `getrandom` and `AT_RANDOM`
-impl<S: Sys> Kernel<S> { pub fn random<H: Level>(&self, at: &mut At<'_, H>, out: &mut [u8]); }
+// carrick-kernel/src/process.rs, for F5. All three were `Process`'s
+impl<S: Sys> Cx<'_, S> {
+    pub fn narrow(&mut self) -> Result<Sole, Killed>;
+    pub fn commit_space(&mut self, sole: &Sole, new: Ref<Space<S>>) -> OldSpace<S>;
+    pub fn reopen(&mut self, sole: Sole);
+}
 ```
 
-*Done when* `interface.rs` has the fork and the exit of D5's third trace written out against these signatures, and they build for all three targets. Two new `compile_fail` tests: `a_child_committed_twice`, and `a_container_ended_under_its_members`.
+**What was different here before anybody compiled it, and why:**
+
+| The plan had | Now | Why |
+|---|---|---|
+| `Runnable`, and `place` once the lock is open | gone. `commit` places the child too | `carrick-sync` already queues whoever a CPU has woken when it opens its last spinlock. A child can go the same way. So no code can commit one and forget to place it |
+| `ForkReady::abandon` | gone. Drop it, under any lock | What it holds are counts, and those go back at a drain point already. Only the stack needs a token, so it stays in the thread until that is queued, and the thread's `Pooled::last` gives it back |
+| `ForkReady::process` | gone. `commit` returns the process | Nobody can make a child known that may never run |
+| only the child's process | its thread too | A signal is posted to a thread. Without it, a signal between the commit and the child's first step would wait for ever |
+| `commit(.., parent)` | `ForkReady` knows the parent | So nobody can pass another thread |
+| any alert refuses the commit | only a kill does. The personality looks for a group's signal itself, before the commit and in the same hold | The core doesn't know what an alert means. D4.6 wants a refusal only for the whole group's signals, and with any alert a busy program might never fork |
+| `NotNow::ContainerIsEnding` | gone | `Container::end` kills everybody in one hold. So a fork either finds its parent killed, or its child is in there and dies too |
+| `Container::end(.., how: How)` | `why: Kill` | As for `Process::end`: only a program itself can say that it has exited |
+| `Map::take_out` | gone | `Map::take` landed with 1.1e and is the same |
+| `Kernel::random` | gone | It landed with 1.5b |
+| `commit_space` of a `Process` | of `Cx`, and `narrow` and `reopen` too | It has to change `Thread::space`, which only the thread itself reaches. And nobody can use another process's `Sole` |
+
+**What the types can't say, and who looks:**
+
+| | Who |
+|---|---|
+| A child that is committed, and that its family doesn't know | whoever commits. `Forked` is `#[must_use]`, and `carrick-guest-linux` has one place that does both |
+| A signal to the whole group, just before the commit | the same place, in the same hold, in the personality's own state |
+| `AccessError::NoMemory`: which space had none | whoever began the copy. A page of the running program ends it. A page of a space that `execve` is still making only fails the call |
+| A shared page that a CPU may still write through an old entry | F2, in `Space::duplicate`: the flush comes before the child gets the page |
+| A shared page that two threads repair | F2, in `Space::resolve`: it holds the layout lock alone (section 4, item 1). The signature stays |
+
+*Checked by* a draft of F3's and F5's bodies, which isn't in the tree. A signature over a `todo!` compiles even if nobody could ever write its body: one of F0's own had to return a `Killed`, which only `carrick-sync` can make. With the draft, everything below still builds, and `fake_kernel`'s tests pass.
+
+*And by* `interface/family.rs`: a personality with families, signals and an `execve`, written from the outside, and the core's own container with nothing hidden. It has D5's third trace, a kill at each step of a fork, the end of a container beside a fork, an `execve` without memory, and a wait that a child's end grants. Two new `compile_fail` tests: `a_child_committed_twice`, and `a_container_ended_under_its_members`. Section 5.1 has the locks.
 
 ### F1 Linux's numbers, and a door that knows every call (D)
 
@@ -231,12 +256,19 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 
 ### F3 A second process, and the container that both are in (C)
 
-*Files:* `carrick-kernel/src/{fork,container,process,thread,sched,job}.rs`; `carrick-ladder/kernel/row_tests.rs`. The bodies of F0's signatures, but for `random` (2.4).
+*Files:* `carrick-kernel/src/{fork,container,process,thread,sched,job}.rs`; `carrick-ladder/kernel/row_tests.rs`; `carrick-sync/src/word.rs`, for a thread that is queued though it never slept. The bodies of F0's signatures.
 
-- **A new thread can begin as a copy.** `Begin` has two ways today, the kernel's own and loading *(code)*. It gets a third, with registers and vector state. Both are in the thread's object and not on a stack.
-- **`commit` asks two questions and then can't fail:** does a kill or an alert wait for the parent, and is the container ending? It runs in the caller's lock hold, so whoever kills the family sees the child, or the parent sees the kill.
+- **A new thread can begin as a copy.** `Begin` has two ways today, the kernel's own and loading *(code)*. It gets a third, with registers and vector state. The vector state has 896 bytes on x86-64 and 544 on arm64 *(measured, `size_of`)*. As a field of `Thread` it would cost every thread that much for life. In an object of its own, which goes once the child has begun, only a fork pays.
+- **`commit` asks one question and then can't fail:** has the parent been killed? It runs in the caller's lock hold, so whoever kills the family sees the child, or the parent sees the kill. Then, all under `ContainerL`: the child goes into the census, its thread into its process, and the thread onto the list of those that this CPU queues when it opens its last spinlock.
+- **A `ForkReady` can be dropped anywhere.** So the child's thread isn't in its process before the commit, or the two would keep each other. And its stack is in the thread until that is queued. `Kernel::start` can do the same, and then it needs no way back for a stack. The idle check counts that stack too.
+- **`sched::start` comes apart** into what prepares the stack, which `commit` can do under a lock, and what queues the thread. `Word`'s own errand does the second.
+- **A copy counts as loaded** from the start. Otherwise whoever asks `Process::loaded` about one waits for ever.
 - **The container is new.** D4.6 relies on it ("its container is ending"), but neither D4 nor the code has one. It ends when its first process ends, and then everybody else in it is killed. **A job then waits for `Empty` and not for the first process's `Closed`.** Otherwise the embedder hears "ended" while children still run, and one that loops for ever would keep the machine from stopping.
-- **`give_way`** needs a third way to leave a CPU. Today a thread sleeps, or goes for good *(code)*. `Cx::breathe` becomes a drain point, `give_way` and a look for a kill.
+- **The embedder's `Kill` ends the container,** not only its first process. That one may be waiting for the host (charter, decision 10), and its children would run on meanwhile.
+- **The order of a last thread's exit:** if this is the first process, end the container, so that nobody can start anything new; then as today, up to `Closed`; then leave the census. `Members::end` can't end the container itself, because it holds `MembersL`.
+- **`Stop` closes one door, and each container has its own.** `end_all` walks the containers and not the processes, because a child without its commit is in the pool and in no container. So a fork may still get a thread's number after the stop, and only a launch is refused there. Whoever forks then is in a container that is about to end, and hears of it as of any other end.
+- **The end of a large container is one hold of the kernel's lock.** `hurry` walks the run queue for each thread *(code)*, so 2,000 members would walk it 2,000 times. Mark them all, then walk it once. Measure that hold with 2,000.
+- **`give_way`** is there: 1.3c gave threads a third way to leave a CPU *(code)*. `Cx::give_way` only has to show it to a personality. `Cx::breathe` becomes a drain point, `give_way` and a look for a kill.
 
 *Tests, on both real machines, with two CPUs, by a test personality:*
 
@@ -250,7 +282,7 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 | `who_gives_way_goes_last` | `GivesWayToNobody` |
 | `an_abandoned_child_leaves_nothing` | `AbandonLosesItsStack` |
 
-*It checks itself:* a dropped `ForkReady` or `Runnable` stops a checked build. A container that is empty has no process.
+*It checks itself:* a container that is empty has no process, and one that goes was empty. A process whose container has ended has been told.
 
 *Yardstick:* none yet. *Done when* the rows pass, and 1.3c's tests of jobs still do. `a_child_that_keeps_stdout_doesnt_hold_the_report` changes, because a child no longer outlives the job.
 
@@ -263,7 +295,9 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 ```rust
 /// One PID namespace: who is known by which number. Everything that ties processes together changes under this lock.
 pub(crate) struct Family<S: Sys> { known: Locked<Known<S>, FamilyL, S> }
-struct Known<S: Sys> { people: Map<Pid, Ref<LinuxProcess<S>>, S>, last: Pid }
+struct Known<S: Sys> { people: Map<Pid, Person<S>, S>, last: Pid }
+/// `kill` needs the process and a signal the thread. `LinuxProcess` can't keep them itself: its process keeps it, so neither would ever go.
+struct Person<S: Sys> { process: Ref<Process<S>>, thread: Ref<Thread<S>>, linux: Ref<LinuxProcess<S>>, parent: Pid }
 /// A process's own children, in a gate of its own.
 struct Children<S: Sys> { all: Map<Pid, Child, S> }        // `Gate<Children<S>, ObjectL, S>`
 struct Child { group: Group, now: Life }                   // its own copy of the group: `ready` may look at nothing else
@@ -273,11 +307,12 @@ enum Got { Child(Pid, WaitStatus), Nobody }                // `Nobody` is ECHILD
 ```
 
 - **All memory is taken before the commit:** the child's place in its parent's map, its place among the numbers, and its descriptors. So the exit never allocates.
-- **The order of a fork:** make everything; `FamilyL`; `commit`; link; open the lock; `place`.
+- **The order of a fork:** make everything; `FamilyL`; `commit`; link; open the lock. The child runs from then on.
+- **The first process makes itself known,** in `load`, because `admit` has neither the process nor the thread yet.
 - **The order of an exit:** let go of the files and run what that leaves behind; then `FamilyL`; then the status goes into the parent's gate, which grants its wait. `LastOut` and `drain_here` allow that already *(code)*.
 - **A number is free again only after the wait that took it has returned under `FamilyL`.** The grant itself holds the later `ObjectL`, so it can't do that.
 
-*Tests, on both machines:* `the_first_child`, a hundred machines one after another. `a_child_that_ends_first`, `a_wait_that_comes_first`, `a_wait_without_children`. *Planted:* `PlacedBeforeLinked`, `StatusBeforeTheFiles`, `NobodyIsForgotten` (a wait with no child left sleeps for ever), `NumberStaysTaken`.
+*Tests, on both machines:* `the_first_child`, a hundred machines one after another. `a_child_that_ends_first`, `a_wait_that_comes_first`, `a_wait_without_children`. *Planted:* `StatusBeforeTheFiles`, `NobodyIsForgotten` (a wait with no child left sleeps for ever), `NumberStaysTaken`.
 
 *Yardstick:* `first_child`, in all the forms that DOOR asks for and that this slice has: as the first process, and in a forked child.
 
@@ -289,7 +324,8 @@ enum Got { Child(Pid, WaitStatus), Nobody }                // `Nobody` is ECHILD
 
 - **What is real:** all of exec but for finding the file. Build the new space from the arguments in the old one. All that can fail comes first. Then `narrow`, `commit_space`, reset what exec resets (execve(2)), `reopen`, and `OldSpace::release`.
 - **What is faked:** the launch brings several programs, each with a path. `execve` finds a path that is exactly one of them, and says ENOENT for any other. Slice 3 puts `Dir::lookup` in place of that one function.
-- **One signature on `next` can't be built.** `commit_space` gets the thread's `ActiveSpace`, but no way to `Thread::space`, which the scheduler reads at each switch *(code)*. I'd make it a method of `Cx`.
+- **`narrow`, `commit_space` and `reopen` are `Cx`'s** since F0. `commit_space` had no way to `Thread::space`, which the scheduler reads at each switch *(code)*.
+- **Without memory, it matters whose page it was.** If the new space has none, `execve` says ENOMEM and the old program goes on. If an argument's page in the old one has none, the program ends (section 4, item 6). Both are `AccessError::NoMemory`, so no `From` may decide it.
 - **It needs copies into a space that isn't active,** for the new program's first stack. That is 2.1's held copy. If F5 comes first, it brings the first cut of it.
 
 *Tests:* `first_program`; `an_exec_that_fails_changes_nothing`, at every allocation; `a_kill_beside_an_exec`, on each side of the commit; `an_exec_frees_the_old_space`, also when another CPU still has it. *Planted:* `ReopenForgetsAKill`, `OldSpaceStaysActive`, `HandlersSurviveAnExec`.
@@ -399,11 +435,11 @@ pub(crate) struct WriteEnd<S: Sys>(Ref<Pipe<S>>);
 
 *Files:* `carrick-guest-linux/src/family.rs`.
 
-- **Orphans go to process 1** (pid_namespaces(7)). Under `FamilyL`, the dying parent moves each child's entry into process 1's gate, with `Map::take_out`, so nothing is allocated. If the child has ended already, that grants process 1's wait.
+- **Orphans go to process 1** (pid_namespaces(7)). Under `FamilyL`, the dying parent moves each child's entry into process 1's gate, with `Map::take`, so nothing is allocated. If the child has ended already, that grants process 1's wait.
 - **A parent that ignores SIGCHLD** has children that leave nothing behind, and its wait ends with ECHILD when the last one has gone (wait(2)).
 - **Groups:** everybody is in process 1's, because `setpgid` is slice 5's. But `wait4(0)`, `wait4(-group)` and `kill(-group)` already look at it.
 - **`waitid`,** `WNOHANG`, `WNOWAIT`, `WEXITED`, and refusals as in wait(2). `WUNTRACED` and `WCONTINUED` are accepted, and nothing ever stops in this slice.
-- **When process 1 ends,** the container ends (F3). A fork in a namespace whose process 1 has gone is ENOMEM (pid_namespaces(7)).
+- **When process 1 ends,** the container ends (F3). On Linux a fork in a namespace whose process 1 has gone is ENOMEM (pid_namespaces(7)). Here nobody lives to see that, because the container's end kills everybody in one hold.
 
 *Tests:* `an_orphan_goes_to_process_1`, `a_parent_ends_as_its_child_does`, `a_parent_ends_as_its_child_forks`, `ignored_children_leave_nothing`, `a_wait_without_waiting`, `looking_takes_nothing`, `a_number_comes_back_after_the_wait`. *Planted:* `ParentReadTooEarly` (looked up before `FamilyL`), `OrphanWakesNobody`, `IgnoredChildStays`, `ZombieKeepsItsMemory`. *It checks itself,* when `FamilyL` opens and in `audit`: every child is in exactly one map, and that is its parent's.
 
@@ -496,7 +532,7 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 | Address-space ids | none. Every switch drops the space | `pingpong` takes over twice Docker's time, and a run on the bare guest shows that the switch is why. arm64's leaf already reads how many ids there are. x86-64's `CR4` has them off *(code)* |
 | The end of a large process | all at one drain point | another thread's wait grows with it. D4.4's remedy, "does 512 pages and queues itself again", doesn't help: `drain_here` goes on until the list is empty *(code)* |
 
-**5. Is there a container, and when does it end?** D4.6 and D7 speak of one, and there is none in D4's interfaces or in the code. A job reports "ended" as soon as its first process has closed *(code, T6)*. *My recommendation:* F3's `Container`. It ends with its first process, everybody else in it is killed, and the job waits until it is empty. **An embedder sees this:** `wait` returns after the last child has gone, and children can't outlive a run. pid_namespaces(7) says that they are killed. That Docker also waits for them is to be recorded.
+**5. Is there a container, and when does it end?** D4.6 and D7 speak of one, and there is none in D4's interfaces or in the code. A job reports "ended" as soon as its first process has closed *(code, T6)*. *My recommendation:* F3's `Container`. It ends with its first process, everybody else in it is killed, and the job waits until it is empty. *F0 found nothing against it.* **An embedder sees this:** `wait` returns after the last child has gone, and children can't outlive a run. pid_namespaces(7) says that they are killed. That Docker also waits for them is to be recorded.
 
 **6. A page fault without memory has no answer.** `AccessError` knows a kill and the program's own mistake *(code)*. The victim that D7 plans comes in slice 5. *My recommendation:* add `NoMemory`, and end the program that needed the page, as `OutOfMemory`. `fork` and `mmap` answer ENOMEM. The price: a small program can die because a large one took everything.
 
@@ -545,6 +581,34 @@ With one kernel lock, each lock hold is one step. What can go wrong lies between
 | **20** | A signal to a group beside a fork | Parent and child both get it, or it came before the fork | **Model,** with 9. Real: 2.7 |
 
 **One new model, `families`,** covers 9, 10, 14, 16 and 20. It runs the shipped `commit`, `end` and family code over loom's platform, with small numbers: three processes, one fork, one exit, one kill. If the shipped code can't run there because it needs memory, the steps go behind a small trait, as the ring's did.
+
+### 5.1 Which locks are held together
+
+One list has every level, and each step below goes down it: `FamilyL` 30, `SignalsL` 40, `ContainerL` 45, `MembersL` 50, `ObjectL` 60, `CpuL` 90, and `NodeL` 100, which only `carrick-sync` takes. **A pair in the wrong order doesn't build.** `interface/family.rs` has the code for each, but for the stack's, which was in the draft. With `ContainerL` at 28, 35 or 55 it doesn't compile, and the compiler names the pair. At 20 `carrick-sync` itself refuses it, because a thread may sleep there.
+
+| Held | Taken under it | By whom | For what |
+|---|---|---|---|
+| `FamilyL` | `SignalsL` | a fork | has the parent a signal for its whole group? |
+| `FamilyL` | `ContainerL` | a fork, in `commit` | is the parent alive? Then the child goes into the census |
+| `ContainerL` | `MembersL` | a fork, in `commit` | the child's thread goes into its process |
+| `ContainerL` | `ObjectL` | a fork, in `commit` | the child's stack leaves the thread's `begin` for its seat |
+| `FamilyL` | `ObjectL` | a fork | the child's place in its parent's gate |
+| `FamilyL` | `MembersL` | a kill of one, by number | `Process::end` |
+| `FamilyL` | `SignalsL` | a signal, to one or to a group | note it, then `post`, which takes no lock |
+| `ContainerL` | `MembersL` | a container's end | `Process::end` for each. The caller may hold `FamilyL` and `SignalsL` |
+| `MembersL` | `CpuL` | every kill | `hurry`: whoever was killed gets the next CPU |
+| `FamilyL` | `ObjectL` | an exit | the orphans, out of one gate and into another, one after the other. Then the status goes into the parent's gate |
+| `MembersL`, `ContainerL` | `NodeL` | an exit | `Closed` and `Empty` grant whoever waits as an object, such as a job |
+
+All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL`. So are the four of a container's end that somebody asks for under `FamilyL`.
+
+**Five orders that would be wrong, and what is done instead:**
+
+- *`MembersL`, then `ContainerL`:* the first process's end can't end its container on the spot. Its last thread does that later, and holds nothing then.
+- *`ObjectL`, then `FamilyL`:* a wait that takes a child's status can't free its number. The thread that waited does, once it is back.
+- *`ContainerL`, then `FamilyL`:* the container calls nothing of a personality. `ProcessRole::ending` runs with no lock held.
+- *`ObjectL` twice:* a dying parent's gate and its heir's are never held together. `FamilyL` keeps everybody else out between the two.
+- *`CpuL`, then any of these:* a new thread is queued when all of them are open.
 
 ## 6. Where I'm least sure
 
