@@ -73,7 +73,7 @@ impl EntryRefusals {
             self.reset();
         }
         let started = *self.started.get_or_insert(now);
-        self.count += 1;
+        self.count = self.count.saturating_add(1);
         if !self.host_cpus.contains(&host_cpu) {
             self.host_cpus.push(host_cpu);
         }
