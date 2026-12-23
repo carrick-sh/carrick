@@ -39,6 +39,7 @@ A child can also run another program. The design first had that in slice 3, and 
 | **F3** | A second process, and the container that both are in | F0, 1.2b, 1.3c |
 | **F4** | **The first child** | F1, F2, F3 |
 | **F5** | **Another program:** `execve` | F4 |
+| **L1** | Tests that live with their lane. Nothing needs it, but it's cheapest before F2 and F3 add rows | 1.6b, F0 |
 
 **Then wider:**
 
@@ -60,7 +61,7 @@ A child can also run another program. The design first had that in slice 3, and 
 | Step | **A** | **B**, memory | **C**, kernel, keeper of the interface | **D**, Linux |
 |---|---|---|---|---|
 | **1** | 2.0 | reviews F0 | F0 | F1 |
-| **2** | 2.3 | F2 | F3 | 2.4, as a draft |
+| **2** | L1, then 2.3 | F2 | F3 | 2.4, as a draft |
 | **3** | 2.3 goes on | 2.1 | **F4: the first child** | 2.4, as a draft |
 | **4** | 2.5 | 2.2 | 2.6 | **F5** |
 | **5** | 2.10's programs | 2.9 | 2.6 goes on | 2.4 |
@@ -69,9 +70,9 @@ A child can also run another program. The design first had that in slice 3, and 
 
 **The longest chain to the first child** is 1.1e, F0, F2, F4. **What can start before slice 1 closes:** 2.0 at once, F1 as soon as `hello` has landed, and F0 as soon as 1.1e, 1.2b and 1.3c have. None of them needs 1.2a, 1.4, 1.6b or 1.7.
 
-**Files.** No two pieces that can be in progress together edit the same file. In `carrick-guest-linux`, where several builders work at once, F1 makes a file for each family of calls, and nobody edits `door.rs` afterwards. The exceptions are a line each in `Cargo.toml`, `layers.rs`, `programs.rs` and a crate's `mistakes.rs`, as in slice 1. **Everything is written once for both CPUs,** but for the call numbers, the order of `clone`'s arguments, `struct stat`, and the CPU layers.
+**Files.** No two pieces that can be in progress together edit the same file. In `carrick-guest-linux`, where several builders work at once, F1 makes a file for each family of calls, and nobody edits `door.rs` afterwards. The exceptions are a line each in `Cargo.toml`, `layers.rs`, `programs.rs` and a crate's `mistakes.rs`, as in slice 1. Until L1 has landed, whoever adds a row also shares `row_tests.rs`, `kernels.rs` and `tests/kernel.rs`. **Everything is written once for both CPUs,** but for the call numbers, the order of `clone`'s arguments, `struct stat`, and the CPU layers.
 
-**The soft CPUs** go on beside this, with their own builder, and hold nothing up (D7): arm64 is imported as 1.7a was, and x86-64 runs the ladder with its CPUs taking turns. I haven't planned them here.
+**The soft CPUs** go on beside this, with their own builders, and hold nothing up (D7): arm64 is imported as 1.7a was, once that has landed, and x86-64 runs the ladder with its CPUs in parallel. I haven't planned them here.
 
 ### 3.2 What this rests on, and isn't written yet
 
@@ -334,6 +335,48 @@ enum Got { Child(Pid, WaitStatus), Nobody }                // `Nobody` is ECHILD
 *Yardstick:* `first_program`; and `execpermitchurn` with `EXECPERMITCHURN_MODE=execve`, which needs a second record.
 
 *Done when* both pass, with as many frames in use after 2,000 execs as after 1,000.
+
+### L1 Tests that live with their lane (A)
+
+**Why.** 48% of the 455 commits to our crates so far touched `carrick-ladder`, and 75% touched at most one other crate. The most changed files there:
+
+| File | Commits | Why |
+|---|---:|---|
+| `kernel/row_tests.rs` | 41 | All rows of the kernel, their dispatch and their personality are in one file |
+| `tests/kernel.rs` | 31 | Each of those rows needs a `#[test]` here |
+| `src/kernels.rs` | 26 | A list of all rows by name. 24 of the 26 commits added one |
+| `src/bin/mistakes.rs` | 19 | The runner, with `VM_WAITS`, a list of single mistakes from every crate |
+
+A list like that is in the crates too: `carrick-kernel/src/mistakes.rs` had 38. **Nearly all of this is the core lane's own work.** So the split helps its builders in this slice first, and other lanes only through the shared lists.
+
+**What goes where.** Everything stays in the package `carrick-ladder`, and each test keeps its name and module. A planted mistake names its tests by package and path, without the file, so no list has to follow a test that moves.
+
+| Step | From | Into |
+|---|---|---|
+| **1. Rows** | `kernel/row_tests.rs` | `kernel/row_tests/mod.rs` (start, `Row`, the personality), `threads.rs`, `programs.rs`, `idle_check.rs`, each with its own `row(..) -> bool`, as `space_tests.rs` has |
+| | `src/kernels.rs` | `src/kernels/mod.rs`, and a list for each file of rows: these three, and `memory`, `space`, `code`, `load`. `mod.rs` joins them, because the guest is told its row by one number |
+| | `tests/kernel.rs`, `tests/memory.rs` | `kernel.rs` (starting and stopping), `kernel_threads.rs`, `kernel_programs.rs`, `kernel_idle_check.rs`; `memory.rs`, `space.rs`, `code.rs`, `load.rs` |
+| **2. Mistakes** | `mistakes.rs` of `carrick-kernel` and `carrick-guest-linux` | `mistakes/`, a list for each source file or family. `wrong!` finds a name in any of them, and the name stays `crate::Name` |
+| | `VM_WAITS` | a word beside the mistake itself, like `only_on` |
+| | `scripts/mistakes.sh` | also takes a lane. A list that belongs to no lane is an error |
+| **3. Linux** | `tests/linux.rs` | `linux.rs` (start, faults, end) and `linux_files.rs` (`write` and what follows). CI's arm64 job names this file, so it gets both |
+| | `LINUX` in `src/programs.rs` | a list for each lane |
+| | `poll`, `ppoll` in `carrick-guest-linux/src/files.rs` | `poll.rs`, because they will wait, and that is the core lane's |
+| **4. CI** | the job `miri` | several side by side, as `miri-jobs` is |
+
+`fake_*.rs`, `jobs.rs` and `streams.rs` stay: they are the core lane's, and CI names their tests for Miri.
+
+**In which order.** After 1.6b and F0 have landed, because both change these files. Each step is a pull request of its own that only moves things. Step 1 comes before F2 and F3 add their rows, step 2 right after it, and step 3 before 2.3 begins, which A builds too. **A file that an open pull request changes isn't moved:** that one lands first, or its author agrees and adds the change again.
+
+**Nothing got lost.** Before and after each step, on x86-64 Linux, arm64 Linux and a Mac, with and without `--cfg carrick_planted`:
+
+1. `cargo test --workspace --all-targets -- --list`, as sorted lines of package and test path. Names that appear twice stay twice.
+2. The rows in `kernels`, each with its rule.
+3. `mistakes.sh list`: each mistake with its tests, the words they say, and its CPU. This way to run it is new, and lands before step 1, with nothing moved.
+
+Counts and names must be the same, but for step 3's new file for `poll`, which has no tests. The comparison first has to notice a test that we took out, a mistake that we took out, and one that we renamed. Then every mistake is planted, the Miri ones too, and each is caught. The pull request shows the counts. No list is committed.
+
+**What a new syscall family needs.** The door can't do without its lists: `Call` is matched in full, so a call without a place doesn't build. So **one small pull request by the keeper gives the family its place,** as F1 did for this slice: its calls in `Call` with both CPUs' numbers, their lines in `door.rs`, its part in `LinuxProcess` and `LinuxThread`, and its own empty files for code, mistakes, tests and programs. All its calls answer "unwritten". From then on the family edits only its own files.
 
 ### 2.1 Pages that come when they are touched (B)
 

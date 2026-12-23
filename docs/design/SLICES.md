@@ -8,7 +8,7 @@ For builders. You don't need the debates behind this. **D4.3** means section 4.3
 
 - **A pull request starts from `next`, and never from another pull request.** If you need something that hasn't landed, wait or take another piece. A draft may open before that, if it builds on `next` alone. One pull request for each numbered piece, or smaller. Someone other than your own agent reviews it.
 - **Clean room:** never read Linux, glibc, QEMU or other copyleft source.
-- **Planted mistakes ship with the piece.** Write down how your code could be wrong, and which test notices. Each such mistake stays in the tree, and CI plants every one of them in every pull request (1.0e). That's for a changed test as much as for changed code. #4431 made a test 500 times faster, and it no longer noticed that SYSCALL left interrupts on. Nothing else did either. What no hook can reach, such as an instruction in assembly, you break by hand once, and the pull request says so.
+- **Planted mistakes ship with the piece.** Write down how your code could be wrong, and which test notices. Each such mistake stays in the tree, and CI plants it in every pull request of its lane and at every landing (`DESIGN.md` 8). That's for a changed test as much as for changed code. #4431 made a test 500 times faster, and it no longer noticed that SYSCALL left interrupts on. Nothing else did either. What no hook can reach, such as an instruction in assembly, you break by hand once, and the pull request says so.
 - **A test holds on a busy machine too,** when it passes and when it notices its planted mistake. Try both 100 times beside a load. Then give the whole test a single one of the host's cores, on Linux with `taskset -c 1`. There its CPUs run in turns, so a test that only gives them some fixed time fails each time, and not now and then. `nobody_leaves_idle_during_the_check` gave two CPUs 0.2 ms to go to sleep. On one core they met once in 500 rounds.
 - **Code that holds an invariant checks it itself in test builds:** whenever it lets go of its lock, with `check`, under `cfg(debug_assertions)`. Then a test only has to cause trouble. It needn't know what trouble looks like. The gate is first (1.0f).
 - **A checker is checked with cases whose answer we know, before anything rests on it.** That goes for a model checker, a lint, a test runner and a script that counts. loom left orders out without a word, and we had written "in every order" (#4444).
@@ -549,7 +549,7 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 
 ## What several pieces rely on
 
-- **Kernel tests live in `carrick-ladder/tests/`,** one file for each piece. Rows on a real CPU start a kernel file from `carrick-ladder/kernel/` through `carrick-bare`'s runner, on KVM and on the m4. The fake CPU is there too. A unit test inside `carrick-kernel` can't use it, because the compiler would see two copies of the crate.
+- **Kernel tests live in `carrick-ladder/tests/`,** in files that belong to one lane each (`SLICE2.md` L1). Rows on a real CPU start a kernel file from `carrick-ladder/kernel/` through `carrick-bare`'s runner, on KVM and on the m4. The fake CPU is there too. A unit test inside `carrick-kernel` can't use it, because the compiler would see two copies of the crate.
 - **Two machines for hosted tests,** from 1.1a on. `Fake` has a real lock for each gate, so a missing lock shows. `Real<FakeCpu>` runs the kernel's own scheduler. Memory and streams use the first, threads and everything above use the second. Each test runs through `alone`, in a process of its own.
 - **The signatures below have been compiled** against stubs: hosted, and for both bare targets, where a kernel file links with each real CPU layer. If one still won't fit, it goes to builder C, and not round it.
 - **A checked build** has debug assertions, so the code checks itself: hosted tests, and the ladder's kernel files, built with `--profile checked`. Timed runs use `--release`.
@@ -846,7 +846,7 @@ pub fn plant(id: u32);                        // for the CPU layers' first lines
 - **If the runner itself breaks, it ends.** A program that can't be started, for example, ends it as soon as those beside it are done. A mistake whose test never ran is an error.
 - **`mistakes.sh miri`** tries what shows only under Miri, through `cargo miri test`, one after the other. The ordinary run leaves those out and says so.
 - **A test that hangs has caught nothing.** It must end by its own limit, and say what it waited for.
-- **All of them run in every pull request,** in a job of their own beside `checks`, whatever the pull request changes. The m4 does the same with the tests that it has. What a CPU can't show, such as a missing barrier on x86-64, says `only_on`, and the runner lists what it left out.
+- **Which of them run, and when,** is in `DESIGN.md` 8. They have a job of their own beside `checks`. The m4 does the same with the tests that it has. What a CPU can't show, such as a missing barrier on x86-64, says `only_on`, and the runner lists what it left out.
 - **The planted guests** are built with `--profile checked` into `target/planted`. A test looks for its guest beside its own `CARGO_TARGET_TMPDIR`, so it never takes the wrong one.
 - **Mistakes in assembly** have no hook. Undo in Rust what the instruction did, or show it once by hand.
 
@@ -1427,7 +1427,7 @@ pub struct Program { pub file: Vec<u8>, pub args: Vec<CString>, pub env: Vec<CSt
 | `calls`, `lines` | the timed ones (D7) |
 | `touches` | writes a byte into each page of 100 MiB that nobody has used before, and says how many that were. `touches none` writes into none |
 | `times` | runs another one, and says how long that took: Docker's side of `against-docker` (1.6b) |
-| `toy_hello`, `toy_token` | for the toy, as flat code of at most 256 bytes. The linker writes it: `-C link-arg=--oformat=binary`. 1.2b says what `toy_token` relies on. T4b adds `toy_keeps`, `toy_lost`, `toy_undefined`, `toy_calls` and `toy_computes`, and 1.2b `toy_spins` and `toy_passes` |
+| `toy_hello`, `toy_token` | for the toy, as flat code of at most 256 bytes. The linker writes it: `-C link-arg=--oformat=binary`. 1.2b says what `toy_token` relies on. T4b adds `toy_keeps`, `toy_lost`, `toy_undefined`, `toy_calls` and `toy_computes`, and 1.2b `toy_spins` and `toy_passes`. `toy_meets` is for `a_token_between_two_cpus` (1.6a) |
 | `toy_pages`, `toy_endless` | for the toy too. One writes more than a stream holds, the other writes until its output is refused (T6) |
 
 Don't take `x86_hello.S` from `main`: it ends with `exit`, which this slice doesn't have. On arm64 Linux gives programs 48 bits of address and we give 47, a recorded limit, so `edges` tests past 48 there.
@@ -1455,7 +1455,7 @@ T6's `the_first_line` stays as the smallest row. **One machine at a time in a pr
 | `every_listed_program_ran` | `hello`, `edges`, `fault`, `calls` and `touches` do the same as on real Linux, each on a machine of its own with two CPUs. A program of the list either runs, or the test names it and says why not: `limits` makes a pipe of its own, and `lines` is for `against-docker` |
 | `a_program_that_must_fail_fails` | the comparison sees another status, another signal, other words, words that are missing, and another program's record |
 | `the_toy_beside_hello` | two kinds in one kernel |
-| `a_token_between_two_cpus` | `toy_token` again, now with the host library. Mostly both programs share a CPU, so it counts how often the other CPU was woken for the token, and goes on until that is 100 times |
+| `a_token_between_two_cpus` | `toy_meets`: as `toy_token`, but with the toy's call `MEET = 8`. The toy counts how often one CPU was told to wait for the token while the other was already on its way to hand it on, and both go on until that was 20 times. Only then can a gate that looks and queues in two holds lose the token. Passes and wakes are no measure: a million passes with tens of thousands of wakes had only some 5 such meetings on an M4, and some 17 on KVM |
 | `a_token_beside_hello` | the same while 100 `hello`s or more come and go |
 | `hello_makes_exactly_these_requests` | 10: two `NextCommand`, two `Open`, two `Send`, two `Close`, `Loaded` and `Ended`. At most that many doorbells, and on one CPU exactly 6. A CPU leaves the guest for each doorbell, and each CPU once more, to halt: nothing else takes it out |
 | `a_write_to_an_idle_stream_is_one_trip` | what a line costs with `Stdio::Captured`: one request and one trip, and never more |
@@ -1495,7 +1495,7 @@ T6's `the_first_line` stays as the smallest row. **One machine at a time in a pr
 | `carrick-softcpu-x86/src` | `carrick-soft-x86` | the example, which needs `goblin` |
 | `carrick-softmmu/src` | `carrick-soft` | `arbiter.rs`, and the four switches: `CARRICK_SOFT_CHAIN`, `_JIT_CHAIN`, `_CODE_RESIDENCY` and `_CENSUS`, the census with it. What is the default today stays |
 | `carrick-host-jit/src` | `carrick-soft/src/arena.rs` | the `test-hooks` feature and its two statics |
-| `carrick-core`'s `invalidation.rs` with its loom models, `carrick-core-abi`'s `served.rs`, and the six lines of `InvalidationProof` | `carrick-soft` | the rest of `retirement.rs`. Each engine counts its own nonces, so nothing is global |
+| `carrick-core`'s `invalidation.rs` with its loom models, `carrick-core-abi`'s `served.rs`, and the six lines of `InvalidationProof` | `carrick-soft` | the rest of `retirement.rs`. Each table gets a number from one count for the whole process. A completion can outlive its table, and no later table may take it for its own |
 | `carrick-mmu-core`: `stage1.rs`, the trait `LiveDescriptorWords`, and `DescriptorRefusal` | `carrick-soft` | everything else in that crate |
 | `carrick-mmu-core/src/x86/descriptor_txn.rs`, only the walk that the hardware does: `HardwareWalker` and what it uses | `carrick-soft-x86/src/tables.rs` | the transactions, and every bit that was the old kernel's own: `COW`, `PRIVATE`, `PREPARED`, `RETIRED`, `MAY_WRITE`, `MAY_EXEC`. A CPU knows nothing of them |
 | `carrick-guest-arch` | nothing | `Gpa` and `CpuId` are `carrick-wire`'s. `GuestVa`, `FrameGpa`, `RootGpa` and `HostVa` get their one definition in `carrick-soft/src/domains.rs` |
@@ -1546,9 +1546,10 @@ impl GuestRam { pub fn tell(&self, who: Weak<dyn CodeWatch>); }           // onc
 
 - **`Soft` implements `Backend`,** whose `Options` are `()`, and its CPU implements `Cpu`. `SoftMachine` becomes private.
 - **`GuestRam` and `Images` take over** from `SoftMmuMemory`, `LinearPlacement` and the extents. RAM never moves and never leaves in this design. So nothing retires a frame of the host's, and the row `retire` goes, with `NoWait`.
+- **What a block keeps beside its code gets a bound** (#4592). 1.7a counts it: up to some 800 MiB for each CPU, and nothing stops it there.
 - **The x2APIC** replaces the memory-mapped one, `apic.rs` and all. The tests in `softcpu_apic_timer` keep what they say about timers and interrupts, and reach the controller through its registers. The bare guest's own x86-64 layer is the first user.
 
-*Done when* every shared row of `carrick-bare` passes on it, with 1, 2 and 4 CPUs.
+*Done when* every shared row of `carrick-bare` passes on it, with 1, 2 and 4 CPUs, each on a host thread of its own.
 
 ### 1.7c Clean (needs 1.7b, and comes before a kernel runs on it in slice 2)
 

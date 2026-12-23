@@ -12,7 +12,7 @@ use carrick_ladder::{
     programs::{self, LINUX, Spec},
     run::{launch, launch_file, on_carrick, on_linux},
 };
-use carrick_wire::{Count, End, How};
+use carrick_wire::{Count, How};
 use std::{
     env,
     sync::{
@@ -294,40 +294,37 @@ fn the_toy_beside_hello() {
         assert_eq!(left(&stop(machine)), [0; 3]);
     })
 }
-/// Two programs hand the token on a million times in a machine's life, and each has to wait for the other. `meanwhile`
-/// gets the machine once they pass it, and returns once they have ended.
-fn token(meanwhile: impl FnOnce(&Machine, &AtomicBool) + Send) -> Counts {
+/// Two programs hand the token on, and each has to wait for the other. `meanwhile` gets the machine once they pass it,
+/// and returns once they have ended. Says with what each exited.
+fn token(program: &str, meanwhile: impl FnOnce(&Machine, &AtomicBool) + Send) -> [u32; 2] {
     let machine = machine(2);
-    let toys = [(); 2].map(|()| start(&machine, "toy_token", &[]));
+    let toys = [(); 2].map(|()| start(&machine, program, &[]));
     toys.iter()
         .for_each(|toy| toy.loaded().expect("it is there"));
     let over = &AtomicBool::new(false);
-    thread::scope(|all| {
+    let codes = thread::scope(|all| {
         all.spawn(|| meanwhile(&machine, over));
         let ends = toys.map(|toy| toy.wait_with_output().expect("it runs").end);
         over.store(true, Relaxed);
-        let exited = |end: End| (end.how, end.code) == (How::Exited, 0);
-        assert!(ends.into_iter().all(exited), "{ends:?}");
+        assert!(ends.iter().all(|end| end.how == How::Exited), "{ends:?}");
+        ends.map(|end| end.code)
     });
-    let counts = stop(machine);
-    assert_eq!(left(&counts), [0; 3]);
-    counts
+    assert_eq!(left(&stop(machine)), [0; 3]);
+    codes
 }
-/// Mostly both share a CPU, because whoever has just let go of the token takes up the other one himself. But first he
-/// wakes the CPU that has nothing to do, and that one comes for the other one too. This is about the two of them. How
-/// often it happens depends on how busy the host is, so here it goes on until that has been often enough.
+/// One CPU asks for the token and has to wait, while the other one is just about to hand it on. Whatever a gate does
+/// wrong between its look and its queue shows only there. Mostly both programs share a CPU, or take turns on two that
+/// never come that close, so a number of passes says nothing, and nor does how often a CPU was woken. Here the toy
+/// counts those moments, and the programs go on until there were enough of them.
 #[test]
 fn a_token_between_two_cpus() {
-    /// To start the two wakes a CPU as well, but less often than this.
-    const BY_LAUNCHES: u64 = 10;
+    /// `toy_meets` knows it too. A gate with the gap survives at most about every second meeting.
+    const ENOUGH: u32 = 20;
     alone(|| {
-        let (mut woken, mut lives) = (0, 0);
-        while woken < 100 {
-            let counts = token(|_, _| ());
-            woken += count(&counts, Count::Wake).saturating_sub(BY_LAUNCHES);
-            lives += 1
-        }
-        eprintln!("a CPU was woken for the token {woken} times, in the lives of {lives} machines")
+        let met = token("toy_meets", |_, _| ());
+        let counts = |met: &u32| (ENOUGH..1_000).contains(met);
+        assert!(met.iter().all(counts), "they met too seldom: {met:?}");
+        eprintln!("two CPUs met at the token {} times", met[0])
     })
 }
 /// And Linux's programs come and go, so the host's answers come in between.
@@ -336,12 +333,13 @@ fn a_token_beside_hello() {
     alone(|| {
         let mut hellos = 0;
         while hellos < 100 {
-            token(|machine, over| {
+            let codes = token("toy_token", |machine, over| {
                 while !over.load(Relaxed) {
                     says_hello(machine);
                     hellos += 1
                 }
             });
+            assert_eq!(codes, [0; 2]);
         }
         eprintln!("{hellos} programs beside the token")
     })

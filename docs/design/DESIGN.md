@@ -690,7 +690,7 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 - *What it costs:* an image is packed before it runs, its layers flattened into one. The live-folder path stays unproven until slice 9. Whoever edits a packed file in carrick's store breaks the machine.
 - *Evidence:* #4400 ran code from all 16,384 pages of a mapped file on bare-metal KVM. The first use of each page costs about 2 µs, once for the machine. HVF still needs its row. If it refuses, we read the packed file into RAM, and nothing else changes.
 
-**Soft CPUs taking turns: only while building.** The owner decided that they count when they run in parallel (section 7).
+**Soft CPUs taking turns: only while building arm64's.** x86-64's run in parallel from the start. The owner decided that they count only then (section 7).
 
 ### 6.3 Where the critique is wrong
 
@@ -706,8 +706,8 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 |---|---|---|---:|
 | **0** | A bare guest takes interrupts, flushes, wakes and faults on two CPUs, on both machines | | 3,700–5,600 |
 | **1** | A static `hello` and a toy program, side by side | x86-64 imported. Its harness passes in parallel | 5,500–7,800 |
-| **2** | A C program forks a storm of children that exit as it forks | arm64 imported, the same way. x86-64 runs the ladder, taking turns | 6,600–9,700 |
-| **3** | `sh -c 'seq 1000 \| sort -rn \| head -3'` from an image | x86-64 in parallel. arm64 taking turns | 4,300–6,500 |
+| **2** | A C program forks a storm of children that exit as it forks | arm64 imported, the same way. x86-64 runs the ladder, in parallel | 6,600–9,700 |
+| **3** | `sh -c 'seq 1000 \| sort -rn \| head -3'` from an image | arm64 runs the ladder, taking turns. x86-64 as before | 4,300–6,500 |
 | **4** | A dynamically linked `sort --parallel=4` | arm64 in parallel. x86-64 returns stay in translated code | 3,100–4,700 |
 | **5** | **The threaded process stress: first half of the proof** | The same, in parallel, on both | 4,400–6,800 |
 | **6** | `find`, `sort`, `tar` and a build tree in a Debian image, on a writable layer | arm64 returns, and slow vector instructions | 7,300–11,200 |
@@ -815,16 +815,16 @@ The counts beyond slice 1 are my predictions. The builder who first measures one
 - *Parallel:* signal state; frames for each CPU; job control; `poll` and `epoll`.
 - *Stop if* any stress failure has no explanation.
 
-**Slices 6 to 8. Files, terminals and packages, network.** Scratch has a byte limit per container, answers ENOSPC, and tells `statfs` the truth. Slice 8 needs about 2 GiB of guest RAM. The guest sees a made-up DNS server address, and the host side sends those queries to its real one. *Must pass:* 6: rows 9, 25, 27, trace 5. 7: rows 26 and 28, N10. 8: rows 23 and 29, S8, N11, N12. *Parallel:* by family, as in section 9. *Stop if* a family needs a second owner, a shim or a retry, or a mechanism this design doesn't have.
+**Slices 6 to 8. Files, terminals and packages, network.** Scratch has a byte limit per container, answers ENOSPC, and tells `statfs` the truth. Slice 8 needs about 2 GiB of guest RAM. The guest sees a made-up DNS server address, and the host side sends those queries to its real one. *Must pass:* 6: rows 9, 25, 27, trace 5. 7: rows 26 and 28, N10. 8: rows 23 and 29, S8, N11, N12. *Parallel:* the lanes of section 8. *Stop if* a family needs a second owner, a shim or a retry, or a mechanism this design doesn't have.
 
 ### The soft engines
 
-**They count only when their CPUs run in parallel** (charter decision 5). Two builders, one for each engine, work from slice 1 to the end. They share no files with anyone else: their crates depend only on `carrick-machine`'s traits.
+**They count only when their CPUs run in parallel** (charter decision 5). Each engine has a builder of its own: x86-64 from slice 1 on, arm64 as soon as 1.7a has landed. Section 8 says what they own.
 
 1. **Import, with the fixes in the first commit that builds.** Copy only what an engine needs, and nothing that was the old kernel's. x86-64 brings #4397's seven, three of them as types: one way to store to guest memory, one "code is changing" state, one "stop every CPU" step. The engine then becomes a `Backend` like the others, and last it is cleaned to our own rules (`SLICES.md` 1.7a to c). arm64 brings #4398's native exclusives and its latest fix: a page's version is read before its code is fetched, not after. With three CPUs racing over a page that was becoming code, and a code change that didn't stop the others, the engine ran stale code 6,157 times in 20,000 rewrites without the fix and never with it. That's under emulation so far. Its slow stores also go through `memcpy`, like x86's bug 6, so they need the one way to store too.
 2. **The harness comes with the engine,** and passes in parallel, idle and loaded, before any kernel runs on it. Each bug that we fixed is also a planted mistake, and its row must catch it.
-3. **Taking turns** on one host thread, in an order set by a seed. This is a building stage and stays as a race finder, because a failure replays from its seed.
-4. **In parallel** on every ladder program so far.
+3. **On every ladder program so far, in parallel.** The imported x86-64 engine has a host thread for each CPU, and 1.7b keeps that. So it runs in parallel from its first run with two CPUs. arm64 first takes turns on one host thread, as a building stage.
+4. **Taking turns finds races, and proves nothing.** In an order set by a seed, a failure replays. Either engine may use that, and nothing waits for it.
 5. **Fast enough for a compiler.** Calls and returns are about 100 times slower than KVM on x86-64 and 8 to 13 times slower than native on arm64, because each return leaves translated code. We aim for under 10 times on both. The x86-64 half is designed and not built. What counts in the end is the owner's limit for the whole proof (Speed, above).
 
 **What a slice may close without:** any soft lane. A slice closes on KVM and HVF. *Tripwire:* if either engine falls two slices behind this table, the owner hears why.
@@ -842,28 +842,52 @@ Pull requests install from a recorded copy of the package mirror, so that somebo
 
 | Loop | What runs | Where | Target |
 |---|---|---|---|
-| **Save** | Neutral crates as ordinary Rust tests with a fake CPU, once slice 1 has it; loom | any laptop | 60 s |
-| **Push** | Every ladder program so far, on real Linux and then on what this host has | Linux: KVM. Mac: HVF | 3 min |
-| **Pull request** | Required: checks, KVM x86-64, HVF arm64. Reported: both soft lanes, which are required on changes to the engines | hosted Linux, and the m4 | 10 min |
-| **Nightly** | The stress, 30 minutes per lane, new seeds | the same | no unexplained failure |
+| **Save** | The lane's own tests on the fake CPU, and its loom models. For a soft engine, its harness | any laptop. An engine needs Linux on its own CPU | 1 min |
+| **Push** | The lane's ladder programs, on real Linux and then on carrick | Linux: KVM. Mac: HVF | 3 min |
+| **Pull request** | Every test, the exact counts among them, and the lane's planted mistakes. A change to a soft engine: its harness too | hosted Linux with KVM | 10 min |
+| **Landing** | All lanes together, with every planted mistake. One batch at a time | KVM, and the Macs | green |
+| **Night** | The stress, 30 minutes on each kind of CPU, with new seeds. The ladder on the soft CPUs. The timings, which are only reported | the same | no unexplained failure |
 
+**Not there yet.** The runner of the mistakes can't pick a lane's before L1, so until then every pull request plants all of them, which takes about 6 minutes. The job `miri` alone takes about 20, and L1 splits it.
+
+- **A batch that fails is split.** Its parts run again by themselves. The healthy pieces land without the one that failed. That one goes back to its lane, and whatever needs it waits.
 - **`next` is always green.** No baseline, no list of known failures. A required lane that didn't run is red. Each run includes one program that must fail, and a list of programs that must have run.
 - **Linux first.** A program that has never run on real Linux can't be merged as a test.
 - **A verdict never comes from a clock,** except the comparison with Docker when a slice closes. The idle check names a hang.
 - **One script for the lints,** `scripts/lint.sh`, the same here and in CI (3.1). The tree has no findings.
 - **The m4 answers with a status, `mac-m4`,** on every head of `next` and of a slice branch. It counts the tests that ran. No test ran is a failure.
 - **One mechanism per pull request,** with the program it makes pass.
-- **Planted mistakes stay in the tree.** Each is a hook in the code, and names the test that must catch it. They exist only in a build with `--cfg carrick_planted`, for hosted crates, loom models and bare guests alike. CI plants all of them in every pull request, because a test can lose what it caught when only the test changes.
+- **Planted mistakes stay in the tree.** Each is a hook in the code, and names the test that must catch it. They exist only in a build with `--cfg carrick_planted`, for hosted crates, loom models and bare guests alike. A pull request plants its lane's: those in the code that it owns, and those that its tests must catch, because a test can lose what it caught when only the test changes. If it touches another lane's files, it plants that lane's too. Every landing plants all of them.
 - **Code checks its own invariants in test builds,** when it lets go of its lock. Then a test only has to cause trouble.
 - **No speed-up without a count or a measurement that asks for it.** The plain version lands first.
 - **A reviewer's fix is code like any other,** and gets a test and a second look. Where others wait for a piece, review starts at its first draft.
 - **Review** is never by the author's own agent. If a second round finds new serious problems, stop and redesign.
-- **The interface has one keeper.** It compiles against stubs, hosted and for both bare targets, before anyone builds on it. Reading it isn't enough: seven signatures of slice 1 looked right and couldn't be built.
+- **The interface has one keeper,** the core lane's owner. It compiles against stubs, hosted and for both bare targets, before anyone builds on it. Reading it isn't enough: seven signatures of slice 1 looked right and couldn't be built.
 - **Models:** loom runs the real `carrick-sync` and the real ring of 4.8, through one harness, `carrick-model`. It is a corrected copy, because loom 0.7.3 skips orders (#4444). A result says how many orders were tried, and up to which limit. The old explorer comes only for the x86 flush, which depends on what the CPU does and not on Rust's atomics.
 - **A checker is checked with cases whose answer we know, before anything rests on it:** a model checker, a lint, a test runner, a script that counts.
 - **An import is two commits,** copy then trim. Whoever writes the Linux part doesn't read the old `kernel/src/dispatch`.
 
 **What we refuse to have:** ledgers, receipts and baselines; checks that read source text; retries; tests that assert a gap; environment switches (`CARRICK_PLANTED` exists only in the build above, which nobody ships); stacked pull requests; reports in the repository; worker threads in the kernel beyond the control thread; a second way to wait or exit.
+
+### Lanes
+
+A lane is work that goes on beside the others for good, with its own files, tests and planted mistakes. **Until a lane splits off, its work belongs to the slices' own builders.** Names in *italics* don't exist yet.
+
+| Lane | From | Owns | Not without the core lane | It does well if |
+|---|---|---|---|---|
+| **Core:** scheduling, waiting, memory, and the shared interfaces. Small | now | `carrick-wire`, `-arch`, `-sync`, `-mem`, `-kernel`, `-elf`, `-machine`, the CPU leaves, `-cpu-model`, `-kvm`, `-hvf`, `carrick`, `-kernel-linux`, `-bare`, `-model`, and `carrick-linux-abi`, where other lanes add files of their own. In `carrick-guest-linux`: `door`, `linux`, `regs`, `load`, `start`, `memory`, `family`, `signal`, `pipe`. In the ladder: the fake CPU, the toy, the runners, `layers.rs`. `scripts/`, `checks.yml` | – | The idle check finds nothing, CLEAN holds, and no trait changes three times after it was settled |
+| **Soft CPUs,** one builder for each engine | x86-64: when 1.7b has landed. arm64: the import may start when 1.7a has | *`carrick-soft`, `-soft-x86`, `-soft-arm64`*, with their harnesses | `carrick-machine`'s traits and `GuestRam`; `carrick/src/backend.rs`, which picks the engine | Every row of `carrick-bare`, then every ladder program, in parallel. Never two slices behind the table in section 7 |
+| **Files** | slice 3 | *`carrick-files`*, *`carrick-oci`*, `carrick-linux`. In `carrick-guest-linux`: `files`, `write`, and new files for paths | How a page of an image gets into a space; exec; whatever waits, such as `poll` and pipes | Its programs do what the record of real Linux says. No request for opening or reading an image's file, nor for `stat` or create on scratch |
+| **Other syscalls:** sockets, terminals, users and rights, `/proc` | after slice 5 | *`carrick-net`*, and a file for each family in `carrick-guest-linux` | A new kind of wait, signals, process groups | Its programs do what the record says. Its unwritten census calls get fewer in every slice |
+| **Kernel speed** | counts: slice 2, by whoever builds 2.10. A lane: after slice 5 | *The ladder's timed programs, their exact counts, and `against-docker`* (1.6b). No kernel crate | Every change to the kernel. It lands them small, one cause each, with the count before and after, and that crate's lane reviews | Each timed program takes at most twice Docker's time, and no count goes up unexplained |
+
+- **Why the others wait for slice 5:** until then each family still changes waiting, signals or threads. From slice 5 on `pipe`, `signal` and `family` can leave the core lane too.
+- **The files lane works ahead.** Slices 4 and 5 have no work on files, so it goes on with slice 6's writable layer. What needs threads or signals there waits for slice 5.
+- **Why speed isn't called hardware virtualization:** `carrick-kvm` and `carrick-hvf` are thin. The time goes into exits, flushes and wakes that the shared kernel causes. So this lane overlaps the others most.
+- **Interfaces are settled before the work splits,** in a pull request of their own with signatures that compile, as F0 does for slice 2. The core lane's owner is their keeper.
+- **Tests, rows and planted mistakes live with their lane,** each in the lane's own files. `SLICE2.md` L1 splits those that are shared today.
+- **A new syscall family adds files and edits none,** once one small pull request has given it its place. `SLICE2.md` L1 lists what is in that.
+- **`carrick-soft` belongs to the x86-64 builder until 1.7c has landed,** because 1.7b and 1.7c still change it. Until then the arm64 import stays in its own crate.
 
 ## 9. Risks and stops, and sizes for planning
 
