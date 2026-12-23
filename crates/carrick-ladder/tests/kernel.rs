@@ -70,9 +70,9 @@ fn a_lock_that_three_others_want_is_left_to_whoever_waits() {
     a_busy_lock(4)
 }
 fn a_busy_lock(cpus: u32) {
-    let end = machine::passes_with(&KERNEL, "a_busy_lock_is_left_to_whoever_waits", cpus, 5_000);
+    let end = machine::passes_with(&KERNEL, "a_busy_lock_is_left_to_whoever_waits", cpus, 1_000);
     println!(
-        "others have had it again at most {} times, and {} if they keep it for 2 us",
+        "others have had it again at most {} times, and {} if each keeps it for 5 us",
         end.out[1], end.out[4]
     );
 }
