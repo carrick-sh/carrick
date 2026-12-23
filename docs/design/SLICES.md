@@ -1451,7 +1451,7 @@ pub struct Program { pub file: Vec<u8>, pub args: Vec<CString>, pub env: Vec<CSt
 
 Don't take `x86_hello.S` from `main`: it ends with `exit`, which this slice doesn't have. On arm64 Linux gives programs 48 bits of address and we give 47, a recorded limit, so `edges` tests past 48 there.
 
-**Where arm64's results come from:** GitHub's `ubuntu-24.04-arm` runner, which is real Linux on real arm64. A new job in `checks` runs every program there three times and compares it with the committed record: both outputs, the status, the kernel's version, and the program's SHA-256. Another kernel version is only printed, because GitHub has changed it three times since July. A changed *answer* fails. The Mac reads the record and refuses one for another program. x86-64 needs none, because the KVM host runs the program itself.
+**Where arm64's results come from:** GitHub's `ubuntu-24.04-arm` runner, which is real Linux on real arm64. A new job in `checks` runs every program there three times and compares it with the committed record: both outputs, the status, the kernel's version, and the program's SHA-256. Another kernel version is only printed, because GitHub has changed it three times since July. A changed *answer* fails. The Mac reads the record and refuses one for another program. Since 2.0 x86-64 has records too. Slice 2's programs have to be process 1, and the test program can't be the parent of one. Only `limits` has none there, because its answers depend on the CPU.
 
 ```yaml
   native-arm64:
@@ -1465,7 +1465,7 @@ Don't take `x86_hello.S` from `main`: it ends with `exit`, which this slice does
 
 ### 1.6b The rows on carrick
 
-*Files:* `src/run.rs`, `tests/ladder.rs`, and for the times `src/times.rs`, `src/bin/against-docker.rs` and `programs/times.rs`. It runs a program on real Linux where the host allows, else reads the record, then runs it on carrick, and `native.rs` compares both outputs and the status. It prints the counts.
+*Files:* `src/run.rs`, `tests/ladder.rs`, and for the times `src/times.rs`, `src/bin/against-docker.rs` and `programs/times.rs`. It runs a program on carrick and compares both outputs and the status with the record of real Linux. It prints the counts.
 
 T6's `the_first_line` stays as the smallest row. **One machine at a time in a process,** as in the tests of 1.4 and 1.5b, because a Mac allows no other way. Only `two_machines_at_once` has two, on Linux. The kernel is `kernel-test`, a checked build, so 1.2a's idle check looks at every program whenever no CPU has anything to do.
 

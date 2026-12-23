@@ -1,0 +1,16 @@
+{
+  "program": "mmapzerofill",
+  "arch": "x86_64",
+  "program_sha256": "7e46fc8bc2e5a2645fe5808379dfba5ce241c56887bccf18c4e3ea1f4d33cb7d",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 77,
+  "stdout_sha256": "b3668f1e3d6184b3ccdec2d99ae0b7a744c5b5ab3718e878b59e2788bb154034",
+  "stdout": "second_mmap_ok=true\nanon_mmap_is_zero_filled=true\nno_stale_bytes_leaked=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

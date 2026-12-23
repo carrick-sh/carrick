@@ -1268,9 +1268,12 @@ mod linux {
         }
     }
 
+    /// A copy of a program that finds no vDSO. Only [`hide_vdso`] makes one, and [`traced_cmd`] takes nothing else.
+    struct NoVdso<'a>(&'a Path);
+
     /// Writes a copy of `program` that finds no vDSO, because it looks for names that aren't there. So it makes a real call
     /// to read a clock, and the trace shows it.
-    fn hide_vdso(program: &Path, copy: &Path) {
+    fn hide_vdso<'a>(program: &Path, copy: &'a Path) -> NoVdso<'a> {
         let mut bytes =
             fs::read(program).unwrap_or_else(|why| panic!("{}: {why}", program.display()));
         // What the names begin with on x86-64 and on arm64.
@@ -1289,13 +1292,20 @@ mod linux {
         }
         fs::write(copy, bytes).unwrap_or_else(|why| panic!("{}: {why}", copy.display()));
         set_mode(copy, 0o755);
+        NoVdso(copy)
     }
 
     /// The program under `strace`, as process 1 of namespaces of its own. Its root is only mapped, because the trace says
     /// which calls and files a program uses and is no record of its answers. Those come from [`Linux::run`].
-    fn traced_cmd(cwd: &Path, rootfs: &Path, name: &str, exe: &Path, trace: &Path) -> Command {
+    fn traced_cmd(
+        cwd: &Path,
+        rootfs: &Path,
+        name: &str,
+        NoVdso(exe): &NoVdso,
+        trace: &Path,
+    ) -> Command {
         let rootfs = fs::canonicalize(rootfs).unwrap_or_else(|_| rootfs.to_path_buf());
-        let exe = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+        let exe = fs::canonicalize(exe).unwrap_or_else(|_| (*exe).to_path_buf());
         let trace = resolve_with_ancestor(trace);
         assert_outside_tmp(&rootfs, "rootfs directory");
         assert_outside_tmp(&exe, "probe binary");
@@ -1887,7 +1897,8 @@ mod linux {
                             bump(&mut reasons, "4", format!("{call} (thread/vfork)"));
                             decided = true;
                         } else if a.contains("SIGCHLD") || a.contains("flags=") {
-                            bump(&mut reasons, "2", format!("{call} (fork-like)"));
+                            let brings = if call == "clone" { "2" } else { "4" };
+                            bump(&mut reasons, brings, format!("{call} (fork-like)"));
                             decided = true;
                         }
                     }
@@ -1909,7 +1920,7 @@ mod linux {
                         if a.contains("PR_SET_CHILD_SUBREAPER")
                             || a.contains("PR_GET_CHILD_SUBREAPER")
                         {
-                            bump(&mut reasons, "2", "prctl(subreaper)".to_owned());
+                            bump(&mut reasons, "3", "prctl(subreaper)".to_owned());
                         } else if a.contains("PR_SET_NAME") || a.contains("PR_GET_NAME") {
                             bump(&mut reasons, "3", "prctl(name)".to_owned());
                         } else if a.contains("PR_SET_SECCOMP")
@@ -1991,7 +2002,7 @@ mod linux {
                         } else if a.contains("TC") || a.contains("TIOC") {
                             bump(&mut reasons, "7", "ioctl(tty/pty)".to_owned());
                         } else if a.contains("FIONBIO") || a.contains("FIONREAD") {
-                            bump(&mut reasons, "2", "ioctl(FIONBIO/FIONREAD)".to_owned());
+                            bump(&mut reasons, "3", "ioctl(FIONBIO/FIONREAD)".to_owned());
                         } else {
                             bump(&mut reasons, BY_HAND, format!("ioctl({a})"));
                         }
@@ -2236,8 +2247,8 @@ mod linux {
 
         let trace_cwd = unique_cwd(work_dir, "trace");
         let trace_file = trace_cwd.join("trace.log");
-        let exe = trace_cwd.join(name);
-        hide_vdso(&linux.rootfs.join(name), &exe);
+        let copy = trace_cwd.join(name);
+        let exe = hide_vdso(&linux.rootfs.join(name), &copy);
         let tr = run_with_timeout(
             traced_cmd(&trace_cwd, &linux.rootfs, name, &exe, &trace_file),
             STRACE_TIMEOUT,
@@ -2776,6 +2787,14 @@ mod linux {
             ),
             ("rename(\"/tmp/a\", \"/dev/shm/a\") = -1 EXDEV\n", "6"),
             ("open(\"/proc/config.gz\", O_RDONLY) = -1 ENOENT\n", "later"),
+            ("open(\"/dev/fd/63\", O_RDONLY) = 3<pipe:[5]>\n", "7"),
+            ("ioctl(3<pipe:[5]>, FIONREAD, [0]) = 0\n", "3"),
+            ("prctl(PR_SET_CHILD_SUBREAPER, 1) = 0\n", "3"),
+            ("clone(child_stack=NULL, flags=SIGCHLD) = 17\n", "2"),
+            (
+                "clone3({flags=0, exit_signal=SIGCHLD, stack=NULL, stack_size=0}, 88) = 17\n",
+                "4",
+            ),
             // Only words: nobody opens that.
             ("write(1</dev/null>, \"/proc/config.gz\", 15) = 15\n", "2"),
         ] {
@@ -2784,6 +2803,31 @@ mod linux {
         let unknown = slice_of_trace("stat(\"/proc/self/sessionid\", 0) = 0\n");
         let why = unknown.expect_err("DESIGN.md doesn't have it");
         assert!(why.contains("/proc/<pid>/sessionid"), "{why}");
+    }
+
+    #[test]
+    fn no_call_is_counted_before_the_slice_that_brings_it() {
+        let report = Path::new(env!("CARGO_MANIFEST_DIR")).join("native/linux-tests.json");
+        let calls = table(DESIGN, "**The new calls of each slice,**");
+        let mut looked_up = 0;
+        for row in &read_report(&report).probes {
+            for reason in &row.slice_reasons {
+                let (slice, what) = reason.split_once(": ").expect("a slice and a call");
+                let call = what.split(['(', ' ']).next().unwrap_or(what);
+                let brings = calls.iter().find(|(_, names)| names.contains(&call));
+                if let Some((first, _)) = brings
+                    && slice != BY_HAND
+                {
+                    looked_up += 1;
+                    assert!(
+                        slice_rank(slice) >= slice_rank(first),
+                        "{}: \"{reason}\", but slice {first} brings `{call}`",
+                        row.name
+                    );
+                }
+            }
+        }
+        assert!(looked_up > 1000, "only {looked_up} calls are in the table");
     }
 
     #[test]
@@ -2835,8 +2879,8 @@ mod linux {
             b"..__vdso_clock_gettime\0__vdso_time\0__kernel_clock_gettime\0vdso",
         )
         .expect("write it");
-        hide_vdso(&from, &to);
-        let hidden = fs::read(&to).expect("read it");
+        let NoVdso(copy) = hide_vdso(&from, &to);
+        let hidden = fs::read(copy).expect("read it");
         fs::remove_dir_all(&folder).expect("remove the folder");
         assert_eq!(
             hidden,

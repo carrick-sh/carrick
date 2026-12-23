@@ -1,0 +1,16 @@
+{
+  "program": "exitstatus127",
+  "arch": "aarch64",
+  "program_sha256": "ab28d27fa1f38391ad612bf5a076d03cc61c2435c07054e1026e5de8c23122fc",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 88,
+  "stdout_sha256": "e281cc1e9da23aeed29635f6610d4fe56a757d3f5fdefa7d951763d131c66525",
+  "stdout": "reaped=true\nchild_exited=true\nchild_exit_status=127\nchild_signaled=false\nchild_signal=0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

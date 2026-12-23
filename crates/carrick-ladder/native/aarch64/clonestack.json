@@ -1,0 +1,16 @@
+{
+  "program": "clonestack",
+  "arch": "aarch64",
+  "program_sha256": "5c0e861634c3cca5aa02cd30b53dc391d57a2f1be35b2de91571cebe07a34785",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 46,
+  "stdout_sha256": "b536269741968d07356d0098e939e4afed6276f0202b21eddf8b4e5a430adc08",
+  "stdout": "clone_ok=true\nwait_ok=true\nchild_exit_42=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

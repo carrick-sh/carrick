@@ -1,0 +1,16 @@
+{
+  "program": "bigallocfree",
+  "arch": "x86_64",
+  "program_sha256": "f88174bd043ff383c145aea20d2a4cba26e7839862925e46364c9620f7841d71",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 31,
+  "stdout_sha256": "201e4d1c2926583233d2cc3c589fba3af2499053e5dd91c8db20201115b3c13e",
+  "stdout": "bigalloc=loop-done\nbigalloc=OK\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

@@ -1,0 +1,16 @@
+{
+  "program": "mmaprecl",
+  "arch": "x86_64",
+  "program_sha256": "ed26a572ed5481d00552fc0d5b2a60619e2a8034773f345e67d1ef01c65225ac",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 30,
+  "stdout_sha256": "0386d54c8d9e08692fa146d6ace771a055470f2f8d00d940cc20ce7238e69820",
+  "stdout": "churn_ok=true\nreuse_zero=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

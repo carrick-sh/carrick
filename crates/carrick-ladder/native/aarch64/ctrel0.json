@@ -1,0 +1,16 @@
+{
+  "program": "ctrel0",
+  "arch": "aarch64",
+  "program_sha256": "c9ce9307927aa8ec1be0597671106bb8bde0e1951331d0bcf1a020701506480f",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 188,
+  "stdout_sha256": "3030058b48e1786857ff89a5b90bed16c8c2e4ff1c1ad081d903824f1e04dc75",
+  "stdout": "ctr_read_ok=true\nicache_line_in_range=true\ndcache_line_in_range=true\ndczid_read_ok=true\ndc_zva_permitted=true\ndc_zva_block_in_range=true\ndc_zva_zeroes_block=true\ncache_maintenance_ok=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

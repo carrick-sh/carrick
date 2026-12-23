@@ -1,0 +1,16 @@
+{
+  "program": "forkhighva",
+  "arch": "x86_64",
+  "program_sha256": "85c8e5929a2bf1ff7b6f27b9b1e9e9350f6a7aa509f4a0a437c87a9f7bc67f1d",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 89,
+  "stdout_sha256": "13d8d766c48d02ce1f7e2ab674056280898e9ab71fbe340f57eb2c42093f504c",
+  "stdout": "parent_highva_map_ok=true\nchild_reaped=true\nchild_highva_map_ok=true\nchild_survived=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

@@ -1,0 +1,16 @@
+{
+  "program": "mmapcage",
+  "arch": "x86_64",
+  "program_sha256": "e15ffe8e6f23d3a00535781edff6e12f218287123b517b7c1e00224d7dd23623",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 159,
+  "stdout_sha256": "d7bc1fa1173d6ec75cebfecedbed5b1d99e0a4a8fcae833e435507d0e41a80a5",
+  "stdout": "reserved_oversized_prot_none=true\ntrimmed_head=true\ntrimmed_tail=true\naligned_region_survives=true\ncommitted_inside_reservation=true\ncommitted_reads_zero=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
