@@ -29,7 +29,7 @@ lint --workspace --lib --bins --target x86_64-unknown-linux-gnu \
     --exclude carrick-ladder --exclude carrick-bare --exclude carrick-cpu-x86 --exclude carrick-cpu-arm64 -- $all
 # What an embedder builds with their own profile, where a sum that is too big may wrap without a word.
 lint --no-deps --target x86_64-unknown-linux-gnu \
-    -p carrick-machine -p carrick-kvm -p carrick-elf -p carrick-cpu-model -- $all $door
+    -p carrick-machine -p carrick-kvm -p carrick-elf -p carrick-cpu-model -p carrick-wire -- $all $door
 # The Mac's adapter is empty anywhere else, and so are its tests.
 lint --workspace --all-targets --target aarch64-apple-darwin -- $tests
 lint --no-deps --target aarch64-apple-darwin -p carrick-hvf -p carrick-machine -- $all $door
@@ -48,7 +48,6 @@ for cpu in "x86_64-unknown-none carrick-cpu-x86" "aarch64-unknown-none-softfloat
     lint --no-deps --target "$1" -p carrick-linux-abi -- $guest $door -W clippy::disallowed_types
     # 1.5b adds carrick-guest-linux to that line.
 done
-# T2 adds -p carrick-wire to the third line, what an embedder builds.
 # T5 adds:  -p carrick -- $all $door -W clippy::expect_used -W clippy::panic -W clippy::exit
 #           -W clippy::print_stdout -W clippy::print_stderr
 # 1.3a adds:  --exclude carrick-model     to the second line, because it is a test's harness.
