@@ -380,19 +380,23 @@ impl<P: Platform> SpinLock<P> {
     /// Returns with the lock held.
     #[cold]
     fn wait(&self, relax: impl Fn(u32)) {
-        let (mut looks, mut number, mut said) = (0_u32, NO_NUMBER, false);
+        let (mut looks, mut number) = (0_u32, NO_NUMBER);
+        // Only as a planted mistake.
+        let mut silent = wrong!(NobodySaysANumber);
         // So many times on end it was left, and not to us.
         let mut left = 0;
         let takes_back = loop {
             let next = self.next.load(Relaxed);
             let now = self.state.load(Relaxed);
-            let first = number <= next
-                || left >= Self::PATIENCE
-                || wrong!(NobodyHoldsBack)
-                || wrong!(AnybodyInLineGoesFirst) && number != NO_NUMBER;
-            let may_take = now == OPEN || now == LEFT && first;
+            let is_first = if wrong!(AnybodyInLineGoesFirst) {
+                number != NO_NUMBER
+            } else {
+                number <= next
+            };
+            let goes = is_first || left >= Self::PATIENCE || wrong!(NobodyHoldsBack);
+            let may_take = now == OPEN || now == LEFT && goes;
             if may_take && self.state.cas(now, HELD, Acquire, Relaxed).is_ok() {
-                break now == LEFT || number != NO_NUMBER;
+                break now == LEFT || number != NO_NUMBER || wrong!(TakesBackAnothersNumber);
             }
             left = if now == LEFT { left + 1 } else { 0 };
             // It doesn't matter what this look has found.
@@ -406,14 +410,16 @@ impl<P: Platform> SpinLock<P> {
             }
             // Again and again, because whoever gets in from the line takes back what was said, for all of us.
             let is_next = number != NO_NUMBER && (next == 0 || number < next);
-            if is_next && !wrong!(NobodySaysANumber) && !(said && wrong!(SaysItOnlyOnce)) {
+            if is_next && !silent {
                 self.next.store(number, Relaxed);
-                said = true
+                if wrong!(SaysItOnlyOnce) {
+                    silent = true
+                }
             }
             relax(looks);
             looks = looks.saturating_add(1);
         };
-        if takes_back && !wrong!(NobodyTakesANumberBack) || wrong!(TakesBackAnothersNumber) {
+        if takes_back && !wrong!(NobodyTakesANumberBack) {
             self.next.store(0, Relaxed)
         }
     }
