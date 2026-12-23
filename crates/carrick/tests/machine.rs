@@ -15,16 +15,25 @@ use carrick_wire::{
 };
 use std::{
     sync::{Arc, LazyLock},
+    thread,
     time::{Duration, Instant},
 };
+
+#[path = "machine/output.rs"]
+mod output;
+#[path = "machine/process.rs"]
+mod process;
 
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-bare", "peer"));
 const RAM: u64 = 64 << 20;
 const RAM_END: u64 = carrick_machine::RAM_BASE.0 + RAM;
-/// Far longer than any test takes.
-const LIMIT: Duration = Duration::from_secs(20);
+/// Far longer than any test takes, on a slow and busy host too. A planted mistake may make a test wait for ever, so
+/// there it's shorter.
+const LIMIT: Duration = Duration::from_secs(if cfg!(carrick_planted) { 20 } else { 60 });
 
 fn alone(test: impl FnOnce() + Send + 'static) {
+    // A build that waits for another one isn't what the test is timed for.
+    LazyLock::force(&KERNEL);
     carrick_bare::alone(LIMIT, test)
 }
 fn machine() -> Machine {
@@ -555,7 +564,9 @@ fn a_kernel_that_panics_says_why() {
         };
         the_same(program.wait_with_output().unwrap_err());
         the_same(machine.run(script().end()).err().unwrap());
-        let ShutdownError::Failed(why) = machine.shutdown(Duration::ZERO).unwrap_err();
+        let ShutdownError::Failed(why) = machine.shutdown(Duration::ZERO).unwrap_err() else {
+            panic!("nothing was lent")
+        };
         the_same(why);
     });
 }
@@ -625,12 +636,14 @@ fn a_cpu_without_a_thread_is_an_error() {
         nothing_is_left("without a thread");
         return;
     }
+    // Before the other one's time begins.
+    let kernel = LazyLock::force(&KERNEL);
     let mut child = Command::new(std::env::current_exe().unwrap());
     child.args(["--exact", NAME, "--nocapture"]);
     child.env(NO_THREADS, none).stdin(Stdio::piped());
     child.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = child.spawn().unwrap();
-    child.stdin.take().unwrap().write_all(&KERNEL).unwrap();
+    child.stdin.take().unwrap().write_all(kernel).unwrap();
     let child = child.wait_with_output().unwrap();
     let words = String::from_utf8_lossy(&child.stdout);
     let good = child.status.success() && words.contains("1 passed");
@@ -740,5 +753,42 @@ fn a_program_may_go_on_for_a_while() {
         let program = second.run(good().end()).unwrap();
         program.wait().unwrap();
         second.shutdown(LIMIT * 100).unwrap();
+    });
+}
+
+/// The kernel has a program, and never asks for another. So nobody ever gets an answer.
+#[test]
+fn giving_up_ends_every_wait() {
+    alone(|| {
+        for round in 0..20 {
+            let machine = machine();
+            let program = machine.run(script().loaded(1).wait(1).end()).unwrap();
+            program.loaded().unwrap();
+            let other = machine.clone();
+            let runs = thread::spawn(move || other.run(good().end()).err().unwrap());
+            let waits = thread::spawn(move || program.wait().unwrap_err());
+            let other = machine.clone();
+            let stops = thread::spawn(move || match other.shutdown(Duration::ZERO) {
+                Err(ShutdownError::Failed(why)) => why,
+                other => panic!("it stopped: {other:?}"),
+            });
+            // Some of them wait already, and some come later. On a busy host, a yield could take far longer.
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_micros(20) * round {
+                std::hint::spin_loop();
+            }
+            let own = machine.give_up();
+            nothing_is_left("after giving up");
+            let [runs, waits, stops] = [runs, waits, stops].map(|other| other.join().unwrap());
+            // Unless that came after the one that shuts the machine down.
+            let runs = Some(runs).filter(|why| !matches!(why, Error::Stopped));
+            for why in [own, waits, stops].into_iter().chain(runs) {
+                let Error::Kernel(wreck) = &why else {
+                    panic!("{why}")
+                };
+                assert_eq!(wreck.why, "the embedder has given up on it");
+                assert_eq!(wreck.registers.len(), 2, "{wreck}");
+            }
+        }
     });
 }
