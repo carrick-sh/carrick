@@ -194,6 +194,15 @@ fn control_own_range_not_flushed() {
 }
 
 #[test]
+fn the_fault_path_answers_a_flush() {
+    let kernel = guest();
+    for cpus in [2, 4] {
+        let test = "the_fault_path_answers_a_flush";
+        passes::<Kvm>(&kernel, opts(), test, cpus, 100_000);
+    }
+}
+
+#[test]
 fn space_switch_drops_old_mapping() {
     let kernel = guest();
     for cpus in [1, 2, 4] {

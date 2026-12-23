@@ -10,6 +10,8 @@ mod code;
 #[cfg(target_os = "none")]
 mod copies;
 #[cfg(target_os = "none")]
+mod faults;
+#[cfg(target_os = "none")]
 mod flush_parked;
 #[cfg(target_os = "none")]
 mod forged;
@@ -96,6 +98,10 @@ const TESTS: &[Test] = &[
     (
         "control_own_range_not_flushed",
         smp::control_own_range_not_flushed,
+    ),
+    (
+        "the_fault_path_answers_a_flush",
+        faults::path_answers_a_flush,
     ),
 ];
 

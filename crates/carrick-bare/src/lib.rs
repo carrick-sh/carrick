@@ -181,4 +181,8 @@ pub const TESTS: &[TestSpec] = &[
         name: "control_own_range_not_flushed",
         rule: TestRule::Fatal,
     },
+    TestSpec {
+        name: "the_fault_path_answers_a_flush",
+        rule: TestRule::Done(CountRule::TotalInOut0),
+    },
 ];
