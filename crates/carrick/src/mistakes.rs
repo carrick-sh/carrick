@@ -50,6 +50,10 @@ carrick_wire::mistakes! {
     /// A program writes for ever, and the host answers only once nothing more is there. Another one that waits for room
     /// in the same stream gets none.
     ABatchNeverEnds => ["carrick reactor::tests::a_batch_ends_after_half_a_ring" says "nobody else ever gets a turn"];
+    /// The host looks at how much has gone, and never at how often it has looked. A program that writes one byte at a time
+    /// keeps it from all other pipes.
+    NobodyCountsTheLooks => ["carrick reactor::tests::a_batch_ends_after_so_many_looks"
+        says "so many writes, and nobody else had a turn"];
     /// A pipe is full, and the kernel doesn't hear of what went before that. Perhaps those were a program's last words,
     /// and it has long ended.
     AnAnswerWaitsForAReader => ["carrick reactor::tests::what_has_gone_waits_for_no_reader" says "nobody answers"];

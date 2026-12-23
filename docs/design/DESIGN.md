@@ -561,6 +561,7 @@ pub(crate) struct ReplyTo { /* slot, CPU, link */ }  // dropped unanswered, it a
 - **It answers as soon as nothing more is there.** So a single line is answered as early as before.
 - **It never waits for a reader while the kernel hasn't heard of what has gone.** That may have been a program's last line. If something else fills the pipe behind it, for example a child, the program's end would never be reported. So the host answers when a pipe is full, and only a request of which nothing has gone waits.
 - **It answers after half a ring at the latest.** Or a program that never stops would take all the turns, and whoever waits for room gets that only with an answer.
+- **It answers after 1,024 looks too.** Or a program that writes one byte at a time, just as fast as the host takes them, would get 32,768 writes before anybody else has a turn. On an M4 a turn had about 160 on average, so there this hardly ever ends one.
 - **Only our own pipes are looked at again.** A write to what the embedder lent may hang, and nobody knows before. So that is one write for each answer.
 - **The word is no authority.** If it says that more has come than the ring holds, or less than the host has taken, the machine ends, at the first look and at every later one. The kernel accepts an answer only for bytes that it has.
 - **Nothing is lost between the last look and the answer.** Whatever comes then waits in the ring, and the kernel asks for it when it has the answer.

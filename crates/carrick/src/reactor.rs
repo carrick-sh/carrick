@@ -545,6 +545,22 @@ mod tests {
         assert_eq!(kernel.hears(), (1, 9, None));
         assert_eq!(to.0, b"abcabcabc");
     }
+    /// It writes one byte at a time, each while the host is at the one before. Half a ring of those would be 32,768
+    /// writes, and no other pipe gets its turn before that.
+    #[test]
+    fn a_batch_ends_after_so_many_looks() {
+        const LOOKS: usize = 1024;
+        let kernel = Kernel::new();
+        let mut stream = kernel.stream(1, 64 << 10);
+        stream.write(b"x");
+        let mut batch = stream.send(0);
+        let mut to = Meanwhile(vec![], || stream.write(b"x"));
+        write_all(&mut to, &mut batch, &mut vec![]);
+        batch.answer(None);
+        let writes = to.0.len();
+        assert_eq!(writes, LOOKS, "so many writes, and nobody else had a turn");
+        assert_eq!(kernel.hears(), (1, LOOKS as u64, None));
+    }
     /// The bytes lie around the end of their ring, and there is room for the first of the two pieces, to the byte. The
     /// kernel hears of that one, though nobody reads. Only the other one waits.
     #[test]

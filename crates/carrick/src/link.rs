@@ -433,6 +433,11 @@ impl GuestBuf {
         GuestBuf { ram, span }
     }
 }
+/// The host answers after so many looks, however little each one has found. A program that writes one byte at a time, as
+/// fast as we take it, would otherwise have 32,768 writes before half of its ring has gone, and all other pipes would
+/// wait for that. On an M4 a turn has about 160 looks on average (#4570), so this hardly ever ends one there.
+const MOST_LOOKS: u32 = 1024;
+
 /// What a stream has for us, piece by piece, and the right to say once how much of it went.
 ///
 /// The program writes on meanwhile. After an answer, the kernel would have to ask again for that, with an interrupt for
@@ -443,6 +448,8 @@ pub(crate) struct Batch {
     next: u64,
     /// How many have gone since the kernel asked.
     gone: u64,
+    /// How often it has looked.
+    looks: u32,
     /// What to take now.
     pub piece: GuestBuf,
     reply: ReplyTo,
@@ -456,6 +463,7 @@ impl Batch {
                     ring,
                     next: first,
                     gone: 0,
+                    looks: 1,
                     piece,
                     reply,
                 });
@@ -467,15 +475,17 @@ impl Batch {
         Err(Bad { why, reply })
     }
     /// So many of the piece went. Is there more now? No, if it's time to answer: the pipe is full, or half a ring has
-    /// gone, and a program that waits for room gets it only with the answer.
+    /// gone, and a program that waits for room gets it only with the answer. Or it was the last of [`MOST_LOOKS`].
     pub fn went(&mut self, count: u64) -> Result<bool, String> {
         self.next = self.next.wrapping_add(count);
         self.gone = self.gone.saturating_add(count);
         let is_full = count < self.piece.len().into();
         let is_enough = self.gone >= u64::from(self.ring.len / 2) && !wrong!(ABatchNeverEnds);
-        if is_full || is_enough || wrong!(LooksOnlyOnce) {
+        let is_last = self.looks >= MOST_LOOKS && !wrong!(NobodyCountsTheLooks);
+        if is_full || is_enough || is_last || wrong!(LooksOnlyOnce) {
             return Ok(false);
         }
+        self.looks = self.looks.saturating_add(1);
         let more = self.reply.waiting(self.ring, self.next)?;
         Ok(more.map(|piece| self.piece = piece).is_some())
     }
