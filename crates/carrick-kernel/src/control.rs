@@ -8,12 +8,11 @@ use crate::{
     Kernel, Launch, OutWant, Requests, Stream,
     job::{Job, report},
 };
-use carrick_arch::{Arch, Frame};
 use carrick_mem::{Bytes, NoMemory, Ref, Sys};
 use carrick_sync::{At, Current, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
-    Command, Gpa, JobId, News, Offer, PersonalityName, Racy, Span, StartError, Verb, bytes_of,
-    check, index, low_half, must, wrong,
+    Command, JobId, News, Offer, PersonalityName, Racy, Span, StartError, Verb, bytes_of, check,
+    index, low_half, must, wrong,
 };
 use core::{ptr::NonNull, sync::atomic::AtomicU64};
 
@@ -51,10 +50,10 @@ pub(crate) fn control<S: Sys>(
 fn shared<S: Sys>(words: &'static [AtomicU64]) -> (Racy<'static>, Span) {
     let first = NonNull::from(words).cast::<u8>();
     let len = size_of_val(words);
-    // Frame 0 needn't be there: this is only the distance.
-    let at = first.addr().get() - S::A::window(Frame(0)).addr().get();
+    // More than a page, so they begin with one.
+    let frame = S::memory().frames.frame_at(first);
     let span = Span {
-        at: Gpa(at as u64),
+        at: frame.start(),
         len: low_half(len as u64),
     };
     // SAFETY: they stay for ever, and they're atomics.
