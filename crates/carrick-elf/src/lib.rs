@@ -185,7 +185,8 @@ fn segments<'a>(file: &'a [u8], header: &FileHeader) -> Option<Cursor<'a>> {
         return None;
     }
     let mut at = Cursor::starting(file, index(header.segments.0))?;
-    at.bytes(count * size_of::<Segment>()).map(Cursor::new)
+    let len = count.checked_mul(size_of::<Segment>())?;
+    at.bytes(len).map(Cursor::new)
 }
 
 /// The notes in one segment. It ends before the first that isn't all there.

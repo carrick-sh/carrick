@@ -9,4 +9,8 @@ carrick_wire::mistakes! {
     /// stack (#4433).
     StackAtIsShifted => ["carrick-bare concurrent_map_stack_loses_no_table"
         says "`stack_at` isn't where `map_stack` put it"] only_on "x86_64";
+    /// `Flush::wait` returns before other CPUs finish their flush, so a reader with interrupts masked
+    /// still sees the page being replaced (#4457).
+    FlushReturnsEarly => ["carrick-bare x86_flush_waits_out_masked_section"
+        says "Flush::wait returned early while reader had IF=0"] only_on "x86_64";
 }

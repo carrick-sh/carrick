@@ -3,7 +3,7 @@
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
-use carrick_bare::{End, passes_of, run_of};
+use carrick_bare::{End, TestKernel, passes as passes_on, run as run_on};
 #[cfg(target_os = "macos")]
 use carrick_hvf::Hvf as Machine;
 #[cfg(target_os = "linux")]
@@ -18,7 +18,7 @@ use std::{
 
 /// It is built here, as the ladder's own kernel files are: as fast as the product, and with every
 /// check on.
-static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| {
+static KERNEL: LazyLock<TestKernel> = LazyLock::new(|| {
     let target = if cfg!(target_arch = "x86_64") {
         "x86_64-unknown-none"
     } else {
@@ -43,7 +43,10 @@ static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| {
         let said: serde_json::Value = serde_json::from_str(line).expect("each line is JSON");
         Some(said["executable"].as_str()?.to_owned())
     });
-    fs::read(file.expect("cargo says where it is")).expect("read it")
+    TestKernel {
+        file: fs::read(file.expect("cargo says where it is")).expect("read it"),
+        tests: MEMORY,
+    }
 });
 
 #[cfg(target_os = "linux")]
@@ -60,7 +63,7 @@ fn alone<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 fn passes(test: &str, rounds: u32) -> End {
-    let end = alone(|| passes_of::<Machine>(MEMORY, &KERNEL, OPTIONS, test, 2, rounds));
+    let end = alone(|| passes_on::<Machine>(&KERNEL, OPTIONS, test, 2, rounds));
     println!("{test}: {end}");
     end
 }
@@ -72,7 +75,7 @@ fn freed_frames_are_never_read() {
 #[test]
 fn control_written_after_it_was_freed() {
     let test = "control_written_after_it_was_freed";
-    let end = alone(|| run_of::<Machine>(MEMORY, &KERNEL, OPTIONS, test, 1, 1));
+    let end = alone(|| run_on::<Machine>(&KERNEL, OPTIONS, test, 1, 1));
     assert_eq!(end.halt, HaltCode::FATAL, "{end}");
     let [crash] = &end.crashes[..] else {
         panic!("one CPU stops: {end}")

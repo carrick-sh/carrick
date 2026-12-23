@@ -176,7 +176,7 @@ fn set_registers(cpu: &VcpuFd, id: CpuId, entry: &EntryState) -> io::Result<()> 
         present: 1,
         s: 1,
         l: long,
-        db: 1 - long,
+        db: u8::from(long == 0),
         g: 1,
         ..Default::default()
     };

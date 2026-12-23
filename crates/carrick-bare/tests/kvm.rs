@@ -1,7 +1,8 @@
 //! The bare guest on x86-64 KVM.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use carrick_bare::{
-    End, GUEST_PROFILE, assert_passed, guest_file, passes, passes_with, run, run_with,
+    End, GUEST_PROFILE, TESTS, TestKernel, assert_passed, guest_file, passes, passes_with, run,
+    run_with,
 };
 use carrick_kvm::{Kvm, KvmOptions};
 use carrick_machine::{CpuId, HaltCode};
@@ -18,17 +19,18 @@ use std::{
 
 const SIGNAL: i32 = libc::SIGUSR1;
 
-fn guest() -> Vec<u8> {
+fn guest() -> TestKernel {
     let path = env::var_os("CARRICK_BARE_GUEST").map_or_else(
         || guest_file(env!("CARGO_TARGET_TMPDIR"), "x86_64-unknown-none"),
         PathBuf::from,
     );
-    fs::read(&path).unwrap_or_else(|why| {
+    let file = fs::read(&path).unwrap_or_else(|why| {
         panic!(
             "cannot read bare x86-64 guest at {}: {why} (build it with `cargo build --locked --profile {GUEST_PROFILE} --target x86_64-unknown-none -p carrick-bare`)",
             path.display()
         )
-    })
+    });
+    TestKernel { file, tests: TESTS }
 }
 
 fn opts() -> KvmOptions {
@@ -39,9 +41,9 @@ fn opts() -> KvmOptions {
 
 #[test]
 fn user_registers_survive_a_trap() {
-    let elf = guest();
+    let kernel = guest();
     for cpus in [1, 2, 4] {
-        let end = passes::<Kvm>(&elf, opts(), "user_registers_survive_a_trap", cpus, 200);
+        let end = passes::<Kvm>(&kernel, opts(), "user_registers_survive_a_trap", cpus, 200);
         let [rounds, early, late, aim, alarm_hits, wake_hits, ..] = end.out;
         let hit = end.done[0];
         let rate = hit as f64 * 100.0 / rounds.max(1) as f64;
@@ -54,26 +56,26 @@ fn user_registers_survive_a_trap() {
 
 #[test]
 fn kernel_switch_keeps_registers() {
-    let elf = guest();
+    let kernel = guest();
     for cpus in [1, 2, 4] {
-        passes::<Kvm>(&elf, opts(), "kernel_switch_keeps_registers", cpus, 5000);
+        passes::<Kvm>(&kernel, opts(), "kernel_switch_keeps_registers", cpus, 5000);
     }
 }
 
 #[test]
 fn copy_stops_at_a_hole() {
-    let elf = guest();
+    let kernel = guest();
     for cpus in [1, 2, 4] {
-        passes::<Kvm>(&elf, opts(), "copy_stops_at_a_hole", cpus, 5000);
+        passes::<Kvm>(&kernel, opts(), "copy_stops_at_a_hole", cpus, 5000);
     }
 }
 
 #[test]
 fn a_forged_frame_cannot_raise_privilege() {
-    let elf = guest();
+    let kernel = guest();
     for cpus in [1, 2, 4] {
         passes::<Kvm>(
-            &elf,
+            &kernel,
             opts(),
             "a_forged_frame_cannot_raise_privilege",
             cpus,
@@ -84,8 +86,8 @@ fn a_forged_frame_cannot_raise_privilege() {
 
 #[test]
 fn stack_overflow_is_caught() {
-    let elf = guest();
-    let end = run::<Kvm>(&elf, opts(), "stack_overflow_is_caught", 1, 1);
+    let kernel = guest();
+    let end = run::<Kvm>(&kernel, opts(), "stack_overflow_is_caught", 1, 1);
     assert_eq!(end.halt, HaltCode::FATAL, "{end}");
     assert!(end.words.is_empty(), "unexpected panic words: {end}");
     assert_eq!(end.crashes.len(), 1, "{end}");
@@ -103,10 +105,10 @@ fn stack_overflow_is_caught() {
 
 #[test]
 fn user_access_before_any_space_is_refused() {
-    let elf = guest();
+    let kernel = guest();
     for cpus in [1, 2] {
         passes::<Kvm>(
-            &elf,
+            &kernel,
             opts(),
             "user_access_before_any_space_is_refused",
             cpus,
@@ -117,8 +119,8 @@ fn user_access_before_any_space_is_refused() {
 
 #[test]
 fn null_write_before_any_space_faults() {
-    let elf = guest();
-    let end = run::<Kvm>(&elf, opts(), "null_write_before_any_space_faults", 1, 1);
+    let kernel = guest();
+    let end = run::<Kvm>(&kernel, opts(), "null_write_before_any_space_faults", 1, 1);
     assert_eq!(end.halt, HaltCode::FATAL, "{end}");
     assert!(end.words.is_empty(), "unexpected panic words: {end}");
     assert_eq!(end.crashes.len(), 1, "{end}");
@@ -129,38 +131,44 @@ fn null_write_before_any_space_faults() {
 
 #[test]
 fn concurrent_map_stack_loses_no_table() {
-    let elf = guest();
-    passes::<Kvm>(&elf, opts(), "concurrent_map_stack_loses_no_table", 8, 200);
+    let kernel = guest();
+    passes::<Kvm>(
+        &kernel,
+        opts(),
+        "concurrent_map_stack_loses_no_table",
+        8,
+        200,
+    );
 }
 
 #[test]
 fn wake_reaches_the_target() {
-    let elf = guest();
+    let kernel = guest();
     for cpus in [2, 4] {
-        passes::<Kvm>(&elf, opts(), "wake_reaches_the_target", cpus, 2000);
+        passes::<Kvm>(&kernel, opts(), "wake_reaches_the_target", cpus, 2000);
     }
 }
 
 #[test]
 fn idle_never_misses_a_wake() {
-    let elf = guest();
+    let kernel = guest();
     for cpus in [2, 4] {
-        passes::<Kvm>(&elf, opts(), "idle_never_misses_a_wake", cpus, 5000);
+        passes::<Kvm>(&kernel, opts(), "idle_never_misses_a_wake", cpus, 5000);
     }
 }
 
 #[test]
 fn flush_never_late() {
-    let elf = guest();
+    let kernel = guest();
     for (cpus, rounds) in [(2, 1000), (4, 1000), (8, 500), (16, 200), (20, 100)] {
-        passes::<Kvm>(&elf, opts(), "flush_never_late", cpus, rounds);
+        passes::<Kvm>(&kernel, opts(), "flush_never_late", cpus, rounds);
     }
 }
 
 #[test]
 fn control_flush_without_flush() {
-    let elf = guest();
-    let end = run::<Kvm>(&elf, opts(), "control_flush_without_flush", 4, 500);
+    let kernel = guest();
+    let end = run::<Kvm>(&kernel, opts(), "control_flush_without_flush", 4, 500);
     assert_eq!(end.halt, HaltCode::FATAL, "{end}");
     assert!(
         end.crashes.is_empty(),
@@ -186,18 +194,33 @@ fn control_own_range_not_flushed() {
 }
 
 #[test]
+fn the_fault_path_answers_a_flush() {
+    let kernel = guest();
+    for cpus in [2, 4] {
+        let test = "the_fault_path_answers_a_flush";
+        passes::<Kvm>(&kernel, opts(), test, cpus, 1_000);
+    }
+}
+
+#[test]
 fn space_switch_drops_old_mapping() {
-    let elf = guest();
+    let kernel = guest();
     for cpus in [1, 2, 4] {
-        passes::<Kvm>(&elf, opts(), "space_switch_drops_old_mapping", cpus, 2000);
+        passes::<Kvm>(
+            &kernel,
+            opts(),
+            "space_switch_drops_old_mapping",
+            cpus,
+            2000,
+        );
     }
 }
 
 #[test]
 fn rewritten_code_runs_new() {
-    let elf = guest();
+    let kernel = guest();
     for cpus in [1, 2, 4] {
-        passes::<Kvm>(&elf, opts(), "rewritten_code_runs_new", cpus, 500);
+        passes::<Kvm>(&kernel, opts(), "rewritten_code_runs_new", cpus, 500);
     }
 }
 
@@ -205,10 +228,16 @@ fn rewritten_code_runs_new() {
 /// halts with `DONE` (unlike arm64, which is why [`TESTS`](carrick_bare::TESTS) marks it `Fatal`).
 #[test]
 fn control_code_without_publish() {
-    let elf = guest();
+    let kernel = guest();
     for cpus in [1, 2, 4] {
         let rounds = 500;
-        let end = run::<Kvm>(&elf, opts(), "control_code_without_publish", cpus, rounds);
+        let end = run::<Kvm>(
+            &kernel,
+            opts(),
+            "control_code_without_publish",
+            cpus,
+            rounds,
+        );
         assert_eq!(end.halt, HaltCode::DONE, "{end}");
         assert!(end.words.is_empty(), "{end}");
         assert!(end.crashes.is_empty(), "{end}");
@@ -222,10 +251,16 @@ fn control_code_without_publish() {
 
 #[test]
 fn flush_waits_for_readers() {
-    let elf = guest();
+    let kernel = guest();
     for (cpus, rounds) in [(4, 1000), (8, 1000), (16, 400), (20, 200)] {
-        let end = passes::<Kvm>(&elf, opts(), "flush_waits_for_readers", cpus, rounds);
+        let end = passes::<Kvm>(&kernel, opts(), "flush_waits_for_readers", cpus, rounds);
         assert!(end.out[1] > 0, "readers never copied page 2 on {cpus} CPUs");
+        assert_eq!(
+            end.out[2],
+            u64::from(rounds),
+            "only {} of {rounds} rounds aimed at an active reader on {cpus} CPUs",
+            end.out[2]
+        );
     }
 }
 
@@ -251,9 +286,9 @@ fn x86_step_over_syscall() {
 
 #[test]
 fn x86_flush_storm() {
-    let elf = guest();
+    let kernel = guest();
     for (cpus, rounds) in [(4, 1000), (12, 300), (20, 150)] {
-        let end = passes::<Kvm>(&elf, opts(), "x86_flush_storm", cpus, rounds);
+        let end = passes::<Kvm>(&kernel, opts(), "x86_flush_storm", cpus, rounds);
         let readers = cpus - (cpus / 3).max(1);
         assert!(end.out[0] > 0, "readers never read a page on {cpus} CPUs");
         assert_eq!(
@@ -373,7 +408,7 @@ fn a_parked_cpu_is_flushed() {
         0,
         "a_parked_cpu_is_flushed: host does not advertise FLUSHES_PARKED"
     );
-    assert_passed("a_parked_cpu_is_flushed", 2, rounds, &end);
+    assert_passed(TESTS, "a_parked_cpu_is_flushed", 2, rounds, &end);
     let [ran, late, reads, skipped, ..] = end.out;
     println!("a_parked_cpu_is_flushed: rounds={ran} late={late} reads={reads} skipped={skipped}");
     assert_eq!(ran, u64::from(rounds));
@@ -398,7 +433,7 @@ fn control_parked_cpu_not_flushed() {
         0,
         "control_parked_cpu_not_flushed: host does not advertise FLUSHES_PARKED"
     );
-    assert_passed("control_parked_cpu_not_flushed", 2, rounds, &end);
+    assert_passed(TESTS, "control_parked_cpu_not_flushed", 2, rounds, &end);
     let [ran, late, reads, skipped, ..] = end.out;
     println!(
         "control_parked_cpu_not_flushed: rounds={ran} late={late} reads={reads} skipped={skipped}"
