@@ -145,6 +145,42 @@ fn ids_are_reused_safely() {
     passes("ids_are_reused_safely", 20_000);
 }
 #[test]
+fn a_child_sees_what_was_there() {
+    passes("a_child_sees_what_was_there", 200);
+}
+#[test]
+fn both_write_and_neither_sees_it() {
+    passes("both_write_and_neither_sees_it", 5_000);
+}
+#[test]
+fn each_step_costs_what_it_must() {
+    passes("each_step_costs_what_it_must", 200);
+}
+#[test]
+fn the_last_one_keeps_the_page() {
+    passes("the_last_one_keeps_the_page", 5_000);
+}
+#[test]
+fn a_right_never_opens_a_shared_page() {
+    passes("a_right_never_opens_a_shared_page", 5_000);
+}
+#[test]
+fn a_cut_mapping_forks_its_pages_once() {
+    passes("a_cut_mapping_forks_its_pages_once", 1_000);
+}
+#[test]
+fn a_fork_gives_back_every_frame() {
+    passes("a_fork_gives_back_every_frame", 1_000);
+}
+#[test]
+fn a_child_writes_from_a_page_it_never_touched() {
+    passes("a_child_writes_from_a_page_it_never_touched", 500);
+}
+#[test]
+fn a_status_goes_into_a_shared_page() {
+    passes("a_status_goes_into_a_shared_page", 5_000);
+}
+#[test]
 fn code_runs_whichever_way_it_comes() {
     passes("code_runs_whichever_way_it_comes", 5_000);
 }

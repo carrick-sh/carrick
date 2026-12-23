@@ -59,10 +59,18 @@ pub const RUN: Rights = Rights {
 /// The space that this CPU's user addresses mean.
 pub struct Active(Option<Ref<Space>>);
 impl Active {
-    fn new(space: Ref<Space>) -> Active {
+    pub fn new(space: Ref<Space>) -> Active {
         // SAFETY: `drop` calls `deactivate` before the space goes.
         unsafe { space.activate() };
         Active(Some(space))
+    }
+    /// It isn't active any more, and the caller has it.
+    pub fn leave(self) -> Ref<Space> {
+        self.0.clone().expect("until it's dropped")
+    }
+    /// Does `f` as a program in `space`.
+    pub fn with<R>(cx: &mut Cx, space: &Ref<Space>, f: impl FnOnce(&mut Cx, &Space) -> R) -> R {
+        f(cx, &Active::new(space.clone()))
     }
     /// One for this CPU alone.
     pub fn own(cx: &mut Cx) -> Active {

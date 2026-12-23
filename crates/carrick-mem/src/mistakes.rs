@@ -80,9 +80,36 @@ carrick_wire::mistakes! {
         says "what the space says of page"];
     /// A mapping goes in another's place. The old one is gone before there is memory for the new one.
     MapTakesOutFirst => ["carrick-ladder a_map_that_fails_changes_nothing" says "it did half of it"];
-    /// A copy finds that a page is missing, and doesn't ask whether another is about to take its place.
+    /// A copy finds that a page is missing or shared, and takes that for the program's mistake.
     ACopyTriesOnce => ["carrick-ladder a_mapping_takes_anothers_place"
-        says "there was always a page here"];
+            says "there was always a page here",
+        "carrick-ladder rows::a_child_writes_from_a_page_it_never_touched" says "a page it never touched",
+        "carrick-ladder rows::a_status_goes_into_a_shared_page" says "a shared page"];
+    /// A child has its parent's mappings, and none of the pages.
+    ChildGetsEmptyPages => ["carrick-ladder rows::a_child_sees_what_was_there"
+        says "a private page isn't there"];
+    /// Whoever writes to a page never looks whether others have it too.
+    NobodyCounts => ["carrick-ladder rows::both_write_and_neither_sees_it"
+        says "one of them sees what the other wrote"];
+    /// The last one that has a page copies it, for nobody.
+    LastHolderCopies => ["carrick-ladder rows::the_last_one_keeps_the_page" says "it was the last one's"];
+    /// Whoever keeps its page may write to it again, and the CPUs aren't told.
+    RaisedRightDoesntFlush => ["carrick-ladder rows::the_last_one_keeps_the_page"
+        says "a fault that never ends"];
+    /// A mapping gets the right to write, and so does the entry of a page that others have too.
+    ProtectOpensSharedPages => ["carrick-ladder rows::a_right_never_opens_a_shared_page"
+        says "a right opened somebody else's page"];
+    /// The same for a mapping that had no rights at all.
+    ShowOpensSharedPages => ["carrick-ladder rows::a_right_never_opens_a_shared_page"
+        says "a right opened somebody else's page"];
+    /// Each part of a mapping that was cut gets a copy of all its pages.
+    ForkCopiesASetTwice => ["carrick-ladder rows::a_cut_mapping_forks_its_pages_once"
+        says "frames for a set in three parts"];
+    /// An entry stays as it is, and the CPUs flush it all the same.
+    WhatStaysIsFlushed => ["carrick-ladder rows::each_step_costs_what_it_must" says "a second fork"];
+    /// Whoever writes to a shared page gets a copy, and never lets go of the old one.
+    ACopyKeepsTheOldPage => ["carrick-ladder rows::a_fork_gives_back_every_frame"
+        says "a frame stayed behind"];
     /// Somebody takes pages out of the tables, and never tells the other CPUs.
     ShootdownIsDropped => ["carrick-ladder an_unmapped_page_is_gone_everywhere"
         says "PAGE: nobody released a shootdown"];

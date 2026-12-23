@@ -126,8 +126,9 @@ enum Now {
     Nothing,
     /// A free run of 2ⁿ frames starts here.
     Free(u8),
-    /// Out, and so many share it. A run that is out counts as one.
-    Out(u32),
+    /// Out. How many share it isn't said here, because this look sees nothing of what they have done.
+    /// [`is_shared`](Frames::is_shared) does. A run that is out counts as one.
+    Out,
 }
 impl Now {
     const FREE: u32 = 1 << 31;
@@ -135,14 +136,14 @@ impl Now {
         match word {
             0 => Now::Nothing,
             n if n & Now::FREE != 0 => Now::Free(low_byte(n as u64)),
-            n => Now::Out(n),
+            _ => Now::Out,
         }
     }
     const fn word(self) -> u32 {
         match self {
             Now::Nothing => 0,
             Now::Free(n) => Now::FREE | n as u32,
-            Now::Out(n) => n,
+            Now::Out => 1,
         }
     }
 }
@@ -277,7 +278,7 @@ impl<S: Sys> Frames<S> {
                         self.link(free, Frame(first.0 + (1 << m)), m)
                     }
                 }
-                self.set(first, Now::Out(1));
+                self.set(first, Now::Out);
                 return Some((first, true));
             }
             let aligned = if wrong!(RunNotAligned) { 1 } else { size };
@@ -298,7 +299,7 @@ impl<S: Sys> Frames<S> {
             }
             if fits {
                 free.untouched = first + size;
-                self.set(Frame(first), Now::Out(1));
+                self.set(Frame(first), Now::Out);
                 return Some((Frame(first), false));
             }
         }
@@ -359,7 +360,7 @@ impl<S: Sys> Frames<S> {
             next += 1;
             let n = match self.now(Frame(start)).ok_or(DIFFER)? {
                 Now::Free(n) => n,
-                Now::Out(_) => {
+                Now::Out => {
                     table.out += 1;
                     continue;
                 }
@@ -405,13 +406,25 @@ impl<S: Sys> Frames<S> {
         let order = order!(Release, AFrameGoesInSilence);
         let old = self.count_of(frame).fetch_sub(1, order);
         check(
-            matches!(Now::read(old), Now::Out(_)),
+            Now::read(old) == Now::Out,
             "PAGE: a frame came back that wasn't out",
         );
         if old == 1 && !wrong!(TheLastOnAFrameLooksAtNothing) {
             fence(Acquire);
         }
         old == 1
+    }
+    /// One more has it.
+    fn share(&self, frame: Frame) {
+        let old = self.count_of(frame).fetch_add(1, Relaxed);
+        let fits = Now::read(old) == Now::Out && old < Now::FREE - 1;
+        check(fits, "PAGE: a frame's count is wrong")
+    }
+    /// Does somebody else have it, too? Only for whoever has it. If not, all that the others did with it is over:
+    /// this acquires what [`let_go`](Frames::let_go) releases. So the only one left may write there.
+    fn is_shared(&self, frame: Frame) -> bool {
+        let order = order!(Acquire, TheLastOwnerDoesntLook);
+        self.count_of(frame).load(order) > 1
     }
 }
 
@@ -519,12 +532,7 @@ impl<S: Sys> Counted<S> {
 }
 impl<S: Sys> Clone for Counted<S> {
     fn clone(&self) -> Self {
-        let count = S::memory().frames.count_of(self.frame);
-        let old = Now::read(count.fetch_add(1, Relaxed));
-        check(
-            matches!(old, Now::Out(n) if n < Now::FREE - 1),
-            "PAGE: a frame's count is wrong",
-        );
+        S::memory().frames.share(self.frame);
         Counted {
             frame: self.frame,
             from: PhantomData,
@@ -578,12 +586,30 @@ impl<S: Sys> PageSlot<S> {
     pub(crate) fn frame(&self) -> Option<Frame> {
         (self.word != 0).then_some(Frame(self.word >> 1))
     }
+    /// Its frame of RAM, which is counted.
+    fn counted(&self) -> Option<Frame> {
+        self.frame().filter(|_| self.word & 1 == 0)
+    }
+    /// Would a write there reach anybody else? An image's page is everybody's.
+    pub(crate) fn is_shared(&self) -> bool {
+        let shared = |frame| S::memory().frames.is_shared(frame);
+        self.word != 0 && self.counted().is_none_or(shared) && !wrong!(NobodyCounts)
+    }
+    /// The same page for one more. From now on nobody may write there. So every CPU has already forgotten that
+    /// it could (PAGE).
+    pub(crate) fn share(&self) -> PageSlot<S> {
+        if let Some(frame) = self.counted() {
+            S::memory().frames.share(frame)
+        }
+        PageSlot {
+            word: self.word,
+            from: PhantomData,
+        }
+    }
 }
 impl<S: Sys> Drop for PageSlot<S> {
     fn drop(&mut self) {
-        if let Some(frame) = self.frame()
-            && self.word & 1 == 0
-        {
+        if let Some(frame) = self.counted() {
             // SAFETY: `new` got it from `into_frame`, and the slot goes with it.
             drop(unsafe { Counted::<S>::from_frame(frame) })
         }
