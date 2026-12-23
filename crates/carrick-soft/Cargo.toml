@@ -1,0 +1,23 @@
+[package]
+name = "carrick-soft"
+description = "What the soft CPUs share: translations, translated code, and the rules between CPUs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.carrick]
+linted = ["host"]
+
+[lints]
+workspace = true
+
+[dependencies]
+carrick-wire.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+carrick-model.workspace = true
+loom.workspace = true

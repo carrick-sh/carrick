@@ -42,6 +42,102 @@ carrick_wire::mistakes! {
         says "the kernel hasn't carried it out yet"];
     /// The machine is to stop, and its programs may go on for a while. Nobody can end them sooner.
     NoKillInTheGrace => ["carrick-ladder a_kill_ends_the_grace" says "it can still be killed"];
+    /// The thread for the pipes looks for work first, and empties what wakes it after that. So what came in between
+    /// waits for the next one.
+    LooksBeforeItEmpties => ["carrick reactor::tests::nothing_is_left_lying" says "nobody answers"];
+    /// Our end of a pipe blocks, so one program's slow reader holds up all others.
+    FullPipeStopsEverybody => ["carrick output::a_full_pipe_stops_one_program" says "it is still waiting for the kernel"];
+    /// The kernel closes a stream with bytes still on their way, and its answer waits for whoever reads them.
+    CloseWaitsForAReader => ["carrick reactor::tests::a_close_waits_for_no_reader" says "nobody answers"];
+    /// A killed program has filled its pipe, and its end waits until somebody reads that.
+    TheDeadWaitForAReader => ["carrick output::a_kill_waits_for_no_reader" says "it is still waiting for the kernel"];
+    /// A program is killed, and what it wrote to our standard output before that is lost in silence.
+    AKillCutsWhatWasLent => ["carrick process::a_kill_loses_nothing_that_goes_to_our_own_output"
+        says "the kill has cut its last bytes"];
+    /// One program is killed, and all others hear that nobody reads their pipes any more.
+    AKillLetsGoOfAll => ["carrick jobs::tests::a_kill_is_for_one_and_a_stop_for_each" says "the other one goes on"];
+    /// The machine stops, and only the first of its programs is killed before that.
+    AStopKillsOne => ["carrick jobs::tests::a_kill_is_for_one_and_a_stop_for_each"
+        says "each is killed before the stop"];
+    /// The host can't write to a pipe, and because its reader is still there, nobody says that something is missing.
+    OnlyAReaderThatGoesIsALoss => ["carrick reactor::tests::a_write_that_fails_is_a_loss"
+        says "nobody says that it is lost"];
+    /// The machine stops, and its programs hear that nobody reads their pipes, perhaps before the kernel ends them. So
+    /// they go by themselves.
+    StopKillsNobody => ["carrick jobs::tests::the_kernel_ends_a_program_before_its_pipe_goes"
+        says "only after a kill the kernel says that it's done"];
+    /// A thread of ours panics, and nobody hears of it. So the machine goes on without it.
+    PanicsInSilence => ["carrick api::tests::a_panic_on_any_thread_is_an_error"
+        says "it is still waiting for the kernel"];
+    /// The thread for the pipes has panicked, and with it goes what was still to be written.
+    DroppedInSilence => ["carrick reactor::tests::a_panic_loses_nothing_in_silence"
+        says "nobody says that it is lost"];
+    /// The thread for our own output has panicked, and whoever has something in its line waits for it.
+    AnOrphanedLine => ["carrick stdio::tests::a_panic_holds_up_nobody" says "nobody answers"];
+    /// The last CPU's thread panics before it has told anybody that the machine is over. So everybody waits for ever.
+    NobodyCatchesTheLastStep => ["carrick jobs::tests::a_panic_in_the_last_step_is_heard" says "nobody told it"];
+    /// Every CPU has left, and what didn't fit into a pipe is lost in silence.
+    TheEndLetsGoOfNobody => ["carrick jobs::tests::the_end_of_the_machine_lets_go_of_every_pipe"
+        says "it waits for whoever reads it"];
+    /// The machine should stop, and still waits for whoever reads a pipe.
+    NobodyHurries => ["carrick output::a_stop_waits_for_no_reader" says "it is still waiting for the kernel"];
+    /// Whoever reads a pipe waits for ever once the machine has gone.
+    ReadersFindNoEnd => ["carrick output::a_reader_hears_that_the_machine_has_gone"
+        says "it is still waiting for the kernel"];
+    /// Nobody has taken the program's pipe, and we wait for its end before we read it.
+    NobodyReadsAndNobodyKnows => ["carrick output::whoever_waits_for_the_output_gets_all_of_it"
+        says "it is still waiting for the kernel"];
+    /// Whoever waits for the output wants to see the end of the pipe too, though the program is over. A child that was
+    /// forked may have that pipe for as long as it lives.
+    WaitsForThePipesEnd => ["carrick process::a_forked_child_holds_up_nobody" says "it is still waiting"];
+    /// They hear of the machine's end, and not of the program's.
+    ReadersMissTheProgramsEnd => ["carrick jobs::tests::a_reader_hears_that_it_is_over"
+        says "nobody says that the program is over"];
+    /// They hear of the program's end, and not of the machine's.
+    ReadersMissTheMachinesEnd => ["carrick jobs::tests::a_reader_hears_that_it_is_over"
+        says "nobody says that the machine is over"];
+    /// They look into the pipe first, and then whether it's over. So what came in between stays there.
+    OverAfterTheLastLook => ["carrick reactor::tests::whatever_came_before_the_end_is_read" says "stay there"];
+    /// The machine is over, and the last words of its programs aren't in their pipes yet.
+    OverBeforeTheLastWords => ["carrick jobs::tests::the_last_words_come_before_the_end"
+        says "it's over before its last words have gone"];
+    /// Nobody will ever read a pipe, and its program waits for that all the same, because a forked child has it too.
+    WaitsForWhoeverHasGone => ["carrick process::a_forked_child_holds_up_nobody" says "it is still waiting"];
+    /// The kernel hears that nobody takes the rest of a program's output, and whoever reads it doesn't.
+    LostInSilence => ["carrick output::a_stop_cuts_no_output_in_silence" says "nobody says that it is cut"];
+    /// The thread for the pipes ends only once nobody has the other end of what wakes it. A child that was forked may
+    /// have that for as long as it lives.
+    AChildHoldsUpTheEnd => ["carrick process::a_forked_child_holds_up_nobody" says "it is still waiting"];
+    /// A pipe is full, and its thread asks again and again whether there is room.
+    PipesNeverSleep => ["carrick process::whoever_waits_for_a_reader_sleeps" says "somebody never sleeps"];
+    /// So does the thread that writes to this process's own output, if that never blocks.
+    LentNeverSleeps => ["carrick process::whoever_waits_for_a_reader_sleeps" says "somebody never sleeps"];
+    /// What the kernel sent just before it broke is thrown away, though there is room for it.
+    LastWordsAreLost => ["carrick reactor::tests::the_last_words_still_go" says "are lost"];
+    /// A write to this process's own output hangs, and the kernel waits for it though the machine should stop.
+    CutWaitsForTheWrite => ["carrick process::a_slow_lent_descriptor_stops_nothing_else" says "it is still waiting"];
+    /// Without asking the kernel, the machine ends. And then it waits until somebody has taken a lent write.
+    TheEndWaitsForAHang => ["carrick process::two_writes_that_hang_hold_up_nobody" says "it is still waiting"];
+    /// The machine has gone, and all of its memory stays for as long as a write hangs.
+    AHangKeepsTheMemory => ["carrick process::a_slow_lent_descriptor_stops_nothing_else" says "guest memory is still there",
+        "carrick stdio::tests::a_write_that_hangs_can_be_cut" says "guest memory is still there"];
+    /// A write is cut before its bytes are copied. The kernel uses their place again, and we write what is there now.
+    WritesWhatWasCut => ["carrick stdio::tests::a_cut_just_before_the_copy" says "somebody else's bytes"];
+    /// Who reads our own output has no time any more once the machine is to stop.
+    NoSecondGrace => ["carrick process::a_late_reader_gets_all_of_it" says "nobody had time to read the rest"];
+    /// The kernel hears that it can't close a stream, because the machine is about to stop. It gives up then.
+    CutRefusesAClose => ["carrick stdio::tests::a_write_that_hangs_can_be_cut" says "a close always works"];
+    /// Standard output and error go to one place in two streams, and overtake each other there.
+    OnePlaceTwoStreams => ["carrick process::two_names_of_one_place_are_one_offer" says "somebody offers 2",
+        "carrick-ladder on_carrick::stdout_and_stderr_keep_their_order" says "in another order"];
+    /// A thread of ours still hangs in a write, and `shutdown` says that all is well.
+    StuckInSilence => ["carrick process::a_slow_lent_descriptor_stops_nothing_else" says "nobody hears that a thread hangs"];
+    /// One of our threads takes a signal that was sent to this process.
+    OurThreadsTakeSignals => ["carrick process::no_signal_comes_to_our_threads" says "a thread of ours took it"];
+    /// The embedder gives up on a kernel that says nothing, and then waits for it.
+    GivingUpWaitsForTheKernel => ["carrick giving_up_ends_every_wait" says "it is still waiting for the kernel"];
+    /// Two give up at once, and the second goes on while threads of the machine are still there.
+    SecondDoesntWait => ["carrick api::tests::the_second_to_give_up_waits_too" says "a thread is left"];
     /// A kernel that never asks for a program keeps the embedder for ever.
     StartHasNoEnd => ["carrick api::tests::a_machine_has_until_then_to_start" says "it is still waiting for the kernel"];
     /// Half of a machine's seed is always zero.

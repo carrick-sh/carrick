@@ -1,11 +1,11 @@
 //! Processes: who is in one, and how it ends (LEAVE).
 use crate::{
-    ActiveSpace, Begin, Kernel, Launch, ProcessRole, Program, Roles, ThisCpu, Thread, ThreadId,
-    drain_here,
+    Begin, Container, Cx, Kernel, Launch, NoMoreStarts, ProcessRole, Program, Roles, Thread,
+    ThreadId, drain_here,
 };
 use carrick_mem::{Pooled, Ref, Space, Sys};
 use carrick_sync::{
-    At, Current, Drain, Ended, Gate, Level, Locked, MembersL, ObjectL, State, Top, Until,
+    At, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, ObjectL, State, Top, Until,
 };
 use carrick_wire::{End, How, StartError, check, must, stop, wrong};
 
@@ -147,24 +147,9 @@ impl<S: Sys> Process<S> {
             Got::Sole(_) | Got::Closed(_) => stop(ANOTHER),
         }
     }
-    /// Ends every other thread, and returns once they have gone. Fails if the process is ending.
-    pub fn narrow(&self, at: &mut At<'_, Top>, me: &Current<'_, S>) -> Result<Sole, Ended> {
-        todo!("slice 3: exec")
-    }
-    /// The process's space, this CPU's and this thread's own change together. The token can't sleep,
-    /// so nothing sees one without the others. `s` must come from this process's own `narrow`.
-    pub fn commit_space(
-        &self,
-        s: &Sole,
-        at: &mut At<'_, Drain>,
-        cpu: &ThisCpu<S>,
-        mine: &mut ActiveSpace<S>,
-        new: Ref<Space<S>>,
-    ) -> OldSpace<S> {
-        todo!("slice 3: exec")
-    }
-    pub fn reopen(&self, s: Sole, at: &mut At<'_, Top>) {
-        todo!("slice 3: exec")
+    /// The one that it's in for life.
+    pub fn container(&self) -> &Ref<Container<S>> {
+        todo!("slice 2, F3")
     }
     /// Waits until the last thread has left.
     pub fn closed(
@@ -180,6 +165,27 @@ impl<S: Sys> Process<S> {
     }
 }
 const ANOTHER: &str = "a wait for a process got what it hadn't asked for";
+
+/// `exec`. All of it is the running thread's, so it can't be done to another process. Another's [`Sole`] would build,
+/// because it says whose it is only by its number. So both that take one [`check`] that it's this thread's.
+/// Whatever can fail comes before [`narrow`](Cx::narrow).
+impl<S: Sys> Cx<'_, S> {
+    /// Ends every other thread of the process, and returns once they have gone. It only fails if the process is
+    /// ending.
+    pub fn narrow(&mut self) -> Result<Sole, Killed> {
+        todo!("slice 2, F5")
+    }
+    /// The process's space, this CPU's, and this thread's own change together: the one in [`space`](Cx::space), and
+    /// the one that the scheduler reads. No drain point and no sleep comes between, so nothing sees one without
+    /// the others.
+    pub fn commit_space(&mut self, sole: &Sole, new: Ref<Space<S>>) -> OldSpace<S> {
+        todo!("slice 2, F5")
+    }
+    /// The process may have more threads again. A kill that has come since [`narrow`](Cx::narrow) stays.
+    pub fn reopen(&mut self, sole: Sole) {
+        todo!("slice 2, F5")
+    }
+}
 /// How a process ended that never became its program. Whoever wants to know why asks [`Process::loaded`].
 fn never_ran(why: StartError) -> End {
     let how = match why {
@@ -230,9 +236,12 @@ impl<S: Sys> Kernel<S> {
         if wrong!(ClosesAfterTheWalk) {
             return self.end_all_and_then_close(at);
         }
-        if !wrong!(StartsBesideTheStop) {
-            self.start_no_more(at)
-        }
+        let closed = self.start_no_more(at);
+        self.end_each(at, &closed)
+    }
+    /// Ends all that are there. That's all of them only if nothing starts any more: one that comes just after the
+    /// last look at the list would get away.
+    fn end_each(&self, at: &mut At<'_, Top>, _: &NoMoreStarts) {
         let mut last = None;
         while let Some(process) = self.processes.after(&mut at.lend(), last.as_ref()) {
             process.end(at, Kill::Asked);
@@ -261,7 +270,7 @@ impl<S: Sys> Kernel<S> {
         while new.members.with(at, |new, _| new.thread.is_none()) {
             spin_loop()
         }
-        self.start_no_more(at)
+        self.start_no_more(at);
     }
 }
 
@@ -322,7 +331,7 @@ impl<S: Sys> State for Members<S> {
     fn ready(&self, want: &Want) -> bool {
         match want {
             Want::Loaded => self.load.is_some(),
-            Want::Sole(_) => todo!("slice 3: exec"),
+            Want::Sole(_) => todo!("slice 2, F5"),
             Want::Closed => matches!(self.phase, Phase::Closed(_)),
         }
     }
@@ -330,7 +339,7 @@ impl<S: Sys> State for Members<S> {
         match (want, self.load, self.phase) {
             (Want::Loaded, Some(how), _) => Got::Loaded(how),
             (Want::Closed, _, Phase::Closed(end)) => Got::Closed(end),
-            (Want::Sole(_), ..) => todo!("slice 3: exec"),
+            (Want::Sole(_), ..) => todo!("slice 2, F5"),
             (Want::Loaded | Want::Closed, ..) => stop("`ready` said so"),
         }
     }
@@ -342,7 +351,7 @@ impl<S: Sys> carrick_sync::Law for CurrentSpace<S> {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 
-/// Proof that its thread is the only one left. Spend it with [`Process::reopen`].
+/// Proof that its thread, the one with this number, is the only one left in its process. Spend it with [`Cx::reopen`].
 #[must_use]
 pub struct Sole(ThreadId);
 

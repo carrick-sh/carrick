@@ -8,13 +8,13 @@ use carrick_kernel::{AllIdle, Cx, Finding, Launch, Personality, Roles, run};
 use carrick_ladder::{
     alone::{alone, stops},
     fake_cpu::{Asked, FakeCpu, Host, Step},
-    hoard::{ENOUGH, Hoard, SIZES},
+    hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
-        CODE, DONE, Dice, EXITED, HERE, LEAVE, PAGE, Slow, THERE, WAIT, boot, boot_with, code,
-        kill, kill_without_interrupt, launch, launch_as, only_one_is_at, page, refused, short,
-        sorted, stop, stop_beside, took, write, writers,
+        CODE, DONE, Dice, EXITED, HERE, LEAVE, PAGE, ROOM, Slow, THERE, WAIT, boot, boot_with,
+        code, fill, in_pieces, kill, kill_without_interrupt, launch, launch_as, only_one_is_at,
+        page, refused, short, sorted, stop, stop_beside, took, write, writers,
     },
-    toy::{PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
+    toy::{KILL, PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
 };
 use carrick_mem::{Bytes, Sys};
 use carrick_sync::{At, Ended, Gate, ObjectL, State, Top, Until};
@@ -38,6 +38,8 @@ const STUCK: &[u8] = &[];
 const STUCK_CHILD: Step = Step::Call([START_BESIDE, CODE, 0]);
 /// The same, but it waits for the child.
 const SLEEP: Step = Step::Call([START, CODE, 0]);
+/// Kills the program that it has started last.
+const KILL_IT: Step = Step::Call([KILL, 0, 0]);
 /// Hands on the toy's token.
 const PASS_ON: Step = Step::Call([PASS, 0, 0]);
 /// It computes, and never calls the kernel. It comes to one place after the other, for ever.
@@ -78,8 +80,7 @@ fn a_stuck_load_can_be_killed() {
 fn a_kill_doesnt_wait_for_the_host() {
     alone("a_kill_doesnt_wait_for_the_host", || {
         let (mut host, mut slow) = (boot(2), Slow::new(1000));
-        let again = Step::Repeat { back: 1, times: 9 };
-        let code = code(&[write(CODE, PAGE), again, LEAVE]);
+        let code = code(&[&fill()[..], &[LEAVE]].concat());
         launch(&mut host, 1, [0, 1, 0], &code);
         let mut sends = slow.keep(&mut host, |_, asked| matches!(asked, Request::Send { .. }));
         let [frames, pieces, stacks] = host.out();
@@ -95,11 +96,12 @@ fn a_kill_doesnt_wait_for_the_host() {
         slow.serve(&mut host, |slow, request| {
             if let Request::Report { .. } = request {
                 let has: usize = slow.open.values().chain(&slow.closed).map(Vec::len).sum();
-                assert_eq!(has, PAGE, "the program is over, and its output isn't here")
+                assert_eq!(has, ROOM, "the program is over, and its output isn't here")
             }
         });
         assert_eq!(slow.news, [(1, News::Loaded), (1, KILLED)]);
-        assert!(slow.closed == [page(&code)], "the output is wrong");
+        let all = page(&code).repeat(ROOM / PAGE);
+        assert!(slow.closed == [all], "the output is wrong");
         stop(host)
     })
 }
@@ -379,6 +381,114 @@ fn a_command_without_an_interrupt() {
         stop(host)
     })
 }
+/// The same with the answer that a program waits for. That one gets the CPU too.
+#[test]
+fn an_answer_without_an_interrupt() {
+    alone("an_answer_without_an_interrupt", || {
+        let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        // The stream is full, so the last byte waits until the host has taken the first page.
+        let full = Step::Repeat {
+            back: 1,
+            times: (ROOM / PAGE - 1) as u64,
+        };
+        let writer = code(&[write(CODE, PAGE), full, write(CODE, 1), LEAVE]);
+        launch(&mut host, 1, [0, 1, 0], &writer);
+        let mut sends = slow.keep(&mut host, |_, asked| matches!(asked, Request::Send { .. }));
+        about_to_call(&mut host, &mut slow, 2);
+        let [_, _, both] = host.out();
+        host.hold(WAIT);
+        let send = sends.pop().expect("it writes");
+        host.answer_without_interrupt(send, took(PAGE));
+        host.let_go(HERE);
+        // An answer to what the writer says next would be an interrupt.
+        let kept = slow.keep(&mut host, |_, _| true);
+        only_one_is_at(&host, WAIT);
+        let [_, _, one] = host.out();
+        assert_eq!(one, both - 1, "its answer is here, and no interrupt comes");
+        for asked in kept {
+            slow.take(&mut host, asked)
+        }
+        stop_beside(&mut host);
+        host.let_go(WAIT);
+        serve(&mut host, &mut slow);
+        slow.news[2..].sort_by_key(|(job, _)| *job);
+        assert_eq!(slow.news[2..], [(1, EXITED), (2, KILLED)]);
+        host.wait_for_the_end()
+    })
+}
+/// One CPU. A program kills its child, and then computes. The child gets the CPU all the same, whether it sleeps or
+/// has yet to run for the first time. Nothing interrupts the CPU meanwhile: no command comes, and no answer.
+#[test]
+fn a_program_kills_another_one() {
+    alone("a_program_kills_another_one", || {
+        let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        let first = [
+            STUCK_CHILD,
+            Step::Load(NEXT),
+            Step::Load(THERE),
+            KILL_IT,
+            Step::Load(HERE),
+        ];
+        let second = [STUCK_CHILD, KILL_IT];
+        let program = code(&[&first[..], &second, &COMPUTE].concat());
+        host.hold(NEXT);
+        launch(&mut host, 1, [0; 3], &program);
+        serve(&mut host, &mut slow);
+        // Nobody has such a job. But the command interrupts the CPU, and so the child gets it. Its load is stuck.
+        kill(&mut host, 3);
+        let with_child = goes_on(&mut host, &mut slow, NEXT, THERE);
+        let what = "a killed program waits for the one that has killed it";
+        let without = goes_on(&mut host, &mut slow, THERE, HERE);
+        assert_eq!(without, with_child - 1, "{what}: it slept");
+        let without = goes_on(&mut host, &mut slow, HERE, WAIT);
+        assert_eq!(without, with_child - 1, "{what}: it is new");
+        stop_beside(&mut host);
+        host.let_go(WAIT);
+        serve(&mut host, &mut slow);
+        assert_eq!(slow.news, [(1, News::Loaded), (1, KILLED)]);
+        host.wait_for_the_end()
+    })
+}
+/// The same with a second CPU, which sleeps. That one is woken for the child, so the program keeps its own CPU.
+#[test]
+fn a_killer_keeps_its_cpu() {
+    const TIMES: u64 = if cfg!(miri) { 2 } else { 100 };
+    alone("a_killer_keeps_its_cpu", || {
+        let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
+        let again = Step::Repeat {
+            back: 4,
+            times: TIMES,
+        };
+        let turn = [STUCK_CHILD, Step::Load(NEXT), KILL_IT, Step::Load(THERE)];
+        let program = code(&[&turn[..], &[again], &COMPUTE].concat());
+        host.hold(NEXT);
+        launch(&mut host, 1, [0; 3], &program);
+        serve(&mut host, &mut slow);
+        for n in 1..=TIMES {
+            let cpu = only_one_is_at(&host, NEXT);
+            let before = host.counts()[Count::Switch as usize];
+            goes_on(&mut host, &mut slow, NEXT, THERE);
+            let switches = host.counts()[Count::Switch as usize] - before;
+            assert_eq!(switches, 1, "only the child needs a CPU, kill {n}");
+            assert_eq!(only_one_is_at(&host, THERE), cpu, "the killer's CPU");
+            goes_on(&mut host, &mut slow, THERE, NEXT);
+        }
+        stop_beside(&mut host);
+        host.let_go(NEXT);
+        serve(&mut host, &mut slow);
+        assert_eq!(slow.news, [(1, News::Loaded), (1, KILLED)]);
+        host.wait_for_the_end()
+    })
+}
+/// The one program that is held goes on until it's held at the next place. Says how many kernel stacks are out then.
+fn goes_on(host: &mut Host, slow: &mut Slow, from: u64, to: u64) -> u64 {
+    host.hold(to);
+    host.let_go(from);
+    serve(host, slow);
+    only_one_is_at(host, to);
+    let [_, _, stacks] = host.out();
+    stacks
+}
 /// One CPU. A program is held there before some calls, and computes after them. The CPU has seen each answer of the
 /// host, but for the question for a command.
 fn about_to_call(host: &mut Host, slow: &mut Slow, job: u32) {
@@ -610,10 +720,9 @@ fn a_command_that_says_too_much_stops_the_kernel() {
 fn two_programs_that_end_at_once_are_both_reported() {
     alone("two_programs_that_end_at_once_are_both_reported", || {
         let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
-        let again = Step::Repeat { back: 1, times: 9 };
         let mut sends = Vec::new();
         for job in [1, 2] {
-            let code = code(&[write(CODE, PAGE), again, LEAVE]);
+            let code = code(&[&fill()[..], &[LEAVE]].concat());
             launch(&mut host, job, [0, job, 0], &code);
             sends.extend(slow.keep(&mut host, |_, asked| matches!(asked, Request::Send { .. })));
         }
@@ -749,7 +858,7 @@ fn a_failed_launch_holds_up_nobody() {
 fn stop_ends_everything_and_halts() {
     alone("stop_ends_everything_and_halts", || {
         let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
-        let write = [write(CODE, PAGE), Step::Repeat { back: 1, times: 9 }, LEAVE];
+        let write = [&fill()[..], &[LEAVE]].concat();
         let programs = [
             code(&[SLEEP]),
             code(&write),
@@ -943,9 +1052,12 @@ impl Crowd {
 #[test]
 fn kills_at_any_time() {
     const JOBS: usize = if cfg!(miri) { 4 } else { 400 };
+    // Miri takes long to go through it all.
+    const RAM: usize = if cfg!(miri) { 12 << 20 } else { 64 << 20 };
     alone("kills_at_any_time", || {
         let mut all = Crowd {
-            host: boot(4),
+            // Each stream has one page. In a longer one no writer would wait for room, and be killed there.
+            host: in_pieces::<RAM, 1>(4),
             dice: Dice(4544),
             jobs: Vec::new(),
             open: BTreeMap::new(),
@@ -1001,9 +1113,14 @@ where
     }
     /// Its payload says what it leaves to others.
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        let numbers = Cursor::new(&what.payload).take::<[u64; 3]>();
-        let numbers = numbers.expect("three numbers");
-        let [frames, size, few] = numbers.map(|n| n as usize);
+        let numbers = Cursor::new(&what.payload).take::<[u64; 4]>();
+        let numbers = numbers.expect("four numbers");
+        let [apart, side_by_side, size, few] = numbers.map(|n| n as usize);
+        let frames = if side_by_side == 0 {
+            Free::Apart(apart)
+        } else {
+            Free::SideBySide(side_by_side)
+        };
         let stuck = Launch {
             personality: TOY,
             payload: Bytes::new(&mut cx.at, STUCK)?,
@@ -1017,14 +1134,17 @@ where
         self.0.audit(idle)
     }
 }
-/// Everything that a launch allocates, one after the other, isn't there. The host hears that, and nothing is lost.
-/// Each time a kill frees all the memory again.
+/// A machine on which each launch finds just so much memory.
 ///
 /// One CPU, or the control thread would give memory back while the program loads, and nobody could say where that
 /// fails.
-#[test]
-fn no_memory_for_a_launch_is_reported() {
-    alone("no_memory_for_a_launch_is_reported", || {
+struct Tight {
+    host: Host,
+    slow: Slow,
+    job: u32,
+}
+impl Tight {
+    fn boot() -> Tight {
         let mut host = boot_with(1, LITTLE, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
                 kinds.add(at, Hoarder(Toy::new(|| ())))?;
@@ -1034,32 +1154,47 @@ fn no_memory_for_a_launch_is_reported() {
         let mut slow = Slow::new(PAGE);
         // Until the control thread is there.
         serve(&mut host, &mut slow);
-        let mut job = 0;
-        // How much the launch got, whether it got a stack, and whether all that was enough.
-        let mut launch_with = |frames: usize, size: usize, few: usize| {
-            let left = [frames, size, few];
-            let before = host.out();
-            job += 2;
-            let words = left.map(|n| n as u64);
-            launch_as(&mut host, HOARDER, job, [0; 3], bytes_of(&words));
-            serve(&mut host, &mut slow);
-            let had = host.counts();
-            launch(&mut host, job + 1, [0, job, job + 1], &code(&[LEAVE]));
-            serve(&mut host, &mut slow);
-            let has = host.counts();
-            let got = |what: Count| has[what as usize] - had[what as usize];
-            kill(&mut host, job);
-            serve(&mut host, &mut slow);
-            assert_eq!(slow.news.pop(), Some((job, NEVER_RAN)));
-            let news: Vec<_> = slow.news.drain(..).map(|(_, news)| news).collect();
-            let ran = news == [News::Loaded, EXITED];
-            let failed = news == [News::NotStarted(StartError::NoMemory)];
-            assert!(ran || failed, "with {left:?}: {news:?}");
-            let what = "frames, pieces of the heap and kernel stacks";
-            assert_eq!(host.out(), before, "{what}, with {left:?}");
-            let memory = got(Count::PieceOut) + got(Count::FrameOut);
-            (memory, got(Count::StackOut) != 0, ran)
+        Tight { host, slow, job: 0 }
+    }
+    /// A program with two outputs. How much its launch got, whether it got a stack, and whether all that was enough.
+    /// Then a kill frees all the memory again.
+    fn launch_with(&mut self, frames: Free, size: usize, few: usize) -> (u64, bool, bool) {
+        let Tight { host, slow, job } = self;
+        let left = (frames, size, few);
+        let [apart, side_by_side] = match frames {
+            Free::Apart(frames) => [frames, 0],
+            Free::SideBySide(frames) => [0, frames],
         };
+        let before = host.out();
+        *job += 2;
+        let words = [apart, side_by_side, size, few].map(|n| n as u64);
+        launch_as(host, HOARDER, *job, [0; 3], bytes_of(&words));
+        serve(host, slow);
+        let had = host.counts();
+        launch(host, *job + 1, [0, *job, *job + 1], &code(&[LEAVE]));
+        serve(host, slow);
+        let has = host.counts();
+        let got = |what: Count| has[what as usize] - had[what as usize];
+        kill(host, *job);
+        serve(host, slow);
+        assert_eq!(slow.news.pop(), Some((*job, NEVER_RAN)));
+        let news: Vec<_> = slow.news.drain(..).map(|(_, news)| news).collect();
+        let ran = news == [News::Loaded, EXITED];
+        let failed = news == [News::NotStarted(StartError::NoMemory)];
+        assert!(ran || failed, "with {left:?}: {news:?}");
+        let what = "frames, pieces of the heap and kernel stacks";
+        assert_eq!(host.out(), before, "{what}, with {left:?}");
+        let memory = got(Count::PieceOut) + got(Count::FrameOut);
+        (memory, got(Count::StackOut) != 0, ran)
+    }
+}
+/// Everything that a launch allocates, one after the other, isn't there. The host hears that, and nothing is lost.
+/// No two frames are side by side, so each of its streams has one page.
+#[test]
+fn no_memory_for_a_launch_is_reported() {
+    alone("no_memory_for_a_launch_is_reported", || {
+        let mut tight = Tight::boot();
+        let mut launch_with = |frames, size, few| tight.launch_with(Free::Apart(frames), size, few);
         let mut places = BTreeSet::new();
         let mut note = |(got, _, ran): (u64, bool, bool)| {
             if !ran {
@@ -1113,6 +1248,26 @@ fn no_memory_for_a_launch_is_reported() {
         // it has its payload. So each time it has got something.
         let each = (1..all).collect();
         assert_eq!(places, each, "how much it had got each time that it failed");
-        stop(host)
+        stop(tight.host)
+    })
+}
+/// A launch fails for want of memory, and never for want of neighbours. But its streams take theirs first, 16 frames
+/// each if those are there and side by side, and leave nothing for the rest of the launch. So then it needs more.
+#[test]
+fn the_streams_of_a_launch_take_theirs_first() {
+    alone("the_streams_of_a_launch_take_theirs_first", || {
+        let mut tight = Tight::boot();
+        let mut enough = |frames| tight.launch_with(frames, 0, ENOUGH).2;
+        // Its stack stays for all others.
+        assert!(enough(Free::SideBySide(100)));
+        let apart = (0..100).find(|n| enough(Free::Apart(*n)));
+        let side_by_side = (0..100).find(|n| enough(Free::SideBySide(*n)));
+        let more = 2 * (ROOM / PAGE - 1);
+        assert_eq!(
+            side_by_side,
+            apart.map(|frames| frames + more),
+            "{apart:?} apart"
+        );
+        stop(tight.host)
     })
 }

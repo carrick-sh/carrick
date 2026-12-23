@@ -54,6 +54,47 @@ fn a_guest_sees_x86_64_v3_and_no_more() {
     assert_eq!(shown(model, 5), want);
 }
 
+/// Programs for x86-64 use these without asking, and the loader refuses to start them if one is missing. The rows are the
+/// tables of the System V ABI for AMD64, 3.1.2, "Processor Architecture", with the bits from Intel's manual.
+#[test]
+fn a_program_built_for_x86_64_v3_finds_all_that_its_level_promises() {
+    let shown = shown(model(&host()).unwrap(), 0);
+    let (c, d, b7) = (shown[&(1, 0)].ecx, shown[&(1, 0)].edx, shown[&(7, 0)].ebx);
+    let extended = shown[&(0x8000_0001, 0)];
+    let levels = [
+        ("baseline", "CMOV", d, 15),
+        ("baseline", "CX8", d, 8),
+        ("baseline", "FPU", d, 0),
+        ("baseline", "FXSR", d, 24),
+        ("baseline", "MMX", d, 23),
+        ("baseline", "SCE", extended.edx, 11),
+        ("baseline", "SSE", d, 25),
+        ("baseline", "SSE2", d, 26),
+        ("v2", "CMPXCHG16B", c, 13),
+        ("v2", "LAHF-SAHF", extended.ecx, 0),
+        ("v2", "POPCNT", c, 23),
+        ("v2", "SSE3", c, 0),
+        ("v2", "SSE4_1", c, 19),
+        ("v2", "SSE4_2", c, 20),
+        ("v2", "SSSE3", c, 9),
+        ("v3", "AVX", c, 28),
+        ("v3", "AVX2", b7, 5),
+        ("v3", "BMI1", b7, 3),
+        ("v3", "BMI2", b7, 8),
+        ("v3", "F16C", c, 29),
+        ("v3", "FMA", c, 12),
+        ("v3", "LZCNT", extended.ecx, 5),
+        ("v3", "MOVBE", c, 22),
+        ("v3", "OSXSAVE", c, 27),
+    ];
+    let missing: Vec<_> = levels
+        .iter()
+        .filter(|(_, _, reg, bit)| reg & 1 << bit == 0)
+        .map(|(level, name, ..)| (*level, *name))
+        .collect();
+    assert_eq!(missing, []);
+}
+
 #[test]
 fn what_the_host_lacks_is_named_or_hidden() {
     let full = shown(model(&host()).unwrap(), 0);

@@ -1,5 +1,8 @@
 //! What can go wrong in what tests stand on, and who notices.
 carrick_wire::mistakes! {
+    /// A program has ended as it does on real Linux, and nobody looks at what it wrote.
+    OnlyTheEndIsCompared => ["carrick-ladder a_program_that_must_fail_fails"
+        says "that isn't what it did"];
     /// A drain list that belongs to the host thread. Whoever has the CPU next finds nothing on it.
     TheListIsTheThreads => ["carrick-ladder the_drain_list_follows_the_cpu"
         says "the list stayed with the thread"];

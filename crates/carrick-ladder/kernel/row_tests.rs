@@ -13,7 +13,7 @@ use carrick_kernel::{
     run_with,
 };
 use carrick_ladder::{
-    hoard::{ENOUGH, Hoard, SIZES},
+    hoard::{ENOUGH, Free, Hoard, SIZES},
     kernels::ROWS,
     meeting::Meeting,
     one_each::Cpu,
@@ -337,11 +337,11 @@ impl Row<'_, '_, '_> {
         // A frame for its space, one for each page of its stack, and one for the table that maps those.
         let frames = 1 + KernelStack::PAGES + 1;
         for few in 0..frames {
-            all.leave(self.at, few, Some(0), None);
+            all.leave(self.at, Free::Apart(few), Some(0), None);
             let failed = self.launch_or_fail();
             assert!(failed.is_some(), "with {few} frames it doesn't fail");
         }
-        all.leave(self.at, frames, Some(0), None);
+        all.leave(self.at, Free::Apart(frames), Some(0), None);
         assert_eq!(self.launch_or_fail(), None, "it needs no more");
 
         // The rest are pieces of the heap, of any size. One that is missing isn't missed if there is a frame
@@ -350,7 +350,7 @@ impl Row<'_, '_, '_> {
         for frames in [0, 1] {
             for size in 0..SIZES {
                 for few in 0..ENOUGH {
-                    all.leave(self.at, frames, Some(1), Some((size, few)));
+                    all.leave(self.at, Free::Apart(frames), Some(1), Some((size, few)));
                     places |= self.launch_or_fail().map_or(0, |place| 1 << place);
                 }
             }
@@ -802,8 +802,15 @@ impl Row<'_, '_, '_> {
     /// A kill, and its own exit.
     fn the_first_to_end_a_process_wins(&mut self) {
         for n in 0..rounds() {
+            // Or it would end at its first call.
+            self.give_turn_to(NOBODYS);
             let process = self.launch(Does::Calls);
             self.has_loaded(&process);
+            // It may have given way to us, and the kill would come before its first call. We keep our CPU, so it
+            // calls at the other one.
+            let here = Cpu::cpu().id.0;
+            RUNS_ON.store(here, Relaxed);
+            spin_until(|| RUNS_ON.load(Relaxed) != here);
             self.give_turn_to(0);
             loiter(n as i32 % 256 * 16);
             process.end(self.at, Kill::Asked);
@@ -817,7 +824,6 @@ impl Row<'_, '_, '_> {
             // It's over, and stays so.
             process.end(self.at, Kill::OutOfMemory);
             assert_eq!(self.end_of(&process), end, "it has ended twice");
-            self.give_turn_to(NOBODYS);
             round_done();
         }
     }
