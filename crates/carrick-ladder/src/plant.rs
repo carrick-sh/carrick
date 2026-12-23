@@ -1,4 +1,4 @@
-//! Plants the mistakes that our crates list, one at a time, and sees whether their tests notice.
+//! Plants the mistakes that our crates list, one in each run, and sees whether their tests notice.
 //!
 //! If a test doesn't, then it can't fail, or the hook has gone. Either way it's an error, and so is
 //! whatever else keeps a mistake from being tried. A test that fails for a reason of its own has noticed
