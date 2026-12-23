@@ -47,13 +47,11 @@ static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| {
 });
 
 #[cfg(target_os = "linux")]
-fn options() -> <Machine as Backend>::Options {
-    KvmOptions {
-        kick_signal: libc::SIGUSR1,
-    }
-}
+const OPTIONS: <Machine as Backend>::Options = KvmOptions {
+    kick_signal: libc::SIGUSR1,
+};
 #[cfg(target_os = "macos")]
-fn options() -> <Machine as Backend>::Options {}
+const OPTIONS: <Machine as Backend>::Options = ();
 
 /// One machine at a time: a Mac has one for each process, and each test wants its CPUs to itself.
 fn alone<R>(f: impl FnOnce() -> R) -> R {
@@ -62,7 +60,7 @@ fn alone<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 fn passes(test: &str, rounds: u32) -> End {
-    let end = alone(|| passes_of::<Machine>(MEMORY, &KERNEL, options(), test, 2, rounds));
+    let end = alone(|| passes_of::<Machine>(MEMORY, &KERNEL, OPTIONS, test, 2, rounds));
     println!("{test}: {end}");
     end
 }
@@ -74,7 +72,7 @@ fn freed_frames_are_never_read() {
 #[test]
 fn control_written_after_it_was_freed() {
     let test = "control_written_after_it_was_freed";
-    let end = alone(|| run_of::<Machine>(MEMORY, &KERNEL, options(), test, 1, 1));
+    let end = alone(|| run_of::<Machine>(MEMORY, &KERNEL, OPTIONS, test, 1, 1));
     assert_eq!(end.halt, HaltCode::FATAL, "{end}");
     let [crash] = &end.crashes[..] else {
         panic!("one CPU stops: {end}")

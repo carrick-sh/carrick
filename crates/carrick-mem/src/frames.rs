@@ -78,6 +78,10 @@ impl<S: Sys> Memory<S> {
         }
     }
     /// The same for what is too big for a stack, up to 2 MiB. It starts as zeros.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "an array of its own, not bytes that mean something"
+    )]
     pub fn keep_zeroed<T: Atomics + 'static, H: MaySleep>(
         &'static self,
         at: &mut At<'_, H>,
@@ -149,6 +153,10 @@ impl FreeFrames {
 impl<S: Sys> Frames<S> {
     /// # Safety
     /// As for [`Memory::new`].
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a table of our own, not bytes that mean something"
+    )]
     unsafe fn new(free: Range<Gpa>) -> Frames<S> {
         const PAGE64: u64 = PAGE as u64;
         let whole = free.start.0.is_multiple_of(PAGE64) && free.end.0.is_multiple_of(PAGE64);

@@ -104,6 +104,10 @@ impl<T, S: Sys> Default for Array<T, S> {
 }
 impl<T, S: Sys> Deref for Array<T, S> {
     type Target = [T];
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "an array of values, not bytes that mean something"
+    )]
     fn deref(&self) -> &[T] {
         // SAFETY: so many are values.
         unsafe { slice::from_raw_parts(self.first.as_ptr(), self.len) }

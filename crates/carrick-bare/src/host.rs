@@ -761,6 +761,7 @@ mod tests {
         let elf = tiny_elf();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_inner::<StuckVm>(
+                TESTS,
                 &elf,
                 (release.clone(), None),
                 TESTS[0].name,
@@ -784,6 +785,7 @@ mod tests {
         let elf = tiny_elf();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_inner::<StuckVm>(
+                TESTS,
                 &elf,
                 (release.clone(), Some(CpuId(1))),
                 TESTS[0].name,

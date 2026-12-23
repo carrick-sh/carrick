@@ -99,8 +99,7 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     // SAFETY: the runner made one for each CPU, on whole pages, and all their uses are atomic.
     let mine = unsafe { all.add(Cpu::cpu().id.0 as usize).as_ref() };
     let mut words = Words(mine, 0);
-    // What doesn't fit is left out.
-    if write!(words, "{info}").is_err() {}
+    let _ = write!(words, "{info}"); // what doesn't fit is left out
     mine.text_len.store(words.1 as u32, Release);
     Cpu::halt(HaltCode::FATAL)
 }

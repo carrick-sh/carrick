@@ -13,7 +13,6 @@ use carrick_wire::Count;
 use core::{
     array,
     ptr::{self, null_mut},
-    slice,
     sync::atomic::{
         AtomicPtr, AtomicU32, AtomicU64,
         Ordering::{Relaxed, SeqCst},
@@ -50,8 +49,8 @@ fn free_frames(cx: &mut Cx) -> usize {
     let mut all = Array::<Counted<OneEach>, OneEach>::new();
     all.reserve(&mut cx.at, 1 << 15)
         .expect("room for all of them");
-    while let Ok(frame) = memory().frames.take(&mut cx.at) {
-        words(&frame).fill(u64::MAX);
+    while let Ok(mut frame) = memory().frames.take(&mut cx.at) {
+        words(&mut frame).fill(u64::MAX);
         all.push(frame).ok().expect("there aren't that many")
     }
     let refused = long(cx, 2).is_err();
@@ -63,9 +62,14 @@ fn free_frames(cx: &mut Cx) -> usize {
 }
 
 /// The words of a frame that this CPU has to itself.
-fn words(frame: &Counted<OneEach>) -> &mut [u64] {
+fn words(frame: &mut Counted<OneEach>) -> &mut [u64; PAGE / 8] {
     // SAFETY: its only count is the caller's, and nothing maps it.
-    unsafe { slice::from_raw_parts_mut(Cpu::window(frame.frame()).cast().as_ptr(), PAGE / 8) }
+    unsafe { Cpu::window(frame.frame()).cast().as_mut() }
+}
+/// The same for a stack.
+fn stack_words(stack: &mut KernelStack) -> &mut [u64; KernelStack::LEN / 8] {
+    // SAFETY: the stack is the caller's, and nothing runs on it.
+    unsafe { stack.lowest().cast().as_mut() }
 }
 /// Every frame comes as zeros, though many had something else before. And while a CPU has one, nobody
 /// else writes there.
@@ -82,26 +86,26 @@ fn freed_frames_are_never_read(cx: &mut Cx) {
         let slot = cx.below(held.len());
         if let Some((frame, mark)) = held[slot].take() {
             // One count is enough to keep it.
-            let other = frame.clone();
+            let mut other = frame.clone();
             drop(frame);
             cx.drain();
-            let same = words(&other).iter().all(|&w| w == mark);
+            let same = words(&mut other).iter().all(|&w| w == mark);
             assert!(same, "somebody else wrote there");
         }
         // Some wait for the next drain point, and others don't.
         if cx.below(4) != 0 {
             cx.drain()
         }
-        let frame = memory()
+        let mut frame = memory()
             .frames
             .take(&mut cx.at)
             .expect("most frames are free");
         assert!(
-            words(&frame).iter().all(|&w| w == 0),
+            words(&mut frame).iter().all(|&w| w == 0),
             "a frame wasn't zeroed"
         );
         let mark = u64::from(round) << 8 | u64::from(cx.cpu.0) | 1 << 63;
-        words(&frame).fill(mark);
+        words(&mut frame).fill(mark);
         held[slot] = Some((frame, mark));
         cx.round_done();
     }
@@ -163,14 +167,15 @@ fn claim_to_be_free(cx: &mut Cx) {
         "a free frame has its link, at least"
     );
     for to in [copy, claims] {
-        words(held[to].as_ref().expect("ours")).copy_from_slice(model)
+        words(held[to].as_mut().expect("ours")).copy_from_slice(model)
     }
     held[goes] = None;
     cx.drain();
 
     // If they had joined, two would have the one that claims.
     let runs: [_; 8] = array::from_fn(|_| long(cx, 2).expect("room"));
-    let [copy, same] = [copy, claims].map(|i| words(held[i].as_ref().expect("ours")));
+    let two = held.get_disjoint_mut([copy, claims]).expect("two frames");
+    let [copy, same] = two.map(|frame| words(frame.as_mut().expect("ours")));
     let same = copy == same;
     let claims = Cpu::window(Frame(numbers[claims])).cast::<u64>();
     for mut run in runs {
@@ -189,15 +194,11 @@ fn claim_to_be_free(cx: &mut Cx) {
 /// There are never more stacks than were out at once, and no two threads have the same one.
 fn stacks_are_reused(cx: &mut Cx) {
     const HELD: usize = 3;
-    let words = |stack: &KernelStack| {
-        // SAFETY: the stack is ours, and nothing runs on it.
-        unsafe {
-            slice::from_raw_parts_mut(stack.lowest().cast::<u64>().as_ptr(), KernelStack::LEN / 8)
-        }
-    };
     if cx.cpu.0 == 0 {
-        let first = memory().stacks.take(&mut cx.at).expect("a stack");
-        let new = words(&first).iter().all(|&w| w == KernelStack::UNUSED);
+        let mut first = memory().stacks.take(&mut cx.at).expect("a stack");
+        let new = stack_words(&mut first)
+            .iter()
+            .all(|&w| w == KernelStack::UNUSED);
         assert!(new, "a new stack isn't filled");
         memory().stacks.give(&mut cx.at.lend(), first);
         // Four frames for each new one. The first page table covers these too.
@@ -216,21 +217,21 @@ fn stacks_are_reused(cx: &mut Cx) {
     let mut held: [Option<(KernelStack, u64)>; HELD] = [const { None }; HELD];
     for round in 0..cx.rounds() {
         let slot = cx.below(HELD);
-        if let Some((stack, mark)) = held[slot].take() {
+        if let Some((mut stack, mark)) = held[slot].take() {
             assert!(
-                words(&stack).iter().all(|&w| w == mark),
+                stack_words(&mut stack).iter().all(|&w| w == mark),
                 "two have this stack"
             );
             memory().stacks.give(&mut cx.at.lend(), stack);
         }
-        let stack = memory().stacks.take(&mut cx.at).expect("a stack");
+        let mut stack = memory().stacks.take(&mut cx.at).expect("a stack");
         let place = (0..most).find(|&place| Cpu::stack_at(place) == stack.lowest());
         assert!(
             place.is_some(),
             "a new stack was made, though one was spare"
         );
         let mark = u64::from(round) << 8 | u64::from(cx.cpu.0) | 1 << 63;
-        words(&stack).fill(mark);
+        stack_words(&mut stack).fill(mark);
         held[slot] = Some((stack, mark));
         cx.round_done();
     }
@@ -623,8 +624,8 @@ fn an_empty_space_gives_back_its_root(cx: &mut Cx) {
         spaces[1] = new(cx);
         cx.drain();
         // If a CPU still used the old table, it would now find this in it.
-        let frame = memory().frames.take(&mut cx.at).expect("a frame");
-        words(&frame).fill(u64::MAX);
+        let mut frame = memory().frames.take(&mut cx.at).expect("a frame");
+        words(&mut frame).fill(u64::MAX);
         assert!(
             !reads(PAGE * cx.below(1 << 20)),
             "an old table is still in use"

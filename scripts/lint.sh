@@ -28,12 +28,12 @@ cargo clippy --locked --workspace --all-targets --target aarch64-unknown-linux-g
 for cpu in "x86_64-unknown-none carrick-cpu-x86" "aarch64-unknown-none-softfloat carrick-cpu-arm64"; do
     set -- $cpu
     # Without `--no-deps`, because only this one switches on the leaves' `programs`.
-    cargo clippy --locked --target "$1" -p carrick-bare -- $tests
+    cargo clippy --locked --target "$1" -p carrick-bare -p carrick-ladder -- $tests
     cargo clippy --locked --no-deps --target "$1" -p carrick-wire -p carrick-elf -p carrick-sync -p carrick-arch -- $guest
     # A CPU's own tables are indexed by what the CPU says.
     cargo clippy --locked --no-deps --target "$1" -p "$2" -- $guest -A clippy::indexing_slicing
-    # T3a adds:  -p carrick-mem -- $guest -W clippy::disallowed_types     and T4a adds carrick-kernel to it.
-    # T3a also adds  -p carrick-ladder  beside carrick-bare, above.
+    cargo clippy --locked --no-deps --target "$1" -p carrick-mem -- $guest -W clippy::disallowed_types
+    # T4a adds carrick-kernel to that line.
     cargo clippy --locked --no-deps --target "$1" -p carrick-linux-abi -- $guest $door -W clippy::disallowed_types
     # 1.5b adds carrick-guest-linux to that line.
 done
