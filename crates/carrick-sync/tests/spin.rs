@@ -72,6 +72,9 @@ fn hold<U: AtomU64 + 'static>(lock: &SpinLock<Os<U>>, look: impl Fn(u32), f: imp
 const PATIENCE: u32 = SpinLock::<Os<AtomicU64>>::PATIENCE;
 
 /// A CPU that waits for long, gets in line and says its number. There the host stops it.
+///
+/// Every channel here belongs to the scope's closure. If a test fails, they close, so nobody waits for ever and the
+/// test can end.
 struct Stopped<'a> {
     comes: Sender<()>,
     in_line: Receiver<()>,
@@ -157,9 +160,9 @@ fn a_stopped_cpu_holds_nobody_up_twice() {
 #[test]
 fn whoever_has_waited_longest_goes_first() {
     let lock = &SpinLock::<Os>::new();
-    let (waits, has_waited) = channel();
-    let (opens, is_open) = channel();
     thread::scope(|s| {
+        let (waits, has_waited) = channel();
+        let (opens, is_open) = channel();
         let Stopped {
             comes,
             in_line,
@@ -203,9 +206,9 @@ fn whoever_has_waited_longest_goes_first() {
 #[test]
 fn whoever_still_waits_says_it_again() {
     let lock = &SpinLock::<Os>::new();
-    let (says, said) = channel();
-    let (go, goes) = channel::<()>();
     thread::scope(|s| {
+        let (says, said) = channel();
+        let (go, goes) = channel::<()>();
         let look = move |n| {
             if n >= PATIENCE {
                 _ = says.send(());
@@ -305,9 +308,9 @@ fn whoever_is_too_late_gets_in_line() {
 #[test]
 fn somebody_new_leaves_the_number_there() {
     let lock = &SpinLock::<Os<Scripted>>::new();
-    let (looks, has_looked) = channel();
-    let (opens, is_open) = channel();
     thread::scope(|s| {
+        let (looks, has_looked) = channel();
+        let (opens, is_open) = channel();
         let other = stopped(s, lock);
         SAYS_IT_TOO_LATE.set(Some((other.comes, other.in_line)));
         let mut new = None;
