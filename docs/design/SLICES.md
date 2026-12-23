@@ -894,7 +894,7 @@ pub struct FakeExtra(pub u64);                                        // each CP
 - **A switch leaves `Extra` as it is,** and so does a trap. The next program finds what the last one left there, until the kernel loads something else.
 - **A second has 24 million ticks,** so that nobody takes a tick for a nanosecond.
 - **`map_stack`** gives 16 KiB from an area beside RAM. The host thread doesn't run on it, so nothing wears the pattern off but the test that wants to, and `prepare_stack`, which leaves 96 bytes at the end as arm64 does.
-- **A user program is a list of `Step`s** of three words each. A first word below 2⁶³ is a system call, and the numbers above are the CPU's own. Every other time, `enter_user` comes back with `Pending` for nothing, as x86-64 does after a flush interrupt. Otherwise it looks at `pending` first. Then it reads the next step through the tables, from a page that must be executable, else it's a `PageFault` or `OutOfReach`. `Load` and `Store` fault as an instruction would. A step that isn't one is `Undefined`.
+- **A user program is a list of `Step`s** of three words each. A first word below 2⁶³ is a system call, and the numbers above are the CPU's own. Every third time, `enter_user` comes back with `Pending` for nothing, as x86-64 does after a flush interrupt. Otherwise it looks at `pending` first. Then it reads the next step through the tables, from a page that must be executable, else it's a `PageFault` or `OutOfReach`. `Load` and `Store` fault as an instruction would. A step that isn't one is `Undefined`.
 - **`write_user` and `user_u32`** need `Rights::write` to write, and stop at the first byte that is refused.
 
 ### 1.1b and 1.1e `carrick-mem`

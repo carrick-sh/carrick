@@ -56,6 +56,8 @@ pub struct Machine {
     /// For each frame that is a page table, what CPUs find in it.
     found: OnceLock<GuestRam>,
     spaces: Mutex<memory::Spaces>,
+    /// See [`FakeCpu::dawdle`].
+    dawdles: AtomicBool,
     started: Instant,
     cpus: Vec<One>,
     /// How many have done what [`Fake::run`] gave them.
@@ -127,6 +129,7 @@ impl Machine {
             code: OnceLock::new(),
             found: OnceLock::new(),
             spaces: Mutex::default(),
+            dawdles: AtomicBool::new(false),
             started: Instant::now(),
             cpus: (0..setup.cpus)
                 .map(|cpu| One {
@@ -438,6 +441,11 @@ impl FakeCpu {
     /// How many ticks a second has. It isn't one for each nanosecond, for a kernel that takes one for the other
     /// would be right only here.
     pub const HZ: u64 = 24_000_000;
+    /// From now on, every CPU stops for a moment between finding a program's page and using it. On a real one,
+    /// an interrupt of the host may come there.
+    pub fn dawdle() {
+        machine().dawdles.store(true, Relaxed)
+    }
     /// Another host thread has this CPU while `f` runs, and this one waits. Whatever belongs to the CPU is
     /// there too.
     pub fn on_another_thread<R: Send>(f: impl FnOnce() -> R + Send) -> R {
