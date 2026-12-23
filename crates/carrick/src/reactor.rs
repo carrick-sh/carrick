@@ -29,7 +29,7 @@ pub(crate) struct Near(PipeWriter);
 impl Near {
     /// And the end that is the embedder's.
     pub fn new() -> io::Result<(Near, PipeReader)> {
-        let (theirs, file) = io::pipe()?;
+        let (theirs, file) = new_pipe()?;
         if !wrong!(FullPipeStopsEverybody) {
             dont_block(&file)?;
         }
@@ -56,7 +56,7 @@ struct Errand {
 impl Reactor {
     pub fn start() -> io::Result<(Arc<Reactor>, JoinHandle<()>)> {
         let (asks, asked) = mpsc::channel();
-        let (woken, wake) = io::pipe()?;
+        let (woken, wake) = new_pipe()?;
         dont_block(&woken)?;
         let hurry = Arc::default();
         let desk = Desk {
@@ -186,6 +186,17 @@ pub(crate) fn refused(why: HostError) -> Reply {
     }
 }
 
+/// Nobody hears a signal if we write to it and its reader has gone.
+fn new_pipe() -> io::Result<(PipeReader, PipeWriter)> {
+    let (reader, writer) = io::pipe()?;
+    // On Linux the signal is for the thread that writes, and ours are deaf. On a Mac it's for the whole process.
+    #[cfg(target_os = "macos")]
+    // SAFETY: it sets a flag of a file that is open. Nobody else has this end.
+    if unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((reader, writer))
+}
 /// Our own descriptors only: whoever has the other end doesn't notice.
 pub(crate) fn dont_block(file: &impl AsRawFd) -> io::Result<()> {
     let file = file.as_raw_fd();
