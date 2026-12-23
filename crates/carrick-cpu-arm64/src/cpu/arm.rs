@@ -243,8 +243,8 @@ pub(super) fn start_flush(id: u64, first: u64, pages: usize) {
     }
 }
 pub(super) fn finish_flush() {
-    // SAFETY: only waits.
-    unsafe { asm!("dsb ish; isb") }
+    // EXPERIMENT (#4457, do not merge): barrier removed to test whether `flush_waits_for_readers`
+    // catches missing `dsb ish; isb` on Apple M4.
 }
 /// Makes `table` the program's half of the address space, on this CPU.
 ///
