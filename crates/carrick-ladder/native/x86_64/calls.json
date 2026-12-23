@@ -1,0 +1,16 @@
+{
+  "program": "calls",
+  "arch": "x86_64",
+  "program_sha256": "3ddeb768f0e5c3e2a52ccac6f99d9651be82339e92527bae548c81f9cce50fc7",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 0,
+  "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stdout": "",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

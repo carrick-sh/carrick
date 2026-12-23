@@ -1,0 +1,16 @@
+{
+  "program": "robustlist",
+  "arch": "x86_64",
+  "program_sha256": "b2c860a6bc6dba30cc0b2ab7d25607c6fa860e6f5c2fee6575209a9ed3c4f0a0",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 197,
+  "stdout_sha256": "23ac0d801e2dd7aebc3ec6591707cc9487cb8f684e25a01a2ab5e07232fdd614",
+  "stdout": "set_robust_list_badlen_einval=true\nset_robust_list_ok=true\nget_robust_list_null_len_efault=true\nget_robust_list_null_head_efault=true\nget_robust_list_unused_esrch=true\nget_robust_list_self_ok=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

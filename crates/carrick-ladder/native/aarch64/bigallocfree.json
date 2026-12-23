@@ -1,0 +1,16 @@
+{
+  "program": "bigallocfree",
+  "arch": "aarch64",
+  "program_sha256": "0a287912609f7a3ae52dd2372168d6eb944d88be732e583ba6bb068aa0adce8f",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 31,
+  "stdout_sha256": "201e4d1c2926583233d2cc3c589fba3af2499053e5dd91c8db20201115b3c13e",
+  "stdout": "bigalloc=loop-done\nbigalloc=OK\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

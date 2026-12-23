@@ -1,0 +1,16 @@
+{
+  "program": "rlimitroundtrip",
+  "arch": "x86_64",
+  "program_sha256": "6b654b9d12a8864b64cde71df2177ec6fd47b1c13ceb1af4bf3f3e8e0f82e08b",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 196,
+  "stdout_sha256": "c9830bfe192f0edb6339b827111326f7d6a5464faa04c7a2523c2e884df5661f",
+  "stdout": "core_set_ok=true\ncore_cur_roundtrips=true\ncore_max_roundtrips=true\nstack_set_ok=true\nstack_soft_roundtrips=true\ncore_unchanged_by_stack=true\ncore_cur_gt_max_einval=true\ncore_raise_hard_eperm=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

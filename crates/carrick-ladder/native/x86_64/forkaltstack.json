@@ -1,0 +1,16 @@
+{
+  "program": "forkaltstack",
+  "arch": "x86_64",
+  "program_sha256": "40f471898dabed8954c93143344f17c7769ea9e1a81a3dbe7d9b9ece1b42f5e9",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 79,
+  "stdout_sha256": "22d124f970c53b94c4d967aeb482b5647cd97a9fd4bd85cfb235f1d7c85ec3bf",
+  "stdout": "parent_set_altstack_ok=true\nchild_inherits_altstack=true\nchild_ended_well=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

@@ -16,7 +16,43 @@ env:
   GUEST_CRATES: -p carrick-wire -p carrick-elf -p carrick-sync -p carrick-arch -p carrick-mem -p carrick-kernel
 
 jobs:
+  # Documents alone can't break the code. So then only the job `documents` runs, and all others are skipped.
+  what:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      code: ${{ steps.files.outputs.code }}
+    steps:
+      # A renamed file counts under both names. No list, or one shorter than it should be, is an error.
+      - id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "$PULL/files?per_page=100" --jq '.[] | [.filename, .previous_filename // empty] | @tsv' > files
+          test "$(wc -l < files)" -eq "$(gh api "$PULL" --jq .changed_files)"
+          if [ ! -s files ] || tr '\t' '\n' < files | grep -vE '^(docs/.*|[A-Z]+)\.md$'; then code=true; else code=false; fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
+  # Every test that reads a document. If you write another one, name it here too.
+  documents:
+    needs: what
+    if: needs.what.outputs.code == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - run: cargo test --locked -p carrick-ladder --bin sort_probes
+
   checks:
+    needs: what
+    if: needs.what.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -61,6 +97,8 @@ jobs:
 
   # Plants each mistake that our crates list. The tests that it names must fail.
   mistakes:
+    needs: what
+    if: needs.what.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -84,6 +122,8 @@ jobs:
 
   # Undefined behaviour that no ordinary run can see, in both of Miri's models of who may use what.
   miri:
+    needs: what
+    if: needs.what.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -164,6 +204,8 @@ jobs:
   # The kernel that ships, whole, with a host, on CPUs that promise no more than a real one. The borrow rules would
   # take minutes for the table of slots alone, so they are off here. The job `miri` has them for the parts.
   miri-kernel:
+    needs: what
+    if: needs.what.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -189,6 +231,8 @@ jobs:
 
   # These are independent of each other, so they run side by side. Each one has its own machine.
   miri-jobs:
+    needs: what
+    if: needs.what.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -210,6 +254,8 @@ jobs:
 
   # Real Linux on real arm64: what its numbers are, and what it answers.
   native-arm64:
+    needs: what
+    if: needs.what.outputs.code == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:

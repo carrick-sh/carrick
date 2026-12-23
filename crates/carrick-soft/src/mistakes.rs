@@ -20,9 +20,11 @@ carrick_wire::mistakes! {
     StopWithoutFence => ["carrick-soft model::holds::a_cpu_comes_in_as_another_stops_it" says "Causality violation"] only_on "x86_64";
     SleepWithoutFence => ["carrick-soft model::holds::a_cpu_comes_in_as_another_stops_it" says "a thread sleeps for ever"] only_on "x86_64";
     WakeWithoutFence => ["carrick-soft model::holds::a_cpu_comes_in_as_another_stops_it" says "a thread sleeps for ever"] only_on "x86_64";
-    /// A locked access across two pages keeps out only other ones like it (bug 5 of #4397).
+    /// A locked access across two pages or two lines keeps out only other ones like it (bug 5 of #4397).
     LockStopsNobody => [
         "carrick-soft model::holds::a_cpu_comes_in_as_another_stops_it" says "Causality violation",
+        "carrick-soft-x86 line_vs_lock" says "an update across two lines was lost",
+        "carrick-soft-x86 line_vs_store" says "an update across two lines was lost",
         "carrick-soft-x86 split_vs_lock" says "an update across two pages was lost",
         "carrick-soft-x86 split_vs_store" says "an update across two pages was lost"] only_on "x86_64";
 
