@@ -49,6 +49,22 @@ jobs:
       # The bare guest has to link, not only type-check.
       - run: cargo build --locked --release --target aarch64-unknown-none-softfloat -p carrick-bare
 
+  # Plants each mistake that our crates list. The tests that it names must fail.
+  mistakes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Hosted runners have KVM, but only root may open it.
+      - run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - run: rustup toolchain install --no-self-update
+      - run: scripts/mistakes.sh
+
   # Real Linux on real arm64: what its numbers are, and what it answers.
   native-arm64:
     runs-on: ubuntu-24.04-arm
