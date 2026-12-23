@@ -88,6 +88,11 @@ impl Reactor {
         drop((&self.wake).write(&[0]));
     }
 }
+/// Spike: how many answers found so many bytes waiting: none, below 100, 1,000, 10,000, more.
+pub static SIZES: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+pub static SPIKE: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 struct Desk {
     asked: Receiver<Ask>,
     woken: PipeReader,
@@ -160,7 +165,29 @@ impl Line {
             } else {
                 return true;
             };
-            if let Some(Errand { reply, .. }) = self.errands.pop_front() {
+            if let Some(Errand { reply, from }) = self.errands.pop_front() {
+                if let Some(from) = &from {
+                    let size = match from.len() {
+                        0..=23 => 0,
+                        24..=99 => 1,
+                        100..=999 => 2,
+                        1000..=9999 => 3,
+                        _ => 4,
+                    };
+                    SIZES[size].fetch_add(1, Relaxed);
+                    if size == 0 && reply.spike_waiting() == 0 {
+                        SIZES[5].fetch_add(1, Relaxed);
+                    }
+                }
+                let waiting = reply.spike_waiting() as usize;
+                let kind = match waiting {
+                    0 => 0,
+                    1..=99 => 1,
+                    100..=999 => 2,
+                    1000..=9999 => 3,
+                    _ => 4,
+                };
+                SPIKE[kind].fetch_add(1, Relaxed);
                 reply.send(done);
             }
         }

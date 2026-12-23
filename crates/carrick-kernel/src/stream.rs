@@ -99,7 +99,14 @@ impl<S: Sys> Stream<S> {
         let into = unsafe { Racy::new(seen::<S::A>(room.at.0), len) };
         let copied = from.get(at, me, &into);
         let n = before - from.left();
-        out.with(at, |out, _| out.wrote(n));
+        let written = out.with(at, |out, _| {
+            out.wrote(n);
+            out.written
+        });
+        self.channel
+            .requests
+            .spike_slot(self.channel.id)
+            .spike_written(written);
         match copied {
             // Whoever asks for the rest hears of it.
             Err(_) if n > 0 => Ok(n),
@@ -192,7 +199,12 @@ impl<S: Sys> Channel<S> {
         reply: Reply,
     ) {
         this.out.with(at, |out, _| match half {
-            Half::Send => out.sent(slot, reply),
+            Half::Send => {
+                out.sent(slot, reply);
+                if out.queued() > 0 {
+                    crate::trace::count::<S>(carrick_wire::Count::UnknownCall)
+                }
+            }
             Half::Control => out.opened_or_closed(slot, reply),
             Half::Receive => todo!("slice 3: standard input"),
         })
@@ -381,6 +393,8 @@ impl<S: Sys> Observer<Outgoing<S>> for Channel<S> {
         let stream = this.id;
         match got {
             OutGot::ToSend(slot, from) => {
+                let end = this.out.with(at, |out, _| out.taken + u64::from(out.asked));
+                this.requests.spike_slot(stream).spike_asked(end);
                 Channel::start(this, at, Half::Send, slot, Request::Send { stream, from });
                 Channel::wait_to_send(this, at)
             }

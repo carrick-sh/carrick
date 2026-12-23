@@ -373,6 +373,10 @@ pub(crate) struct ReplyTo {
     reply: Reply,
 }
 impl ReplyTo {
+    /// Spike: how many bytes lie there already behind this request.
+    pub fn spike_waiting(&self) -> u32 {
+        self.wire.slot(self.slot).spike_waiting()
+    }
     pub fn send(mut self, reply: Reply) {
         self.reply = reply;
     }

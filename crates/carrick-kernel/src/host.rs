@@ -115,6 +115,9 @@ impl<S: Sys> Requests<S> {
     fn owner(&self, slot: SlotId) -> &AtomicPtr<()> {
         must(self.owners.0.get(index(slot.0.into())), NO_SLOT)
     }
+    pub(crate) fn spike_slot(&self, id: StreamId) -> &Slot {
+        self.slot(slots_of(index(id.0.into()))[1])
+    }
     fn slot(&self, slot: SlotId) -> &Slot {
         must(self.table.slots.get(index(slot.0.into())), NO_SLOT)
     }

@@ -181,6 +181,18 @@ pub struct Slot {
 pub struct BadSlot;
 
 impl Slot {
+    /// Spike: how far the stream was written, and how far this request goes.
+    pub fn spike_written(&self, n: u64) {
+        self._pad[0].store(low_half(n & 0xffff_ffff), Relaxed)
+    }
+    pub fn spike_asked(&self, n: u64) {
+        self._pad[1].store(low_half(n & 0xffff_ffff), Relaxed)
+    }
+    pub fn spike_waiting(&self) -> u32 {
+        self._pad[0]
+            .load(Relaxed)
+            .wrapping_sub(self._pad[1].load(Relaxed))
+    }
     /// Guest side. Writes every word, so nothing is left of an earlier request.
     pub fn ask(&self, request: &Request) {
         let words = request.words();

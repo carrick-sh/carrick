@@ -35,6 +35,22 @@ fn lines() {
         let counts = machine.shutdown_counted(Duration::ZERO).unwrap();
         let n = |what: Count| counts.kernel[what as usize];
         println!(
+            "bytes in a send (one line, <100, <1000, <10000, more; one line and nothing waiting): {:?}",
+            carrick::reactor::SIZES
+                .iter()
+                .map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed))
+                .collect::<Vec<_>>()
+        );
+        println!(
+            "waiting at the answer (0, <100, <1000, <10000, more): {:?}; again {}; writes from idle {}",
+            carrick::reactor::SPIKE
+                .iter()
+                .map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed))
+                .collect::<Vec<_>>(),
+            n(Count::UnknownCall),
+            n(Count::Request) - n(Count::UnknownCall),
+        );
+        println!(
             "{:.3} s, requests {}, kernel's doorbells {}, trips {}, replies {}, switches {}, wakes {}, flushes {}, stops {}, reads {reads}",
             took.as_secs_f64(),
             n(Count::Request),
