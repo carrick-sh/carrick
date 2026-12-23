@@ -33,6 +33,7 @@ fn again(name: &str) -> Option<Command> {
 }
 /// In that process. Nobody prints anything after the test, because there may be nobody who reads it.
 fn here(test: impl FnOnce() + Send + 'static) -> ! {
+    LazyLock::force(&KERNEL);
     let (goes, gone) = mpsc::channel::<()>();
     let test = thread::spawn(move || {
         let _goes = goes;
@@ -479,7 +480,6 @@ fn the_library_changes_nothing() {
         here(|| {
             // These are the first of their kind in this process, and may leave something behind.
             let to_others = left_to_others();
-            KERNEL.len();
             let (shared, open, before) = (Shared::now(), descriptors(), threads());
 
             let machine = machine();

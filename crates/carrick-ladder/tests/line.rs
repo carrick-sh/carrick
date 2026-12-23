@@ -26,6 +26,8 @@ const OURS: carrick_elf::Machine = if cfg!(target_arch = "x86_64") {
 /// Far longer than any test takes.
 const LIMIT: Duration = Duration::from_secs(30);
 fn alone(test: impl FnOnce() + Send + 'static) {
+    // A build that waits for another one isn't what the test is timed for.
+    LazyLock::force(&KERNEL);
     carrick_bare::alone(LIMIT, test)
 }
 fn machine() -> Machine {

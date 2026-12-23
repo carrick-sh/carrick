@@ -526,14 +526,16 @@ mod tests {
     use carrick_bare::peer::{COMMAND_LEN, Step, data};
     use carrick_machine::{CpuId, RAM_BASE};
     use carrick_wire::{MOST_BYTES, Offer, Racy, Request, Slot, Span, StreamId, bytes_of};
+    use std::sync::LazyLock;
 
     const RAM: u64 = 64 << 20;
     /// Far longer than any test takes.
     const LIMIT: Duration = Duration::from_secs(20);
 
+    static KERNEL: LazyLock<Vec<u8>> =
+        LazyLock::new(|| carrick_bare::build_kernel("carrick-bare", "peer"));
     fn builder() -> Builder {
-        let kernel = carrick_bare::build_kernel("carrick-bare", "peer");
-        Machine::builder(System::from_kernel_file(kernel)).memory(RAM)
+        Machine::builder(System::from_kernel_file(KERNEL.clone())).memory(RAM)
     }
     fn machine() -> Machine {
         builder().start(LIMIT).expect("a machine")
@@ -583,6 +585,8 @@ mod tests {
         }
     }
     fn alone(test: impl FnOnce() + Send + 'static) {
+        // A build that waits for another one isn't what the test is timed for.
+        LazyLock::force(&KERNEL);
         carrick_bare::alone(LIMIT, test)
     }
 

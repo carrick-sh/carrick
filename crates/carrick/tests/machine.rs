@@ -31,6 +31,8 @@ const RAM_END: u64 = carrick_machine::RAM_BASE.0 + RAM;
 const LIMIT: Duration = Duration::from_secs(20);
 
 fn alone(test: impl FnOnce() + Send + 'static) {
+    // A build that waits for another one isn't what the test is timed for.
+    LazyLock::force(&KERNEL);
     carrick_bare::alone(LIMIT, test)
 }
 fn machine() -> Machine {
@@ -607,12 +609,14 @@ fn a_cpu_without_a_thread_is_an_error() {
         nothing_is_left("without a thread");
         return;
     }
+    // Before the other one's time begins.
+    let kernel = LazyLock::force(&KERNEL);
     let mut child = Command::new(std::env::current_exe().unwrap());
     child.args(["--exact", NAME, "--nocapture"]);
     child.env(NO_THREADS, none).stdin(Stdio::piped());
     child.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = child.spawn().unwrap();
-    child.stdin.take().unwrap().write_all(&KERNEL).unwrap();
+    child.stdin.take().unwrap().write_all(kernel).unwrap();
     let child = child.wait_with_output().unwrap();
     let words = String::from_utf8_lossy(&child.stdout);
     let good = child.status.success() && words.contains("1 passed");
@@ -741,8 +745,11 @@ fn giving_up_ends_every_wait() {
                 Err(ShutdownError::Failed(why)) => why,
                 other => panic!("it stopped: {other:?}"),
             });
-            // Some of them wait already, and some come later.
-            (0..10 * round).for_each(|_| thread::yield_now());
+            // Some of them wait already, and some come later. On a busy host, a yield could take far longer.
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_micros(20) * round {
+                std::hint::spin_loop();
+            }
             let own = machine.give_up();
             nothing_is_left("after giving up");
             let [runs, waits, stops] = [runs, waits, stops].map(|other| other.join().unwrap());
