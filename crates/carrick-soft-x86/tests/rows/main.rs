@@ -4,9 +4,11 @@
 //! - **A row counts how often its CPUs met,** and wants to see so many meetings. If they never ran at the same
 //!   moment, it has shown nothing.
 //! - **Each row runs twice:** by itself, and under `loaded` beside twice as many busy threads as there are CPUs.
-//! - **No two CPUs of a row share a core.** Each has a share of the host's cores for itself.
-//! - **With too few cores there is no race.** The CPUs run in turns then, so a row only checks its answers. It says so
-//!   on the terminal, even if it passes: "NO RACE TRIED". `first_run` and `second_run` need three cores, the others two.
+//! - **No two CPUs of a row share one of the host's.** Each has a share of them for itself. The host's CPUs are the logical
+//!   ones that Linux counts, so two of them may be threads of one core.
+//! - **If the host has too few CPUs there is no race.** The row's CPUs run in turns then, so it only checks its answers. It
+//!   says so on the terminal, even if it passes: "NO RACE TRIED". `first_run` and `second_run` need three, the others two.
+//!   In CI, where `CI` is set, such a row fails: nobody reads the terminal there.
 //! - **A row that hangs is over in seconds,** and says how far each CPU got.
 //! - **Two rows must go wrong:** `inc_plain` and `sb_plain`. They show that this machine really runs two CPUs at
 //!   once, and that a loss would be seen.
@@ -97,7 +99,7 @@ impl Row {
             (true, 1 | 2) => 8,
             (true, _) => 40,
         };
-        // With fewer cores than CPUs they run in turns, and each time that one waits for another costs a time slice.
+        // If the host has fewer CPUs than the row they run in turns, and each time that one waits for another costs a time slice.
         // No race shows then, and they needn't meet. Every answer must be right all the same.
         let needs = self.cpus.len().max(2);
         let turns = host < needs;
@@ -106,9 +108,14 @@ impl Row {
             let name = if loaded { "loaded::" } else { "" }.to_owned() + self.name;
             let said = writeln!(
                 std::io::stderr(),
-                "NO RACE TRIED: {name} needs {needs} cores and this host has {host}. Its CPUs ran in turns."
+                "NO RACE TRIED: {name} needs {needs} logical CPUs and this host has {host}. Its CPUs run in turns."
             );
             said.expect("a green row that has shown nothing must say so");
+            let ci = std::env::var_os("CI").is_some();
+            assert!(
+                !ci,
+                "{name} can't race here, and in CI it must: it needs {needs} logical CPUs, not {host}"
+            );
         }
         let (rounds, want) = match turns {
             true => (TURNS, 0),
@@ -197,7 +204,7 @@ macro_rules! rows {
 const N: u32 = 10_000;
 /// And of those where it hides between two instructions of the host.
 const MANY: u32 = 250_000;
-/// And of all of them, if the host has too few cores for a race.
+/// And of all of them, if the host has too few CPUs for a race.
 const TURNS: u32 = 100;
 rows! {
     // Code that changes. Intel's manual, volume 3A, "Handling Self- and Cross-Modifying Code".
