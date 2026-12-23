@@ -221,7 +221,8 @@ pub fn a_right_goes_everywhere(cx: &mut Cx) {
         flush_once(cx)
     }
 }
-/// It costs one flush, however many pages there are, and none if no CPU can remember anything.
+/// It costs one flush, however many pages there are, and none if no CPU can remember anything. And this
+/// CPU, which has just used them all, does in each of them as the new rights say.
 fn flush_once(cx: &mut Cx) {
     let space = Active::own(cx);
     let at = map(cx, &space, None, MANY, WRITE).expect("room");
@@ -243,6 +244,13 @@ fn flush_once(cx: &mut Cx) {
             flushes,
             "flushes, once the rights are {to:?}"
         );
+        for page in 0..MANY {
+            let at = at.get() + (page * PAGE) as u64;
+            let reads = get(cx, &space, at, &mut [0]).is_ok();
+            let writes = put(cx, &space, at, &mut [1]).is_ok();
+            let may = (to.is_some(), to.is_some_and(|to| to.write));
+            assert_eq!((reads, writes), may, "page {page}, with {to:?}");
+        }
     }
 }
 /// A CPU that has just read there may write as soon as `protect` returns.
@@ -299,7 +307,19 @@ pub fn a_space_gives_back_every_frame(cx: &mut Cx) {
         cx.round_done();
     }
     if cx.cpu.0 == 0 {
+        find_the_lowest_gap(cx);
         run_out_of_memory(cx)
+    }
+}
+/// The lowest place that is large enough, and it may lie between two others.
+fn find_the_lowest_gap(cx: &mut Cx) {
+    let space = Active::own(cx);
+    let place = |page: usize| va((1 << 16) + (page * PAGE) as u64);
+    for (first, pages) in [(2, 1), (6, 3)] {
+        map(cx, &space, Some(place(first)), pages, WRITE).expect("room");
+    }
+    for (pages, first) in [(4, 9), (3, 3), (2, 0), (1, 13)] {
+        assert_eq!(map(cx, &space, None, pages, WRITE), Ok(place(first)));
     }
 }
 /// `map` takes pages, then room for the list, then page tables. Wherever it runs out, it gives back
