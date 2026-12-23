@@ -1402,6 +1402,7 @@ fn a_program_may_take_small_numbers_for_zero() {
 }
 
 const FSGSBASE: u64 = 1 << 16;
+const UNUSABLE: u32 = SoftSegment::UNUSABLE_BIT;
 
 /// Runs one instruction at `rip`, in the kernel or in a program. The code page is the same.
 fn step_at(cpu: &mut SoftCpu, mem: &mut Cpl0TestMemory, cpl: u8, rip: u64) -> SoftCpuExit {
@@ -1480,4 +1481,445 @@ fn fs_and_gs_have_bases_that_instructions_read_and_write() {
         assert_eq!(exit, SoftCpuExit::Exception(gp(at, 0)));
         assert_eq!(cpu.context().gs_base(), DATA_VA);
     }
+}
+
+/// An LDT has a descriptor in the GDT, and it has segments of its own.
+#[test]
+fn lldt_loads_what_the_gdt_says_of_an_ldt() {
+    // lldt ax; lldt [rbx]; mov ds, ecx
+    let code = b"\x0f\x00\xd0\x0f\x00\x13\x8e\xd9";
+    let (mut cpu, mut mem, data) = setup_cpl0_cpu(code, Box::new(GuestCpuidView::default()));
+    cpu.context_mut().gdtr = DescriptorTablePtr::new(0x37, DATA_VA + 0x100);
+    cpu.context_mut().gpr[reg::RBX] = DATA_VA;
+    let (entry, table) = (data.raw() + 0x100 + 0x28, DATA_VA + 0x400);
+    // A selector that isn't in the GDT, or behind its end.
+    for sel in [0x2cu16, 0x30, 0x38, 0x3b] {
+        step_rax_gp(&mut cpu, &mut mem, CODE_VA, sel.into(), u32::from(sel & !3));
+    }
+    let gp28 = gp(CODE_VA, 0x28);
+    for (desc, exc) in [
+        (tss64(table, 0xf, 0x9, false, true, 0), gp28), // a TSS
+        (tss64(table, 0xf, 0x2, true, true, 0), gp28),  // a data segment
+        (tss64(table, 0xf, 0x2, false, true, 1), gp28), // the upper half says that it has a type, too
+        (tss64(NON_CANON, 0xf, 0x2, false, true, 0), gp28),
+        (tss64(table, 0xf, 0x2, false, false, 0), np(CODE_VA, 0x28)),
+    ] {
+        mem.write_gpa(entry, &desc);
+        cpu.context_mut().rip = CODE_VA;
+        cpu.context_mut().gpr[reg::RAX] = 0x28;
+        step_exc(&mut cpu, &mut mem, exc);
+    }
+    // Entry 0 of an LDT is as good as any.
+    let segment = 0x00cf_f200_0000_ffffu64;
+    mem.write_gpa(data.raw() + 0x400, &segment.to_le_bytes());
+    let ldt = tss64(table, 0xf, 0x2, false, true, 0);
+    mem.write_gpa(entry, &ldt);
+    mem.write_gpa(data.raw(), &0x28u16.to_le_bytes());
+    cpu.context_mut().rip = CODE_VA + 3;
+    step_ok(&mut cpu, &mut mem, CODE_VA + 6);
+    let ldtr = cpu.context().ldtr;
+    assert_eq!((ldtr.selector, ldtr.base, ldtr.limit), (0x28, table, 0xf));
+    assert_eq!(mem.read_gpa(entry, 16), ldt, "nobody marks an LDT as busy");
+    cpu.context_mut().gpr[reg::RCX] = 7;
+    step_ok(&mut cpu, &mut mem, CODE_VA + 8);
+    let ds = cpu.context().ds;
+    assert_eq!((ds.selector, ds.limit, ds.ar), (7, 0xffff_ffff, 0xc0f3));
+    assert_eq!(
+        mem.read_u64(data.raw() + 0x400),
+        segment | 1 << 40,
+        "accessed"
+    );
+    // With a null selector there is no LDT any more. Its bits 0 and 1 don't matter.
+    for null in [0, 3] {
+        step_ok_at(&mut cpu, &mut mem, CODE_VA, null, 3);
+        assert_ne!(cpu.context().ldtr.ar & UNUSABLE, 0);
+        cpu.context_mut().rip = CODE_VA + 6;
+        step_exc(&mut cpu, &mut mem, gp(CODE_VA + 6, 4));
+    }
+    assert_cpl3_exc(b"\x0f\x00\xd0", 0, gp(USER_CODE_VA, 0));
+}
+
+/// As [`step_rax_gp`], for what goes well and is `len` bytes long.
+fn step_ok_at(cpu: &mut SoftCpu, mem: &mut Cpl0TestMemory, rip: u64, rax: u64, len: u64) {
+    cpu.context_mut().rip = rip;
+    cpu.context_mut().gpr[reg::RAX] = rax;
+    step_ok(cpu, mem, rip + len);
+}
+
+/// The kernel's entry loads every segment register. A program may as well, and before this it could stop the machine with
+/// two bytes.
+#[test]
+fn a_segment_register_takes_what_its_descriptor_allows() {
+    // Each at its number times 4: mov ss, eax; mov ds, eax; mov es, eax; mov fs, eax; mov gs, eax; mov cs, eax
+    let code = b"\x8e\xd0\xf4\xf4\x8e\xd8\xf4\xf4\x8e\xc0\xf4\xf4\x8e\xe0\xf4\xf4\x8e\xe8\xf4\xf4\x8e\xc8\xf4\xf4";
+    const SS: u64 = 0;
+    const FS: u64 = 12;
+    const GS: u64 = 16;
+    const CS: u64 = 20;
+    let (mut cpu, mut mem, data) = setup_cpl0_cpu(code, Box::new(GuestCpuidView::default()));
+    let user = mem.map_page(USER_CODE_VA, Perms::USER_RX);
+    mem.write_gpa(user.raw(), code);
+    // Base 0x12345678, limit 0xabcde, 32 bits. Behind the first five: as each name says.
+    let segment = |access: u64| 0x1250_0034_5678_bcdeu64 | 0xa << 48 | access << 40;
+    let table = [
+        GDT[0],
+        GDT[1],
+        GDT[2],
+        GDT[3],
+        GDT[4],
+        segment(0xf2), // 0x28: a program's, writable, never used
+        segment(0x72), // 0x30: the same, but not present
+        segment(0xf0), // 0x38: a program's, only to read
+        segment(0xf8), // 0x40: a program's code that nobody may read
+        segment(0xfa), // 0x48: a program's code, readable
+        segment(0x9e), // 0x50: the kernel's code, readable and conforming
+        segment(0x92), // 0x58: the kernel's, writable
+        segment(0x82), // 0x60: an LDT
+        segment(0x12), // 0x68: the kernel's, writable, but not present
+    ];
+    let bytes: Vec<u8> = table.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let limit = (bytes.len() - 1) as u16;
+    cpu.context_mut().gdtr = DescriptorTablePtr::new(limit, DATA_VA);
+    let gp_ = |err| Some((13, err));
+    let (np_, ss_) = (|err| Some((11, err)), |err| Some((12, err)));
+    let all = [4, 8, FS, GS];
+    /// Which instructions, at which CPL, with which selector, and the fault.
+    type Load<'a> = (&'a [u64], u8, u16, Option<(u8, u32)>);
+    let cases: &[Load] = &[
+        (&all, 0, 0, None),
+        (&all, 3, 0, None),
+        (&all, 3, 3, None),
+        (&all, 3, 0x2b, None),
+        (&all, 0, 0x2b, None),
+        (&all, 0, 0x28, None),
+        (&all, 3, 0x33, np_(0x30)),
+        (&all, 3, 0x3b, None),
+        (&all, 3, 0x43, gp_(0x40)),
+        (&all, 3, 0x4b, None),
+        // Everybody may read conforming code.
+        (&all, 3, 0x53, None),
+        (&all, 3, 0x58, gp_(0x58)),
+        (&all, 0, 0x5b, gp_(0x58)),
+        (&all, 0, 0x58, None),
+        (&all, 0, 0x60, gp_(0x60)),
+        (&all, 0, 0x70, gp_(0x70)),
+        (&all, 0, 0x2c, gp_(0x2c)), // there is no LDT
+        (&[SS], 0, 0, None),
+        (&[SS], 0, 3, gp_(0)),
+        (&[SS], 3, 3, gp_(0)),
+        (&[SS], 3, 0x2b, None),
+        (&[SS], 3, 0x28, gp_(0x28)),
+        (&[SS], 0, 0x28, gp_(0x28)),
+        (&[SS], 3, 0x3b, gp_(0x38)),
+        (&[SS], 3, 0x4b, gp_(0x48)),
+        (&[SS], 3, 0x33, ss_(0x30)),
+        (&[SS], 0, 0x58, None),
+        (&[SS], 0, 0x68, ss_(0x68)),
+    ];
+    for &(registers, cpl, sel, wrong) in cases {
+        for &which in registers {
+            let what = format!("{which} from {sel:#x}, CPL {cpl}");
+            mem.write_gpa(data.raw(), &bytes);
+            let at = if cpl == 0 { CODE_VA } else { USER_CODE_VA } + which;
+            let ctx = cpu.context_mut();
+            for base in [MSR_IA32_FS_BASE, MSR_IA32_GS_BASE] {
+                ctx.write_msr(base, DATA_VA, MsrCapabilities::default())
+                    .unwrap();
+            }
+            // Only 16 bits of the register count.
+            ctx.gpr[reg::RAX] = 0xffff_ffff_ffff_0000 | u64::from(sel);
+            ctx.interrupt_shadow = false;
+            let exit = step_at(&mut cpu, &mut mem, cpl, at);
+            let ctx = cpu.context();
+            let entry = u64::from(sel & !7);
+            let now = (entry < bytes.len() as u64).then(|| mem.read_u64(data.raw() + entry));
+            let before = table.get(usize::from(sel >> 3)).copied();
+            if let Some((vector, err)) = wrong {
+                let SoftCpuExit::Exception(e) = exit else {
+                    panic!("{what}: {exit:?}");
+                };
+                assert_eq!(
+                    (e.vector as u8, e.error_code, e.rip),
+                    (vector, Some(err), at),
+                    "{what}"
+                );
+                assert_eq!(now, before, "{what}: a fault marks nothing");
+                assert_eq!(ctx.fs_base(), DATA_VA, "{what}");
+                continue;
+            }
+            assert_eq!(exit, SoftCpuExit::Continue { next_rip: at + 2 }, "{what}");
+            let got = [ctx.ss, ctx.ds, ctx.es, ctx.fs, ctx.gs][which as usize / 4];
+            assert_eq!(got.selector, sel, "{what}");
+            // No interrupt comes between this and the next instruction, which loads RSP.
+            assert_eq!(ctx.interrupt_shadow, which == SS, "{what}");
+            let base = if sel & !3 == 0 { 0 } else { 0x1234_5678 };
+            if sel & !3 == 0 {
+                assert_ne!(got.ar & UNUSABLE, 0, "{what}");
+            } else {
+                assert_eq!((got.base, got.limit), (base, 0xa_bcde), "{what}");
+                assert_eq!(
+                    now,
+                    before.map(|d| d | 1 << 40),
+                    "{what}: it's marked as used"
+                );
+            }
+            let bases = [(FS, ctx.fs_base()), (GS, ctx.gs_base())];
+            for (register, is) in bases {
+                assert_eq!(is, if which == register { base } else { DATA_VA }, "{what}");
+            }
+        }
+    }
+    assert_eq!(
+        step_at(&mut cpu, &mut mem, 0, CODE_VA + CS),
+        SoftCpuExit::Exception(ud(CODE_VA + CS)),
+        "nobody loads CS like this"
+    );
+}
+
+/// `MOV` from a segment register writes 16 bits into memory, and a whole register of 32 or 64 bits.
+#[test]
+fn a_program_may_read_segment_registers() {
+    // mov [rbx], cs; mov eax, ds; mov rcx, ss; mov dx, fs; mov [rbx + 2], gs; mov r9d, es
+    let code = b"\x8c\x0b\x8c\xd8\x48\x8c\xd1\x66\x8c\xe2\x8c\x6b\x02\x41\x8c\xc1";
+    let (mut cpu, mut mem, _) = setup_cpl0_cpu(b"\xf4", Box::new(GuestCpuidView::default()));
+    let user = mem.map_page(USER_CODE_VA, Perms::USER_RX);
+    mem.write_gpa(user.raw(), code);
+    let data = mem.map_page(USER_CODE_VA + 0x1000, Perms::USER_RW);
+    let all = u64::MAX;
+    mem.write_gpa(data.raw(), &all.to_le_bytes());
+    let ctx = cpu.context_mut();
+    enter_cpl3(ctx, USER_CODE_VA);
+    ctx.gpr = [all; 16];
+    ctx.gpr[reg::RBX] = USER_CODE_VA + 0x1000;
+    (ctx.ds.selector, ctx.es.selector) = (0x11, 0x22);
+    (ctx.fs.selector, ctx.gs.selector) = (0x33, 0x44);
+    let mut at = USER_CODE_VA;
+    for len in [2, 2, 3, 3, 3, 3] {
+        at += len;
+        step_ok(&mut cpu, &mut mem, at);
+    }
+    let gpr = &cpu.context().gpr;
+    assert_eq!(gpr[reg::RAX], 0x11);
+    assert_eq!(gpr[reg::RCX], 0x1b);
+    assert_eq!(gpr[reg::RDX], all << 16 | 0x33);
+    assert_eq!(gpr[reg::R9], 0x22);
+    assert_eq!(mem.read_u64(data.raw()), all << 32 | 0x44 << 16 | 0x23);
+}
+
+/// What `LAR`, `LSL`, `VERR` and `VERW` say of a segment, and nothing if ZF is 0. The tables were measured on a Ryzen 9
+/// 7950X3D: with `modify_ldt` for the segments of a program, for limits in bytes and in pages.
+#[test]
+fn a_program_may_ask_what_it_can_do_with_a_segment() {
+    // lar eax, edx; lsl ecx, edx; verr dx; verw dx
+    let code = b"\x0f\x02\xc2\x0f\x03\xca\x0f\x00\xe2\x0f\x00\xea";
+    let (mut cpu, mut mem, data) = setup_cpl0_cpu(code, Box::new(GuestCpuidView::default()));
+    let user = mem.map_page(USER_CODE_VA, Perms::USER_RX);
+    mem.write_gpa(user.raw(), code);
+    // The LDT: base 0x12345000, limit 0xabcde, and the other bits from `LAR`.
+    let measured: [(u32, u32, [bool; 2]); 24] = [
+        (0x5af300, 0x000a_bcde, [true, true]),
+        (0x5a7300, 0x000a_bcde, [true, true]),
+        (0xdaf300, 0xabcd_efff, [true, true]),
+        (0xda7300, 0xabcd_efff, [true, true]),
+        (0x5af100, 0x000a_bcde, [true, false]),
+        (0x5a7100, 0x000a_bcde, [true, false]),
+        (0xdaf100, 0xabcd_efff, [true, false]),
+        (0xda7100, 0xabcd_efff, [true, false]),
+        (0x5af700, 0x000a_bcde, [true, true]),
+        (0x5a7700, 0x000a_bcde, [true, true]),
+        (0xdaf700, 0xabcd_efff, [true, true]),
+        (0xda7700, 0xabcd_efff, [true, true]),
+        (0x5af500, 0x000a_bcde, [true, false]),
+        (0xda7500, 0xabcd_efff, [true, false]),
+        (0x5afb00, 0x000a_bcde, [true, false]),
+        (0x5a7b00, 0x000a_bcde, [true, false]),
+        (0xdafb00, 0xabcd_efff, [true, false]),
+        (0xda7b00, 0xabcd_efff, [true, false]),
+        (0x5af900, 0x000a_bcde, [false, false]),
+        (0xda7900, 0xabcd_efff, [false, false]),
+        (0x5a7f00, 0x000a_bcde, [true, false]),
+        (0xda7f00, 0xabcd_efff, [true, false]),
+        (0x5a7d00, 0x000a_bcde, [false, false]),
+        (0xda7d00, 0xabcd_efff, [false, false]),
+    ];
+    for (i, (lar, ..)) in measured.iter().enumerate() {
+        let desc = 0x1200_0034_5000_bcdeu64 | u64::from(*lar) << 32;
+        mem.write_gpa(data.raw() + 0x400 + 8 * i as u64, &desc.to_le_bytes());
+    }
+    let mut ask = |cpl: u8, sel: u16| {
+        let at = if cpl == 0 { CODE_VA } else { USER_CODE_VA };
+        cpu.context_mut().gdtr = DescriptorTablePtr::new(0x7f, DATA_VA);
+        cpu.context_mut().ldtr = SoftSegment {
+            selector: 0x50,
+            base: DATA_VA + 0x400,
+            limit: 8 * 24 - 1,
+            ar: 0x82,
+        };
+        let mut said = [0; 4];
+        for (i, said) in said.iter_mut().enumerate() {
+            let ctx = cpu.context_mut();
+            (ctx.gpr[reg::RAX], ctx.gpr[reg::RCX]) = (u64::MAX, u64::MAX);
+            ctx.gpr[reg::RDX] = 0xffff_0000 | u64::from(sel);
+            // Every other flag stays, and ZF is whatever it isn't.
+            ctx.rflags = 0x897 | u64::from(cpl == 0) << 6;
+            let next = at + 3 * i as u64;
+            let exit = step_at(&mut cpu, &mut mem, cpl, next);
+            assert_eq!(exit, SoftCpuExit::Continue { next_rip: next + 3 });
+            let ctx = cpu.context();
+            assert_eq!(ctx.rflags & !0x40, 0x897, "only ZF changes");
+            let yes = ctx.rflags & 0x40 != 0;
+            let value = [ctx.gpr[reg::RAX], ctx.gpr[reg::RCX], u64::MAX, u64::MAX][i];
+            if !yes || i > 1 {
+                assert_eq!(value, u64::MAX, "it has no answer, and it left one");
+            }
+            *said = match (yes, i) {
+                (false, _) => 0,
+                (true, 0 | 1) => value,
+                (true, _) => 1,
+            };
+        }
+        said
+    };
+    for (i, &(lar, lsl, [read, write])) in measured.iter().enumerate() {
+        for (cpl, rpl) in [(3, 3), (3, 0), (0, 3), (0, 0)] {
+            let want = [lar.into(), lsl.into(), read.into(), write.into()];
+            assert_eq!(ask(cpl, (i << 3) as u16 | 4 | rpl), want, "entry {i}");
+        }
+    }
+    // The GDT: what the manual says, since only a kernel could ask a CPU.
+    let gdt = [
+        GDT[0],
+        0x00af_9b00_0000_ffff, // 0x08: the kernel's code, 4 GiB
+        0x00cf_9300_0000_ffff, // 0x10: the kernel's data
+        0x00cf_9f00_0000_ffff, // 0x18: the kernel's code, conforming
+        0x0000_8200_0000_0067, // 0x20: an LDT
+        0,
+        0x0000_8900_0000_0067, // 0x30: a TSS
+        0,
+        0x0000_8b00_0000_0067, // 0x40: a busy one
+        0,
+        0x0000_8c00_0008_0067, // 0x50: a call gate
+        0,
+        0x0000_8e00_0008_0067, // 0x60: an interrupt gate, which never lies here
+        0x0000_8f00_0008_0067, // 0x68: a trap gate
+        0x0000_8200_0000_0067, // 0x70: an LDT whose upper half has a type
+        0x0000_0100_0000_0000,
+    ];
+    let bytes: Vec<u8> = gdt.iter().flat_map(|w| u64::to_le_bytes(*w)).collect();
+    mem.write_gpa(data.raw(), &bytes);
+    let mut ask = |cpl: u8, sel: u16| {
+        let at = if cpl == 0 { CODE_VA } else { USER_CODE_VA };
+        cpu.context_mut().gdtr = DescriptorTablePtr::new(0x7f, DATA_VA);
+        [0, 1, 2, 3].map(|i| {
+            let ctx = cpu.context_mut();
+            (ctx.gpr[reg::RAX], ctx.gpr[reg::RCX]) = (1, 1);
+            ctx.gpr[reg::RDX] = sel.into();
+            let exit = step_at(&mut cpu, &mut mem, cpl, at + 3 * i);
+            assert_eq!(
+                exit,
+                SoftCpuExit::Continue {
+                    next_rip: at + 3 * i + 3
+                }
+            );
+            let ctx = cpu.context();
+            let yes = ctx.rflags & 0x40 != 0;
+            let value = [ctx.gpr[reg::RAX], ctx.gpr[reg::RCX], 1, 1][i as usize];
+            if yes { value } else { 0 }
+        })
+    };
+    let (all, none) = (0xffff_ffff, [0; 4]);
+    for (sel, kernel) in [
+        (0u16, none),
+        (0x08, [0xaf_9b00, all, 1, 0]),
+        (0x10, [0xcf_9300, all, 1, 1]),
+        (0x18, [0xcf_9f00, all, 1, 0]),
+        (0x20, [0x8200, 0x67, 0, 0]),
+        (0x28, none),
+        (0x30, [0x8900, 0x67, 0, 0]),
+        (0x40, [0x8b00, 0x67, 0, 0]),
+        (0x50, [0x8c00, 0, 0, 0]),
+        (0x60, none),
+        (0x68, none),
+        (0x70, [0x8200, 0, 0, 0]),
+        (0x80, none), // behind the end
+        (0xfff8, none),
+    ] {
+        assert_eq!(ask(0, sel), kernel, "{sel:#x} for the kernel");
+        // Whatever is the kernel's, a program can't see, but for conforming code. Nor can the kernel for a program.
+        let program = if sel == 0x18 { kernel } else { none };
+        assert_eq!(ask(3, sel | 3), program, "{sel:#x} for a program");
+        assert_eq!(
+            ask(0, sel | 3),
+            program,
+            "{sel:#x} for a program, by the kernel"
+        );
+    }
+}
+
+/// The selector may lie in memory, and then its page may be missing.
+#[test]
+fn a_selector_in_memory_is_two_bytes() {
+    // lar eax, [rbx]; lar cx, dx; lsl rsi, [rbx]; verr [rbx]; mov ds, [rbx]
+    let code = b"\x0f\x02\x03\x66\x0f\x02\xca\x48\x0f\x03\x33\x0f\x00\x23\x8e\x1b";
+    let (mut cpu, mut mem, data) = setup_cpl0_cpu(code, Box::new(GuestCpuidView::default()));
+    let bytes: Vec<u8> = GDT.iter().flat_map(|w| w.to_le_bytes()).collect();
+    mem.write_gpa(data.raw() + 0x100, &bytes);
+    cpu.context_mut().gdtr = DescriptorTablePtr::new(0x27, DATA_VA + 0x100);
+    // The page ends behind it.
+    mem.write_gpa(data.raw() + 0xffe, &0x10u16.to_le_bytes());
+    let ctx = cpu.context_mut();
+    ctx.gpr[reg::RBX] = DATA_VA + 0xffe;
+    ctx.gpr[reg::RCX] = u64::MAX;
+    ctx.gpr[reg::RSI] = u64::MAX;
+    ctx.gpr[reg::RDX] = 8;
+    for next in [3, 7, 11, 14, 16] {
+        step_ok(&mut cpu, &mut mem, CODE_VA + next);
+        assert!(next == 16 || cpu.context().rflags & 0x40 != 0);
+    }
+    let gpr = &cpu.context().gpr;
+    assert_eq!(gpr[reg::RAX], 0x9300);
+    assert_eq!(gpr[reg::RCX], 0xffff_ffff_ffff_9b00);
+    assert_eq!(gpr[reg::RSI], 0);
+    assert_eq!(cpu.context().ds.selector, 0x10);
+    for at in [0, 7, 11, 14] {
+        cpu.context_mut().gpr[reg::RBX] = DATA_VA + 0xfff;
+        cpu.context_mut().rip = CODE_VA + at;
+        step_exc(&mut cpu, &mut mem, pf(CODE_VA + at, 0, DATA_VA + 0x1000));
+        cpu.context_mut().gpr[reg::RBX] = NON_CANON;
+        cpu.context_mut().rip = CODE_VA + at;
+        step_exc(&mut cpu, &mut mem, gp(CODE_VA + at, 0));
+    }
+}
+
+/// Who steps through a program never stops between a new stack segment and the RSP that belongs to it. A real CPU, an AMD
+/// Ryzen 9 7950X3D, stopped at the same places.
+#[test]
+fn a_debugger_doesnt_stop_behind_a_new_stack_segment() {
+    // nop; mov ss, eax; nop; nop; mov ds, eax; nop
+    let code = b"\x90\x8e\xd0\x90\x90\x8e\xd8\x90";
+    let (mut cpu, mut mem, data) = setup_cpl0_cpu(b"\xf4", Box::new(GuestCpuidView::default()));
+    let user = mem.map_page(USER_CODE_VA, Perms::USER_RX);
+    mem.write_gpa(user.raw(), code);
+    let gdt: Vec<u8> = GDT.iter().flat_map(|w| w.to_le_bytes()).collect();
+    mem.write_gpa(data.raw(), &gdt);
+    let ctx = cpu.context_mut();
+    ctx.gdtr = DescriptorTablePtr::new(0x27, DATA_VA);
+    enter_cpl3(ctx, USER_CODE_VA);
+    ctx.gpr[reg::RAX] = 0x1b;
+    ctx.rflags |= 1 << 8;
+    let mut stops = Vec::new();
+    while cpu.context().rip < USER_CODE_VA + 8 {
+        match cpu.step_block(&mut mem).unwrap() {
+            SoftCpuExit::Continue { .. } => {}
+            SoftCpuExit::Exception(e) => {
+                assert_eq!(e, X86Exception::debug(e.rip));
+                stops.push(e.rip - USER_CODE_VA);
+            }
+            other @ (SoftCpuExit::Hlt { .. }
+            | SoftCpuExit::Sensitive { .. }
+            | SoftCpuExit::Syscall { .. }
+            | SoftCpuExit::SoftwareInterrupt { .. }) => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(stops, [1, 4, 5, 7, 8]);
 }

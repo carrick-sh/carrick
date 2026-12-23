@@ -18,7 +18,7 @@ use crate::cpuid::CpuidAuthority;
 use crate::decode::SensitiveOp;
 use crate::emit::EmitError;
 use crate::mmu::{SoftMmuMemory, is_canonical_va, read_system_bytes, write_idt_stack_frame};
-use crate::privileged::load_gdt_code_or_data_descriptor;
+use crate::privileged::load_segment_descriptor;
 
 const RFLAGS_TF: u64 = 1 << 8;
 const RFLAGS_IF: u64 = 1 << 9;
@@ -848,8 +848,7 @@ fn deliver_idt_vector<M: SoftMmuMemory>(
         return Err(X86Exception::general_protection(fault_va, ext));
     }
     let cs_err = u32::from(target_cs_sel & 0xfffc) | ext;
-    let mut cs_loaded =
-        load_gdt_code_or_data_descriptor(ctx, mem, fault_va, target_cs_sel, cs_err)?;
+    let mut cs_loaded = load_segment_descriptor(ctx, mem, fault_va, target_cs_sel, cs_err)?;
     let cs_desc = cs_loaded.desc;
     let cs_type = ((cs_desc >> 40) & 0xf) as u8;
     let cs_s = ((cs_desc >> 44) & 1) != 0;

@@ -1878,23 +1878,33 @@ fn sse_helper_validates_memory_before_arithmetic() {
     }
 }
 
+/// The engine gives up on what it can't do for a kernel, and the machine with it. A program must never get that far:
+/// whatever it runs, it goes on or gets a fault.
 #[test]
-fn descriptor_queries_exit_without_host_state() {
-    for bytes in [&[0x0f, 0x02, 0xc0][..], &[0x0f, 0x03, 0xc0]] {
-        let decoded = carrick_soft_x86::classify(bytes, 0x400000).unwrap();
-        assert!(matches!(
-            decoded.class,
-            carrick_soft_x86::InsnClass::Sensitive(_)
-        ));
-        let (mut cpu, mut mem, va) = setup_snippet(bytes);
-        cpu.context_mut().gpr[reg::RAX] = 0x33;
-        let flags = cpu.context_mut().rflags;
-        assert!(
-            matches!(cpu.step_block(&mut mem).unwrap(),SoftCpuExit::Sensitive { rip,next_rip,.. } if rip==va && next_rip==va+3)
-        );
-        assert_eq!(cpu.context_mut().gpr[reg::RAX], 0x33);
-        assert_eq!(cpu.context_mut().rflags, flags);
+fn no_instruction_of_a_program_stops_the_machine() {
+    let kinds = one_of_every_kind();
+    let mut stops = Vec::new();
+    for (kind, bytes) in &kinds {
+        for registers in [0, 0x33, 0x0080_0000, u64::MAX] {
+            let (mut cpu, mut mem, _) = setup_snippet(bytes);
+            cpu.context_mut().gpr = [registers; 16];
+            match cpu.step_block(&mut mem) {
+                Ok(SoftCpuExit::Sensitive { .. }) | Err(_) => {
+                    stops.push(format!("{kind:?}"));
+                    break;
+                }
+                Ok(
+                    SoftCpuExit::Continue { .. }
+                    | SoftCpuExit::Syscall { .. }
+                    | SoftCpuExit::SoftwareInterrupt { .. }
+                    | SoftCpuExit::Exception(_)
+                    | SoftCpuExit::Hlt { .. },
+                ) => {}
+            }
+        }
     }
+    println!("{} kinds", kinds.len());
+    assert!(stops.is_empty(), "these stop it: {stops:?}");
 }
 #[test]
 fn unsupported_implicit_address_forms_refuse_before_mutation() {
@@ -2185,8 +2195,7 @@ fn alignment_check_covers_cold_and_warm_memory_paths() {
 
 #[test]
 fn cpl3_sensitive_vector_table_matches_sdm() {
-    // Emulated system queries read only guest architectural state when UMIP=0,
-    // while unemulated segment/descriptor queries leave via Sensitive. Host
+    // System queries read only guest architectural state when UMIP=0. Host
     // system state must never be read by any instruction.
     let cases: &[(&str, &[u8], Option<u8>)] = &[
         ("clac", &[0x0f, 0x01, 0xca], Some(6)),
@@ -2203,8 +2212,6 @@ fn cpl3_sensitive_vector_table_matches_sdm() {
         ("verw", &[0x0f, 0x00, 0xe8], None),
         ("mov from ds", &[0x8c, 0xd8], None),
         ("mov to ds", &[0x8e, 0xd8], None),
-        ("mov memory from ds", &[0x8c, 0x1f], None),
-        ("mov ds from memory", &[0x8e, 0x1f], None),
         ("icebp", &[0xf1], Some(1)),
     ];
     let mut failures = Vec::new();
@@ -2219,9 +2226,7 @@ fn cpl3_sensitive_vector_table_matches_sdm() {
                     && e.rip == va + if v == 1 { bytes.len() as u64 } else { 0 }
                     && e.error_code == if v == 13 { Some(0) } else { None }
             }
-            (None, SoftCpuExit::Sensitive { rip, next_rip, .. }) => {
-                rip == va && next_rip == va + bytes.len() as u64
-            }
+            (None, SoftCpuExit::Continue { next_rip }) => next_rip == va + bytes.len() as u64,
             _ => false,
         };
         if !correct {
@@ -2654,10 +2659,8 @@ fn umip_only_restricts_the_five_system_queries() {
         if restricted {
             step_ok(&mut cpu, &mut mem, gp(va));
         } else {
-            assert!(matches!(
-                cpu.step_block(&mut mem).unwrap(),
-                SoftCpuExit::Sensitive { .. }
-            ));
+            let next_rip = va + bytes.len() as u64;
+            step_ok(&mut cpu, &mut mem, SoftCpuExit::Continue { next_rip });
         }
     }
 }
