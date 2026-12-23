@@ -42,7 +42,7 @@ pub struct Everyone {
 }
 
 /// Every other CPU has left translated code, and stays out while this exists. It is for a locked access that
-/// crosses a page: the host can't lock two pages that lie apart.
+/// crosses a page or a cache line: the host can't lock two pages that lie apart, and shouldn't lock two lines.
 ///
 /// Take this first and a [`Changing`](crate::code::Changing) after it. Spend it with [`Everyone::go`].
 #[must_use = "nobody else runs until it is given back"]
