@@ -14,6 +14,9 @@ carrick_wire::mistakes! {
         says "somebody came back from the dead"];
     /// A machine is over at the first halt, whatever the other CPUs still do.
     TheFirstHaltEndsIt => ["carrick-ladder a_crash_after_a_halt_counts" says "passes, and should stop"];
+    /// A CPU has found that something is wrong and halts, and the machine waits for one that waits for that CPU.
+    AFindingWaitsForTheOthers => ["carrick-ladder a_finding_waits_for_nobody"
+        says "the machine goes on, and a CPU has failed"];
     /// What a CPU was told before it began is wiped out when it begins. That takes a quick waker, so the mistake
     /// waits there until one has come.
     AnEarlyWakeIsLost => ["carrick-ladder a_crash_after_a_halt_counts" says "passes, and should stop"];
