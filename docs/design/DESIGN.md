@@ -434,8 +434,9 @@ impl<S: Sys> Shootdown<'_, S> { pub fn release<H: Level>(self, at: &mut At<H>); 
 
 ```rust
 pub enum Phase { Open, Narrowing(ThreadId), Ending(End), Closed(End) }  // in Gate<Members, MembersL>
+pub enum Kill { Asked, OutOfMemory }  // only its own program can say that it has exited, or made a mistake
 impl<A: Arch> Process<A> {
-    pub fn end<H: Level>(&self, at: &mut At<H>, how: How);  // anyone who holds a Ref; code is 0
+    pub fn end<H: Level>(&self, at: &mut At<H>, why: Kill);  // anyone who holds a Ref; code is 0
     pub fn narrow(&self, at: &mut At<Top>, me: &Current) -> Result<Sole, Ended>;  // exec
     pub fn commit_space(&self, s: &Sole, at: &mut At<Drain>, cpu: &ThisCpu<A>, mine: &mut ActiveSpace<A>, new: Ref<Space<A>>) -> OldSpace<A>;
     pub fn reopen(&self, s: Sole, at: &mut At<Top>);

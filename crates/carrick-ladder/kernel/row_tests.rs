@@ -926,14 +926,18 @@ impl Rows {
     fn role(&'static self, at: &mut At<'_, Top>, does: Does, step: u32) -> Result<Role, NoMemory> {
         let marked = matches!(does, Does::EndInOrder);
         let mark = marked.then(|| Ref::new(at, &self.marks, Mark(step)));
-        let rings = matches!(does, Does::SetsATime(_) | Does::SetsItsEnd(_));
-        let bell = rings.then(|| {
+        let rings = if let Does::SetsATime(when) | Does::SetsItsEnd(when) = does {
             let (node, gives_turn) = (Node::new(), false);
-            Ref::new(at, &self.bells, Bell { node, gives_turn })
-        });
-        let (mark, bell) = (mark.transpose()?, bell.transpose()?);
-        let keeps = Locked::new(Keeps(mark));
-        Ok(Role { does, keeps, bell })
+            Some(Rings {
+                bell: Ref::new(at, &self.bells, Bell { node, gives_turn })?,
+                when,
+                ends: matches!(does, Does::SetsItsEnd(_)),
+            })
+        } else {
+            None
+        };
+        let keeps = Locked::new(Keeps(mark.transpose()?));
+        Ok(Role { keeps, rings })
     }
     fn meet(&self) {
         let n = self.met.fetch_add(1, AcqRel);
@@ -1050,10 +1054,14 @@ impl Personality<Machine> for Rows {
 }
 /// Nobody asks it anything.
 struct Role {
-    does: Does,
     keeps: Locked<Keeps, ObjectL, Machine>,
-    /// For [`Does::SetsATime`] and [`Does::SetsItsEnd`].
-    bell: Option<Ref<Bell>>,
+    rings: Option<Rings>,
+}
+/// For [`Does::SetsATime`] and [`Does::SetsItsEnd`].
+struct Rings {
+    bell: Ref<Bell>,
+    when: u32,
+    ends: bool,
 }
 struct Keeps(Option<Ref<Mark>>);
 impl Law for Keeps {
@@ -1066,12 +1074,8 @@ impl Role {
     }
 }
 impl Role {
-    fn set_a_time(&self, cx: &mut Cx<'_, Machine>, bell: &Ref<Bell>) {
-        let (when, ends) = match self.does {
-            Does::SetsATime(when) => (when, false),
-            Does::SetsItsEnd(when) => (when, true),
-            other => unreachable!("{other:?} has no bell"),
-        };
+    fn set_a_time(&self, cx: &mut Cx<'_, Machine>, rings: &Rings) {
+        let Rings { bell, when, ends } = rings;
         if HAS_SET.swap(true, Relaxed) {
             assert!(!ends, "a killed program goes on");
             // It has computed for far longer than that.
@@ -1081,7 +1085,7 @@ impl Role {
             );
             return cx.end_process(WELL);
         }
-        if ends {
+        if *ends {
             let its = cx.process().clone();
             turn().with(&mut cx.at, |turn, _| turn.2 = Some(its))
         }
@@ -1104,8 +1108,8 @@ impl Pooled for Role {
 impl ThreadRole<Machine> for Role {
     /// Only [`Does::Calls`], [`Does::Listen`], [`Does::SetsATime`] and [`Does::SetsItsEnd`] ever make one.
     fn syscall(&self, cx: &mut Cx<'_, Machine>, _: u16) {
-        if let Some(bell) = &self.bell {
-            return self.set_a_time(cx, bell);
+        if let Some(rings) = &self.rings {
+            return self.set_a_time(cx, rings);
         }
         assert!(GOES_ON.load(Relaxed), "a killed program goes on");
         if RUNS_ON.swap(Cpu::cpu().id.0, Relaxed) == NOWHERE {
