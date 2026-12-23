@@ -554,7 +554,7 @@ pub(crate) struct ReplyTo { /* slot, CPU, link */ }  // dropped unanswered, it a
 
 **Slots have fixed owners.** The control thread has slots 0 and 1. Stream *n* has 2+3n, 3+3n and 4+3n, for receiving, sending and control. So nothing ever waits for a slot, nobody hands them out, and a machine can have 5,460 streams. Slice 9 takes its slots from the top, 64 for each folder, so that one dead folder can't stop another.
 
-**A stream holds 64 KiB,** as a pipe of Linux does (pipe(7)). With one page, a program that writes short lines is asleep far more often than it need be (#4570). The bytes lie in neighbouring frames, so one `Send` can carry all of them. If the memory is in pieces, the stream gets the longest run there is, down to one page, and its size is the length of that run. So a launch never fails for want of neighbours. **But its streams take their frames first,** 128 KiB for two outputs if that is there, and leave nothing for the rest of the launch. A small program starts with 13 free frames if they lie apart, and needs 43 if they lie side by side. So shortly before the memory runs out, a launch is refused that would work with shorter streams.
+**A stream holds 64 KiB,** as a pipe of Linux does (pipe(7)). With one page, a program that writes short lines is asleep far more often than it need be (#4570). The bytes lie in neighbouring frames, so one `Send` can carry all of them. If the memory is in pieces, the stream gets the longest run there is, down to one page, and its size is the length of that run. So a launch never fails for want of neighbours. **But its streams take their frames first,** 128 KiB for two outputs if that is there, and leave nothing for the rest of the launch. A small program starts with 13 free frames if they lie apart, and may need up to 43 if they lie side by side. So shortly before the memory runs out, a launch is refused that would work with shorter streams.
 
 **The host looks again before it answers what goes into a pipe.** An answer costs the kernel an interrupt, and then a trip to ask for what the program has written meanwhile. On bare metal and on an M4 there nearly always was something (#4570). So a `Send` names the stream's whole ring and the number of its first byte, and one word of the slot says how many bytes the stream has had in all. The kernel raises that word as the program writes, and the host reads it again after each write.
 
@@ -751,6 +751,18 @@ The sizes help us share out the work. No slice stops or closes because of one.
 | **7** | `getresuid` `getresgid` `setuid` `setgid` `setreuid` `setregid` `setresuid` `setresgid` `getgroups` `setgroups` `capget` `capset` `getpriority` `setpriority` `socket` `connect` `bind` `listen` `accept4` `getsockname` `getpeername` `getsockopt` `setsockopt` `sendto` `recvfrom` `sendmsg` `recvmsg` |
 | **later** | `shmget` `shmat` `shmdt` `shmctl` `io_uring_setup` `io_uring_enter` `inotify_init1` `inotify_add_watch` `pkey_alloc` `name_to_handle_at` `seccomp` |
 
+**The files under `/proc`, `/sys` and `/dev`.** Each comes with the first slice whose job opens it. I traced those jobs on real Linux. The pipeline of slice 3 and the `sort` of slice 4 open none of them. `find`, `tar`, `cp`, `mv` and a build open three. `apt` with `tmux` and `nginx`, in a terminal, opens most of the others, and slice 7 also brings the rest of what the census saw. It never saw `/dev/fd/<n>`, `/dev/stdin`, `/dev/stdout` and `/dev/stderr`, but bash opens them for `<(...)` and `>/dev/stderr`. They are links into `/proc/self/fd`, so they come with it. `sort_probes` sorts #4438's programs by this table, and stops at a file that isn't in it.
+
+| Slice | |
+|---|---|
+| **3** | `/dev/null` |
+| **5** | `/proc/<pid>/stat` `/proc/<pid>/task` `/proc/<pid>/task/<tid>/stat` `/proc/<pid>/task/<tid>/syscall` |
+| **6** | `/dev` `/dev/zero` `/dev/full` `/dev/random` `/dev/urandom` `/dev/shm` `/dev/shm/<name>` `/proc/filesystems` `/proc/mounts` `/sys/fs/selinux` |
+| **7** | `/dev/ptmx` `/dev/pts/<n>` `/dev/tty` `/dev/log` `/dev/fd/<n>` `/dev/stdin` `/dev/stdout` `/dev/stderr` `/proc` `/proc/<pid>` `/proc/<pid>/cgroup` `/proc/<pid>/cmdline` `/proc/<pid>/comm` `/proc/<pid>/exe` `/proc/<pid>/fd` `/proc/<pid>/fd/<n>` `/proc/<pid>/loginuid` `/proc/<pid>/maps` `/proc/<pid>/mountinfo` `/proc/<pid>/root` `/proc/<pid>/status` `/proc/<pid>/task/<tid>/comm` `/proc/<pid>/task/<tid>/status` `/proc/cmdline` `/proc/meminfo` `/proc/sys/fs/nr_open` `/proc/sys/kernel/cap_last_cap` `/proc/sys/kernel/ngroups_max` `/proc/sys/kernel/random/boot_id` `/proc/sys/kernel/random/uuid` `/proc/sys/net/core/somaxconn` `/proc/sys/vm/overcommit_memory` `/proc/version_signature` `/sys/devices/system/cpu/online` `/sys/fs/smackfs` `/sys/kernel/mm/transparent_hugepage/enabled` `/sys/kernel/mm/transparent_hugepage/hpage_pmd_size` |
+| **later** | `/dev/carrick/shm` `/dev/tty0` `/proc/<pid>/gid_map` `/proc/<pid>/mem` `/proc/<pid>/ns/<name>` `/proc/<pid>/oom_score_adj` `/proc/<pid>/pagemap` `/proc/<pid>/setgroups` `/proc/<pid>/statm` `/proc/<pid>/timerslack_ns` `/proc/<pid>/uid_map` `/proc/config.gz` `/proc/cpuinfo` `/proc/net/igmp6` `/proc/stat` `/proc/sys/fs/aio-max-nr` `/proc/sys/kernel/core_pattern` `/proc/sys/kernel/random/entropy_avail` `/proc/sysvipc/msg` `/proc/sysvipc/sem` `/proc/version` `/sys/fs/cgroup/<group>/cgroup.controllers` `/sys/fs/cgroup/<group>/cpu.max` `/sys/fs/cgroup/<group>/memory.high` `/sys/fs/cgroup/<group>/memory.max` |
+
+`/proc/self` is `/proc/<pid>` here, and `/proc/thread-self` is `/proc/<pid>/task/<tid>`. Some of these aren't there on an ordinary machine, such as `/sys/fs/selinux`, and then the answer is ENOENT. None of the jobs I traced opens a file under "later". The old carrick's programs do, and a language's runtime that no slice runs. So do `ps` and `top`, which no slice names. Each of these files comes when a program needs it.
+
 Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which the census never saw. They belong to slice 2, too. Any other call that isn't in the table gets its slice when the first program needs it. **A name alone isn't enough to sort by,** because some calls come in stages: `clone` makes threads from slice 4 on, handlers run and `poll` waits from slice 5 on, and `fcntl` locks records from slice 7 on.
 
 **The old carrick's Linux test programs,** 564 in `conformance-probes/` on `main`, are sorted by slice in #4438. **From slice 2 on, a slice names its programs from that table before its code is written,** with fresh records from real Linux on both CPUs, and it closes only when all of them pass. A program is in a slice's list and must pass, or it isn't in the list. There is no list of known gaps.
@@ -761,6 +773,16 @@ Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which t
 **What such a program does before `main`,** traced on real Linux with today's Rust, built static with musl: `arch_prctl`, `set_tid_address`, `poll`, `rt_sigaction`, `sigaltstack`, `mmap`, `mprotect`, `rt_sigprocmask`, `brk`. So slice 2 has `poll` (`ppoll` on arm64) that looks and doesn't wait, and `sigaltstack` that remembers. Waiting in `poll`, and using that stack, stay in slice 5.
 
 Row, S and N numbers are from `lessons.md` sections 6 and 7.
+
+**These programs of the ladder come later than their row,** because they make a call or open a file that the slice of their row doesn't have yet. `execpipe`, for example, calls `nanosleep`. So a slice below closes without them, and they are on the list of the slice in this table. A test compares it with #4438's.
+
+| Slice | |
+|---|---|
+| **3** | `closedstdio` |
+| **4** | `execpipe` |
+| **5** | `blockingpipewrite` `futexforkrequeue` `pipelargewrite` `tlbibroadcast` `waitidspec` |
+| **6** | `futexpingpong` |
+| **7** | `mmapcluster` |
 
 ### Speed
 

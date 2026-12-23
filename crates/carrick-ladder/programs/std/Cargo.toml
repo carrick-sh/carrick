@@ -1,0 +1,22 @@
+# Programs of the old carrick's (`conformance-probes`), one in each file of `src/bin/`. README.md says which, and how
+# they are built.
+[package]
+name = "conformance-probes"
+version = "0.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "conformance_probes"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+strip = true
+panic = "abort"
+
+# Not a member of ours, because a member would have our flags and our targets.
+[workspace]

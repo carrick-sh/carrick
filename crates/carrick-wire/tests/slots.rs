@@ -2,6 +2,7 @@
 //!
 //! The ring is run here on real CPUs, which try only some of the orders that they may. `src/model.rs` tries
 //! every one.
+use carrick_bare::{AtLeast, Meeting};
 use carrick_wire::{
     BadSlot, End, Gpa, HostError, How, JobId, News, Offer, Racy, Reply, Request, SLOTS, SlotId,
     SlotTable, Span, StartError, StreamId, Verb,
@@ -11,7 +12,8 @@ use std::{
     sync::{
         atomic::{
             AtomicBool, AtomicU32, AtomicU64,
-            Ordering::{Relaxed, SeqCst},
+            Ordering::{Acquire, Relaxed, Release},
+            fence,
         },
         mpsc,
     },
@@ -416,22 +418,8 @@ fn a_ring_that_makes_no_sense_is_refused() {
 /// everybody sleeps.
 #[test]
 fn a_push_beside_the_last_look() {
-    const ROUNDS: u32 = 1_000_000;
-    /// Each side counts how far it has come, so nobody has to set anything back.
-    fn until(other: &AtomicU32, at: u32) {
-        let mut looks = 0u32;
-        while other.load(SeqCst) < at {
-            looks += 1;
-            // There may be only one CPU for the two of us.
-            if looks.is_multiple_of(1 << 12) {
-                thread::yield_now();
-            }
-        }
-    }
-    fn meet([mine, other]: [&AtomicU32; 2], at: u32) {
-        mine.store(at, SeqCst);
-        until(other, at);
-    }
+    const ROUNDS: u32 = 2 * HALF;
+    const HALF: u32 = 500_000;
     /// So that the push comes a little later each time, from before the look until after it.
     fn wait(n: u32) {
         (0..n).for_each(|i| _ = black_box(i));
@@ -439,35 +427,63 @@ fn a_push_beside_the_last_look() {
 
     let mut memory = Memory::new();
     let ring = &table(&memory.racy()).cpus[2].replies;
-    let (sender, receiver) = (AtomicU32::new(0), AtomicU32::new(0));
+    // By turns, one of them stays until the other has come. The one that comes goes on at once, so if they have only
+    // one CPU, it's the first.
+    let begins = [
+        Meeting::new("a push goes with the last look"),
+        Meeting::new("the last look goes with a push"),
+    ];
+    let ends = Meeting::new("both are done, and see what they have done");
     let told = AtomicBool::new(false);
     let [first, next] = [SlotId(1), SlotId(2)];
+    let why = "without both, one of them always came first, and they never raced";
+    let mut found = AtLeast::times(1, "the last look finds the push", why);
+    let mut must_tell = AtLeast::times(1, "the push comes after the last look", why);
     let missed = thread::scope(|s| {
         s.spawn(|| {
+            let (mut stays, mut comes) = (begins[0].stays(HALF), begins[1].comes(HALF));
+            let mut ends = ends.comes(ROUNDS);
             for round in 0..ROUNDS {
                 let _ = ring.push(first);
-                meet([&sender, &receiver], 2 * round + 1);
+                // The other has to find this one, and a meeting orders nothing.
+                fence(Release);
+                if round % 2 == 0 {
+                    stays.stay()
+                } else {
+                    comes.come()
+                }
                 // The other has to fetch what we wrote, so its last look comes later than our push would.
-                wait(round % 512);
+                wait(round / 2 % 512);
                 told.store(ring.push(next), Relaxed);
-                meet([&sender, &receiver], 2 * round + 2);
+                fence(Release);
+                ends.come();
             }
         });
+        let (mut comes, mut stays) = (begins[0].comes(HALF), begins[1].stays(HALF));
+        let mut ends = ends.stays(ROUNDS);
         let mut missed = 0;
         for round in 0..ROUNDS {
-            meet([&receiver, &sender], 2 * round + 1);
+            if round % 2 == 0 {
+                comes.come()
+            } else {
+                stays.stay()
+            }
+            fence(Acquire);
             let (one, two) = (ring.pop(), ring.pop());
-            // The other pushes nothing until we are here again, so this doesn't disturb it.
-            until(&sender, 2 * round + 2);
+            ends.stay();
+            fence(Acquire);
             let right = match two {
                 Ok(None) => {
+                    must_tell.saw();
                     missed += u32::from(!told.load(Relaxed));
                     ring.pop() == Ok(Some(next))
                 }
-                found => found == Ok(Some(next)),
+                got => {
+                    found.saw();
+                    got == Ok(Some(next))
+                }
             };
             missed += u32::from(!right || one != Ok(Some(first)));
-            meet([&receiver, &sender], 2 * round + 2);
         }
         missed
     });

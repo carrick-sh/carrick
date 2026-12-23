@@ -1,0 +1,16 @@
+{
+  "program": "brkheapgrow",
+  "arch": "aarch64",
+  "program_sha256": "2d1c97e6ad29fc2cb88e1b7ec83e8ec05587926b66dc7600871c902d10243fde",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 188,
+  "stdout_sha256": "e46d11a0fa860317f0f2f03d5d065a75eb7b9275d633da0b5e59372e20f88711",
+  "stdout": "brk_initial_nonzero=true\nbrk_grow_32mib=true\ngrow_zero_fill=true\ngrow_write_readback=true\nbrk_shrink=true\nbrk_regrow=true\nregrow_zero_fill=true\nregrow_write_readback=true\nbrkheapgrow=done\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

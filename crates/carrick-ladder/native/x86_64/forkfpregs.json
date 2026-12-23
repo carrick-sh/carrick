@@ -1,0 +1,16 @@
+{
+  "program": "forkfpregs",
+  "arch": "x86_64",
+  "program_sha256": "142349a49dc8a62269bf658625e246302d2c02279f97592bc3b755d2aa4ca7d0",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 112,
+  "stdout_sha256": "94fc557247c4c1c608cbdf6a434e3ae3370cad40a1aba75990b22376b62e78f3",
+  "stdout": "parent_low_ok=true\nparent_high_ok=true\nchild_low_preserved=true\nchild_high_preserved=true\nchild_ended_well=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

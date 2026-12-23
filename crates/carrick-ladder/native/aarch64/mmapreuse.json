@@ -1,0 +1,16 @@
+{
+  "program": "mmapreuse",
+  "arch": "aarch64",
+  "program_sha256": "bed7bf091e05f1b161e23bfb75951814e2c3feebac55b2fafc0f15b8829a473f",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 16,
+  "stdout_sha256": "75cab3ab1f8a8199db103ed539fe76ca299e6156a6b5bedba6a86695f5194944",
+  "stdout": "mmapreuse=CLEAN\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

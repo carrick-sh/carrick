@@ -15,7 +15,7 @@ use crate::context::{
     CTX_PROBE_SPILL1_OFF, CTX_RIP_OFF, CTX_SAVED_LAHF_OFF, CTX_SLOW_PATH_FN_OFF, CTX_TLB_READ_OFF,
     CTX_TLB_TAG_BITS_OFF, CTX_TLB_WRITE_OFF, CTX_VIRT_SPILL0_OFF, CTX_VIRT_SPILL1_OFF,
     EXIT_REASON_CFLOW, EXIT_REASON_CONTINUE, EXIT_REASON_EXCEPTION, EXIT_REASON_SENSITIVE,
-    EXIT_REASON_SYSCALL, pack_slow_path_meta,
+    EXIT_REASON_SYSCALL, LINE, pack_slow_path_meta,
 };
 use crate::decode::{
     CflowKind, gpr_index, is_fp_arithmetic, is_locked, is_memory_kind, supported_body,
@@ -616,12 +616,13 @@ fn emit_mem_insn_storing(
         _ => 0,
     };
     let align16 = requires_16byte_alignment(insn, size);
+    let locked = is_locked(insn);
     let meta = pack_slow_path_meta(
         va.wrapping_sub(block_start) as u32,
         size,
         access_code,
         align16,
-        is_locked(insn),
+        locked,
     );
 
     emit_mov_r15_disp32_from_gpr(code, CTX_PROBE_SPILL0_OFF as i32, 0);
@@ -649,10 +650,14 @@ fn emit_mem_insn_storing(
         branch_patches.push(emit_jcc_rel32(code, 0x85));
     }
     if size > 1 {
-        code.extend_from_slice(&[
-            0x44, 0x89, 0xF1, 0x81, 0xE1, 0xFF, 0x0F, 0x00, 0x00, 0x81, 0xF9,
-        ]);
-        code.extend_from_slice(&(4096u32 - u32::from(size)).to_le_bytes());
+        // Does it end where it began: in this page, or in this line if it's locked?
+        let to_host = wrong!(HostLocksTwoLines) || !(locked && access_code != 0);
+        let within = if to_host { 4096 } else { LINE as u32 };
+        code.extend_from_slice(&[0x44, 0x89, 0xF1]); // mov ecx, r14d
+        code.extend_from_slice(&[0x81, 0xE1]); // and ecx, imm32
+        code.extend_from_slice(&(within - 1).to_le_bytes());
+        code.extend_from_slice(&[0x81, 0xF9]); // cmp ecx, imm32
+        code.extend_from_slice(&(within - u32::from(size)).to_le_bytes());
         branch_patches.push(emit_jcc_rel32(code, 0x87));
     }
 

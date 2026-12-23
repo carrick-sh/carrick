@@ -1,0 +1,16 @@
+{
+  "program": "pipeszcrossend",
+  "arch": "aarch64",
+  "program_sha256": "9a1620b9a246003b43629583d29cc939bd9a7b3d6519ab5229e06df3a2ae4d32",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 17,
+  "stdout_sha256": "a1795f219a093c5bc5ebf07f7744cb776b9f2fd5b08a906b787cdf83ff6bcee3",
+  "stdout": "crossend_eq=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

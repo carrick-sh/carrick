@@ -1,0 +1,16 @@
+{
+  "program": "exitstatus127",
+  "arch": "x86_64",
+  "program_sha256": "4ec2bd86447bda26bd373d8cccdff12ce0e403c9c37ab2e23bd4ed519aa960b1",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 88,
+  "stdout_sha256": "e281cc1e9da23aeed29635f6610d4fe56a757d3f5fdefa7d951763d131c66525",
+  "stdout": "reaped=true\nchild_exited=true\nchild_exit_status=127\nchild_signaled=false\nchild_signal=0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
