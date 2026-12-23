@@ -44,18 +44,28 @@ impl<S: Sys> Container<S> {
         })
     }
     /// Kills everybody in it, and returns once each has been told. Whoever has ended by itself before keeps its own
-    /// end.
+    /// end. If somebody else has begun with this already, the container has ended for their reason, and so does
+    /// everybody in it.
     ///
-    /// There may be thousands, so they go in portions, each in a hold of its own. Nobody can fork out of it
-    /// meanwhile, because it's marked first: a child is in it by then and dies too, or
-    /// [`commit`](crate::ForkReady::commit) sees the mark.
+    /// There may be thousands, so they go in portions, each in a hold of its own. It's marked first, and nobody
+    /// joins what is marked. So the list only gets shorter meanwhile, however fast they fork, and a launch whose
+    /// first process comes later hears of it. A child that is in it by then dies too: its number is higher than
+    /// its parent's, and this goes by the numbers.
     ///
     /// Not under any lock: there is one under all of them, and the portions would be one long hold.
     pub fn end(&self, at: &mut At<'_, Top>, why: Kill) {
         let mut next = Some(ThreadId(0));
         while let Some(from) = next {
+            if wrong!(EndsOnePortion) && from != ThreadId(0) {
+                return;
+            }
             next = self.census.with(at, |census, at| {
-                census.ended = census.ended.or(Some(why));
+                let first = *census.ended.get_or_insert(why);
+                let why = if wrong!(EachEndHasItsReason) {
+                    why
+                } else {
+                    first
+                };
                 let mut from = from;
                 for _ in 0..AT_ONCE {
                     let (number, process) = census.all.starting_at(&from)?;
@@ -82,7 +92,7 @@ impl<S: Sys> Container<S> {
         let first = self
             .census
             .with(at, |census, _| census.first == First::Is(number));
-        if first {
+        if first && !wrong!(ContainerOutlivesItsFirst) {
             self.end(at, Kill::Asked)
         }
     }
@@ -156,15 +166,16 @@ enum First {
 impl<S: Sys> Census<S> {
     /// The process of `thread` is in here from now on, and the thread will run. Whoever ends the container then
     /// finds the process here, and the thread in the process.
-    ///
-    /// Somebody may have ended the process before it had a thread, because the kernel's list has it from the start.
-    /// Nobody was there to be told, and only the first end counts. So the thread is killed here, as it joins.
     pub(crate) fn add(
         &mut self,
         at: &mut At<'_, ContainerL>,
         place: Vacant<ThreadId, Ref<Process<S>>, S>,
         thread: &Ref<Thread<S>>,
     ) {
+        check(
+            self.ended.is_none(),
+            "a process joins a container that has ended",
+        );
         let program = must(thread.program.as_ref(), "a process begins with its thread");
         let number = thread.id();
         if self.first == First::Comes {
@@ -194,7 +205,7 @@ impl<S: Sys> State for Census<S> {
     type Got = End;
     const NAME: &'static str = "the last process of a container";
     fn ready(&self, (): &()) -> bool {
-        matches!(self.first, First::Left(_)) && self.is_empty()
+        matches!(self.first, First::Left(_)) && (self.is_empty() || wrong!(EmptyWithTheFirst))
     }
     fn take(&mut self, (): &()) -> End {
         match self.first {
