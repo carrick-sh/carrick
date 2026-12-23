@@ -18,7 +18,7 @@
 //! Without arguments, a program still gets one, and that is empty. So it is on Linux, and `tests/stack.rs`
 //! shows it. How long a string may be isn't decided here. Linux's `execve` takes 128 KiB, and that is a rule
 //! for a program that starts another one.
-use crate::{Payload, Program};
+use crate::{Payload, Program, Word};
 use carrick_arch::{PAGE, UserVa};
 use carrick_elf::Segment;
 use carrick_wire::{bytes_of, record};
@@ -31,7 +31,8 @@ record! {
 record! {
     pub struct Aux {
         pub key: AuxKey,
-        pub value: u64,
+        /// What it is depends on the key.
+        pub value: Word,
     }
 }
 impl AuxKey {
@@ -60,8 +61,8 @@ impl AuxKey {
     pub const RANDOM: AuxKey = AuxKey(25);
 }
 /// Every program is root's, until there are users (`DESIGN.md`, slice 3).
-const ROOT: u64 = 0;
-const CLOCK_TICKS: u64 = 100;
+const ROOT: Word = Word::ZERO;
+const CLOCK_TICKS: Word = Word(100);
 
 /// All of it, for one program. The caller chooses the place.
 ///
@@ -73,15 +74,25 @@ pub struct FirstStack<'a> {
     payload: &'a Payload<'a>,
     program: &'a Program<'a>,
     platform: &'static CStr,
+    /// Bare: bytes that mean nothing to anybody.
     random: [u8; 16],
-    /// Bytes from `sp` to the end.
+    /// From `sp` to the end.
+    ///
+    /// Bare: a count of bytes.
     len: usize,
-    /// Of these, how many are zeros in front of the random bytes, and how many are the payload's strings.
+    /// How many of these are zeros in front of the random bytes.
+    ///
+    /// Bare: a count of bytes.
     zeros: usize,
+    /// And how many are the payload's strings.
+    ///
+    /// Bare: a count of bytes.
     strings: usize,
 }
 impl<'a> FirstStack<'a> {
     /// `random` is for this program alone. `None` if it's all longer than a number can say.
+    ///
+    /// Bare: `random` means nothing to anybody.
     pub fn new(
         payload: &'a Payload<'a>,
         program: &'a Program<'a>,
@@ -114,12 +125,16 @@ impl<'a> FirstStack<'a> {
         })
     }
     /// How many bytes there are. A multiple of 16.
+    ///
+    /// Bare: a count of bytes.
     #[expect(clippy::len_without_is_empty, reason = "it never is")]
     pub fn len(&self) -> usize {
         self.len
     }
     /// Passes all of it to `to`, piece by piece and in order. It is meant for the [`len`](Self::len) bytes
     /// from `sp` on, which are in the user half.
+    ///
+    /// Bare: bytes for the program's memory, where all of this ends.
     pub fn write<E>(
         &self,
         sp: UserVa,
@@ -133,8 +148,8 @@ impl<'a> FirstStack<'a> {
         let random_at = platform_at.saturating_sub(self.random.len() as u64);
 
         to(bytes_of(&(args(self.payload).count() as u64)))?;
-        self.lists(first, &mut to)?;
-        for (key, value) in self.about(random_at, platform_at) {
+        self.lists(Word(first), &mut to)?;
+        for (key, value) in self.about(Word(random_at), Word(platform_at)) {
             to(bytes_of(&Aux { key, value }))?;
         }
         (0..self.zeros).try_for_each(|_| to(&[0]))?;
@@ -143,8 +158,10 @@ impl<'a> FirstStack<'a> {
         strings_of(self.payload).try_for_each(|text| to(text.to_bytes_with_nul()))
     }
     /// Where each string is, if they begin at `first`.
-    fn lists<E>(&self, first: u64, to: &mut impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
-        let mut next = first;
+    ///
+    /// Bare: bytes for the program's memory.
+    fn lists<E>(&self, first: Word, to: &mut impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+        let mut next = first.0;
         let mut place = |text: &CStr| {
             let here = next;
             next = next.saturating_add(text.to_bytes_with_nul().len() as u64);
@@ -161,26 +178,26 @@ impl<'a> FirstStack<'a> {
         to(&[0; 8])
     }
     /// The auxiliary vector.
-    fn about(&self, random_at: u64, platform_at: u64) -> [(AuxKey, u64); ENTRIES] {
+    fn about(&self, random_at: Word, platform_at: Word) -> [(AuxKey, Word); ENTRIES] {
         let (headers, count) = self.program.headers();
         [
             // A program whose headers aren't in memory is told 0.
-            (AuxKey::PHDR, headers.map_or(0, UserVa::get)),
-            (AuxKey::PHENT, size_of::<Segment>() as u64),
-            (AuxKey::PHNUM, count.into()),
-            (AuxKey::PAGESZ, PAGE as u64),
-            (AuxKey::BASE, 0),
-            (AuxKey::FLAGS, 0),
-            (AuxKey::ENTRY, self.program.entry.get()),
+            (AuxKey::PHDR, headers.map_or(Word::ZERO, Word::from)),
+            (AuxKey::PHENT, Word(size_of::<Segment>() as u64)),
+            (AuxKey::PHNUM, Word(count.into())),
+            (AuxKey::PAGESZ, Word(PAGE as u64)),
+            (AuxKey::BASE, Word::ZERO),
+            (AuxKey::FLAGS, Word::ZERO),
+            (AuxKey::ENTRY, self.program.entry.into()),
             (AuxKey::UID, ROOT),
             (AuxKey::EUID, ROOT),
             (AuxKey::GID, ROOT),
             (AuxKey::EGID, ROOT),
-            (AuxKey::SECURE, 0),
+            (AuxKey::SECURE, Word::ZERO),
             (AuxKey::CLKTCK, CLOCK_TICKS),
             (AuxKey::RANDOM, random_at),
             (AuxKey::PLATFORM, platform_at),
-            (AuxKey::NULL, 0),
+            (AuxKey::NULL, Word::ZERO),
         ]
     }
 }

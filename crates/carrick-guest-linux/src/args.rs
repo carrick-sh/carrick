@@ -259,6 +259,7 @@ impl<T: Record> Argument<1> for PlaceOrNull<T> {
 #[derive(Clone, Copy)]
 pub struct Arg(u64);
 impl Arg {
+    /// Bare: a register, and this makes the type of it.
     pub(crate) const fn new(n: u64) -> Arg {
         Arg(n)
     }
@@ -274,6 +275,8 @@ impl Arg {
     /// `len` bytes from here on, all in the user half. Whether anything is there is for whoever copies them.
     ///
     /// Without any bytes the address still has to be in the user half, or just behind it.
+    ///
+    /// Bare: a count of bytes.
     fn range(self, len: u64) -> Result<UserRange, Errno> {
         UserRange::new(self.0, index(len)).ok_or(Errno::EFAULT)
     }

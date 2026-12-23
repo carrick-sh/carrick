@@ -16,6 +16,8 @@ impl Fd {
     /// Converts a raw syscall argument into an [`Fd`].
     ///
     /// Linux reads the low 32 bits as a signed C `int`; negative values return `None`.
+    ///
+    /// Bare: a register, and this makes the type of it.
     pub const fn new(raw: u64) -> Option<Fd> {
         let low = (raw & 0xffff_ffff) as u32;
         if low > i32::MAX as u32 {
@@ -24,6 +26,7 @@ impl Fd {
         Some(Fd(low))
     }
 
+    /// Bare: the descriptor's number.
     pub const fn get(self) -> u32 {
         self.0
     }
@@ -109,6 +112,8 @@ impl<C: Cpu> OpenFlag<C> {
 
     /// Builds with exactly one bit, and outside the [`Access`]. Whether a flag of no bits is set, or one of several, has
     /// no single answer.
+    ///
+    /// Bare: the flag's one bit, and this makes the type of it.
     const fn bit(bit: u32) -> Self {
         check(bit.is_power_of_two() && bit > 3, "a flag is one bit");
         OpenFlag(bit, PhantomData)

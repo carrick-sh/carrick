@@ -22,6 +22,7 @@ macro_rules! flags {
         pub struct $one($bits);
         impl $one {
             $($(#[$what])* pub const $flag: $one = $one::bit($value);)+
+            /// Bare: the flag's one bit, and this makes the type of it.
             const fn bit(bit: $bits) -> $one {
                 check(bit.is_power_of_two(), "a flag is one bit");
                 $one(bit)
@@ -104,6 +105,8 @@ impl Many {
         self.0 == 0
     }
     /// How long they are together. No count of 32 bits can make that wrap around.
+    ///
+    /// Bare: a count of bytes.
     pub const fn bytes_of<T: Record>(self) -> usize {
         (self.0 as usize).saturating_mul(size_of::<T>())
     }
@@ -131,6 +134,8 @@ record! {
         pub revents: PollEvents,
     }
     /// A time, or how long something takes: timespec(3type). Both numbers are signed in C.
+    ///
+    /// Bare: `secs` and `nanos` are as the program wrote them, until somebody asks for the duration.
     pub struct TimeSpec {
         secs: u64,
         nanos: u64,
@@ -223,8 +228,12 @@ pub struct FileInfo {
     /// If the file is a device itself, which one.
     pub is: Device,
     /// In bytes.
+    ///
+    /// Bare: a count of bytes.
     pub size: u64,
     /// How many bytes to read or write at once.
+    ///
+    /// Bare: a count of bytes.
     pub at_once: u32,
     pub blocks: Blocks,
     pub accessed: TimeSpec,
@@ -233,6 +242,8 @@ pub struct FileInfo {
 }
 record! {
     /// `struct stat` on x86-64.
+    ///
+    /// Bare: `links`, `size` and `at_once` are counts from the file's own record, as wide as this CPU has them.
     pub struct StatX86 {
         device: Device,
         inode: Inode,
@@ -251,6 +262,8 @@ record! {
         _rest: [u64; 3],
     }
     /// `struct stat` on arm64. It isn't as long, and has the mode before the links.
+    ///
+    /// Bare: `size` and `at_once` are counts from the file's own record, as wide as this CPU has them.
     pub struct StatArm {
         device: Device,
         inode: Inode,
@@ -439,12 +452,16 @@ record! {
         _rest: [u8; 100],
     }
     /// Which signal it's about, and why it came.
+    ///
+    /// Bare: `signal`, `errno` and `code` are as C has them. Only one place fills them in, each by its name.
     pub struct SigWhat {
         signal: u32,
         errno: u32,
         code: u32,
     }
     /// Which child, whose it was, and its code or the signal that ended it.
+    ///
+    /// Bare: `pid` and `status` are as C has them. Only one place fills them in, each by its name.
     pub struct SigChild {
         pid: u32,
         user: Uid,
@@ -472,27 +489,40 @@ impl ChildNews {
     const EXITED: u32 = 1;
     const KILLED: u32 = 2;
     /// What `waitid` says with `WNOHANG` if no child has ended yet.
-    pub const NOBODY: ChildNews = ChildNews::of(0, 0, 0, Uid(0), 0);
+    pub const NOBODY: ChildNews = ChildNews {
+        what: SigWhat {
+            signal: 0,
+            errno: 0,
+            code: 0,
+        },
+        child: SigChild {
+            pid: 0,
+            user: Uid(0),
+            status: 0,
+        },
+    };
 
     pub fn new(pid: Pid, user: Uid, how: Status) -> ChildNews {
         let (code, status) = match how {
             Status::Exited(code) => (Self::EXITED, code.get()),
             Status::Signalled(signal) => (Self::KILLED, signal.get()),
         };
-        let signal = Signal::SIGCHLD.get().into();
-        ChildNews::of(signal, code, pid.get(), user, status.into())
-    }
-    const fn of(signal: u32, code: u32, pid: u32, user: Uid, status: u32) -> ChildNews {
         ChildNews {
             what: SigWhat {
-                signal,
+                signal: Signal::SIGCHLD.get().into(),
                 errno: 0,
                 code,
             },
-            child: SigChild { pid, user, status },
+            child: SigChild {
+                pid: pid.get(),
+                user,
+                status: status.into(),
+            },
         }
     }
     /// Each part, and how many bytes into the program's [`SigInfo`] it goes.
+    ///
+    /// Bare: two offsets in bytes, each beside its part.
     pub const fn parts(&self) -> ((usize, SigWhat), (usize, SigChild)) {
         (
             (offset_of!(SigInfo, what), self.what),

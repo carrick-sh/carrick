@@ -10,11 +10,15 @@ pub struct ExitCode(u8);
 
 impl ExitCode {
     /// Takes the low 8 bits of a syscall argument, matching Linux `exit_group`.
+    ///
+    /// Bare: a register, and this makes the type of it.
     pub const fn from_arg(raw: u64) -> ExitCode {
         ExitCode((raw & 0xff) as u8)
     }
 
     /// Accepts only `0..=255`.
+    ///
+    /// Bare: what the type is made of.
     pub const fn new(code: u32) -> Option<ExitCode> {
         if code <= u8::MAX as u32 {
             #[expect(
@@ -27,6 +31,7 @@ impl ExitCode {
         }
     }
 
+    /// Bare: the code itself.
     pub const fn get(self) -> u8 {
         self.0
     }
@@ -66,11 +71,18 @@ impl From<Status> for WaitStatus {
 /// Why an [`End`] could not become a Linux [`Status`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BadEnd {
-    ExitCodeOutOfRange(u32),
-    SignalOutOfRange(u32),
+    ExitCodeOutOfRange(
+        /// Bare: what is no [`ExitCode`].
+        u32,
+    ),
+    SignalOutOfRange(
+        /// Bare: what is no [`Signal`].
+        u32,
+    ),
     /// `How::Killed` or `How::OutOfMemory` carried a non-zero code (neutral `End` requires 0).
     UnexpectedCode {
         how: How,
+        /// Bare: a number that should be 0.
         code: u32,
     },
 }

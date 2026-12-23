@@ -62,6 +62,8 @@ pub trait Refusal {
 
 impl Errno {
     /// Crate-private so callers cannot feed an error code into a success count.
+    ///
+    /// Bare: the error's number.
     pub(crate) const fn code(self) -> u16 {
         self.0
     }

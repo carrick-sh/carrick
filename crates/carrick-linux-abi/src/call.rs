@@ -62,7 +62,10 @@ pub enum Call {
     Prlimit64,
     Getrandom,
     Uname,
-    Unknown(u32),
+    Unknown(
+        /// Bare: the call's number, which is no call of ours.
+        u32,
+    ),
 }
 
 /// One CPU's numbers. Whatever isn't here is unknown on it.
@@ -71,6 +74,7 @@ macro_rules! numbers {
         $(pub const $name: u32 = $number;)+
         /// Every call that this CPU has a number for.
         pub const CALLS: &[(u32, Call)] = &[$(($name, Call::$call),)+];
+        /// Bare: a call's number, and this makes a [`Call`] of it.
         const fn named(number: u32) -> Call {
             match number {
                 $($name => Call::$call,)+
@@ -137,6 +141,8 @@ pub mod x86_64 {
     ///
     /// Verified on Linux 6.12.115 (x86-64): `rax = 1 | (1 << 32)` and `1 | (1 << 63)` both execute
     /// `write`, while `1 | (1 << 31)` returns `-ENOSYS`.
+    ///
+    /// Bare: the register with the call's number, and this makes a [`Call`] of it.
     pub fn call<T>(number: u64, args: [T; 6]) -> (Call, [T; 6]) {
         (named(low_half(number)), args)
     }
@@ -196,6 +202,8 @@ pub mod aarch64 {
     ///
     /// Verified on real Linux (`ubuntu-24.04-arm`, `native-arm64`): `x8 = 64 | (1 << 32)` executes
     /// `write`, while `64 | (1 << 31)` returns `-ENOSYS`.
+    ///
+    /// Bare: the register with the call's number, and this makes a [`Call`] of it.
     pub fn call<T>(number: u64, args: [T; 6]) -> (Call, [T; 6]) {
         let call = named(low_half(number));
         let args = match args {
@@ -253,10 +261,13 @@ pub(crate) mod only_here {
 /// ```
 pub trait FromArg: Sized + only_here::OnlyHere {
     /// `None` if it means nothing. What Linux answers then depends on the call.
+    ///
+    /// Bare: a register, and this makes the type of it.
     fn from_arg(raw: u64) -> Option<Self>;
 }
 /// The same for a type that any number is one of. So there is no error to choose, and whoever reads one gets it.
 pub trait FromAnyArg: only_here::OnlyHere {
+    /// Bare: a register, and this makes the type of it.
     fn from_any_arg(raw: u64) -> Self;
 }
 /// `None` if it's outside the user half. Whether anything is there is for somebody else.
@@ -283,6 +294,8 @@ impl ByteCount {
     pub const MAX: usize = 0x7fff_f000;
 
     /// Returns `None` if `count` exceeds [`Self::MAX`].
+    ///
+    /// Bare: a count of bytes, and this makes the type of it.
     pub const fn new(count: usize) -> Option<ByteCount> {
         if count <= Self::MAX {
             #[expect(
@@ -296,6 +309,8 @@ impl ByteCount {
     }
 
     /// Caps `count` at [`Self::MAX`], matching Linux `write`.
+    ///
+    /// Bare: a count of bytes, and this makes the type of it.
     pub const fn capped(count: usize) -> ByteCount {
         if count > Self::MAX {
             #[expect(
@@ -312,6 +327,7 @@ impl ByteCount {
         }
     }
 
+    /// Bare: a count of bytes.
     pub const fn get(self) -> usize {
         self.0 as usize
     }
@@ -343,10 +359,14 @@ pub struct Answer(u64);
 
 impl Answer {
     /// For the syscall return register (`rax` on x86-64, `x0` on arm64).
+    ///
+    /// Bare: what goes into that register.
     pub const fn register(self) -> u64 {
         self.0
     }
     /// For a type of this crate that is an answer. None can be mistaken for an error, because it's only 32 bits.
+    ///
+    /// Bare: what such a type is made of.
     pub(crate) const fn number(n: u32) -> Answer {
         Answer(n as u64)
     }

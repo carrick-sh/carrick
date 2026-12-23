@@ -16,12 +16,15 @@ impl Pid {
     /// The first process of a container. Orphans go to it: pid_namespaces(7).
     pub const FIRST: Pid = Pid(1);
     /// `None` for 0, and for whatever is negative in C's `pid_t`.
+    ///
+    /// Bare: what the type is made of.
     pub const fn new(number: u32) -> Option<Pid> {
         if number == 0 || number > i32::MAX as u32 {
             return None;
         }
         Some(Pid(number))
     }
+    /// Bare: the number itself.
     pub const fn get(self) -> u32 {
         self.0
     }
@@ -52,12 +55,15 @@ impl Tid {
         Tid(process.0)
     }
     /// `None` for 0, and for whatever is negative in C's `pid_t`.
+    ///
+    /// Bare: what the type is made of.
     pub const fn new(number: u32) -> Option<Tid> {
         match Pid::new(number) {
             Some(Pid(number)) => Some(Tid(number)),
             None => None,
         }
     }
+    /// Bare: the number itself.
     pub const fn get(self) -> u32 {
         self.0
     }
