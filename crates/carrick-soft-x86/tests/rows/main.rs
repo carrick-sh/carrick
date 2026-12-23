@@ -93,7 +93,13 @@ impl Row {
             (true, 1 | 2) => 8,
             (true, _) => 40,
         };
-        let less = |n: u32| n / part;
+        // With fewer cores than CPUs they run in turns, and each time that one waits for another costs a time slice.
+        // No race shows then, and they needn't meet. Every answer must be right all the same.
+        let turns = host < self.cpus.len().max(2);
+        let (rounds, want) = match turns {
+            true => (TURNS, 0),
+            false => (self.rounds / part, self.met / part),
+        };
         let quit = AtomicBool::new(false);
         thread::scope(|s| {
             for _ in 0..busy {
@@ -105,14 +111,13 @@ impl Row {
             }
             let ram = Ram::new();
             ram.load(self.cpus.len());
-            ram.word(SH + shared::ROUNDS)
-                .store(less(self.rounds), Relaxed);
-            ram.word(SH + shared::WANT).store(less(self.met), Relaxed);
+            ram.word(SH + shared::ROUNDS).store(rounds, Relaxed);
+            ram.word(SH + shared::WANT).store(want, Relaxed);
             let machine = Machine::new(ram);
             let counts = [shared::FAIL_A, shared::FAIL_B, shared::FAIL_C];
             let end = machine.run(&Run {
                 cpus: &self.cpus,
-                host_retires: (self.name == "retire").then(|| less(self.rounds)),
+                host_retires: (self.name == "retire").then_some(rounds),
                 must_be_0: match self.must {
                     BeRight => &counts,
                     NotBeRubbish => &counts[1..],
@@ -125,8 +130,9 @@ impl Row {
             let met = get(shared::MET);
             let Row { name, says, .. } = self;
             let report = format!(
-                "met {met} times, wrong {wrong:?}, {} CPUs on {host}, {busy} busy threads, {:.2?}",
+                "met {met} times, wrong {wrong:?}, {} CPUs {} {host}, {busy} busy threads, {:.2?}",
                 self.cpus.len(),
+                if turns { "in turns on" } else { "on" },
                 end.took,
             );
             println!("{name}: {report}");
@@ -142,10 +148,10 @@ impl Row {
             let right = match self.must {
                 BeRight => wrong == [0; 3],
                 NotBeRubbish => wrong[1..] == [0; 2],
-                Lose => wrong[0] > 0,
+                Lose => wrong[0] > 0 || turns,
             };
             assert!(right, "{name}: {says}: {report}");
-            assert!(met >= less(self.met), "{name}: they never met: {report}");
+            assert!(met >= want, "{name}: they never met: {report}");
         });
     }
 }
@@ -177,6 +183,8 @@ macro_rules! rows {
 const N: u32 = 10_000;
 /// And of those where it hides between two instructions of the host.
 const MANY: u32 = 250_000;
+/// And of all of them, if the host has too few cores for a race.
+const TURNS: u32 = 100;
 rows! {
     // Code that changes. Intel's manual, volume 3A, "Handling Self- and Cross-Modifying Code".
     /// The writer sets a flag. The other CPU reads it, serializes, and runs the page.

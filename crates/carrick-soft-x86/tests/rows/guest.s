@@ -94,8 +94,11 @@
   mov \value, BADV(%rdi)
   mov \bound, BADF(%rdi)
 .endm
-.macro until_met label          # goes on until the CPUs have met often enough
+.macro until_met label          # goes on until the CPUs have met often enough, and for so many rounds
   incl (%r11)
+  mov ROUNDS(%rdi), %eax
+  cmp %eax, (%r11)
+  jb \label
   mov WANT(%rdi), %eax
   cmp %eax, MET(%rdi)
   jb \label
