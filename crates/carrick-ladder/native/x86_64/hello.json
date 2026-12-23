@@ -1,0 +1,16 @@
+{
+  "program": "hello",
+  "arch": "x86_64",
+  "program_sha256": "4fea4d06ad7c8ba05a588ebe25bfd22b4bd600edbd1e973b2e1456e386df7288",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 7
+  },
+  "stdout_bytes": 19,
+  "stdout_sha256": "e8a433f5c7d8e5b21ae7ade41f654da6b48ab18678ed387bd6dceb6f446d9579",
+  "stdout": "hello from carrick\n",
+  "stderr_bytes": 13,
+  "stderr_sha256": "92ee5f57107a584f0d09245e5c699ab70b5b1d0a31bb663bc0e471cdef852c25",
+  "stderr": "hello stderr\n"
+}

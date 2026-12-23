@@ -1,0 +1,16 @@
+{
+  "program": "pingpong",
+  "arch": "aarch64",
+  "program_sha256": "3e429c56c5664bfe7571c167e49e9157459b8a5603222fa0823734d1037531ca",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 61,
+  "stdout_sha256": "ffa48295868c6c533c88bf6f21b96a96165601d86604f6e4d15783114342efa4",
+  "stdout": "times that the byte came back: 120000\nthe child ended with 7\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

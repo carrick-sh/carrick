@@ -1,0 +1,16 @@
+{
+  "program": "nofiledefault",
+  "arch": "aarch64",
+  "program_sha256": "972c3f41078509523fa4ed0ee38780ef67a21657437a999cbad385758812386c",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 54,
+  "stdout_sha256": "a4f7e5d831efb1bae3c9251b7e484bdd77835a6528f3fe709cb662fc9c8f3f35",
+  "stdout": "getrlimit_ok=true\nnofile_soft=1024\nnofile_hard=524288\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

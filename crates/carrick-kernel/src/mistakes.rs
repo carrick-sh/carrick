@@ -148,7 +148,6 @@ carrick_wire::mistakes! {
         says "nobody sends what a stream may have"];
     /// A launch fails, and the host hears of that before it hears of the program's streams.
     FailsBeforeTheOpens => [
-        "carrick-ladder many_programs_that_never_run" says ", which nobody offers",
         "carrick-ladder a_launch_that_fails_beside_a_slow_host" says "is over, and an `Open` of it isn't answered"];
     /// Each way out of the kernel rings for the host, whether there is anything for it or not.
     RingsForNothing => [
@@ -289,15 +288,30 @@ carrick_wire::mistakes! {
     KillerForgetsWhoSlept => ["carrick-ladder a_program_kills_another_one"
         says "waits for the one that has killed it: it slept"];
     /// The same, for one that waits for the CPU.
-    KillerForgetsWhoWaits => ["carrick-ladder a_program_kills_another_one"
-        says "waits for the one that has killed it: it is new"];
+    KillerForgetsWhoWaits => [
+        "carrick-ladder a_program_kills_another_one"
+            says "waits for the one that has killed it: it is new",
+        "carrick-ladder a_kill_while_every_cpu_computes"
+            says "a killed program waits for programs that compute"];
+    /// A program's call wakes a thread of the kernel's own, and the program goes on. Nobody looks for that thread until
+    /// something interrupts the CPU.
+    CallerForgetsTheKernel => ["carrick-ladder a_call_wakes_the_kernels_own_thread"
+        says "the kernel's own thread waits for a program"];
     /// A program wakes a thread that goes first. It leaves its CPU for that one, though another CPU has been woken and
     /// is on its way.
-    EachWakerGivesWay => ["carrick-ladder a_killer_keeps_its_cpu"
-        says "only the child needs a CPU"];
+    EachWakerGivesWay => [
+        "carrick-ladder a_killer_keeps_its_cpu" says "only the child needs a CPU",
+        "carrick-kernel sched::tests::a_kill_needs_no_cpu_while_another_one_comes"
+            says "two CPUs come"];
+    /// Two CPUs have been woken. One has a thread now, and nobody counts on the other one any more.
+    OneArrivalIsAll => ["carrick-kernel sched::tests::a_kill_needs_no_cpu_while_another_one_comes"
+        says "one CPU still comes"];
     /// A CPU has been woken and has a thread now. The others still count on it.
-    StaysOnItsWay => ["carrick-ladder a_program_kills_another_one"
-        says "waits for the one that has killed it: it slept"];
+    StaysOnItsWay => [
+        "carrick-ladder a_program_kills_another_one"
+            says "waits for the one that has killed it: it slept",
+        "carrick-ladder a_kill_while_every_cpu_computes"
+            says "a killed program waits for programs that compute"];
     /// A kill comes for a job that is over, and the kernel stops.
     FinishedJobIsAMistake => ["carrick-ladder a_kill_for_a_finished_job_is_no_mistake"
         says "a kill for a job that isn't there"];
