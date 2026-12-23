@@ -92,6 +92,17 @@ jobs:
         env:
           STORM_SECS: 2
           MIRIFLAGS: -Zmiri-env-forward=STORM_SECS -Zmiri-tree-borrows
+      # The fake CPU, in 32 different orders.
+      - run: >-
+          scripts/miri-each.sh fake_cpu
+          a_cpu_is_told_nothing_that_nobody_promised
+          a_seat_may_go_before_queue_returns
+          a_thread_sleeps_until_it_is_queued
+          an_alarm_and_a_wake_are_both_there
+          no_wake_falls_between_the_last_look_and_the_sleep
+          run_returns_once_nothing_is_left
+        env:
+          MIRIFLAGS: -Zmiri-ignore-leaks -Zmiri-many-seeds=0..32
 
   # Real Linux on real arm64: what its numbers are, and what it answers.
   native-arm64:
@@ -103,4 +114,4 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
       - run: cargo test --locked -p carrick-ladder --test native -- --nocapture
-      - run: cargo test --locked -p carrick-linux-abi
+      - run: cargo test --locked -p carrick-linux-abi -- --nocapture
