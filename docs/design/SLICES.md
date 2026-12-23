@@ -507,7 +507,7 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 
 *Done when* `the_first_line` passes on KVM and on the m4, a hundred machines one after another, each with two CPUs: `stdout` is `hello from toy` and a newline, the program ended with 0, both CPUs halted with `DONE`, no crash record, and exactly seven requests (two `NextCommand`, `Open`, `Send`, `Close`, `Loaded`, `Ended`). And `a_second_program_leaves_no_more_than_the_first`. *It checks itself:* the kernel halts only when every slot is back.
 
-| Test in `line.rs` | Planted |
+| Test, in `line.rs` unless it says otherwise | Planted |
 |---|---|
 | `the_first_line`. It also counts the doorbells: no more than requests | `ReportBeforeTheBytes`, `CloseForgotten`, `IdleForgetsTheHost`, `RingsForNothing` |
 | `a_second_program_leaves_no_more_than_the_first` | – |
@@ -518,6 +518,7 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 | `a_closed_host_end_is_an_error_and_no_hang` | `HostErrorForgotten` |
 | `a_program_that_prints_for_ever`. The host keeps so much and closes its end, and the machine goes on | – |
 | `many_programs_side_by_side`, 800 of them | – |
+| In the kernel's own `host.rs`, without a machine: `every_stream_has_slots_of_its_own` | `StreamsShareASlot` |
 
 - **A CPU that is owed a reply doesn't count as asleep for ever.** A reply comes to the CPU that asked. So each CPU knows how many are still to come, and says so when it goes to sleep, as it does with its alarm.
 - **The control thread always has a request out, until it is told to stop.** So `run`'s `Quiet` is only reached after that. It looks whether every slot is back, and returns. Then each CPU halts for itself, because the host library wants to hear it from every one.

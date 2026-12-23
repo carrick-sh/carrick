@@ -46,6 +46,11 @@ const REPORTS: OwnedSlot = OwnedSlot(SlotId(1));
 const FIRST: usize = 2;
 const EACH: usize = 3;
 const STREAMS: usize = (SLOTS - FIRST) / EACH;
+/// A stream's slots, for receiving, sending and control.
+fn slots_of(stream: usize) -> [SlotId; EACH] {
+    let each = if wrong!(StreamsShareASlot) { 2 } else { EACH };
+    [0, 1, 2].map(|n| SlotId(low_half((FIRST + each * stream + n) as u64)))
+}
 
 /// Who owns each slot that is out, as `InFlight::into_word` writes it. Null is nobody, so fresh RAM will
 /// do.
@@ -80,8 +85,7 @@ impl<S: Sys> Requests<S> {
         at: &mut At<'_, H>,
     ) -> Result<(StreamId, [OwnedSlot; 3]), NoMemory> {
         let id = self.ids.with(at, |ids, _| ids.take()).ok_or(NoMemory)?;
-        let slot = |n| OwnedSlot(SlotId(low_half((FIRST + EACH * id + n) as u64)));
-        Ok((StreamId(low_half(id as u64)), [slot(0), slot(1), slot(2)]))
+        Ok((StreamId(low_half(id as u64)), slots_of(id).map(OwnedSlot)))
     }
     /// The host has forgotten it, and all its slots are back.
     pub(crate) fn give_stream<H: Level>(&self, at: &mut At<'_, H>, id: StreamId) {
@@ -339,4 +343,43 @@ pub(crate) fn moved_nothing(reply: &Reply) {
         reply.count == 0,
         "SLOT: the host moved bytes that nobody asked for",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NONE: Ids = Ids([0; STREAMS.div_ceil(64)]);
+
+    #[test]
+    fn every_stream_has_slots_of_its_own() {
+        let mut ids = NONE;
+        let mut owners = [None; SLOTS];
+        // The control thread's.
+        owners[..FIRST].fill(Some(STREAMS));
+        for _ in 0..STREAMS {
+            let id = ids.take().expect("a number for each stream");
+            for slot in slots_of(id) {
+                let was = owners[slot.0 as usize].replace(id);
+                assert_eq!(was, None, "{slot:?} has two owners, and one is {id}");
+            }
+        }
+        assert_eq!(ids.take(), None, "there are no more slots");
+    }
+    #[test]
+    fn a_number_that_is_back_is_used_again() {
+        let mut ids = NONE;
+        let first = [(); 100].map(|()| ids.take());
+        assert_eq!(first[99], Some(99));
+        ids.give(StreamId(70));
+        assert_eq!([(); 2].map(|()| ids.take()), [Some(70), Some(100)]);
+    }
+    #[test]
+    #[should_panic = "SLOT: a stream's number came back twice"]
+    fn a_number_comes_back_once() {
+        let mut ids = NONE;
+        assert_eq!(ids.take(), Some(0));
+        ids.give(StreamId(0));
+        ids.give(StreamId(0));
+    }
 }

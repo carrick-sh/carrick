@@ -76,6 +76,9 @@ carrick_wire::mistakes! {
     RingsForNothing => ["carrick-ladder the_first_line" says "it rings when there is nothing"];
     /// The last program has let go of a stream, and nobody tells the host.
     CloseForgotten => ["carrick-ladder the_first_line" says "SLOT: the machine is over"];
+    /// A stream's last slot is the next one's first.
+    StreamsShareASlot => ["carrick-kernel host::tests::every_stream_has_slots_of_its_own"
+        says "has two owners, and one is 1"];
     /// What goes to the host always begins where the buffer does, however much has gone already.
     SendsFromTheStart => ["carrick-ladder a_full_stream_makes_the_writer_wait"
         says "the program's output is wrong"];
