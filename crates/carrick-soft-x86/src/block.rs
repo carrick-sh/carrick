@@ -186,16 +186,18 @@ fn outside(rip: u64) -> NoBytes {
     NoBytes::Fault(BlockFetchFault::GeneralProtection { rip, error_code: 0 })
 }
 
-/// How many prefixes stand in front, but for REX.
+/// How many prefixes stand in front. `REX` does something only right before the opcode, so there it isn't counted.
 fn prefixes(bytes: &[u8]) -> usize {
-    (bytes.iter())
-        .take_while(|b| {
-            matches!(
+    let is_rex = |b: &u8| matches!(b, 0x40..=0x4f);
+    let all = bytes.iter().take_while(|b| {
+        is_rex(b)
+            || matches!(
                 b,
                 0x26 | 0x2e | 0x36 | 0x3e | 0x64..=0x67 | 0xf0 | 0xf2 | 0xf3
             )
-        })
-        .count()
+    });
+    let count = all.clone().count();
+    count - usize::from(all.last().is_some_and(is_rex))
 }
 /// Is this one of the opcodes that 64-bit mode did away with? The CPU knows these from one byte (seen on a Zen 4: at the end
 /// of a page, with nothing behind it, they are `#UD`). The decoder wants a byte more.

@@ -7550,6 +7550,64 @@ fn sixteen_bytes_are_no_instruction() {
     }
 }
 
+/// With `LOCK`, a control or debug register is `#UD`. But the length comes first: a sixteenth byte is `#GP`, as on a Ryzen 9
+/// 7950X3D. Where that takes `LOCK MOV CR0` for `CR8`, this CPU is one of Intel's.
+#[test]
+fn a_locked_control_register_can_be_too_long_as_well() {
+    for op in [
+        [0x0f, 0x20, 0xc0],
+        [0x0f, 0x22, 0xc0],
+        [0x0f, 0x20, 0xd8],
+        [0x0f, 0x22, 0xd8],
+        [0x0f, 0x20, 0xc8],
+        [0x0f, 0x21, 0xc0],
+        [0x0f, 0x23, 0xc0],
+    ] {
+        for others in [0xf0, 0x66, 0x2e] {
+            for (prefixes, fault) in [(1, ud as fn(u64) -> _), (12, ud), (13, gp), (17, gp)] {
+                let mut code = vec![others; prefixes];
+                code[0] = 0xf0;
+                code.extend(op);
+                let (mut cpu, mut mem, va) = setup_snippet(&code);
+                let exit = cpu.step_block(&mut mem).unwrap();
+                assert_eq!(exit, fault(va), "{code:02x?}");
+            }
+        }
+    }
+}
+
+/// A `REX` counts only right in front of the opcode. Before another prefix it does nothing, but it's one of the 15 bytes.
+#[test]
+fn a_rex_that_does_nothing_makes_it_longer() {
+    let cases: [(&[u8], usize, &[u8], _); 9] = [
+        (&[0x48], 13, &[0x89, 0xc0], None),
+        (&[0x48], 14, &[0x89, 0xc0], Some(gp as fn(u64) -> _)),
+        (&[0x48, 0x2e], 6, &[0x48, 0x89, 0xc0], None),
+        (&[0x48, 0x2e], 7, &[0x89, 0xc0], Some(gp)),
+        (&[0x2e, 0x48], 7, &[0x89, 0xc0], Some(gp)),
+        // `PUSH ES`.
+        (&[0x40], 14, &[0x06], Some(ud)),
+        (&[0x40], 15, &[0x06], Some(gp)),
+        (&[0x40, 0x2e], 7, &[0x06], Some(ud)),
+        (&[0x2e, 0x40], 8, &[0x06], Some(gp)),
+    ];
+    for (prefixes, times, rest, expected) in cases {
+        let code = [&prefixes.repeat(times), rest].concat();
+        let (mut cpu, mut mem, va) = setup_snippet(&[&code[..], &[0x0f, 0x05]].concat());
+        let rip = va + code.len() as u64;
+        let done = SoftCpuExit::Syscall {
+            rip,
+            next_rip: rip + 2,
+        };
+        let exit = cpu.step_block(&mut mem).unwrap();
+        assert_eq!(
+            exit,
+            expected.map_or(done, |fault| fault(va)),
+            "{code:02x?}"
+        );
+    }
+}
+
 /// `PUSH ES` was an instruction once. In 64-bit mode the CPU knows from this one byte that it isn't any more. So it doesn't
 /// look at the next page, which isn't there.
 #[test]
