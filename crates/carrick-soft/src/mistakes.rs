@@ -41,7 +41,9 @@ carrick_wire::mistakes! {
         "carrick-soft-x86 turns_frame" says "a second store wiped out the answer",
         "carrick-soft-x86 turns_split" says "a second store wiped out the answer"] only_on "x86_64";
     /// Sixteen aligned bytes go in two pieces, though a CPU with AVX promises one.
-    StoreInHalves => ["carrick-soft-x86 tear_16" says "it saw half of a 16-byte store"] only_on "x86_64";
+    StoreInHalves => [
+        "carrick-soft memory::tests::no_load_sees_part_of_a_store" says "it saw part of a store of 16 bytes at 0",
+        "carrick-soft-x86 tear_16" says "it saw half of a 16-byte store"] only_on "x86_64";
 
     // Code that changes.
     /// A CPU that finds a page half way to code doesn't wait (bug 2).
