@@ -24,8 +24,9 @@ mod start;
 mod write;
 
 pub use args::{
-    Always, Arg, Argument, Arguments, Dup3Fds, GetrandomBuffer, LengthOf, Place, PlaceOrNull,
-    PlaceToPut, PollList, ReadOrWriteBuffer, Undecided, Unread, WritevPieces, pieces_of_writev,
+    Always, Arg, Argument, Arguments, Dup3Fds, GetrandomBuffer, LengthOf, Place, PlaceInTheChild,
+    PlaceOrNull, PlaceToPut, PollList, ReadOrWriteBuffer, Undecided, Unread, WritevPieces,
+    pieces_of_writev,
 };
 /// For [`arguments!`], which names an error by its type.
 #[doc(hidden)]

@@ -300,6 +300,22 @@ impl<T: Record> Argument<1> for PlaceOrNull<T> {
     }
 }
 
+/// Where a record goes in the memory of the process that `clone` makes, and not in the caller's. After a `clone` without
+/// `CLONE_VM` the same address is another place there, so the caller can't write to it: there is no `put`.
+///
+/// Whoever writes `clone` gives this what the new thread needs: it writes its number there itself (`CLONE_CHILD_SETTID`),
+/// and keeps the place until it ends (`CLONE_CHILD_CLEARTID`).
+pub struct PlaceInTheChild<T> {
+    #[expect(dead_code, reason = "no thread writes there before clone is written")]
+    place: Place<T>,
+}
+impl<T: Record> Argument<1> for PlaceInTheChild<T> {
+    type Read = PlaceInTheChild<T>;
+    fn read([at]: [Arg; 1]) -> PlaceInTheChild<T> {
+        PlaceInTheChild { place: at.place() }
+    }
+}
+
 /// What came with a call. Every call that has arguments gets them here, so whatever has to be asked of each call before
 /// anybody reads one is asked in the door's `Passed::to`.
 pub(crate) struct Passed([Arg; 6]);
@@ -645,20 +661,35 @@ mod must_not_compile {
     /// ```
     mod an_argument_that_is_used_twice {}
 
-    /// `clone` has two places for the same number, and each is for somebody else.
+    /// `clone` has two places for the same number, and each is in somebody else's memory. The parent can't write to the
+    /// child's.
     /// ```compile_fail,E0308
-    /// use carrick_guest_linux::{Place, arguments};
+    /// use carrick_guest_linux::{Place, PlaceInTheChild, arguments};
     /// use carrick_linux_abi::{ChildTid, ParentTid};
-    /// arguments! { struct CloneArgs { parent_tid: Place<ParentTid>, child_tid: Place<ChildTid> } }
-    /// fn tell(parent: Place<ParentTid>, child: Place<ChildTid>) {}
+    /// arguments! { struct CloneArgs { parent_tid: Place<ParentTid>, child_tid: PlaceInTheChild<ChildTid> } }
+    /// fn tell(parent: Place<ParentTid>, child: PlaceInTheChild<ChildTid>) {}
     /// fn clone(args: CloneArgs) { tell(args.child_tid.read(), args.parent_tid.read()) }
     /// ```
+    /// ```compile_fail,E0599
+    /// use carrick_guest_linux::PlaceInTheChild;
+    /// use carrick_linux_abi::ChildTid;
+    /// fn f<S: carrick_mem::Sys>(cx: &mut carrick_kernel::Cx<'_, S>, at: PlaceInTheChild<ChildTid>, child: ChildTid) {
+    ///     let _ = at.put(cx, child);
+    /// }
     /// ```
-    /// use carrick_guest_linux::{Place, arguments};
+    /// ```
+    /// use carrick_guest_linux::{Place, PlaceInTheChild, arguments};
     /// use carrick_linux_abi::{ChildTid, ParentTid};
-    /// arguments! { struct CloneArgs { parent_tid: Place<ParentTid>, child_tid: Place<ChildTid> } }
-    /// fn tell(parent: Place<ParentTid>, child: Place<ChildTid>) {}
+    /// arguments! { struct CloneArgs { parent_tid: Place<ParentTid>, child_tid: PlaceInTheChild<ChildTid> } }
+    /// fn tell(parent: Place<ParentTid>, child: PlaceInTheChild<ChildTid>) {}
     /// fn clone(args: CloneArgs) { tell(args.parent_tid.read(), args.child_tid.read()) }
+    /// ```
+    /// ```
+    /// use carrick_guest_linux::Place;
+    /// use carrick_linux_abi::ParentTid;
+    /// fn f<S: carrick_mem::Sys>(cx: &mut carrick_kernel::Cx<'_, S>, at: Place<ParentTid>, child: ParentTid) {
+    ///     let _ = at.put(cx, child);
+    /// }
     /// ```
     mod the_two_places_of_clone {}
 

@@ -2,7 +2,7 @@
 //!
 //! Only `exit_group` is written yet. Each declaration has its call's arguments in the order of its man page.
 use crate::{
-    Place, PlaceOrNull, Undecided, arguments,
+    Place, PlaceInTheChild, PlaceOrNull, Undecided, arguments,
     linux::{Early, LinuxThread},
 };
 use carrick_kernel::Cx;
@@ -21,7 +21,7 @@ arguments! {
         flags: Undecided,
         stack: Undecided,
         parent_tid: Place<ParentTid>,
-        child_tid: Place<ChildTid>,
+        child_tid: PlaceInTheChild<ChildTid>,
         tls: Word,
     }
 }
@@ -29,6 +29,7 @@ arguments! {
 /// it's [`Tid::first_of`] that.
 ///
 /// Bad places for the numbers are no error at all: the child is there, and nobody hears of it. So forget what `put` says.
+/// The child writes `child_tid` itself, in its own memory.
 pub(crate) fn clone<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
