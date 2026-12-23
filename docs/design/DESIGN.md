@@ -348,7 +348,7 @@ What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe
 
 **An object's gate may go away once the grant is made.** The node has a small lock of its own, last in the order, which decides whether `granted` or `withdraw` gets the result. Nothing follows a node back to its gate. The owner names the gate each time, as it does to withdraw, and a gate that was moved with a node in it is noticed there.
 
-**The idle check asks each waiter, not each gate.** A thread's word records what it waits on. An object's owner calls `Gate::check` with its node. Each CPU counts the objects enrolled on it, less those granted or withdrawn there. If the sum isn't the number of nodes that were checked, that is a finding too, so no object is missed silently.
+**The idle check asks each waiter, not each gate.** A thread's word records what it waits on. Whoever keeps an object shows its node to `AllIdle::look`, which calls `Gate::check` and counts it: the kernel its own, a process those that are its alone, and a personality all others, which two processes may share. Each CPU counts the objects enrolled on it, less those granted or withdrawn there. If the sum isn't the number of nodes that were checked, that is a finding too, so no object is missed silently.
 
 **Drain points:** before user mode, before every switch away, when idle, and in `breathe()`. Each handles host replies, granted objects, dead objects and the doorbell, until all are empty. Destructors run here too, so they never sleep. A long one does 512 pages and queues itself again.
 
@@ -385,7 +385,12 @@ impl<S: Sys> Stacks<S> {
 }
 pub trait Pooled: Send + Sync + 'static { fn last(&mut self, at: &mut At<Drain>); }  // its last `Ref` has gone
 impl<T: Pooled> Ref<T> { pub fn new<H: MaySleep>(at: &mut At<H>, pool: &'static Pool<T>, v: T) -> Result<Ref<T>, NoMemory>; }
-impl<T: Pooled> Pool<T> { pub const fn new<S: Sys>() -> Pool<T>; pub fn live(&self) -> usize; }
+impl<T: Pooled> Pool<T> {
+    pub const fn new<S: Sys>() -> Pool<T>;  pub fn live(&self) -> usize;
+    /// With a list of the live ones, for whoever has to look at each: two pointers more for an object, and a short lock.
+    pub fn listed<S: Sys, H: MaySleep>(at: &mut At<H>) -> Result<Pool<T>, NoMemory>;
+    pub fn after(&self, at: &mut At<Drain>, last: Option<&Ref<T>>) -> Option<Ref<T>>;  // others may come and go meanwhile
+}
 
 pub struct Space<S: Sys> { layout: RwMutex<Layout<S>, LayoutL, S>, tables: Locked<Tables<S>, TablesL, S>, root: <S::A as Arch>::Root }
 pub struct MemObject<S: Sys> { pages: Gate<PageMap<S>, PagesL, S>, back: Back }  // the size, and who maps it, are in the map
@@ -478,6 +483,7 @@ pub trait Personality<A: Arch>: Send + Sync {
     fn name(&self) -> PersonalityName;
     fn admit(&'static self, at: &mut At<Top>, what: &Launch) -> Result<Roles<A>, StartError>;  // it lives as long as the machine
     fn load(&self, cx: &mut Cx<A>, what: &Launch) -> Result<(), StartError>;  // on the new process's first thread
+    fn audit(&self, idle: &mut AllIdle<A>) -> Result<(), Finding>;  // for what isn't one process's alone
 }
 pub struct Launch { pub personality: PersonalityName, pub payload: Bytes, pub stdio: [Option<Ref<Stream>>; 3] }
 ```
