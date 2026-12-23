@@ -6,8 +6,8 @@ use crate::{
     lock,
 };
 use carrick_machine::{
-    Backend, BadKernel, Bell, CpuCount, CpuError, CreateError, KernelFile, Roster, Start, VmConfig,
-    Wreck,
+    Backend, BadKernel, Bell, CpuCount, CpuError, CreateError, KernelFile, LoadError, Roster,
+    Start, VmConfig, Wreck,
 };
 use carrick_wire::{Count, End, JobId, PersonalityName, StartError};
 use std::{
@@ -169,7 +169,7 @@ impl Builder {
             seed,
             own: 0,
         };
-        let loaded = kernel.load(vm.ram(), &first).map_err(Error::BadKernel)?;
+        let loaded = kernel.load(vm.ram(), &first)?;
         let vm = Arc::new(vm);
         link.connect(vm.clone(), loaded.record);
 
@@ -320,8 +320,17 @@ pub enum Error {
     NoHypervisor,
     /// The hypervisor is there, and this process may not use it. On a Mac the program must be signed for it.
     NoPermission,
-    /// The host has no more machines to give. On a Mac each process has one at a time.
+    /// This process has a machine already, and on a Mac each process has one at a time. Once
+    /// [`Machine::shutdown`] has returned, the next one can start.
+    OneMachinePerProcess,
+    /// The host has no more machines to give.
     TooManyMachines,
+    /// Somebody in this process handles the signal that KVM needs to stop a CPU.
+    SignalInUse(i32),
+    /// No machine can have so much memory here. This is the most.
+    TooMuchMemory { most: u64 },
+    /// This kernel can't start in so little memory, with so many CPUs. This is the least.
+    TooLittleMemory { least: u64 },
     /// Its hypervisor can't do something that we need.
     HostLacks(&'static str),
     /// This isn't a kernel file, or not one for us.
@@ -337,12 +346,23 @@ pub enum Error {
     /// The host refused something.
     Host(io::Error),
 }
+impl From<LoadError> for Error {
+    fn from(why: LoadError) -> Error {
+        match why {
+            LoadError::BadKernel(why) => Error::BadKernel(why),
+            LoadError::TooLittleMemory { least } => Error::TooLittleMemory { least },
+        }
+    }
+}
 impl From<CreateError> for Error {
     fn from(why: CreateError) -> Error {
         match why {
             CreateError::Absent => Error::NoHypervisor,
             CreateError::Denied => Error::NoPermission,
+            CreateError::OnePerProcess => Error::OneMachinePerProcess,
             CreateError::Busy => Error::TooManyMachines,
+            CreateError::SignalInUse(signal) => Error::SignalInUse(signal),
+            CreateError::TooMuch { most } => Error::TooMuchMemory { most },
             CreateError::Lacks(what) => Error::HostLacks(what),
             CreateError::Host(why) => Error::Host(why),
         }
@@ -353,7 +373,20 @@ impl fmt::Display for Error {
         match self {
             Error::NoHypervisor => f.write_str("this host has no hypervisor that we can use"),
             Error::NoPermission => f.write_str("this process may not use the hypervisor"),
+            Error::OneMachinePerProcess => f.write_str("this process has a machine already"),
             Error::TooManyMachines => f.write_str("no more machines can be started here"),
+            Error::SignalInUse(signal) => {
+                write!(
+                    f,
+                    "a handler in this process has signal {signal}, which we need"
+                )
+            }
+            Error::TooMuchMemory { most } => {
+                write!(f, "a machine can have at most {most} bytes of memory here")
+            }
+            Error::TooLittleMemory { least } => {
+                write!(f, "this machine needs at least {least} bytes of memory")
+            }
             Error::HostLacks(what) => write!(f, "this host's hypervisor lacks {what}"),
             Error::BadKernel(why) => write!(f, "the kernel file is no good: {why:?}"),
             Error::TooBig { most } => write!(f, "the payload has more than {most} bytes"),
@@ -370,7 +403,11 @@ impl std::error::Error for Error {
             Error::Host(why) => Some(why),
             Error::NoHypervisor
             | Error::NoPermission
+            | Error::OneMachinePerProcess
             | Error::TooManyMachines
+            | Error::SignalInUse(_)
+            | Error::TooMuchMemory { .. }
+            | Error::TooLittleMemory { .. }
             | Error::HostLacks(_)
             | Error::BadKernel(_)
             | Error::TooBig { .. }
@@ -524,6 +561,59 @@ mod tests {
             assert_eq!(wreck.why, "the kernel wasn't up in 100ms");
             assert_eq!(wreck.registers.len(), 2, "{wreck}");
             // And it's gone, so the next one can start.
+            machine().shutdown(Duration::ZERO).expect("it stops");
+        });
+    }
+
+    /// The kernel sees 512 GiB, and the CPU may address less.
+    #[test]
+    fn a_machine_can_have_so_much_memory_and_no_more() {
+        alone(|| {
+            let with = |bytes| builder().memory(bytes).start(LIMIT);
+            let most = |bytes| match with(bytes).err() {
+                Some(Error::TooMuchMemory { most }) => most,
+                other => panic!("{bytes:#x} bytes: {other:?}"),
+            };
+            let all = most(1 << 52);
+            assert_eq!(most(all + (2 << 20)), all);
+            let machine = with(all).expect("a kernel can have that much");
+            machine.shutdown(Duration::ZERO).expect("it stops");
+        });
+    }
+
+    /// Whoever has a handler for a signal finds out which one it is.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_signal_with_a_handler_is_refused_by_name() {
+        extern "C" fn nothing(_: i32) {}
+        let handle = |how: usize| {
+            // SAFETY: zeros are a good one, but for what we fill in.
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = how;
+            // SAFETY: the handler does nothing, and nobody else here uses this signal.
+            let done = unsafe { libc::sigaction(libc::SIGSTKFLT, &action, std::ptr::null_mut()) };
+            assert_eq!(done, 0, "{}", io::Error::last_os_error());
+        };
+        alone(move || {
+            handle(nothing as extern "C" fn(i32) as usize);
+            let why = builder().start(LIMIT).err();
+            handle(libc::SIG_DFL);
+            assert!(
+                matches!(why, Some(Error::SignalInUse(libc::SIGSTKFLT))),
+                "{why:?}"
+            );
+            machine().shutdown(Duration::ZERO).expect("it stops");
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_second_machine_is_refused_by_name() {
+        alone(|| {
+            let first = machine();
+            let why = builder().start(LIMIT).err();
+            assert!(matches!(why, Some(Error::OneMachinePerProcess)), "{why:?}");
+            first.shutdown(Duration::ZERO).expect("it stops");
             machine().shutdown(Duration::ZERO).expect("it stops");
         });
     }

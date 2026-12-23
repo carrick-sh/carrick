@@ -29,7 +29,7 @@ use carrick_machine::{GuestRam, RAM_BASE};
 #[cfg(carrick_planted)]
 use carrick_sync::DrainList;
 use carrick_sync::{At, Current, Top, Word};
-use carrick_wire::{BootRecord, MAX_CPUS, wrong};
+use carrick_wire::{BootRecord, MAX_CPUS, index, wrong};
 use std::{
     cell::Cell,
     ops::Range,
@@ -64,6 +64,8 @@ pub struct Machine {
     ram: GuestRam,
     /// The kernel's stacks. Only a test runs on one, if it wants to see how deep it went.
     stacks: OnceLock<GuestRam>,
+    /// For each frame, whether [`Arch::map_stack`] has kept it.
+    kept: Vec<AtomicBool>,
     /// For each frame, what was in it when somebody last published it as code.
     code: OnceLock<GuestRam>,
     /// For each frame that is a page table, what CPUs find in it.
@@ -156,6 +158,9 @@ impl Machine {
         let new = Machine {
             ram: GuestRam::new(RAM_BASE, setup.ram).expect("RAM in whole blocks"),
             stacks: OnceLock::new(),
+            kept: (0..setup.ram / PAGE as u64)
+                .map(|_| AtomicBool::new(false))
+                .collect(),
             code: OnceLock::new(),
             found: OnceLock::new(),
             spaces: Mutex::default(),
@@ -211,6 +216,13 @@ impl Machine {
     /// For a test's host side.
     pub fn ram(&self) -> &GuestRam {
         &self.ram
+    }
+    /// Which of RAM's frames it is, counted from 0.
+    fn number(&self, frame: Frame) -> usize {
+        let first = self.ram.base().0 / PAGE as u64;
+        let number = frame.0.checked_sub(first).map(index);
+        let number = number.filter(|n| *n < self.kept.len());
+        number.unwrap_or_else(|| panic!("{frame:?} is outside RAM"))
     }
     /// Below each stack is a gap as long as itself.
     fn stacks(&self) -> &GuestRam {
@@ -617,18 +629,28 @@ unsafe impl Arch for FakeCpu {
         threads::prepare_stack(s, entry, arg)
     }
     const STACKS: usize = 1024;
-    /// A stack is beside RAM, so it needs none of these frames, and no table either.
+    /// A stack is beside RAM. But as on a real CPU, its frames are gone for good, and so is one table for every 64
+    /// places.
     unsafe fn map_stack(
         place: usize,
-        _: [Frame; KernelStack::PAGES],
+        pages: [Frame; KernelStack::PAGES],
         table: Frame,
     ) -> (KernelStack, Option<Frame>) {
+        const PLACES: usize = 64;
         machine().stop_if_held(Host::NEW_STACK, 1);
         static MAPPED: [AtomicBool; FakeCpu::STACKS] =
             [const { AtomicBool::new(false) }; FakeCpu::STACKS];
+        static TABLES: [AtomicBool; FakeCpu::STACKS / PLACES] =
+            [const { AtomicBool::new(false) }; FakeCpu::STACKS / PLACES];
         let lowest = Self::stack_at(place);
         let again = MAPPED[place].swap(true, Relaxed);
         assert!(!again, "there is a stack at place {place} already");
+        let unused = TABLES[place / PLACES].swap(true, Relaxed) || wrong!(NoStackKeepsATable);
+        for frame in pages.into_iter().chain((!unused).then_some(table)) {
+            let again = machine().kept[machine().number(frame)].swap(true, Relaxed);
+            let fine = !again || wrong!(AFrameIsInTwoStacks);
+            assert!(fine, "{frame:?} belongs to a stack already");
+        }
         // Miri says itself who uses what.
         #[cfg(not(miri))]
         // SAFETY: the gap below this stack, which nobody uses.
@@ -639,7 +661,7 @@ unsafe impl Arch for FakeCpu {
         }
         // SAFETY: nobody had the place before, and nobody ever gives the memory back.
         let stack = unsafe { KernelStack::new(lowest) };
-        (stack, Some(table))
+        (stack, unused.then_some(table))
     }
     fn stack_at(place: usize) -> NonNull<u8> {
         assert!(
@@ -680,13 +702,9 @@ unsafe impl Arch for FakeCpu {
         memory::publish_code(frame)
     }
     fn window(frame: Frame) -> NonNull<u8> {
-        let ram = &machine().ram;
-        let (start, len) = ram.mapping();
-        let at = frame.start().0.checked_sub(ram.base().0);
-        let at = at.filter(|at| *at < len);
-        let at = at.unwrap_or_else(|| panic!("{frame:?} is outside RAM"));
+        let number = machine().number(frame);
         // SAFETY: inside the mapping.
-        unsafe { start.add(at as usize) }
+        unsafe { machine().ram.mapping().0.add(number * PAGE) }
     }
     unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize {
         // SAFETY: the caller's.
@@ -706,6 +724,8 @@ unsafe impl Arch for FakeCpu {
     fn now() -> Ticks {
         machine().now()
     }
+    /// One that is set after the last one was due, and before the CPU has looked at `pending`, is always lost here.
+    /// On arm64 that depends on when the interrupt comes, because it turns the timer off.
     fn alarm(at: Option<Ticks>) {
         let cpu = if wrong!(OneAlarmForAll) {
             CpuId(0)
@@ -717,7 +737,12 @@ unsafe impl Arch for FakeCpu {
         if wrong!(TheOldAlarmStays) && alarm.is_some() {
             return;
         }
-        *alarm = at;
+        let pending = &one.head.pending;
+        if alarm.is_some_and(|old| old <= Self::now()) {
+            pending.fetch_or(CpuHead::ALARM, Relaxed);
+        }
+        let rings = pending.load(Relaxed) & CpuHead::ALARM != 0 && !wrong!(ANewAlarmAlwaysStays);
+        *alarm = at.filter(|_| !rings);
         one.clock.notify_one()
     }
     fn idle() {

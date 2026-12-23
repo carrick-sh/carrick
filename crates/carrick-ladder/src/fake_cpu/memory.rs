@@ -439,7 +439,8 @@ pub(super) unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usiz
     // SAFETY: the caller's.
     unsafe { copy(to, from.cast_mut(), len, Access::Write, write) }
 }
-/// Page by page. How many bytes are left.
+/// How many bytes are left. As on arm64, it goes word by word where the program's address allows it, and else byte
+/// by byte. A flush may come between any two, so one copy may have parts of two pages.
 ///
 /// # Safety
 /// `ours` has `len` bytes, as [`Racy::new`] wants them.
@@ -450,11 +451,19 @@ unsafe fn copy(
     access: Access,
     piece: impl Fn(&Racy<'_>, &Racy<'_>),
 ) -> usize {
+    const WORD: usize = size_of::<u64>();
     let ours = NonNull::new(ours).expect("kernel memory");
     let mut done = 0;
     while done < len {
         let at = program.get() + done as u64;
-        let most = (PAGE - index(at % PAGE as u64)).min(len - done);
+        let left = len - done;
+        let most = if wrong!(ACopyIsOnePiece) {
+            left.min(PAGE - index(at % PAGE as u64))
+        } else if left >= WORD && at.is_multiple_of(WORD as u64) {
+            WORD
+        } else {
+            1
+        };
         // SAFETY: inside what the caller gave us.
         let ours = unsafe { Racy::new(ours.add(done), most) };
         let refused = reach(at, most, access, |program| piece(&program, &ours)).is_err();

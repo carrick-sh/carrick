@@ -1,5 +1,5 @@
 //! What a machine leaves behind: how its kernel died, and what it had counted.
-use crate::{CpuId, Gpa, GuestRam, RegisterValue};
+use crate::{CpuId, Gpa, GuestRam};
 use carrick_wire::{Atomics, BootRecord, Count, CrashRecord, TraceRing, index};
 use std::{
     fmt,
@@ -35,9 +35,9 @@ impl fmt::Display for Crash {
         )
     }
 }
-/// One CPU's registers.
+/// One CPU's registers, by the names that its manual has for them.
 #[derive(Clone, Debug)]
-pub struct RegisterFile(pub Vec<RegisterValue>);
+pub struct RegisterFile(pub Vec<(&'static str, u64)>);
 
 /// All of it, for whoever has to explain why the machine died.
 #[derive(Clone, Debug)]
@@ -59,8 +59,8 @@ impl fmt::Display for Wreck {
         }
         for (cpu, RegisterFile(all)) in &self.registers {
             write!(f, "\ncpu {} registers:", cpu.0)?;
-            for r in all {
-                write!(f, " {:#x}={:#x}", r.register, r.value)?;
+            for (name, value) in all {
+                write!(f, " {name}={value:#x}")?;
             }
         }
         Ok(())

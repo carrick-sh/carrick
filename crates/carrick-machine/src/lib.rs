@@ -127,8 +127,16 @@ pub enum CreateError {
     Absent,
     /// No entitlement, or no permission.
     Denied,
-    /// Out of machines, or this process already has the one it may have.
+    /// The host has no more machines to give.
     Busy,
+    /// This process has the one machine that its host lets it have.
+    OnePerProcess,
+    /// A kick needs this signal, and somebody in this process has a handler for it.
+    SignalInUse(i32),
+    /// No guest can have so much RAM here. This is the most.
+    TooMuch {
+        most: u64,
+    },
     /// It is here, but lacks something that we need.
     Lacks(&'static str),
     Host(io::Error),

@@ -285,7 +285,12 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             };
             // SAFETY: we hold the lock, and it is in our queue.
             let (who, want) = unsafe { place.waiter() };
-            let Some(want) = pick(&want) else { continue };
+            let Some(want) = pick(&want) else {
+                if wrong!(TheLastWaiterMustMove) {
+                    next = self.queue.after(place) // it only stops at one that has moved
+                }
+                continue;
+            };
             let Who::Thread(word, _) = who else {
                 // It would have to be withdrawn from a gate that it never joined.
                 stop("an object can't be moved to another gate")
@@ -427,7 +432,12 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         until: Until,
         veto: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<(), E>,
     ) -> Result<Result<T::Got, Ended>, E> {
-        let accept = until.accept.or(Alerts::KILL);
+        // `Mutex` is the only one who waits for its turn here.
+        let accept = if wrong!(MutexHidesAKill) && T::NAME == "a sleeping lock" {
+            until.accept
+        } else {
+            until.accept.or(Alerts::KILL)
+        };
         self.wait_for(at, me, want, until.deadline, accept, veto)
     }
     /// Sleeps until granted, even if the thread is killed.
