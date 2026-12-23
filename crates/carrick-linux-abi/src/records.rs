@@ -122,6 +122,37 @@ impl FromArg for Many {
     }
 }
 
+/// What arch_prctl(2) is asked for. Any other code is EINVAL, and Linux looks only at the low half. It knows some that the
+/// man page doesn't have, and answers EINVAL to those too if they are switched off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchPrctl {
+    Set(SegmentBase),
+    Get(SegmentBase),
+    /// Whether the program may use the instruction CPUID.
+    Cpuid,
+}
+/// What the CPU adds to every address that names this segment. FS's is the thread pointer of a C library.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentBase {
+    Fs,
+    Gs,
+}
+impl OnlyHere for ArchPrctl {}
+impl FromArg for ArchPrctl {
+    fn from_arg(raw: u64) -> Option<Self> {
+        use SegmentBase::{Fs, Gs};
+        let (fs, gs) = if wrong!(FsIsGs) { (Gs, Gs) } else { (Fs, Gs) };
+        Some(match low_half(raw) {
+            0x1001 => ArchPrctl::Set(gs),
+            0x1002 => ArchPrctl::Set(fs),
+            0x1003 => ArchPrctl::Get(fs),
+            0x1004 => ArchPrctl::Get(gs),
+            0x1011 | 0x1012 => ArchPrctl::Cpuid,
+            _ => return None,
+        })
+    }
+}
+
 /// What getrandom(2) may be asked for: `GRND_NONBLOCK` (1), `GRND_RANDOM` (2), and `GRND_INSECURE` (4), which the man page
 /// doesn't have yet. Anything else is EINVAL, and so are the last two together.
 ///

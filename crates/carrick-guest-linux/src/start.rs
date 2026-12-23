@@ -1,13 +1,14 @@
 //! What a C library asks for before `main`, and what a program can ask about the system.
 //!
-//! Only `getrandom` is written yet. Each declaration has its call's arguments in the order of its man page.
+//! Only `arch_prctl` and `getrandom` are written yet. Each declaration has its call's arguments in the order of its man page.
 use crate::{
-    Arg, GetrandomBuffer, Place, PlaceOrNull, Undecided, arguments,
+    Arg, GetrandomBuffer, LinuxRegs, Place, PlaceOrNull, Undecided, arguments,
     linux::{Early, LinuxThread},
     write::split,
 };
+use carrick_arch::Arch;
 use carrick_kernel::{Cx, Kill};
-use carrick_linux_abi::{ByteCount, Errno, GetrandomFlags, Rlimit, Tid, Utsname, Word};
+use carrick_linux_abi::{ArchPrctl, ByteCount, Errno, GetrandomFlags, Rlimit, Tid, Utsname, Word};
 use carrick_mem::{AccessError, Sys, Transfer};
 use carrick_wire::{Racy, must, wrong};
 
@@ -17,18 +18,43 @@ pub(crate) struct OfProcess {}
 pub(crate) struct OfThread {}
 
 arguments! {
-    pub(crate) unwritten struct ArchPrctlArgs {
-        code: Undecided,
+    pub(crate) struct ArchPrctlArgs {
+        code: ArchPrctl | EINVAL,
         address: Arg,
     }
 }
-/// arch_prctl(2). The code (EINVAL) comes before the address, which is EPERM or EFAULT: that depends on the code.
+/// arch_prctl(2). The code (EINVAL) comes before the address. That is where a segment begins from now on, and EPERM if it's
+/// outside the user half, or it's the place for the answer, and EFAULT if there is none.
 pub(crate) fn arch_prctl<S: Sys>(
-    _: &mut Cx<'_, S>,
+    cx: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    _: ArchPrctlArgs,
-) -> Result<(), Early> {
-    Err(Early::Unwritten)
+    args: ArchPrctlArgs,
+) -> Result<(), Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    let ArchPrctlArgs { code, address } = args;
+    let (code, address) = (code.read()?, address.read());
+    // Only x86-64 has this call, and there each of them is something.
+    let base = <S::A as Arch>::Regs::base;
+    match code {
+        ArchPrctl::Set(which) => {
+            let to = match address.address() {
+                Some(to) => to,
+                None if wrong!(ABadPointerIsForgotten) => return Ok(()),
+                None => return Err(Errno::EPERM.into()),
+            };
+            let mut done = None;
+            cx.extra(|extra| done = base(extra, which).map(|base| base.set(to)));
+            Ok(done.ok_or(Errno::EINVAL)?)
+        }
+        ArchPrctl::Get(which) => {
+            let mut now = None;
+            cx.extra(|extra| now = base(extra, which).map(|base| base.get()));
+            Ok(address.place().put(cx, now.ok_or(Errno::EINVAL)?)?)
+        }
+        ArchPrctl::Cpuid => Err(Early::Unwritten),
+    }
 }
 arguments! {
     pub(crate) unwritten struct SetTidAddressArgs {

@@ -140,6 +140,8 @@ impl Call {
 const EBADF: i64 = -9;
 const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
+#[cfg(target_arch = "x86_64")]
+const EPERM: i64 = -1;
 const EPIPE: i64 = -32;
 const ENOSYS: i64 = -38;
 /// Behind any program's addresses.
@@ -501,6 +503,56 @@ fn random_bytes_of_any_kind() {
     });
     everywhere([Case::into_nothing(&all.collect::<Vec<_>>())]);
 }
+/// arch_prctl(2), which arm64 hasn't got. What a program has set it reads back, and writes it out.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_program_sets_its_thread_pointers() {
+    const SET_GS: u64 = 0x1001;
+    const SET_FS: u64 = 0x1002;
+    const GET_FS: u64 = 0x1003;
+    const GET_GS: u64 = 0x1004;
+    let here = *END - 8;
+    let ask = |code, at| Call {
+        n: 158,
+        fd: code,
+        at,
+        len: 0,
+    };
+    let top = carrick_arch::UserVa::END;
+    let mut calls = Vec::new();
+    let mut said = Vec::new();
+    let mut now = [0u64; 2];
+    let mut look = |calls: &mut Vec<_>, now: &[u64; 2]| {
+        for (get, value) in [(GET_FS, now[0]), (GET_GS, now[1])] {
+            calls.extend([(ask(get, here), 0), (write(1, here, 8), 8)]);
+            said.extend(carrick_wire::bytes_of(&value));
+        }
+    };
+    look(&mut calls, &now);
+    for (which, set) in [(0, SET_FS), (1, SET_GS)] {
+        for to in [0x1234_5678, 1, here, top - 1, 0] {
+            calls.push((ask(set, to), 0));
+            now[which] = to;
+            look(&mut calls, &now);
+        }
+        // Only the low half is the code.
+        calls.push((ask(1 << 32 | set, 0x5000 + set), 0));
+        now[which] = 0x5000 + set;
+        // Nothing of the kernel's, and then it stays as it was.
+        calls.extend([top, 1 << 47, 1 << 63, u64::MAX].map(|to| (ask(set, to), EPERM)));
+        look(&mut calls, &now);
+    }
+    for code in [0, 1, 0x1000, 0x1005, 0x1_0000_0000, u64::MAX] {
+        calls.extend([here, KERNELS].map(|at| (ask(code, at), EINVAL)));
+    }
+    for get in [GET_FS, GET_GS] {
+        calls.extend([0, KERNELS, *END, *END - 4].map(|at| (ask(get, at), EFAULT)));
+    }
+    everywhere([Case {
+        out: Out::Bytes(said),
+        ..Case::into_nothing(&calls)
+    }]);
+}
 /// It asks for so many random bytes in front of others, and then writes all of them out.
 const RANDOM: usize = 5000;
 fn random_and_others() -> Case {
@@ -654,7 +706,16 @@ mod on_carrick {
     };
 
     /// Whoever writes a call puts it here.
-    const WRITTEN: [Named; 3] = [Named::Write, Named::ExitGroup, Named::Getrandom];
+    const WRITTEN: &[Named] = if X86 {
+        &[
+            Named::Write,
+            Named::ExitGroup,
+            Named::Getrandom,
+            Named::ArchPrctl,
+        ]
+    } else {
+        &[Named::Write, Named::ExitGroup, Named::Getrandom]
+    };
 
     fn program(name: &str) -> Vec<u8> {
         let spec = PROGRAMS.iter().chain(TOY).find(|spec| spec.name == name);

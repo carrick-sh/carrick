@@ -8,7 +8,7 @@ use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{End, PersonalityName, StartError, stop, wrong};
 use core::fmt::Write;
 
-/// For one kernel. Three of its calls do something so far: `write`, `exit_group` and `getrandom`.
+/// For one kernel. Four of its calls do something so far: `write`, `exit_group`, `getrandom` and `arch_prctl`.
 pub struct Linux<S: Sys> {
     threads: Pool<LinuxThread<S>>,
     processes: Pool<LinuxProcess<S>>,
@@ -23,7 +23,7 @@ impl<S: Sys> Default for Linux<S> {
 }
 impl<S: Sys> Personality<S> for Linux<S>
 where
-    <S::A as Arch>::Regs: LinuxRegs,
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     fn name(&self) -> PersonalityName {
         LINUX
@@ -107,7 +107,7 @@ impl<S: Sys> Pooled for LinuxThread<S> {
 }
 impl<S: Sys> ThreadRole<S> for LinuxThread<S>
 where
-    <S::A as Arch>::Regs: LinuxRegs,
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     /// Linux doesn't look at the number in an arm64 program's `svc`.
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
