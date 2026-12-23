@@ -161,6 +161,8 @@ carrick_wire::mistakes! {
     EachRequestRings => [
         "carrick-ladder the_trips_of_one_line" says "trips to the host",
         "carrick-ladder hello_makes_exactly_these_requests" says "trips to the host"];
+    /// The host hears that a program's outputs are closed, and in a second trip that it has ended.
+    ItsOutputsRingAlone => ["carrick-ladder hello_makes_exactly_these_requests" says "trips to the host"];
     /// The host may have stopped looking, and nobody tells it that there is more.
     NobodyRings => ["carrick-ladder the_first_line" says "the kernel wasn't up in"];
     /// A CPU takes the replies, and only then clears the note that brought it there.
