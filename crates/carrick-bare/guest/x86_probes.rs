@@ -338,6 +338,56 @@ mod imp {
         }
     }
 
+    /// Its own number is the only thing that a CPU writes here (Intel SDM Vol. 3, "SELF IPI Register").
+    const SEND_TO_SELF: u32 = 0x83f;
+    const UNKNOWN: u32 = 0x44;
+
+    /// The crash record names the place where it came, which `out` has from 1 on: `[pc, sp, frame]`.
+    pub fn unknown_interrupt(cx: &mut Cx) {
+        let out = cx.shared.out[1].as_ptr();
+        // SAFETY: `out` has room for the three, and nothing comes back.
+        unsafe {
+            core::arch::asm!(
+                "lea rsi, [rip + 2f]",
+                "mov [rdi], rsi",
+                "mov [rdi + 8], rsp",
+                "mov [rdi + 16], rbp",
+                "wrmsr",
+                "2: jmp 2b",
+                in("rdi") out,
+                in("ecx") SEND_TO_SELF,
+                in("eax") UNKNOWN,
+                in("edx") 0,
+                options(noreturn)
+            )
+        }
+    }
+    /// As above, but it comes while a program runs.
+    pub fn unknown_interrupt_in_a_program(cx: &mut Cx) {
+        make_space(&[0xeb, 0xfe]); // jumps to itself
+        let mut regs = start();
+        regs.rbp = 0x1234_5678;
+        for (out, value) in cx.shared.out[1..].iter().zip([CODE, SP, regs.rbp]) {
+            out.store(value, Relaxed);
+        }
+        programs::with_interrupts_masked(|| {
+            // Or the kernel would turn back before the program runs.
+            A::cpu().pending.store(0, SeqCst);
+            // SAFETY: it waits until the program runs, because interrupts are off until then.
+            unsafe {
+                core::arch::asm!(
+                    "wrmsr",
+                    in("ecx") SEND_TO_SELF,
+                    in("eax") UNKNOWN,
+                    in("edx") 0,
+                    options(nostack)
+                )
+            }
+            let trap = A::enter_user(&mut regs);
+            panic!("it came back with {trap:?}")
+        })
+    }
+
     const MASKED_VA: u64 = 0x56_0000_0000;
     const GOOD: u64 = 0x5555_5555_5555_5555;
     const POISON: u64 = 0xaaaa_aaaa_aaaa_aaaa;
@@ -485,6 +535,18 @@ pub fn flush_storm(cx: &mut Cx) {
 pub fn flush_waits_out_masked_section(cx: &mut Cx) {
     #[cfg(target_arch = "x86_64")]
     imp::flush_waits_out_masked_section(cx);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = cx;
+}
+pub fn unknown_interrupt(cx: &mut Cx) {
+    #[cfg(target_arch = "x86_64")]
+    imp::unknown_interrupt(cx);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = cx;
+}
+pub fn unknown_interrupt_in_a_program(cx: &mut Cx) {
+    #[cfg(target_arch = "x86_64")]
+    imp::unknown_interrupt_in_a_program(cx);
     #[cfg(not(target_arch = "x86_64"))]
     let _ = cx;
 }

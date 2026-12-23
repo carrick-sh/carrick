@@ -11,7 +11,6 @@ use carrick_wire::arm64::{
 use std::{io, ptr::null_mut, sync::Arc};
 
 const _: () = assert!(size_of::<hv_exit_reason_t>() == size_of::<u32>());
-const _: () = assert!(std::mem::offset_of!(hv_vcpu_exit_t, exception) == 8);
 
 pub struct HvfCpu {
     /// Keeps the VM, RAM and images alive past this CPU's drop (and past `mem::forget`).
@@ -54,20 +53,18 @@ impl HvfCpu {
         cpu.listening = true;
         Ok(cpu)
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the hypervisor's own type can't hold a reason that is newer"
+    )]
     fn exit_reason(&self) -> u32 {
         // SAFETY: `hv_exit_reason_t` is a 4-byte `#[repr(C)]` enum at offset 0. Reading it as a
         // raw `u32` avoids undefined behaviour if a later macOS adds a new exit reason.
         unsafe { self.exit.cast::<u32>().read() }
     }
     fn exit_exception(&self) -> hv_vcpu_exit_exception_t {
-        // SAFETY: `exception` is at byte offset 8 and holds only `u64` fields.
-        unsafe {
-            self.exit
-                .cast::<u8>()
-                .add(8)
-                .cast::<hv_vcpu_exit_exception_t>()
-                .read()
-        }
+        // SAFETY: only this field is read, and it holds only `u64` fields.
+        unsafe { (*self.exit).exception }
     }
     fn get(&self, register: hv_reg_t) -> io::Result<u64> {
         let mut value = 0;

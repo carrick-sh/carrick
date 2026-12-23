@@ -5,4 +5,8 @@ carrick_wire::mistakes! {
     /// stack (#4433).
     StackAtIsShifted => ["carrick-bare concurrent_map_stack_loses_no_table"
         says "`stack_at` isn't where `map_stack` put it"] only_on "aarch64";
+    /// `finish_flush` skips `dsb ish; isb` after broadcast invalidations, so a reader copies a stale
+    /// word before the invalidation completes (#4457).
+    FlushSkipsBarrier => ["carrick-bare flush_waits_for_readers"
+        says "saw stale word"] only_on "aarch64";
 }

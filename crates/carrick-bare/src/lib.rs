@@ -1,7 +1,7 @@
 //! What the host and the bare guest agree on, and the host's side of a test.
 #![cfg_attr(target_os = "none", no_std)]
 #![deny(clippy::todo)]
-use carrick_wire::{Atomics, MAX_CPUS};
+use carrick_wire::{Atomics, BootRecord, Gpa, MAX_CPUS};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 
 #[cfg(not(target_os = "none"))]
@@ -9,15 +9,17 @@ mod host;
 #[cfg(not(target_os = "none"))]
 pub use host::*;
 
-/// In the first free page of RAM. The host asks for one test from [`TESTS`], and each
-/// participating CPU records completed rounds in `done[cpu]` (with summary counts in `out`).
+/// A test's own page, [just below](Shared::at) the free part of RAM. The host asks for one test from the
+/// kernel file's list, and each participating CPU records completed rounds in `done[cpu]` (with summary
+/// counts in `out`).
 ///
-/// The expected halt and counting rule for each test live beside its name in [`TESTS`].
+/// The expected halt and counting rule for each test live beside its name in that list, such as
+/// [`TESTS`].
 #[repr(C)]
 pub struct Shared {
-    /// A place in [`TESTS`].
+    /// A place in the list.
     pub test: AtomicU32,
-    /// How often to repeat it. Each test's rule in [`TESTS`] says what counts as once.
+    /// How often to repeat it. Each test's rule says what counts as once.
     pub rounds: AtomicU32,
     /// What it wants to report.
     pub out: [AtomicU64; 8],
@@ -30,6 +32,15 @@ pub struct Shared {
 const _: () = assert!(size_of::<Shared>() == 8 + 64 + 4 * MAX_CPUS + 4 + 500);
 // SAFETY: every field is an atomic, and the assertion above leaves no room for padding.
 unsafe impl Atomics for Shared {}
+impl Shared {
+    /// Where it is, for both sides. The loader puts whatever starts the machine wants on the last page
+    /// before the free ones.
+    pub const fn at(record: &BootRecord) -> Gpa {
+        const PAGE: u64 = 4096;
+        const { assert!(size_of::<Shared>() as u64 <= PAGE) };
+        Gpa(record.free_base - PAGE)
+    }
+}
 
 /// How `passes` verifies completed rounds for a test that expects `HaltCode::DONE`.
 /// Every CPU must also report `done[cpu] > 0`, with no exceptions.
@@ -44,7 +55,7 @@ pub enum CountRule {
     TotalInOut0,
 }
 
-/// What a test in [`TESTS`] is expected to do.
+/// What a test is expected to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TestRule {
     /// Halts with `DONE`, no words, no crash records, and satisfies the [`CountRule`].
@@ -53,14 +64,14 @@ pub enum TestRule {
     Fatal,
 }
 
-/// One entry in [`TESTS`]: its name and the rule it must meet.
+/// One entry in a kernel file's list: a test's name and the rule it must meet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TestSpec {
     pub name: &'static str,
     pub rule: TestRule,
 }
 
-/// Every test, in the guest's order, with its rule beside its name.
+/// Every test of `carrick-bare`'s own guest, in its order, with its rule beside its name.
 pub const TESTS: &[TestSpec] = &[
     TestSpec {
         name: "user_registers_survive_a_trap",
@@ -163,11 +174,23 @@ pub const TESTS: &[TestSpec] = &[
         rule: TestRule::Done(CountRule::EachCpu),
     },
     TestSpec {
+        name: "x86_unknown_interrupt",
+        rule: TestRule::Fatal,
+    },
+    TestSpec {
+        name: "x86_unknown_interrupt_in_a_program",
+        rule: TestRule::Fatal,
+    },
+    TestSpec {
         name: "a_cpu_flushes_its_own_range",
         rule: TestRule::Done(CountRule::EachCpu),
     },
     TestSpec {
         name: "control_own_range_not_flushed",
         rule: TestRule::Fatal,
+    },
+    TestSpec {
+        name: "the_fault_path_answers_a_flush",
+        rule: TestRule::Done(CountRule::EachCpu),
     },
 ];

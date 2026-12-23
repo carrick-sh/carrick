@@ -1,5 +1,5 @@
 //! Requests to the host. Each waits in a numbered slot, and is answered exactly once (SLOT).
-use crate::{Atomics, Gpa, MAX_CPUS};
+use crate::{Atomics, Gpa, MAX_CPUS, laid_out};
 use core::{
     mem::offset_of,
     sync::atomic::{AtomicU32, AtomicU64},
@@ -165,15 +165,15 @@ pub struct CpuRings {
 // padding.
 unsafe impl Atomics for SlotTable {}
 const _: () = {
-    assert!(size_of::<Slot>() == 128);
-    assert!(offset_of!(Slot, op) == 0 && offset_of!(Slot, stream) == 4);
-    assert!(offset_of!(Slot, args) == 8 && offset_of!(Slot, data) == 40);
-    assert!(offset_of!(Slot, count) == 88 && offset_of!(Slot, error) == 96);
-    assert!(offset_of!(Ring, tail) == 0 && offset_of!(Ring, head) == 128);
-    assert!(offset_of!(Ring, slots) == 256 && size_of::<Ring>() == 256 + SLOTS * 4);
-    assert!(offset_of!(CpuRings, outbox) == 0);
-    assert!(offset_of!(CpuRings, replies) == size_of::<Ring>());
-    assert!(size_of::<CpuRings>() == 2 * size_of::<Ring>());
-    assert!(offset_of!(SlotTable, slots) == 0 && offset_of!(SlotTable, cpus) == SLOTS * 128);
-    assert!(size_of::<SlotTable>() == SLOTS * 128 + MAX_CPUS * size_of::<CpuRings>());
+    laid_out(size_of::<Slot>() == 128);
+    laid_out(offset_of!(Slot, op) == 0 && offset_of!(Slot, stream) == 4);
+    laid_out(offset_of!(Slot, args) == 8 && offset_of!(Slot, data) == 40);
+    laid_out(offset_of!(Slot, count) == 88 && offset_of!(Slot, error) == 96);
+    laid_out(offset_of!(Ring, tail) == 0 && offset_of!(Ring, head) == 128);
+    laid_out(offset_of!(Ring, slots) == 256 && size_of::<Ring>() == 256 + SLOTS * 4);
+    laid_out(offset_of!(CpuRings, outbox) == 0);
+    laid_out(offset_of!(CpuRings, replies) == size_of::<Ring>());
+    laid_out(size_of::<CpuRings>() == 2 * size_of::<Ring>());
+    laid_out(offset_of!(SlotTable, slots) == 0 && offset_of!(SlotTable, cpus) == SLOTS * 128);
+    laid_out(size_of::<SlotTable>() == SLOTS * 128 + MAX_CPUS * size_of::<CpuRings>());
 };

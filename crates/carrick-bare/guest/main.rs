@@ -10,6 +10,8 @@ mod code;
 #[cfg(target_os = "none")]
 mod copies;
 #[cfg(target_os = "none")]
+mod faults;
+#[cfg(target_os = "none")]
 mod flush_parked;
 #[cfg(target_os = "none")]
 mod forged;
@@ -92,10 +94,19 @@ const TESTS: &[Test] = &[
         "x86_flush_waits_out_masked_section",
         x86_probes::flush_waits_out_masked_section,
     ),
+    ("x86_unknown_interrupt", x86_probes::unknown_interrupt),
+    (
+        "x86_unknown_interrupt_in_a_program",
+        x86_probes::unknown_interrupt_in_a_program,
+    ),
     ("a_cpu_flushes_its_own_range", smp::flushes_own_range),
     (
         "control_own_range_not_flushed",
         smp::control_own_range_not_flushed,
+    ),
+    (
+        "the_fault_path_answers_a_flush",
+        faults::path_answers_a_flush,
     ),
 ];
 

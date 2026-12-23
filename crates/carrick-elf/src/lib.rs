@@ -8,7 +8,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(clippy::todo)]
-use carrick_wire::{Cursor, index, record};
+use carrick_wire::{Cursor, index, laid_out, record};
 
 record! {
     /// How far into the file.
@@ -107,7 +107,7 @@ impl Ident {
         _unused: [0; 7],
     };
 }
-const _: () = assert!(size_of::<FileHeader>() == 64 && size_of::<Segment>() == 56);
+const _: () = laid_out(size_of::<FileHeader>() == 64 && size_of::<Segment>() == 56);
 /// Then there are at least as many, and the real count is in the first section's header (elf(5),
 /// `PN_XNUM`). We don't look there.
 const COUNT_IS_ELSEWHERE: u16 = 0xffff;
@@ -185,7 +185,8 @@ fn segments<'a>(file: &'a [u8], header: &FileHeader) -> Option<Cursor<'a>> {
         return None;
     }
     let mut at = Cursor::starting(file, index(header.segments.0))?;
-    at.bytes(count * size_of::<Segment>()).map(Cursor::new)
+    let len = count.checked_mul(size_of::<Segment>())?;
+    at.bytes(len).map(Cursor::new)
 }
 
 /// The notes in one segment. It ends before the first that isn't all there.
