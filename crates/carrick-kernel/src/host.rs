@@ -281,8 +281,12 @@ impl<S: Sys> HostPort<S> {
         self.out.set(self.out.get() + 1);
         count::<S>(Count::Request);
         trace::<S>(Event::RequestSent, id.0.into(), 0);
-        if self.rings().outbox.push(id) {
+        if self.rings().outbox.push(id) && !wrong!(NobodyRings) {
             self.must_ring.set(true)
+        }
+        if wrong!(EachRequestRings) {
+            self.must_ring.set(true);
+            self.ring()
         }
     }
     /// One doorbell for everything started since the last.

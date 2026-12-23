@@ -74,11 +74,20 @@ carrick_wire::mistakes! {
     FailsBeforeTheOpens => ["carrick-ladder many_programs_that_never_run" says ", which nobody offers"];
     /// Each way out of the kernel rings for the host, whether there is anything for it or not.
     RingsForNothing => ["carrick-ladder the_first_line" says "it rings when there is nothing"];
+    /// Each request rings for itself, though more of them come at once.
+    EachRequestRings => ["carrick-ladder the_trips_of_one_line" says "trips to the host"];
+    /// The host may have stopped looking, and nobody tells it that there is more.
+    NobodyRings => ["carrick-ladder the_first_line" says "it is still waiting for the kernel"];
+    /// A CPU takes the replies, and only then clears the note that brought it there.
+    LooksThenClears => ["carrick-ladder many_programs_side_by_side" says "it is still waiting for the kernel"];
     /// The last program has let go of a stream, and nobody tells the host.
     CloseForgotten => ["carrick-ladder the_first_line" says "SLOT: the machine is over"];
     /// A stream's last slot is the next one's first.
     StreamsShareASlot => ["carrick-kernel host::tests::every_stream_has_slots_of_its_own"
         says "has two owners, and one is 1"];
+    /// `Open` or `Close` has been answered, and its slot isn't back.
+    ControlSlotLost => ["carrick-ladder the_first_line"
+        says "SLOT: a stream went while a request was out for it"];
     /// What goes to the host always begins where the buffer does, however much has gone already.
     SendsFromTheStart => ["carrick-ladder a_full_stream_makes_the_writer_wait"
         says "the program's output is wrong"];

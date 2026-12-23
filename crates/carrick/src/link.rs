@@ -18,11 +18,13 @@ use carrick_wire::{
 use std::{
     any::Any,
     collections::TryReserveError,
+    hint,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex, OnceLock, PoisonError, RwLock,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
+    time::{Duration, Instant},
 };
 
 /// What no correct kernel does. Whoever gets it stops the machine first, and lets go of the reply after
@@ -263,16 +265,26 @@ impl Wire {
     }
     /// Nobody runs code from the slots or the rings, so [`GuestRam::wrote`] needn't hear of these writes.
     fn answer(&self, slot: SlotId, cpu: CpuId, reply: Reply) {
-        self.slot(slot).answer(reply);
+        if !wrong!(AnswerAfterPush) {
+            self.slot(slot).answer(reply);
+        }
         // Before the number goes out, because the kernel may use the slot again at once.
         let was_out = self.is_out(slot).swap(false, Relaxed);
         debug_assert!(was_out, "{slot:?} gets an answer, and it isn't out");
         let asleep = {
-            let _one = lock(self.sender(cpu));
+            let _one = (!wrong!(TwoSendersNoLock)).then(|| lock(self.sender(cpu)));
             self.rings(cpu).replies.push(slot)
         };
         if asleep && !wrong!(ReplyDoesntInterrupt) {
             self.with_vm(|vm| vm.interrupt(cpu));
+        }
+        if wrong!(AnswerAfterPush) {
+            // Time enough for the kernel to look.
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(1) {
+                hint::spin_loop();
+            }
+            self.slot(slot).answer(reply);
         }
     }
     /// Nothing, once every CPU has left.
@@ -393,5 +405,86 @@ impl GuestBuf {
         }
         self.ram.wrote(self.span.at, end as u64);
         Some(end as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carrick_machine::RAM_BASE;
+    use std::{array, thread};
+
+    /// Its machine has gone already, so nobody is interrupted.
+    fn wire() -> Arc<Wire> {
+        let len = size_of::<SlotTable>().next_multiple_of(2 << 20);
+        let ram = GuestRam::new(RAM_BASE, len as u64).unwrap();
+        let record = BootRecord {
+            protocol: 0,
+            bytes: 0,
+            cpus: 1,
+            planted: 0,
+            ram_base: RAM_BASE.0,
+            ram_len: len as u64,
+            free_base: 0,
+            images_base: 0,
+            images_len: 0,
+            counter_hz: 0,
+            slots: RAM_BASE.0,
+            trace: 0,
+            crash: 0,
+            platform: [0; 4],
+            seed: [0; 32],
+        };
+        Arc::new(Wire {
+            vm: RwLock::new(Hypervisor::Gone { entry_refusals: 0 }),
+            ram: Arc::new(ram),
+            record,
+            out: (0..SLOTS).map(|_| AtomicBool::new(true)).collect(),
+            senders: vec![Mutex::default()],
+        })
+    }
+
+    /// Several threads answer one CPU, and it looks all the while.
+    #[test]
+    fn each_answer_comes_once_and_whole() {
+        const THREADS: usize = 8;
+        let (wire, cpu) = (wire(), CpuId(0));
+        let answer = |slot: SlotId| Reply {
+            count: 1 + u64::from(slot.0),
+            error: None,
+        };
+        let mut missing: Vec<_> = (0..SLOTS).map(Some).collect();
+        let mut odd = Vec::new();
+        thread::scope(|all| {
+            let threads: [_; THREADS] = array::from_fn(|n| {
+                let wire = &wire;
+                all.spawn(move || {
+                    for slot in (n..SLOTS).step_by(THREADS) {
+                        let slot = SlotId(slot as u32);
+                        wire.answer(slot, cpu, answer(slot));
+                    }
+                })
+            });
+            loop {
+                let over = threads.iter().all(|thread| thread.is_finished());
+                while let Some(slot) = wire.rings(cpu).replies.pop().unwrap_or_else(|_| {
+                    odd.push("the ring makes no sense".into());
+                    None
+                }) {
+                    let got = wire.slot(slot).answered();
+                    if got != Ok(answer(slot)) || missing[slot.0 as usize].take().is_none() {
+                        odd.push(format!("{slot:?} brings {got:?}"));
+                    }
+                }
+                if over || !odd.is_empty() {
+                    break;
+                }
+            }
+        });
+        let missing = missing.iter().flatten().count();
+        assert!(
+            odd.is_empty() && missing == 0,
+            "not every answer comes once and whole: {odd:?}, and {missing} are missing"
+        );
     }
 }

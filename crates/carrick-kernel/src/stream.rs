@@ -291,13 +291,16 @@ impl<S: Sys> Outgoing<S> {
         }
     }
     fn opened_or_closed(&mut self, slot: OwnedSlot, reply: Reply) {
+        if !wrong!(ControlSlotLost) {
+            self.control = Some(slot);
+        }
+        if self.host != HostEnd::Asked {
+            return moved_nothing(&reply);
+        }
         moved_nothing(&reply);
-        self.control = Some(slot);
-        if self.host == HostEnd::Asked {
-            match reply.error {
-                None => self.host = HostEnd::Open,
-                Some(why) => self.give_up(HostEnd::Refused(why)),
-            }
+        match reply.error {
+            None => self.host = HostEnd::Open,
+            Some(why) => self.give_up(HostEnd::Refused(why)),
         }
     }
 }

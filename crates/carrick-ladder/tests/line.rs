@@ -21,8 +21,11 @@ fn alone(test: impl FnOnce() + Send + 'static) {
     carrick_bare::alone(LIMIT, test)
 }
 fn machine() -> Machine {
+    with_cpus(2)
+}
+fn with_cpus(cpus: u32) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
-    let machine = Machine::builder(kernel).cpus(2).memory(64 << 20);
+    let machine = Machine::builder(kernel).cpus(cpus).memory(64 << 20);
     machine.start(LIMIT).expect("a machine")
 }
 fn program(name: &str) -> LaunchSpec {
@@ -92,6 +95,20 @@ fn the_first_line() {
             assert_eq!(count(Count::Reply), 7, "the host's replies");
             assert_eq!(count(Count::Doorbell), counts.doorbells);
             assert!(counts.doorbells <= 7, "it rings when there is nothing");
+        }
+    })
+}
+/// On one CPU nothing depends on who is faster. So this is how often the kernel goes to the host for one line,
+/// and not once more: some of its seven requests go together.
+#[test]
+fn the_trips_of_one_line() {
+    alone(|| {
+        for _ in 0..20 {
+            let machine = with_cpus(1);
+            says_hello(&machine);
+            let counts = stop(machine);
+            assert_eq!(counts.kernel[Count::Request as usize], 7);
+            assert_eq!(counts.doorbells, 5, "trips to the host");
         }
     })
 }
@@ -215,6 +232,19 @@ fn a_program_that_prints_for_ever() {
         assert_eq!(output.end, EXITED, "it heard that nobody takes more");
         says_hello(&machine);
         assert_eq!(left(&stop(machine)), NOTHING);
+    })
+}
+/// It waits for another program that never comes. 1.3c will end it. Until then the kernel says what is wrong.
+#[test]
+fn a_stop_beside_a_program_that_sleeps() {
+    alone(|| {
+        let machine = machine();
+        let running = machine.run(program("toy_token")).expect("a launch");
+        running.loaded().expect("it runs");
+        drop(running);
+        let end = machine.shutdown_counted(Duration::ZERO);
+        let why = format!("{:?}", end.expect_err("it should have crashed"));
+        assert!(why.contains("`Stop` while programs run"), "{why}");
     })
 }
 /// They end at any moment, and there is only one slot to say so.

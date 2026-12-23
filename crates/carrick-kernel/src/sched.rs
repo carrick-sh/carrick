@@ -84,12 +84,18 @@ impl<S: Sys> ThisCpu<S> {
     /// time too, which a call may set, or an errand.
     pub(crate) fn catch_up(&self, at: &mut At<'_, Drain>) -> Option<Ticks> {
         loop {
+            if wrong!(LooksThenClears) {
+                drain_here::<S>(at);
+                (0..10_000).for_each(|_| spin_loop()); // time enough for the host to answer
+            }
             // First of all, or we'd lose what comes while we look.
             let came = S::A::cpu().pending.swap(0, SeqCst);
             if came & CpuHead::ALARM != 0 && !wrong!(RungAlarmStaysSet) {
                 self.alarm.set(None); // it's off now, even if it came too early
             }
-            drain_here::<S>(at);
+            if !wrong!(LooksThenClears) {
+                drain_here::<S>(at);
+            }
             let first = self.timers.tick(at, S::A::now());
             if !self.drain_list.is_empty() && !wrong!(IdleSleepsOnErrands) {
                 continue; // it was an object's time
