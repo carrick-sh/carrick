@@ -106,10 +106,8 @@ impl KernelFile {
         let own = places.next::<u8>(start.own)?;
         let free = places.next::<u8>(0)?;
         places.next::<u8>(KERNEL_NEEDS)?;
-        let least = places.ram();
-        if least > most_ram(REACH) {
-            return Err(BadKernel::TooBig.into());
-        }
+        let least = places.ram().filter(|&least| least <= most_ram(REACH));
+        let least = least.ok_or(BadKernel::TooBig)?;
         if least > ram.len() {
             return Err(LoadError::TooLittleMemory { least });
         }
@@ -155,8 +153,7 @@ struct Places {
 impl Places {
     /// Somebody else has chosen this place. It is no good if no RAM has it.
     fn keep(&mut self, at: Gpa, len: u64) -> Result<(), BadKernel> {
-        let end = at.0.checked_add(len).filter(|&end| end <= REACH);
-        let end = end.filter(|_| at >= self.base);
+        let end = at.0.checked_add(len).filter(|_| at >= self.base);
         self.end = self.end.max(Gpa(end.ok_or(BadKernel::TooBig)?));
         Ok(())
     }
@@ -170,9 +167,9 @@ impl Places {
         Ok(at)
     }
     /// The least RAM that has room for all of them. RAM comes in whole blocks.
-    fn ram(&self) -> u64 {
-        let len = self.end.0.saturating_sub(self.base.0);
-        len.next_multiple_of(BLOCK as u64)
+    fn ram(&self) -> Option<u64> {
+        let len = self.end.0.checked_sub(self.base.0)?;
+        len.checked_next_multiple_of(BLOCK as u64)
     }
 }
 /// An arm64 Mac's CPUs may still have what was there before in their instruction caches, and the

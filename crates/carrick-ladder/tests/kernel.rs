@@ -135,6 +135,12 @@ fn a_panic_is_recorded() {
     );
     assert_eq!(crash.thread, 4, "{crash:?}");
 }
+/// What each CPU says that stops at such a boot record. It never gets as far as a test.
+fn last_words(cpus: u32, change: fn(&mut BootRecord)) -> Vec<String> {
+    let crashes = machine::stops_with(&KERNEL, ROWS[0].name, cpus, change);
+    assert!(!crashes.is_empty(), "nobody says why");
+    crashes.into_iter().map(|crash| crash.why).collect()
+}
 /// The CPU layer looks at the boot record first of all. The kernel file has no words for what it finds there,
 /// because its panic handler doesn't know yet where they go. So the layer has to say it itself, on any CPU.
 #[test]
@@ -162,9 +168,8 @@ fn a_law_that_breaks_before_the_kernel() {
     ));
     for (change, why) in laws {
         for cpus in [1, 2] {
-            for said in machine::refuses(&KERNEL, cpus, change) {
-                assert_eq!(said, why, "{cpus} CPUs");
-            }
+            let said = last_words(cpus, change);
+            assert!(said.iter().all(|said| said == why), "{cpus} CPUs: {said:?}");
         }
     }
 }
@@ -176,8 +181,8 @@ fn a_kernel_without_room() {
         let short = |record: &mut BootRecord| {
             record.ram_len = record.free_base - record.ram_base + KERNEL_NEEDS - 4096;
         };
-        for said in machine::refuses(&KERNEL, cpus, short) {
-            assert!(said.contains("too little memory for the kernel"), "{said}");
-        }
+        let said = last_words(cpus, short);
+        let right = |said: &String| said.contains("too little memory for the kernel");
+        assert!(said.iter().all(right), "{cpus} CPUs: {said:?}");
     }
 }

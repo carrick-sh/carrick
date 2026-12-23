@@ -1,7 +1,5 @@
 //! Builds one of the ladder's own kernel files, and starts machines with it.
-use carrick_bare::{
-    End, TestKernel, TestSpec, build_kernel, passes as passes_on, run as run_on, run_told,
-};
+use carrick_bare::{End, TestKernel, TestSpec, build_kernel, passes as passes_on, run_told};
 #[cfg(target_os = "macos")]
 use carrick_hvf::Hvf as Machine;
 #[cfg(target_os = "linux")]
@@ -37,17 +35,18 @@ pub fn passes(kernel: &TestKernel, test: &str, rounds: u32) -> End {
 }
 /// The guest itself stops the machine. Returns what the CPU that did so has left.
 pub fn stops(kernel: &TestKernel, test: &str, cpus: u32) -> Crash {
-    let mut end = alone(|| run_on::<Machine>(kernel, OPTIONS, test, cpus, 1));
-    assert_eq!(end.halt, HaltCode::FATAL, "{end}");
-    assert_eq!(end.crashes.len(), 1, "one CPU stops: {end}");
-    end.crashes.remove(0)
+    let mut crashes = stops_with(kernel, test, cpus, |_| {});
+    assert_eq!(crashes.len(), 1, "one CPU stops: {crashes:?}");
+    crashes.remove(0)
 }
-/// The guest stops the machine, because its boot record can't be true. Returns what each CPU says about it.
-pub fn refuses(kernel: &TestKernel, cpus: u32, change: fn(&mut BootRecord)) -> Vec<String> {
-    // It doesn't get as far as a test.
-    let test = kernel.tests[0].name;
+/// The same, with a boot record that the test has changed. Several CPUs may stop at once.
+pub fn stops_with(
+    kernel: &TestKernel,
+    test: &str,
+    cpus: u32,
+    change: fn(&mut BootRecord),
+) -> Vec<Crash> {
     let end = alone(|| run_told::<Machine>(kernel, OPTIONS, test, cpus, change));
     assert_eq!(end.halt, HaltCode::FATAL, "{end}");
-    assert!(!end.crashes.is_empty(), "nobody says why: {end}");
-    end.crashes.into_iter().map(|crash| crash.why).collect()
+    end.crashes
 }

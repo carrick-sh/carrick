@@ -244,13 +244,19 @@ fn a_kernel_that_does_not_fit_is_refused() {
         file.load(ram, &start(1, 0))
     };
     let all = ram();
+    // With this one, the largest machine is full.
+    let small = load(RAM, PAGE, &all).unwrap().record;
+    let largest = most_ram(REACH) - (small.free_base - RAM - PAGE + KERNEL_NEEDS);
+    let least = most_ram(REACH);
+    let why = Some(LoadError::TooLittleMemory { least });
+    assert_eq!(load(RAM, largest, &all).err(), why);
+    let all = ram();
     for (at, len) in [
         (RAM - 1, 1),
         (RAM, u64::MAX),
         (u64::MAX, 1),
-        (REACH - 1, 1),
-        (REACH - 1, 2),
-        (RAM, most_ram(REACH)),
+        (RAM, u64::MAX - RAM - BLOCK),
+        (RAM, largest + 1),
     ] {
         let loaded = load(at, len, &all);
         let why = Some(LoadError::BadKernel(BadKernel::TooBig));

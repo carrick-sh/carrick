@@ -29,6 +29,7 @@ pub(super) fn write(cpu: CpuId, site: [u64; 5], text: &str) {
 }
 /// A law about what the CPU layer finds before it calls the kernel. The kernel file's panic handler doesn't know
 /// yet where its words go, so `check` would lose them.
+#[expect(clippy::fn_params_excessive_bools, reason = "as for `check`")]
 pub(super) fn holds(law: bool, why: &str) {
     if !law {
         write(here().head.id, [0; 5], why);

@@ -183,7 +183,7 @@ impl<A: Arch> Home<A> {
                 "a page isn't aligned enough for the kernel",
             );
             check(
-                size_of::<Self>() + ROOM <= KERNEL_NEEDS as usize,
+                (size_of::<Self>() + ROOM) as u64 <= KERNEL_NEEDS,
                 "the kernel and its first buffer need more than the loader leaves free",
             )
         };
