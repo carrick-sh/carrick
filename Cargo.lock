@@ -231,6 +231,7 @@ name = "carrick-soft-x86"
 version = "0.0.0"
 dependencies = [
  "carrick-cpu-model",
+ "carrick-machine",
  "carrick-soft",
  "carrick-wire",
  "iced-x86",

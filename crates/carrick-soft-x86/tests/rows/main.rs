@@ -1,0 +1,235 @@
+//! Two and three soft CPUs at the same time, on the same few bytes. Each row is a small guest in `guest.s`
+//! without a kernel, and asks one question.
+//!
+//! - **A row counts how often its CPUs met,** and wants to see so many meetings. If they never ran at the same
+//!   moment, it has shown nothing.
+//! - **Each row runs twice:** by itself, and under `loaded` beside twice as many busy threads as there are CPUs.
+//! - **A row that hangs is over in seconds,** and says how far each CPU got.
+//! - **Two rows must go wrong:** `inc_plain` and `sb_plain`. They show that this machine really runs two CPUs at
+//!   once, and that a loss would be seen.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+mod machine;
+
+use machine::{Machine, Ram, Run};
+use std::{
+    hint,
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    thread,
+};
+
+std::arch::global_asm!(include_str!("guest.s"), options(att_syntax, raw));
+
+/// Where the guest's code begins, and each label in it.
+const BLOB: u64 = 0x2_0000;
+/// The page that everybody shares, and what is where in it. As in `guest.s`.
+const SH: u64 = 0x1_0000;
+mod shared {
+    pub const ROUNDS: u64 = 0x88;
+    pub const WANT: u64 = 0x8c;
+    pub const NCPU: u64 = 0x84;
+    pub const DONE: u64 = 0x90;
+    pub const FAIL_A: u64 = 0x100;
+    pub const FAIL_B: u64 = 0x104;
+    pub const BADV: u64 = 0x108;
+    pub const BADF: u64 = 0x10c;
+    pub const MET: u64 = 0x110;
+    pub const FAIL_C: u64 = 0x120;
+    /// One for each CPU, 64 bytes apart. The guest finds its own in %r11.
+    pub const PROGRESS: u64 = 0x340;
+}
+
+/// The guest-physical address of a label in `guest.s`.
+macro_rules! at {
+    ($label:ident) => {{
+        unsafe extern "C" {
+            static guest_start: u8;
+            static $label: u8;
+        }
+        let (start, label) = (&raw const guest_start, &raw const $label);
+        $crate::BLOB + (label.addr() - start.addr()) as u64
+    }};
+}
+use at;
+
+/// What a row must have seen when it's over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Must {
+    /// Nothing wrong.
+    BeRight,
+    /// Old code is allowed, because nothing serialized. Rubbish isn't.
+    NotBeRubbish,
+    /// It must have lost something.
+    Lose,
+}
+use Must::*;
+
+struct Row {
+    name: &'static str,
+    cpus: Vec<u64>,
+    /// How many rounds, and how often the CPUs must meet in them. A row whose rounds have no number goes on
+    /// until they have met that often.
+    rounds: u32,
+    met: u32,
+    must: Must,
+    /// What it means if it doesn't.
+    says: &'static str,
+}
+
+/// Rows run one at a time, or they would keep each other's CPUs apart.
+static ONE: Mutex<()> = Mutex::new(());
+
+impl Row {
+    fn run(self, loaded: bool) {
+        let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let host = thread::available_parallelism().unwrap().get();
+        let busy = if loaded { 2 * host } else { 0 };
+        // Beside a load, each round takes much longer, and longer still if three CPUs must run at once.
+        let part = match (loaded, self.cpus.len()) {
+            (false, _) => 1,
+            (true, 1 | 2) => 8,
+            (true, _) => 40,
+        };
+        let less = |n: u32| n / part;
+        let quit = AtomicBool::new(false);
+        thread::scope(|s| {
+            for _ in 0..busy {
+                s.spawn(|| {
+                    while !quit.load(Relaxed) {
+                        hint::spin_loop()
+                    }
+                });
+            }
+            let ram = Ram::new();
+            ram.load(self.cpus.len());
+            ram.word(SH + shared::ROUNDS)
+                .store(less(self.rounds), Relaxed);
+            ram.word(SH + shared::WANT).store(less(self.met), Relaxed);
+            let machine = Machine::new(ram);
+            let end = machine.run(&Run {
+                cpus: &self.cpus,
+                host_retires: (self.name == "retire").then(|| less(self.rounds)),
+            });
+            quit.store(true, Relaxed);
+            let get = |at| machine.ram().word(SH + at).load(Relaxed);
+            let wrong = [shared::FAIL_A, shared::FAIL_B, shared::FAIL_C].map(get);
+            let met = get(shared::MET);
+            let Row { name, says, .. } = self;
+            let report = format!(
+                "met {met} times, wrong {wrong:?}, {} CPUs on {host}, {busy} busy threads, {:.2?}",
+                self.cpus.len(),
+                end.took,
+            );
+            println!("{name}: {report}");
+            let report = format!(
+                "{report}, the last {:#x} against {:#x}{}",
+                get(shared::BADV),
+                get(shared::BADF),
+                end.note,
+            );
+            if let Some(why) = end.why {
+                panic!("{name}: {says}: {why}; {report}");
+            }
+            let right = match self.must {
+                BeRight => wrong == [0; 3],
+                NotBeRubbish => wrong[1..] == [0; 2],
+                Lose => wrong[0] > 0,
+            };
+            assert!(right, "{name}: {says}: {report}");
+            assert!(met >= less(self.met), "{name}: they never met: {report}");
+        });
+    }
+}
+
+/// `name: labels, rounds, how often they must meet, what it must do, what it says if it doesn't`.
+macro_rules! rows {
+    ($($(#[$about:meta])* $name:ident: [$($label:ident)+], $rounds:expr, $met:expr, $must:expr, $says:literal;)+) => {
+        mod row {
+            use super::*;
+            $($(#[$about])* pub fn $name() -> Row {
+                Row {
+                    name: stringify!($name),
+                    cpus: vec![$(at!($label)),+],
+                    rounds: $rounds,
+                    met: $met,
+                    must: $must,
+                    says: $says,
+                }
+            })+
+        }
+        $(#[test] fn $name() { row::$name().run(false) })+
+        mod loaded {
+            $(#[test] fn $name() { super::row::$name().run(true) })+
+        }
+    };
+}
+
+/// Rounds of the rows whose fault shows often enough. A round takes some microseconds.
+const N: u32 = 10_000;
+/// And of those where it hides between two instructions of the host.
+const MANY: u32 = 250_000;
+rows! {
+    // Code that changes. Intel's manual, volume 3A, "Handling Self- and Cross-Modifying Code".
+    /// The writer sets a flag. The other CPU reads it, serializes, and runs the page.
+    smc_flag: [smc_flag_0 smc_flag_1], N, N, BeRight, "it ran the old code";
+    /// The flag is the code itself.
+    smc_self: [smc_self_0 smc_self_1], N, N, BeRight, "it saw the new bytes, and ran the old ones";
+    smc_ipi: [smc_ipi_0 smc_ipi_1], N, N, BeRight, "it ran the old code after an interrupt";
+    smc_nobar: [smc_nobar_0 smc_nobar_1], N, N, NotBeRubbish, "it ran what nobody has written";
+    smc_rep: [smc_rep_0 smc_rep_1], N / 4, N / 4, BeRight, "it ran the old code of one of three pages";
+    smc_mutual: [smc_mutual_0 smc_mutual_1], 0, N, BeRight, "two that change one page lost a change";
+    first_run: [first_run_0 first_run_1 first_run_1], N, N, BeRight,
+        "it ran an instruction that was gone before the page was finished";
+    second_run: [second_run_0 second_run_1 first_run_1], N, N, BeRight,
+        "it ran a page that somebody could still write";
+
+    // Pages that move. The same volume, "Propagation of Paging-Structure Changes to Multiple Processors".
+    code_remap: [code_remap_0 code_remap_1], N, N, BeRight, "it ran a page that had moved";
+    pte_flip: [pte_flip_0 pte_flip_1], N, N, BeRight, "it ran the page that was there before the flush";
+    data_remap: [data_remap_0 data_remap_1], N, N, BeRight, "it used the old page after the flush";
+    unmap: [unmap_0 unmap_1], N, N, BeRight, "it reached a page that was gone";
+    /// The host takes the page away, and waits for the CPU. Sometimes that is out already.
+    retire: [retire_0], N, N / 10, BeRight, "it stored into a frame that the host had taken";
+
+    // Locks. The same volume, "Locked Atomic Operations".
+    inc_plain: [inc_plain_0 inc_plain_1], 0, N, Lose, "without a lock nothing was lost";
+    lock_line: [lock_line_0 lock_line_1], 0, N, BeRight, "a locked add was lost";
+    lock_neighbour: [lock_neighbour_0 lock_neighbour_1], 0, N, BeRight, "a lock damaged what is beside it";
+    lock_two_words: [lock_two_words_0 lock_two_words_1], 0, N, BeRight, "a lock damaged what is beside it";
+    lock_cross_line: [lock_cross_line_0 lock_cross_line_1], 0, N, BeRight, "an update across two lines was lost";
+    split_vs_split: [split_vs_split_0 split_vs_split_1], 0, N / 4, BeRight, "an update across two pages was lost";
+    split_vs_lock: [split_vs_lock_0 split_vs_lock_1], 0, N / 4, BeRight, "an update across two pages was lost";
+    split_vs_store: [split_vs_store_0 split_vs_store_1], 0, N / 4, BeRight, "an update across two pages was lost";
+    xchg_line: [xchg_line_0 xchg_line_1], 0, N, BeRight, "nobody got the lock, or two did";
+    xchg_split: [xchg_split_0 xchg_split_1], 0, N / 4, BeRight, "nobody got the lock, or two did";
+    lock_code_page: [lock_code_page_0 lock_code_page_1], 0, N / 4, BeRight, "a locked add to a page of code was lost";
+
+    // One store is one store. The same volume, "Guaranteed Atomic Operations" and "Memory Ordering".
+    turns_stos: [turns_stos_0 turns_1], MANY, MANY, BeRight, "a second store wiped out the answer";
+    turns_pop: [turns_pop_0 turns_1], MANY, MANY, BeRight, "a second store wiped out the answer";
+    turns_avx: [turns_avx_0 turns_1], MANY, MANY, BeRight, "a second store wiped out the answer";
+    turns_x87: [turns_x87_0 turns_1], MANY, MANY, BeRight, "a second store wiped out the answer";
+    turns_frame: [turns_frame_0 turns_frame_1], MANY, MANY, BeRight, "a second store wiped out the answer";
+    turns_split: [turns_split_0 turns_split_1], MANY, MANY, BeRight, "a second store wiped out the answer";
+    tear_16: [tear_16_0 tear_16_1], 0, 10 * N, BeRight, "it saw half of a 16-byte store";
+
+    // Which store is seen first.
+    mp: [mp_0 mp_1], 0, 10 * N, BeRight, "it saw the second store and not the first";
+    sb_plain: [sb_plain_0 sb_plain_1], 10 * N, 10 * N, Lose, "without a fence each saw the other's store";
+    sb_fence: [sb_fence_0 sb_fence_1], N, N, BeRight, "a load went before the fence";
+    sb_cpuid: [sb_cpuid_0 sb_cpuid_1], N, N, BeRight, "a load went before CPUID";
+    sb_invlpg: [sb_invlpg_0 sb_invlpg_1], N, N, BeRight, "a load went before INVLPG";
+}
+
+/// A kick that is there already when somebody enters the CPU.
+#[test]
+fn kick_before_entry() {
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let ram = Ram::new();
+    ram.load(1);
+    let (blocks, moved) = Machine::new(ram).enter_kicked(at!(mp_0));
+    assert_eq!((blocks, moved), (0, false), "it ran a block after a kick");
+}

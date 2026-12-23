@@ -1,0 +1,435 @@
+//! What the engine needs from somebody who uses it: memory, a thread for each CPU, and a way to stop them.
+use crate::{BLOB, SH, at, shared};
+use carrick_machine::GuestRam;
+use carrick_soft::{SoftDomainHandle, block_cache::CHAIN_QUANTUM};
+use carrick_soft_x86::{
+    ApicCluster, ApicNode, DescriptorTablePtr, ExtentRecord, ExtentTable, FrameGpa, GuestCpuidView,
+    LinearPlacement, OwnerGeneration, RootGpa, SoftMachine, SoftMachineExit, SoftMmuMemory,
+    SoftSegment, SoftVcpuSeat, reg,
+};
+use carrick_wire::{Gpa, Racy};
+use std::{
+    fmt::Write as _,
+    hint,
+    ptr::NonNull,
+    sync::{
+        Arc, Barrier, Mutex, RwLock,
+        atomic::{
+            AtomicBool, AtomicU32, AtomicU64,
+            Ordering::{Relaxed, SeqCst},
+        },
+        mpsc::{RecvTimeoutError, channel},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+/// Whoever hasn't finished a round for this long never will. A round takes microseconds, and beside a load
+/// some milliseconds.
+const STUCK: Duration = Duration::from_secs(10);
+/// No row takes nearly as long.
+const LIMIT: Duration = Duration::from_secs(120);
+
+const RAM: u64 = 64 << 20;
+const PML4: u64 = 0x1000;
+const GDT: u64 = 0x8000;
+const IDT: u64 = 0x9000;
+/// CPU 0's stack begins below this, and each next one's a page higher.
+const STACK: u64 = 0xb000;
+/// One for each CPU, 256 bytes apart. It says where the frame of interrupt 0x42 goes: below [`FRAME`].
+const TSS: u64 = 0xe000;
+const FRAME: u64 = 0x4_6000;
+/// The page that the guest finds at `DATA`, first of two.
+const D0: u64 = 0x3_2000;
+const POOL: u64 = 0x40_0000;
+const LAPIC: u64 = 0xfee0_0000;
+const POISON: u32 = 0xdead_0000;
+const GEN: OwnerGeneration = OwnerGeneration::FIRST;
+
+pub struct Ram(GuestRam);
+impl Ram {
+    pub fn new() -> Ram {
+        Ram(GuestRam::new(Gpa(0), RAM).unwrap())
+    }
+    pub fn word(&self, at: u64) -> &AtomicU32 {
+        self.0.bytes(Gpa(at), 4).unwrap().view(0).unwrap()
+    }
+    fn put(&self, at: u64, value: u64) {
+        let all = self.0.bytes(Gpa(at), 8).unwrap();
+        all.write(0, &value).unwrap();
+    }
+    /// The code, its page tables, and a function that returns 0 wherever a row calls one.
+    pub fn load(&self, cpus: usize) {
+        unsafe extern "C" {
+            static guest_start: u8;
+        }
+        let len = at!(guest_end) - BLOB;
+        assert!(len <= 0x1_0000, "the guest runs into what comes after it");
+        // SAFETY: these bytes are the guest's code in this program. Nobody writes there.
+        let code = unsafe { Racy::new(NonNull::from(&guest_start), usize::try_from(len).unwrap()) };
+        code.move_to(&self.0.bytes(Gpa(BLOB), len).unwrap());
+        // The first MiB is where it is. Then the window with CODE and DATA, the pool of fresh pages, and at
+        // the end of 4 GiB the interrupt controller.
+        self.put(PML4, 0x2000 | 3);
+        self.put(0x2000, 0x3000 | 3);
+        self.put(0x2000 + 3 * 8, 0x6000 | 3);
+        self.put(0x3000, 0x4000 | 3);
+        self.put(0x3008, 0x5000 | 3);
+        for page in 0..256 {
+            self.put(0x4000 + page * 8, (page << 12) | 3);
+        }
+        for big in (POOL >> 21)..(RAM >> 21) {
+            let table = 0x10_0000 + big * 4096;
+            self.put(0x3000 + big * 8, table | 3);
+            for page in 0..512 {
+                let at = (big << 21) | (page << 12);
+                self.put(table + page * 8, at | 3);
+                self.returns(at + 0x43, 0);
+            }
+        }
+        self.put(0x5000, 0x3_0000 | 3);
+        self.put(0x5008, D0 | 3);
+        self.put(0x6000 + ((LAPIC >> 21) & 0x1ff) * 8, 0x7000 | 3);
+        // Present, writable, and not to be cached.
+        self.put(0x7000 + ((LAPIC >> 12) & 0x1ff) * 8, LAPIC | 0x1b);
+        self.put(GDT + 8, 0x00af_9b00_0000_ffff);
+        self.put(GDT + 16, 0x00cf_9300_0000_ffff);
+        for vector in 0..256 {
+            let (to, stack) = match vector {
+                14 => (at!(isr_pf), 0),
+                0x41 => (at!(isr_ipi), 0),
+                0x42 => (at!(isr_frame), 1),
+                _ => (at!(isr_panic), 0),
+            };
+            let gate = (to & 0xffff) | 8 << 16 | (0x8e00 | stack) << 32 | (to >> 16) << 48;
+            self.put(IDT + vector * 16, gate);
+            self.put(IDT + vector * 16 + 8, to >> 32);
+        }
+        for cpu in 0..cpus as u64 {
+            self.put(TSS + cpu * 0x100 + 36, FRAME);
+        }
+        for page in [
+            0x3_0000, 0x3_1000, 0x3_4000, 0x3_5000, 0x3_6000, 0x3_8000, 0x3_9000, 0x3_a000,
+        ] {
+            self.returns(page + 0x43, 0);
+            self.returns(page + 0x143, 0);
+        }
+        self.word(SH + shared::NCPU).store(cpus as u32, Relaxed);
+    }
+    /// `mov $n, %eax; ret`.
+    fn returns(&self, at: u64, n: u32) {
+        let all = self.0.bytes(Gpa(at), 6).unwrap();
+        all.write(0, &0xb8u8).unwrap();
+        all.write(1, &n).unwrap();
+        all.write(5, &0xc3u8).unwrap();
+    }
+}
+
+struct Vm {
+    ram: Ram,
+    place: LinearPlacement,
+    extents: RwLock<ExtentTable>,
+    domain: SoftDomainHandle,
+    split_lock: AtomicBool,
+}
+#[derive(Clone)]
+struct Memory(Arc<Vm>);
+
+fn data_frame() -> ExtentRecord {
+    ExtentRecord::new(FrameGpa::new(D0), 0x1000, GEN)
+}
+
+// SAFETY: `Vm` has the RAM for as long as any CPU has the `Vm`. The guest writes its page tables only with
+// aligned stores of 8 bytes.
+unsafe impl SoftMmuMemory for Memory {
+    fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R {
+        f(&self.0.place)
+    }
+    fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R {
+        f(&self.0.extents.read().unwrap())
+    }
+    fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
+        f(&mut self.0.extents.write().unwrap())
+    }
+    fn is_seat_member(&self, seat: &SoftVcpuSeat) -> bool {
+        self.0.domain.is_member(seat)
+    }
+    fn acquire_split_lock(&self) {
+        while self.0.split_lock.swap(true, SeqCst) {
+            thread::yield_now();
+        }
+    }
+    fn release_split_lock(&self) {
+        self.0.split_lock.store(false, SeqCst);
+    }
+}
+
+/// What a row wants from its machine.
+pub struct Run<'a> {
+    /// Where each CPU begins.
+    pub cpus: &'a [u64],
+    /// The host takes the data page away so many times.
+    pub host_retires: Option<u32>,
+}
+pub struct End {
+    /// Why it didn't come to its end, if it didn't.
+    pub why: Option<String>,
+    pub took: Duration,
+    pub note: String,
+}
+/// What the CPUs' threads share with the watchdog.
+struct Watch {
+    /// The kick that they look at between blocks.
+    stop: AtomicBool,
+    /// Where each was when it last left translated code.
+    at: [AtomicU64; 3],
+    nodes: Mutex<Vec<Arc<ApicNode>>>,
+}
+
+pub struct Machine {
+    memory: Memory,
+}
+impl Machine {
+    pub fn new(ram: Ram) -> Machine {
+        let mut extents = ExtentTable::new();
+        for (from, to) in [(0, D0), (D0 + 0x1000, RAM)] {
+            assert!(extents.install(ExtentRecord::new(FrameGpa::new(from), to - from, GEN)));
+        }
+        assert!(extents.install(data_frame()));
+        let root = RootGpa::page_aligned(FrameGpa::new(PML4)).unwrap();
+        assert!(extents.set_root_generation(root, GEN));
+        let (base, len) = ram.0.mapping();
+        // SAFETY: `Vm` keeps the RAM.
+        let place = unsafe { LinearPlacement::with_x86_defaults(base.as_ptr().addr(), len) };
+        let domain = extents.domain_handle();
+        let memory = Memory(Arc::new(Vm {
+            ram,
+            place: place.unwrap(),
+            extents: RwLock::new(extents),
+            domain,
+            split_lock: AtomicBool::new(false),
+        }));
+        Machine { memory }
+    }
+    pub fn ram(&self) -> &Ram {
+        &self.memory.0.ram
+    }
+
+    /// A CPU as the guest's first instruction finds it.
+    fn cpu(&self, cluster: &Arc<ApicCluster>, id: usize, entry: u64) -> SoftMachine<Memory> {
+        let cpuid = GuestCpuidView::default().with_apic_id(id as u8);
+        let mut cpu = SoftMachine::new(self.memory.clone(), Box::new(cpuid)).unwrap();
+        cpu.attach_apic_cluster(cluster.clone());
+        let ctx = cpu.context_mut();
+        ctx.cr3 = PML4;
+        ctx.xcr0 = 7;
+        ctx.gdtr = DescriptorTablePtr::new(23, GDT);
+        ctx.idtr = DescriptorTablePtr::new(0xfff, IDT);
+        ctx.tr = SoftSegment::tss64_busy(24, TSS + id as u64 * 0x100, 0x67);
+        ctx.gpr[reg::RSP] = STACK + 0x1000 * id as u64;
+        ctx.gpr[reg::RSI] = LAPIC;
+        ctx.gpr[reg::RDI] = SH;
+        ctx.gpr[reg::R11] = SH + shared::PROGRESS + 64 * id as u64;
+        ctx.set_cpl(0);
+        ctx.cs = SoftSegment::kernel_code64(8);
+        ctx.ss = SoftSegment::kernel_data(16);
+        ctx.rip = entry;
+        cpu
+    }
+
+    /// Until every CPU is through, or one doesn't get on.
+    pub fn run(&self, run: &Run<'_>) -> End {
+        let cluster = Arc::new(ApicCluster::new());
+        let ready = Arc::new(Barrier::new(run.cpus.len() + 1));
+        let watch = Arc::new(Watch {
+            stop: AtomicBool::new(false),
+            at: [const { AtomicU64::new(0) }; 3],
+            nodes: Mutex::new(Vec::new()),
+        });
+        let (tell, news) = channel();
+        for (id, &entry) in run.cpus.iter().enumerate() {
+            let (watch, ready, tell) = (watch.clone(), ready.clone(), tell.clone());
+            let mut cpu = self.cpu(&cluster, id, entry);
+            watch.nodes.lock().unwrap().push(cpu.apic_node());
+            let leaves_often = run.host_retires.is_some();
+            thread::spawn(move || {
+                ready.wait();
+                let end = run_cpu(&mut cpu, id, &watch, leaves_often);
+                let c = cpu.cpu();
+                let note = format!(
+                    " [CPU {id}: {} blocks made, {} entered, {} by a link]",
+                    c.translation_count(),
+                    c.dispatch_count(),
+                    c.chained_block_count()
+                );
+                // The watchdog may have given up on us.
+                let _ = tell.send((id, end, note));
+            });
+        }
+        ready.wait();
+        let start = Instant::now();
+        if let Some(times) = run.host_retires {
+            let (mut memory, watch) = (self.memory.clone(), watch.clone());
+            thread::spawn(move || retire_frames(&mut memory, times, &watch.stop));
+        }
+
+        let mut note = String::new();
+        let mut why: Option<String> = None;
+        let mut out = vec![true; run.cpus.len()];
+        let progress = |id: usize| {
+            let at = SH + shared::PROGRESS + 64 * id as u64;
+            self.ram().word(at).load(Relaxed)
+        };
+        let mut seen: Vec<(u32, Instant)> = (0..run.cpus.len())
+            .map(|id| (progress(id), start))
+            .collect();
+        let mut give_up = start + LIMIT;
+        while out.contains(&true) {
+            match news.recv_timeout(Duration::from_millis(50)) {
+                Ok((id, end, said)) => {
+                    out[id] = false;
+                    note += &said;
+                    if let Err(reason) = end {
+                        why.get_or_insert(format!("CPU {id} {reason}"));
+                        // The others wait for it.
+                        watch.kick();
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    why.get_or_insert("a CPU's thread panicked".to_owned());
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            let now = Instant::now();
+            for (id, (count, since)) in seen.iter_mut().enumerate() {
+                if progress(id) != *count || !out[id] {
+                    (*count, *since) = (progress(id), now);
+                }
+            }
+            let stuck = seen.iter().position(|(_, since)| now - *since > STUCK);
+            if why.is_none() && (stuck.is_some() || now > give_up) {
+                let mut story = match stuck {
+                    Some(id) => format!("CPU {id} got no further for {STUCK:?}"),
+                    None => format!("it wasn't over after {LIMIT:?}"),
+                };
+                for (id, at) in watch.at.iter().enumerate().take(run.cpus.len()) {
+                    let at = at.load(Relaxed).wrapping_sub(run.cpus[id]) as i64;
+                    let _ = write!(
+                        story,
+                        "; CPU {id} is {at:#x} after its label, in round {}",
+                        progress(id)
+                    );
+                }
+                why = Some(story);
+                give_up = now + STUCK;
+                watch.kick();
+            } else if why.is_some() && now > give_up {
+                let who: Vec<_> = (0..out.len()).filter(|&id| out[id]).collect();
+                why = why.map(|w| w + &format!("; CPUs {who:?} never came back"));
+                break;
+            }
+        }
+        End {
+            why,
+            took: start.elapsed(),
+            note,
+        }
+    }
+
+    /// Enters a CPU that has been kicked already. How many blocks did it run, and did it move?
+    pub fn enter_kicked(&self, entry: u64) -> (u64, bool) {
+        let mut cpu = self.cpu(&Arc::new(ApicCluster::new()), 0, entry);
+        cpu.apic_node().kick();
+        let mut session = cpu.running();
+        let launch = session
+            .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
+            .unwrap();
+        (launch.blocks, session.context().rip != entry)
+    }
+}
+
+impl Watch {
+    fn kick(&self) {
+        self.stop.store(true, SeqCst);
+        for node in &*self.nodes.lock().unwrap() {
+            node.kick();
+        }
+    }
+}
+
+fn run_cpu(
+    cpu: &mut SoftMachine<Memory>,
+    id: usize,
+    watch: &Watch,
+    leaves_often: bool,
+) -> Result<(), String> {
+    let kicked = || watch.stop.load(SeqCst);
+    for turn in 1usize.. {
+        // If the host takes pages away, it must also meet a CPU that is just coming in.
+        let launches = if leaves_often {
+            turn % 7 + 1
+        } else {
+            usize::MAX
+        };
+        if leaves_often {
+            (0..turn % 5 * 200).for_each(|_| hint::spin_loop());
+        }
+        let mut session = cpu.running();
+        for _ in 0..launches {
+            let launch = session.run_chain(CHAIN_QUANTUM, &kicked, |_, _| {});
+            watch.at[id].store(session.context().rip, Relaxed);
+            match launch.map(|l| l.exit) {
+                Ok(None) if kicked() => return Err("was kicked".to_owned()),
+                Ok(None) => {}
+                Ok(Some(SoftMachineExit::IoOut { port: 0xf4, .. })) => return Ok(()),
+                Ok(Some(SoftMachineExit::IoOut { port: 0xf5, .. })) => {
+                    return Err("took a fault that nobody expected".to_owned());
+                }
+                other => return Err(format!("left with {other:?}")),
+            }
+        }
+    }
+    unreachable!()
+}
+
+/// Takes the data page away from the guest while it runs, uses it for something else, and gives it back.
+fn retire_frames(memory: &mut Memory, times: u32, stop: &AtomicBool) {
+    let vm = memory.0.clone();
+    let (value, count) = (vm.ram.word(D0), vm.ram.word(D0 + 8));
+    for round in 0..times {
+        let seen = count.load(SeqCst);
+        while count.load(SeqCst) == seen && !stop.load(SeqCst) {
+            hint::spin_loop();
+        }
+        (0..round * 97 % 1024).for_each(|_| hint::spin_loop());
+        let taken = memory.with_extents_mut(|e| e.remove(FrameGpa::new(D0), None));
+        let mut pending = taken.unwrap().unwrap().pending;
+        let mut met = false;
+        let done = loop {
+            match pending.try_complete() {
+                Ok(done) => break done,
+                // The CPU is in the middle of a block.
+                Err(not_yet) => pending = not_yet,
+            }
+            met = true;
+            hint::spin_loop();
+        };
+        vm.ram
+            .word(SH + shared::MET)
+            .fetch_add(u32::from(met), SeqCst);
+        // Now it's ours.
+        let before = count.load(SeqCst);
+        value.store(POISON, SeqCst);
+        (0..300).for_each(|_| hint::spin_loop());
+        if count.load(SeqCst) != before {
+            vm.ram.word(SH + shared::FAIL_C).fetch_add(1, SeqCst);
+        }
+        value.store(1, SeqCst);
+        memory.with_extents_mut(|e| {
+            e.reclaim(&done);
+            assert!(e.install(data_frame()));
+        });
+    }
+    vm.ram.word(SH + shared::DONE).store(1, SeqCst);
+}

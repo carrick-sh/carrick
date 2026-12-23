@@ -5,7 +5,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-autotests = false
 
 [package.metadata.carrick]
 linted = ["host"]
@@ -22,22 +21,5 @@ carrick-soft.workspace = true
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "encoder", "instr_info"] }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+carrick-machine.workspace = true
 libc = "0.2"
-
-[[test]]
-name = "softcpu_apic_timer"
-
-[[test]]
-name = "softcpu_cpl0"
-
-[[test]]
-name = "softcpu_idt_delivery"
-
-[[test]]
-name = "softcpu_level0"
-
-[[test]]
-name = "softcpu_v3"
-
-[[test]]
-name = "softmmu_contract"
