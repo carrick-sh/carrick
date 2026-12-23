@@ -1,0 +1,20 @@
+{
+  "program": "mmaptrimprotect",
+  "arch": "aarch64",
+  "program_sha256": "56c502253e59163fb3190d7bca0a16ab876e4f74bc6ebd1ee5f0a301fb89f620",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "2f3ffe16e42ace122c89aa1b06b7a0a9e9135bd22e8cfb61da4a41f6716212be",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 304,
+  "stdout_sha256": "087786373d9a23b7da9a7cb361a76c83dd01ac48fcc12d72842d38fd51035c5e",
+  "stdout": "hinted_high_result=0\nhinted_high2_result=0\nhinted_high_shared_mprotect=ok\nhinted_high_shared_parent_seeded=ok\nhinted_high_shared_fork_visibility=0\nv8_readonly_page_errno=0\ntail_trim_only_errno=0\nlarge_reserve_errno=0\nuntrimmed_control_errno=0\nhinted_high_live_mprotect_errno=0\nhinted_high_rw_roundtrip=0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

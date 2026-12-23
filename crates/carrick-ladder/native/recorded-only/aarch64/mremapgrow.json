@@ -1,0 +1,20 @@
+{
+  "program": "mremapgrow",
+  "arch": "aarch64",
+  "program_sha256": "b778abd345c0986f4959185c9a39a1e7e900cbfb91cd8ad9f4ee5c175026ed66",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "2f3ffe16e42ace122c89aa1b06b7a0a9e9135bd22e8cfb61da4a41f6716212be",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 95,
+  "stdout_sha256": "f7274f50d6fea4c6f11e0b0e7e71f0719544c25735b2e446d067103cac21012f",
+  "stdout": "win_ok=true\nr1_ok=true\nr2_ok=true\nmremap_ok=true\nin_place=true\npreserved=true\ntail_usable=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

@@ -1,0 +1,20 @@
+{
+  "program": "etchostnamefile",
+  "arch": "aarch64",
+  "program_sha256": "0ee53791ea7b0b91e6f693290b75306fabe19037fbac40bb293ee8a89164f934",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "2f3ffe16e42ace122c89aa1b06b7a0a9e9135bd22e8cfb61da4a41f6716212be",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 64,
+  "stdout_sha256": "10f4999394e33dc452024f9b7aa46d98278c76bc541ee565a316c1bc03b4ca1d",
+  "stdout": "etc_hostname_present=true\netc_hostname_matches_gethostname=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

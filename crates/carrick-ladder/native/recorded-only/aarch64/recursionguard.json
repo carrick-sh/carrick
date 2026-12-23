@@ -1,0 +1,20 @@
+{
+  "program": "recursionguard",
+  "arch": "aarch64",
+  "program_sha256": "b259d4a3417d003b0f8a5d5c737a8552cff486b9e279243dcba81a82ad7fa78b",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "2f3ffe16e42ace122c89aa1b06b7a0a9e9135bd22e8cfb61da4a41f6716212be",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 87,
+  "stdout_sha256": "e2a1b57f57e3339c147a4697d9f3e139a0d1f9b3df5863516da7645f1d8f6607",
+  "stdout": "rlimit_stack_soft_8mib=true\nrlimit_stack_max_unlimited=true\ndeep_c_recursion_fits=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

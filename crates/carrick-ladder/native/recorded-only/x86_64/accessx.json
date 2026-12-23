@@ -1,0 +1,20 @@
+{
+  "program": "accessx",
+  "arch": "x86_64",
+  "program_sha256": "5442b1d8649a49ee0c4c29de5a1345bb2cf0a9ac1c94db3c3522df5cab5925bf",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "8e50791005387ba638ad48aeade60e23a5a1e438949801eee0007efd5201abf0",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 447,
+  "stdout_sha256": "ce15f28c002bc07a08aef9764634315a81c75b64ddfdf8773a9c4a0fce01c44c",
+  "stdout": "access_root_r=rc=0\naccess_root_w=ERR:30\naccess_root_x=rc=0\naccess_varcacheapt_w=ERR:30\naccess_etc_w=ERR:30\naccess_usr_w=ERR:30\naccess_hostname_w=ERR:30\naccess_passwd_r=rc=0\nfaccessat_varcacheapt_w=ERR:30\nfaccessat_varcacheapt_w_eaccess=ERR:30\nfaccessat2_varcacheapt_w_eaccess=ERR:30\naccess_sh_x=rc=0\naccess_hostname_x=ERR:13\naccess_missing_f=ERR:2\naccess_missing_r=ERR:2\naccess_hostname_f=rc=0\nfaccessat_missing_f=ERR:2\naccess_invalid_mode=ERR:22\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

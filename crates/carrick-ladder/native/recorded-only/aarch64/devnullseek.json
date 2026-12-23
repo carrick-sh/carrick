@@ -1,0 +1,20 @@
+{
+  "program": "devnullseek",
+  "arch": "aarch64",
+  "program_sha256": "9153ab67e84bb4f00c36b538f835004d1cdcd3a05e9fd9e41e369d5fcf33aa00",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "2f3ffe16e42ace122c89aa1b06b7a0a9e9135bd22e8cfb61da4a41f6716212be",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 47,
+  "stdout_sha256": "cdad3d513a0415884bf82adfeb582aab814666c2703628b860d56846fcfc015e",
+  "stdout": "devnull_lseek_cur0=true\ndevnull_lseek_set=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

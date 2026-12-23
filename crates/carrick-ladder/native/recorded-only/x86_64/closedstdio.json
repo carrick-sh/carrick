@@ -1,0 +1,20 @@
+{
+  "program": "closedstdio",
+  "arch": "x86_64",
+  "program_sha256": "f5937653b13ba36290b98ff86bf1a983cfbaff0eaded7c0f70cc93c9a70cbfca",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "8e50791005387ba638ad48aeade60e23a5a1e438949801eee0007efd5201abf0",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 187,
+  "stdout_sha256": "50d53642cca005e60a539fdf55fa86974adc46bbb0b381f2ebc04dec46b587bc",
+  "stdout": "close0_ok=true\nfstat0_ebadf=true\ngetfl0_ebadf=true\ngetfd0_ebadf=true\nisatty0_false=true\ndup0_ebadf=true\nlseek0_ebadf=true\nread0_ebadf=true\ndevnull_reuses_fd0=true\ndevnull_is_chardev=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

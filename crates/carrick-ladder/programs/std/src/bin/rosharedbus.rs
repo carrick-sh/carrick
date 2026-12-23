@@ -56,9 +56,9 @@ fn main() {
                 3
             });
         }
-        let (_, status) = reap(pid);
+        let (reaped, status) = reap(pid);
         report!(
-            child_exited_clean = libc::WIFEXITED(status),
+            child_exited_clean = pid > 0 && reaped == pid && libc::WIFEXITED(status),
             child_read_efault = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
             child_not_killed_by_signal = !libc::WIFSIGNALED(status),
         );

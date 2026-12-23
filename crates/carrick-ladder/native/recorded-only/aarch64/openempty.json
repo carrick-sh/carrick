@@ -1,0 +1,20 @@
+{
+  "program": "openempty",
+  "arch": "aarch64",
+  "program_sha256": "7b9b5f411c00c4f20a50a2417293405da8651a1e98600399c2ee98dec45f4fa1",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "2f3ffe16e42ace122c89aa1b06b7a0a9e9135bd22e8cfb61da4a41f6716212be",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 92,
+  "stdout_sha256": "bae19d0c3d48ad4f1fa68c7cabce9d66e4d5d153444b745b703ea75ed9ed7d7d",
+  "stdout": "open_empty_fails=true\nopen_empty_enoent=true\nopenat_empty_enoent=true\nnonempty_open_ok=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

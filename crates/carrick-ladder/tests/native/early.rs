@@ -104,18 +104,21 @@ fn both_cpus_say_the_same_early() {
     assert_eq!(differ, early::CPUS_DIFFER);
 }
 
-/// Once, and only for the CPU that this runs on. The other one's are built by the job that runs there.
+/// For both CPUs, but only on x86-64. Cargo's hashes depend on the kind of machine that builds, and with other hashes
+/// some programs come out with other bytes: two of slice 3's, and nearly all that have threads.
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    ignore = "the committed ones are what Linux on x86-64 builds"
+)]
 fn the_early_programs_are_built_from_their_source() {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         use carrick_ladder::programs::{self, ProgramKind, committed_bytes, source_path};
         use std::process::Command;
 
-        let arch = TargetArch::host().expect("supported Linux architecture");
         let dir = super::unique_temp_dir("early");
-        let ours: Vec<_> = early::all().filter(|spec| spec.is_for(arch)).collect();
+        let ours: Vec<_> = early::all().collect();
         super::side_by_side(&ours, |spec| {
             assert!(matches!(spec.kind, ProgramKind::Std(_)), "{spec:?}");
             let source = source_path(spec);
@@ -123,14 +126,19 @@ fn the_early_programs_are_built_from_their_source() {
             fmt.args(["--edition", "2024", "--check"]).arg(&source);
             let fmt = fmt.output().expect("run rustfmt");
             assert!(fmt.status.success(), "{} isn't formatted", source.display());
-            let built = programs::build(spec, arch, &dir)
-                .unwrap_or_else(|why| panic!("build {}: {why:?}", spec.name));
-            let committed = committed_bytes(spec, arch).expect("it is committed");
-            assert!(
-                built == committed,
-                "the committed {} isn't what its source gives",
-                spec.name
-            );
+            for arch in TargetArch::ALL
+                .into_iter()
+                .filter(|&arch| spec.is_for(arch))
+            {
+                let built = programs::build(spec, arch, &dir)
+                    .unwrap_or_else(|why| panic!("build {}: {why:?}", spec.name));
+                let committed = committed_bytes(spec, arch).expect("it is committed");
+                let (name, arch) = (spec.name, arch.name());
+                assert!(
+                    built == committed,
+                    "the committed {name} for {arch} isn't what its source gives"
+                );
+            }
         });
         fs::remove_dir_all(&dir).expect("it is ours");
     }

@@ -1,0 +1,20 @@
+{
+  "program": "mapfixedfork",
+  "arch": "x86_64",
+  "program_sha256": "25fa42b0dd049526b8f09df421fc32bda7f481f0fe459a00976df11c3bc9ba10",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "8e50791005387ba638ad48aeade60e23a5a1e438949801eee0007efd5201abf0",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 204,
+  "stdout_sha256": "6abe0afb4cc00a1ad45d6d1544eb014fb72b8bfaf5d4bd822793ff75bd3733c9",
+  "stdout": "setup_ok=true\nchild_ended_well=true\nfixed_ok=true\nfixed_failed=false\nfixed_errno=0\nchild_inherited_private=true\nparent_isolated_from_child=true\nchild_isolated_from_parent=true\nparent_keeps_own_write=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

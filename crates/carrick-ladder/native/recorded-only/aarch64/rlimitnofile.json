@@ -1,0 +1,20 @@
+{
+  "program": "rlimitnofile",
+  "arch": "aarch64",
+  "program_sha256": "af8b5d720f5365572a97e085bc2ad66b53bc1dff692374a8b07142b60a604dfe",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "2f3ffe16e42ace122c89aa1b06b7a0a9e9135bd22e8cfb61da4a41f6716212be",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 26,
+  "stdout_sha256": "f20cd657edb192e0df0eb875a3e619c18f69259a98c5ede600a00d502afc9d01",
+  "stdout": "rlimit_nofile_raised=true\n",
+  "stderr_bytes": 55,
+  "stderr_sha256": "05a4fdffa5b02445ae9e17e5ee9d5731fef4510cad082c928680a22bdfe47373",
+  "stderr": "set_rc=0 soft_after=1600 opened=1500/1500 last_errno=0\n"
+}
