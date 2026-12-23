@@ -197,6 +197,8 @@ struct SeqCell(AtomicU64);
 /// sharing on high CPU counts.
 static WAIT_SEQS: [SeqCell; carrick_wire::MAX_CPUS] =
     [const { SeqCell(AtomicU64::new(0)) }; carrick_wire::MAX_CPUS];
+static WAIT_SNAP: [AtomicU64; carrick_wire::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; carrick_wire::MAX_CPUS];
 
 fn fill_frame(frame: Frame, word: u64) {
     // SAFETY: frame holds PAGE bytes and all accesses here are atomic u64 words.
@@ -243,10 +245,6 @@ pub fn waits_for_readers(cx: &mut Cx) {
             pages: Pages(1),
         };
         let readers = cx.cpus as usize;
-        // Heap allocation keeps `snap` off the kernel stack (rule STACK).
-        let snap_ptr = new_bytes(readers * size_of::<u64>()).cast::<u64>();
-        // SAFETY: uniquely owned by `FIRST` for the lifetime of this run.
-        let snap = unsafe { core::slice::from_raw_parts_mut(snap_ptr, readers) };
         let mut prev_reads = 0u64;
         let mut aimed = 0u64;
         for round in 0..rounds {
@@ -258,9 +256,9 @@ pub fn waits_for_readers(cx: &mut Cx) {
             let mut in_flight = false;
             loop {
                 if WAIT_FULL_READS.load(Acquire) > prev_reads {
-                    for (id, slot) in snap.iter_mut().enumerate().skip(1) {
+                    for id in 1..readers {
                         let s = WAIT_SEQS[id].0.load(SeqCst);
-                        *slot = s;
+                        WAIT_SNAP[id].store(s, Relaxed);
                         if s & 1 == 1 {
                             in_flight = true;
                         }
@@ -279,7 +277,8 @@ pub fn waits_for_readers(cx: &mut Cx) {
             // for `old` sees `0xaa` instead of `0x55`. Hold page 2 absent until every in-flight
             // reader exits `copy_user` so remapping `new` cannot hide a late read of `old`.
             fill_frame(old, POISON_WORD);
-            for (id, &before) in snap.iter().enumerate().skip(1) {
+            for id in 1..readers {
+                let before = WAIT_SNAP[id].load(Relaxed);
                 if before & 1 == 1 {
                     while WAIT_SEQS[id].0.load(Acquire) == before {
                         core::hint::spin_loop();
