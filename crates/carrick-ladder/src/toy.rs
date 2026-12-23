@@ -1,4 +1,4 @@
-//! A second personality, with nine calls: write a line to one of two outputs, or 16 times over, exit, start a program
+//! A second personality, with ten calls: write a line to one of two outputs, or 16 times over, look at an output, exit, start a program
 //! and wait for it or not, kill it, and pass a token in two ways. It shows that nothing in the core belongs to Linux.
 #[cfg(not(target_os = "none"))]
 use crate::fake_cpu::FakeRegs;
@@ -37,6 +37,11 @@ pub const MEET: u64 = 8;
 /// more than a stream holds.
 pub const WRITE_AGAIN: u64 = 9;
 pub const AGAIN: usize = 16;
+/// Takes nothing. Ends the program, and its exit code is what a look at its standard output has found: [`HAS_ROOM`] and
+/// [`IS_BROKEN`], or 0.
+pub const LOOK: u64 = 10;
+pub const HAS_ROOM: u32 = 1;
+pub const IS_BROKEN: u32 = 2;
 /// Bytes in a toy program. They cross the kernel's stack, which is small.
 pub const MAX_CODE: usize = 256;
 
@@ -415,6 +420,15 @@ where
                     code: a as u32,
                 });
             }
+            LOOK => match out {
+                Some(out) => {
+                    let Look { room, broken } = out.look(&mut cx.at);
+                    let code = u32::from(room) * HAS_ROOM + u32::from(broken) * IS_BROKEN;
+                    let how = How::Exited;
+                    return cx.end_process(End { how, code });
+                }
+                None => Err(Early::Refused(Refusal::NoOutput)),
+            },
             START => range.and_then(|program| self.start(cx, program)),
             START_BESIDE => range.and_then(|program| self.start_beside(cx, program).map(|_| 0)),
             PASS => self.pass(cx),

@@ -121,7 +121,7 @@ DOOR says that an unwritten *call* answers ENOSYS and is counted. In this slice 
 
 *Done when* every program has a record from both CPUs, and those marked in 3.4 have been decided.
 
-**What Linux said** to the questions marked *(record)* below. x86-64 ran Linux 6.12.115 and arm64 ran 7.0.0. Where the table names no CPU, both say the same. The names are those of the records in `native/`, which have every single answer.
+**What Linux said** to the questions marked *(record)* below. x86-64 ran Linux 6.12.115 and arm64 ran 7.0.0. For `descriptors`, both ran 7.0.0. Where the table names no CPU, both say the same. The names are those of the records in `native/`, which have every single answer.
 
 | Question | Answer | Record |
 |---|---|---|
@@ -135,6 +135,9 @@ DOOR says that an unwritten *call* answers ENOSYS and is counted. In this slice 
 | `clone` that can't write down the child's number | The child lives, and nobody hears of it | `clones` |
 | A child whose end sends another signal than SIGCHLD | A plain `wait4` doesn't see it (ECHILD). With `__WALL` it does. The number of the signal is never checked | `clones` |
 | `fstat` of descriptor 0 | A device for characters, 1:3, mode 666, one link, size 0, blocks of 4096, and root owns it. Its flags are O_LARGEFILE, which has another number on each CPU | `null` |
+| `fstat` of an output | A pipe with mode 600 and one link, root's, size 0, blocks of 4096. Its two outputs are two files | `descriptors` |
+| Descriptors with two mistakes | EBADF comes before EMFILE, before a wrong command of `fcntl`, and before a bad address. Only `dup3` looks at its flags first, and then whether both numbers are the same | `descriptors` |
+| `ppoll` with two mistakes | The time, then the mask and its length, then the count, and the list last | `descriptors` |
 | Process 1 and signals from inside | SIGKILL, SIGTERM, its own SIGPIPE and SIGABRT do nothing. A fault of its own ends it with SIGSEGV | `kills` and its cases |
 | Process 1 ends | The run ends with its code, and its children go too | `init` |
 | Where numbers end | Every number is below 4,194,304 on both machines. That is a setting of the machine, `pid_max` in proc(5). After the last one, x86-64 goes on at 300. Nobody asked arm64 | `surroundings`. The 300 is in no record: I asked by hand, in a namespace of its own |
@@ -340,10 +343,10 @@ struct Want { who: Who, take: Take }                       // `Who::{Any, One(Pi
 enum Got { Child(Pid, WaitStatus), Nobody }                // `Nobody` is ECHILD, and is granted as soon as no child could ever match
 ```
 
-- **All memory is taken before the commit:** the child's place in its parent's map, its place among the numbers, and its descriptors. So the exit never allocates.
+- **All memory is taken before the commit:** the child's place in its parent's map, its place among the numbers, and its descriptors: `Files::copy_for_a_child` (2.3). So the exit never allocates.
 - **The order of a fork:** make everything; `FamilyL`; `commit`, which runs the look for a signal to the whole group before anything else; link; open the lock. The child runs from then on. There are no signals yet, so F4's look is `|_| Ok::<_, Killed>(())`, with a `// 2.7` beside it. Without the type, it doesn't build where the result goes through `?`.
 - **The first process makes itself known,** in `load`, because `admit` has neither the process nor the thread yet.
-- **The order of an exit:** let go of the files and run what that leaves behind; then `FamilyL`; then the status goes into the parent's gate, which grants its wait. `LastOut` and `drain_here` allow that already *(code)*.
+- **The order of an exit:** the last thread lets go of the files (`Files::close_all`, 2.3) and runs what that leaves behind; then `FamilyL`; then the status goes into the parent's gate, which grants its wait. `LastOut` and `drain_here` allow that already *(code)*.
 - **A number is free again only after the wait that took it has returned under `FamilyL`.** The grant itself holds the later `ObjectL`, so it can't do that.
 
 *Tests, on both machines:* `the_first_child`, a hundred machines one after another. `a_child_that_ends_first`, `a_wait_that_comes_first`, `a_wait_without_children`. *On the fake CPU:* `no_memory_for_a_childs_write`. Only a child has page tables that are still empty, so only there can `write` run out of memory. F2 ends the program then, and no test shows that yet. *Planted:* `StatusBeforeTheFiles`, `NobodyIsForgotten` (a wait with no child left sleeps for ever), `NumberStaysTaken`.
@@ -356,7 +359,7 @@ enum Got { Child(Pid, WaitStatus), Nobody }                // `Nobody` is ECHILD
 
 *Files:* `carrick-guest-linux/src/exec.rs`; `carrick-kernel/src/process.rs` for `narrow`, `commit_space`, `reopen` and `OldSpace`; `carrick-linux-abi/src/payload.rs`; `carrick-linux/src/lib.rs`.
 
-- **What is real:** all of exec but for finding the file. Build the new space from the arguments in the old one. All that can fail comes first. Then `narrow`, `commit_space`, reset what exec resets (execve(2)), `reopen`, and `OldSpace::release`.
+- **What is real:** all of exec but for finding the file. Build the new space from the arguments in the old one. All that can fail comes first. Then `narrow`, `commit_space`, reset what exec resets (execve(2)), `reopen`, and `OldSpace::release`. What has close-on-exec is closed after `commit_space`, because an `execve` that fails closes nothing: `Files::close_for_exec` (2.3) can't fail and needs no memory. By then the process has one thread, and that function relies on it.
 - **What is faked:** the launch brings several programs, each with a path. `execve` finds a path that is exactly one of them, and says ENOENT for any other. Slice 3 puts `Dir::lookup` in place of that one function.
 - **`narrow`, `commit_space` and `reopen` are `Cx`'s** since F0. `commit_space` had no way to `Thread::space`, which the scheduler reads at each switch *(code)*. It and `reopen` first `check` that the `Sole` has their own thread's number, because another's would build.
 - **Without memory, it matters whose page it was.** If the new space has none, `execve` says ENOMEM and the old program goes on. If an argument's page in the old one has none, the program ends (section 4, item 6). Both are `AccessError::NoMemory`, so no `From` may decide it.
@@ -448,25 +451,37 @@ fn with_page<H: MayWaitForever, R>(&self, at: &mut At<'_, H>, me: &Current<'_, S
 
 ### 2.3 Descriptors, the null device, and a `poll` that only looks (A)
 
-*Files:* `carrick-guest-linux/src/{files,write}.rs`.
+*Files:* `carrick-guest-linux/src/{descriptors,files,write}.rs`. The plan with Linux's order of errors is in #4643.
 
 ```rust
 /// What a descriptor stands for. `dup` and `fork` share it, with its flags. When the last `Ref` goes, it is closed.
-pub(crate) struct OpenFile<S: Sys> { what: What<S>, flags: Locked<FileFlags, ObjectL, S> }
-pub(crate) enum What<S: Sys> { Null, Stream(Ref<Stream<S>>), ReadEnd(Ref<ReadEnd<S>>), WriteEnd(Ref<WriteEnd<S>>) }
+pub(crate) struct OpenFile<S: Sys> { what: What<S>, access: Access, flags: Locked<FileFlags, ObjectL, S> }
+pub(crate) enum What<S: Sys> { Null, Stream(Ref<Stream<S>>) }      // 2.5 adds `ReadEnd` and `WriteEnd`
 /// Close-on-exec belongs to the descriptor, and not to the file.
-pub(crate) struct Files<S: Sys> { open: Locked<Map<Fd, (Ref<OpenFile<S>>, CloseOnExec), S>, ObjectL, S> }
+pub(crate) struct Files<S: Sys> { table: Locked<Table<S>, ObjectL, S> }
 impl<S: Sys> Files<S> {
-    pub fn get(&self, at: &mut At<'_, Top>, fd: Fd) -> Result<Ref<OpenFile<S>>, Errno>;     // one look, and the number isn't used again
-    pub fn lowest_free(..);  pub fn put(..);  pub fn close(..);  pub fn copy_for_a_child(..) -> Result<Files<S>, NoMemory>;
+    pub fn get(&self, at, fd: Fd) -> Result<Ref<OpenFile<S>>, Errno>;                     // one look, and the number isn't used again
+    pub fn open(&self, at, file: Ref<OpenFile<S>>, numbers: Numbers, closes: CloseOnExec) -> Result<Fd, Errno>;  // the lowest free one of these
+    pub fn dup(&self, at, old: Fd, numbers: Numbers, closes: CloseOnExec) -> Result<Fd, Errno>;
+    pub fn dup_over(&self, at, old: Fd, new: Fd, below: Limit, closes: CloseOnExec) -> Result<Fd, Errno>;        // dup2 and dup3
+    pub fn close(&self, at, fd: Fd) -> Result<(), Errno>;
+    pub fn copy_for_a_child(&self, at: &mut At<'_, Top>) -> Result<Files<S>, NoMemory>;   // F4, before the commit. To give it up, drop it
+    pub fn close_for_exec<H: Level>(&self, at: &mut At<'_, H>);                           // F5, after the commit. It can't fail
+    pub fn close_all<H: Level>(&self, at: &mut At<'_, H>);                                // F4, for a last thread. It can't fail
 }
 ```
 
-*It has* `read`, `write`, `writev`, `close`, `dup`, `dup2`, `dup3`, `fcntl` (duplicate, descriptor flags, file flags), `fstat`, and `poll` and `ppoll`, which look once. A `poll` with a time to wait that finds nothing is an unwritten case until slice 5. Descriptor 0 is the null device (D7). What `fstat` says about it is in 2.0's table *(record)*.
+**Each change is one hold of the lock, and its memory is there before.** So `copy_for_a_child` counts under the lock, takes memory without it, and looks again. If there are more by then, it does that once more. The first plan had `lowest_free` and `put`, and between those two another CPU could take the same number. And `dup2` in two steps could make two crosswise calls swap their files, which Linux never did.
 
-*Tests:* `a_descriptor_outlives_its_number`, `the_lowest_free_number`, `a_copy_shares_the_flags`, `close_on_exec_belongs_to_the_number`, `no_memory_for_a_descriptor`. *Planted:* `DupCopiesTheFlags`, `NumberFromTheTop`, `CloseLeavesTheFile`.
+**The search for the lowest free number** begins where the table is no longer full from 0 on. So a process that opens 524,288 files doesn't look at all of them each time. How long the lock is held with so many, and what may shorten that, is in #4652.
 
-*Yardstick:* `fcntlstdio`. *Done when* it passes with 2.4, and our own `descriptors` before that.
+*It has* `read`, `write`, `writev`, `close`, `dup`, `dup2`, `dup3`, `fcntl` (duplicate, descriptor flags, file flags), `fstat`, and `poll` and `ppoll`, which look once. A `poll` with a time to wait that finds nothing is an unwritten case until slice 5. Descriptor 0 is the null device (D7). What `fstat` says about it is in 2.0's table *(record)*. An output is a pipe to `fstat`, as it is under Docker *(record: `descriptors`)*, and its inode is the stream's own number.
+
+**`poll` asks the stream** (`Stream::look`), which waits for nothing. An output is writable if 4,096 bytes would go in at once, as with a pipe of Linux *(record: `pipes`)*.
+
+*Tests:* `what_a_file_is`, `what_a_look_finds`, `a_descriptor_outlives_its_number`, `the_lowest_free_number`, `each_number_is_the_lowest` (against a plain search, after thousands of steps), `a_file_over_another_number`, `a_copy_shares_the_flags`, `a_copy_of_very_many`, `close_on_exec_belongs_to_the_number`, `an_exec_closes_only_what_asked`, `no_memory_for_a_descriptor`. Where two CPUs meet: `two_never_get_one_number`, `a_close_beside_a_dup`, `two_that_dup_crosswise`, `a_copy_is_of_one_moment`, `a_file_on_the_move_is_in_every_copy`, `two_cpus_with_one_table`. *Planted:* `NumberFromTheTop`, `CloseHidesTheNumber`, `GapIsForgotten`, `NumberBeforeItsRoom`, `CloseLeavesTheFile`, `DupOverInTwoSteps`, `NoRoomClosesTheOld`, `DupKeepsCloseOnExec`, `CopyForgetsTheNewest`, `CopyInSteps`, `CopyInManyHolds`, `ExecClosesNothing`, `EveryOutputIsOneFile`. In the kernel: `a_look_at_a_stream` and `a_look_at_a_broken_stream`, with `AByteLooksLikeRoom` and `LooksUnbroken`. The first plan's `DupCopiesTheFlags` doesn't build, because nobody can clone an `OpenFile`.
+
+*Yardstick:* `fcntlstdio`. *Done when* it passes with 2.4, and our own `descriptors` before that. That one needs no pipe and no child.
 
 ### 2.4 An ordinary program starts (D)
 
@@ -501,6 +516,7 @@ pub(crate) struct WriteEnd<S: Sys>(Ref<Pipe<S>>);
 - **A writer has its turn before it waits for room,** as in a stream (`Stream::turn`, #4623). A gate lets anyone go who finds what they want. So short writes could go past one of 4,096 bytes for ever. *One thing differs, seen on Linux 7.0:* a write of 5 bytes goes past one of 4,096 that sleeps, if the pipe's last page has room for them. With a turn it waits until somebody reads.
 - **A write of up to 4,096 bytes goes in whole or not at all,** also if it runs into a hole: EFAULT, and nothing is in the pipe *(seen on Linux 7.0, also if the pipe wasn't empty)*. With `O_NONBLOCK` it is EAGAIN if there isn't room for all of it, or if somebody else has the turn: `Gate::try_now`, and never a turn without room.
 - **A pipe that nobody reads** answers EPIPE. The signal that goes with it comes with 2.7.
+- **`pipe2` needs two numbers before it can fail or succeed:** with one free, it says EMFILE and that one stays free, and with a bad address both are free again. To undo it with `close` is right only while the program has one thread. #4653 is for a number that is reserved first.
 - `O_NONBLOCK`, `F_GETPIPE_SZ` and `F_SETPIPE_SZ` as in pipe(7).
 
 *Tests:* `small_writes_stay_whole`, `a_large_write_waits_for_its_reader`, `the_end_comes_after_the_bytes`, `the_last_writer_goes_as_the_reader_falls_asleep`, `a_reader_killed_in_the_middle`, `a_copy_that_faults_loses_nothing`, `an_empty_pipe_keeps_no_frames`. *Planted:* `BytesGoBeforeTheCopy`, `SmallWritesSplit`, `HangUpTellsNobody`, `KilledReaderKeepsItsPlace`, `EndBeforeTheBytes`.

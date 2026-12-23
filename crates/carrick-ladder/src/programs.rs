@@ -190,6 +190,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("waits"),
     linux("clones"),
     linux("null"),
+    linux("descriptors"),
 ];
 
 const fn linux(name: &'static str) -> Spec {
@@ -341,6 +342,7 @@ const SLICE_2: &[Case] = &[
     Case::plain("waits"),
     Case::plain("clones"),
     Case::plain("null"),
+    Case::plain("descriptors"),
     // From here on the old carrick's.
     Case::plain("bigallocfree"),
     Case::plain("bigread"),

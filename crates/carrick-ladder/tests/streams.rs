@@ -11,10 +11,13 @@ use carrick_ladder::{
         are_whole, boot, code, in_pieces, kill, launch, launch_as, only_one_is_at, page, refused,
         right, sorted, stop, took, write, writers, writers_to,
     },
-    toy::{AGAIN, Refusal, START_BESIDE, WRITE_AGAIN, WRITE_ERROR, WRITE_LINE},
+    toy::{
+        AGAIN, HAS_ROOM, IS_BROKEN, LOOK, Refusal, START_BESIDE, WRITE_AGAIN, WRITE_ERROR,
+        WRITE_LINE,
+    },
 };
 use carrick_wire::{
-    HostError, JobId, News, Offer, PersonalityName, Reply, Request, StartError, StreamId,
+    End, HostError, How, JobId, News, Offer, PersonalityName, Reply, Request, StartError, StreamId,
 };
 use std::collections::BTreeMap;
 
@@ -313,6 +316,69 @@ fn a_full_stream_makes_the_writer_wait() {
         assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)]);
         stop(host)
     })
+}
+/// Each program writes so much, and looks. The host has taken nothing by then. Like a pipe of Linux, a stream has room if
+/// 4096 bytes would go in at once: `programs/pipes.rs` asked.
+#[test]
+fn a_look_at_a_stream() {
+    alone("a_look_at_a_stream", || {
+        let mut host = boot(2);
+        let full = ROOM / PAGE;
+        let cases = [
+            (0, 0, HAS_ROOM),
+            (full - 1, 0, HAS_ROOM),
+            (full - 1, 1, 0),
+            (full, 0, 0),
+        ];
+        for (job, (pages, more, wanted)) in (1..).zip(cases) {
+            let mut steps = vec![];
+            if let Some(times) = pages.checked_sub(1) {
+                steps.push(write(CODE, PAGE));
+                steps.push(Step::Repeat {
+                    back: 1,
+                    times: times as u64,
+                });
+            }
+            if more > 0 {
+                steps.push(write(CODE, more))
+            }
+            steps.push(Step::Call([LOOK, 0, 0]));
+            let mut slow = Slow::new(ROOM);
+            launch(&mut host, job, [0, 1, 0], &code(&steps));
+            let open = slow.keep_the_open(&mut host);
+            slow.serve(&mut host, |_, _| ());
+            slow.take(&mut host, open);
+            slow.serve(&mut host, |_, _| ());
+            let found = slow.news[1];
+            let free = ROOM - pages * PAGE - more;
+            assert_eq!(found, (job, with(wanted)), "a look with {free} bytes free");
+        }
+        stop(host)
+    })
+}
+/// The host has refused the stream. That isn't the same as one that is full.
+#[test]
+fn a_look_at_a_broken_stream() {
+    alone("a_look_at_a_broken_stream", || {
+        let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
+        let until_it_fails = Step::Until {
+            back: 1,
+            n: Refusal::NoOutput as u64,
+        };
+        let look = Step::Call([LOOK, 0, 0]);
+        let code = code(&[write(CODE, PAGE), until_it_fails, look]);
+        launch(&mut host, 1, [0, 1, 0], &code);
+        let open = slow.keep_the_open(&mut host);
+        host.answer(open, refused(HostError::Denied));
+        slow.serve(&mut host, |_, _| ());
+        let found = slow.news[1];
+        assert_eq!(found, (1, with(HAS_ROOM + IS_BROKEN)), "a look at it");
+        stop(host)
+    })
+}
+fn with(code: u32) -> News {
+    let how = How::Exited;
+    News::Ended(End { how, code })
 }
 /// A machine that has run for long may have no two free frames side by side. Its programs start all the same, and
 /// write as they always do.
