@@ -2,13 +2,17 @@
 //!
 //! Only what allocates takes a token. So make room at a level that may sleep, then use it under a
 //! lock. The memory comes from [`Sys::memory`], and goes back there at the next drain point.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "values are moved into raw memory and out of it, and never made of bytes"
+)]
 use crate::{
     NoMemory, Sys,
     heap::{Piece, Room, Size},
 };
 use carrick_arch::PAGE;
 use carrick_sync::{At, MaySleep};
-use carrick_wire::{Count, check, must};
+use carrick_wire::{Count, check, must, stop};
 use core::{
     alloc::Layout,
     cmp::Ordering,
@@ -104,15 +108,13 @@ impl<T, S: Sys> Default for Array<T, S> {
 }
 impl<T, S: Sys> Deref for Array<T, S> {
     type Target = [T];
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "an array of values, not bytes that mean something"
-    )]
     fn deref(&self) -> &[T] {
         // SAFETY: so many are values.
         unsafe { slice::from_raw_parts(self.first.as_ptr(), self.len) }
     }
 }
+
+const TOO_BIG: &str = "an entry is at most a page";
 
 /// One value in a piece of the heap.
 struct Own<T, S: Sys> {
@@ -126,10 +128,10 @@ unsafe impl<T: Sync, S: Sys> Sync for Own<T, S> {}
 impl<T, S: Sys> Own<T, S> {
     const SIZE: Size = match Size::of(Layout::new::<T>()) {
         Some(size) => size,
-        None => panic!("an entry is at most a page"),
+        None => stop(TOO_BIG),
     };
     fn room<H: MaySleep>(at: &mut At<'_, H>) -> Result<Piece<S>, NoMemory> {
-        const { assert!(Self::SIZE.bytes() <= PAGE) };
+        const { check(Self::SIZE.bytes() <= PAGE, TOO_BIG) };
         let memory = S::memory();
         memory.heap.take(at, &memory.frames, Self::SIZE)
     }

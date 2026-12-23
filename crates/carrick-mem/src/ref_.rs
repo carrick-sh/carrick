@@ -6,7 +6,7 @@
 use crate::{NoMemory, Sys, heap::Size};
 use carrick_arch::PAGE;
 use carrick_sync::{At, Drain, Errand, Keep, LayoutL, MaySleep};
-use carrick_wire::{Count, check, must};
+use carrick_wire::{Count, check, must, stop};
 use core::{
     alloc::Layout,
     cell::Cell,
@@ -169,14 +169,15 @@ struct Common {
     count: fn(Count),
     live: AtomicUsize,
 }
+const TOO_BIG: &str = "an object is at most a page";
 impl<T: Pooled> Pool<T> {
     const SIZE: Size = match Size::of(Layout::new::<Inner<T>>()) {
         Some(size) => size,
-        None => panic!("an object is at most a page"),
+        None => stop(TOO_BIG),
     };
     /// It allocates nothing yet.
     pub const fn new<S: Sys>() -> Pool<T> {
-        const { assert!(Self::SIZE.bytes() <= PAGE) };
+        const { check(Self::SIZE.bytes() <= PAGE, TOO_BIG) };
         Pool {
             common: Common {
                 take: |at| {

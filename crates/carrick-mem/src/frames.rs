@@ -354,6 +354,7 @@ unsafe fn bury<S: Sys>(first: Frame, n: u8) {
         n: u8,
     }
     unsafe fn give_back<S: Sys>(dead: NonNull<Errand>, at: &mut At<'_, Drain>) {
+        #[expect(clippy::disallowed_methods, reason = "what `bury` wrote there")]
         // SAFETY: it was written below, and an errand runs once.
         let Dead { first, n, .. } = unsafe { dead.cast::<Dead>().read() };
         // SAFETY: nobody uses the run.

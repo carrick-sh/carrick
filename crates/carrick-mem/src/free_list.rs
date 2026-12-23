@@ -63,6 +63,10 @@ impl FreeList {
         }
     }
 }
+#[expect(
+    clippy::disallowed_methods,
+    reason = "what `write` wrote there, or somebody who mustn't"
+)]
 fn read(piece: NonNull<Link>) -> Link {
     // SAFETY: only for pieces on a list. A link stays there until the piece is off it.
     let link = unsafe { piece.read_volatile() };
@@ -104,6 +108,7 @@ pub(crate) unsafe fn poison(piece: NonNull<u8>, len: usize) {
 pub(crate) unsafe fn check_poison(piece: NonNull<u8>, len: usize) {
     if cfg!(debug_assertions) {
         for i in (0..len).step_by(8) {
+            #[expect(clippy::disallowed_methods, reason = "it looks for a wrong write")]
             // SAFETY: the caller's.
             let word = unsafe { piece.add(i).cast::<usize>().read_volatile() };
             check(word == POISON, WRITTEN)

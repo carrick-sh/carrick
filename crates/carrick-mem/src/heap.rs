@@ -7,7 +7,7 @@ use crate::{
 };
 use carrick_arch::{Arch, PAGE};
 use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MaySleep};
-use carrick_wire::must;
+use carrick_wire::{check, must};
 use core::{
     alloc::Layout, array, cell::Cell, marker::PhantomData, mem::ManuallyDrop, ptr::NonNull,
 };
@@ -133,7 +133,7 @@ impl<S: Sys> Drop for Piece<S> {
             errand: Errand,
             size: Size,
         }
-        const { assert!(size_of::<Dead>() <= SMALLEST) };
+        const { check(size_of::<Dead>() <= SMALLEST, "a dead piece can't say so") };
         unsafe fn give_back<S: Sys>(dead: NonNull<Errand>, at: &mut At<'_, Drain>) {
             // SAFETY: it was written below, and an errand runs once.
             unsafe {
