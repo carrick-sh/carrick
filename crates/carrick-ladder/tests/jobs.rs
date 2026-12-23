@@ -476,6 +476,40 @@ fn a_killer_keeps_its_cpu() {
         host.wait_for_the_end()
     })
 }
+/// Two CPUs, and each has a program that only computes. One of them starts a child, which finds no CPU, and kills it.
+/// The child gets the killer's CPU at once, though nothing interrupts either.
+#[test]
+fn a_kill_while_every_cpu_computes() {
+    alone("a_kill_while_every_cpu_computes", || {
+        let killer = [STUCK_CHILD, KILL_IT, Step::Load(HERE), LEAVE];
+        let (mut host, mut slow) = apart(&code(&[&APART[..], &killer].concat()));
+        host.hold(THERE);
+        launch(&mut host, 2, [0; 3], &code(&[Step::Load(THERE), LEAVE]));
+        serve(&mut host, &mut slow);
+        assert_eq!(host.held().len(), 2, "each CPU has a program");
+        let [_, _, without] = host.out();
+        host.hold(HERE);
+        host.let_go(NEXT);
+        serve(&mut host, &mut slow);
+        assert_eq!(host.held().len(), 2, "both compute again");
+        let [_, _, stacks] = host.out();
+        assert_eq!(
+            stacks, without,
+            "a killed program waits for programs that compute"
+        );
+        for at in [HERE, THERE] {
+            host.let_go(at)
+        }
+        serve(&mut host, &mut slow);
+        slow.news.sort_by_key(|(job, _)| *job);
+        let both = [1, 2].map(|job| [(job, News::Loaded), (job, EXITED)]);
+        assert_eq!(slow.news, both.concat());
+        stop_beside(&mut host);
+        serve(&mut host, &mut slow);
+        assert_eq!(slow.news.pop(), Some((BESIDE, NEVER_RAN)));
+        host.wait_for_the_end()
+    })
+}
 /// The one program that is held goes on until it's held at the next place. Says how many kernel stacks are out then.
 fn goes_on(host: &mut Host, slow: &mut Slow, from: u64, to: u64) -> u64 {
     host.hold(to);

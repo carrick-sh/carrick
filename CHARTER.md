@@ -71,6 +71,11 @@ commit.
 13. **Soft CPUs have a time limit instead.** They must finish the first proof,
     the compile included, inside a limit that is set once there are
     measurements.
+14. **Linux features are switches, from one short list.** About 10 to 15 of
+    them, such as sockets or terminals, each on or off and nothing more. Whoever
+    starts a container can switch one off, and a few big ones can also be left
+    out of the build. A program then sees what a Linux built without it shows.
+    What every program needs has no switch. (Owner, 2026-12-23, #4606)
 
 ## How it is built
 
@@ -79,11 +84,16 @@ all.
 
 - **Numbers have types.** Every id, error code and address has its own, and so
   has every size that isn't in bytes. Each type is defined once. What a program
-  sends becomes one at the door, and never travels on as a bare number.
+  sends becomes one at the door, and never travels on as a bare number. No
+  function takes a bare number or a byte array where a type could say what it
+  is, and a lint refuses it. (Owner, 2026-12-23. The lint is being built, #4604)
 - **Bytes have types too.** Nobody slices or indexes into a byte field or a byte
   array by hand, or reads a number at an offset they worked out themselves.
   Every record, file header, message and buffer has one typed interface that
   knows its layout, checks its bounds and gives back typed values.
+- **Data is copied once at most.** Bulk data goes straight between a program's
+  memory and where it belongs. A small record from a program is copied once and
+  then checked, because the program could change it in between.
 - **Kernel stacks are measured.** A test fails if any of them ever uses more
   than 12 of its 16 KiB.
 - **Nothing is left behind.** After 2,000 rounds of a workload, such as a fork,
@@ -97,7 +107,8 @@ all.
 
 - A soft CPU runs programs built for its host's own instruction set, and it runs
   only on Linux for now. A Mac has no soft CPU.
-- Macs need macOS 15 or later, and Apple allows one machine per process.
+- Macs need macOS 15 or later, and Apple allows one machine per process. We test
+  on M4s with macOS 27 only.
 
 ## First proof
 

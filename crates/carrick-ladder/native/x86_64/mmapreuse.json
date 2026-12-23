@@ -1,0 +1,16 @@
+{
+  "program": "mmapreuse",
+  "arch": "x86_64",
+  "program_sha256": "de7ef130d56ac3bc74102d61c86199813fccd60e672c9fb2b5fa0a7f196ea184",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 16,
+  "stdout_sha256": "75cab3ab1f8a8199db103ed539fe76ca299e6156a6b5bedba6a86695f5194944",
+  "stdout": "mmapreuse=CLEAN\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

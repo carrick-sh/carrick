@@ -1,7 +1,9 @@
 //! The tests of `kernel/rows.rs`. The machine's first thread runs each, and launches the programs that it
 //! needs. Those of the toy are machine code, from `programs/`. Those of this file's own personality do most
 //! things in `load`, where a program has a thread, a process and an empty space.
-use carrick_arch::{Arch, CpuHead, CpuId, Frame, KernelStack, PAGE};
+//!
+//! The rows are in the files beside this one. Here is what they share: the start, [`Row`] and the personality.
+use carrick_arch::{Arch, CpuHead, CpuId, Frame, PAGE};
 use carrick_bare::Shared;
 #[cfg(target_arch = "aarch64")]
 use carrick_cpu_arm64::note;
@@ -14,7 +16,6 @@ use carrick_kernel::{
 };
 use carrick_ladder::{
     barrier::Barrier,
-    hoard::{ENOUGH, Hoard, SIZES},
     kernels::ROWS,
     one_each::Cpu,
     toy::{TOY, Toy, load_code},
@@ -32,7 +33,6 @@ use core::{
     cell::Cell,
     fmt::Write as _,
     hint::{black_box, spin_loop},
-    mem,
     panic::PanicInfo,
     ptr::{self, null_mut},
     sync::atomic::{
@@ -47,15 +47,19 @@ type Machine = Real<Cpu>;
 #[cfg(target_arch = "x86_64")]
 macro_rules! toy {
     ($name:literal) => {
-        include_bytes!(concat!("../programs/", $name, ".x86_64.bin")) as &[u8]
+        include_bytes!(concat!("../../programs/", $name, ".x86_64.bin")) as &[u8]
     };
 }
 #[cfg(target_arch = "aarch64")]
 macro_rules! toy {
     ($name:literal) => {
-        include_bytes!(concat!("../programs/", $name, ".aarch64.bin")) as &[u8]
+        include_bytes!(concat!("../../programs/", $name, ".aarch64.bin")) as &[u8]
     };
 }
+
+mod idle_check;
+mod programs;
+mod threads;
 
 static RECORD: AtomicPtr<BootRecord> = AtomicPtr::new(null_mut());
 fn record() -> &'static BootRecord {
@@ -149,42 +153,9 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
     // The runner wants to see every CPU, and which one gets the next thread is anybody's guess.
     row.each_cpu_runs_one();
     row.each_cpu_wrote_that_down();
-    match test {
-        "each_cpu_ran_a_thread" => (1..rounds()).for_each(|_| row.each_cpu_runs_one()),
-        "two_threads_pass_a_token" => row.two_threads_pass_a_token(),
-        "a_load_that_fails_ends_the_process" => row.a_load_that_fails_ends_the_process(),
-        "a_launch_without_memory" => row.a_launch_without_memory(),
-        "a_process_ends_in_order" => row.a_process_ends_in_order(),
-        "a_panic_is_recorded" => row.together([Does::Panic, Does::End(StartError::BadProgram)]),
-        "nothing_is_left_after_a_program" => row.nothing_is_left_after_a_program(),
-        "an_idle_cpu_keeps_no_space" => row.an_idle_cpu_keeps_no_space(),
-        "a_wait_ends_in_time_on_an_idle_cpu" => row.a_wait_ends_in_time_on_an_idle_cpu(),
-        "an_earlier_time_moves_the_alarm" => row.an_earlier_time_moves_the_alarm(),
-        "a_busy_lock_is_left_to_whoever_waits" => row.a_busy_lock_is_left_to_whoever_waits(),
-        "two_programs_pass_a_token" => row.two_programs_pass_a_token(),
-        "a_fault_ends_only_its_program" => row.a_fault_ends_only_its_program(),
-        "a_program_keeps_its_registers" => row.a_program_keeps_its_registers(),
-        "a_deadline_passes_while_a_program_runs" => row.a_deadline_passes_while_a_program_runs(),
-        "a_kill_ends_a_program" => row.a_kill_ends_a_program(),
-        "a_kill_finds_a_program_at_its_new_cpu" => row.a_kill_finds_a_program_at_its_new_cpu(),
-        "killed_programs_leave_the_token" => row.killed_programs_leave_the_token(),
-        "a_call_ends_its_own_program" => row.a_call_ends_its_own_program(),
-        "the_first_to_end_a_process_wins" => row.the_first_to_end_a_process_wins(),
-        "an_alert_reaches_a_program" => row.an_alert_reaches_a_program(),
-        "a_call_sets_a_time" => row.a_call_sets_a_time(),
-        "a_time_on_another_cpus_clock" => row.together([0, 1].map(Does::SharesAClock)),
-        "the_idle_check_names_a_lost_wake" => row.the_idle_check_names_a_lost_wake(),
-        "the_idle_check_counts_every_object" => row.the_idle_check_counts_every_object(),
-        "the_idle_check_counts_no_object_twice" => row.the_idle_check_counts_no_object_twice(),
-        "the_idle_check_asks_each_process" => row.the_idle_check_asks_each_process(),
-        "the_idle_check_looks_at_the_memory" => row.the_idle_check_looks_at_the_memory(),
-        "the_idle_check_measures_each_cpus_own_stack" => {
-            row.the_idle_check_measures_each_cpus_own_stack()
-        }
-        "nobody_leaves_idle_during_the_check" => row.nobody_leaves_idle_during_the_check(),
-        "a_late_nudge_waits_for_the_check" => row.a_late_nudge_waits_for_the_check(),
-        other => panic!("{other} isn't in this kernel file"),
-    }
+    let rows = [threads::row, programs::row, idle_check::row];
+    let known = rows.iter().any(|one| one(&mut row, test));
+    assert!(known, "{test} isn't in this kernel file");
     OVER.store(true, Release);
 }
 /// No thread will ever run again, so every count is exact. Every row ends here, and wants all of it back.
@@ -304,99 +275,6 @@ impl Row<'_, '_, '_> {
             );
         }
     }
-
-    fn two_threads_pass_a_token(&mut self) {
-        let times = rounds().div_ceil(4);
-        // The first is woken just while it goes to sleep: see `AIM`.
-        self.together([Does::Pass(0, times), Does::PassAwake(1, times)]);
-        // Here one CPU does nearly all of it. The other wakes, and finds nothing.
-        self.together([Does::Pass(0, times), Does::Pass(1, times)]);
-    }
-    fn a_load_that_fails_ends_the_process(&mut self) {
-        for _ in 0..rounds() {
-            for (why, how) in [
-                (StartError::NoMemory, How::OutOfMemory),
-                (StartError::BadProgram, How::Killed),
-                (StartError::SharedPage, How::Killed),
-                (StartError::Killed, How::Killed),
-            ] {
-                let process = self.launch(Does::End(why));
-                let loaded = process.loaded(self.at, self.me, Until::default());
-                assert_eq!(loaded.expect("nobody kills the first thread"), Err(why));
-                assert_eq!(self.end_of(&process), End { how, code: 0 });
-            }
-            let nobody = self.try_to_launch(NOBODY, &[]);
-            assert_eq!(nobody.err(), Some(StartError::NoPersonality));
-            round_done();
-        }
-    }
-    /// It fails at each place where it can, and `quiet` sees whether it has left anything behind.
-    fn a_launch_without_memory(&mut self) {
-        self.wait_for_stacks(OURS);
-        let mut all = Hoard::<Machine>::new(self.at, record().ram_len);
-        // A frame for its space, one for each page of its stack, and one for the table that maps those.
-        let frames = 1 + KernelStack::PAGES + 1;
-        for few in 0..frames {
-            all.leave(self.at, few, Some(0), None);
-            let failed = self.launch_or_fail();
-            assert!(failed.is_some(), "with {few} frames it doesn't fail");
-        }
-        all.leave(self.at, frames, Some(0), None);
-        assert_eq!(self.launch_or_fail(), None, "it needs no more");
-
-        // The rest are pieces of the heap, of any size. One that is missing isn't missed if there is a frame
-        // to cut. The space takes the only one. The stack comes last, and there is a spare one.
-        let mut places = 0;
-        for frames in [0, 1] {
-            for size in 0..SIZES {
-                for few in 0..ENOUGH {
-                    all.leave(self.at, frames, Some(1), Some((size, few)));
-                    places |= self.launch_or_fail().map_or(0, |place| 1 << place);
-                }
-            }
-        }
-        // Its payload, both roles, the space's frame and the space, the process and the thread.
-        assert_eq!(places, 0b111_1111, "a launch has failed at these places");
-        all.give_back(self.at);
-        round_done()
-    }
-    /// If it fails, says at which place: how much the launch had got by then.
-    fn launch_or_fail(&mut self) -> Option<u64> {
-        let stacks = left(Count::StackOut, Count::StackBack);
-        let got = || total(Count::PieceOut) + total(Count::FrameOut);
-        let before = got();
-        let does = Does::End(StartError::BadProgram).words();
-        let Ok(payload) = Bytes::new(self.at, bytes_of(&does)) else {
-            return Some(0);
-        };
-        let what = Launch {
-            personality: ROW,
-            payload,
-            stdio: [None, None, None],
-        };
-        match self.kernel.launch(self.at, what) {
-            Ok(process) => {
-                self.end_of(&process);
-                self.wait_for_stacks(stacks);
-                None
-            }
-            Err(why) => {
-                assert_eq!(why, StartError::NoMemory);
-                Some(got() - before)
-            }
-        }
-    }
-    /// Each step takes note, and the slow ones wait a little before that. So if anybody could see the process
-    /// closed too early, we do: the other CPU has woken us by then.
-    fn a_process_ends_in_order(&mut self) {
-        for _ in 0..rounds() {
-            let process = self.launch(Does::EndInOrder);
-            self.end_of(&process);
-            let steps = ENDED.swap(0, Acquire);
-            assert_eq!(steps, 1234, "it was closed after these steps");
-            round_done()
-        }
-    }
     /// Until no more than these are out, without sleeping. A process can be closed a moment before its thread
     /// has left its stack.
     fn wait_for_stacks(&self, out: u64) {
@@ -404,154 +282,9 @@ impl Row<'_, '_, '_> {
             spin_loop()
         }
     }
-    fn nothing_is_left_after_a_program(&mut self) {
-        for n in 0..rounds() {
-            // By turns, or a kernel that never gives a stack back would run out of memory before the end.
-            if n % 2 == 0 {
-                self.together([
-                    Does::Pass(0, 3),
-                    Does::Pass(1, 3),
-                    Does::End(StartError::NoMemory),
-                ]);
-            } else {
-                self.toys([toy!("toy_keeps"), toy!("toy_lost"), toy!("toy_keeps")]);
-            }
-            round_done();
-        }
-    }
-    /// A program sleeps, and goes on elsewhere. The CPU where it slept only runs us meanwhile, and we have
-    /// no space. So when it has nothing to do, it still has the program's.
-    fn an_idle_cpu_keeps_no_space(&mut self) {
-        loop {
-            shared().out[1].fetch_add(1, Relaxed);
-            let process = self.launch(Does::SleepOnce);
-            self.wait_for_turn(FIRST);
-            // Then it has left this CPU.
-            let slept_here = SLEPT_ON.load(Relaxed) == Cpu::cpu().id.0;
-            turn().with(self.at, |turn, _| turn.0 = 0);
-            if slept_here {
-                self.wait_for_stacks(OURS);
-                return round_done();
-            }
-            self.end_of(&process);
-        }
-    }
     fn wait_for_turn(&mut self, who: u32) {
         let mine = turn().wait(self.at, self.me, who, Until::default());
         mine.expect("nobody kills the first thread")
-    }
-    /// Nothing else is going on, so only the CPU's own alarm can wake anybody.
-    fn a_wait_ends_in_time_on_an_idle_cpu(&mut self) {
-        let bell = self.bell(true);
-        let mut latest = 0;
-        for n in 0..u64::from(rounds()) {
-            // Up to 0.2 ms, and sometimes over before it begins.
-            let deadline = || Ticks(Cpu::now().0 + record().counter_hz / 5_000 * (n % 16) / 15);
-            // Once the thread itself waits for a time, and once an object does.
-            let one = deadline();
-            self.sleep_until(one);
-            latest = latest.max(late(one));
-
-            let other = deadline();
-            ring_at(self.at, &bell, Machine::clock(), other);
-            self.wait_for_turn(FIRST);
-            turn().with(self.at, |turn, _| turn.0 = 0);
-            latest = latest.max(late(other));
-            round_done();
-        }
-        shared().out[1].store(latest * 1_000_000 / record().counter_hz, Relaxed);
-    }
-    /// Our CPU has slept, with its alarm set for later. Then we wait there for an earlier time.
-    fn an_earlier_time_moves_the_alarm(&mut self) {
-        let bell = self.bell(false);
-        // It keeps the other CPU, and wakes us only when ours has long been asleep.
-        AIM.store(20_000, Relaxed);
-        let other = self.launch(Does::PassAwake(1, rounds()));
-        let ms = record().counter_hz / 1_000;
-        let (mut far, mut in_time, mut quickest) = (10 * ms, 0, u64::MAX);
-        for _ in 0..rounds() {
-            let now = Cpu::now().0;
-            let (half, later) = (Ticks(now + far / 2), Ticks(now + far));
-            // This CPU's. In the first round we may change ours.
-            let clock = Machine::clock();
-            ring_at(self.at, &bell, clock, later);
-            turn().with(self.at, |turn, _| turn.0 = 1);
-            self.wait_for_turn(0);
-            let soon = Ticks(Cpu::now().0 + ms / 10);
-            self.sleep_until(soon);
-            quickest = quickest.min(late(soon));
-            let is_in_time = Cpu::now() < half;
-            in_time += u32::from(is_in_time);
-            // Or its alarm could still be set in the next round, and wake us there.
-            self.sleep_until(later);
-            clock.withdraw(self.at, &bell.node);
-            // The host may hold a CPU up, and nobody knows for how long. So after a round in which we came too late the
-            // later time is twice as far away, and a bit less after each other one. If nobody moves the alarm, we come
-            // too late each time.
-            far = if is_in_time {
-                (far - far / 8).max(10 * ms)
-            } else {
-                far * 2
-            };
-            assert!(
-                far < 1_000 * ms,
-                "an earlier time waited for the later alarm: only {in_time} were in time"
-            );
-        }
-        self.end_of(&other);
-        shared().out[1].store(in_time.into(), Relaxed);
-        shared().out[4].store(quickest * 1_000 / ms, Relaxed);
-        // All that time would also hide an alarm that is always late. But no host holds us up each time.
-        assert!(
-            quickest < 5 * ms,
-            "each alarm was late, the quickest by {} us",
-            quickest * 1_000 / ms
-        );
-    }
-    /// All other CPUs open a lock and want it again at once, all the while. We need it now and then.
-    ///
-    /// At first they only take it and open it. Later they keep it for 5 us, which is longer than anybody looks before
-    /// getting in line. So when it opens, all who want it have waited for long.
-    ///
-    /// Every CPU counts its own waits. Only one that is further away from the others than they are from each other can
-    /// be shut out, and nobody knows which one that is.
-    fn a_busy_lock_is_left_to_whoever_waits(&mut self) {
-        let lock = Machine::memory().keep(self.at, SpinLock::new());
-        let lock: &'static SpinLock<Machine> = lock.expect("room for a lock");
-        BUSY.store(ptr::from_ref(lock).cast_mut(), Release);
-        // One for each of the other CPUs, because none of them ever sleeps.
-        let others = [(); 3].map(|()| Cell::new(None));
-        let others = &others[..record().cpus as usize - 1];
-        for other in others {
-            other.set(Some(self.launch(Does::KeepsALockBusy)))
-        }
-        while BUSY_CPUS.load(Relaxed) as usize != others.len() {
-            spin_loop()
-        }
-        for round in 0..rounds() {
-            let long = round >= rounds() / 2;
-            BUSY_FOR.store(u64::from(long) * record().counter_hz / 200_000, Relaxed);
-            let next = Cpu::now().0 + record().counter_hz / 20_000;
-            while Cpu::now().0 < next {
-                spin_loop()
-            }
-            takes_a_busy_lock(lock);
-            round_done();
-        }
-        BUSY.store(null_mut(), Relaxed);
-        for other in others {
-            self.end_of(&other.take().expect("we have launched it"));
-        }
-        let most = MOST_TURNS.each_ref().map(|most| most.load(Relaxed));
-        shared().out[1].store(most[0], Relaxed);
-        shared().out[4].store(most[1], Relaxed);
-        // A CPU is in line after 50 looks. Until then, others may have an empty lock at each of them, and one that they
-        // keep ten times at most, if a look takes less than 1 us. Then each of the other three goes first once.
-        let fair = most[0] <= 100 && most[1] <= 15;
-        assert!(
-            fair,
-            "a CPU waits for a lock, and others have had it again {most:?} times"
-        );
     }
     fn sleep_until(&mut self, deadline: Ticks) {
         sleep_until(self.at, self.me, deadline)
@@ -559,321 +292,8 @@ impl Row<'_, '_, '_> {
     fn bell(&mut self, gives_turn: bool) -> Ref<Bell> {
         new_bell(self.at, bells(), gives_turn)
     }
-    /// Something comes, and nobody tells the one who waits for it.
-    fn the_idle_check_names_a_lost_wake(&mut self) {
-        let lost = Gate::new(Lost(AtomicU32::new(0)));
-        let lost: &Gate<Lost, ObjectL, Machine> =
-            Machine::memory().keep(self.at, lost).expect("room");
-        LOST.store(ptr::from_ref(lost).cast_mut(), Release);
-        let _other = self.launch(Does::TellsNobody);
-        let end = lost.wait(self.at, self.me, (), Until::default());
-        panic!("it had a wake after all: {end:?}")
-    }
-    /// An object waits for a time, and only we know of it.
-    fn the_idle_check_counts_every_object(&mut self) {
-        let hidden = Machine::memory().keep(self.at, Pool::new::<Machine>());
-        let bell = new_bell(self.at, hidden.expect("room"), false);
-        let later = Ticks(Cpu::now().0 + record().counter_hz);
-        ring_at(self.at, &bell, Machine::clock(), later);
-        self.wait_for_turn(NOBODYS)
-    }
-    /// The same, and it is shown twice.
-    fn the_idle_check_counts_no_object_twice(&mut self) {
-        SHOWN_TWICE.store(true, Relaxed);
-        let bell = self.bell(false);
-        let later = Ticks(Cpu::now().0 + record().counter_hz);
-        ring_at(self.at, &bell, Machine::clock(), later);
-        self.wait_for_turn(NOBODYS)
-    }
-    /// Nobody waits in vain, but a process finds something wrong with itself.
-    fn the_idle_check_asks_each_process(&mut self) {
-        BREAKS_ITS_LAW.store(true, Relaxed);
-        let _asleep = self.launch(Does::Pass(NOBODYS, 1));
-        self.wait_for_turn(NOBODYS)
-    }
-    /// Both CPUs sleep until the same moment, and the last of them looks at everything until long after that. The
-    /// other one wakes meanwhile. It has to stay.
-    fn nobody_leaves_idle_during_the_check(&mut self) {
-        let other = self.launch(Does::SleepsAsLong(rounds()));
-        let (mut ahead, mut met) = (soon(), 0);
-        for round in 0..rounds() {
-            meet_or_sleep(self.at, self.me);
-            // Both are awake, and have this long to go to sleep. How long they need is up to the host: it may run
-            // both CPUs on one of its own, in turns. So after a round in which one came too late they get twice
-            // as long, and a bit less after each other one.
-            let before = mem::replace(&mut met, MET.load(Relaxed));
-            ahead = if round > 0 && met == before {
-                ahead * 2
-            } else {
-                (ahead - ahead / 8).max(soon())
-            };
-            assert!(ahead < record().counter_hz, "one is too late each time");
-            AHEAD.store(ahead, Relaxed);
-            WAKES.store(Cpu::now().0 + ahead, Relaxed);
-            meet_or_sleep(self.at, self.me);
-            self.sleep_until(Ticks(WAKES.load(Relaxed)));
-            assert!(!LOOKING.load(Acquire), "{STAYS}")
-        }
-        self.end_of(&other);
-        let met = MET.load(Relaxed);
-        shared().out[1].store(met.into(), Relaxed);
-        assert!(met > rounds() / 2, "they met only {met} times");
-    }
-    /// Everybody who waits does so rightly, but some thread has nearly filled its stack.
-    fn the_idle_check_looks_at_the_memory(&mut self) {
-        let stacks = &Machine::memory().stacks;
-        let stack = stacks.take(self.at).expect("a stack");
-        // SAFETY: as deep as 12 KiB and one word. It is ours, and nobody runs on it.
-        unsafe { stack.lowest().add(PAGE - 8).cast().write(7_u64) };
-        stacks.give(&mut self.at.lend(), stack);
-        self.wait_for_turn(NOBODYS)
-    }
-    /// The same for a CPU's own stack. An object that waits for a time hears of it there, while the CPU has nothing
-    /// to do. The other CPU goes to sleep after that, so it's the one that looks.
-    fn the_idle_check_measures_each_cpus_own_stack(&mut self) {
-        GOES_DEEP.store(true, Relaxed);
-        let _awake = self.launch(Does::OutlastsTheBell);
-        spin_until(|| RUNS_ON.load(Acquire) != NOWHERE);
-        let bell = self.bell(false);
-        let soon = Ticks(Cpu::now().0 + record().counter_hz / 100);
-        ring_at(self.at, &bell, Machine::clock(), soon);
-        self.wait_for_turn(NOBODYS)
-    }
-    /// Somebody tells a thread something, and the interrupt is late: the thread has heard it by itself, and its CPU
-    /// sleeps. So that CPU wakes, though nobody has taken it off the list of those that sleep. And just then
-    /// another one looks at everything. The check itself sends the interrupt, so they meet each time.
-    fn a_late_nudge_waits_for_the_check(&mut self) {
-        for n in 1..=rounds() {
-            while NUDGES.load(Relaxed) < n {
-                NUDGE_IS_LATE.store(true, Relaxed);
-                self.sleep_until(Ticks(Cpu::now().0 + soon()));
-            }
-            round_done();
-        }
-    }
-
-    fn two_programs_pass_a_token(&mut self) {
-        let ends = self.toys([toy!("toy_token"); 2]);
-        assert_eq!(ends, [WELL; 2], "how the programs left");
-    }
-    /// The other two pass a token all the while.
-    fn a_fault_ends_only_its_program(&mut self) {
-        // First each alone, so that there is a CPU for us if nobody hears of the fault.
-        for code in [toy!("toy_lost"), toy!("toy_undefined")] {
-            let process = self.toy(code);
-            assert_eq!(self.end_in_time(&process), FAULTED, "how the program left");
-        }
-        while rounds_done() < rounds() {
-            let ends = self.toys([
-                toy!("toy_keeps"),
-                toy!("toy_lost"),
-                toy!("toy_undefined"),
-                toy!("toy_keeps"),
-            ]);
-            assert_eq!(
-                ends,
-                [WELL, FAULTED, FAULTED, WELL],
-                "how the programs left"
-            );
-        }
-    }
-    fn a_program_keeps_its_registers(&mut self) {
-        while rounds_done() < rounds() {
-            let ends = self.toys([toy!("toy_keeps"); 2]);
-            for left in ends {
-                assert_eq!(left, WELL, "a program doesn't find what it has left");
-            }
-        }
-    }
-    /// We sleep until some time, and our CPU takes a program meanwhile, which goes on until we're back. So
-    /// nobody but that program's own thread could hear the alarm. And that rings too early at first.
-    fn a_deadline_passes_while_a_program_runs(&mut self) {
-        let mut latest = 0;
-        for _ in 0..rounds() {
-            loop {
-                shared().out[1].fetch_add(1, Relaxed);
-                RUNS_ON.store(NOWHERE, Relaxed);
-                // Or it would end at its first call, and nothing would run while we sleep.
-                self.give_turn_to(NOBODYS);
-                let process = self.launch(Does::Calls);
-                let here = Cpu::cpu().id.0;
-                let deadline = Ticks(Cpu::now().0 + record().counter_hz / 2_000);
-                self.sleep_until(deadline);
-                let late = late(deadline);
-                let there = RUNS_ON.load(Relaxed);
-                self.give_turn_to(0);
-                assert_eq!(self.end_of(&process), SEVEN);
-                // Otherwise the other CPU has taken it, and ours was idle.
-                if there == here {
-                    latest = latest.max(late);
-                    break;
-                }
-            }
-            round_done();
-        }
-        shared().out[4].store(latest * 1_000_000 / record().counter_hz, Relaxed);
-    }
-
-    /// Wherever it is when the kill comes.
-    fn a_kill_ends_a_program(&mut self) {
-        for n in 0..rounds() {
-            // It waits for the token, which nobody else will ever pass on.
-            let waits = self.toy(toy!("toy_passes"));
-            self.has_loaded(&waits);
-            self.kill(&waits, n);
-            // It never calls, so only an interrupt gets its CPU back.
-            let computes = self.toy(toy!("toy_spins"));
-            self.has_loaded(&computes);
-            self.kill_it_computes(&computes, n);
-            // It loads, and waits meanwhile.
-            let loads = self.launch(Does::SleepOnce);
-            self.wait_for_turn(FIRST);
-            self.give_turn_to(NOBODYS);
-            self.kill(&loads, n);
-            let loaded = loads.loaded(self.at, self.me, Until::default());
-            let loaded = loaded.expect("nobody kills the first thread");
-            assert_eq!(loaded, Err(StartError::Killed));
-            // Perhaps it hasn't even begun.
-            let new = self.toy(toy!("toy_spins"));
-            self.kill_it_computes(&new, n);
-            round_done();
-        }
-    }
-    /// After a while that is different in each round.
-    fn kill(&mut self, process: &Process<Machine>, n: u32) {
-        loiter(n as i32 % 64 * 64);
-        process.end(self.at, Kill::Asked);
-        assert_eq!(self.end_of(process), KILLED, "how a killed program ended");
-    }
-    /// The same for a program that may be computing.
-    fn kill_it_computes(&mut self, process: &Process<Machine>, n: u32) {
-        loiter(n as i32 % 64 * 64);
-        process.end(self.at, Kill::Asked);
-        assert_eq!(
-            self.end_in_time(process),
-            KILLED,
-            "how a killed program ended"
-        );
-    }
-    /// It sleeps on our CPU, goes on at the other one, and computes there. So nobody gets it back but an
-    /// interrupt at its new CPU. In some rounds the kill comes just before it begins to compute.
-    fn a_kill_finds_a_program_at_its_new_cpu(&mut self) {
-        for n in 0..rounds() {
-            loop {
-                shared().out[1].fetch_add(1, Relaxed);
-                RUNS_ON.store(NOWHERE, Relaxed);
-                let process = self.launch(Does::SleepAndCompute);
-                self.wait_for_turn(FIRST);
-                let here = Cpu::cpu().id.0;
-                let slept_here = SLEPT_ON.load(Relaxed) == here;
-                self.give_turn_to(0);
-                if slept_here {
-                    // We keep our CPU, so only the other one can take it.
-                    spin_until(|| RUNS_ON.load(Acquire) != NOWHERE);
-                    assert_ne!(RUNS_ON.load(Relaxed), here, "it hasn't moved");
-                }
-                self.kill_it_computes(&process, n);
-                self.give_turn_to(NOBODYS);
-                if slept_here {
-                    break;
-                }
-            }
-            round_done();
-        }
-    }
-    /// Three programs on two CPUs pass a token when the kills come. One may just have got it, or be the next.
-    fn killed_programs_leave_the_token(&mut self) {
-        for n in 0..rounds() {
-            let all = [(); 3].map(|()| self.toy(toy!("toy_passes")));
-            all.iter().for_each(|process| self.has_loaded(process));
-            loiter(n as i32 % 256 * 16);
-            for process in &all {
-                process.end(self.at, Kill::Asked)
-            }
-            for process in &all {
-                assert_eq!(self.end_of(process), KILLED, "how a killed program ended");
-            }
-            round_done();
-        }
-        // None of them has taken it along.
-        let ends = self.toys([toy!("toy_keeps"); 2]);
-        assert_eq!(ends, [WELL; 2], "how the programs left");
-    }
-    /// A kill, and its own exit.
-    fn the_first_to_end_a_process_wins(&mut self) {
-        for n in 0..rounds() {
-            // Or it would end at its first call.
-            self.give_turn_to(NOBODYS);
-            let process = self.launch(Does::Calls);
-            self.has_loaded(&process);
-            // It may have given way to us, and the kill would come before its first call. We keep our CPU, so it
-            // calls at the other one.
-            let here = Cpu::cpu().id.0;
-            RUNS_ON.store(here, Relaxed);
-            spin_until(|| RUNS_ON.load(Relaxed) != here);
-            self.give_turn_to(0);
-            loiter(n as i32 % 256 * 16);
-            process.end(self.at, Kill::Asked);
-            process.end(self.at, Kill::OutOfMemory);
-            let end = self.end_of(&process);
-            match end {
-                KILLED => shared().out[1].fetch_add(1, Relaxed),
-                SEVEN => shared().out[4].fetch_add(1, Relaxed),
-                _ => panic!("the first one to end it hasn't won: {end:?}"),
-            };
-            // It's over, and stays so.
-            process.end(self.at, Kill::OutOfMemory);
-            assert_eq!(self.end_of(&process), end, "it has ended twice");
-            round_done();
-        }
-    }
-    fn an_alert_reaches_a_program(&mut self) {
-        for n in 0..rounds() {
-            // Its program never calls, so only an interrupt gets it here.
-            let (process, thread) = self.listener(false);
-            thread.post(self.at, RING);
-            self.wait_for_turn(FIRST);
-            self.kill_it_computes(&process, n);
-            // Its role is still busy with an alert when the kill comes.
-            let (process, thread) = self.listener(true);
-            thread.post(self.at, SLEEP);
-            self.wait_for_turn(FIRST);
-            self.kill(&process, n);
-            round_done();
-        }
-    }
-    fn listener(&mut self, calls: bool) -> (Ref<Process<Machine>>, Ref<Thread<Machine>>) {
-        GOES_ON.store(true, Relaxed);
-        self.give_turn_to(NOBODYS);
-        let process = self.launch(Does::Listen(calls));
-        self.has_loaded(&process);
-        let thread = turn().with(self.at, |turn, _| turn.1.take());
-        (process, thread.expect("it has left itself there"))
-    }
     fn give_turn_to(&mut self, who: u32) {
         turn().with(self.at, |turn, _| turn.0 = who)
-    }
-    /// A program's first call has an object wait for a time, and the program computes until long after that.
-    fn a_call_sets_a_time(&mut self) {
-        for n in 0..rounds() {
-            RANG.store(false, Relaxed);
-            HAS_SET.store(false, Relaxed);
-            let process = self.launch(Does::SetsATime(n % 3));
-            assert_eq!(self.end_of(&process), WELL);
-            round_done();
-        }
-        let tried = shared().out[1].load(Relaxed);
-        assert!(tried > 0, "whoever has set a time doesn't try for a lock");
-    }
-    /// A program's first call has an object wait for a time, and that one ends the program: on the call's way
-    /// back, or while it computes. Whoever ends it is on its own CPU, so nobody sends an interrupt.
-    fn a_call_ends_its_own_program(&mut self) {
-        for n in 0..rounds() {
-            HAS_SET.store(false, Relaxed);
-            let process = self.launch(Does::SetsItsEnd(n % 3));
-            assert_eq!(self.end_of(&process), KILLED, "how a killed program ended");
-            round_done();
-        }
     }
 }
 /// Its role takes note.

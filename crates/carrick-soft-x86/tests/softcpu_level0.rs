@@ -1037,6 +1037,58 @@ fn page_crossing_bounce_buffer_handles_read_write_rmw_and_second_page_fault_atom
     assert_eq!(before_bytes, mem.read_direct(straddle_a, 8).unwrap());
 }
 
+/// The host must never see a lock across two cache lines. Its CPU would stop the whole machine for it, and its kernel may
+/// slow us down for that, or end us. So this CPU stops its neighbours, and the host locks nothing but a copy.
+#[test]
+fn a_lock_across_two_lines_isnt_the_hosts() {
+    // With RAX as the address, RCX as the operand, and the size. The last one stores nothing but what it read.
+    type Case = (&'static [u8], u64, fn(u64) -> u64);
+    let cases: [Case; 7] = [
+        (&[0x66, 0xf0, 0xff, 0x00], 2, |old| old + 1), // lock inc word ptr [rax]
+        (&[0xf0, 0xff, 0x00], 4, |old| old + 1),       // lock inc dword ptr [rax]
+        (&[0xf0, 0x48, 0xff, 0x00], 8, |old| old + 1), // lock inc qword ptr [rax]
+        (&[0xf0, 0x48, 0x0f, 0xc1, 0x08], 8, |old| old + 5), // lock xadd [rax], rcx
+        (&[0x48, 0x87, 0x08], 8, |_| 5),               // xchg [rax], rcx
+        (&[0xf0, 0x0f, 0xb3, 0x08], 4, |old| old & !(1 << 5)), // lock btr dword ptr [rax], ecx
+        (&[0xf0, 0x48, 0x0f, 0xb1, 0x08], 8, |old| old), // lock cmpxchg [rax], rcx
+    ];
+    let (line, page) = (0x0080_0040, 0x0080_1000);
+    let start = 0x0000_0000_1234_5678_u64;
+    for (code, size, new) in cases {
+        let bytes = [code, &[0x0f, 0x05]].concat();
+        let (mut cpu, mut mem, va) = setup_snippet(&bytes);
+        let end = va + code.len() as u64;
+        let mut run = |at: u64| {
+            mem.write_direct(at - 8, &[0xee; 32]);
+            mem.write_direct(at, &start.to_le_bytes()[..size as usize]);
+            let ctx = cpu.context_mut();
+            ctx.rip = va;
+            (ctx.gpr[reg::RAX], ctx.gpr[reg::RCX]) = (at, 5);
+            let before = ctx.times_alone();
+            step_ok(&mut cpu, &mut mem, sys(end, end + 2));
+            let mut want = [0xee; 32];
+            want[8..][..size as usize].copy_from_slice(&new(start).to_le_bytes()[..size as usize]);
+            let found = mem.read_direct(at - 8, 32).unwrap();
+            assert_eq!(found, want, "{code:02x?} at {at:x}");
+            cpu.context().times_alone() - before
+        };
+        for end in [line, page] {
+            // The first time it has no translation yet, and the second time it has.
+            for _ in 0..2 {
+                assert_eq!(run(end - size), 0, "{code:02x?} in one line");
+                assert_eq!(run(end - size + 1), 1, "{code:02x?} across two");
+                assert_eq!(run(end - 1), 1, "{code:02x?} across two");
+                assert_eq!(run(end), 0, "{code:02x?} in the next line");
+            }
+        }
+    }
+    // Whoever doesn't lock stops nobody within a page.
+    let (mut cpu, mut mem, va) = setup_snippet(&[0x48, 0xff, 0x00, 0x0f, 0x05]);
+    cpu.context_mut().gpr[reg::RAX] = line - 1;
+    step_ok(&mut cpu, &mut mem, sys(va + 3, va + 5));
+    assert_eq!(cpu.context().times_alone(), 0);
+}
+
 #[test]
 fn virtualized_r14_r15_and_fs_gs_bases_work_transparently() {
     let code = &[

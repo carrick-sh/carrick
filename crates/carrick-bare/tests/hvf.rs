@@ -279,14 +279,17 @@ fn flush_waits_for_readers() {
     // but now and then one never does (#4457).
     for (cpus, rounds) in [(2, 1000), (4, 1000)].repeat(10) {
         let end = run("flush_waits_for_readers", cpus, rounds);
-        assert!(end.out[1] > 0, "readers never copied page 2 on {cpus} CPUs");
+        assert!(
+            end.out[1] > 0,
+            "nobody copied the pages that go, on {cpus} CPUs"
+        );
         println!(
-            "{} of {rounds} unmaps cut a copy short on {cpus} CPUs",
+            "{rounds} unmaps on {cpus} CPUs cut {} copies short",
             end.out[2]
         );
         assert!(
             end.out[2] > 0,
-            "no copy was in the middle of page 2 as it went, on {cpus} CPUs"
+            "no copy was in the middle of a page as it went, on {cpus} CPUs"
         );
     }
 }

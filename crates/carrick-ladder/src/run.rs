@@ -1,7 +1,7 @@
-//! One of the ladder's programs on carrick, and what it does on real Linux. [`native`] compares the two.
+//! One of the ladder's programs on carrick, and what it does on real Linux. [`native`](crate::native) compares the two.
 use crate::{
-    native::{self, NativeRecord, RecordStatus, RunDigest},
-    programs::{ProgramKind, Spec, TargetArch, committed_bytes},
+    native::{NativeRecord, RecordStatus, RunDigest, record_of},
+    programs::{Case, ProgramKind, Spec, TargetArch, committed_bytes},
     toy::TOY,
 };
 use carrick::{End, Error, LaunchSpec, Machine, Stdio};
@@ -22,7 +22,7 @@ fn file(spec: &Spec) -> Vec<u8> {
 pub fn launch(spec: &Spec, args: &[&str]) -> LaunchSpec {
     let file = file(spec);
     match spec.kind {
-        ProgramKind::Linux => launch_file(file, spec.name, args),
+        ProgramKind::Linux | ProgramKind::Std => launch_file(file, spec.name, args),
         ProgramKind::Toy => with_output(LaunchSpec::new(TOY, file)),
     }
 }
@@ -56,19 +56,7 @@ pub fn status(end: End) -> RecordStatus {
         Status::Signalled(signal) => RecordStatus::Signalled(signal.get().into()),
     }
 }
-/// What it does on real Linux: right now if this is one, else from the record.
+/// What it does on real Linux. `tests/native.rs` asks Linux again, whenever it runs on one.
 pub fn on_linux(spec: &Spec) -> NativeRecord {
-    let (host, file) = (host(), file(spec));
-    #[cfg(target_os = "linux")]
-    {
-        use crate::programs::committed_path;
-        let ran = native::run_once(&committed_path(spec, host)).expect("Linux runs it");
-        let kernel = native::linux_kernel_release().expect("its version");
-        native::record_from_run(spec, host, &file, kernel, &ran)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let path = native::record_path(spec, host);
-        native::load_and_verify_program(&path, spec.name, host.name(), &file).expect("its record")
-    }
+    record_of(&Case::plain(spec.name), host()).expect("its record")
 }

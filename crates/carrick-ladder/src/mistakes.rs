@@ -107,4 +107,6 @@ carrick_wire::mistakes! {
     TheLastErrandIsLost => ["carrick-ladder the_last_errand_counts" says "passes, and should stop"];
     /// The same if an alarm is due, and the clock hasn't said so yet.
     ADueAlarmIsLost => ["carrick-ladder an_alarm_that_is_due_counts" says "passes, and should stop"];
+    /// A program of slice 2 isn't on our list, so nobody ever runs it.
+    ListForgetsOne => ["carrick-ladder the_list_is_the_query" says "ours, and the page's"];
 }
