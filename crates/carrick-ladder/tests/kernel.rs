@@ -103,6 +103,17 @@ fn an_alert_reaches_a_program() {
 fn a_call_sets_a_time() {
     passes("a_call_sets_a_time", 20);
 }
+/// No CPU can set another's alarm, so nobody would hear of that time.
+#[test]
+fn a_time_on_another_cpus_clock() {
+    let crash = machine::stops(&KERNEL, "a_time_on_another_cpus_clock", 2);
+    assert!(
+        crash
+            .why
+            .contains("TIME: somebody waits for a time on another CPU's clock"),
+        "{crash:?}"
+    );
+}
 /// The machine's first thread has number 1. It launches this program after the two that show that every CPU
 /// runs one.
 #[test]
