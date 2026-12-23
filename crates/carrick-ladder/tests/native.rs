@@ -3,6 +3,7 @@
 use carrick_ladder::native::{
     NativeRecord, RecordError, RecordStatus, compare_run, parse_and_verify_program, sha256_hex,
 };
+use std::collections::BTreeMap;
 
 #[cfg(target_os = "linux")]
 fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
@@ -99,28 +100,26 @@ fn the_programs_are_built_from_their_source() {
     }
 }
 
+/// Every case of the lists. Slice 1's have records from arm64 only, because an x86-64 host with KVM runs those
+/// programs itself.
 #[test]
 fn every_record_is_for_the_program_beside_it() {
     use carrick_ladder::{
-        native::{load_and_verify_program, record_path},
-        programs::{LINUX, TargetArch, committed_bytes},
+        native::record_of,
+        programs::{Case, LINUX, SLICE_2, TargetArch},
     };
-    for spec in LINUX {
-        let program = committed_bytes(spec, TargetArch::Aarch64).expect("read committed program");
-        let path = record_path(spec, TargetArch::Aarch64);
-        let record =
-            load_and_verify_program(&path, spec.name, "aarch64", &program).expect(spec.name);
-        for (text, sha) in [
-            (record.stdout, record.stdout_sha256),
-            (record.stderr, record.stderr_sha256),
-        ] {
-            assert!(
-                text.is_none_or(|text| sha256_hex(text.as_bytes()) == sha),
-                "{}",
-                spec.name
-            );
+    let first = LINUX.iter().map(|spec| Case::plain(spec.name));
+    let first = first.map(|case| (case, TargetArch::Aarch64));
+    let second = SLICE_2
+        .iter()
+        .flat_map(|&case| TargetArch::ALL.map(|arch| (case, arch)));
+    let mut wrong = Vec::new();
+    for (case, arch) in first.chain(second) {
+        if let Err(why) = record_of(&case, arch) {
+            wrong.push(format!("{} on {}: {why:?}", case.name, arch.name()))
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]
@@ -129,126 +128,235 @@ fn native_linux_agrees_with_the_record() {
     #[cfg(target_os = "linux")]
     {
         use carrick_ladder::{
-            native::{
-                self, load_and_verify_program, record_from_run, record_path, run_three_times,
+            native::{self, Linux, record_from_run, record_of, record_path},
+            programs::{Case, LINUX, SLICE_2, TargetArch},
+        };
+        use std::{
+            sync::{
+                Mutex,
+                atomic::{AtomicUsize, Ordering::Relaxed},
             },
-            programs::{self, TargetArch},
+            thread,
         };
 
         let arch = TargetArch::host().expect("supported Linux architecture");
         let kernel = native::linux_kernel_release().expect("read kernel release");
         eprintln!("native linux kernel={kernel} arch={}", arch.name());
+        let linux = Linux::new(arch).expect("a container with our programs");
 
-        let mut missing = Vec::new();
-        for spec in programs::LINUX {
-            let bytes = programs::committed_bytes(spec, arch).expect("read committed program");
-            let exe = programs::committed_path(spec, arch);
-
-            let run = run_three_times(&exe)
-                .unwrap_or_else(|e| panic!("{} failed stability check: {e:?}", spec.name));
+        let first: Vec<_> = LINUX.iter().map(|spec| Case::plain(spec.name)).collect();
+        let cases: Vec<_> = first.iter().chain(SLICE_2).collect();
+        let missing = Mutex::new(Vec::new());
+        let check = |case: &Case| {
+            let run = linux
+                .run_three_times(case)
+                .unwrap_or_else(|e| panic!("{} failed stability check: {e:?}", case.name));
             eprintln!(
-                "program={} status={:?} stdout_bytes={} stdout_sha256={} stderr_bytes={} stderr_sha256={}",
-                spec.name,
+                "case={} status={:?} stdout_bytes={} stdout_sha256={} stderr_bytes={} stderr_sha256={}",
+                case.name,
                 run.status,
                 run.stdout_bytes,
                 run.stdout_sha256,
                 run.stderr_bytes,
                 run.stderr_sha256
             );
-
-            match arch {
-                TargetArch::X86_64 => {
-                    // x86-64 runs natively on KVM hosts, so no committed x86-64 JSON record is
-                    // stored; assert the observed contract and compare `edges` with arm64.
-                    match spec.name {
-                        "hello" => {
-                            assert_eq!(run.status, RecordStatus::Exited(7));
-                            assert_eq!(run.stdout.as_deref(), Some("hello from carrick\n"));
-                            assert_eq!(run.stderr.as_deref(), Some("hello stderr\n"));
-                        }
-                        "edges" => {
-                            assert_eq!(run.status, RecordStatus::Exited(0));
-                            assert_eq!(run.stderr_bytes, 0);
-                            let arm_bytes = programs::committed_bytes(spec, TargetArch::Aarch64)
-                                .expect("read arm64 edges");
-                            let arm = load_and_verify_program(
-                                &record_path(spec, TargetArch::Aarch64),
-                                spec.name,
-                                "aarch64",
-                                &arm_bytes,
-                            )
-                            .expect("load arm64 edges record");
-                            let got = run.stdout.as_deref().expect("x86_64 edges utf-8 stdout");
-                            let want = arm.stdout.as_deref().expect("arm64 edges utf-8 stdout");
-                            eprintln!("edges stdout:\n{got}");
-                            assert_eq!(got, want, "edges diverged from arm64 (kernel={kernel})");
-                        }
-                        "limits" => {
-                            #[cfg(not(target_arch = "x86_64"))]
-                            unreachable!("TargetArch::host() returned X86_64 on non-x86_64");
-                            #[cfg(target_arch = "x86_64")]
-                            {
-                                assert_eq!(run.status, RecordStatus::Exited(0));
-                                assert_eq!(run.stderr_bytes, 0);
-                                let got =
-                                    run.stdout.as_deref().expect("x86_64 limits utf-8 stdout");
-                                eprintln!("limits stdout:\n{got}");
-                                let five_level = probe_five_level_paging(&kernel);
-                                let want = expected_x86_limits(five_level);
-                                if got != want {
-                                    let kind = if five_level {
-                                        "5-level (2^56, derived)"
-                                    } else {
-                                        "4-level (2^47)"
-                                    };
-                                    let cpu = cpu_model_name();
-                                    let diff = first_diff_line(got, &want);
-                                    panic!(
-                                        "limits differed ({kind}; cpu={cpu}; kernel={kernel}): {diff}"
-                                    );
-                                }
-                            }
-                        }
-                        "fault" => {
-                            assert_eq!(run.status, RecordStatus::Signalled(11));
-                            assert_eq!(run.stdout_bytes, 0);
-                            assert_eq!(run.stderr_bytes, 0);
-                        }
-                        "calls" => {
-                            assert_eq!(run.status, RecordStatus::Exited(0));
-                            assert_eq!(run.stdout_bytes, 0);
-                            assert_eq!(run.stderr_bytes, 0);
-                        }
-                        "lines" => {
-                            assert_eq!(run.status, RecordStatus::Exited(0));
-                            assert_eq!(run.stdout_bytes, 4_000_000 * 23);
-                            assert_eq!(run.stderr_bytes, 0);
-                        }
-                        other => panic!("unexpected program {other}"),
-                    }
-                }
-                TargetArch::Aarch64 => {
-                    let path = record_path(spec, arch);
-                    if !path.exists() {
-                        let observed = record_from_run(spec, arch, &bytes, kernel.clone(), &run);
-                        let json =
-                            serde_json::to_string_pretty(&observed).expect("serialize record");
-                        eprintln!("MISSING RECORD {}\n{json}\nEND RECORD", path.display());
-                        missing.push(path.display().to_string());
-                        continue;
-                    }
-                    let record = load_and_verify_program(&path, spec.name, arch.name(), &bytes)
-                        .unwrap_or_else(|e| panic!("record check failed for {}: {e:?}", spec.name));
-                    compare_run(&record, &kernel, &run)
-                        .unwrap_or_else(|e| panic!("native run diverged for {}: {e:?}", spec.name));
-                }
+            #[cfg(target_arch = "x86_64")]
+            if first.contains(case) {
+                return as_slice_1_expects(case, &run, &kernel);
             }
-        }
+            let path = record_path(case.name, arch);
+            if !path.exists() {
+                let observed = record_from_run(case, arch, kernel.clone(), &run);
+                let observed = observed.expect("its programs are committed");
+                let json = serde_json::to_string_pretty(&observed).expect("serialize record");
+                eprintln!("MISSING RECORD {}\n{json}\nEND RECORD", path.display());
+                let mut missing = missing.lock().expect("nobody panics with it");
+                missing.push(path.display().to_string());
+                return;
+            }
+            let record = record_of(case, arch)
+                .unwrap_or_else(|e| panic!("record check failed for {}: {e:?}", case.name));
+            compare_run(&record, &kernel, &run)
+                .unwrap_or_else(|e| panic!("native run diverged for {}: {e:?}", case.name));
+        };
+        // Each has a container of its own, so they can run side by side. One that fails takes nobody else along.
+        let next = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while let Some(case) = cases.get(next.fetch_add(1, Relaxed)) {
+                        check(case)
+                    }
+                });
+            }
+        });
 
+        let missing = missing.into_inner().expect("nobody panics with it");
         assert!(
             missing.is_empty(),
-            "missing real arm64 native records (printed above): {missing:?}"
+            "missing real native records (printed above): {missing:?}"
         );
+    }
+}
+
+/// x86-64 runs natively on KVM hosts, so no x86-64 record of slice 1 is committed. This has what each program does,
+/// and compares `edges` with arm64's record.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn as_slice_1_expects(
+    case: &carrick_ladder::programs::Case,
+    run: &carrick_ladder::native::RunDigest,
+    kernel: &str,
+) {
+    use carrick_ladder::{native::record_of, programs::TargetArch};
+
+    match case.name {
+        "hello" => {
+            assert_eq!(run.status, RecordStatus::Exited(7));
+            assert_eq!(run.stdout.as_deref(), Some("hello from carrick\n"));
+            assert_eq!(run.stderr.as_deref(), Some("hello stderr\n"));
+        }
+        "edges" => {
+            assert_eq!(run.status, RecordStatus::Exited(0));
+            assert_eq!(run.stderr_bytes, 0);
+            let arm = record_of(case, TargetArch::Aarch64).expect("load arm64 edges record");
+            let got = run.stdout.as_deref().expect("x86_64 edges utf-8 stdout");
+            let want = arm.stdout.as_deref().expect("arm64 edges utf-8 stdout");
+            eprintln!("edges stdout:\n{got}");
+            assert_eq!(got, want, "edges diverged from arm64 (kernel={kernel})");
+        }
+        "limits" => {
+            assert_eq!(run.status, RecordStatus::Exited(0));
+            assert_eq!(run.stderr_bytes, 0);
+            let got = run.stdout.as_deref().expect("x86_64 limits utf-8 stdout");
+            eprintln!("limits stdout:\n{got}");
+            let five_level = probe_five_level_paging(kernel);
+            let want = expected_x86_limits(five_level);
+            if got != want {
+                let kind = if five_level {
+                    "5-level (2^56, derived)"
+                } else {
+                    "4-level (2^47)"
+                };
+                let cpu = cpu_model_name();
+                let diff = first_diff_line(got, &want);
+                panic!("limits differed ({kind}; cpu={cpu}; kernel={kernel}): {diff}");
+            }
+        }
+        "fault" => {
+            assert_eq!(run.status, RecordStatus::Signalled(11));
+            assert_eq!(run.stdout_bytes, 0);
+            assert_eq!(run.stderr_bytes, 0);
+        }
+        "calls" => {
+            assert_eq!(run.status, RecordStatus::Exited(0));
+            assert_eq!(run.stdout_bytes, 0);
+            assert_eq!(run.stderr_bytes, 0);
+        }
+        "lines" => {
+            assert_eq!(run.status, RecordStatus::Exited(0));
+            assert_eq!(run.stdout_bytes, 4_000_000 * 23);
+            assert_eq!(run.stderr_bytes, 0);
+        }
+        other => panic!("unexpected program {other}"),
+    }
+}
+
+/// What every program finds when real Linux runs it for a record, and so what carrick has to give it. Not from a
+/// record: this is what we mean to have, and it's the same on both CPUs.
+#[cfg(target_os = "linux")]
+const SURROUNDINGS: &str = "\
+arguments 1
+the first is its path 1
+environment 0
+pid 1
+parent 0
+group 1
+session 1
+user 0
+group id 0
+groups 1
+in group 0
+umask 18
+input 0
+output 1
+errors 1
+the next one -9
+closing the next one -9
+limit cpu -1
+  at most -1
+limit fsize -1
+  at most -1
+limit data -1
+  at most -1
+limit stack 8388608
+  at most -1
+limit core 0
+  at most -1
+limit rss -1
+  at most -1
+limit nproc -1
+  at most -1
+limit nofile 1024
+  at most 524288
+limit memlock 8388608
+  at most 8388608
+limit as -1
+  at most -1
+limit locks -1
+  at most -1
+limit sigpending 65536
+  at most 65536
+limit msgqueue 819200
+  at most 819200
+limit nice 0
+  at most 0
+limit rtprio 0
+  at most 0
+limit rttime -1
+  at most -1
+blocked signals 0
+ignored signals 0
+capabilities 2818844155
+and above 31 0
+no new ones 0
+filtered calls 0
+length of the folder's name 1
+a new folder -30
+";
+
+/// The runner is checked with a program whose answers we know, before any record rests on it.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn a_program_finds_what_carrick_would_give_it() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            native::Linux,
+            programs::{Case, TargetArch},
+        };
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::new(arch).expect("a container with our programs");
+        let plain = Case::plain("surroundings");
+        let run = linux.run_three_times(&plain).expect("it runs");
+        assert_eq!(run.status, RecordStatus::Exited(0));
+        let found = run.stdout.expect("text");
+        assert!(
+            found == SURROUNDINGS,
+            "{}",
+            first_diff_line(&found, SURROUNDINGS)
+        );
+        // What a case asks for arrives, and nothing else changes.
+        let more = Case {
+            args: &["one", "two"],
+            env: &["A=1"],
+            ..plain
+        };
+        let run = linux.run_three_times(&more).expect("it runs");
+        let want = SURROUNDINGS
+            .replace("arguments 1\n", "arguments 3\n")
+            .replace("environment 0\n", "environment 1\n");
+        let found = run.stdout.expect("text");
+        assert!(found == want, "{}", first_diff_line(&found, &want));
     }
 }
 
@@ -262,6 +370,9 @@ fn a_record_for_another_program_is_refused() {
         program: "hello".to_owned(),
         arch: "aarch64".to_owned(),
         program_sha256: sha256_hex(real),
+        args: Vec::new(),
+        env: Vec::new(),
+        brings: BTreeMap::new(),
         kernel: "6.8.0".to_owned(),
         status: RecordStatus::Exited(7),
         stdout_bytes: 0,
@@ -326,19 +437,77 @@ fn a_record_for_another_program_is_refused() {
     ));
 }
 
-#[cfg(unix)]
+/// Every case has the arguments, the environment and the second program that its record was taken with.
 #[test]
-fn run_once_times_out_on_a_hung_program() {
-    use carrick_ladder::native::run_once_with_timeout;
-    use std::{io::ErrorKind, path::Path, time::Duration};
+fn a_record_of_another_case_is_refused() {
+    use carrick_ladder::{
+        native::record_of,
+        programs::{Case, SLICE_2, TargetArch},
+    };
+    let case = |name| *SLICE_2.iter().find(|case| case.name == name).expect(name);
+    let first = case("first_child-child");
+    let second = case("first_program");
+    for arch in TargetArch::ALL {
+        for right in [first, second] {
+            assert!(record_of(&right, arch).is_ok(), "{}", right.name);
+        }
+        for wrong in [
+            Case { args: &[], ..first },
+            Case {
+                env: &["A=1"],
+                ..first
+            },
+            Case {
+                brings: None,
+                ..second
+            },
+            Case {
+                brings: Some("hello"),
+                ..second
+            },
+        ] {
+            let refused = record_of(&wrong, arch);
+            assert!(
+                matches!(refused, Err(RecordError::CaseMismatch { .. })),
+                "{wrong:?}: {refused:?}"
+            );
+        }
+    }
+}
 
-    let err = run_once_with_timeout(Path::new("/usr/bin/yes"), Duration::from_millis(150))
-        .expect_err("hung program must time out");
-    assert_eq!(err.kind(), ErrorKind::TimedOut);
-    assert!(
-        err.to_string().contains("exit"),
-        "timeout error must name what did not finish: {err}"
-    );
+/// It asks for `ppoll` without descriptors and without a limit, which only a signal ends: poll(2).
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn a_program_that_hangs_is_stopped() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            native::Linux,
+            programs::{Case, TargetArch},
+        };
+        use std::{io::ErrorKind, process::Command, time::Duration};
+
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::new(arch).expect("a container with our programs");
+        let hangs = Case {
+            args: match arch {
+                TargetArch::X86_64 => &["call:10f"],
+                TargetArch::Aarch64 => &["call:49"],
+            },
+            ..Case::plain("asks")
+        };
+        let why = linux
+            .run(&hangs, Duration::from_secs(2))
+            .expect_err("it never ends");
+        assert_eq!(why.kind(), ErrorKind::TimedOut, "{why}");
+        assert!(why.to_string().contains("exit"), "{why}");
+        assert!(!why.to_string().contains("can't be stopped"), "{why}");
+        let its = format!("name=^carrick-ladder-{}-[0-9]+-asks$", std::process::id());
+        let mut left = Command::new("docker");
+        left.args(["ps", "--all", "--quiet", "--filter", &its]);
+        let left = left.output().expect("docker ps");
+        assert!(left.status.success() && left.stdout.is_empty(), "{left:?}");
+    }
 }
 
 /// `(line, 4-level (2^47), 5-level (2^56, DERIVED))`.

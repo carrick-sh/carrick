@@ -136,10 +136,81 @@ pub const ASKS: Spec = Spec {
     kind: ProgramKind::Linux,
 };
 
+/// On real Linux, it becomes another one, started as carrick would start it.
+pub const START: Spec = linux("start");
+/// Says how real Linux ran it. A test compares that with what we mean to have, and carrick never runs it.
+pub const SURROUNDINGS: Spec = linux("surroundings");
+
+/// Slice 2, children: the programs of our own.
+pub const CHILDREN: &[Spec] = &[
+    linux("first_child"),
+    linux("first_program"),
+    linux("second_program"),
+];
+
+const fn linux(name: &'static str) -> Spec {
+    Spec {
+        name,
+        kind: ProgramKind::Linux,
+    }
+}
+
 /// Every committed program.
 pub fn all() -> impl Iterator<Item = &'static Spec> {
-    LINUX.iter().chain(TOY).chain([&ASKS])
+    let others = [&ASKS, &START, &SURROUNDINGS];
+    LINUX.iter().chain(CHILDREN).chain(TOY).chain(others)
 }
+
+/// One way to run a Linux program. Of each there is a record from real Linux.
+///
+/// The program is started by its path, `/` and its name, and that is its first argument too. What else it finds is
+/// in `programs/surroundings.rs`, and `tests/native.rs` has the answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Case {
+    /// The record's file has this name.
+    pub name: &'static str,
+    pub program: &'static str,
+    /// Behind its name.
+    pub args: &'static [&'static str],
+    /// Its whole environment, each as `NAME=VALUE`.
+    pub env: &'static [&'static str],
+    /// Another program that it runs, so that one has to be there too.
+    pub brings: Option<&'static str>,
+}
+impl Case {
+    /// Without arguments or an environment.
+    pub const fn plain(program: &'static str) -> Case {
+        Case {
+            name: program,
+            program,
+            args: &[],
+            env: &[],
+            brings: None,
+        }
+    }
+    pub fn spec(&self) -> &'static Spec {
+        named(self.program)
+    }
+}
+/// The committed program with this name.
+pub fn named(name: &str) -> &'static Spec {
+    let found = all().find(|spec| spec.name == name);
+    found.unwrap_or_else(|| panic!("no program is called {name}"))
+}
+
+/// What carrick has to do as real Linux does it, to close slice 2.
+pub const SLICE_2: &[Case] = &[
+    Case::plain("first_child"),
+    Case {
+        name: "first_child-child",
+        args: &["child"],
+        ..Case::plain("first_child")
+    },
+    Case {
+        brings: Some("second_program"),
+        ..Case::plain("first_program")
+    },
+];
 
 #[derive(Debug)]
 pub enum BuildError {
