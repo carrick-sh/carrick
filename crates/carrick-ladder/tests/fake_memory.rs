@@ -42,6 +42,7 @@ fn on(cpus: u32, ram: u64, rounds: u32, test: impl Fn(&mut Cx) + Sync) {
         done: array::from_fn(|_| 0.into()),
         words_len: AtomicU32::new(0),
         words: array::from_fn(|_| 0.into()),
+        trap_stack: Default::default(),
     });
     SHARED.rounds.store(rounds, Relaxed);
     let setup = Setup {

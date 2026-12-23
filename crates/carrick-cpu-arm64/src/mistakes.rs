@@ -12,4 +12,8 @@ carrick_wire::mistakes! {
     /// Interrupts stay masked after a program's fault, so a CPU that waits there hears from nobody.
     TrapLeavesInterruptsOff => ["carrick-bare the_fault_path_answers_a_flush"
         says "interrupts are masked after a fault"] only_on "aarch64";
+    /// Nobody fills the CPU's own stacks at boot, so what lies there says nothing about how deep they were
+    /// used.
+    StackNotFilled => ["carrick-bare a_leafs_own_stacks_are_measured"
+        says "nobody has filled this CPU's stacks"] only_on "aarch64";
 }

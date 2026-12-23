@@ -484,6 +484,13 @@ unsafe impl Arch for FakeCpu {
             first.add((2 * place + 1) * KernelStack::LEN)
         }
     }
+    /// It has none. It runs on its host thread's stack, and that one is the host's to watch.
+    fn own_stack_use(_: CpuId) -> StackUse {
+        StackUse {
+            deepest: 0,
+            len: KernelStack::LEN,
+        }
+    }
     unsafe fn new_root(table: Frame) -> FakeRoot {
         // SAFETY: the caller's.
         unsafe { memory::new_root(table) }
