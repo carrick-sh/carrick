@@ -1,0 +1,234 @@
+//! How a file is open, and records whose bits each say something. Linux is asked below.
+use carrick_linux_abi::*;
+use carrick_wire::{Cursor, Record, bytes_of};
+
+const ACCESS: [(u64, Access, [bool; 2]); 4] = [
+    (0, Access::Read, [true, false]),
+    (1, Access::Write, [false, true]),
+    (2, Access::Both, [true, true]),
+    (3, Access::Neither, [false, false]),
+];
+/// Each flag with its number in `F_GETFL`, on a CPU that has these two for `O_DIRECT` and `O_LARGEFILE`.
+fn flags<C: Cpu>(direct: u64, large: u64) -> [(OpenFlag<C>, u64); 5] {
+    [
+        (OpenFlag::APPEND, 0x400),
+        (OpenFlag::NONBLOCK, 0x800),
+        (OpenFlag::DIRECT, direct),
+        (OpenFlag::LARGEFILE, large),
+        (OpenFlag::CLOEXEC, 0x80000),
+    ]
+}
+fn open<C: Cpu>(number: u64) -> OpenFlags<C> {
+    OpenFlags::from_arg(number).expect("any bits are flags")
+}
+fn number<C: Cpu>(flags: OpenFlags<C>) -> u64 {
+    Answer::from(flags).register()
+}
+
+#[test]
+fn a_file_is_open_for_reading_or_writing() {
+    fn on<C: Cpu>() {
+        for (raw, access, can) in ACCESS {
+            // Neither a flag nor the upper half changes it.
+            for more in [0, 0x400, 0xffff_fffc, 1 << 32, u64::MAX << 2] {
+                let how = open::<C>(raw | more);
+                assert_eq!(how.access(), access, "{raw} is {access:?}");
+                assert_eq!([access.reads(), access.writes()], can, "{access:?}");
+            }
+            assert_eq!(number(OpenFlags::<C>::new(access)), raw, "{access:?}");
+        }
+    }
+    on::<X86_64>();
+    on::<Aarch64>();
+}
+#[test]
+fn a_flag_is_set_or_not() {
+    fn on<C: Cpu>(flags: [(OpenFlag<C>, u64); 5]) {
+        let every = flags.iter().fold(0, |all, (_, bit)| all | bit);
+        assert_eq!(
+            number(open::<C>(every)),
+            every,
+            "some of {every:#x} got lost"
+        );
+        for (flag, bit) in flags {
+            for access in 0..4 {
+                let alone = open::<C>(access | bit);
+                assert_eq!(number(alone), access | bit, "{bit:#x}");
+                // What is in the upper half is no flag.
+                assert_eq!(open(access | bit | 1 << 32 | bit << 32), alone);
+                assert_eq!(number(open::<C>(access).with(flag)), access | bit);
+                assert_eq!(number(alone.without(flag)), access, "without {bit:#x}");
+
+                let others = open::<C>(access | every).without(flag);
+                assert_eq!(number(others), access | every & !bit, "without {bit:#x}");
+                for (other, _) in flags {
+                    let same = other == flag;
+                    assert_eq!(alone.has(other), same, "{alone:?} has {other:?}");
+                    assert_eq!(others.has(other), !same, "{others:?} has {other:?}");
+                }
+            }
+        }
+        // Bits without a name stay, so that a call can refuse them.
+        assert_eq!(number(open::<C>(u64::MAX)), 0xffff_ffff);
+        let known = [OpenFlag::NONBLOCK, OpenFlag::CLOEXEC];
+        for (raw, only) in [
+            (0, true),
+            (0x800, true),
+            (0x80800, true),
+            (0x80800 | 1 << 32, true),
+            (0xc00, false),
+            (1, false),
+            (0x80002, false),
+            (0x8000_0000, false),
+        ] {
+            assert_eq!(open::<C>(raw).is_only(&known), only, "{raw:#x}");
+        }
+        assert!(!open::<C>(0x800).is_only(&[]));
+    }
+    on(flags::<X86_64>(0x4000, 0x8000));
+    on(flags::<Aarch64>(0x10000, 0x20000));
+}
+
+fn read<T: Record>(bits: &impl Record) -> T {
+    Cursor::new(bytes_of(bits)).take().unwrap()
+}
+#[test]
+fn a_record_has_a_flag_or_not() {
+    macro_rules! check {
+        ($set:ident of $one:ident: $($flag:ident)+) => {{
+            let all = [$($one::$flag),+];
+            for one in all {
+                let alone = $set::from(one);
+                let mut others = $set::NONE;
+                for other in all {
+                    assert_eq!(alone.has(other), other == one, "{alone:?} has {other:?}");
+                    assert!(!$set::NONE.has(other));
+                    assert!($set::ALL.has(other));
+                    if other != one {
+                        others = others.with(other);
+                        let two = one.with(other);
+                        assert!(two.has(one) && two.has(other));
+                        assert_eq!(two, alone.with(other));
+                        assert_eq!(two.only(alone), alone, "only {one:?}");
+                    }
+                }
+                assert!(!others.has(one), "{others:?} has {one:?}");
+                assert_eq!(alone.only(others), $set::NONE, "only {others:?}");
+                assert_eq!($set::ALL.only(others), others, "only {others:?}");
+                assert_eq!(others.with(one), $set::ALL, "a flag that nobody tests");
+            }
+        }};
+    }
+    check!(PollEvents of PollEvent: IN PRI OUT ERR HUP NVAL RDNORM RDBAND WRNORM WRBAND RDHUP);
+    check!(SigActionFlags of SigActionFlag:
+        NOCLDSTOP NOCLDWAIT SIGINFO EXPOSE_TAGBITS RESTORER ONSTACK RESTART NODEFER RESETHAND);
+    check!(SigStackFlags of SigStackFlag: ONSTACK DISABLE AUTODISARM);
+}
+const AUTODISARM: u32 = 1 << 31;
+const STACKS: [(u32, Option<bool>); 10] = [
+    (0, Some(false)),
+    (1, Some(false)),
+    (2, Some(true)),
+    (3, None),
+    (4, None),
+    (1 << 30, None),
+    (AUTODISARM, Some(false)),
+    (AUTODISARM | 1, Some(false)),
+    (AUTODISARM | 2, Some(true)),
+    (AUTODISARM | 3, None),
+];
+#[test]
+fn a_stack_is_wanted_or_not() {
+    for (bits, disables) in STACKS {
+        let flags: SigStackFlags = read(&bits);
+        assert_eq!(flags.disables(), disables, "flags {bits:#x}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    #[cfg(target_arch = "aarch64")]
+    use carrick_linux_abi::{Aarch64 as Host, aarch64 as host};
+    #[cfg(target_arch = "x86_64")]
+    use carrick_linux_abi::{X86_64 as Host, x86_64 as host};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    /// The error, or the answer.
+    fn ask(call: u32, args: [u64; 3]) -> Result<u64, i32> {
+        let [a, b, c] = args;
+        // SAFETY: only numbers, or places that are there for as long as the call takes.
+        match unsafe { libc::syscall(call.into(), a, b, c) } {
+            -1 => Err(std::io::Error::last_os_error().raw_os_error().unwrap()),
+            answer => Ok(answer as u64),
+        }
+    }
+
+    #[test]
+    fn linux_reads_and_writes_as_a_file_is_open() {
+        for (raw, access, _) in ACCESS {
+            // SAFETY: a new descriptor, which nobody else has.
+            let null = unsafe {
+                let fd = libc::open(c"/dev/null".as_ptr(), raw as i32);
+                assert!(fd >= 0);
+                OwnedFd::from_raw_fd(fd)
+            };
+            let fd = null.as_raw_fd() as u64;
+            let how = ask(host::SYS_FCNTL, [fd, libc::F_GETFL as u64, 0]).unwrap();
+            assert_eq!(open::<Host>(how).access(), access, "{how:#x}");
+            let mut byte = 0u8;
+            let at = (&raw mut byte).addr() as u64;
+            let read = ask(host::SYS_READ, [fd, at, 1]) != Err(libc::EBADF);
+            let write = ask(host::SYS_WRITE, [fd, at, 1]) != Err(libc::EBADF);
+            assert_eq!(
+                [read, write],
+                [access.reads(), access.writes()],
+                "{access:?}"
+            );
+        }
+    }
+    /// dup3(2) knows one flag. It says EINVAL to any other bit, and to an access.
+    #[test]
+    fn linux_refuses_what_isnt_a_flag_of_the_call() {
+        let null = std::fs::File::open("/dev/null").expect("everybody's");
+        let other = null.try_clone().unwrap();
+        let [from, to] = [&null, &other].map(|file| file.as_raw_fd() as u64);
+        for raw in (0..64).map(|bit| 1 << bit).chain([0, 3, 0x80001, 0x80800]) {
+            let known = open::<Host>(raw).is_only(&[OpenFlag::CLOEXEC]);
+            let want = if known { Ok(to) } else { Err(libc::EINVAL) };
+            assert_eq!(ask(host::SYS_DUP3, [from, to, raw]), want, "{raw:#x}");
+        }
+    }
+    /// In a thread of its own, because each has its own stack for signals.
+    #[test]
+    fn linux_knows_the_same_kinds_of_stack() {
+        let all = || {
+            let room = vec![0u64; 1 << 13];
+            for (bits, disables) in STACKS {
+                let [base, len] = [room.as_ptr().addr() as u64, 1 << 16].map(|n| read(&n));
+                let new = SigStack::new(base, read(&bits), len);
+                let took = ask(
+                    host::SYS_SIGALTSTACK,
+                    [(&raw const new).addr() as u64, 0, 0],
+                );
+                let want = disables.map(|_| 0).ok_or(libc::EINVAL);
+                assert_eq!(took, want, "flags {bits:#x}");
+            }
+            let mut now = SigStack::new(Word::ZERO, SigStackFlags::NONE, Word::ZERO);
+            let last = SigStack::new(Word::ZERO, SigStackFlag::DISABLE.into(), Word::ZERO);
+            assert_eq!(
+                ask(
+                    host::SYS_SIGALTSTACK,
+                    [(&raw const last).addr() as u64, 0, 0]
+                ),
+                Ok(0)
+            );
+            assert_eq!(
+                ask(host::SYS_SIGALTSTACK, [0, (&raw mut now).addr() as u64, 0]),
+                Ok(0)
+            );
+            assert!(now.flags.has(SigStackFlag::DISABLE));
+        };
+        std::thread::spawn(all).join().unwrap()
+    }
+}

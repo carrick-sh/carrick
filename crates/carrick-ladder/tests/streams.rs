@@ -400,6 +400,17 @@ fn a_close_that_is_refused_stops_the_kernel() {
     })
 }
 
+#[test]
+fn a_question_for_a_command_that_is_dropped_stops_the_kernel() {
+    let why = "SLOT: the host dropped the question for a command";
+    let name = "a_question_for_a_command_that_is_dropped_stops_the_kernel";
+    stops(name, why, || {
+        let mut host = boot(1);
+        host.drop_the_question();
+        while host.next_request().is_some() {}
+    })
+}
+
 /// The host forgets no stream, so the kernel runs out of numbers. A launch hears of it, and the machine goes on.
 #[test]
 fn no_stream_left_is_no_memory() {
