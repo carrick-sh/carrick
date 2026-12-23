@@ -518,7 +518,7 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 | `a_program_that_never_runs_is_reported`: nobody's personality, and code that is no program | – |
 | `many_programs_that_never_run`, 3,200 of them, side by side. The host must hear of a stream before it hears of the failure. Which CPU is faster is luck, so `a_launch_that_fails_beside_a_slow_host` notices the mistake | – |
 | `standard_error_is_a_stream_of_its_own`: a program has both outputs, and writes to one | – |
-| `a_full_stream_makes_the_writer_wait`. Each call writes twice what a stream holds, and begins somewhere else in its buffer | `SendsFromTheStart` |
+| `a_full_stream_makes_the_writer_wait`. Each call writes twice what a stream holds, and begins somewhere else in its buffer. It counts the switches of threads, so a program that never waits doesn't pass | `SendsFromTheStart` |
 | `a_closed_host_end_is_an_error_and_no_hang` | `HostErrorForgotten` |
 | `a_program_that_prints_for_ever`. The host keeps so much and closes its end, and the machine goes on | – |
 | `many_programs_side_by_side`, 800 of them | `LooksThenClears` |
@@ -939,7 +939,7 @@ T3a and T3b say what the first cut has. **1.1b** finishes `ref_`, `heap`, `frame
 - **The heap** is seven lists of pieces, 64 to 4,096 bytes, each under `HeapL`. `Pool` keeps two function pointers to it and a counter. No list is lock-free, so there's no ABA problem. An object larger than a page doesn't build.
 - **The frame table** is one `AtomicU32` for each frame of `free`, at its start. It says whether the frame is free, begins a free run, or is out, and then how many share it. Free runs are linked through their own bytes, but whether something *is* free, only the table says.
 - **Dead things** put `{ errand, first frame, size }` into their own first bytes and go on the drain list. An object has its errand in front of it.
-- **Runs of frames.** `Array`, `Bytes` and `keep_zeroed` use `take_run` once they pass a page: 2ⁿ neighbours, aligned to their own size, at most 512, else `NoMemory`. Single frames come out densely. All are zeroed first, outside the lock.
+- **Runs of frames.** `Array`, `Bytes` and `keep_zeroed` use `take_run` once they pass a page: 2ⁿ neighbours, aligned to their own size, at most 512, else `NoMemory`. A `Buffer`, which a stream has, takes the longest run up to the length it asks for, and says how long that is. Single frames come out densely. All are zeroed first, outside the lock.
 - **A page map** is made of `PageSlot`s, 8 bytes each. An assertion says so, because every fork copies them. `Tables::fill` takes one while its map is locked, and its page tables from a `Spare`.
 - **`Shootdown`** as D4.5 has it: 64 pages inside, borrowed space, released at any level that may sleep. `change` notes the range, and whoever takes a page out of the map puts it in with `add`, which gives it back when there's no room.
 - **`Memory::check`:** each of the heap's lists adds up, every frame is free or out, every stack is spare or out, and none was used past 12 KiB. What still waits at a drain point counts as lost, so every drain list has to be empty. Of the heap's pieces it only knows how many are out, and not whether somebody still has them. The counts say that, once everybody should have given everything back (`APieceIsForgotten`). It asks `Arch::stack_at` for every place below the next unused one, in use or not. A spare stack is linked through its *last* bytes, which every use writes anyway, so the link never hides the mark.
@@ -1132,6 +1132,7 @@ impl<S: Sys> Channel<S> { pub(crate) fn answered(this: &Ref<Self>, at: &mut At<'
 
 - **Why two types.** An object that waits at its own gate keeps itself alive. So a `Stream` that did would never end, and stdout would never close. Programs hold the `Stream`. When its last `Ref` goes, it tells the `Channel`, which sends what is queued, takes back its nodes and closes.
 - **Nothing else goes out for a stream until its `Open` is answered.** Bytes may be written meanwhile.
+- **A stream holds 64 KiB, or less if the memory is in pieces** (`DESIGN.md` 4.8). There is one path: the ring is as long as the run of frames that it got.
 - **When the host closes its end,** the queued bytes are dropped, and the next `write` gets the error. Nobody waits for room that won't come.
 - **A stream asks for input only after somebody's first `read`.** So standard output never asks.
 - **A stream counts bytes, and Linux counts pages.** A write that runs into a hole leaves here what was good. A pipe on Linux takes each page of the buffer whole or not at all, so 8 good bytes before a hole are EFAULT. That is Linux's own rule and not the stream's: `carrick-guest-linux/src/write.rs` looks at each page before it hands it on. Leave the stream as it is.
@@ -1150,18 +1151,22 @@ The host remembers jobs, offers and streams as `carrick`'s own does (`fake_cpu/b
 | `a_host_that_takes_nothing` | it wants no more, and takes none of what is there. The library answers so when nobody keeps the output |
 | `one_doorbell_for_a_batch` | it counts. `==`, on one CPU |
 | `writes_share_a_send` | it opens the stream only when the kernel sleeps |
-| `two_writers_keep_their_lines_whole` | it is slow, and two programs have one stream. The second one comes while the first one copies |
+| `a_stream_holds_as_much_as_a_pipe` | it holds its answer to the `Open` back. The program writes 64 KiB and goes on, so it hasn't slept once, and sleeps at the next byte. No clock decides that. Then all of it goes in one piece |
+| `a_stream_in_memory_that_is_all_in_pieces` | the same, in a kernel where no two free frames are neighbours. Programs start, and each has a stream of one page |
+| `a_stream_as_long_as_the_longest_run` | the same, in a kernel that has at most four free frames side by side. Each program has a stream of four pages |
+| `two_writers_keep_their_lines_whole` | it is slow, and two programs have one stream, of a single page. The second one comes while the first one copies. No byte is lost, and each one's come in order. Whether a line is whole it doesn't say yet (#4623) |
 | `the_last_end_closes_after_the_bytes` | the same, and the first program is over long before the second one |
 | `a_write_that_faults_halfway` | nothing odd. The program's buffer ends where nothing is mapped |
 | `an_open_that_the_host_refuses` | it wants nothing |
 | `a_host_that_closes_beside_a_writer` | it wants no more, while a program copies. 100 programs, one after another |
 | `a_reply_that_claims_too_much_stops_the_kernel`, `a_reply_of_nothing_stops_the_kernel`, `an_open_that_moves_bytes_stops_the_kernel`, `a_report_that_moves_bytes_stops_the_kernel`, `a_report_that_is_refused_stops_the_kernel`, `a_close_that_is_refused_stops_the_kernel`, `a_question_for_a_command_that_is_dropped_stops_the_kernel` | it breaks the rules |
 | `a_host_that_answers_in_any_order` | all of it but the lies, at random: 400 programs, up to 20 side by side, on four CPUs. They write to one output or to both, and some never start. T6's reviewer wrote the first one |
-| `no_stream_left_is_no_memory` | it forgets no stream, until all 5,460 are out. Then it forgets them, and they can be used again |
+| `a_host_that_answers_in_any_order_with_short_streams` | the same, where each stream has one page. In one of 64 KiB these programs never have to wait for room |
+| `no_stream_left_is_no_memory` | it forgets no stream, until all 5,460 are out. Then it forgets them, and they can be used again. The memory is in pieces, or it would be gone before the numbers are |
 
 At the end of each that doesn't stop the kernel, the kernel looks whether every slot and number is back. Two more were planned, and others do their work. `LooksThenClears` loses a reply before the sleep, and `a_host_that_closes_beside_a_writer` notices that too. An object that must run before its CPU idles is in `a_wait_ends_in_time_on_an_idle_cpu`, on real CPUs.
 
-*Planted:* the eight that T6 tried and that no test of its own noticed, and `ClosesBeforeTheBytes`. The review added the plain slips beside them: `OneByteLess`, `StderrIsForgotten`, `ReportBeforeTheOpen`, `ClosedTakesSomething` and `BytesForNothingPass`. They are in `carrick-kernel/src/mistakes.rs`.
+*Planted:* the eight that T6 tried and that no test of its own noticed, and `ClosesBeforeTheBytes`. The review added the plain slips beside them: `OneByteLess`, `StderrIsForgotten`, `ReportBeforeTheOpen`, `ClosedTakesSomething` and `BytesForNothingPass`. They are in `carrick-kernel/src/mistakes.rs`. The larger stream added `ARingLongerThanItsBuffer` and `OnlyOnePageIsShort`, and `ABufferIsAllOrNothing` in `carrick-mem`.
 
 *Under Miri:* four of these where two CPUs or two programs meet, with fewer lines and jobs. An x86 machine keeps most orders of memory by itself, and Miri doesn't. So a reply, or the command that came with it, can be there too early. **What that finds is luck:** with `TailRelaxed` or `LookRelaxed` planted in the ring, `the_last_end_closes_after_the_bytes` failed with one seed of four, and in another run with `TailRelaxed` with one of sixteen. The ring's own model is what holds those two. Miri's borrow rules are off, because they take minutes for the table of 16,384 slots. So nobody knows yet whether the whole kernel keeps them.
 
@@ -1231,6 +1236,7 @@ A job is an object, not a thread. Every step is a grant:
 | `a_child_that_faults_is_no_success`, for the toy that has started it | – |
 | `a_failed_launch_holds_up_nobody` | `WaitsForTheOpens` |
 | `no_memory_for_a_launch_is_reported`, at each of its allocations in turn | `IdLeaksOnFailure` |
+| `the_streams_of_a_launch_take_theirs_first`: with free frames side by side, a launch with two outputs needs 30 more than with frames that lie apart | – |
 | `stop_ends_everything_and_halts`, children too | `StopEndsOneProgram` |
 | `a_stop_beside_a_launch`, `a_stop_before_a_child_has_a_thread`, `a_child_comes_while_programs_are_ended` | `StartsBesideTheStop`, `JoinsWhatHasEnded`, `ClosesAfterTheWalk` |
 | `kills_at_any_time`: 400 programs on four CPUs, killed at random, and a `Stop` in the middle | – |
@@ -1450,7 +1456,7 @@ pub struct Program { pub file: Vec<u8>, pub args: Vec<CString>, pub env: Vec<CSt
 | `touches` | writes a byte into each page of 100 MiB that nobody has used before, and says how many that were. `touches none` writes into none |
 | `times` | runs another one, and says how long that took: Docker's side of `against-docker` (1.6b) |
 | `toy_hello`, `toy_token` | for the toy, as flat code of at most 256 bytes. The linker writes it: `-C link-arg=--oformat=binary`. 1.2b says what `toy_token` relies on. T4b adds `toy_keeps`, `toy_lost`, `toy_undefined`, `toy_calls` and `toy_computes`, and 1.2b `toy_spins` and `toy_passes`. `toy_meets` is for `a_token_between_two_cpus` (1.6a) |
-| `toy_pages`, `toy_endless` | for the toy too. One writes more than a stream holds, the other writes until its output is refused (T6) |
+| `toy_pages`, `toy_endless` | for the toy too. One writes twice what a stream holds, in one call and 8 times, the other writes until its output is refused (T6) |
 
 Don't take `x86_hello.S` from `main`: it ends with `exit`, which this slice doesn't have. On arm64 Linux gives programs 48 bits of address and we give 47, a recorded limit, so `edges` tests past 48 there.
 
