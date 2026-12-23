@@ -7,12 +7,15 @@ use carrick_cpu_arm64::note;
 #[cfg(target_arch = "x86_64")]
 use carrick_cpu_x86::note;
 use carrick_kernel::{
-    AllIdle, Ask, Cx, Exiting, Finding, Kernel, LastOut, Launch, Personality, Process, ProcessRole,
-    Real, Roles, StallReport, ThreadRole, Trouble, drain_here, panicked, run_with,
+    AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kinds, LastOut, Launch, Personality, Process,
+    ProcessRole, Real, Roles, StallReport, ThreadRole, Trouble, drain_here, panicked, run_with,
 };
 use carrick_ladder::{kernels::ROWS, one_each::Cpu};
-use carrick_mem::{Array, Bytes, Counted, Pool, Pooled, Ref, Sys, as_dyn};
-use carrick_sync::{Alerts, At, Current, Drain, Ended, Gate, ObjectL, State, Ticks, Top, Until};
+use carrick_mem::{Array, Bytes, Counted, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_sync::{
+    Alerts, At, Clock, Current, Drain, Ended, Gate, Node, ObjectL, Observer, Platform, State,
+    Ticks, TimerL, Top, Until,
+};
 use carrick_wire::{
     BootRecord, Count, Cursor, ElfNote, End, How, PersonalityName, StartError, TraceRing, bytes_of,
 };
@@ -36,14 +39,21 @@ fn record() -> &'static BootRecord {
 #[unsafe(no_mangle)]
 fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
     RECORD.store(ptr::from_ref(record).cast_mut(), Relaxed);
-    run_with::<Cpu>(
-        record,
-        cpu,
-        |kinds, at| kinds.add(at, Rows::new()),
-        first,
-        quiet,
-    )
+    run_with::<Cpu>(record, cpu, add, first, quiet)
 }
+fn add(kinds: &mut Kinds<Machine>, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
+    let turn = Machine::memory().keep(at, Gate::new(Turn(0)))?;
+    TURN.store(ptr::from_ref(turn).cast_mut(), Relaxed);
+    kinds.add(at, Rows::new())
+}
+/// Programs take turns through this, and the first thread too.
+static TURN: AtomicPtr<Gate<Turn, ObjectL, Machine>> = AtomicPtr::new(null_mut());
+fn turn() -> &'static Gate<Turn, ObjectL, Machine> {
+    // SAFETY: `add` stored it before there was a thread, and it stays.
+    unsafe { &*TURN.load(Relaxed) }
+}
+/// The first thread's own number there. Programs are 0 and 1.
+const FIRST: u32 = 2;
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     panicked::<Cpu>(record(), info)
@@ -82,6 +92,7 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
         "a_launch_without_memory" => row.a_launch_without_memory(),
         "a_panic_is_recorded" => row.together([Does::Panic, Does::End(StartError::BadProgram)]),
         "nothing_is_left_after_a_program" => row.nothing_is_left_after_a_program(),
+        "an_idle_cpu_keeps_no_space" => row.an_idle_cpu_keeps_no_space(),
         "a_wait_ends_in_time_on_an_idle_cpu" => row.a_wait_ends_in_time_on_an_idle_cpu(),
         other => panic!("{other} isn't in this kernel file"),
     }
@@ -187,10 +198,7 @@ impl Row<'_, '_, '_> {
     }
     /// It fails at one place after another, and `quiet` sees whether it has left anything behind.
     fn a_launch_without_memory(&mut self) {
-        // A process can be closed a moment before its thread has left its stack.
-        while left(Count::StackOut, Count::StackBack) > 1 {
-            spin_loop()
-        }
+        self.wait_until_alone();
         let memory = Machine::memory();
         // Spare ones too, or it would never fail at the stack, which comes last.
         let mut stacks = Array::<KernelStack, Machine>::new();
@@ -229,6 +237,12 @@ impl Row<'_, '_, '_> {
         }
         round_done()
     }
+    /// Without sleeping. A process can be closed a moment before its thread has left its stack.
+    fn wait_until_alone(&self) {
+        while left(Count::StackOut, Count::StackBack) > 1 {
+            spin_loop()
+        }
+    }
     fn drain(&mut self) {
         drain_here::<Machine>(&mut self.at.lend())
     }
@@ -242,26 +256,74 @@ impl Row<'_, '_, '_> {
             round_done();
         }
     }
+    /// A program sleeps, and goes on elsewhere. The CPU where it slept only runs us meanwhile, and we have
+    /// no space. So when it has nothing to do, it still has the program's.
+    fn an_idle_cpu_keeps_no_space(&mut self) {
+        loop {
+            shared().out[1].fetch_add(1, Relaxed);
+            let process = self.launch(Does::SleepOnce);
+            self.wait_for_our_turn();
+            // Then it has left this CPU.
+            let slept_here = SLEPT_ON.load(Relaxed) == Cpu::cpu().id.0;
+            turn().with(self.at, |turn, _| turn.0 = 0);
+            if slept_here {
+                self.wait_until_alone();
+                return round_done();
+            }
+            self.end_of(&process);
+        }
+    }
+    fn wait_for_our_turn(&mut self) {
+        let mine = turn().wait(self.at, self.me, FIRST, Until::default());
+        mine.expect("nobody kills the first thread")
+    }
     /// Nothing else is going on, so only the CPU's own alarm can wake anybody.
     fn a_wait_ends_in_time_on_an_idle_cpu(&mut self) {
         let never = Gate::<Never, ObjectL, Machine>::new(Never);
+        let bells = Machine::memory().keep(self.at, Pool::new::<Machine>());
+        let bell = Ref::new(self.at, bells.expect("room"), Bell { node: Node::new() });
+        let bell = bell.expect("room for a bell");
         let mut latest = 0;
         for n in 0..u64::from(rounds()) {
             // Up to 0.2 ms, and sometimes over before it begins.
-            let deadline = Ticks(Cpu::now().0 + record().counter_hz / 5_000 * (n % 16) / 15);
+            let deadline = || Ticks(Cpu::now().0 + record().counter_hz / 5_000 * (n % 16) / 15);
+            // Once the thread itself waits for a time, and once an object does.
+            let one = deadline();
             let until = Until {
-                deadline: Some(deadline),
+                deadline: Some(one),
                 accept: Alerts::NONE,
             };
             let end = never.wait(self.at, self.me, (), until);
             assert!(matches!(end, Err(Ended::TimedOut)), "{end:?}");
-            let now = Cpu::now();
-            assert!(now >= deadline, "too early");
-            latest = latest.max(now.0 - deadline.0);
+            latest = latest.max(late(one));
+
+            let other = deadline();
+            Machine::clock().enrol(self.at, &bell, |bell: &Bell| &bell.node, other);
+            self.wait_for_our_turn();
+            turn().with(self.at, |turn, _| turn.0 = 0);
+            latest = latest.max(late(other));
             round_done();
         }
         shared().out[1].store(latest * 1_000_000 / record().counter_hz, Relaxed);
     }
+}
+fn late(deadline: Ticks) -> u64 {
+    let now = Cpu::now();
+    assert!(now >= deadline, "too early");
+    now.0 - deadline.0
+}
+/// Gives the first thread its turn at some time.
+struct Bell {
+    node: Node<Clock, TimerL, Machine>,
+}
+impl Observer<Clock> for Bell {
+    type Ref = Ref<Bell>;
+    fn granted(_: &Ref<Bell>, at: &mut At<'_, Drain>, (): ()) {
+        turn().with(at, |turn, _| turn.0 = FIRST)
+    }
+}
+impl Pooled for Bell {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 
 /// What a program does. It's all that its payload says.
@@ -272,6 +334,8 @@ enum Does {
     Pass(u32, u32),
     /// The same, but it never sleeps.
     PassAwake(u32, u32),
+    /// Gives the first thread its turn, and sleeps until it's its own again.
+    SleepOnce,
     End(StartError),
     Panic,
 }
@@ -281,8 +345,9 @@ impl Does {
             Does::Meet => [0, 0, 0],
             Does::Pass(who, times) => [1, who, times],
             Does::PassAwake(who, times) => [2, who, times],
-            Does::End(why) => [3, why as u32, 0],
-            Does::Panic => [4, 0, 0],
+            Does::SleepOnce => [3, 0, 0],
+            Does::End(why) => [4, why as u32, 0],
+            Does::Panic => [5, 0, 0],
         }
     }
     fn read(payload: &[u8]) -> Does {
@@ -293,10 +358,11 @@ impl Does {
             Some([0, ..]) => Does::Meet,
             Some([1, who, times]) => Does::Pass(who, times),
             Some([2, who, times]) => Does::PassAwake(who, times),
-            Some([3, NO_MEMORY, _]) => Does::End(StartError::NoMemory),
-            Some([3, BAD_PROGRAM, _]) => Does::End(StartError::BadProgram),
-            Some([3, KILLED, _]) => Does::End(StartError::Killed),
-            Some([4, ..]) => Does::Panic,
+            Some([3, ..]) => Does::SleepOnce,
+            Some([4, NO_MEMORY, _]) => Does::End(StartError::NoMemory),
+            Some([4, BAD_PROGRAM, _]) => Does::End(StartError::BadProgram),
+            Some([4, KILLED, _]) => Does::End(StartError::Killed),
+            Some([5, ..]) => Does::Panic,
             what => panic!("no row launches {what:?}"),
         }
     }
@@ -324,8 +390,10 @@ impl State for Never {
     fn take(&mut self, _: &()) {}
 }
 
+/// The CPU where a program last did [`Does::SleepOnce`].
+static SLEPT_ON: AtomicU32 = AtomicU32::new(0);
+
 struct Rows {
-    turn: Gate<Turn, ObjectL, Machine>,
     met: AtomicU32,
     threads: Pool<Role>,
     processes: Pool<Role>,
@@ -333,7 +401,6 @@ struct Rows {
 impl Rows {
     fn new() -> Rows {
         Rows {
-            turn: Gate::new(Turn(0)),
             met: AtomicU32::new(0),
             threads: Pool::new::<Machine>(),
             processes: Pool::new::<Machine>(),
@@ -348,22 +415,28 @@ impl Rows {
         round_done()
     }
     fn pass(&self, cx: &mut Cx<'_, Machine>, who: u32) -> Result<(), StartError> {
-        let mine = self.turn.wait(&mut cx.at, &cx.me, who, Until::default());
+        let mine = turn().wait(&mut cx.at, &cx.me, who, Until::default());
         mine.or(Err(StartError::Killed))?;
         self.hand_on(cx, who);
         Ok(())
     }
     fn pass_awake(&self, cx: &mut Cx<'_, Machine>, who: u32, n: u32) {
-        while self.turn.try_now(&mut cx.at, &who).is_none() {
+        while turn().try_now(&mut cx.at, &who).is_none() {
             spin_loop()
         }
         // At another moment each time: the other one is going to sleep meanwhile.
         (0..n % 256).for_each(|n| _ = black_box(n));
         self.hand_on(cx, who)
     }
+    fn sleep_once(&self, cx: &mut Cx<'_, Machine>) -> Result<(), StartError> {
+        SLEPT_ON.store(Cpu::cpu().id.0, Relaxed);
+        turn().with(&mut cx.at, |turn, _| turn.0 = FIRST);
+        let mine = turn().wait(&mut cx.at, &cx.me, 0, Until::default());
+        mine.or(Err(StartError::Killed))
+    }
     fn hand_on(&self, cx: &mut Cx<'_, Machine>, who: u32) {
         round_done();
-        self.turn.with(&mut cx.at, |turn, _| turn.0 = 1 - who)
+        turn().with(&mut cx.at, |turn, _| turn.0 = 1 - who)
     }
 }
 impl Personality<Machine> for Rows {
@@ -388,6 +461,7 @@ impl Personality<Machine> for Rows {
             Does::Meet => self.meet(),
             Does::Pass(who, times) => (0..times).try_for_each(|_| self.pass(cx, who))?,
             Does::PassAwake(who, times) => (0..times).for_each(|n| self.pass_awake(cx, who, n)),
+            Does::SleepOnce => self.sleep_once(cx)?,
             Does::End(why) => return Err(why),
             Does::Panic => panic!("a program's thread gives up"),
         }

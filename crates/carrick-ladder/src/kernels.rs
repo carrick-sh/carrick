@@ -18,6 +18,7 @@ pub const ROWS: &[TestSpec] = &[
         rule: TestRule::Fatal,
     },
     in_all("nothing_is_left_after_a_program"),
+    in_all("an_idle_cpu_keeps_no_space"),
     in_all("a_wait_ends_in_time_on_an_idle_cpu"),
 ];
 

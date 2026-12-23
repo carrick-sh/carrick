@@ -14,6 +14,11 @@ carrick_wire::mistakes! {
     /// An idle CPU sleeps, and doesn't know that somebody waits for a time.
     IdleForgetsTheAlarm => ["carrick-ladder a_wait_ends_in_time_on_an_idle_cpu"
         says "every thread sleeps, and the row isn't over"];
+    /// The clock has let an object go, and the CPU sleeps before it has told it.
+    IdleSleepsOnErrands => ["carrick-ladder a_wait_ends_in_time_on_an_idle_cpu"
+        says "every thread sleeps, and the row isn't over"];
+    /// An idle CPU keeps the last space that it had, and all its memory, though the process is long gone.
+    IdleKeepsItsSpace => ["carrick-ladder an_idle_cpu_keeps_no_space" says "never came back"];
     /// The crash record doesn't say which thread ran.
     PanicHasNoThread => ["carrick-ladder a_panic_is_recorded" says "thread: 0, why: "];
     /// A load fails, and its process doesn't end.

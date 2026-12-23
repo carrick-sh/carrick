@@ -506,7 +506,7 @@ impl<A: Arch> Desk<A> {
             }
             drain_here::<Real<A>>(at);
             let first = self.cpu.timers.tick(at, A::now());
-            if !self.cpu.drain_list.is_empty() {
+            if !self.cpu.drain_list.is_empty() && !wrong!(IdleSleepsOnErrands) {
                 continue; // it was an object's time
             }
             let seat = again.or_else(|| self.queue.with(at, |queue, _| queue.take()));
@@ -514,7 +514,7 @@ impl<A: Arch> Desk<A> {
                 return seat;
             }
             // Nobody interrupts a CPU for a flush that has no space. And its last one may end now.
-            if self.cpu.leave_space() {
+            if !wrong!(IdleKeepsItsSpace) && self.cpu.leave_space() {
                 continue;
             }
             let alarm = first.filter(|_| !wrong!(IdleForgetsTheAlarm));
