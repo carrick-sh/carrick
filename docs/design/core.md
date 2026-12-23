@@ -102,7 +102,7 @@ pub struct Process {
     role: Box<dyn ProcessRole>,
 }
 
-pub struct Container { pub census: Gate<Census, ObjectL> }   // Open -> Ending -> Empty; processes; counters
+pub struct Container { pub census: Gate<Census, ContainerL> }   // Open -> Ending -> Empty; processes; counters
 
 /// How something ended, in words both kinds understand.
 #[derive(Copy, Clone, Debug)]
@@ -455,6 +455,7 @@ impl<T: Law, L: Level> Locked<T, L> {
 | 20 | `LayoutL` | sleeping, prompt | an address space's mappings | per space |
 | 30 | `FamilyL` (Linux) | spin | parents, groups, sessions, pid tables | per Linux family |
 | 40 | `SignalsL` (Linux) | spin | pending signals, handlers, stop state | per process |
+| 45 | `ContainerL` | spin gate | the processes of a container | per container |
 | 50 | `MembersL` | spin gate | threads of a process | per process |
 | 60 | `ObjectL` | spin gate | pipes, sockets, futex buckets, child lists, mutex words | per object |
 | 65 | `ObserverL` | spin gate | epoll ready lists | per epoll |
@@ -464,7 +465,7 @@ impl<T: Law, L: Level> Locked<T, L> {
 | 90 | `CpuL` | spin | run queue and timers | per CPU |
 | 95 | `HeapL` | spin | page allocator, behind per-CPU caches | global |
 
-Ranks 30 to 49 are free for a personality's own locks. Linux and NT locks never nest, because neither module calls the other.
+Ranks 30 to 44 are free for a personality's own locks. Linux and NT locks never nest, because neither module calls the other.
 
 Two locks of one level are held together only by `requeue` and wait-for-all, which sort by address. Moving a dead parent's children takes the two parents' gates one after the other, under `FamilyL`.
 
@@ -685,8 +686,10 @@ A zombie keeps its pid record and its group until it is reaped, so `kill(-pgid)`
 **Fork** is private work, then one public step:
 
 1. Allocate the process, thread, stack and pid numbers. `duplicate` the space and copy the descriptors. The result is a `ForkReady`, which nobody can see.
-2. **Commit** under `FamilyL`. First ask whether it may go ahead: not if the caller is killed or has a signal to take, or the container is ending. If not, drop it, and restart the call if it was a signal. If so, `ForkReady::commit` links the child everywhere. It allocates nothing and can't fail.
-3. Queue the child's thread.
+2. **Commit** under `FamilyL`. `ForkReady::commit` first asks whether it may go ahead: not if the caller is killed, which a container that ends has done to it, or if a signal was sent to its whole group, which the personality looks for in a closure. Any other signal waits. If not, nothing has happened: the call is made again if it was a signal. If so, the child goes into its container, and its thread is queued as the last spinlock opens. From there on nothing allocates and nothing can fail.
+3. **Link** the child into its family, in the same hold.
+
+`SLICE2.md` (F0) has the signatures, and why they are not what this document first said.
 
 The signal check means `kill(-pgid, SIGKILL)` can't miss the child. The sender walks the group under the same lock, so either the child is in the group, or the parent has the signal.
 
@@ -745,7 +748,7 @@ A process-wide signal is offered to exactly one thread: the main thread if it ca
 - **A timed futex wait while other threads take signals.** Their signals touch other words. For this thread, a wake, the timer and a signal each try one claim. If the signal wins and has no handler to run, the thread checks the word and waits again with its original deadline, inside the call.
 - **The last thread exits while another process holds its file table.** The table is a `Ref`. Its files close when the last holder goes. Work tied to the *process*, such as its record locks, is in `ProcessRole::ending`.
 - **The last two threads exit together.** Each calls `retire` under one lock. The second finds nobody else active and does the teardown.
-- **A container ends as one of its processes forks.** The census refuses the commit once it is Ending. Before that, the child is on the list and is ended with the rest.
+- **A container ends as one of its processes forks.** The end kills everybody in one hold of the census. So the commit finds its parent killed, or the child is on the list by then and is ended with the rest.
 
 ---
 

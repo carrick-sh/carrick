@@ -145,6 +145,7 @@ fn put<S: Sys>(
         copy.copy_from(piece);
         to.put(at, me, &copy).map_err(|e| match e {
             AccessError::Killed(_) => StartError::Killed,
+            AccessError::NoMemory => StartError::NoMemory,
             AccessError::Fault { .. } => stop("a new program's own pages are there"),
         })?;
     }

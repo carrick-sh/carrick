@@ -102,6 +102,7 @@ impl From<StreamEnd> for Early {
             StreamEnd::Ended(e) => e.into(),
             StreamEnd::Fault => Early::Refused(Refusal::BadAddress),
             StreamEnd::Host(_) => Early::Refused(Refusal::NoOutput),
+            StreamEnd::NoMemory => todo!("slice 2, F2: the program ends"),
         }
     }
 }

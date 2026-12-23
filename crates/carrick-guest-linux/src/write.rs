@@ -93,6 +93,8 @@ impl From<StreamEnd> for Early {
                 stop("a write ends early only with its thread")
             }
             StreamEnd::Fault => Errno::EFAULT.into(),
+            #[expect(clippy::todo, reason = "slice 2: a page that comes when it's touched")]
+            StreamEnd::NoMemory => todo!("slice 2, F2: the program ends"),
             // Linux sends SIGPIPE too. Slice 5 brings signals.
             StreamEnd::Host(HostError::Closed) => Errno::EPIPE.into(),
             StreamEnd::Host(
