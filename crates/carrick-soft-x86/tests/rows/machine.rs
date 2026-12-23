@@ -28,7 +28,7 @@ use std::{
 /// some milliseconds.
 const STUCK: Duration = Duration::from_secs(10);
 /// No row takes nearly as long.
-const LIMIT: Duration = Duration::from_secs(120);
+pub const LIMIT: Duration = Duration::from_secs(120);
 
 const RAM: u64 = 64 << 20;
 const PML4: u64 = 0x1000;
@@ -167,8 +167,10 @@ pub struct Run<'a> {
 pub struct End {
     /// Why it didn't come to its end, if it didn't.
     pub why: Option<String>,
-    /// That was only the time. Nothing was wrong, and every CPU still got on.
+    /// That was only the time. Nothing was wrong, every CPU still got on, and all came back.
     pub too_slow: bool,
+    /// How often a page changed while one of the CPUs was in the middle of a block from it.
+    pub cut_short: u32,
     pub took: Duration,
     pub note: String,
 }
@@ -184,11 +186,11 @@ struct Watch {
 pub struct Machine {
     memory: Memory,
 }
-/// Gives this thread its own share of the host's cores, so that no two of a machine's CPUs are ever on the same one. With
-/// fewer cores than `shares` it changes nothing.
+/// Gives this thread its own share of the host's logical CPUs, so that no two of a machine's CPUs are ever on the same one.
+/// If there are fewer than `shares` it changes nothing. Two of them may still be threads of one core.
 ///
-/// The scheduler wouldn't see to it. Beside a load, three threads on one core and two on each other one are as even as it
-/// gets, so it may leave both CPUs on one core for minutes. They never meet then.
+/// The scheduler wouldn't see to it. Beside a load, three threads on one CPU and two on each other one are as even as it
+/// gets, so it may leave both of a machine's on one for minutes. They never meet then.
 fn stay_apart(share: usize, shares: usize) {
     // SAFETY: it's a list of bits, and none of them need be set.
     let [mut all, mut mine]: [libc::cpu_set_t; 2] = unsafe { std::mem::zeroed() };
@@ -196,15 +198,14 @@ fn stay_apart(share: usize, shares: usize) {
     let got = unsafe { libc::sched_getaffinity(0, size_of_val(&all), &raw mut all) };
     assert_eq!(got, 0, "{}", std::io::Error::last_os_error());
     // SAFETY: a set has a bit for each of these.
-    let cores =
-        (0..libc::CPU_SETSIZE as usize).filter(|&core| unsafe { libc::CPU_ISSET(core, &all) });
-    let cores: Vec<usize> = cores.collect();
-    if cores.len() < shares {
+    let host = (0..libc::CPU_SETSIZE as usize).filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &all) });
+    let host: Vec<usize> = host.collect();
+    if host.len() < shares {
         return;
     }
-    for &core in cores.iter().skip(share).step_by(shares) {
+    for &cpu in host.iter().skip(share).step_by(shares) {
         // SAFETY: as above.
-        unsafe { libc::CPU_SET(core, &mut mine) };
+        unsafe { libc::CPU_SET(cpu, &mut mine) };
     }
     // SAFETY: as for asking.
     let set = unsafe { libc::sched_setaffinity(0, size_of_val(&mine), &raw const mine) };
@@ -281,13 +282,15 @@ impl Machine {
                 let end = run_cpu(&mut cpu, id, &watch, leaves_often);
                 let c = cpu.cpu();
                 let note = format!(
-                    " [CPU {id}: {} blocks made, {} entered, {} by a link]",
+                    " [CPU {id}: {} blocks made, {} cut short, {} entered, {} by a link]",
                     c.translation_count(),
+                    c.context().moved_under_a_block(),
                     c.dispatch_count(),
                     c.chained_block_count()
                 );
                 // The watchdog may have given up on us.
-                let _ = tell.send((id, end, note));
+                let cut_short = u32::try_from(c.context().moved_under_a_block()).unwrap();
+                let _ = tell.send((id, end, note, cut_short));
             });
         }
         ready.wait();
@@ -303,6 +306,7 @@ impl Machine {
         let mut note = String::new();
         let mut why: Option<String> = None;
         let mut too_slow = false;
+        let mut cut_short = 0;
         let mut out = vec![true; run.cpus.len()];
         let progress = |id: usize| {
             let at = SH + shared::PROGRESS + 64 * id as u64;
@@ -312,10 +316,13 @@ impl Machine {
             .map(|id| (progress(id), start))
             .collect();
         let mut give_up = start + LIMIT;
+        // Where each was when the time was over.
+        let mut late: Option<Vec<u32>> = None;
         while out.contains(&true) {
             match news.recv_timeout(Duration::from_millis(50)) {
-                Ok((id, end, said)) => {
+                Ok((id, end, said, cut)) => {
                     out[id] = false;
+                    cut_short += cut;
                     note += &said;
                     if let Err(reason) = end {
                         why.get_or_insert(format!("CPU {id} {reason}"));
@@ -341,8 +348,15 @@ impl Machine {
                 give_up = now + STUCK;
                 watch.kick();
             }
+            if why.is_none() && late.is_none() && now > give_up {
+                late = Some((0..out.len()).map(progress).collect());
+                give_up = now + 2 * STUCK;
+            }
+            // Too slow, or does one hang? That shows only when each has got on once more, or one hasn't for so long.
+            let all_get_on = (late.as_ref())
+                .is_some_and(|then| (0..out.len()).all(|id| !out[id] || progress(id) != then[id]));
             let stuck = seen.iter().position(|(_, since)| now - *since > STUCK);
-            if why.is_none() && (stuck.is_some() || now > give_up) {
+            if why.is_none() && (stuck.is_some() || all_get_on) {
                 let mut story = match stuck {
                     Some(id) => format!("CPU {id} got no further for {STUCK:?}"),
                     None => format!("it wasn't over after {LIMIT:?}"),
@@ -365,9 +379,17 @@ impl Machine {
                 break;
             }
         }
+        // It may have come to its end just after the time.
+        if late.is_some() && why.is_none() {
+            why = Some(format!("it wasn't over after {LIMIT:?}"));
+            too_slow = true;
+        }
+        let mut wrong = run.must_be_0.iter().map(|&at| self.ram().word(SH + at));
+        too_slow &= !out.contains(&true) && wrong.all(|count| count.load(Relaxed) == 0);
         End {
             why,
             too_slow,
+            cut_short,
             took: start.elapsed(),
             note,
         }

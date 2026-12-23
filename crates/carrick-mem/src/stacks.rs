@@ -12,8 +12,12 @@ struct FreeStacks {
     /// hides how deep a stack was used.
     spare: FreeList,
     /// The next place that [`Arch::map_stack`] was never asked for.
+    ///
+    /// Bare: how many places were ever used.
     next: usize,
     /// How many somebody has.
+    ///
+    /// Bare: a count of stacks.
     out: usize,
 }
 /// Where the link is.
@@ -35,6 +39,8 @@ impl<S: Sys> Stacks<S> {
         }
     }
     /// How many somebody has.
+    ///
+    /// Bare: a count of stacks.
     pub fn out(&self, at: &mut At<'_, Drain>) -> usize {
         self.free.with(at, |free, _| free.out)
     }

@@ -41,6 +41,7 @@ impl Signal {
     pub const SIGPWR: Signal = Signal(30);
     pub const SIGSYS: Signal = Signal(31);
 
+    /// Bare: what the type is made of.
     pub const fn new(number: u32) -> Option<Signal> {
         if number >= 1 && number <= 64 {
             #[expect(clippy::cast_possible_truncation, reason = "bounded to 1..=64 above")]
@@ -50,6 +51,7 @@ impl Signal {
         }
     }
 
+    /// Bare: the number itself.
     pub const fn get(self) -> u8 {
         self.0
     }

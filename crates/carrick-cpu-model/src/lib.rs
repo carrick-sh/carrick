@@ -82,6 +82,9 @@ const NEEDED: &[(u32, Reg, u32, &str)] = &[
 ];
 /// Shown if the host has them: PCLMULQDQ and AES.
 const OPTIONAL: u32 = 1 << 1 | 1 << 25;
+/// Shown if the host has it, in function 7: UMIP. Programs then can't read where the kernel's tables are, once the
+/// kernel has switched it on.
+const UMIP: u32 = 1 << 2;
 /// Shown always. The local APIC brings x2APIC and the deadline timer, so the backend answers for
 /// them. The kernel turns OSXSAVE on before it runs a program.
 const ALWAYS_C: u32 = 1 << 21 | 1 << 24 | 1 << 27;
@@ -116,6 +119,7 @@ const SIGNATURE: u32 = 0x306d4;
 pub struct CpuModel {
     physical_bits: u32,
     optional: u32,
+    umip: u32,
     invariant_tsc: u32,
     tsc_khz: NonZeroU32,
 }
@@ -153,6 +157,7 @@ impl CpuModel {
         Ok(CpuModel {
             physical_bits,
             optional: get(1, 0).ecx & OPTIONAL,
+            umip: get(7, 0).ecx & UMIP,
             invariant_tsc: get(0x8000_0007, 0).edx & INVARIANT_TSC,
             tsc_khz,
         })
@@ -187,7 +192,7 @@ impl CpuModel {
         [
             leaf(0, regs(LAST, ebx, ecx, edx)),
             leaf(1, needed(1, first)),
-            indexed(7, 0, needed(7, Regs::default())),
+            indexed(7, 0, needed(7, regs(0, 0, self.umip, 0))),
             indexed(0xd, 0, regs(XCR0, ALL, ALL, 0)),
             indexed(0xd, 2, regs(len, at, 0, 0)),
             // The TSC's rate in Hz: ebx / eax, times ecx.

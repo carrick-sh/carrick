@@ -1,4 +1,4 @@
-//! What the soft CPU refuses of our own kernel. No kernel runs on it yet, so this gives it each instruction by itself.
+//! The soft CPU refuses nothing of our own kernel. No kernel runs on it yet, so this gives it each instruction by itself.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use carrick_bare::build_kernel;
@@ -153,7 +153,7 @@ fn kinds(file: &[u8], all: &mut BTreeMap<String, Vec<u8>>) -> usize {
     count
 }
 
-/// Whoever repairs one takes it out of the list. Until then, no kernel of ours can boot on this engine.
+/// A kernel of ours that has something new in it may need something new here.
 #[test]
 fn what_it_refuses_of_our_kernel() {
     let mut all = BTreeMap::new();
@@ -170,20 +170,8 @@ fn what_it_refuses_of_our_kernel() {
         .filter_map(|(kind, bytes)| Some((kind.as_str(), refused(bytes)?)))
         .collect();
     use Refused::*;
-    let known = [
-        // The kernel's entry loads every segment register, and its programs' too (N8 of #4561).
-        ("Lldt_r32m16", Stops),
-        ("Mov_Sreg_r32m16", Stops),
-        ("Mov_Sreg_rm16", Stops),
-        ("Mov_r32m16_Sreg", Stops),
-        // It finds its own CPU with these (N7).
-        ("Rdfsbase_r64", Lacks),
-        ("Rdgsbase_r64", Lacks),
-        // This one is there to be undefined.
-        ("Ud2", Undefined),
-        ("Wrfsbase_r64", Lacks),
-        ("Wrgsbase_r64", Lacks),
-    ];
+    // This one is there to be undefined.
+    let known = [("Ud2", Undefined)];
     assert_eq!(
         refused, known,
         "the engine refuses more or less than we know"

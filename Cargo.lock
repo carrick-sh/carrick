@@ -115,6 +115,7 @@ dependencies = [
  "carrick-cpu-x86",
  "carrick-elf",
  "carrick-kernel",
+ "carrick-ladder",
  "carrick-linux-abi",
  "carrick-mem",
  "carrick-sync",
@@ -228,8 +229,10 @@ name = "carrick-mem"
 version = "0.0.0"
 dependencies = [
  "carrick-arch",
+ "carrick-model",
  "carrick-sync",
  "carrick-wire",
+ "loom",
 ]
 
 [[package]]

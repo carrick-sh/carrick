@@ -37,14 +37,14 @@ pub unsafe trait Platform: Sized + 'static {
         at: &mut At<'_, H>,
         park: impl FnOnce() -> bool,
     );
-    /// Puts a parked thread on a run queue. Once another CPU can run the thread it may end, and take
+    /// Puts a parked thread on a run queue, or a new one. Once another CPU can run the thread it may end, and take
     /// `seat` with it, even before this returns. That's why `seat` isn't a reference. Don't make one that
     /// lives longer than that, and don't give one to a function that lets the thread run.
     ///
     /// Whatever the caller did before is visible to the thread when its `switch_away` returns.
     ///
     /// # Safety
-    /// Called exactly once for each `park` that said yes. `seat` is valid until the thread runs, and nobody
+    /// Called exactly once for each `park` that said yes, and once for [`Word::begin`](crate::Word::begin). `seat` is valid until the thread runs, and nobody
     /// else uses it meanwhile but a late `nudge`.
     unsafe fn queue(seat: *const Self::Seat, at: &mut At<'_, Drain>);
     /// The thread was told something, and may be in user mode. Interrupts its CPU.

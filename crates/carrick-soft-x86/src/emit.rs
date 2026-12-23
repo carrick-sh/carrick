@@ -484,6 +484,10 @@ fn is_routed_to_complex_helper(insn: &Instruction) -> bool {
                 | Mnemonic::Leave
                 | Mnemonic::Enter
                 | Mnemonic::Xlatb
+                | Mnemonic::Rdfsbase
+                | Mnemonic::Rdgsbase
+                | Mnemonic::Wrfsbase
+                | Mnemonic::Wrgsbase
         )
 }
 

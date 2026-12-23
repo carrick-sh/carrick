@@ -428,18 +428,27 @@ impl<P: Platform> Word<P> {
             "it always may",
         );
     }
-    /// It was asleep, and we have claimed it.
+    /// This thread has never run, and now it may. It's queued as a woken one is: once this CPU holds no spinlock.
+    ///
+    /// # Safety
+    /// This is the only call for this thread, and [`Platform::queue`] may have its seat. It can't end before it has run.
+    pub unsafe fn begin<H: Level>(&self, at: &mut At<'_, H>) {
+        note!("starts a thread");
+        self.woken();
+        queue_woken::<H, P>(at)
+    }
+    /// It was asleep, and we have claimed it. Or it's new.
     fn woken(&self) {
-        // SAFETY: only one claim wins, so it is on no list. A thread that isn't queued doesn't run,
-        // so it can't end. The pointer is to the whole word. Pushing doesn't sleep.
+        // SAFETY: only one claim wins, and nobody can claim a new thread. So it is on no list. A thread that isn't
+        // queued doesn't run, so it can't end. The pointer is to the whole word. Pushing doesn't sleep.
         unsafe { P::drain_list(|list| list.push_woken(NonNull::from(self).cast())) }
     }
     /// # Safety
-    /// The errand of a thread that was claimed asleep, and not queued since.
+    /// The errand of a thread that was claimed asleep, or is new, and wasn't queued since.
     unsafe fn queue(errand: NonNull<Errand>, at: &mut At<'_, Drain>) {
         note!("queues a thread");
         // SAFETY: `woken` pushed a pointer to the whole word. It is valid until the thread runs. The
-        // claim that won pushed it once, after a `park` that said yes.
+        // claim that won pushed it once, after a `park` that said yes. Or `begin` did, before its first turn.
         unsafe { P::queue(&raw const (*errand.cast::<Self>().as_ptr()).seat, at) }
     }
 

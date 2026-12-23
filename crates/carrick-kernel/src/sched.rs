@@ -38,6 +38,8 @@ pub struct ThisCpu<S: Sys> {
     space: Cell<Option<Ref<Space<S>>>>,
     pub(crate) ground: Ground<S>,
     /// The number of the thread that runs here, for the trace. 0 is none.
+    ///
+    /// Bare until #4616: a thread's number, for the trace.
     pub(crate) thread: Cell<u64>,
     /// An interrupt, an answer of the host or a time has come here since this CPU last looked for a thread, and may
     /// have made one ready. Or somebody here has put a [prompt](Thread::is_prompt) thread first in the queue, and no
@@ -256,12 +258,14 @@ impl<A: Arch> RawLock for KernelLock<A> {
 pub struct Seat {
     /// Where its stack was left.
     saved: Cell<SavedSp>,
-    /// Its own, from [`start`] until it has left it for good.
+    /// Its own, from [`prepare`] until it has left it for good.
     stack: Cell<Option<KernelStack>>,
-    /// Whose seat this is: a [`Thread`], and the thread's one count on itself. Null until [`start`].
+    /// Whose seat this is: a [`Thread`], and the thread's one count on itself. Null until it [`may_run`].
     thread: Cell<*const ()>,
     state: Cell<SeatState>,
-    /// The next one in the run queue.
+    /// Its neighbours in the run queue, which only change under that one's lock. The first one there has nobody
+    /// before it, and neither has one that isn't there.
+    before: Cell<Option<NonNull<Seat>>>,
     next: Cell<Option<NonNull<Seat>>>,
     cpu: OnCpu<AtomicU32>,
 }
@@ -287,11 +291,16 @@ impl Seat {
             stack: Cell::new(None),
             thread: Cell::new(ptr::null()),
             state: Cell::new(SeatState::Away),
+            before: Cell::new(None),
             next: Cell::new(None),
             cpu: OnCpu::new(AtomicU32::new(0)),
         }
     }
-    /// From [`start`] until its thread has left it for good. Exact only when every CPU is idle.
+    /// The thread goes, and nobody ever started it. Whoever has run has left it to its last CPU.
+    pub(crate) fn unused_stack(&self) -> Option<KernelStack> {
+        self.stack.take()
+    }
+    /// From [`prepare`] until its thread has left it for good. Exact only when every CPU is idle.
     pub(crate) fn has_stack(&self) -> bool {
         let stack = self.stack.take();
         let has = stack.is_some();
@@ -312,17 +321,27 @@ pub(crate) struct RunQueue {
     first: Option<NonNull<Seat>>,
     last: Option<NonNull<Seat>>,
     /// All of the machine's CPUs, a bit for each. So are the next three.
+    ///
+    /// Bare until #4616: a set of CPUs, a bit for each.
     all: u64,
     /// These found nothing to run and sleep, and nobody has woken them since.
+    ///
+    /// Bare until #4616: a set of CPUs, a bit for each.
     asleep: u64,
     /// These have been woken, and have neither taken a thread yet nor gone to sleep again. Each takes the first one
     /// that it finds, and the next one after that. So no [prompt](Thread::is_prompt) thread needs another CPU.
+    ///
+    /// Bare until #4616: a set of CPUs, a bit for each.
     coming: u64,
     /// These of them will wake by themselves: they have set their alarm, or the host owes them a reply.
+    ///
+    /// Bare until #4616: a set of CPUs, a bit for each.
     expecting: u64,
     life: Life,
     /// How many objects wait. A CPU adds what is new on its side only as it goes to sleep, so this is right when
     /// all of them do.
+    ///
+    /// Bare: a count of objects that wait. One CPU alone may be below 0.
     waiting: isize,
 }
 // SAFETY: a seat in the queue belongs to the queue.
@@ -336,6 +355,7 @@ enum Wakes {
     ByItself,
     IfAnotherWants,
 }
+/// Bare until #4616: a set of CPUs, a bit for each.
 fn bit(cpu: CpuId) -> u64 {
     1 << cpu.0
 }
@@ -346,6 +366,7 @@ enum Joins {
     /// It is [prompt](Thread::is_prompt).
     AtTheFront,
 }
+/// Bare until #4616: a set of CPUs, a bit for each.
 fn each(cpus: u64) -> impl Iterator<Item = CpuId> {
     let all = (0..u64::BITS).map(CpuId);
     all.filter(move |cpu| cpus & bit(*cpu) != 0)
@@ -365,13 +386,20 @@ enum Rest {
     No,
     Sleep,
     /// As the last of all. That many objects wait. Only a checked build wants to know.
-    Last(isize),
+    Last(
+        /// Bare: a count of objects that wait.
+        isize,
+    ),
     /// The same, and nothing is coming that could wake a CPU. Only one CPU ever hears this.
-    ForEver(isize),
+    ForEver(
+        /// Bare: a count of objects that wait.
+        isize,
+    ),
     /// That has been seen to.
     Halt,
 }
 impl RunQueue {
+    /// Bare: a count of CPUs.
     pub(crate) fn new(cpus: u32) -> RunQueue {
         RunQueue {
             first: None,
@@ -402,18 +430,8 @@ impl RunQueue {
             "a thread was queued before it was saved",
         );
         match joins {
-            Joins::AtTheFront => {
-                this.next.set(self.first.replace(seat));
-                self.last = self.last.or(Some(seat))
-            }
-            Joins::AtTheEnd => {
-                this.next.set(None);
-                match self.last.replace(seat) {
-                    // SAFETY: it is in the queue.
-                    Some(last) => unsafe { last.as_ref() }.next.set(Some(seat)),
-                    None => self.first = Some(seat),
-                }
-            }
+            Joins::AtTheFront => self.join(None, seat, self.first),
+            Joins::AtTheEnd => self.join(self.last, seat, None),
         }
         let best = this.cpu.last();
         let cpu = if self.asleep & bit(best) != 0 {
@@ -436,35 +454,52 @@ impl RunQueue {
         }
         // SAFETY: it is in the queue.
         let this = unsafe { seat.as_ref() };
-        self.first = this.next.take();
-        if self.first.is_none() {
-            self.last = None;
-        }
+        self.link(None, this.next.take());
         this.state.set(SeatState::Saved);
         Some(seat)
     }
-    /// It is the next to run, if it's here at all. Says whether a CPU has to look here for it that has a thread.
-    fn hurry(&mut self, seat: NonNull<Seat>) -> bool {
-        let mut before: Option<NonNull<Seat>> = None;
-        let mut next = self.first;
-        while let Some(this) = next {
-            // SAFETY: both are in the queue.
-            let (at, before_it) = unsafe { (this.as_ref(), before.map(|before| before.as_ref())) };
-            next = at.next.get();
-            if this != seat {
-                before = Some(this);
-                continue;
-            }
-            if let Some(before_it) = before_it {
-                before_it.next.set(next);
-                if next.is_none() {
-                    self.last = before
-                }
-                at.next.set(self.first.replace(this))
-            }
-            return self.nobody_comes();
+    /// These two are neighbours from now on. Without a `before`, `next` is the first of all, and without a `next`,
+    /// `before` is the last.
+    fn link(&mut self, before: Option<NonNull<Seat>>, next: Option<NonNull<Seat>>) {
+        match before {
+            // SAFETY: it is in the queue.
+            Some(before) => unsafe { before.as_ref() }.next.set(next),
+            None => self.first = next,
         }
-        false
+        match next {
+            // SAFETY: as above.
+            Some(next) => unsafe { next.as_ref() }.before.set(before),
+            None => self.last = before,
+        }
+    }
+    /// Between these two, which are neighbours, or at one end.
+    fn join(
+        &mut self,
+        before: Option<NonNull<Seat>>,
+        seat: NonNull<Seat>,
+        next: Option<NonNull<Seat>>,
+    ) {
+        self.link(before, Some(seat));
+        self.link(Some(seat), next)
+    }
+    /// It is the next to run, if it's here at all. Says whether a CPU has to look here for it that has a thread.
+    ///
+    /// Whoever ends a container calls this for each process in it, under the lock that every CPU wants. So it
+    /// doesn't look through the queue.
+    ///
+    /// # Safety
+    /// `seat` is that of a thread, which stays until this returns.
+    unsafe fn hurry(&mut self, seat: NonNull<Seat>) -> bool {
+        if self.first != Some(seat) {
+            // SAFETY: the caller's. Its CPU may change the rest of it just now, and these two are the queue's.
+            let this = unsafe { seat.as_ref() };
+            let Some(before) = this.before.get() else {
+                return false;
+            };
+            self.link(Some(before), this.next.get());
+            self.join(None, seat, self.first)
+        }
+        self.nobody_comes()
     }
     /// Then each CPU may have a program that never calls, and the first thread here would wait for that.
     fn nobody_comes(&self) -> bool {
@@ -472,6 +507,8 @@ impl RunQueue {
     }
     /// `more` is how many objects have enrolled on this CPU since it last slept, less those that it has granted or
     /// taken back.
+    ///
+    /// Bare: a count of objects that wait. One CPU alone may be below 0.
     fn sleep(&mut self, cpu: CpuId, wakes: Wakes, more: isize) -> Rest {
         if self.first.is_some() && !wrong!(SleepsBesideAThread) {
             return Rest::No;
@@ -560,8 +597,9 @@ impl Left {
     }
 }
 
-/// If others wait for a CPU, the running thread goes behind them. It must be on its way back to its program, so
-/// that whoever waits for something in the kernel never waits for a program too.
+/// If others wait for a CPU, the running thread goes behind them. It's on its way back to its program, or has nothing
+/// that others wait for (see [`Cx::give_way`](crate::Cx::give_way)). So whoever waits for something in the kernel
+/// never waits for a program too.
 ///
 /// There is one queue for all CPUs. So whoever this CPU has just made ready is in it, and if a CPU sleeps, that
 /// one has been woken for it. Then both look there, and each finds a thread.
@@ -652,23 +690,23 @@ unsafe fn ready<A: Arch>(seat: NonNull<Seat>, at: &mut At<'_, Drain>) {
 pub(crate) fn hurry<A: Arch>(seat: &Seat, at: &mut At<'_, MembersL>) {
     if !wrong!(KilledWaitsItsTurn) {
         let desk = Desk::<A>::here();
-        let looks = desk
-            .queue
-            .with(at, |queue, _| queue.hurry(NonNull::from(seat)));
+        let seat = NonNull::from(seat);
+        // SAFETY: we have it from the caller.
+        let looks = desk.queue.with(at, |queue, _| unsafe { queue.hurry(seat) });
         if looks && !wrong!(KillerForgetsWhoWaits) {
             desk.cpu.came.set(true)
         }
     }
 }
 
-/// A new thread's first turn. From here on it has a count on itself, which goes once it has left its
-/// stack for good.
-pub(crate) fn start<A: Arch>(
-    at: &mut At<'_, Drain>,
-    thread: Ref<Thread<Real<A>>>,
-    mut stack: KernelStack,
-) {
-    let saved = A::prepare_stack(&mut stack, begin::<A>, 0);
+/// A new thread will begin on this stack. If nobody ever starts it, the stack goes back with the thread.
+pub(crate) fn prepare<A: Arch>(seat: &Seat, mut stack: KernelStack) {
+    seat.saved.set(A::prepare_stack(&mut stack, begin::<A>, 0));
+    seat.stack.set(Some(stack))
+}
+/// Whoever calls this queues the thread. From here on it has a count on itself, which goes once it has left its stack
+/// for good.
+pub(crate) fn may_run<A: Arch>(thread: Ref<Thread<Real<A>>>) {
     let thread = thread.into_raw();
     // SAFETY: the count that we have just taken over.
     let seat = unsafe { thread.as_ref() }.seat();
@@ -676,16 +714,12 @@ pub(crate) fn start<A: Arch>(
         seat.state.replace(SeatState::Saved) == SeatState::Away && seat.thread.get().is_null(),
         "a thread was started twice",
     );
-    seat.saved.set(saved);
-    seat.stack.set(Some(stack));
-    seat.thread.set(thread.as_ptr().cast());
-    if !wrong!(NewThreadIsntQueued) {
-        // SAFETY: nobody has queued it before.
-        unsafe { ready::<A>(NonNull::from(seat), at) }
-    }
+    seat.thread.set(thread.as_ptr().cast())
 }
 
 /// The first thing on a new stack. The thread finds itself through this CPU.
+///
+/// Bare: what `switch` hands to every new stack. Nobody looks at it.
 extern "C" fn begin<A: Arch>(_: usize) -> ! {
     let seat = must(Desk::<A>::here().seat.get(), "nobody runs here");
     // SAFETY: the thread's count on itself keeps both, until this CPU has left the stack. The count stays in the
@@ -709,6 +743,8 @@ pub(crate) struct Desk<A: Arch> {
     /// It has woken, and takes the lock only to ask whether it may go on. Nobody else may have it during a check.
     asks: Cell<bool>,
     /// What this CPU's [`DrainList::enrolled`] was when the run queue last heard of it.
+    ///
+    /// Bare: a count of objects that wait. One CPU alone may be below 0.
     told: Cell<isize>,
     crash: &'static CrashRecord,
     /// Who runs here, unless this CPU is on its own stack.
@@ -810,6 +846,8 @@ impl<A: Arch> Desk<A> {
     }
     /// Returns once there is a thread to run: `again`, or the first in the queue. If there will never be one, it
     /// says how many objects wait, and no other CPU goes on. Only one CPU ever hears that.
+    ///
+    /// Bare: a count of objects that wait.
     fn next(
         &self,
         at: &mut At<'_, Drain>,
@@ -911,6 +949,8 @@ impl<A: Arch> Desk<A> {
     }
     /// All CPUs are idle, and none of the others goes on before [`Checker::end`]. This gives up if anybody should
     /// have gone on. In a checked build only, because it takes time for each thread.
+    ///
+    /// Bare: a count of objects that wait.
     fn look_at_everything(
         &self,
         at: &mut At<'_, Drain>,
@@ -956,6 +996,8 @@ impl<A: Arch> Desk<A> {
         self.name(0);
     }
     /// Who runs here, for the trace, and for whoever reads the wreckage.
+    ///
+    /// Bare until #4616: a thread's number, for the trace.
     fn name(&self, thread: u64) {
         self.cpu.thread.set(thread);
         if !wrong!(PanicHasNoThread) {
@@ -1055,27 +1097,31 @@ mod tests {
             all.iter().position(|one| next == NonNull::from(one))
         })
     }
-    /// From each place in a queue, and when it isn't there. Whoever comes after that is still the last.
+    /// Two of them, one after the other, from each place in a queue, and when one isn't there. Whoever comes after
+    /// that is still the last.
     #[test]
     fn a_killed_thread_is_the_next_to_run() {
-        for (killed, wanted) in [
-            (0, [0, 1, 2, 3]),
-            (1, [1, 0, 2, 3]),
-            (2, [2, 0, 1, 3]),
-            (3, [0, 1, 2, 3]),
-        ] {
+        for (one, other) in (0..4).flat_map(|one| (0..4).map(move |other| (one, other))) {
             let mut queue = RunQueue::new(1);
             let all = [CpuId(0); 4].map(seat);
             for one in &all[..3] {
                 put(&mut queue, one);
             }
-            let looks = queue.hurry(NonNull::from(&all[killed]));
-            assert_eq!(looks, killed < 3, "{killed} is in the queue");
+            let mut wanted = [0, 1, 2, 3];
+            for killed in [one, other] {
+                // SAFETY: as in `put`.
+                let looks = unsafe { queue.hurry(NonNull::from(&all[killed])) };
+                assert_eq!(looks, killed < 3, "{killed} is in the queue");
+                if killed < 3 {
+                    let place = wanted.iter().position(|n| *n == killed).unwrap();
+                    wanted[..=place].rotate_right(1)
+                }
+            }
             put(&mut queue, &all[3]);
             assert_eq!(
                 order(&mut queue, &all),
                 wanted.map(Some),
-                "{killed} was killed"
+                "{one} was killed, then {other}"
             );
         }
     }
@@ -1091,7 +1137,8 @@ mod tests {
         for one in &all {
             put(&mut queue, one);
         }
-        let looks = |queue: &mut RunQueue, n: usize| queue.hurry(NonNull::from(&all[n]));
+        // SAFETY: as in `put`.
+        let looks = |queue: &mut RunQueue, n: usize| unsafe { queue.hurry(NonNull::from(&all[n])) };
         assert!(!looks(&mut queue, 2), "two CPUs come");
         queue.take(CpuId(0));
         assert!(!looks(&mut queue, 1), "one CPU still comes");

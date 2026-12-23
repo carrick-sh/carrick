@@ -1,12 +1,15 @@
 # AGENTS.md
 
-Rules for this branch. It shares no history with `main`, and `main`'s rules
-don't apply here unless they are repeated below. [CHARTER.md](CHARTER.md) is the
-scope.
+Rules for this project. The older carrick is on the branch `old`. It shares no
+history with `main`, and its rules don't apply here unless they are repeated
+below. [CHARTER.md](CHARTER.md) is the scope.
+
+Until the switch, `main` was called `next`, and `old` was called `main`. Issues,
+commit messages and the dated documents in `docs/design` still say it that way.
 
 - **Clean room.** Never read GPL, LGPL or other copyleft source (Linux, glibc,
   QEMU, Wine). Check a licence before reading outside code.
-- **`main` is evidence, not a base.** Read its code, tests and issues for what
+- **`old` is evidence, not a base.** Read its code, tests and issues for what
   they teach. Copy code only for the leaf parts the charter names, through a
   reviewed import that says where it came from.
 - **One owner for every piece of state, and one waker for every wait.** "Not
@@ -25,7 +28,7 @@ scope.
 - **No speed-up without a measurement that asks for it.**
 - **Be honest about status.** This is an experiment. Never call it complete or
   production-ready.
-- **Never force-push this branch.** Land through reviewed PRs against it. An
+- **Never force-push `main`.** Land through reviewed PRs against it. An
   author's own agent never counts as the reviewer.
 - **A pull request never starts from another one.** Bring this branch in by
   merging. Never use `git stash`, `git add -A` or `--no-verify`.

@@ -21,6 +21,7 @@ carrick-hvf = { path = "crates/carrick-hvf" }
 carrick-kernel = { path = "crates/carrick-kernel" }
 carrick-kernel-linux = { path = "crates/carrick-kernel-linux" }
 carrick-kvm = { path = "crates/carrick-kvm" }
+carrick-ladder = { path = "crates/carrick-ladder" }
 carrick-linux = { path = "crates/carrick-linux" }
 carrick-linux-abi = { path = "crates/carrick-linux-abi" }
 carrick-machine = { path = "crates/carrick-machine" }

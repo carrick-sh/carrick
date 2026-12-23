@@ -1,22 +1,28 @@
 //! Copies to and from a program.
-use crate::{AccessError, Counted, Space, Sys};
-use carrick_arch::{Arch, UserVa};
+use crate::{AccessError, Space, Sys};
+use carrick_arch::{Access, Arch, PAGE, UserVa};
 use carrick_sync::{At, Current, MayWaitForever};
-use carrick_wire::{Racy, check, must, wrong};
+use carrick_wire::{Count, Racy, check, index, must, wrong};
 
 /// Bytes in the user half, or none at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UserRange {
     /// Not a [`UserVa`], because a range that is used up may end at the very top.
+    ///
+    /// Bare: an address that may be just behind the user half.
     start: u64,
+    /// Bare: a count of bytes.
     len: usize,
 }
 impl UserRange {
     /// `None` if any of it is outside the user half.
+    ///
+    /// Bare: an address and a count of bytes, and this makes the type of them.
     pub fn new(start: u64, len: usize) -> Option<UserRange> {
         let end = start.checked_add(len as u64)?;
         (end <= UserVa::END).then_some(UserRange { start, len })
     }
+    /// Bare: a count of bytes.
     pub fn len(self) -> usize {
         self.len
     }
@@ -24,6 +30,8 @@ impl UserRange {
         self.len == 0
     }
     /// The first `n` bytes, and the rest. `None` if there aren't that many.
+    ///
+    /// Bare: a count of bytes.
     pub fn split_at(self, n: usize) -> Option<(UserRange, UserRange)> {
         let rest = UserRange {
             start: self.start.checked_add(n as u64)?,
@@ -39,10 +47,8 @@ impl UserRange {
 pub struct Transfer<'s, S: Sys> {
     space: &'s Space<S>,
     left: UserRange,
+    /// Bare: a count of bytes.
     done: usize,
-    /// Taken before any lock, so that nothing inside one can run out of memory.
-    #[expect(dead_code, reason = "slice 2: a page that has to be made")]
-    spare: Option<Counted<S>>,
 }
 impl<'s, S: Sys> Transfer<'s, S> {
     pub fn new(space: &'s Space<S>, range: UserRange) -> Transfer<'s, S> {
@@ -50,9 +56,9 @@ impl<'s, S: Sys> Transfer<'s, S> {
             space,
             left: range,
             done: 0,
-            spare: None,
         }
     }
+    /// Bare: a count of bytes.
     pub fn left(&self) -> usize {
         self.left.len
     }
@@ -63,7 +69,7 @@ impl<'s, S: Sys> Transfer<'s, S> {
         me: &Current<'_, S>,
         from: &Racy<'_>,
     ) -> Result<(), AccessError> {
-        self.copy(at, me, from, |program, ours, len| {
+        self.copy(at, me, Access::Write, from, |program, ours, len| {
             // SAFETY: `copy` says so. The CPU's own copy needs no reference to either side.
             unsafe { S::A::write_user(program, ours, len) }
         })
@@ -75,23 +81,26 @@ impl<'s, S: Sys> Transfer<'s, S> {
         me: &Current<'_, S>,
         to: &Racy<'_>,
     ) -> Result<(), AccessError> {
-        self.copy(at, me, to, |program, ours, len| {
+        self.copy(at, me, Access::Read, to, |program, ours, len| {
             // SAFETY: as above.
             unsafe { S::A::read_user(ours, program, len) }
         })
     }
     /// `cpu` gets the program's address, ours and the length, and says how much it hasn't copied.
     ///
-    /// Somebody may be changing the mappings at that moment, and a new page isn't there yet. So the CPU tries
-    /// the rest once more while nobody can. Every page is there then, and what it still refuses is the
-    /// program's mistake.
+    /// It refuses where a page isn't there, or is still shared, or somebody is changing the mappings at that moment.
+    /// So that page is repaired, and the CPU copies up to its end while nobody can change it again. What can't be
+    /// repaired is the program's mistake.
     ///
     /// The program's address is in the active space, and all of the range is in the user half. Ours is
     /// valid for the length, and nobody has a reference to it.
+    ///
+    /// Bare: counts of bytes, as the CPU's own copy has them.
     fn copy<H: MayWaitForever>(
         &mut self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
+        access: Access,
         ours: &Racy<'_>,
         cpu: impl Fn(UserVa, *mut u8, usize) -> usize,
     ) -> Result<(), AccessError> {
@@ -101,26 +110,54 @@ impl<'s, S: Sys> Transfer<'s, S> {
         if !self.space.is_active() && !wrong!(CopiesIntoAnySpace) {
             todo!("slice 2: another program's memory")
         }
-        // An empty range may end where the user half does, and that is no program's address.
-        let Some(program) = UserVa::new(self.left.start) else {
-            return Ok(());
-        };
-        let ours = ours.as_ptr().as_ptr();
-        let mut copied = len - cpu(program, ours, len);
-        if copied < len && !wrong!(ACopyTriesOnce) {
-            let rest = UserVa::new(program.get() + copied as u64);
-            let rest = must(rest, "all of the range is in the user half");
-            let again = || cpu(rest, ours.wrapping_add(copied), len - copied);
-            copied = len - self.space.unchanged(at, me, again);
+        if len > 0 {
+            S::count(Count::Copy)
         }
+        let ours = ours.as_ptr().as_ptr();
+        // Only for a byte that it still has to copy. An empty range may end where the user half does.
+        let place = |done: usize| {
+            let at = UserVa::new(self.left.start + done as u64);
+            must(at, "all of the range is in the user half")
+        };
+        let copy = |done: usize, len: usize| len - cpu(place(done), ours.wrapping_add(done), len);
+        let mut copied = 0;
+        let end = loop {
+            if copied == len {
+                break Ok(());
+            }
+            copied += copy(copied, len - copied);
+            if copied == len {
+                break Ok(());
+            }
+            if wrong!(ACopyTriesOnce) {
+                break Err(AccessError::Fault { done: 0 });
+            }
+            let at_most = PAGE - index(place(copied).get() % PAGE as u64);
+            let piece = at_most.min(len - copied);
+            let held = || {
+                if wrong!(RepairLetsGoBeforeTheBytes) {
+                    0
+                } else {
+                    copy(copied, piece)
+                }
+            };
+            match self.space.with_page(at, me, place(copied), access, held) {
+                Ok(done) => {
+                    let whole = done == piece || wrong!(RepairLetsGoBeforeTheBytes);
+                    check(whole, "PAGE: a CPU refuses a page that is there");
+                    copied += done
+                }
+                Err(why) => break Err(why),
+            }
+        };
         if copied == len || !wrong!(CopyStartsAgain) {
             self.left.start += copied as u64;
         }
         self.left.len -= copied;
         self.done += copied;
-        if copied < len {
-            return Err(AccessError::Fault { done: self.done });
-        }
-        Ok(())
+        end.map_err(|why| match why {
+            AccessError::Fault { .. } => AccessError::Fault { done: self.done },
+            AccessError::Killed(_) | AccessError::NoMemory => why,
+        })
     }
 }
