@@ -144,4 +144,50 @@ carrick_wire::mistakes! {
     /// The last program has let go of a stream, and it's closed at once, with bytes still queued.
     ClosesBeforeTheBytes => ["carrick-ladder the_last_end_closes_after_the_bytes"
         says "the stream closed without its last bytes"];
+    /// The control thread asks for the next command only once a program has loaded, so a stuck one can't be killed.
+    /// Nobody waits for the host then, and that looks like the end of the machine.
+    AsksOnlyAfter => ["carrick-ladder a_stuck_load_can_be_killed"
+        says "LEAVE: the machine is over, and a program isn't"];
+    /// A program is killed while it loads, and the host hears what the personality has made of that.
+    LoadHidesTheKill => ["carrick-ladder a_stuck_load_can_be_killed" says "NotStarted(BadProgram)"];
+    /// There is no memory for a stream, and its number is lost.
+    IdLeaksOnFailure => ["carrick-ladder no_memory_for_a_launch_is_reported"
+        says "SLOT: the machine is over, and not every slot is back"];
+    /// A program is killed while it copies, and leaves without a word. Nobody else can write to that stream.
+    KilledWriterKeepsTheRoom => ["carrick-ladder a_killed_writer_leaves_its_room"
+        says "the child never got its turn"];
+    /// A thread waits for a CPU, and the program that an interrupt has stopped goes on.
+    ProgramKeepsItsCpu => ["carrick-ladder a_command_gets_a_cpu"
+        says "the kernel sleeps, and wants no command"];
+    /// The control thread goes behind all the programs that are ready.
+    CommandsWaitTheirTurn => ["carrick-ladder a_command_gets_a_cpu"
+        says "the kernel sleeps, and wants no command"];
+    /// A program is killed while it waits for a CPU, and it leaves when all before it have had theirs.
+    KilledWaitsItsTurn => ["carrick-ladder a_command_gets_a_cpu"
+        says "a command waits for programs that compute"];
+    /// The same, for a program that slept when it was killed.
+    KilledSleeperWaitsItsTurn => ["carrick-ladder a_command_gets_a_cpu"
+        says "a command waits for programs that compute"];
+    /// A kill comes for a job that is over, and the kernel stops.
+    FinishedJobIsAMistake => ["carrick-ladder a_kill_for_a_finished_job_is_no_mistake"
+        says "a kill for a job that isn't there"];
+    /// A job has news while another one's are on their way, and nobody hears of it.
+    SecondReportIsLost => ["carrick-ladder two_programs_that_end_at_once_are_both_reported"
+        says "of two, one after the other"];
+    /// Standard output and error are the same, and the host is asked to open them twice.
+    SameOfferOpensTwice => ["carrick-ladder the_same_offer_twice_is_one_stream" says "what it opens"];
+    /// A job waits until nobody can write to its streams any more, and not only its own program.
+    WaitsForTheLastEnd => ["carrick-ladder a_child_that_keeps_stdout_doesnt_hold_the_report"
+        says "its child is still there"];
+    /// A launch fails, and the control thread waits until the host has opened its streams.
+    WaitsForTheOpens => ["carrick-ladder a_failed_launch_holds_up_nobody" says "the first launch is stuck"];
+    /// `Stop` ends the first program, and forgets the others.
+    StopEndsOneProgram => ["carrick-ladder stop_ends_everything_and_halts"
+        says "LEAVE: the machine is over, and a program isn't"];
+    /// `Stop` has ended every program, and a new one still starts.
+    StartsBesideTheStop => ["carrick-ladder a_stop_beside_a_launch"
+        says "LEAVE: the machine is over, and a program isn't"];
+    /// A process is ended before it has a thread, and then the thread comes and never hears of it.
+    JoinsWhatHasEnded => ["carrick-ladder a_stop_before_a_child_has_a_thread"
+        says "LEAVE: the machine is over, and a program isn't"];
 }

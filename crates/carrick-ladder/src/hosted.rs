@@ -86,10 +86,20 @@ pub fn page(code: &[u8]) -> Vec<u8> {
 }
 /// The numbers of its offers for standard input, output and error. 0 is none.
 pub fn launch(host: &mut Host, job: u32, stdio: [u32; 3], code: &[u8]) {
+    launch_as(host, TOY, job, stdio, code)
+}
+/// For another personality than the toy's.
+pub fn launch_as(
+    host: &mut Host,
+    personality: PersonalityName,
+    job: u32,
+    stdio: [u32; 3],
+    code: &[u8],
+) {
     let command = Command {
         verb: Verb::Launch as u32,
         job: JobId(job),
-        personality: TOY,
+        personality,
         stdio: stdio.map(Offer),
         payload: code.len() as u32,
     };

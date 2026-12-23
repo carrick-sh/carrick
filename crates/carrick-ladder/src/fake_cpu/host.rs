@@ -133,9 +133,13 @@ impl Host {
     pub fn bells(&self) -> u64 {
         self.machine.power().inbox.bells
     }
+    /// How often each [`Count`] has happened, in its order. Exact while the kernel sleeps.
+    pub fn counts(&self) -> [u64; Count::ALL] {
+        counts(&self.machine.ram, self.machine.record())
+    }
     /// How many frames, objects and kernel stacks the kernel has now. Exact while it sleeps.
     pub fn out(&self) -> [u64; 3] {
-        let counts = counts(&self.machine.ram, self.machine.record());
+        let counts = self.counts();
         [
             (Count::FrameOut, Count::FrameBack),
             (Count::ObjectMade, Count::ObjectEnded),

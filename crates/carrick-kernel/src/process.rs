@@ -173,7 +173,8 @@ fn never_ran(why: StartError) -> End {
 
 impl<S: Sys> Kernel<S> {
     /// The only way to start a program that no program of its own kind started. Returns before the
-    /// program has loaded. Fails with [`StartError::Killed`] once the machine is to stop.
+    /// program has loaded. Fails with [`StartError::Killed`] once the machine is to stop. A program may still
+    /// hear of that, a moment before it is ended itself.
     pub fn launch(
         &'static self,
         at: &mut At<'_, Top>,

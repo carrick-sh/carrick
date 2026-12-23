@@ -8,11 +8,13 @@ use crate::{
     ThreadId,
     control::control,
     job::Job,
-    sched::{Desk, Real, RunQueue, give_way, start},
+    sched::{Desk, Real, RunQueue, give_way, hurry, start},
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE};
 use carrick_mem::{Memory, NoMemory, Pool, Ref, Sys};
-use carrick_sync::{At, CpuL, Current, Drain, Law, Level, Locked, ObjectL, SpinLock, Top};
+use carrick_sync::{
+    At, CpuL, Current, Drain, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
+};
 use carrick_wire::{
     BootRecord, CrashRecord, MAX_CPUS, SlotTable, StartError, check, index, must, wrong,
 };
@@ -103,11 +105,12 @@ pub struct Kernel<S: Sys> {
     pub(crate) jobs: Pool<Job<S>>,
     pub(crate) requests: &'static Requests<S>,
     last: Locked<LastId, ObjectL, S>,
-    /// These three are the scheduler's. A personality doesn't know which machine it runs on, and it launches
+    /// These four are the scheduler's. A personality doesn't know which machine it runs on, and it launches
     /// programs too.
     seat: fn() -> S::Seat,
     start: fn(&mut At<'_, Drain>, Ref<Thread<S>>, KernelStack),
     pub(crate) give_way: fn(&mut At<'_, Top>),
+    pub(crate) hurry: fn(&S::Seat, &mut At<'_, MembersL>),
 }
 /// `None` once the machine is to stop: then nobody gets a number any more.
 struct LastId(Option<u64>);
@@ -129,6 +132,7 @@ impl<A: Arch> Kernel<Real<A>> {
             seat: Seat::new,
             start: start::<A>,
             give_way: give_way::<A>,
+            hurry: hurry::<A>,
         };
         Real::<A>::memory().keep(at, kernel)
     }
