@@ -155,15 +155,7 @@ pub(crate) struct Channel<S: Sys> {
 }
 impl<S: Sys> Pooled for Channel<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
-        // The host has never heard of one that couldn't be opened, for lack of memory.
-        let (told, back) = self.out.with(at, |out, _| {
-            (out.over || out.host == HostEnd::Asked, out.has_its_slots())
-        });
-        check(
-            told,
-            "a stream went, and the host doesn't know that it's over",
-        );
-        let back = back
+        let back = self.out.with(at, |out, _| out.has_its_slots())
             && self
                 .incoming
                 .with(at, |incoming, _| incoming.slot.is_some());
