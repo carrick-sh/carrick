@@ -53,7 +53,7 @@ jobs:
   # What needs no guest to run.
   lint:
     needs: what
-    if: false
+    if: needs.what.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -75,7 +75,7 @@ jobs:
 
   checks:
     needs: what
-    if: false
+    if: needs.what.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -111,7 +111,7 @@ jobs:
   # Cargo runs one test program after the other, and the model in this crate alone takes up to three minutes.
   sync:
     needs: what
-    if: false
+    if: needs.what.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -124,7 +124,7 @@ jobs:
   # Plants each mistake that our crates list. The tests that it names must fail.
   mistakes:
     needs: what
-    if: false
+    if: needs.what.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -149,7 +149,7 @@ jobs:
   # Undefined behaviour that no ordinary run can see, in both of Miri's models of who may use what.
   miri:
     needs: what
-    if: false
+    if: needs.what.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -224,7 +224,7 @@ jobs:
   # Its page tables and its programs, in 4 orders. `a_copy_stops_at_a_hole` alone takes a third of the time.
   miri-programs:
     needs: what
-    if: false
+    if: needs.what.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -260,7 +260,7 @@ jobs:
   # take minutes for the table of slots alone, so they are off here. The job `miri` has them for the parts.
   miri-kernel:
     needs: what
-    if: false
+    if: needs.what.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -287,7 +287,7 @@ jobs:
   # These are independent of each other, so they run side by side. Each one has its own machine.
   miri-jobs:
     needs: what
-    if: false
+    if: needs.what.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -314,7 +314,7 @@ jobs:
   # Real Linux on real arm64: what its numbers are, and what it answers.
   native-arm64:
     needs: what
-    if: false
+    if: needs.what.outputs.code == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
