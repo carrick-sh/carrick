@@ -232,8 +232,14 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
     }
 
     /// The gate has taken it out of its queue, and hands over the result.
-    pub(crate) fn grant(&self, at: &mut At<'_, L>, got: T::Got) {
-        self.stage.hold(at, |stage, _| {
+    ///
+    /// Its errand may be on another CPU's list already. As soon as the node's own lock opens, that CPU
+    /// may run it, and free the object with the node, before we have returned. So this gets a pointer.
+    ///
+    /// # Safety
+    /// `this` was in the queue of a gate whose lock is held.
+    pub(crate) unsafe fn grant(this: *const Self, at: &mut At<'_, L>, got: T::Got) {
+        let grant = |stage: &mut Stage<T>, _: &mut At<'_, NodeL>| {
             let (count, listed) = match replace(stage, Stage::Free) {
                 Stage::Waiting(count) => (count, false),
                 Stage::Again(count) => (count, true),
@@ -246,23 +252,23 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
             if !listed || wrong!(ObjectLinkedTwice) {
                 // SAFETY: it is on no list, and the count keeps it valid until it has run. The
                 // pointer is to the whole node. Pushing doesn't sleep.
-                unsafe { P::drain_list(|list| list.push(NonNull::from(self).cast())) }
+                unsafe { P::drain_list(|list| list.push(NonNull::from(&*this).cast())) }
             }
-        })
+        };
+        // SAFETY: its count keeps it until the lock opens.
+        unsafe { Locked::hold_and_part(&raw const (*this).stage, at, grant) }
     }
 
     /// # Safety
     /// The errand of a node, which `grant` put on a list, now taken off it.
     unsafe fn run(errand: NonNull<Errand>, at: &mut At<'_, Drain>) {
-        // SAFETY: `grant` pushed a pointer to the whole node. A listed node holds a count, so it is
-        // still there.
-        let node = unsafe { errand.cast::<Self>().as_ref() };
+        let node = errand.cast::<Self>().as_ptr();
         #[cfg(test)]
         if wrong!(AnErrandFollowsItsGate) {
             // SAFETY: none. That's the mistake.
-            unsafe { &*node.place.home() }.hold(at, |_, _| ())
+            unsafe { &*(*node).place.home() }.hold(at, |_, _| ())
         }
-        let (count, got) = node.stage.hold(at, |stage, _| {
+        let look = |stage: &mut Stage<T>, _: &mut At<'_, NodeL>| {
             let (next, count, got) = match replace(stage, Stage::Free) {
                 Stage::Granted(count, got) => (Stage::Free, Some(count), Some(got)),
                 Stage::Withdrawn(count) => (Stage::Free, Some(count), None),
@@ -275,13 +281,17 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
             };
             *stage = next;
             (count, got)
-        });
+        };
+        // SAFETY: `grant` pushed a pointer to the whole node. A listed node holds a count, so it is
+        // still there. If it waits again, that count isn't ours, and it may go when the lock opens.
+        let (count, got) = unsafe { Locked::hold_and_part(&raw const (*node).stage, at, look) };
         // From here on, somebody else may grant the node, or take it away.
         if let Some(count) = count {
             #[cfg(test)]
             if wrong!(ClearsAfterGranted) {
                 count.spend(got.map(|got| (got, &mut *at)));
-                return node.stage.hold(at, |stage, _| {
+                // SAFETY: none. That's the mistake.
+                return unsafe { &(*node).stage }.hold(at, |stage, _| {
                     core::mem::forget(replace(stage, Stage::Free))
                 });
             }
