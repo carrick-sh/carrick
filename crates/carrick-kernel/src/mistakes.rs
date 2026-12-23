@@ -266,7 +266,7 @@ carrick_wire::mistakes! {
         says "passes, and should stop"];
     /// A job has news while another one's are on their way, and nobody hears of it.
     SecondReportIsLost => ["carrick-ladder two_programs_that_end_at_once_are_both_reported"
-        says "of two, one after the other"];
+        says "a job went before the host knew how its program ended"];
     /// Standard output and error are the same, and the host is asked to open them twice.
     SameOfferOpensTwice => ["carrick-ladder the_same_offer_twice_is_one_stream" says "which nobody offers"];
     /// A job waits until nobody can write to its streams any more, and not only its own program.

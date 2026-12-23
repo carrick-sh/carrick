@@ -379,7 +379,8 @@ fn a_cpu_wakes_just_as_the_last_one_goes_to_sleep() {
 /// A thread kills a program that is just about to end by itself. Whoever comes first, it ends once, and `quiet`
 /// sees that nothing is left of it.
 ///
-/// By turns, the kill comes first, then the program's own end, and then nobody knows.
+/// By turns, the kill comes first, then the program's own end, and then nobody knows. And by turns, it exits, or its
+/// load fails. A kill that comes first hides why a load fails, so there only an exit could still win.
 #[test]
 fn a_kill_meets_a_programs_own_end() {
     const ROUNDS: u32 = if cfg!(miri) { 6 } else { 3_000 };
@@ -391,6 +392,7 @@ fn a_kill_meets_a_programs_own_end() {
         how: How::OutOfMemory,
         code: 0,
     };
+    const FIRST: &str = "the first one to end it hasn't won";
     /// Which round the program is in, and up to which one it has been killed.
     static ROUND: AtomicU32 = AtomicU32::new(0);
     static KILLED_IN: AtomicU32 = AtomicU32::new(0);
@@ -409,7 +411,7 @@ fn a_kill_meets_a_programs_own_end() {
                 LATE[1 - n as usize % 2].store(0, Relaxed);
                 let process = row.launch(0);
                 if n % 3 == 1 {
-                    assert_eq!(row.end_of(&process), ITS_OWN)
+                    assert_eq!(row.end_of(&process), ITS_OWN, "{FIRST}")
                 } else {
                     meet(row.at, row.me);
                     late(0)
@@ -418,7 +420,7 @@ fn a_kill_meets_a_programs_own_end() {
                 KILLED_IN.store(n, Release);
                 let end = row.end_of(&process);
                 match n % 3 {
-                    0 => assert_eq!(end, KILLED, "the first one to end it hasn't won"),
+                    0 => assert_eq!(end, KILLED, "{FIRST}"),
                     1 => assert_eq!(end, ITS_OWN, "it has ended twice"),
                     _ if end == KILLED => ends[0] += 1,
                     _ if end == ITS_OWN => ends[1] += 1,
@@ -444,6 +446,10 @@ fn a_kill_meets_a_programs_own_end() {
                     meet(&mut cx.at, &cx.me);
                     late(1)
                 }
+            }
+            // Not in step with who is late.
+            if n % 4 >= 2 {
+                cx.end_process(ITS_OWN)
             }
             StartError::NoMemory
         },
