@@ -224,6 +224,20 @@ fn a_place_on_a_stack_is_good_for_one_return() {
         FakeCpu::boot(setup(1), main);
     })
 }
+#[test]
+fn a_stack_is_prepared_first() {
+    fn main(_: &'static BootRecord, _: CpuId) -> ! {
+        // SAFETY: nobody else asks for it.
+        let SavedSp(first) = FakeCpu::prepare_stack(&mut unsafe { stack(0) }, comes_back_once, 0);
+        // SAFETY: none. That's the mistake.
+        unsafe { run(SavedSp(first + 1)) };
+        unreachable!("it went on where nobody was")
+    }
+    let why = "a CPU switches to a stack that nobody prepared";
+    stops("a_stack_is_prepared_first", why, || {
+        FakeCpu::boot(setup(1), main);
+    })
+}
 /// CPU 0 has a thread for ever, and CPU 1 does `wrong` with its stack.
 fn beside_a_thread(wrong: impl FnOnce(SavedSp)) -> ! {
     static WHERE: AtomicUsize = AtomicUsize::new(0);

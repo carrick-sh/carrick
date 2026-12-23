@@ -184,7 +184,7 @@ unsafe extern "Rust" { fn kernel_main(record: &'static BootRecord, cpu: CpuId) -
 
 - `enter_user` saves and loads every user register, and *returns* the reason as a `Trap`. The spike's returns only when user code asks to leave.
 - `switch` and `prepare_stack` for kernel threads (`machine.md` 3).
-- `copy_user` and `user_u32`. A fault inside them jumps to the recovery point in a static table. A kernel fault anywhere else is fatal.
+- `read_user`, `write_user` and `user_u32`. A fault inside them jumps to the recovery point in a static table. A kernel fault anywhere else is fatal.
 - The kernel file brings its own first page tables, with all RAM and the image area visible at one fixed offset. The spike's host builds them.
 - **Turn interrupts on in the fault path before any lock.** The spike deadlocked without this.
 - `map_stack` (D4.3): the stack's pages in an area of their own, with nothing mapped below. Everything above its last table level exists at boot, so that every space's root shares it.
@@ -274,7 +274,7 @@ After 0.1 lands, 0.4, 0.5, 0.7 and 0.8 share no files. **Slice 0 ends** when eve
 | **1.0b** | The signatures that several pieces share, in both CPU layers too (#4433) | C | #4418 |
 | **1.0c** | The lints (#4434) | B | nothing |
 | **1.0e** | Planted mistakes: the one mechanism | C | 1.0a, 1.0b |
-| **1.0g** | A loom that skips no orders, checked with known answers (#4444) | D | nothing |
+| **1.0g** | A corrected loom, checked with known answers (#4444) | D | nothing |
 | **1.0f** | The gate checks itself, and `carrick-sync`'s mistakes move over | C | 1.0e, 1.0g |
 | **1.6a** | Test programs, and what real Linux says (#4428) | A | nothing |
 | **T1** | The loader's places, and one runner for every kernel file | A | 1.0a, 1.0b |
@@ -410,7 +410,7 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 
 - **`protect` can't wait:** the toy writes its code into a page and then makes it runnable. It calls `publish_code` first if the pages become executable, writes each entry once with its new rights, and flushes once if any entry that was there has changed.
 - **A right that is only added needs that flush, too.** A CPU may still have the weaker entry, and would refuse what the tables allow. Both makers say so: Intel's manual (SDM Vol. 3, 5.10.4.3, "a spurious page-fault exception"), and Arm's guide to memory management (101811, section 8), which names "from read-only to read-write" among the changes that need an invalidate. Only an entry that was absent needs none. In this slice such a fault would end an innocent program.
-- **A new entry has to be published.** On arm64 the CPU may not see its own new entry before a barrier. `enter_user` has one, but `copy_user` has none, and the toy's `load` maps a page and writes to it at once. A refused copy would end an innocent program. So `Space::new` and `map` call `publish_entries` before they let go of their lock. `Tables` remembers in test builds that something was written, and stops if the lock opens first. Then `enter_user` no longer needs its own barrier, once `carrick-bare` publishes too, in its own `map` and in `replace` in `guest/faults.rs`. Without that, `the_fault_path_answers_a_flush` could see a second fault on arm64 after the repair.
+- **A new entry has to be published.** On arm64 the CPU may not see its own new entry before a barrier. `enter_user` has one, but a copy has none, and the toy's `load` maps a page and writes to it at once. A refused copy would end an innocent program. So `Space::new` and `map` call `publish_entries` before they let go of their lock. `Tables` remembers in test builds that something was written, and stops if the lock opens first. Then `enter_user` no longer needs its own barrier, once `carrick-bare` publishes too, in its own `map` and in `replace` in `guest/faults.rs`. Without that, `the_fault_path_answers_a_flush` could see a second fault on arm64 after the repair.
 - **Nothing is allocated under a spinlock.** `map` counts the tables that it can need at most, and takes them first. What is left over goes back.
 - **Private pages in two levels:** a frame of 512 slots for each 2 MiB, and an array that names those frames. In one long array, 64 MiB would need 32 free frames side by side.
 - **A `Transfer` is the CPU's own copy, and nothing else.** Every page is there already, and `protect` has flushed. So what the CPU refuses is the program's mistake. Copying into a space that isn't active on this CPU, and trying again after a repair, stay `todo!("slice 2")`.
@@ -423,12 +423,28 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 
 **It needs only T3a.** Its programs are a test personality's that never leaves `load`: there it has a thread, a process, a `Cx` and an empty space, waits, and hands on a token. I compiled that for both real CPUs.
 
-*It has* `Home` and the boot in its order, the ground, `panicked`, `count` and `trace`; the scheduler with its run queue, `switch_away`, `queue`, `nudge` and idle; `launch`, `loaded`, `closed` and the phases. *Later, in 1.2a:* the idle check and all it asks, who may leave idle meanwhile, and the hosted tests. A thread that returns from `load` with its program still to run meets `todo!("T4b")`.
+*It has* `Home` and the boot in its order, the ground, `panicked`, `count` and `trace`; the scheduler with its run queue, `switch_away`, `queue` and idle; `launch`, `loaded`, `closed` and the phases. *Later, in 1.2a:* the idle check and all it asks, who may leave idle meanwhile, and the hosted tests. *Later, in 1.2b:* `nudge`. A thread that returns from `load` with its program still to run meets `todo!("T4b")`.
 
-- **`nudge` is `Arch::wake` on the thread's CPU, and has to find the right one.** The thread may be changing its CPU at that moment. `carrick-sync` sets the word to `Running` with acquire only, so whoever reads the word may still read the old CPU in the seat. So the scheduler writes the seat's CPU, then a full fence, and only then can the thread look at its alerts. `nudge` starts with a full fence, then reads the CPU. Then either `nudge` finds the new CPU, or the thread finds the alert.
+- **Each CPU has a stack of its own, with one loop on it.** A thread that leaves switches to that stack, whether it goes to sleep or ends. The loop parks it or gives back its stack, drains, looks at the clock, and takes the next thread. So nobody runs on the stack of a thread that has gone, and a new thread owes nobody anything.
+- **The scheduler's seat owns the thread's stack,** from the moment the thread is started until it has left it. So a launch that fails can't lose one.
+- **`run_with` takes a second function, `Quiet`.** It is called once, when every CPU sleeps, no thread is queued and no alarm is set. Nothing is half done then, so every count is exact, and a thread that nobody woke shows at once. `run`'s own stops the machine and says so. **T6 has to change that:** from then on the host may still wake somebody.
 - **x86-64's `wake` needs #4455 first.** Every wake of an idle CPU rests on it.
 
-*Tests, on both real machines, with two CPUs, through `run_with`:* `two_threads_pass_a_token` (a million times), `each_cpu_ran_a_thread`, `a_load_that_fails_ends_the_process`, `a_panic_is_recorded`, `nothing_is_left_after_a_program` (frames, objects and stacks, by their counts). *Planted:* `QueueDoesntWake`, `StackNotGivenBack`. *It checks itself:* a thread is on the run queue once, and has been saved.
+*Tests, on both real machines, with two CPUs, through `run_with`:*
+
+| Row | Planted |
+|---|---|
+| `two_threads_pass_a_token`, a million times. Half of them against a thread that never sleeps. It aims at the moment when the other goes to sleep, and the row counts on which side it came. Between two that sleep, one CPU does nearly all of it | `QueueDoesntWake`, `ParksOnItsOwnStack` |
+| `each_cpu_ran_a_thread`. Two threads each stay on their CPU until they have seen the other. Every row starts with that | – |
+| `a_load_that_fails_ends_the_process` | `FailedLoadStaysOpen` |
+| `a_launch_without_memory`, at every place where one can fail | – |
+| `a_panic_is_recorded` | `PanicHasNoThread` |
+| `nothing_is_left_after_a_program`: frames, objects and stacks, by their counts. Every row ends with that | `StackNotGivenBack` |
+| `an_idle_cpu_keeps_no_space`. A program sleeps on a CPU, and goes on elsewhere | `IdleKeepsItsSpace` |
+| `a_wait_ends_in_time_on_an_idle_cpu`, a thread's and an object's | `IdleForgetsTheAlarm`, `IdleSleepsOnErrands` |
+| `an_earlier_time_moves_the_alarm`. The CPU has slept with its alarm set for later | `KeepsTheLaterAlarm` |
+
+*Hosted:* the run queue by itself. *Planted:* `SleepsBesideAThread`. *It checks itself:* a thread parks only once its CPU is off its stack. It is on the run queue once, and has been saved.
 
 ### T4b User mode, and the toy (C)
 
@@ -855,7 +871,7 @@ pub struct FakeRegs { pub pc: u64, pub sp: u64, pub call: [u64; 3], pub turns: u
 - **A kernel stack is a host thread that never ends.** `switch` gives the CPU to the other one and parks this one. When `prepare_stack` gets a stack for the second time, its host thread is still parked in its last `switch`, and starts the new life from there. So its host stack grows a little with each life. Give it 64 MiB of address space, and stop with a clear word before it runs out.
 - **`map_stack`** gives 16 KiB from an area beside RAM. The host thread doesn't run on it, so nothing wears the pattern off but the test that wants to.
 - **A user program is a list of `Step`s** of three words each. A first word below 2⁶³ is a system call, and the numbers above are the CPU's own. `enter_user` looks at `pending` first. Then it reads the next step through the tables, from a page that must be executable, else it's a `PageFault` or `OutOfReach`. `Load` and `Store` fault as an instruction would. A step that isn't one is `Undefined`.
-- **`copy_user` and `user_u32`** need `Rights::write` to write, and stop at the first byte that is refused.
+- **`write_user` and `user_u32`** need `Rights::write` to write, and stop at the first byte that is refused.
 
 ### 1.1b and 1.1e `carrick-mem`
 
@@ -879,23 +895,24 @@ T3a and T3b say what the first cut has. **1.1b** finishes `ref_`, `heap`, `frame
 
 ## 1.2a and 1.2b Threads and processes (C)
 
-T4a and T4b have the kernel that runs programs. **1.2a** adds the idle check and all that it asks: `idle`, `audit`, and how a CPU leaves idle, in `sched`. It also tests the scheduler, `launch`, `closed` and the phases on the fake CPU. Its programs are a test personality's that never leaves `load`: there it has a `Cx`, waits, and hands on a token. I built such a test against the stubs. **1.2b** adds kills and other attentions, in `thread`, and the two rows about a thread that changes its CPU.
+T4a and T4b have the kernel that runs programs. **1.2a** adds the idle check and all that it asks: `idle`, `audit`, and how a CPU leaves idle, in `sched`. It also tests the scheduler, `launch`, `closed` and the phases on the fake CPU. Its programs are a test personality's that never leaves `load`: there it has a `Cx`, waits, and hands on a token. I built such a test against the stubs. **1.2b** adds kills and other attentions, in `thread`, with `nudge` in `sched`, and the two rows about a thread that changes its CPU. It also lets a CPU that runs a program hear its own clock. In T4a only an idle one does.
 
 *Files in `carrick-kernel`:* `thread`, `sched`, `process`, `idle`, `audit`, `trace`, and a new `panic`. Also `carrick-ladder/src/toy.rs`, and the test kernels in `carrick-ladder/kernel/`. *Detail:* `core.md` 3.8, 7.1, 7.2 and 9.
 
 ```rust
 pub fn run<A: Arch>(record: &'static BootRecord, cpu: CpuId, kinds: Add<A>) -> !;            // it was generic over `S`, but only `Real` can find its kernel
 type Add<A> = fn(&mut Kinds<Real<A>>, &mut At<'_, Top>) -> Result<(), NoMemory>;
-/// `first` takes the control thread's place, for tests. `run` is this with `control`
-#[doc(hidden)] pub fn run_with<A: Arch>(record: &'static BootRecord, cpu: CpuId, kinds: Add<A>, first: First<A>) -> !;
-type First<A> = fn(&mut At<'_, Top>, &Current<'_, Real<A>>, &'static Kernel<Real<A>>) -> !;
+/// `first` takes the control thread's place, for tests. `run` is this with `control`. `quiet` is T4a's
+#[doc(hidden)] pub fn run_with<A: Arch>(record: &'static BootRecord, cpu: CpuId, kinds: Add<A>, first: First<A>, quiet: Quiet<A>) -> !;
+type First<A> = fn(&mut At<'_, Top>, &Current<'_, Real<A>>, &'static Kernel<Real<A>>);       // when it returns, the thread ends
+type Quiet<A> = fn(&mut AllIdle<'_, Real<A>>) -> !;
 pub fn panicked<A: Arch>(record: &'static BootRecord, info: &PanicInfo<'_>) -> !;            // panic.rs. For the kernel file's panic handler
-pub struct Thread<S: Sys> { id: ThreadId, word: Word<S>, stack: Option<KernelStack>, program: Option<Program<S>> }   // the control thread has no program
+pub struct Thread<S: Sys> { id: ThreadId, word: Word<S>, program: Option<Program<S>>, /* and how it begins */ }   // the control thread has no program. The stack is in the word's seat
 struct Program<S: Sys> { process: Ref<Process<S>>, role: Ref<dyn ThreadRole<S>> }            // a `Cx` borrows one, so only programs have a `Cx`
 enum MembersWant { Loaded, Sole(ThreadId), Closed }                                          // `Loaded` is new: how the load went
 impl<S: Sys> Process<S> { pub fn loaded(&self, at: &mut At<'_, Top>, me: &Current<'_, S>, until: Until) -> Result<Result<(), StartError>, Ended>; }
-pub struct Kernel<S: Sys> { ground: Ground<S>, kinds: Kinds<S>, threads: Pool<Thread<S>>, processes: Pool<Process<S>> }
-struct Home<A: Arch> { ready: AtomicU32, /* then, each written once: memory, lock, requests, ground, kernel, one `ThisCpu` for each CPU, and `Owners` */ }
+pub struct Kernel<S: Sys> { kinds: Kinds<S>, threads: Pool<Thread<S>>, processes: Pool<Process<S>>, /* and the scheduler's functions that start a thread: who launches a program doesn't know the machine */ }
+struct Home<A: Arch> { ready: AtomicU32, /* then, each written once: memory, lock, `Owners`, requests, the run queue, kernel, and for each CPU a `ThisCpu` with what the scheduler keeps beside it */ }
 ```
 
 - **Where the kernel lives.** `Home` is at `free_base`, and every CPU computes that address. `Memory` starts behind it. No writable static, and nothing to pass from CPU to CPU.
@@ -903,12 +920,13 @@ struct Home<A: Arch> { ready: AtomicU32, /* then, each written once: memory, loc
 - **`S::memory()`, the lock and `count`** find the `Ground` through `CpuHead::kernel`, with no token. It's the same on every CPU, so it doesn't matter if the thread moves meanwhile.
 - **`panicked`** finds this CPU's crash record through `Arch::window`, writes the text and then its length, and halts with `FATAL`. It works before the kernel exists, because it needs only the boot record. The leaf's own `crash.rs` stays private: it is for faults.
 - **The scheduler writes the thread's number into the crash record at every switch.**
+- **`nudge` is `Arch::wake` on the thread's CPU, and has to find the right one.** The thread may be changing its CPU at that moment. `carrick-sync` sets the word to `Running` with acquire only, so whoever reads the word may still read the old CPU in the seat. So the scheduler writes the seat's CPU, then a full fence, and only then can the thread look at its alerts. `nudge` starts with a full fence, then reads the CPU. Then either `nudge` finds the new CPU, or the thread finds the alert.
 - **The phase table** of `core.md` 7.1, without its `Narrowing` rows.
 - **The idle check** runs `Word::check` on every thread, `Gate::check` on the nodes of every channel and job, each process's `audit`, and `Memory::check`. It compares `stack_use` on every CPU. It adds up `enrolled` over all CPUs. If that isn't the number of nodes it checked, it says so.
 - **Nobody leaves idle while the check runs.** A CPU that leaves takes itself off the count, then looks whether a check has begun. The checker says that it has begun, then looks at the count. Each step is followed by the full fence, as in the ring. It is written over the ring's small trait and gets a loom model with `carrick-model`, because two such steps in the wrong order are the oldest mistake there is.
 - **The toy gets a fourth call, `PASS = 4`,** with no arguments. It waits for the token, hands it on, and answers with how often it has been handed on in all, this time included. Whoever handed it on last has to let somebody else go first. 1.6a's `toy_token` calls it until the answer is at least 1,000,000, and then exits with 0. An answer from `u64::MAX - 4` up is a `Refusal`, and it exits with 1.
 - **`ToyRegs` for real CPUs:** x86-64 has the call in `rax`, its arguments in `rdi` and `rsi`, and the answer in `rax`. arm64 has `x8`, `x0` and `x1`, and answers in `x0`.
-- **T4a's and T4b's rows** are a kernel file of their own, `kernel/rows.rs`, with the toy from T4b on. Its `first` launches the programs of one row, waits for them and halts. It needs no requests, so `carrick-bare`'s runner starts it. T6's `kernel-test` is an ordinary kernel with a control thread, which `carrick` starts.
+- **T4a's and T4b's rows** are a kernel file of their own, `kernel/rows.rs`, with the toy from T4b on. Its `first` launches the programs of one row and waits for them, and its `quiet` compares the counts and halts. It needs no requests, so `carrick-bare`'s runner starts it. T6's `kernel-test` is an ordinary kernel with a control thread, which `carrick` starts.
 - **A thread must be whole on the next CPU.** Parking releases what `switch` saved, and claiming acquires it. The storm of 0.8 can't see that release go missing, because the host's own park and unpark hide it, and x86-64 hides it too. So one row runs on the m4: a thread keeps numbers of this round on its kernel stack and in its saved registers, sleeps, and checks them on the other CPU. **Its control is a planted mistake** that `carrick-sync` has already, `ParkRelaxed`, with this row as one more test and `only_on "aarch64"`. It must fail on the m4. If it never does, the row proves nothing: say so, and call the architect.
 
 *Tests, on both real machines:* `a_token_aimed_at_the_idle_gap` (T4a's million, now with a delay that sweeps over the moment when a CPU goes idle) and `a_thread_is_whole_on_the_next_cpu`. *Hosted:* the same token, `a_thread_that_moves_still_hears_a_kill` (1.2b, loom, over the same small trait; planted: `NudgeWithoutFence`), `nobody_leaves_idle_during_the_check` (loom; planted: `ChecksThenSays`, `LeavesThenLooks` without the fence), `the_idle_check_names_a_lost_wake` (one is planted), `the_idle_check_counts_every_object`, `a_thread_never_runs_before_it_is_saved`, `nothing_left_after_exit`, `the_first_to_end_a_process_wins`, `a_load_that_fails_ends_the_process`, `a_panic_before_the_kernel_exists_is_recorded`, `a_deep_kernel_stack_is_a_finding`, `a_pool_whose_counts_dont_add_up_is_a_finding`.
@@ -1003,7 +1021,7 @@ pub fn drain_here<S: Sys>(at: &mut At<'_, Drain>);                   // the whol
 | `TrueIsIgnored`: nobody interrupts | `a_cpu_goes_to_sleep_as_a_reply_comes` |
 | `LooksThenClears`: drains, then clears `HOST` | `a_cpu_clears_its_interrupt_as_a_reply_comes` |
 
-It runs on 1.0g's copy of loom, whose known answers cover the shape of this ring: a load, then a store to the same number. Loom handles the full fence exactly, and treats `SeqCst` loads and stores as acquire and release. It doesn't try load buffering. Say so in the result.
+It runs on 1.0g's copy of loom, whose known answers cover the shape of this ring: a load, then a store to the same number. The full fence does what the C++ standard says, and `SeqCst` loads and stores count as acquire and release. It doesn't try load buffering, nor what a `yield_now` hides (`third_party/loom/WHAT_WE_CHANGED.md`). Say so in the result.
 
 *More tests:* T2's `every_malformed_slot_is_refused` tries each operation and each spare word. *1.3e's:* `more_than_the_window_is_refused`, `a_dead_cpu_shows_its_registers`.
 
@@ -1400,7 +1418,7 @@ The `#![expect]` goes, but for the casts and `indexing_slicing`: an instruction'
 | A free run was recognised by its own bytes, which a program can write | The frame table says it: T3a |
 | A large mapping needed many free frames side by side | Two levels of `PageSlot`s: T3b |
 | loom skips orders | 1.0g, and what the documents claimed is corrected |
-| `nudge` didn't say what the other CPU then sees, and the model hid it | D4.3 has the promise of every such call. Two needed code as well: `publish_entries` (T3b), and the fences in `nudge` (T4a) |
+| `nudge` didn't say what the other CPU then sees, and the model hid it | D4.3 has the promise of every such call. Two needed code as well: `publish_entries` (T3b), and the fences in `nudge` (1.2b, with the model that can see them) |
 
 **And what compiling it found,** which nobody had seen: `Requests` had to allocate before there was any memory to find, so there is `Ground` now. `on_stop` couldn't ask a dead CPU for its registers. No lint sees a constant index into a fixed array of bytes, so the x86-64 vector state needs a type. And half of all lint findings were `unreachable_pub`, without one mistake among them.
 

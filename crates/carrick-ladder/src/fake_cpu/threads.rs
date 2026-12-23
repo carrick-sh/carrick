@@ -4,43 +4,49 @@
 //! gives the CPU to the host thread that it names, and waits until this one gets a CPU again. If the
 //! stack is prepared for another thread, its host thread is still waiting in the last one's `switch`, and
 //! starts the new life from there.
+//!
+//! **A switch orders nothing by itself,** as on a real CPU. Whoever goes on sees what the CPU did that
+//! switched to it. That one must have been told where the thread was left, and by the kernel. If the kernel
+//! forgets an order there, Miri reports a race for [`HostThread::left`].
 use super::{FakeCpu, HERE, Machine, Setup, here, machine};
 use carrick_arch::*;
 use carrick_machine::{CpuCount, HostFacts, KernelFile, Start};
 use carrick_wire::{BootRecord, wrong};
 use std::{
-    cell::Cell,
+    cell::{Cell, UnsafeCell},
     num::NonZeroU64,
     ptr,
-    sync::{Condvar, Mutex, MutexGuard},
-    thread,
+    sync::{
+        OnceLock,
+        atomic::{
+            AtomicU32, AtomicUsize,
+            Ordering::{Acquire, Relaxed, Release},
+        },
+    },
+    thread::{self, Thread},
 };
 
-#[derive(Default)]
-pub(super) struct Threads(Mutex<Vec<&'static HostThread>>);
+/// One for each stack, and one for what each CPU does first. That has none.
+pub(super) struct Threads(Vec<HostThread>);
 struct HostThread {
-    number: usize,
-    /// Where its kernel stack begins. A CPU's first thread has none.
-    stack: Option<usize>,
-    now: Mutex<Now>,
-    goes_on: Condvar,
+    /// Goes up when a CPU leaves it, and when one comes. So a CPU has it while this is even, and a
+    /// [`SavedSp`] is good for one return. It is relaxed, and tells nobody anything else.
+    turns: AtomicUsize,
+    /// What a CPU finds when it comes: a new life, or the end of its own `switch`. That's plain memory, as
+    /// the registers on a real stack are.
+    left: UnsafeCell<Option<Life>>,
+    /// The CPU that has come.
+    given: AtomicU32,
+    host: OnceLock<Thread>,
 }
-struct Now {
-    /// How often it was saved. A [`SavedSp`] is good for one return, so each has another number.
-    saves: usize,
-    state: State,
-}
-enum State {
-    OnACpu,
-    /// Whoever switches to it starts a new life, or comes back from its own `switch`.
-    Saved(Option<Life>),
-    Given(CpuId, Option<Life>),
-}
+// SAFETY: whoever moves `turns` on has `left` until the next one does.
+unsafe impl Sync for HostThread {}
 #[derive(Clone, Copy)]
 struct Life {
     entry: extern "C" fn(usize) -> !,
     arg: usize,
 }
+const NOBODY: u32 = u32::MAX;
 
 /// Address space for a host thread. Each life leaves something there, because nothing ever returns.
 const ROOM: usize = 64 << 20;
@@ -48,61 +54,63 @@ const ROOM: usize = 64 << 20;
 const ENOUGH: usize = 2 << 20;
 
 std::thread_local! {
-    static ME: Cell<Option<&'static HostThread>> = const { Cell::new(None) };
+    static ME: Cell<Option<usize>> = const { Cell::new(None) };
     /// Where this host thread's stack begins.
     static TOP: Cell<usize> = const { Cell::new(0) };
 }
 
 impl Threads {
-    fn all(&self) -> MutexGuard<'_, Vec<&'static HostThread>> {
-        self.0.lock().expect("a panic ends the process")
-    }
-    fn add(&self, stack: Option<usize>, state: State) -> &'static HostThread {
-        let mut all = self.all();
-        let new: &HostThread = Box::leak(Box::new(HostThread {
-            number: all.len() + 1,
-            stack,
-            now: Mutex::new(Now { saves: 0, state }),
-            goes_on: Condvar::new(),
-        }));
-        all.push(new);
-        new
+    pub(super) fn new(cpus: u32) -> Threads {
+        let one = |_| HostThread {
+            turns: AtomicUsize::new(0),
+            left: UnsafeCell::new(None),
+            given: AtomicU32::new(NOBODY),
+            host: OnceLock::new(),
+        };
+        Threads((0..FakeCpu::STACKS + cpus as usize).map(one).collect())
     }
 }
 impl HostThread {
-    fn now(&self) -> MutexGuard<'_, Now> {
-        self.now.lock().expect("a panic ends the process")
-    }
     /// From here on somebody may switch to it.
-    fn save(&self, life: Option<Life>) -> SavedSp {
-        let mut now = self.now();
-        now.saves += 1;
-        now.state = State::Saved(life);
-        SavedSp(now.saves << 32 | self.number)
+    ///
+    /// # Safety
+    /// It's the caller's own, or nobody is on it.
+    unsafe fn leave(&self, number: usize, life: Option<Life>) -> SavedSp {
+        // SAFETY: the caller's.
+        unsafe { *self.left.get() = life };
+        // The next odd number.
+        let turn = (self.turns.load(Relaxed) + 1) | 1;
+        self.turns.store(turn, Relaxed);
+        SavedSp(turn << 32 | number)
     }
     /// The machine stops if that isn't where the thread was left, as a real CPU would run into nonsense.
-    fn give(&self, saved: SavedSp, cpu: CpuId) {
-        let mut now = self.now();
-        let State::Saved(life) = now.state else {
-            panic!("a CPU switches to a stack that another one is on")
-        };
-        let same = saved.0 >> 32 == now.saves;
-        assert!(same, "a CPU switches to where a thread was before");
-        now.state = State::Given(cpu, life);
-        self.goes_on.notify_one()
+    fn come(&self, saved: SavedSp, cpu: CpuId) {
+        let turn = saved.0 >> 32;
+        let is = self
+            .turns
+            .compare_exchange(turn, turn + 1, Relaxed, Relaxed);
+        match is {
+            Ok(_) => {}
+            Err(0) => panic!("a CPU switches to a stack that nobody prepared"),
+            Err(is) if is % 2 == 0 => panic!("a CPU switches to a stack that another one is on"),
+            Err(_) => panic!("a CPU switches to where a thread was before"),
+        }
+        // SAFETY: ours since the exchange. A real CPU takes its registers from the stack here.
+        let _registers = unsafe { *self.left.get() };
+        self.given.store(cpu.0, Release);
+        self.host.get().expect("it was prepared").unpark()
     }
     /// Waits for a CPU. Returns to whoever switched away, or never, if this is a new life.
     fn go_on(&self) {
-        let waits = |now: &mut Now| !matches!(now.state, State::Given(..));
-        let now = self.goes_on.wait_while(self.now(), waits);
-        let mut now = now.expect("a panic ends the process");
-        let State::Given(cpu, life) = now.state else {
-            unreachable!("we have just waited for it")
+        let cpu = loop {
+            match self.given.swap(NOBODY, Acquire) {
+                NOBODY => thread::park(),
+                cpu => break CpuId(cpu),
+            }
         };
-        now.state = State::OnACpu;
-        drop(now);
         HERE.set(Some(cpu));
-        if let Some(Life { entry, arg }) = life {
+        // SAFETY: the CPU has it, and we have the CPU.
+        if let Some(Life { entry, arg }) = unsafe { *self.left.get() } {
             let used = TOP.get().abs_diff(top());
             let enough = cfg!(miri) || used + ENOUGH < ROOM;
             assert!(
@@ -122,19 +130,21 @@ fn top() -> usize {
 /// # Safety
 /// As [`Arch::switch`].
 pub(super) unsafe fn switch(from: *mut SavedSp, to: SavedSp) {
-    let machine = machine();
-    let me = ME.get().unwrap_or_else(|| {
-        let new = machine.threads.add(None, State::OnACpu);
-        ME.set(Some(new));
-        new
-    });
+    let all = &machine().threads.0;
     let cpu = here();
-    let to_whom = to.0 as u32 as usize;
-    let next = machine.threads.all().get(to_whom.wrapping_sub(1)).copied();
+    let number = ME.get().unwrap_or_else(|| {
+        let mine = FakeCpu::STACKS + cpu.0 as usize;
+        let first = all[mine].host.set(thread::current()).is_ok();
+        assert!(first, "a CPU has two threads without a stack");
+        ME.set(Some(mine));
+        mine
+    });
+    let me = &all[number];
+    let next = all.get(to.0 as u32 as usize).filter(|_| to.0 >> 32 != 0);
     let next = next.expect("a CPU switches to a stack that nobody prepared");
-    // SAFETY: the caller's. Whoever has the CPU next says when somebody may read it.
-    unsafe { from.write(me.save(None)) };
-    next.give(to, cpu);
+    // SAFETY: it's ours. The rest is the caller's: whoever has the CPU next says when somebody may read it.
+    unsafe { from.write(me.leave(number, None)) };
+    next.come(to, cpu);
     HERE.set(None);
     me.go_on();
     if wrong!(AThreadKeepsItsCpu) {
@@ -146,30 +156,29 @@ pub(super) fn prepare_stack(
     entry: extern "C" fn(usize) -> !,
     arg: usize,
 ) -> SavedSp {
-    let life = Some(Life { entry, arg });
-    let threads = &machine().threads;
-    let stack = Some(s.lowest().addr().get());
-    let old = threads.all().iter().find(|old| old.stack == stack).copied();
-    if let Some(old) = old {
-        let left = matches!(old.now().state, State::Saved(_));
-        assert!(
-            left,
-            "somebody is still on the stack that a new thread gets"
-        );
-        return old.save(if wrong!(TheOldLifeGoesOn) { None } else { life });
-    }
-    let new = threads.add(stack, State::Saved(None));
-    let saved = new.save(life);
-    let run = move || {
-        ME.set(Some(new));
-        TOP.set(top());
-        new.go_on();
-        unreachable!("a new thread begins with a life")
-    };
-    let name = format!("stack {}", new.number);
-    let host = thread::Builder::new().name(name).stack_size(ROOM);
-    host.spawn(run).expect("a host thread for each stack");
-    saved
+    let first = FakeCpu::stack_at(0).addr().get();
+    let number = (s.lowest().addr().get() - first) / (2 * KernelStack::LEN);
+    let one = &machine().threads.0[number];
+    let turns = one.turns.load(Relaxed);
+    assert!(
+        turns == 0 || turns % 2 == 1,
+        "somebody is still on the stack that a new thread gets"
+    );
+    one.host.get_or_init(|| {
+        let run = move || {
+            ME.set(Some(number));
+            TOP.set(top());
+            one.go_on();
+            unreachable!("a new thread begins with a life")
+        };
+        let new = thread::Builder::new().name(format!("stack {number}"));
+        let new = new.stack_size(ROOM).spawn(run);
+        new.expect("a host thread for each stack").thread().clone()
+    });
+    let life = Life { entry, arg };
+    let old = turns != 0 && wrong!(TheOldLifeGoesOn);
+    // SAFETY: nobody is on it, and `s` says that nobody else prepares it.
+    unsafe { one.leave(number, (!old).then_some(life)) }
 }
 
 impl FakeCpu {
@@ -209,7 +218,7 @@ impl FakeCpu {
             new.spawn(run).expect("a host thread for each CPU");
         }
         let power = machine
-            .finished
+            .over
             .wait_while(machine.power(), |power| power.halted.is_none());
         let halted = power.expect("a panic ends the process").halted;
         (halted.expect("we have just waited for it"), record)
@@ -218,7 +227,7 @@ impl FakeCpu {
 pub(super) fn halt(code: HaltCode) -> ! {
     let machine = machine();
     machine.power().halted.get_or_insert(code);
-    machine.finished.notify_one();
+    machine.over.notify_one();
     loop {
         thread::park()
     }

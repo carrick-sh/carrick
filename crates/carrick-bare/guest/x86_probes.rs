@@ -104,7 +104,7 @@ mod imp {
     }
 
     /// The top page of the 47-bit user half is reserved as a guard page (AMD pub 55449 erratum
-    /// 1058), `user_u32` refuses the last three bytes, and `copy_user` recovers cleanly on both the
+    /// 1058), `user_u32` refuses the last three bytes, and `read_user` recovers cleanly on both the
     /// guard page and the canonical boundary.
     pub fn last_word(cx: &mut Cx) {
         const CANONICAL_USER_END: u64 = 1 << 47;
@@ -136,7 +136,7 @@ mod imp {
         // Crossing from the last usable page into the guard page stops at UserVa::END.
         let mut buf = [0x99u8; 8];
         // SAFETY: `UserVa::END - 4` is in the user half and `buf` is 8 writable bytes.
-        let left = unsafe { A::copy_user(buf.as_mut_ptr(), (UserVa::END - 4) as *const u8, 8) };
+        let left = unsafe { A::read_user(buf.as_mut_ptr(), user(UserVa::END - 4), 8) };
         assert_eq!(left, 4, "copy past UserVa::END did not stop at guard page");
         assert_eq!(&buf[..4], &[0; 4]);
         // Entering user mode with a non-canonical PC must return `OutOfReach` without letting
@@ -247,7 +247,7 @@ mod imp {
             let mut got = 0u64;
             let to = (&raw mut got).cast();
             // SAFETY: writers wait for `READERS_READY`, so every page is still mapped.
-            let left = unsafe { A::copy_user(to, (STORM_VA + PAGE as u64 * page) as *const u8, 8) };
+            let left = unsafe { A::read_user(to, user(STORM_VA + PAGE as u64 * page), 8) };
             assert_eq!(left, 0, "initial storm read faulted");
             assert_eq!(got, 0, "initial storm read saw {got:#x}");
             READERS_READY.fetch_add(1, AcqRel);
@@ -262,9 +262,7 @@ mod imp {
                     let mut got = 0u64;
                     let to = (&raw mut got).cast();
                     // SAFETY: user address in active space, 8-byte kernel local.
-                    let left = unsafe {
-                        A::copy_user(to, (STORM_VA + PAGE as u64 * page) as *const u8, 8)
-                    };
+                    let left = unsafe { A::read_user(to, user(STORM_VA + PAGE as u64 * page), 8) };
                     assert!(
                         left != 0 || (got >= floor && got >> 48 == 0),
                         "got={got:#x}, floor={floor:#x}"
@@ -462,8 +460,7 @@ mod imp {
                 programs::with_interrupts_masked(|| {
                     let mut val = 0u64;
                     // SAFETY: user address in active space, 8-byte kernel local.
-                    left_first =
-                        unsafe { A::copy_user((&raw mut val).cast(), MASKED_VA as *const u8, 8) };
+                    left_first = unsafe { A::read_user((&raw mut val).cast(), user(MASKED_VA), 8) };
                     if left_first == 0 && val == POISON {
                         saw_poison = true;
                     }
@@ -480,8 +477,7 @@ mod imp {
                     }
                     let mut after = 0u64;
                     // SAFETY: user address in active space, 8-byte kernel local.
-                    let left =
-                        unsafe { A::copy_user((&raw mut after).cast(), MASKED_VA as *const u8, 8) };
+                    let left = unsafe { A::read_user((&raw mut after).cast(), user(MASKED_VA), 8) };
                     if left == 0 && after == POISON {
                         saw_poison = true;
                     }

@@ -132,8 +132,8 @@ unsafe extern "C" {
     fn enter_user_asm(regs: *mut Regs) -> Stopped;
     fn switch_asm(from: *mut SavedSp, to: SavedSp);
     fn thread_start();
-    fn copy_in_asm(to: *mut u8, from: *const u8, len: usize) -> usize;
-    fn copy_out_asm(to: *mut u8, from: *const u8, len: usize) -> usize;
+    fn copy_in_asm(to: *mut u8, from: u64, len: usize) -> usize;
+    fn copy_out_asm(to: u64, from: *const u8, len: usize) -> usize;
     fn user_load_asm(at: u64) -> u64;
     fn user_swap_asm(at: u64, old: u32, new: u32) -> u64;
 }
@@ -437,15 +437,13 @@ unsafe impl Arch for Arm64 {
         window(frame.start())
     }
 
-    unsafe fn copy_user(to: *mut u8, from: *const u8, len: usize) -> usize {
-        // SAFETY: the caller's promise. The kernel's addresses are in the upper half.
-        unsafe {
-            if (to as u64) < DIRECT {
-                copy_out_asm(to, from, len)
-            } else {
-                copy_in_asm(to, from, len)
-            }
-        }
+    unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize {
+        // SAFETY: the caller's promise.
+        unsafe { copy_in_asm(to, from.get(), len) }
+    }
+    unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usize {
+        // SAFETY: the caller's promise.
+        unsafe { copy_out_asm(to.get(), from, len) }
     }
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused> {
         if at.get() > UserVa::END - 4 {

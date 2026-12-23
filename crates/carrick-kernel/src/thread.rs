@@ -1,37 +1,123 @@
 //! Threads, and what kernel code running on one can reach.
-use crate::{Kernel, Process, ThreadRole};
-use carrick_arch::{Arch, KernelStack};
+use crate::{First, Kernel, Launch, Personality, Process, ThisCpu, ThreadRole, drain_here};
+use carrick_arch::{Arch, UserRegs, UserVa};
 use carrick_mem::{Pooled, Ref, Space, Sys, UserRange};
-use carrick_sync::{Alert, At, Current, Drain, Killed, Level, Top, Word};
-use carrick_wire::{End, Racy};
-use core::{marker::PhantomData, ops::Deref};
+use carrick_sync::{
+    Alert, At, AtomPtr, Current, Drain, Keep, Killed, Law, Level, Locked, ObjectL, Top, Word,
+};
+use carrick_wire::{End, Racy, check, must};
+use core::{marker::PhantomData, ops::Deref, ptr::null_mut, sync::atomic::Ordering::Relaxed};
 
-/// The core's own number for a thread. A program never sees it.
+/// The core's own number for a thread. A program never sees it. The first is 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThreadId(pub u64);
 
+/// Its stack belongs to the scheduler, which takes it back once the thread has left it for good.
 pub struct Thread<S: Sys> {
     id: ThreadId,
     word: Word<S>,
-    process: Ref<Process<S>>,
-    role: Ref<dyn ThreadRole<S>>,
-    /// Gone once it has been given back.
-    stack: Option<KernelStack>,
+    kernel: &'static Kernel<S>,
+    /// Only a thread that has one can make a [`Cx`].
+    program: Option<Program<S>>,
+    begin: Locked<NotYet<S>, ObjectL, S>,
+    /// What the CPU's user addresses mean while this thread runs, for the scheduler. Null if it uses none.
+    /// It is the thread's own count, from [`Ref::into_raw`](Keep::into_raw), and only the thread changes it.
+    pub(crate) space: S::Ptr<Space<S>>,
+}
+/// What a thread runs, on whose behalf.
+pub(crate) struct Program<S: Sys> {
+    pub(crate) process: Ref<Process<S>>,
+    pub(crate) role: Ref<dyn ThreadRole<S>>,
+}
+/// What a new thread does.
+pub(crate) enum Begin<S: Sys> {
+    /// Something for the kernel itself.
+    Kernel(First<S>),
+    /// It loads a program into its new process, and then runs it.
+    Load(&'static dyn Personality<S>, Launch<S>),
+}
+/// Here until the thread begins.
+struct NotYet<S: Sys>(Option<Begin<S>>);
+impl<S: Sys> Law for NotYet<S> {
+    /// Nothing waits for it.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> Pooled for Thread<S> {
-    fn last(&mut self, at: &mut At<'_, Drain>) {
-        if let Some(stack) = self.stack.take() {
-            S::memory().stacks.give(at, stack)
-        }
+    fn last(&mut self, _: &mut At<'_, Drain>) {
+        check(
+            self.space.load(Relaxed).is_null(),
+            "a thread went and kept its space",
+        );
     }
 }
 impl<S: Sys> Thread<S> {
+    pub(crate) fn new(
+        kernel: &'static Kernel<S>,
+        id: ThreadId,
+        seat: S::Seat,
+        program: Option<Program<S>>,
+        begin: Begin<S>,
+    ) -> Thread<S> {
+        Thread {
+            id,
+            word: Word::new(seat),
+            kernel,
+            program,
+            begin: Locked::new(NotYet(Some(begin))),
+            space: S::Ptr::new(null_mut()),
+        }
+    }
     pub fn id(&self) -> ThreadId {
         self.id
     }
     /// Only the thread's own personality posts, because only it knows what the bits mean.
     pub fn post<H: Level>(&self, at: &mut At<'_, H>, bit: Alert) {
         self.word.post(at, bit)
+    }
+    pub(crate) fn seat(&self) -> &S::Seat {
+        self.word.seat()
+    }
+
+    /// All that the thread does, on its own new stack. When this returns, it has nothing left but the
+    /// stack.
+    pub(crate) fn live(&self) {
+        // SAFETY: a new stack holds no lock, and has no other token. The scheduler calls this on the thread
+        // itself.
+        let (mut at, me) = unsafe { (At::enter(), Current::new(&self.word)) };
+        let begin = self.begin.with(&mut at, |begin, _| begin.0.take());
+        match must(begin, "a thread began twice") {
+            Begin::Kernel(first) => first(&mut at, &me, self.kernel),
+            Begin::Load(kind, what) => {
+                let program = must(self.program.as_ref(), "a thread loads, and has no process");
+                self.run_program(at, me, program, kind, what);
+            }
+        }
+    }
+    fn run_program<'a>(
+        &'a self,
+        mut at: At<'a, Top>,
+        me: Current<'a, S>,
+        program: &'a Program<S>,
+        kind: &dyn Personality<S>,
+        what: Launch<S>,
+    ) {
+        let nowhere = must(UserVa::new(0), "zero is a user address");
+        let mut regs = UserRegs::start(nowhere, nowhere);
+        let mut cx = Cx {
+            space: ActiveSpace::enter(self, &mut at, &program.process),
+            at,
+            me,
+            thread: self,
+            program,
+            regs: &mut regs,
+        };
+        let loaded = kind.load(&mut cx, &what);
+        drop(what);
+        program.process.has_loaded(&mut cx.at, loaded);
+        if loaded.is_ok() {
+            todo!("T4b: user mode")
+        }
+        cx.leave()
     }
 }
 
@@ -41,6 +127,28 @@ impl<S: Sys> Thread<S> {
 pub struct ActiveSpace<S: Sys> {
     space: Ref<Space<S>>,
     here: PhantomData<*mut ()>,
+}
+impl<S: Sys> ActiveSpace<S> {
+    /// The thread, and the CPU that it's on, use the process's space from now on.
+    fn enter(thread: &Thread<S>, at: &mut At<'_, Top>, process: &Process<S>) -> Self {
+        let space = process.current_space(at).into_raw();
+        thread.space.store(space.as_ptr(), Relaxed);
+        let (cpu, _) = ThisCpu::here(at);
+        // SAFETY: the count goes into `space` here, and `leave` clears `Thread::space` before it goes.
+        unsafe {
+            cpu.enter(space);
+            ActiveSpace {
+                space: Ref::from_raw(space),
+                here: PhantomData,
+            }
+        }
+    }
+    /// Neither uses it any more.
+    fn leave(self, thread: &Thread<S>, at: &mut At<'_, Top>) {
+        thread.space.store(null_mut(), Relaxed);
+        let (cpu, _) = ThisCpu::<S>::here(at);
+        cpu.leave_space();
+    }
 }
 impl<S: Sys> Deref for ActiveSpace<S> {
     type Target = Space<S>;
@@ -57,26 +165,44 @@ pub struct Cx<'a, S: Sys> {
     pub me: Current<'a, S>,
     pub space: ActiveSpace<S>,
     thread: &'a Thread<S>,
-    kernel: &'static Kernel<S>,
+    program: &'a Program<S>,
     regs: &'a mut <S::A as Arch>::Regs,
 }
 impl<'a, S: Sys> Cx<'a, S> {
     pub fn kernel(&self) -> &'static Kernel<S> {
-        self.kernel
+        self.thread.kernel
     }
     pub fn process(&self) -> &'a Ref<Process<S>> {
-        &self.thread.process
+        &self.program.process
     }
     pub fn regs(&mut self) -> &mut <S::A as Arch>::Regs {
         self.regs
     }
     /// Only a process sets its own code. The thread ends when it next leaves the kernel.
     pub fn end_process(&mut self, end: End) {
-        todo!()
+        todo!("T4b: user mode")
     }
     /// For long loops. A drain point, and lets another thread run if one should.
     pub fn breathe(&mut self) -> Result<(), Killed> {
-        todo!()
+        todo!("slice 2: long loops")
+    }
+    /// How a thread goes (LEAVE). In slice 1 every thread is its process's last.
+    fn leave(self) {
+        let Cx {
+            at,
+            me,
+            space,
+            thread,
+            program,
+            ..
+        } = self;
+        let mut exiting = Exiting { at, me, thread };
+        program.role.ending(&mut exiting);
+        let Exiting { mut at, .. } = exiting;
+        // What it has dropped ends now. So a pipe's last writer goes before anybody sees the process end.
+        drain_here::<S>(&mut at.lend());
+        space.leave(thread, &mut at);
+        program.process.last_out(at);
     }
 }
 
@@ -94,6 +220,6 @@ impl<S: Sys> Exiting<'_, S> {
     }
     /// Uses a reserve of frames that nothing else can. Returns how many bytes were *not* written.
     pub fn put(&mut self, to: UserRange, from: &Racy<'_>) -> usize {
-        todo!()
+        todo!("slice 4: exit's reserve")
     }
 }

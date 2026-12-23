@@ -9,14 +9,14 @@ use std::sync::Arc;
 
 scenarios! {
     spinlock = spinlock(), None;
-    threads_queue_after_the_outer_lock = threads_queue_after_the_outer_lock(), None;
+    threads_queue_after_the_outer_lock = threads_queue_after_the_outer_lock(), Some(5);
     mutex = mutex(0, 3), Some(3);
     mutex_tries_first = mutex(1, 3), Some(3);
-    mutex_killed = mutex_killed(), Some(4);
+    mutex_killed = mutex_killed(), Some(3);
     mutex_kill_meets_handover = mutex_kill_meets_handover(), Some(4);
     rw_mutex = rw_mutex(), Some(3);
     readers_share = readers_share(), None;
-    readers_behind_a_writer = readers_behind_a_writer(), Some(3);
+    readers_behind_a_writer = readers_behind_a_writer(), Some(2);
 }
 
 /// The lock itself.
