@@ -277,15 +277,15 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 - **The embedder's `Kill` ends the container,** not only its first process. That one may be waiting for the host (charter, decision 10), and its children would run on meanwhile.
 - **The order of a last thread's exit:** if this is the first process, end the container, so that nobody can start anything new; then as today, up to `Closed`; then leave the census. `Members::end` can't end the container itself, because it holds `MembersL`.
 - **`Stop` closes one door, and each container has its own.** `end_all` walks the containers and not the processes, because a child without its commit is in the pool and in no container. So a fork may still get a thread's number after the stop, and only a launch is refused there. Whoever forks then is in a container that is about to end, and hears of it as of any other end.
-- **The end of a container marks it first, and then kills its members in portions of 16,** each in a hold of its own. The director's condition was to measure one hold for 2,000 members, as the longest time that another CPU waits for the lock *(KVM, Ryzen 9 7950X3D, two CPUs, medians of 41 runs, `spike/F3-hold` at `aac271cb`)*:
+- **The end of a container marks it first, and then kills its members in portions of 16,** each in a hold of its own. The director's condition was to measure one hold for 2,000 members, as the longest time that another CPU waits for the lock *(two CPUs, medians of 41 runs, `spike/F3-hold` at `aac271cb`; KVM on a Ryzen 9 7950X3D, and an Apple M4 in three such series)*:
 
-  | 2,000 members | One hold | Portions of 16 |
-  |---|---|---|
-  | All wait for a CPU. `hurry` walks the run queue for each, as in slice 1 | 9.6 ms | 0.77 ms |
-  | The same, and the queue is linked both ways | 0.18 ms | 8 µs |
-  | All sleep, the queue linked both ways | 0.63 ms | 16 µs |
+  | 2,000 members | One hold, KVM | Portions of 16, KVM | One hold, M4 | Portions of 16, M4 |
+  |---|---|---|---|---|
+  | All wait for a CPU. `hurry` walks the run queue for each, as in slice 1 | 9.6 ms | 0.77 ms | not measured | not measured |
+  | The same, and the queue is linked both ways | 0.18 ms | 8 µs | 63 µs | 1.0 to 1.8 µs |
+  | All sleep, the queue linked both ways | 0.63 ms | 16 µs | 64 µs | 1.0 to 1.2 µs |
 
-  So both are needed, and `hurry` takes a thread out of the queue without a walk. Smaller portions gain little: with one member in each, another CPU still waits 9 µs beside sleepers. No Mac has measured it yet. That comes with the fork, because only a fork puts a second process into a container.
+  So both are needed, and `hurry` takes a thread out of the queue without a walk. Smaller portions gain little: with one member in each, another CPU still waits 9 µs beside sleepers on KVM, and 1.0 µs on the M4.
 - **A fork can find its parent alive in a marked container.** So `commit` looks at the mark too: it ends the parent there and then, and its look for a kill finds that. `commit`'s signature stays.
 - **Nobody ends a container under a lock.** The one kernel lock opens only with the outermost hold, so for such a caller the portions would be one long hold again. `end` takes an `At<Top>`, and no caller needs more: the embedder's `Kill`, the machine's stop, and a first process on its way out. Whoever kills process 1 under `FamilyL` ends that process, and the container goes with it.
 - **A launch makes a container, but that is no law.** A personality that makes an empty process and adds a thread to it (`DESIGN.md` 4.7) will want one in its maker's container. No launch needs that, and nothing in this slice does, so there is no function for it yet.
@@ -307,7 +307,7 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 
 *It checks itself:* a container that is empty has no process, and one that goes was empty. A process whose container has ended has been told.
 
-*Yardstick:* none yet. *Done when* the rows pass, 1.3c's tests of jobs still do, and the hold with 2,000 members has been measured on a Mac too. `a_child_that_keeps_stdout_doesnt_hold_the_report` stays: the toy starts its child with a launch, so that one has a container of its own and still outlives the job.
+*Yardstick:* none yet. *Done when* the rows pass, and 1.3c's tests of jobs still do. `a_child_that_keeps_stdout_doesnt_hold_the_report` stays: the toy starts its child with a launch, so that one has a container of its own and still outlives the job.
 
 ### F4 The first child (C)
 
