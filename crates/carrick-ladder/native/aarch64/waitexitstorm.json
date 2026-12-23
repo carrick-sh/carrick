@@ -1,0 +1,16 @@
+{
+  "program": "waitexitstorm",
+  "arch": "aarch64",
+  "program_sha256": "21233df18ec3cfa9067fa9abdc922dc262b14517af96137d199e7aed2bddba7d",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 16,
+  "stdout_sha256": "794852b84a9bd266db9c1c97f30b1512fb8c4edd898e8008a131fd3e30d9a220",
+  "stdout": "all_reaped=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
