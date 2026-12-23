@@ -5,7 +5,7 @@ use loom::{
     cell::UnsafeCell,
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize},
+        atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, fence},
     },
     thread::{Thread, current, park, yield_now},
 };
@@ -89,15 +89,17 @@ pub fn no_lock_is_held(what: &str) {
     assert_eq!(HELD.with(|h| h.get()), 0, "{what} with a lock held")
 }
 
-/// `saved` stands for the registers. Whoever queues the thread reads them. The two flags are loom's,
+/// `saved` stands for the registers. Whoever queues the thread reads them. The flags are loom's,
 /// because `queue` and `nudge` promise more than that somebody comes: he sees what we did before.
 pub struct Seat {
     saved: UnsafeCell<Option<Thread>>,
     queued: AtomicBool,
     /// Another thread may run between the gate's lock opening and `queue`.
     run_queue: AtomicUsize,
-    pub interrupted: AtomicBool,
-    pub thread: OnceCell<Thread>,
+    /// Each CPU, for this thread's sake. An interrupt that comes to another than the thread's helps nobody.
+    interrupted: [AtomicBool; 2],
+    on: OnCpu<Number>,
+    thread: OnceCell<Thread>,
     /// The CPU that it runs on after its next sleep.
     pub moves_to: Cell<usize>,
 }
@@ -111,10 +113,34 @@ impl Seat {
             saved: UnsafeCell::new(None),
             queued: AtomicBool::new(false),
             run_queue: AtomicUsize::new(0),
-            interrupted: AtomicBool::new(false),
+            interrupted: [(); 2].map(|_| AtomicBool::new(false)),
+            on: OnCpu::new(Number(AtomicU32::new(0))),
             thread: OnceCell::new(),
             moves_to: Cell::new(0),
         }
+    }
+    /// Before anybody interrupts it, so that no interrupt gets lost.
+    pub fn is_on(&self, thread: &Thread) {
+        self.thread.set(thread.clone()).expect("once")
+    }
+    /// The program runs until something interrupts this CPU, or has done so since the last time.
+    pub fn user_mode(&self) {
+        while !self.interrupted[CPU.with(|c| c.get())].swap(false, SeqCst) {
+            park()
+        }
+    }
+}
+/// A number that several CPUs see.
+struct Number(AtomicU32);
+impl carrick_wire::Shared for Number {
+    fn load(&self, o: Ordering) -> u32 {
+        self.0.load(o)
+    }
+    fn store(&self, v: u32, o: Ordering) {
+        self.0.store(v, o)
+    }
+    fn fence() {
+        fence(SeqCst)
     }
 }
 
@@ -181,7 +207,10 @@ unsafe impl<const ONE: bool> Platform for Loom<ONE> {
                 park()
             }
         }
-        CPU.with(|c| c.set(seat.moves_to.get()));
+        let cpu = seat.moves_to.get();
+        if CPU.with(|c| c.replace(cpu)) != cpu {
+            seat.on.moved_to(cpu as u32)
+        }
     }
     unsafe fn queue(seat: *const Seat, _: &mut At<'_, Drain>) {
         no_lock_is_held("a thread is queued");
@@ -199,8 +228,9 @@ unsafe impl<const ONE: bool> Platform for Loom<ONE> {
         seat.run_queue.fetch_add(1, AcqRel);
     }
     fn nudge(seat: &Seat) {
-        seat.interrupted
-            .store(true, order!(SeqCst, NudgeCarriesNothing));
+        let cpu = seat.on.to_interrupt();
+        // By itself, the interrupt carries nothing here.
+        seat.interrupted[cpu as usize].store(true, Relaxed);
         if let Some(t) = seat.thread.get() {
             t.unpark()
         }

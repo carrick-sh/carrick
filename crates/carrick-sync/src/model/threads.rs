@@ -48,6 +48,7 @@ scenarios! {
     exec_exit_group = exec(true), Some(3);
 
     user_mode = user_mode(), None;
+    user_mode_on_another_cpu = user_mode_on_another_cpu(), None;
     alert_carries = alert_carries(), None;
     refused_alert_carries = refused_alert_carries(false), None;
     refused_any_alert_carries = refused_alert_carries(true), None;
@@ -649,21 +650,34 @@ fn exec<const ONE: bool>(ends: bool) {
 fn user_mode<const ONE: bool>() {
     let w = World::<ONE>::new();
     let t = go!([w] {
-        let seat = w.word[0].seat();
-        let _ = seat.thread.set(loom::thread::current());
+        let word = &w.word[0];
         // It looks with interrupts off. One that comes after that ends user mode at once.
-        while w.word[0].take_attention() == Alerts::NONE {
-            while !seat.interrupted.swap(false, SeqCst) {
-                loom::thread::park()
-            }
+        while word.take_attention() == Alerts::NONE {
+            word.seat().user_mode()
         }
-        while w.word[0].alive().is_ok() {
-            while !seat.interrupted.swap(false, SeqCst) {
-                loom::thread::park()
-            }
+        while word.alive().is_ok() {
+            word.seat().user_mode()
         }
     });
+    w.word[0].seat().is_on(t.thread());
     w.signal(0);
+    w.kill(0);
+    join(t)
+}
+/// I13: the same, just when the thread has slept, and goes on at another CPU.
+fn user_mode_on_another_cpu<const ONE: bool>() {
+    let (w, g) = (World::<ONE>::new(), gate(Tokens::<false>(0)));
+    let t = go!([w, g] {
+        let word = &w.word[0];
+        word.seat().moves_to.set(1);
+        // Or the kill ends its wait.
+        let _ = g.wait(&mut top(), &w.me(0), 1, FOREVER);
+        while word.alive().is_ok() {
+            word.seat().user_mode()
+        }
+    });
+    w.word[0].seat().is_on(t.thread());
+    add(&g);
     w.kill(0);
     join(t)
 }
@@ -741,8 +755,9 @@ fn idle_check<const ONE: bool>() {
     while !did_anyone("parks") {
         loom::thread::yield_now()
     }
-    // Acquires what the thread did before it slept, as the last CPU to go idle does.
-    w.word[0].take_attention();
+    // Acquires what the thread did before it slept, as the last CPU to go idle does. The wait doesn't accept
+    // it, so the thread sleeps on.
+    w.signal(0);
     let check = || {
         let mut out = std::string::String::new();
         // SAFETY: the only other thread sleeps.

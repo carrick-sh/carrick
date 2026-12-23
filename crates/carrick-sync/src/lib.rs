@@ -23,6 +23,7 @@ mod level;
 mod list;
 mod lock;
 mod node;
+mod on_cpu;
 mod platform;
 mod word;
 
@@ -31,6 +32,7 @@ pub use gate::*;
 pub use level::*;
 pub use lock::*;
 pub use node::*;
+pub use on_cpu::*;
 pub use platform::*;
 pub use word::*;
 

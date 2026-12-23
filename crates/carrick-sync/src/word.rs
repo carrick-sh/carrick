@@ -220,11 +220,14 @@ impl<P: Platform> Word<P> {
             Ok(())
         }
     }
-    /// Clears the alerts and returns them. Do it before looking at what they mean.
+    /// Clears the alerts and returns them. Do it before looking at what they mean. If there are none, this
+    /// only looks.
     pub fn take_attention(&self) -> Alerts {
+        const ALL: u64 = 0xfe << 8;
         let order = order!(Acquire, AttentionRelaxed);
-        let (Ok(old) | Err(old)) =
-            Self::update(&self.word, order, |b| Some(Bits(b.0 & !(0xfe << 8))));
+        let (Ok(old) | Err(old)) = Self::update(&self.word, order, |b| {
+            (b.0 & ALL != 0).then_some(Bits(b.0 & !ALL))
+        });
         Alerts(old.alerts().0 & !Alerts::KILL.0)
     }
     /// Is anybody at fault that this thread sleeps? Says in `out` what it waits for. A sleeping
