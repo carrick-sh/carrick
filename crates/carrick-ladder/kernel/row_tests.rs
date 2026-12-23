@@ -61,6 +61,9 @@ fn record() -> &'static BootRecord {
 #[unsafe(no_mangle)]
 fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
     RECORD.store(ptr::from_ref(record).cast_mut(), Relaxed);
+    if test() == "a_panic_before_the_kernel_exists_is_recorded" && cpu == CpuId(0) {
+        panic!("nothing is here yet")
+    }
     run_with::<Cpu>(record, cpu, add, first, quiet)
 }
 fn add(kinds: &mut Kinds<Machine>, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
@@ -104,6 +107,10 @@ fn shared() -> &'static Shared {
     // SAFETY: the runner put it there before any CPU ran, and all its uses are atomic.
     unsafe { Cpu::window(page).cast().as_ref() }
 }
+/// The row that the runner has asked for.
+fn test() -> &'static str {
+    ROWS[shared().test.load(Relaxed) as usize].name
+}
 fn rounds() -> u32 {
     shared().rounds.load(Relaxed)
 }
@@ -127,7 +134,7 @@ static PASSES_COUNT: AtomicBool = AtomicBool::new(false);
 static OVER: AtomicBool = AtomicBool::new(false);
 fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kernel<Machine>) {
     let mut row = Row { at, me, kernel };
-    let test = ROWS[shared().test.load(Relaxed) as usize].name;
+    let test = test();
     let counts = matches!(
         test,
         "two_programs_pass_a_token"
