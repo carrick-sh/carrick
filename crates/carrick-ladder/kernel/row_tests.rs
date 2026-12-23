@@ -125,6 +125,7 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
         "a_fault_ends_only_its_program" => row.a_fault_ends_only_its_program(),
         "a_program_keeps_its_registers" => row.a_program_keeps_its_registers(),
         "a_deadline_passes_while_a_program_runs" => row.a_deadline_passes_while_a_program_runs(),
+        "a_call_sets_a_time" => row.a_call_sets_a_time(),
         other => panic!("{other} isn't in this kernel file"),
     }
     OVER.store(true, Release);
@@ -467,6 +468,16 @@ impl Row<'_, '_, '_> {
         }
         shared().out[4].store(latest * 1_000_000 / record().counter_hz, Relaxed);
     }
+    /// A program's first call has an object wait for a time, and the program computes until long after that.
+    fn a_call_sets_a_time(&mut self) {
+        for n in 0..rounds() {
+            RANG.store(false, Relaxed);
+            HAS_SET.store(false, Relaxed);
+            let process = self.launch(Does::SetsATime(n % 3));
+            assert_eq!(self.end_of(&process), WELL);
+            round_done();
+        }
+    }
 }
 const WELL: End = End {
     how: How::Exited,
@@ -481,6 +492,9 @@ fn late(deadline: Ticks) -> u64 {
     assert!(now >= deadline, "too early");
     now.0 - deadline.0
 }
+/// Whether a program of [`Does::SetsATime`] has made its first call, and whether its bell has rung.
+static HAS_SET: AtomicBool = AtomicBool::new(false);
+static RANG: AtomicBool = AtomicBool::new(false);
 /// An object that waits for a time. Then it may give the first thread its turn.
 struct Bell {
     node: Node<Clock, TimerL, Machine>,
@@ -489,6 +503,7 @@ struct Bell {
 impl Observer<Clock> for Bell {
     type Ref = Ref<Bell>;
     fn granted(bell: &Ref<Bell>, at: &mut At<'_, Drain>, (): ()) {
+        RANG.store(true, Relaxed);
         if bell.gives_turn {
             turn().with(at, |turn, _| turn.0 = FIRST)
         }
@@ -583,6 +598,9 @@ enum Does {
     EndInOrder,
     /// Loads a program that makes calls, and nothing else, until it is program 0's turn.
     Calls,
+    /// Loads a program that computes for a long time between two calls. The first has an object wait for a
+    /// time: half a millisecond from now (2), now (1), or one so long ago that only an errand is left (0).
+    SetsATime(u32),
 }
 impl Does {
     fn words(self) -> [u32; 3] {
@@ -595,6 +613,7 @@ impl Does {
             Does::Panic => [5, 0, 0],
             Does::Calls => [6, 0, 0],
             Does::EndInOrder => [7, 0, 0],
+            Does::SetsATime(when) => [8, when, 0],
         }
     }
     fn read(payload: &[u8]) -> Does {
@@ -612,6 +631,7 @@ impl Does {
             Some([5, ..]) => Does::Panic,
             Some([6, ..]) => Does::Calls,
             Some([7, ..]) => Does::EndInOrder,
+            Some([8, when, _]) => Does::SetsATime(when),
             what => panic!("no row launches {what:?}"),
         }
     }
@@ -680,6 +700,7 @@ struct Rows {
     threads: Pool<Role>,
     processes: Pool<Role>,
     marks: Pool<Mark>,
+    bells: Pool<Bell>,
 }
 impl Rows {
     fn new() -> Rows {
@@ -688,12 +709,21 @@ impl Rows {
             threads: Pool::new::<Machine>(),
             processes: Pool::new::<Machine>(),
             marks: Pool::new::<Machine>(),
+            bells: Pool::new::<Machine>(),
         }
     }
     fn role(&'static self, at: &mut At<'_, Top>, does: Does, step: u32) -> Result<Role, NoMemory> {
         let marked = matches!(does, Does::EndInOrder);
         let mark = marked.then(|| Ref::new(at, &self.marks, Mark(step)));
-        Ok(Role(Locked::new(Keeps(mark.transpose()?))))
+        let bell = if let Does::SetsATime(when) = does {
+            let (node, gives_turn) = (Node::new(), false);
+            let bell = Ref::new(at, &self.bells, Bell { node, gives_turn })?;
+            Some((bell, when))
+        } else {
+            None
+        };
+        let keeps = Locked::new(Keeps(mark.transpose()?));
+        Ok(Role { keeps, bell })
     }
     fn meet(&self) {
         let n = self.met.fetch_add(1, AcqRel);
@@ -769,12 +799,17 @@ impl Personality<Machine> for Rows {
             Does::Panic => panic!("a program's thread gives up"),
             Does::EndInOrder => {}
             Does::Calls => return load_code(cx, toy!("toy_calls")),
+            Does::SetsATime(_) => return load_code(cx, toy!("toy_computes")),
         }
         Err(StartError::BadProgram)
     }
 }
 /// Nobody asks it anything.
-struct Role(Locked<Keeps, ObjectL, Machine>);
+struct Role {
+    keeps: Locked<Keeps, ObjectL, Machine>,
+    /// For [`Does::SetsATime`].
+    bell: Option<(Ref<Bell>, u32)>,
+}
 struct Keeps(Option<Ref<Mark>>);
 impl Law for Keeps {
     /// Nothing waits for it.
@@ -782,15 +817,36 @@ impl Law for Keeps {
 }
 impl Role {
     fn mark(&self, at: &mut At<'_, Drain>) -> Option<Ref<Mark>> {
-        self.0.with(at, |keeps, _| keeps.0.take())
+        self.keeps.with(at, |keeps, _| keeps.0.take())
+    }
+}
+impl Role {
+    fn set_a_time(&self, cx: &mut Cx<'_, Machine>, bell: &Ref<Bell>, when: u32) {
+        if HAS_SET.swap(true, Relaxed) {
+            // It has computed for far longer than that.
+            assert!(
+                RANG.load(Relaxed),
+                "a call's time has long passed, and nobody has heard it: {when}"
+            );
+            return cx.end_process(WELL);
+        }
+        let due = match when {
+            0 => 0,
+            1 => Cpu::now().0,
+            _ => Cpu::now().0 + record().counter_hz / 2_000,
+        };
+        Machine::clock().enrol(&mut cx.at, bell, |bell: &Bell| &bell.node, Ticks(due));
     }
 }
 impl Pooled for Role {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl ThreadRole<Machine> for Role {
-    /// Only [`Does::Calls`] ever makes one.
+    /// Only [`Does::Calls`] and [`Does::SetsATime`] ever make one.
     fn syscall(&self, cx: &mut Cx<'_, Machine>, _: u16) {
+        if let Some((bell, when)) = &self.bell {
+            return self.set_a_time(cx, bell, *when);
+        }
         RUNS_ON.store(Cpu::cpu().id.0, Relaxed);
         if turn().try_now(&mut cx.at, &0).is_some() {
             cx.end_process(WELL)
