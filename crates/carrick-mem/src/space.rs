@@ -925,11 +925,6 @@ pub enum NoFork {
     NoMemory,
     Killed(Killed),
 }
-impl From<NoMemory> for NoFork {
-    fn from(_: NoMemory) -> Self {
-        NoFork::NoMemory
-    }
-}
 
 pub struct NewMapping<S: Sys> {
     /// `None` lets the space choose. A given place replaces what was there.
