@@ -119,16 +119,18 @@ fn check_rights(cx: &mut Cx, space: &Space, page: u64, rights: Option<Rights>) {
 fn runs(at: u64) -> bool {
     let at = UserVa::new(at).expect("in the user half");
     let fault = |va, access| Trap::PageFault { va, access };
+    let null = UserVa::new(0).expect("a null pointer");
     let ran = if X86_RUNS {
-        // `add [rax], al`, and RAX is 0.
-        fault(UserVa::new(0).expect("a null pointer"), Access::Write)
+        // `add [rax], al`, and RAX is 0. It reads there before it writes, and may stop at either.
+        [fault(null, Access::Read), fault(null, Access::Write)]
     } else {
-        Trap::Fault(UserFault::Undefined)
+        [Trap::Fault(UserFault::Undefined); 2]
     };
     let trap = next(&mut Regs::start(at, at));
+    let runs = ran.contains(&trap);
     let refused = fault(at, Access::Execute);
-    assert!(trap == ran || trap == refused, "{trap:?} at {at:?}");
-    trap == ran
+    assert!(runs || trap == refused, "{trap:?} at {at:?}");
+    runs
 }
 /// `sp` is where the stack begins, and below there is more room, and then a hole.
 fn check_stack(cx: &mut Cx, space: &Space, stack: &FirstStack<'_>, sp: UserVa, rights: Rights) {
