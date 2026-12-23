@@ -172,6 +172,14 @@ pub(super) fn answer() {
     let me = here().head.id.0 as usize;
     let Ok(()) = flush_protocol::answer(&HardwareOps { range: None }, me);
 }
+/// How many flushes anybody has asked for so far. That is the last one's number.
+pub(super) fn asked() -> u64 {
+    ASKED.load(SeqCst)
+}
+/// The number of the last one that this CPU says it has done.
+pub(super) fn done() -> u64 {
+    here().active.seen.load(SeqCst)
+}
 
 #[cfg(feature = "programs")]
 static SKIPPED_PARKED: AtomicU64 = AtomicU64::new(0);
