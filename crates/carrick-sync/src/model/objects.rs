@@ -472,7 +472,7 @@ fn clock_says_that_there_is_an_earlier_time<const ONE: bool>() {
     assert_eq!(said, [7, 5, 3], "which times are earlier than all others");
 }
 fn earlier_times() -> usize {
-    let story = story::story();
+    let story = carrick_model::story();
     let said = story.iter().filter(|(_, did)| *did == "an earlier time");
     said.count()
 }
