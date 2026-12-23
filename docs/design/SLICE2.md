@@ -312,8 +312,8 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 | `a_copy_goes_on_where_it_was`: registers, vector state, thread pointer and stack | `ChildSeesOldVectors` |
 | `a_parent_killed_before_the_commit_has_no_child`, at every step of a fork | `CommitsBesideAKill` |
 | `a_child_killed_before_its_first_step` | `ChildSkipsTheLook` |
-| `a_container_ends_as_a_process_forks`, with more members than one portion. Somebody ends it, or its first process leaves | `JoinsWhileEnding`, `EndsOnePortion` |
-| `a_container_ends_with_its_first_process`, and is empty once the others have left | `ContainerOutlivesItsFirst`, `EmptyWithTheFirst` |
+| `a_container_ends_as_a_process_forks`, with more members than one portion. Somebody ends it, or its first process leaves. It goes on until a kill has come in the middle of a commit 8 times in each way | `JoinsWhileEnding`, `EndsOnePortion`, `TellsNoReason` |
+| `a_container_ends_with_its_first_process`, and is empty once the others have left. A copy counts as loaded | `ContainerOutlivesItsFirst`, `EmptyWithTheFirst`, `CopyNeverLoads` |
 | `a_container_ends_for_one_reason`, on the fake CPU: two end it at once, and one overtakes the other between two portions | `EachEndHasItsReason` |
 | `the_job_ends_with_its_last_process` | `JobWaitsForTheFirst` |
 | `who_gives_way_goes_last` | `ProgramKeepsItsCpu` |
@@ -328,7 +328,7 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 
 ### F4 The first child (C)
 
-*Files:* `carrick-guest-linux/src/family.rs`, `carrick-ladder/tests/ladder.rs`.
+*Files:* `carrick-guest-linux/src/family.rs`, which knows nothing of registers, files or a program's memory, so that the model `families` can run that very file. `process.rs` beside it has the calls. `carrick-ladder/tests/{children,fake_linux,linux}.rs`.
 
 *It has* `clone(SIGCHLD)`, with a stack of its own or without, and `fork`, `wait4` for one child or any, `exit`, `getpid`, `getppid`, `gettid`, `set_tid_address`. *Later, in 2.6:* orphans, groups, `waitid`, every option.
 
@@ -336,23 +336,26 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 /// One PID namespace: who is known by which number. Everything that ties processes together changes under this lock.
 pub(crate) struct Family<S: Sys> { known: Locked<Known<S>, FamilyL, S> }
 struct Known<S: Sys> { people: Map<Pid, Person<S>, S>, last: Pid }
-/// `kill` needs the process and a signal the thread. `LinuxProcess` can't keep them itself: its process keeps it, so neither would ever go.
-struct Person<S: Sys> { process: Ref<Process<S>>, thread: Ref<Thread<S>>, linux: Ref<LinuxProcess<S>>, parent: Pid }
+enum Person<S: Sys> { Comes, Lives { member: Ref<Member<S>>, parent: Option<Pid> }, Left }   // `Comes`: the number is taken, and the fork can still fail
+/// A process, as its family knows it. `LinuxProcess` has one, and the family has it from its first moment to its last.
+pub(crate) struct Member<S: Sys> { family: Ref<Family<S>>, pid: Pid, children: Gate<Children<S>, ObjectL, S>, .. }
 /// A process's own children, in a gate of its own.
-struct Children<S: Sys> { all: Map<Pid, Child, S> }        // `Gate<Children<S>, ObjectL, S>`
-struct Child { group: Group, now: Life }                   // its own copy of the group: `ready` may look at nothing else
-enum Life { Lives, Over(WaitStatus) }
-struct Want { who: Who, take: Take }                       // `Who::{Any, One(Pid), In(Group)}`, `Take::{Reap, OnlyLook}`
+struct Children<S: Sys> { all: Map<Pid, Child, S> }
+enum Child { Lives, Over(WaitStatus) }                     // 2.6: its own copy of the group too, because `ready` may look at nothing else
+enum Who { Any, One(Pid) }                                 // 2.6: `In(Group)`, and to look without taking
 enum Got { Child(Pid, WaitStatus), Nobody }                // `Nobody` is ECHILD, and is granted as soon as no child could ever match
 ```
 
 - **All memory is taken before the commit:** the child's place in its parent's map, its place among the numbers, and its descriptors: `Files::copy_for_a_child` (2.3). So the exit never allocates.
 - **The order of a fork:** make everything; `FamilyL`; `commit`, which runs the look for a signal to the whole group before anything else; link; open the lock. The child runs from then on. There are no signals yet, so F4's look is `|_| Ok::<_, Killed>(())`, with a `// 2.7` beside it. Without the type, it doesn't build where the result goes through `?`.
-- **The first process makes itself known,** in `load`, because `admit` has neither the process nor the thread yet.
+- **The first process is known from `admit` on,** as soon as its object is there. `load` can't do it, because it can't reach its process's role. A launch can still fail after that, and then the family forgets the process as its object goes.
+- **2.7 needs more of a `Person`:** the process for a kill, and the thread for a signal. Neither is in there yet. `LinuxProcess` can't keep them itself: its process keeps it, so neither would ever go.
+- **A number is taken before the fork,** so that nothing can fail after it. If the fork fails, the number is free again.
+- **Orphans go to process 1 already,** at most 16 in one hold, and without memory. 2.6 has the tests for it.
 - **The order of an exit:** the last thread lets go of the files (`Files::close_all`, 2.3) and runs what that leaves behind; then `FamilyL`; then the status goes into the parent's gate, which grants its wait. `LastOut` and `drain_here` allow that already *(code)*.
 - **A number is free again only after the wait that took it has returned under `FamilyL`.** The grant itself holds the later `ObjectL`, so it can't do that.
 
-*Tests, on both machines:* `the_first_child`, a hundred machines one after another. `a_child_that_ends_first`, `a_wait_that_comes_first`, `a_wait_without_children`. *On the fake CPU:* `no_memory_for_a_childs_write`. Only a child has page tables that are still empty, so only there can `write` run out of memory. F2 ends the program then, and no test shows that yet. *Planted:* `StatusBeforeTheFiles`, `NobodyIsForgotten` (a wait with no child left sleeps for ever), `NumberStaysTaken`.
+*Tests, with real programs:* `the_first_child`, a hundred machines one after another, with exact counts of calls, copied pages and frames, and on one CPU of faults, flushes and trips to the host. `a_child_that_ends_first`, `a_wait_that_comes_first`, `a_wait_without_children`, also on real Linux. *On the fake CPU:* `no_memory_for_a_childs_write`. Only a child has page tables that are still empty, so only there can `write` run out of memory, and then the child is killed. *Planted:* `StatusBeforeTheFiles` (needs 2.3's descriptors, so it isn't there yet), `NobodyIsForgotten` (a wait with no child left sleeps for ever), `NumberStaysTaken`, `LivingIsNobody`, `AnyChildWillDo`, `NoMemoryIsABadPlace`.
 
 *Yardstick:* `first_child`, in all the forms that DOOR asks for and that this slice has: as the first process, and in a forked child.
 
@@ -696,12 +699,13 @@ One list has every level, and each step below goes down it: `FamilyL` 30, `Signa
 | `FamilyL` | `ObjectL` | a fork | the child's place in its parent's gate |
 | `FamilyL` | `MembersL` | a kill of one, by number | `Process::end` |
 | `FamilyL` | `SignalsL` | a signal, to one or to a group | note it, then `post`, which takes no lock |
-| `ContainerL` | `MembersL` | a container's end | `Process::end` for each. The caller may hold `FamilyL` and `SignalsL` |
+| `ContainerL` | `MembersL` | a container's end | `Process::end` for each. The caller holds nothing: see F3 |
+| `ContainerL` | `MembersL` | a fork, in `commit`, if its container is ending | `Process::end` for the parent, which hears why |
 | `MembersL` | `CpuL` | every kill | `hurry`: whoever was killed gets the next CPU |
 | `FamilyL` | `ObjectL` | an exit | the orphans, out of one gate and into another, one after the other. Then the status goes into the parent's gate |
 | `MembersL`, `ContainerL` | `NodeL` | an exit | `Closed` and `Empty` grant whoever waits as an object, such as a job |
 
-All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL`. So are the four of a container's end that somebody asks for under `FamilyL`.
+All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL`.
 
 **Five orders that would be wrong, and what is done instead:**
 
