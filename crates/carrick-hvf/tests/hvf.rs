@@ -524,7 +524,7 @@ fn kernel(at: u64, text: &[u8]) -> KernelFile {
     let note = ElfNote::new(KernelNote {
         protocol: PROTOCOL,
         machine: Hvf::MACHINE.0.into(),
-        personalities: [PersonalityName::new("toy"); 4],
+        personalities: [PersonalityName::of(b"toy"); 4],
         registers: [RegisterValue {
             register: 0,
             _pad: 0,

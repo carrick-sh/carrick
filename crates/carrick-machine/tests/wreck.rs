@@ -191,6 +191,21 @@ fn last_words_may_be_anything() {
     assert_eq!(last.why, "x\u{fffd}y");
 }
 
+/// It may be on its way to a terminal, or into a file that somebody reads line by line.
+#[test]
+fn last_words_are_harmless_when_they_are_shown() {
+    let ram = ram();
+    let said = "it's \"bad\"\n\x1b[2J\r\u{202e}\\";
+    die(&ram, DYING, said.as_bytes());
+    let [crash] = &crashes(&ram, &record())[..] else {
+        panic!("one CPU died")
+    };
+    assert_eq!(crash.why, said);
+    let shown = crash.to_string();
+    let safe = r#"it's "bad"\n\u{1b}[2J\r\u{202e}\\ (pc="#;
+    assert!(shown.contains(safe), "{shown}");
+}
+
 #[test]
 fn counts_are_added_up_over_all_cpus() {
     let ram = ram();
