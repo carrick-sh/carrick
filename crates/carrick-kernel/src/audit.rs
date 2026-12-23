@@ -76,7 +76,7 @@ pub(crate) fn audit<S: Sys>(
     let mut have_one = 0;
     idle.each(&kernel.threads, |thread, idle| {
         let AllIdle { at, report, .. } = idle;
-        let has_stack = (kernel.has_stack)(thread.seat());
+        let has_stack = (kernel.sched.has_stack)(thread.seat());
         have_one += usize::from(has_stack);
         report.about(format_args!("thread {} waits for ", thread.id().0));
         // SAFETY: that's what an `AllIdle` says, and the run queue's lock has carried over what each CPU did.

@@ -94,7 +94,7 @@ impl<S: Sys> Requests<S> {
         let commands = self
             .commands
             .with(at, |commands, _| matches!(commands, Commands::Unasked(_)));
-        let reports = self.reports.with(at, |reports, _| reports.0.is_some());
+        let reports = self.reports.with(at, |reports, _| reports.is_here());
         let none = |ids: &mut Ids| ids.0.iter().all(|word| *word == 0);
         commands && reports && self.ids.with(at, |ids, _| none(ids))
     }
@@ -169,13 +169,18 @@ impl State for Commands {
 }
 /// The one slot for reports. Whoever gets it sends the news that they asked for it with.
 pub(crate) struct Reports(Option<OwnedSlot>);
+impl Reports {
+    pub(crate) fn is_here(&self) -> bool {
+        self.0.is_some()
+    }
+}
 impl State for Reports {
     type Want = News;
     type Got = (OwnedSlot, News);
     const NAME: &'static str = "the slot for reports";
     const FIFO: bool = true;
     fn ready(&self, _: &News) -> bool {
-        self.0.is_some()
+        self.is_here()
     }
     fn take(&mut self, news: &News) -> (OwnedSlot, News) {
         (must(self.0.take(), "`ready` said so"), *news)
@@ -326,7 +331,8 @@ impl<S: Sys> HostPort<S> {
                 Channel::answered(&channel, at, half, slot, reply)
             }
             InFlight::Command => {
-                check(reply.error.is_none(), "the host has no more commands");
+                let why = "SLOT: the host dropped the question for a command";
+                check(reply.error.is_none(), why);
                 let commands = &self.requests.commands;
                 commands.with(at, |it, _| *it = Commands::Come(slot, reply.count))
             }

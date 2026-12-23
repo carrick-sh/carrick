@@ -433,7 +433,7 @@ impl GuestBuf {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use carrick_machine::RAM_BASE;
     use std::{
@@ -470,6 +470,25 @@ mod tests {
             out: (0..SLOTS).map(|_| AtomicBool::new(true)).collect(),
             senders: vec![Mutex::default()],
         })
+    }
+
+    /// A kernel asks for its next command, and never looks at the answer.
+    pub(crate) fn question() -> (GuestBuf, ReplyTo) {
+        const LEN: u32 = 4096;
+        let wire = wire();
+        let end = wire.record.ram_base + wire.record.ram_len;
+        let at = Gpa(end - u64::from(LEN));
+        let into = GuestBuf::of(wire.ram.clone(), Span { at, len: LEN });
+        let reply = ReplyTo {
+            wire,
+            slot: SlotId(0),
+            cpu: CpuId(0),
+            reply: Reply {
+                count: 0,
+                error: None,
+            },
+        };
+        (into, reply)
     }
 
     #[test]

@@ -66,6 +66,7 @@ pub enum Refusal {
     BadAddress = u64::MAX - 1,
     NoOutput = u64::MAX - 2,
     NoMemory = u64::MAX - 3,
+    /// The program never started, or it didn't end by itself. So there is no exit code.
     NoStart = u64::MAX - 4,
 }
 /// Why a call returned early. A dying thread gets no answer, because nobody will read it.
@@ -105,6 +106,7 @@ pub struct Toy<S: Sys> {
     threads: Pool<ToyThread<S>>,
     processes: Pool<ToyProcess<S>>,
     token: Gate<Token, ObjectL, S>,
+    never: Gate<Never, ObjectL, S>,
     passed: fn(),
 }
 impl<S: Sys> Toy<S> {
@@ -114,6 +116,7 @@ impl<S: Sys> Toy<S> {
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
             token: Gate::new(Token::default()),
+            never: Gate::new(Never),
             passed,
         }
     }
@@ -142,6 +145,17 @@ impl State for Token {
         self.passes += 1;
         self.passes
     }
+}
+/// What a load waits for that is stuck.
+struct Never;
+impl State for Never {
+    type Want = ();
+    type Got = ();
+    const NAME: &'static str = "a toy program's code";
+    fn ready(&self, (): &()) -> bool {
+        false
+    }
+    fn take(&mut self, (): &()) {}
 }
 impl<S: Sys> Personality<S> for Toy<S>
 where
@@ -180,7 +194,13 @@ where
             thread: as_dyn!(thread, dyn ThreadRole<S>),
         })
     }
+    /// Without any code it waits for ever, as a load does whose file never comes.
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+        if what.payload.is_empty() {
+            // Somebody has killed it. This isn't what the host should hear of that.
+            let never = self.never.wait(&mut cx.at, &cx.me, (), Until::default());
+            return never.or(Err(StartError::BadProgram));
+        }
         load_code(cx, &what.payload)
     }
     /// Nothing of its own waits.
@@ -276,6 +296,9 @@ impl<S: Sys> ToyThread<S> {
     fn start(&self, cx: &mut Cx<'_, S>, program: UserRange) -> Result<u64, Early> {
         let child = self.start_beside(cx, program)?;
         let end = child.closed(&mut cx.at, &cx.me, Until::default())?;
+        if end.how != How::Exited {
+            return Err(Refusal::NoStart.into());
+        }
         Ok(end.code.into())
     }
     fn start_beside(

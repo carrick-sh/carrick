@@ -29,7 +29,8 @@ numbered! {
     pub enum Verb {
         /// Start a program. [`News::Loaded`] or [`News::NotStarted`] says how it went.
         Launch = 1,
-        /// End the job's program, whatever it is doing. One that has ended already is no mistake.
+        /// End the job's program, whatever it is doing. One that has ended already is no mistake. Once the kernel
+        /// asks for its next command, that's done: whatever the host does then, it can't end by itself any more.
         Kill = 2,
         /// End every program. When all have been reported, halt with
         /// [`HaltCode::DONE`](crate::HaltCode::DONE).
