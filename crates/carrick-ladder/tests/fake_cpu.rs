@@ -174,6 +174,9 @@ fn a_cpu_is_told_nothing_that_nobody_promised() {
                     data.store(1, Relaxed);
                     if alarm {
                         FakeCpu::alarm(None)
+                    } else {
+                        // Every kernel looks here before it sleeps. Whoever wakes it isn't told of that.
+                        FakeCpu::cpu().pending.swap(0, SeqCst);
                     }
                     WROTE.store(round + 1, Relaxed);
                     if !alarm {
@@ -201,6 +204,14 @@ fn a_cpu_is_told_nothing_that_nobody_promised() {
     })
 }
 
+/// `run` waits, however long this takes. Whoever doesn't has returned by then.
+fn goes_wrong() -> ! {
+    let end = FakeCpu::now().0 + 20_000_000;
+    while FakeCpu::now().0 < end {
+        thread::yield_now()
+    }
+    panic!("the last errand went wrong")
+}
 /// What a CPU still does for another once all have finished may stop the machine. Then the test has failed.
 #[test]
 fn the_last_errand_counts() {
@@ -212,14 +223,10 @@ fn the_last_errand_counts() {
             return;
         }
         // CPU 0 comes here first when its own work is done.
+        let last = LAST.load(Acquire);
         DONE.store(true, Release);
-        if LAST.load(Acquire) {
-            // `run` waits, however long this takes. Whoever doesn't has returned by then.
-            let end = FakeCpu::now().0 + 20_000_000;
-            while FakeCpu::now().0 < end {
-                thread::yield_now()
-            }
-            panic!("the last errand went wrong")
+        if last {
+            goes_wrong()
         }
     }
     stops(
@@ -235,6 +242,53 @@ fn the_last_errand_counts() {
             });
         },
     )
+}
+
+/// So may what it does for an alarm whose time has come, even if its clock hasn't said so yet.
+#[test]
+fn an_alarm_that_is_due_counts() {
+    fn drain(at: &mut At<'_, Drain>) {
+        static AFTER_ITS_OWN_WORK: AtomicBool = AtomicBool::new(false);
+        own_errands(at);
+        if AFTER_ITS_OWN_WORK.swap(true, Relaxed) {
+            goes_wrong()
+        }
+    }
+    let why = "the last errand went wrong";
+    stops("an_alarm_that_is_due_counts", why, || {
+        Fake::run(Setup { drain, ..setup(1) }, |_, _, _| {
+            FakeCpu::alarm(Some(FakeCpu::now()))
+        });
+    })
+}
+/// Also under Miri, which can't run a test that stops.
+#[test]
+fn run_returns_once_nothing_is_left() {
+    static FINISHES: AtomicBool = AtomicBool::new(false);
+    static LAST: AtomicBool = AtomicBool::new(false);
+    static DONE: AtomicBool = AtomicBool::new(false);
+    fn drain(at: &mut At<'_, Drain>) {
+        own_errands(at);
+        if FakeCpu::cpu().id != CpuId(0) {
+            return;
+        }
+        let last = LAST.load(Acquire);
+        FINISHES.store(true, Release);
+        if last {
+            (0..200).for_each(|_| thread::yield_now());
+            DONE.store(true, Relaxed)
+        }
+    }
+    alone("run_returns_once_nothing_is_left", || {
+        Fake::run(Setup { drain, ..setup(2) }, |cpu, _, _| {
+            if cpu == CpuId(1) {
+                wait_for(&FINISHES);
+                LAST.store(true, Release);
+                FakeCpu::wake(CpuId(0))
+            }
+        });
+        assert!(DONE.load(Relaxed), "a CPU still had something to do");
+    })
 }
 
 struct Open(bool);

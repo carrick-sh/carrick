@@ -36,7 +36,8 @@ carrick_wire::mistakes! {
     /// A wake for a CPU that is awake is forgotten, although it may be about to fall asleep.
     OnlySleepersAreWoken => ["carrick-ladder idle_returns_for_a_wake_that_came_first"
         says "every CPU is idle, and nothing will wake one"];
-    /// A CPU has looked at `pending` and is about to sleep. The wake comes in between, and nobody hears it.
+    /// A CPU looks at `pending` and falls asleep in two steps. The wake comes in between, and nobody hears it.
+    /// That is a few nanoseconds, so the mistake waits there until one has come.
     AWakeFallsInTheGap => ["carrick-ladder no_wake_falls_between_the_last_look_and_the_sleep"
         says "a wake got lost"];
     /// Every CPU sets CPU 0's alarm.
@@ -44,4 +45,6 @@ carrick_wire::mistakes! {
         says "it has another's alarm"];
     /// A machine is over once its CPUs have finished, whatever they still have to do for each other.
     TheLastErrandIsLost => ["carrick-ladder the_last_errand_counts" says "passes, and should stop"];
+    /// The same if an alarm is due, and the clock hasn't said so yet.
+    ADueAlarmIsLost => ["carrick-ladder an_alarm_that_is_due_counts" says "passes, and should stop"];
 }
