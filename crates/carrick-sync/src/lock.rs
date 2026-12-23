@@ -299,8 +299,14 @@ const LEFT: u64 = 2;
 /// back for a moment. Otherwise a CPU that opens the lock and wants it again at once is always the first to see
 /// it open, and the others may wait for milliseconds.
 ///
+/// **Whoever hasn't got it asks, whatever it has seen.** Our first version asked only after a look at a lock that
+/// was held. But two CPUs can fall into step: each look of the one finds the lock open, and until its attempt the
+/// other one has had it again. On an M4 that went on for up to 165,000 times, and nobody had ever asked (#4521).
+///
 /// It isn't a queue, because the host could stop the CPU that is next in line. So nobody holds back for long, and
-/// among those who have asked, anybody may be first.
+/// among those who have asked, anybody may be first. One CPU alone can't shut another one out, but with three or
+/// more there is no strict limit: whoever gets in after a wait takes back the question of all, and somebody new
+/// may be the next to ask.
 ///
 /// | From | To | Who |
 /// |---|---|---|
@@ -310,9 +316,9 @@ const LEFT: u64 = 2;
 /// | `LEFT` | `HELD` | whoever has asked, or has held back long enough |
 pub struct SpinLock<P: Platform> {
     state: P::U64,
-    /// Somebody has looked in vain. Only a hint, so it guards nothing. It has a word of its own, or whoever opens
-    /// the lock would have to look and write in one step, and pay for that each time. In two steps, what others
-    /// have written between them would be lost.
+    /// Somebody has missed the lock, and waits. Only a hint, so it guards nothing. It has a word of its own, or
+    /// whoever opens the lock would have to look and write in one step, and pay for that each time. In two steps,
+    /// what others have written between them would be lost.
     asked: P::U64,
 }
 impl<P: Platform> SpinLock<P> {
@@ -357,22 +363,24 @@ impl<P: Platform> SpinLock<P> {
         loop {
             let now = self.state.load(Relaxed);
             let may_take = match now {
-                OPEN => true,
                 LEFT if has_asked || held_back == Self::PATIENCE || wrong!(NobodyHoldsBack) => true,
                 LEFT => {
                     held_back += 1;
                     false
                 }
-                _ => {
-                    // Each time, because whoever gets in takes it back, for all of us.
-                    if self.asked.load(Relaxed) == 0 && !wrong!(NobodyAsks) {
-                        has_asked |= self.asked.cas(0, 1, Relaxed, Relaxed).is_ok()
-                    }
-                    false
-                }
+                _ => now == OPEN,
             };
             if may_take && self.state.cas(now, HELD, Acquire, Relaxed).is_ok() {
                 break;
+            }
+            let asks = if wrong!(AsksOnlyIfItIsHeld) {
+                now == HELD
+            } else {
+                !wrong!(NobodyAsks)
+            };
+            // Again and again, because whoever gets in after a wait takes the question back, for all of us.
+            if asks && self.asked.load(Relaxed) == 0 {
+                has_asked |= self.asked.cas(0, 1, Relaxed, Relaxed).is_ok()
             }
             relax(n);
             n = n.saturating_add(1);

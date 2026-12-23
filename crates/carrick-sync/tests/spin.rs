@@ -1,9 +1,14 @@
-//! Who is next at a spinlock. The host stops a CPU just after it has asked, so nothing here is left to chance.
+//! Who is next at a spinlock. A CPU is stopped just after it has asked, or comes too late each time, so nothing
+//! here is left to chance.
 use carrick_sync::*;
 use std::{
     cell::{Cell, UnsafeCell},
+    marker::PhantomData,
     sync::{
-        atomic::{AtomicPtr, AtomicU64},
+        atomic::{
+            AtomicPtr, AtomicU64,
+            Ordering::{self, Acquire},
+        },
         mpsc::{Receiver, Sender, channel},
     },
     thread::{self, ScopedJoinHandle},
@@ -19,10 +24,10 @@ impl RawLock for NoLock {
         unreachable!("only the lock itself is tested here")
     }
 }
-struct Os;
+struct Os<U = AtomicU64>(PhantomData<U>);
 // SAFETY: nobody asks it for anything but atomics.
-unsafe impl Platform for Os {
-    type U64 = AtomicU64;
+unsafe impl<U: AtomU64 + 'static> Platform for Os<U> {
+    type U64 = U;
     type Ptr<T> = AtomicPtr<T>;
     type Cell<T> = UnsafeCell<T>;
     type Lock = NoLock;
@@ -51,7 +56,7 @@ unsafe impl Platform for Os {
 }
 
 /// `f` runs with the lock held. Says how often we have looked in vain, and `look` is told each time.
-fn hold(lock: &SpinLock<Os>, look: impl Fn(u32), f: impl FnOnce()) -> u32 {
+fn hold<U: AtomU64 + 'static>(lock: &SpinLock<Os<U>>, look: impl Fn(u32), f: impl FnOnce()) -> u32 {
     let looks = Cell::new(0);
     let relax = |n| {
         looks.set(looks.get() + 1);
@@ -117,4 +122,49 @@ fn a_stopped_cpu_holds_nobody_up_twice() {
         other.thread.join().unwrap();
         assert_eq!(looks, [SpinLock::<Os>::PATIENCE, 0, 0]);
     })
+}
+
+/// Between our look at an open lock and our attempt to take it, another CPU takes it. It has opened it again when
+/// we look next. So with these atomics we see an open lock each time, and are too late each time. That's how it
+/// went on an M4 (#4521). The other CPU runs the real lock too, on our thread.
+struct TooLate(AtomicU64);
+thread_local! {
+    static WANTED_BY_BOTH: Cell<Option<&'static SpinLock<Os<TooLate>>>> = const { Cell::new(None) };
+    static TOO_LATE: Cell<u32> = const { Cell::new(0) };
+}
+impl AtomU64 for TooLate {
+    fn new(v: u64) -> Self {
+        TooLate(AtomicU64::new(v))
+    }
+    fn load(&self, o: Ordering) -> u64 {
+        self.0.load(o)
+    }
+    fn store(&self, v: u64, o: Ordering) {
+        self.0.store(v, o)
+    }
+    fn cas(&self, old: u64, new: u64, ok: Ordering, err: Ordering) -> Result<u64, u64> {
+        // Whoever takes the lock acquires, and whoever asks for it doesn't. 0 is open to anybody.
+        let takes_an_open_lock = ok == Acquire && old == 0;
+        // The other CPU finds `None` here, so nobody gets in before it.
+        let Some(lock) = takes_an_open_lock.then(|| WANTED_BY_BOTH.take()).flatten() else {
+            return self.0.compare_exchange(old, new, ok, err);
+        };
+        let ours = Cell::new(Ok(old));
+        let attempt = || ours.set(self.0.compare_exchange(old, new, ok, err));
+        assert_eq!(hold(lock, |_| (), attempt), 0, "the lock was open");
+        WANTED_BY_BOTH.set(Some(lock));
+        TOO_LATE.set(TOO_LATE.get() + 1);
+        assert!(TOO_LATE.get() < 10, "too late each time, and it never asks");
+        ours.get()
+    }
+}
+
+/// The first attempt is before its first look. After the second one it asks. The other CPU has opened the lock
+/// before that, so there is a third one. Then the lock is left to it.
+#[test]
+fn whoever_is_too_late_asks() {
+    let lock: &'static _ = Box::leak(Box::new(SpinLock::new()));
+    WANTED_BY_BOTH.set(Some(lock));
+    hold(lock, |_| (), || ());
+    assert_eq!(TOO_LATE.get(), 3);
 }

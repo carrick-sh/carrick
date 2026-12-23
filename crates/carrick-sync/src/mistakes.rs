@@ -187,6 +187,9 @@ carrick_wire::mistakes! {
     /// Whoever finds a lock held doesn't say that they wait.
     NobodyAsks => ["carrick-sync whoever_waits_goes_first"
         says "somebody new has gone first"];
+    /// Whoever has seen the lock open, and was too late, doesn't say that they wait.
+    AsksOnlyIfItIsHeld => ["carrick-sync whoever_is_too_late_asks"
+        says "too late each time, and it never asks"];
     /// A requeue whose two words share a gate.
     LocksOneGateTwice => ["carrick-sync model::threads::many::requeue_same_gate"
         says "a thread sleeps for ever"];
