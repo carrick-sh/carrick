@@ -112,9 +112,13 @@ unsafe impl Platform for Os {
         *LEFT.lock().unwrap() = Some(Left::new(&mut park));
         wait_for(&seat.queued)
     }
-    unsafe fn queue(seat: &Seat, _: &mut At<'_, Drain>) {
-        assert_eq!(seat.number, 7);
-        seat.queued.store(true, Release);
+    unsafe fn queue(seat: *const Seat, _: &mut At<'_, Drain>) {
+        // SAFETY: the thread is there until this has let it run.
+        let seat = unsafe {
+            assert_eq!((*seat).number, 7);
+            &(*seat).queued
+        };
+        seat.store(true, Release);
         wait_for(&GONE)
     }
     fn nudge(_: &Seat) {

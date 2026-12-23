@@ -17,12 +17,14 @@ pub unsafe trait Platform: Sized + 'static {
     type Cell<T>: Slot<T>;
     type Lock: RawLock;
     /// What a CPU needs to run a thread again: its saved stack, and its place in a run queue.
-    /// A thread may be gone before [`Platform::queue`] returns while it still has `&Seat`, so
-    /// every field must be atomic or in an `UnsafeCell`.
     type Seat: Send + Sync;
 
     /// Leaves the thread's stack, and only then calls `park`. If that says yes, the thread sleeps
     /// until `queue`. If it says no, the wait is already over. A drain point.
+    ///
+    /// Whoever calls `park` is no longer on this stack. After a yes the thread may be gone, and `seat`
+    /// and all that was on its stack with it, even before `park` has returned. So move `park` off that
+    /// stack first, and hand nothing on as a reference.
     ///
     /// # Safety
     /// `seat` is the running thread's. If `park` says yes, somebody will call `queue`.
@@ -32,11 +34,13 @@ pub unsafe trait Platform: Sized + 'static {
         park: impl FnOnce() -> bool,
     );
     /// Puts a parked thread on a run queue. Once another CPU can run the thread it may end, and take
-    /// `seat` with it — even before this returns, while it still holds `&Seat`.
+    /// `seat` with it, even before this returns. That's why `seat` isn't a reference. Don't make one that
+    /// lives longer than that, and don't give one to a function that lets the thread run.
     ///
     /// # Safety
-    /// Called exactly once for each `park` that said yes. No other call may use `seat` meanwhile.
-    unsafe fn queue(seat: &Self::Seat, at: &mut At<'_, Drain>);
+    /// Called exactly once for each `park` that said yes. `seat` is valid until the thread runs, and no
+    /// other call may use it meanwhile.
+    unsafe fn queue(seat: *const Self::Seat, at: &mut At<'_, Drain>);
     /// The thread was told something, and may be in user mode. Interrupts its CPU.
     fn nudge(seat: &Self::Seat);
     /// Lends this CPU's own list.
