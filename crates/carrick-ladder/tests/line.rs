@@ -4,7 +4,7 @@
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
-use carrick::{Counts, Error, Kept, LaunchSpec, Machine, StartError, Stdio, System};
+use carrick::{Counts, Error, Kept, LaunchSpec, Machine, Running, StartError, Stdio, System};
 use carrick_bare::build_kernel;
 use carrick_ladder::{
     programs::{TOY as PROGRAMS, TargetArch, committed_bytes},
@@ -62,6 +62,10 @@ fn says_hello(machine: &Machine) {
 }
 const EXITED: End = End {
     how: How::Exited,
+    code: 0,
+};
+const KILLED: End = End {
+    how: How::Killed,
     code: 0,
 };
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
@@ -234,17 +238,88 @@ fn a_program_that_prints_for_ever() {
         assert_eq!(left(&stop(machine)), NOTHING);
     })
 }
-/// It waits for another program that never comes. 1.3c will end it. Until then the kernel says what is wrong.
+/// One that waits for another program for ever, one that prints for ever, and one on each CPU that computes and
+/// never calls the kernel. And one that was started when no CPU was left for it.
 #[test]
-fn a_stop_beside_a_program_that_sleeps() {
+fn a_kill_ends_any_program() {
+    alone(|| {
+        for _ in 0..20 {
+            let machine = machine();
+            let all = busy(&machine);
+            let late = machine.run(program("toy_hello")).expect("a launch");
+            for running in all.iter().chain([&late]) {
+                running.kill().expect("the kernel hears it");
+            }
+            for running in all {
+                let output = running.wait_with_output().expect("it was running");
+                assert_eq!(output.end, KILLED);
+            }
+            // The CPUs had something else to do, or perhaps one of the others was gone already.
+            let late = late.wait_with_output();
+            let never_ran = matches!(late, Err(Error::NotStarted(StartError::Killed)));
+            let ran = matches!(&late, Ok(output) if [KILLED, EXITED].contains(&output.end));
+            assert!(never_ran || ran, "{late:?}");
+            says_hello(&machine);
+            assert_eq!(left(&stop(machine)), NOTHING);
+        }
+    })
+}
+/// The same programs, and nobody kills them. The machine is to stop at once.
+#[test]
+fn a_stop_ends_every_program() {
+    alone(|| {
+        for _ in 0..20 {
+            let machine = machine();
+            let all = busy(&machine);
+            assert_eq!(left(&stop(machine)), NOTHING);
+            for running in all {
+                assert_eq!(running.wait().expect("it was running"), KILLED);
+            }
+        }
+    })
+}
+/// Both CPUs compute from now on, and two more programs are there.
+fn busy(machine: &Machine) -> [Running; 4] {
+    ["toy_token", "toy_endless", "toy_spins", "toy_spins"].map(|name| {
+        let running = machine.run(LaunchSpec {
+            // More than it can print meanwhile.
+            stdout: Stdio::Captured { most: 1 << 30 },
+            ..program(name)
+        });
+        let running = running.expect("a launch");
+        running.loaded().expect("it runs");
+        running
+    })
+}
+#[test]
+fn a_kill_for_a_program_that_is_over() {
+    alone(|| {
+        let machine = machine();
+        let running = machine.run(program("toy_hello")).expect("a launch");
+        assert_eq!(running.wait().expect("it ends"), EXITED);
+        running.kill().expect("it's over already");
+        assert_eq!(left(&stop(machine)), NOTHING);
+        running.kill().expect("it's over already");
+        assert_eq!(running.wait().expect("it has ended"), EXITED);
+    })
+}
+/// The machine is to stop once its program has ended, and that never does.
+#[test]
+fn a_kill_ends_the_grace() {
     alone(|| {
         let machine = machine();
         let running = machine.run(program("toy_token")).expect("a launch");
-        running.loaded().expect("it runs");
-        drop(running);
-        let end = machine.shutdown_counted(Duration::ZERO);
-        let why = format!("{:?}", end.expect_err("it should have crashed"));
-        assert!(why.contains("`Stop` while programs run"), "{why}");
+        let other = machine.clone();
+        let stops = thread::spawn(|| machine.shutdown_counted(LIMIT * 100));
+        // The kernel never sees this one, but the machine says when it takes no more.
+        let too_long = || LaunchSpec::new(TOY, vec![0; 1 << 20]);
+        while !matches!(other.run(too_long()), Err(Error::Stopped)) {
+            thread::yield_now()
+        }
+        running.kill().expect("it can still be killed");
+        let counts = stops.join().expect("no panic").expect("both CPUs halt");
+        assert_eq!(left(&counts), NOTHING);
+        assert_eq!(running.wait().expect("it has loaded"), KILLED);
     })
 }
 /// They end at any moment, and there is only one slot to say so.

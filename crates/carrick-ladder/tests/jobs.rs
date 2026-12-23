@@ -14,14 +14,14 @@ use carrick_ladder::{
         kill, launch, launch_as, only_one_is_at, page, sorted, stop, stop_beside, took, write,
         writers,
     },
-    toy::{START, START_BESIDE, TOY, Toy, ToyRegs},
+    toy::{PASS, START, START_BESIDE, TOY, Toy, ToyRegs},
 };
 use carrick_mem::{Bytes, Sys};
 use carrick_sync::{At, Top};
 use carrick_wire::{Count, End, How, News, Offer, PersonalityName, Request, StartError, bytes_of};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    mem::replace,
+    mem::{replace, take},
 };
 
 const KILLED: News = News::Ended(End {
@@ -242,6 +242,62 @@ impl Busy {
             self.slow.take(&mut self.host, asked)
         }
     }
+}
+/// An answer interrupts the program that computes, and wakes no thread. The program goes on, and its CPU never
+/// goes to look for another one.
+#[test]
+fn an_interrupt_for_nobody_is_no_switch() {
+    alone("an_interrupt_for_nobody_is_no_switch", || {
+        let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        host.hold(WAIT);
+        launch(&mut host, 1, [0; 3], &code(&COMPUTE));
+        let mut reports = slow.keep(&mut host, |_, _| true);
+        only_one_is_at(&host, WAIT);
+        let before = host.counts();
+        slow.take(&mut host, reports.pop().expect("it has loaded"));
+        host.hold(HERE);
+        host.let_go(WAIT);
+        serve(&mut host, &mut slow);
+        only_one_is_at(&host, HERE);
+        let now = host.counts();
+        let more = |what: Count| now[what as usize] - before[what as usize];
+        assert_eq!(more(Count::Reply), 1, "answers that the kernel has seen");
+        assert_eq!(more(Count::Switch), 0, "it gives way to nobody");
+        stop_beside(&mut host);
+        host.let_go(HERE);
+        serve(&mut host, &mut slow);
+        host.wait_for_the_end()
+    })
+}
+/// One CPU, and two programs that pass a token. Nothing interrupts them, so each count is exact: whoever takes it
+/// wakes the other one, which has taken it too then. The first one takes it once more, and sleeps.
+#[test]
+fn a_switch_for_three_passes() {
+    alone("a_switch_for_three_passes", || {
+        let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        // The control thread's first switch isn't one of theirs.
+        serve(&mut host, &mut slow);
+        let mut switches = |times: u64| {
+            let again = Step::Repeat { back: 1, times };
+            let child = [Step::Call([PASS, 0, 0]), again, LEAVE];
+            let len = child.len() as u64 * Step::LEN;
+            let start = Step::Call([START_BESIDE, CODE + Step::LEN, len]);
+            let before = host.counts();
+            let own = code(&[&[start][..], &child].concat());
+            launch(&mut host, 1, [0; 3], &own);
+            // The kernel sleeps then, so both have ended.
+            let mut loaded = slow.keep(&mut host, |_, _| true);
+            let now = host.counts();
+            slow.take(&mut host, loaded.pop().expect("it has loaded"));
+            serve(&mut host, &mut slow);
+            assert_eq!(take(&mut slow.news), [(1, News::Loaded), (1, EXITED)]);
+            now[Count::Switch as usize] - before[Count::Switch as usize]
+        };
+        let few = switches(99);
+        let more = switches(99 + 9_999) - few;
+        assert_eq!(more, 6_666, "switches for 2 * 9,999 passes");
+        stop(host)
+    })
 }
 /// Once the program is over and the host hasn't all the bytes, once while the report is on its way, and once long
 /// after that.

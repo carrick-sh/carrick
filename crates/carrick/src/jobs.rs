@@ -274,6 +274,23 @@ impl Board {
             State::Ended(end) => Some(Ok(end)),
         })?
     }
+    /// Tells the kernel to end this program, unless it's over. As for a launch, it waits for the kernel to ask.
+    pub fn kill(&self, job: JobId) -> Result<(), Error> {
+        let asked = self.wait(|now| {
+            if now.stopping && wrong!(NoKillInTheGrace) {
+                return Some(Err(Error::Stopped));
+            }
+            // First of all: there may be no kernel any more that could ask.
+            if now.jobs.get(&job.0)?.state.is_over() && !wrong!(KillsWhatIsOver) {
+                return Some(Ok(None));
+            }
+            now.asking.take().map(|asked| Ok(Some(asked)))
+        })??;
+        if let Some(asked) = asked {
+            tell(asked, Verb::Kill, job);
+        }
+        Ok(())
+    }
     /// Nobody will ask for this one again.
     pub fn forget(&self, job: JobId) {
         let mut now = self.now();
@@ -296,18 +313,8 @@ impl Board {
         drop(self.changed.wait_timeout_while(now, grace, |now| {
             now.over.is_none() && now.jobs.values().any(|job| !job.state.is_over())
         }));
-        let (into, reply) = self.wait(|now| now.asking.take())?;
-        let stop = Command {
-            verb: Verb::Stop as u32,
-            job: JobId(0),
-            personality: PersonalityName::of(b""),
-            stdio: [Offer::NONE; 3],
-            payload: 0,
-        };
-        // `wants_command` has made sure that there is room.
-        if let Some(count) = into.fill([bytes_of(&stop), &[]]) {
-            reply.send(Reply { count, error: None });
-        }
+        let asked = self.wait(|now| now.asking.take())?;
+        tell(asked, Verb::Stop, JobId(0));
         let why = self.over();
         if matches!(why, Error::Stopped) {
             Ok(())
@@ -325,6 +332,20 @@ impl Board {
     pub fn doorbells_and_stops(&self) -> (u64, u64) {
         let now = self.now();
         (now.doorbells, now.stops)
+    }
+}
+/// A command that is only about a job, or about none.
+fn tell((into, reply): (GuestBuf, ReplyTo), verb: Verb, job: JobId) {
+    let command = Command {
+        verb: verb as u32,
+        job,
+        personality: PersonalityName::of(b""),
+        stdio: [Offer::NONE; 3],
+        payload: 0,
+    };
+    // `wants_command` has made sure that there is room.
+    if let Some(count) = into.fill([bytes_of(&command), &[]]) {
+        reply.send(Reply { count, error: None });
     }
 }
 /// A program, and where its standard output and error go.

@@ -259,6 +259,13 @@ impl Running {
     pub fn wait(&self) -> Result<End, Error> {
         self.board.ended(self.job)
     }
+    /// Ends the program, wherever it is, but not what it has started. If it's over already, nothing happens.
+    ///
+    /// Returns once the kernel has been told, and [`wait`](Running::wait) says what became of it: it may have
+    /// ended by itself just before that. Its output up to then still comes.
+    pub fn kill(&self) -> Result<(), Error> {
+        self.board.kill(self.job)
+    }
     pub fn wait_with_output(self) -> Result<Output, Error> {
         let end = self.wait()?;
         let written = |pipe: &Arc<Pipe>| take(&mut *lock(&pipe.kept));

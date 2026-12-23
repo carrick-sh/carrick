@@ -29,6 +29,10 @@ carrick_wire::mistakes! {
     CopiesUnderTheLock => ["carrick api::tests::a_long_copy_holds_up_nobody" says "it is still waiting for the kernel"];
     /// A stream is closed while its last bytes are still being copied, and the kernel hears of that first.
     CloseOvertakesSend => ["carrick jobs::tests::a_close_waits_for_the_bytes" says "it was closed before its bytes came"];
+    /// A program is over, and so is its machine. To kill it, the host waits for the kernel all the same.
+    KillsWhatIsOver => ["carrick-ladder a_kill_for_a_program_that_is_over" says "it's over already"];
+    /// The machine is to stop, and its programs may go on for a while. Nobody can end them sooner.
+    NoKillInTheGrace => ["carrick-ladder a_kill_ends_the_grace" says "it can still be killed"];
     /// A kernel that never asks for a program keeps the embedder for ever.
     StartHasNoEnd => ["carrick api::tests::a_machine_has_until_then_to_start" says "it is still waiting for the kernel"];
 }

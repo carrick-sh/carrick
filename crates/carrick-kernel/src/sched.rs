@@ -466,7 +466,7 @@ impl Left {
 pub(crate) fn give_way<A: Arch>(at: &mut At<'_, Top>) {
     let desk = Desk::<A>::here();
     let alone = desk.queue.with(at, |queue, _| queue.first.is_none());
-    if alone || wrong!(ProgramKeepsItsCpu) {
+    if alone && !wrong!(GivesWayToNobody) || wrong!(ProgramKeepsItsCpu) {
         return;
     }
     let seat = must(desk.seat.get(), "nobody runs here");

@@ -159,6 +159,8 @@ carrick_wire::mistakes! {
     /// A thread waits for a CPU, and the program that an interrupt has stopped goes on.
     ProgramKeepsItsCpu => ["carrick-ladder a_command_gets_a_cpu"
         says "the kernel sleeps, and wants no command"];
+    /// Nobody waits for the CPU, and each interrupt costs a trip to the scheduler and back all the same.
+    GivesWayToNobody => ["carrick-ladder an_interrupt_for_nobody_is_no_switch" says "it gives way to nobody"];
     /// The control thread goes behind all the programs that are ready.
     CommandsWaitTheirTurn => ["carrick-ladder a_command_gets_a_cpu"
         says "the kernel sleeps, and wants no command"];
