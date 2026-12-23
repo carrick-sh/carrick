@@ -1,7 +1,7 @@
 {
   "program": "calls",
   "arch": "aarch64",
-  "program_sha256": "af942825cc6732f2b7914caea75ab3f02bd7adf97fb60c7db97a6859fdeba7a0",
+  "program_sha256": "18c81546e0345579474de09ce346dc97f85e085ad44bd3061c4fd9af50369ca6",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",

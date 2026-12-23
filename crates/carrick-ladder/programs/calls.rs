@@ -9,9 +9,9 @@ fn panic(_: &PanicInfo) -> ! {
     loop {}
 }
 
-// Exactly 10,000,000 calls to a number Linux lacks on both x86-64 and aarch64.
+// Exactly 25,000,000 calls to a number Linux lacks on both x86-64 and aarch64.
 // The first answer is checked against -ENOSYS (-38).
-const ROUNDS: u64 = 10_000_000;
+const ROUNDS: u64 = 25_000_000;
 const UNKNOWN_CALL: u64 = 0x7fff;
 const ENOSYS_RET: i64 = -38;
 

@@ -215,4 +215,8 @@ pub const TESTS: &[TestSpec] = &[
         name: "control_a_stack_too_full",
         rule: TestRule::Fatal,
     },
+    TestSpec {
+        name: "a_program_cant_read_the_tables_places",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
 ];

@@ -600,7 +600,7 @@ mod tests {
         Machine::builder(System::from_kernel_file(KERNEL.clone())).memory(RAM)
     }
     fn machine() -> Machine {
-        builder().start(LIMIT).expect("a machine")
+        builder().start(LIMIT / 2).expect("a machine")
     }
     /// Whatever the seed is, programs get random bytes that differ. So nobody else notices one that is easy to
     /// guess. That a byte is the same in all of these by chance happens once in 2^72 runs, for one place.
@@ -756,7 +756,7 @@ mod tests {
     #[test]
     fn a_machine_can_have_so_much_memory_and_no_more() {
         alone(|| {
-            let with = |bytes| builder().memory(bytes).start(LIMIT);
+            let with = |bytes| builder().memory(bytes).start(LIMIT / 2);
             let most = |bytes| match with(bytes).err() {
                 Some(Error::TooMuchMemory { most }) => most,
                 other => panic!("{bytes:#x} bytes: {other:?}"),
@@ -783,7 +783,7 @@ mod tests {
         };
         alone(move || {
             handle(nothing as extern "C" fn(i32) as usize);
-            let why = builder().start(LIMIT).err();
+            let why = builder().start(LIMIT / 2).err();
             handle(libc::SIG_DFL);
             assert!(
                 matches!(why, Some(Error::SignalInUse(libc::SIGSTKFLT))),
@@ -798,7 +798,7 @@ mod tests {
     fn a_second_machine_is_refused_by_name() {
         alone(|| {
             let first = machine();
-            let why = builder().start(LIMIT).err();
+            let why = builder().start(LIMIT / 2).err();
             assert!(matches!(why, Some(Error::OneMachinePerProcess)), "{why:?}");
             first.shutdown(Duration::ZERO).expect("it stops");
             machine().shutdown(Duration::ZERO).expect("it stops");

@@ -1,5 +1,5 @@
 //! Linux file descriptors, checked once at the syscall door, and how a file is open.
-use crate::{Answer, Cpu, FromArg, call::only_here::OnlyHere};
+use crate::{Answer, Cpu, FromAnyArg, FromArg, X86_64, call::only_here::OnlyHere};
 use carrick_wire::{check, low_half, record, wrong};
 use core::marker::PhantomData;
 
@@ -16,6 +16,8 @@ impl Fd {
     /// Converts a raw syscall argument into an [`Fd`].
     ///
     /// Linux reads the low 32 bits as a signed C `int`; negative values return `None`.
+    ///
+    /// Bare: a register, and this makes the type of it.
     pub const fn new(raw: u64) -> Option<Fd> {
         let low = (raw & 0xffff_ffff) as u32;
         if low > i32::MAX as u32 {
@@ -24,6 +26,7 @@ impl Fd {
         Some(Fd(low))
     }
 
+    /// Bare: the descriptor's number.
     pub const fn get(self) -> u32 {
         self.0
     }
@@ -58,9 +61,9 @@ impl From<Fd> for FdWord {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CloseOnExec(pub bool);
 impl OnlyHere for CloseOnExec {}
-impl FromArg for CloseOnExec {
-    fn from_arg(raw: u64) -> Option<CloseOnExec> {
-        Some(CloseOnExec(raw & 1 != 0))
+impl FromAnyArg for CloseOnExec {
+    fn from_any_arg(raw: u64) -> CloseOnExec {
+        CloseOnExec(raw & 1 != 0)
     }
 }
 impl From<CloseOnExec> for Answer {
@@ -109,6 +112,8 @@ impl<C: Cpu> OpenFlag<C> {
 
     /// Builds with exactly one bit, and outside the [`Access`]. Whether a flag of no bits is set, or one of several, has
     /// no single answer.
+    ///
+    /// Bare: the flag's one bit, and this makes the type of it.
     const fn bit(bit: u32) -> Self {
         check(bit.is_power_of_two() && bit > 3, "a flag is one bit");
         OpenFlag(bit, PhantomData)
@@ -173,16 +178,53 @@ impl<C: Cpu> OpenFlags<C> {
     }
 }
 impl<C: Cpu> OnlyHere for OpenFlags<C> {}
-impl<C: Cpu> FromArg for OpenFlags<C> {
+impl<C: Cpu> FromAnyArg for OpenFlags<C> {
     /// Any bits of the low half. Which ones it takes is for each call to say.
-    fn from_arg(raw: u64) -> Option<Self> {
+    fn from_any_arg(raw: u64) -> Self {
         let bits = low_half(raw);
         let kept = if wrong!(HalfOfTheOpenFlags) {
             0xffff
         } else {
             u32::MAX
         };
-        Some(OpenFlags(bits & kept, PhantomData))
+        OpenFlags(bits & kept, PhantomData)
+    }
+}
+
+/// What pipe2(2) takes: `O_NONBLOCK`, `O_DIRECT` and `O_CLOEXEC`. Anything else is EINVAL, so this has to be read with an
+/// error, and nobody can forget that.
+///
+/// Linux knows `O_EXCL` there too, for `watch_queue(7)`. We don't.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PipeFlags<C: Cpu>(OpenFlags<C>);
+impl<C: Cpu> PipeFlags<C> {
+    /// Without an access, because each end has its own.
+    pub const fn flags(self) -> OpenFlags<C> {
+        self.0
+    }
+}
+impl<C: Cpu> OnlyHere for PipeFlags<C> {}
+impl<C: Cpu> FromArg for PipeFlags<C> {
+    fn from_arg(raw: u64) -> Option<Self> {
+        let flags = OpenFlags::from_any_arg(raw);
+        let known = [OpenFlag::NONBLOCK, OpenFlag::DIRECT, OpenFlag::CLOEXEC];
+        (flags.is_only(&known) || wrong!(PipeTakesAnyFlag)).then_some(PipeFlags(flags))
+    }
+}
+/// What dup3(2) takes: `O_CLOEXEC`, which has the same number on both CPUs. Anything else is EINVAL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dup3Flags(CloseOnExec);
+impl Dup3Flags {
+    pub const fn closes(self) -> CloseOnExec {
+        self.0
+    }
+}
+impl OnlyHere for Dup3Flags {}
+impl FromArg for Dup3Flags {
+    fn from_arg(raw: u64) -> Option<Self> {
+        let flags = OpenFlags::<X86_64>::from_any_arg(raw);
+        let known = flags.is_only(&[OpenFlag::CLOEXEC]) || wrong!(Dup3TakesAnyFlag);
+        known.then_some(Dup3Flags(CloseOnExec(flags.has(OpenFlag::CLOEXEC))))
     }
 }
 /// `F_GETFL`.

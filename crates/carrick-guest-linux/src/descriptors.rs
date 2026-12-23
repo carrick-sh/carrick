@@ -319,19 +319,28 @@ impl<S: Sys> Files<S> {
     /// the child is committed, because it needs memory. If there is no child after all, drop it.
     pub(crate) fn copy_for_a_child(&self, at: &mut At<'_, Top>) -> Result<Files<S>, NoMemory> {
         let (mut torn, mut from) = (Table::new(), Some(Fd::STDIN));
-        while wrong!(CopyInSteps) {
-            let next = self.table.with(at, |table, _| {
-                let (&fd, Descriptor { file, closes }) = table.open.starting_at(&from?)?;
-                let (file, closes) = (file.clone(), *closes);
-                Some((fd, Descriptor { file, closes }))
-            });
-            let Some((fd, descriptor)) = next else {
-                return Ok(Files::of(torn));
-            };
-            drop(torn.open.insert(Room::new(at)?, fd, descriptor));
-            from = after(fd)
-        }
         let mut rooms = Rooms::new();
+        let mut in_steps = wrong!(CopyInSteps);
+        if wrong!(CopyInManyHolds) {
+            in_steps = true;
+            let n = self.table.with(at, |table, _| table.each().count());
+            rooms.add(at, n)?
+        }
+        if in_steps {
+            loop {
+                let next = self.table.with(at, |table, _| {
+                    let (&fd, Descriptor { file, closes }) = table.open.starting_at(&from?)?;
+                    let (file, closes) = (file.clone(), *closes);
+                    Some((fd, Descriptor { file, closes }))
+                });
+                let Some((fd, descriptor)) = next else {
+                    return Ok(Files::of(torn));
+                };
+                let room = rooms.take().map_or_else(|| Room::new(at), Ok)?;
+                drop(torn.open.insert(room, fd, descriptor));
+                from = after(fd)
+            }
+        }
         loop {
             // Another thread may have opened more since the last look. Each round has room for more than the one before,
             // and there are never more than the limit allows.
@@ -378,7 +387,8 @@ struct Rooms<S: Sys> {
     parts: Array<Array<Room<S>, S>, S>,
 }
 impl<S: Sys> Rooms<S> {
-    /// So that no part needs frames that lie side by side.
+    /// So that no part needs frames that lie side by side. The list of parts does, from 21,761 rooms on: 32 of them for
+    /// 524,288. Without those, a fork says ENOMEM although there may be enough memory in small pieces.
     ///
     /// Bare: a count of rooms.
     const PART: usize = PAGE / size_of::<Room<S>>();

@@ -145,8 +145,7 @@ carrick_wire::mistakes! {
     /// The kernel hears that it can't close a stream, because the machine is about to stop. It gives up then.
     CutRefusesAClose => ["carrick stdio::tests::a_write_that_hangs_can_be_cut" says "a close always works"];
     /// Standard output and error go to one place in two streams, and overtake each other there.
-    OnePlaceTwoStreams => ["carrick process::two_names_of_one_place_are_one_offer" says "somebody offers 2",
-        "carrick-ladder on_carrick::stdout_and_stderr_keep_their_order" says "in another order"];
+    OnePlaceTwoStreams => ["carrick process::two_names_of_one_place_are_one_offer" says "somebody offers 2"];
     /// A thread of ours still hangs in a write, and `shutdown` says that all is well.
     StuckInSilence => ["carrick process::a_slow_lent_descriptor_stops_nothing_else" says "nobody hears that a thread hangs"];
     /// One of our threads takes a signal that was sent to this process.

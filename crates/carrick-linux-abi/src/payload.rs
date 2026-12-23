@@ -5,6 +5,8 @@ use core::{ffi::CStr, iter};
 record! {
     /// Then come the arguments and the environment, each with its zero, and then the program. Nothing
     /// follows that.
+    ///
+    /// Bare: `args`, `env` and `program_len` are counts, as the host has written them.
     struct Head {
         args: u32,
         env: u32,
@@ -13,6 +15,8 @@ record! {
 }
 
 /// One definition for both sides. Two payloads that say the same have the same bytes.
+///
+/// Bare: `args` and `env` are counts of strings, and `program` is a whole file.
 #[derive(Clone, Copy, Debug)]
 pub struct Payload<'a> {
     /// At the first argument. There are as many as `args` and `env` say.
@@ -25,6 +29,8 @@ pub struct Payload<'a> {
 impl<'a> Payload<'a> {
     /// `None` if anything is missing or left over. Every number may be wrong, and that costs no more than
     /// to look through `from` once.
+    ///
+    /// Bare: the host's bytes, and this makes the type of them.
     pub fn read(from: &'a [u8]) -> Option<Payload<'a>> {
         let mut at = Cursor::new(from);
         let head: Head = at.take()?;
@@ -57,6 +63,8 @@ impl<'a> Payload<'a> {
     }
     /// How many bytes [`write`](Payload::write) needs. `None` if there is no such number. It doesn't look at
     /// how many strings there are, and `write` does.
+    ///
+    /// Bare: a file's bytes, and a count of bytes.
     pub fn len(args: &[&CStr], env: &[&CStr], program: &[u8]) -> Option<usize> {
         let strings = args.iter().chain(env);
         let mut lens = strings.map(|text| text.to_bytes_with_nul().len());
@@ -65,6 +73,8 @@ impl<'a> Payload<'a> {
     }
     /// Returns how much it has written. `None` if there's no room for all of it, or no payload can hold
     /// that much.
+    ///
+    /// Bare: a file's bytes, room for the payload's, and a count of bytes.
     pub fn write(args: &[&CStr], env: &[&CStr], program: &[u8], into: &mut [u8]) -> Option<usize> {
         let mut to = Writer::new(into);
         to.put(&Head {
@@ -79,6 +89,7 @@ impl<'a> Payload<'a> {
         Some(to.len())
     }
 }
+/// Bare: the same count, for an iterator.
 fn places(n: u32) -> usize {
     index(n.into())
 }

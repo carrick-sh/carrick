@@ -6,7 +6,7 @@ For builders. You don't need the debates behind this. **D4.3** means section 4.3
 
 ## Rules for every piece
 
-- **A pull request starts from `next`, and never from another pull request.** If you need something that hasn't landed, wait or take another piece. A draft may open before that, if it builds on `next` alone. One pull request for each numbered piece, or smaller. Someone other than your own agent reviews it.
+- **A pull request starts from `main`, and never from another pull request.** If you need something that hasn't landed, wait or take another piece. A draft may open before that, if it builds on `main` alone. One pull request for each numbered piece, or smaller. Someone other than your own agent reviews it.
 - **Clean room:** never read Linux, glibc, QEMU or other copyleft source.
 - **Planted mistakes ship with the piece.** Write down how your code could be wrong, and which test notices. Each such mistake stays in the tree, and CI plants it in every pull request of its lane and at every landing (`DESIGN.md` 8). That's for a changed test as much as for changed code. #4431 made a test 500 times faster, and it no longer noticed that SYSCALL left interrupts on. Nothing else did either. What no hook can reach, such as an instruction in assembly, you break by hand once, and the pull request says so.
 - **A test holds on a busy machine too,** when it passes and when it notices its planted mistake. Try both 100 times beside a load. Then give the whole test a single one of the host's cores, on Linux with `taskset -c 1`. There its CPUs run in turns, so a test that only gives them some fixed time fails each time, and not now and then. `nobody_leaves_idle_during_the_check` gave two CPUs 0.2 ms to go to sleep. On one core they met once in 500 rounds.
@@ -18,7 +18,7 @@ For builders. You don't need the debates behind this. **D4.3** means section 4.3
 - **Traits have no default answers,** and a test double fails on a call it didn't expect.
 - **Guest crates are `no_std` with no writable statics,** except the CPU leaves and the kernel binary. Neutral crates have no `cfg` for a CPU or a host.
 - **Releasing takes the token.** Nothing that holds a place in a gate or a lock is released by `Drop` (D3, RANK).
-- **To bring code from `main` or a spike:** first commit copies the files as they are, second commit changes them. Name the source commit.
+- **To bring code from `old` or a spike:** first commit copies the files as they are, second commit changes them. Name the source commit.
 - **There is no line count to hit or to stay under.** What counts is whether the piece keeps to the rules of D3.
 - **The interface has one keeper, builder C.** If a signature is wrong, open a pull request that changes both sides. Don't work round it.
 - **Run `scripts/lint.sh` before you push.** It's what CI runs. If a lint is wrong about a line, write `#[expect(.., reason = "..")]`. If it's often wrong, say so, and it goes.
@@ -166,7 +166,7 @@ RAM is one mapping, aligned to 2 MiB, that a forked child doesn't inherit. It st
 - **The kick needs no signal handler.** Block the signal on the CPU's thread, unblock it only inside `KVM_RUN` with `KVM_SET_SIGNAL_MASK`, and keep a flag beside it (`machine.md` 1 has the loop). **Take the signal off the queue first, then read the flag.** The other way round lost 41 kicks of 104. The spike has this as a second way to kick; leave its `SIGUSR1` handler behind. A kick already pending must return before any guest instruction.
 - **Ring by exiting,** not with an `ioeventfd`. They are level in speed, and exiting works the same on the Mac. Expect 5 to 8 µs there and back for requests close together, and 16 to 18 µs when they are 1 ms apart.
 - `map_image` adds a read-only memory slot. **A guest write to it arrives as a device write,** and KVM would carry on past the instruction. Return `Stop::Broken`.
-- Take the x86 CPUID table from `main`: `crates/carrick-x86/src/cpuid.rs` becomes `carrick-cpu-model`. Turn on x2APIC, the TSC deadline timer, and KVM's own leaves for steal time and flushing, which the x86 leaf looks for.
+- Take the x86 CPUID table from `old`: `crates/carrick-x86/src/cpuid.rs` becomes `carrick-cpu-model`. Turn on x2APIC, the TSC deadline timer, and KVM's own leaves for steal time and flushing, which the x86 leaf looks for.
 - **Don't read** `crates/carrick-vmm-kvm/src/kvm.rs`. It names private Linux functions.
 
 *Tests:* the wake, kick and memory rows of 0.7, `no_signal_handler_is_installed`, and `a_write_to_an_image_stops_the_machine`.
@@ -265,7 +265,7 @@ After 0.1 lands, 0.4, 0.5, 0.7 and 0.8 share no files. **Slice 0 ends** when eve
 
 ## The order
 
-**A pull request starts from `next`, and never from another pull request.** A piece *lands* only when everything in its "needs" column has. Its draft may open earlier. Once 1.0b has landed the signatures are on `next`, so it builds, and only its tests are red.
+**A pull request starts from `main`, and never from another pull request.** A piece *lands* only when everything in its "needs" column has. Its draft may open earlier. Once 1.0b has landed the signatures are on `main`, so it builds, and only its tests are red.
 
 **First, up to the line:**
 
@@ -518,7 +518,8 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 | `a_program_that_never_runs_is_reported`: nobody's personality, and code that is no program | – |
 | `many_programs_that_never_run`, 3,200 of them, side by side. The host must hear of a stream before it hears of the failure. Which CPU is faster is luck, so `a_launch_that_fails_beside_a_slow_host` notices the mistake | – |
 | `standard_error_is_a_stream_of_its_own`: a program has both outputs, and writes to one | – |
-| `a_full_stream_makes_the_writer_wait`. Each call writes twice what a stream holds, and begins somewhere else in its buffer. It counts the switches of threads, so a program that never waits doesn't pass | `SendsFromTheStart` |
+| In `streams.rs`: `a_full_stream_makes_the_writer_wait`. One call writes twice what a stream holds. The host looks only when the kernel sleeps, and finds the stream full each time, though it takes only a part | `SendsFromTheStart`, `StreamSendsOnce` |
+| `a_pipe_brings_everything`. Nobody reads before the pipe is full, so on a real CPU too the program waits and goes on | – |
 | `a_closed_host_end_is_an_error_and_no_hang` | `HostErrorForgotten` |
 | `a_program_that_prints_for_ever`. The host keeps so much and closes its end, and the machine goes on | – |
 | `many_programs_side_by_side`, 800 of them | `LooksThenClears` |
@@ -647,7 +648,7 @@ fn stack_at(place: usize) -> NonNull<u8>;     // in `Arch`: where `map_stack` pu
 | **1.0b** (#4433) | `panic`, `expect_used`, `unreachable` and `unimplemented` in `guest`. `stop` and `check` each expect one lint |
 | **1.0c** | All the rest |
 
-Each of them fixes what its own lines find. A pull request that was open when 1.0c landed fixes its findings when it merges `next`.
+Each of them fixes what its own lines find. A pull request that was open when 1.0c landed fixes its findings when it merges `main`.
 
 This is the whole of the new part of `Cargo.toml`:
 
@@ -784,7 +785,7 @@ done
 | `ref_`, `frames` and `tables` in `carrick-mem`, `sched` and `host` in `carrick-kernel` | the same, with one `#![expect]` at the top of each file | A count, the word that says the kernel is there, and who owns a slot. The reason names the partner |
 | `bytes` and `racy` in `carrick-wire` | the four lints for bytes, the same way | They are the mechanism |
 | The CPU leaves | `indexing_slicing` | Page tables and vectors are the CPU's own. Their machine code as bytes is an `#[expect]` at each place |
-| `carrick-soft*` | the three casts and `indexing_slicing`, with one `#![expect]` for each crate. Until 1.7c also the rest of 1.7a's list | An instruction's arithmetic wraps and truncates by definition. The rest is what came from `main` |
+| `carrick-soft*` | the three casts and `indexing_slicing`, with one `#![expect]` for each crate. Until 1.7c also the rest of 1.7a's list | An instruction's arithmetic wraps and truncates by definition. The rest is what came from `old` |
 
 - **Clippy sees only what it compiles.** The CPU leaves, the Mac's adapter and the guests are empty on the host, so each is linted for its real target.
 - **CI's file:** only the director can push a change to `.github/workflows/`. Send the text with the pull request. From then on the lists change in `scripts/lint.sh`, which anybody can.
@@ -1003,7 +1004,7 @@ struct Home<A: Arch> { ready: AtomicU32, /* then, each written once: memory, loc
 | Row | Planted |
 |---|---|
 | `a_kill_ends_a_program`, wherever it is: it waits for the token, it computes and never calls, it waits while it loads, or it hasn't begun | `KillTellsNobody`, `NudgeWakesNobody` |
-| `a_kill_finds_a_program_at_its_new_cpu`. It sleeps on our CPU. We wake it and stay awake, so it goes on at the other one, and computes there. Each round is such a meeting: if it slept elsewhere, the round begins again | `OnlyItsFirstCpuIsKnown` |
+| `a_kill_finds_a_program_at_its_new_cpu`. It sleeps on our CPU. We wake it and stay awake, so it goes on at the other one, and computes there. Each round is such a meeting: if it slept elsewhere, the round begins again. In every second round the kill waits until that CPU has noted `EnterUser`, so the program computes for certain | `OnlyItsFirstCpuIsKnown` |
 | `a_call_ends_its_own_program`: a call has an object wait for a time, and that one ends the program, on the way back or while it computes. Its own CPU does that, so nobody sends an interrupt | `LooksBeforeItDrains` |
 | `killed_programs_leave_the_token`. Three programs pass a token on two CPUs, and die at a moment that is another one each time. Two more then pass it on. They call all the time, so they need no interrupt | – |
 | `the_first_to_end_a_process_wins`: a kill, a second one with another reason, and the program's own exit with 7. The program makes calls at the other CPU by then, or the kill would always be the first | `TheSecondEndWins` |
@@ -1129,7 +1130,7 @@ impl<S: Sys> Stream<S> {
     pub(crate) fn open(at: &mut At<'_, Top>, requests: &'static Requests<S>, offer: Offer) -> Result<Ref<Stream<S>>, NoMemory>;
     pub(crate) fn channel(&self) -> &Ref<Channel<S>>;         // for a job, which mustn't keep the stream open
 }
-enum OutWant { Room, ToSend, Taken(u64) }                     // `Taken`: the host has the first n bytes, or never will
+enum OutWant { Turn { at_once: u64 }, Room { at_once: u64 }, ToSend, Taken(u64) }   // `Taken`: the host has the first n bytes, or never will
 pub enum InFlight<S: Sys> { Channel { channel: Ref<Channel<S>>, half: Half }, Command, Report }   // `Held` goes
 impl<S: Sys> Channel<S> { pub(crate) fn answered(this: &Ref<Self>, at: &mut At<'_, Drain>, half: Half, slot: OwnedSlot, reply: Reply); }   // from `HostPort::drain`
 // `Requests` also gets the free stream ids, and the pools of `Stream` and `Channel`
@@ -1138,9 +1139,10 @@ impl<S: Sys> Channel<S> { pub(crate) fn answered(this: &Ref<Self>, at: &mut At<'
 - **Why two types.** An object that waits at its own gate keeps itself alive. So a `Stream` that did would never end, and stdout would never close. Programs hold the `Stream`. When its last `Ref` goes, it tells the `Channel`, which sends what is queued, takes back its nodes and closes.
 - **Nothing else goes out for a stream until its `Open` is answered.** Bytes may be written meanwhile.
 - **A stream holds 64 KiB, or less if the memory is in pieces** (`DESIGN.md` 4.8). There is one path: the ring is as long as the run of frames that it got.
-- **When the host closes its end,** the queued bytes are dropped, and the next `write` gets the error. Nobody waits for room that won't come.
+- **A write of up to 4,096 bytes goes in as one,** whoever else writes, as into a pipe of Linux (`PIPE_BUF` in pipe(7)). A writer first gets its turn. If too little is free, it keeps the turn and waits for room, and all others wait behind it. Without a turn, short lines could go past a write of 4,096 bytes for ever. Where the ring ends, the write goes on at its beginning, in the same turn. If it fails halfway, because the program's buffer ends there or its memory does, none of it goes. A longer write takes what is free, and others may come in between.
+- **When the host closes its end,** the queued bytes are dropped, and the next `write` gets the error. Nobody waits for room that won't come: a writer in its turn hears of it, and so does everybody behind it.
 - **A stream asks for input only after somebody's first `read`.** So standard output never asks.
-- **A stream counts bytes, and Linux counts pages.** A write that runs into a hole leaves here what was good. A pipe on Linux takes each page of the buffer whole or not at all, so 8 good bytes before a hole are EFAULT. That is Linux's own rule and not the stream's: `carrick-guest-linux/src/write.rs` looks at each page before it hands it on. Leave the stream as it is.
+- **Where a long write stops at a hole is the personality's business.** A pipe on Linux takes a buffer in pieces of a page, each whole or not at all. So 8 good bytes before a hole are EFAULT, and 5000 are 4096. `carrick-guest-linux/src/write.rs` cuts the buffer into these pieces, and the stream takes each one whole or not at all. If somebody hands the stream more at once, it keeps what was good.
 
 *Faked:* the CPU and the host. `fake_cpu/host.rs` has a host that never answers by itself. A test takes each request, keeps it, and answers what it likes. The fake CPU knows when every CPU sleeps and nothing is on its way to one. So "the kernel doesn't do that yet" is a kernel that sleeps, and needs no time limit. A test can also hold whoever comes to an address of its program. That CPU then counts as one that sleeps. So two CPUs meet in the middle of a copy, each time and not by luck.
 
@@ -1160,9 +1162,13 @@ The host remembers jobs, offers and streams as `carrick`'s own does (`fake_cpu/b
 | `a_stream_holds_as_much_as_a_pipe` | it holds its answer to the `Open` back. The program writes 64 KiB and goes on, so it hasn't slept once, and sleeps at the next byte. No clock decides that. Then all of it goes in one piece |
 | `a_stream_in_memory_that_is_all_in_pieces` | the same, in a kernel where no two free frames are neighbours. Programs start, and each has a stream of one page |
 | `a_stream_as_long_as_the_longest_run` | the same, in a kernel that has at most four free frames side by side. Each program has a stream of four pages |
-| `two_writers_keep_their_lines_whole` | it is slow, and two programs have one stream, of a single page. The second one comes while the first one copies. No byte is lost, and each one's come in order. Whether a line is whole it doesn't say yet (#4623) |
-| `the_last_end_closes_after_the_bytes` | the same, and the first program is over long before the second one |
-| `a_write_that_faults_halfway` | nothing odd. The program's buffer ends where nothing is mapped |
+| `two_writers_keep_their_lines_whole` | it is slow, and two programs have one stream, of a single page. The second one comes while the first one copies. Every line is whole, though the ring and what the host takes at a time are no multiple of a line |
+| `a_line_waits_until_all_of_it_fits` | it takes 50 bytes at a time. A program waits with a line of 100 in its turn, and its child stands behind it. No clock decides who is first. The line comes whole, also over the end of the ring |
+| `a_page_beside_a_flood_of_lines` | it takes 100 bytes at a time. A program wants to write a whole page into a stream of one page, and its child writes short lines all the time. The page comes right after the line that has its turn |
+| `a_turn_that_ends_without_room` | it takes nothing. A program waits for room in its turn, and its child stands behind it. Once the program is killed, and the child goes on. Once the host wants no more, and both hear of that |
+| `the_last_end_closes_after_the_bytes` | it is slow, and the first program is over long before the second one |
+| `a_write_that_faults_halfway` | nothing odd. The program writes more than a page, and its buffer ends where nothing is mapped. It hears how much has gone |
+| `a_line_that_faults_halfway` | the same with 30 bytes. None of them go |
 | `an_open_that_the_host_refuses` | it wants nothing |
 | `a_host_that_closes_beside_a_writer` | it wants no more, while a program copies. 100 programs, one after another |
 | `a_reply_that_claims_too_much_stops_the_kernel`, `a_reply_of_nothing_stops_the_kernel`, `an_open_that_moves_bytes_stops_the_kernel`, `a_report_that_moves_bytes_stops_the_kernel`, `a_report_that_is_refused_stops_the_kernel`, `a_close_that_is_refused_stops_the_kernel`, `a_question_for_a_command_that_is_dropped_stops_the_kernel` | it breaks the rules |
@@ -1172,9 +1178,9 @@ The host remembers jobs, offers and streams as `carrick`'s own does (`fake_cpu/b
 
 At the end of each that doesn't stop the kernel, the kernel looks whether every slot and number is back. Two more were planned, and others do their work. `LooksThenClears` loses a reply before the sleep, and `a_host_that_closes_beside_a_writer` notices that too. An object that must run before its CPU idles is in `a_wait_ends_in_time_on_an_idle_cpu`, on real CPUs.
 
-*Planted:* the eight that T6 tried and that no test of its own noticed, and `ClosesBeforeTheBytes`. The review added the plain slips beside them: `OneByteLess`, `StderrIsForgotten`, `ReportBeforeTheOpen`, `ClosedTakesSomething` and `BytesForNothingPass`. They are in `carrick-kernel/src/mistakes.rs`. The larger stream added `ARingLongerThanItsBuffer` and `OnlyOnePageIsShort`, and `ABufferIsAllOrNothing` in `carrick-mem`.
+*Planted:* the eight that T6 tried and that no test of its own noticed, and `ClosesBeforeTheBytes`. The review added the plain slips beside them: `OneByteLess`, `StderrIsForgotten`, `ReportBeforeTheOpen`, `ClosedTakesSomething` and `BytesForNothingPass`. They are in `carrick-kernel/src/mistakes.rs`. The larger stream added `ARingLongerThanItsBuffer` and `OnlyOnePageIsShort`, and `ABufferIsAllOrNothing` in `carrick-mem`. A writer's turn (#4623) added `AByteIsRoomEnough`, `StopsAtTheEndOfTheRing`, `NobodyWaitsBehindTheFirst`, `KilledWriterKeepsItsTurn`, `BrokenKeepsTheTurn` and `HalfALineGoes`.
 
-*Under Miri:* four of these where two CPUs or two programs meet, with fewer lines and jobs. An x86 machine keeps most orders of memory by itself, and Miri doesn't. So a reply, or the command that came with it, can be there too early. **What that finds is luck:** with `TailRelaxed` or `LookRelaxed` planted in the ring, `the_last_end_closes_after_the_bytes` failed with one seed of four, and in another run with `TailRelaxed` with one of sixteen. The ring's own model is what holds those two. Miri's borrow rules are off, because they take minutes for the table of 16,384 slots. So nobody knows yet whether the whole kernel keeps them.
+*Under Miri:* five of these where two CPUs or two programs meet, one of them with two cases, with fewer lines and jobs. An x86 machine keeps most orders of memory by itself, and Miri doesn't. So a reply, or the command that came with it, can be there too early. **What that finds is luck:** with `TailRelaxed` or `LookRelaxed` planted in the ring, `the_last_end_closes_after_the_bytes` failed with one seed of four, and in another run with `TailRelaxed` with one of sixteen. The ring's own model is what holds those two. Miri's borrow rules are off, because they take minutes for the table of 16,384 slots. So nobody knows yet whether the whole kernel keeps them.
 
 *Later:* `Stream::read` and `Incoming`: slice 3, the first program that reads standard input. `Accept`, options, half-close: slice 8.
 
@@ -1244,7 +1250,7 @@ A job is an object, not a thread. Every step is a grant:
 | `no_memory_for_a_launch_is_reported`, at each of its allocations in turn | `IdLeaksOnFailure` |
 | `the_streams_of_a_launch_take_theirs_first`: with free frames side by side, a launch with two outputs needs 30 more than with frames that lie apart | – |
 | `stop_ends_everything_and_halts`, children too | `StopEndsOneProgram` |
-| `a_stop_beside_a_launch`, `a_stop_before_a_child_has_a_thread`, `a_child_comes_while_programs_are_ended` | `StartsBesideTheStop`, `JoinsWhatHasEnded`, `ClosesAfterTheWalk` |
+| `a_stop_beside_a_launch`, `a_stop_before_a_child_has_a_thread`, `a_child_comes_while_programs_are_ended` | `StartsBesideTheStop`, `StartsInWhatHasEnded`, `ClosesAfterTheWalk` |
 | `kills_at_any_time`: 400 programs on four CPUs, killed at random, and a `Stop` in the middle | – |
 
 **Only the CPU that has asked for a command hears it,** and a CPU that a test holds hears nothing. So a test that holds a program and then sends a kill must know that they are on two CPUs. `apart` in `jobs.rs` arranges it: it also holds the control thread, just after it has asked.
@@ -1418,8 +1424,8 @@ struct FirstStack<'a>;  impl FirstStack { fn len(&self) -> usize;  fn write<E>(&
 ```rust
 pub struct Linux<S: Sys>;                   // a `Personality<S>`, where the CPU's registers are `LinuxRegs`
 pub trait LinuxRegs: UserRegs { fn call(&self) -> (Call, [Arg; 6]);  fn answer(&mut self, a: Answer); }
-pub struct Arg(u64);                        // no method returns the number. Only door.rs can turn it into something
-impl Arg { fn fd(self) -> Result<Fd, Errno>;  fn buffer(self, len: Arg) -> Result<UserRange, Errno>;  fn exit_code(self) -> ExitCode; }
+pub struct Arg(u64);                        // no method returns the number. Only args.rs can turn it into something
+arguments! { struct WriteArgs { fd: Fd | EBADF, data(from, len): ReadOrWriteBuffer } }   // see below (#4604)
 // carrick-kernel. Good for any level, and as many bytes as somebody wants
 impl<S: Sys> Kernel<S> { pub fn random<H: Level>(&self, at: &mut At<'_, H>, into: &mut [u8]); }
 // carrick-linux-abi
@@ -1428,6 +1434,42 @@ pub const LINUX: PersonalityName;           // "linux"
 pub struct Program { pub file: Vec<u8>, pub args: Vec<CString>, pub env: Vec<CString> }   // Into<LaunchSpec>
 ```
 
+- **How a call is written (#4604).** Its arguments are declared once, above its function, in the order of the man page. The door has one line for it, `Call::Write => passed.to(|args| write::write(cx, me, args))`, and nobody else sees a number.
+
+  ```rust
+  arguments! {
+      pub(crate) struct Prlimit64Args {
+          who: Option<Tid> | ESRCH,         // the type, and the error for a number that means nothing
+          what: Resource | EINVAL,
+          new: PlaceOrNull<Rlimit>,         // where a record is
+          old: PlaceOrNull<Rlimit>,
+      }
+  }
+  /// prlimit(2). Linux's order: the new limit (EFAULT), who (ESRCH), what (EINVAL), then what is in the new limit (EINVAL).
+  /// If the place for the old one is bad, it's EFAULT, and the new one holds all the same.
+  fn prlimit64(..) {
+      let new = match args.new.read() {
+          Some(place) => Some(place.get(cx)?),  // copied once, and checked afterwards. A bad address is EFAULT here
+          None => None,
+      };
+      let who = args.who.read()?;               // the order of these lines is the order of the errors
+      let what = args.what.read()?;
+      // .. sets the new one ..
+      if let Some(place) = args.old.read() {
+          place.put(cx, old)?;                  // and only here is a bad address for the old one an error
+      }
+  ```
+
+  - *Linux's order isn't the man page's.* Every declaration with more than one error has it in its comment, as Linux showed it, and `carrick-guest-linux/tests/order.rs` asks Linux again on both CPUs. Whoever writes the call moves its rows to `carrick-ladder/tests/linux.rs`, where carrick answers them too.
+  - *`name: Type | ERROR`* is for a type in `carrick-linux-abi` that not every number is one of (`FromArg`). *`name: Type`* is for one that every number is (`FromAnyArg`: flags that a call takes as they are, an exit code, a `Word`), for a `Place`, and for what has an error of its own, such as `LengthOf`. *`name(one, two): Type`* takes two registers, such as a buffer and its length.
+  - *A `Place` is no error until somebody copies.* `read()` just gives it, and `get` and `put` answer EFAULT.
+  - *A record that the call changes,* such as `ppoll`'s time: `let (left, back) = place.get_to_change(cx)?`, and later `back.put(cx, left)`. `back` can only be written.
+  - *A place in the child's memory,* `clone`'s `child_tid`, is a `PlaceInTheChild`. The parent can't write to it.
+  - *An argument that depends on another one* is an `Arg`, and is read once the other is known. One that nobody has decided about is `Undecided`, and nothing can be done with it. A `Word` never becomes an `Arg` or a `Place`. If a record points at something, `args.rs` says what, as `pieces_of_writev` does.
+  - *A call that nobody has written* is an `unwritten struct`. As soon as one argument is read, the compiler wants that word gone, and then it warns of each that nobody reads.
+  - *What doesn't build:* two arguments of different types that change places, the place of one record for another's, an argument that is used twice, a record that is fetched twice, an error that is missing or that never comes, flags of `pipe2` or `dup3` without their EINVAL, a bare number, a seventh register.
+  - *What nobody sees but the man page and real Linux:* two arguments of the same type that change places, such as `prlimit64`'s two limits, and a declaration that has them in the wrong order itself.
+  - *A function that is called often* is `#[inline]`, reads its arguments and hands typed values on, as `write` does.
 - **Two calls,** `write` and `exit_group`. Anything else answers ENOSYS and is counted. A 32-bit call, `int 0x80` on x86-64, is a fault. Linux takes it.
 - **Nobody checks alignment on x86-64 yet.** A program may set the AC flag, and then Linux ends it with SIGBUS as soon as it reads a number from an odd address. Here it reads the number, because `CR0` has no `AM` bit. That comes when a program asks for it.
 - **What a call does with a mistake is Linux's order:** first the descriptor, then whether the whole buffer is in the user half, then whether anybody reads, and only then the bytes. `edges` in 1.6a shows it.
@@ -1440,7 +1482,7 @@ pub struct Program { pub file: Vec<u8>, pub args: Vec<CString>, pub env: Vec<CSt
 - **A kernel file** is a dozen lines: `kernel_main`, which keeps the boot record in a static and calls `run`; the panic handler, which calls `panicked`; and the leaf's note. `carrick-kernel-linux` has Linux alone. The ladder's `kernel-test` now has both.
 - **Tests find the kernel file** under `target/`, as the bare guest's do. Building it into `carrick-linux` waits for slice 3, when somebody other than a test runs it.
 
-*Done when* `hello` prints both its lines and ends with 7 on KVM and on the m4, through `carrick`. *Tests, on `kernel-test`:* `hello_prints_both_its_lines` (and on the kernel as it ships), `hello_when_nobody_listens` and, for the toy, `an_output_that_nobody_wants` (both count the trips to the host), `a_shared_page_has_its_own_error` (the embedder reads `NotStarted(SharedPage)`, and not that the program is bad: Linux may run it, so we want to hear of the first real one), `an_unknown_call_is_counted`, `a_write_stops_at_a_hole`, `a_write_across_a_hole`, `a_reader_that_has_gone_comes_before_the_bytes`, `a_call_with_two_mistakes_hears_of_the_first`, `a_write_to_nowhere_looks_at_nothing`, `a_program_gets_its_arguments_and_its_environment`, `a_program_ends_with_the_low_byte`, `a_fault_ends_the_program`, `every_program_gets_random_bytes_of_its_own`, `no_old_key_is_left`, in `carrick-kernel` `a_key_is_gone_when_it_is_done`, and in `carrick` `every_byte_of_a_seed_is_random` with its planted `HalfASeed`, because whatever the seed is, programs get bytes that differ. *Planted:* `AddressBeforeDescriptor`, `UnknownCallNotCounted`, `HalfAPieceGoes`, `HalfOfThemAreZero`, in `carrick-kernel` `EverybodyGetsTheSame` and `EveryBlockIsTheFirst`, and in `carrick-wire` `SeedStays`.
+*Done when* `hello` prints both its lines and ends with 7 on KVM and on the m4, through `carrick`. *Tests, on `kernel-test`:* `hello_prints_both_its_lines` (and on the kernel as it ships), `hello_when_nobody_listens` and, for the toy, `an_output_that_nobody_wants` (both count the trips to the host), `a_shared_page_has_its_own_error` (the embedder reads `NotStarted(SharedPage)`, and not that the program is bad: Linux may run it, so we want to hear of the first real one), `an_unknown_call_is_counted`, `a_write_stops_at_a_hole`, `a_write_across_a_hole`, `a_reader_that_has_gone_comes_before_the_bytes`, `a_call_with_two_mistakes_hears_of_the_first`, `a_write_to_nowhere_looks_at_nothing`, `a_program_gets_its_arguments_and_its_environment`, `a_program_ends_with_the_low_byte`, `a_fault_ends_the_program`, `every_program_gets_random_bytes_of_its_own`, `no_old_key_is_left`, in `carrick-kernel` `a_key_is_gone_when_it_is_done`, and in `carrick` `every_byte_of_a_seed_is_random` with its planted `HalfASeed`, because whatever the seed is, programs get bytes that differ. *Planted:* `AddressBeforeDescriptor`, `UnknownCallNotCounted`, `HalfOfThemAreZero`, in `carrick-kernel` `EverybodyGetsTheSame` and `EveryBlockIsTheFirst`, and in `carrick-wire` `SeedStays`.
 
 *Later:* EPIPE's signal: slice 5.
 
@@ -1466,7 +1508,7 @@ pub struct Program { pub file: Vec<u8>, pub args: Vec<CString>, pub env: Vec<CSt
 | `toy_hello`, `toy_token` | for the toy, as flat code of at most 256 bytes. The linker writes it: `-C link-arg=--oformat=binary`. 1.2b says what `toy_token` relies on. T4b adds `toy_keeps`, `toy_lost`, `toy_undefined`, `toy_calls` and `toy_computes`, and 1.2b `toy_spins` and `toy_passes`. `toy_meets` is for `a_token_between_two_cpus` (1.6a) |
 | `toy_pages`, `toy_endless` | for the toy too. One writes twice what a stream holds, in one call and 8 times, the other writes until its output is refused (T6) |
 
-Don't take `x86_hello.S` from `main`: it ends with `exit`, which this slice doesn't have. On arm64 Linux gives programs 48 bits of address and we give 47, a recorded limit, so `edges` tests past 48 there.
+Don't take `x86_hello.S` from `old`: it ends with `exit`, which this slice doesn't have. On arm64 Linux gives programs 48 bits of address and we give 47, a recorded limit, so `edges` tests past 48 there.
 
 **Where arm64's results come from:** GitHub's `ubuntu-24.04-arm` runner, which is real Linux on real arm64. A new job in `checks` runs every program there three times and compares it with the committed record: both outputs, the status, the kernel's version, and the program's SHA-256. Another kernel version is only printed, because GitHub has changed it three times since July. A changed *answer* fails. The Mac reads the record and refuses one for another program. Since 2.0 x86-64 has records too. Slice 2's programs have to be process 1, and the test program can't be the parent of one. Only `limits` has none there, because its answers depend on the CPU.
 
@@ -1495,7 +1537,7 @@ T6's `the_first_line` stays as the smallest row. **One machine at a time in a pr
 | `a_token_beside_hello` | the same while 100 `hello`s or more come and go |
 | `hello_makes_exactly_these_requests` | 10: two `NextCommand`, two `Open`, two `Send`, two `Close`, `Loaded` and `Ended`. At most that many doorbells, and on one CPU exactly 6. A CPU leaves the guest for each doorbell, and each CPU once more, to halt: nothing else takes it out |
 | `a_write_to_an_idle_stream_is_one_trip` | what a line costs with `Stdio::Captured`: one request and one trip, and never more |
-| `a_call_that_does_nothing_costs_nothing` | ten million calls, and every count but that of the calls is as in the same file when its first instructions end the program |
+| `a_call_that_does_nothing_costs_nothing` | 25 million calls, and every count but that of the calls is as in the same file when its first instructions end the program |
 | `nothing_is_left_after_two_thousand_programs` | CLEAN: a machine that ran 1,000 `hello`s and one that ran 2,000 have nothing out when they halt: `FrameOut` less `FrameBack`, and the same for pieces of the heap and stacks. The machine is the smallest that starts, so what a program keeps for ever runs it out of memory |
 | `nothing_a_program_passes_stops_the_kernel` | 10,000 calls with random numbers, from a printed seed. `CARRICK_SEED` runs one again |
 | `two_machines_at_once` (KVM) | two in one process |
@@ -1518,15 +1560,36 @@ T6's `the_first_line` stays as the smallest row. **One machine at a time in a pr
 | `lines`, a pipe | 5.4 to 7.1 s | 2.67 to 3.24 s | 1.03 to 1.09 s |
 | `lines`, `Captured` | 40.8 s | | 6.0 s |
 
+**Early times on an M4,** with `against-docker` itself, by turns, at `26f7253364` (#4617, not on `next` then). They don't close the slice. Medians of 10 turns; a second run gave the same ratios:
+
+| | Docker | carrick | carrick / Docker |
+|---|---|---|---|
+| `calls`, when it still made ten million | 0.885 s | 0.636 s | 0.72 |
+| `lines`, a pipe | 1.183 s | 0.526 s | 0.44 |
+
+Docker's Linux ran in Colima's VM, with 2 CPUs and 2 GiB. `calls` took less than a second there, which is no measure, so it makes 25 million now.
+
+**The final times, which close the slice.** `against-docker` ran twice on each machine at `6942201e80` (#4641), with 10 turns for each program and side. Medians in seconds, Docker and carrick (#4570 has the spread):
+
+| | Run 1 | carrick / Docker | Run 2 | carrick / Docker |
+|---|---|---|---|---|
+| M4, `calls` | 2.21 and 1.58 | **0.72** | 2.21 and 1.58 | **0.72** |
+| M4, `lines` | 1.14 and 0.54 | **0.47** | 1.15 and 0.54 | **0.47** |
+| x86-64, `calls` | 6.83 and 4.81 | **0.70** | 6.96 and 4.83 | **0.69** |
+| x86-64, `lines` | 2.88 and 4.01 | **1.39** | 2.97 and 2.88 | **0.97** |
+
+- **x86-64 was measured in a virtual machine,** and not on bare metal as planned, because Docker doesn't run on the server itself. Carrick had its own machine inside that one, so each of its trips to the host cost more.
+- **`lines` on x86-64 isn't steady,** and we don't know why yet. It stays under 2, but it isn't as fast as Docker.
+
 ## 1.7 The x86-64 soft engine (D)
 
 *Crates:* `carrick-soft`, for what both engines share, and `carrick-soft-x86`. No kernel runs on them in this slice. Three pull requests, one after the other. Both crates are empty but on x86-64 Linux, like `carrick-kvm`, so the Mac has nothing to build or test here.
 
 ### 1.7a The import (needs 1.0d and 1.0e)
 
-**Commit 1 copies, commit 2 makes it build here with the seven fixes.** From `main` at `0dca8939e`, and the fixes from `spike/4397-x86`:
+**Commit 1 copies, commit 2 makes it build here with the seven fixes.** From `old` at `0dca8939e`, and the fixes from `spike/4397-x86`:
 
-| From `main` | Goes to | What stays behind |
+| From `old` | Goes to | What stays behind |
 |---|---|---|
 | `carrick-softcpu-x86/src` | `carrick-soft-x86` | the example, which needs `goblin` |
 | `carrick-softmmu/src` | `carrick-soft` | `arbiter.rs`, and the four switches: `CARRICK_SOFT_CHAIN`, `_JIT_CHAIN`, `_CODE_RESIDENCY` and `_CENSUS`, the census with it. What is the default today stays |
@@ -1615,7 +1678,7 @@ The `#![expect]` goes, but for the casts and `indexing_slicing`: an instruction'
 | The Linux crates, the build script, the panic handler, the thread in the crash record | 1.5a and 1.5b; the script is T1's; `panicked` and the thread are T4a's |
 | No names for registers | 1.3e: the adapter supplies them |
 | CPUID leaves for topology and frequency | **Slice 4,** when a program can ask how many CPUs there are |
-| UMIP missing from the CPU table | **Slice 2,** with the first C programs. No secret is behind it, only an address |
+| UMIP missing from the CPU table | **Slice 2,** 2.9. No secret is behind it, only an address |
 | Four rows of 0.7 that I find neither on `next` nor in #4431 | None holds up T3a. **`the_fault_path_answers_a_flush`** comes with T1, which is in `carrick-bare` anyway, and T4b waits for it. **`ids_are_reused_safely`** comes with 1.1e, **`first_touch_makes_no_exit`** with 1.6b, before anything is timed. **`copies`** is measured before slice 2 repairs its first page. Until then the CPU's own copy is all there is |
 | No Mac in CI | **Done:** the status `mac-m4` on every head |
 | The Mac's host interrupt has never met the arm64 CPU layer | T5, with `peer` |
@@ -1676,5 +1739,7 @@ The `#![expect]` goes, but for the casts and `indexing_slicing`: an instruction'
 There are 564 of them, and they are our own code. #4438 sorts them by the slice that first has all the calls they make on real Linux. **Slice 1 gains none:** all of them use Rust's standard library, which makes about ten kinds of call before `main`, and slice 1 has two. **From slice 2 on, a slice begins with its list from that table,** before its code is written, with fresh records from real Linux on both CPUs. The list is part of its "done when". A program is in the list and must pass, or it isn't in the list. DESIGN.md 7 has the calls of each slice, and what these programs need from the loader.
 
 ## The end of slice 1
+
+**Slice 1 was closed on 23 December 2026.** The final times are in 1.6b. This is what it had to show:
 
 Every test above passes on KVM x86-64 and on the m4, with at least two CPUs. Every planted mistake is caught, on each kind of CPU that can show it. No `todo!` names a piece of this slice. The idle check runs with every program and finds nothing. The counts are exact, and `calls` and `lines` take at most twice Docker's time on both. **Stop and call the architect** if the requests of a system call can't be made constant, something needs to wait that is neither a thread nor an object, or a piece needs a file that another one owns.

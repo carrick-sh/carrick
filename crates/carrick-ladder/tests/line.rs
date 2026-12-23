@@ -47,7 +47,8 @@ fn machine() -> Machine {
 fn with_cpus(cpus: u32) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
     let machine = Machine::builder(kernel).cpus(cpus).memory(64 << 20);
-    machine.start(LIMIT).expect("a machine")
+    // Less than the whole test has. So a start that hangs always says so itself, and not now one, now the other.
+    machine.start(LIMIT / 2).expect("a machine")
 }
 fn program(name: &str) -> LaunchSpec {
     let spec = PROGRAMS.iter().find(|spec| spec.name == name);
@@ -226,39 +227,16 @@ fn pages() -> Vec<u8> {
     one.truncate(8177);
     one.repeat(8 * AGAIN)
 }
-/// Each of its 8 calls writes twice as much as the stream holds, so the program has to wait for the host in between,
-/// however fast that is.
-#[test]
-fn a_full_stream_makes_the_writer_wait() {
-    alone(|| {
-        let switches = |program: &str, wanted: &[u8]| {
-            let machine = machine();
-            says(&machine, program, wanted);
-            let counts = stop(machine);
-            assert_eq!(left(&counts), NOTHING);
-            counts.kernel[Count::Switch as usize]
-        };
-        let waits = switches("toy_pages", &pages());
-        let none = switches("toy_hello", b"hello from toy\n");
-        // Away from the program, and back to it.
-        assert!(waits >= none + 2 * 8, "it hardly waited: {waits}, {none}");
-    })
-}
-/// Much more than any pipe holds, and it comes out whole.
+/// Much more than any pipe holds, and it comes out whole. Nobody reads before the pipe is full, so the program has to
+/// wait, and goes on once somebody reads. `a_full_stream_makes_the_writer_wait` looks at each such wait.
 #[test]
 fn a_pipe_brings_everything() {
     alone(|| {
-        let wanted = pages();
         let machine = machine();
-        let running = machine.run(LaunchSpec {
-            stdout: Stdio::Piped,
-            ..program("toy_pages")
-        });
-        let mut running = running.expect("a launch");
+        let (running, mut stdout) = full(&machine, "toy_pages");
         let mut all = Vec::new();
-        let mut stdout = running.take_stdout().expect("a pipe");
         stdout.read_to_end(&mut all).expect("all of it");
-        is(&all, &wanted);
+        is(&all, &pages());
         assert_eq!(running.wait().expect("it ends"), EXITED);
         assert_eq!(left(&stop(machine)), NOTHING);
     })
@@ -270,7 +248,7 @@ fn a_pipe_brings_everything() {
 fn a_reader_that_goes_ends_a_program_that_prints_for_ever() {
     alone(|| {
         let machine = machine();
-        let (running, mut stdout) = full(&machine);
+        let (running, mut stdout) = full(&machine, "toy_endless");
         let mut first = [0; LINE.len()];
         stdout.read_exact(&mut first).expect("the first line");
         is(&first, LINE);
@@ -288,7 +266,10 @@ fn a_closed_host_end_is_an_error_and_no_hang() {
         let running = machine.run(program("toy_endless")).expect("a launch");
         running.loaded().expect("it runs");
         drop(running);
-        let counts = machine.shutdown_counted(LIMIT).expect("both CPUs halt");
+        // Longer than the test has. At the end of this time the kernel kills the program, and nobody would see that it hangs.
+        let counts = machine
+            .shutdown_counted(LIMIT * 100)
+            .expect("both CPUs halt");
         assert_eq!(left(&counts), NOTHING);
     })
 }
@@ -344,13 +325,16 @@ fn a_kill_ends_any_program() {
 /// part of one would have gone, and that is the answer then, as on any system.
 const LINE: &[u8; 8] = b"forever\n";
 const _: () = assert!(4096 % LINE.len() == 0);
-/// It prints for ever into a pipe that nobody reads, and has filled it. How much a pipe holds is for the host to say, so
-/// this looks how much is in there. Once another program has printed far more than that, and nothing has come in
-/// meanwhile, it's full.
-fn full(machine: &Machine) -> (Running, PipeReader) {
+/// It prints for ever, or at least more than a pipe and a stream hold. Nobody reads that, and it has filled the pipe. How
+/// much a pipe holds is for the host to say, so this looks how much is in there. Once another program has printed far more
+/// than that, and nothing has come in meanwhile, it takes the pipe for full.
+///
+/// That's likely, and nobody has said so. Only whoever writes to the pipe can know, and that is the host library, which
+/// tells nobody. If this was wrong, `kill_then_wait_with_unread_output` could find that nothing was cut.
+fn full(machine: &Machine, name: &str) -> (Running, PipeReader) {
     let running = machine.run(LaunchSpec {
         stdout: Stdio::Piped,
-        ..program("toy_endless")
+        ..program(name)
     });
     let mut running = running.expect("a launch");
     let reader = running.take_stdout().expect("a pipe");
@@ -377,7 +361,7 @@ fn kill_then_wait_with_unread_output() {
     alone(|| {
         for _ in 0..5 {
             let machine = machine();
-            let (running, mut reader) = full(&machine);
+            let (running, mut reader) = full(&machine, "toy_endless");
             running.kill().expect("the kernel hears it");
             assert_eq!(running.wait().expect("it was running"), KILLED);
             let output = running.wait_with_output().expect("it was running");
@@ -453,7 +437,7 @@ fn a_stop_ends_a_program_whose_pipe_is_full() {
     alone(|| {
         for _ in 0..5 {
             let machine = machine();
-            let (running, _reader) = full(&machine);
+            let (running, _reader) = full(&machine, "toy_endless");
             assert_eq!(left(&stop(machine)), NOTHING);
             assert_eq!(running.wait().expect("it was running"), KILLED);
         }
@@ -609,26 +593,38 @@ fn a_storm_on_more_cpus_than_the_host_has() {
         share_cpus(4);
         let host = thread::available_parallelism().expect("a number").get() as u32;
         let machine = with_cpus(20.max(host + 1));
-        let ended = [const { AtomicU32::new(0) }; 4];
-        thread::scope(|all| {
-            for thread in 0..6 {
-                let (machine, ended) = (&machine, &ended);
-                all.spawn(move || {
-                    for n in 0..60 {
-                        let which = (n * 7 + thread) % 4;
-                        if in_a_storm(machine, which, n) {
-                            ended[which].fetch_add(1, Relaxed);
-                        }
-                    }
-                });
-            }
-        });
-        // Without memory, a launch may say so at any time, and that alone would be no storm.
-        let ended = ended.map(AtomicU32::into_inner);
-        assert!(!ended.contains(&0), "none of one kind has run: {ended:?}");
-        // Whoever has lost its reader may still run.
-        let counts = machine.shutdown_counted(LIMIT).expect("every CPU halts");
+        storm(|which, n| in_a_storm(&machine, which, n));
+        // Whoever has lost its reader may still run, and has to end by itself.
+        let counts = machine
+            .shutdown_counted(LIMIT * 100)
+            .expect("every CPU halts");
         assert_eq!(left(&counts), NOTHING);
+    })
+}
+/// Six threads start programs of four kinds: 60 each, and then more until one of each kind has run. Without memory, a
+/// launch may say so at any time, and that alone would be no storm. `run` says whether the program has run.
+fn storm(run: impl Fn(usize, usize) -> bool + Sync) {
+    let ended = [const { AtomicU32::new(0) }; 4];
+    let all_have_run = || ended.iter().all(|kind| kind.load(Relaxed) > 0);
+    thread::scope(|all| {
+        for thread in 0..6 {
+            let (run, ended) = (&run, &ended);
+            all.spawn(move || {
+                for n in 0.. {
+                    if n >= 60 && all_have_run() {
+                        break;
+                    }
+                    assert!(
+                        n < 240,
+                        "none of one kind has run after {n} on this thread: {ended:?}"
+                    );
+                    let which = (n * 7 + thread) % 4;
+                    if run(which, n) {
+                        ended[which].fetch_add(1, Relaxed);
+                    }
+                }
+            });
+        }
     })
 }
 /// Whether it has run, and somebody has seen how it ended.
@@ -707,7 +703,7 @@ fn a_machine_has_enough_memory_or_is_refused() {
         for cpus in [1, 2, 64] {
             let start = |kernel, memory| {
                 let machine = Machine::builder(System::from_kernel_file(kernel));
-                machine.cpus(cpus).memory(memory).start(LIMIT)
+                machine.cpus(cpus).memory(memory).start(LIMIT / 2)
             };
             let least = |kernel, memory| match start(kernel, memory).err() {
                 Some(Error::TooLittleMemory { least }) => least,

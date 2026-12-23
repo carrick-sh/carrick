@@ -23,8 +23,12 @@ pub(crate) struct Heap<S: Sys> {
 struct Spare {
     pieces: FreeList,
     /// How many pages were cut.
+    ///
+    /// Bare: a count of pages.
     pages: usize,
     /// How many of their pieces somebody has.
+    ///
+    /// Bare: a count of pieces.
     out: usize,
 }
 impl Law for Spare {
@@ -47,6 +51,7 @@ impl Size {
         }
         Some(size)
     }
+    /// Bare: a count of bytes.
     pub(crate) const fn bytes(self) -> usize {
         SMALLEST << self.0
     }
@@ -232,6 +237,7 @@ impl<S: Sys> Room<S> {
             Room::Run(run) => S::A::window(run.first()),
         }
     }
+    /// Bare: a count of bytes.
     pub(crate) fn bytes(&self) -> usize {
         match self {
             Room::Piece(piece) => piece.size.bytes(),

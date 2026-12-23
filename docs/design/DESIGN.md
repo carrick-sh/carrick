@@ -88,8 +88,8 @@ Cite them by name in review. *Type* means it doesn't compile. *Check* means the 
 | **ALLOC** | Any allocation can fail, and it happens only where sleeping is allowed | Type: constructors take `&mut At<H: MaySleep>`, and name the machine whose memory they use |
 | **SLOT** | A request belongs to an object with its own reserved slot, and is answered exactly once | Type: `InFlight` by value, and a `ReplyTo` that answers when dropped |
 | **LEAF** | Only leaves name an instruction set, a hypervisor, a host OS or a personality. `carrick-wire` may hold one file of numbers per CPU, because both sides of the VM need them | Test: `cargo metadata`, and the kernel file's symbols |
-| **NUMBER** | Every id, error code and address has a type of its own, and so has every size that isn't in bytes. What a program or the host sends becomes one at the door, and never travels on as a bare integer. Each type is defined once. In what an embedder builds, each sum says what happens when it doesn't fit | Type: the door's raw argument has no way to read its number, and `Errno` can't be made from one. Lint: `arithmetic_side_effects` |
-| **BYTES** | Nobody slices or indexes into bytes by hand, or reads a number at an offset they worked out. Each record, header and message has one type that knows its layout, and everything else is a cursor that takes typed pieces from the front | Type: `Record` and `Cursor` in `carrick-wire`. A record with a gap doesn't build. Lint: turning bytes into numbers, or back, anywhere else |
+| **NUMBER** | Every id, error code and address has a type of its own, and so has every size that isn't in bytes. What a program or the host sends becomes one at the door, and never travels on as a bare integer. Each type is defined once. In what an embedder builds, each sum says what happens when it doesn't fit | Type: the door's raw argument has no way to read its number, and `Errno` can't be made from one. A Linux call declares its arguments with `arguments!`, and two of them that change places don't build. Lint: `arithmetic_side_effects`, and `bare.rs` for signatures and fields |
+| **BYTES** | Nobody slices or indexes into bytes by hand, or reads a number at an offset they worked out. Each record, header and message has one type that knows its layout, and everything else is a cursor that takes typed pieces from the front | Type: `Record` and `Cursor` in `carrick-wire`. A record with a gap doesn't build. Lint: turning bytes into numbers, or back, anywhere else, and `bare.rs`. Test: how many copies there are between a program and the kernel is a count |
 | **STACK** | No kernel stack uses more than 12 of its 16 KiB. No recursion, and no page-sized locals | Test: the idle check reads how deep every stack has ever been. Lint: large frames |
 | **CLEAN** | Nothing is left behind. After 2N rounds of a workload the kernel has as many frames, pieces of the heap, stacks and slots out as after N | Test: exact, on every workload of the ladder. It counts when the last CPU goes idle: no thread runs then, and every drain list is empty |
 
@@ -105,6 +105,8 @@ Cite them by name in review. *Type* means it doesn't compile. *Check* means the 
 
 - **Reading always copies.** `Cursor::take` gives back a value, and so does `Racy::read` for memory that somebody else may be writing. So whatever is checked can't change any more. What both sides use in place, such as a ring, is `Atomics`, and nothing else is.
 - **A cursor can't go back or past the end.** What doesn't fit is `None`, and then it hasn't moved. `Writer` is the other way round.
+- **At most one copy between a program and the kernel.** A record goes from a program's memory straight into its own place (`received`), and back from there (`sent`). `Place::get` in `carrick-guest-linux` does that once and uses the place up, so what was checked is what is used. Never a reference into a program's memory, because another of its threads may be writing there. Much data goes straight between the program's pages and where it belongs, with no buffer in between. `Count::Copy` counts these, and `copies.rs` in the ladder says how many a record and a `write` over several pages make.
+- **A buffer in between is only half seen.** The count doesn't see a copy inside the kernel. For what goes into a stream the types do: `Stream::write` takes a `Transfer`, which is always the program's own memory, so bytes in a buffer have no way on. Anywhere else, such as a record that goes through a buffer into its place, or a new `read` that fills a buffer first, **the reviewer has to look for it.**
 - **Plain data stays plain.** A buffer that nobody interprets, such as a file's contents or a program's output, is `&[u8]`, and moves whole or in pieces that a cursor gave.
 - **Why not the `zerocopy` crate?** It would do. Its licence is fine and it needs no `std`. But it would be the first outside crate in the guest's kernel, with a hundred times the code, for one trait and three small types. *It would change my mind* if we needed records of varying length, or ones that aren't little-endian all through.
 
@@ -125,6 +127,7 @@ A lint is here only if it finds real mistakes and little else. **A rule that peo
 | **Forgetting what must be spent** | `mem_forget` |
 | **Clever atomics** | `disallowed_types`, in `mem`, `kernel`, `files`, `net` and `guest-linux`: state goes behind a lock or a gate. A file that can't do without says so once, at its top, and names the partner. Four do so far: `ref_` and `frames` for their counts, `sched` for the word that says the kernel is there, `host` for who owns a slot |
 | **Big locals** | `large_stack_frames` at 2 KiB, in guest code. It counts before the optimizer runs, so it says too much rather than too little |
+| **A bare number or bare bytes in a signature or a field** | `carrick-ladder/tests/bare.rs`, for the kernel, the memory and the Linux crates. No clippy lint can say "not in a signature", so this one reads what rustdoc knows of each function and field: private ones, what a macro makes, and behind an alias. Another crate's alias, such as `c_int`, is found too, and what an implementation chooses itself, such as `From<Fd> for u32`. It leaves alone the one field that a type is made of, a field that begins with `_`, atomics, and what a trait dictates. The file's header lists what it doesn't see. Any other exception says at its place what the number is: `/// Bare: a count of pages.` On a type it names its fields, so one that comes later is found. `/// Bare until #1:` is for a number that ought to have a type and names the issue. The test has the exact count of those, and it only falls. rustdoc's JSON may change with a new compiler, and then the test says so |
 | **Bools that change places** | `fn_params_excessive_bools`, with none allowed. Use an enum |
 | **Hiding a finding** | `allow_attributes`, `allow_attributes_without_reason`. An `#[expect]` complains when its reason has gone. An `#[allow]` stays for ever |
 | **Tests that sleep, change the process, write a program to run it, or don't run** | `disallowed_methods` for `thread::sleep`, `set_var`, `set_current_dir`, and what makes a file a program; `ignore_without_reason` |
@@ -178,8 +181,8 @@ pub enum How { Exited, Faulted, Killed, OutOfMemory }
 
 // record.rs: one of each per CPU, at the boot record's `trace` and `crash`
 #[repr(C)] pub struct Entry { time: AtomicU64, event: AtomicU32, thread: AtomicU32, a: AtomicU64, b: AtomicU64 }
-#[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; 15], entries: [Entry; 2048] }  // slice 1: `counts` was padding
-pub enum Count { Call, UnknownCall, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack }
+#[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; 16], _rest: [AtomicU64; 15], entries: [Entry; 2048] }
+pub enum Count { Call, UnknownCall, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack, Copy }
 #[repr(C, align(512))] pub struct CrashRecord {
     text_len: AtomicU32, _pad: AtomicU32, thread: AtomicU64,
     site: [AtomicU64; 5],  // pc, sp, frame, cause, address; all zero for a panic
@@ -456,7 +459,7 @@ impl<A: Arch> Process<A> {
 }
 pub struct Container<A: Arch> { census: Gate<Census<A>, ContainerL> }  // slice 2: all that one launch has started
 impl<A: Arch> Container<A> {
-    pub fn end<H: Level>(&self, at: &mut At<H>, why: Kill);  // everybody in it, in one hold
+    pub fn end(&self, at: &mut At<Top>, why: Kill);  // everybody in it, in portions, and so under no lock
     pub fn empty(&self, at: &mut At<Top>, me: &Current, until: Until) -> Result<End, Ended>;  // how the first one ended
 }
 impl<A: Arch> Cx<'_, A> {
@@ -486,9 +489,9 @@ impl<A: Arch> Kernel<A> { pub fn launch(&'static self, at: &mut At<Top>, what: L
 - **How a thread goes:** `ThreadRole::ending`, which may touch user memory; drop its references; `retire`. The last one out lets go of the space together with its CPU, which frees a vfork parent, then runs `ProcessRole::ending`, which closes files and makes the zombie last. `leave` ends it.
 - **Nobody gives back the stack that they stand on.** Each thread holds one count on itself. When it leaves for good, it switches to the CPU's own stack. There the scheduler drops that count, and stack, thread and process go back. So `closed` can return a moment before the last stack is back. *(slice 1)*
 - **An exiting thread always clears its thread-id word.** It may use a small reserve of frames that nothing else can, so it never gives up and never waits for memory that only its own exit would free.
-- **Fork commits** unless the caller is being killed, its container is ending, or a signal was sent to its whole group meanwhile. `commit` looks for the kill, and a container that ends has killed everybody in it in one hold, so that is the same look. The personality looks for the signal itself, because the core doesn't know what an alert means. `commit` takes that look as a closure and runs it first, in the same hold, so nobody can forget it or look too late. A group sender marks each member under `FamilyL`. Other signals wait for the fork, as on Linux since 4.20.
+- **Fork commits** unless the caller is being killed, its container is ending, or a signal was sent to its whole group meanwhile. `commit` looks for the kill. A container that ends is marked first, and `commit` kills the caller if it finds the mark, so that is the same look. The personality looks for the signal itself, because the core doesn't know what an alert means. `commit` takes that look as a closure and runs it first, in the same hold, so nobody can forget it or look too late. A group sender marks each member under `FamilyL`. Other signals wait for the fork, as on Linux since 4.20.
 - **The child runs once the commit's caller has opened its last spinlock,** like a thread that was woken. So its family knows it before it does anything, and nobody can commit a child and forget to start it.
-- **A container ends with its first process,** and a job waits until it is empty. Nobody can fork out of one that ends: the child is in it by then, or the parent has been killed.
+- **A container ends with its first process,** and a job waits until it is empty. Nobody can fork out of one that ends: the child is in it by then, or the parent has been killed. Its members are killed in portions, because every other CPU may be waiting for the lock.
 
 ### 4.7 Personalities (`carrick-kernel`)
 
@@ -668,7 +671,7 @@ Slice 3 tests 1 and 4 by injection: every lookup, attribute and page says "not y
 
 Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM boundary.
 
-**1. `write(1, "hi")`** (slice 1). `Arch::enter_user` returns `Trap::Syscall` → `ThreadRole::syscall`, where `self` is a `LinuxThread` → `sys_write` → descriptor table → `stream.out.wait(Room)` → `Transfer::get` into the stream's buffer → `stream.out.with(commit)`, which grants the stream's own send node → at the drain point `Channel::granted` → `HostPort::start(send slot)` → `ring` → `Arch::doorbell` ⇒ `Bell::ring` copies the slot, parses it once, queues it, and the CPU goes back in. The reactor writes → `ReplyTo::send` → `Backend::interrupt` ⇒ `drain` → `stream.out.with(room is back)`. *One exit. Later writes, made while that `Send` is out, share the next.*
+**1. `write(1, "hi")`** (slice 1). `Arch::enter_user` returns `Trap::Syscall` → `ThreadRole::syscall`, where `self` is a `LinuxThread` → `sys_write` → descriptor table → `stream.out.wait(Turn)` → `Transfer::get` into the stream's buffer → `stream.out.with(commit)`, which grants the stream's own send node → at the drain point `Channel::granted` → `HostPort::start(send slot)` → `ring` → `Arch::doorbell` ⇒ `Bell::ring` copies the slot, parses it once, queues it, and the CPU goes back in. The reactor writes → `ReplyTo::send` → `Backend::interrupt` ⇒ `drain` → `stream.out.with(room is back)`. *One exit. Later writes, made while that `Send` is out, share the next.*
 
 **2. `read(3, buf, 4096)` from an image, `buf` never touched** (slice 3). `sys_read` locks the file position (`PositionL`) → `Node::read` → the page is the image's first frame plus the offset, always present → `Transfer::put`: the CPU's copy is refused → `resolve` takes a zeroed spare, the layout lock (shared), the mapping's private pages and `TablesL`, fills the entry and copies in that hold. *Ranks 8, 20, 70, 80. No exit: if the host has to read its disk, its own kernel does that underneath.*
 
@@ -767,7 +770,7 @@ The sizes help us share out the work. No slice stops or closes because of one.
 
 Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which the census never saw. They belong to slice 2, too. Any other call that isn't in the table gets its slice when the first program needs it. **A name alone isn't enough to sort by,** because some calls come in stages: `clone` makes threads from slice 4 on, handlers run and `poll` waits from slice 5 on, and `fcntl` locks records from slice 7 on.
 
-**The old carrick's Linux test programs,** 564 in `conformance-probes/` on `main`, are sorted by slice in #4438. **From slice 2 on, a slice names its programs from that table before its code is written,** with fresh records from real Linux on both CPUs, and it closes only when all of them pass. A program is in a slice's list and must pass, or it isn't in the list. There is no list of known gaps.
+**The old carrick's Linux test programs,** 564 in `conformance-probes/` on `old`, are sorted by slice in #4438. **From slice 2 on, a slice names its programs from that table before its code is written,** with fresh records from real Linux on both CPUs, and it closes only when all of them pass. A program is in a slice's list and must pass, or it isn't in the list. There is no list of known gaps.
 
 - **The records are taken as carrick will run the program:** as process 1 of its own PID namespace, because eight programs answer differently there; with `/dev/null` as standard input; with files that root really owns, on a read-only root until slice 6; and with fixed limits.
 - **No vDSO, until a timed program needs one.** Every C library falls back to the system call when there is none. Slice 4 brings the clocks and measures: if clock calls alone put one of its timed programs over twice Docker's time, it builds the vDSO, and says so. Until then the seven programs that look for one are under "later", in no slice's list.
@@ -796,7 +799,7 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 
 | Slice | Exact counts | Timed |
 |---|---|---|
-| **1** | A call that does nothing: no request, switch or flush. A `write` to an idle stream: 1 request, 1 doorbell. All of `hello`: 10 requests | `calls`: ten million calls that do nothing. `lines`: short lines into a pipe that the host reads |
+| **1** | A call that does nothing: no request, switch or flush. A `write` to an idle stream: 1 request, 1 doorbell. All of `hello`: 10 requests | `calls`: 25 million calls that do nothing. `lines`: short lines into a pipe that the host reads |
 | **2** | A fork: 1 flush, and 1 new frame for each page written afterwards. A byte through a pipe and back: 2 wakes, no request | Fork, exit and wait. A byte to and fro between two processes. #4394's 64 MiB program |
 | **3** | Opening and reading an image's file: no request. An exec: a fixed number of flushes, and no frame for a page that is only read | A short pipeline, again and again. Starting a dynamically linked program |
 | **4** | A lock nobody wants: no call. A futex wake: 1 wake. Unmapping what was never touched: no flush | `sort --parallel=4`. A contended lock. Go's allocator |
@@ -891,11 +894,11 @@ Pull requests install from a recorded copy of the package mirror, so that somebo
 **Not there yet.** The runner of the mistakes can't pick a lane's before L1, so until then every pull request plants all of them, which takes about 6 minutes. The job `miri` alone takes about 20, and L1 splits it.
 
 - **A batch that fails is split.** Its parts run again by themselves. The healthy pieces land without the one that failed. That one goes back to its lane, and whatever needs it waits.
-- **`next` is always green.** No baseline, no list of known failures. A required lane that didn't run is red. Each run includes one program that must fail, and a list of programs that must have run.
+- **`main` is always green.** No baseline, no list of known failures. A required lane that didn't run is red. Each run includes one program that must fail, and a list of programs that must have run.
 - **Linux first.** A program that has never run on real Linux can't be merged as a test.
 - **A verdict never comes from a clock,** except the comparison with Docker when a slice closes. The idle check names a hang.
 - **One script for the lints,** `scripts/lint.sh`, the same here and in CI (3.1). The tree has no findings.
-- **The m4 answers with a status, `mac-m4`,** on every head of `next` and of a slice branch. It counts the tests that ran. No test ran is a failure.
+- **The m4 answers with a status, `mac-m4`,** on every head of `main` and of a slice branch. It counts the tests that ran. No test ran is a failure.
 - **One mechanism per pull request,** with the program it makes pass.
 - **Planted mistakes stay in the tree.** Each is a hook in the code, and names the test that must catch it. They exist only in a build with `--cfg carrick_planted`, for hosted crates, loom models and bare guests alike. A pull request plants its lane's: those in the code that it owns, and those that its tests must catch, because a test can lose what it caught when only the test changes. If it touches another lane's files, it plants that lane's too. Every landing plants all of them.
 - **Code checks its own invariants in test builds,** when it lets go of its lock. Then a test only has to cause trouble.
@@ -993,7 +996,7 @@ The owner approved this design on 2026-12-22. The charter records each decision.
 | 10 | **At most twice Docker's time,** on KVM and the Mac. Counts block every change, and times block the close of a slice | I had only a few limits, for single programs |
 | 11 | **Soft CPUs finish the proof inside a limit,** set from measurements | I proposed under 10 times native for calls |
 | 12 | **NUMBER, BYTES, STACK and CLEAN** join the rules, and tools catch the habits of 3.1 | new |
-| 13 | **Pull requests start from `next` and never stack.** At most four builders at a time | I had planned seven at once |
+| 13 | **Pull requests start from `main` and never stack.** At most four builders at a time | I had planned seven at once |
 | 14 | **macOS 15 stays the promise,** though we have tested only macOS 27 on an M4 | I had asked whether to narrow it |
 | 15 | **Slice 9 decides** how live folders and the speed target fit together | I had asked now |
 

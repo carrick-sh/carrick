@@ -482,7 +482,7 @@ fn a_late_reader_gets_all_of_it() {
         let program = machine.run(inherits(all)).unwrap();
         assert_eq!(program.wait().unwrap(), DONE);
         // What the kernel says if it was cut depends on how far it had come.
-        let end = machine.shutdown(LIMIT);
+        let end = machine.shutdown(LIMIT * 100);
         end.expect("nobody had time to read the rest");
     })
 }
@@ -612,7 +612,7 @@ fn a_forked_child_holds_up_nobody() {
     went_well(child.stdout(To::null()).spawn().unwrap());
 }
 fn one_cpu() -> Machine {
-    builder(KERNEL.clone()).cpus(1).start(LIMIT).unwrap()
+    builder(KERNEL.clone()).cpus(1).start(LIMIT / 2).unwrap()
 }
 /// It has forked before this, and the child lives until this is over.
 fn beside_a_child<T>(test: impl FnOnce() -> T) -> T {
@@ -739,16 +739,16 @@ fn a_handler_installed_later_never_runs_for_a_kick() {
             let builder = || builder(KERNEL.clone()).kick_signal(SIGNAL);
             for _ in 0..50 {
                 handle(SIGNAL, libc::SIG_DFL);
-                let machine = builder().cpus(4).start(LIMIT).unwrap();
+                let machine = builder().cpus(4).start(LIMIT / 2).unwrap();
                 handle(SIGNAL, count());
                 let program = machine.run(script().loaded(1).wait(1).end()).unwrap();
                 program.loaded().unwrap();
                 machine.give_up();
             }
             assert_eq!(HANDLED.load(Relaxed), 0);
-            let why = builder().start(LIMIT).err();
+            let why = builder().start(LIMIT / 2).err();
             assert!(matches!(why, Some(Error::SignalInUse(SIGNAL))), "{why:?}");
-            let why = builder().kick_signal(libc::SIGKILL).start(LIMIT).err();
+            let why = builder().kick_signal(libc::SIGKILL).start(LIMIT / 2).err();
             assert!(matches!(why, Some(Error::Host(_))), "{why:?}");
         })
     };

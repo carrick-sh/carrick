@@ -8,6 +8,8 @@ use carrick_wire::{End, MAX_PERSONALITIES, PersonalityName, StartError, must};
 
 pub trait ThreadRole<S: Sys>: Send + Sync {
     /// Every call from every thread comes here (DOOR). `imm` is the number in the instruction.
+    ///
+    /// Bare: the number in the CPU's instruction, which Linux never looks at.
     fn syscall(&self, cx: &mut Cx<'_, S>, imm: u16);
     /// Fix it, or arrange for the program to hear of it.
     fn trouble(&self, cx: &mut Cx<'_, S>, t: Trouble);
@@ -22,6 +24,8 @@ pub trait ProcessRole<S: Sys>: Send + Sync {
     /// A polite request, from the embedder or from a process of another kind.
     fn ask(&self, at: &mut At<'_, Top>, what: Ask);
     /// How good a victim it is when memory runs out. 0 is the last to go.
+    ///
+    /// Bare: a weight, only to compare with others.
     fn oom_weight(&self) -> u8;
     /// Checks the process's own laws while every CPU is idle, and shows what waits and is its alone.
     fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding>;

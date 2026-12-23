@@ -3,7 +3,7 @@
 //! | It is | It waits for | Then it sends |
 //! |---|---|---|
 //! | loading | `Loaded` at the process's gate | `Loaded` |
-//! | running | `Closed` at the same gate | |
+//! | running | the last process of its container to leave | |
 //! | emptying | `Taken` on each of its streams: every byte that was written | |
 //! | reporting | the one slot for reports | `Ended`, or why there's no program |
 //!
@@ -11,14 +11,16 @@
 //! before it hears that the job is over.
 #![deny(clippy::todo)]
 use crate::{
-    AllIdle, Channel, Finding, InFlight, Kernel, Kill, OutGot, OutWant, Outgoing, OwnedSlot,
-    Process, Requests, Stream, ThisCpu,
+    AllIdle, Census, Channel, Finding, InFlight, Kernel, Kill, OutGot, OutWant, Outgoing,
+    OwnedSlot, Process, Requests, Stream, ThisCpu,
     host::Reports,
     process::{Got, Members, Want},
 };
 use carrick_mem::{NoMemory, Pooled, Ref, Sys};
-use carrick_sync::{At, Drain, Law, Level, Locked, MembersL, Node, ObjectL, Observer, Top};
-use carrick_wire::{JobId, News, Request, StartError, check, must, stop, wrong};
+use carrick_sync::{
+    At, ContainerL, Drain, Law, Level, Locked, MembersL, Node, ObjectL, Observer, Top,
+};
+use carrick_wire::{End, JobId, News, Request, StartError, check, must, stop, wrong};
 use core::hint::spin_loop;
 
 pub(crate) struct Job<S: Sys> {
@@ -26,6 +28,7 @@ pub(crate) struct Job<S: Sys> {
     requests: &'static Requests<S>,
     now: Locked<Now<S>, ObjectL, S>,
     program: Node<Members<S>, MembersL, S>,
+    everybody: Node<Census<S>, ContainerL, S>,
     bytes: Node<Outgoing<S>, ObjectL, S>,
     report: Node<Reports, ObjectL, S>,
 }
@@ -34,11 +37,13 @@ pub(crate) type Stdio<S> = [Option<Ref<Stream<S>>>; 3];
 struct Now<S: Sys> {
     /// Not the streams themselves, or it would keep them open.
     streams: [Option<Ref<Channel<S>>>; 3],
-    /// Until the program is over.
+    /// The first one in its container. Until all of them are over.
     process: Option<Ref<Process<S>>>,
     /// How it was, from then on, until the host has been told.
     news: Option<News>,
     /// How many of its streams are empty.
+    ///
+    /// Bare: a count of streams.
     empty: usize,
 }
 impl<S: Sys> Law for Now<S> {
@@ -75,10 +80,11 @@ impl<S: Sys> Job<S> {
                 empty: 0,
             }),
             program: Node::new(),
+            everybody: Node::new(),
             bytes: Node::new(),
             report: Node::new(),
         };
-        Ref::new(at, &kernel.jobs, job)
+        Ref::new(at, kernel.jobs, job)
     }
     /// From here on it tells the host what becomes of the program, or why there is none. Nobody waits for that.
     pub(crate) fn follow(
@@ -102,15 +108,15 @@ impl<S: Sys> Job<S> {
             Err(why) => Job::over(this, &mut at.lend(), News::NotStarted(why)),
         }
     }
-    /// Ends the program of this job, and not its children. If there is no such job, it is over, and the host
-    /// didn't know that yet.
+    /// Ends the program of this job, and everybody that came from a fork in it. If there is no such job, it is over,
+    /// and the host didn't know that yet.
     pub(crate) fn kill(at: &mut At<'_, Top>, kernel: &'static Kernel<S>, id: JobId) {
         let mut last = None;
         while let Some(job) = kernel.jobs.after(&mut at.lend(), last.as_ref()) {
             if job.id == id {
                 let process = job.now.with(at, |now, _| now.process.clone());
                 if let Some(process) = process {
-                    process.end(at, Kill::Asked)
+                    process.container().end(at, Kill::Asked)
                 }
                 return;
             }
@@ -128,7 +134,8 @@ impl<S: Sys> Job<S> {
             (now.process.clone(), last.cloned().flatten())
         });
         if let Some(process) = process {
-            idle.look(&process.members, &self.program)?
+            idle.look(&process.members, &self.program)?;
+            idle.look(&process.container().census, &self.everybody)?
         }
         if let Some(stream) = last {
             idle.look(&stream.out, &self.bytes)?
@@ -201,9 +208,14 @@ impl<S: Sys> Observer<Members<S>> for Job<S> {
         match got {
             Got::Loaded(Ok(())) => Job::report(this, at, News::Loaded),
             Got::Loaded(Err(why)) => Job::over(this, at, News::NotStarted(why)),
-            Got::Closed(end) => Job::over(this, at, News::Ended(end)),
-            Got::Sole(_) => stop("a job never has the process to itself"),
+            Got::Closed(_) | Got::Sole(_) => stop("a job only waits until its program has loaded"),
         }
+    }
+}
+impl<S: Sys> Observer<Census<S>> for Job<S> {
+    type Ref = Ref<Self>;
+    fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, end: End) {
+        Job::over(this, at, News::Ended(end))
     }
 }
 impl<S: Sys> Observer<Outgoing<S>> for Job<S> {
@@ -211,9 +223,11 @@ impl<S: Sys> Observer<Outgoing<S>> for Job<S> {
     fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, got: OutGot) {
         match got {
             OutGot::Taken => Job::empty_the_next(this, at),
-            OutGot::Room(_) | OutGot::Broken(_) | OutGot::ToSend(..) | OutGot::Over(_) => {
-                stop("a job only waits until its bytes are gone")
-            }
+            OutGot::Turn
+            | OutGot::Room(_)
+            | OutGot::Broken(_)
+            | OutGot::ToSend(..)
+            | OutGot::Over(_) => stop("a job only waits until its bytes are gone"),
         }
     }
 }
@@ -226,9 +240,9 @@ impl<S: Sys> Observer<Reports> for Job<S> {
             News::Loaded => {
                 let process = this.now.with(at, |now, _| now.process.clone());
                 let process = must(process, "a job that runs has a process");
-                let members = &process.members;
+                let census = &process.container().census;
                 if !wrong!(JobForgetsItsNextStep) {
-                    members.enrol(at, this, |job: &Self| &job.program, Want::Closed)
+                    census.enrol(at, this, |job: &Self| &job.everybody, ())
                 }
             }
             News::NotStarted(_) | News::Ended(_) => {

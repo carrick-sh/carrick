@@ -1,6 +1,6 @@
 # The old carrick's Linux programs, and when carrick next must run them
 
-**carrick runs Linux programs in a virtual machine of their own.** The old carrick is on the branch `main`. *carrick next* is the new one, written from the start on the branch `next`. It is built in steps, and `DESIGN.md` calls them *slices*. Each slice can run more programs than the one before.
+**carrick runs Linux programs in a virtual machine of their own.** The old carrick is on the branch `old`. *carrick next* is the new one, written from the start on the branch `main`. It is built in steps, and `DESIGN.md` calls them *slices*. Each slice can run more programs than the one before.
 
 The old carrick has 564 small programs in `conformance-probes/`. Each tries one thing that Linux does, such as a fork or a signal, and prints what it saw. We take them along, because they already know where Linux is surprising. **This page says which slice each program belongs to.** A slice is finished when all its programs print the same on carrick next as on real Linux.
 
@@ -31,11 +31,11 @@ A tool, `sort_probes`, runs it on real Linux under `strace`, which writes down e
 
 A trace doesn't show everything. For example, no call is made for what a program does only on arm64. So a person can write a note, in `crates/carrick-ladder/native/linux-tests-notes.json`, and the note decides. If it puts a program into an earlier slice than the trace does, it must say why.
 
-The programs are those of `main` at `0dca8939e7953138c677a1158e94aedd2b339d7f`. Before a slice takes its list from here, this says which have changed since:
+The programs are those of `old` at `0dca8939e7953138c677a1158e94aedd2b339d7f`. Before a slice takes its list from here, this says which have changed since:
 
 ```text
-git fetch origin main
-cargo run -p carrick-ladder --bin sort_probes -- --compare-with origin/main
+git fetch origin old
+cargo run -p carrick-ladder --bin sort_probes -- --compare-with origin/old
 ```
 
 ## Programs that slice 2 must pass (36)

@@ -331,15 +331,15 @@ fn stop_and_wait<S: Sys>(cx: &mut Cx<'_, S>, process: &Process<S>) -> Result<End
     container.end(&mut cx.at, Kill::Asked);
     container.empty(&mut cx.at, &cx.me, Until::default())
 }
-/// A personality may also do so under its own locks.
-fn stop_under_locks<S: Sys>(at: &mut At<'_, Top>, family: &Family<S>, first: &Relative<S>) {
-    family.known.with(at, |known, at| {
-        first.signals.with(at, |_, at| {
-            if let Some(first) = known.all.get(&FIRST) {
-                first.process.container().end(at, Kill::Asked)
-            }
-        })
-    })
+/// The same by the number of its first process. A container ends under no lock, so the hold only finds it.
+fn stop_by_number<S: Sys>(at: &mut At<'_, Top>, family: &Family<S>, number: u32) {
+    let container = family.known.with(at, |known, _| {
+        let first = known.all.get(&number)?;
+        Some(first.process.container().clone())
+    });
+    if let Some(container) = container {
+        container.end(at, Kill::Asked)
+    }
 }
 
 /// `execve`, with what it puts into the new space cut down to one page. `NoMemory` means two things here. If the
@@ -560,7 +560,7 @@ fn trace_3_builds_in_full() {
     let _: fn(&Relative<Fake>, &mut LastOut<'_, Fake>, End) = ending::<Fake>;
     let _: fn(&mut Relative<Fake>, &mut At<'_, Drain>) = Relative::<Fake>::last;
     let _: fn(&mut Cx<'_, Fake>, &Process<Fake>) -> _ = stop_and_wait::<Fake>;
-    let _: fn(&mut At<'_, Top>, &Family<Fake>, &Relative<Fake>) = stop_under_locks::<Fake>;
+    let _: fn(&mut At<'_, Top>, &Family<Fake>, u32) = stop_by_number::<Fake>;
     let _: fn(&Crowd<Fake>, &mut At<'_, FamilyL>, &Word<Fake>, _, _) -> _ = Crowd::join::<FamilyL>;
     let _: fn(&Crowd<Fake>, &mut At<'_, SignalsL>, Kill) = Crowd::end::<SignalsL>;
     let _: fn(&Crowd<Fake>, &mut At<'_, Top>, ThreadId, End) = Crowd::leave;

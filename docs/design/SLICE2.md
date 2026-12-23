@@ -36,7 +36,7 @@ A child can also run another program. The design first had that in slice 3, and 
 | **F0** | The signatures that several pieces share | 1.2b, 1.3c, 1.1e |
 | **F1** | Linux's numbers for this slice, and a door that knows every call | 1.5b |
 | **F2** | A page that two processes share | F0, 1.1c, 1.1e |
-| **F3** | A second process, and the container that both are in | F0, 1.2b, 1.3c |
+| **F3** | A second process, and the container that both are in. Two pull requests: all that needs no fork, then the fork | F0, 1.2b, 1.3c. The fork: F2 |
 | **F4** | **The first child** | F1, F2, F3 |
 | **F5** | **Another program:** `execve` | F4 |
 | **L1** | Tests that live with their lane. Nothing needs it, but it's cheapest before F2 and F3 add rows | 1.6b, F0 |
@@ -182,8 +182,8 @@ impl<S: Sys> Cx<'_, S> {
 /// Every process is in one for life: a launch makes one, and a fork stays in its parent's.
 pub struct Container<S: Sys> { census: Gate<Census<S>, ContainerL, S> }     // who is in it, and how the first one ended
 impl<S: Sys> Container<S> {
-    /// Kills everybody in it in one hold. So nobody can fork out of it.
-    pub fn end<H: Level>(&self, at: &mut At<'_, H>, why: Kill);
+    /// Marks it, and then kills everybody in it, in portions. Nobody can fork out of it. Not under any lock.
+    pub fn end(&self, at: &mut At<'_, Top>, why: Kill);
     /// Waits until the last process has left. How the first one ended.
     pub fn empty(&self, at: &mut At<'_, Top>, me: &Current<'_, S>, until: Until) -> Result<End, Ended>;
 }
@@ -207,7 +207,7 @@ impl<S: Sys> Cx<'_, S> {
 | only the child's process | its thread too | A signal is posted to a thread. Without it, a signal between the commit and the child's first step would wait for ever |
 | `commit(.., parent)` | `ForkReady` knows the parent | So nobody can pass another thread |
 | any alert refuses the commit | only a kill does, or the personality's own `look`, which `commit` asks for and runs first | The core doesn't know what an alert means. A caller that leaves the look out doesn't build, nor does one that only looks after the commit. An empty look, with the real one behind it, still builds. D4.6 wants a refusal only for the whole group's signals, and with any alert a busy program might never fork |
-| `NotNow::ContainerIsEnding` | gone | `Container::end` kills everybody in one hold. So a fork either finds its parent killed, or its child is in there and dies too |
+| `NotNow::ContainerIsEnding` | gone | `Container::end` marks the container first. So a fork finds its parent killed; or it finds the mark, and the parent is killed there and then; or its child is in there already and dies too |
 | `Container::end(.., how: How)` | `why: Kill` | As for `Process::end`: only a program itself can say that it has exited |
 | `Map::take_out` | gone | `Map::take` landed with 1.1e and is the same |
 | `Kernel::random` | gone | It landed with 1.5b |
@@ -291,8 +291,17 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 - **The embedder's `Kill` ends the container,** not only its first process. That one may be waiting for the host (charter, decision 10), and its children would run on meanwhile.
 - **The order of a last thread's exit:** if this is the first process, end the container, so that nobody can start anything new; then as today, up to `Closed`; then leave the census. `Members::end` can't end the container itself, because it holds `MembersL`.
 - **`Stop` closes one door, and each container has its own.** `end_all` walks the containers and not the processes, because a child without its commit is in the pool and in no container. So a fork may still get a thread's number after the stop, and only a launch is refused there. Whoever forks then is in a container that is about to end, and hears of it as of any other end.
-- **The end of a container kills all its members in one hold of the kernel's lock.** `hurry` walks the run queue for each thread *(code)*, so 2,000 members would walk it 2,000 times. Mark them all, then walk it once.
-- **A condition for F3 (the director, 2026-12-23): measure that hold.** With 2,000 members, on real hardware, as the longest time that another CPU waits for the lock. If that is too long, the end first marks the container, and the members go in portions, each in a hold of its own. A fork can then find its parent alive in a marked container. So `commit` has to look at the mark too: it ends the parent there and then, and its look for a kill finds that. `commit`'s signature stays. `Container::end` may be called under `FamilyL`, and the one kernel lock opens only with the outermost hold, so for such a caller portions would still be one long hold. There `end` only marks, and the members go once that hold is over.
+- **The end of a container marks it first, and then kills its members in portions of 16,** each in a hold of its own. The director's condition was to measure one hold for 2,000 members, as the longest time that another CPU waits for the lock *(two CPUs, medians of 41 runs, `spike/F3-hold` at `aac271cb`; KVM on a Ryzen 9 7950X3D, and an Apple M4 in three such series)*:
+
+  | 2,000 members | One hold, KVM | Portions of 16, KVM | One hold, M4 | Portions of 16, M4 |
+  |---|---|---|---|---|
+  | All wait for a CPU. `hurry` walks the run queue for each, as in slice 1 | 9.6 ms | 0.77 ms | not measured | not measured |
+  | The same, and the queue is linked both ways | 0.18 ms | 8 µs | 63 µs | 1.0 to 1.8 µs |
+  | All sleep, the queue linked both ways | 0.63 ms | 16 µs | 64 µs | 1.0 to 1.2 µs |
+
+  So both are needed, and `hurry` takes a thread out of the queue without a walk. Smaller portions gain little: with one member in each, another CPU still waits 9 µs beside sleepers on KVM, and 1.0 µs on the M4.
+- **A fork can find its parent alive in a marked container.** So `commit` looks at the mark too: it ends the parent there and then, and its look for a kill finds that. `commit`'s signature stays.
+- **Nobody ends a container under a lock.** The one kernel lock opens only with the outermost hold, so for such a caller the portions would be one long hold again. `end` takes an `At<Top>`, and no caller needs more: the embedder's `Kill`, the machine's stop, and a first process on its way out. Whoever kills process 1 under `FamilyL` ends that process, and the container goes with it.
 - **A launch makes a container, but that is no law.** A personality that makes an empty process and adds a thread to it (`DESIGN.md` 4.7) will want one in its maker's container. No launch needs that, and nothing in this slice does, so there is no function for it yet.
 - **`give_way`** is there: 1.3c gave threads a third way to leave a CPU *(code)*. `Cx::give_way` only has to show it to a personality. `Cx::breathe` becomes a drain point, `give_way` and a look for a kill.
 
@@ -305,12 +314,14 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 | `a_child_killed_before_its_first_step` | `ChildSkipsTheLook` |
 | `a_container_ends_as_a_process_forks` | `JoinsWhileEnding` |
 | `the_job_ends_with_its_last_process` | `JobWaitsForTheFirst` |
-| `who_gives_way_goes_last` | `GivesWayToNobody` |
+| `who_gives_way_goes_last` | `ProgramKeepsItsCpu` |
+| `a_long_loop_breathes`: it's killed by a thread that needs its CPU | `LongLoopKeepsItsCpu`, `LongLoopKeepsErrands`, `LongLoopIsDeaf` |
+| `a_personality_changes_a_thread_pointer` | `ExtraIsOnlyLookedAt` |
 | `an_abandoned_child_leaves_nothing` | `AbandonLosesItsStack` |
 
 *It checks itself:* a container that is empty has no process, and one that goes was empty. A process whose container has ended has been told.
 
-*Yardstick:* none yet. *Done when* the rows pass, 1.3c's tests of jobs still do, and the hold with 2,000 members has been measured. `a_child_that_keeps_stdout_doesnt_hold_the_report` changes, because a child no longer outlives the job.
+*Yardstick:* none yet. *Done when* the rows pass, and 1.3c's tests of jobs still do. `a_child_that_keeps_stdout_doesnt_hold_the_report` stays: the toy starts its child with a launch, so that one has a container of its own and still outlives the job.
 
 ### F4 The first child (C)
 
@@ -400,7 +411,7 @@ A list like that is in the crates too: `carrick-kernel/src/mistakes.rs` had 38. 
 
 Counts and names must be the same, but for step 3's new file for `poll`, which has no tests. The comparison first has to notice a test that we took out, a mistake that we took out, and one that we renamed. Then every mistake is planted, the Miri ones too, and each is caught. The pull request shows the counts. No list is committed.
 
-**What a new syscall family needs.** The door can't do without its lists: `Call` is matched in full, so a call without a place doesn't build. So **one small pull request by the keeper gives the family its place,** as F1 did for this slice: its calls in `Call` with both CPUs' numbers, their lines in `door.rs`, its part in `LinuxProcess` and `LinuxThread`, and its own empty files for code, mistakes, tests and programs. All its calls answer "unwritten". From then on the family edits only its own files.
+**What a new syscall family needs.** The door can't do without its lists: `Call` is matched in full, so a call without a place doesn't build. So **one small pull request by the keeper gives the family its place,** as F1 did for this slice: its calls in `Call` with both CPUs' numbers, their lines in `door.rs`, its part in `LinuxProcess` and `LinuxThread`, and its own files for code, mistakes, tests and programs, which are empty but for the declaration of each call's arguments (`SLICES.md`, 1.5b). All its calls answer "unwritten". From then on the family edits only its own files.
 
 ### 2.1 Pages that come when they are touched (B)
 
@@ -468,7 +479,7 @@ impl<S: Sys> Files<S> {
 
 **`poll` asks the stream** (`Stream::look`), which waits for nothing. An output is writable if 4,096 bytes would go in at once, as with a pipe of Linux *(record: `pipes`)*.
 
-*Tests:* `what_a_file_is`, `what_a_look_finds`, `a_descriptor_outlives_its_number`, `the_lowest_free_number`, `each_number_is_the_lowest` (against a plain search, after thousands of steps), `a_file_over_another_number`, `a_copy_shares_the_flags`, `a_copy_of_very_many`, `close_on_exec_belongs_to_the_number`, `an_exec_closes_only_what_asked`, `no_memory_for_a_descriptor`. Where two CPUs meet: `two_never_get_one_number`, `a_close_beside_a_dup`, `two_that_dup_crosswise`, `a_copy_is_of_one_moment`, `a_file_on_the_move_is_in_every_copy`, `two_cpus_with_one_table`. *Planted:* `NumberFromTheTop`, `CloseHidesTheNumber`, `GapIsForgotten`, `NumberBeforeItsRoom`, `CloseLeavesTheFile`, `DupOverInTwoSteps`, `NoRoomClosesTheOld`, `DupKeepsCloseOnExec`, `CopyForgetsTheNewest`, `CopyInSteps`, `ExecClosesNothing`, `EveryOutputIsOneFile`. In the kernel: `a_look_at_a_stream` and `a_look_at_a_broken_stream`, with `AByteLooksLikeRoom` and `LooksUnbroken`. The first plan's `DupCopiesTheFlags` doesn't build, because nobody can clone an `OpenFile`.
+*Tests:* `what_a_file_is`, `what_a_look_finds`, `a_descriptor_outlives_its_number`, `the_lowest_free_number`, `each_number_is_the_lowest` (against a plain search, after thousands of steps), `a_file_over_another_number`, `a_copy_shares_the_flags`, `a_copy_of_very_many`, `close_on_exec_belongs_to_the_number`, `an_exec_closes_only_what_asked`, `no_memory_for_a_descriptor`. Where two CPUs meet: `two_never_get_one_number`, `a_close_beside_a_dup`, `two_that_dup_crosswise`, `a_copy_is_of_one_moment`, `a_file_on_the_move_is_in_every_copy`, `two_cpus_with_one_table`. *Planted:* `NumberFromTheTop`, `CloseHidesTheNumber`, `GapIsForgotten`, `NumberBeforeItsRoom`, `CloseLeavesTheFile`, `DupOverInTwoSteps`, `NoRoomClosesTheOld`, `DupKeepsCloseOnExec`, `CopyForgetsTheNewest`, `CopyInSteps`, `CopyInManyHolds`, `ExecClosesNothing`, `EveryOutputIsOneFile`. In the kernel: `a_look_at_a_stream` and `a_look_at_a_broken_stream`, with `AByteLooksLikeRoom` and `LooksUnbroken`. The first plan's `DupCopiesTheFlags` doesn't build, because nobody can clone an `OpenFile`.
 
 *Yardstick:* `fcntlstdio`. *Done when* it passes with 2.4, and our own `descriptors` before that. That one needs no pipe and no child.
 
@@ -502,6 +513,8 @@ pub(crate) struct WriteEnd<S: Sys>(Ref<Pipe<S>>);
 
 - **Bytes leave the pipe only after they have been copied out.** So a page that has to be repaired, or a kill in the middle, loses none. It is the pattern of T6's `Outgoing` *(code)*, in both directions.
 - **Nobody holds a spinlock while bytes move.** `copying_in` and `copying_out` keep others out, and every way out clears them.
+- **A writer has its turn before it waits for room,** as in a stream (`Stream::turn`, #4623). A gate lets anyone go who finds what they want. So short writes could go past one of 4,096 bytes for ever. *One thing differs, seen on Linux 7.0:* a write of 5 bytes goes past one of 4,096 that sleeps, if the pipe's last page has room for them. With a turn it waits until somebody reads.
+- **A write of up to 4,096 bytes goes in whole or not at all,** also if it runs into a hole: EFAULT, and nothing is in the pipe *(seen on Linux 7.0, also if the pipe wasn't empty)*. With `O_NONBLOCK` it is EAGAIN if there isn't room for all of it, or if somebody else has the turn: `Gate::try_now`, and never a turn without room.
 - **A pipe that nobody reads** answers EPIPE. The signal that goes with it comes with 2.7.
 - **`pipe2` needs two numbers before it can fail or succeed:** with one free, it says EMFILE and that one stays free, and with a bad address both are free again. To undo it with `close` is right only while the program has one thread. #4653 is for a number that is reserved first.
 - `O_NONBLOCK`, `F_GETPIPE_SZ` and `F_SETPIPE_SZ` as in pipe(7).
@@ -520,7 +533,7 @@ pub(crate) struct WriteEnd<S: Sys>(Ref<Pipe<S>>);
 - **A parent that ignores SIGCHLD** has children that leave nothing behind, and its wait ends with ECHILD when the last one has gone (wait(2)).
 - **Groups:** everybody is in process 1's, because `setpgid` is slice 5's. But `wait4(0)`, `wait4(-group)` and `kill(-group)` already look at it.
 - **`waitid`,** `WNOHANG`, `WNOWAIT`, `WEXITED`, and refusals as in wait(2). `WUNTRACED` and `WCONTINUED` are accepted, and nothing ever stops in this slice.
-- **When process 1 ends,** the container ends (F3). On Linux a fork in a namespace whose process 1 has gone is ENOMEM (pid_namespaces(7)). Here nobody lives to see that, because the container's end kills everybody in one hold.
+- **When process 1 ends,** the container ends (F3). On Linux a fork in a namespace whose process 1 has gone is ENOMEM (pid_namespaces(7)). Here nobody lives to see that: whoever tries to fork in a container that ends is killed by that, if the end hasn't reached them yet.
 
 *Tests:* `an_orphan_goes_to_process_1`, `a_parent_ends_as_its_child_does`, `a_parent_ends_as_its_child_forks`, `ignored_children_leave_nothing`, `a_wait_without_waiting`, `looking_takes_nothing`, `a_number_comes_back_after_the_wait`. *Planted:* `ParentReadTooEarly` (looked up before `FamilyL`), `OrphanWakesNobody`, `IgnoredChildStays`, `ZombieKeepsItsMemory`. *It checks itself,* when `FamilyL` opens and in `audit`: every child is in exactly one map, and that is its parent's.
 
@@ -565,7 +578,7 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 
 *Files:* `carrick-cpu-model/src/lib.rs`, `carrick-cpu-x86/src/note.rs`, `carrick-cpu-arm64/`, `carrick-bare`.
 
-- **UMIP** is shown to programs and switched on where the host has it. Today it is in neither the table nor `CR4` *(code)*.
+- **UMIP** is shown to programs and switched on where the host has it. Each CPU does that as it starts: a CPU without it refuses the bit, so it can't be among the kernel file's first registers. On a host without it a program can read where the tables are, as on any kernel. With it, the five instructions are a fault. Real Linux makes up answers for them instead, and that is the personality's job (#4645).
 - **A page that another CPU has just mapped:** a row in which one CPU maps and another touches at once, a million times on the m4. The answer is F2's.
 - **Address-space ids: not yet.** Every switch drops the whole space today, on both CPUs *(code)*. That is right for any number of processes. D7 lists the ids as part of this slice, but they only make it faster. Section 4, item 4.
 
