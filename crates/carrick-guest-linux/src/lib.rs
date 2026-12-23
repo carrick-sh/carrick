@@ -29,9 +29,9 @@ mod start;
 mod write;
 
 pub use args::{
-    Always, Arg, Argument, Arguments, Dup3Fds, GetrandomBuffer, LengthOf, Place, PlaceInTheChild,
-    PlaceOrNull, PlaceToPut, PollList, ReadOrWriteBuffer, Undecided, Unread, WritevPieces,
-    pieces_of_writev,
+    Always, Arg, Argument, Arguments, Dup3Fds, GetrandomBuffer, LengthOf, NotCopied, Place,
+    PlaceInTheChild, PlaceOrNull, PlaceToPut, PollList, ReadOrWriteBuffer, Undecided, Unread,
+    WritevPieces, pieces_of_writev,
 };
 /// For [`arguments!`], which names an error by its type.
 #[doc(hidden)]
@@ -39,4 +39,4 @@ pub use carrick_linux_abi::or;
 pub use linux::Linux;
 pub use load::{Start, place};
 use regs::CpuOf;
-pub use regs::LinuxRegs;
+pub use regs::{Base, LinuxRegs};

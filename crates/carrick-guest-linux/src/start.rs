@@ -2,12 +2,14 @@
 //!
 //! Only `arch_prctl` and `getrandom` are written yet. Each declaration has its call's arguments in the order of its man page.
 use crate::{
-    Arg, GetrandomBuffer, LinuxRegs, Place, PlaceOrNull, Undecided, arguments,
+    Arg, GetrandomBuffer, LinuxRegs, Place, PlaceOrNull, Undecided,
+    args::not_copied,
+    arguments,
     linux::{Early, LinuxThread},
     write::split,
 };
 use carrick_arch::Arch;
-use carrick_kernel::{Cx, Kill};
+use carrick_kernel::Cx;
 use carrick_linux_abi::{ArchPrctl, ByteCount, Errno, GetrandomFlags, Rlimit, Tid, Utsname, Word};
 use carrick_mem::{AccessError, Sys, Transfer};
 use carrick_wire::{Racy, must, wrong};
@@ -168,19 +170,14 @@ pub(crate) fn getrandom<S: Sys>(
         let mut to = Transfer::new(&cx.space, piece);
         match to.put(&mut cx.at, &cx.me, &Racy::of(ours)) {
             Ok(()) => done = done.saturating_add(piece.len()),
-            Err(AccessError::Fault { done: some }) => {
-                done = done.saturating_add(some);
-                if done == 0 || wrong!(AHoleLosesTheCount) {
+            Err(AccessError::Fault { done: some }) if done > 0 || some > 0 => {
+                if wrong!(AHoleLosesTheCount) {
                     return Err(Errno::EFAULT.into());
                 }
+                done = done.saturating_add(some);
                 break;
             }
-            Err(AccessError::Killed(_)) => return Err(Early::Dying),
-            // A page of the program itself has no memory, so it ends.
-            Err(AccessError::NoMemory) => {
-                cx.process().end(&mut cx.at, Kill::OutOfMemory);
-                return Err(Early::Dying);
-            }
+            Err(why) => return Err(not_copied(cx, why).into()),
         }
         // It can go on for 2 GiB, and nothing in it waits.
         if !rest.is_empty() {

@@ -23,6 +23,7 @@
 mod call;
 mod errno;
 mod fd;
+mod features;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod payload;
@@ -38,6 +39,7 @@ pub use call::{
 };
 pub use errno::{Errno, Refusal, or};
 pub use fd::{Access, CloseOnExec, Dup3Flags, Fd, FdWord, OpenFlag, OpenFlags, PipeFlags};
+pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
 pub use payload::Payload;
 pub use pid::{ChildTid, Group, ParentTid, Pid, Tid, WaitKind, WaitsFor, Whom};
 pub use program::{BadProgram, Part, Program};

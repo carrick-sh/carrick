@@ -1,18 +1,21 @@
 //! What the tests of a whole kernel on the fake CPU share: how it boots, what the toy's programs are there, and a
 //! host that does as it's told.
 use crate::{
-    fake_cpu::{Asked, FakeCpu, Host, Setup, Step},
+    fake_cpu::{Asked, FakeCpu, FakeExtra, FakeRegs, Host, Setup, Step},
     toy::{EXIT, START_BESIDE, TOY, Toy, WRITE_LINE},
 };
 use carrick_arch::CpuId;
+use carrick_cpu_x86::Regs;
+use carrick_guest_linux::{Arg, Base, LinuxRegs};
 use carrick_kernel::{Kinds, Real, drain_here, run};
+use carrick_linux_abi::{Answer, Call, Feature, SegmentBase, X86_64};
 use carrick_mem::{Array, NoMemory, Sys};
 use carrick_sync::{At, Top};
 use carrick_wire::{
     BootRecord, Command, Count, End, HostError, How, JobId, News, Offer, PersonalityName, Reply,
     Request, StreamId, Verb, bytes_of,
 };
-use std::{collections::BTreeMap, mem};
+use std::{collections::BTreeMap, ffi::CStr, mem};
 
 pub const PAGE: usize = 4096;
 /// Where the toy puts a program. The rest of that page is zeros.
@@ -39,6 +42,40 @@ pub fn took(bytes: usize) -> Reply {
     Reply {
         count: bytes as u64,
         error: None,
+    }
+}
+
+/// The fake CPU's programs make Linux's calls as on x86-64, with two arguments.
+impl LinuxRegs for FakeRegs {
+    type Cpu = X86_64;
+    type Extra = FakeExtra;
+    const MACHINE: carrick_elf::Machine = Regs::MACHINE;
+    const PLATFORM: &'static CStr = Regs::PLATFORM;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "it is how these registers answer the door's one question"
+    )]
+    fn call(&self) -> (Call, [Arg; 6]) {
+        LinuxRegs::call(&as_on_x86(self))
+    }
+    fn feature(&self) -> Option<Feature> {
+        as_on_x86(self).feature()
+    }
+    fn answer(&mut self, a: Answer) {
+        self.call[0] = a.register()
+    }
+    /// It has no segments.
+    fn base(_: &mut FakeExtra, _: SegmentBase) -> Option<Base<'_>> {
+        None
+    }
+}
+fn as_on_x86(regs: &FakeRegs) -> Regs {
+    let [rax, rdi, rsi] = regs.call;
+    Regs {
+        rax,
+        rdi,
+        rsi,
+        ..Regs::default()
     }
 }
 

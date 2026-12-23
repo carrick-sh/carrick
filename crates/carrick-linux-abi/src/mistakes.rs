@@ -57,4 +57,8 @@ carrick_wire::mistakes! {
     ACodeLooksLikeASignal => ["carrick-linux-abi a_parent_hears_how_its_child_ended" says "after code"];
     /// An address keeps only its low half. Every test program that is small enough goes on working.
     HalfOfAnAddress => ["carrick-guest-linux an_address_is_in_the_user_half" says "0x7fff00001000"];
+    /// Sockets go, and the internet stays without them.
+    ANeedIsForgotten => ["carrick-linux-abi a_need_that_is_off_is_named" says "without sockets"];
+    /// A host that knows more features than the kernel switches one of them off, and the program has it all the same.
+    AnUnknownFeatureIsOff => ["carrick-linux-abi a_payload_with_senseless_features_is_refused" says "0x8000"];
 }

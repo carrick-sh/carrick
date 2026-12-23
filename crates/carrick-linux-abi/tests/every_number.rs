@@ -121,7 +121,7 @@ mod libcs {
         for (name, ours, theirs) in same! { Errno:
             EPERM EPERM, ESRCH ESRCH, EINTR EINTR, EIO EIO, EBADF EBADF, ECHILD ECHILD, EAGAIN EAGAIN,
             ENOMEM ENOMEM, EACCES EACCES, EFAULT EFAULT, EBUSY EBUSY, EEXIST EEXIST, EINVAL EINVAL,
-            EMFILE EMFILE, EPIPE EPIPE, ENOSYS ENOSYS,
+            EMFILE EMFILE, EPIPE EPIPE, ENOSYS ENOSYS, EAFNOSUPPORT EAFNOSUPPORT,
         } {
             let answer = Answer::from(ours).register();
             assert_eq!(answer, (-i64::from(theirs)) as u64, "{name}");
