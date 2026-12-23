@@ -8,7 +8,7 @@
 //! **A switch orders nothing by itself,** as on a real CPU. Whoever goes on sees what the CPU did that
 //! switched to it. That one must have been told where the thread was left, and by the kernel. If the kernel
 //! forgets an order there, Miri reports a race for [`HostThread::left`].
-use super::{FakeCpu, HERE, Machine, Setup, here, machine};
+use super::{FakeCpu, HERE, Host, Machine, Setup, here, machine};
 use carrick_arch::*;
 use carrick_machine::{CpuCount, HostFacts, KernelFile, Start};
 use carrick_wire::{BootRecord, wrong};
@@ -142,6 +142,9 @@ pub(super) unsafe fn switch(from: *mut SavedSp, to: SavedSp) {
         ME.set(Some(mine));
         mine
     });
+    if number < FakeCpu::STACKS {
+        machine().stop_if_held(Host::LEAVES, 1)
+    }
     let me = &all[number];
     let next = all.get(to.0 as u32 as usize).filter(|_| to.0 >> 32 != 0);
     let next = next.expect("a CPU switches to a stack that nobody prepared");

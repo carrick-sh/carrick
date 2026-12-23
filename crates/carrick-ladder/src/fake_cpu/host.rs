@@ -16,7 +16,7 @@ use std::{
     collections::VecDeque,
     sync::{
         MutexGuard,
-        atomic::Ordering::{Acquire, Release},
+        atomic::Ordering::{Acquire, Relaxed, Release},
     },
 };
 
@@ -50,6 +50,9 @@ impl Host {
     /// Where a CPU is that is about to map a new kernel stack, for [`hold`](Host::hold). It has no locks there.
     /// No program has such an address.
     pub const NEW_STACK: u64 = 1 << 63;
+    /// Where a thread is that is about to leave its CPU, and has said already what it waits for. It has no locks
+    /// there either.
+    pub const LEAVES: u64 = Host::NEW_STACK + 1;
     /// Whoever comes to `at` in its program's memory stops there, before it has read or written anything of that
     /// page, and goes on after [`let_go`](Host::let_go). So a test can have two CPUs meet in the middle of a copy.
     pub fn hold(&mut self, at: u64) {
@@ -96,15 +99,31 @@ impl Host {
         Some((power, first))
     }
     pub fn answer(&mut self, asked: Asked, reply: Reply) {
-        let Asked { cpu, slot, request } = asked;
-        self.machine.power().inbox.book.answers(&request, &reply);
-        self.machine.slot(slot).answer(reply);
-        if self.machine.rings(cpu).replies.push(slot) {
-            let one = self.machine.cpu(cpu);
+        if self.hand_over(&asked, reply) {
+            let one = self.machine.cpu(asked.cpu);
             if one.head.pending.fetch_or(CpuHead::HOST, Release) == 0 {
                 self.machine.interrupt(one)
             }
         }
+    }
+    /// True if the CPU may have stopped looking, and wants an interrupt.
+    fn hand_over(&mut self, asked: &Asked, reply: Reply) -> bool {
+        let mut power = self.machine.power();
+        power.inbox.book.answers(&asked.request, &reply);
+        drop(power);
+        self.machine.slot(asked.slot).answer(reply);
+        self.machine.rings(asked.cpu).replies.push(asked.slot)
+    }
+    /// Time stands still from here on, but for [`time_passes`](Host::time_passes). So a kernel that waits for a time
+    /// only goes on if the test does something.
+    pub fn stop_the_clock(&mut self) {
+        let Ticks(now) = self.machine.now();
+        self.machine.stands.store(now.max(1), Relaxed)
+    }
+    /// The clock has been stopped, and shows a later time now. No alarm rings, as if each one were a little late.
+    pub fn time_passes(&mut self, by: Ticks) {
+        let before = self.machine.stands.fetch_add(by.0, Relaxed);
+        assert!(before != 0, "nobody has stopped the clock")
     }
     /// Waits until the kernel wants a command, which it doesn't get yet. False as for [`command`](Host::command).
     #[must_use]
@@ -116,10 +135,25 @@ impl Host {
     /// something else.
     #[must_use]
     pub fn command(&mut self, command: &Command, payload: &[u8]) -> bool {
-        let asked = self.take(|request| matches!(request, Request::NextCommand { .. }));
-        let Some(asked) = asked else {
+        let Some((asked, reply)) = self.write(command, payload) else {
             return false;
         };
+        self.answer(asked, reply);
+        true
+    }
+    /// The same, and the kernel takes the answer by itself just before the host looks whether it has. So there's no
+    /// interrupt, as `carrick`'s host sends none then. The test sees to it that some CPU is about to look.
+    #[must_use]
+    pub fn command_without_interrupt(&mut self, command: &Command) -> bool {
+        let Some((asked, reply)) = self.write(command, &[]) else {
+            return false;
+        };
+        let too_early = !self.hand_over(&asked, reply);
+        assert!(!too_early, "the CPU has yet to look for another answer");
+        true
+    }
+    fn write(&mut self, command: &Command, payload: &[u8]) -> Option<(Asked, Reply)> {
+        let asked = self.take(|request| matches!(request, Request::NextCommand { .. }))?;
         let Request::NextCommand { into } = asked.request else {
             unreachable!("we asked for one of those")
         };
@@ -134,8 +168,7 @@ impl Host {
             len += part.len()
         }
         let count = len as u64;
-        self.answer(asked, Reply { count, error: None });
-        true
+        Some((asked, Reply { count, error: None }))
     }
     /// Nobody will ever answer the kernel's question for a command, and it hears that.
     pub fn drop_the_question(&mut self) {

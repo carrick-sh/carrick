@@ -39,13 +39,10 @@ pub struct ThisCpu<S: Sys> {
     pub(crate) ground: Ground<S>,
     /// The number of the thread that runs here, for the trace. 0 is none.
     pub(crate) thread: Cell<u64>,
-}
-/// What an interrupt has left in [`CpuHead::pending`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Came {
-    /// It was only for the CPU itself, such as a flush.
-    Nothing,
-    Something,
+    /// An interrupt, an answer of the host or a time has come here since this CPU last looked for a thread, and may
+    /// have made one ready. It looks before it goes on with a program, however long the thread that it has now stays
+    /// in the kernel. An interrupt that was only for the CPU itself, such as a flush, doesn't count.
+    pub(crate) came: Cell<bool>,
 }
 impl<S: Sys> ThisCpu<S> {
     pub(crate) fn id(&self) -> CpuId {
@@ -72,6 +69,7 @@ impl<S: Sys> ThisCpu<S> {
             space: Cell::new(None),
             ground,
             thread: Cell::new(0),
+            came: Cell::new(false),
         }
     }
     /// The thread can't move to another CPU while it has this, because the token that comes with
@@ -85,12 +83,11 @@ impl<S: Sys> ThisCpu<S> {
         // SAFETY: `install` put it there, and it stays.
         unsafe { must(this, "this CPU has no record yet").as_ref() }
     }
-    /// Does all that others want of this CPU, and looks at its clock. Returns whether anything had come, and the
-    /// next time that somebody here waits for. It has set the alarm to that. So whatever comes from now on is in
-    /// [`CpuHead::pending`], which ends a program's turn, and an idle CPU's sleep. That goes for an earlier
-    /// time too, which a call may set, or an errand.
-    pub(crate) fn catch_up(&self, at: &mut At<'_, Drain>) -> (Came, Option<Ticks>) {
-        let mut any = Came::Nothing;
+    /// Does all that others want of this CPU, and looks at its clock. Returns the next time that somebody here waits
+    /// for. It has set the alarm to that. So whatever comes from now on is in [`CpuHead::pending`], which ends a
+    /// program's turn, and an idle CPU's sleep. That goes for an earlier time too, which a call may set, or an
+    /// errand. That something has come is in [`came`](ThisCpu::came).
+    pub(crate) fn catch_up(&self, at: &mut At<'_, Drain>) -> Option<Ticks> {
         loop {
             if wrong!(LooksThenClears) {
                 drain_here::<S>(at);
@@ -99,7 +96,7 @@ impl<S: Sys> ThisCpu<S> {
             // First of all, or we'd lose what comes while we look.
             let came = S::A::cpu().pending.swap(0, SeqCst);
             if came != 0 {
-                any = Came::Something
+                self.came.set(true)
             }
             if came & CpuHead::ALARM != 0 && !wrong!(RungAlarmStaysSet) {
                 self.alarm.set(None); // it's off now, even if it came too early
@@ -107,7 +104,12 @@ impl<S: Sys> ThisCpu<S> {
             if !wrong!(LooksThenClears) {
                 drain_here::<S>(at);
             }
-            let first = self.timers.tick(at, S::A::now());
+            let now = S::A::now();
+            let due = self.alarm.get().is_some_and(|alarm| alarm <= now);
+            if due && !wrong!(LateAlarmsDontCount) {
+                self.came.set(true) // it hasn't rung yet, and now it won't
+            }
+            let first = self.timers.tick(at, now);
             if !self.drain_list.is_empty() && !wrong!(IdleSleepsOnErrands) {
                 continue; // it was an object's time
             }
@@ -116,7 +118,7 @@ impl<S: Sys> ThisCpu<S> {
                 self.alarm.set(first);
                 S::A::alarm(first);
             }
-            return (any, first);
+            return first;
         }
     }
     /// This CPU's user addresses mean `space` from now on.
@@ -492,6 +494,10 @@ pub(crate) fn give_way<A: Arch>(at: &mut At<'_, Top>) {
         return;
     }
     let seat = must(desk.seat.get(), "nobody runs here");
+    if wrong!(GivesWayWithoutItsRegisters) {
+        // SAFETY: as below. That's the mistake.
+        return unsafe { leave::<A>(seat.as_ptr(), Left::GivesWay) };
+    }
     // SAFETY: it's the running thread's, which has its own token and no lock.
     unsafe { step_aside::<A>(seat.as_ptr(), Left::GivesWay) }
 }
@@ -700,10 +706,15 @@ impl<A: Arch> Desk<A> {
     fn next(&self, at: &mut At<'_, Drain>, again: Option<NonNull<Seat>>) -> Option<NonNull<Seat>> {
         let id = self.cpu.id();
         loop {
-            let (_, first) = self.cpu.catch_up(at);
+            let first = self.cpu.catch_up(at);
             if again.is_some() {
+                // It's in the middle of the kernel, and waits for nobody's program there.
+                if wrong!(WhoGoesOnForgetsTheOthers) {
+                    self.cpu.came.set(false)
+                }
                 return again;
             }
+            self.cpu.came.set(false);
             if let Some(seat) = self.queue.with(at, |queue, _| queue.take()) {
                 count::<Real<A>>(Count::Switch);
                 return Some(seat);

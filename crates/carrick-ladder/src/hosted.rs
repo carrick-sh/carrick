@@ -104,10 +104,15 @@ pub fn launch_as(
         payload: code.len() as u32,
     };
     let wanted = host.command(&command, code);
-    assert!(wanted, "the kernel sleeps, and wants no command")
+    assert!(wanted, "{NOT_WANTED}")
 }
 pub fn kill(host: &mut Host, job: u32) {
     tell(host, Verb::Kill, job)
+}
+/// See [`Host::command_without_interrupt`].
+pub fn kill_without_interrupt(host: &mut Host, job: u32) {
+    let wanted = host.command_without_interrupt(&short(Verb::Kill, job));
+    assert!(wanted, "{NOT_WANTED}")
 }
 /// The kernel may still have programs, and then they send more.
 pub fn stop_beside(host: &mut Host) {
@@ -120,15 +125,19 @@ pub fn stop(mut host: Host) {
     host.wait_for_the_end()
 }
 fn tell(host: &mut Host, verb: Verb, job: u32) {
-    let command = Command {
+    let wanted = host.command(&short(verb, job), &[]);
+    assert!(wanted, "{NOT_WANTED}")
+}
+const NOT_WANTED: &str = "the kernel sleeps, and wants no command";
+/// It has nothing but a verb and a job.
+fn short(verb: Verb, job: u32) -> Command {
+    Command {
         verb: verb as u32,
         job: JobId(job),
         personality: PersonalityName::of(b""),
         stdio: [Offer::NONE; 3],
         payload: 0,
-    };
-    let wanted = host.command(&command, &[]);
-    assert!(wanted, "the kernel sleeps, and wants no command")
+    }
 }
 
 /// What a writer writes again and again. The first writer's bytes are small numbers, and the second one's are big.

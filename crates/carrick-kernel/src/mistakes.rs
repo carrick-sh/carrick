@@ -181,6 +181,19 @@ carrick_wire::mistakes! {
     /// A thread waits for a CPU, and the program that an interrupt has stopped goes on.
     ProgramKeepsItsCpu => ["carrick-ladder a_command_gets_a_cpu"
         says "the kernel sleeps, and wants no command"];
+    /// An interrupt comes for a CPU, and a thread that didn't sleep after all goes on there. Nobody remembers the
+    /// interrupt.
+    WhoGoesOnForgetsTheOthers => ["carrick-ladder a_command_comes_as_a_wait_ends"
+        says "a command waits for a program whose wait is over"];
+    /// The CPU has taken an answer of the host by itself, and waits for an interrupt that never comes.
+    OnlyInterruptsCount => ["carrick-ladder a_command_without_an_interrupt"
+        says "a command waits, and no interrupt comes"];
+    /// A sleeper's time has come, and its alarm hasn't rung yet when the CPU looks. Nobody remembers that it was woken.
+    LateAlarmsDontCount => ["carrick-ladder a_time_comes_before_its_alarm"
+        says "it still sleeps, beside a program that computes"];
+    /// A program gives way between any two steps, and nobody keeps its registers.
+    GivesWayWithoutItsRegisters => ["carrick-ladder a_program_that_gives_way_keeps_its_registers"
+        says "it has lost its number"];
     /// A command comes in the middle of a call. The kernel sees it on the way out, and the program goes on.
     CallsTakeTheInterrupt => ["carrick-ladder a_command_comes_in_the_middle_of_a_call"
         says "a command waits for a program that has called"];
@@ -204,7 +217,7 @@ carrick_wire::mistakes! {
     SecondReportIsLost => ["carrick-ladder two_programs_that_end_at_once_are_both_reported"
         says "of two, one after the other"];
     /// Standard output and error are the same, and the host is asked to open them twice.
-    SameOfferOpensTwice => ["carrick-ladder the_same_offer_twice_is_one_stream" says "what it opens"];
+    SameOfferOpensTwice => ["carrick-ladder the_same_offer_twice_is_one_stream" says "which nobody offers"];
     /// A job waits until nobody can write to its streams any more, and not only its own program.
     WaitsForTheLastEnd => ["carrick-ladder a_child_that_keeps_stdout_doesnt_hold_the_report"
         says "its child is still there"];
@@ -215,6 +228,9 @@ carrick_wire::mistakes! {
         says "LEAVE: the machine is over, and a program isn't"];
     /// `Stop` has ended every program, and a new one still starts.
     StartsBesideTheStop => ["carrick-ladder a_stop_beside_a_launch"
+        says "LEAVE: the machine is over, and a program isn't"];
+    /// `Stop` ends every program first, and one that comes just after that still starts.
+    ClosesAfterTheWalk => ["carrick-ladder a_child_comes_while_programs_are_ended"
         says "LEAVE: the machine is over, and a program isn't"];
     /// A process is ended before it has a thread, and then the thread comes and never hears of it.
     JoinsWhatHasEnded => ["carrick-ladder a_stop_before_a_child_has_a_thread"

@@ -1189,6 +1189,10 @@ A job is an object, not a thread. Every step is a grant:
 | `a_killed_writer_leaves_its_room`: killed in the middle of a copy, and its child waits for the same stream | `KilledWriterKeepsTheRoom` |
 | `a_command_gets_a_cpu`. One CPU, and programs that only compute. A kill for one that runs, one that is ready and one that sleeps | `ProgramKeepsItsCpu`, `CommandsWaitTheirTurn`, `KilledWaitsItsTurn`, `KilledSleeperWaitsItsTurn` |
 | `a_command_comes_in_the_middle_of_a_call` | `CallsTakeTheInterrupt` |
+| `a_command_comes_as_a_wait_ends`. Two CPUs. The thread that is about to leave its CPU goes on there after all, and computes | `WhoGoesOnForgetsTheOthers` |
+| `a_command_without_an_interrupt`. A call takes the answer before the host looks whether it has to interrupt the CPU | `OnlyInterruptsCount` |
+| `a_time_comes_before_its_alarm`. The test stops the clock and moves it on | `LateAlarmsDontCount` |
+| `a_program_that_gives_way_keeps_its_registers`. Two programs on one CPU | `GivesWayWithoutItsRegisters` |
 | `an_interrupt_for_nobody_is_no_switch`, and `a_switch_for_three_passes` of the toy's token. `==`, on one CPU | `GivesWayToNobody`, `GivesWayForNothing` |
 | `a_kill_is_done_once_the_kernel_asks_again` | `AsksBeforeTheKill` |
 | `a_kill_for_a_finished_job_is_no_mistake`, at three moments | `FinishedJobIsAMistake` |
@@ -1199,10 +1203,12 @@ A job is an object, not a thread. Every step is a grant:
 | `a_failed_launch_holds_up_nobody` | `WaitsForTheOpens` |
 | `no_memory_for_a_launch_is_reported`, at each of its allocations in turn | `IdLeaksOnFailure` |
 | `stop_ends_everything_and_halts`, children too | `StopEndsOneProgram` |
-| `a_stop_beside_a_launch`, `a_stop_before_a_child_has_a_thread` | `StartsBesideTheStop`, `JoinsWhatHasEnded` |
+| `a_stop_beside_a_launch`, `a_stop_before_a_child_has_a_thread`, `a_child_comes_while_programs_are_ended` | `StartsBesideTheStop`, `JoinsWhatHasEnded`, `ClosesAfterTheWalk` |
 | `kills_at_any_time`: 400 programs on four CPUs, killed at random, and a `Stop` in the middle | – |
 
 **Only the CPU that has asked for a command hears it,** and a CPU that a test holds hears nothing. So a test that holds a program and then sends a kill must know that they are on two CPUs. `apart` in `jobs.rs` arranges it: it also holds the control thread, just after it has asked.
+
+**What the first version got wrong:** a CPU took an interrupt, and then went on with a program that never gave way. The control thread stayed in the queue, and a `Kill` or a `Stop` was lost for good. The review found that with two CPUs, by chance and step by step. The same could happen on one CPU without any interrupt, though far less often. `ThisCpu::came` closes both (D4.6).
 
 *Under Miri,* as in 1.3b: `a_killed_writer_leaves_its_room`, `two_programs_that_end_at_once_are_both_reported`, `stop_ends_everything_and_halts`, `a_stop_beside_a_launch` and `kills_at_any_time`, that one with 4 programs.
 

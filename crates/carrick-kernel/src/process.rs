@@ -9,6 +9,9 @@ use carrick_sync::{
 };
 use carrick_wire::{End, How, StartError, check, must, stop, wrong};
 
+#[cfg(carrick_planted)]
+use core::hint::spin_loop;
+
 pub struct Process<S: Sys> {
     pub(crate) members: Gate<Members<S>, MembersL, S>,
     space: Locked<CurrentSpace<S>, ObjectL, S>,
@@ -50,8 +53,12 @@ impl<S: Sys> Process<S> {
             Kill::Asked => How::Killed,
             Kill::OutOfMemory => How::OutOfMemory,
         };
-        self.members
-            .with(at, |members, at| members.end(at, End { how, code: 0 }))
+        self.members.with(at, |members, at| {
+            members.end(at, End { how, code: 0 });
+            if let Some(thread) = &members.thread {
+                thread.hurry(at)
+            }
+        })
     }
     /// Its first thread, before anybody can run it. Whoever has ended the process meanwhile couldn't tell the
     /// thread, so it's refused, and never runs.
@@ -208,7 +215,7 @@ impl<S: Sys> Kernel<S> {
     /// Somebody may be starting one just now. If its thread has a number already, its process was in the list
     /// before that, so we find it. If not, there is no number for it any more.
     pub(crate) fn end_all(&self, at: &mut At<'_, Top>) {
-        if !wrong!(StartsBesideTheStop) {
+        if !wrong!(StartsBesideTheStop) && !wrong!(ClosesAfterTheWalk) {
             self.start_no_more(at)
         }
         let mut last = None;
@@ -218,6 +225,20 @@ impl<S: Sys> Kernel<S> {
             if wrong!(StopEndsOneProgram) {
                 break;
             }
+        }
+        #[cfg(carrick_planted)]
+        if wrong!(ClosesAfterTheWalk) {
+            // Just now somebody starts one more.
+            let new = loop {
+                if let Some(new) = self.processes.after(&mut at.lend(), last.as_ref()) {
+                    break new;
+                }
+                spin_loop()
+            };
+            while new.members.with(at, |new, _| new.thread.is_none()) {
+                spin_loop()
+            }
+            self.start_no_more(at)
         }
     }
 }

@@ -1,7 +1,6 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
     First, Kernel, Launch, Personality, Process, ThisCpu, ThreadRole, Trouble, drain_here,
-    sched::Came,
     trace::{count, trace},
 };
 use carrick_arch::{Arch, Trap, UserRegs, UserVa};
@@ -87,9 +86,12 @@ impl<S: Sys> Thread<S> {
     pub(crate) fn seat(&self) -> &S::Seat {
         self.word.seat()
     }
-    /// For its process, which has ended. It leaves as soon as it has a CPU, and nobody goes before it.
+    /// For its process, which has ended. It leaves as soon as it has a CPU.
     pub(crate) fn kill(&self, at: &mut At<'_, MembersL>) {
-        self.word.kill(at);
+        self.word.kill(at)
+    }
+    /// It has been killed by somebody else, and may wait for a CPU. Nobody goes before it.
+    pub(crate) fn hurry(&self, at: &mut At<'_, MembersL>) {
         (self.kernel.hurry)(self.seat(), at)
     }
     /// It never keeps a CPU for long: it is the kernel's own, or on its way out. So the scheduler lets it go
@@ -241,20 +243,28 @@ impl<'a, S: Sys> Cx<'a, S> {
                 drain_here::<S>(&mut self.at.lend())
             }
             if wrong!(CallsTakeTheInterrupt) {
-                S::A::cpu().pending.swap(0, SeqCst);
+                let (cpu, mut at) = ThisCpu::<S>::here(&mut self.at);
+                cpu.catch_up(&mut at);
+                cpu.came.set(false)
             }
             let word = self.me.word();
             if early.unwrap_or_else(|| word.alive()).is_err() {
                 return false;
             }
             let alerts = word.take_attention();
-            if alerts == Alerts::NONE {
+            if alerts != Alerts::NONE {
+                self.program.role.attention(self, alerts);
+                if wrong!(EntersWithoutLookingAgain) {
+                    return true;
+                }
+                continue;
+            }
+            // Each CPU may have a program that never calls. So whoever is ready gets this one now, and the control
+            // thread gets one for every command. After that the word may say something new.
+            if !ThisCpu::<S>::mine().came.take() {
                 return true;
             }
-            self.program.role.attention(self, alerts);
-            if wrong!(EntersWithoutLookingAgain) {
-                return true;
-            }
+            (self.kernel().give_way)(&mut self.at)
         }
     }
     fn see_to(&mut self, trap: Trap) {
@@ -282,12 +292,9 @@ impl<'a, S: Sys> Cx<'a, S> {
             }
             Trap::Pending => {
                 let (cpu, mut at) = ThisCpu::<S>::here(&mut self.at);
-                let (came, _) = cpu.catch_up(&mut at);
-                // That may have made a thread ready, and each CPU may have a program that never calls. So the
-                // control thread gets a CPU for every command. If the program itself was killed, it leaves.
-                let gives_way = came == Came::Something || wrong!(GivesWayForNothing);
-                if gives_way && self.me.word().alive().is_ok() {
-                    (self.kernel().give_way)(&mut self.at)
+                cpu.catch_up(&mut at);
+                if wrong!(GivesWayForNothing) {
+                    cpu.came.set(true)
                 }
             }
         }

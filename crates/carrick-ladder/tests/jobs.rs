@@ -3,7 +3,7 @@
 //!
 //! At the end of each machine the kernel looks itself whether every program, job, slot and stream is back. And
 //! [`Host::wait_for_the_end`] wants every frame, object and kernel stack.
-use carrick_arch::Arch;
+use carrick_arch::{Arch, Ticks};
 use carrick_kernel::{Cx, Launch, Personality, Roles, run};
 use carrick_ladder::{
     alone::alone,
@@ -11,13 +11,13 @@ use carrick_ladder::{
     hoard::{ENOUGH, Hoard, SIZES},
     hosted::{
         CODE, DONE, Dice, EXITED, HERE, LEAVE, PAGE, Slow, THERE, WAIT, boot, boot_with, code,
-        kill, launch, launch_as, only_one_is_at, page, refused, sorted, stop, stop_beside, took,
-        write, writers,
+        kill, kill_without_interrupt, launch, launch_as, only_one_is_at, page, refused, sorted,
+        stop, stop_beside, took, write, writers,
     },
     toy::{PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
 };
 use carrick_mem::{Bytes, Sys};
-use carrick_sync::{At, Top};
+use carrick_sync::{At, Ended, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
     Count, Cursor, End, HostError, How, News, Offer, PersonalityName, Request, StartError, bytes_of,
 };
@@ -37,6 +37,8 @@ const STUCK: &[u8] = &[];
 const STUCK_CHILD: Step = Step::Call([START_BESIDE, CODE, 0]);
 /// The same, but it waits for the child.
 const SLEEP: Step = Step::Call([START, CODE, 0]);
+/// Hands on the toy's token.
+const PASS_ON: Step = Step::Call([PASS, 0, 0]);
 /// It computes, and never calls the kernel. It comes to one place after the other, for ever.
 const COMPUTE: [Step; 3] = [
     Step::Load(WAIT),
@@ -150,7 +152,11 @@ const BESIDE: u32 = 9;
 /// So the control thread is held too, on its way to start another job. It has asked just before that, on the CPU
 /// where it is. Then the program is on the other one.
 fn apart(program: &[u8]) -> (Host, Slow) {
-    let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
+    apart_on(2, program)
+}
+/// The same, and nobody is on the other CPUs.
+fn apart_on(cpus: u32, program: &[u8]) -> (Host, Slow) {
+    let (mut host, mut slow) = (boot(cpus), Slow::new(PAGE));
     host.hold(WAIT);
     launch(&mut host, 1, [0, 1, 0], program);
     serve(&mut host, &mut slow);
@@ -175,12 +181,7 @@ fn apart(program: &[u8]) -> (Host, Slow) {
 #[test]
 fn a_command_gets_a_cpu() {
     alone("a_command_gets_a_cpu", || {
-        let mut busy = Busy {
-            host: boot(1),
-            slow: Slow::new(PAGE),
-            at: WAIT,
-            last: None,
-        };
+        let mut busy = Busy::new();
         launch(&mut busy.host, 1, [0; 3], STUCK);
         busy.host.hold(busy.at);
         assert_eq!(busy.news(), None, "it loads for ever");
@@ -210,6 +211,47 @@ fn a_command_gets_a_cpu() {
         busy.host.wait_for_the_end()
     })
 }
+/// One CPU, and two programs that each keep a number in a register that no trap saves. An interrupt may come between
+/// any two steps, and the other one goes on then.
+#[test]
+fn a_program_that_gives_way_keeps_its_registers() {
+    alone("a_program_that_gives_way_keeps_its_registers", || {
+        // It leaves if it finds another number there than its own.
+        let program = |n: u64| {
+            let look = [
+                Step::Load(WAIT),
+                Step::Load(HERE),
+                Step::Kept,
+                Step::Until {
+                    back: 2_u64.wrapping_neg(),
+                    n,
+                },
+                Step::Until { back: 4, n: 0 },
+            ];
+            code(&[&[Step::Keep(n)][..], &look, &[LEAVE]].concat())
+        };
+        let mut busy = Busy::new();
+        launch(&mut busy.host, 1, [0; 3], &program(1));
+        busy.host.hold(busy.at);
+        assert_eq!(busy.news(), Some((1, News::Loaded)));
+        launch(&mut busy.host, 2, [0; 3], &program(2));
+        assert_eq!(busy.goes_on(), None, "2 waits for the CPU");
+        // Nobody has such a job. But each command interrupts the program that runs.
+        kill(&mut busy.host, 3);
+        assert_eq!(busy.goes_on(), Some((2, News::Loaded)));
+        for _ in 0..9 {
+            kill(&mut busy.host, 3);
+            assert_eq!(busy.goes_on(), None, "it has lost its number")
+        }
+        stop_beside(&mut busy.host);
+        let first = busy.goes_on().expect("one is over");
+        let mut both = [first, busy.news().expect("and the other one")];
+        both.sort_by_key(|(job, _)| *job);
+        assert_eq!(both, [(1, KILLED), (2, KILLED)]);
+        assert_eq!(busy.news(), None);
+        busy.host.wait_for_the_end()
+    })
+}
 /// The one CPU of a machine whose programs all [compute](COMPUTE). It is held in one of them whenever the test
 /// says something.
 struct Busy {
@@ -219,6 +261,14 @@ struct Busy {
     last: Option<Asked>,
 }
 impl Busy {
+    fn new() -> Busy {
+        Busy {
+            host: boot(1),
+            slow: Slow::new(PAGE),
+            at: WAIT,
+            last: None,
+        }
+    }
     /// Lets go of the CPU, until it's in some program again.
     fn goes_on(&mut self) -> Option<(u32, News)> {
         only_one_is_at(&self.host, self.at);
@@ -274,6 +324,146 @@ fn a_command_comes_in_the_middle_of_a_call() {
         stop(host)
     })
 }
+/// Two CPUs, and a wait that ends before its program has left the CPU. So that one goes on at once, and nobody else
+/// gets the CPU. A command has come meanwhile, and the program computes after its call.
+#[test]
+fn a_command_comes_as_a_wait_ends() {
+    alone("a_command_comes_as_a_wait_ends", || {
+        let other = [&APART[..], &[PASS_ON], &COMPUTE].concat();
+        let (mut host, mut slow) = apart(&code(&other));
+        let one = [&[PASS_ON, Step::Load(THERE), PASS_ON], &COMPUTE[..]].concat();
+        host.hold(THERE);
+        launch(&mut host, 2, [0; 3], &code(&one));
+        serve(&mut host, &mut slow);
+        host.hold(Host::LEAVES);
+        host.let_go(THERE);
+        serve(&mut host, &mut slow);
+        // It waits for the other one now, which hands the token on, and computes too.
+        host.hold(WAIT);
+        host.let_go(NEXT);
+        serve(&mut host, &mut slow);
+        let places: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        assert!(
+            places.contains(&Host::LEAVES) && places.contains(&WAIT),
+            "one leaves its CPU, and one computes: {places:x?}"
+        );
+        kill(&mut host, 2);
+        host.let_go(Host::LEAVES);
+        serve(&mut host, &mut slow);
+        assert_eq!(
+            slow.news.pop(),
+            Some((2, KILLED)),
+            "a command waits for a program whose wait is over"
+        );
+        only_one_is_at(&host, WAIT);
+        stop_beside(&mut host);
+        host.let_go(WAIT);
+        serve(&mut host, &mut slow);
+        host.wait_for_the_end()
+    })
+}
+/// One CPU. The program calls just as the command comes. The kernel takes that on its way out, so the host sends no
+/// interrupt.
+#[test]
+fn a_command_without_an_interrupt() {
+    alone("a_command_without_an_interrupt", || {
+        let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        about_to_call(&mut host, &mut slow, 1);
+        host.hold(WAIT);
+        kill_without_interrupt(&mut host, 1);
+        host.let_go(HERE);
+        serve(&mut host, &mut slow);
+        assert_eq!(host.held(), [], "a command waits, and no interrupt comes");
+        assert_eq!(slow.news, [(1, News::Loaded), (1, KILLED)]);
+        stop(host)
+    })
+}
+/// One CPU. A program is held there before some calls, and computes after them. The CPU has seen each answer of the
+/// host, but for the question for a command.
+fn about_to_call(host: &mut Host, slow: &mut Slow, job: u32) {
+    // There is no such call. So it's only a way into the kernel and out again.
+    let call = Step::Call([99, 0, 0]);
+    let steps = [Step::Load(THERE), Step::Load(HERE), call, call, call];
+    host.hold(THERE);
+    launch(host, job, [0; 3], &code(&[&steps, &COMPUTE[..]].concat()));
+    serve(host, slow);
+    // On its way from one place to the other it hears the answer to its report.
+    host.hold(HERE);
+    host.let_go(THERE);
+    serve(host, slow);
+    only_one_is_at(host, HERE);
+}
+/// One CPU. A program sleeps until a time, and another one calls and then computes. The CPU looks at its clock before
+/// the alarm has rung, because it has been interrupted for nothing. After that no alarm comes any more.
+#[test]
+fn a_time_comes_before_its_alarm() {
+    alone("a_time_comes_before_its_alarm", || {
+        let mut host = boot_with(1, 64 << 20, |record, cpu| {
+            run::<FakeCpu>(record, cpu, |kinds, at| {
+                kinds.add(at, Sleeper(Toy::new(|| ()), Gate::new(Never)))?;
+                kinds.add(at, Toy::new(|| ()))
+            })
+        });
+        let mut slow = Slow::new(PAGE);
+        host.stop_the_clock();
+        launch_as(&mut host, SLEEPER, 1, [0; 3], &code(&[LEAVE]));
+        about_to_call(&mut host, &mut slow, 2);
+        assert_eq!(slow.news, [(2, News::Loaded)], "it sleeps");
+        host.time_passes(HOUR);
+        host.hold(WAIT);
+        host.let_go(HERE);
+        serve(&mut host, &mut slow);
+        only_one_is_at(&host, WAIT);
+        // Then it may wait for the CPU again.
+        assert_eq!(
+            slow.news.get(1),
+            Some(&(1, News::Loaded)),
+            "it still sleeps, beside a program that computes"
+        );
+        stop_beside(&mut host);
+        host.let_go(WAIT);
+        serve(&mut host, &mut slow);
+        host.wait_for_the_end()
+    })
+}
+/// A personality whose programs sleep for an hour, and then are the toy's.
+struct Sleeper<S: Sys>(Toy<S>, Gate<Never, ObjectL, S>);
+const SLEEPER: PersonalityName = PersonalityName::of(b"sleeper");
+const HOUR: Ticks = Ticks(3600 * FakeCpu::HZ);
+struct Never;
+impl State for Never {
+    type Want = ();
+    type Got = ();
+    const NAME: &'static str = "what never comes";
+    fn ready(&self, (): &()) -> bool {
+        false
+    }
+    fn take(&mut self, (): &()) {}
+}
+impl<S: Sys> Personality<S> for Sleeper<S>
+where
+    <S::A as Arch>::Regs: ToyRegs,
+{
+    fn name(&self) -> PersonalityName {
+        SLEEPER
+    }
+    fn admit(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<S>,
+    ) -> Result<Roles<S>, StartError> {
+        self.0.admit(at, what)
+    }
+    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+        let until = Until {
+            deadline: Some(Ticks(S::A::now().0 + HOUR.0)),
+            ..Until::default()
+        };
+        let slept = self.1.wait(&mut cx.at, &cx.me, (), until);
+        assert!(matches!(slept, Err(Ended::TimedOut)), "nobody ends it");
+        self.0.load(cx, what)
+    }
+}
 /// An answer interrupts the program that computes, and wakes no thread. The program goes on, and its CPU never
 /// goes to look for another one.
 #[test]
@@ -310,7 +500,7 @@ fn a_switch_for_three_passes() {
         serve(&mut host, &mut slow);
         let mut switches = |times: u64| {
             let again = Step::Repeat { back: 1, times };
-            let child = [Step::Call([PASS, 0, 0]), again, LEAVE];
+            let child = [PASS_ON, again, LEAVE];
             let len = child.len() as u64 * Step::LEN;
             let start = Step::Call([START_BESIDE, CODE + Step::LEN, len]);
             let before = host.counts();
@@ -565,6 +755,29 @@ fn a_stop_beside_a_launch() {
 fn a_stop_before_a_child_has_a_thread() {
     alone("a_stop_before_a_child_has_a_thread", || {
         starts_beside_a_stop(&[STUCK_CHILD, LEAVE], Host::NEW_STACK)
+    })
+}
+/// Three CPUs. A program is about to start a child, as above, and goes on once `Stop` has ended the first of the
+/// others. So the child comes while `Stop` still looks for programs, or just after that.
+#[test]
+fn a_child_comes_while_programs_are_ended() {
+    alone("a_child_comes_while_programs_are_ended", || {
+        const CHILD: u64 = CODE + 4 * Step::LEN;
+        let start = Step::Call([START_BESIDE, CHILD, 2 * Step::LEN]);
+        // The child sleeps for ever. Nobody else passes the token.
+        let steps = [&APART[..], &[start, LEAVE, PASS_ON, PASS_ON]].concat();
+        let (mut host, mut slow) = apart_on(3, &code(&steps));
+        host.hold(CHILD);
+        host.let_go(NEXT);
+        serve(&mut host, &mut slow);
+        only_one_is_at(&host, CHILD);
+        stop_beside(&mut host);
+        slow.serve_until(&mut host, BESIDE, NEVER_RAN);
+        only_one_is_at(&host, CHILD);
+        host.let_go(CHILD);
+        serve(&mut host, &mut slow);
+        assert_eq!(slow.news[2..], [(1, KILLED)]);
+        host.wait_for_the_end()
     })
 }
 /// `there` is where the program is held while it starts its child. It comes there earlier too, before `WAIT`.

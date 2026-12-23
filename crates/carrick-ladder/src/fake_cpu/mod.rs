@@ -72,6 +72,8 @@ pub struct Machine {
     /// See [`FakeCpu::dawdle`].
     dawdles: AtomicBool,
     started: Instant,
+    /// What time it is, once the [`Host`] has stopped the clock. 0 until then.
+    stands: AtomicU64,
     cpus: Vec<One>,
     /// How many have done what [`Fake::run`] gave them.
     finished: AtomicUsize,
@@ -159,6 +161,7 @@ impl Machine {
             spaces: Mutex::default(),
             dawdles: AtomicBool::new(false),
             started: Instant::now(),
+            stands: AtomicU64::new(0),
             cpus: (0..setup.cpus)
                 .map(|cpu| One {
                     head: CpuHead::new(CpuId(cpu)),
@@ -232,6 +235,11 @@ impl Machine {
         self.power.lock().expect("a panic ends the process")
     }
     fn now(&self) -> Ticks {
+        // Whoever sees the time sees nothing else by that.
+        let stands = self.stands.load(Relaxed);
+        if stands != 0 {
+            return Ticks(stands);
+        }
         let since = self.started.elapsed();
         let part = u64::from(since.subsec_nanos()) * FakeCpu::HZ / NANOS;
         Ticks(since.as_secs() * FakeCpu::HZ + part)
@@ -327,10 +335,11 @@ impl Machine {
         };
         self.cpus.iter().all(rests)
     }
-    /// Every CPU rests, and only a host can change that.
+    /// Every CPU rests, and only a host can change that. If the clock stands still, that goes for alarms too.
     fn waits_for_a_host(&self, power: &Power) -> bool {
         // The alarms come first, as in `look_around`.
-        let alarm = self.cpus.iter().any(|one| one.alarm().is_some());
+        let runs = self.stands.load(Relaxed) == 0;
+        let alarm = runs && self.cpus.iter().any(|one| one.alarm().is_some());
         let all_rest = if cfg!(miri) {
             self.all_asleep(power)
         } else {
@@ -406,10 +415,21 @@ impl Machine {
             thread::park()
         }
     }
+    /// The time of this alarm has come.
+    fn ring(&self, one: &One, mut alarm: MutexGuard<'_, Option<Ticks>>) {
+        *alarm = None;
+        one.head.pending.fetch_or(CpuHead::ALARM, Release);
+        drop(alarm);
+        self.interrupt(one)
+    }
     /// A CPU's clock, on a thread of its own: an alarm also interrupts a CPU that is busy.
-    fn tick(&self, one: &One) -> ! {
+    fn tick(&self, one: &One) {
         let mut alarm = one.alarm();
         loop {
+            if self.stands.load(Relaxed) != 0 {
+                // The host rings.
+                return;
+            }
             let now = self.now();
             if alarm.is_some_and(|at| at <= now) {
                 #[cfg(carrick_planted)]
@@ -417,10 +437,7 @@ impl Machine {
                     drop(alarm);
                     self.too_late()
                 }
-                *alarm = None;
-                one.head.pending.fetch_or(CpuHead::ALARM, Release);
-                drop(alarm);
-                self.interrupt(one);
+                self.ring(one, alarm);
                 alarm = one.alarm();
                 continue;
             }
