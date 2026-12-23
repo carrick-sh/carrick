@@ -4,7 +4,7 @@
 //! - `MOV CR0/CR2/CR3/CR4/CR8` and `MOV DR0..DR7`
 //! - `RDMSR` / `WRMSR` over [`crate::msr::MsrFile`]
 //! - `LGDT`, `LIDT` and unprivileged/UMIP queries `SGDT`, `SIDT`, `SLDT`, `STR`, `SMSW`
-//! - what is in [`crate::segment`]
+//! - what is in `segment.rs`
 //! - `SWAPGS`, `SYSRET` / `SYSRETQ`, `IRET` / `IRETD` / `IRETQ`
 //! - `HLT`, `INVLPG`, `CLI`, `STI`, `CLAC`, `STAC`, `XSETBV`, `XGETBV`
 //! - `CPUID` routed through [`crate::cpuid::CpuidAuthority`]
