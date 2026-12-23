@@ -411,11 +411,17 @@ fn an_alarm_comes_in_time_and_once() {
                 nothing_comes("it came twice");
             }
             let in_an_hour = after(Duration::from_secs(3600));
-            for new in [Some(in_an_hour), None] {
-                FakeCpu::alarm(Some(soon()));
-                FakeCpu::alarm(new);
-                // On a busy machine the old one may have come before the new one took its place.
-                pending.swap(0, SeqCst);
+            // Many times, because the clock's own thread may come so late that nobody sees the old alarm any more.
+            for new in [Some(in_an_hour), None].repeat(10) {
+                loop {
+                    FakeCpu::alarm(Some(soon()));
+                    FakeCpu::alarm(new);
+                    // On a busy machine the old one may have come before the new one took its place. Then nobody
+                    // could tell which one it was, so we set both again.
+                    if pending.swap(0, SeqCst) == 0 {
+                        break;
+                    }
+                }
                 nothing_comes("the old alarm came");
             }
         });
