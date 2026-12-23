@@ -1,0 +1,16 @@
+{
+  "program": "calls",
+  "arch": "aarch64",
+  "program_sha256": "18c81546e0345579474de09ce346dc97f85e085ad44bd3061c4fd9af50369ca6",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 0,
+  "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stdout": "",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
