@@ -117,7 +117,7 @@ crates/carrick-ladder/src/   lib fake_cpu toy        tests/ layers.rs interface.
        pub ram_base: u64, pub ram_len: u64, pub free_base: u64,
        pub images_base: u64, pub images_len: u64,   // guest addresses kept for mapped images
        pub counter_hz: u64, pub slots: u64, pub trace: u64, pub crash: u64,  // the last two: one record per CPU
-       pub platform: [u64; 4], pub seed: [u8; 32],
+       pub platform: [u64; 4], pub seed: u64,       // where the seed is. The kernel takes it from there once, and leaves zeros
    }
    ```
 
@@ -877,8 +877,8 @@ It takes the place of `crates/carrick-ladder/src/fake_cpu.rs`, whose bodies are 
 | Piece | Files | Brings | Tests |
 |---|---|---|---|
 | **1.1a** (D) | `alone.rs`, `fake_cpu/mod.rs` | The process for each test, the machine and its RAM, `Fake`, which is T3a's `OneEach` on this CPU, `cpu`, `window`, `now`, `idle`, `wake`, `alarm`, `map_stack`, `stack_at` | `the_drain_list_follows_the_cpu`, `idle_returns_for_a_wake_that_came_first`, `a_seat_may_go_before_queue_returns` (under Miri too), `a_stop_fails_its_own_test_only` |
-| **1.1c** (D) | `fake_cpu/{memory,programs}.rs` | Page tables, translations, flushes, user copies, `Step` and `enter_user` | `a_stale_translation_is_used_until_the_flush`, `a_flush_is_for_what_changed_before_it`, `a_cpu_may_look_before_a_page_is_used`, `nobody_is_left_in_an_old_page`, `a_copy_stops_at_a_hole`, `a_write_needs_the_right_to_write`, `a_page_that_may_not_run_faults` |
-| **1.1d** (D) | `fake_cpu/threads.rs` | `switch`, `prepare_stack`, `FakeCpu::boot`, `halt` | `two_cpus_switch_threads`, `a_stack_lives_twice` |
+| **1.1c** (D) | `fake_cpu/{memory,programs}.rs` | Page tables, translations, flushes, user copies, `Step` and `enter_user` | `a_stale_translation_is_used_until_the_flush`, `a_flush_is_for_what_changed_before_it`, `a_cpu_may_look_before_a_page_is_used`, `nobody_is_left_in_an_old_page`, `a_copy_stops_at_a_hole`, `a_copy_may_have_parts_of_two_pages`, `a_write_needs_the_right_to_write`, `a_page_that_may_not_run_faults` |
+| **1.1d** (D) | `fake_cpu/threads.rs` | `switch`, `prepare_stack`, `FakeCpu::boot`, `halt`, and the register that `Extra` is | `two_cpus_switch_threads`, `a_stack_lives_twice`, `a_crash_after_a_halt_counts`, `whatever_isnt_done_is_the_result`, `a_register_stays_until_the_kernel_loads_another` |
 
 ```rust
 // alone.rs. A process for each test. 1.6b uses it too
@@ -895,9 +895,10 @@ pub struct Setup { pub cpus: u32, pub ram: u64, pub drain: Errands }
 impl Fake { pub fn run(setup: Setup, cpu: impl Fn(CpuId, &mut At<'_, Top>, &Current<'_, Fake>) + Sync) -> &'static Machine; }
 impl Machine { pub fn ram(&self) -> &GuestRam; }
 impl FakeCpu { pub fn boot(setup: Setup, main: fn(&'static BootRecord, CpuId) -> !) -> (HaltCode, &'static BootRecord); }   // as a CPU leaf does
-pub enum Step { Call([u64; 3]), Load(u64), Store(u64, u64), Repeat { back: u64, times: u64 }, Until { back: u64, n: u64 } }
+pub enum Step { Call([u64; 3]), Load(u64), Store(u64, u64), Repeat { back: u64, times: u64 }, Until { back: u64, n: u64 }, Keep(u64), Kept }
 impl Step { pub const fn words(self) -> [u64; 3];  pub const fn read(words: [u64; 3]) -> Option<Step>; }
 pub struct FakeRegs { pub pc: u64, pub sp: u64, pub call: [u64; 3], pub turns: u64 }
+pub struct FakeExtra(pub u64);                                        // each CPU has one such register, and only `load_extra` and `Step::Keep` change it
 ```
 
 **One machine for each process.** The kernel hands out `&'static` references into its memory. So the machine is never freed, its host threads never end, and a kernel that stops ends the process. In a process of its own, none of that can hurt another test, and two tests can't see each other's counts. This is what the models do already, and the ladder will. *Miri can't start processes:* there `alone` runs the test itself, and we ask for one test at a time.
@@ -915,8 +916,11 @@ pub struct FakeRegs { pub pc: u64, pub sp: u64, pub call: [u64; 3], pub turns: u
 - **RAM is a `GuestRam`,** 2 MiB blocks from 4 GiB on. So a test's host side uses the same code as the real one. `window` is a sum. Page tables are real four-level ones in there: bit 0 says that there is something, bit 1 a table, bit 2 may write, bit 3 may run, and the frame's number starts at bit 12.
 - **A CPU finds the oldest entry that it may still have.** A real one may look at any entry at any time, and keep it. So there is a copy of the tables beside RAM, with what CPUs find. A new entry gets there when somebody publishes it. One that has changed gets there after a flush, as it was *when the flush began*. So a flush that is missing, that begins before the entries change, or that nobody waits for, always shows. Before a new entry is published, every second one that a CPU meets is there already.
 - **A kernel stack is a host thread that never ends.** `switch` gives the CPU to the other one and parks this one. When `prepare_stack` gets a stack for the second time, its host thread is still parked in its last `switch`, and starts the new life from there. So its host stack grows a little with each life. Give it 64 MiB of address space, and stop with a clear word before it runs out.
-- **`map_stack`** gives 16 KiB from an area beside RAM. The host thread doesn't run on it, so nothing wears the pattern off but the test that wants to.
-- **A user program is a list of `Step`s** of three words each. A first word below 2⁶³ is a system call, and the numbers above are the CPU's own. Every other time, `enter_user` comes back with `Pending` for nothing, as x86-64 does after a flush interrupt. Otherwise it looks at `pending` first. Then it reads the next step through the tables, from a page that must be executable, else it's a `PageFault` or `OutOfReach`. `Load` and `Store` fault as an instruction would. A step that isn't one is `Undefined`.
+- **`boot` returns once every CPU has come to rest:** at least one has halted, and each of the others has too, or sleeps and has nothing left to do. A CPU that stops until then stops the test. Whatever a CPU said that isn't `DONE` is the result, in whatever order they said it.
+- **A switch leaves `Extra` as it is,** and so does a trap. The next program finds what the last one left there, until the kernel loads something else.
+- **A second has 24 million ticks,** so that nobody takes a tick for a nanosecond.
+- **`map_stack`** gives 16 KiB from an area beside RAM. The host thread doesn't run on it, so nothing wears the pattern off but the test that wants to, and `prepare_stack`, which leaves 96 bytes at the end as arm64 does.
+- **A user program is a list of `Step`s** of three words each. A first word below 2⁶³ is a system call, and the numbers above are the CPU's own. Every third time, `enter_user` comes back with `Pending` for nothing, as x86-64 does after a flush interrupt. Otherwise it looks at `pending` first. Then it reads the next step through the tables, from a page that must be executable, else it's a `PageFault` or `OutOfReach`. `Load` and `Store` fault as an instruction would. A step that isn't one is `Undefined`.
 - **`write_user` and `user_u32`** need `Rights::write` to write, and stop at the first byte that is refused.
 
 ### 1.1b and 1.1e `carrick-mem`
@@ -928,16 +932,16 @@ T3a and T3b say what the first cut has. **1.1b** finishes `ref_`, `heap`, `frame
 - **Dead things** put `{ errand, first frame, size }` into their own first bytes and go on the drain list. An object has its errand in front of it.
 - **Runs of frames.** `Array`, `Bytes` and `keep_zeroed` use `take_run` once they pass a page: 2ⁿ neighbours, aligned to their own size, at most 512, else `NoMemory`. Single frames come out densely. All are zeroed first, outside the lock.
 - **A page map** is made of `PageSlot`s, 8 bytes each. An assertion says so, because every fork copies them. `Tables::fill` takes one while its map is locked, and its page tables from a `Spare`.
-- **`Shootdown`** as D4.5 has it: 64 pages inside, borrowed space, released at any level without a spinlock. `change` notes the range, and whoever takes a page out of the map puts it in with `add`, which gives it back when there's no room.
+- **`Shootdown`** as D4.5 has it: 64 pages inside, borrowed space, released at any level that may sleep. `change` notes the range, and whoever takes a page out of the map puts it in with `add`, which gives it back when there's no room.
 - **`Memory::check`:** each of the heap's lists adds up, every frame is free or out, every stack is spare or out, and none was used past 12 KiB. What still waits at a drain point counts as lost, so every drain list has to be empty. Of the heap's pieces it only knows how many are out, and not whether somebody still has them. It asks `Arch::stack_at` for every place below the next unused one, in use or not. A spare stack is linked through its *last* bytes, which every use writes anyway, so the link never hides the mark.
-- **`resolve` returns `Fault`.** Every page is mapped up front.
-- **Finding a gap has to get faster,** in 1.1e. It starts at the bottom and goes past every mapping. T3b's review measured it: beside 32,000 mappings, one more took 5,400 times as long as with its place given. Go, Java and Node make thousands.
-- **A right that comes back needs no memory,** also in 1.1e. After `protect(.., None)` every page and table is still there, but `show` takes new tables first, so it can answer `NoMemory`.
+- **`resolve` says what the list of mappings says:** `Ok` if the mapping allows the access, else `Fault`. There's nothing to make present, because every page is mapped up front. Addresses that are only reserved allow nothing.
+- **A gap is found on one way down the map** (1.1e). T3b went past every mapping: beside 32,000 of them, one more took 5,400 times as long as with its place given. Go, Java and Node make thousands.
+- **A right that comes back needs no memory** (1.1e). After `protect(.., None)` every page and table is still there, so `show` takes no tables.
 - **It counts** frames, objects, stacks and flushes through `Sys::count`.
 
-*Tests:* `a_space_gives_back_every_frame`, `a_transfer_stops_at_a_hole`, `ids_are_reused_safely` (0.7's row), `unmap_beside_a_copy`, `a_dropped_shootdown_stops_a_checked_build`, `a_dropped_shootdown_still_flushes` (built without debug assertions), `freed_frames_are_never_read` (poisoned), `memory_runs_out_at_each_allocation`, `no_place_for_a_stack_is_no_memory`, `stacks_are_reused`, `a_deep_stack_is_named`, `a_stack_in_use_is_measured_too`, `neighbouring_frames_or_no_memory`, `more_than_64_pages_go_in_turns`, `the_last_ref_ends_at_a_drain_point`, `a_ref_dropped_under_a_lock`, `a_heap_that_doesnt_add_up_is_named`, `a_map_keeps_its_order`, `as_many_frames_after_2n_rounds`.
+*Tests:* `a_space_gives_back_every_frame`, `a_transfer_stops_at_a_hole`, `ids_are_reused_safely` (0.7's row), `unmap_beside_a_copy`, `a_mapping_takes_anothers_place`, `an_unmapped_page_is_gone_everywhere` (a `Shootdown` that somebody drops stops it in a checked build: planted `ShootdownIsDropped`), `a_dropped_shootdown_still_flushes` (the same mistake in the product, so `checks.yml` has a step of its own for it), `a_mapping_is_cut_anywhere`, `every_cpu_cuts_one_space`, `a_cut_mappings_code_is_published`, `a_reserved_page_is_nobodys`, `freed_frames_are_never_read` (poisoned), `memory_runs_out_at_each_allocation`, `no_place_for_a_stack_is_no_memory`, `stacks_are_reused`, `a_deep_stack_is_named`, `a_stack_in_use_is_measured_too`, `neighbouring_frames_or_no_memory`, `more_than_64_pages_go_in_turns`, `the_last_ref_ends_at_a_drain_point`, `a_ref_dropped_under_a_lock`, `a_heap_that_doesnt_add_up_is_named`, `a_map_keeps_its_order`, `as_many_frames_after_2n_rounds`.
 
-*Later:* `duplicate`, repairing a fault, and a `Transfer`'s spare frame: slice 2. There `resolve` also has to return `Ok` for a page that is there already, because an Arm CPU without FEAT_ETS2 may refuse what another CPU has just mapped (`DESIGN.md`, slice 2). `Mapped::Private(Some(..))`, `Mapped::Shared` and `MemObject`: slice 3.
+*Later:* `duplicate`, repairing a fault, and a `Transfer`'s spare frame: slice 2. An Arm CPU without FEAT_ETS2 may refuse what another CPU has just mapped. `resolve` says `Ok` then, so the program tries again. But a copy's second try needs an answer of its own (`DESIGN.md`, slice 2). `Mapped::Private(Some(..))`, `Mapped::Shared` and `MemObject`: slice 3.
 
 ## 1.2a and 1.2b Threads and processes (C)
 
@@ -1056,7 +1060,7 @@ pub fn drain_here<S: Sys>(at: &mut At<'_, Drain>);                   // the whol
 - **The order in RAM** is D4.1's: kernel, boot record, crash records, slot table, trace rings, `free_base`. `carrick-bare` stops carving a place at the top of RAM. Its own page is `Start::own`, just below `free_base`, so that a whole kernel can run under the same runner.
 - **A slot is parsed by writing it again.** `asked` copies the words, reads a `Request` out of them, and refuses it unless that request would be written as exactly these words. That covers every spare word in one line.
 - **`hv_vm_create`'s "busy" becomes `OnePerProcess`** in `carrick-hvf`.
-- **`Kick::new` in `carrick-kvm` refuses a signal that has a handler,** and `create` says `SignalInUse`. One that is ignored loses no kick (#4537), so it may stay.
+- **`Kick::new` in `carrick-kvm` refuses a signal that has a handler,** and `create` says `SignalInUse`. One that is ignored loses no kick (#4537), so it may stay. That has to be settled before `create`: to begin to ignore it later throws away a pending one.
 - **`most_ram` and `Images::after` stop at `REACH`.** KVM would promise up to 256 TiB, and the kernel sees 512 GiB. More RAM than that is `TooMuch`, and `most` is a size that starts.
 - **Too little RAM isn't the kernel file's fault.** The loader adds up what it needs before it writes anything, and `KERNEL_NEEDS` on top. If the machine has less, `least` is a size that starts. The kernel makes sure when it is built that its own place and its first buffer fit into that number, and each CPU looks at it again before it reads `ready`. The kernel needs about 260 KiB of it to start, and a toy about 60 more. (Measured on x86-64, the same with 1 and with 64 CPUs.)
 - **The CPU layers' own laws** are about the boot record, and come before `kernel_main`. The kernel file's panic handler doesn't know yet where its words go. So the layers write that crash record themselves (`crash::holds`), and don't use `check` there.
@@ -1116,6 +1120,7 @@ impl<S: Sys> Channel<S> { pub(crate) fn answered(this: &Ref<Self>, at: &mut At<'
 - **Nothing else goes out for a stream until its `Open` is answered.** Bytes may be written meanwhile.
 - **When the host closes its end,** the queued bytes are dropped, and the next `write` gets the error. Nobody waits for room that won't come.
 - **A stream asks for input only after somebody's first `read`.** So standard output never asks.
+- **A stream counts bytes, and Linux counts pages.** A write that runs into a hole leaves here what was good. A pipe on Linux takes each page of the buffer whole or not at all, so 8 good bytes before a hole are EFAULT. That is Linux's own rule and not the stream's: `carrick-guest-linux/src/write.rs` looks at each page before it hands it on. Leave the stream as it is.
 
 *Faked:* the host is a thread in the test that uses `carrick-wire`'s host side.
 
@@ -1296,7 +1301,7 @@ struct FirstStack<'a>;  impl FirstStack { fn len(&self) -> usize;  fn write<E>(&
 ```
 
 - **The first stack is what real Linux gives a static program,** and a test compares the two on both CPUs: the arguments, the environment, and each entry of the auxiliary vector. `stack.rs` names the source of each part. The test names each entry that we leave out, and fails if Linux has another. `AT_HWCAP` comes when a program looks for it.
-- **`random` is an argument,** because so far nobody in the kernel hands out random bytes. In 1.5b they come from one generator in the kernel: ChaCha20 (RFC 8439), seeded once from `BootRecord::seed`. A program never sees the seed itself, and two launches in one machine get different bytes. `getrandom` needs the same in slice 2, so it goes where both can use it.
+- **`random` is an argument,** because so far nobody in the kernel hands out random bytes. In 1.5b they come from one generator in the kernel: ChaCha20 (RFC 8439), seeded once with the machine's `Seed`. A program never sees the seed itself, and two launches in one machine get different bytes. `getrandom` needs the same in slice 2, so it goes where both can use it.
 - **The stack is as high as it can be without meeting the program,** with 128 KiB below what is there at the start, and then a hole. A program may put its own parts at the very top, so the place isn't fixed.
 - **It can run only if the file says so** (`PT_GNU_STACK`).
 - **Who decides the edges:**
@@ -1312,23 +1317,34 @@ struct FirstStack<'a>;  impl FirstStack { fn len(&self) -> usize;  fn write<E>(&
 
 *Its tests:* `a_segment_that_starts_inside_a_page` (`hello` itself, and then it runs), `a_stack_ends_at_a_hole` (parts with any rights or none, and a stack that may run or not). Both read every byte of every part, and try on each page whether a program can read it, write it and run it. They try that on the stack too, up to the page with `sp`. Then `a_program_too_big_for_memory_is_not_started` (it runs out at each page that is needed), `a_file_that_is_no_program_is_refused`, `an_argument_has_no_number`, `ranges_meet_where_both_have_a_page`; on Linux, `a_program_finds_what_linux_gives_it`, `a_launch_may_have_a_longer_string_than_execve`, `a_stack_runs_only_if_the_file_says_so` and `the_cpu_has_the_name_that_linux_gives_it`. *Planted:* `EveryPartRuns`, `NoRightsIsForgotten`, `StackAlwaysRuns`, `StackNeverRuns`, `NoHoleBelow`. **1.5b (C)** is the rest.
 
-*Files:* `crates/carrick-guest-linux/src/{lib,door,regs,write,load}.rs`; `crates/carrick-kernel-linux/src/main.rs`; `crates/carrick-ladder/kernel/main.rs`, which gets Linux beside T6's toy; `crates/carrick-linux/src/lib.rs`.
+*Files:* `crates/carrick-guest-linux/src/{linux,door,regs,write,load}.rs`; `crates/carrick-kernel-linux/src/{main,kernel}.rs`; `crates/carrick-ladder/kernel/test_kernel.rs`, which gets Linux beside T6's toy; `crates/carrick-linux/src/lib.rs`; `crates/carrick-kernel/src/random.rs`; `crates/carrick-ladder/programs/asks.rs` and `tests/linux.rs`.
 
 ```rust
 pub struct Linux<S: Sys>;                   // a `Personality<S>`, where the CPU's registers are `LinuxRegs`
 pub trait LinuxRegs: UserRegs { fn call(&self) -> (Call, [Arg; 6]);  fn answer(&mut self, a: Answer); }
 pub struct Arg(u64);                        // no method returns the number. Only door.rs can turn it into something
 impl Arg { fn fd(self) -> Result<Fd, Errno>;  fn buffer(self, len: Arg) -> Result<UserRange, Errno>;  fn exit_code(self) -> ExitCode; }
+// carrick-kernel. Good for any level, and as many bytes as somebody wants
+impl<S: Sys> Kernel<S> { pub fn random<H: Level>(&self, at: &mut At<'_, H>, into: &mut [u8]); }
+// carrick-linux-abi
+pub const LINUX: PersonalityName;           // "linux"
 // carrick-linux
 pub struct Program { pub file: Vec<u8>, pub args: Vec<CString>, pub env: Vec<CString> }   // Into<LaunchSpec>
 ```
 
 - **Two calls,** `write` and `exit_group`. Anything else answers ENOSYS and is counted. A 32-bit call, `int 0x80` on x86-64, is a fault. Linux takes it.
-- **What a call does with a mistake is Linux's order:** first the descriptor, then the address, then the bytes. `edges` in 1.6a shows it.
+- **Nobody checks alignment on x86-64 yet.** A program may set the AC flag, and then Linux ends it with SIGBUS as soon as it reads a number from an odd address. Here it reads the number, because `CR0` has no `AM` bit. That comes when a program asks for it.
+- **What a call does with a mistake is Linux's order:** first the descriptor, then whether the whole buffer is in the user half, then whether anybody reads, and only then the bytes. `edges` in 1.6a shows it.
+- **`write` takes a buffer page by page, and each page whole or not at all,** as Linux does with an empty pipe. If the pipe isn't empty, Linux may begin with the odd bytes, so that 4097 are 1 and 4096. That depends on how far the reader is, and no program can rely on it.
+- **An output that nobody wants (`Stdio::Null`, on the wire `Offer::NONE`) is `/dev/null`:** the kernel takes everything, looks at nothing but the buffer's place, and never goes to the host. That goes for every personality, so the toy's `WRITE` does it too. It isn't "there is no output": a program that checks its writes would fail as soon as nobody asks for what it prints. Descriptor 0 can't be written to.
+- **A fault ends the program with Linux's signal for it,** as signal(7) says: a program has no handlers before slice 5. An address that isn't canonical is SIGSEGV on x86-64, and SIGBUS if it came from the stack pointer. So the CPU layer tells the two apart (`UserFault::Stack`).
+- **The random bytes:** each request takes one block of ChaCha20 under the lock. Half of it is the next key, and the other half is this request's own key, which makes its bytes outside the lock. So what is kept never tells what somebody got before, and a long request holds up nobody.
+- **No old key is left in memory,** because with one, whoever reads the kernel's memory can work out what programs got long before. The seed has a place of its own and isn't in the boot record, which everybody may read for as long as the machine runs. CPU 0 swaps it for zeros, straight into the first key. Every key and every block is made in its place and wiped when it's done. `no_old_key_is_left` looks for the seed and the first keys in all of the guest's RAM, on the kernel as it ships too. That is what the compiler does today, and no rule of the language makes it so.
+- **`asks` is a program that does what its arguments say:** it makes any call, and any mistake. Each case is in a table with Linux's answer. On Linux the table is checked against Linux itself, on both CPUs, and wherever there is a machine, against carrick.
 - **A kernel file** is a dozen lines: `kernel_main`, which keeps the boot record in a static and calls `run`; the panic handler, which calls `panicked`; and the leaf's note. `carrick-kernel-linux` has Linux alone. The ladder's `kernel-test` now has both.
 - **Tests find the kernel file** under `target/`, as the bare guest's do. Building it into `carrick-linux` waits for slice 3, when somebody other than a test runs it.
 
-*Done when* `hello` prints both its lines and ends with 7 on KVM and on the m4, through `carrick`. *Tests, on `kernel-test`:* `a_shared_page_has_its_own_error` (the embedder reads `NotStarted(SharedPage)`, and not that the program is bad: Linux may run it, so we want to hear of the first real one), `an_unknown_call_is_counted`, `a_write_stops_at_a_hole`, `a_fault_ends_the_program`. *Planted:* `AddressBeforeDescriptor`, `UnknownCallNotCounted`.
+*Done when* `hello` prints both its lines and ends with 7 on KVM and on the m4, through `carrick`. *Tests, on `kernel-test`:* `hello_prints_both_its_lines` (and on the kernel as it ships), `hello_when_nobody_listens` and, for the toy, `an_output_that_nobody_wants` (both count the trips to the host), `a_shared_page_has_its_own_error` (the embedder reads `NotStarted(SharedPage)`, and not that the program is bad: Linux may run it, so we want to hear of the first real one), `an_unknown_call_is_counted`, `a_write_stops_at_a_hole`, `a_write_across_a_hole`, `a_reader_that_has_gone_comes_before_the_bytes`, `a_call_with_two_mistakes_hears_of_the_first`, `a_write_to_nowhere_looks_at_nothing`, `a_program_gets_its_arguments_and_its_environment`, `a_program_ends_with_the_low_byte`, `a_fault_ends_the_program`, `every_program_gets_random_bytes_of_its_own`, `no_old_key_is_left`, and in `carrick-kernel` `a_key_is_gone_when_it_is_done`. *Planted:* `AddressBeforeDescriptor`, `UnknownCallNotCounted`, `HalfAPieceGoes`, in `carrick-kernel` `EverybodyGetsTheSame` and `EveryBlockIsTheFirst`, and in `carrick-wire` `SeedStays`.
 
 *Later:* EPIPE's signal: slice 5.
 
@@ -1347,6 +1363,7 @@ pub struct Program { pub file: Vec<u8>, pub args: Vec<CString>, pub env: Vec<CSt
 | `hello` | writes to stdout and stderr, and ends with 7 |
 | `edges` | `write` with every odd descriptor, address and length, and a call that doesn't exist. Prints each answer |
 | `fault` | reads address 0 |
+| `asks` | does what its arguments say (1.5b), so there is no record of it |
 | `calls`, `lines` | the timed ones (D7) |
 | `toy_hello`, `toy_token` | for the toy, as flat code of at most 256 bytes. The linker writes it: `-C link-arg=--oformat=binary`. 1.2b says what `toy_token` relies on. T4b adds `toy_keeps`, `toy_lost`, `toy_undefined`, `toy_calls` and `toy_computes`, and 1.2b `toy_spins` and `toy_passes` |
 | `toy_pages`, `toy_endless` | for the toy too. One writes more than a stream holds, the other writes until its output is refused (T6) |

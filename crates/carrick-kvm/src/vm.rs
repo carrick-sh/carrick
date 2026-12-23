@@ -1,5 +1,9 @@
 //! What all CPUs share.
-use crate::{KvmCpu, ioctl, kick::Kick, request};
+use crate::{
+    KvmCpu,
+    calls::{ioctl, request},
+    kick::Kick,
+};
 use carrick_cpu_model::{CpuModel, Lacks, Regs};
 use carrick_machine::{
     Backend, Bell, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HostFacts, ImageFile,
@@ -42,7 +46,8 @@ pub struct KvmOptions {
     /// Any standard signal (1 to 31, except `SIGKILL` and `SIGSTOP`) that nobody else in this
     /// process uses. Real-time signals above 31 are refused because pending-signal queues can fill
     /// and drop them (`EAGAIN`). Its action never runs, and no handler is installed: each CPU's
-    /// thread blocks it, and only `KVM_RUN` lets it through. It may be ignored.
+    /// thread blocks it, and only `KVM_RUN` lets it through. It may be ignored, but then from before `create` on.
+    /// Whoever begins to ignore it while the machine runs throws away a kick that is on its way.
     ///
     /// One with a handler is [`CreateError::SignalInUse`], because a CPU's thread could take one that was sent
     /// to the whole process. A handler that comes later isn't noticed, nor is whoever waits for it with

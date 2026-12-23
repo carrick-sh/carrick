@@ -1,5 +1,8 @@
 //! One CPU, on its thread.
-use crate::{Kvm, ioctl, request};
+use crate::{
+    Kvm,
+    calls::{ioctl, request},
+};
 use carrick_machine::{
     BackendFault, Cpu, CpuError, CpuId, EntryState, HaltCode, RegisterFile, Sealed, Seat, Seated,
     Stop,
@@ -151,6 +154,9 @@ impl KvmCpu {
         })
     }
 }
+/// `EFER.LMA`: the CPU is in 64-bit mode.
+const LONG_MODE_ACTIVE: u64 = 1 << 10;
+
 impl Cpu for KvmCpu {
     fn seat(&self) -> &Seated {
         &self.seat
@@ -206,6 +212,10 @@ impl Cpu for KvmCpu {
                         EntryAction::Broken(why) => why,
                     }
                 }
+                Ok(VcpuExit::Shutdown) => match self.registers() {
+                    Ok(_) => "Shutdown".into(),
+                    Err(CpuError(lost)) => format!("Shutdown, and {lost}"),
+                },
                 Ok(other) => format!("{other:?}"),
                 Err(why) if why.errno() == libc::EINTR => {
                     refusals.reset();
@@ -224,6 +234,13 @@ impl Cpu for KvmCpu {
     fn registers(&mut self) -> Result<RegisterFile, CpuError> {
         let read = || -> io::Result<_> { Ok((self.cpu.get_regs()?, self.cpu.get_sregs()?)) };
         let (mut general, mut special) = read().map_err(CpuError)?;
+        // Every CPU of ours starts in 64-bit mode, and no kernel of ours leaves it. But a fault that nobody handles
+        // ends in a shutdown, and an AMD CPU has nothing to say about itself after that (APM volume 2, "Shutdown
+        // Intercept"). So KVM resets it, and these numbers would be of nobody.
+        if special.efer & LONG_MODE_ACTIVE == 0 {
+            let lost = "KVM has reset this CPU, so its registers are lost";
+            return Err(CpuError(io::Error::other(lost)));
+        }
         let all = numbered(&mut general, &mut special).map(|(_, name, value)| (name, *value));
         Ok(RegisterFile(all.into()))
     }

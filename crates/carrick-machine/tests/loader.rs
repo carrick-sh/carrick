@@ -5,7 +5,7 @@ use carrick_machine::{
 };
 use carrick_wire::{
     BootRecord, CrashRecord, Cursor, Gpa, KERNEL_NEEDS, KernelNote, PROTOCOL, PersonalityName,
-    REACH, RegisterValue, SlotTable, TraceRing, Writer, bytes_of,
+    REACH, RegisterValue, Seed, SlotTable, TraceRing, Writer, bytes_of,
 };
 use std::num::NonZeroU64;
 
@@ -128,7 +128,7 @@ fn kernel_of(len: u64) -> KernelFile {
     KernelFile::parse(&kernel(&[(RAM, vec![1], len)]), MACHINE).unwrap()
 }
 /// What the loader keeps room for, in order: where each starts, and how long it is.
-fn places(loaded: &Loaded, own: u64) -> [(u64, u64); 6] {
+fn places(loaded: &Loaded, own: u64) -> [(u64, u64); 7] {
     fn len<T>(n: u32) -> u64 {
         u64::from(n) * size_of::<T>() as u64
     }
@@ -138,6 +138,7 @@ fn places(loaded: &Loaded, own: u64) -> [(u64, u64); 6] {
         (record.crash, len::<CrashRecord>(record.cpus)),
         (record.slots, len::<SlotTable>(1)),
         (record.trace, len::<TraceRing>(record.cpus)),
+        (record.seed, len::<Seed>(1)),
         (loaded.own.0, own),
         (record.free_base, 0),
     ]
@@ -170,7 +171,7 @@ fn a_kernel_lands_where_it_says() {
     assert_eq!(entry.record, RAM + 0x5000);
     let want = BootRecord {
         protocol: PROTOCOL,
-        bytes: 152,
+        bytes: 128,
         cpus: 3,
         ram_base: RAM,
         ram_len: LEN,
@@ -178,11 +179,11 @@ fn a_kernel_lands_where_it_says() {
         images_len: 0x88_0000,
         counter_hz: 1_000_000,
         platform: [1, 2, 3, 4],
-        seed: [5; 32],
         ..record
     };
     assert_eq!(record, want);
-    assert_eq!(read(&ram, entry.record, 152), bytes_of(&want));
+    assert_eq!(read(&ram, entry.record, 128), bytes_of(&want));
+    assert_eq!(read(&ram, record.seed, 32), [5; 32]);
     assert_eq!(own.0, record.free_base, "nobody wanted a place");
     assert_eq!(entry.pc, 0xffff_8000_0000_1000);
     let registers = entry.registers.iter().map(|r| (r.register, r.value));
@@ -316,7 +317,12 @@ fn ram_too_small_for_the_tables_is_refused() {
         let least = LEN + more.next_multiple_of(BLOCK);
         Some(LoadError::TooLittleMemory { least })
     };
-    assert_eq!(load(PAGE + left + 1, own).err(), too_little(1));
+    let short = load(PAGE + left + 1, own).err();
+    assert_eq!(
+        short,
+        too_little(1),
+        "a kernel without room for its own needs"
+    );
 
     // Now each of them is the one that doesn't fit, from the last to the first.
     for (at, len) in places(&small, own).into_iter().rev() {

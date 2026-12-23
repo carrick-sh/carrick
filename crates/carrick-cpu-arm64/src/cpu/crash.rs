@@ -1,7 +1,7 @@
 //! The last words of a kernel that can't go on: this CPU's crash record.
 use super::{Arm64, here, window};
 use carrick_arch::{Arch, CpuId, Gpa, HaltCode};
-use carrick_wire::{BootRecord, CrashRecord};
+use carrick_wire::{BootRecord, CrashRecord, wrong};
 use core::sync::atomic::{AtomicU64, Ordering::*};
 
 static RECORDS: AtomicU64 = AtomicU64::new(0);
@@ -32,7 +32,9 @@ pub(super) fn write(cpu: CpuId, site: [u64; 5], text: &str) {
 #[expect(clippy::fn_params_excessive_bools, reason = "as for `check`")]
 pub(super) fn holds(law: bool, why: &str) {
     if !law {
-        write(here().head.id, [0; 5], why);
+        if !wrong!(LawBreaksInSilence) {
+            write(here().head.id, [0; 5], why);
+        }
         Arm64::halt(HaltCode::FATAL)
     }
 }

@@ -2,7 +2,7 @@
 use crate::{AccessError, Counted, Space, Sys};
 use carrick_arch::{Arch, UserVa};
 use carrick_sync::{At, Current, MayWaitForever};
-use carrick_wire::{Racy, check, wrong};
+use carrick_wire::{Racy, check, must, wrong};
 
 /// Bytes in the user half, or none at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +16,20 @@ impl UserRange {
     pub fn new(start: u64, len: usize) -> Option<UserRange> {
         let end = start.checked_add(len as u64)?;
         (end <= UserVa::END).then_some(UserRange { start, len })
+    }
+    pub fn len(self) -> usize {
+        self.len
+    }
+    pub fn is_empty(self) -> bool {
+        self.len == 0
+    }
+    /// The first `n` bytes, and the rest. `None` if there aren't that many.
+    pub fn split_at(self, n: usize) -> Option<(UserRange, UserRange)> {
+        let rest = UserRange {
+            start: self.start.checked_add(n as u64)?,
+            len: self.len.checked_sub(n)?,
+        };
+        Some((UserRange { len: n, ..self }, rest))
     }
 }
 
@@ -45,11 +59,11 @@ impl<'s, S: Sys> Transfer<'s, S> {
     /// Writes all of `from` to the program.
     pub fn put<H: MayWaitForever>(
         &mut self,
-        _: &mut At<'_, H>,
-        _: &Current<'_, S>,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
         from: &Racy<'_>,
     ) -> Result<(), AccessError> {
-        self.copy(from, |program, ours, len| {
+        self.copy(at, me, from, |program, ours, len| {
             // SAFETY: `copy` says so. The CPU's own copy needs no reference to either side.
             unsafe { S::A::write_user(program, ours, len) }
         })
@@ -57,24 +71,29 @@ impl<'s, S: Sys> Transfer<'s, S> {
     /// Fills `to` from the program.
     pub fn get<H: MayWaitForever>(
         &mut self,
-        _: &mut At<'_, H>,
-        _: &Current<'_, S>,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
         to: &Racy<'_>,
     ) -> Result<(), AccessError> {
-        self.copy(to, |program, ours, len| {
+        self.copy(at, me, to, |program, ours, len| {
             // SAFETY: as above.
             unsafe { S::A::read_user(ours, program, len) }
         })
     }
-    /// `cpu` gets the program's address, ours and the length, and says how much it hasn't copied. Every
-    /// page is there and every CPU knows its rights, so what the CPU refuses is the program's mistake.
+    /// `cpu` gets the program's address, ours and the length, and says how much it hasn't copied.
+    ///
+    /// Somebody may be changing the mappings at that moment, and a new page isn't there yet. So the CPU tries
+    /// the rest once more while nobody can. Every page is there then, and what it still refuses is the
+    /// program's mistake.
     ///
     /// The program's address is in the active space, and all of the range is in the user half. Ours is
     /// valid for the length, and nobody has a reference to it.
-    fn copy(
+    fn copy<H: MayWaitForever>(
         &mut self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
         ours: &Racy<'_>,
-        cpu: impl FnOnce(UserVa, *mut u8, usize) -> usize,
+        cpu: impl Fn(UserVa, *mut u8, usize) -> usize,
     ) -> Result<(), AccessError> {
         let len = ours.len();
         check(len <= self.left.len, "a copy longer than what is left");
@@ -86,7 +105,14 @@ impl<'s, S: Sys> Transfer<'s, S> {
         let Some(program) = UserVa::new(self.left.start) else {
             return Ok(());
         };
-        let copied = len - cpu(program, ours.as_ptr().as_ptr(), len);
+        let ours = ours.as_ptr().as_ptr();
+        let mut copied = len - cpu(program, ours, len);
+        if copied < len && !wrong!(ACopyTriesOnce) {
+            let rest = UserVa::new(program.get() + copied as u64);
+            let rest = must(rest, "all of the range is in the user half");
+            let again = || cpu(rest, ours.wrapping_add(copied), len - copied);
+            copied = len - self.space.unchanged(at, me, again);
+        }
         if copied == len || !wrong!(CopyStartsAgain) {
             self.left.start += copied as u64;
         }

@@ -196,9 +196,9 @@ pub struct Ticks(pub u64);  // the machine's one counter. `carrick-sync` had its
 pub const fn index(n: u64) -> usize;  pub const fn low_half(n: u64) -> u32;  pub const fn low_byte(n: u64) -> u8;
 ```
 
-`next` is written after its entry, and `text_len` last, so a reader can tell what is whole. Interrupt handlers don't trace, so each ring has one writer. The kernel writes `thread` at every switch, so that the leaf, which knows no threads, can still name one. The leaf writes the rest for a fault in the kernel, and the panic handler for a panic. The host reads the other registers with `Cpu::registers`.
+`next` is written after its entry, and `text_len` last, so a reader can tell what is whole. Interrupt handlers don't trace, so each ring has one writer. The kernel writes `thread` at every switch, so that the leaf, which knows no threads, can still name one. The leaf writes the rest for a fault in the kernel and for a boot record that can't be, and the panic handler for a panic. The host reads the other registers with `Cpu::registers`.
 
-**Where the shared records go.** The loader puts them behind the kernel, each on a page of its own: the boot record, one crash record for each CPU, the slot table, one trace ring for each CPU. Then comes a place for whoever starts the machine, such as a test's own page, and `free_base` is the page after that. The table is 10 MiB of addresses, and the host finds memory only for what is touched. `load` takes what the kernel file can't know, and returns the record as the guest will read it. So nobody fills in a zero for somebody else to replace, or works the places out again.
+**Where the shared records go.** The loader puts them behind the kernel, each on a page of its own: the boot record, one crash record for each CPU, the slot table, one trace ring for each CPU, the seed. Then comes a place for whoever starts the machine, such as a test's own page, and `free_base` is the page after that. The table is 10 MiB of addresses, and the host finds memory only for what is touched. `load` takes what the kernel file can't know, and returns the record as the guest will read it. So nobody fills in a zero for somebody else to replace, or works the places out again.
 
 **Each CPU counts its own work,** in its trace ring, where the host can read it at any time. `Sys::count` is the one way in. An exact count in a test is how we notice an operation that has become more expensive.
 
@@ -235,7 +235,7 @@ pub struct HostFacts { pub counter_hz: NonZeroU64, pub max_ram: u64, pub platfor
 
 - The default is `SIGSTKFLT`, which signal(7) lists as unused. `Builder::kick_signal` changes it. On a Mac a kick needs no signal, so there it changes nothing.
 - `create` refuses a signal that has a handler. It only looks. An embedder that installs a handler later isn't caught, nor is one that waits with `signalfd` or `sigwait`, and the documentation says so.
-- A signal that is ignored is fine, by its setting or by default (`SIGCHLD`, `SIGCONT`, `SIGURG`, `SIGWINCH`). Of 480,000 kicks with such signals, none was lost (#4537).
+- A signal that is ignored is fine, by its setting or by default (`SIGCHLD`, `SIGCONT`, `SIGURG`, `SIGWINCH`). Of 480,000 kicks with such signals, none was lost (#4537). But that has to be settled before `create`. Whoever begins to ignore the signal while the machine runs throws away one that is pending, so a kick can be lost, and the documentation says so.
 
 **A host may refuse to enter the guest for a while.** On 2 of 9 hosted machines at AWS, KVM did so with reason 7, "VM entry with invalid control field(s)", always on one host CPU and for whichever guest ran there. We don't know whose fault it is (#4436). No instruction of the guest has run then, so nothing is lost by entering again:
 
@@ -396,7 +396,9 @@ pub enum PageRef<S: Sys> { Ram(Counted<S>), Image(Frame) }  // an image page is 
 impl<S: Sys> Space<S> {
     pub fn new(at: &mut At<Top>) -> Result<Ref<Space<S>>, NoMemory>;
     pub unsafe fn activate(&self);  pub fn deactivate();  // on this CPU, which notes what is active
-    pub fn map(&self, at: &mut At<Top>, me: &Current<S>, m: NewMapping<S>) -> Result<UserVa, MapError>;  // also unmap, protect
+    pub fn map(&self, at: &mut At<Top>, me: &Current<S>, m: NewMapping<S>) -> Result<UserVa, MapError>;  // if one of the three fails, nothing has changed
+    pub fn unmap(&self, at: &mut At<Top>, me: &Current<S>, range: VaRange) -> Result<(), MapError>;
+    pub fn protect(&self, at: &mut At<Top>, me: &Current<S>, range: VaRange, to: Option<Rights>) -> Result<(), MapError>;
     pub fn duplicate(&self, at: &mut At<Top>, me: &Current<S>) -> Result<Ref<Space<S>>, NoFork>;  // child tables empty
     pub fn resolve<H: MayWaitForever>(&self, at: &mut At<H>, me: &Current<S>, va: UserVa, k: Access) -> Result<(), AccessError>;
 }
@@ -414,7 +416,7 @@ struct Run<S: Sys> { first: Frame, n: u8, .. }  // 2ⁿ neighbours with one owne
 impl<S: Sys> Frames<S> { fn take_run<H: MaySleep>(&self, at: &mut At<H>, n: u8) -> Result<Run<S>, NoMemory>; }
 struct PageSlot<S: Sys> { word: u64, .. }  // an `Option<PageRef>` in 8 bytes: 0, or twice the frame's number, plus 1 for an image's
 pub struct Shootdown<'s, S: Sys> { space: &'s Space<S>, range: Option<VaRange>, pages: [PageSlot<S>; 64], used: usize }
-impl<S: Sys> Shootdown<'_, S> { pub fn release<H: Level>(self, at: &mut At<H>); }  // doesn't build while a spinlock is held
+impl<S: Sys> Shootdown<'_, S> { pub fn release<H: MaySleep>(&mut self, at: &mut At<H>); }  // doesn't build while a spinlock is held. Empty after it
 ```
 
 - **All memory comes from `Sys::memory()`,** and every type that allocates names its `Sys`. There's no global allocator, so one place can count everything, and refuse any of it. A pool lives as long as the machine, because its objects go back to it. What must never be freed, such as a personality, comes from `Memory::keep`.
@@ -422,14 +424,16 @@ impl<S: Sys> Shootdown<'_, S> { pub fn release<H: Level>(self, at: &mut At<H>); 
 - **A dead thing carries its own errand.** `Drop` has no token, so it only puts the thing on this CPU's drain list, and the memory goes back at the next drain point. An object has room for that in front of it. A frame or a run uses its own first bytes: nobody else can reach them, because its last count has gone.
 - **Who counts a frame:** a table at the start of free memory, 4 bytes for each frame, which is 0.1% of RAM. It also says which frames are free. A frame's own bytes can't say that, because a program may have written them.
 - **A `Shootdown` needs no memory.** It holds up to 64 pages itself, and whoever removes more goes round again. One flush for 64 pages costs little beside freeing them. It borrows its space, so the space can't go first.
-- **It may be released at a drain point,** where nothing sleeps. Waiting for a flush gives up no CPU: it takes microseconds, and interrupts stay on, so two CPUs that wait for each other both answer. Under a spinlock it doesn't build, because everybody else would wait too.
+- **It is released where a thread may sleep,** although nothing sleeps there. Waiting for a flush gives up no CPU: it takes microseconds, and interrupts stay on, so two CPUs that wait for each other both answer. Under a spinlock it doesn't build, because everybody else would wait too. At a drain point it doesn't build either, and nobody needs it there.
 - **An object ends in `Pooled::last`,** at a drain point, with a token. Rust's `Drop` gets none, so it couldn't tell a pipe's readers that the last writer has gone.
 - **A long array needs frames that lie side by side,** because the kernel sees RAM at one fixed distance. The allocator hands out runs of 1, 2, 4 and so on up to 512 frames. If none is free, that's `NoMemory`, like any other.
-- **A copy tries the CPU's own copy instruction once,** if its space is the active one. If the page is refused, `resolve` makes it present and copies in that same hold, so a fork can't get in between.
+- **A copy tries the CPU's own copy instruction once,** if its space is the active one. If the page is refused, `resolve` makes it present and copies in that same hold, so a fork can't get in between. In slice 1 every page is there, except while another mapping takes its place. So the copy tries the rest once more while no mapping can change, and what is refused then is the program's mistake.
 - **Every change to an entry that was there needs a flush,** also one that only adds a right. A CPU may still have the old entry and refuse what is allowed now. Intel's manual and Arm's guide both say so (`SLICES.md` T3b).
 - **Page tables are a cache** of the page maps. An entry never goes from one page straight to another. Table pages are freed only when the space dies.
 - **Every frame is zeroed before it's handed out,** because it may hold somebody else's data. Frames are handed out densely, so that the host can back them with 2 MiB pages.
-- **A mapping's private pages are never split.** `munmap` or `mprotect` in the middle makes two mappings with offsets into one set, and a fork copies each set once.
+- **A mapping's private pages are never split.** `munmap` or `mprotect` in the middle makes two mappings with offsets into one set, and a fork copies each set once. The pages that `munmap` takes out are freed at once, and the set itself with its last mapping.
+- **The list of mappings finds a gap on one way down.** Each entry knows where everything below it begins and ends, and its widest gap. `Map` keeps that up to date for any `About`, and is an ordinary map without one.
+- **Whoever changes the list takes its memory first.** What is taken out leaves its entry's memory for the part that stays, so `munmap` needs some only to cut a hole into one mapping. That's why it can fail there and nowhere else.
 - **What a page costs after a fork:** one 8-byte slot in each live process that shares it, and when it's written, only the new frame itself, which goes into the same slot. A 64 MiB process pays 128 KiB for each child, from ordinary frames, freed when the child execs or exits. So the bound is resident pages times live processes, and running out fails the fork and leaves the parent as it was. (The old carrier kept a 128-byte row for every page written, in a heap that couldn't grow: a 64 MiB process couldn't fork twice, #4394.)
 
 ### 4.6 The process and its end (`carrick-kernel`)
@@ -755,7 +759,7 @@ The counts beyond slice 1 are my predictions. The builder who first measures one
 
 **Slice 2. Children.**
 - *Built:* faults, copy-on-write, `duplicate`, fork's commit, families, `wait4`, pipes, collections that can fail, address-space rollover, "not yet" injection.
-- *A refusal can be out of date.* As soon as two threads share a space, one can touch a page that the other has just mapped, and an Arm CPU without FEAT_ETS2 (`ID_AA64MMFR1_EL1.ETS` below 2) may refuse it (D4.3). So if the mapping allows the access and the entry is there, `resolve` changes nothing and returns `Ok`, and the program tries again. The refusal took the CPU into the kernel, so its next look finds the entry. Sources: arXiv 2203.00642, which quotes the Arm manual's D5.2.5, and arXiv 2412.15140.
+- *A refusal can be out of date.* As soon as two threads share a space, one can touch a page that the other has just mapped, and an Arm CPU without FEAT_ETS2 (`ID_AA64MMFR1_EL1.ETS` below 2) may refuse it (D4.3). So if the mapping allows the access and the entry is there, `resolve` changes nothing and returns `Ok`, and the program tries again. The refusal took the CPU into the kernel, so its next look finds the entry. Sources: arXiv 2203.00642, which quotes the Arm manual's D5.2.5, and arXiv 2412.15140. **A copy's second try has no such entry between:** `Transfer` takes the layout lock and tries again at once, so the CPU may still go by what it saw before. It needs a barrier after the lock. Nobody has seen this. It comes from reading (#4530).
 - *For ordinary static programs:* the x86-64 ones are position-independent (`static-pie`), so the loader picks their place. The first stack tells them where their program headers are (`AT_PHDR`, `AT_PHENT`, `AT_PHNUM`), or they crash before `main`. They have about 440 KB, so the control thread's buffer grows from 64 KiB to 2 MiB, the longest run of frames.
 - *Descriptor 0* is there and open: the null device, which slice 3 then also finds at `/dev/null`. Without it, Rust's start-up calls `open`, which is slice 3's.
 - *Process 1* is the program that was launched, in a container of its own, as with `docker run`. Orphans go to it. A signal from inside its container reaches it only if it has a handler, SIGKILL included, so in this slice none does (pid_namespaces(7)).

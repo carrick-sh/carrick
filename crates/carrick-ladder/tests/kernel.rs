@@ -183,6 +183,9 @@ fn a_kernel_without_room() {
         };
         let said = last_words(cpus, short);
         let right = |said: &String| said.contains("too little memory for the kernel");
-        assert!(said.iter().all(right), "{cpus} CPUs: {said:?}");
+        assert!(
+            said.iter().all(right),
+            "too little memory, and {cpus} CPUs say {said:?}"
+        );
     }
 }

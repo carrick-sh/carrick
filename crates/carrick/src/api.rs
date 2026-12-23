@@ -72,6 +72,11 @@ impl Machine {
     pub fn entry_refusals(&self) -> u64 {
         self.0.link.entry_refusals()
     }
+    /// A copy of the guest's memory, for a test that looks for what shouldn't be there.
+    #[doc(hidden)]
+    pub fn memory(&self) -> Option<Vec<u8>> {
+        self.0.link.memory()
+    }
     /// Programs may go on for `grace`. Then the kernel ends them, and the machine stops. When this returns,
     /// nothing is left of it but the memory that other clones keep. They answer [`Error::Stopped`] from
     /// now on.
@@ -266,7 +271,7 @@ impl LaunchSpec {
 /// Where a program's output goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stdio {
-    /// Nowhere.
+    /// Nowhere. The program doesn't notice: every write works.
     Null,
     /// Into [`Output`]. The first `most` bytes stay in this process's memory until somebody asks. If the
     /// program goes on, it finds that nobody reads any more, as from a pipe that was closed.

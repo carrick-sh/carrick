@@ -117,4 +117,13 @@ carrick_wire::mistakes! {
     /// The host takes no more, and the program never hears of it.
     HostErrorForgotten => ["carrick-ladder a_closed_host_end_is_an_error_and_no_hang"
         says "it is still waiting for the kernel"];
+    /// Whoever asks for random bytes leaves the key as it was, so the next one gets the same bytes.
+    EverybodyGetsTheSame => ["carrick-ladder on_carrick::every_program_gets_random_bytes_of_its_own"
+        says "two are the same"];
+    /// Every 64 random bytes of one request are the same.
+    EveryBlockIsTheFirst => ["carrick-kernel random::tests::a_long_request_gets_one_block_after_the_other"
+        says "of 65 bytes"];
+    /// A CPU doesn't look whether there is memory where the kernel wants to begin. The loader sees to that too, so only
+    /// a boot record that somebody has changed shows it.
+    NobodyLooksForRoom => ["carrick-ladder a_kernel_without_room" says "too little memory, and"];
 }
