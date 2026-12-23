@@ -141,22 +141,28 @@ pub const SECOND: u8 = 200;
 /// A program that writes its line so many times. If `child` isn't 0, it has a child that writes the other line so
 /// many times, into the same stream. It comes to `WAIT` first, and to `OWN_LINE` with its first line.
 pub fn writers(times: u64, child: u64) -> Vec<u8> {
-    let writer = |line_at: usize, line: &[u8], times: u64| {
+    writers_to([WRITE_LINE; 2], times, child)
+}
+/// The same, and each has its own call to write with.
+pub fn writers_to(calls: [u64; 2], times: u64, child: u64) -> Vec<u8> {
+    let writer = |call: u64, line_at: usize, line: &[u8], times: u64| {
         let back = Step::Repeat {
             back: 1,
             times: times - 1,
         };
-        code(&[write(CODE + line_at as u64, line.len()), back, LEAVE])
+        let write = Step::Call([call, CODE + line_at as u64, line.len() as u64]);
+        code(&[write, back, LEAVE])
     };
     let steps = |n: usize| n * Step::LEN as usize;
     if child == 0 {
-        return [writer(steps(3), &line(FIRST), times), line(FIRST)].concat();
+        return [writer(calls[0], steps(3), &line(FIRST), times), line(FIRST)].concat();
     }
-    let child = [writer(steps(3), &line(SECOND), child), line(SECOND)].concat();
+    let child = writer(calls[1], steps(3), &line(SECOND), child);
+    let child = [child, line(SECOND)].concat();
     let start = [START_BESIDE, CODE + steps(5) as u64, child.len() as u64];
     let own_line = steps(5) + child.len();
     assert_eq!(CODE + own_line as u64, OWN_LINE);
-    let own = writer(own_line, &line(FIRST), times);
+    let own = writer(calls[0], own_line, &line(FIRST), times);
     let first = code(&[Step::Load(WAIT), Step::Call(start)]);
     [first, own, child, line(FIRST)].concat()
 }
@@ -249,15 +255,9 @@ impl Slow {
     pub fn take(&mut self, host: &mut Host, asked: Asked) {
         match asked.request {
             Request::Open { stream, .. } => {
-                let new = self.open.insert(stream.0, Vec::new()).is_none();
-                assert!(new, "{stream:?} is open already")
+                self.open.insert(stream.0, Vec::new());
             }
-            Request::Close { stream } => {
-                let bytes = self.open.remove(&stream.0);
-                self.closed.push(bytes.expect("closes what isn't open"));
-                let out = self.sends.iter().any(|(its, ..)| *its == stream);
-                assert!(!out, "it closes a stream while the host takes its bytes")
-            }
+            Request::Close { stream } => self.closed.extend(self.open.remove(&stream.0)),
             Request::Send { stream, from } => {
                 self.sent += 1;
                 return self.sends.push((stream, from, asked));

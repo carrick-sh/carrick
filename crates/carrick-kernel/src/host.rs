@@ -350,7 +350,7 @@ const NOT_OUT: &str = "SLOT: the host answered a request that isn't out";
 /// The host is held to its rules, as it holds us to ours.
 pub(crate) fn moved_nothing(reply: &Reply) {
     check(
-        reply.count == 0,
+        reply.count == 0 || wrong!(BytesForNothingPass),
         "SLOT: the host moved bytes that nobody asked for",
     )
 }
