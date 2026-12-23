@@ -1090,24 +1090,24 @@ impl<S: Sys> Channel<S> { pub(crate) fn answered(this: &Ref<Self>, at: &mut At<'
 - **When the host closes its end,** the queued bytes are dropped, and the next `write` gets the error. Nobody waits for room that won't come.
 - **A stream asks for input only after somebody's first `read`.** So standard output never asks.
 
-*Faked:* the host is a thread in the test that uses `carrick-wire`'s host side.
+*Faked:* the CPU and the host. `fake_cpu/host.rs` has a host that never answers by itself. A test takes each request, keeps it, and answers what it likes. The fake CPU knows when every CPU sleeps and nothing is on its way to one. So "the kernel doesn't do that yet" is a kernel that sleeps, and needs no time limit.
 
-*Tests:* `the_exit_report_follows_the_output` (P1 of T6's review: with a host that is slow on purpose), `one_doorbell_for_a_batch`, `a_reply_before_the_sleep_is_kept`, `an_object_runs_before_its_cpu_idles`, `two_writers_keep_their_lines_whole`, `writes_share_a_send`, `the_last_end_closes_after_the_bytes`, `an_open_that_the_host_refuses`, `a_reply_that_claims_too_much_stops_the_kernel`, `ids_and_slots_come_back`, `no_stream_left_is_no_memory`. T6 has the first two that need no slow host: `a_full_stream_makes_the_writer_wait` and `a_closed_host_end_is_an_error_and_no_hang`.
+*Tests,* in `carrick-ladder/tests/streams.rs`, with the kernel that ships:
 
-*Planted. T6 tried these, and no test of its own noticed them:*
-
-| Mistake | What it needs |
+| Test | What the host does |
 |---|---|
-| `TakenDoesntCount`: a job reports its end before the host has the bytes | a slow host |
-| `TakenNotCounted`: the host takes a part, and all of it counts as gone | a host that takes parts |
-| `CloseUnknown`: a `Close` for a stream whose `Open` was refused | a host that refuses |
-| `WroteAfterBroken`: the host closes its end while a writer copies, and the bytes stay queued | a host that closes in between |
-| `RefusedReportPasses`: an error for a `Report` or a `Close` is thrown away | a host that breaks the rules |
-| `NoTurnForWriters`: two writers copy into the same room | two programs with one stream |
-| `PartialCopyLost`: a write faults halfway, and what had come is forgotten | a buffer that ends where nothing is mapped |
-| `EmptyOneOnly`: a job waits for its first stream only | bytes on standard error |
+| `the_exit_report_follows_the_output` | it takes bytes only when the kernel sleeps, and then a part |
+| `one_doorbell_for_a_batch` | it counts. `==`, on one CPU |
+| `writes_share_a_send` | it opens the stream only when the kernel sleeps |
+| `two_writers_keep_their_lines_whole`, `the_last_end_closes_after_the_bytes` | it is slow, and two programs have one stream |
+| `a_write_that_faults_halfway` | nothing odd. The program's buffer ends where nothing is mapped |
+| `an_open_that_the_host_refuses`, `a_host_that_closes_beside_a_writer` | it wants no more |
+| `a_reply_that_claims_too_much_stops_the_kernel`, `a_reply_of_nothing_stops_the_kernel`, `a_report_that_is_refused_stops_the_kernel`, `a_close_that_is_refused_stops_the_kernel` | it breaks the rules |
+| `no_stream_left_is_no_memory` | it forgets no stream, until all 5,460 are out. Then it forgets them, and they can be used again |
 
-*To begin with:* `spike/hosted-line` (84116ac5ea). T6's reviewer ran the unchanged kernel on host threads there, against such a host.
+At the end of each that doesn't stop the kernel, the kernel looks whether every slot and number is back. Two more were planned, and others do their work. `LooksThenClears` loses a reply before the sleep, and `a_host_that_closes_beside_a_writer` notices that too. An object that must run before its CPU idles is in `a_wait_ends_in_time_on_an_idle_cpu`, on real CPUs.
+
+*Planted:* the eight that T6 tried and that no test of its own noticed, and `ClosesBeforeTheBytes`. They are in `carrick-kernel/src/mistakes.rs`.
 
 *Later:* `Stream::read` and `Incoming`: slice 3, the first program that reads standard input. `Accept`, options, half-close: slice 8.
 

@@ -118,4 +118,7 @@ carrick_wire::mistakes! {
     /// A write faults halfway, and nobody hears what had gone before.
     PartialCopyLost => ["carrick-ladder a_write_that_faults_halfway"
         says "the program didn't hear that its bytes are gone"];
+    /// The last program has let go of a stream, and it's closed at once, with bytes still queued.
+    ClosesBeforeTheBytes => ["carrick-ladder the_last_end_closes_after_the_bytes"
+        says "the stream closed without its last bytes"];
 }

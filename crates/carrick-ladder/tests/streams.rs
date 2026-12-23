@@ -298,6 +298,31 @@ fn two_writers_keep_their_lines_whole() {
         stop(host)
     })
 }
+/// A program leaves, and its child still has the stream. That one writes more than the host takes at once, and
+/// leaves too.
+#[test]
+fn the_last_end_closes_after_the_bytes() {
+    alone("the_last_end_closes_after_the_bytes", || {
+        let mut host = boot(2);
+        let child = code(&[write(CODE, PAGE), write(CODE, 500), LEAVE]);
+        let start = [START_BESIDE, CODE + 2 * Step::LEN, child.len() as u64];
+        let code = [code(&[Step::Call(start), LEAVE]), child.clone()].concat();
+        launch(&mut host, 1, [0, 1, 0], &code);
+        let mut slow = Slow::new(1000);
+        let mut over = false;
+        slow.serve(&mut host, |slow, request| {
+            over |= matches!(request, Request::Report { news: EXITED, .. });
+            if let Request::Close { stream } = request {
+                let has = slow.open[&stream.0].len();
+                assert_eq!(has, PAGE + 500, "the stream closed without its last bytes")
+            }
+        });
+        assert!(over, "the program is over");
+        let page = page(&child);
+        assert_eq!(slow.closed, [[&page[..], &page[..500]].concat()]);
+        stop(host)
+    })
+}
 /// The program hears that nobody wants its output, and the host never hears of the stream again.
 #[test]
 fn an_open_that_the_host_refuses() {

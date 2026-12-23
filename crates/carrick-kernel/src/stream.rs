@@ -357,7 +357,9 @@ impl<S: Sys> State for Outgoing<S> {
                     OutGot::Room(self.piece(self.written, PAGE as u64 - self.queued()))
                 }
             },
-            OutWant::ToSend if self.queued() > 0 => {
+            OutWant::ToSend
+                if self.queued() > 0 && !(self.hung_up && wrong!(ClosesBeforeTheBytes)) =>
+            {
                 let from = if wrong!(SendsFromTheStart) {
                     0
                 } else {
