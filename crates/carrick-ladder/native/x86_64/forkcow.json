@@ -1,0 +1,16 @@
+{
+  "program": "forkcow",
+  "arch": "x86_64",
+  "program_sha256": "5e88893fe20d67887963f8786c9b71ddcb46797692256f7962c96bfc78f04ec7",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 97,
+  "stdout_sha256": "1841e23937dd3bcf8beecae25b101f0e6ce673bd6b89c98c746bcfb07524fa70",
+  "stdout": "child_ended_well=true\ndata_isolated=true\nbss_isolated=true\nheap_isolated=true\nmmap_isolated=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

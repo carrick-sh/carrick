@@ -5,7 +5,6 @@
 //! across `svc`; glibc's stackful clone child path can keep live state there
 //! before calling getpid(). This probe makes that ABI property line-exact.
 
-#[cfg(target_arch = "aarch64")]
 fn main() {
     let observed = unsafe { observed_after_getpid() };
     println!("getpid_returned_positive={}", observed.pid > 0);
@@ -32,25 +31,13 @@ fn main() {
     println!("getpid_preserved_d0={}", observed.d0_after == SENTINEL_D0);
 }
 
-#[cfg(not(target_arch = "aarch64"))]
-fn main() {
-    println!("aarch64_syscall_reg_probe_skipped=true");
-}
-
-#[cfg(target_arch = "aarch64")]
 const SENTINEL_X10: usize = 0x5678;
-#[cfg(target_arch = "aarch64")]
 const SENTINEL_X12: usize = 0x9abc;
-#[cfg(target_arch = "aarch64")]
 const SENTINEL_X16: usize = 0x1234;
-#[cfg(target_arch = "aarch64")]
 const SENTINEL_X18: usize = 0xdef0;
-#[cfg(target_arch = "aarch64")]
 const SENTINEL_NZCV: usize = 0x6000_0000;
-#[cfg(target_arch = "aarch64")]
 const SENTINEL_D0: usize = 0x2468;
 
-#[cfg(target_arch = "aarch64")]
 struct Observed {
     pid: usize,
     x10_after: usize,
@@ -61,7 +48,6 @@ struct Observed {
     d0_after: usize,
 }
 
-#[cfg(target_arch = "aarch64")]
 unsafe fn observed_after_getpid() -> Observed {
     let pid: usize;
     let x10_after: usize;

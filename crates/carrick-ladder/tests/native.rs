@@ -65,7 +65,10 @@ fn the_programs_are_built_from_their_source() {
                 String::from_utf8_lossy(&fmt.stdout),
                 String::from_utf8_lossy(&fmt.stderr)
             );
-            for arch in TargetArch::ALL {
+            for arch in TargetArch::ALL
+                .into_iter()
+                .filter(|&arch| spec.is_for(arch))
+            {
                 let built1 = programs::build(spec, arch, &dir1).unwrap_or_else(|e| {
                     panic!(
                         "build {} for {} with {rustc} failed: {e:?}",
@@ -132,7 +135,8 @@ fn every_record_is_for_the_program_beside_it() {
     let first = first.map(|case| (case, TargetArch::Aarch64));
     let second = SLICE_2
         .iter()
-        .flat_map(|&case| TargetArch::ALL.map(|arch| (case, arch)));
+        .flat_map(|&case| TargetArch::ALL.map(|arch| (case, arch)))
+        .filter(|(case, arch)| case.spec().is_for(*arch));
     let mut wrong = Vec::new();
     for (case, arch) in first.chain(second) {
         if let Err(why) = record_of(&case, arch) {
@@ -159,7 +163,8 @@ fn native_linux_agrees_with_the_record() {
         let linux = Linux::new(arch).expect("a container with our programs");
 
         let first: Vec<_> = LINUX.iter().map(|spec| Case::plain(spec.name)).collect();
-        let cases: Vec<_> = first.iter().chain(SLICE_2).collect();
+        let second = SLICE_2.iter().filter(|case| case.spec().is_for(arch));
+        let cases: Vec<_> = first.iter().chain(second).collect();
         let missing = Mutex::new(Vec::new());
         let check = |case: &Case| {
             let run = linux

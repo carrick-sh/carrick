@@ -8,6 +8,8 @@
 //!
 //! Deterministic: booleans only.
 
+use conformance_probes::reap;
+
 static mut DATA_GLOBAL: u64 = 0x1111_1111;
 static mut BSS_GLOBAL: u64 = 0; // .bss (zero-initialized)
 
@@ -49,8 +51,8 @@ fn main() {
         unsafe { libc::_exit(0) };
     }
 
-    let mut status: libc::c_int = 0;
-    unsafe { libc::waitpid(pid, &mut status, 0) };
+    // A child that ended before its writes would leave the parent's values alone too.
+    println!("child_ended_well={}", unsafe { reap(pid) } == (pid, 0));
 
     // Parent must still see its own pre-fork values (COW isolation).
     println!("data_isolated={}", unsafe { DATA_GLOBAL } == 0x1111_1111);

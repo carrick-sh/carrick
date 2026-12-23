@@ -1,7 +1,8 @@
 //! The committed ladder test programs and the `rustc` build that reproduces them.
 //!
 //! Each program is a single `#![no_std]` `#![no_main]` Rust file compiled by the pinned `rustc`
-//! alone (no C, no assembler, no linker script).
+//! alone (no C, no assembler, no linker script). The ones with Rust's standard library are a Cargo package,
+//! `programs/std`.
 
 use crate::toy::MAX_CODE;
 use std::{
@@ -33,6 +34,14 @@ impl TargetArch {
         }
     }
 
+    /// For the programs with the standard library.
+    const fn musl(self) -> &'static str {
+        match self {
+            TargetArch::X86_64 => "x86_64-unknown-linux-musl",
+            TargetArch::Aarch64 => "aarch64-unknown-linux-musl",
+        }
+    }
+
     pub fn host() -> Option<TargetArch> {
         match std::env::consts::ARCH {
             "x86_64" => Some(TargetArch::X86_64),
@@ -46,6 +55,9 @@ impl TargetArch {
 pub enum ProgramKind {
     /// Static ELF64 Linux executable.
     Linux,
+    /// The same, with Rust's standard library and musl. For each CPU, all of them are in one archive, because they
+    /// are large and nearly alike.
+    Std,
     /// Flat position-independent machine code for the toy personality (`<= 256` bytes).
     Toy,
 }
@@ -54,6 +66,12 @@ pub enum ProgramKind {
 pub struct Spec {
     pub name: &'static str,
     pub kind: ProgramKind,
+}
+impl Spec {
+    /// Whether there is one for this CPU.
+    pub fn is_for(&self, arch: TargetArch) -> bool {
+        arch == TargetArch::Aarch64 || !ARM64_ONLY.contains(&self.name)
+    }
 }
 
 pub const LINUX: &[Spec] = &[
@@ -166,10 +184,60 @@ const fn linux(name: &'static str) -> Spec {
     }
 }
 
+/// Slice 2's programs from the old carrick: the ones that `docs/design/linux-tests.md` gives it.
+pub const STD: &[Spec] = &[
+    with_std("bigallocfree"),
+    with_std("bigread"),
+    with_std("brkheapgrow"),
+    with_std("budget_two_proc"),
+    with_std("clonestack"),
+    with_std("ctrel0"),
+    with_std("dsrconstantpool"),
+    with_std("dupclosestdin"),
+    with_std("execpermitchurn"),
+    with_std("exitstatus127"),
+    with_std("fcntlstdio"),
+    with_std("forkaltstack"),
+    with_std("forkcow"),
+    with_std("forkfpregs"),
+    with_std("forkheapalloc"),
+    with_std("forkhighva"),
+    with_std("forksnapshot"),
+    with_std("getrandomflags"),
+    with_std("mailboxregs"),
+    with_std("mmapanonreuse"),
+    with_std("mmapcage"),
+    with_std("mmaprecl"),
+    with_std("mmapreuse"),
+    with_std("mmapzerofill"),
+    with_std("nativex18"),
+    with_std("nofiledefault"),
+    with_std("pagetablegrow"),
+    with_std("pidnsroot"),
+    with_std("pipeszcrossend"),
+    with_std("ppid"),
+    with_std("rlimitresource"),
+    with_std("rlimitroundtrip"),
+    with_std("robustlist"),
+    with_std("syscallregpreserve"),
+    with_std("waitexitstorm"),
+    with_std("waitpgid"),
+];
+/// These ask about registers that no other CPU has.
+const ARM64_ONLY: [&str; 4] = ["ctrel0", "mailboxregs", "nativex18", "syscallregpreserve"];
+
+const fn with_std(name: &'static str) -> Spec {
+    Spec {
+        name,
+        kind: ProgramKind::Std,
+    }
+}
+
 /// Every committed program.
 pub fn all() -> impl Iterator<Item = &'static Spec> {
     let others = [&ASKS, &START, &SURROUNDINGS];
-    LINUX.iter().chain(CHILDREN).chain(TOY).chain(others)
+    let linux = LINUX.iter().chain(CHILDREN).chain(STD);
+    linux.chain(TOY).chain(others)
 }
 
 /// One way to run a Linux program. Of each there is a record from real Linux.
@@ -248,6 +316,49 @@ pub const SLICE_2: &[Case] = &[
     // The next two are for timing: more than a second each in Docker.
     Case::plain("forks"),
     Case::plain("pingpong"),
+    // From here on the old carrick's.
+    Case::plain("bigallocfree"),
+    Case::plain("bigread"),
+    Case::plain("brkheapgrow"),
+    Case::plain("budget_two_proc"),
+    Case::plain("clonestack"),
+    Case::plain("ctrel0"),
+    Case::plain("dsrconstantpool"),
+    Case::plain("dupclosestdin"),
+    Case::plain("execpermitchurn"),
+    // Only so do its children call `execve`.
+    Case {
+        name: "execpermitchurn-execve",
+        env: &["EXECPERMITCHURN_MODE=execve"],
+        ..Case::plain("execpermitchurn")
+    },
+    Case::plain("exitstatus127"),
+    Case::plain("fcntlstdio"),
+    Case::plain("forkaltstack"),
+    Case::plain("forkcow"),
+    Case::plain("forkfpregs"),
+    Case::plain("forkheapalloc"),
+    Case::plain("forkhighva"),
+    Case::plain("forksnapshot"),
+    Case::plain("getrandomflags"),
+    Case::plain("mailboxregs"),
+    Case::plain("mmapanonreuse"),
+    Case::plain("mmapcage"),
+    Case::plain("mmaprecl"),
+    Case::plain("mmapreuse"),
+    Case::plain("mmapzerofill"),
+    Case::plain("nativex18"),
+    Case::plain("nofiledefault"),
+    Case::plain("pagetablegrow"),
+    Case::plain("pidnsroot"),
+    Case::plain("pipeszcrossend"),
+    Case::plain("ppid"),
+    Case::plain("rlimitresource"),
+    Case::plain("rlimitroundtrip"),
+    Case::plain("robustlist"),
+    Case::plain("syscallregpreserve"),
+    Case::plain("waitexitstorm"),
+    Case::plain("waitpgid"),
 ];
 
 #[derive(Debug)]
@@ -276,19 +387,41 @@ pub fn programs_dir() -> PathBuf {
 }
 
 pub fn source_path(spec: &Spec) -> PathBuf {
-    programs_dir().join(format!("{}.rs", spec.name))
+    match spec.kind {
+        ProgramKind::Linux | ProgramKind::Toy => programs_dir().join(format!("{}.rs", spec.name)),
+        ProgramKind::Std => std_dir().join(format!("src/bin/{}.rs", spec.name)),
+    }
+}
+/// The package of the programs with the standard library.
+fn std_dir() -> PathBuf {
+    programs_dir().join("std")
 }
 
+/// The committed file that has it.
 pub fn committed_path(spec: &Spec, arch: TargetArch) -> PathBuf {
-    let ext = match spec.kind {
-        ProgramKind::Linux => "",
-        ProgramKind::Toy => ".bin",
+    let file = match spec.kind {
+        ProgramKind::Linux => format!("{}.{}", spec.name, arch.name()),
+        ProgramKind::Std => format!("std.{}.tar.xz", arch.name()),
+        ProgramKind::Toy => format!("{}.{}.bin", spec.name, arch.name()),
     };
-    programs_dir().join(format!("{}.{}{}", spec.name, arch.name(), ext))
+    programs_dir().join(file)
 }
 
 pub fn committed_bytes(spec: &Spec, arch: TargetArch) -> io::Result<Vec<u8>> {
-    fs::read(committed_path(spec, arch))
+    let path = committed_path(spec, arch);
+    match spec.kind {
+        ProgramKind::Linux | ProgramKind::Toy => fs::read(path),
+        ProgramKind::Std => {
+            let mut tar = Command::new("tar");
+            tar.args(["--extract", "--to-stdout", "--file"]);
+            let ran = tar.arg(path).arg(spec.name).output()?;
+            if !ran.status.success() {
+                let why = String::from_utf8_lossy(&ran.stderr);
+                return Err(io::Error::other(format!("{tar:?}: {}: {why}", ran.status)));
+            }
+            Ok(ran.stdout)
+        }
+    }
 }
 
 /// Compiles `spec` for `arch` inside `work_dir` and returns the exact bytes that are committed.
@@ -296,15 +429,46 @@ pub fn committed_bytes(spec: &Spec, arch: TargetArch) -> io::Result<Vec<u8>> {
 /// The source is copied into `work_dir` and compiled by relative file name so no checkout path can
 /// leak into panic location strings. Toy programs are linked flat with `--oformat=binary` at two
 /// image bases to verify they are position-independent and fit in [`MAX_CODE`] bytes.
+///
+/// The first program with the standard library builds all of them, and the others find theirs.
 pub fn build(spec: &Spec, arch: TargetArch, work_dir: &Path) -> Result<Vec<u8>, BuildError> {
-    let file_name = format!("{}.rs", spec.name);
-    let src = source_path(spec);
-    let local_src = work_dir.join(&file_name);
-    fs::copy(&src, &local_src)?;
-
+    let copied = || {
+        let file_name = format!("{}.rs", spec.name);
+        fs::copy(source_path(spec), work_dir.join(&file_name)).map(|_| file_name)
+    };
     match spec.kind {
-        ProgramKind::Linux => compile(spec, arch, work_dir, &file_name, "0x400000", false),
+        ProgramKind::Linux => compile(spec, arch, work_dir, &copied()?, "0x400000", false),
+        ProgramKind::Std => {
+            let target = work_dir.join("std");
+            let rustc = rustc_program();
+            let toolchain = std::env::var_os("RUSTUP_TOOLCHAIN");
+            let mut cargo = pinned(Command::new("cargo"), toolchain.as_deref());
+            cargo
+                .current_dir(std_dir())
+                .env("RUSTC", rustc)
+                // The package says itself what it needs.
+                .env_remove("RUSTFLAGS")
+                .env_remove("CARGO_ENCODED_RUSTFLAGS")
+                .args(["build", "--locked", "--release", "--target", arch.musl()])
+                .arg("--target-dir")
+                .arg(&target);
+            for one in STD.iter().filter(|one| one.is_for(arch)) {
+                cargo.args(["--bin", one.name]);
+            }
+            let ran = cargo.output()?;
+            if !ran.status.success() {
+                return Err(BuildError::Compile {
+                    program: spec.name,
+                    arch,
+                    stderr: String::from_utf8_lossy(&ran.stderr).into_owned(),
+                });
+            }
+            Ok(fs::read(
+                target.join(arch.musl()).join("release").join(spec.name),
+            )?)
+        }
         ProgramKind::Toy => {
+            let file_name = copied()?;
             let at_4m = compile(spec, arch, work_dir, &file_name, "0x400000", true)?;
             if at_4m.len() > MAX_CODE {
                 return Err(BuildError::BadFlatCode {
@@ -354,8 +518,12 @@ fn rustc_command(
     work_dir: &Path,
     toolchain: Option<&std::ffi::OsStr>,
 ) -> Command {
-    let mut cmd = Command::new(rustc);
+    let mut cmd = pinned(Command::new(rustc), toolchain);
     cmd.current_dir(work_dir);
+    cmd
+}
+/// With this toolchain, or with the one that `rust-toolchain.toml` pins.
+fn pinned(mut cmd: Command, toolchain: Option<&std::ffi::OsStr>) -> Command {
     match toolchain.or_else(|| pinned_channel().map(std::ffi::OsStr::new)) {
         Some(channel) => {
             cmd.env("RUSTUP_TOOLCHAIN", channel);

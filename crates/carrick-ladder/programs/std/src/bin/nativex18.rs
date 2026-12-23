@@ -4,7 +4,6 @@
 
 use conformance_probes::report;
 
-#[cfg(target_arch = "aarch64")]
 fn main() {
     const HOST_PAGE: usize = 16 * 1024;
     const LINUX_PAGE: usize = 4 * 1024;
@@ -31,7 +30,11 @@ fn main() {
             0,
         );
         if raw == libc::MAP_FAILED {
-            report!(setup_ok = false, guarded_load_ok = false, x18_preserved = false);
+            report!(
+                setup_ok = false,
+                guarded_load_ok = false,
+                x18_preserved = false
+            );
             return;
         }
 
@@ -39,7 +42,11 @@ fn main() {
         let target = (aligned + LINUX_PAGE) as *mut u64;
         target.write_unaligned(VALUE);
         if libc::mprotect(aligned as *mut libc::c_void, LINUX_PAGE, libc::PROT_READ) != 0 {
-            report!(setup_ok = false, guarded_load_ok = false, x18_preserved = false);
+            report!(
+                setup_ok = false,
+                guarded_load_ok = false,
+                x18_preserved = false
+            );
             libc::munmap(raw, 2 * HOST_PAGE);
             return;
         }
@@ -80,9 +87,4 @@ fn main() {
         );
         libc::munmap(raw, 2 * HOST_PAGE);
     }
-}
-
-#[cfg(not(target_arch = "aarch64"))]
-fn main() {
-    report!(aarch64_x18_not_applicable = true);
 }

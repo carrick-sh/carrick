@@ -1,0 +1,16 @@
+{
+  "program": "pagetablegrow",
+  "arch": "x86_64",
+  "program_sha256": "234fec8b4f927f79037e902e5a12e5353a68d777a009ec209d737877068a4e54",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 141,
+  "stdout_sha256": "fb781ff25131b0a60077d02217f45db48b860505e54bf04c311b07432d344a68",
+  "stdout": "all_scattered_mappings_succeed=true\nmappings_read_back_zero=true\nmappings_hold_written_byte=true\nunmap_all_ok=true\nremap_after_unmap_ok=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

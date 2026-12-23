@@ -39,7 +39,7 @@ as() {
 }
 
 # Every line names its target, or `carrick-kvm` would go unseen on a Mac, where it is empty.
-# Not here: `carrick-ladder/programs`, because `rustc` builds them without Cargo.
+# Not here: `carrick-ladder/programs`, because none of them belongs to this workspace.
 lint --workspace --all-targets --target x86_64-unknown-linux-gnu -- $tests
 lint --no-deps --lib --bins --target x86_64-unknown-linux-gnu $(as host) -- $all
 # The Mac's adapter is empty anywhere else, and so are its tests.

@@ -312,14 +312,20 @@ pub struct Linux {
 }
 impl Linux {
     pub fn new(arch: TargetArch) -> io::Result<Linux> {
-        let linux = programs::all().filter(|spec| spec.kind == ProgramKind::Linux);
-        let files = linux.map(|spec| format!("{}.{}", spec.name, arch.name()));
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let number = NEXT.fetch_add(1, Relaxed);
+        let root = format!("carrick-ladder-root-{}-{number}", process::id());
+        let root = std::env::temp_dir().join(root);
+        fs::create_dir(&root)?;
+        for spec in programs::all().filter(|spec| spec.kind != ProgramKind::Toy) {
+            if spec.is_for(arch) {
+                fs::write(root.join(spec.name), programs::committed_bytes(spec, arch)?)?
+            }
+        }
         let mut tar = Command::new("tar")
-            .arg("--create")
-            .arg(format!("--transform=s/[.]{}$//", arch.name()))
-            .args(["--owner=0", "--group=0", "--mode=755", "--directory"])
-            .arg(programs::programs_dir())
-            .args(files)
+            .args(["--create", "--owner=0", "--group=0", "--mode=755"])
+            .arg("--directory")
+            .args([&root, Path::new(".")])
             .stdout(Stdio::piped())
             .spawn()?;
         let archive = tar
@@ -328,6 +334,7 @@ impl Linux {
             .ok_or_else(|| io::Error::other("tar has no output"))?;
         let image = docker(Command::new("docker").args(["import", "-"]).stdin(archive))?;
         let tar = tar.wait()?;
+        fs::remove_dir_all(root)?;
         if !tar.success() {
             return Err(io::Error::other(format!("tar: {tar}")));
         }

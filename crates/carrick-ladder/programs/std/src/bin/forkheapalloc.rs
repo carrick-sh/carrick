@@ -9,7 +9,9 @@ fn main() {
     let tiny = String::from("seed");
     let tiny_ok = tiny == "seed";
     drop(tiny);
-    let seeded: Vec<u8> = (0..10_240).map(|index| (index as u8).wrapping_mul(7)).collect();
+    let seeded: Vec<u8> = (0..10_240)
+        .map(|index| (index as u8).wrapping_mul(7))
+        .collect();
     let seed_ok = seeded[0] == 0 && seeded[257] == 7;
     drop(seeded);
 

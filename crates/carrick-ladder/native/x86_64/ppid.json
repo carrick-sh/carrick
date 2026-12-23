@@ -1,0 +1,16 @@
+{
+  "program": "ppid",
+  "arch": "x86_64",
+  "program_sha256": "d8e7d03cff02d193513f9e622792d0cff7cf63a6b25f725500bf89bc7b73e83d",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 48,
+  "stdout_sha256": "663a546ef7100254706a004107165915fd2c81015005dcdb57959b5e6d56640c",
+  "stdout": "ppid read_ok=true child_ppid_eq_parent_pid=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

@@ -1,6 +1,5 @@
 //! AArch64 ordinary-syscall register-preservation witness for the HVF mailbox.
 
-#[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
     r#"
     .text
@@ -93,12 +92,10 @@ mailboxregs_observe:
 "#
 );
 
-#[cfg(target_arch = "aarch64")]
 unsafe extern "C" {
     fn mailboxregs_observe(observed: *mut u64);
 }
 
-#[cfg(target_arch = "aarch64")]
 fn main() {
     let mut observed = [0_u64; 33];
     unsafe { mailboxregs_observe(observed.as_mut_ptr()) };
@@ -120,9 +117,4 @@ fn main() {
         observed[0] > 0,
         observed[31] == observed[32]
     );
-}
-
-#[cfg(not(target_arch = "aarch64"))]
-fn main() {
-    println!("mailboxregs skipped_non_aarch64=true");
 }

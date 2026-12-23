@@ -5,7 +5,7 @@
 //! MATCH; this probe isolates the alternate-stack half, which no probe covers —
 //! altstacktid.rs tests per-thread altstack and never forks.)
 
-use conformance_probes::report;
+use conformance_probes::{reap, report};
 use core::mem::MaybeUninit;
 
 fn main() {
@@ -33,12 +33,13 @@ fn main() {
         libc::close(fds[1]);
         let mut b = [0u8; 1];
         libc::read(fds[0], b.as_mut_ptr() as *mut libc::c_void, 1);
-        let mut st = 0;
-        while libc::wait4(pid, &mut st, 0, core::ptr::null_mut()) < 0 {}
+        // Once. Going on for as long as `wait4` fails would never end with a wrong `wait4`.
+        let end = reap(pid);
         report!(
             parent_set_altstack_ok = set_ok,
             // Linux: true. carrick (if bug): false.
             child_inherits_altstack = b[0] != 0,
+            child_ended_well = end == (pid, 0),
         );
     }
 }
