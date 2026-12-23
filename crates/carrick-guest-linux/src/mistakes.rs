@@ -14,8 +14,6 @@ carrick_wire::mistakes! {
     AddressBeforeDescriptor => [
         "carrick-ladder a_call_with_two_mistakes_hears_of_the_first" says "carrick's answers to",
         "carrick-ladder every_listed_program_ran" says "not as on Linux"];
-    /// `write` hands on the bytes before a hole, and says how many there were.
-    HalfAPieceGoes => ["carrick-ladder a_write_stops_at_a_hole" says "carrick's answers to"];
     /// A program makes a call that we don't have, and nobody hears of that.
     UnknownCallNotCounted => ["carrick-ladder on_carrick::an_unknown_call_is_counted"
         says "unknown calls were counted"];

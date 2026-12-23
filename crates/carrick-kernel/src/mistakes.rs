@@ -238,7 +238,13 @@ carrick_wire::mistakes! {
     /// It is killed while it waits for room, and nobody else ever writes.
     KilledWriterKeepsItsTurn => ["carrick-ladder a_writer_that_is_killed_in_its_turn"
         says "the child never got its turn"];
-    /// A write faults halfway, and nobody hears what had gone before.
+    /// The host closes its end, whoever waited for room hears of that, and nobody behind it does.
+    BrokenKeepsTheTurn => ["carrick-ladder a_host_that_closes_beside_two_that_wait"
+        says "one of the two still waits"];
+    /// A short write runs into a hole, and the bytes before it go.
+    HalfALineGoes => ["carrick-ladder a_line_that_faults_halfway" says "half a line has gone",
+        "carrick-ladder a_write_stops_at_a_hole" says "carrick's answers to"];
+    /// A long write faults halfway, and nobody hears what had gone before.
     PartialCopyLost => ["carrick-ladder a_write_that_faults_halfway"
         says "the program didn't hear that its bytes are gone"];
     /// The last program has let go of a stream, and it's closed at once, with bytes still queued.

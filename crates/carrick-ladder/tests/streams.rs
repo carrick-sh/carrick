@@ -7,9 +7,9 @@ use carrick_ladder::{
     alone::{alone, stops},
     fake_cpu::{Asked, Host, Step},
     hosted::{
-        CODE, DONE, Dice, EXITED, HERE, LEAVE, OWN_LINE, PAGE, ROOM, Slow, THERE, WAIT, are_whole,
-        boot, code, in_pieces, kill, launch, launch_as, only_one_is_at, page, refused, right,
-        sorted, stop, took, write, writers, writers_to,
+        CODE, DONE, Dice, EXITED, HERE, LEAVE, LINE, OWN_LINE, PAGE, ROOM, Slow, THERE, WAIT,
+        are_whole, boot, code, in_pieces, kill, launch, launch_as, only_one_is_at, page, refused,
+        right, sorted, stop, took, write, writers, writers_to,
     },
     toy::{Refusal, START_BESIDE, WRITE_ERROR, WRITE_LINE},
 };
@@ -403,14 +403,17 @@ fn a_page_beside_a_flood_of_lines() {
 /// A program has its turn, and is killed while it waits for room. Its child stands behind it, and goes on.
 #[test]
 fn a_writer_that_is_killed_in_its_turn() {
+    // Not all of the page, or the program itself would be held at `WAIT`.
+    const HALF: usize = PAGE / 2;
     alone("a_writer_that_is_killed_in_its_turn", || {
         let mut host = in_pieces::<{ 12 << 20 }, 1>(2);
         let child = code(&[Step::Load(WAIT), write(CODE, 100), LEAVE]);
-        let start = [START_BESIDE, CODE + 4 * Step::LEN, child.len() as u64];
+        let start = [START_BESIDE, CODE + 5 * Step::LEN, child.len() as u64];
         let own = [
-            write(CODE, PAGE),
+            write(CODE, HALF),
+            Step::Repeat { back: 1, times: 1 },
             Step::Call(start),
-            write(CODE, PAGE),
+            write(CODE, HALF),
             LEAVE,
         ];
         let program = [code(&own), child.clone()].concat();
@@ -426,8 +429,45 @@ fn a_writer_that_is_killed_in_its_turn() {
         slow.serve(&mut host, |_, _| ());
         slow.take(&mut host, open);
         slow.serve(&mut host, |_, _| ());
-        let all = [&page(&program)[..], &page(&child)[..100]].concat();
+        let all = [&page(&program)[..HALF].repeat(2), &page(&child)[..100]].concat();
         assert!(slow.closed == [all], "the child never got its turn");
+        stop(host)
+    })
+}
+/// A program has its turn and waits for room, its child stands behind it, and the host closes its end. Both hear of it.
+#[test]
+fn a_host_that_closes_beside_two_that_wait() {
+    // Not all of the page, or the program itself would be held at `WAIT`.
+    const HALF: usize = PAGE / 2;
+    alone("a_host_that_closes_beside_two_that_wait", || {
+        let mut host = in_pieces::<{ 12 << 20 }, 1>(2);
+        let until_it_fails = Step::Until {
+            back: 1,
+            n: Refusal::NoOutput as u64,
+        };
+        let child = code(&[Step::Load(WAIT), write(CODE, 100), until_it_fails, LEAVE]);
+        let start = [START_BESIDE, CODE + 5 * Step::LEN, child.len() as u64];
+        let own = [
+            write(CODE, HALF),
+            Step::Repeat { back: 1, times: 1 },
+            Step::Call(start),
+            write(CODE, HALF),
+            LEAVE,
+        ];
+        host.hold(WAIT);
+        launch(&mut host, 1, [0, 1, 0], &[code(&own), child].concat());
+        let mut slow = Slow::new(PAGE);
+        let is_send = |_: &Slow, asked: &Request| matches!(asked, Request::Send { .. });
+        let send = slow.keep(&mut host, is_send).pop().expect("a page");
+        only_one_is_at(&host, WAIT);
+        host.let_go(WAIT);
+        assert!(host.next_request().is_none(), "one request at a time");
+        assert_eq!(host.held(), [], "both wait");
+        host.answer(send, refused(HostError::Closed));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.sent, 0, "the host takes no more, and gets more");
+        assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)]);
+        assert_eq!(slow.closed, [b""], "one of the two still waits");
         stop(host)
     })
 }
@@ -479,24 +519,61 @@ fn an_open_that_the_host_refuses() {
     })
 }
 
-/// The program hears how much has gone, as if it had asked for no more than that.
+/// A program writes a long piece that runs into a hole. It hears how much has gone, as if it had asked for no more than
+/// that.
 #[test]
 fn a_write_that_faults_halfway() {
     alone("a_write_that_faults_halfway", || {
-        // Its own page and its stack's, and then nothing.
-        const END: u64 = CODE + 2 * PAGE as u64;
+        // More than what goes in as one.
+        const GOOD: usize = PAGE + 1000;
         let mut host = boot(1);
-        let until_it_hears = Step::Until { back: 1, n: 10 };
-        let code = code(&[write(END - 10, 30), until_it_hears, LEAVE]);
+        let until_it_hears = Step::Until {
+            back: 1,
+            n: GOOD as u64,
+        };
+        let from = END - GOOD as u64;
+        let code = code(&[write(from, GOOD + 20), until_it_hears, LEAVE]);
         launch(&mut host, 1, [0, 1, 0], &code);
-        let mut slow = Slow::new(PAGE);
+        let mut slow = Slow::new(2 * PAGE);
         slow.serve(&mut host, |slow, request| {
             let all: usize = slow.open.values().map(Vec::len).sum();
             let more = matches!(request, Request::Send { .. }) && all > 0;
             assert!(!more, "the program didn't hear that its bytes are gone")
         });
         assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)]);
-        assert_eq!(slow.closed, [vec![0; 10]]);
+        assert_eq!(slow.closed, [vec![0; GOOD]]);
+        stop(host)
+    })
+}
+/// Behind a toy program's own page and its stack's there is nothing.
+const END: u64 = CODE + 2 * PAGE as u64;
+/// The same with a short line. It goes in whole or not at all, as into a pipe of Linux. So the program hears that its
+/// buffer is bad, and nobody ever sees half of that line. The next one is right behind the one before.
+#[test]
+fn a_line_that_faults_halfway() {
+    alone("a_line_that_faults_halfway", || {
+        let mut host = boot(1);
+        let until_it_hears = Step::Until {
+            back: 1,
+            n: Refusal::BadAddress as u64,
+        };
+        let code = code(&[
+            write(CODE, 50),
+            write(END - 10, 30),
+            until_it_hears,
+            write(CODE, 20),
+            LEAVE,
+        ]);
+        launch(&mut host, 1, [0, 1, 0], &code);
+        let mut slow = Slow::new(PAGE);
+        slow.serve(&mut host, |slow, _| {
+            let all: usize = slow.open.values().map(Vec::len).sum();
+            assert!(all <= 70, "half a line has gone")
+        });
+        assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)]);
+        let page = page(&code);
+        let all = [&page[..50], &page[..20]].concat();
+        assert!(slow.closed == [all], "half a line has gone");
         stop(host)
     })
 }
@@ -861,6 +938,10 @@ fn in_any_order(mut host: Host) {
             Request::Close { stream } => {
                 let out = open.remove(&stream.0).expect("it's open");
                 let [times, child] = jobs[&out.job].lines(out.offer);
+                // One that the host closed may end in the middle of a line.
+                let lines = out.bytes.len() / LINE * LINE;
+                let whole = out.closed || lines == out.bytes.len();
+                assert!(whole && are_whole(&out.bytes[..lines]), "a line is torn");
                 for (got, wanted) in sorted(&out.bytes, times, child) {
                     let right = if out.closed {
                         wanted.starts_with(&got)

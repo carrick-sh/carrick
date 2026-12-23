@@ -81,9 +81,9 @@ impl<S: Sys> Stream<S> {
 /// thread, and never the whole of it. A file's position may be locked meanwhile.
 impl<S: Sys> Stream<S> {
     /// Waits for its turn and for room, and returns once some bytes are in the stream's own buffer. The host may
-    /// not have them yet. Up to [`WHOLE`] bytes go in as one, and nobody else's come in between. A stream that is
-    /// closed says so before anybody looks at the bytes, so wrong ones don't matter there. No bytes at all are
-    /// allowed: they wait for room for one, and nothing is sent.
+    /// not have them yet. Up to [`WHOLE`] bytes go in as one or not at all, and nobody else's come in between. If they
+    /// fail, `from` may be used up all the same. A stream that is closed says so before anybody looks at the bytes, so
+    /// wrong ones don't matter there. No bytes at all are allowed: they wait for room for one, and nothing is sent.
     pub fn write<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
@@ -108,7 +108,11 @@ impl<S: Sys> Stream<S> {
         if wrong!(KilledWriterKeepsTheRoom) {
             me.word().alive().map_err(Ended::Killed)?
         }
-        let n = before - from.left();
+        let n = if before <= WHOLE && copied.is_err() && !wrong!(HalfALineGoes) {
+            0
+        } else {
+            before - from.left()
+        };
         let Channel { requests, id, .. } = &*self.channel;
         let late = out.with(at, |out, _| {
             out.wrote(n);
@@ -279,7 +283,7 @@ impl<S: Sys> Channel<S> {
 const FRAMES: u8 = 4;
 /// Bytes of one write that lie side by side in the stream, whoever else writes. Linux promises that for as many into a
 /// pipe: `PIPE_BUF` in pipe(7). Every stream has at least so much room.
-const WHOLE: usize = PAGE;
+pub const WHOLE: usize = PAGE;
 pub(crate) struct Outgoing<S: Sys> {
     /// A ring, as long as the run of frames that it got.
     buffer: Buffer<S>,
@@ -359,7 +363,8 @@ impl<S: Sys> Outgoing<S> {
     /// All that is free, for whoever has the turn. It goes on where the ring begins. Once the host takes no more,
     /// nobody has the turn any longer.
     fn room(&mut self) -> OutGot {
-        self.turn = self.error().is_none() && !wrong!(NoTurnForWriters);
+        let over = self.error().is_some() && !wrong!(BrokenKeepsTheTurn);
+        self.turn = !over && !wrong!(NoTurnForWriters);
         if let Some(why) = self.error() {
             return OutGot::Broken(why);
         }

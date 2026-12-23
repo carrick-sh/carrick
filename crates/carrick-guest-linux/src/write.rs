@@ -7,17 +7,18 @@ use crate::{
     linux::{Early, LinuxProcess},
 };
 use carrick_arch::PAGE;
-use carrick_kernel::{Cx, Kill, Stream, StreamEnd};
+use carrick_kernel::{Cx, Kill, Stream, StreamEnd, WHOLE};
 use carrick_linux_abi::{ByteCount, Errno, Fd};
 use carrick_mem::{Sys, Transfer, UserRange};
 use carrick_sync::{Ended, Until};
-use carrick_wire::{HostError, Racy, must, stop, wrong};
+use carrick_wire::{HostError, check, must, stop, wrong};
 
 /// Linux takes a buffer into an empty pipe in pieces of a page, counted from where the buffer begins, and each
 /// piece whole or not at all. So 8 good bytes before a hole are EFAULT, and 5000 are 4096. Seen on Linux 6.12,
 /// and `carrick-ladder/tests/linux.rs` asks again. If the pipe isn't empty, the first piece may be a shorter one,
-/// but that depends on the reader.
+/// but that depends on the reader. The stream takes a piece whole or not at all too.
 const PIECE: usize = PAGE;
+const _: () = check(PIECE <= WHOLE, "the stream takes a piece whole");
 
 pub(crate) fn write<S: Sys>(
     cx: &mut Cx<'_, S>,
@@ -44,11 +45,9 @@ pub(crate) fn write<S: Sys>(
     let mut done = 0usize;
     while !rest.is_empty() {
         let (piece, later) = split(rest, PIECE);
-        let (n, sent) = send(cx, to, piece);
-        done = done.saturating_add(n);
         rest = later;
-        match sent.map_err(|why| early(cx, why)) {
-            Ok(()) => {}
+        match send(cx, to, piece).map_err(|why| early(cx, why)) {
+            Ok(n) => done = done.saturating_add(n),
             // Whoever asks for the rest hears of it.
             Err(Early::Refused(_)) if done > 0 => break,
             Err(why) => return Err(why),
@@ -56,29 +55,10 @@ pub(crate) fn write<S: Sys>(
     }
     Ok(ByteCount::capped(done))
 }
-/// Returns how much of a piece the stream has taken, and why that isn't all of it.
-fn send<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    to: &Stream<S>,
-    piece: UserRange,
-) -> (usize, Result<(), StreamEnd>) {
-    // It lies on two pages at most, and without the first nothing goes at all. So the last byte says it.
-    let (_, last) = split(piece, piece.len().saturating_sub(1));
-    let last = Transfer::new(&cx.space, last).get(&mut cx.at, &cx.me, &Racy::of(&mut [0]));
-    if let Err(why) = last
-        && !wrong!(HalfAPieceGoes)
-    {
-        // If nobody reads, that comes first.
-        let mut nothing = Transfer::new(&cx.space, split(piece, 0).0);
-        let reads = to.write(&mut cx.at, &cx.me, &mut nothing, Until::default());
-        return (0, reads.and(Err(why.into())));
-    }
+/// The stream takes a piece whole or not at all.
+fn send<S: Sys>(cx: &mut Cx<'_, S>, to: &Stream<S>, piece: UserRange) -> Result<usize, StreamEnd> {
     let mut from = Transfer::new(&cx.space, piece);
-    let mut sent = Ok(0);
-    while from.left() > 0 && sent.is_ok() {
-        sent = to.write(&mut cx.at, &cx.me, &mut from, Until::default());
-    }
-    (piece.len().saturating_sub(from.left()), sent.map(drop))
+    to.write(&mut cx.at, &cx.me, &mut from, Until::default())
 }
 /// The first `n` bytes, or as many as there are, and the rest.
 fn split(all: UserRange, n: usize) -> (UserRange, UserRange) {

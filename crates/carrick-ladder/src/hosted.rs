@@ -187,9 +187,9 @@ pub fn short(verb: Verb, job: u32) -> Command {
     }
 }
 
-/// What a writer writes again and again. The first writer's bytes are small numbers, and the second one's are big.
 /// Bytes in each writer's line. A stream's size is no multiple of it, so some lines go on where the ring begins.
 pub const LINE: usize = 24;
+/// What a writer writes again and again. The first writer's bytes are small numbers, and the second one's are big.
 pub fn line(first: u8) -> Vec<u8> {
     (first..first + LINE as u8).collect()
 }
