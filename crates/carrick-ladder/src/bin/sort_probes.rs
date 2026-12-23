@@ -168,6 +168,7 @@ mod linux {
 
     struct Args {
         probes_dir: PathBuf,
+        work_dir: PathBuf,
         data_path: PathBuf,
         notes_path: PathBuf,
         markdown_path: PathBuf,
@@ -190,6 +191,9 @@ mod linux {
     fn parse_args() -> Args {
         let (def_target, def_dyn) = default_targets();
         let mut probes_dir = PathBuf::from("conformance-probes");
+        let mut work_dir = env::current_dir()
+            .expect("current dir")
+            .join("target/sort-probes-tmp");
         let mut data_path = PathBuf::from("crates/carrick-ladder/native/linux-tests.json");
         let mut notes_path = PathBuf::from("crates/carrick-ladder/native/linux-tests-notes.json");
         let mut markdown_path = PathBuf::from("docs/design/linux-tests.md");
@@ -204,6 +208,7 @@ mod linux {
         while let Some(arg) = it.next() {
             match arg.as_str() {
                 "--probes" => probes_dir = PathBuf::from(it.next().expect("--probes value")),
+                "--work-dir" => work_dir = PathBuf::from(it.next().expect("--work-dir value")),
                 "--data" => data_path = PathBuf::from(it.next().expect("--data value")),
                 "--notes" => notes_path = PathBuf::from(it.next().expect("--notes value")),
                 "--markdown" => markdown_path = PathBuf::from(it.next().expect("--markdown value")),
@@ -227,6 +232,7 @@ mod linux {
         }
         Args {
             probes_dir,
+            work_dir,
             data_path,
             notes_path,
             markdown_path,
@@ -236,6 +242,49 @@ mod linux {
             runs,
             render_only,
             reapply_notes,
+        }
+    }
+
+    fn resolve_with_ancestor(path: &Path) -> PathBuf {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        let mut tail = Vec::new();
+        let mut cur = abs.as_path();
+        while !cur.exists() {
+            match (cur.file_name(), cur.parent()) {
+                (Some(name), Some(parent)) => {
+                    tail.push(name.to_os_string());
+                    cur = parent;
+                }
+                _ => return abs,
+            }
+        }
+        let mut base = fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+        for part in tail.into_iter().rev() {
+            base.push(part);
+        }
+        base
+    }
+
+    fn check_outside_tmp(path: &Path, label: &str) -> Result<(), String> {
+        let resolved = resolve_with_ancestor(path);
+        if resolved.starts_with("/tmp") {
+            return Err(format!(
+                "{label} ({}) must not live under /tmp because the mount namespace replaces /tmp with an empty tmpfs",
+                resolved.display()
+            ));
+        }
+        Ok(())
+    }
+
+    fn assert_outside_tmp(path: &Path, label: &str) {
+        if let Err(err) = check_outside_tmp(path, label) {
+            panic!("{err}");
         }
     }
 
@@ -336,6 +385,10 @@ mod linux {
             return;
         }
 
+        assert_outside_tmp(&args.probes_dir, "probes directory");
+        assert_outside_tmp(&args.work_dir, "work directory");
+        fs::create_dir_all(&args.work_dir).expect("create work directory");
+
         let bin_src_dir = args.probes_dir.join("src/bin");
         let mut names: Vec<String> = fs::read_dir(&bin_src_dir)
             .unwrap_or_else(|e| panic!("read {}: {e}", bin_src_dir.display()))
@@ -397,10 +450,12 @@ mod linux {
         let names_arc = Arc::new(names);
         let workers = 4.min(total.max(1));
         let next_idx = Arc::new(AtomicU64::new(0));
+        let work_dir_arc = Arc::new(args.work_dir.clone());
         let mut handles = Vec::new();
         for _ in 0..workers {
             let names = names_arc.clone();
             let next_idx = next_idx.clone();
+            let work_dir = work_dir_arc.clone();
             let musl_bin_dir = musl_bin_dir.clone();
             let dyn_bin_dir = dyn_bin_dir.clone();
             let bin_src_dir = bin_src_dir.clone();
@@ -418,6 +473,7 @@ mod linux {
                     let name = &names[i];
                     let row = evaluate_probe(
                         name,
+                        &work_dir,
                         &bin_src_dir,
                         &musl_bin_dir,
                         &dyn_bin_dir,
@@ -467,6 +523,7 @@ mod linux {
         fs::write(&args.data_path, format!("{json}\n")).expect("write data JSON");
         render_markdown(&report, &args.markdown_path);
         print_summary(&report);
+        let _ = fs::remove_dir_all(&args.work_dir);
     }
 
     fn build_all(probes_dir: &Path, target: &str, names: &[String]) -> BTreeMap<String, String> {
@@ -504,12 +561,13 @@ mod linux {
         errs
     }
 
-    fn unique_cwd(tag: &str) -> PathBuf {
+    fn unique_cwd(work_dir: &Path, tag: &str) -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("carrick-sort-{tag}-{}-{id}", std::process::id()));
+        let dir = work_dir.join(format!("carrick-sort-{tag}-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp cwd");
+        assert_outside_tmp(&dir, "scratch cwd");
         dir
     }
 
@@ -681,9 +739,11 @@ mod linux {
     /// Runs `exe` inside its own user, mount (fresh `/tmp` and `/dev/shm`), and network (`lo` up)
     /// namespace so probes never collide over temp paths or TCP/UDP ports.
     fn isolated_cmd(cwd: &Path, exe: &Path, trace_file: Option<&Path>) -> Command {
+        assert_outside_tmp(exe, "probe binary");
         let mut cmd = Command::new("unshare");
         cmd.args(["--user", "--map-root-user", "--mount", "--net", "sh", "-c"]);
         if let Some(tf) = trace_file {
+            assert_outside_tmp(tf, "trace file");
             cmd.arg(
                 "mount -t tmpfs tmpfs /tmp && mount -t tmpfs tmpfs /dev/shm && ip link set lo up && exec strace -f -qq -s 64 -e trace=all -o \"$1\" \"$2\"",
             );
@@ -698,6 +758,76 @@ mod linux {
         cmd
     }
 
+    fn split_pid_prefix(line: &str) -> (Option<&str>, &str) {
+        if let Some(after) = line.strip_prefix("[pid ")
+            && let Some((pid, rest)) = after.split_once(']')
+        {
+            return (Some(pid.trim()), rest.trim_start());
+        }
+        if let Some((head, tail)) = line.split_once(char::is_whitespace)
+            && !head.is_empty()
+            && head.chars().all(|c| c.is_ascii_digit())
+        {
+            return (Some(head), tail.trim_start());
+        }
+        (None, line)
+    }
+
+    fn strip_pid_prefix(line: &str) -> &str {
+        split_pid_prefix(line).1
+    }
+
+    fn validate_trace(text: &str) -> Result<(), &'static str> {
+        if text.trim().is_empty() {
+            return Err("strace produced an empty trace");
+        }
+        let mut first_pid: Option<Option<String>> = None;
+        let mut waiting_resume = false;
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with("---") || line.starts_with("+++") {
+                continue;
+            }
+            let (pid, rest) = split_pid_prefix(line);
+            if rest.starts_with("---") || rest.starts_with("+++") {
+                continue;
+            }
+            if first_pid.is_none() {
+                if rest.starts_with('<') {
+                    return Err("trace does not start with execve");
+                }
+                if !rest.starts_with("execve(") {
+                    return Err("trace does not start with execve");
+                }
+                if rest.contains("<unfinished ...>") {
+                    first_pid = Some(pid.map(str::to_owned));
+                    waiting_resume = true;
+                    continue;
+                }
+                return if rest.rsplit_once('=').map(|(_, rc)| rc.trim()) == Some("0") {
+                    Ok(())
+                } else {
+                    Err("initial execve did not succeed (= 0)")
+                };
+            }
+            if waiting_resume
+                && first_pid.as_ref().and_then(Option::as_deref) == pid
+                && rest.starts_with("<... execve resumed>")
+            {
+                return if rest.rsplit_once('=').map(|(_, rc)| rc.trim()) == Some("0") {
+                    Ok(())
+                } else {
+                    Err("initial execve did not succeed (= 0)")
+                };
+            }
+        }
+        if waiting_resume {
+            Err("initial execve never resumed with = 0")
+        } else {
+            Err("trace does not start with execve")
+        }
+    }
+
     fn parse_strace(text: &str, timed_out: bool) -> TraceInfo {
         let mut info = TraceInfo::empty();
         info.timed_out = timed_out;
@@ -710,15 +840,7 @@ mod linux {
             {
                 continue;
             }
-            let rest = if let Some((head, tail)) = line.split_once(char::is_whitespace) {
-                if head.chars().all(|c| c.is_ascii_digit()) {
-                    tail.trim_start()
-                } else {
-                    line
-                }
-            } else {
-                continue;
-            };
+            let rest = strip_pid_prefix(line);
             if rest.starts_with("---") || rest.starts_with("+++") || rest.starts_with('<') {
                 continue;
             }
@@ -782,13 +904,17 @@ mod linux {
         info
     }
 
-    fn run_many(exe: &Path, runs: usize) -> (bool, Vec<i32>, Vec<String>, usize, String, String) {
+    fn run_many(
+        work_dir: &Path,
+        exe: &Path,
+        runs: usize,
+    ) -> (bool, Vec<i32>, Vec<String>, usize, String, String) {
         let seq = runs / 2;
         let par = runs - seq;
         let mut outs = Vec::with_capacity(runs);
         let mut timeouts = 0usize;
         for _ in 0..seq {
-            let cwd = unique_cwd("seq");
+            let cwd = unique_cwd(work_dir, "seq");
             let r = run_with_timeout(isolated_cmd(&cwd, exe, None), RUN_TIMEOUT);
             let _ = fs::remove_dir_all(&cwd);
             if r.code == -999 {
@@ -803,8 +929,9 @@ mod linux {
             let mut hs = Vec::new();
             for _ in 0..par {
                 let exe = exe.to_path_buf();
+                let work_dir = work_dir.to_path_buf();
                 hs.push(thread::spawn(move || {
-                    let cwd = unique_cwd("par");
+                    let cwd = unique_cwd(&work_dir, "par");
                     let r = run_with_timeout(isolated_cmd(&cwd, &exe, None), RUN_TIMEOUT);
                     let _ = fs::remove_dir_all(&cwd);
                     r
@@ -1273,12 +1400,17 @@ mod linux {
         (slice.to_owned(), reasons)
     }
 
+    fn source_has_arm_code(src: &str) -> bool {
+        src.contains("aarch64") || src.contains("svc #0") || src.contains("mrs ")
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "passes precomputed paths and build errors per worker"
     )]
     fn evaluate_probe(
         name: &str,
+        work_dir: &Path,
         bin_src_dir: &Path,
         musl_bin_dir: &Path,
         dyn_bin_dir: &Path,
@@ -1288,7 +1420,7 @@ mod linux {
         runs: usize,
     ) -> ProbeRow {
         let src = fs::read_to_string(bin_src_dir.join(format!("{name}.rs"))).unwrap_or_default();
-        let has_arm_code = src.contains("aarch64");
+        let has_arm_code = source_has_arm_code(&src);
         let arm_only = has_arm_code && src.contains("requires aarch64");
 
         if let Some(err) = build_err {
@@ -1325,14 +1457,28 @@ mod linux {
         }
 
         let exe = musl_bin_dir.join(name);
-        let trace_cwd = unique_cwd("trace");
+        let trace_cwd = unique_cwd(work_dir, "trace");
         let trace_file = trace_cwd.join("trace.log");
         let tr = run_with_timeout(
             isolated_cmd(&trace_cwd, &exe, Some(&trace_file)),
             STRACE_TIMEOUT,
         );
-        let trace_text = fs::read_to_string(&trace_file).unwrap_or_default();
+        let trace_text = fs::read_to_string(&trace_file).unwrap_or_else(|e| {
+            panic!(
+                "{name}: failed to read trace {} (exit={}, stderr={:?}): {e}",
+                trace_file.display(),
+                tr.code,
+                tr.stderr.trim()
+            )
+        });
         let _ = fs::remove_dir_all(&trace_cwd);
+        validate_trace(&trace_text).unwrap_or_else(|e| {
+            panic!(
+                "{name}: invalid trace (exit={}, stderr={:?}): {e}",
+                tr.code,
+                tr.stderr.trim()
+            )
+        });
         let info = parse_strace(&trace_text, tr.code == -999);
 
         let baseline: BTreeSet<&str> = BASELINE_CALLS.iter().copied().collect();
@@ -1349,7 +1495,8 @@ mod linux {
             slice_reasons.push("strace timed out".to_owned());
         }
 
-        let (repeatable, exit_codes, diff_lines, lines, sample_err, digest) = run_many(&exe, runs);
+        let (repeatable, exit_codes, diff_lines, lines, sample_err, digest) =
+            run_many(work_dir, &exe, runs);
 
         let dynamic_run = if is_vdso {
             if let Some(err) = dyn_err {
@@ -1362,7 +1509,7 @@ mod linux {
                 })
             } else {
                 let dexe = dyn_bin_dir.join(name);
-                let (drep, dcodes, ddiff, dlines, derr, _) = run_many(&dexe, runs);
+                let (drep, dcodes, ddiff, dlines, derr, _) = run_many(work_dir, &dexe, runs);
                 Some(DynamicResult {
                     exit_codes: dcodes,
                     repeatable: drep,
@@ -1516,7 +1663,7 @@ mod linux {
             *by_action.entry(p.action.as_str()).or_insert(0) += 1;
         }
         out.push_str("## Summary\n\n");
-        out.push_str("Slice 1 answers only `write` and `exit_group` (`DESIGN.md` 7), so none of these programs fit there: the 24 making only static-musl startup calls land in slice 2. Every former `check by hand` row is resolved by `crates/carrick-ladder/native/linux-tests-notes.json`.\n\n");
+        out.push_str("Slice 1 answers only `write` and `exit_group` (`DESIGN.md` 7), so none of these programs fit there: programs making only static-musl startup calls start at slice 2. Every former `check by hand` row is resolved by `crates/carrick-ladder/native/linux-tests-notes.json`.\n\n");
         out.push_str("| Slice | Count |\n|---|---:|\n");
         for s in ["1", "2", "3", "4", "5", "6", "7", "8", "later"] {
             out.push_str(&format!(
@@ -1681,6 +1828,40 @@ mod linux {
     }
 
     #[test]
+    fn empty_or_unexeced_trace_is_rejected() {
+        assert!(validate_trace("").is_err());
+        assert!(validate_trace("   \n").is_err());
+        assert!(validate_trace("write(1, \"hi\", 2) = 2\n").is_err());
+        assert!(validate_trace("execve(\"/bin/missing\", [\"x\"], 0) = -1 ENOENT\n").is_err());
+        assert!(
+            validate_trace(
+                "execve(\"/bin/missing\", [\"x\"], 0) = -1 ENOENT\nexecve(\"/bin/ok\", [\"x\"], 0) = 0\n"
+            )
+            .is_err()
+        );
+        assert!(validate_trace("execve(\"/bin/ok\", [\"x\"], 0) = 0\nexit_group(0) = ?\n").is_ok());
+        assert!(
+            validate_trace(
+                "10 execve(\"/bin/ok\", [\"x\"], 0 <unfinished ...>\n10 <... execve resumed>) = 0\n"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_trace(
+                "10 execve(\"/bin/bad\", [\"x\"], 0 <unfinished ...>\n10 <... execve resumed>) = -1 ENOENT\n"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn path_under_tmp_is_rejected() {
+        assert!(check_outside_tmp(Path::new("/tmp"), "test").is_err());
+        assert!(check_outside_tmp(Path::new("/tmp/nonexistent-subdir/trace.log"), "test").is_err());
+        assert!(check_outside_tmp(Path::new("target/sort-probes-tmp"), "test").is_ok());
+    }
+
+    #[test]
     fn checked_in_report_and_notes_leave_no_slice1_or_check_by_hand_rows() {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("native");
         let text = fs::read_to_string(base.join("linux-tests.json")).expect("read data JSON");
@@ -1701,6 +1882,37 @@ mod linux {
         );
         let notes = load_notes(&base.join("linux-tests-notes.json"));
         apply_notes(&mut report.probes, &notes, true);
+        for p in &report.probes {
+            if matches!(p.slice.as_str(), "2" | "3") && p.action != "leave" {
+                let arm_unbuilt = !p.build_ok && p.needs.iter().any(|n| n == "aarch64");
+                assert!(
+                    arm_unbuilt || (p.build_ok && p.exit_codes == [0]),
+                    "query row {} is neither built+exit-0 nor marked aarch64-only unbuilt (build_ok={}, rc={:?}, needs={:?})",
+                    p.name,
+                    p.build_ok,
+                    p.exit_codes,
+                    p.needs
+                );
+                assert!(
+                    !p.name.contains("vdso")
+                        && p.dynamic_run.is_none()
+                        && !p
+                            .needs
+                            .iter()
+                            .any(|n| n.to_ascii_lowercase().contains("vdso")),
+                    "query row {} depends on vDSO",
+                    p.name
+                );
+                if p.has_arm_code || p.needs.iter().any(|n| n == "aarch64") {
+                    assert!(
+                        p.note.contains("Arm64 code read"),
+                        "query row {} has arm64 code without a note confirming it was read: {:?}",
+                        p.name,
+                        p.note
+                    );
+                }
+            }
+        }
     }
 
     #[test]

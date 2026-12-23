@@ -8,19 +8,19 @@ Startup calls from static musl + Rust `std` (omitted from each row's `Extra call
 
 ## Summary
 
-Slice 1 answers only `write` and `exit_group` (`DESIGN.md` 7), so none of these programs fit there: the 24 making only static-musl startup calls land in slice 2. Every former `check by hand` row is resolved by `crates/carrick-ladder/native/linux-tests-notes.json`.
+Slice 1 answers only `write` and `exit_group` (`DESIGN.md` 7), so none of these programs fit there: programs making only static-musl startup calls start at slice 2. Every former `check by hand` row is resolved by `crates/carrick-ladder/native/linux-tests-notes.json`.
 
 | Slice | Count |
 |---|---:|
 | 1 | 0 |
-| 2 | 54 |
-| 3 | 20 |
+| 2 | 42 |
+| 3 | 21 |
 | 4 | 33 |
-| 5 | 154 |
-| 6 | 125 |
+| 5 | 157 |
+| 6 | 126 |
 | 7 | 46 |
 | 8 | 33 |
-| later | 99 |
+| later | 106 |
 
 | Action | Count |
 |---|---:|
@@ -59,8 +59,8 @@ Slice 1 answers only `write` and `exit_group` (`DESIGN.md` 7), so none of these 
 
 | Program | Slice | Exit | What it does on real Linux |
 |---|---|---|---|
-| `clockcoarsevdso` | 2 | `[1]` | Exits 1 under both static musl and dynamic glibc on x86-64 because it looks up arm64 vDSO names (__kernel_clock_gettime and __kernel_clock_getres). |
-| `clockcoherence` | 2 | `[1]` | Exits 1 under both static musl and dynamic glibc on x86-64 because it looks up the arm64 vDSO name __kernel_clock_gettime. |
+| `clockcoarsevdso` | later | `[1]` | Deferred to later because no slice in DESIGN.md 7 builds a vDSO; exits 1 on x86-64 under musl and glibc because it looks up arm64 vDSO names (__kernel_clock_gettime and __kernel_clock_getres). |
+| `clockcoherence` | later | `[1]` | Deferred to later because no slice in DESIGN.md 7 builds a vDSO; exits 1 on x86-64 under musl and glibc because it looks up the arm64 vDSO name __kernel_clock_gettime. |
 | `dentrycache` | 6 | `[-6]` | Passes earlier checks, then calls File::create("/usr/lib/carrick_probe_file") expecting a writable /usr/lib overlay and aborts (-6) with PermissionDenied (errno 13) on real Linux. |
 | `fanotifyondir` | later | `[-6]` | Calls fanotify_init(2), which requires global CAP_SYS_ADMIN rather than mapped user-namespace root, so it fails with EPERM (errno 1) and aborts (-6). |
 | `kernelidentity` | 5 | `[-15]` | Expects to run as PID 1 in its own PID namespace where default SIGTERM is suppressed; without PID-namespace isolation, its child's kill(parent_pid, SIGTERM) terminates it (-15). |
@@ -71,13 +71,13 @@ Slice 1 answers only `write` and `exit_group` (`DESIGN.md` 7), so none of these 
 | `ptraceattach` | later | `[-999]` | Uses ptrace (already later); passes as non-root (attach_nondumpable_eperm=true, rc=0), but times out under --user --map-root-user because mapped root holds CAP_SYS_PTRACE and stops the parent. |
 | `socketpartialsend` | 8 | `[-999]` | Passes on real Linux (rc=0, all three booleans true) in 14.17 s, exceeding the 10 s runner timeout while sending 1 MiB in 16 KiB MSG_MORE chunks over a 4 KiB-SO_SNDBUF loopback socket. |
 
-## Slice 2 query (48 programs)
+## Slice 2 query (36 programs)
 
-`bigallocfree`, `bigread`, `brkbeyondbreak`, `brkheapgrow`, `budget_two_proc`, `clockcoarsevdso`, `clockcoherence`, `clonestack`, `ctrel0`, `dsrconstantpool`, `dupclosestdin`, `execpermitchurn`, `exitstatus127`, `fcntlstdio`, `forkaltstack`, `forkcow`, `forkfpregs`, `forkheapalloc`, `forkhighva`, `forkserial`, `forksnapshot`, `getrandomflags`, `getrandomvdso`, `getrandomvdsofork`, `getrandomvdsoloop`, `mailboxregs`, `mapfixed`, `mapfixedfork`, `mmapanonreuse`, `mmapcage`, `mmaprecl`, `mmapreuse`, `mmapzerofill`, `nativebrk`, `nativex18`, `nofiledefault`, `nxwritableimage`, `pagetablegrow`, `pidnsroot`, `pipeszcrossend`, `ppid`, `rlimitresource`, `rlimitroundtrip`, `robustlist`, `syscallregpreserve`, `vdsosymbols`, `waitexitstorm`, `waitpgid`
+`bigallocfree`, `bigread`, `brkheapgrow`, `budget_two_proc`, `clonestack`, `ctrel0`, `dsrconstantpool`, `dupclosestdin`, `execpermitchurn`, `exitstatus127`, `fcntlstdio`, `forkaltstack`, `forkcow`, `forkfpregs`, `forkheapalloc`, `forkhighva`, `forksnapshot`, `getrandomflags`, `mailboxregs`, `mmapanonreuse`, `mmapcage`, `mmaprecl`, `mmapreuse`, `mmapzerofill`, `nativex18`, `nofiledefault`, `pagetablegrow`, `pidnsroot`, `pipeszcrossend`, `ppid`, `rlimitresource`, `rlimitroundtrip`, `robustlist`, `syscallregpreserve`, `waitexitstorm`, `waitpgid`
 
-## Slice 3 query (20 programs)
+## Slice 3 query (21 programs)
 
-`accessx`, `devnullseek`, `dirfdnotdir`, `etchostnamefile`, `execfatalstatus`, `hugepage`, `linuxsysinfo`, `mmapdevzero`, `mmaptrimprotect`, `mmapv8align`, `mremapgrow`, `openempty`, `prctldumpable`, `probeinit`, `recursionguard`, `rlimitasdata`, `rlimitnofile`, `rosharedbus`, `selfhostnameresolve`, `vdsogtod`
+`accessx`, `devnullseek`, `dirfdnotdir`, `etchostnamefile`, `execfatalstatus`, `forkserial`, `hugepage`, `linuxsysinfo`, `mapfixed`, `mapfixedfork`, `mmaptrimprotect`, `mmapv8align`, `mremapgrow`, `openempty`, `prctldumpable`, `probeinit`, `recursionguard`, `rlimitasdata`, `rlimitnofile`, `rosharedbus`, `selfhostnameresolve`
 
 ## All programs
 
@@ -109,7 +109,7 @@ Slice 1 answers only `write` and `exit_group` (`DESIGN.md` 7), so none of these 
 | `bridge_udp_connected_unreachable` | `close`, `gettid`, `recvfrom`, `sendto`, `socket`, `tkill` | later | yes (rc=[-6]) | — | bridge eth0 IPv4 | change | Aborts (-6) standalone because it needs a non-loopback bridge eth0 IPv4 address. |
 | `bridge_udp_peer` | `close`, `gettid`, `recvfrom`, `sendto`, `socket`, `tkill` | later | yes (rc=[-6]) | — | bridge eth0 IPv4 | change | Aborts (-6) standalone because it needs a non-loopback bridge eth0 IPv4 address to send a datagram back to itself. |
 | `bridge_udp_sendto_unreachable` | `close`, `gettid`, `recvfrom`, `sendto`, `socket`, `tkill` | later | yes (rc=[-6]) | — | bridge eth0 IPv4 | change | Aborts (-6) standalone because it needs a non-loopback bridge eth0 IPv4 address. |
-| `brkbeyondbreak` | *(baseline)* | 2 | yes (rc=[0]) | — | aarch64 | keep | aarch64-only probe |
+| `brkbeyondbreak` | *(baseline)* | 5 | yes (rc=[0]) | — | aarch64 | keep | Arm64 code read: on x86-64 prints requires aarch64; on arm64 catches SIGSEGV/SIGBUS/SIGILL in a handler and returns, sleeps, and execves itself (slice 5). |
 | `brkheapgrow` | *(baseline)* | 2 | yes (rc=[0]) | — | — | keep | — |
 | `bsd_signal_xlate` | `close`, `fork`, `kill`, `pipe`, `read`, `rt_sigreturn`, `rt_sigsuspend`, `setitimer`, `wait4` | 5 | yes (rc=[0]) | — | — | keep | — |
 | `budget_two_proc` | `fork`, `getpid`, `getppid`, `wait4` | 2 | yes (rc=[0]) | — | — | keep | — |
@@ -120,8 +120,8 @@ Slice 1 answers only `write` and `exit_group` (`DESIGN.md` 7), so none of these 
 | `childsubreaper` | `close`, `fork`, `getpid`, `getppid`, `pipe`, `prctl`, `read`, `rt_sigreturn`, `wait4` | 5 | yes (rc=[0]) | — | — | keep | — |
 | `chmodfollowsymlink` | `chmod`, `mkdir`, `rmdir`, `stat`, `symlink`, `unlink` | 6 | yes (rc=[0]) | — | — | keep | — |
 | `chmodsetgid` | `chmod`, `chown`, `fchmodat2`, `mkdir`, `setresgid`, `setresuid`, `stat` | 7 | yes (rc=[0]) | — | — | keep | — |
-| `clockcoarsevdso` | *(baseline)* | 2 | yes (rc=[1]) | yes (rc=[1]) | dynamic libc (vDSO) | change | Exits 1 under both static musl and dynamic glibc on x86-64 because it looks up arm64 vDSO names (__kernel_clock_gettime and __kernel_clock_getres). |
-| `clockcoherence` | *(baseline)* | 2 | yes (rc=[1]) | yes (rc=[1]) | dynamic libc (vDSO) | change | Exits 1 under both static musl and dynamic glibc on x86-64 because it looks up the arm64 vDSO name __kernel_clock_gettime. |
+| `clockcoarsevdso` | *(baseline)* | later | yes (rc=[1]) | yes (rc=[1]) | dynamic libc (vDSO) | change | Deferred to later because no slice in DESIGN.md 7 builds a vDSO; exits 1 on x86-64 under musl and glibc because it looks up arm64 vDSO names (__kernel_clock_gettime and __kernel_clock_getres). |
+| `clockcoherence` | *(baseline)* | later | yes (rc=[1]) | yes (rc=[1]) | dynamic libc (vDSO) | change | Deferred to later because no slice in DESIGN.md 7 builds a vDSO; exits 1 on x86-64 under musl and glibc because it looks up the arm64 vDSO name __kernel_clock_gettime. |
 | `clockgetres` | `clock_getres` | 4 | yes (rc=[0]) | yes (rc=[0]) | dynamic libc (vDSO) | keep | — |
 | `clocknanosleepcpu` | `clock_nanosleep` | 4 | yes (rc=[0]) | — | — | keep | — |
 | `clocksettimevdso` | `clock_gettime`, `clock_settime`, `fork`, `wait4` | later | yes (rc=[0]) | yes (rc=[0]) | dynamic libc (vDSO) | keep | — |
@@ -145,7 +145,7 @@ Slice 1 answers only `write` and `exit_group` (`DESIGN.md` 7), so none of these 
 | `coredumpfile` | `chdir`, `close`, `fcntl`, `fork`, `fstat`, `getdents64`, `getpid`, `lstat`, `mkdir`, `open`, `prlimit64`, `read`, `stat`, `wait4` | 6 | yes (rc=[0]) | — | /proc | keep | — |
 | `cpucount` | `close`, `fcntl`, `fstat`, `getcpu`, `open`, `read`, `sched_getaffinity`, `sched_setaffinity` | 5 | yes (rc=[0]) | — | /proc, /sys | keep | Opens /proc or /sys (slice 5); getcpu pairs with sched_getaffinity/sched_setaffinity in slice 4. |
 | `credtransition` | `getresuid`, `setresuid`, `setreuid`, `setuid` | 7 | yes (rc=[0]) | — | — | keep | — |
-| `ctrel0` | *(baseline)* | 2 | build failed | — | aarch64 | change | AArch64-only (reads CTR_EL0/DCZID_EL0 via mrs, no extra syscalls beyond startup); build fails on x86-64. |
+| `ctrel0` | *(baseline)* | 2 | build failed | — | aarch64 | change | Arm64 code read: reads CTR_EL0/DCZID_EL0 via mrs, runs DC ZVA/CVAU/IC IVAU, no extra syscalls beyond startup (slice 2); build fails on x86-64. |
 | `dentrycache` | `chmod`, `close`, `fallocate`, `fchmod`, `fchown`, `fcntl`, `ftruncate`, `getdents64`, `gettid`, `link`, `lseek`, `lstat`, `mkdir`, `open`, `pwrite64`, `readlink`, `rename`, `rmdir`, `stat`, `symlink`, `tkill`, `truncate`, `unlink`, `utimensat`, `writev` | 6 | yes (rc=[-6]) | — | — | change | Passes earlier checks, then calls File::create("/usr/lib/carrick_probe_file") expecting a writable /usr/lib overlay and aborts (-6) with PermissionDenied (errno 13) on real Linux. |
 | `devnullseek` | `close`, `lseek`, `open` | 3 | yes (rc=[0]) | — | — | keep | — |
 | `dirdac` | `chmod`, `mkdir`, `rmdir`, `setuid`, `symlink` | 7 | yes (rc=[0]) | — | — | keep | — |
@@ -153,7 +153,7 @@ Slice 1 answers only `write` and `exit_group` (`DESIGN.md` 7), so none of these 
 | `dirops` | `chdir`, `close`, `fcntl`, `fstat`, `getdents64`, `linkat`, `lstat`, `mkdir`, `open`, `read`, `readlink`, `rename`, `rmdir`, `stat`, `symlink`, `unlink` | 6 | yes (rc=[0]) | — | — | keep | — |
 | `dirrenamecache` | `close`, `mkdir`, `newfstatat`, `open`, `read`, `rename`, `rmdir`, `unlink` | 6 | yes (rc=[0]) | — | — | keep | — |
 | `dnotify` | `chdir`, `chmod`, `close`, `fcntl`, `fork`, `getpid`, `mkdir`, `open`, `rename`, `rt_sigpending`, `rt_sigreturn`, `rt_sigtimedwait`, `wait4` | later | yes (rc=[0]) | — | — | keep | Requires fcntl(F_NOTIFY/F_SETSIG) directory notification, which is outside slices 2-7 (alongside inotify in later). |
-| `dsrconstantpool` | `getpid` | 2 | yes (rc=[0]) | — | — | keep | — |
+| `dsrconstantpool` | `getpid` | 2 | yes (rc=[0]) | — | — | keep | Arm64 code read: places an svc #0 word as literal data behind a branch in .text on both arm64 and x86-64; calls only getpid beyond startup (slice 2). |
 | `dupclosestdin` | `close`, `dup`, `pipe` | 2 | yes (rc=[0]) | — | — | keep | — |
 | `epollclosenodel` | `close`, `epoll_create1`, `epoll_ctl`, `eventfd2` | 5 | yes (rc=[0]) | — | — | keep | — |
 | `epollcluster` | `bind`, `clock_nanosleep`, `clone`, `close`, `dup`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`, `epoll_pwait2`, `eventfd2`, `fcntl`, `futex`, `gettid`, `pipe`, `ppoll`, `read`, `recvfrom`, `sendto`, `socket`, `socketpair` | later | yes (rc=[0]) | — | multi-thread | keep | — |
@@ -227,12 +227,12 @@ Slice 1 answers only `write` and `exit_group` (`DESIGN.md` 7), so none of these 
 | `forkfault` | `fork`, `ftruncate`, `open`, `rt_sigreturn`, `wait4` | 6 | yes (rc=[0]) | — | — | keep | — |
 | `forkfiletable` | `close`, `dup2`, `fcntl`, `fork`, `lseek`, `mkdir`, `open`, `pipe`, `read`, `unlink`, `wait4` | 6 | yes (rc=[0]) | — | — | keep | — |
 | `forkfpreclaim` | `clock_nanosleep`, `clone`, `fork`, `futex`, `gettid`, `sched_yield`, `wait4` | 4 | yes (rc=[0]) | — | multi-thread | keep | — |
-| `forkfpregs` | *(baseline)* | 2 | build failed | — | aarch64 | change | AArch64-only raw clone (svc #0) checking V0-V31/FPSR/FPCR across fork (slice 2); build fails on x86-64. |
+| `forkfpregs` | *(baseline)* | 2 | build failed | — | aarch64 | change | Arm64 code read: raw clone (SIGCHLD, svc #0), pipe, write, read, wait4 checking V0/V20 across fork (slice 2); build fails on x86-64. |
 | `forkheapalloc` | `fork`, `wait4` | 2 | yes (rc=[0]) | — | — | keep | — |
 | `forkhighva` | `fork`, `wait4` | 2 | yes (rc=[0]) | — | — | keep | — |
 | `forkprotectexec` | `fork`, `prlimit64`, `rt_sigreturn`, `setitimer`, `wait4` | 5 | yes (rc=[0]) | — | — | keep | — |
 | `forkreadexitcow` | `close`, `fork`, `lseek`, `open`, `read`, `unlink`, `wait4` | 6 | yes (rc=[0]) | — | — | keep | — |
-| `forkserial` | `fork`, `sched_yield`, `wait4` | 2 | yes (rc=[0]) | — | — | keep | — |
+| `forkserial` | `fork`, `sched_yield`, `wait4` | 3 | yes (rc=[0]) | — | — | keep | Reads the clock via vDSO (hidden vDSO makes 35 clock_gettime calls), so it belongs in slice 3. |
 | `forkshared` | `fork`, `ftruncate`, `mkdir`, `open`, `wait4` | 6 | yes (rc=[0]) | — | — | keep | — |
 | `forksigwalk` | `fork`, `getppid`, `kill`, `rt_sigreturn`, `wait4` | 5 | yes (rc=[0]) | — | — | keep | — |
 | `forksleepfork` | `clone`, `fork`, `nanosleep`, `setitimer`, `wait4` | 5 | yes (rc=[0]) | — | multi-thread | keep | — |
@@ -262,9 +262,9 @@ Slice 1 answers only `write` and `exit_group` (`DESIGN.md` 7), so none of these 
 | `futexwakecount` | `clock_nanosleep`, `close`, `fork`, `ftruncate`, `futex`, `getpid`, `mkdir`, `open`, `restart_syscall`, `unlink`, `wait4` | 6 | yes (rc=[0]) | — | — | keep | — |
 | `futexwakeexact` | `fork`, `futex`, `nanosleep`, `wait4` | 4 | yes (rc=[0]) | — | — | keep | — |
 | `getrandomflags` | `getrandom` | 2 | yes (rc=[0]) | — | — | keep | — |
-| `getrandomvdso` | *(baseline)* | 2 | yes (rc=[0]) | yes (rc=[0]) | dynamic libc (vDSO) | keep | — |
-| `getrandomvdsofork` | *(baseline)* | 2 | yes (rc=[0]) | yes (rc=[0]) | dynamic libc (vDSO) | keep | — |
-| `getrandomvdsoloop` | *(baseline)* | 2 | yes (rc=[0]) | yes (rc=[0]) | dynamic libc (vDSO) | keep | — |
+| `getrandomvdso` | *(baseline)* | later | yes (rc=[0]) | yes (rc=[0]) | dynamic libc (vDSO) | keep | No slice in DESIGN.md 7 builds a vDSO; on x86-64 looks for an arm64 name and reports absent. |
+| `getrandomvdsofork` | *(baseline)* | later | yes (rc=[0]) | yes (rc=[0]) | dynamic libc (vDSO) | keep | No slice in DESIGN.md 7 builds a vDSO; on x86-64 looks for an arm64 name and reports absent. |
+| `getrandomvdsoloop` | *(baseline)* | later | yes (rc=[0]) | yes (rc=[0]) | dynamic libc (vDSO) | keep | No slice in DESIGN.md 7 builds a vDSO; on x86-64 looks for an arm64 name and reports absent. |
 | `getsocknameval` | `close`, `getpeername`, `getsockname`, `socket`, `socketpair` | 8 | yes (rc=[0]) | — | network | keep | — |
 | `host_gateway_client` | `gettid`, `tkill` | later | yes (rc=[-6]) | — | host gateway DNS/route, host harness | change | Aborts (-6) standalone because it needs the runtime's bridge host-gateway DNS/route and a host-side listener. |
 | `hostreadunmap` | `clock_nanosleep`, `clone`, `close`, `fork`, `futex`, `gettid`, `lseek`, `open`, `pread64`, `pwritev`, `restart_syscall`, `unlink`, `wait4` | 6 | yes (rc=[0]) | — | multi-thread | keep | — |
@@ -302,16 +302,16 @@ Slice 1 answers only `write` and `exit_group` (`DESIGN.md` 7), so none of these 
 | `lifecycleflagmatrix` | `clone`, `clone3`, `close`, `fchmodat`, `fcntl`, `fork`, `futex`, `getpgid`, `getpid`, `getppid`, `getsid`, `lseek`, `nanosleep`, `open`, `pidfd_open`, `pidfd_send_signal`, `pipe`, `ppoll`, `prctl`, `pselect6`, `ptrace`, `query_module`, `read`, `restart_syscall`, `rt_sigpending`, `setpgid`, `setsid`, `tkill`, `unlink`, `wait4`, `waitid` | later | yes (rc=[0]) | — | /proc, multi-thread | keep | Uses ptrace (already later) alongside prctl(PR_SET_NAME/PR_SET_PDEATHSIG) and obsolete query_module. |
 | `linkatflag` | `close`, `linkat`, `mkdir`, `open`, `symlinkat`, `unlink` | 6 | yes (rc=[0]) | — | — | keep | — |
 | `linkstat` | `close`, `eventfd2`, `fstat`, `lstat`, `open`, `pipe`, `readlinkat`, `socketpair`, `stat`, `statx`, `symlinkat`, `unlink` | 7 | yes (rc=[0]) | — | — | keep | — |
-| `linuxsysinfo` | `sysinfo` | 3 | yes (rc=[0]) | — | — | keep | — |
+| `linuxsysinfo` | `sysinfo` | 3 | yes (rc=[0]) | — | — | keep | Arm64 code read: aarch64 references are comments only; portable sysinfo(2) layout check (slice 3). |
 | `loopbacksubnet` | `accept`, `bind`, `close`, `connect`, `getsockname`, `listen`, `recvfrom`, `sendto`, `socket` | 8 | yes (rc=[0]) | — | network | keep | — |
 | `ltpcheckpoint` | `access`, `chmod`, `close`, `fork`, `ftruncate`, `futex`, `getpid`, `open`, `unlink`, `wait4` | 6 | yes (rc=[0]) | — | — | keep | — |
 | `ltpcheckpointexec` | `chmod`, `close`, `fork`, `ftruncate`, `futex`, `getpid`, `open`, `unlink`, `wait4` | 6 | yes (rc=[0]) | — | — | keep | — |
 | `lutimesym` | `close`, `lstat`, `open`, `stat`, `symlink`, `unlink`, `utimensat` | 6 | yes (rc=[0]) | — | — | keep | — |
 | `lxattr` | `close`, `lgetxattr`, `llistxattr`, `lremovexattr`, `lsetxattr`, `mkdir`, `open` | 6 | yes (rc=[0]) | — | — | keep | — |
-| `mailboxregs` | *(baseline)* | 2 | yes (rc=[0]) | — | — | keep | — |
+| `mailboxregs` | *(baseline)* | 2 | yes (rc=[0]) | — | aarch64 | keep | Arm64 code read: no-op on x86-64 (skipped_non_aarch64=true); on arm64 checks x1-x30 and sp across raw getppid svc #0 (slice 2). |
 | `manythreads` | `clone`, `futex`, `gettid` | 4 | yes (rc=[0]) | — | multi-thread | keep | — |
-| `mapfixed` | `close`, `fork`, `pipe`, `read`, `wait4` | 2 | yes (rc=[0]) | — | — | keep | — |
-| `mapfixedfork` | `fork`, `pipe`, `read`, `wait4` | 2 | yes (rc=[0]) | — | — | keep | — |
+| `mapfixed` | `close`, `fork`, `pipe`, `read`, `wait4` | 3 | yes (rc=[0]) | — | — | keep | Calls mmap(NULL, 4096, ..., MAP_SHARED\|MAP_ANONYMOUS); Mapped::Shared enters in slice 3 (SLICES.md). |
+| `mapfixedfork` | `fork`, `pipe`, `read`, `wait4` | 3 | yes (rc=[0]) | — | — | keep | Calls mmap(NULL, 4096, ..., MAP_SHARED\|MAP_ANONYMOUS); Mapped::Shared enters in slice 3 (SLICES.md). |
 | `maskfork` | `close`, `fork`, `pipe`, `read`, `rt_sigpending`, `tkill`, `wait4` | 5 | yes (rc=[0]) | — | — | keep | — |
 | `mcastjoingroup` | `close`, `setsockopt`, `socket` | 8 | yes (rc=[0]) | — | network | keep | — |
 | `mem` | `close`, `ftruncate`, `madvise`, `mlock`, `mremap`, `msync`, `munlock`, `open` | 6 | yes (rc=[0]) | — | — | keep | — |
@@ -328,7 +328,7 @@ Slice 1 answers only `write` and `exit_group` (`DESIGN.md` 7), so none of these 
 | `mmapanonreuse` | *(baseline)* | 2 | yes (rc=[0]) | — | — | keep | — |
 | `mmapcage` | *(baseline)* | 2 | yes (rc=[0]) | — | — | keep | — |
 | `mmapcluster` | `close`, `fcntl`, `fork`, `fstat`, `ftruncate`, `mkdir`, `open`, `pipe2`, `read`, `rt_sigreturn`, `wait4` | 6 | yes (rc=[0]) | — | /proc | keep | — |
-| `mmapdevzero` | `close`, `open` | 3 | yes (rc=[0]) | — | — | keep | — |
+| `mmapdevzero` | `close`, `open` | 6 | yes (rc=[0]) | — | — | keep | Opens /dev/zero; in slice 3 /dev/null is the only device (DESIGN.md 7). |
 | `mmapexecshared` | `close`, `open` | 6 | yes (rc=[0]) | — | — | keep | — |
 | `mmapfile` | `ftruncate`, `mkdir`, `msync`, `open` | 6 | yes (rc=[0]) | — | — | keep | — |
 | `mmapfileforkwriteback` | `close`, `fork`, `ftruncate`, `mkdir`, `open`, `pread64`, `unlink`, `wait4` | 6 | yes (rc=[0]) | — | — | keep | — |
@@ -339,7 +339,7 @@ Slice 1 answers only `write` and `exit_group` (`DESIGN.md` 7), so none of these 
 | `mmaprecl` | *(baseline)* | 2 | yes (rc=[0]) | — | — | keep | — |
 | `mmapreuse` | *(baseline)* | 2 | yes (rc=[0]) | — | — | keep | — |
 | `mmaptrimprotect` | `fork`, `madvise`, `wait4` | 3 | yes (rc=[0]) | — | — | keep | — |
-| `mmapv8align` | *(baseline)* | 3 | build failed | — | aarch64 | change | AArch64-only raw svc #0 probe for mmap alignment and MADV_DONTFORK (madvise enters in slice 3); build fails on x86-64. |
+| `mmapv8align` | *(baseline)* | 3 | build failed | — | aarch64 | change | Arm64 code read: raw svc #0 probe for mmap alignment and MADV_DONTFORK (madvise enters in slice 3); build fails on x86-64. |
 | `mmapzerofill` | *(baseline)* | 2 | yes (rc=[0]) | — | — | keep | — |
 | `mmsgmatrix` | `close`, `recvmmsg`, `sendmmsg`, `setitimer`, `socketpair` | 7 | yes (rc=[0]) | — | — | keep | — |
 | `mock_network_socket` | `close`, `dup`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`, `fcntl`, `read`, `select`, `sendto`, `shutdown`, `socket`, `socketpair` | 8 | yes (rc=[0]) | — | network | keep | — |
@@ -363,10 +363,10 @@ Slice 1 answers only `write` and `exit_group` (`DESIGN.md` 7), so none of these 
 | `multi_network_server` | `accept4`, `bind`, `clone`, `futex`, `gettid`, `listen`, `setsockopt`, `socket` | later | yes (rc=[-999]) | — | network, multi-thread, peer container (multi_network_client), multi-network compose harness | change | Times out listening on wildcard TCP waiting for a multi_network_client peer across bridge attachments. |
 | `namei_escape` | `close`, `lstat`, `mkdir`, `open`, `rmdir`, `stat`, `symlink`, `unlink` | 6 | yes (rc=[0]) | — | — | keep | — |
 | `nanosleeprem` | `nanosleep`, `rt_sigreturn`, `setitimer` | 5 | yes (rc=[0]) | — | — | keep | — |
-| `nativebrk` | *(baseline)* | 2 | yes (rc=[0]) | — | aarch64 | keep | aarch64-only probe |
+| `nativebrk` | *(baseline)* | 5 | yes (rc=[0]) | — | aarch64 | keep | Arm64 code read: on x86-64 prints requires aarch64; on arm64 catches SIGTRAP in a handler and returns (slice 5). |
 | `nativeetexecfork` | *(baseline)* | 2 | build failed | — | aarch64 | leave | Old carrick internal (biased DSR low-address ET_EXEC across fork, AArch64 adr inline asm); build fails on x86-64. |
 | `nativeprefixwrite` | `open` | 6 | yes (rc=[1]) | — | — | change | Opens four destination files under /out/ expecting a harness bind mount; without /out, open returns ENOENT (errno 2) and it exits 1. |
-| `nativex18` | *(baseline)* | 2 | yes (rc=[0]) | — | — | keep | — |
+| `nativex18` | *(baseline)* | 2 | yes (rc=[0]) | — | aarch64 | keep | Arm64 code read: no-op on x86-64 (aarch64_x18_not_applicable=true); on arm64 uses MAP_PRIVATE anonymous mmap and mprotect to check x18 (slice 2). |
 | `net` | `accept`, `bind`, `close`, `connect`, `fcntl`, `getsockname`, `getsockopt`, `listen`, `read`, `setsockopt`, `socket`, `socketpair`, `unlink` | later | yes (rc=[0]) | — | network | keep | — |
 | `netflagmatrix` | `accept`, `accept4`, `bind`, `close`, `connect`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`, `fcntl`, `getpid`, `getsockopt`, `listen`, `open`, `pipe`, `read`, `recvfrom`, `sendto`, `setsockopt`, `shutdown`, `socket`, `socketpair`, `unlink` | 8 | yes (rc=[0]) | — | network | keep | — |
 | `netifmcast` | `close`, `fcntl`, `fstat`, `ioctl`, `open`, `read`, `recvfrom`, `sendto`, `socket` | later | yes (rc=[0]) | — | /proc | keep | Opens AF_NETLINK (already later) alongside SIOCGIFINDEX and SIOCGIFNAME interface queries. |
@@ -376,7 +376,7 @@ Slice 1 answers only `write` and `exit_group` (`DESIGN.md` 7), so none of these 
 | `nicepriority` | `fork`, `getpriority`, `setpriority`, `wait4` | 7 | yes (rc=[0]) | — | — | keep | — |
 | `nofiledefault` | `prlimit64` | 2 | yes (rc=[0]) | — | — | keep | — |
 | `nsfsioctl` | `access`, `close`, `fork`, `fstat`, `ioctl`, `lstat`, `open`, `pipe`, `read`, `readlink`, `wait4` | later | yes (rc=[0]) | — | /proc | keep | Uses NS_GET_* ioctls on /proc/self/ns/*; namespace calls (unshare/setns) are in later. |
-| `nxwritableimage` | *(baseline)* | 2 | yes (rc=[0]) | — | aarch64 | keep | aarch64-only probe |
+| `nxwritableimage` | *(baseline)* | 5 | yes (rc=[0]) | — | aarch64 | keep | Arm64 code read: on x86-64 prints requires aarch64; on arm64 catches SIGSEGV/SIGBUS/SIGILL in a handler and returns, sleeps, and execves itself (slice 5). |
 | `oappendroundtrip` | `close`, `fcntl`, `lseek`, `mkdir`, `open`, `read` | 6 | yes (rc=[0]) | — | — | keep | — |
 | `odirectory` | `close`, `mkdir`, `open` | 6 | yes (rc=[0]) | — | — | keep | — |
 | `oomscoreadj` | `access`, `close`, `fcntl`, `fork`, `fstat`, `kill`, `lseek`, `open`, `pause`, `pipe`, `read`, `wait4` | 6 | yes (rc=[0]) | — | /proc | keep | — |
@@ -585,7 +585,7 @@ Slice 1 answers only `write` and `exit_group` (`DESIGN.md` 7), so none of these 
 | `symlinkfollow` | `chmod`, `close`, `fstat`, `lstat`, `mknod`, `open`, `stat`, `symlink`, `umask`, `unlink` | 6 | yes (rc=[0]) | — | — | keep | — |
 | `symlinkmknod` | `lstat`, `mkdir`, `mknod`, `rmdir`, `stat`, `symlink`, `umask`, `unlink` | 6 | yes (rc=[0]) | — | — | keep | — |
 | `syncfilerange` | `close`, `mkdir`, `open`, `pipe`, `sync_file_range`, `unlink` | 6 | yes (rc=[0]) | — | — | keep | — |
-| `syscallregpreserve` | *(baseline)* | 2 | yes (rc=[0]) | — | — | keep | — |
+| `syscallregpreserve` | *(baseline)* | 2 | yes (rc=[0]) | — | aarch64 | keep | Arm64 code read: no-op on x86-64 (aarch64_syscall_reg_probe_skipped=true); on arm64 checks x10/x12/x16/x18/nzcv/d0 across raw getpid svc #0 (slice 2). |
 | `sysinfo` | `capget`, `getcpu`, `getpid`, `getpriority`, `getrandom`, `gettid`, `prctl`, `prlimit64`, `sched_getaffinity`, `sched_yield`, `sysinfo`, `umask`, `uname` | 7 | yes (rc=[0]) | — | — | keep | Highest calls are capget and getpriority (slice 7); prctl(PR_SET_NAME/PR_GET_NAME) is slice 3 and getcpu is slice 4. |
 | `syslogstate` | `close`, `fcntl`, `fstat`, `open`, `read`, `setresuid`, `syslog` | later | yes (rc=[0]) | — | /proc | keep | — |
 | `sysvmsg` | `close`, `fcntl`, `fork`, `fstat`, `msgctl`, `msgget`, `msgrcv`, `msgsnd`, `open`, `read`, `wait4` | later | yes (rc=[0]) | — | /proc | keep | — |
@@ -626,8 +626,8 @@ Slice 1 answers only `write` and `exit_group` (`DESIGN.md` 7), so none of these 
 | `usernsisolation` | `close`, `fcntl`, `fork`, `fstat`, `open`, `read`, `unshare`, `wait4` | later | yes (rc=[0]) | — | /proc | keep | — |
 | `usernsmap` | `close`, `fcntl`, `fstat`, `open`, `read` | 5 | yes (rc=[0]) | — | /proc | keep | — |
 | `usernswrite` | `close`, `fcntl`, `fstat`, `open`, `read` | 6 | yes (rc=[0]) | — | /proc | keep | — |
-| `vdsogtod` | `gettimeofday` | 3 | yes (rc=[0]) | yes (rc=[0]) | dynamic libc (vDSO) | keep | Only calls gettimeofday (x86-64 __vdso_gettimeofday and __vdso_time), pairing with clock_gettime in slice 3. |
-| `vdsosymbols` | *(baseline)* | 2 | yes (rc=[0]) | yes (rc=[0]) | dynamic libc (vDSO) | keep | — |
+| `vdsogtod` | `gettimeofday` | later | yes (rc=[0]) | yes (rc=[0]) | dynamic libc (vDSO) | keep | No slice in DESIGN.md 7 builds a vDSO; without one it reports gettimeofday_resolved=false. |
+| `vdsosymbols` | *(baseline)* | later | yes (rc=[0]) | yes (rc=[0]) | dynamic libc (vDSO) | keep | No slice in DESIGN.md 7 builds a vDSO; checks whether a vDSO is present and what symbols it exports. |
 | `vforkexecthread` | `clock_nanosleep`, `clone`, `futex`, `gettid`, `nanosleep`, `wait4` | 5 | yes (rc=[0]) | — | multi-thread | keep | — |
 | `vforkpid` | `clone`, `getpid`, `kill`, `rt_sigreturn`, `wait4` | 5 | yes (rc=[0]) | — | — | keep | — |
 | `vforkvmshare` | `clone`, `wait4` | 4 | yes (rc=[0]) | — | — | keep | — |

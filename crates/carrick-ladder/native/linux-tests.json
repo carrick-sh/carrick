@@ -1610,7 +1610,7 @@
         "write": 1
       },
       "extra_calls": [],
-      "slice": "2",
+      "slice": "5",
       "slice_reasons": [
         "2: startup calls (DESIGN.md §7)"
       ],
@@ -1625,6 +1625,7 @@
       ],
       "action": "keep",
       "reason": "aarch64-only probe",
+      "note": "Arm64 code read: on x86-64 prints requires aarch64; on arm64 catches SIGSEGV/SIGBUS/SIGILL in a handler and returns, sleeps, and execves itself (slice 5).",
       "arm_only": true,
       "has_arm_code": true,
       "lines": 1,
@@ -2205,7 +2206,7 @@
         "write": 2
       },
       "extra_calls": [],
-      "slice": "2",
+      "slice": "later",
       "slice_reasons": [
         "2: startup calls (DESIGN.md §7)"
       ],
@@ -2229,7 +2230,7 @@
       "action": "change",
       "reason": "exits [1] under isolated static musl",
       "category": "linux",
-      "note": "Exits 1 under both static musl and dynamic glibc on x86-64 because it looks up arm64 vDSO names (__kernel_clock_gettime and __kernel_clock_getres).",
+      "note": "Deferred to later because no slice in DESIGN.md 7 builds a vDSO; exits 1 on x86-64 under musl and glibc because it looks up arm64 vDSO names (__kernel_clock_gettime and __kernel_clock_getres).",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 2,
@@ -2255,7 +2256,7 @@
         "write": 3
       },
       "extra_calls": [],
-      "slice": "2",
+      "slice": "later",
       "slice_reasons": [
         "2: startup calls (DESIGN.md §7)"
       ],
@@ -2279,7 +2280,7 @@
       "action": "change",
       "reason": "exits [1] under isolated static musl",
       "category": "linux",
-      "note": "Exits 1 under both static musl and dynamic glibc on x86-64 because it looks up the arm64 vDSO name __kernel_clock_gettime.",
+      "note": "Deferred to later because no slice in DESIGN.md 7 builds a vDSO; exits 1 on x86-64 under musl and glibc because it looks up the arm64 vDSO name __kernel_clock_gettime.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 3,
@@ -3722,7 +3723,7 @@
       ],
       "action": "change",
       "reason": "build failed: error: invalid instruction mnemonic 'mrs'",
-      "note": "AArch64-only (reads CTR_EL0/DCZID_EL0 via mrs, no extra syscalls beyond startup); build fails on x86-64.",
+      "note": "Arm64 code read: reads CTR_EL0/DCZID_EL0 via mrs, runs DC ZVA/CVAU/IC IVAU, no extra syscalls beyond startup (slice 2); build fails on x86-64.",
       "arm_only": false,
       "has_arm_code": true,
       "lines": 0,
@@ -4269,6 +4270,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Arm64 code read: places an svc #0 word as literal data behind a branch in .text on both arm64 and x86-64; calls only getpid beyond startup (slice 2).",
       "arm_only": false,
       "has_arm_code": true,
       "lines": 3,
@@ -9198,7 +9200,7 @@
       ],
       "action": "change",
       "reason": "build failed: error: invalid register `x0`: unknown register",
-      "note": "AArch64-only raw clone (svc #0) checking V0-V31/FPSR/FPCR across fork (slice 2); build fails on x86-64.",
+      "note": "Arm64 code read: raw clone (SIGCHLD, svc #0), pipe, write, read, wait4 checking V0/V20 across fork (slice 2); build fails on x86-64.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -9432,7 +9434,7 @@
         "sched_yield",
         "wait4"
       ],
-      "slice": "2",
+      "slice": "3",
       "slice_reasons": [
         "2: fork",
         "2: sched_yield",
@@ -9447,6 +9449,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Reads the clock via vDSO (hidden vDSO makes 35 clock_gettime calls), so it belongs in slice 3.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 6,
@@ -11206,7 +11209,7 @@
         "write": 1
       },
       "extra_calls": [],
-      "slice": "2",
+      "slice": "later",
       "slice_reasons": [
         "2: startup calls (DESIGN.md §7)"
       ],
@@ -11229,6 +11232,7 @@
       ],
       "action": "keep",
       "reason": "",
+      "note": "No slice in DESIGN.md 7 builds a vDSO; on x86-64 looks for an arm64 name and reports absent.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 1,
@@ -11254,7 +11258,7 @@
         "write": 1
       },
       "extra_calls": [],
-      "slice": "2",
+      "slice": "later",
       "slice_reasons": [
         "2: startup calls (DESIGN.md §7)"
       ],
@@ -11277,6 +11281,7 @@
       ],
       "action": "keep",
       "reason": "",
+      "note": "No slice in DESIGN.md 7 builds a vDSO; on x86-64 looks for an arm64 name and reports absent.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 1,
@@ -11302,7 +11307,7 @@
         "write": 1
       },
       "extra_calls": [],
-      "slice": "2",
+      "slice": "later",
       "slice_reasons": [
         "2: startup calls (DESIGN.md §7)"
       ],
@@ -11325,6 +11330,7 @@
       ],
       "action": "keep",
       "reason": "",
+      "note": "No slice in DESIGN.md 7 builds a vDSO; on x86-64 looks for an arm64 name and reports absent.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 1,
@@ -13715,6 +13721,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Arm64 code read: aarch64 references are comments only; portable sysinfo(2) layout check (slice 3).",
       "arm_only": false,
       "has_arm_code": true,
       "lines": 7,
@@ -14071,9 +14078,12 @@
       ],
       "diff_lines": [],
       "dynamic_run": null,
-      "needs": [],
+      "needs": [
+        "aarch64"
+      ],
       "action": "keep",
       "reason": "",
+      "note": "Arm64 code read: no-op on x86-64 (skipped_non_aarch64=true); on arm64 checks x1-x30 and sp across raw getppid svc #0 (slice 2).",
       "arm_only": false,
       "has_arm_code": true,
       "lines": 1,
@@ -14160,7 +14170,7 @@
         "read",
         "wait4"
       ],
-      "slice": "2",
+      "slice": "3",
       "slice_reasons": [
         "2: close",
         "2: fork",
@@ -14177,6 +14187,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Calls mmap(NULL, 4096, ..., MAP_SHARED|MAP_ANONYMOUS); Mapped::Shared enters in slice 3 (SLICES.md).",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 4,
@@ -14211,7 +14222,7 @@
         "read",
         "wait4"
       ],
-      "slice": "2",
+      "slice": "3",
       "slice_reasons": [
         "2: fork",
         "2: pipe",
@@ -14227,6 +14238,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Calls mmap(NULL, 4096, ..., MAP_SHARED|MAP_ANONYMOUS); Mapped::Shared enters in slice 3 (SLICES.md).",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 8,
@@ -15184,7 +15196,7 @@
         "close",
         "open"
       ],
-      "slice": "3",
+      "slice": "6",
       "slice_reasons": [
         "2: close",
         "3: open(read-only)"
@@ -15198,6 +15210,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Opens /dev/zero; in slice 3 /dev/null is the only device (DESIGN.md 7).",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 2,
@@ -15746,7 +15759,7 @@
       ],
       "action": "change",
       "reason": "build failed: error: invalid register `x0`: unknown register",
-      "note": "AArch64-only raw svc #0 probe for mmap alignment and MADV_DONTFORK (madvise enters in slice 3); build fails on x86-64.",
+      "note": "Arm64 code read: raw svc #0 probe for mmap alignment and MADV_DONTFORK (madvise enters in slice 3); build fails on x86-64.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -17060,7 +17073,7 @@
         "write": 1
       },
       "extra_calls": [],
-      "slice": "2",
+      "slice": "5",
       "slice_reasons": [
         "2: startup calls (DESIGN.md §7)"
       ],
@@ -17075,6 +17088,7 @@
       ],
       "action": "keep",
       "reason": "aarch64-only probe",
+      "note": "Arm64 code read: on x86-64 prints requires aarch64; on arm64 catches SIGTRAP in a handler and returns (slice 5).",
       "arm_only": true,
       "has_arm_code": true,
       "lines": 1,
@@ -17178,9 +17192,12 @@
       ],
       "diff_lines": [],
       "dynamic_run": null,
-      "needs": [],
+      "needs": [
+        "aarch64"
+      ],
       "action": "keep",
       "reason": "",
+      "note": "Arm64 code read: no-op on x86-64 (aarch64_x18_not_applicable=true); on arm64 uses MAP_PRIVATE anonymous mmap and mprotect to check x18 (slice 2).",
       "arm_only": false,
       "has_arm_code": true,
       "lines": 1,
@@ -17849,7 +17866,7 @@
         "write": 1
       },
       "extra_calls": [],
-      "slice": "2",
+      "slice": "5",
       "slice_reasons": [
         "2: startup calls (DESIGN.md §7)"
       ],
@@ -17864,6 +17881,7 @@
       ],
       "action": "keep",
       "reason": "aarch64-only probe",
+      "note": "Arm64 code read: on x86-64 prints requires aarch64; on arm64 catches SIGSEGV/SIGBUS/SIGILL in a handler and returns, sleeps, and execves itself (slice 5).",
       "arm_only": true,
       "has_arm_code": true,
       "lines": 1,
@@ -30742,9 +30760,12 @@
       ],
       "diff_lines": [],
       "dynamic_run": null,
-      "needs": [],
+      "needs": [
+        "aarch64"
+      ],
       "action": "keep",
       "reason": "",
+      "note": "Arm64 code read: no-op on x86-64 (aarch64_syscall_reg_probe_skipped=true); on arm64 checks x10/x12/x16/x18/nzcv/d0 across raw getpid svc #0 (slice 2).",
       "arm_only": false,
       "has_arm_code": true,
       "lines": 1,
@@ -33116,7 +33137,7 @@
       "extra_calls": [
         "gettimeofday"
       ],
-      "slice": "3",
+      "slice": "later",
       "slice_reasons": [
         "check by hand: unclassified syscall gettimeofday"
       ],
@@ -33139,7 +33160,7 @@
       ],
       "action": "keep",
       "reason": "",
-      "note": "Only calls gettimeofday (x86-64 __vdso_gettimeofday and __vdso_time), pairing with clock_gettime in slice 3.",
+      "note": "No slice in DESIGN.md 7 builds a vDSO; without one it reports gettimeofday_resolved=false.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 6,
@@ -33165,7 +33186,7 @@
         "write": 6
       },
       "extra_calls": [],
-      "slice": "2",
+      "slice": "later",
       "slice_reasons": [
         "2: startup calls (DESIGN.md §7)"
       ],
@@ -33188,6 +33209,7 @@
       ],
       "action": "keep",
       "reason": "",
+      "note": "No slice in DESIGN.md 7 builds a vDSO; checks whether a vDSO is present and what symbols it exports.",
       "arm_only": false,
       "has_arm_code": true,
       "lines": 6,
