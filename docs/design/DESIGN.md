@@ -287,6 +287,7 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 | `Arch::wake` | Visible to that CPU once the interrupt has come, and once it has taken WAKE out of `pending`, also if a bit was set already and no second interrupt was sent. It takes all bits with one `swap`, and only then looks at what they are for. arm64 keeps it with `dsb sy; isb` before the send. x86-64 lacks the fence that Intel's manual asks for: #4455 |
 | `Platform::nudge` | The same, for the CPU that the thread is on. If the thread has just come to another CPU, it sees the alert there before it goes back to its program |
 | `Platform::queue` | Visible to the thread when its `switch_away` returns |
+| `RawLock::hold` | Whoever takes the lock sees what everybody before them did inside it |
 | `Arch::enter_user` | With a bit in `pending` it returns `Pending`, and the program runs no instruction |
 | `Arch::publish_entries` | Every CPU's next look at a page table finds the entries that this CPU wrote before. A flush does this too |
 | `Flush::wait` | When it returns, no CPU reaches an old page, and everything that was written through an old entry is visible to the caller. Fork copies pages right after it |
@@ -342,7 +343,7 @@ What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe
 
 **Drain points:** before user mode, before every switch away, when idle, and in `breathe()`. Each handles host replies, granted objects, dead objects and the doorbell, until all are empty. Destructors run here too, so they never sleep. A long one does 512 pages and queues itself again.
 
-**What #4403 settled.** Its 25 scenarios for threads and 0.8's for objects hold in every order that loom tried, 5 of the first up to a limit, and all planted mistakes are caught. **But loom skipped orders (#4444),** so that is less than we once wrote here. `SLICES.md` 1.0g corrects loom and runs them all again. The rules that came out of it:
+**What #4403 settled.** Its 25 scenarios for threads and 0.8's for objects hold, and all planted mistakes are caught. **The published loom skipped orders (#4444),** so 1.0g corrected a copy and ran them all again. They hold in every order, except that a scenario with too many has a limit on forced switches beside it, from 2 to 5. Every mistake is caught within the limit. What loom doesn't try at all is in `third_party/loom/WHAT_WE_CHANGED.md`. The rules that came out of it:
 
 - *Each CPU's clock is a gate too.* A timer claims its thread under the clock's lock (`TimerL`, 85). Taking it off the queue first and claiming later makes a later wait time out.
 - *A futex requeue checks, wakes and moves in one hold of both gates,* and locks once when both words share a gate.
@@ -840,7 +841,7 @@ More than half of the new work is the Linux side. The census counts calls and no
 | | Guess | Evidence so far | If it fails |
 |---|---|---|---|
 | 1 | The Linux side needs no mechanism that this design lacks | The census: 165 calls and 42 paths, all placed in a slice | Stop and design it. No shim |
-| 2 | The one way to wait is right, for threads and for objects | #4403's and 0.8's scenarios hold in the orders that loom tried. It skipped some (#4444). Miri, 1.4 billion waits on the m4, the storms and 168 million sequences of operations don't rest on loom | Fix it before anything uses it. 1.0g runs every model again |
+| 2 | The one way to wait is right, for threads and for objects | #4403's and 0.8's scenarios hold in every order up to their limits, with a loom that skips none (#4444). Miri, 1.4 billion waits on the m4, the storms and 168 million sequences of operations don't rest on loom | Fix it before anything uses it |
 | 3 | One kernel lock lasts until slice 4, and contended sleeping locks are fast enough | On OS threads, trying briefly first came to 0.7 to 2 times `std` for a 1.7 µs hold, and 1.2 to 8 times for a very short one | Split the lock early, or add the offer (6.3) |
 | 4 | HVF runs code from a mapped file | KVM does, on bare metal | Read the image into RAM |
 | 5 | Fork with empty child tables is cheap enough | None | Fill the tables at fork |

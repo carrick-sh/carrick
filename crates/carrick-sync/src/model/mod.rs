@@ -2,7 +2,9 @@
 //! load may return. Each scenario runs with a lock for each gate, and with one lock under them all.
 //! Then each planted mistake must fail in the scenarios named for it.
 //!
-//! Large scenarios stop at the number of forced switches in their table. `MODEL_FULL=1` lifts that.
+//! A scenario with too many orders has a limit beside it: it tries every order with at most that many
+//! forced switches. Its planted mistakes must fail within that limit. `MODEL_LIMIT` sets another one:
+//! a number, or `all`.
 mod locks;
 mod objects;
 mod platform;
@@ -23,7 +25,7 @@ use std::{
     vec::Vec,
 };
 
-/// Its name, with many locks and with one, and how many forced switches the quick run allows.
+/// Its name, with many locks and with one, and its limit on forced switches.
 type Scenario = (&'static str, [fn(); 2], Option<usize>);
 fn scenario(name: &str) -> Scenario {
     let stops = threads::STOPS.iter().chain(objects::STOPS).map(|(s, _)| s);
@@ -89,12 +91,12 @@ fn child() {
     println!("\nORDERS {}", orders.load(SeqCst));
 }
 /// How many orders were explored, or what went wrong.
-fn explore(name: &str, one: bool, mistake: &str, bound: Option<usize>) -> Result<String, String> {
+fn explore(name: &str, one: bool, mistake: &str, limit: Option<usize>) -> Result<String, String> {
     let locks = if one { "one" } else { "many" };
-    let bound = bound.map_or("all".to_string(), |b| b.to_string());
+    let limit = limit.map_or("all".to_string(), |k| k.to_string());
     let out = Command::new(env::current_exe().unwrap())
         .args(["--ignored", "--exact", "model::child", "--nocapture"])
-        .env("MODEL", format!("{name}:{locks}:{mistake}:{bound}"))
+        .env("MODEL", format!("{name}:{locks}:{mistake}:{limit}"))
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -114,21 +116,25 @@ fn explore(name: &str, one: bool, mistake: &str, bound: Option<usize>) -> Result
 
 fn holds(name: &str, one: bool) {
     let start = Instant::now();
-    let full = env::var("MODEL_FULL").is_ok();
-    let bound = if full { None } else { scenario(name).2 };
-    let limit = bound.map_or("every order".to_string(), |b| {
-        format!("up to {b} forced switches")
+    let limit = match env::var("MODEL_LIMIT").as_deref() {
+        Ok("all") => None,
+        Ok(k) => Some(k.parse().expect("MODEL_LIMIT is a number, or `all`")),
+        Err(_) => scenario(name).2,
+    };
+    let which = limit.map_or("every order".to_string(), |k| {
+        format!("up to {k} forced switches")
     });
     let locks = if one { "one lock" } else { "many locks" };
-    match explore(name, one, "-", bound) {
+    match explore(name, one, "-", limit) {
         Ok(n) => println!(
-            "HOLDS {name}, {locks}: {n} orders, {limit}, {:.1?}",
+            "HOLDS {name}, {locks}: {n} orders, {which}, {:.1?}",
             start.elapsed()
         ),
         Err(e) => panic!("{name}, {locks}: {e}"),
     }
 }
-/// The fewest forced switches that show a mistake give the shortest story.
+/// The fewest forced switches that show a mistake give the shortest story. A scenario has to show it
+/// within its own limit.
 fn caught(mistake: &str, one: bool, scenarios: &[&str]) {
     for name in scenarios {
         let wrong = |k| match (explore(name, one, mistake, Some(k)), last_words(name)) {
@@ -136,9 +142,10 @@ fn caught(mistake: &str, one: bool, scenarios: &[&str]) {
             (Ok(_), Some(_)) => Some("the kernel didn't stop".to_string()),
             (r, _) => r.err(),
         };
-        let found = (0..=4).find_map(|k| Some((k, wrong(k)?)));
+        let limit = scenario(name).2.unwrap_or(4);
+        let found = (0..=limit).find_map(|k| Some((k, wrong(k)?)));
         let Some((k, why)) = found else {
-            panic!("SURVIVED: {mistake} in {name}")
+            panic!("SURVIVED: {mistake} in {name} with up to {limit} forced switches")
         };
         println!("CAUGHT {mistake} by {name} with {k} forced switches: {why}");
     }
