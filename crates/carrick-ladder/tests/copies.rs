@@ -3,20 +3,21 @@
 //! the kernel to another isn't counted.
 use carrick_arch::{Arch, Pages, Rights, UserVa};
 use carrick_cpu_x86::Regs;
-use carrick_guest_linux::{Arguments, LinuxRegs, Place, PlaceOrNull, arguments};
+use carrick_guest_linux::{Arguments, LinuxRegs, NotCopied, Place, PlaceOrNull, arguments};
 use carrick_kernel::{
     AllIdle, Cx, Exiting, Finding, Launch, Personality, Real, Roles, ThreadRole, Trouble, run,
 };
 use carrick_ladder::{
     alone::alone,
-    fake_cpu::{FakeCpu, Step},
+    fake_cpu::{FakeCpu, Host, Step},
+    hoard::{Free, Hoard},
     hosted::{CODE, EXITED, LEAVE, PAGE, Slow, boot_with, code, launch, stop},
     toy::{EXIT, TOY, Toy, ToyRegs, load_code},
 };
 use carrick_linux_abi::{Limit, Rlimit, Word};
-use carrick_mem::{AccessError, Mapped, NewMapping, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Mapped, NewMapping, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
-use carrick_wire::{Count, End, How, PersonalityName, StartError, bytes_of};
+use carrick_wire::{Count, End, How, News, PersonalityName, StartError, bytes_of};
 
 arguments! {
     /// Takes a record from one place to another.
@@ -26,6 +27,9 @@ arguments! {
 }
 const MOVE: u64 = 100;
 const CHANGE: u64 = 102;
+/// `MOVE`, while the program shares all its pages and somebody else has all the memory. It forgets how that went, as
+/// `clone` may.
+const MOVE_WITHOUT_MEMORY: u64 = 103;
 /// What `MOVE` answers to a bad place.
 const FAULT: u64 = 14;
 /// Copies nothing.
@@ -79,23 +83,23 @@ where
 }
 /// What a program has for us.
 const RECORD: [u64; 2] = [0x1111, 0x2222];
-fn moves<S: Sys>(cx: &mut Cx<'_, S>, args: MoveArgs) -> Result<(), AccessError> {
+fn moves<S: Sys>(cx: &mut Cx<'_, S>, args: MoveArgs) -> Result<(), NotCopied> {
     let (from, to) = (args.from.read(), args.to.read());
     let record = from.get(cx)?;
     assert_eq!(bytes_of(&record), bytes_of(&RECORD), "what came");
     to.put(cx, record)
 }
-fn changes<S: Sys>(cx: &mut Cx<'_, S>, args: ChangeArgs) -> Result<(), AccessError> {
+fn changes<S: Sys>(cx: &mut Cx<'_, S>, args: ChangeArgs) -> Result<(), NotCopied> {
     let at = args.at.read().expect("it isn't null");
     let (mut record, back) = at.get_to_change(cx)?;
     assert_eq!(Word::from(record.soft.0), args.was.read(), "what is there");
     record.soft = Limit(record.soft.0 + 1);
     back.put(cx, record)
 }
-fn answer(done: Result<(), AccessError>) -> u64 {
+fn answer(done: Result<(), NotCopied>) -> u64 {
     match done {
         Ok(()) => 0,
-        Err(AccessError::Fault { done: 0 }) => FAULT,
+        Err(NotCopied::Fault) => FAULT,
         Err(why) => unreachable!("{why:?}"),
     }
 }
@@ -111,16 +115,26 @@ where
             rsi: b,
             ..Regs::default()
         };
-        let (_, all) = LinuxRegs::call(&regs);
+        #[expect(clippy::disallowed_methods, reason = "this is the program's door here")]
+        let (_, all_args) = LinuxRegs::call(&regs);
         let answer = match call {
-            MOVE => answer(moves(cx, MoveArgs::of(all))),
-            CHANGE => answer(changes(cx, ChangeArgs::of(all))),
+            MOVE => answer(moves(cx, MoveArgs::of(all_args))),
+            CHANGE => answer(changes(cx, ChangeArgs::of(all_args))),
+            MOVE_WITHOUT_MEMORY => {
+                // So its first write to a page needs a new one.
+                let shared = cx.space.duplicate(&mut cx.at, &cx.me);
+                let _shared = shared.expect("there is memory yet");
+                let mut all = Hoard::<S>::new(&mut cx.at, RAM);
+                all.leave(&mut cx.at, Free::Apart(0), None, None);
+                let _ = moves(cx, MoveArgs::of(all_args));
+                0
+            }
             NOTHING => 0,
             EXIT => {
                 let (how, code) = (How::Exited, a as u32);
                 return cx.end_process(End { how, code });
             }
-            _ => unreachable!("it has four calls"),
+            _ => unreachable!("it has five calls"),
         };
         cx.regs().answer(answer)
     }
@@ -134,6 +148,41 @@ where
     fn ending(&self, _: &mut Exiting<'_, S>) {}
 }
 
+const RAM: u64 = 16 << 20;
+fn boots() -> Host {
+    boot_with(1, RAM, |record, cpu| {
+        run::<FakeCpu>(record, cpu, |kinds, at| {
+            let (toy, threads) = (Toy::new(|| ()), Pool::new::<Real<FakeCpu>>());
+            kinds.add(at, Mover { toy, threads })
+        })
+    })
+}
+/// A record goes to a page that the program shares, and there is no memory for one of its own. The program ends, though its call
+/// has forgotten what `put` said. The next one has memory again.
+#[test]
+fn a_place_without_memory_ends_the_program() {
+    alone("a_place_without_memory_ends_the_program", || {
+        let (mut host, mut slow) = (boots(), Slow::new(PAGE));
+        let from = CODE + 2 * Step::LEN;
+        let killed = News::Ended(End {
+            how: How::OutOfMemory,
+            code: 0,
+        });
+        for (job, call, end) in [(1, MOVE_WITHOUT_MEMORY, killed), (2, MOVE, EXITED)] {
+            let steps = code(&[Step::Call([call, from, ROOM]), LEAVE]);
+            launch(
+                &mut host,
+                job,
+                [0; 3],
+                &[&steps, bytes_of(&RECORD)].concat(),
+            );
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(slow.news.last(), Some(&(job, end)), "a page without memory");
+        }
+        stop(host)
+    })
+}
+
 /// Once out of the program and once back. The second time it's taken from where the first has put it.
 ///
 /// With a bad place to go to it has been taken out all the same. That is Linux's order: `prlimit64` has set the new limit
@@ -141,12 +190,7 @@ where
 #[test]
 fn a_record_is_copied_once() {
     alone("a_record_is_copied_once", || {
-        let mut host = boot_with(1, 64 << 20, |record, cpu| {
-            run::<FakeCpu>(record, cpu, |kinds, at| {
-                let (toy, threads) = (Toy::new(|| ()), Pool::new::<Real<FakeCpu>>());
-                kinds.add(at, Mover { toy, threads })
-            })
-        });
+        let mut host = boots();
         let mut slow = Slow::new(PAGE);
         let from = CODE + 3 * Step::LEN;
         let mut copies = |job, first, second| {

@@ -16,6 +16,9 @@ carrick_wire::mistakes! {
         "carrick-ladder every_listed_program_ran" says "not as on Linux"];
     /// A record is copied out of a program's memory a second time, and what was checked isn't what is used.
     ARecordIsFetchedTwice => ["carrick-ladder a_record_is_copied_once" says "copies for a record, twice"];
+    /// A page of a record has no memory, and the program goes on without it.
+    NobodyHearsOfNoMemory => ["carrick-ladder a_place_without_memory_ends_the_program"
+        says "a page without memory"];
     /// The bytes of a `write` are fetched from the program twice.
     APieceIsFetchedTwice => ["carrick-ladder on_carrick::a_write_copies_each_piece_once"
         says "copies for a write"];
