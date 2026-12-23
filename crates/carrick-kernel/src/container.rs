@@ -1,8 +1,8 @@
 //! Everything that one launch has started: its first process, and all that came from a fork in it.
-use crate::{Kill, Process, Thread, ThreadId};
+use crate::{AllIdle, Finding, Kill, Process, Thread, ThreadId};
 use carrick_mem::{Map, Pooled, Ref, Sys, Vacant};
-use carrick_sync::{At, ContainerL, Current, Drain, Ended, Gate, Level, State, Top, Until};
-use carrick_wire::End;
+use carrick_sync::{At, ContainerL, Current, Drain, Ended, Gate, State, Top, Until};
+use carrick_wire::{End, StartError, check, must, stop, wrong};
 
 /// Every process is in one, from before its first step until its very last act. A launch makes one, and a fork
 /// stays in its parent's. It ends with its first process, and then everybody else in it is killed.
@@ -12,15 +12,59 @@ use carrick_wire::End;
 pub struct Container<S: Sys> {
     pub(crate) census: Gate<Census<S>, ContainerL, S>,
 }
+/// So many processes are killed in one hold of the lock. Every other CPU may be waiting for that: for 16 µs if they
+/// all sleep, and for 0.6 ms if 2,000 of them go in one hold (KVM, a Ryzen 9 7950X3D). Fewer at once gain little.
+const AT_ONCE: usize = 16;
+
 impl<S: Sys> Container<S> {
-    /// Kills everybody in it, however many they are, in one hold of its lock. So nobody can fork out of it: a
-    /// child is in it by then and dies too, or its parent has been told, and [`commit`](crate::ForkReady::commit)
-    /// sees that. Whoever has ended by itself before keeps its own end.
+    /// Nobody is in it yet.
+    pub(crate) fn new() -> Self {
+        Container {
+            census: Gate::new(Census {
+                all: Map::new(),
+                first: First::Comes,
+                ended: None,
+            }),
+        }
+    }
+    /// Its first process, which will run from now on. If somebody has ended the container before that, there
+    /// never was one.
+    pub(crate) fn begin(
+        &self,
+        at: &mut At<'_, Top>,
+        place: Vacant<ThreadId, Ref<Process<S>>, S>,
+        thread: &Ref<Thread<S>>,
+    ) -> Result<(), StartError> {
+        self.census.with(at, |census, at| {
+            if census.ended.is_some() && !wrong!(StartsInWhatHasEnded) {
+                return Err(StartError::Killed);
+            }
+            census.add(at, place, thread);
+            Ok(())
+        })
+    }
+    /// Kills everybody in it, and returns once each has been told. Whoever has ended by itself before keeps its own
+    /// end.
     ///
-    /// Not under any lock of a process in it. When its first process ends, that one's last thread calls this
-    /// once it holds nothing.
-    pub fn end<H: Level>(&self, at: &mut At<'_, H>, why: Kill) {
-        self.census.with(at, |census, at| todo!("slice 2, F3"))
+    /// There may be thousands, so they go in portions, each in a hold of its own. Nobody can fork out of it
+    /// meanwhile, because it's marked first: a child is in it by then and dies too, or
+    /// [`commit`](crate::ForkReady::commit) sees the mark.
+    ///
+    /// Not under any lock: there is one under all of them, and the portions would be one long hold.
+    pub fn end(&self, at: &mut At<'_, Top>, why: Kill) {
+        let mut next = Some(ThreadId(0));
+        while let Some(from) = next {
+            next = self.census.with(at, |census, at| {
+                census.ended = census.ended.or(Some(why));
+                let mut from = from;
+                for _ in 0..AT_ONCE {
+                    let (number, process) = census.all.starting_at(&from)?;
+                    process.end(at, why);
+                    from = ThreadId(number.0 + 1)
+                }
+                Some(from)
+            })
+        }
     }
     /// Waits until the last process has left, and says how the first one ended. It's for others: a thread in here
     /// would wait for itself.
@@ -32,10 +76,64 @@ impl<S: Sys> Container<S> {
     ) -> Result<End, Ended> {
         self.census.wait(at, me, (), until)
     }
+    /// This process's last thread goes. If it was the first process, the rest is over too, and nothing starts in
+    /// here any more.
+    pub(crate) fn ends_with(&self, at: &mut At<'_, Top>, number: ThreadId) {
+        let first = self
+            .census
+            .with(at, |census, _| census.first == First::Is(number));
+        if first {
+            self.end(at, Kill::Asked)
+        }
+    }
+    /// The very last act of a process, which has closed with this `end`.
+    pub(crate) fn leave(&self, at: &mut At<'_, Top>, number: ThreadId, end: End) {
+        let gone = self.census.with(at, |census, _| {
+            if census.first == First::Is(number) {
+                census.first = First::Left(end)
+            }
+            census.all.remove(&number)
+        });
+        drop(must(gone, "a process leaves a container that it isn't in"))
+    }
+    /// Under a mistake: its launch hasn't come that far.
+    #[cfg(carrick_planted)]
+    pub(crate) fn has_nobody_yet(&self, at: &mut At<'_, Top>) -> bool {
+        self.census
+            .with(at, |census, _| census.first == First::Comes)
+    }
+    /// For the idle check: does everybody in here know that it has ended?
+    pub(crate) fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        let forgotten = self.census.with(&mut idle.at(), |census, at| {
+            census.ended?;
+            let mut next = census.all.starting_at(&ThreadId(0));
+            while let Some((number, process)) = next {
+                if process.is_open(at) {
+                    return Some(*number);
+                }
+                next = census.all.starting_at(&ThreadId(number.0 + 1))
+            }
+            None
+        });
+        let Some(number) = forgotten else {
+            return Ok(());
+        };
+        idle.report
+            .about(format_args!("the process of thread {}", number.0));
+        Err(Finding(
+            "a container has ended, and a process in it hasn't heard of it",
+        ))
+    }
+    /// For the idle check.
+    pub(crate) fn has(&self, at: &mut At<'_, Drain>, number: ThreadId) -> bool {
+        self.census
+            .with(at, |census, _| census.all.get(&number).is_some())
+    }
 }
 impl<S: Sys> Pooled for Container<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
-        todo!("slice 2, F3")
+        let empty = self.census.with(at, |census, _| census.is_empty());
+        check(empty, "a container went, and somebody is in it")
     }
 }
 
@@ -43,11 +141,17 @@ impl<S: Sys> Pooled for Container<S> {
 pub(crate) struct Census<S: Sys> {
     /// By the number of each one's first thread, which nobody gets twice.
     all: Map<ThreadId, Ref<Process<S>>, S>,
-    /// How the first process ended, once it has.
-    end: Option<End>,
+    first: First,
     /// Somebody has ended it. A launch looks here before it adds its first process, because the machine may have
-    /// stopped by then. A fork asks its parent, who is in here and has been told.
-    ended: bool,
+    /// stopped by then. A fork looks here too.
+    ended: Option<Kill>,
+}
+/// The process that the launch has made.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum First {
+    Comes,
+    Is(ThreadId),
+    Left(End),
 }
 impl<S: Sys> Census<S> {
     /// The process of `thread` is in here from now on, and the thread will run. Whoever ends the container then
@@ -61,7 +165,26 @@ impl<S: Sys> Census<S> {
         place: Vacant<ThreadId, Ref<Process<S>>, S>,
         thread: &Ref<Thread<S>>,
     ) {
-        todo!("slice 2, F3")
+        let program = must(thread.program.as_ref(), "a process begins with its thread");
+        let number = thread.id();
+        if self.first == First::Comes {
+            self.first = First::Is(number)
+        }
+        let twice = self.all.insert(place, number, program.process.clone());
+        check(twice.is_none(), "two processes have the same number");
+        program.process.gets(at, thread);
+        Thread::start(thread, at)
+    }
+    /// Somebody ends the container just now, and may not have come to this member yet. So it hears of that here.
+    pub(crate) fn tell(&self, at: &mut At<'_, ContainerL>, member: &Thread<S>) {
+        if let Some(why) = self.ended
+            && let Some(program) = &member.program
+        {
+            program.process.end(at, why)
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.all.starting_at(&ThreadId(0)).is_none()
     }
 }
 impl<S: Sys> State for Census<S> {
@@ -71,9 +194,12 @@ impl<S: Sys> State for Census<S> {
     type Got = End;
     const NAME: &'static str = "the last process of a container";
     fn ready(&self, (): &()) -> bool {
-        todo!("slice 2, F3")
+        matches!(self.first, First::Left(_)) && self.is_empty()
     }
     fn take(&mut self, (): &()) -> End {
-        todo!("slice 2, F3")
+        match self.first {
+            First::Left(end) => end,
+            First::Comes | First::Is(_) => stop("`ready` said so"),
+        }
     }
 }

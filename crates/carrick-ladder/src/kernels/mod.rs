@@ -3,6 +3,7 @@
 use carrick_bare::{CountRule, TestRule, TestSpec};
 
 mod code;
+mod family;
 mod idle_check;
 mod load;
 mod memory;
@@ -13,7 +14,12 @@ mod threads;
 
 /// `carrick-kernel` on a real CPU: `kernel/rows.rs`, started by `tests/kernel.rs` and `tests/kernel_*.rs`.
 pub const ROWS: &[TestSpec] = &joined::<{ all_of(OF_ROWS) }>(OF_ROWS);
-const OF_ROWS: &[&[TestSpec]] = &[threads::ROWS, programs::ROWS, idle_check::ROWS];
+const OF_ROWS: &[&[TestSpec]] = &[
+    threads::ROWS,
+    programs::ROWS,
+    idle_check::ROWS,
+    family::ROWS,
+];
 /// `carrick-mem` on a real CPU: `kernel/memory.rs`, started by `tests/{memory,space,shared,code,load}.rs`.
 pub const MEMORY: &[TestSpec] = &joined::<{ all_of(OF_MEMORY) }>(OF_MEMORY);
 const OF_MEMORY: &[&[TestSpec]] = &[

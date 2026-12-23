@@ -456,7 +456,7 @@ impl<A: Arch> Process<A> {
 }
 pub struct Container<A: Arch> { census: Gate<Census<A>, ContainerL> }  // slice 2: all that one launch has started
 impl<A: Arch> Container<A> {
-    pub fn end<H: Level>(&self, at: &mut At<H>, why: Kill);  // everybody in it, in one hold
+    pub fn end(&self, at: &mut At<Top>, why: Kill);  // everybody in it, in portions, and so under no lock
     pub fn empty(&self, at: &mut At<Top>, me: &Current, until: Until) -> Result<End, Ended>;  // how the first one ended
 }
 impl<A: Arch> Cx<'_, A> {
@@ -486,9 +486,9 @@ impl<A: Arch> Kernel<A> { pub fn launch(&'static self, at: &mut At<Top>, what: L
 - **How a thread goes:** `ThreadRole::ending`, which may touch user memory; drop its references; `retire`. The last one out lets go of the space together with its CPU, which frees a vfork parent, then runs `ProcessRole::ending`, which closes files and makes the zombie last. `leave` ends it.
 - **Nobody gives back the stack that they stand on.** Each thread holds one count on itself. When it leaves for good, it switches to the CPU's own stack. There the scheduler drops that count, and stack, thread and process go back. So `closed` can return a moment before the last stack is back. *(slice 1)*
 - **An exiting thread always clears its thread-id word.** It may use a small reserve of frames that nothing else can, so it never gives up and never waits for memory that only its own exit would free.
-- **Fork commits** unless the caller is being killed, its container is ending, or a signal was sent to its whole group meanwhile. `commit` looks for the kill, and a container that ends has killed everybody in it in one hold, so that is the same look. The personality looks for the signal itself, because the core doesn't know what an alert means. `commit` takes that look as a closure and runs it first, in the same hold, so nobody can forget it or look too late. A group sender marks each member under `FamilyL`. Other signals wait for the fork, as on Linux since 4.20.
+- **Fork commits** unless the caller is being killed, its container is ending, or a signal was sent to its whole group meanwhile. `commit` looks for the kill. A container that ends is marked first, and `commit` kills the caller if it finds the mark, so that is the same look. The personality looks for the signal itself, because the core doesn't know what an alert means. `commit` takes that look as a closure and runs it first, in the same hold, so nobody can forget it or look too late. A group sender marks each member under `FamilyL`. Other signals wait for the fork, as on Linux since 4.20.
 - **The child runs once the commit's caller has opened its last spinlock,** like a thread that was woken. So its family knows it before it does anything, and nobody can commit a child and forget to start it.
-- **A container ends with its first process,** and a job waits until it is empty. Nobody can fork out of one that ends: the child is in it by then, or the parent has been killed.
+- **A container ends with its first process,** and a job waits until it is empty. Nobody can fork out of one that ends: the child is in it by then, or the parent has been killed. Its members are killed in portions, because every other CPU may be waiting for the lock.
 
 ### 4.7 Personalities (`carrick-kernel`)
 

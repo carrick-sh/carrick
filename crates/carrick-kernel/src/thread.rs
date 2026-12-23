@@ -53,11 +53,16 @@ impl<S: Sys> Law for NotYet<S> {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> Pooled for Thread<S> {
-    fn last(&mut self, _: &mut At<'_, Drain>) {
+    fn last(&mut self, at: &mut At<'_, Drain>) {
         check(
             self.space.load(Relaxed).is_null(),
             "a thread went and kept its space",
         );
+        if let Some(stack) = (self.kernel.sched.unused_stack)(self.seat())
+            && !wrong!(UnusedStackIsLost)
+        {
+            S::memory().stacks.give(at, stack)
+        }
     }
 }
 impl<S: Sys> Thread<S> {
@@ -75,6 +80,14 @@ impl<S: Sys> Thread<S> {
             program,
             begin: Locked::new(NotYet(Some(begin))),
             space: S::Ptr::new(null_mut()),
+        }
+    }
+    /// Any CPU may run it from now on, once this one has opened its last spinlock. Can't fail, and is called once.
+    pub(crate) fn start<H: Level>(this: &Ref<Self>, at: &mut At<'_, H>) {
+        (this.kernel.sched.may_run)(this.clone());
+        if !wrong!(NewThreadIsntQueued) {
+            // SAFETY: `may_run` stops at the second call, and has just left the seat as a CPU wants it.
+            unsafe { this.word.begin(at) }
         }
     }
     pub fn id(&self) -> ThreadId {
@@ -225,20 +238,35 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// The program's vector state and its thread pointer. They are in the CPU while it's in the kernel, and not in
     /// [`regs`](Cx::regs).
     pub fn extra(&mut self, change: impl FnOnce(&mut <S::A as Arch>::Extra)) {
-        todo!("slice 2, F3")
+        let mut extra = Default::default();
+        S::A::save_extra(&mut extra);
+        change(&mut extra);
+        if !wrong!(ExtraIsOnlyLookedAt) {
+            S::A::load_extra(&extra)
+        }
     }
     /// Behind everybody who is ready. Returns at once if nobody is. It doesn't look for a kill, because whoever
-    /// goes back to its program does.
+    /// goes back to its program does. A thread that has been killed goes before all others, so it has its CPU again at
+    /// once. A loop that may last therefore needs [`breathe`](Cx::breathe).
     ///
     /// Not while the caller has a turn that others wait for, such as a flag in a gate that says who copies. The locks
     /// can't tell. Those others would wait for whatever program runs next, and that may compute for ever.
     pub fn give_way(&mut self) {
-        todo!("slice 2, F3")
+        (self.kernel().sched.give_way)(&mut self.at)
     }
     /// For long loops. A drain point, then [`give_way`](Cx::give_way), and then a look for a kill. So it's
     /// also not for anybody who has a turn that others wait for.
     pub fn breathe(&mut self) -> Result<(), Killed> {
-        todo!("slice 2, F3")
+        if !wrong!(LongLoopKeepsErrands) {
+            drain_here::<S>(&mut self.at.lend())
+        }
+        if !wrong!(LongLoopKeepsItsCpu) {
+            self.give_way()
+        }
+        if wrong!(LongLoopIsDeaf) {
+            return Ok(());
+        }
+        self.me.word().alive()
     }
     /// The program runs, and whatever stops it is seen to, until its process has ended.
     fn run(&mut self) {
@@ -344,12 +372,8 @@ impl<'a, S: Sys> Cx<'a, S> {
         let mut exiting = Exiting { at, me, thread };
         program.role.ending(&mut exiting);
         let Exiting { mut at, .. } = exiting;
-        // What it has dropped ends now. So a pipe's last writer goes before the process's role ends.
-        if !wrong!(ThreadsErrandsWait) {
-            drain_here::<S>(&mut at.lend())
-        }
         space.leave(thread, &mut at);
-        program.process.last_out(at);
+        program.process.last_out(at, thread.id());
     }
 }
 

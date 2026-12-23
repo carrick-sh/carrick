@@ -38,11 +38,14 @@ carrick_wire::mistakes! {
     /// There is no memory for a thread, and the stack that was for it is lost.
     LaunchLosesItsStack => ["carrick-ladder a_launch_without_memory"
         says "STACK: the threads don't have the stacks that are out"];
+    /// There is no thread for a new process after all, or it may not run. The stack that it had is lost.
+    UnusedStackIsLost => ["carrick-ladder a_stop_before_a_child_has_a_thread"
+        says "STACK: the threads don't have the stacks that are out"];
     /// A thread is made, and never comes into the run queue.
     NewThreadIsntQueued => ["carrick-ladder a_thread_is_whole_on_the_next_cpu"
         says "a thread could run, and nobody has queued it"];
-    /// What a thread's role has dropped is still there when its process's role ends.
-    ThreadsErrandsWait => ["carrick-ladder a_process_ends_in_order" says "left: 1324"];
+    /// What a thread's role has dropped is still there when its process's role ends, and so is the program's memory.
+    ThreadsErrandsWait => ["carrick-ladder a_process_ends_in_order" says "left: 13924"];
     /// A process is over, and its space isn't.
     ProcessKeepsItsSpace => ["carrick-ladder a_process_ends_in_order" says "left: 12394"];
     /// The CPU that a process has left still has its space.
@@ -251,8 +254,23 @@ carrick_wire::mistakes! {
     KilledWriterKeepsTheRoom => ["carrick-ladder a_killed_writer_leaves_its_room"
         says "the child never got its turn"];
     /// A thread waits for a CPU, and the program that an interrupt has stopped goes on.
-    ProgramKeepsItsCpu => ["carrick-ladder a_command_gets_a_cpu"
-        says "the kernel sleeps, and wants no command"];
+    ProgramKeepsItsCpu => [
+        "carrick-ladder a_command_gets_a_cpu"
+            says "the kernel sleeps, and wants no command",
+        "carrick-ladder who_gives_way_goes_last"
+            says "they ran in this order"];
+    /// A long loop in the kernel never lets anybody else have its CPU.
+    LongLoopKeepsItsCpu => ["carrick-ladder a_long_loop_breathes"
+        says "nobody else has had this CPU"];
+    /// What it drops stays on this CPU's list until it's over.
+    LongLoopKeepsErrands => ["carrick-ladder a_long_loop_breathes"
+        says "what the loop has dropped is still there"];
+    /// It goes on although its program has been killed.
+    LongLoopIsDeaf => ["carrick-ladder a_long_loop_breathes"
+        says "the loop of a killed program goes on"];
+    /// A personality changes its program's thread pointer, and the CPU never hears of it.
+    ExtraIsOnlyLookedAt => ["carrick-ladder a_personality_changes_a_thread_pointer"
+        says "how the program with another thread pointer left"];
     /// An interrupt comes for a CPU, and a thread that didn't sleep after all goes on there. Nobody remembers the
     /// interrupt.
     WhoGoesOnForgetsTheOthers => ["carrick-ladder a_command_comes_as_a_wait_ends"
@@ -338,9 +356,9 @@ carrick_wire::mistakes! {
     /// `Stop` ends every program first, and one that comes just after that still starts.
     ClosesAfterTheWalk => ["carrick-ladder a_child_comes_while_programs_are_ended"
         says "LEAVE: the machine is over, and a program isn't"];
-    /// A process is ended before it has a thread, and then the thread comes and never hears of it.
-    JoinsWhatHasEnded => ["carrick-ladder a_stop_before_a_child_has_a_thread"
-        says "a process ends, and its thread hasn't heard of it"];
+    /// A container is ended before anybody is in it, and then its first process comes and never hears of it.
+    StartsInWhatHasEnded => ["carrick-ladder a_stop_before_a_child_has_a_thread"
+        says "a container has ended, and a process in it hasn't heard of it"];
     /// Whoever asks for random bytes leaves the key as it was, so the next one gets the same bytes.
     EverybodyGetsTheSame => ["carrick-ladder on_carrick::every_program_gets_random_bytes_of_its_own"
         says "two are the same"];
