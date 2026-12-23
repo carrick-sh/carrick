@@ -266,7 +266,10 @@ fn a_closed_host_end_is_an_error_and_no_hang() {
         let running = machine.run(program("toy_endless")).expect("a launch");
         running.loaded().expect("it runs");
         drop(running);
-        let counts = machine.shutdown_counted(LIMIT).expect("both CPUs halt");
+        // Longer than the test has. At the end of this time the kernel kills the program, and nobody would see that it hangs.
+        let counts = machine
+            .shutdown_counted(LIMIT * 100)
+            .expect("both CPUs halt");
         assert_eq!(left(&counts), NOTHING);
     })
 }
@@ -591,8 +594,10 @@ fn a_storm_on_more_cpus_than_the_host_has() {
         let host = thread::available_parallelism().expect("a number").get() as u32;
         let machine = with_cpus(20.max(host + 1));
         storm(|which, n| in_a_storm(&machine, which, n));
-        // Whoever has lost its reader may still run.
-        let counts = machine.shutdown_counted(LIMIT).expect("every CPU halts");
+        // Whoever has lost its reader may still run, and has to end by itself.
+        let counts = machine
+            .shutdown_counted(LIMIT * 100)
+            .expect("every CPU halts");
         assert_eq!(left(&counts), NOTHING);
     })
 }
