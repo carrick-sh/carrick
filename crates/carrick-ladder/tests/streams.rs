@@ -158,6 +158,47 @@ fn writes_share_a_send() {
         stop(host)
     })
 }
+/// The host has the first line and hasn't answered yet, and the program writes another one. The host finds that one
+/// too, so the kernel doesn't ask for it again.
+#[test]
+fn what_comes_meanwhile_needs_no_request() {
+    alone("what_comes_meanwhile_needs_no_request", || {
+        let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
+        host.hold(HERE);
+        host.hold(THERE);
+        let code = code(&[
+            write(CODE, 100),
+            Step::Load(HERE),
+            write(CODE, 50),
+            Step::Load(THERE),
+            LEAVE,
+        ]);
+        launch(&mut host, 1, [0, 1, 0], &code);
+        let is_send = |_: &Slow, asked: &Request| matches!(asked, Request::Send { .. });
+        let mut sends = slow.keep(&mut host, is_send);
+        let send = sends.pop().expect("the first line");
+        only_one_is_at(&host, HERE);
+        let mut all = host.waiting(&send, 0);
+        assert!(
+            host.waiting(&send, 100).is_empty(),
+            "there is only one line yet"
+        );
+        host.let_go(HERE);
+        assert!(host.next_request().is_none(), "one request at a time");
+        only_one_is_at(&host, THERE);
+        all.extend(host.waiting(&send, 100));
+        let page = page(&code);
+        let both = [&page[..100], &page[..50]].concat();
+        assert!(all == both, "it doesn't find the second line");
+
+        host.answer(send, took(150));
+        host.let_go(THERE);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.sent, 0, "it asks for what the host has");
+        assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)]);
+        stop(host)
+    })
+}
 /// As much as a pipe of Linux holds: pipe(7).
 const ROOM: usize = 16 * PAGE;
 /// The host takes nothing yet, and the program goes on until the stream is full. Then it waits, and all of that goes
@@ -252,8 +293,8 @@ fn a_stream_in_memory_that_is_all_in_pieces() {
             slow.serve(&mut host, |_, _| ());
             slow.take(&mut host, open);
             slow.serve(&mut host, |_, request| {
-                if let Request::Send { from, .. } = request {
-                    assert!(from.len as usize <= PAGE, "more than its buffer: {from:?}")
+                if let Request::Send { ring, .. } = request {
+                    assert!(ring.len as usize <= PAGE, "more than its buffer: {ring:?}")
                 }
             });
             assert_eq!(slow.news, [(job, News::Loaded), (job, EXITED)]);
@@ -458,7 +499,7 @@ fn lie(which: fn(&Request) -> bool, answer: Reply) {
     launch(&mut host, 1, [0, 1, 0], &code(&[write(CODE, 100), LEAVE]));
     while let Some(asked) = host.next_request() {
         let lies = which(&asked.request);
-        let reply = if lies { answer } else { right(&asked.request) };
+        let reply = if lies { answer } else { right(&host, &asked) };
         host.answer(asked, reply)
     }
 }
@@ -666,7 +707,7 @@ fn in_any_order(mut host: Host) {
             continue;
         }
         let asked = kept.swap_remove(dice.below(kept.len()));
-        let mut reply = right(&asked.request);
+        let mut reply = DONE;
         match asked.request {
             Request::Open { stream, offer } => {
                 if dice.below(6) == 0 {
@@ -681,15 +722,25 @@ fn in_any_order(mut host: Host) {
                     open.insert(stream.0, new);
                 }
             }
-            Request::Send { stream, from } => {
+            Request::Send { stream, .. } => {
                 let out = open.get_mut(&stream.0).expect("it's open");
-                out.closed = dice.below(20) == 0;
-                let mut bytes = host.bytes(from);
-                let (least, all) = (usize::from(!out.closed), bytes.len());
-                let some = least + dice.below(all + 1 - least);
-                bytes.truncate([least, some, least.max(all - 1), all][dice.below(4)]);
-                out.bytes.extend(&bytes);
-                reply = took(bytes.len());
+                let mut taken = 0;
+                // Often it looks again, and there may be more.
+                loop {
+                    let mut bytes = host.waiting(&asked, taken);
+                    let all = bytes.len();
+                    out.closed = dice.below(20) == 0;
+                    let least = usize::from(!out.closed && taken == 0);
+                    let some = least + dice.below(all + 1 - least);
+                    let most = all.saturating_sub(1).max(least);
+                    bytes.truncate([least, some, most, all][dice.below(4)]);
+                    out.bytes.extend(&bytes);
+                    taken += bytes.len();
+                    if out.closed || dice.below(2) == 0 {
+                        break;
+                    }
+                }
+                reply = took(taken);
                 reply.error = out.closed.then_some(HostError::Closed)
             }
             Request::Close { stream } => {

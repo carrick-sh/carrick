@@ -139,6 +139,15 @@ impl Host {
         from.copy_to(&mut to);
         to
     }
+    /// What a `Send` has for the host now, behind the bytes that it took already. The program may write more meanwhile.
+    pub fn waiting(&self, send: &Asked, taken: usize) -> Vec<u8> {
+        let Request::Send { ring, first, .. } = send.request else {
+            panic!("it sends nothing: {send:?}")
+        };
+        let slot = self.machine.slot(send.slot);
+        let piece = slot.waiting(ring, first + taken as u64);
+        self.bytes(piece.expect("no more than the ring holds"))
+    }
     /// How often a CPU has rung for the host.
     pub fn bells(&self) -> u64 {
         self.machine.power().inbox.bells

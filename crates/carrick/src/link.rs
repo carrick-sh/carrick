@@ -8,7 +8,7 @@
 //! streams and offers. What no correct kernel can send stops the machine (`DESIGN.md` 4.8).
 use crate::{
     backend::Vm,
-    jobs::{Board, Sent, TAKEN},
+    jobs::{Board, TAKEN},
     lock,
 };
 use carrick_machine::{
@@ -157,19 +157,14 @@ impl Link {
                 Err(why) => Err(why),
             },
             Request::Recv { stream, into } => wire.bytes(into).and_then(|_| board.recv(stream)),
-            Request::Send { stream, from } => {
-                match (wire.bytes(from)).and_then(|from| board.send(stream, from)) {
-                    Ok(Sent::Here(done, _sending)) => {
-                        reply.send(done);
-                        return Ok(());
-                    }
-                    Ok(Sent::There(way, from)) => {
-                        way.send(from, reply);
-                        return Ok(());
-                    }
-                    Err(why) => Err(why),
-                }
-            }
+            Request::Send {
+                stream,
+                ring,
+                first,
+            } => match wire.has_bytes(slot, ring, first) {
+                Ok(()) => return board.send(stream, Batch::new(ring, first, reply)),
+                Err(why) => Err(why),
+            },
             Request::Report { job, news } => board.report(job, news),
         };
         match done {
@@ -283,6 +278,15 @@ impl Wire {
                 let Span { at, len } = span;
                 Err(format!("names {len} bytes at {:#x}, outside RAM", at.0))
             }
+        }
+    }
+    /// Whether a `Send` makes sense. No correct kernel sends one before it has something.
+    fn has_bytes(&self, slot: SlotId, ring: Span, first: u64) -> Result<(), String> {
+        self.bytes(ring)?;
+        match self.slot(slot).waiting(ring, first) {
+            Ok(Span { len: 1.., .. }) => Ok(()),
+            Ok(_) => Err("sends no bytes at all".into()),
+            Err(BadSlot) => Err("sends more bytes than its ring holds".into()),
         }
     }
     /// Nobody runs code from the slots or the rings, so [`GuestRam::wrote`] needn't hear of these writes.
@@ -400,11 +404,73 @@ impl Drop for ReplyTo {
     }
 }
 
-#[cfg(test)]
-impl GuestBuf {
-    /// Without a machine around it.
-    pub fn of(ram: Arc<GuestRam>, span: Span) -> GuestBuf {
-        GuestBuf { ram, span }
+/// What a stream has for us, and the right to say once how much of it we took.
+///
+/// ```text
+/// while let Some(piece) = batch.next() { batch.took(piece.len(), what became of it) }
+/// batch.answer()
+/// ```
+/// The program writes on meanwhile, so each look may find more. After an answer, the kernel would have to ask again
+/// for that: with an interrupt for one side and an exit for the other (#4570).
+pub(crate) struct Batch {
+    ring: Span,
+    /// The first byte that we hadn't taken when the kernel asked.
+    first: u64,
+    /// And how many since then.
+    taken: u64,
+    /// Why there will be no more.
+    error: Option<HostError>,
+    /// Whoever takes them had no room for all.
+    full: bool,
+    reply: ReplyTo,
+}
+impl Batch {
+    fn new(ring: Span, first: u64, reply: ReplyTo) -> Batch {
+        Batch {
+            ring,
+            first,
+            taken: 0,
+            error: None,
+            full: false,
+            reply,
+        }
+    }
+    /// What lies there behind all that we took. None once it's time to answer: a program that waits for room gets it
+    /// only with the answer, so half a ring is enough.
+    pub fn next(&self) -> Option<GuestBuf> {
+        let half = self.taken.saturating_mul(2) > self.ring.len.into();
+        let enough = half && !wrong!(ABatchNeverEnds) || self.has_some() && wrong!(LooksOnlyOnce);
+        if self.error.is_some() || self.full || enough {
+            return None;
+        }
+        let ReplyTo { wire, slot, .. } = &self.reply;
+        let from = self.first.wrapping_add(self.taken);
+        let piece = wire.slot(*slot).waiting(self.ring, from).ok()?;
+        (piece.len > 0).then(|| wire.bytes(piece).ok()).flatten()
+    }
+    /// What became of the last piece, which had so many bytes.
+    pub fn took(&mut self, all: u32, done: Reply) {
+        self.taken = self.taken.saturating_add(done.count);
+        self.error = done.error;
+        self.full = done.count < all.into();
+    }
+    pub fn has_some(&self) -> bool {
+        self.taken > 0
+    }
+    pub fn answer(self) {
+        self.reply.send(Reply {
+            count: self.taken,
+            error: self.error,
+        })
+    }
+    /// Nobody takes any more of it.
+    pub fn refuse(mut self, why: HostError) {
+        self.error = Some(why);
+        self.answer()
+    }
+    /// For whoever finds that it makes no sense.
+    pub fn into_reply(self) -> ReplyTo {
+        self.reply
     }
 }
 /// The bytes of a request. They are in RAM, which stays for as long as this does.
@@ -511,13 +577,31 @@ pub(crate) mod fake {
                 },
             }
         }
-        /// These bytes, somewhere in guest memory.
-        pub fn bytes(&self, at: u64, bytes: &[u8]) -> GuestBuf {
-            let at = Gpa(RAM_BASE.0 + BYTES as u64 + at);
-            let len = bytes.len() as u32;
-            let there = self.0.bytes(Span { at, len }).unwrap();
-            there.fill([bytes, &[]]).unwrap();
-            there
+        /// A stream that sends with this slot, and has a ring of so many bytes. Nothing is in there.
+        pub fn ring(&self, slot: u32, len: usize) -> FakeStream<'_> {
+            let ring = Span {
+                at: Gpa(RAM_BASE.0 + BYTES as u64 + (u64::from(slot) << 20)),
+                len: len as u32,
+            };
+            FakeStream {
+                kernel: self,
+                slot,
+                ring,
+                written: 0,
+            }
+        }
+        /// Asks us to take these bytes. They fill their ring.
+        pub fn sends(&self, slot: u32, bytes: &[u8]) -> Batch {
+            let mut stream = self.ring(slot, bytes.len());
+            stream.write(bytes);
+            stream.send(0)
+        }
+        /// Asks us to take three bytes. They lie at the end of their ring and at its start.
+        pub fn sends_around(&self, slot: u32, bytes: [u8; 3]) -> Batch {
+            let mut stream = self.ring(slot, 4);
+            stream.write(b"go");
+            stream.write(&bytes);
+            stream.send(2)
         }
         pub fn ram(&self) -> std::sync::Weak<GuestRam> {
             Arc::downgrade(&self.0.ram)
@@ -542,15 +626,95 @@ pub(crate) mod fake {
             }
         }
     }
+
+    /// One of its streams, and the program that writes into it.
+    pub struct FakeStream<'a> {
+        kernel: &'a Kernel,
+        slot: u32,
+        ring: Span,
+        written: u64,
+    }
+    impl FakeStream<'_> {
+        /// Around the end of the ring too, and whatever lies there.
+        pub fn write(&mut self, mut bytes: &[u8]) {
+            while !bytes.is_empty() {
+                let piece = self.ring.piece(self.written, bytes.len() as u64);
+                let (some, more) = bytes.split_at(piece.len as usize);
+                let place = self.kernel.0.bytes(piece).unwrap();
+                place.fill([some, &[]]).unwrap();
+                self.written += some.len() as u64;
+                bytes = more;
+            }
+            self.kernel.0.slot(SlotId(self.slot)).wrote(self.written)
+        }
+        pub fn send(&self, first: u64) -> Batch {
+            Batch::new(self.ring, first, self.kernel.reply_to(self.slot))
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
-    use super::{fake::wire, *};
+    use super::{
+        fake::{Kernel, wire},
+        *,
+    };
+    use crate::reactor::went;
     use std::{
         array,
         sync::{Barrier, atomic::Ordering::SeqCst},
         thread,
     };
+
+    /// The program writes its second line while the host is busy with the first one, and the third while it is with
+    /// the second. None of them waits for the next, and all of them need one answer.
+    #[test]
+    fn what_comes_meanwhile_needs_no_request() {
+        let kernel = Kernel::new();
+        let mut stream = kernel.ring(1, 64);
+        let mut lines = [&b"one "[..], b"two ", b"three"].into_iter();
+        stream.write(lines.next().unwrap());
+        let (mut batch, mut all) = (stream.send(0), Vec::new());
+        while let Some(piece) = batch.next() {
+            piece.append_to(&mut all, usize::MAX).unwrap();
+            if let Some(line) = lines.next() {
+                stream.write(line);
+            }
+            batch.took(piece.len(), went(Ok(piece.len() as usize)));
+        }
+        assert_eq!(all, b"one two three");
+        batch.answer();
+        assert_eq!(kernel.hears(), (1, 13, None));
+        assert_eq!(kernel.hears_within(Duration::ZERO), None, "one is enough");
+    }
+    /// A program that waits for room gets none before the answer. So there is one, though more and more comes.
+    #[test]
+    fn a_batch_ends_after_half_a_ring() {
+        let kernel = Kernel::new();
+        let mut stream = kernel.ring(1, 16);
+        stream.write(b"four");
+        let (mut batch, mut pieces) = (stream.send(0), 0);
+        while let Some(piece) = batch.next() {
+            assert!(pieces < 100, "the program never gets any room");
+            pieces += 1;
+            stream.write(b"four");
+            batch.took(piece.len(), went(Ok(4)));
+        }
+        batch.answer();
+        assert_eq!(kernel.hears(), (1, 12, None));
+    }
+    /// Whoever takes it has no room for more, or never will. So nobody looks for more.
+    #[test]
+    fn a_batch_ends_with_what_was_refused() {
+        let kernel = Kernel::new();
+        for (slot, count, error) in [(1, 2, None), (2, 4, Some(HostError::Closed))] {
+            let mut batch = kernel.sends(slot, b"four");
+            let piece = batch.next().unwrap();
+            batch.took(piece.len(), Reply { count, error });
+            assert!(batch.next().is_none());
+            batch.answer();
+            assert_eq!(kernel.hears(), (slot, count, error));
+        }
+    }
 
     #[test]
     fn each_answer_comes_once_and_whole() {

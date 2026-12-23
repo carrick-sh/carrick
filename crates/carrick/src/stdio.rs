@@ -9,7 +9,7 @@
 //! ```
 //! The thread writes from a copy. So once a request is cut, a write that hangs holds nothing of the machine.
 use crate::{
-    link::{GuestBuf, ReplyTo},
+    link::{Batch, GuestBuf, ReplyTo},
     lock,
     reactor::{refused, until_ready, went, write_some},
     threads,
@@ -95,29 +95,27 @@ pub(crate) struct Desk {
 #[derive(Default)]
 struct Now {
     line: VecDeque<Errand>,
-    /// Who hears about the write that the thread is in. Nobody any more, if it was cut.
-    writing: Option<ReplyTo>,
+    /// What the thread writes. Nothing any more, if it was cut.
+    writing: Option<Batch>,
     /// The thread is in a write, whoever hears of it.
     busy: bool,
     /// From now on, nothing is written any more.
     cut: bool,
     over: bool,
 }
-struct Errand {
-    /// Without them, the kernel uses this stream no more.
-    write: Option<(Arc<File>, GuestBuf)>,
-    reply: ReplyTo,
+enum Errand {
+    Send(Arc<File>, Batch),
+    /// The kernel uses this stream no more.
+    Close(ReplyTo),
 }
 
 impl Desk {
-    pub fn send(&self, to: Arc<File>, from: GuestBuf, reply: ReplyTo) {
-        let write = Some((to, from));
-        self.put(Errand { write, reply });
+    pub fn send(&self, to: Arc<File>, batch: Batch) {
+        self.put(Errand::Send(to, batch));
     }
     /// The answer comes after those to all that was sent before.
     pub fn close(&self, reply: ReplyTo) {
-        let write = None;
-        self.put(Errand { write, reply });
+        self.put(Errand::Close(reply));
     }
     fn put(&self, errand: Errand) {
         let mut now = lock(&self.now);
@@ -137,49 +135,56 @@ impl Desk {
             (take(&mut now.line), now.writing.take())
         };
         match writing {
-            Some(reply) if wrong!(CutWaitsForTheWrite) => lock(&self.now).writing = Some(reply),
-            Some(reply) => reply.send(refused(HostError::Closed)),
+            Some(batch) if wrong!(CutWaitsForTheWrite) => lock(&self.now).writing = Some(batch),
+            Some(batch) => batch.refuse(HostError::Closed),
             None => {}
         }
         line.into_iter().for_each(Errand::cut);
     }
     fn run(&self) {
         let mut bytes = Vec::new();
-        while let Some((to, from)) = self.next() {
-            self.write(&to, from, &mut bytes);
+        while let Some(to) = self.next() {
+            while let Some(piece) = self.piece() {
+                self.write(&to, piece, &mut bytes);
+            }
+            let mut now = lock(&self.now);
+            now.busy = false;
+            let batch = now.writing.take();
+            drop(now);
+            if let Some(batch) = batch {
+                batch.answer();
+            }
         }
     }
-    fn write(&self, to: &File, from: GuestBuf, bytes: &mut Vec<u8>) {
-        let copied = from.copy_to(bytes);
+    /// What to write next. None if it's time to answer, or if somebody has.
+    fn piece(&self) -> Option<GuestBuf> {
+        lock(&self.now).writing.as_ref().and_then(Batch::next)
+    }
+    fn write(&self, to: &File, piece: GuestBuf, bytes: &mut Vec<u8>) {
+        let all = piece.len();
+        let copied = piece.copy_to(bytes);
         // It has all of the guest's memory with it, and the write may hang for ever.
-        let _kept = wrong!(AHangKeepsTheMemory).then_some(from);
-        let done = match copied {
-            // If it was cut before the copy, these may be somebody else's bytes.
-            Ok(()) if lock(&self.now).writing.is_none() && !wrong!(WritesWhatWasCut) => Ok(0),
-            Ok(()) => write(to, bytes),
-            Err(why) => Err(why),
-        };
-        let mut now = lock(&self.now);
-        now.busy = false;
-        let reply = now.writing.take();
-        drop(now);
-        if let Some(reply) = reply {
-            reply.send(went(done));
+        let _kept = wrong!(AHangKeepsTheMemory).then_some(piece);
+        // If it was cut before the copy, these may be somebody else's bytes.
+        if lock(&self.now).writing.is_none() && !wrong!(WritesWhatWasCut) {
+            return;
+        }
+        let done = went(copied.and_then(|()| write(to, bytes)));
+        if let Some(batch) = &mut lock(&self.now).writing {
+            batch.took(all, done);
         }
     }
-    /// What to write. None once the machine is over.
-    fn next(&self) -> Option<(Arc<File>, GuestBuf)> {
+    /// Where to write what is in `writing` now. None once the machine is over.
+    fn next(&self) -> Option<Arc<File>> {
         let mut now = lock(&self.now);
         loop {
             match now.line.pop_front() {
-                Some(Errand { write, reply }) => match write {
-                    Some(write) => {
-                        now.writing = Some(reply);
-                        now.busy = true;
-                        return Some(write);
-                    }
-                    None => reply.send(went(Ok(0))),
-                },
+                Some(Errand::Send(to, batch)) => {
+                    now.writing = Some(batch);
+                    now.busy = true;
+                    return Some(to);
+                }
+                Some(Errand::Close(reply)) => reply.send(went(Ok(0))),
                 None if now.over => return None,
                 None => {
                     let again = self.changed.wait(now);
@@ -191,10 +196,14 @@ impl Desk {
 }
 impl Errand {
     fn cut(self) {
-        // To let go of a stream always works.
-        let done = self.write.map(|_| refused(HostError::Closed));
-        let done = done.or_else(|| wrong!(CutRefusesAClose).then_some(refused(HostError::Closed)));
-        self.reply.send(done.unwrap_or(went(Ok(0))));
+        match self {
+            Errand::Send(_, batch) => batch.refuse(HostError::Closed),
+            Errand::Close(reply) if wrong!(CutRefusesAClose) => {
+                reply.send(refused(HostError::Closed))
+            }
+            // To let go of a stream always works.
+            Errand::Close(reply) => reply.send(went(Ok(0))),
+        }
     }
 }
 /// However long it takes.
@@ -256,9 +265,8 @@ mod tests {
             Lending { kernel, lender }
         }
         fn send(&self, to: &Arc<File>, slot: u32, bytes: &[u8]) {
-            let from = self.kernel.bytes(u64::from(slot) << 20, bytes);
             let desk = &self.lender.desk;
-            desk.send(to.clone(), from, self.kernel.reply_to(slot));
+            desk.send(to.clone(), self.kernel.sends(slot, bytes));
         }
         fn close(&self, slot: u32) {
             self.lender.desk.close(self.kernel.reply_to(slot));
@@ -290,6 +298,18 @@ mod tests {
         assert_eq!(reader.read_to_end(&mut all).unwrap(), 0);
         its.read_exact(&mut all[..3]).unwrap();
         assert_eq!(all[..3], *b"two");
+    }
+    /// The bytes lie in two pieces, and one answer is enough for both. So it looks again before it answers.
+    #[test]
+    fn a_lent_file_takes_all_that_waits() {
+        let lending = Lending::new();
+        let (file, mut reader) = lent();
+        let batch = lending.kernel.sends_around(1, *b"abc");
+        lending.lender.desk.send(file, batch);
+        assert_eq!(lending.kernel.hears(), (1, 3, None));
+        let mut all = [0; 3];
+        reader.read_exact(&mut all).unwrap();
+        assert_eq!(all, *b"abc");
     }
     /// The kernel hears of all of it at once, though the write goes on.
     #[test]
@@ -343,12 +363,13 @@ mod tests {
         let kernel = Kernel::new();
         let desk = Desk::default();
         let (file, mut reader) = lent();
-        desk.send(file, kernel.bytes(0, b"mine"), kernel.reply_to(1));
-        let (to, from) = desk.next().unwrap();
+        desk.send(file, kernel.sends(1, b"mine"));
+        let to = desk.next().unwrap();
+        let piece = desk.piece().unwrap();
         desk.cut();
         assert_eq!(kernel.hears(), (1, 0, CLOSED));
-        kernel.bytes(0, b"your");
-        desk.write(&to, from, &mut Vec::new());
+        let _again = kernel.sends(1, b"your");
+        desk.write(&to, piece, &mut Vec::new());
         drop(to);
         let mut all = String::new();
         reader.read_to_string(&mut all).unwrap();

@@ -45,12 +45,23 @@ fn builder(kernel: Vec<u8>) -> Builder {
 
 #[repr(align(128))]
 struct Bytes([u8; 128]);
-/// The request, as it lies in its slot.
+/// The request, as it lies in its slot. What it sends fills its ring.
 fn slot(request: Request) -> [u8; 128] {
     let mut bytes = Bytes([0; 128]);
     let place = Racy::of(&mut bytes.0);
-    place.view::<Slot>(0).expect("aligned").ask(&request);
+    let place = place.view::<Slot>(0).expect("aligned");
+    place.ask(&request);
+    if let Request::Send { ring, first, .. } = request {
+        place.wrote(first + u64::from(ring.len));
+    }
     bytes.0
+}
+fn send_all(stream: u32, ring: Span) -> Request {
+    Request::Send {
+        stream: StreamId(stream),
+        ring,
+        first: 0,
+    }
 }
 /// Bytes of [`data`].
 fn span(at: u32, len: u32) -> Span {
@@ -157,9 +168,7 @@ fn each_slot_is_answered_once() {
                 all = all.on(cpu);
                 let slots = 100 * (cpu + 1)..100 * (cpu + 1) + EACH;
                 for n in slots.clone() {
-                    let stream = StreamId(2 + n % 2);
-                    let from = span(0, 1 + n);
-                    all = all.ask(n, Request::Send { stream, from });
+                    all = all.ask(n, send_all(2 + n % 2, span(0, 1 + n)));
                 }
                 all = all.ring().wait(EACH);
                 for n in slots {
@@ -205,10 +214,6 @@ fn a_malformed_slot_stops_the_machine() {
             bytes
         };
         let next = |into| Request::NextCommand { into };
-        let send = |stream, from| Request::Send {
-            stream: StreamId(stream),
-            from,
-        };
         let open = |stream, offer| Request::Open {
             stream: StreamId(stream),
             offer: Offer(offer),
@@ -218,7 +223,7 @@ fn a_malformed_slot_stops_the_machine() {
             news,
         };
         let last_byte = Gpa(RAM_END - 1);
-        let outside = |at, len| send(2, Span { at, len });
+        let outside = |at, len| send_all(2, Span { at, len });
         let room = span(0, COMMAND_LEN);
         #[rustfmt::skip]
         let cases = [
@@ -238,7 +243,7 @@ fn a_malformed_slot_stops_the_machine() {
             ("an offer that was opened", script().open(2, 1).ask(5, open(3, 1)), "opens 1, which nobody offers"),
             ("an offer that was never made", script().ask(5, open(2, 3)), "opens 3, which nobody offers"),
             ("an offer of a program that is over", good().ask(5, open(2, 1)), "opens 1, which nobody offers"),
-            ("sending to nowhere", script().ask(5, send(2, span(0, 1))), "stream 2, which isn't open"),
+            ("sending to nowhere", script().ask(5, send_all(2, span(0, 1))), "stream 2, which isn't open"),
             ("reading from nowhere", script().ask(5, Request::Recv { stream: StreamId(2), into: span(0, 1) }), "stream 2, which isn't open"),
             ("closing twice", script().open(2, 1).close(2).ask(5, Request::Close { stream: StreamId(2) }), "stream 2, which isn't open"),
             ("a program that nobody started", script().ask(5, report(2, News::Loaded)), "job 2, which nobody started"),
@@ -277,10 +282,7 @@ fn a_malformed_slot_stops_the_machine() {
 fn captured_bytes_come_out_in_order() {
     alone(|| {
         let text: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
-        let send = |stream, at, len| Request::Send {
-            stream: StreamId(stream),
-            from: span(at, len),
-        };
+        let send = |stream, at, len| send_all(stream, span(at, len));
         let mut all = script().put(0, &text).loaded(1).open(2, 1).open(3, 2);
         // Many short ones in one burst, from one CPU and then from the other, and then a long one.
         let mut at = 0;
@@ -328,10 +330,7 @@ fn a_program_that_prints_for_ever() {
     alone(|| {
         const MOST: usize = 10_000;
         let text: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
-        let send = |stream, len| Request::Send {
-            stream: StreamId(stream),
-            from: span(0, len),
-        };
+        let send = |stream, len| send_all(stream, span(0, len));
         let closed = Some(HostError::Closed);
         let machine = machine();
         let all = script().put(0, &text).loaded(1).open(2, 1).open(3, 2);
@@ -419,10 +418,7 @@ fn an_error_of_a_program_is_only_its_own() {
 fn a_ring_that_is_full() {
     alone(|| {
         let machine = machine();
-        let send = Request::Send {
-            stream: StreamId(2),
-            from: span(0, 1),
-        };
+        let send = send_all(2, span(0, 1));
         let all = script().loaded(1).open(2, 1).put(0, b"x");
         let all = all.step(Step::ALL, 0, &slot(send)).ring();
         let all = all.wait(SLOTS as u32).close(2).ended(1);
@@ -456,10 +452,7 @@ fn what_a_machine_starts_with() {
     alone(|| {
         let seed_of = |builder: Builder| {
             let machine = builder.start(LIMIT).unwrap();
-            let send = Request::Send {
-                stream: StreamId(2),
-                from: span(0, 32),
-            };
+            let send = send_all(2, span(0, 32));
             let all = script().step(Step::SEED, 0, &[]).loaded(1).open(2, 1);
             let all = all.call(send, 32, None).close(2).ended(1);
             let output = machine.run(all.end()).unwrap().wait_with_output();
@@ -516,10 +509,7 @@ fn a_program_that_nobody_waits_for() {
     alone(|| {
         let machine = machine();
         let into = span(0, COMMAND_LEN);
-        let send = Request::Send {
-            stream: StreamId(2),
-            from: span(0, 5),
-        };
+        let send = send_all(2, span(0, 5));
         // It goes on when the next command comes.
         let first = script().loaded(1).open(2, 1);
         let first = (first.ask(5, Request::NextCommand { into }).ring()).wait(1);

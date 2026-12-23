@@ -7,7 +7,7 @@
 //! In this order nothing is left lying. Whatever comes after the look at `asks` has its byte in `wake`, so
 //! `poll` returns at once.
 use crate::{
-    link::{GuestBuf, ReplyTo},
+    link::{Batch, ReplyTo},
     threads,
 };
 use carrick_wire::{HostError, Reply, wrong};
@@ -53,10 +53,18 @@ enum Ask {
     End,
 }
 /// Something that the kernel wants to hear of.
-struct Errand {
-    /// Without bytes, the kernel uses this stream no more.
-    from: Option<GuestBuf>,
-    reply: ReplyTo,
+enum Errand {
+    Send(Batch),
+    /// The kernel uses this stream no more.
+    Close(ReplyTo),
+}
+impl Errand {
+    fn answer(self) {
+        match self {
+            Errand::Send(batch) => batch.answer(),
+            Errand::Close(reply) => reply.send(went(Ok(0))),
+        }
+    }
 }
 impl Reactor {
     pub fn start() -> io::Result<(Arc<Reactor>, JoinHandle<()>)> {
@@ -73,13 +81,12 @@ impl Reactor {
         let thread = threads::spawn("carrick pipes".into(), move || desk.run())?;
         Ok((Arc::new(Reactor { asks, wake, hurry }), thread))
     }
-    pub fn send(&self, to: Arc<Near>, from: GuestBuf, reply: ReplyTo) {
-        let from = Some(from);
-        self.ask(Ask::Do(to, Errand { from, reply }));
+    pub fn send(&self, to: Arc<Near>, batch: Batch) {
+        self.ask(Ask::Do(to, Errand::Send(batch)));
     }
     /// The answer comes after those to all that was sent before, and none of them waits for the reader any more.
     pub fn close(&self, to: Arc<Near>, reply: ReplyTo) {
-        self.ask(Ask::Do(to, Errand { from: None, reply }));
+        self.ask(Ask::Do(to, Errand::Close(reply)));
     }
     /// From now on, each pipe takes what fits, and refuses the rest.
     pub fn hurry(&self) {
@@ -166,23 +173,28 @@ impl Line {
     /// As far as there is room. False once nothing is left to do.
     fn go_on(&mut self, hurry: &AtomicBool, bytes: &mut Vec<u8>) -> bool {
         // Nothing comes after a `Close`.
-        let closes = self.errands.back().is_some_and(|last| last.from.is_none());
+        let closes = matches!(self.errands.back(), Some(Errand::Close(_)));
         let hurry = hurry.load(Relaxed) || closes && !wrong!(CloseWaitsForAReader);
-        while let Some(Errand { from, .. }) = self.errands.front() {
-            let done = from.as_ref().map_or(Ok(0), |from| {
-                from.copy_to(bytes)?;
-                write_some(&self.to.0, bytes)
-            });
-            let is_full = |why: &io::Error| why.kind() == ErrorKind::WouldBlock;
-            let done = if !done.as_ref().is_err_and(is_full) {
-                went(done)
-            } else if hurry {
-                refused(HostError::Closed)
-            } else {
-                return true;
-            };
-            if let Some(Errand { reply, .. }) = self.errands.pop_front() {
-                reply.send(done);
+        while let Some(errand) = self.errands.front_mut() {
+            if let Errand::Send(batch) = errand {
+                while let Some(piece) = batch.next() {
+                    let done = piece.copy_to(bytes);
+                    let done = done.and_then(|()| write_some(&self.to.0, bytes));
+                    let is_full = |why: &io::Error| why.kind() == ErrorKind::WouldBlock;
+                    let done = if !done.as_ref().is_err_and(is_full) {
+                        went(done)
+                    } else if batch.has_some() {
+                        went(Ok(0))
+                    } else if hurry {
+                        refused(HostError::Closed)
+                    } else {
+                        return true;
+                    };
+                    batch.took(piece.len(), done);
+                }
+            }
+            if let Some(errand) = self.errands.pop_front() {
+                errand.answer();
             }
         }
         false
@@ -313,8 +325,7 @@ mod tests {
     }
     impl Pipes {
         fn send(&self, to: &Arc<Near>, slot: u32, bytes: &[u8]) {
-            let from = self.kernel.bytes(u64::from(slot) << 20, bytes);
-            (self.reactor).send(to.clone(), from, self.kernel.reply_to(slot));
+            (self.reactor).send(to.clone(), self.kernel.sends(slot, bytes));
         }
         /// Says how much was in there.
         fn fill(&self, to: &Arc<Near>) -> usize {
@@ -353,6 +364,17 @@ mod tests {
         pipes.thread.join().unwrap();
         other.read_to_end(&mut all).unwrap();
         assert_eq!(all[there + 7..], *b"three");
+    }
+    /// The bytes lie in two pieces, and one answer is enough for both. So it looks again before it answers.
+    #[test]
+    fn a_pipe_takes_all_that_waits() {
+        let pipes = pipes();
+        let (near, mut reader) = pipe();
+        (pipes.reactor).send(near, pipes.kernel.sends_around(1, *b"abc"));
+        assert_eq!(pipes.kernel.hears(), (1, 3, None));
+        let mut all = [0; 3];
+        reader.read_exact(&mut all).unwrap();
+        assert_eq!(all, *b"abc");
     }
     /// Something else has just woken the thread. In each round this comes a little later: before it looks, while it
     /// does, and once it sleeps again.

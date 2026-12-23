@@ -48,6 +48,11 @@ crate::mistakes! {
         says "Data race detected"] only_on "miri";
     RealStoresAreRelaxed => ["carrick-wire what_belongs_to_a_number_comes_with_it"
         says "Data race detected"] only_on "miri";
+    /// The host hears how much a program wrote, and doesn't see all of it yet.
+    WrittenIsRelaxed => ["carrick-wire what_was_written_comes_with_its_number"
+        says "Data race detected"] only_on "miri";
+    WaitingIsRelaxed => ["carrick-wire what_was_written_comes_with_its_number"
+        says "Data race detected"] only_on "miri";
     /// The counts wrap at the number of places. So a full ring looks empty. And the model starts just below
     /// 2³², where the tail then seems to be further ahead than there are places.
     CountersStopAtTheTable => ["carrick-wire model::holds::the_counters_wrap"

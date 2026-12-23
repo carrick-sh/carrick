@@ -115,10 +115,11 @@ impl<S: Sys> Observer<Outgoing> for Console<S> {
         };
         let request = Request::Send {
             stream: this.id,
-            from: Span {
+            ring: Span {
                 at: this.buffer_at,
                 len: len as u32,
             },
+            first: 0,
         };
         let (cpu, mut at) = ThisCpu::<S>::here(at);
         // Only the kernel's own objects can own a request, so the reply wouldn't come here.

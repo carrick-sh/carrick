@@ -5,7 +5,10 @@
 use crate::{Atomics, Gpa, JobId, MAX_CPUS, News, Offer, Ring, laid_out, low_half, numbered};
 use core::{
     mem::offset_of,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
+    sync::atomic::{
+        AtomicU32, AtomicU64,
+        Ordering::{Acquire, Relaxed, Release},
+    },
 };
 
 /// How many requests a machine can have out at once.
@@ -30,6 +33,18 @@ pub struct Span {
     pub at: Gpa,
     pub len: u32,
 }
+impl Span {
+    /// This is a ring, and byte `n` of a stream lies at `n` modulo its length. Up to `len` bytes from number `from`
+    /// on, as far as they lie in one piece.
+    pub fn piece(self, from: u64, len: u64) -> Span {
+        let size = u64::from(self.len).max(1);
+        let start = from % size;
+        Span {
+            at: Gpa(self.at.0.wrapping_add(start)),
+            len: low_half(len.min(size.wrapping_sub(start))),
+        }
+    }
+}
 
 /// What the guest wants. Each says only what it needs, so a slot that says more is malformed. Slice 8 adds
 /// addresses, connections and options.
@@ -44,8 +59,13 @@ pub enum Request {
     /// Answered when there are bytes, and `count` is how many came. A `count` of 0 without an error is
     /// the end of the stream.
     Recv { stream: StreamId, into: Span },
-    /// `count` is how many bytes the host took.
-    Send { stream: StreamId, from: Span },
+    /// The bytes from number `first` on lie in this ring, as far as [`Slot::waiting`] says. That may be more each time
+    /// that the host looks, until it answers. `count` is how many bytes it took in all.
+    Send {
+        stream: StreamId,
+        ring: Span,
+        first: u64,
+    },
     /// Answered when the embedder wants something. The buffer gets a [`Command`](crate::Command) and its
     /// payload, and `count` is the length of both.
     NextCommand { into: Span },
@@ -90,7 +110,11 @@ impl Request {
             }
             Request::Close { stream } => Words::new(CLOSE, stream, [0; 4], None),
             Request::Recv { stream, into } => Words::new(RECV, stream, [0; 4], Some(into)),
-            Request::Send { stream, from } => Words::new(SEND, stream, [0; 4], Some(from)),
+            Request::Send {
+                stream,
+                ring,
+                first,
+            } => Words::new(SEND, stream, [first, 0, 0, 0], Some(ring)),
             Request::NextCommand { into } => Words::new(NEXT_COMMAND, nobody, [0; 4], Some(into)),
             Request::Report { job, news } => {
                 let [kind, why, code] = news.words();
@@ -128,7 +152,8 @@ impl Request {
             },
             SEND => Request::Send {
                 stream,
-                from: span?,
+                ring: span?,
+                first,
             },
             NEXT_COMMAND => Request::NextCommand { into: span? },
             REPORT => Request::Report {
@@ -164,6 +189,8 @@ numbered! {
 
 /// One request and its reply, in RAM. Everything up to `data` is the request. The reply that lies behind it
 /// is still the last one while the next request is out, and nobody reads the padding.
+///
+/// `written` belongs to neither. It changes while a `Send` is out.
 #[repr(C, align(128))]
 pub struct Slot {
     op: AtomicU32,
@@ -172,7 +199,9 @@ pub struct Slot {
     data: [[AtomicU64; 2]; 3],
     count: AtomicU64,
     error: AtomicU32,
-    _pad: [AtomicU32; 7],
+    _pad: AtomicU32,
+    written: AtomicU64,
+    _more: [AtomicU32; 4],
 }
 
 /// A slot, or the number of one, that makes no sense. No correct kernel writes such a request, and no
@@ -212,6 +241,29 @@ impl Slot {
         } else {
             Err(BadSlot)
         }
+    }
+    /// Guest side, for the slot that a stream sends with. All bytes of the stream before number `n` have been written,
+    /// and whoever reads this sees them.
+    pub fn wrote(&self, n: u64) {
+        let order = if crate::wrong!(WrittenIsRelaxed) {
+            Relaxed
+        } else {
+            Release
+        };
+        self.written.store(n, order);
+    }
+    /// Host side, for a `Send`. What lies in its ring from byte `from` on, as far as it is in one piece. It may be none.
+    pub fn waiting(&self, ring: Span, from: u64) -> Result<Span, BadSlot> {
+        let order = if crate::wrong!(WaitingIsRelaxed) {
+            Relaxed
+        } else {
+            Acquire
+        };
+        let waiting = self.written.load(order).wrapping_sub(from);
+        if waiting > ring.len.into() {
+            return Err(BadSlot);
+        }
+        Ok(ring.piece(from, waiting))
     }
     /// Host side.
     pub fn answer(&self, reply: Reply) {
@@ -254,6 +306,7 @@ const _: () = {
     laid_out(offset_of!(Slot, op) == 0 && offset_of!(Slot, stream) == 4);
     laid_out(offset_of!(Slot, args) == 8 && offset_of!(Slot, data) == 40);
     laid_out(offset_of!(Slot, count) == 88 && offset_of!(Slot, error) == 96);
+    laid_out(offset_of!(Slot, written) == 104);
     laid_out(offset_of!(CpuRings, outbox) == 0);
     laid_out(offset_of!(CpuRings, replies) == size_of::<Ring>());
     laid_out(size_of::<CpuRings>() == size_of::<[Ring; 2]>());

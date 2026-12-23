@@ -4,7 +4,7 @@
 //! program writes has a lock of its own.
 use crate::{
     Error, Kept, LaunchSpec, Lent, Stdio,
-    link::{Bad, GuestBuf, ReplyTo},
+    link::{Bad, Batch, GuestBuf, ReplyTo},
     lock,
     reactor::{Near, Reactor, refused},
     stdio::{Desk, Lenders, are_one},
@@ -121,10 +121,10 @@ pub(crate) enum Way {
     Lent(Arc<Desk>, Arc<File>),
 }
 impl Way {
-    pub fn send(self, from: GuestBuf, reply: ReplyTo) {
+    fn send(self, batch: Batch) {
         match self {
-            Way::Pipe(reactor, to) => reactor.send(to, from, reply),
-            Way::Lent(desk, to) => desk.send(to, from, reply),
+            Way::Pipe(reactor, to) => reactor.send(to, batch),
+            Way::Lent(desk, to) => desk.send(to, batch),
         }
     }
     pub fn close(self, reply: ReplyTo) {
@@ -133,13 +133,6 @@ impl Way {
             Way::Lent(desk, _) => desk.close(reply),
         }
     }
-}
-/// What becomes of some bytes.
-pub(crate) enum Sent<'a> {
-    /// They have been taken, or never will be.
-    Here(Reply, Sending<'a>),
-    /// Somebody else answers.
-    There(Way, GuestBuf),
 }
 /// Where one output of a program goes. What is slow about it is done, and nobody has it yet.
 enum Fresh {
@@ -196,7 +189,7 @@ impl Theirs {
 }
 
 /// Bytes that are on their way. Whoever closes the stream waits until this goes.
-pub(crate) struct Sending<'a> {
+struct Sending<'a> {
     board: &'a Board,
     stream: StreamId,
 }
@@ -224,28 +217,29 @@ impl Pipe {
             kept: Mutex::default(),
         })
     }
-    fn send(&self, from: &GuestBuf) -> Reply {
+    fn send(&self, mut batch: Batch) {
         let mut kept = lock(&self.kept);
         if kept.cut {
-            return refused(HostError::Closed);
+            return batch.refuse(HostError::Closed);
         }
-        let all = from.len() as usize;
-        let room = if wrong!(KeepsEverything) {
-            all
-        } else {
-            self.most.saturating_sub(kept.bytes.len())
-        };
-        let (count, error) = match from.append_to(&mut kept.bytes, room) {
-            Ok(count) if count == all => (count, None),
-            Ok(count) => (count, Some(HostError::Closed)),
-            // This process has no memory left for it.
-            Err(_) => (0, Some(HostError::Failed)),
-        };
-        kept.cut = error.is_some() && !wrong!(CutInSilence);
-        Reply {
-            count: count as u64,
-            error,
+        while let Some(piece) = batch.next() {
+            let all = piece.len();
+            let room = if wrong!(KeepsEverything) {
+                all as usize
+            } else {
+                self.most.saturating_sub(kept.bytes.len())
+            };
+            let (count, error) = match piece.append_to(&mut kept.bytes, room) {
+                Ok(count) if count == all as usize => (count as u64, None),
+                Ok(count) => (count as u64, Some(HostError::Closed)),
+                // This process has no memory left for it.
+                Err(_) => (0, Some(HostError::Failed)),
+            };
+            kept.cut = error.is_some() && !wrong!(CutInSilence);
+            batch.took(all, Reply { count, error });
         }
+        drop(kept);
+        batch.answer()
     }
 }
 
@@ -594,21 +588,35 @@ impl Board {
     }
     /// Copies up to [`MOST_BYTES`](carrick_wire::MOST_BYTES), and only a `Close` of this stream has to wait for
     /// that. The answer goes out before the [`Sending`] does.
-    pub fn send(&self, stream: StreamId, from: GuestBuf) -> Result<Sent<'_>, String> {
+    pub fn send(&self, stream: StreamId, batch: Batch) -> Result<(), Bad> {
         let mut now = self.now();
-        let sink = now.stream(stream)?;
+        let sink = match now.stream(stream) {
+            Ok(sink) => sink,
+            Err(why) => {
+                let reply = Some(batch.into_reply());
+                return Err(Bad { why, reply });
+            }
+        };
         let pipe = match &sink.to {
-            To::Thread(way) => return Ok(Sent::There(way.clone(), from)),
+            To::Thread(way) => {
+                let way = way.clone();
+                drop(now);
+                way.send(batch);
+                return Ok(());
+            }
             To::Memory(pipe) => pipe.upgrade(),
         };
         sink.sending = sink.sending.saturating_add(1);
         let _held = wrong!(CopiesUnderTheLock).then_some(now);
-        let sending = Sending {
+        let _sending = Sending {
             board: self,
             stream,
         };
-        let reply = pipe.map_or(refused(HostError::Closed), |pipe| pipe.send(&from));
-        Ok(Sent::Here(reply, sending))
+        match pipe {
+            Some(pipe) => pipe.send(batch),
+            None => batch.refuse(HostError::Closed),
+        }
+        Ok(())
     }
     pub fn report(&self, job: JobId, news: News) -> Result<Reply, String> {
         let mut now = self.now();
@@ -735,17 +743,9 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use carrick_machine::{GuestRam, RAM_BASE};
-    use carrick_wire::{How, MOST_BYTES, Span};
-    use std::{
-        hint::spin_loop,
-        sync::{
-            atomic::{AtomicBool, Ordering::Relaxed},
-            mpsc,
-        },
-        thread,
-        time::Instant,
-    };
+    use crate::link::fake::Kernel;
+    use carrick_wire::{How, MOST_BYTES};
+    use std::{hint::spin_loop, sync::mpsc, thread, time::Instant};
 
     const ROUNDS: u32 = 100;
     const JOB: JobId = JobId(1);
@@ -828,7 +828,8 @@ mod tests {
     fn a_close_waits_for_the_bytes() {
         let stream = StreamId(2);
         let board = board();
-        let pipe = Pipe::new(MOST_BYTES as usize);
+        const MUCH: usize = MOST_BYTES as usize;
+        let pipe = Pipe::new(MUCH);
         let its = Arc::downgrade(&pipe);
         let sink = Sink {
             job: JOB,
@@ -837,26 +838,17 @@ mod tests {
             closing: false,
         };
         board.now().streams.insert(stream.0, sink);
-        let answered = Arc::new(AtomicBool::new(false));
+        let kernel = Kernel::new();
+        let batch = kernel.sends(7, &[b'x'; MUCH]);
 
         let copying = lock(&pipe.kept);
-        let its = answered.clone();
-        let sends = Waits::new(&board, move |board| {
-            let ram = GuestRam::new(RAM_BASE, 2 << 20).unwrap();
-            let (at, len) = (RAM_BASE, MOST_BYTES);
-            let from = GuestBuf::of(Arc::new(ram), Span { at, len });
-            let Sent::Here(reply, _sending) = board.send(stream, from).unwrap() else {
-                panic!("nobody else writes it")
-            };
-            its.store(true, Relaxed);
-            reply
-        });
+        let sends = Waits::new(&board, move |board| board.send(stream, batch).is_ok());
         while Arc::strong_count(&pipe) == 1 {
             thread::yield_now();
         }
         let closes = Waits::new(&board, move |board| {
             board.close(stream).unwrap();
-            answered.load(Relaxed)
+            kernel.hears_within(Duration::ZERO)
         });
         // Until it waits, or has been wrong.
         let is_open = |sink: &Sink| !sink.closing;
@@ -867,13 +859,30 @@ mod tests {
         let again = Waits::new(&board, move |board| board.close(stream));
         assert!(again.hears().is_err(), "it was closed twice");
         drop(copying);
-        assert!(closes.hears(), "it was closed before its bytes came");
-        let (count, error) = (MOST_BYTES.into(), None);
-        assert_eq!(sends.hears(), Reply { count, error });
-        assert_eq!(lock(&pipe.kept).bytes.len(), MOST_BYTES as usize);
+        let answer = closes.hears();
+        assert_eq!(
+            answer,
+            Some((7, MUCH as u64, None)),
+            "it was closed before its bytes came"
+        );
+        assert!(sends.hears());
+        assert_eq!(lock(&pipe.kept).bytes.len(), MUCH);
         assert_eq!(board.now().streams.len(), 0);
     }
 
+    /// The bytes lie in two pieces, and one answer is enough for both. So it looks again before it answers.
+    #[test]
+    fn the_embedder_gets_all_that_waits() {
+        for (most, count, error, bytes) in [
+            (3, 3, None, &b"abc"[..]),
+            (2, 2, Some(HostError::Closed), b"ab"),
+        ] {
+            let (kernel, pipe) = (Kernel::new(), Pipe::new(most));
+            pipe.send(kernel.sends_around(1, *b"abc"));
+            assert_eq!(kernel.hears(), (1, count, error));
+            assert_eq!(lock(&pipe.kept).bytes, bytes);
+        }
+    }
     /// The caller gave the kernel too little time, but that isn't what was wrong.
     #[test]
     fn a_kernel_that_is_late_may_have_a_reason() {

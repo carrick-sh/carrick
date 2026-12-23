@@ -19,6 +19,16 @@ carrick_wire::mistakes! {
     SlotNotChecked => ["carrick a_malformed_slot_stops_the_machine" says "the machine went on"];
     /// The kernel sends a slot whose answer is still to come, and it is taken once more.
     SlotTakenTwice => ["carrick a_malformed_slot_stops_the_machine" says "a slot that is out: the kernel on CPU"];
+    /// The host answers after the first piece. The kernel has to ask again for what came meanwhile.
+    LooksOnlyOnce => [
+        "carrick link::tests::what_comes_meanwhile_needs_no_request" says "one two three",
+        "carrick reactor::tests::a_pipe_takes_all_that_waits" says "(1, 3, None)",
+        "carrick stdio::tests::a_lent_file_takes_all_that_waits" says "(1, 3, None)",
+        "carrick jobs::tests::the_embedder_gets_all_that_waits" says "(1, 3, None)"];
+    /// A program writes for ever, and the host answers only when nothing more is there. Another program that waits for
+    /// room in the same stream gets none.
+    ABatchNeverEnds => ["carrick link::tests::a_batch_ends_after_half_a_ring"
+        says "the program never gets any room"];
     /// The kernel sends more and more while the host looks, and the host goes on looking.
     RingNeverEnds => ["carrick a_kernel_that_never_stops_sending" says "it is still waiting for the kernel"];
     /// The host forgets a request, and the kernel hears that all is well.
