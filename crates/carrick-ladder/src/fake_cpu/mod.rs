@@ -559,6 +559,37 @@ pub(crate) fn may_allocate() -> bool {
     }
 }
 
+std::thread_local! {
+    /// How often the kernel has looked at a frame on this thread, and before which look a test wants something.
+    static LOOKS: Cell<(u32, u32)> = const { Cell::new((0, u32::MAX)) };
+    static THEN: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+}
+/// Does `f` on this thread, and `then` in the middle of it: before the kernel looks at a frame for the `n`th time,
+/// counted from 0. So a test can stop it at any page, also where nothing is counted. Returns too how often it looked.
+pub fn at_look<R>(n: u32, then: impl FnOnce() + 'static, f: impl FnOnce() -> R) -> (R, u32) {
+    THEN.set(Some(Box::new(then)));
+    LOOKS.set((0, n));
+    let done = f();
+    let (looks, _) = LOOKS.replace((0, u32::MAX));
+    THEN.set(None);
+    (done, looks)
+}
+/// Where a frame is. Only the kernel's own looks count.
+fn place(frame: Frame) -> NonNull<u8> {
+    let number = machine().number(frame);
+    // SAFETY: inside the mapping.
+    unsafe { machine().ram.mapping().0.add(number * PAGE) }
+}
+fn looks() {
+    let (now, then) = LOOKS.get();
+    LOOKS.set((now.wrapping_add(1), then));
+    if now == then
+        && let Some(then) = THEN.take()
+    {
+        then()
+    }
+}
+
 /// What the CPUs do once. A pointer, because a reference in a host thread's closure would have to be good for
 /// as long as that thread runs, which is for ever.
 #[derive(Clone, Copy)]
@@ -631,6 +662,7 @@ unsafe impl Arch for FakeCpu {
     type Flush = FakeFlush;
 
     fn enter_user(regs: &mut FakeRegs) -> Trap {
+        memory::barrier();
         programs::enter_user(regs)
     }
     fn save_extra(out: &mut FakeExtra) {
@@ -720,9 +752,8 @@ unsafe impl Arch for FakeCpu {
         memory::publish_code(frame)
     }
     fn window(frame: Frame) -> NonNull<u8> {
-        let number = machine().number(frame);
-        // SAFETY: inside the mapping.
-        unsafe { machine().ram.mapping().0.add(number * PAGE) }
+        looks();
+        place(frame)
     }
     unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize {
         // SAFETY: the caller's.
