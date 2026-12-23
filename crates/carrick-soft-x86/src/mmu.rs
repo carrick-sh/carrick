@@ -125,6 +125,7 @@ impl SoftMemoryFault {
 
 use crate::context::{HostAccess, SoftCpuContext};
 use crate::span::{Place, Span};
+use carrick_wire::wrong;
 
 /// Admit `ctx` for a host-side access through `mem`, failing closed (a
 /// fault with no TLB use) when the CPU is not seated in `mem`'s inventory
@@ -473,6 +474,11 @@ pub(crate) fn code_page_tlb_matches_running<M: SoftMmuMemory>(
     let mode = ctx.access_mode();
     if let Some(host) = ctx.tlb.probe(page.va, 1, SoftAccessKind::Execute, mode) {
         return host == page.host_page.raw();
+    }
+    if wrong!(CounterBeforeTheWalk) && ctx.seat.code().epoch() & 2 == 0 {
+        // Long enough for two stores to code, each of which waits as well. But not after every second store, or the
+        // two CPUs fall into step, and this one always finds the new page before it has run the old one.
+        (0..4).for_each(|_| carrick_soft::linger());
     }
     let Ok(mut access) = admit(ctx, mem, page.va.raw()) else {
         return false;
