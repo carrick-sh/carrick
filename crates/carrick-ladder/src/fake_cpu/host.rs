@@ -42,7 +42,7 @@ pub(super) struct Inbox {
 }
 
 impl Host {
-    /// Starts a machine as [`FakeCpu::boot`] does, and doesn't wait for its end.
+    /// Starts a machine as [`FakeCpu::boot`](super::FakeCpu::boot) does, and doesn't wait for its end.
     pub fn boot(setup: Setup, main: fn(&'static BootRecord, CpuId) -> !) -> Host {
         let (machine, _) = threads::start(setup, main, true);
         Host { machine }

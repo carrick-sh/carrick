@@ -741,7 +741,7 @@ impl<S: Sys> Space<S> {
     /// Both have each page from now on, until one of them writes to it. So first of all no CPU may write to any
     /// through an old entry, and only then does the new space count them. Memory can't run out after the first entry
     /// has changed, so without memory this space stays as it was. A kill can come at any time, and is noticed within
-    /// [`AT_ONCE`] pages. Then some pages have lost the right to write, and get it back at the next write.
+    /// `AT_ONCE` pages. Then some pages have lost the right to write, and get it back at the next write.
     pub fn duplicate(
         &self,
         at: &mut At<'_, Top>,
