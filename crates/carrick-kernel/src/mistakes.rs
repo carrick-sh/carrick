@@ -261,6 +261,13 @@ carrick_wire::mistakes! {
     /// The same, for one that waits for the CPU.
     KillerForgetsWhoWaits => ["carrick-ladder a_program_kills_another_one"
         says "waits for the one that has killed it: it is new"];
+    /// A program wakes a thread that goes first. It leaves its CPU for that one, though another CPU has been woken and
+    /// is on its way.
+    EachWakerGivesWay => ["carrick-ladder a_killer_keeps_its_cpu"
+        says "only the child needs a CPU"];
+    /// A CPU has been woken and has a thread now. The others still count on it.
+    StaysOnItsWay => ["carrick-ladder a_program_kills_another_one"
+        says "waits for the one that has killed it: it slept"];
     /// A kill comes for a job that is over, and the kernel stops.
     FinishedJobIsAMistake => ["carrick-ladder a_kill_for_a_finished_job_is_no_mistake"
         says "a kill for a job that isn't there"];

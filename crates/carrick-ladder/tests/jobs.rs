@@ -445,7 +445,38 @@ fn a_program_kills_another_one() {
         host.wait_for_the_end()
     })
 }
-/// The one CPU goes on until it's held at the next place. Says how many kernel stacks are out then.
+/// The same with a second CPU, which sleeps. That one is woken for the child, so the program keeps its own CPU.
+#[test]
+fn a_killer_keeps_its_cpu() {
+    const TIMES: u64 = if cfg!(miri) { 2 } else { 100 };
+    alone("a_killer_keeps_its_cpu", || {
+        let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
+        let again = Step::Repeat {
+            back: 4,
+            times: TIMES,
+        };
+        let turn = [STUCK_CHILD, Step::Load(NEXT), KILL_IT, Step::Load(THERE)];
+        let program = code(&[&turn[..], &[again], &COMPUTE].concat());
+        host.hold(NEXT);
+        launch(&mut host, 1, [0; 3], &program);
+        serve(&mut host, &mut slow);
+        for n in 1..=TIMES {
+            let cpu = only_one_is_at(&host, NEXT);
+            let before = host.counts()[Count::Switch as usize];
+            goes_on(&mut host, &mut slow, NEXT, THERE);
+            let switches = host.counts()[Count::Switch as usize] - before;
+            assert_eq!(switches, 1, "only the child needs a CPU, kill {n}");
+            assert_eq!(only_one_is_at(&host, THERE), cpu, "the killer's CPU");
+            goes_on(&mut host, &mut slow, THERE, NEXT);
+        }
+        stop_beside(&mut host);
+        host.let_go(NEXT);
+        serve(&mut host, &mut slow);
+        assert_eq!(slow.news, [(1, News::Loaded), (1, KILLED)]);
+        host.wait_for_the_end()
+    })
+}
+/// The one program that is held goes on until it's held at the next place. Says how many kernel stacks are out then.
 fn goes_on(host: &mut Host, slow: &mut Slow, from: u64, to: u64) -> u64 {
     host.hold(to);
     host.let_go(from);
