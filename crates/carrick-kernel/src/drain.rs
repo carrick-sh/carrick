@@ -1,10 +1,19 @@
 //! A CPU's loose ends.
+#![deny(clippy::todo)]
 use crate::ThisCpu;
 use carrick_mem::Sys;
 use carrick_sync::{At, Drain};
 
-/// Replies, granted objects, dead objects and the doorbell, until all are empty. Called before user
-/// mode, before every switch away, when idle, and in `breathe`.
-pub(crate) fn drain<S: Sys>(cpu: &ThisCpu<S>, at: &mut At<'_, Drain>) {
-    todo!()
+/// Replies, granted objects and dead objects, until there are none, and then one doorbell for all that
+/// was started. Called before user mode, before a CPU looks for a thread, and in `breathe`. Whoever
+/// implements [`Platform`](carrick_sync::Platform) calls it.
+pub fn drain_here<S: Sys>(at: &mut At<'_, Drain>) {
+    loop {
+        // SAFETY: an errand gets a token that can't sleep.
+        let ran = unsafe { S::drain_list(|list| list.run(at)) };
+        let (cpu, mut at) = ThisCpu::<S>::here(at);
+        if !cpu.host.drain(&mut at) && !ran {
+            return cpu.host.ring();
+        }
+    }
 }
