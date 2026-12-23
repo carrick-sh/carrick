@@ -26,7 +26,17 @@ pub const ROWS: &[TestSpec] = &[
     in_all("a_fault_ends_only_its_program"),
     in_all("a_program_keeps_its_registers"),
     in_all("a_deadline_passes_while_a_program_runs"),
+    in_all("a_kill_ends_a_program"),
+    in_all("a_kill_finds_a_program_at_its_new_cpu"),
+    in_all("killed_programs_leave_the_token"),
+    in_all("a_call_ends_its_own_program"),
+    in_all("the_first_to_end_a_process_wins"),
+    in_all("an_alert_reaches_a_program"),
     in_all("a_call_sets_a_time"),
+    TestSpec {
+        name: "a_time_on_another_cpus_clock",
+        rule: TestRule::Fatal,
+    },
 ];
 
 const fn each_cpu(name: &'static str) -> TestSpec {
@@ -73,4 +83,8 @@ pub const MEMORY: &[TestSpec] = &[
     each_cpu("what_a_space_refuses"),
     each_cpu("code_runs_once_it_may"),
     each_cpu("code_runs_whichever_way_it_comes"),
+    each_cpu("a_segment_that_starts_inside_a_page"),
+    each_cpu("a_stack_ends_at_a_hole"),
+    each_cpu("a_program_too_big_for_memory_is_not_started"),
+    each_cpu("a_file_that_is_no_program_is_refused"),
 ];

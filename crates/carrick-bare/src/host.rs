@@ -1,16 +1,18 @@
 //! Starts the bare guest on any backend, and says how a test ended.
-use crate::{CountRule, Shared, TestRule, TestSpec};
+use crate::{CountRule, Shared, TRAP_STACK, TestRule, TestSpec};
+use carrick_arch::StackUse;
 use carrick_machine::{
     Backend, Bell, CpuCount, CpuId, Crash, GuestRam, HaltCode, KernelFile, Loaded, Next, Roster,
     Start, Stop, VmConfig, crashes, run_cpu, said,
 };
-use carrick_wire::{BootRecord, wrong};
+use carrick_wire::{Atomics, BootRecord, Gpa, wrong};
 use std::{
     any::Any,
     fmt,
     panic::resume_unwind,
     path::{Path, PathBuf},
     process::Command,
+    ptr::NonNull,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering::*},
@@ -54,7 +56,8 @@ pub fn guest_file(tmpdir: &str, target: &str) -> PathBuf {
     ours.join(target).join(GUEST_PROFILE).join("guest")
 }
 
-/// Builds a kernel file, and reads it. `program` is one of `package`'s.
+/// Builds a kernel file as fast as the product, with every check on, and reads it. `program` is one of
+/// `package`'s.
 ///
 /// It goes where Cargo puts everything else that belongs to the test that asks, so no test ever takes the
 /// file of another build.
@@ -64,11 +67,12 @@ pub fn build_kernel(package: &str, program: &str) -> Vec<u8> {
     } else {
         "aarch64-unknown-none-softfloat"
     };
+    let profile = "checked";
     // A test's own program is in `<all of it>/<profile>/deps`.
     let test = std::env::current_exe().expect("this program");
     let all = test.ancestors().nth(3).expect("a target directory");
     let built = Command::new(env!("CARGO"))
-        .args(["build", "--locked", "--profile", GUEST_PROFILE])
+        .args(["build", "--locked", "--profile", profile])
         .args(["--target", target, "--package", package, "--bin", program])
         .arg("--target-dir")
         .arg(all)
@@ -76,7 +80,7 @@ pub fn build_kernel(package: &str, program: &str) -> Vec<u8> {
         .expect("run cargo");
     let said = String::from_utf8_lossy(&built.stderr);
     assert!(built.status.success(), "building {program} failed: {said}");
-    let file = all.join(target).join(GUEST_PROFILE).join(program);
+    let file = all.join(target).join(profile).join(program);
     std::fs::read(&file).unwrap_or_else(|why| panic!("no kernel at {}: {why}", file.display()))
 }
 
@@ -115,6 +119,8 @@ pub struct End {
     pub rings: u64,
     /// How many times the host refused to enter a guest and the backend entered again.
     pub entry_refusals: u64,
+    /// How deep a CPU was on its trap stack when it crashed, if the test says [where that is](Shared::trap_stack).
+    pub trap_stack: Option<StackUse>,
 }
 impl End {
     fn details(&self) -> Details<'_> {
@@ -658,7 +664,23 @@ fn read_end(
         out: shared.out.each_ref().map(|word| word.load(Relaxed)),
         rings,
         entry_refusals,
+        trap_stack: trap_stack(ram, shared),
     }
+}
+fn trap_stack(ram: &GuestRam, shared: &Shared) -> Option<StackUse> {
+    #[repr(transparent)]
+    struct TrapStack([AtomicU64; TRAP_STACK / 8]);
+    // SAFETY: words, and nothing between them.
+    unsafe impl Atomics for TrapStack {}
+
+    let at = match shared.trap_stack.load(Relaxed) {
+        0 => return None,
+        at => Gpa(at),
+    };
+    let bytes = ram.bytes(at, TRAP_STACK as u64).expect("in RAM");
+    let TrapStack(words) = bytes.view(0).expect("whole words");
+    // SAFETY: these are they, and the CPU that filled them has stopped.
+    Some(unsafe { StackUse::of(NonNull::from(words).cast(), TRAP_STACK) })
 }
 
 fn panic_message(err: Box<dyn Any + Send>) -> String {

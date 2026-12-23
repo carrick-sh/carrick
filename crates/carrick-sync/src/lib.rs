@@ -5,8 +5,14 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(clippy::todo)]
 
-#[macro_use]
-mod story;
+/// Something that a thread has done, for the story that a failing scenario tells.
+macro_rules! note {
+    ($what:expr) => {{
+        #[cfg(test)]
+        carrick_model::note($what);
+    }};
+}
+
 #[cfg(test)]
 mod model;
 
@@ -18,6 +24,7 @@ mod lock;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod node;
+mod on_cpu;
 mod platform;
 mod word;
 
@@ -26,6 +33,7 @@ pub use gate::*;
 pub use level::*;
 pub use lock::*;
 pub use node::*;
+pub use on_cpu::*;
 pub use platform::*;
 pub use word::*;
 

@@ -18,11 +18,13 @@ use carrick_wire::{
 use std::{
     any::Any,
     collections::TryReserveError,
+    hint,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex, OnceLock, PoisonError, RwLock,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
+    time::{Duration, Instant},
 };
 
 /// What no correct kernel does. Whoever gets it stops the machine first, and lets go of the reply after
@@ -263,21 +265,23 @@ impl Wire {
     }
     /// Nobody runs code from the slots or the rings, so [`GuestRam::wrote`] needn't hear of these writes.
     fn answer(&self, slot: SlotId, cpu: CpuId, reply: Reply) {
-        self.slot(slot).answer(reply);
+        if !wrong!(AnswerAfterPush) {
+            self.slot(slot).answer(reply);
+        }
         let give_back = || {
             let was_out = self.is_out(slot).swap(false, Relaxed);
             debug_assert!(was_out, "{slot:?} gets an answer, and it isn't out");
         };
         // Before the number goes out, because the kernel may use the slot again at once.
-        let late = wrong!(SlotGivenBackLate);
-        if !late {
+        if !wrong!(SlotGivenBackLate) {
             give_back()
         }
         let asleep = {
-            let _one = (!wrong!(TwoSendInOneRing)).then(|| lock(self.sender(cpu)));
+            let _one = (!wrong!(TwoSendersNoLock)).then(|| lock(self.sender(cpu)));
             self.rings(cpu).replies.push(slot)
         };
-        if late {
+        if wrong!(SlotGivenBackLate) {
+            let_the_kernel_look();
             give_back()
         }
         if asleep && !wrong!(ReplyDoesntInterrupt) {
@@ -287,6 +291,10 @@ impl Wire {
                 cpu
             };
             self.with_vm(|vm| vm.interrupt(cpu));
+        }
+        if wrong!(AnswerAfterPush) {
+            let_the_kernel_look();
+            self.slot(slot).answer(reply);
         }
     }
     /// Nothing, once every CPU has left.
@@ -338,6 +346,14 @@ impl Wire {
     fn sender(&self, cpu: CpuId) -> &Mutex<()> {
         let sender = self.senders.get(index(cpu.0.into()));
         sender.expect("a CPU of this machine")
+    }
+}
+
+/// Under a mistake that lasts only a moment.
+fn let_the_kernel_look() {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1) {
+        hint::spin_loop();
     }
 }
 
@@ -414,34 +430,99 @@ impl GuestBuf {
 mod tests {
     use super::*;
     use carrick_machine::RAM_BASE;
-    use carrick_wire::Cursor;
     use std::{
-        hint,
-        sync::atomic::{AtomicU32, Ordering::SeqCst},
+        array,
+        sync::{
+            Barrier,
+            atomic::{AtomicU32, Ordering::SeqCst},
+            mpsc::{self, TryRecvError},
+        },
         thread,
-        time::Duration,
     };
 
-    const CPU: CpuId = CpuId(0);
-
-    /// Without a machine. Every CPU has left, so nobody interrupts anybody.
+    /// Its machine has gone already, so nobody is interrupted.
     fn wire() -> Arc<Wire> {
-        let zeros = [0; size_of::<BootRecord>()];
-        let nothing: BootRecord = Cursor::new(&zeros).take().expect("so many bytes");
-        let ram = Arc::new(GuestRam::new(RAM_BASE, 16 << 20).expect("room"));
-        let (cpus, slots) = (1, RAM_BASE.0);
+        let len = size_of::<SlotTable>().next_multiple_of(2 << 20);
+        let ram = GuestRam::new(RAM_BASE, len as u64).unwrap();
+        let record = BootRecord {
+            protocol: 0,
+            bytes: 0,
+            cpus: 1,
+            planted: 0,
+            ram_base: RAM_BASE.0,
+            ram_len: len as u64,
+            free_base: 0,
+            images_base: 0,
+            images_len: 0,
+            counter_hz: 0,
+            slots: RAM_BASE.0,
+            trace: 0,
+            crash: 0,
+            platform: [0; 4],
+            seed: [0; 32],
+        };
         Arc::new(Wire {
             vm: RwLock::new(Hypervisor::Gone { entry_refusals: 0 }),
-            ram,
-            record: BootRecord {
-                cpus,
-                slots,
-                ..nothing
-            },
-            out: (0..SLOTS).map(|_| AtomicBool::new(false)).collect(),
+            ram: Arc::new(ram),
+            record,
+            out: (0..SLOTS).map(|_| AtomicBool::new(true)).collect(),
             senders: vec![Mutex::default()],
         })
     }
+
+    #[test]
+    fn each_answer_comes_once_and_whole() {
+        // On a busy machine the threads may take turns, and then nobody gets in anybody's way.
+        for _ in 0..40 {
+            several_threads_answer_one_cpu()
+        }
+    }
+    /// And it looks all the while.
+    fn several_threads_answer_one_cpu() {
+        const THREADS: usize = 8;
+        let (wire, cpu) = (wire(), CpuId(0));
+        let answer = |slot: SlotId| Reply {
+            count: 1 + u64::from(slot.0),
+            error: None,
+        };
+        let mut missing: Vec<_> = (0..SLOTS).map(Some).collect();
+        let mut odd = Vec::new();
+        // Each has so little to do that it would be over before the next one begins.
+        let together = Barrier::new(THREADS);
+        thread::scope(|all| {
+            let threads: [_; THREADS] = array::from_fn(|n| {
+                let (wire, together) = (&wire, &together);
+                all.spawn(move || {
+                    together.wait();
+                    for slot in (n..SLOTS).step_by(THREADS) {
+                        let slot = SlotId(slot as u32);
+                        wire.answer(slot, cpu, answer(slot));
+                    }
+                })
+            });
+            loop {
+                let over = threads.iter().all(|thread| thread.is_finished());
+                while let Some(slot) = wire.rings(cpu).replies.pop().unwrap_or_else(|_| {
+                    odd.push("the ring makes no sense".into());
+                    None
+                }) {
+                    let got = wire.slot(slot).answered();
+                    if got != Ok(answer(slot)) || missing[slot.0 as usize].take().is_none() {
+                        odd.push(format!("{slot:?} brings {got:?}"));
+                    }
+                }
+                if over || !odd.is_empty() {
+                    break;
+                }
+            }
+        });
+        let missing = missing.iter().flatten().count();
+        assert!(
+            odd.is_empty() && missing == 0,
+            "not every answer comes once and whole: {odd:?}, and {missing} are missing"
+        );
+    }
+
     /// Whoever waits here mostly waits for less than it takes to fall asleep and wake again.
     fn until<R>(mut there: impl FnMut() -> Option<R>) -> R {
         for turn in 1_u32.. {
@@ -449,113 +530,55 @@ mod tests {
                 return there;
             }
             hint::spin_loop();
-            // Or on a busy machine, the one that this waits for might not run.
+            // On a busy machine, the one that this waits for might not run.
             if turn.is_multiple_of(1_000) {
                 thread::yield_now()
             }
         }
         unreachable!()
     }
-
-    /// What the kernel and two host threads do with one CPU's slots 0 and 1. In each round, both threads
-    /// answer at the same time, and the kernel sends each slot again as soon as it has it back.
-    #[derive(Default)]
-    struct Rounds {
-        /// The replies of this round.
-        replies: [Mutex<Option<ReplyTo>>; 2],
-        /// How many rounds have begun.
-        begun: AtomicU32,
-        /// How many threads were ready to answer, in all rounds.
-        ready: AtomicU32,
-        /// How many answer now.
-        inside: AtomicU32,
-        /// How often one came while the other answered.
-        met: AtomicU32,
-        /// How many answers each thread has finished.
-        done: [AtomicU32; 2],
-        over: AtomicBool,
-    }
-    impl Rounds {
-        fn answer(&self, me: usize) {
-            for round in 1.. {
-                until(|| {
-                    let begun = self.begun.load(SeqCst) == round || self.over.load(SeqCst);
-                    begun.then_some(())
-                });
-                let Some(reply) = lock(&self.replies[me]).take() else {
-                    return;
-                };
-                self.ready.fetch_add(1, SeqCst);
-                until(|| (self.ready.load(SeqCst) >= 2 * round).then_some(()));
-                if self.inside.fetch_add(1, SeqCst) > 0 {
-                    self.met.fetch_add(1, SeqCst);
-                }
-                reply.send(Reply {
-                    count: 1,
-                    error: None,
-                });
-                self.inside.fetch_sub(1, SeqCst);
-                self.done[me].store(round, SeqCst);
-            }
-        }
-        /// Until both have happened so many times: two threads answer at once, and a slot is out again before
-        /// the thread that has answered it is done with that.
-        fn kernel(&self, wire: &Arc<Wire>, meetings: u32) -> Result<(), String> {
-            const LOST: &str = "the ring has lost a reply";
-            let take = |n: usize| wire.take(CPU, SlotId(n as u32)).map_err(|bad| bad.why);
-            let mut replies = [Some(take(0)?), Some(take(1)?)];
-            let mut again = 0;
-            for round in 1.. {
-                for (place, reply) in self.replies.iter().zip(&mut replies) {
-                    *lock(place) = reply.take()
-                }
-                self.begun.store(round, SeqCst);
-                let all = || self.done.iter().all(|done| done.load(SeqCst) == round);
-                while replies.iter().any(Option::is_none) {
-                    // In this order, or the last ones could come in between.
-                    let slot = until(|| match (all(), wire.rings(CPU).replies.pop()) {
-                        (false, Ok(None)) => None,
-                        (_, slot) => Some(slot),
-                    });
-                    let n = match slot {
-                        Ok(Some(SlotId(n @ 0..2))) => n as usize,
-                        _ => return Err(LOST.to_owned()),
-                    };
-                    if replies[n].is_some() {
-                        return Err(LOST.to_owned());
-                    }
-                    replies[n] = Some(take(n)?);
-                    again += u32::from(self.done[n].load(SeqCst) < round);
-                }
-                until(|| all().then_some(()));
-                if again >= meetings && self.met.load(SeqCst) >= meetings {
-                    println!(
-                        "{round} rounds, {again} times out again, {:?} met",
-                        self.met
-                    );
-                    return Ok(());
-                }
-            }
-            unreachable!()
-        }
-    }
-    /// The embedder's thread answers a CPU while that CPU's own thread does too.
+    /// A quick kernel sends a slot again as soon as it has the answer's number. Then the thread that answers isn't
+    /// done with it yet, and that has to happen 1,000 times.
     #[test]
-    fn two_threads_answer_one_cpu() {
+    fn a_slot_may_come_again_at_once() {
+        const TIMES: u32 = 1_000;
         /// Far longer than it takes.
         const LIMIT: Duration = Duration::from_secs(20);
         carrick_bare::alone(LIMIT, || {
-            let (wire, rounds) = (wire(), Rounds::default());
-            let end = thread::scope(|s| {
-                let all = &rounds;
-                for me in [0, 1] {
-                    s.spawn(move || all.answer(me));
+            let (wire, cpu, slot) = (wire(), CpuId(0), SlotId(0));
+            wire.is_out(slot).store(false, SeqCst);
+            let ask = || wire.take(cpu, slot).map_err(|bad| bad.why).unwrap();
+            let (asked, to_answer) = mpsc::channel::<ReplyTo>();
+            let done = &AtomicU32::new(0);
+            thread::scope(|all| {
+                all.spawn(move || {
+                    let next = || match to_answer.try_recv() {
+                        Err(TryRecvError::Empty) => None,
+                        next => Some(next.ok()),
+                    };
+                    for n in 1.. {
+                        let Some(reply) = until(next) else { return };
+                        reply.send(Reply {
+                            count: 1,
+                            error: None,
+                        });
+                        done.store(n, SeqCst)
+                    }
+                });
+                // If this panics, the other one hears that nobody asks any more.
+                let asked = asked;
+                asked.send(ask()).unwrap();
+                let mut quick = 0;
+                for n in 1.. {
+                    until(|| wire.rings(cpu).replies.pop().unwrap());
+                    let again = ask();
+                    quick += u32::from(done.load(SeqCst) < n);
+                    if quick == TIMES {
+                        break;
+                    }
+                    asked.send(again).unwrap()
                 }
-                let end = rounds.kernel(&wire, 1_000);
-                rounds.over.store(true, SeqCst);
-                end
-            });
-            assert_eq!(end, Ok(()));
+            })
         })
     }
 }
