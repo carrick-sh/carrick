@@ -35,4 +35,4 @@ pub use platform::*;
 pub use word::*;
 
 pub use carrick_wire::Ticks;
-use carrick_wire::check;
+use carrick_wire::{check, must, stop};

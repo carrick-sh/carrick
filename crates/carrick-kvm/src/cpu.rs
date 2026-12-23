@@ -4,7 +4,10 @@ use carrick_machine::{
     BackendFault, Cpu, CpuError, CpuId, EntryState, HaltCode, RegisterFile, RegisterValue, Sealed,
     Seat, Seated, Stop,
 };
-use carrick_wire::x86::{DOORBELL_PORT, HALT_PORT, START_CODE, START_DATA, register};
+use carrick_wire::{
+    Cursor,
+    x86::{DOORBELL_PORT, HALT_PORT, START_CODE, START_DATA, register},
+};
 use kvm_bindings::{
     KVM_CAP_ENFORCE_PV_FEATURE_CPUID, KVM_MP_STATE_RUNNABLE, KVM_VCPU_TSC_CTRL,
     KVM_VCPU_TSC_OFFSET, kvm_device_attr, kvm_enable_cap, kvm_mp_state, kvm_regs, kvm_segment,
@@ -85,8 +88,9 @@ impl Cpu for KvmCpu {
                     self.vm.bell.ring(id);
                     continue;
                 }
-                Ok(VcpuExit::IoOut(HALT_PORT, &[a, b, c, d])) => {
-                    return Stop::Halted(HaltCode(u32::from_le_bytes([a, b, c, d])));
+                Ok(VcpuExit::IoOut(HALT_PORT, code @ [_, _, _, _])) => {
+                    let code = Cursor::new(code).take().expect("four bytes");
+                    return Stop::Halted(HaltCode(code));
                 }
                 // A write to an image ends here too. KVM would skip it and go on.
                 Ok(VcpuExit::MmioWrite(at, bytes)) => {
