@@ -160,7 +160,8 @@ fn fetch_code_chunk<M: SoftMmuMemory>(
                 }
                 // Somebody has stored there just now, but it has kept nothing, so it can read again.
             }
-            Open::Becoming(since) => {
+            open @ (Open::Becoming(since) | Open::HalfWay(since)) => {
+                ctx.found_half_way += u64::from(open == Open::HalfWay(since));
                 // SAFETY: the seat and the translations are this CPU's.
                 unsafe { ctx.seat.make_code(&mut ctx.tlb, frame, since) }.map_err(
                     |InventoryTerminal| {

@@ -3,14 +3,16 @@
 //!
 //! - **A row counts how often its CPUs met,** and wants to see so many meetings. If they never ran at the same
 //!   moment, it has shown nothing.
-//!   `first_run` and `second_run` ask what becomes of a block if its page changes while the engine makes it. The guest
-//!   can't see that moment, so the engine counts it, and they go on until there have been enough.
+//!   In `first_run` a page changes while the engine makes a block from it. In `second_run` a CPU wants to run a page that
+//!   another one is still making into code. The guest can't see these moments, so the engine counts them, and the two rows go
+//!   on until there have been enough.
 //! - **Each row runs twice:** by itself, and under `loaded` beside twice as many busy threads as there are CPUs.
 //! - **No two CPUs of a row share one of the host's.** Each has a share of them for itself. The host's CPUs are the logical
 //!   ones that Linux counts, so two of them may be threads of one core.
 //! - **If the host has too few CPUs there is no race.** The row's CPUs run in turns then, so it only checks its answers. It
 //!   says so on the terminal, even if it passes: "NO RACE TRIED". `first_run` and `second_run` need three, the others two.
-//!   In CI, where `CI` is set, such a row fails: nobody reads the terminal there.
+//!   In CI, where `CI` is set, such a row fails: nobody reads the terminal there. It also fails if a mistake is planted.
+//!   Whether it notices that one would be luck.
 //! - **A row that hangs is over in seconds,** and says how far each CPU got.
 //! - **Two rows must go wrong:** `inc_plain` and `sb_plain`. They show that this machine really runs two CPUs at
 //!   once, and that a loss would be seen. How often that happens is up to the host's CPUs, so these two go on as well
@@ -19,7 +21,7 @@
 
 mod machine;
 
-use machine::{Machine, Ram, Run};
+use machine::{Machine, Moments, Ram, Run};
 use std::{
     hint,
     io::Write as _,
@@ -122,11 +124,16 @@ impl Row {
                 "NO RACE TRIED: {name} needs {needs} logical CPUs and this host has {host}. Its CPUs run in turns."
             );
             said.expect("a green row that has shown nothing must say so");
-            let ci = std::env::var_os("CI").is_some();
-            assert!(
-                !ci,
-                "{name} can't race here, and in CI it must: it needs {needs} logical CPUs, not {host}"
-            );
+            let why = [
+                ("CI", "in CI"),
+                ("CARRICK_PLANTED", "to notice a planted mistake"),
+            ];
+            for (set, why) in why {
+                assert!(
+                    std::env::var_os(set).is_none(),
+                    "{name} can't race here, and {why} it must: it needs {needs} logical CPUs, not {host}"
+                );
+            }
         }
         let (rounds, want) = match turns {
             true => (TURNS, 0),
@@ -150,8 +157,8 @@ impl Row {
         }
     }
 
-    /// Runs the row once. Two things can't be told while it runs: how often a page changed while the engine made a block, and
-    /// whether a row has lost what it must lose. Then it runs until that has happened often enough.
+    /// Runs the row once. Two things can't be told while it runs: how often the engine has seen the row's moment, and whether a
+    /// row has lost what it must lose. Then it runs until that has happened often enough.
     fn go_on(
         &self,
         rounds: u32,
@@ -161,7 +168,7 @@ impl Row {
         limit: Duration,
     ) -> Result<(), String> {
         let name = self.name;
-        let engine_counts = matches!(name, "first_run" | "second_run");
+        let engine_counts = self.moments(Moments::default()).is_some();
         let must_lose = self.must == Lose && !self.takes_turns(host);
         let start = Instant::now();
         let (mut met, mut lost, mut machines) = (0, 0, 0);
@@ -182,6 +189,10 @@ impl Row {
                 return Err(if must_lose {
                     let says = self.says;
                     format!("{name}: it has to go wrong, and never did: {says}: {so_far}")
+                } else if met == 0 {
+                    format!(
+                        "{name}: its moment never came, and nothing was wrong: {so_far}, and not {want}"
+                    )
                 } else {
                     format!("{name}: too slow, and nothing was wrong: {so_far}, and not {want}")
                 });
@@ -189,6 +200,14 @@ impl Row {
         }
     }
 
+    /// How often the row's moment came, if the engine counts it.
+    fn moments(&self, seen: Moments) -> Option<u32> {
+        match self.name {
+            "first_run" => Some(seen.cut_short),
+            "second_run" => Some(seen.half_way),
+            _ => None,
+        }
+    }
     /// Whether the host has too few cores for a race.
     fn takes_turns(&self, host: usize) -> bool {
         host < self.needs()
@@ -216,7 +235,7 @@ impl Row {
         });
         let get = |at| machine.ram().word(SH + at).load(Relaxed);
         let wrong = counts.map(get);
-        let met = get(shared::MET) + end.cut_short;
+        let met = (self.moments(end.moments)).unwrap_or_else(|| get(shared::MET));
         let Row { name, says, .. } = self;
         let report = format!(
             "met {met} times, wrong {wrong:?}, {} CPUs {} {host}, {busy} busy threads, {:.2?}",
@@ -288,6 +307,9 @@ const N: u32 = 10_000;
 /// So often a page must change while the engine makes a block from it. If the block keeps old bytes, each of these gives one
 /// wrong answer.
 const CUT: u32 = 10;
+/// So often a CPU must find a page half way to code. If it doesn't wait there, it may run what another CPU still changes. That
+/// needs luck, but not much: each run of 40 noticed it.
+const HALF_WAY: u32 = 100;
 /// And of those where it hides between two instructions of the host.
 const MANY: u32 = 250_000;
 /// And of all of them, if the host has too few CPUs for a race.
@@ -304,7 +326,7 @@ rows! {
     smc_mutual: [smc_mutual_0 smc_mutual_1], 0, N, BeRight, "two that change one page lost a change";
     first_run: [first_run_0 first_run_1 first_run_1], N, CUT, BeRight,
         "it ran an instruction that was gone before the page was finished";
-    second_run: [second_run_0 second_run_1 first_run_1], N, CUT, BeRight,
+    second_run: [second_run_0 second_run_1 first_run_1], N, HALF_WAY, BeRight,
         "it ran a page that somebody could still write";
 
     // Pages that move. The same volume, "Propagation of Paging-Structure Changes to Multiple Processors".
@@ -363,6 +385,20 @@ fn a_row_that_cant_lose_fails() {
     let why =
         end.expect_err("a load went before a fence, or nobody asked whether anything was lost");
     assert!(why.contains("it has to go wrong, and never did"), "{why}");
+}
+
+/// `first_run` goes on until its moment has come. If it never does, that isn't "too slow". Here it gets the CPUs of `sb_fence`,
+/// which never change any code.
+#[test]
+fn a_row_whose_moment_never_comes_says_so() {
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let still = Row {
+        name: row::first_run().name,
+        ..row::sb_fence()
+    };
+    let end = still.go_on(TURNS, 1, 2, 0, Duration::from_millis(100));
+    let why = end.expect_err("nobody asked whether it ever happened");
+    assert!(why.contains("its moment never came"), "{why}");
 }
 
 /// A kick that is there already when somebody enters the CPU.

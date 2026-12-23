@@ -505,6 +505,7 @@ pub struct SoftCpuContext {
     /// Instructions the complex-step helper ran for this CPU.
     complex_steps: u64,
     pub(crate) moved_under_a_block: u64,
+    pub(crate) found_half_way: u64,
     virt_rsp_spill: u64,
     /// Non-zero when the active translated block may touch host XMM/x87/MXCSR
     /// registers; `0` lets the gateway skip `FXSAVE`/`FXRSTOR`/`MOVDQU` on
@@ -691,6 +692,7 @@ impl SoftCpuContext {
             helper_resume: 0,
             complex_steps: 0,
             moved_under_a_block: 0,
+            found_half_way: 0,
             virt_rsp_spill: 0,
             block_uses_simd: 1,
             x87_code_selector: 0,
@@ -1119,6 +1121,11 @@ impl SoftCpuContext {
     #[must_use]
     pub fn moved_under_a_block(&self) -> u64 {
         self.moved_under_a_block
+    }
+    /// How often this CPU wanted to translate a page while another one was still making it into code.
+    #[must_use]
+    pub fn found_half_way(&self) -> u64 {
+        self.found_half_way
     }
 
     /// Instructions that left translated code for the complex-step helper.
