@@ -24,7 +24,7 @@ pub(crate) struct Job<S: Sys> {
     /// Not the streams themselves, or it would keep them open.
     streams: [Option<Ref<Channel<S>>>; 3],
     now: Locked<Now<S>, ObjectL, S>,
-    program: Node<Members, MembersL, S>,
+    program: Node<Members<S>, MembersL, S>,
     bytes: Node<Outgoing<S>, ObjectL, S>,
     report: Node<Reports, ObjectL, S>,
 }
@@ -122,7 +122,7 @@ pub(crate) fn report<S: Sys, H: Level>(
         .start(slot, Request::Report { job, news }, InFlight::Report)
 }
 
-impl<S: Sys> Observer<Members> for Job<S> {
+impl<S: Sys> Observer<Members<S>> for Job<S> {
     type Ref = Ref<Self>;
     fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, got: Got) {
         match got {

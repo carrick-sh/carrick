@@ -24,6 +24,7 @@ mod lock;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod node;
+mod on_cpu;
 mod platform;
 mod word;
 
@@ -32,6 +33,7 @@ pub use gate::*;
 pub use level::*;
 pub use lock::*;
 pub use node::*;
+pub use on_cpu::*;
 pub use platform::*;
 pub use word::*;
 
