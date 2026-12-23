@@ -126,10 +126,17 @@ unsafe impl<A: Arch> Platform for Real<A> {
         _: &mut At<'_, H>,
         park: impl FnOnce() -> bool,
     ) {
+        // Another CPU may run the thread as soon as that has said that it sleeps.
+        let park = || {
+            let here = Desk::<A>::here().seat.get();
+            check(
+                here.is_none(),
+                "a thread parks while it stands on its stack",
+            );
+            park()
+        };
         if wrong!(ParksOnItsOwnStack) {
             let sleeps = park();
-            // It does harm only if the host takes the CPU away here, as it may at any time.
-            (0..1_000).for_each(|_| spin_loop());
             // SAFETY: none. That's the mistake.
             return unsafe { leave::<A>(seat, Left::sleeps(&mut ManuallyDrop::new(|| sleeps))) };
         }
@@ -523,7 +530,9 @@ impl<A: Arch> Desk<A> {
                 continue;
             }
             let alarm = first.filter(|_| !wrong!(IdleForgetsTheAlarm));
-            if self.alarm.replace(alarm) != alarm {
+            let set = self.alarm.get();
+            if set != alarm && (set.is_none() || !wrong!(KeepsTheLaterAlarm)) {
+                self.alarm.set(alarm);
                 A::alarm(alarm);
             }
             match self.queue.with(at, |queue, _| queue.sleep(id, alarm)) {

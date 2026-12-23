@@ -51,6 +51,11 @@ fn a_wait_ends_in_time_on_an_idle_cpu() {
     let end = passes("a_wait_ends_in_time_on_an_idle_cpu", 2_000);
     println!("at most {} us late", end.out[1]);
 }
+#[test]
+fn an_earlier_time_moves_the_alarm() {
+    let end = passes("an_earlier_time_moves_the_alarm", 200);
+    println!("{} of 200 times", end.out[1]);
+}
 /// The machine's first thread has number 1. It launches this program after the two that show that every CPU
 /// runs one.
 #[test]
