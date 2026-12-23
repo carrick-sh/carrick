@@ -5,7 +5,10 @@
 extern crate std;
 
 use super::*;
-use crate::descriptors::{OpenFile, What};
+use crate::{
+    Arg,
+    descriptors::{OpenFile, What},
+};
 use carrick_ladder::{
     alone::alone,
     barrier::Barrier,
@@ -62,7 +65,9 @@ struct Program<'a, 'b> {
 }
 impl Program<'_, '_> {
     fn range(&self, from: usize, len: usize) -> UserRange {
-        UserRange::new(self.start + from as u64, len).unwrap()
+        let start = Arg::new(self.start + from as u64);
+        let range = start.buffer_of_read_or_write(Arg::new(len as u64));
+        range.unwrap()
     }
     fn write(&mut self, to: &File, bytes: &[u8], until: Option<Until>) -> Said {
         let mut own = bytes.to_vec();
