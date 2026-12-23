@@ -7,7 +7,7 @@ use crate::{
     linux::{Early, LinuxThread},
 };
 use carrick_arch::PAGE;
-use carrick_kernel::{Cx, Stream, StreamEnd};
+use carrick_kernel::{Cx, Kill, Stream, StreamEnd};
 use carrick_linux_abi::{ByteCount, Errno, Fd};
 use carrick_mem::{AccessError, Sys, Transfer, UserRange};
 use carrick_sync::{Ended, Until};
@@ -61,7 +61,7 @@ fn send_all<S: Sys>(
         let (n, sent) = send(cx, to, piece);
         done = done.saturating_add(n);
         rest = later;
-        match sent.map_err(Early::from) {
+        match sent.map_err(|why| early(cx, why)) {
             Ok(()) => {}
             // Whoever asks for the rest hears of it.
             Err(Early::Refused(_)) if done > 0 => break,
@@ -113,30 +113,32 @@ fn split(all: UserRange, n: usize) -> (UserRange, UserRange) {
     let parts = all.split_at(n.min(all.len()));
     must(parts, "a range is as long as it says")
 }
-/// For a record that the program's memory should have, or take.
+/// For a record that the program's memory should have, or take. If there is no memory for the page, its
+/// [`Place`](crate::Place) has ended the process already.
 impl From<AccessError> for Early {
     fn from(why: AccessError) -> Self {
-        StreamEnd::from(why).into()
+        match why {
+            AccessError::Fault { .. } => Errno::EFAULT.into(),
+            AccessError::Killed(_) | AccessError::NoMemory => Early::Dying,
+        }
     }
 }
-impl From<StreamEnd> for Early {
-    fn from(why: StreamEnd) -> Self {
-        match why {
-            StreamEnd::Ended(Ended::Killed(_)) => Early::Dying,
-            StreamEnd::Ended(Ended::Attention(_) | Ended::TimedOut) => {
-                stop("a write ends early only with its thread")
-            }
-            StreamEnd::Fault => Errno::EFAULT.into(),
-            #[expect(clippy::todo, reason = "slice 2: a page that comes when it's touched")]
-            StreamEnd::NoMemory => todo!("slice 2, F2: the program ends"),
-            // Linux sends SIGPIPE too. Slice 5 brings signals.
-            StreamEnd::Host(HostError::Closed) => Errno::EPIPE.into(),
-            StreamEnd::Host(
-                HostError::Denied
-                | HostError::Unsupported
-                | HostError::Unanswered
-                | HostError::Failed,
-            ) => Errno::EIO.into(),
+fn early<S: Sys>(cx: &mut Cx<'_, S>, why: StreamEnd) -> Early {
+    match why {
+        StreamEnd::Ended(Ended::Killed(_)) => Early::Dying,
+        StreamEnd::Ended(Ended::Attention(_) | Ended::TimedOut) => {
+            stop("a write ends early only with its thread")
         }
+        StreamEnd::Fault => Errno::EFAULT.into(),
+        // A page of the program itself has no memory, so it ends.
+        StreamEnd::NoMemory => {
+            cx.process().end(&mut cx.at, Kill::OutOfMemory);
+            Early::Dying
+        }
+        // Linux sends SIGPIPE too. Slice 5 brings signals.
+        StreamEnd::Host(HostError::Closed) => Errno::EPIPE.into(),
+        StreamEnd::Host(
+            HostError::Denied | HostError::Unsupported | HostError::Unanswered | HostError::Failed,
+        ) => Errno::EIO.into(),
     }
 }

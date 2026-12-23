@@ -112,6 +112,13 @@ impl<S: Sys> Requests<S> {
         cpu.host
             .start(slot, Request::NextCommand { into }, InFlight::Command)
     }
+    /// So many bytes of the stream lie in its ring now, or did. The host may take them while it has a `Send`.
+    ///
+    /// Bare until #4616: a position in the stream, in bytes.
+    pub(crate) fn wrote(&self, StreamId(stream): StreamId, n: u64) {
+        let [_, send, _] = slots_of(index(stream.into()));
+        self.slot(send).wrote(n)
+    }
     fn owner(&self, slot: SlotId) -> &AtomicPtr<()> {
         must(self.owners.0.get(index(slot.0.into())), NO_SLOT)
     }

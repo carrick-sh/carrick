@@ -7,15 +7,22 @@ mod idle_check;
 mod load;
 mod memory;
 mod programs;
+mod shared;
 mod space;
 mod threads;
 
 /// `carrick-kernel` on a real CPU: `kernel/rows.rs`, started by `tests/kernel.rs` and `tests/kernel_*.rs`.
 pub const ROWS: &[TestSpec] = &joined::<{ all_of(OF_ROWS) }>(OF_ROWS);
 const OF_ROWS: &[&[TestSpec]] = &[threads::ROWS, programs::ROWS, idle_check::ROWS];
-/// `carrick-mem` on a real CPU: `kernel/memory.rs`, started by `tests/{memory,space,code,load}.rs`.
+/// `carrick-mem` on a real CPU: `kernel/memory.rs`, started by `tests/{memory,space,shared,code,load}.rs`.
 pub const MEMORY: &[TestSpec] = &joined::<{ all_of(OF_MEMORY) }>(OF_MEMORY);
-const OF_MEMORY: &[&[TestSpec]] = &[memory::ROWS, space::ROWS, code::ROWS, load::ROWS];
+const OF_MEMORY: &[&[TestSpec]] = &[
+    memory::ROWS,
+    space::ROWS,
+    shared::ROWS,
+    code::ROWS,
+    load::ROWS,
+];
 
 const fn all_of(lists: &[&[TestSpec]]) -> usize {
     let (mut all, mut list) = (0, 0);

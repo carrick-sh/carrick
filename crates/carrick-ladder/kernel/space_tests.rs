@@ -61,10 +61,18 @@ pub const RUN: Rights = Rights {
 /// The space that this CPU's user addresses mean.
 pub struct Active(Option<Ref<Space>>);
 impl Active {
-    fn new(space: Ref<Space>) -> Active {
+    pub fn new(space: Ref<Space>) -> Active {
         // SAFETY: `drop` calls `deactivate` before the space goes.
         unsafe { space.activate() };
         Active(Some(space))
+    }
+    /// It isn't active any more, and the caller has it.
+    pub fn leave(self) -> Ref<Space> {
+        self.0.clone().expect("until it's dropped")
+    }
+    /// Does `f` as a program in `space`.
+    pub fn with<R>(cx: &mut Cx, space: &Ref<Space>, f: impl FnOnce(&mut Cx, &Space) -> R) -> R {
+        f(cx, &Active::new(space.clone()))
     }
     /// One for this CPU alone.
     pub fn own(cx: &mut Cx) -> Active {
@@ -72,19 +80,23 @@ impl Active {
     }
     /// The same one for everybody. The first CPU makes it.
     pub fn shared(cx: &mut Cx) -> Active {
-        static MADE: AtomicPtr<Ref<Space>> = AtomicPtr::new(null_mut());
         let made = (cx.cpu.0 == 0).then(|| Space::new(&mut cx.at).expect("room"));
-        if let Some(made) = &made {
-            MADE.store(from_ref(made).cast_mut(), Release)
-        }
-        cx.meet();
-        // SAFETY: the first CPU keeps it until everybody has cloned it.
-        let space = unsafe { MADE.load(Acquire).as_ref() }
-            .expect("made")
-            .clone();
-        cx.meet();
-        Active::new(space)
+        Active::new(from_the_first(cx, made))
     }
+}
+/// Everybody comes here, and gets what the first CPU has brought.
+pub fn from_the_first(cx: &Cx, brought: Option<Ref<Space>>) -> Ref<Space> {
+    static BROUGHT: AtomicPtr<Ref<Space>> = AtomicPtr::new(null_mut());
+    if let Some(space) = &brought {
+        BROUGHT.store(from_ref(space).cast_mut(), Release)
+    }
+    cx.meet();
+    // SAFETY: the first CPU keeps it until everybody has cloned it.
+    let space = unsafe { BROUGHT.load(Acquire).as_ref() }
+        .expect("the first one has brought it")
+        .clone();
+    cx.meet();
+    space
 }
 impl Deref for Active {
     type Target = Space;

@@ -17,7 +17,7 @@
 //! }
 //! ```
 use carrick_arch::UserVa;
-use carrick_kernel::Cx;
+use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
     ByteCount, Errno, ExitCode, Fd, FromAnyArg, FromArg, Iovec, Many, PollFd, Refusal, Rlimit,
     WaitKind, WaitsFor, Word,
@@ -262,7 +262,8 @@ impl<T: Record> Place<T> {
         if wrong!(ARecordIsFetchedTwice) {
             copy().map(|_: T| ())?
         }
-        copy()
+        let done = copy();
+        Self::copied(cx, done)
     }
     /// The record, and where the changed one goes: back to the same place, which nobody can read any more.
     pub fn get_to_change<S: Sys>(
@@ -276,7 +277,18 @@ impl<T: Record> Place<T> {
     pub fn put<S: Sys>(self, cx: &mut Cx<'_, S>, record: T) -> Result<(), AccessError> {
         let range = self.range.ok_or(Self::NOWHERE)?;
         let mut to = Transfer::new(&cx.space, range);
-        sent(record, |from| to.put(&mut cx.at, &cx.me, from))
+        let done = sent(record, |from| to.put(&mut cx.at, &cx.me, from));
+        Self::copied(cx, done)
+    }
+    /// A page of the program itself that has no memory ends it, even if the call forgets what this says.
+    fn copied<S: Sys, R>(
+        cx: &mut Cx<'_, S>,
+        done: Result<R, AccessError>,
+    ) -> Result<R, AccessError> {
+        if let Err(AccessError::NoMemory) = done {
+            cx.process().end(&mut cx.at, Kill::OutOfMemory)
+        }
+        done
     }
 }
 /// Where a record has come from, and where it goes once the call has changed it. It can't be read, because it has been.

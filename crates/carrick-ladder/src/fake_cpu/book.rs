@@ -190,7 +190,8 @@ mod tests {
         book.hears(&CLOSE);
         book.hears(&Request::Send {
             stream: STREAM,
-            from: SOME,
+            ring: SOME,
+            first: 0,
         })
     }
     #[test]

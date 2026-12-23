@@ -18,6 +18,7 @@ fn the_host_finds_each_count() {
         Count::Doorbell,
         Count::Reply,
         Count::Flush,
+        Count::PageCopied,
         Count::FrameOut,
         Count::FrameBack,
         Count::PieceOut,

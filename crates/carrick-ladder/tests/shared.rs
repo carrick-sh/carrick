@@ -1,0 +1,90 @@
+//! Pages that two spaces share, on this machine's real CPUs: `kernel/shared_tests.rs` says what each test does.
+#![cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+#[expect(dead_code, reason = "none of these stops")]
+mod machine;
+
+use carrick_bare::{End, TestKernel};
+use carrick_ladder::kernels::MEMORY;
+use std::sync::LazyLock;
+
+static KERNEL: LazyLock<TestKernel> = LazyLock::new(|| machine::kernel("memory", MEMORY));
+fn passes(test: &str, rounds: u32) -> End {
+    machine::passes(&KERNEL, test, rounds)
+}
+
+#[test]
+fn a_child_sees_what_was_there() {
+    passes("a_child_sees_what_was_there", 200);
+}
+#[test]
+fn both_write_and_neither_sees_it() {
+    passes("both_write_and_neither_sees_it", 5_000);
+}
+#[test]
+fn each_step_costs_what_it_must() {
+    passes("each_step_costs_what_it_must", 200);
+}
+#[test]
+fn the_last_one_keeps_the_page() {
+    passes("the_last_one_keeps_the_page", 5_000);
+}
+#[test]
+fn a_right_never_opens_a_shared_page() {
+    passes("a_right_never_opens_a_shared_page", 5_000);
+}
+#[test]
+fn a_child_opens_what_it_never_touched() {
+    passes("a_child_opens_what_it_never_touched", 2_000);
+}
+#[test]
+fn a_cut_mapping_forks_its_pages_once() {
+    passes("a_cut_mapping_forks_its_pages_once", 1_000);
+}
+#[test]
+fn a_fork_gives_back_every_frame() {
+    passes("a_fork_gives_back_every_frame", 1_000);
+}
+#[test]
+fn a_child_writes_from_a_page_it_never_touched() {
+    passes("a_child_writes_from_a_page_it_never_touched", 500);
+}
+#[test]
+fn a_status_goes_into_a_shared_page() {
+    passes("a_status_goes_into_a_shared_page", 5_000);
+}
+#[test]
+fn a_fork_beside_a_writer() {
+    passes("a_fork_beside_a_writer", 5_000);
+}
+#[test]
+fn two_forks_of_one_space() {
+    passes("two_forks_of_one_space", 5_000);
+}
+#[test]
+fn two_cpus_break_one_page() {
+    passes("two_cpus_break_one_page", 5_000);
+}
+#[test]
+fn a_reader_never_sees_the_old_page() {
+    passes("a_reader_never_sees_the_old_page", 5_000);
+}
+/// Each of three CPUs has a part of its own in it.
+#[test]
+fn an_old_page_goes_after_the_flush() {
+    machine::passes_with(&KERNEL, "an_old_page_goes_after_the_flush", 3, 5_000);
+}
+#[test]
+fn parent_and_child_write_at_once() {
+    passes("parent_and_child_write_at_once", 5_000);
+}
+#[test]
+fn a_fork_beside_a_copy() {
+    passes("a_fork_beside_a_copy", 5_000);
+}
+#[test]
+fn a_copy_finds_what_another_cpu_has_mapped() {
+    passes("a_copy_finds_what_another_cpu_has_mapped", 5_000);
+}
