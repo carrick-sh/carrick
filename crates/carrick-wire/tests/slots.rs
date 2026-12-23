@@ -59,7 +59,8 @@ const SPAN: Span = Span {
     len: 5,
 };
 const THE_SPAN: [(usize, May); 3] = [(10, BeAnything), (11, BeAnything), (12, BeAnythingButZero)];
-const ERRORS: May = Be(&[1, 2, 3, 4]);
+const START_ERRORS: May = Be(&[1, 2, 3, 4, 5]);
+const HOWS: May = Be(&[1, 2, 3, 4]);
 
 /// Each kind of request, with the pieces that it uses. A piece is 32 bits: the operation, the stream,
 /// two for each of four numbers, and four for each of three spans. All others are spare.
@@ -106,7 +107,7 @@ fn requests() -> Vec<(Request, Vec<(usize, May)>)> {
                 (0, Be(&[6])),
                 (2, BeAnything),
                 (4, Be(&[2, 3])),
-                (6, ERRORS),
+                (6, START_ERRORS),
             ],
         ),
         (
@@ -118,7 +119,7 @@ fn requests() -> Vec<(Request, Vec<(usize, May)>)> {
                 (0, Be(&[6])),
                 (2, BeAnything),
                 (4, Be(&[3])),
-                (6, ERRORS),
+                (6, HOWS),
                 (8, BeAnything),
             ],
         ),
@@ -192,7 +193,13 @@ fn a_number_is_one_case_or_none() {
     );
     assert_eq!(
         cases(StartError::numbered),
-        ["1 NoMemory", "2 NoPersonality", "3 BadProgram", "4 Killed"]
+        [
+            "1 NoMemory",
+            "2 NoPersonality",
+            "3 BadProgram",
+            "4 Killed",
+            "5 SharedPage"
+        ]
     );
     assert_eq!(
         cases(HostError::numbered),

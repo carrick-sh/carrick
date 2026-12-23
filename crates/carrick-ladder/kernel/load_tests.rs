@@ -356,13 +356,19 @@ fn run_out(cx: &mut Cx) {
     run(cx, &space, start.expect("there is room"), says);
 }
 
-/// What isn't a program for this CPU is an answer.
+/// What isn't a program for this CPU is an answer. If parts of it share a page, that is another one, because
+/// Linux may run it.
 pub fn a_file_that_is_no_program_is_refused(cx: &mut Cx) {
     let beside_itself = Made::new(PUSHES, &[memory(CODE_AT, 1)]);
     for _ in 0..cx.rounds() {
-        for file in [b"", FOR_THE_OTHER_CPU, &HELLO[..200], beside_itself.file()] {
+        for (file, why) in [
+            (&[] as &[u8], StartError::BadProgram),
+            (FOR_THE_OTHER_CPU, StartError::BadProgram),
+            (&HELLO[..200], StartError::BadProgram),
+            (beside_itself.file(), StartError::SharedPage),
+        ] {
             let (_space, start) = start(cx, &[c"p"], &[], file);
-            assert_eq!(start, Err(StartError::BadProgram));
+            assert_eq!(start, Err(why));
         }
         cx.drain();
         cx.round_done();

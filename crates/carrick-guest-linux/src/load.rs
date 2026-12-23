@@ -1,7 +1,7 @@
 //! How a program gets into its space.
 use crate::LinuxRegs;
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
-use carrick_linux_abi::{FirstStack, Part, Payload, Program};
+use carrick_linux_abi::{BadProgram, FirstStack, Part, Payload, Program};
 use carrick_mem::{AccessError, MapError, Mapped, NewMapping, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
 use carrick_wire::{Racy, StartError, check, stop};
@@ -42,7 +42,10 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let program = Program::parse(what.program, <S::A as Arch>::Regs::MACHINE);
-    let program = program.or(Err(StartError::BadProgram))?;
+    let program = program.map_err(|e| match e {
+        BadProgram::Overlaps(_) => StartError::SharedPage,
+        _ => StartError::BadProgram,
+    })?;
     for part in program.parts() {
         put_part(space, at, me, &part)?;
     }
