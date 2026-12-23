@@ -1,0 +1,52 @@
+#!/bin/sh
+# Warns of each job that has used more than 70% of its `timeout-minutes`. GitHub stops a job at its limit, and then
+# nobody hears what it would have said. So a job that comes close has to be split before that.
+#
+# In CI it is the job `limits`, the last one of checks.yml. `limits.sh RUN` looks at any run, with the limits that this
+# tree has. `limits.sh - WORKFLOW` takes the times from its input, a line for each job: the seconds, or `-`, and its name.
+#
+# That GitHub doesn't answer is no error. What the workflow file itself lacks is: a limit, or a job that `limits` has to
+# wait for.
+set -eu
+cd "$(dirname "$0")/.."
+run=${1:-$GITHUB_RUN_ID}
+workflow=${2:-.github/workflows/checks.yml}
+silent=
+if [ "$run" = - ]; then
+    times=$(cat)
+elif ! times=$(gh api --paginate "repos/${GITHUB_REPOSITORY:-carrick-sh/carrick}/actions/runs/$run/jobs?per_page=100" \
+    --jq '.jobs[] | select(.conclusion != "skipped")
+        | "\(if .completed_at then (.completed_at | fromdate) - (.started_at | fromdate) else "-" end) \(.name)"'); then
+    echo "::warning::GitHub doesn't say how long the jobs of run $run took, so nobody has looked"
+    times='' silent=yes
+fi
+printf '%s\n' "$times" | awk -v ours="${GITHUB_JOB-}" -v silent="$silent" '
+    function wrong(what) { print "::error::" what; bad = 1 }
+    # First the workflow. A step may have a limit of its own, further in.
+    FNR == NR {
+        if (/^jobs:/) in_jobs = 1
+        if (in_jobs && /^  [a-z0-9-]+:$/) { job = $1; sub(/:/, "", job); limit[job] = 0 }
+        if (/^    timeout-minutes: [0-9]+/) limit[job] = $2
+        if (/^    needs: / && job == "limits") { needs = $0 " "; gsub(/[^a-z0-9-]+/, " ", needs) }
+        next
+    }
+    # Then the times. In a matrix the name goes on after the job, as in `miri-jobs (kills_at_any_time)`.
+    NF {
+        seconds = $1; job = $2; sub(/^[^ ]+ /, "")
+        if (job == ours) next
+        looked = 1
+        if (!(job in limit)) { wrong($0 " is no job of this workflow"); next }
+        if (seconds == "-") { print "::warning::GitHub does not say when it was over: " $0; next }
+        if (!limit[job]) next
+        used = sprintf("%.1f of %d minutes, %d%%", seconds / 60, limit[job], seconds / limit[job] / 0.6)
+        print used ": " $0
+        if (seconds * 10 > limit[job] * 60 * 7) print "::warning title=Split this job::" $0 " has used " used
+    }
+    END {
+        for (job in limit) {
+            if (!limit[job]) wrong(job " has no limit")
+            if ("limits" in limit && job != "limits" && !index(needs, " " job " ")) wrong("limits does not wait for " job)
+        }
+        if (!looked && !silent) wrong("there is no job to look at")
+        exit bad
+    }' "$workflow" -
