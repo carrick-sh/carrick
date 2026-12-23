@@ -9,7 +9,7 @@ use carrick_sync::{
     At, Current, Drain, FrontL, Gate, Killed, Law, LayoutL, Level, Locked, MaySleep,
     MayWaitForever, PagesL, RwMutex, State, TablesL, Top,
 };
-use carrick_wire::{Count, check, index, must, wrong};
+use carrick_wire::{Count, Racy, check, index, must, wrong};
 use core::{
     iter,
     marker::PhantomData,
@@ -925,9 +925,10 @@ impl<S: Sys> Space<S> {
         va: UserVa,
         access: Access,
     ) -> Result<(), AccessError> {
-        self.with_page(at, me, va, access, || {})
+        self.with_page(at, me, va, access, |_| {})
     }
-    /// The same, and then `f` before anything can change it.
+    /// The same, and then `f` gets the page before anything can change that. `f` only moves bytes. It sees the page
+    /// through the kernel's own window, so it doesn't matter whose space this is, nor what this CPU still knows of it.
     ///
     /// The list is held alone, from the last look at the page until its new entry is there. In between every CPU
     /// has to flush, and nobody waits for that under a spinlock. So the list is all that keeps a second thread
@@ -941,19 +942,25 @@ impl<S: Sys> Space<S> {
         me: &Current<'_, S>,
         va: UserVa,
         access: Access,
-        f: impl Fn() -> R,
+        f: impl Fn(&Racy<'_>) -> R,
     ) -> Result<R, AccessError> {
         let mut has = Supplies::none();
         loop {
-            let mut round = |layout: &Layout<S>, at: &mut At<'_, LayoutL>| {
-                self.repair(at, layout, va, access, &mut has)?;
-                Ok(f())
-            };
-            let done = if wrong!(BreaksBesideAnother) {
-                self.layout.read(at, me, round)
+            let early = if wrong!(BreaksBesideAnother) {
+                self.layout.read(at, me, |layout, at| {
+                    self.repair(at, layout, va, access, &mut has).map(drop)
+                })
             } else {
-                self.layout.write(at, me, |layout, at| round(layout, at))
+                Ok(())
             };
+            let done = early.and_then(|()| {
+                self.layout.write(at, me, |layout, at| {
+                    let frame = self.repair(at, layout, va, access, &mut has)?;
+                    // SAFETY: a page of RAM. Its set keeps it as long as the list is held, and all its uses are
+                    // atomic, or a program's.
+                    Ok(f(&unsafe { Racy::new(S::A::window(frame), PAGE) }))
+                })
+            });
             match done {
                 Ok(done) => return Ok(done),
                 Err(NotYet::Never(why)) => return Err(why),
@@ -961,7 +968,7 @@ impl<S: Sys> Space<S> {
             }
         }
     }
-    /// If it fails, nothing has changed.
+    /// Which frame it is. If it fails, nothing has changed.
     fn repair(
         &self,
         at: &mut At<'_, LayoutL>,
@@ -969,7 +976,7 @@ impl<S: Sys> Space<S> {
         va: UserVa,
         access: Access,
         has: &mut Supplies<S>,
-    ) -> Result<(), NotYet> {
+    ) -> Result<Frame, NotYet> {
         const NO: NotYet = NotYet::Never(AccessError::Fault { done: 0 });
         let (start, mapping) = layout.at(va).ok_or(NO)?;
         let rights = mapping.rights.filter(|rights| may(*rights, access));
@@ -986,15 +993,11 @@ impl<S: Sys> Space<S> {
         let there = self.tables.with(at, |tables, _| tables.look(page.va));
         if there.is_ok_and(|now| now.is_some_and(|now| may(now, access))) {
             // Somebody else has repaired it, or this CPU refused by what it still knew. A program that comes back
-            // to it looks again. The kernel's own copy goes on at once, and an Arm CPU without FEAT_ETS2 needs a
-            // barrier before that (DESIGN.md D7; Arm DDI 0487N.a, D8.2.6.1, R_NNFPF).
+            // to it looks again (DESIGN.md D7).
             if wrong!(StaleRefusalIsAFault) {
                 return Err(NO);
             }
-            if !wrong!(ACopyGoesOnWithoutABarrier) {
-                S::A::publish_entries()
-            }
-            return Ok(());
+            return Ok(self.frame_of(at, &page));
         }
         let found = front.slots.with(at, |slots, _| slots.find(page.n));
         let needs = Needs {
@@ -1033,7 +1036,13 @@ impl<S: Sys> Space<S> {
             }
         }
         self.replace(at, &page, new, Some(rights), has);
-        Ok(())
+        Ok(self.frame_of(at, &page))
+    }
+    /// The page is there.
+    fn frame_of(&self, at: &mut At<'_, LayoutL>, page: &Place<'_, S>) -> Frame {
+        let slots = &page.front.slots;
+        let frame = slots.with(at, |slots, _| slots.slot(page.n).frame());
+        must(frame, "PAGE: an entry for a page that isn't there")
     }
     /// Gives the page a new entry with these rights. If there is a `new` one, that takes its place in the set.
     ///

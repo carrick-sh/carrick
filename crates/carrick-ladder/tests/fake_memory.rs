@@ -117,6 +117,7 @@ mod rows {
         memory_runs_out_at_a_touch: 2;
         a_transfer_stops_at_a_hole: 200;
         a_copy_carries_on_where_it_stopped: 200;
+        a_copy_into_another_space: 200;
         what_a_space_refuses: 10;
         an_unmapped_page_is_gone_everywhere: 1_000;
         a_mapping_is_cut_anywhere: 10;
@@ -176,7 +177,6 @@ mod rows {
         control_piece_written_after_it_was_freed: WRITTEN;
         control_frame_given_back_twice: "came back that wasn't out";
         control_a_walk_after_a_stranger: "a walk goes on after an object of another pool";
-        control_copy_into_another_space: "slice 2: another program's memory";
     }
 }
 
@@ -783,12 +783,15 @@ fn a_map_that_fails_changes_nothing() {
         once(16 << 20, |cx| {
             let mut hoard = Hoard(Default::default());
             let mut refused = 0;
-            for short in iter::once(None).chain((0..7).map(|size| Some((size, 0)))) {
+            // In the middle of the other, or in all its place. Only the first needs room for what is left of it.
+            let shorts = || iter::once(None).chain((0..7).map(|size| Some((size, 0))));
+            let all = [(4, 2), (0, 10)].map(|part| shorts().map(move |short| (part, short)));
+            for ((first, len), short) in all.into_iter().flatten() {
                 for n in 0.. {
                     let space = ten_pages(cx);
                     hoard.leave(&mut cx.at, short);
-                    let new = Some(va(SOMEWHERE + 4 * PAGE as u64));
-                    let (made, no) = Refuse::Only(n).during(|| map(cx, &space, new, 2, WRITE));
+                    let new = Some(pages(first, len).start);
+                    let (made, no) = Refuse::Only(n).during(|| map(cx, &space, new, len, WRITE));
                     if !no {
                         assert!(made.is_ok());
                         break;

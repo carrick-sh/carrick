@@ -43,7 +43,7 @@ impl UserRange {
 
 /// One copy in progress, and the only way kernel code touches user memory. It remembers how far it
 /// got, so a copy can carry on after a wait. The space may be another program's: only the active one
-/// gets the CPU's own copy.
+/// gets the CPU's own copy, and in any other each page is held while its bytes move.
 pub struct Transfer<'s, S: Sys> {
     space: &'s Space<S>,
     left: UserRange,
@@ -89,11 +89,11 @@ impl<'s, S: Sys> Transfer<'s, S> {
     /// `cpu` gets the program's address, ours and the length, and says how much it hasn't copied.
     ///
     /// It refuses where a page isn't there, or is still shared, or somebody is changing the mappings at that moment.
-    /// So that page is repaired, and the CPU copies up to its end while nobody can change it again. What can't be
-    /// repaired is the program's mistake.
+    /// So that page is repaired, and the kernel copies up to its end by itself, while nobody can change it again. What
+    /// can't be repaired is the program's mistake. If the space isn't the active one, the CPU isn't asked.
     ///
-    /// The program's address is in the active space, and all of the range is in the user half. Ours is
-    /// valid for the length, and nobody has a reference to it.
+    /// `cpu` is only called while the program's address is in the active space, and all of the range is in the user
+    /// half. Ours is valid for the length, and nobody has a reference to it.
     ///
     /// Bare: counts of bytes, as the CPU's own copy has them.
     fn copy<H: MayWaitForever>(
@@ -106,47 +106,47 @@ impl<'s, S: Sys> Transfer<'s, S> {
     ) -> Result<(), AccessError> {
         let len = ours.len();
         check(len <= self.left.len, "a copy longer than what is left");
-        #[expect(clippy::todo, reason = "slice 2: another program's memory")]
-        if !self.space.is_active() && !wrong!(CopiesIntoAnySpace) {
-            todo!("slice 2: another program's memory")
-        }
         if len > 0 {
             S::count(Count::Copy)
         }
-        let ours = ours.as_ptr().as_ptr();
+        let may_ask = self.space.is_active() || wrong!(CopiesIntoAnySpace);
+        let all = ours.as_ptr().as_ptr();
         // Only for a byte that it still has to copy. An empty range may end where the user half does.
         let place = |done: usize| {
             let at = UserVa::new(self.left.start + done as u64);
             must(at, "all of the range is in the user half")
         };
-        let copy = |done: usize, len: usize| len - cpu(place(done), ours.wrapping_add(done), len);
+        let copy = |done: usize, len: usize| len - cpu(place(done), all.wrapping_add(done), len);
         let mut copied = 0;
         let end = loop {
             if copied == len {
                 break Ok(());
             }
-            copied += copy(copied, len - copied);
-            if copied == len {
-                break Ok(());
+            if may_ask {
+                copied += copy(copied, len - copied);
+                if copied == len {
+                    break Ok(());
+                }
             }
             if wrong!(ACopyTriesOnce) {
                 break Err(AccessError::Fault { done: 0 });
             }
-            let at_most = PAGE - index(place(copied).get() % PAGE as u64);
-            let piece = at_most.min(len - copied);
-            let held = || {
+            let first = index(place(copied).get() % PAGE as u64);
+            let piece = (PAGE - first).min(len - copied);
+            let held = |page: &Racy<'_>| {
                 if wrong!(RepairLetsGoBeforeTheBytes) {
-                    0
-                } else {
-                    copy(copied, piece)
+                    return 0;
                 }
+                let theirs = must(page.part(first, piece), "a piece is in one page");
+                let ours = must(ours.part(copied, piece), "a piece is a part of the copy");
+                match access {
+                    Access::Write => ours.move_to(&theirs),
+                    Access::Read | Access::Execute => theirs.move_to(&ours),
+                }
+                piece
             };
             match self.space.with_page(at, me, place(copied), access, held) {
-                Ok(done) => {
-                    let whole = done == piece || wrong!(RepairLetsGoBeforeTheBytes);
-                    check(whole, "PAGE: a CPU refuses a page that is there");
-                    copied += done
-                }
+                Ok(done) => copied += done,
                 Err(why) => break Err(why),
             }
         };

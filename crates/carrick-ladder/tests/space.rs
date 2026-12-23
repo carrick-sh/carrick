@@ -3,6 +3,7 @@
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
+#[expect(dead_code, reason = "none of these stops")]
 mod machine;
 
 use carrick_bare::{End, TestKernel};
@@ -51,10 +52,8 @@ fn a_copy_carries_on_where_it_stopped() {
     passes("a_copy_carries_on_where_it_stopped", 1_000);
 }
 #[test]
-fn control_copy_into_another_space() {
-    let crash = machine::stops(&KERNEL, "control_copy_into_another_space", 1);
-    let says = "slice 2: another program's memory";
-    assert!(crash.why.contains(says), "{crash:?}");
+fn a_copy_into_another_space() {
+    passes("a_copy_into_another_space", 5_000);
 }
 #[test]
 fn what_a_space_refuses() {

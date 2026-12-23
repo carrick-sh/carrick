@@ -34,7 +34,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "memory_runs_out_at_a_touch" => memory_runs_out_at_a_touch(cx),
         "a_transfer_stops_at_a_hole" => a_transfer_stops_at_a_hole(cx),
         "a_copy_carries_on_where_it_stopped" => a_copy_carries_on_where_it_stopped(cx),
-        "control_copy_into_another_space" => control_copy_into_another_space(cx),
+        "a_copy_into_another_space" => a_copy_into_another_space(cx),
         "what_a_space_refuses" => what_a_space_refuses(cx),
         "an_unmapped_page_is_gone_everywhere" => an_unmapped_page_is_gone_everywhere(cx),
         "a_mapping_is_cut_anywhere" => a_mapping_is_cut_anywhere(cx),
@@ -666,14 +666,74 @@ pub fn a_copy_carries_on_where_it_stopped(cx: &mut Cx) {
         cx.round_done();
     }
 }
-/// The CPU's own copy would go to the program that runs here, and not to the one that was named.
-pub fn control_copy_into_another_space(cx: &mut Cx) {
-    let other = Active::own(cx);
-    let at = map(cx, &other, None, 1, WRITE).expect("room").get();
-    let mine = Active::own(cx);
-    map(cx, &mine, None, 1, WRITE).expect("room");
-    let done = put(cx, &other, at, &mut [1]);
-    panic!("it went somewhere: {done:?}")
+/// Two programs have different bytes at the same addresses. Whoever copies names one of them, whichever runs here, or if
+/// none does. The other keeps its own. Everything is as with the program that runs: a page comes at its first touch, a
+/// shared one is copied, and a copy stops at a hole or a missing right and says how far it got.
+pub fn a_copy_into_another_space(cx: &mut Cx) {
+    const LEN: usize = 400;
+    let start = va(1 << 21);
+    let place = |page: usize| start.get() + (page * PAGE) as u64;
+    // In two pages, and not aligned.
+    let at = place(1) - 101;
+    for round in 0..cx.rounds() {
+        let [first, second] = [1, 2].map(|byte| byte + (round % 100) as u8 * 2);
+        let spaces = [first, second].map(|byte| {
+            let space = Active::own(cx);
+            map(cx, &space, Some(start), 4, WRITE).expect("room");
+            put(cx, &space, place(3), &mut [byte; 8]).expect("it may be written");
+            space.leave()
+        });
+        let [mine, other] = &spaces;
+        let copies = |cx: &mut Cx| {
+            let mut was = [1; LEN];
+            get(cx, other, at, &mut was).expect("nobody has touched it");
+            assert_eq!(was, [0; LEN], "a new page is empty");
+            put(cx, other, at, &mut [second; LEN]).expect("it may be written");
+            get(cx, other, at, &mut was).expect("it may be read");
+            assert_eq!(was, [second; LEN], "what the other one has");
+            let mut last = [0; 8];
+            get(cx, other, place(3), &mut last).expect("it may be read");
+            assert_eq!(last, [second; 8], "what the other one has");
+        };
+        if round % 2 == 0 {
+            copies(cx)
+        } else {
+            Active::with(cx, mine, |cx, _| copies(cx))
+        }
+        // Its child has the same pages. A write into one of the two isn't seen by the other.
+        let child = shared_tests::fork(cx, other);
+        put(cx, &child, at, &mut [first; LEN]).expect("it may be written");
+        for (space, want) in [(&child, first), (other, second), (mine, 0)] {
+            Active::with(cx, space, |cx, space| {
+                let mut was = [1; LEN];
+                get(cx, space, at, &mut was).expect("it may be read");
+                assert_eq!(was, [want; LEN], "somebody else's bytes")
+            })
+        }
+        protect(cx, other, range(va(place(1)), 1), Some(READ)).expect("it's mapped");
+        unmap(cx, other, range(va(place(3)), 1)).expect("it's mapped");
+        let part = (place(1) - at) as usize;
+        assert_eq!(
+            put(cx, other, at, &mut [9; LEN]),
+            Err(part),
+            "how far it got"
+        );
+        let mut was = [0; LEN];
+        get(cx, other, at, &mut was).expect("it may be read");
+        let (wrote, kept) = was.split_at(part);
+        assert!(
+            wrote.iter().all(|byte| *byte == 9),
+            "what came before the end"
+        );
+        assert!(
+            kept.iter().all(|byte| *byte == second),
+            "it wrote where it may not"
+        );
+        assert_eq!(get(cx, other, place(3) - 4, &mut [0; 8]), Err(4), "a hole");
+        drop((child, spaces));
+        cx.drain();
+        cx.round_done()
+    }
 }
 
 /// What a program may ask for by mistake is an answer, and changes nothing.

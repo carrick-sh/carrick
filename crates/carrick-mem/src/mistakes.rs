@@ -83,14 +83,10 @@ carrick_wire::mistakes! {
         says "what the space says of page"];
     /// A mapping goes in another's place. The old one is gone before there is memory for the new one.
     MapTakesOutFirst => ["carrick-ladder a_map_that_fails_changes_nothing" says "it did half of it"];
-    /// A copy finds that a page is missing or shared, and takes that for the program's mistake.
-    ACopyTriesOnce => ["carrick-ladder a_mapping_takes_anothers_place"
-            says "there was always a page here",
-        "carrick-ladder rows::a_child_writes_from_a_page_it_never_touched" says "a page it never touched",
-        "carrick-ladder rows::a_status_goes_into_a_shared_page" says "a shared page"];
-    /// Another CPU has repaired the page, and the kernel's own copy goes on at once. An Arm CPU may still refuse.
-    ACopyGoesOnWithoutABarrier => ["carrick-ladder rows::a_copy_finds_what_another_cpu_has_mapped"
-        says "PAGE: a CPU refuses a page that is there"];
+    /// A copy finds that a page is missing or shared, and takes that for the program's mistake. Every new page is
+    /// missing at first, so each test that copies anything notices it. This has one for each direction.
+    ACopyTriesOnce => ["carrick-ladder rows::a_page_comes_at_the_first_touch" says "it may be read",
+        "carrick-ladder rows::a_status_goes_into_a_shared_page" says "it may be written"];
     /// A CPU refuses a page that another one has mapped meanwhile, and the kernel takes that for the program's mistake.
     StaleRefusalIsAFault => ["carrick-ladder a_page_mapped_just_now"
         says "a refusal that is out of date isn't the program's mistake"];
@@ -190,7 +186,8 @@ carrick_wire::mistakes! {
     /// At which change it shows is up to the CPU, which may drop a page by itself.
     FlushesOnePage => ["carrick-ladder a_change_costs_one_flush" says ", with "];
     /// The CPU's own copy goes to the program that runs here, whichever was meant.
-    CopiesIntoAnySpace => ["carrick-ladder control_copy_into_another_space" says "it went somewhere"];
+    CopiesIntoAnySpace => ["carrick-ladder rows::a_copy_into_another_space"
+        says "what the other one has"];
     /// A copy that was stopped goes on, and writes to its beginning once more.
     CopyStartsAgain => ["carrick-ladder a_copy_carries_on_where_it_stopped" says "it went on somewhere else"];
     /// A CPU still has the page's old code when the new code may run.

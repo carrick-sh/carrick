@@ -86,7 +86,9 @@ fn as_program(
         if cpu() == 0 {
             return Ok(faults);
         }
-        space.resolve(&mut cx.at, &cx.me, at, access)?
+        space.resolve(&mut cx.at, &cx.me, at, access)?;
+        // A program comes back through the end of a trap, and then its CPU looks at the page tables again.
+        Cpu::publish_entries()
     }
     panic!("a fault that never ends")
 }
