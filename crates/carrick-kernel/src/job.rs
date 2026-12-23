@@ -223,9 +223,11 @@ impl<S: Sys> Observer<Outgoing<S>> for Job<S> {
     fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, got: OutGot) {
         match got {
             OutGot::Taken => Job::empty_the_next(this, at),
-            OutGot::Room(_) | OutGot::Broken(_) | OutGot::ToSend(..) | OutGot::Over(_) => {
-                stop("a job only waits until its bytes are gone")
-            }
+            OutGot::Turn
+            | OutGot::Room(_)
+            | OutGot::Broken(_)
+            | OutGot::ToSend(..)
+            | OutGot::Over(_) => stop("a job only waits until its bytes are gone"),
         }
     }
 }

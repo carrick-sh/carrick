@@ -229,9 +229,24 @@ carrick_wire::mistakes! {
         "carrick-ladder a_report_that_is_refused_stops_the_kernel" says "passes, and should stop",
         "carrick-ladder a_close_that_is_refused_stops_the_kernel" says "passes, and should stop"];
     /// Two writers copy into the same room.
-    NoTurnForWriters => ["carrick-ladder two_writers_keep_their_lines_whole"
-        says "two writers got in each other's way"];
-    /// A write faults halfway, and nobody hears what had gone before.
+    NoTurnForWriters => ["carrick-ladder the_count_never_goes_back" says "the lines are wrong"];
+    /// A writer goes on as soon as one byte is free, and the rest of its line comes later.
+    AByteIsRoomEnough => ["carrick-ladder a_line_waits_until_all_of_it_fits" says "a line is torn"];
+    /// It writes only up to the end of the ring, and gives its turn back there.
+    StopsAtTheEndOfTheRing => ["carrick-ladder a_line_waits_until_all_of_it_fits" says "a line is torn"];
+    /// Whoever wants less room goes past a writer that waits for more.
+    NobodyWaitsBehindTheFirst => ["carrick-ladder a_page_beside_a_flood_of_lines"
+        says "the page doesn't come right after the child's turn"];
+    /// It is killed while it waits for room, and nobody else ever writes.
+    KilledWriterKeepsItsTurn => ["carrick-ladder a_turn_that_ends_without_room"
+        says "the child never got its turn"];
+    /// The host closes its end, whoever waited for room hears of that, and nobody behind it does.
+    BrokenKeepsTheTurn => ["carrick-ladder a_turn_that_ends_without_room"
+        says "one of the two still waits"];
+    /// A short write runs into a hole, and the bytes before it go.
+    HalfALineGoes => ["carrick-ladder a_line_that_faults_halfway" says "half a line has gone",
+        "carrick-ladder a_write_stops_at_a_hole" says "carrick's answers to"];
+    /// A long write faults halfway, and nobody hears what had gone before.
     PartialCopyLost => ["carrick-ladder a_write_that_faults_halfway"
         says "the program didn't hear that its bytes are gone"];
     /// The last program has let go of a stream, and it's closed at once, with bytes still queued.

@@ -188,7 +188,7 @@ mod on_carrick {
     use carrick_wire::{Count, How};
     use std::time::Duration;
 
-    /// Each piece has two: its last byte, to see whether all of it is there, and the piece.
+    /// The stream takes a piece whole or not at all, so nobody has to look at it before.
     #[test]
     fn a_write_copies_each_piece_once() {
         alone(Duration::from_secs(30), || {
@@ -207,7 +207,7 @@ mod on_carrick {
             let life = |len: usize| {
                 let machine = Machine::builder(System::from_kernel_file(kernel.clone()));
                 let machine = machine.cpus(1).memory(64 << 20);
-                let machine = machine.start(Duration::from_secs(30)).expect("a machine");
+                let machine = machine.start(Duration::from_secs(15)).expect("a machine");
                 // As long in both, so that the program's stack is the same.
                 let call = format!("call:{write:x},1,{from:x},{len:04x}");
                 let running = machine.run(launch_file(file.clone(), "asks", &[&call]));
@@ -222,11 +222,7 @@ mod on_carrick {
             };
             let nothing = life(0);
             for (len, pieces) in [(100, 1), (PAGE, 1), (3 * PAGE + 100, 4)] {
-                assert_eq!(
-                    life(len) - nothing,
-                    2 * pieces,
-                    "copies for a write of {len}"
-                );
+                assert_eq!(life(len) - nothing, pieces, "copies for a write of {len}");
             }
         })
     }

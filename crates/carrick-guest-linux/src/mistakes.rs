@@ -14,8 +14,6 @@ carrick_wire::mistakes! {
     AddressBeforeDescriptor => [
         "carrick-ladder a_call_with_two_mistakes_hears_of_the_first" says "carrick's answers to",
         "carrick-ladder every_listed_program_ran" says "not as on Linux"];
-    /// `write` hands on the bytes before a hole, and says how many there were.
-    HalfAPieceGoes => ["carrick-ladder a_write_stops_at_a_hole" says "carrick's answers to"];
     /// A record is copied out of a program's memory a second time, and what was checked isn't what is used.
     ARecordIsFetchedTwice => ["carrick-ladder a_record_is_copied_once" says "copies for a record, twice"];
     /// The bytes of a `write` are fetched from the program twice.

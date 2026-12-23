@@ -10,9 +10,9 @@ use carrick_ladder::{
     fake_cpu::{Asked, FakeCpu, Host, Step},
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
-        CODE, DONE, Dice, EXITED, HERE, LEAVE, PAGE, ROOM, Slow, THERE, WAIT, boot, boot_with,
-        code, fill, in_pieces, kill, kill_without_interrupt, launch, launch_as, only_one_is_at,
-        page, refused, short, sorted, stop, stop_beside, took, write, writers,
+        CODE, DONE, Dice, EXITED, HERE, LEAVE, PAGE, ROOM, Slow, THERE, WAIT, are_whole, boot,
+        boot_with, code, fill, in_pieces, kill, kill_without_interrupt, launch, launch_as,
+        only_one_is_at, page, refused, short, sorted, stop, stop_beside, took, write, writers,
     },
     toy::{KILL, PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
 };
@@ -1060,6 +1060,8 @@ impl Crowd {
             Request::Close { stream } => {
                 let (job, all) = self.open.remove(&stream.0).expect("a stream that is open");
                 let known = &self.jobs[job as usize - 1];
+                // Also those of a program that was killed.
+                assert!(are_whole(&all), "a line is torn");
                 let [(own, wanted), child] = sorted(&all, known.lines[0], known.lines[1]);
                 assert!(wanted.starts_with(&own) && (known.killed || own == wanted));
                 assert!(child.1.starts_with(&child.0), "a child's lines");

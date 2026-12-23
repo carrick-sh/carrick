@@ -273,6 +273,7 @@ jobs:
         tests:
           - streams a_host_that_answers_in_any_order the_last_end_closes_after_the_bytes
           - streams a_host_that_closes_beside_a_writer two_writers_keep_their_lines_whole
+          - streams a_turn_that_ends_without_room
           - >-
             fake_kernel
             a_thread_is_whole_on_the_next_cpu

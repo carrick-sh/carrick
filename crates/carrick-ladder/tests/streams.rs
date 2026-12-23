@@ -7,9 +7,9 @@ use carrick_ladder::{
     alone::{alone, stops},
     fake_cpu::{Asked, Host, Step},
     hosted::{
-        CODE, DONE, Dice, EXITED, HERE, LEAVE, OWN_LINE, PAGE, ROOM, Slow, THERE, WAIT, boot, code,
-        in_pieces, launch, launch_as, only_one_is_at, page, refused, right, sorted, stop, took,
-        write, writers, writers_to,
+        CODE, DONE, Dice, EXITED, HERE, LEAVE, LINE, OWN_LINE, PAGE, ROOM, Slow, THERE, WAIT,
+        are_whole, boot, code, in_pieces, kill, launch, launch_as, only_one_is_at, page, refused,
+        right, sorted, stop, took, write, writers, writers_to,
     },
     toy::{Refusal, START_BESIDE, WRITE_ERROR, WRITE_LINE},
 };
@@ -316,21 +316,20 @@ fn as_long_as<const RUN: usize>() {
                 assert!(len <= RUN * PAGE, "more than its buffer: {ring:?}")
             }
         });
-        assert_eq!(slow.longest, RUN * PAGE, "all that was in the stream");
+        let whole = RUN * PAGE / 1000 * 1000;
+        assert_eq!(slow.longest, whole, "as many lines as fit into the stream");
         assert_eq!(slow.news, [(job, News::Loaded), (job, EXITED)]);
         assert_eq!(slow.closed, [page(&code)[..1000].repeat(lines)]);
     }
     stop(host)
 }
-/// A program and its child write into one stream, and the program ends first. None of their bytes is lost, and each
-/// one's come in order. The stream closes when the second one is over. The child comes with its first line while the
-/// program copies its own.
-///
-/// It doesn't look whether a line is whole. Today one that finds too little room is torn: #4623.
+/// A program and its child write into one stream, and the program ends first. Each one's lines are whole and in
+/// order, though the host never takes a whole number of them, and the stream closes when the second one is over. The
+/// child comes with its first line while the program copies its own.
 #[test]
 fn two_writers_keep_their_lines_whole() {
     // More than the one page that a stream holds here.
-    const LINES: u64 = if cfg!(miri) { 50 } else { 400 };
+    const LINES: u64 = if cfg!(miri) { 60 } else { 400 };
     alone("two_writers_keep_their_lines_whole", || {
         let mut host = in_pieces::<{ 12 << 20 }, 1>(2);
         let mut slow = Slow::new(1000);
@@ -353,6 +352,147 @@ fn two_writers_keep_their_lines_whole() {
         for (got, wanted) in sorted(all, LINES, 2 * LINES) {
             assert!(got == wanted, "two writers got in each other's way")
         }
+        assert!(are_whole(all), "a line is torn");
+        stop(host)
+    })
+}
+/// A program has its turn and too little room for its line, and its child stands behind it with another line. The host
+/// takes half a line at a time. The first line still comes whole, once from the start of the ring, and once over its end.
+#[test]
+fn a_line_waits_until_all_of_it_fits() {
+    const LINE: usize = 100;
+    // Not all of the page, or the program itself would be held at `WAIT`.
+    const HALF: usize = PAGE / 2;
+    alone("a_line_waits_until_all_of_it_fits", || {
+        let mut host = in_pieces::<{ 12 << 20 }, 1>(2);
+        let child = code(&[Step::Load(WAIT), write(CODE, LINE), LEAVE]);
+        let start = [START_BESIDE, CODE + 5 * Step::LEN, child.len() as u64];
+        for (job, more) in [(1, HALF), (2, HALF - LINE / 2)] {
+            let own = [
+                write(CODE, HALF),
+                write(CODE, more),
+                Step::Call(start),
+                write(CODE, LINE),
+                LEAVE,
+            ];
+            let program = [code(&own), child.clone()].concat();
+            host.hold(WAIT);
+            launch(&mut host, job, [0, 1, 0], &program);
+            let mut slow = Slow::new(LINE / 2);
+            let open = slow.keep_the_open(&mut host);
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, WAIT);
+            host.let_go(WAIT);
+            slow.serve(&mut host, |_, _| ());
+            slow.take(&mut host, open);
+            slow.serve(&mut host, |_, _| ());
+            let [own, its] = [page(&program), page(&child)];
+            let all = [&own[..HALF], &own[..more], &own[..LINE], &its[..LINE]].concat();
+            assert!(slow.closed == [all], "a line is torn")
+        }
+        stop(host)
+    })
+}
+/// A program writes a whole page, and its child writes short lines all the time. The stream holds one page, so the
+/// program needs all of it. It gets that before the child goes on, though the child would find room far sooner.
+#[test]
+fn a_page_beside_a_flood_of_lines() {
+    const SHORT: usize = 100;
+    const LINES: usize = 200;
+    alone("a_page_beside_a_flood_of_lines", || {
+        let mut host = in_pieces::<{ 12 << 20 }, 1>(2);
+        let times = LINES as u64 - 1;
+        let child = code(&[write(CODE, SHORT), Step::Repeat { back: 1, times }, LEAVE]);
+        let start = [START_BESIDE, CODE + 4 * Step::LEN, child.len() as u64];
+        let own = [
+            Step::Call(start),
+            Step::Load(WAIT),
+            write(CODE, PAGE),
+            LEAVE,
+        ];
+        let program = [code(&own), child.clone()].concat();
+        host.hold(WAIT);
+        launch(&mut host, 1, [0, 1, 0], &program);
+        // The child has filled the stream, and has its next turn. The program comes after it.
+        let mut slow = Slow::new(SHORT);
+        let open = slow.keep_the_open(&mut host);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, WAIT);
+        host.let_go(WAIT);
+        slow.serve(&mut host, |_, _| ());
+        slow.take(&mut host, open);
+        slow.serve(&mut host, |_, _| ());
+        let line = &page(&child)[..SHORT];
+        let before = PAGE / SHORT + 1;
+        let all = [
+            line.repeat(before),
+            page(&program),
+            line.repeat(LINES - before),
+        ]
+        .concat();
+        assert!(
+            slow.closed == [all],
+            "the page doesn't come right after the child's turn"
+        );
+        stop(host)
+    })
+}
+/// A program has its turn and waits for room, and its child stands behind it. Once the program is killed there, and the
+/// child goes on. Once the host closes its end, and both hear of it. It's one test, because Miri takes longest to boot.
+#[test]
+fn a_turn_that_ends_without_room() {
+    // Not all of the page, or the program itself would be held at `WAIT`.
+    const HALF: usize = PAGE / 2;
+    /// Until both wait. Returns the stream's `Open`, which the host hasn't answered, and the program.
+    fn both_wait(host: &mut Host, slow: &mut Slow, job: u32, child: &[u8]) -> (Asked, Vec<u8>) {
+        let start = [START_BESIDE, CODE + 5 * Step::LEN, child.len() as u64];
+        let own = [
+            write(CODE, HALF),
+            Step::Repeat { back: 1, times: 1 },
+            Step::Call(start),
+            write(CODE, HALF),
+            LEAVE,
+        ];
+        let program = [&code(&own), child].concat();
+        host.hold(WAIT);
+        launch(host, job, [0, 1, 0], &program);
+        // While a CPU is held, it hears no answer. So the stream opens only once both wait.
+        let open = slow.keep_the_open(host);
+        slow.serve(host, |_, _| ());
+        only_one_is_at(host, WAIT);
+        host.let_go(WAIT);
+        slow.serve(host, |_, _| ());
+        assert_eq!(host.held(), [], "both wait");
+        (open, program)
+    }
+    alone("a_turn_that_ends_without_room", || {
+        let mut host = in_pieces::<{ 12 << 20 }, 1>(2);
+
+        let mut slow = Slow::new(PAGE);
+        let child = code(&[Step::Load(WAIT), write(CODE, 100), LEAVE]);
+        let (open, program) = both_wait(&mut host, &mut slow, 1, &child);
+        kill(&mut host, 1);
+        slow.serve(&mut host, |_, _| ());
+        slow.take(&mut host, open);
+        slow.serve(&mut host, |_, _| ());
+        let all = [&page(&program)[..HALF].repeat(2), &page(&child)[..100]].concat();
+        assert!(slow.closed == [all], "the child never got its turn");
+
+        let mut slow = Slow::new(PAGE);
+        let until_it_fails = Step::Until {
+            back: 1,
+            n: Refusal::NoOutput as u64,
+        };
+        let child = code(&[Step::Load(WAIT), write(CODE, 100), until_it_fails, LEAVE]);
+        let (open, _) = both_wait(&mut host, &mut slow, 2, &child);
+        slow.take(&mut host, open);
+        let is_send = |_: &Slow, asked: &Request| matches!(asked, Request::Send { .. });
+        let send = slow.keep(&mut host, is_send).pop().expect("a page");
+        host.answer(send, refused(HostError::Closed));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.sent, 0, "the host takes no more, and gets more");
+        assert_eq!(slow.news, [(2, News::Loaded), (2, EXITED)]);
+        assert_eq!(slow.closed, [b""], "one of the two still waits");
         stop(host)
     })
 }
@@ -404,24 +544,61 @@ fn an_open_that_the_host_refuses() {
     })
 }
 
-/// The program hears how much has gone, as if it had asked for no more than that.
+/// A program writes a long piece that runs into a hole. It hears how much has gone, as if it had asked for no more than
+/// that.
 #[test]
 fn a_write_that_faults_halfway() {
     alone("a_write_that_faults_halfway", || {
-        // Its own page and its stack's, and then nothing.
-        const END: u64 = CODE + 2 * PAGE as u64;
+        // More than what goes in as one.
+        const GOOD: usize = PAGE + 1000;
         let mut host = boot(1);
-        let until_it_hears = Step::Until { back: 1, n: 10 };
-        let code = code(&[write(END - 10, 30), until_it_hears, LEAVE]);
+        let until_it_hears = Step::Until {
+            back: 1,
+            n: GOOD as u64,
+        };
+        let from = END - GOOD as u64;
+        let code = code(&[write(from, GOOD + 20), until_it_hears, LEAVE]);
         launch(&mut host, 1, [0, 1, 0], &code);
-        let mut slow = Slow::new(PAGE);
+        let mut slow = Slow::new(2 * PAGE);
         slow.serve(&mut host, |slow, request| {
             let all: usize = slow.open.values().map(Vec::len).sum();
             let more = matches!(request, Request::Send { .. }) && all > 0;
             assert!(!more, "the program didn't hear that its bytes are gone")
         });
         assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)]);
-        assert_eq!(slow.closed, [vec![0; 10]]);
+        assert_eq!(slow.closed, [vec![0; GOOD]]);
+        stop(host)
+    })
+}
+/// Behind a toy program's own page and its stack's there is nothing.
+const END: u64 = CODE + 2 * PAGE as u64;
+/// The same with a short line. It goes in whole or not at all, as into a pipe of Linux. So the program hears that its
+/// buffer is bad, and nobody ever sees half of that line. The next one is right behind the one before.
+#[test]
+fn a_line_that_faults_halfway() {
+    alone("a_line_that_faults_halfway", || {
+        let mut host = boot(1);
+        let until_it_hears = Step::Until {
+            back: 1,
+            n: Refusal::BadAddress as u64,
+        };
+        let code = code(&[
+            write(CODE, 50),
+            write(END - 10, 30),
+            until_it_hears,
+            write(CODE, 20),
+            LEAVE,
+        ]);
+        launch(&mut host, 1, [0, 1, 0], &code);
+        let mut slow = Slow::new(PAGE);
+        slow.serve(&mut host, |slow, _| {
+            let all: usize = slow.open.values().map(Vec::len).sum();
+            assert!(all <= 70, "half a line has gone")
+        });
+        assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)]);
+        let page = page(&code);
+        let all = [&page[..50], &page[..20]].concat();
+        assert!(slow.closed == [all], "half a line has gone");
         stop(host)
     })
 }
@@ -786,6 +963,10 @@ fn in_any_order(mut host: Host) {
             Request::Close { stream } => {
                 let out = open.remove(&stream.0).expect("it's open");
                 let [times, child] = jobs[&out.job].lines(out.offer);
+                // One that the host closed may end in the middle of a line.
+                let lines = out.bytes.len() / LINE * LINE;
+                let whole = out.closed || lines == out.bytes.len();
+                assert!(whole && are_whole(&out.bytes[..lines]), "a line is torn");
                 for (got, wanted) in sorted(&out.bytes, times, child) {
                     let right = if out.closed {
                         wanted.starts_with(&got)

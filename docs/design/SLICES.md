@@ -1129,7 +1129,7 @@ impl<S: Sys> Stream<S> {
     pub(crate) fn open(at: &mut At<'_, Top>, requests: &'static Requests<S>, offer: Offer) -> Result<Ref<Stream<S>>, NoMemory>;
     pub(crate) fn channel(&self) -> &Ref<Channel<S>>;         // for a job, which mustn't keep the stream open
 }
-enum OutWant { Room, ToSend, Taken(u64) }                     // `Taken`: the host has the first n bytes, or never will
+enum OutWant { Turn { at_once: u64 }, Room { at_once: u64 }, ToSend, Taken(u64) }   // `Taken`: the host has the first n bytes, or never will
 pub enum InFlight<S: Sys> { Channel { channel: Ref<Channel<S>>, half: Half }, Command, Report }   // `Held` goes
 impl<S: Sys> Channel<S> { pub(crate) fn answered(this: &Ref<Self>, at: &mut At<'_, Drain>, half: Half, slot: OwnedSlot, reply: Reply); }   // from `HostPort::drain`
 // `Requests` also gets the free stream ids, and the pools of `Stream` and `Channel`
@@ -1138,9 +1138,10 @@ impl<S: Sys> Channel<S> { pub(crate) fn answered(this: &Ref<Self>, at: &mut At<'
 - **Why two types.** An object that waits at its own gate keeps itself alive. So a `Stream` that did would never end, and stdout would never close. Programs hold the `Stream`. When its last `Ref` goes, it tells the `Channel`, which sends what is queued, takes back its nodes and closes.
 - **Nothing else goes out for a stream until its `Open` is answered.** Bytes may be written meanwhile.
 - **A stream holds 64 KiB, or less if the memory is in pieces** (`DESIGN.md` 4.8). There is one path: the ring is as long as the run of frames that it got.
-- **When the host closes its end,** the queued bytes are dropped, and the next `write` gets the error. Nobody waits for room that won't come.
+- **A write of up to 4,096 bytes goes in as one,** whoever else writes, as into a pipe of Linux (`PIPE_BUF` in pipe(7)). A writer first gets its turn. If too little is free, it keeps the turn and waits for room, and all others wait behind it. Without a turn, short lines could go past a write of 4,096 bytes for ever. Where the ring ends, the write goes on at its beginning, in the same turn. If it fails halfway, because the program's buffer ends there or its memory does, none of it goes. A longer write takes what is free, and others may come in between.
+- **When the host closes its end,** the queued bytes are dropped, and the next `write` gets the error. Nobody waits for room that won't come: a writer in its turn hears of it, and so does everybody behind it.
 - **A stream asks for input only after somebody's first `read`.** So standard output never asks.
-- **A stream counts bytes, and Linux counts pages.** A write that runs into a hole leaves here what was good. A pipe on Linux takes each page of the buffer whole or not at all, so 8 good bytes before a hole are EFAULT. That is Linux's own rule and not the stream's: `carrick-guest-linux/src/write.rs` looks at each page before it hands it on. Leave the stream as it is.
+- **Where a long write stops at a hole is the personality's business.** A pipe on Linux takes a buffer in pieces of a page, each whole or not at all. So 8 good bytes before a hole are EFAULT, and 5000 are 4096. `carrick-guest-linux/src/write.rs` cuts the buffer into these pieces, and the stream takes each one whole or not at all. If somebody hands the stream more at once, it keeps what was good.
 
 *Faked:* the CPU and the host. `fake_cpu/host.rs` has a host that never answers by itself. A test takes each request, keeps it, and answers what it likes. The fake CPU knows when every CPU sleeps and nothing is on its way to one. So "the kernel doesn't do that yet" is a kernel that sleeps, and needs no time limit. A test can also hold whoever comes to an address of its program. That CPU then counts as one that sleeps. So two CPUs meet in the middle of a copy, each time and not by luck.
 
@@ -1160,9 +1161,13 @@ The host remembers jobs, offers and streams as `carrick`'s own does (`fake_cpu/b
 | `a_stream_holds_as_much_as_a_pipe` | it holds its answer to the `Open` back. The program writes 64 KiB and goes on, so it hasn't slept once, and sleeps at the next byte. No clock decides that. Then all of it goes in one piece |
 | `a_stream_in_memory_that_is_all_in_pieces` | the same, in a kernel where no two free frames are neighbours. Programs start, and each has a stream of one page |
 | `a_stream_as_long_as_the_longest_run` | the same, in a kernel that has at most four free frames side by side. Each program has a stream of four pages |
-| `two_writers_keep_their_lines_whole` | it is slow, and two programs have one stream, of a single page. The second one comes while the first one copies. No byte is lost, and each one's come in order. Whether a line is whole it doesn't say yet (#4623) |
-| `the_last_end_closes_after_the_bytes` | the same, and the first program is over long before the second one |
-| `a_write_that_faults_halfway` | nothing odd. The program's buffer ends where nothing is mapped |
+| `two_writers_keep_their_lines_whole` | it is slow, and two programs have one stream, of a single page. The second one comes while the first one copies. Every line is whole, though the ring and what the host takes at a time are no multiple of a line |
+| `a_line_waits_until_all_of_it_fits` | it takes 50 bytes at a time. A program waits with a line of 100 in its turn, and its child stands behind it. No clock decides who is first. The line comes whole, also over the end of the ring |
+| `a_page_beside_a_flood_of_lines` | it takes 100 bytes at a time. A program wants to write a whole page into a stream of one page, and its child writes short lines all the time. The page comes right after the line that has its turn |
+| `a_turn_that_ends_without_room` | it takes nothing. A program waits for room in its turn, and its child stands behind it. Once the program is killed, and the child goes on. Once the host wants no more, and both hear of that |
+| `the_last_end_closes_after_the_bytes` | it is slow, and the first program is over long before the second one |
+| `a_write_that_faults_halfway` | nothing odd. The program writes more than a page, and its buffer ends where nothing is mapped. It hears how much has gone |
+| `a_line_that_faults_halfway` | the same with 30 bytes. None of them go |
 | `an_open_that_the_host_refuses` | it wants nothing |
 | `a_host_that_closes_beside_a_writer` | it wants no more, while a program copies. 100 programs, one after another |
 | `a_reply_that_claims_too_much_stops_the_kernel`, `a_reply_of_nothing_stops_the_kernel`, `an_open_that_moves_bytes_stops_the_kernel`, `a_report_that_moves_bytes_stops_the_kernel`, `a_report_that_is_refused_stops_the_kernel`, `a_close_that_is_refused_stops_the_kernel`, `a_question_for_a_command_that_is_dropped_stops_the_kernel` | it breaks the rules |
@@ -1172,9 +1177,9 @@ The host remembers jobs, offers and streams as `carrick`'s own does (`fake_cpu/b
 
 At the end of each that doesn't stop the kernel, the kernel looks whether every slot and number is back. Two more were planned, and others do their work. `LooksThenClears` loses a reply before the sleep, and `a_host_that_closes_beside_a_writer` notices that too. An object that must run before its CPU idles is in `a_wait_ends_in_time_on_an_idle_cpu`, on real CPUs.
 
-*Planted:* the eight that T6 tried and that no test of its own noticed, and `ClosesBeforeTheBytes`. The review added the plain slips beside them: `OneByteLess`, `StderrIsForgotten`, `ReportBeforeTheOpen`, `ClosedTakesSomething` and `BytesForNothingPass`. They are in `carrick-kernel/src/mistakes.rs`. The larger stream added `ARingLongerThanItsBuffer` and `OnlyOnePageIsShort`, and `ABufferIsAllOrNothing` in `carrick-mem`.
+*Planted:* the eight that T6 tried and that no test of its own noticed, and `ClosesBeforeTheBytes`. The review added the plain slips beside them: `OneByteLess`, `StderrIsForgotten`, `ReportBeforeTheOpen`, `ClosedTakesSomething` and `BytesForNothingPass`. They are in `carrick-kernel/src/mistakes.rs`. The larger stream added `ARingLongerThanItsBuffer` and `OnlyOnePageIsShort`, and `ABufferIsAllOrNothing` in `carrick-mem`. A writer's turn (#4623) added `AByteIsRoomEnough`, `StopsAtTheEndOfTheRing`, `NobodyWaitsBehindTheFirst`, `KilledWriterKeepsItsTurn`, `BrokenKeepsTheTurn` and `HalfALineGoes`.
 
-*Under Miri:* four of these where two CPUs or two programs meet, with fewer lines and jobs. An x86 machine keeps most orders of memory by itself, and Miri doesn't. So a reply, or the command that came with it, can be there too early. **What that finds is luck:** with `TailRelaxed` or `LookRelaxed` planted in the ring, `the_last_end_closes_after_the_bytes` failed with one seed of four, and in another run with `TailRelaxed` with one of sixteen. The ring's own model is what holds those two. Miri's borrow rules are off, because they take minutes for the table of 16,384 slots. So nobody knows yet whether the whole kernel keeps them.
+*Under Miri:* five of these where two CPUs or two programs meet, one of them with two cases, with fewer lines and jobs. An x86 machine keeps most orders of memory by itself, and Miri doesn't. So a reply, or the command that came with it, can be there too early. **What that finds is luck:** with `TailRelaxed` or `LookRelaxed` planted in the ring, `the_last_end_closes_after_the_bytes` failed with one seed of four, and in another run with `TailRelaxed` with one of sixteen. The ring's own model is what holds those two. Miri's borrow rules are off, because they take minutes for the table of 16,384 slots. So nobody knows yet whether the whole kernel keeps them.
 
 *Later:* `Stream::read` and `Incoming`: slice 3, the first program that reads standard input. `Accept`, options, half-close: slice 8.
 
