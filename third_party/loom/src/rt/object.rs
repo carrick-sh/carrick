@@ -1,5 +1,5 @@
 use crate::rt;
-use crate::rt::{Access, Execution, Location, VersionVec};
+use crate::rt::{thread, Access, Execution, Location, VersionVec};
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -63,8 +63,14 @@ pub(super) enum Action {
     /// Action on a channel
     Channel(rt::mpsc::Action),
 
+    /// Action on a Mutex
+    Mutex(rt::mutex::Action),
+
     /// Action on a RwLock
     RwLock(rt::rwlock::Action),
+
+    /// Action on a thread's token
+    Park(rt::park::Action),
 
     /// Generic action with no specialized dependencies on access.
     Opaque,
@@ -140,6 +146,12 @@ objects! {
 
     // Tracks access to a memory cell
     Cell(rt::cell::State),
+
+    // A thread's token for `park`
+    Park(rt::park::State),
+
+    // The order of all `SeqCst` fences
+    Fence(rt::fence::State),
 }
 
 impl<T> Store<T> {
@@ -208,15 +220,35 @@ impl<T> Store<T> {
 }
 
 impl Store {
-    pub(super) fn last_dependent_access(&self, operation: Operation) -> Option<&Access> {
+    /// Calls `f` with every access that `operation` depends on.
+    pub(super) fn dependent_accesses(
+        &self,
+        operation: Operation,
+        limited: bool,
+        f: impl FnMut(&Access),
+    ) {
         match &self.entries[operation.obj.index] {
-            Entry::Arc(entry) => entry.last_dependent_access(operation.action.into()),
-            Entry::Atomic(entry) => entry.last_dependent_access(operation.action.into()),
-            Entry::Mutex(entry) => entry.last_dependent_access(),
-            Entry::Condvar(entry) => entry.last_dependent_access(),
-            Entry::Notify(entry) => entry.last_dependent_access(),
-            Entry::RwLock(entry) => entry.last_dependent_access(),
-            Entry::Channel(entry) => entry.last_dependent_access(operation.action.into()),
+            Entry::Arc(entry) => entry
+                .dependent_accesses(operation.action.into())
+                .for_each(f),
+            Entry::Atomic(entry) => entry
+                .dependent_accesses(operation.action.into())
+                .for_each(f),
+            Entry::Park(entry) => entry
+                .dependent_accesses(operation.action.into())
+                .for_each(f),
+            Entry::Fence(entry) => entry.dependent_accesses().for_each(f),
+            Entry::Mutex(entry) => entry
+                .dependent_accesses(operation.action.into(), limited)
+                .for_each(f),
+            Entry::Condvar(entry) => entry.dependent_accesses().for_each(f),
+            Entry::Notify(entry) => entry.dependent_accesses().for_each(f),
+            Entry::RwLock(entry) => entry
+                .dependent_accesses(operation.action.into(), limited)
+                .for_each(f),
+            Entry::Channel(entry) => entry
+                .dependent_accesses(operation.action.into(), limited)
+                .for_each(f),
             obj => panic!(
                 "object is not branchable {:?}; ref = {:?}",
                 obj, operation.obj
@@ -227,21 +259,21 @@ impl Store {
     pub(super) fn set_last_access(
         &mut self,
         operation: Operation,
+        thread: thread::Id,
         path_id: usize,
         dpor_vv: &VersionVec,
     ) {
+        let action = operation.action;
         match &mut self.entries[operation.obj.index] {
-            Entry::Arc(entry) => entry.set_last_access(operation.action.into(), path_id, dpor_vv),
-            Entry::Atomic(entry) => {
-                entry.set_last_access(operation.action.into(), path_id, dpor_vv)
-            }
-            Entry::Mutex(entry) => entry.set_last_access(path_id, dpor_vv),
+            Entry::Arc(entry) => entry.set_last_access(action.into(), thread, path_id, dpor_vv),
+            Entry::Atomic(entry) => entry.set_last_access(action.into(), thread, path_id, dpor_vv),
+            Entry::Park(entry) => entry.set_last_access(action.into(), thread, path_id, dpor_vv),
+            Entry::Fence(entry) => entry.set_last_access(path_id, dpor_vv),
+            Entry::Mutex(entry) => entry.set_last_access(action.into(), thread, path_id, dpor_vv),
             Entry::Condvar(entry) => entry.set_last_access(path_id, dpor_vv),
             Entry::Notify(entry) => entry.set_last_access(path_id, dpor_vv),
-            Entry::RwLock(entry) => entry.set_last_access(path_id, dpor_vv),
-            Entry::Channel(entry) => {
-                entry.set_last_access(operation.action.into(), path_id, dpor_vv)
-            }
+            Entry::RwLock(entry) => entry.set_last_access(action.into(), thread, path_id, dpor_vv),
+            Entry::Channel(entry) => entry.set_last_access(action.into(), path_id, dpor_vv),
             _ => panic!("object is not branchable"),
         }
     }
@@ -266,6 +298,10 @@ impl<T> Ref<T> {
             index: self.index,
             _p: PhantomData,
         }
+    }
+
+    pub(super) fn index(self) -> usize {
+        self.index
     }
 
     pub(super) fn ref_eq(self, other: Ref<T>) -> bool {
@@ -433,6 +469,39 @@ impl From<Action> for rt::mpsc::Action {
     }
 }
 
+impl From<Action> for rt::mutex::Action {
+    fn from(action: Action) -> Self {
+        match action {
+            Action::Mutex(action) => action,
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl From<Action> for rt::rwlock::Action {
+    fn from(action: Action) -> Self {
+        match action {
+            Action::RwLock(action) => action,
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl From<Action> for rt::park::Action {
+    fn from(action: Action) -> Self {
+        match action {
+            Action::Park(action) => action,
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl From<rt::park::Action> for Action {
+    fn from(action: rt::park::Action) -> Self {
+        Action::Park(action)
+    }
+}
+
 impl From<rt::arc::Action> for Action {
     fn from(action: rt::arc::Action) -> Self {
         Action::Arc(action)
@@ -448,6 +517,12 @@ impl From<rt::atomic::Action> for Action {
 impl From<rt::mpsc::Action> for Action {
     fn from(action: rt::mpsc::Action) -> Self {
         Action::Channel(action)
+    }
+}
+
+impl From<rt::mutex::Action> for Action {
+    fn from(action: rt::mutex::Action) -> Self {
+        Action::Mutex(action)
     }
 }
 

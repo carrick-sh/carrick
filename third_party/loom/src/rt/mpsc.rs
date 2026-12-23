@@ -14,8 +14,10 @@ pub(super) struct State {
 
     /// Last access that was a send operation.
     last_send_access: Option<Access>,
-    /// Last access that was a receive operation.
+    /// Last access that was a receive operation, or looked for a message.
     last_recv_access: Option<Access>,
+    /// Last access that looked for a message.
+    last_try_access: Option<Access>,
 
     /// A synchronization point for synchronizing the sending threads and the
     /// channel.
@@ -45,8 +47,10 @@ pub(super) struct State {
 pub(super) enum Action {
     /// Send a message
     MsgSend,
-    /// Receive a message
+    /// Receive a message, or wait for one
     MsgRecv,
+    /// Look whether there is a message
+    MsgTry,
 }
 
 impl Channel {
@@ -56,6 +60,7 @@ impl Channel {
                 msg_cnt: 0,
                 last_send_access: None,
                 last_recv_access: None,
+                last_try_access: None,
                 sender_synchronize: Synchronize::new(),
                 receiver_synchronize: VecDeque::new(),
                 created: location,
@@ -132,6 +137,12 @@ impl Channel {
         })
     }
 
+    /// Is there a message now? Another thread may send one just before or just after.
+    pub(crate) fn has_message(&self, location: Location) -> bool {
+        self.state.branch_action(Action::MsgTry, location);
+        !self.is_empty()
+    }
+
     /// Returns `true` if the channel is currently empty
     pub(crate) fn is_empty(&self) -> bool {
         super::execution(|execution| self.get_state(&mut execution.objects).msg_cnt == 0)
@@ -162,17 +173,31 @@ impl State {
         }
     }
 
-    pub(super) fn last_dependent_access(&self, action: Action) -> Option<&Access> {
-        match action {
-            Action::MsgSend => self.last_send_access.as_ref(),
-            Action::MsgRecv => self.last_recv_access.as_ref(),
-        }
+    /// What `action` depends on. Any other order of the two may give another result.
+    pub(super) fn dependent_accesses(
+        &self,
+        action: Action,
+        limited: bool,
+    ) -> impl Iterator<Item = &Access> {
+        let (one, two) = match action {
+            Action::MsgSend => (&self.last_send_access, &self.last_try_access),
+            // Waiting for a message can't come before it was sent. See `rt::mutex` for the limit.
+            Action::MsgRecv if !limited => (&self.last_recv_access, &None),
+            Action::MsgRecv => (&self.last_recv_access, &self.last_send_access),
+            Action::MsgTry => (&self.last_recv_access, &self.last_send_access),
+        };
+        one.iter().chain(two)
     }
 
     pub(super) fn set_last_access(&mut self, action: Action, path_id: usize, version: &VersionVec) {
+        let access = Some(Access::new(path_id, version));
         match action {
-            Action::MsgSend => Access::set_or_create(&mut self.last_send_access, path_id, version),
-            Action::MsgRecv => Access::set_or_create(&mut self.last_recv_access, path_id, version),
+            Action::MsgSend => self.last_send_access = access,
+            Action::MsgRecv => self.last_recv_access = access,
+            Action::MsgTry => {
+                self.last_recv_access = access.clone();
+                self.last_try_access = access;
+            }
         }
     }
 }

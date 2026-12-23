@@ -1,4 +1,4 @@
-use crate::rt::{execution, thread, MAX_THREADS};
+use crate::rt::{thread, MAX_THREADS};
 
 #[cfg(feature = "checkpoint")]
 use serde::{Deserialize, Serialize};
@@ -18,16 +18,6 @@ impl VersionVec {
         }
     }
 
-    pub(crate) fn versions(
-        &self,
-        execution_id: execution::Id,
-    ) -> impl Iterator<Item = (thread::Id, u16)> + '_ {
-        self.versions
-            .iter()
-            .enumerate()
-            .map(move |(thread_id, &version)| (thread::Id::new(execution_id, thread_id), version))
-    }
-
     pub(crate) fn inc(&mut self, id: thread::Id) {
         self.versions[id.as_usize()] += 1;
     }
@@ -36,6 +26,14 @@ impl VersionVec {
         for (i, &version) in other.versions.iter().enumerate() {
             self.versions[i] = cmp::max(self.versions[i], version);
         }
+    }
+
+    /// Does this include any of these versions, one for each thread?
+    pub(super) fn has_any(&self, versions: &[u16; MAX_THREADS]) -> bool {
+        self.versions
+            .iter()
+            .zip(versions)
+            .any(|(mine, v)| v <= mine)
     }
 
     /// Returns the thread ID, if any, that is ahead of the current version.

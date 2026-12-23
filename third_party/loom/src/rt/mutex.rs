@@ -1,5 +1,5 @@
 use crate::rt::object;
-use crate::rt::{thread, Access, Location, Synchronize, VersionVec};
+use crate::rt::{thread, Access, Accesses, Location, Synchronize, VersionVec};
 
 use std::sync::atomic::Ordering::{Acquire, Release};
 
@@ -7,6 +7,18 @@ use tracing::trace;
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct Mutex {
     state: object::Ref<State>,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub(super) enum Action {
+    /// Take it, or wait for it
+    Lock,
+
+    /// Take it if it is free
+    TryLock,
+
+    /// Let it go
+    Unlock,
 }
 
 #[derive(Debug)]
@@ -18,8 +30,11 @@ pub(super) struct State {
     /// references the thread that currently holds the mutex.
     lock: Option<thread::Id>,
 
-    /// Tracks access to the mutex
+    /// Tracks who took the mutex, or tried to
     last_access: Option<Access>,
+
+    /// Each thread's last unlock
+    unlocks: Accesses,
 
     /// Causality transfers between threads
     synchronize: Synchronize,
@@ -32,6 +47,7 @@ impl Mutex {
                 seq_cst,
                 lock: None,
                 last_access: None,
+                unlocks: Accesses::default(),
                 synchronize: Synchronize::new(),
             });
 
@@ -42,16 +58,21 @@ impl Mutex {
     }
 
     pub(crate) fn acquire_lock(&self, location: Location) {
-        self.state.branch_acquire(self.is_locked(), location);
+        self.state
+            .branch_disable(Action::Lock, self.is_locked(), location);
         assert!(self.post_acquire(), "expected to be able to acquire lock");
     }
 
     pub(crate) fn try_acquire_lock(&self, location: Location) -> bool {
-        self.state.branch_opaque(location);
+        self.state.branch_action(Action::TryLock, location);
         self.post_acquire()
     }
 
-    pub(crate) fn release_lock(&self) {
+    pub(crate) fn release_lock(&self, location: Location) {
+        if super::may_branch() {
+            self.state.branch_action(Action::Unlock, location);
+        }
+
         super::execution(|execution| {
             let state = self.state.get_mut(&mut execution.objects);
 
@@ -112,14 +133,16 @@ impl Mutex {
                 execution.threads.seq_cst();
             }
 
-            // Block all **other** threads attempting to acquire the mutex
+            // Block all **other** threads that wait for the mutex. One that only tries goes on.
             for (id, thread) in execution.threads.iter_mut() {
                 if id == thread_id {
                     continue;
                 }
 
                 if let Some(operation) = thread.operation.as_ref() {
-                    if operation.object() == self.state.erase() {
+                    if operation.object() == self.state.erase()
+                        && operation.action() == object::Action::Mutex(Action::Lock)
+                    {
                         let location = operation.location();
                         trace!(state = ?self.state, thread = ?id,
                             "Mutex::post_acquire");
@@ -145,11 +168,31 @@ impl Mutex {
 }
 
 impl State {
-    pub(crate) fn last_dependent_access(&self) -> Option<&Access> {
-        self.last_access.as_ref()
+    /// Whoever takes it depends on everybody who took it or tried to, so the last of them is enough.
+    /// Whoever tries may also come before an unlock instead of after it. Whoever waits can't. But its
+    /// thread could have run until there, and with a limit on forced switches that is an order of its
+    /// own: it needs one switch less than any other with the same outcome.
+    pub(super) fn dependent_accesses(
+        &self,
+        action: Action,
+        limited: bool,
+    ) -> impl Iterator<Item = &Access> {
+        let unlocks = limited || action == Action::TryLock;
+        self.last_access
+            .iter()
+            .chain(self.unlocks.iter().filter(move |_| unlocks))
     }
 
-    pub(crate) fn set_last_access(&mut self, path_id: usize, version: &VersionVec) {
-        Access::set_or_create(&mut self.last_access, path_id, version);
+    pub(super) fn set_last_access(
+        &mut self,
+        action: Action,
+        thread: thread::Id,
+        path_id: usize,
+        version: &VersionVec,
+    ) {
+        match action {
+            Action::Unlock => self.unlocks.set(thread, path_id, version),
+            _ => self.last_access = Some(Access::new(path_id, version)),
+        }
     }
 }

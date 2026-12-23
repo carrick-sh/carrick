@@ -13,4 +13,4 @@ workspace = true
 carrick-wire.workspace = true
 
 [dev-dependencies]
-loom = "0.7.2" # MIT
+loom.workspace = true

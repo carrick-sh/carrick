@@ -1,5 +1,5 @@
 use crate::rt::alloc::Allocation;
-use crate::rt::{lazy_static, object, thread, Path};
+use crate::rt::{fair::Fair, fence, lazy_static, object, thread, Path};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -15,10 +15,15 @@ pub(crate) struct Execution {
 
     pub(crate) threads: thread::Set,
 
+    pub(super) fair: Fair,
+
     pub(crate) lazy_statics: lazy_static::Set,
 
     /// All loom aware objects part of this execution run.
     pub(super) objects: object::Store,
+
+    /// The order of all `SeqCst` fences, once there is one
+    pub(super) fences: Option<object::Ref<fence::State>>,
 
     /// Maps raw allocations to LeakTrack objects
     pub(super) raw_allocations: HashMap<usize, Allocation>,
@@ -61,8 +66,10 @@ impl Execution {
             id,
             path: Path::new(max_branches, preemption_bound, exploring),
             threads,
+            fair: Fair::default(),
             lazy_statics: lazy_static::Set::new(),
             objects: object::Store::with_capacity(max_branches),
+            fences: None,
             raw_allocations: HashMap::new(),
             arc_objs: HashMap::new(),
             max_threads,
@@ -120,7 +127,9 @@ impl Execution {
             id,
             path,
             threads,
+            fair: Fair::default(),
             objects,
+            fences: None,
             lazy_statics,
             raw_allocations,
             arc_objs,
@@ -135,9 +144,14 @@ impl Execution {
     pub(crate) fn schedule(&mut self) -> bool {
         use crate::rt::path::Thread;
 
+        self.fair.before_step(&self.threads);
+        let fair = &self.fair;
+        let can_go = |id: thread::Id, th: &thread::Thread| th.is_runnable() && !fair.must_wait(id);
+
         // Implementation of the DPOR algorithm.
 
         let curr_thread = self.threads.active_id();
+        let limited = self.path.is_limited();
 
         for (th_id, th) in self.threads.iter() {
             let operation = match th.operation {
@@ -145,19 +159,14 @@ impl Execution {
                 None => continue,
             };
 
-            if let Some(access) = self.objects.last_dependent_access(operation) {
-                if access.happens_before(&th.dpor_vv) {
-                    // The previous access happened before this access, thus
-                    // there is no race.
-                    continue;
-                }
-
-                // Get the point to backtrack to
-                let point = access.path_id();
-
-                // Track backtracking point
-                self.path.backtrack(point, th_id);
-            }
+            self.objects
+                .dependent_accesses(operation, limited, |access| {
+                    // If the previous access happened before this one, there is no race.
+                    if !access.happens_before(&th.dpor_vv) {
+                        // Try this thread at the point where the other one went first.
+                        self.path.backtrack(access.path_id(), th_id);
+                    }
+                });
         }
 
         // It's important to avoid pre-emption as much as possible
@@ -169,7 +178,7 @@ impl Execution {
             initial = None;
 
             for (i, th) in self.threads.iter() {
-                if !th.is_runnable() {
+                if !can_go(i, th) {
                     continue;
                 }
 
@@ -187,13 +196,13 @@ impl Execution {
 
         let next = self.path.branch_thread(self.id, {
             self.threads.iter().map(|(i, th)| {
-                if initial.is_none() && th.is_runnable() {
+                if initial.is_none() && can_go(i, th) {
                     initial = Some(i);
                 }
 
                 if initial == Some(i) {
                     Thread::Active
-                } else if th.is_yield() {
+                } else if th.is_yield() || th.is_runnable() && fair.must_wait(i) {
                     Thread::Yield
                 } else if !th.is_runnable() {
                     Thread::Disabled
@@ -206,6 +215,10 @@ impl Execution {
         let switched = Some(self.threads.active_id()) != next;
 
         self.threads.set_active(next);
+
+        if let Some(next) = next {
+            self.fair.steps(next);
+        }
 
         // There is no active thread. Unless all threads have terminated, the
         // test has deadlocked.
@@ -226,17 +239,16 @@ impl Execution {
 
         // TODO: refactor
         if let Some(operation) = self.threads.active().operation {
-            let threads = &mut self.threads;
-            let th_id = threads.active_id();
-
-            if let Some(access) = self.objects.last_dependent_access(operation) {
-                threads.active_mut().dpor_vv.join(access.version());
-            }
-
-            threads.active_mut().dpor_vv[th_id] += 1;
+            let th_id = self.threads.active_id();
+            let dpor_vv = &mut self.threads.active_mut().dpor_vv;
 
             self.objects
-                .set_last_access(operation, path_id, &threads.active().dpor_vv);
+                .dependent_accesses(operation, limited, |access| dpor_vv.join(access.version()));
+
+            dpor_vv[th_id] += 1;
+
+            self.objects
+                .set_last_access(operation, th_id, path_id, dpor_vv);
         }
 
         // Reactivate yielded threads, but only if the current active thread is

@@ -41,6 +41,9 @@ pub struct Builder {
     /// Defaults to `LOOM_MAX_PREEMPTIONS` environment variable.
     pub preemption_bound: Option<usize>,
 
+    /// Try every order at every branch, without DPOR.
+    pub every_order: bool,
+
     /// When doing an exhaustive check, uses the file to store and load the
     /// check progress
     ///
@@ -119,6 +122,7 @@ impl Builder {
             max_duration,
             max_permutations,
             preemption_bound,
+            every_order: false,
             checkpoint_file,
             checkpoint_interval,
             expect_explicit_explore: false,
@@ -156,6 +160,7 @@ impl Builder {
             }
         }
 
+        execution.path.every_order = self.every_order;
         execution.log = self.log;
         execution.location = self.location;
 

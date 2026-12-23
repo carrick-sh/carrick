@@ -22,6 +22,19 @@ struct QueuedSpawn {
     stack_size: Option<usize>,
 }
 
+/// The stacks of a model's threads. If it fails, some are still in the middle of something. Dropping
+/// them would run what they still have to drop, and that can't use loom any more: the process would
+/// stop there, and never say what failed.
+struct Threads(Vec<Thread>);
+
+impl Drop for Threads {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.drain(..).for_each(std::mem::forget);
+        }
+    }
+}
+
 struct State<'a> {
     execution: &'a mut Execution,
     queued_spawn: &'a mut VecDeque<QueuedSpawn>,
@@ -78,13 +91,14 @@ impl Scheduler {
     where
         F: FnOnce() + Send + 'static,
     {
-        let mut threads = Vec::new();
+        let mut threads = Threads(Vec::new());
+        let threads = &mut threads.0;
         threads.push(spawn_thread(Box::new(f), None));
         threads[0].resume();
 
         loop {
             if execution.threads.is_complete() {
-                for thread in &mut threads {
+                for thread in &mut *threads {
                     thread.resume();
                     assert!(thread.is_done());
                 }

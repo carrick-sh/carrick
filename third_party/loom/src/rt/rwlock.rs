@@ -1,5 +1,5 @@
 use crate::rt::object;
-use crate::rt::{thread, Access, Execution, Location, Synchronize, VersionVec};
+use crate::rt::{thread, Access, Accesses, Execution, Location, Synchronize, VersionVec};
 
 use std::collections::HashSet;
 use std::sync::atomic::Ordering::{Acquire, Release};
@@ -22,6 +22,15 @@ pub(super) enum Action {
 
     /// Write lock
     Write,
+
+    /// Read lock, if no writer has it
+    TryRead,
+
+    /// Write lock, if nobody has it
+    TryWrite,
+
+    /// Let go of either
+    Unlock,
 }
 
 #[derive(Debug)]
@@ -30,8 +39,11 @@ pub(super) struct State {
     /// A set of `thread::Id` when Read locked.
     lock: Option<Locked>,
 
-    /// Tracks write access to the rwlock.
+    /// Tracks who took the rwlock, or tried to.
     last_access: Option<Access>,
+
+    /// Each thread's last unlock
+    unlocks: Accesses,
 
     /// Causality transfers between threads
     synchronize: Synchronize,
@@ -44,6 +56,7 @@ impl RwLock {
             let state = execution.objects.insert(State {
                 lock: None,
                 last_access: None,
+                unlocks: Accesses::default(),
                 synchronize: Synchronize::new(),
             });
 
@@ -79,16 +92,18 @@ impl RwLock {
     }
 
     pub(crate) fn try_acquire_read_lock(&self, location: Location) -> bool {
-        self.state.branch_action(Action::Read, location);
+        self.state.branch_action(Action::TryRead, location);
         self.post_acquire_read_lock()
     }
 
     pub(crate) fn try_acquire_write_lock(&self, location: Location) -> bool {
-        self.state.branch_action(Action::Write, location);
+        self.state.branch_action(Action::TryWrite, location);
         self.post_acquire_write_lock()
     }
 
-    pub(crate) fn release_read_lock(&self) {
+    pub(crate) fn release_read_lock(&self, location: Location) {
+        self.branch_unlock(location);
+
         super::execution(|execution| {
             let state = self.state.get_mut(&mut execution.objects);
             let thread_id = execution.threads.active_id();
@@ -115,7 +130,9 @@ impl RwLock {
         });
     }
 
-    pub(crate) fn release_write_lock(&self) {
+    pub(crate) fn release_write_lock(&self, location: Location) {
+        self.branch_unlock(location);
+
         super::execution(|execution| {
             let state = self.state.get_mut(&mut execution.objects);
 
@@ -132,6 +149,12 @@ impl RwLock {
 
             self.unlock_threads(execution, thread_id);
         });
+    }
+
+    fn branch_unlock(&self, location: Location) {
+        if super::may_branch() {
+            self.state.branch_action(Action::Unlock, location);
+        }
     }
 
     fn unlock_threads(&self, execution: &mut Execution, thread_id: thread::Id) {
@@ -239,15 +262,17 @@ impl RwLock {
             // Establish sequential consistency between locks
             execution.threads.seq_cst();
 
-            // Block all other threads attempting to acquire rwlock
-            // Block all writer threads from attempting to acquire the RwLock
+            // Block all other threads that wait for the rwlock. One that only tries goes on.
             for (id, th) in execution.threads.iter_mut() {
                 if id == thread_id {
                     continue;
                 }
 
                 match th.operation.as_ref() {
-                    Some(op) if op.object() == self.state.erase() => {
+                    Some(op)
+                        if op.object() == self.state.erase()
+                            && (op.action() == Action::Read || op.action() == Action::Write) =>
+                    {
                         let location = op.location();
                         th.set_blocked(location);
                     }
@@ -261,11 +286,31 @@ impl RwLock {
 }
 
 impl State {
-    pub(crate) fn last_dependent_access(&self) -> Option<&Access> {
-        self.last_access.as_ref()
+    /// Whoever takes it depends on everybody who took it or tried to, so the last of them is enough.
+    /// Whoever tries may also come before an unlock instead of after it. Whoever waits can't. But its
+    /// thread could have run until there, and with a limit on forced switches that is an order of its
+    /// own: it needs one switch less than any other with the same outcome.
+    pub(super) fn dependent_accesses(
+        &self,
+        action: Action,
+        limited: bool,
+    ) -> impl Iterator<Item = &Access> {
+        let unlocks = limited || matches!(action, Action::TryRead | Action::TryWrite);
+        self.last_access
+            .iter()
+            .chain(self.unlocks.iter().filter(move |_| unlocks))
     }
 
-    pub(crate) fn set_last_access(&mut self, path_id: usize, version: &VersionVec) {
-        Access::set_or_create(&mut self.last_access, path_id, version)
+    pub(super) fn set_last_access(
+        &mut self,
+        action: Action,
+        thread: thread::Id,
+        path_id: usize,
+        version: &VersionVec,
+    ) {
+        match action {
+            Action::Unlock => self.unlocks.set(thread, path_id, version),
+            _ => self.last_access = Some(Access::new(path_id, version)),
+        }
     }
 }

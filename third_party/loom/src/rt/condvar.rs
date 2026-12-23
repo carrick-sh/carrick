@@ -50,7 +50,7 @@ impl Condvar {
         });
 
         // Release the lock
-        mutex.release_lock();
+        mutex.release_lock(location);
 
         // Disable the current thread
         rt::park(location);
@@ -63,42 +63,44 @@ impl Condvar {
     pub(crate) fn notify_one(&self, location: Location) {
         self.state.branch_opaque(location);
 
-        rt::execution(|execution| {
+        // Notify the first waiter
+        let thread = rt::execution(|execution| {
             let state = self.state.get_mut(&mut execution.objects);
-
-            // Notify the first waiter
             let thread = state.waiters.pop_front();
 
             trace!(state = ?self.state, ?thread, "Condvar::notify_one");
+            thread
+        });
 
-            if let Some(thread) = thread {
-                execution.threads.unpark(thread);
-            }
-        })
+        if let Some(thread) = thread {
+            rt::unpark(thread, location);
+        }
     }
 
     /// Wakes up all blocked threads on this condvar.
     pub(crate) fn notify_all(&self, location: Location) {
         self.state.branch_opaque(location);
 
-        rt::execution(|execution| {
+        let waiters = rt::execution(|execution| {
             let state = self.state.get_mut(&mut execution.objects);
 
             trace!(state = ?self.state, threads = ?state.waiters, "Condvar::notify_all");
+            std::mem::take(&mut state.waiters)
+        });
 
-            for thread in state.waiters.drain(..) {
-                execution.threads.unpark(thread);
-            }
-        })
+        for thread in waiters {
+            rt::unpark(thread, location);
+        }
     }
 }
 
 impl State {
-    pub(super) fn last_dependent_access(&self) -> Option<&Access> {
-        self.last_access.as_ref()
+    /// The last access of all is enough: whoever uses it depends on everybody before.
+    pub(super) fn dependent_accesses(&self) -> impl Iterator<Item = &Access> {
+        self.last_access.iter()
     }
 
-    pub(crate) fn set_last_access(&mut self, path_id: usize, version: &VersionVec) {
-        Access::set_or_create(&mut self.last_access, path_id, version);
+    pub(super) fn set_last_access(&mut self, path_id: usize, version: &VersionVec) {
+        self.last_access = Some(Access::new(path_id, version));
     }
 }

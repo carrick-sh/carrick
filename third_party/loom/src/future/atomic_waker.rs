@@ -31,7 +31,7 @@ impl AtomicWaker {
         }
 
         *self.waker.lock().unwrap() = Some(waker);
-        dbg!(self.object.release_lock());
+        dbg!(self.object.release_lock(location!()));
     }
 
     /// Registers the current task to be woken without consuming the value.
@@ -54,7 +54,7 @@ impl AtomicWaker {
 
         let ret = self.waker.lock().unwrap().take();
 
-        dbg!(self.object.release_lock());
+        dbg!(self.object.release_lock(location!()));
 
         ret
     }

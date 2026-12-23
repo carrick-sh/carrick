@@ -3,7 +3,7 @@ mod location;
 pub(crate) use self::location::Location;
 
 mod access;
-use self::access::Access;
+use self::access::{Access, Accesses};
 
 mod alloc;
 pub(crate) use self::alloc::{alloc, dealloc, Allocation};
@@ -12,7 +12,7 @@ mod arc;
 pub(crate) use self::arc::Arc;
 
 mod atomic;
-pub(crate) use self::atomic::{fence, Atomic};
+pub(crate) use self::atomic::Atomic;
 
 pub(crate) mod cell;
 pub(crate) use self::cell::Cell;
@@ -21,7 +21,11 @@ mod condvar;
 pub(crate) use self::condvar::Condvar;
 
 mod execution;
+mod fair;
 pub(crate) use self::execution::Execution;
+
+mod fence;
+pub(crate) use self::fence::fence;
 
 mod notify;
 pub(crate) use self::notify::Notify;
@@ -37,6 +41,12 @@ pub(crate) use self::mpsc::Channel;
 
 mod mutex;
 pub(crate) use self::mutex::Mutex;
+
+mod order;
+use self::order::{Order, Stores};
+
+mod park;
+pub(crate) use self::park::{park, unpark};
 
 mod path;
 pub(crate) use self::path::Path;
@@ -61,8 +71,8 @@ use tracing::trace;
 /// Maximum number of threads that can be included in a model.
 pub const MAX_THREADS: usize = 5;
 
-/// Maximum number of atomic store history to track per-cell.
-pub(crate) const MAX_ATOMIC_HISTORY: usize = 7;
+/// Maximum number of atomic store history to track per-cell. A model that needs more is stopped.
+pub(crate) const MAX_ATOMIC_HISTORY: usize = 32;
 
 pub(crate) fn spawn<F>(stack_size: Option<usize>, f: F) -> crate::rt::thread::Id
 where
@@ -81,36 +91,6 @@ where
     );
 
     id
-}
-
-/// Marks the current thread as blocked
-pub(crate) fn park(location: Location) {
-    let switch = execution(|execution| {
-        use thread::State;
-        let thread = execution.threads.active_id();
-        let active = execution.threads.active_mut();
-
-        trace!(?thread, ?active.state, "park");
-
-        match active.state {
-            // The thread was previously unparked while it was active. Instead
-            // of parking, consume the unpark.
-            State::Runnable { unparked: true } => {
-                active.set_runnable();
-                return false;
-            }
-            // The thread doesn't have a saved unpark; set its state to blocked.
-            _ => active.set_blocked(location),
-        };
-
-        execution.threads.active_mut().set_blocked(location);
-        execution.threads.active_mut().operation = None;
-        execution.schedule()
-    });
-
-    if switch {
-        Scheduler::switch();
-    }
 }
 
 /// Add an execution branch point.
@@ -132,6 +112,12 @@ where
     }
 
     ret
+}
+
+/// May this thread give way to another now? Not while it unwinds, or once the model has stopped. A
+/// guard that is dropped then lets go of its lock without a step of its own.
+fn may_branch() -> bool {
+    !std::thread::panicking() && execution(|execution| execution.threads.is_active())
 }
 
 fn synchronize<F, R>(f: F) -> R
@@ -242,6 +228,7 @@ pub fn yield_now() {
     let switch = execution(|execution| {
         let thread = execution.threads.active_id();
 
+        execution.fair.yields(&execution.threads);
         execution.threads.active_mut().set_yield();
         execution.threads.active_mut().operation = None;
         let switch = execution.schedule();

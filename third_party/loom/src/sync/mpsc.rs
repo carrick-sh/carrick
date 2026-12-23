@@ -71,10 +71,10 @@ impl<T> Receiver<T> {
 
     /// Attempts to return a pending value on this receiver without blocking.
     pub fn try_recv(&self) -> Result<T, std::sync::mpsc::TryRecvError> {
-        if self.object.is_empty() {
-            return Err(std::sync::mpsc::TryRecvError::Empty);
-        } else {
+        if self.object.has_message(location!()) {
             self.recv().map_err(|e| e.into())
+        } else {
+            Err(std::sync::mpsc::TryRecvError::Empty)
         }
     }
 }

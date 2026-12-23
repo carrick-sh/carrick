@@ -1,5 +1,5 @@
 use crate::rt::object;
-use crate::rt::{self, Access, Location, Synchronize, VersionVec};
+use crate::rt::{self, thread, Access, Accesses, Location, Synchronize, VersionVec};
 
 use std::sync::atomic::Ordering::{Acquire, Release, SeqCst};
 
@@ -23,16 +23,15 @@ pub(super) struct State {
     synchronize: Synchronize,
 
     /// Tracks access to the arc object
-    last_ref_inc: Option<Access>,
-    last_ref_dec: Option<Access>,
-    last_ref_inspect: Option<Access>,
-    last_ref_modification: Option<RefModify>,
+    incs: Accesses,
+    decs: Accesses,
+    inspections: Accesses,
 }
 
 /// Actions performed on the Arc
 ///
-/// Clones are only dependent with inspections. Drops are dependent between each
-/// other.
+/// Clones are only dependent with inspections. Drops are dependent with each other
+/// and with inspections.
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub(super) enum Action {
     /// Clone the arc
@@ -46,18 +45,6 @@ pub(super) enum Action {
     Inspect,
 }
 
-/// Actions which modify the Arc's reference count
-///
-/// This is used to ascertain dependence for Action::Inspect
-#[derive(Debug, Copy, Clone, PartialEq)]
-enum RefModify {
-    /// Corresponds to Action::RefInc
-    RefInc,
-
-    /// Corresponds to Action::RefDec
-    RefDec,
-}
-
 impl Arc {
     pub(crate) fn new(location: Location) -> Arc {
         rt::execution(|execution| {
@@ -65,10 +52,9 @@ impl Arc {
                 ref_cnt: 1,
                 allocated: location,
                 synchronize: Synchronize::new(),
-                last_ref_inc: None,
-                last_ref_dec: None,
-                last_ref_inspect: None,
-                last_ref_modification: None,
+                incs: Accesses::default(),
+                decs: Accesses::default(),
+                inspections: Accesses::default(),
             });
 
             trace!(?state, %location, "Arc::new");
@@ -181,30 +167,29 @@ impl State {
         }
     }
 
-    pub(super) fn last_dependent_access(&self, action: Action) -> Option<&Access> {
-        match action {
-            // RefIncs are not dependent w/ RefDec, only inspections
-            Action::RefInc => self.last_ref_inspect.as_ref(),
-            Action::RefDec => self.last_ref_dec.as_ref(),
-            Action::Inspect => match self.last_ref_modification {
-                Some(RefModify::RefInc) => self.last_ref_inc.as_ref(),
-                Some(RefModify::RefDec) => self.last_ref_dec.as_ref(),
-                None => None,
-            },
-        }
+    /// What `action` depends on. Any other order of the two may give another result.
+    pub(super) fn dependent_accesses(&self, action: Action) -> impl Iterator<Item = &Access> {
+        let (some, others) = match action {
+            Action::RefInc => (&self.inspections, None),
+            Action::RefDec => (&self.decs, Some(&self.inspections)),
+            Action::Inspect => (&self.decs, Some(&self.incs)),
+        };
+        some.iter()
+            .chain(others.into_iter().flat_map(Accesses::iter))
     }
 
-    pub(super) fn set_last_access(&mut self, action: Action, path_id: usize, version: &VersionVec) {
-        match action {
-            Action::RefInc => {
-                self.last_ref_modification = Some(RefModify::RefInc);
-                Access::set_or_create(&mut self.last_ref_inc, path_id, version)
-            }
-            Action::RefDec => {
-                self.last_ref_modification = Some(RefModify::RefDec);
-                Access::set_or_create(&mut self.last_ref_dec, path_id, version)
-            }
-            Action::Inspect => Access::set_or_create(&mut self.last_ref_inspect, path_id, version),
-        }
+    pub(super) fn set_last_access(
+        &mut self,
+        action: Action,
+        thread: thread::Id,
+        path_id: usize,
+        version: &VersionVec,
+    ) {
+        let accesses = match action {
+            Action::RefInc => &mut self.incs,
+            Action::RefDec => &mut self.decs,
+            Action::Inspect => &mut self.inspections,
+        };
+        accesses.set(thread, path_id, version)
     }
 }

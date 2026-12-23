@@ -54,11 +54,11 @@
 //! - Fence Synchronization (Collapsed Store)
 //! - Fence Synchronization (Collapsed Load)
 
-use crate::rt::execution::Execution;
 use crate::rt::location::{self, Location, LocationSet};
 use crate::rt::object;
 use crate::rt::{
-    self, thread, Access, Numeric, Synchronize, VersionVec, MAX_ATOMIC_HISTORY, MAX_THREADS,
+    self, thread, Access, Accesses, Numeric, Order, Stores, Synchronize, VersionVec,
+    MAX_ATOMIC_HISTORY, MAX_THREADS,
 };
 
 use std::cmp;
@@ -110,12 +110,11 @@ pub(super) struct State {
     /// access to the cell.
     is_mutating: bool,
 
-    /// Last time the atomic was accessed. This tracks the dependent access for
-    /// the DPOR algorithm.
-    last_access: Option<Access>,
+    /// Each thread's last load. A store or rmw depends on it.
+    loads: Accesses,
 
-    /// Last time the atomic was accessed for a store or rmw operation.
-    last_non_load_access: Option<Access>,
+    /// Each thread's last store or rmw. Everything depends on it.
+    writes: Accesses,
 
     /// Currently tracked stored values. This is the `MAX_ATOMIC_HISTORY` most
     /// recent stores to the atomic cell in loom execution order.
@@ -123,6 +122,9 @@ pub(super) struct State {
 
     /// The total number of stores to the cell.
     cnt: u16,
+
+    /// Which of the stores comes before which, as far as anybody has seen.
+    order: Order,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -142,70 +144,15 @@ struct Store {
     /// The stored value. All atomic types can be converted to `u64`.
     value: u64,
 
-    /// The causality of the thread when it stores the value.
-    happens_before: VersionVec,
-
-    /// Tracks the modification order. Order is tracked as a partially-ordered
-    /// set.
-    modification_order: VersionVec,
-
     /// Manages causality transfers between threads
     sync: Synchronize,
 
     /// Tracks when each thread first saw value
     first_seen: FirstSeen,
-
-    /// True when the store was done with `SeqCst` ordering
-    seq_cst: bool,
 }
 
 #[derive(Debug)]
 struct FirstSeen([u16; MAX_THREADS]);
-
-/// Implements atomic fence behavior
-pub(crate) fn fence(ordering: Ordering) {
-    rt::synchronize(|execution| match ordering {
-        Ordering::Acquire => fence_acq(execution),
-        Ordering::Release => fence_rel(execution),
-        Ordering::AcqRel => fence_acqrel(execution),
-        Ordering::SeqCst => fence_seqcst(execution),
-        Ordering::Relaxed => panic!("there is no such thing as a relaxed fence"),
-        order => unimplemented!("unimplemented ordering {:?}", order),
-    });
-}
-
-fn fence_acq(execution: &mut Execution) {
-    // Find all stores for all atomic objects and, if they have been read by
-    // the current thread, establish an acquire synchronization.
-    for state in execution.objects.iter_mut::<State>() {
-        // Iterate all the stores
-        for store in state.stores_mut() {
-            if !store.first_seen.is_seen_by_current(&execution.threads) {
-                continue;
-            }
-
-            store
-                .sync
-                .sync_load(&mut execution.threads, Ordering::Acquire);
-        }
-    }
-}
-
-fn fence_rel(execution: &mut Execution) {
-    // take snapshot of cur view and record as rel view
-    let active = execution.threads.active_mut();
-    active.released = active.causality;
-}
-
-fn fence_acqrel(execution: &mut Execution) {
-    fence_acq(execution);
-    fence_rel(execution);
-}
-
-fn fence_seqcst(execution: &mut Execution) {
-    fence_acqrel(execution);
-    execution.threads.seq_cst_fence();
-}
 
 impl<T: Numeric> Atomic<T> {
     /// Create a new, atomic cell initialized with the provided value
@@ -234,7 +181,7 @@ impl<T: Numeric> Atomic<T> {
             if execution.path.is_traversed() {
                 let mut seed = [0; MAX_ATOMIC_HISTORY];
 
-                let n = state.match_load_to_stores(&execution.threads, &mut seed[..], ordering);
+                let n = state.match_load_to_stores(&execution.threads, &mut seed[..]);
 
                 execution.path.push_load(&seed[..n]);
             }
@@ -301,7 +248,7 @@ impl<T: Numeric> Atomic<T> {
         f: F,
     ) -> Result<T, E>
     where
-        F: FnOnce(T) -> Result<T, E>,
+        F: Fn(T) -> Result<T, E>,
     {
         self.branch(Action::Rmw, location);
 
@@ -312,7 +259,19 @@ impl<T: Numeric> Atomic<T> {
             if execution.path.is_traversed() {
                 let mut seed = [0; MAX_ATOMIC_HISTORY];
 
-                let n = state.match_rmw_to_stores(&mut seed[..]);
+                let mut n = state.match_rmw_to_stores(&execution.threads, &mut seed[..]);
+
+                // One that fails is only a load, and may see an older store.
+                let mut loads = [0; MAX_ATOMIC_HISTORY];
+                let all = state.match_load_to_stores(&execution.threads, &mut loads);
+                for &i in &loads[..all] {
+                    let fails = f(T::from_u64(state.stores[i as usize].value)).is_err();
+                    if fails && !seed[..n].contains(&i) {
+                        seed[n] = i;
+                        n += 1;
+                    }
+                }
+
                 execution.path.push_load(&seed[..n]);
             }
 
@@ -410,10 +369,11 @@ impl State {
             unsync_mut_at: VersionVec::new(),
             unsync_mut_locations: LocationSet::new(),
             is_mutating: false,
-            last_access: None,
-            last_non_load_access: None,
+            loads: Accesses::default(),
+            writes: Accesses::default(),
             stores: Default::default(),
             cnt: 0,
+            order: Order::default(),
         };
 
         // All subsequent accesses must happen-after.
@@ -443,7 +403,7 @@ impl State {
         self.track_load(threads);
 
         // Apply coherence rules
-        self.apply_load_coherence(threads, index);
+        self.order.add(self.seen(threads), index);
 
         let store = &mut self.stores[index];
 
@@ -464,22 +424,12 @@ impl State {
         // Increment the count
         self.cnt += 1;
 
-        // The modification order is initialized to the thread's current
-        // causality. All reads / writes that happen before this store are
-        // ordered before the store.
-        let happens_before = threads.active().causality;
+        self.assert_unreadable(threads, index);
 
-        // Starting with the thread's causality covers WRITE-WRITE coherence
-        let mut modification_order = happens_before;
-
-        // Apply coherence rules
-        for i in 0..self.stores.len() {
-            // READ-WRITE coherence
-            if self.stores[i].first_seen.is_seen_by_current(threads) {
-                let mo = self.stores[i].modification_order;
-                modification_order.join(&mo);
-            }
-        }
+        // WRITE-WRITE and READ-WRITE coherence: everything that this thread knows of is earlier.
+        self.order.replace(index);
+        let seen = self.seen(threads) & !(1 << index);
+        self.order.add(seen, index);
 
         sync.sync_store(threads, ordering);
 
@@ -489,11 +439,8 @@ impl State {
         // Track the store
         self.stores[index] = Store {
             value,
-            happens_before,
-            modification_order,
             sync,
             first_seen,
-            seq_cst: is_seq_cst(ordering),
         };
     }
 
@@ -513,7 +460,7 @@ impl State {
         self.track_load(threads);
 
         // Apply coherence rules.
-        self.apply_load_coherence(threads, index);
+        self.order.add(self.seen(threads), index);
 
         self.stores[index].first_seen.touch(threads);
 
@@ -532,7 +479,12 @@ impl State {
                 // the load. This is our (hacky) way to establish a release
                 // sequence.
                 let sync = self.stores[index].sync;
+                let new = self::index(self.cnt);
                 self.store(threads, sync, next, success);
+
+                if new != index {
+                    self.order.follows_at_once(index, new);
+                }
 
                 Ok(prev)
             }
@@ -543,25 +495,41 @@ impl State {
         }
     }
 
-    fn apply_load_coherence(&mut self, threads: &mut thread::Set, index: usize) {
-        for i in 0..self.stores.len() {
-            // Skip if the is current.
-            if index == i {
-                continue;
-            }
+    /// The stores that the current thread knows of: it, or something that happened before, has made
+    /// or read them.
+    fn seen(&self, threads: &thread::Set) -> Stores {
+        self.known_to(&threads.active().causality)
+    }
 
-            // READ-READ coherence
-            if self.stores[i].first_seen.is_seen_by_current(threads) {
-                let mo = self.stores[i].modification_order;
-                self.stores[index].modification_order.join(&mo);
-            }
+    fn known_to(&self, causality: &VersionVec) -> Stores {
+        (0..self.stores.len())
+            .filter(|i| self.stores[*i].first_seen.is_known_to(causality))
+            .fold(0, |known, i| known | 1 << i)
+    }
 
-            // WRITE-READ coherence
-            if self.stores[i].happens_before < threads.active().causality {
-                let mo = self.stores[i].modification_order;
-                self.stores[index].modification_order.join(&mo);
-            }
+    /// The new store is about to take this place. If a thread may still read the old one, then not
+    /// every outcome can be tried any more, and the model must not go on as if it could.
+    fn assert_unreadable(&self, threads: &thread::Set, index: usize) {
+        if self.cnt as usize <= self.stores.len() {
+            return;
         }
+
+        for (id, thread) in threads.iter() {
+            assert!(
+                thread.is_terminated()
+                    || self
+                        .order
+                        .is_before_any(index, self.known_to(&thread.causality)),
+                "Model leaves outcomes out: {id} may still read a value of an atomic that has been \
+                 stored to {MAX_ATOMIC_HISTORY} times since, and no more are kept."
+            );
+        }
+    }
+
+    /// May the current thread read this store? READ-READ and WRITE-READ coherence: none that it knows
+    /// of may be later.
+    fn is_readable(&self, threads: &thread::Set, index: usize) -> bool {
+        index < self.cnt as usize && !self.order.is_before_any(index, self.seen(threads))
     }
 
     /// Track an atomic load
@@ -711,65 +679,29 @@ impl State {
     }
 
     /// Find all stores that could be returned by an atomic load.
-    fn match_load_to_stores(
-        &self,
-        threads: &thread::Set,
-        dst: &mut [u8],
-        ordering: Ordering,
-    ) -> usize {
+    fn match_load_to_stores(&self, threads: &thread::Set, dst: &mut [u8]) -> usize {
+        self.matching(dst, |i| {
+            // Saw this load before the previous yield. In order to
+            // advance the model, don't return it again.
+            let stale =
+                !self.order.is_newest(i) && self.stores[i].first_seen.is_seen_before_yield(threads);
+
+            !stale && self.is_readable(threads, i)
+        })
+    }
+
+    /// Unlike `match_load_to_stores`, rmw operations only load "newest" stores, in terms of
+    /// modification order.
+    fn match_rmw_to_stores(&self, threads: &thread::Set, dst: &mut [u8]) -> usize {
+        self.matching(dst, |i| {
+            self.order.is_newest(i) && self.is_readable(threads, i)
+        })
+    }
+
+    fn matching(&self, dst: &mut [u8], like: impl Fn(usize) -> bool) -> usize {
         let mut n = 0;
-        let cnt = self.cnt as usize;
 
-        // We only need to consider loads as old as the **most** recent load
-        // seen by each thread in the current causality.
-        //
-        // This probably isn't the smartest way to implement this, but someone
-        // else can figure out how to improve on it if it turns out to be a
-        // bottleneck.
-        //
-        // Add all stores **unless** a newer store has already been seen by the
-        // current thread's causality.
-        'outer: for i in 0..self.stores.len() {
-            let store_i = &self.stores[i];
-
-            if i >= cnt {
-                // Not a real store
-                continue;
-            }
-
-            for j in 0..self.stores.len() {
-                let store_j = &self.stores[j];
-
-                if i == j || j >= cnt {
-                    continue;
-                }
-
-                let mo_i = store_i.modification_order;
-                let mo_j = store_j.modification_order;
-
-                // TODO: this sometimes fails
-                assert_ne!(mo_i, mo_j);
-
-                if mo_i < mo_j {
-                    if store_j.first_seen.is_seen_by_current(threads) {
-                        // Store `j` is newer, so don't store the current one.
-                        continue 'outer;
-                    }
-
-                    if store_i.first_seen.is_seen_before_yield(threads) {
-                        // Saw this load before the previous yield. In order to
-                        // advance the model, don't return it again.
-                        continue 'outer;
-                    }
-
-                    if is_seq_cst(ordering) && store_i.seq_cst && store_j.seq_cst {
-                        // There is a newer SeqCst store
-                        continue 'outer;
-                    }
-                }
-            }
-
-            // The load may return this store
+        for i in (0..self.stores.len()).filter(|i| like(*i)) {
             dst[n] = i as u8;
             n += 1;
         }
@@ -777,44 +709,13 @@ impl State {
         n
     }
 
-    fn match_rmw_to_stores(&self, dst: &mut [u8]) -> usize {
-        let mut n = 0;
-        let cnt = self.cnt as usize;
-
-        // Unlike `match_load_to_stores`, rmw operations only load "newest"
-        // stores, in terms of modification order.
-        'outer: for i in 0..self.stores.len() {
-            let store_i = &self.stores[i];
-
-            if i >= cnt {
-                // Not a real store
-                continue;
+    /// Takes over what came before each store that this thread has seen.
+    pub(super) fn fence_acq(&mut self, threads: &mut thread::Set) {
+        for store in self.stores_mut() {
+            if store.first_seen.is_known_to(&threads.active().causality) {
+                store.sync.sync_load(threads, Ordering::Acquire);
             }
-
-            for j in 0..self.stores.len() {
-                let store_j = &self.stores[j];
-
-                if i == j || j >= cnt {
-                    continue;
-                }
-
-                let mo_i = store_i.modification_order;
-                let mo_j = store_j.modification_order;
-
-                assert_ne!(mo_i, mo_j);
-
-                if mo_i < mo_j {
-                    // There is a newer store.
-                    continue 'outer;
-                }
-            }
-
-            // The load may return this store
-            dst[n] = i as u8;
-            n += 1;
         }
-
-        n
     }
 
     fn stores_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut Store> {
@@ -824,25 +725,22 @@ impl State {
         one.iter_mut().chain(two.iter_mut())
     }
 
-    /// Returns the last dependent access
-    pub(super) fn last_dependent_access(&self, action: Action) -> Option<&Access> {
-        match action {
-            Action::Load => self.last_non_load_access.as_ref(),
-            _ => self.last_access.as_ref(),
-        }
+    /// What `action` depends on. Any other order of the two may give another result.
+    pub(super) fn dependent_accesses(&self, action: Action) -> impl Iterator<Item = &Access> {
+        let loads = (action != Action::Load).then(|| self.loads.iter());
+        self.writes.iter().chain(loads.into_iter().flatten())
     }
 
-    /// Sets the last dependent access
-    pub(super) fn set_last_access(&mut self, action: Action, path_id: usize, version: &VersionVec) {
-        // Always set `last_access`
-        Access::set_or_create(&mut self.last_access, path_id, version);
-
+    pub(super) fn set_last_access(
+        &mut self,
+        action: Action,
+        thread: thread::Id,
+        path_id: usize,
+        version: &VersionVec,
+    ) {
         match action {
-            Action::Load => {}
-            _ => {
-                // Stores / RMWs
-                Access::set_or_create(&mut self.last_non_load_access, path_id, version);
-            }
+            Action::Load => self.loads.set(thread, path_id, version),
+            Action::Store | Action::Rmw => self.writes.set(thread, path_id, version),
         }
     }
 }
@@ -853,11 +751,8 @@ impl Default for Store {
     fn default() -> Store {
         Store {
             value: 0,
-            happens_before: VersionVec::new(),
-            modification_order: VersionVec::new(),
             sync: Synchronize::new(),
             first_seen: FirstSeen::new(),
-            seq_cst: false,
         }
     }
 }
@@ -875,16 +770,9 @@ impl FirstSeen {
         }
     }
 
-    fn is_seen_by_current(&self, threads: &thread::Set) -> bool {
-        for (thread_id, version) in threads.active().causality.versions(threads.execution_id()) {
-            match self.0[thread_id.as_usize()] {
-                u16::MAX => {}
-                v if v <= version => return true,
-                _ => {}
-            }
-        }
-
-        false
+    /// Has a thread that knows of all this seen it, or something that happened before?
+    fn is_known_to(&self, causality: &VersionVec) -> bool {
+        causality.has_any(&self.0)
     }
 
     fn is_seen_before_yield(&self, threads: &thread::Set) -> bool {
@@ -900,10 +788,6 @@ impl FirstSeen {
             v => v <= last_yield,
         }
     }
-}
-
-fn is_seq_cst(order: Ordering) -> bool {
-    order == Ordering::SeqCst
 }
 
 fn range(cnt: u16) -> (usize, usize) {

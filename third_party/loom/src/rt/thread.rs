@@ -1,5 +1,6 @@
 use crate::rt::execution;
-use crate::rt::object::Operation;
+use crate::rt::object::{Operation, Ref};
+use crate::rt::park;
 use crate::rt::vv::VersionVec;
 
 use std::{any::Any, collections::HashMap, fmt, ops};
@@ -16,6 +17,9 @@ pub(crate) struct Thread {
 
     /// The operation the thread is about to take
     pub(super) operation: Option<Operation>,
+
+    /// Its token for `park`, once somebody has used it
+    pub(super) parker: Option<Ref<park::State>>,
 
     /// Tracks observed causality
     pub causality: VersionVec,
@@ -75,7 +79,7 @@ impl Id {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum State {
-    Runnable { unparked: bool },
+    Runnable,
     Blocked(#[allow(dead_code)] Location),
     Yield,
     Terminated,
@@ -93,7 +97,8 @@ impl Thread {
         Thread {
             id,
             span: tracing::info_span!(parent: parent_span.id(), "thread", id = id.id),
-            state: State::Runnable { unparked: false },
+            state: State::Runnable,
+            parker: None,
             critical: false,
             operation: None,
             causality: VersionVec::new(),
@@ -106,11 +111,11 @@ impl Thread {
     }
 
     pub(crate) fn is_runnable(&self) -> bool {
-        matches!(self.state, State::Runnable { .. })
+        matches!(self.state, State::Runnable)
     }
 
     pub(crate) fn set_runnable(&mut self) {
-        self.state = State::Runnable { unparked: false };
+        self.state = State::Runnable;
     }
 
     pub(crate) fn set_blocked(&mut self, location: Location) {
@@ -148,21 +153,6 @@ impl Thread {
         }
 
         Box::new(locals)
-    }
-
-    pub(crate) fn unpark(&mut self, unparker: &Thread) {
-        self.causality.join(&unparker.causality);
-        self.set_unparked();
-    }
-
-    /// Unpark a thread's state. If it is already runnable, store the unpark for
-    /// a future call to `park`.
-    fn set_unparked(&mut self) {
-        if self.is_blocked() || self.is_yield() {
-            self.set_runnable();
-        } else if self.is_runnable() {
-            self.state = State::Runnable { unparked: true }
-        }
     }
 }
 
@@ -204,10 +194,6 @@ impl Set {
             seq_cst_causality: VersionVec::new(),
             iteration_span,
         }
-    }
-
-    pub(crate) fn execution_id(&self) -> execution::Id {
-        self.execution_id
     }
 
     /// Create a new thread
@@ -300,20 +286,6 @@ impl Set {
     pub(crate) fn active_atomic_version(&self) -> u16 {
         let id = self.active_id();
         self.active().causality[id]
-    }
-
-    pub(crate) fn unpark(&mut self, id: Id) {
-        if id == self.active_id() {
-            // The thread is unparking itself. We don't have to join its
-            // causality with the unparker's causality in this case, since the
-            // thread *is* the unparker. Just unpark its state.
-            self.active_mut().set_unparked();
-            return;
-        }
-
-        // Synchronize memory
-        let (active, th) = self.active2_mut(id);
-        th.unpark(active);
     }
 
     /// Insert a point of sequential consistency

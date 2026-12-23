@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 pub(crate) struct Path {
     preemption_bound: Option<u8>,
 
+    /// Try every order at every branch, without DPOR.
+    pub(crate) every_order: bool,
+
     /// Current execution's position in the branches vec.
     ///
     /// When the execution starts, this is zero, but `branches` might not be
@@ -123,11 +126,17 @@ macro_rules! assert_path_len {
 }
 
 impl Path {
+    /// Is there a limit on forced switches?
+    pub(super) fn is_limited(&self) -> bool {
+        self.preemption_bound.is_some()
+    }
+
     /// Create a new, blank, configured to branch at most `max_branches` times
     /// and at most `preemption_bound` thread preemptions.
     pub(crate) fn new(max_branches: usize, preemption_bound: Option<u8>, exploring: bool) -> Path {
         Path {
             preemption_bound,
+            every_order: false,
             pos: 0,
             branches: object::Store::with_capacity(max_branches),
             exploring,
@@ -287,20 +296,22 @@ impl Path {
             if active.is_none() {
                 for (i, th) in schedule.threads.iter_mut().enumerate() {
                     if *th == Thread::Yield {
-                        *th = Thread::Active;
-                        active = Some(i as u8);
-                        break;
+                        // Nobody else can run, so each of them may be the first.
+                        *th = if active.is_none() {
+                            active = Some(i as u8);
+                            Thread::Active
+                        } else {
+                            Thread::Skip
+                        };
                     }
                 }
             }
 
-            let mut initial_active = active;
-
-            if let Some(prev) = prev {
-                if initial_active != prev.get(&self.branches).active_thread_index() {
-                    initial_active = None;
-                }
-            }
+            // The thread that ran until now, if it can go on. The first one starts the model.
+            let before = prev.map_or(Some(0), |prev| {
+                prev.get(&self.branches).active_thread_index()
+            });
+            let initial_active = active.filter(|_| active == before);
 
             let preemptions = prev
                 .map(|prev| prev.get(&self.branches).preemptions())
@@ -316,6 +327,13 @@ impl Path {
             let schedule = schedule_ref.get_mut(&mut self.branches);
             schedule.initial_active = initial_active;
             schedule.preemptions = preemptions;
+            if self.every_order
+                && (initial_active.is_none() || self.preemption_bound != Some(preemptions))
+            {
+                for th in &mut schedule.threads {
+                    th.explore();
+                }
+            }
         }
 
         let schedule = object::Ref::from_usize(self.pos)
@@ -333,57 +351,57 @@ impl Path {
             .map(|(i, _)| thread::Id::new(execution_id, i))
     }
 
-    pub(super) fn backtrack(&mut self, mut point: usize, thread_id: thread::Id) {
-        let schedule = loop {
-            if let Some(schedule_ref) =
-                object::Ref::from_usize(point).downcast::<Schedule>(&self.branches)
-            {
-                let schedule = schedule_ref.get_mut(&mut self.branches);
+    /// `thread` depends on what was done at `point`. So it has to be tried there first, too.
+    pub(super) fn backtrack(&mut self, point: usize, thread: thread::Id) {
+        let me = Some(thread.as_usize() as u8);
+        // From the last to the first. Each one can only add an earlier one.
+        let mut todo = std::collections::BTreeSet::from([point]);
 
-                if schedule.exploring {
-                    schedule.backtrack(thread_id, self.preemption_bound);
-                    break schedule;
-                }
+        while let Some(point) = todo.pop_last() {
+            let Some(at) = self.schedule_before(point + 1, |s| s.exploring) else {
+                continue;
+            };
+            let mut both = [Some(at), None];
+
+            if self.preemption_bound.is_some() {
+                // Preemption bounded DPOR requires conservatively adding another
+                // backtrack point to cover cases missed by the bounds: where the
+                // thread that ran before `at` was switched to.
+                both[1] = self.schedule_before(at.index(), |s| {
+                    let before = s.prev.map(|prev| prev.get(&self.branches));
+                    let before = before.map(|prev| prev.active_thread_index());
+                    s.exploring && before != Some(s.active_thread_index())
+                });
             }
 
-            if point == 0 {
-                return;
-            }
+            for at in both.into_iter().flatten() {
+                let bound = self.preemption_bound;
+                let schedule = at.get_mut(&mut self.branches);
+                schedule.backtrack(thread, bound);
 
-            point -= 1;
-        };
-
-        let mut curr = if let Some(curr) = schedule.prev {
-            curr
-        } else {
-            return;
-        };
-
-        if self.preemption_bound.is_some() {
-            loop {
-                // Preemption bounded DPOR requires conservatively adding
-                // another backtrack point to cover cases missed by the bounds.
-                if let Some(prev) = curr.get(&self.branches).prev {
-                    let active_a = curr.get(&self.branches).active_thread_index();
-                    let active_b = prev.get(&self.branches).active_thread_index();
-
-                    if active_a != active_b && curr.get_mut(&mut self.branches).exploring {
-                        curr.get_mut(&mut self.branches)
-                            .backtrack(thread_id, self.preemption_bound);
-                        return;
-                    }
-
-                    curr = prev;
-                } else {
-                    if curr.get(&mut self.branches).exploring {
-                        // This is the very first schedule
-                        curr.get_mut(&mut self.branches)
-                            .backtrack(thread_id, self.preemption_bound);
-                    }
-                    return;
+                if schedule.threads[thread.as_usize()] == Thread::Yield {
+                    // It had just yielded, and mustn't go on before somebody else has made a step.
+                    // So the yield has to come before an earlier step of somebody else.
+                    let theirs = |s: &Schedule| s.active_thread_index() != me;
+                    todo.extend(
+                        self.schedule_before(at.index(), theirs)
+                            .map(|at| at.index()),
+                    );
                 }
             }
         }
+    }
+
+    /// The last schedule branch before `end` that is like that.
+    fn schedule_before(
+        &self,
+        end: usize,
+        like: impl Fn(&Schedule) -> bool,
+    ) -> Option<object::Ref<Schedule>> {
+        (0..end).rev().find_map(|at| {
+            let at = object::Ref::from_usize(at).downcast::<Schedule>(&self.branches)?;
+            like(at.get(&self.branches)).then_some(at)
+        })
     }
 
     /// Reset the path to prepare for the next exploration of the model.
@@ -501,7 +519,9 @@ impl Schedule {
                 bound
             );
 
-            if self.preemptions == bound {
+            // Only taking the CPU away from a thread that could go on counts. If it can't, any other
+            // may run.
+            if self.preemptions == bound && self.initial_active.is_some() {
                 return;
             }
         }
@@ -537,11 +557,8 @@ impl Thread {
         *self == Thread::Active
     }
 
+    /// Could it have run there? One that has yielded waits for somebody else to go first.
     fn is_enabled(&self) -> bool {
-        !self.is_disabled()
-    }
-
-    fn is_disabled(&self) -> bool {
-        *self == Thread::Disabled
+        !matches!(self, Thread::Disabled | Thread::Yield)
     }
 }

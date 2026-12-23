@@ -1,0 +1,571 @@
+#![deny(warnings, rust_2018_idioms)]
+//! Small programs whose possible outcomes we know, by hand, from the C++ memory model. The model has
+//! to reach each of them, and nothing else. `random_programs` does the same with many more programs,
+//! whose outcomes a second program works out.
+//!
+//! loom 0.7.3 fails all of these but three, which say so.
+
+use loom::cell::UnsafeCell;
+use loom::sync::atomic::{fence, AtomicU32, Ordering::*};
+use loom::sync::{mpsc, Mutex, RwLock};
+use loom::thread;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex as StdMutex};
+
+struct Shared {
+    x: AtomicU32,
+    y: AtomicU32,
+    lock: Mutex<()>,
+    rw: RwLock<()>,
+}
+
+/// What a thread does. It returns what it has seen.
+type Body = fn(&Shared) -> u32;
+
+/// Everything that the threads can see, with the last value of `x` at the end. The first body runs
+/// on the thread that has started the others.
+fn outcomes<const N: usize>(limit: Option<usize>, bodies: [Body; N]) -> BTreeSet<Vec<u32>> {
+    let all = Arc::new(StdMutex::new(BTreeSet::new()));
+    let seen = all.clone();
+
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = limit;
+    builder.check(move || {
+        let shared = Arc::new(Shared {
+            x: AtomicU32::new(0),
+            y: AtomicU32::new(0),
+            lock: Mutex::new(()),
+            rw: RwLock::new(()),
+        });
+        let others: Vec<_> = bodies[1..]
+            .iter()
+            .map(|&body| {
+                let shared = shared.clone();
+                thread::spawn(move || body(&shared))
+            })
+            .collect();
+
+        let mut saw = vec![bodies[0](&shared)];
+        saw.extend(others.into_iter().map(|other| other.join().unwrap()));
+        saw.push(shared.x.load(SeqCst));
+        seen.lock().unwrap().insert(saw);
+    });
+
+    let all = all.lock().unwrap().clone();
+    all
+}
+
+#[track_caller]
+fn check<const N: usize, const M: usize, const K: usize>(
+    what: &str,
+    limit: Option<usize>,
+    bodies: [Body; N],
+    want: [[u32; M]; K],
+) {
+    let got = outcomes(limit, bodies);
+    let want: BTreeSet<Vec<u32>> = want.iter().map(|one| one.to_vec()).collect();
+    let missing: Vec<_> = want.difference(&got).collect();
+    let extra: Vec<_> = got.difference(&want).collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "{what}: the model doesn't reach {missing:?}, and reaches {extra:?}, which can't be"
+    );
+}
+
+/// The table of carrick#4444, and three more of the kind.
+#[test]
+fn a_thread_that_reads_before_it_writes_hides_nobody() {
+    let load: Body = |s| s.x.load(Relaxed);
+
+    let rows: [(&str, Body, [[u32; 3]; 2]); 6] = [
+        (
+            "store",
+            |s| {
+                s.x.store(1, Relaxed);
+                0
+            },
+            [[0, 0, 1], [1, 0, 1]],
+        ),
+        (
+            "load, store",
+            |s| {
+                let _ = s.x.load(Relaxed);
+                s.x.store(1, Relaxed);
+                0
+            },
+            [[0, 0, 1], [1, 0, 1]],
+        ),
+        (
+            "fetch_add",
+            |s| s.x.fetch_add(1, Relaxed),
+            [[0, 0, 1], [1, 0, 1]],
+        ),
+        (
+            "load, fetch_add",
+            |s| {
+                let _ = s.x.load(Relaxed);
+                s.x.fetch_add(1, Relaxed)
+            },
+            [[0, 0, 1], [1, 0, 1]],
+        ),
+        (
+            "load, compare_exchange",
+            |s| {
+                let old = s.x.load(Relaxed);
+                s.x.compare_exchange(old, 1, SeqCst, Relaxed).unwrap()
+            },
+            [[0, 0, 1], [1, 0, 1]],
+        ),
+        // SAFETY: loom checks that nobody writes meanwhile, and nobody does.
+        (
+            "unsync_load, store",
+            |s| {
+                let _ = unsafe { s.x.unsync_load() };
+                s.x.store(1, Relaxed);
+                0
+            },
+            [[0, 0, 1], [1, 0, 1]],
+        ),
+    ];
+    for (what, body, want) in rows {
+        check(what, None, [load, body], want);
+    }
+}
+
+/// loom 0.7.3 gets this right.
+#[test]
+fn of_two_readers_each_can_come_first() {
+    let load: Body = |s| s.x.load(SeqCst);
+    let store: Body = |s| {
+        s.x.store(1, SeqCst);
+        0
+    };
+    check(
+        "two readers and a writer",
+        None,
+        [load, load, store],
+        [[0, 0, 0, 1], [0, 1, 0, 1], [1, 0, 0, 1], [1, 1, 0, 1]],
+    );
+}
+
+const fn both(a: u32, b: u32) -> u32 {
+    10 * a + b
+}
+
+/// Coherence, store buffering, message passing, and a chain of three. loom 0.7.3 gets them right.
+#[test]
+fn loads_and_stores_are_seen_in_the_usual_ways() {
+    check(
+        "a thread never sees an older value than before",
+        None,
+        [
+            |s| {
+                s.x.store(1, Relaxed);
+                0
+            },
+            |s| both(s.x.load(Relaxed), s.x.load(Relaxed)),
+        ],
+        [[0, 0, 1], [0, 1, 1], [0, 11, 1]],
+    );
+
+    let all = [[0, 0, 1], [0, 1, 1], [1, 0, 1], [1, 1, 1]];
+    check(
+        "store buffering: each may miss the other's store",
+        None,
+        [
+            |s| {
+                s.x.store(1, Release);
+                s.y.load(Acquire)
+            },
+            |s| {
+                s.y.store(1, Release);
+                s.x.load(Acquire)
+            },
+        ],
+        all,
+    );
+    check(
+        "store buffering with full fences: one of them sees it",
+        None,
+        [
+            |s| {
+                s.x.store(1, Relaxed);
+                fence(SeqCst);
+                s.y.load(Relaxed)
+            },
+            |s| {
+                s.y.store(1, Relaxed);
+                fence(SeqCst);
+                s.x.load(Relaxed)
+            },
+        ],
+        [[0, 1, 1], [1, 0, 1], [1, 1, 1]],
+    );
+
+    check(
+        "message passing, relaxed: the flag without the message",
+        None,
+        [
+            |s| {
+                s.x.store(1, Relaxed);
+                s.y.store(1, Relaxed);
+                0
+            },
+            |s| both(s.y.load(Relaxed), s.x.load(Relaxed)),
+        ],
+        [[0, 0, 1], [0, 1, 1], [0, 10, 1], [0, 11, 1]],
+    );
+    check(
+        "message passing: whoever sees the flag sees the message",
+        None,
+        [
+            |s| {
+                s.x.store(1, Relaxed);
+                s.y.store(1, Release);
+                0
+            },
+            |s| both(s.y.load(Acquire), s.x.load(Relaxed)),
+        ],
+        [[0, 0, 1], [0, 1, 1], [0, 11, 1]],
+    );
+
+    check(
+        "a chain of three: the last one sees what the first one did",
+        None,
+        [
+            |s| {
+                s.x.store(1, Release);
+                0
+            },
+            |s| {
+                let x = s.x.load(Acquire);
+                s.y.store(x + 1, Release);
+                x
+            },
+            |s| both(s.y.load(Acquire), s.x.load(Relaxed)),
+        ],
+        // The second has seen 0 or 1. The third sees nothing of it, or that and `x`.
+        [
+            [0, 0, 0, 1],
+            [0, 0, 1, 1],
+            [0, 0, 10, 1],
+            [0, 0, 11, 1],
+            [0, 1, 0, 1],
+            [0, 1, 1, 1],
+            [0, 1, 21, 1],
+        ],
+    );
+}
+
+/// C++ also allows that both see 1. loom runs each thread in the order in which it is written, so it
+/// never tries that. Neither 0.7.3 nor our copy does.
+#[test]
+fn load_buffering_is_not_tried() {
+    check(
+        "load buffering",
+        None,
+        [
+            |s| {
+                let y = s.y.load(Relaxed);
+                s.x.store(1, Relaxed);
+                y
+            },
+            |s| {
+                let x = s.x.load(Relaxed);
+                s.y.store(1, Relaxed);
+                x
+            },
+        ],
+        [[0, 0, 1], [0, 1, 1], [1, 0, 1]],
+    );
+}
+
+/// A read-modify-write takes the last value, and nothing comes between. So a store beside it is
+/// never lost.
+#[test]
+fn a_store_beside_a_read_modify_write_is_not_lost() {
+    check(
+        "store, fetch_add",
+        None,
+        [
+            |s| {
+                s.x.store(1, Relaxed);
+                0
+            },
+            |s| s.x.fetch_add(4, Relaxed),
+        ],
+        [[0, 0, 1], [0, 1, 5]],
+    );
+}
+
+/// One that fails is only a load.
+#[test]
+fn a_compare_exchange_that_fails_may_see_an_old_value() {
+    check(
+        "compare_exchange",
+        None,
+        [
+            |s| {
+                s.x.store(1, Relaxed);
+                s.y.store(1, Relaxed);
+                0
+            },
+            |s| {
+                let y = s.y.load(Relaxed);
+                both(y, s.x.compare_exchange(7, 8, SeqCst, Relaxed).unwrap_err())
+            },
+        ],
+        [[0, 0, 1], [0, 1, 1], [0, 10, 1], [0, 11, 1]],
+    );
+}
+
+/// Where a full fence stands among the others matters, even if its own thread does nothing after it.
+#[test]
+fn a_fence_is_a_step() {
+    fn row(first: Body) -> BTreeSet<Vec<u32>> {
+        outcomes(
+            None,
+            [
+                first,
+                |s| {
+                    let y = s.y.load(Relaxed);
+                    // The third one learns of this only through the fences.
+                    s.y.store(y + 1, Relaxed);
+                    y
+                },
+                |s| {
+                    let y = s.y.load(Relaxed);
+                    fence(SeqCst);
+                    both(y, s.x.load(Relaxed))
+                },
+            ],
+        )
+    }
+    let got = row(|s| {
+        s.x.store(1, Relaxed);
+        s.y.store(1, Relaxed);
+        fence(SeqCst);
+        0
+    });
+    // The second one has overwritten what the first wrote before its fence, and the third saw that.
+    // It may still miss `x`, if its own fence came first.
+    assert!(got.contains(&vec![0, 1, both(2, 0), 1]), "{got:?}");
+    assert!(got.contains(&vec![0, 1, both(2, 1), 1]), "{got:?}");
+}
+
+/// The limit counts how often a thread loses its CPU. When a thread can't go on, somebody else runs,
+/// and which one is free.
+#[test]
+fn a_limit_does_not_count_a_switch_from_a_thread_that_waits() {
+    check(
+        "limit 0",
+        Some(0),
+        [
+            |_| 0, // It waits for the others at once.
+            |s| s.x.load(SeqCst),
+            |s| {
+                s.x.store(1, SeqCst);
+                0
+            },
+        ],
+        [[0, 0, 0, 1], [0, 1, 0, 1]],
+    );
+}
+
+/// The first thread can lose its CPU while it holds the lock. The other one then runs until it needs
+/// the lock itself, and waiting there costs no switch.
+#[test]
+fn a_thread_can_run_until_it_needs_a_lock_that_is_held() {
+    check(
+        "limit 1",
+        Some(1),
+        [
+            |s| {
+                drop(s.lock.lock().unwrap());
+                both(s.x.fetch_add(1, SeqCst), s.x.load(SeqCst))
+            },
+            |s| {
+                let before = s.x.fetch_add(1, SeqCst);
+                let _held = s.lock.lock().unwrap();
+                both(before, s.x.load(SeqCst))
+            },
+        ],
+        // The second row is the one that needs it.
+        [[12, 1, 2], [12, 2, 2], [1, 12, 2], [2, 12, 2]],
+    );
+}
+
+/// Whoever yields lets somebody else go first, but not everybody and not to the end.
+#[test]
+fn a_thread_that_has_yielded_can_still_come_before_a_later_step() {
+    check(
+        "yield, fetch_add",
+        None,
+        [
+            |s| {
+                s.y.fetch_add(1, Relaxed);
+                s.x.fetch_add(1, Relaxed)
+            },
+            |s| {
+                thread::yield_now();
+                s.x.fetch_add(4, Relaxed)
+            },
+        ],
+        [[0, 1, 5], [4, 0, 5]],
+    );
+}
+
+#[test]
+fn whoever_only_tries_a_lock_can_fail() {
+    let hold: Body = |s| {
+        drop(s.lock.lock().unwrap());
+        0
+    };
+    let read: Body = |s| {
+        drop(s.rw.read().unwrap());
+        0
+    };
+    let write: Body = |s| {
+        drop(s.rw.write().unwrap());
+        0
+    };
+    let either = [[0, 0, 0], [1, 0, 0]];
+    check(
+        "try_lock",
+        None,
+        [|s| s.lock.try_lock().is_ok().into(), hold],
+        either,
+    );
+    check(
+        "try_write",
+        None,
+        [|s| s.rw.try_write().is_ok().into(), read],
+        either,
+    );
+    check(
+        "try_read",
+        None,
+        [|s| s.rw.try_read().is_ok().into(), write],
+        either,
+    );
+    check(
+        "try_read beside a reader",
+        None,
+        [|s| s.rw.try_read().is_ok().into(), read],
+        [[1, 0, 0]],
+    );
+}
+
+#[test]
+fn whoever_only_looks_for_a_message_can_find_one_or_none() {
+    let seen = Arc::new(StdMutex::new(BTreeSet::new()));
+    let all = seen.clone();
+    loom::model(move || {
+        let (tx, rx) = mpsc::channel();
+        let sender = thread::spawn(move || tx.send(1).unwrap());
+        all.lock().unwrap().insert(rx.try_recv().ok());
+        sender.join().unwrap();
+    });
+    assert_eq!(*seen.lock().unwrap(), BTreeSet::from([None, Some(1)]));
+}
+
+/// The other thread drops its own before or after we count.
+#[test]
+fn a_count_can_come_before_or_after_a_drop() {
+    let seen = Arc::new(StdMutex::new(BTreeSet::new()));
+    let all = seen.clone();
+    loom::model(move || {
+        let ours = loom::sync::Arc::new(());
+        let theirs = ours.clone();
+        let other = thread::spawn(move || drop(theirs));
+        all.lock()
+            .unwrap()
+            .insert(loom::sync::Arc::strong_count(&ours));
+        other.join().unwrap();
+    });
+    assert_eq!(*seen.lock().unwrap(), BTreeSet::from([1, 2]));
+}
+
+/// The token brings with it what came before it. And a token doesn't end a `join`.
+#[test]
+fn a_token_ends_a_park_and_nothing_else() {
+    let seen = Arc::new(StdMutex::new(BTreeSet::new()));
+    let all = seen.clone();
+    loom::model(move || {
+        let x = Arc::new(AtomicU32::new(0));
+        let main = thread::current();
+        let sleeper = {
+            let (x, all) = (x.clone(), all.clone());
+            thread::spawn(move || {
+                main.unpark();
+                let before = x.load(Relaxed);
+                thread::park();
+                all.lock().unwrap().insert((before, x.load(Relaxed)));
+            })
+        };
+        x.store(1, Relaxed);
+        sleeper.thread().unpark();
+        sleeper.join().unwrap();
+    });
+    assert_eq!(*seen.lock().unwrap(), BTreeSet::from([(0, 1), (1, 1)]));
+}
+
+/// What a thread may read that has perhaps seen the flag, but learns nothing else from it.
+fn count_to(last: u32) -> BTreeSet<(u32, u32)> {
+    let seen = Arc::new(StdMutex::new(BTreeSet::new()));
+    let all = seen.clone();
+    loom::model(move || {
+        let shared = Arc::new((AtomicU32::new(0), AtomicU32::new(0)));
+        let writer = {
+            let shared = shared.clone();
+            thread::spawn(move || {
+                (1..=last).for_each(|i| shared.0.store(i, Relaxed));
+                shared.1.store(1, Relaxed);
+            })
+        };
+        let flag = shared.1.load(Relaxed);
+        all.lock().unwrap().insert((flag, shared.0.load(Relaxed)));
+        writer.join().unwrap();
+    });
+    let seen = seen.lock().unwrap().clone();
+    seen
+}
+
+#[test]
+fn no_value_is_forgotten() {
+    let any = |flag| (0..=20).map(move |x| (flag, x));
+    assert_eq!(count_to(20), any(0).chain(any(1)).collect());
+}
+
+/// Better than going on as if it had tried everything.
+#[test]
+#[should_panic(expected = "Model leaves outcomes out")]
+fn a_model_with_too_many_values_stops() {
+    count_to(40);
+}
+
+/// The first thread writes only if it sees the flag, and the flag doesn't say that the other one has
+/// finished with the cell.
+#[test]
+fn a_race_is_found_if_only_one_order_shows_it() {
+    let race = std::panic::catch_unwind(|| {
+        loom::model(|| {
+            let shared = Arc::new((UnsafeCell::new(0), AtomicU32::new(0)));
+            let other = {
+                let shared = shared.clone();
+                thread::spawn(move || {
+                    // SAFETY: it isn't. That is the point.
+                    let _ = shared.0.with(|p| unsafe { *p });
+                    let _ = shared.1.load(Relaxed);
+                    shared.1.store(1, Relaxed);
+                })
+            };
+            if shared.1.load(Relaxed) == 1 {
+                // SAFETY: as above.
+                shared.0.with_mut(|p| unsafe { *p = 1 });
+            }
+            other.join().unwrap();
+        });
+    });
+    assert!(race.is_err(), "nobody saw the race");
+}

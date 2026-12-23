@@ -67,7 +67,7 @@ impl Notify {
 
             state.notified = true;
 
-            let (active, inactive) = execution.threads.split_active();
+            let (_, inactive) = execution.threads.split_active();
 
             for thread in inactive {
                 let obj = thread
@@ -78,7 +78,7 @@ impl Notify {
                 if obj == Some(self.state.erase()) {
                     trace!(state = ?self.state, thread = ?thread.id, "Notify::notify");
 
-                    thread.unpark(active);
+                    thread.set_runnable();
                 }
             }
         });
@@ -138,11 +138,12 @@ impl State {
         self.spurious && !self.did_spur
     }
 
-    pub(crate) fn last_dependent_access(&self) -> Option<&Access> {
-        self.last_access.as_ref()
+    /// The last access of all is enough: whoever uses it depends on everybody before.
+    pub(super) fn dependent_accesses(&self) -> impl Iterator<Item = &Access> {
+        self.last_access.iter()
     }
 
-    pub(crate) fn set_last_access(&mut self, path_id: usize, version: &VersionVec) {
-        Access::set_or_create(&mut self.last_access, path_id, version);
+    pub(super) fn set_last_access(&mut self, path_id: usize, version: &VersionVec) {
+        self.last_access = Some(Access::new(path_id, version));
     }
 }
