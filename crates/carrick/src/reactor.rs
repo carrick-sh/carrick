@@ -1,0 +1,319 @@
+//! The pipes that we made. One thread writes to all of them, and never waits for a single reader.
+//!
+//! ```text
+//! a CPU's thread: put a request into `asks`, then a byte into `wake`
+//! this thread:    empty `wake`, then empty `asks`, then write what fits, then `poll`
+//! ```
+//! In this order nothing is left lying. Whatever comes after the look at `asks` has its byte in `wake`, so
+//! `poll` returns at once.
+use crate::{
+    link::{GuestBuf, ReplyTo},
+    threads,
+};
+use carrick_wire::{HostError, Reply};
+use std::{
+    collections::VecDeque,
+    io::{self, ErrorKind, PipeReader, PipeWriter, Read, Write},
+    os::fd::{AsRawFd, RawFd},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc::{self, Receiver, Sender, TryRecvError},
+    },
+    thread::JoinHandle,
+};
+
+/// Our end of the pipe into which one program's output goes. When it goes, the reader finds the end.
+pub(crate) struct Near {
+    file: PipeWriter,
+    /// Nobody waits for the reader any more. What doesn't fit is lost.
+    hurry: AtomicBool,
+}
+impl Near {
+    /// And the end that is the embedder's.
+    pub fn new() -> io::Result<(Near, PipeReader)> {
+        let (theirs, file) = io::pipe()?;
+        dont_block(&file)?;
+        let hurry = AtomicBool::new(false);
+        Ok((Near { file, hurry }, theirs))
+    }
+}
+
+/// How anybody asks this thread for something. When the last of these goes, the thread ends.
+pub(crate) struct Reactor {
+    // Dropped in this order: once nobody holds the other end of `wake`, the thread looks at `asks`.
+    asks: Sender<Ask>,
+    wake: PipeWriter,
+}
+/// With nothing in it, it's only a reason to look at every pipe again.
+type Ask = Option<(Arc<Near>, Errand)>;
+/// Something that the kernel wants to hear of.
+struct Errand {
+    /// Without bytes, the kernel uses this stream no more.
+    from: Option<GuestBuf>,
+    reply: ReplyTo,
+}
+impl Reactor {
+    pub fn start() -> io::Result<(Arc<Reactor>, JoinHandle<()>)> {
+        let (asks, asked) = mpsc::channel();
+        let (woken, wake) = io::pipe()?;
+        dont_block(&wake)?;
+        dont_block(&woken)?;
+        let desk = Desk {
+            asked,
+            woken,
+            lines: Vec::new(),
+        };
+        let thread = threads::spawn("carrick pipes".into(), move || desk.run())?;
+        Ok((Arc::new(Reactor { asks, wake }), thread))
+    }
+    pub fn send(&self, to: Arc<Near>, from: GuestBuf, reply: ReplyTo) {
+        let from = Some(from);
+        self.ask(Some((to, Errand { from, reply })));
+    }
+    /// The answer comes after those to all that was sent before.
+    pub fn close(&self, to: Arc<Near>, reply: ReplyTo) {
+        self.ask(Some((to, Errand { from: None, reply })));
+    }
+    /// From now on, this pipe takes what fits, and refuses the rest.
+    pub fn hurry(&self, to: &Near) {
+        to.hurry.store(true, Relaxed);
+        self.ask(None);
+    }
+    fn ask(&self, what: Ask) {
+        // The thread is there for as long as this is. If it weren't, the reply would come from its drop.
+        drop(self.asks.send(what));
+        // If it is full, there is something in it already.
+        drop((&self.wake).write(&[0]));
+    }
+}
+struct Desk {
+    asked: Receiver<Ask>,
+    woken: PipeReader,
+    /// Those with something left to do.
+    lines: Vec<Line>,
+}
+struct Line {
+    to: Arc<Near>,
+    errands: VecDeque<Errand>,
+}
+impl Desk {
+    fn run(mut self) {
+        let mut bytes = Vec::new();
+        loop {
+            while matches!(self.woken.read(&mut [0; 64]), Ok(1..)) {}
+            loop {
+                match self.asked.try_recv() {
+                    Ok(Some((to, errand))) => self.take(to, errand),
+                    Ok(None) => {}
+                    Err(TryRecvError::Empty) => break,
+                    // The machine is over. Every reader finds the end, and nobody needs an answer.
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            }
+            self.lines.retain_mut(|line| line.go_on(&mut bytes));
+            let full = self.lines.iter().map(|line| line.to.file.as_raw_fd());
+            until_ready(full, [self.woken.as_raw_fd()]);
+        }
+    }
+    fn take(&mut self, to: Arc<Near>, errand: Errand) {
+        let is_this = |line: &&mut Line| Arc::ptr_eq(&line.to, &to);
+        if let Some(line) = self.lines.iter_mut().find(is_this) {
+            line.errands.push_back(errand);
+        } else {
+            let errands = [errand].into();
+            self.lines.push(Line { to, errands });
+        }
+    }
+}
+impl Line {
+    /// As far as there is room. False once nothing is left to do.
+    fn go_on(&mut self, bytes: &mut Vec<u8>) -> bool {
+        while let Some(Errand { from, .. }) = self.errands.front() {
+            let done = from.as_ref().map_or(Ok(0), |from| {
+                from.copy_to(bytes)?;
+                (&self.to.file).write(bytes)
+            });
+            let is_full = |why: &io::Error| why.kind() == ErrorKind::WouldBlock;
+            let done = if !done.as_ref().is_err_and(is_full) {
+                went(done)
+            } else if self.to.hurry.load(Relaxed) {
+                refused(HostError::Closed)
+            } else {
+                return true;
+            };
+            if let Some(Errand { reply, .. }) = self.errands.pop_front() {
+                reply.send(done);
+            }
+        }
+        false
+    }
+}
+
+/// What the kernel hears about a write.
+pub(crate) fn went(done: io::Result<usize>) -> Reply {
+    match done {
+        Ok(count) => Reply {
+            count: count as u64,
+            error: None,
+        },
+        Err(why) if why.kind() == ErrorKind::BrokenPipe => refused(HostError::Closed),
+        Err(_) => refused(HostError::Failed),
+    }
+}
+pub(crate) fn refused(why: HostError) -> Reply {
+    Reply {
+        count: 0,
+        error: Some(why),
+    }
+}
+
+/// Our own descriptors only: whoever has the other end doesn't notice.
+pub(crate) fn dont_block(file: &impl AsRawFd) -> io::Result<()> {
+    let file = file.as_raw_fd();
+    // SAFETY: these two only read and set flags of a file that is open.
+    unsafe {
+        let flags = libc::fcntl(file, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(file, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+/// Until one of these has room, or one of those has something to read. Or its other end has gone.
+pub(crate) fn until_ready<const N: usize>(
+    room: impl IntoIterator<Item = RawFd>,
+    bytes: [RawFd; N],
+) {
+    let on = |events| {
+        move |fd| libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        }
+    };
+    let bytes = bytes.into_iter().map(on(libc::POLLIN));
+    let room = room.into_iter().map(on(libc::POLLOUT));
+    let mut all: Vec<_> = bytes.chain(room).collect();
+    // SAFETY: so many of them, and it changes nothing else. Whatever it says, the caller looks at all of them.
+    unsafe { libc::poll(all.as_mut_ptr(), all.len() as libc::nfds_t, -1) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::link::fake::Kernel;
+
+    const CLOSED: Option<HostError> = Some(HostError::Closed);
+    /// More than any pipe holds.
+    const MUCH: usize = 1 << 20;
+
+    struct Pipes {
+        kernel: Kernel,
+        reactor: Arc<Reactor>,
+        thread: JoinHandle<()>,
+    }
+    fn pipes() -> Pipes {
+        let kernel = Kernel::new();
+        let (reactor, thread) = Reactor::start().unwrap();
+        Pipes {
+            kernel,
+            reactor,
+            thread,
+        }
+    }
+    fn pipe() -> (Arc<Near>, PipeReader) {
+        let (near, reader) = Near::new().unwrap();
+        (Arc::new(near), reader)
+    }
+    impl Pipes {
+        fn send(&self, to: &Arc<Near>, slot: u32, bytes: &[u8]) {
+            let from = self.kernel.bytes(u64::from(slot) << 20, bytes);
+            (self.reactor).send(to.clone(), from, self.kernel.reply_to(slot));
+        }
+        /// Says how much was in there.
+        fn fill(&self, to: &Arc<Near>) -> usize {
+            self.send(to, 0, &[b'x'; MUCH]);
+            let (0, count, None) = self.kernel.hears() else {
+                panic!("a new pipe takes something")
+            };
+            count as usize
+        }
+    }
+
+    /// Only the one that is full waits. Each answer comes after those before it.
+    #[test]
+    fn a_full_pipe_stops_nobody_else() {
+        let pipes = pipes();
+        let ((full, mut reader), (free, mut other)) = (pipe(), pipe());
+        let there = pipes.fill(&full);
+        assert!(there < MUCH, "a pipe that holds {there} bytes");
+        // In this order.
+        pipes.send(&full, 1, b"one ");
+        pipes.send(&full, 2, b"two");
+        pipes.reactor.close(full, pipes.kernel.reply_to(3));
+        pipes.send(&free, 4, b"four");
+        assert_eq!(pipes.kernel.hears(), (4, 4, None), "it waits for another");
+
+        let mut all = Vec::new();
+        reader.read_to_end(&mut all).unwrap();
+        assert_eq!(all[there..], *b"one two");
+        assert_eq!(pipes.kernel.hears(), (1, 4, None));
+        assert_eq!(pipes.kernel.hears(), (2, 3, None));
+        assert_eq!(pipes.kernel.hears(), (3, 0, None));
+
+        // Nobody asks for anything any more, and one pipe is still open.
+        drop((free, pipes.reactor));
+        pipes.thread.join().unwrap();
+        other.read_to_end(&mut all).unwrap();
+        assert_eq!(all[there + 7..], *b"four");
+    }
+    #[test]
+    fn a_reader_that_goes_is_no_reader() {
+        let pipes = pipes();
+        let ((full, reader), (quiet, other)) = (pipe(), pipe());
+        pipes.fill(&full);
+        pipes.send(&full, 1, b"it waits");
+        drop(reader);
+        assert_eq!(pipes.kernel.hears(), (1, 0, CLOSED));
+        drop(other);
+        pipes.send(&quiet, 2, b"it doesn't");
+        assert_eq!(pipes.kernel.hears(), (2, 0, CLOSED));
+    }
+    /// What fits still goes, before and after that.
+    #[test]
+    fn in_a_hurry_nobody_waits_for_a_reader() {
+        let pipes = pipes();
+        let ((full, mut reader), (free, mut other)) = (pipe(), pipe());
+        let there = pipes.fill(&full);
+        pipes.send(&full, 1, b"it waits");
+        pipes.reactor.hurry(&full);
+        assert_eq!(pipes.kernel.hears(), (1, 0, CLOSED));
+        pipes.send(&full, 2, b"it won't");
+        assert_eq!(pipes.kernel.hears(), (2, 0, CLOSED));
+        pipes.reactor.hurry(&free);
+        pipes.send(&free, 3, b"it fits");
+        assert_eq!(pipes.kernel.hears(), (3, 7, None));
+
+        let mut all = Vec::new();
+        drop((full, free));
+        reader.read_to_end(&mut all).unwrap();
+        assert_eq!(all.len(), there);
+        other.read_to_end(&mut all).unwrap();
+        assert_eq!(all[there..], *b"it fits");
+    }
+    /// The machine is over, and nobody reads. Every reader finds the end all the same.
+    #[test]
+    fn the_end_waits_for_nobody() {
+        let pipes = pipes();
+        let (full, mut reader) = pipe();
+        let there = pipes.fill(&full);
+        pipes.send(&full, 1, b"it waits");
+        drop((full, pipes.reactor));
+        pipes.thread.join().unwrap();
+        let mut all = Vec::new();
+        reader.read_to_end(&mut all).unwrap();
+        assert_eq!(all.len(), there);
+        assert_eq!(pipes.kernel.hears(), (1, 0, Some(HostError::Unanswered)));
+    }
+}

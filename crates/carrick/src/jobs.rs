@@ -3,9 +3,11 @@
 //! One lock for all of it, and one condition for whoever waits. Nobody does anything slow under it, so what a
 //! program writes has a lock of its own.
 use crate::{
-    Error, Kept, LaunchSpec, Stdio,
+    Error, Kept, LaunchSpec, Lent, Stdio,
     link::{Bad, GuestBuf, ReplyTo},
     lock,
+    reactor::{Near, Reactor, refused},
+    stdio::{Desk, Lenders, are_one},
 };
 use carrick_machine::{CpuError, CpuId, Crash, RegisterFile, Wreck};
 use carrick_wire::{
@@ -15,10 +17,12 @@ use carrick_wire::{
 use std::{
     collections::BTreeMap,
     convert::Infallible,
-    io,
+    fs::File,
+    io::{self, PipeReader},
     mem::{replace, take},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
-    time::Duration,
+    thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 /// Everything that has been asked for, and what became of it.
@@ -37,6 +41,9 @@ struct Now {
     last_offer: u32,
     /// By the number that the kernel gave them.
     streams: BTreeMap<u32, Sink>,
+    /// It is there from the first program on that wants a pipe.
+    reactor: Option<(Arc<Reactor>, JoinHandle<()>)>,
+    lenders: Lenders,
 
     /// Nobody starts a program any more.
     stopping: bool,
@@ -44,7 +51,7 @@ struct Now {
     leaving: bool,
     /// What went wrong first.
     fault: Option<String>,
-    /// The kernel isn't up, and the caller waits no longer. Any other reason is a better one.
+    /// The embedder waits no longer for the kernel. Any other reason is a better one.
     late: Option<String>,
     registers: Vec<(CpuId, RegisterFile)>,
     /// How many CPUs' threads are still there.
@@ -93,15 +100,99 @@ impl State {
         }
     }
 }
-/// Whose output, and where it goes. Its other end is the [`Running`](crate::Running), which may have gone.
+/// Whose output, and where it goes.
 struct Sink {
     job: JobId,
-    pipe: Weak<Pipe>,
+    to: To,
     /// How many times the host has taken something for it, and hasn't answered yet.
     sending: u32,
     /// The kernel uses it no more, and wants to hear when all of that has been answered.
     closing: bool,
 }
+enum To {
+    /// Its other end is the [`Running`](crate::Running), which may have gone.
+    Memory(Weak<Pipe>),
+    Thread(Way),
+}
+/// To the thread that writes it.
+#[derive(Clone)]
+pub(crate) enum Way {
+    Pipe(Arc<Reactor>, Arc<Near>),
+    Lent(Arc<Desk>, Arc<File>),
+}
+impl Way {
+    pub fn send(self, from: GuestBuf, reply: ReplyTo) {
+        match self {
+            Way::Pipe(reactor, to) => reactor.send(to, from, reply),
+            Way::Lent(desk, to) => desk.send(to, from, reply),
+        }
+    }
+    pub fn close(self, reply: ReplyTo) {
+        match self {
+            Way::Pipe(reactor, to) => reactor.close(to, reply),
+            Way::Lent(desk, _) => desk.close(reply),
+        }
+    }
+}
+/// What becomes of some bytes.
+pub(crate) enum Sent<'a> {
+    /// They have been taken, or never will be.
+    Here(Reply, Sending<'a>),
+    /// Somebody else answers.
+    There(Way, GuestBuf),
+}
+/// Where one output of a program goes. What is slow about it is done, and nobody has it yet.
+enum Fresh {
+    Nowhere,
+    Memory(usize),
+    Pipe(Near, PipeReader),
+    Lent(Lent, File),
+    /// Where standard output goes.
+    Same,
+}
+impl Fresh {
+    fn both(spec: &LaunchSpec) -> io::Result<[Fresh; 2]> {
+        let one = |how, lent: Lent| -> io::Result<Fresh> {
+            Ok(match how {
+                Stdio::Null => Fresh::Nowhere,
+                Stdio::Captured { most } => Fresh::Memory(most),
+                Stdio::Piped => {
+                    let (ours, theirs) = Near::new()?;
+                    Fresh::Pipe(ours, theirs)
+                }
+                Stdio::Inherit => Fresh::Lent(lent, lent.file()?),
+            })
+        };
+        let all = [
+            one(spec.stdout, Lent::Stdout)?,
+            one(spec.stderr, Lent::Stderr)?,
+        ];
+        Ok(match all {
+            // One stream, so that what goes to either keeps its order.
+            [Fresh::Lent(lent, out), Fresh::Lent(_, err)] if are_one(&out, &err)? => {
+                [Fresh::Lent(lent, out), Fresh::Same]
+            }
+            all => all,
+        })
+    }
+}
+/// The embedder's end of one output.
+pub(crate) enum Theirs {
+    Nothing,
+    Memory(Arc<Pipe>),
+    /// Until somebody takes it.
+    Pipe(Option<PipeReader>),
+}
+
+impl Theirs {
+    pub fn take(&mut self) -> Option<PipeReader> {
+        match self {
+            Theirs::Pipe(reader) => reader.take(),
+            Theirs::Nothing | Theirs::Memory(_) => None,
+        }
+    }
+}
+
 /// Bytes that are on their way. Whoever closes the stream waits until this goes.
 pub(crate) struct Sending<'a> {
     board: &'a Board,
@@ -156,16 +247,10 @@ impl Pipe {
     }
 }
 
-const TAKEN: Reply = Reply {
+pub(crate) const TAKEN: Reply = Reply {
     count: 0,
     error: None,
 };
-fn refused(why: HostError) -> Reply {
-    Reply {
-        count: 0,
-        error: Some(why),
-    }
-}
 
 impl Board {
     pub fn new(cpus: u32) -> Board {
@@ -177,6 +262,8 @@ impl Board {
                 offers: BTreeMap::new(),
                 last_offer: 0,
                 streams: BTreeMap::new(),
+                reactor: None,
+                lenders: Lenders::default(),
                 stopping: false,
                 leaving: false,
                 fault: None,
@@ -237,6 +324,7 @@ impl Board {
     }
     /// It waits for the kernel to ask, which it does again as soon as it has read a command.
     pub fn launch(&self, spec: &LaunchSpec) -> Result<Launched, Error> {
+        let mut fresh = Some(Fresh::both(spec).map_err(Error::Host)?);
         let (launched, command, (into, reply)) = self.wait(|now| {
             if now.stopping {
                 return Some(Err(Error::Stopped));
@@ -246,7 +334,7 @@ impl Board {
             if spec.payload.len() > most {
                 return Some(Err(Error::TooBig { most }));
             }
-            let (launched, command) = match now.launch(spec) {
+            let (launched, command) = match now.launch(spec, fresh.take()?) {
                 Ok(new) => new,
                 // The kernel goes on asking.
                 Err(why) => return Some(Err(why)),
@@ -282,8 +370,9 @@ impl Board {
             now.clear(job);
         }
     }
-    /// Programs may go on for `grace`. Then the kernel ends them, and halts.
-    pub fn stop(&self, grace: Duration) -> Result<(), Error> {
+    /// Programs may go on for `grace`. Then the kernel ends them, and halts. What they wrote to something that
+    /// we were lent has the same time again to go out. Says how much is left of that.
+    pub fn stop(&self, grace: Duration) -> Result<Duration, Error> {
         let mut now = self.now();
         if let Some(over) = &now.over {
             return Err(over.error());
@@ -308,12 +397,36 @@ impl Board {
         if let Some(count) = into.fill([bytes_of(&stop), &[]]) {
             reply.send(Reply { count, error: None });
         }
+        let since = Instant::now();
+        self.hurry();
+        let goes_on = |now: &mut Now| now.over.is_none();
+        drop((self.changed).wait_timeout_while(self.now(), grace, goes_on));
+        let left = grace.saturating_sub(since.elapsed());
+        if left.is_zero() {
+            let desks = self.now().lenders.desks();
+            desks.iter().for_each(|desk| desk.cut());
+        }
         let why = self.over();
         if matches!(why, Error::Stopped) {
-            Ok(())
+            Ok(left)
         } else {
             Err(why)
         }
+    }
+    /// Nobody waits any more for whoever reads a pipe.
+    fn hurry(&self) {
+        let now = self.now();
+        for sink in now.offers.values().chain(now.streams.values()) {
+            if let To::Thread(Way::Pipe(reactor, near)) = &sink.to {
+                reactor.hurry(near);
+            }
+        }
+    }
+    /// Every CPU has left. The threads that write to what we were lent end, but for those that still hang in it
+    /// after `within`. Says which.
+    pub fn end_lenders(&self, within: Duration) -> Vec<Lent> {
+        let lenders = take(&mut self.now().lenders);
+        lenders.end(within)
     }
     /// Without asking the kernel. Whoever calls it kicks the CPUs after that.
     pub fn leave(&self) {
@@ -328,29 +441,63 @@ impl Board {
     }
 }
 /// A program, and where its standard output and error go.
-type Launched = (JobId, [Arc<Pipe>; 2]);
+type Launched = (JobId, [Theirs; 2]);
 impl Now {
     /// The kernel may answer to this command from now on.
-    fn launch(&mut self, spec: &LaunchSpec) -> Result<(Launched, Command), Error> {
+    fn launch(
+        &mut self,
+        spec: &LaunchSpec,
+        fresh: [Fresh; 2],
+    ) -> Result<(Launched, Command), Error> {
         let next = |last: &mut u32| -> Result<u32, Error> {
             let all_used = || Error::Host(io::Error::other("this machine has started too much"));
             *last = last.checked_add(1).ok_or_else(all_used)?;
             Ok(*last)
         };
         let job = JobId(next(&mut self.last_job)?);
-        let mut offer = |how: &Stdio| -> Result<(Offer, Arc<Pipe>), Error> {
-            Ok(match how {
-                Stdio::Null => (Offer::NONE, Pipe::new(0)),
-                Stdio::Captured { most } => (Offer(next(&mut self.last_offer)?), Pipe::new(*most)),
-            })
-        };
-        let offers = [offer(&spec.stdout)?, offer(&spec.stderr)?];
+        let mut offers = [Offer::NONE; 2];
+        let mut theirs = [Theirs::Nothing, Theirs::Nothing];
+        let mut sinks = Vec::new();
+        let mut before = Offer::NONE;
+        for ((fresh, offer), theirs) in fresh.into_iter().zip(&mut offers).zip(&mut theirs) {
+            let to = match fresh {
+                Fresh::Nowhere => continue,
+                Fresh::Same => {
+                    *offer = before;
+                    continue;
+                }
+                Fresh::Memory(most) => {
+                    let pipe = Pipe::new(most);
+                    let to = To::Memory(Arc::downgrade(&pipe));
+                    *theirs = Theirs::Memory(pipe);
+                    to
+                }
+                Fresh::Pipe(near, reader) => {
+                    *theirs = Theirs::Pipe(Some(reader));
+                    To::Thread(Way::Pipe(self.reactor()?, Arc::new(near)))
+                }
+                Fresh::Lent(lent, file) => {
+                    let desk = self.lenders.desk(lent).map_err(Error::Host)?;
+                    To::Thread(Way::Lent(desk, Arc::new(file)))
+                }
+            };
+            *offer = Offer(next(&mut self.last_offer)?);
+            before = *offer;
+            let sink = Sink {
+                job,
+                to,
+                sending: 0,
+                closing: false,
+            };
+            sinks.push((offer.0, sink));
+        }
+        self.offers.extend(sinks);
         let command = Command {
             verb: Verb::Launch as u32,
             job,
             personality: spec.personality,
             // Nobody can lend a standard input yet.
-            stdio: [Offer::NONE, offers[0].0, offers[1].0],
+            stdio: [Offer::NONE, offers[0], offers[1]],
             // It fits, so it isn't longer than this.
             payload: u32::try_from(spec.payload.len()).unwrap_or(u32::MAX),
         };
@@ -359,20 +506,14 @@ impl Now {
             wanted: true,
         };
         self.jobs.insert(job.0, new);
-        let pipes = offers.map(|(offer, pipe)| {
-            if offer != Offer::NONE {
-                let its = Arc::downgrade(&pipe);
-                let sink = Sink {
-                    job,
-                    pipe: its,
-                    sending: 0,
-                    closing: false,
-                };
-                self.offers.insert(offer.0, sink);
-            }
-            pipe
-        });
-        Ok(((job, pipes), command))
+        Ok(((job, theirs), command))
+    }
+    fn reactor(&mut self) -> Result<Arc<Reactor>, Error> {
+        if let Some((reactor, _)) = &self.reactor {
+            return Ok(reactor.clone());
+        }
+        let new = Reactor::start().map_err(Error::Host)?;
+        Ok(self.reactor.insert(new).0.clone())
     }
     fn has_failed(&self) -> bool {
         self.fault.is_some() || self.late.is_some()
@@ -423,10 +564,17 @@ impl Board {
         now.streams.insert(stream.0, sink);
         Ok(TAKEN)
     }
-    /// If another CPU's thread still copies for this stream, it waits: for one copy of each at most.
-    pub fn close(&self, stream: StreamId) -> Result<Reply, String> {
+    /// If another CPU's thread still copies for this stream, it waits: for one copy of each at most. Whoever is in
+    /// the way answers instead.
+    pub fn close(&self, stream: StreamId) -> Result<Option<Way>, String> {
         let mut now = self.now();
-        now.stream(stream)?.closing = true;
+        let sink = now.stream(stream)?;
+        if let To::Thread(way) = &sink.to {
+            let way = way.clone();
+            now.streams.remove(&stream.0);
+            return Ok(Some(way));
+        }
+        sink.closing = true;
         let sending = |now: &mut Now| {
             let sink = now.streams.get(&stream.0);
             sink.is_some_and(|sink| sink.sending > 0) && !wrong!(CloseOvertakesSend)
@@ -434,7 +582,7 @@ impl Board {
         let now = self.changed.wait_while(now, sending);
         let mut now = now.unwrap_or_else(PoisonError::into_inner);
         now.streams.remove(&stream.0);
-        Ok(TAKEN)
+        Ok(None)
     }
     /// Nobody can lend a stream that has anything to read yet.
     pub fn recv(&self, stream: StreamId) -> Result<Reply, String> {
@@ -443,18 +591,21 @@ impl Board {
     }
     /// Copies up to [`MOST_BYTES`](carrick_wire::MOST_BYTES), and only a `Close` of this stream has to wait for
     /// that. The answer goes out before the [`Sending`] does.
-    pub fn send(&self, stream: StreamId, from: &GuestBuf) -> Result<(Reply, Sending<'_>), String> {
+    pub fn send(&self, stream: StreamId, from: GuestBuf) -> Result<Sent<'_>, String> {
         let mut now = self.now();
         let sink = now.stream(stream)?;
+        let pipe = match &sink.to {
+            To::Thread(way) => return Ok(Sent::There(way.clone(), from)),
+            To::Memory(pipe) => pipe.upgrade(),
+        };
         sink.sending = sink.sending.saturating_add(1);
-        let pipe = sink.pipe.upgrade();
         let _held = wrong!(CopiesUnderTheLock).then_some(now);
         let sending = Sending {
             board: self,
             stream,
         };
-        let reply = pipe.map_or(refused(HostError::Closed), |pipe| pipe.send(from));
-        Ok((reply, sending))
+        let reply = pipe.map_or(refused(HostError::Closed), |pipe| pipe.send(&from));
+        Ok(Sent::Here(reply, sending))
     }
     pub fn report(&self, job: JobId, news: News) -> Result<Reply, String> {
         let mut now = self.now();
@@ -524,7 +675,7 @@ impl Board {
         let now = self.now();
         now.leaving || now.has_failed()
     }
-    /// The kernel had so much time to come up, and hasn't. Whoever calls it kicks the CPUs after that.
+    /// The embedder waits no longer. Whoever calls it kicks the CPUs after that.
     pub fn note_late(&self, why: String) {
         self.now().late = Some(why);
     }
@@ -561,10 +712,20 @@ impl Board {
             (None, None, None) => wreck("every CPU has left, and nobody said why".into()),
         });
         let asking = now.asking.take();
+        let reactor = now.reactor.take();
+        let sinks = [take(&mut now.offers), take(&mut now.streams)];
+        let desks = now.lenders.desks();
         drop(now);
         self.changed.notify_all();
         // It answers, and there is nobody left to hear it.
         drop(asking);
+        desks.iter().for_each(|desk| desk.cut());
+        // Nobody else asks the reactor for anything. It closes the pipes, waits for nobody, and ends.
+        drop(sinks);
+        if let Some((reactor, thread)) = reactor {
+            drop(reactor);
+            drop(thread.join());
+        }
     }
 }
 
@@ -669,7 +830,7 @@ mod tests {
         let its = Arc::downgrade(&pipe);
         let sink = Sink {
             job: JOB,
-            pipe: its,
+            to: To::Memory(its),
             sending: 0,
             closing: false,
         };
@@ -682,7 +843,9 @@ mod tests {
             let ram = GuestRam::new(RAM_BASE, 2 << 20).unwrap();
             let (at, len) = (RAM_BASE, MOST_BYTES);
             let from = GuestBuf::of(Arc::new(ram), Span { at, len });
-            let (reply, _sending) = board.send(stream, &from).unwrap();
+            let Sent::Here(reply, _sending) = board.send(stream, from).unwrap() else {
+                panic!("nobody else writes it")
+            };
             its.store(true, Relaxed);
             reply
         });

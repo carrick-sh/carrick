@@ -529,7 +529,9 @@ fn a_kernel_that_panics_says_why() {
         };
         the_same(program.wait_with_output().unwrap_err());
         the_same(machine.run(script().end()).err().unwrap());
-        let ShutdownError::Failed(why) = machine.shutdown(Duration::ZERO).unwrap_err();
+        let ShutdownError::Failed(why) = machine.shutdown(Duration::ZERO).unwrap_err() else {
+            panic!("nothing was lent")
+        };
         the_same(why);
     });
 }

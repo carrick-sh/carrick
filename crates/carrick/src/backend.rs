@@ -1,21 +1,36 @@
 //! Which hypervisor this host has. No other file here names one.
-use carrick_machine::{Backend, Bell, CreateError, HostFacts, VmConfig};
-use std::sync::Arc;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod here {
     pub(crate) use carrick_kvm::Kvm as Vm;
+    use carrick_machine::{Backend, Bell, CreateError, HostFacts, VmConfig};
+    use std::sync::Arc;
 
     /// Linux itself never sends this signal, and signal(7) lists it as unused.
-    pub(super) const OWN: carrick_kvm::KvmOptions = carrick_kvm::KvmOptions {
-        kick_signal: libc::SIGSTKFLT,
-    };
+    const UNUSED: i32 = libc::SIGSTKFLT;
+    pub(crate) fn create(
+        cfg: &VmConfig,
+        kick_signal: Option<i32>,
+        bell: Arc<dyn Bell>,
+    ) -> Result<(Vm, HostFacts), CreateError> {
+        let kick_signal = kick_signal.unwrap_or(UNUSED);
+        Vm::create(cfg, carrick_kvm::KvmOptions { kick_signal }, bell)
+    }
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod here {
     pub(crate) use carrick_hvf::Hvf as Vm;
+    use carrick_machine::{Backend, Bell, CreateError, HostFacts, VmConfig};
+    use std::sync::Arc;
 
-    pub(super) const OWN: () = ();
+    /// It stops a CPU without a signal.
+    pub(crate) fn create(
+        cfg: &VmConfig,
+        _: Option<i32>,
+        bell: Arc<dyn Bell>,
+    ) -> Result<(Vm, HostFacts), CreateError> {
+        Vm::create(cfg, (), bell)
+    }
 }
 /// No hypervisor that we know. The soft CPU will take this place.
 #[cfg(not(any(
@@ -29,7 +44,13 @@ mod here {
     /// There is none.
     pub(crate) enum Vm {}
     pub(crate) enum NoCpu {}
-    pub(super) const OWN: () = ();
+    pub(crate) fn create(
+        cfg: &VmConfig,
+        _: Option<i32>,
+        bell: Arc<dyn Bell>,
+    ) -> Result<(Vm, HostFacts), CreateError> {
+        Vm::create(cfg, (), bell)
+    }
 
     impl Backend for Vm {
         type Cpu = NoCpu;
@@ -73,8 +94,4 @@ mod here {
         }
     }
 }
-pub(crate) use here::Vm;
-
-pub(crate) fn create(cfg: &VmConfig, bell: Arc<dyn Bell>) -> Result<(Vm, HostFacts), CreateError> {
-    Vm::create(cfg, here::OWN, bell)
-}
+pub(crate) use here::{Vm, create};

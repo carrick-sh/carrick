@@ -29,10 +29,14 @@ mod jobs;
 mod link;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+mod reactor;
+mod stdio;
+mod threads;
 
 pub use api::*;
 pub use carrick_machine::{BadKernel, Crash, RegisterFile, Wreck};
 pub use carrick_wire::{End, How, NameTooLong, PersonalityName, StartError};
+pub use stdio::Lent;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 

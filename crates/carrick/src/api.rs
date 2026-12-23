@@ -1,9 +1,11 @@
 //! What an embedder sees.
 use crate::{
     backend::{self, Vm},
-    jobs::{Board, Pipe},
+    jobs::{Board, Theirs},
     link::Link,
     lock,
+    stdio::Lent,
+    threads,
 };
 use carrick_machine::{
     Backend, BadKernel, Bell, CpuCount, CpuError, CreateError, KernelFile, LoadError, Roster,
@@ -11,7 +13,8 @@ use carrick_machine::{
 };
 use carrick_wire::{Count, End, JobId, PersonalityName, StartError};
 use std::{
-    fmt, io,
+    fmt,
+    io::{self, PipeReader},
     mem::take,
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
@@ -52,6 +55,7 @@ impl Machine {
             cpus: 2,
             memory: 1 << 30,
             seed: None,
+            kick_signal: None,
         }
     }
     /// Returns as soon as the kernel has the program. What became of it is for [`Running`] to say, which
@@ -72,16 +76,27 @@ impl Machine {
     /// nothing is left of it but the memory that other clones keep. They answer [`Error::Stopped`] from
     /// now on.
     ///
-    /// It waits for the kernel, for as long as that takes. To be rid of a machine at once, drop it.
+    /// It waits for the kernel, for as long as that takes. [`Machine::give_up`] ends that.
     pub fn shutdown(self, grace: Duration) -> Result<(), ShutdownError> {
         self.shutdown_counted(grace).map(drop)
+    }
+    /// Ends a machine that no longer answers, without asking its kernel. Whoever waits for something in it, on
+    /// whichever thread, gets the same error as this returns. It says what the CPUs were doing.
+    ///
+    /// Nothing here does this by itself, however long it takes. If there should be a limit, call it from a
+    /// thread of your own when the time is up.
+    pub fn give_up(&self) -> Error {
+        self.0.end_now("the embedder has given up on it".into())
     }
     /// For exact tests.
     #[doc(hidden)]
     pub fn shutdown_counted(self, grace: Duration) -> Result<Counts, ShutdownError> {
         let up = &self.0;
-        up.board.stop(grace).map_err(ShutdownError::Failed)?;
-        up.join();
+        let left = up.board.stop(grace).map_err(ShutdownError::Failed)?;
+        let hang = up.join(left);
+        if !hang.is_empty() {
+            return Err(ShutdownError::Stuck(hang));
+        }
         let (doorbells, stops) = up.board.doorbells_and_stops();
         Ok(Counts {
             kernel: up.link.counts(),
@@ -91,22 +106,32 @@ impl Machine {
     }
 }
 impl Up {
-    /// Every CPU leaves, or has left.
-    fn join(&self) {
-        let threads = take(&mut *lock(&self.threads));
-        for thread in threads {
+    /// Without asking the kernel. This is why, unless there is a better reason.
+    fn end_now(&self, why: String) -> Error {
+        self.board.note_late(why);
+        self.link.kick_all();
+        let why = self.board.over();
+        self.join(Duration::ZERO);
+        why
+    }
+    /// Every CPU leaves, or has left. A thread that writes to what we were lent has so much time to end. Says which
+    /// of them hang.
+    fn join(&self, left: Duration) -> Vec<Lent> {
+        // Whoever comes second waits for the first, so that nothing is left for either.
+        for thread in lock(&self.threads).drain(..) {
             // `Link::run` catches a panic, and the machine's error has its words. If the caller is on its
             // way out of a panic too, a second one would end the whole process.
             let good = thread.join().is_ok() || thread::panicking();
             debug_assert!(good, "a CPU's thread panicked on its way out");
         }
+        self.board.end_lenders(left)
     }
 }
 impl Drop for Up {
     fn drop(&mut self) {
         self.board.leave();
         self.link.kick_all();
-        self.join();
+        self.join(Duration::ZERO);
     }
 }
 
@@ -116,6 +141,7 @@ pub struct Builder {
     cpus: u32,
     memory: u64,
     seed: Option<[u8; 32]>,
+    kick_signal: Option<i32>,
 }
 impl Builder {
     /// Each is a thread of this process.
@@ -131,6 +157,12 @@ impl Builder {
     /// All of the machine's chance comes from it. Without one, the host's own.
     pub fn seed(mut self, seed: [u8; 32]) -> Builder {
         self.seed = Some(seed);
+        self
+    }
+    /// KVM needs a signal to stop a CPU, and no handler for it ever runs. It must be a standard one, from 1 to
+    /// 31, that nobody else here uses. Without this it is `SIGSTKFLT`. On a Mac no signal is needed.
+    pub fn kick_signal(mut self, signal: i32) -> Builder {
+        self.kick_signal = Some(signal);
         self
     }
     /// Returns when the kernel is up. If it isn't after `within`, the machine is stopped, and the error says
@@ -157,7 +189,11 @@ impl Builder {
         let board = Arc::new(Board::new(cpus.get()));
         let link = Arc::new(Link::new(board.clone()));
         let ram = self.memory;
-        let (vm, facts) = backend::create(&VmConfig { cpus, ram }, bell(link.clone()))?;
+        let (vm, facts) = backend::create(
+            &VmConfig { cpus, ram },
+            self.kick_signal,
+            bell(link.clone()),
+        )?;
         let first = Start {
             cpus,
             facts: &facts,
@@ -174,8 +210,7 @@ impl Builder {
             let (vm, entry) = (vm.clone(), loaded.entry.clone());
             let (its_link, its_roster) = (link.clone(), roster.clone());
             let life = move || its_link.run(vm, &its_roster, seat, &entry);
-            let thread = thread::Builder::new().name(format!("carrick CPU {}", id.0));
-            match thread.spawn(life) {
+            match threads::spawn(format!("carrick CPU {}", id.0), life) {
                 Ok(thread) => Some(thread),
                 Err(why) => {
                     roster.abort(id, CpuError(why));
@@ -195,10 +230,7 @@ impl Builder {
         if up.board.is_up(within.saturating_sub(start.elapsed()))? {
             return Ok(Machine(Arc::new(up)));
         }
-        let why = format!("the kernel wasn't up in {within:?}");
-        up.board.note_late(why);
-        up.link.kick_all();
-        Err(up.board.over())
+        Err(up.end_now(format!("the kernel wasn't up in {within:?}")))
     }
 }
 fn chance() -> io::Result<[u8; 32]> {
@@ -238,6 +270,12 @@ pub enum Stdio {
     /// Into [`Output`]. The first `most` bytes stay in this process's memory until somebody asks. If the
     /// program goes on, it finds that nobody reads any more, as from a pipe that was closed.
     Captured { most: usize },
+    /// Into a pipe, for [`Running::take_stdout`] and [`Running::take_stderr`]. While it is full, the program waits
+    /// for whoever reads it. So read it before you [`wait`](Running::wait) for the program.
+    Piped,
+    /// Where this process's own goes, as it is when the program is launched. If standard output and error go to the
+    /// same place, what the program writes to both keeps its order.
+    Inherit,
 }
 
 /// A program that was started. If this goes, the program goes on, and what it writes from then on is
@@ -248,7 +286,7 @@ pub struct Running {
     board: Arc<Board>,
     job: JobId,
     /// Standard output and error.
-    output: [Arc<Pipe>; 2],
+    output: [Theirs; 2],
 }
 impl Running {
     /// Waits until the program has loaded, or never will.
@@ -259,9 +297,25 @@ impl Running {
     pub fn wait(&self) -> Result<End, Error> {
         self.board.ended(self.job)
     }
-    pub fn wait_with_output(self) -> Result<Output, Error> {
+    /// The program's standard output, if it is [`Stdio::Piped`] and nobody has it yet. It ends with the program, or
+    /// with the machine.
+    pub fn take_stdout(&mut self) -> Option<PipeReader> {
+        let [stdout, _] = &mut self.output;
+        stdout.take()
+    }
+    /// The same for its standard error.
+    pub fn take_stderr(&mut self) -> Option<PipeReader> {
+        let [_, stderr] = &mut self.output;
+        stderr.take()
+    }
+    /// If nobody has taken a pipe by now, nobody will, so it is closed first.
+    pub fn wait_with_output(mut self) -> Result<Output, Error> {
+        drop([self.take_stdout(), self.take_stderr()]);
         let end = self.wait()?;
-        let written = |pipe: &Arc<Pipe>| take(&mut *lock(&pipe.kept));
+        let written = |its: &Theirs| match its {
+            Theirs::Memory(pipe) => take(&mut *lock(&pipe.kept)),
+            Theirs::Nothing | Theirs::Pipe(_) => Kept::default(),
+        };
         let [stdout, stderr] = self.output.each_ref().map(written);
         Ok(Output {
             end,
@@ -409,19 +463,30 @@ impl std::error::Error for Error {
 /// This clone of the machine is gone all the same.
 #[derive(Debug)]
 pub enum ShutdownError {
+    /// The machine has stopped, and its memory is free. But a thread still hangs in a write to what this process
+    /// has lent, because nobody takes it. The thread ends as soon as somebody does.
+    Stuck(Vec<Lent>),
     /// It didn't stop because it was asked to: it was stopped before, or broke down.
     Failed(Error),
 }
 impl fmt::Display for ShutdownError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ShutdownError::Failed(why) = self;
-        write!(f, "the machine didn't stop as it was asked to: {why}")
+        match self {
+            ShutdownError::Stuck(all) => {
+                write!(f, "the machine has stopped, but nobody reads our {all:?}")
+            }
+            ShutdownError::Failed(why) => {
+                write!(f, "the machine didn't stop as it was asked to: {why}")
+            }
+        }
     }
 }
 impl std::error::Error for ShutdownError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        let ShutdownError::Failed(why) = self;
-        Some(why)
+        match self {
+            ShutdownError::Failed(why) => Some(why),
+            ShutdownError::Stuck(_) => None,
+        }
     }
 }
 
@@ -434,6 +499,7 @@ impl std::error::Error for ShutdownError {
 ))]
 mod tests {
     use super::*;
+    use crate::jobs::Pipe;
     use carrick_bare::peer::{COMMAND_LEN, Step, data};
     use carrick_machine::{CpuId, RAM_BASE};
     use carrick_wire::{MOST_BYTES, Offer, Racy, Request, Slot, Span, StreamId, bytes_of};
@@ -527,9 +593,10 @@ mod tests {
             let machine = start(1).expect("one ring is enough");
             let program = machine.run(nothing()).expect("it was launched");
             fell_off(program.wait().expect_err("nobody has rung"));
-            let ShutdownError::Failed(why) =
-                machine.shutdown(Duration::ZERO).expect_err("it broke");
-            fell_off(why);
+            match machine.shutdown(Duration::ZERO).expect_err("it broke") {
+                ShutdownError::Failed(why) => fell_off(why),
+                stuck => panic!("{stuck}"),
+            }
         });
     }
 
@@ -606,15 +673,22 @@ mod tests {
         });
     }
 
+    /// Where its standard output is kept.
+    fn memory(program: &Running) -> &Arc<Pipe> {
+        match &program.output[0] {
+            Theirs::Memory(pipe) => pipe,
+            Theirs::Nothing | Theirs::Pipe(_) => panic!("nobody keeps it"),
+        }
+    }
     /// While a CPU's thread copies, the others and the embedder go on.
     #[test]
     fn a_long_copy_holds_up_nobody() {
         alone(|| {
             let machine = machine();
             let program = machine.run(flood(1)).expect("it was launched");
-            let copying = lock(&program.output[0].kept);
+            let copying = lock(&memory(&program).kept);
             let _next = machine.run(nothing()).expect("it was launched");
-            while Arc::strong_count(&program.output[0]) == 1 {
+            while Arc::strong_count(memory(&program)) == 1 {
                 thread::yield_now();
             }
             assert!(!machine.0.board.is_stopping());
@@ -630,9 +704,9 @@ mod tests {
             for breaks in [false, true] {
                 let machine = machine();
                 let program = machine.run(flood(200)).expect("it was launched");
-                let copying = lock(&program.output[0].kept);
+                let copying = lock(&memory(&program).kept);
                 let _next = machine.run(nothing()).expect("it was launched");
-                while Arc::strong_count(&program.output[0]) == 1 {
+                while Arc::strong_count(memory(&program)) == 1 {
                     thread::yield_now();
                 }
                 // A drop waits for the CPUs, and one of them waits for us.
@@ -649,7 +723,7 @@ mod tests {
                 }
                 drop(copying);
                 program.wait().expect_err("there is no machine any more");
-                let kept = lock(&program.output[0].kept);
+                let kept = lock(&memory(&program).kept);
                 let more = kept.bytes.len() - MOST_BYTES as usize;
                 assert_eq!(more, 0, "so many bytes came after the end");
                 assert!(!kept.cut);
