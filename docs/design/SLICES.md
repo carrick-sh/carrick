@@ -41,6 +41,7 @@ For builders. You don't need the debates behind this. **D4.3** means section 4.3
 15. **Read the workflow file after a merge.** One merge dropped the arm64 checks.
 16. **Tests that pin CPUs or share the process take one lock.**
 17. **Compile an interface before you hand it out,** with stubs, for every target. Seven signatures of slice 1 read well and couldn't be built.
+18. **A test in which two CPUs meet arranges the meeting and counts it.** It never waits for luck. `the_fault_path_answers_a_flush` met 100,000 times in seconds on nested KVM. On a quiet M4, 128 million rounds gave 12,619 meetings, and the test ran out of time. Three tests before it had the same fault.
 
 **Prototype code**
 
@@ -212,7 +213,7 @@ The acceptance test for any backend: a guest that uses only `Arch`, and rows tha
 | `kick_before_entry_runs_nothing` | new | no guest instruction runs |
 | `flush_never_late` | `flush` | no use of a page after its flush, 2 to 16 CPUs |
 | `a_parked_cpu_is_flushed` | `flush-parked`. Start from `520802385a` or later | x86-64: 0 late when KVM is asked. The control, which asks nobody, is late. On nested KVM a pass is not proof (the hypervisor may flush the guest TLB on reschedule), so `control_parked_cpu_not_flushed` stays ignored in hosted CI; the director runs both rows on bare-metal x86-64 KVM for every head that touches `carrick-kvm`, `carrick-cpu-x86`, or the flush |
-| `the_fault_path_answers_a_flush` | the deadlock in `on_fault` | no hang in 100,000 rounds |
+| `the_fault_path_answers_a_flush` | the deadlock in `on_fault` | no hang in 1,000 rounds. In each, all CPUs have faulted before the first flush, and an interrupt has reached each of them there. KVM hides the deadlock itself once it takes a waiting CPU off its core |
 | `ids_are_reused_safely` | `spaces` | nothing stale |
 | `rewritten_code_runs_new` | `code` | nothing stale, on the same CPU and on another |
 | `first_touch_makes_no_exit` | `memory` | no exits, and new memory is written before it's read |

@@ -1,7 +1,7 @@
 //! The shared `carrick-bare` tests on Apple's hypervisor.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
-use carrick_bare::{End, GUEST_PROFILE, passes, run as run_raw};
+use carrick_bare::{End, GUEST_PROFILE, TESTS, TestKernel, passes, run as run_raw};
 use carrick_hvf::Hvf;
 use carrick_wire::{CpuId, HaltCode};
 use std::{
@@ -32,8 +32,8 @@ fn find_guest_executable(stdout: &str) -> Option<PathBuf> {
     None
 }
 
-fn guest() -> &'static [u8] {
-    static GUEST: OnceLock<Vec<u8>> = OnceLock::new();
+fn guest() -> &'static TestKernel {
+    static GUEST: OnceLock<TestKernel> = OnceLock::new();
     GUEST.get_or_init(|| {
         let path = match std::env::var_os("CARRICK_BARE_GUEST") {
             Some(path) => PathBuf::from(path),
@@ -64,7 +64,9 @@ fn guest() -> &'static [u8] {
                     .expect("cargo json output did not name the built guest executable")
             }
         };
-        std::fs::read(&path).unwrap_or_else(|why| panic!("read {}: {why}", path.display()))
+        let file =
+            std::fs::read(&path).unwrap_or_else(|why| panic!("read {}: {why}", path.display()));
+        TestKernel { file, tests: TESTS }
     })
 }
 
@@ -216,6 +218,13 @@ fn control_own_range_not_flushed() {
     assert_eq!(end.halt, HaltCode::FATAL, "{end}");
     assert!(end.crashes.is_empty(), "{end}");
     assert!(end.words.contains("stale translation"), "{end}");
+}
+
+#[test]
+fn the_fault_path_answers_a_flush() {
+    for cpus in [2, 4] {
+        run("the_fault_path_answers_a_flush", cpus, 1_000);
+    }
 }
 
 #[test]
