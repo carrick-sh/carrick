@@ -43,7 +43,7 @@ carrick_wire::mistakes! {
     HalfOfThemAreZero => ["carrick-ladder on_carrick::every_program_gets_random_bytes_of_its_own"
         says "in every program"];
     /// A process without children waits for one, for ever.
-    NobodyIsForgotten => ["carrick-ladder on_carrick::a_wait_without_children" says "the program hasn't ended"];
+    NobodyIsForgotten => ["carrick-ladder a_wait_without_children" says "it is still waiting for the kernel"];
     /// A parent has waited for its child, and nobody gets the child's number again.
-    NumberStaysTaken => ["carrick-ladder on_carrick::the_first_child" says "a number is still taken"];
+    NumberStaysTaken => ["carrick-ladder the_first_child" says "a number is still taken"];
 }

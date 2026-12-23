@@ -74,6 +74,7 @@ static FILE: LazyLock<Vec<u8>> = LazyLock::new(|| {
 const X86: bool = cfg!(target_arch = "x86_64");
 const WRITE: u64 = if X86 { 1 } else { 64 };
 const EXIT_GROUP: u64 = if X86 { 231 } else { 94 };
+const WAIT4: u64 = if X86 { 61 } else { 260 };
 /// How long the program's own buffer is, and where it ends. Behind it there is a hole. No stream holds as much, so
 /// whoever writes all of it waits for the host in between.
 const LEN: u64 = 20 * PAGE as u64;
@@ -127,8 +128,11 @@ impl Call {
             .collect()
     }
 }
+const ESRCH: i64 = -3;
 const EBADF: i64 = -9;
+const ECHILD: i64 = -10;
 const EFAULT: i64 = -14;
+const EINVAL: i64 = -22;
 const EPIPE: i64 = -32;
 const ENOSYS: i64 = -38;
 /// Behind any program's addresses.
@@ -917,4 +921,23 @@ mod on_carrick {
             );
         })
     }
+}
+
+/// Whoever has no child, or not that one, hears so at once. Before that come the options, and then whom.
+#[test]
+fn a_wait_without_children() {
+    let wait = |whom: i32, options| Call {
+        n: WAIT4,
+        fd: i64::from(whom) as u64,
+        at: 0,
+        len: options,
+    };
+    everywhere([Case::calls([
+        (wait(-1, 0), ECHILD),
+        (wait(1, 0), ECHILD),
+        (wait(i32::MAX, 0), ECHILD),
+        (wait(i32::MIN, 0), ESRCH),
+        (wait(-1, 4), EINVAL),
+        (wait(i32::MIN, 4), EINVAL),
+    ])])
 }

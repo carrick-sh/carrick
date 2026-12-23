@@ -88,11 +88,9 @@ enum Person<S: Sys> {
     /// It has ended, and nobody has waited for it.
     Left,
 }
-/// Bare: a count of children. So many change their parent in one hold, because every other CPU may be waiting for the lock.
+/// So many children change their parent in one hold, because every other CPU may be waiting for the lock.
 const AT_ONCE: usize = 16;
 /// The highest number, and so also how many there are: proc_sys_kernel(5), `pid_max`.
-///
-/// Bare: a count of numbers.
 const NUMBERS: u32 = 32_767;
 
 impl<S: Sys> Known<S> {

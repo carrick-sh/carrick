@@ -41,7 +41,7 @@ pub(crate) fn set_tid_address<S: Sys>(
     me: &LinuxThread<S>,
     args: SetTidAddressArgs,
 ) -> Result<Tid, Early> {
-    let _: Word = args.at.read();
+    let Word { .. } = args.at.read();
     process::gettid(cx, me)
 }
 arguments! {
