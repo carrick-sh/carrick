@@ -2,7 +2,7 @@
 //! each: which level runs, which stack an exception takes, and where it goes.
 use super::write_msr;
 use crate::trap;
-use carrick_wire::{MAX_CPUS, x86::*};
+use carrick_wire::{MAX_CPUS, wrong, x86::*};
 use core::{
     arch::asm,
     sync::atomic::{AtomicU64, Ordering::*},
@@ -116,5 +116,10 @@ fn init_syscall() {
     // It takes the kernel's stack segment from the place after the code. Nobody uses SYSRET.
     write_msr(STAR, KERNEL_CODE << 32);
     write_msr(LSTAR, syscall_entry as *const () as u64);
-    write_msr(FMASK, super::USER_FLAGS | super::INTERRUPTS);
+    let interrupts = if wrong!(SyscallLeavesInterruptsOn) {
+        0
+    } else {
+        super::INTERRUPTS
+    };
+    write_msr(FMASK, super::USER_FLAGS | interrupts);
 }

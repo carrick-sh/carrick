@@ -1,0 +1,8 @@
+//! What can go wrong in this crate, and who notices. It builds everywhere, unlike the rest, so that the
+//! runner can read it.
+carrick_wire::mistakes! {
+    /// `stack_at` forgets that the CPUs' own stacks come first, so it isn't where `map_stack` put the
+    /// stack (#4433).
+    StackAtIsShifted => ["carrick-bare concurrent_map_stack_loses_no_table"
+        says "`stack_at` isn't where `map_stack` put it"] only_on "aarch64";
+}
