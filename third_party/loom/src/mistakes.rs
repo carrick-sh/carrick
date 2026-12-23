@@ -39,6 +39,9 @@ carrick_wire::mistakes! {
     /// 0.7.3 had this one.
     LastIsNewest => ["loom whoever_has_it_alone_finds_the_newest_value"
         says "it changes afterwards"];
+    /// If nothing says which of two stores is newer, only the one that ran later is tried.
+    TheLaterOneIsNewest => ["loom whoever_has_it_alone_finds_either_of_two"
+        says "with_mut: false"];
     /// An acquire fence also takes over what was before a store that only another thread has read. 0.7.3
     /// had this one.
     FenceKnowsWhatOthersRead => ["loom an_acquire_fence_knows_only_what_its_thread_has_read"

@@ -9,6 +9,7 @@ use std::{
         Ordering::{Relaxed, SeqCst},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 /// Aligned like a word, so that an offset is also a misalignment.
@@ -93,8 +94,9 @@ fn an_aligned_word_never_arrives_in_pieces() {
     const CHANGES: u32 = if cfg!(miri) { 5 } else { 40 };
     let (one, two) = (Shared::new(), Shared::new());
     let over = AtomicBool::new(false);
+    let limit = Instant::now() + Duration::from_secs(60);
     let goes_on = || !over.load(Relaxed);
-    let torn = thread::scope(|s| {
+    let (torn, seen) = thread::scope(|s| {
         s.spawn(|| {
             // One byte past a word, as a buffer on the stack may well be.
             let bytes =
@@ -120,14 +122,19 @@ fn an_aligned_word_never_arrives_in_pieces() {
                 *changes += u32::from(copy[1] != *last);
                 *last = copy[1];
             }
-            if seen.iter().all(|(_, changes)| *changes >= CHANGES) {
+            if seen.iter().all(|(_, changes)| *changes >= CHANGES) || Instant::now() > limit {
                 break None;
             }
         };
         over.store(true, Relaxed);
-        torn
+        (torn, seen.map(|(_, changes)| changes))
     });
     assert_eq!(torn, None, "a word in pieces");
+    let enough = seen.iter().all(|changes| *changes >= CHANGES);
+    assert!(
+        enough,
+        "after a minute the buffers had changed only {seen:?} times"
+    );
 }
 
 record! {

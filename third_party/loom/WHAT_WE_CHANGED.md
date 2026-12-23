@@ -55,8 +55,9 @@ takes about a quarter of the time.
 
 Some answers are false alarms. They cost time, and never hide a mistake:
 
-- `SeqCst` loads and stores count as acquire and release. So the model can show what a `SeqCst` load
-  forbids. A `SeqCst` *fence* does what the standard says.
+- `SeqCst` loads and stores count as acquire and release. So a load can return what a `SeqCst` one may not,
+  and an atomic can end with a value that no one order of all `SeqCst` stores leaves there. A `SeqCst`
+  *fence* does what the standard says.
 - `rt/order.rs` doesn't know all that loads and fences say about two stores which nobody has compared.
 - `Condvar::wait` uses up an `unpark`, and the `park` that it was for then never ends.
 

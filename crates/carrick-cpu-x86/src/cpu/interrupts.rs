@@ -1,7 +1,7 @@
 //! The CPU's interrupt controller (x2APIC), its timer and its clock.
 use super::{X86, crash, here, read_msr, spaces, write_msr};
 use carrick_arch::{Arch, CpuHead, CpuId, HaltCode};
-use carrick_wire::{wrong, x86::HOST_VECTOR};
+use carrick_wire::{check, wrong, x86::HOST_VECTOR};
 use core::{arch::asm, sync::atomic::Ordering::*};
 
 const HOST: u64 = HOST_VECTOR as u64;
@@ -36,9 +36,15 @@ pub(super) fn on_interrupt(cause: u64, at: [u64; 3]) {
         HOST => CpuHead::HOST,
         WAKE => 0, // whoever sent it has set the bit
         FLUSH => {
+            let heard = spaces::asked();
             if !wrong!(NobodyAnswersAFlush) {
                 spaces::answer()
             }
+            // Whoever asked waits for this. KVM may end that wait instead, so nobody else might notice.
+            check(
+                spaces::done() >= heard,
+                "a CPU heard of a flush, and didn't do it",
+            );
             0
         }
         ALARM => CpuHead::ALARM,
