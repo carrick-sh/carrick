@@ -1,0 +1,206 @@
+//! From the CPU leaf's call to the first thread.
+#![expect(
+    clippy::disallowed_types,
+    reason = "it says that the kernel is there, before there is a lock"
+)]
+use crate::{
+    AllIdle, Begin, Ground, Kinds, Owners, Process, Program, Requests, Seat, Thread, ThreadId,
+    control::control,
+    sched::{Desk, Real, RunQueue, start},
+};
+use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE};
+use carrick_mem::{Memory, NoMemory, Pool, Ref, Sys};
+use carrick_sync::{At, CpuL, Current, Drain, Law, Level, Locked, ObjectL, SpinLock, Top};
+use carrick_wire::{BootRecord, CrashRecord, MAX_CPUS, SlotTable, check, index, must, stop};
+use core::{
+    ptr::NonNull,
+    sync::atomic::{
+        AtomicU32,
+        Ordering::{Acquire, Release, SeqCst},
+    },
+};
+
+/// Adds a kernel file's personalities, once there is memory for them.
+pub type Add<S> = fn(&mut Kinds<S>, &mut At<'_, Top>) -> Result<(), NoMemory>;
+/// The machine's first thread, which belongs to no program. When it returns, the thread ends.
+pub type First<S> = fn(&mut At<'_, Top>, &Current<'_, S>, &'static Kernel<S>);
+/// Called once, when every thread sleeps or has ended, and nothing is coming that could wake one. So
+/// this is the last thing that the machine does.
+pub type Quiet<S> = fn(&mut AllIdle<'_, S>) -> !;
+
+/// What the CPU leaf calls on every CPU at once.
+pub fn run<A: Arch>(record: &'static BootRecord, cpu: CpuId, kinds: Add<Real<A>>) -> ! {
+    run_with::<A>(record, cpu, kinds, control, |_| {
+        stop("every thread sleeps, and nothing is coming that could wake one")
+    })
+}
+
+/// [`run`], with another first thread than the control thread. For tests.
+#[doc(hidden)]
+pub fn run_with<A: Arch>(
+    record: &'static BootRecord,
+    cpu: CpuId,
+    kinds: Add<Real<A>>,
+    first: First<Real<A>>,
+    quiet: Quiet<Real<A>>,
+) -> ! {
+    let home = Home::<A>::at(record).as_ptr();
+    // SAFETY: the leaf calls this once on each CPU. In fresh RAM, `ready` is 0.
+    let ready = unsafe { &(*home).ready };
+    if cpu == CpuId(0) {
+        // SAFETY: nobody else goes on before `ready`.
+        unsafe { Home::lay_the_ground(home, record) }
+    }
+    while cpu != CpuId(0) && ready.load(Acquire) == 0 {
+        A::idle();
+        A::cpu().pending.swap(0, SeqCst);
+    }
+    // SAFETY: the ground is laid, and never moves. This CPU's desk is its own.
+    let desk = unsafe { Home::sit_down(home, record, cpu) };
+    // From here on, this CPU can allocate.
+    // SAFETY: this stack holds no lock, and has no other token.
+    let mut at = unsafe { At::enter() };
+    if cpu == CpuId(0) {
+        let kernel = must(
+            Kernel::<Real<A>>::new(&mut at, kinds).ok(),
+            "no memory for the kernel",
+        );
+        // SAFETY: nobody reads it before `ready`.
+        unsafe { (&raw mut (*home).kernel).write(kernel) };
+        let thread = kernel.start(&mut at, None, Begin::Kernel(first));
+        must(thread.ok(), "no memory for the first thread");
+        ready.store(1, Release);
+        (1..record.cpus).for_each(|other| A::wake(CpuId(other)));
+    }
+    // SAFETY: written before `ready`, and never again.
+    desk.turn(unsafe { (*home).kernel }, quiet)
+}
+
+/// One machine's kernel. CPU 0 builds it, and it lives as long as the machine.
+pub struct Kernel<S: Sys> {
+    pub(crate) kinds: Kinds<S>,
+    pub(crate) processes: Pool<Process<S>>,
+    threads: Pool<Thread<S>>,
+    last: Locked<LastId, ObjectL, S>,
+    /// These two are the scheduler's. A personality doesn't know which machine it runs on, and it launches
+    /// programs too.
+    seat: fn() -> S::Seat,
+    start: fn(&mut At<'_, Drain>, Ref<Thread<S>>, KernelStack),
+}
+struct LastId(u64);
+impl Law for LastId {
+    /// Nothing waits for a number.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl<A: Arch> Kernel<Real<A>> {
+    fn new(at: &mut At<'_, Top>, kinds: Add<Real<A>>) -> Result<&'static Self, NoMemory> {
+        let mut all = Kinds::new();
+        kinds(&mut all, at)?;
+        let kernel = Kernel {
+            kinds: all,
+            processes: Pool::new::<Real<A>>(),
+            threads: Pool::new::<Real<A>>(),
+            last: Locked::new(LastId(0)),
+            seat: Seat::new,
+            start: start::<A>,
+        };
+        Real::<A>::memory().keep(at, kernel)
+    }
+}
+impl<S: Sys> Kernel<S> {
+    /// A new thread, which any CPU may run from now on. All that can fail comes first.
+    pub(crate) fn start(
+        &'static self,
+        at: &mut At<'_, Top>,
+        program: Option<Program<S>>,
+        begin: Begin<S>,
+    ) -> Result<(), NoMemory> {
+        let id = self.last.with(at, |last, _| {
+            last.0 += 1;
+            ThreadId(last.0)
+        });
+        let thread = Thread::new(self, id, (self.seat)(), program, begin);
+        let thread = Ref::new(at, &self.threads, thread)?;
+        let stack = S::memory().stacks.take(at)?;
+        (self.start)(&mut at.lend(), thread, stack);
+        Ok(())
+    }
+}
+
+/// All that the machine has one of. It lies where free memory starts, so every CPU finds it by itself,
+/// and there is no writable static. What is free starts behind it.
+///
+/// CPU 0 writes each part once, in this order. Nobody makes a reference to the whole, because most of it
+/// isn't there at first.
+struct Home<A: Arch> {
+    /// 0 in fresh RAM, and 1 once all the rest is there but the other CPUs' desks.
+    ready: AtomicU32,
+    memory: Memory<Real<A>>,
+    lock: SpinLock<Real<A>>,
+    /// Never written: zeros will do.
+    owners: Owners,
+    requests: Requests<Real<A>>,
+    queue: Locked<RunQueue, CpuL, Real<A>>,
+    kernel: &'static Kernel<Real<A>>,
+    /// Each CPU writes its own.
+    desks: [Desk<A>; MAX_CPUS],
+}
+impl<A: Arch> Home<A> {
+    fn at(record: &BootRecord) -> NonNull<Self> {
+        const {
+            check(
+                align_of::<Self>() <= PAGE,
+                "a page isn't aligned enough for the kernel",
+            )
+        };
+        check(
+            record.free_base.is_multiple_of(PAGE as u64),
+            "free memory doesn't start with a page",
+        );
+        seen::<A>(record.free_base).cast()
+    }
+    /// All that needs no allocation. An allocation needs it.
+    ///
+    /// # Safety
+    /// Called once, before anybody else looks at `home`, which is in fresh RAM.
+    unsafe fn lay_the_ground(home: *mut Self, record: &BootRecord) {
+        let behind = record.free_base + size_of::<Self>() as u64;
+        let end = record.ram_base + record.ram_len;
+        let free = Gpa(behind.next_multiple_of(PAGE as u64))..Gpa(end - end % PAGE as u64);
+        // SAFETY: the caller's. RAM that nobody has used is zero.
+        unsafe {
+            (&raw mut (*home).memory).write(Memory::new(free));
+            (&raw mut (*home).lock).write(SpinLock::new());
+            let table = seen::<A>(record.slots).cast::<SlotTable>().as_ref();
+            (&raw mut (*home).requests).write(Requests::new(table, &(*home).owners));
+            (&raw mut (*home).queue).write(Locked::new(RunQueue::new(record.cpus)));
+        }
+    }
+    /// This CPU's own record, with which it can allocate.
+    ///
+    /// # Safety
+    /// After `lay_the_ground`. Each CPU calls it once.
+    unsafe fn sit_down(home: *mut Self, record: &BootRecord, cpu: CpuId) -> &'static Desk<A> {
+        check(cpu.0 < record.cpus, "a CPU that the machine doesn't have");
+        let n = cpu.0 as usize;
+        // SAFETY: the caller's. `n` is less than `MAX_CPUS`, as the leaf has checked. The loader made a crash
+        // record for each CPU, and all its uses are atomic.
+        unsafe {
+            let ground = Ground {
+                memory: &(*home).memory,
+                lock: &(*home).lock,
+                requests: &(*home).requests,
+                rings: seen::<A>(record.trace).cast(),
+            };
+            let crash = seen::<A>(record.crash).cast::<CrashRecord>().add(n);
+            let desk = (&raw mut (*home).desks).cast::<Desk<A>>().add(n);
+            Desk::install(desk, ground, &(*home).queue, crash.as_ref())
+        }
+    }
+}
+/// Where the kernel sees an address that the loader has chosen.
+pub(crate) fn seen<A: Arch>(at: u64) -> NonNull<u8> {
+    let page = A::window(Frame(at / PAGE as u64));
+    // SAFETY: inside that page.
+    unsafe { page.add(index(at % PAGE as u64)) }
+}
