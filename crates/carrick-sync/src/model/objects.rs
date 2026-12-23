@@ -29,6 +29,7 @@ scenarios! {
     object_timer = timer(), None;
     object_timer_set_again_as_it_fires = timer_set_again(), None;
     clock_says_what_is_next = clock_says_what_is_next(), None;
+    clock_says_that_there_is_an_earlier_time = clock_says_that_there_is_an_earlier_time(), None;
     clock_never_goes_back = clock_never_goes_back(), None;
     objects_in_a_row = in_a_row(), None;
     object_before_idle = before_idle(), None;
@@ -448,6 +449,32 @@ fn clock_says_what_is_next<const ONE: bool>() {
     });
     let next = [1, 5, 9].map(|now| w.clock(0).tick(&mut top(), Ticks(now)));
     assert_eq!(next, [Some(Ticks(5)), Some(Ticks(9)), None]);
+}
+/// Whoever sets the alarm hears of each time that is still to come, and comes before all others there. He
+/// hears of nothing else.
+fn clock_says_that_there_is_an_earlier_time<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    w.clock(0).tick(&mut top(), Ticks(2));
+    let mut said = Vec::new();
+    let _alarms = [7, 9, 5, 5, 6, 3, 2, 1].map(|t| {
+        let alarm = alarm::<ONE>().0;
+        let before = earlier_times();
+        w.clock(0)
+            .enrol(&mut top(), &alarm, |a: &Alarm<ONE>| &a.node, Ticks(t));
+        if earlier_times() > before {
+            said.push(t)
+        }
+        alarm
+    });
+    // All of them go, before the clock does.
+    w.clock(0).tick(&mut top(), Ticks(9));
+    drain();
+    assert_eq!(said, [7, 5, 3], "which times are earlier than all others");
+}
+fn earlier_times() -> usize {
+    let story = mistake::story();
+    let said = story.iter().filter(|(_, d)| *d == "an earlier time");
+    said.count()
 }
 /// A clock never goes back: a timer set for a time already passed fires immediately.
 fn clock_never_goes_back<const ONE: bool>() {

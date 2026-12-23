@@ -271,7 +271,7 @@ pub unsafe trait Arch: Sized + 'static {  // the kernel's memory depends on its 
     unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize;  // slice 1: which side is the program's is a type
     unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usize;  // both: bytes not copied; never sleeps
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused>;  // load, or compare and swap
-    fn cpu() -> &'static CpuHead;  // id, the `pending` word (ALARM | WAKE | HOST), and what the kernel and `mem` keep there
+    fn cpu() -> &'static CpuHead;  // id, the `pending` word (ALARM | WAKE | HOST | EARLIER), and what the kernel and `mem` keep there
     fn now() -> Ticks;  fn alarm(at: Option<Ticks>);  fn idle();  // returns once `pending` is non-zero
     fn wake(cpu: CpuId);  fn doorbell();  fn halt(code: HaltCode) -> !;
 }

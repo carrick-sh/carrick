@@ -49,6 +49,10 @@ impl<S: Sys> Process<S> {
             }
         })
     }
+    /// Its own program says so, or has made a mistake. The first one wins.
+    pub(crate) fn ends_itself(&self, at: &mut At<'_, Top>, end: End) {
+        self.members.with(at, |members, _| members.end(end))
+    }
     pub(crate) fn current_space(&self, at: &mut At<'_, Top>) -> Ref<Space<S>> {
         let space = self.space.with(at, |space, _| space.0.clone());
         must(space, "a process whose thread runs has a space")
@@ -56,12 +60,21 @@ impl<S: Sys> Process<S> {
     /// The last thread has let go of its space, and touches nothing of the process after this.
     pub(crate) fn last_out(&self, mut at: At<'_, Top>) {
         let end = self.members.with(&mut at, |members, _| members.ending());
-        drop(self.space.with(&mut at, |space, _| space.0.take()));
+        if wrong!(ClosedBeforeItsRoleEnds) {
+            self.members.with(&mut at, |members, _| members.close())
+        }
+        if !wrong!(ProcessKeepsItsSpace) {
+            drop(self.space.with(&mut at, |space, _| space.0.take()))
+        }
         let mut last = LastOut { at, process: self };
         self.role.ending(&mut last, end);
         let LastOut { mut at, .. } = last;
-        drain_here::<S>(&mut at.lend());
-        self.members.with(&mut at, |members, _| members.close());
+        if !wrong!(ClosedBesideErrands) {
+            drain_here::<S>(&mut at.lend())
+        }
+        if !wrong!(ClosedBeforeItsRoleEnds) {
+            self.members.with(&mut at, |members, _| members.close())
+        }
     }
     /// Waits until the program has loaded, or never will.
     pub fn loaded(
