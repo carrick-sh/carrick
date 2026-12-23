@@ -198,7 +198,7 @@ unsafe impl<A: Arch> Platform for Real<A> {
     }
     fn earlier(clock: &Timers<Self>) {
         check(
-            ptr::eq(clock, Self::clock()),
+            ptr::eq(clock, Self::clock()) || wrong!(AnyClockWillDo),
             "TIME: somebody waits for a time on another CPU's clock",
         );
         if !wrong!(EarlierTimeForgotten) {

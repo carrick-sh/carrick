@@ -19,7 +19,7 @@ use carrick_ladder::{
 use carrick_mem::{Array, Bytes, Counted, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{
     Alerts, At, Clock, Current, Drain, Ended, Gate, Law, Level, Locked, Node, ObjectL, Observer,
-    Platform, State, Ticks, TimerL, Top, Until,
+    Platform, State, Ticks, TimerL, Timers, Top, Until,
 };
 use carrick_wire::{
     BootRecord, Count, Cursor, ElfNote, End, How, PersonalityName, StartError, TraceRing, bytes_of,
@@ -126,6 +126,7 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
         "a_program_keeps_its_registers" => row.a_program_keeps_its_registers(),
         "a_deadline_passes_while_a_program_runs" => row.a_deadline_passes_while_a_program_runs(),
         "a_call_sets_a_time" => row.a_call_sets_a_time(),
+        "a_time_on_another_cpus_clock" => row.together([0, 1].map(Does::SharesAClock)),
         other => panic!("{other} isn't in this kernel file"),
     }
     OVER.store(true, Release);
@@ -407,10 +408,7 @@ impl Row<'_, '_, '_> {
         assert!(matches!(end, Err(Ended::TimedOut)), "{end:?}")
     }
     fn bell(&mut self, gives_turn: bool) -> Ref<Bell> {
-        let bells = Machine::memory().keep(self.at, Pool::new::<Machine>());
-        let node = Node::new();
-        let bell = Ref::new(self.at, bells.expect("room"), Bell { node, gives_turn });
-        bell.expect("room for a bell")
+        new_bell(self.at, gives_turn)
     }
 
     fn two_programs_pass_a_token(&mut self) {
@@ -495,10 +493,18 @@ fn late(deadline: Ticks) -> u64 {
 /// Whether a program of [`Does::SetsATime`] has made its first call, and whether its bell has rung.
 static HAS_SET: AtomicBool = AtomicBool::new(false);
 static RANG: AtomicBool = AtomicBool::new(false);
+/// For [`Does::SharesAClock`].
+static CLOCK: AtomicPtr<Timers<Machine>> = AtomicPtr::new(null_mut());
 /// An object that waits for a time. Then it may give the first thread its turn.
 struct Bell {
     node: Node<Clock, TimerL, Machine>,
     gives_turn: bool,
+}
+fn new_bell(at: &mut At<'_, Top>, gives_turn: bool) -> Ref<Bell> {
+    let bells = Machine::memory().keep(at, Pool::new::<Machine>());
+    let node = Node::new();
+    let bell = Ref::new(at, bells.expect("room"), Bell { node, gives_turn });
+    bell.expect("room for a bell")
 }
 impl Observer<Clock> for Bell {
     type Ref = Ref<Bell>;
@@ -601,6 +607,8 @@ enum Does {
     /// Loads a program that computes for a long time between two calls. The first has an object wait for a
     /// time: half a millisecond from now (2), now (1), or one so long ago that only an errand is left (0).
     SetsATime(u32),
+    /// 0 leaves its CPU's clock for the other one. 1 is on another CPU, and has an object wait for a time there.
+    SharesAClock(u32),
 }
 impl Does {
     fn words(self) -> [u32; 3] {
@@ -614,6 +622,7 @@ impl Does {
             Does::Calls => [6, 0, 0],
             Does::EndInOrder => [7, 0, 0],
             Does::SetsATime(when) => [8, when, 0],
+            Does::SharesAClock(who) => [9, who, 0],
         }
     }
     fn read(payload: &[u8]) -> Does {
@@ -632,6 +641,7 @@ impl Does {
             Some([6, ..]) => Does::Calls,
             Some([7, ..]) => Does::EndInOrder,
             Some([8, when, _]) => Does::SetsATime(when),
+            Some([9, who, _]) => Does::SharesAClock(who),
             what => panic!("no row launches {what:?}"),
         }
     }
@@ -800,6 +810,17 @@ impl Personality<Machine> for Rows {
             Does::EndInOrder => {}
             Does::Calls => return load_code(cx, toy!("toy_calls")),
             Does::SetsATime(_) => return load_code(cx, toy!("toy_computes")),
+            Does::SharesAClock(0) => {
+                CLOCK.store(ptr::from_ref(Machine::clock()).cast_mut(), Release);
+                self.meet()
+            }
+            Does::SharesAClock(_) => {
+                self.meet();
+                let bell = new_bell(&mut cx.at, false);
+                // SAFETY: the other one has left it before they met, and no clock ever goes away.
+                let clock = unsafe { &*CLOCK.load(Acquire) };
+                clock.enrol(&mut cx.at, &bell, |bell: &Bell| &bell.node, Cpu::now())
+            }
         }
         Err(StartError::BadProgram)
     }
