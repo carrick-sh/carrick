@@ -1,5 +1,6 @@
 //! Every CPU exists before the first one runs, and none goes away until all have stopped.
 use crate::{Backend, Cpu, CpuCount, CpuError, CpuId, EntryState, Stop};
+use carrick_wire::wrong;
 use std::{
     io,
     marker::PhantomData,
@@ -65,7 +66,9 @@ impl Roster {
             now.failed = Some((id, why));
             now.aborted = true;
         }
-        self.changed.notify_all();
+        if !wrong!(AbortTellsNobody) {
+            self.changed.notify_all();
+        }
     }
     /// The first CPU that couldn't be made, or panicked while running, and why. It answers once.
     pub fn failure(&self) -> Option<(CpuId, CpuError)> {
@@ -218,5 +221,41 @@ impl Drop for Place<'_> {
             let why = io::Error::other("its thread panicked");
             self.roster.abort(self.id, CpuError(why));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc::channel, thread, time::Duration};
+
+    /// Here and not beside the others, because only here one can see that a thread waits.
+    #[test]
+    fn one_failed_bind_stops_all() {
+        const CPUS: u32 = 4;
+        /// Far longer than it takes.
+        const LIMIT: Duration = Duration::from_secs(10);
+        let (roster, seats) = Roster::new(CpuCount::new(CPUS).unwrap());
+        let why = |text: &str| CpuError(io::Error::other(text.to_owned()));
+        let (bad, good) = seats.split_first().unwrap();
+        let (tell, news) = channel();
+        for _ in good {
+            let (tell, roster) = (tell.clone(), roster.clone());
+            thread::spawn(move || tell.send(roster.all_bound().map(drop)));
+        }
+        // Whoever has counted itself keeps the lock until it waits.
+        while roster.now().bound < CPUS - 1 {
+            thread::yield_now()
+        }
+        roster.abort(bad.id(), why("no room"));
+        for _ in good {
+            let heard = news.recv_timeout(LIMIT).expect("nobody told it");
+            assert_eq!(heard, Err(StartAborted));
+        }
+        // One that comes late learns it too, and the first reason stays.
+        assert_eq!(roster.all_bound().map(drop), Err(StartAborted));
+        roster.abort(CpuId(2), why("no room either"));
+        let (id, CpuError(first)) = roster.failure().expect("a reason");
+        assert_eq!((id, first.to_string().as_str()), (CpuId(0), "no room"));
     }
 }

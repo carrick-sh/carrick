@@ -240,11 +240,12 @@ impl<P: Platform> Word<P> {
         let b = Bits(self.word.load(Acquire));
         match b.phase() {
             Phase::Running => return Waits::No,
+            Phase::Arming | Phase::Woken if wrong!(AClaimedThreadIsForgotten) => return Waits::No,
             Phase::Arming | Phase::Woken => {
                 say(out, "nothing: its wait is over, and it never ran again");
                 return Waits::Overlooked;
             }
-            Phase::Parked if b.due().any() => {
+            Phase::Parked if b.due().any() && !wrong!(AToldThreadIsForgotten) => {
                 say(out, "nothing: it was told something that ends its wait");
                 return Waits::Overlooked;
             }
@@ -417,6 +418,16 @@ impl<P: Platform> Word<P> {
         }
     }
 
+    /// Only for the test of the idle check: an alert that ends the wait, and nobody acts on it. [`tell`](Word::tell)
+    /// would.
+    #[cfg(test)]
+    pub(crate) fn only_note(&self, alert: Alert) {
+        let noted = |b: Bits| Some(Bits(b.0 | u64::from(alert.0) << 8));
+        check(
+            Self::update(&self.word, Relaxed, noted).is_ok(),
+            "it always may",
+        );
+    }
     /// It was asleep, and we have claimed it.
     fn woken(&self) {
         // SAFETY: only one claim wins, so it is on no list. A thread that isn't queued doesn't run,

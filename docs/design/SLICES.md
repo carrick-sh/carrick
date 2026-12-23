@@ -367,7 +367,7 @@ It still comes, right after the line and before we widen. Only there can a test 
 
 *It has* `Start` and `Loaded` with the places in D4.1's order; `Crash`, `Wreck`, `crashes` and `counts`; the new `on_stop` of `run_cpu`; the one build script. The runner takes its list of tests as an argument. Today it knows only `carrick-bare`'s, and T3a and T4a have their own.
 
-*Later, in 1.3e:* `REACH`, `CreateError`'s new cases, and the registers. Until then a `Wreck` says that it has none.
+*Later, in 1.3e:* `REACH`, `CreateError`'s new cases, and the names of the registers.
 
 **It also switches on `door` for the crates that an embedder builds** (NUMBER, D3.1): `carrick-machine`, `-kvm`, `-hvf`, `-elf` and `-cpu-model`. With #4430 merged that's 16 findings, half of them in `carrick-machine`, which T1 rewrites in part anyway. The lint doesn't see a shift by a variable, one `sum` and one `next_multiple_of` there, so look at those by hand. T5 starts with the lint on.
 
@@ -876,8 +876,8 @@ It takes the place of `crates/carrick-ladder/src/fake_cpu.rs`, whose bodies are 
 
 | Piece | Files | Brings | Tests |
 |---|---|---|---|
-| **1.1a** (D) | `alone.rs`, `fake_cpu/mod.rs` | The process for each test, the machine and its RAM, `Fake`, which is T3a's `OneEach` on this CPU, `cpu`, `window`, `now`, `idle`, `wake`, `alarm`, `map_stack`, `stack_at` | `the_drain_list_follows_the_cpu`, `idle_returns_for_a_wake_that_came_first`, `a_seat_may_go_before_queue_returns` (under Miri too), `a_stop_fails_its_own_test_only` |
-| **1.1c** (D) | `fake_cpu/{memory,programs}.rs` | Page tables, translations, flushes, user copies, `Step` and `enter_user` | `a_stale_translation_is_used_until_the_flush`, `a_flush_is_for_what_changed_before_it`, `a_cpu_may_look_before_a_page_is_used`, `nobody_is_left_in_an_old_page`, `a_copy_stops_at_a_hole`, `a_write_needs_the_right_to_write`, `a_page_that_may_not_run_faults` |
+| **1.1a** (D) | `alone.rs`, `fake_cpu/mod.rs` | The process for each test, the machine and its RAM, `Fake`, which is T3a's `OneEach` on this CPU, `cpu`, `window`, `now`, `idle`, `wake`, `alarm`, `map_stack`, `stack_at` | `the_drain_list_follows_the_cpu`, `idle_returns_for_a_wake_that_came_first`, `a_seat_may_go_before_queue_returns` (under Miri too), `a_stop_fails_its_own_test_only`, `an_alarm_that_rings_takes_the_next_one_along`, `one_table_is_for_64_stacks`, `a_frame_is_in_one_stack` |
+| **1.1c** (D) | `fake_cpu/{memory,programs}.rs` | Page tables, translations, flushes, user copies, `Step` and `enter_user` | `a_stale_translation_is_used_until_the_flush`, `a_flush_is_for_what_changed_before_it`, `a_cpu_may_look_before_a_page_is_used`, `nobody_is_left_in_an_old_page`, `a_copy_stops_at_a_hole`, `a_copy_may_have_parts_of_two_pages`, `a_write_needs_the_right_to_write`, `a_page_that_may_not_run_faults` |
 | **1.1d** (D) | `fake_cpu/threads.rs` | `switch`, `prepare_stack`, `FakeCpu::boot`, `halt`, and the register that `Extra` is | `two_cpus_switch_threads`, `a_stack_lives_twice`, `a_crash_after_a_halt_counts`, `whatever_isnt_done_is_the_result`, `a_register_stays_until_the_kernel_loads_another` |
 
 ```rust
@@ -932,16 +932,16 @@ T3a and T3b say what the first cut has. **1.1b** finishes `ref_`, `heap`, `frame
 - **Dead things** put `{ errand, first frame, size }` into their own first bytes and go on the drain list. An object has its errand in front of it.
 - **Runs of frames.** `Array`, `Bytes` and `keep_zeroed` use `take_run` once they pass a page: 2ⁿ neighbours, aligned to their own size, at most 512, else `NoMemory`. Single frames come out densely. All are zeroed first, outside the lock.
 - **A page map** is made of `PageSlot`s, 8 bytes each. An assertion says so, because every fork copies them. `Tables::fill` takes one while its map is locked, and its page tables from a `Spare`.
-- **`Shootdown`** as D4.5 has it: 64 pages inside, borrowed space, released at any level without a spinlock. `change` notes the range, and whoever takes a page out of the map puts it in with `add`, which gives it back when there's no room.
+- **`Shootdown`** as D4.5 has it: 64 pages inside, borrowed space, released at any level that may sleep. `change` notes the range, and whoever takes a page out of the map puts it in with `add`, which gives it back when there's no room.
 - **`Memory::check`:** each of the heap's lists adds up, every frame is free or out, every stack is spare or out, and none was used past 12 KiB. What still waits at a drain point counts as lost, so every drain list has to be empty. Of the heap's pieces it only knows how many are out, and not whether somebody still has them. It asks `Arch::stack_at` for every place below the next unused one, in use or not. A spare stack is linked through its *last* bytes, which every use writes anyway, so the link never hides the mark.
-- **`resolve` returns `Fault`.** Every page is mapped up front.
-- **Finding a gap has to get faster,** in 1.1e. It starts at the bottom and goes past every mapping. T3b's review measured it: beside 32,000 mappings, one more took 5,400 times as long as with its place given. Go, Java and Node make thousands.
-- **A right that comes back needs no memory,** also in 1.1e. After `protect(.., None)` every page and table is still there, but `show` takes new tables first, so it can answer `NoMemory`.
+- **`resolve` says what the list of mappings says:** `Ok` if the mapping allows the access, else `Fault`. There's nothing to make present, because every page is mapped up front. Addresses that are only reserved allow nothing.
+- **A gap is found on one way down the map** (1.1e). T3b went past every mapping: beside 32,000 of them, one more took 5,400 times as long as with its place given. Go, Java and Node make thousands.
+- **A right that comes back needs no memory** (1.1e). After `protect(.., None)` every page and table is still there, so `show` takes no tables.
 - **It counts** frames, objects, stacks and flushes through `Sys::count`.
 
-*Tests:* `a_space_gives_back_every_frame`, `a_transfer_stops_at_a_hole`, `ids_are_reused_safely` (0.7's row), `unmap_beside_a_copy`, `a_dropped_shootdown_stops_a_checked_build`, `a_dropped_shootdown_still_flushes` (built without debug assertions), `freed_frames_are_never_read` (poisoned), `memory_runs_out_at_each_allocation`, `no_place_for_a_stack_is_no_memory`, `stacks_are_reused`, `a_deep_stack_is_named`, `a_stack_in_use_is_measured_too`, `neighbouring_frames_or_no_memory`, `more_than_64_pages_go_in_turns`, `the_last_ref_ends_at_a_drain_point`, `a_ref_dropped_under_a_lock`, `a_heap_that_doesnt_add_up_is_named`, `a_map_keeps_its_order`, `as_many_frames_after_2n_rounds`.
+*Tests:* `a_space_gives_back_every_frame`, `a_transfer_stops_at_a_hole`, `ids_are_reused_safely` (0.7's row), `unmap_beside_a_copy`, `a_mapping_takes_anothers_place`, `an_unmapped_page_is_gone_everywhere` (a `Shootdown` that somebody drops stops it in a checked build: planted `ShootdownIsDropped`), `a_dropped_shootdown_still_flushes` (the same mistake in the product, so `checks.yml` has a step of its own for it), `a_mapping_is_cut_anywhere`, `every_cpu_cuts_one_space`, `a_cut_mappings_code_is_published`, `a_reserved_page_is_nobodys`, `freed_frames_are_never_read` (poisoned), `memory_runs_out_at_each_allocation`, `no_place_for_a_stack_is_no_memory`, `stacks_are_reused`, `a_deep_stack_is_named`, `a_stack_in_use_is_measured_too`, `neighbouring_frames_or_no_memory`, `more_than_64_pages_go_in_turns`, `the_last_ref_ends_at_a_drain_point`, `a_ref_dropped_under_a_lock`, `a_heap_that_doesnt_add_up_is_named`, `a_map_keeps_its_order`, `as_many_frames_after_2n_rounds`.
 
-*Later:* `duplicate`, repairing a fault, and a `Transfer`'s spare frame: slice 2. There `resolve` also has to return `Ok` for a page that is there already, because an Arm CPU without FEAT_ETS2 may refuse what another CPU has just mapped (`DESIGN.md`, slice 2). `Mapped::Private(Some(..))`, `Mapped::Shared` and `MemObject`: slice 3.
+*Later:* `duplicate`, repairing a fault, and a `Transfer`'s spare frame: slice 2. An Arm CPU without FEAT_ETS2 may refuse what another CPU has just mapped. `resolve` says `Ok` then, so the program tries again. But a copy's second try needs an answer of its own (`DESIGN.md`, slice 2). `Mapped::Private(Some(..))`, `Mapped::Shared` and `MemObject`: slice 3.
 
 ## 1.2a and 1.2b Threads and processes (C)
 
@@ -968,7 +968,7 @@ struct Home<A: Arch> { ready: AtomicU32, /* then, each written once: memory, loc
 - **Where the kernel lives.** `Home` is at `free_base`, and every CPU computes that address. `Memory` starts behind it. No writable static, and nothing to pass from CPU to CPU.
 - **The order at boot matters,** because an allocation finds memory and the lock through this CPU's record. CPU 0 makes, without allocating: the memory, the lock, `Requests`, and from those the `Ground`. Then `ThisCpu::install`. *Now* it can allocate: the personalities, the `Kernel`, the first thread. Then it sets `ready` and wakes the others, who install their own records.
 - **`S::memory()`, the lock and `count`** find the `Ground` through `CpuHead::kernel`, with no token. It's the same on every CPU, so it doesn't matter if the thread moves meanwhile.
-- **`panicked`** finds this CPU's crash record through `Arch::window`, writes the text and then its length, and halts with `FATAL`. It works before the kernel exists, because it needs only the boot record. The leaf's own `crash.rs` stays private: it is for faults.
+- **`panicked`** finds this CPU's crash record through `Arch::window`, writes the text and then its length, and halts with `FATAL`. It works before the kernel exists, because it needs only the boot record, and `kernel_main` has that. The leaf's own `crash.rs` stays private: it is for faults.
 - **The scheduler writes the thread's number into the crash record at every switch.**
 - **`nudge` is `Arch::wake` on the thread's CPU, and has to find the right one.** The thread may be changing its CPU at that moment. `carrick-sync` sets the word to `Running` with acquire only, so whoever reads the word may still read the old CPU in the seat. So the scheduler writes the seat's CPU, then a full fence, and only then can the thread look at its alerts. `nudge` starts with a full fence, then reads the CPU. Then either `nudge` finds the new CPU, or the thread finds the alert. **Both halves are one small type in `carrick-sync`, `OnCpu`,** so that the model runs them with the real `Word`. Our own CPU needs no interrupt: no program runs there just now, and whoever goes on to one looks at its word first.
 - **There is one way out of `Open`,** for a kill, a program's own exit and a load that failed: `Members::end`, in one hold of the lock. The first one wins, and it kills the thread, also if that is the caller. So the loop around user mode has one question, whether its thread is still alive.
@@ -1026,12 +1026,14 @@ struct Home<A: Arch> { ready: AtomicU32, /* then, each written once: memory, loc
 ```rust
 // carrick-wire
 pub const REACH: u64 = 512 << 30;                                    // boot.rs. The first guest address that no kernel sees
+pub const KERNEL_NEEDS: u64 = 1 << 20;                               // boot.rs. So much is free from `free_base` on, or the kernel can't start
 pub trait Shared { fn load(&self, o: Ordering) -> u32;  fn store(&self, v: u32, o: Ordering);  fn fence(); }   // ring.rs. `AtomicU32`, or loom's
 pub struct Ends<'a, A> { pub tail: &'a A, pub head: &'a A, pub places: &'a [A] }                              // `push` and `pop`, written once
 // carrick-machine/src/loader.rs
 pub struct Start<'a> { pub cpus: CpuCount, pub facts: &'a HostFacts, pub seed: [u8; 32], pub own: u64 }        // what the kernel file can't know
 pub struct Loaded { pub entry: EntryState, pub record: BootRecord, pub own: Gpa }                              // the record as the kernel will read it
-impl KernelFile { pub fn load(&self, ram: &GuestRam, start: &Start<'_>) -> Result<Loaded, BadKernel>; }        // `TooBig` if it all doesn't fit
+impl KernelFile { pub fn load(&self, ram: &GuestRam, start: &Start<'_>) -> Result<Loaded, LoadError>; }
+pub enum LoadError { BadKernel(BadKernel), TooLittleMemory { least: u64 } }                                    // `BadKernel::TooBig` if no RAM would do
 // wreck.rs. `Crash` comes from carrick-bare/src/host.rs, which then uses it
 pub struct Crash { pub cpu: CpuId, pub thread: u64, pub why: String, pub site: [u64; 5] }
 pub struct RegisterFile(pub Vec<(&'static str, u64)>);               // the adapter knows the names
@@ -1058,7 +1060,10 @@ pub fn drain_here<S: Sys>(at: &mut At<'_, Drain>);                   // the whol
 - **The order in RAM** is D4.1's: kernel, boot record, crash records, slot table, trace rings, `free_base`. `carrick-bare` stops carving a place at the top of RAM. Its own page is `Start::own`, just below `free_base`, so that a whole kernel can run under the same runner.
 - **A slot is parsed by writing it again.** `asked` copies the words, reads a `Request` out of them, and refuses it unless that request would be written as exactly these words. That covers every spare word in one line.
 - **`hv_vm_create`'s "busy" becomes `OnePerProcess`** in `carrick-hvf`.
-- **`most_ram` and `Images::after` stop at `REACH`.** Today KVM promises up to 256 TiB, and the kernel sees 512 GiB. More RAM than that is `TooMuch`.
+- **`Kick::new` in `carrick-kvm` refuses a signal that has a handler,** and `create` says `SignalInUse`. One that is ignored loses no kick (#4537), so it may stay. That has to be settled before `create`: to begin to ignore it later throws away a pending one.
+- **`most_ram` and `Images::after` stop at `REACH`.** KVM would promise up to 256 TiB, and the kernel sees 512 GiB. More RAM than that is `TooMuch`, and `most` is a size that starts.
+- **Too little RAM isn't the kernel file's fault.** The loader adds up what it needs before it writes anything, and `KERNEL_NEEDS` on top. If the machine has less, `least` is a size that starts. The kernel makes sure when it is built that its own place and its first buffer fit into that number, and each CPU looks at it again before it reads `ready`. The kernel needs about 260 KiB of it to start, and a toy about 60 more. (Measured on x86-64, the same with 1 and with 64 CPUs.)
+- **The CPU layers' own laws** are about the boot record, and come before `kernel_main`. The kernel file's panic handler doesn't know yet where its words go. So the layers write that crash record themselves (`crash::holds`), and don't use `check` there.
 - **`Ground::rings`** is the first CPU's trace ring. The others' follow it, one for each CPU, as the loader made them. `Real::count` and `trace` add this CPU's number to it. If the thread moves in between, the count goes to the other CPU's ring, and every sum is still right.
 - **`drain_here`** runs this CPU's list through `S::drain_list` and then the replies, until both are empty, and rings once.
 
@@ -1090,7 +1095,9 @@ Four more were in code of the model's own until somebody used the ring. T6 has t
 
 It runs on 1.0g's copy of loom, whose known answers cover the shape of this ring: a load, then a store to the same number. The full fence does what the C++ standard says, and `SeqCst` loads and stores count as acquire and release. It doesn't try load buffering, nor what a `yield_now` hides (`third_party/loom/WHAT_WE_CHANGED.md`). Say so in the result.
 
-*More tests:* T2's `every_malformed_slot_is_refused` tries each operation and each spare word. *1.3e's:* `more_than_the_window_is_refused`, `a_dead_cpu_shows_its_registers`.
+**The model has numbers of its own,** so it doesn't show that the real ones get the same orders. `what_belongs_to_a_number_comes_with_it` in `tests/ring.rs` does, under Miri: an x86-64 CPU keeps those orders anyway.
+
+*More tests:* T2's `every_malformed_slot_is_refused` tries each operation and each spare word. *1.3e's,* on both hosts: `more_than_the_window_is_refused`, and `a_dead_cpu_shows_its_registers`, where every register has a value of its own and the wreck has it under its name; `a_kick_signal_that_is_in_use_is_refused` (KVM); `a_law_that_breaks_before_the_kernel` and `a_kernel_without_room`, with a boot record that can't be true. *And through the library:* `a_machine_has_enough_memory_or_is_refused`, to the page; `a_machine_can_have_so_much_memory_and_no_more`, `a_signal_with_a_handler_is_refused_by_name` (Linux), `a_second_machine_is_refused_by_name` (Mac).
 
 ### 1.3b Requests and streams (B)
 
@@ -1117,24 +1124,34 @@ impl<S: Sys> Channel<S> { pub(crate) fn answered(this: &Ref<Self>, at: &mut At<'
 - **A stream asks for input only after somebody's first `read`.** So standard output never asks.
 - **A stream counts bytes, and Linux counts pages.** A write that runs into a hole leaves here what was good. A pipe on Linux takes each page of the buffer whole or not at all, so 8 good bytes before a hole are EFAULT. That is Linux's own rule and not the stream's: `carrick-guest-linux/src/write.rs` looks at each page before it hands it on. Leave the stream as it is.
 
-*Faked:* the host is a thread in the test that uses `carrick-wire`'s host side.
+*Faked:* the CPU and the host. `fake_cpu/host.rs` has a host that never answers by itself. A test takes each request, keeps it, and answers what it likes. The fake CPU knows when every CPU sleeps and nothing is on its way to one. So "the kernel doesn't do that yet" is a kernel that sleeps, and needs no time limit. A test can also hold whoever comes to an address of its program. That CPU then counts as one that sleeps. So two CPUs meet in the middle of a copy, each time and not by luck.
 
-*Tests:* `the_exit_report_follows_the_output` (P1 of T6's review: with a host that is slow on purpose), `one_doorbell_for_a_batch`, `a_reply_before_the_sleep_is_kept`, `an_object_runs_before_its_cpu_idles`, `two_writers_keep_their_lines_whole`, `writes_share_a_send`, `the_last_end_closes_after_the_bytes`, `an_open_that_the_host_refuses`, `a_reply_that_claims_too_much_stops_the_kernel`, `ids_and_slots_come_back`, `no_stream_left_is_no_memory`. T6 has the first two that need no slow host: `a_full_stream_makes_the_writer_wait` and `a_closed_host_end_is_an_error_and_no_hang`.
+The host remembers jobs, offers and streams as `carrick`'s own does (`fake_cpu/book.rs`). So every test ends at once if the kernel uses a stream that isn't open or an offer that nobody made, or reports a job that hasn't loaded, or one with an `Open` still unanswered.
 
-*Planted. T6 tried these, and no test of its own noticed them:*
+*Tests,* in `carrick-ladder/tests/streams.rs`, with the kernel that ships:
 
-| Mistake | What it needs |
+| Test | What the host does |
 |---|---|
-| `TakenDoesntCount`: a job reports its end before the host has the bytes | a slow host |
-| `TakenNotCounted`: the host takes a part, and all of it counts as gone | a host that takes parts |
-| `CloseUnknown`: a `Close` for a stream whose `Open` was refused | a host that refuses |
-| `WroteAfterBroken`: the host closes its end while a writer copies, and the bytes stay queued | a host that closes in between |
-| `RefusedReportPasses`: an error for a `Report` or a `Close` is thrown away | a host that breaks the rules |
-| `NoTurnForWriters`: two writers copy into the same room | two programs with one stream |
-| `PartialCopyLost`: a write faults halfway, and what had come is forgotten | a buffer that ends where nothing is mapped |
-| `EmptyOneOnly`: a job waits for its first stream only | bytes on standard error |
+| `the_exit_report_follows_the_output` | it takes bytes only when the kernel sleeps, and then a part. The very last byte comes alone, once on standard output and once on standard error |
+| `a_report_waits_for_the_open` | it hasn't opened the stream of a program that writes nothing and is over |
+| `a_launch_that_fails_beside_a_slow_host` | the same for a program that never was, with two streams |
+| `a_host_that_takes_nothing` | it wants no more, and takes none of what is there. The library answers so when nobody keeps the output |
+| `one_doorbell_for_a_batch` | it counts. `==`, on one CPU |
+| `writes_share_a_send` | it opens the stream only when the kernel sleeps |
+| `two_writers_keep_their_lines_whole` | it is slow, and two programs have one stream. The second one comes while the first one copies |
+| `the_last_end_closes_after_the_bytes` | the same, and the first program is over long before the second one |
+| `a_write_that_faults_halfway` | nothing odd. The program's buffer ends where nothing is mapped |
+| `an_open_that_the_host_refuses` | it wants nothing |
+| `a_host_that_closes_beside_a_writer` | it wants no more, while a program copies. 100 programs, one after another |
+| `a_reply_that_claims_too_much_stops_the_kernel`, `a_reply_of_nothing_stops_the_kernel`, `an_open_that_moves_bytes_stops_the_kernel`, `a_report_that_moves_bytes_stops_the_kernel`, `a_report_that_is_refused_stops_the_kernel`, `a_close_that_is_refused_stops_the_kernel` | it breaks the rules |
+| `a_host_that_answers_in_any_order` | all of it but the lies, at random: 400 programs, up to 20 side by side, on four CPUs. They write to one output or to both, and some never start. T6's reviewer wrote the first one |
+| `no_stream_left_is_no_memory` | it forgets no stream, until all 5,460 are out. Then it forgets them, and they can be used again |
 
-*To begin with:* `spike/hosted-line` (84116ac5ea). T6's reviewer ran the unchanged kernel on host threads there, against such a host.
+At the end of each that doesn't stop the kernel, the kernel looks whether every slot and number is back. Two more were planned, and others do their work. `LooksThenClears` loses a reply before the sleep, and `a_host_that_closes_beside_a_writer` notices that too. An object that must run before its CPU idles is in `a_wait_ends_in_time_on_an_idle_cpu`, on real CPUs.
+
+*Planted:* the eight that T6 tried and that no test of its own noticed, and `ClosesBeforeTheBytes`. The review added the plain slips beside them: `OneByteLess`, `StderrIsForgotten`, `ReportBeforeTheOpen`, `ClosedTakesSomething` and `BytesForNothingPass`. They are in `carrick-kernel/src/mistakes.rs`.
+
+*Under Miri:* four of these where two CPUs or two programs meet, with fewer lines and jobs. An x86 machine keeps most orders of memory by itself, and Miri doesn't. So a reply, or the command that came with it, can be there too early. **What that finds is luck:** with `TailRelaxed` or `LookRelaxed` planted in the ring, `the_last_end_closes_after_the_bytes` failed with one seed of four, and in another run with `TailRelaxed` with one of sixteen. The ring's own model is what holds those two. Miri's borrow rules are off, because they take minutes for the table of 16,384 slots. So nobody knows yet whether the whole kernel keeps them.
 
 *Later:* `Stream::read` and `Incoming`: slice 3, the first program that reads standard input. `Accept`, options, half-close: slice 8.
 
@@ -1163,6 +1180,7 @@ A job is an object, not a thread. Every step is a grant:
 - **A child may keep the stream open.** The job doesn't wait for that. It waits only for bytes written before the program ended.
 - **`Stop`** ends every program, waits for every report, and halts with `DONE`.
 - **A command that makes no sense stops the kernel,** because only a broken host sends one. A `Kill` for a job that has ended is no mistake.
+- **Nobody has seen that check fail yet** (#4533). Without the one for a command's length, or the one for bytes that mean nothing to its verb, every test passes. 1.3b's host in `tests/streams.rs` can lie, so 1.3c has two more tests, and a planted mistake for each: `a_command_of_another_length_stops_the_kernel` and `a_command_that_says_too_much_stops_the_kernel`.
 
 *Planted. T6 tried these two, and no test of its own noticed them:* `IdLeaksOnFailure`, a launch without memory loses its stream's number; `AsksOnlyAfter`, the control thread asks for the next command only once a launch is done, so a stuck one can't be killed.
 
@@ -1196,7 +1214,7 @@ impl Running {
 pub struct Output { pub end: End, pub stdout: Kept, pub stderr: Kept }          // empty unless captured
 pub struct Kept { pub bytes: Vec<u8>, pub cut: bool }                           // `cut`: the program wrote more than this
 pub struct Counts { pub kernel: [u64; Count::ALL], pub doorbells: u64, pub stops: u64 }   // `stops`: how often `Cpu::run` returned
-pub enum Error { NoHypervisor, NoPermission, OneMachinePerProcess, TooManyMachines, SignalInUse(i32), TooMuchMemory { most: u64 },
+pub enum Error { NoHypervisor, NoPermission, OneMachinePerProcess, TooManyMachines, SignalInUse(i32), TooMuchMemory { most: u64 }, TooLittleMemory { least: u64 },
                  HostLacks(&'static str), BadKernel(BadKernel), TooBig { most: usize }, NotStarted(StartError), Kernel(Arc<Wreck>), Stopped, Host(io::Error) }
 impl From<CreateError> for Error;                                   // one for one, so nothing has to be guessed
 pub enum ShutdownError { Stuck(Vec<Lent>), Failed(Error) }          pub enum Lent { Stdout, Stderr }
@@ -1212,7 +1230,7 @@ pub(crate) struct GuestBuf;                 // a request's bytes. It checks once
 - **The host keeps its own list of slots that are out,** and of streams and offers. It never trusts what the slot table says about that.
 - **The reactor is one thread with `poll`,** which both hosts have and which changes no flag. It owns the descriptors we made. Slice 8 brings something faster for thousands of sockets. **Lent descriptors** get a thread each.
 - **`std::io::pipe`** makes our pipes, closed on exec. Only our own end becomes non-blocking.
-- **Every carrick thread blocks all signals.** The kick signal is D4.2's. `Kick::new` in `carrick-kvm` gets the new refusals, and `create` turns them into `SignalInUse`. **Start with an experiment:** is a kick lost when its signal is ignored? Post the answer. If it never is, that refusal goes, and with it `an_ignored_kick_signal_is_refused`.
+- **Every carrick thread blocks all signals.** The kick signal is D4.2's, and 1.3e has the refusal.
 - **The seed** is 32 bytes from `getentropy`, which both hosts have.
 - **`backend.rs` picks the hypervisor,** and is the only file here that names one. `Hvf` takes `()`, `Kvm` takes the signal. `Builder::kick_signal` is there on both, so an embedder's code builds on both, and on a Mac it changes nothing.
 - **`TooBig { most }`** is the length of the buffer in `NextCommand`, less the 40 bytes of the `Command`.
@@ -1223,7 +1241,7 @@ pub(crate) struct GuestBuf;                 // a request's bytes. It checks once
 
 *Faked:* the kernel. `peer`, from T5 on, is a second program in `carrick-bare`, a guest that does what the script in its launch's payload says. A script is a list of records: write these 128 bytes into slot *n*, push this number, set the tail to this, ring, wait for so many replies, halt. It writes the bytes as they are, past `Slot::ask` and `Ring::push`. So a test can send anything malformed as data. It is also the first time that the host's interrupt, the doorbell and the real CPU layers run together, on the m4 above all.
 
-*Tests, besides T5's:* `stdout_and_stderr_keep_their_order`, `wait_returns_after_the_output`, `kill_then_wait_with_unread_output`, `a_slow_lent_descriptor_stops_nothing_else`, `one_machine_after_another`, `a_second_machine_is_refused_by_name` (Mac), `an_ignored_kick_signal_is_refused`, `a_handler_installed_later_never_runs_for_a_kick`, `the_library_changes_nothing`: handlers, masks, limits, umask, descriptors and their flags, threads, that all of ours close on exec, and 1,000 child processes started while the machine runs.
+*Tests, besides T5's:* `stdout_and_stderr_keep_their_order`, `wait_returns_after_the_output`, `kill_then_wait_with_unread_output`, `a_slow_lent_descriptor_stops_nothing_else`, `one_machine_after_another`, `a_handler_installed_later_never_runs_for_a_kick`, `the_library_changes_nothing`: handlers, masks, limits, umask, descriptors and their flags, threads, that all of ours close on exec, and 1,000 child processes started while the machine runs.
 
 **How a test lends a slow descriptor:** it runs in a child process whose own standard output is a pipe that nobody reads, and uses `Stdio::Inherit`. No other API is needed.
 

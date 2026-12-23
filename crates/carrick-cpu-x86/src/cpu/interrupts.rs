@@ -80,7 +80,7 @@ pub(super) fn wake(cpu: CpuId) {
 /// One bit for each CPU. One write reaches sixteen of them.
 pub(super) fn ask_for_flush(cpus: u64) {
     const BY_BIT: u64 = 1 << 11;
-    for group in 0..4 {
+    for group in 0..if wrong!(AFlushReaches32) { 2 } else { 4 } {
         let some = cpus >> (16 * group) & 0xffff;
         if some != 0 {
             send((group << 16 | some) << 32 | BY_BIT | NOW | FLUSH);

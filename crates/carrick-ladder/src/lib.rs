@@ -6,6 +6,8 @@
 pub mod alone;
 #[cfg(not(target_os = "none"))]
 pub mod fake_cpu;
+#[cfg(not(target_os = "none"))]
+pub mod hosted;
 pub mod kernels;
 #[cfg(carrick_planted)]
 pub mod mistakes;
@@ -100,7 +102,7 @@ pub mod must_not_compile {
     /// use carrick_kernel::{Loan, OldSpace};
     /// use carrick_mem::Shootdown;
     /// use carrick_sync::*;
-    /// fn f(pages: Shootdown<Fake>, space: OldSpace<Fake>, loan: Loan<Fake>, at: &mut At<Top>) {
+    /// fn f(mut pages: Shootdown<Fake>, space: OldSpace<Fake>, loan: Loan<Fake>, at: &mut At<Top>) {
     ///     pages.release(at);
     ///     space.release(at);
     ///     loan.release();
@@ -113,7 +115,7 @@ pub mod must_not_compile {
     /// use carrick_kernel::{Loan, OldSpace};
     /// use carrick_mem::Shootdown;
     /// use carrick_sync::*;
-    /// fn f(pages: Shootdown<Fake>, space: OldSpace<Fake>, loan: Loan<Fake>, at: &mut At<Top>) {
+    /// fn f(mut pages: Shootdown<Fake>, space: OldSpace<Fake>, loan: Loan<Fake>, at: &mut At<Top>) {
     ///     pages.release(at);
     ///     space.release(at);
     ///     loan.release(at);
@@ -431,7 +433,7 @@ pub mod must_not_compile {
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_mem::Shootdown;
     /// use carrick_sync::*;
-    /// fn f(gate: &Gate<Clock, HeapL, Fake>, pages: Shootdown<Fake>, at: &mut At<Top>) {
+    /// fn f(gate: &Gate<Clock, HeapL, Fake>, mut pages: Shootdown<Fake>, at: &mut At<Top>) {
     ///     gate.with(at, |_, at| pages.release(at))
     /// }
     /// ```
@@ -440,7 +442,7 @@ pub mod must_not_compile {
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_mem::Shootdown;
     /// use carrick_sync::*;
-    /// fn f(layout: &RwMutex<u32, LayoutL, Fake>, pages: Shootdown<Fake>, at: &mut At<Top>, me: &Current<Fake>) {
+    /// fn f(layout: &RwMutex<u32, LayoutL, Fake>, mut pages: Shootdown<Fake>, at: &mut At<Top>, me: &Current<Fake>) {
     ///     layout.write(at, me, |_, at| pages.release(at))
     /// }
     /// let _: fn(&_, _, &mut At<Top>, &Current<Fake>) = f;

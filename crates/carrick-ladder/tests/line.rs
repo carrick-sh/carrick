@@ -6,14 +6,30 @@
 ))]
 use carrick::{Counts, Error, Kept, LaunchSpec, Machine, StartError, Stdio, System};
 use carrick_bare::build_kernel;
+use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
     programs::{TOY as PROGRAMS, TargetArch, committed_bytes},
     toy::TOY,
 };
-use carrick_wire::{Count, End, How, PersonalityName};
-use std::{sync::LazyLock, thread, time::Duration};
+use carrick_machine::{CpuCount, GuestRam, HostFacts, KernelFile, RAM_BASE, Start};
+use carrick_wire::{Count, End, How, KERNEL_NEEDS, PersonalityName, bytes_of, index};
+use std::{
+    num::NonZeroU64,
+    sync::{
+        LazyLock,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
+    thread,
+    time::Duration,
+};
 
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
+
+const OURS: carrick_elf::Machine = if cfg!(target_arch = "x86_64") {
+    carrick_elf::Machine::X86_64
+} else {
+    carrick_elf::Machine::AARCH64
+};
 
 /// Far longer than any test takes.
 const LIMIT: Duration = Duration::from_secs(30);
@@ -285,5 +301,176 @@ fn many_programs_side_by_side() {
         assert_eq!(left(&counts), NOTHING);
         // For each: a command, `Open`, `Send`, `Close`, `Loaded` and `Ended`. And one more command.
         assert_eq!(counts.kernel[Count::Request as usize], 6 * 800 + 1);
+    })
+}
+
+/// Starts one more like itself, waits for it, and ends with its code. So a chain of them grows until there is no
+/// memory for the next.
+#[cfg(target_arch = "x86_64")]
+const CHAIN: [u8; 30] = [
+    0x48, 0x8d, 0x3d, 0xf9, 0xff, 0xff, 0xff, // lea rdi, [rip - 7]
+    0xbe, 30, 0, 0, 0, // mov esi, 30
+    0xb8, 3, 0, 0, 0, // mov eax, 3
+    0x0f, 0x05, // syscall
+    0x89, 0xc7, // mov edi, eax
+    0xb8, 2, 0, 0, 0, // mov eax, 2
+    0x0f, 0x05, // syscall
+    0x0f, 0x0b, // ud2
+];
+#[cfg(target_arch = "aarch64")]
+const CHAIN: [u8; 28] = [
+    0x00, 0x00, 0x00, 0x10, // adr x0, .
+    0x81, 0x03, 0x80, 0xd2, // mov x1, #28
+    0x68, 0x00, 0x80, 0xd2, // mov x8, #3
+    0x01, 0x00, 0x00, 0xd4, // svc #0
+    0x48, 0x00, 0x80, 0xd2, // mov x8, #2
+    0x01, 0x00, 0x00, 0xd4, // svc #0
+    0x00, 0x00, 0x20, 0xd4, // brk #0
+];
+/// This thread, and all that it starts, have to share this many of the host's CPUs. A Mac has nothing for that.
+fn share_cpus(most: usize) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: plain sets of bits, for this thread only.
+    unsafe {
+        let size = size_of::<libc::cpu_set_t>();
+        let [mut may, mut some]: [libc::cpu_set_t; 2] = std::mem::zeroed();
+        assert_eq!(libc::sched_getaffinity(0, size, &mut may), 0);
+        let all = 0..libc::CPU_SETSIZE as usize;
+        for cpu in all.filter(|&cpu| libc::CPU_ISSET(cpu, &may)).take(most) {
+            libc::CPU_SET(cpu, &mut some)
+        }
+        assert_eq!(libc::sched_setaffinity(0, size, &some), 0);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = most;
+}
+/// Programs that print, fault, start others and lose their reader, from six threads at once, and the host has
+/// fewer CPUs for them than the machine. So any CPU may be off its core at any moment, for long. And there are more
+/// than 16, because both of our CPUs are told to wake in groups of that many.
+#[test]
+fn a_storm_on_more_cpus_than_the_host_has() {
+    alone(|| {
+        share_cpus(4);
+        let host = thread::available_parallelism().expect("a number").get() as u32;
+        let machine = with_cpus(20.max(host + 1));
+        let ended = [const { AtomicU32::new(0) }; 4];
+        thread::scope(|all| {
+            for thread in 0..6 {
+                let (machine, ended) = (&machine, &ended);
+                all.spawn(move || {
+                    for n in 0..60 {
+                        let which = (n * 7 + thread) % 4;
+                        if in_a_storm(machine, which, n) {
+                            ended[which].fetch_add(1, Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        // Without memory, a launch may say so at any time, and that alone would be no storm.
+        let ended = ended.map(AtomicU32::into_inner);
+        assert!(!ended.contains(&0), "none of one kind has run: {ended:?}");
+        // Whoever has lost its reader may still run.
+        let counts = machine.shutdown_counted(LIMIT).expect("every CPU halts");
+        assert_eq!(left(&counts), NOTHING);
+    })
+}
+/// Whether it has run, and somebody has seen how it ended.
+fn in_a_storm(machine: &Machine, which: usize, n: usize) -> bool {
+    let program = match which {
+        0 => program("toy_hello"),
+        1 => program("toy_pages"),
+        2 => LaunchSpec::new(TOY, CHAIN.to_vec()),
+        _ => program("toy_undefined"),
+    };
+    let running = machine.run(LaunchSpec {
+        stdout: Stdio::Captured { most: 3000 },
+        stderr: Stdio::Captured { most: 1 },
+        ..program
+    });
+    let running = running.expect("a launch");
+    if n.is_multiple_of(5) {
+        drop(running);
+        return false;
+    }
+    let output = match running.wait_with_output() {
+        // The chains take all there is.
+        Err(Error::NotStarted(StartError::NoMemory)) => return false,
+        output => output.expect("it ends"),
+    };
+    let (end, bytes) = (output.end, output.stdout.bytes);
+    match which {
+        0 => assert_eq!((end, &bytes[..]), (EXITED, &b"hello from toy\n"[..])),
+        1 => assert!(output.stdout.cut && bytes.len() == 3000, "{end:?}"),
+        2 => assert_eq!((end.how, bytes.len()), (How::Exited, 0)),
+        _ => assert_eq!((end.how, bytes.len()), (How::Faulted, 0)),
+    }
+    true
+}
+/// This kernel, but it takes `more` bytes of RAM behind everything else that it has.
+fn longer(more: u64) -> Vec<u8> {
+    let mut kernel = KERNEL.clone();
+    let elf = Elf::parse(&kernel, OURS).expect("our kernel");
+    let load = (elf.segments().zip(0..)).filter(|(s, _)| s.kind == SegmentKind::LOAD);
+    let (last, nth) = load.max_by_key(|(s, _)| s.physical.0).expect("a segment");
+    let at = index(elf.header().segments.0) + nth * size_of::<Segment>();
+    let last = Segment {
+        memory_len: last.memory_len + more,
+        ..last
+    };
+    kernel[at..at + size_of::<Segment>()].copy_from_slice(bytes_of(&last));
+    kernel
+}
+/// How much RAM is left over behind this kernel and what it needs.
+fn left_over(ram: u64, cpus: u32) -> u64 {
+    let start = Start {
+        cpus: CpuCount::new(cpus).expect("a possible number"),
+        facts: &HostFacts {
+            counter_hz: NonZeroU64::MIN,
+            max_ram: ram,
+            images_base: RAM_BASE,
+            images_len: 0,
+            platform: [0; 4],
+        },
+        seed: [0; 32],
+        own: 0,
+    };
+    let ram = GuestRam::new(RAM_BASE, ram).expect("RAM");
+    let kernel = KernelFile::parse(&KERNEL, OURS).expect("our kernel");
+    let record = kernel.load(&ram, &start).expect("room").record;
+    record.ram_base + record.ram_len - record.free_base - KERNEL_NEEDS
+}
+/// A machine with a page too little is refused, and hears how much would do. With that page the kernel starts, and
+/// it can run a program.
+#[test]
+fn a_machine_has_enough_memory_or_is_refused() {
+    alone(|| {
+        const RAM: u64 = 64 << 20;
+        const BLOCK: u64 = 2 << 20;
+        const PAGE: u64 = 4096;
+        for cpus in [1, 2, 64] {
+            let start = |kernel, memory| {
+                let machine = Machine::builder(System::from_kernel_file(kernel));
+                machine.cpus(cpus).memory(memory).start(LIMIT)
+            };
+            let least = |kernel, memory| match start(kernel, memory).err() {
+                Some(Error::TooLittleMemory { least }) => least,
+                other => panic!("{cpus} CPUs, {memory} bytes: {other:?}"),
+            };
+            let works = |kernel, memory| {
+                let machine = start(kernel, memory).expect("enough memory");
+                says_hello(&machine);
+                stop(machine);
+            };
+            let full = left_over(RAM, cpus);
+            works(longer(full), RAM);
+            assert_eq!(least(longer(full + PAGE), RAM), RAM + BLOCK);
+            works(longer(full + PAGE), RAM + BLOCK);
+
+            // And the kernel as it is.
+            let small = least(KERNEL.clone(), BLOCK);
+            assert_eq!(least(KERNEL.clone(), small - BLOCK), small);
+            works(KERNEL.clone(), small);
+        }
     })
 }

@@ -476,6 +476,15 @@ pub fn steal_version(cpu: CpuId) -> u32 {
 pub fn skipped_parked() -> u64 {
     crate::cpu::spaces::skipped_parked()
 }
+/// Interrupts these CPUs as a flush does, one bit for each, but even those that are parked. Returns what
+/// [`flushes_done`] says there afterwards. No table changes.
+pub fn ask_for_flush(cpus: u64) -> u64 {
+    crate::cpu::spaces::ask_for_flush(cpus)
+}
+/// The number of the last flush that this CPU has done.
+pub fn flushes_done() -> u64 {
+    crate::cpu::spaces::flushes_done()
+}
 /// Drops only this CPU's translation for `range` (for the control row).
 pub fn flush_local_only(range: VaRange) {
     crate::cpu::spaces::flush_local_only(range);

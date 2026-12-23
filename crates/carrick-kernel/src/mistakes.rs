@@ -2,6 +2,12 @@
 carrick_wire::mistakes! {
     /// A thread is ready and a CPU sleeps, and nobody tells it. Only the runner can notice, by its limit.
     QueueDoesntWake => ["carrick-ladder two_threads_pass_a_token" says "on 2 CPUs: stuck: "];
+    /// All CPUs write into the first one's trace, over each other. The counts still add up.
+    AllTraceIntoOneRing => ["carrick-ladder each_cpu_ran_a_thread"
+        says ", and its trace has nothing of that"];
+    /// Two CPUs write into each other's trace. Each is whole, and a crash report shows the wrong CPU's.
+    TraceIntoTheNextRing => ["carrick-ladder each_cpu_ran_a_thread"
+        says ", and its trace has nothing of that"];
     /// A CPU finds nothing to run and goes to sleep, though a thread has come meanwhile.
     SleepsBesideAThread => ["carrick-kernel sched::tests::no_cpu_sleeps_beside_a_thread"
         says "a CPU sleeps beside a thread"];
@@ -94,7 +100,9 @@ carrick_wire::mistakes! {
     /// ended, and may ask for its output too early.
     ReportBeforeTheBytes => ["carrick-ladder the_first_line" says "the program's output"];
     /// A launch fails, and the host hears of that before it hears of the program's streams.
-    FailsBeforeTheOpens => ["carrick-ladder many_programs_that_never_run" says ", which nobody offers"];
+    FailsBeforeTheOpens => [
+        "carrick-ladder many_programs_that_never_run" says ", which nobody offers",
+        "carrick-ladder a_launch_that_fails_beside_a_slow_host" says "is over, and an `Open` of it isn't answered"];
     /// Each way out of the kernel rings for the host, whether there is anything for it or not.
     RingsForNothing => ["carrick-ladder the_first_line" says "it rings when there is nothing"];
     /// Each request rings for itself, though more of them come at once.
@@ -119,10 +127,56 @@ carrick_wire::mistakes! {
     /// The host takes no more, and the program never hears of it.
     HostErrorForgotten => ["carrick-ladder a_closed_host_end_is_an_error_and_no_hang"
         says "it is still waiting for the kernel"];
+    /// A job doesn't look whether the host has the bytes.
+    TakenDoesntCount => ["carrick-ladder the_exit_report_follows_the_output"
+        says "the program is over, and its output isn't here"];
+    /// The host takes a part, and all that it was asked to take counts as gone.
+    TakenNotCounted => ["carrick-ladder the_exit_report_follows_the_output"
+        says "the program is over, and its output isn't here"];
+    /// A job waits for the first of its streams, and not for the others.
+    EmptyOneOnly => ["carrick-ladder the_exit_report_follows_the_output"
+        says "the program is over, and its output isn't here"];
+    /// The same, but for its standard error only.
+    StderrIsForgotten => ["carrick-ladder the_exit_report_follows_the_output"
+        says "the program is over, and its output isn't here"];
+    /// A job is reported while the host still has to take the very last byte.
+    OneByteLess => ["carrick-ladder the_exit_report_follows_the_output"
+        says "the program is over, and its output isn't here"];
+    /// A job that has written nothing is reported before the host has opened its streams.
+    ReportBeforeTheOpen => ["carrick-ladder a_report_waits_for_the_open"
+        says "is over, and an `Open` of it isn't answered"];
+    /// The host takes none of the bytes and says that it's closed, and the kernel takes that for nonsense.
+    ClosedTakesSomething => ["carrick-ladder a_host_that_takes_nothing"
+        says "SLOT: the host took no bytes, and doesn't say why"];
+    /// The host claims to have moved bytes for a request that has none.
+    BytesForNothingPass => [
+        "carrick-ladder an_open_that_moves_bytes_stops_the_kernel" says "passes, and should stop",
+        "carrick-ladder a_report_that_moves_bytes_stops_the_kernel" says "passes, and should stop"];
+    /// The host never opened a stream, and is asked to close it.
+    CloseUnknown => ["carrick-ladder an_open_that_the_host_refuses" says "the host knows no such stream"];
+    /// The host closes its end while somebody copies, and those bytes stay queued.
+    WroteAfterBroken => ["carrick-ladder a_host_that_closes_beside_a_writer"
+        says "the host takes no more, and gets more"];
+    /// An error for a report or a `Close` is thrown away.
+    RefusedReportPasses => [
+        "carrick-ladder a_report_that_is_refused_stops_the_kernel" says "passes, and should stop",
+        "carrick-ladder a_close_that_is_refused_stops_the_kernel" says "passes, and should stop"];
+    /// Two writers copy into the same room.
+    NoTurnForWriters => ["carrick-ladder two_writers_keep_their_lines_whole"
+        says "two writers got in each other's way"];
+    /// A write faults halfway, and nobody hears what had gone before.
+    PartialCopyLost => ["carrick-ladder a_write_that_faults_halfway"
+        says "the program didn't hear that its bytes are gone"];
+    /// The last program has let go of a stream, and it's closed at once, with bytes still queued.
+    ClosesBeforeTheBytes => ["carrick-ladder the_last_end_closes_after_the_bytes"
+        says "the stream closed without its last bytes"];
     /// Whoever asks for random bytes leaves the key as it was, so the next one gets the same bytes.
     EverybodyGetsTheSame => ["carrick-ladder on_carrick::every_program_gets_random_bytes_of_its_own"
         says "two are the same"];
     /// Every 64 random bytes of one request are the same.
     EveryBlockIsTheFirst => ["carrick-kernel random::tests::a_long_request_gets_one_block_after_the_other"
         says "of 65 bytes"];
+    /// A CPU doesn't look whether there is memory where the kernel wants to begin. The loader sees to that too, so only
+    /// a boot record that somebody has changed shows it.
+    NobodyLooksForRoom => ["carrick-ladder a_kernel_without_room" says "too little memory, and"];
 }
