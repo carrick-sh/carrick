@@ -784,13 +784,15 @@ fn until_over(cx: &mut Cx, mut turn: impl FnMut(&mut Cx)) {
         cx.round_done()
     }
 }
-/// The pages are about to go, and copies to them go on.
-static UNMAPS: Meeting = Meeting::new("copies go on while the pages under them are unmapped");
-/// A copy that an unmap cuts short has written to the pages up to there, and to none of them after they were given
-/// back: whoever gets them next would find out.
+/// In which round the pages have begun to go back.
+static GO_BACK: AtomicU32 = AtomicU32::new(0);
+/// Every CPU has flushed the pages, and the first of them is about to go back.
+static UNMAPPED: Meeting = Meeting::new("a copy finds its page gone before the page goes back");
+/// A copy that an unmap cuts short has written to the pages up to there. Once they go back, none writes to them
+/// any more.
 ///
-/// In each round the first CPU unmaps them once the second one is at its copies, and that one goes on until it finds
-/// them gone. The others copy all the time.
+/// In each round the first CPU unmaps them while the second one copies, and stops as the first page goes back. The
+/// second one goes on until it finds them gone. The others copy all the time.
 pub fn unmap_beside_a_copy(cx: &mut Cx) {
     const PAGES: usize = 3;
     const LEN: usize = 1500;
@@ -804,15 +806,20 @@ pub fn unmap_beside_a_copy(cx: &mut Cx) {
     };
     match cx.cpu.0 {
         0 => {
-            let mut unmaps = UNMAPS.stays(cx.rounds());
+            let mut gone = UNMAPPED.stays(cx.rounds());
             for round in 1..=cx.rounds() {
                 map(cx, &space, Some(here.start), PAGES, WRITE).expect("room");
                 // So the other CPU remembers the pages.
                 while COPIED.load(SeqCst) != round {
                     spin_loop()
                 }
-                unmaps.stay();
-                unmap(cx, &space, here).expect("it's all of a mapping");
+                let stops = || {
+                    GO_BACK.store(round, SeqCst);
+                    gone.stay()
+                };
+                let there = Place::Counts(Count::FrameBack);
+                OneEach::during(there, stops, || unmap(cx, &space, here))
+                    .expect("it's all of a mapping");
                 while STOPPED.load(SeqCst) != round {
                     spin_loop()
                 }
@@ -822,7 +829,7 @@ pub fn unmap_beside_a_copy(cx: &mut Cx) {
             OVER.store(1, SeqCst)
         }
         1 => {
-            let mut unmaps = UNMAPS.comes(cx.rounds());
+            let mut gone = UNMAPPED.comes(cx.rounds());
             let mut cut = AtLeast::times(
                 1,
                 "an unmap cuts a copy short",
@@ -835,10 +842,13 @@ pub fn unmap_beside_a_copy(cx: &mut Cx) {
                     while put(cx, &space, at, &mut [1]).is_err() {}
                 }
                 COPIED.store(round, SeqCst);
-                unmaps.come();
                 let done = loop {
-                    if let Err(done) = copy(cx) {
-                        break done;
+                    let go_back = GO_BACK.load(SeqCst) == round;
+                    // The first CPU has the lock that a copy wants when it finds no page.
+                    let comes = || gone.come();
+                    match OneEach::during(Place::HasToWait, comes, || copy(cx)) {
+                        Err(done) => break done,
+                        Ok(()) => assert!(!go_back, "a copy writes to a page that goes back"),
                     }
                 };
                 if done > 0 {
