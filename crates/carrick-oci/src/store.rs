@@ -1,4 +1,7 @@
 //! The images on disk.
+//!
+//! `blobs` has manifests, settings and layers, and each is called what its digest is. `names` has a small file for each
+//! name. `partial` has what isn't whole yet. All three are flat: no name of an image ever becomes a folder.
 use crate::{
     Digest, Error, Limits, Packed, Platform, Reference, Settings, Step, Watch, What, go_on,
     manifest::{Blob, Document, Manifest, choose},
@@ -80,8 +83,6 @@ struct Entry {
     manifest: Digest,
 }
 
-const ENTRY: &str = "carrick-image.json";
-
 impl fmt::Display for Name {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} for {}", self.name, self.platform)
@@ -138,8 +139,14 @@ impl Store {
     /// The store in this folder. If there is none, it makes an empty one.
     pub fn open(root: &Path) -> Result<Store, Error> {
         let store = Store { root: root.into() };
-        for dir in [store.pool(), store.names(), store.partial()] {
+        for dir in [store.blobs(), store.names(), store.partial()] {
             fs::create_dir_all(&dir).map_err(disk("make the folder", &dir))?;
+            // Else a clean-up would delete what is there, and that may be another store's.
+            let it = fs::symlink_metadata(&dir).map_err(disk("look at", &dir))?;
+            if it.is_symlink() {
+                let why = "this is a link, and a store's own folder never is".into();
+                return Err(Error::Damaged { file: dir, why });
+            }
         }
         Ok(store)
     }
@@ -188,8 +195,7 @@ impl Store {
             name: name.clone(),
             platform,
         };
-        let file = self.folder(&name).join(ENTRY);
-        match self.entry(&file)? {
+        match self.entry(&self.name(&name))? {
             Some(entry) => self.put_together(&entry.manifest, platform).map(Some),
             None => Ok(None),
         }
@@ -219,39 +225,57 @@ impl Store {
         Ok(all)
     }
 
-    /// Takes a name away. `what` is a name, or the beginning of an ID. Returns the names that are gone.
+    /// Takes a name away. `what` is a name, and then it goes for every CPU. Or it is the beginning of an ID, and then
+    /// only one image may fit, and that may have only one name. Returns the names that are gone.
     ///
     /// The blobs stay until the next [`Store::clean_up`].
     pub fn remove(&self, what: &str) -> Result<Vec<Name>, Error> {
-        let mut gone = Vec::new();
         if let Ok(name) = what.parse::<Reference>() {
-            let dir = self.of_every_cpu(&name);
+            let mut gone = Vec::new();
             for platform in Platform::ALL {
                 let name = Name {
                     name: name.clone(),
                     platform,
                 };
-                if self.folder(&name).exists() {
+                if self.forget(&name)? {
                     gone.push(name);
                 }
             }
             if !gone.is_empty() {
-                fs::remove_dir_all(&dir).map_err(disk("delete", &dir))?;
+                if wrong!(OthersGoAlong) {
+                    for other in self.entries()?.into_iter().flatten() {
+                        if other.name.name.repository().starts_with(name.repository()) {
+                            self.forget(&other.name)?;
+                        }
+                    }
+                }
+                partial::sync(&self.names())?;
                 return Ok(gone);
             }
         }
         let start = what.strip_prefix("sha256:").unwrap_or(what);
-        for entry in self.entries()?.into_iter().flatten() {
-            if !start.is_empty() && entry.manifest.hex().starts_with(start) {
-                let dir = self.folder(&entry.name);
-                fs::remove_dir_all(&dir).map_err(disk("delete", &dir))?;
-                gone.push(entry.name);
-            }
-        }
-        if gone.is_empty() {
+        // Those that can't be read have no ID that we know.
+        let mut fit: Vec<_> = self.entries()?.into_iter().flatten().collect();
+        fit.retain(|it| !start.is_empty() && it.manifest.hex().starts_with(start));
+        let ids: BTreeSet<_> = fit.iter().map(|it| it.manifest.clone()).collect();
+        let (Some(id), Some(_)) = (ids.first(), fit.first()) else {
             return Err(Error::NotThere(what.to_owned()));
+        };
+        if ids.len() > 1 && !wrong!(EveryImageThatFits) {
+            let start = start.to_owned();
+            let ids = ids.into_iter().collect();
+            return Err(Error::SeveralImages { start, ids });
         }
-        Ok(gone)
+        let names: Vec<_> = fit.iter().map(|it| it.name.clone()).collect();
+        if names.len() > ids.len() && !wrong!(EveryNameOfIt) {
+            let id = id.clone();
+            return Err(Error::SeveralNames { id, names });
+        }
+        for name in &names {
+            self.forget(name)?;
+        }
+        partial::sync(&self.names())?;
+        Ok(names)
     }
 
     /// Deletes every blob that no image needs. If one image can't be read, it deletes nothing.
@@ -275,7 +299,7 @@ impl Store {
         for (file, _) in files(&self.partial())? {
             freed.delete(&file)?;
         }
-        for (file, name) in files(&self.pool())? {
+        for (file, name) in files(&self.blobs())? {
             // Whatever has another name isn't ours.
             let Some(digest) = Digest::from_hex(&name) else {
                 continue;
@@ -384,9 +408,7 @@ impl Store {
     }
     /// Gives an image its name. From then on it's there for everybody.
     fn give(&self, name: &Name, id: &Digest, watch: Watch<'_>) -> Result<(), Error> {
-        let dir = self.folder(name);
-        fs::create_dir_all(&dir).map_err(disk("make the folder", &dir))?;
-        let to = &dir.join(ENTRY);
+        let to = &self.name(name);
         let entry = Entry {
             name: name.clone(),
             manifest: id.clone(),
@@ -408,43 +430,44 @@ impl Store {
         )
     }
 
-    fn pool(&self) -> PathBuf {
-        self.root.join("blobs").join("sha256")
+    /// Not `blobs/sha256`, which would make the store look like an OCI layout. Then a clean-up of somebody else's
+    /// layout would find all of its blobs unused.
+    fn blobs(&self) -> PathBuf {
+        self.root.join("blobs")
     }
     fn blob(&self, digest: &Digest) -> PathBuf {
-        self.pool().join(digest.hex())
+        self.blobs().join(digest.hex())
     }
     /// What a pull is still writing.
     fn partial(&self) -> PathBuf {
         self.root.join("partial")
     }
     fn names(&self) -> PathBuf {
-        self.root.join("images")
+        self.root.join("names")
     }
-    fn of_every_cpu(&self, name: &Reference) -> PathBuf {
-        let mut path = self.names().join(name.registry());
-        path.extend(name.repository().split('/'));
-        path.extend(name.tag());
-        path.extend(name.digest().map(Digest::hex));
-        path
+    /// The file for a name. It's called after a digest, so that no name is a part of another, or differs from it only
+    /// in capitals, which a Mac's disk takes for the same.
+    fn name(&self, name: &Name) -> PathBuf {
+        let digest = Digest::of(name.to_string().as_bytes());
+        self.names().join(digest.hex())
     }
-    fn folder(&self, name: &Name) -> PathBuf {
-        let platform = name.platform.to_string().replace('/', "_");
-        self.of_every_cpu(&name.name)
-            .join(format!("__platform__{platform}"))
+    /// Deletes the file for this name, and says whether there was one.
+    fn forget(&self, name: &Name) -> Result<bool, Error> {
+        let file = self.name(name);
+        match fs::remove_file(&file) {
+            Ok(()) => Ok(true),
+            Err(why) if why.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(why) => Err(disk("delete", &file)(why)),
+        }
     }
 
     /// Every name, or why it can't be read.
     fn entries(&self) -> Result<Vec<Result<Entry, Error>>, Error> {
         let mut entries = Vec::new();
-        let mut folders = vec![self.names()];
-        while let Some(dir) = folders.pop() {
-            for (path, name) in files(&dir)? {
-                if path.is_dir() {
-                    folders.push(path);
-                } else if name == ENTRY {
-                    entries.extend(self.entry(&path).transpose());
-                }
+        for (file, name) in files(&self.names())? {
+            // Whatever has another name isn't ours.
+            if Digest::from_hex(&name).is_some() {
+                entries.extend(self.entry(&file).transpose());
             }
         }
         Ok(entries)
@@ -455,11 +478,16 @@ impl Store {
             Err(why) if why.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(why) => return Err(disk("read", file)(why)),
         };
-        let entry = serde_json::from_slice(&bytes);
-        entry.map(Some).map_err(|why| Error::Damaged {
+        let damaged = |why| Error::Damaged {
             file: file.into(),
-            why: why.to_string(),
-        })
+            why,
+        };
+        let entry: Entry =
+            serde_json::from_slice(&bytes).map_err(|why| damaged(why.to_string()))?;
+        if self.name(&entry.name) != file {
+            return Err(damaged(format!("{} is in it", entry.name)));
+        }
+        Ok(Some(entry))
     }
 }
 

@@ -32,7 +32,7 @@ fn a_pull_brings_the_whole_image() {
     all.push(made.id());
     let mut all: Vec<_> = all.iter().map(|it| it.hex().to_owned()).collect();
     all.sort();
-    assert_eq!(folder.files("blobs/sha256"), all);
+    assert_eq!(folder.files("blobs"), all);
 
     // Another one who opens the store finds it too, and the registry isn't asked.
     registry.asked();

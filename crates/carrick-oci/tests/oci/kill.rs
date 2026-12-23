@@ -90,7 +90,7 @@ fn a_kill_at_any_step_leaves_a_good_store() {
         store.clean_up().unwrap();
         assert_eq!(there(&store, &registry, "a:1").unwrap(), has, "{step}");
         // Its manifest, its settings and its layers, and nothing that the dead one has left.
-        assert_eq!(folder.files("blobs/sha256").len(), 2 + has.len(), "{step}");
+        assert_eq!(folder.files("blobs").len(), 2 + has.len(), "{step}");
         assert_eq!(folder.files("partial"), [""; 0], "{step}");
         // Whoever comes next isn't in anybody's way.
         pull(&store, &registry, "a:1").unwrap();

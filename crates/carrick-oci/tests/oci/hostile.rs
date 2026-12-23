@@ -345,7 +345,7 @@ fn a_name_that_leads_out_is_refused() {
             why.to_string().contains("isn't a digest"),
             "{digest}: {why}"
         );
-        assert_eq!(folder.files("blobs/sha256"), [""; 0]);
+        assert_eq!(folder.files("blobs"), [""; 0]);
         // It may be for an image out of a list as well.
         let one = json!({"digest": digest, "platform": {"os": "linux", "architecture": "arm64"}});
         let list = json!({"manifests": [one]}).to_string();

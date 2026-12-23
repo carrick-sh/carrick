@@ -333,8 +333,8 @@ impl Folder {
     }
     /// Every blob is what its name says.
     pub fn check_blobs(&self) {
-        for name in self.files("blobs/sha256") {
-            let bytes = fs::read(self.0.join("blobs/sha256").join(&name)).unwrap();
+        for name in self.files("blobs") {
+            let bytes = fs::read(self.0.join("blobs").join(&name)).unwrap();
             assert_eq!(
                 Digest::of(&bytes).hex(),
                 name,

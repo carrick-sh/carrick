@@ -16,4 +16,10 @@ carrick_wire::mistakes! {
     LeavesHalves => ["carrick-oci hostile::bytes_with_another_digest_are_refused" says "a failed pull leaves something"];
     /// Two pulls of the same blob write into the same file.
     TwoWriteOneFile => ["carrick-oci pull::a_pull_in_the_middle_of_another" says "both of them end well"];
+    /// Whoever removes `foo:bar` removes `foo/bar:baz` too (#4368).
+    OthersGoAlong => ["carrick-oci store::a_removal_takes_nobody_else_along" says "has gone, by ID: false"];
+    /// The beginning of an ID removes every image that it fits (#4369).
+    EveryImageThatFits => ["carrick-oci store::an_id_that_fits_two_images_removes_none" says "it removed something"];
+    /// An ID removes all names that the image has.
+    EveryNameOfIt => ["carrick-oci store::an_id_with_two_names_keeps_both" says "it removed something"];
 }
