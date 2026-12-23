@@ -66,9 +66,10 @@ impl<S: Sys> Hoard<S> {
         }
         (0..frames).for_each(|_| drop(self.frames.pop().expect("a frame")));
         for _ in 0..stacks.unwrap_or(0) {
-            memory
-                .stacks
-                .give(&mut at.lend(), self.stacks.pop().expect("a stack"))
+            memory.stacks.give(
+                &mut at.lend(),
+                self.stacks.pop().expect("a spare stack is still there"),
+            )
         }
         drain_here::<S>(&mut at.lend())
     }

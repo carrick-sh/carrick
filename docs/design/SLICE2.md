@@ -295,17 +295,19 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 
 | Row | Planted |
 |---|---|
-| `a_copy_goes_on_where_it_was`: registers, vector state, thread pointer | `ChildSeesOldVectors` |
+| `a_copy_goes_on_where_it_was`: registers, vector state, thread pointer and stack | `ChildSeesOldVectors` |
 | `a_parent_killed_before_the_commit_has_no_child`, at every step of a fork | `CommitsBesideAKill` |
 | `a_child_killed_before_its_first_step` | `ChildSkipsTheLook` |
-| `a_container_ends_as_a_process_forks` | `JoinsWhileEnding` |
+| `a_container_ends_as_a_process_forks`, with more members than one portion | `JoinsWhileEnding`, `EndsOnePortion` |
+| `a_container_ends_with_its_first_process`, and is empty once the others have left | `ContainerOutlivesItsFirst`, `EmptyWithTheFirst` |
 | `the_job_ends_with_its_last_process` | `JobWaitsForTheFirst` |
 | `who_gives_way_goes_last` | `ProgramKeepsItsCpu` |
 | `a_long_loop_breathes`: it's killed by a thread that needs its CPU | `LongLoopKeepsItsCpu`, `LongLoopKeepsErrands`, `LongLoopIsDeaf` |
 | `a_personality_changes_a_thread_pointer` | `ExtraIsOnlyLookedAt` |
-| `an_abandoned_child_leaves_nothing` | `AbandonLosesItsStack` |
+| `an_abandoned_child_leaves_nothing`, also after a sleep with it in hand | `UnusedStackIsLost`, `UncommittedIsLost` |
+| `a_fork_without_memory_leaves_nothing`, at each place where it can fail | `LaunchLosesItsStack` |
 
-*It checks itself:* a container that is empty has no process, and one that goes was empty. A process whose container has ended has been told.
+*It checks itself:* a container that is empty has no process, and one that goes was empty. A process whose container has ended has been told. Nobody joins a container that has ended.
 
 *Yardstick:* none yet. *Done when* the rows pass, 1.3c's tests of jobs still do, and the hold with 2,000 members has been measured on a Mac too. `a_child_that_keeps_stdout_doesnt_hold_the_report` stays: the toy starts its child with a launch, so that one has a container of its own and still outlives the job.
 

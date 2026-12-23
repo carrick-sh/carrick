@@ -20,6 +20,7 @@ pub(super) fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
         }
         "a_child_killed_before_its_first_step" => a_child_killed_before_its_first_step(row),
         "an_abandoned_child_leaves_nothing" => an_abandoned_child_leaves_nothing(row),
+        "a_fork_without_memory_leaves_nothing" => a_fork_without_memory_leaves_nothing(row),
         "a_container_ends_with_its_first_process" => a_container_ends_with_its_first_process(row),
         "a_container_ends_as_a_process_forks" => a_container_ends_as_a_process_forks(row),
         _ => return false,
@@ -137,6 +138,14 @@ fn an_abandoned_child_leaves_nothing(row: &mut Row<'_, '_, '_>) {
         round_done()
     }
 }
+/// It fails at each place where it can. The parent goes on, and `quiet` sees whether anything was left behind.
+fn a_fork_without_memory_leaves_nothing(row: &mut Row<'_, '_, '_>) {
+    let keeper = keep_the_other_cpu(row);
+    let parent = launch(row, Kins::HasNoMemory);
+    assert_eq!(empty(row, &parent), WELL, "how the parent left");
+    let_go(row, &keeper);
+    round_done()
+}
 /// Its child sleeps for ever, and takes its time to leave.
 fn a_container_ends_with_its_first_process(row: &mut Row<'_, '_, '_>) {
     for _ in 0..rounds() {
@@ -195,6 +204,7 @@ enum Kins {
     IsKilledAsItForks,
     KillsItsChild,
     GivesUp,
+    HasNoMemory,
     LeavesAChild,
     /// Has 40 children that sleep, and one that forks for ever.
     Crowd,
@@ -219,6 +229,7 @@ impl Kins {
             Kins::IsKilledAsItForks,
             Kins::KillsItsChild,
             Kins::GivesUp,
+            Kins::HasNoMemory,
             Kins::LeavesAChild,
             Kins::Crowd,
         ];
@@ -333,6 +344,7 @@ impl Personality<Machine> for Kin {
             | Kins::IsKilledAsItForks
             | Kins::KillsItsChild
             | Kins::GivesUp
+            | Kins::HasNoMemory
             | Kins::LeavesAChild
             | Kins::Crowd => return load_code(cx, toy!("toy_keeps")),
             Kins::ForksForEver | Kins::Sleeps | Kins::Leaves | Kins::IsKilled => {
@@ -495,6 +507,50 @@ impl KinThread {
         assert_eq!(gone, 1, "the child that nobody committed has gone");
         cx.end_process(WELL)
     }
+    fn has_no_memory(&self, cx: &mut Cx<'_, Machine>) {
+        let mut all = Hoard::<Machine>::new(&mut cx.at, record().ram_len);
+        // First without frames. There are enough pieces of the heap, and no stack.
+        let mut frames = 0;
+        all.leave(&mut cx.at, frames, Some(0), None);
+        while self.fork_or_fail(cx).is_some() {
+            frames += 1;
+            all.leave(&mut cx.at, frames, Some(0), None)
+        }
+        // Then without pieces, of any size. One that is missing isn't missed if there is a frame to cut.
+        let mut places = 0_u64;
+        for frames in 0..=frames {
+            for size in 0..SIZES {
+                for few in 0..ENOUGH {
+                    all.leave(&mut cx.at, frames, Some(1), Some((size, few)));
+                    let Some(place) = self.fork_or_fail(cx) else {
+                        break;
+                    };
+                    places |= 1 << place
+                }
+            }
+        }
+        shared().out[1].store(places.count_ones().into(), Relaxed);
+        assert_eq!(
+            places.count_ones(),
+            places.trailing_ones(),
+            "a fork has failed at these places: {places:b}"
+        );
+        all.give_back(&mut cx.at);
+        cx.end_process(WELL)
+    }
+    /// If it fails, says at which place: how much the fork had got by then.
+    fn fork_or_fail(&self, cx: &mut Cx<'_, Machine>) -> Option<u64> {
+        let got = || total(Count::PieceOut) + total(Count::FrameOut);
+        let before = got();
+        match self.fork(cx, Kins::IsKilled, |_| {}) {
+            Ok(ready) => {
+                drop(ready);
+                None
+            }
+            Err(NoFork::NoMemory) => Some(got() - before),
+            Err(NoFork::Killed(_)) => panic!("nobody kills the parent"),
+        }
+    }
     fn has_a_crowd(&self, cx: &mut Cx<'_, Machine>) {
         for _ in 0..40 {
             let child = self.fork(cx, Kins::Sleeps, |_| {});
@@ -542,6 +598,7 @@ impl ThreadRole<Machine> for KinThread {
                 Kins::IsKilledAsItForks => self.is_killed_as_it_forks(cx),
                 Kins::KillsItsChild => self.kills_its_child(cx),
                 Kins::GivesUp => self.gives_up(cx),
+                Kins::HasNoMemory => self.has_no_memory(cx),
                 Kins::LeavesAChild => {
                     let child = self.fork(cx, Kins::Sleeps, |_| {});
                     self.commit(cx, child).expect("nobody kills it");

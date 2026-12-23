@@ -36,8 +36,10 @@ carrick_wire::mistakes! {
     /// An idle CPU keeps the last space that it had, and all its memory, though the process is long gone.
     IdleKeepsItsSpace => ["carrick-ladder an_idle_cpu_keeps_no_space" says "never came back"];
     /// There is no memory for a thread, and the stack that was for it is lost.
-    LaunchLosesItsStack => ["carrick-ladder a_launch_without_memory"
-        says "STACK: the threads don't have the stacks that are out"];
+    LaunchLosesItsStack => [
+        "carrick-ladder a_launch_without_memory"
+            says "STACK: the threads don't have the stacks that are out",
+        "carrick-ladder a_fork_without_memory_leaves_nothing" says "a spare stack is still there"];
     /// There is no thread for a new process after all, or it may not run. The stack that it had is lost.
     UnusedStackIsLost => ["carrick-ladder a_stop_before_a_child_has_a_thread"
         says "STACK: the threads don't have the stacks that are out"];
