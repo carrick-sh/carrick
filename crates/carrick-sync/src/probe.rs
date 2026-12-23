@@ -56,10 +56,25 @@ pub fn measured<R>(at: &'static Location<'static>, f: impl FnOnce() -> R) -> R {
     }
     r
 }
+/// How many ticks are a second.
+fn a_second() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let r = core::arch::x86_64::__cpuid(0x15);
+        u64::from(r.ebx) * u64::from(r.ecx) / u64::from(r.eax.max(1))
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let v;
+        unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) v) };
+        v
+    }
+}
 /// The longest ones: file:line, the longest and the average in ticks, and how many.
 pub struct Top;
 impl fmt::Display for Top {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{};", a_second())?;
         let mut below = u64::MAX;
         for _ in 0..11 {
             let Some(s) = SITES
