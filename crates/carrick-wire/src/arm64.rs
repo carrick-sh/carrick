@@ -3,13 +3,8 @@
 /// How a CPU starts: at level 1 on its own stack register, with every interrupt masked.
 pub const START_FLAGS: u64 = 0x3c5;
 
-// What a `RegisterValue` calls each register.
-/// X1 has the next number, and so on up to X30.
-pub const X0: u32 = 1;
-pub const PC: u32 = 32;
-pub const FLAGS: u32 = 33;
-// The others are named by the five numbers that an instruction uses for them, packed as the
-// architecture packs them: 2, 3, 4, 4 and 3 bits. These are the ones that a kernel file sets.
+// What a `RegisterValue` calls each register: the five numbers that an instruction uses for it, packed as the
+// architecture packs them, in 2, 3, 4, 4 and 3 bits. These are the ones that a kernel file sets.
 pub const SCTLR_EL1: u32 = 0xc080;
 pub const TTBR0_EL1: u32 = 0xc100;
 pub const TTBR1_EL1: u32 = 0xc101;

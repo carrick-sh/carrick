@@ -2,12 +2,9 @@
 use crate::{Hvf, check};
 use applevisor_sys::{hv_reg_t::*, hv_sys_reg_t::*, *};
 use carrick_machine::{
-    BackendFault, Cpu, CpuError, EntryState, HaltCode, RegisterFile, RegisterValue, Sealed, Seat,
-    Seated, Stop,
+    BackendFault, Cpu, CpuError, EntryState, HaltCode, RegisterFile, Sealed, Seat, Seated, Stop,
 };
-use carrick_wire::arm64::{
-    FLAGS, HVC_BELL, HVC_HALT, PC as PC_NUMBER, START_FLAGS, X0 as X0_NUMBER,
-};
+use carrick_wire::arm64::{HVC_BELL, HVC_HALT, START_FLAGS};
 use std::{io, ptr::null_mut, sync::Arc};
 
 const _: () = assert!(size_of::<hv_exit_reason_t>() == size_of::<u32>());
@@ -91,7 +88,7 @@ impl HvfCpu {
     fn set_registers(&self, entry: &EntryState) -> io::Result<()> {
         for wanted in &entry.registers {
             let mut all = SPECIAL.into_iter();
-            let Some(register) = all.find(|r| *r as u32 == wanted.register) else {
+            let Some((_, register)) = all.find(|(_, r)| *r as u32 == wanted.register) else {
                 let what = format!("the kernel file sets register {:#x}", wanted.register);
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, what));
             };
@@ -173,17 +170,11 @@ impl Cpu for HvfCpu {
         }
     }
     fn registers(&mut self) -> Result<RegisterFile, CpuError> {
-        let general = GENERAL.into_iter().zip(X0_NUMBER..);
-        let general = general.map(|(r, number)| (number, self.get(r)));
-        let special = (SPECIAL.into_iter()).map(|r| (r as u32, self.get_special(r)));
-        let all = general.chain(special).map(|(register, value)| {
-            Ok(RegisterValue {
-                register,
-                _pad: 0,
-                value: value.map_err(CpuError)?,
-            })
-        });
-        Ok(RegisterFile(all.collect::<Result<_, _>>()?))
+        let general = (GENERAL.into_iter()).map(|(name, r)| (name, self.get(r)));
+        let special = (SPECIAL.into_iter()).map(|(name, r)| (name, self.get_special(r)));
+        let all = general.chain(special);
+        let all = all.map(|(name, value)| Ok((name, value.map_err(CpuError)?)));
+        all.collect::<Result<_, _>>().map(RegisterFile)
     }
 }
 impl Drop for HvfCpu {
@@ -197,29 +188,19 @@ impl Drop for HvfCpu {
     }
 }
 
-/// In the order of their numbers in `carrick_wire::arm64`.
-const GENERAL: [hv_reg_t; 33] = [
-    X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15, X16, X17, X18, X19, X20,
-    X21, X22, X23, X24, X25, X26, X27, X28, X29, X30, PC, CPSR,
-];
-const _: () = assert!(PC_NUMBER == X0_NUMBER + 31 && FLAGS == X0_NUMBER + 32);
+/// Each with its name.
+macro_rules! named {
+    ($($register:ident)*) => { [$((stringify!($register), $register)),*] };
+}
+const GENERAL: [(&str, hv_reg_t); 33] = named! {
+    X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 X18 X19 X20 X21 X22 X23 X24 X25 X26 X27 X28
+    X29 X30 PC CPSR
+};
 /// What a kernel file may set, and what a crash report shows. Their numbers are the architecture's.
-const SPECIAL: [hv_sys_reg_t; 14] = [
-    SCTLR_EL1,
-    TCR_EL1,
-    MAIR_EL1,
-    TTBR0_EL1,
-    TTBR1_EL1,
-    VBAR_EL1,
-    TPIDR_EL1,
-    SP_EL0,
-    SP_EL1,
-    ELR_EL1,
-    SPSR_EL1,
-    ESR_EL1,
-    FAR_EL1,
-    CNTV_CVAL_EL0,
-];
+const SPECIAL: [(&str, hv_sys_reg_t); 14] = named! {
+    SCTLR_EL1 TCR_EL1 MAIR_EL1 TTBR0_EL1 TTBR1_EL1 VBAR_EL1 TPIDR_EL1 SP_EL0 SP_EL1 ELR_EL1 SPSR_EL1 ESR_EL1
+    FAR_EL1 CNTV_CVAL_EL0
+};
 
 #[cfg(test)]
 mod tests {

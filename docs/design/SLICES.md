@@ -367,7 +367,7 @@ It still comes, right after the line and before we widen. Only there can a test 
 
 *It has* `Start` and `Loaded` with the places in D4.1's order; `Crash`, `Wreck`, `crashes` and `counts`; the new `on_stop` of `run_cpu`; the one build script. The runner takes its list of tests as an argument. Today it knows only `carrick-bare`'s, and T3a and T4a have their own.
 
-*Later, in 1.3e:* `REACH`, `CreateError`'s new cases, and the registers. Until then a `Wreck` says that it has none.
+*Later, in 1.3e:* `REACH`, `CreateError`'s new cases, and the names of the registers.
 
 **It also switches on `door` for the crates that an embedder builds** (NUMBER, D3.1): `carrick-machine`, `-kvm`, `-hvf`, `-elf` and `-cpu-model`. With #4430 merged that's 16 findings, half of them in `carrick-machine`, which T1 rewrites in part anyway. The lint doesn't see a shift by a variable, one `sum` and one `next_multiple_of` there, so look at those by hand. T5 starts with the lint on.
 
@@ -968,7 +968,7 @@ struct Home<A: Arch> { ready: AtomicU32, /* then, each written once: memory, loc
 - **Where the kernel lives.** `Home` is at `free_base`, and every CPU computes that address. `Memory` starts behind it. No writable static, and nothing to pass from CPU to CPU.
 - **The order at boot matters,** because an allocation finds memory and the lock through this CPU's record. CPU 0 makes, without allocating: the memory, the lock, `Requests`, and from those the `Ground`. Then `ThisCpu::install`. *Now* it can allocate: the personalities, the `Kernel`, the first thread. Then it sets `ready` and wakes the others, who install their own records.
 - **`S::memory()`, the lock and `count`** find the `Ground` through `CpuHead::kernel`, with no token. It's the same on every CPU, so it doesn't matter if the thread moves meanwhile.
-- **`panicked`** finds this CPU's crash record through `Arch::window`, writes the text and then its length, and halts with `FATAL`. It works before the kernel exists, because it needs only the boot record. The leaf's own `crash.rs` stays private: it is for faults.
+- **`panicked`** finds this CPU's crash record through `Arch::window`, writes the text and then its length, and halts with `FATAL`. It works before the kernel exists, because it needs only the boot record, and `kernel_main` has that. The leaf's own `crash.rs` stays private: it is for faults.
 - **The scheduler writes the thread's number into the crash record at every switch.**
 - **`nudge` is `Arch::wake` on the thread's CPU, and has to find the right one.** The thread may be changing its CPU at that moment. `carrick-sync` sets the word to `Running` with acquire only, so whoever reads the word may still read the old CPU in the seat. So the scheduler writes the seat's CPU, then a full fence, and only then can the thread look at its alerts. `nudge` starts with a full fence, then reads the CPU. Then either `nudge` finds the new CPU, or the thread finds the alert. **Both halves are one small type in `carrick-sync`, `OnCpu`,** so that the model runs them with the real `Word`. Our own CPU needs no interrupt: no program runs there just now, and whoever goes on to one looks at its word first.
 - **There is one way out of `Open`,** for a kill, a program's own exit and a load that failed: `Members::end`, in one hold of the lock. The first one wins, and it kills the thread, also if that is the caller. So the loop around user mode has one question, whether its thread is still alive.
@@ -1026,12 +1026,14 @@ struct Home<A: Arch> { ready: AtomicU32, /* then, each written once: memory, loc
 ```rust
 // carrick-wire
 pub const REACH: u64 = 512 << 30;                                    // boot.rs. The first guest address that no kernel sees
+pub const KERNEL_NEEDS: u64 = 1 << 20;                               // boot.rs. So much is free from `free_base` on, or the kernel can't start
 pub trait Shared { fn load(&self, o: Ordering) -> u32;  fn store(&self, v: u32, o: Ordering);  fn fence(); }   // ring.rs. `AtomicU32`, or loom's
 pub struct Ends<'a, A> { pub tail: &'a A, pub head: &'a A, pub places: &'a [A] }                              // `push` and `pop`, written once
 // carrick-machine/src/loader.rs
 pub struct Start<'a> { pub cpus: CpuCount, pub facts: &'a HostFacts, pub seed: [u8; 32], pub own: u64 }        // what the kernel file can't know
 pub struct Loaded { pub entry: EntryState, pub record: BootRecord, pub own: Gpa }                              // the record as the kernel will read it
-impl KernelFile { pub fn load(&self, ram: &GuestRam, start: &Start<'_>) -> Result<Loaded, BadKernel>; }        // `TooBig` if it all doesn't fit
+impl KernelFile { pub fn load(&self, ram: &GuestRam, start: &Start<'_>) -> Result<Loaded, LoadError>; }
+pub enum LoadError { BadKernel(BadKernel), TooLittleMemory { least: u64 } }                                    // `BadKernel::TooBig` if no RAM would do
 // wreck.rs. `Crash` comes from carrick-bare/src/host.rs, which then uses it
 pub struct Crash { pub cpu: CpuId, pub thread: u64, pub why: String, pub site: [u64; 5] }
 pub struct RegisterFile(pub Vec<(&'static str, u64)>);               // the adapter knows the names
@@ -1058,7 +1060,10 @@ pub fn drain_here<S: Sys>(at: &mut At<'_, Drain>);                   // the whol
 - **The order in RAM** is D4.1's: kernel, boot record, crash records, slot table, trace rings, `free_base`. `carrick-bare` stops carving a place at the top of RAM. Its own page is `Start::own`, just below `free_base`, so that a whole kernel can run under the same runner.
 - **A slot is parsed by writing it again.** `asked` copies the words, reads a `Request` out of them, and refuses it unless that request would be written as exactly these words. That covers every spare word in one line.
 - **`hv_vm_create`'s "busy" becomes `OnePerProcess`** in `carrick-hvf`.
-- **`most_ram` and `Images::after` stop at `REACH`.** Today KVM promises up to 256 TiB, and the kernel sees 512 GiB. More RAM than that is `TooMuch`.
+- **`Kick::new` in `carrick-kvm` refuses a signal that has a handler,** and `create` says `SignalInUse`. One that is ignored loses no kick (#4537), so it may stay. That has to be settled before `create`: to begin to ignore it later throws away a pending one.
+- **`most_ram` and `Images::after` stop at `REACH`.** KVM would promise up to 256 TiB, and the kernel sees 512 GiB. More RAM than that is `TooMuch`, and `most` is a size that starts.
+- **Too little RAM isn't the kernel file's fault.** The loader adds up what it needs before it writes anything, and `KERNEL_NEEDS` on top. If the machine has less, `least` is a size that starts. The kernel makes sure when it is built that its own place and its first buffer fit into that number, and each CPU looks at it again before it reads `ready`. The kernel needs about 260 KiB of it to start, and a toy about 60 more. (Measured on x86-64, the same with 1 and with 64 CPUs.)
+- **The CPU layers' own laws** are about the boot record, and come before `kernel_main`. The kernel file's panic handler doesn't know yet where its words go. So the layers write that crash record themselves (`crash::holds`), and don't use `check` there.
 - **`Ground::rings`** is the first CPU's trace ring. The others' follow it, one for each CPU, as the loader made them. `Real::count` and `trace` add this CPU's number to it. If the thread moves in between, the count goes to the other CPU's ring, and every sum is still right.
 - **`drain_here`** runs this CPU's list through `S::drain_list` and then the replies, until both are empty, and rings once.
 
@@ -1090,7 +1095,7 @@ Four more were in code of the model's own until somebody used the ring. T6 has t
 
 It runs on 1.0g's copy of loom, whose known answers cover the shape of this ring: a load, then a store to the same number. The full fence does what the C++ standard says, and `SeqCst` loads and stores count as acquire and release. It doesn't try load buffering, nor what a `yield_now` hides (`third_party/loom/WHAT_WE_CHANGED.md`). Say so in the result.
 
-*More tests:* T2's `every_malformed_slot_is_refused` tries each operation and each spare word. *1.3e's:* `more_than_the_window_is_refused`, `a_dead_cpu_shows_its_registers`.
+*More tests:* T2's `every_malformed_slot_is_refused` tries each operation and each spare word. *1.3e's,* on both hosts: `more_than_the_window_is_refused`, and `a_dead_cpu_shows_its_registers`, where every register has a value of its own and the wreck has it under its name; `a_kick_signal_that_is_in_use_is_refused` (KVM); `a_law_that_breaks_before_the_kernel` and `a_kernel_without_room`, with a boot record that can't be true. *And through the library:* `a_machine_has_enough_memory_or_is_refused`, to the page; `a_machine_can_have_so_much_memory_and_no_more`, `a_signal_with_a_handler_is_refused_by_name` (Linux), `a_second_machine_is_refused_by_name` (Mac).
 
 ### 1.3b Requests and streams (B)
 
@@ -1196,7 +1201,7 @@ impl Running {
 pub struct Output { pub end: End, pub stdout: Kept, pub stderr: Kept }          // empty unless captured
 pub struct Kept { pub bytes: Vec<u8>, pub cut: bool }                           // `cut`: the program wrote more than this
 pub struct Counts { pub kernel: [u64; Count::ALL], pub doorbells: u64, pub stops: u64 }   // `stops`: how often `Cpu::run` returned
-pub enum Error { NoHypervisor, NoPermission, OneMachinePerProcess, TooManyMachines, SignalInUse(i32), TooMuchMemory { most: u64 },
+pub enum Error { NoHypervisor, NoPermission, OneMachinePerProcess, TooManyMachines, SignalInUse(i32), TooMuchMemory { most: u64 }, TooLittleMemory { least: u64 },
                  HostLacks(&'static str), BadKernel(BadKernel), TooBig { most: usize }, NotStarted(StartError), Kernel(Arc<Wreck>), Stopped, Host(io::Error) }
 impl From<CreateError> for Error;                                   // one for one, so nothing has to be guessed
 pub enum ShutdownError { Stuck(Vec<Lent>), Failed(Error) }          pub enum Lent { Stdout, Stderr }
@@ -1212,7 +1217,7 @@ pub(crate) struct GuestBuf;                 // a request's bytes. It checks once
 - **The host keeps its own list of slots that are out,** and of streams and offers. It never trusts what the slot table says about that.
 - **The reactor is one thread with `poll`,** which both hosts have and which changes no flag. It owns the descriptors we made. Slice 8 brings something faster for thousands of sockets. **Lent descriptors** get a thread each.
 - **`std::io::pipe`** makes our pipes, closed on exec. Only our own end becomes non-blocking.
-- **Every carrick thread blocks all signals.** The kick signal is D4.2's. `Kick::new` in `carrick-kvm` gets the new refusals, and `create` turns them into `SignalInUse`. **Start with an experiment:** is a kick lost when its signal is ignored? Post the answer. If it never is, that refusal goes, and with it `an_ignored_kick_signal_is_refused`.
+- **Every carrick thread blocks all signals.** The kick signal is D4.2's, and 1.3e has the refusal.
 - **The seed** is 32 bytes from `getentropy`, which both hosts have.
 - **`backend.rs` picks the hypervisor,** and is the only file here that names one. `Hvf` takes `()`, `Kvm` takes the signal. `Builder::kick_signal` is there on both, so an embedder's code builds on both, and on a Mac it changes nothing.
 - **`TooBig { most }`** is the length of the buffer in `NextCommand`, less the 40 bytes of the `Command`.
@@ -1223,7 +1228,7 @@ pub(crate) struct GuestBuf;                 // a request's bytes. It checks once
 
 *Faked:* the kernel. `peer`, from T5 on, is a second program in `carrick-bare`, a guest that does what the script in its launch's payload says. A script is a list of records: write these 128 bytes into slot *n*, push this number, set the tail to this, ring, wait for so many replies, halt. It writes the bytes as they are, past `Slot::ask` and `Ring::push`. So a test can send anything malformed as data. It is also the first time that the host's interrupt, the doorbell and the real CPU layers run together, on the m4 above all.
 
-*Tests, besides T5's:* `stdout_and_stderr_keep_their_order`, `wait_returns_after_the_output`, `kill_then_wait_with_unread_output`, `a_slow_lent_descriptor_stops_nothing_else`, `one_machine_after_another`, `a_second_machine_is_refused_by_name` (Mac), `an_ignored_kick_signal_is_refused`, `a_handler_installed_later_never_runs_for_a_kick`, `the_library_changes_nothing`: handlers, masks, limits, umask, descriptors and their flags, threads, that all of ours close on exec, and 1,000 child processes started while the machine runs.
+*Tests, besides T5's:* `stdout_and_stderr_keep_their_order`, `wait_returns_after_the_output`, `kill_then_wait_with_unread_output`, `a_slow_lent_descriptor_stops_nothing_else`, `one_machine_after_another`, `a_handler_installed_later_never_runs_for_a_kick`, `the_library_changes_nothing`: handlers, masks, limits, umask, descriptors and their flags, threads, that all of ours close on exec, and 1,000 child processes started while the machine runs.
 
 **How a test lends a slow descriptor:** it runs in a child process whose own standard output is a pipe that nobody reads, and uses `Stdio::Inherit`. No other API is needed.
 

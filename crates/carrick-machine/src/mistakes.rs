@@ -9,4 +9,12 @@ carrick_wire::mistakes! {
     /// A CPU can't be made, and the others go on waiting for it.
     AbortTellsNobody => ["carrick-machine roster::tests::one_failed_bind_stops_all"
         says "nobody told it"];
+    /// The loader forgets what the kernel needs behind its places. So a machine starts with too little memory, and its
+    /// kernel breaks down.
+    KernelNeedsForgotten => ["carrick-machine ram_too_small_for_the_tables_is_refused"
+        says "a kernel without room for its own needs"];
+    /// A machine may have more memory than the kernel has addresses for.
+    MemoryOutOfReach => ["carrick-machine ram_and_images_stay_within_reach" says "up to 0x1000000000000"];
+    /// Its images may lie where the kernel can't reach them.
+    ImagesOutOfReach => ["carrick-machine ram_and_images_stay_within_reach" says "room up to 0x1000000000000"];
 }

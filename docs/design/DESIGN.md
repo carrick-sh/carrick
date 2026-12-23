@@ -196,7 +196,7 @@ pub struct Ticks(pub u64);  // the machine's one counter. `carrick-sync` had its
 pub const fn index(n: u64) -> usize;  pub const fn low_half(n: u64) -> u32;  pub const fn low_byte(n: u64) -> u8;
 ```
 
-`next` is written after its entry, and `text_len` last, so a reader can tell what is whole. Interrupt handlers don't trace, so each ring has one writer. The kernel writes `thread` at every switch, so that the leaf, which knows no threads, can still name one. The leaf writes the rest for a fault in the kernel, and the panic handler for a panic. The host reads the other registers with `Cpu::registers`.
+`next` is written after its entry, and `text_len` last, so a reader can tell what is whole. Interrupt handlers don't trace, so each ring has one writer. The kernel writes `thread` at every switch, so that the leaf, which knows no threads, can still name one. The leaf writes the rest for a fault in the kernel and for a boot record that can't be, and the panic handler for a panic. The host reads the other registers with `Cpu::registers`.
 
 **Where the shared records go.** The loader puts them behind the kernel, each on a page of its own: the boot record, one crash record for each CPU, the slot table, one trace ring for each CPU, the seed. Then comes a place for whoever starts the machine, such as a test's own page, and `free_base` is the page after that. The table is 10 MiB of addresses, and the host finds memory only for what is touched. `load` takes what the kernel file can't know, and returns the record as the guest will read it. So nobody fills in a zero for somebody else to replace, or works the places out again.
 
@@ -227,14 +227,15 @@ pub struct HostFacts { pub counter_hz: NonZeroU64, pub max_ram: u64, pub platfor
 
 `bind` turns a `Seat` into a `Seated`, and `Sealed` proves that every CPU exists. On a Mac, CPU threads stay on the default scheduling policy (ruling on #4419): on a busy M4 with ten other threads keeping all ten cores busy (#4400 run `697140df47`), always-on time-constraint threads made another program's 1 ms sleep end 3.66–3.70 ms late at the median (20.8–22.1 ms p99), while default threads ended 0.5 ms late. `platform` carries the interrupt controller's addresses to the CPU leaf.
 
-**What `create` can say:** `Absent`, `Denied`, `Lacks` and `Host`, as now, and *(slice 1)* `OnePerProcess`, `SignalInUse(i32)` and `TooMuch { most }`. `Busy` now means only that the host has no more machines to give.
+**What `create` can say:** `Absent`, `Denied`, `Lacks` and `Host`, and *(slice 1)* `OnePerProcess`, `SignalInUse(i32)` and `TooMuch { most }`. `Busy` means only that the host has no more machines to give.
 
 **One machine for each process on a Mac.** That is Apple's rule. `create` says `OnePerProcess`, and `carrick` says `OneMachinePerProcess`. Once `shutdown` has returned, the next machine starts. The ladder starts every machine in a child process, on both hosts, so nothing in it depends on this.
 
-**KVM's kick needs a signal, and nobody else in the process may use it.** Each CPU's thread blocks it and `KVM_RUN` lets it through, so no handler ever runs for a kick. Sharing one goes wrong in two other ways. A CPU's thread can take a signal that somebody sent to the whole process, and the embedder never sees it. And if the signal is ignored, a kick can be lost. So:
+**KVM's kick needs a signal, and nobody else in the process may use it.** Each CPU's thread blocks it and `KVM_RUN` lets it through, so no handler ever runs for a kick. Sharing one goes wrong the other way round: a CPU's thread can take a signal that somebody sent to the whole process, and the embedder never sees it. So:
 
 - The default is `SIGSTKFLT`, which signal(7) lists as unused. `Builder::kick_signal` changes it. On a Mac a kick needs no signal, so there it changes nothing.
-- `create` refuses a signal that has a handler, or that is ignored, by its setting or by default (`SIGCHLD`, `SIGCONT`, `SIGURG`, `SIGWINCH`). It only looks. An embedder that installs a handler later isn't caught, and the documentation says so.
+- `create` refuses a signal that has a handler. It only looks. An embedder that installs a handler later isn't caught, nor is one that waits with `signalfd` or `sigwait`, and the documentation says so.
+- A signal that is ignored is fine, by its setting or by default (`SIGCHLD`, `SIGCONT`, `SIGURG`, `SIGWINCH`). Of 480,000 kicks with such signals, none was lost (#4537). But that has to be settled before `create`. Whoever begins to ignore the signal while the machine runs throws away one that is pending, so a kick can be lost, and the documentation says so.
 
 **A host may refuse to enter the guest for a while.** On 2 of 9 hosted machines at AWS, KVM did so with reason 7, "VM entry with invalid control field(s)", always on one host CPU and for whichever guest ran there. We don't know whose fault it is (#4436). No instruction of the guest has run then, so nothing is lost by entering again:
 

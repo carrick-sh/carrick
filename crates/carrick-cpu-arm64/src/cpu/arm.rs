@@ -1,7 +1,7 @@
 //! The CPU's own registers, its interrupt controller (GICv3), its timer, and its caches.
-use super::{MASKS, here, window};
+use super::{MASKS, crash, here, window};
 use carrick_arch::{CpuHead, CpuId, Frame, Gpa, PAGE};
-use carrick_wire::{BootRecord, arm64, check, wrong};
+use carrick_wire::{BootRecord, arm64, wrong};
 use core::{
     arch::asm,
     sync::atomic::{AtomicBool, Ordering::*},
@@ -149,7 +149,7 @@ pub(super) fn init_interrupts(record: &BootRecord, id: CpuId) -> u64 {
         if kind >> 32 == affinity {
             break;
         }
-        check(kind & 0x10 == 0, "this CPU has no redistributor");
+        crash::holds(kind & 0x10 == 0, "this CPU has no redistributor");
         mine = mine.at(if kind & 2 == 0 { 0x2_0000 } else { 0x4_0000 });
     }
     // SAFETY: `mine` is this CPU's own redistributor (`GICR_WAKER.ProcessorSleep`).
