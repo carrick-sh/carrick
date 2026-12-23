@@ -475,6 +475,29 @@ fn what_a_machine_starts_with() {
     });
 }
 
+/// In the tests above, only CPU 0 ever sleeps until a reply comes. Here it's CPU 1. A reply may come before it
+/// sleeps, and then nobody has to wake it. So this waits for a reply many times.
+#[test]
+fn a_reply_wakes_the_cpu_that_asked() {
+    alone(|| {
+        const TIMES: u32 = 50;
+        let machine = machine();
+        let into = span(0, COMMAND_LEN);
+        let mut all = script().loaded(1);
+        for job in 2..2 + TIMES {
+            let next = (all.on(1).ask(5, Request::NextCommand { into })).ring();
+            all = next.wait(1).on(0).loaded(job).ended(job);
+        }
+        let first = machine.run(all.ended(1).end()).unwrap();
+        for _ in 0..TIMES {
+            let program = machine.run(script().end()).unwrap();
+            assert_eq!(program.wait().unwrap(), DONE);
+        }
+        assert_eq!(first.wait().unwrap(), DONE);
+        machine.shutdown(Duration::ZERO).unwrap();
+    });
+}
+
 /// It goes on, and nobody will ever read its output.
 #[test]
 fn a_program_that_nobody_waits_for() {
