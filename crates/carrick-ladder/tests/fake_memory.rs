@@ -4,19 +4,21 @@
 mod cx;
 #[path = "../kernel/memory_tests.rs"]
 mod memory_tests;
+#[path = "../kernel/shared_tests.rs"]
+mod shared_tests;
 #[path = "../kernel/space_tests.rs"]
 mod space_tests;
 
 use carrick_arch::{Access, Arch, KernelStack, PAGE, Pages, Trap, VaRange};
-use carrick_bare::Shared;
+use carrick_bare::{Meeting, Shared};
 use carrick_ladder::{
     alone::{alone, stops},
-    fake_cpu::{Fake, FakeCpu, Refuse, Setup, Step},
+    fake_cpu::{Fake, FakeCpu, Refuse, Setup, Step, at_look},
     one_each::{OwnSeat, own_errands},
 };
 use carrick_mem::{
-    About, Array, Bytes, Counted, Map, MapError, Mapped, Memory, NewMapping, NoMemory, Pool,
-    Pooled, Ref, Sys, Vacant,
+    About, AccessError, Array, Bytes, Counted, Map, MapError, Mapped, Memory, NewMapping, NoFork,
+    NoMemory, Pool, Pooled, Ref, Sys, Vacant,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::{Count, bytes_of};
@@ -25,13 +27,16 @@ use memory_tests::{free_frames, out};
 use space_tests::{Active, READ, RUN, Space, WRITE, map, protect, range, unmap, va};
 use std::{
     array,
+    cell::{Cell, RefCell},
     collections::BTreeSet,
     iter, mem,
+    ptr::null_mut,
+    rc::Rc,
     sync::{
         LazyLock,
         atomic::{
-            AtomicU32,
-            Ordering::{Relaxed, SeqCst},
+            AtomicPtr, AtomicU32,
+            Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
     },
     time::Instant,
@@ -51,6 +56,9 @@ fn on(cpus: u32, ram: u64, rounds: u32, test: impl Fn(&mut Cx) + Sync) {
         words: array::from_fn(|_| 0.into()),
         trap_stack: Default::default(),
     });
+    // Miri looks at the order of things, not at luck, and takes up to a minute or two for one round.
+    let rounds = if cfg!(miri) { rounds.min(3) } else { rounds };
+    let ram = if cfg!(miri) { ram.min(SMALL) } else { ram };
     SHARED.rounds.store(rounds, Relaxed);
     let setup = Setup {
         cpus,
@@ -79,7 +87,8 @@ mod rows {
 
     const RAM: u64 = 64 << 20;
     fn row(cx: &mut Cx, name: &str) {
-        let known = memory_tests::row(cx, name) || space_tests::row(cx, name);
+        let rows = [memory_tests::row, space_tests::row, shared_tests::row];
+        let known = rows.iter().any(|row| row(cx, name));
         assert!(known, "{name} isn't in these files");
         memory_tests::check(cx)
     }
@@ -113,6 +122,40 @@ mod rows {
         a_mapping_takes_anothers_place: 500;
         more_than_64_pages_go_in_turns: 3;
         ids_are_reused_safely: 1_000;
+        a_child_sees_what_was_there: 5;
+        both_write_and_neither_sees_it: 100;
+        each_step_costs_what_it_must: 5;
+        the_last_one_keeps_the_page: 100;
+        a_right_never_opens_a_shared_page: 100;
+        a_child_opens_what_it_never_touched: 40;
+        a_cut_mapping_forks_its_pages_once: 20;
+        a_fork_gives_back_every_frame: 50;
+        a_child_writes_from_a_page_it_never_touched: 20;
+        a_status_goes_into_a_shared_page: 100;
+        a_fork_beside_a_writer: 100;
+        two_forks_of_one_space: 100;
+        two_cpus_break_one_page: 100;
+        a_reader_never_sees_the_old_page: 100;
+        parent_and_child_write_at_once: 100;
+        a_copy_finds_what_another_cpu_has_mapped: 100;
+    }
+    #[test]
+    fn an_old_page_goes_after_the_flush() {
+        alone("rows::an_old_page_goes_after_the_flush", || {
+            on(3, RAM, 100, |cx| {
+                row(cx, "an_old_page_goes_after_the_flush")
+            })
+        })
+    }
+    /// The copy is slow. So a fork that gets the mappings before all bytes are there comes in between.
+    #[test]
+    fn a_fork_beside_a_copy() {
+        alone("rows::a_fork_beside_a_copy", || {
+            on(2, RAM, 100, |cx| {
+                FakeCpu::dawdle();
+                row(cx, "a_fork_beside_a_copy")
+            })
+        })
     }
     /// Those that the allocator must stop.
     macro_rules! controls { ($($name:ident: $why:expr;)*) => { $(
@@ -811,6 +854,273 @@ fn two_cut_mappings_need_no_memory() {
                     let left = byte(cx, &space, page).is_some();
                     assert_eq!(left, !(2..6).contains(&page), "page {page}")
                 }
+            }
+        })
+    })
+}
+/// Runs `test` again and again, and each time something else that it asks for is refused: first each frame, and then
+/// the heap has no spare piece of one size. `test` makes ready, calls the last function it gets just before the one
+/// that may fail, and says whether anything was refused. Returns how many frames were, and how many pieces.
+fn each_refused(
+    cx: &mut Cx,
+    test: impl Fn(&mut Cx, Refuse, &mut dyn FnMut(&mut Cx)) -> bool,
+) -> [usize; 2] {
+    // The last hoard's pieces may still be on their way back.
+    cx.drain();
+    let mut hoard = Hoard(Default::default());
+    // What is out, but for what the hoard has.
+    let others = |hoard: &Hoard| {
+        let [frames, pieces, _] = left();
+        let kept: usize = hoard.0.iter().map(Vec::len).sum();
+        (frames, pieces - kept as u64)
+    };
+    let mut until_none = |short| {
+        (0..)
+            .take_while(|&n| {
+                let before = others(&hoard);
+                let mut now = |cx: &mut Cx| hoard.leave(&mut cx.at, short);
+                let refused = test(cx, Refuse::Only(n), &mut now);
+                assert_eq!(finding(cx), Ok(()));
+                assert_eq!(others(&hoard), before, "something stayed behind, {short:?}");
+                refused
+            })
+            .count()
+    };
+    let frames = until_none(None);
+    let pieces = (0..7).map(|size| until_none(Some((size, 0))) - frames);
+    [frames, pieces.sum()]
+}
+/// There is no new space then, and the old one is as it was: it may write to each page, and no CPU has flushed.
+#[test]
+fn a_fork_without_memory_leaves_the_parent() {
+    alone("a_fork_without_memory_leaves_the_parent", || {
+        once(16 << 20, |cx| {
+            let [frames, pieces] = each_refused(cx, |cx, refuse, now| {
+                let space = ten_pages(cx);
+                unmap(cx, &space, pages(4, 1)).expect("room");
+                now(cx);
+                let flushes = Fake::counts()[Count::Flush as usize];
+                let (new, no) = refuse.during(|| space.duplicate(&mut cx.at, &cx.me));
+                if no {
+                    assert!(matches!(new, Err(NoFork::NoMemory)));
+                    for page in [0, 1, 2, 3, 5, 6, 7, 8, 9] {
+                        let at = pages(page, 1).start;
+                        let writes = shared_tests::dares(at, page as u8 + 1);
+                        assert!(writes, "the parent lost a right in page {page}")
+                    }
+                    assert_eq!(Fake::counts()[Count::Flush as usize], flushes)
+                } else {
+                    assert!(new.is_ok())
+                }
+                no
+            });
+            println!("{frames} frames and {pieces} sizes of pieces, each refused");
+            // The first page table, and where the set has its pages.
+            assert_eq!(frames, 2);
+            assert!(
+                pieces > 1,
+                "the space and its mappings are pieces of the heap"
+            )
+        })
+    })
+}
+/// Another CPU kills a thread while it forks a big space, at sixty places from the first page to the last. The fork ends
+/// within one turn, which is 64 pages. Nothing is left of the child, and no page counts it any more.
+#[test]
+fn a_kill_ends_a_fork_within_a_turn() {
+    static KILL: Meeting = Meeting::new("a kill comes in the middle of a fork");
+    static WHO: AtomicPtr<Word<Fake>> = AtomicPtr::new(null_mut());
+    const KILLS: u32 = if cfg!(miri) { 3 } else { 60 };
+    /// For each page four page tables, and its place in the set.
+    const TURN: u32 = 64 * 5;
+    alone("a_kill_ends_a_fork_within_a_turn", || {
+        on(2, 16 << 20, 0, |cx| {
+            if cx.cpu.0 == 1 {
+                let mut kill = KILL.comes(KILLS);
+                for _ in 0..KILLS {
+                    kill.wait();
+                    // SAFETY: a leaked one, stored before the other CPU came there.
+                    let who = unsafe { &*WHO.load(Acquire) };
+                    who.kill(&mut cx.at);
+                    kill.come()
+                }
+                return;
+            }
+            // Two long mappings, some that are shorter than a turn, and many without a page.
+            let parent = |cx: &mut Cx| {
+                let space = Active::own(cx);
+                let short = (0..40).map(|n| (1000 + 2 * n, 1));
+                for (first, len) in [(0, 300), (512, 300)].into_iter().chain(short) {
+                    map(cx, &space, Some(pages(first, 1).start), len, WRITE).expect("room");
+                }
+                for n in 0..500 {
+                    let reserved = NewMapping {
+                        at: Some(pages(2000 + 2 * n, 1).start),
+                        pages: Pages(1),
+                        rights: READ,
+                        what: Mapped::Reserved,
+                    };
+                    space.map(&mut cx.at, &cx.me, reserved).expect("room");
+                }
+                space
+            };
+            let space = parent(cx);
+            let (child, looks) = at_look(u32::MAX, || (), || shared_tests::fork(cx, &space));
+            drop((child, space));
+            cx.drain();
+
+            let kill = Rc::new(RefCell::new(KILL.stays(KILLS)));
+            let pieces = || Fake::counts()[Count::PieceOut as usize];
+            let by_then = Rc::new(Cell::new(0));
+            let mut most = 0;
+            for n in 0..KILLS {
+                let space = parent(cx);
+                let word = Box::leak(Box::new(Word::new(OwnSeat::default())));
+                WHO.store(word, Release);
+                // SAFETY: this thread's own. The one before is never used again.
+                cx.me = unsafe { Current::new(word) };
+                let (at, kill, then) = (looks / KILLS * n, kill.clone(), by_then.clone());
+                let stay = move || {
+                    then.set(pieces());
+                    kill.borrow_mut().stay()
+                };
+                let (new, all) = at_look(at, stay, || space.duplicate(&mut cx.at, &cx.me));
+                let more = all - at;
+                assert!(
+                    more <= TURN && matches!(new, Err(NoFork::Killed(_))),
+                    "a fork went on for {more} looks, after a kill at {at} of {looks}: {:?}",
+                    new.err()
+                );
+                most = most.max(more);
+                // Each mapping of the child is a piece of the heap.
+                let more = pieces() - by_then.get();
+                assert!(more <= 64, "a fork went on for {more} pieces of the heap");
+                // As a kernel does it before it goes back.
+                cx.drain();
+                let copies = Fake::counts()[Count::PageCopied as usize];
+                for page in [0, 299, 512, 811, 1000, 1078] {
+                    let at = pages(page, 1).start;
+                    shared_tests::write(cx, &space, at, 1).expect("it may be written");
+                }
+                let more = Fake::counts()[Count::PageCopied as usize] - copies;
+                assert_eq!(more, 0, "a page still counts a child that never was");
+                drop(space);
+                cx.drain();
+                nothing_is_out(cx, &format!("a kill at {at} of {looks}"))
+            }
+            println!("at most {most} looks of {looks} after a kill")
+        })
+    })
+}
+/// The page stays shared, and whoever could read it still can, without a fault.
+#[test]
+fn a_repair_without_memory_changes_nothing() {
+    alone("a_repair_without_memory_changes_nothing", || {
+        once(16 << 20, |cx| {
+            let refused = [false, true].map(|in_child| {
+                each_refused(cx, |cx, refuse, now| {
+                    let at = pages(3, 1).start;
+                    let parent = ten_pages(cx).leave();
+                    let child = shared_tests::fork(cx, &parent);
+                    let [writes, other] = if in_child {
+                        [&child, &parent]
+                    } else {
+                        [&parent, &child]
+                    };
+                    now(cx);
+                    let no = Active::with(cx, writes, |cx, space| {
+                        let there = shared_tests::glances(at);
+                        assert_eq!(there.is_none(), in_child);
+                        let wrote = refuse.during(|| shared_tests::write(cx, space, at, 77));
+                        let (wrote, no) = wrote;
+                        if no {
+                            assert!(matches!(wrote, Err(AccessError::NoMemory)));
+                            assert_eq!(shared_tests::glances(at), there, "a page went");
+                            assert_eq!(self::there(cx, space).len(), 10);
+                            shared_tests::write(cx, space, at, 77).expect("now there is memory");
+                        }
+                        assert_eq!(shared_tests::glances(at), Some(77));
+                        no
+                    });
+                    let all = Active::with(cx, other, |cx, space| there(cx, space).len());
+                    assert_eq!(all, 10, "somebody else's page went");
+                    no
+                })
+            });
+            // The parent needs a page. The child needs three page tables too, and a piece where they are listed.
+            assert_eq!(
+                refused,
+                [[1, 0], [4, 1]],
+                "frames and pieces that were refused"
+            );
+        })
+    })
+}
+/// A page with code in it is copied because somebody writes beside that. The copy runs the same code, and not what
+/// was in its frame before.
+#[test]
+fn a_copied_page_runs_its_own_code() {
+    alone("a_copied_page_runs_its_own_code", || {
+        once(SMALL, |cx| {
+            let rights = carrick_arch::Rights {
+                write: true,
+                execute: true,
+            };
+            let at = pages(0, 1).start;
+            let runs = |n: u64| (Trap::Syscall { imm: 0 }, n);
+            for n in 1..=20 {
+                let parent = Active::own(cx).leave();
+                let child = Active::with(cx, &parent, |cx, space| {
+                    map(cx, space, Some(at), 1, WRITE).expect("room");
+                    let mut code = bytes_of(&Step::Call([n, 0, 0]).words()).to_vec();
+                    space_tests::put(cx, space, at.get(), &mut code).expect("it may be written");
+                    protect(cx, space, pages(0, 1), Some(rights)).expect("it's mapped");
+                    shared_tests::fork(cx, space)
+                });
+                for space in [&child, &parent] {
+                    Active::with(cx, space, |cx, space| {
+                        shared_tests::write(cx, space, va(at.get() + 2000), 1).expect("it may");
+                        let (trap, regs) = space_tests::run(at);
+                        assert_eq!((trap, regs.call[0]), runs(n), "it runs other code")
+                    })
+                }
+                drop((parent, child));
+                cx.drain()
+            }
+        })
+    })
+}
+/// A child gets the right to run code that it has never touched. It has no entry for the page until it runs there, and
+/// no CPU may have the frame's old code by then.
+#[test]
+fn a_child_runs_code_that_it_never_touched() {
+    alone("a_child_runs_code_that_it_never_touched", || {
+        once(SMALL, |cx| {
+            let at = pages(0, 1).start;
+            for n in 1..=20 {
+                let parent = Active::own(cx).leave();
+                let child = Active::with(cx, &parent, |cx, space| {
+                    map(cx, space, Some(at), 1, WRITE).expect("room");
+                    let mut code = bytes_of(&Step::Call([n, 0, 0]).words()).to_vec();
+                    space_tests::put(cx, space, at.get(), &mut code).expect("it may be written");
+                    protect(cx, space, pages(0, 1), None).expect("it's mapped");
+                    shared_tests::fork(cx, space)
+                });
+                Active::with(cx, &child, |cx, space| {
+                    protect(cx, space, pages(0, 1), Some(RUN)).expect("it's mapped");
+                    let (trap, _) = space_tests::run(at);
+                    let Trap::PageFault { va, access } = trap else {
+                        panic!("{trap:?}, and a child has no entries at first")
+                    };
+                    space
+                        .resolve(&mut cx.at, &cx.me, va, access)
+                        .expect("it may be run");
+                    let (trap, regs) = space_tests::run(at);
+                    let was = (trap, regs.call[0]);
+                    assert_eq!(was, (Trap::Syscall { imm: 0 }, n), "it runs other code")
+                });
+                drop((parent, child));
+                cx.drain()
             }
         })
     })

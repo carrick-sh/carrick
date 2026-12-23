@@ -18,6 +18,7 @@ fn the_host_finds_each_count() {
         Count::Doorbell,
         Count::Reply,
         Count::Flush,
+        Count::PageCopied,
         Count::FrameOut,
         Count::FrameBack,
         Count::PieceOut,
@@ -34,5 +35,5 @@ fn the_host_finds_each_count() {
         assert_eq!(word(8 + 8 * number), number as u64 + 1, "{what:?}");
     }
     // What stands before the counters and after them is untouched.
-    assert_eq!((word(0), word(128)), (0, 0));
+    assert_eq!((word(0), word(8 + 8 * Count::ALL)), (0, 0));
 }
