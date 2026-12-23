@@ -139,7 +139,7 @@ fn linux_counts_records_as_we_do() {
 
             room.fill(PollFd {
                 fd: Fd::new(fd).unwrap().into(),
-                events: PollEvents::OUT,
+                events: PollEvent::OUT.into(),
                 revents: PollEvents::NONE,
             });
             let got = arg(at).polled(arg(count), Limit(most));

@@ -23,6 +23,7 @@ use std::{
 };
 
 type Flags = OpenFlags<Host>;
+type Flag = OpenFlag<Host>;
 const SET: u64 = size_of::<SignalSet>() as u64;
 
 /// Makes a call. The error is Linux's own number for it.
@@ -152,13 +153,13 @@ fn each_field_is_where_the_libc_crate_has_it() {
     places!(libc::timespec, TimeSpec::from(Duration::new(1, 2)), { tv_sec = 1, tv_nsec = 2, });
     places!(libc::rlimit64, Rlimit { soft: Limit(1), hard: Limit(2) }, { rlim_cur = 1, rlim_max = 2, });
     places!(libc::iovec, Iovec { base: one, len: two }, { iov_base = 1, iov_len = 2, });
-    places!(libc::stack_t, SigStack::new(one, SigStackFlags::DISABLE, three), {
+    places!(libc::stack_t, SigStack::new(one, SigStackFlag::DISABLE.into(), three), {
         ss_sp = 1, ss_flags = 2, ss_size = 3,
     });
     let asked = PollFd {
         fd: Fd::STDERR.into(),
-        events: PollEvents::IN,
-        revents: PollEvents::OUT,
+        events: PollEvent::IN.into(),
+        revents: PollEvent::OUT.into(),
     };
     places!(libc::pollfd, asked, { fd = 2, events = 1, revents = 4, });
     // The crate hides the other fields, because each signal has its own. `waitid` fills them in below.
@@ -255,20 +256,28 @@ fn a_limit_is_soft_and_hard() {
 
 #[test]
 fn a_pipe_takes_pieces_and_says_when_it_is_ready() {
-    let flags = Flags::DIRECT.with(Flags::NONBLOCK).with(Flags::CLOEXEC);
+    let flags = Flags::new(Access::Read)
+        .with(Flag::DIRECT)
+        .with(Flag::NONBLOCK)
+        .with(Flag::CLOEXEC);
     let bits = |flags: Flags| Answer::from(flags).register();
     let two: [FdWord; 2] = whole(|to| ask(host::SYS_PIPE2, [to, bits(flags)]));
     let [from, to] = two.map(|end| end.fd().expect("it's open").get());
 
     // How it is open. Whether it stays open in another program isn't part of that.
     let how = |fd: u32| ask(host::SYS_FCNTL, [fd.into(), libc::F_GETFL as u64]);
-    let open = Flags::DIRECT.with(Flags::NONBLOCK);
     // Only the end that is written to makes packets.
-    assert_eq!(how(from), Ok(bits(Flags::RDONLY.with(Flags::NONBLOCK))));
-    assert_eq!(how(to), Ok(bits(Flags::WRONLY.with(open))));
+    assert_eq!(
+        how(from),
+        Ok(bits(Flags::new(Access::Read).with(Flag::NONBLOCK)))
+    );
+    let open = Flags::new(Access::Write).with(Flag::DIRECT);
+    assert_eq!(how(to), Ok(bits(open.with(Flag::NONBLOCK))));
     let file = File::options().read(true).append(true).open("/dev/null");
     let null = file.expect("everybody's");
-    let open = Flags::RDWR.with(Flags::APPEND).with(Flags::LARGEFILE);
+    let open = Flags::new(Access::Both)
+        .with(Flag::APPEND)
+        .with(Flag::LARGEFILE);
     assert_eq!(how(null.as_raw_fd() as u32), Ok(bits(open)));
 
     let piece = |from: &'static [u8]| Iovec {
@@ -279,8 +288,8 @@ fn a_pipe_takes_pieces_and_says_when_it_is_ready() {
         let word = |fd| Cursor::new(bytes_of(&fd)).take::<FdWord>().unwrap();
         let entry = |fd| PollFd {
             fd,
-            events: PollEvents::IN.with(PollEvents::OUT),
-            revents: PollEvents::PRI,
+            events: PollEvent::IN.with(PollEvent::OUT),
+            revents: PollEvent::PRI.into(),
         };
         let mut all = [word(u32::MAX), word(fd), word(i32::MAX as u32)].map(entry);
         let mut now = TimeSpec::from(Duration::ZERO);
@@ -291,14 +300,14 @@ fn a_pipe_takes_pieces_and_says_when_it_is_ready() {
         .unwrap();
         // One that is no descriptor is left out, and one that isn't open is an answer.
         assert_eq!(all[0].revents, PollEvents::NONE);
-        assert_eq!(all[2].revents, PollEvents::NVAL);
+        assert_eq!(all[2].revents, PollEvent::NVAL.into());
         (count, all[1].revents)
     };
     assert_eq!(ready(from), (1, PollEvents::NONE));
-    assert_eq!(ready(to), (2, PollEvents::OUT));
+    assert_eq!(ready(to), (2, PollEvent::OUT.into()));
     let pieces = [piece(b"in three"), piece(b", "), piece(b"pieces")];
     assert_eq!(ask(host::SYS_WRITEV, [to.into(), at(&pieces), 3]), Ok(16));
-    assert_eq!(ready(from), (2, PollEvents::IN));
+    assert_eq!(ready(from), (2, PollEvent::IN.into()));
     // SAFETY: nobody else has it.
     let [mut from, _to] = [from, to].map(|end| unsafe { File::from_raw_fd(end as i32) });
     let mut text = [0; 32];
@@ -317,7 +326,7 @@ fn a_pipe_that_nobody_reads_says_so() {
         let closed = ask(host::SYS_CLOSE, [from.get().into()]);
         let mut one = PollFd {
             fd: to.into(),
-            events: PollEvents::OUT,
+            events: PollEvent::OUT.into(),
             revents: PollEvents::NONE,
         };
         let mut now = TimeSpec::from(Duration::ZERO);
@@ -325,7 +334,7 @@ fn a_pipe_that_nobody_reads_says_so() {
             host::SYS_PPOLL,
             [place(&mut one), 1, place(&mut now), 0, SET],
         );
-        let says = one.revents == PollEvents::OUT.with(PollEvents::ERR);
+        let says = one.revents == PollEvent::OUT.with(PollEvent::ERR);
         ((made, closed, ready, says) != (Ok(0), Ok(0), Ok(1), true)).into()
     });
     assert_eq!(code_of(as_we_say), 0);
@@ -336,7 +345,7 @@ fn a_pipe_that_nobody_reads_says_so() {
 fn an_action_is_the_kernels_own_record() {
     let signal = Signal::SIGUSR2;
     let number = u64::from(signal.get());
-    let flags = SigActionFlags::RESTART.with(SigActionFlags::RESTORER);
+    let flags = SigActionFlag::RESTART.with(SigActionFlag::RESTORER);
     let ours = SigAction {
         handler: word(0x1111),
         flags,
@@ -414,17 +423,17 @@ fn another_stack_has_a_place_and_a_length() {
         let [base, len] = [room.as_ptr().addr() as u64, 1 << 16].map(word);
         let ask = |new: &SigStack| ask(host::SYS_SIGALTSTACK, [at(new), 0]);
         let now = || whole::<SigStack>(|to| self::ask(host::SYS_SIGALTSTACK, [0, to]));
-        for flags in [SigStackFlags::NONE, SigStackFlags::AUTODISARM] {
+        for flags in [SigStackFlags::NONE, SigStackFlag::AUTODISARM.into()] {
             let ours = SigStack::new(base, flags, len);
             assert_eq!(ask(&ours), Ok(0));
             assert_eq!(now(), ours);
         }
         // Linux forgets the place then.
         assert_eq!(
-            ask(&SigStack::new(base, SigStackFlags::DISABLE, len)),
+            ask(&SigStack::new(base, SigStackFlag::DISABLE.into(), len)),
             Ok(0)
         );
-        let none = SigStack::new(Word::ZERO, SigStackFlags::DISABLE, Word::ZERO);
+        let none = SigStack::new(Word::ZERO, SigStackFlag::DISABLE.into(), Word::ZERO);
         assert_eq!(now(), none);
     })
     .join()

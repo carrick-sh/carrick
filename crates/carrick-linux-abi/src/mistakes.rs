@@ -26,6 +26,16 @@ carrick_wire::mistakes! {
     /// `writev` and `poll` take more records than Linux does.
     NoLimitToACount => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
         says "1001 descriptors at 0x1000"];
+    /// Whoever opens a file with access 3 may read it and write to it.
+    ThreeIsReadAndWrite => ["carrick-linux-abi a_file_is_open_for_reading_or_writing" says "3 is Neither"];
+    /// `F_SETFL` can't take `O_NONBLOCK` away any more.
+    AFlagStaysSet => ["carrick-linux-abi a_flag_is_set_or_not" says "without"];
+    /// `O_CLOEXEC` gets lost, and nobody hears of it.
+    HalfOfTheOpenFlags => ["carrick-linux-abi a_flag_is_set_or_not" says "0x80000"];
+    /// `poll` says that whatever was asked for is ready.
+    OnlyAddsThemAll => ["carrick-linux-abi a_record_has_a_flag_or_not" says "only"];
+    /// A stack for signals that is disabled and in use at the same time.
+    DisabledAndOnIt => ["carrick-linux-abi a_stack_is_wanted_or_not" says "flags 0x3"];
     /// A parent that asks how its child ended hears that signal 7 killed it, and not that its code was 7.
     ACodeLooksLikeASignal => ["carrick-linux-abi a_parent_hears_how_its_child_ended" says "after code"];
 }

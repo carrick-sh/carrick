@@ -145,32 +145,49 @@ mod libcs {
     /// A flag has no number that anybody can read, but it has bytes.
     #[test]
     fn every_flag() {
-        type Open = OpenFlags<Host>;
+        for (name, ours, theirs) in same! { Access: Read O_RDONLY, Write O_WRONLY, Both O_RDWR, } {
+            let how = Answer::from(OpenFlags::<Host>::new(ours));
+            assert_eq!(how.register(), theirs as u64, "{name}");
+        }
+        type Open = OpenFlag<Host>;
         for (name, ours, theirs) in same! { Open:
-            RDONLY O_RDONLY, WRONLY O_WRONLY, RDWR O_RDWR, APPEND O_APPEND, NONBLOCK O_NONBLOCK,
-            DIRECT O_DIRECT, CLOEXEC O_CLOEXEC,
+            APPEND O_APPEND, NONBLOCK O_NONBLOCK, DIRECT O_DIRECT, CLOEXEC O_CLOEXEC,
         } {
-            assert_eq!(Answer::from(ours).register(), theirs as u64, "{name}");
+            // The access that is 0.
+            let how = Answer::from(OpenFlags::new(Access::Read).with(ours));
+            assert_eq!(how.register(), theirs as u64, "{name}");
         }
         // For a 64-bit program the crate says 0, because a C library needn't ask for it. `tests/records.rs` asks
         // Linux what LARGEFILE is.
-        for (name, ours, theirs) in same! { PollEvents:
+        for (name, ours, theirs) in same! { PollEvent:
             IN POLLIN, PRI POLLPRI, OUT POLLOUT, ERR POLLERR, HUP POLLHUP, NVAL POLLNVAL,
             RDNORM POLLRDNORM, RDBAND POLLRDBAND, WRNORM POLLWRNORM, WRBAND POLLWRBAND,
             RDHUP POLLRDHUP,
         } {
-            assert_eq!(bytes_of(&ours), bytes_of(&(theirs as u16)), "{name}");
+            assert_eq!(
+                bytes_of(&PollEvents::from(ours)),
+                bytes_of(&(theirs as u16)),
+                "{name}"
+            );
         }
-        for (name, ours, theirs) in same! { SigActionFlags:
+        for (name, ours, theirs) in same! { SigActionFlag:
             NOCLDSTOP SA_NOCLDSTOP, NOCLDWAIT SA_NOCLDWAIT, SIGINFO SA_SIGINFO, ONSTACK SA_ONSTACK,
             RESTART SA_RESTART, NODEFER SA_NODEFER, RESETHAND SA_RESETHAND,
         } {
-            assert_eq!(bytes_of(&ours), bytes_of(&(theirs as u32 as u64)), "{name}");
+            assert_eq!(
+                bytes_of(&SigActionFlags::from(ours)),
+                bytes_of(&(theirs as u32 as u64)),
+                "{name}"
+            );
         }
-        for (name, ours, theirs) in same! { SigStackFlags:
+        for (name, ours, theirs) in same! { SigStackFlag:
             ONSTACK SS_ONSTACK, DISABLE SS_DISABLE,
         } {
-            assert_eq!(bytes_of(&ours), bytes_of(&(theirs as u32)), "{name}");
+            assert_eq!(
+                bytes_of(&SigStackFlags::from(ours)),
+                bytes_of(&(theirs as u32)),
+                "{name}"
+            );
         }
         for (name, ours, theirs) in same! { SigAction: DEFAULT SIG_DFL, IGNORE SIG_IGN, } {
             assert_eq!(ours.get(), theirs as u64, "{name}");

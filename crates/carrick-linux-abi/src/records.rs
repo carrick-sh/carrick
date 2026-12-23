@@ -4,28 +4,52 @@
 //! value of, and a call makes something else of them.
 use crate::{FdWord, FromArg, Pid, Signal, SignalSet, Status, call::only_here::OnlyHere};
 use carrick_arch::UserVa;
-use carrick_wire::{Record, low_half, record, wrong};
+use carrick_wire::{Record, check, low_half, record, wrong};
 use core::{ffi::CStr, time::Duration};
 
-/// Records in which each bit says something.
+/// Records in which each bit says something, and a type of its own for one bit. Whoever asks for a flag asks for one, so
+/// there are no two ways to read the answer. And [`NONE`](PollEvents::NONE) is no flag: whether it's set has no answer.
 macro_rules! flags {
-    ($($(#[$about:meta])* pub struct $name:ident($bits:ty) {
+    ($($(#[$about:meta])* pub struct $set:ident($bits:ty) of $one:ident {
         $($(#[$what:meta])* $flag:ident = $value:literal,)+
     })+) => {$(
-        record! { $(#[$about])* pub struct $name($bits); }
-        impl $name {
-            pub const NONE: $name = $name(0);
-            $($(#[$what])* pub const $flag: $name = $name($value);)+
-            /// Whether all of these are set.
-            pub const fn has(self, all: $name) -> bool {
-                self.0 & all.0 == all.0
+        record! { $(#[$about])* pub struct $set($bits); }
+        #[doc = concat!("One bit of a [`", stringify!($set), "`].")]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct $one($bits);
+        impl $one {
+            $($(#[$what])* pub const $flag: $one = $one::bit($value);)+
+            const fn bit(bit: $bits) -> $one {
+                check(bit.is_power_of_two(), "a flag is one bit");
+                $one(bit)
             }
-            pub const fn with(self, more: $name) -> $name {
-                $name(self.0 | more.0)
+            pub const fn with(self, another: $one) -> $set {
+                $set(self.0 | another.0)
+            }
+        }
+        impl From<$one> for $set {
+            fn from(one: $one) -> $set {
+                $set(one.0)
+            }
+        }
+        impl $set {
+            pub const NONE: $set = $set(0);
+            /// Every one that has a name here.
+            pub const ALL: $set = $set(0 $(| $one::$flag.0)+);
+            pub const fn has(self, flag: $one) -> bool {
+                self.0 & flag.0 != 0
+            }
+            #[must_use]
+            pub const fn with(self, flag: $one) -> $set {
+                $set(self.0 | flag.0)
             }
             /// Those that are in both.
-            pub const fn only(self, these: $name) -> $name {
-                $name(self.0 & these.0)
+            #[must_use]
+            pub fn only(self, these: $set) -> $set {
+                if wrong!(OnlyAddsThemAll) {
+                    return $set(self.0 | these.0);
+                }
+                $set(self.0 & these.0)
             }
         }
     )+};
@@ -100,7 +124,7 @@ record! {
 }
 flags! {
     /// poll(2) has them.
-    pub struct PollEvents(u16) {
+    pub struct PollEvents(u16) of PollEvent {
         IN = 1,
         PRI = 2,
         OUT = 4,
@@ -141,7 +165,7 @@ record! {
 record! {
     /// Which file on its device.
     pub struct Inode(pub u64);
-    /// What kind of file it is, and who may do what: inode(7).
+    /// What kind of file it is, and who may do what: inode(7). The kind is a number in four of the bits, and no flags.
     pub struct Mode(pub u32);
     /// How many names a file has.
     pub struct Links(pub u32);
@@ -316,7 +340,7 @@ record! {
 }
 flags! {
     /// sigaction(2) has them.
-    pub struct SigActionFlags(u64) {
+    pub struct SigActionFlags(u64) of SigActionFlag {
         NOCLDSTOP = 1,
         NOCLDWAIT = 2,
         SIGINFO = 4,
@@ -327,7 +351,7 @@ flags! {
         RESETHAND = 0x8000_0000,
     }
     /// sigaltstack(2) has them.
-    pub struct SigStackFlags(u32) {
+    pub struct SigStackFlags(u32) of SigStackFlag {
         ONSTACK = 1,
         DISABLE = 2,
         AUTODISARM = 0x8000_0000,
@@ -336,6 +360,20 @@ flags! {
 impl SigAction {
     pub const DEFAULT: Word = Word(0);
     pub const IGNORE: Word = Word(1);
+}
+impl SigStackFlags {
+    /// Whether a program wants to have no other stack from now on. `None` is EINVAL.
+    ///
+    /// But for `AUTODISARM` this is a number and not a set: 0 and `ONSTACK` both mean that it wants one, `DISABLE` that it
+    /// doesn't, and nothing else means anything, both of them together included.
+    pub fn disables(self) -> Option<bool> {
+        match self.0 & !SigStackFlag::AUTODISARM.0 {
+            0 | 1 => Some(false),
+            2 => Some(true),
+            3 if wrong!(DisabledAndOnIt) => Some(true),
+            _ => None,
+        }
+    }
 }
 impl SigStack {
     pub const fn new(base: Word, flags: SigStackFlags, len: Word) -> SigStack {

@@ -3,8 +3,8 @@
 use carrick_arch::{UserRegs, UserVa};
 use carrick_guest_linux::{Arg, LinuxRegs, pieces_of_writev};
 use carrick_linux_abi::{
-    Aarch64, Answer, Call, Errno, Fd, Iovec, Limit, OpenFlags, Pid, PollFd, Rlimit, Signal,
-    SignalSet, Tid, Whom, Word, WriteCount, X86_64, aarch64, x86_64,
+    Aarch64, Access, Answer, Call, Errno, Fd, Iovec, Limit, OpenFlag, OpenFlags, Pid, PollFd,
+    Rlimit, Signal, SignalSet, Tid, Whom, Word, WriteCount, X86_64, aarch64, x86_64,
 };
 use carrick_mem::UserRange;
 use carrick_wire::{Cursor, Record, bytes_of};
@@ -156,11 +156,15 @@ fn an_answer_changes_one_register() {
         (some.into(), 0x40_0000),
         (last.into(), 0x7fff_ffff_efff),
         (
-            OpenFlags::<X86_64>::DIRECT.with(OpenFlags::WRONLY).into(),
+            OpenFlags::<X86_64>::new(Access::Write)
+                .with(OpenFlag::DIRECT)
+                .into(),
             0o40001,
         ),
         (
-            OpenFlags::<Aarch64>::DIRECT.with(OpenFlags::WRONLY).into(),
+            OpenFlags::<Aarch64>::new(Access::Write)
+                .with(OpenFlag::DIRECT)
+                .into(),
             0o200001,
         ),
     ];
