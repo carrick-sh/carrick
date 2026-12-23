@@ -1153,7 +1153,7 @@ struct Job<S: Sys> { id: JobId, now: Locked<Now<S>, ObjectL, S>, /* its nodes */
 impl<S: Sys> Kernel<S> { pub(crate) fn end_all(&self, at: &mut At<'_, Top>); }       // `Stop`
 pub(crate) fn give_way<A: Arch>(at: &mut At<'_, Top>);                               // D4.6
 // in `carrick`
-impl Running { pub fn kill(&self) -> Result<(), Error>; }                            // returns once the kernel has been told
+impl Running { pub fn kill(&self) -> Result<(), Error>; }                            // returns once the kernel has done it
 ```
 
 The control thread takes commands, and never waits for a file or a program. Its buffer has 64 KiB, from `keep_zeroed`. It copies the payload out and asks for the next command before it acts on this one. A program loads itself on its own first thread.
@@ -1173,6 +1173,7 @@ A job is an object, not a thread. Every step is a grant:
 - **`Stop`** ends every program, waits for every report, and halts with `DONE`. First it closes the counter that gives each new thread its number, so nothing starts any more. Then it walks the list of all processes. A process that is there and has no thread yet can't get one: `join` refuses. A program may hear that its child was `Killed` a moment before it is ended itself.
 - **A command that makes no sense stops the kernel,** because only a broken host sends one. A `Kill` for a job that has ended is no mistake.
 - **A busy machine still takes commands:** D4.6, `give_way`.
+- **A kill is done once the kernel asks for its next command,** and `Running::kill` waits for that. From then on the program can't end by itself any more, whatever the host does. 1.4 needs this: after a kill, nobody waits for a reader, and the kernel hears `Closed`. If it heard that before the kill, the program could leave because of it. That happened to 44 of 900.
 
 *Tests,* in `carrick-ladder/tests/jobs.rs`, on the fake CPU with 1.3b's host. At the end the kernel looks itself whether every program, job, slot and stream's number is back, and the host whether every frame, object and kernel stack is:
 
@@ -1184,6 +1185,7 @@ A job is an object, not a thread. Every step is a grant:
 | `a_command_gets_a_cpu`. One CPU, and programs that only compute. A kill for one that runs, one that is ready and one that sleeps | `ProgramKeepsItsCpu`, `CommandsWaitTheirTurn`, `KilledWaitsItsTurn`, `KilledSleeperWaitsItsTurn` |
 | `a_command_comes_in_the_middle_of_a_call` | `CallsTakeTheInterrupt` |
 | `an_interrupt_for_nobody_is_no_switch`, and `a_switch_for_three_passes` of the toy's token. `==`, on one CPU | `GivesWayToNobody`, `GivesWayForNothing` |
+| `a_kill_is_done_once_the_kernel_asks_again` | `AsksBeforeTheKill` |
 | `a_kill_for_a_finished_job_is_no_mistake`, at three moments | `FinishedJobIsAMistake` |
 | `two_programs_that_end_at_once_are_both_reported` | `SecondReportIsLost` |
 | `the_same_offer_twice_is_one_stream` | `SameOfferOpensTwice` |
@@ -1199,7 +1201,7 @@ A job is an object, not a thread. Every step is a grant:
 
 *Under Miri,* as in 1.3b: `a_killed_writer_leaves_its_room`, `two_programs_that_end_at_once_are_both_reported`, `stop_ends_everything_and_halts`, `a_stop_beside_a_launch` and `kills_at_any_time`, that one with 4 programs.
 
-*On real CPUs,* in `line.rs`: `a_kill_ends_any_program` and `a_stop_ends_every_program`, with one that sleeps, one that prints for ever and one on each CPU that computes; `a_kill_for_a_program_that_is_over` (`KillsWhatIsOver`); `a_kill_ends_the_grace` (`NoKillInTheGrace`).
+*On real CPUs,* in `line.rs`: `a_kill_ends_any_program` and `a_stop_ends_every_program`, with one that sleeps, one that prints for ever and one on each CPU that computes; `a_kill_for_a_program_that_is_over` (`KillsWhatIsOver`); `a_kill_ends_the_grace` (`NoKillInTheGrace`). *In `carrick`,* without a machine: `a_kill_returns_once_it_is_done` (`KillReturnsTooEarly`).
 
 ## 1.4 `carrick`, the host library (A)
 

@@ -31,6 +31,9 @@ carrick_wire::mistakes! {
     CloseOvertakesSend => ["carrick jobs::tests::a_close_waits_for_the_bytes" says "it was closed before its bytes came"];
     /// A program is over, and so is its machine. To kill it, the host waits for the kernel all the same.
     KillsWhatIsOver => ["carrick-ladder a_kill_for_a_program_that_is_over" says "it's over already"];
+    /// The kernel has got the kill, and may not have carried it out yet.
+    KillReturnsTooEarly => ["carrick jobs::tests::a_kill_returns_once_it_is_done"
+        says "the kernel hasn't carried it out yet"];
     /// The machine is to stop, and its programs may go on for a while. Nobody can end them sooner.
     NoKillInTheGrace => ["carrick-ladder a_kill_ends_the_grace" says "it can still be killed"];
     /// A kernel that never asks for a program keeps the embedder for ever.

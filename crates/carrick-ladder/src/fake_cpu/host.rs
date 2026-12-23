@@ -14,7 +14,10 @@ use carrick_wire::{
 };
 use std::{
     collections::VecDeque,
-    sync::atomic::Ordering::{Acquire, Release},
+    sync::{
+        MutexGuard,
+        atomic::Ordering::{Acquire, Release},
+    },
 };
 
 /// The test's end of a machine that runs a kernel. There is one, so a ring has one sender.
@@ -75,17 +78,21 @@ impl Host {
         self.take(|request| !matches!(request, Request::NextCommand { .. }))
     }
     fn take(&mut self, wanted: fn(&Request) -> bool) -> Option<Asked> {
+        let (mut power, first) = self.find(wanted)?;
+        power.inbox.asked.remove(first)
+    }
+    fn find(&self, wanted: fn(&Request) -> bool) -> Option<(MutexGuard<'_, Power>, usize)> {
         let first = |power: &Power| {
             let mut asked = power.inbox.asked.iter();
             asked.position(|asked| wanted(&asked.request))
         };
-        let mut power = self.machine.wait_while(|power| {
+        let power = self.machine.wait_while(|power| {
             first(power).is_none()
                 && power.halted.is_empty()
                 && !self.machine.waits_for_a_host(power)
         });
         let first = first(&power)?;
-        power.inbox.asked.remove(first)
+        Some((power, first))
     }
     pub fn answer(&mut self, asked: Asked, reply: Reply) {
         let Asked { cpu, slot, .. } = asked;
@@ -96,6 +103,12 @@ impl Host {
                 self.machine.interrupt(one)
             }
         }
+    }
+    /// Waits until the kernel wants a command, which it doesn't get yet. False as for [`command`](Host::command).
+    #[must_use]
+    pub fn wants_command(&self) -> bool {
+        let question = self.find(|request| matches!(request, Request::NextCommand { .. }));
+        question.is_some()
     }
     /// Once the kernel wants a command. False if it sleeps, and doesn't want one before the host has answered
     /// something else.

@@ -148,6 +148,10 @@ carrick_wire::mistakes! {
     /// Nobody waits for the host then, and that looks like the end of the machine.
     AsksOnlyAfter => ["carrick-ladder a_stuck_load_can_be_killed"
         says "LEAVE: the machine is over, and a program isn't"];
+    /// The control thread asks for the next command, and carries out a kill only when that one comes. So the host
+    /// takes no more of the program's output, and the program ends because of that.
+    AsksBeforeTheKill => ["carrick-ladder a_kill_is_done_once_the_kernel_asks_again"
+        says "the kernel wants the next command, and hasn't killed it yet"];
     /// A program is killed while it loads, and the host hears what the personality has made of that.
     LoadHidesTheKill => ["carrick-ladder a_stuck_load_can_be_killed" says "NotStarted(BadProgram)"];
     /// There is no memory for a stream, and its number is lost.

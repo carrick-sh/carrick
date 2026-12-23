@@ -31,20 +31,30 @@ pub(crate) fn control<S: Sys>(
     let words = must(words.ok(), "no memory for the first command");
     let (buffer, into) = shared::<S>(words);
     requests.ask_for_command(at, into);
+    let mut forgotten = None;
     loop {
         let len = wait(at, me, &requests.commands, ());
+        if let Some(job) = forgotten.take() {
+            Job::kill(at, kernel, job)
+        }
         let (verb, command, payload) = read(at, &buffer, len);
         if verb == Verb::Stop {
             return kernel.end_all(at);
+        }
+        if verb == Verb::Kill {
+            // Before the next question: that tells the host that it's done.
+            if wrong!(AsksBeforeTheKill) {
+                forgotten = Some(command.job)
+            } else {
+                Job::kill(at, kernel, command.job)
+            }
         }
         // We have a copy of all that this one says, so the next one may come.
         let late = verb == Verb::Launch && wrong!(AsksOnlyAfter);
         if !late {
             requests.ask_for_command(at, into)
         }
-        if verb == Verb::Kill {
-            Job::kill(at, kernel, command.job)
-        } else {
+        if verb == Verb::Launch {
             launch(at, me, kernel, &command, payload)
         }
         if late {

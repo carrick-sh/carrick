@@ -11,15 +11,15 @@ use carrick_ladder::{
     hoard::{ENOUGH, Hoard, SIZES},
     hosted::{
         CODE, DONE, Dice, EXITED, HERE, LEAVE, PAGE, Slow, THERE, WAIT, boot, boot_with, code,
-        kill, launch, launch_as, only_one_is_at, page, sorted, stop, stop_beside, took, write,
-        writers,
+        kill, launch, launch_as, only_one_is_at, page, refused, sorted, stop, stop_beside, took,
+        write, writers,
     },
     toy::{PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
 };
 use carrick_mem::{Bytes, Sys};
 use carrick_sync::{At, Top};
 use carrick_wire::{
-    Count, Cursor, End, How, News, Offer, PersonalityName, Request, StartError, bytes_of,
+    Count, Cursor, End, HostError, How, News, Offer, PersonalityName, Request, StartError, bytes_of,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -327,6 +327,35 @@ fn a_switch_for_three_passes() {
         let few = switches(99);
         let more = switches(99 + 9_999) - few;
         assert_eq!(more, 6_666, "switches for 2 * 9,999 passes");
+        stop(host)
+    })
+}
+/// The host takes no more output once the kernel has asked again, and a program that hears of that leaves by itself.
+/// This one never does, because it has been killed before.
+#[test]
+fn a_kill_is_done_once_the_kernel_asks_again() {
+    const JOBS: u32 = if cfg!(miri) { 2 } else { 100 };
+    alone("a_kill_is_done_once_the_kernel_asks_again", || {
+        let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
+        let until_it_fails = Step::Until {
+            back: 1,
+            n: Refusal::NoOutput as u64,
+        };
+        let code = code(&[write(CODE, 1000), until_it_fails, LEAVE]);
+        for job in 1..=JOBS {
+            launch(&mut host, job, [0, 1, 0], &code);
+            let mut sends = slow.keep(&mut host, |_, asked| matches!(asked, Request::Send { .. }));
+            kill(&mut host, job);
+            assert!(host.wants_command(), "a kill waits for nobody");
+            let send = sends.pop().expect("it writes");
+            host.answer(send, refused(HostError::Closed));
+            serve(&mut host, &mut slow);
+            assert_eq!(
+                slow.news.pop(),
+                Some((job, KILLED)),
+                "the kernel wants the next command, and hasn't killed it yet"
+            );
+        }
         stop(host)
     })
 }

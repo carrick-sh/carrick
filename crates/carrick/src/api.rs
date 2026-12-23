@@ -261,8 +261,8 @@ impl Running {
     }
     /// Ends the program, wherever it is, but not what it has started. If it's over already, nothing happens.
     ///
-    /// Returns once the kernel has been told, and [`wait`](Running::wait) says what became of it: it may have
-    /// ended by itself just before that. Its output up to then still comes.
+    /// Returns once the kernel has done it, and [`wait`](Running::wait) says what became of the program: it may
+    /// have ended by itself just before that. Its output up to then still comes.
     pub fn kill(&self) -> Result<(), Error> {
         self.board.kill(self.job)
     }
