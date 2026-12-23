@@ -344,7 +344,7 @@ mod tests {
         let (tell, hears) = std::sync::mpsc::channel();
         let lending = Lending::with(Arc::new(move |why| tell.send(why).unwrap()));
         let (file, _reader) = lent();
-        let (none, reply) = (lending.kernel.no_bytes(), lending.kernel.reply_to(1));
+        let (none, reply) = lending.kernel.no_bytes(1).once();
         lending.lender.desk.send(file.clone(), none, reply);
         lending.send(&file, 2, b"behind it");
         let why = hears.recv_timeout(Duration::from_secs(20));

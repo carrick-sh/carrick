@@ -4,7 +4,7 @@
 //! program writes has a lock of its own.
 use crate::{
     Error, Kept, LaunchSpec, Lent, Stdio,
-    link::{Bad, GuestBuf, ReplyTo},
+    link::{Bad, Batch, GuestBuf, ReplyTo},
     lock,
     question::{Ended, Question},
     reactor::{Known, Near, Reactor, Wake, Woken, refused},
@@ -19,8 +19,9 @@ use std::{
     collections::BTreeMap,
     convert::Infallible,
     fs::File,
-    io::{self, PipeReader},
+    io::{self, PipeReader, PipeWriter},
     mem::{replace, take},
+    os::fd::OwnedFd,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
     thread::{self, JoinHandle},
@@ -128,10 +129,15 @@ pub(crate) enum Way {
     Lent(Arc<Desk>, Arc<File>),
 }
 impl Way {
-    pub fn send(self, from: GuestBuf, reply: ReplyTo) {
+    pub fn send(self, batch: Batch) {
         match self {
-            Way::Pipe(reactor, to) => reactor.send(to, from, reply),
-            Way::Lent(desk, to) => desk.send(to, from, reply),
+            Way::Pipe(reactor, to) => reactor.send(to, batch),
+            Way::Lent(desk, to) => {
+                // If it took more, that write could hang, and nobody would hear of what has gone. Perhaps those were a
+                // program's last words, and the kernel waits with its end until it does.
+                let (from, reply) = batch.once();
+                desk.send(to, from, reply)
+            }
         }
     }
     pub fn close(self, reply: ReplyTo) {
@@ -146,7 +152,7 @@ pub(crate) enum Sent<'a> {
     /// They have been taken, or never will be.
     Here(Reply, Sending<'a>),
     /// Somebody else answers.
-    There(Way, GuestBuf),
+    There(Way),
 }
 /// Where one output of a program goes. What is slow about it is done, and nobody has it yet.
 enum Fresh {
@@ -548,6 +554,10 @@ impl Now {
                     *theirs = Theirs::Pipe(Some(reader), near.known.clone());
                     To::Thread(Way::Pipe(self.reactor(alarm)?, Arc::new(near)))
                 }
+                Fresh::Lent(_, file) if wrong!(OurOutputIsAPipe) => {
+                    let near = Arc::new(Near::from(PipeWriter::from(OwnedFd::from(file))));
+                    To::Thread(Way::Pipe(self.reactor(alarm)?, near))
+                }
                 Fresh::Lent(lent, file) => {
                     let desk = self.lenders.desk(lent, alarm).map_err(Error::Host)?;
                     To::Thread(Way::Lent(desk, Arc::new(file)))
@@ -680,11 +690,11 @@ impl Board {
     }
     /// Copies up to [`MOST_BYTES`](carrick_wire::MOST_BYTES), and only a `Close` of this stream has to wait for
     /// that. The answer goes out before the [`Sending`] does.
-    pub fn send(&self, stream: StreamId, from: GuestBuf) -> Result<Sent<'_>, String> {
+    pub fn send(&self, stream: StreamId, from: &GuestBuf) -> Result<Sent<'_>, String> {
         let mut now = self.now();
         let sink = now.stream(stream)?;
         let pipe = match &sink.to {
-            To::Thread(way) => return Ok(Sent::There(way.clone(), from)),
+            To::Thread(way) => return Ok(Sent::There(way.clone())),
             To::Memory(pipe) => pipe.upgrade(),
         };
         sink.sending = sink.sending.saturating_add(1);
@@ -693,7 +703,7 @@ impl Board {
             board: self,
             stream,
         };
-        let reply = pipe.map_or(refused(HostError::Closed), |pipe| pipe.send(&from));
+        let reply = pipe.map_or(refused(HostError::Closed), |pipe| pipe.send(from));
         Ok(Sent::Here(reply, sending))
     }
     pub fn report(&self, job: JobId, news: News) -> Result<Reply, String> {
@@ -754,7 +764,7 @@ impl Board {
             }
         };
         let kernel = crate::link::fake::Kernel::new();
-        way.send(kernel.no_bytes(), kernel.reply_to(1));
+        way.send(kernel.no_bytes(1));
     }
     /// Lets go of the kernel's question without a word.
     pub fn drop_the_question(&self) {
@@ -1025,15 +1035,12 @@ mod tests {
     /// first one, and to slot 4 for the second.
     fn full(board: &Board, kernel: &Kernel, job: JobId) -> (Arc<Known>, PipeReader) {
         let (first, second) = (2 * job.0 - 1, 2 * job.0);
-        let at = |slot: u32| u64::from(slot) << 20;
         let (near, reader) = Near::new().unwrap();
         let known = near.known.clone();
         let way = Way::Pipe(board.now().reactor(&board.alarm).unwrap(), Arc::new(near));
-        let much = kernel.bytes(at(first), &[b'x'; 1 << 20]);
-        way.clone().send(much, kernel.reply_to(first));
+        way.clone().send(kernel.sends(first, &[b'x'; 1 << 20]));
         assert!(matches!(kernel.hears(), (slot, 1.., None) if slot == first));
-        let more = kernel.bytes(at(second), b"it waits");
-        way.clone().send(more, kernel.reply_to(second));
+        way.clone().send(kernel.sends(second, b"it waits"));
         let sink = Sink {
             job,
             to: To::Thread(way),
@@ -1157,7 +1164,7 @@ mod tests {
             let ram = GuestRam::new(RAM_BASE, 2 << 20).unwrap();
             let (at, len) = (RAM_BASE, MOST_BYTES);
             let from = GuestBuf::of(Arc::new(ram), Span { at, len });
-            let Sent::Here(reply, _sending) = board.send(stream, from).unwrap() else {
+            let Sent::Here(reply, _sending) = board.send(stream, &from).unwrap() else {
                 panic!("nobody else writes it")
             };
             its.store(true, Relaxed);
@@ -1198,8 +1205,7 @@ mod tests {
         // It waits with its first answer, so it comes to the second only after that.
         let first = kernel.holds_up_answers();
         for (slot, says) in [(1, b"it "), (2, b"ok?")] {
-            let from = kernel.bytes(u64::from(slot) << 20, says);
-            reactor.send(near.clone(), from, kernel.reply_to(slot));
+            reactor.send(near.clone(), kernel.sends(slot, says));
         }
         drop(reactor);
         let hears = Waits::new(&board, move |board| {

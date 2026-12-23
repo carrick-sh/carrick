@@ -507,7 +507,7 @@ fn write_words(to: Frame, steps: &[[u64; 3]]) {
 }
 
 /// Also if a CPU only waits for a flush somewhere else. Until then, whoever has found nothing there does so
-/// again.
+/// again. Another CPU does so until it has had a barrier of its own.
 #[test]
 fn a_new_page_is_there_once_it_is_published() {
     alone("a_new_page_is_there_once_it_is_published", || {
@@ -540,6 +540,10 @@ fn a_new_page_is_there_once_it_is_published() {
                     }
                 }
                 both.wait();
+                if cpu == CpuId(1) {
+                    assert_eq!(load(here), Err(Refused), "CPU 1 has had no barrier");
+                    space.activate()
+                }
                 assert_eq!(load(here), Ok(0), "CPU {} finds nothing", cpu.0);
                 both.wait();
             }

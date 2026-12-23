@@ -228,8 +228,10 @@ name = "carrick-mem"
 version = "0.0.0"
 dependencies = [
  "carrick-arch",
+ "carrick-model",
  "carrick-sync",
  "carrick-wire",
+ "loom",
 ]
 
 [[package]]
@@ -274,6 +276,7 @@ dependencies = [
 name = "carrick-wire"
 version = "0.0.0"
 dependencies = [
+ "carrick-bare",
  "carrick-model",
  "loom",
 ]

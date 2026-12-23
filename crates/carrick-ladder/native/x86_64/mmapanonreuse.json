@@ -1,0 +1,16 @@
+{
+  "program": "mmapanonreuse",
+  "arch": "x86_64",
+  "program_sha256": "02e5715fe0636d9c76d7e930c339d7582df55bb0c0093e221915461c1764f0d6",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 20,
+  "stdout_sha256": "84ae1d79f856343d720362c22afd3ad2ccc46d854fc50d7646d2b7f5040989e3",
+  "stdout": "mmapanonreuse=CLEAN\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

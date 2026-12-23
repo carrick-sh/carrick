@@ -1,5 +1,5 @@
 //! `carrick-mem` on a real CPU, before there is a kernel, and what needs no more than that: how a Linux program
-//! gets into its space. `tests/memory.rs` starts it.
+//! gets into its space. `tests/{memory,space,code,load}.rs` start it.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(target_os = "none")]
@@ -10,6 +10,8 @@ mod cx;
 mod load_tests;
 #[cfg(target_os = "none")]
 mod memory_tests;
+#[cfg(target_os = "none")]
+mod shared_tests;
 #[cfg(target_os = "none")]
 mod space_tests;
 #[cfg(target_os = "none")]

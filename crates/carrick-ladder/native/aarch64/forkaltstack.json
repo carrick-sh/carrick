@@ -1,0 +1,16 @@
+{
+  "program": "forkaltstack",
+  "arch": "aarch64",
+  "program_sha256": "297dbfbfa8bbe6a6996ecdd29ea5a3833e9938829d757b236f3343ef03881e3b",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 79,
+  "stdout_sha256": "22d124f970c53b94c4d967aeb482b5647cd97a9fd4bd85cfb235f1d7c85ec3bf",
+  "stdout": "parent_set_altstack_ok=true\nchild_inherits_altstack=true\nchild_ended_well=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

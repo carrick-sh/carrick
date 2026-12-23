@@ -16,8 +16,8 @@ use carrick_ladder::{
     },
     toy::{KILL, PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
 };
-use carrick_mem::{Bytes, Sys};
-use carrick_sync::{At, Ended, Gate, ObjectL, State, Top, Until};
+use carrick_mem::{Bytes, Ref, Space, Sys};
+use carrick_sync::{At, Ended, Gate, Law, Level, Locked, ObjectL, State, Top, Until};
 use carrick_wire::{
     Command, Count, Cursor, End, HostError, How, News, Offer, PersonalityName, Request, StartError,
     Verb, bytes_of,
@@ -477,6 +477,40 @@ fn a_killer_keeps_its_cpu() {
         host.let_go(NEXT);
         serve(&mut host, &mut slow);
         assert_eq!(slow.news, [(1, News::Loaded), (1, KILLED)]);
+        host.wait_for_the_end()
+    })
+}
+/// Two CPUs, and each has a program that only computes. One of them starts a child, which finds no CPU, and kills it.
+/// The child gets the killer's CPU at once, though nothing interrupts either.
+#[test]
+fn a_kill_while_every_cpu_computes() {
+    alone("a_kill_while_every_cpu_computes", || {
+        let killer = [STUCK_CHILD, KILL_IT, Step::Load(HERE), LEAVE];
+        let (mut host, mut slow) = apart(&code(&[&APART[..], &killer].concat()));
+        host.hold(THERE);
+        launch(&mut host, 2, [0; 3], &code(&[Step::Load(THERE), LEAVE]));
+        serve(&mut host, &mut slow);
+        assert_eq!(host.held().len(), 2, "each CPU has a program");
+        let [_, _, without] = host.out();
+        host.hold(HERE);
+        host.let_go(NEXT);
+        serve(&mut host, &mut slow);
+        assert_eq!(host.held().len(), 2, "both compute again");
+        let [_, _, stacks] = host.out();
+        assert_eq!(
+            stacks, without,
+            "a killed program waits for programs that compute"
+        );
+        for at in [HERE, THERE] {
+            host.let_go(at)
+        }
+        serve(&mut host, &mut slow);
+        slow.news.sort_by_key(|(job, _)| *job);
+        let both = [1, 2].map(|job| [(job, News::Loaded), (job, EXITED)]);
+        assert_eq!(slow.news, both.concat());
+        stop_beside(&mut host);
+        serve(&mut host, &mut slow);
+        assert_eq!(slow.news.pop(), Some((BESIDE, NEVER_RAN)));
         host.wait_for_the_end()
     })
 }
@@ -1007,12 +1041,21 @@ impl Crowd {
             Request::Open { stream, offer } => {
                 self.open.insert(stream.0, (offer.0, Vec::new()));
             }
-            Request::Send { stream, from } => {
-                let mut bytes = self.host.bytes(from);
-                bytes.truncate(1 + self.dice.below(bytes.len()));
-                let (_, all) = self.open.get_mut(&stream.0).expect("a stream that is open");
-                all.extend(&bytes);
-                reply = took(bytes.len())
+            Request::Send { stream, .. } => {
+                let mut taken = 0;
+                // Often it looks again, and there may be more. Meanwhile, the program may be killed.
+                loop {
+                    let mut bytes = self.host.waiting(&asked, taken);
+                    let least = usize::from(taken == 0);
+                    bytes.truncate(least + self.dice.below(bytes.len() + 1 - least));
+                    let (_, all) = self.open.get_mut(&stream.0).expect("a stream that is open");
+                    all.extend(&bytes);
+                    taken += bytes.len();
+                    if self.dice.below(2) == 0 {
+                        break;
+                    }
+                }
+                reply = took(taken)
             }
             Request::Close { stream } => {
                 let (job, all) = self.open.remove(&stream.0).expect("a stream that is open");
@@ -1269,5 +1312,94 @@ fn the_streams_of_a_launch_take_theirs_first() {
             "{apart:?} apart"
         );
         stop(tight.host)
+    })
+}
+
+/// A personality whose programs share all their pages with a space that nobody runs in. A program without code takes
+/// that space and all the memory, and is stuck.
+struct Sharer<S: Sys>(Toy<S>, Locked<Shared<S>, ObjectL, S>);
+struct Shared<S: Sys>(Option<Ref<Space<S>>>);
+impl<S: Sys> Law for Shared<S> {
+    /// Nobody waits for it.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+const SHARER: PersonalityName = PersonalityName::of(b"sharer");
+impl<S: Sys> Personality<S> for Sharer<S>
+where
+    <S::A as Arch>::Regs: ToyRegs,
+{
+    fn name(&self) -> PersonalityName {
+        SHARER
+    }
+    fn admit(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<S>,
+    ) -> Result<Roles<S>, StartError> {
+        self.0.admit(at, what)
+    }
+    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+        if what.payload.is_empty() {
+            let _shared = self.1.with(&mut cx.at, |shared, _| shared.0.take());
+            let mut all = Hoard::<S>::new(&mut cx.at, LITTLE);
+            all.leave(&mut cx.at, Free::Apart(0), None, None);
+            return self.0.load(cx, what);
+        }
+        self.0.load(cx, what)?;
+        let shared = cx.space.duplicate(&mut cx.at, &cx.me);
+        let shared = shared.or(Err(StartError::NoMemory))?;
+        let old = self.1.with(&mut cx.at, |known, _| known.0.replace(shared));
+        assert!(old.is_none(), "one program shares its pages at a time");
+        Ok(())
+    }
+    fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        self.0.audit(idle)
+    }
+}
+/// A program writes to a page that it shares, and there is no memory for a page of its own. It ends, and the host
+/// hears why. Nothing is lost, and the next one that does the same goes on, because there is memory again.
+///
+/// One CPU, or the control thread would give memory back after the other program has taken it all. The program waits
+/// in a call meanwhile: the stream is full, so its last byte has no room until the host has taken the first page.
+#[test]
+fn no_memory_for_a_page_ends_the_program() {
+    alone("no_memory_for_a_page_ends_the_program", || {
+        let mut host = boot_with(1, LITTLE, |record, cpu| {
+            run::<FakeCpu>(record, cpu, |kinds, at| {
+                kinds.add(at, Sharer(Toy::new(|| ()), Locked::new(Shared(None))))
+            })
+        });
+        let mut slow = Slow::new(PAGE);
+        serve(&mut host, &mut slow);
+        let its_stack = CODE + PAGE as u64;
+        let stores = Step::Store(its_stack, 1);
+        let full = Step::Repeat {
+            back: 1,
+            times: (ROOM / PAGE - 1) as u64,
+        };
+        let code = code(&[write(CODE, PAGE), full, write(CODE, 1), stores, LEAVE]);
+        for (job, hoards_first, end) in [(1, true, How::OutOfMemory), (3, false, How::Exited)] {
+            launch_as(&mut host, SHARER, job, [0, job, 0], &code);
+            let mut sends = slow.keep(&mut host, |_, asked| matches!(asked, Request::Send { .. }));
+            let hoard = |host: &mut Host, slow: &mut Slow| {
+                launch_as(host, SHARER, job + 1, [0; 3], STUCK);
+                serve(host, slow)
+            };
+            if hoards_first {
+                hoard(&mut host, &mut slow)
+            }
+            slow.take(&mut host, sends.pop().expect("it writes"));
+            serve(&mut host, &mut slow);
+            if !hoards_first {
+                hoard(&mut host, &mut slow)
+            }
+            let ended = News::Ended(End { how: end, code: 0 });
+            assert_eq!(slow.news, [(job, News::Loaded), (job, ended)]);
+            kill(&mut host, job + 1);
+            serve(&mut host, &mut slow);
+            assert_eq!(slow.news.pop(), Some((job + 1, NEVER_RAN)));
+            slow.news.clear()
+        }
+        stop(host)
     })
 }

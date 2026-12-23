@@ -8,7 +8,7 @@
 //! **A switch orders nothing by itself,** as on a real CPU. Whoever goes on sees what the CPU did that
 //! switched to it. That one must have been told where the thread was left, and by the kernel. If the kernel
 //! forgets an order there, Miri reports a race for [`HostThread::left`].
-use super::{FakeCpu, HERE, Host, Machine, Setup, here, machine};
+use super::{FakeCpu, HERE, Host, Machine, Setup, here, machine, place};
 use carrick_arch::*;
 use carrick_machine::{CpuCount, HostFacts, KernelFile, Start};
 use carrick_wire::{BootRecord, wrong};
@@ -245,7 +245,7 @@ pub(super) fn start(
     };
     let loaded = KernelFile::none().load(&machine.ram, &start);
     let at = loaded.expect("more RAM than a kernel begins with").entry;
-    let at = FakeCpu::window(Frame(at.record / PAGE as u64));
+    let at = place(Frame(at.record / PAGE as u64));
     // SAFETY: the loader wrote it to the start of a page, and nobody writes there again.
     let record: &'static BootRecord = unsafe { at.cast().as_ref() };
     if hosted {

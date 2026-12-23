@@ -45,6 +45,23 @@ carrick_wire::mistakes! {
     /// The thread for the pipes looks for work first, and empties what wakes it after that. So what came in between
     /// waits for the next one.
     LooksBeforeItEmpties => ["carrick reactor::tests::nothing_is_left_lying" says "nobody answers"];
+    /// The host answers for what was there when the kernel asked. The kernel has to ask again for what came meanwhile.
+    LooksOnlyOnce => ["carrick reactor::tests::what_comes_meanwhile_needs_no_request" says "it doesn't look again"];
+    /// A program writes for ever, and the host answers only once nothing more is there. Another one that waits for room
+    /// in the same stream gets none.
+    ABatchNeverEnds => ["carrick reactor::tests::a_batch_ends_after_half_a_ring" says "nobody else ever gets a turn"];
+    /// The host looks at how much has gone, and never at how often it has looked. A program that writes one byte at a time
+    /// keeps it from all other pipes.
+    NobodyCountsTheLooks => ["carrick reactor::tests::a_batch_ends_after_so_many_looks"
+        says "so many writes, and nobody else had a turn"];
+    /// A pipe is full, and the kernel doesn't hear of what went before that. Perhaps those were a program's last words,
+    /// and it has long ended.
+    AnAnswerWaitsForAReader => ["carrick reactor::tests::what_has_gone_waits_for_no_reader" says "nobody answers"];
+    /// Our own output blocks, and it goes the way of a pipe: whoever writes it looks for more before the answer, and hangs.
+    OurOutputIsAPipe => ["carrick process::a_line_that_has_gone_waits_for_no_other" says "it is still waiting"];
+    /// The kernel says that more has come than its ring holds. The host stops looking, and goes on with it.
+    NonsenseIsJustNoMore => ["carrick reactor::tests::nonsense_at_a_later_look_ends_the_machine"
+        says "it goes on with such a kernel"];
     /// Our end of a pipe blocks, so one program's slow reader holds up all others.
     FullPipeStopsEverybody => ["carrick output::a_full_pipe_stops_one_program" says "it is still waiting for the kernel"];
     /// The kernel closes a stream with bytes still on their way, and its answer waits for whoever reads them.

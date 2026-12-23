@@ -1,0 +1,19 @@
+{
+  "program": "kills",
+  "arch": "aarch64",
+  "program_sha256": "a66158f26fb33c451453c4bda22ce014e398e24b59853c1a85d5fc5a00b2e00e",
+  "args": [
+    "abort"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 5
+  },
+  "stdout_bytes": 157,
+  "stdout_sha256": "cd66b8fba64e5eca6c555570b29e6a30ca9a642a788ae84103ececc74526fdd2",
+  "stdout": "a child does it to itself, signal 6\n  it was ended by signal 6\nprocess 1 does it to itself, signal 6\n  kill answers 0\n  tkill answers 0\nprocess 1 goes on: 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

@@ -41,7 +41,8 @@ carrick_wire::mistakes! {
     FlushForgetsTheOthers => [
         "carrick-ladder a_stale_translation_is_used_until_the_flush"
             says "CPU 1 still has the old page",
-        "carrick-ladder rows::a_mapping_takes_anothers_place" says "a page of before"];
+        "carrick-ladder rows::a_mapping_takes_anothers_place" says "a page of before",
+        "carrick-ladder rows::a_reader_never_sees_the_old_page" says "it reads the old page"];
     /// What a CPU finds after a flush is what is there when somebody has waited for it. So a flush that begins
     /// before the entries change looks right.
     AFlushLooksWhenItIsOver => ["carrick-ladder a_flush_is_for_what_changed_before_it"
@@ -64,6 +65,9 @@ carrick_wire::mistakes! {
     /// A CPU that finds a new page at once, although nobody has published it.
     AnEmptyEntryIsReadAgain => ["carrick-ladder a_new_page_is_there_once_it_is_published"
         says "found what nobody has published"];
+    /// A CPU that has found nothing sees at once what another one has published.
+    NobodyNeedsABarrier => ["carrick-ladder a_new_page_is_there_once_it_is_published"
+        says "CPU 1 has had no barrier"];
     /// A CPU never sees a new page before somebody has published it.
     NothingIsThereTooEarly => ["carrick-ladder a_new_page_may_be_there_too_early"
         says "never saw a page too early"];
@@ -103,4 +107,6 @@ carrick_wire::mistakes! {
     TheLastErrandIsLost => ["carrick-ladder the_last_errand_counts" says "passes, and should stop"];
     /// The same if an alarm is due, and the clock hasn't said so yet.
     ADueAlarmIsLost => ["carrick-ladder an_alarm_that_is_due_counts" says "passes, and should stop"];
+    /// A program of slice 2 isn't on our list, so nobody ever runs it.
+    ListForgetsOne => ["carrick-ladder the_list_is_the_query" says "ours, and the page's"];
 }

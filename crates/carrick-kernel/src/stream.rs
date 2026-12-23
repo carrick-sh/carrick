@@ -16,7 +16,7 @@ use carrick_wire::{
     Gpa, HostError, Offer, Racy, Reply, Request, Span, StreamId, check, index, low_half, must,
     stop, wrong,
 };
-use core::marker::PhantomData;
+use core::{hint::spin_loop, marker::PhantomData};
 
 /// A program's end. When the last one goes, the channel sends what is queued, and closes.
 ///
@@ -109,7 +109,30 @@ impl<S: Sys> Stream<S> {
             me.word().alive().map_err(Ended::Killed)?
         }
         let n = before - from.left();
-        out.with(at, |out, _| out.wrote(n));
+        let Channel { requests, id, .. } = &*self.channel;
+        let late = out.with(at, |out, _| {
+            out.wrote(n);
+            if wrong!(CountsOutsideTheLock) {
+                return Some(out.written);
+            }
+            // In here, so whoever hears that the host has taken these knows of them. And so that the number never goes
+            // back: the next writer's is higher, and the host may have taken all of that before a lower one came.
+            if out.slot.is_some() || !wrong!(WritesInSilence) {
+                requests.wrote(*id, out.written)
+            }
+            None
+        });
+        if let Some(written) = late {
+            // Whoever has waited for this one goes first.
+            let mut others = false;
+            while out.with(at, |out, _| out.turn) {
+                others = true
+            }
+            if others {
+                (0..100_000).for_each(|_| spin_loop())
+            }
+            requests.wrote(*id, written)
+        }
         match copied {
             // Whoever asks for the rest hears of it.
             Err(_) if n > 0 && !wrong!(PartialCopyLost) => Ok(n),
@@ -262,10 +285,8 @@ pub(crate) struct Outgoing<S: Sys> {
     buffer: Buffer<S>,
     /// How many bytes were ever written.
     written: u64,
-    /// How many of them the host has, or never will.
+    /// How many of them the host has, or never will. While it has a `Send`, it may have taken more.
     taken: u64,
-    /// How many the request asks it to take that is out.
-    asked: u32,
     /// Some writer has its turn. It waits for room, or copies into what is free.
     turn: bool,
     /// No program has the stream any more.
@@ -295,7 +316,6 @@ impl<S: Sys> Outgoing<S> {
             buffer,
             written: 0,
             taken: 0,
-            asked: 0,
             turn: false,
             hung_up: false,
             over: false,
@@ -313,33 +333,28 @@ impl<S: Sys> Outgoing<S> {
     fn queued(&self) -> u64 {
         self.written - self.taken
     }
-    /// How many bytes the ring holds.
-    fn size(&self) -> u64 {
+    fn ring(&self) -> Span {
+        let mut len = self.buffer.bytes();
         if wrong!(ARingLongerThanItsBuffer) {
-            return (PAGE as u64) << FRAMES;
+            len = PAGE << FRAMES
         }
-        let bytes = self.buffer.bytes();
-        if wrong!(OnlyOnePageIsShort) && bytes != PAGE {
-            return (PAGE as u64) << FRAMES;
+        if wrong!(OnlyOnePageIsShort) && len != PAGE {
+            len = PAGE << FRAMES
         }
-        bytes as u64
-    }
-    /// Up to `len` bytes that lie in one piece, beginning with number `from`.
-    fn piece(&self, from: u64, len: u64) -> Span {
-        let start = from % self.size();
         Span {
-            at: Gpa(self.buffer.start().0 + start),
-            len: low_half(len.min(self.size() - start)),
+            at: Gpa(self.buffer.start().0),
+            len: low_half(len as u64),
         }
+    }
+    /// How many bytes the ring has room for.
+    fn free(&self) -> u64 {
+        u64::from(self.ring().len) - self.queued()
     }
     fn error(&self) -> Option<HostError> {
         match self.host {
             HostEnd::Asked | HostEnd::Open => None,
             HostEnd::Refused(why) | HostEnd::Gone(why) => Some(why),
         }
-    }
-    fn free(&self) -> u64 {
-        self.size() - self.queued()
     }
     /// All that is free, for whoever has the turn. It goes on where the ring begins. Once the host takes no more,
     /// nobody has the turn any longer.
@@ -348,9 +363,10 @@ impl<S: Sys> Outgoing<S> {
         if let Some(why) = self.error() {
             return OutGot::Broken(why);
         }
-        let first = self.piece(self.written, self.free());
+        let ring = self.ring();
+        let first = ring.piece(self.written, self.free());
         let rest = Span {
-            at: self.buffer.start(),
+            at: ring.at,
             len: low_half(self.free() - u64::from(first.len)),
         };
         OutGot::Room([first, rest])
@@ -370,7 +386,7 @@ impl<S: Sys> Outgoing<S> {
     }
     fn sent(&mut self, slot: OwnedSlot, reply: Reply) {
         check(
-            reply.count <= self.asked.into(),
+            reply.count <= self.queued(),
             "SLOT: the host took more bytes than there were",
         );
         check(
@@ -379,7 +395,7 @@ impl<S: Sys> Outgoing<S> {
         );
         self.slot = Some(slot);
         self.taken += if wrong!(TakenNotCounted) {
-            self.asked.into()
+            self.queued()
         } else {
             reply.count
         };
@@ -420,7 +436,8 @@ pub(crate) enum OutGot {
     Room([Span; 2]),
     /// The host takes no more.
     Broken(HostError),
-    ToSend(OwnedSlot, Span),
+    /// The ring, and the first byte that the host hasn't taken.
+    ToSend(OwnedSlot, Span, u64),
     /// No program has the stream, and every byte has gone. The slot is for telling the host, if it knows
     /// the stream at all.
     Over(Option<OwnedSlot>),
@@ -462,9 +479,8 @@ impl<S: Sys> State for Outgoing<S> {
                 } else {
                     self.taken
                 };
-                let bytes = self.piece(from, self.queued());
-                self.asked = bytes.len;
-                OutGot::ToSend(must(self.slot.take(), "`ready` said so"), bytes)
+                let slot = must(self.slot.take(), "`ready` said so");
+                OutGot::ToSend(slot, self.ring(), from)
             }
             OutWant::ToSend => {
                 self.over = true;
@@ -480,8 +496,13 @@ impl<S: Sys> Observer<Outgoing<S>> for Channel<S> {
     fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, got: OutGot) {
         let stream = this.id;
         match got {
-            OutGot::ToSend(slot, from) => {
-                Channel::start(this, at, Half::Send, slot, Request::Send { stream, from });
+            OutGot::ToSend(slot, ring, first) => {
+                let send = Request::Send {
+                    stream,
+                    ring,
+                    first,
+                };
+                Channel::start(this, at, Half::Send, slot, send);
                 if !wrong!(StreamSendsOnce) {
                     Channel::wait_to_send(this, at)
                 }
