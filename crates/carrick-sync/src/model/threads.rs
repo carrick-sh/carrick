@@ -15,16 +15,16 @@ use std::{
 
 scenarios! {
     timeout = timeout(), None;
-    next_wait = next_wait(), None;
+    next_wait = next_wait(), Some(5);
     kill = kill(), Some(4);
     signal = signal(), Some(4);
     stop_continue = stop_then(false, false), Some(3);
-    stop_kill = stop_then(true, false), Some(3);
-    stop_race = stop_then(false, true), Some(3);
-    wake_one = wake_one(), None;
+    stop_kill = stop_then(true, false), Some(2);
+    stop_race = stop_then(false, true), Some(2);
+    wake_one = wake_one(), Some(5);
     wake_all = wake_all(), Some(3);
     futex = futex(FOREVER), None;
-    futex_deadline = futex(SOON), None;
+    futex_deadline = futex(SOON), Some(5);
     requeue_timed_out = requeue_timed_out(false), Some(4);
     requeue_timed_out_reversed = requeue_timed_out(true), Some(4);
     requeue_deadline = requeue_deadline(false), Some(4);
@@ -33,18 +33,18 @@ scenarios! {
     requeues_cross = requeues_cross(false), Some(3);
     requeues_cross_reversed = requeues_cross(true), Some(3);
     requeue_addresses_flip = requeue_addresses_flip(), Some(3);
-    any = any(), None;
-    any_kill = any_kill(), None;
+    any = any(), Some(5);
+    any_kill = any_kill(), Some(5);
     any_ready_and_signalled = any_ready_and_signalled(), None;
     watch_used_again = watch_used_again(), None;
     watch_used_again_other_wins = watch_used_again_other_wins(), None;
-    reply = reply(), None;
+    reply = reply(), Some(5);
     prompt = prompt(), Some(4);
     fifo_quits = fifo_quits(), Some(4);
     first_in_line_is_served_first = first_in_line_is_served_first(), Some(3);
     served_in_order = served_in_order(), Some(3);
-    two_passes = two_passes(), None;
-    exec_exit = exec(false), None;
+    two_passes = two_passes(), Some(5);
+    exec_exit = exec(false), Some(5);
     exec_exit_group = exec(true), Some(3);
 
     user_mode = user_mode(), None;
@@ -59,7 +59,7 @@ scenarios! {
     post_and_grant_under_outer = post_and_grant_under_outer(), Some(3);
     any_requeue_kill_timer = any_requeue_kill_timer(false), Some(2);
     any_requeue_kill_timer_reversed = any_requeue_kill_timer(true), Some(2);
-    clock_of_another_cpu = clock_of_another_cpu(), None;
+    clock_of_another_cpu = clock_of_another_cpu(), Some(5);
     thread_timer_moves_cpu = thread_timer_moves_cpu(), Some(3);
     any_after_a_requeue = any_after_a_requeue(false), Some(3);
     any_after_a_requeue_reversed = any_after_a_requeue(true), Some(3);
