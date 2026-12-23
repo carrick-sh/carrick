@@ -5,7 +5,9 @@
 //!
 //! - One that doesn't say that it is 64-bit and little-endian, and one that really is for the 32-bit CPU of
 //!   the same family.
-//! - One that can go anywhere, or that wants an interpreter. Those come with exec, in slice 3.
+//! - One that wants an interpreter. Those come with exec, in slice 3.
+//! - One that can go anywhere, and has addresses above 46 bits all the same. Linux puts its lowest part where it
+//!   likes. We add the same to all its addresses, whatever they are.
 //! - One where two parts have the same address, or share a page. There Linux gives the page the rights of
 //!   the last one. The specification wants a single set of rights for each page.
 //! - More than 73 segments, which Linux runs only since some version after 6.12.
@@ -21,7 +23,8 @@
 //! file, Linux has them only if the part can be written.
 //!
 //! We also take a program that Linux begins to start and then kills, because its parts leave no room for a
-//! stack. Whether there is room, for that and in memory, is for whoever loads it.
+//! stack. Whether there is room, for that and in memory, is for whoever loads it. And we take one that can go anywhere
+//! whose first part has nothing in the file. Linux 6.12 kills it on x86-64, but nothing in the specification is against it.
 use carrick_arch::{PAGE as PAGE_LEN, Pages, Rights, UserVa, VaRange};
 use carrick_elf::{Address, BadElf, Elf, FileKind, Machine, Segment, SegmentFlags, SegmentKind};
 use carrick_wire::{index, wrong};
@@ -32,13 +35,20 @@ const PAGE: u64 = PAGE_LEN as u64;
 const MOST_SEGMENTS: usize = PAGE_LEN / size_of::<Segment>();
 /// `PT_GNU_STACK`.
 const STACK: SegmentKind = SegmentKind(0x6474_e551);
+/// How far a program that can go anywhere is moved: into the middle of the user half. So there is much room above it, for
+/// its heap and for what it maps, and its own lowest address may be 0.
+///
+/// The ELF specification wants a multiple of every alignment that the file asks for. This is one of all that Linux can meet
+/// on x86-64 too: there it kills a program that wants 2^47. It's the same in every run. Linux takes another place each time, so that nobody
+/// can guess it.
+const MOVED: u64 = 1 << 46;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BadProgram {
     /// It can't be read, or is for another CPU.
     Elf(BadElf),
-    /// It's a library, or can go anywhere, or isn't a program at all.
-    NotFixed(FileKind),
+    /// It's an object file, a core dump, or something that nobody knows.
+    NotAProgram(FileKind),
     /// It wants an interpreter to load it, such as `ld.so`.
     NotStatic,
     /// More than a page of segments' headers.
@@ -46,7 +56,7 @@ pub enum BadProgram {
     /// A part isn't all in the file, has more there than in memory, or begins at another place in its page
     /// than in the file.
     BadPart(Segment),
-    /// A part isn't all in the user half, or is where a null pointer points.
+    /// A part isn't all in the user half, or is where a null pointer points, or wants an alignment that no place has.
     OutOfReach(Segment),
     /// It shares a page with a part before it.
     Overlaps(Segment),
@@ -54,11 +64,36 @@ pub enum BadProgram {
     BadEntry(Address),
 }
 
-/// A fixed, static program for this CPU. No two of its parts share a page.
+/// A static program for this CPU, and where it goes. No two of its parts share a page.
+///
+/// One that can go anywhere has been moved in all that is said here. Its own code sees to the addresses in its memory,
+/// before its `main`, and nobody else may: they would be moved twice.
 #[derive(Clone, Copy)]
 pub struct Program<'a> {
     pub entry: UserVa,
+    file: Placed<'a>,
+}
+/// A file, and how far its parts are moved.
+#[derive(Clone, Copy)]
+struct Placed<'a> {
     elf: Elf<'a>,
+    /// Bare: a distance between addresses.
+    moved: u64,
+}
+impl Placed<'_> {
+    /// Where something is that has this address in the file.
+    ///
+    /// Bare: a number from the file, and it may be too large for any place.
+    fn place(&self, address: Address) -> Option<u64> {
+        address.0.checked_add(self.moved)
+    }
+    /// Whether a part that is moved so far has the alignment that it asks for. A number that isn't a power of two is none,
+    /// and Linux forgets it.
+    fn is_aligned(&self, part: &Segment) -> bool {
+        !part.align.is_power_of_two()
+            || self.moved.is_multiple_of(part.align)
+            || wrong!(NobodyAsksForTheAlignment)
+    }
 }
 /// Something to map. It may begin and end inside a page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,27 +115,39 @@ impl<'a> Program<'a> {
     /// Bare: a whole file, and this makes the type of it.
     pub fn parse(file: &'a [u8], ours: Machine) -> Result<Program<'a>, BadProgram> {
         let elf = Elf::parse(file, ours).map_err(BadProgram::Elf)?;
-        let entry = check(&elf)?;
-        Ok(Program { entry, elf })
+        let moved = match elf.header().kind {
+            FileKind::FIXED => 0,
+            FileKind::MOVABLE if wrong!(NobodyMovesIt) => 0,
+            FileKind::MOVABLE => MOVED,
+            other => return Err(BadProgram::NotAProgram(other)),
+        };
+        let file = Placed { elf, moved };
+        let entry = check(&file)?;
+        Ok(Program { entry, file })
     }
     /// How many segments the file has, and where the program finds their headers: in the last part whose bytes
     /// they begin in. `None` if they are in none of them.
     ///
     /// Bare: a count of segments.
     pub fn headers(&self) -> (Option<UserVa>, u16) {
-        let header = self.elf.header();
+        let header = self.file.elf.header();
         let there = |s: Segment| {
             let into = header.segments.0.checked_sub(s.offset.0)?;
-            let there = (into < s.file_len).then_some(s.address.0.checked_add(into)?);
+            let start = if wrong!(HeadersStayBehind) {
+                s.address.0
+            } else {
+                self.file.place(s.address)?
+            };
+            let there = (into < s.file_len).then_some(start.checked_add(into)?);
             there.and_then(UserVa::new)
         };
-        let at = loaded(&self.elf).filter_map(there).last();
+        let at = loaded(&self.file).filter_map(there).last();
         (at, header.segment_count)
     }
     /// What the program may do with its stack. The file says so in the flags of a segment of its own, elf(5),
     /// and the last one counts. It can always be written.
     pub fn stack(&self) -> Rights {
-        let segments = self.elf.segments().filter(|s| s.kind == STACK);
+        let segments = self.file.elf.segments().filter(|s| s.kind == STACK);
         let last = segments.last();
         Rights {
             write: true,
@@ -109,15 +156,13 @@ impl<'a> Program<'a> {
     }
     /// In the file's order.
     pub fn parts(&self) -> impl Iterator<Item = Part<'a>> + use<'a> {
-        parts(&self.elf)
+        parts(&self.file)
     }
 }
 /// Returns where it starts.
-fn check(elf: &Elf<'_>) -> Result<UserVa, BadProgram> {
+fn check(file: &Placed<'_>) -> Result<UserVa, BadProgram> {
+    let elf = &file.elf;
     let header = elf.header();
-    if header.kind != FileKind::FIXED {
-        return Err(BadProgram::NotFixed(header.kind));
-    }
     if usize::from(header.segment_count) > MOST_SEGMENTS {
         return Err(BadProgram::TooMany);
     }
@@ -125,38 +170,41 @@ fn check(elf: &Elf<'_>) -> Result<UserVa, BadProgram> {
         return Err(BadProgram::NotStatic);
     }
     let mut starts = false;
-    for (n, segment) in loaded(elf).enumerate() {
-        starts |= check_part(elf, n, &segment)?;
+    for (n, segment) in loaded(file).enumerate() {
+        starts |= check_part(file, n, &segment)?;
     }
-    let entry = UserVa::new(header.entry.0).filter(|_| starts);
+    let entry = file.place(header.entry).and_then(UserVa::new);
+    let entry = entry.filter(|_| starts);
     entry.ok_or(BadProgram::BadEntry(header.entry))
 }
 /// Whether the program starts in this part, before which there are `n` others.
 ///
 /// Bare: a count of parts.
-fn check_part(elf: &Elf<'_>, n: usize, segment: &Segment) -> Result<bool, BadProgram> {
-    let part = part(elf, segment)?;
-    if meets_earlier(elf, n, part.pages) {
+fn check_part(file: &Placed<'_>, n: usize, segment: &Segment) -> Result<bool, BadProgram> {
+    let part = part(file, segment)?;
+    if meets_earlier(file, n, part.pages) {
         return Err(BadProgram::Overlaps(*segment));
     }
-    let into = elf.header().entry.0.checked_sub(segment.address.0);
+    let into = file.elf.header().entry.0.checked_sub(segment.address.0);
     let here = into.is_some_and(|into| into < segment.memory_len);
     Ok(here && part.rights.is_some_and(|rights| rights.execute))
 }
 /// Those that are good. [`Program::parse`] lets no others through.
-fn parts<'a>(elf: &Elf<'a>) -> impl Iterator<Item = Part<'a>> + use<'a> {
-    let elf = *elf;
-    loaded(&elf).filter_map(move |segment| part(&elf, &segment).ok())
+fn parts<'a>(file: &Placed<'a>) -> impl Iterator<Item = Part<'a>> + use<'a> {
+    let file = *file;
+    loaded(&file).filter_map(move |segment| part(&file, &segment).ok())
 }
-/// What has a place in memory, or none that is allowed. A linker may leave a segment that is empty. Linux
-/// passes over it if its address is in the user half, and otherwise doesn't run the program.
-fn loaded<'a>(elf: &Elf<'a>) -> impl Iterator<Item = Segment> + use<'a> {
+/// What has a place in memory, or none that is allowed, with the addresses that the file has. A linker may leave a segment
+/// that is empty. Linux passes over it if its place is in the user half, and otherwise doesn't run the program.
+fn loaded<'a>(file: &Placed<'a>) -> impl Iterator<Item = Segment> + use<'a> {
+    let file = *file;
     let empty = |s: &Segment| s.memory_len == 0 && s.file_len == 0;
-    let harmless = move |s: &Segment| empty(s) && UserVa::new(s.address.0).is_some();
-    let segments = elf.segments();
+    let has_place = move |s: &Segment| file.place(s.address).and_then(UserVa::new).is_some();
+    let harmless = move |s: &Segment| empty(s) && has_place(s);
+    let segments = file.elf.segments();
     segments.filter(move |s| s.kind == SegmentKind::LOAD && !harmless(s))
 }
-fn part<'a>(elf: &Elf<'a>, segment: &Segment) -> Result<Part<'a>, BadProgram> {
+fn part<'a>(file: &Placed<'a>, segment: &Segment) -> Result<Part<'a>, BadProgram> {
     let Segment {
         offset,
         address,
@@ -164,13 +212,14 @@ fn part<'a>(elf: &Elf<'a>, segment: &Segment) -> Result<Part<'a>, BadProgram> {
         memory_len,
         ..
     } = *segment;
-    let bytes = elf.contents(segment);
+    let bytes = file.elf.contents(segment);
     let bytes = bytes.ok_or(BadProgram::BadPart(*segment))?;
     let same_place = offset.0 % PAGE == address.0 % PAGE;
     if file_len > memory_len || file_len > 0 && !same_place {
         return Err(BadProgram::BadPart(*segment));
     }
-    let place = UserVa::new(address.0).zip(pages(segment));
+    let start = file.place(address).filter(|_| file.is_aligned(segment));
+    let place = start.and_then(|start| UserVa::new(start).zip(pages(start, memory_len)));
     let (at, pages) = place.ok_or(BadProgram::OutOfReach(*segment))?;
     Ok(Part {
         at,
@@ -179,11 +228,12 @@ fn part<'a>(elf: &Elf<'a>, segment: &Segment) -> Result<Part<'a>, BadProgram> {
         rights: rights(segment.flags),
     })
 }
-/// Those that a segment lies in. `None` if one of them is where a null pointer points, or outside the user
+/// Those that `len` bytes from `at` on lie in. `None` if one of them is where a null pointer points, or outside the user
 /// half.
-fn pages(segment: &Segment) -> Option<VaRange> {
-    let at = segment.address.0;
-    let end = at.checked_add(segment.memory_len)?;
+///
+/// Bare: a place and a length that came from the file, and this says whether they are any good.
+fn pages(at: u64, len: u64) -> Option<VaRange> {
+    let end = at.checked_add(len)?;
     let start = at.checked_sub(at % PAGE)?;
     let pages = end.checked_sub(start)?.div_ceil(PAGE);
     (start >= UserVa::LOWEST.get() && end <= UserVa::END).then_some(VaRange {
@@ -194,13 +244,13 @@ fn pages(segment: &Segment) -> Option<VaRange> {
 /// Whether one of the first `n` parts has a page of these.
 ///
 /// Bare: a count of parts.
-fn meets_earlier(elf: &Elf<'_>, n: usize, pages: VaRange) -> bool {
+fn meets_earlier(file: &Placed<'_>, n: usize, pages: VaRange) -> bool {
     let first = if wrong!(OnlyNeighboursMeet) {
         n.saturating_sub(1)
     } else {
         0
     };
-    let mut earlier = parts(elf).take(n).skip(first);
+    let mut earlier = parts(file).take(n).skip(first);
     earlier.any(|part| part.pages.meets(pages))
 }
 /// The specification lets us give more than a file asks for, but nothing if it asks for nothing.

@@ -830,44 +830,50 @@ mod on_carrick {
             stop(machine);
         })
     }
+    /// A fixed program that starts at 0x40_0000.
+    fn file_header(segments: u16) -> FileHeader {
+        FileHeader {
+            ident: Ident::ELF64,
+            kind: FileKind::FIXED,
+            machine: if X86 {
+                Machine::X86_64
+            } else {
+                Machine::AARCH64
+            },
+            version: 1,
+            entry: Address(0x40_0000),
+            segments: FileOffset(size_of::<FileHeader>() as u64),
+            sections: FileOffset(0),
+            flags: 0,
+            own_len: size_of::<FileHeader>() as u16,
+            segment_len: size_of::<Segment>() as u16,
+            segment_count: segments,
+            section_len: 0,
+            section_count: 0,
+            section_names: 0,
+        }
+    }
+    /// 16 bytes that a program can run.
+    fn segment_at(at: u64) -> Segment {
+        Segment {
+            kind: SegmentKind::LOAD,
+            flags: SegmentFlags(5),
+            offset: FileOffset(at % PAGE as u64),
+            address: Address(at),
+            physical: Address(at),
+            file_len: 16,
+            memory_len: 16,
+            align: PAGE as u64,
+        }
+    }
     /// The embedder can tell this from a bad program: Linux may run it, so we want to hear of the first one.
     #[test]
     fn a_shared_page_has_its_own_error() {
         let two = |second: u64| {
-            let segment = |at| Segment {
-                kind: SegmentKind::LOAD,
-                flags: SegmentFlags(5),
-                offset: FileOffset(at % PAGE as u64),
-                address: Address(at),
-                physical: Address(at),
-                file_len: 16,
-                memory_len: 16,
-                align: PAGE as u64,
-            };
-            let header = FileHeader {
-                ident: Ident::ELF64,
-                kind: FileKind::FIXED,
-                machine: if X86 {
-                    Machine::X86_64
-                } else {
-                    Machine::AARCH64
-                },
-                version: 1,
-                entry: Address(0x40_0000),
-                segments: FileOffset(size_of::<FileHeader>() as u64),
-                sections: FileOffset(0),
-                flags: 0,
-                own_len: size_of::<FileHeader>() as u16,
-                segment_len: size_of::<Segment>() as u16,
-                segment_count: 2,
-                section_len: 0,
-                section_count: 0,
-                section_names: 0,
-            };
             let mut file = vec![0; PAGE];
             let mut to = Writer::new(&mut file);
-            to.put(&header).expect("room");
-            to.put(&[segment(0x40_0000), segment(second)])
+            to.put(&file_header(2)).expect("room");
+            to.put(&[segment_at(0x40_0000), segment_at(second)])
                 .expect("room");
             file
         };
@@ -894,6 +900,48 @@ mod on_carrick {
                 Err(Error::NotStarted(StartError::BadProgram)) => {}
                 other => panic!("nothing is no payload: {other:?}"),
             }
+            stop(machine);
+        })
+    }
+    /// Its file says that it begins at 0, where nothing may be. Its code finds its text from where it is itself.
+    #[test]
+    fn a_program_goes_anywhere() {
+        const SAYS: &[u8; 14] = b"here as there\n";
+        #[cfg(target_arch = "x86_64")]
+        // lea rsi, [rip + 29]; mov edi, 1; mov edx, 14; mov eax, 1; syscall; mov edi, 7; mov eax, 231; syscall
+        const CODE: &[u8] = b"\x48\x8d\x35\x1d\x00\x00\x00\xbf\x01\x00\x00\x00\xba\x0e\x00\x00\x00\
+            \xb8\x01\x00\x00\x00\x0f\x05\xbf\x07\x00\x00\x00\xb8\xe7\x00\x00\x00\x0f\x05";
+        #[cfg(target_arch = "aarch64")]
+        // adr x1, .+32; mov x0, 1; mov x2, 14; mov x8, 64; svc 0; mov x0, 7; mov x8, 94; svc 0
+        const CODE: &[u8] = b"\x01\x01\x00\x10\x20\x00\x80\xd2\xc2\x01\x80\xd2\x08\x08\x80\xd2\
+            \x01\x00\x00\xd4\xe0\x00\x80\xd2\xc8\x0b\x80\xd2\x01\x00\x00\xd4";
+        let code = [CODE, SAYS].concat();
+        let front = size_of::<FileHeader>() + size_of::<Segment>();
+        let len = (front + code.len()) as u64;
+        let header = FileHeader {
+            kind: FileKind::MOVABLE,
+            entry: Address(front as u64),
+            ..file_header(1)
+        };
+        let whole = Segment {
+            file_len: len,
+            memory_len: len,
+            ..segment_at(0)
+        };
+        let mut file = vec![0; front];
+        let mut to = Writer::new(&mut file);
+        to.put(&header).expect("room");
+        to.put(&whole).expect("room");
+        file.extend(code);
+        alone(move || {
+            let machine = machine();
+            let case = Case {
+                out: Out::Any(0),
+                ..Case::asks([""; 0])
+            };
+            let got = run(&machine, spec(&file, &case)).expect("it runs");
+            assert_eq!((got.end.how, got.end.code), (How::Exited, 7));
+            assert_eq!(got.stdout.bytes, SAYS);
             stop(machine);
         })
     }

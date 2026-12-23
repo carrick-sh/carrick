@@ -7,6 +7,13 @@ carrick_wire::mistakes! {
     /// them in order.
     OnlyNeighboursMeet => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics"
         says "the rules say Err(Overlaps"];
+    /// A program that can go anywhere is put where its file says, and that is where null pointers point.
+    NobodyMovesIt => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics" says "the rules say Ok"];
+    /// A program that can go anywhere runs without the alignment that it asked for.
+    NobodyAsksForTheAlignment => ["carrick-linux-abi a_damaged_program_is_refused_and_never_panics"
+        says "the rules say Err(OutOfReach"];
+    /// `AT_PHDR` says where a program's headers would be if it hadn't been moved.
+    HeadersStayBehind => ["carrick-linux-abi a_moved_program_hears_where_it_is" says "its headers"];
     /// `clone`'s last two arguments come as on x86-64, on arm64 too. So the kernel takes a thread's own memory for
     /// the place where its number goes, and the other way round.
     ArmsArgumentsAsOnX86 => [

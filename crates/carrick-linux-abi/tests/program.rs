@@ -3,6 +3,7 @@
 use carrick_arch::{PAGE, Rights, UserVa};
 use carrick_elf::*;
 use carrick_linux_abi::{BadProgram, Program};
+use carrick_wire::Writer;
 use std::ops::Range;
 
 mod build;
@@ -40,28 +41,34 @@ struct Place {
     pages: Range<u64>,
     rights: Option<Rights>,
 }
+/// How far everything is moved in a program that can go anywhere.
+const MOVED: u64 = 1 << 46;
 /// The rules once more, in numbers that can't wrap.
 fn rules(file: &[u8], ours: Machine) -> Result<Expected, BadProgram> {
     let elf = Elf::parse(file, ours).map_err(BadProgram::Elf)?;
     let header = elf.header();
     let segments: Vec<Segment> = elf.segments().collect();
-    if header.kind.0 != 2 {
-        return Err(BadProgram::NotFixed(header.kind));
-    }
+    let moved = match header.kind.0 {
+        2 => 0,
+        3 => MOVED,
+        _ => return Err(BadProgram::NotAProgram(header.kind)),
+    };
     if segments.len() > 73 {
         return Err(BadProgram::TooMany);
     }
     if segments.iter().any(|s| s.kind.0 == 3) {
         return Err(BadProgram::NotStatic);
     }
+    let entry = u128::from(header.entry.0) + u128::from(moved);
     let mut found = Expected {
-        entry: header.entry.0,
+        entry: entry as u64,
         parts: Vec::new(),
     };
     let mut code = Vec::new();
     for s in segments {
         let empty = s.file_len == 0 && s.memory_len == 0;
-        if s.kind.0 != 1 || empty && s.address.0 < UserVa::END {
+        let start = u128::from(s.address.0) + u128::from(moved);
+        if s.kind.0 != 1 || empty && start < UserVa::END.into() {
             continue;
         }
         let wide = |start: u64, len: u64| u128::from(start)..u128::from(start) + u128::from(len);
@@ -70,6 +77,7 @@ fn rules(file: &[u8], ours: Machine) -> Result<Expected, BadProgram> {
             len => wide(s.offset.0, len),
         };
         let to = wide(s.address.0, s.memory_len);
+        let to = to.start + u128::from(moved)..to.end + u128::from(moved);
         let page = P as u128;
         if from.end > file.len() as u128
             || s.file_len > s.memory_len
@@ -79,7 +87,9 @@ fn rules(file: &[u8], ours: Machine) -> Result<Expected, BadProgram> {
         }
         // It isn't enough to look at the end, because a part may be empty.
         let user = 0x1_0000..(1 << 47) - page;
-        if !user.contains(&to.start) || to.end > user.end {
+        // Any other number than a power of two is no alignment, and Linux forgets it.
+        let nowhere = moved > 0 && s.align.is_power_of_two() && moved % s.align != 0;
+        if !user.contains(&to.start) || to.end > user.end || nowhere {
             return Err(BadProgram::OutOfReach(s));
         }
         let pages = (to.start / page) as u64..to.end.div_ceil(page) as u64;
@@ -91,7 +101,7 @@ fn rules(file: &[u8], ours: Machine) -> Result<Expected, BadProgram> {
             code.push(to.clone());
         }
         found.parts.push(Place {
-            at: s.address.0,
+            at: to.start as u64,
             bytes: from.start as usize..from.end as usize,
             pages,
             rights: (s.flags.0 & 7 != 0).then_some(Rights {
@@ -100,7 +110,7 @@ fn rules(file: &[u8], ours: Machine) -> Result<Expected, BadProgram> {
             }),
         });
     }
-    if !code.iter().any(|c| c.contains(&header.entry.0.into())) {
+    if !code.iter().any(|c| c.contains(&entry)) {
         return Err(BadProgram::BadEntry(header.entry));
     }
     Ok(found)
@@ -153,8 +163,10 @@ impl Chance {
 #[derive(Debug, Default)]
 struct Seen {
     good: [u32; 4],
+    /// Those among them that can go anywhere.
+    moved: u32,
     unreadable: u32,
-    not_fixed: u32,
+    not_a_program: u32,
     not_static: u32,
     too_many: u32,
     bad_part: u32,
@@ -164,10 +176,11 @@ struct Seen {
 }
 impl Seen {
     fn count(&mut self, answer: &Result<Expected, BadProgram>) {
+        self.moved += u32::from(answer.as_ref().is_ok_and(|program| program.entry >= MOVED));
         *match answer {
             Ok(program) => &mut self.good[program.parts.len().min(4) - 1],
             Err(BadProgram::Elf(_)) => &mut self.unreadable,
-            Err(BadProgram::NotFixed(_)) => &mut self.not_fixed,
+            Err(BadProgram::NotAProgram(_)) => &mut self.not_a_program,
             Err(BadProgram::NotStatic) => &mut self.not_static,
             Err(BadProgram::TooMany) => &mut self.too_many,
             Err(BadProgram::BadPart(_)) => &mut self.bad_part,
@@ -177,9 +190,10 @@ impl Seen {
         } += 1;
     }
     fn least(&self) -> u32 {
-        let bad = [
+        let others = [
+            self.moved,
             self.unreadable,
-            self.not_fixed,
+            self.not_a_program,
             self.not_static,
             self.too_many,
             self.bad_part,
@@ -187,7 +201,7 @@ impl Seen {
             self.overlaps,
             self.bad_entry,
         ];
-        *self.good.iter().chain(&bad).min().unwrap()
+        *self.good.iter().chain(&others).min().unwrap()
     }
 }
 
@@ -202,7 +216,8 @@ fn random(chance: &mut Chance) -> Vec<u8> {
     };
     let first = front(count);
     let end = first + PAGES * P;
-    let mut at = AT;
+    let movable = chance.one_in(4);
+    let mut at = if movable { chance.of(&[P, P, AT]) } else { AT };
     let mut segments: Vec<Segment> = (0..count)
         .map(|_| {
             let inside = chance.of(&[0, 0, 0, 16, 0x800, P - 1]);
@@ -275,8 +290,11 @@ fn random(chance: &mut Chance) -> Vec<u8> {
         }
     }
     let mut header = header(entry, count);
+    if movable {
+        header.kind = FileKind::MOVABLE;
+    }
     if chance.one_in(40) {
-        header.kind = FileKind(chance.of(&[0, 1, 3, 3, 4]));
+        header.kind = FileKind(chance.of(&[0, 1, 2, 3, 4]));
     }
     let mut file = file(&header, &segments, &code().repeat(PAGES as usize));
     if chance.one_in(40) {
@@ -436,6 +454,20 @@ mod linux {
             };
             file(&header, &[good], &code())
         };
+        let part_of_movable = |part: Segment| {
+            let header = FileHeader {
+                kind: FileKind::MOVABLE,
+                ..header(part.address.0, 1)
+            };
+            file(&header, &[part], &code())
+        };
+        let movable = |at: u64| part_of_movable(load(RX, P, at, P, P));
+        let aligned_anywhere = |align: u64| {
+            part_of_movable(Segment {
+                align,
+                ..load(RX, P, 0, P, P)
+            })
+        };
         let named = |offset: u64| Segment {
             kind: SegmentKind::INTERPRETER,
             ..load(R, offset, 0, 16, 16)
@@ -578,6 +610,70 @@ mod linux {
                 false,
                 with(named(1 << 63)),
             ),
+            ("it can go anywhere", Runs, true, kind(FileKind::MOVABLE)),
+            ("it can go anywhere, and says 0", Runs, true, movable(0)),
+            (
+                "it can go anywhere, with alignment 2^46",
+                Runs,
+                true,
+                aligned_anywhere(1 << 46),
+            ),
+            (
+                "it can go anywhere, and an empty part at the last place there is",
+                Varies,
+                false,
+                {
+                    let header = FileHeader {
+                        kind: FileKind::MOVABLE,
+                        ..header(AT, 2)
+                    };
+                    let last = load(RW, 0, UserVa::END - P, 0, 0);
+                    file(&header, &[good, last], &code())
+                },
+            ),
+            // A CPU with more than 47 bits of them may have such a place.
+            (
+                "it can go anywhere, with alignment 2^47",
+                Varies,
+                false,
+                aligned_anywhere(1 << 47),
+            ),
+            (
+                "it can go anywhere, with alignment 2^63",
+                Fails,
+                false,
+                aligned_anywhere(1 << 63),
+            ),
+            (
+                "it can go anywhere, and its first part has nothing in the file",
+                Varies,
+                true,
+                {
+                    let mut file = with(good);
+                    // The first part becomes this one, and the second is the code.
+                    let first = load(RW, 0, AT - P, 0, P);
+                    let header = FileHeader {
+                        kind: FileKind::MOVABLE,
+                        ..header(AT, 2)
+                    };
+                    let mut to = Writer::new(&mut file);
+                    to.put(&header).unwrap();
+                    to.put(&first).unwrap();
+                    file
+                },
+            ),
+            (
+                "it can go anywhere, with an alignment that is none",
+                Runs,
+                true,
+                aligned_anywhere(1 << 63 | 1),
+            ),
+            (
+                "it can go anywhere, and says something just below the upper half",
+                Runs,
+                true,
+                movable(MOVED - 2 * P),
+            ),
             ("an object file", Fails, false, kind(FileKind(1))),
             ("a core dump", Fails, false, kind(FileKind(4))),
             (
@@ -704,7 +800,13 @@ mod linux {
                 false,
                 one(load(RX, P + 0x100, AT + 0x100, 0x100, 0x100), AT),
             ),
-            ("it can go anywhere", Runs, false, kind(FileKind::MOVABLE)),
+            // There Linux also looks for a better place.
+            (
+                "it can go anywhere, but says that it's in the upper half of ours",
+                Runs,
+                false,
+                movable(MOVED),
+            ),
         ];
         let mut wrong = Vec::new();
         for (name, linux, ours, file) in &table {
@@ -735,7 +837,14 @@ mod linux {
         })
     }
 
-    /// Whatever we run, Linux runs. And whatever it runs, we do too, but for the choices that `program.rs`
+    /// Whether its first part has nothing in the file.
+    fn begins_with_nothing(file: &[u8]) -> bool {
+        let elf = Elf::parse(file, OURS).ok().unwrap();
+        let first = elf.segments().find(|s| s.kind == SegmentKind::LOAD);
+        first.is_some_and(|s| s.file_len == 0)
+    }
+
+    /// Whatever we run, Linux runs. And whatever it runs, we do too. But for the choices that `program.rs`
     /// lists.
     #[test]
     fn a_random_program_runs_here_if_it_runs_on_linux() {
@@ -745,22 +854,29 @@ mod linux {
             let file = random(&mut chance);
             let end = file.len() as u128;
             let ours = look(&file, OURS);
+            let movable = || {
+                let elf = Elf::parse(&file, OURS).ok().unwrap();
+                elf.header().kind == FileKind::MOVABLE
+            };
             let choice = match &ours {
-                Err(BadProgram::NotFixed(kind)) => *kind == FileKind::MOVABLE,
                 Err(BadProgram::BadPart(s)) => {
                     u128::from(s.offset.0) + u128::from(s.file_len) > end
                 }
                 Err(BadProgram::OutOfReach(s)) => {
                     // Some CPUs have more than 47 bits of them, for both architectures.
                     let end = s.address.0.saturating_add(s.memory_len);
-                    s.address.0 < 1 << 16 || (UserVa::END..1 << 56).contains(&end)
+                    let far = (UserVa::END..1 << 56).contains(&end);
+                    // Linux puts the lowest part where it likes, and we add the same to every address.
+                    s.address.0 < 1 << 16 || far || movable()
                 }
                 Err(BadProgram::Overlaps(_) | BadProgram::TooMany | BadProgram::BadEntry(_)) => {
                     true
                 }
                 // It doesn't look whether they are 64-bit and little-endian.
                 Err(BadProgram::Elf(BadElf::NotElf64)) => file.starts_with(b"\x7fELF"),
-                Err(BadProgram::Elf(_) | BadProgram::NotStatic) => false,
+                Err(BadProgram::Elf(_) | BadProgram::NotStatic | BadProgram::NotAProgram(_)) => {
+                    false
+                }
                 Ok(_) => false,
             };
             let ends = ours.as_ref().is_ok_and(|program| has_code(program, &file));
@@ -768,6 +884,8 @@ mod linux {
                 (true, Runs) => both += 1,
                 // It runs, and its own code is what fails.
                 (true, Fails) if !ends => {}
+                // See `program.rs`.
+                (true, Fails) if movable() && begins_with_nothing(&file) => {}
                 (false, Fails) => neither += 1,
                 (false, Runs) if choice => linux_only += 1,
                 (_, linux) => panic!("Linux says {linux:?}, and we {ours:?}"),
