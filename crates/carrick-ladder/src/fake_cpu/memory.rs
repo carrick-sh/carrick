@@ -253,10 +253,11 @@ impl User {
     /// At a page that it doesn't know.
     fn look(&mut self, first: Frame, which: (SpaceId, Page)) -> Option<(Frame, Rights)> {
         let now = || look_up(first, which.1, in_ram);
-        let found = if wrong!(NothingIsRemembered) || wrong!(NobodyLooksAhead) {
-            now()
-        } else {
-            look_up(first, which.1, as_found).or_else(|| self.too_early(which, now()))
+        let found = match look_up(first, which.1, as_found) {
+            _ if wrong!(NothingIsRemembered) => now(),
+            _ if wrong!(NobodyLooksAhead) => now(),
+            Some(found) => Some(found),
+            None => self.too_early(which, now()),
         };
         match found {
             Some(found) => drop(self.known.insert(which, found)),

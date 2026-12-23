@@ -613,12 +613,12 @@ fn a_program_may_come_back_for_nothing() {
             let mut calls = 0;
             for _ in 0..4 {
                 let mut regs = FakeRegs::start(code, va(0));
-                match FakeCpu::enter_user(&mut regs) {
-                    Trap::Syscall { imm: 0 } => calls += 1,
-                    why => {
-                        assert_eq!((why, regs.pc), (Trap::Pending, code.get()));
-                        assert_eq!(FakeCpu::cpu().pending.load(SeqCst), 0)
-                    }
+                let why = FakeCpu::enter_user(&mut regs);
+                if why == (Trap::Syscall { imm: 0 }) {
+                    calls += 1
+                } else {
+                    assert_eq!((why, regs.pc), (Trap::Pending, code.get()));
+                    assert_eq!(FakeCpu::cpu().pending.load(SeqCst), 0)
                 }
             }
             assert!(calls < 4, "never came back for nothing");
