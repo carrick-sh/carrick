@@ -224,6 +224,7 @@ impl<S: Sys> Observer<Outgoing<S>> for Job<S> {
         match got {
             OutGot::Taken => Job::empty_the_next(this, at),
             OutGot::Turn
+            | OutGot::Full
             | OutGot::Room(_)
             | OutGot::Broken(_)
             | OutGot::ToSend(..)

@@ -96,7 +96,8 @@ impl<S: Sys> Stream<S> {
         let room = self.turn(at, me, from.left(), until)?;
         self.put(at, me, from, room)
     }
-    /// The same, but if it would have to wait it does nothing: `None`.
+    /// The same, but if it would have to wait for the host it does nothing: `None`. Somebody else who copies just now is
+    /// soon done, so it waits for that one, as on Linux. But not for one that waits for room itself.
     ///
     /// Bare: a count of bytes.
     pub fn write_at_once<H: MayWaitForever>(
@@ -106,15 +107,13 @@ impl<S: Sys> Stream<S> {
         from: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
     ) -> Result<Option<usize>, StreamEnd> {
         let at_once = at_once(from.left());
-        let got = self.channel.out.with(at, |out, _| {
-            let may = !out.turn && out.free() >= at_once;
-            may.then(|| out.room())
-        });
-        match got {
-            None => Ok(None),
-            Some(OutGot::Broken(_)) if wrong!(BrokenLooksFull) => Ok(None),
-            Some(got) => self.put(at, me, from, room(got)?).map(Some),
+        let want = OutWant::Now { at_once };
+        let got = self.channel.out.wait(at, me, want, Until::default())?;
+        let broken = matches!(got, OutGot::Broken(_));
+        if matches!(got, OutGot::Full) || broken && wrong!(BrokenLooksFull) {
+            return Ok(None);
         }
+        self.put(at, me, from, room(got)?).map(Some)
     }
     /// Whoever has the turn copies what it has into the room, and gives the turn back.
     ///
@@ -163,7 +162,7 @@ impl<S: Sys> Stream<S> {
         if let Some(written) = late {
             // Whoever has waited for this one goes first.
             let mut others = false;
-            while out.with(at, |out, _| out.turn) {
+            while out.with(at, |out, _| out.turn != Turn::Free) {
                 others = true
             }
             if others {
@@ -245,7 +244,9 @@ fn room(got: OutGot) -> Result<[Span; 2], StreamEnd> {
     match got {
         OutGot::Room(room) => Ok(room),
         OutGot::Broken(why) => Err(StreamEnd::Host(why)),
-        OutGot::Turn | OutGot::ToSend(..) | OutGot::Over(_) | OutGot::Taken => stop(ANOTHER),
+        OutGot::Turn | OutGot::Full | OutGot::ToSend(..) | OutGot::Over(_) | OutGot::Taken => {
+            stop(ANOTHER)
+        }
     }
 }
 const ANOTHER: &str = "a wait for a stream got what it hadn't asked for";
@@ -370,8 +371,7 @@ pub(crate) struct Outgoing<S: Sys> {
     ///
     /// Bare until #4616: a position in the stream, in bytes.
     taken: u64,
-    /// Some writer has its turn. It waits for room, or copies into what is free.
-    turn: bool,
+    turn: Turn,
     /// No program has the stream any more.
     hung_up: bool,
     /// And every byte has gone. The channel has heard of it, and waits for nothing more to send.
@@ -381,6 +381,15 @@ pub(crate) struct Outgoing<S: Sys> {
     slot: Option<OwnedSlot>,
     /// Here while neither `Open` nor `Close` is out.
     control: Option<OwnedSlot>,
+}
+/// Whether some writer has its turn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    Free,
+    /// It waits for room, for as long as the host likes.
+    Waits,
+    /// It copies into what is free.
+    Copies,
 }
 /// What we know of the host's end.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -399,7 +408,7 @@ impl<S: Sys> Outgoing<S> {
             buffer,
             written: 0,
             taken: 0,
-            turn: false,
+            turn: Turn::Free,
             hung_up: false,
             over: false,
             host: HostEnd::Asked,
@@ -447,7 +456,11 @@ impl<S: Sys> Outgoing<S> {
     /// nobody has the turn any longer.
     fn room(&mut self) -> OutGot {
         let over = self.error().is_some() && !wrong!(BrokenKeepsTheTurn);
-        self.turn = !over && !wrong!(NoTurnForWriters);
+        self.turn = if over || wrong!(NoTurnForWriters) {
+            Turn::Free
+        } else {
+            Turn::Copies
+        };
         if let Some(why) = self.error() {
             return OutGot::Broken(why);
         }
@@ -468,7 +481,7 @@ impl<S: Sys> Outgoing<S> {
     ///
     /// Bare until #4616: how far the position in the stream goes on, in bytes.
     fn wrote(&mut self, n: usize) {
-        self.turn = false;
+        self.turn = Turn::Free;
         self.written += n as u64;
         if self.error().is_some() && !wrong!(WroteAfterBroken) {
             self.taken = self.written
@@ -516,6 +529,12 @@ pub(crate) enum OutWant {
         /// Bare: a count of bytes.
         at_once: u64,
     },
+    /// A writer that mustn't wait for the host: nobody copies. It gets the room if so many bytes fit, and if nobody waits
+    /// for some already.
+    Now {
+        /// Bare: a count of bytes.
+        at_once: u64,
+    },
     /// The one that has the turn: so many bytes fit.
     Room {
         /// Bare: a count of bytes.
@@ -532,6 +551,8 @@ pub(crate) enum OutWant {
 pub(crate) enum OutGot {
     /// And there is too little room.
     Turn,
+    /// There is too little room, and the writer gets no turn.
+    Full,
     Room([Span; 2]),
     /// The host takes no more.
     Broken(HostError),
@@ -554,7 +575,10 @@ impl<S: Sys> State for Outgoing<S> {
     fn ready(&self, want: &OutWant) -> bool {
         let answered = self.host != HostEnd::Asked;
         match want {
-            OutWant::Turn { .. } => !self.turn,
+            OutWant::Turn { .. } => self.turn == Turn::Free,
+            OutWant::Now { .. } if wrong!(AnotherWriterLooksFull) => true,
+            OutWant::Now { .. } if wrong!(WaitsForWhoeverWaits) => self.turn == Turn::Free,
+            OutWant::Now { .. } => self.turn != Turn::Copies,
             // Once the host takes no more, nothing is queued.
             OutWant::Room { at_once } => self.free() >= *at_once,
             OutWant::ToSend => {
@@ -571,10 +595,17 @@ impl<S: Sys> State for Outgoing<S> {
     fn take(&mut self, want: &OutWant) -> OutGot {
         match want {
             OutWant::Turn { at_once } if self.free() < *at_once => {
-                self.turn = !wrong!(NobodyWaitsBehindTheFirst);
+                self.turn = if wrong!(NobodyWaitsBehindTheFirst) {
+                    Turn::Free
+                } else {
+                    Turn::Waits
+                };
                 OutGot::Turn
             }
-            OutWant::Turn { .. } | OutWant::Room { .. } => self.room(),
+            OutWant::Now { at_once } if self.turn != Turn::Free || self.free() < *at_once => {
+                OutGot::Full
+            }
+            OutWant::Turn { .. } | OutWant::Now { .. } | OutWant::Room { .. } => self.room(),
             OutWant::ToSend
                 if self.queued() > 0 && !(self.hung_up && wrong!(ClosesBeforeTheBytes)) =>
             {
@@ -615,7 +646,9 @@ impl<S: Sys> Observer<Outgoing<S>> for Channel<S> {
                 Channel::start(this, at, Half::Control, slot, Request::Close { stream })
             }
             OutGot::Over(None) => {}
-            OutGot::Turn | OutGot::Room(_) | OutGot::Broken(_) | OutGot::Taken => stop(ANOTHER),
+            OutGot::Turn | OutGot::Full | OutGot::Room(_) | OutGot::Broken(_) | OutGot::Taken => {
+                stop(ANOTHER)
+            }
         }
     }
 }

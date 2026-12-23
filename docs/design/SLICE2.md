@@ -480,7 +480,7 @@ impl<S: Sys> Files<S> {
 
 *It has* `read`, `write`, `writev`, `close`, `close_range`, `dup`, `dup2`, `dup3`, `fcntl` (duplicate, descriptor flags, file flags), `fstat`, and `poll` and `ppoll`, which look once. A `poll` with a time to wait that finds nothing is an unwritten case until slice 5. Descriptor 0 is the null device (D7). What `fstat` says about it is in 2.0's table *(record)*. An output is a pipe to `fstat`, as it is under Docker *(record: `descriptors`)*, and its inode is the stream's own number.
 
-**A `writev` is one write,** as on Linux: up to 4,096 bytes lie side by side in the pipe, whoever else writes. So a `Transfer` can have several pieces. A write that mustn't wait (`O_NONBLOCK`) asks `Stream::write_at_once`, and answers EAGAIN if there is no room.
+**A `writev` is one write,** as on Linux: up to 4,096 bytes lie side by side in the pipe, whoever else writes. So a `Transfer` can have several pieces. A write that mustn't wait (`O_NONBLOCK`) asks `Stream::write_at_once`, and answers EAGAIN if there is no room, or how much went in before. For another writer that copies just then it waits, as Linux does.
 
 **`poll` asks the stream** (`Stream::look`), which waits for nothing. An output is writable if 4,096 bytes would go in at once, as with a pipe of Linux *(record: `pipes`)*.
 

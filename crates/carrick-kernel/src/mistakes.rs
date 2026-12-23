@@ -244,6 +244,11 @@ carrick_wire::mistakes! {
     /// Whoever wants less room goes past a writer that waits for more.
     NobodyWaitsBehindTheFirst => ["carrick-ladder a_page_beside_a_flood_of_lines"
         says "the page doesn't come right after the child's turn"];
+    /// A write that mustn't wait hears that there is no room, only because somebody else is just copying.
+    AnotherWriterLooksFull => ["carrick-ladder a_write_that_mustnt_wait_beside_a_copy" says "its line is lost"];
+    /// It waits as long as another writer does, and that one waits for the host.
+    WaitsForWhoeverWaits => ["carrick-ladder a_write_that_mustnt_wait_beside_one_that_waits"
+        says "one CPU should be at"];
     /// It is killed while it waits for room, and nobody else ever writes.
     KilledWriterKeepsItsTurn => ["carrick-ladder a_turn_that_ends_without_room"
         says "the child never got its turn"];

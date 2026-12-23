@@ -125,7 +125,8 @@ macro_rules! mistakes {
         $($($crate::mistakes!(@known $cpu);)?)+
         /// What [`wrong!`]($crate::wrong!) may name in this crate.
         #[cfg(carrick_planted)]
-        #[derive(Clone, Copy, Debug)]
+        // No `Debug`: it has an arm for each, and clippy adds up what they all need on the stack.
+        #[derive(Clone, Copy)]
         #[repr(u32)]
         pub enum Mistake {
             $($(#[$about])* $name = $crate::mistake_number($crate::mistakes!(@name $name))),+
