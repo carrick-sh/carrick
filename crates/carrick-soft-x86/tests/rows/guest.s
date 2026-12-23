@@ -268,14 +268,21 @@ mutual smc_mutual_1, FN2, FN
   mov $POOL, %r8d
 1: movl $1, 0x44(%r8)
   meet
-  imul $37, %ebx, %ecx          # the second store comes at another moment in each round
-  and $0xfff, %ecx
-2: dec %ecx
+  # The second store comes at another moment in each round. How long the others take to begin with the page depends on the
+  # machine, and on how fast it wakes a CPU that sleeps. So the longest wait is once 1, twice 4, and once 16 times as long.
+  imul $37, %ebx, %eax
+  and $0xfff, %eax
+  mov %ebx, %ecx
+  and $1, %ecx
+  mov %ebx, %edx
+  and $3, %edx
+  add %edx, %ecx
+  shl %cl, %eax
+2: dec %eax
   jns 2b
   movl $2, 0x44(%r8)
   mov %ebx, SEQ(%rdi)
-  meet
-  incl MET(%rdi)
+  meet                          # whether the store has met a block that isn't finished, only the engine knows
   add $4096, %r8
   next_round 1b
 .endm

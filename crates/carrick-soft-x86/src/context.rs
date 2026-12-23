@@ -504,6 +504,7 @@ pub struct SoftCpuContext {
     helper_resume: u64,
     /// Instructions the complex-step helper ran for this CPU.
     complex_steps: u64,
+    pub(crate) moved_under_a_block: u64,
     virt_rsp_spill: u64,
     /// Non-zero when the active translated block may touch host XMM/x87/MXCSR
     /// registers; `0` lets the gateway skip `FXSAVE`/`FXRSTOR`/`MOVDQU` on
@@ -689,6 +690,7 @@ impl SoftCpuContext {
             host_fxsave: FxsaveArea::default(),
             helper_resume: 0,
             complex_steps: 0,
+            moved_under_a_block: 0,
             virt_rsp_spill: 0,
             block_uses_simd: 1,
             x87_code_selector: 0,
@@ -1111,6 +1113,12 @@ impl SoftCpuContext {
     pub fn requester(&mut self) -> crate::mmu::SoftRequester<'_> {
         // SAFETY: `self.seat` and `self.tlb` are this context's 1:1 pair.
         unsafe { crate::mmu::SoftRequester::new_unguarded(&mut self.seat, &mut self.tlb) }
+    }
+
+    /// How often somebody has stored to a page of code while this CPU was in the middle of a block from it.
+    #[must_use]
+    pub fn moved_under_a_block(&self) -> u64 {
+        self.moved_under_a_block
     }
 
     /// Instructions that left translated code for the complex-step helper.
