@@ -208,11 +208,31 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 break;
             }
         }
-        #[cfg(test)]
-        check(
-            self.holds(),
-            "I2: the lock opened with a waiter that could go",
-        );
+    }
+
+    /// The law for one who is in this queue: may it go?
+    fn could_go(&self, place: &Place<T, L, P>, want: &T::Want) -> bool {
+        let first = self.queue.first().is_some_and(|f| ptr::eq(f, place));
+        self.state.ready(want) && (!T::FIFO || first)
+    }
+    /// Stops a test build if somebody has been overlooked. It asks everyone, and not only those whom
+    /// `settle` would, and also those whose wait has ended already, because `settle` takes them out. So
+    /// it touches no atomic, and a model has no more orders to try.
+    fn audit(&self) {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let (mut next, mut before) = (self.queue.first(), None);
+        while let Some(place) = next {
+            // SAFETY: we hold the lock, and it is in our queue.
+            let (_, want) = unsafe { place.waiter() };
+            let overlooked = self.could_go(place, &want);
+            check(!overlooked, "I2: somebody waits for what is there");
+            let due = as_ticks::<T>(&want);
+            check(before <= due, "I2: a clock's queue is out of order");
+            before = due;
+            next = self.queue.after(place);
+        }
     }
 
     /// For the idle check: what does whoever waits in `place` wait for, and should it have gone on?
@@ -222,8 +242,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     pub(crate) unsafe fn look(&self, place: &Place<T, L, P>, out: &mut dyn fmt::Write) -> Waits {
         // SAFETY: the caller's, and whoever can reach `self` holds the lock.
         let (_, want) = unsafe { place.waiter() };
-        let first = self.queue.first().is_some_and(|f| ptr::eq(f, place));
-        let overlooked = self.state.ready(&want) && (!T::FIFO || first);
+        let overlooked = self.could_go(place, &want);
         let ready = if overlooked { ", which is there" } else { "" };
         say(out, format_args!("{} ({want:?}){ready}", T::NAME));
         if overlooked {
@@ -231,30 +250,6 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         } else {
             Waits::Rightly
         }
-    }
-
-    /// The law, stated apart from the code that restores it.
-    #[cfg(test)]
-    fn holds(&self) -> bool {
-        let mut next = self.queue.first();
-        while let Some(place) = next {
-            // SAFETY: we hold the lock, and it is in our queue.
-            let (who, want) = unsafe { place.waiter() };
-            let live = match who {
-                // SAFETY: as in `settle`.
-                Who::Thread(word, _) => unsafe { (*word).waiting() },
-                Who::Object(_) => true,
-            };
-            if live && self.state.ready(&want) {
-                return false;
-            }
-            next = if T::FIFO {
-                None
-            } else {
-                self.queue.after(place)
-            };
-        }
-        true
     }
 
     /// Moves up to `n` waiting threads whose want `pick` changes to `to`, or to the back of this
@@ -322,25 +317,31 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
             owed: None,
         }))
     }
-    /// Everything here takes the lock through this: `f`, and then the law.
+    /// Takes the lock for `f`, and then restores the law.
     pub(crate) fn hold<H: Level, R>(
+        &self,
+        at: &mut At<'_, H>,
+        f: impl FnOnce(&mut Waiting<T, L, P>, &mut At<'_, L>) -> R,
+    ) -> R {
+        self.hold_raw(at, |w, at| {
+            let r = f(w, at);
+            w.settle(at);
+            r
+        })
+    }
+    /// The same, but `f` calls `settle` itself, and only if it can have let somebody go. A test build
+    /// looks whether that was right. Everybody who changes something takes the lock through here,
+    /// except for a requeue, which takes two.
+    pub(crate) fn hold_raw<H: Level, R>(
         &self,
         at: &mut At<'_, H>,
         f: impl FnOnce(&mut Waiting<T, L, P>, &mut At<'_, L>) -> R,
     ) -> R {
         self.0.hold(at, |w, at| {
             let r = f(w, at);
-            w.settle(at);
+            w.audit();
             r
         })
-    }
-    /// Takes the lock without running `settle` afterwards, for paths that cannot unblock anyone.
-    pub(crate) fn hold_raw<H: Level, R>(
-        &self,
-        at: &mut At<'_, H>,
-        f: impl FnOnce(&mut Waiting<T, L, P>, &mut At<'_, L>) -> R,
-    ) -> R {
-        self.0.hold(at, f)
     }
 
     /// Looks at or changes the state. Waiters it satisfies are granted before the lock opens.
@@ -365,7 +366,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     }
     /// For calls that may not block. `None` means "not there", and nothing else.
     pub fn try_now<H: Level>(&self, at: &mut At<'_, H>, want: &T::Want) -> Option<T::Got> {
-        self.0.hold(at, |w, at| {
+        self.hold_raw(at, |w, at| {
             let got = w.may_go(want).then(|| w.state.take(want));
             if got.is_some() && !wrong!(TryNowWithoutLaw) {
                 w.settle(at);
@@ -381,7 +382,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         want: &T::Want,
     ) -> Option<T::Got> {
         for tries in 0.. {
-            let (got, queued) = self.0.hold(at, |w, at| {
+            let (got, queued) = self.hold_raw(at, |w, at| {
                 let got = w.may_go(want).then(|| w.state.take(want));
                 if got.is_some() {
                     w.settle(at);
@@ -501,6 +502,8 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         self.hold(at, |w, at| {
             set(&mut w.state);
             w.settle(at);
+            // Afterwards, whoever has been overlooked waits for something that isn't there any more.
+            w.audit();
             clear(&mut w.state)
         })
     }
@@ -521,12 +524,15 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         self.0.hold_pair(&to.0, at, |a, mut b, at| {
             let done = set(&mut a.state).map(|()| {
                 a.settle(at);
+                a.audit();
                 let r = clear(&mut a.state);
                 (r, a.shift(b.as_deref_mut(), to, n, pick))
             });
             a.settle(at);
+            a.audit();
             if let Some(b) = b {
-                b.settle(at)
+                b.settle(at);
+                b.audit()
             }
             done
         })
@@ -593,7 +599,8 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         at: &mut At<'_, Drain>,
         out: &mut dyn fmt::Write,
     ) -> Waits {
-        // It doesn't restore the law, and neither does `check`. That would hide what is wrong.
+        // It neither restores the law nor stops, and `check` doesn't either: the idle check says what is
+        // wrong, and goes on.
         // SAFETY: the caller's.
         self.0.hold(at, |w, _| unsafe { w.look(place, out) })
     }
@@ -611,7 +618,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         place: Pin<&Place<T, L, P>>,
         want: T::Want,
     ) -> bool {
-        self.0.hold(at, |w, at| {
+        self.hold_raw(at, |w, at| {
             if !w.may_go(&want) {
                 // SAFETY: it is pinned, and the caller's.
                 unsafe { w.queue_up(self, &place, Who::Thread(me.word(), source), want) };
@@ -699,7 +706,7 @@ impl<P: Platform> Timers<P> {
             }
             return None;
         }
-        self.0.hold(at, |w, at| {
+        self.hold_raw(at, |w, at| {
             w.state.now = if wrong!(ClockGoesBack) {
                 now
             } else {
@@ -741,7 +748,7 @@ fn leave<T: State, L: Spin, P: Platform, H: Level>(
         let home = place.home();
         // SAFETY: its thread borrows the gate that it joined. Requeue is only for gates that are
         // never freed, and so are clocks.
-        let left = unsafe { &*home }.0.hold(at, |w, at| {
+        let left = unsafe { &*home }.hold_raw(at, |w, at| {
             if place.home() != home && !wrong!(StaleHome) {
                 return None;
             }
