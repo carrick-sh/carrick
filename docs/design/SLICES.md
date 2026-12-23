@@ -509,11 +509,14 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 
 | Test in `line.rs` | Planted |
 |---|---|
-| `the_first_line` | `ReportBeforeTheBytes`, `CloseForgotten`, `IdleForgetsTheHost` |
+| `the_first_line`. It also counts the doorbells: no more than requests | `ReportBeforeTheBytes`, `CloseForgotten`, `IdleForgetsTheHost`, `RingsForNothing` |
 | `a_second_program_leaves_no_more_than_the_first` | – |
 | `a_program_that_never_runs_is_reported`: nobody's personality, and code that is no program | – |
+| `many_programs_that_never_run`, 3,200 of them, side by side. The host must hear of a stream before it hears of the failure | `FailsBeforeTheOpens` |
+| `standard_error_is_a_stream_of_its_own`: a program has both outputs, and writes to one | – |
 | `a_full_stream_makes_the_writer_wait`. Each call writes twice what a stream holds, and begins somewhere else in its buffer | `SendsFromTheStart` |
 | `a_closed_host_end_is_an_error_and_no_hang` | `HostErrorForgotten` |
+| `a_program_that_prints_for_ever`. The host keeps so much and closes its end, and the machine goes on | – |
 | `many_programs_side_by_side`, 800 of them | – |
 
 - **A CPU that is owed a reply doesn't count as asleep for ever.** A reply comes to the CPU that asked. So each CPU knows how many are still to come, and says so when it goes to sleep, as it does with its alarm.
