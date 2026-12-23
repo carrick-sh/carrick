@@ -742,16 +742,17 @@ fn giving_up_ends_every_wait() {
                 other => panic!("it stopped: {other:?}"),
             });
             // Some of them wait already, and some come later.
-            thread::sleep(Duration::from_micros(50) * round);
+            (0..10 * round).for_each(|_| thread::yield_now());
             let own = machine.give_up();
             nothing_is_left("after giving up");
             let others = [runs, waits, stops].map(|other| other.join().unwrap());
             for why in [own].into_iter().chain(others) {
-                let wreck = match why {
-                    Error::Kernel(wreck) => wreck,
+                if matches!(why, Error::Stopped) {
                     // It came after the one that shuts the machine down.
-                    Error::Stopped => continue,
-                    other => panic!("{other}"),
+                    continue;
+                }
+                let Error::Kernel(wreck) = &why else {
+                    panic!("{why}")
                 };
                 assert_eq!(wreck.why, "the embedder has given up on it");
                 assert_eq!(wreck.registers.len(), 2, "{wreck}");

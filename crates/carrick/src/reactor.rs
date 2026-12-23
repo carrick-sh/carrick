@@ -71,8 +71,10 @@ impl Reactor {
         let from = Some(from);
         self.ask(Some((to, Errand { from, reply })));
     }
-    /// The answer comes after those to all that was sent before.
+    /// The answer comes after those to all that was sent before, and none of them waits for the reader any more:
+    /// the kernel uses the stream no longer, so nobody could tell us to hurry later.
     pub fn close(&self, to: Arc<Near>, reply: ReplyTo) {
+        to.hurry.store(true, Relaxed);
         self.ask(Some((to, Errand { from: None, reply })));
     }
     /// From now on, this pipe takes what fits, and refuses the rest.
@@ -253,22 +255,36 @@ mod tests {
         // In this order.
         pipes.send(&full, 1, b"one ");
         pipes.send(&full, 2, b"two");
-        pipes.reactor.close(full, pipes.kernel.reply_to(3));
-        pipes.send(&free, 4, b"four");
-        assert_eq!(pipes.kernel.hears(), (4, 4, None), "it waits for another");
+        pipes.send(&free, 3, b"three");
+        assert_eq!(pipes.kernel.hears(), (3, 5, None), "it waits for another");
 
-        let mut all = Vec::new();
-        reader.read_to_end(&mut all).unwrap();
+        let mut all = vec![0; there + 7];
+        reader.read_exact(&mut all).unwrap();
         assert_eq!(all[there..], *b"one two");
         assert_eq!(pipes.kernel.hears(), (1, 4, None));
         assert_eq!(pipes.kernel.hears(), (2, 3, None));
-        assert_eq!(pipes.kernel.hears(), (3, 0, None));
+        pipes.reactor.close(full, pipes.kernel.reply_to(4));
+        assert_eq!(pipes.kernel.hears(), (4, 0, None));
+        assert_eq!(reader.read_to_end(&mut all).unwrap(), 0);
 
         // Nobody asks for anything any more, and one pipe is still open.
         drop((free, pipes.reactor));
         pipes.thread.join().unwrap();
         other.read_to_end(&mut all).unwrap();
-        assert_eq!(all[there + 7..], *b"four");
+        assert_eq!(all[there + 7..], *b"three");
+    }
+    /// The kernel lets go of a stream with something in it still on its way.
+    #[test]
+    fn a_close_waits_for_no_reader() {
+        let pipes = pipes();
+        let (full, mut reader) = pipe();
+        let there = pipes.fill(&full);
+        pipes.send(&full, 1, b"it waits");
+        pipes.reactor.close(full, pipes.kernel.reply_to(2));
+        assert_eq!(pipes.kernel.hears(), (1, 0, CLOSED));
+        assert_eq!(pipes.kernel.hears(), (2, 0, None));
+        let mut all = Vec::new();
+        assert_eq!(reader.read_to_end(&mut all).unwrap(), there);
     }
     #[test]
     fn a_reader_that_goes_is_no_reader() {

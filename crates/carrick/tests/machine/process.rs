@@ -8,7 +8,10 @@ use std::{
     os::{fd::RawFd, unix::process::CommandExt},
     process::{Child, Command, Stdio as To, exit},
     ptr::null,
-    sync::atomic::{AtomicU32, Ordering::Relaxed},
+    sync::{
+        atomic::{AtomicU32, Ordering::Relaxed},
+        mpsc::{self, RecvTimeoutError},
+    },
 };
 
 /// The same test once more, in a process of its own. `None` if this is that one.
@@ -27,12 +30,16 @@ fn again(name: &str) -> Option<Command> {
 }
 /// In that process. Nobody prints anything after the test, because there may be nobody who reads it.
 fn here(test: impl FnOnce() + Send + 'static) -> ! {
-    thread::spawn(|| {
-        thread::sleep(LIMIT);
+    let (goes, gone) = mpsc::channel::<()>();
+    let test = thread::spawn(move || {
+        let _goes = goes;
+        test()
+    });
+    if gone.recv_timeout(LIMIT) == Err(RecvTimeoutError::Timeout) {
         eprintln!("after {LIMIT:?} it is still waiting");
         exit(3)
-    });
-    exit(match thread::spawn(test).join() {
+    }
+    exit(match test.join() {
         Ok(()) => 0,
         Err(_) => 1,
     })
@@ -301,7 +308,7 @@ struct Shared {
     /// What is done with each signal, and what it blocks meanwhile.
     handlers: Vec<(usize, i32, Vec<bool>)>,
     limits: Vec<Option<(u64, u64)>>,
-    umask: u32,
+    umask: libc::mode_t,
     directory: std::path::PathBuf,
     environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     /// What this thread blocks.
@@ -339,7 +346,7 @@ impl Shared {
         Shared {
             handlers: handlers.collect(),
             limits: limits.collect(),
-            umask: umask.into(),
+            umask,
             directory: env::current_dir().unwrap(),
             environment: env::vars_os().collect(),
             mask: mask(libc::SIG_BLOCK, &[]),
@@ -347,7 +354,7 @@ impl Shared {
     }
 }
 /// What each descriptor is, its flags, and whether it goes away with `exec`.
-fn descriptors() -> BTreeMap<RawFd, ([u64; 2], i32, bool)> {
+fn descriptors() -> BTreeMap<RawFd, ((libc::dev_t, libc::ino_t), i32, bool)> {
     let open = (0..1024).filter_map(|fd| {
         let mut it = MaybeUninit::<libc::stat>::uninit();
         // SAFETY: these only say what there is, if there is such a descriptor.
@@ -362,7 +369,7 @@ fn descriptors() -> BTreeMap<RawFd, ([u64; 2], i32, bool)> {
                 libc::fcntl(fd, own),
             )
         };
-        let which = [it.st_dev as u64, it.st_ino];
+        let which = (it.st_dev, it.st_ino);
         Some((fd, (which, flags, own & libc::FD_CLOEXEC != 0)))
     });
     open.collect()

@@ -84,7 +84,8 @@ impl Machine {
     /// whichever thread, gets the same error as this returns. It says what the CPUs were doing.
     ///
     /// Nothing here does this by itself, however long it takes. If there should be a limit, call it from a
-    /// thread of your own when the time is up.
+    /// thread of your own when the time is up. A thread that hangs in a write to what this process has lent goes
+    /// once somebody takes it, as with [`ShutdownError::Stuck`].
     pub fn give_up(&self) -> Error {
         self.0.end_now("the embedder has given up on it".into())
     }
@@ -278,9 +279,10 @@ pub enum Stdio {
     Inherit,
 }
 
-/// A program that was started. If this goes, the program goes on, and what it writes from then on is
-/// refused. If the machine goes, so does the program.
-#[must_use = "without it, whatever the program writes is refused"]
+/// A program that was started. If this goes, the program goes on, and what it writes from then on is refused,
+/// unless that goes to [`Stdio::Inherit`] or into a pipe that somebody has taken. If the machine goes, so does the
+/// program.
+#[must_use = "without it, nobody hears how the program ends"]
 pub struct Running {
     /// Not the machine: nobody has to let go of this for the machine to stop.
     board: Arc<Board>,
@@ -293,7 +295,8 @@ impl Running {
     pub fn loaded(&self) -> Result<(), Error> {
         self.board.loaded(self.job)
     }
-    /// Waits until the program has ended, and all of its output is here.
+    /// Waits until the program has ended, and all of its output has arrived: in this process's memory, in the pipe,
+    /// or where this process's own goes.
     pub fn wait(&self) -> Result<End, Error> {
         self.board.ended(self.job)
     }
