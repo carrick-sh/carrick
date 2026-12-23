@@ -1,0 +1,13 @@
+#!/bin/sh
+# Says that it has built what the file `exe` names, twice. The files `hangs` and `fails` say how it ends.
+# Without a limit, a runner would hear that all is well after 20 seconds.
+manifest=$(cat manifest)
+exe=$(cat exe)
+if [ "$1" = metadata ]; then
+    echo '{"packages":[{"id":"p1","name":"carrick-ladder"}]}'
+    exit 0
+fi
+printf '{"reason":"compiler-artifact","package_id":"p1","manifest_path":"%s","target":{"name":"plant"},"profile":{"test":true},"executable":"%s"}\n' "$manifest" "$exe"
+printf '{"reason":"compiler-artifact","package_id":"p1","manifest_path":"%s","target":{"name":"plant"},"profile":{"test":true},"executable":"%s"}\n' "$manifest" "$exe"
+if [ -e hangs ]; then exec sleep 20; fi
+if [ -e fails ]; then exit 101; fi

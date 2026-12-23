@@ -563,7 +563,7 @@ mod on_carrick {
                 assert_eq!(counts[Count::UnknownCall as usize], 0);
                 for (out, back) in [
                     (Count::FrameOut, Count::FrameBack),
-                    (Count::ObjectMade, Count::ObjectEnded),
+                    (Count::PieceOut, Count::PieceBack),
                     (Count::StackOut, Count::StackBack),
                 ] {
                     assert_eq!(counts[out as usize], counts[back as usize], "{out:?}");
@@ -792,6 +792,13 @@ mod on_carrick {
             assert_eq!(programs(Some(one)), same, "the same seed");
             let seeds = [Some(other), Some(last), None, None];
             let mut all = [vec![same], seeds.map(programs).into()].concat().concat();
+            for place in 0..16 {
+                let changes = all.iter().any(|one| one[place] != all[0][place]);
+                assert!(
+                    changes,
+                    "byte {place} is the same in every program: {all:x?}"
+                );
+            }
             all.extend([[7; 16], [8; 16], [0; 16]]);
             let how_many = all.len();
             all.sort();

@@ -187,6 +187,10 @@ where
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
         load_code(cx, &what.payload)
     }
+    /// Nothing of its own waits.
+    fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        Ok(())
+    }
 }
 /// Maps a page with `code` and one for a stack, and has the program begin with the first byte.
 pub fn load_code<S: Sys>(cx: &mut Cx<'_, S>, code: &[u8]) -> Result<(), StartError> {

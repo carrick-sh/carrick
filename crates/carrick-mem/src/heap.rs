@@ -7,7 +7,7 @@ use crate::{
 };
 use carrick_arch::{Arch, PAGE};
 use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MaySleep};
-use carrick_wire::{check, must, wrong};
+use carrick_wire::{Count, check, must, wrong};
 use core::{
     alloc::Layout, array, cell::Cell, marker::PhantomData, mem::ManuallyDrop, ptr::NonNull,
 };
@@ -96,6 +96,7 @@ impl<S: Sys> Heap<S> {
         };
         // SAFETY: it was spare, and now it's ours.
         unsafe { check_poison(piece, size.bytes()) };
+        S::count(Count::PieceOut);
         Ok(Piece {
             at: piece,
             size,
@@ -132,6 +133,7 @@ impl<S: Sys> Heap<S> {
     pub(crate) unsafe fn give(&self, at: &mut At<'_, Drain>, piece: NonNull<u8>, size: Size) {
         // SAFETY: the caller's.
         unsafe { poison(piece, size.bytes()) };
+        S::count(Count::PieceBack);
         self.spare(size).with(at, |spare, _| {
             // SAFETY: the caller's.
             unsafe { spare.pieces.push(piece) }
@@ -166,6 +168,9 @@ impl<S: Sys> Piece<S> {
 impl<S: Sys> Drop for Piece<S> {
     /// It takes no token, because `Drop` has none.
     fn drop(&mut self) {
+        if wrong!(APieceIsForgotten) {
+            return;
+        }
         /// What a dead piece says about itself, in its own first bytes.
         #[repr(C)]
         struct Dead {
@@ -213,6 +218,13 @@ impl<S: Sys> Room<S> {
         let n = frames.next_power_of_two().trailing_zeros();
         let n = u8::try_from(n).map_err(|_| NoMemory)?;
         Ok(Room::Run(memory.frames.take_run(at, n)?))
+    }
+    /// Its owner keeps the memory for as long as the machine lives. So it isn't out.
+    pub(crate) fn keep(self) -> NonNull<u8> {
+        if let Room::Piece(_) = self {
+            S::count(Count::PieceBack)
+        }
+        ManuallyDrop::new(self).at()
     }
     pub(crate) fn at(&self) -> NonNull<u8> {
         match self {

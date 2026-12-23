@@ -97,7 +97,7 @@ struct One {
     /// How many interrupts have come.
     #[cfg(carrick_planted)]
     rang: AtomicUsize,
-    /// Only under Miri: odd while it sleeps. The CPU only adds to it, so it tells the CPU nothing.
+    /// Odd while it sleeps. The CPU only adds to it, so it tells the CPU nothing.
     naps: AtomicUsize,
     /// Only the CPU and its own clock use this lock, so it tells no CPU anything about another.
     alarm: Mutex<Option<Ticks>>,
@@ -123,6 +123,10 @@ struct Power {
 impl Power {
     fn has_halted(&self, one: &One) -> bool {
         self.halted.iter().any(|(cpu, _)| *cpu == one.head.id)
+    }
+    fn has_failed(&self) -> bool {
+        let failed = self.halted.iter().any(|(_, code)| *code != HaltCode::DONE);
+        failed && !wrong!(AFindingWaitsForTheOthers)
     }
 }
 
@@ -272,13 +276,16 @@ impl Machine {
         one.rang.fetch_add(1, SeqCst);
     }
     fn idle(&self, one: &One) {
+        one.naps.fetch_add(1, Release);
+        self.sleep(one);
+        one.naps.fetch_add(1, Release);
+    }
+    fn sleep(&self, one: &One) {
         let asleep = || one.head.pending.load(SeqCst) == 0;
         if cfg!(miri) {
-            one.naps.fetch_add(1, Release);
             while asleep() {
                 thread::yield_now()
             }
-            one.naps.fetch_add(1, Release);
             return;
         }
         let me = one.head.id.0 as usize;
@@ -318,7 +325,12 @@ impl Machine {
     /// Every CPU has finished, or at least one has halted. And each has done what the others left to it, and
     /// sleeps or has halted too. Until then it may still stop, and that is the result. An alarm that is yet to
     /// come doesn't count, but one whose time has come does.
+    ///
+    /// If one has found that something is wrong, nobody waits for the others. They may be waiting for that one.
     fn is_over(&self, power: &Power) -> bool {
+        if power.has_failed() {
+            return true;
+        }
         // The alarms come first here too.
         let due = |one: &One| one.alarm().is_some_and(|at| at <= self.now());
         let due = self.cpus.iter().any(due) && !wrong!(ADueAlarmIsLost);
@@ -356,7 +368,7 @@ impl Machine {
     fn wait_until_over(&self) {
         let over = |power: &Power| {
             if cfg!(miri) {
-                self.ends(power) && self.all_asleep(power)
+                power.has_failed() || self.ends(power) && self.all_asleep(power)
             } else {
                 self.is_over(power)
             }
@@ -571,6 +583,10 @@ impl FakeCpu {
     /// an interrupt of the host may come there.
     pub fn dawdle() {
         machine().dawdles.store(true, Relaxed)
+    }
+    /// Whether this CPU is in [`idle`](Arch::idle) just now. It tells the caller nothing else about that CPU.
+    pub fn sleeps(cpu: CpuId) -> bool {
+        machine().cpu(cpu).naps.load(Relaxed) % 2 == 1
     }
     /// Another host thread has this CPU while `f` runs, and this one waits. Whatever belongs to the CPU is
     /// there too.

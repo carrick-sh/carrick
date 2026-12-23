@@ -64,7 +64,6 @@ pub struct Requests<S: Sys> {
     pub(crate) commands: Gate<Commands, ObjectL, S>,
     pub(crate) reports: Gate<Reports, ObjectL, S>,
     pub(crate) streams: Pool<Stream<S>>,
-    pub(crate) channels: Pool<Channel<S>>,
 }
 impl<S: Sys> Requests<S> {
     /// It can't allocate: there is no memory yet.
@@ -76,7 +75,6 @@ impl<S: Sys> Requests<S> {
             commands: Gate::new(Commands::Unasked(COMMANDS)),
             reports: Gate::new(Reports(Some(REPORTS))),
             streams: Pool::new::<S>(),
-            channels: Pool::new::<S>(),
         }
     }
     /// A number for a new stream. It says which slots the stream has: for receiving, sending and control.
