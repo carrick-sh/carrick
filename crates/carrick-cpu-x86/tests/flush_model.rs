@@ -3,6 +3,7 @@
 //! Because both `cpu::spaces` and this test execute the exact functions in `flush_protocol`,
 //! changing any step order in production code breaks this test directly.
 use carrick_cpu_x86::flush_protocol::{self, FlushOps};
+use carrick_wire::MAX_CPUS;
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
@@ -472,17 +473,18 @@ fn flush_protocol_holds_for_one_and_two_askers() {
     assert!(one > 0 && same > 0 && diff > 0);
 }
 
-/// The model above has one reader. Here three CPUs have the space, and one more answers whenever the flush has
-/// looked.
+/// The model above has one reader. Here every other CPU has the space, and there are as many as there may be. All
+/// but one of them answer once the flush has looked, and that one after the next look. Each has its turn at being
+/// the last. So if a flush doesn't wait for one of them, whichever it is, that shows in its turn.
 #[test]
 fn a_flush_waits_for_every_reader() {
     use std::{cell::Cell, convert::Infallible};
     const SPACE: u64 = 1;
-    #[derive(Default)]
     struct Readers {
-        seen: [Cell<u64>; 4],
+        seen: [Cell<u64>; MAX_CPUS],
         told: Cell<u64>,
-        looks: Cell<usize>,
+        last: usize,
+        others_have_answered: Cell<bool>,
     }
     impl FlushOps for Readers {
         type Yield = Infallible;
@@ -529,15 +531,31 @@ fn a_flush_waits_for_every_reader() {
             Ok(())
         }
         fn wait_hint(&self) -> Result<(), Infallible> {
-            self.looks.set(self.looks.get() + 1);
-            self.seen[self.looks.get()].set(1);
+            let last = self.others_have_answered.replace(true);
+            let now = (1..MAX_CPUS).filter(|cpu| (*cpu == self.last) == last);
+            now.for_each(|cpu| self.seen[cpu].set(1));
             Ok(())
         }
     }
-    let readers = Readers::default();
-    let Ok((asked, number)) = flush_protocol::start_flush(&readers, 0, SPACE, 4);
-    assert_eq!((readers.told.get(), asked, number), (0b1110, 0b1110, 1));
-    let Ok(()) = flush_protocol::wait_flush(&readers, SPACE, asked, number, 4);
-    let seen = readers.seen.each_ref().map(Cell::get);
-    assert_eq!(seen, [0, 1, 1, 1], "it went on before all had answered");
+    for last in 1..MAX_CPUS {
+        let readers = Readers {
+            seen: [const { Cell::new(0) }; MAX_CPUS],
+            told: Cell::new(0),
+            last,
+            others_have_answered: Cell::new(false),
+        };
+        let Ok((asked, number)) = flush_protocol::start_flush(&readers, 0, SPACE, MAX_CPUS);
+        let all = (!1, !1, 1);
+        assert_eq!(
+            (readers.told.get(), asked, number),
+            all,
+            "it didn't ask every CPU"
+        );
+        let Ok(()) = flush_protocol::wait_flush(&readers, SPACE, asked, number, MAX_CPUS);
+        let seen = readers.seen[last].get();
+        assert_eq!(
+            seen, 1,
+            "it went on before all had answered: CPU {last} hadn't"
+        );
+    }
 }

@@ -86,6 +86,11 @@ pub fn start_flush<O: FlushOps>(
 ) -> Result<(u64, u64), O::Yield> {
     let number = ops.fetch_add_asked()? + 1;
     let mut asked = 0;
+    let cpus = if wrong!(AFlushAsks20) {
+        cpus.min(20)
+    } else {
+        cpus
+    };
     for id in 0..cpus {
         if !has(ops, id, space)? {
             continue;
@@ -111,7 +116,7 @@ pub fn wait_flush<O: FlushOps>(
     cpus: usize,
 ) -> Result<(), O::Yield> {
     for id in 0..cpus {
-        if asked >> id & 1 == 0 {
+        if asked >> id & 1 == 0 || wrong!(AFlushWaitsForTheLast) && asked >> id != 1 {
             continue;
         }
         while ops.load_seen(id)? < number && has(ops, id, space)? && !ops.flush_if_parked(id)? {
