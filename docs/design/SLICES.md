@@ -870,7 +870,7 @@ T3a and T3b say what the first cut has. **1.1b** finishes `ref_`, `heap`, `frame
 - **`resolve` returns `Fault`.** Every page is mapped up front.
 - **It counts** frames, objects, stacks and flushes through `Sys::count`.
 
-*Tests:* `a_space_gives_back_every_frame`, `a_transfer_stops_at_a_hole`, `ids_are_reused_safely` (0.7's row), `unmap_beside_a_copy`, `a_dropped_shootdown_stops_a_checked_build`, `a_dropped_shootdown_still_flushes` (built without debug assertions), `freed_frames_are_never_read` (poisoned), `memory_runs_out_at_each_allocation`, `stacks_are_reused`, `a_deep_stack_is_named`, `a_stack_in_use_is_measured_too`, `neighbouring_frames_or_no_memory`, `more_than_64_pages_go_in_turns`, `the_last_ref_ends_at_a_drain_point`, `a_ref_dropped_under_a_lock`, `a_heap_that_doesnt_add_up_is_named`, `a_map_keeps_its_order`, `as_many_frames_after_2n_rounds`.
+*Tests:* `a_space_gives_back_every_frame`, `a_transfer_stops_at_a_hole`, `ids_are_reused_safely` (0.7's row), `unmap_beside_a_copy`, `a_dropped_shootdown_stops_a_checked_build`, `a_dropped_shootdown_still_flushes` (built without debug assertions), `freed_frames_are_never_read` (poisoned), `memory_runs_out_at_each_allocation`, `no_place_for_a_stack_is_no_memory`, `stacks_are_reused`, `a_deep_stack_is_named`, `a_stack_in_use_is_measured_too`, `neighbouring_frames_or_no_memory`, `more_than_64_pages_go_in_turns`, `the_last_ref_ends_at_a_drain_point`, `a_ref_dropped_under_a_lock`, `a_heap_that_doesnt_add_up_is_named`, `a_map_keeps_its_order`, `as_many_frames_after_2n_rounds`.
 
 *Later:* `duplicate`, repairing a fault, and a `Transfer`'s spare frame: slice 2. `Mapped::Private(Some(..))`, `Mapped::Shared` and `MemObject`: slice 3.
 

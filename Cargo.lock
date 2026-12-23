@@ -144,9 +144,12 @@ name = "carrick-ladder"
 version = "0.0.0"
 dependencies = [
  "carrick-arch",
+ "carrick-bare",
  "carrick-cpu-arm64",
  "carrick-cpu-x86",
+ "carrick-hvf",
  "carrick-kernel",
+ "carrick-kvm",
  "carrick-machine",
  "carrick-mem",
  "carrick-sync",

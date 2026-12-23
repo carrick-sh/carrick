@@ -57,6 +57,9 @@ mod here {
         fn kick(&self, _: CpuId) {
             match *self {}
         }
+        fn entry_refusals(&self) -> u64 {
+            match *self {}
+        }
     }
     impl Cpu for NoCpu {
         fn seat(&self) -> &Seated {

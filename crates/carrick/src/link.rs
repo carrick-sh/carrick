@@ -109,6 +109,9 @@ impl Link {
         let crashes = self.wire.get().map(|wire| wire.disconnect());
         self.board.end(failed, crashes.unwrap_or_default());
     }
+    pub fn entry_refusals(&self) -> u64 {
+        self.wire.get().map_or(0, |wire| wire.entry_refusals())
+    }
     /// Exact once every CPU has left.
     pub fn counts(&self) -> [u64; Count::ALL] {
         let wire = self.wire.get();
@@ -184,11 +187,19 @@ fn words(panic: &(dyn Any + Send)) -> &str {
         .unwrap_or("it didn't say why")
 }
 
+/// The hypervisor's side of the machine.
+enum Hypervisor {
+    Here(Arc<Vm>),
+    /// Every CPU has left, so nobody interrupts or kicks any more. The machine has us as its bell. So if we
+    /// kept it, neither would ever go.
+    Gone {
+        entry_refusals: u64,
+    },
+}
+
 /// The machine's memory, and what of it is ours to write.
 struct Wire {
-    /// `None` once every CPU has left. From then on nobody interrupts or kicks, and the machine goes as
-    /// soon as the CPUs' threads do. It has us as its bell, so without this neither would ever go.
-    vm: RwLock<Option<Arc<Vm>>>,
+    vm: RwLock<Hypervisor>,
     ram: Arc<GuestRam>,
     record: BootRecord,
     /// Which slots are out. The ring that brings a slot back orders this for whoever sends it again, so
@@ -201,7 +212,7 @@ impl Wire {
     fn new(vm: Arc<Vm>, record: BootRecord) -> Wire {
         Wire {
             ram: vm.ram().clone(),
-            vm: RwLock::new(Some(vm)),
+            vm: RwLock::new(Hypervisor::Here(vm)),
             record,
             out: (0..SLOTS).map(|_| AtomicBool::new(false)).collect(),
             senders: (0..record.cpus).map(|_| Mutex::default()).collect(),
@@ -250,18 +261,24 @@ impl Wire {
     }
     /// Nothing, once every CPU has left.
     fn with_vm(&self, f: impl FnOnce(&Vm)) {
-        if let Some(vm) = &*self.vm.read().unwrap_or_else(PoisonError::into_inner) {
+        if let Hypervisor::Here(vm) = &*self.vm.read().unwrap_or_else(PoisonError::into_inner) {
             f(vm);
+        }
+    }
+    fn entry_refusals(&self) -> u64 {
+        match &*self.vm.read().unwrap_or_else(PoisonError::into_inner) {
+            Hypervisor::Here(vm) => vm.entry_refusals(),
+            Hypervisor::Gone { entry_refusals } => *entry_refusals,
         }
     }
     /// Every CPU has left. What did their kernel say last?
     fn disconnect(&self) -> Vec<Crash> {
-        drop(
-            self.vm
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take(),
-        );
+        let gone = Hypervisor::Gone {
+            entry_refusals: self.entry_refusals(),
+        };
+        let mut vm = self.vm.write().unwrap_or_else(PoisonError::into_inner);
+        *vm = gone;
+        drop(vm);
         crashes(&self.ram, &self.record)
     }
 }

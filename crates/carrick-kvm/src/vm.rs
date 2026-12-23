@@ -18,7 +18,11 @@ use std::{
     ptr::{NonNull, null},
     sync::{
         Arc,
-        atomic::{Ordering::SeqCst, fence},
+        atomic::{
+            AtomicU64,
+            Ordering::{Relaxed, SeqCst},
+            fence,
+        },
     },
 };
 
@@ -31,6 +35,8 @@ pub struct Kvm {
     model: CpuModel,
     /// The features of KVM's own that the guest may use.
     features: u32,
+    /// Transient `KVM_EXIT_FAIL_ENTRY` (reason 7) refusals seen across all CPUs of this machine.
+    pub(crate) entry_refusals: AtomicU64,
 }
 pub struct KvmOptions {
     /// Any standard signal (1 to 31, except `SIGKILL` and `SIGSTOP`) that nobody else in this
@@ -134,6 +140,7 @@ impl Backend for Kvm {
                 .map_err(CreateError::Host)?,
             model,
             features,
+            entry_refusals: AtomicU64::new(0),
         };
         // SAFETY: `Kvm` keeps the RAM as long as the machine.
         unsafe { kvm.show(0, 0, kvm.ram.base(), kvm.ram.mapping()) }.map_err(CreateError::Host)?;
@@ -177,6 +184,9 @@ impl Backend for Kvm {
     }
     fn kick(&self, cpu: CpuId) {
         self.kick_of(cpu).send();
+    }
+    fn entry_refusals(&self) -> u64 {
+        self.entry_refusals.load(Relaxed)
     }
 }
 const _: () = assert!(MAX_CPUS < 255, "an APIC's id has eight bits in a message");

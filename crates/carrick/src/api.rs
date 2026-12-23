@@ -60,6 +60,10 @@ impl Machine {
             job,
         })
     }
+    /// How often the host refused to run a CPU for a moment, and it was tried again. A few aren't a problem.
+    pub fn entry_refusals(&self) -> u64 {
+        self.0.link.entry_refusals()
+    }
     /// Programs may go on for `grace`. Then the kernel ends them, and the machine stops. When this returns,
     /// nothing is left of it but the memory that other clones keep. They answer [`Error::Stopped`] from
     /// now on.
@@ -323,7 +327,7 @@ impl std::error::Error for Error {
     }
 }
 
-/// The machine has stopped all the same.
+/// This clone of the machine is gone all the same.
 #[derive(Debug)]
 pub enum ShutdownError {
     /// It didn't stop because it was asked to: it was stopped before, or broke down.
