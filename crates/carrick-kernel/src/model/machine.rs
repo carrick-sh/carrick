@@ -1,0 +1,394 @@
+//! A machine for the model: as many CPUs as loom has threads, one RAM for all of them, and a scheduler that only notes
+//! who may run. The locks and all else that two CPUs share are `carrick-sync`'s, from `platform.rs`.
+//!
+//! The memory is `carrick-mem`'s own. No program has a page.
+use super::platform::{Loom, Seat, cpu, join, top};
+use crate::{
+    Add, Ground, Kernel, Owners, Requests, Scheduler, ThisCpu, Thread, drain_here, trace::count,
+};
+use carrick_arch::*;
+use carrick_mem::{Memory, Ref, Sys};
+use carrick_sync::{At, Keep, MembersL, SpinLock};
+use carrick_wire::{Atomics, Count, Seed, SlotTable, TraceRing};
+use loom::{
+    sync::atomic::AtomicU32,
+    thread::{JoinHandle, current, park, spawn},
+};
+use std::{
+    any::Any,
+    cell::{Cell, OnceCell, RefCell, UnsafeCell},
+    collections::VecDeque,
+    mem::{ManuallyDrop, MaybeUninit},
+    ptr::{self, NonNull, null},
+    sync::atomic::{
+        AtomicUsize,
+        Ordering::{Acquire, Relaxed, Release},
+    },
+};
+
+/// Zeros at first, and atomic or only used by one at a time.
+#[repr(align(16384))]
+struct Zeros<T>(UnsafeCell<MaybeUninit<T>>);
+// SAFETY: loom runs one thread at a time.
+unsafe impl<T> Sync for Zeros<T> {}
+impl<T> Zeros<T> {
+    const fn new() -> Self {
+        Zeros(UnsafeCell::new(MaybeUninit::zeroed()))
+    }
+    fn at(&'static self) -> NonNull<u8> {
+        NonNull::from(self).cast()
+    }
+    fn all(&'static self) -> &'static T
+    where
+        T: Atomics,
+    {
+        // SAFETY: zeros are a value of an `Atomics`.
+        unsafe { self.at().cast().as_ref() }
+    }
+}
+
+const CPUS: usize = 4;
+const FRAMES: usize = 2048;
+const STACKS: usize = 32;
+static RAM: Zeros<[[u8; PAGE]; FRAMES]> = Zeros::new();
+static STACK_ROOM: Zeros<[[u8; KernelStack::LEN]; STACKS]> = Zeros::new();
+static RINGS: Zeros<[TraceRing; CPUS]> = Zeros::new();
+static SLOTS: Zeros<SlotTable> = Zeros::new();
+static OWNERS: Zeros<Owners> = Zeros::new();
+static SEED: Zeros<Seed> = Zeros::new();
+static HEADS: [CpuHead; CPUS] = [
+    CpuHead::new(CpuId(0)),
+    CpuHead::new(CpuId(1)),
+    CpuHead::new(CpuId(2)),
+    CpuHead::new(CpuId(3)),
+];
+/// Somebody has used the RAM below this frame.
+static USED: AtomicUsize = AtomicUsize::new(0);
+
+// Loom runs all its threads on one, so these belong to the whole machine.
+std::thread_local! {
+    /// This order's [`Home`]. What is in it is never dropped, because loom has forgotten its locks by then.
+    static KEPT: RefCell<Option<Box<dyn Any>>> = const { RefCell::new(None) };
+    static HOME: Cell<*const ()> = const { Cell::new(null()) };
+    /// Each new thread's stack, by its seat.
+    static STACK_OF: RefCell<Vec<(*const Seat, KernelStack)>> = const { RefCell::new(Vec::new()) };
+    /// Threads that have started, the oldest first. Each is a count on a [`Thread`].
+    static STARTED: RefCell<VecDeque<NonNull<()>>> = const { RefCell::new(VecDeque::new()) };
+}
+loom::thread_local! {
+    static HERE: Cell<usize> = Cell::new(0);
+}
+
+/// All that one order's machine has.
+struct Home<S: Sys> {
+    memory: Memory<S>,
+    lock: SpinLock<S>,
+    requests: Requests<S>,
+    cpus: [UnsafeCell<MaybeUninit<ThisCpu<S>>>; CPUS],
+    kernel: OnceCell<&'static Kernel<S>>,
+    /// What was out before there was any program.
+    before: Cell<[u64; 3]>,
+    /// The other CPUs, until somebody waits for them.
+    others: RefCell<Vec<JoinHandle<()>>>,
+    /// How far the scenario has come, for whoever waits for that.
+    step: AtomicU32,
+    first: loom::thread::Thread,
+}
+/// This order's, which is of the type that `S` says.
+fn home<S: Sys>() -> &'static Home<S> {
+    // SAFETY: `start` put it there, and it stays until the next order.
+    unsafe { &*HOME.get().cast() }
+}
+pub fn kernel<const ONE: bool>() -> &'static Kernel<Loom<ONE>> {
+    home().kernel.get().expect("`start` made it")
+}
+
+/// A machine for this order. Whoever calls this is its first CPU.
+pub fn start<const ONE: bool>(kinds: Add<Loom<ONE>>) {
+    STACK_OF.take();
+    STARTED.take();
+    // SAFETY: the last order is over, and nobody uses its RAM any more.
+    unsafe { RAM.at().write_bytes(0, USED.swap(0, Relaxed) * PAGE) };
+    let new = Box::new(ManuallyDrop::new(Home::<Loom<ONE>> {
+        // SAFETY: once in this order. Frame 0 is nobody's.
+        memory: unsafe { Memory::new(Frame(1).start()..Frame(FRAMES as u64).start()) },
+        lock: SpinLock::new(),
+        // SAFETY: zeros are what `Owners` begins with.
+        requests: Requests::new(SLOTS.all(), unsafe { OWNERS.at().cast().as_ref() }),
+        cpus: [const { UnsafeCell::new(MaybeUninit::uninit()) }; CPUS],
+        kernel: OnceCell::new(),
+        before: Cell::new([0; 3]),
+        others: RefCell::new(Vec::new()),
+        step: AtomicU32::new(0),
+        first: current(),
+    }));
+    HOME.set((&raw const **new).cast());
+    KEPT.set(Some(new));
+    sit_down::<ONE>(0);
+    let sched = const {
+        &Scheduler {
+            seat: Seat::new,
+            prepare,
+            may_run: may_run::<ONE>,
+            unused_stack,
+            give_way: |_| unreachable!("nobody here has a turn to give"),
+            hurry: hurry::<ONE>,
+            has_stack: |_| unreachable!("the idle check doesn't run here"),
+            is_started: |_| unreachable!("the idle check doesn't run here"),
+        }
+    };
+    let kernel = Kernel::new(&mut top(), kinds, sched, SEED.all());
+    let home = home::<Loom<ONE>>();
+    let twice = home
+        .kernel
+        .set(kernel.expect("there is memory for the kernel"));
+    assert!(twice.is_ok());
+    home.before.set(out())
+}
+/// This CPU has a record from now on.
+fn sit_down<const ONE: bool>(cpu: usize) {
+    HERE.with(|here| here.set(cpu));
+    let home = home::<Loom<ONE>>();
+    let ground = Ground {
+        memory: &home.memory,
+        lock: &home.lock,
+        requests: &home.requests,
+        rings: RINGS.at().cast(),
+    };
+    let place = NonNull::new(home.cpus[cpu].get().cast()).expect("it's a place");
+    // SAFETY: this CPU's own, until the next order. A `Loom` isn't `Real`.
+    unsafe {
+        Cpu::cpu().set_space(null());
+        ThisCpu::install(place, Ticks(0), ground)
+    }
+}
+/// The next CPU does this.
+pub fn beside<const ONE: bool>(f: impl FnOnce() + 'static) {
+    let others = &home::<Loom<ONE>>().others;
+    let n = others.borrow().len() + 1;
+    let other = spawn(move || {
+        sit_down::<ONE>(n);
+        cpu(f)
+    });
+    others.borrow_mut().push(other)
+}
+/// Waits until all of them have done it.
+pub fn join_all<const ONE: bool>() {
+    home::<Loom<ONE>>().others.take().into_iter().for_each(join)
+}
+/// The scenario has come so far.
+pub fn reach<const ONE: bool>(step: u32) {
+    let home = home::<Loom<ONE>>();
+    home.step.store(step, Release);
+    let others: Vec<_> = (home.others.borrow().iter())
+        .map(|other| other.thread().clone())
+        .collect();
+    others.iter().for_each(|other| other.unpark());
+    home.first.unpark()
+}
+/// This CPU does nothing before that.
+pub fn wait_for<const ONE: bool>(step: u32) {
+    while home::<Loom<ONE>>().step.load(Acquire) < step {
+        park()
+    }
+}
+
+/// All threads that have started, and those that they start, run here to their end.
+pub fn run_all<const ONE: bool>() {
+    while let Some(next) = STARTED.with_borrow_mut(VecDeque::pop_front) {
+        run::<ONE>(next)
+    }
+}
+/// Only the one that has started first.
+pub fn run_the_first<const ONE: bool>() {
+    let first = STARTED.with_borrow_mut(VecDeque::pop_front);
+    run::<ONE>(first.expect("somebody has started"))
+}
+/// Only the one that has started last.
+pub fn run_the_last<const ONE: bool>() {
+    let last = STARTED.with_borrow_mut(VecDeque::pop_back);
+    run::<ONE>(last.expect("somebody has started"))
+}
+fn run<const ONE: bool>(thread: NonNull<()>) {
+    // SAFETY: `may_run` left it there, with its count.
+    let thread: Ref<Thread<Loom<ONE>>> = unsafe { Ref::from_raw(thread.cast()) };
+    let queued = thread.seat().taken();
+    assert!(queued, "a thread could run, and nobody has queued it");
+    Thread::live(&thread);
+    let stack = unused_stack(thread.seat()).expect("it had one");
+    let stacks = &home::<Loom<ONE>>().memory.stacks;
+    stacks.give(&mut top().lend(), stack);
+    drop(thread);
+    drain_here::<Loom<ONE>>(&mut top().lend())
+}
+/// Every program has gone, and has given everything back.
+pub fn nothing_is_left<const ONE: bool>() {
+    drain_here::<Loom<ONE>>(&mut top().lend());
+    let kernel = kernel::<ONE>();
+    assert_eq!(kernel.threads.live(), 0, "threads are left");
+    assert_eq!(kernel.processes.live(), 0, "processes are left");
+    assert_eq!(kernel.containers.live(), 0, "containers are left");
+    let home = home::<Loom<ONE>>();
+    assert_eq!(out(), home.before.get(), "what is out");
+    // SAFETY: every other CPU has stopped.
+    let check = unsafe { home.memory.check(&mut top().lend()) };
+    assert_eq!(check, Ok(()), "what memory says");
+}
+/// How many pieces of the heap, frames and stacks somebody has.
+fn out() -> [u64; 3] {
+    let all = |what: Count| -> u64 {
+        let one = |cpu| {
+            // SAFETY: inside `RINGS`, and all its uses are atomic.
+            let ring = unsafe { RINGS.at().cast::<TraceRing>().add(cpu).as_ref() };
+            ring.counts[what as usize].load(Relaxed)
+        };
+        (0..CPUS).map(one).sum()
+    };
+    [
+        all(Count::PieceOut).wrapping_sub(all(Count::PieceBack)),
+        all(Count::FrameOut).wrapping_sub(all(Count::FrameBack)),
+        all(Count::StackOut).wrapping_sub(all(Count::StackBack)),
+    ]
+}
+
+fn prepare(seat: &Seat, stack: KernelStack) {
+    STACK_OF.with_borrow_mut(|all| all.push((seat, stack)))
+}
+fn unused_stack(seat: &Seat) -> Option<KernelStack> {
+    STACK_OF.with_borrow_mut(|all| {
+        let place = all.iter().position(|(of, _)| ptr::eq(*of, seat))?;
+        Some(all.swap_remove(place).1)
+    })
+}
+fn may_run<const ONE: bool>(thread: Ref<Thread<Loom<ONE>>>) {
+    thread.seat().begins();
+    let thread = thread.into_raw().cast();
+    STARTED.with_borrow_mut(|all| all.push_back(thread))
+}
+/// The order of the run queue is `sched.rs`'s own, and its tests have that.
+fn hurry<const ONE: bool>(_: &Seat, _: &mut At<'_, MembersL>) {}
+
+impl<const ONE: bool> Sys for Loom<ONE> {
+    type A = Cpu;
+    fn memory() -> &'static Memory<Self> {
+        &home().memory
+    }
+    fn count(what: Count) {
+        count::<Self>(what)
+    }
+}
+
+/// It knows no user address. Whoever enters user mode here is back at once, with a call.
+pub struct Cpu;
+#[derive(Clone)]
+pub struct Regs;
+impl UserRegs for Regs {
+    fn start(_: UserVa, _: UserVa) -> Self {
+        Regs
+    }
+    fn pc(&self) -> u64 {
+        0
+    }
+}
+pub struct Pte;
+impl PteFormat for Pte {
+    fn encode(entry: Entry) -> u64 {
+        assert_eq!(entry, Entry::Absent, "no program here has a page");
+        0
+    }
+    fn decode(raw: u64) -> Entry {
+        assert_eq!(raw, 0, "no program here has a page");
+        Entry::Absent
+    }
+}
+pub struct Nobody;
+impl Flush for Nobody {
+    fn wait(self) {}
+}
+const NOT_HERE: &str = "no program here has memory of its own";
+// SAFETY: `HERE` says which CPU this is. `window` is in `RAM`, for ever.
+unsafe impl Arch for Cpu {
+    type Regs = Regs;
+    type Extra = ();
+    type Pte = Pte;
+    type Root = ();
+    type Flush = Nobody;
+    fn enter_user(_: &mut Regs) -> Trap {
+        Trap::Syscall { imm: 0 }
+    }
+    fn save_extra(_: &mut ()) {}
+    fn load_extra(_: &()) {}
+    unsafe fn switch(_: *mut SavedSp, _: SavedSp) {
+        unreachable!("each thread runs to its end")
+    }
+    fn prepare_stack(_: &mut KernelStack, _: extern "C" fn(usize) -> !, _: usize) -> SavedSp {
+        unreachable!("no thread here runs on its stack")
+    }
+    const STACKS: usize = STACKS;
+    unsafe fn map_stack(
+        place: usize,
+        _: [Frame; KernelStack::PAGES],
+        table: Frame,
+    ) -> (KernelStack, Option<Frame>) {
+        // SAFETY: nobody has had the place in this order.
+        (
+            unsafe { KernelStack::new(Self::stack_at(place)) },
+            Some(table),
+        )
+    }
+    fn stack_at(place: usize) -> NonNull<u8> {
+        assert!(place < STACKS, "there is no place {place} for a stack");
+        // SAFETY: inside `STACK_ROOM`.
+        unsafe { STACK_ROOM.at().add(place * KernelStack::LEN) }
+    }
+    fn own_stack_use(_: CpuId) -> StackUse {
+        unreachable!("the idle check doesn't run here")
+    }
+    unsafe fn new_root(_: Frame) {}
+    unsafe fn activate((): &()) {}
+    fn activate_kernel() {}
+    fn publish_entries() {}
+    fn flush((): &(), _: VaRange) -> Nobody {
+        Nobody
+    }
+    fn publish_code(_: Frame) {
+        unreachable!("{NOT_HERE}")
+    }
+    fn window(frame: Frame) -> NonNull<u8> {
+        let number = usize::try_from(frame.0).expect("a frame's number");
+        assert!(number < FRAMES, "there is no frame {number}");
+        USED.fetch_max(number + 1, Relaxed);
+        // SAFETY: inside `RAM`.
+        unsafe { RAM.at().add(number * PAGE) }
+    }
+    unsafe fn read_user(_: *mut u8, _: UserVa, _: usize) -> usize {
+        unreachable!("{NOT_HERE}")
+    }
+    unsafe fn write_user(_: UserVa, _: *const u8, _: usize) -> usize {
+        unreachable!("{NOT_HERE}")
+    }
+    fn user_u32(_: UserVa, _: UserOp) -> Result<u32, Refused> {
+        unreachable!("{NOT_HERE}")
+    }
+    fn cpu() -> &'static CpuHead {
+        &HEADS[HERE.with(Cell::get)]
+    }
+    fn now() -> Ticks {
+        Ticks(0)
+    }
+    fn alarm(_: Option<Ticks>) {
+        unreachable!("nobody waits for a time here")
+    }
+    fn idle() {
+        unreachable!("a CPU stops when it has nothing to do")
+    }
+    fn wake(_: CpuId) {
+        unreachable!("the platform's `nudge` wakes")
+    }
+    fn doorbell() {
+        unreachable!("nobody asks the host for anything")
+    }
+    fn halt(_: HaltCode) -> ! {
+        unreachable!("the machine never stops")
+    }
+}

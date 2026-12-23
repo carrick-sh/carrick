@@ -369,4 +369,7 @@ carrick_wire::mistakes! {
     /// A CPU doesn't look whether there is memory where the kernel wants to begin. The loader sees to that too, so only
     /// a boot record that somebody has changed shows it.
     NobodyLooksForRoom => ["carrick-ladder a_kernel_without_room" says "too little memory, and"];
+    /// A child is there, and its family hears of it only in the next hold of its lock.
+    FamilyHearsLater => ["carrick-kernel model::forks::one::a_kill_of_everybody"
+        says "1 children, and so many made a step"];
 }

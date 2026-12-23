@@ -1,7 +1,7 @@
 //! The kernel's core: threads, processes, requests to the host, and streams.
 //!
 //! It serves every personality through the traits in `role`, and never asks which one it has.
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 #![expect(dead_code, unused_variables, reason = "the bodies are still `todo!()`")]
 
 mod audit;
@@ -15,6 +15,8 @@ mod idle;
 mod job;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+#[cfg(test)]
+mod model;
 mod panic;
 mod process;
 mod random;

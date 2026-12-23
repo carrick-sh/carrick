@@ -1,0 +1,207 @@
+//! A fork beside whatever ends its parent (`SLICE2.md` 5, meetings 9 and 10).
+//!
+//! All that can't meet anything happens before the second CPU starts: the parent is there, and the child has all that
+//! its commit needs. So it adds no orders. Afterwards everybody runs to their end, and nothing may be left.
+use super::{
+    family::{Family, Its, add, launch, leaves},
+    machine::{
+        beside, join_all, kernel, nothing_is_left, reach, run_all, run_the_first, run_the_last,
+        start, wait_for,
+    },
+    platform::{Loom, top, whole},
+};
+use crate::{Cx, Kill, Process};
+use carrick_mem::Ref;
+use carrick_sync::{At, Top};
+use loom::sync::atomic::{
+    AtomicBool,
+    Ordering::{Acquire, Release},
+};
+use std::{cell::Cell, sync::Arc};
+
+/// Runs each with a lock for each gate, and with the one lock that the kernel has.
+macro_rules! scenarios { ($($name:ident = $order:expr, $limit:expr;)*) => {
+    /// One order of each.
+    struct Holds<const ONE: bool>;
+    impl<const ONE: bool> Holds<ONE> {
+        $(fn $name() { whole($order) })*
+    }
+    mod many { carrick_model::scenarios! { $($name = super::Holds::<false>::$name, $limit;)* } }
+    mod one { carrick_model::scenarios! { $($name = super::Holds::<true>::$name, $limit;)* } }
+} }
+scenarios! {
+    a_kill_of_the_parent = a_fork_beside::<KillsTheParent, ONE>, None;
+    a_kill_of_everybody = a_fork_beside::<KillsEverybody, ONE>, None;
+    the_end_of_the_container = a_fork_beside::<EndsTheContainer, ONE>, None;
+    the_end_and_a_kill = a_fork_beside::<EndsAndKills, ONE>, Some(3);
+    the_first_one_leaves = the_first_one_leaves::<0, false, ONE>, Some(3);
+    the_first_one_leaves_beside_a_kill = the_first_one_leaves::<0, true, ONE>, Some(2);
+    a_large_container_ends = the_first_one_leaves::<FULL, false, ONE>, Some(3);
+}
+
+std::thread_local! {
+    /// How many children were committed in this order, and how many of them made a step in their program.
+    static CHILDREN: Cell<[u32; 2]> = const { Cell::new([0; 2]) };
+}
+/// A child's program.
+fn makes_a_step<const ONE: bool>(cx: &mut Cx<'_, Loom<ONE>>, its: &Its<Loom<ONE>>) {
+    let [there, stepped] = CHILDREN.get();
+    CHILDREN.set([there, stepped + 1]);
+    leaves(cx, its)
+}
+
+type Parent<const ONE: bool> = Ref<Process<Loom<ONE>>>;
+/// What others can reach of a parent that forks.
+struct Forks<const ONE: bool> {
+    parent: Parent<ONE>,
+    family: &'static Family<Loom<ONE>>,
+    /// Somebody has ended the parent. Whoever finds this set knows all that was done before it.
+    ended: Arc<AtomicBool>,
+}
+impl<const ONE: bool> Forks<ONE> {
+    /// Another CPU ends the parent like this.
+    fn ends(&self, how: impl FnOnce(&Self, &mut At<'_, Top>) + 'static) {
+        let this = Forks {
+            parent: self.parent.clone(),
+            family: self.family,
+            ended: self.ended.clone(),
+        };
+        beside::<ONE>(move || {
+            how(&this, &mut top());
+            this.ended.store(true, Release)
+        })
+    }
+}
+/// What happens meanwhile on other CPUs.
+trait Meets {
+    /// The child is ended too, if there is one.
+    const ENDS_ALL: bool;
+    fn begin<const ONE: bool>(forks: &Forks<ONE>);
+}
+/// Somebody who has a `Ref` to it, and doesn't know its family.
+struct KillsTheParent;
+impl Meets for KillsTheParent {
+    const ENDS_ALL: bool = false;
+    fn begin<const ONE: bool>(forks: &Forks<ONE>) {
+        forks.ends(|it, at| it.parent.end(at, Kill::Asked))
+    }
+}
+/// By their numbers, so it needs the family's lock.
+struct KillsEverybody;
+impl Meets for KillsEverybody {
+    const ENDS_ALL: bool = true;
+    fn begin<const ONE: bool>(forks: &Forks<ONE>) {
+        forks.ends(|it, at| it.family.end_all(at))
+    }
+}
+/// The embedder, or the machine's stop.
+struct EndsTheContainer;
+impl Meets for EndsTheContainer {
+    const ENDS_ALL: bool = true;
+    fn begin<const ONE: bool>(forks: &Forks<ONE>) {
+        forks.ends(|it, at| it.parent.container().end(at, Kill::Asked))
+    }
+}
+/// The two at once, each on a CPU of its own.
+struct EndsAndKills;
+impl Meets for EndsAndKills {
+    const ENDS_ALL: bool = true;
+    fn begin<const ONE: bool>(forks: &Forks<ONE>) {
+        EndsTheContainer::begin(forks);
+        KillsTheParent::begin(forks)
+    }
+}
+
+/// The parent is the first process of its container. It stays in its call until everybody else is done.
+fn a_fork_beside<W: Meets, const ONE: bool>() {
+    CHILDREN.take();
+    start::<ONE>(add);
+    let parent = launch(kernel::<ONE>(), |cx, its| {
+        let child = its.fork(cx, makes_a_step::<ONE>);
+        let forks = Forks {
+            parent: cx.process().clone(),
+            family: its.family,
+            ended: Arc::new(AtomicBool::new(false)),
+        };
+        W::begin(&forks);
+        let ended = forks.ended.load(Acquire);
+        if its.family.commit(&mut cx.at, child).is_ok() {
+            assert!(!ended, "a process forks after its end");
+            CHILDREN.set([1, 0]);
+            join_all::<ONE>();
+            // Now, because the container ends with its first process, and the child with it.
+            beside::<ONE>(run_the_last::<ONE>)
+        }
+        join_all::<ONE>();
+        knows_of_its_end(cx);
+        leaves(cx, its)
+    });
+    run_all::<ONE>();
+    everybody_has_left(parent, W::ENDS_ALL)
+}
+
+/// With the first process that makes 16, and so many are killed in one hold of a container's end. So whoever forks is
+/// killed in the next one. If that number grows, `EndsOnePortion` goes unnoticed here, and CI says so.
+const FULL: usize = 15;
+/// The first process of a container leaves, while the last one in it forks. There are so many `OTHERS` that do nothing.
+///
+/// Whoever forks doesn't leave before the first one has. An exit beside an exit is meeting 14.
+fn the_first_one_leaves<const OTHERS: usize, const KILL: bool, const ONE: bool>() {
+    CHILDREN.take();
+    start::<ONE>(add);
+    let first = launch(kernel::<ONE>(), |cx, its| {
+        let mut forks = |program| {
+            let child = its.fork(cx, program);
+            let child = its.family.commit(&mut cx.at, child);
+            child.expect("nobody has ended anybody yet")
+        };
+        (0..OTHERS).for_each(|_| drop(forks(makes_a_step::<ONE>)));
+        let second = forks(|cx, its| {
+            let child = its.fork(cx, makes_a_step::<ONE>);
+            reach::<ONE>(1);
+            if its.family.commit(&mut cx.at, child).is_ok() {
+                CHILDREN.set([1, 0])
+            }
+            wait_for::<ONE>(2);
+            knows_of_its_end(cx);
+            leaves(cx, its)
+        });
+        beside::<ONE>(run_the_last::<ONE>);
+        wait_for::<ONE>(1);
+        if KILL {
+            beside::<ONE>(move || second.process.end(&mut top(), Kill::Asked))
+        }
+        leaves(cx, its)
+    });
+    run_the_first::<ONE>();
+    assert!(
+        !is_empty(&first),
+        "whoever forks is in there, and it is empty"
+    );
+    reach::<ONE>(2);
+    join_all::<ONE>();
+    run_all::<ONE>();
+    everybody_has_left(first, true)
+}
+
+/// Somebody has ended this program's process, and it's still in its call.
+fn knows_of_its_end<const ONE: bool>(cx: &Cx<'_, Loom<ONE>>) {
+    let alive = cx.me.word().alive().is_ok();
+    assert!(
+        !alive,
+        "a process was ended, and its thread hasn't heard of it"
+    )
+}
+/// As a job asks, which waits for that.
+fn is_empty<const ONE: bool>(first: &Parent<ONE>) -> bool {
+    let census = &first.container().census;
+    census.try_now(&mut top(), &()).is_some()
+}
+fn everybody_has_left<const ONE: bool>(first: Parent<ONE>, all_were_ended: bool) {
+    let [there, stepped] = CHILDREN.get();
+    let steps = if all_were_ended { 0 } else { there };
+    assert_eq!(stepped, steps, "{there} children, and so many made a step");
+    assert!(is_empty(&first), "somebody is still in the container");
+    drop(first);
+    nothing_is_left::<ONE>()
+}
