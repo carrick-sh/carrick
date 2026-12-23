@@ -80,11 +80,16 @@ impl Cpu for KvmCpu {
         if kick.wanted() {
             return Stop::Kicked;
         }
+        let mut refused = 0u32;
         loop {
             let why = match self.cpu.run() {
                 // Straight back in. KVM finishes the instruction only there, and a kick gets out
                 // all the same, because its signal is still waiting.
                 Ok(VcpuExit::IoOut(DOORBELL_PORT, _)) => {
+                    if refused > 0 {
+                        eprintln!("WENT ON after {refused} refusals, guest cpu {}", id.0);
+                        refused = 0;
+                    }
                     self.vm.bell.ring(id);
                     continue;
                 }
@@ -98,6 +103,14 @@ impl Cpu for KvmCpu {
                 }
                 Ok(VcpuExit::MmioRead(at, _)) => {
                     format!("the guest read {at:#x}, where there is nothing")
+                }
+                Ok(VcpuExit::FailEntry(7, cpu)) => {
+                    refused += 1;
+                    eprintln!("REFUSED guest cpu {} host cpu {cpu} time {refused} in a row", id.0);
+                    if refused < 200 {
+                        continue;
+                    }
+                    format!("refused {refused} times")
                 }
                 Ok(VcpuExit::FailEntry(reason, cpu)) => format_fail_entry(reason, cpu),
                 Ok(other) => format!("{other:?}"),
