@@ -78,7 +78,7 @@ pub(crate) fn fcntl<S: Sys>(
 ) -> Result<Answer, Early> {
     Err(Early::Unwritten)
 }
-/// poll(2). `Arg::polled` is where the list is.
+/// poll(2). `Arg::polled` is where the list is. It goes by the process's `RLIMIT_NOFILE`.
 pub(crate) fn poll<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,

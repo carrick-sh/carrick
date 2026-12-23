@@ -99,12 +99,17 @@ fn linux_counts_records_as_we_do() {
     let fd = null.as_raw_fd() as u64;
     let most = 1000;
     // SAFETY: it reads one and writes one, and both are here. Nobody else in this process needs so many.
-    unsafe {
+    let open = unsafe {
         let mut limit: libc::rlimit64 = std::mem::zeroed();
         assert_eq!(libc::getrlimit64(libc::RLIMIT_NOFILE, &mut limit), 0);
         limit.rlim_cur = most;
         assert_eq!(libc::setrlimit64(libc::RLIMIT_NOFILE, &limit), 0);
-    }
+        assert!(limit.rlim_max > 1024, "the hard one has to be another");
+        Rlimit {
+            soft: Limit(limit.rlim_cur),
+            hard: Limit(limit.rlim_max),
+        }
+    };
     let counts = [
         0,
         1,
@@ -138,7 +143,7 @@ fn linux_counts_records_as_we_do() {
                 events: PollEvent::OUT.into(),
                 revents: PollEvents::NONE,
             });
-            let got = arg(at).polled(arg(count), Limit(most));
+            let got = arg(at).polled(arg(count), open);
             let got = ours(got.map(|all| all.len() / size_of::<PollFd>()));
             let now = [0u64; 2];
             let now = (&raw const now).expose_provenance() as u64;

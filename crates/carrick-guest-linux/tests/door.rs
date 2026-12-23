@@ -374,7 +374,10 @@ fn each_call_counts_its_records_in_its_own_way() {
     const TOP: u64 = UserVa::END;
     const HIGH: u64 = 1 << 32;
     let (bad, many) = (Err(Errno::EFAULT), Err(Errno::EINVAL));
-    let open = Limit(1000);
+    let open = Rlimit {
+        soft: Limit(1000),
+        hard: Limit(4096),
+    };
     for (from, count, pieces, polled) in [
         (4096, 0, at(0, 0), at(4096, 0)),
         // Without any, only `poll` looks at the address.
@@ -405,8 +408,12 @@ fn each_call_counts_its_records_in_its_own_way() {
         }
     }
     // As many as there can be, and their length is still right.
+    let no_limit = Rlimit {
+        soft: Limit::INFINITY,
+        hard: Limit::INFINITY,
+    };
     let [most, _] = one(u32::MAX.into());
-    let all = one(4096)[0].polled(most, Limit::INFINITY);
+    let all = one(4096)[0].polled(most, no_limit);
     assert_eq!(all, at(4096, 8 * u32::MAX as usize));
 }
 /// `rt_sigaction` and its sisters look at all 64 bits. `tests/records.rs` in `carrick-linux-abi` asks Linux.

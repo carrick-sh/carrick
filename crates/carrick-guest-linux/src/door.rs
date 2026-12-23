@@ -11,7 +11,8 @@ use crate::{
 use carrick_arch::{Arch, UserVa};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    Answer, ByteCount, Call, Errno, ExitCode, Fd, FromArg, Iovec, Limit, Many, PollFd, Status, Word,
+    Answer, ByteCount, Call, Errno, ExitCode, Fd, FromArg, Iovec, Many, PollFd, Rlimit, Status,
+    Word,
 };
 use carrick_mem::{Sys, UserRange};
 use carrick_wire::{Count, Record, index, low_half, must, wrong};
@@ -151,7 +152,14 @@ impl Arg {
     }
     /// What poll(2) and ppoll(2) are asked: so many [`PollFd`]s. More than the process may have open (the soft
     /// `RLIMIT_NOFILE`) are EINVAL, wherever they are. Unlike in `writev`, a bad address is EFAULT with none too.
-    pub fn polled(self, count: Arg, may_be_open: Limit) -> Result<UserRange, Errno> {
+    ///
+    /// It wants both limits, and takes the right one itself.
+    pub fn polled(self, count: Arg, open_files: Rlimit) -> Result<UserRange, Errno> {
+        let may_be_open = if wrong!(PollGoesByTheHardLimit) {
+            open_files.hard
+        } else {
+            open_files.soft
+        };
         let count = count.read::<Many>(Errno::EINVAL)?;
         let count = count.up_to(may_be_open).ok_or(Errno::EINVAL)?;
         self.range(count.bytes_of::<PollFd>() as u64)
@@ -225,6 +233,11 @@ impl From<Word> for Arg {
 /// ```compile_fail,E0277
 /// use carrick_linux_abi::Errno;
 /// fn f(arg: carrick_guest_linux::Arg) -> Result<u64, Errno> { arg.read(Errno::EINVAL) }
+/// ```
+/// `poll` goes by the soft limit, so nobody can pass it the hard one:
+/// ```compile_fail,E0308
+/// use carrick_guest_linux::Arg;
+/// fn f(at: Arg, count: Arg, open: carrick_linux_abi::Rlimit) -> bool { at.polled(count, open.hard).is_ok() }
 /// ```
 /// Nor can it be printed or compared:
 /// ```compile_fail,E0277
