@@ -298,7 +298,7 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 | `a_copy_goes_on_where_it_was`: registers, vector state, thread pointer and stack | `ChildSeesOldVectors` |
 | `a_parent_killed_before_the_commit_has_no_child`, at every step of a fork | `CommitsBesideAKill` |
 | `a_child_killed_before_its_first_step` | `ChildSkipsTheLook` |
-| `a_container_ends_as_a_process_forks`, with more members than one portion | `JoinsWhileEnding`, `EndsOnePortion` |
+| `a_container_ends_as_a_process_forks`, with more members than one portion. Somebody ends it, or its first process leaves | `JoinsWhileEnding`, `EndsOnePortion` |
 | `a_container_ends_with_its_first_process`, and is empty once the others have left | `ContainerOutlivesItsFirst`, `EmptyWithTheFirst` |
 | `the_job_ends_with_its_last_process` | `JobWaitsForTheFirst` |
 | `who_gives_way_goes_last` | `ProgramKeepsItsCpu` |
