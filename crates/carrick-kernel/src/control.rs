@@ -5,20 +5,20 @@
     reason = "the host writes the buffer, and has stopped before anybody reads it"
 )]
 use crate::{
-    Kernel, Launch, OutWant, Requests, Stream,
+    Kernel, Launch, OutWant, Stream,
     job::{Job, report},
 };
-use carrick_arch::{Arch, Frame};
+use carrick_arch::PAGE;
 use carrick_mem::{Bytes, NoMemory, Ref, Sys};
 use carrick_sync::{At, Current, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
-    Command, Gpa, JobId, News, Offer, PersonalityName, Racy, Span, StartError, Verb, bytes_of,
-    check, index, low_half, must, wrong,
+    Command, JobId, News, Offer, PersonalityName, Racy, Span, StartError, Verb, bytes_of, check,
+    index, low_half, must, wrong,
 };
 use core::{ptr::NonNull, sync::atomic::AtomicU64};
 
 /// For a command and its payload.
-const ROOM: usize = 64 << 10;
+pub(crate) const ROOM: usize = 64 << 10;
 
 /// It never waits for a file or a program, so a stuck load can still be killed. It ends when the embedder
 /// wants the machine to stop.
@@ -49,12 +49,13 @@ pub(crate) fn control<S: Sys>(
 }
 /// The same bytes, for us and for the host.
 fn shared<S: Sys>(words: &'static [AtomicU64]) -> (Racy<'static>, Span) {
+    // So they begin with a page, and not somewhere in it.
+    const { check(ROOM > PAGE, "a command's buffer has pages of its own") };
     let first = NonNull::from(words).cast::<u8>();
     let len = size_of_val(words);
-    // Frame 0 needn't be there: this is only the distance.
-    let at = first.addr().get() - S::A::window(Frame(0)).addr().get();
+    let frame = S::memory().frames.frame_at(first);
     let span = Span {
-        at: Gpa(at as u64),
+        at: frame.start(),
         len: low_half(len as u64),
     };
     // SAFETY: they stay for ever, and they're atomics.
@@ -132,7 +133,7 @@ fn try_to_launch<S: Sys>(
     stdio: &mut Stdio<S>,
 ) -> Result<(), StartError> {
     let payload = payload?;
-    open(at, kernel.requests, command.stdio, stdio)?;
+    open(at, kernel, command.stdio, stdio)?;
     let what = Launch {
         personality: command.personality,
         payload,
@@ -144,7 +145,7 @@ type Stdio<S> = [Option<Ref<Stream<S>>>; 3];
 /// The same offer twice is one stream, so what goes to both keeps its order.
 fn open<S: Sys>(
     at: &mut At<'_, Top>,
-    requests: &'static Requests<S>,
+    kernel: &'static Kernel<S>,
     offers: [Offer; 3],
     stdio: &mut Stdio<S>,
 ) -> Result<(), NoMemory> {
@@ -156,7 +157,7 @@ fn open<S: Sys>(
         let same = same.and_then(|n| stdio.get(n)?.clone());
         let stream = match same {
             Some(stream) => stream,
-            None => Stream::open(at, requests, offer)?,
+            None => Stream::open(at, kernel, offer)?,
         };
         if let Some(place) = stdio.get_mut(n) {
             *place = Some(stream)

@@ -11,8 +11,11 @@ carrick_wire::mistakes! {
         "carrick-sync model::threads::many::futex_deadline"
             says "I9: the wake count is wrong"];
     /// Claimed under the lock, and handed its result after it.
-    GrantOutsideLock => ["carrick-sync model::threads::many::wake_one"
-        says "I3: the result doesn't match the winner"];
+    GrantOutsideLock => [
+        "carrick-sync model::threads::many::wake_one"
+            says "I3: the result doesn't match the winner",
+        "carrick-ladder a_storm_on_more_cpus_than_the_host_has"
+            says "I3: the result doesn't match the winner"];
     /// The timer doesn't ask whether something else has won.
     TimeoutAlwaysWins => ["carrick-sync model::threads::many::timeout"
         says "I3: the result doesn't match the winner"];
@@ -137,8 +140,17 @@ carrick_wire::mistakes! {
     /// A requeue comes to the waiters that it has just put at the end of the same queue.
     RequeueMovesTwice => ["carrick-sync model::threads::many::requeue_to_the_same_word"
         says "I9: a waiter was moved more than once"];
+    /// A requeue ends at the waiter that was the last one, but only if that one moves too.
+    TheLastWaiterMustMove => ["carrick-sync model::threads::many::requeue_to_the_same_word"
+        says "I9: a waiter was moved more than once"];
     /// A thread waits in several places. The idle check goes by the last one that it looks at.
     TheLastPlaceDecides => ["carrick-sync model::threads::many::idle_check"
+        says "nobody saw that a wake was lost"];
+    /// Somebody ended a thread's wait and never queued it. The idle check takes it for one that runs.
+    AClaimedThreadIsForgotten => ["carrick-sync model::threads::many::idle_check_finds_a_claimed_thread"
+        says "nobody saw that a wake was lost"];
+    /// A thread was told something that ends its wait, and sleeps on. The idle check takes it for any sleeper.
+    AToldThreadIsForgotten => ["carrick-sync model::threads::many::idle_check_finds_a_told_thread"
         says "nobody saw that a wake was lost"];
     /// A wait is over, and the idle check still looks where it was.
     OldPlacesStay => ["carrick-sync model::threads::many::idle_check"
@@ -203,8 +215,51 @@ carrick_wire::mistakes! {
     /// Or can't be told anything there.
     MutexIsDeaf => ["carrick-sync model::locks::many::mutex_hears_a_signal"
         says "a thread sleeps for ever"];
+    /// Whoever waits for a sleeping lock can't be killed there.
+    MutexHidesAKill => ["carrick-sync model::locks::many::mutex_killed_while_it_is_held"
+        says "a thread sleeps for ever"];
     UnlockRelaxed => ["carrick-sync model::locks::many::spinlock"
         says "Causality violation: Concurrent write accesses"];
+    /// Whoever finds a lock left to somebody else takes it.
+    NobodyHoldsBack => ["carrick-sync whoever_waits_goes_first"
+        says "somebody new has gone first"];
+    /// Whoever is in line doesn't say its number.
+    NobodySaysANumber => ["carrick-sync whoever_waits_goes_first"
+        says "somebody new has gone first"];
+    /// Of those in line, the first to see the lock left takes it.
+    AnybodyInLineGoesFirst => ["carrick-sync whoever_has_waited_longest_goes_first"
+        says "whoever came later has gone first"];
+    /// Whoever is next leaves the lock to somebody who isn't there. So each time it costs 50 looks, and then the
+    /// first to see it takes it.
+    WhoeverIsNextHoldsBack => ["carrick-sync the_line_keeps_its_order"
+        says "it's next, and holds back"];
+    /// Whoever is in line takes a new number at each look. So whoever has waited longest isn't first any more.
+    ANewNumberAtEachLook => ["carrick-sync the_line_keeps_its_order"
+        says "a higher number has stayed there"];
+    /// Whoever has a lower number than the one at the lock doesn't say it. So whoever is quicker to speak goes first.
+    AHigherNumberStays => ["carrick-sync the_line_keeps_its_order"
+        says "a higher number has stayed there"];
+    /// Looks at a lock that was left count for the next time that it's left.
+    LooksFromBeforeCount => ["carrick-sync the_line_keeps_its_order"
+        says "it has counted looks from before"];
+    /// Whoever has seen the lock open, and was too late, doesn't get in line.
+    InLineOnlyIfItIsHeld => ["carrick-sync whoever_is_too_late_gets_in_line"
+        says "too late each time, and it never gets in line"];
+    /// Somebody takes back what others have said, and they never say it again.
+    SaysItOnlyOnce => ["carrick-sync whoever_still_waits_says_it_again"
+        says "it hasn't said its number again"];
+    /// Somebody new finds the lock open, and takes back the number of one who waits.
+    TakesBackAnothersNumber => ["carrick-sync somebody_new_leaves_the_number_there"
+        says "the number is gone"];
+    /// Whoever was in line leaves its number there. So the lock waits for somebody who has gone.
+    NobodyTakesANumberBack => [
+        "carrick-sync model::locks::many::spinlock"
+            says "a number is left behind",
+        "carrick-sync a_stopped_cpu_holds_nobody_up_twice"
+            says "left: [50, 50, 50]"];
+    /// Whoever has opened the lock still does something with it. By then it may be gone.
+    TouchesAnOpenLock => ["carrick-sync whoever_is_too_late_gets_in_line"
+        says "it touches a lock that it has opened"];
     /// A requeue whose two words share a gate.
     LocksOneGateTwice => ["carrick-sync model::threads::many::requeue_same_gate"
         says "a thread sleeps for ever"];

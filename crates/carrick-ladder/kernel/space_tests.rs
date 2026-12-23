@@ -13,7 +13,7 @@ use core::{
     ops::Deref,
     ptr::{from_ref, null_mut},
     sync::atomic::{
-        AtomicPtr, AtomicU32, AtomicU64,
+        AtomicPtr, AtomicU32,
         Ordering::{Acquire, Relaxed, Release, SeqCst},
         fence,
     },
@@ -30,23 +30,28 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_copy_carries_on_where_it_stopped" => a_copy_carries_on_where_it_stopped(cx),
         "control_copy_into_another_space" => control_copy_into_another_space(cx),
         "what_a_space_refuses" => what_a_space_refuses(cx),
-        "code_runs_once_it_may" => code_runs_once_it_may(cx),
-        "code_runs_whichever_way_it_comes" => code_runs_whichever_way_it_comes(cx),
+        "an_unmapped_page_is_gone_everywhere" => an_unmapped_page_is_gone_everywhere(cx),
+        "a_mapping_is_cut_anywhere" => a_mapping_is_cut_anywhere(cx),
+        "every_cpu_cuts_one_space" => every_cpu_cuts_one_space(cx),
+        "unmap_beside_a_copy" => unmap_beside_a_copy(cx),
+        "a_mapping_takes_anothers_place" => a_mapping_takes_anothers_place(cx),
+        "more_than_64_pages_go_in_turns" => more_than_64_pages_go_in_turns(cx),
+        "ids_are_reused_safely" => ids_are_reused_safely(cx),
         _ => return false,
     }
     true
 }
 
 pub type Space = AnySpace<OneEach>;
-const READ: Rights = Rights {
+pub const READ: Rights = Rights {
     write: false,
     execute: false,
 };
-const WRITE: Rights = Rights {
+pub const WRITE: Rights = Rights {
     write: true,
     execute: false,
 };
-const RUN: Rights = Rights {
+pub const RUN: Rights = Rights {
     write: false,
     execute: true,
 };
@@ -64,7 +69,7 @@ impl Active {
         Active::new(Space::new(&mut cx.at).expect("room"))
     }
     /// The same one for everybody. The first CPU makes it.
-    fn shared(cx: &mut Cx) -> Active {
+    pub fn shared(cx: &mut Cx) -> Active {
         static MADE: AtomicPtr<Ref<Space>> = AtomicPtr::new(null_mut());
         let made = (cx.cpu.0 == 0).then(|| Space::new(&mut cx.at).expect("room"));
         if let Some(made) = &made {
@@ -92,15 +97,15 @@ impl Drop for Active {
     }
 }
 
-fn va(at: u64) -> UserVa {
+pub fn va(at: u64) -> UserVa {
     UserVa::new(at).expect("a user address")
 }
-fn range(start: UserVa, pages: usize) -> VaRange {
+pub fn range(start: UserVa, pages: usize) -> VaRange {
     let pages = Pages(pages);
     VaRange { start, pages }
 }
 /// New pages. `None` lets the space choose the place.
-fn map(
+pub fn map(
     cx: &mut Cx,
     space: &Space,
     at: Option<UserVa>,
@@ -115,7 +120,12 @@ fn map(
     };
     space.map(&mut cx.at, &cx.me, new)
 }
-fn protect(cx: &mut Cx, space: &Space, range: VaRange, to: Option<Rights>) -> Result<(), MapError> {
+pub fn protect(
+    cx: &mut Cx,
+    space: &Space,
+    range: VaRange,
+    to: Option<Rights>,
+) -> Result<(), MapError> {
     space.protect(&mut cx.at, &cx.me, range, to)
 }
 /// Whether all of it was written. If not, how much was.
@@ -145,12 +155,19 @@ static SEEN: AtomicU32 = AtomicU32::new(0);
 /// More pages than one hold of the lock changes, and more than any CPU flushes one by one.
 const MANY: usize = 70;
 
+/// How a page stops being there to write to.
+#[derive(Clone, Copy)]
+enum Away {
+    /// It has only these rights left.
+    Rights(Option<Rights>),
+    Unmapped,
+}
 /// The first CPU takes a right away and gives it back, in one mapping and then in the other. The other
-/// CPUs use the pages all the time. Whatever `protect` has said is so on every CPU.
+/// CPUs use the pages all the time. Whatever `protect` or `unmap` has said is so on every CPU.
 ///
 /// `reads` if they only read while the right is gone. So they remember the page without the right, and a
 /// refused write doesn't make them forget it.
-fn change_rights(cx: &mut Cx, away: &[Option<Rights>], reads: bool) {
+fn change_rights(cx: &mut Cx, away: &[Away], reads: bool) {
     let space = Active::shared(cx);
     let lens = [1, MANY];
     let places = lens.map(|pages| (1 << 21) + (pages * PAGE) as u64);
@@ -182,12 +199,20 @@ fn change_rights(cx: &mut Cx, away: &[Option<Rights>], reads: bool) {
         everybody_sees(cx);
 
         next();
-        protect(cx, &space, range, to).expect("it's mapped");
+        match to {
+            Away::Rights(to) => protect(cx, &space, range, to),
+            Away::Unmapped => unmap(cx, &space, range),
+        }
+        .expect("it's mapped");
         next();
         everybody_sees(cx);
 
         next();
-        protect(cx, &space, range, Some(WRITE)).expect("it's mapped");
+        match to {
+            Away::Rights(_) => protect(cx, &space, range, Some(WRITE)),
+            Away::Unmapped => map(cx, &space, Some(range.start), range.pages.0, WRITE).map(drop),
+        }
+        .expect("it's mapped again");
         next();
         cx.drain();
         cx.round_done();
@@ -251,7 +276,7 @@ fn use_until_the_end(cx: &mut Cx, space: &Space, places: [u64; 2], reads: bool) 
 }
 /// Once `protect` returns, no CPU writes there any more.
 pub fn a_right_goes_everywhere(cx: &mut Cx) {
-    change_rights(cx, &[Some(READ), None], false)
+    change_rights(cx, &[Away::Rights(Some(READ)), Away::Rights(None)], false)
 }
 /// It costs one flush, however many pages there are, and none if no CPU can remember anything. And this
 /// CPU, which has just used them all, does in each of them as the new rights say.
@@ -310,7 +335,7 @@ fn flush_once(cx: &mut Cx, pages: usize) {
 }
 /// A CPU that has just read there may write as soon as `protect` returns.
 pub fn a_right_that_is_added_works_at_once(cx: &mut Cx) {
-    change_rights(cx, &[Some(READ)], true)
+    change_rights(cx, &[Away::Rights(Some(READ))], true)
 }
 
 /// Every CPU maps in the same space at once. Nobody gets a place that somebody has, each page is new,
@@ -357,7 +382,7 @@ pub fn a_space_gives_back_every_frame(cx: &mut Cx) {
             0,
             "a frame stayed behind"
         );
-        assert_eq!(out(Count::ObjectMade, Count::ObjectEnded), 0);
+        assert_eq!(out(Count::PieceOut, Count::PieceBack), 0);
         cx.meet();
         cx.round_done();
     }
@@ -370,6 +395,8 @@ pub fn a_space_gives_back_every_frame(cx: &mut Cx) {
 fn find_the_lowest_gap(cx: &mut Cx) {
     let space = Active::own(cx);
     let place = |page: usize| va((1 << 16) + (page * PAGE) as u64);
+    // Nothing is put below the lowest place, so what lies between this one and the others is no gap.
+    map(cx, &space, Some(va(PAGE as u64)), 1, WRITE).expect("room");
     for (first, pages) in [(2, 1), (6, 3)] {
         map(cx, &space, Some(place(first)), pages, WRITE).expect("room");
     }
@@ -557,15 +584,8 @@ pub fn what_a_space_refuses(cx: &mut Cx) {
     }
 }
 
-/// A program that puts `n` in a register and calls the kernel.
-fn says(n: u16) -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    return 0xb8 | u64::from(n) << 8 | 0x050f << 40; // mov eax, n; syscall
-    #[cfg(target_arch = "aarch64")]
-    return 0xd280_0000 | u64::from(n) << 5 | 0xd400_0001 << 32; // movz x0, n; svc 0
-}
-/// Runs what is at `at`, and returns what it said.
-fn run(at: UserVa) -> (Trap, u64) {
+/// Runs what is at `at` until it needs the kernel.
+pub fn run(at: UserVa) -> (Trap, <Cpu as Arch>::Regs) {
     let mut regs = <Cpu as Arch>::Regs::start(at, at);
     loop {
         let trap = Cpu::enter_user(&mut regs);
@@ -573,92 +593,322 @@ fn run(at: UserVa) -> (Trap, u64) {
             Cpu::cpu().pending.swap(0, SeqCst);
             continue;
         }
-        #[cfg(target_arch = "x86_64")]
-        return (trap, regs.rax);
-        #[cfg(target_arch = "aarch64")]
-        return (trap, regs.general[0]);
+        return (trap, regs);
     }
 }
-/// The way of every program's code: written, made runnable, and run at once, by every CPU. The page is
-/// always the same, so a CPU could still have the code of last time.
-pub fn code_runs_once_it_may(cx: &mut Cx) {
-    static CODE: AtomicU64 = AtomicU64::new(0);
+
+/// What a program finds where `n` was written.
+fn bytes(n: u32) -> [u8; 4] {
+    let mut bytes = [0; 4];
+    bytes.copy_from_slice(bytes_of(&n));
+    bytes
+}
+pub fn unmap(cx: &mut Cx, space: &Space, range: VaRange) -> Result<(), MapError> {
+    space.unmap(&mut cx.at, &cx.me, range)
+}
+/// Once `unmap` returns, no CPU writes there any more. Then other pages come to the same place.
+pub fn an_unmapped_page_is_gone_everywhere(cx: &mut Cx) {
+    change_rights(cx, &[Away::Unmapped], false)
+}
+/// Many changes in a small place, against a plain list of what each page should be. Each cuts mappings wherever
+/// it begins and ends.
+pub fn a_mapping_is_cut_anywhere(cx: &mut Cx) {
+    const PAGES: usize = 24;
+    for _ in 0..cx.rounds() {
+        let space = Active::own(cx);
+        // From the lowest place on, so that the space finds its gaps here too.
+        let place = |page: usize| va((1 << 16) + (page * PAGE) as u64);
+        // The rights, and the byte that was written last.
+        let mut want = [None::<(Option<Rights>, u8)>; PAGES];
+        for step in 1..=60_u8 {
+            let first = cx.below(PAGES);
+            let pages = 1 + cx.below(PAGES - first);
+            let here = range(place(first), pages);
+            let rights = [READ, WRITE][cx.below(2)];
+            let new = Some((Some(rights), 0));
+            match cx.below(4) {
+                0 => {
+                    let at = map(cx, &space, Some(here.start), pages, rights);
+                    assert_eq!(at, Ok(here.start));
+                    want[first..first + pages].fill(new)
+                }
+                1 => {
+                    let free = |at: &usize| want.iter().skip(*at).take(pages).all(Option::is_none);
+                    let lowest = (0..).find(free).expect("behind all the others");
+                    let at = map(cx, &space, None, pages, rights);
+                    assert_eq!(at, Ok(place(lowest)), "not the lowest gap");
+                    let inside = PAGES.min(lowest + pages);
+                    want[lowest.min(inside)..inside].fill(new);
+                    // What lies behind the place that this test looks at.
+                    unmap(cx, &space, range(place(PAGES), PAGES)).expect("it was cut before")
+                }
+                2 => {
+                    unmap(cx, &space, here).expect("room");
+                    want[first..first + pages].fill(None)
+                }
+                _ => {
+                    let to = [None, Some(READ), Some(WRITE)][cx.below(3)];
+                    let these = &mut want[first..first + pages];
+                    let all = these.iter().all(Option::is_some);
+                    let answer = if all { Ok(()) } else { Err(MapError::Refused) };
+                    assert_eq!(protect(cx, &space, here, to), answer);
+                    if all {
+                        these
+                            .iter_mut()
+                            .flatten()
+                            .for_each(|(rights, _)| *rights = to)
+                    }
+                }
+            }
+            for (page, want) in want.iter_mut().enumerate() {
+                let at = place(page).get();
+                let (rights, byte) = want.unwrap_or_default();
+                let may = rights.is_some_and(|rights| rights.write);
+                let says = [Access::Read, Access::Write, Access::Execute].map(|access| {
+                    let says = space.resolve(&mut cx.at, &cx.me, place(page), access);
+                    says.is_ok()
+                });
+                assert_eq!(
+                    says,
+                    [rights.is_some(), may, false],
+                    "what the space says of page {page} after step {step}"
+                );
+                let mut was = [0];
+                let reads = get(cx, &space, at, &mut was).is_ok();
+                assert_eq!(reads, rights.is_some(), "page {page} after step {step}");
+                if reads {
+                    assert_eq!(was[0], byte, "page {page} is another one after step {step}")
+                }
+                let writes = put(cx, &space, at, &mut [step]).is_ok();
+                assert_eq!(writes, may, "page {page} after step {step}");
+                if writes {
+                    *want = Some((rights, step))
+                }
+            }
+        }
+        drop(space);
+        cx.drain();
+        cx.round_done();
+    }
+}
+/// One mapping, whose pages belong to the CPUs in turn. Each does what it likes with its own, all at the same time,
+/// and finds there what it left. So a change may cut what another CPU is just cutting too. Nothing puts two parts
+/// together again, so that is over after some steps, and a round has only a few.
+pub fn every_cpu_cuts_one_space(cx: &mut Cx) {
+    const EACH: usize = 12;
     let space = Active::shared(cx);
-    let first = cx.cpu.0 == 0;
-    if first {
-        let at = map(cx, &space, None, 1, WRITE).expect("room");
-        CODE.store(at.get(), SeqCst);
+    let (who, cpus) = (cx.cpu.0 as usize, cx.cpus as usize);
+    let all = range(va(1 << 21), EACH * cpus);
+    let place = |mine: usize| va(all.start.get() + ((mine * cpus + who) * PAGE) as u64);
+    for _ in 0..cx.rounds() {
+        if who == 0 {
+            map(cx, &space, Some(all.start), all.pages.0, WRITE).expect("room");
+        }
+        cx.meet();
+        // May it be written, and what was.
+        let mut want = [Some((true, 0)); EACH];
+        for step in 1..=10_u8 {
+            let mine = cx.below(EACH);
+            let here = range(place(mine), 1);
+            let writes = cx.below(2) == 0;
+            let rights = if writes { WRITE } else { READ };
+            match cx.below(3) {
+                0 => {
+                    unmap(cx, &space, here).expect("room");
+                    want[mine] = None
+                }
+                1 => {
+                    let at = map(cx, &space, Some(here.start), 1, rights);
+                    assert_eq!(at, Ok(here.start));
+                    want[mine] = Some((writes, 0))
+                }
+                _ => {
+                    let done = protect(cx, &space, here, Some(rights));
+                    assert_eq!(done.is_ok(), want[mine].is_some());
+                    want[mine] = want[mine].map(|(_, byte)| (writes, byte))
+                }
+            }
+            for (mine, want) in want.iter_mut().enumerate() {
+                let at = place(mine).get();
+                let mut was = [0];
+                let there = get(cx, &space, at, &mut was).is_ok().then_some(was[0]);
+                assert_eq!(
+                    there,
+                    want.map(|(_, byte)| byte),
+                    "a page after step {step}"
+                );
+                let wrote = put(cx, &space, at, &mut [step]).is_ok();
+                let may = want.is_some_and(|(writes, _)| writes);
+                assert_eq!(wrote, may, "a right after step {step}");
+                if wrote {
+                    *want = Some((true, step))
+                }
+            }
+        }
+        cx.meet();
+        if who == 0 {
+            unmap(cx, &space, all).expect("whole mappings")
+        }
+        cx.drain();
+        cx.meet();
+        cx.round_done()
+    }
+}
+/// Set by the first CPU when it's done.
+static OVER: AtomicU32 = AtomicU32::new(0);
+/// How many copies have got through.
+static COPIED: AtomicU32 = AtomicU32::new(0);
+/// Does `turn` until the first CPU is done.
+fn until_over(cx: &mut Cx, mut turn: impl FnMut(&mut Cx)) {
+    while OVER.load(SeqCst) == 0 {
+        turn(cx)
+    }
+    for _ in 0..cx.rounds() {
+        cx.round_done()
+    }
+}
+/// Long copies go on all the time where the first CPU maps and unmaps. None of them writes to a page that has
+/// been given back: whoever gets it next would find out.
+pub fn unmap_beside_a_copy(cx: &mut Cx) {
+    const PAGES: usize = 3;
+    const LEN: usize = 1500;
+    let space = Active::shared(cx);
+    let here = range(va(1 << 21), PAGES);
+    if cx.cpu.0 != 0 {
+        return until_over(cx, |cx| {
+            let at = here.start.get() + cx.below(PAGES * PAGE - LEN) as u64;
+            match put(cx, &space, at, &mut [1; LEN]) {
+                Ok(()) => _ = COPIED.fetch_add(1, SeqCst),
+                Err(done) => assert!(done < LEN),
+            }
+        });
+    }
+    for _ in 0..cx.rounds() {
+        map(cx, &space, Some(here.start), PAGES, WRITE).expect("room");
+        let before = COPIED.load(SeqCst);
+        while COPIED.load(SeqCst) == before {
+            core::hint::spin_loop()
+        }
+        unmap(cx, &space, here).expect("it's all of a mapping");
+        cx.drain();
+        cx.round_done();
+    }
+    OVER.store(1, SeqCst)
+}
+/// The number of the last page that the first CPU has begun to map.
+static BEGUN: AtomicU32 = AtomicU32::new(0);
+/// The number of the last one that has its bytes.
+static WRITTEN: AtomicU32 = AtomicU32::new(0);
+/// The number of the last one that another CPU has surely looked at.
+static LOOKED: AtomicU32 = AtomicU32::new(0);
+/// A copy never finds that a page is missing while another mapping takes its place. It finds what is there now,
+/// and nothing older than what was there when it began.
+///
+/// One copy may have some of its bytes from the old page and some from the new one. arm64 reads these four one by
+/// one, and a copy that finds nothing at the second goes on there once the new page has come. An Apple M4 shows it.
+/// So each byte is judged alone.
+pub fn a_mapping_takes_anothers_place(cx: &mut Cx) {
+    let space = Active::shared(cx);
+    let here = va(1 << 21);
+    // Never 0, which is what a new page has at first.
+    let mark = |page: u32| (page % 255) as u8 + 1;
+    let replace = |cx: &mut Cx, page: u32| {
+        BEGUN.store(page, SeqCst);
+        let at = map(cx, &space, Some(here), 1 + page as usize % 2, WRITE);
+        assert_eq!(at, Ok(here));
+        put(cx, &space, here.get(), &mut [mark(page); 4]).expect("it may be written");
+        WRITTEN.store(page, SeqCst)
+    };
+    if cx.cpu.0 == 0 {
+        replace(cx, 0)
     }
     cx.meet();
-    let at = va(CODE.load(SeqCst));
-    for round in 0..cx.rounds() {
-        let n = round as u16;
-        if first {
-            let mut code = [0; 8];
-            code.copy_from_slice(bytes_of(&says(n)));
-            put(cx, &space, at.get(), &mut code).expect("it may be written");
+    if cx.cpu.0 != 0 {
+        return until_over(cx, |cx| {
+            let first = WRITTEN.load(SeqCst);
+            let mut was = [0; 4];
+            let all = get(cx, &space, here.get(), &mut was);
+            assert_eq!(all, Ok(()), "there was always a page here");
+            // Without it an arm64 CPU may look here before it has all the bytes.
+            fence(SeqCst);
+            let last = BEGUN.load(SeqCst);
+            for byte in was {
+                let new = byte == 0 && first < last;
+                assert!(
+                    new || (first..=last).any(|page| mark(page) == byte),
+                    "a page of before: {was:?}, and page {first} has {}, and {last} was the last",
+                    mark(first)
+                )
+            }
+            LOOKED.fetch_max(first, SeqCst);
+        });
+    }
+    for page in 1..=cx.rounds() {
+        replace(cx, page);
+        // So another CPU remembers this page when the next one takes its place.
+        while LOOKED.load(SeqCst) != page {
+            core::hint::spin_loop()
         }
-        cx.meet();
-        let access = Access::Execute;
-        assert_eq!(
-            run(at).0,
-            Trap::PageFault { va: at, access },
-            "it may not run"
-        );
-        cx.meet();
-        if first {
-            protect(cx, &space, range(at, 1), Some(RUN)).expect("it\'s mapped");
-        }
-        cx.meet();
-        let says = (Trap::Syscall { imm: 0 }, u64::from(n));
-        assert_eq!(run(at), says, "a CPU ran old code");
-        assert_eq!(
-            put(cx, &space, at.get(), &mut [0]),
-            Err(0),
-            "it may not be written"
-        );
-        cx.meet();
-        if first {
-            protect(cx, &space, range(at, 1), Some(WRITE)).expect("it\'s mapped");
-        }
+        cx.drain();
         cx.round_done();
+    }
+    OVER.store(1, SeqCst)
+}
+/// A shootdown has room for 64 pages. So more go in turns, and fewer go together, whatever mappings they are of.
+pub fn more_than_64_pages_go_in_turns(cx: &mut Cx) {
+    for _ in 0..cx.rounds() {
+        // Only one CPU does anything, because the flushes of all are counted.
+        if cx.cpu.0 == 0 {
+            for (mappings, pages, turns) in
+                [(1, 64, 1), (1, 65, 2), (1, 150, 3), (6, 10, 1), (3, 30, 2)]
+            {
+                let space = Active::own(cx);
+                let free = free_frames(cx);
+                for n in 0..mappings {
+                    let at = va((1 << 21) + (n * pages * PAGE) as u64);
+                    map(cx, &space, Some(at), pages, WRITE).expect("room");
+                }
+                let all = range(va(1 << 21), mappings * pages);
+                let before = OneEach::counts()[Count::Flush as usize];
+                unmap(cx, &space, all).expect("whole mappings");
+                let flushes = OneEach::counts()[Count::Flush as usize] - before;
+                assert_eq!(flushes, turns, "{mappings} times {pages} pages");
+                cx.drain();
+                // Its page tables stay: one for each of the levels 0, 1 and 2. And what the heap has cut.
+                let kept = free - free_frames(cx);
+                assert!(kept < 10, "{kept} frames are still out");
+                drop(space);
+            }
+        }
+        cx.drain();
+        cx.round_done()
     }
 }
-
-/// Two other ways to a page that may run: its rights had all gone, or it could run from the start. Then it
-/// holds zeros, and not what another program ran there. The last of several pages, not the first.
-pub fn code_runs_whichever_way_it_comes(cx: &mut Cx) {
-    const PAGES: usize = 3;
-    let page = |at: UserVa, n: usize| va(at.get() + (n * PAGE) as u64);
-    for round in 0..cx.rounds() {
-        let n = round as u16;
+/// Two spaces have other pages at the same place, and one after the other gets a new space's. On real CPUs all of
+/// them have the same id today.
+pub fn ids_are_reused_safely(cx: &mut Cx) {
+    let here = va(1 << 21);
+    let new = |cx: &mut Cx, mark: u32| {
         let space = Active::own(cx);
-        let at = map(cx, &space, None, PAGES, WRITE).expect("room");
-        let last = page(at, PAGES - 1);
-        let mut code = [0; 8];
-        code.copy_from_slice(bytes_of(&says(n)));
-        put(cx, &space, last.get(), &mut code).expect("it may be written");
-        for rights in [None, Some(RUN)] {
-            protect(cx, &space, range(at, PAGES), rights).expect("it's mapped");
+        map(cx, &space, Some(here), 1, WRITE).expect("room");
+        put(cx, &space, here.get(), &mut bytes(mark * 16 + cx.cpu.0)).expect("it may be written");
+        space.0.clone().expect("it's there")
+    };
+    let mut two = [new(cx, 0), new(cx, 1)];
+    for round in 2..cx.rounds() + 2 {
+        for (n, space) in two.iter().enumerate() {
+            let space = Active::new(space.clone());
+            let mut was = [0; 4];
+            get(cx, &space, here.get(), &mut was).expect("it's there");
+            let mark = round - 2 + (n as u32 + round) % 2;
+            let mark = bytes(mark * 16 + cx.cpu.0);
+            assert_eq!(was, mark, "a page of another space, in round {round}");
         }
-        let says = (Trap::Syscall { imm: 0 }, u64::from(n));
-        assert_eq!(run(last), says, "a CPU ran old code");
-        drop(space);
-        cx.drain();
-
-        // Enough of them, so that the frame with the old code is among them.
-        const MORE: usize = 16;
-        let space = Active::own(cx);
-        let at = map(cx, &space, None, MORE, RUN).expect("room");
-        for n in 0..MORE {
-            let (trap, _) = run(page(at, n));
-            let old = matches!(trap, Trap::Syscall { .. });
-            assert!(!old, "a CPU ran old code, and it was another program's");
-        }
-        drop(space);
+        two[round as usize % 2] = new(cx, round);
         cx.drain();
         cx.round_done();
     }
+    drop(two)
 }
 
 fn a_range_splits_inside_itself() {

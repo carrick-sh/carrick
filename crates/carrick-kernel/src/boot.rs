@@ -4,9 +4,9 @@
     reason = "it says that the kernel is there, before there is a lock"
 )]
 use crate::{
-    AllIdle, Begin, Ground, Kinds, Owners, Process, Program, Requests, Seat, ThisCpu, Thread,
-    ThreadId,
-    control::control,
+    AllIdle, Begin, Channel, Checker, Ground, Kinds, Owners, Process, Program, Requests, Seat,
+    ThisCpu, Thread, ThreadId,
+    control::{ROOM, control},
     job::Job,
     random::Random,
     sched::{Desk, Real, RunQueue, start},
@@ -14,7 +14,9 @@ use crate::{
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE};
 use carrick_mem::{Memory, NoMemory, Pool, Ref, Sys};
 use carrick_sync::{At, CpuL, Current, Drain, Law, Level, Locked, ObjectL, SpinLock, Top};
-use carrick_wire::{BootRecord, CrashRecord, MAX_CPUS, Seed, SlotTable, check, index, must, wrong};
+use carrick_wire::{
+    BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Seed, SlotTable, check, index, must, wrong,
+};
 use core::{
     ptr::NonNull,
     sync::atomic::{
@@ -96,15 +98,18 @@ pub fn run_with<A: Arch>(
 pub struct Kernel<S: Sys> {
     pub(crate) kinds: Kinds<S>,
     pub(crate) processes: Pool<Process<S>>,
-    threads: Pool<Thread<S>>,
+    pub(crate) threads: Pool<Thread<S>>,
     pub(crate) jobs: Pool<Job<S>>,
+    pub(crate) channels: Pool<Channel<S>>,
     pub(crate) requests: &'static Requests<S>,
     last: Locked<LastId, ObjectL, S>,
     random: Random<S>,
-    /// These two are the scheduler's. A personality doesn't know which machine it runs on, and it launches
+    /// These three are the scheduler's. A personality doesn't know which machine it runs on, and it launches
     /// programs too.
     seat: fn() -> S::Seat,
     start: fn(&mut At<'_, Drain>, Ref<Thread<S>>, KernelStack),
+    /// For the idle check.
+    pub(crate) has_stack: fn(&S::Seat) -> bool,
 }
 struct LastId(u64);
 impl Law for LastId {
@@ -117,22 +122,28 @@ impl<A: Arch> Kernel<Real<A>> {
         kinds: Add<Real<A>>,
         seed: &Seed,
     ) -> Result<&'static Self, NoMemory> {
+        let kernel = Self::parts(at, kinds)?;
+        let kernel = Real::<A>::memory().keep(at, kernel)?;
+        kernel.random.begin(at, seed);
+        Ok(kernel)
+    }
+    /// A function of its own, because both need much of the stack.
+    fn parts(at: &mut At<'_, Top>, kinds: Add<Real<A>>) -> Result<Self, NoMemory> {
         let mut all = Kinds::new();
         kinds(&mut all, at)?;
-        let kernel = Kernel {
+        Ok(Kernel {
             kinds: all,
-            processes: Pool::new::<Real<A>>(),
-            threads: Pool::new::<Real<A>>(),
-            jobs: Pool::new::<Real<A>>(),
+            processes: Pool::listed::<Real<A>, _>(at)?,
+            threads: Pool::listed::<Real<A>, _>(at)?,
+            jobs: Pool::listed::<Real<A>, _>(at)?,
+            channels: Pool::listed::<Real<A>, _>(at)?,
             requests: ThisCpu::here(at).0.ground.requests,
             last: Locked::new(LastId(0)),
             random: Random::new(),
             seat: Seat::new,
             start: start::<A>,
-        };
-        let kernel = Real::<A>::memory().keep(at, kernel)?;
-        kernel.random.begin(at, seed);
-        Ok(kernel)
+            has_stack: Seat::has_stack,
+        })
     }
 }
 impl<S: Sys> Kernel<S> {
@@ -184,6 +195,8 @@ struct Home<A: Arch> {
     owners: Owners,
     requests: Requests<Real<A>>,
     queue: Locked<RunQueue, CpuL, Real<A>>,
+    /// Never written before the first check: zeros will do.
+    checker: Checker,
     kernel: &'static Kernel<Real<A>>,
     /// Each CPU writes its own.
     desks: [Desk<A>; MAX_CPUS],
@@ -194,11 +207,21 @@ impl<A: Arch> Home<A> {
             check(
                 align_of::<Self>() <= PAGE,
                 "a page isn't aligned enough for the kernel",
+            );
+            check(
+                (size_of::<Self>() + ROOM) as u64 <= KERNEL_NEEDS,
+                "the kernel and its first buffer need more than the loader leaves free",
             )
         };
         check(
             record.free_base.is_multiple_of(PAGE as u64),
             "free memory doesn't start with a page",
+        );
+        // Every CPU looks there, and only the first one makes sure that it is RAM.
+        let end = record.ram_base + record.ram_len;
+        check(
+            record.free_base + KERNEL_NEEDS <= end || wrong!(NobodyLooksForRoom),
+            "too little memory for the kernel",
         );
         seen::<A>(record.free_base).cast()
     }
@@ -237,7 +260,8 @@ impl<A: Arch> Home<A> {
             };
             let crash = seen::<A>(record.crash).cast::<CrashRecord>().add(n);
             let desk = (&raw mut (*home).desks).cast::<Desk<A>>().add(n);
-            Desk::install(desk, ground, &(*home).queue, crash.as_ref())
+            let (queue, checker) = (&(*home).queue, &(*home).checker);
+            Desk::install(desk, ground, queue, checker, crash.as_ref())
         }
     }
 }

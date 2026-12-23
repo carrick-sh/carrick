@@ -10,7 +10,7 @@ use carrick_machine::RAM_BASE;
 use carrick_mem::{Pool, Pooled, Ref, Sys};
 use carrick_sync::*;
 use std::{
-    env,
+    array, env,
     mem::{self, MaybeUninit},
     panic,
     process::Command,
@@ -388,8 +388,8 @@ fn an_alarm_comes_in_time_and_once() {
         Fake::run(setup(1), |_, _, _| {
             let pending = &FakeCpu::cpu().pending;
             let soon = || after(Duration::from_millis(1));
-            let nothing_comes = |what: &str| {
-                let end = after(Duration::from_millis(5));
+            let nothing_comes = |within: Duration, what: &str| {
+                let end = after(within);
                 while FakeCpu::now() < end {
                     thread::yield_now()
                 }
@@ -408,16 +408,44 @@ fn an_alarm_comes_in_time_and_once() {
                 let most_of_it = Duration::from_micros(900);
                 assert!(began.elapsed() > most_of_it, "a second has fewer ticks");
                 assert_eq!(pending.swap(0, SeqCst), CpuHead::ALARM);
-                nothing_comes("it came twice");
+                nothing_comes(Duration::from_millis(5), "it came twice");
             }
             let in_an_hour = after(Duration::from_secs(3600));
-            for new in [Some(in_an_hour), None] {
-                FakeCpu::alarm(Some(soon()));
-                FakeCpu::alarm(new);
-                // On a busy machine the old one may have come before the new one took its place.
-                pending.swap(0, SeqCst);
-                nothing_comes("the old alarm came");
+            // Many times, because the clock's own thread may come so late that nobody sees the old alarm any more.
+            for new in [Some(in_an_hour), None].repeat(10) {
+                let mut far = Duration::from_millis(1);
+                loop {
+                    let old = after(far);
+                    FakeCpu::alarm(Some(old));
+                    FakeCpu::alarm(new);
+                    if pending.swap(0, SeqCst) == 0 {
+                        break;
+                    }
+                    // On a busy machine the old one may have come before the new one took its place. Then nobody
+                    // could tell which one it was, so we set both again. But its time must have come.
+                    assert!(FakeCpu::now() >= old, "an alarm came before its time");
+                    // Under Miri each step takes time, and a millisecond is never enough for both.
+                    far *= 2
+                }
+                // The old one would have come by then.
+                nothing_comes(far + Duration::from_millis(4), "the old alarm came");
             }
+        });
+    })
+}
+
+/// It is set before the CPU has looked whether the old one came. So the CPU has to set it again, and this one
+/// doesn't.
+#[test]
+fn an_alarm_that_rings_takes_the_next_one_along() {
+    let why = "every CPU is idle, and nothing will wake one";
+    stops("an_alarm_that_rings_takes_the_next_one_along", why, || {
+        Fake::run(setup(1), |_, _, _| {
+            let pending = &FakeCpu::cpu().pending;
+            FakeCpu::alarm(Some(FakeCpu::now()));
+            FakeCpu::alarm(Some(after(Duration::from_millis(1))));
+            assert_eq!(pending.swap(0, SeqCst), CpuHead::ALARM);
+            FakeCpu::idle()
         });
     })
 }
@@ -508,10 +536,41 @@ fn a_place_has_one_stack() {
     let why = "there is a stack at place 0 already";
     stops("a_place_has_one_stack", why, || {
         Fake::run(setup(1), |_, _, _| {
-            let any = Frame(RAM_BASE.0 / PAGE as u64);
             // SAFETY: none for the second one. That's the mistake.
-            let map = || unsafe { FakeCpu::map_stack(0, [any; KernelStack::PAGES], any) };
-            let _both = [map(), map()];
+            let _both = [0, 1].map(|n| unsafe { map_stack(0, n) });
+        });
+    })
+}
+/// With the frames for stack number `n`. They are at the end of RAM, which no kernel gets.
+///
+/// # Safety
+/// As [`Arch::map_stack`], and `n` is new too.
+unsafe fn map_stack(place: usize, n: u64) -> (KernelStack, Option<Frame>) {
+    let last = Frame((RAM_BASE.0 + setup(1).ram) / PAGE as u64 - 5 * n - 1);
+    let pages = array::from_fn(|page| Frame(last.0 - 1 - page as u64));
+    // SAFETY: the caller's.
+    unsafe { FakeCpu::map_stack(place, pages, last) }
+}
+#[test]
+fn one_table_is_for_64_stacks() {
+    alone("one_table_is_for_64_stacks", || {
+        Fake::run(setup(1), |_, _, _| {
+            for (n, place) in [0, 1, 63, 64, 127].into_iter().enumerate() {
+                // SAFETY: another place and other frames each time.
+                let (_, unused) = unsafe { map_stack(place, n as u64) };
+                let new = place % 64 == 0;
+                assert_eq!(unused.is_none(), new, "nobody needed a table at {place}");
+            }
+        });
+    })
+}
+#[test]
+fn a_frame_is_in_one_stack() {
+    let why = "belongs to a stack already";
+    stops("a_frame_is_in_one_stack", why, || {
+        Fake::run(setup(1), |_, _, _| {
+            // SAFETY: two new places. That they get the same frames is the mistake.
+            let _both = [0, 1].map(|place| unsafe { map_stack(place, 0) });
         });
     })
 }

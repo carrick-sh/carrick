@@ -27,7 +27,7 @@
 //! Every `HvfCpu` holds an `Arc<Hvf>`, so a CPU is destroyed before `hv_vm_destroy` runs and
 //! before guest RAM or images are unmapped, regardless of drop order. Leaking an `HvfCpu` with
 //! `mem::forget` leaks that `Arc<Hvf>`, so this process can never create another machine
-//! (`Hvf::create` returns `Err(CreateError::Busy)`). `carrick_machine::Kick`'s thread-exit guard
+//! (`Hvf::create` returns `Err(CreateError::OnePerProcess)`). `carrick_machine::Kick`'s thread-exit guard
 //! clears the handle when the thread ends. On an M4 probe (macOS 27), the next CPU received handle
 //! `1` (not leaked handle `0`) and a kick for the leaked CPU did not reach it, though macOS does
 //! not document calling `hv_vcpus_exit` after a CPU's thread has exited.

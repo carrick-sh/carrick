@@ -5,10 +5,11 @@ use carrick_machine::{
     Backend, Bell, CpuCount, CpuId, Crash, GuestRam, HaltCode, KernelFile, Loaded, Next, Roster,
     Start, Stop, VmConfig, crashes, run_cpu, said,
 };
-use carrick_wire::{Atomics, BootRecord, Gpa, wrong};
+use carrick_wire::{Atomics, BootRecord, Gpa, bytes_of, wrong};
 use std::{
     any::Any,
     fmt,
+    fs::File,
     panic::resume_unwind,
     path::{Path, PathBuf},
     process::Command,
@@ -74,6 +75,10 @@ pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
     // A test's own program is in `<all of it>/<profile>/deps`.
     let test = std::env::current_exe().expect("this program");
     let all = test.ancestors().nth(3).expect("a target directory");
+    // Cargo takes the file away for a moment, even if nothing is new (seen on a Mac), and other tests ask for theirs
+    // meanwhile. So one at a time, from the build to the read.
+    let turn = File::create(all.join("kernel.lock")).and_then(|file| file.lock().map(|()| file));
+    let _turn = turn.expect("a turn");
     let built = Command::new(env!("CARGO"))
         .args(["build", "--locked", "--profile", profile])
         .args(["--target", target, "--package", package, "--bin", program])
@@ -340,9 +345,24 @@ pub fn run_with<B: Backend>(
         test,
         cpus,
         rounds,
+        |_| {},
         Arc::new(before_bind),
         STUCK,
         JOIN_WAIT,
+    )
+}
+
+/// Like [`run`], but the guest finds another boot record than the loader has made.
+pub fn run_told<B: Backend>(
+    kernel: &TestKernel,
+    own: B::Options,
+    test: &str,
+    cpus: u32,
+    change: fn(&mut BootRecord),
+) -> End {
+    let nothing = Arc::new(|_| {});
+    run_inner::<B>(
+        kernel, own, test, cpus, 1, change, nothing, STUCK, JOIN_WAIT,
     )
 }
 
@@ -389,6 +409,7 @@ fn run_inner<B: Backend>(
     test: &str,
     cpus: u32,
     rounds: u32,
+    change: fn(&mut BootRecord),
     before_bind: Arc<dyn Fn(CpuId) + Send + Sync>,
     stuck_after: Duration,
     join_wait: Duration,
@@ -416,6 +437,12 @@ fn run_inner<B: Backend>(
         "the guest looks there"
     );
     let Loaded { entry, record, own } = loaded;
+    let mut told = record;
+    change(&mut told);
+    let (at, len) = (Gpa(entry.record), size_of_val(&told) as u64);
+    let place = ram.bytes(at, len).expect("inside RAM");
+    place.copy_from(bytes_of(&told));
+    ram.wrote(at, len);
     let shared = ram
         .bytes(own, start.own)
         .expect("inside RAM")
@@ -712,8 +739,21 @@ mod tests {
         Cpu, CpuError, CreateError, EntryState, Gpa, HostFacts, ImageFile, MapError, RegisterFile,
         Sealed, Seat, Seated,
     };
-    use carrick_wire::{ElfNote, KernelNote, PROTOCOL, PersonalityName, RegisterValue, bytes_of};
+    use carrick_wire::{ElfNote, KernelNote, PROTOCOL, PersonalityName, RegisterValue};
     use std::num::NonZeroU64;
+
+    /// As the tests of several packages do. On a Mac, Cargo puts the file there anew each time.
+    #[test]
+    fn many_ask_for_a_kernel_at_once() {
+        let kernels = thread::scope(|all| {
+            let asks = || (0..5).map(|_| build_kernel("carrick-bare", "peer"));
+            let each = [(); 8].map(|()| all.spawn(move || asks().collect::<Vec<_>>()));
+            each.map(|one| one.join().expect("a kernel each time"))
+        });
+        let mut kernels = kernels.iter().flatten();
+        let first = kernels.next().expect("some");
+        assert!(kernels.all(|kernel| kernel == first), "not the whole file");
+    }
 
     const MACHINE: Machine = if cfg!(target_arch = "x86_64") {
         Machine::X86_64
@@ -869,6 +909,7 @@ mod tests {
                 "copy_stops_at_a_hole",
                 2,
                 rounds,
+                |_| {},
                 Arc::new(|_| {}),
                 stuck_after,
                 Duration::from_millis(150),
@@ -1018,6 +1059,7 @@ mod tests {
             "kernel_switch_keeps_registers",
             2,
             u32::MAX,
+            |_| {},
             Arc::new(|_| {}),
             limit,
             Duration::from_secs(5),

@@ -366,25 +366,32 @@ A TLB flush isn't here. The machine layer spins for the other CPUs, and they ans
 
 **I adopt this.** Claim A says it can never find anything. Claim A also has one assumption no type can check: that `ready` depends only on its own state. A `ready` that peeks at some other object compiles, and loses wakes. This finds it.
 
-```rust
-pub trait Law { fn settle<L: Level>(&mut self, at: &mut At<L>); fn holds(&self) -> Result<(), Broken>; }
+**The last CPU to go to sleep looks at everything, and none of the others leaves idle meanwhile** (`AllIdle`, and `Checker` in `sched.rs`). So no operation is half done, and it can't raise a false alarm. It stops the kernel and names one culprit if
 
-/// Made by the last CPU to go idle, under the idle lock. No CPU can leave idle until it is dropped,
-/// so no kernel code is running and everything may be read without locks.
-pub struct AllIdle<'k>(&'k Kernel);
-impl AllIdle<'_> { pub fn audit(&self) -> Result<Coming, Broken>; }
-```
+1. a thread sleeps, and what it waits for is there, or it has an alert that it accepts;
+2. a thread could run, and it's in no queue;
+3. a process ends, and its thread hasn't heard of it;
+4. an object waits, and what it waits for is there;
+5. an object waits, and nobody shows it, or one is shown twice;
+6. a stream still has something to send or may get it, and doesn't wait for that;
+7. a law of a personality's own doesn't hold, through `ProcessRole::audit` and `Personality::audit` (Linux: each pending signal has a thread answerable for it);
+8. the memory doesn't add up, somebody has nearly filled a stack, or the threads don't have the stacks that are out.
 
-The audit walks containers, processes and threads, and checks that:
+Two more are looked at where they happen, because the check comes too late for them. **A CPU that goes to sleep** has an alarm no later than the first time that somebody waits for there. **A job that ends** has told the host how its program ended.
 
-1. no Parked thread's gate would let it go now, and no alert it accepts is posted;
-2. no run queue holds a thread, and each CPU's alarm covers its first timer;
-3. each personality's own laws hold, through `ProcessRole::audit` (Linux: each pending signal has a thread answerable for it);
-4. each present page-table entry matches its page map, for a sample.
+"All asleep, and nothing is coming" isn't always a mistake: a program may wait for ever for another one. But then no CPU will ever wake, so the machine ends at once. That replaces time limits in tests. In #4380 nobody could say what queue 532673 stood for.
 
-It can't raise a false alarm, because no operation is half done. It returns what could still wake someone: a timer, a host request, or **nothing**. "All asleep and nothing coming" is a deadlock, reported at once with each thread's gate, want and stack. That replaces time limits in tests. In #4380 nobody could say what queue 532673 stood for.
+**What it can't see:**
 
-*Cost:* about 120 lines. It walks every thread each time the machine goes idle, so product builds run it only when the embedder asks for a report. *It can't see* a guest that spins, or a `ready` that states the wrong Linux rule.
+- **A CPU whose interrupt got lost. That turns the whole check off:** whoever queues a thread takes a sleeping CPU off the list before it wakes that CPU. If the CPU never wakes, "all asleep" never comes again.
+- A CPU that computes for ever, or a guest that spins. "All asleep" never comes then either.
+- Threads that wait for each other's sleeping locks. Each of them waits rightly.
+- An object whose last `Ref` has gone, and that never ended. A walk over a pool steps over it.
+- One object shown twice while another one is shown by nobody. The sum is right.
+- Frames and pieces of the heap that everybody has forgotten. They count as used. Only the counts at the end of a run show them.
+- A `ready` that states the wrong Linux rule.
+
+*Cost:* it walks every thread each time the machine goes idle, so only checked builds do it. With 800 sleeping programs it takes 0.9 to 1.3 ms on x86-64 under nested KVM: about 1 us for each thread and what it waits for, and 0.2 us for its stack.
 
 **Saying "not yet" on purpose** (Rule 2's test) needs a hook in three functions, and nowhere else: `Gate::wait` enrols although it could go, `Transfer::run` treats a present page as absent, and the page allocator fails once. A counter picks the *n*th place.
 
@@ -465,7 +472,31 @@ Two locks of one level are held together only by `requeue` and wait-for-all, whi
 
 **Global locks:** only the page allocator, when a per-CPU cache of 64 pages runs dry. At 8 CPUs forking flat out I expect `FamilyL` under 5% busy *(estimate)*.
 
-**Spinlocks are plain test-and-set with a pause hint.** In a queued lock, the host can stop the vCPU that is next in line, and everyone behind it waits.
+**Spinlocks are test-and-set, with a line for whoever waits long.** In a queued lock, the host can stop the vCPU that is next in line, and everyone behind it waits. But a plain test-and-set lock lets a CPU that opens it and wants it again at once shut the others out: on an M4, one waited up to 20 ms (#4521). So there is one rule:
+
+> **Whoever has waited longest goes first. If they don't take an open lock within 50 looks, it's anybody's, once.**
+
+- **A CPU that has looked 50 times gets in line.** It takes a number, one higher than the last, and says it at the lock if it's the lowest there. When the lock opens, it is left to that number. Whoever gets in takes the number down, and the others say theirs again at their next look.
+- **Whoever has just been in is new.** It holds back from a lock that is left to somebody. To go first there, it has to look 50 times and take a new number, which is higher than that of everybody who has waited meanwhile.
+- **Nobody holds back for ever.** The host may have stopped the one who is next. Then 50 looks are lost, once: whoever gets in takes the number down, and it's only said again by somebody who runs.
+
+**What follows, for N CPUs, holds of length H, and a wait in which the host stops nobody:**
+
+| | It waits for |
+|---|---|
+| Until it's in line | 50 looks, and then for the hold that goes on. In 50 looks, the others have the lock as often as it fits into that time: a few dozen times if the holds are empty, once or not at all if they are long |
+| In line | each of the other N − 1 at most once, because after that its number is higher |
+| All in all | about 50 looks and N holds. If a hold is longer than 50 looks, that's N turns |
+
+**A few turns more are possible.** Between the moment when somebody in line gets in and the next look of those who wait, the lock knows no number. If it opens just then, it's anybody's, and that may be whoever has just been in. And its number has to travel before anybody else sees it. So that takes short holds: up to about 0.3 µs, between cores that are far from each other.
+
+**What doesn't follow:**
+
+- **No bound in time.** If the host stops whoever holds the lock, everybody waits until it's back. If it stops one who waits, the others go on. On a host with too few cores that happens again and again: with a load of 18 on 8 cores, a CPU waited for up to 7 ms, and the other one had the lock up to 171 times meanwhile.
+- **No order among those who have looked less than 50 times.** Whoever comes to an open lock takes it.
+- **No short wait if the kernel holds the lock for long.** A CPU may wait for N such holds.
+
+**Why a number, and not a flag or an age.** Three earlier versions shut a CPU out, and each time because the lock couldn't tell who had waited longest: `SpinLock` in `carrick-sync` tells how. An age, in steps that double, was tried as well. Two CPUs can be of the same age, though one has waited nearly twice as long, and a CPU that looks more slowly ages more slowly. Numbers have neither.
 
 ---
 
@@ -583,7 +614,7 @@ There are two, with different jobs:
 - **A read into pages that are present takes only the tables lock.** It never shuts out a fork or an `mmap` for longer than one page's copy. That was the hand-off's main complaint about the old lock.
 - **During a fork,** other threads go on reading and writing memory, and copying into pages that are still writable. Those that write to a page already lowered wait for the fork to end, as they must.
 - **The bound, both ways:** a release hands the lock to the next in line. Each thread has at most one place in the line. So a fork waits for at most one hold by each other thread, and a page of a copy waits for at most one hold by each of them. There's no reservation, no hint and no taking of turns, which is what #4383 needed to get a bound from a try-lock.
-- **Not covered:** the spinlock isn't fair. Its holds are short, and any thread that misses falls back to the fair lock.
+- **Only in part:** a spinlock has a line too, but only for whoever has looked 50 times (5.2). After that, each other CPU goes first at most once. If the host stops the one who is next, the others lose 50 looks and go on. Its holds are short, and any thread that misses falls back to the fair lock.
 
 **Owning each page-table page separately** would let four threads copy at once without meeting. I'd not start there. Finding the entry's page means walking tables that another CPU may be freeing, so table pages would have to live until the space dies. *What decides:* 6.4's measurement has a four-thread case. If four threads copy less than three times as fast as one, split the tables lock by page-table page. `Tables` is private to one file, so nothing else changes.
 

@@ -14,14 +14,13 @@ pub const ROWS: &[TestSpec] = &[
     in_all("a_load_that_fails_ends_the_process"),
     in_all("a_launch_without_memory"),
     in_all("a_process_ends_in_order"),
-    TestSpec {
-        name: "a_panic_is_recorded",
-        rule: TestRule::Fatal,
-    },
+    fatal("a_panic_is_recorded"),
+    fatal("a_panic_before_the_kernel_exists_is_recorded"),
     in_all("nothing_is_left_after_a_program"),
     in_all("an_idle_cpu_keeps_no_space"),
     in_all("a_wait_ends_in_time_on_an_idle_cpu"),
     in_all("an_earlier_time_moves_the_alarm"),
+    in_all("a_busy_lock_is_left_to_whoever_waits"),
     in_all("two_programs_pass_a_token"),
     in_all("a_fault_ends_only_its_program"),
     in_all("a_program_keeps_its_registers"),
@@ -33,12 +32,23 @@ pub const ROWS: &[TestSpec] = &[
     in_all("the_first_to_end_a_process_wins"),
     in_all("an_alert_reaches_a_program"),
     in_all("a_call_sets_a_time"),
-    TestSpec {
-        name: "a_time_on_another_cpus_clock",
-        rule: TestRule::Fatal,
-    },
+    in_all("nobody_leaves_idle_during_the_check"),
+    in_all("a_late_nudge_waits_for_the_check"),
+    fatal("a_time_on_another_cpus_clock"),
+    fatal("the_idle_check_names_a_lost_wake"),
+    fatal("the_idle_check_counts_every_object"),
+    fatal("the_idle_check_counts_no_object_twice"),
+    fatal("the_idle_check_asks_each_process"),
+    fatal("the_idle_check_looks_at_the_memory"),
+    fatal("the_idle_check_measures_each_cpus_own_stack"),
 ];
 
+const fn fatal(name: &'static str) -> TestSpec {
+    TestSpec {
+        name,
+        rule: TestRule::Fatal,
+    }
+}
 const fn each_cpu(name: &'static str) -> TestSpec {
     TestSpec {
         name,
@@ -48,26 +58,16 @@ const fn each_cpu(name: &'static str) -> TestSpec {
 /// `carrick-mem` on a real CPU: `kernel/memory.rs`, started by `tests/memory.rs`.
 pub const MEMORY: &[TestSpec] = &[
     each_cpu("freed_frames_are_never_read"),
-    TestSpec {
-        name: "control_written_after_it_was_freed",
-        rule: TestRule::Fatal,
-    },
-    TestSpec {
-        name: "control_link_written_after_it_was_freed",
-        rule: TestRule::Fatal,
-    },
-    TestSpec {
-        name: "control_piece_written_after_it_was_freed",
-        rule: TestRule::Fatal,
-    },
-    TestSpec {
-        name: "control_frame_given_back_twice",
-        rule: TestRule::Fatal,
-    },
+    fatal("control_written_after_it_was_freed"),
+    fatal("control_link_written_after_it_was_freed"),
+    fatal("control_piece_written_after_it_was_freed"),
+    fatal("control_frame_given_back_twice"),
     each_cpu("a_frame_that_claims_to_be_free"),
     each_cpu("stacks_are_reused"),
     each_cpu("neighbouring_frames_or_no_memory"),
     each_cpu("the_last_ref_ends_at_a_drain_point"),
+    each_cpu("a_pool_knows_who_is_live"),
+    fatal("control_a_walk_after_a_stranger"),
     each_cpu("collections_keep_what_they_hold"),
     each_cpu("an_empty_space_gives_back_its_root"),
     each_cpu("a_right_goes_everywhere"),
@@ -76,11 +76,15 @@ pub const MEMORY: &[TestSpec] = &[
     each_cpu("a_space_gives_back_every_frame"),
     each_cpu("a_transfer_stops_at_a_hole"),
     each_cpu("a_copy_carries_on_where_it_stopped"),
-    TestSpec {
-        name: "control_copy_into_another_space",
-        rule: TestRule::Fatal,
-    },
+    fatal("control_copy_into_another_space"),
     each_cpu("what_a_space_refuses"),
+    each_cpu("an_unmapped_page_is_gone_everywhere"),
+    each_cpu("a_mapping_is_cut_anywhere"),
+    each_cpu("every_cpu_cuts_one_space"),
+    each_cpu("unmap_beside_a_copy"),
+    each_cpu("a_mapping_takes_anothers_place"),
+    each_cpu("more_than_64_pages_go_in_turns"),
+    each_cpu("ids_are_reused_safely"),
     each_cpu("code_runs_once_it_may"),
     each_cpu("code_runs_whichever_way_it_comes"),
     each_cpu("a_segment_that_starts_inside_a_page"),

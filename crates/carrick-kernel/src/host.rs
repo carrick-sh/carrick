@@ -64,7 +64,6 @@ pub struct Requests<S: Sys> {
     pub(crate) commands: Gate<Commands, ObjectL, S>,
     pub(crate) reports: Gate<Reports, ObjectL, S>,
     pub(crate) streams: Pool<Stream<S>>,
-    pub(crate) channels: Pool<Channel<S>>,
 }
 impl<S: Sys> Requests<S> {
     /// It can't allocate: there is no memory yet.
@@ -76,7 +75,6 @@ impl<S: Sys> Requests<S> {
             commands: Gate::new(Commands::Unasked(COMMANDS)),
             reports: Gate::new(Reports(Some(REPORTS))),
             streams: Pool::new::<S>(),
-            channels: Pool::new::<S>(),
         }
     }
     /// A number for a new stream. It says which slots the stream has: for receiving, sending and control.
@@ -344,7 +342,7 @@ const NOT_OUT: &str = "SLOT: the host answered a request that isn't out";
 /// The host is held to its rules, as it holds us to ours.
 pub(crate) fn moved_nothing(reply: &Reply) {
     check(
-        reply.count == 0,
+        reply.count == 0 || wrong!(BytesForNothingPass),
         "SLOT: the host moved bytes that nobody asked for",
     )
 }
@@ -353,7 +351,7 @@ pub(crate) fn moved_nothing(reply: &Reply) {
 pub(crate) fn only_done(reply: &Reply) {
     moved_nothing(reply);
     check(
-        reply.error.is_none(),
+        reply.error.is_none() || wrong!(RefusedReportPasses),
         "SLOT: the host refused what it can't refuse",
     )
 }

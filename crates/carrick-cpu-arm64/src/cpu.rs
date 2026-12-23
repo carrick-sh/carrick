@@ -5,7 +5,7 @@ mod crash;
 use crate::{Extra, Pte, Regs, pte, trap};
 use arm::{read, write};
 use carrick_arch::*;
-use carrick_wire::{BootRecord, MAX_CPUS, arm64, check, must, stop, wrong};
+use carrick_wire::{BootRecord, MAX_CPUS, REACH, arm64, check, must, stop, wrong};
 use core::{
     arch::{asm, global_asm},
     mem::offset_of,
@@ -16,12 +16,15 @@ use core::{
 /// This CPU, as [`Arch`] sees it.
 pub struct Arm64;
 
-/// The kernel sees guest address `n` at `DIRECT + n`.
+/// The kernel sees guest address `n` at `DIRECT + n`, up to [`REACH`].
 const DIRECT: u64 = 0xffff_0000_0000_0000;
-const WINDOW_LEN: u64 = 512 << 30;
+const _: () = check(
+    REACH == 512 << 30,
+    "`map.s` has one table for the window, with 1 GiB in each entry",
+);
 fn window(at: Gpa) -> NonNull<u8> {
     if cfg!(debug_assertions) {
-        check(at.0 < WINDOW_LEN, "outside the window");
+        check(at.0 < REACH, "outside the window");
     }
     let there = NonNull::new((DIRECT + at.0) as *mut u8);
     must(there, "the window is at zero")
@@ -147,32 +150,34 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
     static READY: AtomicBool = AtomicBool::new(false);
     write!("tpidr_el1", &raw const CPUS[id as usize] as u64);
     write!("vbar_el1", &raw const vectors as u64);
-    check(
+    // There is no place for these words, so the machine just halts.
+    crash::holds(
         record
             .0
             .checked_add(size_of::<BootRecord>() as u64)
-            .is_some_and(|end| end <= WINDOW_LEN),
+            .is_some_and(|end| end <= REACH),
         "boot record outside the direct window",
     );
     // SAFETY: the loader wrote it before any CPU ran, and nobody writes it again.
     let record = unsafe { &*window(record).as_ptr().cast::<BootRecord>() };
+    crash::init(record);
     carrick_wire::plant(record.planted);
     fill_own_stacks(CpuId(id));
-    check(
+    crash::holds(
         record
             .ram_base
             .checked_add(record.ram_len)
-            .is_some_and(|end| end <= WINDOW_LEN),
-        "guest RAM outside the direct window",
+            .is_some_and(|end| end <= REACH),
+        "guest RAM outside the 512 GiB direct window",
     );
-    check(
+    crash::holds(
         record
             .images_base
             .checked_add(record.images_len)
-            .is_some_and(|end| end <= WINDOW_LEN),
-        "guest image area outside the direct window",
+            .is_some_and(|end| end <= REACH),
+        "guest image area outside the 512 GiB direct window",
     );
-    check(
+    crash::holds(
         record.cpus as usize <= MAX_CPUS,
         "more CPUs than static slots",
     );
@@ -196,7 +201,6 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
     Arm64::activate_kernel();
     arm::init_memory();
     if id == 0 {
-        crash::init(record);
         arm::init_controller(record);
         READY.store(true, Release);
     }

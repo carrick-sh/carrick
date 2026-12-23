@@ -300,27 +300,158 @@ impl Turn {
 }
 impl Prompt for Turn {}
 
-/// Test and set. In a queued lock, the host could stop the CPU that is next in line.
-pub struct SpinLock<P: Platform>(P::U64);
+/// Nobody is inside.
+const OPEN: u64 = 0;
+/// Somebody is.
+const HELD: u64 = 1;
+/// Nobody is inside, and whoever is next in line goes first.
+const LEFT: u64 = 2;
+/// Of somebody who isn't in line. Everybody in line comes before that.
+const NO_NUMBER: u64 = u64::MAX;
+
+/// Test and set, with a line for whoever waits long. **Whoever has waited longest goes first. If they don't take an
+/// open lock within 50 looks, it's anybody's, once.**
+///
+/// Without a line, a CPU that opens the lock and wants it again at once is always the first to see it open, and
+/// the others may wait for milliseconds. With nothing but a line, everybody waits when the host stops the CPU that
+/// is next.
+///
+/// | From | To | Who |
+/// |---|---|---|
+/// | `OPEN` | `HELD` | anybody |
+/// | `HELD` | `OPEN` | whoever holds it, if nobody has said a number |
+/// | `HELD` | `LEFT` | whoever holds it, if somebody has |
+/// | `LEFT` | `HELD` | whoever has that number, or a lower one. Or anybody who has found the lock left [`PATIENCE`](Self::PATIENCE) times on end |
+///
+/// - **In line** is whoever has looked `PATIENCE` times. It takes a number, and says it if nobody has said a lower
+///   one. Two may say theirs at once, and then the lower one is lost. It's said again at the next look.
+/// - **Whoever gets in from the line, or finds the lock left,** takes back what was said. It may be its own number,
+///   or that of a CPU that the host has stopped. All the others say theirs again.
+/// - **Whoever is new, and finds it open,** leaves the number there. Somebody has said it while the lock opened.
+///
+/// What follows from that is in `core.md`, 5.2.
+///
+/// **Only who has waited longest counts.** Three earlier versions went by something else, and each shut a CPU out
+/// (#4521):
+///
+/// - One let a CPU say that it waits only after a look at a lock that was held. But two CPUs can fall into step:
+///   each look of the one finds the lock open, and until its attempt the other one has had it again. On an M4 that
+///   went on for up to 165,000 times.
+/// - One left the lock to whoever had said so, and everybody did at once. With three others who took it without a
+///   pause, one of them always had a word there already, so the fourth was new for ever: they had the lock up to
+///   11,000 times meanwhile.
+/// - One left it to all who had looked 50 times. If the others hold it for longer than that, each of them has
+///   looked 50 times when it opens, and the one further away sees it last. They had it up to 3,586 times.
+pub struct SpinLock<P: Platform> {
+    state: P::U64,
+    /// The lowest number that somebody in line has said, or 0. Only a hint, so it guards nothing. It has a word of
+    /// its own, or whoever opens the lock would have to look and write in one step, and pay for that each time. In
+    /// two steps, what others have written between them would be lost.
+    next: P::U64,
+    /// The last number that somebody took. The first one is 1.
+    taken: P::U64,
+}
 impl<P: Platform> SpinLock<P> {
+    /// After so many looks a CPU gets in line, and nobody waits longer than that for one who is next and doesn't
+    /// come. A running CPU that is next needs one look of its own, and the cache line has to go there and back:
+    /// less than a microsecond, even between two sockets. A look is a pause of 7 to 50 ns. With fewer, somebody who
+    /// is only slow would lose its turn. With more, the others have the lock more often before a CPU is in line.
+    pub const PATIENCE: u32 = if cfg!(test) { 1 } else { 50 };
+
     pub fn new() -> Self {
-        SpinLock(P::U64::new(0))
+        SpinLock {
+            state: P::U64::new(OPEN),
+            next: P::U64::new(0),
+            taken: P::U64::new(0),
+        }
     }
     /// `relax` is told how long it has been spinning.
     ///
     /// # Safety
     /// As for [`RawLock::hold`].
     pub unsafe fn hold_with<R>(&self, relax: impl Fn(u32), f: impl FnOnce() -> R) -> R {
-        let mut n = 0;
-        while self.0.cas(0, 1, Acquire, Relaxed).is_err() {
-            while self.0.load(Relaxed) != 0 {
-                relax(n);
-                n = n.saturating_add(1);
-            }
+        if self.state.cas(OPEN, HELD, Acquire, Relaxed).is_err() {
+            self.wait(relax)
         }
         let r = f();
-        self.0.store(0, order!(Release, UnlockRelaxed));
+        if self.next.load(Relaxed) == 0 {
+            self.state.store(OPEN, order!(Release, UnlockRelaxed))
+        } else {
+            self.leave_it()
+        }
+        if wrong!(TouchesAnOpenLock) {
+            self.next.store(0, Relaxed)
+        }
         r
+    }
+    /// A function of its own keeps this a branch, so that nobody else waits for what the look says.
+    #[cold]
+    fn leave_it(&self) {
+        self.state.store(LEFT, order!(Release, UnlockRelaxed))
+    }
+    /// Returns with the lock held.
+    #[cold]
+    fn wait(&self, relax: impl Fn(u32)) {
+        let (mut looks, mut number) = (0_u32, NO_NUMBER);
+        // Only as a planted mistake.
+        let mut silent = wrong!(NobodySaysANumber);
+        // So many times on end it was left, and not to us.
+        let mut left = 0;
+        let takes_back = loop {
+            let next = self.next.load(Relaxed);
+            let now = self.state.load(Relaxed);
+            let last_to_go = if wrong!(WhoeverIsNextHoldsBack) {
+                next.saturating_sub(1)
+            } else {
+                next
+            };
+            let is_first = if wrong!(AnybodyInLineGoesFirst) {
+                number != NO_NUMBER
+            } else {
+                number <= last_to_go
+            };
+            let goes = is_first || left >= Self::PATIENCE || wrong!(NobodyHoldsBack);
+            let may_take = now == OPEN || now == LEFT && goes;
+            if may_take && self.state.cas(now, HELD, Acquire, Relaxed).is_ok() {
+                break now == LEFT || number != NO_NUMBER || wrong!(TakesBackAnothersNumber);
+            }
+            left = if now == LEFT {
+                left + 1
+            } else if wrong!(LooksFromBeforeCount) {
+                left
+            } else {
+                0
+            };
+            // It doesn't matter what this look has found.
+            let has_none = number == NO_NUMBER || wrong!(ANewNumberAtEachLook);
+            let gets_in_line = looks >= Self::PATIENCE && has_none;
+            if gets_in_line && (now == HELD || !wrong!(InLineOnlyIfItIsHeld)) {
+                let last = self.taken.load(Relaxed);
+                // If somebody else has just taken that one, we try again after the next look.
+                if self.taken.cas(last, last + 1, Relaxed, Relaxed).is_ok() {
+                    number = last + 1
+                }
+            }
+            // Again and again, because whoever gets in from the line takes back what was said, for all of us.
+            let is_lower = number < next && !wrong!(AHigherNumberStays);
+            let is_next = number != NO_NUMBER && (next == 0 || is_lower);
+            if is_next && !silent {
+                self.next.store(number, Relaxed);
+                if wrong!(SaysItOnlyOnce) {
+                    silent = true
+                }
+            }
+            relax(looks);
+            looks = looks.saturating_add(1);
+        };
+        if takes_back && !wrong!(NobodyTakesANumberBack) {
+            self.next.store(0, Relaxed)
+        }
+    }
+    /// Nobody is inside, and no number is left behind.
+    #[cfg(test)]
+    pub(crate) fn is_as_new(&self) -> bool {
+        self.state.load(Relaxed) == OPEN && self.next.load(Relaxed) == 0
     }
 }
 impl<P: Platform> Default for SpinLock<P> {

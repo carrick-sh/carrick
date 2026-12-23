@@ -7,12 +7,14 @@
 //!
 //! The order on the CPU's side matters. The other way round, a kick between the two steps loses its
 //! signal and waits in `wanted` until the next one: 41 of 104 were lost like that in #4400.
-use crate::{ioctl, request};
+use crate::calls::{ioctl, request};
+use carrick_machine::CreateError;
+use carrick_wire::wrong;
 use kvm_ioctls::VcpuFd;
 use std::{
     io,
     mem::{MaybeUninit, zeroed},
-    ptr::null_mut,
+    ptr::{null, null_mut},
 };
 
 pub struct Kick {
@@ -20,13 +22,15 @@ pub struct Kick {
     inner: carrick_machine::Kick<libc::pthread_t>,
 }
 impl Kick {
-    pub fn new(signal: i32) -> io::Result<Kick> {
+    pub fn new(signal: i32) -> Result<Kick, CreateError> {
         // Real-time signals (> 31) can fail with EAGAIN when RLIMIT_SIGPENDING is full, losing a
         // kick. SIGKILL and SIGSTOP can't be blocked.
         if !(1..=31).contains(&signal) || [libc::SIGKILL, libc::SIGSTOP].contains(&signal) {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(CreateError::Host(io::ErrorKind::InvalidInput.into()));
         }
-        only(signal)?;
+        if has_handler(signal).map_err(CreateError::Host)? {
+            return Err(CreateError::SignalInUse(signal));
+        }
         Ok(Kick {
             signal,
             inner: carrick_machine::Kick::new(),
@@ -94,6 +98,17 @@ impl Kick {
     }
 }
 
+fn has_handler(signal: i32) -> io::Result<bool> {
+    let mut now = MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: only fills in what is there now.
+    if unsafe { libc::sigaction(signal, null(), now.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: filled in just now.
+    let action = unsafe { now.assume_init() }.sa_sigaction;
+    let free = action == libc::SIG_DFL || action == libc::SIG_IGN && !wrong!(IgnoredIsInUse);
+    Ok(!free && !wrong!(HandlerNotSeen))
+}
 fn only(signal: i32) -> io::Result<libc::sigset_t> {
     // SAFETY: a set of plain bits, for which zero is empty.
     unsafe {

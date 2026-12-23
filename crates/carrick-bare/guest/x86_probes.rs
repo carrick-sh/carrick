@@ -397,7 +397,8 @@ mod imp {
     static MASKED_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
     /// Deterministically proves `Flush::wait` waits out a short masked section on a reader CPU
-    /// before returning so the caller may poison the unmapped frame.
+    /// before returning so the caller may poison the unmapped frame. That reader is the last CPU. The
+    /// others have the space too, and answer at once, so it's never the first that the flush waits for.
     pub fn flush_waits_out_masked_section(cx: &mut Cx) {
         assert!(cx.cpus >= 2, "needs at least 2 CPUs");
         let rounds = cx.rounds();
@@ -417,7 +418,7 @@ mod imp {
             let space = unsafe { &*shared };
             MASKED_SPACE.store(shared as u64, Release);
             space.activate();
-            while MASKED_READY.load(Acquire) == 0 {
+            while MASKED_READY.load(Acquire) < cx.cpus - 1 {
                 core::hint::spin_loop();
             }
             let range = VaRange {
@@ -442,17 +443,19 @@ mod imp {
                 MASKED_POISONED.store(round + 1, Release);
                 cx.record_done(round + 1);
             }
-        } else if cx.cpu == CpuId(1) {
-            let space = loop {
-                let addr = MASKED_SPACE.load(Acquire);
-                if addr != 0 {
-                    // SAFETY: CPU 0 initialized `Space` before publishing `MASKED_SPACE`.
-                    break unsafe { &*(addr as *const Space) };
-                }
-                core::hint::spin_loop();
-            };
-            space.activate();
-            MASKED_READY.store(1, Release);
+            return;
+        }
+        let space = loop {
+            let addr = MASKED_SPACE.load(Acquire);
+            if addr != 0 {
+                // SAFETY: CPU 0 initialized `Space` before publishing `MASKED_SPACE`.
+                break unsafe { &*(addr as *const Space) };
+            }
+            core::hint::spin_loop();
+        };
+        space.activate();
+        MASKED_READY.fetch_add(1, AcqRel);
+        if cx.cpu == CpuId(cx.cpus - 1) {
             for round in 0..rounds {
                 let mut saw_poison = false;
                 let mut left_first = 0usize;
@@ -494,7 +497,55 @@ mod imp {
                 cx.record_done(round + 1);
             }
         } else {
+            while MASKED_POISONED.load(Acquire) < rounds {
+                core::hint::spin_loop();
+            }
             cx.record_done(rounds);
+        }
+    }
+
+    static REACH_READY: AtomicU32 = AtomicU32::new(0);
+    static REACH_HEARD: AtomicU32 = AtomicU32::new(0);
+    static REACH_NUMBER: AtomicU64 = AtomicU64::new(0);
+
+    /// A flush interrupts sixteen CPUs with one write, so for each sixteen it's another write. A whole flush
+    /// doesn't show that one is missing, because it also ends when the host takes the CPU off its core. With 32
+    /// of 64 CPUs left out, `flush_never_late` passed.
+    pub fn flush_reaches_every_cpu(cx: &mut Cx) {
+        /// The host may be slow to interrupt a CPU, but not slower than for so many interrupts later.
+        const LATER: u32 = 1_000;
+        let others = cx.cpus - 1;
+        for round in 1..=cx.rounds() {
+            if cx.cpu == FIRST {
+                while REACH_READY.load(Acquire) < others * round {
+                    core::hint::spin_loop();
+                }
+                let all = u64::MAX >> (64 - cx.cpus);
+                REACH_NUMBER.store(programs::ask_for_flush(all & !1), Release);
+                while REACH_HEARD.load(Acquire) < others * round {
+                    core::hint::spin_loop();
+                }
+            } else {
+                let last = REACH_NUMBER.load(Acquire);
+                REACH_READY.fetch_add(1, AcqRel);
+                let mut number = last;
+                while number == last {
+                    core::hint::spin_loop();
+                    number = REACH_NUMBER.load(Acquire);
+                }
+                for _ in 0..LATER {
+                    if programs::flushes_done() >= number {
+                        break;
+                    }
+                    crate::faults::hear_an_interrupt();
+                }
+                assert!(
+                    programs::flushes_done() >= number,
+                    "nobody told this CPU to flush"
+                );
+                REACH_HEARD.fetch_add(1, AcqRel);
+            }
+            cx.bump_done();
         }
     }
 }
@@ -532,6 +583,12 @@ pub fn flush_storm(cx: &mut Cx) {
 pub fn flush_waits_out_masked_section(cx: &mut Cx) {
     #[cfg(target_arch = "x86_64")]
     imp::flush_waits_out_masked_section(cx);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = cx;
+}
+pub fn flush_reaches_every_cpu(cx: &mut Cx) {
+    #[cfg(target_arch = "x86_64")]
+    imp::flush_reaches_every_cpu(cx);
     #[cfg(not(target_arch = "x86_64"))]
     let _ = cx;
 }
