@@ -1103,6 +1103,7 @@ impl<S: Sys> Channel<S> { pub(crate) fn answered(this: &Ref<Self>, at: &mut At<'
 | `a_write_that_faults_halfway` | nothing odd. The program's buffer ends where nothing is mapped |
 | `an_open_that_the_host_refuses`, `a_host_that_closes_beside_a_writer` | it wants no more |
 | `a_reply_that_claims_too_much_stops_the_kernel`, `a_reply_of_nothing_stops_the_kernel`, `a_report_that_is_refused_stops_the_kernel`, `a_close_that_is_refused_stops_the_kernel` | it breaks the rules |
+| `a_host_that_answers_in_any_order` | all of it but the lies, at random: 400 programs, up to 20 side by side, on four CPUs. T6's reviewer wrote the first one |
 | `no_stream_left_is_no_memory` | it forgets no stream, until all 5,460 are out. Then it forgets them, and they can be used again |
 
 At the end of each that doesn't stop the kernel, the kernel looks whether every slot and number is back. Two more were planned, and others do their work. `LooksThenClears` loses a reply before the sleep, and `a_host_that_closes_beside_a_writer` notices that too. An object that must run before its CPU idles is in `a_wait_ends_in_time_on_an_idle_cpu`, on real CPUs.

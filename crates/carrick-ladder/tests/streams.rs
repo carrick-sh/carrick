@@ -81,7 +81,8 @@ fn launch(host: &mut Host, job: u32, stdio: [u32; 3], code: &[u8]) {
         stdio: stdio.map(Offer),
         payload: code.len() as u32,
     };
-    host.command(&command, code)
+    let wanted = host.command(&command, code);
+    assert!(wanted, "the kernel sleeps, and wants no command")
 }
 /// The kernel says itself whether every slot and every stream's number is back.
 fn stop(mut host: Host) {
@@ -92,7 +93,8 @@ fn stop(mut host: Host) {
         stdio: [Offer::NONE; 3],
         payload: 0,
     };
-    host.command(&command, &[]);
+    let wanted = host.command(&command, &[]);
+    assert!(wanted, "the kernel sleeps, and wants no command");
     host.wait_for_the_end()
 }
 
@@ -258,41 +260,54 @@ fn writes_share_a_send() {
         stop(host)
     })
 }
+/// What a writer writes again and again. The first writer's bytes are small numbers, and the second one's are big.
+fn line(first: u8) -> Vec<u8> {
+    const LINE: u8 = 40;
+    (first..first + LINE).collect()
+}
+const FIRST: u8 = 1;
+const SECOND: u8 = 200;
+/// A program that writes its line so many times. If `child` isn't 0, it has a child that writes the other line so
+/// many times, into the same stream.
+fn writers(times: u64, child: u64) -> Vec<u8> {
+    let writer = |line_at: usize, line: &[u8], times: u64| {
+        let back = Step::Repeat {
+            back: 1,
+            times: times - 1,
+        };
+        code(&[write(CODE + line_at as u64, line.len()), back, LEAVE])
+    };
+    let steps = |n: usize| n * Step::LEN as usize;
+    if child == 0 {
+        return [writer(steps(3), &line(FIRST), times), line(FIRST)].concat();
+    }
+    let child = [writer(steps(3), &line(SECOND), child), line(SECOND)].concat();
+    let start = [START_BESIDE, CODE + steps(4) as u64, child.len() as u64];
+    let own = writer(steps(4) + child.len(), &line(FIRST), times);
+    [code(&[Step::Call(start)]), own, child, line(FIRST)].concat()
+}
+/// What each of the two has written, in the order in which it came. And what each should have written.
+fn sorted(all: &[u8], times: u64, child: u64) -> [(Vec<u8>, Vec<u8>); 2] {
+    [(FIRST, times), (SECOND, child)].map(|(first, times)| {
+        let its = |byte: &u8| (*byte >= SECOND) == (first == SECOND);
+        let got = all.iter().copied().filter(its).collect();
+        (got, line(first).repeat(times as usize))
+    })
+}
 /// A program and its child write into one stream, and the program ends first. Each one's lines are whole and in
 /// order, and the stream closes when the second one is over.
 #[test]
 fn two_writers_keep_their_lines_whole() {
-    const TIMES: u64 = 400;
-    /// The first writer's bytes are small numbers, and the second one's are big.
-    const LINE: usize = 40;
-    let line = |first: u8| -> Vec<u8> { (first..).take(LINE).collect() };
-    let writer = |line_at: usize, times: u64| {
-        let back = Step::Repeat { back: 1, times };
-        [write(CODE + line_at as u64, LINE), back, LEAVE]
-    };
-    let steps = |n: usize| n * Step::LEN as usize;
-    let child = [code(&writer(steps(3), 2 * TIMES - 1)), line(200)].concat();
-    let own = steps(4) + child.len();
-    let mut both = code(&[Step::Call([
-        START_BESIDE,
-        CODE + steps(4) as u64,
-        child.len() as u64,
-    ])]);
-    both.extend(code(&writer(own, TIMES - 1)));
-    both.extend([child, line(1)].concat());
     alone("two_writers_keep_their_lines_whole", || {
         let mut host = boot(2);
-        launch(&mut host, 1, [0, 1, 0], &both);
+        launch(&mut host, 1, [0, 1, 0], &writers(400, 800));
         let mut slow = Slow::new(1000);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news, [News::Loaded, EXITED]);
         let [all] = &*slow.closed else {
             panic!("one stream, closed once: {}", slow.closed.len())
         };
-        for (first, times) in [(1, TIMES), (200, 2 * TIMES)] {
-            let its = |byte: &u8| (*byte >= 200) == (first == 200);
-            let got: Vec<u8> = all.iter().copied().filter(its).collect();
-            let wanted = line(first).repeat(times as usize);
+        for (got, wanted) in sorted(all, 400, 800) {
             assert!(got == wanted, "two writers got in each other's way")
         }
         stop(host)
@@ -480,6 +495,140 @@ fn no_stream_left_is_no_memory() {
         for close in closes.drain(..) {
             host.answer(close, DONE)
         }
+        stop(host)
+    })
+}
+
+/// The same numbers each time. Which request comes when is still up to the CPUs.
+struct Dice(u64);
+impl Dice {
+    /// Less than `n`. This is Marsaglia's xorshift.
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+/// What the host knows of a program.
+struct Known {
+    times: u64,
+    child: u64,
+    loaded: bool,
+}
+/// Its streams' offers have the job's number.
+struct Out {
+    job: u32,
+    bytes: Vec<u8>,
+    closed: bool,
+}
+/// Many programs side by side, on four CPUs. The host answers in any order, takes parts, refuses streams and
+/// closes them. What it does take is right, and it is there before it hears that the program is over.
+#[test]
+fn a_host_that_answers_in_any_order() {
+    const JOBS: u32 = 400;
+    alone("a_host_that_answers_in_any_order", || {
+        let mut host = boot(4);
+        let mut dice = Dice(4434);
+        let mut kept: Vec<Asked> = Vec::new();
+        let (mut jobs, mut open) = (BTreeMap::new(), BTreeMap::new());
+        let (mut over, mut next) = (0, 1);
+        loop {
+            let running = next - 1 - over;
+            if next <= JOBS && running < 20 && dice.below(4) == 0 {
+                let (times, child) = (1 + dice.below(300) as u64, dice.below(3) as u64 * 100);
+                let stdio = [0, next, [0, next][dice.below(2)]];
+                launch(&mut host, next, stdio, &writers(times, child));
+                let new = Known {
+                    times,
+                    child,
+                    loaded: false,
+                };
+                jobs.insert(next, new);
+                next += 1;
+            }
+            let more = if kept.is_empty() || dice.below(3) > 0 {
+                host.next_request()
+            } else {
+                None
+            };
+            if let Some(asked) = more {
+                kept.push(asked);
+                continue;
+            }
+            if kept.is_empty() {
+                // The kernel sleeps, and the host owes it nothing.
+                assert_eq!(next - 1, over, "a program never ends");
+                if over == JOBS {
+                    break;
+                }
+                continue;
+            }
+            let asked = kept.swap_remove(dice.below(kept.len()));
+            let mut reply = right(&asked.request);
+            match asked.request {
+                Request::Open { stream, offer } => {
+                    if dice.below(6) == 0 {
+                        reply = refused(HostError::Denied)
+                    } else {
+                        let new = Out {
+                            job: offer.0,
+                            bytes: Vec::new(),
+                            closed: false,
+                        };
+                        assert!(open.insert(stream.0, new).is_none(), "it's open already")
+                    }
+                }
+                Request::Send { stream, from } => {
+                    let out = open
+                        .get_mut(&stream.0)
+                        .expect("the host knows no such stream");
+                    assert!(!out.closed, "the host takes no more, and gets more");
+                    let mut bytes = host.bytes(from);
+                    if dice.below(2) == 0 {
+                        bytes.truncate(1 + dice.below(bytes.len()))
+                    }
+                    out.closed = dice.below(20) == 0;
+                    out.bytes.extend(&bytes);
+                    reply = took(bytes.len());
+                    reply.error = out.closed.then_some(HostError::Closed)
+                }
+                Request::Report { job, news } => {
+                    let known: &mut Known = jobs.get_mut(&job.0).expect("a job that isn't over");
+                    if news == News::Loaded {
+                        assert!(!known.loaded, "it's loaded twice");
+                        known.loaded = true
+                    } else {
+                        assert!(known.loaded && news == EXITED, "{news:?}");
+                        for out in open.values().filter(|out| out.job == job.0 && !out.closed) {
+                            let [(got, wanted), _] = sorted(&out.bytes, known.times, known.child);
+                            assert!(
+                                got == wanted,
+                                "the program is over, and its output isn't here"
+                            )
+                        }
+                        over += 1
+                    }
+                }
+                Request::Close { stream } => {
+                    let out = open
+                        .remove(&stream.0)
+                        .expect("the host knows no such stream");
+                    let known = &jobs[&out.job];
+                    for (got, wanted) in sorted(&out.bytes, known.times, known.child) {
+                        let right = if out.closed {
+                            wanted.starts_with(&got)
+                        } else {
+                            got == wanted
+                        };
+                        assert!(right, "the stream closed with the wrong bytes")
+                    }
+                }
+                Request::Recv { .. } | Request::NextCommand { .. } => unreachable!("nobody reads"),
+            }
+            host.answer(asked, reply)
+        }
+        assert!(open.is_empty(), "streams that nobody has closed");
         stop(host)
     })
 }

@@ -67,10 +67,14 @@ impl Host {
             }
         }
     }
-    /// Once the kernel wants a command. It always does, or it sleeps and never will.
-    pub fn command(&mut self, command: &Command, payload: &[u8]) {
+    /// Once the kernel wants a command. False if it sleeps, and doesn't want one before the host has answered
+    /// something else.
+    #[must_use]
+    pub fn command(&mut self, command: &Command, payload: &[u8]) -> bool {
         let asked = self.take(|request| matches!(request, Request::NextCommand { .. }));
-        let asked = asked.expect("the kernel sleeps, and wants no command");
+        let Some(asked) = asked else {
+            return false;
+        };
         let Request::NextCommand { into } = asked.request else {
             unreachable!("we asked for one of those")
         };
@@ -84,7 +88,8 @@ impl Host {
             len += part.len()
         }
         let count = len as u64;
-        self.answer(asked, Reply { count, error: None })
+        self.answer(asked, Reply { count, error: None });
+        true
     }
     pub fn bytes(&self, from: Span) -> Vec<u8> {
         let from = self.machine.ram.bytes(from.at, from.len.into());
