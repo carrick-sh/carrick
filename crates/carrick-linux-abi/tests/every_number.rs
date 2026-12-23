@@ -104,6 +104,11 @@ mod libcs {
         let all = [&both[..], &more[..]].concat();
         for (name, ours, theirs) in &all {
             assert_eq!(i64::from(*ours), *theirs, "{name}");
+            // `SYS_RT_SIGACTION` is `RtSigaction`.
+            let words = name.split('_').skip(1);
+            let word = |word: &str| word[..1].to_owned() + &word[1..].to_lowercase();
+            let (call, _) = host::call((*ours).into(), [(); 6]);
+            assert_eq!(format!("{call:?}"), words.map(word).collect::<String>());
         }
         let mut compared: Vec<_> = all.iter().map(|(_, ours, _)| *ours).collect();
         let mut there: Vec<_> = host::CALLS.iter().map(|(number, _)| *number).collect();
