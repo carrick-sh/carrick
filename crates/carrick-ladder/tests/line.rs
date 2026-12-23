@@ -227,39 +227,16 @@ fn pages() -> Vec<u8> {
     one.truncate(8177);
     one.repeat(8 * AGAIN)
 }
-/// Each of its 8 calls writes twice as much as the stream holds, so the program has to wait for the host in between,
-/// however fast that is.
-#[test]
-fn a_full_stream_makes_the_writer_wait() {
-    alone(|| {
-        let switches = |program: &str, wanted: &[u8]| {
-            let machine = machine();
-            says(&machine, program, wanted);
-            let counts = stop(machine);
-            assert_eq!(left(&counts), NOTHING);
-            counts.kernel[Count::Switch as usize]
-        };
-        let waits = switches("toy_pages", &pages());
-        let none = switches("toy_hello", b"hello from toy\n");
-        // Away from the program, and back to it.
-        assert!(waits >= none + 2 * 8, "it hardly waited: {waits}, {none}");
-    })
-}
-/// Much more than any pipe holds, and it comes out whole.
+/// Much more than any pipe holds, and it comes out whole. Nobody reads before the pipe is full, so the program has to
+/// wait, and goes on once somebody reads. `a_full_stream_makes_the_writer_wait` looks at each such wait.
 #[test]
 fn a_pipe_brings_everything() {
     alone(|| {
-        let wanted = pages();
         let machine = machine();
-        let running = machine.run(LaunchSpec {
-            stdout: Stdio::Piped,
-            ..program("toy_pages")
-        });
-        let mut running = running.expect("a launch");
+        let (running, mut stdout) = full(&machine, "toy_pages");
         let mut all = Vec::new();
-        let mut stdout = running.take_stdout().expect("a pipe");
         stdout.read_to_end(&mut all).expect("all of it");
-        is(&all, &wanted);
+        is(&all, &pages());
         assert_eq!(running.wait().expect("it ends"), EXITED);
         assert_eq!(left(&stop(machine)), NOTHING);
     })
@@ -271,7 +248,7 @@ fn a_pipe_brings_everything() {
 fn a_reader_that_goes_ends_a_program_that_prints_for_ever() {
     alone(|| {
         let machine = machine();
-        let (running, mut stdout) = full(&machine);
+        let (running, mut stdout) = full(&machine, "toy_endless");
         let mut first = [0; LINE.len()];
         stdout.read_exact(&mut first).expect("the first line");
         is(&first, LINE);
@@ -345,13 +322,13 @@ fn a_kill_ends_any_program() {
 /// part of one would have gone, and that is the answer then, as on any system.
 const LINE: &[u8; 8] = b"forever\n";
 const _: () = assert!(4096 % LINE.len() == 0);
-/// It prints for ever into a pipe that nobody reads, and has filled it. How much a pipe holds is for the host to say, so
-/// this looks how much is in there. Once another program has printed far more than that, and nothing has come in
-/// meanwhile, it's full.
-fn full(machine: &Machine) -> (Running, PipeReader) {
+/// It prints for ever, or at least more than a pipe and a stream hold. Nobody reads that, and it has filled the pipe. How
+/// much a pipe holds is for the host to say, so this looks how much is in there. Once another program has printed far more
+/// than that, and nothing has come in meanwhile, it's full.
+fn full(machine: &Machine, name: &str) -> (Running, PipeReader) {
     let running = machine.run(LaunchSpec {
         stdout: Stdio::Piped,
-        ..program("toy_endless")
+        ..program(name)
     });
     let mut running = running.expect("a launch");
     let reader = running.take_stdout().expect("a pipe");
@@ -378,7 +355,7 @@ fn kill_then_wait_with_unread_output() {
     alone(|| {
         for _ in 0..5 {
             let machine = machine();
-            let (running, mut reader) = full(&machine);
+            let (running, mut reader) = full(&machine, "toy_endless");
             running.kill().expect("the kernel hears it");
             assert_eq!(running.wait().expect("it was running"), KILLED);
             let output = running.wait_with_output().expect("it was running");
@@ -454,7 +431,7 @@ fn a_stop_ends_a_program_whose_pipe_is_full() {
     alone(|| {
         for _ in 0..5 {
             let machine = machine();
-            let (running, _reader) = full(&machine);
+            let (running, _reader) = full(&machine, "toy_endless");
             assert_eq!(left(&stop(machine)), NOTHING);
             assert_eq!(running.wait().expect("it was running"), KILLED);
         }
