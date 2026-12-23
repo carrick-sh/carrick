@@ -325,7 +325,9 @@ unsafe impl Arch for X86 {
             unmask();
             return Trap::Pending;
         }
-        unmask();
+        if !wrong!(TrapLeavesInterruptsOff) {
+            unmask()
+        }
         trap::from_user(cause, error, address).unwrap_or_else(|| {
             let site = [regs.rip, regs.rsp, regs.rbp, cause << 32 | error, address];
             crash::write(here().head.id, site, "a program broke the machine");
@@ -466,6 +468,10 @@ unsafe impl Arch for X86 {
     }
     fn flush(root: &Root, range: VaRange) -> Flushing {
         spaces::flush(root, range)
+    }
+    fn publish_entries() {
+        // Nothing to do. The CPU remembers nothing about an absent entry (Intel SDM Vol. 3, 5.10.4.3,
+        // "Optional Invalidation").
     }
     fn publish_code(_: Frame) {
         // This CPU's caches follow its stores, and so do the other CPUs'.

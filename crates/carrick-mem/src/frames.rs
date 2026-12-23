@@ -10,7 +10,9 @@ use crate::{
 };
 use carrick_arch::{Arch, Frame, PAGE};
 use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MaySleep};
-use carrick_wire::{Atomics, Count, Gpa, StartError, check, index, low_byte, must, wrong};
+use carrick_wire::{
+    Atomics, Count, Gpa, StartError, check, index, laid_out, low_byte, must, wrong,
+};
 use core::{
     alloc::Layout,
     array,
@@ -390,6 +392,18 @@ impl<S: Sys> Counted<S> {
     pub fn frame(&self) -> Frame {
         self.frame
     }
+    /// Its owner keeps the count from now on.
+    pub(crate) fn into_frame(self) -> Frame {
+        ManuallyDrop::new(self).frame
+    }
+    /// # Safety
+    /// `frame` came from `into_frame`, and this is that count's only use.
+    pub(crate) unsafe fn from_frame(frame: Frame) -> Counted<S> {
+        Counted {
+            frame,
+            from: PhantomData,
+        }
+    }
 }
 impl<S: Sys> Clone for Counted<S> {
     fn clone(&self) -> Self {
@@ -419,4 +433,44 @@ impl<S: Sys> Drop for Counted<S> {
 pub enum PageRef<S: Sys> {
     Ram(Counted<S>),
     Image(Frame),
+}
+/// An `Option<PageRef>` in 8 bytes, because every fork copies them all.
+#[repr(transparent)]
+pub(crate) struct PageSlot<S: Sys> {
+    /// 0, or twice the frame's number, plus 1 for an image's. Frame 0 is never free memory.
+    word: u64,
+    from: PhantomData<fn() -> S>,
+}
+impl<S: Sys> PageSlot<S> {
+    pub(crate) const fn empty() -> PageSlot<S> {
+        PageSlot {
+            word: 0,
+            from: PhantomData,
+        }
+    }
+    pub(crate) fn new(page: PageRef<S>) -> PageSlot<S> {
+        const { laid_out(size_of::<PageSlot<S>>() == 8) };
+        let word = match page {
+            PageRef::Ram(page) => page.into_frame().0 << 1,
+            PageRef::Image(frame) => frame.0 << 1 | 1,
+        };
+        check(word != 0, "frame 0 isn't free memory");
+        PageSlot {
+            word,
+            from: PhantomData,
+        }
+    }
+    pub(crate) fn frame(&self) -> Option<Frame> {
+        (self.word != 0).then_some(Frame(self.word >> 1))
+    }
+}
+impl<S: Sys> Drop for PageSlot<S> {
+    fn drop(&mut self) {
+        if let Some(frame) = self.frame()
+            && self.word & 1 == 0
+        {
+            // SAFETY: `new` got it from `into_frame`, and the slot goes with it.
+            drop(unsafe { Counted::<S>::from_frame(frame) })
+        }
+    }
 }

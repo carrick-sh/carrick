@@ -82,6 +82,7 @@ mod x86 {
         unsafe fn activate(_: &Root) { todo!("CR3") }
         fn activate_kernel() { todo!() }
         fn flush(_: &Root, _: VaRange) -> Flushing { todo!("one interrupt to every CPU that has the space") }
+        fn publish_entries() { todo!("nothing: no CPU remembers an absent entry") }
         fn publish_code(_: Frame) { todo!("nothing: caches are coherent with stores") }
         fn window(_: Frame) -> NonNull<u8> { todo!() }
         unsafe fn copy_user(_: *mut u8, _: *const u8, _: usize) -> usize { todo!() }

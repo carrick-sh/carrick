@@ -1,7 +1,7 @@
 //! Machine code for `carrick-bare`'s tests, and what it should do. Every CPU leaf has a module
 //! like this with the same names, so that the tests name no CPU.
 use crate::{Arm64, Extra, Regs};
-use carrick_arch::{Arch, Frame, SavedSp, Trap, UserFault};
+use carrick_arch::{Arch, CpuId, Frame, SavedSp, Trap, UserFault};
 use core::{
     arch::{asm, global_asm},
     sync::atomic::{AtomicU32, Ordering::SeqCst},
@@ -159,6 +159,14 @@ pub unsafe fn switch_with_full_registers(seed: u64, from: *mut SavedSp, to: Save
     unsafe { full_switch(seed, from, to, switch) }
 }
 
+/// Whether interrupts reach this CPU, as far as its own flag says.
+pub fn interrupts_are_on() -> bool {
+    const IRQ: u64 = 1 << 7;
+    let masked: u64;
+    // SAFETY: reads a flag.
+    unsafe { asm!("mrs {}, daif", out(reg) masked) };
+    masked & IRQ == 0
+}
 /// Whether the kernel can touch a program's memory by accident, right now.
 pub fn kernel_is_kept_out() -> bool {
     let pan: u64;
@@ -279,6 +287,10 @@ pub fn set_pc(regs: &mut Regs, pc: u64) {
 /// How many times `Arch::flush` skipped a CPU that the host had parked. The hardware tells every CPU here.
 pub fn skipped_parked() -> u64 {
     0
+}
+/// Whether the host says that it has parked `cpu`. It never does here.
+pub fn is_parked(_cpu: CpuId) -> bool {
+    false
 }
 /// Sets the first argument register.
 pub fn set_arg0(regs: &mut Regs, value: u64) {

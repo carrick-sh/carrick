@@ -235,6 +235,14 @@ pub unsafe fn switch_with_full_registers(seed: u64, from: *mut SavedSp, to: Save
     unsafe { full_switch(seed, from, to, switch) }
 }
 
+/// Whether interrupts reach this CPU, as far as its own flag says.
+pub fn interrupts_are_on() -> bool {
+    const INTERRUPTS: u64 = 1 << 9;
+    let flags: u64;
+    // SAFETY: reads RFLAGS.
+    unsafe { asm!("pushfq; pop {}", out(reg) flags) };
+    flags & INTERRUPTS != 0
+}
 /// Whether the kernel can touch a program's memory by accident, whether `DF` is clear, whether
 /// `SYSCALL` clears what it must, and whether SMEP and SMAP are both enabled in `CR4` (Intel SDM
 /// Vol. 3A §2.5; AMD64 APM Vol. 2 §3.1.3).

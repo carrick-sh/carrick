@@ -6,8 +6,8 @@ use carrick_cpu_arm64::note;
 #[cfg(target_arch = "x86_64")]
 use carrick_cpu_x86::note;
 use carrick_kernel::panicked;
-use carrick_ladder::one_each::{Cpu, OneEach, own_errands};
-use carrick_sync::{At, Top};
+use carrick_ladder::one_each::{Cpu, OneEach, OwnSeat, own_errands};
+use carrick_sync::{At, Current, Top, Word};
 use carrick_wire::{BootRecord, ElfNote, PersonalityName};
 use core::{
     hint::spin_loop,
@@ -23,6 +23,8 @@ use core::{
 /// What a test gets. Each runs on every CPU at once.
 pub struct Cx {
     pub at: At<'static, Top>,
+    /// This CPU's only thread.
+    pub me: Current<'static, OneEach>,
     pub cpu: CpuId,
     pub cpus: u32,
     pub shared: &'static Shared,
@@ -76,8 +78,13 @@ fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
     let shared: &'static Shared = unsafe { Cpu::window(page).cast().as_ref() };
     // SAFETY: the first thing that every CPU does. Nobody has used what is free.
     let at = unsafe { OneEach::enter(cpu, free.clone(), own_errands) };
+    let word = Word::new(OwnSeat::default());
+    let word = &raw const word;
+    // SAFETY: it's this thread's, and stays where it is, because this function never returns.
+    let me = unsafe { Current::new(&*word) };
     let mut cx = Cx {
         at,
+        me,
         cpu,
         cpus: record.cpus,
         shared,

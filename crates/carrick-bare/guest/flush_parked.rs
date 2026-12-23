@@ -287,6 +287,7 @@ pub fn waits_for_readers(cx: &mut Cx) {
                 }
             }
             pte.store(Pte::encode(Entry::Page(new, RO)), Release);
+            A::publish_entries();
             cx.shared.out[0].store(u64::from(round + 1), Relaxed);
             cx.record_done(round + 1);
         }
