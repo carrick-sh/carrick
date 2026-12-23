@@ -17,9 +17,11 @@ door="-W clippy::arithmetic_side_effects"
 cargo clippy --locked --workspace --all-targets -- $tests
 cargo clippy --locked --workspace --lib --bins --exclude carrick-ladder --exclude carrick-bare \
     --exclude carrick-cpu-x86 --exclude carrick-cpu-arm64 -- $all
+# What an embedder builds with its own profile, where a sum that is too big may wrap without a word.
+cargo clippy --locked --no-deps -p carrick-machine -p carrick-kvm -p carrick-elf -p carrick-cpu-model -- $all $door
 # The Mac's adapter is empty anywhere else, and so are its tests.
 cargo clippy --locked --workspace --all-targets --target aarch64-apple-darwin -- $tests
-cargo clippy --locked --no-deps --target aarch64-apple-darwin -p carrick-hvf -p carrick-machine -- $all
+cargo clippy --locked --no-deps --target aarch64-apple-darwin -p carrick-hvf -p carrick-machine -- $all $door
 # Some tests ask the Linux that they run on, each on its own CPU.
 cargo clippy --locked --workspace --all-targets --target aarch64-unknown-linux-gnu -- $tests
 for cpu in "x86_64-unknown-none carrick-cpu-x86" "aarch64-unknown-none-softfloat carrick-cpu-arm64"; do

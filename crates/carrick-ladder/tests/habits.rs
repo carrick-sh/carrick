@@ -10,9 +10,10 @@ use std::{
 };
 
 /// Who is linted, and which examples nobody finds there. `SLICES.md` 1.0c says why.
-const ROWS: [(&str, &[&[&str]]); 5] = [
+const ROWS: [(&str, &[&[&str]]); 6] = [
     ("tests", &[TESTS_MAY, GUEST_ONLY, DOOR_ONLY]),
     ("the host", &[GUEST_ONLY, DOOR_ONLY]),
+    ("what an embedder builds", &[GUEST_ONLY, KERNEL_ONLY]),
     ("the guest", &[DOOR_ONLY]),
     ("a CPU leaf", &[&["indexing_slicing"], DOOR_ONLY]),
     ("whoever takes a program's numbers", &[]),
@@ -28,7 +29,8 @@ const TESTS_MAY: &[&str] = &[
     "fn_params_excessive_bools",
 ];
 const GUEST_ONLY: &[&str] = &["large_stack_frames"];
-const DOOR_ONLY: &[&str] = &["arithmetic_side_effects", "disallowed_types"];
+const KERNEL_ONLY: &[&str] = &["disallowed_types"];
+const DOOR_ONLY: &[&str] = &["arithmetic_side_effects", KERNEL_ONLY[0]];
 
 /// Lines, and what was found there.
 type Findings = BTreeSet<(usize, String)>;

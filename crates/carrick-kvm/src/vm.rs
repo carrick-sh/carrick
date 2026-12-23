@@ -141,7 +141,9 @@ impl Backend for Kvm {
     }
     fn map_image(&self, image: ImageFile) -> Result<Gpa, MapError> {
         self.images.add(image, |at, image, before| {
-            let slot = u32::try_from(1 + before).map_err(io::Error::other)?;
+            // RAM is in the first.
+            let slot = before.saturating_add(1);
+            let slot = u32::try_from(slot).map_err(io::Error::other)?;
             // SAFETY: `Images` keeps it from now on.
             unsafe { self.show(slot, KVM_MEM_READONLY, at, image.mapping()) }
         })

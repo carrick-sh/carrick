@@ -59,8 +59,9 @@ impl Kick {
         // SAFETY: a valid set.
         let blocked = |signal| unsafe { libc::sigismember(&before, signal) } == 1;
         let inside = (1..=64)
-            .filter(|&signal| signal != self.signal && blocked(signal))
-            .fold(0u64, |set, signal| set | 1 << (signal - 1));
+            .zip(0..64)
+            .filter(|&(signal, _)| signal != self.signal && blocked(signal))
+            .fold(0u64, |set, (_, bit)| set | 1 << bit);
         if let Err(why) = let_through(cpu, inside) {
             restore(&before);
             return Err(why);

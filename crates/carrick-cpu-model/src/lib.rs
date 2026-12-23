@@ -170,6 +170,7 @@ impl CpuModel {
             regs,
         };
         let name = |four: &[u8; 4]| u32::from_le_bytes(*four);
+        const ALL: u32 = AVX.0 + AVX.1;
         let (at, len) = AVX;
         let first = regs(
             SIGNATURE,
@@ -182,7 +183,7 @@ impl CpuModel {
             leaf(0, regs(LAST, name(b"Genu"), name(b"ntel"), name(b"ineI"))),
             leaf(1, needed(1, first)),
             indexed(7, 0, needed(7, Regs::default())),
-            indexed(0xd, 0, regs(XCR0, at + len, at + len, 0)),
+            indexed(0xd, 0, regs(XCR0, ALL, ALL, 0)),
             indexed(0xd, 2, regs(len, at, 0, 0)),
             // The TSC's rate in Hz: ebx / eax, times ecx.
             indexed(0x15, 0, regs(1, self.tsc_khz.get(), 1000, 0)),
