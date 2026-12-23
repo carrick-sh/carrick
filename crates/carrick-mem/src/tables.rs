@@ -293,6 +293,9 @@ impl<'s, S: Sys> Shootdown<'s, S> {
     fn flush(&mut self) {
         if let Some(range) = self.range.take() {
             S::count(Count::Flush);
+            if wrong!(PagesGoBeforeTheFlush) {
+                self.pages = [const { PageSlot::empty() }; AT_ONCE]
+            }
             if !wrong!(ProtectDoesntFlush) {
                 S::A::flush(self.space.root(), range).wait()
             }

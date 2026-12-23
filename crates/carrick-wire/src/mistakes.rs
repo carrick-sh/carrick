@@ -23,6 +23,7 @@ crate::mistakes! {
         "carrick-wire model::holds::a_push_beside_the_last_look" says "neither found nor told",
         "carrick-wire model::holds::a_cpu_clears_its_interrupt_as_a_reply_comes" says "a thread sleeps for ever"];
     PushWithoutFence => [
+        "carrick-wire a_push_beside_the_last_look" says "in which neither saw the other",
         "carrick-wire model::holds::a_push_beside_the_last_look" says "neither found nor told",
         "carrick-wire model::holds::two_host_threads_answer_one_cpu" says "neither found nor told",
         "carrick-wire model::holds::a_cpu_goes_to_sleep_as_a_reply_comes" says "a thread sleeps for ever"];

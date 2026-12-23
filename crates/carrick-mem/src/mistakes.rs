@@ -153,6 +153,10 @@ carrick_wire::mistakes! {
         "carrick-ladder a_right_goes_everywhere" says "a right was still there",
         "carrick-ladder an_unmapped_page_is_gone_everywhere" says "a right was still there",
         "carrick-ladder a_mapping_takes_anothers_place" says "a page of before"];
+    /// The pages go back first, and the CPUs hear of it after that. Until then a copy writes to somebody else's memory.
+    PagesGoBeforeTheFlush => [
+        "carrick-ladder unmap_beside_a_copy" says "wrote to memory after it was given back",
+        "carrick-ladder rows::unmap_beside_a_copy" says "wrote to memory after it was given back"];
     /// A CPU that remembers the page without the new right goes on refusing.
     /// AMD's look at the page table again first (AMD64 manual, Vol. 2, "Invalidation of Table Entry
     /// Upgrades"), so there only the number of flushes shows it. An Apple M4 does refuse, and there

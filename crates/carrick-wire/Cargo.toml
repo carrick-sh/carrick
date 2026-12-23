@@ -13,5 +13,6 @@ linted = ["host", "embedder", "guest"]
 workspace = true
 
 [dev-dependencies]
+carrick-bare.workspace = true
 carrick-model.workspace = true
 loom.workspace = true

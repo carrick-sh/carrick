@@ -36,6 +36,12 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
 };
 
+#[cfg(not(target_os = "none"))]
+use std::thread::yield_now;
+/// A guest leaves that to its host.
+#[cfg(target_os = "none")]
+fn yield_now() {}
+
 /// Two sides, and what brings them together.
 pub struct Meeting {
     /// What happens there. A test in which it didn't says so.
@@ -104,10 +110,9 @@ impl Side<'_> {
                 "{name}: the other side has gone, after {now} times"
             );
             spin_loop();
-            // They may have only one CPU between them. A guest leaves that to its host.
-            #[cfg(not(target_os = "none"))]
-            if looks.is_multiple_of(1 << 10) {
-                std::thread::yield_now()
+            // They may have only one CPU between them. If both have one, this takes far fewer looks.
+            if looks.is_multiple_of(1 << 6) {
+                yield_now()
             }
         }
     }
