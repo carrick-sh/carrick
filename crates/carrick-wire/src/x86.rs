@@ -128,9 +128,13 @@ record! {
     }
 }
 record! {
-    /// What `XSAVE` writes in 64-bit mode for x87, SSE and AVX, and what `XRSTOR` reads (Intel SDM
-    /// Vol. 1 §13.4.1 Table 13-1, §13.4.2, and §13.5.3; AMD64 APM Vol. 2 §11.5.3, Table 11-2, rev.
-    /// 3.38). `XRSTOR` faults if anything is in the header's reserved bytes.
+    /// The area that `XSAVE` writes in 64-bit mode for x87, SSE and AVX, in the standard format, and that
+    /// `XRSTOR` reads (Intel SDM Vol. 1 §13.4.1 Table 13-1, §13.4.2, and §13.5.3; AMD64 APM Vol. 2 §11.5.3,
+    /// Table 11-2, rev. 3.38).
+    ///
+    /// Of the header, `XSAVE` writes only `xstate_bv`. It leaves `reserved_1` as it was, too. `XRSTOR` faults
+    /// unless `xcomp_bv` and the first 8 bytes of `header_reserved` are zero (Intel SDM Vol. 2, `XSAVE` and
+    /// `XRSTOR`). It doesn't look at the other 40.
     #[repr(align(64))]
     pub struct XSave {
         /// x87 FPU control word.
