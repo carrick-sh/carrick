@@ -15,6 +15,7 @@ mod job;
 pub mod mistakes;
 mod panic;
 mod process;
+mod random;
 mod role;
 mod sched;
 mod stream;

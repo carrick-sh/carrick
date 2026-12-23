@@ -181,6 +181,18 @@ impl<T, L: MayWaitForever, P: Platform> Mutex<T, L, P> {
         f: impl FnOnce(&mut T, &mut At<'_, L>) -> R,
     ) -> Result<R, Ended> {
         if self.turn.try_briefly(at, &Share::Write).is_none() {
+            let until = Until {
+                deadline: if wrong!(MutexForgetsTheDeadline) {
+                    None
+                } else {
+                    until.deadline
+                },
+                accept: if wrong!(MutexIsDeaf) {
+                    crate::Alerts::NONE
+                } else {
+                    until.accept
+                },
+            };
             self.turn.wait(at, me, Share::Write, until)?;
         }
         let mut inner = at.take::<L>();
