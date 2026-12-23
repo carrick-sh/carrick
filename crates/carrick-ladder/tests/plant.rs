@@ -663,8 +663,8 @@ fn build_tests_signs_each_executable_once() {
         signed.lock().expect("lock").push(path.to_path_buf());
         Ok(())
     };
-    let (bins, timing) =
-        stub::built("plant-signs", &exe, None, LONG, Some(&sign)).expect("build_tests succeeds");
+    let (bins, timing) = stub::built("plant-signs", &exe, None, (LONG, LONG), Some(&sign))
+        .expect("build_tests succeeds");
     assert_eq!(bins.len(), 2);
     assert_eq!(signed.lock().expect("lock").as_slice(), &[exe]);
     assert_eq!(timing.vm_binaries, 0);
@@ -676,33 +676,35 @@ fn build_tests_signs_each_executable_once() {
 fn a_build_or_a_list_that_fails_is_an_error() {
     let exe = env::current_exe().expect("this program");
     let stubs = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plant");
+    // Only what never ends has the short limit. `cargo metadata` shares the build's, so on a slow machine it may be
+    // the one that runs into it.
     let soon = Duration::from_millis(200);
     let (lists, says_so) = (stubs.join("lists_and_fails"), "failed:\na_test: test");
-    for (name, exe, ends, limit, says) in [
+    for (name, exe, ends, limits, says) in [
         (
             "build-fails",
             &exe,
             Some("fails"),
-            LONG,
+            (LONG, LONG),
             "cargo test --no-run failed",
         ),
         (
             "build-hangs",
             &exe,
             Some("hangs"),
-            soon,
-            "cargo test --no-run is still running after 200ms",
+            (soon, LONG),
+            "is still running after 200ms",
         ),
-        ("list-fails", &lists, None, LONG, says_so),
+        ("list-fails", &lists, None, (LONG, LONG), says_so),
         (
             "list-hangs",
             &stubs.join("lists_and_hangs"),
             None,
-            soon,
+            (LONG, soon),
             "timed out after 200ms",
         ),
     ] {
-        let built = stub::built(&format!("plant-{name}"), exe, ends, limit, None);
+        let built = stub::built(&format!("plant-{name}"), exe, ends, limits, None);
         let error = built.expect_err(name);
         assert!(error.contains(says), "{name}: {error}");
     }

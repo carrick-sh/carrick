@@ -22,7 +22,7 @@ fn passes(test: &str, rounds: u32) -> End {
 fn this_binary_links_a_hypervisor() {
     let exe = std::env::current_exe().expect("this program");
     let limit = Duration::from_secs(60);
-    let built = stub::built("kernel-has-a-machine", &exe, None, limit, None);
+    let built = stub::built("kernel-has-a-machine", &exe, None, (limit, limit), None);
     let (twice, sums) = built.expect("a list of these tests");
     let known = twice.iter().map(|program| program.uses_vm);
     assert_eq!(known.collect::<Vec<_>>(), [true; 2], "{}", exe.display());

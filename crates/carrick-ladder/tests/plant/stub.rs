@@ -3,12 +3,12 @@ use carrick_ladder::plant::{PrepTiming, Signer, TestBinary, build_tests};
 use std::{collections::BTreeSet, fs, path::Path, time::Duration};
 
 /// What the runner makes of `exe`, if Cargo says that it has built it, and then does `ends`: nothing, `fails` or
-/// `hangs`. `name` is the test's own.
+/// `hangs`. `name` is the test's own. The build and the list have a limit each.
 pub fn built(
     name: &str,
     exe: &Path,
     ends: Option<&str>,
-    limit: Duration,
+    (build, list): (Duration, Duration),
     sign: Option<Signer<'_>>,
 ) -> Result<(Vec<TestBinary>, PrepTiming), String> {
     let ladder = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -24,5 +24,5 @@ pub fn built(
     let cargo = ladder.join("tests/plant/cargo");
     let packages = BTreeSet::from(["carrick-ladder"]);
     let cargo = cargo.to_str().expect("UTF-8");
-    build_tests(&dir, &packages, cargo, limit, limit, sign)
+    build_tests(&dir, &packages, cargo, build, list, sign)
 }
