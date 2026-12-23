@@ -199,7 +199,7 @@ fn hello_makes_exactly_these_requests() {
         }
     })
 }
-/// Ten million calls, and the machine has done nothing that it doesn't do for the same program without them.
+/// 25 million calls, and the machine has done nothing that it doesn't do for the same program without them.
 #[test]
 fn a_call_that_does_nothing_costs_nothing() {
     alone(|| {
@@ -214,7 +214,7 @@ fn a_call_that_does_nothing_costs_nothing() {
         let mut calls = life(file.clone());
         only_exit(&mut file);
         let nothing = life(file);
-        let all = 10_000_000;
+        let all = 25_000_000;
         for what in [Count::Call, Count::UnknownCall] {
             let more = count(&calls, what) - count(&nothing, what);
             assert_eq!(more, all, "{what:?}");

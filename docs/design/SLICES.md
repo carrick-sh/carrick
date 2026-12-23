@@ -1459,7 +1459,7 @@ T6's `the_first_line` stays as the smallest row. **One machine at a time in a pr
 | `a_token_beside_hello` | the same while 100 `hello`s or more come and go |
 | `hello_makes_exactly_these_requests` | 10: two `NextCommand`, two `Open`, two `Send`, two `Close`, `Loaded` and `Ended`. At most that many doorbells, and on one CPU exactly 6. A CPU leaves the guest for each doorbell, and each CPU once more, to halt: nothing else takes it out |
 | `a_write_to_an_idle_stream_is_one_trip` | what a line costs with `Stdio::Captured`: one request and one trip, and never more |
-| `a_call_that_does_nothing_costs_nothing` | ten million calls, and every count but that of the calls is as in the same file when its first instructions end the program |
+| `a_call_that_does_nothing_costs_nothing` | 25 million calls, and every count but that of the calls is as in the same file when its first instructions end the program |
 | `nothing_is_left_after_two_thousand_programs` | CLEAN: a machine that ran 1,000 `hello`s and one that ran 2,000 have nothing out when they halt: `FrameOut` less `FrameBack`, and the same for pieces of the heap and stacks. The machine is the smallest that starts, so what a program keeps for ever runs it out of memory |
 | `nothing_a_program_passes_stops_the_kernel` | 10,000 calls with random numbers, from a printed seed. `CARRICK_SEED` runs one again |
 | `two_machines_at_once` (KVM) | two in one process |
