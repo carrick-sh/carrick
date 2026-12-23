@@ -252,8 +252,22 @@ fn native_linux_agrees_with_the_record() {
     }
 }
 
-/// `against-docker` believes it. So here it says how a program ended, how much it wrote, and how long all of that
-/// took.
+/// Waits for it, and says how long CPUs were busy for it and for all that it has waited for: getrusage(2).
+#[cfg(target_os = "linux")]
+fn busy(child: std::process::Child) -> std::time::Duration {
+    // SAFETY: zeros are a `rusage`.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    let mut status = 0;
+    // SAFETY: it writes to these two, and the child is ours. Nobody else waits for it.
+    let ended = unsafe { libc::wait4(child.id() as i32, &mut status, 0, &mut usage) };
+    assert_eq!((ended, status), (child.id() as i32, 0));
+    [usage.ru_utime, usage.ru_stime]
+        .map(|t| std::time::Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000))
+        .iter()
+        .sum()
+}
+/// `against-docker` believes it. So here it says how a program ended, how much it wrote, how long all of that took,
+/// and how long CPUs were busy for it.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn times_says_what_a_program_did() {
@@ -264,7 +278,7 @@ fn times_says_what_a_program_did() {
             times::Run,
         };
         use std::{
-            io::Write as _,
+            io::{Read as _, Write as _},
             path::Path,
             process::{Command, Output, Stdio},
             thread,
@@ -303,8 +317,9 @@ fn times_says_what_a_program_did() {
             .spawn()
             .expect("Linux runs it");
         let mut to_cat = cat.stdin.take().expect("its input");
-        // Far more than a pipe holds. Once it is written, `cat` runs, and has read some.
-        let all = [b'x'; 1 << 20];
+        // Far more than a pipe holds. Once it is written, `cat` runs, and has read some. And so much that starting
+        // `times` takes no time beside it.
+        let all = vec![b'x'; 256 << 20];
         to_cat.write_all(&all).expect("it reads");
         let runs = Instant::now();
         #[expect(
@@ -314,13 +329,21 @@ fn times_says_what_a_program_did() {
         thread::sleep(Duration::from_millis(100));
         let least = runs.elapsed();
         drop(to_cat);
-        let run = read(cat.wait_with_output().expect("it ends"));
+        let mut words = String::new();
+        let output = cat.stdout.as_mut().expect("its output");
+        output.read_to_string(&mut words).expect("text");
+        let run = Run::read(&words).unwrap_or_else(|| panic!("it says {words:?}"));
+        let busy = busy(cat);
         let most = start.elapsed();
         assert_eq!(run.status, RecordStatus::Exited(0));
         assert_eq!(run.bytes, all.len() as u64);
         assert!(
             (least..=most).contains(&run.took),
             "{run:?} isn't {least:?} to {most:?}"
+        );
+        assert!(
+            (busy / 2..=busy).contains(&run.cpu),
+            "{run:?}, and Linux says {busy:?} for all of `times`"
         );
     }
 }

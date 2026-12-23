@@ -13,6 +13,8 @@ const MOST: f64 = 2.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Run {
     pub took: Duration,
+    /// How long CPUs were busy for it meanwhile. With more than one of them this may be longer.
+    pub cpu: Duration,
     pub status: RecordStatus,
     /// To its standard output.
     pub bytes: u64,
@@ -22,6 +24,7 @@ impl Run {
     pub fn read(words: &str) -> Option<Run> {
         let mut words = words.strip_suffix('\n')?.split(' ');
         let took = Duration::from_nanos(words.next()?.parse().ok()?);
+        let cpu = Duration::from_nanos(words.next()?.parse().ok()?);
         let status = ExitStatus::from_raw(words.next()?.parse().ok()?);
         let bytes = words.next()?.parse().ok()?;
         let status = match (status.code(), status.signal()) {
@@ -31,6 +34,7 @@ impl Run {
         };
         let run = Run {
             took,
+            cpu,
             status,
             bytes,
         };
@@ -100,29 +104,30 @@ mod tests {
         assert_eq!(judge(&carrick, &times([1000; TURNS])).1, Ok(()));
     }
     #[test]
-    fn a_run_says_three_things() {
+    fn a_run_says_four_things() {
         let run = |status, bytes| {
-            let took = Duration::from_nanos(5_118_344_875);
             Some(Run {
-                took,
+                took: Duration::from_nanos(5_118_344_875),
+                cpu: Duration::from_nanos(6_000_000_001),
                 status,
                 bytes,
             })
         };
-        let read = Run::read("5118344875 0 92000000\n");
+        let read = Run::read("5118344875 6000000001 0 92000000\n");
         assert_eq!(read, run(RecordStatus::Exited(0), 92_000_000));
-        let read = Run::read("5118344875 1792 19\n");
+        let read = Run::read("5118344875 6000000001 1792 19\n");
         assert_eq!(read, run(RecordStatus::Exited(7), 19));
-        let read = Run::read("5118344875 11 0\n");
+        let read = Run::read("5118344875 6000000001 11 0\n");
         assert_eq!(read, run(RecordStatus::Signalled(11), 0));
         for wrong in [
             "",
             "\n",
-            "1 0\n",
-            "1 0 0",
-            "1 0 0 0\n",
-            "x 0 0\n",
-            "-1 0 0\n",
+            "1 1 0\n",
+            "1 1 0 0",
+            "1 1 0 0 0\n",
+            "x 1 0 0\n",
+            "1 x 0 0\n",
+            "-1 1 0 0\n",
         ] {
             assert_eq!(Run::read(wrong), None, "{wrong:?}");
         }

@@ -23,7 +23,7 @@ use std::{
 
 /// And how many bytes each writes. A run that does anything else is no measure.
 const TIMED: [(&str, u64); 2] = [("calls", 0), ("lines", 4_000_000 * 23)];
-/// On each side. What carrick's host threads need comes on top, and is in its time.
+/// On each side.
 const CPUS: u32 = 2;
 /// Far longer than a machine needs to start.
 const LIMIT: Duration = Duration::from_secs(60);
@@ -50,6 +50,7 @@ fn main() -> ExitCode {
     println!("{}", said(&mut Command::new("uptime")).trim());
     let about = "Docker {{.ServerVersion}} on Linux {{.KernelVersion}} with {{.NCPU}} CPUs";
     println!("{}", docker(&["info", "--format", about]).trim());
+    println!("{CPUS} CPUs for each side. carrick's own threads on this host come on top of them.");
 
     let ships = "carrick-kernel-linux";
     let kernel = System::from_kernel_file(build_kernel_as("release", ships, ships));
@@ -65,12 +66,15 @@ fn main() -> ExitCode {
             }
             let [docker, carrick] = sides.map(|run| run.took);
             println!("  Docker {docker:.3?}, carrick {carrick:.3?}");
-            (docker, carrick)
+            sides
         });
-        let docker = Times::new(turns.map(|(docker, _)| docker));
-        let carrick = Times::new(turns.map(|(_, carrick)| carrick));
-        let (ratio, verdict) = judge(&carrick, &docker);
+        let took = [0, 1].map(|side| Times::new(turns.map(|sides| sides[side].took)));
+        let cpu = [0, 1].map(|side| Times::new(turns.map(|sides| sides[side].cpu)));
+        let [docker, carrick] = &took;
+        let (ratio, verdict) = judge(carrick, docker);
         println!("  Docker:  {docker}\n  carrick: {carrick}\n  {ratio:.2} times Docker's median");
+        let [docker, carrick] = &cpu;
+        println!("  CPU time in Docker:  {docker}\n  CPU time on carrick: {carrick}");
         if let Err(why) = verdict {
             println!("  NOT GOOD ENOUGH: {why}");
             good = false
@@ -97,16 +101,29 @@ fn on_carrick(kernel: &System, spec: &Spec) -> Run {
         stdout: Stdio::Captured { most: 1 << 27 },
         ..launch(spec, &[])
     };
-    let start = Instant::now();
+    let (start, busy) = (Instant::now(), cpu_time());
     let output = machine.run(launch).and_then(Running::wait_with_output);
-    let took = start.elapsed();
+    let (took, cpu) = (start.elapsed(), cpu_time() - busy);
     let output = output.expect("it runs");
     machine.shutdown(Duration::ZERO).expect("every CPU halts");
     Run {
         took,
+        cpu,
         status: status(output.end),
         bytes: output.stdout.bytes.len() as u64,
     }
+}
+
+/// How long this process has had a CPU, with all its threads and the machine's CPUs.
+fn cpu_time() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: it writes one `timespec`, and that's ours.
+    let done = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) };
+    assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
 /// The timed programs and `times`, as they are committed and with nothing around them. It goes when this does.

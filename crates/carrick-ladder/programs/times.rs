@@ -3,8 +3,9 @@
 
 //! `times PROGRAM` says how long a program takes on real Linux, from its start until all it wrote has been read and
 //! it has ended. It is the other side of `against-docker`, and runs inside the container: Docker takes its own time
-//! to start one and to carry its output out. It writes three numbers: the nanoseconds, the status as `wait` gives
-//! it, and how many bytes the program wrote to its standard output.
+//! to start one and to carry its output out. It writes four numbers: the nanoseconds, how many of a CPU's time the
+//! program and its reader took meanwhile, the status as `wait` gives it, and how many bytes the program wrote to its
+//! standard output.
 
 use core::{arch::asm, panic::PanicInfo};
 
@@ -50,6 +51,8 @@ const DUP3: u64 = number(292, 24);
 const PIPE2: u64 = number(293, 59);
 
 const CLOCK_MONOTONIC: u64 = 1;
+/// How long this program has had a CPU. What its child had comes from `wait4`.
+const CLOCK_PROCESS_CPUTIME_ID: u64 = 2;
 /// All that `fork` asks of `clone`: a signal when the child ends.
 const SIGCHLD: u64 = 17;
 
@@ -87,12 +90,9 @@ fn must(answer: i64) -> u64 {
     answer as u64
 }
 
-fn now() -> u64 {
+fn now(clock: u64) -> u64 {
     let mut time = [0u64; 2];
-    must(call(
-        CLOCK_GETTIME,
-        [CLOCK_MONOTONIC, time.as_mut_ptr() as u64],
-    ));
+    must(call(CLOCK_GETTIME, [clock, time.as_mut_ptr() as u64]));
     let [seconds, nanos] = time;
     seconds * 1_000_000_000 + nanos
 }
@@ -124,7 +124,7 @@ extern "C" fn main(stack: *const u64) -> ! {
     must(call(PIPE2, [ends.as_mut_ptr() as u64]));
     let [read, write] = ends.map(u64::from);
 
-    let start = now();
+    let (start, own) = (now(CLOCK_MONOTONIC), now(CLOCK_PROCESS_CPUTIME_ID));
     let child = must(call(CLONE, [SIGCHLD]));
     if child == 0 {
         must(call(DUP3, [write, 1]));
@@ -144,10 +144,17 @@ extern "C" fn main(stack: *const u64) -> ! {
         }
     }
     let mut status = 0u32;
-    must(call(WAIT4, [child, &raw mut status as u64]));
-    let took = now() - start;
+    // The seconds and microseconds that it computed, the same for its calls, and 14 more: getrusage(2).
+    let mut usage = [0u64; 18];
+    let into = usage.as_mut_ptr() as u64;
+    must(call(WAIT4, [child, &raw mut status as u64, 0, into]));
+    let took = now(CLOCK_MONOTONIC) - start;
+    let own = now(CLOCK_PROCESS_CPUTIME_ID) - own;
+    let [user, more_user, system, more_system, ..] = usage;
+    let childs = (user + system) * 1_000_000 + more_user + more_system;
 
     say(took, b' ');
+    say(own + childs * 1000, b' ');
     say(status.into(), b' ');
     say(bytes, b'\n');
     exit(0)

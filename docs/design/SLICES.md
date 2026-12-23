@@ -1401,6 +1401,7 @@ T6's `the_first_line` stays as the smallest row. **One machine at a time in a pr
 **`against-docker`** runs `calls` and `lines` as D7 says. The director runs it on a bare-metal KVM host and on the m4 when the slice closes: `cargo run --locked --release -p carrick-ladder --bin against-docker`.
 
 - **It times the program alone,** from its start until all it wrote has been read and it has ended. In Docker `times`, a program of our own, does that inside the container. From outside, starting a container took about a second on a busy VM, and `docker run` 18.7 s to carry `lines`' 92 MB out. The image is made of our own files, so nothing is downloaded.
+- **Each side has 2 CPUs, and carrick's threads on the host come on top.** The output says so, and beside the time it says how long CPUs were busy on each side. On a busy machine that is the better number: Docker's containers have a share of the CPUs of their own, and carrick shares one with whatever else runs in its session.
 - **`lines` goes through a real pipe** once 1.4 is there, because that is what a user compares. Until then it is `Captured`, where every line is a trip.
 
 **The first times,** taken by hand and not by turns, on a busy machine (#4570). So they only suggest a ratio:
