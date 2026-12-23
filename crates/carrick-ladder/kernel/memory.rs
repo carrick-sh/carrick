@@ -7,6 +7,8 @@ mod code_tests;
 #[cfg(target_os = "none")]
 mod cx;
 #[cfg(target_os = "none")]
+mod gate_tests;
+#[cfg(target_os = "none")]
 mod load_tests;
 #[cfg(target_os = "none")]
 mod memory_tests;

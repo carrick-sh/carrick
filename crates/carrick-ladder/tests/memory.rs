@@ -145,6 +145,10 @@ fn ids_are_reused_safely() {
     passes("ids_are_reused_safely", 20_000);
 }
 #[test]
+fn a_token_comes_just_as_somebody_looks() {
+    passes("a_token_comes_just_as_somebody_looks", 5_000);
+}
+#[test]
 fn code_runs_whichever_way_it_comes() {
     passes("code_runs_whichever_way_it_comes", 5_000);
 }

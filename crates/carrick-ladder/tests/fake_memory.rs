@@ -2,6 +2,8 @@
 //! only a fake one can force.
 #[path = "../kernel/cx.rs"]
 mod cx;
+#[path = "../kernel/gate_tests.rs"]
+mod gate_tests;
 #[path = "../kernel/memory_tests.rs"]
 mod memory_tests;
 #[path = "../kernel/space_tests.rs"]
@@ -79,7 +81,8 @@ mod rows {
 
     const RAM: u64 = 64 << 20;
     fn row(cx: &mut Cx, name: &str) {
-        let known = memory_tests::row(cx, name) || space_tests::row(cx, name);
+        let rows = [memory_tests::row, space_tests::row, gate_tests::row];
+        let known = rows.iter().any(|row| row(cx, name));
         assert!(known, "{name} isn't in these files");
         memory_tests::check(cx)
     }
@@ -113,6 +116,7 @@ mod rows {
         a_mapping_takes_anothers_place: 500;
         more_than_64_pages_go_in_turns: 3;
         ids_are_reused_safely: 1_000;
+        a_token_comes_just_as_somebody_looks: 1_000;
     }
     /// Those that the allocator must stop.
     macro_rules! controls { ($($name:ident: $why:expr;)*) => { $(

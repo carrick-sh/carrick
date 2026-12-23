@@ -17,7 +17,7 @@ use core::{
     array,
     cell::UnsafeCell,
     hint::spin_loop,
-    mem::{MaybeUninit, transmute},
+    mem::MaybeUninit,
     ops::Range,
     sync::atomic::{
         AtomicBool, AtomicPtr, AtomicU32, AtomicU64,
@@ -31,16 +31,27 @@ pub struct OneEach;
 pub enum Place {
     /// Where this is counted.
     Counts(Count),
-    /// Somebody else has what this CPU wants, such as a lock. It looks again, or goes to sleep.
+    /// Somebody else has what this CPU wants. It looks again, or goes to sleep.
     HasToWait,
+    /// The same for a spinlock, and by now it has looked so often that it's in line. If nobody else is, it's the next
+    /// to get in.
+    InLine,
+    /// Under a gate's lock, in the middle of `ready`. The test's own `State` has to say so.
+    LooksAtTheToken,
 }
 /// What a CPU does at a drain point. [`own_errands`] will do without a kernel.
 pub type Errands = fn(&mut At<'_, Drain>);
 
+struct Then {
+    place: Place,
+    /// A closure, and how to call it.
+    what: *mut (),
+    call: unsafe fn(*mut ()),
+}
 struct OneCpu {
     list: DrainList,
     /// What a test wants done on this CPU, and where. [`during`](OneEach::during) puts it here.
-    then: UnsafeCell<Option<(Place, *mut dyn FnMut())>>,
+    then: UnsafeCell<Option<Then>>,
     clock: UnsafeCell<MaybeUninit<Timers<OneEach>>>,
     counts: [AtomicU64; Count::ALL],
 }
@@ -91,7 +102,13 @@ impl OneEach {
         }
     }
     /// Does `body`, and `then` in the middle of it: the first time that this CPU comes to `place`.
-    pub fn during<R>(place: Place, then: &mut dyn FnMut(), body: impl FnOnce() -> R) -> R {
+    pub fn during<F: FnMut(), R>(place: Place, mut then: F, body: impl FnOnce() -> R) -> R {
+        /// # Safety
+        /// `what` is an `F` that nobody else uses meanwhile.
+        unsafe fn call<F: FnMut()>(what: *mut ()) {
+            // SAFETY: the caller's.
+            unsafe { (*what.cast::<F>())() }
+        }
         /// Also when `body` panics.
         struct Over;
         impl Drop for Over {
@@ -100,21 +117,24 @@ impl OneEach {
                 unsafe { *here().then.get() = None }
             }
         }
-        // SAFETY: it's gone from there before this returns, so nobody calls it later.
-        let then = unsafe { transmute::<&mut dyn FnMut(), &'static mut dyn FnMut()>(then) };
+        let then = Then {
+            place,
+            what: (&raw mut then).cast(),
+            call: call::<F>,
+        };
         // SAFETY: only this CPU.
-        let before = unsafe { (*here().then.get()).replace((place, then)) };
+        let before = unsafe { (*here().then.get()).replace(then) };
         assert!(before.is_none(), "one inside another");
         let _over = Over;
         body()
     }
     /// This CPU has come to `place`.
-    fn here_is(place: Place) {
+    pub fn here_is(place: Place) {
         // SAFETY: only this CPU. And it's out of there before anything else runs.
-        let then = unsafe { (*here().then.get()).take_if(|(at, _)| *at == place) };
-        if let Some((_, then)) = then {
-            // SAFETY: `during` is still running, and nobody else calls it.
-            unsafe { (*then)() }
+        let then = unsafe { (*here().then.get()).take_if(|then| then.place == place) };
+        if let Some(Then { what, call, .. }) = then {
+            // SAFETY: `during` takes it away before the closure goes, and nobody else calls it.
+            unsafe { call(what) }
         }
     }
     /// Over all CPUs. Exact once they have finished.
@@ -238,8 +258,14 @@ impl RawLock for OwnLock {
         OwnLock(SpinLock::new())
     }
     unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+        let relax = |looks| {
+            if looks >= SpinLock::<OneEach>::PATIENCE {
+                OneEach::here_is(Place::InLine)
+            }
+            spin_loop()
+        };
         // SAFETY: the caller's.
-        unsafe { self.0.hold_with(|_| spin_loop(), f) }
+        unsafe { self.0.hold_with(relax, f) }
     }
 }
 /// Every field is atomic, because a late `nudge` may read it while `queue` is at work.
