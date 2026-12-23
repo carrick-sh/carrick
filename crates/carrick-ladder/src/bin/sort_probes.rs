@@ -20,12 +20,14 @@ mod linux {
     use std::{
         collections::{BTreeMap, BTreeSet},
         env, fs,
-        io::Write,
+        io::{Read, Write},
+        os::unix::process::{CommandExt, ExitStatusExt},
         path::{Path, PathBuf},
         process::{Command, Stdio},
         sync::{
             Arc,
             atomic::{AtomicU64, Ordering},
+            mpsc,
         },
         thread,
         time::{Duration, Instant},
@@ -90,6 +92,10 @@ mod linux {
     #[derive(Clone, Debug, Serialize, Deserialize)]
     struct Report {
         arch: String,
+        #[serde(default)]
+        kernel: String,
+        #[serde(default)]
+        paging: String,
         target: String,
         dynamic_target: String,
         runs_per_probe: usize,
@@ -326,8 +332,13 @@ mod linux {
         rows.sort_by(|a, b| a.name.cmp(&b.name));
         mark_duplicates(&mut rows);
 
+        let kernel = carrick_ladder::native::linux_kernel_release()
+            .unwrap_or_else(|e| format!("unknown ({e})"));
+        let paging = detect_paging_label();
         let report = Report {
             arch: env::consts::ARCH.to_owned(),
+            kernel,
+            paging,
             target: args.target,
             dynamic_target: args.dynamic_target,
             runs_per_probe: args.runs,
@@ -387,10 +398,95 @@ mod linux {
         dir
     }
 
+    fn detect_paging_label() -> String {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+            let mut cpu_la57 = false;
+            let mut addr_sizes = "unknown".to_owned();
+            for line in cpuinfo.lines() {
+                if line.trim().is_empty() && addr_sizes != "unknown" {
+                    break;
+                }
+                let Some((k, v)) = line.split_once(':') else {
+                    continue;
+                };
+                match k.trim() {
+                    "flags" => cpu_la57 = v.split_whitespace().any(|f| f == "la57"),
+                    "address sizes" => addr_sizes = v.trim().to_owned(),
+                    _ => {}
+                }
+            }
+            const SYS_MMAP: u64 = 9;
+            const SYS_MUNMAP: u64 = 11;
+            const PROBE_ADDR: u64 = 1 << 48;
+            const PAGE_SIZE: u64 = 4096;
+            const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
+            let ret: isize;
+            // SAFETY: raw `mmap(1<<48, 4096, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE, -1, 0)`
+            // cannot replace an existing mapping and touches no Rust memory.
+            unsafe {
+                core::arch::asm!(
+                    "syscall",
+                    inlateout("rax") SYS_MMAP => ret,
+                    in("rdi") PROBE_ADDR,
+                    in("rsi") PAGE_SIZE,
+                    in("rdx") 0u64,
+                    in("r10") 0x22u64 | MAP_FIXED_NOREPLACE,
+                    in("r8") u64::MAX,
+                    in("r9") 0u64,
+                    lateout("rcx") _,
+                    lateout("r11") _,
+                    options(nostack),
+                );
+            }
+            let kind = if (-4095..=-1).contains(&ret) {
+                match (-ret) as i32 {
+                    12 => "4-level (2^47)",
+                    17 if cpu_la57 => "5-level (la57, 2^56)",
+                    other => return format!("unknown (mmap errno {other}; cpu la57={cpu_la57}; address sizes: {addr_sizes})"),
+                }
+            } else {
+                // SAFETY: unmaps the single PROT_NONE page created immediately above.
+                unsafe {
+                    core::arch::asm!(
+                        "syscall",
+                        inlateout("rax") SYS_MUNMAP => _,
+                        in("rdi") PROBE_ADDR,
+                        in("rsi") PAGE_SIZE,
+                        lateout("rcx") _,
+                        lateout("r11") _,
+                        options(nostack),
+                    );
+                }
+                if cpu_la57 {
+                    "5-level (la57, 2^56)"
+                } else {
+                    "unknown (mmap 1<<48 succeeded without la57)"
+                }
+            };
+            format!("{kind}; cpu la57={cpu_la57}; address sizes: {addr_sizes}")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            "n/a (not x86_64)".to_owned()
+        }
+    }
+
+    fn kill_process_group(pgid: u32) {
+        let _ = Command::new("/usr/bin/kill")
+            .args(["-KILL", "--", &format!("-{pgid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
     fn run_with_timeout(mut cmd: Command, timeout: Duration) -> RunOut {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .process_group(0);
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -401,40 +497,63 @@ mod linux {
                 };
             }
         };
+        let pid = child.id();
         let mut stdout = child.stdout.take().expect("stdout pipe");
         let mut stderr = child.stderr.take().expect("stderr pipe");
-        let t_out = thread::spawn(move || {
+
+        enum Done {
+            Stdout(String),
+            Stderr(String),
+            Exit(std::io::Result<std::process::ExitStatus>),
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let tx_out = tx.clone();
+        thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut stdout, &mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
+            let _ = stdout.read_to_end(&mut buf);
+            let _ = tx_out.send(Done::Stdout(String::from_utf8_lossy(&buf).into_owned()));
         });
-        let t_err = thread::spawn(move || {
+        let tx_err = tx.clone();
+        thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut stderr, &mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
+            let _ = stderr.read_to_end(&mut buf);
+            let _ = tx_err.send(Done::Stderr(String::from_utf8_lossy(&buf).into_owned()));
         });
-        let start = Instant::now();
-        let code = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    break status.code().unwrap_or_else(|| {
-                        use std::os::unix::process::ExitStatusExt;
-                        -status.signal().unwrap_or(99)
-                    });
+        thread::spawn(move || {
+            let _ = tx.send(Done::Exit(child.wait()));
+        });
+
+        let deadline = Instant::now() + timeout;
+        let mut out = None;
+        let mut err = None;
+        let mut exit = None;
+        let mut timed_out = false;
+        while out.is_none() || err.is_none() || exit.is_none() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(Done::Stdout(s)) => out = Some(s),
+                Ok(Done::Stderr(s)) => err = Some(s),
+                Ok(Done::Exit(res)) => exit = Some(res),
+                Err(_) => {
+                    kill_process_group(pid);
+                    timed_out = true;
+                    break;
                 }
-                Ok(None) if start.elapsed() >= timeout => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break -999;
-                }
-                Ok(None) => thread::sleep(Duration::from_millis(5)),
-                Err(_) => break -997,
+            }
+        }
+        let code = if timed_out {
+            -999
+        } else {
+            match exit {
+                Some(Ok(status)) => status.code().unwrap_or_else(|| -status.signal().unwrap_or(99)),
+                _ => -997,
             }
         };
         RunOut {
             code,
-            stdout: t_out.join().unwrap_or_default(),
-            stderr: t_err.join().unwrap_or_default(),
+            stdout: out.unwrap_or_default(),
+            stderr: err.unwrap_or_default(),
         }
     }
 
@@ -538,23 +657,33 @@ mod linux {
         let seq = runs / 2;
         let par = runs - seq;
         let mut outs = Vec::with_capacity(runs);
+        let mut timeouts = 0usize;
         for _ in 0..seq {
             let cwd = unique_cwd("seq");
-            outs.push(run_with_timeout(isolated_cmd(&cwd, exe, None), RUN_TIMEOUT));
+            let r = run_with_timeout(isolated_cmd(&cwd, exe, None), RUN_TIMEOUT);
             let _ = fs::remove_dir_all(&cwd);
+            if r.code == -999 {
+                timeouts += 1;
+            }
+            outs.push(r);
+            if timeouts >= 2 {
+                break;
+            }
         }
-        let mut hs = Vec::new();
-        for _ in 0..par {
-            let exe = exe.to_path_buf();
-            hs.push(thread::spawn(move || {
-                let cwd = unique_cwd("par");
-                let r = run_with_timeout(isolated_cmd(&cwd, &exe, None), RUN_TIMEOUT);
-                let _ = fs::remove_dir_all(&cwd);
-                r
-            }));
-        }
-        for h in hs {
-            outs.push(h.join().expect("run thread panicked"));
+        if timeouts < 2 {
+            let mut hs = Vec::new();
+            for _ in 0..par {
+                let exe = exe.to_path_buf();
+                hs.push(thread::spawn(move || {
+                    let cwd = unique_cwd("par");
+                    let r = run_with_timeout(isolated_cmd(&cwd, &exe, None), RUN_TIMEOUT);
+                    let _ = fs::remove_dir_all(&cwd);
+                    r
+                }));
+            }
+            for h in hs {
+                outs.push(h.join().expect("run thread panicked"));
+            }
         }
         let mut codes: Vec<i32> = outs.iter().map(|o| o.code).collect();
         codes.sort_unstable();
@@ -1205,8 +1334,18 @@ mod linux {
         let mut out = String::new();
         out.push_str("# Linux test programs (from `origin/main:conformance-probes/`)\n\n");
         out.push_str(&format!(
-            "Generated by `cargo run -p carrick-ladder --bin sort_probes` on `{}` (`{}`, dynamic vDSO fallback `{}`), **{} runs per probe** ({} sequential + {} parallel, each in its own user/mount/network namespace with a fresh `/tmp` and `lo` up).\n\n",
+            "Generated by `cargo run -p carrick-ladder --bin sort_probes` on `{}` (kernel `{}`, paging `{}`), target `{}` (dynamic vDSO fallback `{}`), **{} runs per probe** ({} sequential + {} parallel, each in its own user/mount/network namespace with a fresh `/tmp` and `lo` up).\n\n",
             report.arch,
+            if report.kernel.is_empty() {
+                "unknown"
+            } else {
+                &report.kernel
+            },
+            if report.paging.is_empty() {
+                "unknown"
+            } else {
+                &report.paging
+            },
             report.target,
             report.dynamic_target,
             report.runs_per_probe,
@@ -1354,5 +1493,19 @@ mod linux {
         eprintln!("TOTAL={}", report.probes.len());
         eprintln!("SLICES={by_slice:?}");
         eprintln!("ACTIONS={by_action:?}");
+    }
+
+    #[test]
+    fn run_with_timeout_kills_process_group_and_returns_on_grandchild_pipe() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & wait"]);
+        let start = Instant::now();
+        let res = run_with_timeout(cmd, Duration::from_millis(200));
+        let elapsed = start.elapsed();
+        assert_eq!(res.code, -999, "expected timeout code, got {res:?}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "run_with_timeout waited on grandchild pipe for {elapsed:?}"
+        );
     }
 }
