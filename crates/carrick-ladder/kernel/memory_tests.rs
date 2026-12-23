@@ -575,18 +575,27 @@ impl Pooled for Mine {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 type Kept = &'static Pool<Mine>;
+fn keep_a_list(cx: &mut Cx) -> Kept {
+    let new = Pool::listed::<OneEach, _>(&mut cx.at).expect("room");
+    memory().keep(&mut cx.at, new).expect("room")
+}
+const NOT_MINE: &str = "somebody is live who isn't what I have";
 /// The first CPU makes it.
 static LISTED: AtomicPtr<Pool<Mine>> = AtomicPtr::new(null_mut());
 /// All CPUs make objects and drop them, and look meanwhile who is live. Each has a pool to itself, where it finds
 /// what it has and no more, not even one that has yet to end. And they share one, where it finds others' too.
 fn a_pool_knows_who_is_live(cx: &mut Cx) {
-    let mut new = || -> Kept {
-        let new = Pool::listed::<OneEach, _>(&mut cx.at).expect("room");
-        memory().keep(&mut cx.at, new).expect("room")
+    let own = keep_a_list(cx);
+    let gone = Mine {
+        cpu: cx.cpu.0,
+        n: 0,
     };
-    let own = new();
+    drop(Ref::new(&mut cx.at, own, gone).expect("room for one"));
+    // It ends at the next drain point. Whoever found it now would have it end twice.
+    let found = own.after(&mut cx.at.lend(), None);
+    assert!(found.is_none(), "{NOT_MINE}");
     if cx.cpu.0 == 0 {
-        LISTED.store(ptr::from_ref(new()).cast_mut(), SeqCst);
+        LISTED.store(ptr::from_ref(keep_a_list(cx)).cast_mut(), SeqCst);
     }
     cx.meet();
     // SAFETY: it's there now, and never goes away.
@@ -596,7 +605,7 @@ fn a_pool_knows_who_is_live(cx: &mut Cx) {
     for n in 0..cx.rounds() {
         let [in_own, in_shared] = &mut mine;
         let more = change_and_look(cx, own, in_own, n);
-        assert_eq!(more, 0, "somebody is live who isn't what I have");
+        assert_eq!(more, 0, "{NOT_MINE}");
         others += change_and_look(cx, shared, in_shared, n);
         cx.round_done();
     }
@@ -613,9 +622,7 @@ fn a_pool_knows_who_is_live(cx: &mut Cx) {
 }
 /// An object of one pool isn't in the other's list.
 fn control_a_walk_after_a_stranger(cx: &mut Cx) {
-    let mut new = || Pool::listed::<OneEach, _>(&mut cx.at).expect("room");
-    let (ours, other) = (new(), new());
-    let pools: [Kept; 2] = [ours, other].map(|pool| memory().keep(&mut cx.at, pool).expect("room"));
+    let pools = [keep_a_list(cx), keep_a_list(cx)];
     let [_in_ours, stranger] = pools.map(|pool| {
         let new = Mine {
             cpu: cx.cpu.0,
