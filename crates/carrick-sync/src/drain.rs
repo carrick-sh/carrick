@@ -1,5 +1,5 @@
 //! What a CPU still has to do for others: threads to queue, and objects to run.
-use crate::{At, Drain, Level, Platform, check};
+use crate::{At, Drain, Level, Platform, check, wrong};
 use core::{cell::Cell, ptr::NonNull};
 
 /// The link, and what to do with whatever holds it.
@@ -53,9 +53,10 @@ impl Errands {
     }
     fn run(&self, at: &mut At<'_, Drain>) -> bool {
         let mut ran = false;
-        #[cfg(test)]
-        while wrong!(NextReadLate) && !self.is_empty() {
-            let errand = self.first.get().unwrap();
+        #[cfg(carrick_planted)]
+        while wrong!(NextReadLate)
+            && let Some(errand) = self.first.get()
+        {
             // SAFETY: none. That's the mistake.
             unsafe {
                 (errand.as_ref().run)(errand, at);
@@ -98,7 +99,7 @@ impl DrainList {
     /// Runs until the list is empty, with whatever the errands add to it. False if it was empty
     /// already.
     pub fn run(&self, at: &mut At<'_, Drain>) -> bool {
-        #[cfg(test)]
+        #[cfg(carrick_planted)]
         if wrong!(DrainsOnce) {
             return take(&self.errands).run(at);
         }

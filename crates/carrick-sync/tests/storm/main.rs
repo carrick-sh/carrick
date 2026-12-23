@@ -1,5 +1,5 @@
 //! The crate as it ships, on real threads, for as long as `STORM_SECS` says. Miri runs this too, to
-//! look for undefined behaviour. What the storm must catch is in `src/model/mod.rs`.
+//! look for undefined behaviour. `src/mistakes.rs` says what the storm must catch.
 mod run;
 
 fn weather<const ONE: bool>(seed: u64) {

@@ -1,18 +1,22 @@
-//! A second personality, with three calls: write a line, exit, and start a program. It shows that
-//! nothing in the core belongs to Linux.
+//! A second personality, with four calls: write a line, exit, start a program, and pass a token. It shows
+//! that nothing in the core belongs to Linux.
+#[cfg(not(target_os = "none"))]
 use crate::fake_cpu::FakeRegs;
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserRegs, UserVa, VaRange};
 use carrick_kernel::*;
 use carrick_mem::*;
-use carrick_sync::{Alerts, At, Drain, Ended, Top, Until};
+use carrick_sync::{Alerts, At, Drain, Ended, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{End, How, PersonalityName, Racy, StartError};
-use std::fmt::Write;
+use core::fmt::Write;
 
-pub const TOY: PersonalityName = PersonalityName::new("toy");
+pub const TOY: PersonalityName = PersonalityName::of(b"toy");
 
 pub const WRITE_LINE: u64 = 1;
 pub const EXIT: u64 = 2;
 pub const START: u64 = 3;
+/// Takes nothing. Waits for the token, hands it on, and answers with how often that has been done in all, this
+/// time included. Whoever did so last has to let somebody else go first.
+pub const PASS: u64 = 4;
 /// Bytes in a toy program. They cross the kernel's stack, which is small.
 pub const MAX_CODE: usize = 256;
 
@@ -21,6 +25,25 @@ pub trait ToyRegs: UserRegs {
     fn call(&self) -> [u64; 3];
     fn answer(&mut self, value: u64);
 }
+#[cfg(any(target_arch = "x86_64", not(target_os = "none")))]
+impl ToyRegs for carrick_cpu_x86::Regs {
+    fn call(&self) -> [u64; 3] {
+        [self.rax, self.rdi, self.rsi]
+    }
+    fn answer(&mut self, value: u64) {
+        self.rax = value
+    }
+}
+#[cfg(any(target_arch = "aarch64", not(target_os = "none")))]
+impl ToyRegs for carrick_cpu_arm64::Regs {
+    fn call(&self) -> [u64; 3] {
+        [self.general[8], self.general[0], self.general[1]]
+    }
+    fn answer(&mut self, value: u64) {
+        self.general[0] = value
+    }
+}
+#[cfg(not(target_os = "none"))]
 impl ToyRegs for FakeRegs {
     fn call(&self) -> [u64; 3] {
         self.call
@@ -76,18 +99,43 @@ impl From<StreamEnd> for Early {
 pub struct Toy<S: Sys> {
     threads: Pool<ToyThread<S>>,
     processes: Pool<ToyProcess<S>>,
+    token: Gate<Token, ObjectL, S>,
+    passed: fn(),
 }
 impl<S: Sys> Toy<S> {
-    pub fn new() -> Self {
+    /// Calls `passed` each time that somebody has handed the token on.
+    pub fn new(passed: fn()) -> Self {
         Toy {
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
+            token: Gate::new(Token::default()),
+            passed,
         }
     }
 }
-impl<S: Sys> Default for Toy<S> {
-    fn default() -> Self {
-        Self::new()
+
+#[derive(Default)]
+struct Token {
+    /// How often it has been handed on.
+    passes: u64,
+    /// The thread that did so last. 0 is none.
+    last: u64,
+    /// How many threads there ever were. Each has its number from here.
+    threads: u64,
+}
+impl State for Token {
+    /// The number of the thread that wants it.
+    type Want = u64;
+    type Got = u64;
+    const NAME: &'static str = "the toy's token";
+    fn ready(&self, who: &u64) -> bool {
+        self.last != *who
+    }
+    /// Whoever gets it has handed it on at once.
+    fn take(&mut self, who: &u64) -> u64 {
+        self.last = *who;
+        self.passes += 1;
+        self.passes
     }
 }
 impl<S: Sys> Personality<S> for Toy<S>
@@ -109,10 +157,16 @@ where
                 stdio: what.stdio.clone(),
             },
         )?;
+        let number = self.token.with(at, |token, _| {
+            token.threads += 1;
+            token.threads
+        });
         let thread = Ref::new(
             at,
             &self.threads,
             ToyThread {
+                toy: self,
+                number,
                 process: process.clone(),
             },
         )?;
@@ -121,58 +175,61 @@ where
             thread: as_dyn!(thread, dyn ThreadRole<S>),
         })
     }
-    /// The payload is code, which runs from its first byte.
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        let space = &cx.space;
-        let mut page = || {
-            let rights = Rights {
-                write: true,
-                execute: false,
-            };
-            let m = NewMapping {
-                at: None,
-                pages: Pages(1),
-                rights,
-                what: Mapped::Private(None),
-            };
-            space
-                .map(&mut cx.at, &cx.me, m)
-                .or(Err(StartError::NoMemory))
-        };
-        let (code, stack) = (page()?, page()?);
-
-        let mut copy = [0; MAX_CODE];
-        let copy = copy
-            .get_mut(..what.payload.len())
-            .ok_or(StartError::BadProgram)?;
-        copy.copy_from_slice(&what.payload);
-        let to = UserRange::new(code.get(), copy.len()).ok_or(StartError::BadProgram)?;
-        Transfer::new(space, to)
-            .put(&mut cx.at, &cx.me, &Racy::of(copy))
-            .or(Err(StartError::Killed))?;
-        let run = Some(Rights {
-            write: false,
-            execute: true,
-        });
-        space
-            .protect(
-                &mut cx.at,
-                &cx.me,
-                VaRange {
-                    start: code,
-                    pages: Pages(1),
-                },
-                run,
-            )
-            .or(Err(StartError::NoMemory))?;
-
-        let top = UserVa::new(stack.get() + PAGE as u64).ok_or(StartError::BadProgram)?;
-        *cx.regs() = UserRegs::start(code, top);
-        Ok(())
+        load_code(cx, &what.payload)
     }
+}
+/// Maps a page with `code` and one for a stack, and has the program begin with the first byte.
+pub fn load_code<S: Sys>(cx: &mut Cx<'_, S>, code: &[u8]) -> Result<(), StartError> {
+    let space = &cx.space;
+    let mut page = || {
+        let rights = Rights {
+            write: true,
+            execute: false,
+        };
+        let m = NewMapping {
+            at: None,
+            pages: Pages(1),
+            rights,
+            what: Mapped::Private(None),
+        };
+        space
+            .map(&mut cx.at, &cx.me, m)
+            .or(Err(StartError::NoMemory))
+    };
+    let (start, stack) = (page()?, page()?);
+
+    let mut copy = [0; MAX_CODE];
+    let copy = copy.get_mut(..code.len()).ok_or(StartError::BadProgram)?;
+    copy.copy_from_slice(code);
+    let to = UserRange::new(start.get(), copy.len()).ok_or(StartError::BadProgram)?;
+    Transfer::new(space, to)
+        .put(&mut cx.at, &cx.me, &Racy::of(copy))
+        .or(Err(StartError::Killed))?;
+    let run = Some(Rights {
+        write: false,
+        execute: true,
+    });
+    space
+        .protect(
+            &mut cx.at,
+            &cx.me,
+            VaRange {
+                start,
+                pages: Pages(1),
+            },
+            run,
+        )
+        .or(Err(StartError::NoMemory))?;
+
+    let top = UserVa::new(stack.get() + PAGE as u64).ok_or(StartError::BadProgram)?;
+    *cx.regs() = UserRegs::start(start, top);
+    Ok(())
 }
 
 struct ToyThread<S: Sys> {
+    toy: &'static Toy<S>,
+    number: u64,
     process: Ref<ToyProcess<S>>,
 }
 impl<S: Sys> Pooled for ToyThread<S> {
@@ -187,6 +244,12 @@ impl<S: Sys> ToyThread<S> {
             done += out.write(&mut cx.at, &cx.me, &mut from, Until::default())?;
         }
         Ok(done as u64)
+    }
+    fn pass(&self, cx: &mut Cx<'_, S>) -> Result<u64, Early> {
+        let token = &self.toy.token;
+        let passes = token.wait(&mut cx.at, &cx.me, self.number, Until::default())?;
+        (self.toy.passed)();
+        Ok(passes)
     }
     /// The program is code in the caller's memory. Returns its exit code once it has ended.
     fn start(&self, cx: &mut Cx<'_, S>, program: UserRange) -> Result<u64, Early> {
@@ -228,6 +291,7 @@ where
                 });
             }
             START => range.and_then(|program| self.start(cx, program)),
+            PASS => self.pass(cx),
             _ => Err(Early::Refused(Refusal::NoSuchCall)),
         };
         match answer {

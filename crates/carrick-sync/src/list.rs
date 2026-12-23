@@ -3,6 +3,7 @@
 use crate::{
     At, AtomPtr, Drain, Gate, Node, Platform, Slot, Spin, State, Waits, Word, check, must,
     word::{Look, Source},
+    wrong,
 };
 use core::{
     fmt,

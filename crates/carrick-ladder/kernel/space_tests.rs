@@ -15,6 +15,7 @@ use core::{
     sync::atomic::{
         AtomicPtr, AtomicU32, AtomicU64,
         Ordering::{Acquire, Relaxed, Release, SeqCst},
+        fence,
     },
 };
 
@@ -204,6 +205,10 @@ fn use_until_the_end(cx: &mut Cx, space: &Space, places: [u64; 2], reads: bool) 
         } else {
             put(cx, space, at, &mut [1; 8]).is_ok()
         };
+        // The step was the same all the time that we used the page, or this look says nothing. Without the
+        // fence a CPU may look before it knows whether the write above is allowed. If the first CPU gives the
+        // right back in between, a good write looks like one that came too late. An EPYC 9V45 does that (#4498).
+        fence(SeqCst);
         if STEP.load(SeqCst) != step {
             continue;
         }
@@ -277,7 +282,11 @@ fn flush_once(cx: &mut Cx, pages: usize) {
             let runs = trap != (Trap::PageFault { va: va(at), access });
             let may = |right: fn(Rights) -> bool| to.is_some_and(right);
             let may = (to.is_some(), may(|to| to.write), may(|to| to.execute));
-            assert_eq!((reads, writes, runs), may, "page {page}, with {to:?}");
+            assert_eq!(
+                (reads, writes, runs),
+                may,
+                "the CPU does otherwise in page {page}, with {to:?}"
+            );
         }
     }
 }

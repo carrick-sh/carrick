@@ -1,5 +1,6 @@
 //! The tests of `kernel/rows.rs`. The machine's first thread runs each, and launches the programs that it
-//! needs. No program ever leaves `load`: there it has a thread, a process and an empty space.
+//! needs. Those of the toy are machine code, from `programs/`. Those of this file's own personality do most
+//! things in `load`, where a program has a thread, a process and an empty space.
 use carrick_arch::{Arch, CpuId, Frame, HaltCode, KernelStack, PAGE};
 use carrick_bare::Shared;
 #[cfg(target_arch = "aarch64")]
@@ -10,11 +11,15 @@ use carrick_kernel::{
     AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kinds, LastOut, Launch, Personality, Process,
     ProcessRole, Real, Roles, StallReport, ThreadRole, Trouble, drain_here, panicked, run_with,
 };
-use carrick_ladder::{kernels::ROWS, one_each::Cpu};
+use carrick_ladder::{
+    kernels::ROWS,
+    one_each::Cpu,
+    toy::{TOY, Toy, load_code},
+};
 use carrick_mem::{Array, Bytes, Counted, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{
-    Alerts, At, Clock, Current, Drain, Ended, Gate, Node, ObjectL, Observer, Platform, State,
-    Ticks, TimerL, Top, Until,
+    Alerts, At, Clock, Current, Drain, Ended, Gate, Law, Level, Locked, Node, ObjectL, Observer,
+    Platform, State, Ticks, TimerL, Top, Until,
 };
 use carrick_wire::{
     BootRecord, Count, Cursor, ElfNote, End, How, PersonalityName, StartError, TraceRing, bytes_of,
@@ -31,6 +36,20 @@ use core::{
 
 type Machine = Real<Cpu>;
 
+/// The machine code of one of the ladder's programs.
+#[cfg(target_arch = "x86_64")]
+macro_rules! toy {
+    ($name:literal) => {
+        include_bytes!(concat!("../programs/", $name, ".x86_64.bin")) as &[u8]
+    };
+}
+#[cfg(target_arch = "aarch64")]
+macro_rules! toy {
+    ($name:literal) => {
+        include_bytes!(concat!("../programs/", $name, ".aarch64.bin")) as &[u8]
+    };
+}
+
 static RECORD: AtomicPtr<BootRecord> = AtomicPtr::new(null_mut());
 fn record() -> &'static BootRecord {
     // SAFETY: `kernel_main` stored it first of all, and nobody writes to it.
@@ -44,7 +63,8 @@ fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
 fn add(kinds: &mut Kinds<Machine>, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
     let turn = Machine::memory().keep(at, Gate::new(Turn(0)))?;
     TURN.store(ptr::from_ref(turn).cast_mut(), Relaxed);
-    kinds.add(at, Rows::new())
+    kinds.add(at, Rows::new())?;
+    kinds.add(at, Toy::new(round_done))
 }
 /// Programs take turns through this, and the first thread too.
 static TURN: AtomicPtr<Gate<Turn, ObjectL, Machine>> = AtomicPtr::new(null_mut());
@@ -52,6 +72,8 @@ fn turn() -> &'static Gate<Turn, ObjectL, Machine> {
     // SAFETY: `add` stored it before there was a thread, and it stays.
     unsafe { &*TURN.load(Relaxed) }
 }
+/// The stack of the row's own thread.
+const OURS: u64 = 1;
 /// The first thread's own number there. Programs are 0 and 1.
 const FIRST: u32 = 2;
 #[panic_handler]
@@ -60,9 +82,9 @@ fn panic(info: &PanicInfo<'_>) -> ! {
 }
 #[used]
 #[unsafe(link_section = ".note.carrick")]
-static NOTE: ElfNote = note([ROW, NOBODY, NOBODY, NOBODY]);
-const ROW: PersonalityName = PersonalityName::new("row");
-const NOBODY: PersonalityName = PersonalityName::new("");
+static NOTE: ElfNote = note([ROW, TOY, NOBODY, NOBODY]);
+const ROW: PersonalityName = PersonalityName::of(b"row");
+const NOBODY: PersonalityName = PersonalityName::of(b"");
 
 fn shared() -> &'static Shared {
     let page = Frame(Shared::at(record()).0 / PAGE as u64);
@@ -71,6 +93,9 @@ fn shared() -> &'static Shared {
 }
 fn rounds() -> u32 {
     shared().rounds.load(Relaxed)
+}
+fn rounds_done() -> u32 {
+    shared().out[0].load(Relaxed) as u32
 }
 /// One more round for whichever CPU this is.
 fn round_done() {
@@ -90,11 +115,17 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
         "two_threads_pass_a_token" => row.two_threads_pass_a_token(),
         "a_load_that_fails_ends_the_process" => row.a_load_that_fails_ends_the_process(),
         "a_launch_without_memory" => row.a_launch_without_memory(),
+        "a_process_ends_in_order" => row.a_process_ends_in_order(),
         "a_panic_is_recorded" => row.together([Does::Panic, Does::End(StartError::BadProgram)]),
         "nothing_is_left_after_a_program" => row.nothing_is_left_after_a_program(),
         "an_idle_cpu_keeps_no_space" => row.an_idle_cpu_keeps_no_space(),
         "a_wait_ends_in_time_on_an_idle_cpu" => row.a_wait_ends_in_time_on_an_idle_cpu(),
         "an_earlier_time_moves_the_alarm" => row.an_earlier_time_moves_the_alarm(),
+        "two_programs_pass_a_token" => row.two_programs_pass_a_token(),
+        "a_fault_ends_only_its_program" => row.a_fault_ends_only_its_program(),
+        "a_program_keeps_its_registers" => row.a_program_keeps_its_registers(),
+        "a_deadline_passes_while_a_program_runs" => row.a_deadline_passes_while_a_program_runs(),
+        "a_call_sets_a_time" => row.a_call_sets_a_time(),
         other => panic!("{other} isn't in this kernel file"),
     }
     OVER.store(true, Release);
@@ -141,20 +172,31 @@ struct Row<'a, 'b, 'c> {
 }
 impl Row<'_, '_, '_> {
     fn launch(&mut self, does: Does) -> Ref<Process<Machine>> {
-        let new = self.try_to_launch(ROW, does);
+        let new = self.try_to_launch(ROW, bytes_of(&does.words()));
         new.unwrap_or_else(|why| panic!("no {does:?}: {why:?}"))
     }
     fn try_to_launch(
         &mut self,
         personality: PersonalityName,
-        does: Does,
+        payload: &[u8],
     ) -> Result<Ref<Process<Machine>>, StartError> {
         let what = Launch {
             personality,
-            payload: Bytes::new(self.at, bytes_of(&does.words()))?,
+            payload: Bytes::new(self.at, payload)?,
             stdio: [None, None, None],
         };
         self.kernel.launch(self.at, what)
+    }
+    /// Launches toy programs, and says how each has ended.
+    fn toys<const N: usize>(&mut self, all: [&[u8]; N]) -> [End; N] {
+        let all = all.map(|code| self.try_to_launch(TOY, code).expect("a toy program"));
+        // One that isn't there never passes the token on, and the others would wait for ever.
+        for process in &all {
+            let loaded = process.loaded(self.at, self.me, Until::default());
+            let loaded = loaded.expect("nobody kills the first thread");
+            loaded.expect("a toy program");
+        }
+        all.map(|process| self.end_of(&process))
     }
     fn end_of(&mut self, process: &Process<Machine>) -> End {
         let end = process.closed(self.at, self.me, Until::default());
@@ -192,68 +234,97 @@ impl Row<'_, '_, '_> {
                 assert_eq!(loaded.expect("nobody kills the first thread"), Err(why));
                 assert_eq!(self.end_of(&process), End { how, code: 0 });
             }
-            let nobody = self.try_to_launch(NOBODY, Does::Meet);
+            let nobody = self.try_to_launch(NOBODY, &[]);
             assert_eq!(nobody.err(), Some(StartError::NoPersonality));
             round_done();
         }
     }
-    /// It fails at one place after another, and `quiet` sees whether it has left anything behind.
+    /// It fails at each place where it can, and `quiet` sees whether it has left anything behind.
     fn a_launch_without_memory(&mut self) {
-        self.wait_until_alone();
-        let memory = Machine::memory();
-        // Spare ones too, or it would never fail at the stack, which comes last.
-        let mut stacks = Array::<KernelStack, Machine>::new();
-        stacks.reserve(self.at, 64).expect("room for the stacks");
-        while stacks.len() < 64 {
-            let stack = memory.stacks.take(self.at).expect("a stack");
-            stacks.push(stack).expect("room");
+        self.wait_for_stacks(OURS);
+        let mut all = Hoard::new(self.at);
+        // A frame for its space, one for each page of its stack, and one for the table that maps those.
+        let frames = 1 + KernelStack::PAGES + 1;
+        for few in 0..frames {
+            all.leave(self.at, few, 0, None);
+            let failed = self.launch_or_fail();
+            assert!(failed.is_some(), "with {few} frames it doesn't fail");
         }
-        let mut frames = Array::<Counted<Machine>, Machine>::new();
-        let all = (record().ram_len / PAGE as u64) as usize;
-        frames.reserve(self.at, all).expect("room for the frames");
-        // The processes that we have let go of end here, and spare tables for the stacks come back.
-        self.drain();
-        while let Ok(frame) = memory.frames.take(self.at) {
-            frames.push(frame).ok().expect("no more than there are");
-        }
-        let mut failed = 0;
-        let process = loop {
-            match self.try_to_launch(ROW, Does::End(StartError::BadProgram)) {
-                Ok(process) => break process,
-                Err(why) => assert_eq!(why, StartError::NoMemory),
+        all.leave(self.at, frames, 0, None);
+        assert_eq!(self.launch_or_fail(), None, "it needs no more");
+
+        // The rest are pieces of the heap, of any size. One that is missing isn't missed if there is a frame
+        // to cut. The space takes the only one. The stack comes last, and there is a spare one.
+        let mut places = 0;
+        for frames in [0, 1] {
+            for size in 0..Hoard::SIZES {
+                for few in 0..Hoard::ENOUGH {
+                    all.leave(self.at, frames, 1, Some((size, few)));
+                    places |= self.launch_or_fail().map_or(0, |place| 1 << place);
+                }
             }
-            failed += 1;
-            frames.pop().expect("a program doesn't need them all");
-            self.drain();
-        };
-        // For its space, for each page of its stack, and for the table that maps those.
-        assert_eq!(
-            failed,
-            1 + KernelStack::PAGES + 1,
-            "so many launches failed"
-        );
-        self.end_of(&process);
-        while let Some(stack) = stacks.pop() {
-            memory.stacks.give(&mut self.at.lend(), stack)
         }
+        // Its payload, both roles, the space's frame and the space, the process and the thread.
+        assert_eq!(places, 0b111_1111, "a launch has failed at these places");
+        all.give_back(self.at);
         round_done()
     }
-    /// Without sleeping. A process can be closed a moment before its thread has left its stack.
-    fn wait_until_alone(&self) {
-        while left(Count::StackOut, Count::StackBack) > 1 {
+    /// If it fails, says at which place: how much the launch had got by then.
+    fn launch_or_fail(&mut self) -> Option<u64> {
+        let stacks = left(Count::StackOut, Count::StackBack);
+        let got = || total(Count::ObjectMade) + total(Count::FrameOut);
+        let before = got();
+        let does = Does::End(StartError::BadProgram).words();
+        let Ok(payload) = Bytes::new(self.at, bytes_of(&does)) else {
+            return Some(0);
+        };
+        let what = Launch {
+            personality: ROW,
+            payload,
+            stdio: [None, None, None],
+        };
+        match self.kernel.launch(self.at, what) {
+            Ok(process) => {
+                self.end_of(&process);
+                self.wait_for_stacks(stacks);
+                None
+            }
+            Err(why) => {
+                assert_eq!(why, StartError::NoMemory);
+                Some(1 + got() - before)
+            }
+        }
+    }
+    /// Each step takes note, and the slow ones wait a little before that. So if anybody could see the process
+    /// closed too early, we do: the other CPU has woken us by then.
+    fn a_process_ends_in_order(&mut self) {
+        for _ in 0..rounds() {
+            let process = self.launch(Does::EndInOrder);
+            self.end_of(&process);
+            let steps = ENDED.swap(0, Acquire);
+            assert_eq!(steps, 1234, "it was closed after these steps");
+            round_done()
+        }
+    }
+    /// Until no more than these are out, without sleeping. A process can be closed a moment before its thread
+    /// has left its stack.
+    fn wait_for_stacks(&self, out: u64) {
+        while left(Count::StackOut, Count::StackBack) > out {
             spin_loop()
         }
     }
-    fn drain(&mut self) {
-        drain_here::<Machine>(&mut self.at.lend())
-    }
     fn nothing_is_left_after_a_program(&mut self) {
-        for _ in 0..rounds() {
-            self.together([
-                Does::Pass(0, 3),
-                Does::Pass(1, 3),
-                Does::End(StartError::NoMemory),
-            ]);
+        for n in 0..rounds() {
+            // By turns, or a kernel that never gives a stack back would run out of memory before the end.
+            if n % 2 == 0 {
+                self.together([
+                    Does::Pass(0, 3),
+                    Does::Pass(1, 3),
+                    Does::End(StartError::NoMemory),
+                ]);
+            } else {
+                self.toys([toy!("toy_keeps"), toy!("toy_lost"), toy!("toy_keeps")]);
+            }
             round_done();
         }
     }
@@ -268,7 +339,7 @@ impl Row<'_, '_, '_> {
             let slept_here = SLEPT_ON.load(Relaxed) == Cpu::cpu().id.0;
             turn().with(self.at, |turn, _| turn.0 = 0);
             if slept_here {
-                self.wait_until_alone();
+                self.wait_for_stacks(OURS);
                 return round_done();
             }
             self.end_of(&process);
@@ -341,12 +412,89 @@ impl Row<'_, '_, '_> {
         let bell = Ref::new(self.at, bells.expect("room"), Bell { node, gives_turn });
         bell.expect("room for a bell")
     }
+
+    fn two_programs_pass_a_token(&mut self) {
+        let ends = self.toys([toy!("toy_token"); 2]);
+        assert_eq!(ends, [WELL; 2], "how the programs left");
+    }
+    /// The other two pass a token all the while.
+    fn a_fault_ends_only_its_program(&mut self) {
+        while rounds_done() < rounds() {
+            let ends = self.toys([
+                toy!("toy_keeps"),
+                toy!("toy_lost"),
+                toy!("toy_undefined"),
+                toy!("toy_keeps"),
+            ]);
+            assert_eq!(
+                ends,
+                [WELL, FAULTED, FAULTED, WELL],
+                "how the programs left"
+            );
+        }
+    }
+    fn a_program_keeps_its_registers(&mut self) {
+        while rounds_done() < rounds() {
+            let ends = self.toys([toy!("toy_keeps"); 2]);
+            for left in ends {
+                assert_eq!(left, WELL, "a program doesn't find what it has left");
+            }
+        }
+    }
+    /// We sleep until some time, and our CPU takes a program meanwhile, which goes on until we're back. So
+    /// nobody but that program's own thread could hear the alarm. And that rings too early at first.
+    fn a_deadline_passes_while_a_program_runs(&mut self) {
+        let mut latest = 0;
+        for _ in 0..rounds() {
+            loop {
+                shared().out[1].fetch_add(1, Relaxed);
+                RUNS_ON.store(NOWHERE, Relaxed);
+                let process = self.launch(Does::Calls);
+                let here = Cpu::cpu().id.0;
+                let deadline = Ticks(Cpu::now().0 + record().counter_hz / 2_000);
+                self.sleep_until(deadline);
+                let late = late(deadline);
+                let there = RUNS_ON.load(Relaxed);
+                turn().with(self.at, |turn, _| turn.0 = 0);
+                assert_eq!(self.end_of(&process), WELL);
+                turn().with(self.at, |turn, _| turn.0 = FIRST);
+                // Otherwise the other CPU has taken it, and ours was idle.
+                if there == here {
+                    latest = latest.max(late);
+                    break;
+                }
+            }
+            round_done();
+        }
+        shared().out[4].store(latest * 1_000_000 / record().counter_hz, Relaxed);
+    }
+    /// A program's first call has an object wait for a time, and the program computes until long after that.
+    fn a_call_sets_a_time(&mut self) {
+        for n in 0..rounds() {
+            RANG.store(false, Relaxed);
+            HAS_SET.store(false, Relaxed);
+            let process = self.launch(Does::SetsATime(n % 3));
+            assert_eq!(self.end_of(&process), WELL);
+            round_done();
+        }
+    }
 }
+const WELL: End = End {
+    how: How::Exited,
+    code: 0,
+};
+const FAULTED: End = End {
+    how: How::Faulted,
+    code: 0,
+};
 fn late(deadline: Ticks) -> u64 {
     let now = Cpu::now();
     assert!(now >= deadline, "too early");
     now.0 - deadline.0
 }
+/// Whether a program of [`Does::SetsATime`] has made its first call, and whether its bell has rung.
+static HAS_SET: AtomicBool = AtomicBool::new(false);
+static RANG: AtomicBool = AtomicBool::new(false);
 /// An object that waits for a time. Then it may give the first thread its turn.
 struct Bell {
     node: Node<Clock, TimerL, Machine>,
@@ -355,6 +503,7 @@ struct Bell {
 impl Observer<Clock> for Bell {
     type Ref = Ref<Bell>;
     fn granted(bell: &Ref<Bell>, at: &mut At<'_, Drain>, (): ()) {
+        RANG.store(true, Relaxed);
         if bell.gives_turn {
             turn().with(at, |turn, _| turn.0 = FIRST)
         }
@@ -362,6 +511,75 @@ impl Observer<Clock> for Bell {
 }
 impl Pooled for Bell {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+
+/// Memory that a row has taken, so that nobody else gets it.
+struct Hoard {
+    frames: Array<Counted<Machine>, Machine>,
+    stacks: Array<KernelStack, Machine>,
+    /// Pieces of the heap, 64 bytes long, 128, and so on up to a page.
+    pieces: [Array<Bytes<Machine>, Machine>; Hoard::SIZES],
+}
+impl Hoard {
+    const SIZES: usize = 7;
+    /// More pieces than a launch needs of any size.
+    const ENOUGH: usize = 8;
+    fn new(at: &mut At<'_, Top>) -> Hoard {
+        let mut all = Hoard {
+            frames: Array::new(),
+            stacks: Array::new(),
+            pieces: [const { Array::new() }; Hoard::SIZES],
+        };
+        let frames = (record().ram_len / PAGE as u64) as usize;
+        all.frames.reserve(at, frames).expect("room for the frames");
+        all.stacks.reserve(at, 64).expect("room for the stacks");
+        for pieces in &mut all.pieces {
+            pieces.reserve(at, 1_024).expect("room for the pieces")
+        }
+        all
+    }
+    /// Takes all that there is, and then leaves just so much: these frames, these stacks, and enough pieces of
+    /// all sizes but one.
+    fn leave(
+        &mut self,
+        at: &mut At<'_, Top>,
+        frames: usize,
+        stacks: usize,
+        short: Option<(usize, usize)>,
+    ) {
+        static ZEROS: [u8; PAGE] = [0; PAGE];
+        let memory = Machine::memory();
+        drain_here::<Machine>(&mut at.lend());
+        while let Ok(frame) = memory.frames.take(at) {
+            self.frames
+                .push(frame)
+                .ok()
+                .expect("no more than there are")
+        }
+        // Without a frame, nobody can make a new stack or a new piece.
+        while let Ok(stack) = memory.stacks.take(at) {
+            self.stacks.push(stack).expect("room")
+        }
+        for (size, pieces) in self.pieces.iter_mut().enumerate() {
+            while let Ok(piece) = Bytes::new(at, &ZEROS[..64 << size]) {
+                pieces.push(piece).ok().expect("room")
+            }
+            let few = short.filter(|short| short.0 == size);
+            (0..few.map_or(Hoard::ENOUGH, |short| short.1)).for_each(|_| drop(pieces.pop()))
+        }
+        (0..frames).for_each(|_| drop(self.frames.pop().expect("a frame")));
+        for _ in 0..stacks {
+            memory
+                .stacks
+                .give(&mut at.lend(), self.stacks.pop().expect("a stack"))
+        }
+        drain_here::<Machine>(&mut at.lend())
+    }
+    fn give_back(mut self, at: &mut At<'_, Top>) {
+        while let Some(stack) = self.stacks.pop() {
+            Machine::memory().stacks.give(&mut at.lend(), stack)
+        }
+    }
 }
 
 /// What a program does. It's all that its payload says.
@@ -376,6 +594,13 @@ enum Does {
     SleepOnce,
     End(StartError),
     Panic,
+    /// It ends, and each of its roles drops a [`Mark`] as it does.
+    EndInOrder,
+    /// Loads a program that makes calls, and nothing else, until it is program 0's turn.
+    Calls,
+    /// Loads a program that computes for a long time between two calls. The first has an object wait for a
+    /// time: half a millisecond from now (2), now (1), or one so long ago that only an errand is left (0).
+    SetsATime(u32),
 }
 impl Does {
     fn words(self) -> [u32; 3] {
@@ -386,6 +611,9 @@ impl Does {
             Does::SleepOnce => [3, 0, 0],
             Does::End(why) => [4, why as u32, 0],
             Does::Panic => [5, 0, 0],
+            Does::Calls => [6, 0, 0],
+            Does::EndInOrder => [7, 0, 0],
+            Does::SetsATime(when) => [8, when, 0],
         }
     }
     fn read(payload: &[u8]) -> Does {
@@ -401,6 +629,9 @@ impl Does {
             Some([4, BAD_PROGRAM, _]) => Does::End(StartError::BadProgram),
             Some([4, KILLED, _]) => Does::End(StartError::Killed),
             Some([5, ..]) => Does::Panic,
+            Some([6, ..]) => Does::Calls,
+            Some([7, ..]) => Does::EndInOrder,
+            Some([8, when, _]) => Does::SetsATime(when),
             what => panic!("no row launches {what:?}"),
         }
     }
@@ -441,11 +672,35 @@ fn loiter(steps: i32) {
 
 /// The CPU where a program last did [`Does::SleepOnce`].
 static SLEPT_ON: AtomicU32 = AtomicU32::new(0);
+/// The CPU where a program of [`Does::Calls`] was last heard of.
+static RUNS_ON: AtomicU32 = AtomicU32::new(NOWHERE);
+const NOWHERE: u32 = u32::MAX;
+
+/// The steps of a program's end so far, a digit for each: its thread's role ends (1), then what that has dropped
+/// (2), its process's role (3), and what that has dropped (4). A 9 means that the space is still there.
+static ENDED: AtomicU32 = AtomicU32::new(0);
+fn note_step(step: u32) {
+    ENDED.store(ENDED.load(Relaxed) * 10 + step, Release)
+}
+/// Far longer than it takes to wake a CPU.
+const LONG: i32 = 50_000;
+/// It says when it ends.
+struct Mark(u32);
+impl Pooled for Mark {
+    fn last(&mut self, _: &mut At<'_, Drain>) {
+        if self.0 == 4 {
+            loiter(LONG)
+        }
+        note_step(self.0)
+    }
+}
 
 struct Rows {
     met: AtomicU32,
     threads: Pool<Role>,
     processes: Pool<Role>,
+    marks: Pool<Mark>,
+    bells: Pool<Bell>,
 }
 impl Rows {
     fn new() -> Rows {
@@ -453,7 +708,22 @@ impl Rows {
             met: AtomicU32::new(0),
             threads: Pool::new::<Machine>(),
             processes: Pool::new::<Machine>(),
+            marks: Pool::new::<Machine>(),
+            bells: Pool::new::<Machine>(),
         }
+    }
+    fn role(&'static self, at: &mut At<'_, Top>, does: Does, step: u32) -> Result<Role, NoMemory> {
+        let marked = matches!(does, Does::EndInOrder);
+        let mark = marked.then(|| Ref::new(at, &self.marks, Mark(step)));
+        let bell = if let Does::SetsATime(when) = does {
+            let (node, gives_turn) = (Node::new(), false);
+            let bell = Ref::new(at, &self.bells, Bell { node, gives_turn })?;
+            Some((bell, when))
+        } else {
+            None
+        };
+        let keeps = Locked::new(Keeps(mark.transpose()?));
+        Ok(Role { keeps, bell })
     }
     fn meet(&self) {
         let n = self.met.fetch_add(1, AcqRel);
@@ -507,16 +777,18 @@ impl Personality<Machine> for Rows {
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
-        _: &Launch<Machine>,
+        what: &Launch<Machine>,
     ) -> Result<Roles<Machine>, StartError> {
-        let process = Ref::new(at, &self.processes, Role)?;
-        let thread = Ref::new(at, &self.threads, Role)?;
+        let does = Does::read(&what.payload);
+        let (process, thread) = (self.role(at, does, 4)?, self.role(at, does, 2)?);
+        let process = Ref::new(at, &self.processes, process)?;
+        let thread = Ref::new(at, &self.threads, thread)?;
         Ok(Roles {
             process: as_dyn!(process, dyn ProcessRole<Machine>),
             thread: as_dyn!(thread, dyn ThreadRole<Machine>),
         })
     }
-    /// A program that is done says that it never loaded, because T4a has no other end.
+    /// A program that has done all it does here says that it never loaded.
     fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
         match Does::read(&what.payload) {
             Does::Meet => self.meet(),
@@ -525,18 +797,62 @@ impl Personality<Machine> for Rows {
             Does::SleepOnce => self.sleep_once(cx)?,
             Does::End(why) => return Err(why),
             Does::Panic => panic!("a program's thread gives up"),
+            Does::EndInOrder => {}
+            Does::Calls => return load_code(cx, toy!("toy_calls")),
+            Does::SetsATime(_) => return load_code(cx, toy!("toy_computes")),
         }
         Err(StartError::BadProgram)
     }
 }
 /// Nobody asks it anything.
-struct Role;
+struct Role {
+    keeps: Locked<Keeps, ObjectL, Machine>,
+    /// For [`Does::SetsATime`].
+    bell: Option<(Ref<Bell>, u32)>,
+}
+struct Keeps(Option<Ref<Mark>>);
+impl Law for Keeps {
+    /// Nothing waits for it.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl Role {
+    fn mark(&self, at: &mut At<'_, Drain>) -> Option<Ref<Mark>> {
+        self.keeps.with(at, |keeps, _| keeps.0.take())
+    }
+}
+impl Role {
+    fn set_a_time(&self, cx: &mut Cx<'_, Machine>, bell: &Ref<Bell>, when: u32) {
+        if HAS_SET.swap(true, Relaxed) {
+            // It has computed for far longer than that.
+            assert!(
+                RANG.load(Relaxed),
+                "a call's time has long passed, and nobody has heard it: {when}"
+            );
+            return cx.end_process(WELL);
+        }
+        let due = match when {
+            0 => 0,
+            1 => Cpu::now().0,
+            _ => Cpu::now().0 + record().counter_hz / 2_000,
+        };
+        Machine::clock().enrol(&mut cx.at, bell, |bell: &Bell| &bell.node, Ticks(due));
+    }
+}
 impl Pooled for Role {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl ThreadRole<Machine> for Role {
-    fn syscall(&self, _: &mut Cx<'_, Machine>, _: u16) {
-        unreachable!()
+    /// Only [`Does::Calls`] and [`Does::SetsATime`] ever make one.
+    fn syscall(&self, cx: &mut Cx<'_, Machine>, _: u16) {
+        if let Some((bell, when)) = &self.bell {
+            return self.set_a_time(cx, bell, *when);
+        }
+        if RUNS_ON.swap(Cpu::cpu().id.0, Relaxed) == NOWHERE {
+            Cpu::alarm(Some(Cpu::now()))
+        }
+        if turn().try_now(&mut cx.at, &0).is_some() {
+            cx.end_process(WELL)
+        }
     }
     fn trouble(&self, _: &mut Cx<'_, Machine>, _: Trouble) {
         unreachable!()
@@ -544,10 +860,26 @@ impl ThreadRole<Machine> for Role {
     fn attention(&self, _: &mut Cx<'_, Machine>, _: Alerts) {
         unreachable!()
     }
-    fn ending(&self, _: &mut Exiting<'_, Machine>) {}
+    fn ending(&self, cx: &mut Exiting<'_, Machine>) {
+        if let Some(mark) = self.mark(&mut cx.at()) {
+            note_step(1);
+            drop(mark)
+        }
+    }
 }
 impl ProcessRole<Machine> for Role {
-    fn ending(&self, _: &mut LastOut<'_, Machine>, _: End) {}
+    fn ending(&self, cx: &mut LastOut<'_, Machine>, _: End) {
+        if let Some(mark) = self.mark(&mut cx.at()) {
+            loiter(LONG);
+            note_step(3);
+            // The space goes here, unless somebody still has it. Nobody else has any frames.
+            drain_here::<Machine>(&mut cx.at());
+            if left(Count::FrameOut, Count::FrameBack) > 0 {
+                note_step(9)
+            }
+            drop(mark)
+        }
+    }
     fn ask(&self, _: &mut At<'_, Top>, _: Ask) {}
     fn oom_weight(&self) -> u8 {
         1
