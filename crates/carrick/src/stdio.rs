@@ -340,6 +340,9 @@ mod tests {
         };
         assert!(there < MUCH as u64, "a pipe that holds {there} bytes");
         lending.send(&file, 1, b"it waits");
+        // Time enough for a wrong answer. A right one never comes before somebody reads.
+        let early = lending.kernel.hears_within(Duration::from_millis(200));
+        assert_eq!(early, None, "nobody has read anything");
         drop(file);
         let mut all = vec![0; there as usize + 8];
         reader.read_exact(&mut all).unwrap();

@@ -497,13 +497,20 @@ pub(crate) mod fake {
         }
         /// The next answer: to which slot, how many bytes, and what was wrong.
         pub fn hears(&self) -> (u32, u64, Option<HostError>) {
+            let next = self.hears_within(Duration::from_secs(20));
+            next.expect("nobody answers")
+        }
+        /// If there is one in that time.
+        pub fn hears_within(&self, limit: Duration) -> Option<(u32, u64, Option<HostError>)> {
             let start = Instant::now();
             loop {
                 if let Some(slot) = self.0.rings(CpuId(0)).replies.pop().unwrap() {
                     let Reply { count, error } = self.0.slot(slot).answered().unwrap();
-                    return (slot.0, count, error);
+                    return Some((slot.0, count, error));
                 }
-                assert!(start.elapsed() < Duration::from_secs(20), "nobody answers");
+                if start.elapsed() > limit {
+                    return None;
+                }
                 thread::yield_now();
             }
         }
