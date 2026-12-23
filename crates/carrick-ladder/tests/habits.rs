@@ -12,22 +12,16 @@ use std::{
 
 /// Who is linted, their letter in [`WORDS`], and which examples nobody finds there. `SLICES.md` 1.0c
 /// says why.
-const ROWS: [(&str, char, &[&[&str]]); 7] = [
-    (
-        "tests",
-        'T',
-        &[TESTS_MAY, GUEST_ONLY, KERNEL_ONLY, DOOR_ONLY],
-    ),
-    ("the host", 'H', &[GUEST_ONLY, KERNEL_ONLY, DOOR_ONLY]),
-    ("what an embedder builds", 'E', &[GUEST_ONLY, KERNEL_ONLY]),
-    ("the guest", 'G', &[KERNEL_ONLY, DOOR_ONLY]),
-    (
-        "a CPU leaf",
-        'L',
-        &[&["indexing_slicing"], KERNEL_ONLY, DOOR_ONLY],
-    ),
-    ("whoever has locks for its state", 'K', &[DOOR_ONLY]),
-    ("whoever takes a program's numbers", 'N', &[]),
+#[rustfmt::skip]
+const ROWS: [(&str, char, &[&[&str]]); 8] = [
+    ("tests", 'T', &[TESTS_MAY, MAY_STOP, GUEST_ONLY, KERNEL_ONLY, DOOR_ONLY, LIBRARY_ONLY]),
+    ("the host", 'H', &[MAY_STOP, GUEST_ONLY, KERNEL_ONLY, DOOR_ONLY, LIBRARY_ONLY]),
+    ("what an embedder builds", 'E', &[MAY_STOP, GUEST_ONLY, KERNEL_ONLY, LIBRARY_ONLY]),
+    ("the library itself", 'B', &[GUEST_ONLY, KERNEL_ONLY]),
+    ("the guest", 'G', &[KERNEL_ONLY, DOOR_ONLY, LIBRARY_ONLY]),
+    ("a CPU leaf", 'L', &[&["indexing_slicing"], KERNEL_ONLY, DOOR_ONLY, LIBRARY_ONLY]),
+    ("whoever has locks for its state", 'K', &[DOOR_ONLY, LIBRARY_ONLY]),
+    ("whoever takes a program's numbers", 'N', &[LIBRARY_ONLY]),
 ];
 const TESTS_MAY: &[&str] = &[
     "unwrap_used",
@@ -39,9 +33,9 @@ const TESTS_MAY: &[&str] = &[
     "cast_sign_loss",
     "fn_params_excessive_bools",
 ];
+/// The guest has its own way to stop, and the library none.
+const MAY_STOP: &[&str] = &["panic", "expect_used"];
 const GUEST_ONLY: &[&str] = &[
-    "panic",
-    "expect_used",
     "unreachable",
     "unimplemented",
     "disallowed_macros",
@@ -49,6 +43,7 @@ const GUEST_ONLY: &[&str] = &[
 ];
 const KERNEL_ONLY: &[&str] = &["disallowed_types"];
 const DOOR_ONLY: &[&str] = &["arithmetic_side_effects"];
+const LIBRARY_ONLY: &[&str] = &["exit", "print_stdout", "print_stderr"];
 
 /// What a crate can say in its `Cargo.toml`, as `linted = [..]` under `[package.metadata.carrick]`, and as whom
 /// it is then linted for each of [`TARGETS`]. All are linted as tests, and a crate that is nothing else says
@@ -59,6 +54,7 @@ tests        T  T  T  -   -
 guest-tests  -  -  -  t*  t*
 host         H  -  -  -   -
 embedder     E  E  -  -   -
+library      B  B  -  -   -
 guest        -  -  -  G   G
 kernel       -  -  -  K   K
 leaf         -  -  -  L   L
@@ -215,7 +211,8 @@ fn every_habit_is_caught() {
     }
     // `cargo clippy` without any flags also shows what nobody has written yet.
     let by_hand: Findings = lint("").into_values().flatten().collect();
-    assert_eq!(by_hand, marked(&[GUEST_ONLY, KERNEL_ONLY, DOOR_ONLY], true));
+    let not = [MAY_STOP, GUEST_ONLY, KERNEL_ONLY, DOOR_ONLY, LIBRARY_ONLY];
+    assert_eq!(by_hand, marked(&not, true));
 }
 
 /// Without its `cfg` nobody would lint a planted mistake, and that looks clean too.

@@ -282,7 +282,11 @@ fn flush_once(cx: &mut Cx, pages: usize) {
             let runs = trap != (Trap::PageFault { va: va(at), access });
             let may = |right: fn(Rights) -> bool| to.is_some_and(right);
             let may = (to.is_some(), may(|to| to.write), may(|to| to.execute));
-            assert_eq!((reads, writes, runs), may, "page {page}, with {to:?}");
+            assert_eq!(
+                (reads, writes, runs),
+                may,
+                "the CPU does otherwise in page {page}, with {to:?}"
+            );
         }
     }
 }

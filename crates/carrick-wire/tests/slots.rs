@@ -1,7 +1,7 @@
 //! What crosses the wire: requests, replies, and the rings that carry their numbers.
 //!
-//! The ring is run here on real CPUs, which try only some of the orders that they may. The model that tries
-//! every one is `SLICES.md` 1.3a.
+//! The ring is run here on real CPUs, which try only some of the orders that they may. `src/model.rs` tries
+//! every one.
 use carrick_wire::{
     BadSlot, End, Gpa, HostError, How, JobId, News, Offer, Racy, Reply, Request, SLOTS, SlotId,
     SlotTable, Span, StartError, StreamId, Verb,
@@ -41,14 +41,17 @@ fn table<'a>(memory: &Racy<'a>) -> &'a SlotTable {
 enum May {
     BeAnything,
     BeAnythingButZero,
+    /// At least one byte, and at most 1 MiB.
+    BeALength,
     Be(&'static [u32]),
 }
-use May::{Be, BeAnything, BeAnythingButZero};
+use May::{Be, BeALength, BeAnything, BeAnythingButZero};
 impl May {
     fn be(self, value: u32) -> bool {
         match self {
             BeAnything => true,
             BeAnythingButZero => value != 0,
+            BeALength => (1..=0x10_0000).contains(&value),
             Be(values) => values.contains(&value),
         }
     }
@@ -58,7 +61,7 @@ const SPAN: Span = Span {
     at: Gpa(0x1_0000_2000),
     len: 5,
 };
-const THE_SPAN: [(usize, May); 3] = [(10, BeAnything), (11, BeAnything), (12, BeAnythingButZero)];
+const THE_SPAN: [(usize, May); 3] = [(10, BeAnything), (11, BeAnything), (12, BeALength)];
 const START_ERRORS: May = Be(&[1, 2, 3, 4, 5]);
 const HOWS: May = Be(&[1, 2, 3, 4]);
 
@@ -119,9 +122,17 @@ fn requests() -> Vec<(Request, Vec<(usize, May)>)> {
                 (0, Be(&[6])),
                 (2, BeAnything),
                 (4, Be(&[3])),
-                (6, HOWS),
+                // Only a program that ends itself has a code.
+                (6, Be(&[1, 2])),
                 (8, BeAnything),
             ],
+        ),
+        (
+            report(News::Ended(End {
+                how: How::Killed,
+                code: 0,
+            })),
+            vec![(0, Be(&[6])), (2, BeAnything), (4, Be(&[2, 3])), (6, HOWS)],
         ),
     ]
 }
@@ -138,11 +149,14 @@ fn every_malformed_slot_is_refused() {
     assert_eq!(slot.asked(), Err(BadSlot), "nobody has asked anything yet");
     // An earlier request that used every word.
     pieces.iter().for_each(|piece| piece.store(!0, Relaxed));
-    for (request, uses) in requests() {
+    // `Recv` and `Send` may each have the other's number below, so this says which is whose.
+    let numbers = [1, 2, 3, 4, 5, 6, 6, 6, 6];
+    for ((request, uses), number) in requests().into_iter().zip(numbers) {
         let may = |piece| uses.iter().find(|used| used.0 == piece).map(|used| used.1);
         slot.ask(&request);
         assert_eq!(slot.asked(), Ok(request));
         let written = now();
+        assert_eq!(written[0], number, "{request:?} has another number");
         for (i, value) in written.into_iter().enumerate() {
             let right = may(i).map_or(value == 0, |may| may.be(value));
             assert!(right, "{request:?} has {value:#x} in piece {i}");
@@ -150,7 +164,8 @@ fn every_malformed_slot_is_refused() {
 
         // From the end, where most of the spare ones are.
         for (i, piece) in pieces.into_iter().enumerate().rev() {
-            let some = (0..9).chain((3..32).map(|bit| 1 << bit)).chain([!0]);
+            let some = (0..9).chain((3..32).map(|bit| 1 << bit));
+            let some = some.chain([0x10_0001, !0]);
             for value in some {
                 piece.store(value, Relaxed);
                 let put = now();

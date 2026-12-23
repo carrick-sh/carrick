@@ -5,23 +5,24 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(clippy::todo)]
 
-/// The storm calls this crate by its name.
-#[cfg(test)]
-extern crate self as carrick_sync;
+/// Something that a thread has done, for the story that a failing scenario tells.
+macro_rules! note {
+    ($what:expr) => {{
+        #[cfg(test)]
+        carrick_model::note($what);
+    }};
+}
 
-#[macro_use]
-mod mistake;
 #[cfg(test)]
 mod model;
-#[cfg(test)]
-#[path = "../tests/storm/run.rs"]
-mod storm;
 
 mod drain;
 mod gate;
 mod level;
 mod list;
 mod lock;
+#[cfg(carrick_planted)]
+pub mod mistakes;
 mod node;
 mod platform;
 mod word;
@@ -35,4 +36,4 @@ pub use platform::*;
 pub use word::*;
 
 pub use carrick_wire::Ticks;
-use carrick_wire::{check, must, stop};
+use carrick_wire::{check, must, order, stop, wrong};

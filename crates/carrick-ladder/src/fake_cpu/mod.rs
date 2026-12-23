@@ -1,0 +1,516 @@
+//! A CPU made of host threads, so that neutral crates run as ordinary tests.
+//!
+//! **There is one machine in a process,** and it is never freed: start each test through
+//! [`alone`](crate::alone::alone). What belongs to a CPU is in the machine's record of that CPU, or in
+//! [`Fake`]'s. A host thread knows only which CPU it has now.
+//!
+//! [`Fake::run`] starts a machine with one thread for each CPU.
+//!
+//! **It promises no more than a real CPU.** Under Miri, `wake`, `idle` and `alarm` order only what
+//! [`Arch`] says, so Miri finds an order that the kernel forgot. In an ordinary run the lock on `Power`
+//! orders everything that goes through it. There, a wake that got lost stops the machine at once.
+mod memory;
+mod programs;
+mod threads;
+
+pub use crate::one_each::OneEach as Fake;
+pub use memory::{FakeFlush, FakePte, FakeRoot};
+pub use programs::FakeRegs;
+
+use crate::one_each::{Errands, OwnSeat, errands};
+use carrick_arch::*;
+use carrick_machine::{GuestRam, RAM_BASE};
+#[cfg(carrick_planted)]
+use carrick_sync::DrainList;
+use carrick_sync::{At, Current, Top, Word};
+use carrick_wire::{MAX_CPUS, wrong};
+use std::{
+    cell::Cell,
+    panic, process,
+    ptr::NonNull,
+    sync::{
+        Condvar, Mutex, MutexGuard, OnceLock,
+        atomic::{
+            AtomicBool, AtomicUsize,
+            Ordering::{Acquire, Relaxed, Release, SeqCst},
+        },
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+pub struct Setup {
+    pub cpus: u32,
+    /// In whole blocks of 2 MiB.
+    pub ram: u64,
+    /// What a CPU does at a drain point.
+    pub drain: Errands,
+}
+
+pub struct Machine {
+    ram: GuestRam,
+    /// The kernel's stacks. Only a test runs on one, if it wants to see how deep it went.
+    stacks: OnceLock<GuestRam>,
+    started: Instant,
+    cpus: Vec<One>,
+    /// How many have done what [`Fake::run`] gave them.
+    finished: AtomicUsize,
+    power: Mutex<Power>,
+    /// All have finished, and nobody has anything left to do.
+    over: Condvar,
+    /// [`Fake::run`] has seen that.
+    #[cfg(carrick_planted)]
+    returned: AtomicBool,
+}
+struct One {
+    head: CpuHead,
+    woken: Condvar,
+    /// How many interrupts have come.
+    #[cfg(carrick_planted)]
+    rang: AtomicUsize,
+    /// Only under Miri: odd while it sleeps. The CPU only adds to it, so it tells the CPU nothing.
+    naps: AtomicUsize,
+    /// Only the CPU and its own clock use this lock, so it tells no CPU anything about another.
+    alarm: Mutex<Option<Ticks>>,
+    /// There is a new alarm.
+    clock: Condvar,
+}
+impl One {
+    fn alarm(&self) -> MutexGuard<'_, Option<Ticks>> {
+        self.alarm.lock().expect("a panic ends the process")
+    }
+}
+/// Who sleeps. Nobody touches it under Miri.
+struct Power {
+    idle: [bool; MAX_CPUS],
+}
+
+static MACHINE: OnceLock<Machine> = OnceLock::new();
+std::thread_local!(static HERE: Cell<Option<CpuId>> = const { Cell::new(None) });
+
+#[cfg(carrick_planted)]
+std::thread_local!(pub(crate) static OF_THIS_THREAD: DrainList = const { DrainList::new() });
+
+fn machine() -> &'static Machine {
+    MACHINE.get().expect("this process has no machine yet")
+}
+fn here() -> CpuId {
+    HERE.get().expect("this host thread has no CPU")
+}
+
+impl Machine {
+    /// The machine, with no CPU running yet. From here on, a thread that has a CPU and panics ends the
+    /// process at once, as a kernel that stops ends its machine.
+    fn new(setup: &Setup) -> &'static Machine {
+        assert!((1..=MAX_CPUS as u32).contains(&setup.cpus));
+        let new = Machine {
+            ram: GuestRam::new(RAM_BASE, setup.ram).expect("RAM in whole blocks"),
+            stacks: OnceLock::new(),
+            started: Instant::now(),
+            cpus: (0..setup.cpus)
+                .map(|cpu| One {
+                    head: CpuHead::new(CpuId(cpu)),
+                    woken: Condvar::new(),
+                    #[cfg(carrick_planted)]
+                    rang: AtomicUsize::new(0),
+                    naps: AtomicUsize::new(0),
+                    alarm: Mutex::new(None),
+                    clock: Condvar::new(),
+                })
+                .collect(),
+            finished: AtomicUsize::new(0),
+            power: Mutex::new(Power {
+                idle: [false; MAX_CPUS],
+            }),
+            over: Condvar::new(),
+            #[cfg(carrick_planted)]
+            returned: AtomicBool::new(false),
+        };
+        let first = MACHINE.set(new).is_ok();
+        assert!(first, "one machine for each process: use `alone`");
+        let say = panic::take_hook();
+        panic::set_hook(Box::new(move |why| {
+            say(why);
+            if HERE.get().is_some() {
+                process::exit(101)
+            }
+        }));
+        for one in &machine().cpus {
+            thread::spawn(|| machine().tick(one));
+        }
+        machine()
+    }
+    /// For a test's host side.
+    pub fn ram(&self) -> &GuestRam {
+        &self.ram
+    }
+    /// Below each stack is a gap as long as itself.
+    fn stacks(&self) -> &GuestRam {
+        let len = (FakeCpu::STACKS * 2 * KernelStack::LEN) as u64;
+        self.stacks
+            .get_or_init(|| GuestRam::new(Gpa(0), len).expect("room for the stacks"))
+    }
+    fn cpu(&self, cpu: CpuId) -> &One {
+        let one = self.cpus.get(cpu.0 as usize);
+        one.unwrap_or_else(|| panic!("there is no CPU {}", cpu.0))
+    }
+    fn power(&self) -> MutexGuard<'_, Power> {
+        self.power.lock().expect("a panic ends the process")
+    }
+    fn now(&self) -> Ticks {
+        Ticks(self.started.elapsed().as_nanos() as u64)
+    }
+
+    fn wake(&self, cpu: CpuId) {
+        let one = self.cpu(cpu);
+        if wrong!(OnlySleepersAreWoken) && !self.power().idle[cpu.0 as usize] {
+            return;
+        }
+        // As on a real CPU, only whoever finds it empty sends an interrupt. `Release`, because nobody promises
+        // that whoever wakes a CPU sees what that one, or another waker, did.
+        if one.head.pending.fetch_or(CpuHead::WAKE, Release) == 0 {
+            self.interrupt(one)
+        }
+    }
+    /// It has something new in `pending`.
+    fn interrupt(&self, one: &One) {
+        if cfg!(miri) {
+            return;
+        }
+        // It looks and falls asleep in one step, under this lock. So it has either seen that, or hears us.
+        drop(self.power());
+        one.woken.notify_one();
+        #[cfg(carrick_planted)]
+        one.rang.fetch_add(1, SeqCst);
+    }
+    fn idle(&self, one: &One) {
+        let asleep = || one.head.pending.load(SeqCst) == 0;
+        if cfg!(miri) {
+            one.naps.fetch_add(1, Release);
+            while asleep() {
+                thread::yield_now()
+            }
+            one.naps.fetch_add(1, Release);
+            return;
+        }
+        let me = one.head.id.0 as usize;
+        let mut power = self.power();
+        loop {
+            #[cfg(carrick_planted)]
+            let before = one.rang.load(SeqCst);
+            if !asleep() {
+                break;
+            }
+            power.idle[me] = true;
+            self.look_around(&power);
+            #[cfg(carrick_planted)]
+            if wrong!(AWakeFallsInTheGap) {
+                drop(power);
+                while one.rang.load(SeqCst) == before {
+                    thread::yield_now()
+                }
+                power = self.power();
+            }
+            power = one.woken.wait(power).expect("a panic ends the process");
+            power.idle[me] = false;
+        }
+    }
+    /// If the last CPU falls asleep before all have finished, a wake got lost. That shows here at once, and
+    /// not when the test has run for too long.
+    fn look_around(&self, power: &Power) {
+        // The alarms come first. A clock takes its alarm away and says so in `pending` in one step, so
+        // whoever finds no alarm here finds that there.
+        let alarm = self.cpus.iter().any(|one| one.alarm().is_some());
+        if self.is_over(power) {
+            self.over.notify_one()
+        } else if self.all_sleep(power) {
+            assert!(alarm, "every CPU is idle, and nothing will wake one")
+        }
+    }
+    /// Every CPU has finished, and has done what the others left to it. That may still stop it. An alarm
+    /// that is yet to come doesn't count, but one whose time has come does.
+    fn is_over(&self, power: &Power) -> bool {
+        // The alarms come first here too.
+        let due = |one: &One| one.alarm().is_some_and(|at| at <= self.now());
+        let due = self.cpus.iter().any(due) && !wrong!(ADueAlarmIsLost);
+        self.all_finished() && (!due && self.all_sleep(power) || wrong!(TheLastErrandIsLost))
+    }
+    fn all_sleep(&self, power: &Power) -> bool {
+        let sleeps =
+            |one: &One| power.idle[one.head.id.0 as usize] && one.head.pending.load(SeqCst) == 0;
+        self.cpus.iter().all(sleeps)
+    }
+    fn all_finished(&self) -> bool {
+        self.finished.load(Acquire) == self.cpus.len()
+    }
+    fn wait_until_over(&self) {
+        if cfg!(miri) {
+            // If nobody has moved between two looks, all were asleep at once. An alarm may still be due.
+            let look = || -> Option<Vec<usize>> {
+                let nap = |one: &One| {
+                    let empty = one.head.pending.load(SeqCst) == 0;
+                    let nap = one.naps.load(Acquire);
+                    (empty && nap % 2 == 1).then_some(nap)
+                };
+                self.cpus.iter().map(nap).collect()
+            };
+            while !self.all_finished() || look().is_none_or(|naps| look() != Some(naps)) {
+                thread::yield_now()
+            }
+            return;
+        }
+        let goes_on = |power: &mut Power| !self.is_over(power);
+        let over = self.over.wait_while(self.power(), goes_on);
+        drop(over.expect("a panic ends the process"))
+    }
+    /// A CPU's clock, on a thread of its own: an alarm also interrupts a CPU that is busy.
+    fn tick(&self, one: &One) -> ! {
+        let mut alarm = one.alarm();
+        loop {
+            let now = self.now();
+            if alarm.is_some_and(|at| at <= now) {
+                #[cfg(carrick_planted)]
+                if wrong!(ADueAlarmIsLost) {
+                    // A clock may be late. This one is so late that nobody waits for it any more.
+                    drop(alarm);
+                    while !self.returned.load(SeqCst) {
+                        thread::yield_now()
+                    }
+                    alarm = one.alarm();
+                }
+                *alarm = None;
+                one.head.pending.fetch_or(CpuHead::ALARM, Release);
+                drop(alarm);
+                self.interrupt(one);
+                alarm = one.alarm();
+                continue;
+            }
+            let wait = alarm.map_or(Duration::MAX, |at| Duration::from_nanos(at.0 - now.0));
+            let next = one.clock.wait_timeout(alarm, wait);
+            alarm = next.expect("a panic ends the process").0;
+        }
+    }
+}
+
+impl Fake {
+    /// Starts a machine in which every CPU does `cpu` once, all at the same time. Returns when they have
+    /// all done it, and what they got from each other too.
+    pub fn run(
+        setup: Setup,
+        cpu: impl Fn(CpuId, &mut At<'_, Top>, &Current<'_, Fake>) + Sync,
+    ) -> &'static Machine {
+        let machine = Machine::new(&setup);
+        let end = Gpa(RAM_BASE.0 + setup.ram);
+        let body = Lent::new(&cpu);
+        for id in (0..setup.cpus).map(CpuId) {
+            let run = move || {
+                HERE.set(Some(id));
+                // SAFETY: the first thing that each CPU does, and nobody has used the RAM.
+                let mut at = unsafe { Fake::enter(id, RAM_BASE..end, setup.drain) };
+                let word = Word::new(OwnSeat::default());
+                // SAFETY: it's this thread's, which never ends.
+                let me = unsafe { Current::new(&word) };
+                // SAFETY: `Fake::run` returns only once every CPU has finished, so `cpu` is still there.
+                unsafe { body.run(id, &mut at, &me) };
+                errands(&mut at.lend());
+                machine.finished.fetch_add(1, Release);
+                loop {
+                    FakeCpu::idle();
+                    FakeCpu::cpu().pending.swap(0, SeqCst);
+                    errands(&mut at.lend())
+                }
+            };
+            let name = format!("cpu {}", id.0);
+            let new = thread::Builder::new().name(name).spawn(run);
+            if let Err(why) = new {
+                // The others use `cpu` already, so this must end the process and not only the test.
+                HERE.set(Some(id));
+                panic!("no host thread for CPU {}: {why}", id.0)
+            }
+        }
+        machine.wait_until_over();
+        #[cfg(carrick_planted)]
+        machine.returned.store(true, SeqCst);
+        machine
+    }
+}
+
+/// What the CPUs do once. A pointer, because a reference in a host thread's closure would have to be good for
+/// as long as that thread runs, which is for ever.
+#[derive(Clone, Copy)]
+struct Lent {
+    what: *const (),
+    call: unsafe fn(*const (), CpuId, &mut At<'_, Top>, &Current<'_, Fake>),
+}
+// SAFETY: `new` wants something that every thread may use.
+unsafe impl Send for Lent {}
+impl Lent {
+    fn new<F: Fn(CpuId, &mut At<'_, Top>, &Current<'_, Fake>) + Sync>(what: &F) -> Lent {
+        unsafe fn call<F: Fn(CpuId, &mut At<'_, Top>, &Current<'_, Fake>)>(
+            what: *const (),
+            id: CpuId,
+            at: &mut At<'_, Top>,
+            me: &Current<'_, Fake>,
+        ) {
+            // SAFETY: `new` made it from an `F`, and the caller knows that it's still there.
+            unsafe { (*what.cast::<F>())(id, at, me) }
+        }
+        Lent {
+            what: (&raw const *what).cast(),
+            call: call::<F>,
+        }
+    }
+    /// # Safety
+    /// What `new` got is still there.
+    unsafe fn run(self, id: CpuId, at: &mut At<'_, Top>, me: &Current<'_, Fake>) {
+        // SAFETY: the caller's.
+        unsafe { (self.call)(self.what, id, at, me) }
+    }
+}
+
+pub struct FakeCpu;
+impl FakeCpu {
+    /// Another host thread has this CPU while `f` runs, and this one waits. Whatever belongs to the CPU is
+    /// there too.
+    pub fn on_another_thread<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+        let cpu = here();
+        HERE.set(None);
+        let run = || {
+            HERE.set(Some(cpu));
+            f()
+        };
+        let back = thread::scope(|s| s.spawn(run).join());
+        HERE.set(Some(cpu));
+        back.expect("a panic ends the process")
+    }
+}
+// SAFETY: `cpu` finds the record of the CPU that this host thread has, and only one thread has it at a time.
+// `window` is where the RAM is, for ever. A flush answers for itself in `memory`.
+unsafe impl Arch for FakeCpu {
+    type Regs = FakeRegs;
+    type Extra = ();
+    type Pte = FakePte;
+    type Root = FakeRoot;
+    type Flush = FakeFlush;
+
+    fn enter_user(regs: &mut FakeRegs) -> Trap {
+        programs::enter_user(regs)
+    }
+    fn save_extra(_: &mut ()) {}
+    fn load_extra(_: &()) {}
+    unsafe fn switch(from: *mut SavedSp, to: SavedSp) {
+        // SAFETY: the caller's.
+        unsafe { threads::switch(from, to) }
+    }
+    fn prepare_stack(s: &mut KernelStack, entry: extern "C" fn(usize) -> !, arg: usize) -> SavedSp {
+        threads::prepare_stack(s, entry, arg)
+    }
+    const STACKS: usize = 1024;
+    /// A stack is beside RAM, so it needs none of these frames, and no table either.
+    unsafe fn map_stack(
+        place: usize,
+        _: [Frame; KernelStack::PAGES],
+        table: Frame,
+    ) -> (KernelStack, Option<Frame>) {
+        static MAPPED: [AtomicBool; FakeCpu::STACKS] =
+            [const { AtomicBool::new(false) }; FakeCpu::STACKS];
+        let lowest = Self::stack_at(place);
+        let again = MAPPED[place].swap(true, Relaxed);
+        assert!(!again, "there is a stack at place {place} already");
+        // Miri says itself who uses what.
+        #[cfg(not(miri))]
+        // SAFETY: the gap below this stack, which nobody uses.
+        unsafe {
+            let gap = lowest.sub(KernelStack::LEN).as_ptr();
+            let shut = libc::mprotect(gap.cast(), KernelStack::LEN, libc::PROT_NONE);
+            assert_eq!(shut, 0, "{}", std::io::Error::last_os_error());
+        }
+        // SAFETY: nobody had the place before, and nobody ever gives the memory back.
+        let stack = unsafe { KernelStack::new(lowest) };
+        (stack, Some(table))
+    }
+    fn stack_at(place: usize) -> NonNull<u8> {
+        assert!(
+            place < Self::STACKS,
+            "there is no place {place} for a stack"
+        );
+        // SAFETY: inside the mapping.
+        unsafe {
+            let first = machine().stacks().mapping().0;
+            first.add((2 * place + 1) * KernelStack::LEN)
+        }
+    }
+    unsafe fn new_root(table: Frame) -> FakeRoot {
+        // SAFETY: the caller's.
+        unsafe { memory::new_root(table) }
+    }
+    unsafe fn activate(root: &FakeRoot) {
+        // SAFETY: the caller's.
+        unsafe { memory::activate(root) }
+    }
+    fn activate_kernel() {
+        memory::activate_kernel()
+    }
+    fn flush(root: &FakeRoot, range: VaRange) -> FakeFlush {
+        memory::flush(root, range)
+    }
+    fn publish_entries() {
+        memory::publish_entries()
+    }
+    fn publish_code(frame: Frame) {
+        memory::publish_code(frame)
+    }
+    fn window(frame: Frame) -> NonNull<u8> {
+        let ram = &machine().ram;
+        let (start, len) = ram.mapping();
+        let at = frame.start().0.checked_sub(ram.base().0);
+        let at = at.filter(|at| *at < len);
+        let at = at.unwrap_or_else(|| panic!("{frame:?} is outside RAM"));
+        // SAFETY: inside the mapping.
+        unsafe { start.add(at as usize) }
+    }
+    unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize {
+        // SAFETY: the caller's.
+        unsafe { memory::read_user(to, from, len) }
+    }
+    unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usize {
+        // SAFETY: the caller's.
+        unsafe { memory::write_user(to, from, len) }
+    }
+    fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused> {
+        memory::user_u32(at, op)
+    }
+    fn cpu() -> &'static CpuHead {
+        &machine().cpu(here()).head
+    }
+    /// Nanoseconds since the machine was made.
+    fn now() -> Ticks {
+        machine().now()
+    }
+    fn alarm(at: Option<Ticks>) {
+        let cpu = if wrong!(OneAlarmForAll) {
+            CpuId(0)
+        } else {
+            here()
+        };
+        let one = machine().cpu(cpu);
+        let mut alarm = one.alarm();
+        if wrong!(TheOldAlarmStays) && alarm.is_some() {
+            return;
+        }
+        *alarm = at;
+        one.clock.notify_one()
+    }
+    fn idle() {
+        machine().idle(machine().cpu(here()))
+    }
+    fn wake(cpu: CpuId) {
+        machine().wake(cpu)
+    }
+    fn doorbell() {
+        threads::doorbell()
+    }
+    fn halt(code: HaltCode) -> ! {
+        threads::halt(code)
+    }
+}
