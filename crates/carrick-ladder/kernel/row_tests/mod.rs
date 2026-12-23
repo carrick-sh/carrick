@@ -574,8 +574,6 @@ fn loiter(steps: i32) {
 
 /// The thread that last did [`Does::Meet`] on each CPU.
 static MET_ON: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// The CPU where a program last began with [`Does::SleepAndCompute`].
-static BEGAN_ON: AtomicU32 = AtomicU32::new(0);
 /// The CPU where a program last did [`Does::SleepOnce`].
 static SLEPT_ON: AtomicU32 = AtomicU32::new(0);
 /// The CPU where a program of [`Does::Calls`] was last heard of, or where one has loaded that computes.
@@ -647,10 +645,14 @@ impl Pooled for Mark {
 }
 
 /// Keeps this CPU until another one has done something.
-fn spin_until(mut done: impl FnMut() -> bool) {
+fn spin_until(done: impl FnMut() -> bool) {
+    spin_until_or(ONE_WAITS, done)
+}
+/// The same. If that never happens, it stops with `why`.
+fn spin_until_or(why: &str, mut done: impl FnMut() -> bool) {
     let too_late = too_late();
     while !done() {
-        assert!(Cpu::now() < too_late, "{ONE_WAITS}");
+        assert!(Cpu::now() < too_late, "{why}");
         spin_loop()
     }
 }
@@ -784,7 +786,6 @@ impl Personality<Machine> for Rows {
             Does::PassAwake(who, times) => (0..times).for_each(|_| self.pass_awake(cx, who)),
             Does::SleepOnce => self.sleep_once(cx)?,
             Does::SleepAndCompute => {
-                BEGAN_ON.store(Cpu::cpu().id.0, Relaxed);
                 self.sleep_once(cx)?;
                 load_code(cx, toy!("toy_spins"))?;
                 RUNS_ON.store(Cpu::cpu().id.0, Release);
