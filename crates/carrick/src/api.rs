@@ -295,8 +295,9 @@ pub enum Stdio {
     /// keeps it, and the reader finds its end only once that process is over.
     Piped,
     /// Where this process's own goes, as it is when the program is launched. If standard output and error go to the
-    /// same place, what the program writes to both keeps its order (but not on a Mac, if that is a TCP connection). All programs share one thread for each of the
-    /// two. So while a write hangs in what was your standard output once, nothing goes to the new one.
+    /// same place, what the program writes to both keeps its order (but not on a Mac, if that is a TCP connection).
+    /// All programs share one thread for each of the two. So while a write hangs in what was your standard output
+    /// once, nothing goes to the new one.
     ///
     /// If nobody reads it any more, the program hears of that. On a Mac your process does too, as after a write of
     /// its own: `SIGPIPE` goes to the whole process there, and ends it unless you ignore the signal or handle it. A

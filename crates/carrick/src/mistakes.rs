@@ -53,6 +53,8 @@ carrick_wire::mistakes! {
     /// The thread for the pipes ends only once nobody has the other end of what wakes it. A child that was forked may
     /// have that for as long as it lives.
     AChildHoldsUpTheEnd => ["carrick process::a_forked_child_holds_up_nobody" says "it is still waiting"];
+    /// The machine is over, and the thread for its pipes may still be there.
+    NobodyWaitsForThePipes => ["carrick jobs::tests::the_pipes_go_with_the_machine" says "still has a pipe"];
     /// What the kernel sent just before it broke is thrown away, though there is room for it.
     LastWordsAreLost => ["carrick reactor::tests::the_last_words_still_go" says "are lost"];
     /// A write to this process's own output hangs, and the kernel waits for it though the machine should stop.

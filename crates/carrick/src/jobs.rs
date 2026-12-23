@@ -726,7 +726,9 @@ impl Board {
         drop(sinks);
         if let Some((reactor, thread)) = reactor {
             drop(reactor);
-            drop(thread.join());
+            if !wrong!(NobodyWaitsForThePipes) {
+                drop(thread.join());
+            }
         }
     }
 }
@@ -735,6 +737,7 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::link::fake::Kernel;
     use carrick_machine::{GuestRam, RAM_BASE};
     use carrick_wire::{How, MOST_BYTES, Span};
     use std::{
@@ -820,6 +823,28 @@ mod tests {
             // It hears of the end too, and not only of the program's.
             board.end(None, Vec::new());
             assert!(matches!(stop.hears(), Err(Error::Stopped)));
+        }
+    }
+    /// Once the machine is over, no thread of ours is left, nor anything that it had.
+    #[test]
+    fn the_pipes_go_with_the_machine() {
+        for round in 0..ROUNDS {
+            let (board, kernel) = (board(), Kernel::new());
+            let (near, _reader) = Near::new().unwrap();
+            let (near, reactor) = (Arc::new(near), board.now().reactor().unwrap());
+            // No pipe holds so much. So the second waits, and the thread for the pipes has it.
+            for slot in 0..2 {
+                let bytes = kernel.bytes(0, &[b'x'; 1 << 17]);
+                reactor.send(near.clone(), bytes, kernel.reply_to(slot));
+            }
+            let (0, 1.., None) = kernel.hears() else {
+                panic!("a new pipe takes something")
+            };
+            let theirs = Arc::downgrade(&near);
+            drop((near, reactor));
+            board.end(None, Vec::new());
+            let left = theirs.strong_count();
+            assert_eq!(left, 0, "round {round}: a thread of ours still has a pipe");
         }
     }
 
