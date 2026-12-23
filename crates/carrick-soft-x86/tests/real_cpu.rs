@@ -661,8 +661,8 @@ fn every_size_of_every_instruction_is_the_real_cpus() {
             guest.at(DATA, DATA_LEN).copy_to(&mut *ours);
             host.at(DATA, DATA_LEN).copy_to(&mut *theirs);
             if matches!(case.insn.mnemonic(), Mnemonic::Fxsave | Mnemonic::Fxsave64) {
-                // Which bits of MXCSR there are: the engine doesn't have "denormals are zero" yet (N11 of #4561).
-                // And what is behind the last register. That is reserved, and this CPU leaves it alone.
+                // Which bits of MXCSR there are: AMD's CPUs have one more, 17, and the engine is one of Intel's. And what is
+                // behind the last register. That is reserved, and this CPU leaves it alone.
                 let on_stack = [Register::RSP, Register::ESP].contains(&case.insn.memory_base());
                 let area = if on_stack {
                     (regs.gpr[reg::RSP] - DATA) as usize + 0x10
@@ -819,8 +819,7 @@ fn hard_numbers_are_as_hard_as_on_the_real_cpu() {
             fill(&mut regs.high);
             regs.gpr = std::array::from_fn(|_| random.next());
             regs.fp[..2].copy_from_slice(bytes_of(&0x37fu16));
-            // Everything but bit 6, "denormals are zero": the engine doesn't have it yet (N11 of #4561).
-            let control = random.next() as u32 & 0xffbf
+            let control = random.next() as u32 & 0xffff
                 | if random.next().is_multiple_of(4) {
                     0x1f80
                 } else {

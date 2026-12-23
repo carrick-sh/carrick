@@ -380,8 +380,8 @@ impl SoftSegment {
     }
 }
 
-/// Fixed architectural MXCSR mask: DAZ is optional on x86_64 and is not exposed.
-pub const GUEST_MXCSR_MASK: u32 = 0x0000_ffbf;
+/// The bits that MXCSR has. "Denormals are zero", bit 6, came after the first CPUs with SSE. Whatever has 64-bit mode has it.
+pub const GUEST_MXCSR_MASK: u32 = 0x0000_ffff;
 
 /// Aligned 512-byte FXSAVE area (`fxsave64`/`fxrstor64` require 16-byte alignment).
 #[repr(C, align(16))]

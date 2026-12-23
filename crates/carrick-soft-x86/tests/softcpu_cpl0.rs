@@ -709,7 +709,6 @@ fn sysret_and_iretq_enforce_privilege_transitions_and_fault_paths() {
         ([NON_CANON, 0x23, 0x202, ustk, 0x1b], gp(ip, 0)),
         ([USER_CODE_VA, 0x23, 0x202, ustk, 0], gp(ip, 0)),
         ([USER_CODE_VA, 0x23, 0x202, ustk, 0x3b], ss(ip, 0x38)),
-        ([USER_CODE_VA, 0x23, 0x202, NON_CANON, 0x1b], ss(ip, 0)),
     ];
     for (words, exc) in iret_faults {
         put_frame(&mut mem, data_frame.raw() + 0x800, words);
@@ -717,6 +716,19 @@ fn sysret_and_iretq_enforce_privilege_transitions_and_fault_paths() {
         cpu.context_mut().rip = ip;
         step_exc(&mut cpu, &mut mem, exc);
     }
+
+    // A program can put anything into RSP, and that is no fault of the kernel's return.
+    put_frame(
+        &mut mem,
+        data_frame.raw() + 0x800,
+        [USER_CODE_VA, 0x23, 0x202, NON_CANON, 0x1b],
+    );
+    cpu.context_mut().gpr[reg::RSP] = iret_frame_va;
+    cpu.context_mut().rip = ip;
+    step_ok(&mut cpu, &mut mem, USER_CODE_VA);
+    let ctx = cpu.context_mut();
+    assert_eq!((ctx.cpl, ctx.gpr[reg::RSP]), (3, NON_CANON));
+    enter_cpl0(ctx, ip);
 
     let k_frame = [ip, 0x08, 0x202, DATA_VA + 0x840, 0];
     let u_frame = [USER_CODE_VA, 0x23, 0x246, user_stack_va + 0x300, 0x1b];
@@ -1153,7 +1165,6 @@ fn faulting_iretq_and_idt_preserve_gdt_accessed_bit_and_cpuid_tsc_are_consistent
         ([NON_CANON, 0x23, 0x202, ustk, 0x1b], gp(CODE_VA, 0)),
         ([USER_CODE_VA, 0x23, 0x202, ustk, 0], gp(CODE_VA, 0)),
         ([USER_CODE_VA, 0x23, 0x202, ustk, 0x2b], ss(CODE_VA, 0x28)),
-        ([USER_CODE_VA, 0x23, 0x202, NON_CANON, 0x1b], ss(CODE_VA, 0)),
     ] {
         put_iret(&mut mem, words);
         enter_cpl0(cpu.context_mut(), CODE_VA);
@@ -1365,4 +1376,27 @@ impl Cpl0TestMemory {
     fn extents(&self) -> &ExtentTable {
         &self.extents
     }
+}
+
+/// Compilers set "denormals are zero" when a program starts, for `-ffast-math`.
+#[test]
+fn a_program_may_take_small_numbers_for_zero() {
+    const DAZ: u32 = 1 << 6;
+    // ldmxcsr [rbx]; stmxcsr [rbx + 4]; fxsave [rbx + 0x200]; fxrstor [rbx + 0x200]
+    let code = b"\x0f\xae\x13\x0f\xae\x5b\x04\x0f\xae\x83\0\x02\0\0\x0f\xae\x8b\0\x02\0\0";
+    let (mut cpu, mut mem, data) = setup_cpl0_cpu(code, Box::new(GuestCpuidView::default()));
+    cpu.context_mut().cr4 |= 1 << 9;
+    cpu.context_mut().gpr[reg::RBX] = DATA_VA;
+    let word = |mem: &Cpl0TestMemory, at: u64| mem.read_u64(data.raw() + at) as u32;
+    mem.write_gpa(data.raw(), &(0x1f80 | DAZ).to_le_bytes());
+    for next in [3, 7, 14, 21] {
+        step_ok(&mut cpu, &mut mem, CODE_VA + next);
+    }
+    assert_eq!(word(&mem, 4), 0x1f80 | DAZ, "STMXCSR");
+    assert_eq!(word(&mem, 0x200 + 24), 0x1f80 | DAZ, "FXSAVE");
+    assert_eq!(word(&mem, 0x200 + 28), 0xffff, "the bits that there are");
+    // Bit 16 isn't there.
+    mem.write_gpa(data.raw(), &0x1_1f80u32.to_le_bytes());
+    cpu.context_mut().rip = CODE_VA;
+    step_exc(&mut cpu, &mut mem, gp(CODE_VA, 0));
 }

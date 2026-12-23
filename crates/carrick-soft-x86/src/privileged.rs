@@ -938,12 +938,8 @@ fn emulate_iret<M: SoftMmuMemory>(
         (seg, Some(loaded))
     };
 
-    // 4. Validate return RSP canonicality.
-    if !is_canonical_va(new_rsp) {
-        return Err(X86Exception::stack_segment_fault(va, 0));
-    }
-
-    // 4b. Precheck then commit GDT Accessed bits only after all CS/RIP/SS/RSP checks pass.
+    // 4. RSP may be anything. It belongs to whoever is returned to, who gets the fault when they use it.
+    // Precheck then commit GDT Accessed bits only after all CS/RIP/SS checks pass.
     cs_loaded.precheck_accessed_write(ctx, mem, va)?;
     if let Some(ss) = &ss_loaded {
         ss.precheck_accessed_write(ctx, mem, va)?;
