@@ -18,8 +18,7 @@ const OURS: Machine = if cfg!(target_arch = "aarch64") {
 /// Where most programs are.
 const AT: u64 = 0x40_0000;
 
-/// A page that ends the program with 7 wherever it starts, as long as that's at a multiple of 16 below
-/// [`LAST`].
+/// A page that ends the program with 7, if it starts at a multiple of 16.
 fn code() -> Vec<u8> {
     #[cfg(target_arch = "aarch64")]
     // mov x0, 7; mov x8, 94; svc 0; nop
