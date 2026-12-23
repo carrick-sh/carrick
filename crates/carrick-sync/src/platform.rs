@@ -34,10 +34,16 @@ pub unsafe trait Platform: Sized + 'static {
     /// Puts a parked thread on a run queue. Once another CPU can run the thread it may end, and take
     /// `seat` with it — even before this returns, while it still holds `&Seat`.
     ///
+    /// Whatever the caller did before is visible to the thread when its `switch_away` returns.
+    ///
     /// # Safety
     /// Called exactly once for each `park` that said yes. No other call may use `seat` meanwhile.
     unsafe fn queue(seat: &Self::Seat, at: &mut At<'_, Drain>);
     /// The thread was told something, and may be in user mode. Interrupts its CPU.
+    ///
+    /// Whatever the caller did before is visible to that CPU once the interrupt has come, also if it
+    /// had one waiting already. If the thread has just come to another CPU, it sees there what it was
+    /// told before it goes back to its program.
     fn nudge(seat: &Self::Seat);
     /// Lends this CPU's own list.
     ///
@@ -75,6 +81,8 @@ pub trait RawLock {
     /// Every lock of this type is the same lock, so whoever holds one spinlock holds them all.
     const ONE: bool;
     fn new() -> Self;
+    /// Keeps everybody else out while `f` runs. Whatever the last one did inside is visible to `f`.
+    ///
     /// # Safety
     /// It has no token to check the order with. So the caller has one that allows this lock, and
     /// `f` neither sleeps nor takes an earlier lock.

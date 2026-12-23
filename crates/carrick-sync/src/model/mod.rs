@@ -219,6 +219,8 @@ planted! {
     Barge: fifo_quits, readers_behind_a_writer;
     NextReadLate: wake_all, objects_in_a_row;
     NoNudge: user_mode;
+    NudgeCarriesNothing: user_mode;
+    QueueCarriesNothing: kill, alert_carries, wake_all;
     WokenNeverQueued: threads_queue_after_the_outer_lock;
     TickLooksAtOne: clock_says_what_is_next;
     TimerMiddleToBack: timers_in_any_order;
