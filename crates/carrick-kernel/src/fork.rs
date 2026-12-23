@@ -17,9 +17,8 @@ use carrick_wire::{must, wrong};
 ///
 /// To give it up, drop it, under any lock. No container and no family knows it. But the kernel's own lists have its
 /// process and its thread, as they have every other one. So whoever walks those may find a process that has no thread
-/// yet, and may even end it. Its stack is in the
-/// thread until that is queued, and goes back with it. So does all that its roles hold, in their
-/// [`Pooled::last`](carrick_mem::Pooled::last).
+/// yet, and must not end it. Its stack is in the thread until that is queued, and goes back with it. So does all that
+/// its roles hold, in their [`Pooled::last`](carrick_mem::Pooled::last).
 ///
 /// It doesn't lend its process or its thread. So a family can't know a child that may never run.
 #[must_use = "a child that nobody commits never was"]

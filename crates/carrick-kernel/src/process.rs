@@ -81,13 +81,14 @@ impl<S: Sys> Process<S> {
             }
         })
     }
-    /// Its first thread, before anybody can run it. If somebody has ended the process already, the thread hears of
-    /// that now.
+    /// Its first thread, before anybody can run it. Only the kernel's own list has had the process until now, and nobody
+    /// ends one from there.
     pub(crate) fn gets(&self, at: &mut At<'_, ContainerL>, thread: &Ref<Thread<S>>) {
-        self.members.with(at, |members, at| {
-            if members.phase != Phase::Open {
-                thread.kill(at)
-            }
+        self.members.with(at, |members, _| {
+            check(
+                members.phase == Phase::Open,
+                "a process has ended before it had a thread",
+            );
             members.thread = Some(thread.clone())
         })
     }
