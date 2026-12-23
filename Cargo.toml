@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/*"]
+members = ["crates/*", "third_party/*"]
 resolver = "3"
 
 [workspace.package]
@@ -24,6 +24,8 @@ carrick-machine = { path = "crates/carrick-machine" }
 carrick-mem = { path = "crates/carrick-mem" }
 carrick-sync = { path = "crates/carrick-sync" }
 carrick-wire = { path = "crates/carrick-wire" }
+# A model checker for tests. Ours, because the published one skips orders. MIT
+loom = { path = "third_party/loom" }
 
 # Code that only a planted mistake switches on.
 [workspace.lints.rust]

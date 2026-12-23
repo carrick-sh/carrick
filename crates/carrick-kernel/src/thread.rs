@@ -156,7 +156,9 @@ impl<S: Sys> ActiveSpace<S> {
     fn leave(self, thread: &Thread<S>, at: &mut At<'_, Top>) {
         thread.space.store(null_mut(), Relaxed);
         let (cpu, _) = ThisCpu::<S>::here(at);
-        cpu.leave_space();
+        if !wrong!(CpuKeepsADeadSpace) {
+            cpu.leave_space();
+        }
     }
 }
 impl<S: Sys> Deref for ActiveSpace<S> {
@@ -257,8 +259,10 @@ impl<'a, S: Sys> Cx<'a, S> {
         let mut exiting = Exiting { at, me, thread };
         program.role.ending(&mut exiting);
         let Exiting { mut at, .. } = exiting;
-        // What it has dropped ends now. So a pipe's last writer goes before anybody sees the process end.
-        drain_here::<S>(&mut at.lend());
+        // What it has dropped ends now. So a pipe's last writer goes before the process's role ends.
+        if !wrong!(ThreadsErrandsWait) {
+            drain_here::<S>(&mut at.lend())
+        }
         space.leave(thread, &mut at);
         program.process.last_out(at);
     }

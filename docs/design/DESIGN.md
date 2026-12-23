@@ -268,7 +268,8 @@ pub unsafe trait Arch: Sized + 'static {  // the kernel's memory depends on its 
     fn flush(root: &Self::Root, range: VaRange) -> Self::Flush;
     fn publish_code(frame: Frame);  fn window(frame: Frame) -> NonNull<u8>;  // where the kernel sees it
     fn publish_entries();  // slice 1: after writing page-table entries that were absent
-    unsafe fn copy_user(to: *mut u8, from: *const u8, len: usize) -> usize;  // bytes not copied; never sleeps
+    unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize;  // slice 1: which side is the program's is a type
+    unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usize;  // both: bytes not copied; never sleeps
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused>;  // load, or compare and swap
     fn cpu() -> &'static CpuHead;  // id, the `pending` word (ALARM | WAKE | HOST), and what the kernel and `mem` keep there
     fn now() -> Ticks;  fn alarm(at: Option<Ticks>);  fn idle();  // returns once `pending` is non-zero
@@ -295,6 +296,7 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 | `Arch::wake` | Visible to that CPU once the interrupt has come, and once it has taken WAKE out of `pending`, also if a bit was set already and no second interrupt was sent. It takes all bits with one `swap`, and only then looks at what they are for. arm64 keeps it with `dsb sy; isb` before the send, and x86-64 with `mfence; lfence`, in the one function that sends |
 | `Platform::nudge` | The same, for the CPU that the thread is on. If the thread has just come to another CPU, it sees the alert there before it goes back to its program |
 | `Platform::queue` | Visible to the thread when its `switch_away` returns |
+| `RawLock::hold` | Whoever takes the lock sees what everybody before them did inside it |
 | `Arch::enter_user` | With a bit in `pending` it returns `Pending`, and the program runs no instruction |
 | `Arch::publish_entries` | Every CPU's next look at a page table finds the entries that this CPU wrote before. A flush does this too. **An Arm CPU without FEAT_ETS2 may have looked already:** it can still refuse the page, until it next enters or leaves the kernel. Nothing in slice 1 notices: the writer has its own `isb`, and a program with one thread reaches another CPU only through the kernel. Slice 2 has the answer |
 | `Flush::wait` | When it returns, no CPU reaches an old page, and everything that was written through an old entry is visible to the caller. Fork copies pages right after it |
@@ -350,7 +352,7 @@ What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe
 
 **Drain points:** before user mode, before every switch away, when idle, and in `breathe()`. Each handles host replies, granted objects, dead objects and the doorbell, until all are empty. Destructors run here too, so they never sleep. A long one does 512 pages and queues itself again.
 
-**What #4403 settled.** Its 25 scenarios for threads and 0.8's for objects hold in every order that loom tried, 5 of the first up to a limit, and all planted mistakes are caught. **But loom skipped orders (#4444),** so that is less than we once wrote here. `SLICES.md` 1.0g corrects loom and runs them all again. The rules that came out of it:
+**What #4403 settled.** Its 25 scenarios for threads and 0.8's for objects hold, and all planted mistakes are caught. **The published loom skipped orders (#4444),** so 1.0g corrected a copy and ran them all again. They hold in every order that the copy tries. A scenario with too many has a limit on forced switches beside it, from 2 to 5, and every mistake is caught within the limit. What the copy leaves out is in `third_party/loom/WHAT_WE_CHANGED.md`. The rules that came out of it:
 
 - *Each CPU's clock is a gate too.* A timer claims its thread under the clock's lock (`TimerL`, 85). Taking it off the queue first and claiming later makes a later wait time out.
 - *A futex requeue checks, wakes and moves in one hold of both gates,* and locks once when both words share a gate.
@@ -521,7 +523,7 @@ pub(crate) struct ReplyTo { /* slot, CPU, link */ }  // dropped unanswered, it a
 
 **The outbox is a ring in RAM,** and only `ring` decides whether an exit is needed. It rings by exiting, which is level with KVM's own doorbell and works the same on both machines.
 
-**One protocol without a lock.** The sender writes the place, then the tail, then a full fence, then reads the head. The receiver writes the head, then the fence, then reads the tail again before it stops looking. So one of them always sees the other. Loom checks the code that ships, before a kernel depends on it, in the copy that `SLICES.md` 1.0g corrects. (Loom's own documentation says that it handles this fence exactly, and `SeqCst` loads and stores only as acquire and release. So the protocol uses the fence.)
+**One protocol without a lock.** The sender writes the place, then the tail, then a full fence, then reads the head. The receiver writes the head, then the fence, then reads the tail again before it stops looking. So one of them always sees the other. Loom checks the code that ships, before a kernel depends on it, in the copy that `SLICES.md` 1.0g corrects. (Loom counts `SeqCst` loads and stores only as acquire and release. The full fence does what the C++ standard says, now that 1.0g has corrected it. So the protocol uses the fence.)
 
 **What stops the machine, and what is only an error.** *If a correct kernel can't send it, the machine stops. If a correct kernel can, and the host won't or can't do it, the answer is a `HostError`.*
 
@@ -855,7 +857,7 @@ More than half of the new work is the Linux side. The census counts calls and no
 | | Guess | Evidence so far | If it fails |
 |---|---|---|---|
 | 1 | The Linux side needs no mechanism that this design lacks | The census: 165 calls and 42 paths, all placed in a slice | Stop and design it. No shim |
-| 2 | The one way to wait is right, for threads and for objects | #4403's and 0.8's scenarios hold in the orders that loom tried. It skipped some (#4444). Miri, 1.4 billion waits on the m4, the storms and 168 million sequences of operations don't rest on loom | Fix it before anything uses it. 1.0g runs every model again |
+| 2 | The one way to wait is right, for threads and for objects | #4403's and 0.8's scenarios hold in every order that our corrected loom tries, up to their limits (#4444). Miri, 1.4 billion waits on the m4, the storms and 168 million sequences of operations don't rest on loom | Fix it before anything uses it |
 | 3 | One kernel lock lasts until slice 4, and contended sleeping locks are fast enough | On OS threads, trying briefly first came to 0.7 to 2 times `std` for a 1.7 µs hold, and 1.2 to 8 times for a very short one | Split the lock early, or add the offer (6.3) |
 | 4 | HVF runs code from a mapped file | KVM does, on bare metal | Read the image into RAM |
 | 5 | Fork with empty child tables is cheap enough | None | Fill the tables at fork |
@@ -939,6 +941,6 @@ The owner approved this design on 2026-12-22. The charter records each decision.
 | M16 `run` can't be cancelled | Adopted | 4.9 |
 | M17 splitting private pages | Adopted | 4.5. Private futexes key on space and address |
 | M18 exits inside the host kernel | Adopted | Counted from KVM's own statistics |
-| M19 loom's limits | Adopted, and there was one more (#4444) | The ring uses the one fence that loom handles exactly. A corrected copy no longer skips orders. The explorer comes over for the x86 flush |
+| M19 loom's limits | Adopted, and there was one more (#4444) | The ring uses the full fence, which our corrected copy handles as the C++ standard does. What that copy still leaves out is in its `WHAT_WE_CHANGED.md`. The explorer comes over for the x86 flush |
 | M20 copy-up under a mapping | Refused | 6.3 |
 | Simpler design | Taken, except dropping the ranks | 6.2 |

@@ -13,7 +13,7 @@ use crate::{
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE};
 use carrick_mem::{Memory, NoMemory, Pool, Ref, Sys};
 use carrick_sync::{At, CpuL, Current, Drain, Law, Level, Locked, ObjectL, SpinLock, Top};
-use carrick_wire::{BootRecord, CrashRecord, MAX_CPUS, SlotTable, check, index, must};
+use carrick_wire::{BootRecord, CrashRecord, MAX_CPUS, SlotTable, check, index, must, wrong};
 use core::{
     ptr::NonNull,
     sync::atomic::{
@@ -137,8 +137,16 @@ impl<S: Sys> Kernel<S> {
             ThreadId(last.0)
         });
         let thread = Thread::new(self, id, (self.seat)(), program, begin);
+        let stacks = &S::memory().stacks;
+        let mut early = None;
+        if wrong!(LaunchLosesItsStack) {
+            early = Some(stacks.take(at)?)
+        }
         let thread = Ref::new(at, &self.threads, thread)?;
-        let stack = S::memory().stacks.take(at)?;
+        let stack = match early {
+            Some(stack) => stack,
+            None => stacks.take(at)?,
+        };
         (self.start)(&mut at.lend(), thread, stack);
         Ok(())
     }

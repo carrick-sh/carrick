@@ -48,7 +48,7 @@ impl<S: Sys> ThisCpu<S> {
     ///
     /// # Safety
     /// `place` is this CPU's alone, and stays there for as long as the machine runs. `ground` is the
-    /// same on every CPU.
+    /// same on every CPU. `S` isn't [`Real`], whose CPUs each have a whole `Desk` there.
     pub unsafe fn install(place: NonNull<ThisCpu<S>>, now: Ticks, ground: Ground<S>) {
         // SAFETY: the caller's.
         unsafe {
@@ -93,7 +93,9 @@ impl<S: Sys> ThisCpu<S> {
             if !self.drain_list.is_empty() && !wrong!(IdleSleepsOnErrands) {
                 continue; // it was an object's time
             }
-            if self.alarm.replace(first) != first {
+            let set = self.alarm.get();
+            if set != first && (set.is_none() || !wrong!(KeepsTheLaterAlarm)) {
+                self.alarm.set(first);
                 S::A::alarm(first);
             }
             return first;
@@ -157,10 +159,17 @@ unsafe impl<A: Arch> Platform for Real<A> {
         if !thread.space.load(Relaxed).is_null() {
             A::save_extra(extra.insert(A::Extra::default()))
         }
+        // Another CPU may run the thread as soon as that has said that it sleeps.
+        let park = || {
+            let here = Desk::<A>::here().seat.get();
+            check(
+                here.is_none(),
+                "a thread parks while it stands on its stack",
+            );
+            park()
+        };
         if wrong!(ParksOnItsOwnStack) {
             let sleeps = park();
-            // It does harm only if the host takes the CPU away here, as it may at any time.
-            (0..1_000).for_each(|_| spin_loop());
             // SAFETY: none. That's the mistake.
             unsafe { leave::<A>(seat, Left::sleeps(&mut ManuallyDrop::new(|| sleeps))) }
         } else {

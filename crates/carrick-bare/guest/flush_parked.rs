@@ -194,7 +194,7 @@ static WAIT_FULL_READS: AtomicU64 = AtomicU64::new(0);
 
 #[repr(C, align(64))]
 struct SeqCell(AtomicU64);
-/// Even = outside `copy_user`, odd = inside `copy_user`. One cache line per reader avoids false
+/// Even = outside `read_user`, odd = inside `read_user`. One cache line per reader avoids false
 /// sharing on high CPU counts.
 static WAIT_SEQS: [SeqCell; carrick_wire::MAX_CPUS] =
     [const { SeqCell(AtomicU64::new(0)) }; carrick_wire::MAX_CPUS];
@@ -211,9 +211,9 @@ fn fill_frame(frame: Frame, word: u64) {
 }
 
 /// Peers copy two contiguous pages in a loop while CPU 0 unmaps the second page, flushes, poisons
-/// the unmapped frame, and holds page 2 absent until every in-flight reader leaves `copy_user`.
+/// the unmapped frame, and holds page 2 absent until every in-flight reader leaves `read_user`.
 /// Each round waits until page 2 has been read into a reader's TLB and at least one reader is
-/// inside `copy_user` before unmapping, so a `Flush::wait` that returns early is aimed at an active
+/// inside `read_user` before unmapping, so a `Flush::wait` that returns early is aimed at an active
 /// reader and remapping `new` cannot hide a late read of `old` (#4422 P0.5, #4457).
 pub fn waits_for_readers(cx: &mut Cx) {
     assert!(
@@ -253,7 +253,7 @@ pub fn waits_for_readers(cx: &mut Cx) {
             let new = frames[((round + 1) & 1) as usize];
             fill_frame(new, GOOD_WORD);
             // Wait until page 2 has been read into a reader's TLB and at least one reader is
-            // inside its `copy_user` critical section before unmapping and flushing.
+            // inside its `read_user` critical section before unmapping and flushing.
             let mut in_flight = false;
             loop {
                 if WAIT_FULL_READS.load(Acquire) > prev_reads {
@@ -276,7 +276,7 @@ pub fn waits_for_readers(cx: &mut Cx) {
             A::flush(space.root(), range).wait();
             // Poison immediately after `wait()` returns: any reader still using a stale TLB entry
             // for `old` sees `0xaa` instead of `0x55`. Hold page 2 absent until every in-flight
-            // reader exits `copy_user` so remapping `new` cannot hide a late read of `old`.
+            // reader exits `read_user` so remapping `new` cannot hide a late read of `old`.
             fill_frame(old, POISON_WORD);
             for id in 1..readers {
                 let before = WAIT_SNAP[id].load(Relaxed);
@@ -320,7 +320,7 @@ pub fn waits_for_readers(cx: &mut Cx) {
             seq.store(before + 1, SeqCst);
             // SAFETY: `WAIT_VA_FIRST..WAIT_VA_FIRST + 2 * PAGE` is in the user half, and `buf` is
             // valid kernel memory of length `2 * PAGE`.
-            let left = unsafe { A::copy_user(buf, WAIT_VA_FIRST as *const u8, 2 * PAGE) };
+            let left = unsafe { A::read_user(buf, user(WAIT_VA_FIRST), 2 * PAGE) };
             seq.store(before + 2, SeqCst);
             let copied = 2 * PAGE - left;
             if copied > PAGE {

@@ -5,21 +5,36 @@ carrick_wire::mistakes! {
     /// A CPU finds nothing to run and goes to sleep, though a thread has come meanwhile.
     SleepsBesideAThread => ["carrick-kernel sched::tests::no_cpu_sleeps_beside_a_thread"
         says "a CPU sleeps beside a thread"];
-    /// A thread says that it sleeps while it still stands on its stack, and is held up there. Another CPU may
-    /// run it then.
+    /// A thread says that it sleeps while it still stands on its stack. Another CPU may run it then.
     ParksOnItsOwnStack => ["carrick-ladder two_threads_pass_a_token"
-        says "a thread was queued before it was saved"];
+        says "a thread parks while it stands on its stack"];
     /// A thread that ends keeps its stack.
     StackNotGivenBack => ["carrick-ladder nothing_is_left_after_a_program"
         says "kernel stacks never came back"];
     /// An idle CPU sleeps, and doesn't know that somebody waits for a time.
     IdleForgetsTheAlarm => ["carrick-ladder a_wait_ends_in_time_on_an_idle_cpu"
         says "every thread sleeps, and the row isn't over"];
+    /// An idle CPU's alarm is set, and somebody there waits for an earlier time.
+    KeepsTheLaterAlarm => ["carrick-ladder an_earlier_time_moves_the_alarm"
+        says "an earlier time waited for the later alarm"];
     /// The clock has let an object go, and the CPU sleeps before it has told it.
     IdleSleepsOnErrands => ["carrick-ladder a_wait_ends_in_time_on_an_idle_cpu"
         says "every thread sleeps, and the row isn't over"];
     /// An idle CPU keeps the last space that it had, and all its memory, though the process is long gone.
     IdleKeepsItsSpace => ["carrick-ladder an_idle_cpu_keeps_no_space" says "never came back"];
+    /// There is no memory for a thread, and the stack that was for it is lost.
+    LaunchLosesItsStack => ["carrick-ladder a_launch_without_memory"
+        says "kernel stacks never came back"];
+    /// What a thread's role has dropped is still there when its process's role ends.
+    ThreadsErrandsWait => ["carrick-ladder a_process_ends_in_order" says "left: 1324"];
+    /// A process is over, and its space isn't.
+    ProcessKeepsItsSpace => ["carrick-ladder a_process_ends_in_order" says "left: 12394"];
+    /// The CPU that a process has left still has its space.
+    CpuKeepsADeadSpace => ["carrick-ladder a_process_ends_in_order" says "left: 12394"];
+    /// Somebody sees that a process is closed, and its role hasn't ended.
+    ClosedBeforeItsRoleEnds => ["carrick-ladder a_process_ends_in_order" says "it was closed after"];
+    /// Somebody sees that a process is closed, and what its role has dropped is still there.
+    ClosedBesideErrands => ["carrick-ladder a_process_ends_in_order" says "it was closed after"];
     /// A CPU takes a thread, and keeps the space of the one before it.
     SpaceNotSwitched => ["carrick-ladder two_programs_pass_a_token"
         says "a CPU runs a program, and has another space than the program's"];
