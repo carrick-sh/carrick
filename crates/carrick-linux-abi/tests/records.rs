@@ -549,8 +549,8 @@ fn clone_takes_its_arguments_in_this_cpus_order() {
 fn a_mask_has_nine_bits() {
     let same = child(|| {
         for raw in [0, 0o22, 0o777, 0o1777, 1 << 32 | 0o27, u64::MAX] {
-            ask(host::SYS_UMASK, [raw]).ok();
-            let before = ask(host::SYS_UMASK, [0]);
+            let set = ask(host::SYS_UMASK, [raw]);
+            let before = set.and_then(|_| ask(host::SYS_UMASK, [0]));
             let ours = Umask::from_arg(raw).map(|mask| Answer::from(mask).register());
             if before.ok() != ours {
                 return 1;

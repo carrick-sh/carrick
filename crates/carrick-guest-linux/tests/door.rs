@@ -294,8 +294,10 @@ fn writev_looks_at_all_its_pieces_first() {
     const MOST: u64 = ByteCount::MAX as u64;
     const KERNELS: u64 = 0xffff_8000_0000_0000;
     let (bad, negative) = (Err(Errno::EFAULT), Err(Errno::EINVAL));
-    let long = 1 << 46;
-    let rows: &[(&str, &[(u64, u64)], Result<&[(u64, u64)], Errno>)] = &[
+    const LONG: u64 = 1 << 46;
+    /// Where each begins, and how long it is.
+    type Pieces = &'static [(u64, u64)];
+    let rows: &[(&str, Pieces, Result<Pieces, Errno>)] = &[
         ("none", &[], Ok(&[])),
         ("two", &[(4096, 5), (1, 0)], Ok(&[(4096, 5), (1, 0)])),
         ("a negative length", &[(4096, u64::MAX)], negative),
@@ -307,10 +309,10 @@ fn writev_looks_at_all_its_pieces_first() {
         ("alone", &[(4096, 1 << 62)], Ok(&[(4096, MOST)])),
         ("in company", &[(4096, 0), (4096, 1 << 62)], bad),
         ("a bad address", &[(4096, 1), (KERNELS, 0)], bad),
-        ("behind the limit", &[(4096, long), (KERNELS, 1)], bad),
+        ("behind the limit", &[(4096, LONG), (KERNELS, 1)], bad),
         (
             "together",
-            &[(4096, 6), (8192, long), (1, 3)],
+            &[(4096, 6), (8192, LONG), (1, 3)],
             Ok(&[(4096, 6), (8192, MOST - 6), (1, 0)]),
         ),
     ];
@@ -402,10 +404,10 @@ fn each_call_counts_its_records_in_its_own_way() {
             assert_eq!(got, polled, "{count} descriptors at {from:#x}");
         }
     }
-    for [_, most] in [one(u32::MAX.into())] {
-        let all = one(4096)[0].polled(most, Limit::INFINITY);
-        assert_eq!(all, at(4096, 8 * u32::MAX as usize));
-    }
+    // As many as there can be, and their length is still right.
+    let [most, _] = one(u32::MAX.into());
+    let all = one(4096)[0].polled(most, Limit::INFINITY);
+    assert_eq!(all, at(4096, 8 * u32::MAX as usize));
 }
 /// `rt_sigaction` and its sisters look at all 64 bits. `tests/records.rs` in `carrick-linux-abi` asks Linux.
 #[test]

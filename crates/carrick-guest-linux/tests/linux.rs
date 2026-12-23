@@ -155,17 +155,16 @@ fn linux_counts_records_as_we_do() {
 fn linux_keeps_an_address_that_it_never_looks_at() {
     let other = std::thread::spawn(|| {
         let kept = KERNELS | 0x1234;
-        let (mut head, mut len) = (0u64, 0u64);
-        let [to, len_to] =
-            [&mut head, &mut len].map(|to| (&raw mut *to).expose_provenance() as u64);
-        let mine = [0, to, len_to];
-        assert_eq!(linux(host::SYS_GET_ROBUST_LIST, mine), 0);
-        // SAFETY: Linux has written it.
-        let before = unsafe { (&raw const head).read_volatile() };
+        let list = || {
+            let mut now = [0u64; 2];
+            let [head, len] = &mut now;
+            let [head, len] = [head, len].map(|to| (&raw mut *to).expose_provenance() as u64);
+            assert_eq!(linux(host::SYS_GET_ROBUST_LIST, [0, head, len]), 0);
+            now[0]
+        };
+        let before = list();
         assert_eq!(linux(host::SYS_SET_ROBUST_LIST, [kept, 24]), 0);
-        assert_eq!(linux(host::SYS_GET_ROBUST_LIST, mine), 0);
-        // SAFETY: as above.
-        let now = unsafe { (&raw const head).read_volatile() };
+        let now = list();
         assert_eq!(linux(host::SYS_SET_ROBUST_LIST, [before, 24]), 0);
         assert_eq!((now, arg(kept).address()), (kept, None));
         assert_eq!(arg(kept).word(), Word::from(now));
