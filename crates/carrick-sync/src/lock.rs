@@ -1,7 +1,7 @@
 //! Locks. Each is a closure, so `?` can't skip the release.
 use crate::{
     At, AtomU64, Current, Ended, Gate, LayoutL, Level, MaySleep, MayWaitForever, ObjectL, Platform,
-    Prompt, RawLock, Slot, Spin, State, Until, drain::queue_woken, level::spins,
+    Prompt, RawLock, Slot, Spin, State, Until, drain::queue_woken, level::spins, order, wrong,
 };
 use core::{
     marker::PhantomData,

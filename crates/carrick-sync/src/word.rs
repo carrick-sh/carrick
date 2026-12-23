@@ -3,6 +3,7 @@ use crate::{
     At, AtomU64, Drain, Errand, Level, MaySleep, Platform, Slot, Spin, State, check,
     drain::{nothing_woken, queue_woken},
     list::Place,
+    order, wrong,
 };
 use core::{
     cell::Cell,
@@ -279,7 +280,7 @@ impl<P: Platform> Word<P> {
 
     /// Running -> Arming. Refused if an accepted alert is already posted.
     pub(crate) fn arm(&self, accept: Alerts) -> Result<(), Alerts> {
-        #[cfg(test)]
+        #[cfg(carrick_planted)]
         if wrong!(ArmChecksFirst) {
             let due = Bits(self.word.load(Relaxed)).alerts().both(accept);
             if due.any() {
@@ -307,7 +308,7 @@ impl<P: Platform> Word<P> {
 
     /// Arming -> Parked, once the CPU has left the thread's stack. False if it was claimed first.
     fn park(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(carrick_planted)]
         if wrong!(ParkStores) {
             let b = Bits(self.word.load(Relaxed));
             self.word.store(b.to(Phase::Parked).0, Release);
@@ -336,7 +337,7 @@ impl<P: Platform> Word<P> {
     /// Arming or Parked -> Woken. One caller wins, and this wait ends as it says. If the thread was
     /// asleep, it is queued once this CPU holds no spinlock.
     pub(crate) fn claim(&self, by: Source) -> bool {
-        #[cfg(test)]
+        #[cfg(carrick_planted)]
         if wrong!(TimeoutAlwaysWins) && by == Source::Clock {
             let b = Bits(self.word.load(Relaxed));
             self.word.store(b.woken(by).0, Release);

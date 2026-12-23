@@ -82,8 +82,11 @@ call `granted` while the first call is still finishing. So it enrols last.
   with one lock under them all. Under `cfg(test)`, `hold_pair` orders two locks by creation number rather
   than address so loom replays stay identical even when heap addresses shift between replays; each
   two-gate scenario runs in both orders.
-- **Planted mistakes** (`src/mistake.rs`) show that the scenarios can fail, each within its scenario's
-  limit. They exist only in this crate's own unit tests, under `cfg(test)`.
+- **The gate checks itself.** Whenever its lock opens, a build with debug assertions looks at everybody
+  in the queue, and stops if I2 doesn't hold or a clock's queue isn't sorted. So a scenario only has to
+  cause trouble. The check touches no atomic, so it gives the model no more orders to try.
+- **Planted mistakes** (`src/mistakes.rs`) show that the scenarios can fail. Each names the scenarios that
+  must notice it, and what they say then. `scripts/mistakes.sh` plants them all, one at a time.
 - **The storm** (`tests/storm/main.rs`) runs the crate as it ships on real threads, under load. Miri runs
   it too, for the unsafe code. On an Apple M4 (20 minutes per lock mode at `c40a59dc5d`), 1.4 billion
   waits ran with nothing lost. With `park`'s `Release` removed by hand, a 5-minute run per lock mode
@@ -94,11 +97,12 @@ cargo test -p carrick-sync                            # all of it, each within i
 MODEL_LIMIT=4 cargo test -p carrick-sync <scenario>   # another limit: a number, or `all`, which may never end
 ```
 
-To see one failure as an order of events, name the scenario, `one` or `many` locks, the mistake (or
-`-`), and the number of forced switches (or `all`):
+A scenario that fails tells the order of events that it failed in. To see that for a planted mistake, use
+the build that has them, and the smallest limit that still shows it, because then the story is shortest:
 
 ```
-MODEL=next_wait:many:TimerClaimsLate:4 cargo test -p carrick-sync --lib -- --ignored --exact model::child --nocapture
+RUSTFLAGS="--cfg carrick_planted" CARGO_TARGET_DIR=target/planted CARRICK_PLANTED=carrick_sync::TimerClaimsLate \
+MODEL_LIMIT=3 cargo test -p carrick-sync --lib many::next_wait
 ```
 
 Loom doesn't explore load buffering, so a pass isn't a proof for every C11 execution.

@@ -19,6 +19,7 @@ fn main() -> ExitCode {
     let all = [
         carrick_cpu_arm64::mistakes::MISTAKES,
         carrick_cpu_x86::mistakes::MISTAKES,
+        carrick_sync::mistakes::MISTAKES,
         carrick_wire::mistakes::MISTAKES,
         loom::mistakes::MISTAKES,
     ]

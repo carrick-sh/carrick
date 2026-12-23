@@ -1,0 +1,249 @@
+//! What can go wrong in this crate, and who notices. A test with `many` in its path has a lock for each
+//! gate, and one with `one` has a single lock under them all.
+carrick_wire::mistakes! {
+    // Threads.
+    /// The state is changed for a waiter that something else has already claimed.
+    TakeBeforeClaim => [
+        "carrick-sync model::threads::many::timeout"
+            says "I4: a token was lost or made up",
+        "carrick-sync model::threads::many::kill"
+            says "I4: a token was lost or made up",
+        "carrick-sync model::threads::many::futex_deadline"
+            says "I9: the wake count is wrong"];
+    /// Claimed under the lock, and handed its result after it.
+    GrantOutsideLock => ["carrick-sync model::threads::many::wake_one"
+        says "I3: the result doesn't match the winner"];
+    /// The timer doesn't ask whether something else has won.
+    TimeoutAlwaysWins => ["carrick-sync model::threads::many::timeout"
+        says "I3: the result doesn't match the winner"];
+    RequeueMovesClaimed => ["carrick-sync model::threads::many::requeue_timed_out"
+        says "I9: a waiter that had timed out was moved"];
+    /// The look at the alerts and the arming are two steps.
+    ArmChecksFirst => ["carrick-sync model::threads::many::kill"
+        says "a thread sleeps for ever"];
+    /// A kill between the look and the sleep is only noted.
+    PostIgnoresArming => [
+        "carrick-sync model::threads::many::kill"
+            says "I7: going to sleep with an accepted alert posted",
+        "carrick-sync model::threads::many::signal"
+            says "I7: going to sleep with an accepted alert posted"];
+    ParkRelaxed => [
+        "carrick-sync model::threads::many::wake_one"
+            says "Causality violation: Concurrent read and write accesses",
+        "carrick-sync model::threads::many::timeout"
+            says "Causality violation: Concurrent read and write accesses",
+        "carrick-sync model::threads::many::kill"
+            says "Causality violation: Concurrent read and write accesses"];
+    ClaimRelaxed => ["carrick-sync model::threads::many::wake_one"
+        says "Causality violation: Concurrent read and write accesses"];
+    PostRelaxed => [
+        "carrick-sync model::threads::many::kill"
+            says "Causality violation: Concurrent read and write accesses",
+        "carrick-sync model::threads::many::signal"
+            says "Causality violation: Concurrent read and write accesses"];
+    /// A post that doesn't carry what was done before it.
+    PostWithoutRelease => ["carrick-sync model::threads::many::alert_carries"
+        says "I13: the alert came without its news"];
+    AttentionRelaxed => ["carrick-sync model::threads::many::attention_alone_carries"
+        says "I13: the alert came without its news"];
+    /// Parking overwrites a claim that came first.
+    ParkStores => [
+        "carrick-sync model::threads::many::wake_one"
+            says "a thread sleeps for ever",
+        "carrick-sync model::threads::many::timeout"
+            says "I3: the result doesn't match the winner",
+        "carrick-sync model::threads::many::kill"
+            says "a thread sleeps for ever",
+        "carrick-sync many_locks"
+            says "I3: the result doesn't match the winner"];
+    /// Two lock holds where there must be one.
+    CheckThenEnrol => [
+        "carrick-sync model::threads::many::wake_one"
+            says "I2: somebody waits for what is there",
+        "carrick-sync model::threads::many::futex"
+            says "a thread sleeps for ever"];
+    /// Off the clock's queue under its lock, claimed after it.
+    TimerClaimsLate => ["carrick-sync model::threads::many::next_wait"
+        says "I3: timed out without a deadline"];
+    /// The waiter leaves the clock of the CPU it is on now, not the one it joined.
+    LeavesThisCpusClock => ["carrick-sync model::threads::many::clock_of_another_cpu"
+        says "I6: a waiter left a queue that it wasn't in"];
+    /// A waiter that gives up doesn't let the next one go.
+    LeaveWithoutLaw => ["carrick-sync model::threads::many::fifo_quits"
+        says "I2: somebody waits for what is there"];
+    /// `try_now` takes something without settling waiters it unblocked.
+    TryNowWithoutLaw => ["carrick-sync model::threads::many::take_lets_somebody_go_try_now"
+        says "I2: somebody waits for what is there"];
+    /// `join` takes something without settling waiters it unblocked.
+    JoinWithoutLaw => ["carrick-sync model::threads::many::take_lets_somebody_go_any"
+        says "I2: somebody waits for what is there"];
+    /// New waiters join at the front of the queue instead of the back.
+    LifoQueue => ["carrick-sync model::threads::many::served_in_order"
+        says "a thread sleeps for ever"];
+    /// A FIFO gate skips a first waiter that isn't ready yet.
+    FifoSkipsFirst => ["carrick-sync model::threads::many::first_in_line_is_served_first"
+        says "I10: the second in line overtook the first"];
+    /// `try_briefly` keeps retrying even after someone else has queued.
+    TryBriefIgnoresQueue => ["carrick-sync model::locks::many::readers_behind_a_writer"
+        says "try_briefly spun while a writer was queued"];
+    /// `Ended::by` reports an attention alert before a kill.
+    AttentionBeforeKill => ["carrick-sync model::threads::many::kill_comes_first"
+        says "Err(Attention(Attention(Alerts(2))))"];
+    /// `Word::alive` reads with `Relaxed` instead of `Acquire`.
+    AliveRelaxed => ["carrick-sync model::threads::many::kill_seen_by_alive_carries"
+        says "I13: the kill came without its news"];
+    /// `Word::disarm` reads with `Relaxed` instead of `Acquire`.
+    DisarmRelaxed => ["carrick-sync model::threads::many::alert_that_wakes_carries"
+        says "I13: claimed while arming, without its news"];
+    /// `Word::arm` returns alerts from a `Relaxed` load when it refuses a wait.
+    ArmRefusesRelaxed => [
+        "carrick-sync model::threads::many::refused_alert_carries"
+            says "I13: the alert came without its news",
+        "carrick-sync model::threads::many::refused_any_alert_carries"
+            says "I13: the alert came without its news"];
+    /// `Timers::tick` lets the clock move backwards.
+    ClockGoesBack => ["carrick-sync model::objects::many::clock_never_goes_back"
+        says "the clock went backwards"];
+    PromptTakesKill => ["carrick-sync model::threads::many::prompt"
+        says "I8: a prompt wait ended without its result"];
+    /// After a requeue, unlinked under the old gate's lock.
+    StaleHome => ["carrick-sync model::threads::many::requeue_deadline"
+        says "Causality violation: Concurrent write accesses"];
+    /// Waiting on several, leaves only the gate that won.
+    AnyStays => ["carrick-sync model::threads::many::any"
+        says "I6: a waiter went away while it was in a queue"];
+    /// `wait_any` lets an alert hide a ready gate.
+    AnyRefusedBlind => ["carrick-sync model::threads::many::any_ready_and_signalled"
+        says "a pending signal hid a ready descriptor"];
+    /// A `take` that lets an earlier waiter go isn't noticed.
+    OnePass => [
+        "carrick-sync model::threads::many::two_passes"
+            says "I2: somebody waits for what is there",
+        "carrick-sync model::objects::many::object_lets_an_earlier_waiter_go"
+            says "I2: somebody waits for what is there"];
+    /// A newcomer doesn't look at the FIFO queue.
+    Barge => [
+        "carrick-sync model::threads::many::fifo_quits"
+            says "I10: a newcomer overtook the first waiter",
+        "carrick-sync model::locks::many::readers_behind_a_writer"
+            says "a reader overtook a queued writer"];
+    /// The next errand is looked up after this one has run.
+    NextReadLate => [
+        "carrick-sync model::threads::many::wake_all"
+            says "a thread sleeps for ever",
+        "carrick-sync model::objects::many::objects_in_a_row"
+            says "O2: objects were never let go"];
+    /// Nobody interrupts a thread in user mode.
+    NoNudge => ["carrick-sync model::threads::many::user_mode"
+        says "a thread sleeps for ever"];
+    /// The interrupt comes before what it is about. Not in this crate: a kernel's `nudge`.
+    NudgeCarriesNothing => ["carrick-sync model::threads::many::user_mode"
+        says "a thread sleeps for ever"];
+    /// The thread runs before what it was queued for is there. A kernel's `queue`.
+    QueueCarriesNothing => [
+        "carrick-sync model::threads::many::kill"
+            says "I1: a wait ended that nothing claimed",
+        "carrick-sync model::threads::many::alert_carries"
+            says "I1: a wait ended that nothing claimed",
+        "carrick-sync model::threads::many::wake_all"
+            says "Causality violation: Concurrent read and write accesses"];
+    /// Opening the last lock doesn't queue the threads that were woken under it.
+    WokenNeverQueued => ["carrick-sync model::locks::many::threads_queue_after_the_outer_lock"
+        says "O7: a CPU went on with something left to do"];
+    /// The clock's next deadline is that of the first in its queue, which came first.
+    TickLooksAtOne => ["carrick-sync model::objects::many::clock_says_what_is_next"
+        says "I2: a clock's queue is out of order"];
+    /// A timer that belongs in the middle of the clock's queue is appended to the back.
+    TimerMiddleToBack => ["carrick-sync model::objects::many::timers_in_any_order"
+        says "I2: a clock's queue is out of order"];
+    /// A timer goes ahead of those that were set earlier for the same moment.
+    EqualTimerGoesFirst => ["carrick-sync model::objects::many::equal_timers_in_the_order_they_came"
+        says "[5, 5, 5, 5]"];
+    /// Not in this crate: a personality that looks at its signals, and then clears the alert.
+    LooksThenClears => ["carrick-sync model::threads::many::signal"
+        says "a thread sleeps for ever"];
+    // Locks.
+    UnlockRelaxed => ["carrick-sync model::locks::many::spinlock"
+        says "Causality violation: Concurrent write accesses"];
+    /// A requeue whose two words share a gate.
+    LocksOneGateTwice => ["carrick-sync model::threads::many::requeue_same_gate"
+        says "a thread sleeps for ever"];
+    /// Two locks of one level taken in call order instead of address order.
+    LocksPairInCallOrder => [
+        "carrick-sync model::threads::many::requeues_cross"
+            says "a thread sleeps for ever",
+        "carrick-sync model::threads::many::requeues_cross_reversed"
+            says "a thread sleeps for ever"];
+    /// Taking a second spinlock when all of them are one.
+    LocksTheOneLockTwice => [
+        "carrick-sync model::locks::one::threads_queue_after_the_outer_lock"
+            says "a thread sleeps for ever",
+        "carrick-sync model::objects::one::object_granted_once"
+            says "a thread sleeps for ever"];
+    // Objects.
+    SettleSkipsAnObject => ["carrick-sync model::objects::many::object_granted_once"
+        says "I2: somebody waits for what is there"];
+    /// A grant links the errand though it is on a list already.
+    ObjectLinkedTwice => [
+        "carrick-sync model::objects::many::object_withdrawn_from_another_cpus_list"
+            says "O3: an errand ran that wasn't listed",
+        "carrick-sync model::objects::many::object_on_three_cpus"
+            says "O3: an errand ran that wasn't listed"];
+    /// `withdraw` returns the result, and `granted` gets it too.
+    ObjectRunsTwice => ["carrick-sync model::objects::many::object_withdrawn_while_granted"
+        says "O1: a result was handed over twice"];
+    /// `withdraw` says there was no result, and drops it.
+    ResultDropped => [
+        "carrick-sync model::objects::many::object_withdrawn_while_granted"
+            says "O1: a token was lost or made up",
+        "carrick-sync many_locks"
+            says "I4: tokens: "];
+    /// The node keeps nobody alive.
+    NodeTakesNoCount => ["carrick-sync model::objects::many::object_kept_alive_while_enrolled"
+        says "O2: an object went away while its node was in use"];
+    /// `withdraw` gives the count back while the errand is on a list.
+    WithdrawFreesALinkedNode => ["carrick-sync model::objects::many::object_withdrawn_and_dropped"
+        says "a lock was used after it went away"];
+    CountNeverGivenBack => [
+        "carrick-sync model::objects::many::object_granted_once"
+            says "O2: objects were never let go",
+        "carrick-sync many_locks"
+            says "O2: readers: "];
+    /// An errand that was left behind gives back the count of the new wait.
+    ErrandTakesTheNewCount => ["carrick-sync model::objects::many::object_withdrawn_from_another_cpus_list"
+        says "O1: a node was granted that didn't wait"];
+    /// The errand takes the lock of a gate that may have gone.
+    AnErrandFollowsItsGate => ["carrick-sync model::objects::many::gate_dropped_after_the_grant"
+        says "a lock was used after it went away"];
+    /// The idle check looks for the gate where the node joined it. It may have moved since.
+    ACheckFollowsItsGate => ["carrick-sync model::objects::stops::gate_moved_with_a_node_in_it"
+        says "a lock was used after it went away"];
+    /// Skips the address-match rule (the queue moves with its gate, so the queue check alone
+    /// would still be memory-safe).
+    SkipsHomeCheck => [
+        "carrick-sync model::objects::stops::gate_moved_with_a_node_in_it"
+            says "it didn't stop",
+        "carrick-sync model::objects::stops::gate_moved_and_then_withdrawn_from"
+            says "it didn't stop"];
+    /// Trusts the node's saved gate address without looking for it in this gate's queue.
+    SkipsQueueCheck => [
+        "carrick-sync model::objects::stops::gate_replaced_with_a_node_in_it"
+            says "it didn't stop",
+        "carrick-sync model::objects::stops::gate_replaced_and_checked"
+            says "it didn't stop"];
+    /// An object that joins a gate that is ready for it isn't noticed.
+    ObjectNobodyChecks => ["carrick-sync model::objects::many::object_enrols_as_it_becomes_ready"
+        says "I2: somebody waits for what is there"];
+    /// The state is looked at in one hold, and the node joins in the next.
+    ObjectChecksThenEnrols => ["carrick-sync model::objects::many::object_enrols_as_it_becomes_ready"
+        says "I2: somebody waits for what is there"];
+    /// The errand resets its node after `granted`, which may have enrolled it again.
+    ClearsAfterGranted => ["carrick-sync model::objects::many::object_enrols_again_from_granted"
+        says "O1: a node was granted that didn't wait"];
+    /// One round of the drain list, without what the errands added.
+    DrainsOnce => ["carrick-sync model::objects::many::object_before_idle"
+        says "O7: a CPU went on with something left to do"];
+    /// Not in this crate: a timer that was set again takes a late call for the new time.
+    TrustsALateCall => ["carrick-sync model::objects::many::object_timer_set_again_as_it_fires"
+        says "it fired at 5 for 9"];
+}

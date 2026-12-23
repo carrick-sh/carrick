@@ -1,6 +1,6 @@
 //! Threads that wait. The first 25 come from the prototype (#4403).
 use super::{platform::*, scenarios, stops};
-use crate::{mistake::did, *};
+use crate::{story::did, *};
 use loom::sync::atomic::AtomicU32;
 use std::{
     pin::pin,
@@ -762,11 +762,11 @@ fn idle_check<const ONE: bool>() {
     join(t);
 }
 fn did_anyone(what: &str) -> bool {
-    mistake::story().iter().any(|(_, did)| *did == what)
+    story::story().iter().any(|(_, did)| *did == what)
 }
 fn until_parked(n: usize) {
     let me = std::format!("ThreadId({n})");
-    while !mistake::story()
+    while !story::story()
         .iter()
         .any(|(who, did)| *did == "parks" && *who == me)
     {
