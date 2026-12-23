@@ -1427,7 +1427,7 @@ pub struct Program { pub file: Vec<u8>, pub args: Vec<CString>, pub env: Vec<CSt
 | `calls`, `lines` | the timed ones (D7) |
 | `touches` | writes a byte into each page of 100 MiB that nobody has used before, and says how many that were. `touches none` writes into none |
 | `times` | runs another one, and says how long that took: Docker's side of `against-docker` (1.6b) |
-| `toy_hello`, `toy_token` | for the toy, as flat code of at most 256 bytes. The linker writes it: `-C link-arg=--oformat=binary`. 1.2b says what `toy_token` relies on. T4b adds `toy_keeps`, `toy_lost`, `toy_undefined`, `toy_calls` and `toy_computes`, and 1.2b `toy_spins` and `toy_passes` |
+| `toy_hello`, `toy_token` | for the toy, as flat code of at most 256 bytes. The linker writes it: `-C link-arg=--oformat=binary`. 1.2b says what `toy_token` relies on. T4b adds `toy_keeps`, `toy_lost`, `toy_undefined`, `toy_calls` and `toy_computes`, and 1.2b `toy_spins` and `toy_passes`. `toy_meets` is for `a_token_between_two_cpus` (1.6a) |
 | `toy_pages`, `toy_endless` | for the toy too. One writes more than a stream holds, the other writes until its output is refused (T6) |
 
 Don't take `x86_hello.S` from `main`: it ends with `exit`, which this slice doesn't have. On arm64 Linux gives programs 48 bits of address and we give 47, a recorded limit, so `edges` tests past 48 there.
@@ -1455,7 +1455,7 @@ T6's `the_first_line` stays as the smallest row. **One machine at a time in a pr
 | `every_listed_program_ran` | `hello`, `edges`, `fault`, `calls` and `touches` do the same as on real Linux, each on a machine of its own with two CPUs. A program of the list either runs, or the test names it and says why not: `limits` makes a pipe of its own, and `lines` is for `against-docker` |
 | `a_program_that_must_fail_fails` | the comparison sees another status, another signal, other words, words that are missing, and another program's record |
 | `the_toy_beside_hello` | two kinds in one kernel |
-| `a_token_between_two_cpus` | `toy_token` again, now with the host library. Mostly both programs share a CPU, so it counts how often the other CPU was woken for the token, and goes on until that is 100 times |
+| `a_token_between_two_cpus` | `toy_meets`: as `toy_token`, but with the toy's call `MEET = 8`. The toy counts how often one CPU was told to wait for the token while the other was already on its way to hand it on, and both go on until that was 20 times. Only then can a gate that looks and queues in two holds lose the token. Passes and wakes are no measure: a million passes with tens of thousands of wakes had only some 5 such meetings on an M4, and some 17 on KVM |
 | `a_token_beside_hello` | the same while 100 `hello`s or more come and go |
 | `hello_makes_exactly_these_requests` | 10: two `NextCommand`, two `Open`, two `Send`, two `Close`, `Loaded` and `Ended`. At most that many doorbells, and on one CPU exactly 6. A CPU leaves the guest for each doorbell, and each CPU once more, to halt: nothing else takes it out |
 | `a_write_to_an_idle_stream_is_one_trip` | what a line costs with `Stdio::Captured`: one request and one trip, and never more |

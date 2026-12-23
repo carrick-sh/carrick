@@ -1,5 +1,5 @@
-//! A second personality, with seven calls: write a line to one of two outputs, exit, start a program and wait for it
-//! or not, kill it, and pass a token. It shows that nothing in the core belongs to Linux.
+//! A second personality, with eight calls: write a line to one of two outputs, exit, start a program and wait for it
+//! or not, kill it, and pass a token in two ways. It shows that nothing in the core belongs to Linux.
 #[cfg(not(target_os = "none"))]
 use crate::fake_cpu::FakeRegs;
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserRegs, UserVa, VaRange};
@@ -9,7 +9,11 @@ use carrick_sync::{
     Alerts, At, Drain, Ended, Gate, Law, Level, Locked, ObjectL, State, Top, Until,
 };
 use carrick_wire::{End, How, PersonalityName, Racy, StartError};
-use core::fmt::Write;
+use core::{
+    convert::Infallible,
+    fmt::Write,
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
+};
 
 pub const TOY: PersonalityName = PersonalityName::of(b"toy");
 
@@ -26,6 +30,9 @@ pub const START_BESIDE: u64 = 5;
 pub const WRITE_ERROR: u64 = 6;
 /// Takes nothing. Kills the program that it has started last, if there is one, and answers 0 at once.
 pub const KILL: u64 = 7;
+/// As `PASS`, but answers with how often two CPUs have met at the token: one was told to wait for it while another was
+/// already on its way to hand it on. On one CPU that never happens.
+pub const MEET: u64 = 8;
 /// Bytes in a toy program. They cross the kernel's stack, which is small.
 pub const MAX_CODE: usize = 256;
 
@@ -113,6 +120,8 @@ pub struct Toy<S: Sys> {
     token: Gate<Token, ObjectL, S>,
     never: Gate<Never, ObjectL, S>,
     passed: fn(),
+    /// How many are in `MEET` and haven't had the token's lock yet.
+    coming: AtomicU32,
 }
 impl<S: Sys> Toy<S> {
     /// Calls `passed` each time that somebody has handed the token on.
@@ -123,6 +132,7 @@ impl<S: Sys> Toy<S> {
             token: Gate::new(Token::default()),
             never: Gate::new(Never),
             passed,
+            coming: AtomicU32::new(0),
         }
     }
 }
@@ -135,20 +145,30 @@ struct Token {
     last: u64,
     /// How many threads there ever were. Each has its number from here.
     threads: u64,
+    /// What `MEET` answers with.
+    meetings: u64,
+}
+/// What the token said when it was handed on.
+struct Handed {
+    passes: u64,
+    meetings: u64,
 }
 impl State for Token {
     /// The number of the thread that wants it.
     type Want = u64;
-    type Got = u64;
+    type Got = Handed;
     const NAME: &'static str = "the toy's token";
     fn ready(&self, who: &u64) -> bool {
         self.last != *who
     }
     /// Whoever gets it has handed it on at once.
-    fn take(&mut self, who: &u64) -> u64 {
+    fn take(&mut self, who: &u64) -> Handed {
         self.last = *who;
         self.passes += 1;
-        self.passes
+        Handed {
+            passes: self.passes,
+            meetings: self.meetings,
+        }
     }
 }
 /// What a load waits for that is stuck.
@@ -301,9 +321,29 @@ impl<S: Sys> ToyThread<S> {
     }
     fn pass(&self, cx: &mut Cx<'_, S>) -> Result<u64, Early> {
         let token = &self.toy.token;
-        let passes = token.wait(&mut cx.at, &cx.me, self.number, Until::default())?;
+        let handed = token.wait(&mut cx.at, &cx.me, self.number, Until::default())?;
         (self.toy.passed)();
-        Ok(passes)
+        Ok(handed.passes)
+    }
+    /// Nothing interrupts a thread between its two steps here. So if one is refused while another has done only the
+    /// first, that one is on another CPU, and is the next to hand the token on. A gate that looks and queues in two
+    /// holds of its lock would let it in between them.
+    fn meet(&self, cx: &mut Cx<'_, S>) -> Result<u64, Early> {
+        let Toy { token, coming, .. } = self.toy;
+        coming.fetch_add(1, Relaxed);
+        let look = |token: &mut Token, _: &mut At<'_, ObjectL>| {
+            let others = coming.fetch_sub(1, Relaxed) > 1;
+            if others && !token.ready(&self.number) {
+                token.meetings += 1
+            }
+            Ok(())
+        };
+        let until = Until::default();
+        let Ok::<_, Infallible>(handed) =
+            token.wait_unless(&mut cx.at, &cx.me, self.number, until, look);
+        let handed = handed?;
+        (self.toy.passed)();
+        Ok(handed.meetings)
     }
     /// The program is code in the caller's memory. Returns its exit code once it has ended.
     fn start(&self, cx: &mut Cx<'_, S>, program: UserRange) -> Result<u64, Early> {
@@ -367,6 +407,7 @@ where
             START => range.and_then(|program| self.start(cx, program)),
             START_BESIDE => range.and_then(|program| self.start_beside(cx, program).map(|_| 0)),
             PASS => self.pass(cx),
+            MEET => self.meet(cx),
             KILL => {
                 self.kill(cx);
                 Ok(0)
