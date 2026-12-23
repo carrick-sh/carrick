@@ -2,7 +2,7 @@
 //! CPU keeps more order than it was asked for. So Miri runs this, and sees whether the orders arrive. `slots.rs`
 //! has the whole table, and that is too much for it.
 use carrick_wire::Ends;
-use std::{cell::UnsafeCell, sync::atomic::AtomicU32, thread};
+use std::{cell::Cell, sync::atomic::AtomicU32, thread};
 
 const PLACES: usize = 4;
 /// Its tail, its head, and its places.
@@ -25,17 +25,13 @@ impl Ring {
         }
     }
 }
-/// Plain bytes for each number. Whoever has the number may use them.
-struct Slots([UnsafeCell<u32>; PLACES]);
-// SAFETY: a number is on one side at a time.
+/// A plain number that belongs to each number in the ring.
+struct Slots([Cell<u32>; PLACES]);
+// SAFETY: a number is on one side at a time, and only that side uses what belongs to it.
 unsafe impl Sync for Slots {}
 impl Slots {
-    /// # Safety
-    /// The caller has the number.
-    unsafe fn change(&self, number: u32, change: impl FnOnce(u32) -> u32) {
-        let slot = self.0[number as usize].get();
-        // SAFETY: the caller's.
-        unsafe { slot.write(change(slot.read())) }
+    fn of(&self, number: u32) -> &Cell<u32> {
+        &self.0[number as usize]
     }
 }
 
@@ -44,31 +40,22 @@ impl Slots {
 fn what_belongs_to_a_number_comes_with_it() {
     const ROUNDS: u32 = 3 * PLACES as u32;
     let (there, back) = (Ring::default(), Ring::default());
-    let slots = Slots(Default::default());
+    let slots = &Slots(Default::default());
     thread::scope(|s| {
         s.spawn(|| {
             for _ in 0..ROUNDS {
                 let number = there.next();
-                // SAFETY: it has just come.
-                unsafe { slots.change(number, |was| was + 1) };
+                let slot = slots.of(number);
+                slot.set(slot.get() + 1);
                 back.send(number)
             }
         });
         for round in 0..ROUNDS {
             let number = round % PLACES as u32;
-            // SAFETY: it has come back, or was never sent.
-            unsafe { slots.change(number, |_| round) };
+            slots.of(number).set(round);
             there.send(number);
             assert_eq!(back.next(), number);
-            let mut found = 0;
-            // SAFETY: it has just come back.
-            unsafe {
-                slots.change(number, |now| {
-                    found = now;
-                    now
-                })
-            };
-            assert_eq!(found, round + 1, "what the other side wrote");
+            assert_eq!(slots.of(number).get(), round + 1);
         }
     });
 }
