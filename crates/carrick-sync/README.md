@@ -84,7 +84,8 @@ call `granted` while the first call is still finishing. So it enrols last.
   two-gate scenario runs in both orders.
 - **The gate checks itself.** Whenever its lock opens, a build with debug assertions looks at everybody
   in the queue, and stops if I2 doesn't hold or a clock's queue isn't sorted. So a scenario only has to
-  cause trouble. The check touches no atomic, so it gives the model no more orders to try.
+  cause trouble. Only the idle check opens the lock without that: it reports what is wrong and goes on. The
+  check touches no atomic, so it gives the model no more orders to try.
 - **Planted mistakes** (`src/mistakes.rs`) show that the scenarios can fail. Each names the scenarios that
   must notice it, and what they say then. `scripts/mistakes.sh` plants them all, one at a time.
 - **The storm** (`tests/storm/main.rs`) runs the crate as it ships on real threads, under load. Miri runs

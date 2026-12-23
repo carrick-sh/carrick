@@ -77,6 +77,18 @@ carrick_wire::mistakes! {
     /// `join` takes something without settling waiters it unblocked.
     JoinWithoutLaw => ["carrick-sync model::threads::many::take_lets_somebody_go_any"
         says "I2: somebody waits for what is there"];
+    /// A pulse changes the state and changes it back, and nobody was let go in between.
+    PulseWithoutLaw => ["carrick-sync model::threads::many::futex"
+        says "I2: somebody waits for what is there"];
+    /// The same for a requeue, which wakes some before it moves the others.
+    RequeueWakesWithoutLaw => ["carrick-sync model::threads::many::requeue_wakes_too"
+        says "I2: somebody waits for what is there"];
+    /// Whoever was moved to where he could go at once still waits.
+    RequeueMovesWithoutLaw => [
+        "carrick-sync model::threads::many::moved_to_a_ready_gate"
+            says "I2: somebody waits for what is there",
+        "carrick-sync model::threads::many::moved_within_a_ready_gate"
+            says "I2: somebody waits for what is there"];
     /// New waiters join at the front of the queue instead of the back.
     LifoQueue => ["carrick-sync model::threads::many::served_in_order"
         says "a thread sleeps for ever"];

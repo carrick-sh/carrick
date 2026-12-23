@@ -71,6 +71,8 @@ scenarios! {
     take_lets_somebody_go_any = take_lets_somebody_go(2), None;
     head_any_leaves = head_any_leaves(), Some(3);
     moved_to_a_ready_gate = moved_to_a_ready_gate(), None;
+    moved_within_a_ready_gate = moved_within_a_ready_gate(), None;
+    requeue_wakes_too = requeue_wakes_too(), None;
 }
 stops! {
     one_watch_twice = one_watch_twice(), "I6: a place joined two queues";
@@ -1156,6 +1158,40 @@ fn moved_to_a_ready_gate<const ONE: bool>() {
     }
     assert_eq!(join(t), 1);
     assert_eq!(left(&g), 1 - moved);
+}
+/// The same within one gate: he wanted two, and now wants the one that is there.
+fn moved_within_a_ready_gate<const ONE: bool>() {
+    let (w, g) = (World::<ONE>::new(), gate(Tokens::<false>(1)));
+    let t = go!([w, g] g.wait(&mut top(), &w.me(0), 2, FOREVER).unwrap());
+    until_parked(1);
+    // SAFETY: the scenario keeps it until every thread has stopped.
+    let to: &'static Gate<_, _, _> = unsafe { &*std::ptr::from_ref(&**g) };
+    let pick = |n: &u32| (*n == 2).then_some(1);
+    let r = to.pulse_and_requeue(to, &mut top(), 1, |_| Ok::<_, ()>(()), pick, |_| ());
+    assert_eq!(r.unwrap().1, 1);
+    assert_eq!(join(t), 1);
+    assert_eq!(left(&g), 0);
+}
+/// `FUTEX_CMP_REQUEUE` wakes one, and has nobody left to move.
+fn requeue_wakes_too<const ONE: bool>() {
+    let (w, f, g) = (
+        World::<ONE>::new(),
+        gate(Bucket::default()),
+        gate(Bucket::default()),
+    );
+    let t = go!([w, f] f.wait(&mut top(), &w.me(0), 1, FOREVER).unwrap());
+    until_parked(1);
+    // SAFETY: the scenario keeps both until every thread has stopped.
+    let (from, to): (&'static Gate<_, _, _>, &'static Gate<_, _, _>) =
+        unsafe { (&*std::ptr::from_ref(&**f), &*std::ptr::from_ref(&**g)) };
+    let set = |b: &mut Bucket| {
+        b.arm(1, 1);
+        Ok::<_, ()>(())
+    };
+    let pick = |k: &u32| (*k == 1).then_some(2);
+    let r = from.pulse_and_requeue(to, &mut top(), 1, set, pick, Bucket::done);
+    assert_eq!(r, Ok((1, 0)), "I9: the wake count is wrong");
+    join(t)
 }
 /// `y` won the first time, and nobody fetched it. The second time `x` is there at once.
 fn old_result_of_a_watch_that_never_joined<const ONE: bool>() {

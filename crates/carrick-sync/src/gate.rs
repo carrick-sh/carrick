@@ -503,7 +503,9 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     ) -> R {
         self.hold(at, |w, at| {
             set(&mut w.state);
-            w.settle(at);
+            if !wrong!(PulseWithoutLaw) {
+                w.settle(at);
+            }
             // Afterwards, whoever has been overlooked waits for something that isn't there any more.
             w.audit();
             clear(&mut w.state)
@@ -525,15 +527,21 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     ) -> Result<(R, u32), E> {
         self.0.hold_pair(&to.0, at, |a, mut b, at| {
             let done = set(&mut a.state).map(|()| {
-                a.settle(at);
+                if !wrong!(RequeueWakesWithoutLaw) {
+                    a.settle(at);
+                }
                 a.audit();
                 let r = clear(&mut a.state);
                 (r, a.shift(b.as_deref_mut(), to, n, pick))
             });
-            a.settle(at);
+            if !wrong!(RequeueMovesWithoutLaw) {
+                a.settle(at);
+            }
             a.audit();
             if let Some(b) = b {
-                b.settle(at);
+                if !wrong!(RequeueMovesWithoutLaw) {
+                    b.settle(at);
+                }
                 b.audit()
             }
             done

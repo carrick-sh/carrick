@@ -512,7 +512,14 @@ impl State {
         }
         if path.is_traversed() {
             let mut seed = [0; MAX_ATOMIC_HISTORY];
-            let n = self.matching(&mut seed, |i| self.is_readable(threads, i));
+            let mut n = self.matching(&mut seed, |i| self.is_readable(threads, i));
+            if wrong!(TheLaterOneIsNewest) {
+                let age = |i: &u8| {
+                    (index(self.cnt - 1) + self.stores.len() - *i as usize) % self.stores.len()
+                };
+                seed[0] = *seed[..n].iter().min_by_key(|i| age(i)).unwrap();
+                n = 1;
+            }
             path.push_load(&seed[..n]);
         }
         let newest = path.branch_load();
