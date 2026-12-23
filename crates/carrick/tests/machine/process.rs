@@ -212,19 +212,22 @@ fn a_slow_lent_descriptor_stops_nothing_else() {
             let all = all.expect(20, 0, CLOSED);
             let all = all.step(Step::HALT, HaltCode::DONE.0, &[]);
 
-            wait_for_the_other();
-            let machine = builder(KERNEL.clone()).cpus(1).start(LIMIT).unwrap();
-            let first = machine.run(LaunchSpec {
-                stdout: Stdio::Inherit,
-                ..piped(all)
+            let before = threads();
+            let machine = one_cpu();
+            let (first, [mut reader, _]) = with_pipes_for_ours(|| {
+                machine.run(LaunchSpec {
+                    stdout: Stdio::Inherit,
+                    ..piped(all)
+                })
             });
+            // The write has begun, and has far more than fits.
+            reader.read_exact(&mut [0]).unwrap();
             let output = machine.run(script().end()).unwrap().wait_with_output();
             assert_eq!(output.unwrap().stdout.bytes.len(), 5);
+            assert!(!guest_memory().is_empty(), "nobody sees the machine's");
             let (grace, start) = (Duration::from_millis(100), Instant::now());
             let why = machine.shutdown(grace);
             let why = why.expect_err("nobody hears that a thread hangs");
-            #[cfg(target_os = "linux")]
-            no_guest_memory_is_left();
             // The program has had it, and then whoever reads.
             assert!(start.elapsed() >= 2 * grace, "{:?}", start.elapsed());
             assert_eq!(
@@ -232,14 +235,11 @@ fn a_slow_lent_descriptor_stops_nothing_else() {
                 "the machine has stopped, but nobody has read our [Stdout] in time"
             );
             assert!(matches!(first.unwrap().wait(), Err(Error::Stopped)));
-            nothing_is_left("while a thread hangs");
+            only_the_hang_is_left("shutdown", &before);
+            drop(reader);
         })
     };
-    let mut child = child.spawn().unwrap();
-    let stdout = until_it_waits(&mut child);
-    go_on(&mut child);
-    went_well(child);
-    drop(stdout);
+    went_well(child.stdout(To::null()).spawn().unwrap());
 }
 
 /// A write to our standard output hangs, and one to our standard error. However the machine ends, nobody waits for
@@ -275,13 +275,11 @@ fn two_writes_that_hang_hold_up_nobody() {
                     // Each write has begun, and has far more than fits.
                     reader.read_exact(&mut [0]).unwrap();
                 }
+                assert!(!guest_memory().is_empty(), "nobody sees the machine's");
                 let waits = thread::spawn(|| program.wait_with_output());
                 end(machine);
                 waits.join().unwrap().unwrap_err();
-                #[cfg(target_os = "linux")]
-                no_guest_memory_is_left();
-                nothing_is_left(what);
-                assert_ne!(threads(), before, "nothing hangs");
+                only_the_hang_is_left(what, &before);
                 drop(readers);
                 while threads() != before {
                     thread::yield_now();
@@ -311,18 +309,69 @@ fn with_pipes_for_ours<T>(launch: impl FnOnce() -> T) -> (T, [io::PipeReader; 2]
     (done, [out, err])
 }
 
+/// The machine has gone with all of its memory, and all the while a thread of ours was still in its write. If a pipe had
+/// taken everything, that thread would have gone too, and nothing would be shown.
+fn only_the_hang_is_left(what: &str, before: &Threads) {
+    let left = guest_memory();
+    assert!(
+        left.is_empty(),
+        "{what}: guest memory is still there: {left:x?}"
+    );
+    nothing_is_left(what);
+    assert_ne!(threads(), *before, "{what}: nothing hangs");
+}
+/// Every piece of this process's memory that may be a machine's, from where to where. Whoever finds none after a machine
+/// has to have found one before.
 #[cfg(target_os = "linux")]
-fn no_guest_memory_is_left() {
+fn guest_memory() -> Vec<(u64, u64)> {
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-    let len = |line: &str| {
+    let piece = |line: &str| {
         let (from, to) = line.split(' ').next()?.split_once('-')?;
         let at = |hex| u64::from_str_radix(hex, 16).ok();
-        at(to)?.checked_sub(at(from)?)
+        Some((at(from)?, at(to)?))
     };
-    let left: Vec<_> = (maps.lines())
-        .filter(|line| len(line).unwrap() >= RAM)
-        .collect();
-    assert!(left.is_empty(), "guest memory is still there: {left:?}");
+    let all = maps.lines().map(|line| piece(line).unwrap());
+    all.filter(|(from, to)| to - from >= RAM).collect()
+}
+/// There others have pieces of that size too, such as the allocator. But a forked child gets those.
+#[cfg(target_os = "macos")]
+fn guest_memory() -> Vec<(u64, u64)> {
+    /// `VM_REGION_BASIC_INFO_64`, in so many words. The third says what a child gets.
+    const BASIC: i32 = 9;
+    const WORDS: u32 = 9;
+    const NOTHING: i32 = 2;
+    /// `KERN_INVALID_ADDRESS`: nothing is there, or behind it.
+    const NO_MORE: i32 = 1;
+    unsafe extern "C" {
+        fn mach_vm_region(
+            task: libc::mach_port_t,
+            at: *mut u64,
+            len: *mut u64,
+            what: i32,
+            info: *mut i32,
+            words: *mut u32,
+            object: *mut libc::mach_port_t,
+        ) -> libc::kern_return_t;
+    }
+    let (mut all, mut at) = (Vec::new(), 0);
+    loop {
+        let (mut len, mut info, mut words, mut object) = (0, [0; WORDS as usize], WORDS, 0);
+        // SAFETY: it fills these in, and no more words than we say.
+        let done = unsafe {
+            #[expect(deprecated, reason = "libc wants another crate for this one number")]
+            let me = libc::mach_task_self();
+            let info = info.as_mut_ptr();
+            mach_vm_region(me, &mut at, &mut len, BASIC, info, &mut words, &mut object)
+        };
+        if done == NO_MORE {
+            return all;
+        }
+        assert_eq!((done, words), (0, WORDS), "at {at:#x}");
+        if len >= RAM && info[2] == NOTHING {
+            all.push((at, at + len));
+        }
+        at += len;
+    }
 }
 
 /// Our standard output never blocks, and nobody reads it. The program's own pipe is full too. Nobody computes then
@@ -769,7 +818,11 @@ fn left_to_others() -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 #[cfg(target_os = "linux")]
-fn threads() -> Vec<String> {
+type Threads = Vec<String>;
+#[cfg(target_os = "macos")]
+type Threads = usize;
+#[cfg(target_os = "linux")]
+fn threads() -> Threads {
     let all = std::fs::read_dir("/proc/self/task").unwrap();
     // One that has just ended has no name any more.
     let names =
@@ -779,7 +832,7 @@ fn threads() -> Vec<String> {
     names
 }
 #[cfg(target_os = "macos")]
-fn threads() -> usize {
+fn threads() -> Threads {
     let mut info = MaybeUninit::<libc::proc_taskinfo>::uninit();
     let len = size_of::<libc::proc_taskinfo>() as i32;
     // SAFETY: it fills in so many bytes, about this process.
