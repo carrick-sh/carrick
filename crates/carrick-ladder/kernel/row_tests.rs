@@ -95,8 +95,8 @@ fn panic(info: &PanicInfo<'_>) -> ! {
 #[used]
 #[unsafe(link_section = ".note.carrick")]
 static NOTE: ElfNote = note([ROW, TOY, NOBODY, NOBODY]);
-const ROW: PersonalityName = PersonalityName::new("row");
-const NOBODY: PersonalityName = PersonalityName::new("");
+const ROW: PersonalityName = PersonalityName::of(b"row");
+const NOBODY: PersonalityName = PersonalityName::of(b"");
 
 fn shared() -> &'static Shared {
     let page = Frame(Shared::at(record()).0 / PAGE as u64);

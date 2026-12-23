@@ -1,4 +1,5 @@
 //! Which CPU to interrupt for a thread that may be changing its CPU.
+use crate::wrong;
 use carrick_wire::{CpuId, Shared};
 use core::sync::atomic::Ordering::Relaxed;
 

@@ -131,7 +131,7 @@ macro_rules! mistakes {
         impl Mistake {
             pub const fn number(self) -> u32 {
                 match self {
-                    $(Mistake::$name => $crate::mistake_number($crate::mistakes!(@name $name)),)+
+                    $(Mistake::$name => const { $crate::mistake_number($crate::mistakes!(@name $name)) },)+
                 }
             }
         }
