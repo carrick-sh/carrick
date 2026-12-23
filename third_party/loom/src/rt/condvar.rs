@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use tracing::trace;
 
 use super::Location;
+use carrick_wire::wrong;
 
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct Condvar {
@@ -97,7 +98,7 @@ impl Condvar {
 impl State {
     /// The last access of all is enough: whoever uses it depends on everybody before.
     pub(super) fn dependent_accesses(&self) -> impl Iterator<Item = &Access> {
-        self.last_access.iter()
+        self.last_access.iter().filter(|_| !wrong!(CondvarIsNoStep))
     }
 
     pub(super) fn set_last_access(&mut self, path_id: usize, version: &VersionVec) {

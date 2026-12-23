@@ -478,7 +478,11 @@ impl State {
                 // Store the new value, initializing with the `sync` value from
                 // the load. This is our (hacky) way to establish a release
                 // sequence.
-                let sync = self.stores[index].sync;
+                let sync = if wrong!(ReadModifyWriteEndsARelease) {
+                    Synchronize::new()
+                } else {
+                    self.stores[index].sync
+                };
                 let new = self::index(self.cnt);
                 self.store(threads, sync, next, success);
 
@@ -505,6 +509,9 @@ impl State {
     /// because a read-modify-write may have taken an old value since. If nothing says which of two is
     /// newer, it's the one that ran later. In another order that is the other one.
     fn newest(&mut self, threads: &thread::Set) -> usize {
+        if wrong!(LastIsNewest) {
+            return index(self.cnt - 1);
+        }
         let from = (self.cnt as usize).saturating_sub(self.stores.len()) as u16;
         let newest = (from..self.cnt)
             .rev()
@@ -710,7 +717,9 @@ impl State {
         self.matching(dst, |i| {
             let stale =
                 !self.order.is_newest(i) && self.stores[i].first_seen.is_seen_before_yield(threads);
-            !stale && !self.order.is_taken(i) && self.is_readable(threads, i)
+            let gone = self.order.is_taken(i)
+                || wrong!(ReadModifyWriteTakesTheNewest) && !self.order.is_newest(i);
+            !stale && !gone && self.is_readable(threads, i)
         })
     }
 
@@ -729,7 +738,9 @@ impl State {
     pub(super) fn fence_acq(&mut self, threads: &mut thread::Set) {
         for store in self.stores_mut() {
             // Only what this thread itself has read, [atomics.fences] 4.
-            if store.first_seen.0[threads.active_id().as_usize()] != u16::MAX {
+            let mine = store.first_seen.0[threads.active_id().as_usize()] != u16::MAX;
+            let known = store.first_seen.is_known_to(&threads.active().causality);
+            if mine || known && wrong!(FenceKnowsWhatOthersRead) {
                 store.sync.sync_load(threads, Ordering::Acquire);
             }
         }

@@ -6,15 +6,15 @@ type Threads = u8;
 
 const _: () = assert!(MAX_THREADS <= Threads::BITS as usize);
 
-/// How often a thread may yield, after the first time, before it has to wait for the others.
+/// How often a thread may yield while another doesn't move. The next time, it waits for that one.
 const PATIENCE: u8 = 4;
 
 /// Who has to wait for whom, so that a loop with `yield_now` ends.
 ///
 /// Two threads that spin until a third has done something could take turns for ever. So if a thread
-/// yields [`PATIENCE`] times more, and another could have run all the time since but never did, then
-/// the first waits until that one has made a step. This is the fair scheduler of "Fair stateless
-/// model checking" (Musuvathi and Qadeer, 2008).
+/// has yielded [`PATIENCE`] times, and another could have run all the time since but never did, then
+/// the first waits at its next yield until that one has made a step. This is the fair scheduler of
+/// "Fair stateless model checking" (Musuvathi and Qadeer, 2008).
 ///
 /// It leaves out orders in which a thread yields more often than that while another, which could go
 /// on, doesn't move. No checker can try all of those, because there is no end to them.
@@ -64,7 +64,7 @@ impl Fair {
         let id = threads.active_id();
         let of = &mut self.of[id.as_usize()];
         of.yields += 1;
-        if of.yields > PATIENCE {
+        if of.yields > if wrong!(NoPatience) { 1 } else { PATIENCE } {
             of.waits_for |= (of.idle | of.stopped) & !bit(id);
             of.yields = 1;
         }

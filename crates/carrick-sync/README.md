@@ -101,4 +101,5 @@ To see one failure as an order of events, name the scenario, `one` or `many` loc
 MODEL=next_wait:many:TimerClaimsLate:4 cargo test -p carrick-sync --lib -- --ignored --exact model::child --nocapture
 ```
 
-Loom doesn't explore load buffering, so a pass isn't a proof for every C11 execution.
+Loom doesn't explore load buffering, nor all that can happen beside a `yield_now`. So a pass isn't a proof
+for every C11 execution.

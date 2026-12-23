@@ -15,13 +15,17 @@ passes "in every order" then proves less than it says.
 | A full fence, `park`, `unpark` and an unlock weren't steps, so nothing could come just before them | They are | `rt/fence.rs`, `park.rs`, `mutex.rs`, `rwlock.rs` |
 | A `try_lock` that waited its turn was blocked by whoever took the lock, so it never failed. `try_recv` was no step at all | They go on, and fail | `rt/mutex.rs`, `rwlock.rs`, `mpsc.rs` |
 | A `compare_exchange` that fails always saw the newest value | It is a load, and may see an older one | `rt/atomic.rs` |
+| A `swap`, a `fetch_add` and a `compare_exchange` that succeeds always took the newest value | They take any that a load may see, unless another has taken it. They then come right after it | `rt/atomic.rs` |
+| `with_mut` and `unsync_load` returned the value that was stored last | The newest one, which may be another | `rt/atomic.rs` |
+| An acquire fence took over what came before every store that its thread had *heard of* | Only those that the thread itself has read | `rt/atomic.rs` |
+| `Arc::strong_count` also acquired | It is a relaxed load, as in `std` | `rt/arc.rs` |
 | It forgot all but the last 7 values of an atomic | 32. If a thread may still read one that has to go, the model stops and says so | `rt/atomic.rs` |
 | It didn't know that nothing comes between a value and the `fetch_add` that took it, so a store could get lost | One table of which store comes before which | `rt/order.rs` |
 | An `unpark` could end a `join` | A token is only for `park` | `rt/park.rs` |
 | When a model failed with a lock held, the process stopped before it could say why (with generator 0.8.17) | The stacks of the other threads are left alone | `rt/scheduler.rs` |
 
 Without the first and the third fault, two threads that spin with `yield_now` can take turns for ever.
-So a thread that yields five times waits for whoever could have run all that time and never did. That
+So at its fifth yield a thread waits for whoever could have run all that time and never did. That
 is the fair scheduler of Musuvathi and Qadeer, *Fair stateless model checking*, PLDI 2008
 (`rt/fair.rs`).
 
@@ -35,18 +39,32 @@ takes about a quarter of the time.
 - **Load buffering:** a thread's load that changes places with a later store of its own. arm64 may do
   that.
 - **A `compare_exchange_weak` that fails for no reason.**
-- **A thread that yields more than five times** while another, which could go on, doesn't move.
+- **What a single `yield_now` hides.** Whoever yields lets somebody else make a step first, if anybody can
+  go on. If that step is a load, it comes too early to see what the first one stores after its yield. And
+  a value that a thread saw before it yielded doesn't come again once there is a newer one. Loops that
+  wait need this: without the first half, scenarios of `carrick-sync` that take a second hadn't finished
+  after a minute. So a model should yield only where it waits.
+- **A thread that yields five times** while another, which could go on, doesn't move.
+- **Locks, tokens and counts that look old.** Each step on them comes before or after each other one, and
+  sees all that came before. So `try_lock` never fails because of a lock that is already open again, and
+  `strong_count` never returns an old number.
+- **Condvars, but for the simplest use.** `notify_one` wakes whoever waited first, nobody wakes for no
+  reason, and a notification brings with it what came before it. `std` promises none of that.
 - **More than five threads.** It stops and says so.
 - **Dropping an `mpsc::Receiver` isn't a step.** A `send` after it isn't tried.
 
-`SeqCst` loads and stores count as acquire and release. Only a `SeqCst` *fence* is exact. So the model
-can show something that a `SeqCst` load forbids. That is a false alarm, never a missed mistake.
+Some answers are false alarms. They cost time, and never hide a mistake:
+
+- `SeqCst` loads and stores count as acquire and release. So the model can show what a `SeqCst` load
+  forbids. A `SeqCst` *fence* does what the standard says.
+- `rt/order.rs` doesn't know all that loads and fences say about two stores which nobody has compared.
+- `Condvar::wait` uses up an `unpark`, and the `park` that it was for then never ends.
 
 ## How we know
 
 `cargo test -p loom` runs loom's own tests, and two of ours:
 
-- `known_answers`: 17 small programs whose outcomes we know by hand. 0.7.3 fails 14 of them.
+- `known_answers`: 26 tests with small programs whose outcomes we know by hand. 0.7.3 fails 19 of them.
 - `random_programs`: always the same few hundred. Their outcomes are compared with what the C++ standard
   allows, which `standard.rs` works out without loom, and with really trying every order.
   `RANDOM_PROGRAMS=5000` tries more.

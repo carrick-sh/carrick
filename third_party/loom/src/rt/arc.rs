@@ -170,6 +170,7 @@ impl State {
     pub(super) fn dependent_accesses(&self, action: Action) -> impl Iterator<Item = &Access> {
         let (some, others) = match action {
             Action::RefInc => (&self.inspections, None),
+            Action::RefDec if wrong!(DropsIgnoreDrops) => (&self.inspections, None),
             Action::RefDec => (&self.decs, Some(&self.inspections)),
             Action::Inspect if wrong!(CountIgnoresDrops) => (&self.incs, None),
             Action::Inspect => (&self.decs, Some(&self.incs)),
