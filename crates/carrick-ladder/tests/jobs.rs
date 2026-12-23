@@ -16,8 +16,8 @@ use carrick_ladder::{
     },
     toy::{KILL, PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
 };
-use carrick_mem::{Bytes, Sys};
-use carrick_sync::{At, Ended, Gate, ObjectL, State, Top, Until};
+use carrick_mem::{Bytes, Ref, Space, Sys};
+use carrick_sync::{At, Ended, Gate, Law, Level, Locked, ObjectL, State, Top, Until};
 use carrick_wire::{
     Command, Count, Cursor, End, HostError, How, News, Offer, PersonalityName, Request, StartError,
     Verb, bytes_of,
@@ -1219,6 +1219,89 @@ fn no_memory_for_a_launch_is_reported() {
         // it has its payload. So each time it has got something.
         let each = (1..all).collect();
         assert_eq!(places, each, "how much it had got each time that it failed");
+        stop(host)
+    })
+}
+
+/// A personality whose programs share all their pages with a space that nobody runs in. A program without code takes
+/// that space and all the memory, and is stuck.
+struct Sharer<S: Sys>(Toy<S>, Locked<Shared<S>, ObjectL, S>);
+struct Shared<S: Sys>(Option<Ref<Space<S>>>);
+impl<S: Sys> Law for Shared<S> {
+    /// Nobody waits for it.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+const SHARER: PersonalityName = PersonalityName::of(b"sharer");
+impl<S: Sys> Personality<S> for Sharer<S>
+where
+    <S::A as Arch>::Regs: ToyRegs,
+{
+    fn name(&self) -> PersonalityName {
+        SHARER
+    }
+    fn admit(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<S>,
+    ) -> Result<Roles<S>, StartError> {
+        self.0.admit(at, what)
+    }
+    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+        if what.payload.is_empty() {
+            let _shared = self.1.with(&mut cx.at, |shared, _| shared.0.take());
+            let mut all = Hoard::<S>::new(&mut cx.at, LITTLE);
+            all.leave(&mut cx.at, 0, None, None);
+            return self.0.load(cx, what);
+        }
+        self.0.load(cx, what)?;
+        let shared = cx.space.duplicate(&mut cx.at, &cx.me);
+        let shared = shared.or(Err(StartError::NoMemory))?;
+        let old = self.1.with(&mut cx.at, |known, _| known.0.replace(shared));
+        assert!(old.is_none(), "one program shares its pages at a time");
+        Ok(())
+    }
+    fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        self.0.audit(idle)
+    }
+}
+/// A program writes to a page that it shares, and there is no memory for a page of its own. It ends, and the host
+/// hears why. Nothing is lost, and the next one that does the same goes on, because there is memory again.
+#[test]
+fn no_memory_for_a_page_ends_the_program() {
+    alone("no_memory_for_a_page_ends_the_program", || {
+        let mut host = boot_with(2, LITTLE, |record, cpu| {
+            run::<FakeCpu>(record, cpu, |kinds, at| {
+                kinds.add(at, Sharer(Toy::new(|| ()), Locked::new(Shared(None))))
+            })
+        });
+        let mut slow = Slow::new(PAGE);
+        serve(&mut host, &mut slow);
+        let its_stack = CODE + PAGE as u64;
+        let code = code(&[Step::Load(WAIT), Step::Store(its_stack, 1), LEAVE]);
+        for (job, hoards_first, end) in [(1, true, How::OutOfMemory), (3, false, How::Exited)] {
+            host.hold(WAIT);
+            launch_as(&mut host, SHARER, job, [0; 3], &code);
+            serve(&mut host, &mut slow);
+            only_one_is_at(&host, WAIT);
+            let hoard = |host: &mut Host, slow: &mut Slow| {
+                launch_as(host, SHARER, job + 1, [0; 3], STUCK);
+                serve(host, slow)
+            };
+            if hoards_first {
+                hoard(&mut host, &mut slow)
+            }
+            host.let_go(WAIT);
+            serve(&mut host, &mut slow);
+            if !hoards_first {
+                hoard(&mut host, &mut slow)
+            }
+            let ended = News::Ended(End { how: end, code: 0 });
+            assert_eq!(slow.news, [(job, News::Loaded), (job, ended)]);
+            kill(&mut host, job + 1);
+            serve(&mut host, &mut slow);
+            assert_eq!(slow.news.pop(), Some((job + 1, NEVER_RAN)));
+            slow.news.clear()
+        }
         stop(host)
     })
 }

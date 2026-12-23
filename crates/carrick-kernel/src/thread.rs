@@ -308,6 +308,9 @@ impl<'a, S: Sys> Cx<'a, S> {
                         }
                     }
                     Err(AccessError::Killed(_)) => {} // it won't go on
+                    Err(AccessError::NoMemory) if wrong!(NoMemoryIsAFault) => {
+                        role.trouble(self, Trouble::Memory { va, access })
+                    }
                     // Whoever needed the page dies of it, until slice 5 picks a better victim.
                     Err(AccessError::NoMemory) => {
                         let process = &self.program.process;
