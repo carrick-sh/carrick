@@ -328,7 +328,7 @@ impl<S: Sys> Space<S> {
     }
     /// Makes a page present, waiting for it if need be. `Fault` is the program's own mistake.
     ///
-    /// Every page is there from the start, so for now it always is.
+    /// For now every page is there from the start, so the answer is always `Fault`.
     pub fn resolve<H: MayWaitForever>(
         &self,
         _: &mut At<'_, H>,
