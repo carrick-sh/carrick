@@ -105,6 +105,9 @@ carrick_wire::mistakes! {
     /// The same for a mapping that had no rights at all.
     ShowOpensSharedPages => ["carrick-ladder rows::a_right_never_opens_a_shared_page"
         says "a right opened somebody else's page"];
+    /// A mapping gets rights in a child that has no page tables there yet, and the kernel counts on them.
+    AMappingHasItsTables => ["carrick-ladder rows::a_child_opens_what_it_never_touched"
+        says "every table was made"];
     /// Each part of a mapping that was cut gets a copy of all its pages.
     ForkCopiesASetTwice => ["carrick-ladder rows::a_cut_mapping_forks_its_pages_once"
         says "frames for a set in three parts"];

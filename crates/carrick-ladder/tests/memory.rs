@@ -165,6 +165,10 @@ fn a_right_never_opens_a_shared_page() {
     passes("a_right_never_opens_a_shared_page", 5_000);
 }
 #[test]
+fn a_child_opens_what_it_never_touched() {
+    passes("a_child_opens_what_it_never_touched", 2_000);
+}
+#[test]
 fn a_cut_mapping_forks_its_pages_once() {
     passes("a_cut_mapping_forks_its_pages_once", 1_000);
 }

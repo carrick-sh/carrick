@@ -105,6 +105,9 @@ impl<S: Sys> Tables<S> {
         })
     }
     /// Absent to present. Never from one page to another.
+    ///
+    /// Without `spare`, a page that has no table yet stays without an entry, and its first touch makes both. A new
+    /// child has mappings and no tables. So nobody can count on a table but those who have brought them.
     pub(crate) fn fill(
         &mut self,
         va: UserVa,
@@ -118,7 +121,11 @@ impl<S: Sys> Tables<S> {
             rights_now(to, page)
         };
         let page = must(page.frame(), "PAGE: an entry for a page that isn't there");
-        let entry = must(self.entry(va, spare).ok(), "every table was made");
+        let entry = match self.entry(va, spare) {
+            Ok(entry) => entry,
+            Err(_) if wrong!(AMappingHasItsTables) => stop("every table was made"),
+            Err(_) => return,
+        };
         let old = Pte::<S>::decode(entry.load(Relaxed));
         check(
             old == Entry::Absent,

@@ -552,8 +552,8 @@ impl<S: Sys> Space<S> {
             Ok(range.start)
         })
     }
-    /// Makes entries for a mapping that has none. `spare` is for the page tables that it needs. If it had
-    /// entries before, all its tables are still there.
+    /// Makes entries for a mapping that has none. `spare` is for the page tables that it needs. Without that, only
+    /// those pages get one that have a table already.
     fn show(
         &self,
         at: &mut At<'_, LayoutL>,

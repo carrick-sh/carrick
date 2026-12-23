@@ -121,6 +121,7 @@ mod rows {
         each_step_costs_what_it_must: 5;
         the_last_one_keeps_the_page: 100;
         a_right_never_opens_a_shared_page: 100;
+        a_child_opens_what_it_never_touched: 40;
         a_cut_mapping_forks_its_pages_once: 20;
         a_fork_gives_back_every_frame: 50;
         a_child_writes_from_a_page_it_never_touched: 20;
@@ -988,6 +989,41 @@ fn a_copied_page_runs_its_own_code() {
                         assert_eq!((trap, regs.call[0]), runs(n), "it runs other code")
                     })
                 }
+                drop((parent, child));
+                cx.drain()
+            }
+        })
+    })
+}
+/// A child gets the right to run code that it has never touched. It has no entry for the page until it runs there, and
+/// no CPU may have the frame's old code by then.
+#[test]
+fn a_child_runs_code_that_it_never_touched() {
+    alone("a_child_runs_code_that_it_never_touched", || {
+        once(SMALL, |cx| {
+            let at = pages(0, 1).start;
+            for n in 1..=20 {
+                let parent = Active::own(cx).leave();
+                let child = Active::with(cx, &parent, |cx, space| {
+                    map(cx, space, Some(at), 1, WRITE).expect("room");
+                    let mut code = bytes_of(&Step::Call([n, 0, 0]).words()).to_vec();
+                    space_tests::put(cx, space, at.get(), &mut code).expect("it may be written");
+                    protect(cx, space, pages(0, 1), None).expect("it's mapped");
+                    shared_tests::fork(cx, space)
+                });
+                Active::with(cx, &child, |cx, space| {
+                    protect(cx, space, pages(0, 1), Some(RUN)).expect("it's mapped");
+                    let (trap, _) = space_tests::run(at);
+                    let Trap::PageFault { va, access } = trap else {
+                        panic!("{trap:?}, and a child has no entries at first")
+                    };
+                    space
+                        .resolve(&mut cx.at, &cx.me, va, access)
+                        .expect("it may be run");
+                    let (trap, regs) = space_tests::run(at);
+                    let was = (trap, regs.call[0]);
+                    assert_eq!(was, (Trap::Syscall { imm: 0 }, n), "it runs other code")
+                });
                 drop((parent, child));
                 cx.drain()
             }

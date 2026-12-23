@@ -25,6 +25,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "each_step_costs_what_it_must" => alone(cx, each_step_costs_what_it_must),
         "the_last_one_keeps_the_page" => the_last_one_keeps_the_page(cx),
         "a_right_never_opens_a_shared_page" => a_right_never_opens_a_shared_page(cx),
+        "a_child_opens_what_it_never_touched" => a_child_opens_what_it_never_touched(cx),
         "a_cut_mapping_forks_its_pages_once" => alone(cx, a_cut_mapping_forks_its_pages_once),
         "a_fork_gives_back_every_frame" => a_fork_gives_back_every_frame(cx),
         "a_child_writes_from_a_page_it_never_touched" => {
@@ -311,6 +312,59 @@ pub fn a_right_never_opens_a_shared_page(cx: &mut Cx) {
         });
         let was = Active::with(cx, reads, |cx, space| see(cx, space, [0, 1, 2, 3, 4]));
         assert_eq!(was, [1; PAGES], "a right opened somebody else's page");
+        drop((parent, child));
+        cx.drain();
+        cx.round_done()
+    }
+}
+/// Nobody may do anything with some pages, and then a child may. It has touched nothing near them, so it hasn't even page
+/// tables there. An allocator does this that reserves its memory first, and opens it piece by piece.
+pub fn a_child_opens_what_it_never_touched(cx: &mut Cx) {
+    // The last two pages of one page table, and the first two of the next. Before them is one more.
+    const PAGES: [usize; 4] = [510, 511, 512, 513];
+    const BEFORE: usize = 509;
+    let mark = |page: usize| (page - BEFORE) as u8;
+    let all = range(place(PAGES[0]), PAGES.len());
+    for round in 0..cx.rounds() {
+        let [by_itself, in_its_child, has_a_table] = [1, 2, 4].map(|bit| round & bit != 0);
+        let parent = Active::own(cx).leave();
+        let mut child = Active::with(cx, &parent, |cx, space| {
+            map(cx, space, Some(place(BEFORE)), 1, WRITE).expect("room");
+            map(cx, space, Some(place(PAGES[0])), PAGES.len(), WRITE).expect("room");
+            for page in PAGES {
+                write(cx, space, place(page), mark(page)).expect("it may be written");
+            }
+            if !by_itself {
+                protect(cx, space, all, None).expect("it's mapped")
+            }
+            fork(cx, space)
+        });
+        if in_its_child {
+            child = Active::with(cx, &child, fork)
+        }
+        Active::with(cx, &child, |cx, space| {
+            if has_a_table {
+                see(cx, space, [BEFORE]);
+            }
+            if by_itself {
+                protect(cx, space, all, None).expect("it's mapped")
+            }
+            protect(cx, space, all, Some(WRITE)).expect("it's mapped");
+            for page in PAGES {
+                // What can have an entry has one at once. The first touch makes all others.
+                let faults = u64::from(!(has_a_table && page < 512));
+                let was = read(cx, space, place(page)).expect("it may be read");
+                assert_eq!(was, (mark(page), faults), "page {page} in the child");
+                write(cx, space, place(page), 9).expect("it may be written");
+            }
+        });
+        Active::with(cx, &parent, |cx, space| {
+            protect(cx, space, all, Some(WRITE)).expect("it's mapped");
+            for page in PAGES {
+                let was = read(cx, space, place(page)).expect("it may be read");
+                assert_eq!(was, (mark(page), 0), "page {page} in the parent")
+            }
+        });
         drop((parent, child));
         cx.drain();
         cx.round_done()
