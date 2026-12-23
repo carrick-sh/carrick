@@ -285,9 +285,11 @@ impl Board {
         if let Some(count) = into.fill([bytes_of(&stop), &[]]) {
             reply.send(Reply { count, error: None });
         }
-        match self.over() {
-            Error::Stopped => Ok(()),
-            why => Err(why),
+        let why = self.over();
+        if matches!(why, Error::Stopped) {
+            Ok(())
+        } else {
+            Err(why)
         }
     }
     /// Without asking the kernel. Whoever calls it kicks the CPUs after that.
