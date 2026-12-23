@@ -31,7 +31,7 @@ use std::{
     sync::{
         Condvar, Mutex, MutexGuard, OnceLock,
         atomic::{
-            AtomicBool, AtomicUsize,
+            AtomicBool, AtomicU64, AtomicUsize,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
     },
@@ -51,6 +51,10 @@ pub struct Machine {
     ram: GuestRam,
     /// The kernel's stacks. Only a test runs on one, if it wants to see how deep it went.
     stacks: OnceLock<GuestRam>,
+    /// For each frame, what was in it when somebody last published it as code.
+    code: OnceLock<GuestRam>,
+    /// How often somebody has published page-table entries.
+    published: AtomicU64,
     started: Instant,
     cpus: Vec<One>,
     /// How many have done what [`Fake::run`] gave them.
@@ -99,6 +103,8 @@ impl Machine {
         let new = Machine {
             ram: GuestRam::new(RAM_BASE, setup.ram).expect("RAM in whole blocks"),
             stacks: OnceLock::new(),
+            code: OnceLock::new(),
+            published: AtomicU64::new(0),
             started: Instant::now(),
             cpus: (0..setup.cpus)
                 .map(|cpu| One {
@@ -138,6 +144,11 @@ impl Machine {
         let len = (FakeCpu::STACKS * 2 * KernelStack::LEN) as u64;
         self.stacks
             .get_or_init(|| GuestRam::new(Gpa(0), len).expect("room for the stacks"))
+    }
+    fn code(&self) -> &GuestRam {
+        let len = self.ram.mapping().1;
+        self.code
+            .get_or_init(|| GuestRam::new(Gpa(0), len).expect("room for the code"))
     }
     fn cpu(&self, cpu: CpuId) -> &One {
         let one = self.cpus.get(cpu.0 as usize);

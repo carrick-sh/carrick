@@ -4,6 +4,10 @@
 //! translation that it has used, and never forgets one by itself. Only a flush that was waited for takes
 //! them out. So a flush that is missing, or that nobody waits for, always shows. Some real CPUs also keep
 //! the old rights when only a right was added, so this one does.
+//!
+//! It also remembers that nothing was at a page, until somebody publishes what they have put there. And a
+//! program runs what was in its frame when somebody last published that as code. Real CPUs do both only for
+//! a moment, or not at all.
 use super::{FakeCpu, here, machine};
 use carrick_arch::*;
 use carrick_wire::{Racy, check, index, wrong};
@@ -14,7 +18,7 @@ use std::{
         MutexGuard,
         atomic::{
             AtomicU32, AtomicU64,
-            Ordering::{Acquire, Relaxed, SeqCst},
+            Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
     },
 };
@@ -69,6 +73,7 @@ impl Drop for FakeRoot {
             let gone = user.active.is_none_or(|(_, space)| space != self.space);
             assert!(gone, "a space goes while CPU {} uses it", cpu.head.id.0);
             user.known.retain(|(space, _), _| *space != self.space);
+            user.nothing.retain(|(space, _), _| *space != self.space);
         }
     }
 }
@@ -79,6 +84,8 @@ pub(super) struct User {
     active: Option<(Frame, u64)>,
     /// By the space's number and the page's.
     known: HashMap<(u64, u64), (Frame, Rights)>,
+    /// Where nothing was, and how often somebody had published anything when it looked.
+    nothing: HashMap<(u64, u64), u64>,
 }
 fn lock(cpu: &super::One) -> MutexGuard<'_, User> {
     cpu.user.lock().expect("a panic ends the process")
@@ -88,18 +95,31 @@ impl User {
     fn find(&mut self, at: u64, access: Access) -> Result<Frame, Refused> {
         let (first, space) = self.active.ok_or(Refused)?;
         UserVa::new(at).ok_or(Refused)?;
-        let page = at / PAGE as u64;
-        let known = self.known.get(&(space, page)).copied();
+        let which = (space, at / PAGE as u64);
+        let known = self.known.get(&which).copied();
         let known = known.filter(|_| !wrong!(NothingIsRemembered));
-        let found = known.or_else(|| look_up(first, page)).ok_or(Refused)?;
-        self.known.insert((space, page), found);
-        let (frame, rights) = found;
+        let found = known.or_else(|| self.look(first, which));
+        let (frame, rights) = found.ok_or(Refused)?;
         let may = match access {
             Access::Read => true,
             Access::Write => rights.write || wrong!(EveryPageMayBeWritten),
             Access::Execute => rights.execute || wrong!(EveryPageMayRun),
         };
         if may { Ok(frame) } else { Err(Refused) }
+    }
+    /// At a page that it doesn't know.
+    fn look(&mut self, first: Frame, which: (u64, u64)) -> Option<(Frame, Rights)> {
+        // Before it looks. If somebody publishes in between, it looks again the next time.
+        let published = machine().published.load(Acquire);
+        if self.nothing.get(&which) == Some(&published) && !wrong!(AnEmptyEntryIsReadAgain) {
+            return None;
+        }
+        let found = look_up(first, which.1);
+        match found {
+            Some(found) => drop(self.known.insert(which, found)),
+            None => drop(self.nothing.insert(which, published)),
+        }
+        found
     }
 }
 /// What the tables say now.
@@ -136,7 +156,12 @@ pub(super) fn reach<R>(
     let within = index(at % PAGE as u64);
     check(within + len <= PAGE, "more than one page");
     let mut user = lock(machine().cpu(here()));
-    let start: NonNull<u8> = FakeCpu::window(user.find(at, access)?);
+    let frame = user.find(at, access)?;
+    let start = if access == Access::Execute && !wrong!(NewCodeRunsAtOnce) {
+        code_of(frame)
+    } else {
+        FakeCpu::window(frame)
+    };
     // SAFETY: inside the frame. It stays mapped, and a program's page is never plain bytes to anybody.
     Ok(f(unsafe { Racy::new(start.add(within), len) }))
 }
@@ -181,6 +206,7 @@ impl Flush for FakeFlush {
             let old = |(space, page): &(u64, u64)| *space == self.space && pages.contains(page);
             lock(cpu).known.retain(|which, _| !old(which));
         }
+        publish_entries()
     }
 }
 
@@ -191,10 +217,23 @@ pub(super) unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize {
     // SAFETY: the caller's.
     unsafe { copy(from, to, len, Access::Read, read) }
 }
-/// Nothing to do yet: a CPU looks again each time that it finds nothing.
-pub(super) fn publish_entries() {}
-/// Nor here: a CPU runs what is in the frame now.
-pub(super) fn publish_code(_: Frame) {}
+/// This orders whoever looks after us, and not the other way round.
+pub(super) fn publish_entries() {
+    machine().published.fetch_add(1, Release);
+}
+/// Whoever runs it finds out in the page table, and that orders the two.
+pub(super) fn publish_code(frame: Frame) {
+    // SAFETY: a whole frame each, there for ever, and nobody has a reference to plain bytes in them.
+    let page = |at| unsafe { Racy::new(at, PAGE) };
+    page(FakeCpu::window(frame)).move_to(&page(code_of(frame)))
+}
+/// What a program finds in `frame` if it runs that.
+fn code_of(frame: Frame) -> NonNull<u8> {
+    let (ram, code) = (machine().ram(), machine().code());
+    let at = FakeCpu::window(frame).addr().get() - ram.mapping().0.addr().get();
+    // SAFETY: as long as RAM, where the frame is.
+    unsafe { code.mapping().0.add(at) }
+}
 /// # Safety
 /// As [`Arch::write_user`].
 pub(super) unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usize {

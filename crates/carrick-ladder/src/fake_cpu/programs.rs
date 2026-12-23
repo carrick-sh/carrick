@@ -6,7 +6,8 @@ use std::sync::atomic::{
     Ordering::{Acquire, Release, SeqCst},
 };
 
-/// Three words. If the first is below 2⁶³, it's a system call. The numbers above are the CPU's own.
+/// Three words, and the first says which it is. Zeros are none of them, so nobody runs a page that is empty,
+/// or whose code nobody has published.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     /// The call's number and two arguments.
@@ -21,7 +22,8 @@ pub enum Step {
     /// Goes so many steps back until the last answer is `n`.
     Until { back: u64, n: u64 },
 }
-/// What the CPU's own steps begin with.
+/// What a step begins with. A call's number is added to the first one.
+const CALL: u64 = 1 << 62;
 const LOAD: u64 = 1 << 63;
 const STORE: u64 = LOAD + 1;
 const REPEAT: u64 = LOAD + 2;
@@ -32,9 +34,9 @@ impl Step {
     /// How it lies in memory.
     pub const fn words(self) -> [u64; 3] {
         match self {
-            Step::Call(words) => {
-                assert!(words[0] < LOAD, "no system call has such a number");
-                words
+            Step::Call([n, one, two]) => {
+                assert!(n < LOAD - CALL, "no system call has such a number");
+                [CALL + n, one, two]
             }
             Step::Load(at) => [LOAD, at, 0],
             Step::Store(at, what) => [STORE, at, what],
@@ -45,7 +47,7 @@ impl Step {
     /// `None` if nobody would write it so.
     pub const fn read(words: [u64; 3]) -> Option<Step> {
         Some(match words {
-            [0..LOAD, ..] => Step::Call(words),
+            [n @ CALL..LOAD, one, two] => Step::Call([n - CALL, one, two]),
             [LOAD, at, 0] => Step::Load(at),
             [STORE, at, what] => Step::Store(at, what),
             [REPEAT, back, times] => Step::Repeat { back, times },

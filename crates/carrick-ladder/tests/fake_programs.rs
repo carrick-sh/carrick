@@ -296,12 +296,89 @@ fn a_write_needs_the_right_to_write() {
 }
 
 fn write_steps(to: Frame, steps: &[Step]) {
-    for (step, at) in steps.iter().zip((0..).step_by(Step::LEN as usize)) {
-        for (word, at) in step.words().into_iter().zip((at..).step_by(8)) {
-            let there = page(to).view::<AtomicU64>(at).expect("in the page");
-            there.store(word, SeqCst)
-        }
+    let words: Vec<_> = steps.iter().map(|step| step.words()).collect();
+    write_words(to, &words);
+    FakeCpu::publish_code(to)
+}
+/// Without publishing them.
+fn write_words(to: Frame, steps: &[[u64; 3]]) {
+    for (word, at) in steps.as_flattened().iter().zip((0..).step_by(8)) {
+        let there = page(to).view::<AtomicU64>(at).expect("in the page");
+        there.store(*word, SeqCst)
     }
+}
+
+/// Also if a CPU only waits for a flush somewhere else. Until then, whoever has found nothing there does so
+/// again.
+#[test]
+fn a_new_page_is_there_once_it_is_published() {
+    alone("a_new_page_is_there_once_it_is_published", || {
+        static SPACE: OnceLock<Space> = OnceLock::new();
+        let both = Barrier::new(2);
+        Fake::run(setup(2), |cpu, at, _| {
+            if cpu == CpuId(0) {
+                assert!(SPACE.set(Space::new(at)).is_ok())
+            }
+            both.wait();
+            let space = SPACE.get().expect("CPU 0 made it");
+            space.activate();
+            let elsewhere = va(0x7000);
+            for (here, by_a_flush) in [(va(0x1000), false), (va(0x40_0000), true)] {
+                assert_eq!(load(here), Err(Refused));
+                both.wait();
+                if cpu == CpuId(0) {
+                    let new = frame(at);
+                    space.map(at, here, Entry::Page(new, READ))
+                }
+                both.wait();
+                let why = "found what nobody has published";
+                assert_eq!(load(here), Err(Refused), "CPU {} {why}", cpu.0);
+                both.wait();
+                if cpu == CpuId(0) {
+                    if by_a_flush {
+                        space.flush(elsewhere)
+                    } else {
+                        FakeCpu::publish_entries()
+                    }
+                }
+                both.wait();
+                assert_eq!(load(here), Ok(0), "CPU {} finds nothing", cpu.0);
+                both.wait();
+            }
+        });
+    })
+}
+
+#[test]
+fn code_runs_as_it_was_published() {
+    alone("code_runs_as_it_was_published", || {
+        Fake::run(setup(1), |_, at, _| {
+            const WHY: &str = "ran code that nobody has published";
+            let code = va(0x1000);
+            let space = Space::new(at);
+            let program = frame(at);
+            space.map(at, code, Entry::Page(program, RUN));
+            space.activate();
+            let run = || {
+                let mut regs = FakeRegs::start(code, va(0));
+                (FakeCpu::enter_user(&mut regs), regs.call[0])
+            };
+            let says = |n| (Trap::Syscall { imm: 0 }, n);
+            write_words(program, &[Step::Call([1, 0, 0]).words()]);
+            let nothing = (Trap::Fault(UserFault::Undefined), 0);
+            assert_eq!(run(), nothing, "{WHY}");
+            FakeCpu::publish_code(program);
+            assert_eq!(run(), says(1));
+            write_words(program, &[Step::Call([2, 0, 0]).words()]);
+            assert_eq!(run(), says(1), "{WHY}");
+            let another = frame(at);
+            FakeCpu::publish_code(another);
+            assert_eq!(run(), says(1), "{WHY}");
+            FakeCpu::publish_code(program);
+            assert_eq!(run(), says(2));
+            FakeCpu::activate_kernel()
+        });
+    })
 }
 
 #[test]
@@ -412,12 +489,11 @@ fn a_program_does_its_steps() {
             assert_eq!(regs.pc, code.get());
             FakeCpu::cpu().pending.swap(0, SeqCst);
 
-            for wrong in [[1 << 63, DATA, 1], [(1 << 63) + 4, 0, 0], [u64::MAX; 3]] {
+            let load = 1 << 63;
+            for wrong in [[0; 3], [load, DATA, 1], [load + 4, 0, 0], [u64::MAX; 3]] {
                 assert_eq!(Step::read(wrong), None);
-                for (word, at) in wrong.into_iter().zip([0, 8, 16]) {
-                    let there = page(program).view::<AtomicU64>(at).expect("in the page");
-                    there.store(word, SeqCst)
-                }
+                write_words(program, &[wrong]);
+                FakeCpu::publish_code(program);
                 let undefined = Trap::Fault(UserFault::Undefined);
                 assert_eq!(FakeCpu::enter_user(&mut regs), undefined);
                 assert_eq!(regs.pc, code.get())

@@ -12,6 +12,12 @@ carrick_wire::mistakes! {
     /// A CPU that looks into the tables each time. A flush that is missing never shows.
     NothingIsRemembered => ["carrick-ladder a_stale_translation_is_used_until_the_flush"
         says "forgot the old page by itself"];
+    /// A CPU that finds a new page at once, although nobody has published it.
+    AnEmptyEntryIsReadAgain => ["carrick-ladder a_new_page_is_there_once_it_is_published"
+        says "found what nobody has published"];
+    /// A CPU that runs what is in the frame now.
+    NewCodeRunsAtOnce => ["carrick-ladder code_runs_as_it_was_published"
+        says "ran code that nobody has published"];
     EveryPageMayBeWritten => ["carrick-ladder a_write_needs_the_right_to_write"
         says "wrote to a page that may only be read"];
     EveryPageMayRun => ["carrick-ladder a_page_that_may_not_run_faults"
