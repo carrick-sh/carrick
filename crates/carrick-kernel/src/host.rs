@@ -47,7 +47,7 @@ const FIRST: usize = 2;
 const EACH: usize = 3;
 const STREAMS: usize = (SLOTS - FIRST) / EACH;
 
-/// Who owns each slot that is out, as [`InFlight::into_word`] writes it. Null is nobody, so fresh RAM will
+/// Who owns each slot that is out, as `InFlight::into_word` writes it. Null is nobody, so fresh RAM will
 /// do.
 pub struct Owners([AtomicPtr<()>; SLOTS]);
 

@@ -427,7 +427,7 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 
 - **Each CPU has a stack of its own, with one loop on it.** A thread that leaves switches to that stack, whether it goes to sleep or ends. The loop parks it or gives back its stack, drains, looks at the clock, and takes the next thread. So nobody runs on the stack of a thread that has gone, and a new thread owes nobody anything.
 - **The scheduler's seat owns the thread's stack,** from the moment the thread is started until it has left it. So a launch that fails can't lose one.
-- **`run_with` takes a second function, `Quiet`.** It is called once, when every CPU sleeps, no thread is queued and no alarm is set. Nothing is half done then, so every count is exact, and a thread that nobody woke shows at once. `run`'s own stops the machine and says so. **T6 has to change that:** from then on the host may still wake somebody.
+- **`run_with` takes a second function, `Quiet`.** It is called once, when every CPU sleeps, no thread is queued and no alarm is set. Nothing is half done then, so every count is exact, and a thread that nobody woke shows at once. When it returns, every CPU halts with `DONE`. T6 adds what else may still wake somebody: a reply from the host.
 - **x86-64's `wake` needs #4455 first.** Every wake of an idle CPU rests on it.
 
 *Tests, on both real machines, with two CPUs, through `run_with`:*
@@ -483,10 +483,24 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 
 | In the first cut | Later |
 |---|---|
-| `Requests`, `HostPort`, `Stream::write` and its end, `Channel` | 1.3b: a stream that is full, writes that share a request, a host that closes its end |
-| The control thread with `NextCommand`, `Launch` and `Stop`; a job's four states | 1.3c: `Kill`, `Stop` while programs run, no memory for a launch, many jobs at once |
+| `Requests`, `HostPort`, `Stream::write` and its end, `Channel`. Also a stream that is full, and a host that closes its end | 1.3b: two writers on one stream, writes that share a request, a host that breaks the rules |
+| The control thread with `NextCommand`, `Launch` and `Stop`; a job's four states; a launch that fails; many jobs at once | 1.3c: `Kill`, `Stop` while programs run, a test for a launch without memory |
 
-*Done when* `the_first_line` passes on KVM and on the m4, a hundred machines one after another, each with two CPUs: `stdout` is `hello from toy` and a newline, the program ended with 0, both CPUs halted with `DONE`, no crash record, and exactly seven requests (two `NextCommand`, `Open`, `Send`, `Close`, `Loaded`, `Ended`). And `a_second_program_leaves_no_more_than_the_first`. *Planted:* `ReportBeforeTheBytes`, `CloseForgotten`. *It checks itself:* the kernel halts only when every slot is back.
+*Done when* `the_first_line` passes on KVM and on the m4, a hundred machines one after another, each with two CPUs: `stdout` is `hello from toy` and a newline, the program ended with 0, both CPUs halted with `DONE`, no crash record, and exactly seven requests (two `NextCommand`, `Open`, `Send`, `Close`, `Loaded`, `Ended`). And `a_second_program_leaves_no_more_than_the_first`. *It checks itself:* the kernel halts only when every slot is back.
+
+| Test in `line.rs` | Planted |
+|---|---|
+| `the_first_line` | `ReportBeforeTheBytes`, `CloseForgotten`, `IdleForgetsTheHost` |
+| `a_second_program_leaves_no_more_than_the_first` | – |
+| `a_program_that_never_runs_is_reported`: nobody's personality, and code that is no program | – |
+| `a_full_stream_makes_the_writer_wait`. Each call writes twice what a stream holds, and begins somewhere else in its buffer | `SendsFromTheStart` |
+| `a_closed_host_end_is_an_error_and_no_hang` | `HostErrorForgotten` |
+| `many_programs_side_by_side`, 800 of them | – |
+
+- **A CPU that is owed a reply doesn't count as asleep for ever.** A reply comes to the CPU that asked. So each CPU knows how many are still to come, and says so when it goes to sleep, as it does with its alarm.
+- **The control thread always has a request out, until it is told to stop.** So `run`'s `Quiet` is only reached after that. It looks whether every slot is back, and returns. Then each CPU halts for itself, because the host library wants to hear it from every one.
+- **The queue and the control slot belong to one gate.** A stream sends when its slot is here and its `Open` has been answered. It closes when no program has it any more and nothing is queued. An `Open` that the host refused gets no `Close`: the host never knew that stream.
+- **`ReportBeforeTheBytes` also holds the bytes back,** and gives the embedder time to look. Today's host takes bytes before the program runs on, so it can't show that mistake by itself.
 
 ### What widening will change
 
@@ -906,7 +920,7 @@ type Add<A> = fn(&mut Kinds<Real<A>>, &mut At<'_, Top>) -> Result<(), NoMemory>;
 /// `first` takes the control thread's place, for tests. `run` is this with `control`. `quiet` is T4a's
 #[doc(hidden)] pub fn run_with<A: Arch>(record: &'static BootRecord, cpu: CpuId, kinds: Add<A>, first: First<A>, quiet: Quiet<A>) -> !;
 type First<A> = fn(&mut At<'_, Top>, &Current<'_, Real<A>>, &'static Kernel<Real<A>>);       // when it returns, the thread ends
-type Quiet<A> = fn(&mut AllIdle<'_, Real<A>>) -> !;
+type Quiet<A> = fn(&mut AllIdle<'_, Real<A>>);
 pub fn panicked<A: Arch>(record: &'static BootRecord, info: &PanicInfo<'_>) -> !;            // panic.rs. For the kernel file's panic handler
 pub struct Thread<S: Sys> { id: ThreadId, word: Word<S>, program: Option<Program<S>>, /* and how it begins */ }   // the control thread has no program. The stack is in the word's seat
 struct Program<S: Sys> { process: Ref<Process<S>>, role: Ref<dyn ThreadRole<S>> }            // a `Cx` borrows one, so only programs have a `Cx`
@@ -927,7 +941,7 @@ struct Home<A: Arch> { ready: AtomicU32, /* then, each written once: memory, loc
 - **Nobody leaves idle while the check runs.** A CPU that leaves takes itself off the count, then looks whether a check has begun. The checker says that it has begun, then looks at the count. Each step is followed by the full fence, as in the ring. It is written over the ring's small trait and gets a loom model with `carrick-model`, because two such steps in the wrong order are the oldest mistake there is.
 - **The toy gets a fourth call, `PASS = 4`,** with no arguments. It waits for the token, hands it on, and answers with how often it has been handed on in all, this time included. Whoever handed it on last has to let somebody else go first. 1.6a's `toy_token` calls it until the answer is at least 1,000,000, and then exits with 0. An answer from `u64::MAX - 4` up is a `Refusal`, and it exits with 1.
 - **`ToyRegs` for real CPUs:** x86-64 has the call in `rax`, its arguments in `rdi` and `rsi`, and the answer in `rax`. arm64 has `x8`, `x0` and `x1`, and answers in `x0`.
-- **T4a's and T4b's rows** are a kernel file of their own, `kernel/rows.rs`, with the toy from T4b on. Its `first` launches the programs of one row and waits for them, and its `quiet` compares the counts and halts. It needs no requests, so `carrick-bare`'s runner starts it. T6's `kernel-test` is an ordinary kernel with a control thread, which `carrick` starts.
+- **T4a's and T4b's rows** are a kernel file of their own, `kernel/rows.rs`, with the toy from T4b on. Its `first` launches the programs of one row and waits for them, and its `quiet` compares the counts. It needs no requests, so `carrick-bare`'s runner starts it. T6's `kernel-test` is an ordinary kernel with a control thread, which `carrick` starts.
 - **A thread must be whole on the next CPU.** Parking releases what `switch` saved, and claiming acquires it. The storm of 0.8 can't see that release go missing, because the host's own park and unpark hide it, and x86-64 hides it too. So one row runs on the m4: a thread keeps numbers of this round on its kernel stack and in its saved registers, sleeps, and checks them on the other CPU. **Its control is a planted mistake** that `carrick-sync` has already, `ParkRelaxed`, with this row as one more test and `only_on "aarch64"`. It must fail on the m4. If it never does, the row proves nothing: say so, and call the architect.
 
 *Tests, on both real machines:* `a_token_aimed_at_the_idle_gap` (T4a's million, now with a delay that sweeps over the moment when a CPU goes idle) and `a_thread_is_whole_on_the_next_cpu`. *Hosted:* the same token, `a_thread_that_moves_still_hears_a_kill` (1.2b, loom, over the same small trait; planted: `NudgeWithoutFence`), `nobody_leaves_idle_during_the_check` (loom; planted: `ChecksThenSays`, `LeavesThenLooks` without the fence), `the_idle_check_names_a_lost_wake` (one is planted), `the_idle_check_counts_every_object`, `a_thread_never_runs_before_it_is_saved`, `nothing_left_after_exit`, `the_first_to_end_a_process_wins`, `a_load_that_fails_ends_the_process`, `a_panic_before_the_kernel_exists_is_recorded`, `a_deep_kernel_stack_is_a_finding`, `a_pool_whose_counts_dont_add_up_is_a_finding`.
@@ -992,7 +1006,7 @@ pub fn drain_here<S: Sys>(at: &mut At<'_, Drain>);                   // the whol
 - **`hv_vm_create`'s "busy" becomes `OnePerProcess`** in `carrick-hvf`.
 - **`most_ram` and `Images::after` stop at `REACH`.** Today KVM promises up to 256 TiB, and the kernel sees 512 GiB. More RAM than that is `TooMuch`.
 - **`Ground::rings`** is the first CPU's trace ring. The others' follow it, one for each CPU, as the loader made them. `Real::count` and `trace` add this CPU's number to it. If the thread moves in between, the count goes to the other CPU's ring, and every sum is still right.
-- **`drain_here`** runs this CPU's list through `S::drain_list` and then the replies, until both are empty, and rings once. Nothing can be out before T6 has landed. So until then `HostPort::drain` answers that there was no reply, `ring` does nothing, and neither needs the ring.
+- **`drain_here`** runs this CPU's list through `S::drain_list` and then the replies, until both are empty, and rings once.
 
 **The model (1.3a).** No kernel sends anything before this has landed. The push and pop are written once, over `Shared`: one number, and one fence. The shipped ring and the model both call them, the model with two or four places instead of 16,384. `carrick-model` is the harness that 0.8 built for `carrick-sync`, moved out so that both use the same one: scenarios, planted mistakes, and a child process for each run.
 
@@ -1052,7 +1066,7 @@ impl<S: Sys> Channel<S> { pub(crate) fn answered(this: &Ref<Self>, at: &mut At<'
 
 *Faked:* the host is a thread in the test that uses `carrick-wire`'s host side.
 
-*Tests:* `one_doorbell_for_a_batch`, `a_reply_before_the_sleep_is_kept`, `an_object_runs_before_its_cpu_idles`, `a_full_stream_makes_the_writer_wait`, `two_writers_keep_their_lines_whole`, `writes_share_a_send`, `the_last_end_closes_after_the_bytes`, `a_closed_host_end_is_an_error_and_no_hang`, `a_reply_that_claims_too_much_stops_the_kernel`, `ids_and_slots_come_back`, `no_stream_left_is_no_memory`.
+*Tests:* `one_doorbell_for_a_batch`, `a_reply_before_the_sleep_is_kept`, `an_object_runs_before_its_cpu_idles`, `two_writers_keep_their_lines_whole`, `writes_share_a_send`, `the_last_end_closes_after_the_bytes`, `an_open_that_the_host_refuses`, `a_reply_that_claims_too_much_stops_the_kernel`, `ids_and_slots_come_back`, `no_stream_left_is_no_memory`. T6 has the first two that need no slow host: `a_full_stream_makes_the_writer_wait` and `a_closed_host_end_is_an_error_and_no_hang`.
 
 *Later:* `Stream::read` and `Incoming`: slice 3, the first program that reads standard input. `Accept`, options, half-close: slice 8.
 
@@ -1063,7 +1077,7 @@ T6 has `NextCommand`, `Launch`, `Stop` when nothing runs, and all four states of
 *Files in `carrick-kernel`:* `control`, and a new `job`.
 
 ```rust
-pub(crate) fn control<A: Arch>(at: &mut At<'_, Top>, me: &Current<'_, Real<A>>, kernel: &'static Kernel<Real<A>>) -> !;   // a `First<A>`. No `Cx`: it has no program
+pub(crate) fn control<A: Arch>(at: &mut At<'_, Top>, me: &Current<'_, Real<A>>, kernel: &'static Kernel<Real<A>>);   // a `First<A>`. No `Cx`: it has no program. It returns after `Stop`
 struct Job<S: Sys> { id: JobId, process: Ref<Process<S>>, streams: [Option<Ref<Channel<S>>>; 3], /* its nodes */ }
 ```
 
@@ -1236,6 +1250,7 @@ pub struct Program { pub file: Vec<u8>, pub args: Vec<CString>, pub env: Vec<CSt
 | `fault` | reads address 0 |
 | `calls`, `lines` | the timed ones (D7) |
 | `toy_hello`, `toy_token` | for the toy, as flat code of at most 256 bytes. The linker writes it: `-C link-arg=--oformat=binary`. 1.2b says what `toy_token` relies on |
+| `toy_pages`, `toy_endless` | for the toy too. One writes more than a stream holds, the other writes until its output is refused (T6) |
 
 Don't take `x86_hello.S` from `main`: it ends with `exit`, which this slice doesn't have. On arm64 Linux gives programs 48 bits of address and we give 47, a recorded limit, so `edges` tests past 48 there.
 

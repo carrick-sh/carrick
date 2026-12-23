@@ -1,7 +1,7 @@
 //! The tests of `kernel/rows.rs`. The machine's first thread runs each, and launches the programs that it
 //! needs. Those of the toy are machine code, from `programs/`. Those of this file's own personality do most
 //! things in `load`, where a program has a thread, a process and an empty space.
-use carrick_arch::{Arch, CpuId, Frame, HaltCode, KernelStack, PAGE};
+use carrick_arch::{Arch, CpuId, Frame, KernelStack, PAGE};
 use carrick_bare::Shared;
 #[cfg(target_arch = "aarch64")]
 use carrick_cpu_arm64::note;
