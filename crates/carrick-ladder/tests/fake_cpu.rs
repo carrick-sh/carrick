@@ -1,0 +1,294 @@
+//! The fake CPU itself, and the process that each test gets.
+use carrick_arch::{Arch, CpuHead, CpuId, Frame, KernelStack, PAGE, Ticks};
+use carrick_ladder::{
+    alone::{alone, stops},
+    fake_cpu::{Fake, FakeCpu, Setup},
+    one_each::{OwnSeat, own_errands},
+    plant::{How, watch},
+};
+use carrick_mem::{Pool, Pooled, Ref, Sys};
+use carrick_sync::*;
+use std::{
+    env,
+    mem::{self, MaybeUninit},
+    process::Command,
+    sync::{
+        LazyLock,
+        atomic::{
+            AtomicBool, AtomicU32,
+            Ordering::{Acquire, Release, SeqCst},
+        },
+    },
+    thread,
+    time::Duration,
+};
+
+const fn setup(cpus: u32) -> Setup {
+    Setup {
+        cpus,
+        ram: 2 << 20,
+        drain: own_errands,
+    }
+}
+fn wait_for(what: &AtomicBool) {
+    while !what.load(Acquire) {
+        thread::yield_now()
+    }
+}
+
+/// Counts how many of them have ended.
+struct Dropped;
+static ENDED: AtomicU32 = AtomicU32::new(0);
+impl Pooled for Dropped {
+    fn last(&mut self, _: &mut At<'_, Drain>) {
+        ENDED.fetch_add(1, SeqCst);
+    }
+}
+static POOL: LazyLock<Pool<Dropped>> = LazyLock::new(Pool::new::<Fake>);
+
+/// The list is the CPU's, so whichever host thread has the CPU finds what is on it. No other CPU does.
+#[test]
+fn the_drain_list_follows_the_cpu() {
+    alone("the_drain_list_follows_the_cpu", || {
+        static PUT: AtomicBool = AtomicBool::new(false);
+        static LOOKED: AtomicBool = AtomicBool::new(false);
+        Fake::run(setup(2), |cpu, at, _| {
+            if cpu == CpuId(1) {
+                wait_for(&PUT);
+                own_errands(&mut at.lend());
+                assert_eq!(ENDED.load(SeqCst), 0, "CPU 1 has CPU 0's list");
+                LOOKED.store(true, Release);
+                return;
+            }
+            drop(Ref::new(at, &POOL, Dropped).ok().expect("room for one"));
+            PUT.store(true, Release);
+            wait_for(&LOOKED);
+            FakeCpu::on_another_thread(|| {
+                // SAFETY: this thread's first token, and the other one waits.
+                own_errands(&mut unsafe { At::<Top>::enter() }.lend())
+            });
+            assert_eq!(ENDED.load(SeqCst), 1, "the list stayed with the thread");
+        });
+    })
+}
+
+#[test]
+fn idle_returns_for_a_wake_that_came_first() {
+    alone("idle_returns_for_a_wake_that_came_first", || {
+        static WOKEN: AtomicBool = AtomicBool::new(false);
+        Fake::run(setup(2), |cpu, _, _| {
+            if cpu == CpuId(1) {
+                FakeCpu::wake(CpuId(0));
+                WOKEN.store(true, Release)
+            } else {
+                wait_for(&WOKEN);
+                FakeCpu::idle();
+                assert_eq!(FakeCpu::cpu().pending.swap(0, SeqCst), CpuHead::WAKE)
+            }
+        });
+    })
+}
+
+struct Open(bool);
+impl State for Open {
+    type Want = ();
+    type Got = ();
+    const NAME: &'static str = "a door";
+    fn ready(&self, _: &()) -> bool {
+        self.0
+    }
+    fn take(&mut self, _: &()) {}
+}
+
+/// `queue` lets the thread run, and it may end before `queue` returns. Then something else is where its seat
+/// was. CPU 2 wakes the thread's CPU all the time, so that the thread needn't wait for `queue` to do it.
+///
+/// Miri also sees a look that finds nothing wrong:
+/// `cargo +nightly miri test -p carrick-ladder --test fake_cpu a_seat_may_go`.
+#[test]
+fn a_seat_may_go_before_queue_returns() {
+    alone("a_seat_may_go_before_queue_returns", || {
+        static GONE: AtomicBool = AtomicBool::new(false);
+        let door = Gate::<Open, ObjectL, Fake>::new(Open(false));
+        Fake::run(setup(3), |cpu, at, _| match cpu.0 {
+            0 => {
+                let mut place = Box::new(MaybeUninit::<Word<Fake>>::uninit());
+                // SAFETY: this thread's word, and it uses no other meanwhile.
+                let me = unsafe { Current::new(place.write(Word::new(OwnSeat::default()))) };
+                door.wait(at, &me, (), Until::default())
+                    .expect("nobody kills it");
+                // SAFETY: the word was there, and the thread doesn't wait with it any more.
+                unsafe {
+                    place.assume_init_drop();
+                    place.as_mut_ptr().write_bytes(0xff, 1)
+                }
+                GONE.store(true, Release);
+                if cfg!(miri) {
+                    drop(place)
+                } else {
+                    // Somebody who looks too late finds something else, and not nothing.
+                    Box::leak(place);
+                }
+            }
+            1 => door.with(at, |door, _| door.0 = true),
+            _ => {
+                while !GONE.load(Acquire) {
+                    FakeCpu::wake(CpuId(0));
+                    thread::yield_now()
+                }
+            }
+        });
+    })
+}
+
+/// The clock reaches a CPU whether it sleeps or not, and not before its time.
+#[test]
+fn an_alarm_comes_in_time_and_once() {
+    alone("an_alarm_comes_in_time_and_once", || {
+        Fake::run(setup(1), |_, _, _| {
+            let pending = &FakeCpu::cpu().pending;
+            let soon = || Ticks(FakeCpu::now().0 + 1_000_000);
+            for sleeps in [true, false] {
+                let at = soon();
+                FakeCpu::alarm(Some(at));
+                if sleeps {
+                    FakeCpu::idle()
+                }
+                while pending.load(SeqCst) == 0 {
+                    thread::yield_now()
+                }
+                assert!(FakeCpu::now() >= at, "it came too early");
+                assert_eq!(pending.swap(0, SeqCst), CpuHead::ALARM);
+            }
+            // The new one takes the old one's place.
+            let first = soon();
+            FakeCpu::alarm(Some(first));
+            FakeCpu::alarm(Some(Ticks(first.0 + 20_000_000)));
+            FakeCpu::idle();
+            assert!(
+                FakeCpu::now().0 >= first.0 + 20_000_000,
+                "the old alarm came"
+            );
+            pending.swap(0, SeqCst);
+            FakeCpu::alarm(Some(soon()));
+            FakeCpu::alarm(None);
+        });
+    })
+}
+
+/// What a CPU writes through the window is in the RAM that the host side sees. A stack is where `stack_at`
+/// says, beside RAM, and no two are in one place.
+#[test]
+fn memory_is_where_it_should_be() {
+    alone("memory_is_where_it_should_be", || {
+        static WROTE: AtomicU32 = AtomicU32::new(0);
+        let ram = Fake::run(setup(1), |_, at, _| {
+            let frame = Fake::memory().frames.take(at).expect("room for one");
+            let place = FakeCpu::window(frame.frame()).cast::<u64>();
+            // SAFETY: the frame is ours.
+            unsafe { place.write(0x1234) };
+            WROTE.store(frame.frame().0 as u32, SeqCst);
+            let next = FakeCpu::window(Frame(frame.frame().0 + 1));
+            assert_eq!(next.addr().get() - place.addr().get(), PAGE);
+            // Whoever gets it back writes to it.
+            mem::forget(frame);
+
+            let stacks = [0, 1].map(|n| {
+                let stack = Fake::memory().stacks.take(at).expect("room for one");
+                assert_eq!(stack.lowest(), FakeCpu::stack_at(n));
+                stack
+            });
+            let [a, b] = stacks.map(|stack| stack.lowest().addr().get());
+            assert!(b - a >= KernelStack::LEN, "one runs into the other");
+        });
+        let at = Frame(WROTE.load(SeqCst).into()).start();
+        let mut bytes = [0; 8];
+        ram.ram().bytes(at, 8).expect("in RAM").copy_to(&mut bytes);
+        assert_eq!(u64::from_ne_bytes(bytes), 0x1234);
+    })
+}
+
+/// A wake that got lost shows at once.
+#[test]
+fn everybody_asleep_for_ever_is_a_stop() {
+    stops(
+        "everybody_asleep_for_ever_is_a_stop",
+        "every CPU is idle, and nothing will wake one",
+        || {
+            Fake::run(setup(2), |cpu, _, _| {
+                if cpu == CpuId(0) {
+                    FakeCpu::idle()
+                }
+            });
+        },
+    )
+}
+
+// ---- the process for each test ------------------------------------------------------------------
+
+const STOP: &str = "CPU 1 has had enough";
+fn cpu_1_stops() {
+    Fake::run(setup(2), |cpu, _, _| assert!(cpu == CpuId(0), "{STOP}"));
+}
+#[test]
+#[ignore = "a_stop_fails_its_own_test_only runs it"]
+fn one_that_stops() {
+    alone("one_that_stops", cpu_1_stops)
+}
+#[test]
+#[ignore = "a_stop_fails_its_own_test_only runs it"]
+fn one_that_passes() {
+    alone("one_that_passes", || {
+        Fake::run(setup(2), |_, _, _| ());
+    })
+}
+#[test]
+#[ignore = "a_stop_fails_its_own_test_only runs it"]
+fn one_that_should_stop_and_passes() {
+    stops("one_that_should_stop_and_passes", STOP, || {
+        Fake::run(setup(2), |_, _, _| ());
+    })
+}
+#[test]
+#[ignore = "a_stop_fails_its_own_test_only runs it"]
+fn one_that_stops_for_another_reason() {
+    stops("one_that_stops_for_another_reason", "a reason", cpu_1_stops)
+}
+#[test]
+#[ignore = "a_stop_fails_its_own_test_only runs it"]
+fn one_that_gives_a_wrong_name() {
+    alone("one_that_isnt_there", || {
+        unreachable!("nobody has that name")
+    })
+}
+
+/// Five tests in one process, and only the four that should fail do.
+#[test]
+fn a_stop_fails_its_own_test_only() {
+    let mut all = Command::new(env::current_exe().unwrap());
+    all.args(["one_that_", "--include-ignored"]);
+    let ran = watch(all, Duration::from_secs(120));
+    let said = ran.said;
+    assert_eq!(ran.how, How::NotOne(5), "{said}");
+    for (name, says) in [
+        ("one_that_stops", STOP),
+        ("one_that_should_stop_and_passes", "passes, and should stop"),
+        (
+            "one_that_stops_for_another_reason",
+            "should stop with \"a reason\"",
+        ),
+        ("one_that_gives_a_wrong_name", "isn't there, or is ignored"),
+    ] {
+        assert!(
+            said.contains(&format!("test {name} ... FAILED")),
+            "{name}: {said}"
+        );
+        let of_its_own = said.split(&format!("---- {name} stdout ----")).nth(1);
+        let of_its_own = of_its_own.and_then(|rest| rest.split("\n---- ").next());
+        assert!(
+            of_its_own.is_some_and(|words| words.contains(says)),
+            "{name} doesn't say {says:?}: {said}"
+        );
+    }
+    assert!(said.contains("test one_that_passes ... ok"), "{said}");
+}

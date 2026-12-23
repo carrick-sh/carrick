@@ -91,11 +91,51 @@ impl GuestRam {
 impl Drop for GuestRam {
     fn drop(&mut self) {
         // SAFETY: the mapping made in `new`, and nobody can reach it any more.
-        unsafe { unmap(self.host.as_ptr(), self.len) }
+        unsafe { give_back(self.host, self.len) }
     }
 }
 
+/// Miri knows no such mapping. For it, RAM is an allocation.
+#[cfg(miri)]
+mod in_miri {
+    use super::BLOCK;
+    use std::{
+        alloc::{Layout, alloc_zeroed, dealloc},
+        io,
+        ptr::NonNull,
+    };
+    fn blocks(len: usize) -> io::Result<Layout> {
+        Layout::from_size_align(len, BLOCK).map_err(io::Error::other)
+    }
+    pub fn reserve(len: usize) -> io::Result<NonNull<u8>> {
+        // SAFETY: `len` isn't 0.
+        let host = unsafe { alloc_zeroed(blocks(len)?) };
+        NonNull::new(host).ok_or_else(|| io::ErrorKind::OutOfMemory.into())
+    }
+    /// # Safety
+    /// `host` came from `reserve(len)`, and nobody uses it again.
+    pub unsafe fn give_back(host: NonNull<u8>, len: usize) {
+        if let Ok(blocks) = blocks(len) {
+            // SAFETY: the caller's promise.
+            unsafe { dealloc(host.as_ptr(), blocks) }
+        }
+    }
+    pub fn keep_from_children(_: &super::GuestRam) -> io::Result<()> {
+        Ok(())
+    }
+}
+#[cfg(miri)]
+use in_miri::{give_back, keep_from_children, reserve};
+
+/// # Safety
+/// `host` came from `reserve(len)`, and nobody uses it again.
+#[cfg(not(miri))]
+unsafe fn give_back(host: NonNull<u8>, len: usize) {
+    // SAFETY: the caller's promise.
+    unsafe { unmap(host.as_ptr(), len) }
+}
 /// `len` bytes of address space, aligned to a block and empty until touched.
+#[cfg(not(miri))]
 fn reserve(len: usize) -> io::Result<NonNull<u8>> {
     let whole = len.checked_add(BLOCK).ok_or(io::ErrorKind::OutOfMemory)?;
     let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE;
@@ -130,7 +170,7 @@ unsafe fn unmap(at: *mut u8, len: usize) {
 }
 
 /// The embedder may fork. The child must not hold a copy of a running machine's memory.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(miri)))]
 fn keep_from_children(ram: &GuestRam) -> io::Result<()> {
     const VM_INHERIT_NONE: i32 = 2; // <mach/vm_inherit.h>
     // SAFETY: changes only what a child gets.
@@ -140,7 +180,7 @@ fn keep_from_children(ram: &GuestRam) -> io::Result<()> {
     }
 }
 /// The embedder may fork. The child must not hold a copy of a running machine's memory.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(miri)))]
 fn keep_from_children(ram: &GuestRam) -> io::Result<()> {
     let advise = |what| {
         // SAFETY: neither piece of advice changes a byte.
