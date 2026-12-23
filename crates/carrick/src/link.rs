@@ -475,9 +475,11 @@ pub(crate) mod fake {
             Kernel(wire())
         }
         pub fn reply_to(&self, slot: u32) -> ReplyTo {
+            let slot = SlotId(slot);
+            self.0.is_out(slot).store(true, Relaxed);
             ReplyTo {
                 wire: self.0.clone(),
-                slot: SlotId(slot),
+                slot,
                 cpu: CpuId(0),
                 reply: Reply {
                     count: 0,

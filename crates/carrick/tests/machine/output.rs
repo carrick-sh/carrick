@@ -133,6 +133,21 @@ fn a_stop_waits_for_no_reader() {
     });
 }
 
+/// The kernel opens it only once it knows that it should stop.
+#[test]
+fn a_stop_waits_for_nobody_who_reads_later() {
+    alone(|| {
+        let all = script().loaded(1);
+        let all = all.ask(10, next_command()).ring().wait(1);
+        let all = all.open(2, 1).fill(2).call(send(2, 5), 0, CLOSED);
+        let all = all.step(Step::HALT, HaltCode::DONE.0, &[]);
+        let machine = builder(KERNEL.clone()).cpus(1).start(LIMIT).unwrap();
+        let program = machine.run(piped(all)).unwrap();
+        machine.shutdown(Duration::ZERO).unwrap();
+        drop(program);
+    });
+}
+
 /// Without a word, in the middle of a program. Whoever reads finds the end, and doesn't wait for ever.
 #[test]
 fn a_reader_hears_that_the_machine_has_gone() {

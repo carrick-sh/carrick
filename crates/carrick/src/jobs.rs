@@ -714,12 +714,10 @@ impl Board {
         let asking = now.asking.take();
         let reactor = now.reactor.take();
         let sinks = [take(&mut now.offers), take(&mut now.streams)];
-        let desks = now.lenders.desks();
         drop(now);
         self.changed.notify_all();
         // It answers, and there is nobody left to hear it.
         drop(asking);
-        desks.iter().for_each(|desk| desk.cut());
         // Nobody else asks the reactor for anything. It closes the pipes, waits for nobody, and ends.
         drop(sinks);
         if let Some((reactor, thread)) = reactor {

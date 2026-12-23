@@ -775,6 +775,35 @@ mod tests {
         });
     }
 
+    /// Whoever comes second finds no thread to join, and the first still waits for one.
+    #[test]
+    fn the_second_to_give_up_waits_too() {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        alone(|| {
+            let machine = machine();
+            let (goes, gone) = channel::<()>();
+            // As if one of the CPUs' threads had much to do on its way out.
+            let slow = thread::spawn(move || {
+                gone.recv().expect_err("nobody sends anything");
+            });
+            lock(&machine.0.threads).push(slow);
+            let (tell, hear) = channel();
+            let both = [0; 2].map(|_| {
+                let (machine, tell) = (machine.clone(), tell.clone());
+                thread::spawn(move || {
+                    machine.give_up();
+                    tell.send(()).expect("it hears that");
+                })
+            });
+            let early = hear.recv_timeout(Duration::from_millis(200));
+            assert_eq!(early, Err(RecvTimeoutError::Timeout), "a thread is left");
+            drop(goes);
+            for one in both {
+                one.join().expect("it gave up");
+            }
+        });
+    }
+
     /// Else a machine that runs for months would keep a little of every program.
     #[test]
     fn a_program_that_is_over_is_forgotten() {

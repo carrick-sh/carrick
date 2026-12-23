@@ -47,3 +47,48 @@ fn mask(set: &libc::sigset_t) -> io::Result<libc::sigset_t> {
         why => Err(io::Error::from_raw_os_error(why)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// The mask of the thread that calls it.
+    fn blocked() -> Vec<i32> {
+        let mut none = MaybeUninit::uninit();
+        // SAFETY: the first call fills it in, and the second changes nothing with an empty set.
+        let now = unsafe {
+            libc::sigemptyset(none.as_mut_ptr());
+            let mut now = MaybeUninit::uninit();
+            libc::pthread_sigmask(libc::SIG_BLOCK, none.as_ptr(), now.as_mut_ptr());
+            now.assume_init()
+        };
+        // SAFETY: a good set.
+        let is_in = |&signal: &i32| unsafe { libc::sigismember(&now, signal) } == 1;
+        (1..32).filter(is_in).collect()
+    }
+    #[test]
+    fn a_thread_hears_only_of_its_own_mistakes() {
+        let before = blocked();
+        let (tell, hear) = mpsc::channel();
+        let life = move || tell.send(blocked()).unwrap();
+        spawn("a test".into(), life).unwrap().join().unwrap();
+        let there = hear.recv().unwrap();
+        // Nobody can block these two.
+        let always = [libc::SIGKILL, libc::SIGSTOP];
+        let open: Vec<_> = (1..32)
+            .filter(|signal| !there.contains(signal) && !always.contains(signal))
+            .collect();
+        let mut wanted = vec![
+            libc::SIGSEGV,
+            libc::SIGBUS,
+            libc::SIGILL,
+            libc::SIGFPE,
+            libc::SIGTRAP,
+            libc::SIGSYS,
+        ];
+        wanted.sort();
+        assert_eq!(open, wanted);
+        assert_eq!(blocked(), before, "whoever starts it");
+    }
+}

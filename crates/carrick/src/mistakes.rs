@@ -29,6 +29,9 @@ carrick_wire::mistakes! {
     CopiesUnderTheLock => ["carrick api::tests::a_long_copy_holds_up_nobody" says "it is still waiting for the kernel"];
     /// A stream is closed while its last bytes are still being copied, and the kernel hears of that first.
     CloseOvertakesSend => ["carrick jobs::tests::a_close_waits_for_the_bytes" says "it was closed before its bytes came"];
+    /// The thread for the pipes looks for work first, and empties what wakes it after that. So what came in between
+    /// waits for the next one.
+    LooksBeforeItEmpties => ["carrick reactor::tests::nothing_is_left_lying" says "nobody answers"];
     /// A kernel that never asks for a program keeps the embedder for ever.
     StartHasNoEnd => ["carrick api::tests::a_machine_has_until_then_to_start" says "it is still waiting for the kernel"];
 }

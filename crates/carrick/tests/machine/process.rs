@@ -5,7 +5,10 @@ use std::{
     env,
     io::{self, Read, Write},
     mem::MaybeUninit,
-    os::{fd::RawFd, unix::process::CommandExt},
+    os::{
+        fd::{AsRawFd, RawFd},
+        unix::process::CommandExt,
+    },
     process::{Child, Command, Stdio as To, exit},
     ptr::null,
     sync::{
@@ -141,6 +144,33 @@ fn inherits(script: Script) -> LaunchSpec {
         stderr: Stdio::Inherit,
         ..script.end()
     }
+}
+
+/// The embedder may put something else in the place of its standard output once the program is launched.
+#[test]
+fn a_program_keeps_what_it_was_lent() {
+    let Some(mut child) = again("a_program_keeps_what_it_was_lent") else {
+        here(|| {
+            let all = script().put(0, b"for the old one").loaded(1);
+            let all = all.ask(10, next_command()).ring().wait(1);
+            let all = all.open(2, 1).call(send(2, 15), 15, None).close(2);
+            let all = all.ended(1).loaded(2).ended(2);
+            let machine = machine();
+            let first = machine.run(LaunchSpec {
+                stdout: Stdio::Inherit,
+                ..all.end()
+            });
+            let nowhere = std::fs::File::create("/dev/null").unwrap();
+            // SAFETY: standard output is nobody's in particular.
+            assert_eq!(unsafe { libc::dup2(nowhere.as_raw_fd(), 1) }, 1);
+            assert_eq!(machine.run(second()).unwrap().wait().unwrap(), DONE);
+            assert_eq!(first.unwrap().wait().unwrap(), DONE);
+        })
+    };
+    let output = child.output().unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    assert!(output.stdout.ends_with(b"for the old one"), "{output:?}");
 }
 
 /// So the kernel makes one stream of it, and what goes to both keeps its order.

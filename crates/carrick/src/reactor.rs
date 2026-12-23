@@ -10,7 +10,7 @@ use crate::{
     link::{GuestBuf, ReplyTo},
     threads,
 };
-use carrick_wire::{HostError, Reply};
+use carrick_wire::{HostError, Reply, wrong};
 use std::{
     collections::VecDeque,
     io::{self, ErrorKind, PipeReader, PipeWriter, Read, Write},
@@ -39,9 +39,9 @@ impl Near {
     }
 }
 
-/// How anybody asks this thread for something. When the last of these goes, the thread ends.
+/// How anybody asks this thread for something. When the last of these goes, the thread ends: its `poll` hears that
+/// nobody has the other end of `wake` any more.
 pub(crate) struct Reactor {
-    // Dropped in this order: once nobody holds the other end of `wake`, the thread looks at `asks`.
     asks: Sender<Ask>,
     wake: PipeWriter,
 }
@@ -57,7 +57,6 @@ impl Reactor {
     pub fn start() -> io::Result<(Arc<Reactor>, JoinHandle<()>)> {
         let (asks, asked) = mpsc::channel();
         let (woken, wake) = io::pipe()?;
-        dont_block(&wake)?;
         dont_block(&woken)?;
         let desk = Desk {
             asked,
@@ -85,7 +84,7 @@ impl Reactor {
     fn ask(&self, what: Ask) {
         // The thread is there for as long as this is. If it weren't, the reply would come from its drop.
         drop(self.asks.send(what));
-        // If it is full, there is something in it already.
+        // There is always room: the thread never waits for anybody but here.
         drop((&self.wake).write(&[0]));
     }
 }
@@ -103,7 +102,9 @@ impl Desk {
     fn run(mut self) {
         let mut bytes = Vec::new();
         loop {
-            while matches!(self.woken.read(&mut [0; 64]), Ok(1..)) {}
+            if !wrong!(LooksBeforeItEmpties) {
+                self.empty();
+            }
             loop {
                 match self.asked.try_recv() {
                     Ok(Some((to, errand))) => self.take(to, errand),
@@ -113,10 +114,16 @@ impl Desk {
                     Err(TryRecvError::Disconnected) => return,
                 }
             }
+            if wrong!(LooksBeforeItEmpties) {
+                self.empty();
+            }
             self.lines.retain_mut(|line| line.go_on(&mut bytes));
             let full = self.lines.iter().map(|line| line.to.file.as_raw_fd());
             until_ready(full, [self.woken.as_raw_fd()]);
         }
+    }
+    fn empty(&mut self) {
+        while matches!(self.woken.read(&mut [0; 64]), Ok(1..)) {}
     }
     fn take(&mut self, to: Arc<Near>, errand: Errand) {
         let is_this = |line: &&mut Line| Arc::ptr_eq(&line.to, &to);
@@ -207,6 +214,10 @@ pub(crate) fn until_ready<const N: usize>(
 mod tests {
     use super::*;
     use crate::link::fake::Kernel;
+    use std::{
+        hint,
+        time::{Duration, Instant},
+    };
 
     const CLOSED: Option<HostError> = Some(HostError::Closed);
     /// More than any pipe holds.
@@ -272,6 +283,23 @@ mod tests {
         pipes.thread.join().unwrap();
         other.read_to_end(&mut all).unwrap();
         assert_eq!(all[there + 7..], *b"three");
+    }
+    /// Something else has just woken the thread. In each round this comes a little later: before it looks, while it
+    /// does, and once it sleeps again.
+    #[test]
+    fn nothing_is_left_lying() {
+        let pipes = pipes();
+        let ((near, mut reader), (other, _reader)) = (pipe(), pipe());
+        for round in 0..20_000 {
+            pipes.reactor.hurry(&other);
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_nanos(100) * (round % 400) {
+                hint::spin_loop();
+            }
+            pipes.send(&near, 1, b"x");
+            assert_eq!(pipes.kernel.hears(), (1, 1, None));
+            reader.read_exact(&mut [0]).unwrap();
+        }
     }
     /// The kernel lets go of a stream with something in it still on its way.
     #[test]

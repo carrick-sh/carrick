@@ -354,6 +354,14 @@ mod tests {
         lending.send(&file, 1, b"anybody?");
         assert_eq!(lending.kernel.hears(), (1, 0, CLOSED));
     }
+    /// The kernel hears that it was no reader's fault.
+    #[test]
+    fn a_file_that_takes_nothing() {
+        let lending = Lending::new();
+        let file = Arc::new(File::open("/dev/null").unwrap());
+        lending.send(&file, 1, b"only to read");
+        assert_eq!(lending.kernel.hears(), (1, 0, Some(HostError::Failed)));
+    }
     #[test]
     fn one_place_or_two() {
         let ((one, _), (other, _)) = (lent(), lent());
