@@ -1,8 +1,8 @@
 //! One CPU, on its thread.
 use crate::{Kvm, ioctl, request};
 use carrick_machine::{
-    BackendFault, Cpu, CpuError, CpuId, EntryState, HaltCode, RegisterFile, RegisterValue, Sealed,
-    Seat, Seated, Stop,
+    BackendFault, Cpu, CpuError, CpuId, EntryState, HaltCode, RegisterFile, Sealed, Seat, Seated,
+    Stop,
 };
 use carrick_wire::{
     Cursor,
@@ -224,11 +224,7 @@ impl Cpu for KvmCpu {
     fn registers(&mut self) -> Result<RegisterFile, CpuError> {
         let read = || -> io::Result<_> { Ok((self.cpu.get_regs()?, self.cpu.get_sregs()?)) };
         let (mut general, mut special) = read().map_err(CpuError)?;
-        let all = numbered(&mut general, &mut special).map(|(register, value)| RegisterValue {
-            register,
-            _pad: 0,
-            value: *value,
-        });
+        let all = numbered(&mut general, &mut special).map(|(_, name, value)| (name, *value));
         Ok(RegisterFile(all.into()))
     }
 }
@@ -238,35 +234,43 @@ impl Drop for KvmCpu {
     }
 }
 
-/// Every register that has a number here, and where KVM keeps it.
-fn numbered<'a>(r: &'a mut kvm_regs, s: &'a mut kvm_sregs) -> [(u32, &'a mut u64); 25] {
-    [
-        (register::RAX, &mut r.rax),
-        (register::RCX, &mut r.rcx),
-        (register::RDX, &mut r.rdx),
-        (register::RBX, &mut r.rbx),
-        (register::RSP, &mut r.rsp),
-        (register::RBP, &mut r.rbp),
-        (register::RSI, &mut r.rsi),
-        (register::RDI, &mut r.rdi),
-        (register::R8, &mut r.r8),
-        (register::R9, &mut r.r9),
-        (register::R10, &mut r.r10),
-        (register::R11, &mut r.r11),
-        (register::R12, &mut r.r12),
-        (register::R13, &mut r.r13),
-        (register::R14, &mut r.r14),
-        (register::R15, &mut r.r15),
-        (register::RIP, &mut r.rip),
-        (register::RFLAGS, &mut r.rflags),
-        (register::CR0, &mut s.cr0),
-        (register::CR2, &mut s.cr2),
-        (register::CR3, &mut s.cr3),
-        (register::CR4, &mut s.cr4),
-        (register::EFER, &mut s.efer),
-        (register::FS_BASE, &mut s.fs.base),
-        (register::GS_BASE, &mut s.gs.base),
-    ]
+/// Every register that has a number here, its name, and where KVM keeps it.
+fn numbered<'a>(
+    r: &'a mut kvm_regs,
+    s: &'a mut kvm_sregs,
+) -> [(u32, &'static str, &'a mut u64); 25] {
+    macro_rules! all {
+        ($($name:ident: $place:expr,)*) => {
+            [$((register::$name, stringify!($name), &mut $place)),*]
+        };
+    }
+    all! {
+        RAX: r.rax,
+        RCX: r.rcx,
+        RDX: r.rdx,
+        RBX: r.rbx,
+        RSP: r.rsp,
+        RBP: r.rbp,
+        RSI: r.rsi,
+        RDI: r.rdi,
+        R8: r.r8,
+        R9: r.r9,
+        R10: r.r10,
+        R11: r.r11,
+        R12: r.r12,
+        R13: r.r13,
+        R14: r.r14,
+        R15: r.r15,
+        RIP: r.rip,
+        RFLAGS: r.rflags,
+        CR0: s.cr0,
+        CR2: s.cr2,
+        CR3: s.cr3,
+        CR4: s.cr4,
+        EFER: s.efer,
+        FS_BASE: s.fs.base,
+        GS_BASE: s.gs.base,
+    }
 }
 /// 64-bit mode with flat segments, then what the kernel file asks for, then the arguments.
 fn set_registers(cpu: &VcpuFd, id: CpuId, entry: &EntryState) -> io::Result<()> {
@@ -295,7 +299,7 @@ fn set_registers(cpu: &VcpuFd, id: CpuId, entry: &EntryState) -> io::Result<()> 
     (special.fs, special.gs) = (data, data);
     for wanted in &entry.registers {
         let mut all = numbered(&mut general, &mut special).into_iter();
-        let Some((_, value)) = all.find(|(register, _)| *register == wanted.register) else {
+        let Some((.., value)) = all.find(|(register, ..)| *register == wanted.register) else {
             let what = format!("the kernel file sets register {:#x}", wanted.register);
             return Err(io::Error::new(io::ErrorKind::InvalidInput, what));
         };

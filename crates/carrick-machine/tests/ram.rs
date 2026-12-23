@@ -1,6 +1,6 @@
 //! Guest RAM and image files, on the host alone.
 use carrick_machine::{CreateError, GuestRam, ImageFile, Images, MapError, OutsideRam, most_ram};
-use carrick_wire::Gpa;
+use carrick_wire::{Gpa, REACH};
 use std::{
     fs::File,
     io,
@@ -202,13 +202,31 @@ fn ram_and_images_stay_within_reach() {
     let end = BASE + 2 * BLOCK;
     let room = |reach| Images::after(2 * BLOCK, reach).map(|images| images.room());
     for reach in [0, BASE, end, end + BLOCK - 1] {
-        assert!(matches!(room(reach), Err(CreateError::Lacks(_))));
+        let Err(CreateError::TooMuch { most }) = room(reach) else {
+            panic!("there is no room up to {reach:#x}")
+        };
+        assert!(most < 2 * BLOCK, "{most:#x} up to {reach:#x}");
+        assert_eq!(most, most_ram(reach));
     }
     assert_eq!(room(end + BLOCK).unwrap(), BLOCK);
     assert_eq!(room(end + 3 * BLOCK - 1).unwrap(), 2 * BLOCK);
     assert!(Images::after(u64::MAX, 1 << 48).is_err());
-    // The most RAM leaves room for exactly one block of images.
-    assert_eq!(most_ram(end + BLOCK), 2 * BLOCK);
+    // The most RAM leaves room for exactly one block of images, whatever the hardware could do beyond.
+    for (reach, last) in [
+        (end + BLOCK, end + BLOCK),
+        (end + 2 * BLOCK - 1, end + BLOCK),
+        (REACH, REACH),
+        (1 << 48, REACH),
+        (u64::MAX, REACH),
+    ] {
+        let most = most_ram(reach);
+        assert_eq!(BASE + most + BLOCK, last, "up to {reach:#x}");
+        assert_eq!(Images::after(most, reach).unwrap().room(), BLOCK);
+        let Err(CreateError::TooMuch { most: says }) = Images::after(most + BLOCK, reach) else {
+            panic!("one more was accepted up to {reach:#x}")
+        };
+        assert_eq!(says, most);
+    }
 
     let images = Images::after(2 * BLOCK, end + 3 * BLOCK).unwrap();
     let add = |blocks: u64| {

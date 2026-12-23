@@ -42,7 +42,11 @@ pub struct KvmOptions {
     /// Any standard signal (1 to 31, except `SIGKILL` and `SIGSTOP`) that nobody else in this
     /// process uses. Real-time signals above 31 are refused because pending-signal queues can fill
     /// and drop them (`EAGAIN`). Its action never runs, and no handler is installed: each CPU's
-    /// thread blocks it, and only `KVM_RUN` lets it through.
+    /// thread blocks it, and only `KVM_RUN` lets it through. It may be ignored.
+    ///
+    /// One with a handler is [`CreateError::SignalInUse`], because a CPU's thread could take one that was sent
+    /// to the whole process. A handler that comes later isn't noticed, nor is whoever waits for it with
+    /// `signalfd` or `sigwait`.
     ///
     /// If `on_stop` or the bell blocks another signal and it is left pending, every `KVM_RUN`
     /// returns `EINTR` immediately until that signal is taken (a kick still gets out).
@@ -135,9 +139,7 @@ impl Backend for Kvm {
             ram,
             images,
             bell,
-            kicks: kicks
-                .collect::<io::Result<_>>()
-                .map_err(CreateError::Host)?,
+            kicks: kicks.collect::<Result<_, _>>()?,
             model,
             features,
             entry_refusals: AtomicU64::new(0),

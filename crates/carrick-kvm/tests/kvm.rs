@@ -4,7 +4,7 @@
 use carrick_kvm::{Kvm, KvmCpu, KvmOptions};
 use carrick_machine::*;
 use carrick_wire::{
-    Cursor, bytes_of,
+    Cursor, REACH, bytes_of,
     x86::{FLUSHES_PARKED, StealTime},
 };
 use std::{
@@ -34,7 +34,7 @@ const STUCK: Duration = Duration::from_secs(20);
 // Every program starts with RDI at the data page and RSI as its CPU's number.
 global_asm!(
     ".globl guest, guest_end, halt_with_registers, spin, ring, idle, on_host, use_image",
-    ".globl read_clock, read_cpuid, report_steal, read_hidden_msr, on_gp",
+    ".globl read_clock, read_cpuid, report_steal, read_hidden_msr, on_gp, fill_registers",
     ".balign 4096",
     "guest:",
     "halt_with_registers:",
@@ -46,6 +46,35 @@ global_asm!(
     "mov eax, 0x01020304",
     "out 0x14, eax",
     "ud2",
+    // In each register a number of its own.
+    "fill_registers:",
+    "mov eax, 0x2222",
+    "mov cr2, rax",
+    "mov edx, 0",
+    "mov ecx, 0xc0000100", // the base of FS
+    "mov eax, 0xf5000",
+    "wrmsr",
+    "mov ecx, 0xc0000101", // and of GS
+    "mov eax, 0x65000",
+    "wrmsr",
+    "mov rcx, 2",
+    "mov rdx, 3",
+    "mov rbx, 4",
+    "mov rsp, 5",
+    "mov rbp, 6",
+    "mov rsi, 7",
+    "mov rdi, 8",
+    "mov r8, 9",
+    "mov r9, 10",
+    "mov r10, 11",
+    "mov r11, 12",
+    "mov r12, 13",
+    "mov r13, 14",
+    "mov r14, 15",
+    "mov r15, 16",
+    "stc", // the only flag that is set
+    "mov eax, 1",
+    "out 0x14, eax",
     //
     "spin:",
     "inc qword ptr [rdi + rsi * 8]",
@@ -143,6 +172,7 @@ unsafe extern "C" {
     static guest: [u8; 4096];
     static guest_end: u8;
     static halt_with_registers: u8;
+    static fill_registers: u8;
     static spin: u8;
     static ring: u8;
     static idle: u8;
@@ -202,10 +232,11 @@ fn create(cfg: &VmConfig, kick_signal: i32) -> Result<(Kvm, HostFacts), CreateEr
 impl Machine {
     /// With the programs loaded, and the first GiB from RAM's start mapped where it is.
     fn new(cpus: u32) -> Machine {
+        Machine::with_signal(cpus, SIGNAL)
+    }
+    fn with_signal(cpus: u32, kick_signal: i32) -> Machine {
         let rings = Arc::new(Rings::default());
-        let own = KvmOptions {
-            kick_signal: SIGNAL,
-        };
+        let own = KvmOptions { kick_signal };
         let (kvm, facts) = Kvm::create(&config(cpus), own, rings.clone()).unwrap();
         let m = Machine {
             kvm: Arc::new(kvm),
@@ -390,13 +421,34 @@ fn the_guest_rings_and_stops() {
     let here = thread::current().id();
     assert_eq!(*m.rings.0.lock().unwrap(), [(CpuId(0), here); 3]);
     let RegisterFile(registers) = cpu.registers().unwrap();
-    let value = |n| registers.iter().find(|r| r.register == n).unwrap().value;
-    // RAX, RCX, RBX, RSI, RDI, CR3 and EFER.
-    let some = [1, 2, 4, 7, 8, 0x23, 0xc000_0080].map(value);
-    let want = [0x0102_0304, 0, 0x1122_3344_5566_7788, 0, DATA, ROOT, 0x500];
-    assert_eq!(some, want);
-    let page = at!(halt_with_registers)..at!(spin);
-    assert!(page.contains(&value(17)), "RIP {:#x}", value(17));
+    let value = |name| registers.iter().find(|r| r.0 == name).unwrap().1;
+    let some = ["RAX", "RCX", "RBX", "RSI", "RDI"].map(value);
+    assert_eq!(some, [0x0102_0304, 0, 0x1122_3344_5566_7788, 0, DATA]);
+}
+
+/// Whoever reads the wreck finds each register under its own name.
+#[test]
+fn a_dead_cpu_shows_its_registers() {
+    let m = Machine::new(1);
+    let (mut cpu, all) = m.bind(at!(fill_registers));
+    let stop = cpu.run(&all);
+    assert!(matches!(stop, Stop::Halted(HaltCode(1))), "{stop:?}");
+    let RegisterFile(mut registers) = cpu.registers().unwrap();
+    let rip = registers.iter().position(|r| r.0 == "RIP").expect("a RIP");
+    let (_, rip) = registers.remove(rip);
+    let program = at!(fill_registers)..=at!(spin);
+    assert!(program.contains(&rip), "RIP={rip:#x}");
+    let wreck = Wreck {
+        why: "it halted".to_owned(),
+        crashes: Vec::new(),
+        registers: vec![(CpuId(0), RegisterFile(registers))],
+    };
+    let want = format!(
+        "it halted\ncpu 0 registers: RAX=0x1 RCX=0x2 RDX=0x3 RBX=0x4 RSP=0x5 RBP=0x6 RSI=0x7 RDI=0x8 \
+         R8=0x9 R9=0xa R10=0xb R11=0xc R12=0xd R13=0xe R14=0xf R15=0x10 RFLAGS=0x3 CR0=0x80050033 \
+         CR2=0x2222 CR3={ROOT:#x} CR4=0x20 EFER=0x500 FS_BASE=0xf5000 GS_BASE=0x65000"
+    );
+    assert_eq!(wreck.to_string(), want);
 }
 
 #[test]
@@ -749,14 +801,7 @@ fn what_cannot_work_is_refused_at_once() {
         };
         assert_eq!(why.kind(), ErrorKind::InvalidInput);
     }
-    let huge = VmConfig {
-        ram: 1 << 52,
-        ..one
-    };
-    let why = error(&huge, SIGNAL);
-    assert!(matches!(why, Some(CreateError::Lacks(_))), "{why:?}");
     let m = Machine::new(1);
-    assert!(m.facts.max_ram >= 32 << 30);
 
     // Out-of-range CPU ids must panic before touching anything.
     for (name, call) in [
@@ -792,6 +837,50 @@ fn what_cannot_work_is_refused_at_once() {
         panic!("it was accepted")
     };
     assert!(why.to_string().contains("0x7777"), "{why}");
+}
+
+/// The kernel sees 512 GiB, however much more this CPU could address.
+#[test]
+fn more_than_the_window_is_refused() {
+    let with = |ram| create(&VmConfig { ram, ..config(1) }, SIGNAL);
+    let most = |ram| match with(ram).err() {
+        Some(CreateError::TooMuch { most }) => most,
+        other => panic!("{ram:#x} bytes: {other:?}"),
+    };
+    let all = most(1 << 52);
+    assert!(all >= 32 << 30, "{all:#x}");
+    assert_eq!(most(all + BLOCK), all);
+    let (kvm, facts) = with(all).unwrap();
+    assert_eq!((facts.max_ram, kvm.ram().len()), (all, all));
+    let end = facts.images_base.0 + facts.images_len;
+    assert!(end <= REACH, "images end at {end:#x}");
+}
+
+/// Rust itself has a handler for this one, to tell of a stack that overflows. A signal that is ignored is as
+/// good as any other.
+#[test]
+fn a_kick_signal_that_is_in_use_is_refused() {
+    let has = |signal: i32| handlers()[signal as usize - 1].0;
+    let used = libc::SIGSEGV;
+    assert!(![libc::SIG_DFL, libc::SIG_IGN].contains(&has(used)));
+    let why = create(&config(1), used).err();
+    assert!(
+        matches!(why, Some(CreateError::SignalInUse(signal)) if signal == used),
+        "{why:?}"
+    );
+
+    // Linux ignores it unless somebody says otherwise: signal(7).
+    let ignored = libc::SIGURG;
+    assert_eq!(has(ignored), libc::SIG_DFL);
+    let m = Machine::with_signal(1, ignored);
+    m.while_running(at!(spin), |run| {
+        for round in 1..=2000 {
+            pause(round * 4);
+            let before = run.stops[0].load(SeqCst);
+            m.kvm.kick(CpuId(0));
+            run.wait("a kick was lost", || run.stops[0].load(SeqCst) > before);
+        }
+    });
 }
 
 #[test]

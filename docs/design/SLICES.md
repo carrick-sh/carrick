@@ -367,7 +367,7 @@ It still comes, right after the line and before we widen. Only there can a test 
 
 *It has* `Start` and `Loaded` with the places in D4.1's order; `Crash`, `Wreck`, `crashes` and `counts`; the new `on_stop` of `run_cpu`; the one build script. The runner takes its list of tests as an argument. Today it knows only `carrick-bare`'s, and T3a and T4a have their own.
 
-*Later, in 1.3e:* `REACH`, `CreateError`'s new cases, and the registers. Until then a `Wreck` says that it has none.
+*Later, in 1.3e:* `REACH`, `CreateError`'s new cases, and the names of the registers.
 
 **It also switches on `door` for the crates that an embedder builds** (NUMBER, D3.1): `carrick-machine`, `-kvm`, `-hvf`, `-elf` and `-cpu-model`. With #4430 merged that's 16 findings, half of them in `carrick-machine`, which T1 rewrites in part anyway. The lint doesn't see a shift by a variable, one `sum` and one `next_multiple_of` there, so look at those by hand. T5 starts with the lint on.
 
@@ -1009,7 +1009,8 @@ pub fn drain_here<S: Sys>(at: &mut At<'_, Drain>);                   // the whol
 - **The order in RAM** is D4.1's: kernel, boot record, crash records, slot table, trace rings, `free_base`. `carrick-bare` stops carving a place at the top of RAM. Its own page is `Start::own`, just below `free_base`, so that a whole kernel can run under the same runner.
 - **A slot is parsed by writing it again.** `asked` copies the words, reads a `Request` out of them, and refuses it unless that request would be written as exactly these words. That covers every spare word in one line.
 - **`hv_vm_create`'s "busy" becomes `OnePerProcess`** in `carrick-hvf`.
-- **`most_ram` and `Images::after` stop at `REACH`.** Today KVM promises up to 256 TiB, and the kernel sees 512 GiB. More RAM than that is `TooMuch`.
+- **`Kick::new` in `carrick-kvm` refuses a signal that has a handler,** and `create` says `SignalInUse`. One that is ignored loses no kick (#4537), so it may stay.
+- **`most_ram` and `Images::after` stop at `REACH`.** KVM would promise up to 256 TiB, and the kernel sees 512 GiB. More RAM than that is `TooMuch`, and `most` is a size that starts.
 - **`Ground::rings`** is the first CPU's trace ring. The others' follow it, one for each CPU, as the loader made them. `Real::count` and `trace` add this CPU's number to it. If the thread moves in between, the count goes to the other CPU's ring, and every sum is still right.
 - **`drain_here`** runs this CPU's list through `S::drain_list` and then the replies, until both are empty, and rings once. Nothing can be out before T6 has landed. So until then `HostPort::drain` answers that there was no reply, `ring` does nothing, and neither needs the ring.
 
@@ -1043,7 +1044,7 @@ pub fn drain_here<S: Sys>(at: &mut At<'_, Drain>);                   // the whol
 
 It runs on 1.0g's copy of loom, whose known answers cover the shape of this ring: a load, then a store to the same number. The full fence does what the C++ standard says, and `SeqCst` loads and stores count as acquire and release. It doesn't try load buffering, nor what a `yield_now` hides (`third_party/loom/WHAT_WE_CHANGED.md`). Say so in the result.
 
-*More tests:* T2's `every_malformed_slot_is_refused` tries each operation and each spare word. *1.3e's:* `more_than_the_window_is_refused`, `a_dead_cpu_shows_its_registers`.
+*More tests:* T2's `every_malformed_slot_is_refused` tries each operation and each spare word. *1.3e's,* on both hosts: `more_than_the_window_is_refused`, and `a_dead_cpu_shows_its_registers`, where every register has a value of its own and the wreck has it under its name; `a_kick_signal_that_is_in_use_is_refused` (KVM). *And through the library:* `a_machine_can_have_so_much_memory_and_no_more`, `a_signal_with_a_handler_is_refused_by_name` (Linux), `a_second_machine_is_refused_by_name` (Mac).
 
 ### 1.3b Requests and streams (B)
 
@@ -1147,7 +1148,7 @@ pub(crate) struct GuestBuf;                 // a request's bytes. It checks once
 - **The host keeps its own list of slots that are out,** and of streams and offers. It never trusts what the slot table says about that.
 - **The reactor is one thread with `poll`,** which both hosts have and which changes no flag. It owns the descriptors we made. Slice 8 brings something faster for thousands of sockets. **Lent descriptors** get a thread each.
 - **`std::io::pipe`** makes our pipes, closed on exec. Only our own end becomes non-blocking.
-- **Every carrick thread blocks all signals.** The kick signal is D4.2's. `Kick::new` in `carrick-kvm` gets the new refusals, and `create` turns them into `SignalInUse`. **Start with an experiment:** is a kick lost when its signal is ignored? Post the answer. If it never is, that refusal goes, and with it `an_ignored_kick_signal_is_refused`.
+- **Every carrick thread blocks all signals.** The kick signal is D4.2's, and 1.3e has the refusal.
 - **The seed** is 32 bytes from `getentropy`, which both hosts have.
 - **`backend.rs` picks the hypervisor,** and is the only file here that names one. `Hvf` takes `()`, `Kvm` takes the signal. `Builder::kick_signal` is there on both, so an embedder's code builds on both, and on a Mac it changes nothing.
 - **`TooBig { most }`** is the length of the buffer in `NextCommand`, less the 40 bytes of the `Command`.
@@ -1158,7 +1159,7 @@ pub(crate) struct GuestBuf;                 // a request's bytes. It checks once
 
 *Faked:* the kernel. `peer`, from T5 on, is a second program in `carrick-bare`, a guest that does what the script in its launch's payload says. A script is a list of records: write these 128 bytes into slot *n*, push this number, set the tail to this, ring, wait for so many replies, halt. It writes the bytes as they are, past `Slot::ask` and `Ring::push`. So a test can send anything malformed as data. It is also the first time that the host's interrupt, the doorbell and the real CPU layers run together, on the m4 above all.
 
-*Tests, besides T5's:* `stdout_and_stderr_keep_their_order`, `wait_returns_after_the_output`, `kill_then_wait_with_unread_output`, `a_slow_lent_descriptor_stops_nothing_else`, `one_machine_after_another`, `a_second_machine_is_refused_by_name` (Mac), `an_ignored_kick_signal_is_refused`, `a_handler_installed_later_never_runs_for_a_kick`, `the_library_changes_nothing`: handlers, masks, limits, umask, descriptors and their flags, threads, that all of ours close on exec, and 1,000 child processes started while the machine runs.
+*Tests, besides T5's:* `stdout_and_stderr_keep_their_order`, `wait_returns_after_the_output`, `kill_then_wait_with_unread_output`, `a_slow_lent_descriptor_stops_nothing_else`, `one_machine_after_another`, `a_handler_installed_later_never_runs_for_a_kick`, `the_library_changes_nothing`: handlers, masks, limits, umask, descriptors and their flags, threads, that all of ours close on exec, and 1,000 child processes started while the machine runs.
 
 **How a test lends a slow descriptor:** it runs in a child process whose own standard output is a pipe that nobody reads, and uses `Stdio::Inherit`. No other API is needed.
 

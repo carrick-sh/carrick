@@ -6,7 +6,9 @@ use carrick_elf::{
 };
 use carrick_hvf::{Hvf, HvfCpu};
 use carrick_machine::*;
-use carrick_wire::{Cursor, ElfNote, KernelNote, PROTOCOL, PersonalityName, arm64, bytes_of};
+use carrick_wire::{
+    Cursor, ElfNote, KernelNote, PROTOCOL, PersonalityName, REACH, arm64, bytes_of,
+};
 use std::{
     arch::global_asm,
     fs::File,
@@ -33,7 +35,7 @@ global_asm!(
     ".globl _guest",
     "_guest:",
     ".quad Lhalt - _guest, Lspin - _guest, Lring - _guest, Lidle - _guest",
-    ".quad Limage - _guest, Lclock - _guest, Limage_wait - _guest",
+    ".quad Limage - _guest, Lclock - _guest, Limage_wait - _guest, Lfill - _guest",
     // The only exception that anyone expects is an interrupt.
     ".balign 2048",
     "Lvectors:",
@@ -182,6 +184,30 @@ global_asm!(
     "mrs x2, cntvct_el0",
     "str x2, [x0]",
     "hvc #1",
+    // In each register a number of its own.
+    "Lfill:",
+    "mov x0, #0x40",
+    "mov sp, x0",
+    "mov x0, #0x41",
+    "msr sp_el0, x0",
+    "mov x0, #0x42",
+    "msr tpidr_el1, x0",
+    "mov x0, #0x43",
+    "msr elr_el1, x0",
+    "mov x0, #0x44",
+    "msr esr_el1, x0",
+    "mov x0, #0x45",
+    "msr far_el1, x0",
+    "mov x0, #0x46",
+    "msr cntv_cval_el0, x0",
+    "mov x0, #0x800",
+    "msr vbar_el1, x0",
+    "mov x0, #0x3c4",
+    "msr spsr_el1, x0",
+    ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30",
+    "mov x\\n, #\\n + 1",
+    ".endr",
+    "hvc #1",
     ".balign 4096",
 );
 unsafe extern "C" {
@@ -197,6 +223,7 @@ enum Program {
     Image,
     Clock,
     ImageWait,
+    Fill,
 }
 impl Program {
     fn start(self) -> u64 {
@@ -368,15 +395,42 @@ fn the_guest_rings_and_stops() {
     let here = thread::current().id();
     assert_eq!(*m.rings.0.lock().unwrap(), [(CpuId(0), here); 3]);
     let RegisterFile(registers) = cpu.registers().unwrap();
-    let value = |n| registers.iter().find(|r| r.register == n).unwrap().value;
-    // X0, X1, X3 and X19.
-    let some = [0, 1, 3, 19].map(|n| value(arm64::X0 + n));
+    let value = |name| registers.iter().find(|r| r.0 == name).unwrap().1;
+    let some = ["X0", "X1", "X3", "X19"].map(value);
     assert_eq!(some, [0x0102_0304, 0, 0, 0x1122_3344_5566_7788]);
-    assert_eq!(value(arm64::TTBR0_EL1), TABLE);
-    assert_eq!(value(arm64::FLAGS) & 0x3cf, arm64::START_FLAGS);
-    let program = Program::Halt.start()..=Program::Spin.start();
-    let pc = value(arm64::PC);
-    assert!(program.contains(&pc), "PC {pc:#x}");
+}
+
+/// Whoever reads the wreck finds each register under its own name.
+#[test]
+fn a_dead_cpu_shows_its_registers() {
+    let m = Machine::new(1);
+    let (mut cpu, all) = m.bind(Program::Fill.start());
+    let stop = cpu.run(&all);
+    assert!(matches!(stop, Stop::Halted(HaltCode(1))), "{stop:?}");
+    let RegisterFile(mut registers) = cpu.registers().unwrap();
+    let mut remove = |name| {
+        let place = registers.iter().position(|r| r.0 == name).expect(name);
+        registers.remove(place).1
+    };
+    let (pc, flags) = (remove("PC"), remove("CPSR"));
+    let program = Program::Fill.start()..Program::Fill.start() + 0x100;
+    assert!(program.contains(&pc), "PC={pc:#x}");
+    assert_eq!(flags & 0x3cf, arm64::START_FLAGS, "CPSR={flags:#x}");
+    let wreck = Wreck {
+        why: "it halted".to_owned(),
+        crashes: Vec::new(),
+        registers: vec![(CpuId(0), RegisterFile(registers))],
+    };
+    let mut want = "it halted\ncpu 0 registers:".to_owned();
+    for n in 0..=30 {
+        want += &format!(" X{n}={:#x}", n + 1);
+    }
+    want += &format!(
+        " SCTLR_EL1=0x30d51805 TCR_EL1=0x100803519 MAIR_EL1=0xff TTBR0_EL1={TABLE:#x} TTBR1_EL1=0x0 \
+         VBAR_EL1=0x800 TPIDR_EL1=0x42 SP_EL0=0x41 SP_EL1=0x40 ELR_EL1=0x43 SPSR_EL1=0x3c4 ESR_EL1=0x44 \
+         FAR_EL1=0x45 CNTV_CVAL_EL0=0x46"
+    );
+    assert_eq!(wreck.to_string(), want);
 }
 
 #[test]
@@ -622,7 +676,10 @@ fn guest_and_host_read_one_clock() {
 fn a_second_machine_is_refused_by_name() {
     let m = Machine::new(1);
     let second = create(&config(1)).err();
-    assert!(matches!(second, Some(CreateError::Busy)), "{second:?}");
+    assert!(
+        matches!(second, Some(CreateError::OnePerProcess)),
+        "{second:?}"
+    );
     // The first is none the worse for it, and makes room when it goes.
     let (mut cpu, all) = m.bind(Program::Halt.start());
     assert!(matches!(cpu.run(&all), Stop::Halted(_)));
@@ -634,7 +691,6 @@ fn a_second_machine_is_refused_by_name() {
 #[test]
 fn what_cannot_work_is_refused_at_once() {
     let m = Machine::new(1);
-    assert!(m.facts.max_ram >= 32 << 30);
     // A register that only another CPU's leaf knows.
     let mut entry = m.entry(Program::Spin.start());
     entry.registers[0].register = 0x7777;
@@ -663,15 +719,24 @@ fn what_cannot_work_is_refused_at_once() {
             .unwrap_or("");
         assert!(msg.contains("CPU 99"), "{name}: {msg}");
     }
-    drop(m);
+}
 
+/// The kernel sees 512 GiB, however much more this CPU could address.
+#[test]
+fn more_than_the_window_is_refused() {
     let _alone = alone();
-    let huge = VmConfig {
-        ram: 1 << 52,
-        ..config(1)
+    let with = |ram| create(&VmConfig { ram, ..config(1) });
+    let most = |ram| match with(ram).err() {
+        Some(CreateError::TooMuch { most }) => most,
+        other => panic!("{ram:#x} bytes: {other:?}"),
     };
-    let why = create(&huge).err();
-    assert!(matches!(why, Some(CreateError::Lacks(_))), "{why:?}");
+    let all = most(1 << 52);
+    assert!(all >= 32 << 30, "{all:#x}");
+    assert_eq!(most(all + BLOCK), all);
+    let (hvf, facts) = with(all).unwrap();
+    assert_eq!((facts.max_ram, hvf.ram().len()), (all, all));
+    let end = facts.images_base.0 + facts.images_len;
+    assert!(end <= REACH, "images end at {end:#x}");
 }
 
 #[test]

@@ -6,6 +6,8 @@ use crate::{laid_out, record};
 pub const PROTOCOL: u32 = 1;
 /// The most CPUs a machine can have.
 pub const MAX_CPUS: usize = 64;
+/// The first guest address that no kernel sees, whatever the hardware could do. RAM and images end below it.
+pub const REACH: u64 = 512 << 30;
 
 /// One of the machine's CPUs, counted from 0.
 #[repr(transparent)]

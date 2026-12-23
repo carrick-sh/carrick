@@ -227,14 +227,15 @@ pub struct HostFacts { pub counter_hz: NonZeroU64, pub max_ram: u64, pub platfor
 
 `bind` turns a `Seat` into a `Seated`, and `Sealed` proves that every CPU exists. On a Mac, CPU threads stay on the default scheduling policy (ruling on #4419): on a busy M4 with ten other threads keeping all ten cores busy (#4400 run `697140df47`), always-on time-constraint threads made another program's 1 ms sleep end 3.66–3.70 ms late at the median (20.8–22.1 ms p99), while default threads ended 0.5 ms late. `platform` carries the interrupt controller's addresses to the CPU leaf.
 
-**What `create` can say:** `Absent`, `Denied`, `Lacks` and `Host`, as now, and *(slice 1)* `OnePerProcess`, `SignalInUse(i32)` and `TooMuch { most }`. `Busy` now means only that the host has no more machines to give.
+**What `create` can say:** `Absent`, `Denied`, `Lacks` and `Host`, and *(slice 1)* `OnePerProcess`, `SignalInUse(i32)` and `TooMuch { most }`. `Busy` means only that the host has no more machines to give.
 
 **One machine for each process on a Mac.** That is Apple's rule. `create` says `OnePerProcess`, and `carrick` says `OneMachinePerProcess`. Once `shutdown` has returned, the next machine starts. The ladder starts every machine in a child process, on both hosts, so nothing in it depends on this.
 
-**KVM's kick needs a signal, and nobody else in the process may use it.** Each CPU's thread blocks it and `KVM_RUN` lets it through, so no handler ever runs for a kick. Sharing one goes wrong in two other ways. A CPU's thread can take a signal that somebody sent to the whole process, and the embedder never sees it. And if the signal is ignored, a kick can be lost. So:
+**KVM's kick needs a signal, and nobody else in the process may use it.** Each CPU's thread blocks it and `KVM_RUN` lets it through, so no handler ever runs for a kick. Sharing one goes wrong the other way round: a CPU's thread can take a signal that somebody sent to the whole process, and the embedder never sees it. So:
 
 - The default is `SIGSTKFLT`, which signal(7) lists as unused. `Builder::kick_signal` changes it. On a Mac a kick needs no signal, so there it changes nothing.
-- `create` refuses a signal that has a handler, or that is ignored, by its setting or by default (`SIGCHLD`, `SIGCONT`, `SIGURG`, `SIGWINCH`). It only looks. An embedder that installs a handler later isn't caught, and the documentation says so.
+- `create` refuses a signal that has a handler. It only looks. An embedder that installs a handler later isn't caught, nor is one that waits with `signalfd` or `sigwait`, and the documentation says so.
+- A signal that is ignored is fine, by its setting or by default (`SIGCHLD`, `SIGCONT`, `SIGURG`, `SIGWINCH`). Of 480,000 kicks with such signals, none was lost (#4537).
 
 **A host may refuse to enter the guest for a while.** On 2 of 9 hosted machines at AWS, KVM did so with reason 7, "VM entry with invalid control field(s)", always on one host CPU and for whichever guest ran there. We don't know whose fault it is (#4436). No instruction of the guest has run then, so nothing is lost by entering again:
 

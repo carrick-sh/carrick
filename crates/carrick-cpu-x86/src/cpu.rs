@@ -7,7 +7,7 @@ pub(crate) mod spaces;
 use crate::{Extra, Pte, Regs, pte, trap};
 use carrick_arch::*;
 use carrick_wire::{
-    BootRecord, MAX_CPUS, check, must, wrong,
+    BootRecord, MAX_CPUS, REACH, check, must, wrong,
     x86::{DOORBELL_PORT, HALT_PORT, StealTime},
 };
 use core::{
@@ -24,11 +24,15 @@ pub use spaces::{Flushing, Root};
 /// This CPU, as [`Arch`] sees it.
 pub struct X86;
 
-/// The kernel sees guest address `n` at `DIRECT + n`.
+/// The kernel sees guest address `n` at `DIRECT + n`, up to [`REACH`].
 const DIRECT: u64 = 0xffff_8000_0000_0000;
+const _: () = check(
+    REACH == 512 << 30,
+    "`map.s` has one table for the window, with 1 GiB in each entry",
+);
 fn window(at: Gpa) -> NonNull<u8> {
     if cfg!(debug_assertions) {
-        check(at.0 < 512 << 30, "outside the window");
+        check(at.0 < REACH, "outside the window");
     }
     let there = NonNull::new((DIRECT + at.0) as *mut u8);
     must(there, "the window is at zero")
@@ -177,7 +181,6 @@ fn write_msr(register: u32, value: u64) {
 /// Top of the canonical lower half (47 bits). `UserVa::END` stops one page lower, leaving a guard
 /// page that the copies and `user_u32` still recover from if crossed.
 const USER_HALF_END: u64 = 1 << 47;
-const WINDOW_LEN: u64 = 512 << 30;
 
 extern "C" fn boot(record: Gpa, id: u32) -> ! {
     static READY: AtomicBool = AtomicBool::new(false);
@@ -207,14 +210,14 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
         record
             .ram_base
             .checked_add(record.ram_len)
-            .is_some_and(|end| end <= WINDOW_LEN),
+            .is_some_and(|end| end <= REACH),
         "guest RAM outside the 512 GiB direct window",
     );
     check(
         record
             .images_base
             .checked_add(record.images_len)
-            .is_some_and(|end| end <= WINDOW_LEN),
+            .is_some_and(|end| end <= REACH),
         "guest image area outside the 512 GiB direct window",
     );
     check(
