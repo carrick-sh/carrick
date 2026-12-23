@@ -539,7 +539,7 @@ pub(crate) struct ReplyTo { /* slot, CPU, link */ }  // dropped unanswered, it a
 | A stream id in use when it opens, or unknown afterwards | Slice 8: the embedder's `Net` says no: `Denied` |
 | An `Offer` that is 0, was never made, or was opened already | |
 
-An offer lives until it is opened, or until its job is reported as over. The kernel reports a job only after that job's `Open`s have been answered, so no late `Open` can meet a forgotten offer. **The kernel holds the host to the same rule:** a reply that claims more bytes than were asked for, or an unknown error, stops it.
+An offer lives until it is opened, or until its job is reported as over. The kernel reports a job only after that job's `Open`s have been answered, so no late `Open` can meet a forgotten offer. **The kernel holds the host to the same rule:** a reply that claims more bytes than were asked for, or an unknown error, stops it. So does one that took none and doesn't say why, because the kernel would ask again for ever. And so does an error for a `Report` or a `Close`, because then somebody would wait for ever.
 
 **How the host stops on a bad slot.** `Bell::ring` returns nothing. The link notes the fault and kicks every CPU, its own too. A kick that is pending at entry runs no guest instruction, so nothing more happens in the guest.
 

@@ -20,6 +20,11 @@ path = "kernel/memory.rs"
 test = false
 
 [[bin]]
+name = "kernel-test"
+path = "kernel/main.rs"
+test = false
+
+[[bin]]
 name = "rows"
 path = "kernel/rows.rs"
 test = false
