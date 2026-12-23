@@ -1098,6 +1098,26 @@ mod on_carrick {
     fn a_hole_costs_no_random_byte() {
         check(vec![Case::into_nothing(&random_holes(ODD))]);
     }
+    /// The longest that the kernel takes, and one byte more. A program doesn't mind what is behind its last part.
+    #[test]
+    fn a_program_as_long_as_a_request() {
+        let mut long = FILE.clone();
+        let short = spec(&long, &random_and_others()).payload.len();
+        let most = carrick_wire::MOST_BYTES as usize - size_of::<carrick_wire::Command>();
+        long.resize(long.len() + most - short, 0);
+        alone(move || {
+            let machine = machine();
+            let mut run = |file: &[u8]| run(&machine, spec(file, &random_and_others()));
+            let got = run(&long).expect("it runs");
+            are_random("carrick", &got.stdout.bytes);
+            long.push(0);
+            match run(&long) {
+                Err(Error::TooBig { most: says }) => assert_eq!(says, most),
+                other => panic!("a byte too many: {other:?}"),
+            }
+            stop(machine);
+        })
+    }
     #[test]
     fn a_buffer_full_of_random_bytes() {
         alone(|| {

@@ -257,6 +257,8 @@ carrick_wire::mistakes! {
     /// The last program has let go of a stream, and it's closed at once, with bytes still queued.
     ClosesBeforeTheBytes => ["carrick-ladder the_last_end_closes_after_the_bytes"
         says "the stream closed without its last bytes"];
+    /// The kernel has room for a command of 64 KiB, and a program with a C library doesn't fit in.
+    OnlyShortCommands => ["carrick-ladder on_carrick::a_program_as_long_as_a_request" says "TooBig"];
     /// The control thread asks for the next command only once a program has loaded, so a stuck one can't be killed.
     /// Nobody waits for the host then, and that looks like the end of the machine.
     AsksOnlyAfter => ["carrick-ladder a_stuck_load_can_be_killed"
