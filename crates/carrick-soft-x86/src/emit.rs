@@ -741,7 +741,7 @@ fn emit_rewritten_mem_op(
             _ => Register::RCX,
         });
     }
-    if wrong!(LockPrefixDropped) {
+    if wrong!(LockPrefixDropped) && insn.mnemonic() == Mnemonic::Inc {
         rewritten.set_has_lock_prefix(false);
     }
     let virt = begin_virt_r14_r15(out, &mut rewritten, info_factory, false);

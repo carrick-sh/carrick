@@ -1060,33 +1060,37 @@ impl SoftCpu {
         // A linked block is validated exactly as a keyed hit is: the link
         // only replaced the lookup.
         let cached = found.map(|(_, b)| b).filter(|b| {
+            let pages = &b.plan.code_pages;
+            // Nobody has stored to this code since it was translated.
+            let unchanged = |ctx: &SoftCpuContext| {
+                let code = ctx.seat.code();
+                let epoch = code.epoch();
+                if epoch != 0 && b.validated_epoch.get() == epoch {
+                    return true;
+                }
+                let unchanged = pages.iter().all(|p| code.is_still(p.frame, p.version));
+                if unchanged && epoch != 0 {
+                    b.validated_epoch.set(epoch);
+                }
+                unchanged
+            };
+            let mut too_early = true;
             if wrong!(CounterBeforeTheWalk) {
+                too_early = unchanged(&self.ctx);
                 carrick_soft::linger();
             }
-            let pages = &b.plan.code_pages;
-            let ctx = &mut self.ctx;
-            if !pages
-                .iter()
-                .all(|p| crate::mmu::code_page_tlb_matches_running(ctx, mem, p))
-            {
+            let mut found =
+                |page| crate::mmu::code_page_tlb_matches_running(&mut self.ctx, mem, page);
+            if !pages.iter().all(&mut found) {
                 return false;
             }
             // This comes after the walk. That may have found an entry which somebody wrote a moment ago, with new code
             // behind it. A store to code counts up before anybody can see it, so then the count has moved too.
-            let code = self.ctx.seat.code();
-            let epoch = if wrong!(CounterBeforeTheWalk) {
-                domain_code_epoch
+            if wrong!(CounterBeforeTheWalk) {
+                too_early
             } else {
-                code.epoch()
-            };
-            if epoch != 0 && b.validated_epoch.get() == epoch {
-                return true;
+                unchanged(&self.ctx)
             }
-            let unchanged = pages.iter().all(|p| code.is_still(p.frame, p.version));
-            if unchanged && epoch != 0 {
-                b.validated_epoch.set(epoch);
-            }
-            unchanged
         });
         // The block runs borrowed from its cache slot: nothing between here
         // and its exit can reach the cache, so the entry needs no reference

@@ -82,10 +82,10 @@ pub use tlb::*;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use walker::*;
 
-/// Long enough for another CPU to answer. Only a planted mistake takes its time.
+/// Some microseconds, which is long enough for another CPU to answer. Only a planted mistake takes its time.
 #[doc(hidden)]
 pub fn linger() {
-    for _ in 0..100 {
+    for _ in 0..500 {
         std::hint::spin_loop();
     }
 }

@@ -85,7 +85,7 @@
 .endm
 .macro meet                     # every CPU comes here, and from here they go on together. Uses %r13
   add NCPU(%rdi), %r13d
-  lock incl GEN(%rdi)
+  lock addl $1, GEN(%rdi)       # no INC: a planted mistake takes the lock from that
 78: cmp %r13d, GEN(%rdi)
   jb 78b
 .endm

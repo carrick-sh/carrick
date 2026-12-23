@@ -8,6 +8,7 @@
 //! - `HLT`, `INVLPG`, `CLI`, `STI`, `CLAC`, `STAC`, `XSETBV`, `XGETBV`
 //! - `CPUID` routed through [`crate::cpuid::CpuidAuthority`]
 
+use carrick_wire::wrong;
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
 use crate::cflow::compute_effective_va;
@@ -996,7 +997,7 @@ fn emulate_invlpg(
     let ea = compute_effective_va(raw, ctx);
     // SDM Vol. 2A `INVLPG`: never faults on unmapped or non-canonical addresses;
     // canonical addresses invalidate matching TLB entries.
-    if is_canonical_va(ea) {
+    if is_canonical_va(ea) && !wrong!(NoFlush) {
         ctx.evict_tlb_va(ea);
     }
     ctx.rip = resume;

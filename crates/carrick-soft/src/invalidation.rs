@@ -639,7 +639,7 @@ where
     /// before any translation use). No fence is needed; see the module docs.
     pub fn try_complete(self) -> Result<DomainCompletion, Self> {
         for (index, member) in self.handle.table().members().iter().enumerate() {
-            if self.counted & (1 << index) == 0 {
+            if self.counted & (1 << index) == 0 || wrong!(NoWait) {
                 continue;
             }
             let words = words(member);

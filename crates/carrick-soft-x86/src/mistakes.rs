@@ -7,7 +7,13 @@ carrick_wire::mistakes! {
     XchgIsntLocked => ["carrick-soft-x86 xchg_split" says "nobody got the lock, or two did"] only_on "x86_64";
     /// It asks whether any code has changed, and only then walks to the block's page (bug 7).
     CounterBeforeTheWalk => ["carrick-soft-x86 code_remap" says "it ran a page that had moved"] only_on "x86_64";
+    /// `INVLPG` does nothing.
+    NoFlush => [
+        "carrick-soft-x86 pte_flip" says "it ran the page that was there before the flush",
+        "carrick-soft-x86 data_remap" says "it used the old page after the flush",
+        "carrick-soft-x86 unmap" says "it reached a page that was gone",
+        "carrick-soft-x86 code_remap" says "it ran a page that had moved"] only_on "x86_64";
     KickWaitsForABlock => ["carrick-soft-x86 kick_before_entry" says "it ran a block after a kick"] only_on "x86_64";
-    /// `LOCK` gets lost when the instruction is written anew.
+    /// `LOCK INC` loses its lock when it is written anew.
     LockPrefixDropped => ["carrick-soft-x86 lock_line" says "a locked add was lost"] only_on "x86_64";
 }

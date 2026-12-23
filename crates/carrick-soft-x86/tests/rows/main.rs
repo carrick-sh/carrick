@@ -109,13 +109,19 @@ impl Row {
                 .store(less(self.rounds), Relaxed);
             ram.word(SH + shared::WANT).store(less(self.met), Relaxed);
             let machine = Machine::new(ram);
+            let counts = [shared::FAIL_A, shared::FAIL_B, shared::FAIL_C];
             let end = machine.run(&Run {
                 cpus: &self.cpus,
                 host_retires: (self.name == "retire").then(|| less(self.rounds)),
+                must_be_0: match self.must {
+                    BeRight => &counts,
+                    NotBeRubbish => &counts[1..],
+                    Lose => &[],
+                },
             });
             quit.store(true, Relaxed);
             let get = |at| machine.ram().word(SH + at).load(Relaxed);
-            let wrong = [shared::FAIL_A, shared::FAIL_B, shared::FAIL_C].map(get);
+            let wrong = counts.map(get);
             let met = get(shared::MET);
             let Row { name, says, .. } = self;
             let report = format!(

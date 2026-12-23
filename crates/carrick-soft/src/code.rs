@@ -138,7 +138,12 @@ impl Code {
     /// Is a translation of this version still right?
     pub fn is_still(&self, frame: AuthenticatedGpa, version: u64) -> bool {
         let it = self.get(frame);
-        it.state == State::Code && it.changing == 0 && it.version == version
+        let ready = match it.state {
+            State::Data => false,
+            State::Becoming => wrong!(OnlyTheFirstWaits),
+            State::Code => true,
+        };
+        ready && it.changing == 0 && it.version == version
     }
     pub fn epoch(&self) -> u64 {
         self.epoch.0.load(Acquire)

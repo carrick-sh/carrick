@@ -161,6 +161,8 @@ pub struct Run<'a> {
     pub cpus: &'a [u64],
     /// The host takes the data page away so many times.
     pub host_retires: Option<u32>,
+    /// Counts of wrong answers. The first one ends the row.
+    pub must_be_0: &'a [u64],
 }
 pub struct End {
     /// Why it didn't come to its end, if it didn't.
@@ -296,6 +298,12 @@ impl Machine {
                 if progress(id) != *count || !out[id] {
                     (*count, *since) = (progress(id), now);
                 }
+            }
+            let mut wrong = run.must_be_0.iter().map(|&at| self.ram().word(SH + at));
+            if why.is_none() && wrong.any(|count| count.load(Relaxed) != 0) {
+                why = Some("one wrong answer is enough".to_owned());
+                give_up = now + STUCK;
+                watch.kick();
             }
             let stuck = seen.iter().position(|(_, since)| now - *since > STUCK);
             if why.is_none() && (stuck.is_some() || now > give_up) {

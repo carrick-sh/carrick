@@ -561,6 +561,9 @@ impl SoftVcpuSeat {
             pending = still.try_complete().err();
             pending.is_none()
         });
+        if wrong!(OnlyTheFirstWaits) {
+            crate::linger();
+        }
         domain.code().became(frame, since);
         domain.everyone().wake();
         self.enter(tlb);
