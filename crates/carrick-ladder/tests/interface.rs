@@ -21,8 +21,6 @@ struct Console<S: Sys> {
     sending: Node<Outgoing, ObjectL, S>,
     buffer: NonNull<u8>,
     buffer_at: Gpa,
-    /// Owns the request. Only the kernel's own objects can.
-    stream: Ref<Stream<S>>,
     id: StreamId,
 }
 impl<S: Sys> Pooled for Console<S> {
@@ -122,12 +120,9 @@ impl<S: Sys> Observer<Outgoing> for Console<S> {
                 len: len as u32,
             },
         };
-        let owner = InFlight::Stream {
-            stream: this.stream.clone(),
-            half: Half::Send,
-        };
-        let (cpu, mut at) = ThisCpu::here(at);
-        cpu.host.start(slot, request, owner);
+        let (cpu, mut at) = ThisCpu::<S>::here(at);
+        // Only the kernel's own objects can own a request, so the reply wouldn't come here.
+        cpu.host.start(slot, request, InFlight::Report);
         this.wait_to_send(&mut at, this);
     }
 }
@@ -136,11 +131,8 @@ impl<S: Sys> Console<S> {
         self.out.enrol(at, me, |c: &Self| &c.sending, Want::ToSend);
     }
     /// Every CPU is idle. Has anybody forgotten us?
-    fn audit(&self, idle: &mut AllIdle<'_, S>, out: &mut StallReport) -> Result<(), Finding> {
-        match self.out.check(&mut idle.at(), &self.sending, out) {
-            Waits::No | Waits::Rightly => Ok(()),
-            Waits::Overlooked => Err(Finding("a console that nobody told")),
-        }
+    fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        idle.look(&self.out, &self.sending)
     }
     /// The reply came. Room is back, which grants a writer, and so is the slot.
     fn sent(&self, at: &mut At<'_, Drain>, slot: OwnedSlot, reply: Reply) {
@@ -149,6 +141,12 @@ impl<S: Sys> Console<S> {
             out.slot = Some(slot);
         })
     }
+}
+
+/// What a personality's [`audit`](Personality::audit) does. A process's own mustn't: two processes may have this
+/// console, and it would be shown twice.
+fn show_all<S: Sys>(all: &Pool<Console<S>>, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+    idle.each(all, Console::audit)
 }
 
 /// `exec`'s commit: the process and the CPU change together, and then a vfork parent may go on.
@@ -242,7 +240,7 @@ fn trace_1_builds_in_full() {
     let _: fn(&Console<Fake>, &mut At<'_, Drain>, OwnedSlot, Reply) = Console::<Fake>::sent;
     let _: fn(&mut Cx<'_, Fake>, Ref<Space<Fake>>) -> _ = exec::<Fake>;
     let _: fn(&mut Kinds<Fake>, &mut At<'_, Top>) -> _ = |kinds, at| kinds.add(at, Toy::new(|| {}));
-    let _: fn(&Console<Fake>, &mut AllIdle<'_, Fake>, &mut StallReport) -> _ = Console::audit;
+    let _: fn(&Pool<Console<Fake>>, &mut AllIdle<'_, Fake>) -> _ = show_all;
     let _: fn(&Stream<Fake>, &mut Cx<'_, Fake>, UserRange, Alert, Ticks) -> _ = sys_read::<Fake>;
     let _: fn(&mut WriteEnd<Fake>, &mut At<'_, Drain>) = WriteEnd::last;
     let _: fn(&mut At<'_, Drain>) = set_alarm::<Fake>;

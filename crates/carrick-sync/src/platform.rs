@@ -65,15 +65,23 @@ pub unsafe trait Platform: Sized + 'static {
     /// An object's timer must remember which CPU's clock it joined, because `withdraw` or `check`
     /// on another CPU's clock names the wrong gate and stops the kernel.
     fn clock() -> &'static Timers<Self>;
-    /// Somebody waits on this clock now, for an earlier time than all others there. Its CPU's alarm is set
-    /// for a later one, or for none. So that CPU has to call [`tick`](Timers::tick) again before it goes
-    /// to sleep, or back to a program.
+    /// Somebody waits for a time on this clock now, and that's what it means for the alarm of its CPU.
     ///
     /// The clock is locked. It should be the caller's own, because no CPU can set another's alarm.
-    fn earlier(clock: &Timers<Self>);
+    fn time_was_set(clock: &Timers<Self>, alarm: AlarmIs);
     /// A sleeping lock is taken, and nobody is queued for it. Pauses for a moment, then says whether
     /// to look again: not if it has gone on for long enough, or this CPU has anything else to do.
     fn try_again(tries: u32) -> bool;
+}
+
+/// After somebody has begun to wait for a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlarmIs {
+    /// It's set for a later time, or for none. So the CPU has to call [`tick`](Timers::tick) again before it
+    /// goes to sleep, or back to a program.
+    TooLate,
+    /// An earlier time is there already, or this one has passed.
+    Right,
 }
 
 pub trait AtomU64: Send + Sync {
@@ -106,16 +114,22 @@ pub trait RawLock {
     unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R;
 }
 
+// `inline`, or each of them would be a call from the kernel, which is another crate. The kernel's lock takes three
+// of them each time.
 impl AtomU64 for AtomicU64 {
+    #[inline]
     fn new(v: u64) -> Self {
         AtomicU64::new(v)
     }
+    #[inline]
     fn load(&self, o: Ordering) -> u64 {
         self.load(o)
     }
+    #[inline]
     fn store(&self, v: u64, o: Ordering) {
         self.store(v, o)
     }
+    #[inline]
     fn cas(&self, old: u64, new: u64, ok: Ordering, err: Ordering) -> Result<u64, u64> {
         self.compare_exchange(old, new, ok, err)
     }

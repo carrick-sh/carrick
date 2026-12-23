@@ -12,4 +12,44 @@ crate::mistakes! {
     UnknownErrorPasses => ["carrick-wire a_reply_says_how_much_and_why" says "is known"];
     /// An aligned word is copied out byte by byte, so half of it can be new and half old.
     WordsInPieces => ["carrick-wire an_aligned_word_never_arrives_in_pieces" says "a word in pieces"];
+
+    /// The kernel copies the seed, and leaves it where the loader put it.
+    SeedStays => ["carrick-ladder on_carrick::no_old_key_is_left"
+        says "the seed is still at"];
+
+    // The ring. What its users can do wrong is on their own lists: `carrick`'s and `carrick-kernel`'s.
+    /// The sender reads the head before it publishes the tail.
+    PushDecidesFirst => [
+        "carrick-wire model::holds::a_push_beside_the_last_look" says "neither found nor told",
+        "carrick-wire model::holds::a_cpu_clears_its_interrupt_as_a_reply_comes" says "a thread sleeps for ever"];
+    PushWithoutFence => [
+        "carrick-wire model::holds::a_push_beside_the_last_look" says "neither found nor told",
+        "carrick-wire model::holds::two_host_threads_answer_one_cpu" says "neither found nor told",
+        "carrick-wire model::holds::a_cpu_goes_to_sleep_as_a_reply_comes" says "a thread sleeps for ever"];
+    PopWithoutFence => [
+        "carrick-wire model::holds::a_push_beside_the_last_look" says "neither found nor told",
+        "carrick-wire model::holds::two_host_threads_answer_one_cpu" says "neither found nor told",
+        "carrick-wire model::holds::a_cpu_goes_to_sleep_as_a_reply_comes" says "a thread sleeps for ever"];
+    /// It says that there is nothing after a single look.
+    PopNeverLooksAgain => ["carrick-wire model::holds::a_push_beside_the_last_look"
+        says "neither found nor told"];
+    /// The count goes up before the number is in its place.
+    TailBeforePlace => [
+        "carrick-wire model::holds::two_pushes_beside_the_last_look" says "nobody sent this",
+        "carrick-wire model::holds::a_slot_goes_round_twice" says "nobody sent this"];
+    TailRelaxed => [
+        "carrick-wire model::holds::a_request_is_whole" says "a request in pieces",
+        "carrick-wire model::holds::a_reply_is_whole" says "a reply that isn't there yet"];
+    LookRelaxed => [
+        "carrick-wire model::holds::a_request_is_whole" says "a request in pieces",
+        "carrick-wire model::holds::a_reply_is_whole" says "a reply that isn't there yet"];
+    /// The model's numbers get their orders, and the CPU's own don't. An x86-64 CPU keeps them anyway.
+    RealLoadsAreRelaxed => ["carrick-wire what_belongs_to_a_number_comes_with_it"
+        says "Data race detected"] only_on "miri";
+    RealStoresAreRelaxed => ["carrick-wire what_belongs_to_a_number_comes_with_it"
+        says "Data race detected"] only_on "miri";
+    /// The counts wrap at the number of places. So a full ring looks empty. And the model starts just below
+    /// 2³², where the tail then seems to be further ahead than there are places.
+    CountersStopAtTheTable => ["carrick-wire model::holds::the_counters_wrap"
+        says "nobody sent this"];
 }

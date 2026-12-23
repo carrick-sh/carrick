@@ -4,14 +4,19 @@
     reason = "it says that the kernel is there, before there is a lock"
 )]
 use crate::{
-    AllIdle, Begin, Ground, Kinds, Owners, Process, Program, Requests, Seat, Thread, ThreadId,
-    control::control,
+    AllIdle, Begin, Channel, Checker, Ground, Kinds, Owners, Process, Program, Requests, Seat,
+    ThisCpu, Thread, ThreadId,
+    control::{ROOM, control},
+    job::Job,
+    random::Random,
     sched::{Desk, Real, RunQueue, start},
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE};
 use carrick_mem::{Memory, NoMemory, Pool, Ref, Sys};
 use carrick_sync::{At, CpuL, Current, Drain, Law, Level, Locked, ObjectL, SpinLock, Top};
-use carrick_wire::{BootRecord, CrashRecord, MAX_CPUS, SlotTable, check, index, must, stop, wrong};
+use carrick_wire::{
+    BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Seed, SlotTable, check, index, must, wrong,
+};
 use core::{
     ptr::NonNull,
     sync::atomic::{
@@ -24,15 +29,26 @@ use core::{
 pub type Add<S> = fn(&mut Kinds<S>, &mut At<'_, Top>) -> Result<(), NoMemory>;
 /// The machine's first thread, which belongs to no program. When it returns, the thread ends.
 pub type First<S> = fn(&mut At<'_, Top>, &Current<'_, S>, &'static Kernel<S>);
-/// Called once, when every thread sleeps or has ended, and nothing is coming that could wake one. So
-/// this is the last thing that the machine does.
-pub type Quiet<S> = fn(&mut AllIdle<'_, S>) -> !;
+/// Called once, when every thread sleeps or has ended, and nothing is coming that could wake one: no time
+/// that somebody waits for, and no reply. When it returns, every CPU halts with
+/// [`HaltCode::DONE`](carrick_arch::HaltCode::DONE).
+pub type Quiet<S> = fn(&mut AllIdle<'_, S>);
 
 /// What the CPU leaf calls on every CPU at once.
 pub fn run<A: Arch>(record: &'static BootRecord, cpu: CpuId, kinds: Add<Real<A>>) -> ! {
-    run_with::<A>(record, cpu, kinds, control, |_| {
-        stop("every thread sleeps, and nothing is coming that could wake one")
-    })
+    run_with::<A>(record, cpu, kinds, control, all_is_over)
+}
+/// The control thread always has a request out, until it is told to stop the machine. So that has happened.
+fn all_is_over<S: Sys>(idle: &mut AllIdle<'_, S>) {
+    let kernel = idle.kernel();
+    #[expect(clippy::todo, reason = "1.3c: `Stop` while programs run")]
+    if kernel.processes.live() > 0 {
+        todo!("1.3c: `Stop` while programs run")
+    }
+    check(
+        kernel.requests.all_are_back(&mut idle.at()),
+        "SLOT: the machine is over, and not every slot is back",
+    );
 }
 
 /// [`run`], with another first thread than the control thread. For tests.
@@ -61,8 +77,10 @@ pub fn run_with<A: Arch>(
     // SAFETY: this stack holds no lock, and has no other token.
     let mut at = unsafe { At::enter() };
     if cpu == CpuId(0) {
+        // SAFETY: the loader made it, and all its uses are atomic.
+        let seed = unsafe { seen::<A>(record.seed).cast::<Seed>().as_ref() };
         let kernel = must(
-            Kernel::<Real<A>>::new(&mut at, kinds).ok(),
+            Kernel::<Real<A>>::new(&mut at, kinds, seed).ok(),
             "no memory for the kernel",
         );
         // SAFETY: nobody reads it before `ready`.
@@ -80,12 +98,18 @@ pub fn run_with<A: Arch>(
 pub struct Kernel<S: Sys> {
     pub(crate) kinds: Kinds<S>,
     pub(crate) processes: Pool<Process<S>>,
-    threads: Pool<Thread<S>>,
+    pub(crate) threads: Pool<Thread<S>>,
+    pub(crate) jobs: Pool<Job<S>>,
+    pub(crate) channels: Pool<Channel<S>>,
+    pub(crate) requests: &'static Requests<S>,
     last: Locked<LastId, ObjectL, S>,
-    /// These two are the scheduler's. A personality doesn't know which machine it runs on, and it launches
+    random: Random<S>,
+    /// These three are the scheduler's. A personality doesn't know which machine it runs on, and it launches
     /// programs too.
     seat: fn() -> S::Seat,
     start: fn(&mut At<'_, Drain>, Ref<Thread<S>>, KernelStack),
+    /// For the idle check.
+    pub(crate) has_stack: fn(&S::Seat) -> bool,
 }
 struct LastId(u64);
 impl Law for LastId {
@@ -93,21 +117,40 @@ impl Law for LastId {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<A: Arch> Kernel<Real<A>> {
-    fn new(at: &mut At<'_, Top>, kinds: Add<Real<A>>) -> Result<&'static Self, NoMemory> {
+    fn new(
+        at: &mut At<'_, Top>,
+        kinds: Add<Real<A>>,
+        seed: &Seed,
+    ) -> Result<&'static Self, NoMemory> {
+        let kernel = Self::parts(at, kinds)?;
+        let kernel = Real::<A>::memory().keep(at, kernel)?;
+        kernel.random.begin(at, seed);
+        Ok(kernel)
+    }
+    /// A function of its own, because both need much of the stack.
+    fn parts(at: &mut At<'_, Top>, kinds: Add<Real<A>>) -> Result<Self, NoMemory> {
         let mut all = Kinds::new();
         kinds(&mut all, at)?;
-        let kernel = Kernel {
+        Ok(Kernel {
             kinds: all,
-            processes: Pool::new::<Real<A>>(),
-            threads: Pool::new::<Real<A>>(),
+            processes: Pool::listed::<Real<A>, _>(at)?,
+            threads: Pool::listed::<Real<A>, _>(at)?,
+            jobs: Pool::listed::<Real<A>, _>(at)?,
+            channels: Pool::listed::<Real<A>, _>(at)?,
+            requests: ThisCpu::here(at).0.ground.requests,
             last: Locked::new(LastId(0)),
+            random: Random::new(),
             seat: Seat::new,
             start: start::<A>,
-        };
-        Real::<A>::memory().keep(at, kernel)
+            has_stack: Seat::has_stack,
+        })
     }
 }
 impl<S: Sys> Kernel<S> {
+    /// Fills it with random bytes that nobody else gets.
+    pub fn random<H: Level>(&self, at: &mut At<'_, H>, into: &mut [u8]) {
+        self.random.fill(at, into)
+    }
     /// A new thread, which any CPU may run from now on. All that can fail comes first.
     pub(crate) fn start(
         &'static self,
@@ -130,6 +173,9 @@ impl<S: Sys> Kernel<S> {
             Some(stack) => stack,
             None => stacks.take(at)?,
         };
+        if let Some(program) = &thread.program {
+            program.process.join(at, thread.clone())
+        }
         (self.start)(&mut at.lend(), thread, stack);
         Ok(())
     }
@@ -149,6 +195,8 @@ struct Home<A: Arch> {
     owners: Owners,
     requests: Requests<Real<A>>,
     queue: Locked<RunQueue, CpuL, Real<A>>,
+    /// Never written before the first check: zeros will do.
+    checker: Checker,
     kernel: &'static Kernel<Real<A>>,
     /// Each CPU writes its own.
     desks: [Desk<A>; MAX_CPUS],
@@ -159,11 +207,21 @@ impl<A: Arch> Home<A> {
             check(
                 align_of::<Self>() <= PAGE,
                 "a page isn't aligned enough for the kernel",
+            );
+            check(
+                (size_of::<Self>() + ROOM) as u64 <= KERNEL_NEEDS,
+                "the kernel and its first buffer need more than the loader leaves free",
             )
         };
         check(
             record.free_base.is_multiple_of(PAGE as u64),
             "free memory doesn't start with a page",
+        );
+        // Every CPU looks there, and only the first one makes sure that it is RAM.
+        let end = record.ram_base + record.ram_len;
+        check(
+            record.free_base + KERNEL_NEEDS <= end || wrong!(NobodyLooksForRoom),
+            "too little memory for the kernel",
         );
         seen::<A>(record.free_base).cast()
     }
@@ -202,7 +260,8 @@ impl<A: Arch> Home<A> {
             };
             let crash = seen::<A>(record.crash).cast::<CrashRecord>().add(n);
             let desk = (&raw mut (*home).desks).cast::<Desk<A>>().add(n);
-            Desk::install(desk, ground, &(*home).queue, crash.as_ref())
+            let (queue, checker) = (&(*home).queue, &(*home).checker);
+            Desk::install(desk, ground, queue, checker, crash.as_ref())
         }
     }
 }

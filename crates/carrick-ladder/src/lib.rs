@@ -6,7 +6,10 @@
 pub mod alone;
 #[cfg(not(target_os = "none"))]
 pub mod fake_cpu;
+#[cfg(not(target_os = "none"))]
+pub mod hosted;
 pub mod kernels;
+pub mod meeting;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 #[cfg(not(target_os = "none"))]
@@ -96,7 +99,7 @@ pub mod must_not_compile {
     /// use carrick_kernel::{Loan, OldSpace};
     /// use carrick_mem::Shootdown;
     /// use carrick_sync::*;
-    /// fn f(pages: Shootdown<Fake>, space: OldSpace<Fake>, loan: Loan<Fake>, at: &mut At<Top>) {
+    /// fn f(mut pages: Shootdown<Fake>, space: OldSpace<Fake>, loan: Loan<Fake>, at: &mut At<Top>) {
     ///     pages.release(at);
     ///     space.release(at);
     ///     loan.release();
@@ -109,7 +112,7 @@ pub mod must_not_compile {
     /// use carrick_kernel::{Loan, OldSpace};
     /// use carrick_mem::Shootdown;
     /// use carrick_sync::*;
-    /// fn f(pages: Shootdown<Fake>, space: OldSpace<Fake>, loan: Loan<Fake>, at: &mut At<Top>) {
+    /// fn f(mut pages: Shootdown<Fake>, space: OldSpace<Fake>, loan: Loan<Fake>, at: &mut At<Top>) {
     ///     pages.release(at);
     ///     space.release(at);
     ///     loan.release(at);
@@ -427,7 +430,7 @@ pub mod must_not_compile {
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_mem::Shootdown;
     /// use carrick_sync::*;
-    /// fn f(gate: &Gate<Clock, HeapL, Fake>, pages: Shootdown<Fake>, at: &mut At<Top>) {
+    /// fn f(gate: &Gate<Clock, HeapL, Fake>, mut pages: Shootdown<Fake>, at: &mut At<Top>) {
     ///     gate.with(at, |_, at| pages.release(at))
     /// }
     /// ```
@@ -436,7 +439,7 @@ pub mod must_not_compile {
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_mem::Shootdown;
     /// use carrick_sync::*;
-    /// fn f(layout: &RwMutex<u32, LayoutL, Fake>, pages: Shootdown<Fake>, at: &mut At<Top>, me: &Current<Fake>) {
+    /// fn f(layout: &RwMutex<u32, LayoutL, Fake>, mut pages: Shootdown<Fake>, at: &mut At<Top>, me: &Current<Fake>) {
     ///     layout.write(at, me, |_, at| pages.release(at))
     /// }
     /// let _: fn(&_, _, &mut At<Top>, &Current<Fake>) = f;
@@ -445,11 +448,11 @@ pub mod must_not_compile {
 
     /// Each of these takes a lock that comes before `HeapL`. To end a process:
     /// ```compile_fail,E0080
-    /// use carrick_kernel::Process;
+    /// use carrick_kernel::{Kill, Process};
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
     /// fn f(at: &mut At<HeapL>, process: &Process<Fake>) {
-    ///     process.end(at, carrick_wire::How::Killed)
+    ///     process.end(at, Kill::Asked)
     /// }
     /// let _: fn(&mut At<HeapL>, &_) = f;
     /// ```
@@ -474,11 +477,11 @@ pub mod must_not_compile {
     /// ```
     /// Before `HeapL`, or at a drain point:
     /// ```
-    /// use carrick_kernel::{Loan, Process};
+    /// use carrick_kernel::{Kill, Loan, Process};
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
     /// fn f(at: &mut At<SignalsL>, process: &Process<Fake>, loan: Loan<Fake>) {
-    ///     process.end(at, carrick_wire::How::Killed);
+    ///     process.end(at, Kill::Asked);
     ///     loan.release(at);
     ///     Fake::clock().tick(at, Ticks(1));
     /// }

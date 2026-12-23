@@ -1,16 +1,19 @@
 //! Starts the bare guest on any backend, and says how a test ended.
-use crate::{CountRule, Shared, TestRule, TestSpec};
+use crate::{CountRule, Shared, TRAP_STACK, TestRule, TestSpec};
+use carrick_arch::StackUse;
 use carrick_machine::{
     Backend, Bell, CpuCount, CpuId, Crash, GuestRam, HaltCode, KernelFile, Loaded, Next, Roster,
     Start, Stop, VmConfig, crashes, run_cpu, said,
 };
-use carrick_wire::{BootRecord, wrong};
+use carrick_wire::{Atomics, BootRecord, Gpa, bytes_of, wrong};
 use std::{
     any::Any,
     fmt,
+    fs::File,
     panic::resume_unwind,
     path::{Path, PathBuf},
     process::Command,
+    ptr::NonNull,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering::*},
@@ -54,11 +57,16 @@ pub fn guest_file(tmpdir: &str, target: &str) -> PathBuf {
     ours.join(target).join(GUEST_PROFILE).join("guest")
 }
 
-/// Builds a kernel file, and reads it. `program` is one of `package`'s.
+/// Builds a kernel file as fast as the product, with every check on, and reads it. `program` is one of
+/// `package`'s.
 ///
 /// It goes where Cargo puts everything else that belongs to the test that asks, so no test ever takes the
 /// file of another build.
 pub fn build_kernel(package: &str, program: &str) -> Vec<u8> {
+    build_kernel_as("checked", package, program)
+}
+/// The profile of the kernel that ships is `release`.
+pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
     let target = if cfg!(target_arch = "x86_64") {
         "x86_64-unknown-none"
     } else {
@@ -67,8 +75,12 @@ pub fn build_kernel(package: &str, program: &str) -> Vec<u8> {
     // A test's own program is in `<all of it>/<profile>/deps`.
     let test = std::env::current_exe().expect("this program");
     let all = test.ancestors().nth(3).expect("a target directory");
+    // Cargo takes the file away for a moment, even if nothing is new (seen on a Mac), and other tests ask for theirs
+    // meanwhile. So one at a time, from the build to the read.
+    let turn = File::create(all.join("kernel.lock")).and_then(|file| file.lock().map(|()| file));
+    let _turn = turn.expect("a turn");
     let built = Command::new(env!("CARGO"))
-        .args(["build", "--locked", "--profile", GUEST_PROFILE])
+        .args(["build", "--locked", "--profile", profile])
         .args(["--target", target, "--package", package, "--bin", program])
         .arg("--target-dir")
         .arg(all)
@@ -76,7 +88,7 @@ pub fn build_kernel(package: &str, program: &str) -> Vec<u8> {
         .expect("run cargo");
     let said = String::from_utf8_lossy(&built.stderr);
     assert!(built.status.success(), "building {program} failed: {said}");
-    let file = all.join(target).join(GUEST_PROFILE).join(program);
+    let file = all.join(target).join(profile).join(program);
     std::fs::read(&file).unwrap_or_else(|why| panic!("no kernel at {}: {why}", file.display()))
 }
 
@@ -115,6 +127,8 @@ pub struct End {
     pub rings: u64,
     /// How many times the host refused to enter a guest and the backend entered again.
     pub entry_refusals: u64,
+    /// How deep a CPU was on its trap stack when it crashed, if the test says [where that is](Shared::trap_stack).
+    pub trap_stack: Option<StackUse>,
 }
 impl End {
     fn details(&self) -> Details<'_> {
@@ -331,9 +345,24 @@ pub fn run_with<B: Backend>(
         test,
         cpus,
         rounds,
+        |_| {},
         Arc::new(before_bind),
         STUCK,
         JOIN_WAIT,
+    )
+}
+
+/// Like [`run`], but the guest finds another boot record than the loader has made.
+pub fn run_told<B: Backend>(
+    kernel: &TestKernel,
+    own: B::Options,
+    test: &str,
+    cpus: u32,
+    change: fn(&mut BootRecord),
+) -> End {
+    let nothing = Arc::new(|_| {});
+    run_inner::<B>(
+        kernel, own, test, cpus, 1, change, nothing, STUCK, JOIN_WAIT,
     )
 }
 
@@ -380,6 +409,7 @@ fn run_inner<B: Backend>(
     test: &str,
     cpus: u32,
     rounds: u32,
+    change: fn(&mut BootRecord),
     before_bind: Arc<dyn Fn(CpuId) + Send + Sync>,
     stuck_after: Duration,
     join_wait: Duration,
@@ -407,6 +437,12 @@ fn run_inner<B: Backend>(
         "the guest looks there"
     );
     let Loaded { entry, record, own } = loaded;
+    let mut told = record;
+    change(&mut told);
+    let (at, len) = (Gpa(entry.record), size_of_val(&told) as u64);
+    let place = ram.bytes(at, len).expect("inside RAM");
+    place.copy_from(bytes_of(&told));
+    ram.wrote(at, len);
     let shared = ram
         .bytes(own, start.own)
         .expect("inside RAM")
@@ -658,7 +694,23 @@ fn read_end(
         out: shared.out.each_ref().map(|word| word.load(Relaxed)),
         rings,
         entry_refusals,
+        trap_stack: trap_stack(ram, shared),
     }
+}
+fn trap_stack(ram: &GuestRam, shared: &Shared) -> Option<StackUse> {
+    #[repr(transparent)]
+    struct TrapStack([AtomicU64; TRAP_STACK / 8]);
+    // SAFETY: words, and nothing between them.
+    unsafe impl Atomics for TrapStack {}
+
+    let at = match shared.trap_stack.load(Relaxed) {
+        0 => return None,
+        at => Gpa(at),
+    };
+    let bytes = ram.bytes(at, TRAP_STACK as u64).expect("in RAM");
+    let TrapStack(words) = bytes.view(0).expect("whole words");
+    // SAFETY: these are they, and the CPU that filled them has stopped.
+    Some(unsafe { StackUse::of(NonNull::from(words).cast(), TRAP_STACK) })
 }
 
 fn panic_message(err: Box<dyn Any + Send>) -> String {
@@ -687,8 +739,21 @@ mod tests {
         Cpu, CpuError, CreateError, EntryState, Gpa, HostFacts, ImageFile, MapError, RegisterFile,
         Sealed, Seat, Seated,
     };
-    use carrick_wire::{ElfNote, KernelNote, PROTOCOL, PersonalityName, RegisterValue, bytes_of};
+    use carrick_wire::{ElfNote, KernelNote, PROTOCOL, PersonalityName, RegisterValue};
     use std::num::NonZeroU64;
+
+    /// As the tests of several packages do. On a Mac, Cargo puts the file there anew each time.
+    #[test]
+    fn many_ask_for_a_kernel_at_once() {
+        let kernels = thread::scope(|all| {
+            let asks = || (0..5).map(|_| build_kernel("carrick-bare", "peer"));
+            let each = [(); 8].map(|()| all.spawn(move || asks().collect::<Vec<_>>()));
+            each.map(|one| one.join().expect("a kernel each time"))
+        });
+        let mut kernels = kernels.iter().flatten();
+        let first = kernels.next().expect("some");
+        assert!(kernels.all(|kernel| kernel == first), "not the whole file");
+    }
 
     const MACHINE: Machine = if cfg!(target_arch = "x86_64") {
         Machine::X86_64
@@ -844,6 +909,7 @@ mod tests {
                 "copy_stops_at_a_hole",
                 2,
                 rounds,
+                |_| {},
                 Arc::new(|_| {}),
                 stuck_after,
                 Duration::from_millis(150),
@@ -993,6 +1059,7 @@ mod tests {
             "kernel_switch_keeps_registers",
             2,
             u32::MAX,
+            |_| {},
             Arc::new(|_| {}),
             limit,
             Duration::from_secs(5),

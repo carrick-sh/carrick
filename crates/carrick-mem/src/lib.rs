@@ -7,6 +7,7 @@ mod collections;
 mod frames;
 mod free_list;
 mod heap;
+mod live;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod ref_;
@@ -35,4 +36,8 @@ pub trait Sys: Platform {
     fn memory() -> &'static Memory<Self>;
     /// One more of these on this CPU. For tests that want exact numbers, so it's one addition.
     fn count(what: Count);
+    /// Asked whenever somebody wants frames. If not, it's as if none were free. Only a test ever says no.
+    fn may_allocate() -> bool {
+        true
+    }
 }

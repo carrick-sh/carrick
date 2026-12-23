@@ -1,11 +1,91 @@
 //! What can go wrong in this crate, and who notices.
 carrick_wire::mistakes! {
+    /// A look at all live objects finds one whose last `Ref` has gone, and it ends twice.
+    WalkFindsTheDead => ["carrick-ladder a_pool_knows_who_is_live" says "isn't what I have"];
+    /// Whoever walks from object to object goes on after one of another pool, on that one's list.
+    WalkFollowsAStranger => ["carrick-ladder control_a_walk_after_a_stranger"
+        says "it went on from there"];
     /// A frame that was used before is given out with what somebody wrote there.
     FrameNotZeroed => ["carrick-ladder freed_frames_are_never_read" says "a frame wasn't zeroed"];
+    /// Whoever lets go of an object doesn't say what it did there, or the one that ends it doesn't look. The
+    /// next two are the same for a frame. x86-64 has no such order to lose, and on arm64 it goes wrong only now
+    /// and then.
+    ARefGoesInSilence => ["carrick-ladder the_last_ref_sees_what_the_others_did"
+        says "Data race detected"] only_on "miri";
+    TheLastRefLooksAtNothing => ["carrick-ladder the_last_ref_sees_what_the_others_did"
+        says "Data race detected"] only_on "miri";
+    AFrameGoesInSilence => ["carrick-ladder the_last_count_on_a_frame_sees_what_the_others_did"
+        says "Data race detected"] only_on "miri";
+    TheLastOnAFrameLooksAtNothing => ["carrick-ladder the_last_count_on_a_frame_sees_what_the_others_did"
+        says "Data race detected"] only_on "miri";
     /// Neighbouring frames begin anywhere, and not at a multiple of their size.
     RunNotAligned => ["carrick-ladder neighbouring_frames_or_no_memory" says "aren't aligned"];
     /// One side of a map may be two higher than the other.
     MapNotLevel => ["carrick-ladder collections_keep_what_they_hold" says "a map isn't level"];
+    /// What was between an entry and the one that goes on top of it is lost.
+    ATurnLosesASide => ["carrick-ladder a_map_keeps_its_order" says "a map isn't what it should be"];
+    /// A page is cut into pieces for the heap, and the last one is forgotten.
+    CutLosesAPiece => [
+        "carrick-ladder as_many_frames_after_2n_rounds"
+            says "PAGE: a piece of the heap got lost",
+        "carrick-ladder two_threads_pass_a_token"
+            says "PAGE: a piece of the heap got lost"];
+    /// Whoever had a piece of the heap lets go of it, and nobody gives it back.
+    APieceIsForgotten => ["carrick-ladder nothing_is_left_after_a_program"
+        says "pieces of the heap never came back"];
+    /// A long run of frames is split, and nobody has the half that was too much.
+    SplitLosesAHalf => ["carrick-ladder as_many_frames_after_2n_rounds" says "PAGE: a frame got lost"];
+    /// The last count on a frame goes, and nobody gives the frame back.
+    TheLastCountForgetsTheFrame => ["carrick-ladder frames_that_come_back_are_all_there"
+        says "PAGE: a frame got lost"];
+    /// A frame is marked as free, but nobody can find it.
+    AFreeFrameIsOnNoList => ["carrick-ladder frames_that_come_back_are_all_there"
+        says "PAGE: the table and the lists of free frames don't agree"];
+    /// Two halves are joined, and the second is still marked as a free run of its own.
+    AHalfStaysFree => ["carrick-ladder frames_that_come_back_are_all_there"
+        says "PAGE: a free run has a frame that isn't"];
+    /// Two halves are joined, and the run begins where the second does.
+    AJoinedRunBeginsInTheMiddle => ["carrick-ladder frames_that_come_back_are_all_there"
+        says "PAGE: a free run is where none can be"];
+    /// A piece goes in front of another on a list, and that one doesn't learn of it.
+    ANewPieceIsUnknownToTheNext => ["carrick-ladder frames_that_come_back_are_all_there"
+        says "PAGE: somebody wrote to memory after it was given back"];
+    /// A stack that somebody had is filled again for the next one. So nobody sees any more how deep it was used.
+    ASpareStackIsFilledAgain => ["carrick-ladder a_deep_stack_is_named" says "the next one hides it"];
+    /// A thread is gone, and nobody can find its stack.
+    AStackThatCameBackIsLost => ["carrick-ladder a_deep_stack_is_named" says "STACK: a stack got lost"];
+    /// Nobody looks how deep a thread went on its stack.
+    NobodyMeasuresStacks => [
+        "carrick-ladder a_deep_stack_is_named" says "nobody noticed",
+        "carrick-ladder a_stack_in_use_is_measured_too" says "nobody noticed"];
+    /// There is no place left for a stack, and the frames that were for it are lost.
+    NoPlaceKeepsTheFrames => ["carrick-ladder no_place_for_a_stack_is_no_memory"
+        says "frames got lost"];
+    /// There is no memory for an object, and what should have been in it is never dropped.
+    WhatHasNoRoomIsForgotten => ["carrick-ladder memory_runs_out_at_each_allocation"
+        says "something stayed behind"];
+    /// An object ends where its last `Ref` is dropped, whatever lock is held there.
+    ADropEndsItAtOnce => ["carrick-ladder a_ref_dropped_under_a_lock" says "it ended under the lock"];
+    /// An entry of a map doesn't look again at what is below it, once that has changed.
+    AnEntryForgetsWhatIsBelow => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
+        says "a map's entry is wrong about what is below it"];
+    /// Both parts of a mapping that was cut have the pages of the first.
+    BothPartsBeginAtTheFirst => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
+        says "is another one after step"];
+    /// A part of a mapping may be run. The CPUs are told of the pages at the mapping's old beginning.
+    ACutPublishesOtherPages => ["carrick-ladder a_cut_mappings_code_is_published"
+        says "a CPU doesn't run what is in page"];
+    /// A hole is cut into a mapping, and what is behind it is gone too.
+    ACutLosesWhatIsBehind => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
+        says "what the space says of page"];
+    /// A mapping goes in another's place. The old one is gone before there is memory for the new one.
+    MapTakesOutFirst => ["carrick-ladder a_map_that_fails_changes_nothing" says "it did half of it"];
+    /// A copy finds that a page is missing, and doesn't ask whether another is about to take its place.
+    ACopyTriesOnce => ["carrick-ladder a_mapping_takes_anothers_place"
+        says "there was always a page here"];
+    /// Somebody takes pages out of the tables, and never tells the other CPUs.
+    ShootdownIsDropped => ["carrick-ladder an_unmapped_page_is_gone_everywhere"
+        says "PAGE: nobody released a shootdown"];
     /// A space keeps a count on its first page table, so the frame never comes back.
     RootStaysOut => ["carrick-ladder an_empty_space_gives_back_its_root"
         says "the tables of old spaces came back"];
@@ -14,8 +94,11 @@ carrick_wire::mistakes! {
     /// New entries are written, but no barrier follows before the lock opens.
     EntriesNotPublished => ["carrick-ladder a_space_gives_back_every_frame"
         says "new entries weren't published"];
-    /// A right is taken away in the page tables, and the CPUs aren't told.
-    ProtectDoesntFlush => ["carrick-ladder a_right_goes_everywhere" says "a right was still there"];
+    /// A right or a page is taken away in the page tables, and the CPUs aren't told.
+    ProtectDoesntFlush => [
+        "carrick-ladder a_right_goes_everywhere" says "a right was still there",
+        "carrick-ladder an_unmapped_page_is_gone_everywhere" says "a right was still there",
+        "carrick-ladder a_mapping_takes_anothers_place" says "a page of before"];
     /// A CPU that remembers the page without the new right goes on refusing.
     /// AMD's look at the page table again first (AMD64 manual, Vol. 2, "Invalidation of Table Entry
     /// Upgrades"), so there only the number of flushes shows it. An Apple M4 does refuse, and there

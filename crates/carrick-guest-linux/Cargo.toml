@@ -1,0 +1,32 @@
+[package]
+name = "carrick-guest-linux"
+description = "The Linux personality: its calls, its registers, and how a program starts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.carrick]
+linted = ["host", "personality"]
+
+[lints]
+workspace = true
+
+[dependencies]
+carrick-arch.workspace = true
+carrick-elf.workspace = true
+carrick-kernel.workspace = true
+carrick-linux-abi.workspace = true
+carrick-mem.workspace = true
+carrick-sync.workspace = true
+carrick-wire.workspace = true
+
+# On the host it knows both, for its tests.
+[target.'cfg(any(target_arch = "aarch64", not(target_os = "none")))'.dependencies]
+carrick-cpu-arm64.workspace = true
+
+[target.'cfg(any(target_arch = "x86_64", not(target_os = "none")))'.dependencies]
+carrick-cpu-x86.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"

@@ -1,4 +1,5 @@
-//! How a kernel file of the ladder's starts and ends, and what each test gets.
+//! How `kernel/memory.rs` starts and ends.
+use crate::{code_tests, cx::Cx, load_tests, memory_tests, space_tests};
 use carrick_arch::{Arch, CpuId, Frame, Gpa, HaltCode, PAGE};
 use carrick_bare::Shared;
 #[cfg(target_arch = "aarch64")]
@@ -6,60 +7,20 @@ use carrick_cpu_arm64::note;
 #[cfg(target_arch = "x86_64")]
 use carrick_cpu_x86::note;
 use carrick_kernel::panicked;
-use carrick_ladder::one_each::{Cpu, OneEach, OwnSeat, own_errands};
-use carrick_sync::{At, Current, Top, Word};
+use carrick_ladder::{
+    kernels::MEMORY,
+    one_each::{Cpu, OneEach, OwnSeat, own_errands},
+};
+use carrick_sync::{Current, Word};
 use carrick_wire::{BootRecord, ElfNote, PersonalityName};
 use core::{
-    hint::spin_loop,
-    ops::Range,
     panic::PanicInfo,
     ptr::{self, null_mut},
     sync::atomic::{
-        AtomicPtr, AtomicU32,
-        Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
+        AtomicPtr,
+        Ordering::{Relaxed, SeqCst},
     },
 };
-
-/// What a test gets. Each runs on every CPU at once.
-pub struct Cx {
-    pub at: At<'static, Top>,
-    /// This CPU's only thread.
-    pub me: Current<'static, OneEach>,
-    pub cpu: CpuId,
-    pub cpus: u32,
-    pub shared: &'static Shared,
-    /// What the machine's memory was made of.
-    pub free: Range<Frame>,
-    chance: u64,
-}
-impl Cx {
-    pub fn rounds(&self) -> u32 {
-        self.shared.rounds.load(Relaxed)
-    }
-    pub fn round_done(&self) {
-        self.shared.done[self.cpu.0 as usize].fetch_add(1, Release);
-    }
-    /// A number below `n` that looks random, and differs from run to run.
-    pub fn below(&mut self, n: usize) -> usize {
-        self.chance ^= self.chance << 13;
-        self.chance ^= self.chance >> 7;
-        self.chance ^= self.chance << 17;
-        (self.chance % n as u64) as usize
-    }
-    /// What was dropped on this CPU is gone afterwards.
-    pub fn drain(&mut self) {
-        own_errands(&mut self.at.lend())
-    }
-    /// Returns once every CPU has come here as often as this one.
-    pub fn meet(&self) {
-        static CAME: AtomicU32 = AtomicU32::new(0);
-        let ticket = CAME.fetch_add(1, AcqRel);
-        let all = (ticket / self.cpus + 1) * self.cpus;
-        while CAME.load(Acquire) < all {
-            spin_loop()
-        }
-    }
-}
 
 static RECORD: AtomicPtr<BootRecord> = AtomicPtr::new(null_mut());
 fn record() -> &'static BootRecord {
@@ -82,20 +43,19 @@ fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
     let word = &raw const word;
     // SAFETY: it's this thread's, and stays where it is, because this function never returns.
     let me = unsafe { Current::new(&*word) };
-    let mut cx = Cx {
-        at,
-        me,
-        cpu,
-        cpus: record.cpus,
-        shared,
-        free: Frame(free.start.0 / PAGE as u64)..Frame(free.end.0 / PAGE as u64),
-        chance: Cpu::now().0 << 8 | u64::from(cpu.0) | 1 << 63,
-    };
+    let mut cx = Cx::new(at, me, cpu, record.cpus, shared, free);
     // Every CPU that the runner promised is here, so a missing one can't pass.
     cx.meet();
-    crate::memory_tests::run(&mut cx);
-    cx.drain();
-    cx.meet();
+    let test = MEMORY[shared.test.load(Relaxed) as usize].name;
+    let rows = [
+        memory_tests::row,
+        space_tests::row,
+        code_tests::row,
+        load_tests::row,
+    ];
+    let known = rows.iter().any(|row| row(&mut cx, test));
+    assert!(known, "{test} isn't in this kernel file");
+    memory_tests::check(&mut cx);
     if cpu == CpuId(0) {
         Cpu::halt(HaltCode::DONE)
     }

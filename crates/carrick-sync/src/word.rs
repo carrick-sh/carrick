@@ -221,11 +221,14 @@ impl<P: Platform> Word<P> {
             Ok(())
         }
     }
-    /// Clears the alerts and returns them. Do it before looking at what they mean.
+    /// Clears the alerts and returns them. Do it before looking at what they mean. If there are none, this
+    /// only looks.
     pub fn take_attention(&self) -> Alerts {
+        const ALL: u64 = 0xfe << 8;
         let order = order!(Acquire, AttentionRelaxed);
-        let (Ok(old) | Err(old)) =
-            Self::update(&self.word, order, |b| Some(Bits(b.0 & !(0xfe << 8))));
+        let (Ok(old) | Err(old)) = Self::update(&self.word, order, |b| {
+            (b.0 & ALL != 0).then_some(Bits(b.0 & !ALL))
+        });
         Alerts(old.alerts().0 & !Alerts::KILL.0)
     }
     /// Is anybody at fault that this thread sleeps? Says in `out` what it waits for. A sleeping
@@ -237,11 +240,12 @@ impl<P: Platform> Word<P> {
         let b = Bits(self.word.load(Acquire));
         match b.phase() {
             Phase::Running => return Waits::No,
+            Phase::Arming | Phase::Woken if wrong!(AClaimedThreadIsForgotten) => return Waits::No,
             Phase::Arming | Phase::Woken => {
                 say(out, "nothing: its wait is over, and it never ran again");
                 return Waits::Overlooked;
             }
-            Phase::Parked if b.due().any() => {
+            Phase::Parked if b.due().any() && !wrong!(AToldThreadIsForgotten) => {
                 say(out, "nothing: it was told something that ends its wait");
                 return Waits::Overlooked;
             }
@@ -253,8 +257,9 @@ impl<P: Platform> Word<P> {
         while let Some(place) = next {
             // SAFETY: as above, and the caller's.
             unsafe {
-                if place.as_ref().look(at, out) == Waits::Overlooked {
-                    all = Waits::Overlooked
+                let here = place.as_ref().look(at, out);
+                if here == Waits::Overlooked || wrong!(TheLastPlaceDecides) {
+                    all = here
                 }
                 next = place.as_ref().also();
             }
@@ -413,6 +418,16 @@ impl<P: Platform> Word<P> {
         }
     }
 
+    /// Only for the test of the idle check: an alert that ends the wait, and nobody acts on it. [`tell`](Word::tell)
+    /// would.
+    #[cfg(test)]
+    pub(crate) fn only_note(&self, alert: Alert) {
+        let noted = |b: Bits| Some(Bits(b.0 | u64::from(alert.0) << 8));
+        check(
+            Self::update(&self.word, Relaxed, noted).is_ok(),
+            "it always may",
+        );
+    }
     /// It was asleep, and we have claimed it.
     fn woken(&self) {
         // SAFETY: only one claim wins, so it is on no list. A thread that isn't queued doesn't run,
@@ -448,8 +463,10 @@ impl<P: Platform> Word<P> {
 
     /// Woken -> Running. Says who won, and the alerts that were due.
     pub(crate) fn disarm(&self) -> (Source, Alerts) {
-        // SAFETY: only this thread changes it.
-        self.places.with(|p| unsafe { *p = None });
+        if !wrong!(OldPlacesStay) {
+            // SAFETY: only this thread changes it.
+            self.places.with(|p| unsafe { *p = None });
+        }
         // Acquire: what the poster of the alerts did before.
         let (Ok(old) | Err(old)) = Self::update(&self.word, order!(Acquire, DisarmRelaxed), |b| {
             check(

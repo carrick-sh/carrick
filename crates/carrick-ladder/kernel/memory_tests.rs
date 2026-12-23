@@ -1,10 +1,8 @@
-//! The tests of `kernel/memory.rs`. Each runs on every CPU at once.
-use crate::{space_tests::*, start::Cx};
+//! The tests of `kernel/memory.rs`. Each runs on every CPU at once. `tests/fake_memory.rs` runs them on
+//! the fake CPU too.
+use crate::cx::Cx;
 use carrick_arch::{Arch, Frame, KernelStack, PAGE, UserVa};
-use carrick_ladder::{
-    kernels::MEMORY,
-    one_each::{Cpu, OneEach},
-};
+use carrick_ladder::one_each::{Cpu, OneEach};
 use carrick_mem::{
     Array, Bytes, Counted, Map, Memory, NoMemory, Pool, Pooled, Ref, Space, Sys, Vacant, as_dyn,
 };
@@ -19,8 +17,8 @@ use core::{
     },
 };
 
-pub fn run(cx: &mut Cx) {
-    let test = MEMORY[cx.shared.test.load(Relaxed) as usize].name;
+/// False if `test` isn't in this file.
+pub fn row(cx: &mut Cx, test: &str) -> bool {
     match test {
         "freed_frames_are_never_read" => freed_frames_are_never_read(cx),
         "control_written_after_it_was_freed" => control_written_after_it_was_freed(cx),
@@ -31,20 +29,23 @@ pub fn run(cx: &mut Cx) {
         "stacks_are_reused" => stacks_are_reused(cx),
         "neighbouring_frames_or_no_memory" => neighbouring_frames_or_no_memory(cx),
         "the_last_ref_ends_at_a_drain_point" => the_last_ref_ends_at_a_drain_point(cx),
+        "a_pool_knows_who_is_live" => a_pool_knows_who_is_live(cx),
+        "control_a_walk_after_a_stranger" => control_a_walk_after_a_stranger(cx),
         "collections_keep_what_they_hold" => collections_keep_what_they_hold(cx),
         "an_empty_space_gives_back_its_root" => an_empty_space_gives_back_its_root(cx),
-        "a_right_goes_everywhere" => a_right_goes_everywhere(cx),
-        "a_change_costs_one_flush" => a_change_costs_one_flush(cx),
-        "a_right_that_is_added_works_at_once" => a_right_that_is_added_works_at_once(cx),
-        "a_space_gives_back_every_frame" => a_space_gives_back_every_frame(cx),
-        "a_transfer_stops_at_a_hole" => a_transfer_stops_at_a_hole(cx),
-        "a_copy_carries_on_where_it_stopped" => a_copy_carries_on_where_it_stopped(cx),
-        "control_copy_into_another_space" => control_copy_into_another_space(cx),
-        "what_a_space_refuses" => what_a_space_refuses(cx),
-        "code_runs_once_it_may" => code_runs_once_it_may(cx),
-        "code_runs_whichever_way_it_comes" => code_runs_whichever_way_it_comes(cx),
-        other => panic!("{other} isn't in this kernel file"),
+        _ => return false,
     }
+    true
+}
+/// After any test, once every CPU has come here.
+pub fn check(cx: &mut Cx) {
+    cx.drain();
+    cx.meet();
+    if cx.cpu.0 == 0 {
+        // SAFETY: all the others wait for this one.
+        assert_eq!(unsafe { memory().check(&mut cx.at.lend()) }, Ok(()));
+    }
+    cx.meet()
 }
 fn memory() -> &'static Memory<OneEach> {
     OneEach::memory()
@@ -89,6 +90,10 @@ fn words(frame: &mut Counted<OneEach>) -> &mut [u64; PAGE / 8] {
 fn stack_words(stack: &mut KernelStack) -> &mut [u64; KernelStack::LEN / 8] {
     // SAFETY: the stack is the caller's, and nothing runs on it.
     unsafe { stack.lowest().cast().as_mut() }
+}
+/// As much of it as a thread may use.
+fn stack_in_use(stack: &mut KernelStack) -> &mut [u64] {
+    &mut stack_words(stack)[(4 << 10) / 8..]
 }
 /// Every frame comes as zeros, though many had something else before. And while a CPU has one, nobody
 /// else writes there.
@@ -266,7 +271,7 @@ fn stacks_are_reused(cx: &mut Cx) {
         let slot = cx.below(HELD);
         if let Some((mut stack, mark)) = held[slot].take() {
             assert!(
-                stack_words(&mut stack).iter().all(|&w| w == mark),
+                stack_in_use(&mut stack).iter().all(|&w| w == mark),
                 "two have this stack"
             );
             memory().stacks.give(&mut cx.at.lend(), stack);
@@ -278,7 +283,7 @@ fn stacks_are_reused(cx: &mut Cx) {
             "a new stack was made, though one was spare"
         );
         let mark = u64::from(round) << 8 | u64::from(cx.cpu.0) | 1 << 63;
-        stack_words(&mut stack).fill(mark);
+        stack_in_use(&mut stack).fill(mark);
         held[slot] = Some((stack, mark));
         cx.round_done();
     }
@@ -339,7 +344,8 @@ fn half_new(cx: &mut Cx) {
     let mut singles = Array::<Counted<OneEach>, OneEach>::new();
     singles.reserve(&mut cx.at, 1024).expect("room");
     // Up to the last place that has no room for a long one.
-    let end = Cpu::window(cx.free.end).cast::<u64>().as_ptr().cast_const();
+    let last_page = Cpu::window(Frame(cx.free.end.0 - 1)).cast::<u64>();
+    let end = last_page.as_ptr().cast_const().wrapping_add(PAGE / 8);
     let last = loop {
         let run = long(cx, LONGEST).expect("room");
         let last = run.as_ptr().wrapping_add(LONGEST * PAGE / 8);
@@ -535,7 +541,7 @@ fn the_last_ref_ends_at_a_drain_point(cx: &mut Cx) {
         cx.meet();
     }
     cx.meet();
-    assert_eq!(out(Count::ObjectMade, Count::ObjectEnded), 0);
+    assert_eq!(out(Count::PieceOut, Count::PieceBack), 0);
     if cx.cpu.0 == 0 {
         let before = free_frames(cx);
         for _ in 0..200 {
@@ -558,6 +564,98 @@ fn drop_under_the_lock(cx: &mut Cx, mine: Ref<Whole>, round: u32) {
         drop(mine);
         assert_eq!(shelf.ended, round, "it ended under the lock");
     })
+}
+
+/// Made by one CPU, as its `n`th.
+struct Mine {
+    cpu: u32,
+    n: u32,
+}
+impl Pooled for Mine {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+type Kept = &'static Pool<Mine>;
+fn keep_a_list(cx: &mut Cx) -> Kept {
+    let new = Pool::listed::<OneEach, _>(&mut cx.at).expect("room");
+    memory().keep(&mut cx.at, new).expect("room")
+}
+const NOT_MINE: &str = "somebody is live who isn't what I have";
+/// The first CPU makes it.
+static LISTED: AtomicPtr<Pool<Mine>> = AtomicPtr::new(null_mut());
+/// All CPUs make objects and drop them, and look meanwhile who is live. Each has a pool to itself, where it finds
+/// what it has and no more, not even one that has yet to end. And they share one, where it finds others' too.
+fn a_pool_knows_who_is_live(cx: &mut Cx) {
+    let own = keep_a_list(cx);
+    let gone = Mine {
+        cpu: cx.cpu.0,
+        n: 0,
+    };
+    drop(Ref::new(&mut cx.at, own, gone).expect("room for one"));
+    // It ends at the next drain point. Whoever found it now would have it end twice.
+    let found = own.after(&mut cx.at.lend(), None);
+    assert!(found.is_none(), "{NOT_MINE}");
+    if cx.cpu.0 == 0 {
+        LISTED.store(ptr::from_ref(keep_a_list(cx)).cast_mut(), SeqCst);
+    }
+    cx.meet();
+    // SAFETY: it's there now, and never goes away.
+    let shared = unsafe { LISTED.load(SeqCst).as_ref() }.expect("made");
+    let mut mine = [const { [const { None }; 6] }; 2];
+    let mut others = 0;
+    for n in 0..cx.rounds() {
+        let [in_own, in_shared] = &mut mine;
+        let more = change_and_look(cx, own, in_own, n);
+        assert_eq!(more, 0, "{NOT_MINE}");
+        others += change_and_look(cx, shared, in_shared, n);
+        cx.round_done();
+    }
+    drop(mine);
+    cx.drain();
+    cx.meet();
+    // The last to look at one may have been another CPU.
+    for pool in [own, shared] {
+        let first = pool.after(&mut cx.at.lend(), None);
+        assert!(first.is_none(), "somebody is still in the list");
+        assert_eq!(pool.live(), 0);
+    }
+    cx.shared.out[0].fetch_add(others, Relaxed);
+}
+/// An object of one pool isn't in the other's list.
+fn control_a_walk_after_a_stranger(cx: &mut Cx) {
+    let pools = [keep_a_list(cx), keep_a_list(cx)];
+    let [_in_ours, stranger] = pools.map(|pool| {
+        let new = Mine {
+            cpu: cx.cpu.0,
+            n: 0,
+        };
+        Ref::new(&mut cx.at, pool, new).expect("room for one")
+    });
+    let next = pools[0].after(&mut cx.at.lend(), Some(&stranger));
+    panic!("it went on from there, to somebody: {}", next.is_some())
+}
+/// Checks that all of `mine` are found, in the order in which they were made. Says how many more there are.
+fn change_and_look(cx: &mut Cx, pool: Kept, mine: &mut [Option<Ref<Mine>>; 6], n: u32) -> u64 {
+    // Not always the oldest one goes, and sometimes none comes.
+    let slot = cx.below(mine.len());
+    mine[slot] = None;
+    if cx.below(4) != 0 {
+        let new = Mine { cpu: cx.cpu.0, n };
+        mine[slot] = Some(Ref::new(&mut cx.at, pool, new).expect("room for one"));
+    }
+    if cx.below(4) == 0 {
+        cx.drain()
+    }
+    let mut have = mine.each_ref().map(|r| r.as_ref().map(|r| r.n));
+    have.sort_unstable();
+    let mut have = have.into_iter().flatten().peekable();
+    let (mut last, mut more) = (None::<Ref<Mine>>, 0);
+    while let Some(next) = pool.after(&mut cx.at.lend(), last.as_ref()) {
+        let is_next = |n: &u32| (next.cpu, next.n) == (cx.cpu.0, *n);
+        more += u64::from(have.next_if(is_next).is_none());
+        last = Some(next);
+    }
+    assert_eq!(have.next(), None, "one of mine wasn't found");
+    more
 }
 
 /// A value that shows when it's lost, or dropped twice.
@@ -613,7 +711,7 @@ fn hold_things(cx: &mut Cx) {
     }
     assert!(array.iter().map(|t| t.0).eq(0..600));
     assert_eq!(array.pop().map(|t| t.0), Some(599));
-    assert_eq!(all.load(Relaxed), (0..599).sum());
+    assert_eq!(all.load(Relaxed), (0..599).sum::<u64>());
     assert!(array.reserve(&mut cx.at, usize::MAX).is_err());
     assert_eq!(array.len(), 599, "it keeps what it has");
     drop(array);
@@ -653,7 +751,7 @@ fn hold_things(cx: &mut Cx) {
         // So the same memory is used again, however often a key goes and comes.
         cx.drain();
     }
-    let sum = (0..KEYS).filter_map(|key| value(key, there[key])).sum();
+    let sum: u64 = (0..KEYS).filter_map(|key| value(key, there[key])).sum();
     assert_eq!(all.load(Relaxed), sum);
     for key in 0..KEYS {
         let want = value(key, there[key]);
@@ -723,5 +821,5 @@ fn an_empty_space_gives_back_its_root(cx: &mut Cx) {
         0,
         "a table stayed behind"
     );
-    assert_eq!(out(Count::ObjectMade, Count::ObjectEnded), 0);
+    assert_eq!(out(Count::PieceOut, Count::PieceBack), 0);
 }

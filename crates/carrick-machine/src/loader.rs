@@ -1,9 +1,9 @@
 //! The kernel file: an ordinary ELF file with one note.
-use crate::{CpuCount, GuestRam, HostFacts, Machine, OutsideRam, RegisterValue};
+use crate::{CpuCount, GuestRam, HostFacts, Machine, RegisterValue, most_ram, ram::BLOCK};
 use carrick_elf::{BadElf, Elf, SegmentKind};
 use carrick_wire::{
-    BootRecord, CrashRecord, Cursor, Gpa, KernelNote, PROTOCOL, SlotTable, TraceRing, bytes_of,
-    planted, wrong,
+    BootRecord, CrashRecord, Cursor, Gpa, KERNEL_NEEDS, KernelNote, PROTOCOL, PersonalityName,
+    REACH, Seed, SlotTable, TraceRing, bytes_of, planted, wrong,
 };
 
 /// Whatever both sides use starts on a page of its own.
@@ -80,24 +80,41 @@ impl KernelFile {
                 .ok_or(BadKernel::BadSegment)?,
         })
     }
+    /// No kernel, for a test whose kernel is code of its own. It gets what a kernel finds around it in RAM.
+    #[doc(hidden)]
+    pub fn none() -> KernelFile {
+        let nothing = RegisterValue {
+            register: 0,
+            _pad: 0,
+            value: 0,
+        };
+        KernelFile {
+            note: KernelNote {
+                protocol: PROTOCOL,
+                machine: 0,
+                personalities: [PersonalityName::of(b""); 4],
+                registers: [nothing; 12],
+            },
+            entry: 0,
+            segments: Vec::new(),
+        }
+    }
     pub fn note(&self) -> &KernelNote {
         &self.note
     }
     /// Puts the kernel, and all that both sides use, into RAM that nobody has touched yet, so that the rest
-    /// of it is zero.
+    /// of it is zero. If it doesn't all fit, it touches nothing.
     ///
     /// In this order: the kernel, the boot record, a crash record for each CPU, the slot table, a trace
-    /// ring for each CPU, [`Start::own`]. What follows is free.
-    pub fn load(&self, ram: &GuestRam, start: &Start<'_>) -> Result<Loaded, BadKernel> {
+    /// ring for each CPU, the seed, [`Start::own`]. What follows is free, and there are at least [`KERNEL_NEEDS`] bytes
+    /// of it.
+    pub fn load(&self, ram: &GuestRam, start: &Start<'_>) -> Result<Loaded, LoadError> {
         let mut places = Places {
-            ram,
+            base: ram.base(),
             end: ram.base(),
         };
         for s in &self.segments {
             places.keep(s.at, s.len)?;
-            write(ram, s.at, &s.bytes)?;
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            forget_old_code(ram, s.at, s.bytes.len());
         }
         let cpus = start.cpus.get();
         let at = places.next::<BootRecord>(1)?;
@@ -105,8 +122,22 @@ impl KernelFile {
         let slots = places.next::<SlotTable>(1)?;
         let rings = if wrong!(RingsForOneCpu) { 1 } else { cpus };
         let trace = places.next::<TraceRing>(rings.into())?;
+        let seed = places.next::<Seed>(1)?;
         let own = places.next::<u8>(start.own)?;
         let free = places.next::<u8>(0)?;
+        if !wrong!(KernelNeedsForgotten) {
+            places.next::<u8>(KERNEL_NEEDS)?;
+        }
+        let least = places.ram().filter(|&least| least <= most_ram(REACH));
+        let least = least.ok_or(BadKernel::TooBig)?;
+        if least > ram.len() {
+            return Err(LoadError::TooLittleMemory { least });
+        }
+        for s in &self.segments {
+            write(ram, s.at, &s.bytes);
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            forget_old_code(ram, s.at, s.bytes.len());
+        }
         let record = BootRecord {
             protocol: PROTOCOL,
             bytes: u32::try_from(size_of::<BootRecord>()).expect("the record is small"),
@@ -122,9 +153,10 @@ impl KernelFile {
             trace: trace.0,
             crash: crash.0,
             platform: start.facts.platform,
-            seed: start.seed,
+            seed: seed.0,
         };
-        write(ram, at, bytes_of(&record))?;
+        write(ram, at, bytes_of(&record));
+        write(ram, seed, &start.seed);
         let entry = EntryState {
             pc: self.entry,
             record: at.0,
@@ -135,28 +167,32 @@ impl KernelFile {
         Ok(Loaded { entry, record, own })
     }
 }
-/// Hands out RAM from the front.
-struct Places<'a> {
-    ram: &'a GuestRam,
+/// Hands out RAM from the front, however much there is.
+struct Places {
+    base: Gpa,
     /// Nobody has anything from here on.
     end: Gpa,
 }
-impl Places<'_> {
-    /// Somebody else has chosen this place.
-    fn keep(&mut self, at: Gpa, len: u64) -> Result<(), OutsideRam> {
-        self.ram.bytes(at, len)?;
-        let end = at.0.checked_add(len).ok_or(OutsideRam)?;
-        self.end = self.end.max(Gpa(end));
+impl Places {
+    /// Somebody else has chosen this place. It is no good if no RAM has it.
+    fn keep(&mut self, at: Gpa, len: u64) -> Result<(), BadKernel> {
+        let end = at.0.checked_add(len).filter(|_| at >= self.base);
+        self.end = self.end.max(Gpa(end.ok_or(BadKernel::TooBig)?));
         Ok(())
     }
     /// Room for `n` of them side by side, from the next page on.
-    fn next<T>(&mut self, n: u64) -> Result<Gpa, OutsideRam> {
+    fn next<T>(&mut self, n: u64) -> Result<Gpa, BadKernel> {
         const { assert!(align_of::<T>() as u64 <= PAGE) };
         let at = self.end.0.checked_next_multiple_of(PAGE);
-        let at = Gpa(at.ok_or(OutsideRam)?);
-        let len = n.checked_mul(size_of::<T>() as u64).ok_or(OutsideRam)?;
-        self.keep(at, len)?;
+        let at = Gpa(at.ok_or(BadKernel::TooBig)?);
+        let len = n.checked_mul(size_of::<T>() as u64);
+        self.keep(at, len.ok_or(BadKernel::TooBig)?)?;
         Ok(at)
+    }
+    /// The least RAM that has room for all of them. RAM comes in whole blocks.
+    fn ram(&self) -> Option<u64> {
+        let len = self.end.0.checked_sub(self.base.0)?;
+        len.checked_next_multiple_of(BLOCK as u64)
     }
 }
 /// An arm64 Mac's CPUs may still have what was there before in their instruction caches, and the
@@ -183,13 +219,26 @@ fn forget_old_code(ram: &GuestRam, at: Gpa, len: usize) {
         sys_icache_invalidate(start.as_ptr().cast(), len);
     }
 }
-fn write(ram: &GuestRam, at: Gpa, bytes: &[u8]) -> Result<(), OutsideRam> {
+fn write(ram: &GuestRam, at: Gpa, bytes: &[u8]) {
     let len = bytes.len() as u64;
-    ram.bytes(at, len)?.copy_from(bytes);
+    let place = ram.bytes(at, len).expect("inside RAM");
+    place.copy_from(bytes);
     ram.wrote(at, len);
-    Ok(())
 }
 
+/// Why a kernel can't start in this RAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadError {
+    /// No other RAM would do.
+    BadKernel(BadKernel),
+    /// This much would do, with as many CPUs.
+    TooLittleMemory { least: u64 },
+}
+impl From<BadKernel> for LoadError {
+    fn from(why: BadKernel) -> LoadError {
+        LoadError::BadKernel(why)
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BadKernel {
     /// We can't read it. If it's for another machine, that is `Machine`.
@@ -208,12 +257,8 @@ pub enum BadKernel {
     /// It isn't all in the file, has more there than in memory, or shares it with others so often
     /// that they add up to more than the file.
     BadSegment,
+    /// It wants to be where no machine can have RAM.
     TooBig,
-}
-impl From<OutsideRam> for BadKernel {
-    fn from(_: OutsideRam) -> BadKernel {
-        BadKernel::TooBig
-    }
 }
 
 /// The protocol comes first, because another one may have another size.

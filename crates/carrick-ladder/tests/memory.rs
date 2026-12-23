@@ -62,6 +62,18 @@ fn the_last_ref_ends_at_a_drain_point() {
     passes("the_last_ref_ends_at_a_drain_point", 5_000);
 }
 #[test]
+fn a_pool_knows_who_is_live() {
+    let end = passes("a_pool_knows_who_is_live", 20_000);
+    println!("they saw {} of each other's", end.out[0]);
+}
+#[test]
+fn control_a_walk_after_a_stranger() {
+    stops(
+        "control_a_walk_after_a_stranger",
+        "a walk goes on after an object of another pool",
+    );
+}
+#[test]
 fn collections_keep_what_they_hold() {
     passes("collections_keep_what_they_hold", 20);
 }
@@ -105,10 +117,55 @@ fn what_a_space_refuses() {
     passes("what_a_space_refuses", 100);
 }
 #[test]
+fn an_unmapped_page_is_gone_everywhere() {
+    passes("an_unmapped_page_is_gone_everywhere", 20_000);
+}
+#[test]
+fn a_mapping_is_cut_anywhere() {
+    passes("a_mapping_is_cut_anywhere", 300);
+}
+#[test]
+fn every_cpu_cuts_one_space() {
+    passes("every_cpu_cuts_one_space", 1_800);
+}
+#[test]
+fn unmap_beside_a_copy() {
+    passes("unmap_beside_a_copy", 3_000);
+}
+#[test]
+fn a_mapping_takes_anothers_place() {
+    passes("a_mapping_takes_anothers_place", 5_000);
+}
+#[test]
+fn more_than_64_pages_go_in_turns() {
+    passes("more_than_64_pages_go_in_turns", 20);
+}
+#[test]
+fn ids_are_reused_safely() {
+    passes("ids_are_reused_safely", 20_000);
+}
+#[test]
 fn code_runs_whichever_way_it_comes() {
     passes("code_runs_whichever_way_it_comes", 5_000);
 }
 #[test]
 fn code_runs_once_it_may() {
     passes("code_runs_once_it_may", 5_000);
+}
+#[test]
+fn a_segment_that_starts_inside_a_page() {
+    passes("a_segment_that_starts_inside_a_page", 2_000);
+}
+#[test]
+fn a_stack_ends_at_a_hole() {
+    passes("a_stack_ends_at_a_hole", 2_000);
+}
+#[test]
+fn a_program_too_big_for_memory_is_not_started() {
+    let end = passes("a_program_too_big_for_memory_is_not_started", 1);
+    println!("{} times it ran out on the way", end.out[3]);
+}
+#[test]
+fn a_file_that_is_no_program_is_refused() {
+    passes("a_file_that_is_no_program_is_refused", 100);
 }

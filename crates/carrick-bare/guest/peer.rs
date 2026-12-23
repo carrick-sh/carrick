@@ -15,8 +15,8 @@ mod guest {
     use carrick_arch::*;
     use carrick_bare::peer::{COMMAND_LEN, COMMANDS, PERSONALITY, Step, commands, data};
     use carrick_wire::{
-        BootRecord, Command, CrashRecord, Cursor, Racy, Request, SLOTS, SlotId, SlotTable, Span,
-        Verb,
+        BootRecord, Command, CrashRecord, Cursor, MAX_CPUS, Racy, Request, SLOTS, SlotId,
+        SlotTable, Span, Verb,
     };
     use core::{
         fmt::{self, Write},
@@ -37,6 +37,8 @@ mod guest {
     static FINISHED: AtomicU32 = AtomicU32::new(0);
     /// Slots that we have sent, and that no reply has come for.
     static OUT: [AtomicBool; SLOTS] = [const { AtomicBool::new(false) }; SLOTS];
+    /// Each CPU that waits for replies, and has found too few of them.
+    static ASLEEP: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
     #[derive(Clone, Copy)]
     struct Cx {
@@ -135,6 +137,16 @@ mod guest {
                     Step::FLOOD if self.cpu == CpuId(0) => loop {
                         A::doorbell()
                     },
+                    Step::SLEEP if turn != self.cpu && self.cpu == CpuId(0) => {
+                        self.sleep_until(|| DONE.load(Acquire) == i);
+                        while !ASLEEP[turn.0 as usize].load(Acquire) {
+                            core::hint::spin_loop()
+                        }
+                        self.push(step.n);
+                        A::doorbell();
+                        self.wait_for(1);
+                        turn
+                    }
                     _ => turn,
                 };
             }
@@ -176,7 +188,8 @@ mod guest {
                 Step::SEED => {
                     let ram_end = self.record.ram_base + self.record.ram_len;
                     let at = Gpa(data(ram_end).0 + u64::from(n));
-                    self.ram(at, 32).copy_from(&self.record.seed);
+                    let seed = self.ram(Gpa(self.record.seed), 32);
+                    seed.move_to(&self.ram(at, 32));
                 }
                 Step::REPEAT => {
                     let refused = (0..1000).any(|_| {
@@ -189,6 +202,11 @@ mod guest {
                     assert!(refused, "a thousand times, and nobody has refused it");
                 }
                 Step::FLOOD => assert_ne!(self.cpu, CpuId(0), "nobody would ring"),
+                Step::SLEEP => {
+                    assert_ne!(self.cpu, CpuId(0), "nobody would send");
+                    A::wake(CpuId(0));
+                    self.wait_for(1)
+                }
                 Step::HALT => A::halt(HaltCode(n)),
                 Step::PANIC => {
                     let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
@@ -239,13 +257,15 @@ mod guest {
         }
         /// Sleeps until so many more replies have come, each for a slot that we have sent.
         fn wait_for(self, mut n: u32) {
-            let replies = &self.table().cpus[self.cpu.0 as usize].replies;
+            let me = self.cpu.0 as usize;
+            let replies = &self.table().cpus[me].replies;
             self.sleep_until(|| {
                 while let Some(SlotId(slot)) = replies.pop().expect("a good ring") {
                     let was_out = OUT[slot as usize].swap(false, Relaxed);
                     assert!(was_out, "slot {slot} was answered, and it wasn't out");
                     n = n.checked_sub(1).expect("a reply too many");
                 }
+                ASLEEP[me].store(n > 0, Release);
                 n == 0
             });
         }

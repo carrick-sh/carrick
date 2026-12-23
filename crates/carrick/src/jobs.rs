@@ -444,17 +444,15 @@ impl Board {
     /// Copies up to [`MOST_BYTES`](carrick_wire::MOST_BYTES), and only a `Close` of this stream has to wait for
     /// that. The answer goes out before the [`Sending`] does.
     pub fn send(&self, stream: StreamId, from: &GuestBuf) -> Result<(Reply, Sending<'_>), String> {
-        let pipe = {
-            let mut now = self.now();
-            let sink = now.stream(stream)?;
-            sink.sending = sink.sending.saturating_add(1);
-            sink.pipe.upgrade()
-        };
+        let mut now = self.now();
+        let sink = now.stream(stream)?;
+        sink.sending = sink.sending.saturating_add(1);
+        let pipe = sink.pipe.upgrade();
+        let _held = wrong!(CopiesUnderTheLock).then_some(now);
         let sending = Sending {
             board: self,
             stream,
         };
-        let _held = wrong!(CopiesUnderTheLock).then(|| self.now());
         let reply = pipe.map_or(refused(HostError::Closed), |pipe| pipe.send(from));
         Ok((reply, sending))
     }

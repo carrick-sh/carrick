@@ -12,7 +12,7 @@ use crate::{
 };
 use carrick_arch::PAGE;
 use carrick_sync::{At, MaySleep};
-use carrick_wire::{Count, check, must, stop, wrong};
+use carrick_wire::{Count, Racy, check, must, stop, wrong};
 use core::{
     alloc::Layout,
     cmp::Ordering,
@@ -117,11 +117,17 @@ impl<T, S: Sys> Deref for Array<T, S> {
         unsafe { slice::from_raw_parts(self.first.as_ptr(), self.len) }
     }
 }
+impl<T, S: Sys> DerefMut for Array<T, S> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        // SAFETY: as above, and nobody else has them.
+        unsafe { slice::from_raw_parts_mut(self.first.as_ptr(), self.len) }
+    }
+}
 
 const TOO_BIG: &str = "an entry is at most a page";
 
 /// One value in a piece of the heap.
-struct Own<T, S: Sys> {
+pub(crate) struct Own<T, S: Sys> {
     memory: Piece<S>,
     from: PhantomData<T>,
 }
@@ -151,15 +157,11 @@ impl<T, S: Sys> Own<T, S> {
     fn at(&self) -> NonNull<T> {
         self.memory.at().cast()
     }
-    fn into_inner(self) -> T {
+    /// The value, and the memory that it was in.
+    fn apart(self) -> (T, Piece<S>) {
         let this = mem::ManuallyDrop::new(self);
-        // SAFETY: each is moved out once, and `this` isn't dropped. The value goes first, because its
-        // memory is written to as soon as it's given back.
-        unsafe {
-            let v = this.at().read();
-            drop(NonNull::from(&this.memory).read());
-            v
-        }
+        // SAFETY: each is moved out once, and `this` isn't dropped.
+        unsafe { (this.at().read(), NonNull::from(&this.memory).read()) }
     }
 }
 impl<T, S: Sys> Drop for Own<T, S> {
@@ -182,31 +184,53 @@ impl<T, S: Sys> DerefMut for Own<T, S> {
     }
 }
 
-/// An ordered map.
-pub struct Map<K: Ord, V, S: Sys> {
-    top: Tree<K, V, S>,
+/// An ordered map. Each entry knows an `A` about its part of the map, for who has to find something there
+/// other than a key.
+pub struct Map<K: Ord, V, S: Sys, A: About<K, V> = ()> {
+    top: Tree<K, V, S, A>,
+}
+/// What an entry of a [`Map`] knows about itself and all that is below it.
+pub trait About<K, V>: Copy + PartialEq {
+    /// `left` is about everything below it that is lower, and `right` about what is higher.
+    fn new(key: &K, value: &V, left: Option<&Self>, right: Option<&Self>) -> Self;
+}
+impl<K, V> About<K, V> for () {
+    fn new(_: &K, _: &V, _: Option<&()>, _: Option<&()>) {}
 }
 /// Lower keys are on the left. The two sides differ in height by at most one.
-struct Entry<K, V, S: Sys> {
-    key: K,
-    value: V,
+pub(crate) struct Entry<K, V, S: Sys, A> {
+    pub(crate) key: K,
+    pub(crate) value: V,
     height: u32,
-    left: Tree<K, V, S>,
-    right: Tree<K, V, S>,
+    pub(crate) about: A,
+    pub(crate) left: Tree<K, V, S, A>,
+    pub(crate) right: Tree<K, V, S, A>,
 }
-type Owned<K, V, S> = Own<Entry<K, V, S>, S>;
-type Tree<K, V, S> = Option<Owned<K, V, S>>;
+type Owned<K, V, S, A> = Own<Entry<K, V, S, A>, S>;
+pub(crate) type Tree<K, V, S, A> = Option<Owned<K, V, S, A>>;
 #[derive(Clone, Copy)]
 enum Side {
     Left,
     Right,
 }
-impl<K, V, S: Sys> Entry<K, V, S> {
-    fn side(&mut self, side: Side) -> &mut Tree<K, V, S> {
+impl<K, V, S: Sys, A: About<K, V>> Entry<K, V, S, A> {
+    fn side(&mut self, side: Side) -> &mut Tree<K, V, S, A> {
         match side {
             Side::Left => &mut self.left,
             Side::Right => &mut self.right,
         }
+    }
+    /// After something in it or below it has changed.
+    fn look_below(&mut self) {
+        self.height = height(&self.left).max(height(&self.right)) + 1;
+        if !wrong!(AnEntryForgetsWhatIsBelow) {
+            self.about = self.about_now()
+        }
+    }
+    fn about_now(&self) -> A {
+        let about = |tree: &Tree<K, V, S, A>| tree.as_ref().map(|entry| entry.about);
+        let (left, right) = (about(&self.left), about(&self.right));
+        A::new(&self.key, &self.value, left.as_ref(), right.as_ref())
     }
 }
 
@@ -225,7 +249,10 @@ impl Way {
         self.right |= (side as u64) << self.turns;
         self.turns += 1
     }
-    fn follow<'a, K, V, S: Sys>(&self, top: &'a mut Tree<K, V, S>) -> &'a mut Tree<K, V, S> {
+    fn follow<'a, K, V, S: Sys, A: About<K, V>>(
+        &self,
+        top: &'a mut Tree<K, V, S, A>,
+    ) -> &'a mut Tree<K, V, S, A> {
         let mut place = top;
         for turn in 0..self.turns {
             let side = if self.right >> turn & 1 == 0 {
@@ -239,40 +266,51 @@ impl Way {
     }
 }
 
+/// It has none of them yet, so it goes to another thread even if they can't.
+type Later<K, V, A> = fn() -> (K, V, A);
 /// An entry with its memory, but not yet in a map.
-pub struct Vacant<K: Ord, V, S: Sys> {
+pub struct Vacant<K: Ord, V, S: Sys, A: About<K, V> = ()> {
     memory: Piece<S>,
-    entry: PhantomData<fn() -> (K, V)>,
+    entry: PhantomData<Later<K, V, A>>,
 }
-impl<K: Ord, V, S: Sys> Vacant<K, V, S> {
+impl<K: Ord, V, S: Sys, A: About<K, V>> Vacant<K, V, S, A> {
     pub fn new<H: MaySleep>(at: &mut At<'_, H>) -> Result<Self, NoMemory> {
         Ok(Vacant {
-            memory: Owned::<K, V, S>::room(at)?,
+            memory: Owned::<K, V, S, A>::room(at)?,
             entry: PhantomData,
         })
     }
 }
-impl<K: Ord, V, S: Sys> Map<K, V, S> {
-    pub const fn new() -> Map<K, V, S> {
+impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
+    pub const fn new() -> Map<K, V, S, A> {
         Map { top: None }
     }
+    pub(crate) fn top(&self) -> &Tree<K, V, S, A> {
+        &self.top
+    }
     /// Can't fail. Returns what was there.
-    pub fn insert(&mut self, room: Vacant<K, V, S>, key: K, v: V) -> Option<V> {
-        let way = self.way_to(&key);
+    pub fn insert(&mut self, room: Vacant<K, V, S, A>, key: K, v: V) -> Option<V> {
+        let mut way = self.way_to(&key);
+        let changed = way.turns;
         let place = way.follow(&mut self.top);
-        if let Some(entry) = place {
-            return Some(mem::replace(&mut entry.value, v));
-        }
-        let new = Entry {
-            key,
-            value: v,
-            height: 1,
-            left: None,
-            right: None,
+        let old = if let Some(entry) = place {
+            // The entry itself is to be looked at, too.
+            way.turn(Side::Left);
+            Some(mem::replace(&mut entry.value, v))
+        } else {
+            let new = Entry {
+                about: A::new(&key, &v, None, None),
+                key,
+                value: v,
+                height: 1,
+                left: None,
+                right: None,
+            };
+            *place = Some(Own::new(room.memory, new));
+            None
         };
-        *place = Some(Own::new(room.memory, new));
-        self.level_above(way);
-        None
+        self.level_above(way, changed);
+        old
     }
     pub fn get(&self, key: &K) -> Option<&V> {
         let mut place = &self.top;
@@ -285,6 +323,8 @@ impl<K: Ord, V, S: Sys> Map<K, V, S> {
         }
         None
     }
+    /// Whoever changes it leaves alone what an `A` is made of. A checked build looks at that on the next way
+    /// down.
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         let way = self.way_to(key);
         Some(&mut way.follow(&mut self.top).as_mut()?.value)
@@ -316,7 +356,12 @@ impl<K: Ord, V, S: Sys> Map<K, V, S> {
         best
     }
     pub fn remove(&mut self, key: &K) -> Option<V> {
+        self.take(key).map(|(_, v)| v)
+    }
+    /// As [`remove`](Map::remove). The entry's memory can go to another one, so that needs none.
+    pub fn take(&mut self, key: &K) -> Option<(Vacant<K, V, S, A>, V)> {
         let mut way = self.way_to(key);
+        let changed = way.turns;
         let place = way.follow(&mut self.top);
         let mut found = place.take()?;
         let (left, mut right) = (found.left.take(), found.right.take());
@@ -338,11 +383,17 @@ impl<K: Ord, V, S: Sys> Map<K, V, S> {
             *lowest = next.right.take();
             next.left = left;
             next.right = right;
-            next.height = found.height;
+            // As it was here, so that `level_above` sees whether that changes.
+            (next.height, next.about) = (found.height, found.about);
             Some(next)
         };
-        self.level_above(way);
-        Some(found.into_inner().value)
+        self.level_above(way, changed);
+        let (entry, memory) = found.apart();
+        let room = Vacant {
+            memory,
+            entry: PhantomData,
+        };
+        Some((room, entry.value))
     }
     /// To where the key is, or would be.
     fn way_to(&self, key: &K) -> Way {
@@ -352,6 +403,8 @@ impl<K: Ord, V, S: Sys> Map<K, V, S> {
                 let (left, right) = (height(&entry.left), height(&entry.right));
                 let level = left.abs_diff(right) <= 1 && entry.height == left.max(right) + 1;
                 check(level, "a map isn't level");
+                let knows = entry.about == entry.about_now();
+                check(knows, "a map's entry is wrong about what is below it");
             }
             let side = match key.cmp(&entry.key) {
                 Ordering::Less => Side::Left,
@@ -366,32 +419,32 @@ impl<K: Ord, V, S: Sys> Map<K, V, S> {
         }
         way
     }
-    /// Something came or went where `way` ends. So this looks at each entry above it, from the lowest
-    /// up, until one is as high as it was.
-    fn level_above(&mut self, mut way: Way) {
+    /// Something came or went where `way` ends, and `changed` turns from the top. So this looks at each
+    /// entry above the first, from the lowest up. Above the second it stops at one that is as it was.
+    fn level_above(&mut self, mut way: Way, changed: u32) {
         while let Some(turns) = way.turns.checked_sub(1) {
             way.turns = turns;
             let place = way.follow(&mut self.top);
             let entry = must(place.take(), "the way leaves the map");
-            let before = entry.height;
+            let before = (entry.height, entry.about);
             let entry = level(entry);
-            let same = entry.height == before;
+            let same = (entry.height, entry.about) == before;
             *place = Some(entry);
-            if same {
+            if same && turns <= changed {
                 break;
             }
         }
     }
 }
-fn height<K, V, S: Sys>(tree: &Tree<K, V, S>) -> u32 {
+fn height<K, V, S: Sys, A>(tree: &Tree<K, V, S, A>) -> u32 {
     tree.as_ref().map_or(0, |entry| entry.height)
 }
-/// One side may have become two higher than the other. Turns them until it isn't, and notes the
-/// height.
-fn level<K, V, S: Sys>(mut entry: Owned<K, V, S>) -> Owned<K, V, S> {
+/// One side may have become two higher than the other. Turns them until it isn't, and notes what is
+/// below now.
+fn level<K, V, S: Sys, A: About<K, V>>(mut entry: Owned<K, V, S, A>) -> Owned<K, V, S, A> {
     const HIGH: &str = "the higher side has an entry";
     let (left, right) = (height(&entry.left), height(&entry.right));
-    entry.height = left.max(right) + 1;
+    entry.look_below();
     let most = if wrong!(MapNotLevel) { 2 } else { 1 };
     if left > right + most {
         let mut up = must(entry.left.take(), HIGH);
@@ -412,28 +465,31 @@ fn level<K, V, S: Sys>(mut entry: Owned<K, V, S>) -> Owned<K, V, S> {
     }
 }
 /// Its left side goes on top.
-fn turn_right<K, V, S: Sys>(mut entry: Owned<K, V, S>) -> Owned<K, V, S> {
+fn turn_right<K, V, S: Sys, A: About<K, V>>(mut entry: Owned<K, V, S, A>) -> Owned<K, V, S, A> {
     let Some(mut top) = entry.left.take() else {
         return entry;
     };
-    entry.left = top.right.take();
-    entry.height = height(&entry.left).max(height(&entry.right)) + 1;
-    top.height = height(&top.left).max(entry.height) + 1;
+    let between = top.right.take();
+    if !wrong!(ATurnLosesASide) {
+        entry.left = between
+    }
+    entry.look_below();
     top.right = Some(entry);
+    top.look_below();
     top
 }
 /// Its right side goes on top.
-fn turn_left<K, V, S: Sys>(mut entry: Owned<K, V, S>) -> Owned<K, V, S> {
+fn turn_left<K, V, S: Sys, A: About<K, V>>(mut entry: Owned<K, V, S, A>) -> Owned<K, V, S, A> {
     let Some(mut top) = entry.right.take() else {
         return entry;
     };
     entry.right = top.left.take();
-    entry.height = height(&entry.left).max(height(&entry.right)) + 1;
-    top.height = height(&top.right).max(entry.height) + 1;
+    entry.look_below();
     top.left = Some(entry);
+    top.look_below();
     top
 }
-impl<K: Ord, V, S: Sys> Drop for Map<K, V, S> {
+impl<K: Ord, V, S: Sys, A: About<K, V>> Drop for Map<K, V, S, A> {
     /// One by one. While the top has a left side, that goes on top of it.
     fn drop(&mut self) {
         let mut tree = self.top.take();
@@ -449,7 +505,7 @@ impl<K: Ord, V, S: Sys> Drop for Map<K, V, S> {
         }
     }
 }
-impl<K: Ord, V, S: Sys> Default for Map<K, V, S> {
+impl<K: Ord, V, S: Sys, A: About<K, V>> Default for Map<K, V, S, A> {
     fn default() -> Self {
         Self::new()
     }
@@ -469,6 +525,15 @@ impl<S: Sys> Bytes<S> {
                 .first
                 .copy_from_nonoverlapping(NonNull::from(from).cast(), from.len())
         };
+        bytes.len = from.len();
+        Ok(Bytes { bytes })
+    }
+    /// A copy of what somebody else may be changing.
+    pub fn copy<H: MaySleep>(at: &mut At<'_, H>, from: &Racy<'_>) -> Result<Bytes<S>, NoMemory> {
+        let mut bytes = Array::new();
+        bytes.reserve(at, from.len())?;
+        // SAFETY: there is room for them, and nobody has a reference to it.
+        from.move_to(&unsafe { Racy::new(bytes.first, from.len()) });
         bytes.len = from.len();
         Ok(Bytes { bytes })
     }

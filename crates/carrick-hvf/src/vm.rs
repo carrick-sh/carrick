@@ -139,6 +139,9 @@ impl Vm {
             os_release(config);
             created
         };
+        if created == hv_error_t::HV_BUSY as hv_return_t {
+            return Err(CreateError::OnePerProcess);
+        }
         create_error(created)?;
         let vm = Vm(());
         // SAFETY: as above. It comes after the machine and before any CPU.

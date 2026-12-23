@@ -2,17 +2,21 @@
 use super::{
     platform::*,
     scenarios,
-    threads::{Event, FOREVER, Tokens, add},
+    threads::{Event, FOREVER, SOON, Tokens, add},
 };
-use crate::{story, *};
+use crate::*;
 use std::sync::Arc;
 
 scenarios! {
     spinlock = spinlock(), None;
+    spinlock_somebody_new = spinlock_somebody_new(), Some(8);
     threads_queue_after_the_outer_lock = threads_queue_after_the_outer_lock(), Some(5);
     mutex = mutex(0, 3), Some(3);
     mutex_tries_first = mutex(1, 3), Some(3);
     mutex_killed = mutex_killed(), Some(3);
+    mutex_killed_while_it_is_held = mutex_killed_while_it_is_held(), Some(3);
+    mutex_gives_up = mutex_gives_up(), None;
+    mutex_hears_a_signal = mutex_hears_a_signal(), Some(3);
     mutex_kill_meets_handover = mutex_kill_meets_handover(), Some(4);
     rw_mutex = rw_mutex(), Some(3);
     readers_share = readers_share(), None;
@@ -33,6 +37,24 @@ fn spinlock<const ONE: bool>() {
     bump(&l, &data);
     // SAFETY: as above.
     data.with(|d| assert_eq!(unsafe { *d }, 3));
+    assert!(l.is_as_new(), "a number is left behind");
+}
+/// Each wants it again at once. So one comes to a lock that is left to the other, and holds back.
+fn spinlock_somebody_new<const ONE: bool>() {
+    let l = Arc::new(SpinLock::<Loom<ONE>>::new());
+    let data = Arc::new(Mem::new(0));
+    let bump_twice = |l: &SpinLock<Loom<ONE>>, d: &Mem<u32>| {
+        for _ in 0..2 {
+            // SAFETY: as above.
+            unsafe { l.hold_with(|_| loom::thread::yield_now(), || d.with(|d| *d += 1)) }
+        }
+    };
+    let t = go!([l, data] bump_twice(&l, &data));
+    bump_twice(&l, &data);
+    join(t);
+    // SAFETY: as above.
+    data.with(|d| assert_eq!(unsafe { *d }, 4));
+    assert!(l.is_as_new(), "a number is left behind");
 }
 
 struct Count(u32);
@@ -105,6 +127,45 @@ fn mutex_killed<const ONE: bool>() {
     assert_eq!(end, 1 + went);
     assert!(n <= end);
 }
+/// Above, the lock is free in the end, and whoever waits may get it before it sees the kill. Here only the kill
+/// can end the wait.
+fn mutex_killed_while_it_is_held<const ONE: bool>() {
+    let ended = while_it_is_held::<ONE>(FOREVER, |w| w.kill(1));
+    assert!(matches!(ended, Ended::Killed(_)), "{ended:?}")
+}
+/// The time is over while somebody else has the lock, and sleeps.
+fn mutex_gives_up<const ONE: bool>() {
+    let ended = while_it_is_held::<ONE>(SOON, |w| w.tick());
+    assert!(matches!(ended, Ended::TimedOut), "{ended:?}")
+}
+/// A signal comes then, and the wait accepts it.
+fn mutex_hears_a_signal<const ONE: bool>() {
+    const SIG: Alert = Alert::new(1);
+    let until = Until {
+        accept: Alerts::NONE.with(SIG),
+        ..FOREVER
+    };
+    let ended = while_it_is_held::<ONE>(until, |w| w.word[1].post(&mut top(), SIG));
+    assert!(matches!(ended, Ended::Attention(_)), "{ended:?}")
+}
+/// How a wait for the lock ends. The holder sleeps inside until it has, so nothing but `end` can end it.
+fn while_it_is_held<const ONE: bool>(until: Until, end: impl FnOnce(&World<ONE>)) -> Ended {
+    let (w, inside) = (World::<ONE>::new(), gate(Event(None)));
+    let m = Arc::new(Mutex::<u32, NameL, Loom<ONE>>::new(0));
+    let holder = go!([w, m, inside] {
+        m.with(&mut top(), &w.me(0), FOREVER, |_, at| {
+            inside.wait(at, &w.me(0), (), FOREVER).unwrap()
+        })
+        .unwrap()
+    });
+    until_parked(1);
+    let waits = go!([w, m] m.with(&mut top(), &w.me(1), until, |_, _| ()));
+    end(&w);
+    let ended = join(waits).expect_err("somebody else had it all the time");
+    inside.with(&mut top(), |e, _| e.0 = Some(1));
+    join(holder);
+    ended
+}
 fn rw_mutex<const ONE: bool>() {
     let w = World::<ONE>::new();
     let m = Arc::new(RwMutex::<[u32; 2], LayoutL, Loom<ONE>>::new([0, 0]));
@@ -149,7 +210,7 @@ fn readers_behind_a_writer<const ONE: bool>() {
         let v = m.read(&mut top(), &w.me(2), |v, _| *v);
         done.store(true, loom::sync::atomic::Ordering::SeqCst);
         assert!(
-            !story::did("retries"),
+            !carrick_model::did("retries"),
             "try_briefly spun while a writer was queued"
         );
         v
@@ -181,7 +242,7 @@ fn mutex_kill_meets_handover<const ONE: bool>() {
 }
 fn parked(n: usize) -> bool {
     let me = std::format!("ThreadId({n})");
-    story::story()
+    carrick_model::story()
         .iter()
         .any(|(who, did)| *did == "parks" && *who == me)
 }

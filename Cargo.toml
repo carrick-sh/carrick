@@ -16,12 +16,16 @@ carrick-cpu-arm64 = { path = "crates/carrick-cpu-arm64" }
 carrick-cpu-model = { path = "crates/carrick-cpu-model" }
 carrick-cpu-x86 = { path = "crates/carrick-cpu-x86" }
 carrick-elf = { path = "crates/carrick-elf" }
+carrick-guest-linux = { path = "crates/carrick-guest-linux" }
 carrick-hvf = { path = "crates/carrick-hvf" }
 carrick-kernel = { path = "crates/carrick-kernel" }
+carrick-kernel-linux = { path = "crates/carrick-kernel-linux" }
 carrick-kvm = { path = "crates/carrick-kvm" }
+carrick-linux = { path = "crates/carrick-linux" }
 carrick-linux-abi = { path = "crates/carrick-linux-abi" }
 carrick-machine = { path = "crates/carrick-machine" }
 carrick-mem = { path = "crates/carrick-mem" }
+carrick-model = { path = "crates/carrick-model" }
 carrick-sync = { path = "crates/carrick-sync" }
 carrick-wire = { path = "crates/carrick-wire" }
 # A model checker for tests. Ours, because the published one skips orders. MIT

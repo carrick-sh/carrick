@@ -1,6 +1,7 @@
 //! Processes: who is in one, and how it ends (LEAVE).
 use crate::{
-    ActiveSpace, Begin, Kernel, Launch, ProcessRole, Program, Roles, ThisCpu, ThreadId, drain_here,
+    ActiveSpace, Begin, Kernel, Launch, ProcessRole, Program, Roles, ThisCpu, Thread, ThreadId,
+    drain_here,
 };
 use carrick_mem::{Pooled, Ref, Space, Sys};
 use carrick_sync::{
@@ -9,9 +10,18 @@ use carrick_sync::{
 use carrick_wire::{End, How, StartError, check, must, stop, wrong};
 
 pub struct Process<S: Sys> {
-    members: Gate<Members, MembersL, S>,
+    pub(crate) members: Gate<Members<S>, MembersL, S>,
     space: Locked<CurrentSpace<S>, ObjectL, S>,
     role: Ref<dyn ProcessRole<S>>,
+}
+
+/// Why anybody else ends a process. That it has exited or made a mistake, only its own program can say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kill {
+    /// Somebody wanted it.
+    Asked,
+    /// Memory ran out, and this was the best victim.
+    OutOfMemory,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,23 +45,44 @@ impl<S: Sys> Pooled for Process<S> {
 }
 impl<S: Sys> Process<S> {
     /// Anyone who has a `Ref` may. The first one wins, and its code is 0.
-    pub fn end<H: Level>(&self, at: &mut At<'_, H>, how: How) {
-        self.members.with(at, |_, _| todo!("1.2b: kills"))
+    pub fn end<H: Level>(&self, at: &mut At<'_, H>, why: Kill) {
+        let how = match why {
+            Kill::Asked => How::Killed,
+            Kill::OutOfMemory => How::OutOfMemory,
+        };
+        self.members
+            .with(at, |members, at| members.end(at, End { how, code: 0 }))
+    }
+    /// Its first thread, before anybody can run it.
+    pub(crate) fn join(&self, at: &mut At<'_, Top>, thread: Ref<Thread<S>>) {
+        self.members
+            .with(at, |members, _| members.thread = Some(thread))
     }
     /// Its first thread says how the load went. A program that never ran has ended all the same.
     pub(crate) fn has_loaded(&self, at: &mut At<'_, Top>, how: Result<(), StartError>) {
-        self.members.with(at, |members, _| {
+        self.members.with(at, |members, at| {
             members.load = Some(how);
             if let Err(why) = how
                 && !wrong!(FailedLoadStaysOpen)
             {
-                members.end(never_ran(why))
+                members.end(at, never_ran(why))
             }
         })
     }
     /// Its own program says so, or has made a mistake. The first one wins.
     pub(crate) fn ends_itself(&self, at: &mut At<'_, Top>, end: End) {
-        self.members.with(at, |members, _| members.end(end))
+        self.members.with(at, |members, at| members.end(at, end))
+    }
+    pub(crate) fn role(&self) -> &dyn ProcessRole<S> {
+        &*self.role
+    }
+    /// For the idle check: a thread that doesn't know that its process ends.
+    pub(crate) fn not_told(&self, at: &mut At<'_, Drain>) -> Option<ThreadId> {
+        self.members.with(at, |members, _| {
+            let ends = matches!(members.phase, Phase::Ending(_));
+            let thread = members.thread.as_ref().filter(|_| ends)?;
+            thread.word().alive().is_ok().then(|| thread.id())
+        })
     }
     pub(crate) fn current_space(&self, at: &mut At<'_, Top>) -> Ref<Space<S>> {
         let space = self.space.with(at, |space, _| space.0.clone());
@@ -61,7 +92,7 @@ impl<S: Sys> Process<S> {
     pub(crate) fn last_out(&self, mut at: At<'_, Top>) {
         let end = self.members.with(&mut at, |members, _| members.ending());
         if wrong!(ClosedBeforeItsRoleEnds) {
-            self.members.with(&mut at, |members, _| members.close())
+            drop(self.members.with(&mut at, |members, _| members.close()))
         }
         if !wrong!(ProcessKeepsItsSpace) {
             drop(self.space.with(&mut at, |space, _| space.0.take()))
@@ -73,7 +104,7 @@ impl<S: Sys> Process<S> {
             drain_here::<S>(&mut at.lend())
         }
         if !wrong!(ClosedBeforeItsRoleEnds) {
-            self.members.with(&mut at, |members, _| members.close())
+            drop(self.members.with(&mut at, |members, _| members.close()))
         }
     }
     /// Waits until the program has loaded, or never will.
@@ -125,7 +156,10 @@ const ANOTHER: &str = "a wait for a process got what it hadn't asked for";
 fn never_ran(why: StartError) -> End {
     let how = match why {
         StartError::NoMemory => How::OutOfMemory,
-        StartError::NoPersonality | StartError::BadProgram | StartError::Killed => How::Killed,
+        StartError::NoPersonality
+        | StartError::BadProgram
+        | StartError::SharedPage
+        | StartError::Killed => How::Killed,
     };
     End { how, code: 0 }
 }
@@ -145,6 +179,7 @@ impl<S: Sys> Kernel<S> {
             members: Gate::new(Members {
                 phase: Phase::Open,
                 load: None,
+                thread: None,
             }),
             space: Locked::new(CurrentSpace(Some(Space::new(at)?))),
             role: process,
@@ -159,17 +194,24 @@ impl<S: Sys> Kernel<S> {
     }
 }
 
-/// How far a process has come. Until slice 3 it has one thread, which is in it until its very last act.
-struct Members {
+/// How far a process has come. Until slice 4 it has one thread, which is in it until its very last act.
+pub(crate) struct Members<S: Sys> {
     phase: Phase,
     /// How the load went, once it's over.
     load: Option<Result<(), StartError>>,
+    /// Whom a kill has to reach. The thread has a count on the process too, so it takes this out at the end.
+    thread: Option<Ref<Thread<S>>>,
 }
-impl Members {
-    /// The first one wins.
-    fn end(&mut self, end: End) {
-        if self.phase == Phase::Open {
+impl<S: Sys> Members<S> {
+    /// The only way out of [`Phase::Open`], for a kill as for a program's own exit. The first one wins, and
+    /// tells the thread, which leaves before it would go on with its program.
+    fn end(&mut self, at: &mut At<'_, MembersL>, end: End) {
+        let first = self.phase == Phase::Open;
+        if first || wrong!(TheSecondEndWins) && !matches!(self.phase, Phase::Closed(_)) {
             self.phase = Phase::Ending(end)
+        }
+        if first && !wrong!(KillTellsNobody) {
+            must(self.thread.as_ref(), "a process ends that nobody runs").kill(at)
         }
     }
     /// For its last thread.
@@ -181,22 +223,24 @@ impl Members {
             }
         }
     }
-    fn close(&mut self) {
-        self.phase = Phase::Closed(self.ending())
+    #[must_use = "dropped once the lock is open"]
+    fn close(&mut self) -> Option<Ref<Thread<S>>> {
+        self.phase = Phase::Closed(self.ending());
+        self.thread.take()
     }
 }
 #[derive(Clone, Copy, Debug)]
-enum Want {
+pub(crate) enum Want {
     Loaded,
     Sole(ThreadId),
     Closed,
 }
-enum Got {
+pub(crate) enum Got {
     Loaded(Result<(), StartError>),
     Sole(Sole),
     Closed(End),
 }
-impl State for Members {
+impl<S: Sys> State for Members<S> {
     type Want = Want;
     type Got = Got;
     const NAME: &'static str = "the members of a process";

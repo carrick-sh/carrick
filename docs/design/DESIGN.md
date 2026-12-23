@@ -91,7 +91,7 @@ Cite them by name in review. *Type* means it doesn't compile. *Check* means the 
 | **NUMBER** | Every id, error code and address has a type of its own, and so has every size that isn't in bytes. What a program or the host sends becomes one at the door, and never travels on as a bare integer. Each type is defined once. In what an embedder builds, each sum says what happens when it doesn't fit | Type: the door's raw argument has no way to read its number, and `Errno` can't be made from one. Lint: `arithmetic_side_effects` |
 | **BYTES** | Nobody slices or indexes into bytes by hand, or reads a number at an offset they worked out. Each record, header and message has one type that knows its layout, and everything else is a cursor that takes typed pieces from the front | Type: `Record` and `Cursor` in `carrick-wire`. A record with a gap doesn't build. Lint: turning bytes into numbers, or back, anywhere else |
 | **STACK** | No kernel stack uses more than 12 of its 16 KiB. No recursion, and no page-sized locals | Test: the idle check reads how deep every stack has ever been. Lint: large frames |
-| **CLEAN** | Nothing is left behind. After 2N rounds of a workload the kernel has as many frames, stacks, objects and slots out as after N | Test: exact, on every workload of the ladder. It counts when the last CPU goes idle: no thread runs then, and every drain list is empty |
+| **CLEAN** | Nothing is left behind. After 2N rounds of a workload the kernel has as many frames, pieces of the heap, stacks and slots out as after N | Test: exact, on every workload of the ladder. It counts when the last CPU goes idle: no thread runs then, and every drain list is empty |
 
 **How a release works.** Locks and turns are closures, so `?` can't skip the release. The few values that must be spent (`Shootdown`, `Runnable`, `Loan`, `OldSpace`, `ForkReady`) have a method that takes `at`. Dropping one stops a checked build: one with debug assertions, which hosted tests have, and the ladder's own kernel. In the product a dropped `Shootdown` finishes on the spot, because a flush and a last count need no token. The others carry an errand of their own, which goes on the drain list.
 
@@ -99,7 +99,7 @@ Cite them by name in review. *Type* means it doesn't compile. *Check* means the 
 
 **How STACK is measured.** `Stacks` fills a new stack with a pattern before its first use, and never again. The deepest use wipes the pattern, and stacks are never unmapped, so the mark lasts as long as the machine. The idle check walks every stack ever mapped, including those in use: a leaf knows where each place is by a sum. Each CPU leaf answers for its own start and trap stacks. No thread pays for this when it ends.
 
-**How CLEAN is counted.** Each CPU counts what it takes and what it gives back (4.1). The difference, summed when every CPU is idle, is what's out. Pages that the kernel's heap keeps for its next object aren't out, because how many it keeps depends on how many threads once ran at the same moment. For those the idle check has a law of its own: used plus spare equals made. All pools take from that one heap, so one place can check them all.
+**How CLEAN is counted.** Each CPU counts what it takes and what it gives back (4.1). The difference, summed when every CPU is idle, is what's out. Of the kernel's heap, each piece that somebody has is counted: an object is one, and so is an entry of a map. The heap's own pages aren't out, because how many it keeps for later depends on how many threads once ran at the same moment. For those the idle check has a law of its own: used plus spare equals made. **It can't see a piece or a frame that everybody has forgotten,** because that still counts as used. Only the counts show it (#4539). A stack that nobody has is found: as many must be out as threads have one. What is made with `keep` lives as long as the machine, and isn't counted.
 
 **How BYTES works.** `Record` is a trait of ours beside `Atomics`: numbers in a fixed order, with no gaps, where any bytes are a value. The macro `record!` defines one, and the compiler makes one out of its fields. That proves that it has no others, and that each begins where the one before it ends.
 
@@ -179,7 +179,7 @@ pub enum How { Exited, Faulted, Killed, OutOfMemory }
 // record.rs: one of each per CPU, at the boot record's `trace` and `crash`
 #[repr(C)] pub struct Entry { time: AtomicU64, event: AtomicU32, thread: AtomicU32, a: AtomicU64, b: AtomicU64 }
 #[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; 15], entries: [Entry; 2048] }  // slice 1: `counts` was padding
-pub enum Count { Call, UnknownCall, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, FrameOut, FrameBack, ObjectMade, ObjectEnded, StackOut, StackBack }
+pub enum Count { Call, UnknownCall, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack }
 #[repr(C, align(512))] pub struct CrashRecord {
     text_len: AtomicU32, _pad: AtomicU32, thread: AtomicU64,
     site: [AtomicU64; 5],  // pc, sp, frame, cause, address; all zero for a panic
@@ -196,9 +196,9 @@ pub struct Ticks(pub u64);  // the machine's one counter. `carrick-sync` had its
 pub const fn index(n: u64) -> usize;  pub const fn low_half(n: u64) -> u32;  pub const fn low_byte(n: u64) -> u8;
 ```
 
-`next` is written after its entry, and `text_len` last, so a reader can tell what is whole. Interrupt handlers don't trace, so each ring has one writer. The kernel writes `thread` at every switch, so that the leaf, which knows no threads, can still name one. The leaf writes the rest for a fault in the kernel, and the panic handler for a panic. The host reads the other registers with `Cpu::registers`.
+`next` is written after its entry, and `text_len` last, so a reader can tell what is whole. Interrupt handlers don't trace, so each ring has one writer. The kernel writes `thread` at every switch, so that the leaf, which knows no threads, can still name one. The leaf writes the rest for a fault in the kernel and for a boot record that can't be, and the panic handler for a panic. The host reads the other registers with `Cpu::registers`.
 
-**Where the shared records go.** The loader puts them behind the kernel, each on a page of its own: the boot record, one crash record for each CPU, the slot table, one trace ring for each CPU. Then comes a place for whoever starts the machine, such as a test's own page, and `free_base` is the page after that. The table is 10 MiB of addresses, and the host finds memory only for what is touched. `load` takes what the kernel file can't know, and returns the record as the guest will read it. So nobody fills in a zero for somebody else to replace, or works the places out again.
+**Where the shared records go.** The loader puts them behind the kernel, each on a page of its own: the boot record, one crash record for each CPU, the slot table, one trace ring for each CPU, the seed. Then comes a place for whoever starts the machine, such as a test's own page, and `free_base` is the page after that. The table is 10 MiB of addresses, and the host finds memory only for what is touched. `load` takes what the kernel file can't know, and returns the record as the guest will read it. So nobody fills in a zero for somebody else to replace, or works the places out again.
 
 **Each CPU counts its own work,** in its trace ring, where the host can read it at any time. `Sys::count` is the one way in. An exact count in a test is how we notice an operation that has become more expensive.
 
@@ -227,14 +227,15 @@ pub struct HostFacts { pub counter_hz: NonZeroU64, pub max_ram: u64, pub platfor
 
 `bind` turns a `Seat` into a `Seated`, and `Sealed` proves that every CPU exists. On a Mac, CPU threads stay on the default scheduling policy (ruling on #4419): on a busy M4 with ten other threads keeping all ten cores busy (#4400 run `697140df47`), always-on time-constraint threads made another program's 1 ms sleep end 3.66–3.70 ms late at the median (20.8–22.1 ms p99), while default threads ended 0.5 ms late. `platform` carries the interrupt controller's addresses to the CPU leaf.
 
-**What `create` can say:** `Absent`, `Denied`, `Lacks` and `Host`, as now, and *(slice 1)* `OnePerProcess`, `SignalInUse(i32)` and `TooMuch { most }`. `Busy` now means only that the host has no more machines to give.
+**What `create` can say:** `Absent`, `Denied`, `Lacks` and `Host`, and *(slice 1)* `OnePerProcess`, `SignalInUse(i32)` and `TooMuch { most }`. `Busy` means only that the host has no more machines to give.
 
 **One machine for each process on a Mac.** That is Apple's rule. `create` says `OnePerProcess`, and `carrick` says `OneMachinePerProcess`. Once `shutdown` has returned, the next machine starts. The ladder starts every machine in a child process, on both hosts, so nothing in it depends on this.
 
-**KVM's kick needs a signal, and nobody else in the process may use it.** Each CPU's thread blocks it and `KVM_RUN` lets it through, so no handler ever runs for a kick. Sharing one goes wrong in two other ways. A CPU's thread can take a signal that somebody sent to the whole process, and the embedder never sees it. And if the signal is ignored, a kick can be lost. So:
+**KVM's kick needs a signal, and nobody else in the process may use it.** Each CPU's thread blocks it and `KVM_RUN` lets it through, so no handler ever runs for a kick. Sharing one goes wrong the other way round: a CPU's thread can take a signal that somebody sent to the whole process, and the embedder never sees it. So:
 
 - The default is `SIGSTKFLT`, which signal(7) lists as unused. `Builder::kick_signal` changes it. On a Mac a kick needs no signal, so there it changes nothing.
-- `create` refuses a signal that has a handler, or that is ignored, by its setting or by default (`SIGCHLD`, `SIGCONT`, `SIGURG`, `SIGWINCH`). It only looks. An embedder that installs a handler later isn't caught, and the documentation says so.
+- `create` refuses a signal that has a handler. It only looks. An embedder that installs a handler later isn't caught, nor is one that waits with `signalfd` or `sigwait`, and the documentation says so.
+- A signal that is ignored is fine, by its setting or by default (`SIGCHLD`, `SIGCONT`, `SIGURG`, `SIGWINCH`). Of 480,000 kicks with such signals, none was lost (#4537). But that has to be settled before `create`. Whoever begins to ignore the signal while the machine runs throws away one that is pending, so a kick can be lost, and the documentation says so.
 
 **A host may refuse to enter the guest for a while.** On 2 of 9 hosted machines at AWS, KVM did so with reason 7, "VM entry with invalid control field(s)", always on one host CPU and for whichever guest ran there. We don't know whose fault it is (#4436). No instruction of the guest has run then, so nothing is lost by entering again:
 
@@ -262,7 +263,7 @@ pub unsafe trait Arch: Sized + 'static {  // the kernel's memory depends on its 
     fn prepare_stack(s: &mut KernelStack, entry: extern "C" fn(usize) -> !, arg: usize) -> SavedSp;
     const STACKS: usize;  // how many kernel stacks there is room to map
     unsafe fn map_stack(place: usize, pages: [Frame; KernelStack::PAGES], table: Frame) -> (KernelStack, Option<Frame>);
-    fn stack_at(place: usize) -> NonNull<u8>;  fn own_stack_use() -> StackUse;  // slice 1, for STACK
+    fn stack_at(place: usize) -> NonNull<u8>;  fn own_stack_use(cpu: CpuId) -> StackUse;  // slice 1, for STACK
     unsafe fn new_root(table: Frame) -> Self::Root;  // `table` is zeroed; fills in the kernel's part
     unsafe fn activate(root: &Self::Root);  fn activate_kernel();  // only `Space::activate` and `deactivate` call these
     fn flush(root: &Self::Root, range: VaRange) -> Self::Flush;
@@ -299,6 +300,7 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 | `RawLock::hold` | Whoever takes the lock sees what everybody before them did inside it |
 | `Arch::enter_user` | With a bit in `pending` it returns `Pending`, and the program runs no instruction |
 | `Arch::publish_entries` | Every CPU's next look at a page table finds the entries that this CPU wrote before. A flush does this too. **An Arm CPU without FEAT_ETS2 may have looked already:** it can still refuse the page, until it next enters or leaves the kernel. Nothing in slice 1 notices: the writer has its own `isb`, and a program with one thread reaches another CPU only through the kernel. Slice 2 has the answer |
+| `Arch::flush` | It covers the entries that had changed before the call. A CPU may look at one again at once, so one that changes between `flush` and `wait` may stay the old one there |
 | `Flush::wait` | When it returns, no CPU reaches an old page, and everything that was written through an old entry is visible to the caller. Fork copies pages right after it |
 | `Arch::publish_code` | When it returns, every CPU that runs this frame runs the bytes that were there at the call, if the frame becomes executable only afterwards |
 | `Arch::map_stack` | When it returns, every CPU can use the stack |
@@ -348,7 +350,7 @@ What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe
 
 **An object's gate may go away once the grant is made.** The node has a small lock of its own, last in the order, which decides whether `granted` or `withdraw` gets the result. Nothing follows a node back to its gate. The owner names the gate each time, as it does to withdraw, and a gate that was moved with a node in it is noticed there.
 
-**The idle check asks each waiter, not each gate.** A thread's word records what it waits on. An object's owner calls `Gate::check` with its node. Each CPU counts the objects enrolled on it, less those granted or withdrawn there. If the sum isn't the number of nodes that were checked, that is a finding too, so no object is missed silently.
+**The idle check asks each waiter, not each gate.** A thread's word records what it waits on. Whoever keeps an object shows its node to `AllIdle::look`, which calls `Gate::check` and counts it: the kernel its own, a process those that are its alone, and a personality all others, which two processes may share. Each CPU counts the objects enrolled on it, less those granted or withdrawn there. If the sum isn't the number of nodes that were checked, that is a finding too. So one that nobody shows is missed silently only if another one is shown twice.
 
 **Drain points:** before user mode, before every switch away, when idle, and in `breathe()`. Each handles host replies, granted objects, dead objects and the doorbell, until all are empty. Destructors run here too, so they never sleep. A long one does 512 pages and queues itself again.
 
@@ -361,7 +363,7 @@ What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe
 - *A thread tries briefly for a busy sleeping lock before it joins the queue.* Without that, contended locks were 3 to 93 times slower than `std`. It tries only while nothing else is ready on its CPU, and takes the lock only if nobody is queued, so first come, first served still holds.
 - *Parking must release, and claiming and posting must acquire.* A thread's saved registers reach the next CPU through its word, not through the run queue's lock.
 
-**One kernel lock to start with.** All spinlocks are one lock underneath, and only `carrick-sync` knows. Ranks stay in every signature, so splitting later changes no caller (section 6.2).
+**One kernel lock to start with.** All spinlocks are one lock underneath, and only `carrick-sync` knows. Ranks stay in every signature, so splitting later changes no caller (section 6.2). **Whoever has waited longest goes first. If they don't take an open lock within 50 looks, it's anybody's, once,** because the host may have stopped them. `core.md` 5.2 says what follows from that, and what doesn't.
 
 `At<H>` means "the latest lock I hold is H", and it can be lent as a later level, never an earlier one. Nor can it be lent from "no spinlock" to a spinlock's level: under one lock, that level says the lock is held already.
 
@@ -370,13 +372,13 @@ What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe
 This block is written as the code has it, but for lifetimes: `At<H>` is `At<'_, H>`, and `Current<S>` is `Current<'_, S>`.
 
 ```rust
-pub trait Sys: Platform { type A: Arch; fn memory() -> &'static Memory<Self>; fn count(what: Count); }  // `count`: slice 1
+pub trait Sys: Platform { type A: Arch; fn memory() -> &'static Memory<Self>; fn count(what: Count); fn may_allocate() -> bool; }  // the last two: slice 1. `may_allocate` is true. In a hosted test it can say no, and then it's as if no frame were free
 pub struct Memory<S: Sys> { pub frames: Frames<S>, pub stacks: Stacks<S>, /* private: the heap, and the pools of `Space` and `MemObject` */ }
 impl<S: Sys> Memory<S> {  // slice 1: `new` had the boot record; the last two are new
     pub unsafe fn new(free: Range<Gpa>) -> Memory<S>;  // unused frames, still zero. Takes the first ones for its own table
     pub fn keep<T: Send + Sync + 'static, H: MaySleep>(&'static self, at: &mut At<H>, v: T) -> Result<&'static T, NoMemory>;  // for ever
     pub fn keep_zeroed<T: carrick_wire::Atomics + 'static, H: MaySleep>(&'static self, at: &mut At<H>, n: usize) -> Result<&'static [T], NoMemory>;
-    pub fn check(&self, at: &mut At<Drain>) -> Result<(), &'static str>;  // for the idle check
+    pub unsafe fn check(&self, at: &mut At<Drain>) -> Result<(), &'static str>;  // for the idle check: all other CPUs are idle
 }
 impl<S: Sys> Frames<S> { pub fn take<H: MaySleep>(&self, at: &mut At<H>) -> Result<Counted<S>, NoMemory>; }  // zeroed
 impl<S: Sys> Stacks<S> {
@@ -385,7 +387,12 @@ impl<S: Sys> Stacks<S> {
 }
 pub trait Pooled: Send + Sync + 'static { fn last(&mut self, at: &mut At<Drain>); }  // its last `Ref` has gone
 impl<T: Pooled> Ref<T> { pub fn new<H: MaySleep>(at: &mut At<H>, pool: &'static Pool<T>, v: T) -> Result<Ref<T>, NoMemory>; }
-impl<T: Pooled> Pool<T> { pub const fn new<S: Sys>() -> Pool<T>; pub fn live(&self) -> usize; }
+impl<T: Pooled> Pool<T> {
+    pub const fn new<S: Sys>() -> Pool<T>;  pub fn live(&self) -> usize;
+    /// With a list of the live ones, for whoever has to look at each: two pointers more for an object, and a short lock.
+    pub fn listed<S: Sys, H: MaySleep>(at: &mut At<H>) -> Result<Pool<T>, NoMemory>;
+    pub fn after(&self, at: &mut At<Drain>, last: Option<&Ref<T>>) -> Option<Ref<T>>;  // others may come and go meanwhile
+}
 
 pub struct Space<S: Sys> { layout: RwMutex<Layout<S>, LayoutL, S>, tables: Locked<Tables<S>, TablesL, S>, root: <S::A as Arch>::Root }
 pub struct MemObject<S: Sys> { pages: Gate<PageMap<S>, PagesL, S>, back: Back }  // the size, and who maps it, are in the map
@@ -394,7 +401,9 @@ pub enum PageRef<S: Sys> { Ram(Counted<S>), Image(Frame) }  // an image page is 
 impl<S: Sys> Space<S> {
     pub fn new(at: &mut At<Top>) -> Result<Ref<Space<S>>, NoMemory>;
     pub unsafe fn activate(&self);  pub fn deactivate();  // on this CPU, which notes what is active
-    pub fn map(&self, at: &mut At<Top>, me: &Current<S>, m: NewMapping<S>) -> Result<UserVa, MapError>;  // also unmap, protect
+    pub fn map(&self, at: &mut At<Top>, me: &Current<S>, m: NewMapping<S>) -> Result<UserVa, MapError>;  // if one of the three fails, nothing has changed
+    pub fn unmap(&self, at: &mut At<Top>, me: &Current<S>, range: VaRange) -> Result<(), MapError>;
+    pub fn protect(&self, at: &mut At<Top>, me: &Current<S>, range: VaRange, to: Option<Rights>) -> Result<(), MapError>;
     pub fn duplicate(&self, at: &mut At<Top>, me: &Current<S>) -> Result<Ref<Space<S>>, NoFork>;  // child tables empty
     pub fn resolve<H: MayWaitForever>(&self, at: &mut At<H>, me: &Current<S>, va: UserVa, k: Access) -> Result<(), AccessError>;
 }
@@ -412,7 +421,7 @@ struct Run<S: Sys> { first: Frame, n: u8, .. }  // 2ⁿ neighbours with one owne
 impl<S: Sys> Frames<S> { fn take_run<H: MaySleep>(&self, at: &mut At<H>, n: u8) -> Result<Run<S>, NoMemory>; }
 struct PageSlot<S: Sys> { word: u64, .. }  // an `Option<PageRef>` in 8 bytes: 0, or twice the frame's number, plus 1 for an image's
 pub struct Shootdown<'s, S: Sys> { space: &'s Space<S>, range: Option<VaRange>, pages: [PageSlot<S>; 64], used: usize }
-impl<S: Sys> Shootdown<'_, S> { pub fn release<H: Level>(self, at: &mut At<H>); }  // doesn't build while a spinlock is held
+impl<S: Sys> Shootdown<'_, S> { pub fn release<H: MaySleep>(&mut self, at: &mut At<H>); }  // doesn't build while a spinlock is held. Empty after it
 ```
 
 - **All memory comes from `Sys::memory()`,** and every type that allocates names its `Sys`. There's no global allocator, so one place can count everything, and refuse any of it. A pool lives as long as the machine, because its objects go back to it. What must never be freed, such as a personality, comes from `Memory::keep`.
@@ -420,28 +429,34 @@ impl<S: Sys> Shootdown<'_, S> { pub fn release<H: Level>(self, at: &mut At<H>); 
 - **A dead thing carries its own errand.** `Drop` has no token, so it only puts the thing on this CPU's drain list, and the memory goes back at the next drain point. An object has room for that in front of it. A frame or a run uses its own first bytes: nobody else can reach them, because its last count has gone.
 - **Who counts a frame:** a table at the start of free memory, 4 bytes for each frame, which is 0.1% of RAM. It also says which frames are free. A frame's own bytes can't say that, because a program may have written them.
 - **A `Shootdown` needs no memory.** It holds up to 64 pages itself, and whoever removes more goes round again. One flush for 64 pages costs little beside freeing them. It borrows its space, so the space can't go first.
-- **It may be released at a drain point,** where nothing sleeps. Waiting for a flush gives up no CPU: it takes microseconds, and interrupts stay on, so two CPUs that wait for each other both answer. Under a spinlock it doesn't build, because everybody else would wait too.
+- **It is released where a thread may sleep,** although nothing sleeps there. Waiting for a flush gives up no CPU: it takes microseconds, and interrupts stay on, so two CPUs that wait for each other both answer. Under a spinlock it doesn't build, because everybody else would wait too. At a drain point it doesn't build either, and nobody needs it there.
 - **An object ends in `Pooled::last`,** at a drain point, with a token. Rust's `Drop` gets none, so it couldn't tell a pipe's readers that the last writer has gone.
 - **A long array needs frames that lie side by side,** because the kernel sees RAM at one fixed distance. The allocator hands out runs of 1, 2, 4 and so on up to 512 frames. If none is free, that's `NoMemory`, like any other.
-- **A copy tries the CPU's own copy instruction once,** if its space is the active one. If the page is refused, `resolve` makes it present and copies in that same hold, so a fork can't get in between.
+- **A copy tries the CPU's own copy instruction once,** if its space is the active one. If the page is refused, `resolve` makes it present and copies in that same hold, so a fork can't get in between. In slice 1 every page is there, except while another mapping takes its place. So the copy tries the rest once more while no mapping can change, and what is refused then is the program's mistake.
 - **Every change to an entry that was there needs a flush,** also one that only adds a right. A CPU may still have the old entry and refuse what is allowed now. Intel's manual and Arm's guide both say so (`SLICES.md` T3b).
 - **Page tables are a cache** of the page maps. An entry never goes from one page straight to another. Table pages are freed only when the space dies.
 - **Every frame is zeroed before it's handed out,** because it may hold somebody else's data. Frames are handed out densely, so that the host can back them with 2 MiB pages.
-- **A mapping's private pages are never split.** `munmap` or `mprotect` in the middle makes two mappings with offsets into one set, and a fork copies each set once.
+- **A mapping's private pages are never split.** `munmap` or `mprotect` in the middle makes two mappings with offsets into one set, and a fork copies each set once. The pages that `munmap` takes out are freed at once, and the set itself with its last mapping.
+- **The list of mappings finds a gap on one way down.** Each entry knows where everything below it begins and ends, and its widest gap. `Map` keeps that up to date for any `About`, and is an ordinary map without one.
+- **Whoever changes the list takes its memory first.** What is taken out leaves its entry's memory for the part that stays, so `munmap` needs some only to cut a hole into one mapping. That's why it can fail there and nowhere else.
 - **What a page costs after a fork:** one 8-byte slot in each live process that shares it, and when it's written, only the new frame itself, which goes into the same slot. A 64 MiB process pays 128 KiB for each child, from ordinary frames, freed when the child execs or exits. So the bound is resident pages times live processes, and running out fails the fork and leaves the parent as it was. (The old carrier kept a 128-byte row for every page written, in a heap that couldn't grow: a 64 MiB process couldn't fork twice, #4394.)
 
 ### 4.6 The process and its end (`carrick-kernel`)
 
 ```rust
 pub enum Phase { Open, Narrowing(ThreadId), Ending(End), Closed(End) }  // in Gate<Members, MembersL>
+pub enum Kill { Asked, OutOfMemory }  // only its own program can say that it has exited, or made a mistake
 impl<A: Arch> Process<A> {
-    pub fn end<H: Level>(&self, at: &mut At<H>, how: How);  // anyone who holds a Ref; code is 0
+    pub fn end<H: Level>(&self, at: &mut At<H>, why: Kill);  // anyone who holds a Ref; code is 0
     pub fn narrow(&self, at: &mut At<Top>, me: &Current) -> Result<Sole, Ended>;  // exec
     pub fn commit_space(&self, s: &Sole, at: &mut At<Drain>, cpu: &ThisCpu<A>, mine: &mut ActiveSpace<A>, new: Ref<Space<A>>) -> OldSpace<A>;
     pub fn reopen(&self, s: Sole, at: &mut At<Top>);
     pub fn closed(&self, at: &mut At<Top>, me: &Current, until: Until) -> Result<End, Ended>;
 }
-impl<A: Arch> Cx<'_, A> { pub fn end_process(&mut self, end: End); }  // only a process sets its own code
+impl<A: Arch> Cx<'_, A> {
+    pub fn end_process(&mut self, end: End);  // only a process sets its own code
+    pub fn thread(&self) -> &Ref<Thread<A>>;  // for a personality that wants to `post` to it later
+}
 impl<A: Arch> Kernel<A> { pub fn launch(&'static self, at: &mut At<Top>, what: Launch) -> Result<Ref<Process<A>>, StartError>; }
 ```
 
@@ -475,6 +490,7 @@ pub trait Personality<A: Arch>: Send + Sync {
     fn name(&self) -> PersonalityName;
     fn admit(&'static self, at: &mut At<Top>, what: &Launch) -> Result<Roles<A>, StartError>;  // it lives as long as the machine
     fn load(&self, cx: &mut Cx<A>, what: &Launch) -> Result<(), StartError>;  // on the new process's first thread
+    fn audit(&self, idle: &mut AllIdle<A>) -> Result<(), Finding>;  // for what two processes may share
 }
 pub struct Launch { pub personality: PersonalityName, pub payload: Bytes, pub stdio: [Option<Ref<Stream>>; 3] }
 ```
@@ -535,7 +551,7 @@ pub(crate) struct ReplyTo { /* slot, CPU, link */ }  // dropped unanswered, it a
 | A stream id in use when it opens, or unknown afterwards | Slice 8: the embedder's `Net` says no: `Denied` |
 | An `Offer` that is 0, was never made, or was opened already | |
 
-An offer lives until it is opened, or until its job is reported as over. The kernel reports a job only after that job's `Open`s have been answered, so no late `Open` can meet a forgotten offer. **The kernel holds the host to the same rule:** a reply that claims more bytes than were asked for, or an unknown error, stops it.
+An offer lives until it is opened, or until its job is reported as over. The kernel reports a job only after that job's `Open`s have been answered, so no late `Open` can meet a forgotten offer. **The kernel holds the host to the same rule:** a reply that claims more bytes than were asked for, or an unknown error, stops it. So does one that took none and doesn't say why, because the kernel would ask again for ever. And so does an error for a `Report` or a `Close`, because then somebody would wait for ever.
 
 **How the host stops on a bad slot.** `Bell::ring` returns nothing. The link notes the fault and kicks every CPU, its own too. A kick that is pending at entry runs no guest instruction, so nothing more happens in the guest.
 
@@ -625,9 +641,9 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 3. **`ld.so` runs.** A code page faults → `resolve` → `publish_code` if it's new → fill. A write to a data page copies it.
 4. **Exit.** `Cx::end_process(End { Exited, 0 })` → the order in 4.6 → the zombie goes into the parent's gate, which grants its `wait4` → `leave` → `Closed`, which grants the exit report's node.
 
-**4. A kill reaches a thread waiting for input that never comes** (slice 5). T sleeps in `stream.in.wait(Bytes)`. `sys_kill` → under `FamilyL`, `Process::end(Killed)` → the `KILL` bit goes into T's word, and T is queued to run. `wait` returns `Err(Killed)`, `?` carries it up, and `leave_kernel` starts the exit. The `Recv` still belongs to the stream, so a late reply harms nobody. *In slice 9, a thread renaming a file on the host waits for the answer instead. If none ever comes, the embedder can call `Folder::abandon()`: every waiting program gets an I/O error, and nobody learns whether the change happened (charter decision 10).*
+**4. A kill reaches a thread waiting for input that never comes** (slice 5). T sleeps in `stream.in.wait(Bytes)`. `sys_kill` → under `FamilyL`, `Process::end(Kill::Asked)` → the `KILL` bit goes into T's word, and T is queued to run. `wait` returns `Err(Killed)`, `?` carries it up, and `leave_kernel` starts the exit. The `Recv` still belongs to the stream, so a late reply harms nobody. *In slice 9, a thread renaming a file on the host waits for the answer instead. If none ever comes, the embedder can call `Folder::abandon()`: every waiting program gets an I/O error, and nobody learns whether the change happened (charter decision 10).*
 
-**5. Two Linux processes and one toy process share a file** (reading in slice 3, writing in 6). Linux walks a path, the toy uses a flat name, and both end in `carrick_files::Dir::lookup`, which returns the same `Ref<Node>`. A node has one `MemObject`, so what B writes, A's shared mapping shows at once, and the toy reads it through the same `Node::read`. The toy started a Linux child with `launch`. It calls `end(Killed)` and waits in `closed`; the code is 0, so no toy number looks like a Linux status.
+**5. Two Linux processes and one toy process share a file** (reading in slice 3, writing in 6). Linux walks a path, the toy uses a flat name, and both end in `carrick_files::Dir::lookup`, which returns the same `Ref<Node>`. A node has one `MemObject`, so what B writes, A's shared mapping shows at once, and the toy reads it through the same `Node::read`. The toy started a Linux child with `launch`. It calls `end(Kill::Asked)` and waits in `closed`; the code is 0, so no toy number looks like a Linux status.
 
 **6. Boot** (slice 1). `Machine::new` → `Backend::create` → copy the kernel file, write the boot record → one thread per `Seat`: `bind`, `all_bound`, `run(&sealed)` ⇒ the CPU leaf sets up its interrupt controller and calls `carrick_kernel::run::<X86>`. CPU 0 builds the `Kernel` and starts one **control thread**, which starts `NextCommand`. When that arrives, `Machine::new` returns. `run` maps the image and answers with a launch. The control thread calls `admit`, makes the process and its first thread, and posts the next `NextCommand`. The new thread runs `load`, reports, and enters user mode.
 
@@ -748,7 +764,7 @@ The counts beyond slice 1 are my predictions. The builder who first measures one
 
 **Slice 2. Children.**
 - *Built:* faults, copy-on-write, `duplicate`, fork's commit, families, `wait4`, pipes, collections that can fail, address-space rollover, "not yet" injection.
-- *A refusal can be out of date.* As soon as two threads share a space, one can touch a page that the other has just mapped, and an Arm CPU without FEAT_ETS2 (`ID_AA64MMFR1_EL1.ETS` below 2) may refuse it (D4.3). So if the mapping allows the access and the entry is there, `resolve` changes nothing and returns `Ok`, and the program tries again. The refusal took the CPU into the kernel, so its next look finds the entry. Sources: arXiv 2203.00642, which quotes the Arm manual's D5.2.5, and arXiv 2412.15140.
+- *A refusal can be out of date.* As soon as two threads share a space, one can touch a page that the other has just mapped, and an Arm CPU without FEAT_ETS2 (`ID_AA64MMFR1_EL1.ETS` below 2) may refuse it (D4.3). So if the mapping allows the access and the entry is there, `resolve` changes nothing and returns `Ok`, and the program tries again. The refusal took the CPU into the kernel, so its next look finds the entry. Sources: arXiv 2203.00642, which quotes the Arm manual's D5.2.5, and arXiv 2412.15140. **A copy's second try has no such entry between:** `Transfer` takes the layout lock and tries again at once, so the CPU may still go by what it saw before. It needs a barrier after the lock. Nobody has seen this. It comes from reading (#4530).
 - *For ordinary static programs:* the x86-64 ones are position-independent (`static-pie`), so the loader picks their place. The first stack tells them where their program headers are (`AT_PHDR`, `AT_PHENT`, `AT_PHNUM`), or they crash before `main`. They have about 440 KB, so the control thread's buffer grows from 64 KiB to 2 MiB, the longest run of frames.
 - *Descriptor 0* is there and open: the null device, which slice 3 then also finds at `/dev/null`. Without it, Rust's start-up calls `open`, which is slice 3's.
 - *Process 1* is the program that was launched, in a container of its own, as with `docker run`. Orphans go to it. A signal from inside its container reaches it only if it has a handler, SIGKILL included, so in this slice none does (pid_namespaces(7)).
