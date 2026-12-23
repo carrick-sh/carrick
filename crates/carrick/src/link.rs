@@ -226,6 +226,10 @@ fn words(panic: &(dyn Any + Send)) -> &str {
         .unwrap_or("it didn't say why")
 }
 
+/// Spike: no interrupt for an answer that nobody waits for. Only for a machine with one CPU.
+static QUIET: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("QUIET").is_ok());
+pub static SPARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The hypervisor's side of the machine.
 enum Hypervisor {
     Here(Arc<Vm>),
@@ -290,6 +294,7 @@ impl Wire {
         if !wrong!(AnswerAfterPush) {
             self.slot(slot).answer(reply);
         }
+        let sends = matches!(self.slot(slot).asked(), Ok(Request::Send { .. }));
         // Before the number goes out, because the kernel may use the slot again at once.
         let was_out = self.is_out(slot).swap(false, Relaxed);
         debug_assert!(was_out, "{slot:?} gets an answer, and it isn't out");
@@ -297,7 +302,14 @@ impl Wire {
             let _one = (!wrong!(TwoSendersNoLock)).then(|| lock(self.sender(cpu)));
             self.rings(cpu).replies.push(slot)
         };
-        if asleep && !wrong!(ReplyDoesntInterrupt) {
+        // Spike: the ring's full fence lies between the number and this look, as it does on the kernel's side between
+        // what it wrote and its look at the ring.
+        let quiet =
+            *QUIET && sends && reply.error.is_none() && self.slot(slot).spike_quiet(reply.count);
+        if quiet {
+            SPARED.fetch_add(1, Relaxed);
+        }
+        if asleep && !quiet && !wrong!(ReplyDoesntInterrupt) {
             self.with_vm(|vm| vm.interrupt(cpu));
         }
         if wrong!(AnswerAfterPush) {
@@ -374,7 +386,9 @@ pub(crate) struct ReplyTo {
 }
 impl ReplyTo {
     pub fn spike_next(&self, taken: u32) -> Option<GuestBuf> {
-        self.wire.bytes(self.wire.slot(self.slot).spike_next(taken)?).ok()
+        self.wire
+            .bytes(self.wire.slot(self.slot).spike_next(taken)?)
+            .ok()
     }
     pub fn send(mut self, reply: Reply) {
         self.reply = reply;

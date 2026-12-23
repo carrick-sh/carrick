@@ -72,11 +72,25 @@ impl Reactor {
     }
     pub fn send(&self, to: Arc<Near>, from: GuestBuf, reply: ReplyTo) {
         let from = Some(from);
-        self.ask(Some((to, Errand { taken: 0, from, reply })));
+        self.ask(Some((
+            to,
+            Errand {
+                taken: 0,
+                from,
+                reply,
+            },
+        )));
     }
     /// The answer comes after those to all that was sent before, and none of them waits for the reader any more.
     pub fn close(&self, to: Arc<Near>, reply: ReplyTo) {
-        self.ask(Some((to, Errand { taken: 0, from: None, reply })));
+        self.ask(Some((
+            to,
+            Errand {
+                taken: 0,
+                from: None,
+                reply,
+            },
+        )));
     }
     /// From now on, each pipe takes what fits, and refuses the rest.
     pub fn hurry(&self) {
@@ -91,7 +105,8 @@ impl Reactor {
     }
 }
 /// Spike: whether the host looks again before it answers, and how often it found more.
-static LOOKS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("LOOKS").is_ok());
+static LOOKS: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("LOOKS").is_ok());
 pub static AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Spike: how many answers found so many bytes waiting: none, below 100, 1,000, 10,000, more.
 pub static SIZES: [std::sync::atomic::AtomicU64; 6] =
@@ -165,7 +180,10 @@ impl Line {
             // Half a ring at most, so that a writer that waits for room gets some.
             if *LOOKS
                 && let Ok(n) = &done
-                && errand.from.as_ref().is_some_and(|from| from.len() as usize == *n)
+                && errand
+                    .from
+                    .as_ref()
+                    .is_some_and(|from| from.len() as usize == *n)
                 && errand.taken + n < 32 << 10
                 && let Some(next) = errand.reply.spike_next((errand.taken + n) as u32)
             {
@@ -200,7 +218,9 @@ impl Line {
                     };
                     SIZES[size].fetch_add(1, Relaxed);
                 }
-                let waiting = reply.spike_next(total as u32).map_or(0, |next| next.len() as usize);
+                let waiting = reply
+                    .spike_next(total as u32)
+                    .map_or(0, |next| next.len() as usize);
                 let kind = match waiting {
                     0 => 0,
                     1..=99 => 1,

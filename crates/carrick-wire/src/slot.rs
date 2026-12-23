@@ -183,7 +183,10 @@ pub struct BadSlot;
 impl Slot {
     /// Spike: how far the stream was written, and with which byte this request begins.
     pub fn spike_written(&self, n: u64) {
-        self._pad[0].store(low_half(n & 0xffff_ffff), core::sync::atomic::Ordering::Release)
+        self._pad[0].store(
+            low_half(n & 0xffff_ffff),
+            core::sync::atomic::Ordering::Release,
+        )
     }
     pub fn spike_asked(&self, n: u64) {
         self._pad[1].store(low_half(n & 0xffff_ffff), Relaxed)
@@ -193,14 +196,34 @@ impl Slot {
         self._pad[2].store(low_half(start >> 12), Relaxed);
         self._pad[3].store(len, Relaxed);
     }
+    /// Somebody waits for the answer: until this request is over, or for as long as the stream lives.
+    pub fn spike_waits(&self, now: bool) {
+        self._pad[4].store(now.into(), Relaxed)
+    }
+    pub fn spike_ends(&self, yes: bool) {
+        self._pad[5].store(yes.into(), Relaxed)
+    }
+    /// Nobody waits for it, and after `count` bytes there are no more.
+    pub fn spike_quiet(&self, count: u64) -> bool {
+        let all =
+            self._pad[0].load(Relaxed) == self._pad[1].load(Relaxed).wrapping_add(low_half(count));
+        all && self._pad[4].load(Relaxed) == 0 && self._pad[5].load(Relaxed) == 0
+    }
     /// What lies behind the first `taken` bytes of this request, in one piece.
     pub fn spike_next(&self, taken: u32) -> Option<Span> {
         let end = self._pad[1].load(Relaxed).wrapping_add(taken);
-        let waiting = self._pad[0].load(core::sync::atomic::Ordering::Acquire).wrapping_sub(end);
+        let waiting = self._pad[0]
+            .load(core::sync::atomic::Ordering::Acquire)
+            .wrapping_sub(end);
         let size = self._pad[3].load(Relaxed);
-        if waiting == 0 || waiting > size { return None }
+        if waiting == 0 || waiting > size {
+            return None;
+        }
         let at = end % size;
-        Some(Span { at: Gpa((u64::from(self._pad[2].load(Relaxed)) << 12) + u64::from(at)), len: waiting.min(size - at) })
+        Some(Span {
+            at: Gpa((u64::from(self._pad[2].load(Relaxed)) << 12) + u64::from(at)),
+            len: waiting.min(size - at),
+        })
     }
     /// Guest side. Writes every word, so nothing is left of an earlier request.
     pub fn ask(&self, request: &Request) {

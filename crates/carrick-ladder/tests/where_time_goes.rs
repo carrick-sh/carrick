@@ -35,7 +35,9 @@ fn lines() {
                 break;
             }
             if check {
-                let right = (total..).zip(&buffer[..n]).all(|(at, byte)| line[at % 23] == *byte);
+                let right = (total..)
+                    .zip(&buffer[..n])
+                    .all(|(at, byte)| line[at % 23] == *byte);
                 assert!(right, "wrong bytes after {total}");
             }
             total += n;
@@ -63,7 +65,8 @@ fn lines() {
             n(Count::Request) - n(Count::UnknownCall),
         );
         println!(
-            "found more {}; {:.3} s, requests {}, kernel's doorbells {}, trips {}, replies {}, switches {}, wakes {}, flushes {}, stops {}, reads {reads}",
+            "spared {}; found more {}; {:.3} s, requests {}, kernel's doorbells {}, trips {}, replies {}, switches {}, wakes {}, flushes {}, stops {}, reads {reads}",
+            carrick::link::SPARED.swap(0, std::sync::atomic::Ordering::Relaxed),
             carrick::reactor::AGAIN.swap(0, std::sync::atomic::Ordering::Relaxed),
             took.as_secs_f64(),
             n(Count::Request),

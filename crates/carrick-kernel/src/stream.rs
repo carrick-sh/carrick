@@ -29,6 +29,10 @@ impl<S: Sys> Pooled for Stream<S> {
     /// The host closes its end once it has taken what is queued.
     fn last(&mut self, at: &mut At<'_, Drain>) {
         if !wrong!(CloseForgotten) {
+            self.channel
+                .requests
+                .spike_slot(self.channel.id)
+                .spike_ends(true);
             self.channel.out.with(at, |out, _| out.hung_up = true)
         }
     }
@@ -44,6 +48,7 @@ impl<S: Sys> Stream<S> {
         // All that can fail comes first, so the host hears nothing of a stream that never was.
         let buffer = S::memory().frames.take_run(at, ORDER)?;
         let (id, [receive, send, control]) = requests.take_stream(at)?;
+        requests.spike_slot(id).spike_ends(false);
         let channel = Channel {
             id,
             requests,
@@ -87,6 +92,10 @@ impl<S: Sys> Stream<S> {
         until: Until,
     ) -> Result<usize, StreamEnd> {
         let out = &self.channel.out;
+        if out.with(at, |out, _| out.queued() == ROOM as u64) {
+            let slot = self.channel.requests.spike_slot(self.channel.id);
+            slot.spike_waits(true)
+        }
         let room = match out.wait(at, me, OutWant::Room, until)? {
             OutGot::Room(room) => room,
             OutGot::Broken(why) => return Err(StreamEnd::Host(why)),
@@ -395,8 +404,11 @@ impl<S: Sys> Observer<Outgoing<S>> for Channel<S> {
             OutGot::ToSend(slot, from) => {
                 let first = this.out.with(at, |out, _| out.taken);
                 let ring = this.out.with(at, |out, _| out.buffer.first().start().0);
-                this.requests.spike_slot(stream).spike_ring(ring, low_half(ROOM as u64));
+                this.requests
+                    .spike_slot(stream)
+                    .spike_ring(ring, low_half(ROOM as u64));
                 this.requests.spike_slot(stream).spike_asked(first);
+                this.requests.spike_slot(stream).spike_waits(false);
                 Channel::start(this, at, Half::Send, slot, Request::Send { stream, from });
                 Channel::wait_to_send(this, at)
             }

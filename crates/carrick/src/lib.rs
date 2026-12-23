@@ -31,7 +31,7 @@
 mod api;
 mod backend;
 mod jobs;
-mod link;
+pub mod link;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 pub mod reactor;
