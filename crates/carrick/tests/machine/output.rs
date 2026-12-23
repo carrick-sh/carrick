@@ -112,6 +112,42 @@ fn whoever_waits_for_the_output_gets_all_of_it() {
     });
 }
 
+/// The kernel reports a program only once the host has all that it wrote. What is in the pipe stays there, and what its
+/// children write after that waits for the reader as before.
+#[test]
+fn kill_then_wait_with_unread_output() {
+    alone(|| {
+        let all = script().put(0, b"hello").loaded(1).open(2, 1).fill(2);
+        let all = all.ask(21, send(2, 5)).ring();
+        // The command to kill it. It's done once we ask for another, and then come the last bytes back.
+        let all = all.ask(10, next_command()).ring().wait(1);
+        let all = all.ask(10, next_command()).ring().wait(1);
+        let all = all.expect(21, 0, CLOSED);
+        // A child has something to say, and the pipe is still full. Whoever hears of the end launches another.
+        let (job, news) = (JobId(1), News::Ended(DONE));
+        let all = all
+            .ask(9, Request::Report { job, news })
+            .ask(22, send(2, 5));
+        let all = all.ring().wait(2).expect(9, 0, None).loaded(2);
+        // Whoever waits for the second program then reads the pipe. So these two answers come in any order.
+        let (job, news) = (JobId(2), News::Ended(DONE));
+        let all = all.ask(9, Request::Report { job, news }).ring().wait(2);
+        let all = all.expect(9, 0, None).expect(22, 5, None).close(2);
+
+        let machine = machine();
+        let mut killed = machine.run(piped(all)).unwrap();
+        killed.kill().unwrap();
+        assert_eq!(killed.wait().unwrap(), DONE);
+        assert_eq!(machine.run(second()).unwrap().wait().unwrap(), DONE);
+        let mut all = Vec::new();
+        let stdout = killed.take_stdout().unwrap();
+        { stdout }.read_to_end(&mut all).unwrap();
+        assert!(all.len() > 5, "what was written is gone");
+        assert!(all.ends_with(b"hello"), "the child's bytes are gone");
+        machine.shutdown(Duration::ZERO).unwrap();
+    });
+}
+
 /// The kernel ends its programs only once the host has all that they wrote. What is in the pipe stays there.
 #[test]
 fn a_stop_waits_for_no_reader() {

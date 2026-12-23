@@ -38,6 +38,8 @@ carrick_wire::mistakes! {
     CloseWaitsForAReader => ["carrick reactor::tests::a_close_waits_for_no_reader" says "nobody answers"];
     /// The machine should stop, and still waits for whoever reads a pipe.
     NobodyHurries => ["carrick output::a_stop_waits_for_no_reader" says "it is still waiting for the kernel"];
+    /// A program is killed, and its end still waits for whoever reads its pipe.
+    KillWaitsForAReader => ["carrick output::kill_then_wait_with_unread_output" says "it is still waiting for the kernel"];
     /// Whoever reads a pipe waits for ever once the machine has gone.
     ReadersFindNoEnd => ["carrick output::a_reader_hears_that_the_machine_has_gone"
         says "it is still waiting for the kernel"];
@@ -71,6 +73,10 @@ carrick_wire::mistakes! {
     GivingUpWaitsForTheKernel => ["carrick giving_up_ends_every_wait" says "it is still waiting for the kernel"];
     /// Two give up at once, and the second goes on while threads of the machine are still there.
     SecondDoesntWait => ["carrick api::tests::the_second_to_give_up_waits_too" says "a thread is left"];
+    /// A program is over, and so is its machine. To kill it, the host waits for the kernel all the same.
+    KillsWhatIsOver => ["carrick-ladder a_kill_for_a_program_that_is_over" says "it's over already"];
+    /// The machine is to stop, and its programs may go on for a while. Nobody can end them sooner.
+    NoKillInTheGrace => ["carrick-ladder a_kill_ends_the_grace" says "it can still be killed"];
     /// A kernel that never asks for a program keeps the embedder for ever.
     StartHasNoEnd => ["carrick api::tests::a_machine_has_until_then_to_start" says "it is still waiting for the kernel"];
 }

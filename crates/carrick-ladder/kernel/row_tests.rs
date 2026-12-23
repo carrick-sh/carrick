@@ -13,11 +13,12 @@ use carrick_kernel::{
     run_with,
 };
 use carrick_ladder::{
+    hoard::{ENOUGH, Hoard, SIZES},
     kernels::ROWS,
     one_each::Cpu,
     toy::{TOY, Toy, load_code},
 };
-use carrick_mem::{Array, Bytes, Counted, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{
     Alert, Alerts, At, Clock, Current, Drain, Ended, Gate, Law, Level, Locked, Node, ObjectL,
     Observer, Platform, State, Ticks, TimerL, Timers, Top, Until,
@@ -269,7 +270,7 @@ impl Row<'_, '_, '_> {
     /// It fails at each place where it can, and `quiet` sees whether it has left anything behind.
     fn a_launch_without_memory(&mut self) {
         self.wait_for_stacks(OURS);
-        let mut all = Hoard::new(self.at);
+        let mut all = Hoard::<Machine>::new(self.at, record().ram_len);
         // A frame for its space, one for each page of its stack, and one for the table that maps those.
         let frames = 1 + KernelStack::PAGES + 1;
         for few in 0..frames {
@@ -284,8 +285,8 @@ impl Row<'_, '_, '_> {
         // to cut. The space takes the only one. The stack comes last, and there is a spare one.
         let mut places = 0;
         for frames in [0, 1] {
-            for size in 0..Hoard::SIZES {
-                for few in 0..Hoard::ENOUGH {
+            for size in 0..SIZES {
+                for few in 0..ENOUGH {
                     all.leave(self.at, frames, 1, Some((size, few)));
                     places |= self.launch_or_fail().map_or(0, |place| 1 << place);
                 }
@@ -702,75 +703,6 @@ impl Observer<Clock> for Bell {
 }
 impl Pooled for Bell {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
-}
-
-/// Memory that a row has taken, so that nobody else gets it.
-struct Hoard {
-    frames: Array<Counted<Machine>, Machine>,
-    stacks: Array<KernelStack, Machine>,
-    /// Pieces of the heap, 64 bytes long, 128, and so on up to a page.
-    pieces: [Array<Bytes<Machine>, Machine>; Hoard::SIZES],
-}
-impl Hoard {
-    const SIZES: usize = 7;
-    /// More pieces than a launch needs of any size.
-    const ENOUGH: usize = 8;
-    fn new(at: &mut At<'_, Top>) -> Hoard {
-        let mut all = Hoard {
-            frames: Array::new(),
-            stacks: Array::new(),
-            pieces: [const { Array::new() }; Hoard::SIZES],
-        };
-        let frames = (record().ram_len / PAGE as u64) as usize;
-        all.frames.reserve(at, frames).expect("room for the frames");
-        all.stacks.reserve(at, 64).expect("room for the stacks");
-        for pieces in &mut all.pieces {
-            pieces.reserve(at, 1_024).expect("room for the pieces")
-        }
-        all
-    }
-    /// Takes all that there is, and then leaves just so much: these frames, these stacks, and enough pieces of
-    /// all sizes but one.
-    fn leave(
-        &mut self,
-        at: &mut At<'_, Top>,
-        frames: usize,
-        stacks: usize,
-        short: Option<(usize, usize)>,
-    ) {
-        static ZEROS: [u8; PAGE] = [0; PAGE];
-        let memory = Machine::memory();
-        drain_here::<Machine>(&mut at.lend());
-        while let Ok(frame) = memory.frames.take(at) {
-            self.frames
-                .push(frame)
-                .ok()
-                .expect("no more than there are")
-        }
-        // Without a frame, nobody can make a new stack or a new piece.
-        while let Ok(stack) = memory.stacks.take(at) {
-            self.stacks.push(stack).expect("room")
-        }
-        for (size, pieces) in self.pieces.iter_mut().enumerate() {
-            while let Ok(piece) = Bytes::new(at, &ZEROS[..64 << size]) {
-                pieces.push(piece).ok().expect("room")
-            }
-            let few = short.filter(|short| short.0 == size);
-            (0..few.map_or(Hoard::ENOUGH, |short| short.1)).for_each(|_| drop(pieces.pop()))
-        }
-        (0..frames).for_each(|_| drop(self.frames.pop().expect("a frame")));
-        for _ in 0..stacks {
-            memory
-                .stacks
-                .give(&mut at.lend(), self.stacks.pop().expect("a stack"))
-        }
-        drain_here::<Machine>(&mut at.lend())
-    }
-    fn give_back(mut self, at: &mut At<'_, Top>) {
-        while let Some(stack) = self.stacks.pop() {
-            Machine::memory().stacks.give(&mut at.lend(), stack)
-        }
-    }
 }
 
 /// What a program does. It's all that its payload says.

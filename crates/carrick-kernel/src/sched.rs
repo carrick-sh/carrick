@@ -10,8 +10,8 @@ use crate::{
 use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
 use carrick_mem::{Memory, Ref, Space, Sys};
 use carrick_sync::{
-    AlarmIs, At, Clock, CpuL, Drain, DrainList, Keep, Law, Level, Locked, MaySleep, OnCpu,
-    Platform, RawLock, SpinLock, Timers,
+    AlarmIs, At, Clock, CpuL, Drain, DrainList, Keep, Law, Level, Locked, MaySleep, MembersL,
+    OnCpu, Platform, RawLock, SpinLock, Timers, Top,
 };
 use carrick_wire::{Count, CrashRecord, Event, check, must, stop, wrong};
 use core::{
@@ -39,6 +39,13 @@ pub struct ThisCpu<S: Sys> {
     pub(crate) ground: Ground<S>,
     /// The number of the thread that runs here, for the trace. 0 is none.
     pub(crate) thread: Cell<u64>,
+}
+/// What an interrupt has left in [`CpuHead::pending`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Came {
+    /// It was only for the CPU itself, such as a flush.
+    Nothing,
+    Something,
 }
 impl<S: Sys> ThisCpu<S> {
     pub(crate) fn id(&self) -> CpuId {
@@ -78,11 +85,12 @@ impl<S: Sys> ThisCpu<S> {
         // SAFETY: `install` put it there, and it stays.
         unsafe { must(this, "this CPU has no record yet").as_ref() }
     }
-    /// Does all that others want of this CPU, and looks at its clock. Returns the next time that somebody
-    /// here waits for, and has set the alarm to it. So whatever comes from now on is in
+    /// Does all that others want of this CPU, and looks at its clock. Returns whether anything had come, and the
+    /// next time that somebody here waits for. It has set the alarm to that. So whatever comes from now on is in
     /// [`CpuHead::pending`], which ends a program's turn, and an idle CPU's sleep. That goes for an earlier
     /// time too, which a call may set, or an errand.
-    pub(crate) fn catch_up(&self, at: &mut At<'_, Drain>) -> Option<Ticks> {
+    pub(crate) fn catch_up(&self, at: &mut At<'_, Drain>) -> (Came, Option<Ticks>) {
+        let mut any = Came::Nothing;
         loop {
             if wrong!(LooksThenClears) {
                 drain_here::<S>(at);
@@ -90,6 +98,9 @@ impl<S: Sys> ThisCpu<S> {
             }
             // First of all, or we'd lose what comes while we look.
             let came = S::A::cpu().pending.swap(0, SeqCst);
+            if came != 0 {
+                any = Came::Something
+            }
             if came & CpuHead::ALARM != 0 && !wrong!(RungAlarmStaysSet) {
                 self.alarm.set(None); // it's off now, even if it came too early
             }
@@ -105,7 +116,7 @@ impl<S: Sys> ThisCpu<S> {
                 self.alarm.set(first);
                 S::A::alarm(first);
             }
-            return first;
+            return (any, first);
         }
     }
     /// This CPU's user addresses mean `space` from now on.
@@ -159,13 +170,6 @@ unsafe impl<A: Arch> Platform for Real<A> {
         _: &mut At<'_, H>,
         park: impl FnOnce() -> bool,
     ) {
-        // SAFETY: the running thread's own seat.
-        let thread = unsafe { seat.thread::<A>().as_ref() };
-        // The kernel itself never uses these registers. So only a program can miss them.
-        let mut extra = None;
-        if !thread.space.load(Relaxed).is_null() {
-            A::save_extra(extra.insert(A::Extra::default()))
-        }
         // Another CPU may run the thread as soon as that has said that it sleeps.
         let park = || {
             let here = Desk::<A>::here().seat.get();
@@ -178,15 +182,10 @@ unsafe impl<A: Arch> Platform for Real<A> {
         if wrong!(ParksOnItsOwnStack) {
             let sleeps = park();
             // SAFETY: none. That's the mistake.
-            unsafe { leave::<A>(seat, Left::sleeps(&mut ManuallyDrop::new(|| sleeps))) }
+            unsafe { step_aside::<A>(seat, Left::sleeps(&mut ManuallyDrop::new(|| sleeps))) }
         } else {
-            // SAFETY: as above. `park` stays on this stack until it has been called.
-            unsafe { leave::<A>(seat, Left::sleeps(&mut ManuallyDrop::new(park))) }
-        }
-        if let Some(extra) = extra
-            && !wrong!(ExtraStaysBehind)
-        {
-            A::load_extra(&extra)
+            // SAFETY: the running thread's own seat. `park` stays on this stack until it has been called.
+            unsafe { step_aside::<A>(seat, Left::sleeps(&mut ManuallyDrop::new(park))) }
         }
     }
     unsafe fn queue(seat: *const Seat, at: &mut At<'_, Drain>) {
@@ -291,7 +290,8 @@ impl Seat {
     }
 }
 
-/// The threads that could run, in the order they came, and the CPUs that have nothing to do.
+/// The threads that could run, and the CPUs that have nothing to do. The first to come is the first to run, but
+/// for a [prompt](Thread::is_prompt) one: that is the next.
 pub(crate) struct RunQueue {
     first: Option<NonNull<Seat>>,
     last: Option<NonNull<Seat>>,
@@ -316,6 +316,13 @@ enum Wakes {
 }
 fn bit(cpu: CpuId) -> u64 {
     1 << cpu.0
+}
+/// Where a thread joins the queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Joins {
+    AtTheEnd,
+    /// It is [prompt](Thread::is_prompt).
+    AtTheFront,
 }
 #[derive(Debug, PartialEq, Eq)]
 enum Life {
@@ -352,7 +359,7 @@ impl RunQueue {
     ///
     /// # Safety
     /// `seat` is that of a thread that no CPU is on, and nobody else is about to run it.
-    unsafe fn put(&mut self, seat: NonNull<Seat>) -> Option<CpuId> {
+    unsafe fn put(&mut self, seat: NonNull<Seat>, joins: Joins) -> Option<CpuId> {
         // SAFETY: the caller's. It stays until somebody takes it, which needs this lock.
         let this = unsafe { seat.as_ref() };
         let was = this.state.replace(SeatState::Queued);
@@ -364,11 +371,19 @@ impl RunQueue {
             was == SeatState::Saved,
             "a thread was queued before it was saved",
         );
-        this.next.set(None);
-        match self.last.replace(seat) {
-            // SAFETY: it is in the queue.
-            Some(last) => unsafe { last.as_ref() }.next.set(Some(seat)),
-            None => self.first = Some(seat),
+        match joins {
+            Joins::AtTheFront => {
+                this.next.set(self.first.replace(seat));
+                self.last = self.last.or(Some(seat))
+            }
+            Joins::AtTheEnd => {
+                this.next.set(None);
+                match self.last.replace(seat) {
+                    // SAFETY: it is in the queue.
+                    Some(last) => unsafe { last.as_ref() }.next.set(Some(seat)),
+                    None => self.first = Some(seat),
+                }
+            }
         }
         let best = this.cpu.last();
         let cpu = if self.asleep & bit(best) != 0 {
@@ -391,6 +406,28 @@ impl RunQueue {
         }
         this.state.set(SeatState::Saved);
         Some(seat)
+    }
+    /// It is the next to run, if it's here at all.
+    fn hurry(&mut self, seat: NonNull<Seat>) {
+        let mut before: Option<NonNull<Seat>> = None;
+        let mut next = self.first;
+        while let Some(this) = next {
+            // SAFETY: both are in the queue.
+            let (at, before_it) = unsafe { (this.as_ref(), before.map(|before| before.as_ref())) };
+            next = at.next.get();
+            if this != seat {
+                before = Some(this);
+                continue;
+            }
+            if let Some(before_it) = before_it {
+                before_it.next.set(next);
+                if next.is_none() {
+                    self.last = before
+                }
+                at.next.set(self.first.replace(this))
+            }
+            return;
+        }
     }
     fn sleep(&mut self, cpu: CpuId, wakes: Wakes) -> Rest {
         if self.first.is_some() && !wrong!(SleepsBesideAThread) {
@@ -422,6 +459,8 @@ enum Left {
         park: unsafe fn(*mut ()) -> bool,
         what: *mut (),
     },
+    /// It could go on, but others are ready too. So it goes behind them.
+    GivesWay,
     /// For good.
     Gone,
 }
@@ -437,6 +476,43 @@ impl Left {
             park: call::<F>,
             what: (&raw mut *park).cast(),
         }
+    }
+}
+
+/// If others wait for a CPU, the running thread goes behind them. It must be on its way back to its program, so
+/// that whoever waits for something in the kernel never waits for a program too.
+///
+/// There is one queue for all CPUs. So whoever this CPU has just made ready is in it, and if a CPU sleeps, that
+/// one has been woken for it. Then both look there, and each finds a thread.
+pub(crate) fn give_way<A: Arch>(at: &mut At<'_, Top>) {
+    let desk = Desk::<A>::here();
+    let somebody_waits = desk.queue.with(at, |queue, _| queue.first.is_some());
+    let gives_way = somebody_waits || wrong!(GivesWayToNobody);
+    if !gives_way || wrong!(ProgramKeepsItsCpu) {
+        return;
+    }
+    let seat = must(desk.seat.get(), "nobody runs here");
+    // SAFETY: it's the running thread's, which has its own token and no lock.
+    unsafe { step_aside::<A>(seat.as_ptr(), Left::GivesWay) }
+}
+/// [`leave`], for a thread that comes back. It finds its program's registers as they were.
+///
+/// # Safety
+/// As for [`leave`].
+unsafe fn step_aside<A: Arch>(seat: *const Seat, left: Left) {
+    // SAFETY: the caller's.
+    let thread = unsafe { (*seat).thread::<A>().as_ref() };
+    // The kernel itself never uses these registers. So only a program can miss them.
+    let mut extra = None;
+    if !thread.space.load(Relaxed).is_null() {
+        A::save_extra(extra.insert(A::Extra::default()))
+    }
+    // SAFETY: the caller's.
+    unsafe { leave::<A>(seat, left) }
+    if let Some(extra) = extra
+        && !wrong!(ExtraStaysBehind)
+    {
+        A::load_extra(&extra)
     }
 }
 
@@ -462,13 +538,29 @@ unsafe fn leave<A: Arch>(seat: *const Seat, left: Left) {
 unsafe fn ready<A: Arch>(seat: NonNull<Seat>, at: &mut At<'_, Drain>) {
     let queue = Desk::<A>::here().queue;
     // SAFETY: the caller's.
-    let cpu = queue.with(at, |queue, _| unsafe { queue.put(seat) });
+    let cpu = queue.with(at, |queue, _| unsafe {
+        // In here, because whoever ends its process looks here after that. So one of the two sees the other.
+        let joins = if seat.as_ref().thread::<A>().as_ref().is_prompt() {
+            Joins::AtTheFront
+        } else {
+            Joins::AtTheEnd
+        };
+        queue.put(seat, joins)
+    });
     if let Some(cpu) = cpu
         && !wrong!(QueueDoesntWake)
     {
         count::<Real<A>>(Count::Wake);
         trace::<Real<A>>(Event::Wake, cpu.0.into(), 0);
         A::wake(cpu)
+    }
+}
+
+/// The thread has just been killed. If it waits for a CPU, it's the next to get one.
+pub(crate) fn hurry<A: Arch>(seat: &Seat, at: &mut At<'_, MembersL>) {
+    if !wrong!(KilledWaitsItsTurn) {
+        let queue = Desk::<A>::here().queue;
+        queue.with(at, |queue, _| queue.hurry(NonNull::from(seat)))
     }
 }
 
@@ -577,6 +669,14 @@ impl<A: Arch> Desk<A> {
                     let sleeps = unsafe { park(what) };
                     (!sleeps).then_some(seat)
                 }
+                Left::GivesWay => {
+                    // SAFETY: we're off its stack now, and nobody else runs it: it isn't in the queue.
+                    unsafe {
+                        seat.as_ref().state.set(SeatState::Saved);
+                        ready::<A>(seat, &mut at.lend())
+                    }
+                    None
+                }
                 Left::Gone => {
                     // SAFETY: we're off its stack, and nobody will run it again.
                     unsafe { self.bury(seat, &mut at.lend()) };
@@ -600,7 +700,7 @@ impl<A: Arch> Desk<A> {
     fn next(&self, at: &mut At<'_, Drain>, again: Option<NonNull<Seat>>) -> Option<NonNull<Seat>> {
         let id = self.cpu.id();
         loop {
-            let first = self.cpu.catch_up(at);
+            let (_, first) = self.cpu.catch_up(at);
             if again.is_some() {
                 return again;
             }
@@ -695,7 +795,7 @@ mod tests {
     }
     fn put(queue: &mut RunQueue, seat: &Seat) -> Option<CpuId> {
         // SAFETY: there are no threads and no CPUs here, and the test keeps the seat.
-        unsafe { queue.put(NonNull::from(seat)) }
+        unsafe { queue.put(NonNull::from(seat), Joins::AtTheEnd) }
     }
 
     #[test]
@@ -749,6 +849,52 @@ mod tests {
         for cpu in [0, 1] {
             assert_eq!(queue.sleep(CpuId(cpu), Wakes::IfAnotherWants), Rest::Halt);
         }
+    }
+    /// Takes all that are there.
+    fn order(queue: &mut RunQueue, all: &[Seat]) -> [Option<usize>; 4] {
+        [(); 4].map(|()| {
+            let next = queue.take()?;
+            all.iter().position(|one| next == NonNull::from(one))
+        })
+    }
+    /// From each place in a queue, and when it isn't there. Whoever comes after that is still the last.
+    #[test]
+    fn a_killed_thread_is_the_next_to_run() {
+        for (killed, wanted) in [
+            (0, [0, 1, 2, 3]),
+            (1, [1, 0, 2, 3]),
+            (2, [2, 0, 1, 3]),
+            (3, [0, 1, 2, 3]),
+        ] {
+            let mut queue = RunQueue::new(1);
+            let all = [CpuId(0); 4].map(seat);
+            for one in &all[..3] {
+                put(&mut queue, one);
+            }
+            queue.hurry(NonNull::from(&all[killed]));
+            put(&mut queue, &all[3]);
+            assert_eq!(
+                order(&mut queue, &all),
+                wanted.map(Some),
+                "{killed} was killed"
+            );
+        }
+    }
+    #[test]
+    fn a_prompt_thread_goes_first() {
+        let mut queue = RunQueue::new(1);
+        let all = [CpuId(0); 4].map(seat);
+        let seat = NonNull::from(&all[2]);
+        // SAFETY: as in `put`.
+        let prompt = |queue: &mut RunQueue| unsafe { queue.put(seat, Joins::AtTheFront) };
+        prompt(&mut queue);
+        put(&mut queue, &all[3]);
+        assert_eq!(order(&mut queue, &all), [Some(2), Some(3), None, None]);
+        put(&mut queue, &all[0]);
+        put(&mut queue, &all[1]);
+        prompt(&mut queue);
+        put(&mut queue, &all[3]);
+        assert_eq!(order(&mut queue, &all), [2, 0, 1, 3].map(Some));
     }
     #[test]
     #[should_panic = "a thread is in the run queue twice"]

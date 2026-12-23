@@ -9,13 +9,16 @@ use crate::{
     control::{ROOM, control},
     job::Job,
     random::Random,
-    sched::{Desk, Real, RunQueue, start},
+    sched::{Desk, Real, RunQueue, give_way, hurry, start},
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE};
 use carrick_mem::{Memory, NoMemory, Pool, Ref, Sys};
-use carrick_sync::{At, CpuL, Current, Drain, Law, Level, Locked, ObjectL, SpinLock, Top};
+use carrick_sync::{
+    At, CpuL, Current, Drain, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
+};
 use carrick_wire::{
-    BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Seed, SlotTable, check, index, must, wrong,
+    BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Seed, SlotTable, StartError, check, index,
+    must, wrong,
 };
 use core::{
     ptr::NonNull,
@@ -41,10 +44,14 @@ pub fn run<A: Arch>(record: &'static BootRecord, cpu: CpuId, kinds: Add<Real<A>>
 /// The control thread always has a request out, until it is told to stop the machine. So that has happened.
 fn all_is_over<S: Sys>(idle: &mut AllIdle<'_, S>) {
     let kernel = idle.kernel();
-    #[expect(clippy::todo, reason = "1.3c: `Stop` while programs run")]
-    if kernel.processes.live() > 0 {
-        todo!("1.3c: `Stop` while programs run")
-    }
+    check(
+        kernel.processes.live() == 0,
+        "LEAVE: the machine is over, and a program isn't",
+    );
+    check(
+        kernel.jobs.live() == 0,
+        "the machine is over, and nobody has heard of a job's end",
+    );
     check(
         kernel.requests.all_are_back(&mut idle.at()),
         "SLOT: the machine is over, and not every slot is back",
@@ -103,12 +110,15 @@ pub struct Kernel<S: Sys> {
     pub(crate) requests: &'static Requests<S>,
     last: Locked<LastId, ObjectL, S>,
     random: Random<S>,
-    /// These two are the scheduler's. A personality doesn't know which machine it runs on, and it launches
+    /// These four are the scheduler's. A personality doesn't know which machine it runs on, and it launches
     /// programs too.
     seat: fn() -> S::Seat,
     start: fn(&mut At<'_, Drain>, Ref<Thread<S>>, KernelStack),
+    pub(crate) give_way: fn(&mut At<'_, Top>),
+    pub(crate) hurry: fn(&S::Seat, &mut At<'_, MembersL>),
 }
-struct LastId(u64);
+/// `None` once the machine is to stop: then nobody gets a number any more.
+struct LastId(Option<u64>);
 impl Law for LastId {
     /// Nothing waits for a number.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
@@ -123,14 +133,16 @@ impl<A: Arch> Kernel<Real<A>> {
         kinds(&mut all, at)?;
         let kernel = Kernel {
             kinds: all,
-            processes: Pool::new::<Real<A>>(),
+            processes: Pool::listed::<Real<A>, _>(at)?,
             threads: Pool::new::<Real<A>>(),
-            jobs: Pool::new::<Real<A>>(),
+            jobs: Pool::listed::<Real<A>, _>(at)?,
             requests: ThisCpu::here(at).0.ground.requests,
-            last: Locked::new(LastId(0)),
+            last: Locked::new(LastId(Some(0))),
             random: Random::new(),
             seat: Seat::new,
             start: start::<A>,
+            give_way: give_way::<A>,
+            hurry: hurry::<A>,
         };
         let kernel = Real::<A>::memory().keep(at, kernel)?;
         kernel.random.begin(at, seed);
@@ -148,11 +160,13 @@ impl<S: Sys> Kernel<S> {
         at: &mut At<'_, Top>,
         program: Option<Program<S>>,
         begin: Begin<S>,
-    ) -> Result<(), NoMemory> {
+    ) -> Result<(), StartError> {
         let id = self.last.with(at, |last, _| {
-            last.0 += 1;
-            ThreadId(last.0)
+            let last = last.0.as_mut()?;
+            *last += 1;
+            Some(ThreadId(*last))
         });
+        let id = id.ok_or(StartError::Killed)?;
         let thread = Thread::new(self, id, (self.seat)(), program, begin);
         let stacks = &S::memory().stacks;
         let mut early = None;
@@ -164,11 +178,18 @@ impl<S: Sys> Kernel<S> {
             Some(stack) => stack,
             None => stacks.take(at)?,
         };
-        if let Some(program) = &thread.program {
-            program.process.join(at, thread.clone())
+        if let Some(program) = &thread.program
+            && let Err(why) = program.process.join(at, thread.clone())
+        {
+            stacks.give(&mut at.lend(), stack);
+            return Err(why);
         }
         (self.start)(&mut at.lend(), thread, stack);
         Ok(())
+    }
+    /// No thread starts from now on.
+    pub(crate) fn start_no_more(&self, at: &mut At<'_, Top>) {
+        self.last.with(at, |last, _| last.0 = None)
     }
 }
 

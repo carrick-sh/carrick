@@ -294,6 +294,7 @@ pub(super) fn reach<R>(
     let within = index(at % PAGE as u64);
     check(within + len <= PAGE, "more than one page");
     let machine = machine();
+    machine.stop_if_held(at, len);
     let mut user = lock(machine.cpu(here()));
     let frame = user.find(at, access)?;
     let start = if access == Access::Execute && !wrong!(NewCodeRunsAtOnce) {

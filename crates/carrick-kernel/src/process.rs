@@ -34,11 +34,11 @@ pub enum Phase {
 
 impl<S: Sys> Pooled for Process<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
-        // It may never have had a thread, for lack of memory.
+        // It may never have had a thread: there was no memory for one, or somebody ended it before.
         let left = self.members.with(at, |members, _| match members.phase {
             Phase::Closed(_) => true,
-            Phase::Open => members.load.is_none(),
-            Phase::Narrowing(_) | Phase::Ending(_) => false,
+            Phase::Open | Phase::Ending(_) => members.thread.is_none(),
+            Phase::Narrowing(_) => false,
         });
         check(left, "LEAVE: a process went before its last thread");
     }
@@ -53,20 +53,41 @@ impl<S: Sys> Process<S> {
         self.members
             .with(at, |members, at| members.end(at, End { how, code: 0 }))
     }
-    /// Its first thread, before anybody can run it.
-    pub(crate) fn join(&self, at: &mut At<'_, Top>, thread: Ref<Thread<S>>) {
-        self.members
-            .with(at, |members, _| members.thread = Some(thread))
+    /// Its first thread, before anybody can run it. Whoever has ended the process meanwhile couldn't tell the
+    /// thread, so it's refused, and never runs.
+    pub(crate) fn join(
+        &self,
+        at: &mut At<'_, Top>,
+        thread: Ref<Thread<S>>,
+    ) -> Result<(), StartError> {
+        self.members.with(at, |members, _| {
+            if members.phase != Phase::Open && !wrong!(JoinsWhatHasEnded) {
+                return Err(StartError::Killed);
+            }
+            members.thread = Some(thread);
+            Ok(())
+        })
     }
-    /// Its first thread says how the load went. A program that never ran has ended all the same.
-    pub(crate) fn has_loaded(&self, at: &mut At<'_, Top>, how: Result<(), StartError>) {
+    /// Its first thread says how the load went, and hears whether the program may run. If somebody has ended
+    /// the process meanwhile, that is why it never does, whatever the load has made of it.
+    pub(crate) fn has_loaded(
+        &self,
+        at: &mut At<'_, Top>,
+        how: Result<(), StartError>,
+    ) -> Result<(), StartError> {
         self.members.with(at, |members, at| {
+            let how = if members.phase == Phase::Open || wrong!(LoadHidesTheKill) {
+                how
+            } else {
+                Err(StartError::Killed)
+            };
             members.load = Some(how);
             if let Err(why) = how
                 && !wrong!(FailedLoadStaysOpen)
             {
                 members.end(at, never_ran(why))
             }
+            how
         })
     }
     /// Its own program says so, or has made a mistake. The first one wins.
@@ -155,7 +176,8 @@ fn never_ran(why: StartError) -> End {
 
 impl<S: Sys> Kernel<S> {
     /// The only way to start a program that no program of its own kind started. Returns before the
-    /// program has loaded.
+    /// program has loaded. Fails with [`StartError::Killed`] once the machine is to stop. A program may still
+    /// hear of that, a moment before it is ended itself.
     pub fn launch(
         &'static self,
         at: &mut At<'_, Top>,
@@ -181,6 +203,23 @@ impl<S: Sys> Kernel<S> {
         self.start(at, Some(program), Begin::Load(kind, what))?;
         Ok(process)
     }
+    /// Ends every program, whoever has started it. Nothing starts after that.
+    ///
+    /// Somebody may be starting one just now. If its thread has a number already, its process was in the list
+    /// before that, so we find it. If not, there is no number for it any more.
+    pub(crate) fn end_all(&self, at: &mut At<'_, Top>) {
+        if !wrong!(StartsBesideTheStop) {
+            self.start_no_more(at)
+        }
+        let mut last = None;
+        while let Some(process) = self.processes.after(&mut at.lend(), last.as_ref()) {
+            process.end(at, Kill::Asked);
+            last = Some(process);
+            if wrong!(StopEndsOneProgram) {
+                break;
+            }
+        }
+    }
 }
 
 /// How far a process has come. Until slice 4 it has one thread, which is in it until its very last act.
@@ -193,14 +232,18 @@ pub(crate) struct Members<S: Sys> {
 }
 impl<S: Sys> Members<S> {
     /// The only way out of [`Phase::Open`], for a kill as for a program's own exit. The first one wins, and
-    /// tells the thread, which leaves before it would go on with its program.
+    /// tells the thread, which leaves before it would go on with its program. If there is none yet, it can't
+    /// [`join`](Process::join) any more.
     fn end(&mut self, at: &mut At<'_, MembersL>, end: End) {
         let first = self.phase == Phase::Open;
         if first || wrong!(TheSecondEndWins) && !matches!(self.phase, Phase::Closed(_)) {
             self.phase = Phase::Ending(end)
         }
-        if first && !wrong!(KillTellsNobody) {
-            must(self.thread.as_ref(), "a process ends that nobody runs").kill(at)
+        if first
+            && let Some(thread) = &self.thread
+            && !wrong!(KillTellsNobody)
+        {
+            thread.kill(at)
         }
     }
     /// For its last thread.

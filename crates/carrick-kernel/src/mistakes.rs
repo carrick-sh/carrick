@@ -126,4 +126,84 @@ carrick_wire::mistakes! {
     /// A CPU doesn't look whether there is memory where the kernel wants to begin. The loader sees to that too, so only
     /// a boot record that somebody has changed shows it.
     NobodyLooksForRoom => ["carrick-ladder a_kernel_without_room" says "too little memory, and"];
+    /// A job doesn't look whether the host has the bytes.
+    TakenDoesntCount => ["carrick-ladder the_exit_report_follows_the_output"
+        says "the program is over, and its output isn't here"];
+    /// The host takes a part, and all that it was asked to take counts as gone.
+    TakenNotCounted => ["carrick-ladder the_exit_report_follows_the_output"
+        says "the program is over, and its output isn't here"];
+    /// A job waits for the first of its streams, and not for the others.
+    EmptyOneOnly => ["carrick-ladder the_exit_report_follows_the_output"
+        says "the program is over, and its output isn't here"];
+    /// The host never opened a stream, and is asked to close it.
+    CloseUnknown => ["carrick-ladder an_open_that_the_host_refuses" says "the host knows no such stream"];
+    /// The host closes its end while somebody copies, and those bytes stay queued.
+    WroteAfterBroken => ["carrick-ladder a_host_that_closes_beside_a_writer"
+        says "the host takes no more, and gets more"];
+    /// An error for a report or a `Close` is thrown away.
+    RefusedReportPasses => [
+        "carrick-ladder a_report_that_is_refused_stops_the_kernel" says "passes, and should stop",
+        "carrick-ladder a_close_that_is_refused_stops_the_kernel" says "passes, and should stop"];
+    /// Two writers copy into the same room.
+    NoTurnForWriters => ["carrick-ladder two_writers_keep_their_lines_whole"
+        says "two writers got in each other's way"];
+    /// A write faults halfway, and nobody hears what had gone before.
+    PartialCopyLost => ["carrick-ladder a_write_that_faults_halfway"
+        says "the program didn't hear that its bytes are gone"];
+    /// The last program has let go of a stream, and it's closed at once, with bytes still queued.
+    ClosesBeforeTheBytes => ["carrick-ladder the_last_end_closes_after_the_bytes"
+        says "the stream closed without its last bytes"];
+    /// The control thread asks for the next command only once a program has loaded, so a stuck one can't be killed.
+    /// Nobody waits for the host then, and that looks like the end of the machine.
+    AsksOnlyAfter => ["carrick-ladder a_stuck_load_can_be_killed"
+        says "LEAVE: the machine is over, and a program isn't"];
+    /// A program is killed while it loads, and the host hears what the personality has made of that.
+    LoadHidesTheKill => ["carrick-ladder a_stuck_load_can_be_killed" says "NotStarted(BadProgram)"];
+    /// There is no memory for a stream, and its number is lost.
+    IdLeaksOnFailure => ["carrick-ladder no_memory_for_a_launch_is_reported"
+        says "SLOT: the machine is over, and not every slot is back"];
+    /// A program is killed while it copies, and leaves without a word. Nobody else can write to that stream.
+    KilledWriterKeepsTheRoom => ["carrick-ladder a_killed_writer_leaves_its_room"
+        says "the child never got its turn"];
+    /// A thread waits for a CPU, and the program that an interrupt has stopped goes on.
+    ProgramKeepsItsCpu => ["carrick-ladder a_command_gets_a_cpu"
+        says "the kernel sleeps, and wants no command"];
+    /// A command comes in the middle of a call. The kernel sees it on the way out, and the program goes on.
+    CallsTakeTheInterrupt => ["carrick-ladder a_command_comes_in_the_middle_of_a_call"
+        says "a command waits for a program that has called"];
+    /// Nobody waits for the CPU, and each interrupt costs a trip to the scheduler and back all the same.
+    GivesWayToNobody => ["carrick-ladder an_interrupt_for_nobody_is_no_switch" says "it gives way to nobody"];
+    /// An interrupt was only for the CPU itself, as for a flush. The program leaves the CPU all the same.
+    GivesWayForNothing => ["carrick-ladder a_switch_for_three_passes" says "switches for 2 * 9,999 passes"];
+    /// The control thread goes behind all the programs that are ready.
+    CommandsWaitTheirTurn => ["carrick-ladder a_command_gets_a_cpu"
+        says "the kernel sleeps, and wants no command"];
+    /// A program is killed while it waits for a CPU, and it leaves when all before it have had theirs.
+    KilledWaitsItsTurn => ["carrick-ladder a_command_gets_a_cpu"
+        says "a command waits for programs that compute"];
+    /// The same, for a program that slept when it was killed.
+    KilledSleeperWaitsItsTurn => ["carrick-ladder a_command_gets_a_cpu"
+        says "a command waits for programs that compute"];
+    /// A kill comes for a job that is over, and the kernel stops.
+    FinishedJobIsAMistake => ["carrick-ladder a_kill_for_a_finished_job_is_no_mistake"
+        says "a kill for a job that isn't there"];
+    /// A job has news while another one's are on their way, and nobody hears of it.
+    SecondReportIsLost => ["carrick-ladder two_programs_that_end_at_once_are_both_reported"
+        says "of two, one after the other"];
+    /// Standard output and error are the same, and the host is asked to open them twice.
+    SameOfferOpensTwice => ["carrick-ladder the_same_offer_twice_is_one_stream" says "what it opens"];
+    /// A job waits until nobody can write to its streams any more, and not only its own program.
+    WaitsForTheLastEnd => ["carrick-ladder a_child_that_keeps_stdout_doesnt_hold_the_report"
+        says "its child is still there"];
+    /// A launch fails, and the control thread waits until the host has opened its streams.
+    WaitsForTheOpens => ["carrick-ladder a_failed_launch_holds_up_nobody" says "the first launch is stuck"];
+    /// `Stop` ends the first program, and forgets the others.
+    StopEndsOneProgram => ["carrick-ladder stop_ends_everything_and_halts"
+        says "LEAVE: the machine is over, and a program isn't"];
+    /// `Stop` has ended every program, and a new one still starts.
+    StartsBesideTheStop => ["carrick-ladder a_stop_beside_a_launch"
+        says "LEAVE: the machine is over, and a program isn't"];
+    /// A process is ended before it has a thread, and then the thread comes and never hears of it.
+    JoinsWhatHasEnded => ["carrick-ladder a_stop_before_a_child_has_a_thread"
+        says "LEAVE: the machine is over, and a program isn't"];
 }

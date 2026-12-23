@@ -29,6 +29,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "stacks_are_reused" => stacks_are_reused(cx),
         "neighbouring_frames_or_no_memory" => neighbouring_frames_or_no_memory(cx),
         "the_last_ref_ends_at_a_drain_point" => the_last_ref_ends_at_a_drain_point(cx),
+        "a_pool_knows_who_is_live" => a_pool_knows_who_is_live(cx),
         "collections_keep_what_they_hold" => collections_keep_what_they_hold(cx),
         "an_empty_space_gives_back_its_root" => an_empty_space_gives_back_its_root(cx),
         _ => return false,
@@ -562,6 +563,76 @@ fn drop_under_the_lock(cx: &mut Cx, mine: Ref<Whole>, round: u32) {
         drop(mine);
         assert_eq!(shelf.ended, round, "it ended under the lock");
     })
+}
+
+/// Made by one CPU, as its `n`th.
+struct Mine {
+    cpu: u32,
+    n: u32,
+}
+impl Pooled for Mine {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+type Kept = &'static Pool<Mine>;
+/// The first CPU makes it.
+static LISTED: AtomicPtr<Pool<Mine>> = AtomicPtr::new(null_mut());
+/// All CPUs make objects and drop them, and look meanwhile who is live. Each has a pool to itself, where it finds
+/// what it has and no more, not even one that has yet to end. And they share one, where it finds others' too.
+fn a_pool_knows_who_is_live(cx: &mut Cx) {
+    let mut new = || -> Kept {
+        let new = Pool::listed::<OneEach, _>(&mut cx.at).expect("room");
+        memory().keep(&mut cx.at, new).expect("room")
+    };
+    let own = new();
+    if cx.cpu.0 == 0 {
+        LISTED.store(ptr::from_ref(new()).cast_mut(), SeqCst);
+    }
+    cx.meet();
+    // SAFETY: it's there now, and never goes away.
+    let shared = unsafe { LISTED.load(SeqCst).as_ref() }.expect("made");
+    let mut mine = [const { [const { None }; 6] }; 2];
+    let mut others = 0;
+    for n in 0..cx.rounds() {
+        let [in_own, in_shared] = &mut mine;
+        let more = change_and_look(cx, own, in_own, n);
+        assert_eq!(more, 0, "somebody is live who isn't what I have");
+        others += change_and_look(cx, shared, in_shared, n);
+        cx.round_done();
+    }
+    drop(mine);
+    cx.drain();
+    cx.meet();
+    // The last to look at one may have been another CPU.
+    for pool in [own, shared] {
+        let first = pool.after(&mut cx.at.lend(), None);
+        assert!(first.is_none(), "somebody is still in the list");
+        assert_eq!(pool.live(), 0);
+    }
+    cx.shared.out[0].fetch_add(others, Relaxed);
+}
+/// Checks that all of `mine` are found, in the order in which they were made. Says how many more there are.
+fn change_and_look(cx: &mut Cx, pool: Kept, mine: &mut [Option<Ref<Mine>>; 6], n: u32) -> u64 {
+    // Not always the oldest one goes, and sometimes none comes.
+    let slot = cx.below(mine.len());
+    mine[slot] = None;
+    if cx.below(4) != 0 {
+        let new = Mine { cpu: cx.cpu.0, n };
+        mine[slot] = Some(Ref::new(&mut cx.at, pool, new).expect("room for one"));
+    }
+    if cx.below(4) == 0 {
+        cx.drain()
+    }
+    let mut have = mine.each_ref().map(|r| r.as_ref().map(|r| r.n));
+    have.sort_unstable();
+    let mut have = have.into_iter().flatten().peekable();
+    let (mut last, mut more) = (None::<Ref<Mine>>, 0);
+    while let Some(next) = pool.after(&mut cx.at.lend(), last.as_ref()) {
+        let is_next = |n: &u32| (next.cpu, next.n) == (cx.cpu.0, *n);
+        more += u64::from(have.next_if(is_next).is_none());
+        last = Some(next);
+    }
+    assert_eq!(have.next(), None, "one of mine wasn't found");
+    more
 }
 
 /// A value that shows when it's lost, or dropped twice.

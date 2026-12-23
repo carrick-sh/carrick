@@ -327,6 +327,15 @@ impl Running {
     pub fn wait(&self) -> Result<End, Error> {
         self.board.ended(self.job)
     }
+    /// Ends the program, wherever it is, but not what it has started. If it's over already, nothing happens.
+    ///
+    /// Returns once the kernel has been told, and [`wait`](Running::wait) says what became of it: it may have
+    /// ended by itself just before that. Its output up to then still comes, but nobody waits for whoever reads a
+    /// pipe: what doesn't fit is lost. If it shares that pipe with a program that goes on, and bytes were waiting,
+    /// the pipe is closed for both.
+    pub fn kill(&self) -> Result<(), Error> {
+        self.board.kill(self.job)
+    }
     /// The program's standard output, if it is [`Stdio::Piped`] and nobody has it yet. It ends with the program, or
     /// with the machine.
     pub fn take_stdout(&mut self) -> Option<PipeReader> {

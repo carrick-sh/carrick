@@ -31,6 +31,10 @@ pub trait ProcessRole<S: Sys>: Send + Sync {
 pub trait Personality<S: Sys>: Send + Sync {
     fn name(&self) -> PersonalityName;
     /// It lives as long as the machine, so its pools and tables do too.
+    ///
+    /// The launch can still fail after this, and then no thread ever comes that could call
+    /// [`ProcessRole::ending`]. So whatever the roles take here, such as a number, goes back in
+    /// [`Pooled::last`](carrick_mem::Pooled::last).
     fn admit(&'static self, at: &mut At<'_, Top>, what: &Launch<S>)
     -> Result<Roles<S>, StartError>;
     /// Runs on the new process's first thread, which then enters user mode.

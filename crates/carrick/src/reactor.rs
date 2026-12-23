@@ -25,7 +25,11 @@ use std::{
 };
 
 /// Our end of the pipe into which one program's output goes. When it goes, the reader finds the end.
-pub(crate) struct Near(PipeWriter);
+pub(crate) struct Near {
+    file: PipeWriter,
+    /// As [`Reactor::hurry`], for this one alone.
+    hurry: AtomicBool,
+}
 impl Near {
     /// And the end that is the embedder's.
     pub fn new() -> io::Result<(Near, PipeReader)> {
@@ -33,7 +37,12 @@ impl Near {
         if !wrong!(FullPipeStopsEverybody) {
             dont_block(&file)?;
         }
-        Ok((Near(file), theirs))
+        let hurry = AtomicBool::new(false);
+        Ok((Near { file, hurry }, theirs))
+    }
+    /// The end of [`Reactor::hurry_one`].
+    pub fn calm(&self) {
+        self.hurry.store(false, Relaxed);
     }
 }
 
@@ -84,6 +93,11 @@ impl Reactor {
     /// From now on, each pipe takes what fits, and refuses the rest.
     pub fn hurry(&self) {
         self.hurry.store(!wrong!(NobodyHurries), Relaxed);
+        self.ask(Ask::Look);
+    }
+    /// The same for one pipe, until it is calm again.
+    pub fn hurry_one(&self, to: &Near) {
+        to.hurry.store(!wrong!(KillWaitsForAReader), Relaxed);
         self.ask(Ask::Look);
     }
     fn ask(&self, what: Ask) {
@@ -145,7 +159,7 @@ impl Desk {
                 // Every reader finds the end now.
                 return;
             }
-            let full = self.lines.iter().map(|line| line.to.0.as_raw_fd());
+            let full = self.lines.iter().map(|line| line.to.file.as_raw_fd());
             until_ready(full, [self.woken.as_raw_fd()]);
         }
     }
@@ -167,11 +181,13 @@ impl Line {
     fn go_on(&mut self, hurry: &AtomicBool, bytes: &mut Vec<u8>) -> bool {
         // Nothing comes after a `Close`.
         let closes = self.errands.back().is_some_and(|last| last.from.is_none());
-        let hurry = hurry.load(Relaxed) || closes && !wrong!(CloseWaitsForAReader);
+        let hurry = hurry.load(Relaxed)
+            || self.to.hurry.load(Relaxed)
+            || closes && !wrong!(CloseWaitsForAReader);
         while let Some(Errand { from, .. }) = self.errands.front() {
             let done = from.as_ref().map_or(Ok(0), |from| {
                 from.copy_to(bytes)?;
-                write_some(&self.to.0, bytes)
+                write_some(&self.to.file, bytes)
             });
             let is_full = |why: &io::Error| why.kind() == ErrorKind::WouldBlock;
             let done = if !done.as_ref().is_err_and(is_full) {

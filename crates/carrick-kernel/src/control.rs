@@ -5,15 +5,14 @@
     reason = "the host writes the buffer, and has stopped before anybody reads it"
 )]
 use crate::{
-    Kernel, Launch, OutWant, Requests, Stream,
-    job::{Job, report},
+    Kernel, Launch, OutWant, Process, Requests, Stream,
+    job::{Job, Stdio, report},
 };
-use carrick_arch::{Arch, Frame};
 use carrick_mem::{Bytes, NoMemory, Ref, Sys};
 use carrick_sync::{At, Current, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
-    Command, Gpa, JobId, News, Offer, PersonalityName, Racy, Span, StartError, Verb, bytes_of,
-    check, index, low_half, must, wrong,
+    Command, JobId, News, Offer, PersonalityName, Racy, Span, StartError, Verb, bytes_of, check,
+    index, low_half, must, wrong,
 };
 use core::{ptr::NonNull, sync::atomic::AtomicU64};
 
@@ -21,8 +20,7 @@ use core::{ptr::NonNull, sync::atomic::AtomicU64};
 pub(crate) const ROOM: usize = 64 << 10;
 
 /// It never waits for a file or a program, so a stuck load can still be killed. It ends when the embedder
-/// wants the machine to stop.
-#[expect(clippy::todo, reason = "1.3c: kills")]
+/// wants the machine to stop. The machine is over once every program is, and each job has been reported.
 pub(crate) fn control<S: Sys>(
     at: &mut At<'_, Top>,
     me: &Current<'_, S>,
@@ -37,24 +35,31 @@ pub(crate) fn control<S: Sys>(
         let len = wait(at, me, &requests.commands, ());
         let (verb, command, payload) = read(at, &buffer, len);
         if verb == Verb::Stop {
-            return;
+            return kernel.end_all(at);
         }
         // We have a copy of all that this one says, so the next one may come.
-        requests.ask_for_command(at, into);
-        if verb == Verb::Kill {
-            todo!("1.3c: kills")
+        let late = verb == Verb::Launch && wrong!(AsksOnlyAfter);
+        if !late {
+            requests.ask_for_command(at, into)
         }
-        launch(at, me, kernel, &command, payload)
+        if verb == Verb::Kill {
+            Job::kill(at, kernel, command.job)
+        } else {
+            launch(at, me, kernel, &command, payload)
+        }
+        if late {
+            requests.ask_for_command(at, into)
+        }
     }
 }
 /// The same bytes, for us and for the host.
 fn shared<S: Sys>(words: &'static [AtomicU64]) -> (Racy<'static>, Span) {
     let first = NonNull::from(words).cast::<u8>();
     let len = size_of_val(words);
-    // Frame 0 needn't be there: this is only the distance.
-    let at = first.addr().get() - S::A::window(Frame(0)).addr().get();
+    // More than a page, so they begin with one.
+    let frame = S::memory().frames.frame_at(first);
     let span = Span {
-        at: Gpa(at as u64),
+        at: frame.start(),
         len: low_half(len as u64),
     };
     // SAFETY: they stay for ever, and they're atomics.
@@ -110,18 +115,27 @@ fn launch<S: Sys>(
     command: &Command,
     payload: Result<Bytes<S>, NoMemory>,
 ) {
-    let mut stdio = [None, None, None];
-    let Err(why) = try_to_launch(at, kernel, command, payload, &mut stdio) else {
-        return;
+    // First, or there might be a program that nobody follows.
+    let Ok(job) = Job::new(at, kernel, command.job) else {
+        // Nobody else can say so.
+        let news = News::NotStarted(StartError::NoMemory);
+        let slot = wait(at, me, &kernel.requests.reports, news);
+        return report::<S, _>(at, command.job, slot);
     };
-    // The host forgets the offers of a job that is over. So none of them may still be on its way.
-    for stream in stdio.iter().flatten() {
-        if !wrong!(FailsBeforeTheOpens) {
+    let mut stdio = [None, None, None];
+    let started = try_to_launch(at, kernel, command, payload, &mut stdio);
+    if let Ok(process) = &started
+        && wrong!(AsksOnlyAfter)
+    {
+        let loaded = process.loaded(at, me, Until::default());
+        check(loaded.is_ok(), "nobody kills the control thread");
+    }
+    if wrong!(WaitsForTheOpens) {
+        for stream in stdio.iter().flatten() {
             wait(at, me, &stream.channel().out, OutWant::Taken(0));
         }
     }
-    let slot = wait(at, me, &kernel.requests.reports, News::NotStarted(why));
-    report::<S, _>(at, command.job, slot)
+    Job::follow(&job, at, &stdio, started)
 }
 /// What it has opened, it leaves in `stdio`.
 fn try_to_launch<S: Sys>(
@@ -130,7 +144,7 @@ fn try_to_launch<S: Sys>(
     command: &Command,
     payload: Result<Bytes<S>, NoMemory>,
     stdio: &mut Stdio<S>,
-) -> Result<(), StartError> {
+) -> Result<Ref<Process<S>>, StartError> {
     let payload = payload?;
     open(at, kernel.requests, command.stdio, stdio)?;
     let what = Launch {
@@ -138,9 +152,8 @@ fn try_to_launch<S: Sys>(
         payload,
         stdio: stdio.clone(),
     };
-    Job::launch(at, kernel, command.job, what)
+    kernel.launch(at, what)
 }
-type Stdio<S> = [Option<Ref<Stream<S>>>; 3];
 /// The same offer twice is one stream, so what goes to both keeps its order.
 fn open<S: Sys>(
     at: &mut At<'_, Top>,
@@ -154,6 +167,7 @@ fn open<S: Sys>(
         }
         let same = offers.iter().position(|other| *other == offer);
         let same = same.and_then(|n| stdio.get(n)?.clone());
+        let same = same.filter(|_| !wrong!(SameOfferOpensTwice));
         let stream = match same {
             Some(stream) => stream,
             None => Stream::open(at, requests, offer)?,

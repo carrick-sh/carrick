@@ -364,6 +364,36 @@ impl Board {
             State::Ended(end) => Some(Ok(end)),
         })?
     }
+    /// Tells the kernel to end this program, unless it's over. As for a launch, it waits for the kernel to ask.
+    pub fn kill(&self, job: JobId) -> Result<(), Error> {
+        let asked = self.wait(|now| {
+            if now.stopping && wrong!(NoKillInTheGrace) {
+                return Some(Err(Error::Stopped));
+            }
+            // First of all: there may be no kernel any more that could ask.
+            if now.jobs.get(&job.0)?.state.is_over() && !wrong!(KillsWhatIsOver) {
+                return Some(Ok(None));
+            }
+            now.asking.take().map(|asked| Ok(Some(asked)))
+        })??;
+        if let Some(asked) = asked {
+            tell(asked, Verb::Kill, job);
+            // The kernel has done it once it asks for the next command. Before that, the program could hear that
+            // nobody reads any more, and leave because of that.
+            self.wait(|now| {
+                now.asking.as_ref()?;
+                for sink in now.offers.values().chain(now.streams.values()) {
+                    if let To::Thread(Way::Pipe(reactor, near)) = &sink.to
+                        && sink.job == job
+                    {
+                        reactor.hurry_one(near);
+                    }
+                }
+                Some(())
+            })?;
+        }
+        Ok(())
+    }
     /// Nobody will ask for this one again.
     pub fn forget(&self, job: JobId) {
         let mut now = self.now();
@@ -387,7 +417,7 @@ impl Board {
         drop(self.changed.wait_timeout_while(now, grace, |now| {
             now.over.is_none() && now.jobs.values().any(|job| !job.state.is_over())
         }));
-        let (into, reply) = self.wait(|now| {
+        let asked = self.wait(|now| {
             let asked = now.asking.take()?;
             // From the moment on in which the kernel hears of it, nobody waits for whoever reads a pipe.
             if let Some((reactor, _)) = &now.reactor {
@@ -395,20 +425,10 @@ impl Board {
             }
             Some(asked)
         })?;
-        let stop = Command {
-            verb: Verb::Stop as u32,
-            job: JobId(0),
-            personality: PersonalityName::of(b""),
-            stdio: [Offer::NONE; 3],
-            payload: 0,
-        };
         if wrong!(NoSecondGrace) {
             self.cut_lent();
         }
-        // `wants_command` has made sure that there is room.
-        if let Some(count) = into.fill([bytes_of(&stop), &[]]) {
-            reply.send(Reply { count, error: None });
-        }
+        tell(asked, Verb::Stop, JobId(0));
         let goes_on = |now: &mut Now| now.over.is_none();
         drop((self.changed).wait_timeout_while(self.now(), grace, goes_on));
         // If the kernel has halted by now, nothing is left to cut.
@@ -441,6 +461,20 @@ impl Board {
     pub fn doorbells_and_stops(&self) -> (u64, u64) {
         let now = self.now();
         (now.doorbells, now.stops)
+    }
+}
+/// A command that is only about a job, or about none.
+fn tell((into, reply): (GuestBuf, ReplyTo), verb: Verb, job: JobId) {
+    let command = Command {
+        verb: verb as u32,
+        job,
+        personality: PersonalityName::of(b""),
+        stdio: [Offer::NONE; 3],
+        payload: 0,
+    };
+    // `wants_command` has made sure that there is room.
+    if let Some(count) = into.fill([bytes_of(&command), &[]]) {
+        reply.send(Reply { count, error: None });
     }
 }
 /// A program, and where its standard output and error go.
@@ -626,6 +660,14 @@ impl Board {
                 ));
             }
         };
+        if it.state.is_over() {
+            // If it was killed, its children may still write to its pipes, and they wait again for whoever reads.
+            for sink in now.streams.values().filter(|sink| sink.job == job) {
+                if let To::Thread(Way::Pipe(_, near)) = &sink.to {
+                    near.calm();
+                }
+            }
+        }
         now.clear(job);
         self.changed.notify_all();
         Ok(TAKEN)
