@@ -1,5 +1,10 @@
 //! What can go wrong in this crate, and who notices.
 carrick_wire::mistakes! {
+    /// A look at all live objects finds one whose last `Ref` has gone, and it ends twice.
+    WalkFindsTheDead => ["carrick-ladder a_pool_knows_who_is_live" says "isn't what I have"];
+    /// Whoever walks from object to object goes on after one of another pool, on that one's list.
+    WalkFollowsAStranger => ["carrick-ladder control_a_walk_after_a_stranger"
+        says "it went on from there"];
     /// A frame that was used before is given out with what somebody wrote there.
     FrameNotZeroed => ["carrick-ladder freed_frames_are_never_read" says "a frame wasn't zeroed"];
     /// Whoever lets go of an object doesn't say what it did there, or the one that ends it doesn't look. The
@@ -20,8 +25,14 @@ carrick_wire::mistakes! {
     /// What was between an entry and the one that goes on top of it is lost.
     ATurnLosesASide => ["carrick-ladder a_map_keeps_its_order" says "a map isn't what it should be"];
     /// A page is cut into pieces for the heap, and the last one is forgotten.
-    CutLosesAPiece => ["carrick-ladder as_many_frames_after_2n_rounds"
-        says "PAGE: a piece of the heap got lost"];
+    CutLosesAPiece => [
+        "carrick-ladder as_many_frames_after_2n_rounds"
+            says "PAGE: a piece of the heap got lost",
+        "carrick-ladder two_threads_pass_a_token"
+            says "PAGE: a piece of the heap got lost"];
+    /// Whoever had a piece of the heap lets go of it, and nobody gives it back.
+    APieceIsForgotten => ["carrick-ladder nothing_is_left_after_a_program"
+        says "pieces of the heap never came back"];
     /// A long run of frames is split, and nobody has the half that was too much.
     SplitLosesAHalf => ["carrick-ladder as_many_frames_after_2n_rounds" says "PAGE: a frame got lost"];
     /// The last count on a frame goes, and nobody gives the frame back.

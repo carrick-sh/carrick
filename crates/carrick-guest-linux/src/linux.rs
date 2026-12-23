@@ -48,8 +48,15 @@ where
         let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
         let mut random = [0; 16];
         cx.kernel().random(&mut cx.at, &mut random);
+        if wrong!(HalfOfThemAreZero) {
+            random.iter_mut().skip(8).for_each(|byte| *byte = 0)
+        }
         let start = place(&cx.space, &mut cx.at, &cx.me, &payload, random)?;
         *cx.regs() = UserRegs::start(start.pc, start.sp);
+        Ok(())
+    }
+    /// Nothing of Linux's own waits yet: neither a pipe nor a timer.
+    fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         Ok(())
     }
 }

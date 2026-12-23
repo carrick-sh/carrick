@@ -84,6 +84,9 @@ impl<S: Sys> Thread<S> {
     pub fn post<H: Level>(&self, at: &mut At<'_, H>, bit: Alert) {
         self.word.post(at, bit)
     }
+    pub(crate) fn word(&self) -> &Word<S> {
+        &self.word
+    }
     pub(crate) fn seat(&self) -> &S::Seat {
         self.word.seat()
     }

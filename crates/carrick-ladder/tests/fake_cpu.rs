@@ -388,8 +388,8 @@ fn an_alarm_comes_in_time_and_once() {
         Fake::run(setup(1), |_, _, _| {
             let pending = &FakeCpu::cpu().pending;
             let soon = || after(Duration::from_millis(1));
-            let nothing_comes = |what: &str| {
-                let end = after(Duration::from_millis(5));
+            let nothing_comes = |within: Duration, what: &str| {
+                let end = after(within);
                 while FakeCpu::now() < end {
                     thread::yield_now()
                 }
@@ -408,15 +408,27 @@ fn an_alarm_comes_in_time_and_once() {
                 let most_of_it = Duration::from_micros(900);
                 assert!(began.elapsed() > most_of_it, "a second has fewer ticks");
                 assert_eq!(pending.swap(0, SeqCst), CpuHead::ALARM);
-                nothing_comes("it came twice");
+                nothing_comes(Duration::from_millis(5), "it came twice");
             }
             let in_an_hour = after(Duration::from_secs(3600));
-            for new in [Some(in_an_hour), None] {
-                FakeCpu::alarm(Some(soon()));
-                FakeCpu::alarm(new);
-                // On a busy machine the old one may have come before the new one took its place.
-                pending.swap(0, SeqCst);
-                nothing_comes("the old alarm came");
+            // Many times, because the clock's own thread may come so late that nobody sees the old alarm any more.
+            for new in [Some(in_an_hour), None].repeat(10) {
+                let mut far = Duration::from_millis(1);
+                loop {
+                    let old = after(far);
+                    FakeCpu::alarm(Some(old));
+                    FakeCpu::alarm(new);
+                    if pending.swap(0, SeqCst) == 0 {
+                        break;
+                    }
+                    // On a busy machine the old one may have come before the new one took its place. Then nobody
+                    // could tell which one it was, so we set both again. But its time must have come.
+                    assert!(FakeCpu::now() >= old, "an alarm came before its time");
+                    // Under Miri each step takes time, and a millisecond is never enough for both.
+                    far *= 2
+                }
+                // The old one would have come by then.
+                nothing_comes(far + Duration::from_millis(4), "the old alarm came");
             }
         });
     })

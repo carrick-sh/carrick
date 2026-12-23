@@ -1,0 +1,471 @@
+//! The whole kernel on the fake CPU: its scheduler, its clocks and its idle check, with real threads.
+use carrick_arch::{Arch, CpuId, Frame, HaltCode, PAGE, Ticks};
+use carrick_kernel::{
+    AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kill, Kinds, LastOut, Launch, Personality, Process,
+    ProcessRole, Real, Roles, StallReport, ThreadRole, Trouble, run_with,
+};
+use carrick_ladder::{
+    alone::alone,
+    fake_cpu::{FakeCpu, Setup},
+    meeting::Meeting,
+};
+use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, as_dyn};
+use carrick_sync::{Alerts, At, Current, Drain, Ended, Gate, ObjectL, State, Top, Until};
+use carrick_wire::{
+    Atomics, BootRecord, Count, CrashRecord, End, How, PersonalityName, StartError, TraceRing,
+};
+use std::{
+    hint::spin_loop,
+    sync::{
+        OnceLock,
+        atomic::{
+            AtomicBool, AtomicU32, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
+    },
+    thread,
+};
+
+type Machine = Real<FakeCpu>;
+const NAME: PersonalityName = PersonalityName::of(b"hosted");
+
+/// What one test has its programs do, and what it looks at while all CPUs are idle.
+struct Test {
+    /// On the machine's first thread.
+    first: fn(&mut Row<'_, '_, '_>),
+    /// On a program's own thread, until it says why it never became a program. The payload is its number.
+    program: fn(&mut Cx<'_, Machine>, u8) -> StartError,
+    audit: fn(),
+}
+static TEST: OnceLock<Test> = OnceLock::new();
+fn test() -> &'static Test {
+    TEST.get().expect("each test begins with `runs`")
+}
+/// The first thread has come to its end.
+static OVER: AtomicBool = AtomicBool::new(false);
+
+struct Row<'a, 'b, 'c> {
+    at: &'a mut At<'b, Top>,
+    me: &'a Current<'c, Machine>,
+    kernel: &'static Kernel<Machine>,
+}
+impl Row<'_, '_, '_> {
+    fn launch(&mut self, number: u8) -> Ref<Process<Machine>> {
+        let what = Launch {
+            personality: NAME,
+            payload: Bytes::new(self.at, &[number]).expect("room"),
+            stdio: [None, None, None],
+        };
+        self.kernel.launch(self.at, what).expect("a program")
+    }
+    fn end_of(&mut self, process: &Process<Machine>) -> End {
+        let end = process.closed(self.at, self.me, Until::default());
+        end.expect("nobody kills the first thread")
+    }
+}
+
+/// Runs the kernel with these on two CPUs, until its first thread is done and nobody has anything to do.
+fn runs(name: &str, it: Test) {
+    alone(name, || {
+        assert!(TEST.set(it).is_ok(), "one test in a process");
+        let setup = Setup {
+            cpus: 2,
+            ram: 16 << 20,
+            drain: |_| unreachable!("the kernel has its own"),
+        };
+        let (code, _) = FakeCpu::boot(setup, |record, cpu| {
+            RECORD.get_or_init(|| record);
+            run_with::<FakeCpu>(record, cpu, add, first, quiet)
+        });
+        assert_eq!(code, HaltCode::DONE, "{}", last_words());
+    })
+}
+/// What any CPU has left in its crash record.
+fn last_words() -> String {
+    let mut said = String::new();
+    for one in each_cpus::<CrashRecord>(|record| record.crash) {
+        let text = one.text.iter().take(one.text_len.load(Acquire) as usize);
+        said.extend(text.map(|byte| char::from(byte.load(Relaxed))))
+    }
+    said
+}
+fn add(kinds: &mut Kinds<Machine>, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
+    kinds.add(
+        at,
+        Hosted {
+            threads: Pool::new::<Machine>(),
+            processes: Pool::new::<Machine>(),
+        },
+    )
+}
+fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kernel<Machine>) {
+    (test().first)(&mut Row { at, me, kernel });
+    OVER.store(true, Release)
+}
+fn quiet(_: &mut AllIdle<'_, Machine>) {
+    assert!(
+        OVER.load(Acquire),
+        "every thread sleeps, and the test isn't over"
+    );
+    for (what, made, gone) in [
+        ("frames", Count::FrameOut, Count::FrameBack),
+        ("pieces of the heap", Count::PieceOut, Count::PieceBack),
+        ("kernel stacks", Count::StackOut, Count::StackBack),
+    ] {
+        let left = total(made) - total(gone);
+        assert!(left == 0, "{left} {what} never came back");
+    }
+}
+static RECORD: OnceLock<&'static BootRecord> = OnceLock::new();
+/// One for each CPU, and `at` is where the loader put the first.
+fn each_cpus<T: Atomics + 'static>(at: fn(&BootRecord) -> u64) -> impl Iterator<Item = &'static T> {
+    let record = RECORD.get().expect("the machine has started");
+    let all = FakeCpu::window(Frame(at(record) / PAGE as u64)).cast::<T>();
+    // SAFETY: the loader made one for each CPU, on whole pages, and all their uses are atomic.
+    (0..record.cpus as usize).map(move |cpu| unsafe { all.add(cpu).as_ref() })
+}
+/// Over all CPUs.
+fn total(what: Count) -> u64 {
+    let rings = each_cpus::<TraceRing>(|record| record.trace);
+    rings
+        .map(|ring| ring.counts[what as usize].load(Relaxed))
+        .sum()
+}
+
+/// Its programs do everything while they load.
+struct Hosted {
+    threads: Pool<Role>,
+    processes: Pool<Role>,
+}
+impl Personality<Machine> for Hosted {
+    fn name(&self) -> PersonalityName {
+        NAME
+    }
+    fn admit(
+        &'static self,
+        at: &mut At<'_, Top>,
+        _: &Launch<Machine>,
+    ) -> Result<Roles<Machine>, StartError> {
+        let process = Ref::new(at, &self.processes, Role)?;
+        let thread = Ref::new(at, &self.threads, Role)?;
+        Ok(Roles {
+            process: as_dyn!(process, dyn ProcessRole<Machine>),
+            thread: as_dyn!(thread, dyn ThreadRole<Machine>),
+        })
+    }
+    fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
+        Err((test().program)(cx, what.payload[0]))
+    }
+    fn audit(&self, _: &mut AllIdle<'_, Machine>) -> Result<(), Finding> {
+        (test().audit)();
+        Ok(())
+    }
+}
+struct Role;
+impl Pooled for Role {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl ThreadRole<Machine> for Role {
+    fn syscall(&self, _: &mut Cx<'_, Machine>, _: u16) {
+        unreachable!("no program ever loads")
+    }
+    fn trouble(&self, _: &mut Cx<'_, Machine>, _: Trouble) {
+        unreachable!("no program ever loads")
+    }
+    fn attention(&self, _: &mut Cx<'_, Machine>, _: Alerts) {
+        unreachable!("nobody posts one")
+    }
+    fn ending(&self, _: &mut Exiting<'_, Machine>) {}
+}
+impl ProcessRole<Machine> for Role {
+    fn ending(&self, _: &mut LastOut<'_, Machine>, _: End) {}
+    fn ask(&self, _: &mut At<'_, Top>, _: Ask) {}
+    fn oom_weight(&self) -> u8 {
+        1
+    }
+    fn audit(&self, _: &mut AllIdle<'_, Machine>) -> Result<(), Finding> {
+        Ok(())
+    }
+    fn describe(&self, _: &mut StallReport) {}
+}
+
+struct Never;
+impl State for Never {
+    type Want = ();
+    type Got = ();
+    const NAME: &'static str = "something that never comes";
+    fn ready(&self, _: &()) -> bool {
+        false
+    }
+    fn take(&mut self, _: &()) {}
+}
+fn sleep_until(at: &mut At<'_, Top>, me: &Current<'_, Machine>, when: u64) {
+    let never = Gate::<Never, ObjectL, Machine>::new(Never);
+    let until = Until {
+        deadline: Some(Ticks(when)),
+        accept: Alerts::NONE,
+    };
+    assert!(matches!(
+        never.wait(at, me, (), until),
+        Err(Ended::TimedOut)
+    ));
+}
+
+/// Whose turn it is to pass it on.
+struct Token(u8);
+impl State for Token {
+    type Want = u8;
+    type Got = ();
+    const NAME: &'static str = "the token";
+    fn ready(&self, who: &u8) -> bool {
+        self.0 == *who
+    }
+    fn take(&mut self, who: &u8) {
+        self.0 = 1 - who
+    }
+}
+fn token() -> &'static Gate<Token, ObjectL, Machine> {
+    static TOKEN: OnceLock<Gate<Token, ObjectL, Machine>> = OnceLock::new();
+    TOKEN.get_or_init(|| Gate::new(Token(0)))
+}
+
+/// Two threads take turns, on whichever CPU is free. Under Miri a thread's registers are plain memory, so a CPU
+/// that goes on with one too early is a data race.
+#[test]
+fn a_thread_is_whole_on_the_next_cpu() {
+    const TURNS: usize = if cfg!(miri) { 4 } else { 20_000 };
+    static BEEN_ON: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+    let it = Test {
+        first: |row| {
+            let all = [0, 1].map(|n| row.launch(n));
+            all.iter().for_each(|process| _ = row.end_of(process));
+            let been = BEEN_ON.each_ref().map(|cpus| cpus.load(Relaxed));
+            println!("the threads were on CPUs {been:?}, a bit for each");
+        },
+        program: |cx, who| {
+            for turn in 0..TURNS {
+                let mine = [turn, usize::from(who)];
+                let got = token().wait(&mut cx.at, &cx.me, who, Until::default());
+                got.expect("nobody kills it");
+                assert_eq!(mine, [turn, usize::from(who)], "a thread isn't whole");
+                BEEN_ON[usize::from(who)].fetch_or(1 << FakeCpu::cpu().id.0, Relaxed);
+            }
+            StartError::BadProgram
+        },
+        audit: || {},
+    };
+    runs("a_thread_is_whole_on_the_next_cpu", it)
+}
+
+/// Both CPUs sleep until the same moment, and whichever went to sleep last looks at everything just then.
+#[test]
+fn a_cpu_that_wakes_waits_for_the_one_that_looks() {
+    const ROUNDS: u32 = if cfg!(miri) { 3 } else { 100 };
+    const SOON: u64 = if cfg!(miri) { 20_000_000 } else { 300_000 };
+    static WAKES: AtomicU64 = AtomicU64::new(0);
+    static LOOKING: AtomicBool = AtomicBool::new(false);
+    static MET: AtomicU32 = AtomicU32::new(0);
+    fn sleep_together(at: &mut At<'_, Top>, me: &Current<'_, Machine>, sets_the_time: bool) {
+        meet(at, me);
+        if sets_the_time {
+            WAKES.store(FakeCpu::now().0 + SOON, Relaxed)
+        }
+        meet(at, me);
+        sleep_until(at, me, WAKES.load(Relaxed));
+        assert!(!LOOKING.load(Acquire), "{STAYS}")
+    }
+    let it = Test {
+        first: |row| {
+            let other = row.launch(0);
+            (0..ROUNDS).for_each(|_| sleep_together(row.at, row.me, true));
+            row.end_of(&other);
+            let met = MET.load(Relaxed);
+            println!("both alarms rang during the check {met} times of {ROUNDS}");
+            assert!(met > ROUNDS / 2, "they met only {met} times");
+        },
+        program: |cx, _| {
+            (0..ROUNDS).for_each(|_| sleep_together(&mut cx.at, &cx.me, false));
+            StartError::BadProgram
+        },
+        audit: || {
+            let wakes = WAKES.load(Relaxed);
+            if FakeCpu::now().0 < wakes {
+                LOOKING.store(true, Release);
+                while FakeCpu::now().0 < wakes + SOON {
+                    thread::yield_now()
+                }
+                MET.fetch_add(1, Relaxed);
+                LOOKING.store(false, Release)
+            }
+        },
+    };
+    runs("a_cpu_that_wakes_waits_for_the_one_that_looks", it)
+}
+const STAYS: &str = "a CPU has left, and another one looks at everything";
+
+/// One CPU's alarm rings, and just then the other one goes to sleep, as the last. The first has woken, but hasn't
+/// said so. It may have seen that nobody looks at anything yet. So it has to look again when it says so.
+///
+/// **This proves the rule only with the planted mistake,** which waits between the two looks until a check has begun.
+/// Nothing holds a CPU up there otherwise. If somebody really takes the second look away, that goes unnoticed about
+/// every other time. And how often a check begins just as a CPU wakes is up to the host, so this only prints it.
+///
+/// Not for Miri: there they never met in the few rounds that it has time for.
+#[test]
+fn a_cpu_wakes_just_as_the_last_one_goes_to_sleep() {
+    /// Half of them are for a CPU that takes long to say so.
+    const ROUNDS: u32 = 200;
+    const SOON: u64 = FakeCpu::HZ / 10_000;
+    static MET: AtomicU32 = AtomicU32::new(0);
+    /// Which CPU the program sleeps on, and until when.
+    static SLEEPS_ON: AtomicU32 = AtomicU32::new(0);
+    static WAKES: AtomicU64 = AtomicU64::new(0);
+    static LOOKING: AtomicBool = AtomicBool::new(false);
+    fn has_woken() -> bool {
+        FakeCpu::now().0 >= WAKES.load(Relaxed) && !FakeCpu::sleeps(CpuId(SLEEPS_ON.load(Relaxed)))
+    }
+    let it = Test {
+        first: |row| {
+            let other = row.launch(0);
+            for round in 0..ROUNDS {
+                meet(row.at, row.me);
+                meet(row.at, row.me);
+                // By turns, as soon as the other CPU has woken, and at any moment up to 0.2 ms after its alarm.
+                let sleeps_at =
+                    WAKES.load(Relaxed) + u64::from(round / 2 % 100) * FakeCpu::HZ / 500_000;
+                while if round % 2 == 0 {
+                    !has_woken()
+                } else {
+                    FakeCpu::now().0 < sleeps_at
+                } {
+                    thread::yield_now()
+                }
+                let got = token().wait(row.at, row.me, 1, Until::default());
+                got.expect("nobody kills it")
+            }
+            row.end_of(&other);
+            let met = MET.load(Relaxed);
+            println!("a check began {met} times of {ROUNDS} just as a CPU woke");
+        },
+        program: |cx, _| {
+            for _ in 0..ROUNDS {
+                meet(&mut cx.at, &cx.me);
+                SLEEPS_ON.store(FakeCpu::cpu().id.0, Relaxed);
+                WAKES.store(FakeCpu::now().0 + SOON, Relaxed);
+                meet(&mut cx.at, &cx.me);
+                sleep_until(&mut cx.at, &cx.me, WAKES.load(Relaxed));
+                assert!(!LOOKING.load(Acquire), "{STAYS}");
+                let got = token().wait(&mut cx.at, &cx.me, 0, Until::default());
+                got.expect("nobody kills it")
+            }
+            StartError::BadProgram
+        },
+        audit: || {
+            if has_woken() {
+                LOOKING.store(true, Release);
+                MET.fetch_add(1, Relaxed);
+                // Long enough for the other CPU to go on.
+                let ends = FakeCpu::now().0 + FakeCpu::HZ / 2_000;
+                while FakeCpu::now().0 < ends {
+                    thread::yield_now()
+                }
+                LOOKING.store(false, Release)
+            }
+        },
+    };
+    runs("a_cpu_wakes_just_as_the_last_one_goes_to_sleep", it)
+}
+
+/// A thread kills a program that is just about to end by itself. Whoever comes first, it ends once, and `quiet`
+/// sees that nothing is left of it.
+///
+/// By turns, the kill comes first, then the program's own end, and then nobody knows.
+#[test]
+fn a_kill_meets_a_programs_own_end() {
+    const ROUNDS: u32 = if cfg!(miri) { 6 } else { 3_000 };
+    const KILLED: End = End {
+        how: How::Killed,
+        code: 0,
+    };
+    const ITS_OWN: End = End {
+        how: How::OutOfMemory,
+        code: 0,
+    };
+    /// Which round the program is in, and up to which one it has been killed.
+    static ROUND: AtomicU32 = AtomicU32::new(0);
+    static KILLED_IN: AtomicU32 = AtomicU32::new(0);
+    /// Each side is late by turns, by less and less.
+    static LATE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+    fn late(who: usize) {
+        (0..LATE[who].load(Relaxed)).for_each(|_| spin_loop())
+    }
+    let it = Test {
+        first: |row| {
+            let mut ends = [0, 0];
+            for n in 1..=ROUNDS {
+                ROUND.store(n, Relaxed);
+                let less = (ROUNDS - n) * 3_000 / ROUNDS;
+                LATE[n as usize % 2].store(less, Relaxed);
+                LATE[1 - n as usize % 2].store(0, Relaxed);
+                let process = row.launch(0);
+                if n % 3 == 1 {
+                    assert_eq!(row.end_of(&process), ITS_OWN)
+                } else {
+                    meet(row.at, row.me);
+                    late(0)
+                }
+                process.end(row.at, Kill::Asked);
+                KILLED_IN.store(n, Release);
+                let end = row.end_of(&process);
+                match n % 3 {
+                    0 => assert_eq!(end, KILLED, "the first one to end it hasn't won"),
+                    1 => assert_eq!(end, ITS_OWN, "it has ended twice"),
+                    _ if end == KILLED => ends[0] += 1,
+                    _ if end == ITS_OWN => ends[1] += 1,
+                    _ => panic!("nobody ends it like that: {end:?}"),
+                }
+            }
+            println!(
+                "when nobody knew, the kill came first {} times, and last {}",
+                ends[0], ends[1]
+            );
+        },
+        program: |cx, _| {
+            let n = ROUND.load(Relaxed);
+            match n % 3 {
+                0 => {
+                    meet(&mut cx.at, &cx.me);
+                    while KILLED_IN.load(Acquire) != n {
+                        thread::yield_now()
+                    }
+                }
+                1 => {}
+                _ => {
+                    meet(&mut cx.at, &cx.me);
+                    late(1)
+                }
+            }
+            StartError::NoMemory
+        },
+        audit: || {},
+    };
+    runs("a_kill_meets_a_programs_own_end", it)
+}
+
+/// Returns when both threads are here, so each has a CPU.
+fn meet(at: &mut At<'_, Top>, me: &Current<'_, Machine>) {
+    static HERE: Meeting = Meeting::new();
+    /// 0.1 ms. Miri has a clock of its own, on which a thread needs that long for a few steps.
+    const MOMENT: u64 = FakeCpu::HZ / if cfg!(miri) { 10 } else { 10_000 };
+    loop {
+        let leaves = FakeCpu::now().0 + MOMENT;
+        let stays = || {
+            thread::yield_now();
+            FakeCpu::now().0 < leaves
+        };
+        if HERE.come(2, stays) {
+            return;
+        }
+        sleep_until(at, me, FakeCpu::now().0 + MOMENT)
+    }
+}

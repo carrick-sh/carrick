@@ -89,7 +89,7 @@ impl<S: Sys> Memory<S> {
         at: &mut At<'_, H>,
         v: T,
     ) -> Result<&'static T, NoMemory> {
-        let place = ManuallyDrop::new(Room::<S>::new(at, Layout::new::<T>())?).at();
+        let place = Room::<S>::new(at, Layout::new::<T>())?.keep();
         let place = place.cast::<T>();
         // SAFETY: new memory of the right size, which nobody ever gives back.
         unsafe {
@@ -108,7 +108,7 @@ impl<S: Sys> Memory<S> {
         n: usize,
     ) -> Result<&'static [T], NoMemory> {
         let what = Layout::array::<T>(n).map_err(|_| NoMemory)?;
-        let place = ManuallyDrop::new(Room::<S>::new(at, what)?).at();
+        let place = Room::<S>::new(at, what)?.keep();
         // SAFETY: as above. Whatever bytes an `Atomics` has are a value, and so are zeros.
         unsafe {
             place.write_bytes(0, what.size());

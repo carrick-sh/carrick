@@ -18,4 +18,7 @@ carrick_wire::mistakes! {
     /// A program makes a call that we don't have, and nobody hears of that.
     UnknownCallNotCounted => ["carrick-ladder on_carrick::an_unknown_call_is_counted"
         says "unknown calls were counted"];
+    /// Half of a program's 16 random bytes are always zero.
+    HalfOfThemAreZero => ["carrick-ladder on_carrick::every_program_gets_random_bytes_of_its_own"
+        says "in every program"];
 }

@@ -9,6 +9,7 @@ pub mod fake_cpu;
 #[cfg(not(target_os = "none"))]
 pub mod hosted;
 pub mod kernels;
+pub mod meeting;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 #[cfg(not(target_os = "none"))]

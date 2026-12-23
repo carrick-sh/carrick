@@ -143,11 +143,11 @@ fn a_program_that_must_fail_fails() {
 fn count(counts: &Counts, what: Count) -> u64 {
     counts.kernel[what as usize]
 }
-/// How many frames, objects and kernel stacks are still out in the end.
+/// How many frames, pieces of the heap and kernel stacks are still out in the end.
 fn left(counts: &Counts) -> [u64; 3] {
     [
         (Count::FrameOut, Count::FrameBack),
-        (Count::ObjectMade, Count::ObjectEnded),
+        (Count::PieceOut, Count::PieceBack),
         (Count::StackOut, Count::StackBack),
     ]
     .map(|(out, back)| count(counts, out) - count(counts, back))
@@ -167,15 +167,6 @@ fn says_hello(machine: &Machine) {
     assert_eq!(output.stdout.bytes, b"hello from carrick\n");
     assert_eq!(output.stderr.bytes, b"hello stderr\n");
     assert_eq!(output.end.code, 7);
-}
-/// How many parts this program has in memory.
-fn parts(program: &str) -> u64 {
-    let spec = programs::all().find(|spec| spec.name == program);
-    let host = programs::TargetArch::host().expect("one of our two CPUs");
-    let file = programs::committed_bytes(spec.expect("one of ours"), host).expect("its file");
-    let elf = Elf::parse(&file, OURS).expect("a program");
-    let parts = elf.segments().filter(|part| part.kind == SegmentKind::LOAD);
-    parts.count() as u64
 }
 /// A machine's whole life with this one program in it, which ends well.
 fn life(cpus: u32, program: &str, args: &[&str]) -> Counts {
@@ -204,34 +195,52 @@ fn hello_makes_exactly_these_requests() {
         }
     })
 }
-/// Ten million calls, and the machine has done nothing that it doesn't do for a program without any.
+/// Ten million calls, and the machine has done nothing that it doesn't do for the same program without them.
 #[test]
 fn a_call_that_does_nothing_costs_nothing() {
     alone(|| {
-        let mut calls = life(1, "calls", &[]);
-        let nothing = life(1, "asks", &[]);
+        let life = |file| {
+            let machine = machine(1);
+            let running = machine.run(launch_file(file, "calls", &[]));
+            assert_eq!(ends_well(running.expect("a launch")).end.code, 0);
+            stop(machine)
+        };
+        let host = programs::TargetArch::host().expect("one of our two CPUs");
+        let mut file = programs::committed_bytes(listed("calls"), host).expect("its file");
+        let mut calls = life(file.clone());
+        only_exit(&mut file);
+        let nothing = life(file);
         let all = 10_000_000;
         for what in [Count::Call, Count::UnknownCall] {
             let more = count(&calls, what) - count(&nothing, what);
             assert_eq!(more, all, "{what:?}");
             calls.kernel[what as usize] -= all;
         }
-        // The other one is a bigger program. Each of its parts is an object, and it has more frames.
-        for what in [Count::ObjectMade, Count::ObjectEnded] {
-            calls.kernel[what as usize] += parts("asks") - parts("calls")
-        }
-        for what in [Count::FrameOut, Count::FrameBack] {
-            let its = count(&nothing, what);
-            assert!(count(&calls, what) <= its, "{what:?}: {calls:?}");
-            calls.kernel[what as usize] = its
-        }
         assert_eq!(calls.kernel, nothing.kernel);
         let trips = |counts: &Counts| (counts.doorbells, counts.stops);
         assert_eq!(trips(&calls), trips(&nothing));
     })
 }
-/// Each has given back all that is counted. The heap isn't, so the machine is a small one: a page of it for each
-/// program would be four times as much as there is.
+/// The program ends with 0 as soon as it begins. All else in its file stays, so it needs as much of the kernel.
+fn only_exit(file: &mut [u8]) {
+    // `exit_group(0)`, for x86-64: xor edi, edi; mov eax, 231; syscall. For arm64: mov x0, #0; mov x8, #94; svc #0.
+    let code: &[u8] = if cfg!(target_arch = "x86_64") {
+        b"\x31\xff\xb8\xe7\0\0\0\x0f\x05"
+    } else {
+        b"\0\0\x80\xd2\xc8\x0b\x80\xd2\x01\0\0\xd4"
+    };
+    let elf = Elf::parse(file, OURS).expect("a program");
+    let entry = elf.header().entry.0;
+    let begins = |part: &Segment| {
+        let its = part.address.0..part.address.0 + part.file_len;
+        part.kind == SegmentKind::LOAD && its.contains(&entry)
+    };
+    let part = elf.segments().find(begins).expect("it begins somewhere");
+    let at = (part.offset.0 + entry - part.address.0) as usize;
+    file[at..][..code.len()].copy_from_slice(code);
+}
+/// Each has given back all that is counted. The heap's own pages aren't, so the machine is a small one: a page of it for
+/// each program would be four times as much as there is.
 #[test]
 fn nothing_is_left_after_two_thousand_programs() {
     alone(|| {
@@ -243,8 +252,8 @@ fn nothing_is_left_after_two_thousand_programs() {
             }
             left(&stop(machine))
         };
-        assert_eq!(after(1_000), [0; 3], "frames, objects and kernel stacks");
-        assert_eq!(after(2_000), [0; 3], "frames, objects and kernel stacks");
+        assert_eq!(after(1_000), [0; 3], "frames, pieces and stacks");
+        assert_eq!(after(2_000), [0; 3], "frames, pieces and stacks");
     })
 }
 /// A short `write` while nothing is on its way costs one request and one trip, and not once more.

@@ -20,8 +20,8 @@ fn the_host_finds_each_count() {
         Count::Flush,
         Count::FrameOut,
         Count::FrameBack,
-        Count::ObjectMade,
-        Count::ObjectEnded,
+        Count::PieceOut,
+        Count::PieceBack,
         Count::StackOut,
         Count::StackBack,
     ];

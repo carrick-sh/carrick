@@ -1,0 +1,2 @@
+#!/bin/sh
+touch "$FAKE_TARGET_MARKER"
