@@ -53,6 +53,16 @@ impl Host {
     /// Where a thread is that is about to leave its CPU, and has said already what it waits for. It has no locks
     /// there either.
     pub const LEAVES: u64 = Host::NEW_STACK + 1;
+    /// The same for a CPU that is about to wake another one, and this for each CPU.
+    pub(super) const WAKES: u64 = Host::NEW_STACK + 2;
+    /// From now on this CPU stops when it's about to wake another one. That one is still asleep then. If a thread has
+    /// just been woken under a spinlock, the lock is open again.
+    pub fn hold_waker(&mut self, cpu: CpuId) {
+        self.hold(Host::WAKES + u64::from(cpu.0))
+    }
+    pub fn let_go_waker(&mut self, cpu: CpuId) {
+        self.let_go(Host::WAKES + u64::from(cpu.0))
+    }
     /// Whoever comes to `at` in its program's memory stops there, before it has read or written anything of that
     /// page, and goes on after [`let_go`](Host::let_go). So a test can have two CPUs meet in the middle of a copy.
     pub fn hold(&mut self, at: u64) {

@@ -125,7 +125,7 @@ macro_rules! mistakes {
         $($($crate::mistakes!(@known $cpu);)?)+
         /// What [`wrong!`]($crate::wrong!) may name in this crate.
         #[cfg(carrick_planted)]
-        #[derive(Clone, Copy, Debug)]
+        #[derive(Clone, Copy)]
         pub enum Mistake { $($(#[$about])* $name),+ }
         #[cfg(carrick_planted)]
         impl Mistake {
