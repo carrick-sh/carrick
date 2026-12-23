@@ -32,9 +32,15 @@ fn a_big_space_is_written_again() {
          and shared with nobody any more {last}"
     );
 }
+/// Only an Arm CPU may refuse a page that its program has just heard of. So a Mac tries that far more often.
 #[test]
 fn a_page_mapped_just_now() {
-    let end = passes("a_page_mapped_just_now", 1_000_000);
+    let rounds = if cfg!(target_arch = "aarch64") {
+        1_000_000
+    } else {
+        5_000
+    };
+    let end = passes("a_page_mapped_just_now", rounds);
     let [refused, ..] = end.out;
-    println!("a CPU refused a page that was there already, in {refused} of 1,000,000 rounds");
+    println!("a CPU refused a page that was there already, in {refused} of {rounds} rounds");
 }
