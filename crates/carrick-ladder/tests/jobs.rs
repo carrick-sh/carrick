@@ -1001,12 +1001,19 @@ impl Crowd {
             back: 1,
             times: 5_000,
         };
-        let code = match self.dice.below(6) {
+        let fork = Step::Call([FORK, 0, 0]);
+        let code = match self.dice.below(9) {
             0 => STUCK.to_vec(),
             // It hears that no child can start, if the machine is to stop just then.
             1 => code(&[SLEEP, LEAVE]),
             2 => code(&[Step::Load(WAIT), compute, LEAVE]),
             3 => code(&[STUCK_CHILD, LEAVE]),
+            // Eight of them, and all end with the first.
+            4 => code(&[fork, fork, fork, Step::Load(WAIT), compute, LEAVE]),
+            // 32 of them, and the first may leave while others still fork.
+            5 => code(&[fork, Step::Repeat { back: 1, times: 4 }, LEAVE]),
+            // Four, and each waits for ever, for a child of its own.
+            6 => code(&[fork, fork, SLEEP]),
             _ => {
                 lines = [1 + self.dice.below(300), self.dice.below(3) * 100].map(|n| n as u64);
                 writers(lines[0], lines[1])
