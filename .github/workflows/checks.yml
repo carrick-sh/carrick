@@ -120,3 +120,4 @@ jobs:
       - run: rustup toolchain install --no-self-update
       - run: cargo test --locked -p carrick-ladder --test native -- --nocapture
       - run: cargo test --locked -p carrick-linux-abi -- --nocapture
+      - run: cargo test --locked -p carrick-ladder --test linux -- --nocapture
