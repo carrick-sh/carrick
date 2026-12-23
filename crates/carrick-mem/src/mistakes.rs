@@ -27,7 +27,7 @@ carrick_wire::mistakes! {
     ADropEndsItAtOnce => ["carrick-ladder a_ref_dropped_under_a_lock" says "it ended under the lock"];
     /// An entry of a map doesn't look again at what is below it, once that has changed.
     AnEntryForgetsWhatIsBelow => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
-        says "not the lowest gap"];
+        says "a map's entry is wrong about what is below it"];
     /// Both parts of a mapping that was cut have the pages of the first.
     BothPartsBeginAtTheFirst => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
         says "is another one after step"];

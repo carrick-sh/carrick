@@ -220,14 +220,17 @@ impl<K, V, S: Sys, A: About<K, V>> Entry<K, V, S, A> {
             Side::Right => &mut self.right,
         }
     }
-    /// After one of its sides has changed.
+    /// After something in it or below it has changed.
     fn look_below(&mut self) {
         self.height = height(&self.left).max(height(&self.right)) + 1;
+        if !wrong!(AnEntryForgetsWhatIsBelow) {
+            self.about = self.about_now()
+        }
+    }
+    fn about_now(&self) -> A {
         let about = |tree: &Tree<K, V, S, A>| tree.as_ref().map(|entry| entry.about);
         let (left, right) = (about(&self.left), about(&self.right));
-        if !wrong!(AnEntryForgetsWhatIsBelow) {
-            self.about = A::new(&self.key, &self.value, left.as_ref(), right.as_ref())
-        }
+        A::new(&self.key, &self.value, left.as_ref(), right.as_ref())
     }
 }
 
@@ -287,23 +290,27 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
     }
     /// Can't fail. Returns what was there.
     pub fn insert(&mut self, room: Vacant<K, V, S, A>, key: K, v: V) -> Option<V> {
-        let way = self.way_to(&key);
-        let place = way.follow(&mut self.top);
-        if let Some(entry) = place {
-            return Some(mem::replace(&mut entry.value, v));
-        }
-        let new = Entry {
-            about: A::new(&key, &v, None, None),
-            key,
-            value: v,
-            height: 1,
-            left: None,
-            right: None,
-        };
-        *place = Some(Own::new(room.memory, new));
+        let mut way = self.way_to(&key);
         let changed = way.turns;
+        let place = way.follow(&mut self.top);
+        let old = if let Some(entry) = place {
+            // The entry itself is to be looked at, too.
+            way.turn(Side::Left);
+            Some(mem::replace(&mut entry.value, v))
+        } else {
+            let new = Entry {
+                about: A::new(&key, &v, None, None),
+                key,
+                value: v,
+                height: 1,
+                left: None,
+                right: None,
+            };
+            *place = Some(Own::new(room.memory, new));
+            None
+        };
         self.level_above(way, changed);
-        None
+        old
     }
     pub fn get(&self, key: &K) -> Option<&V> {
         let mut place = &self.top;
@@ -316,7 +323,8 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
         }
         None
     }
-    /// Whoever changes it leaves alone what an `A` is made of.
+    /// Whoever changes it leaves alone what an `A` is made of. A checked build looks at that on the next way
+    /// down.
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         let way = self.way_to(key);
         Some(&mut way.follow(&mut self.top).as_mut()?.value)
@@ -395,6 +403,8 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
                 let (left, right) = (height(&entry.left), height(&entry.right));
                 let level = left.abs_diff(right) <= 1 && entry.height == left.max(right) + 1;
                 check(level, "a map isn't level");
+                let knows = entry.about == entry.about_now();
+                check(knows, "a map's entry is wrong about what is below it");
             }
             let side = match key.cmp(&entry.key) {
                 Ordering::Less => Side::Left,

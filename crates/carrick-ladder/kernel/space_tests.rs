@@ -790,8 +790,8 @@ pub fn more_than_64_pages_go_in_turns(cx: &mut Cx) {
         cx.round_done()
     }
 }
-/// Two spaces have other pages at the same place, and one after the other gets a new space's. All of them have
-/// the same id today.
+/// Two spaces have other pages at the same place, and one after the other gets a new space's. On real CPUs all of
+/// them have the same id today.
 pub fn ids_are_reused_safely(cx: &mut Cx) {
     let here = va(1 << 21);
     let new = |cx: &mut Cx, mark: u32| {
