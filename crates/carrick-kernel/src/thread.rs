@@ -198,7 +198,8 @@ impl<'a, S: Sys> Cx<'a, S> {
     pub fn regs(&mut self) -> &mut <S::A as Arch>::Regs {
         self.regs
     }
-    /// Only a process sets its own code. The thread ends when it next leaves the kernel.
+    /// Only a process sets its own code. The thread ends when it next leaves the kernel. It has been killed from
+    /// now on, so until then each wait that a kill can end does so with [`Killed`], in this call too.
     pub fn end_process(&mut self, end: End) {
         self.program.process.ends_itself(&mut self.at, end)
     }
@@ -226,13 +227,14 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// the thread something after that look ends the program's turn before it begins.
     fn may_go_on(&mut self) -> bool {
         loop {
-            // A call or a fault may have let an object go. If it has set a time, `enter_user` is back at
-            // once, and `catch_up` sees to that.
+            let early = wrong!(LooksBeforeItDrains).then(|| self.me.word().alive());
+            // A call or a fault may have let an object go, and that one may end this very program. If it has set a
+            // time, `enter_user` is back at once, and `catch_up` sees to that.
             if !wrong!(CallsErrandsWait) {
                 drain_here::<S>(&mut self.at.lend())
             }
             let word = self.me.word();
-            if word.alive().is_err() {
+            if early.unwrap_or_else(|| word.alive()).is_err() {
                 return false;
             }
             let alerts = word.take_attention();

@@ -188,7 +188,7 @@ unsafe impl<A: Arch> Platform for Real<A> {
         unsafe { ready::<A>(must(NonNull::new(seat.cast_mut()), "nobody's seat"), at) }
     }
     fn nudge(seat: &Seat) {
-        let cpu = CpuId(seat.cpu.to_interrupt());
+        let cpu = seat.cpu.to_interrupt();
         // On our own CPU no program runs just now. Whoever goes on to one here looks at its word first.
         if cpu != A::cpu().id && !wrong!(NudgeWakesNobody) {
             A::wake(cpu)
@@ -212,7 +212,12 @@ unsafe impl<A: Arch> Platform for Real<A> {
     fn try_again(tries: u32) -> bool {
         spin_loop();
         // The alarm can wait for so long.
-        tries < 100 && A::cpu().pending.load(Relaxed) & !CpuHead::EARLIER == 0
+        let can_wait = if wrong!(EarlierTimeEndsTheTries) {
+            0
+        } else {
+            CpuHead::EARLIER
+        };
+        tries < 100 && A::cpu().pending.load(Relaxed) & !can_wait == 0
     }
 }
 
@@ -345,7 +350,7 @@ impl RunQueue {
             Some(last) => unsafe { last.as_ref() }.next.set(Some(seat)),
             None => self.first = Some(seat),
         }
-        let best = CpuId(this.cpu.last());
+        let best = this.cpu.last();
         let cpu = if self.asleep & bit(best) != 0 {
             best
         } else if self.asleep != 0 {
@@ -594,7 +599,9 @@ impl<A: Arch> Desk<A> {
             (this, this.thread::<A>().as_ref())
         };
         this.state.set(SeatState::Away);
-        this.cpu.moved_to(self.cpu.id().0);
+        if !wrong!(OnlyItsFirstCpuIsKnown) || thread.space.load(Relaxed).is_null() {
+            this.cpu.moved_to(self.cpu.id())
+        }
         self.seat.set(Some(seat));
         self.name(thread.id().0);
         if let Some(space) = NonNull::new(thread.space.load(Relaxed))
@@ -636,9 +643,9 @@ impl<A: Arch> Desk<A> {
 mod tests {
     use super::*;
 
-    const LAST_ON_1: u32 = 1;
+    const LAST_ON_1: CpuId = CpuId(1);
     /// Of a thread that has been saved.
-    fn seat(cpu: u32) -> Seat {
+    fn seat(cpu: CpuId) -> Seat {
         let seat = Seat::new();
         seat.state.set(SeatState::Saved);
         seat.cpu.moved_to(cpu);
@@ -691,7 +698,7 @@ mod tests {
     #[should_panic = "a thread is in the run queue twice"]
     fn a_thread_is_queued_once() {
         let mut queue = RunQueue::new(1);
-        let thread = seat(0);
+        let thread = seat(CpuId(0));
         put(&mut queue, &thread);
         put(&mut queue, &thread);
     }

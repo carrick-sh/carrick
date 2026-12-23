@@ -15,6 +15,15 @@ pub struct Process<S: Sys> {
     role: Ref<dyn ProcessRole<S>>,
 }
 
+/// Why anybody else ends a process. That it has exited or made a mistake, only its own program can say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kill {
+    /// Somebody wanted it.
+    Asked,
+    /// Memory ran out, and this was the best victim.
+    OutOfMemory,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     Open,
@@ -36,7 +45,11 @@ impl<S: Sys> Pooled for Process<S> {
 }
 impl<S: Sys> Process<S> {
     /// Anyone who has a `Ref` may. The first one wins, and its code is 0.
-    pub fn end<H: Level>(&self, at: &mut At<'_, H>, how: How) {
+    pub fn end<H: Level>(&self, at: &mut At<'_, H>, why: Kill) {
+        let how = match why {
+            Kill::Asked => How::Killed,
+            Kill::OutOfMemory => How::OutOfMemory,
+        };
         self.members
             .with(at, |members, at| members.end(at, End { how, code: 0 }))
     }

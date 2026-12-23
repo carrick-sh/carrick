@@ -49,6 +49,7 @@ scenarios! {
 
     user_mode = user_mode(), None;
     user_mode_on_another_cpu = user_mode_on_another_cpu(), None;
+    user_mode_on_its_first_turn = user_mode_on_its_first_turn(), None;
     alert_carries = alert_carries(), None;
     refused_alert_carries = refused_alert_carries(false), None;
     refused_any_alert_carries = refused_alert_carries(true), None;
@@ -678,6 +679,21 @@ fn user_mode_on_another_cpu<const ONE: bool>() {
     });
     w.word[0].seat().is_on(t.thread());
     add(&g);
+    w.kill(0);
+    join(t)
+}
+/// I13: the same for a thread that has never slept. When one wakes, it writes to its own word, and whoever kills
+/// it later sees its new CPU by that. Here only the two fences are there to help.
+fn user_mode_on_its_first_turn<const ONE: bool>() {
+    let w = World::<ONE>::new();
+    let t = go!([w] {
+        let word = &w.word[0];
+        word.seat().goes_on(1);
+        while word.alive().is_ok() {
+            word.seat().user_mode()
+        }
+    });
+    w.word[0].seat().is_on(t.thread());
     w.kill(0);
     join(t)
 }

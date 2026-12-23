@@ -1,6 +1,7 @@
 //! A machine for the model. Each loom thread is a CPU with one kernel thread on it: when that sleeps,
 //! its CPU is idle.
 use crate::{At, Clock, Drain, DrainList, Errand, Keep, MaySleep, Platform, State, Ticks, *};
+use carrick_wire::CpuId;
 use loom::{
     cell::UnsafeCell,
     sync::{
@@ -123,6 +124,12 @@ impl Seat {
     pub fn is_on(&self, thread: &Thread) {
         self.thread.set(thread.clone()).expect("once")
     }
+    /// On that CPU. Its scheduler says so when the thread has another one than before.
+    pub fn goes_on(&self, cpu: usize) {
+        if CPU.with(|c| c.replace(cpu)) != cpu {
+            self.on.moved_to(CpuId(cpu as u32))
+        }
+    }
     /// The program runs until something interrupts this CPU, or has done so since the last time.
     pub fn user_mode(&self) {
         while !self.interrupted[CPU.with(|c| c.get())].swap(false, SeqCst) {
@@ -208,9 +215,7 @@ unsafe impl<const ONE: bool> Platform for Loom<ONE> {
             }
         }
         let cpu = seat.moves_to.get();
-        if CPU.with(|c| c.replace(cpu)) != cpu {
-            seat.on.moved_to(cpu as u32)
-        }
+        seat.goes_on(cpu)
     }
     unsafe fn queue(seat: *const Seat, _: &mut At<'_, Drain>) {
         no_lock_is_held("a thread is queued");
@@ -228,9 +233,9 @@ unsafe impl<const ONE: bool> Platform for Loom<ONE> {
         seat.run_queue.fetch_add(1, AcqRel);
     }
     fn nudge(seat: &Seat) {
-        let cpu = seat.on.to_interrupt();
-        // By itself, the interrupt carries nothing here.
-        seat.interrupted[cpu as usize].store(true, Relaxed);
+        let CpuId(cpu) = seat.on.to_interrupt();
+        // Whoever takes the interrupt sees what we did before it. `Arch::wake` promises that.
+        seat.interrupted[cpu as usize].swap(true, SeqCst);
         if let Some(t) = seat.thread.get() {
             t.unpark()
         }
