@@ -181,17 +181,26 @@ pub struct Slot {
 pub struct BadSlot;
 
 impl Slot {
-    /// Spike: how far the stream was written, and how far this request goes.
+    /// Spike: how far the stream was written, and with which byte this request begins.
     pub fn spike_written(&self, n: u64) {
-        self._pad[0].store(low_half(n & 0xffff_ffff), Relaxed)
+        self._pad[0].store(low_half(n & 0xffff_ffff), core::sync::atomic::Ordering::Release)
     }
     pub fn spike_asked(&self, n: u64) {
         self._pad[1].store(low_half(n & 0xffff_ffff), Relaxed)
     }
-    pub fn spike_waiting(&self) -> u32 {
-        self._pad[0]
-            .load(Relaxed)
-            .wrapping_sub(self._pad[1].load(Relaxed))
+    /// Where the stream's ring begins, and how long it is.
+    pub fn spike_ring(&self, start: u64, len: u32) {
+        self._pad[2].store(low_half(start >> 12), Relaxed);
+        self._pad[3].store(len, Relaxed);
+    }
+    /// What lies behind the first `taken` bytes of this request, in one piece.
+    pub fn spike_next(&self, taken: u32) -> Option<Span> {
+        let end = self._pad[1].load(Relaxed).wrapping_add(taken);
+        let waiting = self._pad[0].load(core::sync::atomic::Ordering::Acquire).wrapping_sub(end);
+        let size = self._pad[3].load(Relaxed);
+        if waiting == 0 || waiting > size { return None }
+        let at = end % size;
+        Some(Span { at: Gpa((u64::from(self._pad[2].load(Relaxed)) << 12) + u64::from(at)), len: waiting.min(size - at) })
     }
     /// Guest side. Writes every word, so nothing is left of an earlier request.
     pub fn ask(&self, request: &Request) {

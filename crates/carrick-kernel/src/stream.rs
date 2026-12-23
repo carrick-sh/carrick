@@ -295,7 +295,7 @@ impl<S: Sys> Outgoing<S> {
     }
     fn sent(&mut self, slot: OwnedSlot, reply: Reply) {
         check(
-            reply.count <= self.asked.into(),
+            reply.count <= self.queued(),
             "SLOT: the host took more bytes than there were",
         );
         check(
@@ -393,8 +393,10 @@ impl<S: Sys> Observer<Outgoing<S>> for Channel<S> {
         let stream = this.id;
         match got {
             OutGot::ToSend(slot, from) => {
-                let end = this.out.with(at, |out, _| out.taken + u64::from(out.asked));
-                this.requests.spike_slot(stream).spike_asked(end);
+                let first = this.out.with(at, |out, _| out.taken);
+                let ring = this.out.with(at, |out, _| out.buffer.first().start().0);
+                this.requests.spike_slot(stream).spike_ring(ring, low_half(ROOM as u64));
+                this.requests.spike_slot(stream).spike_asked(first);
                 Channel::start(this, at, Half::Send, slot, Request::Send { stream, from });
                 Channel::wait_to_send(this, at)
             }

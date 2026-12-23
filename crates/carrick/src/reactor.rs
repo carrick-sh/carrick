@@ -49,6 +49,8 @@ pub(crate) struct Reactor {
 type Ask = Option<(Arc<Near>, Errand)>;
 /// Something that the kernel wants to hear of.
 struct Errand {
+    /// Spike: how much has gone already.
+    taken: usize,
     /// Without bytes, the kernel uses this stream no more.
     from: Option<GuestBuf>,
     reply: ReplyTo,
@@ -70,11 +72,11 @@ impl Reactor {
     }
     pub fn send(&self, to: Arc<Near>, from: GuestBuf, reply: ReplyTo) {
         let from = Some(from);
-        self.ask(Some((to, Errand { from, reply })));
+        self.ask(Some((to, Errand { taken: 0, from, reply })));
     }
     /// The answer comes after those to all that was sent before, and none of them waits for the reader any more.
     pub fn close(&self, to: Arc<Near>, reply: ReplyTo) {
-        self.ask(Some((to, Errand { from: None, reply })));
+        self.ask(Some((to, Errand { taken: 0, from: None, reply })));
     }
     /// From now on, each pipe takes what fits, and refuses the rest.
     pub fn hurry(&self) {
@@ -88,6 +90,9 @@ impl Reactor {
         drop((&self.wake).write(&[0]));
     }
 }
+/// Spike: whether the host looks again before it answers, and how often it found more.
+static LOOKS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("LOOKS").is_ok());
+pub static AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Spike: how many answers found so many bytes waiting: none, below 100, 1,000, 10,000, more.
 pub static SIZES: [std::sync::atomic::AtomicU64; 6] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 6];
@@ -152,11 +157,30 @@ impl Line {
         // Nothing comes after a `Close`.
         let closes = self.errands.back().is_some_and(|last| last.from.is_none());
         let hurry = hurry.load(Relaxed) || closes && !wrong!(CloseWaitsForAReader);
-        while let Some(Errand { from, .. }) = self.errands.front() {
-            let done = from.as_ref().map_or(Ok(0), |from| {
+        while let Some(errand) = self.errands.front_mut() {
+            let done = errand.from.as_ref().map_or(Ok(0), |from| {
                 from.copy_to(bytes)?;
                 (&self.to.0).write(bytes)
             });
+            // Half a ring at most, so that a writer that waits for room gets some.
+            if *LOOKS
+                && let Ok(n) = &done
+                && errand.from.as_ref().is_some_and(|from| from.len() as usize == *n)
+                && errand.taken + n < 32 << 10
+                && let Some(next) = errand.reply.spike_next((errand.taken + n) as u32)
+            {
+                errand.taken += n;
+                errand.from = Some(next);
+                AGAIN.fetch_add(1, Relaxed);
+                continue;
+            }
+            let before = errand.taken;
+            let done = match done {
+                Ok(n) => Ok(before + n),
+                Err(why) if before > 0 && why.kind() == ErrorKind::WouldBlock => Ok(before),
+                other => other,
+            };
+            let total = done.as_ref().map_or(0, |n| *n);
             let is_full = |why: &io::Error| why.kind() == ErrorKind::WouldBlock;
             let done = if !done.as_ref().is_err_and(is_full) {
                 went(done)
@@ -165,9 +189,9 @@ impl Line {
             } else {
                 return true;
             };
-            if let Some(Errand { reply, from }) = self.errands.pop_front() {
-                if let Some(from) = &from {
-                    let size = match from.len() {
+            if let Some(Errand { reply, from, .. }) = self.errands.pop_front() {
+                if from.is_some() {
+                    let size = match total {
                         0..=23 => 0,
                         24..=99 => 1,
                         100..=999 => 2,
@@ -175,11 +199,8 @@ impl Line {
                         _ => 4,
                     };
                     SIZES[size].fetch_add(1, Relaxed);
-                    if size == 0 && reply.spike_waiting() == 0 {
-                        SIZES[5].fetch_add(1, Relaxed);
-                    }
                 }
-                let waiting = reply.spike_waiting() as usize;
+                let waiting = reply.spike_next(total as u32).map_or(0, |next| next.len() as usize);
                 let kind = match waiting {
                     0 => 0,
                     1..=99 => 1,

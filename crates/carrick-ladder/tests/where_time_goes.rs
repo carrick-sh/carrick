@@ -27,9 +27,21 @@ fn lines() {
         let mut running = machine.run(what).unwrap();
         let mut out = running.take_stdout().unwrap();
         let mut reads = 0;
-        while out.read(&mut buffer).unwrap() > 0 {
+        let (check, line) = (std::env::var("CHECK").is_ok(), b"a short line of output\n");
+        let mut total = 0;
+        loop {
+            let n = out.read(&mut buffer).unwrap();
+            if n == 0 {
+                break;
+            }
+            if check {
+                let right = (total..).zip(&buffer[..n]).all(|(at, byte)| line[at % 23] == *byte);
+                assert!(right, "wrong bytes after {total}");
+            }
+            total += n;
             reads += 1
         }
+        assert_eq!(total, 4_000_000 * 23, "all of it");
         running.wait().unwrap();
         let took = start.elapsed();
         let counts = machine.shutdown_counted(Duration::ZERO).unwrap();
@@ -51,7 +63,8 @@ fn lines() {
             n(Count::Request) - n(Count::UnknownCall),
         );
         println!(
-            "{:.3} s, requests {}, kernel's doorbells {}, trips {}, replies {}, switches {}, wakes {}, flushes {}, stops {}, reads {reads}",
+            "found more {}; {:.3} s, requests {}, kernel's doorbells {}, trips {}, replies {}, switches {}, wakes {}, flushes {}, stops {}, reads {reads}",
+            carrick::reactor::AGAIN.swap(0, std::sync::atomic::Ordering::Relaxed),
             took.as_secs_f64(),
             n(Count::Request),
             n(Count::Doorbell),
