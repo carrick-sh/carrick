@@ -80,19 +80,23 @@ impl Active {
     }
     /// The same one for everybody. The first CPU makes it.
     pub fn shared(cx: &mut Cx) -> Active {
-        static MADE: AtomicPtr<Ref<Space>> = AtomicPtr::new(null_mut());
         let made = (cx.cpu.0 == 0).then(|| Space::new(&mut cx.at).expect("room"));
-        if let Some(made) = &made {
-            MADE.store(from_ref(made).cast_mut(), Release)
-        }
-        cx.meet();
-        // SAFETY: the first CPU keeps it until everybody has cloned it.
-        let space = unsafe { MADE.load(Acquire).as_ref() }
-            .expect("made")
-            .clone();
-        cx.meet();
-        Active::new(space)
+        Active::new(from_the_first(cx, made))
     }
+}
+/// Everybody comes here, and gets what the first CPU has brought.
+pub fn from_the_first(cx: &Cx, brought: Option<Ref<Space>>) -> Ref<Space> {
+    static BROUGHT: AtomicPtr<Ref<Space>> = AtomicPtr::new(null_mut());
+    if let Some(space) = &brought {
+        BROUGHT.store(from_ref(space).cast_mut(), Release)
+    }
+    cx.meet();
+    // SAFETY: the first CPU keeps it until everybody has cloned it.
+    let space = unsafe { BROUGHT.load(Acquire).as_ref() }
+        .expect("the first one has brought it")
+        .clone();
+    cx.meet();
+    space
 }
 impl Deref for Active {
     type Target = Space;

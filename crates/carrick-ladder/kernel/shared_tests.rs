@@ -2,12 +2,20 @@
 use crate::{
     cx::Cx,
     memory_tests::out,
-    space_tests::{Active, READ, Space, WRITE, get, map, protect, put, range, unmap, va},
+    space_tests::{
+        Active, READ, Space, WRITE, from_the_first, get, map, protect, put, range, unmap, va,
+    },
 };
 use carrick_arch::{Access, Arch, PAGE, Rights, UserVa};
-use carrick_ladder::one_each::{Cpu, OneEach};
+use carrick_bare::Meeting;
+use carrick_ladder::one_each::{Cpu, OneEach, Place};
 use carrick_mem::{AccessError, NoFork, Ref};
 use carrick_wire::Count;
+use core::sync::atomic::{
+    AtomicU32,
+    Ordering::{Acquire, SeqCst},
+    fence,
+};
 
 /// False if `test` isn't in this file.
 pub fn row(cx: &mut Cx, test: &str) -> bool {
@@ -23,6 +31,12 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
             a_child_writes_from_a_page_it_never_touched(cx)
         }
         "a_status_goes_into_a_shared_page" => a_status_goes_into_a_shared_page(cx),
+        "a_fork_beside_a_writer" => a_fork_beside_a_writer(cx),
+        "two_cpus_break_one_page" => two_cpus_break_one_page(cx),
+        "a_reader_never_sees_the_old_page" => a_reader_never_sees_the_old_page(cx),
+        "an_old_page_goes_after_the_flush" => an_old_page_goes_after_the_flush(cx),
+        "parent_and_child_write_at_once" => parent_and_child_write_at_once(cx),
+        "a_fork_beside_a_copy" => a_fork_beside_a_copy(cx),
         _ => return false,
     }
     true
@@ -444,6 +458,320 @@ pub fn a_status_goes_into_a_shared_page(cx: &mut Cx) {
         assert_eq!(was, [1; 8], "the kernel wrote into somebody else's page");
         drop((parent, child));
         cx.drain();
+        cx.round_done()
+    }
+}
+
+/// The CPU's own try, with no kernel that helps if it refuses.
+pub fn dares(at: UserVa, byte: u8) -> bool {
+    // SAFETY: one byte of ours, and the caller's space is active.
+    unsafe { Cpu::write_user(at, &raw const byte, 1) == 0 }
+}
+pub fn glances(at: UserVa) -> Option<u8> {
+    let mut byte = 0;
+    // SAFETY: as above.
+    let left = unsafe { Cpu::read_user(&raw mut byte, at, 1) };
+    (left == 0).then_some(byte)
+}
+/// A page of everybody's space, written by the first CPU. Returns the child that has it too.
+fn shared_page(cx: &mut Cx, space: &Ref<Space>, byte: u8) -> Ref<Space> {
+    Active::with(cx, space, |cx, space| {
+        map(cx, space, Some(place(0)), 1, WRITE).expect("room");
+        put(cx, space, place(0).get(), &mut [byte; 8]).expect("it may be written");
+        fork(cx, space)
+    })
+}
+fn eight(cx: &mut Cx, space: &Ref<Space>) -> [u8; 8] {
+    Active::with(cx, space, |cx, space| {
+        let mut was = [0; 8];
+        get(cx, space, place(0).get(), &mut was).expect("it may be read");
+        was
+    })
+}
+/// One thread forks, and another one of the same program writes until the very moment of the flush. The child has
+/// what was there then, and nothing that came later. No write of the parent's is lost.
+fn a_fork_beside_a_writer(cx: &mut Cx) {
+    static FLUSH: Meeting = Meeting::new("a CPU writes while a fork is about to flush");
+    static CAME: AtomicU32 = AtomicU32::new(0);
+    let space = Active::shared(cx);
+    let at = place(0);
+    if cx.cpu.0 == 1 {
+        let mut flush = FLUSH.comes(cx.rounds());
+        for _ in 0..cx.rounds() {
+            cx.meet();
+            // So it remembers that it may.
+            write(cx, &space, at, 2).expect("it may be written");
+            cx.meet();
+            flush.wait();
+            let came = if dares(at, 3) { 3 } else { 2 };
+            CAME.store(came, SeqCst);
+            flush.come();
+            cx.meet();
+            // The child has looked.
+            write(cx, &space, at, 4).expect("it may be written");
+            cx.meet();
+            cx.round_done()
+        }
+        return;
+    }
+    let space = space.leave();
+    let mut flush = FLUSH.stays(cx.rounds());
+    for _ in 0..cx.rounds() {
+        Active::with(cx, &space, |cx, space| {
+            map(cx, space, Some(at), 1, WRITE).expect("room")
+        });
+        cx.meet();
+        cx.meet();
+        let there = Place::Counts(Count::Flush);
+        let child = OneEach::during(there, &mut || flush.stay(), || fork(cx, &space));
+        let see = |cx: &mut Cx, space| Active::with(cx, space, |cx, space| see(cx, space, [0])[0]);
+        let first = see(cx, &child);
+        assert_eq!(u32::from(first), CAME.load(SeqCst), "a write got lost");
+        cx.meet();
+        cx.meet();
+        assert_eq!(
+            see(cx, &child),
+            first,
+            "the child sees what came after the fork"
+        );
+        assert_eq!(see(cx, &space), 4, "a write got lost");
+        drop(child);
+        cx.drain();
+        cx.round_done()
+    }
+}
+/// Two threads of one program write to the same shared page. The second comes when the first has copied it, but
+/// hasn't changed anything yet. There is one copy, and both have written to it.
+fn two_cpus_break_one_page(cx: &mut Cx) {
+    static BOTH: Meeting = Meeting::new("two CPUs repair one page");
+    let space = Active::shared(cx).leave();
+    let mine = va(place(0).get() + u64::from(cx.cpu.0));
+    let mut stays = (cx.cpu.0 == 0).then(|| BOTH.stays(cx.rounds()));
+    let mut comes = (cx.cpu.0 == 1).then(|| BOTH.comes(cx.rounds()));
+    for _ in 0..cx.rounds() {
+        let child = (cx.cpu.0 == 0).then(|| shared_page(cx, &space, 1));
+        cx.meet();
+        let before = OneEach::counts();
+        cx.meet();
+        Active::with(cx, &space, |cx, space| {
+            assert_eq!(see(cx, space, [0]), [1]);
+            let copied = Place::Counts(Count::PageCopied);
+            let wrote = if let Some(both) = &mut stays {
+                OneEach::during(copied, &mut || both.stay(), || write(cx, space, mine, 2))
+            } else if let Some(both) = &mut comes {
+                both.wait();
+                OneEach::during(Place::HasToWait, &mut || both.come(), || {
+                    write(cx, space, mine, 2)
+                })
+            } else {
+                Ok(0)
+            };
+            wrote.expect("it may be written")
+        });
+        cx.meet();
+        let after = OneEach::counts();
+        let more = |what: Count| after[what as usize] - before[what as usize];
+        assert_eq!(more(Count::PageCopied), 1, "copies of one page");
+        assert_eq!(more(Count::Flush), 1, "flushes for one page");
+        cx.meet();
+        assert_eq!(
+            eight(cx, &space),
+            [2, 2, 1, 1, 1, 1, 1, 1],
+            "a write got lost"
+        );
+        if let Some(child) = child {
+            assert_eq!(eight(cx, &child), [1; 8], "the child sees it")
+        }
+        cx.drain();
+        cx.meet();
+        cx.round_done()
+    }
+}
+/// A thread reads a shared page all the time, so its CPU remembers it. Another one of the same program writes there,
+/// which makes it another page, and says so. From then on nobody reads the old one.
+fn a_reader_never_sees_the_old_page(cx: &mut Cx) {
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    let space = Active::shared(cx);
+    let at = place(0);
+    if cx.cpu.0 == 1 {
+        for round in 1..=cx.rounds() {
+            cx.meet();
+            assert_eq!(read(cx, &space, at).expect("it may be read").0, 1);
+            assert_eq!(glances(at), Some(1), "it remembers the page");
+            cx.meet();
+            loop {
+                let said = SAID.load(SeqCst);
+                let now = read(cx, &space, at).expect("it may be read").0;
+                if said == round {
+                    assert_eq!(now, 2, "it reads the old page");
+                    break;
+                }
+                assert!(now == 1 || now == 2)
+            }
+            cx.meet();
+            cx.round_done()
+        }
+        return;
+    }
+    let space = space.leave();
+    for round in 1..=cx.rounds() {
+        let child = shared_page(cx, &space, 1);
+        cx.meet();
+        cx.meet();
+        Active::with(cx, &space, |cx, space| {
+            write(cx, space, at, 2).expect("it may be written")
+        });
+        SAID.store(round, SeqCst);
+        cx.meet();
+        drop(child);
+        cx.drain();
+        cx.round_done()
+    }
+}
+/// The first CPU writes to a shared page, and is about to flush. The second one runs the same program, and still
+/// remembers the old page. Now the third, in the child, writes to it. It mustn't take the page for its own yet.
+fn an_old_page_goes_after_the_flush(cx: &mut Cx) {
+    static FLUSH: Meeting = Meeting::new("a child writes while its parent is about to flush");
+    static LOOK: Meeting = Meeting::new("a CPU looks at the old page after that");
+    assert_eq!(cx.cpus, 3, "each has a part of its own");
+    let (at, rounds) = (place(0), cx.rounds());
+    let space = Active::shared(cx).leave();
+    let mut writes = (cx.cpu.0 == 0).then(|| FLUSH.stays(rounds));
+    let mut looks = (cx.cpu.0 == 1).then(|| LOOK.comes(rounds));
+    let mut comes = (cx.cpu.0 == 2).then(|| (FLUSH.comes(rounds), LOOK.stays(rounds)));
+    for _ in 0..rounds {
+        let made = (cx.cpu.0 == 0).then(|| shared_page(cx, &space, 1));
+        let child = from_the_first(cx, made);
+        let mine = if cx.cpu.0 == 2 { &child } else { &space };
+        Active::with(cx, mine, |cx, space| {
+            assert_eq!(see(cx, space, [0]), [1]);
+            cx.meet();
+            if let Some(flush) = &mut writes {
+                let there = Place::Counts(Count::Flush);
+                OneEach::during(there, &mut || flush.stay(), || write(cx, space, at, 2))
+                    .expect("it may be written");
+            } else if let Some(look) = &mut looks {
+                look.wait();
+                fence(Acquire);
+                let was = glances(at);
+                look.come();
+                let old = was.is_none_or(|was| was == 1);
+                assert!(old, "the parent reads what its child wrote")
+            } else if let Some((flush, look)) = &mut comes {
+                flush.wait();
+                fence(Acquire);
+                write(cx, space, at, 3).expect("it may be written");
+                fence(SeqCst);
+                look.stay();
+                flush.come()
+            }
+            cx.meet();
+            let want = if cx.cpu.0 == 2 { 3 } else { 2 };
+            assert_eq!(see(cx, space, [0]), [want], "a write got lost");
+        });
+        drop(child);
+        cx.drain();
+        cx.meet();
+        cx.round_done()
+    }
+}
+/// The child writes when its parent has copied the page, but not let go of the old one. So both see that somebody else has
+/// it, and both copy. That's one copy too many, and right: nobody has the old page any more, and it comes back.
+fn parent_and_child_write_at_once(cx: &mut Cx) {
+    static BOTH: Meeting = Meeting::new("parent and child copy one page");
+    let space = Active::shared(cx).leave();
+    let at = place(0);
+    let mut stays = (cx.cpu.0 == 0).then(|| BOTH.stays(cx.rounds()));
+    let mut comes = (cx.cpu.0 == 1).then(|| BOTH.comes(cx.rounds()));
+    for _ in 0..cx.rounds() {
+        let made = (cx.cpu.0 == 0).then(|| shared_page(cx, &space, 1));
+        let child = from_the_first(cx, made);
+        let out = |cx: &mut Cx| {
+            cx.drain();
+            cx.meet();
+            let out = out(Count::FrameOut, Count::FrameBack);
+            cx.meet();
+            out
+        };
+        let before = out(cx);
+        if let Some(both) = &mut stays {
+            let copied = Place::Counts(Count::PageCopied);
+            Active::with(cx, &space, |cx, space| {
+                OneEach::during(copied, &mut || both.stay(), || write(cx, space, at, 2))
+                    .expect("it may be written");
+                assert_eq!(see(cx, space, [0]), [2])
+            })
+        }
+        if let Some(both) = &mut comes {
+            both.wait();
+            Active::with(cx, &child, |cx, space| {
+                write(cx, space, at, 3).expect("it may be written");
+                both.come();
+                assert_eq!(see(cx, space, [0]), [3])
+            })
+        }
+        // Each has a page now, and the child has three page tables.
+        assert_eq!(out(cx) - before, 1 + 3, "frames that are out");
+        drop(child);
+        cx.drain();
+        cx.meet();
+        cx.round_done()
+    }
+}
+/// The kernel writes into two shared pages, and another thread wants to fork when the first one is copied. It has to
+/// wait until the bytes are there. So each page is copied once, however often somebody forks.
+fn a_fork_beside_a_copy(cx: &mut Cx) {
+    static FORK: Meeting = Meeting::new("a fork waits while the kernel repairs a page for a copy");
+    /// In the first page.
+    const FIRST: usize = 1024;
+    const LEN: usize = FIRST + 100;
+    let space = Active::shared(cx).leave();
+    let at = place(1).get() - FIRST as u64;
+    let mut forks = (cx.cpu.0 == 0).then(|| FORK.comes(cx.rounds()));
+    let mut copies = (cx.cpu.0 == 1).then(|| FORK.stays(cx.rounds()));
+    for _ in 0..cx.rounds() {
+        if let Some(waits) = &mut forks {
+            let first = Active::with(cx, &space, |cx, space| {
+                map(cx, space, Some(place(0)), 2, WRITE).expect("room");
+                put(cx, space, at, &mut [1; LEN]).expect("it may be written");
+                fork(cx, space)
+            });
+            cx.meet();
+            waits.wait();
+            let has_to = Place::HasToWait;
+            let second = OneEach::during(has_to, &mut || waits.come(), || fork(cx, &space));
+            cx.meet();
+            for (child, new) in [(first, false), (second, true)] {
+                let mut was = [0; LEN];
+                Active::with(cx, &child, |cx, space| get(cx, space, at, &mut was))
+                    .expect("it may be read");
+                let (in_first, _) = was.split_at(FIRST);
+                let want = if new { 2 } else { 1 };
+                assert!(
+                    in_first.iter().all(|byte| *byte == want),
+                    "a child has half of a copy"
+                )
+            }
+        }
+        if let Some(waits) = &mut copies {
+            cx.meet();
+            let before = OneEach::counts()[Count::PageCopied as usize];
+            Active::with(cx, &space, |cx, space| {
+                let copied = Place::Counts(Count::PageCopied);
+                let done = OneEach::during(copied, &mut || waits.stay(), || {
+                    put(cx, space, at, &mut [2; LEN])
+                });
+                assert_eq!(done, Ok(()));
+                let after = OneEach::counts()[Count::PageCopied as usize];
+                assert_eq!(after - before, 2, "copies of two pages");
+                cx.meet();
+                let mut was = [0; LEN];
+                get(cx, space, at, &mut was).expect("it may be read");
+                assert_eq!(was, [2; LEN], "bytes got lost")
+            })
+        }
+        cx.drain();
+        cx.meet();
         cx.round_done()
     }
 }

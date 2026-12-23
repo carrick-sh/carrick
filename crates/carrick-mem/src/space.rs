@@ -714,7 +714,9 @@ impl<S: Sys> Space<S> {
             }
             let (theirs, sets) = layout.like_this(at)?;
             let mut old = self.freeze(at, layout);
-            if !wrong!(SharesBeforeTheFlush) {
+            if wrong!(ForkDoesntFlush) {
+                old.pretend()
+            } else {
                 old.release(at)
             }
             let mut last = None;
@@ -724,7 +726,6 @@ impl<S: Sys> Space<S> {
                 }
                 last = Some(*key)
             }
-            old.release(at);
             if cfg!(debug_assertions) {
                 self.audit(at, layout)
             }
@@ -844,10 +845,9 @@ impl<S: Sys> Space<S> {
         };
         let mut old = self.take_entry(at, front, n, va, own);
         if forgets {
-            #[expect(clippy::mem_forget, reason = "that's the mistake")]
-            mem::forget(old);
+            old.pretend()
         } else {
-            old.release(at);
+            old.release(at)
         }
         front.slots.with(at, |slots, at| {
             self.tables.with(at, |tables, _| {

@@ -107,6 +107,33 @@ carrick_wire::mistakes! {
         says "frames for a set in three parts"];
     /// An entry stays as it is, and the CPUs flush it all the same.
     WhatStaysIsFlushed => ["carrick-ladder rows::each_step_costs_what_it_must" says "a second fork"];
+    /// Nobody may write to any page any more, and only then there is no memory for the new space.
+    ForkLowersFirst => ["carrick-ladder a_fork_without_memory_leaves_the_parent"
+        says "the parent lost a right"];
+    /// The old page's entry has gone, and only then there is no memory for the new page.
+    BreakTakesOutFirst => ["carrick-ladder a_repair_without_memory_changes_nothing" says "a page went"];
+    /// The CPUs still have the old code of the frame that a copied page gets.
+    CopiedCodeNotPublished => ["carrick-ladder a_copied_page_runs_its_own_code"
+        says "it runs other code"];
+    /// No CPU hears that it may not write any more, because the page has two owners now.
+    ForkDoesntFlush => ["carrick-ladder rows::a_fork_beside_a_writer"
+        says "the child sees what came after the fork"];
+    /// Whoever repairs a page only keeps the mappings from changing, and not the other repairs.
+    BreaksBesideAnother => ["carrick-ladder rows::two_cpus_break_one_page"
+        says "copies of one page"];
+    /// A page is another one from now on, and the CPUs aren't told. Whoever wrote to it finds out first, because its own
+    /// CPU goes on refusing.
+    BreakDoesntFlush => ["carrick-ladder rows::a_reader_never_sees_the_old_page"
+        says "a fault that never ends"];
+    /// Somebody lets go of a page before every CPU has flushed it. So the other owner takes it for its own.
+    CountGoesBeforeTheFlush => ["carrick-ladder rows::an_old_page_goes_after_the_flush"
+        says "the parent reads what its child wrote"];
+    /// The kernel repairs a page for its own copy, and lets go of the mappings before the bytes are there.
+    RepairLetsGoBeforeTheBytes => ["carrick-ladder rows::a_fork_beside_a_copy"
+        says "copies of two pages"];
+    /// Whoever sees that it is the last one with a page doesn't look what the others did with it.
+    TheLastOwnerDoesntLook => ["carrick-ladder the_last_owner_sees_what_the_others_did"
+        says "Data race detected"] only_on "miri";
     /// Whoever writes to a shared page gets a copy, and never lets go of the old one.
     ACopyKeepsTheOldPage => ["carrick-ladder rows::a_fork_gives_back_every_frame"
         says "a frame stayed behind"];

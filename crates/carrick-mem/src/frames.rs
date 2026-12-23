@@ -420,8 +420,8 @@ impl<S: Sys> Frames<S> {
         let fits = Now::read(old) == Now::Out && old < Now::FREE - 1;
         check(fits, "PAGE: a frame's count is wrong")
     }
-    /// Does somebody else have it, too? Only for whoever has it. If not, all that the others did with it is over:
-    /// this acquires what [`let_go`](Frames::let_go) releases. So the only one left may write there.
+    /// Only for whoever has it. It acquires what [`let_go`](Frames::let_go) releases, so the only one left may write
+    /// there.
     fn is_shared(&self, frame: Frame) -> bool {
         let order = order!(Acquire, TheLastOwnerDoesntLook);
         self.count_of(frame).load(order) > 1
@@ -516,6 +516,10 @@ pub struct Counted<S: Sys> {
 impl<S: Sys> Counted<S> {
     pub fn frame(&self) -> Frame {
         self.frame
+    }
+    /// Does somebody else have the frame, too? If not, whatever the others did with it is over, and this sees it.
+    pub fn is_shared(&self) -> bool {
+        S::memory().frames.is_shared(self.frame)
     }
     /// Its owner keeps the count from now on.
     pub(crate) fn into_frame(self) -> Frame {

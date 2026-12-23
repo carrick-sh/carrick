@@ -41,7 +41,8 @@ carrick_wire::mistakes! {
     FlushForgetsTheOthers => [
         "carrick-ladder a_stale_translation_is_used_until_the_flush"
             says "CPU 1 still has the old page",
-        "carrick-ladder rows::a_mapping_takes_anothers_place" says "a page of before"];
+        "carrick-ladder rows::a_mapping_takes_anothers_place" says "a page of before",
+        "carrick-ladder rows::a_reader_never_sees_the_old_page" says "it reads the old page"];
     /// What a CPU finds after a flush is what is there when somebody has waited for it. So a flush that begins
     /// before the entries change looks right.
     AFlushLooksWhenItIsOver => ["carrick-ladder a_flush_is_for_what_changed_before_it"

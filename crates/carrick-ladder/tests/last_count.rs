@@ -89,6 +89,27 @@ fn the_last_ref_sees_what_the_others_did() {
         });
     })
 }
+/// Whoever is the last one that has a page writes there, and doesn't copy it. So it looks how many have it, and then it
+/// has to see what the others did there.
+#[test]
+fn the_last_owner_sees_what_the_others_did() {
+    alone("the_last_owner_sees_what_the_others_did", || {
+        let new = |at: &mut At<'_, Top>| Fake::memory().frames.take(at).expect("room for a few");
+        // Both write to the same word: the second CPU as long as it has the frame, and then the first.
+        both_let_go(
+            new,
+            |cpu, frame| {
+                while cpu == CpuId(0) && frame.is_shared() {
+                    thread::yield_now()
+                }
+                let word = FakeCpu::window(frame.frame()).cast::<u64>();
+                // SAFETY: inside the frame. Nobody else writes there at the same time.
+                unsafe { word.add(100).write(7) }
+            },
+            |_| (),
+        );
+    })
+}
 /// Whoever gets the frame next writes there at once, and the allocator does so before that.
 #[test]
 fn the_last_count_on_a_frame_sees_what_the_others_did() {

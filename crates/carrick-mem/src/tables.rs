@@ -279,6 +279,12 @@ impl<'s, S: Sys> Shootdown<'s, S> {
     pub fn release<H: MaySleep>(&mut self, _: &mut At<'_, H>) {
         self.flush()
     }
+    /// For the mistakes: it says that every CPU has flushed, and none has. Its pages never come back.
+    pub(crate) fn pretend(self) {
+        S::count(Count::Flush);
+        #[expect(clippy::mem_forget, reason = "that's the mistake")]
+        mem::forget(self)
+    }
     fn flush(&mut self) {
         if let Some(range) = self.range.take() {
             S::count(Count::Flush);

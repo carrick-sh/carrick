@@ -181,6 +181,31 @@ fn a_status_goes_into_a_shared_page() {
     passes("a_status_goes_into_a_shared_page", 5_000);
 }
 #[test]
+fn a_fork_beside_a_writer() {
+    passes("a_fork_beside_a_writer", 5_000);
+}
+#[test]
+fn two_cpus_break_one_page() {
+    passes("two_cpus_break_one_page", 5_000);
+}
+#[test]
+fn a_reader_never_sees_the_old_page() {
+    passes("a_reader_never_sees_the_old_page", 5_000);
+}
+/// Each of three CPUs has a part of its own in it.
+#[test]
+fn an_old_page_goes_after_the_flush() {
+    machine::passes_with(&KERNEL, "an_old_page_goes_after_the_flush", 3, 5_000);
+}
+#[test]
+fn parent_and_child_write_at_once() {
+    passes("parent_and_child_write_at_once", 5_000);
+}
+#[test]
+fn a_fork_beside_a_copy() {
+    passes("a_fork_beside_a_copy", 5_000);
+}
+#[test]
 fn code_runs_whichever_way_it_comes() {
     passes("code_runs_whichever_way_it_comes", 5_000);
 }
