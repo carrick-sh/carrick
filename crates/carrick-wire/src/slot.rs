@@ -82,7 +82,8 @@ pub enum Request {
     /// Answered when there are bytes, and `count` is how many came. A `count` of 0 without an error is
     /// the end of the stream.
     Recv { stream: StreamId, into: Span },
-    /// `count` is how many bytes the host took.
+    /// `count` is how many bytes the host took. Fewer than all without an error is no end: whoever takes them had no
+    /// more room just then, and the kernel sends the rest again.
     Send { stream: StreamId, from: Span },
     /// Answered when the embedder wants something. The buffer gets a [`Command`](crate::Command) and its
     /// payload, and `count` is the length of both.
