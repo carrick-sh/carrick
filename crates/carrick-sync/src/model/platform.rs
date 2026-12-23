@@ -1,6 +1,8 @@
 //! A machine for the model. Each loom thread is a CPU with one kernel thread on it: when that sleeps,
 //! its CPU is idle.
-use crate::{At, Clock, Drain, DrainList, Errand, Keep, MaySleep, Platform, State, Ticks, *};
+//!
+//! `carrick-kernel` compiles this file too, for its own model. So whatever is this crate's comes through `super`.
+use super::{queues, sync::*};
 use carrick_wire::CpuId;
 use loom::{
     cell::UnsafeCell,
@@ -124,6 +126,15 @@ impl Seat {
     pub fn is_on(&self, thread: &Thread) {
         self.thread.set(thread.clone()).expect("once")
     }
+    /// Its thread is new, and any CPU may take it once it is queued.
+    pub fn begins(&self) {
+        // SAFETY: loom checks it.
+        self.saved.with_mut(|s| unsafe { *s = Some(current()) })
+    }
+    /// A CPU takes it out of the run queue. False if it wasn't there.
+    pub fn taken(&self) -> bool {
+        self.queued.swap(false, SeqCst)
+    }
     /// On that CPU. Its scheduler says so when the thread has another one than before.
     pub fn goes_on(&self, cpu: usize) {
         if CPU.with(|c| c.replace(cpu)) != cpu {
@@ -226,8 +237,7 @@ unsafe impl<const ONE: bool> Platform for Loom<ONE> {
         let thread = seat.saved.with(|s| unsafe { (*s).clone() });
         let thread = thread.expect("I5: queued before its registers were saved");
         // From here on it may run, and save them again.
-        let before = order!(SeqCst, QueueCarriesNothing);
-        assert!(!seat.queued.swap(true, before), "I5: queued twice");
+        assert!(!seat.queued.swap(true, queues()), "I5: queued twice");
         thread.unpark();
         // It may run, and wait again, before we go on.
         seat.run_queue.fetch_add(1, AcqRel);
