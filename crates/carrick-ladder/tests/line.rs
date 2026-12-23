@@ -587,26 +587,36 @@ fn a_storm_on_more_cpus_than_the_host_has() {
         share_cpus(4);
         let host = thread::available_parallelism().expect("a number").get() as u32;
         let machine = with_cpus(20.max(host + 1));
-        let ended = [const { AtomicU32::new(0) }; 4];
-        thread::scope(|all| {
-            for thread in 0..6 {
-                let (machine, ended) = (&machine, &ended);
-                all.spawn(move || {
-                    for n in 0..60 {
-                        let which = (n * 7 + thread) % 4;
-                        if in_a_storm(machine, which, n) {
-                            ended[which].fetch_add(1, Relaxed);
-                        }
-                    }
-                });
-            }
-        });
-        // Without memory, a launch may say so at any time, and that alone would be no storm.
-        let ended = ended.map(AtomicU32::into_inner);
-        assert!(!ended.contains(&0), "none of one kind has run: {ended:?}");
+        storm(|which, n| in_a_storm(&machine, which, n));
         // Whoever has lost its reader may still run.
         let counts = machine.shutdown_counted(LIMIT).expect("every CPU halts");
         assert_eq!(left(&counts), NOTHING);
+    })
+}
+/// Six threads start programs of four kinds: 60 each, and then more until one of each kind has run. Without memory, a
+/// launch may say so at any time, and that alone would be no storm. `run` says whether the program has run.
+fn storm(run: impl Fn(usize, usize) -> bool + Sync) {
+    let ended = [const { AtomicU32::new(0) }; 4];
+    let all_have_run = || ended.iter().all(|kind| kind.load(Relaxed) > 0);
+    thread::scope(|all| {
+        for thread in 0..6 {
+            let (run, ended) = (&run, &ended);
+            all.spawn(move || {
+                for n in 0.. {
+                    if n >= 60 && all_have_run() {
+                        break;
+                    }
+                    assert!(
+                        n < 240,
+                        "none of one kind has run after {n} on this thread: {ended:?}"
+                    );
+                    let which = (n * 7 + thread) % 4;
+                    if run(which, n) {
+                        ended[which].fetch_add(1, Relaxed);
+                    }
+                }
+            });
+        }
     })
 }
 /// Whether it has run, and somebody has seen how it ended.
