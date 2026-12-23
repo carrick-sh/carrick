@@ -357,22 +357,20 @@ impl<P: Platform> SpinLock<P> {
         loop {
             let now = self.state.load(Relaxed);
             let may_take = match now {
-                OPEN => true,
                 LEFT if has_asked || held_back == Self::PATIENCE || wrong!(NobodyHoldsBack) => true,
                 LEFT => {
                     held_back += 1;
                     false
                 }
-                _ => {
-                    // Each time, because whoever gets in takes it back, for all of us.
-                    if self.asked.load(Relaxed) == 0 && !wrong!(NobodyAsks) {
-                        has_asked |= self.asked.cas(0, 1, Relaxed, Relaxed).is_ok()
-                    }
-                    false
-                }
+                _ => now == OPEN,
             };
             if may_take && self.state.cas(now, HELD, Acquire, Relaxed).is_ok() {
                 break;
+            }
+            // Whatever we have seen, we haven't got it. A CPU may see the lock open at each look, and be too late
+            // each time. And we ask each time, because whoever gets in takes it back, for all of us.
+            if self.asked.load(Relaxed) == 0 && !wrong!(NobodyAsks) {
+                has_asked |= self.asked.cas(0, 1, Relaxed, Relaxed).is_ok()
             }
             relax(n);
             n = n.saturating_add(1);
