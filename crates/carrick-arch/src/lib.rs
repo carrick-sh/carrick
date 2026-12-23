@@ -110,6 +110,8 @@ pub unsafe trait Arch: Sized + 'static {
 
     fn cpu() -> &'static CpuHead;
     fn now() -> Ticks;
+    /// Sets this CPU's only alarm, or none. If the last one has just rung, this one may be lost with it: set it
+    /// again once [`CpuHead::ALARM`] was in `pending`.
     fn alarm(at: Option<Ticks>);
     /// Returns once `pending` is non-zero.
     fn idle();

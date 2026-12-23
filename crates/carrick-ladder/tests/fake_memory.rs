@@ -272,9 +272,14 @@ fn memory_runs_out_at_each_allocation() {
             for ((what, make), asks) in MAKERS.into_iter().zip(ASKS) {
                 let before = hoard.frames(cx);
                 let new = refuse_each(cx, &mut hoard, None, (what, make));
-                // A stack stays for the next one, so from now on none is new.
+                // A stack stays for the next one, so from now on none is new. It is the machine's first, so its
+                // page table stays too.
                 let frames = refuse_each(cx, &mut hoard, None, (what, make));
-                let stays = if new > frames { KernelStack::PAGES } else { 0 };
+                let stays = if new > frames {
+                    KernelStack::PAGES + 1
+                } else {
+                    0
+                };
                 let mut pieces = 0;
                 for size in 0..hoard.0.len() {
                     // Until it needs no more of them than there are.
