@@ -1,7 +1,20 @@
-//! Builds, traces, runs, and sorts `conformance-probes/` programs from `origin/main` by the
-//! earliest slice in `docs/design/DESIGN.md` and `docs/design/SLICES.md` that has all their calls.
+//! Sorts the test programs of the old carrick (`conformance-probes/` on `main`) by the first slice of
+//! `docs/design/DESIGN.md` that has every call and every file they use.
 //!
-//! Linux-only. Writes structured JSON data and renders `docs/design/linux-tests.md` from that data.
+//! It builds each program, traces it once, and runs it many times in a container. What it measures goes to
+//! `linux-tests.json`. What a person decided stays in `linux-tests-notes.json`. `docs/design/linux-tests.md` shows both.
+//!
+//! Linux only. It needs Docker, `strace`, and a clean checkout of `main` for `--probes`, not under `/tmp`:
+//!
+//! ```text
+//! cargo run --release -p carrick-ladder --bin sort_probes -- --probes ../main/conformance-probes
+//! ```
+//!
+//! | Option | |
+//! |---|---|
+//! | `--only NAME,NAME` | Measure only these again, and keep the other rows |
+//! | `--render-only` | Write the page again, after a note or `DESIGN.md` has changed |
+//! | `--compare-with COMMIT` | Say which programs have changed on `main` since the last run, and fail if any has |
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -20,7 +33,7 @@ mod linux {
     use std::{
         collections::{BTreeMap, BTreeSet},
         env, fs,
-        io::{Read, Write},
+        io::Read,
         os::unix::process::{CommandExt, ExitStatusExt},
         path::{Path, PathBuf},
         process::{Command, Stdio},
@@ -34,6 +47,8 @@ mod linux {
     };
 
     const RUN_TIMEOUT: Duration = Duration::from_secs(10);
+    /// The exit code of a run that we had to stop.
+    const TIMED_OUT: i32 = -999;
     const STRACE_TIMEOUT: Duration = Duration::from_secs(20);
     const BUILD_BATCH: usize = 64;
     /// Maximum stdout size stored inline next to `output_digest` in `linux-tests.json`.
@@ -43,8 +58,29 @@ mod linux {
     const FIXED_GROUP: &str = "root:x:0:\nnogroup:x:65534:\n";
     const FIXED_HOSTS: &str = "127.0.0.1 localhost\n127.0.1.1 carrick\n::1 localhost\n";
     const FIXED_NSSWITCH: &str = "hosts: files dns\n";
-    const FIXED_RESOLV_CONF: &str = "nameserver 127.0.0.1\n";
-    const FIXED_LIMITS_DESC: &str = "NOFILE 1024:524288, STACK 8192 KiB:unlimited, CORE 0:unlimited, DATA unlimited:unlimited, AS unlimited:unlimited, FSIZE unlimited:unlimited, CPU unlimited:unlimited (MEMLOCK, NPROC, MSGQUEUE, RTPRIO, and SIGPENDING stay at host limits because unprivileged user namespaces cannot raise them above host hard limits)";
+    const FIXED_RESOLV_CONF: &str = "nameserver 192.0.2.1\n";
+    /// An address that nobody has (RFC 5737).
+    const FIXED_DNS: &str = "192.0.2.1";
+    /// Docker would give its own daemon's limits.
+    const LIMITS: [&str; 15] = [
+        "core=0:-1",
+        "cpu=-1",
+        "data=-1",
+        "fsize=-1",
+        "locks=-1",
+        "memlock=8388608",
+        "msgqueue=819200",
+        "nice=0",
+        "nofile=1024:524288",
+        "nproc=-1",
+        "rss=-1",
+        "rtprio=0",
+        "rttime=-1",
+        "sigpending=65536",
+        "stack=8388608:-1",
+    ];
+    /// The table "The files under `/proc`, `/sys` and `/dev`" in it is what this sorts files by.
+    const DESIGN: &str = include_str!("../../../../docs/design/DESIGN.md");
     const ROOTFS_HELPER_BINS: &[&str] = &["/bin/sh", "/bin/true", "/bin/sleep"];
 
     /// Startup calls made by static musl + Rust `std` on every probe (verified on `clockgetres`).
@@ -65,6 +101,9 @@ mod linux {
         "write",
     ];
 
+    /// The slice of a program that a person has to look at.
+    const BY_HAND: &str = "check by hand";
+
     /// Old-carrick internals judged by what they actually do (never name alone).
     const CARRICK_INTERNALS: &[&str] = &["carrierwindowaccess"];
 
@@ -77,10 +116,15 @@ mod linux {
         sample_err: String,
     }
 
+    /// What a person decided about a program.
     #[derive(Clone, Debug, Default, Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct ProbeNote {
         #[serde(default)]
         slice: Option<String>,
+        /// Why `slice` may come before the slice that the trace asks for. Without this, that is an error.
+        #[serde(default)]
+        lowers: Option<String>,
         #[serde(default)]
         action: Option<String>,
         #[serde(default)]
@@ -90,13 +134,16 @@ mod linux {
         note: String,
     }
 
+    /// What was measured of a program. No note changes it.
     #[derive(Clone, Debug, Serialize, Deserialize)]
     struct ProbeRow {
         name: String,
         build_ok: bool,
         build_err: String,
         calls: BTreeMap<String, u64>,
-        slice: String,
+        /// Those under `/proc`, `/sys` and `/dev` that a call of it named.
+        files: Vec<String>,
+        /// Which slice each of its calls asks for: `SLICE: call`.
         slice_reasons: Vec<String>,
         repeatable: bool,
         exit_codes: Vec<i32>,
@@ -105,10 +152,6 @@ mod linux {
         needs: Vec<String>,
         action: String,
         reason: String,
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        category: String,
-        #[serde(skip)]
-        note: String,
         arm_only: bool,
         has_arm_code: bool,
         lines: usize,
@@ -117,12 +160,23 @@ mod linux {
         output: Option<String>,
     }
 
+    /// A program as the page shows it: what was measured, with the note on top.
+    #[derive(Clone, Debug)]
+    struct Sorted<'a> {
+        row: &'a ProbeRow,
+        slice: &'a str,
+        action: &'a str,
+        needs: Vec<&'a str>,
+        category: &'a str,
+        note: &'a str,
+    }
+
     #[derive(Clone, Debug, Serialize, Deserialize)]
     struct Report {
+        /// The commit of `main` whose programs these are.
+        commit: String,
         arch: String,
-        #[serde(default)]
         kernel: String,
-        #[serde(default)]
         paging: String,
         target: String,
         dynamic_target: String,
@@ -140,6 +194,8 @@ mod linux {
         socket_domains: Vec<String>,
         fcntl_cmds: Vec<String>,
         ioctl_cmds: Vec<(String, bool)>,
+        /// It opens files that aren't in [`Self::files`].
+        opens: bool,
         open_writes: bool,
         has_mmap_shared: bool,
         poll_waits: bool,
@@ -147,9 +203,7 @@ mod linux {
         sigbus_handlers: u64,
         other_signal_handler: bool,
         successful_execves: u64,
-        needs_proc: bool,
-        needs_sys: bool,
-        needs_dev_pty: bool,
+        files: BTreeSet<String>,
         needs_net_inet: bool,
         needs_net_later: bool,
         timed_out: bool,
@@ -165,6 +219,7 @@ mod linux {
                 socket_domains: Vec::new(),
                 fcntl_cmds: Vec::new(),
                 ioctl_cmds: Vec::new(),
+                opens: false,
                 open_writes: false,
                 has_mmap_shared: false,
                 poll_waits: false,
@@ -172,9 +227,7 @@ mod linux {
                 sigbus_handlers: 0,
                 other_signal_handler: false,
                 successful_execves: 0,
-                needs_proc: false,
-                needs_sys: false,
-                needs_dev_pty: false,
+                files: BTreeSet::new(),
                 needs_net_inet: false,
                 needs_net_later: false,
                 timed_out: false,
@@ -200,7 +253,7 @@ mod linux {
         only: Option<BTreeSet<String>>,
         runs: usize,
         render_only: bool,
-        reapply_notes: bool,
+        compare_with: Option<String>,
     }
 
     fn default_targets() -> (&'static str, &'static str) {
@@ -225,7 +278,7 @@ mod linux {
         let mut only = None;
         let mut runs = 20usize;
         let mut render_only = false;
-        let mut reapply_notes = false;
+        let mut compare_with = None;
 
         let mut it = env::args().skip(1);
         while let Some(arg) = it.next() {
@@ -249,7 +302,7 @@ mod linux {
                         .expect("usize runs")
                 }
                 "--render-only" => render_only = true,
-                "--reapply-notes" => reapply_notes = true,
+                "--compare-with" => compare_with = Some(it.next().expect("--compare-with value")),
                 other => panic!("unknown arg: {other}"),
             }
         }
@@ -264,7 +317,7 @@ mod linux {
             only,
             runs,
             render_only,
-            reapply_notes,
+            compare_with,
         }
     }
 
@@ -318,109 +371,226 @@ mod linux {
             .unwrap_or_else(|e| panic!("parse notes {}: {e}", path.display()))
     }
 
-    fn validate_notes(
-        rows: &[ProbeRow],
-        notes: &BTreeMap<String, ProbeNote>,
-    ) -> Result<(), String> {
-        let seen: BTreeSet<&str> = rows
-            .iter()
-            .filter(|r| notes.contains_key(&r.name))
-            .map(|r| r.name.as_str())
-            .collect();
-        let unknown: Vec<&str> = notes
-            .keys()
-            .map(String::as_str)
-            .filter(|k| !seen.contains(k))
-            .collect();
-        if !unknown.is_empty() {
-            return Err(format!(
-                "linux-tests-notes.json names unknown probes: {unknown:?}"
-            ));
+    /// Puts the notes on top of what was measured.
+    fn sort<'a>(
+        rows: &'a [ProbeRow],
+        notes: &'a BTreeMap<String, ProbeNote>,
+    ) -> Result<Vec<Sorted<'a>>, String> {
+        let names: BTreeSet<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        for name in notes.keys() {
+            if !names.contains(name.as_str()) {
+                return Err(format!("{name}: there is a note, and no such program"));
+            }
         }
-        let slice1: Vec<&str> = rows
-            .iter()
-            .filter(|r| r.slice == "1")
-            .map(|r| r.name.as_str())
-            .collect();
-        if !slice1.is_empty() {
-            return Err(format!(
-                "no probe belongs in slice 1 (startup calls are slice 2): {slice1:?}"
-            ));
+        let sorted = rows.iter().map(|row| sort_row(row, notes.get(&row.name)));
+        let (sorted, wrong): (Vec<_>, Vec<_>) = sorted.partition(Result::is_ok);
+        if !wrong.is_empty() {
+            let wrong: Vec<String> = wrong.into_iter().filter_map(Result::err).collect();
+            return Err(wrong.join("\n"));
         }
-        let open: Vec<&str> = rows
-            .iter()
-            .filter(|r| r.slice == "check by hand")
-            .map(|r| r.name.as_str())
-            .collect();
-        if !open.is_empty() {
-            return Err(format!("unresolved check-by-hand probes remain: {open:?}"));
-        }
-        let uncategorized: Vec<&str> = rows
-            .iter()
-            .filter(|r| {
-                r.build_ok && r.action != "leave" && r.exit_codes != [0] && r.category.is_empty()
-            })
-            .map(|r| r.name.as_str())
-            .collect();
-        if !uncategorized.is_empty() {
-            return Err(format!(
-                "non-zero/timeout probes missing category (peer|linux) in notes: {uncategorized:?}"
-            ));
-        }
-        Ok(())
+        Ok(sorted.into_iter().flatten().collect())
     }
 
-    fn apply_notes(rows: &mut [ProbeRow], notes: &BTreeMap<String, ProbeNote>, strict: bool) {
-        for row in rows.iter_mut() {
-            if row.slice == "1" {
-                row.slice = "2".to_owned();
-                if row.slice_reasons.is_empty() {
-                    row.slice_reasons
-                        .push("2: startup calls (DESIGN.md §7)".to_owned());
-                }
+    fn sort_row<'a>(row: &'a ProbeRow, note: Option<&'a ProbeNote>) -> Result<Sorted<'a>, String> {
+        let name = &row.name;
+        for file in &row.files {
+            if slice_of_file(file).is_none() {
+                return Err(format!(
+                    "{name} uses {file}, and DESIGN.md's table of files doesn't have it"
+                ));
             }
-            if let Some(n) = notes.get(&row.name) {
-                if let Some(sl) = &n.slice {
-                    row.slice = sl.clone();
-                }
-                if let Some(act) = &n.action {
-                    row.action = act.clone();
-                }
-                for need in &n.needs {
-                    if !row.needs.contains(need) {
-                        row.needs.push(need.clone());
+        }
+        let calls = row
+            .slice_reasons
+            .iter()
+            .filter_map(|reason| Some(reason.split_once(':')?.0));
+        let files = row.files.iter().filter_map(|file| slice_of_file(file));
+        let asked: Vec<&str> = calls.chain(files).collect();
+        // What the tool couldn't decide, a note may. What it did decide is another matter.
+        let needed = asked
+            .iter()
+            .copied()
+            .filter(|slice| *slice != BY_HAND)
+            .max_by_key(|slice| slice_rank(slice))
+            .unwrap_or("2");
+        let mut sorted = Sorted {
+            row,
+            slice: if asked.contains(&BY_HAND) {
+                BY_HAND
+            } else {
+                needed
+            },
+            action: &row.action,
+            needs: row.needs.iter().map(String::as_str).collect(),
+            category: "",
+            note: "",
+        };
+        if let Some(note) = note {
+            if let Some(slice) = &note.slice {
+                let lower = slice_rank(slice) < slice_rank(needed);
+                match &note.lowers {
+                    None if lower => {
+                        return Err(format!(
+                            "{name}: its note says slice {slice}, but it needs slice {needed}: {:?} {:?}. If the note is \
+                             right, it has to say why in \"lowers\"",
+                            row.slice_reasons, row.files
+                        ));
                     }
+                    Some(_) if !lower => {
+                        return Err(format!(
+                            "{name}: its note has \"lowers\", but slice {slice} is not before slice {needed}"
+                        ));
+                    }
+                    _ => {}
                 }
-                if let Some(cat) = &n.category {
-                    row.category = cat.clone();
-                }
-                row.note = n.note.clone();
+                sorted.slice = slice;
             }
+            if let Some(action) = &note.action {
+                sorted.action = action;
+            }
+            for need in &note.needs {
+                if !sorted.needs.contains(&need.as_str()) {
+                    sorted.needs.push(need);
+                }
+            }
+            sorted.category = note.category.as_deref().unwrap_or_default();
+            sorted.note = &note.note;
         }
-        if strict && let Err(err) = validate_notes(rows, notes) {
-            panic!("{err}");
+        if sorted.slice == BY_HAND {
+            return Err(format!(
+                "{name}: somebody has to look, and write a note: {:?}",
+                row.slice_reasons
+            ));
         }
+        if row.build_ok
+            && sorted.action != "leave"
+            && row.exit_codes != [0]
+            && sorted.category.is_empty()
+        {
+            return Err(format!(
+                "{name}: it ended with {:?}, so its note needs a category, \"peer\" or \"linux\"",
+                row.exit_codes
+            ));
+        }
+        Ok(sorted)
+    }
+
+    /// What a table says after the line that has `title`: the first column, without its stars, and the names in the last.
+    fn table<'a>(text: &'a str, title: &str) -> Vec<(&'a str, Vec<&'a str>)> {
+        let lines = text
+            .lines()
+            .skip_while(|line| !line.contains(title))
+            .skip(1);
+        let mut rows = lines
+            .skip_while(|line| !line.starts_with('|'))
+            .take_while(|line| line.starts_with('|'));
+        // Its head, and the line under it.
+        assert!(rows.nth(1).is_some(), "DESIGN.md has no table {title:?}");
+        rows.map(|line| {
+            let mut cells = line.trim_matches('|').split('|');
+            let first = cells.next().unwrap_or_default().trim().trim_matches('*');
+            let last = cells.next_back().unwrap_or_default();
+            // What stands between two marks.
+            (first, last.split('`').skip(1).step_by(2).collect())
+        })
+        .collect()
+    }
+
+    /// The slice that brings a file under `/proc`, `/sys` or `/dev`. `DESIGN.md` has the list.
+    fn slice_of_file(file: &str) -> Option<&'static str> {
+        table(DESIGN, "**The files under")
+            .into_iter()
+            .find_map(|(slice, files)| files.contains(&file).then_some(slice))
+    }
+
+    /// Which programs differ between two commits of `main`, with git's letter for what happened to each.
+    fn changed_programs(repository: &Path, from: &str, to: &str) -> Result<String, String> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repository)
+            .args(["diff", "--name-status", "--no-renames", from, to, "--"])
+            .args(
+                ["src", "Cargo.toml", "Cargo.lock"]
+                    .map(|part| format!(":/conformance-probes/{part}")),
+            )
+            .output()
+            .map_err(|why| format!("git: {why}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// The commit that `folder` has checked out. Its programs must be exactly that commit's.
+    fn commit_of(folder: &Path) -> String {
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(folder)
+                .args(args)
+                .output();
+            let out = out.unwrap_or_else(|why| panic!("run git: {why}"));
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let changed = git(&[
+            "status",
+            "--porcelain",
+            "--",
+            "src",
+            "Cargo.toml",
+            "Cargo.lock",
+        ]);
+        assert_eq!(
+            changed,
+            "",
+            "{} has changes that no commit has",
+            folder.display()
+        );
+        git(&["rev-parse", "HEAD"])
+    }
+
+    fn read_report(path: &Path) -> Report {
+        let text =
+            fs::read_to_string(path).unwrap_or_else(|why| panic!("{}: {why}", path.display()));
+        serde_json::from_str(&text).unwrap_or_else(|why| panic!("{}: {why}", path.display()))
     }
 
     pub fn main() {
         let args = parse_args();
         let notes = load_notes(&args.notes_path);
-        if args.render_only || args.reapply_notes {
-            let text = fs::read_to_string(&args.data_path).expect("read data JSON");
-            let mut report: Report = serde_json::from_str(&text).expect("parse data JSON");
-            apply_notes(&mut report.probes, &notes, true);
-            if args.reapply_notes {
-                write_report(&report, &args.data_path);
+        if let Some(commit) = &args.compare_with {
+            let sorted = read_report(&args.data_path).commit;
+            match changed_programs(Path::new("."), &sorted, commit) {
+                Ok(changed) if changed.is_empty() => {
+                    println!("Nothing has changed since {sorted}.")
+                }
+                Ok(changed) => {
+                    eprint!(
+                        "These have changed since {sorted}, and must be sorted again:\n{changed}"
+                    );
+                    std::process::exit(1);
+                }
+                Err(why) => panic!("{why}"),
             }
-            render_markdown(&report, &args.markdown_path);
-            print_summary(&report);
+            return;
+        }
+        if args.render_only {
+            finish(&read_report(&args.data_path), &notes, &args.markdown_path);
             return;
         }
 
         assert_outside_tmp(&args.probes_dir, "probes directory");
         assert_outside_tmp(&args.work_dir, "work directory");
         fs::create_dir_all(&args.work_dir).expect("create work directory");
-        let static_rootfs = prepare_rootfs(&args.work_dir.join("rootfs-static"), &[]);
+        let commit = commit_of(&args.probes_dir);
 
         let bin_src_dir = args.probes_dir.join("src/bin");
         let mut names: Vec<String> = fs::read_dir(&bin_src_dir)
@@ -435,8 +605,20 @@ mod linux {
             })
             .collect();
         names.sort();
+        // The rows that this run doesn't measure.
+        let mut rows = Vec::new();
         if let Some(only) = &args.only {
+            for name in only {
+                assert!(names.contains(name), "there is no program {name}");
+            }
             names.retain(|n| only.contains(n));
+            let before = read_report(&args.data_path);
+            assert_eq!(
+                before.commit, commit,
+                "the other rows are from another commit: sort them all"
+            );
+            rows = before.probes;
+            rows.retain(|row| !only.contains(&row.name));
         }
 
         eprintln!(
@@ -476,35 +658,30 @@ mod linux {
             .join("target")
             .join(&args.dynamic_target)
             .join("release");
-        let dyn_extra_bins: Vec<PathBuf> = vdso_names
-            .iter()
-            .filter(|n| !dyn_errs.contains_key(*n))
-            .map(|n| dyn_bin_dir.join(n))
-            .collect();
-        let dyn_rootfs = if dyn_extra_bins.is_empty() {
-            static_rootfs.clone()
-        } else {
-            prepare_rootfs(&args.work_dir.join("rootfs-dynamic"), &dyn_extra_bins)
+        let place = |folder: &str, bin_dir: &Path, names: &mut dyn Iterator<Item = &String>| {
+            let bins: Vec<PathBuf> = names.map(|name| bin_dir.join(name)).collect();
+            Linux::new(prepare_rootfs(&args.work_dir.join(folder), &bins))
         };
+        let mut built = names.iter().filter(|name| !build_errs.contains_key(*name));
+        let linux = Arc::new(place("rootfs-static", &musl_bin_dir, &mut built));
+        let mut built = vdso_names
+            .iter()
+            .filter(|name| !dyn_errs.contains_key(*name));
+        let dynamic = Arc::new(place("rootfs-dynamic", &dyn_bin_dir, &mut built));
         let vdso_set: BTreeSet<String> = vdso_names.into_iter().collect();
 
         let total = names.len();
-        let mut rows = Vec::with_capacity(total);
         let names_arc = Arc::new(names);
         let workers = 4.min(total.max(1));
         let next_idx = Arc::new(AtomicU64::new(0));
         let work_dir_arc = Arc::new(args.work_dir.clone());
-        let static_rootfs_arc = Arc::new(static_rootfs);
-        let dyn_rootfs_arc = Arc::new(dyn_rootfs);
         let mut handles = Vec::new();
         for _ in 0..workers {
             let names = names_arc.clone();
             let next_idx = next_idx.clone();
             let work_dir = work_dir_arc.clone();
-            let static_rootfs = static_rootfs_arc.clone();
-            let dyn_rootfs = dyn_rootfs_arc.clone();
-            let musl_bin_dir = musl_bin_dir.clone();
-            let dyn_bin_dir = dyn_bin_dir.clone();
+            let linux = linux.clone();
+            let dynamic = dynamic.clone();
             let bin_src_dir = bin_src_dir.clone();
             let build_errs = build_errs.clone();
             let dyn_errs = dyn_errs.clone();
@@ -521,21 +698,18 @@ mod linux {
                     let row = evaluate_probe(
                         name,
                         &work_dir,
-                        &static_rootfs,
-                        &dyn_rootfs,
+                        &linux,
+                        &dynamic,
                         &bin_src_dir,
-                        &musl_bin_dir,
-                        &dyn_bin_dir,
                         build_errs.get(name).map(String::as_str),
                         dyn_errs.get(name).map(String::as_str),
                         vdso_set.contains(name),
                         runs,
                     );
                     eprintln!(
-                        "[{:3}/{total}] {:32} slice={:<13} act={:<6} rep={} rc={:?}",
+                        "[{:3}/{total}] {:32} act={:<6} rep={} rc={:?}",
                         i + 1,
                         row.name,
-                        row.slice,
                         row.action,
                         row.repeatable,
                         row.exit_codes
@@ -550,12 +724,12 @@ mod linux {
         }
         rows.sort_by(|a, b| a.name.cmp(&b.name));
         mark_exact_source_duplicates(&args.probes_dir.join("src/bin"), &mut rows);
-        apply_notes(&mut rows, &notes, false);
 
         let kernel = carrick_ladder::native::linux_kernel_release()
             .unwrap_or_else(|e| format!("unknown ({e})"));
         let paging = detect_paging_label();
         let report = Report {
+            commit,
             arch: env::consts::ARCH.to_owned(),
             kernel,
             paging,
@@ -565,17 +739,21 @@ mod linux {
             baseline_calls: BASELINE_CALLS.iter().map(|s| (*s).to_owned()).collect(),
             probes: rows,
         };
-        if args.only.is_none()
-            && let Err(err) = validate_notes(&report.probes, &notes)
-        {
-            let raw_path = args.data_path.with_extension("raw.json");
-            write_report(&report, &raw_path);
-            panic!("{err} (raw output saved to {})", raw_path.display());
-        }
         write_report(&report, &args.data_path);
-        render_markdown(&report, &args.markdown_path);
-        print_summary(&report);
+        finish(&report, &notes, &args.markdown_path);
         let _ = fs::remove_dir_all(&args.work_dir);
+    }
+
+    /// Writes the page, if every program has its place.
+    fn finish(report: &Report, notes: &BTreeMap<String, ProbeNote>, page: &Path) {
+        let sorted = sort(&report.probes, notes).unwrap_or_else(|why| panic!("{why}"));
+        let text = render_markdown_string(report, &sorted);
+        fs::write(page, text).unwrap_or_else(|why| panic!("{}: {why}", page.display()));
+        let mut slices: BTreeMap<&str, usize> = BTreeMap::new();
+        for p in &sorted {
+            *slices.entry(p.slice).or_default() += 1;
+        }
+        eprintln!("{} programs, by slice: {slices:?}", sorted.len());
     }
 
     /// Writes `report` as valid JSON with one compact line per probe so a changed row is a single
@@ -583,6 +761,7 @@ mod linux {
     fn serialize_report(report: &Report) -> String {
         #[derive(Serialize)]
         struct Header<'a> {
+            commit: &'a str,
             arch: &'a str,
             kernel: &'a str,
             paging: &'a str,
@@ -592,6 +771,7 @@ mod linux {
             baseline_calls: &'a [String],
         }
         let header = serde_json::to_string(&Header {
+            commit: &report.commit,
             arch: &report.arch,
             kernel: &report.kernel,
             paging: &report.paging,
@@ -852,7 +1032,7 @@ mod linux {
             }
         }
         let code = if timed_out {
-            -999
+            TIMED_OUT
         } else {
             match exit {
                 Some(Ok(status)) => status
@@ -948,10 +1128,8 @@ mod linux {
         }
     }
 
-    /// Creates a minimal root directory owned by the invoking host user (mapped to uid/gid 0
-    /// inside `--user --map-root-user`) with fixed files and helper binaries. Shared libraries
-    /// are copied only for non-static binaries (`ROOTFS_HELPER_BINS` and any `dynamic_bins`).
-    fn prepare_rootfs(root: &Path, dynamic_bins: &[PathBuf]) -> PathBuf {
+    /// The root folder of every run: a few fixed files, three helpers, and `programs`, each as `/NAME`.
+    fn prepare_rootfs(root: &Path, programs: &[PathBuf]) -> PathBuf {
         assert_outside_tmp(root, "rootfs directory");
         let _ = fs::remove_dir_all(root);
         for (rel, mode) in [
@@ -983,7 +1161,6 @@ mod linux {
         }
         std::os::unix::fs::symlink("pts/ptmx", root.join("dev/ptmx"))
             .expect("symlink /dev/ptmx -> pts/ptmx");
-        write_rootfs_file(root, "probe", "", 0o755);
         write_rootfs_file(root, "etc/passwd", FIXED_PASSWD, 0o644);
         write_rootfs_file(root, "etc/group", FIXED_GROUP, 0o644);
         write_rootfs_file(root, "etc/hostname", &format!("{FIXED_HOSTNAME}\n"), 0o644);
@@ -998,23 +1175,134 @@ mod linux {
             copy_with_mode(src, &root.join(rel), 0o755);
             copy_ldd_libs(root, src, &mut copied_libs);
         }
-        for dyn_bin in dynamic_bins {
-            copy_ldd_libs(root, dyn_bin, &mut copied_libs);
+        for program in programs {
+            let name = program.file_name().expect("a program has a name");
+            copy_with_mode(program, &root.join(name), 0o755);
+            copy_ldd_libs(root, program, &mut copied_libs);
         }
         root.to_path_buf()
     }
 
-    /// Runs `exe` as PID 1 inside its own user, mount (read-only root-owned rootfs, fresh `/tmp`,
-    /// `/dev/shm`, `/work`, `/dev/pts`, `/proc`, bound `/dev/*` and `/sys`), UTS (`carrick`), and
-    /// network (`lo` up) namespace with fixed resource limits.
-    fn isolated_cmd(cwd: &Path, rootfs: &Path, exe: &Path, trace_file: Option<&Path>) -> Command {
+    /// Real Linux, as carrick runs a program: process 1 of a container of its own, whose root is the real one.
+    struct Linux {
+        rootfs: PathBuf,
+        image: String,
+    }
+    impl Linux {
+        fn new(rootfs: PathBuf) -> Linux {
+            assert_outside_tmp(&rootfs, "rootfs directory");
+            let mut tar = Command::new("tar")
+                .args([
+                    "--create",
+                    "--owner=0",
+                    "--group=0",
+                    "--numeric-owner",
+                    "--directory",
+                ])
+                .arg(&rootfs)
+                .arg(".")
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("run tar");
+            let archive = tar.stdout.take().expect("tar's output");
+            let out = Command::new("docker")
+                .args(["import", "-"])
+                .stdin(archive)
+                .output()
+                .expect("run docker");
+            let tar = tar.wait().expect("wait for tar");
+            assert!(tar.success(), "tar: {tar}");
+            assert!(
+                out.status.success(),
+                "docker import: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let image = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            Linux { rootfs, image }
+        }
+
+        fn run(&self, name: &str) -> RunOut {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let number = NEXT.fetch_add(1, Ordering::Relaxed);
+            let container = format!("carrick-sort-{}-{number}-{name}", std::process::id());
+            let mut command = Command::new("docker");
+            command
+                .args(["run", "--rm", "--log-driver", "none", "--name", &container])
+                .args([
+                    "--hostname",
+                    FIXED_HOSTNAME,
+                    "--network",
+                    "none",
+                    "--dns",
+                    FIXED_DNS,
+                ])
+                .args(["--read-only", "--tmpfs", "/tmp:mode=1777"])
+                .args(["--tmpfs", "/work:mode=0755", "--workdir", "/work"])
+                // Linux has to answer, and not what Docker puts before it.
+                .args(["--security-opt", "seccomp=unconfined"])
+                .args(["--security-opt", "apparmor=unconfined"]);
+            for limit in LIMITS {
+                command.args(["--ulimit", limit]);
+            }
+            command.arg(&self.image).arg(format!("/{name}"));
+            let mut run = run_with_timeout(command, RUN_TIMEOUT);
+            match run.code {
+                TIMED_OUT => {
+                    // It may end by itself just now.
+                    let _ = Command::new("docker").args(["kill", &container]).output();
+                }
+                // Docker's own way to say that a signal killed it.
+                code @ 129..=192 => run.code = 128 - code,
+                125..=127 => panic!("{name}: Docker didn't run it: {}", run.stderr),
+                _ => {}
+            }
+            run
+        }
+    }
+    impl Drop for Linux {
+        fn drop(&mut self) {
+            let out = Command::new("docker").args(["rmi", &self.image]).output();
+            if !out.is_ok_and(|out| out.status.success()) {
+                eprintln!("the image {} stays behind", self.image);
+            }
+        }
+    }
+
+    /// Writes a copy of `program` that finds no vDSO, because it looks for names that aren't there. So it makes a real call
+    /// to read a clock, and the trace shows it.
+    fn hide_vdso(program: &Path, copy: &Path) {
+        let mut bytes =
+            fs::read(program).unwrap_or_else(|why| panic!("{}: {why}", program.display()));
+        // What the names begin with on x86-64 and on arm64.
+        for (name, other) in [
+            (b"__vdso_".as_slice(), b"__none_".as_slice()),
+            (b"__kernel_", b"__absent_"),
+        ] {
+            let mut from = 0;
+            while let Some(at) = bytes[from..]
+                .windows(name.len())
+                .position(|part| part == name)
+            {
+                from += at + name.len();
+                bytes[from - name.len()..from].copy_from_slice(other);
+            }
+        }
+        fs::write(copy, bytes).unwrap_or_else(|why| panic!("{}: {why}", copy.display()));
+        set_mode(copy, 0o755);
+    }
+
+    /// The program under `strace`, as process 1 of namespaces of its own. Its root is only mapped, because the trace says
+    /// which calls and files a program uses and is no record of its answers. Those come from [`Linux::run`].
+    fn traced_cmd(cwd: &Path, rootfs: &Path, name: &str, exe: &Path, trace: &Path) -> Command {
         let rootfs = fs::canonicalize(rootfs).unwrap_or_else(|_| rootfs.to_path_buf());
         let exe = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+        let trace = resolve_with_ancestor(trace);
         assert_outside_tmp(&rootfs, "rootfs directory");
         assert_outside_tmp(&exe, "probe binary");
+        assert_outside_tmp(&trace, "trace file");
         let setup = concat!(
             "set -e; ",
-            "r=\"$1\"; exe=\"$2\"; ",
+            "r=\"$1\"; exe=\"$2\"; name=\"$4\"; umask 022; ",
             "mount --bind \"$r\" \"$r\"; ",
             "mount -o remount,bind,ro \"$r\"; ",
             "mount -t tmpfs -o mode=1777 tmpfs \"$r/tmp\"; ",
@@ -1023,8 +1311,8 @@ mod linux {
             "for d in null zero random urandom tty; do mount --bind \"/dev/$d\" \"$r/dev/$d\"; done; ",
             "mount -t devpts -o newinstance,ptmxmode=0666 devpts \"$r/dev/pts\"; ",
             "mount --rbind /sys \"$r/sys\"; ",
-            "mount --bind \"$exe\" \"$r/probe\"; ",
-            "mount -o remount,bind,ro \"$r/probe\"; ",
+            "mount --bind \"$exe\" \"$r/$name\"; ",
+            "mount -o remount,bind,ro \"$r/$name\"; ",
             "ip link set lo up; ",
             "hostname carrick; ",
             "ulimit -Sn 1024; ulimit -Hn 524288; ",
@@ -1045,27 +1333,19 @@ mod linux {
             "sh",
             "-c",
         ]);
-        if let Some(tf) = trace_file {
-            let tf = resolve_with_ancestor(tf);
-            assert_outside_tmp(&tf, "trace file");
-            cmd.arg(format!(
-                "{setup} exec strace -f -qq -s 64 -e trace=all -o \"$3\" unshare --pid --fork sh -c 'set -e; mount -t proc proc \"$1/proc\" && cd \"$1/work\" && exec /usr/bin/setsid /usr/sbin/chroot \"$1\" /probe' sh \"$r\""
-            ));
-            cmd.arg("sh").arg(&rootfs).arg(&exe).arg(&tf);
-        } else {
-            cmd.arg(format!(
-                "{setup} exec unshare --pid --fork sh -c 'set -e; mount -t proc proc \"$1/proc\" && cd \"$1/work\" && exec /usr/bin/setsid /usr/sbin/chroot \"$1\" /probe' sh \"$r\""
-            ));
-            cmd.arg("sh").arg(&rootfs).arg(&exe);
-        }
+        cmd.arg(format!(
+            "{setup} exec strace -f -y -qq -s 64 -e trace=all -o \"$3\" unshare --pid --fork sh -c 'set -e; mount -t proc proc \"$1/proc\" && cd \"$1/work\" && exec /usr/bin/setsid /usr/sbin/chroot \"$1\" \"/$2\"' sh \"$r\" \"$name\""
+        ));
+        cmd.arg("sh").arg(&rootfs).arg(&exe).arg(&trace).arg(name);
         cmd.current_dir(cwd);
         cmd
     }
 
     /// Strips `unshare`, inner `sh`, `mount`, and `chroot` setup syscalls from a trace recorded
-    /// outside `--pid --fork`, returning only lines starting at `execve("/probe", ...)` and
+    /// outside `--pid --fork`, returning only lines starting at the program's own `execve` and
     /// excluding lines emitted by the outer `unshare` parent process.
-    fn slice_probe_trace(raw: &str) -> Result<String, &'static str> {
+    fn slice_probe_trace(raw: &str, name: &str) -> Result<String, &'static str> {
+        let first = format!("execve(\"/{name}\",");
         let mut saw_first_line = false;
         let mut outer_pid: Option<String> = None;
         let mut probe_start: Option<usize> = None;
@@ -1083,12 +1363,12 @@ mod linux {
                 saw_first_line = true;
                 outer_pid = pid.map(str::to_owned);
             }
-            if rest.starts_with("execve(\"/probe\",") {
+            if rest.starts_with(&first) {
                 probe_start = Some(i);
                 break;
             }
         }
-        let start = probe_start.ok_or("trace never executed /probe")?;
+        let start = probe_start.ok_or("the trace never starts the program")?;
         let mut out = String::new();
         for raw_line in &lines[start..] {
             let line = raw_line.trim();
@@ -1238,7 +1518,108 @@ mod linux {
         out
     }
 
-    fn parse_strace(text: &str, timed_out: bool) -> TraceInfo {
+    /// Which arguments of a call are paths. Where a path may be relative to a descriptor, that comes just before it.
+    fn path_args(call: &str) -> &'static [usize] {
+        match call {
+            "open" | "creat" | "stat" | "lstat" | "access" | "readlink" | "chdir" | "truncate"
+            | "statfs" | "mkdir" | "rmdir" | "unlink" | "chmod" | "chown" | "lchown" | "utime"
+            | "utimes" | "mknod" | "acct" | "chroot" | "swapon" | "swapoff" | "execve"
+            | "umount2" | "getxattr" | "lgetxattr" | "setxattr" | "lsetxattr" | "listxattr"
+            | "llistxattr" | "removexattr" | "lremovexattr" => &[0],
+            "openat" | "openat2" | "newfstatat" | "statx" | "faccessat" | "faccessat2"
+            | "readlinkat" | "mkdirat" | "unlinkat" | "fchmodat" | "fchmodat2" | "fchownat"
+            | "utimensat" | "futimesat" | "mknodat" | "execveat" | "name_to_handle_at"
+            | "inotify_add_watch" | "fspick" | "open_tree" | "mount_setattr" | "quotactl" => &[1],
+            // What a symbolic link holds is only words.
+            "symlink" => &[1],
+            "symlinkat" => &[2],
+            "rename" | "link" | "mount" | "pivot_root" => &[0, 1],
+            "renameat" | "renameat2" | "linkat" | "move_mount" => &[1, 3],
+            "fanotify_mark" => &[4],
+            _ => &[],
+        }
+    }
+
+    /// The whole path of an argument in a trace that `strace -y` wrote. `root` is where the program's root is for `strace`.
+    fn path_of(args: &[&str], index: usize, root: &str) -> Option<String> {
+        let path = args.get(index)?.strip_prefix('"')?;
+        let path = &path[..path.rfind('"')?];
+        if path.starts_with('/') {
+            return Some(path.to_owned());
+        }
+        // `5</the/folder>`, or `AT_FDCWD</the/folder>`.
+        let folder = args
+            .get(index.checked_sub(1)?)?
+            .split_once('<')?
+            .1
+            .strip_suffix('>')?;
+        Some(format!(
+            "{}/{path}",
+            folder.strip_prefix(root).unwrap_or(folder)
+        ))
+    }
+
+    /// The arguments without what `strace -y` adds to each descriptor: `3</a/path>` is `3`.
+    fn without_paths(args: &str) -> String {
+        let mut out = String::new();
+        let (mut quoted, mut escaped, mut depth) = (false, false, 0);
+        for ch in args.chars() {
+            let after_descriptor =
+                out.ends_with(|c: char| c.is_ascii_digit()) || out.ends_with("AT_FDCWD");
+            match ch {
+                '<' if !quoted && (depth > 0 || after_descriptor) => depth += 1,
+                '>' if depth > 0 => depth -= 1,
+                _ if depth > 0 => {}
+                _ => {
+                    quoted ^= ch == '"' && !escaped;
+                    escaped = ch == '\\' && !escaped;
+                    out.push(ch);
+                }
+            }
+        }
+        out
+    }
+
+    /// The name by which `DESIGN.md` calls a file under `/proc`, `/sys` or `/dev`, or `None` for any other.
+    fn special_file(path: &str) -> Option<String> {
+        let mut parts: Vec<&str> = Vec::new();
+        for part in path.strip_prefix('/')?.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => drop(parts.pop()),
+                part => parts.push(part),
+            }
+        }
+        if !["proc", "sys", "dev"].contains(parts.first()?) {
+            return None;
+        }
+        match parts[..] {
+            ["dev", "shm", _, ..] => return Some("/dev/shm/<name>".to_owned()),
+            // Which groups there are depends on the machine.
+            ["sys", "fs", "cgroup", .., file] => {
+                return Some(format!("/sys/fs/cgroup/<group>/{file}"));
+            }
+            ["proc", _, "ns", _] => return Some("/proc/<pid>/ns/<name>".to_owned()),
+            _ => {}
+        }
+        let mut name = String::new();
+        for (index, part) in parts.iter().enumerate() {
+            let number = part.bytes().all(|byte| byte.is_ascii_digit());
+            let before = index.checked_sub(1).map(|before| parts[before]);
+            name.push('/');
+            name.push_str(match *part {
+                "self" if index == 1 && before == Some("proc") => "<pid>",
+                "thread-self" if index == 1 && before == Some("proc") => "<pid>/task/<tid>",
+                _ if number && index == 1 && before == Some("proc") => "<pid>",
+                _ if number && before == Some("task") => "<tid>",
+                _ if number => "<n>",
+                part => part,
+            });
+        }
+        Some(name)
+    }
+
+    fn parse_strace(text: &str, root: &str, timed_out: bool) -> TraceInfo {
         let mut info = TraceInfo::empty();
         info.timed_out = timed_out;
         for raw in text.lines() {
@@ -1268,6 +1649,15 @@ mod linux {
             *info.counts.entry(name.to_owned()).or_insert(0) += 1;
             let unfinished = after.contains("<unfinished ...>");
             let args = call_args(after);
+            let mut plain_path = false;
+            let parts = top_level_args(args);
+            for index in path_args(name) {
+                match path_of(&parts, *index, root).as_deref().map(special_file) {
+                    Some(Some(file)) => drop(info.files.insert(file)),
+                    _ => plain_path = true,
+                }
+            }
+            let args = &without_paths(args);
             match name {
                 "execve" => {
                     if !unfinished && rest.rsplit_once('=').map(|(_, rc)| rc.trim()) == Some("0") {
@@ -1332,30 +1722,11 @@ mod linux {
                             .is_some_and(|(_, rc)| rc.trim().starts_with("-1 EBADF"));
                     info.ioctl_cmds.push((args.to_owned(), is_ebadf));
                 }
-                "open" | "openat" | "openat2" => {
-                    let mut path = "";
-                    if let Some(q1) = args.find('"')
-                        && let Some(q2) = args[q1 + 1..].find('"')
-                    {
-                        path = &args[q1 + 1..q1 + 1 + q2];
-                        if path.starts_with("/proc") {
-                            info.needs_proc = true;
-                        }
-                        if path.starts_with("/sys") {
-                            info.needs_sys = true;
-                        }
-                        if path.starts_with("/dev/pt") {
-                            info.needs_dev_pty = true;
-                        }
-                    }
-                    let is_special_dev =
-                        matches!(path, "/dev/null" | "/dev/zero") || path.starts_with("/dev/pt");
-                    if !is_special_dev
-                        && (args.contains("O_WRONLY")
-                            || args.contains("O_RDWR")
-                            || args.contains("O_CREAT")
-                            || args.contains("O_TRUNC")
-                            || args.contains("O_APPEND"))
+                "open" | "openat" | "openat2" if plain_path => {
+                    info.opens = true;
+                    if ["O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"]
+                        .iter()
+                        .any(|flag| args.contains(flag))
                     {
                         info.open_writes = true;
                     }
@@ -1367,9 +1738,8 @@ mod linux {
     }
 
     fn run_many(
-        work_dir: &Path,
-        rootfs: &Path,
-        exe: &Path,
+        linux: &Arc<Linux>,
+        name: &str,
         runs: usize,
     ) -> (
         bool,
@@ -1385,10 +1755,8 @@ mod linux {
         let mut outs = Vec::with_capacity(runs);
         let mut timeouts = 0usize;
         for _ in 0..seq {
-            let cwd = unique_cwd(work_dir, "seq");
-            let r = run_with_timeout(isolated_cmd(&cwd, rootfs, exe, None), RUN_TIMEOUT);
-            let _ = fs::remove_dir_all(&cwd);
-            if r.code == -999 {
+            let r = linux.run(name);
+            if r.code == TIMED_OUT {
                 timeouts += 1;
             }
             outs.push(r);
@@ -1399,15 +1767,9 @@ mod linux {
         if timeouts < 2 {
             let mut hs = Vec::new();
             for _ in 0..par {
-                let exe = exe.to_path_buf();
-                let rootfs = rootfs.to_path_buf();
-                let work_dir = work_dir.to_path_buf();
-                hs.push(thread::spawn(move || {
-                    let cwd = unique_cwd(&work_dir, "par");
-                    let r = run_with_timeout(isolated_cmd(&cwd, &rootfs, &exe, None), RUN_TIMEOUT);
-                    let _ = fs::remove_dir_all(&cwd);
-                    r
-                }));
+                let linux = linux.clone();
+                let name = name.to_owned();
+                hs.push(thread::spawn(move || linux.run(&name)));
             }
             for h in hs {
                 outs.push(h.join().expect("run thread panicked"));
@@ -1469,26 +1831,18 @@ mod linux {
             "7" => 7,
             "8" => 8,
             "later" => 9,
-            "check by hand" => 10,
             _ => 10,
         }
     }
 
-    fn bump(cur: &mut &'static str, reasons: &mut Vec<String>, target: &'static str, why: String) {
-        if slice_rank(target) > slice_rank(cur) {
-            *cur = target;
-        }
-        if slice_rank(target) >= 2 {
-            reasons.push(format!("{target}: {why}"));
-        }
+    fn bump(reasons: &mut Vec<String>, slice: &str, why: String) {
+        reasons.push(format!("{slice}: {why}"));
     }
 
     /// Maps each traced syscall (and its arguments for staged calls) to the earliest slice in
-    /// `DESIGN.md §7` and `SLICES.md`. Ambiguous staged calls become `check by hand`.
-    fn classify_slice(info: &TraceInfo) -> (String, Vec<String>) {
+    /// `DESIGN.md §7` and `SLICES.md`. What it can't decide is [`BY_HAND`].
+    fn classify_slice(info: &TraceInfo) -> Vec<String> {
         let baseline: BTreeSet<&str> = BASELINE_CALLS.iter().copied().collect();
-        // Slice 1 answers only `write` and `exit_group` (DESIGN.md §7); startup calls belong to slice 2.
-        let mut slice = "2";
         let mut reasons = Vec::new();
 
         let execve_ok = info.successful_execves.max(1);
@@ -1496,17 +1850,17 @@ mod linux {
             match call.as_str() {
                 "execve" => {
                     if count > 1 {
-                        bump(&mut slice, &mut reasons, "3", format!("execve x{count}"));
+                        bump(&mut reasons, "3", format!("execve x{count}"));
                     }
                 }
                 "mmap" => {
                     if info.has_mmap_shared {
-                        bump(&mut slice, &mut reasons, "3", "mmap(MAP_SHARED)".to_owned());
+                        bump(&mut reasons, "3", "mmap(MAP_SHARED)".to_owned());
                     }
                 }
                 "poll" | "ppoll" => {
                     if info.poll_waits {
-                        bump(&mut slice, &mut reasons, "5", format!("{call} (waits)"));
+                        bump(&mut reasons, "5", format!("{call} (waits)"));
                     }
                 }
                 "rt_sigaction" => {
@@ -1514,12 +1868,7 @@ mod linux {
                         || info.sigsegv_handlers > execve_ok
                         || info.sigbus_handlers > execve_ok
                     {
-                        bump(
-                            &mut slice,
-                            &mut reasons,
-                            "5",
-                            "rt_sigaction (handler)".to_owned(),
-                        );
+                        bump(&mut reasons, "5", "rt_sigaction (handler)".to_owned());
                     }
                 }
                 "rt_sigprocmask" => {
@@ -1528,50 +1877,30 @@ mod linux {
                         && !info.counts.contains_key("clone")
                         && !info.counts.contains_key("clone3")
                     {
-                        bump(
-                            &mut slice,
-                            &mut reasons,
-                            "5",
-                            format!("rt_sigprocmask x{count}"),
-                        );
+                        bump(&mut reasons, "5", format!("rt_sigprocmask x{count}"));
                     }
                 }
                 "clone" | "clone3" => {
                     let mut decided = false;
                     for a in &info.clone_flags {
                         if a.contains("CLONE_THREAD") || a.contains("CLONE_VFORK") {
-                            bump(
-                                &mut slice,
-                                &mut reasons,
-                                "4",
-                                format!("{call} (thread/vfork)"),
-                            );
+                            bump(&mut reasons, "4", format!("{call} (thread/vfork)"));
                             decided = true;
                         } else if a.contains("SIGCHLD") || a.contains("flags=") {
-                            bump(&mut slice, &mut reasons, "2", format!("{call} (fork-like)"));
+                            bump(&mut reasons, "2", format!("{call} (fork-like)"));
                             decided = true;
                         }
                     }
                     if !decided {
-                        bump(
-                            &mut slice,
-                            &mut reasons,
-                            "check by hand",
-                            format!("{call} args unclear"),
-                        );
+                        bump(&mut reasons, BY_HAND, format!("{call} args unclear"));
                     }
                 }
                 "kill" | "tgkill" | "tkill" => {
                     for a in &info.kill_sigs {
                         if a.contains("SIGKILL") && call == "kill" {
-                            bump(&mut slice, &mut reasons, "2", "kill(SIGKILL)".to_owned());
+                            bump(&mut reasons, "2", "kill(SIGKILL)".to_owned());
                         } else {
-                            bump(
-                                &mut slice,
-                                &mut reasons,
-                                "5",
-                                format!("{call} (non-SIGKILL)"),
-                            );
+                            bump(&mut reasons, "5", format!("{call} (non-SIGKILL)"));
                         }
                     }
                 }
@@ -1580,29 +1909,24 @@ mod linux {
                         if a.contains("PR_SET_CHILD_SUBREAPER")
                             || a.contains("PR_GET_CHILD_SUBREAPER")
                         {
-                            bump(&mut slice, &mut reasons, "2", "prctl(subreaper)".to_owned());
+                            bump(&mut reasons, "2", "prctl(subreaper)".to_owned());
                         } else if a.contains("PR_SET_NAME") || a.contains("PR_GET_NAME") {
-                            bump(&mut slice, &mut reasons, "3", "prctl(name)".to_owned());
+                            bump(&mut reasons, "3", "prctl(name)".to_owned());
                         } else if a.contains("PR_SET_SECCOMP")
                             || a.contains("PR_CAPBSET")
                             || a.contains("PR_SET_NO_NEW_PRIVS")
                             || a.contains("PR_CAP_")
                         {
-                            bump(&mut slice, &mut reasons, "later", format!("prctl({a})"));
+                            bump(&mut reasons, "later", format!("prctl({a})"));
                         } else {
-                            bump(
-                                &mut slice,
-                                &mut reasons,
-                                "check by hand",
-                                format!("prctl({a})"),
-                            );
+                            bump(&mut reasons, BY_HAND, format!("prctl({a})"));
                         }
                     }
                 }
                 "fcntl" => {
                     for a in &info.fcntl_cmds {
                         if a.contains("SETLK") || a.contains("GETLK") || a.contains("OFD_") {
-                            bump(&mut slice, &mut reasons, "7", "fcntl(lock)".to_owned());
+                            bump(&mut reasons, "7", "fcntl(lock)".to_owned());
                         } else if a.contains("F_SETPIPE_SZ")
                             || a.contains("F_GETPIPE_SZ")
                             || a.contains("F_DUPFD")
@@ -1611,14 +1935,9 @@ mod linux {
                             || a.contains("F_GETFL")
                             || a.contains("F_SETFL")
                         {
-                            bump(&mut slice, &mut reasons, "2", "fcntl(fd/pipe)".to_owned());
+                            bump(&mut reasons, "2", "fcntl(fd/pipe)".to_owned());
                         } else {
-                            bump(
-                                &mut slice,
-                                &mut reasons,
-                                "check by hand",
-                                format!("fcntl({a})"),
-                            );
+                            bump(&mut reasons, BY_HAND, format!("fcntl({a})"));
                         }
                     }
                 }
@@ -1626,47 +1945,41 @@ mod linux {
                     let mut decided = false;
                     for a in &info.socket_domains {
                         if a.contains("AF_UNIX") || a.contains("AF_LOCAL") {
-                            bump(&mut slice, &mut reasons, "7", format!("{call}(AF_UNIX)"));
+                            bump(&mut reasons, "7", format!("{call}(AF_UNIX)"));
                             decided = true;
                         } else if a.contains("AF_INET") || a.contains("AF_INET6") {
-                            bump(&mut slice, &mut reasons, "8", format!("{call}(AF_INET)"));
+                            bump(&mut reasons, "8", format!("{call}(AF_INET)"));
                             decided = true;
                         } else if a.contains("AF_NETLINK")
                             || a.contains("AF_PACKET")
                             || a.contains("AF_VSOCK")
                             || a.contains("AF_ALG")
                         {
-                            bump(&mut slice, &mut reasons, "later", format!("{call}({a})"));
+                            bump(&mut reasons, "later", format!("{call}({a})"));
                             decided = true;
                         }
                     }
                     if !decided {
-                        bump(
-                            &mut slice,
-                            &mut reasons,
-                            "check by hand",
-                            format!("{call} domain unclear"),
-                        );
+                        bump(&mut reasons, BY_HAND, format!("{call} domain unclear"));
                     }
                 }
                 "bind" | "listen" | "accept" | "accept4" | "connect" | "sendto" | "recvfrom"
                 | "sendmsg" | "recvmsg" | "getsockopt" | "setsockopt" | "getsockname"
                 | "getpeername" | "shutdown" | "sendmmsg" | "recvmmsg" => {
                     if info.needs_net_inet {
-                        bump(&mut slice, &mut reasons, "8", call.clone());
+                        bump(&mut reasons, "8", call.clone());
                     } else if info
                         .socket_domains
                         .iter()
                         .any(|a| a.contains("AF_UNIX") || a.contains("AF_LOCAL"))
                     {
-                        bump(&mut slice, &mut reasons, "7", call.clone());
+                        bump(&mut reasons, "7", call.clone());
                     } else if info.needs_net_later {
-                        bump(&mut slice, &mut reasons, "later", call.clone());
+                        bump(&mut reasons, "later", call.clone());
                     } else {
                         bump(
-                            &mut slice,
                             &mut reasons,
-                            "check by hand",
+                            BY_HAND,
                             format!("{call} without socket domain"),
                         );
                     }
@@ -1674,45 +1987,21 @@ mod linux {
                 "ioctl" => {
                     for (a, is_ebadf) in &info.ioctl_cmds {
                         if *is_ebadf {
-                            bump(&mut slice, &mut reasons, "3", "ioctl(EBADF)".to_owned());
+                            bump(&mut reasons, "3", "ioctl(EBADF)".to_owned());
                         } else if a.contains("TC") || a.contains("TIOC") {
-                            bump(&mut slice, &mut reasons, "7", "ioctl(tty/pty)".to_owned());
+                            bump(&mut reasons, "7", "ioctl(tty/pty)".to_owned());
                         } else if a.contains("FIONBIO") || a.contains("FIONREAD") {
-                            bump(
-                                &mut slice,
-                                &mut reasons,
-                                "2",
-                                "ioctl(FIONBIO/FIONREAD)".to_owned(),
-                            );
+                            bump(&mut reasons, "2", "ioctl(FIONBIO/FIONREAD)".to_owned());
                         } else {
-                            bump(
-                                &mut slice,
-                                &mut reasons,
-                                "check by hand",
-                                format!("ioctl({a})"),
-                            );
+                            bump(&mut reasons, BY_HAND, format!("ioctl({a})"));
                         }
                     }
                 }
                 "open" | "openat" | "openat2" => {
                     if info.open_writes {
-                        bump(
-                            &mut slice,
-                            &mut reasons,
-                            "6",
-                            format!("{call}(write/create)"),
-                        );
-                    } else if info.needs_dev_pty {
-                        bump(&mut slice, &mut reasons, "7", format!("{call}(/dev/pt*)"));
-                    } else if info.needs_proc || info.needs_sys {
-                        bump(
-                            &mut slice,
-                            &mut reasons,
-                            "5",
-                            format!("{call}(/proc or /sys)"),
-                        );
-                    } else {
-                        bump(&mut slice, &mut reasons, "3", format!("{call}(read-only)"));
+                        bump(&mut reasons, "6", format!("{call}(write/create)"));
+                    } else if info.opens {
+                        bump(&mut reasons, "3", format!("{call}(read-only)"));
                     }
                 }
                 c if baseline.contains(c) => {}
@@ -1721,19 +2010,19 @@ mod linux {
                 | "getppid" | "gettid" | "dup" | "dup2" | "dup3" | "close" | "fstat" | "writev"
                 | "set_robust_list" | "rseq" | "prlimit64" | "getrandom" | "uname"
                 | "sched_yield" | "umask" => {
-                    bump(&mut slice, &mut reasons, "2", call.clone());
+                    bump(&mut reasons, "2", call.clone());
                 }
                 "execveat" | "stat" | "lstat" | "newfstatat" | "access" | "faccessat"
                 | "faccessat2" | "readlink" | "readlinkat" | "lseek" | "pread64" | "getdents"
                 | "getdents64" | "getcwd" | "chdir" | "statx" | "readv" | "preadv"
                 | "close_range" | "getuid" | "geteuid" | "getgid" | "getegid" | "sysinfo"
                 | "clock_gettime" | "fadvise64" | "madvise" | "mremap" => {
-                    bump(&mut slice, &mut reasons, "3", call.clone());
+                    bump(&mut reasons, "3", call.clone());
                 }
                 "vfork" | "futex" | "futex_waitv" | "clock_getres" | "clock_nanosleep"
                 | "nanosleep" | "sched_getaffinity" | "sched_setaffinity" | "getrusage"
                 | "restart_syscall" | "membarrier" => {
-                    bump(&mut slice, &mut reasons, "4", call.clone());
+                    bump(&mut reasons, "4", call.clone());
                 }
                 "rt_sigreturn" | "rt_sigsuspend" | "rt_sigtimedwait" | "rt_sigpending"
                 | "rt_sigqueueinfo" | "rt_tgsigqueueinfo" | "setitimer" | "getitimer" | "alarm"
@@ -1743,7 +2032,7 @@ mod linux {
                 | "getrlimit" | "setrlimit" | "getpgid" | "setpgid" | "getpgrp" | "getsid"
                 | "setsid" | "pidfd_open" | "pidfd_send_signal" | "pidfd_getfd" | "times"
                 | "pause" => {
-                    bump(&mut slice, &mut reasons, "5", call.clone());
+                    bump(&mut reasons, "5", call.clone());
                 }
                 "mkdir" | "mkdirat" | "rmdir" | "unlink" | "unlinkat" | "rename" | "renameat"
                 | "renameat2" | "symlink" | "symlinkat" | "link" | "linkat" | "chmod"
@@ -1757,12 +2046,12 @@ mod linux {
                 | "pwrite64" | "pwritev" | "pwritev2" | "preadv2" | "creat" | "msync"
                 | "mincore" | "mlock" | "munlock" | "mlockall" | "munlockall" | "mlock2"
                 | "sync_file_range" | "chroot" | "fchdir" | "flock" => {
-                    bump(&mut slice, &mut reasons, "6", call.clone());
+                    bump(&mut reasons, "6", call.clone());
                 }
                 "getpriority" | "setpriority" | "setuid" | "setgid" | "setreuid" | "setregid"
                 | "setresuid" | "setresgid" | "getresuid" | "getresgid" | "getgroups"
                 | "setgroups" | "capget" | "capset" | "setfsuid" | "setfsgid" => {
-                    bump(&mut slice, &mut reasons, "7", call.clone());
+                    bump(&mut reasons, "7", call.clone());
                 }
                 "adjtimex"
                 | "clock_adjtime"
@@ -1872,13 +2161,12 @@ mod linux {
                 | "sched_get_priority_max"
                 | "sched_get_priority_min"
                 | "sched_rr_get_interval" => {
-                    bump(&mut slice, &mut reasons, "later", call.clone());
+                    bump(&mut reasons, "later", call.clone());
                 }
                 other => {
                     bump(
-                        &mut slice,
                         &mut reasons,
-                        "check by hand",
+                        BY_HAND,
                         format!("unclassified syscall {other}"),
                     );
                 }
@@ -1889,7 +2177,7 @@ mod linux {
         }
         reasons.sort();
         reasons.dedup();
-        (slice.to_owned(), reasons)
+        reasons
     }
 
     fn source_has_arm_code(src: &str) -> bool {
@@ -1903,11 +2191,9 @@ mod linux {
     fn evaluate_probe(
         name: &str,
         work_dir: &Path,
-        static_rootfs: &Path,
-        dyn_rootfs: &Path,
+        linux: &Arc<Linux>,
+        dynamic: &Arc<Linux>,
         bin_src_dir: &Path,
-        musl_bin_dir: &Path,
-        dyn_bin_dir: &Path,
         build_err: Option<&str>,
         dyn_err: Option<&str>,
         is_vdso: bool,
@@ -1923,8 +2209,8 @@ mod linux {
                 build_ok: false,
                 build_err: err.to_owned(),
                 calls: BTreeMap::new(),
-                slice: "check by hand".to_owned(),
-                slice_reasons: vec!["build failed".to_owned()],
+                files: Vec::new(),
+                slice_reasons: vec![format!("{BY_HAND}: it doesn't build")],
                 repeatable: false,
                 exit_codes: Vec::new(),
                 diff_lines: Vec::new(),
@@ -1940,8 +2226,6 @@ mod linux {
                     "change".to_owned()
                 },
                 reason: format!("build failed: {err}"),
-                category: String::new(),
-                note: String::new(),
                 arm_only,
                 has_arm_code,
                 lines: 0,
@@ -1950,11 +2234,12 @@ mod linux {
             };
         }
 
-        let exe = musl_bin_dir.join(name);
         let trace_cwd = unique_cwd(work_dir, "trace");
         let trace_file = trace_cwd.join("trace.log");
+        let exe = trace_cwd.join(name);
+        hide_vdso(&linux.rootfs.join(name), &exe);
         let tr = run_with_timeout(
-            isolated_cmd(&trace_cwd, static_rootfs, &exe, Some(&trace_file)),
+            traced_cmd(&trace_cwd, &linux.rootfs, name, &exe, &trace_file),
             STRACE_TIMEOUT,
         );
         let raw_trace = fs::read_to_string(&trace_file).unwrap_or_else(|e| {
@@ -1966,9 +2251,9 @@ mod linux {
             )
         });
         let _ = fs::remove_dir_all(&trace_cwd);
-        let trace_text = slice_probe_trace(&raw_trace).unwrap_or_else(|e| {
+        let trace_text = slice_probe_trace(&raw_trace, name).unwrap_or_else(|e| {
             panic!(
-                "{name}: failed to locate /probe in trace (exit={}, stderr={:?}): {e}",
+                "{name}: failed to locate it in the trace (exit={}, stderr={:?}): {e}",
                 tr.code,
                 tr.stderr.trim()
             )
@@ -1980,16 +2265,16 @@ mod linux {
                 tr.stderr.trim()
             )
         });
-        let info = parse_strace(&trace_text, tr.code == -999);
+        let root = linux.rootfs.to_str().expect("a root folder in UTF-8");
+        let info = parse_strace(&trace_text, root, tr.code == TIMED_OUT);
 
-        let (mut slice, mut slice_reasons) = classify_slice(&info);
+        let mut slice_reasons = classify_slice(&info);
         if info.timed_out {
-            slice = "check by hand".to_owned();
-            slice_reasons.push("strace timed out".to_owned());
+            slice_reasons.push(format!("{BY_HAND}: strace timed out"));
         }
 
         let (repeatable, exit_codes, diff_lines, lines, sample_err, digest, output) =
-            run_many(work_dir, static_rootfs, &exe, runs);
+            run_many(linux, name, runs);
 
         let dynamic_run = if is_vdso {
             if let Some(err) = dyn_err {
@@ -2001,9 +2286,7 @@ mod linux {
                     sample_err: format!("dynamic build failed: {err}"),
                 })
             } else {
-                let dexe = dyn_bin_dir.join(name);
-                let (drep, dcodes, ddiff, dlines, derr, _, _) =
-                    run_many(work_dir, dyn_rootfs, &dexe, runs);
+                let (drep, dcodes, ddiff, dlines, derr, _, _) = run_many(dynamic, name, runs);
                 Some(DynamicResult {
                     exit_codes: dcodes,
                     repeatable: drep,
@@ -2019,15 +2302,6 @@ mod linux {
         let mut needs = Vec::new();
         if arm_only {
             needs.push("aarch64".to_owned());
-        }
-        if info.needs_proc {
-            needs.push("/proc".to_owned());
-        }
-        if info.needs_sys {
-            needs.push("/sys".to_owned());
-        }
-        if info.needs_dev_pty {
-            needs.push("/dev/pts".to_owned());
         }
         if info.needs_net_inet {
             needs.push("network".to_owned());
@@ -2076,7 +2350,7 @@ mod linux {
             build_ok: true,
             build_err: String::new(),
             calls: info.counts,
-            slice,
+            files: info.files.into_iter().collect(),
             slice_reasons,
             repeatable,
             exit_codes,
@@ -2085,8 +2359,6 @@ mod linux {
             needs,
             action: action.to_owned(),
             reason,
-            category: String::new(),
-            note: String::new(),
             arm_only,
             has_arm_code,
             lines,
@@ -2114,226 +2386,257 @@ mod linux {
         }
     }
 
-    fn render_markdown(report: &Report, path: &Path) {
-        let out = render_markdown_string(report);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("create markdown parent dir");
+    /// The slices, with what `DESIGN.md` calls them.
+    const SLICES: [(&str, &str); 8] = [
+        (
+            "2",
+            "Children: a program forks, and waits for its children. Memory, pipes",
+        ),
+        (
+            "3",
+            "Programs from an image: `execve`, and files that nobody can change",
+        ),
+        ("4", "Threads, futexes and clocks"),
+        ("5", "Signals, job control, timers, `poll` and `epoll`"),
+        ("6", "Files that a program can change"),
+        ("7", "Terminals, Unix sockets, and installing packages"),
+        ("8", "The network"),
+        ("later", "Nothing that a slice brings is enough"),
+    ];
+
+    /// Words for a cell of a table.
+    fn cell(words: &str) -> String {
+        if words.is_empty() {
+            "—".to_owned()
+        } else {
+            words.replace('|', "\\|")
         }
-        let mut f = fs::File::create(path).expect("create markdown");
-        f.write_all(out.as_bytes()).expect("write markdown");
     }
 
-    fn render_markdown_string(report: &Report) -> String {
+    fn code_list<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> String {
+        let names: Vec<String> = names
+            .into_iter()
+            .map(|name| format!("`{}`", name.as_ref()))
+            .collect();
+        names.join(", ")
+    }
+
+    fn render_markdown_string(report: &Report, sorted: &[Sorted]) -> String {
         let mut out = String::new();
-        out.push_str("# Linux test programs (from `origin/main:conformance-probes/`)\n\n");
-        out.push_str(&format!(
-            "Generated by `cargo run -p carrick-ladder --bin sort_probes` on `{}` (kernel `{}`, paging `{}`), target `{}` (dynamic vDSO fallback `{}`), **{} runs per probe** ({} sequential + {} parallel, each run as PID 1, PGID 1, SID 1 inside its own user/mount/PID/UTS/network namespace with `lo` up, hostname `{FIXED_HOSTNAME}`, a read-only root-owned rootfs, fresh writable `/tmp`, `/dev/shm`, `/work`, `/dev/pts`, and `/proc`, and fixed limits).\n\n",
-            report.arch,
-            if report.kernel.is_empty() {
-                "unknown"
-            } else {
-                &report.kernel
-            },
-            if report.paging.is_empty() {
-                "unknown"
-            } else {
-                &report.paging
-            },
-            report.target,
-            report.dynamic_target,
-            report.runs_per_probe,
-            report.runs_per_probe / 2,
-            report.runs_per_probe - report.runs_per_probe / 2
+        let mut say = |words: &str| {
+            out.push_str(words);
+            out.push('\n');
+        };
+        let count = |of: &dyn Fn(&Sorted) -> bool| sorted.iter().filter(|p| of(p)).count();
+        say("# The old carrick's Linux programs, and when carrick next must run them\n");
+        say(&format!(
+            "**carrick runs Linux programs in a virtual machine of their own.** The old carrick is on the branch `main`. *carrick next* is \
+             the new one, written from the start on the branch `next`. It is built in steps, and `DESIGN.md` calls them *slices*. Each slice \
+             can run more programs than the one before.\n\n\
+             The old carrick has {} small programs in `conformance-probes/`. Each tries one thing that Linux does, such as a fork or a signal, \
+             and prints what it saw. We take them along, because they already know where Linux is surprising. **This page says which slice each \
+             program belongs to.** A slice is finished when all its programs print the same on carrick next as on real Linux.\n",
+            sorted.len()
         ));
-        out.push_str(&format!(
-            "Isolation contract (what `carrick next` must match for programs that depend on it): fixed limits are {FIXED_LIMITS_DESC}. Read-only rootfs (owned by mapped root `0:0`) contains `/etc/passwd` (`root` and `nobody` only, mode `0644`), `/etc/group` (`root` and `nogroup`, mode `0644`), `/etc/hostname` (`{FIXED_HOSTNAME}`), `/etc/hosts` (`127.0.0.1 localhost`, `127.0.1.1 {FIXED_HOSTNAME}`, `::1 localhost`), `/etc/nsswitch.conf` (`hosts: files dns`), `/etc/resolv.conf` (`nameserver 127.0.0.1`), empty root-owned directories `/usr`, `/usr/bin`, `/usr/lib`, `/var`, `/var/cache`, `/var/cache/apt`, `/root` (`0700`), `/bin/sh`, `/bin/true`, `/bin/sleep` (plus `ldd` shared libraries only for those non-static binaries and, in a separate rootfs, for non-static vDSO probes), bind-mounted `/dev/{{null,zero,random,urandom,tty}}`, `/dev/ptmx -> pts/ptmx` with a fresh `devpts` on `/dev/pts`, `/sys` (rbind), `/proc` (fresh in the PID namespace), writable `tmpfs` on `/tmp`, `/dev/shm`, and `/work`, and the probe executable bound read-only at `/probe`.\n\n"
-        ));
-        out.push_str("Machine-readable data lives in `crates/carrick-ladder/native/linux-tests.json` (one line per program, with stdout up to 64 KiB kept beside `output_digest`); manual slice decisions and notes live in `crates/carrick-ladder/native/linux-tests-notes.json`; re-render with `--render-only`.\n\n");
-        out.push_str(
-            "Startup calls from static musl + Rust `std` (omitted from each row's `Extra calls`): ",
+        say("## How many there are\n");
+        say("| Slice | What it brings | Programs |\n|---|---|---:|");
+        for (slice, brings) in SLICES {
+            say(&format!(
+                "| **{slice}** | {brings} | {} |",
+                count(&|p| p.slice == slice)
+            ));
+        }
+        say(
+            "\nSlice 1 only writes and exits, and every one of these programs does more than that before its `main` begins.\n",
         );
-        out.push_str(
-            &report
-                .baseline_calls
+        say("| What we do with it | | Programs |\n|---|---|---:|");
+        for (action, meaning) in [
+            (
+                "keep",
+                "It gives the same answer every time on real Linux, so it can judge carrick as it is",
+            ),
+            (
+                "change",
+                "It doesn't, or it fails there. Somebody has to change it before it can judge anything",
+            ),
+            (
+                "leave",
+                "It stays behind: a benchmark, a test of the old carrick's inside, or a copy of another program",
+            ),
+        ] {
+            say(&format!(
+                "| **{action}** | {meaning} | {} |",
+                count(&|p| p.action == action)
+            ));
+        }
+        say(&format!(
+            "\n## How a program gets its slice\n\n\
+             A tool, `sort_probes`, runs it on real Linux under `strace`, which writes down every system call. `DESIGN.md` section 7 says which \
+             slice brings each call, and which slice brings each file under `/proc`, `/sys` and `/dev`. A program belongs to the last slice that it needs \
+             something from. The tool stops at a call or a file that it doesn't know.\n\n\
+             A trace doesn't show everything. For example, no call is made for what a program does only on arm64. So a person can write a note, in \
+             `crates/carrick-ladder/native/linux-tests-notes.json`, and the note decides. If it puts a program into an earlier slice than the \
+             trace does, it must say why.\n\n\
+             The programs are those of `main` at `{}`. Before a slice takes its list from here, this says which have changed since:\n\n\
+             ```text\n\
+             git fetch origin main\n\
+             cargo run -p carrick-ladder --bin sort_probes -- --compare-with origin/main\n\
+             ```\n",
+            report.commit
+        ));
+        for (slice, _) in SLICES.iter().filter(|(slice, _)| *slice != "later") {
+            let list: Vec<String> = sorted
                 .iter()
-                .map(|c| format!("`{c}`"))
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
-        out.push_str(".\n\n");
-
-        let mut by_slice: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut by_action: BTreeMap<&str, usize> = BTreeMap::new();
-        for p in &report.probes {
-            *by_slice.entry(p.slice.as_str()).or_insert(0) += 1;
-            *by_action.entry(p.action.as_str()).or_insert(0) += 1;
-        }
-        out.push_str("## Summary\n\n");
-        out.push_str("Slice 1 answers only `write` and `exit_group` (`DESIGN.md` 7), so none of these programs fit there: programs making only static-musl startup calls start at slice 2. Every former `check by hand` row is resolved by `crates/carrick-ladder/native/linux-tests-notes.json`.\n\n");
-        out.push_str("| Slice | Count |\n|---|---:|\n");
-        for s in ["1", "2", "3", "4", "5", "6", "7", "8", "later"] {
-            out.push_str(&format!(
-                "| {s} | {} |\n",
-                by_slice.get(s).copied().unwrap_or(0)
-            ));
-        }
-        if let Some(&c) = by_slice.get("check by hand") {
-            out.push_str(&format!("| check by hand | {c} |\n"));
-        }
-        out.push_str("\n| Action | Count |\n|---|---:|\n");
-        for a in ["keep", "change", "leave"] {
-            out.push_str(&format!(
-                "| {a} | {} |\n",
-                by_action.get(a).copied().unwrap_or(0)
-            ));
-        }
-
-        let peer_rows: Vec<&ProbeRow> = report
-            .probes
-            .iter()
-            .filter(|p| p.category == "peer")
-            .collect();
-        out.push_str(&format!(
-            "\n## Needs a peer, second container, or harness ({} programs, moved to `later`)\n\n",
-            peer_rows.len()
-        ));
-        out.push_str("| Program | Exit | Needs | Note |\n|---|---|---|---|\n");
-        for p in peer_rows {
-            let needs = if p.needs.is_empty() {
-                "—".to_owned()
-            } else {
-                p.needs.join(", ")
-            };
-            out.push_str(&format!(
-                "| `{}` | `{:?}` | {} | {} |\n",
-                p.name,
-                p.exit_codes,
-                needs,
-                p.note.replace('|', "\\|")
-            ));
-        }
-
-        let linux_rows: Vec<&ProbeRow> = report
-            .probes
-            .iter()
-            .filter(|p| p.category == "linux")
-            .collect();
-        out.push_str(&format!(
-            "\n## Other non-zero exits and timeouts on real Linux ({} programs)\n\n",
-            linux_rows.len()
-        ));
-        out.push_str(
-            "| Program | Slice | Exit | What it does on real Linux |\n|---|---|---|---|\n",
-        );
-        for p in linux_rows {
-            out.push_str(&format!(
-                "| `{}` | {} | `{:?}` | {} |\n",
-                p.name,
-                p.slice,
-                p.exit_codes,
-                p.note.replace('|', "\\|")
-            ));
-        }
-
-        let baseline: BTreeSet<&str> = report.baseline_calls.iter().map(String::as_str).collect();
-        for sl in ["2", "3"] {
-            let list: Vec<String> = report
-                .probes
-                .iter()
-                .filter(|p| p.slice == sl && p.action != "leave")
+                .filter(|p| p.slice == *slice && p.action != "leave")
                 .map(|p| {
-                    if p.needs.iter().any(|n| n == "aarch64") {
-                        format!("`{}` (arm64 only)", p.name)
+                    let mut marks = Vec::new();
+                    if p.needs.contains(&"aarch64") {
+                        marks.push("arm64 only");
+                    }
+                    if p.action == "change" {
+                        marks.push("change it first");
+                    }
+                    if marks.is_empty() {
+                        format!("`{}`", p.row.name)
                     } else {
-                        format!("`{}`", p.name)
+                        format!("`{}` ({})", p.row.name, marks.join(", "))
                     }
                 })
                 .collect();
-            out.push_str(&format!(
-                "\n## Slice {sl} query ({} programs)\n\n",
+            say(&format!(
+                "## Programs that slice {slice} must pass ({})\n",
                 list.len()
             ));
-            if list.is_empty() {
-                out.push_str("*(none)*\n");
-            } else {
-                out.push_str(&list.join(", "));
-                out.push('\n');
+            say(&format!("{}\n", list.join(", ")));
+        }
+        for (category, title) in [
+            (
+                "peer",
+                "Programs that need another container, or somebody outside",
+            ),
+            ("linux", "Programs that fail or never end on real Linux"),
+        ] {
+            let rows: Vec<&Sorted> = sorted.iter().filter(|p| p.category == category).collect();
+            say(&format!("## {title} ({})\n", rows.len()));
+            say(
+                "An exit of `-6` means that signal 6 ended the program, and `-999` that we stopped it after ten seconds.\n",
+            );
+            say("| Program | Slice | Exit | Needs | |\n|---|---|---|---|---|");
+            for p in rows {
+                say(&format!(
+                    "| `{}` | {} | `{:?}` | {} | {} |",
+                    p.row.name,
+                    p.slice,
+                    p.row.exit_codes,
+                    cell(&p.needs.join(", ")),
+                    cell(p.note)
+                ));
             }
+            say("");
         }
 
-        out.push_str("\n## All programs\n\n");
-        out.push_str("| Program | Extra calls | Slice | Repeatable | Dynamic (vDSO) | Needs | Action | Reason |\n");
-        out.push_str("|---|---|---|---|---|---|---|---|\n");
-        for p in &report.probes {
-            let extra: Vec<&str> = p
+        say("## What nobody has checked\n");
+        let unread = |p: &&Sorted| {
+            p.row.has_arm_code
+                && p.row.build_ok
+                && p.action != "leave"
+                && !p.note.contains("Arm64 code read")
+        };
+        let unread: Vec<&str> = sorted
+            .iter()
+            .filter(unread)
+            .map(|p| p.row.name.as_str())
+            .collect();
+        say(&format!(
+            "- **Nothing here ran on arm64.** These have code of their own for it that nobody has read, so they may need a later slice there: {}.",
+            code_list(unread)
+        ));
+        let unbuilt = sorted
+            .iter()
+            .filter(|p| !p.row.build_ok && p.action != "leave");
+        say(&format!(
+            "- **These don't build on x86-64,** so they were never traced. Their slices rest on notes alone: {}.\n",
+            code_list(unbuilt.map(|p| p.row.name.as_str()))
+        ));
+
+        say("## How they were measured\n");
+        let half = report.runs_per_probe / 2;
+        say(&format!(
+            "| | |\n|---|---|\n\
+             | Machine | `{}`, Linux `{}`, paging {} |\n\
+             | Built as | `{}`, static. Those that look for a vDSO were also built as `{}` |\n\
+             | Runs | {}: {half} one after the other, then {} at once. An answer counts as the same only if all of them agree |\n\
+             | In each run | The program is process 1 of a container of its own (Docker), and is root there with Docker's usual capabilities. No seccomp or AppArmor filter |\n\
+             | Input | `/dev/null` |\n\
+             | Limits | {} |\n\
+             | Files | A read-only root folder that root owns, with the programs, `/bin/sh`, `/bin/true`, `/bin/sleep` and a few files in `/etc`. `/tmp`, `/work` and `/dev/shm` are empty and writable, and `/work` is the working folder |\n\
+             | Network | Only loopback. The host is called `{FIXED_HOSTNAME}` |\n\
+             | The trace | One more run in a user namespace, with a copy of the program that can't find the vDSO. So reading a clock is a call that `strace` sees |\n",
+            report.arch,
+            report.kernel,
+            report.paging,
+            report.target,
+            report.dynamic_target,
+            report.runs_per_probe,
+            report.runs_per_probe - half,
+            code_list(LIMITS),
+        ));
+        say(
+            "The numbers and answers are in `crates/carrick-ladder/native/linux-tests.json`, one line for each program. The tool writes that file and this page.\n",
+        );
+
+        say("## All programs\n");
+        say(&format!(
+            "Every program also makes the calls with which a static program in Rust begins, and they aren't in the table: {}.\n",
+            code_list(&report.baseline_calls)
+        ));
+        say(
+            "| Program | Slice | Its calls | Its files | Same every time? | With glibc and a vDSO | Needs | Do | Why |\n|---|---|---|---|---|---|---|---|---|",
+        );
+        let runs = |same: bool, codes: &[i32], diff: &[String]| {
+            let same = if same { "yes" } else { "no" };
+            let diff = if diff.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", diff.join(", "))
+            };
+            format!("{same}, exit {codes:?}{diff}")
+        };
+        for p in sorted {
+            let row = p.row;
+            let calls = row
                 .calls
                 .keys()
-                .map(String::as_str)
-                .filter(|c| !baseline.contains(c))
-                .collect();
-            let calls = if extra.is_empty() {
-                "*(baseline)*".to_owned()
+                .filter(|call| !report.baseline_calls.contains(call));
+            let same = if row.build_ok {
+                runs(row.repeatable, &row.exit_codes, &row.diff_lines)
             } else {
-                extra
-                    .iter()
-                    .map(|c| format!("`{c}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "doesn't build".to_owned()
             };
-            let rep = if !p.build_ok {
-                "build failed".to_owned()
-            } else if p.repeatable {
-                format!("yes (rc={:?})", p.exit_codes)
+            let dynamic = match &row.dynamic_run {
+                None => String::new(),
+                Some(run) if run.exit_codes.is_empty() => run.sample_err.clone(),
+                Some(run) => runs(run.repeatable, &run.exit_codes, &run.diff_lines),
+            };
+            let why = if p.note.is_empty() {
+                &row.reason
             } else {
-                format!(
-                    "no (rc={:?}; diff: {})",
-                    p.exit_codes,
-                    p.diff_lines.join(", ")
-                )
+                p.note
             };
-            let dyn_s = match &p.dynamic_run {
-                None => "—".to_owned(),
-                Some(d) if d.exit_codes.is_empty() => format!("build failed ({})", d.sample_err),
-                Some(d) if d.repeatable => format!("yes (rc={:?})", d.exit_codes),
-                Some(d) => format!(
-                    "no (rc={:?}; diff: {})",
-                    d.exit_codes,
-                    d.diff_lines.join(", ")
-                ),
-            };
-            let needs = if p.needs.is_empty() {
-                "—".to_owned()
-            } else {
-                p.needs.join(", ")
-            };
-            let reason = if !p.note.is_empty() {
-                p.note.replace('|', "\\|")
-            } else if !p.reason.is_empty() {
-                p.reason.replace('|', "\\|")
-            } else if !p.slice_reasons.is_empty() && p.slice == "check by hand" {
-                p.slice_reasons.join("; ")
-            } else {
-                "—".to_owned()
-            };
-            out.push_str(&format!(
-                "| `{}` | {} | {} | {} | {} | {} | {} | {} |\n",
-                p.name, calls, p.slice, rep, dyn_s, needs, p.action, reason
+            say(&format!(
+                "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} |",
+                row.name,
+                p.slice,
+                cell(&code_list(calls)),
+                cell(&code_list(&row.files)),
+                cell(&same),
+                cell(&dynamic),
+                cell(&p.needs.join(", ")),
+                p.action,
+                cell(why)
             ));
         }
-
         out
-    }
-
-    fn print_summary(report: &Report) {
-        let mut by_slice: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut by_action: BTreeMap<&str, usize> = BTreeMap::new();
-        for p in &report.probes {
-            *by_slice.entry(p.slice.as_str()).or_insert(0) += 1;
-            *by_action.entry(p.action.as_str()).or_insert(0) += 1;
-        }
-        eprintln!("TOTAL={}", report.probes.len());
-        eprintln!("SLICES={by_slice:?}");
-        eprintln!("ACTIONS={by_action:?}");
     }
 
     #[test]
@@ -2367,7 +2670,7 @@ mod linux {
     fn path_under_tmp_is_rejected() {
         assert!(check_outside_tmp(Path::new("/tmp"), "test").is_err());
         assert!(check_outside_tmp(Path::new("/tmp/nonexistent-subdir/trace.log"), "test").is_err());
-        assert!(check_outside_tmp(Path::new("target/sort-probes-tmp"), "test").is_ok());
+        assert!(check_outside_tmp(Path::new("/usr/nonexistent/sort-probes-tmp"), "test").is_ok());
     }
 
     #[test]
@@ -2376,31 +2679,308 @@ mod linux {
             "100 execve(\"/usr/bin/unshare\", [\"unshare\"], 0) = 0\n",
             "100 clone(child_stack=NULL, flags=CLONE_NEWPID|SIGCHLD) = 101\n",
             "101 execve(\"/usr/sbin/chroot\", [\"chroot\"], 0) = 0\n",
-            "101 execve(\"/probe\", [\"/probe\"], 0) = 0\n",
+            "101 execve(\"/its_name\", [\"/its_name\"], 0) = 0\n",
             "101 getpid() = 1\n",
             "101 exit_group(0) = ?\n",
             "100 wait4(101, [{WIFEXITED(s)}], 0, NULL) = 101\n",
             "100 exit_group(0) = ?\n",
         );
-        let sliced = slice_probe_trace(raw).expect("slice probe trace");
+        let sliced = slice_probe_trace(raw, "its_name").expect("slice probe trace");
         assert!(validate_trace(&sliced).is_ok());
         assert!(!sliced.contains("unshare"));
         assert!(!sliced.contains("chroot"));
         assert!(!sliced.contains("wait4"));
         assert!(sliced.contains("getpid()"));
-        assert!(slice_probe_trace("100 execve(\"/usr/bin/unshare\", [], 0) = 0\n").is_err());
+        assert!(
+            slice_probe_trace("100 execve(\"/usr/bin/unshare\", [], 0) = 0\n", "its_name").is_err()
+        );
 
         // When strace omits the pid prefix on the initial execve, the child's pid must not be
         // mistaken for outer_pid.
         let mixed_prefix = concat!(
             "execve(\"/usr/bin/unshare\", [\"unshare\"], 0) = 0\n",
-            "[pid 101] execve(\"/probe\", [\"/probe\"], 0) = 0\n",
+            "[pid 101] execve(\"/its_name\", [\"/its_name\"], 0) = 0\n",
             "[pid 101] getpid() = 1\n",
             "[pid 101] exit_group(0) = ?\n",
         );
-        let sliced_mixed = slice_probe_trace(mixed_prefix).expect("slice mixed prefix trace");
+        let sliced_mixed =
+            slice_probe_trace(mixed_prefix, "its_name").expect("slice mixed prefix trace");
         assert!(validate_trace(&sliced_mixed).is_ok());
         assert!(sliced_mixed.contains("getpid()"));
+    }
+
+    /// The slice that a trace asks for, without a note.
+    fn slice_of_trace(trace: &str) -> Result<String, String> {
+        let info = parse_strace(trace, "/the/root", false);
+        let row = ProbeRow {
+            slice_reasons: classify_slice(&info),
+            files: info.files.into_iter().collect(),
+            ..row("it")
+        };
+        sort_row(&row, None).map(|sorted| sorted.slice.to_owned())
+    }
+
+    fn row(name: &str) -> ProbeRow {
+        ProbeRow {
+            name: name.to_owned(),
+            build_ok: true,
+            build_err: String::new(),
+            calls: BTreeMap::new(),
+            files: Vec::new(),
+            slice_reasons: Vec::new(),
+            repeatable: true,
+            exit_codes: vec![0],
+            diff_lines: Vec::new(),
+            dynamic_run: None,
+            needs: Vec::new(),
+            action: "keep".to_owned(),
+            reason: String::new(),
+            arm_only: false,
+            has_arm_code: false,
+            lines: 0,
+            output_digest: String::new(),
+            output: None,
+        }
+    }
+
+    #[test]
+    fn a_file_decides_the_slice_whatever_the_call() {
+        for (trace, slice) in [
+            ("open(\"/dev/null\", O_RDWR) = 3</dev/null>\n", "3"),
+            (
+                "open(\"/etc/passwd\", O_RDONLY) = 3</the/root/etc/passwd>\n",
+                "3",
+            ),
+            (
+                "open(\"/etc/passwd\", O_RDWR) = 3</the/root/etc/passwd>\n",
+                "6",
+            ),
+            // A write to a file under /proc needs no files that can change.
+            (
+                "openat(AT_FDCWD</the/root/work>, \"/proc/self/task/12/stat\", O_WRONLY) = 3\n",
+                "5",
+            ),
+            ("open(\"/dev/zero\", O_RDONLY) = 3</dev/zero>\n", "6"),
+            ("stat(\"/proc/self/status\", {st_mode=S_IFREG}) = 0\n", "7"),
+            ("access(\"/proc//self/./status\", R_OK) = 0\n", "7"),
+            ("readlink(\"/proc/self/exe\", \"/its_name\", 64) = 9\n", "7"),
+            (
+                "openat(3</the/root/proc/17>, \"status\", O_RDONLY) = 4</the/root/proc/17/status>\n",
+                "7",
+            ),
+            (
+                "execveat(3</the/root/proc>, \"self/exe\", [\"x\"], NULL, 0 <unfinished ...>\n",
+                "7",
+            ),
+            ("rename(\"/tmp/a\", \"/dev/shm/a\") = -1 EXDEV\n", "6"),
+            ("open(\"/proc/config.gz\", O_RDONLY) = -1 ENOENT\n", "later"),
+            // Only words: nobody opens that.
+            ("write(1</dev/null>, \"/proc/config.gz\", 15) = 15\n", "2"),
+        ] {
+            assert_eq!(slice_of_trace(trace).as_deref(), Ok(slice), "{trace}");
+        }
+        let unknown = slice_of_trace("stat(\"/proc/self/sessionid\", 0) = 0\n");
+        let why = unknown.expect_err("DESIGN.md doesn't have it");
+        assert!(why.contains("/proc/<pid>/sessionid"), "{why}");
+    }
+
+    #[test]
+    fn what_a_descriptor_is_called_decides_nothing() {
+        let args = r#"3</tmp/AF_INET>, "a <3> \"4</b>", 5<socket:[6]>, <unfinished ...>"#;
+        assert_eq!(
+            without_paths(args),
+            r#"3, "a <3> \"4</b>", 5, <unfinished ...>"#
+        );
+    }
+
+    #[test]
+    fn a_note_may_not_lower_a_slice_without_a_word() {
+        let measured = ProbeRow {
+            slice_reasons: vec!["6: mkdir".to_owned()],
+            ..row("it")
+        };
+        let note = |slice: &str, lowers: Option<&str>| ProbeNote {
+            slice: Some(slice.to_owned()),
+            lowers: lowers.map(str::to_owned),
+            ..ProbeNote::default()
+        };
+        let slice = |note: &ProbeNote| {
+            sort_row(&measured, Some(note)).map(|sorted| sorted.slice.to_owned())
+        };
+        assert_eq!(slice(&note("7", None)).as_deref(), Ok("7"));
+        assert_eq!(slice(&note("3", Some("because"))).as_deref(), Ok("3"));
+        let why = slice(&note("3", None)).expect_err("it needs `mkdir`");
+        assert!(why.contains("needs slice 6"), "{why}");
+        // The trace has caught up, so the word is out of date.
+        slice(&note("6", Some("because"))).expect_err("it doesn't lower anything");
+
+        // What the tool can't decide, somebody has to.
+        let open = ProbeRow {
+            slice_reasons: vec![format!("{BY_HAND}: ioctl(3, 7)")],
+            ..row("it")
+        };
+        sort_row(&open, None).expect_err("nobody has decided");
+        assert!(sort_row(&open, Some(&note("2", None))).is_ok());
+    }
+
+    #[test]
+    fn a_traced_program_finds_no_vdso() {
+        let folder = env::temp_dir().join(format!("carrick-vdso-{}", std::process::id()));
+        fs::create_dir_all(&folder).expect("make a folder");
+        let (from, to) = (folder.join("from"), folder.join("to"));
+        fs::write(
+            &from,
+            b"..__vdso_clock_gettime\0__vdso_time\0__kernel_clock_gettime\0vdso",
+        )
+        .expect("write it");
+        hide_vdso(&from, &to);
+        let hidden = fs::read(&to).expect("read it");
+        fs::remove_dir_all(&folder).expect("remove the folder");
+        assert_eq!(
+            hidden,
+            b"..__none_clock_gettime\0__none_time\0__absent_clock_gettime\0vdso"
+        );
+    }
+
+    #[test]
+    fn a_program_that_changed_on_main_is_named() {
+        let folder = env::temp_dir().join(format!("carrick-changed-{}", std::process::id()));
+        let programs = folder.join("conformance-probes/src/bin");
+        fs::create_dir_all(&programs).expect("make a folder");
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&folder)
+                .args(["-c", "user.name=a", "-c", "user.email=a@b"])
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        let commit = |name: &str, text: &str, tag: &str| {
+            fs::write(folder.join(name), text).expect("write it");
+            git(&["add", name]);
+            git(&["commit", "--quiet", "--no-gpg-sign", "--message", tag]);
+            git(&["tag", tag]);
+        };
+        git(&["init", "--quiet"]);
+        commit("conformance-probes/src/bin/a.rs", "1", "sorted");
+        commit("elsewhere", "1", "same");
+        commit("conformance-probes/src/bin/b.rs", "1", "new");
+        assert_eq!(
+            changed_programs(&folder, "sorted", "same").as_deref(),
+            Ok("")
+        );
+        let changed = changed_programs(&folder, "sorted", "new");
+        changed_programs(&folder, "sorted", "nowhere").expect_err("there is no such commit");
+        fs::remove_dir_all(&folder).expect("remove the folder");
+        assert_eq!(
+            changed.as_deref(),
+            Ok("A\tconformance-probes/src/bin/b.rs\n")
+        );
+    }
+
+    /// The numbers after each "row" or "rows": "rows 2 to 4, 6 and 9" are five.
+    fn rows_in(text: &str) -> Vec<u32> {
+        let mut rows = Vec::new();
+        for list in text.split("row").skip(1) {
+            let mut to = false;
+            for word in list.trim_start_matches('s').split_whitespace() {
+                match (word.trim_matches([',', '.', ';']).parse::<u32>(), word) {
+                    (Ok(row), _) if to => {
+                        rows.extend(rows.last().map_or(row, |last| last + 1)..=row)
+                    }
+                    (Ok(row), _) => rows.push(row),
+                    (_, "to" | "and") => {}
+                    _ => break,
+                }
+                to = word == "to";
+            }
+        }
+        rows
+    }
+
+    /// A slice of `DESIGN.md` must pass rows of `lessons.md`, and those name programs. This page may have one of them in a later
+    /// slice, and then `DESIGN.md` has to say so.
+    #[test]
+    fn the_design_and_the_page_agree() {
+        const LESSONS: &str = include_str!("../../../../docs/design/lessons.md");
+        let native = Path::new(env!("CARGO_MANIFEST_DIR")).join("native");
+        let report = read_report(&native.join("linux-tests.json"));
+        let notes = load_notes(&native.join("linux-tests-notes.json"));
+        let sorted = sort(&report.probes, &notes).expect("every program has a slice");
+        let slice_of = |name: &str| sorted.iter().find(|p| p.row.name == name).map(|p| p.slice);
+
+        let must_pass = |text: &'static str| {
+            let after = text
+                .split_once("*Must pass:*")
+                .expect("what it must pass")
+                .1;
+            after.split(" *Parallel:*").next().unwrap_or(after)
+        };
+        let paragraph = |title: &str| {
+            let from = DESIGN
+                .find(title)
+                .unwrap_or_else(|| panic!("DESIGN.md has no {title:?}"));
+            &DESIGN[from..]
+        };
+        let line = |text: &'static str| text.lines().next().unwrap_or(text);
+        let mut slices: Vec<(&str, &str)> = ["2", "3", "4", "5"]
+            .iter()
+            .map(|slice| {
+                (
+                    *slice,
+                    line(must_pass(paragraph(&format!("**Slice {slice}.")))),
+                )
+            })
+            .collect();
+        // Three slices in one sentence: "6: rows 9, 25. 7: rows 26 and 28. 8: ...".
+        let last = line(must_pass(paragraph("**Slices 6 to 8.")));
+        let (six, rest) = last.split_once(" 7: ").expect("what slice 7 must pass");
+        let (seven, eight) = rest.split_once(" 8: ").expect("what slice 8 must pass");
+        slices.extend([("6", six), ("7", seven), ("8", eight)]);
+
+        let ladder = table(LESSONS, "| # | Program |");
+        let mut later: BTreeSet<(&str, &str)> = BTreeSet::new();
+        let mut seen = 0;
+        for (slice, text) in slices {
+            let named = text.split('`').skip(1).step_by(2);
+            let rows = rows_in(text);
+            assert!(!rows.is_empty(), "slice {slice} must pass no row: {text}");
+            let in_rows = rows.iter().flat_map(|row| {
+                let row = row.to_string();
+                let found = LESSONS.lines().find(|line| {
+                    line.starts_with(&format!("| {row} |"))
+                        || line.starts_with(&format!("| **{row}** |"))
+                });
+                let cell = found.and_then(|line| line.split('|').nth(2));
+                cell.unwrap_or_else(|| panic!("lessons.md has no row {row}"))
+                    .split('`')
+                    .skip(1)
+                    .step_by(2)
+            });
+            for name in named.chain(in_rows) {
+                if let Some(its) = slice_of(name) {
+                    seen += 1;
+                    if slice_rank(its) > slice_rank(slice) {
+                        later.insert((its, name));
+                    }
+                }
+            }
+        }
+        assert!(
+            seen > 30,
+            "only {seen} of the ladder's programs are in the table"
+        );
+        assert!(!ladder.is_empty());
+        let said: BTreeSet<(&str, &str)> = table(DESIGN, "come later than their row")
+            .into_iter()
+            .flat_map(|(slice, names)| names.into_iter().map(move |name| (slice, name)))
+            .collect();
+        assert_eq!(
+            said, later,
+            "left is what DESIGN.md says, right is what the page says"
+        );
     }
 
     #[test]
@@ -2419,9 +2999,9 @@ mod linux {
             "ppoll([{fd=0, events=0}], 1, {tv_sec=0, tv_nsec=0}, NULL, 8) = 0\n",
             "rt_sigaction(SIGUSR1, NULL, {sa_handler=SIG_DFL}, 8) = 0\n",
         );
-        let (sl, _) = classify_slice(&parse_strace(base, false));
         assert_eq!(
-            sl, "3",
+            slice_of_trace(base).as_deref(),
+            Ok("3"),
             "two successful execves with startup poll/ppoll/sigaction and MAP_PRIVATE stay in slice 3"
         );
 
@@ -2429,47 +3009,44 @@ mod linux {
             "{base}execve(\"/missing\", [\"/missing\"], 0) = -1 ENOENT\nrt_sigaction(SIGSEGV, {{sa_handler=0x3000, sa_mask=[]}}, NULL, 8) = 0\n"
         );
         assert_eq!(
-            classify_slice(&parse_strace(&failed_exec, false)).0,
-            "5",
+            slice_of_trace(&failed_exec).as_deref(),
+            Ok("5"),
             "a failed execve does not grant an extra baseline SIGSEGV handler"
         );
 
         let shared = format!(
             "{base}mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS, -1, 0) = 0x1000\n"
         );
-        assert!(parse_strace(&shared, false).has_mmap_shared);
+        assert!(parse_strace(&shared, "/the/root", false).has_mmap_shared);
 
         let waits = format!("{base}poll([{{fd=3, events=POLLIN}}], 1, -1) = 1\n");
-        assert_eq!(classify_slice(&parse_strace(&waits, false)).0, "5");
+        assert_eq!(slice_of_trace(&waits).as_deref(), Ok("5"));
 
         let ppoll_waits = format!(
             "{base}ppoll([{{fd=3, events=POLLIN}}], 1, {{tv_sec=1, tv_nsec=0}}, NULL, 8) = 0\n"
         );
-        assert_eq!(classify_slice(&parse_strace(&ppoll_waits, false)).0, "5");
+        assert_eq!(slice_of_trace(&ppoll_waits).as_deref(), Ok("5"));
 
         let handler = format!(
             "{base}rt_sigaction(SIGUSR1, {{sa_handler=0x3000, sa_mask=[]}}, NULL, 8) = 0\n"
         );
-        assert_eq!(classify_slice(&parse_strace(&handler, false)).0, "5");
+        assert_eq!(slice_of_trace(&handler).as_deref(), Ok("5"));
 
         let siginfo_handler = format!(
             "{base}rt_sigaction(SIGSEGV, {{sa_sigaction=0x3000, sa_flags=SA_SIGINFO}}, NULL, 8) = 0\n"
         );
-        assert_eq!(
-            classify_slice(&parse_strace(&siginfo_handler, false)).0,
-            "5"
-        );
+        assert_eq!(slice_of_trace(&siginfo_handler).as_deref(), Ok("5"));
 
         let siginfo_ign = format!(
             "{base}rt_sigaction(SIGUSR1, {{sa_sigaction=SIG_IGN, sa_flags=SA_SIGINFO}}, NULL, 8) = 0\n"
         );
-        assert_eq!(classify_slice(&parse_strace(&siginfo_ign, false)).0, "3");
+        assert_eq!(slice_of_trace(&siginfo_ign).as_deref(), Ok("3"));
 
         let closed_tty_ioctl =
             format!("{base}ioctl(0, TIOCGWINSZ, 0x7fff0000) = -1 EBADF (Bad file descriptor)\n");
         assert_eq!(
-            classify_slice(&parse_strace(&closed_tty_ioctl, false)).0,
-            "3",
+            slice_of_trace(&closed_tty_ioctl).as_deref(),
+            Ok("3"),
             "isatty on a closed fd returns EBADF and stays in slice 3"
         );
     }
@@ -2479,126 +3056,50 @@ mod linux {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
         let base = manifest.join("native");
         let text = fs::read_to_string(base.join("linux-tests.json")).expect("read data JSON");
-        let raw: Report = serde_json::from_str(&text).expect("parse data JSON");
+        let report: Report = serde_json::from_str(&text).expect("parse data JSON");
         assert_eq!(
             text.lines().count(),
-            raw.probes.len() + 2,
+            report.probes.len() + 2,
             "linux-tests.json must keep one line per program"
         );
-        let value: serde_json::Value = serde_json::from_str(&text).expect("parse data Value");
-        for probe in value["probes"].as_array().expect("probes array") {
-            let obj = probe.as_object().expect("probe object");
-            assert!(
-                !obj.contains_key("extra_calls"),
-                "{}: extra_calls must not be duplicated in linux-tests.json",
-                obj["name"]
-            );
-            assert!(
-                !obj.contains_key("note"),
-                "{}: note must live only in linux-tests-notes.json",
-                obj["name"]
-            );
-        }
-        assert_eq!(
-            raw.probes.iter().filter(|p| p.slice == "1").count(),
-            0,
-            "checked-in linux-tests.json must have no slice 1 rows"
-        );
-        assert_eq!(
-            raw.probes
-                .iter()
-                .filter(|p| p.slice == "check by hand")
-                .count(),
-            0,
-            "checked-in linux-tests.json must have no check by hand rows"
-        );
         let notes = load_notes(&base.join("linux-tests-notes.json"));
-        let before: Vec<_> = raw
-            .probes
-            .iter()
-            .map(|p| {
-                (
-                    p.name.as_str(),
-                    p.slice.as_str(),
-                    p.action.as_str(),
-                    p.needs.clone(),
-                    p.category.as_str(),
-                )
-            })
-            .collect();
-        let mut applied = raw.clone();
-        apply_notes(&mut applied.probes, &notes, true);
-        let after: Vec<_> = applied
-            .probes
-            .iter()
-            .map(|p| {
-                (
-                    p.name.as_str(),
-                    p.slice.as_str(),
-                    p.action.as_str(),
-                    p.needs.clone(),
-                    p.category.as_str(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            before, after,
-            "linux-tests.json disagrees with linux-tests-notes.json; re-run sort_probes --reapply-notes"
-        );
-        for p in &applied.probes {
-            let overridden = notes.get(&p.name).is_some_and(|n| n.slice.is_some());
-            if !overridden && !p.slice_reasons.is_empty() {
-                let max_reason = p
-                    .slice_reasons
-                    .iter()
-                    .filter_map(|r| r.split_once(':').map(|(s, _)| slice_rank(s.trim())))
-                    .max()
-                    .unwrap_or(2);
-                assert_eq!(
-                    slice_rank(&p.slice),
-                    max_reason,
-                    "{}: slice {:?} disagrees with slice_reasons {:?}",
-                    p.name,
-                    p.slice,
-                    p.slice_reasons
-                );
+        let sorted = sort(&report.probes, &notes).unwrap_or_else(|why| panic!("{why}"));
+        for p in &sorted {
+            let row = p.row;
+            if !matches!(p.slice, "2" | "3") || p.action == "leave" {
+                continue;
             }
-            if matches!(p.slice.as_str(), "2" | "3") && p.action != "leave" {
-                let arm_unbuilt = !p.build_ok && p.needs.iter().any(|n| n == "aarch64");
+            let arm_only = p.needs.contains(&"aarch64");
+            assert!(
+                (!row.build_ok && arm_only) || (row.build_ok && row.exit_codes == [0]),
+                "{} is on a list, and it neither ended with 0 nor is it for arm64 only: {row:?}",
+                row.name
+            );
+            assert!(
+                !row.name.contains("vdso")
+                    && row.dynamic_run.is_none()
+                    && !p
+                        .needs
+                        .iter()
+                        .any(|need| need.to_ascii_lowercase().contains("vdso")),
+                "{} depends on a vDSO",
+                row.name
+            );
+            if row.has_arm_code || arm_only {
                 assert!(
-                    arm_unbuilt || (p.build_ok && p.exit_codes == [0]),
-                    "query row {} is neither built+exit-0 nor marked aarch64-only unbuilt (build_ok={}, rc={:?}, needs={:?})",
-                    p.name,
-                    p.build_ok,
-                    p.exit_codes,
-                    p.needs
+                    p.note.contains("Arm64 code read"),
+                    "{} has arm64 code, and no note says that somebody read it: {:?}",
+                    row.name,
+                    p.note
                 );
-                assert!(
-                    !p.name.contains("vdso")
-                        && p.dynamic_run.is_none()
-                        && !p
-                            .needs
-                            .iter()
-                            .any(|n| n.to_ascii_lowercase().contains("vdso")),
-                    "query row {} depends on vDSO",
-                    p.name
-                );
-                if p.has_arm_code || p.needs.iter().any(|n| n == "aarch64") {
-                    assert!(
-                        p.note.contains("Arm64 code read"),
-                        "query row {} has arm64 code without a note confirming it was read: {:?}",
-                        p.name,
-                        p.note
-                    );
-                }
             }
         }
-        let page_path = manifest.join("../../docs/design/linux-tests.md");
-        let page = fs::read_to_string(&page_path).expect("read linux-tests.md");
-        let rendered = render_markdown_string(&applied);
+        let page = fs::read_to_string(manifest.join("../../docs/design/linux-tests.md"))
+            .expect("read the page");
         assert_eq!(
-            page, rendered,
-            "docs/design/linux-tests.md is out of sync with data and notes; re-run sort_probes --render-only"
+            page,
+            render_markdown_string(&report, &sorted),
+            "docs/design/linux-tests.md isn't what the data and the notes say: run sort_probes --render-only"
         );
     }
 

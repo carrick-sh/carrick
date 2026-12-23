@@ -137,8 +137,8 @@
     "note": "Highest calls are mkdir and unlinkat (slice 6); prctl(PR_SET_DUMPABLE) enters with prctl in slice 3."
   },
   "cpucount": {
-    "slice": "5",
-    "note": "Opens /proc or /sys (slice 5); getcpu pairs with sched_getaffinity/sched_setaffinity in slice 4."
+    "slice": "later",
+    "note": "Asks getcpu, sched_getaffinity and sched_setaffinity (slice 4), and compares them with /proc/cpuinfo and /proc/stat, which no slice brings."
   },
   "ctrel0": {
     "slice": "2",
@@ -146,10 +146,6 @@
       "aarch64"
     ],
     "note": "Arm64 code read: reads CTR_EL0/DCZID_EL0 via mrs, runs DC ZVA/CVAU/IC IVAU, no extra syscalls beyond startup (slice 2); build fails on x86-64."
-  },
-  "dsrconstantpool": {
-    "slice": "2",
-    "note": "Arm64 code read: places an svc #0 word as literal data behind a branch in .text on both arm64 and x86-64; calls only getpid beyond startup (slice 2)."
   },
   "dentrycache": {
     "slice": "6",
@@ -159,6 +155,10 @@
   "dnotify": {
     "slice": "later",
     "note": "Requires fcntl(F_NOTIFY/F_SETSIG) directory notification, which is outside slices 2-7 (alongside inotify in later)."
+  },
+  "dsrconstantpool": {
+    "slice": "2",
+    "note": "Arm64 code read: places an svc #0 word as literal data behind a branch in .text on both arm64 and x86-64; calls only getpid beyond startup (slice 2)."
   },
   "fanotifyondir": {
     "slice": "later",
@@ -178,8 +178,8 @@
     "note": "Tests pipe sizes (slice 2) and setuid (slice 7), but also requires fcntl(F_NOTIFY) directory notification, which is later."
   },
   "fdsemantics": {
-    "slice": "6",
-    "note": "Uses fcntl(F_ADD_SEALS/F_GET_SEALS) for memfd sealing, which pairs with memfd_create in slice 6."
+    "slice": "7",
+    "note": "Uses fcntl(F_ADD_SEALS/F_GET_SEALS) for memfd sealing, which pairs with memfd_create in slice 6, and opens /proc/self/fd/<n> (slice 7)."
   },
   "forkfpregs": {
     "slice": "2",
@@ -187,10 +187,6 @@
       "aarch64"
     ],
     "note": "Arm64 code read: raw clone (SIGCHLD, svc #0), pipe, write, read, wait4 checking V0/V20 across fork (slice 2); build fails on x86-64."
-  },
-  "forkserial": {
-    "slice": "3",
-    "note": "Reads the clock via vDSO (hidden vDSO makes 35 clock_gettime calls), so it belongs in slice 3."
   },
   "getrandomvdso": {
     "slice": "later",
@@ -222,8 +218,8 @@
     "note": "Uses AF_INET TCP plus ioctl(SIOCATMARK) urgent-data mark, which belongs with AF_INET sockets in slice 8."
   },
   "ioctlcluster": {
-    "slice": "7",
-    "note": "Highest call is tty/pty ioctl (slice 7); FICLONE only checks EBADF and EXDEV error returns."
+    "slice": "later",
+    "note": "Compares RNDGETENTCNT with /proc/sys/kernel/random/entropy_avail, which no slice brings. Without that its highest call is a terminal ioctl (slice 7). FICLONE only checks for EBADF and EXDEV."
   },
   "iopriovhangup": {
     "slice": "later",
@@ -269,9 +265,11 @@
     "slice": "6",
     "note": "Uses fcntl(F_ADD_SEALS/F_GET_SEALS) for memfd sealing, matching memfd_create in slice 6."
   },
-  "mmapdevzero": {
-    "slice": "6",
-    "note": "Opens /dev/zero; in slice 3 /dev/null is the only device (DESIGN.md 7)."
+  "mmapcluster": {
+    "slice": "7",
+    "lowers": "Slice 7 is right once the line about /proc/self/pagemap is gone.",
+    "action": "change",
+    "note": "One line asks whether /proc/self/pagemap opens, and no slice brings that file. The rest needs /proc/self/maps (slice 7)."
   },
   "mmapv8align": {
     "slice": "3",
@@ -342,13 +340,6 @@
     ],
     "note": "Arm64 code read: no-op on x86-64 (aarch64_x18_not_applicable=true); on arm64 uses MAP_PRIVATE anonymous mmap and mprotect to check x18 (slice 2)."
   },
-  "nxwritableimage": {
-    "slice": "5",
-    "needs": [
-      "aarch64"
-    ],
-    "note": "Arm64 code read: on x86-64 prints requires aarch64; on arm64 catches SIGSEGV/SIGBUS/SIGILL in a handler and returns, sleeps, and execves itself (slice 5)."
-  },
   "netifmcast": {
     "slice": "later",
     "note": "Opens AF_NETLINK (already later) alongside SIOCGIFINDEX and SIOCGIFNAME interface queries."
@@ -356,6 +347,13 @@
   "nsfsioctl": {
     "slice": "later",
     "note": "Uses NS_GET_* ioctls on /proc/self/ns/*; namespace calls (unshare/setns) are in later."
+  },
+  "nxwritableimage": {
+    "slice": "5",
+    "needs": [
+      "aarch64"
+    ],
+    "note": "Arm64 code read: on x86-64 prints requires aarch64; on arm64 catches SIGSEGV/SIGBUS/SIGILL in a handler and returns, sleeps, and execves itself (slice 5)."
   },
   "packetv3state": {
     "slice": "later",
@@ -366,13 +364,9 @@
     "category": "linux",
     "note": "Prints all 64 checks (ending with utimensat_dangling_symlink_follow_enoent=true), closes fds 3 and 4, then dies with SIGSEGV (si_addr=NULL, exit -11) in teardown (its Statx struct is 240 bytes, 16 bytes short of Linux's 256-byte struct statx); strace hits the 20 s limit on the repeated SIGSEGV as PID 1."
   },
-  "pidnsinitreap": {
-    "slice": "4",
-    "note": "Calls libc::nanosleep (slice 4) in its poll loop while waiting for getppid()==1 whenever the grandchild runs before its parent exits; skipped only when the parent exits first."
-  },
   "perf_dsr_gateway": {
-    "slice": "2",
-    "note": "Benchmark (leave); only calls getpid (slice 2), and strace timed out running 20,000 batches."
+    "slice": "3",
+    "note": "Benchmark (leave): getpid in 20,000 batches, and reads the clock around them."
   },
   "perf_inotify09_scale": {
     "slice": "later",
@@ -400,6 +394,10 @@
     "slice": "3",
     "note": "Benchmark (leave); calls getpid, gettid, clock_gettime, and lseek (slice 3), and strace hit the 20 s limit tracing its tight syscall loop."
   },
+  "pidnsinitreap": {
+    "slice": "4",
+    "note": "Calls libc::nanosleep (slice 4) in its poll loop while waiting for getppid()==1 whenever the grandchild runs before its parent exits; skipped only when the parent exits first."
+  },
   "pipemass": {
     "slice": "8",
     "note": "Highest call is AF_INET socket (slice 8); strace hit the 20 s limit tracing the bulk pipe and socket run."
@@ -426,8 +424,8 @@
     "note": "Highest calls are getgroups and getpriority (slice 7); prctl(PR_GET_DUMPABLE) enters in slice 3."
   },
   "procprctlview": {
-    "slice": "5",
-    "note": "Reads /proc (slice 5); prctl(PR_SET_NAME/PR_GET_TIMERSLACK) enters in slice 3."
+    "slice": "later",
+    "note": "Reads and writes /proc/self/timerslack_ns, which no slice brings. prctl(PR_SET_NAME/PR_GET_TIMERSLACK) enters in slice 3, and /proc/self/comm in slice 7."
   },
   "ptraceattach": {
     "slice": "later",
@@ -506,10 +504,6 @@
     "slice": "later",
     "note": "Uses shmget/shmat/shmdt/shmctl (already later) alongside remap_file_pages."
   },
-  "threadcommname": {
-    "slice": "5",
-    "note": "Reads /proc (slice 5); clone thread/futex is slice 4 and prctl(PR_SET_NAME) is slice 3."
-  },
   "timeschildren": {
     "slice": "5",
     "note": "Highest call is times (slice 5) alongside getrusage (slice 4) and fork/wait4 (slice 2); strace hit the 20 s limit tracing its child CPU loop."
@@ -522,8 +516,8 @@
     "note": "AArch64-only probe spawning threads (slice 4) and reading TPIDR_EL0 via mrs; build fails on x86-64."
   },
   "tty0state": {
-    "slice": "7",
-    "note": "Highest call is tty/pty ioctl (slice 7); ioctl(-1, 0xbeef1ead, 0) only checks EBADF."
+    "slice": "later",
+    "note": "Opens /dev/tty0, the console of a machine, which no slice brings. ioctl(-1, 0xbeef1ead, 0) only checks for EBADF."
   },
   "udp_published_client": {
     "slice": "later",
