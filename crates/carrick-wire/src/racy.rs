@@ -60,7 +60,9 @@ impl<'a> Racy<'a> {
         assert_eq!(self.len, out.len());
         let mut i = 0;
         while i < self.len {
-            if let Some(word) = self.view::<AtomicU64>(i) {
+            if let Some(word) = self.view::<AtomicU64>(i)
+                && !crate::wrong!(WordsInPieces)
+            {
                 out[i..i + 8].copy_from_slice(&word.load(Relaxed).to_ne_bytes());
                 i += 8;
             } else {

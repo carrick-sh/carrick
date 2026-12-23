@@ -42,12 +42,17 @@ fn examples() -> PathBuf {
     root().join("crates/carrick-ladder/tests/habits/examples.rs")
 }
 
-/// What `scripts/lint.sh` would run. A `cargo` that only writes down its arguments runs instead.
-fn script() -> Vec<String> {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("written-down");
+/// What `scripts/lint.sh` would run. A `cargo` that only writes down its `RUSTFLAGS` and its arguments
+/// runs instead. Each test has a directory of its own for that.
+fn script(own: &str) -> Vec<String> {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(own);
     fs::create_dir_all(&dir).unwrap();
     let (cargo, lines) = (dir.join("cargo"), dir.join("lines"));
-    fs::write(&cargo, "#!/bin/sh\necho \"$*\" >>\"$CARGO_LINES\"\n").unwrap();
+    fs::write(
+        &cargo,
+        "#!/bin/sh\necho \"$RUSTFLAGS $*\" >>\"$CARGO_LINES\"\n",
+    )
+    .unwrap();
     fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(&lines, "").unwrap();
     let path = std::env::var("PATH").unwrap();
@@ -55,6 +60,7 @@ fn script() -> Vec<String> {
         .arg(root().join("scripts/lint.sh"))
         .env("PATH", format!("{}:{path}", dir.display()))
         .env("CARGO_LINES", &lines)
+        .env("RUSTFLAGS", "")
         .status()
         .unwrap();
     assert!(done.success(), "{done}");
@@ -123,7 +129,7 @@ fn marked(not: &[&[&str]], by_hand: bool) -> Findings {
 
 #[test]
 fn every_habit_is_caught() {
-    let lines = script();
+    let lines = script("habits-written-down");
     let flags = lines.iter().map(|line| {
         let (_, flags) = line.split_once(" -- ").expect("flags for clippy");
         flags
@@ -149,6 +155,24 @@ fn every_habit_is_caught() {
     // `cargo clippy` without any flags also shows what nobody has written yet.
     let by_hand: Findings = lint("").into_values().flatten().collect();
     assert_eq!(by_hand, marked(&[GUEST_ONLY, DOOR_ONLY], true));
+}
+
+/// Without its `cfg` nobody would lint a planted mistake, and that looks clean too.
+#[test]
+fn the_planted_build_is_linted_too() {
+    let lines = script("planted-written-down");
+    let planted: Vec<_> = lines
+        .iter()
+        .filter_map(|line| line.strip_prefix("--cfg carrick_planted "))
+        .collect();
+    for what in [
+        "--workspace",
+        "--target x86_64-unknown-none",
+        "--target aarch64-unknown-none-softfloat",
+    ] {
+        let linted = planted.iter().any(|line| line.contains(what));
+        assert!(linted, "nobody lints the planted build with {what}");
+    }
 }
 
 /// A crate that doesn't ask for the workspace's lints gets none of them, and looks clean.
