@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 carrick-arch.workspace = true
 carrick-elf.workspace = true
+carrick-kernel.workspace = true
 carrick-linux-abi.workspace = true
 carrick-mem.workspace = true
 carrick-sync.workspace = true

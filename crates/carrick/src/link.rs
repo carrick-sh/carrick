@@ -119,6 +119,13 @@ impl Link {
         let wire = self.wire.get();
         wire.map_or([0; Count::ALL], |wire| counts(&wire.ram, &wire.record))
     }
+    /// All of the guest's RAM, as it is now.
+    pub fn memory(&self) -> Option<Vec<u8>> {
+        let ram = &self.wire.get()?.ram;
+        let mut all = vec![0; index(ram.len())];
+        ram.bytes(ram.base(), ram.len()).ok()?.copy_to(&mut all);
+        Some(all)
+    }
     fn asked(&self, wire: &Arc<Wire>, cpu: CpuId, slot: SlotId) -> Result<(), Bad> {
         let reply = wire.take(cpu, slot)?;
         let bad = |why, reply| {
@@ -433,7 +440,7 @@ mod tests {
             trace: 0,
             crash: 0,
             platform: [0; 4],
-            seed: [0; 32],
+            seed: 0,
         };
         Arc::new(Wire {
             vm: RwLock::new(Hypervisor::Gone { entry_refusals: 0 }),

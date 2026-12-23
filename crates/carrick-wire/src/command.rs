@@ -15,10 +15,12 @@ record! {
 
 record! {
     /// A stream that the host holds ready for a program it starts. The kernel gives it a
-    /// [`StreamId`](crate::StreamId) when it opens it. 0 is none.
+    /// [`StreamId`](crate::StreamId) when it opens it.
     pub struct Offer(pub u32);
 }
 impl Offer {
+    /// The host holds nothing ready. For an output that means that nobody wants it, and not that there is none:
+    /// the kernel takes all that the program writes there, and never goes to the host with it.
     pub const NONE: Offer = Offer(0);
 }
 

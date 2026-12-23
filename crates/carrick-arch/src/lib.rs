@@ -153,6 +153,8 @@ pub enum UserFault {
     Float,
     /// The CPU refused, and doesn't say which address. Only x86-64 has it.
     GeneralProtection,
+    /// The same, for an address that it took from the stack pointer.
+    Stack,
     Unaligned {
         va: u64,
     },
