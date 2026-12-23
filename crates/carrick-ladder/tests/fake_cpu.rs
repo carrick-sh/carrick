@@ -1,5 +1,5 @@
 //! The fake CPU itself, and the process that each test gets.
-use carrick_arch::{Arch, CpuHead, CpuId, Frame, Gpa, KernelStack, PAGE, Ticks};
+use carrick_arch::{Arch, CpuHead, CpuId, Frame, Gpa, HaltCode, KernelStack, PAGE, Ticks};
 use carrick_ladder::{
     alone::{alone, stops},
     fake_cpu::{Fake, FakeCpu, Setup},
@@ -21,7 +21,7 @@ use std::{
         },
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const fn setup(cpus: u32) -> Setup {
@@ -30,6 +30,11 @@ const fn setup(cpus: u32) -> Setup {
         ram: 2 << 20,
         drain: own_errands,
     }
+}
+/// So long from now.
+fn after(time: Duration) -> Ticks {
+    let ticks = time.as_micros() as u64 * FakeCpu::HZ / 1_000_000;
+    Ticks(FakeCpu::now().0 + ticks)
 }
 fn wait_for(what: &AtomicBool) {
     while !what.load(Acquire) {
@@ -100,7 +105,7 @@ fn no_wake_falls_between_the_last_look_and_the_sleep() {
         Fake::run(setup(2), |cpu, _, _| {
             for turn in (0..TURNS).filter(|turn| turn % 2 == cpu.0) {
                 if turn % 64 < 2 {
-                    FakeCpu::alarm(Some(Ticks(FakeCpu::now().0 + 10_000_000_000)))
+                    FakeCpu::alarm(Some(after(Duration::from_secs(10))))
                 }
                 while TURN.load(SeqCst) != turn {
                     FakeCpu::idle();
@@ -206,8 +211,8 @@ fn a_cpu_is_told_nothing_that_nobody_promised() {
 
 /// `run` waits, however long this takes. Whoever doesn't has returned by then.
 fn goes_wrong() -> ! {
-    let end = FakeCpu::now().0 + 20_000_000;
-    while FakeCpu::now().0 < end {
+    let end = after(Duration::from_millis(20));
+    while FakeCpu::now() < end {
         thread::yield_now()
     }
     panic!("the last errand went wrong")
@@ -381,16 +386,16 @@ fn an_alarm_comes_in_time_and_once() {
     alone("an_alarm_comes_in_time_and_once", || {
         Fake::run(setup(1), |_, _, _| {
             let pending = &FakeCpu::cpu().pending;
-            let soon = || Ticks(FakeCpu::now().0 + 1_000_000);
+            let soon = || after(Duration::from_millis(1));
             let nothing_comes = |what: &str| {
-                let end = FakeCpu::now().0 + 5_000_000;
-                while FakeCpu::now().0 < end {
+                let end = after(Duration::from_millis(5));
+                while FakeCpu::now() < end {
                     thread::yield_now()
                 }
                 assert_eq!(pending.load(SeqCst), 0, "{what}");
             };
             for sleeps in [true, false] {
-                let at = soon();
+                let (began, at) = (Instant::now(), soon());
                 FakeCpu::alarm(Some(at));
                 if sleeps {
                     FakeCpu::idle()
@@ -399,10 +404,12 @@ fn an_alarm_comes_in_time_and_once() {
                     thread::yield_now()
                 }
                 assert!(FakeCpu::now() >= at, "it came too early");
+                let most_of_it = Duration::from_micros(900);
+                assert!(began.elapsed() > most_of_it, "a second has fewer ticks");
                 assert_eq!(pending.swap(0, SeqCst), CpuHead::ALARM);
                 nothing_comes("it came twice");
             }
-            let in_an_hour = Ticks(FakeCpu::now().0 + 3_600_000_000_000);
+            let in_an_hour = after(Duration::from_secs(3600));
             for new in [Some(in_an_hour), None] {
                 FakeCpu::alarm(Some(soon()));
                 FakeCpu::alarm(new);
@@ -434,10 +441,10 @@ fn each_cpu_has_an_alarm_of_its_own() {
                 FakeCpu::wake(CpuId(0))
             }
             for n in 0..ALARMS {
-                let mine = FakeCpu::now().0 + n * 7 % 50 * 1_000;
-                FakeCpu::alarm(Some(Ticks(mine)));
+                let mine = after(Duration::from_micros(n * 7 % 50));
+                FakeCpu::alarm(Some(mine));
                 assert_eq!(sleep(), CpuHead::ALARM);
-                assert!(FakeCpu::now().0 >= mine, "{ANOTHERS}")
+                assert!(FakeCpu::now() >= mine, "{ANOTHERS}")
             }
         });
     })
@@ -518,6 +525,19 @@ fn a_process_has_one_machine() {
 }
 
 /// A wake that got lost shows at once.
+/// What it still had to do is never done. A kernel halts, and is started with [`FakeCpu::boot`].
+#[test]
+fn whoever_halts_hasnt_finished() {
+    let why = "a CPU has halted, and what it should do isn't done";
+    stops("whoever_halts_hasnt_finished", why, || {
+        Fake::run(setup(2), |cpu, _, _| {
+            if cpu == CpuId(1) {
+                FakeCpu::halt(HaltCode::DONE)
+            }
+        });
+    })
+}
+
 #[test]
 fn everybody_asleep_for_ever_is_a_stop() {
     stops(
