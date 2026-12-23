@@ -1,0 +1,195 @@
+//! Who is who: processes, threads and groups. credentials(7).
+use crate::{Fd, FromArg, Word, call::only_here::OnlyHere};
+use carrick_wire::{low_half, record, wrong};
+
+/// The number of a process. A thread's is a [`Tid`], although Linux takes both from one row.
+///
+/// No argument is read as one of these. `kill` and `wait4` take a [`Whom`], and the others a [`Tid`]:
+/// ```compile_fail,E0599
+/// use carrick_linux_abi::{FromArg, Pid};
+/// let _ = Pid::from_arg(1);
+/// ```
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Pid(u32);
+impl Pid {
+    /// The first process of a container. Orphans go to it: pid_namespaces(7).
+    pub const FIRST: Pid = Pid(1);
+    /// `None` for 0, and for whatever is negative in C's `pid_t`.
+    pub const fn new(number: u32) -> Option<Pid> {
+        if number == 0 || number > i32::MAX as u32 {
+            return None;
+        }
+        Some(Pid(number))
+    }
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// The number of a thread: gettid(2). While each process has only one, it's always that of the process, so no test would
+/// notice if somebody took one for the other. That is why it has a type of its own.
+///
+/// `tkill`, `prlimit64` and `get_robust_list` find any thread by it. `wait4` finds only children, and says ECHILD to
+/// the number of another thread.
+///
+/// Linux makes one of the other in one place, [`first_of`](Tid::first_of). There is no way back. Which process a thread
+/// belongs to is something to look up:
+/// ```compile_fail,E0277
+/// use carrick_linux_abi::{Pid, Tid};
+/// fn f(thread: Tid) -> Pid { thread.into() }
+/// ```
+/// ```compile_fail,E0308
+/// use carrick_linux_abi::{Tid, Whom};
+/// fn f(thread: Tid) -> Whom { Whom::One(thread) }
+/// ```
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Tid(u32);
+impl Tid {
+    /// A process has the number of its first thread.
+    pub const fn first_of(process: Pid) -> Tid {
+        Tid(process.0)
+    }
+    /// `None` for 0, and for whatever is negative in C's `pid_t`.
+    pub const fn new(number: u32) -> Option<Tid> {
+        match Pid::new(number) {
+            Some(Pid(number)) => Some(Tid(number)),
+            None => None,
+        }
+    }
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+record! {
+    /// A thread's number in a program's memory. `clone` leaves it there for `CLONE_PARENT_SETTID` and
+    /// `CLONE_CHILD_SETTID`, and 0 is for `CLONE_CHILD_CLEARTID`.
+    pub struct TidWord(u32);
+}
+impl TidWord {
+    pub const GONE: TidWord = TidWord(0);
+}
+impl From<Tid> for TidWord {
+    fn from(thread: Tid) -> TidWord {
+        TidWord(thread.0)
+    }
+}
+
+/// A process group. It has the number of the process that made it, even when that one is gone: setpgid(2).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Group(Pid);
+impl Group {
+    pub const fn made_by(process: Pid) -> Group {
+        Group(process)
+    }
+    pub const fn maker(self) -> Pid {
+        self.0
+    }
+}
+
+/// Whom kill(2) and wait4(2) mean by their first argument. waitid(2) has two for it, and other rules: [`WaitsFor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Whom {
+    /// `wait4` means a child by it. `kill` also takes the number of a thread that isn't its process's first, and then
+    /// means the whole process. Nobody has such a thread before slice 4.
+    One(Pid),
+    /// Everybody in the caller's own group.
+    OwnGroup,
+    /// Every process that the caller may reach, or every child.
+    Everybody,
+    Group(Group),
+}
+impl OnlyHere for Whom {}
+impl FromArg for Whom {
+    /// `None` is only the smallest `int`, which has no positive counterpart. wait(2) says ESRCH then, and so does
+    /// `kill`, although its page doesn't.
+    fn from_arg(raw: u64) -> Option<Whom> {
+        let number = low_half(raw).cast_signed();
+        let pid = Pid::new(number.unsigned_abs());
+        match number {
+            0 => Some(Whom::OwnGroup),
+            1.. => pid.map(Whom::One),
+            -1 if !wrong!(EverybodyIsGroupOne) => Some(Whom::Everybody),
+            _ => pid.map(Group::made_by).map(Whom::Group),
+        }
+    }
+}
+/// The first argument of waitid(2), `idtype`: what the second one is the number of. Any other is EINVAL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitKind {
+    /// `P_ALL`. Nobody looks at the number.
+    All,
+    /// `P_PID`
+    Child,
+    /// `P_PGID`
+    Group,
+    /// `P_PIDFD`
+    Pidfd,
+}
+impl OnlyHere for WaitKind {}
+impl FromArg for WaitKind {
+    fn from_arg(raw: u64) -> Option<WaitKind> {
+        match low_half(raw) {
+            0 => Some(WaitKind::All),
+            1 => Some(WaitKind::Child),
+            2 => Some(WaitKind::Group),
+            3 => Some(WaitKind::Pidfd),
+            _ => None,
+        }
+    }
+}
+/// Whom waitid(2) means by its first two arguments, a [`WaitKind`] and a number.
+///
+/// The two can't change places on their way here:
+/// ```compile_fail,E0308
+/// use carrick_linux_abi::*;
+/// fn f(kind: WaitKind, id: Word) -> Option<WaitsFor> { WaitsFor::new(id, kind) }
+/// ```
+/// ```compile_fail,E0308
+/// use carrick_linux_abi::*;
+/// fn f(id: Word) -> Option<WaitsFor> { WaitsFor::new(id, id) }
+/// ```
+///
+/// They aren't read like `wait4`'s one: 0 is the caller's group only with `P_PGID`, and a negative number is never a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitsFor {
+    /// `P_ALL`, `P_PID` or `P_PGID`.
+    Children(Whom),
+    /// `P_PIDFD`: the process that this descriptor stands for. If it stands for none, that is EBADF.
+    Pidfd(Fd),
+}
+impl WaitsFor {
+    /// `None` is EINVAL.
+    pub fn new(kind: WaitKind, id: Word) -> Option<WaitsFor> {
+        let number = low_half(id.0);
+        let group = |maker| Whom::Group(Group::made_by(maker));
+        let children = match kind {
+            WaitKind::All => Some(Whom::Everybody),
+            WaitKind::Child if number == 0 && wrong!(ZeroIsAChild) => Some(Whom::OwnGroup),
+            WaitKind::Child => Pid::new(number).map(Whom::One),
+            WaitKind::Group if number == 0 => Some(Whom::OwnGroup),
+            WaitKind::Group => Pid::new(number).map(group),
+            WaitKind::Pidfd => return Fd::from_arg(id.0).map(WaitsFor::Pidfd),
+        };
+        children.map(WaitsFor::Children)
+    }
+}
+/// `tkill` answers EINVAL if it's none.
+impl OnlyHere for Tid {}
+impl FromArg for Tid {
+    fn from_arg(raw: u64) -> Option<Tid> {
+        Tid::new(low_half(raw))
+    }
+}
+/// 0 is the caller: prlimit(2), get_robust_list(2). Both answer ESRCH to a negative number.
+impl OnlyHere for Option<Tid> {}
+impl FromArg for Option<Tid> {
+    fn from_arg(raw: u64) -> Option<Option<Tid>> {
+        match low_half(raw) {
+            0 => Some(None),
+            number => Tid::new(number).map(Some),
+        }
+    }
+}

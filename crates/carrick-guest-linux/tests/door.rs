@@ -1,9 +1,13 @@
 //! What a program passes in its registers, and what we make of it. The numbers and the answers are those of
 //! `edges` and `limits` in the ladder, which run on real Linux on both CPUs.
 use carrick_arch::{UserRegs, UserVa};
-use carrick_guest_linux::{Arg, LinuxRegs};
-use carrick_linux_abi::{Call, Errno, WriteCount};
+use carrick_guest_linux::{Arg, LinuxRegs, pieces_of_writev};
+use carrick_linux_abi::{
+    Aarch64, Access, Answer, ByteCount, Call, Errno, Fd, Iovec, Limit, OpenFlag, OpenFlags, Pid,
+    PollFd, ReadyCount, Rlimit, Signal, SignalSet, Tid, Whom, Word, X86_64, aarch64, x86_64,
+};
 use carrick_mem::UserRange;
+use carrick_wire::{Record, bytes_of};
 
 type X86 = carrick_cpu_x86::Regs;
 type Arm = carrick_cpu_arm64::Regs;
@@ -61,11 +65,109 @@ fn each_argument_has_its_own_register() {
         [Call::Unknown(64), Call::Unknown(1)]
     );
 }
+/// The first two rows are those of slices 1 and 2 in DESIGN.md, D7. No program asks for a call of the third row there,
+/// but #4438 has all of them.
+const SLICE: [&str; 3] = [
+    "write exit_group",
+    "read close brk mmap munmap mprotect arch_prctl set_tid_address set_robust_list rseq prlimit64 getrandom uname \
+     fstat writev clone wait4 waitid exit getpid getppid gettid pipe2 dup dup2 dup3 fcntl rt_sigaction \
+     rt_sigprocmask kill sched_yield umask poll ppoll sigaltstack",
+    "fork pipe tkill get_robust_list",
+];
+/// syscalls(2) says of each that arm64 hasn't got it.
+const ONLY_X86: [&str; 5] = ["arch_prctl", "dup2", "fork", "pipe", "poll"];
+
+/// The names are ours, and the numbers are compared with the `libc` crate's in `carrick-linux-abi`.
+#[test]
+fn every_call_of_the_slice_has_a_place() {
+    let named = |name: &str| {
+        let words = name.split('_');
+        let word = |word: &str| word[..1].to_uppercase() + &word[1..];
+        words.map(word).collect::<String>()
+    };
+    let slice: Vec<_> = SLICE
+        .iter()
+        .flat_map(|row| row.split_whitespace())
+        .collect();
+    let on_arm: Vec<_> = slice
+        .iter()
+        .filter(|name| !ONLY_X86.contains(name))
+        .collect();
+    assert_eq!((slice.len(), on_arm.len()), (41, 36));
+
+    let sorted = |mut names: Vec<String>| {
+        names.sort();
+        names
+    };
+    let there = |calls: &[(u32, Call)]| calls.iter().map(|(_, call)| format!("{call:?}")).collect();
+    let want = |names: &[&str]| names.iter().map(|name| named(name)).collect();
+    let on_arm: Vec<_> = on_arm.into_iter().copied().collect();
+    assert_eq!(
+        sorted(there(x86_64::CALLS)),
+        sorted(want(&slice)),
+        "on x86-64"
+    );
+    assert_eq!(
+        sorted(there(aarch64::CALLS)),
+        sorted(want(&on_arm)),
+        "on arm64"
+    );
+
+    // Each argument says its own place, as x86-64 has them.
+    let places = |args: [Arg; 6]| args.map(|arg| arg.exit_code().get());
+    for (number, want) in x86_64::CALLS {
+        let (call, args) = x86((*number).into(), [1, 2, 3, 4, 5, 6]).call();
+        assert_eq!(call, *want);
+        assert_eq!(places(args), [1, 2, 3, 4, 5, 6], "{call:?}'s arguments");
+    }
+    for (number, want) in aarch64::CALLS {
+        // clone(2) says so, and of no other call.
+        let clones = *want == Call::Clone;
+        let registers = [
+            1,
+            2,
+            3,
+            if clones { 5 } else { 4 },
+            if clones { 4 } else { 5 },
+            6,
+        ];
+        let (call, args) = arm((*number).into(), registers).call();
+        assert_eq!(call, *want);
+        assert_eq!(places(args), [1, 2, 3, 4, 5, 6], "{call:?}'s arguments");
+    }
+}
 #[test]
 fn an_answer_changes_one_register() {
-    let answers = [
-        (WriteCount::new(12).unwrap().into(), 12),
+    let (some, last) = (
+        UserVa::new(0x40_0000).unwrap(),
+        UserVa::new(UserVa::END - 1).unwrap(),
+    );
+    let answers: [(Answer, u64); 14] = [
+        (ByteCount::new(12).unwrap().into(), 12),
         (Errno::EFAULT.into(), 14u64.wrapping_neg()),
+        (().into(), 0),
+        (Pid::new(1234).unwrap().into(), 1234),
+        (Tid::new(1235).unwrap().into(), 1235),
+        (Tid::first_of(Pid::new(1236).unwrap()).into(), 1236),
+        (Some(Pid::FIRST).into(), 1),
+        // `wait4` when nobody has ended yet, and `getppid` when nobody is there.
+        (None::<Pid>.into(), 0),
+        (Fd::new(3).unwrap().into(), 3),
+        (ReadyCount(2).into(), 2),
+        (some.into(), 0x40_0000),
+        (last.into(), 0x7fff_ffff_efff),
+        (
+            OpenFlags::<X86_64>::new(Access::Write)
+                .with(OpenFlag::DIRECT)
+                .into(),
+            0o40001,
+        ),
+        (
+            OpenFlags::<Aarch64>::new(Access::Write)
+                .with(OpenFlag::DIRECT)
+                .into(),
+            0o200001,
+        ),
     ];
     for (answer, number) in answers {
         let args = [1, 2, 3, 4, 5, 6];
@@ -130,9 +232,203 @@ fn a_buffer_is_all_in_the_user_half() {
         for (_, [_, buffer, count, ..]) in both(WRITE, [1, at, len, 0, 0, 0]) {
             let want = good.then(|| UserRange::new(at, len as usize).unwrap());
             let want = want.ok_or(Errno::EFAULT);
-            assert_eq!(buffer.buffer(count), want, "{len:#x} bytes at {at:#x}");
+            assert_eq!(
+                buffer.buffer_of_read_or_write(count),
+                want,
+                "{len:#x} bytes at {at:#x}"
+            );
         }
     }
+}
+
+#[test]
+fn an_address_is_in_the_user_half() {
+    for (number, good) in [
+        (0, true),
+        (1, true),
+        (0x7fff_0000_1000, true),
+        (UserVa::END - 1, true),
+        (UserVa::END, false),
+        (1 << 47, false),
+        (1 << 63 | 0x1000, false),
+        (0xffff_8000_0000_1234, false),
+        (u64::MAX, false),
+    ] {
+        for arg in one(number) {
+            let got = arg.address().map(UserVa::get);
+            assert_eq!(got, good.then_some(number), "{number:#x}");
+            // Some calls only keep it, whatever it is.
+            assert_eq!(bytes_of(&arg.word()), bytes_of(&number), "{number:#x}");
+        }
+    }
+}
+/// `tests/linux.rs` asks real Linux for these two as well.
+#[test]
+fn a_length_is_read_as_its_call_does() {
+    const MOST: u64 = ByteCount::MAX as u64;
+    const TOP: u64 = UserVa::END;
+    let at = |from, len| Ok(UserRange::new(from, len as usize).unwrap());
+    let bad = Err(Errno::EFAULT);
+    for (from, len, whole, capped) in [
+        (4096, 0, at(4096, 0), at(4096, 0)),
+        (4096, 100, at(4096, 100), at(4096, 100)),
+        (4096, MOST + 1, at(4096, MOST + 1), at(4096, MOST)),
+        (4096, 1 << 62, bad, at(4096, MOST)),
+        (4096, u64::MAX, bad, at(4096, MOST)),
+        (TOP - MOST, 1 << 62, bad, at(TOP - MOST, MOST)),
+        // What is left after the cut is still too much here.
+        (TOP - 4096, 1 << 62, bad, bad),
+        (TOP + 1, 0, bad, bad),
+        (u64::MAX, 1, bad, bad),
+    ] {
+        for (_, [place, n, ..]) in both(WRITE, [from, len, 0, 0, 0, 0]) {
+            let got = place.buffer_of_read_or_write(n);
+            assert_eq!(got, whole, "write, {len:#x} bytes at {from:#x}");
+            let got = place.buffer_of_getrandom(n);
+            assert_eq!(got, capped, "getrandom, {len:#x} bytes at {from:#x}");
+        }
+    }
+}
+#[test]
+fn writev_looks_at_all_its_pieces_first() {
+    const MOST: u64 = ByteCount::MAX as u64;
+    const KERNELS: u64 = 0xffff_8000_0000_0000;
+    let (bad, negative) = (Err(Errno::EFAULT), Err(Errno::EINVAL));
+    const LONG: u64 = 1 << 46;
+    /// Where each begins, and how long it is.
+    type Pieces = &'static [(u64, u64)];
+    let rows: &[(&str, Pieces, Result<Pieces, Errno>)] = &[
+        ("none", &[], Ok(&[])),
+        ("two", &[(4096, 5), (1, 0)], Ok(&[(4096, 5), (1, 0)])),
+        ("a negative length", &[(4096, u64::MAX)], negative),
+        (
+            "and a bad address",
+            &[(KERNELS, 1), (4096, 1 << 63)],
+            negative,
+        ),
+        ("alone", &[(4096, 1 << 62)], Ok(&[(4096, MOST)])),
+        ("in company", &[(4096, 0), (4096, 1 << 62)], bad),
+        ("a bad address", &[(4096, 1), (KERNELS, 0)], bad),
+        ("behind the limit", &[(4096, LONG), (KERNELS, 1)], bad),
+        (
+            "together",
+            &[(4096, 6), (8192, LONG), (1, 3)],
+            Ok(&[(4096, 6), (8192, MOST - 6), (1, 0)]),
+        ),
+    ];
+    for (what, pieces, want) in rows {
+        let of = |&(base, len): &(u64, u64)| Iovec {
+            base: Word::from(base),
+            len: Word::from(len),
+        };
+        let all: Vec<_> = pieces.iter().map(of).collect();
+        let got = pieces_of_writev(&all).map(|parts| parts.collect::<Vec<_>>());
+        let range = |&(from, len): &(u64, u64)| UserRange::new(from, len as usize).unwrap();
+        let want = want.map(|parts| parts.iter().map(range).collect::<Vec<_>>());
+        assert_eq!(got, want, "{what}: {pieces:x?}");
+    }
+}
+
+/// One argument, on both CPUs.
+fn one(number: u64) -> [Arg; 2] {
+    both(WRITE, [number, 0, 0, 0, 0, 0]).map(|(_, [arg, ..])| arg)
+}
+#[test]
+fn a_number_that_means_nothing_is_the_calls_own_error() {
+    for arg in one(0) {
+        assert_eq!(arg.read(Errno::ESRCH), Ok(Whom::OwnGroup));
+        assert_eq!(arg.read::<Option<Signal>>(Errno::EINVAL), Ok(None));
+        assert_eq!(arg.read::<Signal>(Errno::EINVAL), Err(Errno::EINVAL));
+        assert_eq!(arg.read::<Tid>(Errno::EINVAL), Err(Errno::EINVAL));
+    }
+    for arg in one(1 << 31) {
+        assert_eq!(arg.read::<Whom>(Errno::ESRCH), Err(Errno::ESRCH));
+        assert_eq!(arg.read::<Fd>(Errno::EBADF), Err(Errno::EBADF));
+    }
+}
+#[test]
+fn a_record_is_all_in_the_user_half() {
+    let at = |from, len| Ok(UserRange::new(from, len).unwrap());
+    const TOP: u64 = UserVa::END;
+    for (from, want) in [
+        (0, Ok(None)),
+        (1, at(1, 16).map(Some)),
+        (TOP - 16, at(TOP - 16, 16).map(Some)),
+        (TOP - 15, Err(Errno::EFAULT)),
+        (TOP, Err(Errno::EFAULT)),
+        (u64::MAX, Err(Errno::EFAULT)),
+    ] {
+        for arg in one(from) {
+            assert_eq!(arg.record::<Rlimit>(), want, "at {from:#x}");
+        }
+        // What was in the program's memory is as good.
+        if let Some(from) = UserVa::new(from) {
+            assert_eq!(Arg::from(Word::from(from)).record::<Rlimit>(), want);
+        }
+    }
+}
+/// `tests/linux.rs` asks real Linux for all of these. It reads the low half of a count.
+#[test]
+fn each_call_counts_its_records_in_its_own_way() {
+    let at = |from, len| Ok(UserRange::new(from, len).unwrap());
+    const TOP: u64 = UserVa::END;
+    const HIGH: u64 = 1 << 32;
+    let (bad, many) = (Err(Errno::EFAULT), Err(Errno::EINVAL));
+    let open = Rlimit {
+        soft: Limit(1000),
+        hard: Limit(4096),
+    };
+    for (from, count, pieces, polled) in [
+        (4096, 0, at(0, 0), at(4096, 0)),
+        // Without any, only `poll` looks at the address.
+        (u64::MAX, 0, at(0, 0), bad),
+        (u64::MAX, HIGH, at(0, 0), bad),
+        (4096, 3, at(4096, 48), at(4096, 24)),
+        (4096, HIGH | 3, at(4096, 48), at(4096, 24)),
+        (4096, 1 << 60 | 1, at(4096, 16), at(4096, 8)),
+        // So many that their length begins again at 0.
+        (4096, 1 << 60, at(0, 0), at(4096, 0)),
+        (TOP - 32, 2, at(TOP - 32, 32), at(TOP - 32, 16)),
+        (TOP - 32, 3, bad, at(TOP - 32, 24)),
+        (TOP - 32, 5, bad, bad),
+        (4096, 1000, at(4096, 16_000), at(4096, 8000)),
+        (4096, 1001, at(4096, 16_016), many),
+        (4096, 1024, at(4096, 16_384), many),
+        (4096, 1025, many, many),
+        // Too many comes before a bad address.
+        (u64::MAX, 1000, bad, bad),
+        (u64::MAX, 1025, many, many),
+        (u64::MAX, 1 << 31, many, many),
+        (4096, u64::MAX, many, many),
+    ] {
+        for (_, [place, n, ..]) in both(WRITE, [from, count, 0, 0, 0, 0]) {
+            assert_eq!(place.pieces(n), pieces, "{count} pieces at {from:#x}");
+            let got = place.polled(n, open);
+            assert_eq!(got, polled, "{count} descriptors at {from:#x}");
+        }
+    }
+    // As many as there can be, and their length is still right.
+    let no_limit = Rlimit {
+        soft: Limit::INFINITY,
+        hard: Limit::INFINITY,
+    };
+    let [most, _] = one(u32::MAX.into());
+    let all = one(4096)[0].polled(most, no_limit);
+    assert_eq!(all, at(4096, 8 * u32::MAX as usize));
+}
+/// `rt_sigaction` and its sisters look at all 64 bits. `tests/records.rs` in `carrick-linux-abi` asks Linux.
+#[test]
+fn a_length_is_that_of_our_record() {
+    fn good<T: Record>(len: u64) -> bool {
+        let [x, a] = one(len).map(|arg| arg.is_length_of::<T>());
+        assert_eq!(x, a);
+        assert!(x.is_ok() || x == Err(Errno::EINVAL));
+        x.is_ok()
+    }
+    for len in [0, 7, 9, 16, 128, 1 << 32 | 8, u64::MAX] {
+        assert!(!good::<SignalSet>(len), "{len:#x}");
+    }
+    assert!(good::<SignalSet>(8) && good::<PollFd>(8) && good::<Rlimit>(16));
 }
 
 /// A program finds the CPU's name on its first stack, and uname(2) will tell it the same.
