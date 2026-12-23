@@ -1,29 +1,21 @@
-//! Stage-1 page-table walker binding over [`HardwareWalker`] (a [`Stage1Walker`]), [`LiveDescriptorWords`],
-//! [`LinearPlacement`], [`ExtentTable`], and [`SoftTlb`].
+//! The machine's memory as the engines see it: which there is ([`ExtentTable`]), and how a walk through the
+//! guest's page tables reaches it ([`resolve_leaf`]).
 
 use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use carrick_mmu_core::stage1::{Stage1Leaf, Stage1Walker, WalkError};
-use carrick_mmu_core::x86::descriptor_txn::{
-    DEFAULT_MAX_PHY_ADDR, DescriptorRefusal, HardwareFaultClass, HardwareWalkConfig,
-    HardwareWalkContext, HardwareWalker, LiveDescriptorWords, MAX_MAX_PHY_ADDR, MIN_MAX_PHY_ADDR,
-};
-
 use crate::domains::{
-    Access, AuthenticatedGpa, CpuAccessMode, FrameGpa, GuestVa, OwnerGeneration, PAGE_BASE_MASK_4K,
-    PAGE_OFFSET_MASK_4K, PAGE_SIZE_4K, PageFaultClass, PageFaultInfo, RootGpa, SoftCpuException,
-    SoftTranslationError, Stage1Gpa, TranslatedLeaf, X86Page4K,
+    Access, AuthenticatedGpa, FrameGpa, GuestVa, HostVa, OwnerGeneration, PAGE_BASE_MASK_4K,
+    PAGE_OFFSET_MASK_4K, PAGE_SIZE_4K, RootGpa, Stage1Gpa, X86Page4K,
 };
-use crate::placement::{HostVa, LinearPlacement, PlacementError, X86HostPage4K};
+use crate::invalidation::{DomainCompletion, InvalidationKind, ReclaimQueue, ReclaimTag};
+use crate::placement::{LinearPlacement, PlacementError, X86HostPage4K};
 use crate::retirement::{
     CommitRefused, PendingRetirement, SoftDomainHandle, SoftRequester, SoftSeatError, SoftVcpu,
     SoftVcpuSeat, commit_domain,
 };
+use crate::tables::{DescriptorRefusal, LiveDescriptorWords, Stage1Leaf, Stage1Walker, WalkError};
 use crate::tlb::SoftTlb;
-use carrick_core::mm::retirement::invalidation::{
-    DomainCompletion, GenerationExhausted, InvalidationKind, ReclaimQueue, ReclaimTag,
-};
 
 /// Committed physical extent record used to authenticate `(Stage1Gpa, len, OwnerGeneration) -> AuthenticatedGpa`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,8 +125,8 @@ pub struct ExtentTableId(core::num::NonZeroU64);
 /// External code cannot forge or mutate an epoch snapshot:
 ///
 /// ```compile_fail,E0451
-/// use carrick_softmmu::{ExtentEpoch, ExtentTable};
-/// let table = ExtentTable::new().unwrap();
+/// use carrick_soft::{ExtentEpoch, ExtentTable};
+/// let table = ExtentTable::new();
 /// let _ = ExtentEpoch {
 ///     table: table.identity(),
 ///     placement: 1,
@@ -174,7 +166,7 @@ impl ExtentEpoch {
 /// External code cannot forge a refresh verdict:
 ///
 /// ```compile_fail,E0451
-/// use carrick_softmmu::ExtentRefresh;
+/// use carrick_soft::ExtentRefresh;
 /// let _ = ExtentRefresh {
 ///     placement_changed: true,
 ///     invalidated_existing: false,
@@ -224,16 +216,16 @@ pub enum ExtentCursorError {
 /// External code cannot forge a cursor:
 ///
 /// ```compile_fail,E0451
-/// use carrick_softmmu::{ExtentTable, ExtentViewCursor};
-/// let table = ExtentTable::new().unwrap();
+/// use carrick_soft::{ExtentTable, ExtentViewCursor};
+/// let table = ExtentTable::new();
 /// let _ = ExtentViewCursor { seen: table.epoch() };
 /// ```
 ///
 /// Cursors are non-`Copy` so two views cannot accidentally alias one cursor:
 ///
 /// ```compile_fail,E0382
-/// use carrick_softmmu::ExtentTable;
-/// let table = ExtentTable::new().unwrap();
+/// use carrick_soft::ExtentTable;
+/// let table = ExtentTable::new();
 /// let cursor = table.view_cursor();
 /// let _pair = (cursor, cursor);
 /// ```
@@ -314,8 +306,6 @@ pub enum ExtentCloneError {
     Pending,
     /// The table is terminal.
     Terminal,
-    /// No fresh invalidation domain could be issued.
-    Exhausted,
 }
 
 const fn spans_overlap(a: ExtentRecord, b: ExtentRecord) -> bool {
@@ -352,48 +342,48 @@ impl ExtentTable {
     /// invalidation domain.
     ///
     /// Code epochs cannot be forged or set to arbitrary values from outside
-    /// this crate, even with `test-support` enabled:
+    /// this crate:
     /// ```compile_fail,E0599
-    /// use carrick_softmmu::ExtentTable;
+    /// use carrick_soft::ExtentTable;
     /// let _ = ExtentTable::with_initial_code_epoch(0);
     /// ```
-    #[cfg_attr(
-        not(feature = "test-support"),
-        doc = "\nWithout `test-support`, the boundary saturation constructor is absent:\n```compile_fail,E0599\nuse carrick_softmmu::ExtentTable;\nlet _ = ExtentTable::new_near_code_epoch_saturation();\n```"
+    #[expect(
+        clippy::new_without_default,
+        reason = "two of them aren't the same memory"
     )]
-    pub fn new() -> Result<Self, GenerationExhausted> {
-        Ok(Self {
+    pub fn new() -> Self {
+        Self {
             by_base: BTreeMap::new(),
             root_generations: BTreeMap::new(),
             code_pages: BTreeMap::new(),
             extents_visited: AtomicU64::new(0),
-            domain: SoftDomainHandle::new()?,
+            domain: SoftDomainHandle::new(),
             reclaim: ReclaimQueue::new(),
             placement_epoch: 0,
             retirement_epoch: 0,
             terminal: false,
-        })
+        }
     }
 
     /// Create an empty extent table whose invalidation domain starts at
     /// `u64::MAX - 1`, two real code-epoch bumps below saturation (`0`).
     ///
-    /// Sealed to `test-support` and fixed to the two-writes-before-saturation
+    /// Only tests use it. It is fixed to the two-writes-before-saturation
     /// boundary (no arbitrary epoch argument or live setter) so witnesses still
     /// drive real guest code writes through production paths to reach `0`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn new_near_code_epoch_saturation() -> Result<Self, GenerationExhausted> {
-        Ok(Self {
+    #[doc(hidden)]
+    pub fn new_near_code_epoch_saturation() -> Self {
+        Self {
             by_base: BTreeMap::new(),
             root_generations: BTreeMap::new(),
             code_pages: BTreeMap::new(),
             extents_visited: AtomicU64::new(0),
-            domain: SoftDomainHandle::with_initial_code_epoch(u64::MAX - 1)?,
+            domain: SoftDomainHandle::with_code_epoch(u64::MAX - 1),
             reclaim: ReclaimQueue::new(),
             placement_epoch: 0,
             retirement_epoch: 0,
             terminal: false,
-        })
+        }
     }
 
     /// Stable across edits and unique across inventories and their clones.
@@ -469,8 +459,7 @@ impl ExtentTable {
             root_generations: self.root_generations.clone(),
             code_pages: self.code_pages.clone(),
             extents_visited: AtomicU64::new(self.extents_visited.load(Ordering::Relaxed)),
-            domain: SoftDomainHandle::new()
-                .map_err(|GenerationExhausted| ExtentCloneError::Exhausted)?,
+            domain: SoftDomainHandle::new(),
             reclaim: ReclaimQueue::new(),
             placement_epoch: 0,
             retirement_epoch: 0,
@@ -1289,78 +1278,6 @@ impl<M: SoftMmuMemory> LiveDescriptorWords for AuthenticatedDescriptorWords<'_, 
             .compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire)
             .is_ok())
     }
-    fn store_unlinked(&self, pa: u64, value: u64) -> Result<(), DescriptorRefusal> {
-        self.word_slot(pa)?.store(value, Ordering::Release);
-        Ok(())
-    }
-    fn publish_barrier(&self) {
-        core::sync::atomic::fence(Ordering::SeqCst);
-    }
-    fn invalidate_range(&self, _va: u64, _len: u64) {
-        core::sync::atomic::fence(Ordering::SeqCst);
-    }
-}
-
-/// Successful single-page RAM translation returned by [`SoftWalker`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ResolvedAccess {
-    pub host_addr: usize,
-    pub host_page: HostVa,
-    pub frame_gpa: AuthenticatedGpa,
-    pub leaf: TranslatedLeaf,
-    pub is_user_page: bool,
-    pub code_generation: u64,
-    pub invalidated_code_page: bool,
-}
-
-/// Non-fault outcome of resolving a single-page guest memory access via [`SoftWalker::walk_and_fill`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WalkOutcome {
-    Ram(ResolvedAccess),
-    Mmio { gpa: u64, leaf: TranslatedLeaf },
-}
-
-/// Non-fault outcome of [`SoftWalker::probe_or_walk_outcome`] for a single-page access.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AccessOutcome {
-    Ram(usize),
-    Mmio { gpa: u64, leaf: TranslatedLeaf },
-}
-
-/// Non-fault outcome of [`SoftWalker::resolve_span`] for an operand of length `1..=4096`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResolvedSpan {
-    SinglePage {
-        host_addr: usize,
-        len: usize,
-    },
-    Straddling {
-        first_host_addr: usize,
-        first_len: usize,
-        second_host_addr: usize,
-        second_len: usize,
-    },
-    Mmio {
-        va: GuestVa,
-        gpa: u64,
-        len: usize,
-        leaf: TranslatedLeaf,
-    },
-}
-
-/// Deterministic structural counters for [`SoftWalker`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SoftWalkerStats {
-    pub walks: u64,
-    pub code_walks: u64,
-    pub tlb_fills: u64,
-    pub page_faults: u64,
-    pub cpu_exceptions: u64,
-    pub descriptor_load_errors: u64,
-    pub ad_cas_retries_exhausted: u64,
-    pub mmio_exits: u64,
-    pub code_page_invalidations: u64,
-    pub page_crossing_accesses: u64,
 }
 
 /// The ISA-neutral result of resolving one access through any
@@ -1454,367 +1371,6 @@ pub fn resolve_leaf<W: Stage1Walker, M: SoftMmuMemory>(
     }
 }
 
-/// Stage-1 page-table walker binding that enforces x86 hardware permission rules in a single walk
-/// via the [`HardwareWalker`] [`Stage1Walker`] and populates [`SoftTlb`].
-#[derive(Clone, Copy, Debug)]
-pub struct SoftWalker {
-    max_phy_addr: u8,
-    nxe: bool,
-    stats: SoftWalkerStats,
-}
-
-impl Default for SoftWalker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SoftWalker {
-    pub const fn new() -> Self {
-        Self::with_paging_config(DEFAULT_MAX_PHY_ADDR, true)
-    }
-    pub const fn with_max_phy_addr(max_phy_addr: u8) -> Self {
-        Self::with_paging_config(max_phy_addr, true)
-    }
-    pub const fn with_paging_config(max_phy_addr: u8, nxe: bool) -> Self {
-        let clamped = if max_phy_addr < MIN_MAX_PHY_ADDR {
-            MIN_MAX_PHY_ADDR
-        } else if max_phy_addr > MAX_MAX_PHY_ADDR {
-            MAX_MAX_PHY_ADDR
-        } else {
-            max_phy_addr
-        };
-        Self {
-            max_phy_addr: clamped,
-            nxe,
-            stats: SoftWalkerStats {
-                walks: 0,
-                code_walks: 0,
-                tlb_fills: 0,
-                page_faults: 0,
-                cpu_exceptions: 0,
-                descriptor_load_errors: 0,
-                ad_cas_retries_exhausted: 0,
-                mmio_exits: 0,
-                code_page_invalidations: 0,
-                page_crossing_accesses: 0,
-            },
-        }
-    }
-    pub const fn max_phy_addr(&self) -> u8 {
-        self.max_phy_addr
-    }
-    pub fn set_max_phy_addr(&mut self, max_phy_addr: u8) {
-        self.max_phy_addr = max_phy_addr.clamp(MIN_MAX_PHY_ADDR, MAX_MAX_PHY_ADDR);
-    }
-    pub const fn nxe(&self) -> bool {
-        self.nxe
-    }
-    pub fn set_nxe(&mut self, nxe: bool) {
-        self.nxe = nxe;
-    }
-    pub const fn stats(&self) -> SoftWalkerStats {
-        self.stats
-    }
-    pub fn reset_stats(&mut self) {
-        self.stats = SoftWalkerStats::default();
-    }
-
-    fn non_canonical_exception(
-        &mut self,
-        va: GuestVa,
-        access: Access,
-        mode: CpuAccessMode,
-    ) -> SoftTranslationError {
-        self.stats.cpu_exceptions += 1;
-        let exc = if mode.stack_access {
-            SoftCpuException::StackSegment0 { va, access }
-        } else {
-            SoftCpuException::GeneralProtection0 { va, access }
-        };
-        SoftTranslationError::CpuException(exc)
-    }
-
-    /// Perform a single slow-path stage-1 hardware walk via [`HardwareWalker`] and populate `tlb`.
-    pub fn walk_and_fill<M: SoftMmuMemory>(
-        &mut self,
-        memory: &mut M,
-        tlb: &mut SoftTlb,
-        root: RootGpa,
-        va: GuestVa,
-        access: Access,
-        mode: CpuAccessMode,
-    ) -> Result<WalkOutcome, SoftTranslationError> {
-        self.walk_and_fill_inner(memory, tlb, root, va, access, mode, false)
-    }
-
-    pub fn walk_and_fill_deferred<M: SoftMmuMemory>(
-        &mut self,
-        memory: &mut M,
-        tlb: &mut SoftTlb,
-        root: RootGpa,
-        va: GuestVa,
-        access: Access,
-        mode: CpuAccessMode,
-    ) -> Result<WalkOutcome, SoftTranslationError> {
-        self.walk_and_fill_inner(memory, tlb, root, va, access, mode, true)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn walk_and_fill_inner<M: SoftMmuMemory>(
-        &mut self,
-        memory: &mut M,
-        tlb: &mut SoftTlb,
-        root: RootGpa,
-        va: GuestVa,
-        access: Access,
-        mode: CpuAccessMode,
-        defer_code_invalidation: bool,
-    ) -> Result<WalkOutcome, SoftTranslationError> {
-        self.stats.walks += 1;
-        if access == Access::Execute {
-            self.stats.code_walks += 1;
-        }
-        let effective_nxe = self.nxe && mode.efer_nxe;
-        let effective_mode = mode.with_efer_nxe(effective_nxe);
-        let hw_config = HardwareWalkConfig {
-            max_phy_addr: self.max_phy_addr,
-            nxe: effective_nxe,
-            cr0_wp: effective_mode.cr0_wp,
-            cr4_smep: effective_mode.cr4_smep,
-            cr4_smap: effective_mode.cr4_smap,
-            rflags_ac: effective_mode.ac,
-            update_ad: true,
-        };
-
-        let context = HardwareWalkContext {
-            root,
-            user: effective_mode.cpl.is_user(),
-            config: hw_config,
-        };
-        let (leaf, frame_gpa, host_page) =
-            match resolve_leaf(&HardwareWalker, memory, root, &context, va, access) {
-                Ok(ResolvedLeaf::Ram {
-                    leaf,
-                    frame_gpa,
-                    host_page,
-                }) => (leaf, frame_gpa, host_page),
-                Ok(ResolvedLeaf::Mmio { gpa, leaf }) => {
-                    self.stats.mmio_exits += 1;
-                    return Ok(WalkOutcome::Mmio { gpa, leaf });
-                }
-                Err(LeafResolveError::Walk(WalkError::Fault(HardwareFaultClass::NonCanonical))) => {
-                    return Err(self.non_canonical_exception(va, access, effective_mode));
-                }
-                Err(LeafResolveError::Walk(WalkError::Refusal(refusal))) => {
-                    self.stats.descriptor_load_errors += 1;
-                    return Err(SoftTranslationError::DescriptorLoad { va, refusal });
-                }
-                Err(LeafResolveError::Walk(WalkError::Fault(
-                    HardwareFaultClass::AdCasRetryExhausted { retries },
-                ))) => {
-                    self.stats.ad_cas_retries_exhausted += 1;
-                    return Err(SoftTranslationError::AdCasRetryExhausted { va, retries });
-                }
-                Err(LeafResolveError::Walk(WalkError::Fault(hw_fault))) => {
-                    let pf_class = match hw_fault {
-                        HardwareFaultClass::NotPresent => PageFaultClass::NotPresent,
-                        HardwareFaultClass::Reserved => PageFaultClass::ReservedBit,
-                        HardwareFaultClass::Protection => PageFaultClass::Protection,
-                        HardwareFaultClass::CowWrite => PageFaultClass::CowWrite,
-                        HardwareFaultClass::Nx => PageFaultClass::NxProtection,
-                        HardwareFaultClass::Smep => PageFaultClass::SmepProtection,
-                        HardwareFaultClass::Smap => PageFaultClass::SmapProtection,
-                        _ => unreachable!(),
-                    };
-                    self.stats.page_faults += 1;
-                    self.stats.cpu_exceptions += 1;
-                    let pf = PageFaultInfo::new(va, access, effective_mode, pf_class, None);
-                    return Err(SoftTranslationError::CpuException(
-                        SoftCpuException::PageFault(pf),
-                    ));
-                }
-                Err(LeafResolveError::UnauthenticatedExtent {
-                    stage1_gpa,
-                    expected_generation,
-                    leaf,
-                }) => {
-                    return Err(SoftTranslationError::UnauthenticatedExtent {
-                        va,
-                        stage1_gpa,
-                        expected_generation,
-                        leaf,
-                    });
-                }
-                Err(LeafResolveError::Placement { frame_gpa, error }) => {
-                    return Err(SoftTranslationError::Placement {
-                        va,
-                        frame_gpa,
-                        error,
-                    });
-                }
-            };
-
-        let was_code_page = memory.is_code_page(frame_gpa);
-        let mut invalidated_code_page = false;
-        // Intel SDM Vol. 3A §4.5 / Table 4-14..19: bit 8 is `G` (Global).
-        let is_global = (leaf.descriptor & (1u64 << 8)) != 0;
-        let fill = |tlb: &mut SoftTlb, plane: Access| {
-            tlb.fill_plane_with_leaf_info(
-                plane,
-                va,
-                effective_mode,
-                host_page,
-                leaf.size,
-                is_global,
-            );
-        };
-        match access {
-            Access::Read => {
-                fill(tlb, Access::Read);
-                self.stats.tlb_fills += 1;
-            }
-            Access::Write => {
-                fill(tlb, Access::Read);
-                self.stats.tlb_fills += 1;
-                if was_code_page {
-                    tlb.flush_write_plane();
-                    if !defer_code_invalidation {
-                        memory
-                            .with_extents_mut(|extents| {
-                                extents.on_code_page_write(frame_gpa, &mut [])
-                            })
-                            .ok_or(SoftTranslationError::CodeGenerationExhausted {
-                                va,
-                                frame_gpa,
-                            })?;
-                    }
-                    invalidated_code_page = true;
-                    self.stats.code_page_invalidations += 1;
-                } else {
-                    fill(tlb, Access::Write);
-                    self.stats.tlb_fills += 1;
-                }
-            }
-            Access::Execute => {
-                if was_code_page {
-                    let _ = tlb.evict_write_va(va);
-                }
-                fill(tlb, Access::Execute);
-                self.stats.tlb_fills += 1;
-            }
-        }
-
-        Ok(WalkOutcome::Ram(ResolvedAccess {
-            host_addr: host_page.page_base() + va.page_offset(),
-            host_page,
-            frame_gpa,
-            leaf,
-            is_user_page: leaf.effective_user,
-            code_generation: memory.code_generation(frame_gpa),
-            invalidated_code_page,
-        }))
-    }
-
-    /// Fast-path TLB probe followed by slow-path [`Self::walk_and_fill`] for a single-page access.
-    #[allow(clippy::too_many_arguments)]
-    pub fn probe_or_walk_outcome<M: SoftMmuMemory>(
-        &mut self,
-        memory: &mut M,
-        tlb: &mut SoftTlb,
-        root: RootGpa,
-        va: GuestVa,
-        len: usize,
-        access: Access,
-        mode: CpuAccessMode,
-    ) -> Result<AccessOutcome, SoftTranslationError> {
-        let effective_mode = mode.with_efer_nxe(self.nxe && mode.efer_nxe);
-        if let Some(host_addr) = tlb.probe(va, len, access, effective_mode) {
-            return Ok(AccessOutcome::Ram(host_addr));
-        }
-        match self.walk_and_fill(memory, tlb, root, va, access, effective_mode)? {
-            WalkOutcome::Ram(resolved) => Ok(AccessOutcome::Ram(resolved.host_addr)),
-            WalkOutcome::Mmio { gpa, leaf } => Ok(AccessOutcome::Mmio { gpa, leaf }),
-        }
-    }
-
-    /// Resolve a potentially page-crossing guest memory operand of length `1..=4096` bytes.
-    #[allow(clippy::too_many_arguments)]
-    pub fn resolve_span<M: SoftMmuMemory>(
-        &mut self,
-        memory: &mut M,
-        tlb: &mut SoftTlb,
-        root: RootGpa,
-        va: GuestVa,
-        len: usize,
-        access: Access,
-        mode: CpuAccessMode,
-    ) -> Result<ResolvedSpan, SoftTranslationError> {
-        let effective_mode = mode.with_efer_nxe(self.nxe && mode.efer_nxe);
-        if !va.crosses_page(len) {
-            return match self.probe_or_walk_outcome(
-                memory,
-                tlb,
-                root,
-                va,
-                len,
-                access,
-                effective_mode,
-            )? {
-                AccessOutcome::Ram(host_addr) => Ok(ResolvedSpan::SinglePage { host_addr, len }),
-                AccessOutcome::Mmio { gpa, leaf } => Ok(ResolvedSpan::Mmio { va, gpa, len, leaf }),
-            };
-        }
-
-        let _ = tlb.probe(va, len, access, effective_mode);
-        self.stats.page_crossing_accesses += 1;
-        if !va.is_canonical_48bit() {
-            return Err(self.non_canonical_exception(va, access, effective_mode));
-        }
-
-        let first_len = (PAGE_SIZE_4K as usize) - va.page_offset();
-        let second_len = len.saturating_sub(first_len);
-        let second_va = match va.checked_add(first_len as u64) {
-            Some(next) if next.is_canonical_48bit() => next,
-            Some(non_canon) => {
-                return Err(self.non_canonical_exception(non_canon, access, effective_mode));
-            }
-            None => return Err(self.non_canonical_exception(va, access, effective_mode)),
-        };
-
-        let first_host_addr =
-            match self.walk_and_fill(memory, tlb, root, va, access, effective_mode)? {
-                WalkOutcome::Ram(r) => r.host_addr,
-                WalkOutcome::Mmio { gpa, leaf } => {
-                    return Ok(ResolvedSpan::Mmio {
-                        va,
-                        gpa,
-                        len: first_len,
-                        leaf,
-                    });
-                }
-            };
-        let second_host_addr =
-            match self.walk_and_fill(memory, tlb, root, second_va, access, effective_mode)? {
-                WalkOutcome::Ram(r) => r.host_addr,
-                WalkOutcome::Mmio { gpa, leaf } => {
-                    return Ok(ResolvedSpan::Mmio {
-                        va: second_va,
-                        gpa,
-                        len: second_len,
-                        leaf,
-                    });
-                }
-            };
-        Ok(ResolvedSpan::Straddling {
-            first_host_addr,
-            first_len,
-            second_host_addr,
-            second_len,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -1822,7 +1378,7 @@ mod tests {
 
     #[test]
     fn repeated_code_mark_flushes_only_on_state_change() {
-        let mut table = ExtentTable::new().unwrap();
+        let mut table = ExtentTable::new();
         let frame = AuthenticatedGpa::from_authenticated_raw(0x5000);
         let mut tlb = SoftTlb::new();
         assert_eq!(table.mark_code_page(frame, &mut [&mut tlb]), 1);
@@ -1835,7 +1391,7 @@ mod tests {
 
     #[test]
     fn code_generation_refuses_exhaustion_instead_of_saturating() {
-        let mut table = ExtentTable::new().expect("fresh domain");
+        let mut table = ExtentTable::new();
         let frame = AuthenticatedGpa::from_authenticated_raw(0x5000);
         assert_eq!(table.mark_code_page(frame, &mut []), 1);
         assert_eq!(table.on_code_page_write(frame, &mut []), Some(2));
@@ -1852,7 +1408,7 @@ mod tests {
 
     #[test]
     fn active_code_generation_tracks_mark_write_and_clear() {
-        let mut table = ExtentTable::new().expect("fresh domain");
+        let mut table = ExtentTable::new();
         let frame = AuthenticatedGpa::from_authenticated_raw(0x6000);
         assert_eq!(table.active_code_generation(frame), None);
         assert_eq!(table.mark_code_page(frame, &mut []), 1);

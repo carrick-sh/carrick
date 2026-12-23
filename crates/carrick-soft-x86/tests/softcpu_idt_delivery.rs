@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use carrick_softcpu_x86::{
+use carrick_soft_x86::{
     DescriptorTablePtr, ExtentRecord, ExtentTable, FrameGpa, GuestCpuidView, LinearPlacement,
     MmioHoles, OwnerGeneration, PF_ERR_INSTR, PF_ERR_PRESENT, PF_ERR_RSVD, PF_ERR_USER,
     PF_ERR_WRITE, RootGpa, SOFT_TLB_OFFSET_MASK, SOFT_TLB_PAGE_MASK, SOFT_TLB_PAGE_SIZE,
@@ -76,7 +76,7 @@ struct TestMemory {
     _backing: Vec<AtomicU64>,
     placement: LinearPlacement,
     extents: ExtentTable,
-    code_frames: Vec<carrick_softcpu_x86::AuthenticatedGpa>,
+    code_frames: Vec<carrick_soft_x86::AuthenticatedGpa>,
     next_gpa: u64,
 }
 
@@ -94,7 +94,7 @@ impl TestMemory {
         // SAFETY: `backing` owns `POOL_BYTES` initialized bytes starting at `aligned`.
         let placement =
             unsafe { LinearPlacement::new(aligned, Self::POOL_BYTES, MmioHoles::empty()) }.unwrap();
-        let mut extents = ExtentTable::new().unwrap();
+        let mut extents = ExtentTable::new();
         let rec = ExtentRecord::new(FrameGpa::new(0), Self::POOL_BYTES, Self::GEN);
         assert!(extents.install(rec));
         let root = RootGpa::page_aligned(FrameGpa::new(Self::ROOT_GPA)).unwrap();
@@ -206,9 +206,9 @@ unsafe impl SoftMmuMemory for TestMemory {
     }
     fn mark_code_page_for(
         &mut self,
-        frame: carrick_softcpu_x86::AuthenticatedGpa,
-        requester: Option<carrick_softmmu::SoftRequester<'_>>,
-        tlbs: &mut [&mut carrick_softcpu_x86::SoftTlb],
+        frame: carrick_soft_x86::AuthenticatedGpa,
+        requester: Option<carrick_soft::SoftRequester<'_>>,
+        tlbs: &mut [&mut carrick_soft_x86::SoftTlb],
     ) -> u64 {
         if !self.code_frames.contains(&frame) {
             self.code_frames.push(frame);
@@ -542,7 +542,7 @@ fn pending_timer_relatch_keeps_original_deferral_window() {
 }
 
 fn assert_timer_delivery_after_eight_user_blocks(rearm_pending_timer: bool) {
-    use carrick_softcpu_x86::{
+    use carrick_soft_x86::{
         LAPIC_LVT_TIMER_MODE_TSC_DEADLINE, LAPIC_LVT_TIMER_OFFSET, LAPIC_SVR_OFFSET,
         MSR_IA32_TSC_DEADLINE, ManualTscClock, MsrCapabilities,
     };
@@ -613,7 +613,7 @@ fn assert_timer_delivery_after_eight_user_blocks(rearm_pending_timer: bool) {
 
 #[test]
 fn post_return_timer_deferral_leaves_fixed_interrupts_eligible() {
-    use carrick_softcpu_x86::{
+    use carrick_soft_x86::{
         LAPIC_LVT_TIMER_MODE_TSC_DEADLINE, LAPIC_LVT_TIMER_OFFSET, LAPIC_SVR_OFFSET,
         MSR_IA32_TSC_DEADLINE, ManualTscClock, MsrCapabilities,
     };

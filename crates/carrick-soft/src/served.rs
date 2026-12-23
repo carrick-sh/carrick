@@ -6,7 +6,7 @@
 //! written only by the member after its local invalidation completed. There
 //! are no per-sender request cells, so a later request can never overwrite a
 //! stopped member's earlier debt. The protocol lives in
-//! `carrick_core::mm::retirement::invalidation`; this module owns only words,
+//! [`crate::invalidation`]; this module owns only words,
 //! layout and the refusing generation counter.
 use core::fmt;
 use core::num::NonZeroU64;
@@ -100,11 +100,9 @@ impl ServedWord for AtomicU64 {
     }
 }
 
-/// Identity of one [`ServedTable`]. Issued once per table by
-/// `carrick_core::mm::retirement::invalidation::issue_domain_nonce` from the
-/// carrier-wide refusing retirement-nonce counter, so two tables (including
-/// a table reallocated at a freed table's address) never share a nonce, and
-/// a generation or completion from one domain never satisfies another.
+/// Identity of one [`ServedTable`]: no other table that lives has the same,
+/// so a generation or completion from one domain never satisfies another. A
+/// machine has one table, and gives it the address of its own memory.
 ///
 /// `DomainNonce` is move-only (no `Copy` or `Clone`) so it cannot be duplicated
 /// in safe code.
@@ -114,9 +112,9 @@ pub struct DomainNonce(NonZeroU64);
 
 impl DomainNonce {
     /// # Safety
-    /// `raw` was issued by the retirement-nonce counter for this domain and
-    /// is never given to another table. A duplicate nonce lets one domain's
-    /// completion satisfy another domain's retirement or reclaim.
+    /// No other table has `raw` while this one lives, or a completion of it
+    /// is still to be used. A duplicate nonce lets one domain's completion
+    /// satisfy another domain's retirement or reclaim.
     pub const unsafe fn from_issued(raw: NonZeroU64) -> Self {
         Self(raw)
     }
@@ -350,7 +348,7 @@ pub struct GenerationLine<W: ServedWord = AtomicU64> {
 /// A domain cannot be duplicated in safe code because `DomainNonce` is move-only.
 /// Dereferencing `domain()` fails because `DomainNonce` is not `Copy`:
 /// ```compile_fail
-/// use carrick_core_abi::mm::served::{DomainNonce, ServedTable};
+/// use crate::served::{DomainNonce, ServedTable};
 /// use core::num::NonZeroU64;
 ///
 /// let nonce = unsafe { DomainNonce::from_issued(NonZeroU64::new(1).unwrap()) };
@@ -361,7 +359,7 @@ pub struct GenerationLine<W: ServedWord = AtomicU64> {
 /// Cloning `domain()` fails to produce an owned `DomainNonce` for a new table
 /// because `DomainNonce` is not `Clone`:
 /// ```compile_fail
-/// use carrick_core_abi::mm::served::{DomainNonce, ServedTable};
+/// use crate::served::{DomainNonce, ServedTable};
 /// use core::num::NonZeroU64;
 ///
 /// let nonce = unsafe { DomainNonce::from_issued(NonZeroU64::new(1).unwrap()) };

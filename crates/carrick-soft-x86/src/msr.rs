@@ -1,4 +1,4 @@
-//! Architectural Model-Specific Register (`MSR`) file for `carrick-softcpu-x86`.
+//! Architectural Model-Specific Register (`MSR`) file for `carrick-soft-x86`.
 //!
 //! `RDMSR` (`0F 32`), `WRMSR` (`0F 30`), `SWAPGS` (`0F 01 F8`), `SYSCALL`, and `SYSRET`
 //! operate over [`MsrFile`]. Unimplemented MSR indices, reserved bits, and non-canonical
@@ -6,7 +6,7 @@
 
 use std::cell::Cell;
 use std::mem::offset_of;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::apic::{MonotonicTscClock, TscClock};
@@ -106,22 +106,17 @@ pub struct MsrWriteEffects {
     pub flush_tlb: bool,
 }
 
-fn default_tsc_epoch() -> Instant {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    *EPOCH.get_or_init(Instant::now)
-}
-
 /// Per-vCPU architectural MSR register file (single owner of `EFER`, `FS_BASE`,
 /// `GS_BASE`, `KERNEL_GS_BASE`, `SYSCALL` MSRs, and guest `TSC` state).
 ///
 /// Fields are private so no direct field write can bypass [`Self::write`] validation:
 ///
 /// ```compile_fail
-/// use carrick_softcpu_x86::MsrFile;
+/// use carrick_soft_x86::MsrFile;
 /// fn bypass_msr(msrs: &mut MsrFile) { msrs.efer = 0; }
 /// ```
 /// ```compile_fail
-/// use carrick_softcpu_x86::SoftCpuContext;
+/// use carrick_soft_x86::SoftCpuContext;
 /// fn bypass_ctx(ctx: &mut SoftCpuContext) { ctx.fs_base = 0; }
 /// ```
 #[repr(C)]
@@ -140,7 +135,7 @@ pub struct MsrFile {
     pat: u64,
     tsc_deadline: u64,
     tsc_base: u64,
-    tsc_anchor: Option<Instant>,
+    tsc_anchor: Instant,
     clock: Option<Arc<dyn TscClock>>,
     /// Blocks this vCPU retired, and how many of them `clock` has been given.
     block_count: BlockCount,
@@ -203,7 +198,7 @@ impl MsrFile {
 
     /// Construct an architectural 64-bit MSR file matching `SoftCpuContext` reset state.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             fs_base: 0,
             gs_base: 0,
@@ -218,7 +213,7 @@ impl MsrFile {
             pat: DEFAULT_IA32_PAT,
             tsc_deadline: 0,
             tsc_base: 0,
-            tsc_anchor: None,
+            tsc_anchor: Instant::now(),
             clock: None,
             block_count: BlockCount {
                 retired: Cell::new(0),
@@ -324,8 +319,7 @@ impl MsrFile {
             self.publish_blocks();
             return self.tsc_base.wrapping_add(clock.now_tsc(tsc_hz));
         }
-        let anchor = self.tsc_anchor.unwrap_or_else(default_tsc_epoch);
-        let nanos = Instant::now().saturating_duration_since(anchor).as_nanos();
+        let nanos = self.tsc_anchor.elapsed().as_nanos();
         let delta = (nanos.saturating_mul(u128::from(tsc_hz)) / 1_000_000_000) as u64;
         self.tsc_base.wrapping_add(delta)
     }
@@ -442,7 +436,7 @@ impl MsrFile {
                     self.tsc_base = value.wrapping_sub(clock.now_tsc(caps.tsc_hz));
                 } else {
                     self.tsc_base = value;
-                    self.tsc_anchor = Some(Instant::now());
+                    self.tsc_anchor = Instant::now();
                 }
             }
             MSR_IA32_APIC_BASE => {

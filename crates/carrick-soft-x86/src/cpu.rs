@@ -1,16 +1,18 @@
 //! Level 0 `SoftCpu` execution engine and executable code-buffer management.
 
-use carrick_softmmu::block_cache::{
+use carrick_soft::block_cache::{
     BlockCache, BlockCacheL1Stats, BlockLink, ChainSlot, ChainSlots, CodeBytes,
     RegimeChainGeneration, RegimeChainState, RegimeChainTransition, RegimeHandle, ResidencyBudget,
     ResidencyCensus, ResidentBlocks, SlotMask, block_cache_l1_hash,
 };
-use carrick_softmmu::slow_path::{ChainWorkCounters, LinkDropCause};
-use carrick_softmmu::{
+use carrick_soft::slow_path::{ChainWorkCounters, LinkDropCause};
+use carrick_soft::{
     ExtentTable, InventoryTerminal, SOFT_TLB_REGIME_SLOTS, SoftRequester, SoftSeatError, SoftTlb,
     SoftTlbRegimeKey, VaMatch,
 };
+use carrick_wire::x86::XSave;
 use iced_x86::{Instruction, Mnemonic};
+use std::mem::offset_of;
 
 use crate::GuestCpuidView;
 use crate::block::{BlockExit, BlockFetchFault, PlannedBlock, plan_block_from_memory};
@@ -28,9 +30,8 @@ use crate::mmu::{
 use crate::msr::EFER_SCE;
 use crate::privileged::{PrivilegedOutcome, emulate_sensitive_op};
 
-#[cfg(test)]
-pub(crate) use carrick_host_jit::{FAIL_SMALL_JIT, JIT_ALLOCATIONS};
-
+/// The state that a guest may switch on: x87, SSE and AVX.
+const XCR0_SHOWN: u64 = 7;
 const DEFAULT_JIT_CAPACITY: usize = 256 * 1024;
 
 /// Outcome of executing one basic block on [`SoftCpu`].
@@ -60,7 +61,7 @@ pub enum SoftCpuExit {
     },
 }
 
-pub use carrick_host_jit::JitCodeBuffer;
+pub use carrick_soft::arena::JitCodeBuffer;
 
 /// Access-mode tag bits captured once per dispatcher launch (`SoftTlb::mode_tag_bits`).
 ///
@@ -109,7 +110,7 @@ const X86_RESIDENT_BLOCKS: usize = 64 * 1024;
 struct CachedBlock {
     plan: PlannedBlock,
     prepared: crate::context::PreparedBlock,
-    _code: carrick_host_jit::ArenaCode,
+    _code: carrick_soft::arena::ArenaCode,
     entry: crate::mmu::HostVa,
     validated_epoch: core::cell::Cell<u64>,
     /// The blocks that last followed this one (#3644): a conditional branch's
@@ -149,17 +150,13 @@ impl Drop for BlockChain {
 const CHAIN_SLOTS: u32 = 2 * X86_RESIDENT_BLOCKS as u32;
 
 /// Multi-regime chain generation (#3863, #4036, #4038): outer domain is
-/// `ContextIdentity`, pooled regime is `SoftTlbRegimeKey (cr3_root_gpa, pcid)`,
+/// the `CpuId`, pooled regime is `SoftTlbRegimeKey (cr3_root_gpa, pcid)`,
 /// global TLB generation is `SoftTlb::global_flush_generation()`, and limits
 /// are `(max_block_insns, max_block_span)`.
 type X86ChainGeneration =
-    RegimeChainGeneration<crate::context::ContextIdentity, SoftTlbRegimeKey, (usize, usize)>;
-type X86ChainState = RegimeChainState<
-    crate::context::ContextIdentity,
-    SoftTlbRegimeKey,
-    (usize, usize),
-    SOFT_TLB_REGIME_SLOTS,
->;
+    RegimeChainGeneration<carrick_wire::CpuId, SoftTlbRegimeKey, (usize, usize)>;
+type X86ChainState =
+    RegimeChainState<carrick_wire::CpuId, SoftTlbRegimeKey, (usize, usize), SOFT_TLB_REGIME_SLOTS>;
 
 /// Pending direct-exit link request left by the previous launch (#3863, #4038).
 /// Bound to the launch's native SIMD class, [`ModeKey`], and monotonic
@@ -195,12 +192,12 @@ impl CachedBlock {
 ///
 /// Raw plans contain native bytes and are not an externally callable execution API.
 /// ```compile_fail
-/// use carrick_softcpu_x86::{SoftCpu, SoftMmuMemory};
+/// use carrick_soft_x86::{SoftCpu, SoftMmuMemory};
 /// fn raw_entry<M: SoftMmuMemory>() { let _ = SoftCpu::execute_planned_block::<M>; }
 /// ```
 /// The owned context cannot be replaced by a caller; use the typed borrows.
 /// ```compile_fail
-/// use carrick_softcpu_x86::SoftCpu;
+/// use carrick_soft_x86::SoftCpu;
 /// fn replace_context(cpu: &mut SoftCpu) { cpu.ctx = Default::default(); }
 /// ```
 pub struct SoftCpu {
@@ -214,7 +211,7 @@ pub struct SoftCpu {
     blocks: BlockCache<BlockKey, CachedBlock>,
     /// Executable memory for `blocks`. Declared after it: the cache's blocks
     /// return their slots before the arena's last handle goes.
-    arena: carrick_host_jit::CodeArena,
+    arena: carrick_soft::arena::CodeArena,
     /// The block that just ran, when it ended in plain control flow, and the
     /// RIP it flowed to: the next entry looks its successor up through it.
     chain_pred: BlockLink,
@@ -223,7 +220,6 @@ pub struct SoftCpu {
     linked_entries: u64,
     cflow: CflowCounters,
     last_exit_plain: bool,
-    gateway_ready: bool,
     /// In-JIT chaining (#3863, #4036, #4038): the link words, the per-regime
     /// linked slots, and the multi-regime generation state machine.
     chain_slots: std::sync::Arc<ChainSlots>,
@@ -334,10 +330,10 @@ impl RunningContext<'_> {
 /// after drop:
 ///
 /// ```compile_fail
-/// use carrick_softcpu_x86::{SoftCpu, SoftCpuContext};
-/// use carrick_softmmu::ExtentTable;
+/// use carrick_soft_x86::{SoftCpu, SoftCpuContext};
+/// use carrick_soft::ExtentTable;
 ///
-/// let inventory = ExtentTable::new().unwrap();
+/// let inventory = ExtentTable::new();
 /// let mut cpu = SoftCpu::new(&inventory).unwrap();
 /// let mut other = SoftCpuContext::new(&inventory).unwrap();
 /// let mut run = cpu.run();
@@ -395,30 +391,25 @@ pub enum SoftCpuNewError {
     UnsupportedHostFeature(&'static str),
 }
 
-#[cfg(test)]
-thread_local! {
-    static MISSING_HOST_FEATURE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
-}
-
-#[cfg(not(test))]
-fn native_feature_available(_feature: &str, supported: bool) -> bool {
-    supported
-}
-
-#[cfg(test)]
-fn native_feature_available(feature: &str, supported: bool) -> bool {
-    supported && !MISSING_HOST_FEATURE.with(|f| f.get() == Some(feature))
-}
-
-fn qualify_native_cpuid(cpuid: &dyn CpuidAuthority) -> Result<(), SoftCpuNewError> {
+/// Has this host what the engine runs natively? It does the rest itself. `without` is for a test: one
+/// feature that isn't there.
+fn qualify_native_cpuid(
+    cpuid: &dyn CpuidAuthority,
+    without: Option<&str>,
+) -> Result<(), SoftCpuNewError> {
     let leaf1 = cpuid.cpuid(1, 0).ecx;
     let leaf7 = cpuid.cpuid(7, 0).ebx;
     macro_rules! require {
         ($advertised:expr, $feature:tt) => {
-            if $advertised {
-                if !native_feature_available($feature, std::is_x86_feature_detected!($feature)) {
-                    return Err(SoftCpuNewError::UnsupportedHostFeature($feature));
-                }
+            require!(
+                $advertised,
+                $feature,
+                std::is_x86_feature_detected!($feature)
+            );
+        };
+        ($advertised:expr, $feature:tt, $there:expr) => {
+            if $advertised && (without == Some($feature) || !$there) {
+                return Err(SoftCpuNewError::UnsupportedHostFeature($feature));
             }
         };
     }
@@ -439,6 +430,9 @@ fn qualify_native_cpuid(cpuid: &dyn CpuidAuthority) -> Result<(), SoftCpuNewErro
     require!(leaf1 & (1 << 29) != 0, "f16c");
     require!(leaf7 & (1 << 3) != 0, "bmi1");
     require!(leaf7 & (1 << 8) != 0, "bmi2");
+    let host = std::arch::x86_64::__cpuid(1).edx;
+    let baseline = cpuid.cpuid(1, 0).edx;
+    require!(baseline & (1 << 19) != 0, "clflush", host & (1 << 19) != 0);
     Ok(())
 }
 
@@ -454,7 +448,15 @@ impl SoftCpu {
         extents: &ExtentTable,
         cpuid: Box<dyn CpuidAuthority>,
     ) -> Result<Self, SoftCpuNewError> {
-        qualify_native_cpuid(&*cpuid)?;
+        Self::with_view_but(extents, cpuid, None)
+    }
+
+    fn with_view_but(
+        extents: &ExtentTable,
+        cpuid: Box<dyn CpuidAuthority>,
+        without: Option<&str>,
+    ) -> Result<Self, SoftCpuNewError> {
+        qualify_native_cpuid(&*cpuid, without)?;
         let mut ctx = SoftCpuContext::new(extents).map_err(SoftCpuNewError::Seat)?;
         ctx.walker.set_max_phy_addr(cpuid.max_phy_addr());
         ctx.tsc_hz = cpuid.tsc_hz();
@@ -481,15 +483,14 @@ impl SoftCpu {
             translations: 0,
             emissions: 0,
             preparations: 0,
-            blocks: BlockCache::new(ResidencyBudget::for_owner(X86_RESIDENCY)),
-            arena: carrick_host_jit::CodeArena::new(),
+            blocks: BlockCache::new(X86_RESIDENCY),
+            arena: carrick_soft::arena::CodeArena::new(),
             chain_pred: BlockLink::NONE,
             chain_next_rip: 0,
             chain_links: true,
             linked_entries: 0,
             cflow: CflowCounters::default(),
             last_exit_plain: false,
-            gateway_ready: false,
             chain_slots,
             chain_linked: core::array::from_fn(|_| Vec::new()),
             chain_state: RegimeChainState::new(VaMatch::Full64),
@@ -520,7 +521,15 @@ impl SoftCpu {
         &mut self,
         cpuid: Box<dyn CpuidAuthority>,
     ) -> Result<(), SoftCpuNewError> {
-        qualify_native_cpuid(&*cpuid)?;
+        self.set_view_but(cpuid, None)
+    }
+
+    fn set_view_but(
+        &mut self,
+        cpuid: Box<dyn CpuidAuthority>,
+        without: Option<&str>,
+    ) -> Result<(), SoftCpuNewError> {
+        qualify_native_cpuid(&*cpuid, without)?;
         self.ctx.walker.set_max_phy_addr(cpuid.max_phy_addr());
         self.ctx.tsc_hz = cpuid.tsc_hz();
         self.ctx.legacy_features = cpuid.cpuid(1, 0).ecx;
@@ -673,30 +682,6 @@ impl SoftCpu {
         self.chain_work
     }
 
-    /// All x86 work counters in [`carrick_softmmu::slow_path::CensusRecords`] order.
-    #[must_use]
-    pub fn census_work(&self) -> [(&'static str, u64); 11 + ChainWorkCounters::WORK_COUNT] {
-        let chain = self.chain_work.work_entries();
-        let mut out = [("", 0u64); 11 + ChainWorkCounters::WORK_COUNT];
-        out[0] = ("blocks", self.dispatches + self.chained_total);
-        out[1] = ("dispatches", self.dispatches);
-        out[2] = ("cflow_resolutions", self.cflow.resolutions);
-        out[3] = ("translations", self.translations);
-        out[4] = ("cflow_returns", self.cflow.returns);
-        out[5] = ("cflow_indirect_jumps", self.cflow.indirect_jumps);
-        out[6] = ("cflow_indirect_calls", self.cflow.indirect_calls);
-        out[7] = ("ras_hits", self.ras_hits);
-        out[8] = ("ras_misses", self.ras_misses);
-        out[9] = ("stepping_launches", self.stepping_launches);
-        out[10] = ("predictor_set_evictions", self.predictor_set_evictions);
-        let mut i = 0;
-        while i < ChainWorkCounters::WORK_COUNT {
-            out[11 + i] = chain[i];
-            i += 1;
-        }
-        out
-    }
-
     /// Instructions that left translated code for the complex-step helper.
     #[must_use]
     pub fn complex_step_count(&self) -> u64 {
@@ -829,7 +814,7 @@ impl SoftCpu {
     }
 
     /// What this CPU's code arena holds of the host now (#3710).
-    pub fn code_arena(&self) -> carrick_host_jit::ArenaCensus {
+    pub fn code_arena(&self) -> carrick_soft::arena::ArenaCensus {
         self.arena.census()
     }
 
@@ -918,11 +903,7 @@ impl SoftCpu {
         if poll_timer {
             let _ = self.ctx.poll_apic_timer();
         }
-        if !self.gateway_ready {
-            // The gateway is built once per process and never goes away.
-            crate::context::prepare_gateway(self.ctx.rip)?;
-            self.gateway_ready = true;
-        }
+        self.ctx.gateway_ready()?;
         if !mem.is_seat_member(&self.ctx.seat) {
             return Err(EmitError::ForeignInventory { va: self.ctx.rip });
         }
@@ -1331,7 +1312,7 @@ impl SoftCpu {
                 va: planned.start,
                 detail: "test translation publication failed".to_string(),
             })?;
-        crate::context::prepare_gateway(planned.start)?;
+        self.ctx.gateway_ready()?;
         self.preparations += 1;
         let prepared = self.ctx.prepare_block(planned)?;
         self.ctx.arm_chain(1, 0);
@@ -1678,11 +1659,11 @@ fn emulate_xstate<M: SoftMmuMemory>(
     let request = if ext {
         ((ctx.gpr[reg::RAX] as u32 as u64) | ((ctx.gpr[reg::RDX] as u32 as u64) << 32))
             & ctx.xcr0
-            & u64::from(carrick_x86::XCR0_X86_64_V3_MASK)
+            & XCR0_SHOWN
     } else {
         3
     };
-    let mut area = [0u8; carrick_x86::cpuid::XSAVE_V3_TOTAL_BYTES as usize];
+    let mut area = [0u8; size_of::<XSave>()];
     let mut ranges = Vec::new();
     let fault = |fault: crate::mmu::SoftMemoryFault| fault.exception(ip);
     let mut state = request;
@@ -1758,7 +1739,7 @@ fn emulate_xstate<M: SoftMmuMemory>(
         }
     }
     if ext && request & 4 != 0 && (save || state & 4 != 0) {
-        ranges.push((carrick_x86::cpuid::XSAVE_LEGACY_BYTES as usize, area.len()));
+        ranges.push((offset_of!(XSave, ymm_hi), area.len()));
     }
     if save {
         area[576..].copy_from_slice(&ctx.ymm_hi128);
@@ -2044,21 +2025,22 @@ mod cpuid_admission_tests {
     impl CpuidAuthority for CryptoOnly {
         fn cpuid(&self, leaf: u32, _subleaf: u32) -> crate::CpuidRegs {
             if leaf == 1 {
-                crate::CpuidRegs::new(0, 0, 1 << 25, 0)
+                crate::CpuidRegs {
+                    ecx: 1 << 25,
+                    ..Default::default()
+                }
             } else {
-                crate::CpuidRegs::ZERO
+                crate::CpuidRegs::default()
             }
         }
     }
 
     #[test]
     fn legacy_crypto_profile_does_not_require_host_vector_storage() {
-        let extents = ExtentTable::new().unwrap();
+        let extents = ExtentTable::new();
         let mut cpu = SoftCpu::new(&extents).unwrap();
-        MISSING_HOST_FEATURE.with(|f| f.set(Some("avx2")));
-        let constructed = SoftCpu::with_cpuid_view(&extents, Box::new(CryptoOnly));
-        let replaced = cpu.set_cpuid_view(Box::new(CryptoOnly));
-        MISSING_HOST_FEATURE.with(|f| f.set(None));
+        let constructed = SoftCpu::with_view_but(&extents, Box::new(CryptoOnly), Some("avx2"));
+        let replaced = cpu.set_view_but(Box::new(CryptoOnly), Some("avx2"));
         assert!(constructed.is_ok());
         assert_eq!(replaced, Ok(()));
         assert_eq!(cpu.cpuid_view().cpuid(1, 0), CryptoOnly.cpuid(1, 0));
@@ -2066,7 +2048,7 @@ mod cpuid_admission_tests {
 
     #[test]
     fn cpuid_admission_refuses_missing_host_features_before_mutating_cpu() {
-        let extents = ExtentTable::new().unwrap();
+        let extents = ExtentTable::new();
         let mut cpu = SoftCpu::new(&extents).unwrap();
         for feature in [
             "sse3",
@@ -2082,14 +2064,13 @@ mod cpuid_admission_tests {
             "movbe",
             "aes",
             "pclmulqdq",
+            "clflush",
         ] {
-            MISSING_HOST_FEATURE.with(|f| f.set(Some(feature)));
             let view = crate::GuestCpuidView::default()
                 .with_apic_id(7)
-                .with_tsc(carrick_x86::TscCrystalRatio::new(1, 1, 1_000_000_000));
-            let result = SoftCpu::with_cpuid_view(&extents, Box::new(view));
-            let replaced = cpu.set_cpuid_view(Box::new(view));
-            MISSING_HOST_FEATURE.with(|f| f.set(None));
+                .with_tsc_hz(1_000_000_000);
+            let result = SoftCpu::with_view_but(&extents, Box::new(view), Some(feature));
+            let replaced = cpu.set_view_but(Box::new(view), Some(feature));
             assert!(
                 matches!(result, Err(SoftCpuNewError::UnsupportedHostFeature(f)) if f == feature),
                 "{feature}"

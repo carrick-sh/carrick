@@ -1,0 +1,23 @@
+[package]
+name = "carrick-soft-x86"
+description = "A soft CPU for x86-64 guests on x86-64 Linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+# They come back in the next commit.
+autotests = false
+
+[package.metadata.carrick]
+linted = ["host"]
+
+[lints]
+workspace = true
+
+[dependencies]
+carrick-wire.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+carrick-cpu-model.workspace = true
+carrick-soft.workspace = true
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "encoder", "instr_info"] }

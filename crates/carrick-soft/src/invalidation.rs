@@ -12,7 +12,7 @@
 //!
 //! Debt is per member, never per sender: a stopped member keeps every
 //! generation it owes until it re-enters (#692 is the per-sender-cell
-//! overwrite this replaces). Everything here is `no_std` and atomics-only;
+//! overwrite this replaces). Everything here is atomics-only;
 //! there is no table lock.
 //!
 //! Two Dekker pairs carry the protocol, each closed by `SeqCst` fences:
@@ -31,43 +31,51 @@
 //! stops; a member commit saw stopped serves in `enter`. The three-thread
 //! loom model checks this with the fence absent.
 use core::marker::PhantomData;
+use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use carrick_guest_arch::{AddressContext, CpuId, RootGpa};
+use crate::domains::RootGpa;
+use carrick_wire::CpuId;
 
-use super::InvalidationProof;
-
-pub use carrick_core_abi::mm::served::{
+pub use crate::served::{
     DomainNonce, GenerationCounter, GenerationExhausted, INVALIDATION_KINDS,
     InvalidationGeneration, InvalidationKind, MemberWords, ResidencyMember, SERVED_LINE,
     SERVED_TABLE_MAX_MEMBERS, ServedTable, ServedWord,
 };
 
-#[cfg(all(test, not(feature = "loom")))]
+#[cfg(test)]
+mod loom_models;
+#[cfg(test)]
 mod tests;
 
-#[cfg(all(test, feature = "loom"))]
-mod loom_models;
-
-/// Issue the identity of a new invalidation domain. Domains draw from the
-/// same carrier-wide refusing counter as root retirement tickets
-/// (`NEXT_ROOT_RETIREMENT_NONCE`): both are retirement-custody identities
-/// whose only property is uniqueness, so a nonce is never shared between a
-/// table and any other table, including one reallocated at its address.
-pub fn issue_domain_nonce() -> Result<DomainNonce, GenerationExhausted> {
-    issue_domain_nonce_with(&super::NEXT_ROOT_RETIREMENT_NONCE)
+/// Which address space, of all that ever were, and which of its lives.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MmGeneration(NonZeroU64);
+impl MmGeneration {
+    pub const fn new(raw: NonZeroU64) -> Self {
+        Self(raw)
+    }
+    pub const fn raw(self) -> NonZeroU64 {
+        self.0
+    }
 }
-
-fn issue_domain_nonce_with(counter: &AtomicU64) -> Result<DomainNonce, GenerationExhausted> {
-    let raw = counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-            current.checked_add(1)
-        })
-        .map_err(|_| GenerationExhausted)?;
-    let raw = core::num::NonZeroU64::new(raw).ok_or(GenerationExhausted)?;
-    // SAFETY: `raw` was just taken from the refusing retirement-nonce
-    // counter, which never returns a value twice.
-    Ok(unsafe { DomainNonce::from_issued(raw) })
+/// Which use of a tag.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ContextGeneration(NonZeroU64);
+impl ContextGeneration {
+    pub const fn new(raw: NonZeroU64) -> Self {
+        Self(raw)
+    }
+    pub const fn raw(self) -> NonZeroU64 {
+        self.0
+    }
+}
+/// What a CPU has installed: a root, and whose it is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AddressContext<R> {
+    pub root: R,
+    pub mm: MmGeneration,
+    pub generation: ContextGeneration,
 }
 
 /// Which caches one local invalidation covers.
@@ -239,7 +247,7 @@ where
         cpu: CpuId,
         venue: &mut V,
     ) -> Result<Self, SeatError<V::Error>> {
-        let index = usize::try_from(cpu.raw()).map_err(|_| SeatError::OutOfRange)?;
+        let index = usize::try_from(cpu.0).map_err(|_| SeatError::OutOfRange)?;
         if index >= ServedTable::<N, W>::member_count() {
             return Err(SeatError::OutOfRange);
         }
@@ -275,7 +283,7 @@ where
 
     pub fn cpu(&self) -> CpuId {
         // `claim` admitted the index from a `u32`.
-        CpuId::new(self.index as u32)
+        CpuId(self.index as u32)
     }
 
     fn words(&self) -> &MemberWords<W> {
@@ -518,7 +526,7 @@ where
                 && Some(index) != requester_index
                 && words(member).running.load(Ordering::Relaxed) != 0
             {
-                venue.kick(CpuId::new(index as u32));
+                venue.kick(CpuId(index as u32));
             }
         }
         let pending = PendingInvalidation {
@@ -589,7 +597,7 @@ where
     }
     /// Whether this member was counted (owes this generation).
     pub fn counts(&self, cpu: CpuId) -> bool {
-        u32::try_from(N).is_ok_and(|n| cpu.raw() < n) && self.counted & (1 << cpu.raw()) != 0
+        u32::try_from(N).is_ok_and(|n| cpu.0 < n) && self.counted & (1 << cpu.0) != 0
     }
     /// Whether this member was counted by this request and has not yet served
     /// this request's specific generation and kind.
@@ -599,7 +607,7 @@ where
                 .handle
                 .table()
                 .members()
-                .get(cpu.raw() as usize)
+                .get(cpu.0 as usize)
                 .is_some_and(|member| !self.generation.served_by(member.served(self.kind)))
     }
     /// How many members owe this generation: the request's per-member work.
@@ -666,10 +674,13 @@ where
     }
 }
 
-/// Proof that one generation completed across its domain. The only
-/// [`InvalidationProof`] for [`InvalidationGeneration`]; minted only by
-/// [`PendingInvalidation::try_complete`]. Its generation carries the domain
-/// nonce, so it never satisfies another table's retirement or reclaim.
+/// Proof that one generation completed across its domain: every counted
+/// member published `served` at or beyond it after an architecturally
+/// complete local invalidation, or is stopped with the debt recorded and
+/// serves it before its next translation use (the [`InvalidationVenue`]
+/// contract). Minted only by [`PendingInvalidation::try_complete`]. Its
+/// generation carries the domain nonce, so it never satisfies another
+/// table's retirement or reclaim.
 #[derive(Debug)]
 pub struct DomainCompletion {
     generation: InvalidationGeneration,
@@ -681,14 +692,7 @@ impl DomainCompletion {
     pub fn kind(&self) -> InvalidationKind {
         self.kind
     }
-}
-
-// SAFETY: minted only after every counted member published `served` at or
-// beyond this generation after an architecturally complete local
-// invalidation, or is stopped with the debt recorded and serves it before
-// its next translation use (the `InvalidationVenue` contract).
-unsafe impl InvalidationProof<InvalidationGeneration> for DomainCompletion {
-    fn generation(&self) -> InvalidationGeneration {
+    pub fn generation(&self) -> InvalidationGeneration {
         self.generation
     }
 }

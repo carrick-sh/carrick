@@ -29,13 +29,13 @@
 //! work. The dispatchers use [`CHAIN_QUANTUM`] where a request requires a
 //! bounded return from the chain.
 
+use crate::domains::GuestVa;
 use crate::slow_path::LinkDropCause;
 use crate::tlb::VaMatch;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
-use carrick_guest_arch::GuestVa;
 use core::cell::Cell;
 use core::marker::PhantomData;
 use core::num::{NonZeroU64, NonZeroUsize};
@@ -50,17 +50,6 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 /// (#4191).
 pub const CHAIN_QUANTUM: u64 = 256;
 
-/// The chained launch bound an owner uses: [`CHAIN_QUANTUM`], or one block
-/// (no chaining, and no successor links) under exactly `CARRICK_SOFT_CHAIN=0`.
-#[cfg(feature = "std")]
-pub fn chain_quantum_for_owner() -> u64 {
-    if std::env::var_os("CARRICK_SOFT_CHAIN").as_deref() == Some(std::ffi::OsStr::new("0")) {
-        1
-    } else {
-        CHAIN_QUANTUM
-    }
-}
-
 /// The slot a lookup found: a hint for reaching the same entry again.
 ///
 /// It carries no authority. [`BlockCache::get_linked`] re-checks the key, so
@@ -68,7 +57,7 @@ pub fn chain_quantum_for_owner() -> u64 {
 /// Only a cache hands one out; there is no way to name a slot directly:
 ///
 /// ```compile_fail,E0423
-/// let link = carrick_softmmu::block_cache::BlockLink(0);
+/// let link = carrick_soft::block_cache::BlockLink(0);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockLink(usize);
@@ -165,19 +154,6 @@ impl ResidencyBudget {
             replacement: Replacement::UseAware,
         }
     }
-
-    /// The owner's budget, or [`Self::OPT_OUT`] under exactly
-    /// `CARRICK_SOFT_CODE_RESIDENCY=0`. Every soft CPU reads it here.
-    #[cfg(feature = "std")]
-    pub fn for_owner(owner: Self) -> Self {
-        if std::env::var_os("CARRICK_SOFT_CODE_RESIDENCY").as_deref()
-            == Some(std::ffi::OsStr::new("0"))
-        {
-            Self::OPT_OUT
-        } else {
-            owner
-        }
-    }
 }
 
 /// What the cache holds now and the most it has held since it was created.
@@ -215,12 +191,12 @@ pub const fn block_cache_l1_hash(pc: u64, salt: u64) -> usize {
 /// Fields are private so external callers cannot forge or mutate counters:
 ///
 /// ```compile_fail,E0451
-/// use carrick_softmmu::block_cache::BlockCacheL1Stats;
+/// use carrick_soft::block_cache::BlockCacheL1Stats;
 /// let _ = BlockCacheL1Stats { hits: 10, misses: 0 };
 /// ```
 ///
 /// ```compile_fail,E0616
-/// use carrick_softmmu::block_cache::{BlockCache, CodeBytes, ResidencyBudget, ResidentBlocks};
+/// use carrick_soft::block_cache::{BlockCache, CodeBytes, ResidencyBudget, ResidentBlocks};
 /// use core::num::NonZeroUsize;
 /// let cache: BlockCache<u64, u64> = BlockCache::new(ResidencyBudget::use_aware(
 ///     ResidentBlocks::new(NonZeroUsize::new(8).unwrap()),
@@ -501,21 +477,13 @@ impl<K: Copy + Ord, V> BlockCache<K, V> {
     }
 }
 
-/// Whether an owner chains blocks inside translated code (#3863): on, or off
-/// under exactly `CARRICK_SOFT_JIT_CHAIN=0`. Off keeps every block edge on
-/// the dispatcher, which stays the slow path either way.
-#[cfg(feature = "std")]
-pub fn jit_chain_for_owner() -> bool {
-    std::env::var_os("CARRICK_SOFT_JIT_CHAIN").as_deref() != Some(std::ffi::OsStr::new("0"))
-}
-
 /// One exit site's entry in a [`ChainSlots`] table.
 ///
 /// Only a table hands one out, so a slot always names a word of the table
 /// that produced it or misses its bounds check:
 ///
 /// ```compile_fail,E0423
-/// let slot = carrick_softmmu::block_cache::ChainSlot(0);
+/// let slot = carrick_soft::block_cache::ChainSlot(0);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChainSlot(u32);
@@ -673,12 +641,12 @@ impl ChainSlots {
 /// directly:
 ///
 /// ```compile_fail,E0451
-/// use carrick_softmmu::block_cache::TargetRecord;
+/// use carrick_soft::block_cache::TargetRecord;
 /// let _ = TargetRecord { tag: 0x1000, entry: 0x2000 };
 /// ```
 ///
 /// ```compile_fail,E0616
-/// use carrick_softmmu::block_cache::TargetRecord;
+/// use carrick_soft::block_cache::TargetRecord;
 /// let mut record = TargetRecord::EMPTY;
 /// record.entry = 0x2000;
 /// ```
@@ -752,7 +720,7 @@ const _: () = {
 /// Safe external code cannot implement this trait for a foreign brand:
 ///
 /// ```compile_fail,E0200
-/// use carrick_softmmu::block_cache::TargetTableBrand;
+/// use carrick_soft::block_cache::TargetTableBrand;
 ///
 /// enum ForeignBrand {}
 /// struct ForeignSeal;
@@ -765,7 +733,7 @@ const _: () = {
 /// that does not implement [`TargetTableBrand`]:
 ///
 /// ```compile_fail,E0277
-/// use carrick_softmmu::block_cache::TargetTable;
+/// use carrick_soft::block_cache::TargetTable;
 ///
 /// enum ForeignBrand {}
 /// struct ForeignSeal;
@@ -798,7 +766,7 @@ const NO_OCCUPIED_POS: u32 = 0;
 /// Missing seal on construction:
 ///
 /// ```compile_fail,E0061
-/// use carrick_softmmu::block_cache::{TargetTable, TargetTableBrand};
+/// use carrick_soft::block_cache::{TargetTable, TargetTableBrand};
 /// fn forge<B: TargetTableBrand>() -> TargetTable<B, (), 6> {
 ///     TargetTable::new()
 /// }
@@ -807,7 +775,7 @@ const NO_OCCUPIED_POS: u32 = 0;
 /// Wrong seal type on construction:
 ///
 /// ```compile_fail,E0308
-/// use carrick_softmmu::block_cache::{TargetTable, TargetTableBrand};
+/// use carrick_soft::block_cache::{TargetTable, TargetTableBrand};
 /// fn forge<B: TargetTableBrand>() -> TargetTable<B, (), 6> {
 ///     TargetTable::new(&())
 /// }
@@ -816,7 +784,7 @@ const NO_OCCUPIED_POS: u32 = 0;
 /// Generic inference cannot conjure a carrier's non-[`Default`] seal:
 ///
 /// ```compile_fail,E0277
-/// use carrick_softmmu::block_cache::{TargetTable, TargetTableBrand};
+/// use carrick_soft::block_cache::{TargetTable, TargetTableBrand};
 /// mod carrier {
 ///     use super::*;
 ///     pub enum Brand {}
@@ -841,7 +809,7 @@ const NO_OCCUPIED_POS: u32 = 0;
 /// Struct literal construction is refused:
 ///
 /// ```compile_fail,E0451
-/// use carrick_softmmu::block_cache::{TargetTable, TargetTableBrand};
+/// use carrick_soft::block_cache::{TargetTable, TargetTableBrand};
 /// fn forge<B: TargetTableBrand>() -> TargetTable<B, (), 6> {
 ///     TargetTable {
 ///         records: Box::new([]),
@@ -856,7 +824,7 @@ const NO_OCCUPIED_POS: u32 = 0;
 /// Direct field access is refused:
 ///
 /// ```compile_fail,E0616
-/// use carrick_softmmu::block_cache::{TargetTable, TargetTableBrand};
+/// use carrick_soft::block_cache::{TargetTable, TargetTableBrand};
 /// fn peek<B: TargetTableBrand>(table: &TargetTable<B, (), 6>) -> usize {
 ///     table.records.len()
 /// }
@@ -866,7 +834,7 @@ const NO_OCCUPIED_POS: u32 = 0;
 ///
 /// ```compile_fail,E0308
 /// use core::num::NonZeroU64;
-/// use carrick_softmmu::block_cache::{TargetTable, TargetTableBrand};
+/// use carrick_soft::block_cache::{TargetTable, TargetTableBrand};
 /// fn mutate<B: TargetTableBrand>(table: &mut TargetTable<B, (), 6>) {
 ///     let entry = NonZeroU64::new(0x1000).unwrap();
 ///     let _ = table.link(&(), 0, 0x4000, entry, ());
@@ -876,21 +844,21 @@ const NO_OCCUPIED_POS: u32 = 0;
 /// Calling owner lookup or record indexing with a foreign seal is refused:
 ///
 /// ```compile_fail,E0308
-/// use carrick_softmmu::block_cache::{TargetTable, TargetTableBrand};
+/// use carrick_soft::block_cache::{TargetTable, TargetTableBrand};
 /// fn inspect<B: TargetTableBrand>(table: &TargetTable<B, (), 6>) {
 ///     let _ = table.owner_at(&(), 0);
 /// }
 /// ```
 ///
 /// ```compile_fail,E0308
-/// use carrick_softmmu::block_cache::{TargetTable, TargetTableBrand};
+/// use carrick_soft::block_cache::{TargetTable, TargetTableBrand};
 /// fn inspect<B: TargetTableBrand>(table: &TargetTable<B, (), 6>) {
 ///     let _ = table.record_at(&(), 0);
 /// }
 /// ```
 ///
 /// ```compile_fail,E0308
-/// use carrick_softmmu::block_cache::{TargetTable, TargetTableBrand};
+/// use carrick_soft::block_cache::{TargetTable, TargetTableBrand};
 /// fn inspect<B: TargetTableBrand>(table: &TargetTable<B, (), 6>) {
 ///     let _ = table.records_ptr(&());
 /// }
@@ -899,7 +867,7 @@ const NO_OCCUPIED_POS: u32 = 0;
 /// Calling `unlink_all` with a foreign seal is refused:
 ///
 /// ```compile_fail,E0308
-/// use carrick_softmmu::block_cache::{TargetTable, TargetTableBrand};
+/// use carrick_soft::block_cache::{TargetTable, TargetTableBrand};
 /// fn clear<B: TargetTableBrand>(table: &mut TargetTable<B, (), 6>) {
 ///     let _ = table.unlink_all(&());
 /// }
@@ -908,7 +876,7 @@ const NO_OCCUPIED_POS: u32 = 0;
 /// No public getter returns a seal or capability:
 ///
 /// ```compile_fail,E0599
-/// use carrick_softmmu::block_cache::{TargetTable, TargetTableBrand};
+/// use carrick_soft::block_cache::{TargetTable, TargetTableBrand};
 /// fn steal<B: TargetTableBrand>(table: &TargetTable<B, (), 6>) {
 ///     let _ = table.seal();
 /// }
@@ -1233,7 +1201,7 @@ pub const MAX_TRACKED_EXEC_LARGE_PAGES: usize = 256;
 /// External code cannot forge a slot id:
 ///
 /// ```compile_fail,E0451
-/// use carrick_softmmu::block_cache::RegimeSlotId;
+/// use carrick_soft::block_cache::RegimeSlotId;
 /// let _ = RegimeSlotId(0);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1254,7 +1222,7 @@ impl RegimeSlotId {
 ///
 /// ```compile_fail,E0451
 /// use core::num::NonZeroU64;
-/// use carrick_softmmu::block_cache::RegimeGeneration;
+/// use carrick_soft::block_cache::RegimeGeneration;
 /// let _ = RegimeGeneration(NonZeroU64::new(1).unwrap());
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1273,7 +1241,7 @@ impl RegimeGeneration {
 /// External code cannot construct or mutate a handle:
 ///
 /// ```compile_fail,E0451
-/// use carrick_softmmu::block_cache::RegimeHandle;
+/// use carrick_soft::block_cache::RegimeHandle;
 /// fn forge(h: RegimeHandle) -> RegimeHandle {
 ///     RegimeHandle { slot: h.slot(), generation: h.generation() }
 /// }
@@ -1548,7 +1516,7 @@ struct BoundRegimeSlot<R, L> {
 /// links with per-slot executable-page tracking for narrow `INVLPG`/`TLBI`
 /// invalidation (#4036, #4038).
 ///
-/// Used by both `carrick-softcpu-x86` (`ChainSlots`) and
+/// Used by both `carrick-soft-x86` (`ChainSlots`) and
 /// `carrick-softcpu-aarch64` (`TargetTable`).
 ///
 /// # State machine

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use carrick_hal::guest_arch::GuestArch as _;
 use carrick_hal::x8664_arch::X8664GuestArch;
-use carrick_softcpu_x86::{
+use carrick_soft_x86::{
     CpuidAuthority, CpuidRegs, DEFAULT_IA32_APIC_BASE, DEFAULT_IA32_PAT, DescriptorTablePtr,
     EFER_LMA, EFER_LME, EFER_NXE, EFER_SCE, ExtentRecord, ExtentTable, FrameGpa, GuestCpuidView,
     LinearPlacement, MSR_IA32_APIC_BASE, MSR_IA32_CSTAR, MSR_IA32_EFER, MSR_IA32_FMASK,
@@ -53,7 +53,7 @@ struct Cpl0TestMemory {
     _backing: Vec<AtomicU64>,
     placement: LinearPlacement,
     extents: ExtentTable,
-    code_frames: Vec<carrick_softcpu_x86::AuthenticatedGpa>,
+    code_frames: Vec<carrick_soft_x86::AuthenticatedGpa>,
     next_gpa: u64,
 }
 
@@ -72,7 +72,7 @@ impl Cpl0TestMemory {
         // without resizing while each test runs a single vCPU serially.
         let placement =
             unsafe { LinearPlacement::new(aligned, Self::POOL_BYTES, MmioHoles::empty()) }.unwrap();
-        let mut extents = ExtentTable::new().unwrap();
+        let mut extents = ExtentTable::new();
         let rec = ExtentRecord::new(FrameGpa::new(0), Self::POOL_BYTES, Self::GEN);
         assert!(extents.install(rec));
         let root = RootGpa::page_aligned(FrameGpa::new(Self::ROOT_GPA)).unwrap();
@@ -179,9 +179,9 @@ unsafe impl SoftMmuMemory for Cpl0TestMemory {
     }
     fn mark_code_page_for(
         &mut self,
-        frame: carrick_softcpu_x86::AuthenticatedGpa,
-        requester: Option<carrick_softmmu::SoftRequester<'_>>,
-        tlbs: &mut [&mut carrick_softcpu_x86::SoftTlb],
+        frame: carrick_soft_x86::AuthenticatedGpa,
+        requester: Option<carrick_soft::SoftRequester<'_>>,
+        tlbs: &mut [&mut carrick_soft_x86::SoftTlb],
     ) -> u64 {
         if !self.code_frames.contains(&frame) {
             self.code_frames.push(frame);
@@ -394,8 +394,8 @@ fn msr_file_and_rdmsr_wrmsr_enforce_sdm_semantics_and_gp_ud_paths() {
     let (mut dl_cpu, mut dl_mem, _) =
         setup_cpl0_cpu(b"\x0f\x30\x0f\x32", Box::new(GuestCpuidView::default()));
     dl_cpu.context_mut().lapic_mmio_write(
-        carrick_softcpu_x86::LAPIC_LVT_TIMER_OFFSET,
-        &(carrick_softcpu_x86::LAPIC_LVT_TIMER_MODE_TSC_DEADLINE | 0xef).to_le_bytes(),
+        carrick_soft_x86::LAPIC_LVT_TIMER_OFFSET,
+        &(carrick_soft_x86::LAPIC_LVT_TIMER_MODE_TSC_DEADLINE | 0xef).to_le_bytes(),
     );
     dl_cpu.context_mut().gpr[reg::RCX] = u64::from(MSR_IA32_TSC_DEADLINE.raw());
     dl_cpu.context_mut().gpr[reg::RAX] = 0xdead_beef;

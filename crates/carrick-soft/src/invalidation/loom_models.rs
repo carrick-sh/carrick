@@ -1,9 +1,5 @@
-//! loom models of the two Dekker pairs (#681 slice 1a). Run with
-//! `cargo test -p carrick-core --features loom --lib loom_models`.
+//! Models of the two Dekker pairs.
 use super::*;
-use alloc::boxed::Box;
-use carrick_guest_arch::{ContextGeneration, MmGeneration};
-use core::num::NonZeroU64;
 
 #[derive(Debug, Default)]
 struct LoomWord(loom::sync::atomic::AtomicU64);
@@ -101,13 +97,15 @@ fn model(body: impl Fn() + Sync + Send + 'static) {
 
 /// A table that outlives every model thread, so seats can move into them.
 fn leaked_table() -> &'static Table {
-    Box::leak(Box::new(Table::with_domain(
-        issue_domain_nonce().expect("fresh domain nonce"),
-    )))
+    let domain = NonZeroU64::MIN;
+    // SAFETY: each order has only this table.
+    Box::leak(Box::new(Table::with_domain(unsafe {
+        DomainNonce::from_issued(domain)
+    })))
 }
 
 fn seat(table: &'static Table, member: u32) -> MemberSeat<&'static Table, 2, LoomWord> {
-    MemberSeat::claim(table, CpuId::new(member), &mut LoomVenue::default())
+    MemberSeat::claim(table, CpuId(member), &mut LoomVenue::default())
         .map_err(|_| ())
         .expect("free seat")
 }
@@ -157,7 +155,7 @@ fn loom_models_install_races_request_serves_or_counts() {
             member_seat
         });
         let pending = commit(table, &mut LoomVenue::default());
-        let counted = pending.counts(CpuId::new(1));
+        let counted = pending.counts(CpuId(1));
         let generation = pending.generation();
         let member_seat = member.join().expect("member");
         let served = table.members()[1].served(InvalidationKind::Unmap);
@@ -198,7 +196,7 @@ fn loom_models_entry_races_request_kicks_or_serves() {
         let generation = pending.generation();
         let kicked = venue.kicked.get();
         let (member_seat, served_at_entry) = member.join().expect("member");
-        assert!(pending.counts(CpuId::new(1)));
+        assert!(pending.counts(CpuId(1)));
         assert!(
             kicked || generation.served_by(served_at_entry),
             "member entered stale without a kick"
@@ -268,8 +266,8 @@ fn loom_models_two_concurrent_requesters() {
         let gen2 = pending2.generation();
 
         assert_ne!(gen1, gen2, "distinct requests have distinct generations");
-        assert!(pending1.counts(CpuId::new(1)));
-        assert!(pending2.counts(CpuId::new(1)));
+        assert!(pending1.counts(CpuId(1)));
+        assert!(pending2.counts(CpuId(1)));
 
         let owed = table.members()[1].owed(InvalidationKind::Unmap);
         assert!(owed.is_some_and(|o| o.value() >= gen1.value() && o.value() >= gen2.value()));
@@ -295,7 +293,7 @@ fn loom_models_claim_races_request() {
         let table = leaked_table();
         let claim_thread = loom::thread::spawn(move || {
             let mut venue = LoomVenue::default();
-            let seat = MemberSeat::claim(table, CpuId::new(1), &mut venue).expect("claim");
+            let seat = MemberSeat::claim(table, CpuId(1), &mut venue).expect("claim");
             (seat, venue)
         });
         let mut venue = LoomVenue::default();
@@ -333,7 +331,7 @@ fn loom_models_claim_races_domain_request_counts_or_flushes() {
             .commit(None, &mut LoomVenue::default())
             .map_err(|_| ())
             .expect("commit");
-        let counted = pending.counts(CpuId::new(1));
+        let counted = pending.counts(CpuId(1));
         let generation = pending.generation();
         let member_seat = member.join().expect("member");
         let served = table.members()[1].served(InvalidationKind::Unmap);

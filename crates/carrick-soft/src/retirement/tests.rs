@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::domains::{Access, CpuAccessMode, FrameGpa, GuestVa, OwnerGeneration};
+use crate::invalidation::ResidencyMember;
 use crate::tlb::{SOFT_TLB_ENTRIES, SoftTlbEntry};
 use crate::walker::{ExtentEditError, ExtentRecord, ExtentTable, Reclaimed, Retirement};
 use alloc::vec::Vec;
@@ -11,7 +12,6 @@ use carrick_conformance_contract::{
     Completeness, ContractId, ContractObservation, ContractRegistry, ExecutionLayer,
     SemanticAssertion, WorkMetric, WorkSnapshot, evaluate,
 };
-use carrick_core::mm::retirement::invalidation::ResidencyMember;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use std::sync::mpsc;
 use std::sync::{Arc as StdArc, Mutex};
@@ -41,7 +41,7 @@ fn cached(tlb: &SoftTlb) -> Option<usize> {
 }
 
 fn table_with_extent() -> ExtentTable {
-    let mut table = ExtentTable::new().expect("fresh domain");
+    let mut table = ExtentTable::new();
     assert!(table.install(ExtentRecord::new(
         FrameGpa::new(EXTENT),
         0x1000,
@@ -125,7 +125,7 @@ fn running_peer_cannot_use_stale_addend_after_retirement_completes() {
     ready_rx.recv_timeout(WAIT).unwrap();
     let Retirement { retired, pending } = remove_extent(&table);
     assert_eq!(retired.generation, generation(1));
-    assert!(pending.counts(CpuId::new(0)));
+    assert!(pending.counts(CpuId(0)));
     // The peer is running and has not served: completion is refused.
     let pending = pending
         .try_complete()
@@ -159,7 +159,7 @@ fn parked_peer_resynchronizes_at_block_entry_and_is_never_kicked() {
 #[test]
 fn host_admission_of_a_parked_peer_serves_before_its_probe() {
     let mut table = table_with_extent();
-    let other = ExtentTable::new().unwrap();
+    let other = ExtentTable::new();
     let mut vcpu = table.register_vcpu(SoftTlb::new()).unwrap();
     cache_translation(vcpu.tlb_mut_for_test(), OLD_ADDEND);
     assert_eq!(
@@ -305,7 +305,7 @@ fn an_unguarded_running_seat_still_wedges_a_host_wait() {
 
 #[test]
 fn a_pending_retirement_refuses_any_overlapping_install() {
-    let mut table = ExtentTable::new().unwrap();
+    let mut table = ExtentTable::new();
     assert!(table.install(ExtentRecord::new(
         FrameGpa::new(0x1000),
         0x2000,
@@ -381,8 +381,8 @@ fn a_replacement_publishes_its_new_owner_only_on_completion() {
 
 #[test]
 fn a_root_replacement_publishes_its_new_generation_only_on_completion() {
-    use carrick_guest_arch::RootGpa;
-    let mut table = ExtentTable::new().unwrap();
+    use crate::domains::RootGpa;
+    let mut table = ExtentTable::new();
     let root = RootGpa::page_aligned(FrameGpa::new(0x1000)).unwrap();
     assert!(table.set_root_generation(root, generation(7)));
     let Retirement { retired, pending } = table
@@ -486,8 +486,8 @@ fn pending_extent_identities_are_refused_until_their_completion() {
 
 #[test]
 fn pending_root_and_generation_are_refused_until_their_completion() {
-    use carrick_guest_arch::RootGpa;
-    let mut table = ExtentTable::new().unwrap();
+    use crate::domains::RootGpa;
+    let mut table = ExtentTable::new();
     let root = RootGpa::page_aligned(FrameGpa::new(0x1000)).unwrap();
     let other = RootGpa::page_aligned(FrameGpa::new(0x2000)).unwrap();
     assert!(table.set_root_generation(root, generation(7)));
@@ -504,7 +504,7 @@ fn pending_root_and_generation_are_refused_until_their_completion() {
 #[test]
 fn a_seat_of_another_inventory_is_refused_before_any_edit() {
     let mut table = table_with_extent();
-    let other = ExtentTable::new().unwrap();
+    let other = ExtentTable::new();
     let mut foreign = other.register_vcpu(SoftTlb::new()).unwrap();
     assert!(!table.is_member(foreign.seat()));
     assert_eq!(
@@ -695,7 +695,7 @@ fn member_work<const N: usize>(table: &ServedTable<N, CountingWord>) -> Work {
 /// entries of one running `SoftVcpu` (the production vCPU type, over an
 /// instrumented served word), in a domain with `peers` seated members.
 fn steady_state_block_entry(peers: usize) -> Work {
-    let domain = SoftDomainHandle::<CountingWord>::new().unwrap();
+    let domain = SoftDomainHandle::<CountingWord>::new();
     let mut vcpus: Vec<SoftVcpu<CountingWord>> = (0..peers)
         .map(|_| SoftVcpu::claim(&domain, SoftTlb::new()).unwrap())
         .collect();
@@ -890,8 +890,8 @@ fn removing_an_extent_whose_replacement_is_deferred_is_refused() {
 
 #[test]
 fn removing_a_root_whose_replacement_is_deferred_is_refused() {
-    use carrick_guest_arch::RootGpa;
-    let mut table = ExtentTable::new().unwrap();
+    use crate::domains::RootGpa;
+    let mut table = ExtentTable::new();
     let root = RootGpa::page_aligned(FrameGpa::new(0x1000)).unwrap();
     assert!(table.set_root_generation(root, generation(7)));
     let Retirement { pending, .. } = table
@@ -944,7 +944,7 @@ fn a_terminal_inventory_publishes_no_deferred_owner() {
 
 #[test]
 fn an_earlier_replacement_cannot_publish_a_generation_a_later_retirement_still_holds() {
-    let mut table = ExtentTable::new().unwrap();
+    let mut table = ExtentTable::new();
     assert!(table.install(ExtentRecord::new(
         FrameGpa::new(0x1000),
         0x1000,
@@ -1052,8 +1052,8 @@ fn an_earlier_replacement_cannot_publish_a_generation_a_later_retirement_still_h
 
 #[test]
 fn retired_extent_and_root_generations_are_mutually_reserved_until_completion() {
-    use carrick_guest_arch::RootGpa;
-    let mut table = ExtentTable::new().unwrap();
+    use crate::domains::RootGpa;
+    let mut table = ExtentTable::new();
     let root_in_span = RootGpa::page_aligned(FrameGpa::new(0x2000)).unwrap();
     let root_other = RootGpa::page_aligned(FrameGpa::new(0x5000)).unwrap();
     assert!(table.install(ExtentRecord::new(
@@ -1192,7 +1192,7 @@ fn wait_with_another_same_thread_seat_or_foreign_requester_is_refused() {
     assert_eq!(err, RetirementWaitError::SelfWait);
 
     // Passing a foreign seat to wait(Some) must also refuse without touching its TLB.
-    let other_table = ExtentTable::new().unwrap();
+    let other_table = ExtentTable::new();
     let mut foreign_vcpu = other_table.register_vcpu(SoftTlb::new()).unwrap();
     cache_translation(foreign_vcpu.tlb_mut_for_test(), OLD_ADDEND);
     let (pending, err) = pending
@@ -1215,7 +1215,7 @@ fn wait_with_another_same_thread_seat_or_foreign_requester_is_refused() {
 
 #[test]
 fn already_served_same_thread_running_seat_does_not_trigger_false_self_wait() {
-    let mut table = ExtentTable::new().unwrap();
+    let mut table = ExtentTable::new();
     assert!(table.install(ExtentRecord::new(
         FrameGpa::new(0x1000),
         0x1000,
@@ -1311,11 +1311,11 @@ fn already_served_same_thread_running_seat_does_not_trigger_false_self_wait() {
 
 #[test]
 fn requeued_deferred_root_and_extent_reserve_their_targets_until_published() {
-    use carrick_guest_arch::RootGpa;
+    use crate::domains::RootGpa;
 
     // 1. DeferredRootGeneration requeued under T2 still reserves root 0x1000
     // against installing an extent at 0x1000.
-    let mut table = ExtentTable::new().unwrap();
+    let mut table = ExtentTable::new();
     let root = RootGpa::page_aligned(FrameGpa::new(0x1000)).unwrap();
     assert!(table.set_root_generation(root, generation(1)));
     assert!(table.install(ExtentRecord::new(
@@ -1374,7 +1374,7 @@ fn requeued_deferred_root_and_extent_reserve_their_targets_until_published() {
 
     // 2. Symmetric: DeferredExtent requeued under T2 still reserves its span
     // against set_root_generation / replace_root_generation.
-    let mut table2 = ExtentTable::new().unwrap();
+    let mut table2 = ExtentTable::new();
     assert!(table2.install(ExtentRecord::new(
         FrameGpa::new(0x1000),
         0x1000,
@@ -1431,7 +1431,7 @@ fn requeued_deferred_root_and_extent_reserve_their_targets_until_published() {
 fn code_epoch_bumps_on_write_clear_and_extent_removal() {
     use crate::domains::AuthenticatedGpa;
 
-    let mut table = ExtentTable::new().expect("fresh domain");
+    let mut table = ExtentTable::new();
     let domain = table.domain_handle();
     let mut tlb = SoftTlb::new();
     let seat = unsafe { table.register_vcpu_unguarded(&mut tlb) }.unwrap();
@@ -1488,7 +1488,7 @@ fn code_epoch_bumps_on_write_clear_and_extent_removal() {
 
 #[test]
 fn extent_epoch_exhaustion_makes_table_terminal_instead_of_wrapping() {
-    let mut table = ExtentTable::new().expect("fresh domain");
+    let mut table = ExtentTable::new();
     let rec_a = ExtentRecord::new(
         FrameGpa::new(0x10_0000),
         crate::PAGE_SIZE_4K,
@@ -1510,7 +1510,7 @@ fn extent_epoch_exhaustion_makes_table_terminal_instead_of_wrapping() {
         "overflowing placement_epoch must make table terminal"
     );
 
-    let mut table2 = ExtentTable::new().expect("fresh domain 2");
+    let mut table2 = ExtentTable::new();
     assert!(table2.install(rec_a));
     table2.set_epochs_for_test(1, u64::MAX);
     assert_eq!(

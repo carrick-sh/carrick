@@ -77,14 +77,3 @@ pub(crate) fn publish_instructions(start: *const u8, len: usize) -> Result<(), P
     unsafe { core::arch::asm!("isb", options(nostack, preserves_flags)) };
     Ok(())
 }
-
-/// No other host (macOS arm64 included) has an instruction publication
-/// sequence here: refuse with a typed error rather than return code that may
-/// run stale bytes or fault on execution.
-#[cfg(not(any(
-    target_arch = "x86_64",
-    all(target_arch = "aarch64", target_os = "linux")
-)))]
-pub(crate) fn publish_instructions(_start: *const u8, _len: usize) -> Result<(), PublishError> {
-    Err(PublishError::UnsupportedHost)
-}

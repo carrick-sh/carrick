@@ -1,19 +1,19 @@
-//! VM-free contract tests for `carrick-softmmu` (`softmmu.x86.tlb-walker`, #580).
+//! VM-free contract tests for `carrick-soft` (`softmmu.x86.tlb-walker`, #580).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 
+use crate::tables::{
+    ACCESSED, Access, COW, DIRTY, DescriptorRefusal, FaultClass, HUGE, LiveDescriptorWords,
+    MAX_AD_CAS_RETRIES, NX, PRESENT, USER, WRITE, translate_leaf,
+};
 use carrick_conformance_contract::{
     Completeness, ContractId, ContractObservation, ContractRegistry, ExecutionLayer,
     SemanticAssertion, WorkMetric, WorkSnapshot, evaluate,
 };
-use carrick_mmu_core::x86::descriptor_txn::{
-    ACCESSED, Access, COW, DIRTY, DescriptorRefusal, FaultClass, HUGE, LiveDescriptorWords,
-    MAX_AD_CAS_RETRIES, NX, PRESENT, USER, WRITE, translate_leaf,
-};
-use carrick_softmmu::{
+use carrick_soft::{
     AccessOutcome, AuthenticatedDescriptorWords, Cpl, CpuAccessMode, ExtentEditError, ExtentRecord,
     ExtentTable, FrameGpa, GuestVa, LAPIC_MMIO_BASE_GPA, LAPIC_MMIO_SIZE_BYTES, LinearPlacement,
     MmioHole, MmioHoles, OwnerGeneration, PAGE_OFFSET_MASK_4K, PAGE_SIZE_4K, PageFaultClass,
@@ -146,7 +146,7 @@ impl VecGuestMemory {
             backing: Arc::new(backing),
             aligned_word_offset,
             placement,
-            extents: ExtentTable::new().expect("fresh invalidation domain"),
+            extents: ExtentTable::new(),
             descriptor_loads: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -1388,7 +1388,7 @@ fn frame_keyed_code_page_alias_invalidation_and_retired_table_frame_refusal()
 #[test]
 fn parked_soft_vcpu_probe_and_walk_serve_retirement_and_refuse_foreign_or_terminal()
 -> Result<(), PlacementError> {
-    use carrick_softmmu::SoftAdmitError;
+    use carrick_soft::SoftAdmitError;
 
     let mut rig = Rig::new()?;
     let mode = CpuAccessMode::ring3();
@@ -1878,12 +1878,12 @@ fn largest_fixture_keeps_untouched_pages_nonresident() {
 
 // #2480: the ISA-neutral `resolve_leaf` seam, driven by both stage-1 walkers.
 
-fn x86_context(root: RootGpa, user: bool) -> carrick_softmmu::HardwareWalkContext {
-    carrick_softmmu::HardwareWalkContext {
+fn x86_context(root: RootGpa, user: bool) -> carrick_soft::HardwareWalkContext {
+    carrick_soft::HardwareWalkContext {
         root,
         user,
-        config: carrick_softmmu::HardwareWalkConfig {
-            max_phy_addr: carrick_softmmu::DEFAULT_MAX_PHY_ADDR,
+        config: carrick_soft::HardwareWalkConfig {
+            max_phy_addr: carrick_soft::DEFAULT_MAX_PHY_ADDR,
             nxe: true,
             cr0_wp: true,
             cr4_smep: true,
@@ -1896,13 +1896,13 @@ fn x86_context(root: RootGpa, user: bool) -> carrick_softmmu::HardwareWalkContex
 
 #[test]
 fn x86_hardware_walker_resolves_through_the_shared_softmmu_seam() -> Result<(), PlacementError> {
-    use carrick_softmmu::{HardwareFaultClass, HardwareWalker, LeafResolveError, ResolvedLeaf};
+    use carrick_soft::{HardwareFaultClass, HardwareWalker, LeafResolveError, ResolvedLeaf};
     let mut rig = Rig::new()?;
     let va = GuestVa::new(0x0000_0000_4020_3123);
     rig.map_a(va, pte(F1_GPA, true, true, false, false));
     let user = x86_context(rig.root, true);
     let resolved =
-        carrick_softmmu::resolve_leaf(&HardwareWalker, &rig.mem, rig.root, &user, va, Access::Read)
+        carrick_soft::resolve_leaf(&HardwareWalker, &rig.mem, rig.root, &user, va, Access::Read)
             .unwrap();
     let ResolvedLeaf::Ram {
         leaf,
@@ -1925,7 +1925,7 @@ fn x86_hardware_walker_resolves_through_the_shared_softmmu_seam() -> Result<(), 
     // A supervisor fetch from a user page is the x86 walker's own fault.
     let supervisor = x86_context(rig.root, false);
     assert_eq!(
-        carrick_softmmu::resolve_leaf(
+        carrick_soft::resolve_leaf(
             &HardwareWalker,
             &rig.mem,
             rig.root,
@@ -1933,7 +1933,7 @@ fn x86_hardware_walker_resolves_through_the_shared_softmmu_seam() -> Result<(), 
             va,
             Access::Execute,
         ),
-        Err(LeafResolveError::Walk(carrick_softmmu::WalkError::Fault(
+        Err(LeafResolveError::Walk(carrick_soft::WalkError::Fault(
             HardwareFaultClass::Smep
         )))
     );
@@ -1946,7 +1946,7 @@ mod aarch64_seam {
         Aarch64AccessClass, Aarch64El, Aarch64Fault, Aarch64FaultKind, Aarch64Level, Aarch64Regime,
         Aarch64WalkContext, Aarch64Walker,
     };
-    use carrick_softmmu::{LeafResolveError, ResolvedLeaf, Stage1Leaf, WalkError, resolve_leaf};
+    use carrick_soft::{LeafResolveError, ResolvedLeaf, Stage1Leaf, WalkError, resolve_leaf};
 
     // Arm ARM D5.3 encodings.
     const TABLE: u64 = 0b11;
@@ -2077,7 +2077,7 @@ mod aarch64_seam {
         Ok(())
     }
 
-    /// #4117 ARM witness on the shared `carrick-softmmu` `ExtentTable` +
+    /// #4117 ARM witness on the shared `carrick-soft` `ExtentTable` +
     /// `ExtentViewCursor` seam: two independent cursors observe disjoint
     /// additions (`placement_changed && !invalidated_existing`), removals
     /// (`placement_changed && invalidated_existing`), and a removal masked by a
@@ -2086,7 +2086,7 @@ mod aarch64_seam {
     #[test]
     fn aarch64_extent_view_cursors_track_additions_removals_and_refuse_foreign_or_stale_epochs()
     -> Result<(), PlacementError> {
-        use carrick_softmmu::ExtentCursorError;
+        use carrick_soft::ExtentCursorError;
 
         let mut mem = arm_memory()?;
         let root = root_gpa(L0);
@@ -2180,12 +2180,12 @@ mod aarch64_seam {
     }
 }
 
-/// #4117 x86 witness on the shared `carrick-softmmu` `ExtentTable` +
+/// #4117 x86 witness on the shared `carrick-soft` `ExtentTable` +
 /// `ExtentViewCursor` seam driving `HardwareWalker` / `SoftWalker`.
 #[test]
 fn x86_extent_view_cursors_track_additions_removals_and_refuse_foreign_or_stale_epochs()
 -> Result<(), PlacementError> {
-    use carrick_softmmu::ExtentCursorError;
+    use carrick_soft::ExtentCursorError;
 
     let mut mem = VecGuestMemory::with_holes(TEST_SPAN_BYTES, MmioHoles::x86_default())?;
     let gen1 = generation(1);
@@ -2245,7 +2245,7 @@ fn x86_extent_view_cursors_track_additions_removals_and_refuse_foreign_or_stale_
     let seen = cursor0.seen();
     assert_eq!(cursor0.observe(initial), Err(ExtentCursorError::StaleEpoch));
     assert_eq!(cursor0.seen(), seen);
-    let foreign = ExtentTable::new().expect("foreign table");
+    let foreign = ExtentTable::new();
     assert_eq!(
         cursor0.sync_with(&foreign),
         Err(ExtentCursorError::ForeignTable {

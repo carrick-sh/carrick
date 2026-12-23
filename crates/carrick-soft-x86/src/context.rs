@@ -3,12 +3,13 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
-use std::num::NonZeroU64;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
+use carrick_wire::CpuId;
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
+
+use carrick_soft::arena::JitCodeBuffer;
 
 use crate::apic::{ApicCluster, ApicNode, LocalApic, TscClock};
 use crate::cflow::compute_effective_va;
@@ -55,7 +56,7 @@ type ActiveTranslateFn =
     unsafe fn(&mut SoftCpuContext, u64, SoftAccessKind) -> Result<TranslatedTarget, SoftPageFault>;
 
 enum ActiveMemOp {
-    CodePageWrite(carrick_softmmu::AuthenticatedGpa),
+    CodePageWrite(carrick_soft::AuthenticatedGpa),
     AcquireSplitLock,
     ReleaseSplitLock,
 }
@@ -88,10 +89,7 @@ unsafe fn translate_for_mem<M: SoftMmuMemory>(
 ) -> Result<TranslatedTarget, SoftPageFault> {
     if ctx.seat.is_running() {
         let mode = ctx.access_mode();
-        if let Some(host_addr) = ctx
-            .tlb
-            .probe(carrick_softmmu::GuestVa::new(va), 1, kind, mode)
-        {
+        if let Some(host_addr) = ctx.tlb.probe(carrick_soft::GuestVa::new(va), 1, kind, mode) {
             return Ok(TranslatedTarget::Ram(host_addr as *mut u8));
         }
     }
@@ -165,7 +163,7 @@ pub const CTX_FXSAVE_OFF: usize = offset_of!(SoftCpuContext, fxsave);
 pub const CTX_TLB_READ_OFF: usize = offset_of!(SoftCpuContext, tlb);
 pub const CTX_TLB_WRITE_OFF: usize = CTX_TLB_READ_OFF + SoftTlb::WRITE_PLANE_OFFSET;
 
-/// Architectural x86_64 exception vectors surfaced by `carrick-softcpu-x86`.
+/// Architectural x86_64 exception vectors surfaced by `carrick-soft-x86`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum X86ExceptionVector {
@@ -437,65 +435,33 @@ impl Default for FxsaveArea {
     }
 }
 
-/// Unique, non-reusable identity of one [`SoftCpuContext`] instance (#3863).
-///
-/// Allocated monotonically from a process-wide counter in
-/// [`SoftCpuContext::new`], stored privately with no setter, and moved with
-/// the context when a parked context is swapped or migrated. Because
-/// `SoftCpuContext` is not `Clone` and its `tlb` and `seat` are `pub(crate)`,
-/// equal identity guarantees the same TLB and invalidation seat vouched for
-/// any cached chain links.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ContextIdentity(NonZeroU64);
-
-impl ContextIdentity {
-    fn allocate() -> Result<Self, SoftSeatError> {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                cur.checked_add(1)
-            })
-            .map_err(|_| SoftSeatError::Full)?;
-        NonZeroU64::new(id).map(Self).ok_or(SoftSeatError::Full)
-    }
-}
-
 /// Per-CPU architectural and runtime context pointed to by `%r15` during block execution.
 ///
 /// ```compile_fail
-/// use carrick_softcpu_x86::context::{SoftCpuContext, softcpu_mem_slow_path};
+/// use carrick_soft_x86::context::{SoftCpuContext, softcpu_mem_slow_path};
 /// softcpu_mem_slow_path(&mut SoftCpuContext::new(), 0, 0);
 /// ```
 ///
 /// ```compile_fail
-/// use carrick_softcpu_x86::context::{SoftCpuContext, softcpu_commit_bounce};
+/// use carrick_soft_x86::context::{SoftCpuContext, softcpu_commit_bounce};
 /// softcpu_commit_bounce(&mut SoftCpuContext::new());
 /// ```
 ///
 /// ```compile_fail
-/// use carrick_softcpu_x86::context::{SoftCpuContext, softcpu_step_complex};
+/// use carrick_soft_x86::context::{SoftCpuContext, softcpu_step_complex};
 /// softcpu_step_complex(&mut SoftCpuContext::new(), 0);
 /// ```
 ///
 /// The raw translated entry is internal even for callers using unsafe Rust.
 /// ```compile_fail
-/// use carrick_softcpu_x86::context::softcpu_enter_translated;
+/// use carrick_soft_x86::context::softcpu_enter_translated;
 /// let _ = softcpu_enter_translated;
 /// ```
-/// Contexts carry a unique, non-reusable identity and cannot be cloned:
+/// Contexts cannot be cloned:
 /// ```compile_fail,E0277
-/// use carrick_softcpu_x86::SoftCpuContext;
+/// use carrick_soft_x86::SoftCpuContext;
 /// fn assert_clone<T: Clone>() {}
 /// fn main() { assert_clone::<SoftCpuContext>(); }
-/// ```
-/// Context identity is private and has no external getter or setter:
-/// ```compile_fail,E0616
-/// use carrick_softcpu_x86::SoftCpuContext;
-/// fn read_field(ctx: &SoftCpuContext) { let _ = ctx.identity; }
-/// ```
-/// ```compile_fail,E0624
-/// use carrick_softcpu_x86::SoftCpuContext;
-/// fn read_id(ctx: &SoftCpuContext) { let _ = ctx.identity(); }
 /// ```
 #[repr(C, align(64))]
 pub struct SoftCpuContext {
@@ -526,7 +492,7 @@ pub struct SoftCpuContext {
     chain_attention: u64,
     /// Accounting for `chain_fuel`, and the domain code epoch the launch
     /// started under.
-    chain_meter: carrick_softmmu::block_cache::ChainFuel,
+    chain_meter: carrick_soft::block_cache::ChainFuel,
     chain_epoch: u64,
     bounce_active: u64,
     bounce_buf: [u8; 64],
@@ -556,17 +522,23 @@ pub struct SoftCpuContext {
     active_mem_ptr: Option<NonNull<()>>,
     active_translate_fn: Option<ActiveTranslateFn>,
     active_mem_op_fn: Option<ActiveMemOpFn>,
-    pending_code_write_frames: [Option<carrick_softmmu::AuthenticatedGpa>; 2],
+    pending_code_write_frames: [Option<carrick_soft::AuthenticatedGpa>; 2],
     split_lock_held: bool,
     active_block_insns_ptr: *const ActiveInsn,
     active_block_insns_len: usize,
     fp_leaves: HashMap<Vec<u8>, FpLeaf>,
     avx_leaves: HashMap<Vec<u8>, crate::avx::Leaf>,
+    /// How many times a leaf got memory of its own.
+    leaves_made: u64,
+    /// What a test wants to fail.
+    #[cfg(test)]
+    fail_leaf: Option<JitStage>,
+    /// The way in and out of translated code, or why there is none.
+    gateway: Result<Gateway, JitStage>,
     host_fxsave: FxsaveArea,
     helper_resume: u64,
-    /// Instructions the complex-step helper ran for this CPU, by class
-    /// (#3935).
-    complex_census: crate::slow_path::ComplexStepCensus,
+    /// Instructions the complex-step helper ran for this CPU.
+    complex_steps: u64,
     virt_rsp_spill: u64,
     /// Non-zero when the active translated block may touch host XMM/x87/MXCSR
     /// registers; `0` lets the gateway skip `FXSAVE`/`FXRSTOR`/`MOVDQU` on
@@ -604,13 +576,11 @@ pub struct SoftCpuContext {
     pub(crate) debug_register_fault: bool,
     pub(crate) lapic_mmio_offset: u16,
     pub(crate) lapic_mmio_size: u8,
-    /// Unique, non-reusable identity of this context instance (#3863).
-    identity: ContextIdentity,
     /// Regimes invalidated or LRU-evicted by `MOV CR3` with `CR4.PCIDE == 1`
     /// awaiting consumption by [`crate::cpu::SoftCpu`] (#4038).
     pending_regime_invalidations: [Option<(
-        carrick_softmmu::SoftTlbRegimeKey,
-        carrick_softmmu::slow_path::LinkDropCause,
+        carrick_soft::SoftTlbRegimeKey,
+        carrick_soft::slow_path::LinkDropCause,
     )>; 8],
     pending_regime_invalidations_len: u8,
 }
@@ -635,11 +605,11 @@ const _: () = {
 /// original seat running after drop:
 ///
 /// ```compile_fail
-/// use carrick_softcpu_x86::SoftCpuContext;
-/// use carrick_softmmu::ExtentTable;
+/// use carrick_soft_x86::SoftCpuContext;
+/// use carrick_soft::ExtentTable;
 ///
-/// let inventory_a = ExtentTable::new().unwrap();
-/// let inventory_b = ExtentTable::new().unwrap();
+/// let inventory_a = ExtentTable::new();
+/// let inventory_b = ExtentTable::new();
 /// let mut context_a = SoftCpuContext::new(&inventory_a).unwrap();
 /// let mut context_b = SoftCpuContext::new(&inventory_b).unwrap();
 /// let mut access = context_a.admit_host_access(&inventory_a).unwrap();
@@ -682,28 +652,6 @@ pub enum AdmitRefused {
     Terminal,
 }
 
-// Host capabilities are immutable; guest feature admission remains per execution.
-fn discover_host_clflush() -> bool {
-    #[cfg(test)]
-    CLFLUSH_DISCOVERIES.with(|count| count.set(count.get() + 1));
-    std::arch::x86_64::__cpuid(1).edx & (1 << 19) != 0
-}
-
-#[cfg(test)]
-thread_local! {
-    static CLFLUSH_DISCOVERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static CLFLUSH_UNAVAILABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-fn host_clflush_supported() -> bool {
-    #[cfg(test)]
-    if CLFLUSH_UNAVAILABLE.with(|missing| missing.get()) {
-        return false;
-    }
-    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SUPPORTED.get_or_init(discover_host_clflush)
-}
-
 // SAFETY: the context's only non-`Send` fields are per-block borrows:
 // `active_mem_ptr` (the memory seat of one `execute`) and the bounce
 // descriptors gated by `bounce_active`. `execute`'s guard clears both before
@@ -716,12 +664,12 @@ impl SoftCpuContext {
     /// A context seated in `extents`' invalidation domain. Its TLB starts
     /// empty and the CPU starts parked.
     pub fn new(extents: &ExtentTable) -> Result<Self, SoftSeatError> {
-        let identity = ContextIdentity::allocate()?;
         let mut tlb = SoftTlb::new();
         // SAFETY: `SoftCpuContext` owns `tlb` and `seat` in private fields and
         // never replaces either, preserving their 1:1 pairing.
         let seat = unsafe { extents.register_vcpu_unguarded(&mut tlb) }?;
-        let gw = gateway_trampolines().ok();
+        let gateway = Gateway::new();
+        let gw = gateway.as_ref().ok().map(|g| g.at);
         let msrs = crate::msr::MsrFile::new_anchored();
         let mut ctx = Self {
             gpr: [0; 16],
@@ -742,7 +690,7 @@ impl SoftCpuContext {
             chain_fuel: 1,
             chain_site: 0,
             chain_attention: 0,
-            chain_meter: carrick_softmmu::block_cache::ChainFuel::granted(1),
+            chain_meter: carrick_soft::block_cache::ChainFuel::granted(1),
             chain_epoch: 0,
             bounce_active: 0,
             bounce_buf: [0; 64],
@@ -777,9 +725,13 @@ impl SoftCpuContext {
             active_block_insns_len: 0,
             fp_leaves: HashMap::new(),
             avx_leaves: HashMap::new(),
+            leaves_made: 0,
+            #[cfg(test)]
+            fail_leaf: None,
+            gateway,
             host_fxsave: FxsaveArea::default(),
             helper_resume: 0,
-            complex_census: crate::slow_path::ComplexStepCensus::classes_only(),
+            complex_steps: 0,
             virt_rsp_spill: 0,
             block_uses_simd: 1,
             x87_code_selector: 0,
@@ -812,7 +764,6 @@ impl SoftCpuContext {
             debug_register_fault: false,
             lapic_mmio_offset: 0,
             lapic_mmio_size: 0,
-            identity,
             pending_regime_invalidations: [None; 8],
             pending_regime_invalidations_len: 0,
         };
@@ -839,21 +790,22 @@ impl SoftCpuContext {
         self.seat.code_epoch()
     }
 
-    pub(crate) const fn identity(&self) -> ContextIdentity {
-        self.identity
+    /// Which CPU this is. Links between blocks are for its translations only.
+    pub(crate) fn identity(&self) -> CpuId {
+        self.seat.cpu()
     }
 
     /// Active translation regime `(cr3_root_gpa, pcid)` for multi-regime
     /// `SoftTlb` and `RegimeChainState` pooling (#4038).
     #[must_use]
-    pub const fn current_regime_key(&self) -> carrick_softmmu::SoftTlbRegimeKey {
+    pub const fn current_regime_key(&self) -> carrick_soft::SoftTlbRegimeKey {
         const CR4_PCIDE: u64 = 1 << 17;
         let pcid = if (self.cr4 & CR4_PCIDE) != 0 {
             (self.cr3 & 0xfff) as u16
         } else {
             0
         };
-        carrick_softmmu::SoftTlbRegimeKey {
+        carrick_soft::SoftTlbRegimeKey {
             root_gpa: self.cr3 & 0x000f_ffff_ffff_f000,
             pcid,
         }
@@ -861,8 +813,8 @@ impl SoftCpuContext {
 
     fn queue_regime_invalidation(
         &mut self,
-        regime: carrick_softmmu::SoftTlbRegimeKey,
-        cause: carrick_softmmu::slow_path::LinkDropCause,
+        regime: carrick_soft::SoftTlbRegimeKey,
+        cause: carrick_soft::slow_path::LinkDropCause,
     ) {
         let len = usize::from(self.pending_regime_invalidations_len);
         if len < self.pending_regime_invalidations.len() {
@@ -878,8 +830,8 @@ impl SoftCpuContext {
         &mut self,
     ) -> (
         [Option<(
-            carrick_softmmu::SoftTlbRegimeKey,
-            carrick_softmmu::slow_path::LinkDropCause,
+            carrick_soft::SoftTlbRegimeKey,
+            carrick_soft::slow_path::LinkDropCause,
         )>; 8],
         usize,
     ) {
@@ -899,14 +851,14 @@ impl SoftCpuContext {
         self.sync_tlb_tag_bits();
         if let Some(evicted) = outcome.evicted_regime {
             let cause = if evicted.pcid == key.pcid {
-                carrick_softmmu::slow_path::LinkDropCause::Tlb
+                carrick_soft::slow_path::LinkDropCause::Tlb
             } else {
-                carrick_softmmu::slow_path::LinkDropCause::Identity
+                carrick_soft::slow_path::LinkDropCause::Identity
             };
             self.queue_regime_invalidation(evicted, cause);
         }
         if outcome.flushed_target {
-            self.queue_regime_invalidation(key, carrick_softmmu::slow_path::LinkDropCause::Tlb);
+            self.queue_regime_invalidation(key, carrick_soft::slow_path::LinkDropCause::Tlb);
         }
     }
 
@@ -1204,11 +1156,23 @@ impl SoftCpuContext {
         unsafe { crate::mmu::SoftRequester::new_unguarded(&mut self.seat, &mut self.tlb) }
     }
 
+    /// Memory for the code of one leaf, and where it begins.
+    fn leaf(&mut self, va: u64, code: &[u8]) -> Result<(JitCodeBuffer, u64), EmitError> {
+        let failed = |stage| EmitError::HostJit { va, stage };
+        #[cfg(test)]
+        if let Some(stage) = self.fail_leaf {
+            return Err(failed(stage));
+        }
+        self.leaves_made += 1;
+        let mut buffer = JitCodeBuffer::new(code.len()).ok_or(failed(JitStage::Allocate))?;
+        let at = buffer.publish(code).ok_or(failed(JitStage::Publish))?;
+        Ok((buffer, at))
+    }
+
     pub(crate) fn prepare_block(
         &mut self,
         planned: &crate::block::PlannedBlock,
     ) -> Result<PreparedBlock, crate::emit::EmitError> {
-        use crate::emit::{EmitError, JitStage};
         let mut insns = Vec::with_capacity(planned.insns.len());
         let mut has_deferred_avx = false;
         let first_is_legacy_xmm = planned.insns.first().is_some_and(|first| {
@@ -1229,14 +1193,6 @@ impl SoftCpuContext {
                 })
         });
         for (index, d) in planned.insns.iter().enumerate() {
-            // CLFLUSH is separately enumerated by host CPUID even on x86_64.
-            // Refuse preparation rather than allowing a host #UD in the helper.
-            if d.raw.mnemonic() == Mnemonic::Clflush && !host_clflush_supported() {
-                return Err(EmitError::EncodeFailed {
-                    va: d.va,
-                    detail: "CLFLUSH requires a CLFSH-capable same-ISA host".into(),
-                });
-            }
             #[cfg(target_arch = "x86_64")]
             if d.raw.mnemonic() == Mnemonic::Cmpxchg16b
                 && !std::is_x86_feature_detected!("cmpxchg16b")
@@ -1261,31 +1217,24 @@ impl SoftCpuContext {
             {
                 let bytes = native_fp_bytes(&d.raw)
                     .map_err(|detail| EmitError::EncodeFailed { va: d.va, detail })?;
-                let entry = self.fp_leaves.entry(bytes);
-                let leaf = match entry {
-                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        let code = fp_leaf_image(entry.key());
-                        let mut buffer = crate::cpu::JitCodeBuffer::new(code.len()).ok_or(
-                            EmitError::HostJit {
-                                va: d.va,
-                                stage: JitStage::Allocate,
-                            },
-                        )?;
-                        let addr = buffer.publish(&code).ok_or(EmitError::HostJit {
-                            va: d.va,
-                            stage: JitStage::Publish,
-                        })?;
+                let execute = match self.fp_leaves.get(&bytes) {
+                    Some(leaf) => leaf.execute,
+                    None => {
+                        let (buffer, addr) = self.leaf(d.va, &fp_leaf_image(&bytes))?;
                         // SAFETY: this RX leaf has the FpRun ABI and buffer owns it until CPU drop.
                         let execute =
                             unsafe { std::mem::transmute::<usize, FpLeafFn>(addr as usize) };
-                        entry.insert(FpLeaf {
-                            _buffer: buffer,
-                            execute,
-                        })
+                        self.fp_leaves.insert(
+                            bytes,
+                            FpLeaf {
+                                _buffer: buffer,
+                                execute,
+                            },
+                        );
+                        execute
                     }
                 };
-                Some(leaf.execute)
+                Some(execute)
             } else {
                 None
             };
@@ -1293,32 +1242,27 @@ impl SoftCpuContext {
                 if crate::avx::check_controls(self, &d.raw, d.va).is_ok() {
                     let key = crate::avx::key(&d.raw)
                         .map_err(|detail| EmitError::EncodeFailed { va: d.va, detail })?;
-                    let leaf = match self.avx_leaves.entry(key) {
-                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(entry) => {
+                    let execute = match self.avx_leaves.get(&key) {
+                        Some(leaf) => leaf.execute,
+                        None => {
                             let image = crate::avx::image(&d.raw)
                                 .map_err(|detail| EmitError::EncodeFailed { va: d.va, detail })?;
-                            let mut buffer = crate::cpu::JitCodeBuffer::new(image.len()).ok_or(
-                                EmitError::HostJit {
-                                    va: d.va,
-                                    stage: JitStage::Allocate,
-                                },
-                            )?;
-                            let addr = buffer.publish(&image).ok_or(EmitError::HostJit {
-                                va: d.va,
-                                stage: JitStage::Publish,
-                            })?;
+                            let (buffer, addr) = self.leaf(d.va, &image)?;
                             // SAFETY: avx::image emits the Run ABI; the cache owns the RX allocation.
                             let execute = unsafe {
                                 std::mem::transmute::<usize, crate::avx::LeafFn>(addr as usize)
                             };
-                            entry.insert(crate::avx::Leaf {
-                                _buffer: buffer,
-                                execute,
-                            })
+                            self.avx_leaves.insert(
+                                key,
+                                crate::avx::Leaf {
+                                    _buffer: buffer,
+                                    execute,
+                                },
+                            );
+                            execute
                         }
                     };
-                    Some(leaf.execute)
+                    Some(execute)
                 } else {
                     has_deferred_avx = true;
                     None
@@ -1359,24 +1303,16 @@ impl SoftCpuContext {
     /// Instructions that left translated code for the complex-step helper.
     #[must_use]
     pub fn complex_step_count(&self) -> u64 {
-        self.complex_census.total()
+        self.complex_steps
     }
 
-    /// The complex-step helper's instructions by class (and, once
-    /// [`Self::record_complex_step_sites`] is on, by guest site).
-    #[must_use]
-    pub fn complex_step_census(&self) -> &crate::slow_path::ComplexStepCensus {
-        &self.complex_census
-    }
-
-    /// Also count complex steps by guest site, up to the census's bound. Off
-    /// by default: a site count costs a map lookup per step.
-    pub fn record_complex_step_sites(&mut self) {
-        if !self.complex_census.keeps_sites() {
-            let mut census = crate::slow_path::ComplexStepCensus::with_sites();
-            census.accumulate(&self.complex_census);
-            self.complex_census = census;
-        }
+    /// Is there a way into translated code?
+    pub(crate) fn gateway_ready(&self) -> Result<(), EmitError> {
+        let failed = |stage: &JitStage| EmitError::HostJit {
+            va: self.rip,
+            stage: *stage,
+        };
+        self.gateway.as_ref().map(|_| ()).map_err(failed)
     }
 
     /// The address translated code leaves through (zero without a gateway).
@@ -1389,7 +1325,7 @@ impl SoftCpuContext {
     pub(crate) fn arm_chain(&mut self, fuel: u64, code_epoch: u64) {
         let fuel = fuel.max(1);
         self.chain_fuel = fuel;
-        self.chain_meter = carrick_softmmu::block_cache::ChainFuel::granted(fuel);
+        self.chain_meter = carrick_soft::block_cache::ChainFuel::granted(fuel);
         self.chain_epoch = code_epoch;
         self.chain_site = 0;
         self.chain_attention = self.lapic.node_ref().attention_word() as u64;
@@ -1427,7 +1363,7 @@ impl SoftCpuContext {
     pub(crate) fn finish_chain(&mut self) -> (u64, Option<usize>) {
         let site = core::mem::take(&mut self.chain_site);
         let edges = self.chain_meter.finish(self.chain_fuel, site != 0);
-        self.chain_meter = carrick_softmmu::block_cache::ChainFuel::granted(1);
+        self.chain_meter = carrick_soft::block_cache::ChainFuel::granted(1);
         self.chain_fuel = 1;
         if edges.unfolded != 0 {
             self.msrs
@@ -1484,12 +1420,10 @@ impl SoftCpuContext {
         let guard = Guard(self);
         // SAFETY: the CPU owns entry, mem stays exclusively borrowed, and
         // `prepared.insns` outlives this call while Guard clears the pointer on exit.
-        unsafe { softcpu_enter_translated((guard.0 as *mut SoftCpuContext).cast()) }.map_err(
-            |stage| EmitError::HostJit {
-                va: planned.start,
-                stage,
-            },
-        )
+        unsafe { softcpu_enter_translated(guard.0) }.map_err(|stage| EmitError::HostJit {
+            va: planned.start,
+            stage,
+        })
     }
 
     #[inline]
@@ -1669,7 +1603,7 @@ fn translate_or_record_target(
 }
 
 impl SoftCpuContext {
-    fn record_pending_code_write(&mut self, frame: carrick_softmmu::AuthenticatedGpa) {
+    fn record_pending_code_write(&mut self, frame: carrick_soft::AuthenticatedGpa) {
         for slot in &mut self.pending_code_write_frames {
             if *slot == Some(frame) {
                 return;
@@ -1918,42 +1852,10 @@ fn record_exception(ctx: &mut SoftCpuContext, exc: X86Exception) {
     ctx.pending_exception = Some(exc);
 }
 
-/// Count one complex step in the CPU's slow-path census, under the class of
-/// the active block's instruction `insn_idx` (#3935). An index outside the
-/// block counts as [`crate::slow_path::ComplexStepClass::Other`]; the step
-/// itself then raises `#UD`.
-fn record_complex_step(ctx: &mut SoftCpuContext, insn_idx: u64) {
-    use crate::slow_path::ComplexStepClass;
-    use carrick_softmmu::slow_path::Privilege;
-    let active = if ctx.active_block_insns_ptr.is_null() {
-        &[][..]
-    } else {
-        // SAFETY: bound to a live `&[ActiveInsn]` for the duration of `execute`,
-        // cleared in `Guard::drop`.
-        unsafe {
-            core::slice::from_raw_parts(ctx.active_block_insns_ptr, ctx.active_block_insns_len)
-        }
-    };
-    let (pc, encoding, class) = match active.get(insn_idx as usize) {
-        Some(a) => (
-            a.va,
-            a.insn.mnemonic() as u64,
-            ComplexStepClass::of(&a.insn, a.is_avx, a.fp_leaf.is_some(), a.x87_opcode != 0),
-        ),
-        None => (ctx.rip, 0, ComplexStepClass::Other),
-    };
-    let privilege = if ctx.cpl < 3 {
-        Privilege::Kernel
-    } else {
-        Privilege::User
-    };
-    ctx.complex_census.record(privilege, pc, encoding, class);
-}
-
 /// Execute a complex body instruction (`div`/`idiv`, string ops, `push`/`pop`, etc.).
 #[unsafe(no_mangle)]
 extern "sysv64" fn softcpu_step_complex(ctx: &mut SoftCpuContext, insn_idx: u64) -> u64 {
-    record_complex_step(ctx, insn_idx);
+    ctx.complex_steps += 1;
     let active = if ctx.active_block_insns_ptr.is_null() {
         &[][..]
     } else {
@@ -2204,7 +2106,7 @@ const _: () = {
 
 type FpLeafFn = unsafe extern "sysv64" fn(*mut FpRun);
 struct FpLeaf {
-    _buffer: crate::cpu::JitCodeBuffer,
+    _buffer: JitCodeBuffer,
     execute: FpLeafFn,
 }
 
@@ -3093,14 +2995,44 @@ fn sub_flags(old_rflags: u64, a: u64, b: u64, width: usize) -> u64 {
 ///
 /// # Safety
 ///
-/// `ctx` must point to a valid, initialized [`SoftCpuContext`] whose `entry_exec_addr`
-/// points to a translated block emitted by [`crate::emit::emit_block`].
-pub(crate) unsafe fn softcpu_enter_translated(ctx: *mut u8) -> Result<u64, JitStage> {
-    let gw = gateway_trampolines()?;
-    // SAFETY: `gw.enter_translated` points to the entry gateway in the executable page.
+/// `ctx` is valid, and its `entry_exec_addr` points to a translated block emitted by
+/// [`crate::emit::emit_block`].
+unsafe fn softcpu_enter_translated(ctx: *mut SoftCpuContext) -> Result<u64, JitStage> {
+    // SAFETY: the caller's promise.
+    let at = unsafe { &(*ctx).gateway }
+        .as_ref()
+        .map_err(|stage| *stage)?
+        .at;
+    // SAFETY: `enter_translated` is the entry of an image that `Gateway::new` has made for this ABI.
     let enter: unsafe extern "sysv64" fn(*mut u8) -> u64 =
-        unsafe { std::mem::transmute(gw.enter_translated as usize) };
-    Ok(unsafe { enter(ctx) })
+        unsafe { std::mem::transmute(at.enter_translated as usize) };
+    // SAFETY: the caller's promise. The context owns the gateway, and nothing in it changes.
+    Ok(unsafe { enter(ctx.cast()) })
+}
+
+/// The code between Rust and translated code. Each CPU has its own, until there is a machine to own one.
+struct Gateway {
+    _buffer: JitCodeBuffer,
+    at: GatewayTrampolines,
+}
+
+impl Gateway {
+    fn new() -> Result<Self, JitStage> {
+        let (image, offsets) = gateway_image();
+        let mut buffer = JitCodeBuffer::new(image.len()).ok_or(JitStage::Allocate)?;
+        let b = buffer.publish(&image).ok_or(JitStage::Publish)?;
+        let at = GatewayTrampolines {
+            enter_translated: b + offsets[0] as u64,
+            exit_trampoline: b + offsets[1] as u64,
+            slow_path_shim: b + offsets[2] as u64,
+            bounce_commit_shim: b + offsets[3] as u64,
+            complex_step_shim: b + offsets[4] as u64,
+        };
+        Ok(Self {
+            _buffer: buffer,
+            at,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3336,54 +3268,12 @@ fn gw_restore_guest(code: &mut Vec<u8>) {
 }
 
 #[cfg(test)]
-thread_local! {
-    // A fresh cache exercises real gateway initialization failures without
-    // poisoning the process-wide gateway used by concurrent tests.
-    static TEST_GATEWAY: std::cell::RefCell<Option<OnceLock<Result<GatewayTrampolines, JitStage>>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-pub(crate) fn prepare_gateway(va: u64) -> Result<(), EmitError> {
-    gateway_trampolines()
-        .map(|_| ())
-        .map_err(|stage| EmitError::HostJit { va, stage })
-}
-
-fn gateway_trampolines() -> Result<GatewayTrampolines, JitStage> {
-    #[cfg(test)]
-    if let Some(result) = TEST_GATEWAY.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|cache| *cache.get_or_init(build_gateway))
-    }) {
-        return result;
-    }
-    static GATEWAY: OnceLock<Result<GatewayTrampolines, JitStage>> = OnceLock::new();
-    *GATEWAY.get_or_init(build_gateway)
-}
-
-fn build_gateway() -> Result<GatewayTrampolines, JitStage> {
-    let (image, offsets) = gateway_image();
-    let mut buffer =
-        Box::new(crate::cpu::JitCodeBuffer::new(image.len()).ok_or(JitStage::Allocate)?);
-    let b = buffer.publish(&image).ok_or(JitStage::Publish)?;
-    let _ = Box::leak(buffer); // one immutable gateway for the process lifetime
-    Ok(GatewayTrampolines {
-        enter_translated: b + offsets[0] as u64,
-        exit_trampoline: b + offsets[1] as u64,
-        slow_path_shim: b + offsets[2] as u64,
-        bounce_commit_shim: b + offsets[3] as u64,
-        complex_step_shim: b + offsets[4] as u64,
-    })
-}
-
-#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 
     fn test_extents() -> ExtentTable {
-        ExtentTable::new().expect("fresh invalidation domain")
+        ExtentTable::new()
     }
 
     /// #3863: the gateway moves MXCSR and the sixteen XMM registers, never a
@@ -3430,7 +3320,7 @@ mod tests {
     fn gateway_returns_with_host_df_and_fp_controls_restored() {
         // Capture DF in a native wrapper immediately after the translated exit,
         // then restore host DF/FP controls before Rust even on the broken gateway.
-        use crate::cpu::JitCodeBuffer;
+        use JitCodeBuffer;
         let mut ctx = SoftCpuContext::new(&test_extents()).unwrap();
         let mut block_jit = JitCodeBuffer::new(4096).unwrap();
         // std; jmp [r15 + exit trampoline] exercises the gateway's host return.

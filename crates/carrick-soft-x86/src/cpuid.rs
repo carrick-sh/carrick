@@ -1,10 +1,79 @@
-//! Guest CPUID view trait and architectural profiles for `carrick-softcpu-x86`.
+//! Guest CPUID view trait and architectural profiles for `carrick-soft-x86`.
 //!
 //! Host `CPUID` never leaks into translated blocks: `SoftCpu` routes every `0F A2`
 //! (`CPUID`) exit and feature-gated instruction check (`MOV CR4`, `WRMSR`, `XSETBV`,
 //! `CLAC`/`STAC`) through [`CpuidAuthority`].
 
-pub use carrick_x86::{CpuidRegs, DEFAULT_TSC_HZ};
+pub use carrick_cpu_model::Regs as CpuidRegs;
+use carrick_cpu_model::{CpuModel, Leaf};
+use std::num::NonZeroU32;
+
+/// The rate of the TSC, if nobody says another.
+pub const DEFAULT_TSC_HZ: u64 = 2_000_000_000;
+
+/// What `carrick-cpu-model` shows every guest, as one CPU answers it.
+#[derive(Clone, Copy, Debug)]
+pub struct GuestCpuidView {
+    model: CpuModel,
+    cpu: u8,
+    leaves: [Leaf; 11],
+}
+
+impl GuestCpuidView {
+    pub fn new(model: CpuModel, cpu: u8) -> Self {
+        let leaves = model.leaves(cpu);
+        Self { model, cpu, leaves }
+    }
+
+    /// All that the model can show, whatever this host has. The engine asks the host for what it runs
+    /// natively when the view is installed.
+    fn with_rate(tsc_khz: NonZeroU32) -> Self {
+        let host = |function, index| {
+            Some(match (function, index) {
+                (0xd, 0) => CpuidRegs {
+                    eax: 7,
+                    ..CpuidRegs::default()
+                },
+                (0xd, 2) => CpuidRegs {
+                    eax: 256,
+                    ebx: 576,
+                    ..CpuidRegs::default()
+                },
+                (0x8000_0008, _) => CpuidRegs {
+                    eax: 48 | 48 << 8,
+                    ..CpuidRegs::default()
+                },
+                _ => CpuidRegs {
+                    eax: !0,
+                    ebx: !0,
+                    ecx: !0,
+                    edx: !0,
+                },
+            })
+        };
+        let model = CpuModel::new(host, tsc_khz).expect("a host that has everything");
+        Self::new(model, 0)
+    }
+
+    #[must_use]
+    pub fn with_apic_id(self, cpu: u8) -> Self {
+        Self::new(self.model, cpu)
+    }
+
+    /// # Panics
+    /// If that isn't a rate that `CPUID` can say: a whole number of kHz, in 32 bits, and not 0.
+    #[must_use]
+    pub fn with_tsc_hz(self, hz: u64) -> Self {
+        let khz = u32::try_from(hz / 1000).ok().and_then(NonZeroU32::new);
+        Self::with_rate(khz.expect("a rate in kHz")).with_apic_id(self.cpu)
+    }
+}
+
+impl Default for GuestCpuidView {
+    fn default() -> Self {
+        Self::with_rate(const { NonZeroU32::new(2_000_000).expect("not 0") })
+    }
+}
 
 /// Authority supplying the guest-visible `CPUID` topology and feature set for a [`crate::SoftCpu`].
 pub trait CpuidAuthority: Send + Sync {
@@ -106,9 +175,14 @@ pub trait CpuidAuthority: Send + Sync {
     }
 }
 
-impl CpuidAuthority for carrick_x86::GuestCpuidView {
+impl CpuidAuthority for GuestCpuidView {
     fn cpuid(&self, leaf: u32, subleaf: u32) -> CpuidRegs {
-        self.cpuid(leaf, subleaf)
+        // One without an index answers the same for all of them. Whoever isn't there answers 0.
+        let asked = |l: &&Leaf| l.function == leaf && l.index.is_none_or(|index| index == subleaf);
+        self.leaves
+            .iter()
+            .find(asked)
+            .map_or_else(CpuidRegs::default, |l| l.regs)
     }
     fn mirrors_osxsave(&self) -> bool {
         true

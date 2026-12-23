@@ -74,9 +74,9 @@ pub(crate) struct ChainEmit<'a> {
     /// indexes them. They must stay where they are while the code lives.
     pub(crate) insns_ptr: u64,
     pub(crate) insns_len: u64,
-    pub(crate) slots: &'a carrick_softmmu::block_cache::ChainSlots,
+    pub(crate) slots: &'a carrick_soft::block_cache::ChainSlots,
     /// The link words this block's exits jump through.
-    pub(crate) allocated: Vec<carrick_softmmu::block_cache::ChainSlot>,
+    pub(crate) allocated: Vec<carrick_soft::block_cache::ChainSlot>,
 }
 
 /// Translate `block` into Level 0 x86_64 machine code. Every exit returns

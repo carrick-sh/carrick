@@ -15,7 +15,7 @@ pub const LAPIC_MMIO_SIZE_BYTES: u64 = PAGE_SIZE_4K;
 /// Maximum number of disjoint MMIO holes tracked in a [`MmioHoles`] set.
 pub const MAX_MMIO_HOLES: usize = 8;
 
-pub use carrick_guest_arch::HostVa;
+use crate::domains::HostVa;
 
 /// x86 4 KiB page base for [`HostVa`].
 #[inline]
@@ -250,7 +250,7 @@ impl LinearPlacement {
     /// Safe code cannot supply an arbitrary host address:
     ///
     /// ```compile_fail,E0133
-    /// use carrick_softmmu::{LinearPlacement, MmioHoles};
+    /// use carrick_soft::{LinearPlacement, MmioHoles};
     /// let _ = LinearPlacement::new(0x1000, 4096, MmioHoles::empty());
     /// ```
     ///
@@ -359,7 +359,7 @@ impl LinearPlacement {
     /// Construct a placement with the default x86 MMIO holes.
     ///
     /// ```compile_fail,E0133
-    /// use carrick_softmmu::LinearPlacement;
+    /// use carrick_soft::LinearPlacement;
     /// let _ = LinearPlacement::with_x86_defaults(0x1000, 4096);
     /// ```
     ///

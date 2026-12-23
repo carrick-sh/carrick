@@ -277,7 +277,7 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
     /// these holds after a block:
     ///
     /// - `budget` blocks ran (the caller bounds it by
-    ///   [`carrick_softmmu::block_cache::CHAIN_QUANTUM`], so an armed timer
+    ///   [`carrick_soft::block_cache::CHAIN_QUANTUM`], so an armed timer
     ///   is polled at least that often);
     /// - `host_kicked` reports a kick, or the CPU would recognize a request
     ///   in `IRR` (an IPI, an injected interrupt or an expired timer) with

@@ -1,7 +1,7 @@
 //! x86-64-v3 instruction witnesses through the production block entry (#1439).
 #![cfg(target_arch = "x86_64")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-use carrick_softcpu_x86::{
+use carrick_soft_x86::{
     ExtentRecord, ExtentTable, FrameGpa, LinearPlacement, MmioHoles, OwnerGeneration, RootGpa,
     SoftCpu, SoftCpuExit, SoftMmuMemory, reg,
 };
@@ -47,7 +47,7 @@ impl Memory {
         let base = (backing.as_ptr() as usize + 4095) & !4095;
         // SAFETY: allocation has alignment padding and owns all six mapped pages.
         let placement = unsafe { LinearPlacement::new(base, 0x6000, MmioHoles::empty()) }.unwrap();
-        let mut extents = ExtentTable::new().unwrap();
+        let mut extents = ExtentTable::new();
         assert!(extents.install(ExtentRecord::new(
             FrameGpa::new(0),
             0x6000,
@@ -664,7 +664,7 @@ fn f16c_suppresses_alignment_check_for_unaligned_m64() {
 }
 #[test]
 fn legacy_crypto_control_and_alignment_faults_are_atomic() {
-    use carrick_softcpu_x86::X86Exception;
+    use carrick_soft_x86::X86Exception;
     for code in [
         Code::Aesenc_xmm_xmmm128,
         Code::Aesdec_xmm_xmmm128,
@@ -917,7 +917,7 @@ fn bmi32_register_and_memory_forms_zero_extend_and_publish_flags() {
 
 #[test]
 fn unadvertised_extensions_raise_ud_with_enabled_avx_state() {
-    use carrick_softcpu_x86::X86ExceptionVector;
+    use carrick_soft_x86::X86ExceptionVector;
     let (mut cpu, mut mem) = fixture();
     assert_eq!(cpu.context().xcr0, 7);
     let mut failures = Vec::new();
@@ -945,7 +945,7 @@ fn unadvertised_extensions_raise_ud_with_enabled_avx_state() {
 
 #[test]
 fn installed_view_gates_each_extension_before_memory_or_state_mutation() {
-    use carrick_softcpu_x86::{CpuidAuthority, CpuidRegs, GuestCpuidView, X86ExceptionVector};
+    use carrick_soft_x86::{CpuidAuthority, CpuidRegs, GuestCpuidView, X86ExceptionVector};
     struct Without {
         leaf: u32,
         bit: u32,

@@ -1,6 +1,6 @@
-//! Variable-length x86_64 basic-block planner for `carrick-softcpu-x86`.
+//! Variable-length x86_64 basic-block planner for `carrick-soft-x86`.
 
-use carrick_softmmu::X86HostPage4K;
+use carrick_soft::X86HostPage4K;
 use iced_x86::{Decoder, DecoderError, DecoderOptions, Instruction};
 
 use crate::context::SoftCpuContext;

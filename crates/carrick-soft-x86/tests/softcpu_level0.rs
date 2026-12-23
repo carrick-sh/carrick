@@ -1,4 +1,4 @@
-//! Comprehensive Level 0 test suite for `carrick-softcpu-x86`.
+//! Comprehensive Level 0 test suite for `carrick-soft-x86`.
 
 #![cfg(target_arch = "x86_64")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use carrick_softcpu_x86::{
+use carrick_soft_x86::{
     ExtentRecord, ExtentTable, FrameGpa, JitCodeBuffer, LinearPlacement, MmioHoles,
     OwnerGeneration, PF_ERR_INSTR, PF_ERR_PRESENT, PF_ERR_USER, PF_ERR_WRITE, RetirementWaitError,
     RootGpa, SOFT_TLB_OFFSET_MASK, SOFT_TLB_PAGE_MASK, SOFT_TLB_PAGE_SIZE, SensitiveOp,
@@ -71,7 +71,7 @@ impl TestSoftMmuMemory {
         let placement =
             unsafe { LinearPlacement::new(aligned, Self::POOL_BYTES, MmioHoles::empty()) }
                 .expect("valid placement");
-        let mut extents = ExtentTable::new().expect("fresh invalidation domain");
+        let mut extents = ExtentTable::new();
         let rec = ExtentRecord::new(FrameGpa::new(0), Self::POOL_BYTES, Self::GEN);
         assert!(extents.install(rec));
         extents.set_root_generation(Self::root(), Self::GEN);
@@ -369,9 +369,9 @@ fn retired_fixtures_run_over_soft_memory() {
 // Synthetic revocation fixture: remove families from the shared profile to
 // witness admission/cache invalidation, never install another production profile.
 struct RevokedFeatures;
-impl carrick_softcpu_x86::CpuidAuthority for RevokedFeatures {
-    fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_softcpu_x86::CpuidRegs {
-        let mut r = carrick_softcpu_x86::GuestCpuidView::default().cpuid(leaf, subleaf);
+impl carrick_soft_x86::CpuidAuthority for RevokedFeatures {
+    fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_soft_x86::CpuidRegs {
+        let mut r = carrick_soft_x86::GuestCpuidView::default().cpuid(leaf, subleaf);
         match (leaf, subleaf) {
             (1, _) => {
                 r.ecx &= !((1 << 0)
@@ -394,7 +394,7 @@ impl carrick_softcpu_x86::CpuidAuthority for RevokedFeatures {
                 r.ebx = 576;
                 r.ecx = 576;
             }
-            (0xd, 2) => r = carrick_softcpu_x86::CpuidRegs::ZERO,
+            (0xd, 2) => r = carrick_soft_x86::CpuidRegs::ZERO,
             (0x8000_0001, _) => r.ecx &= !(1 << 5),
             _ => {}
         }
@@ -643,7 +643,7 @@ fn a_cpu_of_another_inventory_gets_no_cached_translation_on_any_path() {
     assert!(write_guest_bytes(ctx, &mut mem_b, RETIRE_DATA_VA, &bytes).is_err());
     assert_eq!(
         cpu.step_block(&mut mem_b),
-        Err(carrick_softcpu_x86::EmitError::ForeignInventory { va: code_va })
+        Err(carrick_soft_x86::EmitError::ForeignInventory { va: code_va })
     );
     // The gate, not a missing entry, refused: inventory A still hits.
     assert!(
@@ -1426,7 +1426,7 @@ fn ignored_legacy_segment_prefixes_execute_in_long_mode() {
 
 #[test]
 fn unsupported_ymm_state_is_neither_advertised_nor_executed() {
-    use carrick_softcpu_x86::CpuidAuthority;
+    use carrick_soft_x86::CpuidAuthority;
 
     let views: [Box<dyn CpuidAuthority>; 1] = [Box::new(RevokedFeatures)];
     for view in views {
@@ -1468,7 +1468,7 @@ fn complete_f3_instruction_at_page_end_does_not_fetch_next_page() {
         let ip = va + 4096 - bytes.len() as u64;
         mem.write_direct(ip, bytes);
         let planned =
-            carrick_softcpu_x86::plan_block_from_memory(ip, 1, 4096, cpu.context_mut(), &mut mem);
+            carrick_soft_x86::plan_block_from_memory(ip, 1, 4096, cpu.context_mut(), &mut mem);
         assert!(
             planned.is_ok(),
             "complete F3 encoding spuriously fetched: {bytes:x?}: {planned:?}"
@@ -1480,10 +1480,10 @@ fn complete_f3_instruction_at_page_end_does_not_fetch_next_page() {
 fn oversized_and_unknown_memory_images_never_enter_native_memory_path() {
     for bytes in [&[0xdd, 0x37][..], &[0xdd, 0x27], &[0xd9, 0x27]] {
         // fnsave/frstor/fldenv
-        let decoded = carrick_softcpu_x86::classify(bytes, 0x400000).unwrap();
+        let decoded = carrick_soft_x86::classify(bytes, 0x400000).unwrap();
         assert_ne!(
             decoded.class,
-            carrick_softcpu_x86::InsnClass::Body,
+            carrick_soft_x86::InsnClass::Body,
             "unbounded legacy state image admitted"
         );
         let (mut cpu, mut mem, va) = setup_snippet(bytes);
@@ -1504,7 +1504,7 @@ fn oversized_and_unknown_memory_images_never_enter_native_memory_path() {
 
 #[test]
 fn native_admission_denies_unimplemented_host_features() {
-    use carrick_softcpu_x86::{InsnClass, classify};
+    use carrick_soft_x86::{InsnClass, classify};
     let cases: &[&[u8]] = &[
         &[0x0f, 0xc7, 0x2f],             // xsaves
         &[0x0f, 0xc7, 0x1f],             // xrstors
@@ -1696,7 +1696,7 @@ fn legacy_x87_images_cross_pages_with_full_span_and_atomic_faults() {
 
 #[test]
 fn legacy_save_image_matches_native_x87_formats() {
-    use carrick_softcpu_x86::FxsaveArea;
+    use carrick_soft_x86::FxsaveArea;
     #[repr(C, align(16))]
     struct NativeX87 {
         guest: FxsaveArea,
@@ -1744,9 +1744,9 @@ fn legacy_save_image_matches_native_x87_formats() {
 fn scalar_cmpsd_never_uses_unchecked_native_copy() {
     let (mut cpu, mut mem, va) = setup_snippet(&[0xf2, 0x0f, 0xc2, 0xc1, 0, 0x0f, 0x05]);
     let planned =
-        carrick_softcpu_x86::plan_block_from_memory(va, 64, 4096, cpu.context_mut(), &mut mem)
+        carrick_soft_x86::plan_block_from_memory(va, 64, 4096, cpu.context_mut(), &mut mem)
             .unwrap();
-    let emitted = carrick_softcpu_x86::emit_block(&planned).unwrap();
+    let emitted = carrick_soft_x86::emit_block(&planned).unwrap();
     let native_comparison =
         iced_x86::Decoder::new(64, &emitted.code, iced_x86::DecoderOptions::NONE)
             .into_iter()
@@ -1796,7 +1796,7 @@ fn fxsave_pointer_width_follows_rex_w() {
     let (mut cpu, mut mem, va) = setup_snippet(&[0x0f, 0xae, 0x0f]); // fxrstor, REX.W=0
     let addr = 0x2000_0000;
     mem.map_range(addr, 4096, PagePerms::USER_RW);
-    let mut image = carrick_softcpu_x86::FxsaveArea::default().0;
+    let mut image = carrick_soft_x86::FxsaveArea::default().0;
     image[8..12].copy_from_slice(&0x89ab_cdefu32.to_le_bytes());
     image[12..14].copy_from_slice(&0x23u16.to_le_bytes());
     image[16..20].copy_from_slice(&0x7654_3210u32.to_le_bytes());
@@ -1870,10 +1870,10 @@ fn sse_helper_validates_memory_before_arithmetic() {
 #[test]
 fn descriptor_queries_exit_without_host_state() {
     for bytes in [&[0x0f, 0x02, 0xc0][..], &[0x0f, 0x03, 0xc0]] {
-        let decoded = carrick_softcpu_x86::classify(bytes, 0x400000).unwrap();
+        let decoded = carrick_soft_x86::classify(bytes, 0x400000).unwrap();
         assert!(matches!(
             decoded.class,
-            carrick_softcpu_x86::InsnClass::Sensitive(_)
+            carrick_soft_x86::InsnClass::Sensitive(_)
         ));
         let (mut cpu, mut mem, va) = setup_snippet(bytes);
         cpu.context_mut().gpr[reg::RAX] = 0x33;
@@ -2631,8 +2631,8 @@ fn umip_only_restricts_the_five_system_queries() {
         let (mut cpu, mut mem, va) = setup_snippet(bytes);
         cpu.context_mut().cr4 |= 1 << 11;
         let restricted = matches!(
-            carrick_softcpu_x86::classify(bytes, va).unwrap().class,
-            carrick_softcpu_x86::InsnClass::Sensitive(
+            carrick_soft_x86::classify(bytes, va).unwrap().class,
+            carrick_soft_x86::InsnClass::Sensitive(
                 SensitiveOp::Sgdt
                     | SensitiveOp::Sidt
                     | SensitiveOp::Sldt
@@ -2721,7 +2721,7 @@ fn avx_xstate_component_round_trip_and_initial_state() {
     let addr = 0x2000_0000;
     mem.map_range(addr, 4096, PagePerms::USER_RW);
     let mut image = [0u8; 832];
-    image[..512].copy_from_slice(&carrick_softcpu_x86::FxsaveArea::default().0);
+    image[..512].copy_from_slice(&carrick_soft_x86::FxsaveArea::default().0);
     image[512..520].copy_from_slice(&7u64.to_le_bytes());
     for (i, byte) in image[576..].iter_mut().enumerate() {
         *byte = (i as u8).wrapping_mul(17).wrapping_add(3);
@@ -2910,7 +2910,7 @@ fn avx_each_register_encoding_matches_independent_xsave_native_oracle() {
         mnemonics.insert(insn.mnemonic());
         for salt in [0u8, 0x53, 0xff] {
             let mut initial = [0u8; 832];
-            initial[..512].copy_from_slice(&carrick_softcpu_x86::FxsaveArea::default().0);
+            initial[..512].copy_from_slice(&carrick_soft_x86::FxsaveArea::default().0);
             initial[512..520].copy_from_slice(&7u64.to_le_bytes());
             for i in 0..16 {
                 let data: [u8; 32] = std::array::from_fn(|b| {
@@ -2986,12 +2986,12 @@ fn avx_each_register_encoding_matches_independent_xsave_native_oracle() {
 // Exercise AVX with explicit guest admission. XSAVEOPT/XSAVEC are a
 // synthetic test extension, deliberately absent from the shared pinned view.
 struct AvxTestView;
-impl carrick_softcpu_x86::CpuidAuthority for AvxTestView {
-    fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_softcpu_x86::CpuidRegs {
+impl carrick_soft_x86::CpuidAuthority for AvxTestView {
+    fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_soft_x86::CpuidRegs {
         if (leaf, subleaf) == (0xd, 1) {
-            return carrick_softcpu_x86::CpuidRegs::new(3, 832, 0, 0);
+            return carrick_soft_x86::CpuidRegs::new(3, 832, 0, 0);
         }
-        carrick_softcpu_x86::GuestCpuidView::default().cpuid(leaf, subleaf)
+        carrick_soft_x86::GuestCpuidView::default().cpuid(leaf, subleaf)
     }
 }
 fn setup_avx_snippet(code: &[u8]) -> (SoftCpu, TestSoftMmuMemory, u64) {
@@ -3283,7 +3283,7 @@ fn avx_each_memory_encoding_matches_native_operand_and_register_results() {
     mem.map_range(addr, 4096, PagePerms::USER_RW);
     for (insn, bytes) in encodings.values() {
         let mut initial = [0u8; 832];
-        initial[..512].copy_from_slice(&carrick_softcpu_x86::FxsaveArea::default().0);
+        initial[..512].copy_from_slice(&carrick_soft_x86::FxsaveArea::default().0);
         initial[512..520].copy_from_slice(&7u64.to_le_bytes());
         for i in 0..16 {
             let data: [u8; 32] =
@@ -3482,7 +3482,7 @@ fn avx_xsetbv_and_component_masks_preserve_unrequested_state() {
     let (_, mut mem, va) = setup_avx_snippet(&[]);
     let mut cpu = SoftCpu::with_cpuid_view(
         mem.extents(),
-        Box::new(carrick_softcpu_x86::GuestCpuidView::default()),
+        Box::new(carrick_soft_x86::GuestCpuidView::default()),
     )
     .unwrap();
     cpu.context_mut().cpl = 0;
@@ -3870,7 +3870,7 @@ fn legacy_probe_pinsrw_memory_fault_preserves_xmm() {
 
 #[test]
 fn legacy_probe_tzcnt_bmi1_follows_guest_cpuid() {
-    use carrick_softcpu_x86::{CpuidAuthority, CpuidRegs, GuestCpuidView};
+    use carrick_soft_x86::{CpuidAuthority, CpuidRegs, GuestCpuidView};
     struct Bmi1;
     impl CpuidAuthority for Bmi1 {
         fn cpuid(&self, leaf: u32, subleaf: u32) -> CpuidRegs {
@@ -3996,14 +3996,14 @@ fn legacy_extended_families_match_native() {
         &[0xf3, 0x48, 0x0f, 0xb8, 0xc1],       // popcnt rax,rcx
     ] {
         let mut initial = [0u8; 832];
-        initial[..512].copy_from_slice(&carrick_softcpu_x86::FxsaveArea::default().0);
+        initial[..512].copy_from_slice(&carrick_soft_x86::FxsaveArea::default().0);
         initial[512..520].copy_from_slice(&7u64.to_le_bytes());
         for i in 0..16 {
             initial[160 + i * 16..176 + i * 16].fill((i + 1) as u8);
         }
         let oracle = native_avx_oracle(bytes, initial, false);
         let (mut cpu, mut mem, va) = setup_snippet(&[bytes, &[0xeb, 0]].concat());
-        cpu.set_cpuid_view(Box::new(carrick_softcpu_x86::GuestCpuidView::default()))
+        cpu.set_cpuid_view(Box::new(carrick_soft_x86::GuestCpuidView::default()))
             .unwrap();
         cpu.context_mut().fxsave.0.copy_from_slice(&initial[..512]);
         for (r, v) in [reg::RAX, reg::RCX, reg::RDX]
@@ -4113,7 +4113,7 @@ fn legacy_extended_all_encodings_match_native_and_guest_admission() {
     for ((_, memory), (insn, bytes)) in &encodings {
         for salt in [0, 0x53, 0xff] {
             let mut initial = [0u8; 832];
-            initial[..512].copy_from_slice(&carrick_softcpu_x86::FxsaveArea::default().0);
+            initial[..512].copy_from_slice(&carrick_soft_x86::FxsaveArea::default().0);
             initial[512..520].copy_from_slice(&7u64.to_le_bytes());
             for i in 0..256 {
                 initial[160 + i] = (i as u8).wrapping_add(salt);
@@ -4121,7 +4121,7 @@ fn legacy_extended_all_encodings_match_native_and_guest_admission() {
             let oracle = native_avx_oracle(bytes, initial, *memory);
             mem.write_direct(va, &[bytes.as_slice(), &[0xeb, 0]].concat());
             mem.write_direct(data, &[0x3f; 32]);
-            cpu.set_cpuid_view(Box::new(carrick_softcpu_x86::GuestCpuidView::default()))
+            cpu.set_cpuid_view(Box::new(carrick_soft_x86::GuestCpuidView::default()))
                 .unwrap();
             cpu.context_mut().rip = va;
             cpu.context_mut().rflags = 0x202;
@@ -4190,7 +4190,7 @@ fn legacy_extended_faults_and_unadvertised_extensions() {
         (&[0xf2, 0x0f, 0xf0, 0x07][..], false),
     ] {
         let (mut cpu, mut mem, va) = setup_snippet(&[bytes, &[0xeb, 0]].concat());
-        cpu.set_cpuid_view(Box::new(carrick_softcpu_x86::GuestCpuidView::default()))
+        cpu.set_cpuid_view(Box::new(carrick_soft_x86::GuestCpuidView::default()))
             .unwrap();
         let data = 0x2000_0000;
         mem.map_range(data, 4096, PagePerms::USER_RW);
@@ -4228,7 +4228,7 @@ fn legacy_extended_faults_and_unadvertised_extensions() {
 
 #[test]
 fn legacy_scalar_counts_obey_sized_results_and_feature_switches() {
-    use carrick_softcpu_x86::{CpuidAuthority, CpuidRegs, GuestCpuidView};
+    use carrick_soft_x86::{CpuidAuthority, CpuidRegs, GuestCpuidView};
     struct Counts;
     impl CpuidAuthority for Counts {
         fn cpuid(&self, leaf: u32, subleaf: u32) -> CpuidRegs {
@@ -4775,7 +4775,7 @@ fn cmpxchg16b_locked_updates_are_atomic_against_native_peer() {
 
 #[test]
 fn x87_environment_load_save_matches_native_tags_and_exception_summary() {
-    use carrick_softcpu_x86::FxsaveArea;
+    use carrick_soft_x86::FxsaveArea;
     #[repr(C, align(16))]
     struct Run {
         guest: FxsaveArea,
@@ -4847,7 +4847,7 @@ fn x87_environment_load_save_matches_native_tags_and_exception_summary() {
 
 #[test]
 fn x87_fxrstor_fxsave_matches_native_with_pending_exceptions() {
-    use carrick_softcpu_x86::FxsaveArea;
+    use carrick_soft_x86::FxsaveArea;
     for (cw, sw) in [(0x037fu16, 0x2800u16), (0x037e, 0x2801), (0x037f, 0xa881)] {
         let mut input = FxsaveArea::default();
         input.0[..2].copy_from_slice(&cw.to_le_bytes());
@@ -4931,9 +4931,9 @@ struct X87Features {
     cx16: bool,
     sse3: bool,
 }
-impl carrick_softcpu_x86::CpuidAuthority for X87Features {
-    fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_softcpu_x86::CpuidRegs {
-        use carrick_softcpu_x86::GuestCpuidView;
+impl carrick_soft_x86::CpuidAuthority for X87Features {
+    fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_soft_x86::CpuidRegs {
+        use carrick_soft_x86::GuestCpuidView;
         let mut r = GuestCpuidView::default().cpuid(leaf, subleaf);
         if leaf == 1 {
             r.edx = (r.edx & !1) | u32::from(self.fpu);
@@ -5057,7 +5057,7 @@ fn advertised_sse_census_matches_native() {
         assert!(!insn.is_invalid(), "{bytes:x?}");
         for salt in [0u8, 0x53, 0xff] {
             let mut initial = [0u8; 832];
-            initial[..512].copy_from_slice(&carrick_softcpu_x86::FxsaveArea::default().0);
+            initial[..512].copy_from_slice(&carrick_soft_x86::FxsaveArea::default().0);
             initial[512..520].copy_from_slice(&7u64.to_le_bytes());
             for i in 0..256 {
                 initial[160 + i] = (i as u8).wrapping_add(salt);
@@ -5226,7 +5226,7 @@ fn advertised_baseline_faults_and_feature_revocation() {
 // are fixture inputs, never accepted faults standing in for execution.
 #[test]
 fn advertised_bit_allowlist_executes_through_step_block() {
-    use carrick_softcpu_x86::CpuidAuthority;
+    use carrick_soft_x86::CpuidAuthority;
     // (leaf, subleaf, output register, bit, instruction, ECX input)
     type Witness = (u32, u32, usize, u32, &'static [u8], u64);
     let witnesses: &[Witness] = &[
@@ -5279,7 +5279,7 @@ fn advertised_bit_allowlist_executes_through_step_block() {
         (0x80000007, 0, 3, 8, &[0x0f, 0x31], 0),
     ];
     let views: Vec<Box<dyn CpuidAuthority>> =
-        vec![Box::new(carrick_softcpu_x86::GuestCpuidView::default())];
+        vec![Box::new(carrick_soft_x86::GuestCpuidView::default())];
     let mut failures = Vec::new();
     for view in views {
         for (leaf, sub, register) in [
@@ -5310,13 +5310,13 @@ fn advertised_bit_allowlist_executes_through_step_block() {
                 let (mut cpu, mut mem, va) = setup_snippet(&[*bytes, &[0xeb, 0]].concat());
                 // Delegate to exactly the selected authority, without substituting
                 // host CPUID or silently dropping any advertised feature.
-                struct Snapshot(Vec<(u32, u32, carrick_softcpu_x86::CpuidRegs)>);
+                struct Snapshot(Vec<(u32, u32, carrick_soft_x86::CpuidRegs)>);
                 impl CpuidAuthority for Snapshot {
-                    fn cpuid(&self, l: u32, s: u32) -> carrick_softcpu_x86::CpuidRegs {
+                    fn cpuid(&self, l: u32, s: u32) -> carrick_soft_x86::CpuidRegs {
                         self.0
                             .iter()
                             .find(|r| r.0 == l && r.1 == s)
-                            .map_or(carrick_softcpu_x86::CpuidRegs::ZERO, |r| r.2)
+                            .map_or(carrick_soft_x86::CpuidRegs::ZERO, |r| r.2)
                     }
                 }
                 cpu.set_cpuid_view(Box::new(Snapshot(
@@ -5546,7 +5546,7 @@ unsafe impl SoftMmuMemory for MovedGeneration {
     fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
         self.inner.with_extents_mut(f)
     }
-    fn code_generation(&self, frame_gpa: carrick_softcpu_x86::AuthenticatedGpa) -> u64 {
+    fn code_generation(&self, frame_gpa: carrick_soft_x86::AuthenticatedGpa) -> u64 {
         self.calls.set(self.calls.get() + 1);
         let generation = self.inner.code_generation(frame_gpa);
         generation + u64::from(self.calls.get() == self.moved_at)
@@ -5779,7 +5779,7 @@ fn extent_removal_and_reinstall_cannot_resurrect_cached_translations_on_two_cpus
 struct PeerWriteWhilePlanning {
     inner: TestSoftMmuMemory,
     peer: SoftCpu,
-    trigger: carrick_softcpu_x86::AuthenticatedGpa,
+    trigger: carrick_soft_x86::AuthenticatedGpa,
     write_va: u64,
     bytes: [u8; 1],
     fired: bool,
@@ -6023,7 +6023,7 @@ fn a_runtime_sized_working_set_stays_resident_and_linked() {
 
 #[test]
 fn capacity_eviction_keeps_other_resident_blocks() {
-    let capacity = carrick_softcpu_x86::X86_RESIDENCY.blocks.get();
+    let capacity = carrick_soft_x86::X86_RESIDENCY.blocks.get();
     let (mut cpu, mut mem, va) = setup_hot_set(capacity + 1);
     for _ in 0..=capacity {
         cpu.step_block(&mut mem).unwrap();
@@ -6456,14 +6456,14 @@ fn indirect_dispatch_of_1024_targets_hits_4k_block_cache_l1() {
 /// and 1 `munmap` for each.
 #[test]
 fn translating_blocks_makes_no_mapping_call_per_block() {
-    let resident = carrick_softcpu_x86::X86_RESIDENCY.blocks.get();
+    let resident = carrick_soft_x86::X86_RESIDENCY.blocks.get();
     let over_budget = resident * 3 / 2;
     let mut census = Vec::new();
     for blocks in [1024usize, 4096, over_budget] {
         let (mut cpu, mut mem, _) = setup_working_set(blocks);
         // The first block pays for the process's gateway and the first region.
         cpu.step_block(&mut mem).unwrap();
-        let before = carrick_host_jit::mapping_calls();
+        let before = carrick_soft::arena::mapping_calls();
         for _ in 1..blocks {
             assert!(matches!(
                 cpu.step_block(&mut mem).unwrap(),
@@ -6476,7 +6476,7 @@ fn translating_blocks_makes_no_mapping_call_per_block() {
         if blocks == over_budget {
             assert!(evictions > 0, "the top scale point must exercise eviction");
         }
-        census.push((blocks, carrick_host_jit::mapping_calls().since(before)));
+        census.push((blocks, carrick_soft::arena::mapping_calls().since(before)));
     }
     assert!(
         census.iter().all(|(_, calls)| calls.total() <= 8),
@@ -6513,7 +6513,7 @@ fn translated_code_is_never_mapped_writable() {
             })
             .collect()
     };
-    let blocks = carrick_softcpu_x86::X86_RESIDENCY.blocks.get() + 4096;
+    let blocks = carrick_soft_x86::X86_RESIDENCY.blocks.get() + 4096;
     let (mut cpu, mut mem, _) = setup_working_set(blocks);
     for step in 0..blocks {
         assert!(matches!(
@@ -6548,9 +6548,9 @@ fn translated_code_is_never_mapped_writable() {
 /// no further region.
 #[test]
 fn eviction_returns_code_arena_memory() {
-    use carrick_host_jit::REGION_BYTES;
+    use carrick_soft::arena::REGION_BYTES;
     // Half as many blocks again as the cache keeps.
-    let blocks = carrick_softcpu_x86::X86_RESIDENCY.blocks.get() * 3 / 2;
+    let blocks = carrick_soft_x86::X86_RESIDENCY.blocks.get() * 3 / 2;
     let (mut cpu, mut mem, va) = setup_working_set(blocks);
     let mut peak_live = 0;
     for _ in 0..blocks {
@@ -6563,7 +6563,7 @@ fn eviction_returns_code_arena_memory() {
     let (arena, residency) = (cpu.code_arena(), cpu.code_residency());
     assert_eq!(
         residency.evictions,
-        (blocks - carrick_softcpu_x86::X86_RESIDENCY.blocks.get()) as u64
+        (blocks - carrick_soft_x86::X86_RESIDENCY.blocks.get()) as u64
     );
     assert_eq!(arena.live_blocks, residency.blocks);
     assert_eq!(arena.live_bytes, residency.code_bytes.get());
@@ -6599,9 +6599,9 @@ fn eviction_returns_code_arena_memory() {
 /// mapping another.
 #[test]
 fn dropping_every_block_unmaps_all_but_one_code_region() {
-    use carrick_host_jit::REGION_BYTES;
+    use carrick_soft::arena::REGION_BYTES;
     let blocks = 16 * 1024;
-    assert!(blocks <= carrick_softcpu_x86::X86_RESIDENCY.blocks.get());
+    assert!(blocks <= carrick_soft_x86::X86_RESIDENCY.blocks.get());
     // 32 `inc rax` per block: each block's code takes several slot quanta,
     // so these blocks hold more than one region of code.
     let body = [0x48u8, 0xff, 0xc0].repeat(32);
@@ -6618,13 +6618,13 @@ fn dropping_every_block_unmaps_all_but_one_code_region() {
         full.regions >= 2 && full.regions_released == 0,
         "the working set must span regions for this witness: {full:?}"
     );
-    let before = carrick_host_jit::mapping_calls();
+    let before = carrick_soft::arena::mapping_calls();
 
-    cpu.set_cpuid_view(Box::new(carrick_softcpu_x86::GuestCpuidView::default()))
+    cpu.set_cpuid_view(Box::new(carrick_soft_x86::GuestCpuidView::default()))
         .unwrap();
 
     let emptied = cpu.code_arena();
-    let calls = carrick_host_jit::mapping_calls().since(before);
+    let calls = carrick_soft::arena::mapping_calls().since(before);
     assert_eq!(
         (
             emptied.live_blocks,
@@ -6661,7 +6661,7 @@ fn dropping_every_block_unmaps_all_but_one_code_region() {
 /// and B be translated again; following it would run the slot's new code.
 #[test]
 fn a_link_into_an_evicted_block_never_runs_the_slot_s_new_code() {
-    let resident = carrick_softcpu_x86::X86_RESIDENCY.blocks.get();
+    let resident = carrick_soft_x86::X86_RESIDENCY.blocks.get();
     let (chunk, chunks) = (64usize, resident / 16);
     let (code_va, stack_va) = (0x0040_0000u64, 0x0080_0000u64);
     // A: test rcx, rcx; jz B.  C: jmp rax.  B: mov edx, 0x5eed_1234; jmp rax.
@@ -6745,7 +6745,7 @@ fn a_link_into_an_evicted_block_never_runs_the_slot_s_new_code() {
 /// resident budget (4x `X86_RESIDENCY`): the cold scan may evict only cold code.
 #[test]
 fn hot_loop_survives_a_cold_scan() {
-    let resident = carrick_softcpu_x86::X86_RESIDENCY.blocks.get();
+    let resident = carrick_soft_x86::X86_RESIDENCY.blocks.get();
     let (hot, chunk, chunks) = (16usize, 64usize, resident / 16);
     assert!(chunk * chunks >= 4 * resident);
     let (code_va, stack_va) = (0x0040_0000u64, 0x0080_0000u64);
@@ -7386,8 +7386,8 @@ fn simd_block_switches_every_xmm_and_mxcsr_and_leaves_x87_alone() {
 /// the production block entry.
 #[test]
 fn complex_step_census_counts_each_helper_step_by_class_and_site() {
-    use carrick_softcpu_x86::ComplexStepClass;
-    use carrick_softcpu_x86::slow_path::{ComplexStepCensus, Privilege};
+    use carrick_soft_x86::ComplexStepClass;
+    use carrick_soft_x86::slow_path::{ComplexStepCensus, Privilege};
     // div rcx; push rsp; push ax; rep stosb; jmp $
     let code = [0x48, 0xf7, 0xf1, 0x54, 0x66, 0x50, 0xf3, 0xaa, 0xeb, 0xfe];
     let (mut cpu, mut mem, va) = setup_snippet(&code);
@@ -7436,8 +7436,8 @@ fn complex_step_census_counts_each_helper_step_by_class_and_site() {
 /// CPython after AVX in #3935's census).
 #[test]
 fn leave_runs_inside_translated_code_with_no_complex_step() {
-    use carrick_softcpu_x86::ComplexStepClass;
-    use carrick_softcpu_x86::slow_path::Privilege;
+    use carrick_soft_x86::ComplexStepClass;
+    use carrick_soft_x86::slow_path::Privilege;
     const SAVED_RBP: u64 = 0x8000_7fff_0123_4567;
     // push rbp; mov rbp, rsp; lea rsp, [rsp - 0x20]; mov [rbp], rax (a
     // distinct saved RBP); leave; jmp self. None of these writes the flags.

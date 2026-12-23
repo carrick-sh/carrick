@@ -1,5 +1,5 @@
 //! Software local xAPIC (`ID`, `TPR`, `PPR`, `EOI`, `SVR`, `ISR`/`TMR`/`IRR`, `ESR`, `ICR`,
-//! `LVT` timer) and `IA32_TSC_DEADLINE` / initial-count timer model for `carrick-softcpu-x86`.
+//! `LVT` timer) and `IA32_TSC_DEADLINE` / initial-count timer model for `carrick-soft-x86`.
 //!
 //! Models the architectural xAPIC register page at `IA32_APIC_BASE[35:12]` (default
 //! `0xfee0_0000`), `CR8` <-> `TPR` synchronization, priority resolution (`PPR` vs `IRR`/`ISR`),

@@ -1,5 +1,5 @@
 //! The software MMU's physical-retirement venue on the neutral invalidation
-//! domain (`carrick_core::mm::retirement::invalidation`, #681 slice 2, #607).
+//! domain (`crate::invalidation`, #681 slice 2, #607).
 //!
 //! An [`ExtentTable`](crate::ExtentTable) owns one domain. Every soft vCPU is
 //! a member holding a [`SoftVcpuSeat`]; its translation cache is its
@@ -27,25 +27,26 @@
 //!
 //! There is no lock and no coordinator: completion is the neutral
 //! [`PendingInvalidation::try_complete`], and retired identities wait in a
-//! [`ReclaimQueue`](carrick_core::mm::retirement::invalidation::ReclaimQueue)
+//! [`ReclaimQueue`](crate::invalidation::ReclaimQueue)
 //! that only a [`DomainCompletion`] drains.
 use alloc::sync::Arc;
 use core::convert::Infallible;
+use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use carrick_core::mm::retirement::invalidation::{
-    DomainCompletion, GenerationExhausted, InvalidationGeneration, InvalidationKind,
-    InvalidationScope, InvalidationVenue, MemberSeat, PendingInvalidation, ReclaimTag, SeatError,
-    ServedTable, ServedWord, TableHandle, issue_domain_nonce,
+use crate::domains::RootGpa;
+use crate::invalidation::{
+    DomainCompletion, DomainNonce, InvalidationGeneration, InvalidationKind, InvalidationScope,
+    InvalidationVenue, MemberSeat, PendingInvalidation, ReclaimTag, SeatError, ServedTable,
+    ServedWord, TableHandle,
 };
-use carrick_guest_arch::{CpuId, RootGpa};
+use carrick_wire::CpuId;
 
 use crate::tlb::SoftTlb;
 
 /// Soft vCPUs one physical inventory can seat: the neutral table's
 /// counted-mask width.
-pub const SOFT_VCPU_MEMBERS: usize =
-    carrick_core::mm::retirement::invalidation::SERVED_TABLE_MAX_MEMBERS;
+pub const SOFT_VCPU_MEMBERS: usize = crate::invalidation::SERVED_TABLE_MAX_MEMBERS;
 
 /// One member's exit flag and runner token, alone on its coherence granule
 /// so a kick never bounces another member's line.
@@ -68,18 +69,12 @@ impl MemberSlot {
 }
 
 /// The calling thread's identity: the address of a thread-local, unique
-/// among live threads. Without `std` there are no threads to tell apart.
-#[cfg(any(test, feature = "std"))]
+/// among live threads. 1.7b does without it: there a CPU can't leave its thread.
 pub(crate) fn current_thread_token() -> usize {
     std::thread_local! {
         static TOKEN: u8 = const { 0 };
     }
     TOKEN.with(|token| core::ptr::from_ref(token) as usize)
-}
-
-#[cfg(not(any(test, feature = "std")))]
-pub(crate) fn current_thread_token() -> usize {
-    0
 }
 
 /// The terminal flag alone on its line: read (never written) per block.
@@ -128,31 +123,34 @@ unsafe impl<W: ServedWord> TableHandle<SOFT_VCPU_MEMBERS, W> for SoftDomainHandl
 }
 
 impl<W: ServedWord> SoftDomainHandle<W> {
-    pub(crate) fn new() -> Result<Self, GenerationExhausted> {
+    pub(crate) fn new() -> Self {
         Self::with_code_epoch(1)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn with_initial_code_epoch(initial: u64) -> Result<Self, GenerationExhausted> {
-        Self::with_code_epoch(initial)
-    }
-
-    fn with_code_epoch(initial: u64) -> Result<Self, GenerationExhausted> {
-        let nonce = issue_domain_nonce()?;
-        Ok(Self(Arc::new(SoftDomain {
-            table: ServedTable::with_domain(nonce),
-            slots: [const { MemberSlot::new() }; SOFT_VCPU_MEMBERS],
-            terminal: TerminalLine(AtomicBool::new(false)),
-            code_epoch: CodeEpochLine(AtomicU64::new(initial)),
-            kicks: AtomicU64::new(0),
-        })))
+    pub(crate) fn with_code_epoch(initial: u64) -> Self {
+        let mut place = Arc::<SoftDomain<W>>::new_uninit();
+        let here = Arc::as_ptr(&place) as usize as u64;
+        let nonce = NonZeroU64::new(here).expect("an allocation isn't at 0");
+        Arc::get_mut(&mut place)
+            .expect("nobody else has it yet")
+            .write(SoftDomain {
+                // SAFETY: a table that lives has this address for itself. A completion doesn't outlive
+                // its machine, which has no other table.
+                table: ServedTable::with_domain(unsafe { DomainNonce::from_issued(nonce) }),
+                slots: [const { MemberSlot::new() }; SOFT_VCPU_MEMBERS],
+                terminal: TerminalLine(AtomicBool::new(false)),
+                code_epoch: CodeEpochLine(AtomicU64::new(initial)),
+                kicks: AtomicU64::new(0),
+            });
+        // SAFETY: it was written just now.
+        Self(unsafe { place.assume_init() })
     }
 
     pub(crate) fn nonce(&self) -> core::num::NonZeroU64 {
         self.table().domain().get()
     }
 
-    pub(crate) fn same_domain(&self, other: &Self) -> bool {
+    pub fn same_domain(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
@@ -248,7 +246,7 @@ where
     const SCOPE: InvalidationScope = InvalidationScope::PerCpu;
 
     fn kick(&self, cpu: CpuId) {
-        if let Some(slot) = usize::try_from(cpu.raw())
+        if let Some(slot) = usize::try_from(cpu.0)
             .ok()
             .and_then(|index| self.slots.get(index))
         {
@@ -338,7 +336,7 @@ impl<W: ServedWord> SoftVcpuSeat<W> {
         tlb: &mut SoftTlb,
     ) -> Result<Self, SoftSeatError> {
         for index in 0..SOFT_VCPU_MEMBERS {
-            let cpu = CpuId::new(index as u32);
+            let cpu = CpuId(index as u32);
             let mut venue = domain.venue(Some(&mut *tlb), no_relax as NoRelax);
             match MemberSeat::claim(domain.clone(), cpu, &mut venue) {
                 Ok(seat) => {
@@ -376,7 +374,7 @@ impl<W: ServedWord> SoftVcpuSeat<W> {
     }
 
     fn slot(&self) -> &MemberSlot {
-        &self.domain.0.slots[self.seat.cpu().raw() as usize]
+        &self.domain.0.slots[self.seat.cpu().0 as usize]
     }
 
     /// Number of times this seat transitioned from parked to running.
@@ -508,9 +506,9 @@ impl<W: ServedWord> Drop for SoftVcpuSeat<W> {
 /// that could be swapped with another instance.
 ///
 /// ```compile_fail
-/// use carrick_softmmu::{ExtentTable, SoftTlb};
+/// use carrick_soft::{ExtentTable, SoftTlb};
 ///
-/// let table = ExtentTable::new().unwrap();
+/// let table = ExtentTable::new();
 /// let mut vcpu = table.register_vcpu(SoftTlb::new()).unwrap();
 /// let mut decoy = SoftTlb::new();
 /// let mut run = vcpu.run();
@@ -616,26 +614,6 @@ impl SoftVcpu<AtomicU64> {
         Ok(admitted.probe(va, access_len, access, mode))
     }
 
-    /// Probe this vCPU's [`SoftTlb`] or walk `va` through `walker` and
-    /// `memory` on a miss, admitting a parked CPU for the lookup and refusing
-    /// a foreign or terminal inventory.
-    #[allow(clippy::too_many_arguments)]
-    pub fn probe_or_walk_outcome<M: crate::walker::SoftMmuMemory>(
-        &mut self,
-        walker: &mut crate::walker::SoftWalker,
-        memory: &mut M,
-        root: crate::domains::RootGpa,
-        va: crate::domains::GuestVa,
-        access_len: usize,
-        access: crate::domains::Access,
-        mode: crate::domains::CpuAccessMode,
-    ) -> Result<crate::walker::AccessOutcome, crate::domains::SoftTranslationError> {
-        let mut admitted = memory
-            .with_extents(|extents| self.admit(extents))
-            .map_err(|error| crate::domains::SoftTranslationError::Admission { va, error })?;
-        admitted.probe_or_walk_outcome(walker, memory, root, va, access_len, access, mode)
-    }
-
     /// This vCPU as the requester of a retirement it issues itself.
     pub fn requester(&mut self) -> SoftRequester<'_> {
         // SAFETY: `self.seat` and `self.tlb` are the paired seat and TLB
@@ -694,23 +672,6 @@ impl<'s> RunningSeat<'s, AtomicU64> {
         self.vcpu.probe(extents, va, access_len, access, mode)
     }
 
-    /// Probe this running vCPU's [`SoftTlb`] or walk `va` through `walker` and
-    /// `memory` on a miss.
-    #[allow(clippy::too_many_arguments)]
-    pub fn probe_or_walk_outcome<M: crate::walker::SoftMmuMemory>(
-        &mut self,
-        walker: &mut crate::walker::SoftWalker,
-        memory: &mut M,
-        root: crate::domains::RootGpa,
-        va: crate::domains::GuestVa,
-        access_len: usize,
-        access: crate::domains::Access,
-        mode: crate::domains::CpuAccessMode,
-    ) -> Result<crate::walker::AccessOutcome, crate::domains::SoftTranslationError> {
-        self.vcpu
-            .probe_or_walk_outcome(walker, memory, root, va, access_len, access, mode)
-    }
-
     /// This running CPU as the requester of a retirement it issues itself.
     pub fn requester(&mut self) -> SoftRequester<'_> {
         // SAFETY: `self.vcpu.seat` and `self.vcpu.tlb` are the paired seat
@@ -741,6 +702,19 @@ impl<W: ServedWord> SeatAdmission<'_, W> {
         &self.vcpu.tlb
     }
 
+    /// The admitted cache, for a walk that fills it. `None` if the domain became terminal.
+    ///
+    /// # Safety
+    /// The caller leaves this very [`SoftTlb`] in its place, and fills it only from the memory that
+    /// this seat belongs to.
+    pub unsafe fn tlb_mut(&mut self) -> Option<&mut SoftTlb> {
+        if self.vcpu.seat.domain.is_terminal() {
+            self.vcpu.seat.park();
+            return None;
+        }
+        Some(&mut self.vcpu.tlb)
+    }
+
     #[cfg(test)]
     pub(crate) fn tlb_mut_for_test(&mut self) -> &mut SoftTlb {
         &mut self.vcpu.tlb
@@ -760,48 +734,6 @@ impl<W: ServedWord> SeatAdmission<'_, W> {
             return None;
         }
         self.vcpu.tlb.probe(va, access_len, access, mode)
-    }
-}
-
-impl SeatAdmission<'_, AtomicU64> {
-    /// Probe the admitted [`SoftTlb`] or walk `va` through `walker` and
-    /// `memory` on a miss, verifying that `memory` belongs to this seat's
-    /// non-terminal inventory.
-    #[allow(clippy::too_many_arguments)]
-    pub fn probe_or_walk_outcome<M: crate::walker::SoftMmuMemory>(
-        &mut self,
-        walker: &mut crate::walker::SoftWalker,
-        memory: &mut M,
-        root: crate::domains::RootGpa,
-        va: crate::domains::GuestVa,
-        access_len: usize,
-        access: crate::domains::Access,
-        mode: crate::domains::CpuAccessMode,
-    ) -> Result<crate::walker::AccessOutcome, crate::domains::SoftTranslationError> {
-        if !memory.with_extents(|extents| extents.is_member(&self.vcpu.seat)) {
-            return Err(crate::domains::SoftTranslationError::Admission {
-                va,
-                error: SoftAdmitError::ForeignInventory,
-            });
-        }
-        if self.vcpu.seat.domain.is_terminal()
-            || memory.with_extents(|extents| extents.is_terminal())
-        {
-            self.vcpu.seat.park();
-            return Err(crate::domains::SoftTranslationError::Admission {
-                va,
-                error: SoftAdmitError::Terminal,
-            });
-        }
-        walker.probe_or_walk_outcome(
-            memory,
-            &mut self.vcpu.tlb,
-            root,
-            va,
-            access_len,
-            access,
-            mode,
-        )
     }
 }
 
@@ -914,7 +846,7 @@ impl PendingRetirement {
                 if self.waits_on_current_thread(&domain, Some(seat.cpu())) {
                     return Err((self, RetirementWaitError::SelfWait));
                 }
-                let exit = &domain.0.slots[seat.cpu().raw() as usize].exit;
+                let exit = &domain.0.slots[seat.cpu().0 as usize].exit;
                 exit.store(false, Ordering::SeqCst);
                 let mut venue = domain.venue(Some(tlb), || {
                     let res = relax();
@@ -954,7 +886,7 @@ impl PendingRetirement {
         let token = current_thread_token();
         token != 0
             && domain.0.slots.iter().enumerate().any(|(index, slot)| {
-                let cpu = CpuId::new(index as u32);
+                let cpu = CpuId(index as u32);
                 requester_cpu != Some(cpu)
                     && self.pending.still_owes(cpu)
                     && slot.runner.load(Ordering::Relaxed) == token
@@ -969,7 +901,7 @@ pub(crate) fn commit_domain(
     kind: InvalidationKind,
     requester: Option<SoftRequester<'_>>,
 ) -> Result<PendingRetirement, CommitRefused> {
-    use carrick_core::mm::retirement::invalidation::{CommitError, stage_domain};
+    use crate::invalidation::{CommitError, stage_domain};
     let staged = stage_domain::<_, SOFT_VCPU_MEMBERS, AtomicU64, RootGpa>(domain.clone(), kind);
     let result = match requester {
         Some(SoftRequester { seat, tlb }) => {
@@ -998,5 +930,4 @@ pub(crate) enum CommitRefused {
 }
 
 #[cfg(test)]
-#[path = "../test-support/retirement_unit.rs"]
 mod tests;

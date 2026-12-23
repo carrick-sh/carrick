@@ -1,16 +1,9 @@
 //! VM-free witnesses for the invalidation domain (#681 slice 1a).
 use super::*;
-use crate::mm::retirement::{AddressResidency, ResidencyError, ResidencyState, ResidencyVenue};
 use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
-use carrick_conformance_contract::{
-    Completeness, ContractId, ContractObservation, ContractRegistry, ExecutionLayer,
-    SemanticAssertion, WorkMetric, WorkSnapshot, evaluate,
-};
-use carrick_guest_arch::{ContextGeneration, MmGeneration};
 use core::cell::{Cell, RefCell, RefMut};
-use core::num::NonZeroU64;
 use core::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -43,7 +36,10 @@ fn ctx(key: (u64, u64)) -> AddressContext<Tag> {
 }
 
 fn domain() -> DomainNonce {
-    issue_domain_nonce().expect("fresh domain nonce")
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let raw = nz(NEXT.fetch_add(1, Ordering::Relaxed));
+    // SAFETY: each number is given out once.
+    unsafe { DomainNonce::from_issued(raw) }
 }
 
 fn table3() -> ServedTable<3> {
@@ -86,7 +82,7 @@ unsafe impl InvalidationVenue for RecordingVenue {
     type Error = VenueError;
     const SCOPE: InvalidationScope = InvalidationScope::PerCpu;
     fn kick(&self, cpu: CpuId) {
-        self.kicked.set(self.kicked.get() | (1 << cpu.raw()));
+        self.kicked.set(self.kicked.get() | (1 << cpu.0));
     }
     fn invalidate_local(
         &mut self,
@@ -112,7 +108,7 @@ unsafe impl InvalidationVenue for RecordingVenue {
 const CLAIM_FLUSHES: usize = INVALIDATION_KINDS;
 
 fn cpu(raw: u32) -> CpuId {
-    CpuId::new(raw)
+    CpuId(raw)
 }
 
 fn seat<'t, const N: usize>(
@@ -565,12 +561,9 @@ fn all_members<const N: usize>(table: &ServedTable<N, CountingWord>) -> Work {
     work
 }
 
-/// The contract descriptor's fixture identity for these VM-free witnesses.
-const FIXTURE: &str = "carrick-core::mm::retirement::invalidation::tests";
-
 /// One steady-state measurement on a table of `N` members, every member
-/// seated in the same context with its debt served.
-fn steady_state_work<const N: usize>() -> ContractObservation {
+/// seated in the same context with its debt served. Returns how many RMWs it took.
+fn steady_state_work<const N: usize>() -> u64 {
     let table = ServedTable::<N, CountingWord>::with_domain(domain());
     let mut venues: Vec<RecordingVenue> = (0..N).map(|_| RecordingVenue::new()).collect();
     let mut seats: Vec<MemberSeat<&ServedTable<N, CountingWord>, N, CountingWord>> = venues
@@ -612,46 +605,20 @@ fn steady_state_work<const N: usize>() -> ContractObservation {
     assert_eq!(all.stores, table_before.stores);
     assert_eq!(venues[0].invalidations, flushes_before);
 
-    let mut work = WorkSnapshot::new();
-    work.insert(
-        WorkMetric::InvalidationSteadyStateRmws,
-        all.rmws - table_before.rmws,
-    )
-    .expect("metric recorded once");
-    ContractObservation {
-        contract_id: ContractId::new("kernel.mm.invalidation-domain").expect("contract id"),
-        layer: ExecutionLayer::VmFree,
-        implementation_revision: "invalidation-domain-1a".into(),
-        fixture_identity: FIXTURE.into(),
-        scale: N as u64,
-        semantic_assertions: alloc::vec![SemanticAssertion::pass(
-            "steady_state_check_reads_only_own_owed_and_served",
-        )],
-        work: Some(work),
-        timing: None,
-        completeness: Completeness::Complete,
-    }
+    all.rmws - table_before.rmws
 }
 
+/// It runs on every way out of translated code.
 #[test]
 fn steady_state_check_is_own_line_loads_with_zero_rmws() {
-    let observations = [
-        steady_state_work::<1>(),
-        steady_state_work::<2>(),
-        steady_state_work::<3>(),
-    ];
-    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(std::path::Path::parent)
-        .expect("workspace root");
-    let registry = ContractRegistry::load(repo_root).expect("contract registry");
-    evaluate(
-        registry
-            .require("kernel.mm.invalidation-domain")
-            .expect("contract"),
-        &observations,
-    )
-    .expect("structural budget holds");
+    assert_eq!(
+        [
+            steady_state_work::<1>(),
+            steady_state_work::<2>(),
+            steady_state_work::<3>(),
+        ],
+        [0; 3]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -867,21 +834,6 @@ fn reclaim_releases_only_the_exact_completion() {
     let first = first.try_complete().expect("no member counted");
     assert_eq!(queue.drain_ready(&first), Vec::from(["frame-a"]));
     assert!(queue.is_empty());
-}
-
-#[test]
-fn domain_nonces_are_unique_and_the_counter_refuses_at_max() {
-    assert_ne!(domain(), domain());
-    let counter = AtomicU64::new(u64::MAX - 1);
-    let last = super::issue_domain_nonce_with(&counter).expect("last nonce");
-    assert_eq!(last.get().get(), u64::MAX - 1);
-    for _ in 0..2 {
-        assert_eq!(
-            super::issue_domain_nonce_with(&counter),
-            Err(GenerationExhausted)
-        );
-        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
-    }
 }
 
 // ---------------------------------------------------------------------------

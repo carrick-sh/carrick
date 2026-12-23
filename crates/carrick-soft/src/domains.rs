@@ -1,18 +1,60 @@
-//! Typed address, privilege, and fault domains for the software MMU.
+//! Typed addresses and privileges for the software MMU.
 
-pub use carrick_guest_arch::{FrameGpa, GuestVa, RootGpa, UserVa};
-pub use carrick_mmu_core::stage1::{LeafSpan, Stage1Leaf, Stage1Walker, WalkError};
-pub use carrick_mmu_core::x86::descriptor_txn::{
-    ACCESSED, ADDRESS, Access, COW, DEFAULT_MAX_PHY_ADDR, DIRTY, DescriptorRefusal, FaultClass,
-    HUGE, HardwareFaultClass, HardwareWalkConfig, HardwareWalkContext, HardwareWalker, LeafSize,
-    LiveDescriptorWords, MAX_AD_CAS_RETRIES, MAX_MAX_PHY_ADDR, MAY_EXEC, MAY_WRITE,
-    MIN_MAX_PHY_ADDR, NX, PAGE, PAT_LARGE, PREPARED, PRESENT, PRIVATE, RETIRED, TranslatedLeaf,
-    USER, WRITE, has_hardware_reserved_bits_when_present, reserved_phyaddr_mask,
-    translate_leaf_hardware,
-};
+use crate::tables::Stage1Leaf;
+
+pub use crate::tables::LeafAccess as Access;
+
+macro_rules! address {
+    ($($(#[$about:meta])* $name:ident($raw:ty),)+) => { $(
+        $(#[$about])*
+        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+        #[repr(transparent)]
+        pub struct $name($raw);
+        impl $name {
+            pub const fn new(raw: $raw) -> Self {
+                Self(raw)
+            }
+            pub const fn raw(self) -> $raw {
+                self.0
+            }
+        }
+    )+ };
+}
+address! {
+    /// An address as the guest's code uses it.
+    GuestVa(u64),
+    /// Where a page of the guest's memory begins, as its page tables say it.
+    FrameGpa(u64),
+    /// Where that is in this process.
+    HostVa(usize),
+}
+impl GuestVa {
+    pub const fn checked_add(self, offset: u64) -> Option<Self> {
+        match self.0.checked_add(offset) {
+            Some(next) => Some(Self(next)),
+            None => None,
+        }
+    }
+}
+
+/// The first page of a set of page tables.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct RootGpa(FrameGpa);
+impl RootGpa {
+    pub const fn page_aligned(address: FrameGpa) -> Option<Self> {
+        if address.raw() & 0xfff == 0 {
+            Some(Self(address))
+        } else {
+            None
+        }
+    }
+    pub const fn address(self) -> FrameGpa {
+        self.0
+    }
+}
 
 pub const PAGE_SHIFT_4K: u32 = 12;
-pub const PAGE_SIZE_4K: u64 = PAGE;
+pub const PAGE_SIZE_4K: u64 = 4096;
 pub const PAGE_OFFSET_MASK_4K: u64 = PAGE_SIZE_4K - 1;
 pub const PAGE_BASE_MASK_4K: u64 = !PAGE_OFFSET_MASK_4K;
 
@@ -223,168 +265,5 @@ impl CpuAccessMode {
     pub const fn with_stack_access(mut self, stack_access: bool) -> Self {
         self.stack_access = stack_access;
         self
-    }
-}
-
-/// Hardware `#PF` error-code bitmask delivered on x86 page faults (Intel SDM Vol. 3A §4.7).
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct PageFaultErrorCode(u32);
-
-impl PageFaultErrorCode {
-    pub const PRESENT: u32 = 1 << 0;
-    pub const WRITE: u32 = 1 << 1;
-    pub const USER: u32 = 1 << 2;
-    pub const RESERVED_WRITE: u32 = 1 << 3;
-    pub const INSTRUCTION_FETCH: u32 = 1 << 4;
-
-    pub const fn from_bits(bits: u32) -> Self {
-        Self(bits)
-    }
-    pub const fn for_page_fault(
-        class: PageFaultClass,
-        access: Access,
-        mode: CpuAccessMode,
-    ) -> Self {
-        let mut bits = match class {
-            PageFaultClass::NotPresent => 0,
-            PageFaultClass::ReservedBit => Self::PRESENT | Self::RESERVED_WRITE,
-            _ => Self::PRESENT,
-        };
-        if matches!(access, Access::Write) {
-            bits |= Self::WRITE;
-        }
-        if mode.cpl.is_user() {
-            bits |= Self::USER;
-        }
-        if matches!(access, Access::Execute) && (mode.efer_nxe || mode.cr4_smep) {
-            bits |= Self::INSTRUCTION_FETCH;
-        }
-        Self(bits)
-    }
-    pub const fn bits(self) -> u32 {
-        self.0
-    }
-    pub const fn bits_u64(self) -> u64 {
-        self.0 as u64
-    }
-    pub const fn present(self) -> bool {
-        self.0 & Self::PRESENT != 0
-    }
-    pub const fn write(self) -> bool {
-        self.0 & Self::WRITE != 0
-    }
-    pub const fn user(self) -> bool {
-        self.0 & Self::USER != 0
-    }
-    pub const fn reserved_bit(self) -> bool {
-        self.0 & Self::RESERVED_WRITE != 0
-    }
-    pub const fn instruction_fetch(self) -> bool {
-        self.0 & Self::INSTRUCTION_FETCH != 0
-    }
-}
-
-/// Architectural `#PF` (IDT vector 14) classification (excludes non-canonical `#GP`/`#SS` and MMIO).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PageFaultClass {
-    NotPresent,
-    Protection,
-    NxProtection,
-    SmapProtection,
-    SmepProtection,
-    ReservedBit,
-    CowWrite,
-}
-
-pub type SoftFaultClass = PageFaultClass;
-
-/// Architectural `#PF` (IDT vector 14) exception record.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PageFaultInfo {
-    pub va: GuestVa,
-    pub access: Access,
-    pub mode: CpuAccessMode,
-    pub class: PageFaultClass,
-    pub error_code: PageFaultErrorCode,
-    pub leaf: Option<TranslatedLeaf>,
-}
-
-impl PageFaultInfo {
-    pub(crate) const fn new(
-        va: GuestVa,
-        access: Access,
-        mode: CpuAccessMode,
-        class: PageFaultClass,
-        leaf: Option<TranslatedLeaf>,
-    ) -> Self {
-        Self {
-            va,
-            access,
-            mode,
-            class,
-            error_code: PageFaultErrorCode::for_page_fault(class, access, mode),
-            leaf,
-        }
-    }
-}
-
-/// Architectural x86 CPU exception raised by linear memory translation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SoftCpuException {
-    PageFault(PageFaultInfo),
-    GeneralProtection0 { va: GuestVa, access: Access },
-    StackSegment0 { va: GuestVa, access: Access },
-}
-
-/// Typed slow-path error returned when [`crate::walker::SoftWalker`] stops without resolving RAM or MMIO.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SoftTranslationError {
-    CpuException(SoftCpuException),
-    DescriptorLoad {
-        va: GuestVa,
-        refusal: DescriptorRefusal,
-    },
-    AdCasRetryExhausted {
-        va: GuestVa,
-        retries: usize,
-    },
-    UnauthenticatedExtent {
-        va: GuestVa,
-        stage1_gpa: Stage1Gpa,
-        expected_generation: Option<OwnerGeneration>,
-        leaf: TranslatedLeaf,
-    },
-    Placement {
-        va: GuestVa,
-        frame_gpa: AuthenticatedGpa,
-        error: crate::placement::PlacementError,
-    },
-    /// A write to a code page could not advance the frame's code generation
-    /// (exhausted); the write is refused rather than saturating.
-    CodeGenerationExhausted {
-        va: GuestVa,
-        frame_gpa: AuthenticatedGpa,
-    },
-    /// The soft vCPU was refused admission to the memory's inventory (foreign
-    /// domain or terminal inventory).
-    Admission {
-        va: GuestVa,
-        error: crate::retirement::SoftAdmitError,
-    },
-}
-
-impl SoftTranslationError {
-    pub const fn as_page_fault(&self) -> Option<&PageFaultInfo> {
-        match self {
-            Self::CpuException(SoftCpuException::PageFault(pf)) => Some(pf),
-            _ => None,
-        }
-    }
-    pub const fn as_cpu_exception(&self) -> Option<&SoftCpuException> {
-        match self {
-            Self::CpuException(exc) => Some(exc),
-            _ => None,
-        }
     }
 }

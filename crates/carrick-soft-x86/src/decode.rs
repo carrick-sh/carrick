@@ -1,4 +1,4 @@
-//! x86_64 instruction decoder and classifier for `carrick-softcpu-x86`.
+//! x86_64 instruction decoder and classifier for `carrick-soft-x86`.
 
 use iced_x86::{
     Code, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,

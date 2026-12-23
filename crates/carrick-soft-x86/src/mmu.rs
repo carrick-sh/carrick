@@ -1,23 +1,23 @@
-//! Soft-MMU binding and frame-keyed code-page invalidation for `carrick-softcpu-x86`.
+//! Soft-MMU binding and frame-keyed code-page invalidation for `carrick-soft-x86`.
 //!
-//! `carrick-softcpu-x86` consumes [`carrick_softmmu::SoftMmuMemory`], [`carrick_softmmu::SoftWalker`],
-//! and [`carrick_softmmu::SoftTlb`] directly (one memory trait, one TLB, no test double in the lib).
+//! `carrick-soft-x86` consumes [`carrick_soft::SoftMmuMemory`], [`carrick_soft::SoftWalker`],
+//! and [`carrick_soft::SoftTlb`] directly (one memory trait, one TLB, no test double in the lib).
 //!
 //! Host memory requires an explicit unsafe commitment, including through these re-exports.
 //! These witnesses run in the softcpu CI doctest gate.
 //!
 //! ```compile_fail,E0133
-//! use carrick_softcpu_x86::{LinearPlacement, MmioHoles};
+//! use carrick_soft_x86::{LinearPlacement, MmioHoles};
 //! let _ = LinearPlacement::new(0x1000, 4096, MmioHoles::empty());
 //! ```
 //!
 //! ```compile_fail,E0133
-//! use carrick_softcpu_x86::LinearPlacement;
+//! use carrick_soft_x86::LinearPlacement;
 //! let _ = LinearPlacement::with_x86_defaults(0x1000, 4096);
 //! ```
 //!
 //! ```compile_fail,E0200
-//! use carrick_softcpu_x86::{ExtentTable, LinearPlacement, SoftMmuMemory};
+//! use carrick_soft_x86::{ExtentTable, LinearPlacement, SoftMmuMemory};
 //! struct ArbitraryMemory;
 //! impl SoftMmuMemory for ArbitraryMemory {
 //!     fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R { unimplemented!() }
@@ -26,20 +26,22 @@
 //! }
 //! ```
 
-pub use carrick_softmmu::{
+pub use crate::tables::{
+    PageFaultErrorCode, PageFaultInfo, ResolvedAccess, ResolvedSpan, SoftCpuException,
+    SoftTranslationError, SoftWalker, WalkOutcome,
+};
+pub use carrick_soft::{
     Access as SoftAccessKind, Access, AuthenticatedDescriptorWords, AuthenticatedGpa, Cpl,
     CpuAccessMode, DescriptorRefusal, DomainCompletion, ExtentEditError, ExtentRecord, ExtentTable,
     FrameGpa, GuestVa, HostVa, InventoryTerminal, LinearPlacement, LiveDescriptorWords,
     LookupAdmission, MmioHoles, OwnerGeneration, PAGE_BASE_MASK_4K as SOFT_TLB_PAGE_MASK,
     PAGE_OFFSET_MASK_4K as SOFT_TLB_OFFSET_MASK, PAGE_SHIFT_4K as SOFT_TLB_PAGE_SHIFT,
-    PAGE_SIZE_4K as SOFT_TLB_PAGE_SIZE, PageFaultErrorCode, PageFaultInfo, PendingRetirement,
-    PlacementError, Reclaimed, ResolvedAccess, ResolvedSpan, RetiredIdentity, Retirement,
-    RetirementWaitError, RootGpa, RunningSeat, SOFT_TLB_BITS, SOFT_TLB_ENTRIES,
-    SOFT_TLB_INDEX_MASK, SoftAdmitError, SoftCpuException, SoftFaultClass, SoftMmuMemory,
-    SoftRequester, SoftSeatError, SoftTlb, SoftTlbEntry, SoftTlbPlane, SoftTlbStats,
-    SoftTranslationError, SoftVcpu, SoftVcpuSeat, SoftWalker, Stage1Gpa,
-    TLB_TAG_AC_BIT as SOFT_TLB_TAG_AC_BIT, TLB_TAG_CPL3_BIT as SOFT_TLB_TAG_CPL3_BIT,
-    TLB_TAG_INVALID as SOFT_TLB_INVALID_TAG, WalkOutcome,
+    PAGE_SIZE_4K as SOFT_TLB_PAGE_SIZE, PendingRetirement, PlacementError, Reclaimed,
+    RetiredIdentity, Retirement, RetirementWaitError, RootGpa, RunningSeat, SOFT_TLB_BITS,
+    SOFT_TLB_ENTRIES, SOFT_TLB_INDEX_MASK, SoftAdmitError, SoftMmuMemory, SoftRequester,
+    SoftSeatError, SoftTlb, SoftTlbEntry, SoftTlbPlane, SoftTlbStats, SoftVcpu, SoftVcpuSeat,
+    Stage1Gpa, TLB_TAG_AC_BIT as SOFT_TLB_TAG_AC_BIT, TLB_TAG_CPL3_BIT as SOFT_TLB_TAG_CPL3_BIT,
+    TLB_TAG_INVALID as SOFT_TLB_INVALID_TAG,
 };
 
 /// Hardware x86 `#PF` error-code bits.
@@ -56,7 +58,7 @@ pub const fn is_canonical_va(va: u64) -> bool {
     ((va as i64) << 16 >> 16) as u64 == va
 }
 
-/// Convert `(cpl, ac)` into [`carrick_softmmu::CpuAccessMode`].
+/// Convert `(cpl, ac)` into [`carrick_soft::CpuAccessMode`].
 #[inline]
 #[must_use]
 pub const fn cpu_access_mode(cpl: u8, ac: bool) -> CpuAccessMode {
@@ -240,7 +242,7 @@ fn walk_target_mode<M: SoftMmuMemory>(
     va: u64,
     kind: SoftAccessKind,
     mode: CpuAccessMode,
-) -> Result<(TranslatedTarget, Option<carrick_softmmu::AuthenticatedGpa>), SoftPageFault> {
+) -> Result<(TranslatedTarget, Option<carrick_soft::AuthenticatedGpa>), SoftPageFault> {
     let ctx = access.context_mut();
     let root = ctx.root_gpa().ok_or(SoftPageFault::new(va, 0))?;
     match ctx
@@ -337,7 +339,7 @@ pub(crate) fn translate_target_va_with_code_frame<M: SoftMmuMemory>(
     mem: &mut M,
     va: u64,
     kind: SoftAccessKind,
-) -> Result<(TranslatedTarget, Option<carrick_softmmu::AuthenticatedGpa>), SoftPageFault> {
+) -> Result<(TranslatedTarget, Option<carrick_soft::AuthenticatedGpa>), SoftPageFault> {
     let mut access = admit(ctx, mem, va)?;
     let mode = access.access_mode();
     probe_or_walk_target_mode_with_code_frame(&mut access, mem, va, kind, mode)
@@ -376,7 +378,7 @@ fn probe_or_walk_target_mode_with_code_frame<M: SoftMmuMemory>(
     va: u64,
     kind: SoftAccessKind,
     mode: CpuAccessMode,
-) -> Result<(TranslatedTarget, Option<carrick_softmmu::AuthenticatedGpa>), SoftPageFault> {
+) -> Result<(TranslatedTarget, Option<carrick_soft::AuthenticatedGpa>), SoftPageFault> {
     if let Some(host_addr) = access
         .context_mut()
         .tlb

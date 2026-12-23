@@ -1183,8 +1183,7 @@ mod tests {
             ),
         ];
         for (insn, written) in cases {
-            let mut ctx =
-                SoftCpuContext::new(&carrick_softmmu::ExtentTable::new().unwrap()).unwrap();
+            let mut ctx = SoftCpuContext::new(&carrick_soft::ExtentTable::new()).unwrap();
             ctx.legacy_features = (1 << 28) | (1 << 9) | (1 << 20);
             ctx.extended_features = 1 << 5;
             ctx.cr4 = (1 << 18) | (1 << 9);

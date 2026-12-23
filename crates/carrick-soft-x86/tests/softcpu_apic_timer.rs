@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use carrick_softcpu_x86::{
+use carrick_soft_x86::{
     ApicCluster, DescriptorTablePtr, ExtentRecord, ExtentTable, FrameGpa, GuestCpuidView,
     LAPIC_DEFAULT_PHYS_BASE, LAPIC_DFR_OFFSET, LAPIC_ESR_ILLEGAL_REG_ADDRESS, LAPIC_ESR_OFFSET,
     LAPIC_ESR_RECEIVE_ILLEGAL_VECTOR, LAPIC_ESR_SEND_ILLEGAL_VECTOR, LAPIC_ICR_DELIVERY_FIXED,
@@ -95,14 +95,14 @@ struct ApicTestMemory {
     _backing: Backing,
     placement: LinearPlacement,
     extents: ExtentTable,
-    code_frames: Vec<carrick_softcpu_x86::AuthenticatedGpa>,
+    code_frames: Vec<carrick_soft_x86::AuthenticatedGpa>,
     mmio: MmioHoles,
     next_gpa: u64,
 }
 
 impl ApicTestMemory {
     fn new() -> Self {
-        Self::with_extent_table(ExtentTable::new().unwrap())
+        Self::with_extent_table(ExtentTable::new())
     }
 
     fn with_extent_table(extents: ExtentTable) -> Self {
@@ -110,11 +110,11 @@ impl ApicTestMemory {
     }
 
     fn with_len(len: usize) -> Self {
-        Self::with_extent_table_and_len(ExtentTable::new().unwrap(), len)
+        Self::with_extent_table_and_len(ExtentTable::new(), len)
     }
 
     fn with_sparse_len(len: usize) -> Self {
-        let extents = ExtentTable::new().unwrap();
+        let extents = ExtentTable::new();
         let flags = {
             #[cfg(target_os = "linux")]
             {
@@ -292,9 +292,9 @@ unsafe impl SoftMmuMemory for ApicTestMemory {
     }
     fn mark_code_page_for(
         &mut self,
-        frame: carrick_softcpu_x86::AuthenticatedGpa,
-        requester: Option<carrick_softmmu::SoftRequester<'_>>,
-        tlbs: &mut [&mut carrick_softcpu_x86::SoftTlb],
+        frame: carrick_soft_x86::AuthenticatedGpa,
+        requester: Option<carrick_soft::SoftRequester<'_>>,
+        tlbs: &mut [&mut carrick_soft_x86::SoftTlb],
     ) -> u64 {
         if !self.code_frames.contains(&frame) {
             self.code_frames.push(frame);
@@ -477,7 +477,7 @@ fn local_apic_registers_tpr_cr8_ppr_eoi_esr_and_apic_base_relocation() {
     let pf_exit = cpu.step_block(&mut mem).unwrap();
     assert_eq!(
         pf_exit,
-        carrick_softcpu_x86::SoftCpuExit::Exception(X86Exception::page_fault(
+        carrick_soft_x86::SoftCpuExit::Exception(X86Exception::page_fault(
             CODE_VA + 2,
             PF_ERR_WRITE,
             relocated_base + u64::from(LAPIC_TPR_OFFSET),
@@ -694,7 +694,7 @@ fn tsc_deadline_and_initial_count_timers_with_injectable_clock_and_bounded_hlt()
     );
 
     let clock = Arc::new(ManualTscClock::new(1_000));
-    machine.set_clock(Arc::clone(&clock) as Arc<dyn carrick_softcpu_x86::TscClock>);
+    machine.set_clock(Arc::clone(&clock) as Arc<dyn carrick_soft_x86::TscClock>);
     machine.set_hlt_wait_timeout(Some(Duration::from_millis(500)));
 
     let scratch_va = DATA_VA + 0x800;
@@ -713,7 +713,7 @@ fn tsc_deadline_and_initial_count_timers_with_injectable_clock_and_bounded_hlt()
             LAPIC_LVT_TIMER_OFFSET,
             &(LAPIC_LVT_TIMER_MODE_TSC_DEADLINE | LAPIC_LVT_MASKED | 0xef).to_le_bytes(),
         );
-        let caps = carrick_softcpu_x86::MsrCapabilities::from_cpuid(
+        let caps = carrick_soft_x86::MsrCapabilities::from_cpuid(
             &GuestCpuidView::default()
                 .with_apic_id(0)
                 .with_tsc(carrick_x86::TscCrystalRatio::from_hz(1_000_000_000u64)),
@@ -934,7 +934,7 @@ fn two_vcpu_wake_and_ipi_fixture_on_softmachine() {
 fn hlt_deadline_wait_uses_clock_domain_after_guest_tsc_write() {
     #[derive(Debug)]
     struct RecordingClock(std::sync::Mutex<Option<u64>>);
-    impl carrick_softcpu_x86::TscClock for RecordingClock {
+    impl carrick_soft_x86::TscClock for RecordingClock {
         fn now_tsc(&self, _hz: u64) -> u64 {
             1_000
         }
@@ -942,7 +942,7 @@ fn hlt_deadline_wait_uses_clock_domain_after_guest_tsc_write() {
             &self,
             deadline: Option<u64>,
             _hz: u64,
-            _node: &carrick_softcpu_x86::ApicNode,
+            _node: &carrick_soft_x86::ApicNode,
             _bound: Duration,
             _ready: &dyn Fn() -> bool,
         ) -> bool {
@@ -960,7 +960,7 @@ fn hlt_deadline_wait_uses_clock_domain_after_guest_tsc_write() {
         LAPIC_LVT_TIMER_OFFSET,
         &(LAPIC_LVT_TIMER_MODE_TSC_DEADLINE | 0xef).to_le_bytes(),
     );
-    let caps = carrick_softcpu_x86::MsrCapabilities::from_cpuid(
+    let caps = carrick_soft_x86::MsrCapabilities::from_cpuid(
         &GuestCpuidView::default()
             .with_apic_id(0)
             .with_tsc(carrick_x86::TscCrystalRatio::from_hz(1_000_000_000)),
@@ -993,7 +993,7 @@ fn block_tsc_clock_counts_guest_work_and_wakes_hlt_at_the_deadline() {
         LAPIC_LVT_TIMER_OFFSET,
         &(LAPIC_LVT_TIMER_MODE_TSC_DEADLINE | 0xef).to_le_bytes(),
     );
-    let caps = carrick_softcpu_x86::MsrCapabilities::from_cpuid(
+    let caps = carrick_soft_x86::MsrCapabilities::from_cpuid(
         &GuestCpuidView::default()
             .with_tsc(carrick_x86::TscCrystalRatio::from_hz(1_000_000_000u64)),
     );
@@ -1115,7 +1115,7 @@ fn lowest_priority_ipi_selects_one_enabled_destination() {
     first.write_reg32(
         LAPIC_ICR_LOW_OFFSET,
         LAPIC_ICR_SHORTHAND_ALL_INCLUDING_SELF
-            | carrick_softcpu_x86::LAPIC_ICR_DELIVERY_LOWEST_PRIORITY
+            | carrick_soft_x86::LAPIC_ICR_DELIVERY_LOWEST_PRIORITY
             | 0x51,
         0,
         &mut deadline,
@@ -1138,7 +1138,7 @@ fn assert_wide_apic_gp_at(code: &[u8], address: u64) {
     let (mut cpu, mut mem) = machine.into_parts();
     assert_eq!(
         cpu.step_block(&mut mem).unwrap(),
-        carrick_softcpu_x86::SoftCpuExit::Exception(X86Exception::general_protection(CODE_VA, 0)),
+        carrick_soft_x86::SoftCpuExit::Exception(X86Exception::general_protection(CODE_VA, 0)),
     );
 }
 
@@ -1191,7 +1191,7 @@ fn deadline_written_at_reset_is_ignored() {
     let (mut cpu, mut mem) = machine.into_parts();
     cpu.step_block(&mut mem).unwrap();
     let ctx = cpu.context_mut();
-    let caps = carrick_softcpu_x86::MsrCapabilities::from_cpuid(
+    let caps = carrick_soft_x86::MsrCapabilities::from_cpuid(
         &GuestCpuidView::default()
             .with_apic_id(0)
             .with_tsc(carrick_x86::TscCrystalRatio::from_hz(1_000_000_000)),
@@ -1209,7 +1209,7 @@ fn deadline_written_at_reset_is_ignored() {
 
 #[test]
 fn deadline_passed_before_enrolment_returns_without_parking() {
-    use carrick_softcpu_x86::TscClock;
+    use carrick_soft_x86::TscClock;
     let clock = ManualTscClock::new(10_000);
     let lapic = LocalApic::new(0);
     assert!(clock.wait_until(
@@ -1370,7 +1370,7 @@ impl CountingTscClock {
     }
 }
 
-impl carrick_softcpu_x86::TscClock for CountingTscClock {
+impl carrick_soft_x86::TscClock for CountingTscClock {
     fn now_tsc(&self, _tsc_hz: u64) -> u64 {
         self.reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1381,7 +1381,7 @@ impl carrick_softcpu_x86::TscClock for CountingTscClock {
         &self,
         _deadline_tsc: Option<u64>,
         _tsc_hz: u64,
-        _node: &carrick_softcpu_x86::ApicNode,
+        _node: &carrick_soft_x86::ApicNode,
         _max_wait: Duration,
         ready: &dyn Fn() -> bool,
     ) -> bool {
@@ -1464,7 +1464,7 @@ fn hotpath_disarmed_apic_timer_skips_clock_read_and_armed_polls_once_per_block()
 
 struct CountingExtentsMemory {
     inner: ApicTestMemory,
-    domain: carrick_softmmu::SoftDomainHandle,
+    domain: carrick_soft::SoftDomainHandle,
     extents_reads: std::sync::atomic::AtomicU64,
 }
 
@@ -1480,7 +1480,7 @@ unsafe impl SoftMmuMemory for CountingExtentsMemory {
     fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
         self.inner.with_extents_mut(f)
     }
-    fn is_seat_member(&self, seat: &carrick_softcpu_x86::SoftVcpuSeat) -> bool {
+    fn is_seat_member(&self, seat: &carrick_soft_x86::SoftVcpuSeat) -> bool {
         self.domain.is_member(seat)
     }
 }
@@ -1775,7 +1775,7 @@ fn hotpath_simd_block_swaps_guest_and_host_fp_at_every_gateway_crossing() {
 
 // ---- Direct block chaining (#3644): `RunningMachine::run_chain` ----
 
-use carrick_softmmu::block_cache::CHAIN_QUANTUM;
+use carrick_soft::block_cache::CHAIN_QUANTUM;
 
 /// [`spinning_machine`] with every block edge on the dispatcher (#3863): for
 /// the witnesses that observe the dispatcher's own successor links, or that
@@ -1898,13 +1898,13 @@ fn an_injected_interrupt_ends_a_chained_loop_and_is_delivered_next() {
 fn a_chained_loop_stops_at_its_budget_and_then_takes_the_timer() {
     let mut machine = spinning_machine();
     let clock = Arc::new(ManualTscClock::new(1_000));
-    machine.set_clock(Arc::clone(&clock) as Arc<dyn carrick_softcpu_x86::TscClock>);
+    machine.set_clock(Arc::clone(&clock) as Arc<dyn carrick_soft_x86::TscClock>);
     let ctx = machine.context_mut();
     ctx.lapic_mmio_write(
         LAPIC_LVT_TIMER_OFFSET,
         &(LAPIC_LVT_TIMER_MODE_TSC_DEADLINE | 0xef).to_le_bytes(),
     );
-    let caps = carrick_softcpu_x86::MsrCapabilities::from_cpuid(
+    let caps = carrick_soft_x86::MsrCapabilities::from_cpuid(
         &GuestCpuidView::default()
             .with_tsc(carrick_x86::TscCrystalRatio::from_hz(1_000_000_000u64)),
     );
@@ -1949,13 +1949,13 @@ fn a_chained_loop_stops_at_its_budget_and_then_takes_the_timer() {
 fn a_request_held_back_by_if_does_not_end_a_chained_loop() {
     let mut machine = spinning_machine();
     let clock = Arc::new(ManualTscClock::new(1_000));
-    machine.set_clock(Arc::clone(&clock) as Arc<dyn carrick_softcpu_x86::TscClock>);
+    machine.set_clock(Arc::clone(&clock) as Arc<dyn carrick_soft_x86::TscClock>);
     let ctx = machine.context_mut();
     ctx.lapic_mmio_write(
         LAPIC_LVT_TIMER_OFFSET,
         &(LAPIC_LVT_TIMER_MODE_TSC_DEADLINE | 0xef).to_le_bytes(),
     );
-    let caps = carrick_softcpu_x86::MsrCapabilities::from_cpuid(
+    let caps = carrick_soft_x86::MsrCapabilities::from_cpuid(
         &GuestCpuidView::default()
             .with_tsc(carrick_x86::TscCrystalRatio::from_hz(1_000_000_000u64)),
     );
@@ -2442,15 +2442,15 @@ fn evaluate_block_clock(scale: u64, held_blocks: u64, quantum_writes: u64) {
     });
 }
 
-fn shared_floor_clock() -> Arc<carrick_softcpu_x86::MonotonicTscClock> {
-    Arc::new(carrick_softcpu_x86::MonotonicTscClock::with_block_floor(
+fn shared_floor_clock() -> Arc<carrick_soft_x86::MonotonicTscClock> {
+    Arc::new(carrick_soft_x86::MonotonicTscClock::with_block_floor(
         0,
         FLOOR_TICKS_PER_BLOCK,
     ))
 }
 
-fn published_tsc(clock: &carrick_softcpu_x86::MonotonicTscClock) -> u64 {
-    use carrick_softcpu_x86::TscClock as _;
+fn published_tsc(clock: &carrick_soft_x86::MonotonicTscClock) -> u64 {
+    use carrick_soft_x86::TscClock as _;
     clock.now_tsc(1_000_000_000)
 }
 
@@ -2471,7 +2471,7 @@ fn spin_then_rdtsc_loop(spin: usize) -> Vec<u8> {
 /// `SoftRunner::run` does, to its next `out 0x80`. Returns the guest's `RDTSC`
 /// value and the blocks the launches spent.
 fn guest_rdtsc_counted(
-    session: &mut carrick_softcpu_x86::RunningMachine<'_, ApicTestMemory>,
+    session: &mut carrick_soft_x86::RunningMachine<'_, ApicTestMemory>,
 ) -> (u64, u64) {
     let mut blocks = 0;
     loop {
@@ -2492,11 +2492,11 @@ fn guest_rdtsc_counted(
     )
 }
 
-fn guest_rdtsc(session: &mut carrick_softcpu_x86::RunningMachine<'_, ApicTestMemory>) -> u64 {
+fn guest_rdtsc(session: &mut carrick_soft_x86::RunningMachine<'_, ApicTestMemory>) -> u64 {
     guest_rdtsc_counted(session).0
 }
 
-fn step_blocks(session: &mut carrick_softcpu_x86::RunningMachine<'_, ApicTestMemory>, blocks: u64) {
+fn step_blocks(session: &mut carrick_soft_x86::RunningMachine<'_, ApicTestMemory>, blocks: u64) {
     for _ in 0..blocks {
         assert_eq!(session.step_with_kick(&|| false).unwrap(), None);
     }
@@ -2825,7 +2825,7 @@ fn timer_fires_on_unpublished_blocks_and_publishes_the_deadline() {
         LAPIC_LVT_TIMER_OFFSET,
         &(LAPIC_LVT_TIMER_MODE_TSC_DEADLINE | 0xef).to_le_bytes(),
     );
-    let caps = carrick_softcpu_x86::MsrCapabilities::from_cpuid(
+    let caps = carrick_soft_x86::MsrCapabilities::from_cpuid(
         &GuestCpuidView::default()
             .with_tsc(carrick_x86::TscCrystalRatio::from_hz(1_000_000_000u64)),
     );
@@ -2980,7 +2980,7 @@ const LAPIC_COUNTS_PER_BLOCK: u64 = LAPIC_FLOOR_TICKS_PER_BLOCK / 128;
 const LAPIC_DCR_DIVIDE_BY_128: u32 = 0b1010;
 
 fn lapic_floor_machine(code: &[u8]) -> SoftMachine<ApicTestMemory> {
-    let clock = Arc::new(carrick_softcpu_x86::MonotonicTscClock::with_block_floor(
+    let clock = Arc::new(carrick_soft_x86::MonotonicTscClock::with_block_floor(
         0,
         LAPIC_FLOOR_TICKS_PER_BLOCK,
     ));
@@ -3120,7 +3120,7 @@ fn ia32_tsc_write_does_not_gain_the_blocks_retired_before_it() {
 }
 
 /// A clock that only counts whole blocks and cannot answer a poll for blocks
-/// it has not been given ([`carrick_softcpu_x86::TscClock::peek_tsc`]'s default).
+/// it has not been given ([`carrick_soft_x86::TscClock::peek_tsc`]'s default).
 #[derive(Debug, Default)]
 struct BlockStepClock(std::sync::atomic::AtomicU64);
 
@@ -3128,7 +3128,7 @@ impl BlockStepClock {
     const TICKS_PER_BLOCK: u64 = 1_000;
 }
 
-impl carrick_softcpu_x86::TscClock for BlockStepClock {
+impl carrick_soft_x86::TscClock for BlockStepClock {
     fn now_tsc(&self, _tsc_hz: u64) -> u64 {
         self.0.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -3142,7 +3142,7 @@ impl carrick_softcpu_x86::TscClock for BlockStepClock {
         &self,
         _deadline_tsc: Option<u64>,
         _tsc_hz: u64,
-        _node: &carrick_softcpu_x86::ApicNode,
+        _node: &carrick_soft_x86::ApicNode,
         _max_wait: Duration,
         ready: &dyn Fn() -> bool,
     ) -> bool {
@@ -3157,7 +3157,7 @@ impl carrick_softcpu_x86::TscClock for BlockStepClock {
 fn timer_poll_publishes_to_a_clock_that_cannot_count_unpublished_blocks() {
     let clock = Arc::new(BlockStepClock::default());
     let (mut machine, _, _) = setup_apic_machine(0, &[0xeb, 0xfe]); // jmp self
-    machine.set_clock(Arc::clone(&clock) as Arc<dyn carrick_softcpu_x86::TscClock>);
+    machine.set_clock(Arc::clone(&clock) as Arc<dyn carrick_soft_x86::TscClock>);
     let ctx = machine.context_mut();
     // Interrupts off: the fired timer latches and the witness reads its count.
     ctx.rflags &= !(1 << 9);
@@ -3166,7 +3166,7 @@ fn timer_poll_publishes_to_a_clock_that_cannot_count_unpublished_blocks() {
         LAPIC_LVT_TIMER_OFFSET,
         &(LAPIC_LVT_TIMER_MODE_TSC_DEADLINE | 0xef).to_le_bytes(),
     );
-    let caps = carrick_softcpu_x86::MsrCapabilities::from_cpuid(
+    let caps = carrick_soft_x86::MsrCapabilities::from_cpuid(
         &GuestCpuidView::default()
             .with_tsc(carrick_x86::TscCrystalRatio::from_hz(1_000_000_000u64)),
     );
@@ -3203,7 +3203,7 @@ fn block_clock_throughput_report() {
     let budget = parts.next().unwrap_or(CHAIN_QUANTUM);
     // Keep the historical 100 ns floor so throughput remains comparable with
     // the #3703 measurements; production now uses one tick per block.
-    let clock = Arc::new(carrick_softcpu_x86::MonotonicTscClock::with_block_floor(
+    let clock = Arc::new(carrick_soft_x86::MonotonicTscClock::with_block_floor(
         0, 200,
     ));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3221,7 +3221,7 @@ fn block_clock_throughput_report() {
                     LAPIC_LVT_TIMER_OFFSET,
                     &(LAPIC_LVT_TIMER_MODE_TSC_DEADLINE | 0xef).to_le_bytes(),
                 );
-                let caps = carrick_softcpu_x86::MsrCapabilities::from_cpuid(
+                let caps = carrick_soft_x86::MsrCapabilities::from_cpuid(
                     &GuestCpuidView::default()
                         .with_tsc(carrick_x86::TscCrystalRatio::from_hz(2_000_000_000u64)),
                 );
@@ -3283,8 +3283,7 @@ fn a_hot_loop_chains_inside_translated_code() {
         assert_eq!(cpu.translation_count(), 1);
         if jit {
             assert!(
-                cpu.dispatch_count()
-                    <= 2 + CHAIN_QUANTUM / carrick_softcpu_x86::BLOCK_TSC_FOLD_BLOCKS,
+                cpu.dispatch_count() <= 2 + CHAIN_QUANTUM / carrick_soft_x86::BLOCK_TSC_FOLD_BLOCKS,
                 "{} dispatcher entries for {CHAIN_QUANTUM} blocks",
                 cpu.dispatch_count()
             );
@@ -3339,8 +3338,7 @@ fn a_direct_call_chains_to_its_callee_inside_translated_code() {
         assert_eq!(cpu.cflow_resolution_count(), 0, "jit={jit}");
         if jit {
             assert!(
-                cpu.dispatch_count()
-                    <= 3 + CHAIN_QUANTUM / carrick_softcpu_x86::BLOCK_TSC_FOLD_BLOCKS,
+                cpu.dispatch_count() <= 3 + CHAIN_QUANTUM / carrick_soft_x86::BLOCK_TSC_FOLD_BLOCKS,
                 "{} dispatcher entries for {CHAIN_QUANTUM} blocks",
                 cpu.dispatch_count()
             );
@@ -3418,7 +3416,7 @@ fn a_kick_after_the_look_ends_the_chain_at_the_next_edge() {
     assert_eq!((launch.blocks, launch.exit), (CHAIN_QUANTUM, None));
     assert!(
         machine.cpu().dispatch_count() - before
-            <= 2 + CHAIN_QUANTUM / carrick_softcpu_x86::BLOCK_TSC_FOLD_BLOCKS,
+            <= 2 + CHAIN_QUANTUM / carrick_soft_x86::BLOCK_TSC_FOLD_BLOCKS,
         "{} dispatcher entries after the kick was taken",
         machine.cpu().dispatch_count() - before
     );
@@ -3540,14 +3538,14 @@ fn translated_chains_publish_their_blocks_every_fold() {
             "the floor ({floor}) is ahead of {retired}"
         );
         assert!(
-            retired - floor < carrick_softcpu_x86::BLOCK_TSC_FOLD_BLOCKS,
+            retired - floor < carrick_soft_x86::BLOCK_TSC_FOLD_BLOCKS,
             "{} blocks held after a launch",
             retired - floor
         );
     }
     drop(session);
     assert!(
-        (1..=carrick_softcpu_x86::BLOCK_TSC_FOLD_BLOCKS).contains(&max_step),
+        (1..=carrick_soft_x86::BLOCK_TSC_FOLD_BLOCKS).contains(&max_step),
         "the floor moved {max_step} blocks at once"
     );
     assert!(machine.cpu().chained_block_count() > 3 * CHAIN_QUANTUM - 32);
@@ -3565,7 +3563,7 @@ fn translated_chains_publish_their_blocks_every_fold() {
 #[test]
 fn an_evicted_block_is_unlinked_from_its_predecessors() {
     const RING_VA: u64 = 0xffff_8000_0010_0000;
-    const BLOCKS: u64 = carrick_softcpu_x86::X86_RESIDENCY.blocks.get() as u64 * 9 / 16;
+    const BLOCKS: u64 = carrick_soft_x86::X86_RESIDENCY.blocks.get() as u64 * 9 / 16;
     const ROUNDS: u64 = 3;
     let mut code = Vec::new();
     for _ in 0..BLOCKS {
@@ -4485,7 +4483,7 @@ fn cflow_resolution_counters_split_returns_indirect_jumps_and_indirect_calls() {
 /// mode changes and stepping launches drop nothing.
 #[test]
 fn chain_work_counters_attribute_links_written_drops_by_cause_and_stepping() {
-    use carrick_softcpu_x86::slow_path::LinkDropCause;
+    use carrick_soft_x86::slow_path::LinkDropCause;
 
     let warm = |machine: &mut SoftMachine<ApicTestMemory>| {
         let before = machine.cpu().links_written_count();
@@ -4691,7 +4689,7 @@ fn setup_user_and_kernel_machine(
     let user_data_frame = machine.mem_mut().map_page(USER_DATA_VA, Perms::USER_RW);
     machine.mem_mut().write_gpa(isr_frame.raw(), isr_code);
 
-    let caps = carrick_softcpu_x86::MsrCapabilities::from_cpuid(&GuestCpuidView::default());
+    let caps = carrick_soft_x86::MsrCapabilities::from_cpuid(&GuestCpuidView::default());
     let ctx = machine.context_mut();
     ctx.gdtr = DescriptorTablePtr::new((gdt_bytes.len() - 1) as u16, DATA_VA);
     ctx.tr = SoftSegment {
@@ -4700,17 +4698,17 @@ fn setup_user_and_kernel_machine(
         limit: 0x67,
         ar: 0x008b,
     };
-    let efer = ctx.msrs().efer() | carrick_softcpu_x86::EFER_SCE;
-    ctx.write_msr(carrick_softcpu_x86::MSR_IA32_EFER, efer, caps)
+    let efer = ctx.msrs().efer() | carrick_soft_x86::EFER_SCE;
+    ctx.write_msr(carrick_soft_x86::MSR_IA32_EFER, efer, caps)
         .unwrap();
     // STAR[47:32] = 0x0008 (SYSCALL CS=0x08, SS=0x10),
     // STAR[63:48] = 0x0013 (SYSRETQ SS=0x1b, CS=0x23).
     let star = (0x0013u64 << 48) | (0x0008u64 << 32);
-    ctx.write_msr(carrick_softcpu_x86::MSR_IA32_STAR, star, caps)
+    ctx.write_msr(carrick_soft_x86::MSR_IA32_STAR, star, caps)
         .unwrap();
-    ctx.write_msr(carrick_softcpu_x86::MSR_IA32_LSTAR, CODE_VA, caps)
+    ctx.write_msr(carrick_soft_x86::MSR_IA32_LSTAR, CODE_VA, caps)
         .unwrap();
-    ctx.write_msr(carrick_softcpu_x86::MSR_IA32_FMASK, 1 << 9, caps)
+    ctx.write_msr(carrick_soft_x86::MSR_IA32_FMASK, 1 << 9, caps)
         .unwrap();
     ctx.cs = SoftSegment::user_code64(0x23);
     ctx.ss = SoftSegment::user_data(0x1b);
@@ -4760,7 +4758,7 @@ fn install_alt_root_sharing_code_va(
 /// code at `S` even though `P` shares the same physical frame.
 #[test]
 fn context_replacement_with_equal_counters_drops_links_by_identity() {
-    use carrick_softcpu_x86::slow_path::LinkDropCause;
+    use carrick_soft_x86::slow_path::LinkDropCause;
 
     const S_VA: u64 = CODE_VA + 0x1000;
     const OLD_VAL: u64 = 0x1111_2222_3333_4444;
@@ -5072,7 +5070,7 @@ fn warmed_direct_links_survive_syscall_timer_and_rf_exception() {
             setup_user_and_kernel_machine(&timer_user, &lstar_code, &timer_isr);
         machine.cpu_mut().set_jit_chaining(jit);
         let clock = Arc::new(ManualTscClock::new(0));
-        machine.set_clock(Arc::clone(&clock) as Arc<dyn carrick_softcpu_x86::TscClock>);
+        machine.set_clock(Arc::clone(&clock) as Arc<dyn carrick_soft_x86::TscClock>);
         machine.mem_mut().write_gpa(
             data_frame.raw() + 0x100 + u64::from(CHAIN_VECTOR) * 16,
             &idt_gate64(ISR_VA, 0x08, 0, 0, true, false),
@@ -5759,7 +5757,7 @@ fn stepping_launches_drop_link_and_follow_nothing_across_all_five_inputs() {
 /// link (`link_drops{code} == 1`), so running `P` executes the new code.
 #[test]
 fn generation_move_seen_by_stepping_launch_still_drops() {
-    use carrick_softcpu_x86::slow_path::LinkDropCause;
+    use carrick_soft_x86::slow_path::LinkDropCause;
 
     const S_VA: u64 = CODE_VA + 0x1000;
     const OLD_VAL: u64 = 0x1234_5678_9abc_def0;
@@ -5926,9 +5924,9 @@ fn mode_key_isolates_direct_links_across_cpl0_and_cpl3() {
             "jit={jit}: CPL3 must take fetch #PF at supervisor S, got {cpl3_exit:?}"
         );
         let expected_err = u64::from(
-            carrick_softcpu_x86::PF_ERR_PRESENT
-                | carrick_softcpu_x86::PF_ERR_USER
-                | carrick_softcpu_x86::PF_ERR_INSTR,
+            carrick_soft_x86::PF_ERR_PRESENT
+                | carrick_soft_x86::PF_ERR_USER
+                | carrick_soft_x86::PF_ERR_INSTR,
         );
         assert_eq!(machine.context().gpr[reg::R12], expected_err);
         assert_eq!(machine.context().gpr[reg::R13], S_VA);
@@ -6458,7 +6456,7 @@ fn invariant_s_step_bit_cannot_turn_on_inside_a_chained_launch() {
             if matches!(op, StepOp::Sti) {
                 ctx.lapic_mmio_write(LAPIC_SVR_OFFSET, &(LAPIC_SVR_ENABLE | 0xff).to_le_bytes());
                 // Clear any ISR bit left by pass 0 before injecting again on pass 1.
-                ctx.lapic_mmio_write(carrick_softcpu_x86::LAPIC_EOI_OFFSET, &0u32.to_le_bytes());
+                ctx.lapic_mmio_write(carrick_soft_x86::LAPIC_EOI_OFFSET, &0u32.to_le_bytes());
                 assert!(machine.apic_node().inject_interrupt(CHAIN_VECTOR));
                 if pass == 1 {
                     // `inject_interrupt` sets the APIC attention word, which forces
@@ -6517,7 +6515,7 @@ fn invariant_s_step_bit_cannot_turn_on_inside_a_chained_launch() {
                     Some(SoftMachineExit::UnhandledSensitive {
                         rip: b_va,
                         next_rip: c_va,
-                        op: carrick_softcpu_x86::SensitiveOp::Lmsw,
+                        op: carrick_soft_x86::SensitiveOp::Lmsw,
                     }),
                     "pass {pass}: LMSW must end the launch at the real UnhandledSensitive exit"
                 );
@@ -6644,7 +6642,7 @@ fn invariant_s_step_bit_cannot_turn_on_inside_a_chained_launch() {
 /// launches drops links with `LinkDropCause::Limits` and preserves exact output.
 #[test]
 fn limits_change_drops_links_and_attributes_limits_cause() {
-    use carrick_softcpu_x86::slow_path::LinkDropCause;
+    use carrick_soft_x86::slow_path::LinkDropCause;
 
     let mut machine = spinning_machine();
     let warm = |m: &mut SoftMachine<ApicTestMemory>| {
@@ -6685,7 +6683,7 @@ fn limits_change_drops_links_and_attributes_limits_cause() {
 /// `ExtentTable::new_near_code_epoch_saturation()` boundary.
 #[test]
 fn chaining_off_drops_once_and_stays_off_for_toggle_and_epoch_saturation() {
-    use carrick_softcpu_x86::slow_path::LinkDropCause;
+    use carrick_soft_x86::slow_path::LinkDropCause;
 
     // Part A: `set_jit_chaining(false)` between launches.
     let mut machine = spinning_machine();
@@ -6779,8 +6777,7 @@ fn chaining_off_drops_once_and_stays_off_for_toggle_and_epoch_saturation() {
     s_code.extend_from_slice(&back.to_le_bytes());
     s_code.extend_from_slice(&[0xe6, 0x80]);
 
-    let mut mem =
-        ApicTestMemory::with_extent_table(ExtentTable::new_near_code_epoch_saturation().unwrap());
+    let mut mem = ApicTestMemory::with_extent_table(ExtentTable::new_near_code_epoch_saturation());
     let code_frame = mem.map_page(CODE_VA, Perms::KERNEL_RX);
     mem.write_gpa(code_frame.raw(), &p_code);
     let data_frame = mem.map_page(DATA_VA, Perms::KERNEL_RW);
@@ -6926,8 +6923,8 @@ fn chaining_off_drops_once_and_stays_off_for_toggle_and_epoch_saturation() {
 /// `MOV CR4` admits `CR4.PCIDE = 1` per Intel SDM Vol. 3A §4.10.1.
 struct PcidCpuid(GuestCpuidView);
 
-impl carrick_softcpu_x86::CpuidAuthority for PcidCpuid {
-    fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_softcpu_x86::CpuidRegs {
+impl carrick_soft_x86::CpuidAuthority for PcidCpuid {
+    fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_soft_x86::CpuidRegs {
         let mut out = self.0.cpuid(leaf, subleaf);
         if leaf == 1 {
             out.ecx |= 1 << 17;
@@ -6947,7 +6944,7 @@ impl carrick_softcpu_x86::CpuidAuthority for PcidCpuid {
 /// links (`link_drops{tlb} >= 1`) and execute the new code.
 #[test]
 fn invlpg_data_page_drops_zero_links_while_code_page_invalidates() {
-    use carrick_softcpu_x86::slow_path::LinkDropCause;
+    use carrick_soft_x86::slow_path::LinkDropCause;
 
     const TARGET_VA: u64 = CODE_VA + 0x1000;
     const VAL_OLD: u64 = 0x1122_3344_5566_7788;
@@ -7097,7 +7094,7 @@ fn invlpg_data_page_drops_zero_links_while_code_page_invalidates() {
 /// PCID without disturbing the other PCID.
 #[test]
 fn pcid_noflush_cr3_switches_drop_zero_links_and_isolate_same_va() {
-    use carrick_softcpu_x86::slow_path::LinkDropCause;
+    use carrick_soft_x86::slow_path::LinkDropCause;
 
     const WORK_VA: u64 = CODE_VA + 0x1000;
     const CR4_PCIDE: u64 = 1 << 17;
@@ -7296,11 +7293,11 @@ fn pcid_noflush_cr3_switches_drop_zero_links_and_isolate_same_va() {
 ///    so neither runs stale code.
 #[test]
 fn smc_aliased_mapping_and_shared_code_invlpg_invalidate_across_pcids() {
-    use carrick_softcpu_x86::slow_path::LinkDropCause;
+    use carrick_soft_x86::slow_path::LinkDropCause;
 
     struct PcidCpuid(GuestCpuidView);
-    impl carrick_softcpu_x86::CpuidAuthority for PcidCpuid {
-        fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_softcpu_x86::CpuidRegs {
+    impl carrick_soft_x86::CpuidAuthority for PcidCpuid {
+        fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_soft_x86::CpuidRegs {
             let mut out = self.0.cpuid(leaf, subleaf);
             if leaf == 1 {
                 out.ecx |= 1 << 17;
@@ -7577,11 +7574,11 @@ fn smc_aliased_mapping_and_shared_code_invlpg_invalidate_across_pcids() {
 ///    `LinkDropCause::Identity` and preserves strict isolation across all 5 PCIDs.
 #[test]
 fn narrow_invlpg_handles_2mib_code_leaf_multipage_block_and_lru_pcid_eviction() {
-    use carrick_softcpu_x86::slow_path::LinkDropCause;
+    use carrick_soft_x86::slow_path::LinkDropCause;
 
     struct PcidCpuid(GuestCpuidView);
-    impl carrick_softcpu_x86::CpuidAuthority for PcidCpuid {
-        fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_softcpu_x86::CpuidRegs {
+    impl carrick_soft_x86::CpuidAuthority for PcidCpuid {
+        fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_soft_x86::CpuidRegs {
             let mut out = self.0.cpuid(leaf, subleaf);
             if leaf == 1 {
                 out.ecx |= 1 << 17;
@@ -7886,7 +7883,7 @@ fn narrow_invlpg_handles_2mib_code_leaf_multipage_block_and_lru_pcid_eviction() 
 /// a wrong 2 MiB (`21`) shift fails to invalidate.
 #[test]
 fn narrow_invlpg_invalidates_1gib_pdpt_code_leaf_from_distant_subpage() {
-    use carrick_softcpu_x86::slow_path::LinkDropCause;
+    use carrick_soft_x86::slow_path::LinkDropCause;
 
     const PTE_PS: u64 = 1 << 7;
     const LOW_CODE_VA: u64 = 0x0000_0000_0001_0000;
@@ -8166,8 +8163,8 @@ fn cr3_load_with_pcide0_pge1_flushes_non_global_while_preserving_global() {
 #[test]
 fn pcid_6bit_tag_wraparound_flushes_planes_and_prevents_recycled_tag_aliasing() {
     struct PcidCpuid(GuestCpuidView);
-    impl carrick_softcpu_x86::CpuidAuthority for PcidCpuid {
-        fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_softcpu_x86::CpuidRegs {
+    impl carrick_soft_x86::CpuidAuthority for PcidCpuid {
+        fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_soft_x86::CpuidRegs {
             let mut out = self.0.cpuid(leaf, subleaf);
             if leaf == 1 {
                 out.ecx |= 1 << 17; // PCID

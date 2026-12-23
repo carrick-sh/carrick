@@ -1,5 +1,5 @@
 //! The same CPL0 APIC ping/pong image on two live soft or KVM vCPUs.
-use carrick_softcpu_x86::*;
+use carrick_soft_x86::*;
 use std::{sync::Arc, thread, time::Duration};
 pub(super) const GEN: OwnerGeneration = OwnerGeneration::FIRST;
 pub(super) const PTE_P: u64 = 1;
@@ -231,7 +231,7 @@ impl SharedTwoVcpuSoftMemory {
     // Caller retains the allocation through both CPU joins. The image's page tables
     // are accessed only through aligned descriptor atomics, never guest data accesses.
     unsafe fn new(base: usize, backing: Arc<Vec<std::sync::atomic::AtomicU64>>) -> Self {
-        let mut extents = ExtentTable::new().unwrap();
+        let mut extents = ExtentTable::new();
         assert!(extents.install(ExtentRecord::new(
             FrameGpa::new(0),
             TWO_VCPU_RAM_SIZE as u64,

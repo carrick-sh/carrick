@@ -36,12 +36,18 @@
 //! bytes in a reused slot are published to instruction fetch before their
 //! address is returned.
 
-use crate::publish::publish_instructions;
-use crate::sys;
+mod buffer;
+mod publish;
+mod sys;
+
+pub use buffer::{JitCodeBuffer, PublicationWork};
+pub use publish::PublishError;
+use publish::publish_instructions;
 use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+pub use sys::MappingCalls;
 
 /// Bytes in one shared region. A block larger than this gets a region of
 /// its own, rounded up to [`REGION_GRAIN`].
@@ -64,7 +70,7 @@ pub enum ArenaError {
     /// this host, or it is out of memory or address space).
     Allocate,
     /// The bytes could not be written, or this host has no instruction
-    /// publication ([`crate::PublishError::UnsupportedHost`]).
+    /// publication ([`PublishError::UnsupportedHost`]).
     Publish,
 }
 
@@ -99,12 +105,13 @@ struct Region {
     /// Free slots below `bump`, by offset; neighbours are merged.
     free: BTreeMap<usize, usize>,
     free_bytes: usize,
+    calls: Arc<sys::Counter>,
 }
 
 impl Region {
-    fn new(size: usize) -> Option<Self> {
+    fn new(size: usize, calls: &Arc<sys::Counter>) -> Option<Self> {
         let backing = backing::create(size)?;
-        let exec = backing::map_executable(&backing, size)?;
+        let exec = backing::map_executable(calls, &backing, size)?;
         Some(Self {
             exec,
             backing,
@@ -113,6 +120,7 @@ impl Region {
             live: 0,
             free: BTreeMap::new(),
             free_bytes: 0,
+            calls: Arc::clone(calls),
         })
     }
 
@@ -175,7 +183,7 @@ impl Drop for Region {
         // SAFETY: `exec` and `size` are this region's own mapping, and no
         // `ArenaCode` points into it: a region is dropped only with no live
         // slot.
-        unsafe { sys::munmap(self.exec.as_ptr(), self.size) };
+        unsafe { sys::munmap(&self.calls, self.exec.as_ptr(), self.size) };
     }
 }
 
@@ -185,6 +193,10 @@ struct Inner {
     /// The region fresh slots come from.
     current: Option<usize>,
     census: ArenaCensus,
+    calls: Arc<sys::Counter>,
+    /// What a test wants to fail next.
+    #[cfg(test)]
+    refuse: Option<ArenaError>,
 }
 
 // SAFETY: a region's pointer is to its own shared mapping, which is never
@@ -218,7 +230,11 @@ impl Inner {
             .checked_next_multiple_of(REGION_GRAIN)
             .ok_or(ArenaError::Size)?
             .max(REGION_BYTES);
-        let mut region = Region::new(size).ok_or(ArenaError::Allocate)?;
+        #[cfg(test)]
+        if self.refuse == Some(ArenaError::Allocate) {
+            return Err(ArenaError::Allocate);
+        }
+        let mut region = Region::new(size, &self.calls).ok_or(ArenaError::Allocate)?;
         let offset = region.take_fresh(need).ok_or(ArenaError::Size)?;
         let id = match self.regions.iter().position(Option::is_none) {
             Some(id) => id,
@@ -296,6 +312,11 @@ impl CodeArena {
         let slot = bytes.len().next_multiple_of(SLOT_QUANTUM);
         let mut inner = bookkeeping(&self.inner);
         let (region_id, offset) = inner.allocate(slot)?;
+        #[cfg(test)]
+        if inner.refuse == Some(ArenaError::Publish) {
+            inner.release(region_id, offset, slot);
+            return Err(ArenaError::Publish);
+        }
         let entry = inner.region(region_id).and_then(|region| {
             backing::put(&region.backing, bytes, offset)?;
             // SAFETY: the slot lies inside the region's mapping.
@@ -322,6 +343,11 @@ impl CodeArena {
         bookkeeping(&self.inner).census
     }
 
+    /// What this arena has asked the host to map and unmap.
+    pub fn mapping_calls(&self) -> MappingCalls {
+        bookkeeping(&self.inner).calls.now()
+    }
+
     /// The `[start, end)` host address range of every mapped region.
     pub fn region_spans(&self) -> Vec<(usize, usize)> {
         bookkeeping(&self.inner)
@@ -342,13 +368,13 @@ impl CodeArena {
 /// Only [`CodeArena::publish`] makes one, and it cannot be duplicated: a
 /// second owner could free a slot that is still running.
 /// ```compile_fail,E0451
-/// fn forge(code: carrick_host_jit::ArenaCode, arena: carrick_host_jit::CodeArena) {
-///     let _ = carrick_host_jit::ArenaCode { entry: std::ptr::NonNull::dangling(), ..code };
+/// fn forge(code: carrick_soft::arena::ArenaCode, arena: carrick_soft::arena::CodeArena) {
+///     let _ = carrick_soft::arena::ArenaCode { entry: std::ptr::NonNull::dangling(), ..code };
 /// }
 /// ```
 /// ```compile_fail,E0308
-/// fn duplicate(code: &carrick_host_jit::ArenaCode) {
-///     let _: carrick_host_jit::ArenaCode = code.clone();
+/// fn duplicate(code: &carrick_soft::arena::ArenaCode) {
+///     let _: carrick_soft::arena::ArenaCode = code.clone();
 /// }
 /// ```
 pub struct ArenaCode {
@@ -389,28 +415,16 @@ impl Drop for ArenaCode {
 
 /// The host leaf: anonymous shared memory that can be mapped executable and
 /// written through its descriptor.
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 mod backing {
-    use crate::sys;
+    use super::sys;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::ptr::NonNull;
 
-    #[cfg(test)]
-    thread_local! {
-        pub(crate) static FAIL_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        pub(crate) static FAIL_CREATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-
     pub(super) fn create(size: usize) -> Option<OwnedFd> {
-        #[cfg(test)]
-        if FAIL_CREATE.with(std::cell::Cell::get) {
-            return None;
-        }
         let name = c"carrick-jit";
         // Linux 6.3 added MFD_EXEC and the vm.memfd_noexec sysctl, under
         // which a memfd created without the flag cannot be mapped
         // executable. Older kernels refuse the flag with EINVAL.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
         let fd = {
             const MFD_EXEC: libc::c_uint = 0x10;
             // SAFETY: a valid NUL-terminated name and flags.
@@ -422,9 +436,6 @@ mod backing {
                 fd
             }
         };
-        #[cfg(target_os = "freebsd")]
-        // SAFETY: a valid NUL-terminated name and flags.
-        let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
         if fd < 0 {
             return None;
         }
@@ -437,11 +448,16 @@ mod backing {
 
     /// The region's only mapping: shared, readable and executable, never
     /// writable.
-    pub(super) fn map_executable(backing: &OwnedFd, size: usize) -> Option<NonNull<u8>> {
+    pub(super) fn map_executable(
+        calls: &sys::Counter,
+        backing: &OwnedFd,
+        size: usize,
+    ) -> Option<NonNull<u8>> {
         // SAFETY: a new shared mapping of this arena's own descriptor at a
         // kernel-chosen address.
         unsafe {
             sys::mmap(
+                calls,
                 size,
                 libc::PROT_READ | libc::PROT_EXEC,
                 libc::MAP_SHARED,
@@ -451,10 +467,6 @@ mod backing {
     }
 
     pub(super) fn put(backing: &OwnedFd, bytes: &[u8], offset: usize) -> Option<()> {
-        #[cfg(test)]
-        if FAIL_WRITE.with(std::cell::Cell::get) {
-            return None;
-        }
         let mut done = 0;
         while done < bytes.len() {
             let at = libc::off_t::try_from(offset + done).ok()?;
@@ -475,28 +487,7 @@ mod backing {
     }
 }
 
-/// No other host has an anonymous executable shared memory object here
-/// (macOS arm64 has no instruction publication either, see `publish.rs`):
-/// the arena refuses every region.
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
-mod backing {
-    use std::os::fd::OwnedFd;
-    use std::ptr::NonNull;
-
-    pub(super) fn create(_size: usize) -> Option<OwnedFd> {
-        None
-    }
-
-    pub(super) fn map_executable(_backing: &OwnedFd, _size: usize) -> Option<NonNull<u8>> {
-        None
-    }
-
-    pub(super) fn put(_backing: &OwnedFd, _bytes: &[u8], _offset: usize) -> Option<()> {
-        None
-    }
-}
-
-#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+#[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
@@ -587,7 +578,7 @@ mod tests {
     #[test]
     fn a_region_is_never_mapped_writable() {
         let arena = CodeArena::new();
-        let before = crate::mapping_calls();
+        let before = arena.mapping_calls();
         let first = arena.publish(&returning(0x1234)).unwrap();
         assert_eq!(call(&first), 0x1234);
         let spans = arena.region_spans();
@@ -615,7 +606,7 @@ mod tests {
             ours(arena_mappings()),
             [(spans[0].0, spans[0].1, "r-xs".to_string())]
         );
-        let calls = crate::mapping_calls().since(before);
+        let calls = arena.mapping_calls().since(before);
         assert_eq!((calls.mmap, calls.mprotect, calls.munmap), (1, 0, 0));
     }
 
@@ -675,7 +666,7 @@ mod tests {
         let arena = CodeArena::new();
         let block = vec![0xc3u8; 64 << 10];
         let per_region = REGION_BYTES / block.len();
-        let before = crate::mapping_calls();
+        let before = arena.mapping_calls();
         let mut blocks: Vec<_> = (0..3 * per_region)
             .map(|_| arena.publish(&block).unwrap())
             .collect();
@@ -708,7 +699,7 @@ mod tests {
             .filter(|object| mapped.contains(object))
             .collect();
         assert_eq!(still.len(), 1, "{still:?}");
-        let calls = crate::mapping_calls().since(before);
+        let calls = arena.mapping_calls().since(before);
         assert_eq!((calls.mmap, calls.mprotect, calls.munmap), (3, 0, 2));
 
         let huge = arena.publish(&vec![0xc3u8; REGION_BYTES + 1]).unwrap();
@@ -740,17 +731,17 @@ mod tests {
         let arena = CodeArena::new();
         assert_eq!(arena.publish(&[]).err(), Some(ArenaError::Size));
         assert_eq!(arena.census(), ArenaCensus::default());
-        backing::FAIL_CREATE.with(|fail| fail.set(true));
+        bookkeeping(&arena.inner).refuse = Some(ArenaError::Allocate);
         let refused = arena.publish(&returning(1)).err();
-        backing::FAIL_CREATE.with(|fail| fail.set(false));
+        bookkeeping(&arena.inner).refuse = None;
         assert_eq!(refused, Some(ArenaError::Allocate));
         assert_eq!(arena.census(), ArenaCensus::default());
 
         // A first block whose write fails: the region mapped for it stays as
         // the one empty region, and holds nothing.
-        backing::FAIL_WRITE.with(|fail| fail.set(true));
+        bookkeeping(&arena.inner).refuse = Some(ArenaError::Publish);
         let refused = arena.publish(&returning(0x50)).err();
-        backing::FAIL_WRITE.with(|fail| fail.set(false));
+        bookkeeping(&arena.inner).refuse = None;
         assert_eq!(refused, Some(ArenaError::Publish));
         let empty = arena.census();
         assert_eq!(
@@ -767,9 +758,9 @@ mod tests {
         assert_eq!(live.entry() as usize, arena.region_spans()[0].0);
         let census = arena.census();
         assert_eq!(census.regions_created, 1);
-        backing::FAIL_WRITE.with(|fail| fail.set(true));
+        bookkeeping(&arena.inner).refuse = Some(ArenaError::Publish);
         let refused = arena.publish(&returning(0x52)).err();
-        backing::FAIL_WRITE.with(|fail| fail.set(false));
+        bookkeeping(&arena.inner).refuse = None;
         assert_eq!(refused, Some(ArenaError::Publish));
         assert_eq!(arena.census(), census);
         assert_eq!(call(&live), 0x51);

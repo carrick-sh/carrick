@@ -8,11 +8,12 @@ use core::marker::PhantomData;
 use core::mem::size_of;
 use core::ptr::NonNull;
 
+use crate::domains::HostVa;
 use crate::domains::{
     Access, Cpl, CpuAccessMode, GuestVa, PAGE_BASE_MASK_4K, PAGE_SHIFT_4K, PAGE_SIZE_4K, X86Page4K,
     crosses_page_4k, page_base_4k,
 };
-use crate::placement::{HostVa, host_page_base_4k};
+use crate::placement::host_page_base_4k;
 
 pub const PAGE_SIZE_4K_USIZE: usize = PAGE_SIZE_4K as usize;
 
@@ -174,13 +175,13 @@ impl Default for SoftTlbEntry {
 
 /// One 1024-entry direct-mapped TLB plane (`16 KiB`).
 ///
-/// Entries cannot be installed directly from outside `carrick-softmmu` with a
+/// Entries cannot be installed directly from outside `carrick-soft` with a
 /// raw `HostVa`; inline soft-CPU planes must be populated through the
 /// permission-typed, lifetime-bound [`InlineReadLease`] and
 /// [`InlineWriteLease`] interfaces:
 ///
 /// ```compile_fail,E0624
-/// use carrick_softmmu::{GuestVa, HostVa, SoftTlbPlane};
+/// use carrick_soft::{GuestVa, HostVa, SoftTlbPlane};
 ///
 /// let mut plane = SoftTlbPlane::new();
 /// let _ = plane.install_page_4k(GuestVa::new(0x1000), HostVa::new(0x2000));
@@ -251,7 +252,7 @@ impl Default for SoftTlbPlane {
 /// [`InlineWriteLease`]:
 ///
 /// ```compile_fail,E0308
-/// use carrick_softmmu::{GuestVa, InlineReadPage, InlineWriteTlbStorage, PAGE_SIZE_4K_USIZE};
+/// use carrick_soft::{GuestVa, InlineReadPage, InlineWriteTlbStorage, PAGE_SIZE_4K_USIZE};
 ///
 /// let buf = [0u8; PAGE_SIZE_4K_USIZE];
 /// let mut storage = InlineWriteTlbStorage::new();
@@ -274,7 +275,7 @@ impl<'a> InlineReadPage<'a> {
 
     #[must_use]
     pub fn host_va(&self) -> HostVa {
-        HostVa::from_ptr(self.0.as_ptr())
+        HostVa::new(self.0.as_ptr() as usize)
     }
 }
 
@@ -300,7 +301,7 @@ impl<'a> InlineWritePage<'a> {
 
     #[must_use]
     pub fn host_va(&self) -> HostVa {
-        HostVa::from_ptr(self.0.as_ptr())
+        HostVa::new(self.0.as_ptr() as usize)
     }
 }
 
@@ -355,7 +356,7 @@ pub struct PinnedReadPage<'m>(
 impl PinnedReadPage<'_> {
     #[must_use]
     pub fn host_va(&self) -> HostVa {
-        HostVa::from_ptr(self.0.as_ptr().cast::<u8>())
+        HostVa::new(self.0.as_ptr() as usize)
     }
 }
 
@@ -373,7 +374,7 @@ pub struct PinnedWritePage<'m>(
 impl PinnedWritePage<'_> {
     #[must_use]
     pub fn host_va(&self) -> HostVa {
-        HostVa::from_ptr(self.0.as_ptr().cast::<u8>())
+        HostVa::new(self.0.as_ptr() as usize)
     }
 }
 
@@ -393,7 +394,7 @@ enum InlineRamPageInner<'m> {
 ///
 /// ```compile_fail,E0133
 /// use core::ptr::NonNull;
-/// use carrick_softmmu::{InlineRamPage, PAGE_SIZE_4K_USIZE};
+/// use carrick_soft::{InlineRamPage, PAGE_SIZE_4K_USIZE};
 ///
 /// let mut buf = [0u8; PAGE_SIZE_4K_USIZE];
 /// let ptr = NonNull::from(&mut buf);
@@ -404,7 +405,7 @@ enum InlineRamPageInner<'m> {
 /// duplicated across leases or runs:
 ///
 /// ```compile_fail,E0382
-/// use carrick_softmmu::InlineRamPage;
+/// use carrick_soft::InlineRamPage;
 ///
 /// fn dup<'m>(loan: InlineRamPage<'m>) -> (InlineRamPage<'m>, InlineRamPage<'m>) {
 ///     (loan, loan)
@@ -480,7 +481,7 @@ impl<'m> InlineRamPage<'m> {
 /// a write plane:
 ///
 /// ```compile_fail,E0308
-/// use carrick_softmmu::{InlineReadTlbStorage, ReadTlbView, WriteTlbView};
+/// use carrick_soft::{InlineReadTlbStorage, ReadTlbView, WriteTlbView};
 ///
 /// fn takes_write(_: WriteTlbView<'_>) {}
 ///
@@ -711,7 +712,7 @@ impl Default for InlineReadTlbStorage {
 ///
 /// ```compile_fail,E0599
 /// #![forbid(unsafe_code)]
-/// use carrick_softmmu::InlineWriteTlbStorage;
+/// use carrick_soft::InlineWriteTlbStorage;
 /// let storage = InlineWriteTlbStorage::new();
 /// let _ = storage.entry(0);
 /// ```
@@ -774,7 +775,7 @@ impl Default for InlineWriteTlbStorage {
 /// dropping the backing while the lease (or its [`ReadTlbView`]) is still live:
 ///
 /// ```compile_fail,E0597
-/// use carrick_softmmu::{GuestVa, InlineReadPage, InlineReadTlbStorage, PAGE_SIZE_4K_USIZE};
+/// use carrick_soft::{GuestVa, InlineReadPage, InlineReadTlbStorage, PAGE_SIZE_4K_USIZE};
 ///
 /// let mut storage = InlineReadTlbStorage::new();
 /// let mut lease = storage.lease();
@@ -1209,7 +1210,7 @@ impl SoftTlb {
         self.fill_plane_with_leaf_info(access, va, mode, host_page, leaf_size_bytes, false)
     }
 
-    pub(crate) fn fill_plane_with_leaf_info(
+    pub fn fill_plane_with_leaf_info(
         &mut self,
         access: Access,
         va: GuestVa,
@@ -1775,12 +1776,12 @@ mod layout_pin_tests {
 
     #[test]
     fn softmmu_access_is_the_neutral_leaf_access() {
-        let access: carrick_mmu_core::stage1::LeafAccess = crate::Access::Write;
+        let access: crate::tables::LeafAccess = crate::Access::Write;
         assert_eq!(
             core::any::TypeId::of::<crate::Access>(),
-            core::any::TypeId::of::<carrick_mmu_core::stage1::LeafAccess>()
+            core::any::TypeId::of::<crate::tables::LeafAccess>()
         );
-        assert_eq!(access, carrick_mmu_core::stage1::LeafAccess::Write);
+        assert_eq!(access, crate::tables::LeafAccess::Write);
     }
 
     #[test]

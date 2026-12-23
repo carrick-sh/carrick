@@ -1,8 +1,12 @@
-//! `carrick-softcpu-x86` — Level 0 + CPL0 same-ISA dynamic binary translator,
-//! architectural MSR file, privileged instruction emulator, and VM-free `SoftMachine`
-//! for x86_64 (`carrick-sh/carrick#578`).
-
-#![cfg(target_arch = "x86_64")]
+//! A soft CPU for x86-64 guests, on x86-64 Linux.
+//!
+//! It copies the guest's instructions into memory of its own, a block at a time. Most of them run there as they
+//! are, with an address check in front of each access to memory (`emit`). The rest run in Rust, one by one
+//! (`context`, `avx`, `privileged`). `cpu` finds the next block, `machine` delivers interrupts and faults, and
+//! `apic` is the interrupt controller with its timer.
+//!
+//! It came from the old carrick, `main` at 0dca8939e7. On any other machine this crate is empty.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 pub mod apic;
 mod avx;
@@ -17,7 +21,7 @@ pub mod machine;
 pub mod mmu;
 pub mod msr;
 pub mod privileged;
-pub mod slow_path;
+pub mod tables;
 
 pub use apic::{
     ApicCluster, ApicNode, BLOCK_TSC_FOLD_BLOCKS, LAPIC_APR_OFFSET, LAPIC_DEFAULT_PHYS_BASE,
@@ -39,7 +43,6 @@ pub use apic::{
     LapicTimerMode, LocalApic, ManualTscClock, MonotonicTscClock, TscClock,
 };
 pub use block::{BlockExit, BlockFetchFault, MAX_INSN_BYTES, PlannedBlock, plan_block_from_memory};
-pub use carrick_x86::GuestCpuidView;
 pub use cflow::{compute_effective_va, eval_cc, resolve_cflow};
 pub use context::{
     AdmitRefused, DescriptorTablePtr, FxsaveArea, HostAccess, SoftCpuContext, SoftSegment,
@@ -48,7 +51,7 @@ pub use context::{
 pub use cpu::{
     JitCodeBuffer, RunningContext, RunningCpu, SoftCpu, SoftCpuExit, SoftCpuNewError, X86_RESIDENCY,
 };
-pub use cpuid::{CpuidAuthority, CpuidRegs, DEFAULT_TSC_HZ};
+pub use cpuid::{CpuidAuthority, CpuidRegs, DEFAULT_TSC_HZ, GuestCpuidView};
 pub use decode::{CflowKind, DecodedInsn, InsnClass, SensitiveOp, classify, gpr_index};
 pub use emit::{EmitError, EmittedBlock, JitStage, emit_block};
 pub use machine::{ChainedLaunch, RunningMachine, SoftMachine, SoftMachineExit};
@@ -73,4 +76,3 @@ pub use msr::{
     MSR_IA32_MISC_ENABLE, MSR_IA32_PAT, MSR_IA32_SFMASK, MSR_IA32_STAR, MSR_IA32_TSC,
     MSR_IA32_TSC_DEADLINE, MsrCapabilities, MsrError, MsrFile, MsrIndex, MsrWriteEffects,
 };
-pub use slow_path::{ComplexStepCensus, ComplexStepClass};

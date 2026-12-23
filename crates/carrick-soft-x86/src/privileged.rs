@@ -1,4 +1,4 @@
-//! SDM-accurate CPL0 privileged and system-instruction emulation for `carrick-softcpu-x86`.
+//! SDM-accurate CPL0 privileged and system-instruction emulation for `carrick-soft-x86`.
 //!
 //! Covers:
 //! - `MOV CR0/CR2/CR3/CR4/CR8` and `MOV DR0..DR7`
