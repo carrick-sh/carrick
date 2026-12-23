@@ -216,6 +216,8 @@ jobs:
       - run: >-
           scripts/miri-each.sh streams
           two_writers_keep_their_lines_whole
+          a_writer_that_is_killed_in_its_turn
+          a_host_that_closes_beside_two_that_wait
           the_last_end_closes_after_the_bytes
           a_host_that_closes_beside_a_writer
           a_host_that_answers_in_any_order
