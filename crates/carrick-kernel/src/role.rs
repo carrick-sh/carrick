@@ -66,6 +66,8 @@ pub struct Launch<S: Sys> {
     pub personality: PersonalityName,
     /// Only the personality reads it.
     pub payload: Bytes<S>,
+    /// Standard input, output and error. `None` is an output that nobody wants. A program that writes there
+    /// hears that all of it has gone.
     pub stdio: [Option<Ref<Stream<S>>>; 3],
 }
 /// A new process, and its first thread.

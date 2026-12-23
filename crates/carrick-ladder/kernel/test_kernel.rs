@@ -4,11 +4,13 @@ use carrick_arch::CpuId;
 use carrick_cpu_arm64::note;
 #[cfg(target_arch = "x86_64")]
 use carrick_cpu_x86::note;
+use carrick_guest_linux::Linux;
 use carrick_kernel::{panicked, run};
 use carrick_ladder::{
     one_each::Cpu,
     toy::{TOY, Toy},
 };
+use carrick_linux_abi::LINUX;
 use carrick_wire::{BootRecord, ElfNote, PersonalityName};
 use core::{
     panic::PanicInfo,
@@ -21,7 +23,10 @@ static RECORD: AtomicPtr<BootRecord> = AtomicPtr::new(null_mut());
 #[unsafe(no_mangle)]
 fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
     RECORD.store(ptr::from_ref(record).cast_mut(), Relaxed);
-    run::<Cpu>(record, cpu, |kinds, at| kinds.add(at, Toy::new(|| ())))
+    run::<Cpu>(record, cpu, |kinds, at| {
+        kinds.add(at, Toy::new(|| ()))?;
+        kinds.add(at, Linux::default())
+    })
 }
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
@@ -30,5 +35,5 @@ fn panic(info: &PanicInfo<'_>) -> ! {
 }
 #[used]
 #[unsafe(link_section = ".note.carrick")]
-static NOTE: ElfNote = note([TOY, NOBODY, NOBODY, NOBODY]);
+static NOTE: ElfNote = note([TOY, LINUX, NOBODY, NOBODY]);
 const NOBODY: PersonalityName = PersonalityName::of(b"");

@@ -247,6 +247,30 @@ fn a_stop_beside_a_program_that_sleeps() {
         assert!(why.contains("`Stop` while programs run"), "{why}");
     })
 }
+/// Nobody wants the program's output, and it writes 100 times as much as a stream holds. It never hears of that,
+/// and neither does the host.
+#[test]
+fn an_output_that_nobody_wants() {
+    alone(|| {
+        let machine = machine();
+        for stderr in [Stdio::Null, Stdio::Captured { most: 1 }] {
+            let running = machine.run(LaunchSpec {
+                stdout: Stdio::Null,
+                stderr,
+                ..program("toy_pages")
+            });
+            let output = running.expect("a launch").wait_with_output();
+            let output = output.expect("it ends");
+            assert_eq!(output.end, EXITED, "each of its writes should be taken");
+            assert_eq!((output.stdout, output.stderr), Default::default());
+        }
+        let counts = stop(machine);
+        assert_eq!(left(&counts), NOTHING);
+        // For each: a command, `Loaded` and `Ended`. The second has a stream as well: `Open` and `Close`. And
+        // one more command.
+        assert_eq!(counts.kernel[Count::Request as usize], 3 + 5 + 1);
+    })
+}
 /// They end at any moment, and there is only one slot to say so.
 #[test]
 fn many_programs_side_by_side() {

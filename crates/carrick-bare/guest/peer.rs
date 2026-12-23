@@ -176,7 +176,8 @@ mod guest {
                 Step::SEED => {
                     let ram_end = self.record.ram_base + self.record.ram_len;
                     let at = Gpa(data(ram_end).0 + u64::from(n));
-                    self.ram(at, 32).copy_from(&self.record.seed);
+                    let seed = self.ram(Gpa(self.record.seed), 32);
+                    seed.move_to(&self.ram(at, 32));
                 }
                 Step::REPEAT => {
                     let refused = (0..1000).any(|_| {
