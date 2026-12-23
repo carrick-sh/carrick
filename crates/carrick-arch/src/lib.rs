@@ -81,7 +81,8 @@ pub unsafe trait Arch: Sized + 'static {
     fn flush(root: &Self::Root, range: VaRange) -> Self::Flush;
     /// Call it before a frame is first mapped executable.
     fn publish_code(frame: Frame);
-    /// Where the kernel sees this frame. The address never changes.
+    /// Where the kernel sees this frame. The address never changes, and neighbouring frames are
+    /// neighbours there too.
     fn window(frame: Frame) -> NonNull<u8>;
 
     /// Copies up to the first byte that the CPU refuses, and returns how many were *not* copied.

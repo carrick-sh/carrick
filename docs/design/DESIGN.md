@@ -91,7 +91,7 @@ Cite them by name in review. *Type* means it doesn't compile. *Check* means the 
 | **NUMBER** | Every id, error code and address has a type of its own, and so has every size that isn't in bytes. What a program or the host sends becomes one at the door, and never travels on as a bare integer. Each type is defined once. In what an embedder builds, each sum says what happens when it doesn't fit | Type: the door's raw argument has no way to read its number, and `Errno` can't be made from one. Lint: `arithmetic_side_effects` |
 | **BYTES** | Nobody slices or indexes into bytes by hand, or reads a number at an offset they worked out. Each record, header and message has one type that knows its layout, and everything else is a cursor that takes typed pieces from the front | Type: `Record` and `Cursor` in `carrick-wire`. A record with a gap doesn't build. Lint: turning bytes into numbers, or back, anywhere else |
 | **STACK** | No kernel stack uses more than 12 of its 16 KiB. No recursion, and no page-sized locals | Test: the idle check reads how deep every stack has ever been. Lint: large frames |
-| **CLEAN** | Nothing is left behind. After 2N rounds of a workload the kernel has as many frames, stacks, objects and slots out as after N | Test: exact, on every workload of the ladder |
+| **CLEAN** | Nothing is left behind. After 2N rounds of a workload the kernel has as many frames, stacks, objects and slots out as after N | Test: exact, on every workload of the ladder. It counts when the last CPU goes idle: no thread runs then, and every drain list is empty |
 
 **How a release works.** Locks and turns are closures, so `?` can't skip the release. The few values that must be spent (`Shootdown`, `Runnable`, `Loan`, `OldSpace`, `ForkReady`) have a method that takes `at`. Dropping one stops a checked build: one with debug assertions, which hosted tests have, and the ladder's own kernel. In the product a dropped `Shootdown` finishes on the spot, because a flush and a last count need no token. The others carry an errand of their own, which goes on the drain list.
 
@@ -141,7 +141,7 @@ A lint is here only if it finds real mistakes and little else. **A rule that peo
 5. A `clone` of a `Ref` on the path of a system call, a fault or a switch is a finding.
 6. `Deref` only on something that holds one other thing. A macro only where a function can't do it.
 7. No recursion.
-8. A constant index into a fixed array of bytes, such as `vectors[24]`. It can't panic, so no lint sees it, and it breaks BYTES all the same. The same goes for a pointer that is cast and then followed with `*`, a union, `let [a, b, c, d] = bytes`, and a number that is put together from bytes, or taken apart, with shifts.
+8. A constant index into a fixed array of bytes, such as `vectors[24]`. It can't panic, so no lint sees it, and it breaks BYTES all the same. The same goes for a pointer that is cast and then followed with `*` or `as_ref`, or written through; a union; `let [a, b, c, d] = bytes`; a range such as `get(4..8)`; an address turned into a number with `from`; and a number that is put together from bytes, or taken apart, with shifts.
 9. In a crate that an embedder builds: `<<` by a variable, `sum`, `product`, `pow`, `abs`, `next_multiple_of` and `next_power_of_two`. They wrap silently there, and `arithmetic_side_effects` doesn't see them. Use `checked_shl`, `checked_next_multiple_of` or a `try_fold`, or say why it fits.
 10. A call that starts something on another CPU or on the host says what the other side then sees (4.3). A model's platform gives exactly what the contract says, and nothing for free.
 
@@ -213,6 +213,7 @@ pub trait Backend: Sized + Send + Sync + 'static {
     fn bind(self: &Arc<Self>, seat: Seat, entry: &EntryState) -> Result<Self::Cpu, CpuError>;
     fn interrupt(&self, cpu: CpuId);  // wakes it if idle; several may merge
     fn kick(&self, cpu: CpuId);  // if pending at entry, `run` returns before any guest instruction
+    fn entry_refusals(&self) -> u64;  // how often the host refused to enter, and we entered again (#4436)
 }
 pub trait Cpu {
     fn seat(&self) -> &Seated;  // which can't leave its thread, so neither can the CPU
@@ -234,6 +235,13 @@ pub struct HostFacts { pub counter_hz: NonZeroU64, pub max_ram: u64, pub platfor
 
 - The default is `SIGSTKFLT`, which signal(7) lists as unused. `Builder::kick_signal` changes it. On a Mac a kick needs no signal, so there it changes nothing.
 - `create` refuses a signal that has a handler, or that is ignored, by its setting or by default (`SIGCHLD`, `SIGCONT`, `SIGURG`, `SIGWINCH`). It only looks. An embedder that installs a handler later isn't caught, and the documentation says so.
+
+**A host may refuse to enter the guest for a while.** On 2 of 9 hosted machines at AWS, KVM did so with reason 7, "VM entry with invalid control field(s)", always on one host CPU and for whichever guest ran there. We don't know whose fault it is (#4436). No instruction of the guest has run then, so nothing is lost by entering again:
+
+- Only for this reason. Any other breaks the CPU at once.
+- After a few refusals the thread gives its host CPU away, so that it can move. A kick between two tries counts.
+- A CPU that can't enter for one second is broken, and says how often it was refused and on which host CPUs. This is the only place where a clock decides that a machine is dead.
+- `entry_refusals` counts them for each machine. `run` doesn't return for one, so the exact counts of stops stay exact. Every test prints the number if it isn't 0.
 
 **The guest sees 512 GiB.** Both CPU leaves map that much. So RAM and images together end below `carrick_wire::REACH`, and `create` refuses more, whatever the hardware could do.
 
@@ -284,7 +292,7 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 
 | Call | The promise |
 |---|---|
-| `Arch::wake` | Visible to that CPU once the interrupt has come, and once it has taken WAKE out of `pending`, also if a bit was set already and no second interrupt was sent. It takes all bits with one `swap`, and only then looks at what they are for. arm64 keeps it with `dsb sy; isb` before the send. x86-64 lacks the fence that Intel's manual asks for: #4455 |
+| `Arch::wake` | Visible to that CPU once the interrupt has come, and once it has taken WAKE out of `pending`, also if a bit was set already and no second interrupt was sent. It takes all bits with one `swap`, and only then looks at what they are for. arm64 keeps it with `dsb sy; isb` before the send, and x86-64 with `mfence; lfence`, in the one function that sends |
 | `Platform::nudge` | The same, for the CPU that the thread is on. If the thread has just come to another CPU, it sees the alert there before it goes back to its program |
 | `Platform::queue` | Visible to the thread when its `switch_away` returns |
 | `Arch::enter_user` | With a bit in `pending` it returns `Pending`, and the program runs no instruction |
@@ -442,6 +450,7 @@ impl<A: Arch> Kernel<A> { pub fn launch(&'static self, at: &mut At<Top>, what: L
 - **There is ground before there is a kernel.** An allocation finds memory and the lock through this CPU's own record. So those two, and the table of requests, are made first, without allocating: `Ground { memory, lock, requests, rings }`. `rings` is where the trace rings are, for the counts. Then CPU 0's record, then the personalities, then the `Kernel`. Each needs the one before it. *(slice 1)*
 - **`ThisCpu::here(at)` lends this CPU's data** together with an `At<Drain>`. That token can't sleep, so the thread can't move to another CPU while it has the data.
 - **How a thread goes:** `ThreadRole::ending`, which may touch user memory; drop its references; `retire`. The last one out lets go of the space together with its CPU, which frees a vfork parent, then runs `ProcessRole::ending`, which closes files and makes the zombie last. `leave` ends it.
+- **Nobody gives back the stack that they stand on.** Each thread holds one count on itself. When it leaves for good, whoever runs next on that CPU drops that count, and stack, thread and process go back from there. So `closed` can return a moment before the last stack is back. *(slice 1)*
 - **An exiting thread always clears its thread-id word.** It may use a small reserve of frames that nothing else can, so it never gives up and never waits for memory that only its own exit would free.
 - **Fork commits** unless the caller is being killed, its container is ending, or a signal was sent to its whole group meanwhile. A group sender marks each member under `FamilyL`. Other signals wait for the fork, as on Linux since 4.20.
 
@@ -693,6 +702,9 @@ Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which t
 
 **The old carrick's Linux test programs,** 564 in `conformance-probes/` on `main`, are sorted by slice in #4438. **From slice 2 on, a slice names its programs from that table before its code is written,** with fresh records from real Linux on both CPUs, and it closes only when all of them pass. A program is in a slice's list and must pass, or it isn't in the list. There is no list of known gaps.
 
+- **The records are taken as carrick will run the program:** as process 1 of its own PID namespace, because eight programs answer differently there; with `/dev/null` as standard input; with files that root really owns, on a read-only root until slice 6; and with fixed limits.
+- **No vDSO, until a timed program needs one.** Every C library falls back to the system call when there is none. Slice 4 brings the clocks and measures: if clock calls alone put one of its timed programs over twice Docker's time, it builds the vDSO, and says so. Until then the seven programs that look for one are under "later", in no slice's list.
+
 **What such a program does before `main`,** traced on real Linux with today's Rust, built static with musl: `arch_prctl`, `set_tid_address`, `poll`, `rt_sigaction`, `sigaltstack`, `mmap`, `mprotect`, `rt_sigprocmask`, `brk`. So slice 2 has `poll` (`ppoll` on arm64) that looks and doesn't wait, and `sigaltstack` that remembers. Waiting in `poll`, and using that stack, stay in slice 5.
 
 Row, S and N numbers are from `lessons.md` sections 6 and 7.
@@ -735,6 +747,8 @@ The counts beyond slice 1 are my predictions. The builder who first measures one
 **Slice 2. Children.**
 - *Built:* faults, copy-on-write, `duplicate`, fork's commit, families, `wait4`, pipes, collections that can fail, address-space rollover, "not yet" injection.
 - *For ordinary static programs:* the x86-64 ones are position-independent (`static-pie`), so the loader picks their place. The first stack tells them where their program headers are (`AT_PHDR`, `AT_PHENT`, `AT_PHNUM`), or they crash before `main`. They have about 440 KB, so the control thread's buffer grows from 64 KiB to 2 MiB, the longest run of frames.
+- *Descriptor 0* is there and open: the null device, which slice 3 then also finds at `/dev/null`. Without it, Rust's start-up calls `open`, which is slice 3's.
+- *Process 1* is the program that was launched, in a container of its own, as with `docker run`. Orphans go to it. A signal from inside its container reaches it only if it has a handler, SIGKILL included, so in this slice none does (pid_namespaces(7)).
 - *Faked:* the program still arrives in the launch, and a signal can only kill.
 - *Must pass:* its programs from #4438; rows 2 to 6, the pipe programs of row 7, `exitfork` and `subshell`, S1, N6; 1,000 live processes on the Mac; memory running out at every allocation in turn; #4394's program, a 64 MiB process that forks and rewrites all of itself, six times.
 - *Parallel:* `mem`; `kernel`; Linux processes; Linux pipes; CPU leaves.
@@ -742,7 +756,7 @@ The counts beyond slice 1 are my predictions. The builder who first measures one
 
 **Slice 3. Programs from an image.**
 - *Built:* pack, map, read, names, exec (`narrow`, `commit_space`, `reopen`), two containers on one image. Programs read standard input. The kernel file is built into `carrick-linux`. Child processes of the embedder while an image is mapped.
-- *Faked:* read-only, everyone is root, `/dev/null` is the only device.
+- *Faked:* read-only, everyone is root, `/dev/null` is the only device. `/dev/zero`, `/dev/full` and `/dev/urandom` come with slice 6.
 - *Must pass:* `execpipe`, row 8 without threads, the one-pipeline lines of row 25; different code at a colliding address, 100,000 times.
 - *Parallel:* the host side; `files`; Linux exec; Linux paths.
 - *Stop if* `files` needs something that only Linux wants.
