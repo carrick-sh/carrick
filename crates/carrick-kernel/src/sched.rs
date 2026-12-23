@@ -449,6 +449,9 @@ impl RunQueue {
     }
     fn take(&mut self, cpu: CpuId) -> Option<NonNull<Seat>> {
         let seat = self.first?;
+        if wrong!(OneArrivalIsAll) {
+            self.coming = 0
+        }
         if !wrong!(StaysOnItsWay) {
             self.coming &= !bit(cpu)
         }
@@ -645,13 +648,16 @@ unsafe fn ready<A: Arch>(seat: NonNull<Seat>, at: &mut At<'_, Drain>) {
     // SAFETY: the caller's.
     let (cpu, looks) = desk.queue.with(at, |queue, _| unsafe {
         // In here, because whoever ends its process looks here after that. So one of the two sees the other.
-        let joins = if seat.as_ref().thread::<A>().as_ref().is_prompt() {
+        let thread = seat.as_ref().thread::<A>().as_ref();
+        let joins = if thread.is_prompt() {
             Joins::AtTheFront
         } else {
             Joins::AtTheEnd
         };
         let cpu = queue.put(seat, joins);
-        (cpu, joins == Joins::AtTheFront && queue.nobody_comes())
+        let forgotten = thread.program.is_none() && wrong!(CallerForgetsTheKernel);
+        let looks = joins == Joins::AtTheFront && !forgotten && queue.nobody_comes();
+        (cpu, looks)
     });
     if looks && !wrong!(KillerForgetsWhoSlept) {
         desk.cpu.came.set(true)
@@ -1105,6 +1111,25 @@ mod tests {
                 "{killed} was killed"
             );
         }
+    }
+    /// Two CPUs have been woken, and nobody has to leave a program for the killed thread until both have a thread.
+    #[test]
+    fn a_kill_needs_no_cpu_while_another_one_comes() {
+        let mut queue = RunQueue::new(3);
+        let all = [CpuId(0), CpuId(1), CpuId(0)].map(seat);
+        for cpu in [0, 1] {
+            let rest = queue.sleep(CpuId(cpu), Wakes::IfAnotherWants, 0);
+            assert_eq!(rest, Rest::Sleep);
+        }
+        for one in &all {
+            put(&mut queue, one);
+        }
+        let looks = |queue: &mut RunQueue, n: usize| queue.hurry(NonNull::from(&all[n]));
+        assert!(!looks(&mut queue, 2), "two CPUs come");
+        queue.take(CpuId(0));
+        assert!(!looks(&mut queue, 1), "one CPU still comes");
+        queue.take(CpuId(1));
+        assert!(looks(&mut queue, 0), "no CPU comes any more");
     }
     #[test]
     fn a_prompt_thread_goes_first() {

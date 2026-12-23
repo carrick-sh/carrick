@@ -513,19 +513,35 @@ fn no_reader() -> [(Call, i64); 6] {
 #[test]
 #[cfg(target_os = "linux")]
 fn linux_looks_for_a_reader_before_the_bytes() {
-    use std::{io::Read, os::unix::process::CommandExt, process::Stdio};
+    use std::{
+        io::{Error, Read},
+        os::unix::process::CommandExt,
+        process::Stdio,
+    };
     let case = Case::calls(no_reader());
     let mut command = natively::command(&case);
-    let (reader, writer) = std::io::pipe().expect("a pipe");
-    drop(reader);
-    command.stdout(writer).stderr(Stdio::piped());
-    // SAFETY: signal(2) is safe after a fork. Else SIGPIPE would end the program with the first call.
-    unsafe {
-        command.pre_exec(|| {
+    command.stderr(Stdio::piped());
+    // The program makes its pipe itself. If we made it, a test beside this one could start a program just then, and
+    // that would have the reader too until it calls `exec` (#4613).
+    let writes_to_nobody = || {
+        let mut ends = [0; 2];
+        // SAFETY: all of these are safe after a fork, and `ends` has room for two.
+        unsafe {
+            // Else SIGPIPE would end the program with the first call.
             libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-            Ok(())
-        })
+            let done = if libc::pipe(ends.as_mut_ptr()) == 0 && libc::dup2(ends[1], 1) == 1 {
+                Ok(())
+            } else {
+                Err(Error::last_os_error())
+            };
+            for end in ends {
+                libc::close(end);
+            }
+            done
+        }
     };
+    // SAFETY: it calls nothing that isn't safe there.
+    unsafe { command.pre_exec(writes_to_nobody) };
     let mut child = command.spawn().expect("Linux runs it");
     let mut err = String::new();
     let stderr = child.stderr.as_mut().expect("its answers");

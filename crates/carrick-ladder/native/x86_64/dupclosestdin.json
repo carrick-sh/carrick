@@ -1,0 +1,16 @@
+{
+  "program": "dupclosestdin",
+  "arch": "x86_64",
+  "program_sha256": "46e1fefeec08fb4d8982fb2552bf8dc42d9b8b219a4bd63b57691b968cd827f5",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 36,
+  "stdout_sha256": "3fb431a3f5487d020b8ef6f5a7ab3ac2c510861b912d24398303aed68f236246",
+  "stdout": "dup_after_close0=0\ndup_is_zero=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

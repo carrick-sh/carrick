@@ -1,0 +1,16 @@
+{
+  "program": "dsrconstantpool",
+  "arch": "aarch64",
+  "program_sha256": "027c899498514927b80d45ceec163dbef5ff10a9ba88aafe9a0c9803c5e878a4",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 78,
+  "stdout_sha256": "621dff96d1367c025b0f839d5590821b61bd70f21b462670541eb377203984e7",
+  "stdout": "constant_word_match=true\nexecutable_hash_unchanged=true\nsection_executed=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
