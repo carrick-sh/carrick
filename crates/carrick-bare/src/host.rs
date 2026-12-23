@@ -53,6 +53,8 @@ pub struct End {
     /// What the test reports, each in its own way.
     pub out: [u64; 8],
     pub rings: u64,
+    /// How many times the host refused to enter a guest and the backend entered again.
+    pub entry_refusals: u64,
 }
 impl End {
     fn details(&self) -> Details<'_> {
@@ -72,6 +74,9 @@ impl fmt::Display for Details<'_> {
         }
         if end.out.iter().any(|&v| v != 0) {
             write!(f, "; out={:x?}", end.out)?;
+        }
+        if end.entry_refusals > 0 {
+            write!(f, "; entry_refusals={}", end.entry_refusals)?;
         }
         Ok(())
     }
@@ -435,7 +440,15 @@ fn run_inner<B: Backend>(
         cpus.get(),
         facts.platform,
         rings.0.load(Relaxed),
+        vm.entry_refusals(),
     );
+    if end.entry_refusals > 0 {
+        println!(
+            "{test} on {} CPUs: host refused entry {} time(s)",
+            cpus.get(),
+            end.entry_refusals
+        );
+    }
     let details = end.details();
     let stuck: Vec<String> = exited
         .iter()
@@ -528,6 +541,7 @@ fn read_end(
     cpus: u32,
     platform: [u64; 4],
     rings: u64,
+    entry_refusals: u64,
 ) -> End {
     let crashes = (0..cpus).filter_map(|cpu| {
         let at = crashes.0 + cpu as u64 * size_of::<CrashRecord>() as u64;
@@ -554,6 +568,7 @@ fn read_end(
         crashes: crashes.collect(),
         out: shared.out.each_ref().map(|word| word.load(Relaxed)),
         rings,
+        entry_refusals,
     }
 }
 
