@@ -85,6 +85,9 @@ carrick_wire::mistakes! {
             says "there was always a page here",
         "carrick-ladder rows::a_child_writes_from_a_page_it_never_touched" says "a page it never touched",
         "carrick-ladder rows::a_status_goes_into_a_shared_page" says "a shared page"];
+    /// Another CPU has repaired the page, and the kernel's own copy goes on at once. An Arm CPU may still refuse.
+    ACopyGoesOnWithoutABarrier => ["carrick-ladder rows::a_copy_finds_what_another_cpu_has_mapped"
+        says "PAGE: a CPU refuses a page that is there"];
     /// A child has its parent's mappings, and none of the pages.
     ChildGetsEmptyPages => ["carrick-ladder rows::a_child_sees_what_was_there"
         says "a private page isn't there"];

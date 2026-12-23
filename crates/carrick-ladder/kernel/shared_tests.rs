@@ -37,6 +37,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "an_old_page_goes_after_the_flush" => an_old_page_goes_after_the_flush(cx),
         "parent_and_child_write_at_once" => parent_and_child_write_at_once(cx),
         "a_fork_beside_a_copy" => a_fork_beside_a_copy(cx),
+        "a_copy_finds_what_another_cpu_has_mapped" => a_copy_finds_what_another_cpu_has_mapped(cx),
         _ => return false,
     }
     true
@@ -770,6 +771,31 @@ fn a_fork_beside_a_copy(cx: &mut Cx) {
                 assert_eq!(was, [2; LEN], "bytes got lost")
             })
         }
+        cx.drain();
+        cx.meet();
+        cx.round_done()
+    }
+}
+/// All CPUs run a new child, which has no entries yet. Each has just found nothing at a page when the first one repairs
+/// it. The kernel's own copies on the others find it.
+fn a_copy_finds_what_another_cpu_has_mapped(cx: &mut Cx) {
+    let parent = Active::shared(cx).leave();
+    for _ in 0..cx.rounds() {
+        let made = (cx.cpu.0 == 0).then(|| shared_page(cx, &parent, 1));
+        let child = from_the_first(cx, made);
+        Active::with(cx, &child, |cx, space| {
+            assert_eq!(glances(place(0)), None, "a new child has no entries");
+            cx.meet();
+            for first in [true, false] {
+                if first == (cx.cpu.0 == 0) {
+                    let mut was = [0; 8];
+                    assert_eq!(get(cx, space, place(0).get(), &mut was), Ok(()));
+                    assert_eq!(was, [1; 8])
+                }
+                cx.meet()
+            }
+        });
+        drop(child);
         cx.drain();
         cx.meet();
         cx.round_done()

@@ -129,6 +129,7 @@ mod rows {
         two_cpus_break_one_page: 100;
         a_reader_never_sees_the_old_page: 100;
         parent_and_child_write_at_once: 100;
+        a_copy_finds_what_another_cpu_has_mapped: 100;
     }
     #[test]
     fn an_old_page_goes_after_the_flush() {

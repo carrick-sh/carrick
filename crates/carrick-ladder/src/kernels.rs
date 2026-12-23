@@ -100,6 +100,7 @@ pub const MEMORY: &[TestSpec] = &[
     each_cpu("an_old_page_goes_after_the_flush"),
     each_cpu("parent_and_child_write_at_once"),
     each_cpu("a_fork_beside_a_copy"),
+    each_cpu("a_copy_finds_what_another_cpu_has_mapped"),
     each_cpu("code_runs_once_it_may"),
     each_cpu("code_runs_whichever_way_it_comes"),
     each_cpu("a_big_space_is_written_again"),

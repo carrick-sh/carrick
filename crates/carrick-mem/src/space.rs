@@ -827,9 +827,11 @@ impl<S: Sys> Space<S> {
         let there = self.tables.with(at, |tables, _| tables.look(va));
         if there.is_ok_and(|now| now.is_some_and(|now| may(now, access))) {
             // Somebody else has repaired it, or this CPU refused by what it still knew. A program that comes back
-            // to it looks again. The kernel's own copy may go on at once, and an arm64 CPU needs a barrier for
-            // that (Arm DDI 0487, D8.2.3).
-            S::A::publish_entries();
+            // to it looks again. The kernel's own copy goes on at once, and an Arm CPU without FEAT_ETS2 needs a
+            // barrier before that (DESIGN.md D7).
+            if !wrong!(ACopyGoesOnWithoutABarrier) {
+                S::A::publish_entries()
+            }
             return Ok(());
         }
         // All that can fail comes before anything changes.

@@ -631,6 +631,7 @@ unsafe impl Arch for FakeCpu {
     type Flush = FakeFlush;
 
     fn enter_user(regs: &mut FakeRegs) -> Trap {
+        memory::barrier();
         programs::enter_user(regs)
     }
     fn save_extra(out: &mut FakeExtra) {

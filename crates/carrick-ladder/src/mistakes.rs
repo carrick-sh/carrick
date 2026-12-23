@@ -65,6 +65,9 @@ carrick_wire::mistakes! {
     /// A CPU that finds a new page at once, although nobody has published it.
     AnEmptyEntryIsReadAgain => ["carrick-ladder a_new_page_is_there_once_it_is_published"
         says "found what nobody has published"];
+    /// A CPU that has found nothing sees at once what another one has published.
+    NobodyNeedsABarrier => ["carrick-ladder a_new_page_is_there_once_it_is_published"
+        says "CPU 1 has had no barrier"];
     /// A CPU never sees a new page before somebody has published it.
     NothingIsThereTooEarly => ["carrick-ladder a_new_page_may_be_there_too_early"
         says "never saw a page too early"];

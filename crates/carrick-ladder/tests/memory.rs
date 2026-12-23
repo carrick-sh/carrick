@@ -202,6 +202,10 @@ fn parent_and_child_write_at_once() {
     passes("parent_and_child_write_at_once", 5_000);
 }
 #[test]
+fn a_copy_finds_what_another_cpu_has_mapped() {
+    passes("a_copy_finds_what_another_cpu_has_mapped", 5_000);
+}
+#[test]
 fn a_fork_beside_a_copy() {
     passes("a_fork_beside_a_copy", 5_000);
 }
