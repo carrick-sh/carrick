@@ -101,6 +101,11 @@ jobs:
           an_alarm_and_a_wake_are_both_there
           no_wake_falls_between_the_last_look_and_the_sleep
           run_returns_once_nothing_is_left
+          the_drain_list_follows_the_cpu
+          idle_returns_for_a_wake_that_came_first
+          an_alarm_comes_in_time_and_once
+          each_cpu_has_an_alarm_of_its_own
+          memory_is_where_it_should_be
         env:
           MIRIFLAGS: -Zmiri-ignore-leaks -Zmiri-many-seeds=0..32
 
