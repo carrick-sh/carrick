@@ -162,7 +162,7 @@ carrick_wire::mistakes! {
         "carrick-ladder the_trips_of_one_line" says "trips to the host",
         "carrick-ladder hello_makes_exactly_these_requests" says "trips to the host"];
     /// The host may have stopped looking, and nobody tells it that there is more.
-    NobodyRings => ["carrick-ladder the_first_line" says "it is still waiting for the kernel"];
+    NobodyRings => ["carrick-ladder the_first_line" says "the kernel wasn't up in"];
     /// A CPU takes the replies, and only then clears the note that brought it there.
     LooksThenClears => ["carrick-ladder many_programs_side_by_side" says "it is still waiting for the kernel"];
     /// The last program has let go of a stream, and nobody tells the host.

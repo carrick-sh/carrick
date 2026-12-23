@@ -37,7 +37,7 @@ fn alone(test: impl FnOnce() + Send + 'static) {
     carrick_bare::alone(LIMIT, test)
 }
 fn machine() -> Machine {
-    builder(KERNEL.clone()).start(LIMIT).expect("a machine")
+    builder(KERNEL.clone()).start(LIMIT / 2).expect("a machine")
 }
 fn builder(kernel: Vec<u8>) -> Builder {
     Machine::builder(System::from_kernel_file(kernel)).memory(RAM)

@@ -43,7 +43,7 @@ fn machine(cpus: u32) -> Machine {
 fn with_memory(cpus: u32, bytes: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
     let machine = Machine::builder(kernel).cpus(cpus).memory(bytes);
-    machine.start(LIMIT).expect("a machine")
+    machine.start(LIMIT / 2).expect("a machine")
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 fn stop(machine: Machine) -> Counts {

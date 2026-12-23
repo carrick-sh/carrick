@@ -600,7 +600,7 @@ mod tests {
         Machine::builder(System::from_kernel_file(KERNEL.clone())).memory(RAM)
     }
     fn machine() -> Machine {
-        builder().start(LIMIT).expect("a machine")
+        builder().start(LIMIT / 2).expect("a machine")
     }
     /// Whatever the seed is, programs get random bytes that differ. So nobody else notices one that is easy to
     /// guess. That a byte is the same in all of these by chance happens once in 2^72 runs, for one place.

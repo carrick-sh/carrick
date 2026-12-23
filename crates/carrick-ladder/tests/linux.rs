@@ -232,7 +232,10 @@ mod carrick {
             Some(seed) => machine.seed(seed),
             None => machine,
         };
-        machine.memory(64 << 20).start(LIMIT).expect("a machine")
+        machine
+            .memory(64 << 20)
+            .start(LIMIT / 2)
+            .expect("a machine")
     }
     pub fn machine() -> Machine {
         start(&BOTH, None)

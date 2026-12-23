@@ -47,7 +47,8 @@ fn machine() -> Machine {
 fn with_cpus(cpus: u32) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
     let machine = Machine::builder(kernel).cpus(cpus).memory(64 << 20);
-    machine.start(LIMIT).expect("a machine")
+    // Less than the whole test has. So a start that hangs always says so itself, and not now one, now the other.
+    machine.start(LIMIT / 2).expect("a machine")
 }
 fn program(name: &str) -> LaunchSpec {
     let spec = PROGRAMS.iter().find(|spec| spec.name == name);
@@ -707,7 +708,7 @@ fn a_machine_has_enough_memory_or_is_refused() {
         for cpus in [1, 2, 64] {
             let start = |kernel, memory| {
                 let machine = Machine::builder(System::from_kernel_file(kernel));
-                machine.cpus(cpus).memory(memory).start(LIMIT)
+                machine.cpus(cpus).memory(memory).start(LIMIT / 2)
             };
             let least = |kernel, memory| match start(kernel, memory).err() {
                 Some(Error::TooLittleMemory { least }) => least,
