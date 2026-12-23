@@ -28,7 +28,10 @@ fn alone<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 pub fn passes(kernel: &TestKernel, test: &str, rounds: u32) -> End {
-    let end = alone(|| passes_on::<Machine>(kernel, OPTIONS, test, 2, rounds));
+    passes_with(kernel, test, 2, rounds)
+}
+pub fn passes_with(kernel: &TestKernel, test: &str, cpus: u32, rounds: u32) -> End {
+    let end = alone(|| passes_on::<Machine>(kernel, OPTIONS, test, cpus, rounds));
     println!("{test}: {end}");
     end
 }

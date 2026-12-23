@@ -465,7 +465,7 @@ Two locks of one level are held together only by `requeue` and wait-for-all, whi
 
 **Global locks:** only the page allocator, when a per-CPU cache of 64 pages runs dry. At 8 CPUs forking flat out I expect `FamilyL` under 5% busy *(estimate)*.
 
-**Spinlocks are plain test-and-set with a pause hint.** In a queued lock, the host can stop the vCPU that is next in line, and everyone behind it waits.
+**Spinlocks are test-and-set, and whoever waits goes first.** In a queued lock, the host can stop the vCPU that is next in line, and everyone behind it waits. But a plain test-and-set lock lets a CPU that opens it and wants it again at once shut the others out: on an M4, one waited up to 20 ms (#4521). So whoever has looked 50 times in vain says so. When the lock opens it is left to those who have waited so long, and somebody new holds back for at most 50 looks. If the host has stopped the one who has asked, that is lost once. **It doesn't matter what a look has found, or who has asked.** Two earlier versions made a difference there, and each shut a CPU out: `SpinLock` in `carrick-sync` tells how.
 
 ---
 
@@ -583,7 +583,7 @@ There are two, with different jobs:
 - **A read into pages that are present takes only the tables lock.** It never shuts out a fork or an `mmap` for longer than one page's copy. That was the hand-off's main complaint about the old lock.
 - **During a fork,** other threads go on reading and writing memory, and copying into pages that are still writable. Those that write to a page already lowered wait for the fork to end, as they must.
 - **The bound, both ways:** a release hands the lock to the next in line. Each thread has at most one place in the line. So a fork waits for at most one hold by each other thread, and a page of a copy waits for at most one hold by each of them. There's no reservation, no hint and no taking of turns, which is what #4383 needed to get a bound from a try-lock.
-- **Not covered:** the spinlock isn't fair. Its holds are short, and any thread that misses falls back to the fair lock.
+- **Only in part:** the spinlock is left to those who have waited for long, but among them anybody may be first. Whoever has just had it must wait as long again before it may go first. So a CPU isn't shut out, but there is no strict bound. On x86-64, with one other CPU that takes it without a pause, or with three, those had it a few dozen times during the longest waits. Its holds are short, and any thread that misses falls back to the fair lock.
 
 **Owning each page-table page separately** would let four threads copy at once without meeting. I'd not start there. Finding the entry's page means walking tables that another CPU may be freeing, so table pages would have to live until the space dies. *What decides:* 6.4's measurement has a four-thread case. If four threads copy less than three times as fast as one, split the tables lock by page-table page. `Tables` is private to one file, so nothing else changes.
 
