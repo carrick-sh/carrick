@@ -1,27 +1,52 @@
 #!/bin/sh
-# Warns of each job of a run of checks.yml that has used more than 70% of its `timeout-minutes`. GitHub kills a job at
-# its limit, and then nobody hears what it would have said. So a job that comes close has to be split before that.
-# `limits.sh RUN` looks at any run that is over. In CI it's the last job of the run that it looks at.
+# Warns of each job that has used more than 70% of its `timeout-minutes`. GitHub stops a job at its limit, and then
+# nobody hears what it would have said. So a job that comes close has to be split before that.
+#
+# In CI it is the job `limits`, the last one of checks.yml. `limits.sh RUN` looks at any run, with the limits that this
+# tree has. `limits.sh - WORKFLOW` takes the times from its input, a line for each job: the seconds, or `-`, and its name.
+#
+# That GitHub doesn't answer is no error. What the workflow file itself lacks is: a limit, or a job that `limits` has to
+# wait for.
 set -eu
 cd "$(dirname "$0")/.."
 run=${1:-$GITHUB_RUN_ID}
-limits=$(awk '/^  [a-z0-9-]+:$/ { job = $1 } $1 == "timeout-minutes:" { print job $2 }' .github/workflows/checks.yml)
-jobs=$(gh api "repos/${GITHUB_REPOSITORY:-carrick-sh/carrick}/actions/runs/$run/jobs?per_page=100" \
+workflow=${2:-.github/workflows/checks.yml}
+silent=
+if [ "$run" = - ]; then
+    times=$(cat)
+elif ! times=$(gh api --paginate "repos/${GITHUB_REPOSITORY:-carrick-sh/carrick}/actions/runs/$run/jobs?per_page=100" \
     --jq '.jobs[] | select(.conclusion != "skipped")
-        | "\(if .completed_at then (.completed_at | fromdate) - (.started_at | fromdate) else "-" end) \(.name)"')
-printf '%s\n' "$jobs" | awk -v limits="$limits" -v ours="${GITHUB_JOB-}" '
-    BEGIN {
-        n = split(limits, all, "\n")
-        for (i = 1; i <= n; i++) { split(all[i], one, ":"); limit[one[1]] = one[2] }
+        | "\(if .completed_at then (.completed_at | fromdate) - (.started_at | fromdate) else "-" end) \(.name)"'); then
+    echo "::warning::GitHub doesn't say how long the jobs of run $run took, so nobody has looked"
+    times='' silent=yes
+fi
+printf '%s\n' "$times" | awk -v ours="${GITHUB_JOB-}" -v silent="$silent" '
+    function wrong(what) { print "::error::" what; bad = 1 }
+    # First the workflow. A step may have a limit of its own, further in.
+    FNR == NR {
+        if (/^jobs:/) in_jobs = 1
+        if (in_jobs && /^  [a-z0-9-]+:$/) { job = $1; sub(/:/, "", job); limit[job] = 0 }
+        if (/^    timeout-minutes: [0-9]+/) limit[job] = $2
+        if (/^    needs: / && job == "limits") { needs = $0 " "; gsub(/[^a-z0-9-]+/, " ", needs) }
+        next
     }
-    # In a matrix the name goes on after the job, as in `miri-jobs (kills_at_any_time)`.
-    { seconds = $1; job = $2; sub(/^[^ ]+ /, "") }
-    job == ours { next }
-    seconds == "-" { print "::error::" $0 " is not over. It belongs into `needs`"; wrong = 1; next }
-    !(job in limit) { print "::error::checks.yml has no limit for " $0; wrong = 1; next }
-    {
+    # Then the times. In a matrix the name goes on after the job, as in `miri-jobs (kills_at_any_time)`.
+    NF {
+        seconds = $1; job = $2; sub(/^[^ ]+ /, "")
+        if (job == ours) next
+        looked = 1
+        if (!(job in limit)) { wrong($0 " is no job of this workflow"); next }
+        if (seconds == "-") { print "::warning::GitHub does not say when it was over: " $0; next }
+        if (!limit[job]) next
         used = sprintf("%.1f of %d minutes, %d%%", seconds / 60, limit[job], seconds / limit[job] / 0.6)
         print used ": " $0
-        if (seconds > limit[job] * 60 * 0.7) print "::warning title=Split this job::" $0 " has used " used
+        if (seconds * 10 > limit[job] * 60 * 7) print "::warning title=Split this job::" $0 " has used " used
     }
-    END { exit wrong }'
+    END {
+        for (job in limit) {
+            if (!limit[job]) wrong(job " has no limit")
+            if ("limits" in limit && job != "limits" && !index(needs, " " job " ")) wrong("limits does not wait for " job)
+        }
+        if (!looked && !silent) wrong("there is no job to look at")
+        exit bad
+    }' "$workflow" -
