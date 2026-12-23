@@ -1138,6 +1138,8 @@ At the end of each that doesn't stop the kernel, the kernel looks whether every 
 
 *Planted:* the eight that T6 tried and that no test of its own noticed, and `ClosesBeforeTheBytes`. They are in `carrick-kernel/src/mistakes.rs`.
 
+*Under Miri:* the four of these where two CPUs or two programs meet, with fewer lines and jobs. There a request that the host reads too early is an old one. An x86 machine can't show that: with `TailRelaxed` or `LookRelaxed` planted in the ring, all of `streams.rs` passes on one, and `the_last_end_closes_after_the_bytes` fails under Miri. Its borrow rules are off, because they take minutes for the table of 16,384 slots.
+
 *Later:* `Stream::read` and `Incoming`: slice 3, the first program that reads standard input. `Accept`, options, half-close: slice 8.
 
 ### 1.3c The control thread and jobs (B)

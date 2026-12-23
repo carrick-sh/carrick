@@ -106,7 +106,7 @@ impl One {
         self.alarm.lock().expect("a panic ends the process")
     }
 }
-/// Who sleeps. Under Miri no CPU touches it until it halts.
+/// Who sleeps. Under Miri no CPU touches it until it halts, unless the kernel has a [`Host`].
 struct Power {
     idle: [bool; MAX_CPUS],
     /// Where the [`Host`] wants CPUs to stop, and who has.
@@ -330,32 +330,40 @@ impl Machine {
     fn waits_for_a_host(&self, power: &Power) -> bool {
         // The alarms come first, as in `look_around`.
         let alarm = self.cpus.iter().any(|one| one.alarm().is_some());
-        !alarm && self.all_rest(power)
+        let all_rest = if cfg!(miri) {
+            self.all_asleep(power)
+        } else {
+            self.all_rest(power)
+        };
+        !alarm && all_rest
     }
     fn all_finished(&self) -> bool {
         self.finished.load(Acquire) == self.cpus.len()
     }
     fn wait_until_over(&self) {
+        let over = |power: &Power| {
+            if cfg!(miri) {
+                self.ends(power) && self.all_asleep(power)
+            } else {
+                self.is_over(power)
+            }
+        };
+        drop(self.wait_while(|power| !over(power)))
+    }
+    /// For a test's side, which has no CPU. Under Miri nobody says that something has changed, so it looks again
+    /// and again.
+    fn wait_while(&self, goes_on: impl Fn(&Power) -> bool) -> MutexGuard<'_, Power> {
         if cfg!(miri) {
-            // If nobody has moved between two looks, all were asleep at once. An alarm may still be due.
-            let look = |power: &Power| -> Option<Vec<usize>> {
-                let nap = |one: &One| {
-                    let empty = one.head.pending.load(SeqCst) == 0;
-                    let nap = one.naps.load(Acquire);
-                    (empty && nap % 2 == 1).then_some(nap)
-                };
-                let awake = self.cpus.iter().filter(|one| !power.has_halted(one));
-                awake.map(nap).collect()
-            };
-            let over = |power: &Power| {
-                self.ends(power) && look(power).is_some_and(|naps| look(power) == Some(naps))
-            };
-            while !over(&self.power()) {
+            loop {
+                let power = self.power();
+                if !goes_on(&power) {
+                    return power;
+                }
+                drop(power);
                 thread::yield_now()
             }
-            return;
         }
-        let goes_on = |power: &mut Power| !self.is_over(power);
+        let goes_on = |power: &mut Power| goes_on(power);
         let over = self.over.wait_timeout_while(self.power(), LIMIT, goes_on);
         let (power, late) = over.expect("a panic ends the process");
         if late.timed_out() {
@@ -367,6 +375,24 @@ impl Machine {
             let all: Vec<String> = self.cpus.iter().map(what).collect();
             stop(&format!("after {LIMIT:?}, {}", all.join(", ")))
         }
+        power
+    }
+    /// Only for Miri. If nobody has moved between two looks, all were asleep at once. An alarm may still be due.
+    fn all_asleep(&self, power: &Power) -> bool {
+        let rests = |one: &One| {
+            let held = power.held[one.head.id.0 as usize].is_some();
+            held || power.has_halted(one)
+        };
+        let look = || -> Option<Vec<usize>> {
+            let nap = |one: &One| {
+                let empty = one.head.pending.load(SeqCst) == 0;
+                let nap = one.naps.load(Acquire);
+                (empty && nap % 2 == 1).then_some(nap)
+            };
+            let others = self.cpus.iter().filter(|one| !rests(one));
+            others.map(nap).collect()
+        };
+        look().is_some_and(|naps| look() == Some(naps))
     }
     /// Under a mistake, nobody waits for this thread any more. So it never goes on. If it did, the test could
     /// still see what it does next before the process has ended, and then the mistake would go unnoticed.

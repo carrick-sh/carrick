@@ -102,11 +102,13 @@ fn writes_share_a_send() {
 /// program copies its own.
 #[test]
 fn two_writers_keep_their_lines_whole() {
+    // More than a stream holds.
+    const LINES: u64 = if cfg!(miri) { 50 } else { 400 };
     alone("two_writers_keep_their_lines_whole", || {
         let mut host = boot(2);
         let mut slow = Slow::new(1000);
         host.hold(WAIT);
-        launch(&mut host, 1, [0, 1, 0], &writers(400, 800));
+        launch(&mut host, 1, [0, 1, 0], &writers(LINES, 2 * LINES));
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, WAIT);
         // Not sooner, because its line is loaded with its code.
@@ -121,7 +123,7 @@ fn two_writers_keep_their_lines_whole() {
         let [all] = &*slow.closed else {
             panic!("one stream, closed once: {}", slow.closed.len())
         };
-        for (got, wanted) in sorted(all, 400, 800) {
+        for (got, wanted) in sorted(all, LINES, 2 * LINES) {
             assert!(got == wanted, "two writers got in each other's way")
         }
         stop(host)
@@ -200,6 +202,7 @@ fn a_write_that_faults_halfway() {
 /// nobody waits for them. Another program has the stream too, and the host answers what that one has sent.
 #[test]
 fn a_host_that_closes_beside_a_writer() {
+    const JOBS: u32 = if cfg!(miri) { 3 } else { 100 };
     alone("a_host_that_closes_beside_a_writer", || {
         const LINE: usize = 100;
         let until_it_fails = Step::Until {
@@ -218,7 +221,7 @@ fn a_host_that_closes_beside_a_writer() {
         ];
         let code = code(&[&own[..], &child].concat());
         let mut host = boot(2);
-        for job in 1..=100 {
+        for job in 1..=JOBS {
             for at in [HERE, THERE, WAIT] {
                 host.hold(at)
             }
@@ -359,7 +362,8 @@ struct Out {
 /// closes them. What it does take is right, and it is there before it hears that the program is over.
 #[test]
 fn a_host_that_answers_in_any_order() {
-    const JOBS: u32 = 400;
+    const JOBS: u32 = if cfg!(miri) { 4 } else { 400 };
+    const LINES: usize = if cfg!(miri) { 12 } else { 300 };
     alone("a_host_that_answers_in_any_order", || {
         let mut host = boot(4);
         let mut dice = Dice(4434);
@@ -369,7 +373,8 @@ fn a_host_that_answers_in_any_order() {
         loop {
             let running = next - 1 - over;
             if next <= JOBS && running < 20 && dice.below(4) == 0 {
-                let (times, child) = (1 + dice.below(300) as u64, dice.below(3) as u64 * 100);
+                let times = 1 + dice.below(LINES) as u64;
+                let child = (dice.below(3) * LINES / 3) as u64;
                 let stdio = [0, next, [0, next][dice.below(2)]];
                 launch(&mut host, next, stdio, &writers(times, child));
                 let new = Known {
