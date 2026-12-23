@@ -75,7 +75,7 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.carrick-sync]
 opt-level = 3
-# Two CPUs miss each other for a few nanoseconds. Unoptimised code never gets there in time to show it.
+# Its ring misses a fence for a few nanoseconds only. Unoptimised, the receiver never came in time to show it.
 [profile.dev.package.carrick-wire]
 opt-level = 3
 
