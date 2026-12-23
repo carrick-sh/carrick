@@ -5,6 +5,7 @@
 //! `programs/std`.
 
 use crate::toy::MAX_CODE;
+use carrick_wire::wrong;
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -293,7 +294,9 @@ pub fn named(name: &str) -> &'static Spec {
 
 /// What carrick has to do on this CPU as real Linux does it, to close slice 2.
 pub fn slice_2(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
-    SLICE_2.iter().filter(move |case| case.spec().is_for(arch))
+    let forgotten = |case: &Case| wrong!(ListForgetsOne) && case.name == "ppid";
+    let cases = SLICE_2.iter().filter(move |case| !forgotten(case));
+    cases.filter(move |case| case.spec().is_for(arch))
 }
 const SLICE_2: &[Case] = &[
     Case::plain("first_child"),

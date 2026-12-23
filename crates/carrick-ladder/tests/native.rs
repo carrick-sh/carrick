@@ -166,6 +166,25 @@ fn both_cpus_say_the_same() {
     assert_eq!(differ, ["maps", "null"]);
 }
 
+/// Slice 2 has the old carrick's programs that `docs/design/linux-tests.md` gives it, and no other.
+#[test]
+fn the_list_is_the_query() {
+    use carrick_ladder::programs::{ProgramKind, TargetArch, slice_2};
+    use std::collections::BTreeSet;
+
+    const PAGE: &str = include_str!("../../../docs/design/linux-tests.md");
+    let title = "\n## Programs that slice 2 must pass";
+    let list = PAGE
+        .split_once(title)
+        .expect("the page has slice 2's list")
+        .1;
+    let list = list.split("\n## ").next().expect("a first part");
+    let query: BTreeSet<&str> = list.split('`').skip(1).step_by(2).collect();
+    let cases = slice_2(TargetArch::Aarch64).filter(|case| case.spec().kind == ProgramKind::Std);
+    let ours: BTreeSet<&str> = cases.map(|case| case.program).collect();
+    assert_eq!(ours, query, "ours, and the page's");
+}
+
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn native_linux_agrees_with_the_record() {
