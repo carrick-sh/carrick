@@ -295,7 +295,7 @@ impl Board {
             return Ok(());
         };
         tell(question, Verb::Kill, job);
-        self.wait(|now| (now.asked > before || wrong!(KillReturnsTooEarly)).then_some(()))
+        self.wait(|now| (now.asked != before || wrong!(KillReturnsTooEarly)).then_some(()))
     }
     /// Nobody will ask for this one again.
     pub fn forget(&self, job: JobId) {
@@ -431,7 +431,7 @@ impl Board {
             "asks for a command, and has no room for one"
         } else {
             now.asking = Some((into, reply));
-            now.asked += 1;
+            now.asked = now.asked.wrapping_add(1);
             self.changed.notify_all();
             return Ok(());
         };
