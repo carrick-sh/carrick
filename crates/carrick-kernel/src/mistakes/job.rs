@@ -1,0 +1,31 @@
+//! What can go wrong in `job.rs`, and who notices.
+carrick_wire::mistakes! {
+    /// A job doesn't wait until the host has its program's output. So the embedder hears that the program has
+    /// ended, and may ask for its output too early.
+    ReportBeforeTheBytes => ["carrick-ladder the_first_line" says "the program's output"];
+    /// A job has reported that its program runs, and doesn't wait until it ends.
+    JobForgetsItsNextStep => ["carrick-ladder the_first_line"
+        says "a job went before the host knew how its program ended"];
+    /// A launch fails, and the host hears of that before it hears of the program's streams.
+    FailsBeforeTheOpens => [
+        "carrick-ladder many_programs_that_never_run" says ", which nobody offers",
+        "carrick-ladder a_launch_that_fails_beside_a_slow_host" says "is over, and an `Open` of it isn't answered"];
+    /// A job waits for the first of its streams, and not for the others.
+    EmptyOneOnly => ["carrick-ladder the_exit_report_follows_the_output"
+        says "the program is over, and its output isn't here"];
+    /// The same, but for its standard error only.
+    StderrIsForgotten => ["carrick-ladder the_exit_report_follows_the_output"
+        says "the program is over, and its output isn't here"];
+    /// A job is reported while the host still has to take the very last byte.
+    OneByteLess => ["carrick-ladder the_exit_report_follows_the_output"
+        says "the program is over, and its output isn't here"];
+    /// A kill comes for a job that is over, and the kernel stops.
+    FinishedJobIsAMistake => ["carrick-ladder a_kill_for_a_finished_job_is_no_mistake"
+        says "a kill for a job that isn't there"];
+    /// A job has news while another one's are on their way, and nobody hears of it.
+    SecondReportIsLost => ["carrick-ladder two_programs_that_end_at_once_are_both_reported"
+        says "a job went before the host knew how its program ended"];
+    /// A job waits until nobody can write to its streams any more, and not only its own program.
+    WaitsForTheLastEnd => ["carrick-ladder a_child_that_keeps_stdout_doesnt_hold_the_report"
+        says "its child is still there"];
+}

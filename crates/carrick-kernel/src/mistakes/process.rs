@@ -1,0 +1,35 @@
+//! What can go wrong in `process.rs`, and who notices.
+carrick_wire::mistakes! {
+    /// A process is over, and its space isn't.
+    ProcessKeepsItsSpace => ["carrick-ladder a_process_ends_in_order" says "left: 12394"];
+    /// Somebody sees that a process is closed, and its role hasn't ended.
+    ClosedBeforeItsRoleEnds => ["carrick-ladder a_process_ends_in_order" says "it was closed after"];
+    /// Somebody sees that a process is closed, and what its role has dropped is still there.
+    ClosedBesideErrands => ["carrick-ladder a_process_ends_in_order" says "it was closed after"];
+    /// A process is killed, and its thread never hears of it.
+    KillTellsNobody => ["carrick-ladder a_kill_ends_a_program"
+        says "a process ends, and its thread hasn't heard of it"];
+    /// Two want to end a process, and the second one says how it has ended.
+    TheSecondEndWins => [
+        "carrick-ladder the_first_to_end_a_process_wins"
+            says "the first one to end it hasn't won",
+        "carrick-ladder a_kill_meets_a_programs_own_end"
+            says "the first one to end it hasn't won"];
+    /// A load fails, and its process doesn't end.
+    FailedLoadStaysOpen => [
+        "carrick-ladder a_load_that_fails_ends_the_process"
+            says "LEAVE: the last thread left a process that hadn't ended",
+        "carrick-ladder a_kill_meets_a_programs_own_end"
+            says "LEAVE: the last thread left a process that hadn't ended"];
+    /// A program is killed while it loads, and the host hears what the personality has made of that.
+    LoadHidesTheKill => ["carrick-ladder a_stuck_load_can_be_killed" says "NotStarted(BadProgram)"];
+    /// `Stop` ends the first program, and forgets the others.
+    StopEndsOneProgram => ["carrick-ladder stop_ends_everything_and_halts"
+        says "LEAVE: the machine is over, and a program isn't"];
+    /// `Stop` ends every program first, and one that comes just after that still starts.
+    ClosesAfterTheWalk => ["carrick-ladder a_child_comes_while_programs_are_ended"
+        says "LEAVE: the machine is over, and a program isn't"];
+    /// A process is ended before it has a thread, and then the thread comes and never hears of it.
+    JoinsWhatHasEnded => ["carrick-ladder a_stop_before_a_child_has_a_thread"
+        says "a process ends, and its thread hasn't heard of it"];
+}

@@ -1,0 +1,116 @@
+//! What can go wrong in `sched.rs`, and who notices.
+carrick_wire::mistakes! {
+    /// A thread is ready and a CPU sleeps, and nobody tells it.
+    QueueDoesntWake => ["carrick-ladder two_threads_pass_a_token"
+        says "one waits, and no CPU takes the other"] only_waits 1;
+    /// A CPU finds nothing to run and goes to sleep, though a thread has come meanwhile.
+    SleepsBesideAThread => ["carrick-kernel sched::tests::no_cpu_sleeps_beside_a_thread"
+        says "a CPU sleeps beside a thread"];
+    /// A thread says that it sleeps while it still stands on its stack. Another CPU may run it then.
+    ParksOnItsOwnStack => ["carrick-ladder two_threads_pass_a_token"
+        says "a thread parks while it stands on its stack"];
+    /// A thread that ends keeps its stack.
+    StackNotGivenBack => [
+        "carrick-ladder nothing_is_left_after_a_program"
+            says "STACK: the threads don't have the stacks that are out",
+        "carrick-ladder a_thread_is_whole_on_the_next_cpu"
+            says "STACK: the threads don't have the stacks that are out"];
+    /// An idle CPU sleeps, and doesn't know that somebody waits for a time.
+    IdleForgetsTheAlarm => ["carrick-ladder a_wait_ends_in_time_on_an_idle_cpu"
+        says "every thread sleeps, and the row isn't over"];
+    /// An idle CPU's alarm is set, and somebody there waits for an earlier time.
+    KeepsTheLaterAlarm => ["carrick-ladder an_earlier_time_moves_the_alarm"
+        says "TIME: a CPU goes to sleep, and its alarm comes too late"];
+    /// The same, but the kernel thinks that it has moved the alarm. Only a clock shows that.
+    AnEarlierAlarmIsOnlyNoted => ["carrick-ladder an_earlier_time_moves_the_alarm"
+        says "an earlier time waited for the later alarm"];
+    /// The clock has let an object go, and the CPU sleeps before it has told it.
+    IdleSleepsOnErrands => ["carrick-ladder a_wait_ends_in_time_on_an_idle_cpu"
+        says "an object waits for nothing: it was granted, and it never ran"];
+    /// An idle CPU keeps the last space that it had, and all its memory, though the process is long gone.
+    IdleKeepsItsSpace => ["carrick-ladder an_idle_cpu_keeps_no_space" says "never came back"];
+    /// A thread is made, and never comes into the run queue.
+    NewThreadIsntQueued => ["carrick-ladder a_thread_is_whole_on_the_next_cpu"
+        says "a thread could run, and nobody has queued it"];
+    /// A CPU takes a thread, and keeps the space of the one before it.
+    SpaceNotSwitched => [
+        "carrick-ladder two_programs_pass_a_token"
+            says "a CPU runs a program, and has another space than the program's",
+        "carrick-ladder the_toy_beside_hello"
+            says "a CPU runs a program, and has another space than the program's",
+        "carrick-ladder a_token_beside_hello"
+            says "a CPU runs a program, and has another space than the program's"];
+    /// A thread sleeps, and other programs use the vector registers and the thread pointer. It gets what they
+    /// have left there.
+    ExtraStaysBehind => ["carrick-ladder a_program_keeps_its_registers"
+        says "left: End { how: Exited, code: 2 }"];
+    /// Somebody waits for an earlier time than the CPU's alarm, and the CPU goes back to its program.
+    EarlierTimeForgotten => ["carrick-ladder a_call_sets_a_time" says "nobody has heard it: 1"];
+    /// Somebody waits for a time on another CPU's clock. Nobody minds, because it isn't the first one there.
+    LaterTimeOnAnyClock => ["carrick-ladder a_time_on_another_cpus_clock"
+        says "failed: halt 0 (done="];
+    /// The alarm has rung too early, and its CPU thinks that it is still set.
+    RungAlarmStaysSet => ["carrick-ladder a_deadline_passes_while_a_program_runs"
+        says "whoever is to end it still sleeps"] only_waits 1;
+    /// A thread is told something while its program computes, and nobody interrupts its CPU.
+    NudgeWakesNobody => ["carrick-ladder a_kill_ends_a_program"
+        says "a program computes that should have ended"] only_waits 1;
+    /// A thread has slept and goes on at another CPU, and nobody hears of it. Its next alert goes to the old one.
+    OnlyItsFirstCpuIsKnown => ["carrick-ladder a_kill_finds_a_program_at_its_new_cpu"
+        says "a program computes that should have ended"] only_waits 1;
+    /// Whoever has just set a time for its CPU goes to sleep at once if a lock is taken.
+    EarlierTimeEndsTheTries => ["carrick-ladder a_call_sets_a_time"
+        says "whoever has set a time doesn't try for a lock"];
+    /// The crash record doesn't say which thread ran.
+    PanicHasNoThread => ["carrick-ladder a_panic_is_recorded" says "thread: 0, why: "];
+    /// A CPU that wakes goes on, and doesn't ask whether another one is looking at everything.
+    LeavesDuringTheCheck => [
+        "carrick-ladder nobody_leaves_idle_during_the_check"
+            says "a CPU goes on while another one looks at everything",
+        "carrick-ladder a_late_nudge_waits_for_the_check"
+            says "a CPU goes on while another one looks at everything",
+        "carrick-ladder a_cpu_that_wakes_waits_for_the_one_that_looks"
+            says "a CPU goes on while another one looks at everything"];
+    /// A CPU that wakes sees to its alarm first, and only then asks whether another one is looking at everything.
+    WorksBeforeItAsks => ["carrick-ladder a_cpu_that_wakes_waits_for_the_one_that_looks"
+        says "a CPU goes on while another one looks at everything"];
+    /// A CPU that wakes looks for a check before it has the lock, and not again once it has it. One may have begun
+    /// in between.
+    LooksOnlyWithoutTheLock => ["carrick-ladder a_cpu_wakes_just_as_the_last_one_goes_to_sleep"
+        says "a CPU goes on while another one looks at everything"];
+    /// An idle CPU sleeps, and doesn't know that the host owes it a reply. So the machine looks over.
+    IdleForgetsTheHost => ["carrick-ladder the_first_line" says "SLOT: the machine is over"];
+    /// A CPU takes the replies, and only then clears the note that brought it there.
+    LooksThenClears => ["carrick-ladder many_programs_side_by_side" says "it is still waiting for the kernel"] only_waits 0;
+    /// A thread waits for a CPU, and the program that an interrupt has stopped goes on.
+    ProgramKeepsItsCpu => ["carrick-ladder a_command_gets_a_cpu"
+        says "the kernel sleeps, and wants no command"];
+    /// An interrupt comes for a CPU, and a thread that didn't sleep after all goes on there. Nobody remembers the
+    /// interrupt.
+    WhoGoesOnForgetsTheOthers => ["carrick-ladder a_command_comes_as_a_wait_ends"
+        says "a command waits for a program whose wait is over"];
+    /// A sleeper's time has come, and its alarm hasn't rung yet when the CPU looks. Nobody remembers that it was woken.
+    LateAlarmsDontCount => ["carrick-ladder a_time_comes_before_its_alarm"
+        says "it still sleeps, beside a program that computes"];
+    /// A program gives way between any two steps, and nobody keeps its registers.
+    GivesWayWithoutItsRegisters => ["carrick-ladder a_program_that_gives_way_keeps_its_registers"
+        says "it has lost its number"];
+    /// Nobody waits for the CPU, and each interrupt costs a trip to the scheduler and back all the same.
+    GivesWayToNobody => ["carrick-ladder an_interrupt_for_nobody_is_no_switch" says "it gives way to nobody"];
+    /// A program is killed while it waits for a CPU, and it leaves when all before it have had theirs.
+    KilledWaitsItsTurn => ["carrick-ladder a_command_gets_a_cpu"
+        says "a command waits for programs that compute"];
+    /// A program kills one that sleeps, and goes on. Nobody looks for the other one until something interrupts the CPU.
+    KillerForgetsWhoSlept => ["carrick-ladder a_program_kills_another_one"
+        says "waits for the one that has killed it: it slept"];
+    /// The same, for one that waits for the CPU.
+    KillerForgetsWhoWaits => ["carrick-ladder a_program_kills_another_one"
+        says "waits for the one that has killed it: it is new"];
+    /// A program wakes a thread that goes first. It leaves its CPU for that one, though another CPU has been woken and
+    /// is on its way.
+    EachWakerGivesWay => ["carrick-ladder a_killer_keeps_its_cpu"
+        says "only the child needs a CPU"];
+    /// A CPU has been woken and has a thread now. The others still count on it.
+    StaysOnItsWay => ["carrick-ladder a_program_kills_another_one"
+        says "waits for the one that has killed it: it slept"];
+}
