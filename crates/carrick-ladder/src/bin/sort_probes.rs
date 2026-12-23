@@ -2926,6 +2926,38 @@ mod linux {
         );
     }
 
+    /// `carrick-linux-abi` has the list. If this fails, put the lines that it prints into `DESIGN.md`.
+    #[test]
+    fn the_design_has_every_feature() {
+        use carrick_linux_abi::{Errno, Feature};
+        let says = |refusal: Option<Errno>| match refusal {
+            None => "open",
+            Some(Errno::EINVAL) => "EINVAL",
+            Some(Errno::EAFNOSUPPORT) => "EAFNOSUPPORT",
+            Some(other) => panic!("write down what {other:?} is called"),
+        };
+        let lines = Feature::ALL.iter().map(|feature| {
+            let entry = feature.entry();
+            let calls = entry.calls.iter().map(|call| call.name);
+            let needs = entry.needs.iter().map(|one| one.entry().name);
+            let flags = entry.flags.iter().map(|flag| {
+                let says = says(flag.refusal);
+                format!("`{}` in `{}`: {says}", flag.name, flag.call)
+            });
+            let cells = [
+                code_list([entry.name]),
+                entry.what.trim_end_matches('.').to_owned(),
+                code_list(needs),
+                code_list(calls),
+                flags.collect::<Vec<_>>().join(", "),
+                code_list(entry.files),
+            ];
+            format!("| {} |\n", cells.join(" | "))
+        });
+        let lines: String = lines.collect();
+        assert!(DESIGN.contains(&lines), "DESIGN.md should say:\n{lines}");
+    }
+
     /// The numbers after each "row" or "rows": "rows 2 to 4, 6 and 9" are five.
     #[cfg(test)]
     fn rows_in(text: &str) -> Vec<u32> {

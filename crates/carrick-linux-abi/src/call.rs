@@ -86,6 +86,7 @@ macro_rules! numbers {
 
 pub mod x86_64 {
     use super::Call;
+    use crate::Feature;
     use carrick_wire::low_half;
 
     numbers! {
@@ -147,10 +148,19 @@ pub mod x86_64 {
     pub fn call<T>(number: u64, args: [T; 6]) -> (Call, [T; 6]) {
         (named(low_half(number)), args)
     }
+    /// Whose call `rax` asks for, by the same 32 bits. `None` if every program has it, or if nobody knows it. Whether anybody
+    /// has written it yet makes no difference.
+    ///
+    /// Bare: the register with the call's number, and this makes a [`Feature`] of it.
+    #[inline]
+    pub fn feature(number: u64) -> Option<Feature> {
+        Feature::on_x86_64(low_half(number))
+    }
 }
 
 pub mod aarch64 {
     use super::Call;
+    use crate::Feature;
     use carrick_wire::{low_half, wrong};
 
     numbers! {
@@ -217,6 +227,14 @@ pub mod aarch64 {
             same => same,
         };
         (call, args)
+    }
+    /// Whose call `x8` asks for, by the same 32 bits. `None` if every program has it, or if nobody knows it. Whether anybody
+    /// has written it yet makes no difference.
+    ///
+    /// Bare: the register with the call's number, and this makes a [`Feature`] of it.
+    #[inline]
+    pub fn feature(number: u64) -> Option<Feature> {
+        Feature::on_aarch64(low_half(number))
     }
 }
 

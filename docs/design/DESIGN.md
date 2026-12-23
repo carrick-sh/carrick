@@ -770,6 +770,26 @@ The sizes help us share out the work. No slice stops or closes because of one.
 
 Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which the census never saw. They belong to slice 2, too. Any other call that isn't in the table gets its slice when the first program needs it. **A name alone isn't enough to sort by,** because some calls come in stages: `clone` makes threads from slice 4 on, handlers run and `poll` waits from slice 5 on, and `fcntl` locks records from slice 7 on.
 
+**The features** that can be switched off (charter, decision 14). `carrick-linux-abi/src/features.rs` is the only list, and a test compares this table with it. If a feature is off, its calls answer ENOSYS, and its files aren't there. A flag has the answer that is behind it. *Open* means that no man page tells, so whoever writes that call asks a real Linux first.
+
+| Feature | What it is | Needs | Calls | In other calls | Files |
+|---|---|---|---|---|---|
+| `sockets` | Sockets, between programs and to other machines |  | `socket`, `connect`, `accept`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `shutdown`, `bind`, `listen`, `getsockname`, `getpeername`, `socketpair`, `setsockopt`, `getsockopt`, `accept4`, `recvmmsg`, `sendmmsg` |  | `/proc/sys/net/core/somaxconn` |
+| `internet` | Sockets of the internet: TCP and UDP, over IPv4 and IPv6 | `sockets` |  | `AF_INET` in `socket`: EAFNOSUPPORT, `AF_INET6` in `socket`: EAFNOSUPPORT | `/proc/net/igmp6` |
+| `terminals` | Terminals, and pairs of them that a program makes itself |  |  |  | `/dev/ptmx`, `/dev/pts`, `/dev/tty`, `/dev/tty0` |
+| `epoll` | Waiting for many descriptors with epoll |  | `epoll_ctl`, `epoll_pwait`, `epoll_create1`, `epoll_pwait2`, `epoll_create`, `epoll_wait` |  |  |
+| `event-fds` | Counters, signals and timers that are descriptors |  | `timerfd_create`, `timerfd_settime`, `timerfd_gettime`, `signalfd4`, `eventfd2`, `signalfd`, `eventfd` |  |  |
+| `pidfds` | Processes as descriptors |  | `pidfd_send_signal`, `pidfd_open`, `pidfd_getfd` | `CLONE_PIDFD` in `clone`: open, `P_PIDFD` in `waitid`: open |  |
+| `inotify` | News of changed files |  | `inotify_add_watch`, `inotify_rm_watch`, `inotify_init1`, `inotify_init` |  | `/proc/sys/fs/inotify` |
+| `file-locks` | Locks on files, whole or in part |  | `flock` | `F_GETLK` in `fcntl`: open, `F_SETLK` in `fcntl`: open, `F_SETLKW` in `fcntl`: open | `/proc/locks` |
+| `file-handles` | Files by a handle instead of a name |  | `name_to_handle_at`, `open_by_handle_at` |  |  |
+| `ptrace` | Looking into another process and steering it, as a debugger does |  | `ptrace`, `process_vm_readv`, `process_vm_writev` | `CLONE_PTRACE` in `clone`: open | `/proc/<pid>/mem` |
+| `seccomp` | Filters for a program's own calls |  | `seccomp` | `PR_SET_SECCOMP` in `prctl`: EINVAL, `PR_GET_SECCOMP` in `prctl`: open | `/proc/sys/kernel/seccomp` |
+| `io-uring` | Calls that go through a ring in shared memory |  | `io_uring_setup`, `io_uring_enter`, `io_uring_register` |  |  |
+| `sysv-ipc` | Shared memory, semaphores and messages of System V |  | `shmget`, `shmat`, `shmctl`, `semget`, `semop`, `semctl`, `shmdt`, `msgget`, `msgsnd`, `msgrcv`, `msgctl`, `semtimedop` | `CLONE_NEWIPC` in `clone`: EINVAL, `CLONE_SYSVSEM` in `clone`: open | `/proc/sysvipc` |
+| `cgroups` | Groups of processes with limits, and their files |  |  | `CLONE_NEWCGROUP` in `clone`: open | `/proc/<pid>/cgroup`, `/proc/cgroups`, `/sys/fs/cgroup` |
+| `rseq` | Short pieces of code that begin again if another thread gets the CPU |  | `rseq` |  |  |
+
 **The old carrick's Linux test programs,** 564 in `conformance-probes/` on `old`, are sorted by slice in #4438. **From slice 2 on, a slice names its programs from that table before its code is written,** with fresh records from real Linux on both CPUs, and it closes only when all of them pass. A program is in a slice's list and must pass, or it isn't in the list. There is no list of known gaps.
 
 - **The records are taken as carrick will run the program:** as process 1 of its own PID namespace, because eight programs answer differently there; with `/dev/null` as standard input; with files that root really owns, on a read-only root until slice 6; and with fixed limits.
