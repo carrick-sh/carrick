@@ -1,7 +1,7 @@
 //! What neutral code may ask of a guest CPU. It names no instruction set.
 //!
 //! Interrupts stay on in the kernel. A handler only sets a bit in [`CpuHead::pending`], so nothing
-//! here lets neutral code turn them off.
+//! here lets neutral code turn them off. A CPU that has something to do before it goes on sets one too.
 #![no_std]
 
 use core::{

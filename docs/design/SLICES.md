@@ -438,7 +438,7 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 | `each_cpu_ran_a_thread`. Two threads each stay on their CPU until they have seen the other. Every row starts with that | – |
 | `a_load_that_fails_ends_the_process` | `FailedLoadStaysOpen` |
 | `a_launch_without_memory`, at each of the 12 places where one can fail. It takes all memory, and gives back so many frames, and so many pieces of the heap of one size | `LaunchLosesItsStack` |
-| `a_process_ends_in_order`: the thread's role, what that has dropped, the process's role, what that has dropped, and only then can anybody see it closed. No frame of its space is out by then (since T4b) | `ThreadsErrandsWait`, `ProcessKeepsItsSpace`, `CpuKeepsADeadSpace`, `ClosedBeforeItsRoleEnds`, `ClosedBesideErrands` |
+| `a_process_ends_in_order`: the thread's role, what that has dropped, the process's role, what that has dropped, and only then can anybody see it closed. No frame of its space is out by then, if the program never left the CPU where it ends (since T4b). Another CPU where it once slept may keep the space until it is idle or takes another program | `ThreadsErrandsWait`, `ProcessKeepsItsSpace`, `CpuKeepsADeadSpace`, `ClosedBeforeItsRoleEnds`, `ClosedBesideErrands` |
 | `a_panic_is_recorded` | `PanicHasNoThread` |
 | `nothing_is_left_after_a_program`: frames, objects and stacks, by their counts. Every row ends with that | `StackNotGivenBack` |
 | `an_idle_cpu_keeps_no_space`. A program sleeps on a CPU, and goes on elsewhere | `IdleKeepsItsSpace` |
@@ -451,7 +451,7 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 
 *Files:* `carrick-kernel/src/{thread,sched}.rs`, `carrick-ladder/src/toy.rs`, four more programs in `carrick-ladder/programs/`, and more rows in the two files of T4a. *Detail:* 1.2b below. *It has* the loop around `enter_user`, calls and faults, the vector state, a clock that is heard while a program runs, and the toy with `PASS`. *Later, in 1.2b:* kills and other attentions.
 
-- **One function sees to all that others want of a CPU:** `ThisCpu::catch_up` drains, looks at the clock and sets the alarm. An idle CPU calls it, and so does a thread when its program stops with `Trap::Pending`. The alarm is set even if there is a thread to run. Whoever wakes goes into the run queue, where an idle CPU finds it. Taking a CPU away from a program is slice 4.
+- **One function sees to all that others want of a CPU:** `ThisCpu::catch_up` drains, looks at the clock and sets the alarm. An idle CPU calls it, and so does a thread when its program stops with `Trap::Pending`. **Whoever sets an earlier time says so:** a clock calls `Platform::earlier`, and the kernel notes that in this CPU's own `pending`. So a call that has set one doesn't get back to its program before the alarm is set, and any other call pays nothing for it. The alarm is set even if there is a thread to run. Whoever wakes goes into the run queue, where an idle CPU finds it. Taking a CPU away from a program is slice 4.
 - **Vector registers and thread pointers wait on the thread's own stack while it sleeps.** `switch_away` puts them there, for a thread that has a space. A thread that never sleeps pays nothing. A new program starts with `Extra::default()`.
 - **The toy runs on the real CPUs too,** so it is `no_std`. Whoever makes one says what to do each time the token is passed, because the runner wants to see that a test gets on.
 
@@ -462,7 +462,8 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 | `two_programs_pass_a_token`: `toy_token`, a million times | `SpaceNotSwitched` |
 | `a_fault_ends_only_its_program`: an address where nothing is, and an instruction that isn't one, beside two programs that go on | `FaultEndsNobody` |
 | `a_program_keeps_its_registers`: `toy_keeps` has a number in a vector register, the thread pointer, an ordinary register and its stack, and looks for it when it has the token again. It also looks whether it began with zeros | `ExtraStaysBehind`, `NewProgramSeesOldVectors` |
-| `a_deadline_passes_while_a_program_runs`. A thread sleeps, and a program that never stops has its CPU | `ProgramHidesTheClock` |
+| `a_deadline_passes_while_a_program_runs`. A thread sleeps, and a program that never sleeps has its CPU. The alarm rings too early at first | `ProgramHidesTheClock`, `RungAlarmStaysSet` |
+| `a_call_sets_a_time`. A program's call has an object wait for a time: soon, now, or long ago. The program then computes for a tenth of a second | `EarlierTimeForgotten`, `ProgramHidesTheClock`, `CallsErrandsWait` |
 | T4a's `nothing_is_left_after_a_program`, every second time with the toy | – |
 
 *It checks itself:* a CPU that enters a program has that program's space.
@@ -1249,7 +1250,7 @@ pub struct Program { pub file: Vec<u8>, pub args: Vec<CString>, pub env: Vec<CSt
 | `edges` | `write` with every odd descriptor, address and length, and a call that doesn't exist. Prints each answer |
 | `fault` | reads address 0 |
 | `calls`, `lines` | the timed ones (D7) |
-| `toy_hello`, `toy_token` | for the toy, as flat code of at most 256 bytes. The linker writes it: `-C link-arg=--oformat=binary`. 1.2b says what `toy_token` relies on. T4b adds `toy_keeps`, `toy_lost`, `toy_undefined` and `toy_calls` |
+| `toy_hello`, `toy_token` | for the toy, as flat code of at most 256 bytes. The linker writes it: `-C link-arg=--oformat=binary`. 1.2b says what `toy_token` relies on. T4b adds `toy_keeps`, `toy_lost`, `toy_undefined`, `toy_calls` and `toy_computes` |
 
 Don't take `x86_hello.S` from `main`: it ends with `exit`, which this slice doesn't have. On arm64 Linux gives programs 48 bits of address and we give 47, a recorded limit, so `edges` tests past 48 there.
 
