@@ -239,6 +239,9 @@ impl<'a, S: Sys> Cx<'a, S> {
             if !wrong!(CallsErrandsWait) {
                 drain_here::<S>(&mut self.at.lend())
             }
+            if wrong!(CallsTakeTheInterrupt) {
+                S::A::cpu().pending.swap(0, SeqCst);
+            }
             let word = self.me.word();
             if early.unwrap_or_else(|| word.alive()).is_err() {
                 return false;

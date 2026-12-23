@@ -1174,6 +1174,7 @@ A job is an object, not a thread. Every step is a grant:
 | `a_kill_doesnt_wait_for_the_host`. The program goes at once, and the report waits for its bytes | – |
 | `a_killed_writer_leaves_its_room`: killed in the middle of a copy, and its child waits for the same stream | `KilledWriterKeepsTheRoom` |
 | `a_command_gets_a_cpu`. One CPU, and programs that only compute. A kill for one that runs, one that is ready and one that sleeps | `ProgramKeepsItsCpu`, `CommandsWaitTheirTurn`, `KilledWaitsItsTurn`, `KilledSleeperWaitsItsTurn` |
+| `a_command_comes_in_the_middle_of_a_call` | `CallsTakeTheInterrupt` |
 | `an_interrupt_for_nobody_is_no_switch`, and `a_switch_for_three_passes` of the toy's token. `==`, on one CPU | `GivesWayToNobody` |
 | `a_kill_for_a_finished_job_is_no_mistake`, at three moments | `FinishedJobIsAMistake` |
 | `two_programs_that_end_at_once_are_both_reported` | `SecondReportIsLost` |

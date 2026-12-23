@@ -245,6 +245,35 @@ impl Busy {
         }
     }
 }
+/// One CPU. It is in the kernel for the program when the command comes, and the program computes after that.
+#[test]
+fn a_command_comes_in_the_middle_of_a_call() {
+    alone("a_command_comes_in_the_middle_of_a_call", || {
+        let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        host.hold(HERE);
+        let code = code(&[&[write(HERE, 50)][..], &COMPUTE].concat());
+        launch(&mut host, 1, [0, 1, 0], &code);
+        serve(&mut host, &mut slow);
+        only_one_is_at(&host, HERE);
+        host.hold(WAIT);
+        kill(&mut host, 1);
+        host.let_go(HERE);
+        // An answer would be the next interrupt.
+        let kept = slow.keep(&mut host, |_, _| true);
+        assert_eq!(
+            host.held(),
+            [],
+            "a command waits for a program that has called"
+        );
+        for asked in kept {
+            slow.take(&mut host, asked)
+        }
+        serve(&mut host, &mut slow);
+        assert_eq!(slow.news, [(1, News::Loaded), (1, KILLED)]);
+        assert_eq!(slow.closed, [[0; 50]], "it was killed after its call");
+        stop(host)
+    })
+}
 /// An answer interrupts the program that computes, and wakes no thread. The program goes on, and its CPU never
 /// goes to look for another one.
 #[test]
