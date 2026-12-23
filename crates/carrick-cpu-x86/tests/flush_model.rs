@@ -3,6 +3,7 @@
 //! Because both `cpu::spaces` and this test execute the exact functions in `flush_protocol`,
 //! changing any step order in production code breaks this test directly.
 use carrick_cpu_x86::flush_protocol::{self, FlushOps};
+use carrick_wire::MAX_CPUS;
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
@@ -470,4 +471,91 @@ fn flush_protocol_holds_for_one_and_two_askers() {
     let diff = check_model([1, 2]).expect("two askers on two spaces must hold");
     println!("flush_model states (direct flush_protocol): one={one} same={same} diff={diff}");
     assert!(one > 0 && same > 0 && diff > 0);
+}
+
+/// The model above has one reader. Here every other CPU has the space, and there are as many as there may be. All
+/// but one of them answer once the flush has looked, and that one after the next look. Each has its turn at being
+/// the last. So if a flush doesn't wait for one of them, whichever it is, that shows in its turn.
+#[test]
+fn a_flush_waits_for_every_reader() {
+    use std::{cell::Cell, convert::Infallible};
+    const SPACE: u64 = 1;
+    struct Readers {
+        seen: [Cell<u64>; MAX_CPUS],
+        told: Cell<u64>,
+        last: usize,
+        others_have_answered: Cell<bool>,
+    }
+    impl FlushOps for Readers {
+        type Yield = Infallible;
+        fn mask(&self) {}
+        fn unmask(&self) {}
+        fn load_asked(&self) -> Result<u64, Infallible> {
+            Ok(0)
+        }
+        fn fetch_add_asked(&self) -> Result<u64, Infallible> {
+            Ok(0)
+        }
+        fn load_next(&self, _: usize) -> Result<u64, Infallible> {
+            Ok(0)
+        }
+        fn store_next(&self, _: usize, _: u64) -> Result<(), Infallible> {
+            unreachable!()
+        }
+        fn load_active(&self, cpu: usize) -> Result<u64, Infallible> {
+            Ok(if cpu == 0 { 0 } else { SPACE })
+        }
+        fn store_active(&self, _: usize, _: u64) -> Result<(), Infallible> {
+            unreachable!()
+        }
+        fn load_seen(&self, cpu: usize) -> Result<u64, Infallible> {
+            Ok(self.seen[cpu].get())
+        }
+        fn store_seen(&self, _: usize, _: u64) -> Result<(), Infallible> {
+            unreachable!()
+        }
+        fn load_table(&self, _: u64) -> Result<(), Infallible> {
+            unreachable!()
+        }
+        fn reload_current_table(&self) -> Result<(), Infallible> {
+            unreachable!()
+        }
+        fn flush_local(&self) {
+            unreachable!()
+        }
+        fn flush_if_parked(&self, _: usize) -> Result<bool, Infallible> {
+            Ok(false)
+        }
+        fn send_flush_ipi(&self, mask: u64) -> Result<(), Infallible> {
+            self.told.set(mask);
+            Ok(())
+        }
+        fn wait_hint(&self) -> Result<(), Infallible> {
+            let last = self.others_have_answered.replace(true);
+            let now = (1..MAX_CPUS).filter(|cpu| (*cpu == self.last) == last);
+            now.for_each(|cpu| self.seen[cpu].set(1));
+            Ok(())
+        }
+    }
+    for last in 1..MAX_CPUS {
+        let readers = Readers {
+            seen: [const { Cell::new(0) }; MAX_CPUS],
+            told: Cell::new(0),
+            last,
+            others_have_answered: Cell::new(false),
+        };
+        let Ok((asked, number)) = flush_protocol::start_flush(&readers, 0, SPACE, MAX_CPUS);
+        let all = (!1, !1, 1);
+        assert_eq!(
+            (readers.told.get(), asked, number),
+            all,
+            "it didn't ask every CPU"
+        );
+        let Ok(()) = flush_protocol::wait_flush(&readers, SPACE, asked, number, MAX_CPUS);
+        let seen = readers.seen[last].get();
+        assert_eq!(
+            seen, 1,
+            "it went on before all had answered: CPU {last} hadn't"
+        );
+    }
 }

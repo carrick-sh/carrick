@@ -69,6 +69,8 @@ scenarios! {
     any_killed = any_killed(), None;
     requeue_to_the_same_word = requeue_to_the_same_word(), Some(2);
     idle_check = idle_check(), None;
+    idle_check_finds_a_claimed_thread = idle_check_finds_a_lost_wake(true), None;
+    idle_check_finds_a_told_thread = idle_check_finds_a_lost_wake(false), None;
     thread_joins_behind_a_dead_head = thread_joins_behind_a_dead_head(), Some(4);
     old_result_of_a_watch_that_never_joined = old_result_of_a_watch_that_never_joined(), None;
     take_lets_somebody_go_try_now = take_lets_somebody_go(0), None;
@@ -522,12 +524,18 @@ fn requeue_same_gate<const ONE: bool>() {
     assert_eq!(woken, join(t), "I9: the wake counts don't add up");
     join(c);
 }
-/// A program may move a word's waiters to that same word, and name more of them than there are. Each moves once.
+/// A program may move a word's waiters to that same word, and name more of them than there are. Each moves once. The
+/// last one in the queue waits for another word, and stays.
 fn requeue_to_the_same_word<const ONE: bool>() {
     let (w, f) = (World::<ONE>::new(), gate(Bucket::default()));
-    let t = [0, 1].map(|i| go!([w, f] f.wait(&mut top(), &w.me(i), 1, FOREVER).unwrap()));
-    until_parked(1);
-    until_parked(2);
+    let mut n = 0;
+    let t = [1, 1, 7].map(|word| {
+        let i = n;
+        n += 1;
+        let t = go!([w, f] f.wait(&mut top(), &w.me(i), word, FOREVER).unwrap());
+        until_parked(n);
+        t
+    });
     let moved = requeue(&f, 1, &f, 1, 9);
     assert_eq!(moved, 2, "I9: a waiter was moved more than once");
     f.with(&mut top(), |b, _| b.open = true);
@@ -835,6 +843,37 @@ fn idle_check<const ONE: bool>() {
     assert_eq!(other, Waits::No);
     w.tick();
     join(t);
+}
+/// Something has ended a sleeping thread's wait, and the thread never went on. The plainest wake that can get lost.
+fn idle_check_finds_a_lost_wake<const ONE: bool>(claimed: bool) {
+    const SIG: Alert = Alert::new(1);
+    let (w, never) = (World::<ONE>::new(), gate(Event(None)));
+    let until = Until {
+        accept: Alerts::NONE.with(SIG),
+        ..SOON
+    };
+    let t = go!([w, never] {
+        assert!(never.wait(&mut top(), &w.me(0), (), until).is_err())
+    });
+    until_parked(1);
+    let text = if claimed {
+        assert!(w.word[0].claim(Source::Clock));
+        "nothing: its wait is over, and it never ran again"
+    } else {
+        w.word[0].only_note(SIG);
+        "nothing: it was told something that ends its wait"
+    };
+    let mut out = std::string::String::new();
+    // SAFETY: the only other thread sleeps.
+    let waits = unsafe { w.word[0].check(&mut top().lend(), &mut out) };
+    assert_eq!(waits, Waits::Overlooked, "nobody saw that a wake was lost");
+    assert_eq!(out, text);
+    if claimed {
+        crate::drain::queue_woken::<_, Loom<ONE>>(&mut top())
+    } else {
+        w.tick()
+    }
+    join(t)
 }
 fn did_anyone(what: &str) -> bool {
     carrick_model::story().iter().any(|(_, did)| *did == what)

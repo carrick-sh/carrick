@@ -50,6 +50,17 @@ pub struct Ran {
     pub took: Duration,
 }
 
+impl Ran {
+    /// What it means under Miri, which ends the whole process where it finds undefined behaviour.
+    #[must_use]
+    pub fn under_miri(mut self) -> Ran {
+        if self.how == How::NoVerdict && self.said.contains("error: Undefined Behavior: ") {
+            self.how = How::Failed
+        }
+        self
+    }
+}
+
 /// Time spent inside test binaries, summed from their `test result: ...; finished in Xs` lines.
 pub fn test_time(said: &str) -> Duration {
     said.lines()
@@ -556,13 +567,27 @@ pub struct PhaseTiming {
 pub struct Report {
     /// The mistakes that all of their tests noticed.
     pub noticed: Vec<&'static str>,
-    /// Those that show only on another CPU.
-    pub left_out: Vec<&'static str>,
+    /// Those that show only on another CPU, or under Miri, and where that is.
+    pub left_out: Vec<(&'static str, &'static str)>,
     pub errors: Vec<String>,
     /// Per-mistake timing for every mistake that ran on this CPU.
     pub took: Vec<Took>,
     /// Wall time for each execution phase.
     pub phases: PhaseTiming,
+}
+impl fmt::Display for Report {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (noticed, left_out) = (self.noticed.len(), self.left_out.len());
+        write!(f, "{noticed} mistakes noticed, {left_out} left out")?;
+        let mut only = BTreeMap::new();
+        for (_, on) in &self.left_out {
+            *only.entry(on).or_insert(0) += 1
+        }
+        for (on, n) in only {
+            write!(f, ", {n} of them only for {on}")?
+        }
+        write!(f, ", {} errors", self.errors.len())
+    }
 }
 
 /// How [`check_scheduled`] partitions runs across non-VM parallel workers, the serial VM lane,
@@ -707,6 +732,9 @@ pub fn check_scheduled(
     run: &(dyn Fn(&str, Option<&str>) -> Ran + Sync),
 ) -> Report {
     let mut report = Report::default();
+    if all.is_empty() {
+        report.errors.push("there is nothing to plant".into())
+    }
     let mut numbers = BTreeMap::new();
     for mistake in all {
         if let Some(other) = numbers.insert(mistake.number(), mistake.name) {
@@ -723,9 +751,9 @@ pub fn check_scheduled(
 
     for mistake in all {
         let name = mistake.name;
-        if mistake.only_on.is_some_and(|only| only != schedule.cpu) {
-            println!("left out  {name}");
-            report.left_out.push(name);
+        if let Some(only) = mistake.only_on.filter(|only| *only != schedule.cpu) {
+            println!("left out  {name}, only for {only}");
+            report.left_out.push((name, only));
             continue;
         }
         let m = states.len();
@@ -1023,4 +1051,16 @@ pub fn forgotten(have_a_list: &BTreeSet<String>, all: &[Planted]) -> Vec<String>
         .filter(|krate| !is_known(krate))
         .map(|krate| format!("nobody tries the mistakes of {krate}"))
         .collect()
+}
+
+/// What shows only under Miri needs a step of its own in `steps`, which is `checks.yml`. Without one, everybody
+/// leaves it out, and nobody notices.
+pub fn left_to_nobody(all: &[Planted], steps: &str) -> Option<String> {
+    const STEP: &str = "run: scripts/mistakes.sh miri";
+    let needs_it = all.iter().any(|mistake| mistake.only_on == Some("miri"));
+    let mut steps = steps
+        .lines()
+        .map(|line| line.trim().trim_start_matches("- "));
+    (needs_it && !steps.any(|step| step == STEP))
+        .then(|| format!("checks.yml has no step `{STEP}`, so nobody tries what shows only there"))
 }

@@ -211,6 +211,16 @@ pub(crate) fn skipped_parked() -> u64 {
     SKIPPED_PARKED.load(Relaxed)
 }
 #[cfg(feature = "programs")]
+pub(crate) fn ask_for_flush(cpus: u64) -> u64 {
+    let number = ASKED.fetch_add(1, SeqCst) + 1;
+    interrupts::ask_for_flush(cpus);
+    number
+}
+#[cfg(feature = "programs")]
+pub(crate) fn flushes_done() -> u64 {
+    done()
+}
+#[cfg(feature = "programs")]
 pub(crate) fn flush_local_only(range: VaRange) {
     drop_here(range);
 }

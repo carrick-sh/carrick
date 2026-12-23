@@ -1,5 +1,5 @@
-//! A second personality, with four calls: write a line, exit, start a program, and pass a token. It shows
-//! that nothing in the core belongs to Linux.
+//! A second personality, with six calls: write a line to one of two outputs, exit, start a program and wait for it
+//! or not, and pass a token. It shows that nothing in the core belongs to Linux.
 #[cfg(not(target_os = "none"))]
 use crate::fake_cpu::FakeRegs;
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserRegs, UserVa, VaRange};
@@ -11,12 +11,17 @@ use core::fmt::Write;
 
 pub const TOY: PersonalityName = PersonalityName::of(b"toy");
 
+/// Answers with how many bytes went out. If some did and the rest can't, only the next call hears why.
 pub const WRITE_LINE: u64 = 1;
 pub const EXIT: u64 = 2;
 pub const START: u64 = 3;
 /// Takes nothing. Waits for the token, hands it on, and answers with how often that has been done in all, this
 /// time included. Whoever did so last has to let somebody else go first.
 pub const PASS: u64 = 4;
+/// As `START`, and answers 0 at once. Both programs have the same streams.
+pub const START_BESIDE: u64 = 5;
+/// As `WRITE_LINE`, but to standard error.
+pub const WRITE_ERROR: u64 = 6;
 /// Bytes in a toy program. They cross the kernel's stack, which is small.
 pub const MAX_CODE: usize = 256;
 
@@ -236,14 +241,24 @@ impl<S: Sys> Pooled for ToyThread<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl<S: Sys> ToyThread<S> {
-    fn write_line(&self, cx: &mut Cx<'_, S>, line: UserRange) -> Result<u64, Early> {
-        let Some(out) = &self.process.stdio[1] else {
+    fn write_line(
+        &self,
+        cx: &mut Cx<'_, S>,
+        out: &Option<Ref<Stream<S>>>,
+        line: UserRange,
+    ) -> Result<u64, Early> {
+        let Some(out) = out else {
             return Ok(line.len() as u64);
         };
         let mut from = Transfer::new(&cx.space, line);
         let mut done = 0;
         while from.left() > 0 {
-            done += out.write(&mut cx.at, &cx.me, &mut from, Until::default())?;
+            match out.write(&mut cx.at, &cx.me, &mut from, Until::default()) {
+                Ok(n) => done += n,
+                // The next call hears why.
+                Err(_) if done > 0 => break,
+                Err(why) => return Err(why.into()),
+            }
         }
         Ok(done as u64)
     }
@@ -255,6 +270,15 @@ impl<S: Sys> ToyThread<S> {
     }
     /// The program is code in the caller's memory. Returns its exit code once it has ended.
     fn start(&self, cx: &mut Cx<'_, S>, program: UserRange) -> Result<u64, Early> {
+        let child = self.start_beside(cx, program)?;
+        let end = child.closed(&mut cx.at, &cx.me, Until::default())?;
+        Ok(end.code.into())
+    }
+    fn start_beside(
+        &self,
+        cx: &mut Cx<'_, S>,
+        program: UserRange,
+    ) -> Result<Ref<Process<S>>, Early> {
         let mut from = Transfer::new(&cx.space, program);
         let mut code = [0; MAX_CODE];
         let code = code.get_mut(..from.left()).ok_or(Refusal::NoStart)?;
@@ -273,8 +297,7 @@ impl<S: Sys> ToyThread<S> {
                 },
             )
             .or(Err(Refusal::NoStart))?;
-        let end = child.closed(&mut cx.at, &cx.me, Until::default())?;
-        Ok(end.code.into())
+        Ok(child)
     }
 }
 impl<S: Sys> ThreadRole<S> for ToyThread<S>
@@ -285,7 +308,8 @@ where
         let [call, a, b] = cx.regs().call();
         let range = UserRange::new(a, b as usize).ok_or(Early::Refused(Refusal::BadAddress));
         let answer = match call {
-            WRITE_LINE => range.and_then(|line| self.write_line(cx, line)),
+            WRITE_LINE => range.and_then(|line| self.write_line(cx, &self.process.stdio[1], line)),
+            WRITE_ERROR => range.and_then(|line| self.write_line(cx, &self.process.stdio[2], line)),
             EXIT => {
                 return cx.end_process(End {
                     how: How::Exited,
@@ -293,6 +317,7 @@ where
                 });
             }
             START => range.and_then(|program| self.start(cx, program)),
+            START_BESIDE => range.and_then(|program| self.start_beside(cx, program).map(|_| 0)),
             PASS => self.pass(cx),
             _ => Err(Early::Refused(Refusal::NoSuchCall)),
         };

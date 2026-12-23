@@ -11,19 +11,23 @@ fn main() -> ExitCode {
 #[cfg(carrick_planted)]
 fn main() -> ExitCode {
     use carrick_ladder::plant::{
-        Ran, Schedule, Signer, Took, build_tests, check_scheduled, forgotten, run_built,
-        test_uses_vm,
+        Ran, Schedule, Signer, Took, build_tests, check, check_scheduled, forgotten,
+        left_to_nobody, run_built, test_uses_vm, watch,
     };
+    use carrick_wire::Planted;
     use std::{
         collections::{BTreeMap, BTreeSet},
         env, fs,
         path::Path,
+        process::Command,
         thread,
         time::{Duration, Instant},
     };
 
     /// Far longer than any test takes. Each has a limit of its own, and says what it waited for.
     const LIMIT: Duration = Duration::from_secs(300);
+    /// The compiler that has Miri. `checks.yml` installs it.
+    const NIGHTLY: &str = "+nightly-2026-12-22";
     const LIST_LIMIT: Duration = Duration::from_secs(60);
 
     /// Planted VM runs that genuinely wait until their test's timeout and cannot detect the mistake
@@ -52,6 +56,7 @@ fn main() -> ExitCode {
         carrick_cpu_x86::mistakes::MISTAKES,
         carrick_guest_linux::mistakes::MISTAKES,
         carrick_kernel::mistakes::MISTAKES,
+        carrick_kvm::mistakes::MISTAKES,
         carrick_ladder::mistakes::MISTAKES,
         carrick_linux_abi::mistakes::MISTAKES,
         carrick_machine::mistakes::MISTAKES,
@@ -61,6 +66,34 @@ fn main() -> ExitCode {
         loom::mistakes::MISTAKES,
     ]
     .concat();
+
+    // Only what shows nowhere else, or it would take hours.
+    match env::args().nth(1).as_deref() {
+        None => {}
+        Some("miri") => {
+            let only = |mistake: &Planted| mistake.only_on == Some("miri");
+            let all: Vec<_> = all.into_iter().filter(only).collect();
+            // As CI runs it, but for its name.
+            let run = |test: &str, plant: Option<&str>| -> Ran {
+                let (package, path) = test.split_once(' ').expect("`package test::path`");
+                let mut cargo = Command::new("cargo");
+                let flags = "-Zmiri-ignore-leaks -Zmiri-env-forward=CARRICK_PLANTED";
+                cargo.env("MIRIFLAGS", flags).args([NIGHTLY, "miri"]);
+                cargo.args(["test", "--locked", "--no-fail-fast", "--tests", "-p"]);
+                cargo.args([package, "--", "--exact", path]);
+                match plant {
+                    Some(name) => cargo.env("CARRICK_PLANTED", name),
+                    None => cargo.env_remove("CARRICK_PLANTED"),
+                };
+                watch(cargo, LIMIT).under_miri()
+            };
+            return outcome(all.len(), &check(&all, "miri", &run));
+        }
+        Some(other) => {
+            eprintln!("mistakes.sh knows `miri`, or nothing at all, and not {other:?}");
+            return ExitCode::FAILURE;
+        }
+    }
 
     let cpu = env::consts::ARCH;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -77,7 +110,7 @@ fn main() -> ExitCode {
     let sign_script = root.join("scripts/run-signed.sh");
     #[cfg(target_os = "macos")]
     let sign_fn = |exe: &Path| -> Result<(), String> {
-        let out = std::process::Command::new("sh")
+        let out = Command::new("sh")
             .arg(&sign_script)
             .args(["--sign-only"])
             .arg(exe)
@@ -155,6 +188,9 @@ fn main() -> ExitCode {
         .map(|krate| krate.file_name().into_string().expect("a crate's name"))
         .collect();
     report.errors.append(&mut forgotten(&have_a_list, &all));
+    let steps = fs::read_to_string(root.join(".github/workflows/checks.yml"));
+    let steps = steps.expect("what CI does");
+    report.errors.extend(left_to_nobody(&all, &steps));
 
     let mut slowest = report.took.clone();
     slowest.sort_by(|a, b| b.wall.cmp(&a.wall).then_with(|| a.name.cmp(b.name)));
@@ -236,16 +272,16 @@ fn main() -> ExitCode {
         total.build.as_secs_f64(),
     );
 
+    outcome(all.len(), &report)
+}
+
+/// What is wrong, and the sum. The last line is the same for every way to run.
+#[cfg(carrick_planted)]
+fn outcome(tried: usize, report: &carrick_ladder::plant::Report) -> ExitCode {
     for error in &report.errors {
         eprintln!("\n{error}");
     }
-    println!(
-        "\n{} of {} mistakes noticed, {} left out, {} errors",
-        report.noticed.len(),
-        all.len(),
-        report.left_out.len(),
-        report.errors.len()
-    );
+    println!("\nOf {tried}: {report}");
     if report.errors.is_empty() {
         ExitCode::SUCCESS
     } else {
