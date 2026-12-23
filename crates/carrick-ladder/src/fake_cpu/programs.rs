@@ -1,9 +1,10 @@
 //! What a program is to a fake CPU: a list of [`Step`]s in its memory.
-use super::{FakeCpu, memory::reach};
+use super::{FakeCpu, here, machine, memory::reach};
 use carrick_arch::*;
+use carrick_wire::wrong;
 use std::sync::atomic::{
     AtomicU64,
-    Ordering::{Acquire, Release, SeqCst},
+    Ordering::{Acquire, Relaxed, Release, SeqCst},
 };
 
 /// Three words, and the first says which it is. Zeros are none of them, so nobody runs a page that is empty,
@@ -80,7 +81,13 @@ impl UserRegs for FakeRegs {
     }
 }
 
+/// Every other time it comes back for nothing, as a real CPU does after an interrupt that was only for the CPU
+/// itself.
 pub(super) fn enter_user(regs: &mut FakeRegs) -> Trap {
+    let before = machine().cpu(here()).entered.fetch_add(1, Relaxed);
+    if before.is_multiple_of(2) && !wrong!(NobodyComesBackForNothing) {
+        return Trap::Pending;
+    }
     loop {
         if FakeCpu::cpu().pending.load(SeqCst) != 0 {
             return Trap::Pending;
