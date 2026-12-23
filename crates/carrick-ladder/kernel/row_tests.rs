@@ -258,6 +258,7 @@ impl Row<'_, '_, '_> {
             for (why, how) in [
                 (StartError::NoMemory, How::OutOfMemory),
                 (StartError::BadProgram, How::Killed),
+                (StartError::SharedPage, How::Killed),
                 (StartError::Killed, How::Killed),
             ] {
                 let process = self.launch(Does::End(why));
@@ -884,6 +885,7 @@ impl Does {
     fn read(payload: &[u8]) -> Does {
         const NO_MEMORY: u32 = StartError::NoMemory as u32;
         const BAD_PROGRAM: u32 = StartError::BadProgram as u32;
+        const SHARED_PAGE: u32 = StartError::SharedPage as u32;
         const KILLED: u32 = StartError::Killed as u32;
         match Cursor::new(payload).take::<[u32; 3]>() {
             Some([0, ..]) => Does::Meet,
@@ -892,6 +894,7 @@ impl Does {
             Some([3, ..]) => Does::SleepOnce,
             Some([4, NO_MEMORY, _]) => Does::End(StartError::NoMemory),
             Some([4, BAD_PROGRAM, _]) => Does::End(StartError::BadProgram),
+            Some([4, SHARED_PAGE, _]) => Does::End(StartError::SharedPage),
             Some([4, KILLED, _]) => Does::End(StartError::Killed),
             Some([5, ..]) => Does::Panic,
             Some([6, ..]) => Does::Calls,

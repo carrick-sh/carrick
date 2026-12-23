@@ -22,6 +22,8 @@ mod registers;
 #[cfg(target_os = "none")]
 mod smp;
 #[cfg(target_os = "none")]
+mod stacks;
+#[cfg(target_os = "none")]
 mod support;
 #[cfg(target_os = "none")]
 mod switch;
@@ -108,6 +110,8 @@ const TESTS: &[Test] = &[
         "the_fault_path_answers_a_flush",
         faults::path_answers_a_flush,
     ),
+    ("a_leafs_own_stacks_are_measured", stacks::are_measured),
+    ("control_a_stack_too_full", stacks::control_too_full),
 ];
 
 #[cfg(target_os = "none")]

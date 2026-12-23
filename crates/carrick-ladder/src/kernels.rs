@@ -84,4 +84,8 @@ pub const MEMORY: &[TestSpec] = &[
     each_cpu("what_a_space_refuses"),
     each_cpu("code_runs_once_it_may"),
     each_cpu("code_runs_whichever_way_it_comes"),
+    each_cpu("a_segment_that_starts_inside_a_page"),
+    each_cpu("a_stack_ends_at_a_hole"),
+    each_cpu("a_program_too_big_for_memory_is_not_started"),
+    each_cpu("a_file_that_is_no_program_is_refused"),
 ];
