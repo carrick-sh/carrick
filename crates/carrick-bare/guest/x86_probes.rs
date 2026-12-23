@@ -220,7 +220,7 @@ mod imp {
         // The program asks its CPU itself, as a library would.
         let mut regs = start();
         assert_eq!(enter_user(&mut regs), Trap::Syscall { imm: 0 });
-        let has_umip = regs.rcx & 1 << 2 != 0;
+        let has_umip = regs.rax & 1 << 2 != 0;
         if has_umip {
             cx.shared.out[0].fetch_add(1, Relaxed);
         }

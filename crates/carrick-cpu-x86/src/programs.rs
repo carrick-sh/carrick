@@ -402,11 +402,12 @@ pub fn restricted_probes() -> &'static [Probe] {
 }
 
 program!(
-    /// Asks its CPU whether it has UMIP: bit 2 of ECX.
+    /// Asks its CPU whether it has UMIP. Bit 2 of `eax` says so, because `syscall` needs `rcx` for itself.
     ask_umip,
     "mov eax, 7",
     "xor ecx, ecx",
     "cpuid",
+    "mov eax, ecx",
     "syscall",
 );
 program!(ask_sgdt, "sgdt [rdi]", "syscall");
