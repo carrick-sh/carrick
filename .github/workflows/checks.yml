@@ -198,6 +198,7 @@ jobs:
           - a_killed_writer_leaves_its_room stop_ends_everything_and_halts a_stop_beside_a_launch
           - two_programs_that_end_at_once_are_both_reported a_command_comes_as_a_wait_ends
           - kills_at_any_time
+          - a_program_kills_another_one a_killer_keeps_its_cpu an_answer_without_an_interrupt
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
