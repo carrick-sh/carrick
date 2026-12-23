@@ -7,7 +7,7 @@
 //! [`Fake::run`] starts a machine with one thread for each CPU.
 //!
 //! **It promises no more than a real CPU.** Under Miri, `wake`, `idle` and `alarm` order only what
-//! [`Arch`] says, so Miri finds an order that the kernel forgot. In an ordinary run the lock on [`Power`]
+//! [`Arch`] says, so Miri finds an order that the kernel forgot. In an ordinary run the lock on `Power`
 //! orders everything that goes through it. There, a wake that got lost stops the machine at once.
 mod memory;
 mod programs;
