@@ -55,6 +55,10 @@ where
         *cx.regs() = UserRegs::start(start.pc, start.sp);
         Ok(())
     }
+    /// Nothing of Linux's own waits yet: neither a pipe nor a timer.
+    fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        Ok(())
+    }
 }
 
 /// Why a call returned early. A dying thread gets no answer, because nobody will read it.

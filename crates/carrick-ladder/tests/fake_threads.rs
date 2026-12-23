@@ -228,6 +228,25 @@ fn a_crash_after_a_halt_counts() {
         FakeCpu::boot(setup(2), main);
     })
 }
+/// CPU 1 waits for CPU 0, which has halted because something is wrong.
+#[test]
+fn a_finding_waits_for_nobody() {
+    fn main(_: &'static BootRecord, cpu: CpuId) -> ! {
+        if cpu == CpuId(0) {
+            FakeCpu::halt(HaltCode(9))
+        }
+        // The process ends long before.
+        let too_late = FakeCpu::now().0 + 10 * FakeCpu::HZ;
+        while FakeCpu::now().0 < too_late {
+            thread::yield_now()
+        }
+        panic!("the machine goes on, and a CPU has failed")
+    }
+    alone("a_finding_waits_for_nobody", || {
+        let (code, _) = FakeCpu::boot(setup(2), main);
+        assert_eq!(code, HaltCode(9))
+    })
+}
 /// In whatever order they say it. CPU 2 says nothing and sleeps, and its alarm is far away.
 #[test]
 fn whatever_isnt_done_is_the_result() {

@@ -8,14 +8,14 @@
 //! | reporting | the one slot for reports | `Ended` |
 #![deny(clippy::todo)]
 use crate::{
-    Channel, InFlight, Kernel, Launch, OutGot, OutWant, Outgoing, OwnedSlot, Process, Requests,
-    Stream, ThisCpu,
+    AllIdle, Channel, Finding, InFlight, Kernel, Launch, OutGot, OutWant, Outgoing, OwnedSlot,
+    Process, Requests, Stream, ThisCpu,
     host::Reports,
     process::{Got, Members, Want},
 };
 use carrick_mem::{Pooled, Ref, Sys};
 use carrick_sync::{At, Drain, Law, Level, Locked, MembersL, Node, ObjectL, Observer, Top};
-use carrick_wire::{JobId, News, Request, StartError, must, stop, wrong};
+use carrick_wire::{JobId, News, Request, StartError, check, must, stop, wrong};
 use core::hint::spin_loop;
 
 pub(crate) struct Job<S: Sys> {
@@ -31,7 +31,7 @@ pub(crate) struct Job<S: Sys> {
 struct Now<S: Sys> {
     /// Until the program is over.
     process: Option<Ref<Process<S>>>,
-    /// How it was, from then on.
+    /// How it was, from then on, until the host has been told.
     news: Option<News>,
     /// How many of its streams are empty.
     empty: usize,
@@ -41,7 +41,17 @@ impl<S: Sys> Law for Now<S> {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> Pooled for Job<S> {
-    fn last(&mut self, _: &mut At<'_, Drain>) {}
+    /// Only what a job waits for keeps it alive. So one that forgets its next step ends here.
+    fn last(&mut self, at: &mut At<'_, Drain>) {
+        // A launch that failed has neither.
+        let done = self
+            .now
+            .with(at, |now, _| now.process.is_none() && now.news.is_none());
+        check(
+            done,
+            "a job went before the host knew how its program ended",
+        );
+    }
 }
 impl<S: Sys> Job<S> {
     /// If it fails, the host has heard nothing yet.
@@ -73,6 +83,20 @@ impl<S: Sys> Job<S> {
         let members = &process.members;
         members.enrol(at, &job, |job: &Self| &job.program, Want::Loaded);
         Ok(())
+    }
+    /// For the idle check: each gate where it may wait.
+    pub(crate) fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        let (process, empty) = self
+            .now
+            .with(&mut idle.at(), |now, _| (now.process.clone(), now.empty));
+        if let Some(process) = process {
+            idle.look(&process.members, &self.program)?
+        }
+        let last = empty.checked_sub(1).and_then(|n| self.streams.get(n));
+        if let Some(Some(stream)) = last {
+            idle.look(&stream.out, &self.bytes)?
+        }
+        idle.look(&self.requests.reports, &self.report)
     }
     /// The program has ended, or there will never be one.
     fn over(this: &Ref<Self>, at: &mut At<'_, Drain>, news: News) {
@@ -157,9 +181,12 @@ impl<S: Sys> Observer<Reports> for Job<S> {
                 let process = this.now.with(at, |now, _| now.process.clone());
                 let process = must(process, "a job that runs has a process");
                 let members = &process.members;
-                members.enrol(at, this, |job: &Self| &job.program, Want::Closed)
+                if !wrong!(JobForgetsItsNextStep) {
+                    members.enrol(at, this, |job: &Self| &job.program, Want::Closed)
+                }
             }
             News::NotStarted(_) | News::Ended(_) => {
+                this.now.with(at, |now, _| now.news = None);
                 if wrong!(ReportBeforeTheBytes) {
                     // Time enough for the embedder to look, before the bytes go.
                     ThisCpu::<S>::here(at).0.host.ring();

@@ -366,25 +366,32 @@ A TLB flush isn't here. The machine layer spins for the other CPUs, and they ans
 
 **I adopt this.** Claim A says it can never find anything. Claim A also has one assumption no type can check: that `ready` depends only on its own state. A `ready` that peeks at some other object compiles, and loses wakes. This finds it.
 
-```rust
-pub trait Law { fn settle<L: Level>(&mut self, at: &mut At<L>); fn holds(&self) -> Result<(), Broken>; }
+**The last CPU to go to sleep looks at everything, and none of the others leaves idle meanwhile** (`AllIdle`, and `Checker` in `sched.rs`). So no operation is half done, and it can't raise a false alarm. It stops the kernel and names one culprit if
 
-/// Made by the last CPU to go idle, under the idle lock. No CPU can leave idle until it is dropped,
-/// so no kernel code is running and everything may be read without locks.
-pub struct AllIdle<'k>(&'k Kernel);
-impl AllIdle<'_> { pub fn audit(&self) -> Result<Coming, Broken>; }
-```
+1. a thread sleeps, and what it waits for is there, or it has an alert that it accepts;
+2. a thread could run, and it's in no queue;
+3. a process ends, and its thread hasn't heard of it;
+4. an object waits, and what it waits for is there;
+5. an object waits, and nobody shows it, or one is shown twice;
+6. a stream still has something to send or may get it, and doesn't wait for that;
+7. a law of a personality's own doesn't hold, through `ProcessRole::audit` and `Personality::audit` (Linux: each pending signal has a thread answerable for it);
+8. the memory doesn't add up, somebody has nearly filled a stack, or the threads don't have the stacks that are out.
 
-The audit walks containers, processes and threads, and checks that:
+Two more are looked at where they happen, because the check comes too late for them. **A CPU that goes to sleep** has an alarm no later than the first time that somebody waits for there. **A job that ends** has told the host how its program ended.
 
-1. no Parked thread's gate would let it go now, and no alert it accepts is posted;
-2. no run queue holds a thread, and each CPU's alarm covers its first timer;
-3. each personality's own laws hold, through `ProcessRole::audit` (Linux: each pending signal has a thread answerable for it);
-4. each present page-table entry matches its page map, for a sample.
+"All asleep, and nothing is coming" isn't always a mistake: a program may wait for ever for another one. But then no CPU will ever wake, so the machine ends at once. That replaces time limits in tests. In #4380 nobody could say what queue 532673 stood for.
 
-It can't raise a false alarm, because no operation is half done. It returns what could still wake someone: a timer, a host request, or **nothing**. "All asleep and nothing coming" is a deadlock, reported at once with each thread's gate, want and stack. That replaces time limits in tests. In #4380 nobody could say what queue 532673 stood for.
+**What it can't see:**
 
-*Cost:* about 120 lines. It walks every thread each time the machine goes idle, so product builds run it only when the embedder asks for a report. *It can't see* a guest that spins, or a `ready` that states the wrong Linux rule.
+- **A CPU whose interrupt got lost. That turns the whole check off:** whoever queues a thread takes a sleeping CPU off the list before it wakes that CPU. If the CPU never wakes, "all asleep" never comes again.
+- A CPU that computes for ever, or a guest that spins. "All asleep" never comes then either.
+- Threads that wait for each other's sleeping locks. Each of them waits rightly.
+- An object whose last `Ref` has gone, and that never ended. A walk over a pool steps over it.
+- One object shown twice while another one is shown by nobody. The sum is right.
+- Frames and pieces of the heap that everybody has forgotten. They count as used. Only the counts at the end of a run show them.
+- A `ready` that states the wrong Linux rule.
+
+*Cost:* it walks every thread each time the machine goes idle, so only checked builds do it. With 800 sleeping programs it takes 0.9 to 1.3 ms on x86-64 under nested KVM: about 1 us for each thread and what it waits for, and 0.2 us for its stack.
 
 **Saying "not yet" on purpose** (Rule 2's test) needs a hook in three functions, and nowhere else: `Gate::wait` enrols although it could go, `Transfer::run` treats a present page as absent, and the page allocator fails once. A counter picks the *n*th place.
 

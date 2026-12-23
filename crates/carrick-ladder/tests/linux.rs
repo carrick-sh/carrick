@@ -562,7 +562,7 @@ mod on_carrick {
                 assert_eq!(counts[Count::UnknownCall as usize], 0);
                 for (out, back) in [
                     (Count::FrameOut, Count::FrameBack),
-                    (Count::ObjectMade, Count::ObjectEnded),
+                    (Count::PieceOut, Count::PieceBack),
                     (Count::StackOut, Count::StackBack),
                 ] {
                     assert_eq!(counts[out as usize], counts[back as usize], "{out:?}");

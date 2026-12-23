@@ -2,7 +2,7 @@
 //! known here.
 #![deny(clippy::todo)]
 use crate::{
-    Half, InFlight, OwnedSlot, Requests, ThisCpu,
+    AllIdle, Finding, Half, InFlight, Kernel, OwnedSlot, Requests, ThisCpu,
     host::{moved_nothing, only_done},
     seen,
 };
@@ -38,9 +38,10 @@ impl<S: Sys> Stream<S> {
     /// answered.
     pub(crate) fn open(
         at: &mut At<'_, Top>,
-        requests: &'static Requests<S>,
+        kernel: &'static Kernel<S>,
         offer: Offer,
     ) -> Result<Ref<Stream<S>>, NoMemory> {
+        let requests = kernel.requests;
         // All that can fail comes first, so the host hears nothing of a stream that never was.
         let buffer = S::memory().frames.take(at)?;
         let (id, [receive, send, control]) = requests.take_stream(at)?;
@@ -55,7 +56,7 @@ impl<S: Sys> Stream<S> {
             sending: Node::new(),
             receiving: Node::new(),
         };
-        let channel = Ref::new(at, &requests.channels, channel)
+        let channel = Ref::new(at, &kernel.channels, channel)
             .inspect_err(|_| requests.give_stream(at, id))?;
         let stream = Stream {
             channel: channel.clone(),
@@ -197,6 +198,18 @@ impl<S: Sys> Channel<S> {
             Half::Receive => todo!("slice 3: standard input"),
         })
     }
+    /// For the idle check.
+    pub(crate) fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        let before = idle.shown;
+        idle.look(&self.out, &self.sending)?;
+        let sends = idle.shown != before;
+        let over = self.out.with(&mut idle.at(), |out, _| out.over);
+        if !sends && !over {
+            idle.report.about(format_args!("stream {}", self.id.0));
+            return Err(Finding("nobody sends what a stream may have"));
+        }
+        idle.look(&self.incoming, &self.receiving)
+    }
 }
 
 /// The buffer is a ring of one page.
@@ -212,6 +225,8 @@ pub(crate) struct Outgoing<S: Sys> {
     copying: bool,
     /// No program has the stream any more.
     hung_up: bool,
+    /// And every byte has gone. The channel has heard of it, and waits for nothing more to send.
+    over: bool,
     host: HostEnd,
     /// Here while no `Send` is out.
     slot: Option<OwnedSlot>,
@@ -238,6 +253,7 @@ impl<S: Sys> Outgoing<S> {
             asked: 0,
             copying: false,
             hung_up: false,
+            over: false,
             host: HostEnd::Asked,
             slot: Some(slot),
             control: Some(control),
@@ -374,6 +390,7 @@ impl<S: Sys> State for Outgoing<S> {
                 OutGot::ToSend(must(self.slot.take(), "`ready` said so"), bytes)
             }
             OutWant::ToSend => {
+                self.over = true;
                 let unknown = matches!(self.host, HostEnd::Refused(_));
                 OutGot::Over(self.control.take_if(|_| !unknown || wrong!(CloseUnknown)))
             }
@@ -388,7 +405,9 @@ impl<S: Sys> Observer<Outgoing<S>> for Channel<S> {
         match got {
             OutGot::ToSend(slot, from) => {
                 Channel::start(this, at, Half::Send, slot, Request::Send { stream, from });
-                Channel::wait_to_send(this, at)
+                if !wrong!(StreamSendsOnce) {
+                    Channel::wait_to_send(this, at)
+                }
             }
             OutGot::Over(Some(slot)) => {
                 Channel::start(this, at, Half::Control, slot, Request::Close { stream })

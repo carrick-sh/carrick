@@ -143,6 +143,56 @@ fn a_time_on_another_cpus_clock() {
         "{crash:?}"
     );
 }
+#[test]
+fn nobody_leaves_idle_during_the_check() {
+    let end = passes("nobody_leaves_idle_during_the_check", 500);
+    println!(
+        "both alarms rang during the check {} times of 500",
+        end.out[1]
+    );
+}
+#[test]
+fn a_late_nudge_waits_for_the_check() {
+    passes("a_late_nudge_waits_for_the_check", 500);
+}
+#[test]
+fn the_idle_check_names_a_lost_wake() {
+    let crash = machine::stops(&KERNEL, "the_idle_check_names_a_lost_wake", 2);
+    let says = "a thread sleeps that should have gone on: thread 1 waits for what nobody tells it of (()), which is there";
+    assert!(crash.why.contains(says), "{crash:?}");
+}
+#[test]
+fn the_idle_check_counts_every_object() {
+    let crash = machine::stops(&KERNEL, "the_idle_check_counts_every_object", 2);
+    let says = "objects wait that nobody shows: 1 wait, and 0 were shown";
+    assert!(crash.why.contains(says), "{crash:?}");
+}
+#[test]
+fn the_idle_check_counts_no_object_twice() {
+    let crash = machine::stops(&KERNEL, "the_idle_check_counts_no_object_twice", 2);
+    let says = "somebody shows an object twice: 1 wait, and 2 were shown";
+    assert!(crash.why.contains(says), "{crash:?}");
+}
+#[test]
+fn the_idle_check_asks_each_process() {
+    let crash = machine::stops(&KERNEL, "the_idle_check_asks_each_process", 2);
+    let says = "a law of this process's own doesn't hold: (in a process of the rows')";
+    assert!(crash.why.contains(says), "{crash:?}");
+}
+#[test]
+fn the_idle_check_looks_at_the_memory() {
+    let crash = machine::stops(&KERNEL, "the_idle_check_looks_at_the_memory", 2);
+    let says = "STACK: a thread used more than 12 KiB of its stack";
+    assert!(crash.why.contains(says), "{crash:?}");
+}
+#[test]
+fn the_idle_check_measures_each_cpus_own_stack() {
+    let name = "the_idle_check_measures_each_cpus_own_stack";
+    let crash = machine::stops(&KERNEL, name, 2);
+    let deep = 1 - crash.cpu.0;
+    let says = format!("STACK: a CPU's own stack is nearly full: CPU {deep} has used ");
+    assert!(crash.why.contains(&says), "{crash:?}");
+}
 /// The machine's first thread has number 1. It launches this program after the two that show that every CPU
 /// runs one.
 #[test]
@@ -153,6 +203,14 @@ fn a_panic_is_recorded() {
         "{crash:?}"
     );
     assert_eq!(crash.thread, 4, "{crash:?}");
+}
+/// The panic handler needs nothing but the boot record.
+#[test]
+fn a_panic_before_the_kernel_exists_is_recorded() {
+    let name = "a_panic_before_the_kernel_exists_is_recorded";
+    let crash = machine::stops(&KERNEL, name, 2);
+    assert!(crash.why.contains("nothing is here yet"), "{crash:?}");
+    assert_eq!((crash.cpu.0, crash.thread), (0, 0), "{crash:?}");
 }
 /// What each CPU says that stops at such a boot record. It never gets as far as a test.
 fn last_words(cpus: u32, change: fn(&mut BootRecord)) -> Vec<String> {
