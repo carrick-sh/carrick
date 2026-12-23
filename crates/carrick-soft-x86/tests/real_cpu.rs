@@ -260,13 +260,10 @@ fn cases() -> Vec<Case> {
         let insn = Decoder::with_ip(64, &bytes, 0, DecoderOptions::NONE).decode();
         let bytes = &bytes[..insn.len()];
         // Only what `start` can point into the data. Nothing is lost: this is one encoding of many.
-        let to = insn.memory_displacement64();
-        let fits = match insn.memory_base() {
-            Register::RBX | Register::EBX | Register::RSP | Register::ESP => true,
-            Register::None => to == ABSOLUTE,
-            Register::RIP | Register::EIP => to == ABSOLUTE + bytes.len() as u64,
-            _ => false,
-        };
+        let (base, to) = (insn.memory_base(), insn.memory_displacement64());
+        let fits = [Register::RBX, Register::EBX, Register::RSP, Register::ESP].contains(&base)
+            || base == Register::None && to == ABSOLUTE
+            || insn.is_ip_rel_memory_operand() && to == ABSOLUTE + bytes.len() as u64;
         // `LEA` only computes an address, so it may have any.
         if insn.op_kinds().any(|k| k == OpKind::Memory) && !fits && insn.mnemonic() != Mnemonic::Lea
         {
@@ -316,7 +313,7 @@ fn cases() -> Vec<Case> {
                 let mut end = |address: &[u8]| {
                     add([prefixes, map, &[opcode], address, &[0x88, 1, 0, 0x90, 0, 0]].concat());
                 };
-                let whole: &[u8; 4] = &(ABSOLUTE as u32).to_le_bytes();
+                let whole = &(ABSOLUTE as u32);
                 for registers in 0xc0..=0xff {
                     end(&[registers]);
                 }
@@ -324,8 +321,8 @@ fn cases() -> Vec<Case> {
                     end(&[3 | middle << 3]);
                     end(&[0x44 | middle << 3, 0x13, 0x88]);
                     end(&[0x44 | middle << 3, 0x24, 0x10]);
-                    end(&[&[0x04 | middle << 3, 0x25], &whole[..]].concat());
-                    end(&[&[0x05 | middle << 3], &whole[..]].concat());
+                    end(&[&[0x04 | middle << 3, 0x25], bytes_of(whole)].concat());
+                    end(&[&[0x05 | middle << 3], bytes_of(whole)].concat());
                 }
             }
         }
@@ -339,7 +336,7 @@ fn cases() -> Vec<Case> {
             if insn.is_ip_rel_memory_operand() && insn.mnemonic() != Mnemonic::Lea {
                 let field = decoder.get_constant_offsets(&insn).displacement_offset();
                 let distance = (ABSOLUTE - insn.next_ip()) as u32;
-                bytes[field..field + 4].copy_from_slice(&distance.to_le_bytes());
+                bytes[field..field + 4].copy_from_slice(bytes_of(&distance));
                 insn = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).decode();
             }
             Case { insn, bytes, at }
@@ -602,9 +599,11 @@ fn every_size_of_every_instruction_is_the_real_cpus() {
             if matches!(case.insn.mnemonic(), Mnemonic::Fxsave | Mnemonic::Fxsave64) {
                 // Which bits of MXCSR there are: the engine doesn't have "denormals are zero" yet (N11 of #4561).
                 // And what is behind the last register. That is reserved, and this CPU leaves it alone.
-                let area = match case.insn.memory_base() {
-                    Register::RSP | Register::ESP => (regs.gpr[reg::RSP] - DATA) as usize + 0x10,
-                    _ => OPERAND,
+                let on_stack = [Register::RSP, Register::ESP].contains(&case.insn.memory_base());
+                let area = if on_stack {
+                    (regs.gpr[reg::RSP] - DATA) as usize + 0x10
+                } else {
+                    OPERAND
                 };
                 for part in [28..32, 416..464] {
                     let part = area + part.start..area + part.end;

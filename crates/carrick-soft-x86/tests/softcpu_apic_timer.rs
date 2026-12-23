@@ -4809,6 +4809,64 @@ fn unchanged_context_keeps_links_across_park_context_mut_and_roundtrip_swap() {
     assert_eq!(results[0], results[1]);
 }
 
+/// Safe code can give a CPU another context, and drop the one that it began with. What the CPU has translated, and the
+/// native code that it uses, must not go with it.
+#[test]
+fn a_cpu_outlives_the_context_that_it_began_with() {
+    // addsd xmm0, xmm1; inc rcx; jmp back. The sum needs native code of its own, and the jump gets a link.
+    let code = [0xf2, 0x0f, 0x58, 0xc1, 0x48, 0xff, 0xc1, 0xeb, 0xf7];
+    for jit in [true, false] {
+        let (mut machine, _, _) = setup_apic_machine(0, &code);
+        machine.cpu_mut().set_jit_chaining(jit);
+        let run = |machine: &mut SoftMachine<ApicTestMemory>| {
+            let launch = machine.running().run_chain(16, &|| false, |_, _| {});
+            assert_eq!(launch.unwrap().blocks, 16);
+            assert_eq!(machine.context().gpr[reg::RCX], 16);
+            // The other context runs what is there already.
+            assert_eq!(machine.cpu().translation_count(), 1);
+        };
+        run(&mut machine);
+
+        let mut other = machine.mem().with_extents(SoftCpuContext::new).unwrap();
+        other.cr3 = PML4_GPA;
+        enter_cpl0(&mut other, CODE_VA);
+        std::mem::swap(machine.context_mut(), &mut other);
+        drop(other);
+        run(&mut machine);
+    }
+}
+
+/// A machine ends, and the next one gets the same host memory. The CPU goes on with it. The new code is in the old place,
+/// and in the new machine nobody has ever stored to it.
+#[test]
+fn a_cpu_takes_no_translation_along_into_the_next_machine() {
+    // add rax, step; jmp back
+    let code = |step| [0x48, 0x83, 0xc0, step, 0xeb, 0xfa];
+    for jit in [true, false] {
+        let (mut machine, _, _) = setup_apic_machine(0, &code(1));
+        machine.cpu_mut().set_jit_chaining(jit);
+        let run = |machine: &mut SoftMachine<ApicTestMemory>| {
+            let launch = machine.running().run_chain(16, &|| false, |_, _| {});
+            assert_eq!(launch.unwrap().blocks, 16);
+            machine.context().gpr[reg::RAX]
+        };
+        assert_eq!(run(&mut machine), 16);
+
+        let frame = FrameGpa::new(Pml4Lookup::code_gpa(&machine));
+        let mem = machine.mem_mut();
+        let mut extents = ExtentTable::new();
+        assert!(extents.install(ExtentRecord::new(FrameGpa::new(0), 512 * 4096, GEN)));
+        extents.set_root_generation(RootGpa::page_aligned(FrameGpa::new(PML4_GPA)).unwrap(), GEN);
+        let mut next = SoftCpuContext::new(&extents).unwrap();
+        mem.extents = extents;
+        mem.write_gpa(frame.raw(), &code(100));
+        next.cr3 = PML4_GPA;
+        enter_cpl0(&mut next, CODE_VA);
+        *machine.context_mut() = next;
+        assert_eq!(run(&mut machine), 1600);
+    }
+}
+
 /// #3863 slice 3: warmed direct links survive CPL3 <-> CPL0 `SYSCALL`/`SYSRET`,
 /// accepted APIC timer interrupts with `IRETQ`, and `#UD` exceptions resumed
 /// with `IRETQ` carrying `RF=1`, without dropping or relinking after warm-up.

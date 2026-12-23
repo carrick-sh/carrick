@@ -7,8 +7,8 @@ use carrick_soft::block_cache::{
 };
 use carrick_soft::slow_path::{ChainWorkCounters, LinkDropCause};
 use carrick_soft::{
-    ExtentTable, InventoryTerminal, SOFT_TLB_REGIME_SLOTS, SoftRequester, SoftSeatError, SoftTlb,
-    SoftTlbRegimeKey, VaMatch,
+    ExtentTable, ExtentTableId, InventoryTerminal, SOFT_TLB_REGIME_SLOTS, SoftRequester,
+    SoftSeatError, SoftTlb, SoftTlbRegimeKey, VaMatch,
 };
 use carrick_wire::{wrong, x86::XSave};
 use iced_x86::{Instruction, Mnemonic};
@@ -20,7 +20,8 @@ use crate::block::{BlockExit, BlockFetchFault, PlannedBlock, plan_block_from_mem
 use crate::cflow::{compute_effective_va, resolve_cflow};
 use crate::context::{
     EXIT_REASON_CFLOW, EXIT_REASON_CONTINUE, EXIT_REASON_RESTART, EXIT_REASON_SENSITIVE,
-    EXIT_REASON_SYSCALL, GUEST_MXCSR_MASK, SoftCpuContext, X86Exception, X86ExceptionVector, reg,
+    EXIT_REASON_SYSCALL, GUEST_MXCSR_MASK, GatewayTrampolines, HostCode, SoftCpuContext,
+    X86Exception, X86ExceptionVector, reg,
 };
 use crate::cpuid::CpuidAuthority;
 use crate::decode::{Lacking, SensitiveOp};
@@ -196,13 +197,13 @@ impl CachedBlock {
 /// use carrick_soft_x86::{SoftCpu, SoftMmuMemory};
 /// fn raw_entry<M: SoftMmuMemory>() { let _ = SoftCpu::execute_planned_block::<M>; }
 /// ```
-/// The owned context cannot be replaced by a caller; use the typed borrows.
-/// ```compile_fail,E0616
-/// use carrick_soft_x86::SoftCpu;
-/// fn replace_context(cpu: &mut SoftCpu) { cpu.ctx = Default::default(); }
-/// ```
+/// [`SoftCpu::context_mut`] lets a caller put another context in. That is sound: the blocks, and the host's code that they
+/// need, belong to the CPU. If the context comes from another machine, the blocks go, because they are that machine's.
 pub struct SoftCpu {
     ctx: Box<SoftCpuContext>,
+    host: HostCode,
+    /// Whose code is in `blocks`.
+    translated: ExtentTableId,
     #[cfg(test)]
     jit: JitCodeBuffer,
     cpuid: Box<dyn CpuidAuthority>,
@@ -469,16 +470,16 @@ impl SoftCpu {
         ctx.lzcnt = cpuid.cpuid(0x8000_0001, 0).ecx & (1 << 5) != 0;
         ctx.bmi1 = cpuid.cpuid(7, 0).ebx & (1 << 3) != 0;
         ctx.lapic.set_apic_id(cpuid.apic_id());
-        let chain_slots = std::sync::Arc::new(ChainSlots::new(
-            if ctx.exit_trampoline() == 0 {
-                0
-            } else {
-                CHAIN_SLOTS
-            },
-            ctx.exit_trampoline(),
-        ));
+        let host = HostCode::new();
+        // Without a gateway nothing ever runs, so nothing is linked.
+        let (slots, exit) = host
+            .gateway(0)
+            .map_or((0, 0), |at| (CHAIN_SLOTS, at.exit_trampoline));
+        let chain_slots = std::sync::Arc::new(ChainSlots::new(slots, exit));
         Ok(Self {
+            translated: ctx.seat.inventory(),
             ctx: Box::new(ctx),
+            host,
             #[cfg(test)]
             jit: JitCodeBuffer::new(DEFAULT_JIT_CAPACITY).ok_or(SoftCpuNewError::Jit)?,
             cpuid,
@@ -920,9 +921,14 @@ impl SoftCpu {
         if poll_timer {
             let _ = self.ctx.poll_apic_timer();
         }
-        self.ctx.gateway_ready()?;
+        let gateway = self.host.gateway(self.ctx.rip)?;
         if !mem.is_seat_member(&self.ctx.seat) {
             return Err(EmitError::ForeignInventory { va: self.ctx.rip });
+        }
+        if self.translated != self.ctx.seat.inventory() {
+            // In another machine the same frame, with the same count of stores, holds other code.
+            self.invalidate_translated_blocks();
+            self.translated = self.ctx.seat.inventory();
         }
         // SAFETY: the caller is a running guard (`RunningCpu` / `RunningMachine`)
         // whose drop parks the CPU.
@@ -1124,7 +1130,7 @@ impl SoftCpu {
                     }
                 };
                 self.preparations += 1;
-                let prepared = self.ctx.prepare_block(&plan)?;
+                let prepared = self.host.prepare_block(&self.ctx, &plan)?;
                 // A block prepared again on every entry has no fixed
                 // instruction table for a chained entry to publish.
                 let mut chain_emit = (chainable && !prepared.has_deferred_avx).then(|| ChainEmit {
@@ -1236,7 +1242,7 @@ impl SoftCpu {
         let deferred;
         let prepared = if block.prepared.has_deferred_avx && !translated {
             self.preparations += 1;
-            deferred = self.ctx.prepare_block(&block.plan)?;
+            deferred = self.host.prepare_block(&self.ctx, &block.plan)?;
             &deferred
         } else {
             &block.prepared
@@ -1256,7 +1262,7 @@ impl SoftCpu {
             last_exit_plain: &mut self.last_exit_plain,
             cflow: &mut self.cflow,
         };
-        let launched = engine.launch_block_at(&block.plan, prepared, mem, block.entry);
+        let launched = engine.launch_block_at(&block.plan, prepared, mem, block.entry, gateway);
         // Chained blocks are counted before anything reads a counter.
         let (chained, left_through) = engine.ctx.finish_chain();
         self.chained_blocks = chained;
@@ -1333,6 +1339,11 @@ impl SoftCpu {
         Ok(result)
     }
 
+    #[cfg(test)]
+    pub(crate) fn host_code(&mut self) -> &mut HostCode {
+        &mut self.host
+    }
+
     /// Execute only plans produced by this crate: raw bytes must agree with decoded metadata.
     #[cfg(test)]
     pub(crate) fn execute_planned_block<M: SoftMmuMemory>(
@@ -1348,9 +1359,9 @@ impl SoftCpu {
                 va: planned.start,
                 detail: "test translation publication failed".to_string(),
             })?;
-        self.ctx.gateway_ready()?;
+        let gateway = self.host.gateway(self.ctx.rip)?;
         self.preparations += 1;
-        let prepared = self.ctx.prepare_block(planned)?;
+        let prepared = self.host.prepare_block(&self.ctx, planned)?;
         self.ctx.arm_chain(1, 0);
         let mut engine = self.engine();
         let launched = engine.launch_block_at(
@@ -1358,6 +1369,7 @@ impl SoftCpu {
             &prepared,
             mem,
             crate::mmu::HostVa::new(entry as usize),
+            gateway,
         );
         let _ = engine.ctx.finish_chain();
         match launched? {
@@ -1402,6 +1414,7 @@ impl Engine<'_> {
         prepared: &crate::context::PreparedBlock,
         mem: &mut M,
         exec_addr: crate::mmu::HostVa,
+        gateway: GatewayTrampolines,
     ) -> Result<Launched, EmitError> {
         if (self.ctx.cr0 & 0xc) != 0
             && prepared.first_is_legacy_xmm
@@ -1418,15 +1431,16 @@ impl Engine<'_> {
                     .map(Launched::Refused);
             }
         }
-        // SAFETY: entry belongs to an RX buffer owned by this CPU for this call
-        // and `prepared.insns` outlives the call. Every block a chain reaches
+        // SAFETY: entry belongs to an RX buffer owned by this CPU for this call,
+        // `gateway` and the leaves in `prepared` to its `HostCode`, and
+        // `prepared.insns` outlives the call. Every block a chain reaches
         // is resident for the whole call (nothing can reach the cache) and
         // publishes its own instruction table on entry.
-        unsafe {
+        let raw_exit = unsafe {
             self.ctx
-                .execute(mem, exec_addr.raw() as u64, planned, prepared)
-        }
-        .map(Launched::Left)
+                .execute(mem, exec_addr.raw() as u64, planned, prepared, gateway)
+        };
+        Ok(Launched::Left(raw_exit))
     }
 
     /// Resolve the exit of `planned`, the last block the launch ran.

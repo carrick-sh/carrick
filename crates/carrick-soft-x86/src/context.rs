@@ -439,6 +439,7 @@ pub struct SoftCpuContext {
     probe_spill: [u64; 2],
     virt_spill: [u64; 2],
     saved_lahf: u64,
+    /// These four are the CPU's [`Gateway`]. Each launch writes them.
     slow_path_fn: u64,
     bounce_commit_fn: u64,
     complex_step_fn: u64,
@@ -491,15 +492,6 @@ pub struct SoftCpuContext {
     alone: Option<Alone>,
     active_block_insns_ptr: *const ActiveInsn,
     active_block_insns_len: usize,
-    fp_leaves: HashMap<Vec<u8>, FpLeaf>,
-    avx_leaves: HashMap<Vec<u8>, crate::avx::Leaf>,
-    /// How many times a leaf got memory of its own.
-    leaves_made: u64,
-    /// What a test wants to fail.
-    #[cfg(test)]
-    fail_leaf: Option<JitStage>,
-    /// The way in and out of translated code, or why there is none.
-    gateway: Result<Gateway, JitStage>,
     host_fxsave: FxsaveArea,
     helper_resume: u64,
     /// Instructions the complex-step helper ran for this CPU.
@@ -633,8 +625,6 @@ impl SoftCpuContext {
         // SAFETY: `SoftCpuContext` owns `tlb` and `seat` in private fields and
         // never replaces either, preserving their 1:1 pairing.
         let seat = unsafe { extents.register_vcpu_unguarded(&mut tlb) }?;
-        let gateway = Gateway::new();
-        let gw = gateway.as_ref().ok().map(|g| g.at);
         let msrs = crate::msr::MsrFile::new_anchored();
         let mut ctx = Self {
             gpr: [0; 16],
@@ -648,10 +638,10 @@ impl SoftCpuContext {
             probe_spill: [0; 2],
             virt_spill: [0; 2],
             saved_lahf: 0,
-            slow_path_fn: gw.map_or(0, |g| g.slow_path_shim),
-            bounce_commit_fn: gw.map_or(0, |g| g.bounce_commit_shim),
-            complex_step_fn: gw.map_or(0, |g| g.complex_step_shim),
-            exit_trampoline_fn: gw.map_or(0, |g| g.exit_trampoline),
+            slow_path_fn: 0,
+            bounce_commit_fn: 0,
+            complex_step_fn: 0,
+            exit_trampoline_fn: 0,
             chain_fuel: 1,
             chain_site: 0,
             chain_attention: 0,
@@ -687,12 +677,6 @@ impl SoftCpuContext {
             alone: None,
             active_block_insns_ptr: core::ptr::null(),
             active_block_insns_len: 0,
-            fp_leaves: HashMap::new(),
-            avx_leaves: HashMap::new(),
-            leaves_made: 0,
-            #[cfg(test)]
-            fail_leaf: None,
-            gateway,
             host_fxsave: FxsaveArea::default(),
             helper_resume: 0,
             complex_steps: 0,
@@ -1120,168 +1104,10 @@ impl SoftCpuContext {
         unsafe { crate::mmu::SoftRequester::new_unguarded(&mut self.seat, &mut self.tlb) }
     }
 
-    /// Memory for the code of one leaf, and where it begins.
-    fn leaf(&mut self, va: u64, code: &[u8]) -> Result<(JitCodeBuffer, u64), EmitError> {
-        let failed = |stage| EmitError::HostJit { va, stage };
-        #[cfg(test)]
-        if let Some(stage) = self.fail_leaf {
-            return Err(failed(stage));
-        }
-        self.leaves_made += 1;
-        let mut buffer = JitCodeBuffer::new(code.len()).ok_or(failed(JitStage::Allocate))?;
-        let at = buffer.publish(code).ok_or(failed(JitStage::Publish))?;
-        Ok((buffer, at))
-    }
-
-    pub(crate) fn prepare_block(
-        &mut self,
-        planned: &crate::block::PlannedBlock,
-    ) -> Result<PreparedBlock, crate::emit::EmitError> {
-        let mut insns = Vec::with_capacity(planned.insns.len());
-        let mut has_deferred_avx = false;
-        let first_is_legacy_xmm = planned.insns.first().is_some_and(|first| {
-            !crate::avx::supported(&first.raw)
-                && first.raw.encoding() != iced_x86::EncodingKind::VEX
-                && (0..first.raw.op_count()).any(|i| {
-                    first.raw.op_kind(i) == iced_x86::OpKind::Register
-                        && first.raw.op_register(i).is_xmm()
-                })
-        });
-        let uses_native_simd = planned.insns.iter().any(|d| {
-            d.raw.encoding() != iced_x86::EncodingKind::Legacy
-                || crate::decode::is_fp_arithmetic(&d.raw)
-                || crate::decode::is_x87(&d.raw)
-                || crate::decode::is_mmx(&d.raw)
-                || (0..d.raw.op_count()).any(|i| {
-                    d.raw.op_kind(i) == iced_x86::OpKind::Register && !d.raw.op_register(i).is_gpr()
-                })
-        });
-        for (index, d) in planned.insns.iter().enumerate() {
-            #[cfg(target_arch = "x86_64")]
-            if d.raw.mnemonic() == Mnemonic::Cmpxchg16b
-                && !std::is_x86_feature_detected!("cmpxchg16b")
-            {
-                return Err(EmitError::EncodeFailed {
-                    va: d.va,
-                    detail: "CMPXCHG16B requires a CX16-capable same-ISA host".into(),
-                });
-            }
-            #[cfg(target_arch = "x86_64")]
-            if d.raw.mnemonic() == Mnemonic::Fisttp && !std::is_x86_feature_detected!("sse3") {
-                return Err(EmitError::EncodeFailed {
-                    va: d.va,
-                    detail: "FISTTP requires an SSE3-capable same-ISA host".into(),
-                });
-            }
-            let is_avx = crate::avx::supported(&d.raw);
-            let leaf = if crate::decode::supported_body(&d.raw)
-                && (crate::decode::is_fp_arithmetic(&d.raw)
-                    || crate::decode::is_x87(&d.raw)
-                    || crate::decode::is_mmx(&d.raw))
-            {
-                let bytes = native_fp_bytes(&d.raw)
-                    .map_err(|detail| EmitError::EncodeFailed { va: d.va, detail })?;
-                let execute = match self.fp_leaves.get(&bytes) {
-                    Some(leaf) => leaf.execute,
-                    None => {
-                        let (buffer, addr) = self.leaf(d.va, &fp_leaf_image(&bytes))?;
-                        // SAFETY: this RX leaf has the FpRun ABI and buffer owns it until CPU drop.
-                        let execute =
-                            unsafe { std::mem::transmute::<usize, FpLeafFn>(addr as usize) };
-                        self.fp_leaves.insert(
-                            bytes,
-                            FpLeaf {
-                                _buffer: buffer,
-                                execute,
-                            },
-                        );
-                        execute
-                    }
-                };
-                Some(execute)
-            } else {
-                None
-            };
-            let avx = if crate::avx::needs_leaf(&d.raw) {
-                if crate::avx::check_controls(self, &d.raw, d.va).is_ok() {
-                    let key = crate::avx::key(&d.raw)
-                        .map_err(|detail| EmitError::EncodeFailed { va: d.va, detail })?;
-                    let execute = match self.avx_leaves.get(&key) {
-                        Some(leaf) => leaf.execute,
-                        None => {
-                            let image = crate::avx::image(&d.raw)
-                                .map_err(|detail| EmitError::EncodeFailed { va: d.va, detail })?;
-                            let (buffer, addr) = self.leaf(d.va, &image)?;
-                            // SAFETY: avx::image emits the Run ABI; the cache owns the RX allocation.
-                            let execute = unsafe {
-                                std::mem::transmute::<usize, crate::avx::LeafFn>(addr as usize)
-                            };
-                            self.avx_leaves.insert(
-                                key,
-                                crate::avx::Leaf {
-                                    _buffer: buffer,
-                                    execute,
-                                },
-                            );
-                            execute
-                        }
-                    };
-                    Some(execute)
-                } else {
-                    has_deferred_avx = true;
-                    None
-                }
-            } else {
-                None
-            };
-            let x87_opcode = if crate::decode::is_x87(&d.raw) {
-                planned.insn_bytes[index][..d.len]
-                    .windows(2)
-                    .find(|pair| (0xd8..=0xdf).contains(&pair[0]))
-                    .map_or(0, |pair| (u16::from(pair[0] & 7) << 8) | u16::from(pair[1]))
-            } else {
-                0
-            };
-            insns.push(ActiveInsn {
-                va: d.va,
-                insn: d.raw,
-                fp_leaf: leaf,
-                avx_leaf: avx,
-                x87_opcode,
-                is_avx,
-                avx_access: if is_avx {
-                    crate::avx::Access::of(&d.raw)
-                } else {
-                    crate::avx::Access::NONE
-                },
-            });
-        }
-        Ok(PreparedBlock {
-            insns: insns.into_boxed_slice(),
-            has_deferred_avx,
-            first_is_legacy_xmm,
-            uses_native_simd,
-        })
-    }
-
     /// Instructions that left translated code for the complex-step helper.
     #[must_use]
     pub fn complex_step_count(&self) -> u64 {
         self.complex_steps
-    }
-
-    /// Is there a way into translated code?
-    pub(crate) fn gateway_ready(&self) -> Result<(), EmitError> {
-        let failed = |stage: &JitStage| EmitError::HostJit {
-            va: self.rip,
-            stage: *stage,
-        };
-        self.gateway.as_ref().map(|_| ()).map_err(failed)
-    }
-
-    /// The address translated code leaves through (zero without a gateway).
-    pub(crate) const fn exit_trampoline(&self) -> u64 {
-        self.exit_trampoline_fn
     }
 
     /// Load the launch's fuel: how many blocks translated code may run
@@ -1340,14 +1166,17 @@ impl SoftCpuContext {
         self.bounce_active = 0;
     }
 
-    // Only the CPU's freshly published JIT entry may enter this binding.
+    /// # Safety
+    /// `entry` is the entry of a block that the CPU has published. The CPU keeps it, whatever the block links to, and the
+    /// [`HostCode`] of `prepared` and `gateway`, until this returns.
     pub(crate) unsafe fn execute<M: SoftMmuMemory>(
         &mut self,
         mem: &mut M,
         entry: u64,
         planned: &crate::block::PlannedBlock,
         prepared: &PreparedBlock,
-    ) -> Result<u64, EmitError> {
+        gateway: GatewayTrampolines,
+    ) -> u64 {
         // Every exit from translated code converges here. If the instruction faulted between its two calls, this
         // gives back what the first one took.
         struct Guard<'a>(&'a mut SoftCpuContext);
@@ -1375,10 +1204,7 @@ impl SoftCpuContext {
         let guard = Guard(self);
         // SAFETY: the CPU owns entry, mem stays exclusively borrowed, and
         // `prepared.insns` outlives this call while Guard clears the pointer on exit.
-        unsafe { softcpu_enter_translated(guard.0) }.map_err(|stage| EmitError::HostJit {
-            va: planned.start,
-            stage,
-        })
+        unsafe { softcpu_enter_translated(guard.0, gateway) }
     }
 
     #[inline]
@@ -2716,23 +2542,204 @@ fn sub_flags(old_rflags: u64, a: u64, b: u64, width: usize) -> u64 {
     (old_rflags & !ARITH_MASK) | cf | (pf << 2) | (af << 4) | (zf << 6) | (sf << 7) | (of << 11)
 }
 
+/// The host's code that a CPU's blocks need: the way in and out, and the leaves, which run an instruction natively. Blocks
+/// have its addresses in them. So it belongs to the CPU, as they do, and not to the context, which anybody may replace.
+pub(crate) struct HostCode {
+    /// Or why there is none.
+    gateway: Result<Gateway, JitStage>,
+    fp_leaves: HashMap<Vec<u8>, FpLeaf>,
+    avx_leaves: HashMap<Vec<u8>, crate::avx::Leaf>,
+    /// How many times a leaf got memory of its own.
+    leaves_made: u64,
+    /// What a test wants to fail.
+    #[cfg(test)]
+    fail_leaf: Option<JitStage>,
+}
+
+impl HostCode {
+    pub(crate) fn new() -> HostCode {
+        HostCode {
+            gateway: Gateway::new(),
+            fp_leaves: HashMap::new(),
+            avx_leaves: HashMap::new(),
+            leaves_made: 0,
+            #[cfg(test)]
+            fail_leaf: None,
+        }
+    }
+
+    /// The way into translated code, for a CPU that is at `va`.
+    pub(crate) fn gateway(&self, va: u64) -> Result<GatewayTrampolines, EmitError> {
+        match &self.gateway {
+            Ok(gateway) => Ok(gateway.at),
+            Err(stage) => Err(EmitError::HostJit { va, stage: *stage }),
+        }
+    }
+
+    /// Memory for the code of one leaf, and where it begins.
+    fn leaf(&mut self, va: u64, code: &[u8]) -> Result<(JitCodeBuffer, u64), EmitError> {
+        let failed = |stage| EmitError::HostJit { va, stage };
+        #[cfg(test)]
+        if let Some(stage) = self.fail_leaf {
+            return Err(failed(stage));
+        }
+        self.leaves_made += 1;
+        let mut buffer = JitCodeBuffer::new(code.len()).ok_or(failed(JitStage::Allocate))?;
+        let at = buffer.publish(code).ok_or(failed(JitStage::Publish))?;
+        Ok((buffer, at))
+    }
+
+    pub(crate) fn prepare_block(
+        &mut self,
+        ctx: &SoftCpuContext,
+        planned: &crate::block::PlannedBlock,
+    ) -> Result<PreparedBlock, crate::emit::EmitError> {
+        let mut insns = Vec::with_capacity(planned.insns.len());
+        let mut has_deferred_avx = false;
+        let first_is_legacy_xmm = planned.insns.first().is_some_and(|first| {
+            !crate::avx::supported(&first.raw)
+                && first.raw.encoding() != iced_x86::EncodingKind::VEX
+                && (0..first.raw.op_count()).any(|i| {
+                    first.raw.op_kind(i) == iced_x86::OpKind::Register
+                        && first.raw.op_register(i).is_xmm()
+                })
+        });
+        let uses_native_simd = planned.insns.iter().any(|d| {
+            d.raw.encoding() != iced_x86::EncodingKind::Legacy
+                || crate::decode::is_fp_arithmetic(&d.raw)
+                || crate::decode::is_x87(&d.raw)
+                || crate::decode::is_mmx(&d.raw)
+                || (0..d.raw.op_count()).any(|i| {
+                    d.raw.op_kind(i) == iced_x86::OpKind::Register && !d.raw.op_register(i).is_gpr()
+                })
+        });
+        for (index, d) in planned.insns.iter().enumerate() {
+            #[cfg(target_arch = "x86_64")]
+            if d.raw.mnemonic() == Mnemonic::Cmpxchg16b
+                && !std::is_x86_feature_detected!("cmpxchg16b")
+            {
+                return Err(EmitError::EncodeFailed {
+                    va: d.va,
+                    detail: "CMPXCHG16B requires a CX16-capable same-ISA host".into(),
+                });
+            }
+            #[cfg(target_arch = "x86_64")]
+            if d.raw.mnemonic() == Mnemonic::Fisttp && !std::is_x86_feature_detected!("sse3") {
+                return Err(EmitError::EncodeFailed {
+                    va: d.va,
+                    detail: "FISTTP requires an SSE3-capable same-ISA host".into(),
+                });
+            }
+            let is_avx = crate::avx::supported(&d.raw);
+            let leaf = if crate::decode::supported_body(&d.raw)
+                && (crate::decode::is_fp_arithmetic(&d.raw)
+                    || crate::decode::is_x87(&d.raw)
+                    || crate::decode::is_mmx(&d.raw))
+            {
+                let bytes = native_fp_bytes(&d.raw)
+                    .map_err(|detail| EmitError::EncodeFailed { va: d.va, detail })?;
+                let execute = match self.fp_leaves.get(&bytes) {
+                    Some(leaf) => leaf.execute,
+                    None => {
+                        let (buffer, addr) = self.leaf(d.va, &fp_leaf_image(&bytes))?;
+                        // SAFETY: this RX leaf has the FpRun ABI and `fp_leaves` owns it until the CPU goes.
+                        let execute =
+                            unsafe { std::mem::transmute::<usize, FpLeafFn>(addr as usize) };
+                        self.fp_leaves.insert(
+                            bytes,
+                            FpLeaf {
+                                _buffer: buffer,
+                                execute,
+                            },
+                        );
+                        execute
+                    }
+                };
+                Some(execute)
+            } else {
+                None
+            };
+            let avx = if crate::avx::needs_leaf(&d.raw) {
+                if crate::avx::check_controls(ctx, &d.raw, d.va).is_ok() {
+                    let key = crate::avx::key(&d.raw)
+                        .map_err(|detail| EmitError::EncodeFailed { va: d.va, detail })?;
+                    let execute = match self.avx_leaves.get(&key) {
+                        Some(leaf) => leaf.execute,
+                        None => {
+                            let image = crate::avx::image(&d.raw)
+                                .map_err(|detail| EmitError::EncodeFailed { va: d.va, detail })?;
+                            let (buffer, addr) = self.leaf(d.va, &image)?;
+                            // SAFETY: avx::image emits the Run ABI; the cache owns the RX allocation.
+                            let execute = unsafe {
+                                std::mem::transmute::<usize, crate::avx::LeafFn>(addr as usize)
+                            };
+                            self.avx_leaves.insert(
+                                key,
+                                crate::avx::Leaf {
+                                    _buffer: buffer,
+                                    execute,
+                                },
+                            );
+                            execute
+                        }
+                    };
+                    Some(execute)
+                } else {
+                    has_deferred_avx = true;
+                    None
+                }
+            } else {
+                None
+            };
+            let x87_opcode = if crate::decode::is_x87(&d.raw) {
+                planned.insn_bytes[index][..d.len]
+                    .windows(2)
+                    .find(|pair| (0xd8..=0xdf).contains(&pair[0]))
+                    .map_or(0, |pair| (u16::from(pair[0] & 7) << 8) | u16::from(pair[1]))
+            } else {
+                0
+            };
+            insns.push(ActiveInsn {
+                va: d.va,
+                insn: d.raw,
+                fp_leaf: leaf,
+                avx_leaf: avx,
+                x87_opcode,
+                is_avx,
+                avx_access: if is_avx {
+                    crate::avx::Access::of(&d.raw)
+                } else {
+                    crate::avx::Access::NONE
+                },
+            });
+        }
+        Ok(PreparedBlock {
+            insns: insns.into_boxed_slice(),
+            has_deferred_avx,
+            first_is_legacy_xmm,
+            uses_native_simd,
+        })
+    }
+}
+
 /// Enter the translated block at `ctx.entry_exec_addr`, returning `ctx.exit_reason`.
 ///
 /// # Safety
 ///
 /// `ctx` is valid, and its `entry_exec_addr` points to a translated block emitted by
-/// [`crate::emit::emit_block`].
-unsafe fn softcpu_enter_translated(ctx: *mut SoftCpuContext) -> Result<u64, JitStage> {
+/// [`crate::emit::emit_block`]. `gateway` comes from a [`HostCode`] that stays until this returns.
+unsafe fn softcpu_enter_translated(ctx: *mut SoftCpuContext, gateway: GatewayTrampolines) -> u64 {
     // SAFETY: the caller's promise.
-    let at = unsafe { &(*ctx).gateway }
-        .as_ref()
-        .map_err(|stage| *stage)?
-        .at;
+    let shims = unsafe { &mut *ctx };
+    shims.slow_path_fn = gateway.slow_path_shim;
+    shims.bounce_commit_fn = gateway.bounce_commit_shim;
+    shims.complex_step_fn = gateway.complex_step_shim;
+    shims.exit_trampoline_fn = gateway.exit_trampoline;
     // SAFETY: `enter_translated` is the entry of an image that `Gateway::new` has made for this ABI.
     let enter: unsafe extern "sysv64" fn(*mut u8) -> u64 =
-        unsafe { std::mem::transmute(at.enter_translated as usize) };
-    // SAFETY: the caller's promise. The context owns the gateway, and nothing in it changes.
-    Ok(unsafe { enter(ctx.cast()) })
+        unsafe { std::mem::transmute(gateway.enter_translated as usize) };
+    // SAFETY: the caller's promise. Nothing in a gateway ever changes.
+    unsafe { enter(ctx.cast()) }
 }
 
 /// The code between Rust and translated code. Each CPU has its own, until there is a machine to own one.
@@ -2761,9 +2768,10 @@ impl Gateway {
 }
 
 #[derive(Clone, Copy)]
-struct GatewayTrampolines {
+pub(crate) struct GatewayTrampolines {
     enter_translated: u64,
-    exit_trampoline: u64,
+    /// Translated code leaves through this.
+    pub(crate) exit_trampoline: u64,
     slow_path_shim: u64,
     bounce_commit_shim: u64,
     complex_step_shim: u64,
@@ -3046,6 +3054,8 @@ mod tests {
         // then restore host DF/FP controls before Rust even on the broken gateway.
         use JitCodeBuffer;
         let mut ctx = SoftCpuContext::new(&test_extents()).unwrap();
+        let gateway = Gateway::new().unwrap();
+        ctx.exit_trampoline_fn = gateway.at.exit_trampoline;
         let mut block_jit = JitCodeBuffer::new(4096).unwrap();
         // std; jmp [r15 + exit trampoline] exercises the gateway's host return.
         let mut code = vec![0xfd, 0x41, 0xff, 0xa7];
@@ -3057,14 +3067,7 @@ mod tests {
         let mut wrapper = vec![
             0x53, 0x48, 0x89, 0xf3, 0x0f, 0xae, 0x1b, 0xd9, 0x7b, 4, 0x48, 0xb8,
         ];
-        wrapper.extend_from_slice(
-            &ctx.gateway
-                .as_ref()
-                .unwrap()
-                .at
-                .enter_translated
-                .to_le_bytes(),
-        );
+        wrapper.extend_from_slice(&gateway.at.enter_translated.to_le_bytes());
         wrapper.extend_from_slice(&[
             0xff, 0xd0, 0x9c, 0x58, 0xfc, 0x0f, 0xae, 0x5b, 8, 0xd9, 0x7b, 12, 0x0f, 0xae, 0x13,
             0xd9, 0x6b, 4, 0x5b, 0xc3,
@@ -3177,12 +3180,13 @@ mod tests {
             let addr = jit.publish(&[0xc3]).unwrap();
             assert_eq!(permissions(addr), "r-xp");
         }
-        let ctx = SoftCpuContext::new(&test_extents()).unwrap();
+        let gateway = Gateway::new().unwrap();
         for addr in [
-            ctx.slow_path_fn,
-            ctx.bounce_commit_fn,
-            ctx.complex_step_fn,
-            ctx.exit_trampoline_fn,
+            gateway.at.enter_translated,
+            gateway.at.slow_path_shim,
+            gateway.at.bounce_commit_shim,
+            gateway.at.complex_step_shim,
+            gateway.at.exit_trampoline,
         ] {
             assert_eq!(permissions(addr), "r-xp");
         }
@@ -3229,7 +3233,7 @@ mod tests {
         for _ in 0..3 {
             cpu.execute_planned_block(&planned, &mut NoMemory).unwrap();
         }
-        assert_eq!(cpu.context().leaves_made, 1);
+        assert_eq!(cpu.host_code().leaves_made, 1);
     }
 
     #[test]
@@ -3243,7 +3247,7 @@ mod tests {
             for _ in 0..scale {
                 cpu.execute_planned_block(&planned, &mut NoMemory).unwrap();
             }
-            assert_eq!(cpu.context().leaves_made, 1);
+            assert_eq!(cpu.host_code().leaves_made, 1);
         }
     }
 
@@ -3263,14 +3267,14 @@ mod tests {
             for _ in 0..scale {
                 cpu.execute_planned_block(&planned, &mut NoMemory).unwrap();
             }
-            assert_eq!(cpu.context().leaves_made, 1);
+            assert_eq!(cpu.host_code().leaves_made, 1);
         }
     }
 
     fn fp_host_failure(stage: JitStage) {
         let mut cpu = crate::SoftCpu::new(&test_extents()).unwrap();
         let planned = fp_block();
-        cpu.context_mut().fail_leaf = Some(stage);
+        cpu.host_code().fail_leaf = Some(stage);
         let result = cpu.execute_planned_block(&planned, &mut NoMemory);
         let va = planned.start;
         assert_eq!(result, Err(EmitError::HostJit { va, stage }));
@@ -3288,7 +3292,7 @@ mod tests {
     }
     fn gateway_host_failure(stage: JitStage) {
         let mut cpu = crate::SoftCpu::new(&test_extents()).unwrap();
-        cpu.context_mut().gateway = Err(stage);
+        cpu.host_code().gateway = Err(stage);
         let planned = fp_block();
         let va = planned.start;
         cpu.context_mut().rip = va;
@@ -3298,7 +3302,7 @@ mod tests {
         // It must also win before public step_block fetches.
         assert_eq!(cpu.step_block(&mut NoMemory), expected);
         assert_eq!(cpu.context().pending_exception, None);
-        assert_eq!(cpu.context().leaves_made, 0);
+        assert_eq!(cpu.host_code().leaves_made, 0);
     }
 
     #[test]

@@ -47,7 +47,7 @@ use crate::invalidation::{
 };
 use carrick_wire::{CpuId, wrong};
 
-use crate::tlb::SoftTlb;
+use crate::{tlb::SoftTlb, walker::ExtentTableId};
 
 /// Soft vCPUs one physical inventory can seat: the neutral table's
 /// counted-mask width.
@@ -353,6 +353,11 @@ impl<W: ServedWord> SoftVcpuSeat<W> {
     /// This member's index in the domain.
     pub fn cpu(&self) -> CpuId {
         self.seat.cpu()
+    }
+
+    /// The inventory that this CPU is seated in.
+    pub fn inventory(&self) -> ExtentTableId {
+        ExtentTableId(self.domain.nonce())
     }
 
     /// Whether this CPU is admitted to translate.

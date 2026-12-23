@@ -120,7 +120,7 @@ pub struct Reclaimed {
 
 /// Identity of the inventory that authorizes physical frame generations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExtentTableId(core::num::NonZeroU64);
+pub struct ExtentTableId(pub(crate) core::num::NonZeroU64);
 
 /// Monotonic layout and invalidation epochs of one [`ExtentTable`], bound to
 /// its [`ExtentTableId`].
