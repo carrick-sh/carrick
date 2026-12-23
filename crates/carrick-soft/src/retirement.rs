@@ -129,23 +129,20 @@ impl<W: ServedWord> SoftDomainHandle<W> {
     }
 
     pub(crate) fn with_code_epoch(initial: u64) -> Self {
-        let mut place = Arc::<SoftDomain<W>>::new_uninit();
-        let here = Arc::as_ptr(&place) as usize as u64;
-        let nonce = NonZeroU64::new(here).expect("an allocation isn't at 0");
-        Arc::get_mut(&mut place)
-            .expect("nobody else has it yet")
-            .write(SoftDomain {
-                // SAFETY: a table that lives has this address for itself. A completion doesn't outlive
-                // its machine, which has no other table.
-                table: ServedTable::with_domain(unsafe { DomainNonce::from_issued(nonce) }),
-                slots: [const { MemberSlot::new() }; SOFT_VCPU_MEMBERS],
-                terminal: TerminalLine(AtomicBool::new(false)),
-                code: Code::new(initial),
-                everyone: Everyone::default(),
-                kicks: AtomicU64::new(0),
-            });
-        // SAFETY: it was written just now.
-        Self(unsafe { place.assume_init() })
+        /// How many tables there have been. It belongs to no machine: a completion may outlive the table that it is
+        /// from, and must mean nothing to any other. An address in memory comes back, a count doesn't.
+        static TABLES: AtomicU64 = AtomicU64::new(1);
+        let number = TABLES.fetch_add(1, Ordering::Relaxed);
+        let number = NonZeroU64::new(number).expect("nobody makes 2^64 tables");
+        Self(Arc::new(SoftDomain {
+            // SAFETY: nobody else gets this number.
+            table: ServedTable::with_domain(unsafe { DomainNonce::from_issued(number) }),
+            slots: [const { MemberSlot::new() }; SOFT_VCPU_MEMBERS],
+            terminal: TerminalLine(AtomicBool::new(false)),
+            code: Code::new(initial),
+            everyone: Everyone::default(),
+            kicks: AtomicU64::new(0),
+        }))
     }
 
     pub(crate) fn nonce(&self) -> core::num::NonZeroU64 {

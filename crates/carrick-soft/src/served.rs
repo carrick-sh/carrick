@@ -100,9 +100,9 @@ impl ServedWord for AtomicU64 {
     }
 }
 
-/// Identity of one [`ServedTable`]: no other table that lives has the same,
-/// so a generation or completion from one domain never satisfies another. A
-/// machine has one table, and gives it the address of its own memory.
+/// Identity of one [`ServedTable`]: no other table has the same, not even
+/// after this one has gone, so a generation or completion from one domain
+/// never satisfies another.
 ///
 /// `DomainNonce` is move-only (no `Copy` or `Clone`) so it cannot be duplicated
 /// in safe code.

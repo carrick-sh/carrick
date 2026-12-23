@@ -1006,6 +1006,24 @@ fn an_earlier_replacement_cannot_publish_a_generation_a_later_retirement_still_h
     );
 }
 
+/// A table goes, and the allocator gives its memory to the next one. Whoever has kept a completion of the first has nothing
+/// that the second would take.
+#[test]
+fn a_completion_is_worth_nothing_to_a_later_table() {
+    let mut kept = Vec::new();
+    for _ in 0..20 {
+        let mut table = table_with_extent();
+        let Retirement { pending, .. } =
+            table.remove(FrameGpa::new(EXTENT), None).unwrap().unwrap();
+        for old in &kept {
+            assert_eq!(table.reclaim(old), released(0));
+        }
+        let completion = pending.try_complete().expect("nobody is seated");
+        assert_eq!(table.reclaim(&completion), released(1));
+        kept.push(completion);
+    }
+}
+
 #[test]
 fn retired_extent_and_root_generations_are_mutually_reserved_until_completion() {
     use crate::domains::RootGpa;
