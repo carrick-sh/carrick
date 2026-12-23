@@ -1,21 +1,23 @@
 //! A lint that is misspelled, or left out of a list, finds nothing, and that looks the same as a
 //! clean tree. So `habits/examples.rs` has an example of every habit in `DESIGN.md` 3.1, and it is
-//! linted here with every set of flags in `scripts/lint.sh`.
+//! linted here with every set of flags in `scripts/lint.sh`. And a crate that is left out of the
+//! script has no findings either, so there is a table of who is linted where.
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, ExitStatus},
+    sync::LazyLock,
 };
 
-/// Who is linted, and which examples nobody finds there. `SLICES.md` 1.0c says why.
-const ROWS: [(&str, &[&[&str]]); 5] = [
-    ("tests", &[TESTS_MAY, GUEST_ONLY, DOOR_ONLY]),
-    ("the host", &[GUEST_ONLY, DOOR_ONLY]),
-    ("the guest", &[DOOR_ONLY]),
-    ("a CPU leaf", &[&["indexing_slicing"], DOOR_ONLY]),
-    ("whoever takes a program's numbers", &[]),
+/// Who is linted, their letter in [`WHERE`], and which examples nobody finds there. `SLICES.md` 1.0c
+/// says why.
+const ROWS: [(&str, char, &[&[&str]]); 5] = [
+    ("tests", 'T', &[TESTS_MAY, GUEST_ONLY, DOOR_ONLY]),
+    ("the host", 'H', &[GUEST_ONLY, DOOR_ONLY]),
+    ("the guest", 'G', &[DOOR_ONLY]),
+    ("a CPU leaf", 'L', &[&["indexing_slicing"], DOOR_ONLY]),
+    ("whoever takes a program's numbers", 'N', &[]),
 ];
 const TESTS_MAY: &[&str] = &[
     "unwrap_used",
@@ -27,8 +29,42 @@ const TESTS_MAY: &[&str] = &[
     "cast_sign_loss",
     "fn_params_excessive_bools",
 ];
-const GUEST_ONLY: &[&str] = &["large_stack_frames"];
+const GUEST_ONLY: &[&str] = &[
+    "panic",
+    "expect_used",
+    "unreachable",
+    "unimplemented",
+    "large_stack_frames",
+];
 const DOOR_ONLY: &[&str] = &["arithmetic_side_effects", "disallowed_types"];
+
+/// Where each crate is linted, and as whom. The columns are [`TARGETS`]. `t` has the rules for tests,
+/// but its tests aren't linted there. `*` takes along what the crate depends on, with the features that
+/// it asks for.
+const WHERE: &str = "
+carrick-arch       TH  T   T   G   G
+carrick-bare       T   T   T   t*  t*
+carrick-cpu-arm64  T   T   T   -   L
+carrick-cpu-model  TH  T   T   -   -
+carrick-cpu-x86    T   T   T   L   -
+carrick-elf        TH  T   T   G   G
+carrick-hvf        TH  TH  T   -   -
+carrick-kernel     TH  T   T   -   -
+carrick-kvm        TH  T   T   -   -
+carrick-ladder     T   T   T   -   -
+carrick-linux-abi  TH  T   T   N   N
+carrick-machine    TH  TH  T   -   -
+carrick-mem        TH  T   T   -   -
+carrick-sync       TH  T   T   G   G
+carrick-wire       TH  T   T   G   G
+";
+const TARGETS: [&str; 5] = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-none",
+    "aarch64-unknown-none-softfloat",
+];
 
 /// Lines, and what was found there.
 type Findings = BTreeSet<(usize, String)>;
@@ -42,25 +78,38 @@ fn examples() -> PathBuf {
     root().join("crates/carrick-ladder/tests/habits/examples.rs")
 }
 
-/// What `scripts/lint.sh` would run. A `cargo` that only writes down its arguments runs instead.
-fn script() -> Vec<String> {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("written-down");
-    fs::create_dir_all(&dir).unwrap();
-    let (cargo, lines) = (dir.join("cargo"), dir.join("lines"));
-    fs::write(&cargo, "#!/bin/sh\necho \"$*\" >>\"$CARGO_LINES\"\n").unwrap();
-    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+/// Runs `scripts/lint.sh` with the `cargo` that is beside the examples. It only writes down what it was
+/// asked for, and fails at call number `fail_at`.
+fn script(fail_at: usize) -> (ExitStatus, Vec<String>) {
+    let lines = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("lint-lines-{fail_at}"));
     fs::write(&lines, "").unwrap();
     let path = std::env::var("PATH").unwrap();
     let done = Command::new("sh")
         .arg(root().join("scripts/lint.sh"))
-        .env("PATH", format!("{}:{path}", dir.display()))
+        .env(
+            "PATH",
+            format!("{}:{path}", examples().parent().unwrap().display()),
+        )
         .env("CARGO_LINES", &lines)
+        .env("FAIL_AT", fail_at.to_string())
         .status()
         .unwrap();
-    assert!(done.success(), "{done}");
     let lines = fs::read_to_string(&lines).unwrap();
-    lines.lines().map(str::to_owned).collect()
+    (done, lines.lines().map(str::to_owned).collect())
 }
+
+/// Every line of the script: what is linted, and as whom.
+static LINES: LazyLock<Vec<(String, char)>> = LazyLock::new(|| {
+    let (done, lines) = script(0);
+    assert!(done.success(), "{done}");
+    let mut known = BTreeMap::new();
+    let line = |line: &String| {
+        let (what, flags) = line.split_once(" -- ").expect("flags for clippy");
+        let who = known.entry(flags.to_owned()).or_insert_with(|| who(flags));
+        (what.to_owned(), *who)
+    };
+    lines.iter().map(line).collect()
+});
 
 /// Lints the examples with these flags, as a crate in a workspace that has our `Cargo.toml` and our
 /// `clippy.toml`. Returns what was found at each level.
@@ -121,34 +170,85 @@ fn marked(not: &[&[&str]], by_hand: bool) -> Findings {
     marks.collect()
 }
 
+/// Whose flags these are. They must find exactly what that row of [`ROWS`] should have.
+fn who(flags: &str) -> char {
+    let mut found = lint(flags);
+    let errors = found.remove("error").unwrap_or_default();
+    assert!(found.is_empty(), "no error with {flags}: {found:#?}");
+    let expected = ROWS.map(|(who, letter, not)| (who, letter, marked(not, false)));
+    let differs = |expected: &Findings| errors.symmetric_difference(expected).count();
+    let (who, letter, closest) = expected.iter().min_by_key(|e| differs(&e.2)).unwrap();
+    let missed: Vec<_> = closest.difference(&errors).collect();
+    let too_many: Vec<_> = errors.difference(closest).collect();
+    assert!(
+        differs(closest) == 0,
+        "{flags}\nis nearly what {who} should have, but it misses {missed:?}\n\
+         and shouldn't find {too_many:?}"
+    );
+    *letter
+}
+
 #[test]
 fn every_habit_is_caught() {
-    let lines = script();
-    let flags = lines.iter().map(|line| {
-        let (_, flags) = line.split_once(" -- ").expect("flags for clippy");
-        flags
-    });
-    let mut unused: Vec<_> = ROWS.iter().map(|row| row.0).collect();
-    for flags in flags.collect::<BTreeSet<_>>() {
-        let mut found = lint(flags);
-        let errors = found.remove("error").unwrap_or_default();
-        assert!(found.is_empty(), "no error with {flags}: {found:#?}");
-        let expected = ROWS.map(|(who, not)| (who, marked(not, false)));
-        let differs = |expected: &Findings| errors.symmetric_difference(expected).count();
-        let (who, closest) = expected.iter().min_by_key(|e| differs(&e.1)).unwrap();
-        let missed: Vec<_> = closest.difference(&errors).collect();
-        let too_many: Vec<_> = errors.difference(closest).collect();
-        assert!(
-            differs(closest) == 0,
-            "{flags}\nis nearly what {who} should have, but it misses {missed:?}\n\
-             and shouldn't find {too_many:?}"
-        );
-        unused.retain(|row| row != who);
+    for (who, letter, _) in ROWS {
+        let used = LINES.iter().any(|line| line.1 == letter);
+        assert!(used, "nobody is linted as {who}");
     }
-    assert!(unused.is_empty(), "nobody is linted as {unused:?}");
     // `cargo clippy` without any flags also shows what nobody has written yet.
     let by_hand: Findings = lint("").into_values().flatten().collect();
     assert_eq!(by_hand, marked(&[GUEST_ONLY, DOOR_ONLY], true));
+}
+
+/// How this line of the script lints a crate for a target, if it does.
+fn linted((what, who): &(String, char), krate: &str, target: &str) -> Option<String> {
+    let words: Vec<_> = what.split(' ').collect();
+    let has = |option| words.contains(&option);
+    let names = |option, name| words.windows(2).any(|w| w == [option, name]);
+    let all = has("--workspace");
+    let listed = names("-p", krate) || all && !names("--exclude", krate);
+    (listed && names("--target", target)).then(|| {
+        let without_tests = *who == 'T' && !has("--all-targets");
+        let who = if without_tests { 't' } else { *who };
+        let alone = all || has("--no-deps");
+        format!("{who}{}", if alone { "" } else { "*" })
+    })
+}
+
+/// A crate that is left out of a line gets none of its lints, and looks clean.
+#[test]
+fn every_crate_is_linted_where_its_code_is() {
+    let mut crates: Vec<_> = fs::read_dir(root().join("crates"))
+        .unwrap()
+        .map(|krate| krate.unwrap().file_name().into_string().unwrap())
+        .collect();
+    crates.sort();
+    let mut found = String::new();
+    for krate in &crates {
+        found += &format!("\n{krate:18}");
+        for target in TARGETS {
+            let whom: String = LINES
+                .iter()
+                .filter_map(|l| linted(l, krate, target))
+                .collect();
+            let whom = if whom.is_empty() { "-" } else { &whom };
+            found += &format!(" {whom:3}");
+        }
+        found.truncate(found.trim_end().len());
+    }
+    found += "\n";
+    assert!(
+        found == WHERE,
+        "`WHERE` differs from what `scripts/lint.sh` does:\n{found}"
+    );
+}
+
+/// A finding that doesn't stop the script is one that nobody sees.
+#[test]
+fn every_line_can_fail() {
+    for (n, (what, _)) in (1..).zip(LINES.iter()) {
+        let (done, _) = script(n);
+        assert!(!done.success(), "the script passes when this fails: {what}");
+    }
 }
 
 /// A crate that doesn't ask for the workspace's lints gets none of them, and looks clean.

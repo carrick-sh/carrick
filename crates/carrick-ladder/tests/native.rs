@@ -181,21 +181,31 @@ fn native_linux_agrees_with_the_record() {
                             let got = run.stdout.as_deref().expect("x86_64 edges utf-8 stdout");
                             let want = arm.stdout.as_deref().expect("arm64 edges utf-8 stdout");
                             eprintln!("edges stdout:\n{got}");
-                            let got_lines: Vec<&str> = got.lines().collect();
-                            let want_lines: Vec<&str> = want.lines().collect();
-                            assert_eq!(
-                                got_lines.len(),
-                                want_lines.len(),
-                                "edges line count differed between x86_64 and arm64"
-                            );
-                            for (x86_line, arm_line) in got_lines.iter().zip(want_lines.iter()) {
-                                if let Some(name @ ("last47_zero" | "bit47_zero" | "bit48_zero")) =
-                                    x86_line.split_whitespace().next()
-                                {
-                                    assert_eq!(*x86_line, format!("{name} -14"));
-                                    assert_eq!(*arm_line, format!("{name} 0"));
-                                } else {
-                                    assert_eq!(x86_line, arm_line, "edges diverged from arm64");
+                            assert_eq!(got, want, "edges diverged from arm64 (kernel={kernel})");
+                        }
+                        "limits" => {
+                            #[cfg(not(target_arch = "x86_64"))]
+                            unreachable!("TargetArch::host() returned X86_64 on non-x86_64");
+                            #[cfg(target_arch = "x86_64")]
+                            {
+                                assert_eq!(run.status, RecordStatus::Exited(0));
+                                assert_eq!(run.stderr_bytes, 0);
+                                let got =
+                                    run.stdout.as_deref().expect("x86_64 limits utf-8 stdout");
+                                eprintln!("limits stdout:\n{got}");
+                                let five_level = probe_five_level_paging(&kernel);
+                                let want = expected_x86_limits(five_level);
+                                if got != want {
+                                    let kind = if five_level {
+                                        "5-level (2^56, derived)"
+                                    } else {
+                                        "4-level (2^47)"
+                                    };
+                                    let cpu = cpu_model_name();
+                                    let diff = first_diff_line(got, &want);
+                                    panic!(
+                                        "limits differed ({kind}; cpu={cpu}; kernel={kernel}): {diff}"
+                                    );
                                 }
                             }
                         }
@@ -329,4 +339,140 @@ fn run_once_times_out_on_a_hung_program() {
         err.to_string().contains("exit"),
         "timeout error must name what did not finish: {err}"
     );
+}
+
+/// `(line, 4-level (2^47), 5-level (2^56, DERIVED))`.
+///
+/// DERIVED: the 5-level column is derived from run 51201729112 and `docs.kernel.org` and has not
+/// yet been confirmed in full on a real 5-level host.
+const X86_LIMITS: &[(&str, i64, i64)] = &[
+    ("top47_zero", 0, 0),
+    ("top47_one", -14, -14),
+    ("top47_plus1_zero", -14, 0),
+    ("last47_zero", -14, 0),
+    ("last47_one", -14, -14),
+    ("bit47_zero", -14, 0),
+    ("bit47_one", -14, -14),
+    ("bit48_zero", -14, 0),
+    ("bit48_one", -14, -14),
+    ("bit49_zero", -14, 0),
+    ("bit49_one", -14, -14),
+    ("top56_zero", -14, 0),
+    ("top56_plus1_zero", -14, -14),
+    ("len_cross47", -14, 8192),
+    ("len_cross48", -14, 8192),
+];
+
+fn expected_x86_limits(five_level: bool) -> String {
+    let mut out = String::new();
+    for &(name, four, five) in X86_LIMITS {
+        let want = if five_level { five } else { four };
+        out.push_str(&format!("{name} {want}\n"));
+    }
+    out
+}
+
+fn first_diff_line(got: &str, want: &str) -> String {
+    let got_lines: Vec<&str> = got.lines().collect();
+    let want_lines: Vec<&str> = want.lines().collect();
+    for (idx, (g, w)) in got_lines.iter().zip(want_lines.iter()).enumerate() {
+        if g != w {
+            return format!("line {}: want {w:?}, got {g:?}", idx + 1);
+        }
+    }
+    format!(
+        "line count differed: want {} lines, got {}",
+        want_lines.len(),
+        got_lines.len()
+    )
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn cpu_model_name() -> String {
+    std::fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|s| {
+            s.lines().find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                (k.trim() == "model name").then(|| v.trim().to_owned())
+            })
+        })
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// Asks the kernel directly whether user space extends past `2^47` by attempting a non-replacing
+/// `PROT_NONE` mapping at `1 << 48`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn probe_five_level_paging(kernel: &str) -> bool {
+    const SYS_MMAP: u64 = 9;
+    const SYS_MUNMAP: u64 = 11;
+    const PROBE_ADDR: u64 = 1 << 48;
+    const PAGE_SIZE: u64 = 4096;
+    const PROT_NONE: u64 = 0;
+    const MAP_PRIVATE: u64 = 0x02;
+    const MAP_ANONYMOUS: u64 = 0x20;
+    const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
+    const ENOMEM: i32 = 12;
+    const EEXIST: i32 = 17;
+
+    let ret: isize;
+    // SAFETY: `MAP_FIXED_NOREPLACE` cannot replace any existing mapping and `PROT_NONE` touches no memory.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") SYS_MMAP => ret,
+            in("rdi") PROBE_ADDR,
+            in("rsi") PAGE_SIZE,
+            in("rdx") PROT_NONE,
+            in("r10") MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+            in("r8") u64::MAX,
+            in("r9") 0u64,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    if (-4095..=-1).contains(&ret) {
+        return match (-ret) as i32 {
+            ENOMEM => false,
+            EEXIST => true,
+            other => panic!(
+                "unexpected errno {other} from mmap(1<<48, MAP_FIXED_NOREPLACE); cpu={}; kernel={kernel}",
+                cpu_model_name()
+            ),
+        };
+    }
+    assert_eq!(
+        ret as u64, PROBE_ADDR,
+        "MAP_FIXED_NOREPLACE returned unexpected address {ret:#x}"
+    );
+    let unmap_ret: isize;
+    // SAFETY: unmaps the single PROT_NONE page created immediately above.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") SYS_MUNMAP => unmap_ret,
+            in("rdi") PROBE_ADDR,
+            in("rsi") PAGE_SIZE,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    assert_eq!(unmap_ret, 0, "munmap(1<<48, 4096) failed: {unmap_ret}");
+    true
+}
+
+#[test]
+fn x86_limits_table_distinguishes_both_paging_kinds() {
+    let four = expected_x86_limits(false);
+    let five = expected_x86_limits(true);
+    assert!(four.contains("last47_zero -14\n"), "{four}");
+    assert!(four.contains("top56_zero -14\n"), "{four}");
+    assert!(four.contains("len_cross47 -14\n"), "{four}");
+    assert!(five.contains("last47_zero 0\n"), "{five}");
+    assert!(five.contains("top56_zero 0\n"), "{five}");
+    assert!(five.contains("len_cross47 8192\n"), "{five}");
+    let diff = first_diff_line(&four, &five);
+    assert!(diff.contains("top47_plus1_zero"), "{diff}");
 }

@@ -5,7 +5,7 @@ use carrick_machine::{
     Backend, Bell, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HostFacts, ImageFile,
     Images, Machine, MapError, RAM_BASE, Seat, VmConfig, most_ram,
 };
-use carrick_wire::{MAX_CPUS, x86};
+use carrick_wire::{Cursor, MAX_CPUS, x86};
 use kvm_bindings::{
     CpuId as Leaves, KVM_API_VERSION, KVM_CAP_SPLIT_IRQCHIP, KVM_CAP_VCPU_ATTRIBUTES,
     KVM_CAP_VM_TSC_CONTROL, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, KVM_MAX_CPUID_ENTRIES,
@@ -219,14 +219,15 @@ impl Kvm {
         });
         // Advertise KVM's own leaves. `KVM_CAP_ENFORCE_PV_FEATURE_CPUID` is enabled on each vCPU
         // where the host supports it so hidden PV features cannot be used.
-        let name = |four: &[u8; 4]| u32::from_le_bytes(*four);
+        let name = Cursor::new(b"KVMKVMKVM\0\0\0").take();
+        let [ebx, ecx, edx] = name.expect("three numbers");
         let kvms = [
             kvm_cpuid_entry2 {
                 function: SIGNATURE,
                 eax: FEATURES,
-                ebx: name(b"KVMK"),
-                ecx: name(b"VMKV"),
-                edx: name(b"M\0\0\0"),
+                ebx,
+                ecx,
+                edx,
                 ..Default::default()
             },
             kvm_cpuid_entry2 {

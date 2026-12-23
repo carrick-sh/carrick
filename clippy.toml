@@ -6,10 +6,31 @@ max-fn-params-bools = 0
 avoid-breaking-exported-api = false
 
 disallowed-methods = [
+    # Bytes become numbers, and numbers bytes, only in `carrick_wire::bytes`. The lint `little_endian_bytes`
+    # and its two sisters don't see `n.to_le_bytes()` if `n` is a reference, nor `.map(u32::from_le_bytes)`.
+    "u16::from_le_bytes", "u16::from_be_bytes", "u16::from_ne_bytes", "u16::to_le_bytes", "u16::to_be_bytes", "u16::to_ne_bytes",
+    "u32::from_le_bytes", "u32::from_be_bytes", "u32::from_ne_bytes", "u32::to_le_bytes", "u32::to_be_bytes", "u32::to_ne_bytes",
+    "u64::from_le_bytes", "u64::from_be_bytes", "u64::from_ne_bytes", "u64::to_le_bytes", "u64::to_be_bytes", "u64::to_ne_bytes",
+    "u128::from_le_bytes", "u128::from_be_bytes", "u128::from_ne_bytes", "u128::to_le_bytes", "u128::to_be_bytes", "u128::to_ne_bytes",
+    "usize::from_le_bytes", "usize::from_be_bytes", "usize::from_ne_bytes", "usize::to_le_bytes", "usize::to_be_bytes", "usize::to_ne_bytes",
+    "i16::from_le_bytes", "i16::from_be_bytes", "i16::from_ne_bytes", "i16::to_le_bytes", "i16::to_be_bytes", "i16::to_ne_bytes",
+    "i32::from_le_bytes", "i32::from_be_bytes", "i32::from_ne_bytes", "i32::to_le_bytes", "i32::to_be_bytes", "i32::to_ne_bytes",
+    "i64::from_le_bytes", "i64::from_be_bytes", "i64::from_ne_bytes", "i64::to_le_bytes", "i64::to_be_bytes", "i64::to_ne_bytes",
+    "i128::from_le_bytes", "i128::from_be_bytes", "i128::from_ne_bytes", "i128::to_le_bytes", "i128::to_be_bytes", "i128::to_ne_bytes",
+    "isize::from_le_bytes", "isize::from_be_bytes", "isize::from_ne_bytes", "isize::to_le_bytes", "isize::to_be_bytes", "isize::to_ne_bytes",
+    "core::slice::from_raw_parts", "core::slice::from_raw_parts_mut", "slice::align_to", "slice::align_to_mut",
+    "core::mem::transmute", "core::mem::transmute_copy",
+    "core::ptr::read_unaligned", "const_ptr::read_unaligned", "mut_ptr::read_unaligned", "core::ptr::NonNull::read_unaligned",
+    "core::ptr::write_unaligned", "mut_ptr::write_unaligned", "core::ptr::NonNull::write_unaligned",
     { path = "std::thread::sleep", reason = "a pause isn't an order of events: wait for the event itself" },
     { path = "std::env::set_current_dir", reason = "it belongs to the embedder's whole process" },
     { path = "std::env::set_var", reason = "it belongs to the embedder's whole process" },
     { path = "std::env::remove_var", reason = "it belongs to the embedder's whole process" },
+    # A process that another test starts at that moment has our open files until it runs its own program.
+    # With two threads starting processes, 552 of 17,181 runs failed. With none, 0 of 16,795.
+    { path = "std::os::unix::fs::PermissionsExt::from_mode", reason = "a test that writes a program and runs it fails now and then with `text file busy`: keep the program in the tree" },
+    { path = "std::os::unix::fs::PermissionsExt::set_mode", reason = "a test that writes a program and runs it fails now and then with `text file busy`: keep the program in the tree" },
+    { path = "std::os::unix::fs::OpenOptionsExt::mode", reason = "a test that writes a program and runs it fails now and then with `text file busy`: keep the program in the tree" },
 ]
 
 # These abort the kernel when memory runs out. Use `carrick_mem`'s collections, which can fail.
@@ -30,6 +51,8 @@ disallowed-types = [
     { path = "core::sync::atomic::AtomicU32", reason = "use a lock or a gate, or name the partner" },
     { path = "core::sync::atomic::AtomicU64", reason = "use a lock or a gate, or name the partner" },
     { path = "core::sync::atomic::AtomicUsize", reason = "use a lock or a gate, or name the partner" },
+    { path = "core::sync::atomic::AtomicI8", reason = "use a lock or a gate, or name the partner" },
+    { path = "core::sync::atomic::AtomicI16", reason = "use a lock or a gate, or name the partner" },
     { path = "core::sync::atomic::AtomicI32", reason = "use a lock or a gate, or name the partner" },
     { path = "core::sync::atomic::AtomicI64", reason = "use a lock or a gate, or name the partner" },
     { path = "core::sync::atomic::AtomicIsize", reason = "use a lock or a gate, or name the partner" },
