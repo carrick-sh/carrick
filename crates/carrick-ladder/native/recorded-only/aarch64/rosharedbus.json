@@ -1,0 +1,20 @@
+{
+  "program": "rosharedbus",
+  "arch": "aarch64",
+  "program_sha256": "625d04843b3ff2612b01c6e6a05badf18659f2ed5cf5393f7adb08a67005d126",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "2f3ffe16e42ace122c89aa1b06b7a0a9e9135bd22e8cfb61da4a41f6716212be",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 79,
+  "stdout_sha256": "e6260152d8104247e18d41fb9edaeceeac8ec8d5e7a2207ad5be1e19bbd77075",
+  "stdout": "child_exited_clean=true\nchild_read_efault=true\nchild_not_killed_by_signal=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

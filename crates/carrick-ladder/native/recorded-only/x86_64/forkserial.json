@@ -1,0 +1,20 @@
+{
+  "program": "forkserial",
+  "arch": "x86_64",
+  "program_sha256": "da45564065282503870a6da055c891e9d7f432f0e8e12f4d130bd00f20c77d58",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "8e50791005387ba638ad48aeade60e23a5a1e438949801eee0007efd5201abf0",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 128,
+  "stdout_sha256": "87ffe27406280dde3ab9fae73dbf4612d7a1cfa3e55d204e5f5c6c71d3eac852",
+  "stdout": "serial_forks=8\ndirty_parent=false\nfork_succeeded=true\nchildren_exited_zero=true\nreaped_each_child=true\nchild_pids_distinct=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
