@@ -1212,8 +1212,8 @@ fn string_instructions_rep_movsb_stosb_cmpsb_work_across_pages() {
 }
 
 /// If `REPE SCAS` meets a missing page half way, whoever serves the fault sees the flags as they were before the
-/// instruction (Intel's manual, volume 2B, "REPE/REPZ"). The registers say how far it came. The engine takes a break after
-/// 4096 rounds, and that must not show either.
+/// instruction (Intel's manual, volume 2B, "REPE/REPZ"). The registers say how far it came. Then the page is there, and the
+/// program goes on to the right end. The engine takes a break after 4096 rounds, and nothing of all this may show it.
 #[test]
 fn a_fault_in_the_middle_of_a_comparison_keeps_the_flags() {
     let code = [0xf3, 0xae, 0x0f, 0x05]; // repe scasb; syscall
@@ -1226,16 +1226,30 @@ fn a_fault_in_the_middle_of_a_comparison_keeps_the_flags() {
         ctx.rflags = before;
         (ctx.gpr[reg::RAX], ctx.gpr[reg::RCX]) = (0, good + 7);
         ctx.gpr[reg::RDI] = hole - good;
-        let end = loop {
-            match cpu.step_block(&mut mem).unwrap() {
-                SoftCpuExit::Continue { .. } => {}
-                end => break end,
+        let run = |cpu: &mut SoftCpu, mem: &mut TestSoftMmuMemory| {
+            loop {
+                match cpu.step_block(mem).unwrap() {
+                    SoftCpuExit::Continue { .. } => {}
+                    end => break end,
+                }
             }
         };
-        assert_eq!(end, pf(va, PF_ERR_USER, hole), "after {good} rounds");
+        assert_eq!(run(&mut cpu, &mut mem), pf(va, PF_ERR_USER, hole));
         let ctx = cpu.context();
         assert_eq!((ctx.gpr[reg::RDI], ctx.gpr[reg::RCX]), (hole, 7));
         assert_eq!(ctx.rflags, before, "the flags after {good} rounds");
+
+        // The fourth byte of the page is another one: 0 less 1 gives CF, PF, AF and SF.
+        mem.map_range(hole, 4096, PagePerms::USER_RW);
+        mem.write_direct(hole, &[0, 0, 0, 1, 0]);
+        assert_eq!(run(&mut cpu, &mut mem), sys(va + 2, va + 4));
+        let ctx = cpu.context();
+        let end = (ctx.gpr[reg::RDI], ctx.gpr[reg::RCX], ctx.rflags);
+        assert_eq!(
+            end,
+            (hole + 4, 3, 0x202 | 0x95),
+            "the program's end after {good} rounds"
+        );
     }
 }
 

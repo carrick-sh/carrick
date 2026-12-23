@@ -2434,7 +2434,7 @@ fn step_string_op(
     let (mut completed, before) = (0, ctx.rflags);
     while !has_rep || ctx.gpr[reg::RCX] != 0 {
         if completed == budget {
-            if kind >= 3 && before & (1 << 8) == 0 {
+            if kind >= 3 && before & (1 << 8) == 0 && !wrong!(BreakShowsInTheFlags) {
                 // Only the engine takes a break here. If the rest faults, the flags must be those from before all of it.
                 ctx.rflags = before;
             }
@@ -2511,6 +2511,9 @@ fn step_string_op(
         if kind >= 3 && ((insn.has_repe_prefix() && !zf) || (insn.has_repne_prefix() && zf)) {
             break;
         }
+    }
+    if kind >= 3 && wrong!(EndLosesTheFlags) {
+        ctx.rflags = before;
     }
     Ok(())
 }
