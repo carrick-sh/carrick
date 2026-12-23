@@ -11,8 +11,11 @@ carrick_wire::mistakes! {
     /// What was between an entry and the one that goes on top of it is lost.
     ATurnLosesASide => ["carrick-ladder a_map_keeps_its_order" says "a map isn't what it should be"];
     /// A page is cut into pieces for the heap, and the last one is forgotten.
-    CutLosesAPiece => ["carrick-ladder as_many_frames_after_2n_rounds"
-        says "PAGE: a piece of the heap got lost"];
+    CutLosesAPiece => [
+        "carrick-ladder as_many_frames_after_2n_rounds"
+            says "PAGE: a piece of the heap got lost",
+        "carrick-ladder two_threads_pass_a_token"
+            says "PAGE: a piece of the heap got lost"];
     /// Whoever had a piece of the heap lets go of it, and nobody gives it back.
     APieceIsForgotten => ["carrick-ladder nothing_is_left_after_a_program"
         says "pieces of the heap never came back"];
