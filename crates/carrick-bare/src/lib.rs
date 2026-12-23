@@ -183,6 +183,6 @@ pub const TESTS: &[TestSpec] = &[
     },
     TestSpec {
         name: "the_fault_path_answers_a_flush",
-        rule: TestRule::Done(CountRule::TotalInOut0),
+        rule: TestRule::Done(CountRule::EachCpu),
     },
 ];

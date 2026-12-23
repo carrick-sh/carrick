@@ -95,7 +95,8 @@ fn an_aligned_word_never_arrives_in_pieces() {
         for i in 0..2 * ROUNDS {
             [&one, &two][i as usize % 2].racy().copy_to(&mut copy[1..]);
             for word in copy[1..].chunks_exact(8) {
-                assert!(word.iter().all(|b| *b == word[0]), "{word:x?}");
+                let whole = word.iter().all(|b| *b == word[0]);
+                assert!(whole, "a word in pieces: {word:x?}");
             }
         }
     });

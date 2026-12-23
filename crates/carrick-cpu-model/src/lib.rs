@@ -8,6 +8,7 @@
 //! Programmer's Manual, volume 3, appendix E. The levels are in the System V ABI for AMD64, 3.1.2.
 #![no_std]
 
+use carrick_wire::Cursor;
 use core::num::NonZeroU32;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -169,7 +170,8 @@ impl CpuModel {
             index: Some(index),
             regs,
         };
-        let name = |four: &[u8; 4]| u32::from_le_bytes(*four);
+        let name = Cursor::new(b"GenuineIntel").take();
+        let [ebx, edx, ecx] = name.expect("three numbers");
         const ALL: u32 = AVX.0 + AVX.1;
         let (at, len) = AVX;
         let first = regs(
@@ -180,7 +182,7 @@ impl CpuModel {
             APIC,
         );
         [
-            leaf(0, regs(LAST, name(b"Genu"), name(b"ntel"), name(b"ineI"))),
+            leaf(0, regs(LAST, ebx, ecx, edx)),
             leaf(1, needed(1, first)),
             indexed(7, 0, needed(7, Regs::default())),
             indexed(0xd, 0, regs(XCR0, ALL, ALL, 0)),

@@ -8,6 +8,7 @@ use carrick_wire::BootRecord;
 use std::{
     any::Any,
     fmt,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering::*},
@@ -33,6 +34,18 @@ fn find<'a>(tests: &'a [TestSpec], test: &str) -> (u32, &'a TestSpec) {
     let mut all = (0..).zip(tests);
     all.find(|(_, spec)| spec.name == test)
         .unwrap_or_else(|| panic!("unknown test {test:?}"))
+}
+/// How the guest is built that a test boots. A planted test needs a planted guest.
+pub const GUEST_PROFILE: &str = if cfg!(carrick_planted) {
+    "checked"
+} else {
+    "release"
+};
+/// Where Cargo puts the guest for `target`: beside the test's own `CARGO_TARGET_TMPDIR`, so that no test
+/// ever takes the guest of another build.
+pub fn guest_file(tmpdir: &str, target: &str) -> PathBuf {
+    let ours = Path::new(tmpdir).parent().expect("a target directory");
+    ours.join(target).join(GUEST_PROFILE).join("guest")
 }
 
 /// How a guest stopped, and what it left behind.

@@ -74,6 +74,9 @@ dependencies = [
 [[package]]
 name = "carrick-cpu-model"
 version = "0.0.0"
+dependencies = [
+ "carrick-wire",
+]
 
 [[package]]
 name = "carrick-cpu-x86"
@@ -129,11 +132,14 @@ name = "carrick-ladder"
 version = "0.0.0"
 dependencies = [
  "carrick-arch",
+ "carrick-cpu-arm64",
+ "carrick-cpu-x86",
  "carrick-kernel",
  "carrick-machine",
  "carrick-mem",
  "carrick-sync",
  "carrick-wire",
+ "libc",
  "serde",
  "serde_json",
  "sha2",

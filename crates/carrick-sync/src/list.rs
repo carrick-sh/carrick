@@ -1,7 +1,7 @@
 //! A gate's queue, in the order they came. A thread's place in it is on the thread's own stack, and
 //! an object's is in the object. Each is linked through itself.
 use crate::{
-    At, AtomPtr, Drain, Gate, Node, Platform, Slot, Spin, State, Waits, Word, check,
+    At, AtomPtr, Drain, Gate, Node, Platform, Slot, Spin, State, Waits, Word, check, must,
     word::{Look, Source},
 };
 use core::{
@@ -79,7 +79,8 @@ impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
     /// As for `inner`, and somebody waits here.
     pub unsafe fn waiter(&self) -> (Who<T, L, P>, T::Want) {
         // SAFETY: the caller's.
-        unsafe { self.inner(|i| i.waiter) }.expect("a place in a queue has a waiter")
+        let waiter = unsafe { self.inner(|i| i.waiter) };
+        must(waiter, "a place in a queue has no waiter")
     }
     pub fn home(&self) -> *const Gate<T, L, P> {
         self.home.load(Relaxed)

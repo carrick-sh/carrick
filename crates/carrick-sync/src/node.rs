@@ -4,6 +4,7 @@ use crate::{
     gate::Waiting,
     level::NodeL,
     list::{Place, Who},
+    stop,
     word::say,
 };
 use core::{
@@ -150,7 +151,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
                     Stage::Free => (Stage::Waiting(count), None),
                     Stage::Withdrawn(old) => (Stage::Again(count), Some(old)),
                     Stage::Waiting(_) | Stage::Granted(..) | Stage::Again(_) => {
-                        panic!("O2: a node was enrolled twice")
+                        stop("O2: a node was enrolled twice")
                     }
                 };
                 *stage = next;
@@ -236,7 +237,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
                 Stage::Waiting(count) => (count, false),
                 Stage::Again(count) => (count, true),
                 Stage::Free | Stage::Granted(..) | Stage::Withdrawn(_) => {
-                    panic!("O1: a node was granted that didn't wait")
+                    stop("O1: a node was granted that didn't wait")
                 }
             };
             *stage = Stage::Granted(count, got);
@@ -269,7 +270,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
                     (Stage::Free, Some(count), None)
                 }
                 Stage::Again(count) => (Stage::Waiting(count), None, None),
-                Stage::Free | Stage::Waiting(_) => panic!("O3: an errand ran that wasn't listed"),
+                Stage::Free | Stage::Waiting(_) => stop("O3: an errand ran that wasn't listed"),
             };
             *stage = next;
             (count, got)

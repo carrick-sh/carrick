@@ -6,7 +6,7 @@ use carrick_elf::{
 };
 use carrick_hvf::{Hvf, HvfCpu};
 use carrick_machine::*;
-use carrick_wire::{ElfNote, KernelNote, PROTOCOL, PersonalityName, arm64, bytes_of};
+use carrick_wire::{Cursor, ElfNote, KernelNote, PROTOCOL, PersonalityName, arm64, bytes_of};
 use std::{
     arch::global_asm,
     fs::File,
@@ -260,8 +260,7 @@ impl Machine {
             _alone: alone,
         };
         // SAFETY: the two pages above.
-        let code =
-            unsafe { std::slice::from_raw_parts((&raw const guest).cast::<u8>(), GUEST_LEN) };
+        let code = bytes_of(unsafe { &guest });
         m.bytes(CODE, GUEST_LEN as u64).copy_from(code);
         const DEVICE: u64 = 3 << 53 | 0x405;
         const NORMAL: u64 = 0x701;
@@ -273,12 +272,10 @@ impl Machine {
         self.hvf.ram().bytes(Gpa(at), len).unwrap()
     }
     fn set(&self, at: u64, word: u64) {
-        self.bytes(at, 8).copy_from(&word.to_le_bytes());
+        self.bytes(at, 8).write(0, &word).unwrap();
     }
     fn get(&self, at: u64) -> u64 {
-        let mut word = [0; 8];
-        self.bytes(at, 8).copy_to(&mut word);
-        u64::from_le_bytes(word)
+        self.bytes(at, 8).read(0).unwrap()
     }
     fn entry(&self, start: u64) -> EntryState {
         let register = |register, value| RegisterValue {
@@ -484,7 +481,7 @@ fn image(word: u64) -> (ImageFile, File) {
     let path = std::env::temp_dir().join(format!("carrick-hvf-{}", name.join("-")));
     let mut bytes = vec![0; BLOCK as usize];
     bytes[..8].copy_from_slice(&code(&[0xd282_4682, 0xd65f_03c0]));
-    bytes[0x1000..0x1008].copy_from_slice(&word.to_le_bytes());
+    bytes[0x1000..0x1008].copy_from_slice(bytes_of(&word));
     let mut file = File::create_new(&path).unwrap();
     file.write_all(&bytes).unwrap();
     let files = [(); 2].map(|_| File::open(&path).unwrap());
@@ -493,8 +490,8 @@ fn image(word: u64) -> (ImageFile, File) {
     (ImageFile::open(mapped).unwrap(), kept)
 }
 fn code(instructions: &[u32]) -> Vec<u8> {
-    let bytes = instructions.iter().flat_map(|i| i.to_le_bytes());
-    bytes.collect()
+    let bytes = instructions.iter().flat_map(bytes_of);
+    bytes.copied().collect()
 }
 
 #[test]
@@ -518,7 +515,8 @@ fn a_mapped_image_runs_code_and_a_write_to_it_stops_the_machine() {
     assert_eq!(m.get(DATA + 24), 0, "it went on after the write");
     let mut now = [0; 8];
     std::os::unix::fs::FileExt::read_exact_at(&file, &mut now, 0x1000).unwrap();
-    assert_eq!(u64::from_le_bytes(now), 0x5555_6666_7777_8888, "the file");
+    let now: Option<u64> = Cursor::new(&now).take();
+    assert_eq!(now, Some(0x5555_6666_7777_8888), "the file");
 }
 
 /// A kernel file with one segment.

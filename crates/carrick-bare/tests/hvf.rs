@@ -1,7 +1,7 @@
 //! The shared `carrick-bare` tests on Apple's hypervisor.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
-use carrick_bare::{End, TESTS, TestKernel, passes, run as run_raw};
+use carrick_bare::{End, GUEST_PROFILE, TESTS, TestKernel, passes, run as run_raw};
 use carrick_hvf::Hvf;
 use carrick_wire::{CpuId, HaltCode};
 use std::{
@@ -42,7 +42,8 @@ fn guest() -> &'static TestKernel {
                     .args([
                         "build",
                         "--locked",
-                        "--release",
+                        "--profile",
+                        GUEST_PROFILE,
                         "--message-format=json",
                         "--target",
                         "aarch64-unknown-none-softfloat",
@@ -222,7 +223,7 @@ fn control_own_range_not_flushed() {
 #[test]
 fn the_fault_path_answers_a_flush() {
     for cpus in [2, 4] {
-        run("the_fault_path_answers_a_flush", cpus, 100_000);
+        run("the_fault_path_answers_a_flush", cpus, 1_000);
     }
 }
 

@@ -15,10 +15,9 @@ const RW: Rights = Rights { write: true, ..RO };
 const BEFORE: u32 = 0xaaaa_0001;
 
 static SPACE: AtomicU64 = AtomicU64::new(0);
-static DONE: AtomicU64 = AtomicU64::new(0);
 static LOCK: AtomicBool = AtomicBool::new(false);
-/// How many CPUs have come from a program's fault, and wait for the lock.
-static WAITING: AtomicU32 = AtomicU32::new(0);
+/// How many faults there have been, in all rounds and on all CPUs.
+static FAULTS: AtomicU64 = AtomicU64::new(0);
 
 fn lock() {
     while LOCK.swap(true, Acquire) {
@@ -33,10 +32,21 @@ fn first_word(frame: Frame) -> &'static AtomicU32 {
     unsafe { A::window(frame).cast().as_ref() }
 }
 
+/// Returns once an interrupt has reached this CPU. If they are masked, never.
+fn hear_an_interrupt() {
+    A::alarm(Some(A::now()));
+    while A::cpu().pending.fetch_and(!CpuHead::ALARM, SeqCst) & CpuHead::ALARM == 0 {
+        core::hint::spin_loop();
+    }
+}
+
 /// A program writes to a page that it may only read. Its CPU takes the lock, copies the page, and
-/// flushes the old one before it opens the lock, as a kernel does. Meanwhile the others have faulted
-/// too and wait for the lock. They must answer the flush, or nobody goes on. One round is one flush
-/// that found a CPU waiting like that.
+/// flushes the old one before it opens the lock, as a kernel does. The others have faulted too and
+/// wait for the lock. They must answer the flush, or nobody goes on. In every round all CPUs come from
+/// their faults before anyone may take the lock, so the first flush always finds all others there.
+///
+/// A hypervisor hides that deadlock: once it takes a waiting CPU off its core, nobody waits for its
+/// answer. Then every round only takes long. So each CPU also sees for itself that interrupts reach it.
 pub fn path_answers_a_flush(cx: &mut Cx) {
     assert!(cx.cpus >= 2, "nobody else is there to answer");
     if cx.cpu == FIRST {
@@ -69,7 +79,6 @@ pub fn path_answers_a_flush(cx: &mut Cx) {
     let own = Pte::encode(Entry::Page(copy, RW));
     // The caller has the lock.
     let replace = |new: u64| {
-        let asks = WAITING.load(SeqCst) > 0;
         entry.store(Pte::encode(Entry::Absent), SeqCst);
         let range = VaRange {
             start: user(at),
@@ -77,13 +86,8 @@ pub fn path_answers_a_flush(cx: &mut Cx) {
         };
         A::flush(space.root(), range).wait();
         entry.store(new, Release);
-        if asks {
-            let done = DONE.fetch_add(1, Relaxed) + 1;
-            cx.shared.out[0].fetch_max(done, Relaxed);
-        }
     };
-    cx.bump_done();
-    while DONE.load(Relaxed) < u64::from(cx.rounds()) {
+    for round in 1..=u64::from(cx.rounds()) {
         let mut regs = Regs::start(user(CODE), user(SP));
         programs::set_arg0(&mut regs, at);
         let mut repaired = false;
@@ -91,18 +95,21 @@ pub fn path_answers_a_flush(cx: &mut Cx) {
             match enter_user(&mut regs) {
                 Trap::Syscall { .. } => break,
                 Trap::PageFault { va, .. } if va == user(at) => {
-                    WAITING.fetch_add(1, SeqCst);
-                    lock();
-                    WAITING.fetch_sub(1, SeqCst);
-                    // An arm64 CPU may fault once more before it sees the new entry.
-                    if !repaired {
-                        first_word(copy).store(BEFORE, Relaxed);
-                        replace(own);
-                        repaired = true;
+                    assert!(!repaired, "it faulted again after the repair");
+                    hear_an_interrupt();
+                    FAULTS.fetch_add(1, SeqCst);
+                    while FAULTS.load(SeqCst) < round * u64::from(cx.cpus) {
+                        core::hint::spin_loop();
                     }
+                    lock();
+                    first_word(copy).store(BEFORE, Relaxed);
+                    replace(own);
                     unlock();
+                    repaired = true;
                 }
-                trap => panic!("{trap:?} instead of a fault at {at:#x}"),
+                trap @ (Trap::PageFault { .. } | Trap::Fault(_) | Trap::Pending) => {
+                    panic!("{trap:?} instead of a fault at {at:#x}")
+                }
             }
         }
         assert!(repaired, "it wrote to a page that it may only read");

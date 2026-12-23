@@ -33,7 +33,7 @@ jobs:
             if [ -e "$dump" ]; then echo Y | sudo tee "$dump"; fi
           done
       # `rust-toolchain.toml` names the version and the bare targets.
-      - run: rustup toolchain install --no-self-update && rustup target add aarch64-apple-darwin aarch64-unknown-linux-gnu
+      - run: rustup toolchain install --no-self-update
       - run: cargo fmt --all --check
       # Every lint, for every target. DESIGN.md 3.1 has the reasons.
       - run: scripts/lint.sh
@@ -58,6 +58,22 @@ jobs:
           uname -a
           lscpu
           sudo dmesg | tail -300
+
+  # Plants each mistake that our crates list. The tests that it names must fail.
+  mistakes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Hosted runners have KVM, but only root may open it.
+      - run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - run: rustup toolchain install --no-self-update
+      - run: scripts/mistakes.sh
 
   # Real Linux on real arm64: what its numbers are, and what it answers.
   native-arm64:

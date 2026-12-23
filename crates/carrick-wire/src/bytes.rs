@@ -120,6 +120,10 @@ pub mod for_record {
 }
 
 /// A record as it lies in memory, to be sent or stored.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "this is where a record becomes bytes, so that nobody else has to"
+)]
 pub fn bytes_of<T: Record>(record: &T) -> &[u8] {
     // SAFETY: all of it. There are no gaps, so every byte has been written, and nobody can change it
     // while it is borrowed, because nothing that is `Copy` has a cell in it.
@@ -127,6 +131,10 @@ pub fn bytes_of<T: Record>(record: &T) -> &[u8] {
 }
 /// A record whose bytes come from elsewhere, maybe in pieces, such as from memory that another CPU
 /// is writing.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "this is where bytes become a record, so that nobody else has to"
+)]
 pub(crate) fn filled<T: Record>(fill: impl FnOnce(&mut [u8])) -> T {
     // SAFETY: any bytes are a value, and so are zeros.
     let mut record: T = unsafe { mem::zeroed() };
