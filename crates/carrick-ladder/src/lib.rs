@@ -504,4 +504,49 @@ pub mod must_not_compile {
     /// let _: fn(&mut At<HeapL>, &_, Alert) = g;
     /// ```
     pub mod a_lock_inside_a_call {}
+
+    /// ```compile_fail,E0382
+    /// use carrick_kernel::ForkReady;
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(at: &mut At<FamilyL>, ready: ForkReady<Fake>) {
+    ///     ready.commit(at).is_ok();
+    ///     ready.commit(at).is_ok();
+    /// }
+    /// let _: fn(&mut At<FamilyL>, ForkReady<Fake>) = f;
+    /// ```
+    /// Once, or never:
+    /// ```
+    /// use carrick_kernel::ForkReady;
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(at: &mut At<FamilyL>, ready: ForkReady<Fake>, other: ForkReady<Fake>) {
+    ///     ready.commit(at).is_ok();
+    ///     drop(other);
+    /// }
+    /// let _: fn(&mut At<FamilyL>, ForkReady<Fake>, ForkReady<Fake>) = f;
+    /// ```
+    pub mod a_child_committed_twice {}
+
+    /// It ends each of them, and so it takes this lock itself.
+    /// ```compile_fail,E0080
+    /// use carrick_kernel::{Container, Kill};
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(at: &mut At<MembersL>, container: &Container<Fake>) {
+    ///     container.end(at, Kill::Asked)
+    /// }
+    /// let _: fn(&mut At<MembersL>, &_) = f;
+    /// ```
+    /// Before it:
+    /// ```
+    /// use carrick_kernel::{Container, Kill};
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(at: &mut At<SignalsL>, container: &Container<Fake>) {
+    ///     container.end(at, Kill::Asked)
+    /// }
+    /// let _: fn(&mut At<SignalsL>, &_) = f;
+    /// ```
+    pub mod a_container_ended_under_its_members {}
 }

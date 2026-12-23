@@ -18,7 +18,7 @@ use core::{
 };
 
 /// The core's own number for a thread. A program never sees it. The first is 1.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ThreadId(pub u64);
 
 /// Its stack belongs to the scheduler, which takes it back once the thread has left it for good.
@@ -147,7 +147,7 @@ impl<S: Sys> Thread<S> {
 }
 
 /// The address space that the running thread is in, and the thread's one count on it. The count lasts
-/// as long as the thread, or until [`Process::commit_space`] changes it. If each call took a count,
+/// as long as the thread, or until [`Cx::commit_space`] changes it. If each call took a count,
 /// all threads of a process would fight over one number.
 pub struct ActiveSpace<S: Sys> {
     space: Ref<Space<S>>,
@@ -215,9 +215,19 @@ impl<'a, S: Sys> Cx<'a, S> {
     pub fn end_process(&mut self, end: End) {
         self.program.process.ends_itself(&mut self.at, end)
     }
-    /// For long loops. A drain point, and lets another thread run if one should.
+    /// The program's vector state and its thread pointer. They are in the CPU while it's in the kernel, and not in
+    /// [`regs`](Cx::regs).
+    pub fn extra(&mut self, change: impl FnOnce(&mut <S::A as Arch>::Extra)) {
+        todo!("slice 2, F3")
+    }
+    /// Behind everybody who is ready. Returns at once if nobody is. It doesn't look for a kill, because whoever
+    /// goes back to its program does.
+    pub fn give_way(&mut self) {
+        todo!("slice 2, F3")
+    }
+    /// For long loops. A drain point, then [`give_way`](Cx::give_way), and then a look for a kill.
     pub fn breathe(&mut self) -> Result<(), Killed> {
-        todo!("slice 2: long loops")
+        todo!("slice 2, F3")
     }
     /// The program runs, and whatever stops it is seen to, until its process has ended.
     fn run(&mut self) {
@@ -287,6 +297,8 @@ impl<'a, S: Sys> Cx<'a, S> {
                         }
                     }
                     Err(AccessError::Killed(_)) => {} // it won't go on
+                    // Whoever needed the page dies of it, until slice 5 picks a better victim.
+                    Err(AccessError::NoMemory) => todo!("slice 2, F2: it ends as `OutOfMemory`"),
                 }
             }
             Trap::Fault(fault) => role.trouble(self, Trouble::Cpu(fault)),

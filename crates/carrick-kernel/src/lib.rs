@@ -6,8 +6,10 @@
 
 mod audit;
 mod boot;
+mod container;
 mod control;
 mod drain;
+mod fork;
 mod host;
 mod idle;
 mod job;
@@ -24,7 +26,9 @@ mod trace;
 
 pub use audit::*;
 pub use boot::*;
+pub use container::*;
 pub use drain::*;
+pub use fork::*;
 pub use host::*;
 pub use idle::*;
 pub use panic::*;
