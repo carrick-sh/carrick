@@ -29,7 +29,7 @@ fn note() -> KernelNote {
     KernelNote {
         protocol: PROTOCOL,
         machine: MACHINE.0.into(),
-        personalities: [PersonalityName::new("toy"); 4],
+        personalities: [PersonalityName::of(b"toy"); 4],
         registers,
     }
 }
@@ -157,7 +157,7 @@ fn a_kernel_lands_where_it_says() {
         (RAM, text.clone(), text.len() as u64),
     ]);
     let file = KernelFile::parse(&file, MACHINE).unwrap();
-    assert_eq!(file.note().personalities[0], PersonalityName::new("toy"));
+    assert_eq!(file.note().personalities[0], PersonalityName::of(b"toy"));
     let Loaded { entry, record, own } = file.load(&ram, &start(3, 0)).unwrap();
 
     assert_eq!(read(&ram, RAM, text.len()), text);

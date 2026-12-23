@@ -4,8 +4,12 @@ use std::{
     cell::UnsafeCell,
     panic::catch_unwind,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
+    sync::atomic::{
+        AtomicBool, AtomicU32,
+        Ordering::{Relaxed, SeqCst},
+    },
     thread,
+    time::{Duration, Instant},
 };
 
 /// Aligned like a word, so that an offset is also a misalignment.
@@ -81,29 +85,56 @@ fn a_word_is_aligned_and_inside() {
     assert_eq!(bytes.0[..10], [0, 0, 0, 0, 255, 255, 255, 255, 0, 0]);
 }
 
+/// One thread writes a buffer, another copies it on, and this one reads both. They go on until each buffer
+/// has changed so often under the reader's eyes. A fixed number of rounds would prove nothing if one of the
+/// threads were done before another had started. The reader never yields, because a word can be in pieces
+/// only if the others get on in the middle of its copy.
 #[test]
 fn an_aligned_word_never_arrives_in_pieces() {
-    const ROUNDS: u32 = if cfg!(miri) { 20 } else { 200_000 };
+    const CHANGES: u32 = if cfg!(miri) { 5 } else { 40 };
     let (one, two) = (Shared::new(), Shared::new());
-    thread::scope(|s| {
+    let over = AtomicBool::new(false);
+    let limit = Instant::now() + Duration::from_secs(60);
+    let goes_on = || !over.load(Relaxed);
+    let (torn, seen) = thread::scope(|s| {
         s.spawn(|| {
             // One byte past a word, as a buffer on the stack may well be.
             let bytes =
                 [Aligned([0; 64]), Aligned([0xff; 64])].map(|a| [[0; 1].as_slice(), &a.0].concat());
-            for i in 0..ROUNDS {
-                one.racy().copy_from(&bytes[i as usize % 2][1..]);
+            for bytes in bytes.iter().cycle().take_while(|_| goes_on()) {
+                one.racy().copy_from(&bytes[1..]);
             }
         });
-        s.spawn(|| (0..ROUNDS).for_each(|_| one.racy().move_to(&two.racy())));
-        let mut copy = [0; 65];
-        for i in 0..2 * ROUNDS {
-            [&one, &two][i as usize % 2].racy().copy_to(&mut copy[1..]);
-            for word in copy[1..].chunks_exact(8) {
-                let whole = word.iter().all(|b| *b == word[0]);
-                assert!(whole, "a word in pieces: {word:x?}");
+        s.spawn(|| {
+            while goes_on() {
+                one.racy().move_to(&two.racy())
             }
-        }
+        });
+        let mut copy = [0; 65];
+        let mut seen = [(0, 0); 2];
+        let torn = 'all: loop {
+            for (from, (last, changes)) in [&one, &two].into_iter().zip(&mut seen) {
+                from.racy().copy_to(&mut copy[1..]);
+                let mut words = copy[1..].chunks_exact(8);
+                if let Some(word) = words.find(|word| word.iter().any(|b| *b != word[0])) {
+                    break 'all Some(word.to_vec());
+                }
+                *changes += u32::from(copy[1] != *last);
+                *last = copy[1];
+            }
+            if seen.iter().all(|(_, changes)| *changes >= CHANGES) || Instant::now() > limit {
+                break None;
+            }
+        };
+        over.store(true, Relaxed);
+        (torn, seen.map(|(_, changes)| changes))
     });
+    assert_eq!(torn, None, "a word in pieces");
+    let enough = seen.iter().all(|changes| *changes >= CHANGES);
+    assert!(
+        enough,
+        "after a minute the buffers had changed only {seen:?} times"
+    );
 }
 
 record! {
