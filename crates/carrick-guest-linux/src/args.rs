@@ -241,7 +241,8 @@ impl Argument<1> for Undecided {
 /// In a declaration, [`PlaceOrNull`] is for a pointer that may be null.
 ///
 /// Another thread of the program can change its memory at any time. So the record is copied out once, and whoever checks
-/// it checks the copy. [`get`](Place::get) uses the place up, so nobody can look a second time.
+/// it checks the copy. [`get`](Place::get) uses the place up, so nobody can look a second time. A call that changes the
+/// record, such as `ppoll`, takes it with [`get_to_change`](Place::get_to_change).
 pub struct Place<T> {
     /// `None` if it isn't all in the user half.
     range: Option<UserRange>,
@@ -262,10 +263,26 @@ impl<T: Record> Place<T> {
         }
         copy()
     }
+    /// The record, and where the changed one goes: back to the same place, which nobody can read any more.
+    pub fn get_to_change<S: Sys>(
+        self,
+        cx: &mut Cx<'_, S>,
+    ) -> Result<(T, PlaceToPut<T>), AccessError> {
+        let Place { range, what } = self;
+        let back = PlaceToPut(Place { range, what });
+        Ok((self.get(cx)?, back))
+    }
     pub fn put<S: Sys>(self, cx: &mut Cx<'_, S>, record: T) -> Result<(), AccessError> {
         let range = self.range.ok_or(Self::NOWHERE)?;
         let mut to = Transfer::new(&cx.space, range);
         sent(record, |from| to.put(&mut cx.at, &cx.me, from))
+    }
+}
+/// Where a record has come from, and where it goes once the call has changed it. It can't be read, because it has been.
+pub struct PlaceToPut<T>(Place<T>);
+impl<T: Record> PlaceToPut<T> {
+    pub fn put<S: Sys>(self, cx: &mut Cx<'_, S>, record: T) -> Result<(), AccessError> {
+        self.0.put(cx, record)
     }
 }
 impl<T: Record> Argument<1> for Place<T> {
@@ -406,16 +423,16 @@ impl Arg {
 /// 2. Then each piece has to be in the user half with all of its length, or it's EFAULT. That goes for those behind the
 ///    last byte that will move, too. Only a piece without company is cut first, as in `getrandom`.
 pub fn pieces_of_writev(all: &[Iovec]) -> Result<impl Iterator<Item = UserRange>, Errno> {
-    let len_of = |piece: &Iovec| Arg::from(piece.len).0;
+    let len_of = |piece: &Iovec| left_in_memory(piece.len).0;
     let negative = |piece: &Iovec| len_of(piece).cast_signed() < 0;
     if all.iter().any(negative) && !wrong!(ANegativePieceIsAFault) {
         return Err(Errno::EINVAL);
     }
     if let [one] = all {
-        Arg::from(one.base).buffer_of_getrandom(one.len.into())?;
+        left_in_memory(one.base).buffer_of_getrandom(left_in_memory(one.len))?;
     } else {
         for piece in all {
-            Arg::from(piece.base).range(len_of(piece))?;
+            left_in_memory(piece.base).range(len_of(piece))?;
         }
     }
     let mut left = ByteCount::MAX as u64;
@@ -424,17 +441,18 @@ pub fn pieces_of_writev(all: &[Iovec]) -> Result<impl Iterator<Item = UserRange>
         if !wrong!(PiecesHaveNoLimitTogether) {
             left = left.saturating_sub(len)
         }
-        let part = Arg::from(piece.base).range(len).ok();
+        let part = left_in_memory(piece.base).range(len).ok();
         must(part, "the whole piece is in the user half")
     }))
 }
 /// What a program left in its memory, as if it had come in a register. It's no better than that. And what a length means
 /// there depends on the call too.
-impl From<Word> for Arg {
-    fn from(word: Word) -> Arg {
-        let number = Cursor::new(bytes_of(&word)).take();
-        Arg(must(number, "both are 8 bytes long"))
-    }
+///
+/// Only this file does it. A [`Word`] can be read again and again, so to anybody else it would be a way to fetch a
+/// record twice.
+fn left_in_memory(word: Word) -> Arg {
+    let number = Cursor::new(bytes_of(&word)).take();
+    Arg(must(number, "both are 8 bytes long"))
 }
 
 /// Nobody gets the number back:
@@ -541,6 +559,35 @@ mod must_not_compile {
     /// fn f<S: carrick_mem::Sys>(cx: &mut carrick_kernel::Cx<'_, S>, at: Place<carrick_linux_abi::Rlimit>) {
     ///     let _ = at.get(cx);
     /// }
+    /// ```
+    /// Whoever wants to change it gets it with a place that can only be written.
+    /// ```compile_fail,E0382
+    /// use carrick_guest_linux::Place;
+    /// fn f<S: carrick_mem::Sys>(cx: &mut carrick_kernel::Cx<'_, S>, at: Place<carrick_linux_abi::Rlimit>) {
+    ///     let _ = (at.get_to_change(cx), at.get(cx));
+    /// }
+    /// ```
+    /// ```compile_fail,E0599
+    /// use carrick_guest_linux::Place;
+    /// fn f<S: carrick_mem::Sys>(cx: &mut carrick_kernel::Cx<'_, S>, at: Place<carrick_linux_abi::Rlimit>) {
+    ///     if let Ok((_, back)) = at.get_to_change(cx) { let _ = back.get(cx); }
+    /// }
+    /// ```
+    /// ```
+    /// use carrick_guest_linux::Place;
+    /// fn f<S: carrick_mem::Sys>(cx: &mut carrick_kernel::Cx<'_, S>, at: Place<carrick_linux_abi::Rlimit>) {
+    ///     if let Ok((record, back)) = at.get_to_change(cx) { let _ = back.put(cx, record); }
+    /// }
+    /// ```
+    /// A [`Word`] can be read as often as one likes, so there is no way from it to a place. What a record points at is
+    /// for this file to say, as [`pieces_of_writev`](crate::pieces_of_writev) does.
+    /// ```compile_fail,E0308
+    /// use carrick_guest_linux::Arg;
+    /// fn f(at: carrick_linux_abi::Word) { let _ = (Arg::from(at), Arg::from(at)); }
+    /// ```
+    /// ```
+    /// use carrick_guest_linux::Arg;
+    /// fn f(at: Arg) -> carrick_linux_abi::Word { at.word() }
     /// ```
     mod a_record_that_is_fetched_twice {}
 

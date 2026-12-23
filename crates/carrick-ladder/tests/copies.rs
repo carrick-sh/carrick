@@ -2,7 +2,8 @@
 //! One for each piece of a `write` too, from the program's memory to where the host takes them. A copy from one place in
 //! the kernel to another isn't counted.
 use carrick_arch::{Arch, Pages, Rights, UserVa};
-use carrick_guest_linux::{Arg, Arguments, Place, arguments};
+use carrick_cpu_x86::Regs;
+use carrick_guest_linux::{Arguments, LinuxRegs, Place, PlaceOrNull, arguments};
 use carrick_kernel::{
     AllIdle, Cx, Exiting, Finding, Launch, Personality, Real, Roles, ThreadRole, Trouble, run,
 };
@@ -12,7 +13,7 @@ use carrick_ladder::{
     hosted::{CODE, EXITED, LEAVE, PAGE, Slow, boot_with, code, launch, stop},
     toy::{EXIT, TOY, Toy, ToyRegs, load_code},
 };
-use carrick_linux_abi::{Rlimit, Word};
+use carrick_linux_abi::{Limit, Rlimit, Word};
 use carrick_mem::{AccessError, Mapped, NewMapping, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Count, End, How, PersonalityName, StartError, bytes_of};
@@ -20,8 +21,11 @@ use carrick_wire::{Count, End, How, PersonalityName, StartError, bytes_of};
 arguments! {
     /// Takes a record from one place to another.
     struct MoveArgs { from: Place<Rlimit>, to: Place<Rlimit> }
+    /// Changes one where it is, as `ppoll` does with the time.
+    struct ChangeArgs { at: PlaceOrNull<Rlimit>, was: Word }
 }
 const MOVE: u64 = 100;
+const CHANGE: u64 = 102;
 /// What `MOVE` answers to a bad place.
 const FAULT: u64 = 14;
 /// Copies nothing.
@@ -81,27 +85,42 @@ fn moves<S: Sys>(cx: &mut Cx<'_, S>, args: MoveArgs) -> Result<(), AccessError> 
     assert_eq!(bytes_of(&record), bytes_of(&RECORD), "what came");
     to.put(cx, record)
 }
+fn changes<S: Sys>(cx: &mut Cx<'_, S>, args: ChangeArgs) -> Result<(), AccessError> {
+    let at = args.at.read().expect("it isn't null");
+    let (mut record, back) = at.get_to_change(cx)?;
+    assert_eq!(Word::from(record.soft.0), args.was.read(), "what is there");
+    record.soft = Limit(record.soft.0 + 1);
+    back.put(cx, record)
+}
+fn answer(done: Result<(), AccessError>) -> u64 {
+    match done {
+        Ok(()) => 0,
+        Err(AccessError::Fault { done: 0 }) => FAULT,
+        Err(why) => unreachable!("{why:?}"),
+    }
+}
 impl<S: Sys> ThreadRole<S> for Thread
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let [call, a, b] = cx.regs().call();
+        // As they come from a program on x86-64.
+        let regs = Regs {
+            rdi: a,
+            rsi: b,
+            ..Regs::default()
+        };
+        let (_, all) = LinuxRegs::call(&regs);
         let answer = match call {
-            MOVE => {
-                let all = [a, b, 0, 0, 0, 0].map(|n| Arg::from(Word::from(n)));
-                match moves(cx, MoveArgs::of(all)) {
-                    Ok(()) => 0,
-                    Err(AccessError::Fault { done: 0 }) => FAULT,
-                    Err(why) => unreachable!("{why:?}"),
-                }
-            }
+            MOVE => answer(moves(cx, MoveArgs::of(all))),
+            CHANGE => answer(changes(cx, ChangeArgs::of(all))),
             NOTHING => 0,
             EXIT => {
                 let (how, code) = (How::Exited, a as u32);
                 return cx.end_process(End { how, code });
             }
-            _ => unreachable!("it has three calls"),
+            _ => unreachable!("it has four calls"),
         };
         cx.regs().answer(answer)
     }
@@ -129,13 +148,9 @@ fn a_record_is_copied_once() {
             })
         });
         let mut slow = Slow::new(PAGE);
-        let mut copies = |job, call, to| {
-            let from = CODE + 3 * Step::LEN;
-            let steps = [
-                Step::Call([call, from, ROOM]),
-                Step::Call([call, ROOM, to]),
-                LEAVE,
-            ];
+        let from = CODE + 3 * Step::LEN;
+        let mut copies = |job, first, second| {
+            let steps = [Step::Call(first), Step::Call(second), LEAVE];
             let before = host.counts()[Count::Copy as usize];
             let code = [&code(&steps), bytes_of(&RECORD)].concat();
             launch(&mut host, job, [0; 3], &code);
@@ -143,11 +158,14 @@ fn a_record_is_copied_once() {
             assert_eq!(slow.news.last(), Some(&(job, EXITED)));
             host.counts()[Count::Copy as usize] - before
         };
-        let without = copies(1, NOTHING, ROOM);
-        let with = copies(2, MOVE, ROOM + 16) - without;
+        let without = copies(1, [NOTHING, 0, 0], [NOTHING, 0, 0]);
+        let with = copies(2, [MOVE, from, ROOM], [MOVE, ROOM, ROOM + 16]) - without;
         assert_eq!(with, 4, "copies for a record, twice");
-        let bad = copies(3, MOVE, UserVa::END) - without;
+        let bad = copies(3, [MOVE, from, ROOM], [MOVE, ROOM, UserVa::END]) - without;
         assert_eq!(bad, 3, "copies when the second has nowhere to go");
+        // The second finds what the first has left there.
+        let changed = copies(4, [CHANGE, ROOM, 0], [CHANGE, ROOM, 1]) - without;
+        assert_eq!(changed, 4, "copies for a record that is changed, twice");
         stop(host)
     })
 }

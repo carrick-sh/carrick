@@ -124,6 +124,35 @@ fn linux_finds_mistakes_in_this_order() {
         -EFAULT,
     );
 
+    let readable = PROT_READ as u64;
+    let own = (MAP_PRIVATE | MAP_ANONYMOUS) as u64;
+    let zeros = ask(host::SYS_MMAP, [0, 4096, readable, own, MINUS, 0]);
+    assert!(zeros > 0);
+    let no_list = [0, 0, zeros as u64, 0, 0];
+    row(
+        "ppoll: a time that can only be read",
+        ask(host::SYS_PPOLL, no_list),
+        0,
+    );
+    let (mut pipe, mut time) = ([0i32; 2], [1000u64, 0]);
+    assert_eq!(ask(host::SYS_PIPE2, [into(&mut pipe), 0]), 0);
+    // There is room to write, so it answers at once.
+    let writable = [pollfd {
+        fd: pipe[1],
+        events: POLLOUT,
+        revents: 0,
+    }];
+    let one = [at(&writable), 1, into(&mut time), 0, 0];
+    row("ppoll: one is ready", ask(host::SYS_PPOLL, one), 1);
+    row(
+        "ppoll: and the rest of the time is there",
+        i64::from(time[0] < 1000),
+        1,
+    );
+    for end in pipe {
+        assert_eq!(ask(host::SYS_CLOSE, [end as u64]), 0);
+    }
+
     let pipe2 = |to, flags| ask(host::SYS_PIPE2, [to, flags]);
     row("pipe2: flags, place", pipe2(BAD, 1), -EINVAL);
     let mut limit = [0u64; 2];

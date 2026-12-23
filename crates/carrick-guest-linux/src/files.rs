@@ -158,6 +158,8 @@ arguments! {
 ///
 /// Linux's order: the time (EFAULT, then EINVAL), how long the mask is (EINVAL), the mask (EFAULT), and then the list as in
 /// `poll`. Without a mask nobody looks at its length, so leave that unread.
+///
+/// In the end the rest of the time goes back to where it came from, and it's no error if it can't.
 pub(crate) fn ppoll<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
@@ -177,4 +179,19 @@ pub(crate) fn umask<S: Sys>(
     _: UmaskArgs,
 ) -> Result<Umask, Early> {
     Err(Early::Unwritten)
+}
+
+/// `ppoll`'s own declaration has room for what it does with the time. This only has to build. Its name begins with `_`
+/// because then the compiler still counts the arguments as unread, which they are.
+#[cfg(test)]
+mod the_time_goes_back {
+    use super::{Cx, Early, PpollArgs, Sys};
+
+    fn _ppoll<S: Sys>(cx: &mut Cx<'_, S>, args: PpollArgs) -> Result<(), Early> {
+        if let Some(time) = args.time.read() {
+            let (left, back) = time.get_to_change(cx)?;
+            let _ = back.put(cx, left);
+        }
+        Ok(())
+    }
 }
