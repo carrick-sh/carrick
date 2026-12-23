@@ -9,7 +9,7 @@ use carrick_bare::build_kernel;
 use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
     native::{NativeRecord, RecordStatus, compare_run, sha256_hex},
-    programs::{self, LINUX, Spec},
+    programs::{self, CHILDREN, LINUX, Spec},
     run::{launch, launch_file, on_carrick, on_linux},
 };
 use carrick_wire::{Count, How};
@@ -67,13 +67,17 @@ const NOT_HERE: [(&str, &str); 2] = [
     ),
 ];
 
+/// Those of slice 2 that carrick can run already. Whoever makes another one pass puts it here.
+const SLICE_2: [&str; 2] = ["null", "descriptors"];
+
 /// Each has a machine of its own, so that one that breaks it takes nobody else along.
 #[test]
 fn every_listed_program_ran() {
     alone(|| {
         let mut wrong = Vec::new();
         let mut ran = 0;
-        for spec in LINUX {
+        let early = CHILDREN.iter().filter(|spec| SLICE_2.contains(&spec.name));
+        for spec in LINUX.iter().chain(early) {
             if NOT_HERE.iter().any(|(name, _)| *name == spec.name) {
                 continue;
             }
@@ -94,10 +98,14 @@ fn every_listed_program_ran() {
             };
             eprintln!("{}: {counts:?}", spec.name);
             leaves_only_for_that(&counts, 2);
+            if SLICE_2.contains(&spec.name) {
+                assert_eq!(count(&counts, Count::UnknownCall), 0, "{}", spec.name)
+            }
             ran += 1;
         }
         assert!(wrong.is_empty(), "not as on Linux: {wrong:#?}");
-        assert_eq!(ran + NOT_HERE.len(), LINUX.len(), "programs of the list");
+        let all = LINUX.len() + SLICE_2.len();
+        assert_eq!(ran + NOT_HERE.len(), all, "programs of the list");
         NOT_HERE.iter().for_each(|(name, _)| _ = listed(name));
     })
 }
