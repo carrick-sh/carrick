@@ -143,6 +143,7 @@ A lint is here only if it finds real mistakes and little else. **A rule that peo
 7. No recursion.
 8. A constant index into a fixed array of bytes, such as `vectors[24]`. It can't panic, so no lint sees it, and it breaks BYTES all the same. The same goes for a pointer that is cast and then followed with `*`, a union, `let [a, b, c, d] = bytes`, and a number that is put together from bytes, or taken apart, with shifts.
 9. In a crate that an embedder builds: `<<` by a variable, `sum`, `product`, `pow`, `abs`, `next_multiple_of` and `next_power_of_two`. They wrap silently there, and `arithmetic_side_effects` doesn't see them. Use `checked_shl`, `checked_next_multiple_of` or a `try_fold`, or say why it fits.
+10. A call that starts something on another CPU or on the host says what the other side then sees (4.3). A model's platform gives exactly what the contract says, and nothing for free.
 
 ## 4. The interfaces
 
@@ -258,6 +259,7 @@ pub unsafe trait Arch: Sized + 'static {  // the kernel's memory depends on its 
     unsafe fn activate(root: &Self::Root);  fn activate_kernel();  // only `Space::activate` and `deactivate` call these
     fn flush(root: &Self::Root, range: VaRange) -> Self::Flush;
     fn publish_code(frame: Frame);  fn window(frame: Frame) -> NonNull<u8>;  // where the kernel sees it
+    fn publish_entries();  // slice 1: after writing page-table entries that were absent
     unsafe fn copy_user(to: *mut u8, from: *const u8, len: usize) -> usize;  // bytes not copied; never sleeps
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused>;  // load, or compare and swap
     fn cpu() -> &'static CpuHead;  // id, the `pending` word (ALARM | WAKE | HOST), and what the kernel and `mem` keep there
@@ -277,6 +279,25 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 - **Address-space ids.** The M4 has 16-bit ids. An M1 may have only 8, and macOS 15 runs on it. So the arm64 leaf reads the width at boot and rolls over. With ids capped at 255, 800,000 switches on 8 CPUs left nothing stale.
 - **Instruction caches.** The M4's is physically indexed, so `publish_code` clears by the address it wrote: nothing stale in 16,000 runs. If the CPU reports any other kind, as M1 boot logs do, it clears the whole cache.
 - **Kernel stacks.** `map_stack` maps one with nothing below it, so an overflow faults. A place is mapped once and never unmapped, so no CPU ever flushes a kernel address. `table` is a zeroed frame that comes back if it wasn't needed. `carrick-mem`'s `Stacks` owns the stacks and reuses them. A `KernelStack` is private inside, because `prepare_stack` writes to whatever it's given.
+
+**What the other side sees.** A call that reaches another CPU or the host makes one promise: *whatever the caller did before is visible to whoever it reaches.* The contract has to say so, and from which moment. `nudge` didn't, and the loom model gave it for free, so nobody noticed (#4444). *(slice 1: these lines go into the traits' own documentation)*
+
+| Call | The promise |
+|---|---|
+| `Arch::wake` | Visible to that CPU once the interrupt has come, and once it has taken WAKE out of `pending`, also if a bit was set already and no second interrupt was sent. It takes all bits with one `swap`, and only then looks at what they are for. arm64 keeps it with `dsb sy; isb` before the send. x86-64 lacks the fence that Intel's manual asks for: #4455 |
+| `Platform::nudge` | The same, for the CPU that the thread is on. If the thread has just come to another CPU, it sees the alert there before it goes back to its program |
+| `Platform::queue` | Visible to the thread when its `switch_away` returns |
+| `Arch::enter_user` | With a bit in `pending` it returns `Pending`, and the program runs no instruction |
+| `Arch::publish_entries` | Every CPU's next look at a page table finds the entries that this CPU wrote before. A flush does this too |
+| `Flush::wait` | When it returns, no CPU reaches an old page, and everything that was written through an old entry is visible to the caller. Fork copies pages right after it |
+| `Arch::publish_code` | When it returns, every CPU that runs this frame runs the bytes that were there at the call, if the frame becomes executable only afterwards |
+| `Arch::map_stack` | When it returns, every CPU can use the stack |
+| `Arch::doorbell`, and `Bell::ring` | `ring` sees everything that this CPU did before |
+| `Arch::halt`, and `Stop::Halted` | The same, for this CPU only. Another CPU may still be writing. So a reader of crash records loads `text_len` first, with acquire, and takes a record only if it isn't 0. The counts are exact once every CPU's thread has ended |
+| `Backend::interrupt` | As for `wake`. One that merges with an earlier one counts for both. Otherwise the guest could find its ring empty and go to sleep |
+| `Backend::kick` | Visible to whoever gets `Stop::Kicked`, for every kick that merged into it |
+| `Ring::push` and `pop` | Whoever takes a number sees its slot, and the bytes that the slot speaks of, as the sender left them. In both directions |
+| `GuestRam::wrote` | Called before the answer goes out. When it returns, no soft CPU still runs what was there before |
 
 ### 4.4 Waiting (`carrick-sync`)
 

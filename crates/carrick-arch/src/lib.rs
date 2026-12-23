@@ -99,7 +99,8 @@ pub unsafe trait Arch: Sized + 'static {
     fn alarm(at: Option<Ticks>);
     /// Returns once `pending` is non-zero.
     fn idle();
-    /// Sets [`CpuHead::WAKE`], and interrupts that CPU if it might not look.
+    /// Sets [`CpuHead::WAKE`], and interrupts that CPU if it might not look. Whatever the caller
+    /// wrote before is visible to the CPU that takes the interrupt.
     fn wake(cpu: CpuId);
     fn doorbell();
     fn halt(code: HaltCode) -> !;
