@@ -267,11 +267,8 @@ fn every_crate_is_linted_where_its_code_is() {
 fn every_line_can_fail() {
     for n in 1..=CALLS.iter().map(Vec::len).sum() {
         let (done, lines) = script(n);
-        let last = lines.last();
-        assert!(
-            !done.success(),
-            "the script passes when this fails: {last:?}"
-        );
+        let what = &lines[n - 1];
+        assert!(!done.success(), "the script passes when this fails: {what}");
     }
 }
 
