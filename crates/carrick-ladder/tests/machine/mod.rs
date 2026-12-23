@@ -44,7 +44,7 @@ pub fn kernel(bin: &str, tests: &'static [TestSpec]) -> TestKernel {
 }
 
 #[cfg(target_os = "linux")]
-const OPTIONS: <Machine as Backend>::Options = KvmOptions {
+pub const OPTIONS: <Machine as Backend>::Options = KvmOptions {
     kick_signal: libc::SIGUSR1,
 };
 #[cfg(target_os = "macos")]

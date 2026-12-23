@@ -8,6 +8,13 @@ mod machine;
 use carrick_bare::{End, TestKernel};
 use carrick_ladder::kernels::MEMORY;
 use std::sync::LazyLock;
+#[cfg(target_os = "linux")]
+use {
+    carrick_kvm::Kvm as Machine,
+    carrick_machine::HaltCode,
+    machine::OPTIONS,
+    std::{fs, process::Command},
+};
 
 static KERNEL: LazyLock<TestKernel> = LazyLock::new(|| machine::kernel("memory", MEMORY));
 fn passes(test: &str, rounds: u32) -> End {
