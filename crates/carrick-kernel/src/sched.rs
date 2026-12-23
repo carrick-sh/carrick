@@ -7,7 +7,7 @@ use crate::{
     AllIdle, Ground, HostPort, Kernel, Quiet, Thread, drain_here,
     trace::{count, trace},
 };
-use carrick_arch::{Arch, CpuId, KernelStack, SavedSp, Ticks};
+use carrick_arch::{Arch, CpuHead, CpuId, KernelStack, SavedSp, Ticks};
 use carrick_mem::{Memory, Ref, Space, Sys};
 use carrick_sync::{
     At, Clock, CpuL, Drain, DrainList, Keep, Law, Level, Locked, MaySleep, Platform, RawLock,
@@ -241,6 +241,7 @@ fn bit(cpu: CpuId) -> u64 {
     1 << cpu.0
 }
 /// What a CPU does that has found nothing to run.
+#[derive(Debug, PartialEq, Eq)]
 enum Rest {
     /// Not at all: a thread has come meanwhile.
     No,
@@ -305,7 +306,7 @@ impl RunQueue {
         Some(seat)
     }
     fn sleep(&mut self, cpu: CpuId, alarm: Option<Ticks>) -> Rest {
-        if self.first.is_some() {
+        if self.first.is_some() && !wrong!(SleepsBesideAThread) {
             return Rest::No;
         }
         self.asleep |= bit(cpu);
@@ -428,7 +429,7 @@ pub(crate) struct Desk<A: Arch> {
     own: Cell<SavedSp>,
     /// How the last thread left.
     left: Cell<Option<Left>>,
-    /// What this CPU's alarm is set to. On x86-64 each change leaves the machine.
+    /// What this CPU's alarm is set to, until it has rung. On x86-64 each change leaves the machine.
     alarm: Cell<Option<Ticks>>,
 }
 impl<A: Arch> Desk<A> {
@@ -499,7 +500,10 @@ impl<A: Arch> Desk<A> {
         let id = self.cpu.id();
         loop {
             // First of all, so that whatever comes from now on ends the sleep below.
-            A::cpu().pending.swap(0, SeqCst);
+            let came = A::cpu().pending.swap(0, SeqCst);
+            if came & CpuHead::ALARM != 0 {
+                self.alarm.set(None); // it's off now, even if it came too early
+            }
             drain_here::<Real<A>>(at);
             let first = self.cpu.timers.tick(at, A::now());
             if !self.cpu.drain_list.is_empty() {
@@ -572,5 +576,70 @@ impl<A: Arch> Desk<A> {
             Real::<A>::memory().stacks.give(at, stack);
         }
         drop(thread);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LAST_ON_1: u32 = 1;
+    /// Of a thread that has been saved.
+    fn seat(cpu: u32) -> Seat {
+        let seat = Seat::new();
+        seat.state.set(SeatState::Saved);
+        seat.cpu.store(cpu, Relaxed);
+        seat
+    }
+    fn put(queue: &mut RunQueue, seat: &Seat) -> Option<CpuId> {
+        // SAFETY: there are no threads and no CPUs here, and the test keeps the seat.
+        unsafe { queue.put(NonNull::from(seat)) }
+    }
+
+    #[test]
+    fn a_thread_goes_to_its_last_cpu_if_that_sleeps() {
+        let mut queue = RunQueue::new(3);
+        let all = [LAST_ON_1; 4].map(seat);
+        assert_eq!(put(&mut queue, &all[0]), None, "nobody sleeps");
+        assert_eq!(queue.take(), Some(NonNull::from(&all[0])));
+        for cpu in [2, 0, 1] {
+            // The third sleeps too, and isn't the last word: it has set its alarm.
+            let alarm = (cpu == 1).then_some(Ticks(9));
+            assert_eq!(queue.sleep(CpuId(cpu), alarm), Rest::Sleep);
+        }
+        // Each is woken once, and the first to come is the first to run.
+        let woken = [0, 1, 2, 3].map(|n| put(&mut queue, &all[n]).map(|cpu| cpu.0));
+        assert_eq!(woken, [Some(1), Some(0), Some(2), None]);
+        let order = [0, 1, 2, 3].map(|n| queue.take() == Some(NonNull::from(&all[n])));
+        assert_eq!(order, [true; 4]);
+        assert_eq!(queue.take(), None);
+    }
+    #[test]
+    fn no_cpu_sleeps_beside_a_thread() {
+        let mut queue = RunQueue::new(2);
+        let thread = seat(LAST_ON_1);
+        assert_eq!(queue.take(), None);
+        // It comes just before the CPU goes to sleep, and there's nobody to wake.
+        assert_eq!(put(&mut queue, &thread), None);
+        let rest = queue.sleep(CpuId(0), None);
+        assert_eq!(rest, Rest::No, "a CPU sleeps beside a thread");
+    }
+    #[test]
+    fn it_is_over_once_and_only_when_nobody_waits_for_a_time() {
+        let mut queue = RunQueue::new(2);
+        assert_eq!(queue.sleep(CpuId(0), Some(Ticks(9))), Rest::Sleep);
+        assert_eq!(queue.sleep(CpuId(1), None), Rest::Sleep, "0 has an alarm");
+        queue.awake(CpuId(0));
+        assert_eq!(queue.sleep(CpuId(0), None), Rest::ForEver);
+        queue.awake(CpuId(1));
+        assert_eq!(queue.sleep(CpuId(1), None), Rest::Sleep, "it's said once");
+    }
+    #[test]
+    #[should_panic = "a thread is in the run queue twice"]
+    fn a_thread_is_queued_once() {
+        let mut queue = RunQueue::new(1);
+        let thread = seat(0);
+        put(&mut queue, &thread);
+        put(&mut queue, &thread);
     }
 }

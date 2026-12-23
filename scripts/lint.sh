@@ -46,13 +46,12 @@ for target in x86_64-unknown-none aarch64-unknown-none-softfloat; do
     # Without `--no-deps`, because only this one switches on the leaves' `programs`.
     lint --target $target -p carrick-bare -- $tests
     # Not the ladder's other programs, which are for the host.
-    lint --target $target -p carrick-ladder --lib --bin memory -- $tests
+    lint --target $target -p carrick-ladder --lib --bin memory --bin rows -- $tests
     lint --no-deps --target $target $(as guest) -- $guest
     # A CPU's own tables are indexed by what the CPU says. For the other CPU, a leaf is empty.
     lint --no-deps --target $target $(as leaf) -- $guest -A clippy::indexing_slicing
     # Whoever takes a program's numbers.
     lint --no-deps --target $target $(as personality) -- $guest $door -W clippy::disallowed_types
-    # T4a lets carrick-kernel say "kernel" too, and not "guest".
     lint --no-deps --target $target $(as kernel) -- $guest -W clippy::disallowed_types
 done
 # T2 lets carrick-wire say "embedder" too.

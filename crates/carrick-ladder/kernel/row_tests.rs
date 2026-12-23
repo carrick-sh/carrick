@@ -13,9 +13,11 @@ use carrick_kernel::{
 use carrick_ladder::{kernels::ROWS, one_each::Cpu};
 use carrick_mem::{Bytes, Pool, Pooled, Ref, as_dyn};
 use carrick_sync::{Alerts, At, Current, Drain, Ended, Gate, ObjectL, State, Ticks, Top, Until};
-use carrick_wire::{BootRecord, Count, ElfNote, End, How, PersonalityName, StartError, TraceRing};
+use carrick_wire::{
+    BootRecord, Count, Cursor, ElfNote, End, How, PersonalityName, StartError, TraceRing, bytes_of,
+};
 use core::{
-    hint::spin_loop,
+    hint::{black_box, spin_loop},
     panic::PanicInfo,
     ptr::{self, null_mut},
     sync::atomic::{
@@ -75,7 +77,7 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
     row.each_cpu_runs_one();
     match test {
         "each_cpu_ran_a_thread" => (1..rounds()).for_each(|_| row.each_cpu_runs_one()),
-        "two_threads_pass_a_token" => row.together([Does::Pass(0), Does::Pass(1)]),
+        "two_threads_pass_a_token" => row.two_threads_pass_a_token(),
         "a_load_that_fails_ends_the_process" => row.a_load_that_fails_ends_the_process(),
         "a_panic_is_recorded" => row.together([Does::Panic, Does::End(StartError::BadProgram)]),
         "nothing_is_left_after_a_program" => row.nothing_is_left_after_a_program(),
@@ -98,6 +100,8 @@ fn quiet(_: &mut AllIdle<'_, Machine>) -> ! {
         let left = total(made) - total(gone);
         assert!(left == 0, "{left} {what} never came back");
     }
+    shared().out[2].store(total(Count::Switch), Relaxed);
+    shared().out[3].store(total(Count::Wake), Relaxed);
     Cpu::halt(HaltCode::DONE)
 }
 /// Over all CPUs.
@@ -111,12 +115,12 @@ fn total(what: Count) -> u64 {
     (0..record().cpus).map(one).sum()
 }
 
-struct Row<'a, 'b> {
+struct Row<'a, 'b, 'c> {
     at: &'a mut At<'b, Top>,
-    me: &'a Current<'b, Machine>,
+    me: &'a Current<'c, Machine>,
     kernel: &'static Kernel<Machine>,
 }
-impl Row<'_, '_> {
+impl Row<'_, '_, '_> {
     fn launch(&mut self, does: Does) -> Ref<Process<Machine>> {
         let new = self.try_to_launch(ROW, does);
         new.unwrap_or_else(|why| panic!("no {does:?}: {why:?}"))
@@ -128,7 +132,7 @@ impl Row<'_, '_> {
     ) -> Result<Ref<Process<Machine>>, StartError> {
         let what = Launch {
             personality,
-            payload: Bytes::new(self.at, &does.bytes())?,
+            payload: Bytes::new(self.at, bytes_of(&does.words()))?,
             stdio: [None, None, None],
         };
         self.kernel.launch(self.at, what)
@@ -150,6 +154,13 @@ impl Row<'_, '_> {
         self.together([Does::Meet, Does::Meet])
     }
 
+    fn two_threads_pass_a_token(&mut self) {
+        let times = rounds().div_ceil(4);
+        // Here one CPU does nearly all of it. The other wakes, and finds nothing.
+        self.together([Does::Pass(0, times), Does::Pass(1, times)]);
+        // Here the first is often woken just while it goes to sleep.
+        self.together([Does::Pass(0, times), Does::PassAwake(1, times)]);
+    }
     fn a_load_that_fails_ends_the_process(&mut self) {
         for _ in 0..rounds() {
             for (why, how) in [
@@ -170,8 +181,8 @@ impl Row<'_, '_> {
     fn nothing_is_left_after_a_program(&mut self) {
         for _ in 0..rounds() {
             self.together([
-                Does::Pass(0),
-                Does::Pass(1),
+                Does::Pass(0, 3),
+                Does::Pass(1, 3),
                 Does::End(StartError::NoMemory),
             ]);
             round_done();
@@ -203,43 +214,50 @@ impl Row<'_, '_> {
 #[derive(Clone, Copy, Debug)]
 enum Does {
     Meet,
-    /// Waits for its turn and hands it to the other one, again and again.
-    Pass(u8),
+    /// Waits for its turn and hands it to the other one, so many times. They are 0 and 1.
+    Pass(u32, u32),
+    /// The same, but it never sleeps.
+    PassAwake(u32, u32),
     End(StartError),
     Panic,
 }
 impl Does {
-    fn bytes(self) -> [u8; 2] {
+    fn words(self) -> [u32; 3] {
         match self {
-            Does::Meet => [0, 0],
-            Does::Pass(who) => [1, who],
-            Does::End(why) => [2, why as u8],
-            Does::Panic => [3, 0],
+            Does::Meet => [0, 0, 0],
+            Does::Pass(who, times) => [1, who, times],
+            Does::PassAwake(who, times) => [2, who, times],
+            Does::End(why) => [3, why as u32, 0],
+            Does::Panic => [4, 0, 0],
         }
     }
-    fn read(bytes: &[u8]) -> Does {
-        match *bytes {
-            [0, 0] => Does::Meet,
-            [1, who] => Does::Pass(who),
-            [2, 1] => Does::End(StartError::NoMemory),
-            [2, 3] => Does::End(StartError::BadProgram),
-            [2, 4] => Does::End(StartError::Killed),
-            [3, 0] => Does::Panic,
-            _ => panic!("no row launches {bytes:?}"),
+    fn read(payload: &[u8]) -> Does {
+        const NO_MEMORY: u32 = StartError::NoMemory as u32;
+        const BAD_PROGRAM: u32 = StartError::BadProgram as u32;
+        const KILLED: u32 = StartError::Killed as u32;
+        match Cursor::new(payload).take::<[u32; 3]>() {
+            Some([0, ..]) => Does::Meet,
+            Some([1, who, times]) => Does::Pass(who, times),
+            Some([2, who, times]) => Does::PassAwake(who, times),
+            Some([3, NO_MEMORY, _]) => Does::End(StartError::NoMemory),
+            Some([3, BAD_PROGRAM, _]) => Does::End(StartError::BadProgram),
+            Some([3, KILLED, _]) => Does::End(StartError::Killed),
+            Some([4, ..]) => Does::Panic,
+            what => panic!("no row launches {what:?}"),
         }
     }
 }
 
 /// Whose turn it is.
-struct Turn(u8);
+struct Turn(u32);
 impl State for Turn {
-    type Want = u8;
+    type Want = u32;
     type Got = ();
     const NAME: &'static str = "the token";
-    fn ready(&self, who: &u8) -> bool {
+    fn ready(&self, who: &u32) -> bool {
         self.0 == *who
     }
-    fn take(&mut self, _: &u8) {}
+    fn take(&mut self, _: &u32) {}
 }
 struct Never;
 impl State for Never {
@@ -275,20 +293,23 @@ impl Rows {
         }
         round_done()
     }
-    fn pass(&self, cx: &mut Cx<'_, Machine>, who: u8) -> Result<(), StartError> {
-        let times = if ROWS[shared().test.load(Relaxed) as usize].name == "two_threads_pass_a_token"
-        {
-            rounds() / 2
-        } else {
-            3
-        };
-        for _ in 0..times {
-            let mine = self.turn.wait(&mut cx.at, &cx.me, who, Until::default());
-            mine.or(Err(StartError::Killed))?;
-            round_done();
-            self.turn.with(&mut cx.at, |turn, _| turn.0 = 1 - who);
-        }
+    fn pass(&self, cx: &mut Cx<'_, Machine>, who: u32) -> Result<(), StartError> {
+        let mine = self.turn.wait(&mut cx.at, &cx.me, who, Until::default());
+        mine.or(Err(StartError::Killed))?;
+        self.hand_on(cx, who);
         Ok(())
+    }
+    fn pass_awake(&self, cx: &mut Cx<'_, Machine>, who: u32, n: u32) {
+        while self.turn.try_now(&mut cx.at, &who).is_none() {
+            spin_loop()
+        }
+        // At another moment each time: the other one is going to sleep meanwhile.
+        (0..n % 256).for_each(|n| _ = black_box(n));
+        self.hand_on(cx, who)
+    }
+    fn hand_on(&self, cx: &mut Cx<'_, Machine>, who: u32) {
+        round_done();
+        self.turn.with(&mut cx.at, |turn, _| turn.0 = 1 - who)
     }
 }
 impl Personality<Machine> for Rows {
@@ -311,7 +332,8 @@ impl Personality<Machine> for Rows {
     fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
         match Does::read(&what.payload) {
             Does::Meet => self.meet(),
-            Does::Pass(who) => self.pass(cx, who)?,
+            Does::Pass(who, times) => (0..times).try_for_each(|_| self.pass(cx, who))?,
+            Does::PassAwake(who, times) => (0..times).for_each(|n| self.pass_awake(cx, who, n)),
             Does::End(why) => return Err(why),
             Does::Panic => panic!("a program's thread gives up"),
         }

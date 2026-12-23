@@ -1,0 +1,50 @@
+//! Threads and processes on this machine's real CPUs: `kernel/row_tests.rs` says what each test does.
+#![cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+mod machine;
+
+use carrick_bare::{End, TestKernel};
+use carrick_ladder::kernels::ROWS;
+use std::sync::LazyLock;
+
+static KERNEL: LazyLock<TestKernel> = LazyLock::new(|| machine::kernel("rows", ROWS));
+fn passes(test: &str, rounds: u32) -> End {
+    machine::passes(&KERNEL, test, rounds)
+}
+
+#[test]
+fn each_cpu_ran_a_thread() {
+    passes("each_cpu_ran_a_thread", 1_000);
+}
+#[test]
+fn two_threads_pass_a_token() {
+    let end = passes("two_threads_pass_a_token", 1_000_000);
+    let [_, _, switches, wakes, ..] = end.out;
+    println!("{switches} switches, and {wakes} times a CPU was woken for a thread");
+}
+#[test]
+fn a_load_that_fails_ends_the_process() {
+    passes("a_load_that_fails_ends_the_process", 1_000);
+}
+#[test]
+fn nothing_is_left_after_a_program() {
+    passes("nothing_is_left_after_a_program", 1_000);
+}
+#[test]
+fn a_wait_ends_in_time_on_an_idle_cpu() {
+    let end = passes("a_wait_ends_in_time_on_an_idle_cpu", 2_000);
+    println!("at most {} us late", end.out[1]);
+}
+/// The machine's first thread has number 1. It launches this program after the two that show that every CPU
+/// runs one.
+#[test]
+fn a_panic_is_recorded() {
+    let crash = machine::stops(&KERNEL, "a_panic_is_recorded", 2);
+    assert!(
+        crash.why.contains("a program's thread gives up"),
+        "{crash:?}"
+    );
+    assert_eq!(crash.thread, 4, "{crash:?}");
+}
