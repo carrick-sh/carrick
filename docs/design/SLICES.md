@@ -1090,6 +1090,8 @@ Four more were in code of the model's own until somebody used the ring. T6 has t
 
 It runs on 1.0g's copy of loom, whose known answers cover the shape of this ring: a load, then a store to the same number. The full fence does what the C++ standard says, and `SeqCst` loads and stores count as acquire and release. It doesn't try load buffering, nor what a `yield_now` hides (`third_party/loom/WHAT_WE_CHANGED.md`). Say so in the result.
 
+**The model has numbers of its own,** so it doesn't show that the real ones get the same orders. `what_belongs_to_a_number_comes_with_it` in `tests/ring.rs` does, under Miri: an x86-64 CPU keeps those orders anyway.
+
 *More tests:* T2's `every_malformed_slot_is_refused` tries each operation and each spare word. *1.3e's:* `more_than_the_window_is_refused`, `a_dead_cpu_shows_its_registers`.
 
 ### 1.3b Requests and streams (B)
@@ -1162,6 +1164,7 @@ A job is an object, not a thread. Every step is a grant:
 - **A child may keep the stream open.** The job doesn't wait for that. It waits only for bytes written before the program ended.
 - **`Stop`** ends every program, waits for every report, and halts with `DONE`.
 - **A command that makes no sense stops the kernel,** because only a broken host sends one. A `Kill` for a job that has ended is no mistake.
+- **Nobody has seen that check fail yet** (#4533). Without the one for a command's length, or the one for bytes that mean nothing to its verb, every test passes. 1.3b's host in `tests/streams.rs` can lie, so 1.3c has two more tests, and a planted mistake for each: `a_command_of_another_length_stops_the_kernel` and `a_command_that_says_too_much_stops_the_kernel`.
 
 *Planted. T6 tried these two, and no test of its own noticed them:* `IdLeaksOnFailure`, a launch without memory loses its stream's number; `AsksOnlyAfter`, the control thread asks for the next command only once a launch is done, so a stuck one can't be killed.
 
