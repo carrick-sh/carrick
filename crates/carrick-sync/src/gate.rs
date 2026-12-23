@@ -278,7 +278,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         while let Some(place) = next
             && moved < n
         {
-            next = if ptr::eq(place, last) && !wrong!(RequeueMovesTwice) {
+            let looks_later = wrong!(RequeueMovesTwice) || wrong!(TheLastWaiterMustMove);
+            next = if ptr::eq(place, last) && !looks_later {
                 None
             } else {
                 self.queue.after(place)
@@ -306,6 +307,9 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 }
             }
             moved += 1;
+            if wrong!(TheLastWaiterMustMove) && ptr::eq(place, last) {
+                break;
+            }
         }
         moved
     }
@@ -427,7 +431,12 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         until: Until,
         veto: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<(), E>,
     ) -> Result<Result<T::Got, Ended>, E> {
-        let accept = until.accept.or(Alerts::KILL);
+        // `Mutex` is the only one who waits for its turn here.
+        let accept = if wrong!(MutexHidesAKill) && T::NAME == "a sleeping lock" {
+            until.accept
+        } else {
+            until.accept.or(Alerts::KILL)
+        };
         self.wait_for(at, me, want, until.deadline, accept, veto)
     }
     /// Sleeps until granted, even if the thread is killed.

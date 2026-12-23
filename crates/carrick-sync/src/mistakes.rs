@@ -137,8 +137,17 @@ carrick_wire::mistakes! {
     /// A requeue comes to the waiters that it has just put at the end of the same queue.
     RequeueMovesTwice => ["carrick-sync model::threads::many::requeue_to_the_same_word"
         says "I9: a waiter was moved more than once"];
+    /// A requeue ends at the waiter that was the last one, but only if that one moves too.
+    TheLastWaiterMustMove => ["carrick-sync model::threads::many::requeue_to_the_same_word"
+        says "I9: a waiter was moved more than once"];
     /// A thread waits in several places. The idle check goes by the last one that it looks at.
     TheLastPlaceDecides => ["carrick-sync model::threads::many::idle_check"
+        says "nobody saw that a wake was lost"];
+    /// Somebody ended a thread's wait and never queued it. The idle check takes it for one that runs.
+    AClaimedThreadIsForgotten => ["carrick-sync model::threads::many::idle_check_finds_a_claimed_thread"
+        says "nobody saw that a wake was lost"];
+    /// A thread was told something that ends its wait, and sleeps on. The idle check takes it for any sleeper.
+    AToldThreadIsForgotten => ["carrick-sync model::threads::many::idle_check_finds_a_told_thread"
         says "nobody saw that a wake was lost"];
     /// A wait is over, and the idle check still looks where it was.
     OldPlacesStay => ["carrick-sync model::threads::many::idle_check"
@@ -202,6 +211,9 @@ carrick_wire::mistakes! {
         says "a thread sleeps for ever"];
     /// Or can't be told anything there.
     MutexIsDeaf => ["carrick-sync model::locks::many::mutex_hears_a_signal"
+        says "a thread sleeps for ever"];
+    /// Whoever waits for a sleeping lock can't be killed there.
+    MutexHidesAKill => ["carrick-sync model::locks::many::mutex_killed_while_it_is_held"
         says "a thread sleeps for ever"];
     UnlockRelaxed => ["carrick-sync model::locks::many::spinlock"
         says "Causality violation: Concurrent write accesses"];
