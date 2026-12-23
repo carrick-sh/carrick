@@ -80,7 +80,7 @@ impl Left {
         /// `park` is what `new` was given, and this is its only call.
         unsafe fn call<F: FnOnce() -> bool>(park: NonNull<()>) -> bool {
             // SAFETY: the caller's. It leaves the thread's stack before anybody else runs there.
-            let park = unsafe { park.cast::<F>().read() };
+            let park = unsafe { ManuallyDrop::take(park.cast::<ManuallyDrop<F>>().as_mut()) };
             park()
         }
         Left {
