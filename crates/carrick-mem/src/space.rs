@@ -252,7 +252,7 @@ impl<S: Sys> Space<S> {
             return Ok(());
         };
         let mut spare = Spare::for_all(at, range)?;
-        if rights.execute {
+        if rights.execute && !wrong!(ShownCodeNotPublished) {
             pages.publish_code(range.pages)
         }
         for (first, part) in in_turns(range) {

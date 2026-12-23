@@ -192,6 +192,12 @@ impl<'s, S: Sys> Shootdown<'s, S> {
     }
     /// Something in `r` has changed. One flush does for all of it.
     fn note(&mut self, r: VaRange) {
+        let pages = if wrong!(FlushesOnePage) {
+            Pages(1)
+        } else {
+            r.pages
+        };
+        let r = VaRange { pages, ..r };
         let end = |r: VaRange| r.start.get() + (r.pages.0 * PAGE) as u64;
         let (start, end) = match self.range {
             Some(old) => (old.start.min(r.start), end(old).max(end(r))),

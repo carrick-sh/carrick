@@ -22,7 +22,17 @@ carrick_wire::mistakes! {
     /// `a_right_goes_everywhere` fails too.
     AddedRightDoesntFlush => ["carrick-ladder a_change_costs_one_flush"
         says "flushes, once the rights are Some(Rights { write: true"];
+    /// Only the first of the pages that changed is flushed. An x86-64 CPU drops everything if there are many,
+    /// so it takes a few.
+    FlushesOnePage => ["carrick-ladder a_change_costs_one_flush" says ", with Some(Rights { write: false"];
+    /// The CPU's own copy goes to the program that runs here, whichever was meant.
+    CopiesIntoAnySpace => ["carrick-ladder control_copy_into_another_space" says "it went somewhere"];
+    /// A copy that was stopped goes on, and writes to its beginning once more.
+    CopyStartsAgain => ["carrick-ladder a_copy_carries_on_where_it_stopped" says "it went on somewhere else"];
     /// A CPU still has the page's old code when the new code may run.
     CodeNotPublished => ["carrick-ladder code_runs_once_it_may" says "a CPU ran old code"]
+        only_on "aarch64";
+    /// The same for a page that may be run from the start, or whose rights had all gone.
+    ShownCodeNotPublished => ["carrick-ladder code_runs_whichever_way_it_comes" says "a CPU ran old code"]
         only_on "aarch64";
 }

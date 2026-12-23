@@ -38,8 +38,11 @@ pub fn run(cx: &mut Cx) {
         "a_right_that_is_added_works_at_once" => a_right_that_is_added_works_at_once(cx),
         "a_space_gives_back_every_frame" => a_space_gives_back_every_frame(cx),
         "a_transfer_stops_at_a_hole" => a_transfer_stops_at_a_hole(cx),
+        "a_copy_carries_on_where_it_stopped" => a_copy_carries_on_where_it_stopped(cx),
+        "control_copy_into_another_space" => control_copy_into_another_space(cx),
         "what_a_space_refuses" => what_a_space_refuses(cx),
         "code_runs_once_it_may" => code_runs_once_it_may(cx),
+        "code_runs_whichever_way_it_comes" => code_runs_whichever_way_it_comes(cx),
         other => panic!("{other} isn't in this kernel file"),
     }
 }

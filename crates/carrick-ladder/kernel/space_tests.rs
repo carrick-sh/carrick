@@ -225,15 +225,17 @@ pub fn a_right_goes_everywhere(cx: &mut Cx) {
 pub fn a_change_costs_one_flush(cx: &mut Cx) {
     for _ in 0..cx.rounds() {
         if cx.cpu.0 == 0 {
-            flush_once(cx)
+            // x86-64 drops the whole space for the first, and goes page by page for the second.
+            flush_once(cx, MANY);
+            flush_once(cx, 20)
         }
         cx.drain();
         cx.round_done()
     }
 }
-fn flush_once(cx: &mut Cx) {
+fn flush_once(cx: &mut Cx, pages: usize) {
     let space = Active::own(cx);
-    let at = map(cx, &space, None, MANY, WRITE).expect("room");
+    let at = map(cx, &space, None, pages, WRITE).expect("room");
     for (to, flushes) in [
         (Some(WRITE), 0),
         (Some(READ), 1),
@@ -245,14 +247,14 @@ fn flush_once(cx: &mut Cx) {
         (Some(RUN), 1),
     ] {
         let before = OneEach::counts()[Count::Flush as usize];
-        protect(cx, &space, range(at, MANY), to).expect("it's mapped");
+        protect(cx, &space, range(at, pages), to).expect("it's mapped");
         let after = OneEach::counts()[Count::Flush as usize];
         assert_eq!(
             after - before,
             flushes,
             "flushes, once the rights are {to:?}"
         );
-        for page in 0..MANY {
+        for page in 0..pages {
             let at = at.get() + (page * PAGE) as u64;
             let reads = get(cx, &space, at, &mut [0]).is_ok();
             let writes = put(cx, &space, at, &mut [1]).is_ok();
@@ -413,6 +415,41 @@ pub fn a_transfer_stops_at_a_hole(cx: &mut Cx) {
     }
 }
 
+/// The hole has a page by the time that the same copy goes on.
+pub fn a_copy_carries_on_where_it_stopped(cx: &mut Cx) {
+    for round in 0..cx.rounds() as usize {
+        let space = Active::own(cx);
+        let at = 1 << 21;
+        map(cx, &space, Some(va(at)), 1, WRITE).expect("room");
+        let before = 1 + cx.below(20);
+        let start = at + (PAGE - before) as u64;
+        let mut bytes = [0; 100];
+        (bytes.iter_mut().enumerate()).for_each(|(n, byte)| *byte = text(round, n));
+        let user = UserRange::new(start, bytes.len()).expect("in the user half");
+        let mut copy = Transfer::new(&*space, user);
+        let end = copy.put(&mut cx.at, &cx.me, &Racy::of(&mut bytes));
+        assert_eq!(end.map_err(how_far), Err(before));
+        map(cx, &space, Some(va(at + PAGE as u64)), 1, WRITE).expect("room");
+        let end = copy.put(&mut cx.at, &cx.me, &Racy::of(&mut bytes[before..]));
+        assert_eq!(end.map_err(how_far), Ok(()));
+        let mut there = [0; 100];
+        get(cx, &space, start, &mut there).expect("it's there");
+        assert_eq!(there, bytes, "it went on somewhere else");
+        drop(space);
+        cx.drain();
+        cx.round_done();
+    }
+}
+/// The CPU's own copy would go to the program that runs here, and not to the one that was named.
+pub fn control_copy_into_another_space(cx: &mut Cx) {
+    let other = Active::own(cx);
+    let at = map(cx, &other, None, 1, WRITE).expect("room").get();
+    let mine = Active::own(cx);
+    map(cx, &mine, None, 1, WRITE).expect("room");
+    let done = put(cx, &other, at, &mut [1]);
+    panic!("it went somewhere: {done:?}")
+}
+
 /// What a program may ask for by mistake is an answer, and changes nothing.
 pub fn what_a_space_refuses(cx: &mut Cx) {
     assert!(UserRange::new(UserVa::END, 0).is_some());
@@ -533,6 +570,41 @@ pub fn code_runs_once_it_may(cx: &mut Cx) {
         if first {
             protect(cx, &space, range(at, 1), Some(WRITE)).expect("it\'s mapped");
         }
+        cx.round_done();
+    }
+}
+
+/// Two other ways to a page that may run: its rights had all gone, or it could run from the start. Then it
+/// holds zeros, and not what another program ran there. The last of several pages, not the first.
+pub fn code_runs_whichever_way_it_comes(cx: &mut Cx) {
+    const PAGES: usize = 3;
+    let page = |at: UserVa, n: usize| va(at.get() + (n * PAGE) as u64);
+    for round in 0..cx.rounds() {
+        let n = round as u16;
+        let space = Active::own(cx);
+        let at = map(cx, &space, None, PAGES, WRITE).expect("room");
+        let last = page(at, PAGES - 1);
+        let mut code = [0; 8];
+        code.copy_from_slice(bytes_of(&says(n)));
+        put(cx, &space, last.get(), &mut code).expect("it may be written");
+        for rights in [None, Some(RUN)] {
+            protect(cx, &space, range(at, PAGES), rights).expect("it's mapped");
+        }
+        let says = (Trap::Syscall { imm: 0 }, u64::from(n));
+        assert_eq!(run(last), says, "a CPU ran old code");
+        drop(space);
+        cx.drain();
+
+        // It gets the same frames, or most of them.
+        let space = Active::own(cx);
+        let at = map(cx, &space, None, PAGES, RUN).expect("room");
+        for n in 0..PAGES {
+            let (trap, _) = run(page(at, n));
+            let old = matches!(trap, Trap::Syscall { .. });
+            assert!(!old, "a CPU ran old code, and it was another program's");
+        }
+        drop(space);
+        cx.drain();
         cx.round_done();
     }
 }

@@ -148,8 +148,23 @@ fn a_transfer_stops_at_a_hole() {
     passes("a_transfer_stops_at_a_hole", 5_000);
 }
 #[test]
+fn a_copy_carries_on_where_it_stopped() {
+    passes("a_copy_carries_on_where_it_stopped", 1_000);
+}
+#[test]
+fn control_copy_into_another_space() {
+    stops(
+        "control_copy_into_another_space",
+        "slice 2: another program's memory",
+    );
+}
+#[test]
 fn what_a_space_refuses() {
     passes("what_a_space_refuses", 100);
+}
+#[test]
+fn code_runs_whichever_way_it_comes() {
+    passes("code_runs_whichever_way_it_comes", 5_000);
 }
 #[test]
 fn code_runs_once_it_may() {

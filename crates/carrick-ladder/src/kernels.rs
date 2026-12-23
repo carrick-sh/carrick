@@ -37,6 +37,12 @@ pub const MEMORY: &[TestSpec] = &[
     each_cpu("a_right_that_is_added_works_at_once"),
     each_cpu("a_space_gives_back_every_frame"),
     each_cpu("a_transfer_stops_at_a_hole"),
+    each_cpu("a_copy_carries_on_where_it_stopped"),
+    TestSpec {
+        name: "control_copy_into_another_space",
+        rule: TestRule::Fatal,
+    },
     each_cpu("what_a_space_refuses"),
     each_cpu("code_runs_once_it_may"),
+    each_cpu("code_runs_whichever_way_it_comes"),
 ];

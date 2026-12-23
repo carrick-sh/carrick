@@ -2,7 +2,7 @@
 use crate::{AccessError, Counted, Space, Sys};
 use carrick_arch::{Arch, UserVa};
 use carrick_sync::{At, Current, MayWaitForever};
-use carrick_wire::{Racy, check};
+use carrick_wire::{Racy, check, wrong};
 
 /// Bytes in the user half, or none at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,12 +79,14 @@ impl<'s, S: Sys> Transfer<'s, S> {
         let len = ours.len();
         check(len <= self.left.len, "a copy longer than what is left");
         #[expect(clippy::todo, reason = "slice 2: another program's memory")]
-        if !self.space.is_active() {
+        if !self.space.is_active() && !wrong!(CopiesIntoAnySpace) {
             todo!("slice 2: another program's memory")
         }
         let program = self.left.start as *mut u8;
         let copied = len - cpu(program, ours.as_ptr().as_ptr(), len);
-        self.left.start += copied as u64;
+        if copied == len || !wrong!(CopyStartsAgain) {
+            self.left.start += copied as u64;
+        }
         self.left.len -= copied;
         self.done += copied;
         if copied < len {
