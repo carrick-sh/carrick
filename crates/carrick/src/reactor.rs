@@ -333,6 +333,9 @@ mod tests {
         let ((full, mut reader), (free, mut other)) = (pipe(), pipe());
         let there = pipes.fill(&full);
         pipes.send(&full, 1, b"it waits");
+        // The thread has tried the one before it answers this. So now only a wake can tell it to try again.
+        pipes.send(&free, 4, b"");
+        assert_eq!(pipes.kernel.hears(), (4, 0, None));
         pipes.reactor.hurry(&full);
         assert_eq!(pipes.kernel.hears(), (1, 0, CLOSED));
         pipes.send(&full, 2, b"it won't");

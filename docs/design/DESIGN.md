@@ -559,6 +559,7 @@ impl Machine {  // also builder: cpus, memory limit, backend, kick signal, clock
     pub fn new(system: System, within: Duration) -> Result<Machine, Error>;  // a kernel file; its note lists its personalities
     pub fn run(&self, what: impl Into<LaunchSpec>) -> Result<Running, Error>;  // returns before the program has loaded
     pub fn shutdown(self, grace: Duration) -> Result<(), ShutdownError>;  // joins every thread
+    pub fn give_up(&self) -> Error;  // ends a machine that no longer answers. Never by itself, after some time
 }
 impl Running {  // also exec, signal, resize, stop, publish
     pub fn loaded(&self) -> Result<(), Error>;  pub fn wait(&self) -> Result<End, Error>;  pub fn kill(&self) -> Result<(), Error>;
@@ -568,7 +569,7 @@ pub trait Net: Send + Sync + 'static { fn connect(&self, to: SocketAddr) -> Resu
 
 **What an embedder can count on.** Its handlers, signal masks, limits, working directory, environment and lent descriptors stay as they were, and nothing is printed. A descriptor we made is non-blocking and belongs to one reactor thread. A descriptor we were lent never changes, so it gets a thread of its own, which may block in it. If that thread can't finish, `shutdown` says which stream it is stuck on.
 
-`run` returns a handle at once, so a slow load can be killed. Exit and "all output delivered" are two events: `wait` needs both for inherited or captured output, and only the exit for a pipe that the caller reads. The library installs no signal handler and keeps no global state.
+`run` returns a handle at once, so a slow load can be killed. Exit and "all output delivered" are two events, and `wait` needs both. For a pipe, delivered means that the bytes are in it, not that somebody has read them. So whoever waits before they read may wait for ever if the program says more than the pipe holds, as with any child process. After a `kill`, and once the machine is to stop, nobody waits for a reader any more: what doesn't fit is lost. The library installs no signal handler and keeps no global state.
 
 ### 4.10 Live folders (slice 9)
 

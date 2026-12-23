@@ -745,12 +745,10 @@ fn giving_up_ends_every_wait() {
             (0..10 * round).for_each(|_| thread::yield_now());
             let own = machine.give_up();
             nothing_is_left("after giving up");
-            let others = [runs, waits, stops].map(|other| other.join().unwrap());
-            for why in [own].into_iter().chain(others) {
-                if matches!(why, Error::Stopped) {
-                    // It came after the one that shuts the machine down.
-                    continue;
-                }
+            let [runs, waits, stops] = [runs, waits, stops].map(|other| other.join().unwrap());
+            // Unless that came after the one that shuts the machine down.
+            let runs = Some(runs).filter(|why| !matches!(why, Error::Stopped));
+            for why in [own, waits, stops].into_iter().chain(runs) {
                 let Error::Kernel(wreck) = &why else {
                     panic!("{why}")
                 };

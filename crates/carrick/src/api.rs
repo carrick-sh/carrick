@@ -273,6 +273,9 @@ pub enum Stdio {
     Captured { most: usize },
     /// Into a pipe, for [`Running::take_stdout`] and [`Running::take_stderr`]. While it is full, the program waits
     /// for whoever reads it. So read it before you [`wait`](Running::wait) for the program.
+    ///
+    /// A Mac can't make a pipe that is closed on `exec` from the start. If you start another process at that very
+    /// moment, that one keeps it, and the reader finds its end only once that process is over.
     Piped,
     /// Where this process's own goes, as it is when the program is launched. If standard output and error go to the
     /// same place, what the program writes to both keeps its order.

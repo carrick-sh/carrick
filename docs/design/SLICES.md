@@ -478,7 +478,7 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 | `System`, `Machine::{new, builder, run}`, `Builder::{cpus, memory, seed, start}`, `LaunchSpec`. The caller says how long `start` may take | `Builder::kick_signal`, and what the library mustn't change |
 | `Stdio::{Null, Captured { most }}` | `Piped`, `Inherit`, the reactor, lent descriptors |
 | `Running::{loaded, wait, wait_with_output}` | `kill`, `take_stdout`, `take_stderr` |
-| `shutdown` and `shutdown_counted`: programs may go on for `grace`, then the kernel gets `Stop` | a kernel that goes quiet. Today `run` and `shutdown` wait for it, however long that takes. Dropping the machine is the way out |
+| `shutdown` and `shutdown_counted`: programs may go on for `grace`, then the kernel gets `Stop` | `give_up`, for a kernel that goes quiet: `run` and `shutdown` wait for it, however long that takes |
 | `Link`, `ReplyTo`, `GuestBuf`, the host's own list of slots, and an `Error` that carries the wreck | the errors of 1.3e |
 
 **Interrupts and kicks get their promise here** (D4.3), before the first reply rests on it. Each adapter puts a full fence before the hypervisor's call, unless its maker's documentation promises as much. Apple's text for `hv_gic_set_spi` says nothing about it. `Kick::send` becomes a `swap`: by Rust's rules, a second kicker's plain `store` cuts off what the first one did.
@@ -1170,7 +1170,7 @@ A job is an object, not a thread. Every step is a grant:
 
 ## 1.4 `carrick`, the host library (A)
 
-T5's table says what the first cut has. *Files, for both:* `crates/carrick/src/{lib,api,backend,link,jobs,reactor,stdio}.rs`; `carrick-bare/guest/peer.rs`, with its `[[bin]]` in `Cargo.toml` and its script in `src/lib.rs`; `carrick-kvm/src/{kick,vm}.rs` and its tests, for the signal; `carrick`'s row in `layers.rs` (`libc`); its line in `scripts/lint.sh`. *Depends on:* `carrick-machine`, `carrick-wire`, the backends, and from outside only `libc`. *Detail:* `host.md` 1.4 and 2.4.
+T5's table says what the first cut has. *Files, for both:* `crates/carrick/src/{lib,api,backend,link,jobs,reactor,stdio,threads}.rs`; `carrick-bare/guest/peer.rs`, with its `[[bin]]` in `Cargo.toml` and its script in `src/lib.rs`; `carrick-kvm/src/{kick,vm}.rs` and its tests, for the signal; `carrick`'s row in `layers.rs` (`libc`); its line in `scripts/lint.sh`. *Depends on:* `carrick-machine`, `carrick-wire`, the backends, and from outside only `libc`. *Detail:* `host.md` 1.4 and 2.4.
 
 ```rust
 pub struct System;                          impl System { pub fn from_kernel_file(bytes: Vec<u8>) -> System; }
@@ -1178,7 +1178,8 @@ pub struct Machine;                         // `Clone`. The last one to go stops
 impl Machine {
     pub fn new(system: System, within: Duration) -> Result<Machine, Error>;   pub fn builder(system: System) -> Builder;
     pub fn run(&self, what: impl Into<LaunchSpec>) -> Result<Running, Error>;
-    pub fn shutdown(self, grace: Duration) -> Result<(), ShutdownError>;   pub fn entry_refusals(&self) -> u64;
+    pub fn shutdown(self, grace: Duration) -> Result<(), ShutdownError>;   pub fn give_up(&self) -> Error;
+    pub fn entry_refusals(&self) -> u64;
     #[doc(hidden)] pub fn shutdown_counted(self, grace: Duration) -> Result<Counts, ShutdownError>;   // for exact tests
 }
 impl Builder {                              // two CPUs and 1 GiB, unless told otherwise
@@ -1210,20 +1211,25 @@ pub(crate) struct GuestBuf;                 // a request's bytes. It checks once
 
 - **On the CPU's thread:** pop the outbox until it is empty, copy each slot, check it, queue it. Never I/O. A `Send` to a captured stream is only a copy, so it's done and answered there. A bad slot is noted, and every CPU is kicked (D4.8). `Link` lets go of the machine when the last CPU has left, or neither ever goes away.
 - **The host keeps its own list of slots that are out,** and of streams and offers. It never trusts what the slot table says about that.
-- **The reactor is one thread with `poll`,** which both hosts have and which changes no flag. It owns the descriptors we made. Slice 8 brings something faster for thousands of sockets. **Lent descriptors** get a thread each.
+- **The reactor is one thread with `poll`,** which both hosts have and which changes no flag. It owns the descriptors we made, and starts with the first program that wants a pipe. It empties what woke it, then looks for work, then sleeps: in another order a request could be left lying. Slice 8 brings something faster for thousands of sockets. **Lent descriptors** get a thread each.
+- **A pipe that is full stops one program.** The reactor waits for its reader and serves all others. It waits no longer once the kernel closes that stream, once the program is killed, or once the machine is to stop. Then the pipe takes what fits, and the kernel hears `Closed` for the rest.
+- **A lent descriptor's thread writes from a copy.** So a write that hangs holds nothing of the machine: the kernel gets its answer, and guest memory is free.
+- **If standard output and error lead to the same place, they are one offer.** Then the kernel makes one stream of them, which keeps their order.
+- **`give_up` is a choice, never a timer** (charter, decision 10). It asks no kernel. Everybody who waits for something in that machine gets the same error, with what the CPUs were doing.
 - **`std::io::pipe`** makes our pipes, closed on exec. Only our own end becomes non-blocking.
-- **Every carrick thread blocks all signals.** The kick signal is D4.2's, and 1.3e has the refusal.
+- **Every carrick thread blocks all signals** from its first moment, but for those that a thread gets for a fault of its own. So an embedder's handlers run on the embedder's threads, and one that writes crash reports still hears of ours. The kick signal is D4.2's, and 1.3e has the refusal.
+- **A Mac can't make a pipe that is closed on exec from the start.** Whatever the embedder starts at that very moment keeps it, and a reader finds its end later.
 - **The seed** is 32 bytes from `getentropy`, which both hosts have.
 - **`backend.rs` picks the hypervisor,** and is the only file here that names one. `Hvf` takes `()`, `Kvm` takes the signal. `Builder::kick_signal` is there on both, so an embedder's code builds on both, and on a Mac it changes nothing.
 - **`TooBig { most }`** is the length of the buffer in `NextCommand`, less the 40 bytes of the `Command`.
 - **`Wreck`** comes from whoever noticed first. A halt with `FATAL` brings the crash records, `Stop::Broken` the backend's words, and a bad request the link's. Each CPU's `on_stop` adds that CPU's registers.
-- **`shutdown`:** programs may go on for `grace`, then they are killed. Threads of lent streams get the same time again. If one still blocks, the machine has stopped, but `Stuck` says which stream, and guest memory stays until it lets go. Another clone of the `Machine` answers `Stopped` from then on.
+- **`shutdown`:** programs may go on for `grace`, then they are killed. Threads of lent streams get the same time again. If one still blocks, the machine has stopped, but `Stuck` says which stream. Another clone of the `Machine` answers `Stopped` from then on.
 - **`shutdown_counted`** reads the counts after the kernel has halted. Its last act before that is the idle check, so the numbers are final.
 - **`Machine::new` returns** when the first `NextCommand` arrives. If the kernel dies first, or the caller's time is up, the error carries the kernel's last words and each CPU's registers.
 
 *Faked:* the kernel. `peer`, from T5 on, is a second program in `carrick-bare`, a guest that does what the script in its launch's payload says. A script is a list of records: write these 128 bytes into slot *n*, push this number, set the tail to this, ring, wait for so many replies, halt. It writes the bytes as they are, past `Slot::ask` and `Ring::push`. So a test can send anything malformed as data. It is also the first time that the host's interrupt, the doorbell and the real CPU layers run together, on the m4 above all.
 
-*Tests, besides T5's:* `stdout_and_stderr_keep_their_order`, `wait_returns_after_the_output`, `kill_then_wait_with_unread_output`, `a_slow_lent_descriptor_stops_nothing_else`, `one_machine_after_another`, `a_handler_installed_later_never_runs_for_a_kick`, `the_library_changes_nothing`: handlers, masks, limits, umask, descriptors and their flags, threads, that all of ours close on exec, and 1,000 child processes started while the machine runs.
+*Tests, besides T5's:* **pipes:** `a_full_pipe_stops_one_program`, `a_reader_that_goes_is_an_error_of_that_program`, `whoever_waits_for_the_output_reads_no_pipe`, `a_stop_waits_for_no_reader`, `a_stop_waits_for_nobody_who_reads_later`, `a_reader_hears_that_the_machine_has_gone`. **This process:** `inherited_output_goes_where_ours_goes`, `a_program_keeps_what_it_was_lent`, `two_names_of_one_place_are_one_offer`, `a_slow_lent_descriptor_stops_nothing_else`, `a_broken_pipe_ends_no_process`, `no_signal_comes_to_our_threads`, `a_handler_installed_later_never_runs_for_a_kick`, and `the_library_changes_nothing`: handlers, masks, limits, umask, descriptors and their flags, threads, that all of ours close on exec, and 1,000 child processes started while the machine runs. **Giving up:** `giving_up_ends_every_wait`, `the_second_to_give_up_waits_too`. *Without a machine:* the tests in `reactor.rs`, `stdio.rs` and `threads.rs`. *With a real kernel, in the ladder:* `stdout_and_stderr_keep_their_order`. *With 1.3c's `kill`:* `kill_then_wait_with_unread_output`. *Planted:* `LooksBeforeItEmpties`.
 
 **How a test lends a slow descriptor:** it runs in a child process whose own standard output is a pipe that nobody reads, and uses `Stdio::Inherit`. No other API is needed.
 

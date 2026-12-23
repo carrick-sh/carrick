@@ -456,7 +456,9 @@ fn the_library_changes_nothing() {
                     ..all.close(2).close(3).ended(job).end()
                 }
             };
-            for (n, how) in (0..).zip([Stdio::Piped, PLENTY, Stdio::Inherit]) {
+            // The second of a kind has the threads of the first.
+            let all = [Stdio::Piped, Stdio::Inherit, PLENTY];
+            for (n, how) in (0..6).zip(all.into_iter().cycle()) {
                 let program = machine.run(speaks(1 + n, 2 * n, how)).unwrap();
                 assert_eq!(program.wait().unwrap(), DONE);
                 assert_eq!(Shared::now(), shared, "{how:?}");
@@ -485,7 +487,7 @@ fn the_library_changes_nothing() {
                     assert_eq!(left_to_others(), to_others, "child {n}");
                 }
             });
-            for n in 3.. {
+            for n in 6.. {
                 if others.is_finished() {
                     break;
                 }

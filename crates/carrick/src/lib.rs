@@ -1,7 +1,11 @@
 //! Starts a machine inside your own process, and runs programs in it.
 //!
 //! This is an experiment. The programs, their files and their network come with later pieces. What is here
-//! starts a kernel file, launches a payload, keeps its output and says how it ended.
+//! starts a kernel file, launches a payload, passes on its output and says how it ended.
+//!
+//! Your process stays as it was: its signal handlers and masks, its limits, its working directory, its
+//! environment, and every descriptor that isn't ours. A machine has a few threads of its own, and they take none of
+//! your signals. On Linux one signal has to be free for them ([`Builder::kick_signal`]).
 //!
 //! ```no_run
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
