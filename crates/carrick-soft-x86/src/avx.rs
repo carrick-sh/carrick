@@ -672,8 +672,8 @@ pub(crate) fn step(
         }
         status |= u32::from(probe.working.0[24] & (1 << 4));
     }
-    let mxcsr = original | status;
-    if status & !(original >> 7) & 0x3f != 0 {
+    let (mxcsr, trap) = crate::context::after_exceptions(original, status);
+    if trap {
         ctx.fxsave.0[24..28].copy_from_slice(&mxcsr.to_le_bytes());
         return Err(if ctx.cr4 & (1 << 10) != 0 {
             X86Exception::new(X86ExceptionVector::SimdFloatingPoint, ip, None, None)

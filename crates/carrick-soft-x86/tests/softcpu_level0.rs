@@ -7501,3 +7501,60 @@ fn enter_faults_if_the_new_top_cannot_be_written() {
     let ctx = cpu.context();
     assert_eq!((ctx.gpr[reg::RSP], ctx.gpr[reg::RBP]), (rsp, 0x1234));
 }
+
+/// No instruction is longer than 15 bytes, whatever stands in front of it.
+#[test]
+fn sixteen_bytes_are_no_instruction() {
+    // As many times `66`, and then this.
+    let cases: [(usize, &[u8], _); 8] = [
+        (14, &[0x90], None),
+        (15, &[0x90], Some(gp as fn(u64) -> _)),
+        (20, &[0x90], Some(gp)),
+        // `PUSH ES` was an instruction once.
+        (14, &[0x06], Some(ud)),
+        (15, &[0x06], Some(gp)),
+        // `add qword ptr [rax + rcx*4 + 1], 1`, with prefixes that all differ. Each may be there once.
+        (
+            1,
+            &[0x2e, 0x48, 0x81, 0x84, 0x88, 1, 0, 0, 0, 1, 0, 0, 0],
+            None,
+        ),
+        (
+            1,
+            &[
+                0x2e, 0x67, 0xf0, 0x48, 0x81, 0x84, 0x88, 1, 0, 0, 0, 1, 0, 0, 0,
+            ],
+            Some(gp),
+        ),
+        (
+            1,
+            &[
+                0xf2, 0x67, 0xf3, 0x48, 0x81, 0x84, 0x88, 1, 0, 0, 0, 1, 0, 0, 0,
+            ],
+            Some(gp),
+        ),
+    ];
+    for (prefixes, rest, expected) in cases {
+        let code = [&vec![0x66; prefixes], rest, &[0x0f, 0x05]].concat();
+        let (mut cpu, mut mem, va) = setup_snippet(&code);
+        cpu.context_mut().gpr[reg::RAX] = 0x0080_0000;
+        cpu.context_mut().gpr[reg::RCX] = 0;
+        let end = va + (prefixes + rest.len()) as u64;
+        let done = SoftCpuExit::Syscall {
+            rip: end,
+            next_rip: end + 2,
+        };
+        step_ok(&mut cpu, &mut mem, expected.map_or(done, |fault| fault(va)));
+    }
+}
+
+/// `PUSH ES` was an instruction once. In 64-bit mode the CPU knows from this one byte that it isn't any more. So it doesn't
+/// look at the next page, which isn't there.
+#[test]
+fn an_opcode_that_is_gone_needs_no_second_byte() {
+    let mut code = vec![0x90; 4096];
+    code[4095] = 0x06;
+    let (mut cpu, mut mem, va) = setup_snippet(&code);
+    cpu.context_mut().rip = va + 4095;
+    step_ok(&mut cpu, &mut mem, ud(va + 4095));
+}

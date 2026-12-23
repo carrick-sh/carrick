@@ -3,6 +3,7 @@
 use carrick_soft::{Checked, code::Open};
 use carrick_wire::wrong;
 use iced_x86::{Decoder, DecoderError, DecoderOptions, Instruction};
+use std::sync::atomic::{Ordering::Acquire, fence};
 
 use crate::context::SoftCpuContext;
 use crate::decode::{CflowKind, DecodedInsn, InsnClass, SensitiveOp, classify};
@@ -112,7 +113,10 @@ fn fetch_code_chunk<M: SoftMmuMemory>(
         let at = (page.host_page.raw() + page_off) as *mut u8;
         // SAFETY: the CPU has found the page to run it, and has been in since. `dst` ends with the page.
         unsafe { Checked::new(&ctx.tlb, at, dst.len()) }.load(dst);
-        // This comes after the bytes. A store counts the version up before its bytes can be seen.
+        // This comes after the bytes. A store counts the version up before its bytes can be seen. On x86 the loads stay
+        // in order by themselves, so no test here would miss the fence. An arm64 host needs it: there the bytes could
+        // come later than the version, and new bytes would pass for old ones.
+        fence(Acquire);
         ctx.seat.code().is_still(page.frame, page.version)
     };
     // It hasn't been out since it found this page, so the page is still there (#3644).
@@ -177,9 +181,54 @@ fn fetch_code_chunk<M: SoftMmuMemory>(
     }
 }
 
-/// Nothing can run at this address.
+/// Nothing can run here: it's no address, or nothing so long is an instruction.
 fn outside(rip: u64) -> NoBytes {
     NoBytes::Fault(BlockFetchFault::GeneralProtection { rip, error_code: 0 })
+}
+
+/// How many prefixes stand in front, but for REX.
+fn prefixes(bytes: &[u8]) -> usize {
+    (bytes.iter())
+        .take_while(|b| {
+            matches!(
+                b,
+                0x26 | 0x2e | 0x36 | 0x3e | 0x64..=0x67 | 0xf0 | 0xf2 | 0xf3
+            )
+        })
+        .count()
+}
+/// Is this one of the opcodes that 64-bit mode did away with? The CPU knows these from one byte (seen on a Zen 4: at the end
+/// of a page, with nothing behind it, they are `#UD`). The decoder wants a byte more.
+fn is_gone(bytes: &[u8]) -> bool {
+    let mut opcode = bytes.iter().skip(prefixes(bytes)).peekable();
+    let _ = opcode.next_if(|b| matches!(b, 0x40..=0x4f));
+    let gone = [
+        0x06, 0x07, 0x0e, 0x16, 0x17, 0x1e, 0x1f, 0x27, 0x2f, 0x37, 0x3f, 0x60, 0x61, 0xce, 0xd6,
+    ];
+    opcode.next().is_some_and(|b| gone.contains(b))
+}
+
+/// The decoder calls these bytes invalid. Is it because there would be a sixteenth? It never looks for one. But it says
+/// that it has too few bytes if it gets less than 15. So this takes one prefix away, one that changes nothing about the length.
+/// An instruction that is too long always has one.
+fn is_too_long(bytes: &[u8; MAX_INSN_BYTES]) -> bool {
+    let mut rest = bytes.to_vec();
+    let prefixes = prefixes(bytes);
+    let spare = (0..prefixes).find(|&i| {
+        let mut later = bytes[i + 1..prefixes].iter();
+        match bytes[i] {
+            size @ (0x66 | 0x67) => later.any(|b| *b == size),
+            // The last of these two counts.
+            0xf2 | 0xf3 => later.any(|b| matches!(b, 0xf2 | 0xf3)),
+            _ => true,
+        }
+    });
+    spare.is_some_and(|i| {
+        rest.remove(i);
+        let mut decoder = Decoder::new(64, &rest, DecoderOptions::NONE);
+        let _ = decoder.decode();
+        decoder.last_error() == DecoderError::NoMoreBytes
+    })
 }
 
 fn fetch_one_insn<M: SoftMmuMemory>(
@@ -198,7 +247,8 @@ fn fetch_one_insn<M: SoftMmuMemory>(
     fetch_code_chunk(ctx, mem, va, va, &mut buf[..first_chunk], pages)?;
 
     let mut total_fetched = first_chunk;
-    if first_chunk < MAX_INSN_BYTES {
+    let gone = is_gone(&buf[..first_chunk]);
+    if first_chunk < MAX_INSN_BYTES && !gone {
         let mut probe_dec = Decoder::with_ip(64, &buf[..first_chunk], va, DecoderOptions::NONE);
         let _ = probe_dec.decode();
         if probe_dec.last_error() == DecoderError::NoMoreBytes {
@@ -220,6 +270,9 @@ fn fetch_one_insn<M: SoftMmuMemory>(
         fs_relative: false,
         gs_relative: false,
     });
+    if decoded.raw.is_invalid() && total_fetched == MAX_INSN_BYTES && !gone && is_too_long(&buf) {
+        return Err(outside(va));
+    }
     Ok((decoded, buf))
 }
 

@@ -1962,6 +1962,22 @@ fn step_x87(
     Ok(())
 }
 
+/// MXCSR after an instruction that would raise all of `status`, and whether it traps.
+///
+/// The CPU looks at the operands first: invalid, denormal, or a division by zero. If the program wants a trap for one of
+/// those, it comes at once. Then nothing is computed, and nothing says that the result would have been too large, too
+/// small or inexact (Intel's manual, volume 1, "SIMD Floating-Point Exception Conditions").
+pub(crate) fn after_exceptions(mxcsr: u32, status: u32) -> (u32, bool) {
+    const OPERANDS: u32 = 0b111;
+    let wanted = status & !(mxcsr >> 7) & 0x3f;
+    let seen = if wanted & OPERANDS != 0 {
+        status & OPERANDS
+    } else {
+        status
+    };
+    (mxcsr | seen, wanted != 0)
+}
+
 fn step_fp(
     ctx: &mut SoftCpuContext,
     insn: &Instruction,
@@ -2008,8 +2024,8 @@ fn step_fp(
     if original & (1 << 11) == 0 && tiny_arithmetic_result(insn, &run.working) {
         status |= 1 << 4;
     }
-    let guest_mxcsr = original | status;
-    if status & !(original >> 7) & 0x3f != 0 {
+    let (guest_mxcsr, trap) = after_exceptions(original, status);
+    if trap {
         ctx.fxsave.0[24..28].copy_from_slice(&guest_mxcsr.to_le_bytes());
         return Err(if ctx.cr4 & (1 << 10) != 0 {
             X86Exception::new(X86ExceptionVector::SimdFloatingPoint, ip, None, None)
