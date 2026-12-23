@@ -416,7 +416,10 @@ fn turn_right<K, V, S: Sys>(mut entry: Owned<K, V, S>) -> Owned<K, V, S> {
     let Some(mut top) = entry.left.take() else {
         return entry;
     };
-    entry.left = top.right.take();
+    let between = top.right.take();
+    if !wrong!(ATurnLosesASide) {
+        entry.left = between
+    }
     entry.height = height(&entry.left).max(height(&entry.right)) + 1;
     top.height = height(&top.left).max(entry.height) + 1;
     top.right = Some(entry);

@@ -262,7 +262,7 @@ pub unsafe trait Arch: Sized + 'static {  // the kernel's memory depends on its 
     fn prepare_stack(s: &mut KernelStack, entry: extern "C" fn(usize) -> !, arg: usize) -> SavedSp;
     const STACKS: usize;  // how many kernel stacks there is room to map
     unsafe fn map_stack(place: usize, pages: [Frame; KernelStack::PAGES], table: Frame) -> (KernelStack, Option<Frame>);
-    fn stack_at(place: usize) -> NonNull<u8>;  fn own_stack_use() -> StackUse;  // slice 1, for STACK
+    fn stack_at(place: usize) -> NonNull<u8>;  fn own_stack_use(cpu: CpuId) -> StackUse;  // slice 1, for STACK
     unsafe fn new_root(table: Frame) -> Self::Root;  // `table` is zeroed; fills in the kernel's part
     unsafe fn activate(root: &Self::Root);  fn activate_kernel();  // only `Space::activate` and `deactivate` call these
     fn flush(root: &Self::Root, range: VaRange) -> Self::Flush;
@@ -371,13 +371,13 @@ What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe
 This block is written as the code has it, but for lifetimes: `At<H>` is `At<'_, H>`, and `Current<S>` is `Current<'_, S>`.
 
 ```rust
-pub trait Sys: Platform { type A: Arch; fn memory() -> &'static Memory<Self>; fn count(what: Count); }  // `count`: slice 1
+pub trait Sys: Platform { type A: Arch; fn memory() -> &'static Memory<Self>; fn count(what: Count); fn may_allocate() -> bool; }  // the last two: slice 1. `may_allocate` is true. In a hosted test it can say no, and then it's as if no frame were free
 pub struct Memory<S: Sys> { pub frames: Frames<S>, pub stacks: Stacks<S>, /* private: the heap, and the pools of `Space` and `MemObject` */ }
 impl<S: Sys> Memory<S> {  // slice 1: `new` had the boot record; the last two are new
     pub unsafe fn new(free: Range<Gpa>) -> Memory<S>;  // unused frames, still zero. Takes the first ones for its own table
     pub fn keep<T: Send + Sync + 'static, H: MaySleep>(&'static self, at: &mut At<H>, v: T) -> Result<&'static T, NoMemory>;  // for ever
     pub fn keep_zeroed<T: carrick_wire::Atomics + 'static, H: MaySleep>(&'static self, at: &mut At<H>, n: usize) -> Result<&'static [T], NoMemory>;
-    pub fn check(&self, at: &mut At<Drain>) -> Result<(), &'static str>;  // for the idle check
+    pub unsafe fn check(&self, at: &mut At<Drain>) -> Result<(), &'static str>;  // for the idle check: all other CPUs are idle
 }
 impl<S: Sys> Frames<S> { pub fn take<H: MaySleep>(&self, at: &mut At<H>) -> Result<Counted<S>, NoMemory>; }  // zeroed
 impl<S: Sys> Stacks<S> {
