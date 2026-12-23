@@ -10,7 +10,7 @@ use std::{
     sync::LazyLock,
 };
 
-/// Who is linted, their letter in [`WHERE`], and which examples nobody finds there. `SLICES.md` 1.0c
+/// Who is linted, their letter in [`WORDS`], and which examples nobody finds there. `SLICES.md` 1.0c
 /// says why.
 const ROWS: [(&str, char, &[&[&str]]); 7] = [
     (
@@ -50,25 +50,19 @@ const GUEST_ONLY: &[&str] = &[
 const KERNEL_ONLY: &[&str] = &["disallowed_types"];
 const DOOR_ONLY: &[&str] = &["arithmetic_side_effects"];
 
-/// Where each crate is linted, and as whom. The columns are [`TARGETS`]. `t` has the rules for tests,
-/// but its tests aren't linted there. `*` takes along what the crate depends on, with the features that
-/// it asks for.
-const WHERE: &str = "
-carrick-arch       TH  T   T   G   G
-carrick-bare       T   T   T   t*  t*
-carrick-cpu-arm64  T   T   T   -   L
-carrick-cpu-model  THE T   T   -   -
-carrick-cpu-x86    T   T   T   L   -
-carrick-elf        THE T   T   G   G
-carrick-hvf        TH  TE  T   -   -
-carrick-kernel     TH  T   T   G   G
-carrick-kvm        THE T   T   -   -
-carrick-ladder     T   T   T   t*  t*
-carrick-linux-abi  TH  T   T   N   N
-carrick-machine    THE TE  T   -   -
-carrick-mem        TH  T   T   K   K
-carrick-sync       TH  T   T   G   G
-carrick-wire       TH  T   T   G   G
+/// What a crate can say in its `Cargo.toml`, as `linted = [..]` under `[package.metadata.carrick]`, and as whom
+/// it is then linted for each of [`TARGETS`]. All are linted as tests, and a crate that is nothing else says
+/// that. `t` has the rules for tests, but its tests aren't linted there. `*` takes along what the crate depends
+/// on, with the features that it asks for.
+const WORDS: &str = "
+tests        T  T  T  -   -
+guest-tests  -  -  -  t*  t*
+host         H  -  -  -   -
+embedder     E  E  -  -   -
+guest        -  -  -  G   G
+kernel       -  -  -  K   K
+leaf         -  -  -  L   L
+personality  -  -  -  N   N
 ";
 const TARGETS: [&str; 5] = [
     "x86_64-unknown-linux-gnu",
@@ -246,32 +240,55 @@ fn linted((what, who): &(String, char), krate: &str, target: &str) -> Option<Str
     })
 }
 
+/// What each crate says, as Cargo reads it. The script only looks for a line of text.
+fn says() -> BTreeMap<String, Vec<String>> {
+    let out = Command::new(env!("CARGO"))
+        .args(["metadata", "--no-deps", "--offline", "--format-version=1"])
+        .current_dir(root())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let all: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let crates = all["packages"].as_array().unwrap().iter().map(|krate| {
+        let words = krate["metadata"]["carrick"]["linted"].as_array();
+        let words = words.into_iter().flatten().map(text).collect();
+        (text(&krate["name"]), words)
+    });
+    crates.collect()
+}
+fn text(value: &serde_json::Value) -> String {
+    value.as_str().unwrap().to_owned()
+}
+
 /// A crate that is left out of a line gets none of its lints, and looks clean.
 #[test]
-fn every_crate_is_linted_where_its_code_is() {
-    let mut crates: Vec<_> = fs::read_dir(root().join("crates"))
-        .unwrap()
-        .map(|krate| krate.unwrap().file_name().into_string().unwrap())
-        .collect();
-    crates.sort();
-    let mut found = String::new();
-    for krate in &crates {
-        found += &format!("\n{krate:18}");
-        for target in TARGETS {
-            let whom: String = LINES
+fn every_crate_is_linted_as_it_says() {
+    let rows = WORDS.trim().lines().map(|row| {
+        let mut row = row.split_whitespace();
+        (row.next().unwrap(), row.collect::<Vec<_>>())
+    });
+    let words: BTreeMap<_, _> = rows.collect();
+    for (krate, says) in says() {
+        assert!(!says.is_empty(), "{krate} doesn't say as whom it is linted");
+        for (n, target) in TARGETS.iter().enumerate() {
+            let as_it_says = says
                 .iter()
-                .filter_map(|l| linted(l, krate, target))
-                .collect();
-            let whom = if whom.is_empty() { "-" } else { &whom };
-            found += &format!(" {whom:3}");
+                .map(String::as_str)
+                .chain(["tests"])
+                .map(|word| {
+                    let row = words.get(word);
+                    row.unwrap_or_else(|| panic!("{krate} says {word:?}, and nobody is linted so"))
+                        [n]
+                });
+            let wanted: BTreeSet<_> = as_it_says.filter(|who| *who != "-").collect();
+            let lines = LINES.iter().filter_map(|line| linted(line, &krate, target));
+            let is: BTreeSet<_> = lines.collect();
+            assert!(
+                is.iter().eq(&wanted),
+                "{krate} says {says:?}, so for {target} it should be linted as {wanted:?}, and is as {is:?}"
+            );
         }
-        found.truncate(found.trim_end().len());
     }
-    found += "\n";
-    assert!(
-        found == WHERE,
-        "`WHERE` differs from what `scripts/lint.sh` does:\n{found}"
-    );
 }
 
 /// A finding that doesn't stop the script is one that nobody sees.

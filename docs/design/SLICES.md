@@ -333,7 +333,7 @@ A step is only an order. Whoever is done takes the next piece whose needs have l
 
 **The longest chain to the line** is 1.0b, 1.0e, T3a, T4a, T4b, T6: six landings, one after the other. That's one more than with T3 and T4 whole, and still sooner, because T3b is written and reviewed beside T4a and no longer in front of it. 1.0e and T4b are small, and T3a is written while 1.0e and T1 land. Real memory runs on both machines in the third landing, threads on two CPUs in the fourth, a program in the fifth, the line in the sixth and `hello` in the seventh. 1.0g holds up 1.0f and 1.3a, and through them T6. That chain has five landings, so there is room for one more round there. The end of the slice stays eight landings away. If somebody drops out, 1.7 pauses, because a soft CPU never holds up a slice.
 
-**Files nobody shares.** Two pieces that can be in progress together never edit the same file. The exceptions are a line each in the root `Cargo.toml`, `Cargo.lock`, `carrick-wire/src/lib.rs`, `layers.rs`, `scripts/lint.sh` and a crate's `mistakes.rs`. 1.0e and T1 also meet in `loader.rs` and in the function with which a test finds its guest. Whoever lands second merges them. **A mistake in a crate that another builder owns** gets a pull request of its own, from that builder.
+**Files nobody shares.** Two pieces that can be in progress together never edit the same file. The exceptions are a line each in the root `Cargo.toml`, `Cargo.lock`, `carrick-wire/src/lib.rs`, `layers.rs` and a crate's `mistakes.rs`. 1.0e and T1 also meet in `loader.rs` and in the function with which a test finds its guest. Whoever lands second merges them. **A mistake in a crate that another builder owns** gets a pull request of its own, from that builder.
 
 ## The thin version
 
@@ -386,7 +386,7 @@ The model (1.3a) follows at once, and T6 waits for it. T5 may use the ring befor
 *It has* `Memory::{new, keep, keep_zeroed}`, the heap, the frame table, runs, stacks, `Ref`, `Pool`, `Bytes`, `Array`, `Map`, and **`Space::{new, activate, deactivate}` with its end.** T4a needs that last part: every process has a space from its first moment, though it may be empty. *Later, in 1.1b:* `Memory::check`, how deep a stack went, running out at each allocation.
 
 - **Only the frame table says what is free.** What is written in a frame may be a program's, and a program can write anything. So a neighbour is asked for in the table, and never in its own bytes. A frame's word says one of three things: free, a free run of 2ⁿ frames starts here, or out and shared by so many.
-- **The ladder builds for the bare targets from here on.** `carrick-machine`, `serde`, `serde_json` and `sha2` move to `[target.'cfg(not(target_os = "none"))'.dependencies]`. And `scripts/lint.sh` gets `-p carrick-ladder` beside `-p carrick-bare`, or nobody lints its kernel files.
+- **The ladder builds for the bare targets from here on.** `carrick-machine`, `serde`, `serde_json` and `sha2` move to `[target.'cfg(not(target_os = "none"))'.dependencies]`. And `scripts/lint.sh` gets a line for it beside `carrick-bare`'s, and it says `guest-tests` (1.0c), or nobody lints its kernel files.
 
 *Tests, on both real machines:* `freed_frames_are_never_read`, `stacks_are_reused`, `neighbouring_frames_or_no_memory`, `the_last_ref_ends_at_a_drain_point`, `an_empty_space_gives_back_its_root`, and `a_frame_that_claims_to_be_free` (its bytes look like a free run, and it isn't joined). *Planted:* `FrameNotZeroed`, `RunNotAligned`, `RootStaysOut`. *It checks itself:* a frame that comes back was out, and a free piece still has its poison.
 
@@ -728,7 +728,8 @@ done
 - **Clippy sees only what it compiles.** The CPU leaves, the Mac's adapter and the guests are empty on the host, so each is linted for its real target.
 - **CI's file:** only the director can push a change to `.github/workflows/`. Send the text with the pull request. From then on the lists change in `scripts/lint.sh`, which anybody can.
 - **What 1.0a has to fix,** besides the files it rewrites: `name` in `carrick-cpu-model` and `carrick-kvm` (a `[u32; 3]` from a `Cursor`), the halt code in `carrick-kvm/src/cpu.rs`, and `affinity` in the arm64 leaf, which is a number and wants shifts.
-- **`carrick-mem` and `carrick-kernel`** have no findings today. T3a and T4a start them, and each adds its crate's line to `lint.sh`.
+- **`carrick-mem` and `carrick-kernel`** have no findings today. T3a and T4a start them. T3a adds a line for the word `kernel` to `lint.sh`, and each lets its crate say that in place of `guest`.
+- **Each crate says as whom it's linted,** in its own `Cargo.toml`: `linted = ["host", "guest"]` under `[package.metadata.carrick]`. So a new crate changes no list that others change too. The script above still has the names; the real one looks them up. `habits.rs` has the words, and fails for a crate that says none, or isn't linted as it says.
 
 *Test:* `every_habit_is_caught`: one file with an example of each habit, linted with the same flags, gives exactly the findings it should. A lint whose name is misspelled finds nothing and looks the same as a clean tree. Whoever adds a lint adds its habit.
 

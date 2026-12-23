@@ -34,7 +34,7 @@ unsafe impl Platform for Fake {
     ) {
         todo!()
     }
-    unsafe fn queue(seat: &FakeSeat, at: &mut At<'_, Drain>) {
+    unsafe fn queue(seat: *const FakeSeat, at: &mut At<'_, Drain>) {
         todo!()
     }
     fn nudge(seat: &FakeSeat) {
