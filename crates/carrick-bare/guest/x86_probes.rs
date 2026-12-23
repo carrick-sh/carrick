@@ -5,6 +5,7 @@ use crate::support::*;
 mod imp {
     use super::*;
     use carrick_arch::*;
+    use carrick_bare::Meeting;
 
     const CODE: u64 = 0x40_0000;
     const SP: u64 = 0x80_0000;
@@ -392,13 +393,18 @@ mod imp {
     const POISON: u64 = 0xaaaa_aaaa_aaaa_aaaa;
     static MASKED_SPACE: AtomicU64 = AtomicU64::new(0);
     static MASKED_READY: AtomicU32 = AtomicU32::new(0);
-    static MASKED_IN_CLI: AtomicU32 = AtomicU32::new(0);
     static MASKED_POISONED: AtomicU32 = AtomicU32::new(0);
     static MASKED_SKIPPED: AtomicU64 = AtomicU64::new(0);
+    /// The reader still has the page, and can't answer.
+    static MASKED: Meeting =
+        Meeting::new("a flush is asked of a CPU that has its interrupts masked");
 
-    /// Deterministically proves `Flush::wait` waits out a short masked section on a reader CPU
-    /// before returning so the caller may poison the unmapped frame. That reader is the last CPU. The
-    /// others have the space too, and answer at once, so it's never the first that the flush waits for.
+    /// `Flush::wait` waits out a short masked section on a reader CPU before it returns, so the caller may
+    /// poison the unmapped frame. That reader is the last CPU. The others have the space too, and answer at
+    /// once, so it's never the first that the flush waits for.
+    ///
+    /// In each round the reader stays in its section until it has been asked to flush, and then for as long as
+    /// a flush that doesn't wait for it would need to poison the frame many times over.
     pub fn flush_waits_out_masked_section(cx: &mut Cx) {
         assert!(cx.cpus >= 2, "needs at least 2 CPUs");
         let rounds = cx.rounds();
@@ -425,17 +431,18 @@ mod imp {
                 start: user(MASKED_VA),
                 pages: Pages(1),
             };
+            let mut masked = MASKED.comes(rounds);
             for round in 0..rounds {
                 let old = frames[(round & 1) as usize];
                 let new = frames[((round + 1) & 1) as usize];
                 // SAFETY: `new` is unmapped.
                 unsafe { A::window(new).cast::<AtomicU64>().as_ref() }.store(GOOD, Release);
-                while MASKED_IN_CLI.load(Acquire) != round + 1 {
-                    core::hint::spin_loop();
-                }
+                masked.wait();
                 pte.store(Pte::encode(Entry::Absent), Release);
                 let sb = programs::skipped_parked();
-                A::flush(space.root(), range).wait();
+                let flush = A::flush(space.root(), range);
+                masked.come();
+                flush.wait();
                 MASKED_SKIPPED.store(programs::skipped_parked() - sb, Release);
                 // SAFETY: `old` is unmapped and every CPU has flushed.
                 unsafe { A::window(old).cast::<AtomicU64>().as_ref() }.store(POISON, Release);
@@ -456,6 +463,7 @@ mod imp {
         space.activate();
         MASKED_READY.fetch_add(1, AcqRel);
         if cx.cpu == CpuId(cx.cpus - 1) {
+            let mut masked = MASKED.stays(rounds);
             for round in 0..rounds {
                 let mut saw_poison = false;
                 let mut left_first = 0usize;
@@ -467,8 +475,8 @@ mod imp {
                     if left_first == 0 && val == POISON {
                         saw_poison = true;
                     }
-                    // Signal CPU 0 that we hold the translation with interrupts masked.
-                    MASKED_IN_CLI.store(round + 1, Release);
+                    // From here on this CPU holds the translation, and hears nothing.
+                    masked.stay();
                     // Wait until either `wait()` broke and CPU 0 poisoned early, or the bounded
                     // stretch finishes so `sti` lets the flush IPI through.
                     for _ in 0..50_000 {

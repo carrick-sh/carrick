@@ -8,7 +8,6 @@ carrick_wire::mistakes! {
         says "a job went before the host knew how its program ended"];
     /// A launch fails, and the host hears of that before it hears of the program's streams.
     FailsBeforeTheOpens => [
-        "carrick-ladder many_programs_that_never_run" says ", which nobody offers",
         "carrick-ladder a_launch_that_fails_beside_a_slow_host" says "is over, and an `Open` of it isn't answered"];
     /// A job waits for the first of its streams, and not for the others.
     EmptyOneOnly => ["carrick-ladder the_exit_report_follows_the_output"

@@ -4,6 +4,7 @@
 
 #[cfg(not(target_os = "none"))]
 pub mod alone;
+pub mod barrier;
 #[cfg(not(target_os = "none"))]
 pub mod fake_cpu;
 pub mod hoard;
@@ -12,7 +13,6 @@ pub mod hosted;
 pub mod kernels;
 #[cfg(not(target_os = "none"))]
 pub mod lanes;
-pub mod meeting;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 #[cfg(not(target_os = "none"))]

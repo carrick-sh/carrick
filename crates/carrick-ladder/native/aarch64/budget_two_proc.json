@@ -1,0 +1,16 @@
+{
+  "program": "budget_two_proc",
+  "arch": "aarch64",
+  "program_sha256": "7529f4d9d1c4191fcc624555af9c47656abe0334e4748d19b48cb47553b10866",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 200,
+  "stdout_sha256": "d9b63d901311ce10ff4a5a73ef1d5c8c9bc1a458fa5afbf3065f825d4ff98670",
+  "stdout": "parent_pid_positive=true\nchild_ppid_matches=true\nchild_ok\nchild_forked=true\nchild_pid_distinct=true\nchild_exited_zero=true\nparent_pid_stable=true\nchild_reaped_once=true\nparent_ok\nparent_write_ok=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

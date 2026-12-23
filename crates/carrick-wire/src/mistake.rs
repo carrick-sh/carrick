@@ -170,8 +170,9 @@ macro_rules! mistakes {
 ///     }
 ///     carrick_wire::mistakes_of!(ring);
 /// }
+/// # fn main() {
 /// assert!(!carrick_wire::wrong!(TailRelaxed));
-/// # fn main() {}
+/// # }
 /// ```
 #[macro_export]
 macro_rules! mistakes_of {

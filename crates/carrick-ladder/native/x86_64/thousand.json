@@ -1,0 +1,16 @@
+{
+  "program": "thousand",
+  "arch": "x86_64",
+  "program_sha256": "315046319bdee8bd16315e39bd4706536380fea4602f661e567f1065a18c4d20",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 92,
+  "stdout_sha256": "bc278c1174406d31a4ded5ff18b438ee1efc2f5912ff23faa08d48befe8bd056",
+  "stdout": "children that live at once: 1000\nchildren that ended with 7: 1000\nthe last wait answers -10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

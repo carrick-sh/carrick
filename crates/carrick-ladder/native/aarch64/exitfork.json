@@ -1,0 +1,16 @@
+{
+  "program": "exitfork",
+  "arch": "aarch64",
+  "program_sha256": "ad3a2d8a818804678be69011d9dd275b1a4e9baa56fc4a03ae52ecbcad362770",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 38,
+  "stdout_sha256": "d5d2a29d2a695a2bbec91004e01e2d5cdc34cca0a2d77a1b2544be68cf41c705",
+  "stdout": "forks: 2000\nthe last wait answers -10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
