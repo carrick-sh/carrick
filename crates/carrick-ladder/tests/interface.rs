@@ -110,15 +110,12 @@ impl<S: Sys> Observer<Outgoing> for Console<S> {
         let Got::ToSend { slot, len } = got else {
             unreachable!()
         };
-        let none = Span { at: Gpa(0), len: 0 };
-        let bytes = Span {
-            at: this.buffer_at,
-            len: len as u32,
-        };
-        let request = Request {
-            op: Op::Stream(this.id, StreamOp::Send),
-            args: [0; 4],
-            data: [bytes, none, none],
+        let request = Request::Send {
+            stream: this.id,
+            from: Span {
+                at: this.buffer_at,
+                len: len as u32,
+            },
         };
         let owner = InFlight::Stream {
             stream: this.stream.clone(),
@@ -215,10 +212,8 @@ fn link<'a>(
 /// A CPU rang. A number that makes no sense stops the machine.
 fn on_bell(slots: &SlotTable, cpu: CpuId) -> Result<(), BadSlot> {
     while let Some(id) = slots.cpus[cpu.0 as usize].outbox.pop()? {
-        let request = slots.slots[id.0 as usize].asked()?;
-        if let Op::Control(ControlOp::Report) = request.op {
-            let [job, news, ..] = request.args;
-            println!("job {job}: {news}");
+        if let Request::Report { job, news } = slots.slots[id.0 as usize].asked()? {
+            println!("{job:?}: {news:?}");
         }
     }
     Ok(())

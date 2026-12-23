@@ -1,0 +1,145 @@
+//! Slot numbers on their way from one side to the other, without a lock.
+//!
+//! The sender writes the place, then the tail, then a full fence, and then reads the head. The receiver
+//! writes the head, then the fence, and then reads the tail again before it stops looking. So one of
+//! them sees the other: the receiver finds the number, or the sender learns that nobody may be looking
+//! any more, and that it must tell the other side.
+//!
+//! That is an argument, and the tests here only run it on real CPUs. The model that tries every order is
+//! `SLICES.md` 1.3a. No kernel depends on this ring before that has landed.
+use crate::{BadSlot, SLOTS, SlotId, check, index, laid_out, must};
+use core::{
+    mem::offset_of,
+    sync::atomic::{
+        AtomicU32,
+        Ordering::{self, Acquire, Relaxed, Release, SeqCst},
+        fence,
+    },
+};
+
+/// What a ring needs of a number that both sides see. It is an [`AtomicU32`], or a model's.
+pub trait Shared {
+    fn load(&self, order: Ordering) -> u32;
+    fn store(&self, value: u32, order: Ordering);
+    /// A full fence. What comes before it is seen before what comes after it.
+    fn fence();
+}
+impl Shared for AtomicU32 {
+    #[inline]
+    fn load(&self, order: Ordering) -> u32 {
+        AtomicU32::load(self, order)
+    }
+    #[inline]
+    fn store(&self, value: u32, order: Ordering) {
+        AtomicU32::store(self, value, order);
+    }
+    #[inline]
+    fn fence() {
+        fence(SeqCst);
+    }
+}
+
+/// A ring, wherever its parts lie. Both numbers only grow, and wrap. The number of places is a power of
+/// two, so that they still name the right place after that.
+///
+/// There is a place for every number that can be sent, and each is in the ring once at most. So it can't
+/// overflow, and `push` never asks for room.
+pub struct Ends<'a, A> {
+    /// How many were ever sent. Only the sender writes it.
+    pub tail: &'a A,
+    /// How many were ever received. Only the receiver writes it.
+    pub head: &'a A,
+    pub places: &'a [A],
+}
+impl<A: Shared> Ends<'_, A> {
+    /// See [`Ring::push`].
+    #[must_use]
+    pub fn push(&self, number: u32) -> bool {
+        // Only we write it. The other side could, but whatever is there leads to one of the places.
+        let tail = self.tail.load(Relaxed);
+        self.place(tail).store(number, Relaxed);
+        self.tail.store(tail.wrapping_add(1), Release);
+        A::fence();
+        // If it had taken all that came before this one, that may have been its last look.
+        self.head.load(Relaxed) == tail
+    }
+    /// See [`Ring::pop`].
+    pub fn pop(&self) -> Result<Option<u32>, BadSlot> {
+        let head = self.head.load(Relaxed);
+        let waiting = || self.tail.load(Acquire).wrapping_sub(head);
+        let mut n = waiting();
+        if n == 0 {
+            // The head was written when the last one was taken. A sender who missed that is seen now.
+            A::fence();
+            n = waiting();
+        }
+        if n == 0 {
+            return Ok(None);
+        }
+        if index(n.into()) > self.places.len() {
+            return Err(BadSlot);
+        }
+        let number = self.place(head).load(Relaxed);
+        // It says that we have looked, and not that the place is free. Nobody writes there before this
+        // number has come back through the other ring, and that is what orders the two.
+        self.head.store(head.wrapping_add(1), Relaxed);
+        if index(number.into()) < self.places.len() {
+            Ok(Some(number))
+        } else {
+            Err(BadSlot)
+        }
+    }
+    fn place(&self, count: u32) -> &A {
+        let places = self.places.len();
+        check(
+            places.is_power_of_two(),
+            "a ring's places are a power of two",
+        );
+        let place = index(count.into()) & places.wrapping_sub(1);
+        must(self.places.get(place), "a place outside its ring")
+    }
+}
+
+/// Slot numbers on their way from one side to the other. It has a place for every slot and a slot
+/// is in one ring at most, so it can't overflow.
+#[repr(C, align(128))]
+pub struct Ring {
+    /// Written by the sender.
+    tail: AtomicU32,
+    _pad: [AtomicU32; 31],
+    /// Written by the receiver.
+    head: AtomicU32,
+    _pad2: [AtomicU32; 31],
+    slots: [AtomicU32; SLOTS],
+}
+impl Ring {
+    fn ends(&self) -> Ends<'_, AtomicU32> {
+        Ends {
+            tail: &self.tail,
+            head: &self.head,
+            places: &self.slots,
+        }
+    }
+    /// One sender at a time. True if the other side may have stopped looking, and must be told.
+    ///
+    /// Whoever pops the number sees everything that was written before this, the slot above all.
+    #[must_use]
+    pub fn push(&self, slot: SlotId) -> bool {
+        self.ends().push(slot.0)
+    }
+    /// One receiver at a time. After `None`, the next `push` returns true. What it returns is always
+    /// below [`SLOTS`].
+    ///
+    /// It fails if the other side claims to have sent more than there are slots, or a slot that isn't
+    /// there. But both numbers lie in the guest's memory, and a captured kernel can move them while the
+    /// host pops. So it can send a slot that is out already, and it can go on for ever. Whoever loops over
+    /// this for the host keeps track of the slots, and takes at most [`SLOTS`] for one doorbell.
+    pub fn pop(&self) -> Result<Option<SlotId>, BadSlot> {
+        Ok(self.ends().pop()?.map(SlotId))
+    }
+}
+
+const _: () = {
+    laid_out(offset_of!(Ring, tail) == 0 && offset_of!(Ring, head) == 128);
+    laid_out(offset_of!(Ring, slots) == 256 && size_of::<Ring>() == 256 + SLOTS * 4);
+};

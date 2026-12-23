@@ -253,6 +253,7 @@ mod imp {
             READERS_READY.fetch_add(1, AcqRel);
             let mut my_reads = 0u64;
             while STORM_STOP.load(Acquire) == 0 {
+                cx.follow_first();
                 let i = cx.chance.below(SPACES as u64) as usize;
                 let page = cx.chance.below(PAGES);
                 spaces[i].activate();
@@ -441,8 +442,8 @@ mod imp {
                 unsafe { A::window(old).cast::<AtomicU64>().as_ref() }.store(POISON, Release);
                 pte.store(Pte::encode(Entry::Page(new, RO)), Release);
                 MASKED_POISONED.store(round + 1, Release);
+                cx.record_done(round + 1);
             }
-            cx.record_done(rounds);
         } else if cx.cpu == CpuId(1) {
             let space = loop {
                 let addr = MASKED_SPACE.load(Acquire);
