@@ -484,17 +484,20 @@ fn a_question_for_a_command_that_is_dropped_stops_the_kernel() {
 fn no_stream_left_is_no_memory() {
     /// As many as the slots will do for.
     const STREAMS: usize = (carrick_wire::SLOTS - 2) / 3;
+    /// Each time that the kernel has nothing to do, it looks at every stream there is. With some programs side by side
+    /// that comes less often. With many it looks at all of those, too.
+    const AT_ONCE: usize = 10;
     alone("no_stream_left_is_no_memory", || {
         // Here nearly every stream has one page. With 64 KiB for each, the memory would come to an end first.
-        let mut host = in_pieces::<{ 128 << 20 }>(2);
+        let mut host = in_pieces::<{ 64 << 20 }>(2);
         let code = code(&[LEAVE]);
         let mut closes = Vec::new();
-        let run = |host: &mut Host, closes: &mut Vec<Asked>| {
-            launch(host, 1, [1, 2, 3], &code);
-            let mut last = None;
+        let run = |host: &mut Host, closes: &mut Vec<Asked>, programs: usize| {
+            (1..=programs as u32).for_each(|job| launch(host, job, [1, 2, 3], &code));
+            let mut last = BTreeMap::new();
             while let Some(asked) = host.next_request() {
-                if let Request::Report { news, .. } = asked.request {
-                    last = Some(news)
+                if let Request::Report { job, news, .. } = asked.request {
+                    last.insert(job.0, news);
                 }
                 if let Request::Close { .. } = asked.request {
                     closes.push(asked)
@@ -502,18 +505,23 @@ fn no_stream_left_is_no_memory() {
                     host.answer(asked, DONE)
                 }
             }
-            last
+            last.into_values().collect::<Vec<_>>()
         };
-        for _ in 0..STREAMS / 3 {
-            assert_eq!(run(&mut host, &mut closes), Some(EXITED));
+        const { assert!((STREAMS / 3).is_multiple_of(AT_ONCE)) }
+        for _ in 0..STREAMS / 3 / AT_ONCE {
+            assert_eq!(run(&mut host, &mut closes, AT_ONCE), [EXITED; AT_ONCE]);
         }
         assert_eq!(closes.len(), STREAMS / 3 * 3);
-        let none = Some(News::NotStarted(StartError::NoMemory));
-        assert_eq!(run(&mut host, &mut closes), none, "without a stream left");
+        let none = News::NotStarted(StartError::NoMemory);
+        assert_eq!(
+            run(&mut host, &mut closes, 1),
+            [none],
+            "without a stream left"
+        );
         for close in closes.drain(..) {
             host.answer(close, DONE)
         }
-        assert_eq!(run(&mut host, &mut closes), Some(EXITED), "they are back");
+        assert_eq!(run(&mut host, &mut closes, 1), [EXITED], "they are back");
         for close in closes.drain(..) {
             host.answer(close, DONE)
         }
