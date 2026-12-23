@@ -9,6 +9,7 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+carrick = { path = "crates/carrick" }
 carrick-arch = { path = "crates/carrick-arch" }
 carrick-bare = { path = "crates/carrick-bare" }
 carrick-cpu-arm64 = { path = "crates/carrick-cpu-arm64" }

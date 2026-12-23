@@ -16,7 +16,10 @@ use std::{
     io,
     num::{NonZeroU32, NonZeroU64},
     ptr::{NonNull, null},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{Ordering::SeqCst, fence},
+    },
 };
 
 pub struct Kvm {
@@ -164,6 +167,8 @@ impl Backend for Kvm {
             data: x86::HOST_VECTOR.into(),
             ..Default::default()
         };
+        // KVM's documentation doesn't say what the CPU then sees of our writes, so we don't rely on it.
+        fence(SeqCst);
         // KVM refuses with EPERM while that CPU's APIC is still off, and nobody is asleep there yet.
         // The kernel turns it on first, and then looks once for what the host has left.
         let sent = self.vm.signal_msi(message);

@@ -15,6 +15,11 @@ name = "guest"
 path = "guest/main.rs"
 test = false
 
+[[bin]]
+name = "peer"
+path = "guest/peer.rs"
+test = false
+
 [dependencies]
 carrick-arch.workspace = true
 carrick-wire.workspace = true

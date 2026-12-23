@@ -45,11 +45,15 @@ pub trait Backend: Sized + Send + Sync + 'static {
     /// Wakes the CPU if it is idle. Several may merge. An interrupt sent before the guest turns its
     /// interrupt controller on (not only before a CPU's first run) is dropped.
     ///
+    /// Once it has come, the CPU sees everything that was done before this call, and before each call that
+    /// merged into it.
+    ///
     /// # Panics
     /// Panics before touching anything if `cpu` is not a CPU of this machine.
     fn interrupt(&self, cpu: CpuId);
     /// The current or next `run` returns `Kicked`. If a kick is pending at entry, it returns
-    /// before any guest instruction. Several may merge, and none is lost.
+    /// before any guest instruction. Several may merge, and none is lost: whoever gets `Kicked` sees what
+    /// was done before each of them.
     ///
     /// # Panics
     /// Panics before touching anything if `cpu` is not a CPU of this machine.

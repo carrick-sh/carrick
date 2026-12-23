@@ -1,0 +1,443 @@
+//! What the embedder and the kernel want from each other: programs, their output, and an end.
+//!
+//! One lock for all of it, and one condition for whoever waits. Nobody does anything slow under it.
+use crate::{
+    Error, LaunchSpec, Stdio,
+    link::{Bad, GuestBuf, ReplyTo},
+    lock,
+};
+use carrick_machine::{CpuError, CpuId, Crash, RegisterFile, Wreck};
+use carrick_wire::{
+    Command, End, HostError, JobId, News, Offer, PersonalityName, Reply, StartError, StreamId,
+    Verb, bytes_of,
+};
+use std::{
+    collections::BTreeMap,
+    io,
+    mem::{replace, take},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+/// Everything that has been asked for, and what became of it.
+pub(crate) struct Board {
+    now: Mutex<Now>,
+    changed: Condvar,
+}
+struct Now {
+    /// The kernel's [`NextCommand`](carrick_wire::Request::NextCommand). It keeps one out all the time.
+    asking: Option<(GuestBuf, ReplyTo)>,
+    /// By their number. A program stays until it is over and its [`Running`](crate::Running) has gone.
+    jobs: BTreeMap<u32, Job>,
+    last_job: u32,
+    /// By their number, until the kernel opens them, or until their program is over.
+    offers: BTreeMap<u32, Sink>,
+    last_offer: u32,
+    /// By the number that the kernel gave them.
+    streams: BTreeMap<u32, Sink>,
+
+    /// Nobody starts a program any more.
+    stopping: bool,
+    /// Each CPU leaves as soon as it is kicked.
+    leaving: bool,
+    /// What went wrong first.
+    fault: Option<String>,
+    registers: Vec<(CpuId, RegisterFile)>,
+    /// How many CPUs' threads are still there.
+    here: u32,
+    over: Option<Over>,
+
+    doorbells: u64,
+    stops: u64,
+}
+/// Why there is no machine any more.
+enum Over {
+    Stopped,
+    /// One of its CPUs couldn't be made, so none ever ran.
+    NoCpu(CpuId, io::Error),
+    Wreck(Arc<Wreck>),
+}
+impl Over {
+    fn error(&self) -> Error {
+        match self {
+            Over::Stopped => Error::Stopped,
+            Over::NoCpu(cpu, why) => {
+                let words = format!("CPU {} couldn't be made: {why}", cpu.0);
+                Error::Host(io::Error::new(why.kind(), words))
+            }
+            Over::Wreck(wreck) => Error::Kernel(wreck.clone()),
+        }
+    }
+}
+struct Job {
+    state: State,
+    /// Its standard output and error, as far as they are captured.
+    kept: [Vec<u8>; 2],
+    /// Somebody can still ask for them.
+    wanted: bool,
+}
+#[derive(Clone, Copy, Debug)]
+enum State {
+    Launched,
+    Loaded,
+    NotStarted(StartError),
+    Ended(End),
+}
+impl State {
+    fn is_over(self) -> bool {
+        match self {
+            State::Launched | State::Loaded => false,
+            State::NotStarted(_) | State::Ended(_) => true,
+        }
+    }
+}
+/// Whose output, and which.
+#[derive(Clone, Copy)]
+struct Sink {
+    job: JobId,
+    which: usize,
+}
+
+const TAKEN: Reply = Reply {
+    count: 0,
+    error: None,
+};
+fn refused(why: HostError) -> Reply {
+    Reply {
+        count: 0,
+        error: Some(why),
+    }
+}
+
+impl Board {
+    pub fn new(cpus: u32) -> Board {
+        Board {
+            now: Mutex::new(Now {
+                asking: None,
+                jobs: BTreeMap::new(),
+                last_job: 0,
+                offers: BTreeMap::new(),
+                last_offer: 0,
+                streams: BTreeMap::new(),
+                stopping: false,
+                leaving: false,
+                fault: None,
+                registers: Vec::new(),
+                here: cpus,
+                over: None,
+                doorbells: 0,
+                stops: 0,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+    fn now(&self) -> MutexGuard<'_, Now> {
+        lock(&self.now)
+    }
+    /// Until `ready` has an answer, or there's no machine to wait for.
+    fn wait<T>(&self, mut ready: impl FnMut(&mut Now) -> Option<T>) -> Result<T, Error> {
+        let mut now = self.now();
+        loop {
+            if let Some(answer) = ready(&mut now) {
+                return Ok(answer);
+            }
+            if let Some(over) = &now.over {
+                return Err(over.error());
+            }
+            let again = self.changed.wait(now);
+            now = again.unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// The embedder's side.
+impl Board {
+    /// The kernel is up when it asks for its first command.
+    pub fn is_up(&self) -> Result<(), Error> {
+        self.wait(|now| now.asking.is_some().then_some(()))
+    }
+    /// It waits for the kernel to ask, which it does again as soon as it has read a command.
+    pub fn launch(&self, spec: &LaunchSpec) -> Result<JobId, Error> {
+        self.wait(|now| {
+            if now.stopping {
+                return Some(Err(Error::Stopped));
+            }
+            let (into, reply) = now.asking.take()?;
+            Some(match now.launch(spec, &into) {
+                Ok((job, count)) => {
+                    reply.send(Reply { count, error: None });
+                    Ok(job)
+                }
+                Err(why) => {
+                    now.asking = Some((into, reply));
+                    Err(why)
+                }
+            })
+        })?
+    }
+    pub fn loaded(&self, job: JobId) -> Result<(), Error> {
+        self.wait(|now| match now.jobs.get(&job.0)?.state {
+            State::Launched => None,
+            State::NotStarted(why) => Some(Err(Error::NotStarted(why))),
+            State::Loaded | State::Ended(_) => Some(Ok(())),
+        })?
+    }
+    pub fn ended(&self, job: JobId) -> Result<End, Error> {
+        self.wait(|now| match now.jobs.get(&job.0)?.state {
+            State::Launched | State::Loaded => None,
+            State::NotStarted(why) => Some(Err(Error::NotStarted(why))),
+            State::Ended(end) => Some(Ok(end)),
+        })?
+    }
+    pub fn take_output(&self, job: JobId) -> [Vec<u8>; 2] {
+        let mut now = self.now();
+        let job = now.jobs.get_mut(&job.0);
+        job.map(|job| take(&mut job.kept)).unwrap_or_default()
+    }
+    /// Nobody will ask for this one again.
+    pub fn forget(&self, job: JobId) {
+        let mut now = self.now();
+        if let Some(it) = now.jobs.get_mut(&job.0) {
+            it.wanted = false;
+            it.kept = Default::default();
+            now.clear(job);
+        }
+    }
+    /// Programs may go on for `grace`. Then the kernel ends them, and halts.
+    pub fn stop(&self, grace: Duration) -> Result<(), Error> {
+        let mut now = self.now();
+        if let Some(over) = &now.over {
+            return Err(over.error());
+        }
+        if replace(&mut now.stopping, true) {
+            return Err(Error::Stopped);
+        }
+        // Whoever waits to start a program hears of it.
+        self.changed.notify_all();
+        drop(self.changed.wait_timeout_while(now, grace, |now| {
+            now.over.is_none() && now.jobs.values().any(|job| !job.state.is_over())
+        }));
+        let (into, reply) = self.wait(|now| now.asking.take())?;
+        let stop = Command {
+            verb: Verb::Stop as u32,
+            job: JobId(0),
+            personality: PersonalityName::new(""),
+            stdio: [Offer::NONE; 3],
+            payload: 0,
+        };
+        // `wants_command` has made sure that there is room.
+        if let Some(count) = into.fill([bytes_of(&stop), &[]]) {
+            reply.send(Reply { count, error: None });
+        }
+        match self.wait(|_| None::<()>) {
+            Ok(()) | Err(Error::Stopped) => Ok(()),
+            Err(why) => Err(why),
+        }
+    }
+    /// Without asking the kernel. Each CPU leaves when it is kicked.
+    pub fn leave(&self) {
+        let mut now = self.now();
+        now.stopping = true;
+        now.leaving = true;
+        self.changed.notify_all();
+    }
+    /// How often a CPU rang, and how often one came back from running the guest.
+    pub fn doorbells_and_stops(&self) -> (u64, u64) {
+        let now = self.now();
+        (now.doorbells, now.stops)
+    }
+}
+impl Now {
+    /// Writes the command, and says how long it is. If it fails, the kernel has heard nothing.
+    fn launch(&mut self, spec: &LaunchSpec, into: &GuestBuf) -> Result<(JobId, u64), Error> {
+        let next = |last: &mut u32| -> Result<u32, Error> {
+            let all_used = || Error::Host(io::Error::other("this machine has started too much"));
+            *last = last.checked_add(1).ok_or_else(all_used)?;
+            Ok(*last)
+        };
+        let job = JobId(next(&mut self.last_job)?);
+        let mut captured = |which, how: &Stdio| -> Result<Offer, Error> {
+            match how {
+                Stdio::Null => Ok(Offer::NONE),
+                Stdio::Captured => {
+                    let offer = Offer(next(&mut self.last_offer)?);
+                    self.offers.insert(offer.0, Sink { job, which });
+                    Ok(offer)
+                }
+            }
+        };
+        let command = Command {
+            verb: Verb::Launch as u32,
+            job,
+            personality: spec.personality,
+            // Nobody can lend a standard input yet.
+            stdio: [
+                Offer::NONE,
+                captured(0, &spec.stdout)?,
+                captured(1, &spec.stderr)?,
+            ],
+            // One that is longer than this doesn't fit anyway.
+            payload: u32::try_from(spec.payload.len()).unwrap_or(u32::MAX),
+        };
+        let Some(len) = into.fill([bytes_of(&command), &spec.payload]) else {
+            self.offers.retain(|_, sink| sink.job != job);
+            let most = (into.len() as usize).saturating_sub(size_of::<Command>());
+            return Err(Error::TooBig { most });
+        };
+        let new = Job {
+            state: State::Launched,
+            kept: Default::default(),
+            wanted: true,
+        };
+        self.jobs.insert(job.0, new);
+        Ok((job, len))
+    }
+    /// Lets go of whatever nobody needs of a program that is over.
+    fn clear(&mut self, job: JobId) {
+        let Some(it) = self.jobs.get(&job.0).filter(|it| it.state.is_over()) else {
+            return;
+        };
+        if !it.wanted {
+            self.jobs.remove(&job.0);
+        }
+        self.offers.retain(|_, sink| sink.job != job);
+    }
+}
+
+/// The kernel's side. An error is what no correct kernel does, in words that follow "the kernel".
+impl Board {
+    pub fn wants_command(&self, into: GuestBuf, reply: ReplyTo) -> Result<(), Bad> {
+        let mut now = self.now();
+        let why = if now.asking.is_some() {
+            "asks for two commands at once"
+        } else if (into.len() as usize) < size_of::<Command>() {
+            "asks for a command, and has no room for one"
+        } else {
+            now.asking = Some((into, reply));
+            self.changed.notify_all();
+            return Ok(());
+        };
+        Err(Bad {
+            why: why.into(),
+            reply: Some(reply),
+        })
+    }
+    pub fn open(&self, stream: StreamId, offer: Offer) -> Result<Reply, String> {
+        let mut now = self.now();
+        if now.streams.contains_key(&stream.0) {
+            return Err(format!("opens stream {}, which is open already", stream.0));
+        }
+        let Some(sink) = now.offers.remove(&offer.0) else {
+            return Err(format!("opens {}, which nobody offers", offer.0));
+        };
+        now.streams.insert(stream.0, sink);
+        Ok(TAKEN)
+    }
+    pub fn close(&self, stream: StreamId) -> Result<Reply, String> {
+        let closed = self.now().streams.remove(&stream.0);
+        closed.map(|_| TAKEN).ok_or_else(|| not_open(stream))
+    }
+    /// Nobody can lend a stream that has anything to read yet.
+    pub fn recv(&self, stream: StreamId) -> Result<Reply, String> {
+        if self.now().streams.contains_key(&stream.0) {
+            Ok(refused(HostError::Unsupported))
+        } else {
+            Err(not_open(stream))
+        }
+    }
+    pub fn send(&self, stream: StreamId, from: &GuestBuf) -> Result<Reply, String> {
+        let mut now = self.now();
+        let sink = now.streams.get(&stream.0).copied();
+        let sink = sink.ok_or_else(|| not_open(stream))?;
+        let job = now.jobs.get_mut(&sink.job.0).filter(|job| job.wanted);
+        let Some(kept) = job.and_then(|job| job.kept.get_mut(sink.which)) else {
+            // Its other end was the `Running`, and that has gone.
+            return Ok(refused(HostError::Closed));
+        };
+        Ok(match from.append_to(kept) {
+            Ok(()) => Reply {
+                count: from.len().into(),
+                error: None,
+            },
+            Err(_) => refused(HostError::Failed),
+        })
+    }
+    pub fn report(&self, job: JobId, news: News) -> Result<Reply, String> {
+        let mut now = self.now();
+        let Some(it) = now.jobs.get_mut(&job.0) else {
+            return Err(format!("reports on job {}, which nobody started", job.0));
+        };
+        it.state = match (it.state, news) {
+            (State::Launched, News::Loaded) => State::Loaded,
+            (State::Launched, News::NotStarted(why)) => State::NotStarted(why),
+            (State::Loaded, News::Ended(end)) => State::Ended(end),
+            (before, news) => {
+                return Err(format!(
+                    "reports {news:?} on job {}, which is {before:?}",
+                    job.0
+                ));
+            }
+        };
+        now.clear(job);
+        self.changed.notify_all();
+        Ok(TAKEN)
+    }
+}
+fn not_open(stream: StreamId) -> String {
+    format!("uses stream {}, which isn't open", stream.0)
+}
+
+/// What the CPUs' threads say.
+impl Board {
+    pub fn count_doorbell(&self) {
+        let mut now = self.now();
+        now.doorbells = now.doorbells.saturating_add(1);
+    }
+    pub fn is_stopping(&self) -> bool {
+        self.now().stopping
+    }
+    pub fn is_leaving(&self) -> bool {
+        self.now().leaving
+    }
+    pub fn has_failed(&self) -> bool {
+        self.now().fault.is_some()
+    }
+    /// The first one counts, and the others follow from it.
+    pub fn note_fault(&self, why: String) {
+        let mut now = self.now();
+        now.leaving = true;
+        now.fault.get_or_insert(why);
+    }
+    pub fn keep_registers(&self, cpu: CpuId, all: RegisterFile) {
+        self.now().registers.push((cpu, all));
+    }
+    /// True if others are still there.
+    pub fn one_has_left(&self) -> bool {
+        let mut now = self.now();
+        now.here = now.here.saturating_sub(1);
+        now.here > 0
+    }
+    /// All have left. Whoever waits for anything hears of it.
+    pub fn end(&self, no_cpu: Option<(CpuId, CpuError)>, crashes: Vec<Crash>) {
+        let mut now = self.now();
+        let registers = take(&mut now.registers);
+        let wreck = |why| {
+            Over::Wreck(Arc::new(Wreck {
+                why,
+                crashes,
+                registers,
+            }))
+        };
+        now.over = Some(match (now.fault.take(), no_cpu) {
+            (Some(why), _) => wreck(why),
+            (None, Some((cpu, CpuError(why)))) => Over::NoCpu(cpu, why),
+            (None, None) if now.stopping => Over::Stopped,
+            (None, None) => wreck("every CPU has left, and nobody said why".into()),
+        });
+        let asking = now.asking.take();
+        drop(now);
+        self.changed.notify_all();
+        // It answers, and there is nobody left to hear it.
+        drop(asking);
+    }
+}

@@ -42,6 +42,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "carrick"
+version = "0.0.0"
+dependencies = [
+ "carrick-bare",
+ "carrick-hvf",
+ "carrick-kvm",
+ "carrick-machine",
+ "carrick-wire",
+ "libc",
+]
+
+[[package]]
 name = "carrick-arch"
 version = "0.0.0"
 dependencies = [

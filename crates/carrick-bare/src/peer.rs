@@ -1,0 +1,54 @@
+//! What `peer` does, for both sides. It is a guest with no will of its own, so a test can send the host
+//! anything as data, and most of all what no kernel would.
+use carrick_wire::{BootRecord, Gpa, PersonalityName};
+
+carrick_wire::record! {
+    /// One thing to do. A launch's payload is a list of them.
+    ///
+    /// CPU 0 begins. When the list ends, `peer` asks for the next command.
+    pub struct Step {
+        /// One of the constants below.
+        pub what: u32,
+        pub n: u32,
+        pub bytes: [u8; 128],
+    }
+}
+impl Step {
+    /// From here on, CPU `n` goes on. It has seen everything that was done before.
+    pub const ON: u32 = 1;
+    /// The bytes go into slot `n` as they are.
+    pub const WRITE: u32 = 2;
+    /// The number `n` goes into this CPU's outbox, and nobody hears of it yet.
+    pub const PUSH: u32 = 3;
+    /// This CPU's outbox says that `n` more were sent, and nobody has written them.
+    pub const CLAIM: u32 = 4;
+    /// The bytes go to [`data`], `n` bytes in.
+    pub const PUT: u32 = 5;
+    /// Rings the doorbell, once.
+    pub const RING: u32 = 6;
+    /// Sleeps until `n` more replies have come to this CPU. More than that is a mistake of the host.
+    pub const WAIT: u32 = 7;
+    /// The last reply to slot `n` must be this: a count of 64 bits, and an error of 32.
+    pub const EXPECT: u32 = 8;
+    /// This CPU halts with `n`.
+    pub const HALT: u32 = 9;
+    /// This CPU panics, with the bytes for a text.
+    pub const PANIC: u32 = 10;
+}
+
+pub const PERSONALITY: PersonalityName = PersonalityName::new("peer");
+/// The slot in which it asks for commands.
+pub const COMMANDS: u32 = 0;
+/// How long a command can be, with its payload.
+pub const COMMAND_LEN: u32 = 1 << 20;
+const DATA_LEN: u64 = 1 << 20;
+
+/// Memory that nothing else uses, for whatever a request is about. It is at the end of RAM.
+pub const fn data(ram_end: u64) -> Gpa {
+    Gpa(ram_end - DATA_LEN)
+}
+/// Where commands arrive.
+pub const fn commands(record: &BootRecord) -> Gpa {
+    let ram_end = record.ram_base + record.ram_len;
+    Gpa(data(ram_end).0 - COMMAND_LEN as u64)
+}

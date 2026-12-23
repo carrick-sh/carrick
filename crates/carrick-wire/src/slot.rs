@@ -236,6 +236,8 @@ pub struct CpuRings {
 // SAFETY: every field is an atomic, down to the last one, and the assertions below leave no room for
 // padding.
 unsafe impl Atomics for SlotTable {}
+// SAFETY: as above.
+unsafe impl Atomics for Slot {}
 const _: () = {
     laid_out(size_of::<Slot>() == 128);
     laid_out(offset_of!(Slot, op) == 0 && offset_of!(Slot, stream) == 4);

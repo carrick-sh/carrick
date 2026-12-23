@@ -6,7 +6,15 @@ use carrick_machine::{
     Images, Kick, Machine, MapError, RAM_BASE, Seat, VmConfig, most_ram,
 };
 use carrick_wire::{MAX_CPUS, arm64};
-use std::{io, num::NonZeroU64, ptr::NonNull, sync::Arc};
+use std::{
+    io,
+    num::NonZeroU64,
+    ptr::NonNull,
+    sync::{
+        Arc,
+        atomic::{Ordering::SeqCst, fence},
+    },
+};
 
 pub struct Hvf {
     /// The first to go, so that nothing in the guest can reach the memory while it is given back.
@@ -79,6 +87,8 @@ impl Backend for Hvf {
     fn interrupt(&self, cpu: CpuId) {
         self.kick_of(cpu); // there is one
         let line = HOST_INTERRUPT.saturating_add(cpu.0);
+        // Apple's text about this call doesn't say what the CPU then sees of our writes.
+        fence(SeqCst);
         // SAFETY: any thread may call it. An interrupt sent before the guest enables its
         // controller is dropped (measured 0 taken on M4, matching `Backend::interrupt`).
         let raised = check(unsafe { hv_gic_set_spi(line, true) });
