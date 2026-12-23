@@ -960,11 +960,15 @@ struct Home<A: Arch> { ready: AtomicU32, /* then, each written once: memory, loc
 | Row | Planted |
 |---|---|
 | `a_kill_ends_a_program`, wherever it is: it waits for the token, it computes and never calls, it waits while it loads, or it hasn't begun | `KillTellsNobody`, `NudgeWakesNobody` |
-| `a_kill_finds_a_thread_that_moves`. Three programs pass a token on two CPUs, and die at a moment that is another one each time | – |
+| `a_kill_finds_a_program_at_its_new_cpu`. It sleeps on our CPU. We wake it and stay awake, so it goes on at the other one, and computes there. Each round is such a meeting: if it slept elsewhere, the round begins again | `OnlyItsFirstCpuIsKnown` |
+| `a_call_ends_its_own_program`: a call has an object wait for a time, and that one ends the program, on the way back or while it computes. Its own CPU does that, so nobody sends an interrupt | `LooksBeforeItDrains` |
+| `killed_programs_leave_the_token`. Three programs pass a token on two CPUs, and die at a moment that is another one each time. Two more then pass it on. They call all the time, so they need no interrupt | – |
 | `the_first_to_end_a_process_wins`: a kill, a second one with another reason, and the program's own exit with 7 | `TheSecondEndWins` |
 | `an_alert_reaches_a_program` that never calls. And a kill comes while its role is busy with one | `EntersWithoutLookingAgain` |
 
-*In loom, in `carrick-sync`:* `user_mode_on_another_cpu`. A thread goes on at another CPU, and is killed meanwhile. *Planted:* `NudgeWithoutFence`, `MovesWithoutFence`.
+*In loom, in `carrick-sync`:* `user_mode_on_another_cpu`. A thread goes on at another CPU, and is killed meanwhile. *Planted:* `MovesWithoutFence`. And `user_mode_on_its_first_turn`, for a thread that has never slept. *Planted:* both that one and `NudgeWithoutFence`. **Only the second scenario needs the fence in `nudge`.** A thread that wakes writes to its own word, so whoever kills it after that sees its new CPU anyway. The model's interrupt carries what `Arch::wake` promises. While it carried nothing, the fence was missed for a reason that no real CPU has.
+
+**After a time has been set, `try_again` tries as long as ever.** The alarm that has to be set again is no reason to go to sleep. `a_call_sets_a_time` asks right after it has set one. *Planted:* `EarlierTimeEndsTheTries`.
 
 *Later:* `narrow`, `commit_space`, `reopen` and `OldSpace`: slice 3, with exec. Alarms that end a slice, `Loan` and `Exiting::put`: slice 4. `breathe`: slice 2.
 
