@@ -1042,3 +1042,39 @@ fn a_mistake_in_the_wrong_lane_is_named() {
     assert_eq!(report.slow_alone, [("v::Slow", slow)]);
     assert_eq!(report.hardly_waited, [("w::Quick", quick)]);
 }
+
+/// Two tests notice it, and only one of them has to wait for that.
+#[test]
+fn a_mistake_waits_if_one_of_its_tests_does() {
+    let all = [planted(
+        "w::Both",
+        &[
+            Witness {
+                test: "p waits",
+                says: SAYS,
+            },
+            Witness {
+                test: "p sees_it_at_once",
+                says: SAYS,
+            },
+        ],
+    )];
+    let run = |test: &str, plant: Option<&str>| Ran {
+        how: plant.map_or(How::Passed, |_| How::Failed),
+        said: plant.map_or("", |_| SAYS).to_owned(),
+        took: if test == "p waits" {
+            WAITS
+        } else {
+            Duration::ZERO
+        },
+    };
+    let schedule = Schedule {
+        cpu: "x86_64",
+        workers: 2,
+        is_vm: &|_| true,
+        wait_cores: &|_| Some(1),
+    };
+    let report = check_scheduled(&all, &schedule, &run);
+    assert_eq!(report.noticed, ["w::Both"]);
+    assert_eq!(report.hardly_waited, []);
+}

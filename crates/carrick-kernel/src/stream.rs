@@ -56,8 +56,11 @@ impl<S: Sys> Stream<S> {
             sending: Node::new(),
             receiving: Node::new(),
         };
-        let channel = Ref::new(at, &kernel.channels, channel)
-            .inspect_err(|_| requests.give_stream(at, id))?;
+        let channel = Ref::new(at, &kernel.channels, channel).inspect_err(|_| {
+            if !wrong!(IdLeaksOnFailure) {
+                requests.give_stream(at, id)
+            }
+        })?;
         let stream = Stream {
             channel: channel.clone(),
         };
@@ -99,6 +102,9 @@ impl<S: Sys> Stream<S> {
         // to it, and until `wrote`, nobody else writes there.
         let into = unsafe { Racy::new(seen::<S::A>(room.at.0), len) };
         let copied = from.get(at, me, &into);
+        if wrong!(KilledWriterKeepsTheRoom) {
+            me.word().alive().map_err(Ended::Killed)?
+        }
         let n = before - from.left();
         out.with(at, |out, _| out.wrote(n));
         match copied {
