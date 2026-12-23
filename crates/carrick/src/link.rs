@@ -275,22 +275,32 @@ impl Wire {
         if !wrong!(AnswerAfterPush) {
             self.slot(slot).answer(reply);
         }
+        let give_back = || {
+            let was_out = self.is_out(slot).swap(false, Relaxed);
+            debug_assert!(was_out, "{slot:?} gets an answer, and it isn't out");
+        };
         // Before the number goes out, because the kernel may use the slot again at once.
-        let was_out = self.is_out(slot).swap(false, Relaxed);
-        debug_assert!(was_out, "{slot:?} gets an answer, and it isn't out");
+        if !wrong!(SlotGivenBackLate) {
+            give_back()
+        }
         let asleep = {
             let _one = (!wrong!(TwoSendersNoLock)).then(|| lock(self.sender(cpu)));
             self.rings(cpu).replies.push(slot)
         };
+        if wrong!(SlotGivenBackLate) {
+            let_the_kernel_look();
+            give_back()
+        }
         if asleep && !wrong!(ReplyDoesntInterrupt) {
+            let cpu = if wrong!(ReplyWakesTheFirst) {
+                CpuId(0)
+            } else {
+                cpu
+            };
             self.with_vm(|vm| vm.interrupt(cpu));
         }
         if wrong!(AnswerAfterPush) {
-            // Time enough for the kernel to look.
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_millis(1) {
-                hint::spin_loop();
-            }
+            let_the_kernel_look();
             self.slot(slot).answer(reply);
         }
     }
@@ -343,6 +353,14 @@ impl Wire {
     fn sender(&self, cpu: CpuId) -> &Mutex<()> {
         let sender = self.senders.get(index(cpu.0.into()));
         sender.expect("a CPU of this machine")
+    }
+}
+
+/// Under a mistake that lasts only a moment.
+fn let_the_kernel_look() {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1) {
+        hint::spin_loop();
     }
 }
 
@@ -419,7 +437,15 @@ impl GuestBuf {
 mod tests {
     use super::*;
     use carrick_machine::RAM_BASE;
-    use std::{array, sync::Barrier, thread};
+    use std::{
+        array,
+        sync::{
+            Barrier,
+            atomic::{AtomicU32, Ordering::SeqCst},
+            mpsc::{self, TryRecvError},
+        },
+        thread,
+    };
 
     /// Its machine has gone already, so nobody is interrupted.
     fn wire() -> Arc<Wire> {
@@ -502,5 +528,64 @@ mod tests {
             odd.is_empty() && missing == 0,
             "not every answer comes once and whole: {odd:?}, and {missing} are missing"
         );
+    }
+
+    /// Whoever waits here mostly waits for less than it takes to fall asleep and wake again.
+    fn until<R>(mut there: impl FnMut() -> Option<R>) -> R {
+        for turn in 1_u32.. {
+            if let Some(there) = there() {
+                return there;
+            }
+            hint::spin_loop();
+            // On a busy machine, the one that this waits for might not run.
+            if turn.is_multiple_of(1_000) {
+                thread::yield_now()
+            }
+        }
+        unreachable!()
+    }
+    /// A quick kernel sends a slot again as soon as it has the answer's number. Then the thread that answers isn't
+    /// done with it yet, and that has to happen 1,000 times.
+    #[test]
+    fn a_slot_may_come_again_at_once() {
+        const TIMES: u32 = 1_000;
+        /// Far longer than it takes.
+        const LIMIT: Duration = Duration::from_secs(20);
+        carrick_bare::alone(LIMIT, || {
+            let (wire, cpu, slot) = (wire(), CpuId(0), SlotId(0));
+            wire.is_out(slot).store(false, SeqCst);
+            let ask = || wire.take(cpu, slot).map_err(|bad| bad.why).unwrap();
+            let (asked, to_answer) = mpsc::channel::<ReplyTo>();
+            let done = &AtomicU32::new(0);
+            thread::scope(|all| {
+                all.spawn(move || {
+                    let next = || match to_answer.try_recv() {
+                        Err(TryRecvError::Empty) => None,
+                        next => Some(next.ok()),
+                    };
+                    for n in 1.. {
+                        let Some(reply) = until(next) else { return };
+                        reply.send(Reply {
+                            count: 1,
+                            error: None,
+                        });
+                        done.store(n, SeqCst)
+                    }
+                });
+                // If this panics, the other one hears that nobody asks any more.
+                let asked = asked;
+                asked.send(ask()).unwrap();
+                let mut quick = 0;
+                for n in 1.. {
+                    until(|| wire.rings(cpu).replies.pop().unwrap());
+                    let again = ask();
+                    quick += u32::from(done.load(SeqCst) < n);
+                    if quick == TIMES {
+                        break;
+                    }
+                    asked.send(again).unwrap()
+                }
+            })
+        })
     }
 }

@@ -96,6 +96,10 @@ const TESTS: &[Test] = &[
         "x86_flush_waits_out_masked_section",
         x86_probes::flush_waits_out_masked_section,
     ),
+    (
+        "x86_a_flush_reaches_every_cpu",
+        x86_probes::flush_reaches_every_cpu,
+    ),
     ("x86_unknown_interrupt", x86_probes::unknown_interrupt),
     (
         "x86_unknown_interrupt_in_a_program",
