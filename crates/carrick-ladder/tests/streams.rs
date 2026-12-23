@@ -25,8 +25,8 @@ use std::{collections::BTreeMap, mem};
 /// Its standard input is a stream too, so a job that only looks after its first one also shows.
 #[test]
 fn the_exit_report_follows_the_output() {
-    /// The host takes 1000 bytes at a time, so the last byte comes alone.
-    const LAST: usize = 1001;
+    /// The host takes 1000 bytes at a time, and one output has 9001. So the last byte comes alone.
+    const LAST: usize = 9001 - 2 * PAGE;
     const FEW: usize = 100;
     alone("the_exit_report_follows_the_output", || {
         let mut host = boot(2);
@@ -201,7 +201,8 @@ fn a_stream_holds_as_much_as_a_pipe() {
     })
 }
 /// A kernel in which every second frame is somebody's for ever, so a stream gets one page. The only neighbours are where
-/// the list of all frames was: 64 KiB for each 32 MiB of RAM. The control thread needs as much in one piece.
+/// the list of all frames was: 64 KiB, and as much for each 32 MiB of RAM beyond the first. The control thread needs
+/// 64 KiB in one piece.
 fn in_pieces<const RAM: usize>(cpus: u32) -> Host {
     type S = Real<FakeCpu>;
     fn all_in_pieces<const RAM: usize>(
@@ -210,7 +211,7 @@ fn in_pieces<const RAM: usize>(cpus: u32) -> Host {
     ) -> Result<(), NoMemory> {
         let frames = &S::memory().frames;
         let mut all = Array::<_, S>::new();
-        all.reserve(at, RAM / PAGE)?;
+        all.reserve(at, (RAM / PAGE).max(8192))?;
         while let Ok(frame) = frames.take(at) {
             all.push(frame).ok().expect("no more than there are")
         }
@@ -239,7 +240,7 @@ fn in_pieces<const RAM: usize>(cpus: u32) -> Host {
 fn a_stream_in_memory_that_is_all_in_pieces() {
     alone("a_stream_in_memory_that_is_all_in_pieces", || {
         // The control thread takes the only neighbours, before it asks for a command.
-        let mut host = in_pieces::<{ 32 << 20 }>(2);
+        let mut host = in_pieces::<{ 12 << 20 }>(2);
         // Less than two pages. If the ring were longer than its buffer, they would end in the frame behind it, which
         // is nobody's.
         let again = Step::Repeat { back: 1, times: 7 };
@@ -266,10 +267,10 @@ fn a_stream_in_memory_that_is_all_in_pieces() {
 /// program copies its own.
 #[test]
 fn two_writers_keep_their_lines_whole() {
-    // More than a stream holds.
-    const LINES: u64 = 800;
+    // More than a stream holds, if that is one page.
+    const LINES: u64 = if cfg!(miri) { 50 } else { 400 };
     alone("two_writers_keep_their_lines_whole", || {
-        let mut host = boot(2);
+        let mut host = in_pieces::<{ 12 << 20 }>(2);
         let mut slow = Slow::new(1000);
         host.hold(WAIT);
         launch(&mut host, 1, [0, 1, 0], &writers(LINES, 2 * LINES));
