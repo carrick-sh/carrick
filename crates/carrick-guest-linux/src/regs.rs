@@ -1,0 +1,44 @@
+//! Where each CPU keeps a call and its answer: syscall(2), "Architecture calling conventions".
+use crate::Arg;
+use carrick_arch::UserRegs;
+use carrick_elf::Machine;
+use carrick_linux_abi::{Answer, Call};
+use core::ffi::CStr;
+
+pub trait LinuxRegs: UserRegs {
+    /// Whose programs run here.
+    const MACHINE: Machine;
+    /// What Linux calls this CPU, in `AT_PLATFORM` and in uname(2).
+    const PLATFORM: &'static CStr;
+    fn call(&self) -> (Call, [Arg; 6]);
+    fn answer(&mut self, a: Answer);
+}
+#[cfg(any(target_arch = "x86_64", not(target_os = "none")))]
+impl LinuxRegs for carrick_cpu_x86::Regs {
+    const MACHINE: Machine = Machine::X86_64;
+    const PLATFORM: &'static CStr = c"x86_64";
+    fn call(&self) -> (Call, [Arg; 6]) {
+        let args = [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9];
+        (
+            carrick_linux_abi::x86_64::call(self.rax),
+            args.map(Arg::new),
+        )
+    }
+    fn answer(&mut self, a: Answer) {
+        self.rax = a.register()
+    }
+}
+#[cfg(any(target_arch = "aarch64", not(target_os = "none")))]
+impl LinuxRegs for carrick_cpu_arm64::Regs {
+    const MACHINE: Machine = Machine::AARCH64;
+    const PLATFORM: &'static CStr = c"aarch64";
+    fn call(&self) -> (Call, [Arg; 6]) {
+        let [x0, x1, x2, x3, x4, x5, _, _, x8, ..] = self.general;
+        let args = [x0, x1, x2, x3, x4, x5];
+        (carrick_linux_abi::aarch64::call(x8), args.map(Arg::new))
+    }
+    fn answer(&mut self, a: Answer) {
+        let [x0, ..] = &mut self.general;
+        *x0 = a.register()
+    }
+}

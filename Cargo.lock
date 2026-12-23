@@ -95,6 +95,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "carrick-guest-linux"
+version = "0.0.0"
+dependencies = [
+ "carrick-arch",
+ "carrick-cpu-arm64",
+ "carrick-cpu-x86",
+ "carrick-elf",
+ "carrick-linux-abi",
+ "carrick-mem",
+ "carrick-sync",
+ "carrick-wire",
+]
+
+[[package]]
 name = "carrick-hvf"
 version = "0.0.0"
 dependencies = [
@@ -135,6 +149,8 @@ dependencies = [
  "carrick-bare",
  "carrick-cpu-arm64",
  "carrick-cpu-x86",
+ "carrick-elf",
+ "carrick-guest-linux",
  "carrick-hvf",
  "carrick-kernel",
  "carrick-kvm",

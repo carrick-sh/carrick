@@ -27,7 +27,10 @@ test = false
 [dependencies]
 carrick-arch.workspace = true
 carrick-bare.workspace = true
+carrick-elf.workspace = true
+carrick-guest-linux.workspace = true
 carrick-kernel.workspace = true
+carrick-linux-abi.workspace = true
 carrick-mem.workspace = true
 carrick-sync.workspace = true
 carrick-wire.workspace = true
@@ -36,7 +39,6 @@ carrick-wire.workspace = true
 # Of both, for their lists of mistakes.
 carrick-cpu-arm64.workspace = true
 carrick-cpu-x86.workspace = true
-carrick-linux-abi.workspace = true
 carrick-machine.workspace = true
 libc = "0.2"
 loom.workspace = true

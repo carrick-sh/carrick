@@ -1,5 +1,5 @@
 //! The tests of `kernel/memory.rs`. Each runs on every CPU at once.
-use crate::{space_tests::*, start::Cx};
+use crate::{load_tests::*, space_tests::*, start::Cx};
 use carrick_arch::{Arch, Frame, KernelStack, PAGE, UserVa};
 use carrick_ladder::{
     kernels::MEMORY,
@@ -43,6 +43,12 @@ pub fn run(cx: &mut Cx) {
         "what_a_space_refuses" => what_a_space_refuses(cx),
         "code_runs_once_it_may" => code_runs_once_it_may(cx),
         "code_runs_whichever_way_it_comes" => code_runs_whichever_way_it_comes(cx),
+        "a_segment_that_starts_inside_a_page" => a_segment_that_starts_inside_a_page(cx),
+        "a_stack_ends_at_a_hole" => a_stack_ends_at_a_hole(cx),
+        "a_program_too_big_for_memory_is_not_started" => {
+            a_program_too_big_for_memory_is_not_started(cx)
+        }
+        "a_file_that_is_no_program_is_refused" => a_file_that_is_no_program_is_refused(cx),
         other => panic!("{other} isn't in this kernel file"),
     }
 }

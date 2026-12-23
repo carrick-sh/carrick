@@ -1209,14 +1209,21 @@ impl<'a> Program<'a> {
 
 ### 1.5b and 1.5d The personality and the kernel files
 
-**1.5d (D), before there are programs:** `door`, `regs` and `load` in `carrick-guest-linux`. Loading takes a space and a `Program` and needs no kernel, so it's tested like T3b's memory, on `OneEach`:
+**1.5d (D), before there are programs:** `door`, `regs` and `load` in `carrick-guest-linux`, and what a program finds on its stack, in `carrick-linux-abi`. Loading takes a space and a `Program` and needs no kernel, so it's tested like T3b's memory, on `OneEach`:
 
 ```rust
-fn place<S: Sys>(space: &Space<S>, at: &mut At<'_, Top>, me: &Current<'_, S>, what: &Payload<'_>) -> Result<Start, StartError>;   // maps the parts, builds the first stack
+fn place<S: Sys>(space: &Space<S>, at: &mut At<'_, Top>, me: &Current<'_, S>, what: &Payload<'_>, random: [u8; 16]) -> Result<Start, StartError>;   // maps the parts and the first stack
 struct Start { pc: UserVa, sp: UserVa }
+// carrick-linux-abi
+struct FirstStack<'a>;  impl FirstStack { fn len(&self) -> usize;  fn write<E>(&self, sp: UserVa, to: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E>; }
 ```
 
-*Its tests:* `a_segment_that_starts_inside_a_page`, `a_program_too_big_for_memory_is_not_started`, `an_argument_has_no_number`. **1.5b (C)** is the rest.
+- **The first stack is what real Linux gives a static program,** and a test compares the two on both CPUs: the arguments, the environment, and each entry of the auxiliary vector. `stack.rs` names the source of each part and what we leave out. `AT_HWCAP` comes when a program looks for it.
+- **`random` is an argument,** because so far nobody in the kernel hands out random bytes. 1.5b says where they come from.
+- **The stack is as high as it can be without meeting the program,** with 128 KiB below what is there at the start, and then a hole. A program may put its own parts at the very top, so the place isn't fixed.
+- **It can run only if the file says so** (`PT_GNU_STACK`).
+
+*Its tests:* `a_segment_that_starts_inside_a_page` (`hello` itself: every byte, every right, and then it runs), `a_stack_ends_at_a_hole`, `a_program_too_big_for_memory_is_not_started` (it runs out at each page that is needed), `a_file_that_is_no_program_is_refused`, `an_argument_has_no_number`; on Linux, `a_program_finds_what_linux_gives_it` and `a_stack_runs_only_if_the_file_says_so`. **1.5b (C)** is the rest.
 
 *Files:* `crates/carrick-guest-linux/src/{lib,door,regs,write,load}.rs`; `crates/carrick-kernel-linux/src/main.rs`; `crates/carrick-ladder/kernel/main.rs`, which gets Linux beside T6's toy; `crates/carrick-linux/src/lib.rs`.
 

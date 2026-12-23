@@ -1,0 +1,354 @@
+//! The tests of `kernel/memory.rs` about Linux programs: how one gets into its space, and what it finds there.
+//! They need no kernel, so each CPU runs its program itself.
+use crate::{
+    memory_tests::{free_frames, out},
+    space_tests::{Active, Space, get, put},
+    start::Cx,
+};
+use carrick_arch::{Access, Arch, PAGE, Trap, UserRegs, UserVa, VaRange};
+use carrick_elf::*;
+use carrick_guest_linux::{LinuxRegs, Start, place};
+use carrick_ladder::one_each::Cpu;
+use carrick_linux_abi::{Call, Fd, FirstStack, Payload, Program, WriteCount};
+use carrick_mem::Transfer;
+use carrick_wire::{Count, Racy, StartError, Writer};
+use core::{
+    ffi::CStr,
+    sync::atomic::Ordering::{Relaxed, SeqCst},
+};
+
+type Regs = <Cpu as Arch>::Regs;
+const X86: &[u8] = include_bytes!("../programs/hello.x86_64");
+const ARM: &[u8] = include_bytes!("../programs/hello.aarch64");
+const X86_RUNS: bool = cfg!(target_arch = "x86_64");
+const HELLO: &[u8] = if X86_RUNS { X86 } else { ARM };
+const FOR_THE_OTHER_CPU: &[u8] = if X86_RUNS { ARM } else { X86 };
+
+const RANDOM: [u8; 16] = *b"sixteen of these";
+/// Room for a payload with one of the programs here. It lies on the kernel's stack.
+const SMALL: usize = 2048;
+
+/// Starts a program in a space of its own.
+fn start(
+    cx: &mut Cx,
+    args: &[&CStr],
+    env: &[&CStr],
+    file: &[u8],
+) -> (Active, Result<Start, StartError>) {
+    let space = Active::own(cx);
+    let mut buffer = [0; SMALL];
+    let len = Payload::write(args, env, file, &mut buffer).expect("room");
+    let payload = Payload::read(&buffer[..len]).expect("we wrote it");
+    let start = place(&space, &mut cx.at, &cx.me, &payload, RANDOM);
+    if let Ok(start) = &start {
+        let program = Program::parse(file, Regs::MACHINE).ok().expect("it runs");
+        check_parts(cx, &space, &program);
+        let stack = FirstStack::new(&payload, &program, Regs::PLATFORM, RANDOM).expect("short");
+        check_stack(cx, &space, &stack, start.sp);
+    }
+    (space, start)
+}
+fn end(range: VaRange) -> u64 {
+    range.start.get() + (range.pages.0 * PAGE) as u64
+}
+/// Every byte of its pages is the file's or zero, and nobody may do more there than the file says.
+fn check_parts(cx: &mut Cx, space: &Space, program: &Program<'_>) {
+    for part in program.parts() {
+        let mut at = part.pages.start.get();
+        while at < end(part.pages) {
+            let mut there = [0xff; 256];
+            if part.rights.is_none() {
+                assert_eq!(get(cx, space, at, &mut there), Err(0), "nobody may look");
+                at += PAGE as u64;
+                continue;
+            }
+            get(cx, space, at, &mut there).expect("a program can always read what it has");
+            for (byte, at) in there.iter().zip(at..) {
+                let into = at.checked_sub(part.at.get());
+                let ours = into.and_then(|into| part.bytes.get(into as usize));
+                assert_eq!(byte, ours.unwrap_or(&0), "at {at:#x}");
+            }
+            at += there.len() as u64;
+        }
+        let last = end(part.pages) - 1;
+        let writes = put(cx, space, last, &mut [0]).is_ok();
+        assert_eq!(writes, part.rights.is_some_and(|rights| rights.write));
+    }
+}
+/// `sp` is where the stack begins, and below there is more room, and then a hole. Returns how many pages it has.
+fn check_stack(cx: &mut Cx, space: &Space, stack: &FirstStack<'_>, sp: UserVa) {
+    assert_eq!(sp.get() % 16, 0);
+    let mut at = sp.get();
+    let same = stack.write(sp, |mut piece| {
+        while let Some((now, later)) = piece.split_at_checked(piece.len().min(64)) {
+            if now.is_empty() {
+                break;
+            }
+            let mut there = [0; 64];
+            let there = &mut there[..now.len()];
+            get(cx, space, at, there)?;
+            assert_eq!(there, now, "at {at:#x}");
+            at += now.len() as u64;
+            piece = later;
+        }
+        Ok::<_, usize>(())
+    });
+    assert_eq!(same, Ok(()));
+    assert_eq!(at % PAGE as u64, 0, "something is above it");
+    let lowest = lowest(stack.len(), sp);
+    assert_eq!(put(cx, space, lowest, &mut [0]), Ok(()));
+    assert_eq!(put(cx, space, sp.get() - 1, &mut [0]), Ok(()));
+    assert_eq!(
+        get(cx, space, lowest - 1, &mut [0]),
+        Err(0),
+        "no hole below"
+    );
+}
+/// The first page of a stack that has 128 KiB below `sp`.
+fn lowest(len: usize, sp: UserVa) -> u64 {
+    let end = sp.get() + len as u64;
+    end - (len + 32 * PAGE).next_multiple_of(PAGE) as u64
+}
+
+/// Runs a program up to its next trap.
+fn next(regs: &mut Regs) -> Trap {
+    loop {
+        let trap = Cpu::enter_user(regs);
+        if trap != Trap::Pending {
+            return trap;
+        }
+        Cpu::cpu().pending.swap(0, SeqCst);
+    }
+}
+/// Runs a program to its end, which must be a 7. It may write `says` on its standard output and its standard
+/// error, in this order.
+fn run(cx: &mut Cx, space: &Space, start: Start, says: [&[u8]; 2]) {
+    let mut regs = Regs::start(start.pc, start.sp);
+    let mut left = says;
+    loop {
+        let trap = next(&mut regs);
+        assert_eq!(trap, Trap::Syscall { imm: 0 }, "at {:#x}", regs.pc());
+        let (call, [a, b, c, ..]) = regs.call();
+        match call {
+            Call::Write => {
+                let fd = a.fd().expect("one that may be open");
+                let to = &mut left[usize::from(fd == Fd::STDERR)];
+                let mut from = Transfer::new(space, b.buffer(c).expect("in the user half"));
+                let n = from.left();
+                let mut text = [0; 64];
+                let text = &mut text[..n];
+                let got = from.get(&mut cx.at, &cx.me, &Racy::of(text));
+                assert!(got.is_ok(), "it's there");
+                *to = to.strip_prefix(&*text).expect("it says something else");
+                regs.answer(WriteCount::capped(n).into());
+            }
+            Call::ExitGroup => {
+                assert_eq!(a.exit_code().get(), 7);
+                assert_eq!(left, [b"", b""], "it hasn't said everything");
+                return;
+            }
+            Call::Unknown(n) => panic!("it makes call {n}"),
+        }
+    }
+}
+
+/// Both of our `hello`s have their code in the middle of a page. What the file has comes there and nowhere
+/// else, and the program runs.
+pub fn a_segment_that_starts_inside_a_page(cx: &mut Cx) {
+    let hello = Program::parse(HELLO, Regs::MACHINE).ok().expect("it runs");
+    let inside = |at: UserVa| !at.get().is_multiple_of(PAGE as u64);
+    assert!(hello.parts().any(|part| inside(part.at)));
+    let texts = [c"hello", c"", c"an argument", c"A=1", c"PATH=/usr/bin:/bin"];
+    for _ in 0..cx.rounds() {
+        let (args, env) = (cx.below(texts.len()), cx.below(texts.len()));
+        let (space, start) = start(cx, &texts[..args], &texts[env..], HELLO);
+        let start = start.expect("there is room");
+        assert_eq!(start.pc, hello.entry);
+        run(
+            cx,
+            &space,
+            start,
+            [b"hello from carrick\n", b"hello stderr\n"],
+        );
+        drop(space);
+        cx.drain();
+        cx.round_done();
+    }
+    cx.meet();
+    assert_eq!(out(Count::FrameOut, Count::FrameBack), 0, "a frame stayed");
+}
+
+const HEADER: usize = size_of::<FileHeader>();
+const CODE_AT: u64 = 0x40_0000;
+/// A program whose first part has its headers and `code`, and that has `more` of memory only.
+struct Made {
+    file: [u8; 1024],
+    len: usize,
+}
+impl Made {
+    fn new(code: &[u8], more: &[Segment]) -> Made {
+        let mut file = [0; 1024];
+        let front = HEADER + (1 + more.len()) * size_of::<Segment>();
+        let len = (front.next_multiple_of(16) + code.len()) as u64;
+        let mut to = Writer::new(&mut file);
+        let header = FileHeader {
+            ident: Ident::ELF64,
+            kind: FileKind::FIXED,
+            machine: Regs::MACHINE,
+            version: 1,
+            entry: Address(CODE_AT + front.next_multiple_of(16) as u64),
+            segments: FileOffset(HEADER as u64),
+            sections: FileOffset(0),
+            flags: 0,
+            own_len: HEADER as u16,
+            segment_len: size_of::<Segment>() as u16,
+            segment_count: 1 + more.len() as u16,
+            section_len: 0,
+            section_count: 0,
+            section_names: 0,
+        };
+        let flags = SegmentFlags(SegmentFlags::READ.0 | SegmentFlags::EXECUTE.0);
+        let own = Segment {
+            flags,
+            file_len: len,
+            ..memory(CODE_AT, len)
+        };
+        to.put(&header).expect("room");
+        for segment in core::iter::once(&own).chain(more) {
+            to.put(segment).expect("room");
+        }
+        to.bytes(&[0; 16][..front.next_multiple_of(16) - front])
+            .expect("room");
+        to.bytes(code).expect("room");
+        let len = to.len();
+        Made { file, len }
+    }
+    fn file(&self) -> &[u8] {
+        &self.file[..self.len]
+    }
+}
+/// A part that has nothing in the file.
+fn memory(at: u64, len: u64) -> Segment {
+    Segment {
+        kind: SegmentKind::LOAD,
+        flags: SegmentFlags(SegmentFlags::READ.0 | SegmentFlags::WRITE.0),
+        offset: FileOffset(0),
+        address: Address(at),
+        physical: Address(at),
+        file_len: 0,
+        memory_len: len,
+        align: PAGE as u64,
+    }
+}
+/// Pushes something on its stack until there is no more.
+#[cfg(target_arch = "x86_64")]
+const PUSHES: &[u8] = b"\x50\xeb\xfd"; // push rax; jmp -3
+#[cfg(target_arch = "aarch64")]
+const PUSHES: &[u8] = b"\xe0\x0f\x1f\xf8\xff\xff\xff\x17"; // str x0, [sp, -16]!; b -4
+
+/// The stack never meets a part, wherever the program has them, and one that grows too long stops the program.
+/// It's as high as it can be.
+pub fn a_stack_ends_at_a_hole(cx: &mut Cx) {
+    // What is below `sp` and what is there, and the hole.
+    const NEEDS: u64 = 32 + 1 + 1;
+    let page = |n: u64| UserVa::END - n * PAGE as u64;
+    for _ in 0..cx.rounds() {
+        // From the top down, with gaps that are just too small or just large enough.
+        let mut parts = [memory(0, 0); 5];
+        let count = cx.below(parts.len() + 1);
+        // How many pages below the end the stack ends, in the first gap that is large enough.
+        let (mut below, mut expected) = (0, None);
+        for part in &mut parts[..count] {
+            let gap = [0, 1, NEEDS - 1, NEEDS, NEEDS + 1][cx.below(5)];
+            if gap >= NEEDS {
+                expected = expected.or(Some(below));
+            }
+            let pages = 1 + cx.below(3) as u64;
+            below += gap + pages;
+            *part = memory(page(below), pages * PAGE as u64);
+        }
+        let expected = page(expected.unwrap_or(below));
+        // In any order.
+        for n in 1..count {
+            parts.swap(n, cx.below(n + 1));
+        }
+        let made = Made::new(PUSHES, &parts[..count]);
+        let (space, start) = start(cx, &[c"p"], &[], made.file());
+        let start = start.expect("there is room");
+        let mut regs = Regs::start(start.pc, start.sp);
+        let Trap::PageFault { va, access } = next(&mut regs) else {
+            panic!("it goes on without a stack")
+        };
+        assert_eq!(access, Access::Write);
+        let used = expected - va.get();
+        let all = (NEEDS - 1) * PAGE as u64;
+        assert!(
+            (all + 1..=all + 16).contains(&used),
+            "a stack below {expected:#x} ends at {:#x}",
+            va.get()
+        );
+        drop(space);
+        cx.drain();
+        cx.round_done();
+    }
+}
+
+/// Wherever the memory runs out, the answer is the same, and everything comes back.
+pub fn a_program_too_big_for_memory_is_not_started(cx: &mut Cx) {
+    for _ in 0..cx.rounds() {
+        if cx.cpu.0 == 0 {
+            run_out(cx)
+        }
+        cx.round_done();
+    }
+}
+fn run_out(cx: &mut Cx) {
+    const FAR: u64 = 1 << 32;
+    let sized = |pages: usize| Made::new(PUSHES, &[memory(FAR, (pages * PAGE) as u64)]);
+    let try_with = |cx: &mut Cx, pages: usize| {
+        let (space, start) = start(cx, &[c"p"], &[], sized(pages).file());
+        drop(space);
+        cx.drain();
+        start.map(drop)
+    };
+    let all = (UserVa::END - FAR) as usize / PAGE;
+    let far_too_many = [all, all / 2, 1 << 30, 1 << 25, 1 << 20, 1 << 17];
+    // The heap keeps its own pages, so it gets them before anything is counted.
+    let most = free_frames(cx) - 300;
+    assert_eq!(try_with(cx, most), Ok(()));
+    for pages in far_too_many {
+        assert_eq!(try_with(cx, pages), Err(StartError::NoMemory), "{pages}");
+    }
+    let free = free_frames(cx);
+    for pages in far_too_many {
+        assert_eq!(try_with(cx, pages), Err(StartError::NoMemory), "{pages}");
+        assert_eq!(free_frames(cx), free, "it kept something");
+    }
+    // `free_frames` leaves out 64 for its own list. From there down, one by one, it runs out for each thing
+    // that `place` needs, the last one first.
+    let mut refused = 0;
+    while let Err(e) = try_with(cx, free + 64 - refused) {
+        assert_eq!(e, StartError::NoMemory);
+        assert_eq!(free_frames(cx), free, "it kept something");
+        refused += 1;
+    }
+    cx.shared.out[3].store(refused as u64, Relaxed);
+    // The stack alone has 33.
+    assert!(refused > 33, "only {refused} pages for all the rest");
+    let (space, start) = start(cx, &[], &[], HELLO);
+    let says: [&[u8]; 2] = [b"hello from carrick\n", b"hello stderr\n"];
+    run(cx, &space, start.expect("there is room"), says);
+}
+
+/// What isn't a program for this CPU is an answer.
+pub fn a_file_that_is_no_program_is_refused(cx: &mut Cx) {
+    let beside_itself = Made::new(PUSHES, &[memory(CODE_AT, 1)]);
+    for _ in 0..cx.rounds() {
+        for file in [b"", FOR_THE_OTHER_CPU, &HELLO[..200], beside_itself.file()] {
+            let (_space, start) = start(cx, &[c"p"], &[], file);
+            assert_eq!(start, Err(StartError::BadProgram));
+        }
+        cx.drain();
+        cx.round_done();
+    }
+}
