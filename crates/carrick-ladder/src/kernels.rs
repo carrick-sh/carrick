@@ -12,6 +12,7 @@ pub const ROWS: &[TestSpec] = &[
     each_cpu("each_cpu_ran_a_thread"),
     in_all("two_threads_pass_a_token"),
     in_all("a_load_that_fails_ends_the_process"),
+    in_all("a_launch_without_memory"),
     TestSpec {
         name: "a_panic_is_recorded",
         rule: TestRule::Fatal,

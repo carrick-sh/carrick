@@ -29,6 +29,10 @@ fn a_load_that_fails_ends_the_process() {
     passes("a_load_that_fails_ends_the_process", 1_000);
 }
 #[test]
+fn a_launch_without_memory() {
+    passes("a_launch_without_memory", 1);
+}
+#[test]
 fn nothing_is_left_after_a_program() {
     passes("nothing_is_left_after_a_program", 1_000);
 }

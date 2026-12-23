@@ -1,6 +1,6 @@
 //! The tests of `kernel/rows.rs`. The machine's first thread runs each, and launches the programs that it
 //! needs. No program ever leaves `load`: there it has a thread, a process and an empty space.
-use carrick_arch::{Arch, CpuId, Frame, HaltCode, PAGE};
+use carrick_arch::{Arch, CpuId, Frame, HaltCode, KernelStack, PAGE};
 use carrick_bare::Shared;
 #[cfg(target_arch = "aarch64")]
 use carrick_cpu_arm64::note;
@@ -8,10 +8,10 @@ use carrick_cpu_arm64::note;
 use carrick_cpu_x86::note;
 use carrick_kernel::{
     AllIdle, Ask, Cx, Exiting, Finding, Kernel, LastOut, Launch, Personality, Process, ProcessRole,
-    Real, Roles, StallReport, ThreadRole, Trouble, panicked, run_with,
+    Real, Roles, StallReport, ThreadRole, Trouble, drain_here, panicked, run_with,
 };
 use carrick_ladder::{kernels::ROWS, one_each::Cpu};
-use carrick_mem::{Bytes, Pool, Pooled, Ref, as_dyn};
+use carrick_mem::{Array, Bytes, Counted, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Current, Drain, Ended, Gate, ObjectL, State, Ticks, Top, Until};
 use carrick_wire::{
     BootRecord, Count, Cursor, ElfNote, End, How, PersonalityName, StartError, TraceRing, bytes_of,
@@ -79,6 +79,7 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
         "each_cpu_ran_a_thread" => (1..rounds()).for_each(|_| row.each_cpu_runs_one()),
         "two_threads_pass_a_token" => row.two_threads_pass_a_token(),
         "a_load_that_fails_ends_the_process" => row.a_load_that_fails_ends_the_process(),
+        "a_launch_without_memory" => row.a_launch_without_memory(),
         "a_panic_is_recorded" => row.together([Does::Panic, Does::End(StartError::BadProgram)]),
         "nothing_is_left_after_a_program" => row.nothing_is_left_after_a_program(),
         "a_wait_ends_in_time_on_an_idle_cpu" => row.a_wait_ends_in_time_on_an_idle_cpu(),
@@ -97,12 +98,18 @@ fn quiet(_: &mut AllIdle<'_, Machine>) -> ! {
         ("objects", Count::ObjectMade, Count::ObjectEnded),
         ("kernel stacks", Count::StackOut, Count::StackBack),
     ] {
-        let left = total(made) - total(gone);
+        let left = left(made, gone);
         assert!(left == 0, "{left} {what} never came back");
     }
     shared().out[2].store(total(Count::Switch), Relaxed);
     shared().out[3].store(total(Count::Wake), Relaxed);
     Cpu::halt(HaltCode::DONE)
+}
+/// How many are out. While other CPUs are busy, that may have changed already.
+fn left(made: Count, gone: Count) -> u64 {
+    // This first, or one that is made and gone meanwhile would count as minus one.
+    let gone = total(gone);
+    total(made) - gone
 }
 /// Over all CPUs.
 fn total(what: Count) -> u64 {
@@ -177,6 +184,53 @@ impl Row<'_, '_, '_> {
             assert_eq!(nobody.err(), Some(StartError::NoPersonality));
             round_done();
         }
+    }
+    /// It fails at one place after another, and `quiet` sees whether it has left anything behind.
+    fn a_launch_without_memory(&mut self) {
+        // A process can be closed a moment before its thread has left its stack.
+        while left(Count::StackOut, Count::StackBack) > 1 {
+            spin_loop()
+        }
+        let memory = Machine::memory();
+        // Spare ones too, or it would never fail at the stack, which comes last.
+        let mut stacks = Array::<KernelStack, Machine>::new();
+        stacks.reserve(self.at, 64).expect("room for the stacks");
+        while stacks.len() < 64 {
+            let stack = memory.stacks.take(self.at).expect("a stack");
+            stacks.push(stack).expect("room");
+        }
+        let mut frames = Array::<Counted<Machine>, Machine>::new();
+        let all = (record().ram_len / PAGE as u64) as usize;
+        frames.reserve(self.at, all).expect("room for the frames");
+        // The processes that we have let go of end here, and spare tables for the stacks come back.
+        self.drain();
+        while let Ok(frame) = memory.frames.take(self.at) {
+            frames.push(frame).ok().expect("no more than there are");
+        }
+        let mut failed = 0;
+        let process = loop {
+            match self.try_to_launch(ROW, Does::End(StartError::BadProgram)) {
+                Ok(process) => break process,
+                Err(why) => assert_eq!(why, StartError::NoMemory),
+            }
+            failed += 1;
+            frames.pop().expect("a program doesn't need them all");
+            self.drain();
+        };
+        // For its space, for each page of its stack, and for the table that maps those.
+        assert_eq!(
+            failed,
+            1 + KernelStack::PAGES + 1,
+            "so many launches failed"
+        );
+        self.end_of(&process);
+        while let Some(stack) = stacks.pop() {
+            memory.stacks.give(&mut self.at.lend(), stack)
+        }
+        round_done()
+    }
+    fn drain(&mut self) {
+        drain_here::<Machine>(&mut self.at.lend())
     }
     fn nothing_is_left_after_a_program(&mut self) {
         for _ in 0..rounds() {
