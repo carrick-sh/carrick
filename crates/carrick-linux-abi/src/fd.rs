@@ -1,4 +1,7 @@
-//! Linux file descriptors, checked once at the syscall door.
+//! Linux file descriptors, checked once at the syscall door, and how a file is open.
+use crate::{Answer, Cpu, FromArg, call::only_here::OnlyHere};
+use carrick_wire::{check, low_half, record, wrong};
+use core::marker::PhantomData;
 
 /// A non-negative Linux file descriptor.
 #[repr(transparent)]
@@ -23,5 +26,168 @@ impl Fd {
 
     pub const fn get(self) -> u32 {
         self.0
+    }
+}
+impl OnlyHere for Fd {}
+impl FromArg for Fd {
+    fn from_arg(raw: u64) -> Option<Fd> {
+        Fd::new(raw)
+    }
+}
+
+record! {
+    /// A descriptor in a program's memory. A program may have written any number there.
+    pub struct FdWord(u32);
+}
+impl FdWord {
+    /// `None` if it's negative. poll(2) leaves such an entry out.
+    pub fn fd(self) -> Option<Fd> {
+        Fd::new(self.0.into())
+    }
+}
+impl From<Fd> for FdWord {
+    fn from(fd: Fd) -> FdWord {
+        FdWord(fd.0)
+    }
+}
+
+/// Whether a descriptor is closed when its process starts another program: `F_GETFD` and `F_SETFD` in fcntl(2). It's the
+/// one flag of a descriptor, and `FD_CLOEXEC` is 1. Linux forgets the other bits.
+///
+/// It isn't among the [`OpenFlags`] that `F_GETFL` shows, because those belong to the open file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CloseOnExec(pub bool);
+impl OnlyHere for CloseOnExec {}
+impl FromArg for CloseOnExec {
+    fn from_arg(raw: u64) -> Option<CloseOnExec> {
+        Some(CloseOnExec(raw & 1 != 0))
+    }
+}
+impl From<CloseOnExec> for Answer {
+    fn from(CloseOnExec(closes): CloseOnExec) -> Answer {
+        Answer::number(closes.into())
+    }
+}
+
+/// Whether a file is open for reading, for writing, or for both: open(2), "File access mode". Linux keeps it in the
+/// lowest two bits of [`OpenFlags`], as a number and not as two flags: `O_RDONLY` is 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// `O_RDONLY`, 0
+    Read,
+    /// `O_WRONLY`, 1
+    Write,
+    /// `O_RDWR`, 2
+    Both,
+    /// 3 has no name. Linux wants the right to do both before it opens the file, and then allows neither: open(2),
+    /// "Notes".
+    Neither,
+}
+impl Access {
+    /// If not, read(2) answers EBADF.
+    pub const fn reads(self) -> bool {
+        matches!(self, Access::Read | Access::Both)
+    }
+    /// If not, write(2) answers EBADF.
+    pub const fn writes(self) -> bool {
+        matches!(self, Access::Write | Access::Both)
+    }
+}
+
+/// One of the flags in [`OpenFlags`], which is one bit. It has the number of the program's own CPU, because two of them
+/// aren't the same on both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenFlag<C: Cpu>(u32, PhantomData<C>);
+impl<C: Cpu> OpenFlag<C> {
+    pub const APPEND: Self = Self::bit(0o2000);
+    pub const NONBLOCK: Self = Self::bit(0o4000);
+    /// For a pipe: each write is a packet.
+    pub const DIRECT: Self = Self::bit(C::O_DIRECT);
+    /// Linux sets it whenever a 64-bit program opens a file, and `F_GETFL` shows it. A pipe hasn't got it.
+    pub const LARGEFILE: Self = Self::bit(C::O_LARGEFILE);
+    pub const CLOEXEC: Self = Self::bit(0o2000000);
+
+    /// Builds with exactly one bit, and outside the [`Access`]. Whether a flag of no bits is set, or one of several, has
+    /// no single answer.
+    const fn bit(bit: u32) -> Self {
+        check(bit.is_power_of_two() && bit > 3, "a flag is one bit");
+        OpenFlag(bit, PhantomData)
+    }
+}
+
+/// How a file is open: open(2), pipe2(2), dup3(2), and `F_GETFL` and `F_SETFL` in fcntl(2). It's an [`Access`] and any
+/// number of [`OpenFlag`]s.
+///
+/// The access is none of the flags, so nobody can ask for it as if it were:
+/// ```compile_fail,E0308
+/// use carrick_linux_abi::*;
+/// fn can_read(how: OpenFlags<X86_64>) -> bool { how.has(OpenFlags::new(Access::Read)) }
+/// ```
+/// ```compile_fail,E0599
+/// use carrick_linux_abi::*;
+/// fn can_read(how: OpenFlags<X86_64>) -> bool { how.has(OpenFlag::RDONLY) }
+/// ```
+/// ```
+/// use carrick_linux_abi::*;
+/// fn can_read(how: OpenFlags<X86_64>) -> bool { how.access().reads() }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenFlags<C: Cpu>(u32, PhantomData<C>);
+impl<C: Cpu> OpenFlags<C> {
+    /// Without any flag.
+    pub const fn new(access: Access) -> Self {
+        let access = match access {
+            Access::Read => 0,
+            Access::Write => 1,
+            Access::Both => 2,
+            Access::Neither => 3,
+        };
+        OpenFlags(access, PhantomData)
+    }
+    pub fn access(self) -> Access {
+        match self.0 & 3 {
+            0 => Access::Read,
+            1 => Access::Write,
+            3 if !wrong!(ThreeIsReadAndWrite) => Access::Neither,
+            _ => Access::Both,
+        }
+    }
+    pub const fn has(self, flag: OpenFlag<C>) -> bool {
+        self.0 & flag.0 != 0
+    }
+    #[must_use]
+    pub const fn with(self, flag: OpenFlag<C>) -> Self {
+        OpenFlags(self.0 | flag.0, PhantomData)
+    }
+    #[must_use]
+    pub fn without(self, flag: OpenFlag<C>) -> Self {
+        if wrong!(AFlagStaysSet) {
+            return self;
+        }
+        OpenFlags(self.0 & !flag.0, PhantomData)
+    }
+    /// Whether nothing else is there: no other bit, and no access. pipe2(2) and dup3(2) answer EINVAL if there is.
+    pub fn is_only(self, known: &[OpenFlag<C>]) -> bool {
+        let known = known.iter().fold(0, |all, flag| all | flag.0);
+        self.0 & !known == 0
+    }
+}
+impl<C: Cpu> OnlyHere for OpenFlags<C> {}
+impl<C: Cpu> FromArg for OpenFlags<C> {
+    /// Any bits of the low half. Which ones it takes is for each call to say.
+    fn from_arg(raw: u64) -> Option<Self> {
+        let bits = low_half(raw);
+        let kept = if wrong!(HalfOfTheOpenFlags) {
+            0xffff
+        } else {
+            u32::MAX
+        };
+        Some(OpenFlags(bits & kept, PhantomData))
+    }
+}
+/// `F_GETFL`.
+impl<C: Cpu> From<OpenFlags<C>> for Answer {
+    fn from(flags: OpenFlags<C>) -> Answer {
+        Answer::number(flags.0)
     }
 }

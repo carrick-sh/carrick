@@ -540,13 +540,20 @@ mod on_carrick {
     use ::carrick::{Error, LaunchSpec, StartError, Stdio};
     use carrick_elf::*;
     use carrick_ladder::programs::{LINUX as PROGRAMS, TOY};
-    use carrick_linux_abi::LINUX;
+    #[cfg(target_arch = "aarch64")]
+    use carrick_linux_abi::aarch64::CALLS;
+    #[cfg(target_arch = "x86_64")]
+    use carrick_linux_abi::x86_64::CALLS;
+    use carrick_linux_abi::{Call as Named, LINUX};
     use carrick_wire::{Count, How, Writer, bytes_of};
     use std::{
         env,
         io::{self, Read},
         process::Command,
     };
+
+    /// Whoever writes a call puts it here.
+    const WRITTEN: [Named; 2] = [Named::Write, Named::ExitGroup];
 
     fn program(name: &str) -> Vec<u8> {
         let spec = PROGRAMS.iter().chain(TOY).find(|spec| spec.name == name);
@@ -658,6 +665,23 @@ mod on_carrick {
                 let counts = stop(machine).kernel;
                 let counted = counts[Count::UnknownCall as usize];
                 assert_eq!(counted, 3 * times, "unknown calls were counted");
+            }
+            // The calls that have a number, and that nobody has written yet.
+            let unwritten = CALLS.iter().filter(|(_, call)| !WRITTEN.contains(call));
+            let asked = unwritten.map(|(number, _)| Call {
+                n: (*number).into(),
+                fd: 0,
+                at: 0,
+                len: 0,
+            });
+            let all: Vec<_> = asked.map(|call| (call, ENOSYS)).collect();
+            assert_eq!(all.len(), CALLS.len() - WRITTEN.len());
+            for (which, kernel) in [("as it ships", &SHIPS), ("with a toy", &BOTH)] {
+                let machine = start(kernel, None);
+                runs(&machine, &Case::into_nothing(&all));
+                let counted = stop(machine).kernel[Count::UnknownCall as usize];
+                let want = all.len() as u64;
+                assert_eq!(counted, want, "{which}: unknown calls were counted");
             }
         })
     }
