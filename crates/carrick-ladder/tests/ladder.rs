@@ -262,36 +262,56 @@ fn the_toy_beside_hello() {
         assert_eq!(left(&stop(machine)), [0; 3]);
     })
 }
-/// The two hand it on a million times, so each has to wait for the other. Linux's programs come and go meanwhile.
+/// Two programs hand the token on a million times in a machine's life, and each has to wait for the other. `meanwhile`
+/// gets the machine once they pass it, and returns once they have ended.
+fn token(meanwhile: impl FnOnce(&Machine, &AtomicBool) + Send) -> Counts {
+    let machine = machine(2);
+    let toys = [(); 2].map(|()| start(&machine, "toy_token", &[]));
+    toys.iter()
+        .for_each(|toy| toy.loaded().expect("it is there"));
+    let over = &AtomicBool::new(false);
+    thread::scope(|all| {
+        all.spawn(|| meanwhile(&machine, over));
+        let ends = toys.map(|toy| toy.wait_with_output().expect("it runs").end);
+        over.store(true, Relaxed);
+        let exited = |end: End| (end.how, end.code) == (How::Exited, 0);
+        assert!(ends.into_iter().all(exited), "{ends:?}");
+    });
+    let counts = stop(machine);
+    assert_eq!(left(&counts), [0; 3]);
+    counts
+}
+/// Mostly both share a CPU, because whoever has just let go of the token takes up the other one himself. But first he
+/// wakes the CPU that has nothing to do, and that one comes for the other one too. This is about the two of them. How
+/// often it happens depends on how busy the host is, so here it goes on until that has been often enough.
 #[test]
 fn a_token_between_two_cpus() {
+    /// To start the two wakes a CPU as well, but less often than this.
+    const BY_LAUNCHES: u64 = 10;
     alone(|| {
-        let machine = machine(2);
-        let toys = [(); 2].map(|()| start(&machine, "toy_token", &[]));
-        toys.iter()
-            .for_each(|toy| toy.loaded().expect("it is there"));
-        let over = &AtomicBool::new(false);
-        let beside = thread::scope(|all| {
-            let hellos = all.spawn(|| {
-                let mut hellos = 0;
+        let (mut woken, mut lives) = (0, 0);
+        while woken < 100 {
+            let counts = token(|_, _| ());
+            woken += count(&counts, Count::Wake).saturating_sub(BY_LAUNCHES);
+            lives += 1
+        }
+        eprintln!("a CPU was woken for the token {woken} times, in the lives of {lives} machines")
+    })
+}
+/// And Linux's programs come and go, so the host's answers come in between.
+#[test]
+fn a_token_beside_hello() {
+    alone(|| {
+        let mut hellos = 0;
+        while hellos < 100 {
+            token(|machine, over| {
                 while !over.load(Relaxed) {
-                    says_hello(&machine);
+                    says_hello(machine);
                     hellos += 1
                 }
-                hellos
             });
-            let ends = toys.map(|toy| toy.wait_with_output().expect("it runs").end);
-            over.store(true, Relaxed);
-            let exited = |end: End| (end.how, end.code) == (How::Exited, 0);
-            assert!(ends.into_iter().all(exited), "{ends:?}");
-            hellos.join().expect("each says hello")
-        });
-        let counts = stop(machine);
-        eprintln!("{beside} programs beside a million passes: {counts:?}");
-        assert!(beside > 10, "only {beside} programs were beside them");
-        let wakes = count(&counts, Count::Wake);
-        assert!(wakes > 100, "one CPU did nearly all of it: {wakes} wakes");
-        assert_eq!(left(&counts), [0; 3]);
+        }
+        eprintln!("{hellos} programs beside the token")
     })
 }
 /// They share this process, and nothing else. A Mac lets each process have only one.

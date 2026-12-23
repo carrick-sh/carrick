@@ -1383,7 +1383,8 @@ T6's `the_first_line` stays as the smallest row. **One machine at a time in a pr
 | `every_listed_program_ran` | `hello`, `edges`, `fault` and `calls` do the same as on real Linux, each on a machine of its own with two CPUs. A program of the list either runs, or the test names it and says why not: `limits` makes a pipe of its own, and `lines` is for `against-docker` |
 | `a_program_that_must_fail_fails` | the comparison sees another status, another signal, other words, words that are missing, and another program's record |
 | `the_toy_beside_hello` | two kinds in one kernel |
-| `a_token_between_two_cpus` | `toy_token` again, now with the host library and Linux beside it. It wants CPUs that woke each other, and `hello`s that ran meanwhile |
+| `a_token_between_two_cpus` | `toy_token` again, now with the host library. Mostly both programs share a CPU, so it counts how often the other CPU was woken for the token, and goes on until that is 100 times |
+| `a_token_beside_hello` | the same while 100 `hello`s or more come and go |
 | `hello_makes_exactly_these_requests` | 10: two `NextCommand`, two `Open`, two `Send`, two `Close`, `Loaded` and `Ended`. At most that many doorbells, and on one CPU exactly 6. And `stops` is one for each CPU, the halt |
 | `a_write_to_an_idle_stream_is_one_trip` | what a line costs with `Stdio::Captured`: one request and one trip, and never more |
 | `a_call_that_does_nothing_costs_nothing` | ten million calls, and every count but that of the calls is as without them |
