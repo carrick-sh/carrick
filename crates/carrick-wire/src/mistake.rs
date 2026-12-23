@@ -8,8 +8,8 @@
 pub struct Planted {
     /// `crate_name::Name`.
     pub name: &'static str,
-    /// Each as `package test::path`. All of them must fail.
-    pub tests: &'static [&'static str],
+    /// All of them must notice.
+    pub tests: &'static [Witness],
     /// The only kind of CPU where it shows, as in [`std::env::consts::ARCH`]. x86-64 makes up for many a
     /// missing barrier, and a CPU layer runs only on its own.
     ///
@@ -21,6 +21,15 @@ impl Planted {
     pub const fn number(&self) -> u32 {
         mistake_number(self.name)
     }
+}
+
+/// A test that must fail with a mistake, and how one knows that it failed for that reason.
+#[derive(Clone, Copy, Debug)]
+pub struct Witness {
+    /// As `package test::path`.
+    pub test: &'static str,
+    /// A few words that it says only then, on one line.
+    pub says: &'static str,
 }
 
 /// A name in 32 bits (FNV-1a). Never 0, which means that nothing is planted. The runner sees to it that
@@ -49,11 +58,6 @@ mod build {
         ($name:ident) => {
             false
         };
-    }
-    /// A crate's list: what can go wrong in it, and which tests notice.
-    #[macro_export]
-    macro_rules! mistakes {
-        ($($anything:tt)*) => {};
     }
 }
 #[cfg(carrick_planted)]
@@ -91,35 +95,60 @@ mod build {
     #[macro_export]
     macro_rules! wrong {
         ($name:ident) => {
-            $crate::planted() == crate::mistakes::Mistake::$name.number()
+            $crate::planted() == const { crate::mistakes::Mistake::$name.number() }
         };
-    }
-    /// A crate's list: what can go wrong in it, and which tests notice.
-    #[macro_export]
-    macro_rules! mistakes {
-        ($($(#[$about:meta])* $name:ident => [$($test:literal),+ $(,)?] $(only_on $cpu:literal)?;)+) => {
-            /// What [`wrong!`]($crate::wrong!) may name in this crate.
-            #[derive(Clone, Copy, Debug)]
-            pub enum Mistake { $($(#[$about])* $name),+ }
-            impl Mistake {
-                pub const fn number(self) -> u32 {
-                    match self {
-                        $(Mistake::$name => $crate::mistake_number($crate::mistakes!(@name $name)),)+
-                    }
-                }
-            }
-            pub const MISTAKES: &[$crate::Planted] = &[$($crate::Planted {
-                name: $crate::mistakes!(@name $name),
-                tests: &[$($test),+],
-                only_on: $crate::mistakes!(@cpu $($cpu)?),
-            }),+];
-        };
-        (@name $name:ident) => { concat!(env!("CARGO_CRATE_NAME"), "::", stringify!($name)) };
-        (@cpu) => { None };
-        (@cpu $cpu:literal) => { Some($cpu) };
     }
 }
 pub use build::*;
+
+/// A crate's list: what can go wrong in it, which tests notice, and what they say then.
+///
+/// ```
+/// carrick_wire::mistakes! {
+///     /// The tail is published before what it points to.
+///     TailRelaxed => ["carrick-wire a_ring_keeps_its_order" says "read before it was written"]
+///         only_on "aarch64";
+/// }
+/// ```
+/// Nobody would ever try a mistake for a CPU that we don't have, so that isn't a list:
+/// ```compile_fail
+/// carrick_wire::mistakes! {
+///     /// The tail is published before what it points to.
+///     TailRelaxed => ["carrick-wire a_ring_keeps_its_order" says "read before it was written"]
+///         only_on "arm64";
+/// }
+/// ```
+#[macro_export]
+macro_rules! mistakes {
+    ($($(#[$about:meta])* $name:ident =>
+        [$($test:literal says $words:literal),+ $(,)?] $(only_on $cpu:tt)?;)+) => {
+        $($($crate::mistakes!(@known $cpu);)?)+
+        /// What [`wrong!`]($crate::wrong!) may name in this crate.
+        #[cfg(carrick_planted)]
+        #[derive(Clone, Copy, Debug)]
+        pub enum Mistake { $($(#[$about])* $name),+ }
+        #[cfg(carrick_planted)]
+        impl Mistake {
+            pub const fn number(self) -> u32 {
+                match self {
+                    $(Mistake::$name => $crate::mistake_number($crate::mistakes!(@name $name)),)+
+                }
+            }
+        }
+        #[cfg(carrick_planted)]
+        pub const MISTAKES: &[$crate::Planted] = &[$($crate::Planted {
+            name: $crate::mistakes!(@name $name),
+            tests: &[$($crate::Witness { test: $test, says: $words }),+],
+            only_on: $crate::mistakes!(@cpu $($cpu)?),
+        }),+];
+    };
+    (@name $name:ident) => { concat!(env!("CARGO_CRATE_NAME"), "::", stringify!($name)) };
+    (@cpu) => { None };
+    (@cpu $cpu:tt) => { Some($cpu) };
+    (@known "aarch64") => {};
+    (@known "x86_64") => {};
+    (@known $cpu:tt) => { compile_error!("a mistake shows only on \"aarch64\" or \"x86_64\""); };
+}
 
 /// The ordering that is needed, and the mistake that relaxes it.
 ///

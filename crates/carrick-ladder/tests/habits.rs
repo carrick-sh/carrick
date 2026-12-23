@@ -160,19 +160,14 @@ fn every_habit_is_caught() {
 /// Without its `cfg` nobody would lint a planted mistake, and that looks clean too.
 #[test]
 fn the_planted_build_is_linted_too() {
-    let lines = script("planted-written-down");
-    let planted: Vec<_> = lines
-        .iter()
-        .filter_map(|line| line.strip_prefix("--cfg carrick_planted "))
-        .collect();
-    for what in [
-        "--workspace",
-        "--target x86_64-unknown-none",
-        "--target aarch64-unknown-none-softfloat",
-    ] {
-        let linted = planted.iter().any(|line| line.contains(what));
-        assert!(linted, "nobody lints the planted build with {what}");
-    }
+    let (planted, ordinary): (Vec<_>, Vec<_>) = script("planted-written-down")
+        .into_iter()
+        .partition(|line| line.starts_with("--cfg carrick_planted "));
+    let what = |line: &String| line.split_once("clippy").expect("only clippy").1.to_owned();
+    let [planted, ordinary] =
+        [planted, ordinary].map(|all| all.iter().map(what).collect::<Vec<_>>());
+    assert!(!ordinary.is_empty());
+    assert_eq!(planted, ordinary);
 }
 
 /// A crate that doesn't ask for the workspace's lints gets none of them, and looks clean.

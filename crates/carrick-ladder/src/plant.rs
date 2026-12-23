@@ -1,8 +1,9 @@
 //! Plants the mistakes that our crates list, one at a time, and sees whether their tests notice.
 //!
 //! If a test doesn't, then it can't fail, or the hook has gone. Either way it's an error, and so is
-//! whatever else keeps a mistake from being tried.
-use carrick_wire::Planted;
+//! whatever else keeps a mistake from being tried. A test that fails for a reason of its own has noticed
+//! nothing, so each says which words to look for.
+use carrick_wire::{Planted, Witness};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -117,7 +118,8 @@ pub struct Report {
     pub errors: Vec<String>,
 }
 
-/// Tries every mistake that can show on `cpu`. Its tests must pass with nothing planted, and fail with it.
+/// Tries every mistake that can show on `cpu`. Its tests must pass with nothing planted, and with it they
+/// must fail and say so.
 /// `run` gets a test, as `package test::path`, and the name of what to plant.
 pub fn check(all: &[Planted], cpu: &str, run: &dyn Fn(&str, Option<&str>) -> Ran) -> Report {
     let mut report = Report::default();
@@ -137,25 +139,15 @@ pub fn check(all: &[Planted], cpu: &str, run: &dyn Fn(&str, Option<&str>) -> Ran
             continue;
         }
         let mut errors = Vec::new();
-        for &test in mistake.tests {
-            let before = healthy.entry(test).or_insert_with(|| run(test, None));
-            let (when, ran) = if before.how == How::Passed {
-                let with = run(test, Some(name));
-                if with.how == How::Failed {
-                    continue;
-                }
-                ("with it", with)
-            } else {
-                ("with nothing", before.clone())
-            };
-            let said: String = ran.said.lines().map(|l| format!("    {l}\n")).collect();
-            errors.push(format!(
-                "{name}: {when} planted, `{test}` {}\n{said}",
-                ran.how
-            ));
+        let mut words = Vec::new();
+        for witness in mistake.tests {
+            match notices(witness, name, &mut healthy, run) {
+                Ok(line) => words.push(line),
+                Err(why) => errors.push(format!("{name}: {why}")),
+            }
         }
         if errors.is_empty() {
-            println!("noticed   {name}");
+            println!("noticed   {name}\n    {}", words.join("\n    "));
             report.noticed.push(name);
         } else {
             println!("ERROR     {name}");
@@ -163,6 +155,44 @@ pub fn check(all: &[Planted], cpu: &str, run: &dyn Fn(&str, Option<&str>) -> Ran
         }
     }
     report
+}
+
+/// The line in which the test says that it has noticed the mistake `name`, or what is wrong instead.
+fn notices(
+    &Witness { test, says }: &Witness,
+    name: &str,
+    healthy: &mut BTreeMap<&'static str, Ran>,
+    run: &dyn Fn(&str, Option<&str>) -> Ran,
+) -> Result<String, String> {
+    let line = |ran: &Ran| {
+        let line = ran.said.lines().find(|line| line.contains(says));
+        line.map(|line| line.trim().to_owned())
+    };
+    let wrong = |what: String, ran: &Ran| {
+        let said: String = ran.said.lines().map(|l| format!("    {l}\n")).collect();
+        Err(format!("{what}\n{said}"))
+    };
+    let before = healthy.entry(test).or_insert_with(|| run(test, None));
+    if before.how != How::Passed {
+        let what = format!("with nothing planted, `{test}` {}", before.how);
+        return wrong(what, before);
+    }
+    if line(before).is_some() {
+        let what = format!("with nothing planted, `{test}` says {says:?} too");
+        return wrong(what, before);
+    }
+    let with = run(test, Some(name));
+    if with.how != How::Failed {
+        let what = format!("with it planted, `{test}` {}", with.how);
+        return wrong(what, &with);
+    }
+    line(&with).map_or_else(
+        || {
+            let what = format!("with it planted, `{test}` fails, but doesn't say {says:?}");
+            wrong(what, &with)
+        },
+        Ok,
+    )
 }
 
 /// The crates that have a list which isn't among `all`, so that nobody would try their mistakes.

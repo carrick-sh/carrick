@@ -3,5 +3,6 @@
 carrick_wire::mistakes! {
     /// `stack_at` forgets that the CPUs' own stacks come first, so it isn't where `map_stack` put the
     /// stack (#4433).
-    StackAtIsShifted => ["carrick-bare concurrent_map_stack_loses_no_table"] only_on "aarch64";
+    StackAtIsShifted => ["carrick-bare concurrent_map_stack_loses_no_table"
+        says "`stack_at` isn't where `map_stack` put it"] only_on "aarch64";
 }
