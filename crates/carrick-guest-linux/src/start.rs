@@ -62,7 +62,7 @@ pub(crate) fn prlimit64<S: Sys>(
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }
-/// getrandom(2)
+/// getrandom(2). Its buffer is a `buffer_of_getrandom`.
 pub(crate) fn getrandom<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,

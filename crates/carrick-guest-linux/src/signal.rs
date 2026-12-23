@@ -13,7 +13,7 @@ pub(crate) struct OfProcess {}
 #[derive(Default)]
 pub(crate) struct OfThread {}
 
-/// kill(2)
+/// kill(2). Nobody there comes before a bad signal.
 pub(crate) fn kill<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
@@ -21,7 +21,7 @@ pub(crate) fn kill<S: Sys>(
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }
-/// tkill(2). The first argument is a `Tid`.
+/// tkill(2). The first argument is a `Tid`. Nobody there comes before a bad signal.
 pub(crate) fn tkill<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,

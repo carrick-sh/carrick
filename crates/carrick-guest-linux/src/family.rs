@@ -28,6 +28,9 @@ pub(crate) fn fork<S: Sys>(_: &mut Cx<'_, S>, _: &LinuxThread<S>) -> Result<Pid,
     Err(Early::Unwritten)
 }
 /// wait4(2). `None` if children are there, and none has ended yet.
+///
+/// Without children it's ECHILD, wherever the status goes. If that address is bad, it's EFAULT, and the child has been
+/// waited for all the same.
 pub(crate) fn wait4<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
@@ -35,7 +38,8 @@ pub(crate) fn wait4<S: Sys>(
 ) -> Result<Option<Pid>, Early> {
     Err(Early::Unwritten)
 }
-/// waitid(2), whose fifth argument only the kernel knows: wait(2), "C library/kernel differences".
+/// waitid(2), whose fifth argument only the kernel knows: wait(2), "C library/kernel differences". The first two are a
+/// `WaitsFor`, and it writes a `ChildNews`.
 pub(crate) fn waitid<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,

@@ -107,6 +107,34 @@ fn a_set_has_a_bit_for_each_signal() {
     assert_eq!(bytes_of(&so_far), [0xff; 8]);
 }
 
+/// waitid(2). Its rules for a number aren't those of `wait4`. Linux is asked below.
+#[test]
+fn whom_waitid_means() {
+    let one = |number| Some(WaitsFor::Children(Whom::One(pid(number))));
+    let group = |maker| Some(WaitsFor::Children(Whom::Group(Group::made_by(pid(maker)))));
+    let all = Some(WaitsFor::Children(Whom::Everybody));
+    let own = Some(WaitsFor::Children(Whom::OwnGroup));
+    let fd = |number| Fd::new(number).map(WaitsFor::Pidfd);
+    for (id, wants) in [
+        (0, [all, None, own, fd(0)]),
+        (5, [all, one(5), group(5), fd(5)]),
+        (1 << 32, [all, None, own, fd(0)]),
+        (1 << 32 | 5, [all, one(5), group(5), fd(5)]),
+        (u64::MAX, [all, None, None, None]),
+        (LOWEST, [all, None, None, None]),
+    ] {
+        for (kind, want) in (0u64..).zip(wants) {
+            for high in [0, 1 << 32] {
+                let got = WaitsFor::new((kind | high).into(), id.into());
+                assert_eq!(got, want, "{kind} and {id:#x}");
+            }
+        }
+        for kind in [4, u64::MAX, 1 << 31] {
+            assert_eq!(WaitsFor::new(kind.into(), id.into()), None);
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
@@ -180,6 +208,33 @@ mod linux {
             let [head, len] = [&mut head, &mut len].map(|to| (&raw mut *to).addr() as u64);
             let list = ask(host::SYS_GET_ROBUST_LIST, [who, head, len, 0]);
             assert_eq!(list, want, "{who:#x}");
+        }
+    }
+    /// This process has no children. So whatever means something is ECHILD, or EBADF for a descriptor.
+    #[test]
+    fn linux_waits_for_whom_we_think() {
+        for kind in [0, 1, 2, 3, 4, u64::MAX, 1 << 32, 1 << 32 | 1] {
+            for id in [0, 5, 1 << 32, 1 << 32 | 5, u64::MAX, LOWEST, 0x7fff_ffff] {
+                let want = match WaitsFor::new(kind.into(), id.into()) {
+                    Some(WaitsFor::Children(_)) => libc::ECHILD,
+                    Some(WaitsFor::Pidfd(_)) => libc::EBADF,
+                    None => libc::EINVAL,
+                };
+                let options = (libc::WEXITED | libc::WNOHANG) as u64;
+                // SAFETY: only numbers.
+                let says =
+                    unsafe { libc::syscall(host::SYS_WAITID.into(), kind, id, 0, options, 0) };
+                let why = std::io::Error::last_os_error().raw_os_error();
+                assert_eq!((says, why), (-1, Some(want)), "{kind:#x} and {id:#x}");
+            }
+        }
+    }
+    /// Nobody there comes before a signal that is none.
+    #[test]
+    fn linux_looks_for_the_target_first() {
+        let nobody = 0x7fff_ffff;
+        for call in [host::SYS_KILL, host::SYS_TKILL] {
+            assert_eq!(ask(call, [nobody, 999, 0, 0]), libc::ESRCH);
         }
     }
     /// So it has a type of its own. A mix-up would show only once a process has a second thread.

@@ -61,8 +61,8 @@ impl FromArg for Signal {
         Signal::new(low_half(raw))
     }
 }
-/// What kill(2) and tkill(2) want. 0 is none, and then they only look whether they could send one. To anything
-/// else they answer EINVAL.
+/// What kill(2) and tkill(2) want. 0 is none, and then they only look whether they could send one. Anything else is
+/// EINVAL, **but only if somebody is there**: to number 999 for nobody they answer ESRCH. So look for the target first.
 impl OnlyHere for Option<Signal> {}
 impl FromArg for Option<Signal> {
     fn from_arg(raw: u64) -> Option<Option<Signal>> {

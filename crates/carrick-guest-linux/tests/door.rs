@@ -4,7 +4,7 @@ use carrick_arch::{UserRegs, UserVa};
 use carrick_guest_linux::{Arg, LinuxRegs, pieces_of_writev};
 use carrick_linux_abi::{
     Aarch64, Access, Answer, Call, Errno, Fd, Iovec, Limit, OpenFlag, OpenFlags, Pid, PollFd,
-    Rlimit, Signal, SignalSet, Tid, Whom, Word, WriteCount, X86_64, aarch64, x86_64,
+    ReadyCount, Rlimit, Signal, SignalSet, Tid, Whom, Word, WriteCount, X86_64, aarch64, x86_64,
 };
 use carrick_mem::UserRange;
 use carrick_wire::{Record, bytes_of};
@@ -142,7 +142,7 @@ fn an_answer_changes_one_register() {
         UserVa::new(0x40_0000).unwrap(),
         UserVa::new(UserVa::END - 1).unwrap(),
     );
-    let answers: [(Answer, u64); 13] = [
+    let answers: [(Answer, u64); 14] = [
         (WriteCount::new(12).unwrap().into(), 12),
         (Errno::EFAULT.into(), 14u64.wrapping_neg()),
         (().into(), 0),
@@ -153,6 +153,7 @@ fn an_answer_changes_one_register() {
         // `wait4` when nobody has ended yet, and `getppid` when nobody is there.
         (None::<Pid>.into(), 0),
         (Fd::new(3).unwrap().into(), 3),
+        (ReadyCount(2).into(), 2),
         (some.into(), 0x40_0000),
         (last.into(), 0x7fff_ffff_efff),
         (

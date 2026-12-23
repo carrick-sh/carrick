@@ -8,7 +8,7 @@ use carrick_linux_abi::*;
 use carrick_linux_abi::{Aarch64 as Host, aarch64 as host};
 #[cfg(target_arch = "x86_64")]
 use carrick_linux_abi::{X86_64 as Host, x86_64 as host};
-use carrick_wire::{Cursor, Record, bytes_of};
+use carrick_wire::{Cursor, Record, Writer, bytes_of};
 use std::{
     ffi::CStr,
     fs::File,
@@ -159,8 +159,10 @@ fn each_field_is_where_the_libc_crate_has_it() {
     };
     places!(libc::pollfd, asked, { fd = 2, events = 1, revents = 4, });
     // The crate hides the other fields, because each signal has its own. `waitid` fills them in below.
-    let mut info = SigInfo::child(Pid::FIRST, Uid(0), Status::Signalled(Signal::SIGKILL));
-    info.child = SigInfo::NOBODY.child;
+    let news = ChildNews::new(Pid::FIRST, Uid(0), Status::Signalled(Signal::SIGKILL));
+    let ((at, what), _) = news.parts();
+    let mut info = [0u8; size_of::<SigInfo>()];
+    Writer::new(&mut info[at..]).put(&what).unwrap();
     places!(libc::siginfo_t, info, { si_signo = 17, si_errno = 0, si_code = 2, });
 }
 
@@ -381,7 +383,9 @@ fn an_action_is_the_kernels_own_record() {
     let kept = whole::<SigAction>(old);
     let never = SignalSet::from(Signal::SIGKILL).with(Signal::SIGSTOP.into());
     assert_eq!(kept.mask, all.mask.without(never));
-    eprintln!("of all flags, Linux keeps {:x?}", kept.flags);
+    // Only ours, and all of ours. A program reads them back to hear which ones there are.
+    assert_eq!(kept.flags, SigActionFlags::ALL);
+    assert_eq!(all.flags.only(SigActionFlags::ALL), kept.flags);
 
     let nothing = SigAction {
         handler: SigAction::DEFAULT,
@@ -424,11 +428,19 @@ fn another_stack_has_a_place_and_a_length() {
             assert_eq!(ask(&ours), Ok(0));
             assert_eq!(now(), ours);
         }
-        // Linux forgets the place then.
-        assert_eq!(
-            ask(&SigStack::new(base, SigStackFlag::DISABLE.into(), len)),
-            Ok(0)
-        );
+        // How short it may be depends on the CPU. The `libc` crate says so too.
+        assert_eq!(Host::SHORTEST_SIGNAL_STACK, libc::MINSIGSTKSZ as u64);
+        for len in [0, 1, 2047, 2048, 5119, 5120, 1 << 16] {
+            let ours = SigStack::new(base, SigStackFlags::NONE, Word::from(len));
+            let good = ours.is_long_enough::<Host>();
+            let want = if good { Ok(0) } else { Err(libc::ENOMEM) };
+            assert_eq!(ask(&ours), want, "{len} bytes");
+        }
+        // Linux forgets the place then, and doesn't look at the length.
+        for len in [len, Word::ZERO] {
+            let none = SigStack::new(base, SigStackFlag::DISABLE.into(), len);
+            assert_eq!(ask(&none), Ok(0));
+        }
         let none = SigStack::new(Word::ZERO, SigStackFlag::DISABLE.into(), Word::ZERO);
         assert_eq!(now(), none);
     })
@@ -441,18 +453,14 @@ fn another_stack_has_a_place_and_a_length() {
 fn waitid_writes_two_parts() {
     // SAFETY: it can't fail.
     let me = Uid(unsafe { libc::getuid() });
-    let parts = [
-        offset_of!(SigInfo, what)..offset_of!(SigInfo, what) + size_of::<SigWhat>(),
-        offset_of!(SigInfo, child)..offset_of!(SigInfo, child) + size_of::<SigChild>(),
-    ];
-    let hears = |pid: i32, options, want: &dyn Fn(Pid) -> SigInfo| {
+    let hears = |pid: i32, options, want: &dyn Fn(Pid) -> ChildNews| {
         let args = |to| [libc::P_PID as u64, pid as u64, to, options as u64, 0];
         let (bytes, runs) = writes(|to| ask(host::SYS_WAITID, args(to)));
-        assert_eq!(runs, parts);
-        let want = want(Pid::new(pid as u32).unwrap());
-        for part in runs {
-            assert_eq!(bytes[part.clone()], bytes_of(&want)[part]);
-        }
+        let ((at, what), (behind, child)) = want(Pid::new(pid as u32).unwrap()).parts();
+        assert_eq!((at..at + 12, behind..behind + 12), (0..12, 16..28));
+        assert_eq!(runs, [0..12, 16..28]);
+        assert_eq!(bytes[..12], *bytes_of(&what));
+        assert_eq!(bytes[16..28], *bytes_of(&child));
     };
     let look = libc::WEXITED | libc::WNOWAIT;
     let code = ExitCode::new(7).unwrap();
@@ -465,7 +473,7 @@ fn waitid_writes_two_parts() {
         ),
     ] {
         let one = child(does);
-        hears(one, look, &|pid| SigInfo::child(pid, me, how));
+        hears(one, look, &|pid| ChildNews::new(pid, me, how));
         // The crate finds the same fields there.
         let (code, status) = match how {
             Status::Exited(_) => (libc::CLD_EXITED, 7),
@@ -490,7 +498,7 @@ fn waitid_writes_two_parts() {
     }
     // SAFETY: it waits until somebody kills it.
     let one = child(|| unsafe { libc::pause() });
-    hears(one, look | libc::WNOHANG, &|_| SigInfo::NOBODY);
+    hears(one, look | libc::WNOHANG, &|_| ChildNews::NOBODY);
     assert_eq!(ask(host::SYS_KILL, [one as u64, 9]), Ok(0));
     assert_eq!(ask(host::SYS_WAIT4, [one as u64, 0, 0, 0]), Ok(one as u64));
 }
@@ -534,4 +542,46 @@ fn clone_takes_its_arguments_in_this_cpus_order() {
         0,
         "the child didn't find its number"
     );
+}
+
+/// umask(2) keeps nine bits, and answers those from before. It's the whole process's, so a child asks.
+#[test]
+fn a_mask_has_nine_bits() {
+    let same = child(|| {
+        for raw in [0, 0o22, 0o777, 0o1777, 1 << 32 | 0o27, u64::MAX] {
+            ask(host::SYS_UMASK, [raw]).ok();
+            let before = ask(host::SYS_UMASK, [0]);
+            let ours = Umask::from_arg(raw).map(|mask| Answer::from(mask).register());
+            if before.ok() != ours {
+                return 1;
+            }
+        }
+        0
+    });
+    assert_eq!(code_of(same), 0);
+}
+#[test]
+fn a_descriptor_has_one_flag() {
+    let null = File::open("/dev/null").expect("everybody's");
+    let fd = null.as_raw_fd() as u64;
+    for raw in [0, 1, 2, 3, 0xffff_fffe, 1 << 32, 1 << 32 | 1, u64::MAX] {
+        assert_eq!(ask(host::SYS_FCNTL, [fd, libc::F_SETFD as u64, raw]), Ok(0));
+        let says = ask(host::SYS_FCNTL, [fd, libc::F_GETFD as u64]).unwrap();
+        let ours = CloseOnExec::from_arg(raw).unwrap();
+        assert_eq!(Answer::from(ours).register(), says, "{raw:#x}");
+        assert_eq!(ours.0, says == libc::FD_CLOEXEC as u64);
+    }
+}
+
+/// The descriptor comes before the address, and so does whether there is a child. But a child that has ended is gone
+/// although its status got lost.
+#[test]
+fn an_address_comes_last() {
+    let bad = 0xffff_8000_0000_0000;
+    let nobody = 0x7fff_ffff;
+    assert_eq!(ask(host::SYS_FSTAT, [nobody, bad]), Err(libc::EBADF));
+    assert_eq!(ask(host::SYS_WAIT4, [nobody, bad, 0, 0]), Err(libc::ECHILD));
+    let one = child(|| 7) as u64;
+    assert_eq!(ask(host::SYS_WAIT4, [one, bad, 0, 0]), Err(libc::EFAULT));
+    assert_eq!(ask(host::SYS_WAIT4, [one, 0, 0, 0]), Err(libc::ECHILD));
 }

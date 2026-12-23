@@ -1,5 +1,5 @@
 //! Who is who: processes, threads and groups. credentials(7).
-use crate::{FromArg, call::only_here::OnlyHere};
+use crate::{Fd, FromArg, Word, call::only_here::OnlyHere};
 use carrick_wire::{low_half, record, wrong};
 
 /// The number of a process. A thread's is a [`Tid`], although Linux takes both from one row.
@@ -89,7 +89,7 @@ impl Group {
     }
 }
 
-/// Whom kill(2) and wait4(2) mean by their first argument.
+/// Whom kill(2) and wait4(2) mean by their first argument. waitid(2) has two for it, and other rules: [`WaitsFor`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Whom {
     /// `wait4` means a child by it. `kill` also takes the number of a thread that isn't its process's first, and then
@@ -114,6 +114,33 @@ impl FromArg for Whom {
             -1 if !wrong!(EverybodyIsGroupOne) => Some(Whom::Everybody),
             _ => pid.map(Group::made_by).map(Whom::Group),
         }
+    }
+}
+/// Whom waitid(2) means by its first two arguments, `idtype` and `id`.
+///
+/// They aren't read like `wait4`'s one: 0 is the caller's group only with `P_PGID`, and a negative number is never a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitsFor {
+    /// `P_ALL`, `P_PID` or `P_PGID`.
+    Children(Whom),
+    /// `P_PIDFD`: the process that this descriptor stands for. If it stands for none, that is EBADF.
+    Pidfd(Fd),
+}
+impl WaitsFor {
+    /// `None` is EINVAL.
+    pub fn new(kind: Word, id: Word) -> Option<WaitsFor> {
+        let number = low_half(id.get());
+        let group = |maker| Whom::Group(Group::made_by(maker));
+        let children = match low_half(kind.get()) {
+            0 => Some(Whom::Everybody),
+            1 if number == 0 && wrong!(ZeroIsAChild) => Some(Whom::OwnGroup),
+            1 => Pid::new(number).map(Whom::One),
+            2 if number == 0 => Some(Whom::OwnGroup),
+            2 => Pid::new(number).map(group),
+            3 => return Fd::from_arg(id.get()).map(WaitsFor::Pidfd),
+            _ => None,
+        };
+        children.map(WaitsFor::Children)
     }
 }
 /// `tkill` answers EINVAL if it's none.

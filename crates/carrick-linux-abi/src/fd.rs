@@ -51,6 +51,24 @@ impl From<Fd> for FdWord {
     }
 }
 
+/// Whether a descriptor is closed when its process starts another program: `F_GETFD` and `F_SETFD` in fcntl(2). It's the
+/// one flag of a descriptor, and `FD_CLOEXEC` is 1. Linux forgets the other bits.
+///
+/// It isn't among the [`OpenFlags`] that `F_GETFL` shows, because those belong to the open file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CloseOnExec(pub bool);
+impl OnlyHere for CloseOnExec {}
+impl FromArg for CloseOnExec {
+    fn from_arg(raw: u64) -> Option<CloseOnExec> {
+        Some(CloseOnExec(raw & 1 != 0))
+    }
+}
+impl From<CloseOnExec> for Answer {
+    fn from(CloseOnExec(closes): CloseOnExec) -> Answer {
+        Answer::number(closes.into())
+    }
+}
+
 /// Whether a file is open for reading, for writing, or for both: open(2), "File access mode". Linux keeps it in the
 /// lowest two bits of [`OpenFlags`], as a number and not as two flags: `O_RDONLY` is 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

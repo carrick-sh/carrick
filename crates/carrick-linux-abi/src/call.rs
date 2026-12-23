@@ -1,7 +1,8 @@
 //! Linux's calls: each CPU's numbers for them, and what they answer.
 //!
 //! What Linux does differently on its two CPUs is in this crate, and nobody outside it knows of any other
-//! difference: the numbers, the order of `clone`'s arguments, `struct stat`, and a few flags of an open file.
+//! difference: the numbers, the order of `clone`'s arguments, `struct stat`, a few flags of an open file, and how long a
+//! stack for signals has to be.
 use crate::{Errno, Fd, FileInfo, Pid, StatArm, StatX86, Tid};
 use carrick_arch::UserVa;
 use carrick_wire::Record;
@@ -217,6 +218,8 @@ pub trait Cpu: Copy + Debug + Eq + 'static {
     /// them.
     const O_DIRECT: u32;
     const O_LARGEFILE: u32;
+    /// `MINSIGSTKSZ`, in bytes. A handler's frame is longer on arm64. sigaltstack(2) answers ENOMEM to less.
+    const SHORTEST_SIGNAL_STACK: u64;
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum X86_64 {}
@@ -224,6 +227,7 @@ impl Cpu for X86_64 {
     type Stat = StatX86;
     const O_DIRECT: u32 = 0o40000;
     const O_LARGEFILE: u32 = 0o100000;
+    const SHORTEST_SIGNAL_STACK: u64 = 2048;
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Aarch64 {}
@@ -231,6 +235,7 @@ impl Cpu for Aarch64 {
     type Stat = StatArm;
     const O_DIRECT: u32 = 0o200000;
     const O_LARGEFILE: u32 = 0o400000;
+    const SHORTEST_SIGNAL_STACK: u64 = 5120;
 }
 
 pub(crate) mod only_here {
@@ -251,10 +256,8 @@ pub trait FromArg: Sized + only_here::OnlyHere {
     fn from_arg(raw: u64) -> Option<Self>;
 }
 
-/// A byte count for one `write` call, bounded at Linux's `0x7fff_f000` limit so a success can
-/// never collide with a negated [`Errno`].
-///
-/// The other calls that move bytes have the same limit: read(2), "Notes".
+/// How many bytes a call has moved: `write`, `writev`, `read` and `getrandom`. It's bounded at Linux's `0x7fff_f000`
+/// limit so a success can never collide with a negated [`Errno`]. read(2) has that in its "Notes".
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WriteCount(u32);

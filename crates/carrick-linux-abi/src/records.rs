@@ -2,10 +2,12 @@
 //!
 //! A program may have written anything into a record that it passes. So its fields are types that any bits are a
 //! value of, and a call makes something else of them.
-use crate::{FdWord, FromArg, Pid, Signal, SignalSet, Status, call::only_here::OnlyHere};
+use crate::{
+    Answer, Cpu, FdWord, FromArg, Pid, Signal, SignalSet, Status, call::only_here::OnlyHere,
+};
 use carrick_arch::UserVa;
-use carrick_wire::{Record, check, low_half, record, wrong};
-use core::{ffi::CStr, time::Duration};
+use carrick_wire::{Record, Writer, check, low_half, record, wrong};
+use core::{ffi::CStr, mem::offset_of, time::Duration};
 
 /// Records in which each bit says something, and a type of its own for one bit. Whoever asks for a flag asks for one, so
 /// there are no two ways to read the answer. And [`NONE`](PollEvents::NONE) is no flag: whether it's set has no answer.
@@ -146,6 +148,14 @@ flags! {
         RDHUP = 0x2000,
     }
 }
+/// How many of the descriptors have an answer: poll(2). 0 if the time was up first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadyCount(pub u32);
+impl From<ReadyCount> for Answer {
+    fn from(ready: ReadyCount) -> Answer {
+        Answer::number(ready.0)
+    }
+}
 impl TimeSpec {
     /// `None` if a number is negative, or if there's a whole second in the nanoseconds. ppoll(2) answers EINVAL then.
     pub fn duration(self) -> Option<Duration> {
@@ -180,6 +190,21 @@ record! {
     pub struct Gid(pub u32);
     /// Of 512 bytes, whatever the file system's own are.
     pub struct Blocks(pub u64);
+}
+/// Which rights a new file doesn't get, whatever its [`Mode`] says: umask(2). That takes only these nine bits, and answers
+/// the ones from before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Umask(u32);
+impl OnlyHere for Umask {}
+impl FromArg for Umask {
+    fn from_arg(raw: u64) -> Option<Umask> {
+        Some(Umask(low_half(raw) & 0o777))
+    }
+}
+impl From<Umask> for Answer {
+    fn from(mask: Umask) -> Answer {
+        Answer::number(mask.0)
+    }
 }
 /// What fstat(2) says about a file: stat(3type). Each CPU has a record of its own for that, which is made of this.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -314,8 +339,7 @@ impl UtsText {
     /// `None` if it's too long.
     pub fn new(text: &CStr) -> Option<UtsText> {
         let mut all = [0; 65];
-        let text = text.to_bytes_with_nul();
-        all.get_mut(..text.len())?.copy_from_slice(text);
+        Writer::new(&mut all).text(text)?;
         Some(UtsText(all))
     }
 }
@@ -346,11 +370,14 @@ record! {
     }
 }
 flags! {
-    /// sigaction(2) has them.
+    /// sigaction(2) has them. `rt_sigaction` keeps [`ALL`](SigActionFlags::ALL) of these, on both CPUs, and forgets any
+    /// other bit. sigaction(2), "Dynamically probing for flag bit support", tells programs to rely on that.
     pub struct SigActionFlags(u64) of SigActionFlag {
         NOCLDSTOP = 1,
         NOCLDWAIT = 2,
         SIGINFO = 4,
+        /// A program asks for this one and reads it back, to hear whether the kernel has it. Linux 5.11 and later do.
+        EXPOSE_TAGBITS = 0x800,
         RESTORER = 0x0400_0000,
         ONSTACK = 0x0800_0000,
         RESTART = 0x1000_0000,
@@ -391,20 +418,22 @@ impl SigStack {
             len,
         }
     }
+    /// If not, sigaltstack(2) answers ENOMEM. For a stack that is [`disabled`](SigStackFlags::disables) any length will do.
+    pub fn is_long_enough<C: Cpu>(self) -> bool {
+        self.len.0 >= C::SHORTEST_SIGNAL_STACK
+    }
 }
 
 record! {
-    /// What happened: the `siginfo_t` of sigaction(2). It's 128 bytes long, and most of them mean something else for
-    /// each signal. So far it has only what a child's end needs.
-    ///
-    /// **`waitid` writes `what` and `child`, and no other byte.** No page says so. `tests/records.rs` asks real
-    /// Linux, on both CPUs.
+    /// Room for the `siginfo_t` of sigaction(2), which is 128 bytes long. Most of them mean something else for each signal,
+    /// and that comes with the signals. So nobody can fill one in yet: `waitid` writes a [`ChildNews`].
     pub struct SigInfo {
-        pub what: SigWhat,
+        what: SigWhat,
         _gap: u32,
-        pub child: SigChild,
+        child: SigChild,
         _rest: [u8; 100],
     }
+    /// Which signal it's about, and why it came.
     pub struct SigWhat {
         signal: u32,
         errno: u32,
@@ -417,31 +446,52 @@ record! {
         status: u32,
     }
 }
-impl SigInfo {
+/// What `waitid` says of a child: two parts of a [`SigInfo`], and **no other byte of it**. No page says so.
+/// `tests/records.rs` asks real Linux, on both CPUs.
+///
+/// Whoever wrote a whole `SigInfo` would overwrite 104 bytes of the program's. So this isn't a record, and can't be
+/// copied out in one piece:
+/// ```compile_fail,E0277
+/// fn f(news: &carrick_linux_abi::ChildNews) -> usize { carrick_wire::bytes_of(news).len() }
+/// ```
+/// ```
+/// fn f(news: &carrick_linux_abi::ChildNews) -> usize { carrick_wire::bytes_of(&news.parts().0.1).len() }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChildNews {
+    what: SigWhat,
+    child: SigChild,
+}
+impl ChildNews {
     /// `CLD_EXITED` and `CLD_KILLED`.
     const EXITED: u32 = 1;
     const KILLED: u32 = 2;
     /// What `waitid` says with `WNOHANG` if no child has ended yet.
-    pub const NOBODY: SigInfo = SigInfo::of(0, 0, 0, Uid(0), 0);
+    pub const NOBODY: ChildNews = ChildNews::of(0, 0, 0, Uid(0), 0);
 
-    pub fn child(pid: Pid, user: Uid, how: Status) -> SigInfo {
+    pub fn new(pid: Pid, user: Uid, how: Status) -> ChildNews {
         let (code, status) = match how {
             Status::Exited(code) => (Self::EXITED, code.get()),
             Status::Signalled(signal) => (Self::KILLED, signal.get()),
         };
         let signal = Signal::SIGCHLD.get().into();
-        SigInfo::of(signal, code, pid.get(), user, status.into())
+        ChildNews::of(signal, code, pid.get(), user, status.into())
     }
-    const fn of(signal: u32, code: u32, pid: u32, user: Uid, status: u32) -> SigInfo {
-        SigInfo {
+    const fn of(signal: u32, code: u32, pid: u32, user: Uid, status: u32) -> ChildNews {
+        ChildNews {
             what: SigWhat {
                 signal,
                 errno: 0,
                 code,
             },
-            _gap: 0,
             child: SigChild { pid, user, status },
-            _rest: [0; 100],
         }
+    }
+    /// Each part, and how many bytes into the program's [`SigInfo`] it goes.
+    pub const fn parts(&self) -> ((usize, SigWhat), (usize, SigChild)) {
+        (
+            (offset_of!(SigInfo, what), self.what),
+            (offset_of!(SigInfo, child), self.child),
+        )
     }
 }

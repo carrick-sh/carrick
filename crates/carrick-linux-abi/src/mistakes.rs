@@ -36,6 +36,8 @@ carrick_wire::mistakes! {
     OnlyAddsThemAll => ["carrick-linux-abi a_record_has_a_flag_or_not" says "only"];
     /// A stack for signals that is disabled and in use at the same time.
     DisabledAndOnIt => ["carrick-linux-abi a_stack_is_wanted_or_not" says "flags 0x3"];
+    /// `waitid` for child 0 is taken for the caller's own group, as with `wait4`.
+    ZeroIsAChild => ["carrick-linux-abi whom_waitid_means" says "1 and 0x0"];
     /// A parent that asks how its child ended hears that signal 7 killed it, and not that its code was 7.
     ACodeLooksLikeASignal => ["carrick-linux-abi a_parent_hears_how_its_child_ended" says "after code"];
 }
