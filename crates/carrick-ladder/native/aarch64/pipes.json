@@ -1,0 +1,16 @@
+{
+  "program": "pipes",
+  "arch": "aarch64",
+  "program_sha256": "db867ecd79299337847dc89c90a27bb95f7444f622705141288fed85f9f52206",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 891,
+  "stdout_sha256": "81cb5eaef1713c5d3bf37583ff34ab19c6bceda484d5e80e470b4151ef25dca9",
+  "stdout": "writes of 4096 until it is full: 16\n4095 bytes less, and a write would wait: 1\n4096 bytes less, and a write would wait: 0\na write of 131072 answers 131072\nthe reader gets 131072\nall in order: 1\nlines from one of four writers: 500\nlines from one of four writers: 500\nlines from one of four writers: 500\nlines from one of four writers: 500\ntorn lines: 0\nafter the last writer, a read answers 0\nthe writer has gone, and a read answers 3\nand the next one 0\nthe reader goes while the writer waits: 0\nthe writer ignores SIGPIPE: 0\n  the writer ends with -13\nthe reader goes while the writer waits: 0\nthe writer ignores SIGPIPE: 1\n  a write answers -32\n  the writer ends with 0\nthe reader goes while the writer waits: 1\nthe writer ignores SIGPIPE: 0\n  the writer ends with -13\nthe reader goes while the writer waits: 1\nthe writer ignores SIGPIPE: 1\n  a write answers 65536\n  the writer ends with 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
