@@ -44,6 +44,26 @@ carrick_wire::mistakes! {
         says "something stayed behind"];
     /// An object ends where its last `Ref` is dropped, whatever lock is held there.
     ADropEndsItAtOnce => ["carrick-ladder a_ref_dropped_under_a_lock" says "it ended under the lock"];
+    /// An entry of a map doesn't look again at what is below it, once that has changed.
+    AnEntryForgetsWhatIsBelow => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
+        says "a map's entry is wrong about what is below it"];
+    /// Both parts of a mapping that was cut have the pages of the first.
+    BothPartsBeginAtTheFirst => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
+        says "is another one after step"];
+    /// A part of a mapping may be run. The CPUs are told of the pages at the mapping's old beginning.
+    ACutPublishesOtherPages => ["carrick-ladder a_cut_mappings_code_is_published"
+        says "a CPU doesn't run what is in page"];
+    /// A hole is cut into a mapping, and what is behind it is gone too.
+    ACutLosesWhatIsBehind => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
+        says "what the space says of page"];
+    /// A mapping goes in another's place. The old one is gone before there is memory for the new one.
+    MapTakesOutFirst => ["carrick-ladder a_map_that_fails_changes_nothing" says "it did half of it"];
+    /// A copy finds that a page is missing, and doesn't ask whether another is about to take its place.
+    ACopyTriesOnce => ["carrick-ladder a_mapping_takes_anothers_place"
+        says "there was always a page here"];
+    /// Somebody takes pages out of the tables, and never tells the other CPUs.
+    ShootdownIsDropped => ["carrick-ladder an_unmapped_page_is_gone_everywhere"
+        says "PAGE: nobody released a shootdown"];
     /// A space keeps a count on its first page table, so the frame never comes back.
     RootStaysOut => ["carrick-ladder an_empty_space_gives_back_its_root"
         says "the tables of old spaces came back"];
@@ -52,8 +72,11 @@ carrick_wire::mistakes! {
     /// New entries are written, but no barrier follows before the lock opens.
     EntriesNotPublished => ["carrick-ladder a_space_gives_back_every_frame"
         says "new entries weren't published"];
-    /// A right is taken away in the page tables, and the CPUs aren't told.
-    ProtectDoesntFlush => ["carrick-ladder a_right_goes_everywhere" says "a right was still there"];
+    /// A right or a page is taken away in the page tables, and the CPUs aren't told.
+    ProtectDoesntFlush => [
+        "carrick-ladder a_right_goes_everywhere" says "a right was still there",
+        "carrick-ladder an_unmapped_page_is_gone_everywhere" says "a right was still there",
+        "carrick-ladder a_mapping_takes_anothers_place" says "a page of before"];
     /// A CPU that remembers the page without the new right goes on refusing.
     /// AMD's look at the page table again first (AMD64 manual, Vol. 2, "Invalidation of Table Entry
     /// Upgrades"), so there only the number of flushes shows it. An Apple M4 does refuse, and there
