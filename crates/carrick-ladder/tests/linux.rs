@@ -588,11 +588,13 @@ mod on_carrick {
         })
     }
     /// Whoever sends both to one place, such as a terminal or `2>&1`, reads them in the order of the calls. The program
-    /// writes to one and then its answer to the other, 300 times.
+    /// writes to one and then its answer to the other, 300 times. Most writes go to the host in several pieces. So if
+    /// each output had a stream of its own, an answer would come before the last piece, however fast the host is.
     #[test]
     fn stdout_and_stderr_keep_their_order() {
         const INSIDE: &str = "CARRICK_INSIDE";
-        let all: Vec<_> = (1..=300).map(|n| (good(n, n), n as i64)).collect();
+        let lengths = (1..=300).map(|n| 100 * n);
+        let all: Vec<_> = lengths.map(|n| (good(n, n), n as i64)).collect();
         let case = Case::calls(all.clone());
         if env::var_os(INSIDE).is_some() {
             return alone(move || {
