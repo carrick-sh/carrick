@@ -7,7 +7,7 @@ pub(crate) mod spaces;
 use crate::{Extra, Pte, Regs, pte, trap};
 use carrick_arch::*;
 use carrick_wire::{
-    BootRecord, MAX_CPUS, must, wrong,
+    BootRecord, MAX_CPUS, check, must, wrong,
     x86::{DOORBELL_PORT, HALT_PORT, StealTime},
 };
 use core::{
@@ -27,7 +27,9 @@ pub struct X86;
 /// The kernel sees guest address `n` at `DIRECT + n`.
 const DIRECT: u64 = 0xffff_8000_0000_0000;
 fn window(at: Gpa) -> NonNull<u8> {
-    debug_assert!(at.0 < 512 << 30, "outside the window");
+    if cfg!(debug_assertions) {
+        check(at.0 < 512 << 30, "outside the window");
+    }
     let there = NonNull::new((DIRECT + at.0) as *mut u8);
     must(there, "the window is at zero")
 }
@@ -198,25 +200,25 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
         asm!("wrgsbase {}", in(reg) cpu);
         asm!("xsetbv", in("ecx") 0, in("eax") Extra::PARTS as u32, in("edx") 0);
     }
-    // Check boot limits after `segments::load` and `wrgsbase` so a failing assert writes a crash
+    // Check boot limits after `segments::load` and `wrgsbase` so a broken limit writes a crash
     // record via `here()` instead of resetting silently.
-    assert!(
+    check(
         record
             .ram_base
             .checked_add(record.ram_len)
             .is_some_and(|end| end <= WINDOW_LEN),
-        "guest RAM outside the 512 GiB direct window"
+        "guest RAM outside the 512 GiB direct window",
     );
-    assert!(
+    check(
         record
             .images_base
             .checked_add(record.images_len)
             .is_some_and(|end| end <= WINDOW_LEN),
-        "guest image area outside the 512 GiB direct window"
+        "guest image area outside the 512 GiB direct window",
     );
-    assert!(
+    check(
         record.cpus as usize <= MAX_CPUS,
-        "more CPUs than static slots"
+        "more CPUs than static slots",
     );
     spaces::init(record);
     interrupts::init();
@@ -239,7 +241,7 @@ struct Interrupted {
 }
 extern "C" fn on_kernel_trap(frame: &mut Interrupted, rbp: u64) {
     if trap::is_interrupt(frame.cause) {
-        return interrupts::on_interrupt(frame.cause);
+        return interrupts::on_interrupt(frame.cause, [frame.rip, frame.sp, rbp]);
     }
     let address = fault_address();
     // Only instructions in the recovery table touching the canonical user half (including the
@@ -319,7 +321,7 @@ unsafe impl Arch for X86 {
         // Another fault, in a copy, would change it.
         let address = fault_address();
         if trap::is_interrupt(cause) {
-            interrupts::on_interrupt(cause);
+            interrupts::on_interrupt(cause, [regs.rip, regs.rsp, regs.rbp]);
             unmask();
             return Trap::Pending;
         }
@@ -417,9 +419,9 @@ unsafe impl Arch for X86 {
         pages: [Frame; KernelStack::PAGES],
         table: Frame,
     ) -> (KernelStack, Option<Frame>) {
-        assert!(
+        check(
             place < Self::STACKS,
-            "there is no room for so many kernel stacks"
+            "there is no room for so many kernel stacks",
         );
         let place = place + MAX_CPUS;
         // SAFETY: the assembler made it, and all its uses are atomic.

@@ -8,7 +8,7 @@ use crate::flush_protocol::{self, FlushOps};
 use carrick_arch::CpuId;
 use carrick_arch::{Flush, Frame, Gpa, PAGE, VaRange};
 use carrick_wire::{
-    BootRecord,
+    BootRecord, wrong,
     x86::{FLUSHES_PARKED, StealTime},
 };
 use core::{
@@ -239,6 +239,9 @@ fn drop_here(range: VaRange) {
 }
 impl Flush for Flushing {
     fn wait(self) {
+        if wrong!(FlushReturnsEarly) {
+            return;
+        }
         let Ok(()) = flush_protocol::wait_flush(
             &HardwareOps { range: None },
             self.root.0,

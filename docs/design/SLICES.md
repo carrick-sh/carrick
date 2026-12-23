@@ -41,6 +41,7 @@ For builders. You don't need the debates behind this. **D4.3** means section 4.3
 15. **Read the workflow file after a merge.** One merge dropped the arm64 checks.
 16. **Tests that pin CPUs or share the process take one lock.**
 17. **Compile an interface before you hand it out,** with stubs, for every target. Seven signatures of slice 1 read well and couldn't be built.
+18. **A test in which two CPUs meet arranges the meeting and counts it.** It never waits for luck. `the_fault_path_answers_a_flush` met 100,000 times in seconds on nested KVM. On a quiet M4, 128 million rounds gave 12,619 meetings, and the test ran out of time. Three tests before it had the same fault.
 
 **Prototype code**
 
@@ -212,7 +213,7 @@ The acceptance test for any backend: a guest that uses only `Arch`, and rows tha
 | `kick_before_entry_runs_nothing` | new | no guest instruction runs |
 | `flush_never_late` | `flush` | no use of a page after its flush, 2 to 16 CPUs |
 | `a_parked_cpu_is_flushed` | `flush-parked`. Start from `520802385a` or later | x86-64: 0 late when KVM is asked. The control, which asks nobody, is late. On nested KVM a pass is not proof (the hypervisor may flush the guest TLB on reschedule), so `control_parked_cpu_not_flushed` stays ignored in hosted CI; the director runs both rows on bare-metal x86-64 KVM for every head that touches `carrick-kvm`, `carrick-cpu-x86`, or the flush |
-| `the_fault_path_answers_a_flush` | the deadlock in `on_fault` | no hang in 100,000 rounds |
+| `the_fault_path_answers_a_flush` | the deadlock in `on_fault` | no hang in 1,000 rounds. In each, all CPUs have faulted before the first flush, and an interrupt has reached each of them there. KVM hides the deadlock itself once it takes a waiting CPU off its core |
 | `ids_are_reused_safely` | `spaces` | nothing stale |
 | `rewritten_code_runs_new` | `code` | nothing stale, on the same CPU and on another |
 | `first_touch_makes_no_exit` | `memory` | no exits, and new memory is written before it's read |
@@ -409,7 +410,7 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 
 - **`protect` can't wait:** the toy writes its code into a page and then makes it runnable. It calls `publish_code` first if the pages become executable, writes each entry once with its new rights, and flushes once if any entry that was there has changed.
 - **A right that is only added needs that flush, too.** A CPU may still have the weaker entry, and would refuse what the tables allow. Both makers say so: Intel's manual (SDM Vol. 3, 5.10.4.3, "a spurious page-fault exception"), and Arm's guide to memory management (101811, section 8), which names "from read-only to read-write" among the changes that need an invalidate. Only an entry that was absent needs none. In this slice such a fault would end an innocent program.
-- **A new entry has to be published.** On arm64 the CPU may not see its own new entry before a barrier. `enter_user` has one, but `copy_user` has none, and the toy's `load` maps a page and writes to it at once. A refused copy would end an innocent program. So `Space::new` and `map` call `publish_entries` before they let go of their lock. `Tables` remembers in test builds that something was written, and stops if the lock opens first. Then `enter_user` no longer needs its own barrier, once `carrick-bare`'s own `map` publishes too.
+- **A new entry has to be published.** On arm64 the CPU may not see its own new entry before a barrier. `enter_user` has one, but `copy_user` has none, and the toy's `load` maps a page and writes to it at once. A refused copy would end an innocent program. So `Space::new` and `map` call `publish_entries` before they let go of their lock. `Tables` remembers in test builds that something was written, and stops if the lock opens first. Then `enter_user` no longer needs its own barrier, once `carrick-bare` publishes too, in its own `map` and in `replace` in `guest/faults.rs`. Without that, `the_fault_path_answers_a_flush` could see a second fault on arm64 after the repair.
 - **Nothing is allocated under a spinlock.** `map` counts the tables that it can need at most, and takes them first. What is left over goes back.
 - **Private pages in two levels:** a frame of 512 slots for each 2 MiB, and an array that names those frames. In one long array, 64 MiB would need 32 free frames side by side.
 - **A `Transfer` is the CPU's own copy, and nothing else.** Every page is there already, and `protect` has flushed. So what the CPU refuses is the program's mistake. Copying into a space that isn't active on this CPU, and trying again after a repair, stay `todo!("slice 2")`.
@@ -449,11 +450,15 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 
 **Interrupts and kicks get their promise here** (D4.3), before the first reply rests on it. Each adapter puts a full fence before the hypervisor's call, unless its maker's documentation promises as much. Apple's text for `hv_gic_set_spi` says nothing about it. `Kick::send` becomes a `swap`: by Rust's rules, a second kicker's plain `store` cuts off what the first one did.
 
+**Not every way out goes through `on_stop`.** T1's review listed them. So T5 looks in three places, and an `Error` can come from each: `on_stop`; `Roster::failure`, for a CPU that couldn't be made; and how each CPU's thread ended, for a panic in `run`, in the bell or in `on_stop` itself. A crash's text comes from a kernel that may be broken, so `Crash` prints it with `escape_debug`.
+
+**An embedder can read how often the host refused to run the guest:** `Machine::entry_refusals` passes on what the adapter counts (D4.2, #4436).
+
 **`Captured` needs no thread.** Copying bytes into a `Vec` is no I/O, so the CPU's own thread does it and answers. That stays when the reactor comes.
 
 **`peer` is here from the start.** It is the first guest that uses the host's interrupt and the doorbell through our own CPU layers. On the m4 those two have never met. Better here than in T6.
 
-*Tests, on both:* `each_slot_is_answered_once`, `a_malformed_slot_stops_the_machine` (one case; 1.4 has the table), `captured_bytes_come_out_in_order`, `a_kernel_that_panics_says_why`, `shutdown_joins_every_thread`. *Planted:* `ReplyDoesntInterrupt`, `SlotNotChecked`. *It checks itself:* only a slot that is out gets an answer.
+*Tests, on both:* `each_slot_is_answered_once`, `a_malformed_slot_stops_the_machine` (one case; 1.4 has the table), `captured_bytes_come_out_in_order`, `a_kernel_that_panics_says_why`, `a_panic_in_the_bell_is_an_error`, `a_cpu_that_cant_be_made_is_an_error`, `shutdown_joins_every_thread`. *Planted:* `ReplyDoesntInterrupt`, `SlotNotChecked`, `FailureNotLookedAt`. *It checks itself:* only a slot that is out gets an answer.
 
 ### T6 Output and commands: the line (B)
 
@@ -1067,7 +1072,7 @@ pub struct Machine;                         // `Clone`. The last one to go stops
 impl Machine {
     pub fn new(system: System) -> Result<Machine, Error>;          pub fn builder(system: System) -> Builder;
     pub fn run(&self, what: impl Into<LaunchSpec>) -> Result<Running, Error>;
-    pub fn shutdown(self, grace: Duration) -> Result<(), ShutdownError>;
+    pub fn shutdown(self, grace: Duration) -> Result<(), ShutdownError>;   pub fn entry_refusals(&self) -> u64;
     #[doc(hidden)] pub fn shutdown_counted(self, grace: Duration) -> Result<Counts, ShutdownError>;   // for exact tests
 }
 impl Builder {                              // two CPUs and 1 GiB, unless told otherwise

@@ -1,0 +1,112 @@
+//! What a machine leaves behind: how its kernel died, and what it had counted.
+use crate::{CpuId, Gpa, GuestRam, RegisterValue};
+use carrick_wire::{Atomics, BootRecord, Count, CrashRecord, TraceRing, index};
+use std::{
+    fmt,
+    sync::atomic::{AtomicU8, AtomicU32, Ordering::*},
+};
+
+/// One CPU's last words.
+#[derive(Clone, Debug)]
+pub struct Crash {
+    pub cpu: CpuId,
+    /// The kernel's own number for the thread that was running.
+    pub thread: u64,
+    pub why: String,
+    /// The program counter, the stack pointer, the frame pointer, the cause and the address.
+    pub site: [u64; 5],
+}
+impl fmt::Display for Crash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [pc, sp, fp, cause, addr] = self.site;
+        write!(
+            f,
+            "cpu {} thread {:#x} crashed: {} (pc={pc:#x} sp={sp:#x} fp={fp:#x} cause={cause:#x} addr={addr:#x})",
+            self.cpu.0, self.thread, self.why,
+        )
+    }
+}
+/// One CPU's registers.
+#[derive(Clone, Debug)]
+pub struct RegisterFile(pub Vec<RegisterValue>);
+
+/// All of it, for whoever has to explain why the machine died.
+#[derive(Clone, Debug)]
+pub struct Wreck {
+    /// What ended it, in the words of whoever noticed.
+    pub why: String,
+    pub crashes: Vec<Crash>,
+    /// Those of the CPUs that somebody asked in time.
+    pub registers: Vec<(CpuId, RegisterFile)>,
+}
+impl fmt::Display for Wreck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.why)?;
+        for crash in &self.crashes {
+            write!(f, "\n{crash}")?;
+        }
+        if self.registers.is_empty() {
+            f.write_str("\nnobody read the registers")?;
+        }
+        for (cpu, RegisterFile(all)) in &self.registers {
+            write!(f, "\ncpu {} registers:", cpu.0)?;
+            for r in all {
+                write!(f, " {:#x}={:#x}", r.register, r.value)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What each CPU that gave up says about it. Good at any time.
+///
+/// # Panics
+/// If `record` isn't what [`KernelFile::load`](crate::KernelFile::load) returned for this RAM.
+pub fn crashes(ram: &GuestRam, record: &BootRecord) -> Vec<Crash> {
+    let all = one_each::<CrashRecord>(ram, record.crash, record.cpus);
+    let given_up = all.filter(|(_, left)| left.text_len.load(Acquire) != 0);
+    given_up
+        .map(|(cpu, left)| Crash {
+            cpu,
+            thread: left.thread.load(Relaxed),
+            why: said(&left.text_len, &left.text),
+            site: left.site.each_ref().map(|word| word.load(Relaxed)),
+        })
+        .collect()
+}
+/// How often each [`Count`] happened, in its order and over all CPUs. Exact once every CPU has stopped.
+///
+/// # Panics
+/// As for [`crashes`].
+pub fn counts(ram: &GuestRam, record: &BootRecord) -> [u64; Count::ALL] {
+    let mut all = [0u64; Count::ALL];
+    for (_, ring) in one_each::<TraceRing>(ram, record.trace, record.cpus) {
+        for (sum, count) in all.iter_mut().zip(&ring.counts) {
+            // A broken kernel may have written anything there.
+            *sum = sum.saturating_add(count.load(Relaxed));
+        }
+    }
+    all
+}
+/// What a guest has written into `text`, if it wrote the length last. Anything goes, so it may come out
+/// cut short or with replacement characters, but never as an error.
+pub fn said(len: &AtomicU32, text: &[AtomicU8]) -> String {
+    let len = index(len.load(Acquire).into());
+    let raw: Vec<u8> = text.iter().take(len).map(|b| b.load(Relaxed)).collect();
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
+/// What the loader placed for each CPU, side by side from `first` on.
+fn one_each<'a, T: Atomics + 'a>(
+    ram: &'a GuestRam,
+    first: u64,
+    cpus: u32,
+) -> impl Iterator<Item = (CpuId, &'a T)> {
+    const OURS: &str = "the loader placed them in this RAM";
+    let len = u64::from(cpus).checked_mul(size_of::<T>() as u64);
+    let len = len.expect(OURS);
+    let all = ram.bytes(Gpa(first), len).expect(OURS);
+    let places = (0..index(len)).step_by(size_of::<T>());
+    let each = places.map(move |at| all.view(at).expect(OURS));
+    (0..).map(CpuId).zip(each)
+}

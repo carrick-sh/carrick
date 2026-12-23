@@ -19,7 +19,8 @@ fn whole_blocks(n: u64) -> bool {
 pub const RAM_BASE: Gpa = Gpa(4 << 30);
 /// The most RAM that leaves an address for one image. For `reach`, see [`Images::after`].
 pub fn most_ram(reach: u64) -> u64 {
-    reach.saturating_sub(RAM_BASE.0 + BLOCK as u64)
+    const BESIDES: u64 = RAM_BASE.0 + BLOCK as u64;
+    reach.saturating_sub(BESIDES)
 }
 
 /// The whole of guest RAM: one mapping, aligned to 2 MiB, which a forked child doesn't inherit. It
@@ -100,11 +101,13 @@ fn reserve(len: usize) -> io::Result<NonNull<u8>> {
     let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE;
     let start = map(whole, libc::PROT_READ | libc::PROT_WRITE, flags, -1)?;
     let before = start.align_offset(BLOCK);
+    // `before` is less than a block.
+    let after = BLOCK.saturating_sub(before);
     // SAFETY: gives back the ends of the mapping just made, and keeps the aligned middle.
     unsafe {
         let host = start.add(before);
         unmap(start.as_ptr(), before);
-        unmap(host.add(len).as_ptr(), BLOCK - before);
+        unmap(host.add(len).as_ptr(), after);
         Ok(host)
     }
 }
@@ -211,7 +214,8 @@ impl Images {
     pub fn after(ram: u64, reach: u64) -> Result<Images, CreateError> {
         let base = RAM_BASE.0.saturating_add(ram);
         let left = reach.saturating_sub(base).min(Images::MOST);
-        let room = left - left % BLOCK as u64;
+        const STEP: u64 = BLOCK as u64;
+        let room = left.saturating_sub(left % STEP);
         if room == 0 {
             let what = "guest addresses for this much RAM and an image after it";
             return Err(CreateError::Lacks(what));
@@ -236,11 +240,14 @@ impl Images {
         map: impl FnOnce(Gpa, &ImageFile, usize) -> io::Result<()>,
     ) -> Result<Gpa, MapError> {
         let mut mapped = (self.mapped.lock()).expect("a hypervisor call doesn't panic");
-        let used: u64 = mapped.iter().map(|image| image.len as u64).sum();
-        if image.len as u64 > self.room - used {
+        let mut lens = mapped.iter().map(|image| image.len as u64);
+        let used = lens.try_fold(0u64, |sum, len| sum.checked_add(len));
+        let used = used.ok_or(MapError::NoRoom)?;
+        let end = used.checked_add(image.len as u64);
+        if end.is_none_or(|end| end > self.room) {
             return Err(MapError::NoRoom);
         }
-        let at = Gpa(self.base.0 + used);
+        let at = Gpa(self.base.0.checked_add(used).ok_or(MapError::NoRoom)?);
         map(at, &image, mapped.len()).map_err(MapError::Host)?;
         mapped.push(image);
         Ok(at)

@@ -324,6 +324,7 @@ impl<T> Grave<T> {
         // SAFETY: both are used once, and `begin` frees the memory.
         unsafe {
             let at: *mut ManuallyDrop<T> = Box::into_raw(ManuallyDrop::take(&mut old.0));
+            #[expect(clippy::disallowed_methods, reason = "it is moved, not made of bytes")]
             let value = ManuallyDrop::into_inner(at.read());
             at.cast::<u8>().write_bytes(1, size_of::<T>());
             GRAVES.with(|g| g.borrow_mut().push((at.cast(), Layout::new::<T>())));

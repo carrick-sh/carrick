@@ -1,6 +1,6 @@
 //! What a kernel leaves for whoever reads the wreckage: one ring of events and one crash record for
 //! each CPU. The host may read both at any time.
-use crate::Atomics;
+use crate::{Atomics, laid_out};
 use core::{
     mem::offset_of,
     sync::atomic::{AtomicU8, AtomicU32, AtomicU64},
@@ -90,15 +90,15 @@ unsafe impl Atomics for TraceRing {}
 // SAFETY: as above.
 unsafe impl Atomics for CrashRecord {}
 const _: () = {
-    assert!(size_of::<Entry>() == 32);
-    assert!(offset_of!(Entry, time) == 0 && offset_of!(Entry, event) == 8);
-    assert!(offset_of!(Entry, thread) == 12);
-    assert!(offset_of!(Entry, a) == 16 && offset_of!(Entry, b) == 24);
-    assert!(Count::ALL == 15);
-    assert!(size_of::<TraceRing>() == 128 + 2048 * 32);
-    assert!(offset_of!(TraceRing, next) == 0 && offset_of!(TraceRing, counts) == 8);
-    assert!(offset_of!(TraceRing, entries) == 128);
-    assert!(size_of::<CrashRecord>() == 512);
-    assert!(offset_of!(CrashRecord, text_len) == 0 && offset_of!(CrashRecord, thread) == 8);
-    assert!(offset_of!(CrashRecord, site) == 16 && offset_of!(CrashRecord, text) == 56);
+    laid_out(size_of::<Entry>() == 32);
+    laid_out(offset_of!(Entry, time) == 0 && offset_of!(Entry, event) == 8);
+    laid_out(offset_of!(Entry, thread) == 12);
+    laid_out(offset_of!(Entry, a) == 16 && offset_of!(Entry, b) == 24);
+    laid_out(Count::ALL == 15);
+    laid_out(size_of::<TraceRing>() == 128 + 2048 * 32);
+    laid_out(offset_of!(TraceRing, next) == 0 && offset_of!(TraceRing, counts) == 8);
+    laid_out(offset_of!(TraceRing, entries) == 128);
+    laid_out(size_of::<CrashRecord>() == 512);
+    laid_out(offset_of!(CrashRecord, text_len) == 0 && offset_of!(CrashRecord, thread) == 8);
+    laid_out(offset_of!(CrashRecord, site) == 16 && offset_of!(CrashRecord, text) == 56);
 };

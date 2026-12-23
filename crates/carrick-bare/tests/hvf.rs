@@ -1,7 +1,7 @@
 //! The shared `carrick-bare` tests on Apple's hypervisor.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
-use carrick_bare::{End, GUEST_PROFILE, passes, run as run_raw};
+use carrick_bare::{End, GUEST_PROFILE, TESTS, TestKernel, passes, run as run_raw};
 use carrick_hvf::Hvf;
 use carrick_wire::{CpuId, HaltCode};
 use std::{
@@ -32,8 +32,8 @@ fn find_guest_executable(stdout: &str) -> Option<PathBuf> {
     None
 }
 
-fn guest() -> &'static [u8] {
-    static GUEST: OnceLock<Vec<u8>> = OnceLock::new();
+fn guest() -> &'static TestKernel {
+    static GUEST: OnceLock<TestKernel> = OnceLock::new();
     GUEST.get_or_init(|| {
         let path = match std::env::var_os("CARRICK_BARE_GUEST") {
             Some(path) => PathBuf::from(path),
@@ -64,7 +64,9 @@ fn guest() -> &'static [u8] {
                     .expect("cargo json output did not name the built guest executable")
             }
         };
-        std::fs::read(&path).unwrap_or_else(|why| panic!("read {}: {why}", path.display()))
+        let file =
+            std::fs::read(&path).unwrap_or_else(|why| panic!("read {}: {why}", path.display()));
+        TestKernel { file, tests: TESTS }
     })
 }
 
@@ -219,6 +221,13 @@ fn control_own_range_not_flushed() {
 }
 
 #[test]
+fn the_fault_path_answers_a_flush() {
+    for cpus in [2, 4] {
+        run("the_fault_path_answers_a_flush", cpus, 1_000);
+    }
+}
+
+#[test]
 fn space_switch_drops_old_mapping() {
     for cpus in [1, 2, 4] {
         run("space_switch_drops_old_mapping", cpus, 1_000);
@@ -239,5 +248,21 @@ fn control_code_without_publish() {
         assert_eq!(end.halt, HaltCode::FATAL, "{cpus} CPUs: {end}");
         assert!(end.crashes.is_empty(), "{cpus} CPUs: {end}");
         assert!(end.words.contains("old code"), "{cpus} CPUs: {end}");
+    }
+}
+
+#[test]
+fn flush_waits_for_readers() {
+    // Ten machines and not one with more rounds: without the barrier, most show it within 100 rounds,
+    // but now and then one never does (#4457).
+    for (cpus, rounds) in [(2, 1000), (4, 1000)].repeat(10) {
+        let end = run("flush_waits_for_readers", cpus, rounds);
+        assert!(end.out[1] > 0, "readers never copied page 2 on {cpus} CPUs");
+        assert_eq!(
+            end.out[2],
+            u64::from(rounds),
+            "only {} of {rounds} rounds aimed at an active reader on {cpus} CPUs",
+            end.out[2]
+        );
     }
 }

@@ -32,9 +32,13 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(carrick_planted)"] }
 [workspace.lints.clippy]
 # A crate denies this once its piece has landed.
 todo = "warn"
-# `clippy.toml` lists the types. `scripts/lint.sh` turns it on for the crates that may not use them.
+# `clippy.toml` lists them. `scripts/lint.sh` turns each on for the crates that may not use them.
 disallowed_types = "allow"
+disallowed_macros = "allow"
 # Bytes. `clippy.toml` has the functions.
+little_endian_bytes = "warn"
+host_endian_bytes = "warn"
+big_endian_bytes = "warn"
 indexing_slicing = "warn"
 # Numbers.
 cast_possible_truncation = "warn"
