@@ -1,0 +1,489 @@
+//! The images on disk.
+use crate::{
+    Digest, Error, Limits, Packed, Platform, Reference, Settings, Step, Watch, go_on,
+    manifest::{Blob, Document, Manifest, choose},
+    registry::Registry,
+    settings,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeSet,
+    fmt,
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+
+/// A folder with images in it.
+#[derive(Debug)]
+pub struct Store {
+    root: PathBuf,
+}
+
+/// An image that is there, with all that it needs.
+#[derive(Debug)]
+pub struct Image {
+    id: Digest,
+    settings: Settings,
+    layers: Vec<Layer>,
+}
+
+/// One layer of an image: a tar, packed as it came.
+#[derive(Debug)]
+pub struct Layer {
+    digest: Digest,
+    size: u64,
+    packed: Packed,
+    unpacked: Digest,
+    file: PathBuf,
+}
+
+/// What an image is called here. A name may stand for one image on each kind of CPU.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Name {
+    pub name: Reference,
+    pub platform: Platform,
+}
+
+/// One line of a list of images.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Listed {
+    pub name: Name,
+    /// The digest of its manifest.
+    pub id: Digest,
+    /// How many bytes its blobs have. Other images may share some of them.
+    pub size: u64,
+}
+
+/// All that the store has.
+#[derive(Debug)]
+pub struct Listing {
+    pub images: Vec<Listed>,
+    /// Those that can't be read. No clean-up is possible while there is one.
+    pub damaged: Vec<Error>,
+}
+
+/// What a clean-up has deleted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Freed {
+    pub files: usize,
+    pub bytes: u64,
+}
+
+/// What stands in the file for a name.
+#[derive(Debug, Serialize, Deserialize)]
+struct Entry {
+    #[serde(flatten)]
+    name: Name,
+    manifest: Digest,
+}
+
+const ENTRY: &str = "carrick-image.json";
+
+impl fmt::Display for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} for {}", self.name, self.platform)
+    }
+}
+
+impl Image {
+    /// The digest of its manifest.
+    pub fn id(&self) -> &Digest {
+        &self.id
+    }
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+    /// The lowest one first: each changes what those before it have made. The same one may be there twice.
+    pub fn layers(&self) -> &[Layer] {
+        &self.layers
+    }
+}
+
+impl Layer {
+    /// The digest of the file as it is here, packed.
+    pub fn digest(&self) -> &Digest {
+        &self.digest
+    }
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+    pub fn packed(&self) -> Packed {
+        self.packed
+    }
+    /// The digest that the tar has once it's unpacked. Nobody has checked it: that is up to whoever unpacks it.
+    pub fn unpacked(&self) -> &Digest {
+        &self.unpacked
+    }
+    pub fn open(&self) -> Result<File, Error> {
+        File::open(&self.file).map_err(disk("open", &self.file))
+    }
+}
+
+/// For `map_err`: what we were doing, and with which file.
+fn disk(doing: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Error {
+    let path = path.to_owned();
+    move |why| Error::Disk { doing, path, why }
+}
+
+impl Store {
+    /// The store in this folder. If there is none, it makes an empty one.
+    pub fn open(root: &Path) -> Result<Store, Error> {
+        let store = Store { root: root.into() };
+        for dir in [store.pool(), store.names()] {
+            fs::create_dir_all(&dir).map_err(disk("make the folder", &dir))?;
+        }
+        Ok(store)
+    }
+
+    /// Gets an image from its registry, and gives it this name here. What the store has already, it doesn't get again.
+    pub fn pull(
+        &self,
+        name: &Reference,
+        platform: Platform,
+        limits: &Limits,
+        watch: Watch<'_>,
+    ) -> Result<Image, Error> {
+        let mut registry = Registry::new(name, *limits)?;
+        let (id, bytes) = find(&mut registry, name, platform, limits)?;
+        let Document::One(manifest) = Document::read(&bytes, limits)? else {
+            return Err(Error::NotAnImage(
+                "a list of images has another list in it".into(),
+            ));
+        };
+        let itself = Blob {
+            size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            digest: id.clone(),
+        };
+        self.keep(&itself, &mut &*bytes, &registry, watch)?;
+        for (n, blob) in manifest.blobs().enumerate() {
+            if self.has(blob) {
+                go_on(watch, Step::Known(&blob.digest))?;
+            } else {
+                let mut from = registry.blob(&blob.digest)?;
+                self.keep(blob, &mut from, &registry, watch)?;
+            }
+            // Those are first. If they are for another CPU, nobody needs the layers.
+            if n == 0 {
+                self.settings(&manifest, platform)?;
+            }
+        }
+        let image = self.put_together(&id, platform)?;
+        let name = Name {
+            name: name.clone(),
+            platform,
+        };
+        let dir = self.folder(&name);
+        fs::create_dir_all(&dir).map_err(disk("make the folder", &dir))?;
+        let entry = serde_json::to_vec_pretty(&Entry { name, manifest: id });
+        let file = dir.join(ENTRY);
+        let entry = entry.map_err(|why| disk("write", &file)(why.into()))?;
+        fs::write(&file, entry).map_err(disk("write", &file))?;
+        Ok(image)
+    }
+
+    /// The image that has this name here. It asks no registry.
+    pub fn image(&self, name: &Reference, platform: Platform) -> Result<Option<Image>, Error> {
+        let name = Name {
+            name: name.clone(),
+            platform,
+        };
+        let file = self.folder(&name).join(ENTRY);
+        match self.entry(&file)? {
+            Some(entry) => self.put_together(&entry.manifest, platform).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// All images, in the order of their names.
+    pub fn list(&self) -> Result<Listing, Error> {
+        let mut all = Listing {
+            images: Vec::new(),
+            damaged: Vec::new(),
+        };
+        for entry in self.entries()? {
+            let listed = entry.and_then(|entry| {
+                let size = self.manifest(&entry.manifest)?.size().unwrap_or(u64::MAX);
+                Ok(Listed {
+                    name: entry.name,
+                    id: entry.manifest,
+                    size,
+                })
+            });
+            match listed {
+                Ok(image) => all.images.push(image),
+                Err(why) => all.damaged.push(why),
+            }
+        }
+        all.images.sort();
+        Ok(all)
+    }
+
+    /// Takes a name away. `what` is a name, or the beginning of an ID. Returns the names that are gone.
+    ///
+    /// The blobs stay until the next [`Store::clean_up`].
+    pub fn remove(&self, what: &str) -> Result<Vec<Name>, Error> {
+        let mut gone = Vec::new();
+        if let Ok(name) = what.parse::<Reference>() {
+            let dir = self.of_every_cpu(&name);
+            for platform in Platform::ALL {
+                let name = Name {
+                    name: name.clone(),
+                    platform,
+                };
+                if self.folder(&name).exists() {
+                    gone.push(name);
+                }
+            }
+            if !gone.is_empty() {
+                fs::remove_dir_all(&dir).map_err(disk("delete", &dir))?;
+                return Ok(gone);
+            }
+        }
+        let start = what.strip_prefix("sha256:").unwrap_or(what);
+        for entry in self.entries()?.into_iter().flatten() {
+            if !start.is_empty() && entry.manifest.hex().starts_with(start) {
+                let dir = self.folder(&entry.name);
+                fs::remove_dir_all(&dir).map_err(disk("delete", &dir))?;
+                gone.push(entry.name);
+            }
+        }
+        if gone.is_empty() {
+            return Err(Error::NotThere(what.to_owned()));
+        }
+        Ok(gone)
+    }
+
+    /// Deletes every blob that no image needs. If one image can't be read, it deletes nothing.
+    pub fn clean_up(&mut self) -> Result<Freed, Error> {
+        let mut used = BTreeSet::new();
+        let mut unreadable = Vec::new();
+        for entry in self.entries()? {
+            let needs = entry.and_then(|entry| Ok((self.manifest(&entry.manifest)?, entry)));
+            match needs {
+                Ok((manifest, entry)) => {
+                    used.extend(manifest.blobs().map(|blob| blob.digest.clone()));
+                    used.insert(entry.manifest);
+                }
+                Err(why) => unreadable.push(why),
+            }
+        }
+        if !unreadable.is_empty() {
+            return Err(Error::Unreadable(unreadable));
+        }
+        let mut freed = Freed::default();
+        for (file, name) in files(&self.pool())? {
+            // Whatever has another name isn't ours.
+            let Some(digest) = Digest::from_hex(&name) else {
+                continue;
+            };
+            if !used.contains(&digest) {
+                freed.delete(&file)?;
+            }
+        }
+        Ok(freed)
+    }
+
+    /// Everything that a manifest names, if it's there.
+    fn put_together(&self, id: &Digest, platform: Platform) -> Result<Image, Error> {
+        let manifest = self.manifest(id)?;
+        let (settings, unpacked) = self.settings(&manifest, platform)?;
+        let layers = manifest.layers.into_iter().zip(unpacked);
+        let layers = layers.map(|((blob, packed), unpacked)| {
+            let file = self.blob(&blob.digest);
+            if !self.has(&blob) {
+                let why = format!("it should have {} bytes", blob.size);
+                return Err(Error::Damaged { file, why });
+            }
+            Ok(Layer {
+                digest: blob.digest,
+                size: blob.size,
+                packed,
+                unpacked,
+                file,
+            })
+        });
+        Ok(Image {
+            id: id.clone(),
+            settings,
+            layers: layers.collect::<Result<_, _>>()?,
+        })
+    }
+
+    fn manifest(&self, id: &Digest) -> Result<Manifest, Error> {
+        // It was small enough when it came, whatever the limit was then.
+        let any = Limits {
+            image: u64::MAX,
+            ..Limits::default()
+        };
+        match Document::read(&self.short(id)?, &any)? {
+            Document::One(manifest) => Ok(manifest),
+            Document::Each(_) => Err(Error::Damaged {
+                file: self.blob(id),
+                why: "it's a list of images".into(),
+            }),
+        }
+    }
+    fn settings(
+        &self,
+        it: &Manifest,
+        platform: Platform,
+    ) -> Result<(Settings, Vec<Digest>), Error> {
+        settings::read(&self.short(&it.settings.digest)?, platform, it.layers.len())
+    }
+    /// A manifest or an image's settings, as they came.
+    fn short(&self, digest: &Digest) -> Result<Vec<u8>, Error> {
+        let file = self.blob(digest);
+        let mut bytes = Vec::new();
+        let open = File::open(&file).map_err(disk("open", &file))?;
+        let mut some = open.take(Limits::DOCUMENT);
+        some.read_to_end(&mut bytes).map_err(disk("read", &file))?;
+        if Digest::of(&bytes) != *digest {
+            let why = "its bytes have another digest than its name says".into();
+            return Err(Error::Damaged { file, why });
+        }
+        Ok(bytes)
+    }
+
+    fn has(&self, blob: &Blob) -> bool {
+        let there = fs::metadata(self.blob(&blob.digest));
+        there.is_ok_and(|it| it.is_file() && it.len() == blob.size)
+    }
+
+    /// Writes a blob to the disk.
+    fn keep(
+        &self,
+        blob: &Blob,
+        from: &mut dyn Read,
+        registry: &Registry,
+        watch: Watch<'_>,
+    ) -> Result<(), Error> {
+        let mut bytes = Vec::new();
+        from.read_to_end(&mut bytes)
+            .map_err(|why| registry.failed(why))?;
+        let got = Digest::of(&bytes);
+        if got != blob.digest {
+            let wanted = blob.digest.clone();
+            return Err(Error::WrongDigest { wanted, got });
+        }
+        let path = self.blob(&blob.digest);
+        let mut file = File::create(&path).map_err(disk("make", &path))?;
+        let (digest, size) = (&blob.digest, blob.size);
+        go_on(watch, Step::Begins { blob: digest, size })?;
+        let mut there = 0u64;
+        for some in bytes.chunks(64 << 10) {
+            file.write_all(some).map_err(disk("write", &path))?;
+            there = there.saturating_add(u64::try_from(some.len()).unwrap_or(u64::MAX));
+            go_on(
+                watch,
+                Step::Has {
+                    blob: digest,
+                    bytes: there,
+                    size,
+                },
+            )?;
+        }
+        go_on(watch, Step::Kept(digest))
+    }
+
+    fn pool(&self) -> PathBuf {
+        self.root.join("blobs").join("sha256")
+    }
+    fn blob(&self, digest: &Digest) -> PathBuf {
+        self.pool().join(digest.hex())
+    }
+    fn names(&self) -> PathBuf {
+        self.root.join("images")
+    }
+    fn of_every_cpu(&self, name: &Reference) -> PathBuf {
+        let mut path = self.names().join(name.registry());
+        path.extend(name.repository().split('/'));
+        path.extend(name.tag());
+        path.extend(name.digest().map(Digest::hex));
+        path
+    }
+    fn folder(&self, name: &Name) -> PathBuf {
+        let platform = name.platform.to_string().replace('/', "_");
+        self.of_every_cpu(&name.name)
+            .join(format!("__platform__{platform}"))
+    }
+
+    /// Every name, or why it can't be read.
+    fn entries(&self) -> Result<Vec<Result<Entry, Error>>, Error> {
+        let mut entries = Vec::new();
+        let mut folders = vec![self.names()];
+        while let Some(dir) = folders.pop() {
+            for (path, name) in files(&dir)? {
+                if path.is_dir() {
+                    folders.push(path);
+                } else if name == ENTRY {
+                    entries.extend(self.entry(&path).transpose());
+                }
+            }
+        }
+        Ok(entries)
+    }
+    fn entry(&self, file: &Path) -> Result<Option<Entry>, Error> {
+        let bytes = match fs::read(file) {
+            Ok(bytes) => bytes,
+            Err(why) if why.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(why) => return Err(disk("read", file)(why)),
+        };
+        let entry = serde_json::from_slice(&bytes);
+        entry.map(Some).map_err(|why| Error::Damaged {
+            file: file.into(),
+            why: why.to_string(),
+        })
+    }
+}
+
+impl Freed {
+    fn delete(&mut self, file: &Path) -> Result<(), Error> {
+        let size = fs::symlink_metadata(file)
+            .map_err(disk("look at", file))?
+            .len();
+        fs::remove_file(file).map_err(disk("delete", file))?;
+        self.files = self.files.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(size);
+        Ok(())
+    }
+}
+
+/// Asks the registry for the image with this name, for this CPU. If the name has a digest, what comes has it too.
+fn find(
+    registry: &mut Registry,
+    name: &Reference,
+    platform: Platform,
+    limits: &Limits,
+) -> Result<(Digest, Vec<u8>), Error> {
+    let get = |registry: &mut Registry, wanted: &Digest| {
+        let bytes = registry.manifest(&wanted.to_string())?;
+        let got = Digest::of(&bytes);
+        if got != *wanted {
+            let wanted = wanted.clone();
+            return Err(Error::WrongDigest { wanted, got });
+        }
+        Ok((got, bytes))
+    };
+    let (id, bytes) = match name.digest() {
+        Some(digest) => get(registry, digest)?,
+        None => {
+            let bytes = registry.manifest(name.tag().unwrap_or("latest"))?;
+            (Digest::of(&bytes), bytes)
+        }
+    };
+    match Document::read(&bytes, limits)? {
+        Document::One(_) => Ok((id, bytes)),
+        Document::Each(all) => get(registry, choose(&all, platform)?),
+    }
+}
+
+/// What is in a folder, with its name.
+fn files(dir: &Path) -> Result<Vec<(PathBuf, String)>, Error> {
+    let all = fs::read_dir(dir).map_err(disk("list", dir))?;
+    let all = all.map(|one| {
+        let one = one.map_err(disk("list", dir))?;
+        Ok((one.path(), one.file_name().to_string_lossy().into_owned()))
+    });
+    all.collect()
+}
