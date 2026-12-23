@@ -1,5 +1,6 @@
 //! Level 0 x86_64 block translator and soft-TLB probe emitter.
 
+use carrick_wire::wrong;
 use iced_x86::{
     Code, ConditionCode, Encoder, Instruction, InstructionInfoFactory, MemoryOperand, Mnemonic,
     OpAccess, OpKind, Register,
@@ -16,7 +17,9 @@ use crate::context::{
     EXIT_REASON_CFLOW, EXIT_REASON_CONTINUE, EXIT_REASON_EXCEPTION, EXIT_REASON_SENSITIVE,
     EXIT_REASON_SYSCALL, pack_slow_path_meta,
 };
-use crate::decode::{CflowKind, gpr_index, is_fp_arithmetic, is_memory_kind, supported_body};
+use crate::decode::{
+    CflowKind, gpr_index, is_fp_arithmetic, is_locked, is_memory_kind, supported_body,
+};
 use crate::mmu::is_canonical_va;
 
 /// Failed host JIT operation, distinct from a guest architectural exception.
@@ -618,7 +621,7 @@ fn emit_mem_insn_storing(
         size,
         access_code,
         align16,
-        insn.has_lock_prefix(),
+        is_locked(insn),
     );
 
     emit_mov_r15_disp32_from_gpr(code, CTX_PROBE_SPILL0_OFF as i32, 0);
@@ -737,6 +740,9 @@ fn emit_rewritten_mem_op(
             4 => Register::ECX,
             _ => Register::RCX,
         });
+    }
+    if wrong!(LockPrefixDropped) {
+        rewritten.set_has_lock_prefix(false);
     }
     let virt = begin_virt_r14_r15(out, &mut rewritten, info_factory, false);
     // Rebase before choosing a high-byte stand-in: the original base and

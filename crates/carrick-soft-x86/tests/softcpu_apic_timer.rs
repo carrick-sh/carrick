@@ -995,7 +995,7 @@ fn block_tsc_clock_counts_guest_work_and_wakes_hlt_at_the_deadline() {
     assert!(machine.context().now_tsc() >= 2 * ticks_per_block);
     // A host kick can return from HLT without delivering the timer.
     assert!(matches!(
-        machine.step_with_kick(&|| true).unwrap(),
+        machine.step_with_kick(&kicked_meanwhile()).unwrap(),
         Some(SoftMachineExit::Hlt { .. })
     ));
     assert_eq!(machine.context().lapic().timer_fire_count(), 0);
@@ -1818,9 +1818,16 @@ fn a_chained_loop_runs_its_budget_through_successor_links() {
     }
 }
 
+/// A kick that isn't there yet when the launch begins, but is at the next look.
+fn kicked_meanwhile() -> impl Fn() -> bool {
+    let looked = std::cell::Cell::new(false);
+    move || looked.replace(true)
+}
+
 /// Negative witness for the kick bound: a kick raised while the guest spins
 /// in a chained loop ends the launch at the next block boundary, not at the
-/// budget. The predicate reports the kick on its fifth evaluation.
+/// budget. The predicate reports the kick on its fifth evaluation: once before
+/// the first block, and then after each.
 #[test]
 fn a_host_kick_ends_a_chained_loop_at_the_next_block() {
     let mut machine = dispatcher_spinning_machine();
@@ -1833,15 +1840,15 @@ fn a_host_kick_ends_a_chained_loop_at_the_next_block() {
         .running()
         .run_chain(CHAIN_QUANTUM, &kicked, |_, _| {})
         .unwrap();
-    assert_eq!((launch.blocks, launch.exit), (5, None));
-    assert_eq!(machine.context().gpr[reg::RCX], 5);
+    assert_eq!((launch.blocks, launch.exit), (4, None));
+    assert_eq!(machine.context().gpr[reg::RCX], 4);
     assert_eq!(machine.context().rip, CODE_VA);
 }
 
 /// Negative witness for interrupts: a vector latched into `IRR` while the
 /// guest spins in a chained loop ends the launch at the next block boundary,
 /// and the next launch delivers it. The predicate injects on its seventh
-/// evaluation, after the seventh block; the eighth block's boundary sees it.
+/// evaluation, after the sixth block; the seventh block's boundary sees it.
 #[test]
 fn an_injected_interrupt_ends_a_chained_loop_and_is_delivered_next() {
     let mut machine = dispatcher_spinning_machine();
@@ -1858,8 +1865,8 @@ fn an_injected_interrupt_ends_a_chained_loop_and_is_delivered_next() {
         .running()
         .run_chain(CHAIN_QUANTUM, &inject, |_, _| {})
         .unwrap();
-    assert_eq!((launch.blocks, launch.exit), (8, None));
-    assert_eq!(machine.context().gpr[reg::RCX], 8);
+    assert_eq!((launch.blocks, launch.exit), (7, None));
+    assert_eq!(machine.context().gpr[reg::RCX], 7);
     assert!(machine.context().lapic().irr_bit(CHAIN_VECTOR));
     let launch = machine
         .running()
@@ -1869,7 +1876,7 @@ fn an_injected_interrupt_ends_a_chained_loop_and_is_delivered_next() {
         matches!(launch.exit, Some(SoftMachineExit::IoOut { port: 0x81, .. })),
         "the handler runs next: {launch:?}"
     );
-    assert_eq!(machine.context().gpr[reg::RCX], 8);
+    assert_eq!(machine.context().gpr[reg::RCX], 7);
 }
 
 /// Negative witness for the timer bound: nothing a chained loop reads per
@@ -3202,7 +3209,7 @@ fn a_direct_call_chains_to_its_callee_inside_translated_code() {
 
 /// How many blocks a warmed spinning machine runs inside translated code
 /// before its launch first looks for asynchronous work: the launch whose
-/// predicate reports a kick on its first evaluation.
+/// predicate reports a kick on its first evaluation after that.
 fn warmed_spinning_machine() -> (SoftMachine<ApicTestMemory>, u64) {
     let warm = |machine: &mut SoftMachine<ApicTestMemory>| {
         let launch = machine
@@ -3215,7 +3222,7 @@ fn warmed_spinning_machine() -> (SoftMachine<ApicTestMemory>, u64) {
     warm(&mut control);
     let stride = control
         .running()
-        .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
+        .run_chain(CHAIN_QUANTUM, &kicked_meanwhile(), |_, _| {})
         .unwrap()
         .blocks;
     assert!(
@@ -3229,21 +3236,20 @@ fn warmed_spinning_machine() -> (SoftMachine<ApicTestMemory>, u64) {
 
 /// A kick that arrives after the dispatcher looked ends the chain at the
 /// very next edge, not at the fuel bound. The predicate raises the kick
-/// during its first evaluation, which reports the state before it: exactly
+/// during its first evaluation after a block, which reports the state before it: exactly
 /// the window between the dispatcher's look and the next block. The launch
 /// then runs one more block (whose edge sees the attention word) and ends.
 #[test]
 fn a_kick_after_the_look_ends_the_chain_at_the_next_edge() {
     let (mut machine, stride) = warmed_spinning_machine();
     let node = machine.apic_node();
-    let kicked = std::cell::Cell::new(false);
+    let looks = std::cell::Cell::new(0);
     let kick = || {
-        let was = kicked.get();
-        if !was {
-            kicked.set(true);
+        looks.set(looks.get() + 1);
+        if looks.get() == 2 {
             node.kick();
         }
-        was
+        looks.get() > 2
     };
     let launch = machine
         .running()
@@ -3274,9 +3280,10 @@ fn a_kick_after_the_look_ends_the_chain_at_the_next_edge() {
 fn an_interrupt_latched_after_the_look_is_taken_after_one_block() {
     let (mut machine, stride) = warmed_spinning_machine();
     let node = machine.apic_node();
-    let injected = std::cell::Cell::new(false);
+    let looks = std::cell::Cell::new(0);
     let inject = || {
-        if !injected.replace(true) {
+        looks.set(looks.get() + 1);
+        if looks.get() == 2 {
             assert!(node.inject_interrupt(CHAIN_VECTOR));
         }
         false
@@ -4390,7 +4397,7 @@ fn chain_work_counters_attribute_links_written_drops_by_cause_and_stepping() {
     machine.context_mut().rflags |= 1 << 16;
     let stepped = machine
         .running()
-        .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
+        .run_chain(CHAIN_QUANTUM, &kicked_meanwhile(), |_, _| {})
         .unwrap();
     assert_eq!(stepped.blocks, 1);
     assert_eq!(machine.cpu().stepping_launch_count(), 1);
@@ -5203,11 +5210,11 @@ fn stepping_launches_drop_link_and_follow_nothing_across_all_five_inputs() {
 
         // Next launch: RF=1 stepping launch must retire ONLY `inc rdx` (1 insn,
         // NOT `inc rdx; jmp B`), leaving RIP at CODE_VA + 6 (`jmp B`). Pass
-        // full CHAIN_QUANTUM budget with `&|| true` so `step_block_in_run_polled`
+        // full CHAIN_QUANTUM budget with `kicked_meanwhile` so `step_block_in_run_polled`
         // gets full fuel and we inspect exactly one dispatcher launch.
         let rf_step = machine
             .running()
-            .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
+            .run_chain(CHAIN_QUANTUM, &kicked_meanwhile(), |_, _| {})
             .unwrap();
         assert_eq!(rf_step.blocks, 1, "stepping launch must not chain");
         assert_eq!(machine.context().rip, CODE_VA + 6, "only `inc rdx` retired");
@@ -5240,7 +5247,7 @@ fn stepping_launches_drop_link_and_follow_nothing_across_all_five_inputs() {
         assert_eq!(machine.context().rip, jmp_target_rip);
         let rf_jmp_step = machine
             .running()
-            .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
+            .run_chain(CHAIN_QUANTUM, &kicked_meanwhile(), |_, _| {})
             .unwrap();
         assert_eq!(rf_jmp_step.blocks, 1);
         assert_eq!(machine.context().rip, CODE_VA + 8);
@@ -5272,7 +5279,7 @@ fn stepping_launches_drop_link_and_follow_nothing_across_all_five_inputs() {
         assert_eq!(iret_jmp2.blocks, 1);
         let rf_jmp_step2 = machine
             .running()
-            .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
+            .run_chain(CHAIN_QUANTUM, &kicked_meanwhile(), |_, _| {})
             .unwrap();
         assert_eq!(
             rf_jmp_step2.blocks, 1,
@@ -5537,23 +5544,23 @@ fn stepping_launches_drop_link_and_follow_nothing_across_all_five_inputs() {
                 machine.context_mut().dr[7] = 0x1;
             }
             // Step 3 instructions one launch at a time with full CHAIN_QUANTUM
-            // fuel (`&|| true` stops run_chain after one dispatcher launch):
+            // fuel (`kicked_meanwhile` stops run_chain after one dispatcher launch):
             // each launch must retire 1 insn (`inc rcx`, `inc rdx`, `jmp B`)
             // and never chain.
             machine.context_mut().rip = CODE_VA;
             let s1 = machine
                 .running()
-                .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
+                .run_chain(CHAIN_QUANTUM, &kicked_meanwhile(), |_, _| {})
                 .unwrap();
             assert_eq!((s1.blocks, machine.context().rip), (1, CODE_VA + 3));
             let s2 = machine
                 .running()
-                .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
+                .run_chain(CHAIN_QUANTUM, &kicked_meanwhile(), |_, _| {})
                 .unwrap();
             assert_eq!((s2.blocks, machine.context().rip), (1, CODE_VA + 6));
             let s3 = machine
                 .running()
-                .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
+                .run_chain(CHAIN_QUANTUM, &kicked_meanwhile(), |_, _| {})
                 .unwrap();
             assert_eq!((s3.blocks, machine.context().rip), (1, CODE_VA + 8));
 
@@ -6096,7 +6103,7 @@ fn invariant_m_mode_key_cannot_change_inside_a_chained_launch() {
                 // before C runs — including when B is `MOV CR4`!
                 let first = machine
                     .running()
-                    .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
+                    .run_chain(CHAIN_QUANTUM, &kicked_meanwhile(), |_, _| {})
                     .unwrap();
                 assert_eq!(
                     first.blocks, 5,
@@ -6304,7 +6311,10 @@ fn invariant_s_step_bit_cannot_turn_on_inside_a_chained_launch() {
                     // `IRR[CHAIN_VECTOR]` stays pending (IF=0). Clear that one-shot
                     // attention edge with a 1-block launch, then reset `rcx`/`rip`
                     // so the pass 1 launch chains A(4x) -> B(STI) in one dispatch.
-                    let drain = machine.running().run_chain(1, &|| true, |_, _| {}).unwrap();
+                    let drain = machine
+                        .running()
+                        .run_chain(1, &kicked_meanwhile(), |_, _| {})
+                        .unwrap();
                     assert_eq!(drain.exit, None);
                     let ctx = machine.context_mut();
                     ctx.gpr[reg::RCX] = 0;
@@ -6319,7 +6329,7 @@ fn invariant_s_step_bit_cannot_turn_on_inside_a_chained_launch() {
                 let exit = if pass == 1 {
                     let first = machine
                         .running()
-                        .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
+                        .run_chain(CHAIN_QUANTUM, &kicked_meanwhile(), |_, _| {})
                         .unwrap();
                     assert_eq!(
                         first.blocks, 5,
@@ -6383,7 +6393,7 @@ fn invariant_s_step_bit_cannot_turn_on_inside_a_chained_launch() {
             if pass == 1 {
                 let first = machine
                     .running()
-                    .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
+                    .run_chain(CHAIN_QUANTUM, &kicked_meanwhile(), |_, _| {})
                     .unwrap();
                 assert_eq!(
                     first.blocks, 5,

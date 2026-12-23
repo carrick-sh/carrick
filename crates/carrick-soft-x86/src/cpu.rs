@@ -10,9 +10,10 @@ use carrick_soft::{
     ExtentTable, InventoryTerminal, SOFT_TLB_REGIME_SLOTS, SoftRequester, SoftSeatError, SoftTlb,
     SoftTlbRegimeKey, VaMatch,
 };
-use carrick_wire::x86::XSave;
+use carrick_wire::{wrong, x86::XSave};
 use iced_x86::{Instruction, Mnemonic};
 use std::mem::offset_of;
+use std::sync::atomic::{Ordering::SeqCst, fence};
 
 use crate::GuestCpuidView;
 use crate::block::{BlockExit, BlockFetchFault, PlannedBlock, plan_block_from_memory};
@@ -1059,22 +1060,33 @@ impl SoftCpu {
         // A linked block is validated exactly as a keyed hit is: the link
         // only replaced the lookup.
         let cached = found.map(|(_, b)| b).filter(|b| {
-            let epoch_fresh =
-                domain_code_epoch != 0 && b.validated_epoch.get() == domain_code_epoch;
-            let code = self.ctx.seat.code();
-            let unchanged = epoch_fresh
-                || (b.plan.code_pages.iter()).all(|p| code.is_still(p.frame, p.version));
-            if !unchanged {
+            if wrong!(CounterBeforeTheWalk) {
+                carrick_soft::linger();
+            }
+            let pages = &b.plan.code_pages;
+            let ctx = &mut self.ctx;
+            if !pages
+                .iter()
+                .all(|p| crate::mmu::code_page_tlb_matches_running(ctx, mem, p))
+            {
                 return false;
             }
-            let tlb_ok =
-                b.plan.code_pages.iter().all(|page| {
-                    crate::mmu::code_page_tlb_matches_running(&mut self.ctx, mem, page)
-                });
-            if tlb_ok && !epoch_fresh && domain_code_epoch != 0 {
-                b.validated_epoch.set(domain_code_epoch);
+            // This comes after the walk. That may have found an entry which somebody wrote a moment ago, with new code
+            // behind it. A store to code counts up before anybody can see it, so then the count has moved too.
+            let code = self.ctx.seat.code();
+            let epoch = if wrong!(CounterBeforeTheWalk) {
+                domain_code_epoch
+            } else {
+                code.epoch()
+            };
+            if epoch != 0 && b.validated_epoch.get() == epoch {
+                return true;
             }
-            tlb_ok
+            let unchanged = pages.iter().all(|p| code.is_still(p.frame, p.version));
+            if unchanged && epoch != 0 {
+                b.validated_epoch.set(epoch);
+            }
+            unchanged
         });
         // The block runs borrowed from its cache slot: nothing between here
         // and its exit can reach the cache, so the entry needs no reference
@@ -1463,7 +1475,14 @@ impl Engine<'_> {
                     op,
                     raw,
                     ..
-                } => self.handle_sensitive_exit(*va, *resume, *op, raw, mem),
+                } => {
+                    // All serializing instructions are among these. Before the next instruction runs, every store
+                    // must be where the others see it (Intel's Software Developer's Manual, volume 3A, "Serializing
+                    // Instructions"). No test notices when this is gone: something on the way to the next block
+                    // always happens to be locked.
+                    fence(SeqCst);
+                    self.handle_sensitive_exit(*va, *resume, *op, raw, mem)
+                }
                 _ => Ok(SoftCpuExit::Continue {
                     next_rip: self.ctx.rip,
                 }),

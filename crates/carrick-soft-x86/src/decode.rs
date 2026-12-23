@@ -1,5 +1,6 @@
 //! x86_64 instruction decoder and classifier for `carrick-soft-x86`.
 
+use carrick_wire::wrong;
 use iced_x86::{
     Code, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
 };
@@ -218,6 +219,12 @@ fn decode_rdssp(bytes: &[u8]) -> Option<(usize, SensitiveOp)> {
             is_64: (rex & 0x08) != 0,
         },
     ))
+}
+
+/// Does the CPU lock the memory that this instruction changes? `XCHG` does so without the prefix as well (Intel's
+/// Software Developer's Manual, volume 3A, "Software Controlled Bus Locking").
+pub(crate) fn is_locked(insn: &Instruction) -> bool {
+    insn.has_lock_prefix() || (insn.mnemonic() == Mnemonic::Xchg && !wrong!(XchgIsntLocked))
 }
 
 /// Decode and classify one x86_64 instruction at `va` from `bytes` (up to 15 bytes).

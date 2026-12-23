@@ -1,6 +1,7 @@
 //! Variable-length x86_64 basic-block planner for `carrick-soft-x86`.
 
 use carrick_soft::{Checked, code::Open};
+use carrick_wire::wrong;
 use iced_x86::{Decoder, DecoderError, DecoderOptions, Instruction};
 
 use crate::context::SoftCpuContext;
@@ -114,8 +115,14 @@ fn fetch_code_chunk<M: SoftMmuMemory>(
         ctx.seat.code().is_still(page.frame, page.version)
     };
     // It hasn't been out since it found this page, so the page is still there (#3644).
-    if let Some(page) = pages.iter().find(|page| page.va == page_va) {
+    if wrong!(BlockMixesVersions) {
+        carrick_soft::linger();
+    }
+    if let Some(page) = pages.iter_mut().find(|page| page.va == page_va) {
         return if read(ctx, page, dst) {
+            Ok(())
+        } else if wrong!(BlockMixesVersions) {
+            page.version = ctx.seat.code().version(page.frame);
             Ok(())
         } else {
             Err(NoBytes::Moved)

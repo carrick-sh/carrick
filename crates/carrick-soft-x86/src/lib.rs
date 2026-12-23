@@ -6,36 +6,56 @@
 //! `apic` is the interrupt controller with its timer.
 //!
 //! It came from the old carrick, `main` at 0dca8939e7. On any other machine this crate is empty.
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#![expect(
-    clippy::indexing_slicing,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::little_endian_bytes,
-    clippy::disallowed_methods,
-    clippy::wildcard_enum_match_arm,
-    clippy::fn_params_excessive_bools,
-    clippy::let_underscore_must_use,
-    reason = "imported from main at 0dca8939e7: 1.7c"
+#![cfg_attr(
+    all(target_os = "linux", target_arch = "x86_64"),
+    expect(
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss,
+        clippy::little_endian_bytes,
+        clippy::disallowed_methods,
+        clippy::wildcard_enum_match_arm,
+        clippy::fn_params_excessive_bools,
+        clippy::let_underscore_must_use,
+        reason = "imported from main at 0dca8939e7: 1.7c"
+    )
 )]
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod apic;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod avx;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod block;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod cflow;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod context;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod cpu;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod cpuid;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod decode;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod emit;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod machine;
+#[cfg(carrick_planted)]
+pub mod mistakes;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod mmu;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod msr;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod privileged;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod span;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod tables;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use apic::{
     ApicCluster, ApicNode, BLOCK_TSC_FOLD_BLOCKS, LAPIC_APR_OFFSET, LAPIC_DEFAULT_PHYS_BASE,
     LAPIC_DFR_OFFSET, LAPIC_EOI_OFFSET, LAPIC_ESR_ILLEGAL_REG_ADDRESS, LAPIC_ESR_OFFSET,
@@ -55,19 +75,28 @@ pub use apic::{
     LAPIC_TMR_BASE_OFFSET, LAPIC_TPR_OFFSET, LAPIC_VERSION_DEFAULT, LAPIC_VERSION_OFFSET,
     LapicTimerMode, LocalApic, ManualTscClock, MonotonicTscClock, TscClock,
 };
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use block::{BlockExit, BlockFetchFault, MAX_INSN_BYTES, PlannedBlock, plan_block_from_memory};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use cflow::{compute_effective_va, eval_cc, resolve_cflow};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use context::{
     AdmitRefused, DescriptorTablePtr, FxsaveArea, HostAccess, SoftCpuContext, SoftSegment,
     X86Exception, X86ExceptionVector, reg,
 };
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use cpu::{
     JitCodeBuffer, RunningContext, RunningCpu, SoftCpu, SoftCpuExit, SoftCpuNewError, X86_RESIDENCY,
 };
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use cpuid::{CpuidAuthority, CpuidRegs, DEFAULT_TSC_HZ, GuestCpuidView};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use decode::{CflowKind, DecodedInsn, InsnClass, SensitiveOp, classify, gpr_index};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use emit::{EmitError, EmittedBlock, JitStage, emit_block};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use machine::{ChainedLaunch, RunningMachine, SoftMachine, SoftMachineExit};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use mmu::{
     Access, AuthenticatedDescriptorWords, AuthenticatedGpa, Cpl, CpuAccessMode, DescriptorRefusal,
     DomainCompletion, ExtentEditError, ExtentRecord, ExtentTable, FrameGpa, GuestVa, HostVa,
@@ -82,6 +111,7 @@ pub use mmu::{
     SoftWalker, Stage1Gpa, WalkOutcome, cpu_access_mode, is_canonical_va, read_guest_bytes,
     tlb_tag_mode_bits, translate_va, translate_with_frame, write_guest_bytes,
 };
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use msr::{
     DEFAULT_IA32_APIC_BASE, DEFAULT_IA32_PAT, EFER_LMA, EFER_LME, EFER_NXE, EFER_SCE,
     EFER_VALID_MASK, MSR_IA32_APIC_BASE, MSR_IA32_CSTAR, MSR_IA32_EFER, MSR_IA32_FMASK,

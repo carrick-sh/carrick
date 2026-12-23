@@ -6,6 +6,7 @@
 //! escalation), and Ring-0 port I/O exits so CPL0 kernels (including `carrick-x86-cpl0-fixture`)
 //! execute deterministically without `/dev/kvm`.
 
+use carrick_wire::wrong;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
@@ -273,6 +274,8 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
     /// up to `budget` blocks, following each block's plain control flow to
     /// its successor without returning here (#3644).
     ///
+    /// If there is a kick already, it does nothing at all.
+    ///
     /// The chain ends, and the next launch polls again, as soon as any of
     /// these holds after a block:
     ///
@@ -321,10 +324,18 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
         host_kicked: &dyn Fn() -> bool,
         mut retired: impl FnMut(u64, u64),
     ) -> Result<ChainedLaunch, EmitError> {
+        let head_rip = self.machine.cpu.context().rip;
+        // This comes before an interrupt is delivered, too: whoever kicks wants the CPU as it is.
+        if !wrong!(KickWaitsForABlock) && host_kicked() {
+            return Ok(ChainedLaunch {
+                blocks: 0,
+                last_rip: head_rip,
+                exit: None,
+            });
+        }
         let _ = self.machine.cpu.poll_apic_timer();
 
         let ctx = self.machine.cpu.context();
-        let head_rip = ctx.rip;
         // IRR still latches at the deadline. Apply the grace only at CPU recognition
         // in CPL3. CPL0 and HLT must handle a ready timer at the usual boundary.
         let bypass_timer_grace = ctx.cpl != 3 || ctx.halted;
@@ -454,7 +465,7 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChainedLaunch {
     /// Budget steps the launch spent: the blocks it ran, or one for a launch
-    /// that only delivered an interrupt or stayed halted.
+    /// that only delivered an interrupt or stayed halted. None if it was kicked before.
     pub blocks: u64,
     /// Start RIP of the launch's last block (or the launch's RIP when it ran none).
     pub last_rip: u64,

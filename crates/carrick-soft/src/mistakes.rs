@@ -3,31 +3,31 @@ carrick_wire::mistakes! {
     // The flush protocol has two sides at each end, and each needs its full fence.
     /// A CPU takes its seat, and doesn't see a request that didn't see the CPU.
     ClaimWithoutFence => ["carrick-soft invalidation::loom_models::holds::a_cpu_comes_beside_a_request_to_all"
-        says "neither counted nor flushed"];
+        says "neither counted nor flushed"] only_on "x86_64";
     InstallWithoutFence => ["carrick-soft invalidation::loom_models::holds::a_context_comes_beside_a_request"
-        says "neither counted nor served"];
+        says "neither counted nor served"] only_on "x86_64";
     EnterWithoutFence => ["carrick-soft invalidation::loom_models::holds::a_cpu_enters_beside_a_request"
-        says "entered stale without a kick"];
+        says "entered stale without a kick"] only_on "x86_64";
     /// Whoever asks looks at the CPUs before anybody can see the request.
     IssueWithoutFence => [
         "carrick-soft invalidation::loom_models::holds::a_context_comes_beside_a_request" says "neither counted nor served",
-        "carrick-soft invalidation::loom_models::holds::a_cpu_comes_beside_a_request_to_all" says "neither counted nor flushed"];
+        "carrick-soft invalidation::loom_models::holds::a_cpu_comes_beside_a_request_to_all" says "neither counted nor flushed"] only_on "x86_64";
     OweWithoutFence => ["carrick-soft invalidation::loom_models::holds::a_cpu_enters_beside_a_request"
-        says "entered stale without a kick"];
+        says "entered stale without a kick"] only_on "x86_64";
 
     // Stopping everybody, and waiting for them.
-    ComeInWithoutFence => ["carrick-soft model::holds::a_cpu_comes_in_as_another_stops_it" says "Causality violation"];
-    StopWithoutFence => ["carrick-soft model::holds::a_cpu_comes_in_as_another_stops_it" says "Causality violation"];
-    SleepWithoutFence => ["carrick-soft model::holds::a_cpu_comes_in_as_another_stops_it" says "a thread sleeps for ever"];
-    WakeWithoutFence => ["carrick-soft model::holds::a_cpu_comes_in_as_another_stops_it" says "a thread sleeps for ever"];
+    ComeInWithoutFence => ["carrick-soft model::holds::a_cpu_comes_in_as_another_stops_it" says "Causality violation"] only_on "x86_64";
+    StopWithoutFence => ["carrick-soft model::holds::a_cpu_comes_in_as_another_stops_it" says "Causality violation"] only_on "x86_64";
+    SleepWithoutFence => ["carrick-soft model::holds::a_cpu_comes_in_as_another_stops_it" says "a thread sleeps for ever"] only_on "x86_64";
+    WakeWithoutFence => ["carrick-soft model::holds::a_cpu_comes_in_as_another_stops_it" says "a thread sleeps for ever"] only_on "x86_64";
     /// A locked access across two pages keeps out only other ones like it (bug 5 of #4397).
     LockStopsNobody => [
         "carrick-soft model::holds::a_cpu_comes_in_as_another_stops_it" says "Causality violation",
         "carrick-soft-x86 split_vs_lock" says "an update across two pages was lost",
-        "carrick-soft-x86 split_vs_store" says "an update across two pages was lost"];
+        "carrick-soft-x86 split_vs_store" says "an update across two pages was lost"] only_on "x86_64";
 
     /// A CPU that comes in serves what it owes, and doesn't wake who waits for that.
-    ServesAndTellsNobody => ["carrick-soft-x86 first_run" says "got no further"];
+    ServesAndTellsNobody => ["carrick-soft-x86 first_run" says "got no further"] only_on "x86_64";
 
     // Storing.
     /// A helper stores the same bytes twice, as C's `memcpy` does with a short piece (bug 6).
@@ -37,23 +37,23 @@ carrick_wire::mistakes! {
         "carrick-soft-x86 turns_avx" says "a second store wiped out the answer",
         "carrick-soft-x86 turns_x87" says "a second store wiped out the answer",
         "carrick-soft-x86 turns_frame" says "a second store wiped out the answer",
-        "carrick-soft-x86 turns_split" says "a second store wiped out the answer"];
+        "carrick-soft-x86 turns_split" says "a second store wiped out the answer"] only_on "x86_64";
     /// Sixteen aligned bytes go in two pieces, though a CPU with AVX promises one.
-    StoreInHalves => ["carrick-soft-x86 tear_16" says "it saw half of a 16-byte store"];
+    StoreInHalves => ["carrick-soft-x86 tear_16" says "it saw half of a 16-byte store"] only_on "x86_64";
 
     // Code that changes.
     /// A CPU that finds a page half way to code doesn't wait (bug 2).
     OnlyTheFirstWaits => [
         "carrick-soft code::tests::whoever_finds_a_page_half_way_waits_too" says "only the first one waits",
-        "carrick-soft-x86 second_run" says "it ran a page that somebody could still write"];
+        "carrick-soft-x86 second_run" says "it ran a page that somebody could still write"] only_on "x86_64";
     /// A store to a page of code can be seen while its old translation still runs (bug 3).
-    StoreSeenFirst => ["carrick-soft-x86 smc_self" says "it saw the new bytes, and ran the old ones"];
+    StoreSeenFirst => ["carrick-soft-x86 smc_self" says "it saw the new bytes, and ran the old ones"] only_on "x86_64";
     /// The engine doesn't know that the page holds code.
     BlindCode => [
         "carrick-soft-x86 smc_flag" says "it ran the old code",
         "carrick-soft-x86 smc_self" says "it saw the new bytes, and ran the old ones",
         "carrick-soft-x86 smc_rep" says "it ran the old code of one of three pages",
-        "carrick-soft-x86 code_remap" says "it ran a page that had moved"];
+        "carrick-soft-x86 code_remap" says "it ran a page that had moved"] only_on "x86_64";
     /// The host uses a frame again without waiting for the CPUs that may still store there.
-    NoWait => ["carrick-soft-x86 retire" says "it stored into a frame that the host had taken"];
+    NoWait => ["carrick-soft-x86 retire" says "it stored into a frame that the host had taken"] only_on "x86_64";
 }

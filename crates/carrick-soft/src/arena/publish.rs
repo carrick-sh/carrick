@@ -15,13 +15,11 @@ pub enum PublishError {
     UnsupportedHost,
 }
 
-/// Make `len` bytes just stored at `start` visible to this host's instruction
-/// fetch. x86_64 checks stores against the instructions it holds by physical
-/// address (Intel SDM Vol. 3A, "Self-Modifying Code"), whichever linear
-/// address the store went through: the buffer's own writable mapping, or the
-/// kernel's when an arena slot is written through its descriptor. The block
-/// is first entered after that system call (or the buffer's `mprotect`)
-/// returns, so there is nothing to do.
+/// Make `len` bytes just stored at `start` visible to this host's instruction fetch.
+///
+/// The code is written through one address and runs at another. Intel asks for a serializing instruction in between, on
+/// the CPU that runs it (Software Developer's Manual, volume 3A, "Self-Modifying Code"). There is none here. What there
+/// is: a system call (or the buffer's `mprotect`), and thousands of instructions. 1.7c decides whether that will do.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn publish_instructions(_start: *const u8, _len: usize) -> Result<(), PublishError> {
     Ok(())

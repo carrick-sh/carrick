@@ -172,6 +172,7 @@ dependencies = [
  "carrick-machine",
  "carrick-mem",
  "carrick-soft",
+ "carrick-soft-x86",
  "carrick-sync",
  "carrick-wire",
  "libc",
