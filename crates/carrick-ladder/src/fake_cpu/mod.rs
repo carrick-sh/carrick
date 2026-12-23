@@ -62,6 +62,9 @@ pub struct Machine {
 struct One {
     head: CpuHead,
     woken: Condvar,
+    /// How many interrupts have come.
+    #[cfg(carrick_planted)]
+    rang: AtomicUsize,
     /// Only the CPU and its own clock use this lock, so it tells no CPU anything about another.
     alarm: Mutex<Option<Ticks>>,
     /// There is a new alarm.
@@ -103,6 +106,8 @@ impl Machine {
                 .map(|cpu| One {
                     head: CpuHead::new(CpuId(cpu)),
                     woken: Condvar::new(),
+                    #[cfg(carrick_planted)]
+                    rang: AtomicUsize::new(0),
                     alarm: Mutex::new(None),
                     clock: Condvar::new(),
                 })
@@ -163,11 +168,11 @@ impl Machine {
         if cfg!(miri) {
             return;
         }
-        if !wrong!(AWakeFallsInTheGap) {
-            // It looks and falls asleep in one step, under this lock. So it has either seen that, or hears us.
-            drop(self.power());
-        }
-        one.woken.notify_one()
+        // It looks and falls asleep in one step, under this lock. So it has either seen that, or hears us.
+        drop(self.power());
+        one.woken.notify_one();
+        #[cfg(carrick_planted)]
+        one.rang.fetch_add(1, SeqCst);
     }
     fn idle(&self, one: &One) {
         let asleep = || one.head.pending.load(SeqCst) == 0;
@@ -179,9 +184,22 @@ impl Machine {
         }
         let me = one.head.id.0 as usize;
         let mut power = self.power();
-        while asleep() {
+        loop {
+            #[cfg(carrick_planted)]
+            let before = one.rang.load(SeqCst);
+            if !asleep() {
+                break;
+            }
             power.idle[me] = true;
             self.look_around(&power);
+            #[cfg(carrick_planted)]
+            if wrong!(AWakeFallsInTheGap) {
+                drop(power);
+                while one.rang.load(SeqCst) == before {
+                    thread::yield_now()
+                }
+                power = self.power();
+            }
             power = one.woken.wait(power).expect("a panic ends the process");
             power.idle[me] = false;
         }
