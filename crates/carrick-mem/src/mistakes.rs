@@ -2,6 +2,9 @@
 carrick_wire::mistakes! {
     /// A look at all live objects finds one whose last `Ref` has gone, and it ends twice.
     WalkFindsTheDead => ["carrick-ladder a_pool_knows_who_is_live" says "isn't what I have"];
+    /// Whoever walks from object to object goes on after one of another pool, on that one's list.
+    WalkFollowsAStranger => ["carrick-ladder control_a_walk_after_a_stranger"
+        says "it went on from there"];
     /// A frame that was used before is given out with what somebody wrote there.
     FrameNotZeroed => ["carrick-ladder freed_frames_are_never_read" says "a frame wasn't zeroed"];
     /// Neighbouring frames begin anywhere, and not at a multiple of their size.

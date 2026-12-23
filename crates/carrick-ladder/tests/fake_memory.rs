@@ -106,6 +106,7 @@ mod rows {
         control_link_written_after_it_was_freed: WRITTEN;
         control_piece_written_after_it_was_freed: WRITTEN;
         control_frame_given_back_twice: "came back that wasn't out";
+        control_a_walk_after_a_stranger: "a walk goes on after an object of another pool";
     }
 }
 

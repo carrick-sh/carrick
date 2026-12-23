@@ -17,7 +17,7 @@ use core::{
     marker::PhantomData,
     mem::{self, ManuallyDrop, offset_of},
     ops::Deref,
-    ptr::NonNull,
+    ptr::{self, NonNull},
     sync::atomic::{
         AtomicUsize,
         Ordering::{Acquire, Relaxed, Release},
@@ -280,8 +280,15 @@ impl<T: Pooled> Pool<T> {
     /// ended yet.
     pub fn after(&self, at: &mut At<'_, Drain>, last: Option<&Ref<T>>) -> Option<Ref<T>> {
         let list = must(self.common.list, "this pool doesn't know who is live");
-        // SAFETY: each object here has its links in front, and `last` keeps its own.
-        let last = last.map(|last| unsafe { last.0.cast::<Links>().sub(1) });
+        let last = last.map(|last| {
+            let ours = ptr::eq(last.inner().pool, &raw const self.common);
+            check(
+                ours || wrong!(WalkFollowsAStranger),
+                "a walk goes on after an object of another pool",
+            );
+            // SAFETY: each object of this pool has its links in front, and `last` keeps its own.
+            unsafe { last.0.cast::<Links>().sub(1) }
+        });
         let live = |links: NonNull<Links>| {
             // SAFETY: the object behind these links. It can't end while it is in the list, whose lock is held.
             let count = unsafe { &(*links.add(1).cast::<Inner<T>>().as_ptr()).count };

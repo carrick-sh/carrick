@@ -67,6 +67,13 @@ fn a_pool_knows_who_is_live() {
     println!("they saw {} of each other's", end.out[0]);
 }
 #[test]
+fn control_a_walk_after_a_stranger() {
+    stops(
+        "control_a_walk_after_a_stranger",
+        "a walk goes on after an object of another pool",
+    );
+}
+#[test]
 fn collections_keep_what_they_hold() {
     passes("collections_keep_what_they_hold", 20);
 }

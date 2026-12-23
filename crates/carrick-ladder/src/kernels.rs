@@ -66,6 +66,7 @@ pub const MEMORY: &[TestSpec] = &[
     each_cpu("neighbouring_frames_or_no_memory"),
     each_cpu("the_last_ref_ends_at_a_drain_point"),
     each_cpu("a_pool_knows_who_is_live"),
+    fatal("control_a_walk_after_a_stranger"),
     each_cpu("collections_keep_what_they_hold"),
     each_cpu("an_empty_space_gives_back_its_root"),
     each_cpu("a_right_goes_everywhere"),
