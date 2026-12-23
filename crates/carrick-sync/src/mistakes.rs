@@ -11,8 +11,11 @@ carrick_wire::mistakes! {
         "carrick-sync model::threads::many::futex_deadline"
             says "I9: the wake count is wrong"];
     /// Claimed under the lock, and handed its result after it.
-    GrantOutsideLock => ["carrick-sync model::threads::many::wake_one"
-        says "I3: the result doesn't match the winner"];
+    GrantOutsideLock => [
+        "carrick-sync model::threads::many::wake_one"
+            says "I3: the result doesn't match the winner",
+        "carrick-ladder a_storm_on_more_cpus_than_the_host_has"
+            says "I3: the result doesn't match the winner"];
     /// The timer doesn't ask whether something else has won.
     TimeoutAlwaysWins => ["carrick-sync model::threads::many::timeout"
         says "I3: the result doesn't match the winner"];

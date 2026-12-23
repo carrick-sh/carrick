@@ -16,4 +16,7 @@ carrick_wire::mistakes! {
     /// used.
     StackNotFilled => ["carrick-bare a_leafs_own_stacks_are_measured"
         says "nobody has filled this CPU's stacks"] only_on "aarch64";
+    /// One wake reaches a group of 16 CPUs, and the one for CPU 16 goes to CPU 0.
+    AWakeStaysInTheFirst16 => ["carrick-ladder a_storm_on_more_cpus_than_the_host_has"
+        says "it is still waiting for the kernel"] only_on "aarch64";
 }

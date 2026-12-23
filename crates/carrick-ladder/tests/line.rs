@@ -336,13 +336,14 @@ fn share_cpus(most: usize) {
     let _ = most;
 }
 /// Programs that print, fault, start others and lose their reader, from six threads at once, and the host has
-/// fewer CPUs for them than the machine. So any CPU may be off its core at any moment, for long.
+/// fewer CPUs for them than the machine. So any CPU may be off its core at any moment, for long. And there are more
+/// than 16, because both of our CPUs are told to wake in groups of that many.
 #[test]
 fn a_storm_on_more_cpus_than_the_host_has() {
     alone(|| {
         share_cpus(4);
         let host = thread::available_parallelism().expect("a number").get() as u32;
-        let machine = with_cpus(16.max(host + 1));
+        let machine = with_cpus(20.max(host + 1));
         let ended = [const { AtomicU32::new(0) }; 4];
         thread::scope(|all| {
             for thread in 0..6 {
