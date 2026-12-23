@@ -6,8 +6,10 @@ use carrick_kernel::{
 };
 use carrick_ladder::{
     alone::alone,
-    fake_cpu::{FakeCpu, Setup},
+    fake_cpu::{FakeCpu, Setup, Step},
+    hosted::code,
     meeting::Meeting,
+    toy::load_code,
 };
 use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, as_dyn};
 use carrick_sync::{Alerts, At, Current, Drain, Ended, Gate, ObjectL, State, Top, Until};
@@ -34,9 +36,20 @@ struct Test {
     /// On the machine's first thread.
     first: fn(&mut Row<'_, '_, '_>),
     /// On a program's own thread, until it says why it never became a program. The payload is its number.
-    program: fn(&mut Cx<'_, Machine>, u8) -> StartError,
+    program: fn(&mut Cx<'_, Machine>, u8) -> Result<(), StartError>,
+    /// What a program's calls do.
+    call: fn(&mut Cx<'_, Machine>),
     audit: fn(),
+    cpus: u32,
 }
+/// What most tests have in common.
+const PLAIN: Test = Test {
+    first: |_| {},
+    program: |_, _| Err(StartError::BadProgram),
+    call: |_| unreachable!("no program ever loads"),
+    audit: || {},
+    cpus: 2,
+};
 static TEST: OnceLock<Test> = OnceLock::new();
 fn test() -> &'static Test {
     TEST.get().expect("each test begins with `runs`")
@@ -64,12 +77,13 @@ impl Row<'_, '_, '_> {
     }
 }
 
-/// Runs the kernel with these on two CPUs, until its first thread is done and nobody has anything to do.
+/// Runs the kernel with these, until its first thread is done and nobody has anything to do.
 fn runs(name: &str, it: Test) {
     alone(name, || {
+        let cpus = it.cpus;
         assert!(TEST.set(it).is_ok(), "one test in a process");
         let setup = Setup {
-            cpus: 2,
+            cpus,
             ram: 16 << 20,
             drain: |_| unreachable!("the kernel has its own"),
         };
@@ -132,7 +146,7 @@ fn total(what: Count) -> u64 {
         .sum()
 }
 
-/// Its programs do everything while they load.
+/// Most of its programs do everything while they load.
 struct Hosted {
     threads: Pool<Role>,
     processes: Pool<Role>,
@@ -154,7 +168,7 @@ impl Personality<Machine> for Hosted {
         })
     }
     fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
-        Err((test().program)(cx, what.payload[0]))
+        (test().program)(cx, what.payload[0])
     }
     fn audit(&self, _: &mut AllIdle<'_, Machine>) -> Result<(), Finding> {
         (test().audit)();
@@ -166,11 +180,11 @@ impl Pooled for Role {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl ThreadRole<Machine> for Role {
-    fn syscall(&self, _: &mut Cx<'_, Machine>, _: u16) {
-        unreachable!("no program ever loads")
+    fn syscall(&self, cx: &mut Cx<'_, Machine>, _: u16) {
+        (test().call)(cx)
     }
     fn trouble(&self, _: &mut Cx<'_, Machine>, _: Trouble) {
-        unreachable!("no program ever loads")
+        unreachable!("no program makes a mistake")
     }
     fn attention(&self, _: &mut Cx<'_, Machine>, _: Alerts) {
         unreachable!("nobody posts one")
@@ -250,11 +264,64 @@ fn a_thread_is_whole_on_the_next_cpu() {
                 assert_eq!(mine, [turn, usize::from(who)], "a thread isn't whole");
                 BEEN_ON[usize::from(who)].fetch_or(1 << FakeCpu::cpu().id.0, Relaxed);
             }
-            StartError::BadProgram
+            Err(StartError::BadProgram)
         },
-        audit: || {},
+        ..PLAIN
     };
     runs("a_thread_is_whole_on_the_next_cpu", it)
+}
+
+/// One CPU. A program's call wakes a thread of the kernel's own, and that one gets the CPU before the program goes on.
+/// No interrupt comes, and no answer of the host.
+#[test]
+fn a_call_wakes_the_kernels_own_thread() {
+    const CALLS: u64 = if cfg!(miri) { 3 } else { 1_000 };
+    const EXITED: End = End {
+        how: How::Exited,
+        code: 0,
+    };
+    /// How many calls the thread has heard of.
+    static HEARD: AtomicU64 = AtomicU64::new(0);
+    static CALLED: AtomicU64 = AtomicU64::new(0);
+    let it = Test {
+        first: |row| {
+            let process = row.launch(0);
+            for n in 1..=CALLS {
+                let got = token().wait(row.at, row.me, 1, Until::default());
+                got.expect("nobody kills it");
+                HEARD.store(n, Relaxed)
+            }
+            assert_eq!(row.end_of(&process), EXITED);
+            assert_eq!(CALLED.load(Relaxed), CALLS)
+        },
+        program: |cx, _| {
+            let [call, back] = [
+                Step::Call([0; 3]),
+                Step::Repeat {
+                    back: 1,
+                    times: CALLS,
+                },
+            ];
+            load_code(cx, &code(&[call, back]))
+        },
+        call: |cx| {
+            let before = CALLED.load(Relaxed);
+            assert_eq!(
+                HEARD.load(Relaxed),
+                before,
+                "the kernel's own thread waits for a program"
+            );
+            if before == CALLS {
+                return cx.end_process(EXITED);
+            }
+            CALLED.store(before + 1, Relaxed);
+            let got = token().wait(&mut cx.at, &cx.me, 0, Until::default());
+            got.expect("nobody kills it")
+        },
+        cpus: 1,
+        ..PLAIN
+    };
+    runs("a_call_wakes_the_kernels_own_thread", it)
 }
 
 /// Both CPUs sleep until the same moment, and whichever went to sleep last looks at everything just then.
@@ -285,7 +352,7 @@ fn a_cpu_that_wakes_waits_for_the_one_that_looks() {
         },
         program: |cx, _| {
             (0..ROUNDS).for_each(|_| sleep_together(&mut cx.at, &cx.me, false));
-            StartError::BadProgram
+            Err(StartError::BadProgram)
         },
         audit: || {
             let wakes = WAKES.load(Relaxed);
@@ -298,6 +365,7 @@ fn a_cpu_that_wakes_waits_for_the_one_that_looks() {
                 LOOKING.store(false, Release)
             }
         },
+        ..PLAIN
     };
     runs("a_cpu_that_wakes_waits_for_the_one_that_looks", it)
 }
@@ -358,7 +426,7 @@ fn a_cpu_wakes_just_as_the_last_one_goes_to_sleep() {
                 let got = token().wait(&mut cx.at, &cx.me, 0, Until::default());
                 got.expect("nobody kills it")
             }
-            StartError::BadProgram
+            Err(StartError::BadProgram)
         },
         audit: || {
             if has_woken() {
@@ -372,6 +440,7 @@ fn a_cpu_wakes_just_as_the_last_one_goes_to_sleep() {
                 LOOKING.store(false, Release)
             }
         },
+        ..PLAIN
     };
     runs("a_cpu_wakes_just_as_the_last_one_goes_to_sleep", it)
 }
@@ -451,9 +520,9 @@ fn a_kill_meets_a_programs_own_end() {
             if n % 4 >= 2 {
                 cx.end_process(ITS_OWN)
             }
-            StartError::NoMemory
+            Err(StartError::NoMemory)
         },
-        audit: || {},
+        ..PLAIN
     };
     runs("a_kill_meets_a_programs_own_end", it)
 }
