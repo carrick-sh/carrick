@@ -76,7 +76,7 @@ fn the_last_ref_sees_what_the_others_did() {
     alone("the_last_ref_sees_what_the_others_did", || {
         let new = |at: &mut At<'_, Top>| {
             let new = Ref::new(at, &POOL, Notes(UnsafeCell::new([0; 2])));
-            new.ok().expect("room for one")
+            new.expect("room for one")
         };
         let write = |cpu: CpuId, notes: &Ref<Notes>| {
             // SAFETY: only this CPU's half, and nobody reads it before all have let go.
