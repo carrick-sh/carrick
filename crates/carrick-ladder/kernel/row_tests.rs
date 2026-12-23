@@ -409,7 +409,7 @@ impl Row<'_, '_, '_> {
         AIM.store(20_000, Relaxed);
         let other = self.launch(Does::PassAwake(1, rounds()));
         let ms = record().counter_hz / 1_000;
-        let (mut far, mut in_time) = (10 * ms, 0);
+        let (mut far, mut in_time, mut quickest) = (10 * ms, 0, u64::MAX);
         for _ in 0..rounds() {
             let now = Cpu::now().0;
             let (half, later) = (Ticks(now + far / 2), Ticks(now + far));
@@ -418,7 +418,9 @@ impl Row<'_, '_, '_> {
             clock.enrol(self.at, &bell, |bell: &Bell| &bell.node, later);
             turn().with(self.at, |turn, _| turn.0 = 1);
             self.wait_for_turn(0);
-            self.sleep_until(Ticks(Cpu::now().0 + ms / 10));
+            let soon = Ticks(Cpu::now().0 + ms / 10);
+            self.sleep_until(soon);
+            quickest = quickest.min(late(soon));
             let is_in_time = Cpu::now() < half;
             in_time += u32::from(is_in_time);
             // Or its alarm could still be set in the next round, and wake us there.
@@ -439,6 +441,13 @@ impl Row<'_, '_, '_> {
         }
         self.end_of(&other);
         shared().out[1].store(in_time.into(), Relaxed);
+        shared().out[4].store(quickest * 1_000 / ms, Relaxed);
+        // All that time would also hide an alarm that is always late. But no host holds us up each time.
+        assert!(
+            quickest < 5 * ms,
+            "each alarm was late, the quickest by {} us",
+            quickest * 1_000 / ms
+        );
     }
     /// All other CPUs open a lock and want it again at once, all the while. We need it now and then.
     ///

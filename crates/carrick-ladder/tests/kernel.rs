@@ -58,7 +58,10 @@ fn a_wait_ends_in_time_on_an_idle_cpu() {
 #[test]
 fn an_earlier_time_moves_the_alarm() {
     let end = passes("an_earlier_time_moves_the_alarm", 200);
-    println!("{} of 200 times", end.out[1]);
+    println!(
+        "{} of 200 times, and once only {} us late",
+        end.out[1], end.out[4]
+    );
 }
 #[test]
 fn a_busy_lock_is_left_to_whoever_waits() {
