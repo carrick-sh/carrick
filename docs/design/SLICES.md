@@ -1275,14 +1275,31 @@ impl<'a> Program<'a> {
 
 ### 1.5b and 1.5d The personality and the kernel files
 
-**1.5d (D), before there are programs:** `door`, `regs` and `load` in `carrick-guest-linux`. Loading takes a space and a `Program` and needs no kernel, so it's tested like T3b's memory, on `OneEach`:
+**1.5d (D), before there are programs:** `door`, `regs` and `load` in `carrick-guest-linux`, and what a program finds on its stack, in `carrick-linux-abi`. Loading takes a space and a `Program` and needs no kernel, so it's tested like T3b's memory, on `OneEach`:
 
 ```rust
-fn place<S: Sys>(space: &Space<S>, at: &mut At<'_, Top>, me: &Current<'_, S>, what: &Payload<'_>) -> Result<Start, StartError>;   // maps the parts, builds the first stack
+fn place<S: Sys>(space: &Space<S>, at: &mut At<'_, Top>, me: &Current<'_, S>, what: &Payload<'_>, random: [u8; 16]) -> Result<Start, StartError>;   // maps the parts and the first stack
 struct Start { pc: UserVa, sp: UserVa }
+// carrick-linux-abi
+struct FirstStack<'a>;  impl FirstStack { fn len(&self) -> usize;  fn write<E>(&self, sp: UserVa, to: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E>; }
 ```
 
-*Its tests:* `a_segment_that_starts_inside_a_page`, `a_program_too_big_for_memory_is_not_started`, `an_argument_has_no_number`. **1.5b (C)** is the rest.
+- **The first stack is what real Linux gives a static program,** and a test compares the two on both CPUs: the arguments, the environment, and each entry of the auxiliary vector. `stack.rs` names the source of each part. The test names each entry that we leave out, and fails if Linux has another. `AT_HWCAP` comes when a program looks for it.
+- **`random` is an argument,** because so far nobody in the kernel hands out random bytes. In 1.5b they come from one generator in the kernel: ChaCha20 (RFC 8439), seeded once from `BootRecord::seed`. A program never sees the seed itself, and two launches in one machine get different bytes. `getrandom` needs the same in slice 2, so it goes where both can use it.
+- **The stack is as high as it can be without meeting the program,** with 128 KiB below what is there at the start, and then a hole. A program may put its own parts at the very top, so the place isn't fixed.
+- **It can run only if the file says so** (`PT_GNU_STACK`).
+- **Who decides the edges:**
+
+| A launch where | Who decides | What happens |
+|---|---|---|
+| the program is too big for the machine | `Space::map`, before it takes any memory for that part or as soon as there is none left | `NoMemory`, and what was mapped goes with the space |
+| the parts leave no room for a stack | `load.rs`, when it looks for a place, but such a program is too big for any machine that we have, so `Space::map` says it first | `NoMemory` |
+| code is in the last page of the user half | nobody has to: the stack goes below it | it runs, as on Linux |
+| there are no arguments | `stack.rs` | the program gets one that is empty, as on Linux |
+| a string is longer than the 128 KiB that Linux's `execve` takes | nobody: that is a rule for a program that starts another one, and `execve` brings it in slice 3 with E2BIG. A launch comes from the embedder, and only memory limits it | the program gets all of it |
+| two parts share a page | `Program::parse` | `SharedPage`, so that the embedder hears of the first real one |
+
+*Its tests:* `a_segment_that_starts_inside_a_page` (`hello` itself, and then it runs), `a_stack_ends_at_a_hole` (parts with any rights or none, and a stack that may run or not). Both read every byte of every part, and try on each page whether a program can read it, write it and run it. They try that on the stack too, up to the page with `sp`. Then `a_program_too_big_for_memory_is_not_started` (it runs out at each page that is needed), `a_file_that_is_no_program_is_refused`, `an_argument_has_no_number`, `ranges_meet_where_both_have_a_page`; on Linux, `a_program_finds_what_linux_gives_it`, `a_launch_may_have_a_longer_string_than_execve`, `a_stack_runs_only_if_the_file_says_so` and `the_cpu_has_the_name_that_linux_gives_it`. *Planted:* `EveryPartRuns`, `NoRightsIsForgotten`, `StackAlwaysRuns`, `StackNeverRuns`, `NoHoleBelow`. **1.5b (C)** is the rest.
 
 *Files:* `crates/carrick-guest-linux/src/{lib,door,regs,write,load}.rs`; `crates/carrick-kernel-linux/src/main.rs`; `crates/carrick-ladder/kernel/main.rs`, which gets Linux beside T6's toy; `crates/carrick-linux/src/lib.rs`.
 
@@ -1295,12 +1312,12 @@ impl Arg { fn fd(self) -> Result<Fd, Errno>;  fn buffer(self, len: Arg) -> Resul
 pub struct Program { pub file: Vec<u8>, pub args: Vec<CString>, pub env: Vec<CString> }   // Into<LaunchSpec>
 ```
 
-- **Two calls,** `write` and `exit_group`. Anything else answers ENOSYS and is counted.
+- **Two calls,** `write` and `exit_group`. Anything else answers ENOSYS and is counted. A 32-bit call, `int 0x80` on x86-64, is a fault. Linux takes it.
 - **What a call does with a mistake is Linux's order:** first the descriptor, then the address, then the bytes. `edges` in 1.6a shows it.
 - **A kernel file** is a dozen lines: `kernel_main`, which keeps the boot record in a static and calls `run`; the panic handler, which calls `panicked`; and the leaf's note. `carrick-kernel-linux` has Linux alone. The ladder's `kernel-test` now has both.
 - **Tests find the kernel file** under `target/`, as the bare guest's do. Building it into `carrick-linux` waits for slice 3, when somebody other than a test runs it.
 
-*Done when* `hello` prints both its lines and ends with 7 on KVM and on the m4, through `carrick`. *Tests, on `kernel-test`:* `an_unknown_call_is_counted`, `a_write_stops_at_a_hole`, `a_fault_ends_the_program`. *Planted:* `AddressBeforeDescriptor`, `UnknownCallNotCounted`.
+*Done when* `hello` prints both its lines and ends with 7 on KVM and on the m4, through `carrick`. *Tests, on `kernel-test`:* `a_shared_page_has_its_own_error` (the embedder reads `NotStarted(SharedPage)`, and not that the program is bad: Linux may run it, so we want to hear of the first real one), `an_unknown_call_is_counted`, `a_write_stops_at_a_hole`, `a_fault_ends_the_program`. *Planted:* `AddressBeforeDescriptor`, `UnknownCallNotCounted`.
 
 *Later:* EPIPE's signal: slice 5.
 

@@ -9,7 +9,7 @@ use carrick_sync::{
     At, Current, Drain, Gate, Killed, LayoutL, Locked, MayWaitForever, PagesL, RwMutex, State,
     TablesL, Top,
 };
-use carrick_wire::{check, must, stop, wrong};
+use carrick_wire::{check, must, wrong};
 use core::{marker::PhantomData, ptr::null};
 
 pub struct Space<S: Sys> {
@@ -34,11 +34,6 @@ enum Holds<S: Sys> {
     Private(Private<S>),
 }
 
-/// Below it, nothing is put unless a program asks for it, so that a null pointer finds nothing.
-const LOWEST: UserVa = match UserVa::new(1 << 16) {
-    Some(va) => va,
-    None => stop("an address in the user half"),
-};
 /// So many entries change in one hold of the lock on the page tables.
 const AT_ONCE: usize = 64;
 
@@ -80,7 +75,7 @@ impl<S: Sys> Layout<S> {
     }
     /// The lowest place with nothing in it.
     fn gap(&self, pages: Pages) -> Option<VaRange> {
-        let mut start = LOWEST;
+        let mut start = UserVa::LOWEST;
         loop {
             let range = whole(start, pages)?;
             let Some((at, pages)) = self.first_in(range) else {
@@ -209,7 +204,7 @@ impl<S: Sys> Space<S> {
         m: NewMapping<S>,
     ) -> Result<UserVa, MapError> {
         // Before any memory is taken, because a program chooses the length.
-        let first = whole(m.at.unwrap_or(LOWEST), m.pages);
+        let first = whole(m.at.unwrap_or(UserVa::LOWEST), m.pages);
         let too_long = m.at.is_none() && m.pages.0 > 0;
         let first = first.ok_or(if too_long {
             MapError::NoRoom

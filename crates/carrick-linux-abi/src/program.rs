@@ -17,8 +17,8 @@
 //!
 //! And we map a part as if it were alone: whatever isn't among its bytes in the file is zero, in all of its
 //! pages. Linux shows what the file has there. The specification leaves that open for what is around the part.
-//! Where a part has more in memory than in the file, it wants zeros, and Linux has them only if the part can
-//! be written.
+//! Where a part has more in memory than in the file, it wants zeros. In the last page that has bytes of the
+//! file, Linux has them only if the part can be written.
 //!
 //! We also take a program that Linux begins to start and then kills, because its parts leave no room for a
 //! stack. Whether there is room, for that and in memory, is for whoever loads it.
@@ -30,9 +30,8 @@ const PAGE: u64 = PAGE_LEN as u64;
 /// A page of them. Linux 6.12 reads no more, and 7.0 reads 64 KiB. Each part is compared with all those
 /// before it, so with many more a file could keep us busy.
 const MOST_SEGMENTS: usize = PAGE_LEN / size_of::<Segment>();
-/// Below it we map nothing, so that a null pointer finds nothing. Linux does the same, and where it begins is
-/// a setting, `/proc/sys/vm/mmap_min_addr` in mmap(2). This is what Debian has.
-const LOWEST: u64 = 1 << 16;
+/// `PT_GNU_STACK`.
+const STACK: SegmentKind = SegmentKind(0x6474_e551);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BadProgram {
@@ -79,6 +78,28 @@ impl<'a> Program<'a> {
         let elf = Elf::parse(file, ours).map_err(BadProgram::Elf)?;
         let entry = check(&elf)?;
         Ok(Program { entry, elf })
+    }
+    /// How many segments the file has, and where the program finds their headers: in the last part whose bytes
+    /// they begin in. `None` if they are in none of them.
+    pub fn headers(&self) -> (Option<UserVa>, u16) {
+        let header = self.elf.header();
+        let there = |s: Segment| {
+            let into = header.segments.0.checked_sub(s.offset.0)?;
+            let there = (into < s.file_len).then_some(s.address.0.checked_add(into)?);
+            there.and_then(UserVa::new)
+        };
+        let at = loaded(&self.elf).filter_map(there).last();
+        (at, header.segment_count)
+    }
+    /// What the program may do with its stack. The file says so in the flags of a segment of its own, elf(5),
+    /// and the last one counts. It can always be written.
+    pub fn stack(&self) -> Rights {
+        let segments = self.elf.segments().filter(|s| s.kind == STACK);
+        let last = segments.last();
+        Rights {
+            write: true,
+            execute: last.is_some_and(|s| s.flags.has(SegmentFlags::EXECUTE)),
+        }
     }
     /// In the file's order.
     pub fn parts(&self) -> impl Iterator<Item = Part<'a>> + use<'a> {
@@ -156,7 +177,7 @@ fn pages(at: u64, len: u64) -> Option<VaRange> {
     let end = at.checked_add(len)?;
     let start = at.checked_sub(at % PAGE)?;
     let pages = end.checked_sub(start)?.div_ceil(PAGE);
-    (start >= LOWEST && end <= UserVa::END).then_some(VaRange {
+    (start >= UserVa::LOWEST.get() && end <= UserVa::END).then_some(VaRange {
         start: UserVa::new(start)?,
         pages: Pages(index(pages)),
     })
@@ -169,14 +190,7 @@ fn meets_earlier(elf: &Elf<'_>, n: usize, pages: VaRange) -> bool {
         0
     };
     let mut earlier = parts(elf).take(n).skip(first);
-    earlier.any(|part| meet(part.pages, pages))
-}
-fn meet(a: VaRange, b: VaRange) -> bool {
-    // Whether the lower one goes on to where the other one begins. The sum can't be too large, because
-    // both are in the user half.
-    let (low, high) = if a.start <= b.start { (a, b) } else { (b, a) };
-    let len = low.pages.0.saturating_mul(PAGE_LEN) as u64;
-    low.start.get().saturating_add(len) > high.start.get()
+    earlier.any(|part| part.pages.meets(pages))
 }
 /// The specification lets us give more than a file asks for, but nothing if it asks for nothing.
 fn rights(flags: SegmentFlags) -> Option<Rights> {

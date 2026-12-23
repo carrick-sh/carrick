@@ -37,7 +37,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
     true
 }
 
-type Space = AnySpace<OneEach>;
+pub type Space = AnySpace<OneEach>;
 const READ: Rights = Rights {
     write: false,
     execute: false,
@@ -52,7 +52,7 @@ const RUN: Rights = Rights {
 };
 
 /// The space that this CPU's user addresses mean.
-struct Active(Option<Ref<Space>>);
+pub struct Active(Option<Ref<Space>>);
 impl Active {
     fn new(space: Ref<Space>) -> Active {
         // SAFETY: `drop` calls `deactivate` before the space goes.
@@ -60,7 +60,7 @@ impl Active {
         Active(Some(space))
     }
     /// One for this CPU alone.
-    fn own(cx: &mut Cx) -> Active {
+    pub fn own(cx: &mut Cx) -> Active {
         Active::new(Space::new(&mut cx.at).expect("room"))
     }
     /// The same one for everybody. The first CPU makes it.
@@ -119,12 +119,12 @@ fn protect(cx: &mut Cx, space: &Space, range: VaRange, to: Option<Rights>) -> Re
     space.protect(&mut cx.at, &cx.me, range, to)
 }
 /// Whether all of it was written. If not, how much was.
-fn put(cx: &mut Cx, space: &Space, at: u64, bytes: &mut [u8]) -> Result<(), usize> {
+pub fn put(cx: &mut Cx, space: &Space, at: u64, bytes: &mut [u8]) -> Result<(), usize> {
     let range = UserRange::new(at, bytes.len()).expect("in the user half");
     let done = Transfer::new(space, range).put(&mut cx.at, &cx.me, &Racy::of(bytes));
     done.map_err(how_far)
 }
-fn get(cx: &mut Cx, space: &Space, at: u64, bytes: &mut [u8]) -> Result<(), usize> {
+pub fn get(cx: &mut Cx, space: &Space, at: u64, bytes: &mut [u8]) -> Result<(), usize> {
     let range = UserRange::new(at, bytes.len()).expect("in the user half");
     let done = Transfer::new(space, range).get(&mut cx.at, &cx.me, &Racy::of(bytes));
     done.map_err(how_far)

@@ -253,6 +253,10 @@ impl UserVa {
     /// code never runs beside the canonical boundary (AMD pub 55449, erratum 1058) and multi-byte
     /// user accesses cannot step straight into the non-canonical hole.
     pub const END: u64 = (1 << 47) - PAGE as u64;
+    /// The kernel never picks an address below it, and no Linux program may have a part there, so that a null
+    /// pointer finds nothing.
+    /// On Linux this is a setting, `/proc/sys/vm/mmap_min_addr` in mmap(2), and Debian's is the same.
+    pub const LOWEST: UserVa = UserVa(1 << 16);
     pub const fn new(at: u64) -> Option<UserVa> {
         if at < Self::END {
             Some(UserVa(at))
@@ -269,6 +273,17 @@ impl UserVa {
 pub struct VaRange {
     pub start: UserVa,
     pub pages: Pages,
+}
+impl VaRange {
+    /// The first address behind it.
+    pub fn end(self) -> u64 {
+        let len = self.pages.0.saturating_mul(PAGE) as u64;
+        self.start.get().saturating_add(len)
+    }
+    /// Whether there is a page that both have.
+    pub fn meets(self, other: VaRange) -> bool {
+        self.start.max(other.start).get() < self.end().min(other.end())
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
