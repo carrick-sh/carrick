@@ -48,6 +48,10 @@ fn arg(number: u64) -> Arg {
     (regs.general[0] = number);
     #[cfg(target_arch = "x86_64")]
     (regs.rdi = number);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "there's no other way to an argument, and no program here"
+    )]
     let (_, [first, ..]) = regs.call();
     first
 }
