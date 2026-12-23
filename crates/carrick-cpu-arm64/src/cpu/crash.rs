@@ -1,6 +1,6 @@
 //! The last words of a kernel that can't go on: this CPU's crash record.
-use super::window;
-use carrick_arch::{CpuId, Gpa};
+use super::{Arm64, here, window};
+use carrick_arch::{Arch, CpuId, Gpa, HaltCode};
 use carrick_wire::{BootRecord, CrashRecord};
 use core::sync::atomic::{AtomicU64, Ordering::*};
 
@@ -10,14 +10,13 @@ pub(super) fn init(record: &BootRecord) {
 }
 /// The kernel keeps `thread` up to date itself.
 pub(super) fn write(cpu: CpuId, site: [u64; 5], text: &str) {
-    let all = Gpa(RECORDS.load(Relaxed));
+    let base = RECORDS.load(Relaxed);
+    if base == 0 {
+        return;
+    }
+    let all = window(Gpa(base)).cast::<CrashRecord>();
     // SAFETY: the loader made one for each CPU, and all their uses are atomic.
-    let mine = unsafe {
-        &*window(all)
-            .as_ptr()
-            .cast::<CrashRecord>()
-            .add(cpu.0 as usize)
-    };
+    let mine = unsafe { all.add(cpu.0 as usize).as_ref() };
     for (to, value) in mine.site.iter().zip(site) {
         to.store(value, Relaxed);
     }
@@ -27,4 +26,12 @@ pub(super) fn write(cpu: CpuId, site: [u64; 5], text: &str) {
     // Last, so that a reader can tell what is whole.
     mine.text_len
         .store(u32::try_from(text.len()).unwrap_or(u32::MAX), Release);
+}
+/// A law about what the CPU layer finds before it calls the kernel. The kernel file's panic handler doesn't know
+/// yet where its words go, so `check` would lose them.
+pub(super) fn holds(law: bool, why: &str) {
+    if !law {
+        write(here().head.id, [0; 5], why);
+        Arm64::halt(HaltCode::FATAL)
+    }
 }

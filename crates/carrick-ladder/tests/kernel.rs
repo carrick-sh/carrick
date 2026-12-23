@@ -7,6 +7,7 @@ mod machine;
 
 use carrick_bare::{End, TestKernel};
 use carrick_ladder::kernels::ROWS;
+use carrick_wire::{BootRecord, MAX_CPUS, REACH};
 use std::sync::LazyLock;
 
 static KERNEL: LazyLock<TestKernel> = LazyLock::new(|| machine::kernel("rows", ROWS));
@@ -133,4 +134,37 @@ fn a_panic_is_recorded() {
         "{crash:?}"
     );
     assert_eq!(crash.thread, 4, "{crash:?}");
+}
+/// The CPU layer looks at the boot record first of all. The kernel file has no words for what it finds there,
+/// because its panic handler doesn't know yet where they go. So the layer has to say it itself, on any CPU.
+#[test]
+fn a_law_that_breaks_before_the_kernel() {
+    type Change = fn(&mut BootRecord);
+    let ram: Change = |record| record.ram_len = REACH;
+    let images: Change = |record| record.images_base = REACH - record.images_len + 1;
+    let cpus: Change = |record| record.cpus = MAX_CPUS as u32 + 1;
+    #[cfg_attr(target_arch = "x86_64", expect(unused_mut, reason = "arm64 has more"))]
+    let mut laws = vec![
+        (ram, "guest RAM outside the 512 GiB direct window"),
+        (images, "guest image area outside the 512 GiB direct window"),
+        (cpus, "more CPUs than static slots"),
+    ];
+    #[cfg(target_arch = "aarch64")]
+    laws.push((
+        // The seed looks like the last redistributor, and like that of a CPU that we don't have. The boot record
+        // is on the page before the crash records.
+        |record| {
+            record.seed = [0xff; 32];
+            let seed = record.crash - 4096 + std::mem::offset_of!(BootRecord, seed) as u64;
+            record.platform[carrick_wire::arm64::REDISTRIBUTORS] = seed - 8;
+        },
+        "this CPU has no redistributor",
+    ));
+    for (change, why) in laws {
+        for cpus in [1, 2] {
+            for said in machine::refuses(&KERNEL, cpus, change) {
+                assert_eq!(said, why, "{cpus} CPUs");
+            }
+        }
+    }
 }

@@ -5,7 +5,7 @@ use carrick_machine::{
     Backend, Bell, CpuCount, CpuId, Crash, GuestRam, HaltCode, KernelFile, Loaded, Next, Roster,
     Start, Stop, VmConfig, crashes, run_cpu, said,
 };
-use carrick_wire::{Atomics, BootRecord, Gpa, wrong};
+use carrick_wire::{Atomics, BootRecord, Gpa, bytes_of, wrong};
 use std::{
     any::Any,
     fmt,
@@ -337,9 +337,24 @@ pub fn run_with<B: Backend>(
         test,
         cpus,
         rounds,
+        |_| {},
         Arc::new(before_bind),
         STUCK,
         JOIN_WAIT,
+    )
+}
+
+/// Like [`run`], but the guest finds another boot record than the loader has made.
+pub fn run_told<B: Backend>(
+    kernel: &TestKernel,
+    own: B::Options,
+    test: &str,
+    cpus: u32,
+    change: fn(&mut BootRecord),
+) -> End {
+    let nothing = Arc::new(|_| {});
+    run_inner::<B>(
+        kernel, own, test, cpus, 1, change, nothing, STUCK, JOIN_WAIT,
     )
 }
 
@@ -386,6 +401,7 @@ fn run_inner<B: Backend>(
     test: &str,
     cpus: u32,
     rounds: u32,
+    change: fn(&mut BootRecord),
     before_bind: Arc<dyn Fn(CpuId) + Send + Sync>,
     stuck_after: Duration,
     join_wait: Duration,
@@ -413,6 +429,11 @@ fn run_inner<B: Backend>(
         "the guest looks there"
     );
     let Loaded { entry, record, own } = loaded;
+    let mut told = record;
+    change(&mut told);
+    let at = Gpa(entry.record);
+    let place = ram.bytes(at, size_of_val(&told) as u64);
+    place.expect("inside RAM").copy_from(bytes_of(&told));
     let shared = ram
         .bytes(own, start.own)
         .expect("inside RAM")
@@ -709,7 +730,7 @@ mod tests {
         Cpu, CpuError, CreateError, EntryState, Gpa, HostFacts, ImageFile, MapError, RegisterFile,
         Sealed, Seat, Seated,
     };
-    use carrick_wire::{ElfNote, KernelNote, PROTOCOL, PersonalityName, RegisterValue, bytes_of};
+    use carrick_wire::{ElfNote, KernelNote, PROTOCOL, PersonalityName, RegisterValue};
     use std::num::NonZeroU64;
 
     const MACHINE: Machine = if cfg!(target_arch = "x86_64") {
@@ -866,6 +887,7 @@ mod tests {
                 "copy_stops_at_a_hole",
                 2,
                 rounds,
+                |_| {},
                 Arc::new(|_| {}),
                 stuck_after,
                 Duration::from_millis(150),
@@ -1015,6 +1037,7 @@ mod tests {
             "kernel_switch_keeps_registers",
             2,
             u32::MAX,
+            |_| {},
             Arc::new(|_| {}),
             limit,
             Duration::from_secs(5),

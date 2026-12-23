@@ -206,23 +206,22 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
         asm!("wrgsbase {}", in(reg) cpu);
         asm!("xsetbv", in("ecx") 0, in("eax") Extra::PARTS as u32, in("edx") 0);
     }
-    // Check boot limits after `segments::load` and `wrgsbase` so a broken limit writes a crash
-    // record via `here()` instead of resetting silently.
-    check(
+    // After `segments::load` and `wrgsbase`, because `holds` asks `here()` which CPU this is.
+    crash::holds(
         record
             .ram_base
             .checked_add(record.ram_len)
             .is_some_and(|end| end <= REACH),
         "guest RAM outside the 512 GiB direct window",
     );
-    check(
+    crash::holds(
         record
             .images_base
             .checked_add(record.images_len)
             .is_some_and(|end| end <= REACH),
         "guest image area outside the 512 GiB direct window",
     );
-    check(
+    crash::holds(
         record.cpus as usize <= MAX_CPUS,
         "more CPUs than static slots",
     );

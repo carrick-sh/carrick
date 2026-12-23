@@ -150,7 +150,8 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
     static READY: AtomicBool = AtomicBool::new(false);
     write!("tpidr_el1", &raw const CPUS[id as usize] as u64);
     write!("vbar_el1", &raw const vectors as u64);
-    check(
+    // There is no place for these words, so the machine just halts.
+    crash::holds(
         record
             .0
             .checked_add(size_of::<BootRecord>() as u64)
@@ -159,23 +160,24 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
     );
     // SAFETY: the loader wrote it before any CPU ran, and nobody writes it again.
     let record = unsafe { &*window(record).as_ptr().cast::<BootRecord>() };
+    crash::init(record);
     carrick_wire::plant(record.planted);
     fill_own_stacks(CpuId(id));
-    check(
+    crash::holds(
         record
             .ram_base
             .checked_add(record.ram_len)
             .is_some_and(|end| end <= REACH),
-        "guest RAM outside the direct window",
+        "guest RAM outside the 512 GiB direct window",
     );
-    check(
+    crash::holds(
         record
             .images_base
             .checked_add(record.images_len)
             .is_some_and(|end| end <= REACH),
-        "guest image area outside the direct window",
+        "guest image area outside the 512 GiB direct window",
     );
-    check(
+    crash::holds(
         record.cpus as usize <= MAX_CPUS,
         "more CPUs than static slots",
     );
@@ -199,7 +201,6 @@ extern "C" fn boot(record: Gpa, id: u32) -> ! {
     Arm64::activate_kernel();
     arm::init_memory();
     if id == 0 {
-        crash::init(record);
         arm::init_controller(record);
         READY.store(true, Release);
     }
