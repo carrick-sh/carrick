@@ -28,6 +28,19 @@ impl Script {
     fn fill(self, stream: u32) -> Script {
         self.ask(20, send(stream, MUCH)).ring().wait(1)
     }
+    /// The kernel hears that it should end a program. Nothing else comes until it asks again, which is to say that
+    /// it has done it.
+    pub fn killed(self) -> Script {
+        self.ask(10, next_command()).ring().wait(1)
+    }
+    /// The kernel has asked for its next command, and says that program 1 has ended. If the embedder waits only for that
+    /// and then stops the machine, the two answers come in any order.
+    pub fn ended_and_stopped(self) -> Script {
+        let (job, news) = (JobId(1), News::Ended(DONE));
+        let all = self.ask(9, Request::Report { job, news }).ring().wait(2);
+        all.expect(9, 0, None)
+            .step(Step::HALT, HaltCode::DONE.0, &[])
+    }
 }
 /// What the embedder starts in the middle of a script. The script speaks for it too.
 pub fn second() -> LaunchSpec {
@@ -138,7 +151,7 @@ fn a_stop_cuts_no_output_in_silence() {
     alone(|| {
         let all = script().loaded(1).open(2, 1).open(3, 2).fill(2);
         let all = all.call(send(3, 5), 5, None).ask(21, send(2, 5)).ring();
-        let all = all.ask(10, next_command()).ring().wait(2);
+        let all = all.killed().ask(10, next_command()).ring().wait(2);
         let all = all.expect(21, 0, CLOSED).ended(1);
         let all = all.step(Step::HALT, HaltCode::DONE.0, &[]);
         let machine = builder(KERNEL.clone()).cpus(1).start(LIMIT).unwrap();
@@ -151,23 +164,54 @@ fn a_stop_cuts_no_output_in_silence() {
     });
 }
 
-/// The kernel ends its programs only once the host has all that they wrote. What is in the pipe stays there.
+/// The kernel ends its programs only once the host has all that they wrote. What is in the pipe stays there. If the
+/// program is over already, what it has started writes.
 #[test]
 fn a_stop_waits_for_no_reader() {
     alone(|| {
-        let all = script().loaded(1).open(2, 1).fill(2);
-        let all = all.ask(21, send(2, 5)).ring();
-        // The command to stop, and the answer to the last bytes.
-        let all = all.ask(10, next_command()).ring().wait(2);
-        let all = all.expect(21, 0, CLOSED);
-        let all = all.step(Step::HALT, HaltCode::DONE.0, &[]);
-        let machine = builder(KERNEL.clone()).cpus(1).start(LIMIT).unwrap();
-        let mut program = machine.run(piped(all)).unwrap();
-        machine.shutdown(Duration::ZERO).unwrap();
-        let mut all = Vec::new();
-        let stdout = program.take_stdout().unwrap();
-        { stdout }.read_to_end(&mut all).unwrap();
-        assert!(!all.is_empty(), "what was written is gone");
+        for is_over in [false, true] {
+            let all = script().loaded(1).open(2, 1);
+            let all = if is_over { all.ended(1) } else { all };
+            let all = all.fill(2).ask(21, send(2, 5)).ring();
+            let all = if is_over { all } else { all.killed() };
+            // The command to stop, and the answer to the last bytes.
+            let all = all.ask(10, next_command()).ring().wait(2);
+            let all = all.expect(21, 0, CLOSED);
+            let all = all.step(Step::HALT, HaltCode::DONE.0, &[]);
+            let machine = builder(KERNEL.clone()).cpus(1).start(LIMIT).unwrap();
+            let mut program = machine.run(piped(all)).unwrap();
+            machine.shutdown(Duration::ZERO).unwrap();
+            let mut all = Vec::new();
+            let stdout = program.take_stdout().unwrap();
+            { stdout }.read_to_end(&mut all).unwrap();
+            assert!(!all.is_empty(), "what was written is gone");
+        }
+    });
+}
+/// The program has written more than its pipe holds, and is killed. Its end needs no reader, and whoever reads after
+/// that hears that something is missing, even with the pipe in their own hands.
+#[test]
+fn a_kill_waits_for_no_reader() {
+    alone(|| {
+        for taken in [false, true] {
+            let all = script().loaded(1).open(2, 1).fill(2);
+            let all = all.ask(21, send(2, 5)).ring().killed();
+            // The kernel says that it has done it, and only then the bytes have their answer.
+            let all = all.ask(10, next_command()).ring().wait(1);
+            let all = all.expect(21, 0, CLOSED).close(2).ended_and_stopped();
+            let machine = builder(KERNEL.clone()).cpus(1).start(LIMIT).unwrap();
+            let mut program = machine.run(piped(all)).unwrap();
+            let reader = taken.then(|| program.take_stdout().unwrap());
+            program.kill().unwrap();
+            assert_eq!(program.wait().unwrap(), DONE);
+            let Kept { mut bytes, cut } = program.wait_with_output().unwrap().stdout;
+            if let Some(mut reader) = reader {
+                assert_eq!(reader.read_to_end(&mut bytes).unwrap(), bytes.len());
+            }
+            assert!(!bytes.is_empty(), "what was written is gone");
+            assert!(cut, "nobody says that it is cut");
+            machine.shutdown(Duration::ZERO).unwrap();
+        }
     });
 }
 
@@ -175,7 +219,7 @@ fn a_stop_waits_for_no_reader() {
 #[test]
 fn a_stop_waits_for_nobody_who_reads_later() {
     alone(|| {
-        let all = script().loaded(1);
+        let all = script().loaded(1).killed();
         let all = all.ask(10, next_command()).ring().wait(1);
         let all = all.open(2, 1).fill(2).call(send(2, 5), 0, CLOSED);
         let all = all.step(Step::HALT, HaltCode::DONE.0, &[]);

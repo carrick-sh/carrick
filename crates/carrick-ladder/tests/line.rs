@@ -19,6 +19,7 @@ use std::{
     sync::{
         LazyLock,
         atomic::{AtomicU32, Ordering::Relaxed},
+        mpsc,
     },
     thread,
     time::Duration,
@@ -327,6 +328,100 @@ fn a_kill_ends_any_program() {
             assert!(never_ran || ran, "{late:?}");
             says_hello(&machine);
             assert_eq!(left(&stop(machine)), NOTHING);
+        }
+    })
+}
+/// It prints for ever into a pipe that nobody reads, and has filled it: another one has printed much more meanwhile.
+fn full(machine: &Machine) -> Running {
+    let running = machine.run(LaunchSpec {
+        stdout: Stdio::Piped,
+        ..program("toy_endless")
+    });
+    let running = running.expect("a launch");
+    says(machine, "toy_pages", &pages());
+    running
+}
+/// It waits for a reader who never comes. That's over with the program.
+#[test]
+fn kill_then_wait_with_unread_output() {
+    alone(|| {
+        for _ in 0..20 {
+            let machine = machine();
+            let running = full(&machine);
+            running.kill().expect("the kernel hears it");
+            assert_eq!(running.wait().expect("it was running"), KILLED);
+            let output = running.wait_with_output().expect("it was running");
+            is(&output.stdout.bytes[..11], b"still here\n");
+            says_hello(&machine);
+            assert_eq!(left(&stop(machine)), NOTHING);
+        }
+    })
+}
+/// Somebody reads its output slowly, or goes on reading only after the kill. In each round, less of it is left then:
+/// from more than a pipe holds down to nothing. So the program waits for the reader, or it has ended by itself and its
+/// last bytes wait, or all of it is in the pipe. In any case, what came is what it wrote, and if some is missing, the
+/// host says so.
+#[test]
+fn a_kill_beside_a_slow_reader() {
+    alone(|| {
+        let wanted = pages();
+        let machine = machine();
+        for rest in (0..72_000).rev().step_by(1_000) {
+            let running = machine.run(LaunchSpec {
+                stdout: Stdio::Piped,
+                ..program("toy_pages")
+            });
+            let mut running = running.expect("a launch");
+            let mut reader = running.take_stdout().expect("a pipe");
+            let mut got = vec![0; wanted.len() - rest];
+            reader.read_exact(&mut got).expect("it writes that much");
+            // Meanwhile it writes as much as it can.
+            says(&machine, "toy_pages", &wanted);
+            let (goes, waits) = mpsc::channel();
+            let reads = thread::spawn(move || {
+                waits.recv().expect("somebody says it");
+                let mut piece = [0; 100];
+                while let Ok(len @ 1..) = reader.read(&mut piece) {
+                    got.extend_from_slice(&piece[..len]);
+                    thread::yield_now()
+                }
+                got
+            });
+            let after = rest / 1_000 % 2 == 0;
+            if !after {
+                goes.send(()).expect("it waits");
+            }
+            running.kill().expect("the kernel hears it");
+            if after {
+                goes.send(()).expect("it waits");
+            }
+            let output = running.wait_with_output().expect("it was running");
+            let got = reads.join().expect("no panic");
+            assert!(wanted.starts_with(&got), "something else came");
+            let (all, cut) = (got.len() == wanted.len(), output.stdout.cut);
+            assert!(!(all && cut), "nothing is missing, and it says so");
+            assert!(
+                all || cut || output.end == KILLED,
+                "some is missing in silence"
+            );
+            assert!([EXITED, KILLED].contains(&output.end), "{:?}", output.end);
+            eprintln!(
+                "CASE {:?} cut={cut} all={all} after={after}",
+                output.end.how
+            );
+        }
+        assert_eq!(left(&stop(machine)), NOTHING);
+    })
+}
+/// It hears nothing before its end, so it can't go by itself.
+#[test]
+fn a_stop_ends_a_program_whose_pipe_is_full() {
+    alone(|| {
+        for _ in 0..20 {
+            let machine = machine();
+            let running = full(&machine);
+            assert_eq!(left(&stop(machine)), NOTHING);
+            assert_eq!(running.wait().expect("it was running"), KILLED);
         }
     })
 }

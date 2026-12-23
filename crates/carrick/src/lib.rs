@@ -34,6 +34,7 @@ mod jobs;
 mod link;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+mod question;
 mod reactor;
 mod stdio;
 mod threads;

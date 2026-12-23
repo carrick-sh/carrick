@@ -208,7 +208,7 @@ fn a_slow_lent_descriptor_stops_nothing_else() {
             let all = all.loaded(2).open(3, 3).call(send(3, 5), 5, None);
             let all = all.close(3).ended(2);
             // The command to stop, and after that the answer to those bytes.
-            let all = all.ask(10, next_command()).ring().wait(2);
+            let all = all.killed().ask(10, next_command()).ring().wait(2);
             let all = all.expect(20, 0, CLOSED);
             let all = all.step(Step::HALT, HaltCode::DONE.0, &[]);
 
@@ -265,7 +265,7 @@ fn two_writes_that_hang_hold_up_nobody() {
                 let all = script().loaded(1).open(2, 1).open(3, 2);
                 let all = all.ask(20, send(2, MUCH)).ask(21, send(3, MUCH)).ring();
                 // The command to stop, and the answers to both.
-                let all = all.ask(10, next_command()).ring().wait(3);
+                let all = all.killed().ask(10, next_command()).ring().wait(3);
                 let all = all.expect(20, 0, CLOSED).expect(21, 0, CLOSED);
                 let all = inherits(all.step(Step::HALT, HaltCode::DONE.0, &[]));
                 let machine = one_cpu();
@@ -336,8 +336,11 @@ fn whoever_waits_for_a_reader_sleeps() {
             let all = all.ask(20, send(2, MUCH)).ask(21, send(3, MUCH));
             // The pipe has room for some of it, and standard output too.
             let all = all.ring().wait(2).ask(20, send(2, 5)).ask(21, send(3, 5));
-            let all = all.ask(10, next_command()).ring().wait(1);
-            let all = all.ask(10, next_command()).ring().wait(3);
+            let all = all.ask(10, next_command()).ring().wait(1).killed();
+            // The second program is killed too, and nobody waits for whoever reads the first one's pipe.
+            let all = all.ask(10, next_command()).ring().wait(2);
+            // The command to stop, and the bytes for our standard output.
+            let all = all.ask(10, next_command()).ring().wait(2);
             let all = all.step(Step::HALT, HaltCode::DONE.0, &[]);
             wait_for_the_other();
             let flags = libc::O_WRONLY | libc::O_NONBLOCK;
@@ -388,23 +391,46 @@ fn cpu_time(whose: libc::clockid_t) -> Duration {
 /// Nobody reads until the machine should stop. What has been written still goes, because there is time.
 #[test]
 fn a_late_reader_gets_all_of_it() {
-    let Some(mut child) = again("a_late_reader_gets_all_of_it") else {
-        here(|| {
-            let all = script().put(0, b"stops").loaded(1).open(2, 1).open(3, 2);
-            let all = all.ask(20, send(2, MUCH)).ring();
-            // Its program is over, so that nobody waits for that. The next command is to stop.
-            let all = all.ended(1).ask(10, next_command()).ring().wait(1);
-            let all = all.call(send(3, 5), 5, None);
-            let all = all.wait(1).expect(20, MUCH.into(), None);
-            let all = all.step(Step::HALT, HaltCode::DONE.0, &[]);
-            wait_for_the_other();
-            let machine = builder(KERNEL.clone()).cpus(1).start(LIMIT).unwrap();
-            let program = machine.run(inherits(all)).unwrap();
-            assert_eq!(program.wait().unwrap(), DONE);
-            // What the kernel says if it was cut depends on how far it had come.
-            let end = machine.shutdown(LIMIT);
-            end.expect("nobody had time to read the rest");
-        })
+    reads_late("a_late_reader_gets_all_of_it", || {
+        let all = script().put(0, b"stops").loaded(1).open(2, 1).open(3, 2);
+        let all = all.ask(20, send(2, MUCH)).ring();
+        // Its program is over, so that nobody waits for that. The next command is to stop.
+        let all = all.ended(1).ask(10, next_command()).ring().wait(1);
+        let all = all.call(send(3, 5), 5, None);
+        let all = all.wait(1).expect(20, MUCH.into(), None);
+        let all = all.step(Step::HALT, HaltCode::DONE.0, &[]);
+        wait_for_the_other();
+        let machine = one_cpu();
+        let program = machine.run(inherits(all)).unwrap();
+        assert_eq!(program.wait().unwrap(), DONE);
+        // What the kernel says if it was cut depends on how far it had come.
+        let end = machine.shutdown(LIMIT);
+        end.expect("nobody had time to read the rest");
+    })
+}
+/// Nobody reads until the program has been killed. Nobody knows how long the bytes would take, so they still go, and
+/// its end waits for them.
+#[test]
+fn a_kill_loses_nothing_that_goes_to_our_own_output() {
+    reads_late("a_kill_loses_nothing_that_goes_to_our_own_output", || {
+        let all = script().put(0, b"stops").loaded(1).open(2, 1).open(3, 2);
+        let all = all.ask(20, send(2, MUCH)).ring().killed();
+        let all = all.ask(10, next_command()).ring();
+        let all = all.call(send(3, 5), 5, None);
+        let all = all.wait(1).expect(20, MUCH.into(), None);
+        let all = all.ended_and_stopped();
+        wait_for_the_other();
+        let machine = one_cpu();
+        let program = machine.run(inherits(all)).unwrap();
+        program.kill().unwrap();
+        assert_eq!(program.wait().unwrap(), DONE);
+        machine.shutdown(Duration::ZERO).unwrap();
+    })
+}
+/// The test in a process of its own, whose standard output nobody reads until it says so on the other one.
+fn reads_late(name: &str, test: impl FnOnce() + Send + 'static) {
+    let Some(mut child) = again(name) else {
+        here(test)
     };
     let mut child = child.spawn().unwrap();
     let mut stdout = until_it_waits(&mut child);
@@ -479,7 +505,8 @@ fn a_forked_child_holds_up_nobody() {
                     "the output of a program that never ends, and {what}"
                 ));
                 let machine = one_cpu();
-                let all = asks(says()).step(Step::HALT, HaltCode::DONE.0, &[]);
+                let all = asks(says().killed());
+                let all = all.step(Step::HALT, HaltCode::DONE.0, &[]);
                 let program = machine.run(piped(all)).unwrap();
                 program.loaded().unwrap();
                 beside_a_child(|| {

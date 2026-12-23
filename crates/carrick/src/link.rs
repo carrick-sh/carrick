@@ -458,6 +458,7 @@ impl GuestBuf {
 pub(crate) mod fake {
     use super::*;
     use carrick_machine::RAM_BASE;
+    use carrick_wire::{Command, Cursor};
     use std::thread;
 
     /// Behind the slot table.
@@ -518,6 +519,15 @@ pub(crate) mod fake {
             let there = self.0.bytes(Span { at, len }).unwrap();
             there.fill([bytes, &[]]).unwrap();
             there
+        }
+        /// What the host has sent, if the first bytes are where the kernel wants its next command.
+        pub fn command(&self) -> Command {
+            let mut there = Vec::new();
+            let at = Gpa(RAM_BASE.0 + BYTES as u64);
+            let len = size_of::<Command>() as u32;
+            let from = self.0.bytes(Span { at, len }).unwrap();
+            from.copy_to(&mut there).unwrap();
+            Cursor::new(&there).take().unwrap()
         }
         /// Until this goes, whoever answers waits.
         pub fn holds_up_answers(&self) -> std::sync::MutexGuard<'_, ()> {

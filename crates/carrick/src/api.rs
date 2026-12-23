@@ -82,9 +82,9 @@ impl Machine {
     pub fn memory(&self) -> Option<Vec<u8>> {
         self.0.link.memory()
     }
-    /// Programs may go on for `grace`. Then the kernel ends them, and what they wrote to [`Stdio::Inherit`] has the
-    /// same time again to go out. When this returns, nothing is left of the machine but the memory that other clones
-    /// keep. They answer [`Error::Stopped`] from now on.
+    /// Programs may go on for `grace`. Then the kernel ends them, as [`Running::kill`] does, and what they wrote to
+    /// [`Stdio::Inherit`] has the same time again to go out. When this returns, nothing is left of the machine but the
+    /// memory that other clones keep. They answer [`Error::Stopped`] from now on.
     ///
     /// It waits for the kernel, for as long as that takes. [`Machine::give_up`] ends that.
     pub fn shutdown(self, grace: Duration) -> Result<(), ShutdownError> {
@@ -327,14 +327,20 @@ impl Running {
         self.board.loaded(self.job)
     }
     /// Waits until the program has ended, and all of its output has arrived: in this process's memory, in the pipe,
-    /// or where this process's own goes. What it has started may go on, and still write.
+    /// or where this process's own goes. So this waits for whoever reads that. What it has started may go on, and
+    /// still write.
     pub fn wait(&self) -> Result<End, Error> {
         self.board.ended(self.job)
     }
     /// Ends the program, wherever it is, but not what it has started. If it's over already, nothing happens.
     ///
-    /// Returns once the kernel has done it, and [`wait`](Running::wait) says what became of the program: it may
-    /// have ended by itself just before that. Its output up to then still comes.
+    /// Returns once the kernel has done it. [`wait`](Running::wait) says what became of the program: it was killed, or
+    /// it had ended by itself before that, whichever was first.
+    ///
+    /// From then on nobody waits for whoever reads a [`Stdio::Piped`] of the program, or of what it has started. What
+    /// it wrote is in the pipe, as far as that had room. The rest is lost, and [`Kept::cut`] says so. What goes to
+    /// [`Stdio::Inherit`] still goes out, however long that takes, and `wait` waits for it. Only the end of the machine
+    /// cuts that short.
     pub fn kill(&self) -> Result<(), Error> {
         self.board.kill(self.job)
     }
@@ -369,11 +375,11 @@ impl Running {
         let [out, err] = &self.output;
         let written = |its: &Theirs, bytes| match its {
             Theirs::Memory(pipe) => take(&mut *lock(&pipe.kept)),
-            Theirs::Pipe(Some(_), known) => Kept {
+            Theirs::Pipe(_, known) => Kept {
                 bytes,
                 cut: known.has_lost(),
             },
-            Theirs::Nothing | Theirs::Pipe(None, _) => Kept::default(),
+            Theirs::Nothing => Kept::default(),
         };
         Ok(Output {
             end,
@@ -387,8 +393,8 @@ impl Drop for Running {
         self.board.forget(self.job, &self.output);
     }
 }
-/// How a program ended, and what it wrote. What was neither [`Stdio::Captured`] nor in a pipe that we have read is
-/// empty.
+/// How a program ended, and what it wrote. What was neither [`Stdio::Captured`] nor in a pipe that we have read has
+/// no bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Output {
     pub end: End,
@@ -400,7 +406,9 @@ pub struct Output {
 pub struct Kept {
     pub bytes: Vec<u8>,
     /// It wrote more than that, and the rest is lost: it was more than [`Stdio::Captured`] allows, or this
-    /// process had no memory left, or the machine was stopped while a [`Stdio::Piped`] was full.
+    /// process had no memory left, or a [`Stdio::Piped`] was full when the program was killed, or the machine
+    /// stopped. If you have taken the pipe, this says it of what came out of that, or of what came after you let go
+    /// of it.
     pub cut: bool,
 }
 /// What happened in a machine's life. Exact, because it has stopped.

@@ -49,6 +49,18 @@ carrick_wire::mistakes! {
     FullPipeStopsEverybody => ["carrick output::a_full_pipe_stops_one_program" says "it is still waiting for the kernel"];
     /// The kernel closes a stream with bytes still on their way, and its answer waits for whoever reads them.
     CloseWaitsForAReader => ["carrick reactor::tests::a_close_waits_for_no_reader" says "nobody answers"];
+    /// A killed program has filled its pipe, and its end waits until somebody reads that.
+    TheDeadWaitForAReader => ["carrick output::a_kill_waits_for_no_reader" says "it is still waiting for the kernel"];
+    /// A program is killed, and what it wrote to our standard output before that is lost in silence.
+    AKillCutsWhatWasLent => ["carrick process::a_kill_loses_nothing_that_goes_to_our_own_output"
+        says "the reply to slot 20"];
+    /// The machine stops, and its programs hear that nobody reads their pipes, perhaps before the kernel ends them. So
+    /// they go by themselves.
+    StopKillsNobody => ["carrick jobs::tests::the_kernel_ends_a_program_before_its_pipe_goes"
+        says "only after a kill the kernel says that it's done"];
+    /// Every CPU has left, and what didn't fit into a pipe is lost in silence.
+    TheEndLetsGoOfNobody => ["carrick jobs::tests::the_end_of_the_machine_lets_go_of_every_pipe"
+        says "it waits for whoever reads it"];
     /// The machine should stop, and still waits for whoever reads a pipe.
     NobodyHurries => ["carrick output::a_stop_waits_for_no_reader" says "it is still waiting for the kernel"];
     /// Whoever reads a pipe waits for ever once the machine has gone.

@@ -91,8 +91,6 @@ impl Woken {
 pub(crate) struct Reactor {
     asks: Sender<Ask>,
     wake: Wake,
-    /// Nobody waits for a reader any more. What doesn't fit is lost.
-    hurry: Arc<AtomicBool>,
 }
 enum Ask {
     Do(Arc<Near>, Errand),
@@ -111,15 +109,13 @@ impl Reactor {
     pub fn start() -> io::Result<(Arc<Reactor>, JoinHandle<()>)> {
         let (asks, asked) = mpsc::channel();
         let (wake, woken) = Wake::new()?;
-        let hurry = Arc::default();
         let desk = Desk {
             asked,
             woken,
-            hurry: Arc::clone(&hurry),
             lines: Vec::new(),
         };
         let thread = threads::spawn("carrick pipes".into(), move || desk.run())?;
-        Ok((Arc::new(Reactor { asks, wake, hurry }), thread))
+        Ok((Arc::new(Reactor { asks, wake }), thread))
     }
     pub fn send(&self, to: Arc<Near>, from: GuestBuf, reply: ReplyTo) {
         let from = Some(from);
@@ -129,12 +125,7 @@ impl Reactor {
     pub fn close(&self, to: Arc<Near>, reply: ReplyTo) {
         self.ask(Ask::Do(to, Errand { from: None, reply }));
     }
-    /// From now on, each pipe takes what fits, and refuses the rest.
-    pub fn hurry(&self) {
-        self.hurry.store(!wrong!(NobodyHurries), Relaxed);
-        self.ask(Ask::Look);
-    }
-    /// The same for one of them.
+    /// From now on, this pipe takes what fits, and refuses the rest.
     pub fn let_go(&self, of: &Known) {
         of.let_go.store(true, Relaxed);
         self.ask(Ask::Look);
@@ -155,7 +146,6 @@ impl Drop for Reactor {
 struct Desk {
     asked: Receiver<Ask>,
     woken: Woken,
-    hurry: Arc<AtomicBool>,
     /// Those with something left to do.
     lines: Vec<Line>,
 }
@@ -178,17 +168,14 @@ impl Desk {
                     Ok(Ask::End) | Err(TryRecvError::Disconnected) => break true,
                 }
             };
-            if over {
-                self.hurry.store(true, Relaxed);
-                if wrong!(LastWordsAreLost) {
-                    return;
-                }
+            if over && wrong!(LastWordsAreLost) {
+                return;
             }
             if wrong!(LooksBeforeItEmpties) {
                 let_others_run();
                 self.woken.empty();
             }
-            (self.lines).retain_mut(|line| line.go_on(&self.hurry, &mut bytes));
+            (self.lines).retain_mut(|line| line.go_on(&mut bytes));
             if over {
                 // Every reader finds the end now.
                 return;
@@ -212,13 +199,11 @@ impl Desk {
 }
 impl Line {
     /// As far as there is room. False once nothing is left to do.
-    fn go_on(&mut self, hurry: &AtomicBool, bytes: &mut Vec<u8>) -> bool {
+    fn go_on(&mut self, bytes: &mut Vec<u8>) -> bool {
         // Nothing comes after a `Close`.
         let closes = self.errands.back().is_some_and(|last| last.from.is_none());
         let known = &self.to.known;
-        let hurry = hurry.load(Relaxed)
-            || known.let_go.load(Relaxed)
-            || closes && !wrong!(CloseWaitsForAReader);
+        let waits = !known.let_go.load(Relaxed) && (!closes || wrong!(CloseWaitsForAReader));
         while let Some(Errand { from, .. }) = self.errands.front() {
             let done = from.as_ref().map_or(Ok(0), |from| {
                 from.copy_to(bytes)?;
@@ -227,10 +212,10 @@ impl Line {
             let is_full = |why: &io::Error| why.kind() == ErrorKind::WouldBlock;
             let done = if !done.as_ref().is_err_and(is_full) {
                 went(done)
-            } else if hurry {
-                refused(HostError::Closed)
-            } else {
+            } else if waits {
                 return true;
+            } else {
+                refused(HostError::Closed)
             };
             if done.error.is_some() && !wrong!(LostInSilence) {
                 // Before the kernel hears of it, and can say that the program is over.
@@ -434,7 +419,7 @@ mod tests {
         let pipes = pipes();
         let (near, mut reader) = pipe();
         for round in 0..20_000 {
-            pipes.reactor.hurry();
+            pipes.reactor.let_go(&Known::default());
             let start = Instant::now();
             while start.elapsed() < Duration::from_nanos(100) * (round % 400) {
                 std::hint::spin_loop();
@@ -469,9 +454,9 @@ mod tests {
         pipes.send(&quiet, 2, b"it doesn't");
         assert_eq!(pipes.kernel.hears(), (2, 0, CLOSED));
     }
-    /// What fits still goes, before and after that.
+    /// What fits still goes, before and after that. For the others, nothing changes.
     #[test]
-    fn in_a_hurry_nobody_waits_for_a_reader() {
+    fn once_let_go_nobody_waits_for_a_reader() {
         let pipes = pipes();
         let ((full, mut reader), (free, mut other)) = (pipe(), pipe());
         let there = pipes.fill(&full);
@@ -479,7 +464,7 @@ mod tests {
         // The thread has tried the one before it answers this. So now only a wake can tell it to try again.
         pipes.send(&free, 4, b"");
         assert_eq!(pipes.kernel.hears(), (4, 0, None));
-        pipes.reactor.hurry();
+        pipes.reactor.let_go(&full.known);
         assert_eq!(pipes.kernel.hears(), (1, 0, CLOSED));
         pipes.send(&full, 2, b"it won't");
         assert_eq!(pipes.kernel.hears(), (2, 0, CLOSED));
@@ -493,6 +478,41 @@ mod tests {
         other.read_to_end(&mut all).unwrap();
         assert_eq!(all[there..], *b"it fits");
     }
+    /// Somebody still reads just then, a little further in each round. Whatever the kernel hears that it went has
+    /// come, and of the rest we know that it's lost.
+    #[test]
+    fn once_let_go_nothing_is_lost_in_silence() {
+        let mut lost = 0;
+        for round in 0..400 {
+            let pipes = pipes();
+            let (near, mut reader) = pipe();
+            let there = pipes.fill(&near);
+            // It goes as a whole, or not at all.
+            pipes.send(&near, 1, &[b'y'; 512]);
+            let reads = thread::spawn(move || {
+                let mut all = Vec::new();
+                reader.read_to_end(&mut all).unwrap();
+                all.len()
+            });
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_nanos(500) * round {
+                std::hint::spin_loop();
+            }
+            pipes.reactor.let_go(&near.known);
+            let (1, count, error) = pipes.kernel.hears() else {
+                panic!("it was sent once")
+            };
+            let known = near.known.clone();
+            drop(near);
+            assert_eq!(reads.join().unwrap(), there + count as usize);
+            assert_eq!(
+                (count == 0, error.is_some()),
+                (known.has_lost(), known.has_lost())
+            );
+            lost += usize::from(known.has_lost());
+        }
+        println!("{lost} of 400 were lost");
+    }
     /// The machine is over, and nobody reads. Every reader finds the end all the same.
     #[test]
     fn the_end_waits_for_nobody() {
@@ -500,6 +520,7 @@ mod tests {
         let (full, mut reader) = pipe();
         let there = pipes.fill(&full);
         pipes.send(&full, 1, b"it waits");
+        pipes.reactor.let_go(&full.known);
         drop((full, pipes.reactor));
         pipes.thread.join().unwrap();
         let mut all = Vec::new();
