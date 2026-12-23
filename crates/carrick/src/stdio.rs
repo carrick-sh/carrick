@@ -343,16 +343,20 @@ mod tests {
     fn a_panic_holds_up_nobody() {
         let (tell, hears) = std::sync::mpsc::channel();
         let lending = Lending::with(Arc::new(move |why| tell.send(why).unwrap()));
-        let (file, _reader) = lent();
+        let (file, mut reader) = lent();
+        // So the next two are both in line before the thread comes to them.
+        lending.hang(&file, &mut reader);
         let (none, reply) = lending.kernel.no_bytes(1).once();
         lending.lender.desk.send(file.clone(), none, reply);
         lending.send(&file, 2, b"behind it");
+        reader.read_exact(&mut vec![0; MUCH - 1]).unwrap();
         let why = hears.recv_timeout(Duration::from_secs(20));
         let why = why.expect("nobody hears of the panic");
         assert!(
             why.starts_with("the thread carrick Stdout panicked: "),
             "{why}"
         );
+        assert_eq!(lending.kernel.hears(), (0, MUCH as u64, None));
         for slot in [1, 2] {
             assert_eq!(lending.kernel.hears(), (slot, 0, CLOSED));
         }
