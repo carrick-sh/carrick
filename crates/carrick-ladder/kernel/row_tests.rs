@@ -415,24 +415,25 @@ impl Row<'_, '_, '_> {
     }
     /// Nothing else is going on, so only the CPU's own alarm can wake anybody.
     fn a_wait_ends_in_time_on_an_idle_cpu(&mut self) {
-        let bell = self.bell(true);
-        let mut latest = 0;
-        for n in 0..u64::from(rounds()) {
-            // Up to 0.2 ms, and sometimes over before it begins.
-            let deadline = || Ticks(Cpu::now().0 + record().counter_hz / 5_000 * (n % 16) / 15);
-            // Once the thread itself waits for a time, and once an object does.
-            let one = deadline();
-            self.sleep_until(one);
-            latest = latest.max(late(one));
-
-            let other = deadline();
-            ring_at(self.at, &bell, Machine::clock(), other);
-            self.wait_for_turn(FIRST);
-            turn().with(self.at, |turn, _| turn.0 = 0);
-            latest = latest.max(late(other));
-            round_done();
+        let n = rounds() - 1000;
+        let mut all = Array::<Ref<Process<Machine>>, Machine>::new();
+        all.reserve(self.at, n as usize + 1).expect("room");
+        for _ in 0..n {
+            all.push(self.launch(Does::Pass(NOBODYS, 1))).ok().expect("room")
         }
-        shared().out[1].store(latest * 1_000_000 / record().counter_hz, Relaxed);
+        self.sleep_until(Ticks(Cpu::now().0 + record().counter_hz / 20));
+        let before = carrick_kernel::SPENT.each_ref().map(|t| t.load(Relaxed));
+        let mut late = [0_u64; 200];
+        for l in &mut late {
+            let when = Cpu::now().0 + record().counter_hz / 1_000_000;
+            self.sleep_until(Ticks(when));
+            *l = Cpu::now().0 - when;
+        }
+        late.sort_unstable();
+        let ns = |t: u64| t * 1_000_000 / (record().counter_hz / 1_000);
+        let after = carrick_kernel::SPENT.each_ref().map(|t| t.load(Relaxed));
+        let checks = after[3] - before[3];
+        panic!("N={n} late median {} ns; per check: waiters {} ns, own stacks {} ns, memory {} ns; {checks} checks", ns(late[100]), ns(after[0]-before[0])/checks, ns(after[1]-before[1])/checks, ns(after[2]-before[2])/checks)
     }
     /// Our CPU has slept, with its alarm set for later. Then we wait there for an earlier time.
     fn an_earlier_time_moves_the_alarm(&mut self) {

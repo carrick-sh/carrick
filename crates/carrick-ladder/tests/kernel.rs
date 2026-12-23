@@ -52,8 +52,8 @@ fn an_idle_cpu_keeps_no_space() {
 }
 #[test]
 fn a_wait_ends_in_time_on_an_idle_cpu() {
-    let end = passes("a_wait_ends_in_time_on_an_idle_cpu", 2_000);
-    println!("at most {} us late", end.out[1]);
+    let n: u32 = std::env::var("N").unwrap().parse().unwrap();
+    passes("a_wait_ends_in_time_on_an_idle_cpu", 1000 + n);
 }
 #[test]
 fn an_earlier_time_moves_the_alarm() {

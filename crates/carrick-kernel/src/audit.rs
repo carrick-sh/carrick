@@ -65,6 +65,7 @@ impl Display for StallReport {
     }
 }
 
+pub static SPENT: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
 /// Should anybody have gone on, does the memory add up, and is any stack nearly full? The first thing that it
 /// finds is in the report.
 pub(crate) fn audit<S: Sys>(
@@ -72,6 +73,7 @@ pub(crate) fn audit<S: Sys>(
     mut cpus: impl Iterator<Item = CpuId>,
 ) -> Result<(), Finding> {
     let kernel = idle.kernel;
+    let t0 = S::A::now().0;
     idle.each(&kernel.threads, |thread, idle| {
         let AllIdle { at, report, .. } = idle;
         report.about(format_args!("thread {} waits for ", thread.id().0));
@@ -103,6 +105,7 @@ pub(crate) fn audit<S: Sys>(
             "somebody shows an object twice"
         }));
     }
+    let t1 = S::A::now().0;
     cpus.try_for_each(|cpu| {
         let used = S::A::own_stack_use(cpu);
         if used.leaves_a_quarter() {
@@ -116,5 +119,11 @@ pub(crate) fn audit<S: Sys>(
     idle.report.clear();
     // SAFETY: that's what an `AllIdle` says. No CPU goes to sleep with anything on its drain list, and none makes
     // a stack now.
-    unsafe { S::memory().check(&mut idle.at()) }.map_err(Finding)
+    let t2 = S::A::now().0;
+    let r = unsafe { S::memory().check(&mut idle.at()) }.map_err(Finding);
+    let t3 = S::A::now().0;
+    for (n, t) in [t1 - t0, t2 - t1, t3 - t2, 1].into_iter().enumerate() {
+        SPENT[n].fetch_add(t, core::sync::atomic::Ordering::Relaxed);
+    }
+    r
 }
