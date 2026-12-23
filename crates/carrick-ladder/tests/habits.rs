@@ -127,9 +127,13 @@ fn lint(flags: &str) -> BTreeMap<String, Findings> {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("habits");
     let krate = dir.join("crates/examples");
     fs::create_dir_all(&krate).unwrap();
-    for file in ["Cargo.toml", "clippy.toml", "rust-toolchain.toml"] {
+    for file in ["clippy.toml", "rust-toolchain.toml"] {
         fs::copy(root().join(file), dir.join(file)).unwrap();
     }
+    // Cargo wants every member to be there, and here is only this one.
+    let ours = fs::read_to_string(root().join("Cargo.toml")).unwrap();
+    let alone = ours.replace(r#", "third_party/*"]"#, "]");
+    fs::write(dir.join("Cargo.toml"), alone).unwrap();
     let manifest = format!(
         "[package]\nname = 'examples'\nversion = '0.0.0'\nedition.workspace = true\n\
          [lints]\nworkspace = true\n[lib]\npath = '{}'\n",
