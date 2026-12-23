@@ -768,3 +768,35 @@ fn x86_limits_table_distinguishes_both_paging_kinds() {
     let diff = first_diff_line(&four, &five);
     assert!(diff.contains("top47_plus1_zero"), "{diff}");
 }
+
+/// Only until `checks.yml` has these steps itself (#4682). It says how long each takes.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn until_the_soft_arm64_cpu_has_its_own_steps() {
+    if std::env::var_os("CI").is_none() {
+        return;
+    }
+    let steps = [
+        "cargo test --locked -p carrick-soft-arm64 --no-run",
+        "cargo test --locked -p carrick-soft-arm64 -- --nocapture --test-threads=1",
+        "cargo test --locked -p carrick-soft",
+        "timeout 240 scripts/mistakes.sh aarch64-linux",
+    ];
+    let failed: Vec<_> = steps
+        .into_iter()
+        .filter(|step| {
+            let start = std::time::Instant::now();
+            let end = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    &format!("nproc; lscpu | grep -i -e model -e flags; {step}"),
+                ])
+                .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+                .status()
+                .expect("start sh");
+            println!("STEP `{step}`: {end} after {:.1?}", start.elapsed());
+            !end.success()
+        })
+        .collect();
+    assert!(failed.is_empty(), "{failed:?}");
+}
