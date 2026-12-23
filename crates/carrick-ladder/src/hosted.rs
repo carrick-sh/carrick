@@ -50,6 +50,10 @@ impl LinuxRegs for FakeRegs {
     type Cpu = X86_64;
     const MACHINE: carrick_elf::Machine = Regs::MACHINE;
     const PLATFORM: &'static CStr = Regs::PLATFORM;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "it is how these registers answer the door's one question"
+    )]
     fn call(&self) -> (Call, [Arg; 6]) {
         LinuxRegs::call(&as_on_x86(self))
     }
