@@ -478,7 +478,9 @@ impl<S: Sys> Space<S> {
                 })
             }
         }
-        old.release(at);
+        if !wrong!(ShootdownIsDropped) {
+            old.release(at)
+        }
         Ok(())
     }
     /// `None` takes away every right. What a page holds stays. When it returns, every CPU does as the

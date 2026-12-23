@@ -394,7 +394,9 @@ pub enum PageRef<S: Sys> { Ram(Counted<S>), Image(Frame) }  // an image page is 
 impl<S: Sys> Space<S> {
     pub fn new(at: &mut At<Top>) -> Result<Ref<Space<S>>, NoMemory>;
     pub unsafe fn activate(&self);  pub fn deactivate();  // on this CPU, which notes what is active
-    pub fn map(&self, at: &mut At<Top>, me: &Current<S>, m: NewMapping<S>) -> Result<UserVa, MapError>;  // also unmap, protect
+    pub fn map(&self, at: &mut At<Top>, me: &Current<S>, m: NewMapping<S>) -> Result<UserVa, MapError>;  // if one of the three fails, nothing has changed
+    pub fn unmap(&self, at: &mut At<Top>, me: &Current<S>, range: VaRange) -> Result<(), MapError>;
+    pub fn protect(&self, at: &mut At<Top>, me: &Current<S>, range: VaRange, to: Option<Rights>) -> Result<(), MapError>;
     pub fn duplicate(&self, at: &mut At<Top>, me: &Current<S>) -> Result<Ref<Space<S>>, NoFork>;  // child tables empty
     pub fn resolve<H: MayWaitForever>(&self, at: &mut At<H>, me: &Current<S>, va: UserVa, k: Access) -> Result<(), AccessError>;
 }
@@ -412,7 +414,7 @@ struct Run<S: Sys> { first: Frame, n: u8, .. }  // 2ⁿ neighbours with one owne
 impl<S: Sys> Frames<S> { fn take_run<H: MaySleep>(&self, at: &mut At<H>, n: u8) -> Result<Run<S>, NoMemory>; }
 struct PageSlot<S: Sys> { word: u64, .. }  // an `Option<PageRef>` in 8 bytes: 0, or twice the frame's number, plus 1 for an image's
 pub struct Shootdown<'s, S: Sys> { space: &'s Space<S>, range: Option<VaRange>, pages: [PageSlot<S>; 64], used: usize }
-impl<S: Sys> Shootdown<'_, S> { pub fn release<H: Level>(self, at: &mut At<H>); }  // doesn't build while a spinlock is held
+impl<S: Sys> Shootdown<'_, S> { pub fn release<H: MaySleep>(&mut self, at: &mut At<H>); }  // doesn't build while a spinlock is held. Empty after it
 ```
 
 - **All memory comes from `Sys::memory()`,** and every type that allocates names its `Sys`. There's no global allocator, so one place can count everything, and refuse any of it. A pool lives as long as the machine, because its objects go back to it. What must never be freed, such as a personality, comes from `Memory::keep`.
@@ -423,11 +425,13 @@ impl<S: Sys> Shootdown<'_, S> { pub fn release<H: Level>(self, at: &mut At<H>); 
 - **It may be released at a drain point,** where nothing sleeps. Waiting for a flush gives up no CPU: it takes microseconds, and interrupts stay on, so two CPUs that wait for each other both answer. Under a spinlock it doesn't build, because everybody else would wait too.
 - **An object ends in `Pooled::last`,** at a drain point, with a token. Rust's `Drop` gets none, so it couldn't tell a pipe's readers that the last writer has gone.
 - **A long array needs frames that lie side by side,** because the kernel sees RAM at one fixed distance. The allocator hands out runs of 1, 2, 4 and so on up to 512 frames. If none is free, that's `NoMemory`, like any other.
-- **A copy tries the CPU's own copy instruction once,** if its space is the active one. If the page is refused, `resolve` makes it present and copies in that same hold, so a fork can't get in between.
+- **A copy tries the CPU's own copy instruction once,** if its space is the active one. If the page is refused, `resolve` makes it present and copies in that same hold, so a fork can't get in between. In slice 1 every page is there, except while another mapping takes its place. So the copy tries the rest once more while no mapping can change, and what is refused then is the program's mistake.
 - **Every change to an entry that was there needs a flush,** also one that only adds a right. A CPU may still have the old entry and refuse what is allowed now. Intel's manual and Arm's guide both say so (`SLICES.md` T3b).
 - **Page tables are a cache** of the page maps. An entry never goes from one page straight to another. Table pages are freed only when the space dies.
 - **Every frame is zeroed before it's handed out,** because it may hold somebody else's data. Frames are handed out densely, so that the host can back them with 2 MiB pages.
-- **A mapping's private pages are never split.** `munmap` or `mprotect` in the middle makes two mappings with offsets into one set, and a fork copies each set once.
+- **A mapping's private pages are never split.** `munmap` or `mprotect` in the middle makes two mappings with offsets into one set, and a fork copies each set once. The pages that `munmap` takes out are freed at once, and the set itself with its last mapping.
+- **The list of mappings finds a gap on one way down.** Each entry knows where everything below it begins and ends, and its widest gap. `Map` keeps that up to date for any `About`, and is an ordinary map without one.
+- **Whoever changes the list takes its memory first.** What is taken out leaves its entry's memory for the part that stays, so `munmap` needs some only to cut a hole into one mapping. That's why it can fail there and nowhere else.
 - **What a page costs after a fork:** one 8-byte slot in each live process that shares it, and when it's written, only the new frame itself, which goes into the same slot. A 64 MiB process pays 128 KiB for each child, from ordinary frames, freed when the child execs or exits. So the bound is resident pages times live processes, and running out fails the fork and leaves the parent as it was. (The old carrier kept a 128-byte row for every page written, in a heap that couldn't grow: a 64 MiB process couldn't fork twice, #4394.)
 
 ### 4.6 The process and its end (`carrick-kernel`)

@@ -234,9 +234,7 @@ impl<'s, S: Sys> Shootdown<'s, S> {
     /// Flushes, waits for every CPU, and gives back the pages. After that it's empty, and can be used again.
     /// Nobody waits for a flush while holding a spinlock.
     pub fn release<H: MaySleep>(&mut self, _: &mut At<'_, H>) {
-        if !wrong!(ShootdownIsDropped) {
-            self.flush()
-        }
+        self.flush()
     }
     fn flush(&mut self) {
         if let Some(range) = self.range.take() {
