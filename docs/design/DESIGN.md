@@ -370,7 +370,7 @@ What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe
 This block is written as the code has it, but for lifetimes: `At<H>` is `At<'_, H>`, and `Current<S>` is `Current<'_, S>`.
 
 ```rust
-pub trait Sys: Platform { type A: Arch; fn memory() -> &'static Memory<Self>; fn count(what: Count); }  // `count`: slice 1
+pub trait Sys: Platform { type A: Arch; fn memory() -> &'static Memory<Self>; fn count(what: Count); fn may_allocate() -> bool; }  // the last two: slice 1. `may_allocate` is true. In a hosted test it can say no, and then it's as if no frame were free
 pub struct Memory<S: Sys> { pub frames: Frames<S>, pub stacks: Stacks<S>, /* private: the heap, and the pools of `Space` and `MemObject` */ }
 impl<S: Sys> Memory<S> {  // slice 1: `new` had the boot record; the last two are new
     pub unsafe fn new(free: Range<Gpa>) -> Memory<S>;  // unused frames, still zero. Takes the first ones for its own table
