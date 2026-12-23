@@ -1,12 +1,12 @@
-//! A second personality, with eight calls: write a line to one of two outputs, exit, start a program and wait for it
-//! or not, kill it, and pass a token in two ways. It shows that nothing in the core belongs to Linux.
+//! A second personality, with nine calls: write a line to one of two outputs, exit, start a program and wait for it
+//! or not, kill it, go on twice, and pass a token in two ways. It shows that nothing in the core belongs to Linux.
 #[cfg(not(target_os = "none"))]
 use crate::fake_cpu::FakeRegs;
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserRegs, UserVa, VaRange};
 use carrick_kernel::*;
 use carrick_mem::*;
 use carrick_sync::{
-    Alerts, At, Drain, Ended, Gate, Law, Level, Locked, ObjectL, State, Top, Until,
+    Alerts, At, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
 };
 use carrick_wire::{End, How, PersonalityName, Racy, StartError};
 use core::{
@@ -33,6 +33,9 @@ pub const KILL: u64 = 7;
 /// As `PASS`, but answers with how often two CPUs have met at the token: one was told to wait for it while another was
 /// already on its way to hand it on. On one CPU that never happens.
 pub const MEET: u64 = 8;
+/// Takes nothing. A copy of the program goes on beside it, in the same container and with the same streams. The answer is
+/// 0 there, and 1 here.
+pub const FORK: u64 = 9;
 /// Bytes in a toy program. They cross the kernel's stack, which is small.
 pub const MAX_CODE: usize = 256;
 
@@ -95,6 +98,19 @@ impl From<NoMemory> for Early {
         Early::Refused(Refusal::NoMemory)
     }
 }
+impl From<NoFork> for Early {
+    fn from(why: NoFork) -> Self {
+        match why {
+            NoFork::NoMemory => NoMemory.into(),
+            NoFork::Killed(why) => why.into(),
+        }
+    }
+}
+impl From<Killed> for Early {
+    fn from(_: Killed) -> Self {
+        Early::Dying
+    }
+}
 impl From<Ended> for Early {
     fn from(e: Ended) -> Self {
         match e {
@@ -119,6 +135,8 @@ pub struct Toy<S: Sys> {
     processes: Pool<ToyProcess<S>>,
     token: Gate<Token, ObjectL, S>,
     never: Gate<Never, ObjectL, S>,
+    /// A child is committed under this. No toy ever asks for its children, so there is nothing in it.
+    family: Locked<Family, FamilyL, S>,
     passed: fn(),
     /// How many are in `MEET` and haven't had the token's lock yet.
     coming: AtomicU32,
@@ -131,10 +149,41 @@ impl<S: Sys> Toy<S> {
             processes: Pool::new::<S>(),
             token: Gate::new(Token::default()),
             never: Gate::new(Never),
+            family: Locked::new(Family),
             passed,
             coming: AtomicU32::new(0),
         }
     }
+    fn roles(
+        &'static self,
+        at: &mut At<'_, Top>,
+        stdio: [Option<Ref<Stream<S>>>; 3],
+    ) -> Result<Roles<S>, NoMemory>
+    where
+        <S::A as Arch>::Regs: ToyRegs,
+    {
+        let process = Ref::new(at, &self.processes, ToyProcess { stdio })?;
+        let number = self.token.with(at, |token, _| {
+            token.threads += 1;
+            token.threads
+        });
+        let thread = ToyThread {
+            toy: self,
+            number,
+            process: process.clone(),
+            child: Locked::new(Child(None)),
+        };
+        let thread = Ref::new(at, &self.threads, thread)?;
+        Ok(Roles {
+            process: as_dyn!(process, dyn ProcessRole<S>),
+            thread: as_dyn!(thread, dyn ThreadRole<S>),
+        })
+    }
+}
+struct Family;
+impl Law for Family {
+    /// Nobody waits for it.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 
 #[derive(Default)]
@@ -194,31 +243,7 @@ where
         at: &mut At<'_, Top>,
         what: &Launch<S>,
     ) -> Result<Roles<S>, StartError> {
-        let process = Ref::new(
-            at,
-            &self.processes,
-            ToyProcess {
-                stdio: what.stdio.clone(),
-            },
-        )?;
-        let number = self.token.with(at, |token, _| {
-            token.threads += 1;
-            token.threads
-        });
-        let thread = Ref::new(
-            at,
-            &self.threads,
-            ToyThread {
-                toy: self,
-                number,
-                process: process.clone(),
-                child: Locked::new(Child(None)),
-            },
-        )?;
-        Ok(Roles {
-            process: as_dyn!(process, dyn ProcessRole<S>),
-            thread: as_dyn!(thread, dyn ThreadRole<S>),
-        })
+        Ok(self.roles(at, what.stdio.clone())?)
     }
     /// Without any code it waits for ever, as a load does whose file never comes.
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
@@ -381,6 +406,19 @@ impl<S: Sys> ToyThread<S> {
             .with(&mut cx.at, |last, _| last.0 = Some(child.clone()));
         Ok(child)
     }
+    fn fork(&self, cx: &mut Cx<'_, S>) -> Result<u64, Early>
+    where
+        <S::A as Arch>::Regs: ToyRegs,
+    {
+        let roles = self.toy.roles(&mut cx.at, self.process.stdio.clone())?;
+        let ready = cx.fork(roles, |regs| regs.answer(0))?;
+        let family = &self.toy.family;
+        let child = family.with(&mut cx.at, |_, at| {
+            ready.commit(at, |_| Ok::<_, Killed>(()))
+        });
+        drop(child?);
+        Ok(1)
+    }
     fn kill(&self, cx: &mut Cx<'_, S>) {
         let child = self.child.with(&mut cx.at, |last, _| last.0.clone());
         if let Some(child) = child {
@@ -408,6 +446,7 @@ where
             START_BESIDE => range.and_then(|program| self.start_beside(cx, program).map(|_| 0)),
             PASS => self.pass(cx),
             MEET => self.meet(cx),
+            FORK => self.fork(cx),
             KILL => {
                 self.kill(cx);
                 Ok(0)

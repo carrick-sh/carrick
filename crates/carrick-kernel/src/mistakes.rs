@@ -271,6 +271,9 @@ carrick_wire::mistakes! {
     /// The first process has gone, and nobody waits for the others.
     EmptyWithTheFirst => ["carrick-ladder a_container_ends_with_its_first_process"
         says "how many children had left by then"];
+    /// The host hears that a job is over as soon as its first process has gone.
+    JobWaitsForTheFirst => ["carrick-ladder the_job_ends_with_its_last_process"
+        says "a child still runs, and the job is over"];
     /// Only the first few processes of a container hear that it ends.
     EndsOnePortion => ["carrick-ladder a_container_ends_as_a_process_forks"
         says "a container has ended, and a process in it hasn't heard of it"];
