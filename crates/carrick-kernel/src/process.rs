@@ -166,7 +166,10 @@ const ANOTHER: &str = "a wait for a process got what it hadn't asked for";
 fn never_ran(why: StartError) -> End {
     let how = match why {
         StartError::NoMemory => How::OutOfMemory,
-        StartError::NoPersonality | StartError::BadProgram | StartError::Killed => How::Killed,
+        StartError::NoPersonality
+        | StartError::BadProgram
+        | StartError::SharedPage
+        | StartError::Killed => How::Killed,
     };
     End { how, code: 0 }
 }

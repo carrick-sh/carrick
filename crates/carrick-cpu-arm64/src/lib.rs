@@ -6,6 +6,15 @@
 #![no_std]
 #![deny(clippy::todo)]
 
+#[cfg(all(
+    target_os = "none",
+    target_arch = "aarch64",
+    not(target_feature = "lse")
+))]
+compile_error!(
+    "The arm64 kernel needs `-C target-feature=+lse`. `.cargo/config.toml` says so, but `RUSTFLAGS` replaces that."
+);
+
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 mod cpu;
 #[cfg(carrick_planted)]

@@ -254,6 +254,7 @@ impl Row<'_, '_, '_> {
             for (why, how) in [
                 (StartError::NoMemory, How::OutOfMemory),
                 (StartError::BadProgram, How::Killed),
+                (StartError::SharedPage, How::Killed),
                 (StartError::Killed, How::Killed),
             ] {
                 let process = self.launch(Does::End(why));
@@ -406,14 +407,16 @@ impl Row<'_, '_, '_> {
         let after = |us: u64| Ticks(Cpu::now().0 + record().counter_hz * us / 1_000_000);
         let mut in_time = 0;
         for _ in 0..rounds() {
-            let later = after(10_000);
+            let (half, later) = (after(5_000), after(10_000));
             // This CPU's. In the first round we may change ours.
             let clock = Machine::clock();
             clock.enrol(self.at, &bell, |bell: &Bell| &bell.node, later);
             turn().with(self.at, |turn, _| turn.0 = 1);
             self.wait_for_turn(0);
             self.sleep_until(after(100));
-            in_time += u32::from(Cpu::now() < later);
+            in_time += u32::from(Cpu::now() < half);
+            // Or its alarm could still be set in the next round, and wake us there.
+            self.sleep_until(later);
             clock.withdraw(self.at, &bell.node);
         }
         self.end_of(&other);
@@ -753,6 +756,7 @@ impl Does {
     fn read(payload: &[u8]) -> Does {
         const NO_MEMORY: u32 = StartError::NoMemory as u32;
         const BAD_PROGRAM: u32 = StartError::BadProgram as u32;
+        const SHARED_PAGE: u32 = StartError::SharedPage as u32;
         const KILLED: u32 = StartError::Killed as u32;
         match Cursor::new(payload).take::<[u32; 3]>() {
             Some([0, ..]) => Does::Meet,
@@ -761,6 +765,7 @@ impl Does {
             Some([3, ..]) => Does::SleepOnce,
             Some([4, NO_MEMORY, _]) => Does::End(StartError::NoMemory),
             Some([4, BAD_PROGRAM, _]) => Does::End(StartError::BadProgram),
+            Some([4, SHARED_PAGE, _]) => Does::End(StartError::SharedPage),
             Some([4, KILLED, _]) => Does::End(StartError::Killed),
             Some([5, ..]) => Does::Panic,
             Some([6, ..]) => Does::Calls,

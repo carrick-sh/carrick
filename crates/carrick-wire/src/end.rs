@@ -28,5 +28,7 @@ numbered! {
         BadProgram = 3,
         /// It was killed before it had loaded.
         Killed = 4,
+        /// Two parts of the program share a page. Linux may run it, and we don't yet.
+        SharedPage = 5,
     }
 }

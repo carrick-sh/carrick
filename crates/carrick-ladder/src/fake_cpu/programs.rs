@@ -106,11 +106,11 @@ pub(super) fn load_extra(from: &FakeExtra) {
     machine().cpu(here()).extra.store(from.0, Relaxed)
 }
 
-/// Every other time it comes back for nothing, as a real CPU does after an interrupt that was only for the CPU
-/// itself.
+/// Every third time it comes back for nothing, as a real CPU does after an interrupt that was only for the CPU
+/// itself. If it were every second time, and two programs took turns, it would always be the same one's.
 pub(super) fn enter_user(regs: &mut FakeRegs) -> Trap {
     let before = machine().cpu(here()).entered.fetch_add(1, Relaxed);
-    if before.is_multiple_of(2) && !wrong!(NobodyComesBackForNothing) {
+    if before.is_multiple_of(3) && !wrong!(NobodyComesBackForNothing) {
         return Trap::Pending;
     }
     if wrong!(EveryProgramStartsClean) {

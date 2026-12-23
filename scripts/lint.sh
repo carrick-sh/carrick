@@ -23,9 +23,14 @@ library="$door -W clippy::expect_used -W clippy::panic -W clippy::exit -W clippy
 
 # Everything twice: as it is, and with the planted mistakes, which nobody compiles otherwise. A hook
 # without a line in its crate's list doesn't build then. `scripts/mistakes.sh` uses the same directory.
+# `RUSTFLAGS` replaces what `.cargo/config.toml` says for the arm64 kernel, so that is here too.
 lint() {
     cargo clippy --locked "$@"
-    RUSTFLAGS="--cfg carrick_planted" CARGO_TARGET_DIR=target/planted cargo clippy --locked "$@"
+    planted="--cfg carrick_planted"
+    case " $* " in
+    *" aarch64-unknown-none-softfloat "*) planted="$planted -C target-feature=+lse" ;;
+    esac
+    RUSTFLAGS="$planted" CARGO_TARGET_DIR=target/planted cargo clippy --locked "$@"
 }
 
 # The crates that say this word, for cargo.

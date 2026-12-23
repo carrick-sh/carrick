@@ -3,20 +3,10 @@
 use carrick_arch::{PAGE, Rights, UserVa};
 use carrick_elf::*;
 use carrick_linux_abi::{BadProgram, Program};
-use carrick_wire::Writer;
 use std::ops::Range;
 
-const P: u64 = PAGE as u64;
-const HEADER: usize = size_of::<FileHeader>();
-const SEGMENT: usize = size_of::<Segment>();
-const RX: SegmentFlags = SegmentFlags(5);
-const OURS: Machine = if cfg!(target_arch = "aarch64") {
-    Machine::AARCH64
-} else {
-    Machine::X86_64
-};
-/// Where most programs are.
-const AT: u64 = 0x40_0000;
+mod build;
+use build::*;
 
 /// A page that ends the program with 7, if it starts at a multiple of 16.
 fn code() -> Vec<u8> {
@@ -29,48 +19,12 @@ fn code() -> Vec<u8> {
     exit.repeat(PAGE / 16)
 }
 
-fn header(entry: u64, segments: usize) -> FileHeader {
-    FileHeader {
-        ident: Ident::ELF64,
-        kind: FileKind::FIXED,
-        machine: OURS,
-        version: 1,
-        entry: Address(entry),
-        segments: FileOffset(HEADER as u64),
-        sections: FileOffset(0),
-        flags: 0,
-        own_len: HEADER as u16,
-        segment_len: SEGMENT as u16,
-        segment_count: segments as u16,
-        section_len: 0,
-        section_count: 0,
-        section_names: 0,
-    }
-}
-fn load(flags: SegmentFlags, offset: u64, at: u64, file_len: u64, memory_len: u64) -> Segment {
-    Segment {
-        kind: SegmentKind::LOAD,
-        flags,
-        offset: FileOffset(offset),
-        address: Address(at),
-        physical: Address(at),
-        file_len,
-        memory_len,
-        align: P,
-    }
-}
-/// The headers with zeros behind them, up to a whole page, and then so many pages of code.
-fn file(header: &FileHeader, segments: &[Segment], pages: usize) -> Vec<u8> {
-    let front = (HEADER + segments.len() * SEGMENT).next_multiple_of(PAGE);
-    let mut file = vec![0; front];
-    let mut to = Writer::new(&mut file);
-    to.put(header).unwrap();
-    segments.iter().for_each(|s| to.put(s).unwrap());
-    file.extend(code().repeat(pages));
-    file
-}
 fn program(entry: u64, segments: &[Segment], pages: usize) -> Vec<u8> {
-    file(&header(entry, segments.len()), segments, pages)
+    file(
+        &header(entry, segments.len()),
+        segments,
+        &code().repeat(pages),
+    )
 }
 
 /// What a file should give.
@@ -324,7 +278,7 @@ fn random(chance: &mut Chance) -> Vec<u8> {
     if chance.one_in(40) {
         header.kind = FileKind(chance.of(&[0, 1, 3, 3, 4]));
     }
-    let mut file = file(&header, &segments, PAGES as usize);
+    let mut file = file(&header, &segments, &code().repeat(PAGES as usize));
     if chance.one_in(40) {
         file.truncate(chance.below(file.len() as u64 + 1) as usize);
     }
@@ -411,17 +365,6 @@ fn a_part_has_the_rights_that_the_file_asks_for() {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use std::{
-        ffi::CString,
-        fs::File,
-        io::{self, Write},
-        os::{
-            fd::{AsRawFd, FromRawFd},
-            unix::process::{CommandExt, ExitStatusExt},
-        },
-        process::{Command, ExitStatus},
-        ptr,
-    };
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Linux {
@@ -440,33 +383,10 @@ mod linux {
         }
     }
 
-    /// From a file that has no name. It may be run while it is open for writing. One with a name may not,
-    /// and then a process that another test starts at that moment would be in the way.
     fn ask(file: &[u8]) -> Linux {
-        // SAFETY: the name ends with a zero, and nobody else has the new descriptor.
-        let mut program = unsafe {
-            let fd = libc::memfd_create(c"program".as_ptr(), libc::MFD_CLOEXEC);
-            assert!(fd >= 0, "{}", io::Error::last_os_error());
-            File::from_raw_fd(fd)
-        };
-        program.write_all(file).unwrap();
-        let path = CString::new(format!("/proc/self/fd/{}", program.as_raw_fd())).unwrap();
-        let mut run = Command::new("the file");
-        // SAFETY: these only ask Linux for something, which is all that a new process may do before it runs
-        // another file. Both lists end with a null. The alarm goes on after the exec, so a program that never
-        // ends is noticed. And `Command` itself would give a file that isn't a program to a shell.
-        unsafe {
-            run.pre_exec(move || {
-                libc::alarm(60);
-                if libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) != 0 {
-                    libc::_exit(1); // `follow` says so.
-                }
-                let args = [path.as_ptr(), ptr::null()];
-                libc::execve(path.as_ptr(), args.as_ptr(), [ptr::null()].as_ptr());
-                Err(io::Error::last_os_error())
-            })
-        };
-        let child = match run.spawn() {
+        match run(file, &[c"p"], &[]) {
+            Ok((ended, _)) if ended.code() == Some(7) => Runs,
+            Ok(_) => Fails,
             // What Linux says of a file that it won't run, execve(2). The last two are for a file that names an
             // interpreter behind its own end. Any other error isn't about the file.
             Err(e)
@@ -475,41 +395,10 @@ mod linux {
                     Some(libc::ENOEXEC | libc::EIO | libc::EINVAL)
                 ) =>
             {
-                return Fails;
+                Fails
             }
-            child => child.expect("Linux starts a process"),
-        };
-        let ended = follow(child.id() as libc::pid_t);
-        assert_ne!(ended.signal(), Some(libc::SIGALRM), "it never ends");
-        if ended.code() == Some(7) { Runs } else { Fails }
-    }
-    /// Many of these programs crash, and a machine may give each core dump to another program. A thousand of
-    /// them take minutes. So we trace them, ptrace(2): a program stops at a signal before it gets it, and there
-    /// we end it. Returns how it ended, or would have.
-    fn follow(program: libc::pid_t) -> ExitStatus {
-        let next = || {
-            let mut status = 0;
-            // SAFETY: it writes only there.
-            assert_eq!(unsafe { libc::waitpid(program, &mut status, 0) }, program);
-            status
-        };
-        let stopped_by = |status| libc::WIFSTOPPED(status).then(|| libc::WSTOPSIG(status));
-        let mut status = next();
-        // It has stopped, or Linux has killed it while it started it.
-        assert!(!libc::WIFEXITED(status), "we can't trace it");
-        // The first signal only says that it has started.
-        if stopped_by(status) == Some(libc::SIGTRAP) {
-            // SAFETY: our own child, which has stopped.
-            unsafe { libc::ptrace(libc::PTRACE_CONT, program, 0, 0) };
-            status = next();
+            Err(e) => panic!("Linux starts no process: {e}"),
         }
-        let Some(signal) = stopped_by(status) else {
-            return ExitStatus::from_raw(status);
-        };
-        // SAFETY: as above, and nobody has waited for its end yet.
-        unsafe { libc::kill(program, libc::SIGKILL) };
-        assert!(!libc::WIFSTOPPED(next()));
-        ExitStatus::from_raw(signal)
     }
     /// What Linux does with a program at an address to which a null pointer may point. Root may use them all,
     /// and for others the first one is a setting.
@@ -545,7 +434,7 @@ mod linux {
                 kind,
                 ..header(AT, 1)
             };
-            file(&header, &[good], 1)
+            file(&header, &[good], &code())
         };
         let named = |offset: u64| Segment {
             kind: SegmentKind::INTERPRETER,
@@ -557,7 +446,8 @@ mod linux {
             file
         };
 
-        // What Linux does, whether we take it, and the file. `Varies` is for what depends on Linux's version.
+        // What Linux does, whether we take it, and the file. `Varies` is for what depends on Linux's version,
+        // or on how many bits of an address the CPU has.
         let table: Vec<(&str, Linux, bool, Vec<u8>)> = vec![
             ("one part", Runs, true, one(good, AT)),
             ("starts further in", Runs, true, one(good, AT + 0x7f0)),
@@ -630,6 +520,12 @@ mod linux {
                 Runs,
                 true,
                 with(load(RW, 0, UserVa::END - 1, 0, 0)),
+            ),
+            (
+                "an empty part where our user half ends",
+                Varies,
+                false,
+                with(load(RW, 0, UserVa::END, 0, 0)),
             ),
             (
                 "an empty part in the kernel's half",
@@ -857,7 +753,7 @@ mod linux {
                 Err(BadProgram::OutOfReach(s)) => {
                     // Some CPUs have more than 47 bits of them, for both architectures.
                     let end = s.address.0.saturating_add(s.memory_len);
-                    s.address.0 < 1 << 16 || (UserVa::END + 1..1 << 56).contains(&end)
+                    s.address.0 < 1 << 16 || (UserVa::END..1 << 56).contains(&end)
                 }
                 Err(BadProgram::Overlaps(_) | BadProgram::TooMany | BadProgram::BadEntry(_)) => {
                     true

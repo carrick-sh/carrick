@@ -79,13 +79,11 @@ impl Host {
             let mut asked = power.inbox.asked.iter();
             asked.position(|asked| wanted(&asked.request))
         };
-        let goes_on = |power: &mut Power| {
+        let mut power = self.machine.wait_while(|power| {
             first(power).is_none()
                 && power.halted.is_empty()
                 && !self.machine.waits_for_a_host(power)
-        };
-        let power = self.machine.over.wait_while(self.machine.power(), goes_on);
-        let mut power = power.expect("a panic ends the process");
+        });
         let first = first(&power)?;
         power.inbox.asked.remove(first)
     }
@@ -157,10 +155,9 @@ impl Host {
     /// Waits until every CPU has halted, and wants each to be content, and nothing to be left of any program.
     pub fn wait_for_the_end(self) {
         let cpus = self.machine.cpus.len();
-        let goes_on =
-            |power: &mut Power| power.halted.len() < cpus && !self.machine.waits_for_a_host(power);
-        let power = self.machine.over.wait_while(self.machine.power(), goes_on);
-        let power = power.expect("a panic ends the process");
+        let power = self
+            .machine
+            .wait_while(|power| power.halted.len() < cpus && !self.machine.waits_for_a_host(power));
         let codes: Vec<_> = power.halted.iter().map(|(_, code)| *code).collect();
         assert_eq!(codes, vec![HaltCode::DONE; cpus], "how the CPUs halted");
         assert!(power.inbox.asked.is_empty(), "requests that nobody took");
@@ -174,6 +171,9 @@ impl Host {
 }
 
 /// All that this CPU has sent is the host's from here on.
+///
+/// It takes a lock, so a CPU that rings also sees what those did that rang before. No real doorbell promises that,
+/// so Miri misses a kernel that relies on it.
 pub(super) fn doorbell() {
     let (machine, cpu) = (machine(), here());
     let mut new = Vec::new();

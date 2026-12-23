@@ -1,7 +1,7 @@
 //! Linux's numbers for the guest personality and host builder.
 //!
-//! And what both of them know about a launch: how a [`Payload`] is written, and which files are a
-//! [`Program`].
+//! And what both of them know about a launch: how a [`Payload`] is written, which files are a [`Program`],
+//! and what that finds on its [`FirstStack`].
 //!
 //! No allocation, no unsafe code, and no way to invent an [`Errno`] from a bare integer (NUMBER).
 #![no_std]
@@ -27,6 +27,7 @@ mod fd;
 pub mod mistakes;
 mod payload;
 mod program;
+mod stack;
 mod status;
 
 pub use call::{Answer, Call, WriteCount, aarch64, x86_64};
@@ -34,4 +35,5 @@ pub use errno::Errno;
 pub use fd::Fd;
 pub use payload::Payload;
 pub use program::{BadProgram, Part, Program};
+pub use stack::{Aux, AuxKey, FirstStack};
 pub use status::{BadEnd, ExitCode, Signal, Status};

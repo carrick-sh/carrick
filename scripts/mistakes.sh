@@ -3,10 +3,16 @@
 # too. To try one by hand, set these two variables and CARRICK_PLANTED=crate_name::Name for `cargo test`.
 set -eu
 cd "$(dirname "$0")/.."
-export RUSTFLAGS="--cfg carrick_planted"
 export CARGO_TARGET_DIR="$PWD/target/planted"
+planted="--cfg carrick_planted"
+# `RUSTFLAGS` replaces what `.cargo/config.toml` says for the arm64 kernel, so that is here too.
+arm="$planted -C target-feature=+lse"
 # Both, so that a hook with a wrong name doesn't build on any machine.
-for cpu in x86_64-unknown-none aarch64-unknown-none-softfloat; do
-    cargo build --locked --profile checked --target "$cpu" -p carrick-bare
-done
+RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-bare
+RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-bare
+# The tests build the kernel of the machine that they run on.
+case "$(uname -m)" in
+arm64 | aarch64) planted="$arm" ;;
+esac
+export RUSTFLAGS="$planted"
 exec cargo run --locked -p carrick-ladder --bin mistakes
