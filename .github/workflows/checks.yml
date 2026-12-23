@@ -171,6 +171,9 @@ jobs:
           a_heap_that_doesnt_add_up_is_named
           a_stack_in_use_is_measured_too
           a_map_keeps_its_order
+          rows::two_cpus_break_one_page
+          rows::parent_and_child_write_at_once
+          rows::two_forks_of_one_space
         env:
           MIRIFLAGS: -Zmiri-ignore-leaks
       # Kernel threads that really change their CPU. A switch orders nothing by itself, and only Miri can tell.
@@ -187,6 +190,7 @@ jobs:
           scripts/miri-each.sh last_count
           the_last_ref_sees_what_the_others_did
           the_last_count_on_a_frame_sees_what_the_others_did
+          the_last_owner_sees_what_the_others_did
         env:
           MIRIFLAGS: -Zmiri-ignore-leaks
       # A helper that ordered memory would hide a missing barrier from the tests that use it.
