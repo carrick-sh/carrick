@@ -382,7 +382,7 @@ impl<S: Sys> Frames<S> {
         Ok(table)
     }
     /// All of RAM is in one window, so a place in it says which frame it is.
-    fn frame_at(&self, place: NonNull<u8>) -> Frame {
+    pub fn frame_at(&self, place: NonNull<u8>) -> Frame {
         let from = S::A::window(self.first).addr().get();
         Frame(self.first.0 + ((place.addr().get() - from) / PAGE) as u64)
     }

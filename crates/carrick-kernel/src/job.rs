@@ -89,8 +89,11 @@ impl<S: Sys> Job<S> {
     }
     fn empty_the_next(this: &Ref<Self>, at: &mut At<'_, Drain>) {
         let (next, news) = this.now.with(at, |now, _| {
-            let mut rest = this.streams.iter().enumerate().skip(now.empty);
-            let next = rest.find_map(|(n, stream)| Some((n + 1, stream.as_ref()?)));
+            let streams = this.streams.iter().enumerate();
+            let streams = streams.take(if wrong!(StderrIsForgotten) { 2 } else { 3 });
+            let mut rest = streams.skip(now.empty);
+            let step = if wrong!(EmptyOneOnly) { 3 } else { 1 };
+            let next = rest.find_map(|(n, stream)| Some((n + step, stream.as_ref()?)));
             if let Some((empty, _)) = next {
                 now.empty = empty
             }
@@ -99,6 +102,7 @@ impl<S: Sys> Job<S> {
         match next {
             Some((_, stream)) => {
                 let all = stream.out.with(at, |out, _| out.written());
+                let all = all.saturating_sub(wrong!(OneByteLess).into());
                 let bytes = &stream.out;
                 bytes.enrol(at, this, |job: &Self| &job.bytes, OutWant::Taken(all))
             }
