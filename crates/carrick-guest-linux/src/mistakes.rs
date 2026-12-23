@@ -36,6 +36,11 @@ carrick_wire::mistakes! {
         "carrick-ladder on_carrick::a_program_without_a_feature" says "gaps without everything"];
     /// A program without file locks still gets to them through `fcntl`.
     LocksStayReachable => ["carrick-guest-linux calls::locks_go_with_their_feature" says "without file locks"];
+    /// The first pages of a write are in, there's no room for the next one, and the program hears only of that. So it writes
+    /// all of them again.
+    WhatWentInIsForgotten => ["carrick-guest-linux calls::a_nonblocking_write_doesnt_wait" says "with room for a page"];
+    /// `writev`'s list runs into a hole, and a wrong length before that goes unnoticed.
+    AHoleHidesALength => ["carrick-guest-linux calls::a_list_that_runs_into_a_hole" says "of a list with a hole"];
     /// `writev` looks where its pieces are, although there are none.
     NoPiecesNeedAPlace => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
         says ": 0 pieces at 0x1000"];

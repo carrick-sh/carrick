@@ -4,7 +4,7 @@
 //! user half, then whether anybody reads, and only then the bytes.
 use crate::{
     NotCopied, ReadOrWriteBuffer, WritevPieces,
-    args::list,
+    args::list_of_writev,
     arguments,
     descriptors::{OpenFile, What},
     linux::{Early, LinuxThread},
@@ -61,7 +61,7 @@ pub(crate) fn writev<S: Sys>(
 ) -> Result<ByteCount, Early> {
     let file = to_write(cx, me, args.fd.read()?)?;
     let at = args.list.read()?;
-    let all = list(cx, at)?;
+    let all = list_of_writev(cx, at)?;
     if wrong!(EachPieceIsAWrite) {
         let mut done = 0usize;
         for piece in pieces_of_writev(&all)? {
@@ -119,15 +119,19 @@ fn send_all<S: Sys>(
         });
         let why = match send(cx, to, piece, some, until) {
             Ok(Some(n)) => {
-                check(n == some, "the stream takes a piece whole");
                 left = left.saturating_sub(n);
+                // The stream takes a piece whole. If it ever didn't, the answer would still be what has gone.
+                if n < some {
+                    break;
+                }
                 continue;
             }
             Ok(None) => Errno::EAGAIN.into(),
             Err(why) => early(cx, why),
         };
         // Whoever asks for the rest hears of it.
-        if left < len && matches!(why, Early::Refused(_)) {
+        let forgotten = wrong!(WhatWentInIsForgotten);
+        if left < len && matches!(why, Early::Refused(_)) && !forgotten {
             break;
         }
         return Err(why);

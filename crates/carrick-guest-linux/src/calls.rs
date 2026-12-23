@@ -216,12 +216,83 @@ fn a_nonblocking_write_doesnt_wait() {
         assert_eq!(answers, want, "with a full stream");
         assert_eq!(out.len(), ROOM);
 
-        // With room, and more than a piece: as much of it as fits.
+        // Two pages, and room for one. That one goes, and the program hears so. Otherwise it would write it again.
+        let two = [piece(DATA, 4096), piece(DATA, 4096)];
+        let two_pages = call(SYS_WRITEV, [1, DATA, 2]);
+        let steps = [
+            call(SYS_FCNTL, [1, F_SETFL, O_NONBLOCK]),
+            write(page),
+            Step::Repeat { back: 1, times: 14 },
+            two_pages,
+            two_pages,
+        ];
+        let (out, answers) = runs(&mut host, 3, &program(&steps, bytes_of(&two)));
+        assert_eq!(answers[16..], [all, again], "with room for a page");
+        assert_eq!(out.len(), ROOM);
+
+        // With room for all of it.
         let steps = [writev, call(SYS_FCNTL, [1, F_SETFL, O_NONBLOCK]), writev];
         let (out, answers) = runs(&mut host, 2, &program(&steps, &data));
         assert_eq!(answers, [200, 0, 200]);
         let one = [&data[100..200], &data[300..400]].concat();
         assert_eq!(out, one.repeat(2), "one piece behind the other");
+        stop(host)
+    })
+}
+
+/// There's nothing before the page of data, and nothing behind it. A length that is wrong comes before a hole, but only if
+/// Linux has seen it by then. Linux 7.0 said all of these, for a pipe and for the null device.
+#[test]
+fn a_list_that_runs_into_a_hole() {
+    alone("calls::a_list_that_runs_into_a_hole", || {
+        const LEN: u32 = 8;
+        const PIECE: u32 = 16;
+        const END: u32 = DATA + PAGE as u32;
+        const KERNELS: u64 = 1 << 63;
+        let negative = 1u64 << 63;
+        let (good, bad) = ([u64::from(DATA), 1], [u64::from(DATA), negative]);
+        let (fault, invalid) = (Errno::EFAULT, Errno::EINVAL);
+        let bytes = |words: &[u64]| -> Vec<u8> {
+            let each = words.iter().flat_map(|word| bytes_of(word).to_vec());
+            each.collect()
+        };
+        // Where the list is, how many pieces it has, and what is there at the page's start or at its end.
+        let at_the_end = |pieces: &[[u64; 2]]| {
+            let words = pieces.concat();
+            let len = size_of_val(&words[..]);
+            let mut data = vec![0; PAGE];
+            data[PAGE - len..].copy_from_slice(&bytes(&words));
+            (END - len as u32, data)
+        };
+        let at_the_start = |before: u32, words: &[u64]| (DATA - before, bytes(words));
+        // Behind these comes one more, with its address on the page and its length in the hole.
+        let torn = |pieces: &[[u64; 2]]| {
+            let (at, mut data) = at_the_end(pieces);
+            data.drain(..LEN as usize);
+            data.extend([0; LEN as usize]);
+            (at - LEN, data)
+        };
+        let mut host = boot();
+        for (job, ((at, data), count, want)) in (1..).zip([
+            (at_the_end(&[good]), 2, fault),
+            (at_the_end(&[bad]), 2, invalid),
+            (at_the_end(&[good, bad]), 3, invalid),
+            (at_the_end(&[[KERNELS, 1]]), 2, fault),
+            (at_the_end(&[[KERNELS, 1], bad]), 3, invalid),
+            (torn(&[bad]), 2, invalid),
+            (torn(&[good]), 2, fault),
+            // Only an address is missing, and Linux hasn't looked for it yet.
+            (at_the_start(LEN, &[negative]), 1, invalid),
+            (at_the_start(LEN, &[1]), 1, fault),
+            (at_the_start(LEN, &[1, bad[0], bad[1]]), 2, invalid),
+            // Here a length is missing.
+            (at_the_start(PIECE, &bad), 2, fault),
+        ]) {
+            let steps = [call(SYS_WRITEV, [1, at, count])];
+            let (out, answers) = runs(&mut host, job, &program(&steps, &data));
+            assert_eq!(answers, [no(want)], "case {job} of a list with a hole");
+            assert!(out.is_empty());
+        }
         stop(host)
     })
 }

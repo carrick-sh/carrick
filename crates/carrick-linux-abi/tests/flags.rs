@@ -319,6 +319,9 @@ fn what_fcntl_is_asked() {
         (5, Some(FileCommand::Lock)),
         (7, Some(FileCommand::Lock)),
         (8, Some(FileCommand::Another)),
+        // Only 32-bit programs have these.
+        (12, None),
+        (14, None),
         (38, Some(FileCommand::Lock)),
         (999, None),
         (1030, Some(FileCommand::Dup(CloseOnExec(true)))),

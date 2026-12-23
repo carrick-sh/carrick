@@ -302,7 +302,7 @@ impl FromArg for FileCommand {
             3 => FileCommand::Flags,
             4 => FileCommand::SetFlags,
             5..=7 | 36..=38 => FileCommand::Lock,
-            8..=17 | 1024..=1040 => FileCommand::Another,
+            8..=11 | 15..=17 | 1024..=1040 => FileCommand::Another,
             _ => return None,
         })
     }

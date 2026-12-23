@@ -336,6 +336,38 @@ pub(crate) fn list<S: Sys, T: Record>(
     done.map_err(|why| not_copied(cx, why))?;
     Ok(all)
 }
+/// The list of writev(2). If a part of it isn't there, a negative length can still come first: Linux 7.0 looks at every
+/// length before it looks at any address. So 8 bytes of a hole are EFAULT, unless a length before them is wrong.
+///
+/// The lengths are read again for that. It only decides which error the program hears, and nothing is written.
+pub(crate) fn list_of_writev<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    range: UserRange,
+) -> Result<Array<Iovec, S>, Early> {
+    const AT: usize = offset_of!(Iovec, len);
+    const WHOLE: &str = "a list of whole pieces";
+    let got = list(cx, range);
+    if !matches!(got, Err(Early::Refused(Errno::EFAULT))) || wrong!(AHoleHidesALength) {
+        return got;
+    }
+    let mut rest = range;
+    while !rest.is_empty() {
+        let (this, later) = must(rest.split_at(size_of::<Iovec>()), WHOLE);
+        let (_, len) = must(this.split_at(AT), WHOLE);
+        let len = Place {
+            range: Some(len),
+            what: PhantomData,
+        };
+        if is_negative(len.get(cx)?) {
+            return Err(Errno::EINVAL.into());
+        }
+        rest = later
+    }
+    Err(Errno::EFAULT.into())
+}
+fn is_negative(len: Word) -> bool {
+    left_in_memory(len).0.cast_signed() < 0
+}
 /// What poll(2) has found, for each of the [`PollFd`]s in `range`. Nothing else there changes, because it's the program's.
 pub(crate) fn tell_what_poll_found<S: Sys>(
     cx: &mut Cx<'_, S>,
@@ -521,8 +553,7 @@ impl Arg {
 ///    last byte that will move, too. Only a piece without company is cut first, as in `getrandom`.
 pub fn pieces_of_writev(all: &[Iovec]) -> Result<impl Iterator<Item = UserRange>, Errno> {
     let len_of = |piece: &Iovec| left_in_memory(piece.len).0;
-    let negative = |piece: &Iovec| len_of(piece).cast_signed() < 0;
-    if all.iter().any(negative) && !wrong!(ANegativePieceIsAFault) {
+    if all.iter().any(|piece| is_negative(piece.len)) && !wrong!(ANegativePieceIsAFault) {
         return Err(Errno::EINVAL);
     }
     if let [one] = all {
