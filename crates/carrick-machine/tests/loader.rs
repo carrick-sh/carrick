@@ -1,12 +1,16 @@
 //! Reading a kernel file and putting it into RAM. The files are made here, from typed headers.
 use carrick_elf::*;
-use carrick_machine::{BadKernel, GuestRam, KernelFile};
+use carrick_machine::{BadKernel, CpuCount, GuestRam, HostFacts, KernelFile, Loaded, Start};
 use carrick_wire::{
-    BootRecord, Cursor, Gpa, KernelNote, PROTOCOL, PersonalityName, RegisterValue, Writer, bytes_of,
+    BootRecord, CrashRecord, Cursor, Gpa, KernelNote, PROTOCOL, PersonalityName, RegisterValue,
+    SlotTable, TraceRing, Writer, bytes_of,
 };
+use std::num::NonZeroU64;
 
 const RAM: u64 = 4 << 30;
-const BLOCK: u64 = 2 << 20;
+/// Enough for the tables.
+const LEN: u64 = 32 << 20;
+const PAGE: u64 = 4096;
 const MACHINE: Machine = if cfg!(target_arch = "x86_64") {
     Machine::X86_64
 } else {
@@ -98,11 +102,42 @@ fn kernel(load: &[(u64, Vec<u8>, u64)]) -> Vec<u8> {
         &[vec![notes(bytes_of(&note()))], load.collect()].concat(),
     )
 }
-fn record() -> BootRecord {
-    let zero = [0; size_of::<BootRecord>()];
-    let mut record: BootRecord = Cursor::new(&zero).take().unwrap();
-    (record.cpus, record.counter_hz, record.seed) = (3, 1_000_000, [5; 32]);
-    record
+const FACTS: HostFacts = HostFacts {
+    counter_hz: NonZeroU64::new(1_000_000).unwrap(),
+    max_ram: 1 << 40,
+    images_base: Gpa(0x77_0000),
+    images_len: 0x88_0000,
+    platform: [1, 2, 3, 4],
+};
+fn start(cpus: u32, own: u64) -> Start<'static> {
+    Start {
+        cpus: CpuCount::new(cpus).unwrap(),
+        facts: &FACTS,
+        seed: [5; 32],
+        own,
+    }
+}
+fn ram() -> GuestRam {
+    GuestRam::new(Gpa(RAM), LEN).unwrap()
+}
+/// A kernel that ends `len` bytes after the start of RAM.
+fn kernel_of(len: u64) -> KernelFile {
+    KernelFile::parse(&kernel(&[(RAM, vec![1], len)]), MACHINE).unwrap()
+}
+/// What the loader keeps room for, in order: where each starts, and how long it is.
+fn places(loaded: &Loaded, own: u64) -> [(u64, u64); 6] {
+    fn len<T>(n: u32) -> u64 {
+        u64::from(n) * size_of::<T>() as u64
+    }
+    let record = &loaded.record;
+    [
+        (loaded.entry.record, len::<BootRecord>(1)),
+        (record.crash, len::<CrashRecord>(record.cpus)),
+        (record.slots, len::<SlotTable>(1)),
+        (record.trace, len::<TraceRing>(record.cpus)),
+        (loaded.own.0, own),
+        (record.free_base, 0),
+    ]
 }
 fn read(ram: &GuestRam, at: u64, len: usize) -> Vec<u8> {
     let mut out = vec![0xee; len];
@@ -115,7 +150,7 @@ fn parse_error(file: &[u8]) -> Option<BadKernel> {
 
 #[test]
 fn a_kernel_lands_where_it_says() {
-    let ram = GuestRam::new(Gpa(RAM), BLOCK).unwrap();
+    let ram = ram();
     let (text, data) = (vec![0xc3; 5000], vec![7; 10]);
     let file = kernel(&[
         (RAM + 0x3000, data.clone(), 0x1001),
@@ -123,7 +158,7 @@ fn a_kernel_lands_where_it_says() {
     ]);
     let file = KernelFile::parse(&file, MACHINE).unwrap();
     assert_eq!(file.note().personalities[0], PersonalityName::new("toy"));
-    let entry = file.load(&ram, record()).unwrap();
+    let Loaded { entry, record, own } = file.load(&ram, &start(3, 0)).unwrap();
 
     assert_eq!(read(&ram, RAM, text.len()), text);
     assert_eq!(read(&ram, RAM + 0x3000, data.len()), data);
@@ -133,12 +168,19 @@ fn a_kernel_lands_where_it_says() {
     let want = BootRecord {
         protocol: PROTOCOL,
         bytes: 152,
+        cpus: 3,
         ram_base: RAM,
-        ram_len: BLOCK,
-        free_base: RAM + 0x6000,
-        ..record()
+        ram_len: LEN,
+        images_base: 0x77_0000,
+        images_len: 0x88_0000,
+        counter_hz: 1_000_000,
+        platform: [1, 2, 3, 4],
+        seed: [5; 32],
+        ..record
     };
+    assert_eq!(record, want);
     assert_eq!(read(&ram, entry.record, 152), bytes_of(&want));
+    assert_eq!(own.0, record.free_base, "nobody wanted a place");
     assert_eq!(entry.pc, 0xffff_8000_0000_1000);
     let registers = entry.registers.iter().map(|r| (r.register, r.value));
     assert_eq!(registers.collect::<Vec<_>>(), [(7, 0x70), (9, 0x90)]);
@@ -193,28 +235,70 @@ fn another_machine_is_refused_with_both_numbers() {
 
 #[test]
 fn a_kernel_that_does_not_fit_is_refused() {
-    let ram = GuestRam::new(Gpa(RAM), BLOCK).unwrap();
-    let load = |at, len| {
-        let file = KernelFile::parse(&kernel(&[(at, vec![1], len)]), MACHINE).unwrap();
-        file.load(&ram, record()).map(|entry| entry.record)
-    };
-    // The record needs the page after it.
-    assert_eq!(load(RAM, BLOCK - 4096), Ok(RAM + BLOCK - 4096));
+    let ram = ram();
     for (at, len) in [
-        (RAM, BLOCK - 4095),
-        (RAM, BLOCK + 1),
+        (RAM, LEN),
+        (RAM, LEN + 1),
         (RAM - 1, 1),
-        (RAM + BLOCK, 1),
+        (RAM + LEN, 1),
         (RAM, u64::MAX),
         (u64::MAX, 1),
     ] {
-        assert_eq!(load(at, len), Err(BadKernel::TooBig), "{at:#x}+{len:#x}");
+        let file = KernelFile::parse(&kernel(&[(at, vec![1], len)]), MACHINE).unwrap();
+        let loaded = file.load(&ram, &start(1, 0));
+        assert_eq!(loaded.err(), Some(BadKernel::TooBig), "{at:#x}+{len:#x}");
+    }
+}
+
+/// Each on a page of its own, one after the other, and all of them in front of the free part.
+#[test]
+fn the_loader_keeps_its_places_apart() {
+    for cpus in [1, 2, 3, 63, 64] {
+        for own in [0, 1, PAGE, PAGE + 1] {
+            for kernel in [1, 5000, 3 * PAGE] {
+                let what = format!("{cpus} CPUs, {own} bytes of our own, a kernel of {kernel}");
+                let loaded = kernel_of(kernel).load(&ram(), &start(cpus, own)).unwrap();
+                assert_eq!(loaded.record.cpus, cpus);
+                let mut end = RAM + kernel;
+                for (nth, (at, len)) in places(&loaded, own).into_iter().enumerate() {
+                    let next_page = end.next_multiple_of(PAGE);
+                    assert_eq!(at, next_page, "place {nth} for {what}: {loaded:#x?}");
+                    end = at + len;
+                }
+                assert!(end <= RAM + LEN);
+            }
+        }
+    }
+}
+
+#[test]
+fn ram_too_small_for_the_tables_is_refused() {
+    let ram = ram();
+    let (cpus, own) = (2, PAGE);
+    let small = kernel_of(PAGE).load(&ram, &start(cpus, own)).unwrap();
+    // What is left if the kernel has only a page. With a kernel so much larger, all of RAM is in use.
+    let left = RAM + LEN - small.record.free_base;
+    let load = |len, own| kernel_of(len).load(&ram, &start(cpus, own));
+    let full = load(PAGE + left, own).unwrap();
+    assert_eq!(full.record.free_base, RAM + LEN);
+
+    // Now each of them is the one that doesn't fit, from the last to the first.
+    for (at, len) in places(&small, own).into_iter().rev() {
+        let short = RAM + LEN - at - len;
+        for more in [1, len.max(1)] {
+            let loaded = load(PAGE + short + more, own);
+            assert_eq!(loaded.err(), Some(BadKernel::TooBig), "{at:#x}+{len:#x}");
+        }
+    }
+    for own in [left + own + 1, u64::MAX - PAGE, u64::MAX] {
+        let loaded = load(PAGE, own);
+        assert_eq!(loaded.err(), Some(BadKernel::TooBig), "{own:#x} of our own");
     }
 }
 
 #[test]
 fn a_damaged_file_is_refused_and_never_panics() {
-    let ram = GuestRam::new(Gpa(RAM), BLOCK).unwrap();
+    let ram = ram();
     let good = kernel(&[(RAM, vec![1; 40], 50)]);
     assert!(KernelFile::parse(&good, MACHINE).is_ok());
     for len in 0..good.len() {
@@ -235,7 +319,7 @@ fn a_damaged_file_is_refused_and_never_panics() {
             let mut bad = good.clone();
             bad[at..].iter_mut().take(len).for_each(|b| *b = value);
             if let Ok(file) = KernelFile::parse(&bad, MACHINE) {
-                let _ = file.load(&ram, record());
+                let _ = file.load(&ram, &start(3, 0));
             }
         }
     }

@@ -1,5 +1,5 @@
 //! Tests `carrick_bare::run` and `passes` over a test `Backend`.
-use carrick_bare::{Shared, TESTS, passes, passes_with, run, run_with};
+use carrick_bare::{Shared, TESTS, TestKernel, passes, passes_with, run, run_with};
 use carrick_elf::*;
 use carrick_machine::{
     Backend, Bell, Cpu, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HaltCode,
@@ -149,12 +149,12 @@ impl Cpu for FakeCpu {
             .expect("inside RAM")
             .read(0)
             .expect("a whole record");
-        let (free, crash_base) = (record.free_base, record.crash);
+        let crash_base = record.crash;
         assert_eq!(record.counter_hz, COUNTER_HZ);
         assert_eq!(record.images_base, IMAGES_BASE);
         assert_eq!(record.images_len, IMAGES_LEN);
         assert_eq!(record.platform, PLATFORM);
-        let shared: &Shared = view(&self.vm.ram, Gpa(free));
+        let shared: &Shared = view(&self.vm.ram, Shared::at(&record));
 
         match self.vm.script.action {
             Action::PassAfterKickAndRing => {
@@ -318,7 +318,7 @@ fn write_text(
 }
 
 /// Code that nobody runs, and our note.
-fn fake_kernel_elf() -> Vec<u8> {
+fn fake_kernel() -> TestKernel {
     let entry = carrick_machine::RAM_BASE.0;
     let code = [0xc3u8; 16];
     let note = ElfNote::new(KernelNote {
@@ -359,14 +359,15 @@ fn fake_kernel_elf() -> Vec<u8> {
     };
     let first = size_of::<FileHeader>() + 2 * size_of::<Segment>();
     let after = first + code.len();
-    [
+    let file = [
         bytes_of(&header),
         bytes_of(&segment(SegmentKind::LOAD, first, entry, code.len())),
         bytes_of(&segment(SegmentKind::NOTE, after, 0, size_of::<ElfNote>())),
         &code,
         bytes_of(&note),
     ]
-    .concat()
+    .concat();
+    TestKernel { file, tests: TESTS }
 }
 
 fn script(action: Action, park: Option<Arc<Barrier>>) -> Arc<Script> {
@@ -391,9 +392,9 @@ fn panic_text(res: Result<(), Box<dyn std::any::Any + Send>>) -> String {
 
 #[test]
 fn passes_reads_output_and_rings_on_two_cpus() {
-    let elf = fake_kernel_elf();
+    let kernel = fake_kernel();
     let end = passes::<FakeVm>(
-        &elf,
+        &kernel,
         (script(Action::PassAfterKickAndRing, None), None),
         TESTS[1].name,
         2,
@@ -407,9 +408,9 @@ fn passes_reads_output_and_rings_on_two_cpus() {
 
 #[test]
 fn failure_reports_guest_words_and_crash_record() {
-    let elf = fake_kernel_elf();
+    let kernel = fake_kernel();
     let end = run::<FakeVm>(
-        &elf,
+        &kernel,
         (script(Action::FailWithWordsAndCrash, None), None),
         TESTS[0].name,
         2,
@@ -425,7 +426,7 @@ fn failure_reports_guest_words_and_crash_record() {
 
     let msg = panic_text(catch_unwind(AssertUnwindSafe(|| {
         passes::<FakeVm>(
-            &elf,
+            &kernel,
             (script(Action::FailWithWordsAndCrash, None), None),
             TESTS[0].name,
             2,
@@ -439,11 +440,11 @@ fn failure_reports_guest_words_and_crash_record() {
 
 #[test]
 fn broken_peer_is_not_hidden_by_halt() {
-    let elf = fake_kernel_elf();
+    let kernel = fake_kernel();
     let barrier = Arc::new(Barrier::new(2));
     let msg = panic_text(catch_unwind(AssertUnwindSafe(|| {
         let _ = run::<FakeVm>(
-            &elf,
+            &kernel,
             (script(Action::DoneWhilePeerBreaks, Some(barrier)), None),
             TESTS[0].name,
             2,
@@ -455,10 +456,10 @@ fn broken_peer_is_not_hidden_by_halt() {
 
 #[test]
 fn failed_bind_is_reported() {
-    let elf = fake_kernel_elf();
+    let kernel = fake_kernel();
     let msg = panic_text(catch_unwind(AssertUnwindSafe(|| {
         let _ = run::<FakeVm>(
-            &elf,
+            &kernel,
             (script(Action::PassAfterKickAndRing, None), Some(CpuId(1))),
             TESTS[0].name,
             2,
@@ -470,9 +471,9 @@ fn failed_bind_is_reported() {
 
 #[test]
 fn later_fatal_halt_is_not_hidden_by_done() {
-    let elf = fake_kernel_elf();
+    let kernel = fake_kernel();
     let end = run::<FakeVm>(
-        &elf,
+        &kernel,
         (script(Action::DoneBeforePeerFatal, None), None),
         TESTS[0].name,
         2,
@@ -485,7 +486,7 @@ fn later_fatal_halt_is_not_hidden_by_done() {
 
     let msg = panic_text(catch_unwind(AssertUnwindSafe(|| {
         passes::<FakeVm>(
-            &elf,
+            &kernel,
             (script(Action::DoneBeforePeerFatal, None), None),
             TESTS[0].name,
             2,
@@ -498,10 +499,10 @@ fn later_fatal_halt_is_not_hidden_by_done() {
 
 #[test]
 fn passes_enforces_every_test_rule() {
-    let elf = fake_kernel_elf();
+    let kernel = fake_kernel();
     let fail = |action, test, rounds, needle| {
         let msg = panic_text(catch_unwind(AssertUnwindSafe(|| {
-            passes::<FakeVm>(&elf, (script(action, None), None), test, 2, rounds);
+            passes::<FakeVm>(&kernel, (script(action, None), None), test, 2, rounds);
         })));
         assert!(msg.contains(needle), "{test}: {msg}");
     };
@@ -537,7 +538,7 @@ fn passes_enforces_every_test_rule() {
         "cpu 1 finished only 1 of 2 rounds",
     );
     fail(counts([2, 0], 0), each, 2, "cpu 1 never ran");
-    let end = passes::<FakeVm>(&elf, (script(counts([2, 2], 0), None), None), each, 2, 2);
+    let end = passes::<FakeVm>(&kernel, (script(counts([2, 2], 0), None), None), each, 2, 2);
     assert_eq!(end.done, [2, 2]);
 
     // CountRule::FirstCpu: CPU 0 must reach rounds, and every helper must report > 0.
@@ -553,7 +554,13 @@ fn passes_enforces_every_test_rule() {
             "cpu 0 finished only 1 of 2 rounds",
         );
         fail(counts([2, 0], 0), first, 2, "cpu 1 never ran");
-        let end = passes::<FakeVm>(&elf, (script(counts([2, 1], 0), None), None), first, 2, 2);
+        let end = passes::<FakeVm>(
+            &kernel,
+            (script(counts([2, 1], 0), None), None),
+            first,
+            2,
+            2,
+        );
         assert_eq!(end.done, [2, 1]);
     }
 
@@ -561,7 +568,13 @@ fn passes_enforces_every_test_rule() {
     let total = "kernel_switch_keeps_registers";
     fail(counts([2, 2], 1), total, 2, "finished only 1 of 2 rounds");
     fail(counts([1, 0], 5), total, 5, "cpu 1 never ran");
-    let end = passes::<FakeVm>(&elf, (script(counts([1, 1], 5), None), None), total, 2, 5);
+    let end = passes::<FakeVm>(
+        &kernel,
+        (script(counts([1, 1], 5), None), None),
+        total,
+        2,
+        5,
+    );
     assert_eq!(end.done, [1, 1]);
     assert_eq!(end.out[0], 5);
 
@@ -578,11 +591,11 @@ fn passes_enforces_every_test_rule() {
 
 #[test]
 fn a_panicking_cpu_thread_is_reported_at_once() {
-    let elf = fake_kernel_elf();
+    let kernel = fake_kernel();
     let start = std::time::Instant::now();
     let msg = panic_text(catch_unwind(AssertUnwindSafe(|| {
         let _ = run::<FakeVm>(
-            &elf,
+            &kernel,
             (script(Action::PeerPanics, None), None),
             TESTS[0].name,
             2,
@@ -597,13 +610,13 @@ fn a_panicking_cpu_thread_is_reported_at_once() {
 
 #[test]
 fn before_bind_runs_on_each_cpu_thread_before_bind() {
-    let elf = fake_kernel_elf();
+    let kernel = fake_kernel();
     let run_script = script(Action::PassAfterKickAndRing, None);
     let before = Arc::new(Mutex::new(Vec::new()));
     let before_cb = before.clone();
     let script_cb = run_script.clone();
     let end = passes_with::<FakeVm>(
-        &elf,
+        &kernel,
         (run_script.clone(), None),
         TESTS[1].name,
         2,
@@ -635,11 +648,11 @@ fn before_bind_runs_on_each_cpu_thread_before_bind() {
 
 #[test]
 fn panic_in_before_bind_aborts_peers_at_once() {
-    let elf = fake_kernel_elf();
+    let kernel = fake_kernel();
     let start = std::time::Instant::now();
     let msg = panic_text(catch_unwind(AssertUnwindSafe(|| {
         let _ = run_with::<FakeVm>(
-            &elf,
+            &kernel,
             (script(Action::PassAfterKickAndRing, None), None),
             TESTS[0].name,
             2,

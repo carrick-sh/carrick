@@ -1,16 +1,16 @@
 //! Starts the bare guest on any backend, and says how a test ended.
-use crate::{CountRule, Shared, TESTS, TestRule};
+use crate::{CountRule, Shared, TestRule, TestSpec};
 use carrick_machine::{
-    Backend, Bell, CpuCount, CpuId, Gpa, GuestRam, HaltCode, KernelFile, Next, Roster, Stop,
-    VmConfig, run_cpu,
+    Backend, Bell, CpuCount, CpuId, Crash, GuestRam, HaltCode, KernelFile, Loaded, Next, Roster,
+    Start, Stop, VmConfig, crashes, run_cpu, said,
 };
-use carrick_wire::{Atomics, BootRecord, CrashRecord, MAX_CPUS};
+use carrick_wire::BootRecord;
 use std::{
     any::Any,
     fmt,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*},
+        atomic::{AtomicBool, AtomicU64, Ordering::*},
         mpsc::{RecvTimeoutError, Sender, channel},
     },
     thread,
@@ -18,11 +18,22 @@ use std::{
 };
 
 const RAM: u64 = 64 << 20;
-const PAGE: u64 = 4096;
 /// Far longer than any test takes.
 const STUCK: Duration = Duration::from_secs(60);
 /// How long to wait for kicked CPU threads to leave `run_cpu` before giving up and naming them.
 const JOIN_WAIT: Duration = Duration::from_secs(10);
+
+/// A kernel file for the runner, and the tests that it knows, in its own order.
+pub struct TestKernel {
+    pub file: Vec<u8>,
+    pub tests: &'static [TestSpec],
+}
+/// Its place in the list is what the guest gets.
+fn find<'a>(tests: &'a [TestSpec], test: &str) -> (u32, &'a TestSpec) {
+    let mut all = (0..).zip(tests);
+    all.find(|(_, spec)| spec.name == test)
+        .unwrap_or_else(|| panic!("unknown test {test:?}"))
+}
 
 /// How a guest stopped, and what it left behind.
 #[derive(Debug)]
@@ -68,35 +79,10 @@ impl fmt::Display for End {
     }
 }
 
-#[derive(Debug)]
-pub struct Crash {
-    pub cpu: CpuId,
-    pub thread: u64,
-    pub why: String,
-    /// The program counter, the stack pointer, the frame pointer, the cause and the address.
-    pub site: [u64; 5],
-}
-impl fmt::Display for Crash {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "cpu {} thread {:#x} crashed: {} (pc={:#x} sp={:#x} fp={:#x} cause={:#x} addr={:#x})",
-            self.cpu.0,
-            self.thread,
-            self.why,
-            self.site[0],
-            self.site[1],
-            self.site[2],
-            self.site[3],
-            self.site[4],
-        )
-    }
-}
-
 /// Runs a test, and fails with the guest's own words if the guest fails, leaves a crash record or
 /// message, or finishes fewer rounds than asked for.
 pub fn passes<B: Backend>(
-    kernel: &[u8],
+    kernel: &TestKernel,
     own: B::Options,
     test: &str,
     cpus: u32,
@@ -107,7 +93,7 @@ pub fn passes<B: Backend>(
 
 /// Like [`passes`], but runs `before_bind` on each CPU's thread before it binds to the VM.
 pub fn passes_with<B: Backend>(
-    kernel: &[u8],
+    kernel: &TestKernel,
     own: B::Options,
     test: &str,
     cpus: u32,
@@ -115,17 +101,14 @@ pub fn passes_with<B: Backend>(
     before_bind: impl Fn(CpuId) + Send + Sync + 'static,
 ) -> End {
     let end = run_with::<B>(kernel, own, test, cpus, rounds, before_bind);
-    assert_passed(test, cpus, rounds, &end);
+    assert_passed(kernel.tests, test, cpus, rounds, &end);
     end
 }
 
 /// Asserts that `end` finished cleanly with no message, no crash record, and satisfied the test's
-/// [`crate::TestSpec`] rule in [`TESTS`].
-pub fn assert_passed(test: &str, cpus: u32, rounds: u32, end: &End) {
-    let spec = TESTS
-        .iter()
-        .find(|spec| spec.name == test)
-        .unwrap_or_else(|| panic!("unknown test {test:?}"));
+/// rule in the kernel's list of `tests`.
+pub fn assert_passed(tests: &[TestSpec], test: &str, cpus: u32, rounds: u32, end: &End) {
+    let (_, spec) = find(tests, test);
     let TestRule::Done(rule) = spec.rule else {
         panic!("{test} expects FATAL; call run instead of passes");
     };
@@ -176,18 +159,24 @@ pub fn assert_passed(test: &str, cpus: u32, rounds: u32, end: &End) {
     }
 }
 
-/// Runs one of [`TESTS`] on a machine of its own, until the guest halts.
+/// Runs one of the kernel's tests on a machine of its own, until the guest halts.
 ///
 /// # Panics
 /// If `rounds` is 0, the machine can't be made or breaks, a CPU thread panics, or the guest never
 /// halts or leaves within the timeout.
-pub fn run<B: Backend>(kernel: &[u8], own: B::Options, test: &str, cpus: u32, rounds: u32) -> End {
+pub fn run<B: Backend>(
+    kernel: &TestKernel,
+    own: B::Options,
+    test: &str,
+    cpus: u32,
+    rounds: u32,
+) -> End {
     run_with::<B>(kernel, own, test, cpus, rounds, |_| {})
 }
 
 /// Like [`run`], but runs `before_bind` on each CPU's thread before it binds to the VM.
 pub fn run_with<B: Backend>(
-    kernel: &[u8],
+    kernel: &TestKernel,
     own: B::Options,
     test: &str,
     cpus: u32,
@@ -244,7 +233,7 @@ impl Drop for AbortOnPanic {
 
 #[expect(clippy::too_many_arguments, reason = "each caller varies its own few")]
 fn run_inner<B: Backend>(
-    kernel: &[u8],
+    kernel: &TestKernel,
     own: B::Options,
     test: &str,
     cpus: u32,
@@ -254,9 +243,8 @@ fn run_inner<B: Backend>(
     join_wait: Duration,
 ) -> End {
     assert!(rounds > 0, "{test}: rounds must be at least 1");
-    let number = TESTS.iter().position(|spec| spec.name == test);
-    let number = number.unwrap_or_else(|| panic!("unknown test {test:?}")) as u32;
-    let kernel = KernelFile::parse(kernel, B::MACHINE).expect("the guest's own file");
+    let (number, _) = find(kernel.tests, test);
+    let kernel = KernelFile::parse(&kernel.file, B::MACHINE).expect("the guest's own file");
     let cpus = CpuCount::new(cpus).expect("a possible number of CPUs");
     let rings = Arc::new(Rings(AtomicU64::new(0)));
     let (vm, facts) =
@@ -264,38 +252,24 @@ fn run_inner<B: Backend>(
     let vm = Arc::new(vm);
     let ram = vm.ram();
 
-    // The guest allocates upward from `free_base`, so the crash records sit at the top of RAM.
-    let crashes = Gpa(ram.base().0 + RAM - (MAX_CPUS * size_of::<CrashRecord>()) as u64);
-    let record = BootRecord {
-        // The loader fills in the first ones.
-        protocol: 0,
-        bytes: 0,
-        _pad: 0,
-        ram_base: 0,
-        ram_len: 0,
-        free_base: 0,
-        cpus: cpus.get(),
-        images_base: facts.images_base.0,
-        images_len: facts.images_len,
-        counter_hz: facts.counter_hz.get(),
-        slots: 0,
-        trace: 0,
-        crash: crashes.0,
-        platform: facts.platform,
+    let start = Start {
+        cpus,
+        facts: &facts,
         seed: [0; 32],
+        own: size_of::<Shared>() as u64,
     };
-    let entry = kernel.load(ram, record).expect("room for the guest");
-    let record: BootRecord = ram
-        .bytes(Gpa(entry.record), size_of::<BootRecord>() as u64)
-        .expect("inside RAM")
-        .read(0)
-        .expect("a whole record");
-    let free = record.free_base;
-    assert!(
-        free + PAGE <= crashes.0,
-        "no room for shared page and crash records"
+    let loaded = kernel.load(ram, &start).expect("room for the guest");
+    assert_eq!(
+        loaded.own,
+        Shared::at(&loaded.record),
+        "the guest looks there"
     );
-    let shared: &Shared = view(ram, Gpa(free));
+    let Loaded { entry, record, own } = loaded;
+    let shared = ram
+        .bytes(own, start.own)
+        .expect("inside RAM")
+        .view::<Shared>(0)
+        .expect("aligned");
     shared.test.store(number, Relaxed);
     shared.rounds.store(rounds, Relaxed);
     for slot in &shared.done[..cpus.get() as usize] {
@@ -342,7 +316,7 @@ fn run_inner<B: Backend>(
                 before_bind(id);
                 abort.roster = None;
                 set_state("running".to_owned());
-                run_cpu(vm, roster, seat, &entry, &|id, stop| match stop {
+                run_cpu(vm, roster, seat, &entry, &|_, stop| match stop {
                     Stop::Kicked if !over.load(SeqCst) => {
                         set_state("kicked (re-entering)".to_owned());
                         Next::Again
@@ -414,14 +388,7 @@ fn run_inner<B: Backend>(
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let end = read_end(
-        ram,
-        crashes,
-        shared,
-        cpus.get(),
-        facts.platform,
-        rings.0.load(Relaxed),
-    );
+    let end = read_end(ram, &record, shared, rings.0.load(Relaxed));
     let details = end.details();
     let stuck: Vec<String> = exited
         .iter()
@@ -507,37 +474,16 @@ fn run_inner<B: Backend>(
     }
 }
 
-fn read_end(
-    ram: &GuestRam,
-    crashes: Gpa,
-    shared: &Shared,
-    cpus: u32,
-    platform: [u64; 4],
-    rings: u64,
-) -> End {
-    let crashes = (0..cpus).filter_map(|cpu| {
-        let at = crashes.0 + cpu as u64 * size_of::<CrashRecord>() as u64;
-        let left: &CrashRecord = view(ram, Gpa(at));
-        let why = text(&left.text_len, &left.text);
-        let thread = left.thread.load(Relaxed);
-        let site = left.site.each_ref().map(|word| word.load(Relaxed));
-        let cpu = CpuId(cpu);
-        (!why.is_empty()).then_some(Crash {
-            cpu,
-            thread,
-            why,
-            site,
-        })
-    });
+fn read_end(ram: &GuestRam, record: &BootRecord, shared: &Shared, rings: u64) -> End {
     End {
         halt: HaltCode::FATAL,
-        platform,
-        done: shared.done[..cpus as usize]
+        platform: record.platform,
+        done: shared.done[..record.cpus as usize]
             .iter()
             .map(|slot| slot.load(Acquire))
             .collect(),
-        words: text(&shared.words_len, &shared.words),
-        crashes: crashes.collect(),
+        words: said(&shared.words_len, &shared.words),
+        crashes: crashes(ram, record),
         out: shared.out.each_ref().map(|word| word.load(Relaxed)),
         rings,
     }
@@ -560,23 +506,13 @@ impl Bell for Rings {
     }
 }
 
-fn view<T: Atomics>(ram: &GuestRam, at: Gpa) -> &T {
-    let bytes = ram.bytes(at, size_of::<T>() as u64).expect("inside RAM");
-    bytes.view(0).expect("aligned")
-}
-
-fn text(len: &AtomicU32, bytes: &[AtomicU8]) -> String {
-    let len = (len.load(Acquire) as usize).min(bytes.len());
-    let raw: Vec<u8> = bytes[..len].iter().map(|b| b.load(Relaxed)).collect();
-    String::from_utf8_lossy(&raw).into_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TESTS;
     use carrick_elf::*;
     use carrick_machine::{
-        Cpu, CpuError, CreateError, EntryState, HostFacts, ImageFile, MapError, RegisterFile,
+        Cpu, CpuError, CreateError, EntryState, Gpa, HostFacts, ImageFile, MapError, RegisterFile,
         Sealed, Seat, Seated,
     };
     use carrick_wire::{ElfNote, KernelNote, PROTOCOL, PersonalityName, RegisterValue, bytes_of};
@@ -663,7 +599,7 @@ mod tests {
     }
 
     /// Code that nobody runs, and our note.
-    fn tiny_elf() -> Vec<u8> {
+    fn tiny_kernel() -> TestKernel {
         let entry = carrick_machine::RAM_BASE.0;
         let code = [0xc3u8; 16];
         let note = ElfNote::new(KernelNote {
@@ -704,23 +640,24 @@ mod tests {
         };
         let first = size_of::<FileHeader>() + 2 * size_of::<Segment>();
         let after = first + code.len();
-        [
+        let file = [
             bytes_of(&header),
             bytes_of(&segment(SegmentKind::LOAD, first, entry, code.len())),
             bytes_of(&segment(SegmentKind::NOTE, after, 0, size_of::<ElfNote>())),
             &code,
             bytes_of(&note),
         ]
-        .concat()
+        .concat();
+        TestKernel { file, tests: TESTS }
     }
 
     #[test]
     fn a_cpu_ignoring_kicks_times_out_naming_it() {
         let release = Arc::new(AtomicBool::new(false));
-        let elf = tiny_elf();
+        let kernel = tiny_kernel();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_inner::<StuckVm>(
-                &elf,
+                &kernel,
                 (release.clone(), None),
                 TESTS[0].name,
                 2,
@@ -740,10 +677,10 @@ mod tests {
     #[test]
     fn a_panicking_cpu_with_a_stuck_peer_names_the_panicked_cpu() {
         let release = Arc::new(AtomicBool::new(false));
-        let elf = tiny_elf();
+        let kernel = tiny_kernel();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_inner::<StuckVm>(
-                &elf,
+                &kernel,
                 (release.clone(), Some(CpuId(1))),
                 TESTS[0].name,
                 2,
