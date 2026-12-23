@@ -2,7 +2,7 @@
 use carrick_arch::*;
 use carrick_ladder::{
     alone::{alone, stops},
-    fake_cpu::{Fake, FakeCpu, FakePte, FakeRegs, FakeRoot, Setup, Step},
+    fake_cpu::{Fake, FakeCpu, FakeExtra, FakePte, FakeRegs, FakeRoot, Setup, Step},
     one_each::own_errands,
 };
 use carrick_mem::Sys;
@@ -225,6 +225,38 @@ fn a_flush_is_for_what_changed_before_it() {
     })
 }
 
+/// Two flushes overlap, and once the first is over, somebody puts a new page there. The other has seen that
+/// nothing was there, and mustn't say so when it ends. On a real CPU, whoever finds nothing remembers nothing.
+#[test]
+fn a_flush_that_began_earlier_leaves_a_new_page() {
+    alone("a_flush_that_began_earlier_leaves_a_new_page", || {
+        Fake::run(setup(1), |_, at, _| {
+            let [one, two, _] = numbered(at);
+            let here = va(0x1000);
+            // The second time, no CPU has had the space before the page is there.
+            for new in [false, true] {
+                let space = Space::new(at);
+                space.show(at, here, Entry::Page(one, READ));
+                if !new {
+                    space.activate();
+                    assert_eq!(load(here), Ok(ONE))
+                }
+                space.map(at, here, Entry::Absent);
+                let first = space.start_flush(here);
+                let second = space.start_flush(here);
+                first.wait();
+                space.show(at, here, Entry::Page(two, READ));
+                space.activate();
+                let why = "a page has gone that is there for everybody";
+                assert_eq!(load(here), Ok(TWO), "{why}");
+                second.wait();
+                assert_eq!(load(here), Ok(TWO), "{why}");
+                FakeCpu::activate_kernel()
+            }
+        });
+    })
+}
+
 /// So a page that nobody has used yet needs a flush like any other. But as long as no CPU has had the space,
 /// nobody can have looked.
 #[test]
@@ -258,7 +290,8 @@ fn a_cpu_may_look_before_a_page_is_used() {
     })
 }
 
-/// A copy that began before the flush is over when `wait` returns. So the old page may be used again.
+/// A copy that began before the flush is over when `wait` returns. So the old page may be used again. Each copy
+/// stops for a moment when it has found the page, so a flush that doesn't wait is over by then.
 #[test]
 fn nobody_is_left_in_an_old_page() {
     alone("nobody_is_left_in_an_old_page", || {
@@ -272,6 +305,7 @@ fn nobody_is_left_in_an_old_page() {
         static COPIES: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
         let both = Barrier::new(2);
         Fake::run(setup(2), |cpu, at, _| {
+            FakeCpu::dawdle();
             if cpu == CpuId(0) {
                 // With the number of the last copy that may have used it.
                 let mut pages = [0; 3].map(|last| (frame(at), last));
@@ -672,6 +706,46 @@ fn a_program_may_come_back_for_nothing() {
     })
 }
 
+/// Each CPU has its own, and whoever runs there next finds what the last program left.
+#[test]
+fn a_register_stays_until_the_kernel_loads_another() {
+    alone("a_register_stays_until_the_kernel_loads_another", || {
+        let both = Barrier::new(2);
+        Fake::run(setup(2), |cpu, at, _| {
+            let mine = 7 + u64::from(cpu.0);
+            let (keeps, reads) = (va(0x1000), va(0x1000 + 2 * Step::LEN));
+            let program = frame(at);
+            let space = Space::new(at);
+            space.show(at, keeps, Entry::Page(program, RUN));
+            let steps = [Step::Keep(mine), Step::Call([1, 0, 0]), Step::Kept];
+            write_steps(program, &steps);
+            space.activate();
+            // It ends where there is no step any more, and a fault leaves the answer where it is.
+            let read = || {
+                let mut regs = FakeRegs::start(reads, va(0));
+                assert_eq!(enter(&mut regs), Trap::Fault(UserFault::Undefined));
+                regs.call[0]
+            };
+            assert_eq!(
+                read(),
+                FakeExtra::LEFT_OVER,
+                "what was there at the start is gone by itself"
+            );
+            let why = enter(&mut FakeRegs::start(keeps, va(0)));
+            assert_eq!(why, Trap::Syscall { imm: 0 });
+            both.wait();
+            assert_eq!(read(), mine, "what a program left is gone by itself");
+            let mut saved = FakeExtra::default();
+            FakeCpu::save_extra(&mut saved);
+            for (load, there) in [(FakeExtra::default(), 0), (saved, mine)] {
+                FakeCpu::load_extra(&load);
+                assert_eq!(read(), there)
+            }
+            FakeCpu::activate_kernel()
+        });
+    })
+}
+
 /// And looks at `pending` between any two of them.
 #[test]
 fn a_program_does_its_steps() {
@@ -728,7 +802,7 @@ fn a_program_does_its_steps() {
             FakeCpu::cpu().pending.swap(0, SeqCst);
 
             let load = 1 << 63;
-            for wrong in [[0; 3], [load, DATA, 1], [load + 4, 0, 0], [u64::MAX; 3]] {
+            for wrong in [[0; 3], [load, DATA, 1], [load + 6, 0, 0], [u64::MAX; 3]] {
                 assert_eq!(Step::read(wrong), None);
                 write_words(program, &[wrong]);
                 FakeCpu::publish_code(program);
@@ -736,7 +810,7 @@ fn a_program_does_its_steps() {
                 assert_eq!(enter(&mut regs), undefined);
                 assert_eq!(regs.pc, code.get())
             }
-            for step in steps {
+            for step in steps.into_iter().chain([Step::Keep(5), Step::Kept]) {
                 assert_eq!(Step::read(step.words()), Some(step))
             }
             FakeCpu::activate_kernel();

@@ -23,9 +23,14 @@ library="$door -W clippy::expect_used -W clippy::panic -W clippy::exit -W clippy
 
 # Everything twice: as it is, and with the planted mistakes, which nobody compiles otherwise. A hook
 # without a line in its crate's list doesn't build then. `scripts/mistakes.sh` uses the same directory.
+# `RUSTFLAGS` replaces what `.cargo/config.toml` says for the arm64 kernel, so that is here too.
 lint() {
     cargo clippy --locked "$@"
-    RUSTFLAGS="--cfg carrick_planted" CARGO_TARGET_DIR=target/planted cargo clippy --locked "$@"
+    planted="--cfg carrick_planted"
+    case " $* " in
+    *" aarch64-unknown-none-softfloat "*) planted="$planted -C target-feature=+lse" ;;
+    esac
+    RUSTFLAGS="$planted" CARGO_TARGET_DIR=target/planted cargo clippy --locked "$@"
 }
 
 # The crates that say this word, for cargo.
@@ -50,7 +55,7 @@ for target in x86_64-unknown-none aarch64-unknown-none-softfloat; do
     # Without `--no-deps`, because only this one switches on the leaves' `programs`.
     lint --target $target -p carrick-bare -- $tests
     # Not the ladder's other programs, which are for the host.
-    lint --target $target -p carrick-ladder --lib --bin memory --bin rows -- $tests
+    lint --target $target -p carrick-ladder --lib --bin kernel-test --bin memory --bin rows -- $tests
     lint --no-deps --target $target $(as guest) -- $guest
     # A CPU's own tables are indexed by what the CPU says. For the other CPU, a leaf is empty.
     lint --no-deps --target $target $(as leaf) -- $guest -A clippy::indexing_slicing

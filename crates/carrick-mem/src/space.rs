@@ -9,7 +9,7 @@ use carrick_sync::{
     At, Current, Drain, FrontL, Gate, Killed, Law, LayoutL, Level, Locked, MaySleep,
     MayWaitForever, PagesL, RwMutex, State, TablesL, Top,
 };
-use carrick_wire::{check, index, must, stop, wrong};
+use carrick_wire::{check, index, must, wrong};
 use core::{marker::PhantomData, mem, ptr::null};
 
 pub struct Space<S: Sys> {
@@ -67,7 +67,7 @@ impl<S: Sys> Mapping<S> {
 }
 
 /// Where a part of the list begins and ends, and the most bytes in it that nobody has side by side. What is
-/// below [`LOWEST`] counts as taken.
+/// below [`UserVa::LOWEST`] counts as taken.
 ///
 /// They are numbers, because a mapping may end where the user half does, and no [`UserVa`] is there.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,7 +78,7 @@ struct Gaps {
 }
 impl<S: Sys> About<UserVa, Mapping<S>> for Gaps {
     fn new(at: &UserVa, mapping: &Mapping<S>, left: Option<&Gaps>, right: Option<&Gaps>) -> Gaps {
-        let start = at.get().max(LOWEST.get());
+        let start = at.get().max(UserVa::LOWEST.get());
         let end = end_of(*at, mapping.pages).max(start);
         let before = left.map_or(0, |left| left.widest.max(start - left.end));
         let after = right.map_or(0, |right| right.widest.max(right.start - end));
@@ -94,11 +94,6 @@ fn end_of(at: UserVa, pages: Pages) -> u64 {
     at.get() + (pages.0 * PAGE) as u64
 }
 
-/// Below it, nothing is put unless a program asks for it, so that a null pointer finds nothing.
-const LOWEST: UserVa = match UserVa::new(1 << 16) {
-    Some(va) => va,
-    None => stop("an address in the user half"),
-};
 /// So many entries change in one hold of the lock on the page tables.
 pub(crate) const AT_ONCE: usize = 64;
 
@@ -152,7 +147,7 @@ impl<S: Sys> Layout<S> {
     fn gap(&self, pages: Pages) -> Option<VaRange> {
         let len = pages.0.checked_mul(PAGE)? as u64;
         // Nobody has anything from `start` on, as far as the first of what is below `place`.
-        let (mut start, mut place) = (LOWEST.get(), self.mappings.top());
+        let (mut start, mut place) = (UserVa::LOWEST.get(), self.mappings.top());
         while let Some(entry) = place {
             let fits = |end: u64| end.saturating_sub(start) >= len;
             place = match &entry.left {
@@ -375,7 +370,7 @@ impl<S: Sys> Space<S> {
         m: NewMapping<S>,
     ) -> Result<UserVa, MapError> {
         // Before any memory is taken, because a program chooses the length.
-        let first = whole(m.at.unwrap_or(LOWEST), m.pages);
+        let first = whole(m.at.unwrap_or(UserVa::LOWEST), m.pages);
         let too_long = m.at.is_none() && m.pages.0 > 0;
         let first = first.ok_or(if too_long {
             MapError::NoRoom

@@ -40,7 +40,8 @@ pub fn check(cx: &mut Cx) {
     cx.drain();
     cx.meet();
     if cx.cpu.0 == 0 {
-        assert_eq!(memory().check(&mut cx.at.lend()), Ok(()));
+        // SAFETY: all the others wait for this one.
+        assert_eq!(unsafe { memory().check(&mut cx.at.lend()) }, Ok(()));
     }
     cx.meet()
 }

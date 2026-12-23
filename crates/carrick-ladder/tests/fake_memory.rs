@@ -49,6 +49,7 @@ fn on(cpus: u32, ram: u64, rounds: u32, test: impl Fn(&mut Cx) + Sync) {
         done: array::from_fn(|_| 0.into()),
         words_len: AtomicU32::new(0),
         words: array::from_fn(|_| 0.into()),
+        trap_stack: Default::default(),
     });
     SHARED.rounds.store(rounds, Relaxed);
     let setup = Setup {
@@ -137,9 +138,11 @@ const SMALL: u64 = 4 << 20;
 fn once(ram: u64, test: impl Fn(&mut Cx) + Sync) {
     on(1, ram, 0, test)
 }
+/// For the only CPU, or while the others wait.
 fn finding(cx: &mut Cx) -> Result<(), &'static str> {
     cx.drain();
-    memory().check(&mut cx.at.lend())
+    // SAFETY: nobody makes a stack meanwhile.
+    unsafe { memory().check(&mut cx.at.lend()) }
 }
 
 struct Shelf {
@@ -167,6 +170,8 @@ static POOL: LazyLock<Pool<Whole>> = LazyLock::new(Pool::new::<Fake>);
 /// What a kernel does with memory. Each makes something, checks it and lets go of it, or it says that there
 /// is no memory, and leaves nothing behind.
 type Make = fn(&mut At<'_, Top>) -> Result<(), NoMemory>;
+/// How many frames each asks for, and how many pieces of the heap, if none is spare.
+const ASKS: [(u32, usize); 5] = [(2, 4), (3, 7), (0, 40), (5, 0), (1, 0)];
 const MAKERS: [(&str, Make); 5] = [
     ("objects", |at| {
         let whole = |at: &mut At<'_, Top>, child| {
@@ -253,8 +258,9 @@ impl Hoard {
         free_frames(cx) + bytes / PAGE
     }
 }
-/// Refuses each frame that `make` asks for in turn: once alone, and once with all that come after it. Returns
-/// how many it asks for if it gets them all.
+/// Refuses each frame that `make` asks for in turn: once alone, and once with all that come after it. A stack
+/// that was made at the end of the first round is spare in the second, so for that nothing is left to refuse.
+/// Returns how many it asks for if it gets them all.
 fn refuse_each(
     cx: &mut Cx,
     hoard: &mut Hoard,
@@ -287,7 +293,7 @@ fn memory_runs_out_at_each_allocation() {
     alone("memory_runs_out_at_each_allocation", || {
         once(8 << 20, |cx| {
             let mut hoard = Hoard(Default::default());
-            for (what, make) in MAKERS {
+            for ((what, make), asks) in MAKERS.into_iter().zip(ASKS) {
                 let before = hoard.frames(cx);
                 let new = refuse_each(cx, &mut hoard, None, (what, make));
                 // A stack stays for the next one, so from now on none is new.
@@ -304,7 +310,7 @@ fn memory_runs_out_at_each_allocation() {
                         .count()
                 }
                 println!("{what}: {new} frames and {pieces} pieces of the heap, each refused");
-                assert!(new as usize + pieces > 0, "{what} takes no memory");
+                assert_eq!((new, pieces), asks, "{what} asks for something else");
                 let after = hoard.frames(cx) + stays;
                 assert_eq!(after, before, "{what}: frames got lost");
             }
@@ -379,6 +385,8 @@ fn a_deep_stack_is_named() {
             use_stack(&stack, (12 << 10) + 8);
             memory().stacks.give(&mut cx.at.lend(), stack);
             assert_eq!(finding(cx), DEEP, "nobody noticed");
+            let _again = take(cx);
+            assert_eq!(finding(cx), DEEP, "the next one hides it");
         })
     })
 }
@@ -430,6 +438,36 @@ fn a_heap_that_doesnt_add_up_is_named() {
                     assert_eq!(finding(cx), Ok(()));
                 }
             }
+        })
+    })
+}
+
+/// Two pairs of neighbours that nobody had before, and nobody has what is behind them. One of each comes back
+/// alone, so both are on one list. Then each is joined to its neighbour. After each step, the table, the lists
+/// and the sums agree.
+#[test]
+fn frames_that_come_back_are_all_there() {
+    alone("frames_that_come_back_are_all_there", || {
+        once(SMALL, |cx| {
+            let mut others = vec![];
+            let mut pair = || loop {
+                let mut take = || memory().frames.take(&mut cx.at).expect("a frame");
+                let one = take();
+                if one.frame().0.is_multiple_of(2) {
+                    let two = take();
+                    assert_eq!(two.frame().0, one.frame().0 + 1, "it isn't the next one");
+                    break (one, two);
+                }
+                others.push(one)
+            };
+            let ((one, two), (three, four)) = (pair(), pair());
+            assert_eq!(finding(cx), Ok(()), "all are out");
+            for (n, frame) in [two, four, three, one].into_iter().enumerate() {
+                drop(frame);
+                assert_eq!(finding(cx), Ok(()), "{} came back", n + 1);
+            }
+            drop(others);
+            assert_eq!(finding(cx), Ok(()), "all came back");
         })
     })
 }

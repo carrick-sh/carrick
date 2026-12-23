@@ -63,6 +63,9 @@ pub unsafe trait Arch: Sized + 'static {
     /// The lowest byte of the stack that `map_stack` mapped at `place`. Only a sum, so it may be
     /// asked for a stack that another thread is using.
     fn stack_at(place: usize) -> NonNull<u8>;
+    /// How much `cpu` has ever used of the stacks that are its own and no thread's: the one that it starts on,
+    /// and the one for traps. Of the two, the fuller one. Any CPU may ask, once that one is in the kernel.
+    fn own_stack_use(cpu: CpuId) -> StackUse;
 
     /// Turns a frame into the root of a new space, with the kernel's own part filled in.
     ///
@@ -253,6 +256,10 @@ impl UserVa {
     /// code never runs beside the canonical boundary (AMD pub 55449, erratum 1058) and multi-byte
     /// user accesses cannot step straight into the non-canonical hole.
     pub const END: u64 = (1 << 47) - PAGE as u64;
+    /// The kernel never picks an address below it, and no Linux program may have a part there, so that a null
+    /// pointer finds nothing.
+    /// On Linux this is a setting, `/proc/sys/vm/mmap_min_addr` in mmap(2), and Debian's is the same.
+    pub const LOWEST: UserVa = UserVa(1 << 16);
     pub const fn new(at: u64) -> Option<UserVa> {
         if at < Self::END {
             Some(UserVa(at))
@@ -269,6 +276,17 @@ impl UserVa {
 pub struct VaRange {
     pub start: UserVa,
     pub pages: Pages,
+}
+impl VaRange {
+    /// The first address behind it.
+    pub fn end(self) -> u64 {
+        let len = self.pages.0.saturating_mul(PAGE) as u64;
+        self.start.get().saturating_add(len)
+    }
+    /// Whether there is a page that both have.
+    pub fn meets(self, other: VaRange) -> bool {
+        self.start.max(other.start).get() < self.end().min(other.end())
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -303,6 +321,59 @@ impl KernelStack {
     }
     pub const fn lowest(&self) -> NonNull<u8> {
         self.lowest
+    }
+}
+/// How much of a stack was ever used, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StackUse {
+    pub deepest: usize,
+    pub len: usize,
+}
+impl StackUse {
+    /// Fills a stack that nobody is on yet, so that [`of`](StackUse::of) can see how deep it is used.
+    ///
+    /// # Safety
+    /// The `len` bytes from `lowest` are whole words, mapped, writable, and nobody's.
+    pub unsafe fn start(lowest: NonNull<u8>, len: usize) {
+        for i in (0..len).step_by(8) {
+            // SAFETY: the caller's promise.
+            unsafe { lowest.add(i).cast().write(KernelStack::UNUSED) }
+        }
+    }
+    /// Whatever lies above the lowest word that has changed was used, or may have been.
+    ///
+    /// # Safety
+    /// The `len` bytes from `lowest` are whole words, and stay mapped. They were all
+    /// [`KernelStack::UNUSED`] before the first use. Somebody may be on that stack now.
+    pub unsafe fn of(lowest: NonNull<u8>, len: usize) -> StackUse {
+        let unused = |&i: &usize| {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "it looks for what somebody else wrote"
+            )]
+            // SAFETY: the caller's promise.
+            let word = unsafe { lowest.add(i).cast::<u64>().read_volatile() };
+            word == KernelStack::UNUSED
+        };
+        let untouched = (0..len).step_by(8).take_while(unused).count() * 8;
+        StackUse {
+            deepest: len - untouched,
+            len,
+        }
+    }
+    /// The one with less room left, for its size.
+    pub fn fuller(self, other: StackUse) -> StackUse {
+        if self.deepest * other.len >= other.deepest * self.len {
+            self
+        } else {
+            other
+        }
+    }
+    /// STACK: a quarter is never used. That is 4 of a thread's 16 KiB. The measure can be too low by less than
+    /// one frame, if its lowest part was never written to. The lint keeps frames to 2 KiB, and no stack's quarter
+    /// is less.
+    pub fn leaves_a_quarter(self) -> bool {
+        self.deepest <= self.len / 4 * 3
     }
 }
 // SAFETY: it is plain memory, with one owner.

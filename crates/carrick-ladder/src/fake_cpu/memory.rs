@@ -126,7 +126,8 @@ struct Space {
     first: Frame,
     /// Before any CPU has had it, nobody can have seen an entry, and nobody needs a flush.
     used: bool,
-    /// The number of the last flush for each page.
+    /// For each page, the number of the last flush that may not change any more what CPUs find there. That's the
+    /// last one that was for the page, or that had begun when somebody published it.
     flushed: HashMap<Page, u64>,
 }
 fn spaces() -> MutexGuard<'static, Spaces> {
@@ -134,11 +135,15 @@ fn spaces() -> MutexGuard<'static, Spaces> {
 }
 impl Spaces {
     /// It can't tell which CPU wrote an entry, so it publishes them all.
-    fn publish(&self) {
-        for space in self.there.values() {
-            each_page(space.first, |_, now, found| {
+    fn publish(&mut self) {
+        for space in self.there.values_mut() {
+            each_page(space.first, |page, now, found| {
                 if found.load(Relaxed) == 0 || !space.used {
-                    found.store(now, Release)
+                    found.store(now, Release);
+                    // A flush that is still to end has only seen what was there before.
+                    if !wrong!(AFlushTakesAwayANewPage) {
+                        space.flushed.insert(page, self.flushes);
+                    }
                 }
             })
         }
@@ -288,27 +293,21 @@ pub(super) fn reach<R>(
 ) -> Result<R, Refused> {
     let within = index(at % PAGE as u64);
     check(within + len <= PAGE, "more than one page");
-    let mut user = lock(machine().cpu(here()));
+    let machine = machine();
+    let mut user = lock(machine.cpu(here()));
     let frame = user.find(at, access)?;
     let start = if access == Access::Execute && !wrong!(NewCodeRunsAtOnce) {
-        beside(machine().code(), frame)
+        beside(machine.code(), frame)
     } else {
         FakeCpu::window(frame)
     };
+    let _until_the_end = (!wrong!(ThePageIsLetGoTooEarly)).then_some(user);
+    if machine.dawdles.load(Relaxed) {
+        (0..4).for_each(|_| std::thread::yield_now())
+    }
     // SAFETY: inside the frame, which stays mapped. That a program's page is never plain bytes to anybody is the
     // kernel's to keep. If it gives a page away too early, this is a data race in the test's own process.
-    let there = unsafe { Racy::new(start.add(within), len) };
-    #[cfg(carrick_planted)]
-    if within == 0 && wrong!(ThePageIsLetGoTooEarly) {
-        // It is so slow then that the page is somebody else's before it goes on.
-        drop(user);
-        let first = there.view::<AtomicU64>(0).expect("a copy's first word");
-        let before = first.load(Acquire);
-        while first.load(Acquire) == before {
-            std::thread::yield_now()
-        }
-    }
-    Ok(f(there))
+    Ok(f(unsafe { Racy::new(start.add(within), len) }))
 }
 
 /// # Safety
@@ -390,7 +389,8 @@ impl Flush for FakeFlush {
             }
             for (page, was) in self.seen {
                 let last = space.flushed.entry(page).or_default();
-                // Whoever has waited for a later one has nothing from before that.
+                // Whoever has waited for a later one has nothing from before that. And what is new since this
+                // one began isn't this one's.
                 if *last < self.number || wrong!(AnOldFlushBringsItBack) {
                     *last = self.number;
                     let found = entry(space.first, page, as_found);

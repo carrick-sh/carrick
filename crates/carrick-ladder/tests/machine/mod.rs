@@ -1,44 +1,15 @@
 //! Builds one of the ladder's own kernel files, and starts machines with it.
-use carrick_bare::{End, TestKernel, TestSpec, passes as passes_on, run as run_on};
+use carrick_bare::{End, TestKernel, TestSpec, build_kernel, passes as passes_on, run as run_on};
 #[cfg(target_os = "macos")]
 use carrick_hvf::Hvf as Machine;
 #[cfg(target_os = "linux")]
 use carrick_kvm::{Kvm as Machine, KvmOptions};
 use carrick_machine::{Backend, Crash, HaltCode};
-use std::{
-    fs,
-    process::Command,
-    sync::{Mutex, PoisonError},
-};
+use std::sync::{Mutex, PoisonError};
 
-/// As fast as the product, and with every check on.
 pub fn kernel(bin: &str, tests: &'static [TestSpec]) -> TestKernel {
-    let target = if cfg!(target_arch = "x86_64") {
-        "x86_64-unknown-none"
-    } else {
-        "aarch64-unknown-none-softfloat"
-    };
-    let out = Command::new(env!("CARGO"))
-        .args([
-            "build",
-            "--locked",
-            "--profile=checked",
-            "--message-format=json",
-        ])
-        .args(["-p=carrick-ladder", "--bin", bin, "--target", target])
-        // Read now, not at build time: a shared target directory may hold another checkout's test.
-        .current_dir(std::env::var("CARGO_MANIFEST_DIR").expect("run it with `cargo test`"))
-        .output()
-        .expect("run cargo");
-    let why = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{why}");
-    let text = String::from_utf8(out.stdout).expect("JSON is text");
-    let file = text.lines().find_map(|line| {
-        let said: serde_json::Value = serde_json::from_str(line).expect("each line is JSON");
-        Some(said["executable"].as_str()?.to_owned())
-    });
     TestKernel {
-        file: fs::read(file.expect("cargo says where it is")).expect("read it"),
+        file: build_kernel("carrick-ladder", bin),
         tests,
     }
 }

@@ -131,6 +131,18 @@ carrick_wire::mistakes! {
     /// `wait_any` lets an alert hide a ready gate.
     AnyRefusedBlind => ["carrick-sync model::threads::many::any_ready_and_signalled"
         says "a pending signal hid a ready descriptor"];
+    /// Waiting on several, a kill is only noted.
+    AnyIgnoresAKill => ["carrick-sync model::threads::many::any_killed"
+        says "a thread sleeps for ever"];
+    /// A requeue comes to the waiters that it has just put at the end of the same queue.
+    RequeueMovesTwice => ["carrick-sync model::threads::many::requeue_to_the_same_word"
+        says "I9: a waiter was moved more than once"];
+    /// A thread waits in several places. The idle check goes by the last one that it looks at.
+    TheLastPlaceDecides => ["carrick-sync model::threads::many::idle_check"
+        says "nobody saw that a wake was lost"];
+    /// A wait is over, and the idle check still looks where it was.
+    OldPlacesStay => ["carrick-sync model::threads::many::idle_check"
+        says "it doesn't say what the thread waits for"];
     /// A `take` that lets an earlier waiter go isn't noticed.
     OnePass => [
         "carrick-sync model::threads::many::two_passes"
@@ -152,9 +164,15 @@ carrick_wire::mistakes! {
     /// Nobody interrupts a thread in user mode.
     NoNudge => ["carrick-sync model::threads::many::user_mode"
         says "a thread sleeps for ever"];
-    /// The interrupt comes before what it is about. Not in this crate: a kernel's `nudge`.
-    NudgeCarriesNothing => ["carrick-sync model::threads::many::user_mode"
+    /// `nudge` reads the thread's CPU, and what it has told the thread isn't there yet.
+    NudgeWithoutFence => ["carrick-sync model::threads::many::user_mode_on_its_first_turn"
         says "a thread sleeps for ever"];
+    /// A thread comes to a CPU and looks at its word before anybody can know that it's there.
+    MovesWithoutFence => [
+        "carrick-sync model::threads::many::user_mode_on_another_cpu"
+            says "a thread sleeps for ever",
+        "carrick-sync model::threads::many::user_mode_on_its_first_turn"
+            says "a thread sleeps for ever"];
     /// The thread runs before what it was queued for is there. A kernel's `queue`.
     QueueCarriesNothing => [
         "carrick-sync model::threads::many::kill"
@@ -179,6 +197,12 @@ carrick_wire::mistakes! {
     LooksThenClears => ["carrick-sync model::threads::many::signal"
         says "a thread sleeps for ever"];
     // Locks.
+    /// Whoever waits for a sleeping lock never gives up.
+    MutexForgetsTheDeadline => ["carrick-sync model::locks::many::mutex_gives_up"
+        says "a thread sleeps for ever"];
+    /// Or can't be told anything there.
+    MutexIsDeaf => ["carrick-sync model::locks::many::mutex_hears_a_signal"
+        says "a thread sleeps for ever"];
     UnlockRelaxed => ["carrick-sync model::locks::many::spinlock"
         says "Causality violation: Concurrent write accesses"];
     /// A requeue whose two words share a gate.
@@ -232,20 +256,20 @@ carrick_wire::mistakes! {
     AnErrandFollowsItsGate => ["carrick-sync model::objects::many::gate_dropped_after_the_grant"
         says "a lock was used after it went away"];
     /// The idle check looks for the gate where the node joined it. It may have moved since.
-    ACheckFollowsItsGate => ["carrick-sync model::objects::stops::gate_moved_with_a_node_in_it"
+    ACheckFollowsItsGate => ["carrick-sync model::objects::stops::many::gate_moved_with_a_node_in_it"
         says "a lock was used after it went away"];
     /// Skips the address-match rule (the queue moves with its gate, so the queue check alone
     /// would still be memory-safe).
     SkipsHomeCheck => [
-        "carrick-sync model::objects::stops::gate_moved_with_a_node_in_it"
+        "carrick-sync model::objects::stops::many::gate_moved_with_a_node_in_it"
             says "it didn't stop",
-        "carrick-sync model::objects::stops::gate_moved_and_then_withdrawn_from"
+        "carrick-sync model::objects::stops::many::gate_moved_and_then_withdrawn_from"
             says "it didn't stop"];
     /// Trusts the node's saved gate address without looking for it in this gate's queue.
     SkipsQueueCheck => [
-        "carrick-sync model::objects::stops::gate_replaced_with_a_node_in_it"
+        "carrick-sync model::objects::stops::many::gate_replaced_with_a_node_in_it"
             says "it didn't stop",
-        "carrick-sync model::objects::stops::gate_replaced_and_checked"
+        "carrick-sync model::objects::stops::many::gate_replaced_and_checked"
             says "it didn't stop"];
     /// An object that joins a gate that is ready for it isn't noticed.
     ObjectNobodyChecks => ["carrick-sync model::objects::many::object_enrols_as_it_becomes_ready"

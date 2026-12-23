@@ -1,8 +1,8 @@
 //! A piece of state, its lock and its waiters (GATE). Whoever changes the state hands each waiter
 //! its result in the same lock hold.
 use crate::{
-    Alerts, At, Current, Drain, Ended, Level, Locked, MaySleep, MayWaitForever, Node, Observer,
-    Platform, Spin, Ticks, TimerL, Top, Waits, Word, check,
+    AlarmIs, Alerts, At, Current, Drain, Ended, Level, Locked, MaySleep, MayWaitForever, Node,
+    Observer, Platform, Spin, Ticks, TimerL, Top, Waits, Word, check,
     list::{Place, Queue, Who},
     must, stop,
     word::{Source, say},
@@ -135,13 +135,17 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 }
                 prev
             };
-            let earlier = prev.is_none()
-                && !self.state.ready(&want) // or the caller settles it now
-                && (self.queue.is_empty() || !wrong!(OnlyTheFirstTimeTells));
+            // If it's ready, the caller settles it now.
+            let first = prev.is_none() && !self.state.ready(&want);
+            let alarm = if first && (self.queue.is_empty() || !wrong!(OnlyTheFirstTimeTells)) {
+                AlarmIs::TooLate
+            } else {
+                AlarmIs::Right
+            };
             // SAFETY: the caller's.
             unsafe { self.queue.insert_after(prev, place) };
-            if earlier && let Some(clock) = (home as &dyn Any).downcast_ref::<Timers<P>>() {
-                P::earlier(clock)
+            if let Some(clock) = (home as &dyn Any).downcast_ref::<Timers<P>>() {
+                P::time_was_set(clock, alarm)
             }
         } else {
             // SAFETY: the caller's.
@@ -274,7 +278,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         while let Some(place) = next
             && moved < n
         {
-            next = if ptr::eq(place, last) {
+            next = if ptr::eq(place, last) && !wrong!(RequeueMovesTwice) {
                 None
             } else {
                 self.queue.after(place)
@@ -890,7 +894,12 @@ pub fn wait_any<P: Platform>(
 ) -> Result<usize, Ended> {
     // Forget every old result before any watch is in a queue: one may be listed twice.
     set.iter().for_each(|w| w.forget());
-    if let Err(due) = me.word().arm(until.accept.or(Alerts::KILL)) {
+    let accept = if wrong!(AnyIgnoresAKill) {
+        until.accept
+    } else {
+        until.accept.or(Alerts::KILL)
+    };
+    if let Err(due) = me.word().arm(accept) {
         // Linux's `ppoll` reports a ready descriptor even with a signal pending, and `wait` looks at
         // its gate first too.
         let ready = if wrong!(AnyRefusedBlind) {

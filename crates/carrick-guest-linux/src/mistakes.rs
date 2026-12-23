@@ -1,0 +1,13 @@
+//! What can go wrong in this crate, and who notices.
+carrick_wire::mistakes! {
+    /// A program can run its own data, although its file doesn't say so.
+    EveryPartRuns => ["carrick-ladder a_stack_ends_at_a_hole" says "run?"];
+    /// A part without any rights stays as it was while it was filled, so the program can read and write it.
+    NoRightsIsForgotten => ["carrick-ladder a_stack_ends_at_a_hole" says "be read?"];
+    /// A program can run what is on its stack, whether or not its file asks for that.
+    StackAlwaysRuns => ["carrick-ladder a_stack_ends_at_a_hole" says "run?"];
+    /// A program can't run what is on its stack, although its file asks for that.
+    StackNeverRuns => ["carrick-ladder a_stack_ends_at_a_hole" says "run?"];
+    /// A stack that grows too long goes on in one of the program's own parts.
+    NoHoleBelow => ["carrick-ladder a_stack_ends_at_a_hole" says "no hole below"];
+}
