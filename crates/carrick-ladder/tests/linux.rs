@@ -7,8 +7,7 @@
 use carrick_arch::PAGE;
 use carrick_ladder::programs::{ASKS, TargetArch, committed_bytes};
 use carrick_linux_abi::{Program as Parsed, Signal, Status};
-use carrick_wire::End;
-use std::{ffi::CString, sync::LazyLock};
+use std::sync::LazyLock;
 
 /// What a program is started with, and what becomes of it.
 #[derive(Default)]
@@ -79,7 +78,7 @@ static END: LazyLock<u64> = LazyLock::new(|| {
     } else {
         Machine::AARCH64
     };
-    let program = Parsed::parse(&FILE, machine).ok().expect("a program");
+    let program = Parsed::parse(&FILE, machine).expect("a program");
     let ends = program.parts().map(|part| part.pages.end());
     ends.max().expect("it has a buffer")
 });
@@ -190,7 +189,8 @@ mod carrick {
     use ::carrick::{Counts, Error, LaunchSpec, Machine, Output, Stdio, System};
     use carrick_bare::build_kernel;
     use carrick_linux::Program;
-    use std::time::Duration;
+    use carrick_wire::End;
+    use std::{ffi::CString, time::Duration};
 
     static BOTH: LazyLock<Vec<u8>> =
         LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));

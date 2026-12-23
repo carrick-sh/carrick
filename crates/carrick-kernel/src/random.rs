@@ -64,9 +64,13 @@ impl Key {
         for _ in 0..10 {
             quarters(&mut a, &mut b, &mut c, &mut d);
             // The same again, along the diagonals.
-            (b.rotate_left(1), c.rotate_left(2), d.rotate_left(3));
+            b.rotate_left(1);
+            c.rotate_left(2);
+            d.rotate_left(3);
             quarters(&mut a, &mut b, &mut c, &mut d);
-            (b.rotate_right(1), c.rotate_right(2), d.rotate_right(3));
+            b.rotate_right(1);
+            c.rotate_right(2);
+            d.rotate_right(3);
         }
         let mut end = [a, b, c, d];
         let words = end.as_flattened_mut().iter_mut();

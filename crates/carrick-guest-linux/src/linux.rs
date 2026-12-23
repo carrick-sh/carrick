@@ -141,6 +141,6 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
     }
     fn describe(&self, out: &mut StallReport) {
         // A report that is full has no room to say so.
-        let _ = out.write_str("a Linux process");
+        let (Ok(()) | Err(_)) = out.write_str("a Linux process");
     }
 }
