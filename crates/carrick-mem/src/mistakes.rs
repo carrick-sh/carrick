@@ -71,7 +71,7 @@ carrick_wire::mistakes! {
         says "a map's entry is wrong about what is below it"];
     /// Both parts of a mapping that was cut have the pages of the first.
     BothPartsBeginAtTheFirst => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
-        says "is another one after step"];
+        says "PAGE: an entry names another page than the mapping"];
     /// A part of a mapping may be run. The CPUs are told of the pages at the mapping's old beginning.
     ACutPublishesOtherPages => ["carrick-ladder a_cut_mappings_code_is_published"
         says "a CPU doesn't run what is in page"];
@@ -90,7 +90,7 @@ carrick_wire::mistakes! {
         says "PAGE: a CPU refuses a page that is there"];
     /// A child has its parent's mappings, and none of the pages.
     ChildGetsEmptyPages => ["carrick-ladder rows::a_child_sees_what_was_there"
-        says "a private page isn't there"];
+        says "PAGE: an entry for a page that isn't there"];
     /// Whoever writes to a page never looks whether others have it too.
     NobodyCounts => ["carrick-ladder rows::both_write_and_neither_sees_it"
         says "one of them sees what the other wrote"];

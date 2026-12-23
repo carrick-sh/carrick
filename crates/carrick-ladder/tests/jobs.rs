@@ -1266,10 +1266,13 @@ where
 }
 /// A program writes to a page that it shares, and there is no memory for a page of its own. It ends, and the host
 /// hears why. Nothing is lost, and the next one that does the same goes on, because there is memory again.
+///
+/// One CPU, or the control thread would give memory back after the other program has taken it all. The program waits
+/// in a call meanwhile: its second line has no room until the host has taken the first.
 #[test]
 fn no_memory_for_a_page_ends_the_program() {
     alone("no_memory_for_a_page_ends_the_program", || {
-        let mut host = boot_with(2, LITTLE, |record, cpu| {
+        let mut host = boot_with(1, LITTLE, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
                 kinds.add(at, Sharer(Toy::new(|| ()), Locked::new(Shared(None))))
             })
@@ -1277,12 +1280,11 @@ fn no_memory_for_a_page_ends_the_program() {
         let mut slow = Slow::new(PAGE);
         serve(&mut host, &mut slow);
         let its_stack = CODE + PAGE as u64;
-        let code = code(&[Step::Load(WAIT), Step::Store(its_stack, 1), LEAVE]);
+        let stores = Step::Store(its_stack, 1);
+        let code = code(&[write(CODE, PAGE), write(CODE, 1), stores, LEAVE]);
         for (job, hoards_first, end) in [(1, true, How::OutOfMemory), (3, false, How::Exited)] {
-            host.hold(WAIT);
-            launch_as(&mut host, SHARER, job, [0; 3], &code);
-            serve(&mut host, &mut slow);
-            only_one_is_at(&host, WAIT);
+            launch_as(&mut host, SHARER, job, [0, job, 0], &code);
+            let mut sends = slow.keep(&mut host, |_, asked| matches!(asked, Request::Send { .. }));
             let hoard = |host: &mut Host, slow: &mut Slow| {
                 launch_as(host, SHARER, job + 1, [0; 3], STUCK);
                 serve(host, slow)
@@ -1290,7 +1292,7 @@ fn no_memory_for_a_page_ends_the_program() {
             if hoards_first {
                 hoard(&mut host, &mut slow)
             }
-            host.let_go(WAIT);
+            slow.take(&mut host, sends.pop().expect("it writes"));
             serve(&mut host, &mut slow);
             if !hoards_first {
                 hoard(&mut host, &mut slow)
