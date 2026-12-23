@@ -118,6 +118,7 @@ dependencies = [
  "carrick-mem",
  "carrick-sync",
  "carrick-wire",
+ "libc",
 ]
 
 [[package]]

@@ -134,3 +134,27 @@ fn a_buffer_is_all_in_the_user_half() {
         }
     }
 }
+
+/// A program finds the CPU's name on its first stack, and uname(2) will tell it the same.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_cpu_has_the_name_that_linux_gives_it() {
+    use std::{ffi::CStr, mem::MaybeUninit};
+    #[cfg(target_arch = "x86_64")]
+    type Ours = X86;
+    #[cfg(target_arch = "aarch64")]
+    type Ours = Arm;
+
+    let mut uname = MaybeUninit::<libc::utsname>::uninit();
+    // SAFETY: it fills in all of it, or says that it didn't.
+    let uname = unsafe {
+        assert_eq!(libc::uname(uname.as_mut_ptr()), 0);
+        uname.assume_init()
+    };
+    // SAFETY: text that ends with a zero, in both places. The first stack stays as long as we do.
+    let names = unsafe {
+        let platform = libc::getauxval(libc::AT_PLATFORM) as *const libc::c_char;
+        [platform, uname.machine.as_ptr()].map(|name| CStr::from_ptr(name))
+    };
+    assert_eq!(names, [Ours::PLATFORM; 2]);
+}

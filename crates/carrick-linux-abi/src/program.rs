@@ -30,9 +30,6 @@ const PAGE: u64 = PAGE_LEN as u64;
 /// A page of them. Linux 6.12 reads no more, and 7.0 reads 64 KiB. Each part is compared with all those
 /// before it, so with many more a file could keep us busy.
 const MOST_SEGMENTS: usize = PAGE_LEN / size_of::<Segment>();
-/// Below it we map nothing, so that a null pointer finds nothing. Linux does the same, and where it begins is
-/// a setting, `/proc/sys/vm/mmap_min_addr` in mmap(2). This is what Debian has.
-const LOWEST: u64 = 1 << 16;
 /// `PT_GNU_STACK`.
 const STACK: SegmentKind = SegmentKind(0x6474_e551);
 
@@ -180,7 +177,7 @@ fn pages(at: u64, len: u64) -> Option<VaRange> {
     let end = at.checked_add(len)?;
     let start = at.checked_sub(at % PAGE)?;
     let pages = end.checked_sub(start)?.div_ceil(PAGE);
-    (start >= LOWEST && end <= UserVa::END).then_some(VaRange {
+    (start >= UserVa::LOWEST.get() && end <= UserVa::END).then_some(VaRange {
         start: UserVa::new(start)?,
         pages: Pages(index(pages)),
     })

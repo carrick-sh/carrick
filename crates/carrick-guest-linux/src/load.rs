@@ -4,7 +4,7 @@ use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_linux_abi::{BadProgram, FirstStack, Part, Payload, Program};
 use carrick_mem::{AccessError, MapError, Mapped, NewMapping, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
-use carrick_wire::{Racy, StartError, check, stop};
+use carrick_wire::{Racy, StartError, check, must, stop, wrong};
 use core::iter::once;
 
 /// Where a program begins. Its other registers are zero.
@@ -17,8 +17,6 @@ pub struct Start {
 /// What a program may use of its stack, beside what it finds there. All of it is there from the start, so it
 /// is less than the 8 MiB that a program has on Linux. Slice 2 makes pages when they are touched.
 const ROOM: usize = 32 * PAGE;
-/// Below it, the stack is never put, so that a null pointer finds nothing.
-const LOWEST: u64 = 1 << 16;
 /// So much crosses the kernel's own stack at once. That is small, and a [`Transfer`] takes only bytes that
 /// nobody else looks at.
 const PIECE: usize = 512;
@@ -71,7 +69,14 @@ fn put_part<S: Sys>(
     map(space, at, me, part.pages)?;
     let to = UserRange::new(part.at.get(), part.bytes.len()).ok_or(StartError::BadProgram)?;
     put(&mut Transfer::new(space, to), at, me, part.bytes)?;
-    (space.protect(at, me, part.pages, part.rights)).map_err(no_map)
+    let rights = if wrong!(EveryPartRuns) {
+        part.rights.map(|r| Rights { execute: true, ..r })
+    } else if wrong!(NoRightsIsForgotten) {
+        part.rights.or(Some(WRITE))
+    } else {
+        part.rights
+    };
+    (space.protect(at, me, part.pages, rights)).map_err(no_map)
 }
 /// Returns the program's `sp`.
 fn put_stack<S: Sys>(
@@ -99,7 +104,17 @@ where
     let mut to = Transfer::new(space, to);
     stack.write(sp, |piece| put(&mut to, at, me, piece))?;
     check(to.left() == 0, "a first stack is as long as it says");
-    (space.protect(at, me, range, Some(program.stack()))).map_err(no_map)?;
+    let rights = if wrong!(StackNeverRuns) {
+        WRITE
+    } else if wrong!(StackAlwaysRuns) {
+        Rights {
+            execute: true,
+            ..WRITE
+        }
+    } else {
+        program.stack()
+    };
+    (space.protect(at, me, range, Some(rights))).map_err(no_map)?;
     Ok(sp)
 }
 /// New pages that can be written.
@@ -124,10 +139,14 @@ fn put<S: Sys>(
     bytes: &[u8],
 ) -> Result<(), StartError> {
     let mut copy = [0; PIECE];
+    let copy = Racy::of(&mut copy);
     for piece in bytes.chunks(PIECE) {
-        let copy = copy.get_mut(..piece.len()).unwrap_or_default();
-        copy.copy_from_slice(piece);
-        to.put(at, me, &Racy::of(copy)).map_err(|e| match e {
+        let copy = must(
+            copy.part(0, piece.len()),
+            "a piece is longer than it may be",
+        );
+        copy.copy_from(piece);
+        to.put(at, me, &copy).map_err(|e| match e {
             AccessError::Killed(_) => StartError::Killed,
             AccessError::Fault { .. } => stop("a new program's own pages are there"),
         })?;
@@ -144,17 +163,18 @@ fn no_map(e: MapError) -> StartError {
 /// The highest place for so many pages where the program has nothing, nor in the page below. There a program
 /// that needs more finds a hole, and not one of its own parts.
 fn hole(program: &Program<'_>, pages: Pages) -> Option<VaRange> {
-    let all = Pages(pages.0.checked_add(1)?);
+    let apart = if wrong!(NoHoleBelow) { 0 } else { 1 };
+    let all = Pages(pages.0.checked_add(apart)?);
     let len = all.0.checked_mul(PAGE)? as u64;
     let free = |end: u64| {
         let start = UserVa::new(end.checked_sub(len)?)?;
         let range = VaRange { start, pages: all };
         let taken = program.parts().any(|part| part.pages.meets(range));
-        (start.get() >= LOWEST && !taken).then_some(start)
+        (start >= UserVa::LOWEST && !taken).then_some(start)
     };
     // The highest is right below a part, or at the end of the user half.
     let ends = program.parts().map(|part| part.pages.start.get());
     let below = once(UserVa::END).chain(ends).filter_map(free).max()?;
-    let start = UserVa::new(below.get().checked_add(PAGE as u64)?)?;
+    let start = UserVa::new(below.get().checked_add(apart.checked_mul(PAGE)? as u64)?)?;
     Some(VaRange { start, pages })
 }

@@ -9,6 +9,8 @@
 
 mod door;
 mod load;
+#[cfg(carrick_planted)]
+pub mod mistakes;
 mod regs;
 
 pub use door::Arg;

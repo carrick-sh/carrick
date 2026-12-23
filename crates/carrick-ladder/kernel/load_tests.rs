@@ -5,7 +5,7 @@ use crate::{
     space_tests::{Active, Space, get, put},
     start::Cx,
 };
-use carrick_arch::{Access, Arch, PAGE, Trap, UserRegs, UserVa, VaRange};
+use carrick_arch::{Access, Arch, PAGE, Rights, Trap, UserFault, UserRegs, UserVa, VaRange};
 use carrick_elf::*;
 use carrick_guest_linux::{LinuxRegs, Start, place};
 use carrick_ladder::one_each::Cpu;
@@ -60,39 +60,64 @@ fn start(
         let program = Program::parse(file, Regs::MACHINE).expect("it runs");
         check_parts(cx, &space, &program);
         let stack = FirstStack::new(&payload, &program, Regs::PLATFORM, RANDOM).expect("short");
-        check_stack(cx, &space, &stack, start.sp);
+        check_stack(cx, &space, &stack, start.sp, program.stack());
     }
     (space, start)
 }
-fn end(range: VaRange) -> u64 {
-    range.start.get() + (range.pages.0 * PAGE) as u64
+fn pages(range: VaRange) -> impl Iterator<Item = u64> {
+    (range.start.get()..range.end()).step_by(PAGE)
 }
-/// Every byte of its pages is the file's or zero, and nobody may do more there than the file says.
+/// Every byte of its pages is the file's or zero, and a program may do there what the file says, and no more.
 fn check_parts(cx: &mut Cx, space: &Space, program: &Program<'_>) {
     for part in program.parts() {
-        let mut at = part.pages.start.get();
-        while at < end(part.pages) {
-            let mut there = [0xff; 256];
-            if part.rights.is_none() {
-                assert_eq!(get(cx, space, at, &mut there), Err(0), "nobody may look");
-                at += PAGE as u64;
+        for page in pages(part.pages) {
+            let Some(rights) = part.rights else {
+                check_rights(cx, space, page, None);
                 continue;
+            };
+            for at in (page..page + PAGE as u64).step_by(256) {
+                let mut there = [0xff; 256];
+                get(cx, space, at, &mut there).expect("a program can always read what it has");
+                for (byte, at) in there.iter().zip(at..) {
+                    let into = at.checked_sub(part.at.get());
+                    let ours = into.and_then(|into| part.bytes.get(into as usize));
+                    assert_eq!(byte, ours.unwrap_or(&0), "at {at:#x}");
+                }
             }
-            get(cx, space, at, &mut there).expect("a program can always read what it has");
-            for (byte, at) in there.iter().zip(at..) {
-                let into = at.checked_sub(part.at.get());
-                let ours = into.and_then(|into| part.bytes.get(into as usize));
-                assert_eq!(byte, ours.unwrap_or(&0), "at {at:#x}");
-            }
-            at += there.len() as u64;
+            check_rights(cx, space, page, Some(rights));
         }
-        let last = end(part.pages) - 1;
-        let writes = put(cx, space, last, &mut [0]).is_ok();
-        assert_eq!(writes, part.rights.is_some_and(|rights| rights.write));
     }
 }
-/// `sp` is where the stack begins, and below there is more room, and then a hole. Returns how many pages it has.
-fn check_stack(cx: &mut Cx, space: &Space, stack: &FirstStack<'_>, sp: UserVa) {
+/// What a program may do with a page that ends with zeros. It tries all three.
+fn check_rights(cx: &mut Cx, space: &Space, page: u64, rights: Option<Rights>) {
+    let end = page + PAGE as u64;
+    let may = |right: fn(Rights) -> bool| rights.is_some_and(right);
+    let mut last = [0xff; 4];
+    let reads = get(cx, space, end - 4, &mut last);
+    assert_eq!(reads.is_ok(), rights.is_some(), "may {page:#x} be read?");
+    assert!(reads.is_err() || last == [0; 4], "{page:#x} ends with code");
+    let writes = put(cx, space, end - 4, &mut [0; 4]).is_ok();
+    assert_eq!(writes, may(|r| r.write), "may {page:#x} be written?");
+    assert_eq!(runs(end - 4), may(|r| r.execute), "may {page:#x} run?");
+}
+/// Whether a program may run what is at `at`, where there are zeros. They do nothing, on either CPU, but end
+/// it in a way of their own.
+fn runs(at: u64) -> bool {
+    let at = UserVa::new(at).expect("in the user half");
+    let fault = |va, access| Trap::PageFault { va, access };
+    let ran = if X86_RUNS {
+        // `add [rax], al`, and RAX is 0.
+        fault(UserVa::new(0).expect("a null pointer"), Access::Write)
+    } else {
+        Trap::Fault(UserFault::Undefined)
+    };
+    let trap = next(&mut Regs::start(at, at));
+    let refused = fault(at, Access::Execute);
+    assert!(trap == ran || trap == refused, "{trap:?} at {at:?}");
+    trap == ran
+}
+/// `sp` is where the stack begins, and below there is more room, and then a hole.
+fn check_stack(cx: &mut Cx, space: &Space, stack: &FirstStack<'_>, sp: UserVa, rights: Rights) {
     assert_eq!(sp.get() % 16, 0);
     let mut at = sp.get();
     let same = stack.write(sp, |mut piece| {
@@ -112,8 +137,12 @@ fn check_stack(cx: &mut Cx, space: &Space, stack: &FirstStack<'_>, sp: UserVa) {
     assert_eq!(same, Ok(()));
     assert_eq!(at % PAGE as u64, 0, "something is above it");
     let lowest = lowest(stack.len(), sp);
-    assert_eq!(put(cx, space, lowest, &mut [0]), Ok(()));
-    assert_eq!(put(cx, space, sp.get() - 1, &mut [0]), Ok(()));
+    let whole = sp.get() - sp.get() % PAGE as u64;
+    for page in (lowest..whole).step_by(PAGE) {
+        check_rights(cx, space, page, Some(rights));
+    }
+    assert_eq!(put(cx, space, sp.get() - 4, &mut [0; 4]), Ok(()));
+    assert_eq!(runs(sp.get() - 4), rights.execute);
     assert_eq!(
         get(cx, space, lowest - 1, &mut [0]),
         Err(0),
@@ -285,14 +314,26 @@ pub fn a_stack_ends_at_a_hole(cx: &mut Cx) {
             }
             let pages = 1 + cx.below(3) as u64;
             below += gap + pages;
-            *part = memory(page(below), pages * PAGE as u64);
+            *part = Segment {
+                flags: SegmentFlags(cx.below(8) as u32),
+                ..memory(page(below), pages * PAGE as u64)
+            };
         }
         let expected = page(expected.unwrap_or(below));
         // In any order.
         for n in 1..count {
             parts.swap(n, cx.below(n + 1));
         }
-        let made = Made::new(if on_top { LAST } else { CODE_AT }, PUSHES, &parts[..count]);
+        // And one that says whether the stack may run, or none.
+        let stack = Segment {
+            kind: SegmentKind(0x6474_e551),
+            flags: SegmentFlags(6 + cx.below(2) as u32),
+            ..memory(0, 0)
+        };
+        let mut more = [stack; 6];
+        more[1..=count].copy_from_slice(&parts[..count]);
+        let more = &more[cx.below(2)..=count];
+        let made = Made::new(if on_top { LAST } else { CODE_AT }, PUSHES, more);
         let (space, start) = start(cx, &[c"p"], &[], made.file());
         let start = start.expect("there is room");
         let mut regs = Regs::start(start.pc, start.sp);
@@ -304,7 +345,7 @@ pub fn a_stack_ends_at_a_hole(cx: &mut Cx) {
         let all = (NEEDS - 1) * PAGE as u64;
         assert!(
             (all + 1..=all + 16).contains(&used),
-            "a stack below {expected:#x} ends at {:#x}",
+            "no hole below, or the stack isn't where it should be: from {expected:#x} down to {:#x}",
             va.get()
         );
         drop(space);
@@ -345,7 +386,7 @@ fn run_out(cx: &mut Cx) {
         assert_eq!(free_frames(cx), free, "it kept something");
     }
     // Its parts take all there is, and leave no room for a stack.
-    let lowest = 1 << 16;
+    let lowest = UserVa::LOWEST.get();
     let after = CODE_AT + PAGE as u64;
     let all = [
         memory(lowest, CODE_AT - lowest),

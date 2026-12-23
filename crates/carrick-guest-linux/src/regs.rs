@@ -1,4 +1,7 @@
 //! Where each CPU keeps a call and its answer: syscall(2), "Architecture calling conventions".
+//!
+//! On x86-64 Linux, a program can also make a 32-bit call, with `int 0x80`. Here that is a fault: the CPU
+//! layer lets a program through no gate but the breakpoint's.
 use crate::Arg;
 use carrick_arch::UserRegs;
 use carrick_elf::Machine;

@@ -250,6 +250,9 @@ impl UserVa {
     /// code never runs beside the canonical boundary (AMD pub 55449, erratum 1058) and multi-byte
     /// user accesses cannot step straight into the non-canonical hole.
     pub const END: u64 = (1 << 47) - PAGE as u64;
+    /// Below it nobody puts anything unless a program names the address, so that a null pointer finds nothing.
+    /// On Linux this is a setting, `/proc/sys/vm/mmap_min_addr` in mmap(2), and Debian's is the same.
+    pub const LOWEST: UserVa = UserVa(1 << 16);
     pub const fn new(at: u64) -> Option<UserVa> {
         if at < Self::END {
             Some(UserVa(at))
