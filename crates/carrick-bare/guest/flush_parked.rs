@@ -1,6 +1,8 @@
 //! Flush tests: parked-CPU skipping (x86-64 KVM) and two-page poison checking (every CPU).
 use crate::support::*;
 use carrick_arch::*;
+use carrick_wire::Racy;
+use core::ptr::NonNull;
 
 #[cfg(target_arch = "x86_64")]
 mod imp {
@@ -259,8 +261,9 @@ pub fn waits_for_readers(cx: &mut Cx) {
         space.activate();
         // Heap buffer avoids putting 2 * PAGE on the kernel stack (rule STACK).
         let buf = new_bytes(2 * PAGE);
-        // SAFETY: `buf` is uniquely owned by this CPU and lives forever.
-        let words = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u64>(), 2 * PAGE / 8) };
+        let there = NonNull::new(buf).expect("the window isn't at zero");
+        // SAFETY: nobody frees it, and only this CPU has it.
+        let copy = unsafe { Racy::new(there, 2 * PAGE) };
         let mut full_reads = 0u64;
         WAIT_READY.fetch_add(1, AcqRel);
         while WAIT_STOP.load(Acquire) == 0 {
@@ -270,8 +273,8 @@ pub fn waits_for_readers(cx: &mut Cx) {
             let copied = 2 * PAGE - left;
             if copied > PAGE {
                 full_reads += 1;
-                let end = copied / 8;
-                for (i, &word) in words[PAGE / 8..end].iter().enumerate() {
+                for i in 0..(copied - PAGE) / 8 {
+                    let word = copy.view::<AtomicU64>(PAGE + i * 8).unwrap().load(Relaxed);
                     assert_eq!(
                         word, GOOD_WORD,
                         "cpu {}: saw stale word {word:#x} at page-2 word {i} (left={left})",
@@ -279,8 +282,7 @@ pub fn waits_for_readers(cx: &mut Cx) {
                     );
                 }
                 if copied & 7 != 0 {
-                    // SAFETY: `copied - 1` is strictly below `2 * PAGE`.
-                    let byte = unsafe { buf.add(copied - 1).read() };
+                    let byte: u8 = copy.read(copied - 1).unwrap();
                     assert_eq!(
                         byte, GOOD_BYTE,
                         "cpu {}: saw stale byte {byte:#x} at page-2 end (left={left})",

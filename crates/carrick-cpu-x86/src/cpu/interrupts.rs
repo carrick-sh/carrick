@@ -1,6 +1,6 @@
 //! The CPU's interrupt controller (x2APIC), its timer and its clock.
-use super::{here, read_msr, spaces, write_msr};
-use carrick_arch::{CpuHead, CpuId};
+use super::{X86, crash, here, read_msr, spaces, write_msr};
+use carrick_arch::{Arch, CpuHead, CpuId, HaltCode};
 use carrick_wire::x86::HOST_VECTOR;
 use core::{arch::asm, sync::atomic::Ordering::*};
 
@@ -16,7 +16,6 @@ const BASE: u32 = 0x1b;
 const LOWEST_PRIORITY: u32 = 0x808;
 const END: u32 = 0x80b;
 const SPURIOUS_AND_ON: u32 = 0x80f;
-const SEND: u32 = 0x830;
 const TIMER: u32 = 0x832;
 const DEADLINE: u32 = 0x6e0;
 
@@ -41,7 +40,12 @@ pub(super) fn on_interrupt(cause: u64) {
         }
         ALARM => CpuHead::ALARM,
         SPURIOUS => return,
-        _ => panic!("nobody sends interrupt {cause:#x}"),
+        _ => {
+            // Not `stop`, which has no place for the number.
+            let site = [0, 0, 0, cause, 0];
+            crash::write(here().head.id, site, "nobody sends this interrupt");
+            X86::halt(HaltCode::FATAL)
+        }
     };
     if what != 0 {
         here().head.pending.fetch_or(what, SeqCst);
@@ -50,8 +54,18 @@ pub(super) fn on_interrupt(cause: u64) {
 }
 
 const NOW: u64 = 1 << 14;
+/// Sends an interrupt; `SEND` stays private here so every write is fenced.
+///
+/// Intel SDM Vol. 3A ("MSR Access in x2APIC Mode", doc. 325384) requires `mfence; lfence` before
+/// `WRMSR` to `0x830` so prior stores are visible first; AMD64 APM Vol. 2 (pub. 24593) requires `mfence`.
+fn send(value: u64) {
+    const SEND: u32 = 0x830;
+    // SAFETY: orders prior memory stores ahead of the non-serializing x2APIC ICR `WRMSR`.
+    unsafe { asm!("mfence; lfence", options(nostack, preserves_flags)) };
+    write_msr(SEND, value);
+}
 pub(super) fn wake(cpu: CpuId) {
-    write_msr(SEND, (cpu.0 as u64) << 32 | NOW | WAKE);
+    send((cpu.0 as u64) << 32 | NOW | WAKE);
 }
 /// One bit for each CPU. One write reaches sixteen of them.
 pub(super) fn ask_for_flush(cpus: u64) {
@@ -59,7 +73,7 @@ pub(super) fn ask_for_flush(cpus: u64) {
     for group in 0..4 {
         let some = cpus >> (16 * group) & 0xffff;
         if some != 0 {
-            write_msr(SEND, (group << 16 | some) << 32 | BY_BIT | NOW | FLUSH);
+            send((group << 16 | some) << 32 | BY_BIT | NOW | FLUSH);
         }
     }
 }

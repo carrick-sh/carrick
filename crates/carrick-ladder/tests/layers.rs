@@ -38,7 +38,7 @@ const TABLE: &[Row] = &[
         "carrick-wire"], NONE),
     ("carrick-elf", &["carrick-wire"], NONE),
     ("carrick-machine", &["carrick-wire", "carrick-elf"], &["libc"]),
-    ("carrick-cpu-model", &[], NONE),
+    ("carrick-cpu-model", &["carrick-wire"], NONE),
     ("carrick-kvm", ENGINE, &["kvm-bindings", "kvm-ioctls", "libc"]),
     ("carrick-hvf", ENGINE, &["applevisor-sys", "libc"]),
     ("carrick-soft", ENGINE, NONE),
