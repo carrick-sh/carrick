@@ -5,6 +5,7 @@ use crate::support::*;
 mod imp {
     use super::*;
     use carrick_arch::*;
+    use carrick_bare::Meeting;
 
     const CODE: u64 = 0x40_0000;
     const SP: u64 = 0x80_0000;

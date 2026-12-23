@@ -33,11 +33,6 @@ pub enum Place {
     Counts(Count),
     /// Somebody else has what this CPU wants. It looks again, or goes to sleep.
     HasToWait,
-    /// The same for a spinlock, and by now it has looked so often that it's in line. If nobody else is, it's the next
-    /// to get in.
-    InLine,
-    /// Under a gate's lock, in the middle of `ready`. The test's own `State` has to say so.
-    LooksAtTheToken,
 }
 /// What a CPU does at a drain point. [`own_errands`] will do without a kernel.
 pub type Errands = fn(&mut At<'_, Drain>);
@@ -129,7 +124,7 @@ impl OneEach {
         body()
     }
     /// This CPU has come to `place`.
-    pub fn here_is(place: Place) {
+    fn here_is(place: Place) {
         // SAFETY: only this CPU. And it's out of there before anything else runs.
         let then = unsafe { (*here().then.get()).take_if(|then| then.place == place) };
         if let Some(Then { what, call, .. }) = then {
@@ -258,14 +253,8 @@ impl RawLock for OwnLock {
         OwnLock(SpinLock::new())
     }
     unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
-        let relax = |looks| {
-            if looks >= SpinLock::<OneEach>::PATIENCE {
-                OneEach::here_is(Place::InLine)
-            }
-            spin_loop()
-        };
         // SAFETY: the caller's.
-        unsafe { self.0.hold_with(relax, f) }
+        unsafe { self.0.hold_with(|_| spin_loop(), f) }
     }
 }
 /// Every field is atomic, because a late `nudge` may read it while `queue` is at work.

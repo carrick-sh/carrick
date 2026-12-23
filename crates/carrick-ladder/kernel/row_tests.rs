@@ -13,9 +13,9 @@ use carrick_kernel::{
     run_with,
 };
 use carrick_ladder::{
+    barrier::Barrier,
     hoard::{ENOUGH, Hoard, SIZES},
     kernels::ROWS,
-    meeting::Meeting,
     one_each::Cpu,
     toy::{TOY, Toy, load_code},
 };
@@ -1219,7 +1219,7 @@ fn spin_until(mut done: impl FnMut() -> bool) {
     }
 }
 const ONE_WAITS: &str = "one waits, and no CPU takes the other";
-static HERE: Meeting = Meeting::new();
+static HERE: Barrier = Barrier::new();
 /// Whether a thread for each other CPU comes too before `leaves`. Until then each keeps its CPU.
 fn come_until(leaves: Ticks) -> bool {
     let stays = || {

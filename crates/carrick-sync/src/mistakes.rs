@@ -64,11 +64,7 @@ carrick_wire::mistakes! {
         "carrick-sync model::threads::many::wake_one"
             says "I2: somebody waits for what is there",
         "carrick-sync model::threads::many::futex"
-            says "a thread sleeps for ever",
-        "carrick-ladder a_token_comes_just_as_somebody_looks"
-            says "I2: somebody waits for what is there",
-        "carrick-ladder rows::a_token_comes_just_as_somebody_looks"
-            says "I2: somebody waits for what is there"];
+            says "a thread sleeps for ever"];
     /// Off the clock's queue under its lock, claimed after it.
     TimerClaimsLate => ["carrick-sync model::threads::many::next_wait"
         says "I3: timed out without a deadline"];

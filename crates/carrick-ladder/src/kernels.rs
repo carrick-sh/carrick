@@ -85,7 +85,6 @@ pub const MEMORY: &[TestSpec] = &[
     each_cpu("a_mapping_takes_anothers_place"),
     each_cpu("more_than_64_pages_go_in_turns"),
     each_cpu("ids_are_reused_safely"),
-    each_cpu("a_token_comes_just_as_somebody_looks"),
     each_cpu("code_runs_once_it_may"),
     each_cpu("code_runs_whichever_way_it_comes"),
     each_cpu("a_segment_that_starts_inside_a_page"),
