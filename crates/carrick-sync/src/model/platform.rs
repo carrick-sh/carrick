@@ -95,8 +95,8 @@ pub fn no_lock_is_held(what: &str) {
 /// `saved` stands for the registers. Whoever queues the thread reads them. The flags are loom's,
 /// because `queue` and `nudge` promise more than that somebody comes: he sees what we did before.
 pub struct Seat {
-    saved: UnsafeCell<Option<Thread>>,
-    queued: AtomicBool,
+    pub(super) saved: UnsafeCell<Option<Thread>>,
+    pub(super) queued: AtomicBool,
     /// Another thread may run between the gate's lock opening and `queue`.
     run_queue: AtomicUsize,
     /// Each CPU, for this thread's sake. An interrupt that comes to another than the thread's helps nobody.
@@ -125,15 +125,6 @@ impl Seat {
     /// Before anybody interrupts it, so that no interrupt gets lost.
     pub fn is_on(&self, thread: &Thread) {
         self.thread.set(thread.clone()).expect("once")
-    }
-    /// Its thread is new, and any CPU may take it once it is queued.
-    pub fn begins(&self) {
-        // SAFETY: loom checks it.
-        self.saved.with_mut(|s| unsafe { *s = Some(current()) })
-    }
-    /// A CPU takes it out of the run queue. False if it wasn't there.
-    pub fn taken(&self) -> bool {
-        self.queued.swap(false, SeqCst)
     }
     /// On that CPU. Its scheduler says so when the thread has another one than before.
     pub fn goes_on(&self, cpu: usize) {

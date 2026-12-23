@@ -1,7 +1,7 @@
 //! A personality that has nothing but a family, which knows each process from its commit until it leaves. Linux's own
 //! family takes its place once that is there. The scenarios need three things of it: a commit, a kill for everybody,
 //! and that a process which leaves is forgotten.
-use super::platform::top;
+use super::{machine::first_program, platform::top};
 use crate::*;
 use carrick_mem::{Bytes, Map, NoMemory, Pool, Pooled, Ref, Sys, Vacant, as_dyn};
 use carrick_sync::{Alerts, At, Drain, FamilyL, Killed, Law, Level, Locked, Top};
@@ -62,10 +62,11 @@ pub fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoM
 /// The first process of a container of its own.
 pub fn launch<S: Sys>(kernel: &'static Kernel<S>, program: Program<S>) -> Ref<Process<S>> {
     let at = &mut top();
-    let address = (program as usize).to_ne_bytes();
+    let twice = first_program().set(program);
+    assert!(twice.is_ok(), "there is one launch in each order");
     let what = Launch {
         personality: KIN,
-        payload: Bytes::new(at, &address).expect("there is memory"),
+        payload: Bytes::new(at, &[]).expect("there is memory"),
         stdio: [None, None, None],
     };
     kernel.launch(at, what).expect("nobody stops it")
@@ -159,15 +160,9 @@ impl<S: Sys> Personality<S> for Family<S> {
     fn name(&self) -> PersonalityName {
         KIN
     }
-    fn admit(
-        &'static self,
-        at: &mut At<'_, Top>,
-        what: &Launch<S>,
-    ) -> Result<Roles<S>, StartError> {
-        let address = usize::from_ne_bytes((*what.payload).try_into().expect("an address"));
-        // SAFETY: `launch` made it from a `Program<S>`.
-        let program = unsafe { std::mem::transmute::<usize, Program<S>>(address) };
-        let (_, roles) = self.new_member(at, program)?;
+    fn admit(&'static self, at: &mut At<'_, Top>, _: &Launch<S>) -> Result<Roles<S>, StartError> {
+        let program = first_program().get().expect("`launch` set it");
+        let (_, roles) = self.new_member(at, *program)?;
         Ok(roles)
     }
     /// It makes itself known, as Linux's first process will.

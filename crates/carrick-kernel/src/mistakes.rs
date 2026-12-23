@@ -41,11 +41,17 @@ carrick_wire::mistakes! {
             says "STACK: the threads don't have the stacks that are out",
         "carrick-ladder a_fork_without_memory_leaves_nothing" says "a spare stack is still there"];
     /// There is no thread for a new process after all, or it may not run. The stack that it had is lost.
-    UnusedStackIsLost => ["carrick-ladder a_stop_before_a_child_has_a_thread"
-        says "STACK: the threads don't have the stacks that are out"];
+    UnusedStackIsLost => [
+        "carrick-ladder a_stop_before_a_child_has_a_thread"
+            says "STACK: the threads don't have the stacks that are out",
+        "carrick-kernel model::forks::one::a_kill_of_the_parent"
+            says "what is out"];
     /// A thread is made, and never comes into the run queue.
-    NewThreadIsntQueued => ["carrick-ladder a_thread_is_whole_on_the_next_cpu"
-        says "a thread could run, and nobody has queued it"];
+    NewThreadIsntQueued => [
+        "carrick-ladder a_thread_is_whole_on_the_next_cpu"
+            says "a thread could run, and nobody has queued it",
+        "carrick-kernel model::forks::one::a_kill_of_the_parent"
+            says "a thread could run, and nobody has queued it"];
     /// What a thread's role has dropped is still there when its process's role ends, and so is the program's memory.
     ThreadsErrandsWait => ["carrick-ladder a_process_ends_in_order" says "left: 13924"];
     /// A process is over, and its space isn't.
@@ -94,8 +100,13 @@ carrick_wire::mistakes! {
     RungAlarmStaysSet => ["carrick-ladder a_deadline_passes_while_a_program_runs"
         says "whoever is to end it still sleeps"];
     /// A process is killed, and its thread never hears of it.
-    KillTellsNobody => ["carrick-ladder a_kill_ends_a_program"
-        says "a process ends, and its thread hasn't heard of it"];
+    KillTellsNobody => [
+        "carrick-ladder a_kill_ends_a_program"
+            says "a process ends, and its thread hasn't heard of it",
+        "carrick-kernel model::forks::one::the_end_and_a_kill"
+            says "a process ends, and its thread goes on",
+        "carrick-kernel model::forks::one::the_first_one_leaves_beside_a_kill"
+            says "a process ends, and its thread goes on"];
     /// A thread is told something while its program computes, and nobody interrupts its CPU.
     NudgeWakesNobody => ["carrick-ladder a_kill_ends_a_program"
         says "a program computes that should have ended"];
@@ -261,26 +272,52 @@ carrick_wire::mistakes! {
     ChildSeesOldVectors => ["carrick-ladder a_copy_goes_on_where_it_was"
         says "how the copy left"];
     /// Its parent has been killed, and the child is there nevertheless.
-    CommitsBesideAKill => ["carrick-ladder a_parent_killed_before_the_commit_has_no_child"
-        says "it has a child"];
+    CommitsBesideAKill => [
+        "carrick-ladder a_parent_killed_before_the_commit_has_no_child"
+            says "it has a child",
+        "carrick-kernel model::forks::many::a_kill_of_the_parent"
+            says "a process forks after its end",
+        "carrick-kernel model::forks::one::a_kill_of_the_parent"
+            says "a process forks after its end",
+        "carrick-kernel model::forks::one::a_kill_of_everybody"
+            says "1 children, and so many made a step"];
     /// A child begins with its program, and only then looks whether it has been killed.
-    ChildSkipsTheLook => ["carrick-ladder a_child_killed_before_its_first_step"
-        says "a killed child runs its program"];
+    ChildSkipsTheLook => [
+        "carrick-ladder a_child_killed_before_its_first_step"
+            says "a killed child runs its program",
+        "carrick-kernel model::forks::one::the_end_of_the_container"
+            says "1 children, and so many made a step"];
     /// A container is being ended, and hasn't come to a process yet that forks.
-    JoinsWhileEnding => ["carrick-ladder a_container_ends_as_a_process_forks"
-        says "a process joins a container that has ended"];
+    JoinsWhileEnding => [
+        "carrick-ladder a_container_ends_as_a_process_forks"
+            says "a process joins a container that has ended",
+        "carrick-kernel model::forks::many::a_large_container_ends"
+            says "a process joins a container that has ended",
+        "carrick-kernel model::forks::one::a_large_container_ends"
+            says "a process joins a container that has ended"];
     /// The first process of a container goes, and nobody ends the others.
-    ContainerOutlivesItsFirst => ["carrick-ladder a_container_ends_with_its_first_process"
-        says "every thread sleeps, and the row isn't over"];
+    ContainerOutlivesItsFirst => [
+        "carrick-ladder a_container_ends_with_its_first_process"
+            says "every thread sleeps, and the row isn't over",
+        "carrick-kernel model::forks::one::the_first_one_leaves"
+            says "a process was ended, and its thread hasn't heard of it"];
     /// The first process has gone, and nobody waits for the others.
-    EmptyWithTheFirst => ["carrick-ladder a_container_ends_with_its_first_process"
-        says "how many children had left by then"];
+    EmptyWithTheFirst => [
+        "carrick-ladder a_container_ends_with_its_first_process"
+            says "how many children had left by then",
+        "carrick-kernel model::forks::one::the_first_one_leaves"
+            says "whoever forks is in there, and it is empty"];
     /// The host hears that a job is over as soon as its first process has gone.
     JobWaitsForTheFirst => ["carrick-ladder the_job_ends_with_its_last_process"
         says "a child still runs, and the job is over"];
     /// Only the first few processes of a container hear that it ends.
-    EndsOnePortion => ["carrick-ladder a_container_ends_as_a_process_forks"
-        says "a container has ended, and a process in it hasn't heard of it"];
+    EndsOnePortion => [
+        "carrick-ladder a_container_ends_as_a_process_forks"
+            says "a container has ended, and a process in it hasn't heard of it",
+        "carrick-kernel model::forks::many::a_large_container_ends"
+            says "a process was ended, and its thread hasn't heard of it",
+        "carrick-kernel model::forks::one::a_large_container_ends"
+            says "a process was ended, and its thread hasn't heard of it"];
     /// The idle check takes a child for lost that its parent hasn't committed yet.
     UncommittedIsLost => ["carrick-ladder an_abandoned_child_leaves_nothing"
         says "a thread could run, and nobody has queued it"];
@@ -370,6 +407,9 @@ carrick_wire::mistakes! {
     /// a boot record that somebody has changed shows it.
     NobodyLooksForRoom => ["carrick-ladder a_kernel_without_room" says "too little memory, and"];
     /// A child is there, and its family hears of it only in the next hold of its lock.
-    FamilyHearsLater => ["carrick-kernel model::forks::one::a_kill_of_everybody"
-        says "1 children, and so many made a step"];
+    FamilyHearsLater => [
+        "carrick-kernel model::forks::many::a_kill_of_everybody"
+            says "1 children, and so many made a step",
+        "carrick-kernel model::forks::one::a_kill_of_everybody"
+            says "1 children, and so many made a step"];
 }

@@ -2,7 +2,10 @@
 //! who may run. The locks and all else that two CPUs share are `carrick-sync`'s, from `platform.rs`.
 //!
 //! The memory is `carrick-mem`'s own. No program has a page.
-use super::platform::{Loom, Seat, cpu, join, top};
+use super::{
+    family::Program,
+    platform::{Loom, Seat, cpu, join, top},
+};
 use crate::{
     Add, Ground, Kernel, Owners, Requests, Scheduler, ThisCpu, Thread, drain_here, trace::count,
 };
@@ -22,7 +25,7 @@ use std::{
     ptr::{self, NonNull, null},
     sync::atomic::{
         AtomicUsize,
-        Ordering::{Acquire, Relaxed, Release},
+        Ordering::{Acquire, Relaxed, Release, SeqCst},
     },
 };
 
@@ -86,6 +89,7 @@ struct Home<S: Sys> {
     requests: Requests<S>,
     cpus: [UnsafeCell<MaybeUninit<ThisCpu<S>>>; CPUS],
     kernel: OnceCell<&'static Kernel<S>>,
+    program: OnceCell<Program<S>>,
     /// What was out before there was any program.
     before: Cell<[u64; 3]>,
     /// The other CPUs, until somebody waits for them.
@@ -103,6 +107,11 @@ pub fn kernel<const ONE: bool>() -> &'static Kernel<Loom<ONE>> {
     home().kernel.get().expect("`start` made it")
 }
 
+/// What the launch starts. A program is a function here, and a [`Launch`](crate::Launch) has only bytes.
+pub fn first_program<S: Sys>() -> &'static OnceCell<Program<S>> {
+    &home().program
+}
+
 /// A machine for this order. Whoever calls this is its first CPU.
 pub fn start<const ONE: bool>(kinds: Add<Loom<ONE>>) {
     STACK_OF.take();
@@ -117,6 +126,7 @@ pub fn start<const ONE: bool>(kinds: Add<Loom<ONE>>) {
         requests: Requests::new(SLOTS.all(), unsafe { OWNERS.at().cast().as_ref() }),
         cpus: [const { UnsafeCell::new(MaybeUninit::uninit()) }; CPUS],
         kernel: OnceCell::new(),
+        program: OnceCell::new(),
         before: Cell::new([0; 3]),
         others: RefCell::new(Vec::new()),
         step: AtomicU32::new(0),
@@ -212,7 +222,7 @@ pub fn run_the_last<const ONE: bool>() {
 fn run<const ONE: bool>(thread: NonNull<()>) {
     // SAFETY: `may_run` left it there, with its count.
     let thread: Ref<Thread<Loom<ONE>>> = unsafe { Ref::from_raw(thread.cast()) };
-    let queued = thread.seat().taken();
+    let queued = thread.seat().queued.swap(false, SeqCst);
     assert!(queued, "a thread could run, and nobody has queued it");
     Thread::live(&thread);
     let stack = unused_stack(thread.seat()).expect("it had one");
@@ -261,7 +271,9 @@ fn unused_stack(seat: &Seat) -> Option<KernelStack> {
     })
 }
 fn may_run<const ONE: bool>(thread: Ref<Thread<Loom<ONE>>>) {
-    thread.seat().begins();
+    // Whoever queues it reads there which of loom's threads to wake. It gets a CPU of its own later, from `run`.
+    // SAFETY: nobody has it yet, and loom checks that.
+    (thread.seat().saved).with_mut(|saved| unsafe { *saved = Some(current()) });
     let thread = thread.into_raw().cast();
     STARTED.with_borrow_mut(|all| all.push_back(thread))
 }
