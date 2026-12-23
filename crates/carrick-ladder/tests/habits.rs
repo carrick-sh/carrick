@@ -59,7 +59,7 @@ carrick-linux-abi  TH  T   T   N   N
 carrick-machine    THE TE  T   -   -
 carrick-mem        TH  T   T   G   G
 carrick-sync       TH  T   T   G   G
-carrick-wire       TH  T   T   G   G
+carrick-wire       THE T   T   G   G
 ";
 const TARGETS: [&str; 5] = [
     "x86_64-unknown-linux-gnu",

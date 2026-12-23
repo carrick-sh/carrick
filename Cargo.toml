@@ -75,6 +75,9 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.carrick-sync]
 opt-level = 3
+# Its ring misses a fence for a few nanoseconds only. Unoptimised, the receiver never came in time to show it.
+[profile.dev.package.carrick-wire]
+opt-level = 3
 
 # The exhaustive flush model of `carrick-cpu-x86` explores millions of states; optimise its tests.
 [profile.test.package.carrick-cpu-x86]
