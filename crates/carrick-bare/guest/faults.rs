@@ -88,6 +88,7 @@ pub fn path_answers_a_flush(cx: &mut Cx) {
         };
         A::flush(space.root(), range).wait();
         entry.store(new, Release);
+        A::publish_entries();
         programs::skipped_parked() - before < u64::from(cx.cpus) - 1
     };
     for round in 1..=u64::from(cx.rounds()) {
