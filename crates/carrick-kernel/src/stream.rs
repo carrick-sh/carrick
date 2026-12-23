@@ -284,7 +284,9 @@ impl<S: Sys> Outgoing<S> {
         );
         self.slot = Some(slot);
         self.taken += reply.count;
-        if let Some(why) = reply.error {
+        if let Some(why) = reply.error
+            && !wrong!(HostErrorForgotten)
+        {
             self.give_up(HostEnd::Gone(why))
         }
     }
@@ -347,7 +349,12 @@ impl<S: Sys> State for Outgoing<S> {
                 }
             },
             OutWant::ToSend if self.queued() > 0 => {
-                let bytes = self.piece(self.taken, self.queued());
+                let from = if wrong!(SendsFromTheStart) {
+                    0
+                } else {
+                    self.taken
+                };
+                let bytes = self.piece(from, self.queued());
                 self.asked = bytes.len;
                 OutGot::ToSend(must(self.slot.take(), "`ready` said so"), bytes)
             }

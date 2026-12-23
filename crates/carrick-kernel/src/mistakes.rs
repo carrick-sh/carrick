@@ -47,4 +47,10 @@ carrick_wire::mistakes! {
     ReportBeforeTheBytes => ["carrick-ladder the_first_line" says "the program's output"];
     /// The last program has let go of a stream, and nobody tells the host.
     CloseForgotten => ["carrick-ladder the_first_line" says "SLOT: the machine is over"];
+    /// What goes to the host always begins where the buffer does, however much has gone already.
+    SendsFromTheStart => ["carrick-ladder a_full_stream_makes_the_writer_wait"
+        says "the program's output is wrong"];
+    /// The host takes no more, and the program never hears of it.
+    HostErrorForgotten => ["carrick-ladder a_closed_host_end_is_an_error_and_no_hang"
+        says "it is still waiting for the kernel"];
 }

@@ -13,8 +13,7 @@ use carrick_wire::{
     Gpa, HostError, JobId, News, Offer, Racy, Request, SLOTS, Slot, Span, StreamId, bytes_of,
 };
 use std::{
-    sync::{Arc, LazyLock, Mutex, PoisonError, mpsc},
-    thread,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 
@@ -24,24 +23,8 @@ const RAM_END: u64 = carrick_machine::RAM_BASE.0 + RAM;
 /// Far longer than any test takes.
 const LIMIT: Duration = Duration::from_secs(20);
 
-/// A Mac's process has one machine at a time. And if a test never ends, it says so.
 fn alone(test: impl FnOnce() + Send + 'static) {
-    static ONE: Mutex<()> = Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
-    let (tell, news) = mpsc::channel();
-    let test = thread::spawn(move || {
-        test();
-        tell.send(()).unwrap();
-    });
-    match news.recv_timeout(LIMIT) {
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            panic!("after {LIMIT:?} it is still waiting for the kernel")
-        }
-        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
-    }
-    if let Err(panic) = test.join() {
-        std::panic::resume_unwind(panic)
-    }
+    carrick_bare::alone(LIMIT, test)
 }
 fn machine() -> Machine {
     builder(KERNEL.clone()).start().expect("a machine")
