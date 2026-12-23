@@ -18,7 +18,7 @@ pub(crate) struct OfThread {}
 pub(crate) fn read<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_fd, _to, _len, ..]: [Arg; 6],
+    &[_fd, _to, _len, ..]: &[Arg; 6],
 ) -> Result<WriteCount, Early> {
     Err(Early::Unwritten)
 }
@@ -26,7 +26,7 @@ pub(crate) fn read<S: Sys>(
 pub(crate) fn writev<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_fd, _pieces, _count, ..]: [Arg; 6],
+    &[_fd, _pieces, _count, ..]: &[Arg; 6],
 ) -> Result<WriteCount, Early> {
     Err(Early::Unwritten)
 }
@@ -34,7 +34,7 @@ pub(crate) fn writev<S: Sys>(
 pub(crate) fn close<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_fd, ..]: [Arg; 6],
+    &[_fd, ..]: &[Arg; 6],
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }
@@ -42,7 +42,7 @@ pub(crate) fn close<S: Sys>(
 pub(crate) fn fstat<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_fd, _to, ..]: [Arg; 6],
+    &[_fd, _to, ..]: &[Arg; 6],
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }
@@ -50,7 +50,7 @@ pub(crate) fn fstat<S: Sys>(
 pub(crate) fn dup<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_old, ..]: [Arg; 6],
+    &[_old, ..]: &[Arg; 6],
 ) -> Result<Fd, Early> {
     Err(Early::Unwritten)
 }
@@ -58,7 +58,7 @@ pub(crate) fn dup<S: Sys>(
 pub(crate) fn dup2<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_old, _new, ..]: [Arg; 6],
+    &[_old, _new, ..]: &[Arg; 6],
 ) -> Result<Fd, Early> {
     Err(Early::Unwritten)
 }
@@ -66,7 +66,7 @@ pub(crate) fn dup2<S: Sys>(
 pub(crate) fn dup3<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_old, _new, _flags, ..]: [Arg; 6],
+    &[_old, _new, _flags, ..]: &[Arg; 6],
 ) -> Result<Fd, Early> {
     Err(Early::Unwritten)
 }
@@ -74,7 +74,7 @@ pub(crate) fn dup3<S: Sys>(
 pub(crate) fn fcntl<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_fd, _command, _with, ..]: [Arg; 6],
+    &[_fd, _command, _with, ..]: &[Arg; 6],
 ) -> Result<Answer, Early> {
     Err(Early::Unwritten)
 }
@@ -82,7 +82,7 @@ pub(crate) fn fcntl<S: Sys>(
 pub(crate) fn poll<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_fds, _count, _milliseconds, ..]: [Arg; 6],
+    &[_fds, _count, _milliseconds, ..]: &[Arg; 6],
 ) -> Result<Answer, Early> {
     Err(Early::Unwritten)
 }
@@ -90,7 +90,7 @@ pub(crate) fn poll<S: Sys>(
 pub(crate) fn ppoll<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_fds, _count, _time, _mask, _mask_len, _]: [Arg; 6],
+    &[_fds, _count, _time, _mask, _mask_len, _]: &[Arg; 6],
 ) -> Result<Answer, Early> {
     Err(Early::Unwritten)
 }
@@ -98,7 +98,7 @@ pub(crate) fn ppoll<S: Sys>(
 pub(crate) fn umask<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_mask, ..]: [Arg; 6],
+    &[_mask, ..]: &[Arg; 6],
 ) -> Result<Answer, Early> {
     Err(Early::Unwritten)
 }

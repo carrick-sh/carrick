@@ -1,6 +1,6 @@
 //! Whom a number means, and which signals are in a set.
 use carrick_linux_abi::*;
-use carrick_wire::bytes_of;
+use carrick_wire::{Cursor, bytes_of};
 
 fn pid(number: u32) -> Pid {
     Pid::new(number).expect("a process")
@@ -65,6 +65,23 @@ fn a_signal_is_1_to_64() {
         );
         let got = Option::<Signal>::from_arg(number);
         assert_eq!(got.map(|one| one.map(Signal::get)), or_none, "{number:#x}");
+    }
+}
+
+/// `poll` gets them so. Linux leaves a negative one out: `tests/records.rs` asks it.
+#[test]
+fn a_descriptor_in_memory_may_be_none() {
+    for (number, there) in [
+        (0u32, Some(0)),
+        (0x7fff_ffff, Some(0x7fff_ffff)),
+        (0x8000_0000, None),
+        (u32::MAX, None),
+    ] {
+        let word: FdWord = Cursor::new(bytes_of(&number)).take().unwrap();
+        assert_eq!(word.fd().map(Fd::get), there, "{number:#x}");
+        if let Some(fd) = word.fd() {
+            assert_eq!(FdWord::from(fd), word);
+        }
     }
 }
 

@@ -329,42 +329,6 @@ fn a_pipe_that_nobody_reads_says_so() {
     assert_eq!(code_of(as_we_say), 0);
 }
 
-/// Which times are none: `ppoll` says EINVAL to the same ones as we do.
-#[test]
-fn a_time_has_less_than_a_second_of_nanoseconds() {
-    for (secs, nanos, good) in [
-        (0, 0, true),
-        (0, 1, true),
-        (0, 999_999_999, true),
-        (0, 1_000_000_000, false),
-        (0, u64::MAX, false),
-        (u64::MAX, 0, false),
-        (1 << 63, 0, false),
-        (i64::MAX as u64, 0, true),
-    ] {
-        let mut time: TimeSpec = Cursor::new(bytes_of(&[secs, nanos])).take().unwrap();
-        // Before Linux is asked, because it puts there how much of the time is left.
-        let ours = time.duration();
-        // Something is ready, so nobody waits.
-        let mut one = PollFd {
-            fd: FdWord::from(Fd::new(u32::MAX as u64 >> 1).unwrap()),
-            events: PollEvents::NONE,
-            revents: PollEvents::NONE,
-        };
-        let linux = ask(
-            host::SYS_PPOLL,
-            [place(&mut one), 1, place(&mut time), 0, SET],
-        );
-        assert_eq!(
-            linux,
-            if good { Ok(1) } else { Err(libc::EINVAL) },
-            "{secs} s, {nanos} ns"
-        );
-        let want = good.then(|| Duration::new(secs, nanos as u32));
-        assert_eq!(ours, want, "{secs} s, {nanos} ns");
-    }
-}
-
 /// The C library's struct is another one, so it reads what Linux took from ours.
 #[test]
 fn an_action_is_the_kernels_own_record() {

@@ -20,50 +20,50 @@ where
 {
     let (call, args) = cx.regs().call();
     let answer = match call {
-        Call::Clone => answer(family::clone(cx, me, args)),
+        Call::Clone => answer(family::clone(cx, me, &args)),
         Call::Fork => answer(family::fork(cx, me)),
-        Call::Wait4 => answer(family::wait4(cx, me, args)),
-        Call::Waitid => answer(family::waitid(cx, me, args)),
-        Call::Exit => answer(family::exit(cx, me, args)),
+        Call::Wait4 => answer(family::wait4(cx, me, &args)),
+        Call::Waitid => answer(family::waitid(cx, me, &args)),
+        Call::Exit => answer(family::exit(cx, me, &args)),
         Call::Getpid => answer(family::getpid(cx, me)),
         Call::Getppid => answer(family::getppid(cx, me)),
         Call::Gettid => answer(family::gettid(cx, me)),
         Call::SchedYield => answer(family::sched_yield(cx, me)),
 
-        Call::Read => answer(files::read(cx, me, args)),
-        Call::Writev => answer(files::writev(cx, me, args)),
-        Call::Close => answer(files::close(cx, me, args)),
-        Call::Fstat => answer(files::fstat(cx, me, args)),
-        Call::Dup => answer(files::dup(cx, me, args)),
-        Call::Dup2 => answer(files::dup2(cx, me, args)),
-        Call::Dup3 => answer(files::dup3(cx, me, args)),
-        Call::Fcntl => answer(files::fcntl(cx, me, args)),
-        Call::Poll => answer(files::poll(cx, me, args)),
-        Call::Ppoll => answer(files::ppoll(cx, me, args)),
-        Call::Umask => answer(files::umask(cx, me, args)),
+        Call::Read => answer(files::read(cx, me, &args)),
+        Call::Writev => answer(files::writev(cx, me, &args)),
+        Call::Close => answer(files::close(cx, me, &args)),
+        Call::Fstat => answer(files::fstat(cx, me, &args)),
+        Call::Dup => answer(files::dup(cx, me, &args)),
+        Call::Dup2 => answer(files::dup2(cx, me, &args)),
+        Call::Dup3 => answer(files::dup3(cx, me, &args)),
+        Call::Fcntl => answer(files::fcntl(cx, me, &args)),
+        Call::Poll => answer(files::poll(cx, me, &args)),
+        Call::Ppoll => answer(files::ppoll(cx, me, &args)),
+        Call::Umask => answer(files::umask(cx, me, &args)),
 
-        Call::Pipe => answer(pipe::pipe(cx, me, args)),
-        Call::Pipe2 => answer(pipe::pipe2(cx, me, args)),
+        Call::Pipe => answer(pipe::pipe(cx, me, &args)),
+        Call::Pipe2 => answer(pipe::pipe2(cx, me, &args)),
 
-        Call::Brk => answer(memory::brk(cx, me, args)),
-        Call::Mmap => answer(memory::mmap(cx, me, args)),
-        Call::Munmap => answer(memory::munmap(cx, me, args)),
-        Call::Mprotect => answer(memory::mprotect(cx, me, args)),
+        Call::Brk => answer(memory::brk(cx, me, &args)),
+        Call::Mmap => answer(memory::mmap(cx, me, &args)),
+        Call::Munmap => answer(memory::munmap(cx, me, &args)),
+        Call::Mprotect => answer(memory::mprotect(cx, me, &args)),
 
-        Call::Kill => answer(signal::kill(cx, me, args)),
-        Call::Tkill => answer(signal::tkill(cx, me, args)),
-        Call::RtSigaction => answer(signal::rt_sigaction(cx, me, args)),
-        Call::RtSigprocmask => answer(signal::rt_sigprocmask(cx, me, args)),
-        Call::Sigaltstack => answer(signal::sigaltstack(cx, me, args)),
+        Call::Kill => answer(signal::kill(cx, me, &args)),
+        Call::Tkill => answer(signal::tkill(cx, me, &args)),
+        Call::RtSigaction => answer(signal::rt_sigaction(cx, me, &args)),
+        Call::RtSigprocmask => answer(signal::rt_sigprocmask(cx, me, &args)),
+        Call::Sigaltstack => answer(signal::sigaltstack(cx, me, &args)),
 
-        Call::ArchPrctl => answer(start::arch_prctl(cx, me, args)),
-        Call::SetTidAddress => answer(start::set_tid_address(cx, me, args)),
-        Call::SetRobustList => answer(start::set_robust_list(cx, me, args)),
-        Call::GetRobustList => answer(start::get_robust_list(cx, me, args)),
-        Call::Rseq => answer(start::rseq(cx, me, args)),
-        Call::Prlimit64 => answer(start::prlimit64(cx, me, args)),
-        Call::Getrandom => answer(start::getrandom(cx, me, args)),
-        Call::Uname => answer(start::uname(cx, me, args)),
+        Call::ArchPrctl => answer(start::arch_prctl(cx, me, &args)),
+        Call::SetTidAddress => answer(start::set_tid_address(cx, me, &args)),
+        Call::SetRobustList => answer(start::set_robust_list(cx, me, &args)),
+        Call::GetRobustList => answer(start::get_robust_list(cx, me, &args)),
+        Call::Rseq => answer(start::rseq(cx, me, &args)),
+        Call::Prlimit64 => answer(start::prlimit64(cx, me, &args)),
+        Call::Getrandom => answer(start::getrandom(cx, me, &args)),
+        Call::Uname => answer(start::uname(cx, me, &args)),
 
         Call::Write => {
             let [fd, from, len, ..] = args;
@@ -124,7 +124,12 @@ impl Arg {
     }
     /// The same for so many records, one behind the other.
     pub fn records<T: Record>(self, count: Arg) -> Result<UserRange, Errno> {
-        let len = count.0.checked_mul(size_of::<T>() as u64);
+        let one = size_of::<T>() as u64;
+        let len = if wrong!(ManyRecordsWrapAround) {
+            Some(count.0.wrapping_mul(one))
+        } else {
+            count.0.checked_mul(one)
+        };
         self.buffer(Arg(len.ok_or(Errno::EFAULT)?))
     }
     /// Some calls want to hear how long a record is, and answer EINVAL to any other length than ours.

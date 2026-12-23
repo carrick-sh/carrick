@@ -18,7 +18,7 @@ pub(crate) struct OfThread {}
 pub(crate) fn brk<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_end, ..]: [Arg; 6],
+    &[_end, ..]: &[Arg; 6],
 ) -> Result<UserVa, Early> {
     Err(Early::Unwritten)
 }
@@ -26,7 +26,7 @@ pub(crate) fn brk<S: Sys>(
 pub(crate) fn mmap<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_at, _len, _rights, _flags, _fd, _offset]: [Arg; 6],
+    &[_at, _len, _rights, _flags, _fd, _offset]: &[Arg; 6],
 ) -> Result<UserVa, Early> {
     Err(Early::Unwritten)
 }
@@ -34,7 +34,7 @@ pub(crate) fn mmap<S: Sys>(
 pub(crate) fn munmap<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_at, _len, ..]: [Arg; 6],
+    &[_at, _len, ..]: &[Arg; 6],
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }
@@ -42,7 +42,7 @@ pub(crate) fn munmap<S: Sys>(
 pub(crate) fn mprotect<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_at, _len, _rights, ..]: [Arg; 6],
+    &[_at, _len, _rights, ..]: &[Arg; 6],
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }

@@ -17,7 +17,7 @@ pub(crate) struct OfThread {}
 pub(crate) fn kill<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_whom, _signal, ..]: [Arg; 6],
+    &[_whom, _signal, ..]: &[Arg; 6],
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }
@@ -25,7 +25,7 @@ pub(crate) fn kill<S: Sys>(
 pub(crate) fn tkill<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_thread, _signal, ..]: [Arg; 6],
+    &[_thread, _signal, ..]: &[Arg; 6],
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }
@@ -33,7 +33,7 @@ pub(crate) fn tkill<S: Sys>(
 pub(crate) fn rt_sigaction<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_signal, _new, _old, _mask_len, ..]: [Arg; 6],
+    &[_signal, _new, _old, _mask_len, ..]: &[Arg; 6],
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }
@@ -41,7 +41,7 @@ pub(crate) fn rt_sigaction<S: Sys>(
 pub(crate) fn rt_sigprocmask<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_how, _new, _old, _mask_len, ..]: [Arg; 6],
+    &[_how, _new, _old, _mask_len, ..]: &[Arg; 6],
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }
@@ -49,7 +49,7 @@ pub(crate) fn rt_sigprocmask<S: Sys>(
 pub(crate) fn sigaltstack<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_new, _old, ..]: [Arg; 6],
+    &[_new, _old, ..]: &[Arg; 6],
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }

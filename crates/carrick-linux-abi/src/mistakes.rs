@@ -17,6 +17,9 @@ carrick_wire::mistakes! {
     EverybodyIsGroupOne => ["carrick-linux-abi whom_a_number_means" says "-1 is Some(Everybody)"];
     /// Bit 0 of a set is for signal 0, which doesn't exist, and signal 64 has no bit of its own.
     ASetBeginsWithSignalZero => ["carrick-linux-abi a_set_has_a_bit_for_each_signal" says "signal 1 is"];
+    /// A program may ask for a time with a second or more in its nanoseconds, and gets a longer one.
+    ASecondOfNanoseconds => ["carrick-linux-abi a_time_has_less_than_a_second_of_nanoseconds"
+        says "0 s, 1000000000 ns"];
     /// A parent that asks how its child ended hears that signal 7 killed it, and not that its code was 7.
     ACodeLooksLikeASignal => ["carrick-linux-abi a_parent_hears_how_its_child_ended" says "after code"];
 }

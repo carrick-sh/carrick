@@ -18,7 +18,7 @@ pub(crate) struct OfThread {}
 pub(crate) fn clone<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_flags, _stack, _parent_tid, _child_tid, _tls, _]: [Arg; 6],
+    &[_flags, _stack, _parent_tid, _child_tid, _tls, _]: &[Arg; 6],
 ) -> Result<Pid, Early> {
     Err(Early::Unwritten)
 }
@@ -30,7 +30,7 @@ pub(crate) fn fork<S: Sys>(_: &mut Cx<'_, S>, _: &LinuxThread<S>) -> Result<Pid,
 pub(crate) fn wait4<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_whom, _status, _options, _usage, ..]: [Arg; 6],
+    &[_whom, _status, _options, _usage, ..]: &[Arg; 6],
 ) -> Result<Option<Pid>, Early> {
     Err(Early::Unwritten)
 }
@@ -38,7 +38,7 @@ pub(crate) fn wait4<S: Sys>(
 pub(crate) fn waitid<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_kind, _id, _info, _options, _usage, _]: [Arg; 6],
+    &[_kind, _id, _info, _options, _usage, _]: &[Arg; 6],
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }
@@ -46,7 +46,7 @@ pub(crate) fn waitid<S: Sys>(
 pub(crate) fn exit<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_code, ..]: [Arg; 6],
+    &[_code, ..]: &[Arg; 6],
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }

@@ -4,7 +4,7 @@
 //! value of, and a call makes something else of them.
 use crate::{FdWord, Pid, Signal, SignalSet, Status};
 use carrick_arch::UserVa;
-use carrick_wire::record;
+use carrick_wire::{record, wrong};
 use core::{ffi::CStr, time::Duration};
 
 /// Records in which each bit says something.
@@ -90,7 +90,8 @@ impl TimeSpec {
     pub fn duration(self) -> Option<Duration> {
         let secs = i64::try_from(self.secs).ok()?.unsigned_abs();
         let nanos = u32::try_from(self.nanos).ok()?;
-        (nanos < 1_000_000_000).then(|| Duration::new(secs, nanos))
+        let good = nanos < 1_000_000_000 || wrong!(ASecondOfNanoseconds);
+        good.then(|| Duration::new(secs, nanos))
     }
 }
 /// For a time: since 1970. One before that has no [`Duration`], and nothing needs it yet.

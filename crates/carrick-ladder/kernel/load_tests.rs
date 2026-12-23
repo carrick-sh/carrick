@@ -190,25 +190,22 @@ fn run(cx: &mut Cx, space: &Space, start: Start, says: [&[u8]; 2]) {
         let trap = next(&mut regs);
         assert_eq!(trap, Trap::Syscall { imm: 0 }, "at {:#x}", regs.pc());
         let (call, [a, b, c, ..]) = regs.call();
-        match call {
-            Call::Write => {
-                let fd = a.fd().expect("one that may be open");
-                let to = &mut left[usize::from(fd == Fd::STDERR)];
-                let mut from = Transfer::new(space, b.buffer(c).expect("in the user half"));
-                let n = from.left();
-                let mut text = [0; 64];
-                let text = &mut text[..n];
-                let got = from.get(&mut cx.at, &cx.me, &Racy::of(text));
-                assert!(got.is_ok(), "it's there");
-                *to = to.strip_prefix(&*text).expect("it says something else");
-                regs.answer(WriteCount::capped(n).into());
-            }
-            Call::ExitGroup => {
-                assert_eq!(a.exit_code().get(), 7);
-                assert_eq!(left, [b"", b""], "it hasn't said everything");
-                return;
-            }
-            call => panic!("it makes call {call:?}"),
+        if call == Call::Write {
+            let fd = a.fd().expect("one that may be open");
+            let to = &mut left[usize::from(fd == Fd::STDERR)];
+            let mut from = Transfer::new(space, b.buffer(c).expect("in the user half"));
+            let n = from.left();
+            let mut text = [0; 64];
+            let text = &mut text[..n];
+            let got = from.get(&mut cx.at, &cx.me, &Racy::of(text));
+            assert!(got.is_ok(), "it's there");
+            *to = to.strip_prefix(&*text).expect("it says something else");
+            regs.answer(WriteCount::capped(n).into());
+        } else {
+            assert_eq!(call, Call::ExitGroup, "it makes another call");
+            assert_eq!(a.exit_code().get(), 7);
+            assert_eq!(left, [b"", b""], "it hasn't said everything");
+            return;
         }
     }
 }

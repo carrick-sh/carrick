@@ -277,8 +277,9 @@ fn a_record_is_all_in_the_user_half() {
         (4096, 1 << 60 | 1, Err(Errno::EFAULT)),
         (4096, u64::MAX, Err(Errno::EFAULT)),
     ] {
-        for (_, [many, count, ..]) in both(WRITE, [from, count, 0, 0, 0, 0]) {
-            assert_eq!(many.records::<Iovec>(count), want, "at {from:#x}");
+        for (_, [many, len, ..]) in both(WRITE, [from, count, 0, 0, 0, 0]) {
+            let got = many.records::<Iovec>(len);
+            assert_eq!(got, want, "{count} records at {from:#x}");
         }
     }
 }

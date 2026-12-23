@@ -213,7 +213,8 @@ pub mod aarch64 {
 pub trait Cpu: Copy + Debug + Eq + 'static {
     /// What fstat(2) writes.
     type Stat: Record + From<FileInfo>;
-    /// Flags of an open file. The others in open(2) are the same on both.
+    /// Flags of an open file: open(2). `O_DIRECTORY` and `O_NOFOLLOW` differ too, and come with the calls that take
+    /// them.
     const O_DIRECT: u32;
     const O_LARGEFILE: u32;
 }

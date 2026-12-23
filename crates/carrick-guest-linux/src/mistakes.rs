@@ -18,6 +18,9 @@ carrick_wire::mistakes! {
     /// A program makes a call that we don't have, and nobody hears of that.
     UnknownCallNotCounted => ["carrick-ladder on_carrick::an_unknown_call_is_counted"
         says "unknown calls were counted"];
+    /// A program says that it has 2^60 records of 16 bytes, and we look for none.
+    ManyRecordsWrapAround => ["carrick-guest-linux a_record_is_all_in_the_user_half"
+        says "1152921504606846976 records at 0x1000"];
     /// Half of a program's 16 random bytes are always zero.
     HalfOfThemAreZero => ["carrick-ladder on_carrick::every_program_gets_random_bytes_of_its_own"
         says "in every program"];

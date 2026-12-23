@@ -17,7 +17,7 @@ pub(crate) struct OfThread {}
 pub(crate) fn pipe<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_to, ..]: [Arg; 6],
+    &[_to, ..]: &[Arg; 6],
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }
@@ -25,7 +25,7 @@ pub(crate) fn pipe<S: Sys>(
 pub(crate) fn pipe2<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_to, _flags, ..]: [Arg; 6],
+    &[_to, _flags, ..]: &[Arg; 6],
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }

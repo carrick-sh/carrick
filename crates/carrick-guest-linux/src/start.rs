@@ -18,7 +18,7 @@ pub(crate) struct OfThread {}
 pub(crate) fn arch_prctl<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_code, _address, ..]: [Arg; 6],
+    &[_code, _address, ..]: &[Arg; 6],
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }
@@ -26,7 +26,7 @@ pub(crate) fn arch_prctl<S: Sys>(
 pub(crate) fn set_tid_address<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_at, ..]: [Arg; 6],
+    &[_at, ..]: &[Arg; 6],
 ) -> Result<Pid, Early> {
     Err(Early::Unwritten)
 }
@@ -34,7 +34,7 @@ pub(crate) fn set_tid_address<S: Sys>(
 pub(crate) fn set_robust_list<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_head, _len, ..]: [Arg; 6],
+    &[_head, _len, ..]: &[Arg; 6],
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }
@@ -42,7 +42,7 @@ pub(crate) fn set_robust_list<S: Sys>(
 pub(crate) fn get_robust_list<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_who, _head, _len, ..]: [Arg; 6],
+    &[_who, _head, _len, ..]: &[Arg; 6],
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }
@@ -50,7 +50,7 @@ pub(crate) fn get_robust_list<S: Sys>(
 pub(crate) fn rseq<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_area, _len, _flags, _signature, ..]: [Arg; 6],
+    &[_area, _len, _flags, _signature, ..]: &[Arg; 6],
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }
@@ -58,7 +58,7 @@ pub(crate) fn rseq<S: Sys>(
 pub(crate) fn prlimit64<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_who, _what, _new, _old, ..]: [Arg; 6],
+    &[_who, _what, _new, _old, ..]: &[Arg; 6],
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }
@@ -66,7 +66,7 @@ pub(crate) fn prlimit64<S: Sys>(
 pub(crate) fn getrandom<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_to, _len, _flags, ..]: [Arg; 6],
+    &[_to, _len, _flags, ..]: &[Arg; 6],
 ) -> Result<WriteCount, Early> {
     Err(Early::Unwritten)
 }
@@ -74,7 +74,7 @@ pub(crate) fn getrandom<S: Sys>(
 pub(crate) fn uname<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    [_to, ..]: [Arg; 6],
+    &[_to, ..]: &[Arg; 6],
 ) -> Result<(), Early> {
     Err(Early::Unwritten)
 }
