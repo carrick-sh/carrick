@@ -1,5 +1,5 @@
 //! Trace 1 of `DESIGN.md` section 5, `write(1, "hi")`, written out from the outside. The bodies
-//! under it are `todo!()`, so it only has to compile.
+//! under it are `todo!()`, so it only has to compile. Trace 3, a fork and an exit, is in `interface/family.rs`.
 use carrick_arch::{Arch, Ticks};
 use carrick_kernel::*;
 use carrick_ladder::{
@@ -13,6 +13,9 @@ use carrick_mem::*;
 use carrick_sync::*;
 use carrick_wire::*;
 use std::ptr::NonNull;
+
+#[path = "interface/family.rs"]
+mod family;
 
 /// What `carrick-kernel`'s own stream does, with nothing hidden: one writer at a time copies into
 /// a buffer, and the object waits for bytes to send.
@@ -149,17 +152,6 @@ fn show_all<S: Sys>(all: &Pool<Console<S>>, idle: &mut AllIdle<'_, S>) -> Result
     idle.each(all, Console::audit)
 }
 
-/// `exec`'s commit: the process and the CPU change together, and then a vfork parent may go on.
-fn exec<S: Sys>(cx: &mut Cx<'_, S>, new: Ref<Space<S>>) -> Result<(), Ended> {
-    let process = cx.process();
-    let sole = process.narrow(&mut cx.at, &cx.me)?;
-    let (cpu, mut at) = ThisCpu::here(&mut cx.at);
-    let old = process.commit_space(&sole, &mut at, cpu, &mut cx.space, new);
-    process.reopen(sole, &mut cx.at);
-    old.release(&mut cx.at);
-    Ok(())
-}
-
 /// A read that a signal may cut short, and that gives up after a while.
 fn sys_read<S: Sys>(
     stream: &Stream<S>,
@@ -238,7 +230,6 @@ fn trace_1_builds_in_full() {
     let _: fn(&Console<Fake>, &mut Cx<'_, Fake>, UserRange) -> _ = sys_write::<Fake>;
     let _: fn(&Ref<Console<Fake>>, &mut At<'_, Drain>, Got) = Console::<Fake>::granted;
     let _: fn(&Console<Fake>, &mut At<'_, Drain>, OwnedSlot, Reply) = Console::<Fake>::sent;
-    let _: fn(&mut Cx<'_, Fake>, Ref<Space<Fake>>) -> _ = exec::<Fake>;
     let _: fn(&mut Kinds<Fake>, &mut At<'_, Top>) -> _ = |kinds, at| kinds.add(at, Toy::new(|| {}));
     let _: fn(&Pool<Console<Fake>>, &mut AllIdle<'_, Fake>) -> _ = show_all;
     let _: fn(&Stream<Fake>, &mut Cx<'_, Fake>, UserRange, Alert, Ticks) -> _ = sys_read::<Fake>;
@@ -253,6 +244,8 @@ fn shared_objects_can_be_shared() {
     fn shared<T: Send + Sync>() {}
     shared::<Kernel<Fake>>();
     shared::<Process<Fake>>();
+    shared::<Ref<Container<Fake>>>();
+    shared::<Forked<Fake>>();
     shared::<Ref<Thread<Fake>>>();
     shared::<Ref<Stream<Fake>>>();
     shared::<Ref<Space<Fake>>>();

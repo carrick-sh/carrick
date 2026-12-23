@@ -11,8 +11,9 @@ carrick_wire::mistakes! {
     /// A stack that grows too long goes on in one of the program's own parts.
     NoHoleBelow => ["carrick-ladder a_stack_ends_at_a_hole" says "no hole below"];
     /// `write` looks for a buffer before it looks at the descriptor.
-    AddressBeforeDescriptor => ["carrick-ladder a_call_with_two_mistakes_hears_of_the_first"
-        says "carrick's answers to"];
+    AddressBeforeDescriptor => [
+        "carrick-ladder a_call_with_two_mistakes_hears_of_the_first" says "carrick's answers to",
+        "carrick-ladder every_listed_program_ran" says "not as on Linux"];
     /// `write` hands on the bytes before a hole, and says how many there were.
     HalfAPieceGoes => ["carrick-ladder a_write_stops_at_a_hole" says "carrick's answers to"];
     /// A program makes a call that we don't have, and nobody hears of that.

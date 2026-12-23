@@ -552,6 +552,10 @@ impl<S: Sys> Space<S> {
         }
     }
     /// A copy for a new process. Its page tables are empty.
+    ///
+    /// Both share each page from now on, so no CPU may still write to one through an old entry. The types can't
+    /// say that. So whoever writes this looks that the [`Shootdown`](crate::Shootdown) of each part is released
+    /// before the child gets a reference to a page of it.
     #[expect(clippy::todo, unused_variables, reason = "slice 2: fork")]
     pub fn duplicate(
         &self,
@@ -564,6 +568,10 @@ impl<S: Sys> Space<S> {
     ///
     /// For now every page is there from the start. But whoever maps over another mapping takes its pages out
     /// first, and holds the list until the new ones are there. So the list says what is true.
+    ///
+    /// Whoever repairs a shared page holds the list alone, from the last look at the page until its new entry is
+    /// there. In between every CPU has to flush, and nobody waits for that under a spinlock. So the list is all
+    /// that keeps a second thread from repairing the same page.
     pub fn resolve<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
@@ -593,6 +601,10 @@ impl<S: Sys> Space<S> {
 #[derive(Debug)]
 pub enum AccessError {
     Killed(Killed),
+    /// There is no memory for a page of *this* space. If a program needed the page, it ends. If the space is a
+    /// new one that nobody runs in yet, only its making fails. The type can't tell the two apart, so whoever
+    /// began the access does.
+    NoMemory,
     /// `done` bytes were copied before it.
     Fault {
         done: usize,
