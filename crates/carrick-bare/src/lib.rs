@@ -31,8 +31,13 @@ pub struct Shared {
     /// Why it failed, if it halts with anything else.
     pub words_len: AtomicU32,
     pub words: [AtomicU8; 500],
+    /// Where in RAM the trap stack is of a CPU that is about to crash, or 0. The CPU does that on this stack and
+    /// never comes back, so only the host can still measure it.
+    pub trap_stack: AtomicU64,
 }
-const _: () = assert!(size_of::<Shared>() == 8 + 64 + 4 * MAX_CPUS + 4 + 500);
+const _: () = assert!(size_of::<Shared>() == 8 + 64 + 4 * MAX_CPUS + 4 + 500 + 8);
+/// How long a CPU's trap stack is, in both CPU layers.
+pub const TRAP_STACK: usize = 8 << 10;
 // SAFETY: every field is an atomic, and the assertion above leaves no room for padding.
 unsafe impl Atomics for Shared {}
 impl Shared {
@@ -195,5 +200,13 @@ pub const TESTS: &[TestSpec] = &[
     TestSpec {
         name: "the_fault_path_answers_a_flush",
         rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
+        name: "a_leafs_own_stacks_are_measured",
+        rule: TestRule::Done(CountRule::EachCpu),
+    },
+    TestSpec {
+        name: "control_a_stack_too_full",
+        rule: TestRule::Fatal,
     },
 ];

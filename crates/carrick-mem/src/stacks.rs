@@ -1,6 +1,6 @@
 //! Kernel stacks. They are mapped once, and then used again and again.
 use crate::{NoMemory, Sys, frames::Run, free_list::FreeList};
-use carrick_arch::{Arch, KernelStack};
+use carrick_arch::{Arch, KernelStack, StackUse};
 use carrick_sync::{At, Drain, HeapL, Law, Level, Locked, MaySleep};
 use carrick_wire::{Count, must, wrong};
 
@@ -133,8 +133,6 @@ impl<S: Sys> Stacks<S> {
 }
 /// Before its first use, so that it shows how deep any later one went.
 fn fill(stack: &KernelStack) {
-    for i in (0..KernelStack::LEN).step_by(8) {
-        // SAFETY: it is mapped and the caller's, and nothing runs on it yet.
-        unsafe { stack.lowest().add(i).cast().write(KernelStack::UNUSED) }
-    }
+    // SAFETY: it is mapped and the caller's, and nothing runs on it yet.
+    unsafe { StackUse::start(stack.lowest(), KernelStack::LEN) }
 }
