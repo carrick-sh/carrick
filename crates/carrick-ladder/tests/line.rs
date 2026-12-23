@@ -9,7 +9,7 @@ use carrick_bare::build_kernel;
 use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
     programs::{TOY as PROGRAMS, TargetArch, committed_bytes},
-    toy::TOY,
+    toy::{AGAIN, TOY},
 };
 use carrick_machine::{CpuCount, GuestRam, HostFacts, KernelFile, RAM_BASE, Start};
 use carrick_wire::{Count, End, How, KERNEL_NEEDS, PersonalityName, bytes_of, index};
@@ -205,17 +205,26 @@ fn standard_error_is_a_stream_of_its_own() {
     })
 }
 
-/// Each call writes twice as much as the stream holds, so the writer has to wait for the host in between.
+/// Each of its 8 calls writes twice as much as the stream holds, so the program has to wait for the host in between,
+/// however fast that is.
 #[test]
 fn a_full_stream_makes_the_writer_wait() {
     alone(|| {
+        let switches = |program: &str, wanted: &[u8]| {
+            let machine = machine();
+            says(&machine, program, wanted);
+            let counts = stop(machine);
+            assert_eq!(left(&counts), NOTHING);
+            counts.kernel[Count::Switch as usize]
+        };
         let mut wanted = program("toy_pages").payload;
         wanted.resize(4096, 0);
         wanted.extend((0..512_u64).flat_map(|n| carrick_wire::bytes_of(&n).to_vec()));
         wanted.truncate(8177);
-        let machine = machine();
-        says(&machine, "toy_pages", &wanted.repeat(100));
-        assert_eq!(left(&stop(machine)), NOTHING);
+        let waits = switches("toy_pages", &wanted.repeat(8 * AGAIN));
+        let none = switches("toy_hello", b"hello from toy\n");
+        // Away from the program, and back to it.
+        assert!(waits >= none + 2 * 8, "it hardly waited: {waits}, {none}");
     })
 }
 /// Nobody wants the program's output any more. It hears of that, or it would go on for ever.
@@ -263,7 +272,7 @@ fn a_stop_beside_a_program_that_sleeps() {
         assert!(why.contains("`Stop` while programs run"), "{why}");
     })
 }
-/// Nobody wants the program's output, and it writes 100 times as much as a stream holds. It never hears of that,
+/// Nobody wants the program's output, and it writes 16 times as much as a stream holds. It never hears of that,
 /// and neither does the host.
 #[test]
 fn an_output_that_nobody_wants() {
