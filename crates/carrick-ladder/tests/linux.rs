@@ -588,6 +588,11 @@ mod on_carrick {
     }
     /// Whoever sends both to one place, such as a terminal or `2>&1`, reads them in the order of the calls. The program
     /// writes to one and then its answer to the other, 300 times.
+    ///
+    /// Two streams instead of one show here only by luck: in 100 runs, between none and 288 of the 300 answers came too
+    /// early. To make that certain, somebody would have to hold the first write until the second has gone. But with one
+    /// stream the second waits for the first, and nobody outside can see that it does. So the witness of
+    /// `OnePlaceTwoStreams` is `two_names_of_one_place_are_one_offer` in `carrick`, which counts the streams.
     #[test]
     fn stdout_and_stderr_keep_their_order() {
         const INSIDE: &str = "CARRICK_INSIDE";
