@@ -530,28 +530,39 @@ mod tests {
         });
     }
 
-    /// The kernel has sent 200 MiB, and the first of them is on its way. When the machine goes, nobody needs
-    /// the rest.
+    /// The kernel has sent 200 MiB, and the first of them is on its way. When the machine goes or breaks,
+    /// nobody needs the rest.
     #[test]
     fn a_flood_ends_with_the_machine() {
         alone(|| {
-            let machine = machine();
-            let program = machine.run(flood(200)).expect("it was launched");
-            let copying = lock(&program.output[0].kept);
-            let _next = machine.run(nothing()).expect("it was launched");
-            while Arc::strong_count(&program.output[0]) == 1 {
-                thread::yield_now();
+            for breaks in [false, true] {
+                let machine = machine();
+                let program = machine.run(flood(200)).expect("it was launched");
+                let copying = lock(&program.output[0].kept);
+                let _next = machine.run(nothing()).expect("it was launched");
+                while Arc::strong_count(&program.output[0]) == 1 {
+                    thread::yield_now();
+                }
+                // A drop waits for the CPUs, and one of them waits for us.
+                let gone = thread::spawn(move || {
+                    if breaks {
+                        machine.0.link.fail("it broke".into());
+                        return Some(machine);
+                    }
+                    drop(machine);
+                    None
+                });
+                while !program.board.is_ending() {
+                    thread::yield_now();
+                }
+                drop(copying);
+                program.wait().expect_err("there is no machine any more");
+                let kept = lock(&program.output[0].kept);
+                let more = kept.bytes.len() - MOST_BYTES as usize;
+                assert_eq!(more, 0, "so many bytes came after the end");
+                assert!(!kept.cut);
+                drop(gone.join().expect("it stops"));
             }
-            let gone = thread::spawn(move || drop(machine));
-            while !program.board.is_stopping() {
-                thread::yield_now();
-            }
-            drop(copying);
-            gone.join().expect("it stops");
-            let kept = lock(&program.output[0].kept);
-            let more = kept.bytes.len() - MOST_BYTES as usize;
-            assert_eq!(more, 0, "so many bytes came after the end");
-            assert!(!kept.cut);
         });
     }
 
