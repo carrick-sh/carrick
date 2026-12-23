@@ -1,7 +1,8 @@
 //! What can go wrong in this crate, and who notices.
 carrick_wire::mistakes! {
-    /// A thread is ready and a CPU sleeps, and nobody tells it. Only the runner can notice, by its limit.
-    QueueDoesntWake => ["carrick-ladder two_threads_pass_a_token" says "on 2 CPUs: stuck: "];
+    /// A thread is ready and a CPU sleeps, and nobody tells it.
+    QueueDoesntWake => ["carrick-ladder two_threads_pass_a_token"
+        says "one waits, and no CPU takes the other"];
     /// A CPU finds nothing to run and goes to sleep, though a thread has come meanwhile.
     SleepsBesideAThread => ["carrick-kernel sched::tests::no_cpu_sleeps_beside_a_thread"
         says "a CPU sleeps beside a thread"];
@@ -46,11 +47,12 @@ carrick_wire::mistakes! {
     NewProgramSeesOldVectors => ["carrick-ladder a_program_keeps_its_registers"
         says "left: End { how: Exited, code: 3 }"];
     /// Nobody hears of a program's fault, and it's back at the same instruction for ever.
-    FaultEndsNobody => ["carrick-ladder a_fault_ends_only_its_program" says "on 2 CPUs: stuck: "];
+    FaultEndsNobody => ["carrick-ladder a_fault_ends_only_its_program"
+        says "a program computes that should have ended"];
     /// A thread waits for a time, and a program has taken its CPU. The alarm rings, and nobody looks why.
     ProgramHidesTheClock => [
         "carrick-ladder a_deadline_passes_while_a_program_runs"
-            says "on 2 CPUs: stuck: ",
+            says "whoever is to end it still sleeps",
         "carrick-ladder a_call_sets_a_time"
             says "nobody has heard it: 1"];
     /// Somebody waits for an earlier time than the CPU's alarm, and the CPU goes back to its program.
@@ -62,15 +64,16 @@ carrick_wire::mistakes! {
     CallsErrandsWait => ["carrick-ladder a_call_sets_a_time" says "nobody has heard it: 0"];
     /// The alarm has rung too early, and its CPU thinks that it is still set.
     RungAlarmStaysSet => ["carrick-ladder a_deadline_passes_while_a_program_runs"
-        says "on 2 CPUs: stuck: "];
+        says "whoever is to end it still sleeps"];
     /// A process is killed, and its thread never hears of it.
     KillTellsNobody => ["carrick-ladder a_kill_ends_a_program"
         says "every thread sleeps, and the row isn't over"];
     /// A thread is told something while its program computes, and nobody interrupts its CPU.
-    NudgeWakesNobody => ["carrick-ladder a_kill_ends_a_program" says "on 2 CPUs: stuck: "];
+    NudgeWakesNobody => ["carrick-ladder a_kill_ends_a_program"
+        says "a program computes that should have ended"];
     /// A thread has slept and goes on at another CPU, and nobody hears of it. Its next alert goes to the old one.
     OnlyItsFirstCpuIsKnown => ["carrick-ladder a_kill_finds_a_program_at_its_new_cpu"
-        says "on 2 CPUs: stuck: "];
+        says "a program computes that should have ended"];
     /// A thread looks whether it has been killed, and only then does what its call has left to do.
     LooksBeforeItDrains => ["carrick-ladder a_call_ends_its_own_program"
         says "a killed program goes on"];
