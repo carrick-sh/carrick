@@ -20,6 +20,10 @@ pub struct SlotId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamId(pub u32);
 
+/// The most bytes that one request may name, so whatever the host does for it is soon done. A longer one is
+/// malformed.
+pub const MOST_BYTES: u32 = 1 << 20;
+
 /// Guest memory that the host may touch until it answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
@@ -33,8 +37,9 @@ pub struct Span {
 pub enum Request {
     /// Gives the host's stream this id.
     Open { stream: StreamId, offer: Offer },
-    /// The host forgets the id. It answers everything else that is out for this stream first, each
-    /// with what had moved.
+    /// The host forgets the id. It answers everything else that it has taken for this stream first, each with
+    /// what had moved. If something is still in another CPU's outbox, the host may see it too late, and then
+    /// that stream isn't open.
     Close { stream: StreamId },
     /// Answered when there are bytes, and `count` is how many came. A `count` of 0 without an error is
     /// the end of the stream.
@@ -100,12 +105,17 @@ impl Request {
         let [first, news @ ..] = words.args;
         let [[at, len], ..] = words.data;
         // Nobody asks to open nothing, or to move no bytes.
+        let most = if crate::wrong!(AnyLengthPasses) {
+            u32::MAX
+        } else {
+            MOST_BYTES
+        };
         let offer = Some(Offer(low_half(first))).filter(|offer| *offer != Offer::NONE);
         let span = Some(Span {
             at: Gpa(at),
             len: low_half(len),
         })
-        .filter(|span| span.len != 0);
+        .filter(|span| (1..=most).contains(&span.len));
         Some(match words.op {
             OPEN => Request::Open {
                 stream,
@@ -214,6 +224,7 @@ impl Slot {
         let count = self.count.load(Relaxed);
         let error = match self.error.load(Relaxed) {
             0 => None,
+            why if crate::wrong!(UnknownErrorPasses) => HostError::numbered(why),
             why => Some(HostError::numbered(why).ok_or(BadSlot)?),
         };
         Ok(Reply { count, error })
@@ -236,6 +247,8 @@ pub struct CpuRings {
 // SAFETY: every field is an atomic, down to the last one, and the assertions below leave no room for
 // padding.
 unsafe impl Atomics for SlotTable {}
+// SAFETY: as above.
+unsafe impl Atomics for Slot {}
 const _: () = {
     laid_out(size_of::<Slot>() == 128);
     laid_out(offset_of!(Slot, op) == 0 && offset_of!(Slot, stream) == 4);

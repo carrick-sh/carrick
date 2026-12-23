@@ -341,6 +341,16 @@ pub type S = core::sync::atomic::AtomicPtr<u8>; //~ disallowed_types
 pub type T = core::sync::atomic::AtomicI8; //~ disallowed_types
 pub type U = core::sync::atomic::AtomicI16; //~ disallowed_types
 
+// ---- a library in somebody else's process -------------------------------------------------------
+
+pub fn ends_the_process() {
+    std::process::exit(1) //~ exit
+}
+pub fn writes_where_nobody_asked() {
+    std::println!("1"); //~ print_stdout
+    std::eprintln!("1"); //~ print_stderr
+}
+
 // ---- tests that don't run -----------------------------------------------------------------------
 
 #[test]
