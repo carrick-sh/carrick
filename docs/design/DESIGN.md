@@ -405,7 +405,7 @@ impl<S: Sys> Space<S> {
     pub fn map(&self, at: &mut At<Top>, me: &Current<S>, m: NewMapping<S>) -> Result<UserVa, MapError>;  // if one of the three fails, nothing has changed
     pub fn unmap(&self, at: &mut At<Top>, me: &Current<S>, range: VaRange) -> Result<(), MapError>;
     pub fn protect(&self, at: &mut At<Top>, me: &Current<S>, range: VaRange, to: Option<Rights>) -> Result<(), MapError>;
-    pub fn duplicate(&self, at: &mut At<Top>, me: &Current<S>) -> Result<Ref<Space<S>>, NoFork>;  // child tables empty. If it fails, nothing has changed
+    pub fn duplicate(&self, at: &mut At<Top>, me: &Current<S>) -> Result<Ref<Space<S>>, NoFork>;  // child tables empty. If it fails, no program sees a difference
     pub fn resolve<H: MayWaitForever>(&self, at: &mut At<H>, me: &Current<S>, va: UserVa, k: Access) -> Result<(), AccessError>;
 }
 /// The only way kernel code touches user memory.
@@ -588,6 +588,7 @@ impl Machine {  // also builder: cpus, memory limit, backend, kick signal, clock
     pub fn new(system: System, within: Duration) -> Result<Machine, Error>;  // a kernel file; its note lists its personalities
     pub fn run(&self, what: impl Into<LaunchSpec>) -> Result<Running, Error>;  // returns before the program has loaded
     pub fn shutdown(self, grace: Duration) -> Result<(), ShutdownError>;  // joins every thread
+    pub fn give_up(&self) -> Error;  // ends a machine that no longer answers. Never by itself, after some time
 }
 impl Running {  // also exec, signal, resize, stop, publish
     pub fn loaded(&self) -> Result<(), Error>;  pub fn wait(&self) -> Result<End, Error>;  pub fn kill(&self) -> Result<(), Error>;
@@ -597,7 +598,11 @@ pub trait Net: Send + Sync + 'static { fn connect(&self, to: SocketAddr) -> Resu
 
 **What an embedder can count on.** Its handlers, signal masks, limits, working directory, environment and lent descriptors stay as they were, and nothing is printed. A descriptor we made is non-blocking and belongs to one reactor thread. A descriptor we were lent never changes, so it gets a thread of its own, which may block in it. If that thread can't finish, `shutdown` says which stream it is stuck on.
 
-`run` returns a handle at once, so a slow load can be killed. Exit and "all output delivered" are two events: `wait` needs both for inherited or captured output, and only the exit for a pipe that the caller reads. The library installs no signal handler and keeps no global state.
+Its handlers run on its own threads. Those that we start hear no signals, nor does the one that Apple's library starts for a machine: it takes over what is blocked where the machine is made (seen on an M4, #4559).
+
+*One thing differs on a Mac.* There `SIGPIPE` goes to the whole process and not to the thread that writes, and so does `SIGXFSZ`. Our own pipes have a flag against it. The flag belongs to the open file, so on a lent one everybody who shares it would have it too, and it would stay if our process were killed. So if nobody reads a lent stream any more, the embedder's process hears of it as after a write of its own, and `Stdio::Inherit` says so. Whoever doesn't want that ignores the signal, or takes a pipe.
+
+`run` returns a handle at once, so a slow load can be killed. Exit and "all output delivered" are two events, and `wait` needs both. For a pipe, delivered means that the bytes are in it, not that somebody has read them. So whoever waits before they read may wait for ever if the program says more than the pipe holds, as with any child process. After a `kill`, and once the machine is to stop, nobody waits for a reader any more: what doesn't fit is lost, and `Kept::cut` says so. The library installs no signal handler and keeps no global state.
 
 ### 4.10 Live folders (slice 9)
 
@@ -784,7 +789,7 @@ The counts beyond slice 1 are my predictions. The builder who first measures one
 **Slice 2. Children.**
 - *The plan* is `SLICE2.md`.
 - *Built:* faults, copy-on-write, `duplicate`, fork's commit, `execve` of a program that came with the launch (`narrow`, `commit_space`, `reopen`), families, `wait4`, pipes, collections that can fail, address-space rollover, "not yet" injection.
-- *A refusal can be out of date.* As soon as two threads share a space, one can touch a page that the other has just mapped, and an Arm CPU without FEAT_ETS2 (`ID_AA64MMFR1_EL1.ETS` below 2) may refuse it (D4.3). So if the mapping allows the access and the entry is there, `resolve` changes nothing and returns `Ok`, and the program tries again. The refusal took the CPU into the kernel, so its next look finds the entry. Sources: arXiv 2203.00642, which quotes the Arm manual's D5.2.5, and arXiv 2412.15140. **The kernel's own copy has no such entry between:** it takes the layout lock and goes on at once, so the CPU may still go by what it saw before. So `resolve` has a barrier there, `publish_entries`, when another CPU has already repaired the page. No real CPU has shown this. It comes from reading (#4530), and the fake CPU does it on purpose (`ACopyGoesOnWithoutABarrier`).
+- *A refusal can be out of date.* As soon as two threads share a space, one can touch a page that the other has just mapped, and an Arm CPU without FEAT_ETS2 (`ID_AA64MMFR1_EL1.ETS` below 2) may refuse it (D4.3). So if the mapping allows the access and the entry is there, `resolve` changes nothing and returns `Ok`, and the program tries again. The refusal took the CPU into the kernel, so its next look finds the entry. Sources: the Arm manual (DDI 0487N.a, D8.2.6.1, R_NNFPF) promises the order only with FEAT_ETS2; arXiv 2203.00642 and arXiv 2412.15140. **The kernel's own copy has no such entry between:** it takes the layout lock and goes on at once, so the CPU may still go by what it saw before. So `resolve` has a barrier there, `publish_entries`, when another CPU has already repaired the page. No real CPU has shown this. It comes from reading (#4530), and the fake CPU does it on purpose (`ACopyGoesOnWithoutABarrier`).
 - *For ordinary static programs:* the x86-64 ones are position-independent (`static-pie`), so the loader picks their place. The first stack tells them where their program headers are (`AT_PHDR`, `AT_PHENT`, `AT_PHNUM`), or they crash before `main`. They have about 440 KB, so the control thread's buffer grows from 64 KiB to 2 MiB, the longest run of frames.
 - *Descriptor 0* is there and open: the null device, which slice 3 then also finds at `/dev/null`. Without it, Rust's start-up calls `open`, which is slice 3's.
 - *Process 1* is the program that was launched, in a container of its own, as with `docker run`. Orphans go to it. A signal from inside its container reaches it only if it has a handler, SIGKILL included, so in this slice none does (pid_namespaces(7)).

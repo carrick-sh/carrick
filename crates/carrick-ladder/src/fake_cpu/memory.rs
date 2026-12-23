@@ -17,7 +17,7 @@
 //!
 //! For all that there's a copy of the tables beside RAM, which has what a CPU finds. And a program runs what was
 //! in its frame when somebody last published that as code.
-use super::{FakeCpu, here, machine};
+use super::{here, machine, place};
 use carrick_arch::*;
 use carrick_machine::GuestRam;
 use carrick_wire::{Racy, check, index, wrong};
@@ -157,7 +157,7 @@ impl Spaces {
 /// Where a table is.
 fn in_ram(table: Frame) -> &'static [AtomicU64; ENTRIES] {
     // SAFETY: a whole frame, there for ever, and all uses of an entry are atomic.
-    unsafe { FakeCpu::window(table).cast().as_ref() }
+    unsafe { place(table).cast().as_ref() }
 }
 /// Where its copy is.
 fn as_found(table: Frame) -> &'static [AtomicU64; ENTRIES] {
@@ -166,7 +166,7 @@ fn as_found(table: Frame) -> &'static [AtomicU64; ENTRIES] {
 }
 /// `frame`'s place in what is as long as RAM.
 fn beside(area: &GuestRam, frame: Frame) -> NonNull<u8> {
-    let at = FakeCpu::window(frame).addr().get() - machine().ram().mapping().0.addr().get();
+    let at = place(frame).addr().get() - machine().ram().mapping().0.addr().get();
     // SAFETY: as long as RAM, where the frame is.
     unsafe { area.mapping().0.add(at) }
 }
@@ -310,7 +310,7 @@ pub(super) fn reach<R>(
     let start = if access == Access::Execute && !wrong!(NewCodeRunsAtOnce) {
         beside(machine.code(), frame)
     } else {
-        FakeCpu::window(frame)
+        place(frame)
     };
     let _until_the_end = (!wrong!(ThePageIsLetGoTooEarly)).then_some(user);
     if machine.dawdles.load(Relaxed) {
@@ -447,7 +447,7 @@ pub(super) fn barrier() {
 pub(super) fn publish_code(frame: Frame) {
     // SAFETY: a whole frame each, there for ever, and nobody has a reference to plain bytes in them.
     let page = |at| unsafe { Racy::new(at, PAGE) };
-    page(FakeCpu::window(frame)).move_to(&page(beside(machine().code(), frame)))
+    page(place(frame)).move_to(&page(beside(machine().code(), frame)))
 }
 /// # Safety
 /// As [`Arch::write_user`].

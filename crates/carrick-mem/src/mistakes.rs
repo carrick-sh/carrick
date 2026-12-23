@@ -96,6 +96,8 @@ carrick_wire::mistakes! {
         says "one of them sees what the other wrote"];
     /// The last one that has a page copies it, for nobody.
     LastHolderCopies => ["carrick-ladder rows::the_last_one_keeps_the_page" says "it was the last one's"];
+    /// Whoever writes to a shared page gets only a part of it.
+    ACopyIsHalfAPage => ["carrick-ladder rows::both_write_and_neither_sees_it" says "bytes of page 0 got lost"];
     /// Whoever keeps its page may write to it again, and the CPUs aren't told.
     RaisedRightDoesntFlush => ["carrick-ladder rows::the_last_one_keeps_the_page"
         says "a fault that never ends"];
@@ -105,6 +107,9 @@ carrick_wire::mistakes! {
     /// The same for a mapping that had no rights at all.
     ShowOpensSharedPages => ["carrick-ladder rows::a_right_never_opens_a_shared_page"
         says "a right opened somebody else's page"];
+    /// A mapping gets rights in a child that has no page tables there yet, and the kernel counts on them.
+    AMappingHasItsTables => ["carrick-ladder rows::a_child_opens_what_it_never_touched"
+        says "every table was made"];
     /// Each part of a mapping that was cut gets a copy of all its pages.
     ForkCopiesASetTwice => ["carrick-ladder rows::a_cut_mapping_forks_its_pages_once"
         says "frames for a set in three parts"];
@@ -113,6 +118,8 @@ carrick_wire::mistakes! {
     /// Nobody may write to any page any more, and only then there is no memory for the new space.
     ForkLowersFirst => ["carrick-ladder a_fork_without_memory_leaves_the_parent"
         says "the parent lost a right"];
+    /// Somebody is killed while it forks, and goes on to the last page.
+    AForkIsDeaf => ["carrick-ladder a_kill_ends_a_fork_within_a_turn" says "a fork went on"];
     /// The old page's entry has gone, and only then there is no memory for the new page.
     BreakTakesOutFirst => ["carrick-ladder a_repair_without_memory_changes_nothing" says "a page went"];
     /// The CPUs still have the old code of the frame that a copied page gets.
@@ -121,6 +128,9 @@ carrick_wire::mistakes! {
     /// No CPU hears that it may not write any more, because the page has two owners now.
     ForkDoesntFlush => ["carrick-ladder rows::a_fork_beside_a_writer"
         says "the child sees what came after the fork"];
+    /// Two threads fork at once. The second finds nothing to flush, and doesn't wait until the first has.
+    ForksGoTogether => ["carrick-ladder rows::two_forks_of_one_space"
+        says "a thread writes to a page that its child has"];
     /// Whoever repairs a page only keeps the mappings from changing, and not the other repairs.
     BreaksBesideAnother => ["carrick-ladder rows::two_cpus_break_one_page"
         says "copies of one page"];

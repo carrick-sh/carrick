@@ -165,6 +165,10 @@ fn a_right_never_opens_a_shared_page() {
     passes("a_right_never_opens_a_shared_page", 5_000);
 }
 #[test]
+fn a_child_opens_what_it_never_touched() {
+    passes("a_child_opens_what_it_never_touched", 2_000);
+}
+#[test]
 fn a_cut_mapping_forks_its_pages_once() {
     passes("a_cut_mapping_forks_its_pages_once", 1_000);
 }
@@ -183,6 +187,10 @@ fn a_status_goes_into_a_shared_page() {
 #[test]
 fn a_fork_beside_a_writer() {
     passes("a_fork_beside_a_writer", 5_000);
+}
+#[test]
+fn two_forks_of_one_space() {
+    passes("two_forks_of_one_space", 5_000);
 }
 #[test]
 fn two_cpus_break_one_page() {
