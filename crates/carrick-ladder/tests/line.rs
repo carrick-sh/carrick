@@ -329,6 +329,8 @@ fn a_kill_ends_the_grace() {
     alone(|| {
         let machine = machine();
         let running = machine.run(program("toy_token")).expect("a launch");
+        // Or the kill may come first on a busy machine, and then it never started.
+        running.loaded().expect("it has loaded");
         let other = machine.clone();
         let stops = thread::spawn(|| machine.shutdown_counted(LIMIT * 100));
         // The kernel never sees this one, but the machine says when it takes no more.
