@@ -7,7 +7,7 @@
 use carrick::{Counts, Machine, Output, Running, System};
 use carrick_arch::PAGE;
 use carrick_bare::build_kernel;
-use carrick_elf::{FileHeader, Segment, SegmentKind};
+use carrick_elf::{Elf, FileHeader, Segment, SegmentKind};
 use carrick_ladder::{
     native::{NativeRecord, RecordStatus, compare_run, sha256_hex},
     programs::{self, LINUX, Spec},
@@ -26,6 +26,12 @@ use std::{
 
 /// It checks its own laws, and has the toy beside Linux.
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
+
+const OURS: carrick_elf::Machine = if cfg!(target_arch = "x86_64") {
+    carrick_elf::Machine::X86_64
+} else {
+    carrick_elf::Machine::AARCH64
+};
 
 /// Far longer than any test takes.
 const LIMIT: Duration = Duration::from_secs(120);
@@ -162,6 +168,15 @@ fn says_hello(machine: &Machine) {
     assert_eq!(output.stderr.bytes, b"hello stderr\n");
     assert_eq!(output.end.code, 7);
 }
+/// How many parts this program has in memory.
+fn parts(program: &str) -> u64 {
+    let spec = programs::all().find(|spec| spec.name == program);
+    let host = programs::TargetArch::host().expect("one of our two CPUs");
+    let file = programs::committed_bytes(spec.expect("one of ours"), host).expect("its file");
+    let elf = Elf::parse(&file, OURS).expect("a program");
+    let parts = elf.segments().filter(|part| part.kind == SegmentKind::LOAD);
+    parts.count() as u64
+}
 /// A machine's whole life with this one program in it, which ends well.
 fn life(cpus: u32, program: &str, args: &[&str]) -> Counts {
     let machine = machine(cpus);
@@ -201,9 +216,14 @@ fn a_call_that_does_nothing_costs_nothing() {
             assert_eq!(more, all, "{what:?}");
             calls.kernel[what as usize] -= all;
         }
-        // The other one is a bigger program.
+        // The other one is a bigger program. Each of its parts is an object, and it has more frames.
+        for what in [Count::ObjectMade, Count::ObjectEnded] {
+            calls.kernel[what as usize] += parts("asks") - parts("calls")
+        }
         for what in [Count::FrameOut, Count::FrameBack] {
-            calls.kernel[what as usize] = count(&nothing, what)
+            let its = count(&nothing, what);
+            assert!(count(&calls, what) <= its, "{what:?}: {calls:?}");
+            calls.kernel[what as usize] = its
         }
         assert_eq!(calls.kernel, nothing.kernel);
         let trips = |counts: &Counts| (counts.doorbells, counts.stops);
