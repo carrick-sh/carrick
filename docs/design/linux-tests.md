@@ -10,12 +10,12 @@ The old carrick has 564 small programs in `conformance-probes/`. Each tries one 
 |---|---|---:|
 | **2** | Children: a program forks, and waits for its children. Memory, pipes | 40 |
 | **3** | Programs from an image: `execve`, and files that nobody can change | 25 |
-| **4** | Threads, futexes and clocks | 37 |
+| **4** | Threads, futexes and clocks | 36 |
 | **5** | Signals, job control, timers, `poll` and `epoll` | 118 |
 | **6** | Files that a program can change | 109 |
 | **7** | Terminals, Unix sockets, and installing packages | 63 |
 | **8** | The network | 30 |
-| **later** | Nothing that a slice brings is enough | 142 |
+| **later** | Nothing that a slice brings is enough | 143 |
 
 Slice 1 only writes and exits, and every one of these programs does more than that before its `main` begins.
 
@@ -46,9 +46,9 @@ cargo run -p carrick-ladder --bin sort_probes -- --compare-with origin/main
 
 `accessx`, `closedstdio`, `devnullseek`, `dirfdnotdir`, `etchostnamefile`, `execfatalstatus`, `execvenonutf8`, `forkserial`, `hugepage`, `linuxsysinfo`, `mapfixed`, `mapfixedfork`, `mmaptrimprotect`, `mmapv8align` (arm64 only, change it first), `mremapgrow`, `openempty`, `prctldumpable`, `probeinit`, `recursionguard`, `rlimitasdata`, `rlimitnofile`, `rosharedbus`, `selfhostnameresolve`
 
-## Programs that slice 4 must pass (37)
+## Programs that slice 4 must pass (36)
 
-`altstacktid`, `clockgetres`, `clocknanosleepcpu`, `clone3args`, `clonebasic`, `clonefsumask`, `execpipe`, `exitgroupmainthreads`, `exitgroupthreads`, `forkcowwaitoutput`, `forkexecpthread`, `forkfpreclaim`, `forkstackstorm`, `futexdeadline`, `futexextra`, `futexpilock`, `futexprivatewakeexact`, `futexrealtime`, `futexrequeue`, `futexwakeexact`, `manythreads`, `mtidlesleep` (change it first), `pidnsinitreap`, `pidnsorphanreap`, `procladder_mixed`, `reparenttoinit`, `schedaffinitysibling`, `schedaffinitythreads`, `sharedanonfutexfork`, `stackgrowmain`, `threadbarrier`, `threadrecycle`, `threadspawn`, `tlsswitch` (arm64 only, change it first), `vforkexecthread`, `vforkvmshare`, `waitidcputime`
+`altstacktid`, `clockgetres`, `clocknanosleepcpu`, `clone3args`, `clonebasic`, `clonefsumask`, `execpipe`, `exitgroupmainthreads`, `exitgroupthreads`, `forkcowwaitoutput`, `forkexecpthread`, `forkfpreclaim`, `forkstackstorm`, `futexdeadline`, `futexextra`, `futexprivatewakeexact`, `futexrealtime`, `futexrequeue`, `futexwakeexact`, `manythreads`, `mtidlesleep` (change it first), `pidnsinitreap`, `pidnsorphanreap`, `procladder_mixed`, `reparenttoinit`, `schedaffinitysibling`, `schedaffinitythreads`, `sharedanonfutexfork`, `stackgrowmain`, `threadbarrier`, `threadrecycle`, `threadspawn`, `tlsswitch` (arm64 only, change it first), `vforkexecthread`, `vforkvmshare`, `waitidcputime`
 
 ## Programs that slice 5 must pass (118)
 
@@ -306,7 +306,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `futexforkrequeue` | 5 | `clock_gettime`, `clock_nanosleep`, `close`, `fork`, `futex`, `pipe`, `read`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `futexforkwakegroups` | 5 | `clock_gettime`, `clock_nanosleep`, `clone`, `close`, `fcntl`, `fork`, `fstat`, `futex`, `getdents64`, `getpid`, `open`, `read`, `wait4` | `/proc/<pid>/stat`, `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat` | yes, exit [0] | — | multi-thread | keep | — |
 | `futexghost` | 6 | `close`, `fork`, `ftruncate`, `futex`, `mkdir`, `open`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
-| `futexpilock` | 4 | `futex`, `gettid` | — | yes, exit [0] | — | — | keep | — |
+| `futexpilock` | later | `futex`, `gettid` | — | yes, exit [0] | — | — | keep | Locks with FUTEX_LOCK_PI, FUTEX_TRYLOCK_PI and FUTEX_UNLOCK_PI. core.md refuses priority-inheritance futexes until after the first proof, so no slice brings them. The tool can't tell, because it doesn't look at which operation a futex call asks for. |
 | `futexpingpong` | 6 | `fork`, `ftruncate`, `futex`, `mkdir`, `open`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `futexprivatewakeexact` | 4 | `clock_gettime`, `clock_nanosleep`, `clone`, `futex`, `gettid` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `futexrealtime` | 4 | `clock_gettime`, `futex` | — | yes, exit [0] | yes, exit [0] | dynamic libc (vDSO) | keep | — |

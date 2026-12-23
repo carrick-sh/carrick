@@ -188,6 +188,10 @@
     ],
     "note": "Arm64 code read: raw clone (SIGCHLD, svc #0), pipe, write, read, wait4 checking V0/V20 across fork (slice 2); build fails on x86-64."
   },
+  "futexpilock": {
+    "slice": "later",
+    "note": "Locks with FUTEX_LOCK_PI, FUTEX_TRYLOCK_PI and FUTEX_UNLOCK_PI. core.md refuses priority-inheritance futexes until after the first proof, so no slice brings them. The tool can't tell, because it doesn't look at which operation a futex call asks for."
+  },
   "getrandomvdso": {
     "slice": "later",
     "note": "No slice in DESIGN.md 7 builds a vDSO; on x86-64 looks for an arm64 name and reports absent."
