@@ -1,0 +1,666 @@
+//! Stage-1 page translations for a soft engine that serves guest physical
+//! accesses through its memory provider. A hit grants no host pointer or
+//! backing lifetime. The provider still checks and serves the physical access.
+
+use alloc::{boxed::Box, vec};
+use carrick_guest_arch::{Gpa, GuestVa};
+use carrick_mmu_core::stage1::LeafAccess;
+
+use crate::domains::{PAGE_BASE_MASK_4K, PAGE_OFFSET_MASK_4K};
+use crate::tlb::{SOFT_TLB_ENTRIES, SoftTlb, VaMatch};
+
+#[derive(Clone, Copy)]
+struct Entry<Mode, Attr> {
+    guest_page: GuestVa,
+    physical_page: Gpa,
+    mode: Mode,
+    attr: Attr,
+    leaf_shift: u8,
+    global: bool,
+}
+
+type BankEntries<Mode, Attr> = Box<[Option<Entry<Mode, Attr>>]>;
+
+struct RegimeBank<Regime, Mode, Attr> {
+    regime: Option<Regime>,
+    last_used: u64,
+    large_page_entries: u32,
+    entries: Option<BankEntries<Mode, Attr>>,
+}
+
+impl<Regime, Mode: Copy, Attr: Copy> RegimeBank<Regime, Mode, Attr> {
+    const fn empty() -> Self {
+        Self {
+            regime: None,
+            last_used: 0,
+            large_page_entries: 0,
+            entries: None,
+        }
+    }
+
+    fn clear_entries(&mut self) {
+        if let Some(entries) = &mut self.entries {
+            entries.fill(None);
+        }
+        self.large_page_entries = 0;
+    }
+
+    fn clear_all(&mut self) {
+        self.regime = None;
+        self.last_used = 0;
+        self.clear_entries();
+    }
+}
+
+/// Direct-mapped stage-1 physical translation cache supporting `SLOTS`
+/// concurrently pooled translation regimes (ASIDs/PCIDs) with LRU eviction,
+/// narrow VA/ASID invalidation, global (`nG == 0`) tracking, and large-page
+/// (`2 MiB` / `1 GiB`) subpage eviction (#4036, #4038).
+///
+/// Separate access planes ensure a successful read cannot authorize a write
+/// or a fetch. Each entry can carry an ISA-specific attribute `Attr` (such as
+/// stage-1 memory type for unaligned/DC ZVA checks).
+///
+/// Fields are private so external code cannot forge cached translations or
+/// memory attributes:
+///
+/// ```compile_fail,E0451
+/// use carrick_softmmu::physical_tlb::PhysicalTlb;
+///
+/// let _ = PhysicalTlb::<u64, u8, bool> {
+///     banks: [],
+///     active: None,
+///     lru_clock: 0,
+/// };
+/// ```
+pub struct PhysicalTlb<Regime, Mode, Attr = (), const SLOTS: usize = 1> {
+    banks: [RegimeBank<Regime, Mode, Attr>; SLOTS],
+    active: Option<usize>,
+    lru_clock: u64,
+}
+
+impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize> Default
+    for PhysicalTlb<Regime, Mode, Attr, SLOTS>
+{
+    fn default() -> Self {
+        const {
+            assert!(SLOTS >= 1 && SLOTS <= 16);
+        }
+        Self {
+            banks: core::array::from_fn(|_| RegimeBank::empty()),
+            active: None,
+            lru_clock: 0,
+        }
+    }
+}
+
+impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
+    PhysicalTlb<Regime, Mode, Attr, SLOTS>
+{
+    fn plane_index(access: LeafAccess) -> usize {
+        match access {
+            LeafAccess::Read => 0,
+            LeafAccess::Write => 1,
+            LeafAccess::Execute => 2,
+        }
+    }
+
+    fn index(va: GuestVa, access: LeafAccess) -> usize {
+        Self::plane_index(access) * SOFT_TLB_ENTRIES + SoftTlb::index_for(va)
+    }
+
+    fn next_lru_tick(&mut self) -> u64 {
+        if let Some(next) = self.lru_clock.checked_add(1) {
+            self.lru_clock = next;
+            return next;
+        }
+        let mut order = [0usize; SLOTS];
+        let mut count = 0usize;
+        for (idx, bank) in self.banks.iter().enumerate() {
+            if bank.regime.is_some() {
+                order[count] = idx;
+                count += 1;
+            }
+        }
+        order[..count].sort_unstable_by_key(|&i| self.banks[i].last_used);
+        for (rank, &idx) in order[..count].iter().enumerate() {
+            self.banks[idx].last_used = (rank as u64) + 1;
+        }
+        self.lru_clock = (count as u64) + 1;
+        self.lru_clock
+    }
+
+    /// Number of translation regimes currently resident in the pool.
+    #[must_use]
+    pub fn occupied_regimes(&self) -> usize {
+        self.banks.iter().filter(|b| b.regime.is_some()).count()
+    }
+
+    /// Global TLB invalidation across every pooled regime (`TLBI VMALLE1*`).
+    pub fn invalidate(&mut self) {
+        for bank in &mut self.banks {
+            bank.clear_all();
+        }
+        self.active = None;
+    }
+
+    fn select_bank(&mut self, regime: Regime) -> usize {
+        if let Some(active) = self.active
+            && self.banks[active].regime.as_ref() == Some(&regime)
+        {
+            let tick = self.next_lru_tick();
+            self.banks[active].last_used = tick;
+            return active;
+        }
+        if let Some(found) = self
+            .banks
+            .iter()
+            .position(|bank| bank.regime.as_ref() == Some(&regime))
+        {
+            let tick = self.next_lru_tick();
+            self.banks[found].last_used = tick;
+            self.active = Some(found);
+            return found;
+        }
+        let chosen = if let Some(free) = self.banks.iter().position(|bank| bank.regime.is_none()) {
+            free
+        } else {
+            self.banks
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, bank)| bank.last_used)
+                .map_or(0, |(idx, _)| idx)
+        };
+        let tick = self.next_lru_tick();
+        let bank = &mut self.banks[chosen];
+        bank.clear_entries();
+        bank.regime = Some(regime);
+        bank.last_used = tick;
+        self.active = Some(chosen);
+        chosen
+    }
+
+    /// Install or select `regime` and probe its page, permission mode,
+    /// attribute, and stage-1 leaf shift (`12`, `21`, or `30`).
+    pub fn probe_with_leaf(
+        &mut self,
+        regime: Regime,
+        va: GuestVa,
+        access: LeafAccess,
+        mode: Mode,
+    ) -> Option<(Gpa, Attr, u8)> {
+        let bank_idx = self.select_bank(regime);
+        let entries = self.banks[bank_idx].entries.as_deref()?;
+        let entry = entries[Self::index(va, access)]?;
+        let guest_page = GuestVa::new(va.raw() & PAGE_BASE_MASK_4K);
+        if entry.guest_page == guest_page && entry.mode == mode {
+            Some((
+                Gpa::new(entry.physical_page.raw() | (va.raw() & PAGE_OFFSET_MASK_4K)),
+                entry.attr,
+                entry.leaf_shift,
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Install or select `regime` and probe its page, permission mode, and attribute.
+    pub fn probe_with_attr(
+        &mut self,
+        regime: Regime,
+        va: GuestVa,
+        access: LeafAccess,
+        mode: Mode,
+    ) -> Option<(Gpa, Attr)> {
+        self.probe_with_leaf(regime, va, access, mode)
+            .map(|(gpa, attr, _)| (gpa, attr))
+    }
+
+    /// Install or select `regime` and probe its page and permission mode.
+    pub fn probe(
+        &mut self,
+        regime: Regime,
+        va: GuestVa,
+        access: LeafAccess,
+        mode: Mode,
+    ) -> Option<Gpa> {
+        self.probe_with_leaf(regime, va, access, mode)
+            .map(|(gpa, _, _)| gpa)
+    }
+
+    /// Fill the active regime installed by the preceding probe with full leaf
+    /// metadata (`attr`, `leaf_shift` in `{12, 21, 30}`, `global` = `nG == 0`).
+    ///
+    /// Validate-then-mutate: returns `false` without mutating state if no
+    /// regime is active, `leaf_shift` is invalid, or `va`/`output` page offsets
+    /// disagree.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_with_leaf(
+        &mut self,
+        va: GuestVa,
+        access: LeafAccess,
+        mode: Mode,
+        output: Gpa,
+        attr: Attr,
+        leaf_shift: u8,
+        global: bool,
+    ) -> bool {
+        let Some(bank_idx) = self.active else {
+            return false;
+        };
+        if !matches!(leaf_shift, 12 | 21 | 30) {
+            return false;
+        }
+        if (va.raw() & PAGE_OFFSET_MASK_4K) != (output.raw() & PAGE_OFFSET_MASK_4K) {
+            return false;
+        }
+        let idx = Self::index(va, access);
+        let bank = &mut self.banks[bank_idx];
+        let entries = bank.entries.get_or_insert_with(|| {
+            vec![None; SOFT_TLB_ENTRIES * LeafAccess::ALL.len()].into_boxed_slice()
+        });
+        if let Some(prev) = entries[idx]
+            && prev.leaf_shift > 12
+        {
+            bank.large_page_entries = bank.large_page_entries.saturating_sub(1);
+        }
+        if leaf_shift > 12 {
+            bank.large_page_entries = bank.large_page_entries.saturating_add(1);
+        }
+        entries[idx] = Some(Entry {
+            guest_page: GuestVa::new(va.raw() & PAGE_BASE_MASK_4K),
+            physical_page: Gpa::new(output.raw() & PAGE_BASE_MASK_4K),
+            mode,
+            attr,
+            leaf_shift,
+            global,
+        });
+        true
+    }
+
+    /// Fill the regime installed by the preceding probe with an attribute and
+    /// default 4 KiB non-global metadata.
+    pub fn fill_with_attr(
+        &mut self,
+        va: GuestVa,
+        access: LeafAccess,
+        mode: Mode,
+        output: Gpa,
+        attr: Attr,
+    ) {
+        let ok = self.fill_with_leaf(va, access, mode, output, attr, 12, false);
+        debug_assert!(ok, "PhysicalTlb::fill_with_attr preconditions violated");
+    }
+
+    /// Fill the regime installed by the preceding probe, after its walk
+    /// succeeded for this permission mode and access plane.
+    pub fn fill(&mut self, va: GuestVa, access: LeafAccess, mode: Mode, output: Gpa)
+    where
+        Attr: Default,
+    {
+        self.fill_with_attr(va, access, mode, output, Attr::default());
+    }
+
+    /// Narrowly evict translations covering `va` across all pooled regimes
+    /// (`TLBI VAE1*`, `TLBI VAAE1*`, `TLBI VALE1*`, `TLBI VAALE1*`, #4036).
+    ///
+    /// Global (`global == true`, i.e., AArch64 `nG == 0`) entries covering
+    /// `va` are evicted in **every** pooled regime. Non-global entries covering
+    /// `va` are evicted in every regime for which `matches_non_global_regime`
+    /// returns `true`. All unrelated virtual addresses stay warm.
+    pub fn evict_va(
+        &mut self,
+        va: GuestVa,
+        match_kind: VaMatch,
+        mut matches_non_global_regime: impl FnMut(&Regime) -> bool,
+    ) -> usize {
+        let mut evicted = 0usize;
+        let slot_offset = SoftTlb::index_for(va);
+        for bank in &mut self.banks {
+            let Some(regime) = bank.regime.as_ref() else {
+                continue;
+            };
+            let regime_matches = matches_non_global_regime(regime);
+            let Some(entries) = bank.entries.as_deref_mut() else {
+                continue;
+            };
+            for plane in 0..LeafAccess::ALL.len() {
+                let idx = plane * SOFT_TLB_ENTRIES + slot_offset;
+                if let Some(entry) = entries[idx]
+                    && (entry.global || regime_matches)
+                    && match_kind.covers(entry.guest_page.raw(), va.raw(), 12)
+                {
+                    if entry.leaf_shift > 12 {
+                        bank.large_page_entries = bank.large_page_entries.saturating_sub(1);
+                    }
+                    entries[idx] = None;
+                    evicted += 1;
+                }
+            }
+            if bank.large_page_entries > 0 {
+                for slot in entries.iter_mut() {
+                    if let Some(entry) = *slot
+                        && entry.leaf_shift > 12
+                        && (entry.global || regime_matches)
+                        && match_kind.covers(entry.guest_page.raw(), va.raw(), entry.leaf_shift)
+                    {
+                        bank.large_page_entries = bank.large_page_entries.saturating_sub(1);
+                        *slot = None;
+                        evicted += 1;
+                    }
+                }
+            }
+        }
+        evicted
+    }
+
+    /// Evict all non-global (`global == false`) translations in every pooled
+    /// regime matching `matches_regime` (`TLBI ASIDE1*`, #4038), preserving
+    /// global (`nG == 0`) entries and all non-matching regimes.
+    pub fn evict_non_global_where(
+        &mut self,
+        mut matches_regime: impl FnMut(&Regime) -> bool,
+    ) -> usize {
+        let mut evicted = 0usize;
+        for bank in &mut self.banks {
+            let Some(regime) = bank.regime.as_ref() else {
+                continue;
+            };
+            if !matches_regime(regime) {
+                continue;
+            }
+            let Some(entries) = bank.entries.as_deref_mut() else {
+                continue;
+            };
+            for slot in entries.iter_mut() {
+                if let Some(entry) = *slot
+                    && !entry.global
+                {
+                    if entry.leaf_shift > 12 {
+                        bank.large_page_entries = bank.large_page_entries.saturating_sub(1);
+                    }
+                    *slot = None;
+                    evicted += 1;
+                }
+            }
+        }
+        evicted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_regime_physical_tlb_pools_asids_isolates_same_va_and_lru_evicts() {
+        let mut tlb: PhysicalTlb<u16, u8, u8, 4> = PhysicalTlb::default();
+        let shared_va = GuestVa::new(0x0000_0040_1234);
+
+        // Fill 4 distinct regimes mapping the exact same VA to 4 distinct GPAs.
+        for asid in 1u16..=4 {
+            assert_eq!(tlb.probe(asid, shared_va, LeafAccess::Read, 1), None);
+            let gpa = Gpa::new(u64::from(asid) * 0x10_0000 + 0x234);
+            assert!(tlb.fill_with_leaf(shared_va, LeafAccess::Read, 1, gpa, asid as u8, 12, false));
+        }
+        assert_eq!(tlb.occupied_regimes(), 4);
+
+        // All 4 regimes hit simultaneously with strict isolation.
+        for asid in [1u16, 2, 3, 4, 2, 1, 4, 3] {
+            let expected = (
+                Gpa::new(u64::from(asid) * 0x10_0000 + 0x234),
+                asid as u8,
+                12,
+            );
+            assert_eq!(
+                tlb.probe_with_leaf(asid, shared_va, LeafAccess::Read, 1),
+                Some(expected)
+            );
+        }
+
+        // Touch order ended with [2, 1, 4, 3] -> ASID 2 is LRU.
+        // Adding ASID 5 must evict ONLY ASID 2 while keeping 1, 4, 3 warm.
+        assert_eq!(tlb.probe(5, shared_va, LeafAccess::Read, 1), None);
+        assert!(tlb.fill_with_leaf(
+            shared_va,
+            LeafAccess::Read,
+            1,
+            Gpa::new(0x50_0234),
+            5,
+            12,
+            false
+        ));
+        assert_eq!(
+            tlb.probe(1, shared_va, LeafAccess::Read, 1),
+            Some(Gpa::new(0x10_0234))
+        );
+        assert_eq!(
+            tlb.probe(3, shared_va, LeafAccess::Read, 1),
+            Some(Gpa::new(0x30_0234))
+        );
+        assert_eq!(
+            tlb.probe(4, shared_va, LeafAccess::Read, 1),
+            Some(Gpa::new(0x40_0234))
+        );
+        assert_eq!(
+            tlb.probe(5, shared_va, LeafAccess::Read, 1),
+            Some(Gpa::new(0x50_0234))
+        );
+        assert_eq!(
+            tlb.probe(2, shared_va, LeafAccess::Read, 1),
+            None,
+            "LRU-evicted ASID 2 must miss"
+        );
+    }
+
+    #[test]
+    fn narrow_evict_va_handles_global_large_pages_and_low56_tbi_while_preserving_other_pages() {
+        let mut tlb: PhysicalTlb<u16, u8, (), 4> = PhysicalTlb::default();
+        let va_global = GuestVa::new(0xffff_8000_0001_0000);
+        let va_private = GuestVa::new(0x0000_0000_0002_0000);
+        let va_keep = GuestVa::new(0x0000_0000_0003_0000);
+        let va_2m_sub = GuestVa::new(0x0000_0000_0040_5000);
+        let va_2m_other_sub = GuestVa::new(0x0000_0000_005f_f000);
+        let va_tbi_tagged = GuestVa::new(0xab00_0000_0004_0000);
+
+        for asid in [1u16, 2] {
+            let _ = tlb.probe(asid, va_global, LeafAccess::Execute, 0);
+            assert!(tlb.fill_with_leaf(
+                va_global,
+                LeafAccess::Execute,
+                0,
+                Gpa::new(0x10_0000),
+                (),
+                12,
+                true, // global (nG=0)
+            ));
+            assert!(tlb.fill_with_leaf(
+                va_private,
+                LeafAccess::Read,
+                0,
+                Gpa::new(u64::from(asid) * 0x20_0000),
+                (),
+                12,
+                false,
+            ));
+            assert!(tlb.fill_with_leaf(
+                va_keep,
+                LeafAccess::Read,
+                0,
+                Gpa::new(u64::from(asid) * 0x30_0000),
+                (),
+                12,
+                false,
+            ));
+        }
+        let _ = tlb.probe(1, va_2m_sub, LeafAccess::Execute, 0);
+        assert!(tlb.fill_with_leaf(
+            va_2m_sub,
+            LeafAccess::Execute,
+            0,
+            Gpa::new(0x80_5000),
+            (),
+            21,
+            false,
+        ));
+        assert!(tlb.fill_with_leaf(
+            va_tbi_tagged,
+            LeafAccess::Read,
+            0,
+            Gpa::new(0x90_0000),
+            (),
+            12,
+            false,
+        ));
+
+        // 1. Single-ASID VAE1 on a global page must evict BOTH ASID 1 and ASID 2.
+        assert_eq!(
+            tlb.evict_va(va_global, VaMatch::Low56, |&a| a == 1),
+            2,
+            "global entry must be evicted across all ASIDs"
+        );
+        assert_eq!(tlb.probe(1, va_global, LeafAccess::Execute, 0), None);
+        assert_eq!(tlb.probe(2, va_global, LeafAccess::Execute, 0), None);
+        // Untouched pages remain warm.
+        assert!(tlb.probe(1, va_keep, LeafAccess::Read, 0).is_some());
+        assert!(tlb.probe(2, va_keep, LeafAccess::Read, 0).is_some());
+
+        // 2. Single-ASID VAE1 on a non-global page evicts ONLY ASID 1, preserving ASID 2.
+        assert_eq!(tlb.evict_va(va_private, VaMatch::Low56, |&a| a == 1), 1);
+        assert_eq!(tlb.probe(1, va_private, LeafAccess::Read, 0), None);
+        assert_eq!(
+            tlb.probe(2, va_private, LeafAccess::Read, 0),
+            Some(Gpa::new(0x40_0000))
+        );
+
+        // 3. Evicting a different 4 KiB subpage of the 2 MiB leaf evicts va_2m_sub.
+        assert_eq!(
+            tlb.evict_va(va_2m_other_sub, VaMatch::Low56, |&a| a == 1),
+            1
+        );
+        assert_eq!(tlb.probe(1, va_2m_sub, LeafAccess::Execute, 0), None);
+
+        // 4. Low56 eviction with untagged VA evicts the TBI-tagged entry.
+        assert_eq!(
+            tlb.evict_va(GuestVa::new(0x0000_0000_0004_0000), VaMatch::Low56, |&a| a
+                == 1),
+            1
+        );
+        assert_eq!(tlb.probe(1, va_tbi_tagged, LeafAccess::Read, 0), None);
+
+        // 5. TLBI ASIDE1 on ASID 2 evicts non-global entries in ASID 2 only, keeping ASID 1.
+        assert_eq!(tlb.evict_non_global_where(|&a| a == 2), 2);
+        assert_eq!(tlb.probe(2, va_keep, LeafAccess::Read, 0), None);
+        assert_eq!(
+            tlb.probe(1, va_keep, LeafAccess::Read, 0),
+            Some(Gpa::new(0x30_0000))
+        );
+    }
+
+    #[test]
+    fn fill_with_leaf_validates_before_mutating() {
+        let mut tlb: PhysicalTlb<u16, u8, (), 2> = PhysicalTlb::default();
+        let va = GuestVa::new(0x1000);
+        // Unprobed fill must refuse without creating an active slot.
+        assert!(!tlb.fill_with_leaf(va, LeafAccess::Read, 0, Gpa::new(0x2000), (), 12, false));
+        assert_eq!(tlb.occupied_regimes(), 0);
+
+        let _ = tlb.probe(1, va, LeafAccess::Read, 0);
+        assert!(tlb.fill_with_leaf(va, LeafAccess::Read, 0, Gpa::new(0x2000), (), 12, false));
+        // Invalid leaf_shift and mismatched page offset must refuse and leave existing entry byte-identical.
+        assert!(!tlb.fill_with_leaf(va, LeafAccess::Read, 0, Gpa::new(0x3000), (), 16, false));
+        assert!(!tlb.fill_with_leaf(
+            GuestVa::new(0x1004),
+            LeafAccess::Read,
+            0,
+            Gpa::new(0x3000),
+            (),
+            12,
+            false
+        ));
+        assert_eq!(
+            tlb.probe_with_leaf(1, va, LeafAccess::Read, 0),
+            Some((Gpa::new(0x2000), (), 12))
+        );
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum MemAttr {
+        Normal,
+        Device,
+    }
+
+    #[test]
+    fn physical_tlb_preserves_typed_attr_per_plane_and_invalidates_on_regime_or_mode_change() {
+        // ARM-shaped regime: (ttbr0, tcr, sctlr, mair).
+        let mut arm_tlb: PhysicalTlb<(u64, u64, u64, u64), u8, MemAttr> = PhysicalTlb::default();
+        let arm_regime_a = (0x10_0000, 0x10, 0x1, 0x00_ff);
+        let arm_regime_b = (0x10_0000, 0x10, 0x1, 0x00_00); // MAIR changed
+        let normal_va = GuestVa::new(0x1_0037);
+        let normal_pa = Gpa::new(0x8_0037);
+        let device_va = GuestVa::new(0x1_1045);
+        let device_pa = Gpa::new(0x9_0045);
+
+        assert_eq!(
+            arm_tlb.probe_with_attr(arm_regime_a, normal_va, LeafAccess::Read, 1),
+            None
+        );
+        arm_tlb.fill_with_attr(normal_va, LeafAccess::Read, 1, normal_pa, MemAttr::Normal);
+        assert_eq!(
+            arm_tlb.probe_with_attr(arm_regime_a, device_va, LeafAccess::Write, 1),
+            None
+        );
+        arm_tlb.fill_with_attr(device_va, LeafAccess::Write, 1, device_pa, MemAttr::Device);
+
+        // Hits preserve exact offset and typed attribute on their own access plane.
+        assert_eq!(
+            arm_tlb.probe_with_attr(arm_regime_a, GuestVa::new(0x1_0abc), LeafAccess::Read, 1),
+            Some((Gpa::new(0x8_0abc), MemAttr::Normal))
+        );
+        assert_eq!(
+            arm_tlb.probe_with_attr(arm_regime_a, GuestVa::new(0x1_1def), LeafAccess::Write, 1),
+            Some((Gpa::new(0x9_0def), MemAttr::Device))
+        );
+        // Plane isolation: Read fill never authorizes Write or Execute.
+        assert_eq!(
+            arm_tlb.probe_with_attr(arm_regime_a, normal_va, LeafAccess::Write, 1),
+            None
+        );
+        assert_eq!(
+            arm_tlb.probe_with_attr(arm_regime_a, normal_va, LeafAccess::Execute, 1),
+            None
+        );
+        // Mode isolation: mismatched privilege/PAN mode misses cleanly.
+        assert_eq!(
+            arm_tlb.probe_with_attr(arm_regime_a, normal_va, LeafAccess::Read, 2),
+            None
+        );
+        // Regime change (MSR MAIR_EL1) invalidates all cached pages and attributes.
+        assert_eq!(
+            arm_tlb.probe_with_attr(arm_regime_b, normal_va, LeafAccess::Read, 1),
+            None
+        );
+        assert_eq!(
+            arm_tlb.probe_with_attr(arm_regime_b, device_va, LeafAccess::Write, 1),
+            None
+        );
+
+        // x86-shaped regime: (cr3, cr0, cr4, pat) exercising ISA-neutral generic PhysicalTlb.
+        let mut x86_tlb: PhysicalTlb<(u64, u64, u64, u64), u8, MemAttr> = PhysicalTlb::default();
+        let x86_regime_a = (0x20_0000, 0x8005_0033, 0x6f0, 0x0007_0406);
+        let x86_regime_b = (0x20_0000, 0x8005_0033, 0x6f0, 0x0000_0000);
+        assert_eq!(
+            x86_tlb.probe_with_attr(x86_regime_a, device_va, LeafAccess::Read, 0),
+            None
+        );
+        x86_tlb.fill_with_attr(device_va, LeafAccess::Read, 0, device_pa, MemAttr::Device);
+        assert_eq!(
+            x86_tlb.probe_with_attr(x86_regime_a, device_va, LeafAccess::Read, 0),
+            Some((device_pa, MemAttr::Device))
+        );
+        assert_eq!(
+            x86_tlb.probe_with_attr(x86_regime_b, device_va, LeafAccess::Read, 0),
+            None
+        );
+    }
+}

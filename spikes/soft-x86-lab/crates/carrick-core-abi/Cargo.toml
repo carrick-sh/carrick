@@ -1,0 +1,6 @@
+[package]
+name = "carrick-core-abi"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

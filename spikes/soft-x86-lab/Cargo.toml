@@ -1,0 +1,50 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "harness", "native"]
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "x"
+[workspace.dependencies]
+zerocopy = { version = "0.8.48", features = ["derive"] }
+libc = "0.2"
+serde = "1"
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "encoder", "instr_info"] }
+[profile.release]
+debug = 1
+[workspace.lints.clippy]
+# A crate denies this once its piece has landed.
+todo = "warn"
+# `clippy.toml` lists them. `scripts/lint.sh` turns each on for the crates that may not use them.
+disallowed_types = "allow"
+disallowed_macros = "allow"
+# Bytes. `clippy.toml` has the functions.
+little_endian_bytes = "warn"
+host_endian_bytes = "warn"
+big_endian_bytes = "warn"
+indexing_slicing = "warn"
+# Numbers.
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+cast_sign_loss = "warn"
+# Stops, cases and results.
+unwrap_used = "warn"
+wildcard_enum_match_arm = "warn"
+let_underscore_must_use = "warn"
+unused_result_ok = "warn"
+# Unsafe code, and values that must be spent.
+undocumented_unsafe_blocks = "warn"
+mem_forget = "warn"
+# Bools that change places.
+fn_params_excessive_bools = "warn"
+# Hiding a finding.
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+ignore_without_reason = "warn"
+
+
+[profile.checked]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true

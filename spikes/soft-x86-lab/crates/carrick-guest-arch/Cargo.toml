@@ -1,0 +1,17 @@
+[package]
+name = "carrick-guest-arch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+serde = ["dep:serde"]
+
+[dependencies]
+zerocopy.workspace = true
+serde = { workspace = true, optional = true }
+

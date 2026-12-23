@@ -1,0 +1,13 @@
+[package]
+name = "carrick-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+carrick-guest-arch = { path = "../carrick-guest-arch" }
+carrick-core-abi = { path = "../carrick-core-abi" }
+
+[features]
+loom = []
+[dev-dependencies]
+loom = { path = "../../../next/third_party/loom" }

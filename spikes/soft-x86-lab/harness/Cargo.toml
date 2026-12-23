@@ -1,0 +1,10 @@
+[package]
+name = "harness"
+version.workspace = true
+edition.workspace = true
+[dependencies]
+carrick-softcpu-x86 = { path = "../crates/carrick-softcpu-x86" }
+carrick-softmmu = { path = "../crates/carrick-softmmu", features = ["std"] }
+carrick-x86 = { path = "../crates/carrick-x86" }
+iced-x86 = { workspace = true }
+libc = "0.2"
