@@ -1,6 +1,6 @@
 # Carrick, from first principles
 
-This branch starts empty. It is a new carrick, designed from the ground up with
+This branch started empty. It is a new carrick, designed from the ground up with
 what the old one taught us. The owner set this scope on 2026-12-22. Changing it
 takes an owner decision, recorded here.
 
@@ -140,5 +140,5 @@ straight after the proof.
 - If a slice needs a second owner, a shim or a retry, the design is wrong. Stop
   and fix the design.
 
-The old carrick stays on `main`. Work on it stopped on 2026-12-22, until the owner
+The old carrick stays on the branch `old`. Work on it stopped on 2026-12-22, until the owner
 says otherwise.

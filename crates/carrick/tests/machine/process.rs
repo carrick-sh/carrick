@@ -117,10 +117,7 @@ fn inherited_output_goes_where_ours_goes() {
         here(|| {
             let all = script().put(0, b"to one").put(6, b"to the other");
             let all = all.loaded(1).open(2, 1).open(3, 2);
-            let second = Request::Send {
-                stream: StreamId(3),
-                from: span(6, 12),
-            };
+            let second = send_all(3, span(6, 12));
             let all = all.call(send(2, 6), 6, None).call(second, 12, None);
             let machine = machine();
             let all = inherits(all.close(2).close(3).ended(1));
@@ -237,6 +234,37 @@ fn a_slow_lent_descriptor_stops_nothing_else() {
             assert!(matches!(first.unwrap().wait(), Err(Error::Stopped)));
             only_the_hang_is_left("shutdown", &before);
             drop(reader);
+        })
+    };
+    went_well(child.stdout(To::null()).spawn().unwrap());
+}
+
+/// The program's last line has gone to our own output. A child of it writes more to the same stream, and nobody reads
+/// that. The program is over all the same, and whoever waits for it hears that.
+#[test]
+fn a_line_that_has_gone_waits_for_no_other() {
+    let Some(mut child) = again("a_line_that_has_gone_waits_for_no_other") else {
+        here(|| {
+            // They lie around the end of their ring: the line, and then far more than any pipe holds.
+            const LINE: u32 = 5;
+            let (stream, ring) = (StreamId(2), span(0, MUCH));
+            let send = |first: u32| Request::Send {
+                stream,
+                ring,
+                first: first.into(),
+            };
+            let all = script().loaded(1).open(2, 1);
+            let all = all.call(send(MUCH - LINE), LINE.into(), None);
+            let all = all.ask(20, send(MUCH)).ring().ended(1);
+            // The command to stop, and the answer to the rest.
+            let all = all.ask(10, next_command()).ring().wait(2);
+            let all = all.expect(20, 0, CLOSED);
+            let all = inherits(all.step(Step::HALT, HaltCode::DONE.0, &[]));
+            let machine = one_cpu();
+            let (program, [mut reader, _]) = with_pipes_for_ours(|| machine.run(all));
+            assert_eq!(program.unwrap().wait().unwrap(), DONE);
+            reader.read_exact(&mut [0; LINE as usize + 1]).unwrap();
+            machine.shutdown(Duration::ZERO).unwrap_err();
         })
     };
     went_well(child.stdout(To::null()).spawn().unwrap());
@@ -584,7 +612,7 @@ fn a_forked_child_holds_up_nobody() {
     went_well(child.stdout(To::null()).spawn().unwrap());
 }
 fn one_cpu() -> Machine {
-    builder(KERNEL.clone()).cpus(1).start(LIMIT).unwrap()
+    builder(KERNEL.clone()).cpus(1).start(LIMIT / 2).unwrap()
 }
 /// It has forked before this, and the child lives until this is over.
 fn beside_a_child<T>(test: impl FnOnce() -> T) -> T {
@@ -711,16 +739,16 @@ fn a_handler_installed_later_never_runs_for_a_kick() {
             let builder = || builder(KERNEL.clone()).kick_signal(SIGNAL);
             for _ in 0..50 {
                 handle(SIGNAL, libc::SIG_DFL);
-                let machine = builder().cpus(4).start(LIMIT).unwrap();
+                let machine = builder().cpus(4).start(LIMIT / 2).unwrap();
                 handle(SIGNAL, count());
                 let program = machine.run(script().loaded(1).wait(1).end()).unwrap();
                 program.loaded().unwrap();
                 machine.give_up();
             }
             assert_eq!(HANDLED.load(Relaxed), 0);
-            let why = builder().start(LIMIT).err();
+            let why = builder().start(LIMIT / 2).err();
             assert!(matches!(why, Some(Error::SignalInUse(SIGNAL))), "{why:?}");
-            let why = builder().kick_signal(libc::SIGKILL).start(LIMIT).err();
+            let why = builder().kick_signal(libc::SIGKILL).start(LIMIT / 2).err();
             assert!(matches!(why, Some(Error::Host(_))), "{why:?}");
         })
     };

@@ -92,9 +92,7 @@ impl<T, S: Sys> Array<T, S> {
 /// A piece of the heap isn't a frame that is out: its page stays with the heap.
 fn count<S: Sys>(memory: &Room<S>, what: Count) {
     if let Room::Run(run) = memory {
-        for _ in 0..run.frames() {
-            S::count(what)
-        }
+        run.count(what)
     }
 }
 impl<T, S: Sys> Drop for Array<T, S> {

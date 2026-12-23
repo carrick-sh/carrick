@@ -1,6 +1,6 @@
 //! Looks at every waiter while all CPUs are idle, and names what should have run.
 #![deny(clippy::todo)]
-use crate::{AllIdle, Channel, job::Job};
+use crate::{AllIdle, Channel, Container, job::Job};
 use carrick_arch::{Arch, CpuId, StackUse};
 use carrick_mem::Sys;
 use carrick_sync::Waits;
@@ -74,7 +74,7 @@ pub(crate) fn audit<S: Sys>(
     let kernel = idle.kernel;
     // Nobody sleeps between taking a stack and giving it to a thread, or on the way back.
     let mut have_one = 0;
-    idle.each(&kernel.threads, |thread, idle| {
+    idle.each(kernel.threads, |thread, idle| {
         let AllIdle { at, report, .. } = idle;
         let has_stack = (kernel.sched.has_stack)(thread.seat());
         have_one += usize::from(has_stack);
@@ -98,7 +98,13 @@ pub(crate) fn audit<S: Sys>(
             "STACK: the threads don't have the stacks that are out",
         ));
     }
-    idle.each(&kernel.processes, |process, idle| {
+    idle.each(kernel.containers, Container::audit)?;
+    idle.each(kernel.processes, |process, idle| {
+        if let Some(thread) = process.is_lost(&mut idle.at()) {
+            idle.report
+                .about(format_args!("the process of thread {}", thread.0));
+            return Err(Finding("a process is in no container"));
+        }
         if let Some(thread) = process.not_told(&mut idle.at()) {
             idle.report.about(format_args!("thread {}", thread.0));
             return Err(Finding("a process ends, and its thread hasn't heard of it"));
@@ -111,8 +117,8 @@ pub(crate) fn audit<S: Sys>(
             idle.report.say(format_args!(")"))
         })
     })?;
-    idle.each(&kernel.jobs, Job::audit)?;
-    idle.each(&kernel.channels, Channel::audit)?;
+    idle.each(kernel.jobs, Job::audit)?;
+    idle.each(kernel.channels, Channel::audit)?;
     kernel.kinds.each().try_for_each(|kind| kind.audit(idle))?;
     let (all, shown) = (idle.waiting, idle.shown);
     if all != shown {
