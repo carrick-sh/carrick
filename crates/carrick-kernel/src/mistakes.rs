@@ -46,11 +46,12 @@ carrick_wire::mistakes! {
     NewProgramSeesOldVectors => ["carrick-ladder a_program_keeps_its_registers"
         says "left: End { how: Exited, code: 3 }"];
     /// Nobody hears of a program's fault, and it's back at the same instruction for ever.
-    FaultEndsNobody => ["carrick-ladder a_fault_ends_only_its_program" says "on 2 CPUs: stuck: "];
+    FaultEndsNobody => ["carrick-ladder a_fault_ends_only_its_program"
+        says "a program faulted again without ending"];
     /// A thread waits for a time, and a program has taken its CPU. The alarm rings, and nobody looks why.
     ProgramHidesTheClock => [
         "carrick-ladder a_deadline_passes_while_a_program_runs"
-            says "on 2 CPUs: stuck: ",
+            says "the deadline passed, and the running program made",
         "carrick-ladder a_call_sets_a_time"
             says "nobody has heard it: 1"];
     /// Somebody waits for an earlier time than the CPU's alarm, and the CPU goes back to its program.
@@ -62,7 +63,7 @@ carrick_wire::mistakes! {
     CallsErrandsWait => ["carrick-ladder a_call_sets_a_time" says "nobody has heard it: 0"];
     /// The alarm has rung too early, and its CPU thinks that it is still set.
     RungAlarmStaysSet => ["carrick-ladder a_deadline_passes_while_a_program_runs"
-        says "on 2 CPUs: stuck: "];
+        says "the deadline passed, and the running program made"];
     /// A process is killed, and its thread never hears of it.
     KillTellsNobody => ["carrick-ladder a_kill_ends_a_program"
         says "every thread sleeps, and the row isn't over"];

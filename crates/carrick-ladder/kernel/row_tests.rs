@@ -30,7 +30,7 @@ use core::{
     panic::PanicInfo,
     ptr::{self, null_mut},
     sync::atomic::{
-        AtomicBool, AtomicI32, AtomicPtr, AtomicU32,
+        AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64,
         Ordering::{AcqRel, Acquire, Relaxed, Release},
     },
 };
@@ -78,6 +78,7 @@ const OURS: u64 = 1;
 /// The first thread's own number there. Programs are 0 and 1.
 const FIRST: u32 = 2;
 const NOBODYS: u32 = 3;
+const DEADLINE_DONE: u32 = 4;
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     panicked::<Cpu>(record(), info)
@@ -106,11 +107,23 @@ fn round_done() {
 }
 /// Somebody has handed on the toy's token. That is a round only where nothing else is one.
 fn passed() {
+    check_fault_limit();
     if PASSES_COUNT.load(Relaxed) {
         round_done()
     }
 }
 static PASSES_COUNT: AtomicBool = AtomicBool::new(false);
+/// At most this many page faults may have happened. `u64::MAX` disables the check.
+static FAULT_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+fn check_fault_limit() {
+    let limit = FAULT_LIMIT.load(Acquire);
+    if limit != u64::MAX {
+        assert!(
+            total(Count::Fault) <= limit,
+            "a program faulted again without ending"
+        );
+    }
+}
 
 /// The row has done all that it wanted.
 static OVER: AtomicBool = AtomicBool::new(false);
@@ -445,19 +458,28 @@ impl Row<'_, '_, '_> {
     }
     /// The other two pass a token all the while.
     fn a_fault_ends_only_its_program(&mut self) {
+        FAULT_LIMIT.store(total(Count::Fault), Release);
+        let watch = self.launch(Does::WatchFaults);
         while rounds_done() < rounds() {
+            // Only `toy_lost` takes a page fault, and it must end on its first one.
+            FAULT_LIMIT.fetch_add(1, Release);
             let ends = self.toys([
                 toy!("toy_keeps"),
                 toy!("toy_lost"),
                 toy!("toy_undefined"),
                 toy!("toy_keeps"),
             ]);
+            check_fault_limit();
             assert_eq!(
                 ends,
                 [WELL, FAULTED, FAULTED, WELL],
                 "how the programs left"
             );
         }
+        self.give_turn_to(FIRST);
+        self.end_of(&watch);
+        self.give_turn_to(0);
+        FAULT_LIMIT.store(u64::MAX, Release);
     }
     fn a_program_keeps_its_registers(&mut self) {
         while rounds_done() < rounds() {
@@ -470,6 +492,8 @@ impl Row<'_, '_, '_> {
     /// We sleep until some time, and our CPU takes a program meanwhile, which goes on until we're back. So
     /// nobody but that program's own thread could hear the alarm. And that rings too early at first.
     fn a_deadline_passes_while_a_program_runs(&mut self) {
+        let bell = self.bell(false);
+        self.give_turn_to(FIRST);
         let mut latest = 0;
         for _ in 0..rounds() {
             loop {
@@ -478,7 +502,14 @@ impl Row<'_, '_, '_> {
                 let process = self.launch(Does::Calls);
                 let here = Cpu::cpu().id.0;
                 let deadline = Ticks(Cpu::now().0 + record().counter_hz / 2_000);
-                self.sleep_until(deadline);
+                CALLS_PAST_DEADLINE.store(0, Relaxed);
+                DEADLINE_AT.store(deadline.0, Release);
+                DEADLINE_ACTIVE.store(true, Release);
+                DEADLINE_CPU.store(here, Release);
+                Machine::clock().enrol(self.at, &bell, |bell: &Bell| &bell.node, deadline);
+                self.wait_for_turn(DEADLINE_DONE);
+                DEADLINE_ACTIVE.store(false, Release);
+                DEADLINE_CPU.store(NOWHERE, Release);
                 let late = late(deadline);
                 let there = RUNS_ON.load(Relaxed);
                 turn().with(self.at, |turn, _| turn.0 = 0);
@@ -692,6 +723,10 @@ impl Observer<Clock> for Bell {
     type Ref = Ref<Bell>;
     fn granted(bell: &Ref<Bell>, at: &mut At<'_, Drain>, (): ()) {
         RANG.store(true, Relaxed);
+        if DEADLINE_ACTIVE.swap(false, Release) {
+            DEADLINE_CPU.store(NOWHERE, Release);
+            turn().with(at, |turn, _| turn.0 = DEADLINE_DONE);
+        }
         if let Some(process) = turn().with(at, |turn, _| turn.2.take()) {
             process.end(at, Kill::Asked)
         }
@@ -802,6 +837,8 @@ enum Does {
     /// 0 leaves its CPU's clock for the other one, and an object waits there already. 1 is on another CPU, and has
     /// an object wait there for a later time.
     SharesAClock(u32),
+    /// Checks `FAULT_LIMIT` periodically until `turn` becomes `FIRST`.
+    WatchFaults,
 }
 impl Does {
     fn words(self) -> [u32; 3] {
@@ -819,6 +856,7 @@ impl Does {
             Does::SharesAClock(who) => [10, who, 0],
             Does::SleepAndCompute => [11, 0, 0],
             Does::SetsItsEnd(when) => [12, when, 0],
+            Does::WatchFaults => [13, 0, 0],
         }
     }
     fn read(payload: &[u8]) -> Does {
@@ -843,6 +881,7 @@ impl Does {
             Some([10, who, _]) => Does::SharesAClock(who),
             Some([11, ..]) => Does::SleepAndCompute,
             Some([12, when, _]) => Does::SetsItsEnd(when),
+            Some([13, ..]) => Does::WatchFaults,
             what => panic!("no row launches {what:?}"),
         }
     }
@@ -890,6 +929,11 @@ static SLEPT_ON: AtomicU32 = AtomicU32::new(0);
 /// The CPU where a program of [`Does::Calls`] was last heard of, or where one has loaded that computes.
 static RUNS_ON: AtomicU32 = AtomicU32::new(NOWHERE);
 const NOWHERE: u32 = u32::MAX;
+/// The CPU currently waiting for `DEADLINE_AT` while `Does::Calls` runs on it.
+static DEADLINE_CPU: AtomicU32 = AtomicU32::new(NOWHERE);
+static DEADLINE_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+static DEADLINE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CALLS_PAST_DEADLINE: AtomicU64 = AtomicU64::new(0);
 
 /// The steps of a program's end so far, a digit for each: its thread's role ends (1), then what that has dropped
 /// (2), its process's role (3), and what that has dropped (4). A 9 means that the space is still there.
@@ -1052,6 +1096,21 @@ impl Personality<Machine> for Rows {
                 clock.enrol(&mut cx.at, &bell, |bell: &Bell| &bell.node, Cpu::now());
                 self.meet()
             }
+            Does::WatchFaults => {
+                let step = record().counter_hz / 2;
+                loop {
+                    check_fault_limit();
+                    let until = Until {
+                        deadline: Some(Ticks(Cpu::now().0 + step)),
+                        accept: Alerts::NONE,
+                    };
+                    match turn().wait(&mut cx.at, &cx.me, FIRST, until) {
+                        Ok(()) => break,
+                        Err(Ended::TimedOut) => {}
+                        Err(other) => panic!("watch_faults ended with {other:?}"),
+                    }
+                }
+            }
         }
         Err(StartError::BadProgram)
     }
@@ -1116,8 +1175,16 @@ impl ThreadRole<Machine> for Role {
             return self.set_a_time(cx, rings);
         }
         assert!(GOES_ON.load(Relaxed), "a killed program goes on");
-        if RUNS_ON.swap(Cpu::cpu().id.0, Relaxed) == NOWHERE {
+        let here = Cpu::cpu().id.0;
+        if RUNS_ON.swap(here, Relaxed) == NOWHERE {
             Cpu::alarm(Some(Cpu::now()))
+        }
+        if here == DEADLINE_CPU.load(Acquire) && Cpu::now().0 >= DEADLINE_AT.load(Relaxed) {
+            let past = CALLS_PAST_DEADLINE.fetch_add(1, Relaxed) + 1;
+            assert!(
+                past < 10_000,
+                "the deadline passed, and the running program made {past} more calls"
+            );
         }
         if turn().try_now(&mut cx.at, &0).is_some() {
             cx.end_process(SEVEN)
