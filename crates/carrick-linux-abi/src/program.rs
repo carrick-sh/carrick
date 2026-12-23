@@ -3,17 +3,25 @@
 //! The rules are the ELF specification's (System V ABI, chapter 5) and what real Linux does with a file.
 //! `tests/program.rs` asks it. Linux also runs some files that we refuse:
 //!
-//! - One that doesn't say that it is 64-bit and little-endian.
+//! - One that doesn't say that it is 64-bit and little-endian, and one that really is for the 32-bit CPU of
+//!   the same family.
 //! - One that can go anywhere, or that wants an interpreter. Those come with exec, in slice 3.
 //! - One where two parts have the same address, or share a page. There Linux gives the page the rights of
 //!   the last one. The specification wants a single set of rights for each page.
 //! - More than 73 segments, which Linux runs only since some version after 6.12.
-//! - One with addresses above 47 bits, which Linux has on arm64.
+//! - One with addresses above 47 bits. Linux has them on arm64, and on x86-64 if the CPU has five levels of
+//!   page tables.
+//! - One with a part below 64 KiB. For Linux, that is a setting of the machine.
 //! - A part that goes on behind the end of the file, or a program that starts in the page of a part and
 //!   not in the part itself.
 //!
-//! And we map a part as if it were alone: whatever else is in its first and last page is zero. Linux shows
-//! what the file has there, and the specification leaves that open.
+//! And we map a part as if it were alone: whatever isn't among its bytes in the file is zero, in all of its
+//! pages. Linux shows what the file has there. The specification leaves that open for what is around the part.
+//! Where a part has more in memory than in the file, it wants zeros, and Linux has them only if the part can
+//! be written.
+//!
+//! We also take a program that Linux begins to start and then kills, because its parts leave no room for a
+//! stack. Whether there is room, for that and in memory, is for whoever loads it.
 use carrick_arch::{PAGE as PAGE_LEN, Pages, Rights, UserVa, VaRange};
 use carrick_elf::{Address, BadElf, Elf, FileKind, Machine, Segment, SegmentFlags, SegmentKind};
 use carrick_wire::{index, wrong};
@@ -22,7 +30,8 @@ const PAGE: u64 = PAGE_LEN as u64;
 /// A page of them. Linux 6.12 reads no more, and 7.0 reads 64 KiB. Each part is compared with all those
 /// before it, so with many more a file could keep us busy.
 const MOST_SEGMENTS: usize = PAGE_LEN / size_of::<Segment>();
-/// Below it, Linux maps nothing, so that a null pointer finds nothing (proc_sys_vm(5), `mmap_min_addr`).
+/// Below it we map nothing, so that a null pointer finds nothing. Linux does the same, and where it begins is
+/// a setting, `/proc/sys/vm/mmap_min_addr` in mmap(2). This is what Debian has.
 const LOWEST: u64 = 1 << 16;
 /// `PT_GNU_STACK`.
 const STACK: SegmentKind = SegmentKind(0x6474_e551);
