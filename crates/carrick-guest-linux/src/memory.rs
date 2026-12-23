@@ -16,8 +16,7 @@ pub(crate) struct OfProcess {}
 pub(crate) struct OfThread {}
 
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct BrkArgs {
+    pub(crate) unwritten struct BrkArgs {
         end: Option<UserVa>,
     }
 }
@@ -30,8 +29,7 @@ pub(crate) fn brk<S: Sys>(
     Err(Early::Unwritten)
 }
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct MmapArgs {
+    pub(crate) unwritten struct MmapArgs {
         at: Option<UserVa>,
         len: Undecided,
         rights: Undecided,
@@ -40,7 +38,8 @@ arguments! {
         offset: Undecided,
     }
 }
-/// mmap(2)
+/// mmap(2). Linux's order: an offset inside a page (EINVAL), the descriptor (EBADF) unless the flags say that there is none,
+/// and then the length and the flags (EINVAL).
 pub(crate) fn mmap<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
@@ -49,8 +48,7 @@ pub(crate) fn mmap<S: Sys>(
     Err(Early::Unwritten)
 }
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct MunmapArgs {
+    pub(crate) unwritten struct MunmapArgs {
         at: Option<UserVa>,
         len: Undecided,
     }
@@ -64,14 +62,14 @@ pub(crate) fn munmap<S: Sys>(
     Err(Early::Unwritten)
 }
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct MprotectArgs {
+    pub(crate) unwritten struct MprotectArgs {
         at: Option<UserVa>,
         len: Undecided,
         rights: Undecided,
     }
 }
-/// mprotect(2)
+/// mprotect(2). An address inside a page and bad rights (EINVAL) come before a hole (ENOMEM). The address is looked at even if
+/// the length is 0, which is no error.
 pub(crate) fn mprotect<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,

@@ -89,7 +89,7 @@ fn send<S: Sys>(
         let reads = to.write(&mut cx.at, &cx.me, &mut nothing, Until::default());
         return (0, reads.and(Err(why.into())));
     }
-    if wrong!(APieceIsCopiedOutFirst) {
+    if wrong!(APieceIsFetchedTwice) {
         let (some, _) = split(piece, 64);
         let mut buffer = [0; 64];
         let buffer = Racy::of(&mut buffer);

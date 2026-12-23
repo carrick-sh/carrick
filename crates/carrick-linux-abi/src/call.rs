@@ -143,6 +143,7 @@ pub mod x86_64 {
     /// `write`, while `1 | (1 << 31)` returns `-ENOSYS`.
     ///
     /// Bare: the register with the call's number, and this makes a [`Call`] of it.
+    #[inline]
     pub fn call<T>(number: u64, args: [T; 6]) -> (Call, [T; 6]) {
         (named(low_half(number)), args)
     }
@@ -204,6 +205,7 @@ pub mod aarch64 {
     /// `write`, while `64 | (1 << 31)` returns `-ENOSYS`.
     ///
     /// Bare: the register with the call's number, and this makes a [`Call`] of it.
+    #[inline]
     pub fn call<T>(number: u64, args: [T; 6]) -> (Call, [T; 6]) {
         let call = named(low_half(number));
         let args = match args {

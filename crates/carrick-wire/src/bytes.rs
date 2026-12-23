@@ -132,6 +132,7 @@ pub fn bytes_of<T: Record>(record: &T) -> &[u8] {
 }
 /// A record whose bytes come from elsewhere, maybe in pieces, such as from memory that another CPU
 /// is writing.
+// It starts as zeros. For the few bytes of today's records that hardly matters: look again before a large one is fetched.
 pub(crate) fn filled<T: Record>(fill: impl FnOnce(&mut [u8])) -> T {
     // SAFETY: any bytes are a value, and so are zeros.
     let mut record: T = unsafe { mem::zeroed() };

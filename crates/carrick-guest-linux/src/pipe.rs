@@ -7,7 +7,7 @@ use crate::{
 };
 use carrick_arch::Arch;
 use carrick_kernel::Cx;
-use carrick_linux_abi::{Cpu, FdWord, OpenFlags};
+use carrick_linux_abi::{Cpu, FdWord, PipeFlags};
 use carrick_mem::Sys;
 
 #[derive(Default)]
@@ -16,8 +16,7 @@ pub(crate) struct OfProcess {}
 pub(crate) struct OfThread {}
 
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct PipeArgs {
+    pub(crate) unwritten struct PipeArgs {
         to: Place<[FdWord; 2]>,
     }
 }
@@ -30,13 +29,12 @@ pub(crate) fn pipe<S: Sys>(
     Err(Early::Unwritten)
 }
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct Pipe2Args<C: Cpu> {
+    pub(crate) unwritten struct Pipe2Args<C: Cpu> {
         to: Place<[FdWord; 2]>,
-        flags: OpenFlags<C>,
+        flags: PipeFlags<C> | EINVAL,
     }
 }
-/// pipe2(2)
+/// pipe2(2). Linux's order: the flags (EINVAL), whether two descriptors are free (EMFILE), then the place (EFAULT).
 pub(crate) fn pipe2<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,

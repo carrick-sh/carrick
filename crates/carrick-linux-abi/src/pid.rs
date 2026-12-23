@@ -69,16 +69,24 @@ impl Tid {
     }
 }
 record! {
-    /// A thread's number in a program's memory. `clone` leaves it there for `CLONE_PARENT_SETTID` and
-    /// `CLONE_CHILD_SETTID`, and 0 is for `CLONE_CHILD_CLEARTID`.
-    pub struct TidWord(u32);
+    /// A new thread's number in its parent's memory, where `clone` leaves it for `CLONE_PARENT_SETTID`.
+    pub struct ParentTid(u32);
+    /// The same number in the child's own memory, for `CLONE_CHILD_SETTID`. It's another type, because `clone` has a
+    /// place for each, and nothing else would tell them apart.
+    pub struct ChildTid(u32);
 }
-impl TidWord {
-    pub const GONE: TidWord = TidWord(0);
+impl ChildTid {
+    /// For `CLONE_CHILD_CLEARTID`.
+    pub const GONE: ChildTid = ChildTid(0);
 }
-impl From<Tid> for TidWord {
-    fn from(thread: Tid) -> TidWord {
-        TidWord(thread.0)
+impl From<Tid> for ParentTid {
+    fn from(thread: Tid) -> ParentTid {
+        ParentTid(thread.0)
+    }
+}
+impl From<Tid> for ChildTid {
+    fn from(thread: Tid) -> ChildTid {
+        ChildTid(thread.0)
     }
 }
 

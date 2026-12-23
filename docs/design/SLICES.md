@@ -1417,22 +1417,33 @@ pub struct Program { pub file: Vec<u8>, pub args: Vec<CString>, pub env: Vec<CSt
       pub(crate) struct Prlimit64Args {
           who: Option<Tid> | ESRCH,         // the type, and the error for a number that means nothing
           what: Resource | EINVAL,
-          new: PlaceOrNull<Rlimit>,         // where a record is. EFAULT is the error of every address
+          new: PlaceOrNull<Rlimit>,         // where a record is
           old: PlaceOrNull<Rlimit>,
       }
   }
-  let who = args.who.read()?;               // read here, so the order of these lines is the order of the errors
-  let new = match args.new.read()? {
-      Some(place) => Some(place.get(cx)?),  // copied once, and checked afterwards
-      None => None,
-  };
+  /// prlimit(2). Linux's order: the new limit (EFAULT), who (ESRCH), what (EINVAL), then what is in the new limit (EINVAL).
+  /// If the place for the old one is bad, it's EFAULT, and the new one holds all the same.
+  fn prlimit64(..) {
+      let new = match args.new.read() {
+          Some(place) => Some(place.get(cx)?),  // copied once, and checked afterwards. A bad address is EFAULT here
+          None => None,
+      };
+      let who = args.who.read()?;               // the order of these lines is the order of the errors
+      let what = args.what.read()?;
+      // .. sets the new one ..
+      if let Some(place) = args.old.read() {
+          place.put(cx, old)?;                  // and only here is a bad address for the old one an error
+      }
   ```
 
-  - *`name: Type | ERROR`* is for a type in `carrick-linux-abi` that not every number is one of (`FromArg`). *`name: Type`* is for one that every number is (`FromAnyArg`: flags, an exit code, a `Word`), and for what has an error of its own (`Place`, `PlaceOrNull`, `LengthOf`). *`name(one, two): Type`* takes two registers, such as a buffer and its length.
+  - *Linux's order isn't the man page's.* Every declaration with more than one error has it in its comment, as Linux showed it, and `carrick-guest-linux/tests/order.rs` asks Linux again on both CPUs. Whoever writes the call moves its rows to `carrick-ladder/tests/linux.rs`, where carrick answers them too.
+  - *`name: Type | ERROR`* is for a type in `carrick-linux-abi` that not every number is one of (`FromArg`). *`name: Type`* is for one that every number is (`FromAnyArg`: flags that a call takes as they are, an exit code, a `Word`), for a `Place`, and for what has an error of its own, such as `LengthOf`. *`name(one, two): Type`* takes two registers, such as a buffer and its length.
+  - *A `Place` is no error until somebody copies.* `read()` just gives it, and `get` and `put` answer EFAULT.
   - *An argument that depends on another one* is an `Arg`, and is read once the other is known. One that nobody has decided about is `Undecided`, and nothing can be done with it.
-  - *What doesn't build:* two arguments of different types that change places, the place of one record for another's, an argument that is read twice, a record that is fetched twice, an error that is missing or that never comes, a bare number, a seventh register. The compiler warns of an argument that nobody reads.
-  - *What nobody sees but the man page and real Linux:* a declaration that has two arguments in the wrong order itself.
-  - *A function that is called often* is `#[inline]`, reads its arguments and hands typed values on, as `write` does. Otherwise they go over the stack.
+  - *A call that nobody has written* is an `unwritten struct`. As soon as one argument is read, the compiler wants that word gone, and then it warns of each that nobody reads.
+  - *What doesn't build:* two arguments of different types that change places, the place of one record for another's, an argument that is used twice, a record that is fetched twice, an error that is missing or that never comes, flags of `pipe2` or `dup3` without their EINVAL, a bare number, a seventh register.
+  - *What nobody sees but the man page and real Linux:* two arguments of the same type that change places, such as `prlimit64`'s two limits, and a declaration that has them in the wrong order itself.
+  - *A function that is called often* is `#[inline]`, reads its arguments and hands typed values on, as `write` does.
 - **Two calls,** `write` and `exit_group`. Anything else answers ENOSYS and is counted. A 32-bit call, `int 0x80` on x86-64, is a fault. Linux takes it.
 - **Nobody checks alignment on x86-64 yet.** A program may set the AC flag, and then Linux ends it with SIGBUS as soon as it reads a number from an odd address. Here it reads the number, because `CR0` has no `AM` bit. That comes when a program asks for it.
 - **What a call does with a mistake is Linux's order:** first the descriptor, then whether the whole buffer is in the user half, then whether anybody reads, and only then the bytes. `edges` in 1.6a shows it.

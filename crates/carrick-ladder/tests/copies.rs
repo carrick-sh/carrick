@@ -1,5 +1,6 @@
-//! How often a call's data is copied: a record once, and whoever checks it checks that copy. The bytes of a `write` once
-//! too, from the program's memory to where the host takes them.
+//! How many copies there are between a program and the kernel: one for a record, and whoever checks it checks that copy.
+//! One for each piece of a `write` too, from the program's memory to where the host takes them. A copy from one place in
+//! the kernel to another isn't counted.
 use carrick_arch::{Arch, Pages, Rights, UserVa};
 use carrick_guest_linux::{Arg, Arguments, Place, arguments};
 use carrick_kernel::{
@@ -21,6 +22,8 @@ arguments! {
     struct MoveArgs { from: Place<Rlimit>, to: Place<Rlimit> }
 }
 const MOVE: u64 = 100;
+/// What `MOVE` answers to a bad place.
+const FAULT: u64 = 14;
 /// Copies nothing.
 const NOTHING: u64 = 101;
 /// A page of zeros that the program may write to.
@@ -73,7 +76,7 @@ where
 /// What a program has for us.
 const RECORD: [u64; 2] = [0x1111, 0x2222];
 fn moves<S: Sys>(cx: &mut Cx<'_, S>, args: MoveArgs) -> Result<(), AccessError> {
-    let [from, to] = [args.from, args.to].map(|at| at.read().expect("in the user half"));
+    let (from, to) = (args.from.read(), args.to.read());
     let record = from.get(cx)?;
     assert_eq!(bytes_of(&record), bytes_of(&RECORD), "what came");
     to.put(cx, record)
@@ -87,8 +90,11 @@ where
         let answer = match call {
             MOVE => {
                 let all = [a, b, 0, 0, 0, 0].map(|n| Arg::from(Word::from(n)));
-                moves(cx, MoveArgs::of(all)).expect("both are there");
-                0
+                match moves(cx, MoveArgs::of(all)) {
+                    Ok(()) => 0,
+                    Err(AccessError::Fault { done: 0 }) => FAULT,
+                    Err(why) => unreachable!("{why:?}"),
+                }
             }
             NOTHING => 0,
             EXIT => {
@@ -110,6 +116,9 @@ where
 }
 
 /// Once out of the program and once back. The second time it's taken from where the first has put it.
+///
+/// With a bad place to go to it has been taken out all the same. That is Linux's order: `prlimit64` has set the new limit
+/// by the time it finds that the old one has nowhere to go.
 #[test]
 fn a_record_is_copied_once() {
     alone("a_record_is_copied_once", || {
@@ -120,11 +129,11 @@ fn a_record_is_copied_once() {
             })
         });
         let mut slow = Slow::new(PAGE);
-        let mut copies = |job, call| {
+        let mut copies = |job, call, to| {
             let from = CODE + 3 * Step::LEN;
             let steps = [
                 Step::Call([call, from, ROOM]),
-                Step::Call([call, ROOM, ROOM + 16]),
+                Step::Call([call, ROOM, to]),
                 LEAVE,
             ];
             let before = host.counts()[Count::Copy as usize];
@@ -134,25 +143,30 @@ fn a_record_is_copied_once() {
             assert_eq!(slow.news.last(), Some(&(job, EXITED)));
             host.counts()[Count::Copy as usize] - before
         };
-        let (without, with) = (copies(1, NOTHING), copies(2, MOVE));
-        assert_eq!(with - without, 4, "copies for a record, twice");
+        let without = copies(1, NOTHING, ROOM);
+        let with = copies(2, MOVE, ROOM + 16) - without;
+        assert_eq!(with, 4, "copies for a record, twice");
+        let bad = copies(3, MOVE, UserVa::END) - without;
+        assert_eq!(bad, 3, "copies when the second has nowhere to go");
         stop(host)
     })
 }
 
-/// `asks` writes 100 bytes to standard output, or none. All else that it does is the same.
+/// `asks` writes so many bytes to standard output, or none. All else that it does is the same.
 #[cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 mod on_carrick {
     use carrick::{Machine, System};
+    use carrick_arch::PAGE;
     use carrick_bare::{alone, build_kernel};
-    use carrick_elf::{Elf, Machine as Cpu};
+    use carrick_elf::Machine as Cpu;
     use carrick_ladder::{
         programs::{ASKS, TargetArch, committed_bytes},
         run::launch_file,
     };
+    use carrick_linux_abi::Program;
     use carrick_wire::{Count, How};
     use std::time::Duration;
 
@@ -167,15 +181,17 @@ mod on_carrick {
             } else {
                 (Cpu::AARCH64, 64)
             };
-            let elf = Elf::parse(&file, cpu).expect("a program");
-            let text = elf.header().entry.0;
+            let program = Program::parse(&file, cpu).expect("a program");
+            // Its own buffer, which ends with the program.
+            let last = program.parts().last().expect("it has a buffer");
+            let from = last.pages.end() - 4 * PAGE as u64;
             let kernel = build_kernel("carrick-ladder", "kernel-test");
             let life = |len: usize| {
                 let machine = Machine::builder(System::from_kernel_file(kernel.clone()));
                 let machine = machine.cpus(1).memory(64 << 20);
                 let machine = machine.start(Duration::from_secs(30)).expect("a machine");
                 // As long in both, so that the program's stack is the same.
-                let call = format!("call:{write:x},1,{text:x},{len:02x}");
+                let call = format!("call:{write:x},1,{from:x},{len:04x}");
                 let running = machine.run(launch_file(file.clone(), "asks", &[&call]));
                 let output = running.expect("a launch").wait_with_output();
                 let output = output.expect("it runs");
@@ -186,7 +202,14 @@ mod on_carrick {
                 let counts = machine.shutdown_counted(Duration::ZERO);
                 counts.expect("the CPU halts").kernel[Count::Copy as usize]
             };
-            assert_eq!(life(100) - life(0), 2, "copies for a write");
+            let nothing = life(0);
+            for (len, pieces) in [(100, 1), (PAGE, 1), (3 * PAGE + 100, 4)] {
+                assert_eq!(
+                    life(len) - nothing,
+                    2 * pieces,
+                    "copies for a write of {len}"
+                );
+            }
         })
     }
 }

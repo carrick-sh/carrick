@@ -2,14 +2,14 @@
 //!
 //! None of it is written yet. Each declaration has its call's arguments in the order of its man page.
 use crate::{
-    Arg, CpuOf, LengthOf, LinuxRegs, Place, PlaceOrNull, PollList, ReadOrWriteBuffer, Undecided,
-    WritevPieces, arguments,
+    Arg, CpuOf, Dup3Fds, LengthOf, LinuxRegs, Place, PlaceOrNull, PollList, ReadOrWriteBuffer,
+    Undecided, WritevPieces, arguments,
     linux::{Early, LinuxThread},
 };
 use carrick_arch::Arch;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    Answer, ByteCount, Cpu, Fd, OpenFlags, ReadyCount, SignalSet, TimeSpec, Umask,
+    Answer, ByteCount, Cpu, Dup3Flags, Fd, ReadyCount, SignalSet, TimeSpec, Umask,
 };
 use carrick_mem::Sys;
 
@@ -19,13 +19,12 @@ pub(crate) struct OfProcess {}
 pub(crate) struct OfThread {}
 
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct ReadArgs {
+    pub(crate) unwritten struct ReadArgs {
         fd: Fd | EBADF,
         to(at, len): ReadOrWriteBuffer,
     }
 }
-/// read(2). Its buffer is a `buffer_of_read_or_write`.
+/// read(2). The descriptor (EBADF) comes before the buffer (EFAULT).
 pub(crate) fn read<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
@@ -34,14 +33,15 @@ pub(crate) fn read<S: Sys>(
     Err(Early::Unwritten)
 }
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct WritevArgs {
+    pub(crate) unwritten struct WritevArgs {
         fd: Fd | EBADF,
         list(at, count): WritevPieces,
     }
 }
 /// writev(2). `Arg::pieces` is where the list is, and `pieces_of_writev` reads it. The list can be 16 KiB, so it never
 /// goes on the stack.
+///
+/// Linux's order: the descriptor (EBADF), how many pieces (EINVAL), then where the list is (EFAULT).
 pub(crate) fn writev<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
@@ -50,8 +50,7 @@ pub(crate) fn writev<S: Sys>(
     Err(Early::Unwritten)
 }
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct CloseArgs {
+    pub(crate) unwritten struct CloseArgs {
         fd: Fd | EBADF,
     }
 }
@@ -64,8 +63,7 @@ pub(crate) fn close<S: Sys>(
     Err(Early::Unwritten)
 }
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct FstatArgs<C: Cpu> {
+    pub(crate) unwritten struct FstatArgs<C: Cpu> {
         fd: Fd | EBADF,
         to: Place<C::Stat>,
     }
@@ -82,8 +80,7 @@ where
     Err(Early::Unwritten)
 }
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct DupArgs {
+    pub(crate) unwritten struct DupArgs {
         old: Fd | EBADF,
     }
 }
@@ -92,13 +89,12 @@ pub(crate) fn dup<S: Sys>(_: &mut Cx<'_, S>, _: &LinuxThread<S>, _: DupArgs) -> 
     Err(Early::Unwritten)
 }
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct Dup2Args {
+    pub(crate) unwritten struct Dup2Args {
         old: Fd | EBADF,
         new: Fd | EBADF,
     }
 }
-/// dup2(2)
+/// dup2(2). Unlike in `dup3`, the same descriptor twice is no error if it's open, and EBADF if it isn't.
 pub(crate) fn dup2<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
@@ -107,33 +103,27 @@ pub(crate) fn dup2<S: Sys>(
     Err(Early::Unwritten)
 }
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct Dup3Args<C: Cpu> {
-        old: Fd | EBADF,
-        new: Fd | EBADF,
-        flags: OpenFlags<C>,
+    pub(crate) unwritten struct Dup3Args {
+        fds(old, new): Dup3Fds,
+        flags: Dup3Flags | EINVAL,
     }
 }
-/// dup3(2)
+/// dup3(2). Linux's order: the flags (EINVAL), the same descriptor twice (EINVAL), then a bad one (EBADF).
 pub(crate) fn dup3<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
-    _: Dup3Args<CpuOf<S>>,
-) -> Result<Fd, Early>
-where
-    <S::A as Arch>::Regs: LinuxRegs,
-{
+    _: Dup3Args,
+) -> Result<Fd, Early> {
     Err(Early::Unwritten)
 }
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct FcntlArgs {
+    pub(crate) unwritten struct FcntlArgs {
         fd: Fd | EBADF,
         command: Undecided,
         with: Arg,
     }
 }
-/// fcntl(2). What it answers depends on the command: an `Fd`, a `CloseOnExec`, some `OpenFlags`, or nothing.
+/// fcntl(2). The descriptor (EBADF) comes before the command (EINVAL). What it answers depends on the command: an `Fd`, a `CloseOnExec`, some `OpenFlags`, or nothing.
 pub(crate) fn fcntl<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
@@ -142,13 +132,13 @@ pub(crate) fn fcntl<S: Sys>(
     Err(Early::Unwritten)
 }
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct PollArgs {
+    pub(crate) unwritten struct PollArgs {
         list(at, count): PollList,
         milliseconds: Undecided,
     }
 }
-/// poll(2). `Arg::polled` is where the list is. It goes by the process's `RLIMIT_NOFILE`.
+/// poll(2). `Arg::polled` is where the list is. It goes by the process's `RLIMIT_NOFILE`, and too many (EINVAL) come before
+/// a bad address (EFAULT).
 pub(crate) fn poll<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
@@ -157,8 +147,7 @@ pub(crate) fn poll<S: Sys>(
     Err(Early::Unwritten)
 }
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct PpollArgs {
+    pub(crate) unwritten struct PpollArgs {
         list(at, count): PollList,
         time: PlaceOrNull<TimeSpec>,
         mask: PlaceOrNull<SignalSet>,
@@ -166,6 +155,9 @@ arguments! {
     }
 }
 /// ppoll(2), like `poll`. Its fifth argument is one that only the kernel knows: poll(2), "C library/kernel differences".
+///
+/// Linux's order: the time (EFAULT, then EINVAL), how long the mask is (EINVAL), the mask (EFAULT), and then the list as in
+/// `poll`. Without a mask nobody looks at its length, so leave that unread.
 pub(crate) fn ppoll<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
@@ -174,8 +166,7 @@ pub(crate) fn ppoll<S: Sys>(
     Err(Early::Unwritten)
 }
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct UmaskArgs {
+    pub(crate) unwritten struct UmaskArgs {
         mask: Umask,
     }
 }

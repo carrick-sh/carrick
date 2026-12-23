@@ -1,7 +1,9 @@
 //! Where each call goes (DOOR): to a function in the file of its family. That gets the arguments that are declared above
 //! it, and hasn't read them yet. So whoever writes a call needs nothing from this file.
 use crate::{
-    Arg, Arguments, LinuxRegs, family, files,
+    Arguments, LinuxRegs,
+    args::Passed,
+    family, files,
     linux::{Early, LinuxThread},
     memory, pipe, signal, start, write,
 };
@@ -16,7 +18,7 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let (call, all) = cx.regs().call();
-    let passed = Passed { all };
+    let passed = Passed::new(all);
     let answer = match call {
         Call::Clone => passed.to(|args| family::clone(cx, me, args)),
         Call::Fork => answer(family::fork(cx, me)),
@@ -80,18 +82,14 @@ where
     };
     cx.regs().answer(answer)
 }
-/// What came with a call. Every call that has arguments gets them here, so whatever has to be asked of each call before
-/// anybody reads one is asked here too.
-struct Passed {
-    all: [Arg; 6],
-}
 impl Passed {
+    /// Whatever has to be asked of every call before anybody reads an argument is asked here.
     #[inline]
     fn to<A: Arguments, T: Into<Answer>>(
         &self,
         call: impl FnOnce(A) -> Result<T, Early>,
     ) -> Result<Answer, Early> {
-        answer(call(A::of(self.all)))
+        answer(call(self.declared()))
     }
 }
 fn answer(got: Result<impl Into<Answer>, Early>) -> Result<Answer, Early> {

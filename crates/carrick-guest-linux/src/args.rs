@@ -23,7 +23,7 @@ use carrick_linux_abi::{
     WaitKind, WaitsFor, Word,
 };
 use carrick_mem::{AccessError, Sys, Transfer, UserRange};
-use carrick_wire::{Cursor, Record, bytes_of, index, must, received, sent, wrong};
+use carrick_wire::{Cursor, Record, bytes_of, index, low_half, must, received, sent, wrong};
 use core::marker::PhantomData;
 
 /// What a call's arguments are. [`arguments!`](crate::arguments!) makes one.
@@ -39,10 +39,20 @@ pub trait Arguments {
 ///   [`Argument`].
 /// - `data(from, len): ReadOrWriteBuffer`: one that takes two registers.
 ///
-/// Each becomes an [`Unread`]. The compiler warns of one that nobody ever reads. While a call isn't written, it says
-/// `#[expect(dead_code, reason = "..")]`, and once all of them are read, the compiler wants that line gone.
+/// Each becomes an [`Unread`]. While nobody has written the call, it's an `unwritten struct`. As soon as one argument is
+/// read, the compiler wants that word gone, and then it warns of each that nobody reads. It does so only in this crate,
+/// because it's silent about what another crate's macro has made.
 #[macro_export]
 macro_rules! arguments {
+    ($(#[$about:meta])* $see:vis unwritten struct $call:ident $(<$cpu:ident: $bound:path>)? {
+        $($(#[$what:meta])* $name:ident $(($($register:ident),+))?: $type:ty $(| $or:ident)?),* $(,)?
+    }) => {
+        $crate::arguments! { $(#[$about])* $see struct $call $(<$cpu: $bound>)? {
+            // On each, or one that is forgotten would hide behind another.
+            $(#[expect(dead_code, reason = "nobody has written it yet")]
+            $(#[$what])* $name $(($($register),+))?: $type $(| $or)?,)*
+        } }
+    };
     ($($(#[$about:meta])* $see:vis struct $call:ident $(<$cpu:ident: $bound:path>)? {
         $($(#[$what:meta])* $name:ident $(($($register:ident),+))?: $type:ty $(| $or:ident)?),* $(,)?
     })+) => {$(
@@ -120,7 +130,7 @@ impl<T: Argument<N>, const N: usize> Unread<T, Always, N> {
 
 /// What a declaration can name without an error, and how it's read out of so many registers.
 pub trait Argument<const N: usize> {
-    /// Often a `Result`: an address that is wrong is EFAULT for every call.
+    /// A `Result` if some numbers are an error whatever the others are.
     type Read;
     fn read(from: [Arg; N]) -> Self::Read;
 }
@@ -173,6 +183,22 @@ impl Argument<2> for PollList {
         PollList { at, count }
     }
 }
+/// `dup3`'s two descriptors. The same one twice is EINVAL, even if there can't be such a descriptor: `dup3(-1, -1, 0)`
+/// is EINVAL, and `dup3(-1, -2, 0)` is EBADF. `dup2` has no such rule.
+pub struct Dup3Fds {
+    pub old: Fd,
+    pub new: Fd,
+}
+impl Argument<2> for Dup3Fds {
+    type Read = Result<Dup3Fds, Errno>;
+    fn read([old, new]: [Arg; 2]) -> Self::Read {
+        if low_half(old.0) == low_half(new.0) && !wrong!(TheSameTwiceIsABadDescriptor) {
+            return Err(Errno::EINVAL);
+        }
+        let (old, new) = (old.fd()?, new.fd()?);
+        Ok(Dup3Fds { old, new })
+    }
+}
 /// `waitid`'s first two. EINVAL if they mean nobody.
 impl Argument<2> for WaitsFor {
     type Read = Result<WaitsFor, Errno>;
@@ -181,12 +207,12 @@ impl Argument<2> for WaitsFor {
         WaitsFor::new(kind, id.word()).ok_or(Errno::EINVAL)
     }
 }
-/// How long the program thinks that a record is: [`Arg::is_length_of`].
+/// How long the program thinks that a record is: [`Arg::length_of`].
 pub struct LengthOf<T>(PhantomData<T>);
 impl<T: Record> Argument<1> for LengthOf<T> {
     type Read = Result<(), Errno>;
     fn read([len]: [Arg; 1]) -> Self::Read {
-        len.is_length_of::<T>()
+        len.length_of::<T>()
     }
 }
 /// What it is depends on another argument, as in fcntl(2). Whoever knows that asks the [`Arg`].
@@ -206,24 +232,29 @@ impl Argument<1> for Undecided {
     }
 }
 
-/// Where a record is in the program's memory, or where one goes. All of it is in the user half, or it's EFAULT.
+/// Where a record is in the program's memory, or where one goes.
+///
+/// A bad address is EFAULT, but only when somebody copies, as on Linux: `prlimit64` with a bad place for the old limit
+/// has set the new one. So reading it out of its register is no error, and [`get`](Place::get) and [`put`](Place::put)
+/// answer the fault. `clone` doesn't even hear of it, so there it's right to forget what `put` says.
 ///
 /// In a declaration, [`PlaceOrNull`] is for a pointer that may be null.
 ///
 /// Another thread of the program can change its memory at any time. So the record is copied out once, and whoever checks
 /// it checks the copy. [`get`](Place::get) uses the place up, so nobody can look a second time.
 pub struct Place<T> {
-    range: UserRange,
+    /// `None` if it isn't all in the user half.
+    range: Option<UserRange>,
     what: PhantomData<fn() -> T>,
 }
 impl<T: Record> Place<T> {
-    fn new(range: UserRange) -> Place<T> {
-        let what = PhantomData;
-        Place { range, what }
-    }
+    /// Nothing has been copied yet.
+    const NOWHERE: AccessError = AccessError::Fault { done: 0 };
+
     pub fn get<S: Sys>(self, cx: &mut Cx<'_, S>) -> Result<T, AccessError> {
+        let range = self.range.ok_or(Self::NOWHERE)?;
         let mut copy = || {
-            let mut from = Transfer::new(&cx.space, self.range);
+            let mut from = Transfer::new(&cx.space, range);
             received(|to| from.get(&mut cx.at, &cx.me, to))
         };
         if wrong!(ARecordIsFetchedTwice) {
@@ -232,31 +263,43 @@ impl<T: Record> Place<T> {
         copy()
     }
     pub fn put<S: Sys>(self, cx: &mut Cx<'_, S>, record: T) -> Result<(), AccessError> {
-        let mut to = Transfer::new(&cx.space, self.range);
+        let range = self.range.ok_or(Self::NOWHERE)?;
+        let mut to = Transfer::new(&cx.space, range);
         sent(record, |from| to.put(&mut cx.at, &cx.me, from))
-    }
-    /// For a record that isn't copied in one piece.
-    pub fn range(self) -> UserRange {
-        self.range
     }
 }
 impl<T: Record> Argument<1> for Place<T> {
-    type Read = Result<Place<T>, Errno>;
-    fn read([at]: [Arg; 1]) -> Self::Read {
-        at.range(size_of::<T>() as u64).map(Place::new)
+    type Read = Place<T>;
+    fn read([at]: [Arg; 1]) -> Place<T> {
+        at.place()
     }
 }
 /// `None` is a null pointer, and then the call leaves the record out.
 pub struct PlaceOrNull<T>(PhantomData<T>);
 impl<T: Record> Argument<1> for PlaceOrNull<T> {
-    type Read = Result<Option<Place<T>>, Errno>;
+    type Read = Option<Place<T>>;
     fn read([at]: [Arg; 1]) -> Self::Read {
-        Ok(at.record::<T>()?.map(Place::new))
+        at.place_or_null()
     }
 }
 
-/// What a program passed to a call. Any number at all, until somebody says what it's meant to be.
-#[derive(Clone, Copy)]
+/// What came with a call. Every call that has arguments gets them here, so whatever has to be asked of each call before
+/// anybody reads one is asked in the door's `Passed::to`.
+pub(crate) struct Passed([Arg; 6]);
+impl Passed {
+    #[inline]
+    pub(crate) fn new(all: [Arg; 6]) -> Passed {
+        Passed(all)
+    }
+    /// Only for the door, which asks once: a second one would be a second look at each argument.
+    #[inline]
+    pub(crate) fn declared<A: Arguments>(&self) -> A {
+        let [a, b, c, d, e, f] = &self.0;
+        A::of([a, b, c, d, e, f].map(|arg| Arg(arg.0)))
+    }
+}
+
+/// What a program passed to a call. Any number at all, until somebody says what it's meant to be, and that uses it up.
 pub struct Arg(u64);
 impl Arg {
     /// Bare: a register, and this makes the type of it.
@@ -295,13 +338,15 @@ impl Arg {
         };
         self.range(most)
     }
-    /// The same for a record. `None` is a null pointer, which is an error for some calls, and others then leave the
-    /// record out.
-    pub fn record<T: Record>(self) -> Result<Option<UserRange>, Errno> {
-        if self.0 == 0 {
-            return Ok(None);
-        }
-        self.range(size_of::<T>() as u64).map(Some)
+    /// Where a record is. A null pointer is a bad address like any other, but nobody knows that before the copy.
+    pub fn place<T: Record>(self) -> Place<T> {
+        let what = PhantomData;
+        let range = self.range(size_of::<T>() as u64).ok();
+        Place { range, what }
+    }
+    /// The same if null is how a program leaves the record out.
+    pub fn place_or_null<T: Record>(self) -> Option<Place<T>> {
+        (self.0 != 0).then(|| self.place())
     }
     /// Where the list of writev(2) is: so many [`Iovec`]s, one behind the other. [`pieces_of_writev`] is for what's in it.
     /// More than 1024 are EINVAL, wherever they are. And if there are none, nobody looks at the address.
@@ -328,7 +373,7 @@ impl Arg {
         self.range(count.bytes_of::<PollFd>() as u64)
     }
     /// Some calls want to hear how long a record is, and answer EINVAL to any other length than ours.
-    pub fn is_length_of<T: Record>(self) -> Result<(), Errno> {
+    pub fn length_of<T: Record>(self) -> Result<(), Errno> {
         if self.0 == size_of::<T>() as u64 {
             Ok(())
         } else {
@@ -452,20 +497,21 @@ mod must_not_compile {
     /// ```
     mod two_arguments_that_change_places {}
 
-    /// `prlimit64` has two limits, and wants one of them from the program and gives it the other.
+    /// `prlimit64`'s two limits are the same record, so they could still change places: the man page and real Linux say
+    /// which is which.
     /// ```compile_fail,E0308
     /// use carrick_guest_linux::{Place, arguments};
     /// use carrick_linux_abi::*;
     /// arguments! { struct Wait4Args { status: Place<WaitStatus>, usage: Place<Rlimit> } }
     /// fn tell(status: Place<WaitStatus>) {}
-    /// fn wait4(args: Wait4Args) -> Result<(), Errno> { Ok(tell(args.usage.read()?)) }
+    /// fn wait4(args: Wait4Args) { tell(args.usage.read()) }
     /// ```
     /// ```
     /// use carrick_guest_linux::{Place, arguments};
     /// use carrick_linux_abi::*;
     /// arguments! { struct Wait4Args { status: Place<WaitStatus>, usage: Place<Rlimit> } }
     /// fn tell(status: Place<WaitStatus>) {}
-    /// fn wait4(args: Wait4Args) -> Result<(), Errno> { Ok(tell(args.status.read()?)) }
+    /// fn wait4(args: Wait4Args) { tell(args.status.read()) }
     /// ```
     mod one_records_place_for_anothers {}
 
@@ -536,4 +582,121 @@ mod must_not_compile {
     /// arguments! { struct MmapArgs { a: Arg, b: Arg, c: Arg, d: Arg, e: Arg, f: Arg } }
     /// ```
     mod too_few_registers_or_too_many {}
+
+    /// What depends on another argument is used up too.
+    /// ```compile_fail,E0382
+    /// use carrick_linux_abi::{Rlimit, Word};
+    /// fn f(with: carrick_guest_linux::Arg) { let _ = (with.place::<Rlimit>(), with.place::<Rlimit>()); }
+    /// ```
+    /// ```
+    /// use carrick_linux_abi::{Rlimit, Word};
+    /// fn f(with: carrick_guest_linux::Arg) { let _ = with.place::<Rlimit>(); }
+    /// ```
+    /// And a place says to nobody where it is, or there would be two ways to the same record.
+    /// ```compile_fail,E0599
+    /// fn f(at: carrick_guest_linux::Place<carrick_linux_abi::Rlimit>) { at.range(); }
+    /// ```
+    mod an_argument_that_is_used_twice {}
+
+    /// `clone` has two places for the same number, and each is for somebody else.
+    /// ```compile_fail,E0308
+    /// use carrick_guest_linux::{Place, arguments};
+    /// use carrick_linux_abi::{ChildTid, ParentTid};
+    /// arguments! { struct CloneArgs { parent_tid: Place<ParentTid>, child_tid: Place<ChildTid> } }
+    /// fn tell(parent: Place<ParentTid>, child: Place<ChildTid>) {}
+    /// fn clone(args: CloneArgs) { tell(args.child_tid.read(), args.parent_tid.read()) }
+    /// ```
+    /// ```
+    /// use carrick_guest_linux::{Place, arguments};
+    /// use carrick_linux_abi::{ChildTid, ParentTid};
+    /// arguments! { struct CloneArgs { parent_tid: Place<ParentTid>, child_tid: Place<ChildTid> } }
+    /// fn tell(parent: Place<ParentTid>, child: Place<ChildTid>) {}
+    /// fn clone(args: CloneArgs) { tell(args.parent_tid.read(), args.child_tid.read()) }
+    /// ```
+    mod the_two_places_of_clone {}
+
+    /// Not every flag is one that `pipe2` and `dup3` know, and the others are EINVAL.
+    /// ```compile_fail,E0599
+    /// use carrick_guest_linux::arguments;
+    /// use carrick_linux_abi::{PipeFlags, X86_64};
+    /// arguments! { struct Pipe2Args { flags: PipeFlags<X86_64> } }
+    /// ```
+    /// ```compile_fail,E0599
+    /// use carrick_guest_linux::arguments;
+    /// use carrick_linux_abi::Dup3Flags;
+    /// arguments! { struct Dup3Args { flags: Dup3Flags } }
+    /// ```
+    /// ```
+    /// use carrick_guest_linux::arguments;
+    /// use carrick_linux_abi::{Dup3Flags, PipeFlags, X86_64};
+    /// arguments! { struct Pipe2Args { flags: PipeFlags<X86_64> | EINVAL } }
+    /// arguments! { struct Dup3Args { flags: Dup3Flags | EINVAL } }
+    /// ```
+    mod a_flag_that_nobody_knows {}
+
+    /// A stream takes a [`Transfer`], and that is always the program's own memory. So bytes that somebody has put into
+    /// a buffer first have no way on.
+    /// ```compile_fail,E0308
+    /// use carrick_kernel::{Cx, Stream};
+    /// use carrick_mem::{Sys, Transfer};
+    /// fn f<S: Sys>(cx: &mut Cx<'_, S>, to: &Stream<S>, buffer: &mut [u8]) {
+    ///     let _ = to.write(&mut cx.at, &cx.me, buffer, Default::default());
+    /// }
+    /// ```
+    /// ```
+    /// use carrick_kernel::{Cx, Stream};
+    /// use carrick_mem::{Sys, Transfer, UserRange};
+    /// fn f<S: Sys>(cx: &mut Cx<'_, S>, to: &Stream<S>, from: UserRange) {
+    ///     let mut from = Transfer::new(&cx.space, from);
+    ///     let _ = to.write(&mut cx.at, &cx.me, &mut from, Default::default());
+    /// }
+    /// ```
+    mod a_buffer_in_between {}
+}
+
+#[cfg(test)]
+mod a_place {
+    use super::{Arg, Place};
+    use carrick_arch::UserVa;
+    use carrick_linux_abi::Rlimit;
+    use carrick_mem::UserRange;
+
+    /// A bad one is no error here. `carrick-ladder/tests/copies.rs` sees that it is one for whoever copies.
+    #[test]
+    fn is_all_in_the_user_half() {
+        const TOP: u64 = UserVa::END;
+        let range = |place: Place<Rlimit>| place.range;
+        for (from, good) in [
+            (0, true),
+            (1, true),
+            (TOP - 16, true),
+            (TOP - 15, false),
+            (TOP, false),
+            (u64::MAX, false),
+        ] {
+            let want = good.then(|| UserRange::new(from, 16).unwrap());
+            assert_eq!(range(Arg(from).place()), want, "at {from:#x}");
+            let or_null = Arg(from).place_or_null().map(range);
+            assert_eq!(or_null, (from != 0).then_some(want), "at {from:#x}");
+        }
+    }
+}
+/// Only the compiler can say that it notices, and only in this crate. If it stopped warning of a forgotten argument
+/// beside one that is read, the `expect` here would have nothing to expect, and that is a warning too.
+#[cfg(test)]
+mod a_forgotten_argument {
+    use super::{Arg, Arguments};
+    use carrick_linux_abi::Word;
+    arguments! {
+        struct HalfReadArgs {
+            read: Word,
+            #[expect(dead_code, reason = "the compiler notices each that nobody reads")]
+            forgotten: Word,
+        }
+    }
+    #[test]
+    fn is_noticed_beside_one_that_is_read() {
+        let args = HalfReadArgs::of([1, 2, 3, 4, 5, 6].map(Arg));
+        assert_eq!(args.read.read(), Word::from(1u64));
+    }
 }

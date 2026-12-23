@@ -15,13 +15,12 @@ pub(crate) struct OfProcess {}
 pub(crate) struct OfThread {}
 
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct KillArgs {
+    pub(crate) unwritten struct KillArgs {
         whom: Whom | ESRCH,
         signal: Option<Signal> | EINVAL,
     }
 }
-/// kill(2). Nobody there comes before a bad signal.
+/// kill(2). Nobody there (ESRCH) comes before a bad signal (EINVAL).
 pub(crate) fn kill<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
@@ -30,13 +29,13 @@ pub(crate) fn kill<S: Sys>(
     Err(Early::Unwritten)
 }
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct TkillArgs {
+    pub(crate) unwritten struct TkillArgs {
         thread: Tid | EINVAL,
         signal: Option<Signal> | EINVAL,
     }
 }
-/// tkill(2). The first argument is a `Tid`. Nobody there comes before a bad signal.
+/// tkill(2). The first argument is a `Tid`, and no such number is EINVAL. Nobody there (ESRCH) comes before a bad signal
+/// (EINVAL).
 pub(crate) fn tkill<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
@@ -45,8 +44,7 @@ pub(crate) fn tkill<S: Sys>(
     Err(Early::Unwritten)
 }
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct RtSigactionArgs {
+    pub(crate) unwritten struct RtSigactionArgs {
         signal: Signal | EINVAL,
         new: PlaceOrNull<SigAction>,
         old: PlaceOrNull<SigAction>,
@@ -54,6 +52,9 @@ arguments! {
     }
 }
 /// sigaction(2), with a fourth argument that only the kernel knows.
+///
+/// Linux's order: how long the mask is (EINVAL), the new action (EFAULT), the signal (EINVAL). If the place for the old
+/// action is bad, it's EFAULT, and the new one is set all the same.
 pub(crate) fn rt_sigaction<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
@@ -62,8 +63,7 @@ pub(crate) fn rt_sigaction<S: Sys>(
     Err(Early::Unwritten)
 }
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct RtSigprocmaskArgs {
+    pub(crate) unwritten struct RtSigprocmaskArgs {
         how: Undecided,
         new: PlaceOrNull<SignalSet>,
         old: PlaceOrNull<SignalSet>,
@@ -71,6 +71,9 @@ arguments! {
     }
 }
 /// sigprocmask(2), with a fourth argument that only the kernel knows.
+///
+/// Linux's order: how long the mask is (EINVAL), the new mask (EFAULT), how (EINVAL). Without a new mask nobody looks at how.
+/// If the place for the old mask is bad, it's EFAULT, and the new one holds all the same.
 pub(crate) fn rt_sigprocmask<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
@@ -79,13 +82,13 @@ pub(crate) fn rt_sigprocmask<S: Sys>(
     Err(Early::Unwritten)
 }
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct SigaltstackArgs {
+    pub(crate) unwritten struct SigaltstackArgs {
         new: PlaceOrNull<SigStack>,
         old: PlaceOrNull<SigStack>,
     }
 }
-/// sigaltstack(2)
+/// sigaltstack(2). Linux's order: the new one (EFAULT), what is in it (EINVAL, ENOMEM), then the place for the old one
+/// (EFAULT), and by then the new one is set.
 pub(crate) fn sigaltstack<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,

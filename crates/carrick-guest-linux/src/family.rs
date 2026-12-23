@@ -7,7 +7,7 @@ use crate::{
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    ExitCode, Pid, SigInfo, Status, Tid, TidWord, WaitStatus, WaitsFor, Whom, Word,
+    ChildTid, ExitCode, ParentTid, Pid, SigInfo, Status, Tid, WaitStatus, WaitsFor, Whom, Word,
 };
 use carrick_mem::Sys;
 
@@ -17,17 +17,18 @@ pub(crate) struct OfProcess {}
 pub(crate) struct OfThread {}
 
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct CloneArgs {
+    pub(crate) unwritten struct CloneArgs {
         flags: Undecided,
         stack: Undecided,
-        parent_tid: Place<TidWord>,
-        child_tid: Place<TidWord>,
+        parent_tid: Place<ParentTid>,
+        child_tid: Place<ChildTid>,
         tls: Word,
     }
 }
 /// clone(2), in x86-64's order on both CPUs. The parent hears which thread is new. If that is in a process of its own,
 /// it's [`Tid::first_of`] that.
+///
+/// Bad places for the numbers are no error at all: the child is there, and nobody hears of it. So forget what `put` says.
 pub(crate) fn clone<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
@@ -40,8 +41,7 @@ pub(crate) fn fork<S: Sys>(_: &mut Cx<'_, S>, _: &LinuxThread<S>) -> Result<Pid,
     Err(Early::Unwritten)
 }
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct Wait4Args {
+    pub(crate) unwritten struct Wait4Args {
         whom: Whom | ESRCH,
         status: PlaceOrNull<WaitStatus>,
         options: Undecided,
@@ -50,8 +50,8 @@ arguments! {
 }
 /// wait4(2). `None` if children are there, and none has ended yet.
 ///
-/// Without children it's ECHILD, wherever the status goes. If that address is bad, it's EFAULT, and the child has been
-/// waited for all the same.
+/// Linux's order: the options (EINVAL), whom (ESRCH), then whether there are children (ECHILD). If the place for the
+/// status is bad, it's EFAULT, and the child has been waited for all the same.
 pub(crate) fn wait4<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
@@ -60,8 +60,7 @@ pub(crate) fn wait4<S: Sys>(
     Err(Early::Unwritten)
 }
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct WaitidArgs {
+    pub(crate) unwritten struct WaitidArgs {
         whom(kind, id): WaitsFor,
         news: PlaceOrNull<SigInfo>,
         options: Undecided,
@@ -70,6 +69,13 @@ arguments! {
 }
 /// waitid(2), whose fifth argument only the kernel knows: wait(2), "C library/kernel differences". The first two are a
 /// `WaitKind` and a word, which make a `WaitsFor`, and it writes a `ChildNews`.
+///
+/// Linux writes the news last, and even if there are none: without children it's ECHILD, and the news are zeros. So a bad
+/// place is EFAULT whatever else is wrong, and by then a child has been waited for. Otherwise it's bad options or whom
+/// (EINVAL), then no children (ECHILD).
+///
+/// It writes two parts of a `SigInfo` and leaves the bytes between them alone, so `Place::put` is no use here. A way to put
+/// the parts comes with the call.
 pub(crate) fn waitid<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
@@ -78,8 +84,7 @@ pub(crate) fn waitid<S: Sys>(
     Err(Early::Unwritten)
 }
 arguments! {
-    #[expect(dead_code, reason = "nobody has written it yet")]
-    pub(crate) struct ExitArgs {
+    pub(crate) unwritten struct ExitArgs {
         code: ExitCode,
     }
 }

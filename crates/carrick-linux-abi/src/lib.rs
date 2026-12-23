@@ -37,9 +37,9 @@ pub use call::{
     Aarch64, Answer, ByteCount, Call, Cpu, FromAnyArg, FromArg, X86_64, aarch64, x86_64,
 };
 pub use errno::{Errno, Refusal, or};
-pub use fd::{Access, CloseOnExec, Fd, FdWord, OpenFlag, OpenFlags};
+pub use fd::{Access, CloseOnExec, Dup3Flags, Fd, FdWord, OpenFlag, OpenFlags, PipeFlags};
 pub use payload::Payload;
-pub use pid::{Group, Pid, Tid, TidWord, WaitKind, WaitsFor, Whom};
+pub use pid::{ChildTid, Group, ParentTid, Pid, Tid, WaitKind, WaitsFor, Whom};
 pub use program::{BadProgram, Part, Program};
 pub use records::*;
 pub use signal::{Signal, SignalSet};
