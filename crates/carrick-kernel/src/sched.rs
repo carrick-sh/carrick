@@ -40,8 +40,9 @@ pub struct ThisCpu<S: Sys> {
     /// The number of the thread that runs here, for the trace. 0 is none.
     pub(crate) thread: Cell<u64>,
     /// An interrupt, an answer of the host or a time has come here since this CPU last looked for a thread, and may
-    /// have made one ready. It looks before it goes on with a program, however long the thread that it has now stays
-    /// in the kernel. An interrupt that was only for the CPU itself, such as a flush, doesn't count.
+    /// have made one ready. Or somebody here has let a [prompt](Thread::is_prompt) thread go first, for whatever
+    /// reason. This CPU looks before it goes on with a program, however long the thread that it has now stays in the
+    /// kernel. An interrupt that was only for the CPU itself, such as a flush, doesn't count.
     pub(crate) came: Cell<bool>,
 }
 impl<S: Sys> ThisCpu<S> {
@@ -432,8 +433,8 @@ impl RunQueue {
         this.state.set(SeatState::Saved);
         Some(seat)
     }
-    /// It is the next to run, if it's here at all.
-    fn hurry(&mut self, seat: NonNull<Seat>) {
+    /// It is the next to run, if it's here at all. Says whether it is.
+    fn hurry(&mut self, seat: NonNull<Seat>) -> bool {
         let mut before: Option<NonNull<Seat>> = None;
         let mut next = self.first;
         while let Some(this) = next {
@@ -451,8 +452,9 @@ impl RunQueue {
                 }
                 at.next.set(self.first.replace(this))
             }
-            return;
+            return true;
         }
+        false
     }
     /// `more` is how many objects have enrolled on this CPU since it last slept, less those that it has granted or
     /// taken back.
@@ -603,17 +605,20 @@ unsafe fn leave<A: Arch>(seat: *const Seat, left: Left) {
 /// # Safety
 /// As for [`RunQueue::put`]. From here on the thread may end at any time, and take `seat` with it.
 unsafe fn ready<A: Arch>(seat: NonNull<Seat>, at: &mut At<'_, Drain>) {
-    let queue = Desk::<A>::here().queue;
+    let desk = Desk::<A>::here();
     // SAFETY: the caller's.
-    let cpu = queue.with(at, |queue, _| unsafe {
+    let (cpu, joins) = desk.queue.with(at, |queue, _| unsafe {
         // In here, because whoever ends its process looks here after that. So one of the two sees the other.
         let joins = if seat.as_ref().thread::<A>().as_ref().is_prompt() {
             Joins::AtTheFront
         } else {
             Joins::AtTheEnd
         };
-        queue.put(seat, joins)
+        (queue.put(seat, joins), joins)
     });
+    if joins == Joins::AtTheFront && !wrong!(KillerForgetsWhoSlept) {
+        desk.cpu.came.set(true)
+    }
     if let Some(cpu) = cpu
         && !wrong!(QueueDoesntWake)
     {
@@ -626,8 +631,13 @@ unsafe fn ready<A: Arch>(seat: NonNull<Seat>, at: &mut At<'_, Drain>) {
 /// The thread has just been killed. If it waits for a CPU, it's the next to get one.
 pub(crate) fn hurry<A: Arch>(seat: &Seat, at: &mut At<'_, MembersL>) {
     if !wrong!(KilledWaitsItsTurn) {
-        let queue = Desk::<A>::here().queue;
-        queue.with(at, |queue, _| queue.hurry(NonNull::from(seat)))
+        let desk = Desk::<A>::here();
+        let waits = desk
+            .queue
+            .with(at, |queue, _| queue.hurry(NonNull::from(seat)));
+        if waits && !wrong!(KillerForgetsWhoWaits) {
+            desk.cpu.came.set(true)
+        }
     }
 }
 
@@ -1039,7 +1049,8 @@ mod tests {
             for one in &all[..3] {
                 put(&mut queue, one);
             }
-            queue.hurry(NonNull::from(&all[killed]));
+            let waits = queue.hurry(NonNull::from(&all[killed]));
+            assert_eq!(waits, killed < 3, "{killed} is in the queue");
             put(&mut queue, &all[3]);
             assert_eq!(
                 order(&mut queue, &all),

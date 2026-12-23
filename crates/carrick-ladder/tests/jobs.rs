@@ -14,7 +14,7 @@ use carrick_ladder::{
         kill, kill_without_interrupt, launch, launch_as, only_one_is_at, page, refused, short,
         sorted, stop, stop_beside, took, write, writers,
     },
-    toy::{PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
+    toy::{KILL, PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
 };
 use carrick_mem::{Bytes, Sys};
 use carrick_sync::{At, Ended, Gate, ObjectL, State, Top, Until};
@@ -38,6 +38,8 @@ const STUCK: &[u8] = &[];
 const STUCK_CHILD: Step = Step::Call([START_BESIDE, CODE, 0]);
 /// The same, but it waits for the child.
 const SLEEP: Step = Step::Call([START, CODE, 0]);
+/// Kills the program that it has started last.
+const KILL_IT: Step = Step::Call([KILL, 0, 0]);
 /// Hands on the toy's token.
 const PASS_ON: Step = Step::Call([PASS, 0, 0]);
 /// It computes, and never calls the kernel. It comes to one place after the other, for ever.
@@ -378,6 +380,79 @@ fn a_command_without_an_interrupt() {
         assert_eq!(slow.news, [(1, News::Loaded), (1, KILLED)]);
         stop(host)
     })
+}
+/// The same with the answer that a program waits for. That one gets the CPU too.
+#[test]
+fn an_answer_without_an_interrupt() {
+    alone("an_answer_without_an_interrupt", || {
+        let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        // The first line fills the stream, so the second one waits until the host has taken that.
+        let writer = code(&[write(CODE, PAGE), write(CODE, 1), LEAVE]);
+        launch(&mut host, 1, [0, 1, 0], &writer);
+        let mut sends = slow.keep(&mut host, |_, asked| matches!(asked, Request::Send { .. }));
+        about_to_call(&mut host, &mut slow, 2);
+        let [_, _, both] = host.out();
+        host.hold(WAIT);
+        let send = sends.pop().expect("it writes");
+        host.answer_without_interrupt(send, took(PAGE));
+        host.let_go(HERE);
+        // An answer to what the writer says next would be an interrupt.
+        let kept = slow.keep(&mut host, |_, _| true);
+        only_one_is_at(&host, WAIT);
+        let [_, _, one] = host.out();
+        assert_eq!(one, both - 1, "its answer is here, and no interrupt comes");
+        for asked in kept {
+            slow.take(&mut host, asked)
+        }
+        stop_beside(&mut host);
+        host.let_go(WAIT);
+        serve(&mut host, &mut slow);
+        slow.news[2..].sort_by_key(|(job, _)| *job);
+        assert_eq!(slow.news[2..], [(1, EXITED), (2, KILLED)]);
+        host.wait_for_the_end()
+    })
+}
+/// One CPU. A program kills its child, and then computes. The child gets the CPU all the same, whether it sleeps or
+/// has yet to run for the first time. Nothing interrupts the CPU meanwhile: no command comes, and no answer.
+#[test]
+fn a_program_kills_another_one() {
+    alone("a_program_kills_another_one", || {
+        let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        let first = [
+            STUCK_CHILD,
+            Step::Load(NEXT),
+            Step::Load(THERE),
+            KILL_IT,
+            Step::Load(HERE),
+        ];
+        let second = [STUCK_CHILD, KILL_IT];
+        let program = code(&[&first[..], &second, &COMPUTE].concat());
+        host.hold(NEXT);
+        launch(&mut host, 1, [0; 3], &program);
+        serve(&mut host, &mut slow);
+        // Nobody has such a job. But the command interrupts the CPU, and so the child gets it. Its load is stuck.
+        kill(&mut host, 3);
+        let with_child = goes_on(&mut host, &mut slow, NEXT, THERE);
+        let what = "a killed program waits for the one that has killed it";
+        let without = goes_on(&mut host, &mut slow, THERE, HERE);
+        assert_eq!(without, with_child - 1, "{what}: it slept");
+        let without = goes_on(&mut host, &mut slow, HERE, WAIT);
+        assert_eq!(without, with_child - 1, "{what}: it is new");
+        stop_beside(&mut host);
+        host.let_go(WAIT);
+        serve(&mut host, &mut slow);
+        assert_eq!(slow.news, [(1, News::Loaded), (1, KILLED)]);
+        host.wait_for_the_end()
+    })
+}
+/// The one CPU goes on until it's held at the next place. Says how many kernel stacks are out then.
+fn goes_on(host: &mut Host, slow: &mut Slow, from: u64, to: u64) -> u64 {
+    host.hold(to);
+    host.let_go(from);
+    serve(host, slow);
+    only_one_is_at(host, to);
+    let [_, _, stacks] = host.out();
+    stacks
 }
 /// One CPU. A program is held there before some calls, and computes after them. The CPU has seen each answer of the
 /// host, but for the question for a command.

@@ -1,11 +1,13 @@
-//! A second personality, with six calls: write a line to one of two outputs, exit, start a program and wait for it
-//! or not, and pass a token. It shows that nothing in the core belongs to Linux.
+//! A second personality, with seven calls: write a line to one of two outputs, exit, start a program and wait for it
+//! or not, kill it, and pass a token. It shows that nothing in the core belongs to Linux.
 #[cfg(not(target_os = "none"))]
 use crate::fake_cpu::FakeRegs;
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserRegs, UserVa, VaRange};
 use carrick_kernel::*;
 use carrick_mem::*;
-use carrick_sync::{Alerts, At, Drain, Ended, Gate, ObjectL, State, Top, Until};
+use carrick_sync::{
+    Alerts, At, Drain, Ended, Gate, Law, Level, Locked, ObjectL, State, Top, Until,
+};
 use carrick_wire::{End, How, PersonalityName, Racy, StartError};
 use core::fmt::Write;
 
@@ -22,6 +24,8 @@ pub const PASS: u64 = 4;
 pub const START_BESIDE: u64 = 5;
 /// As `WRITE_LINE`, but to standard error.
 pub const WRITE_ERROR: u64 = 6;
+/// Takes nothing. Kills the program that it has started last, if there is one, and answers 0 at once.
+pub const KILL: u64 = 7;
 /// Bytes in a toy program. They cross the kernel's stack, which is small.
 pub const MAX_CODE: usize = 256;
 
@@ -187,6 +191,7 @@ where
                 toy: self,
                 number,
                 process: process.clone(),
+                child: Locked::new(Child(None)),
             },
         )?;
         Ok(Roles {
@@ -260,6 +265,13 @@ struct ToyThread<S: Sys> {
     toy: &'static Toy<S>,
     number: u64,
     process: Ref<ToyProcess<S>>,
+    child: Locked<Child<S>, ObjectL, S>,
+}
+/// The program that it has started last.
+struct Child<S: Sys>(Option<Ref<Process<S>>>);
+impl<S: Sys> Law for Child<S> {
+    /// Nobody waits for it here.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> Pooled for ToyThread<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -324,7 +336,15 @@ impl<S: Sys> ToyThread<S> {
                 },
             )
             .or(Err(Refusal::NoStart))?;
+        self.child
+            .with(&mut cx.at, |last, _| last.0 = Some(child.clone()));
         Ok(child)
+    }
+    fn kill(&self, cx: &mut Cx<'_, S>) {
+        let child = self.child.with(&mut cx.at, |last, _| last.0.clone());
+        if let Some(child) = child {
+            child.end(&mut cx.at, Kill::Asked)
+        }
     }
 }
 impl<S: Sys> ThreadRole<S> for ToyThread<S>
@@ -346,6 +366,10 @@ where
             START => range.and_then(|program| self.start(cx, program)),
             START_BESIDE => range.and_then(|program| self.start_beside(cx, program).map(|_| 0)),
             PASS => self.pass(cx),
+            KILL => {
+                self.kill(cx);
+                Ok(0)
+            }
             _ => Err(Early::Refused(Refusal::NoSuchCall)),
         };
         match answer {
