@@ -232,6 +232,10 @@ pub(super) fn idle() {
 }
 
 /// The hardware tells every CPU, but only [`finish_flush`] knows that they have all done it.
+///
+/// An entry goes from one page to another in the steps that the Arm manual wants (DDI 0487N.a, D8.17.2, R_DDMVT). The
+/// caller has taken the old one out. The barrier here shows that to every CPU's walks before the CPUs forget the old
+/// one. `finish_flush` waits for them. Then comes the new entry, and [`publish_entries`].
 pub(super) fn start_flush(id: u64, first: u64, pages: usize) {
     /// From here on it's quicker to drop the whole space than to name its pages.
     const MANY: usize = 512;
@@ -251,12 +255,13 @@ pub(super) fn finish_flush() {
     if wrong!(FlushSkipsBarrier) {
         return;
     }
-    // SAFETY: only waits.
+    // SAFETY: only waits. After the first every other CPU has finished, and this one after both (DDI 0487N.a, D8.17.9,
+    // I_YNJCP and I_BLDZX).
     unsafe { asm!("dsb ish; isb") }
 }
 pub(super) fn publish_entries() {
-    // SAFETY: only waits. The first makes the entries visible to every CPU's walks, and the second
-    // makes this CPU's next instructions look after that.
+    // SAFETY: only waits. The first makes the entries visible to every CPU's walks. Only the CPU that wrote them can do
+    // that (DDI 0487N.a, D8.2.6.1, R_SPVBD). The second makes this CPU's next instructions look after that.
     unsafe { asm!("dsb ishst; isb") }
 }
 /// Makes `table` the program's half of the address space, on this CPU.

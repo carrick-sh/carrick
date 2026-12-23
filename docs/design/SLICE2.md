@@ -253,6 +253,8 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 
 *Time:* `a_big_space_is_written_again` prints it, for a program that writes to each of 6,000 pages after a fork.
 
+*Its limit:* a fork holds the layout lock from its first page to its last, and a kill waits until it's over. On nested KVM that took 20 ms for 1 GiB of touched pages, about as long as on Linux there, and 103 ms at worst. #4596 has the numbers.
+
 ### F3 A second process, and the container that both are in (C)
 
 *Files:* `carrick-kernel/src/{fork,container,process,thread,sched,job}.rs`; `carrick-ladder/kernel/row_tests.rs`; `carrick-sync/src/word.rs`, for a thread that is queued though it never slept. The bodies of F0's signatures.

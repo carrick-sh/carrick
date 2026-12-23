@@ -847,7 +847,7 @@ impl<S: Sys> Space<S> {
         if there.is_ok_and(|now| now.is_some_and(|now| may(now, access))) {
             // Somebody else has repaired it, or this CPU refused by what it still knew. A program that comes back
             // to it looks again. The kernel's own copy goes on at once, and an Arm CPU without FEAT_ETS2 needs a
-            // barrier before that (DESIGN.md D7).
+            // barrier before that (DESIGN.md D7; Arm DDI 0487N.a, D8.2.6.1, R_NNFPF).
             if !wrong!(ACopyGoesOnWithoutABarrier) {
                 S::A::publish_entries()
             }
@@ -868,6 +868,8 @@ impl<S: Sys> Space<S> {
             Some(_) => wrong!(BreakDoesntFlush),
             None => wrong!(RaisedRightDoesntFlush),
         };
+        // The old entry out, a flush, and only then the new one: no two CPUs may have different pages here (Arm DDI
+        // 0487N.a, D8.17.2, R_WHZWS).
         self.take_entry(at, front, n, va, own, &mut old);
         if forgets {
             old.pretend()
