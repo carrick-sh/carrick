@@ -258,7 +258,8 @@ impl<'a, S: Sys> Cx<'a, S> {
         }
     }
     /// Behind everybody who is ready. Returns at once if nobody is. It doesn't look for a kill, because whoever
-    /// goes back to its program does.
+    /// goes back to its program does. A thread that has been killed goes before all others, so it has its CPU again at
+    /// once. A loop that may last therefore needs [`breathe`](Cx::breathe).
     ///
     /// Not while the caller has a turn that others wait for, such as a flag in a gate that says who copies. The locks
     /// can't tell. Those others would wait for whatever program runs next, and that may compute for ever.

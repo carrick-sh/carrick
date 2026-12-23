@@ -1,0 +1,266 @@
+//! Rows about threads, the times that they wait for, and how a process loads and ends.
+use super::{
+    AIM, BUSY, BUSY_CPUS, BUSY_FOR, Does, ENDED, FIRST, MOST_TURNS, Machine, NOBODY, OURS, ROW,
+    Row, SLEPT_ON, late, left, record, ring_at, round_done, rounds, shared, takes_a_busy_lock,
+    total, turn,
+};
+use carrick_arch::{Arch, KernelStack};
+use carrick_kernel::Launch;
+use carrick_ladder::{
+    hoard::{ENOUGH, Hoard, SIZES},
+    one_each::Cpu,
+};
+use carrick_mem::{Bytes, Sys};
+use carrick_sync::{Platform, SpinLock, Ticks, Until};
+use carrick_wire::{Count, End, How, StartError, bytes_of};
+use core::{
+    cell::Cell,
+    hint::spin_loop,
+    ptr::{self, null_mut},
+    sync::atomic::Ordering::{Acquire, Relaxed, Release},
+};
+
+/// Whether `test` is one of these. Then it has passed.
+pub fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
+    match test {
+        "each_cpu_ran_a_thread" => (1..rounds()).for_each(|_| row.each_cpu_runs_one()),
+        "two_threads_pass_a_token" => row.two_threads_pass_a_token(),
+        "a_load_that_fails_ends_the_process" => row.a_load_that_fails_ends_the_process(),
+        "a_launch_without_memory" => row.a_launch_without_memory(),
+        "a_process_ends_in_order" => row.a_process_ends_in_order(),
+        "a_panic_is_recorded" => row.together([Does::Panic, Does::End(StartError::BadProgram)]),
+        "an_idle_cpu_keeps_no_space" => row.an_idle_cpu_keeps_no_space(),
+        "a_wait_ends_in_time_on_an_idle_cpu" => row.a_wait_ends_in_time_on_an_idle_cpu(),
+        "an_earlier_time_moves_the_alarm" => row.an_earlier_time_moves_the_alarm(),
+        "a_busy_lock_is_left_to_whoever_waits" => row.a_busy_lock_is_left_to_whoever_waits(),
+        "a_time_on_another_cpus_clock" => row.together([0, 1].map(Does::SharesAClock)),
+        _ => return false,
+    }
+    true
+}
+
+impl Row<'_, '_, '_> {
+    fn two_threads_pass_a_token(&mut self) {
+        let times = rounds().div_ceil(4);
+        // The first is woken just while it goes to sleep: see `AIM`.
+        self.together([Does::Pass(0, times), Does::PassAwake(1, times)]);
+        // Here one CPU does nearly all of it. The other wakes, and finds nothing.
+        self.together([Does::Pass(0, times), Does::Pass(1, times)]);
+    }
+    fn a_load_that_fails_ends_the_process(&mut self) {
+        for _ in 0..rounds() {
+            for (why, how) in [
+                (StartError::NoMemory, How::OutOfMemory),
+                (StartError::BadProgram, How::Killed),
+                (StartError::SharedPage, How::Killed),
+                (StartError::Killed, How::Killed),
+            ] {
+                let process = self.launch(Does::End(why));
+                let loaded = process.loaded(self.at, self.me, Until::default());
+                assert_eq!(loaded.expect("nobody kills the first thread"), Err(why));
+                assert_eq!(self.end_of(&process), End { how, code: 0 });
+            }
+            let nobody = self.try_to_launch(NOBODY, &[]);
+            assert_eq!(nobody.err(), Some(StartError::NoPersonality));
+            round_done();
+        }
+    }
+    /// It fails at each place where it can, and `quiet` sees whether it has left anything behind.
+    fn a_launch_without_memory(&mut self) {
+        self.wait_for_stacks(OURS);
+        let mut all = Hoard::<Machine>::new(self.at, record().ram_len);
+        // A frame for its space, one for each page of its stack, and one for the table that maps those.
+        let frames = 1 + KernelStack::PAGES + 1;
+        for few in 0..frames {
+            all.leave(self.at, few, Some(0), None);
+            let failed = self.launch_or_fail();
+            assert!(failed.is_some(), "with {few} frames it doesn't fail");
+        }
+        all.leave(self.at, frames, Some(0), None);
+        assert_eq!(self.launch_or_fail(), None, "it needs no more");
+
+        // The rest are pieces of the heap, of any size. One that is missing isn't missed if there is a frame
+        // to cut. The space takes the only one. The stack comes last, and there is a spare one.
+        let mut places = 0;
+        for frames in [0, 1] {
+            for size in 0..SIZES {
+                for few in 0..ENOUGH {
+                    all.leave(self.at, frames, Some(1), Some((size, few)));
+                    places |= self.launch_or_fail().map_or(0, |place| 1 << place);
+                }
+            }
+        }
+        // Its payload, both roles, the container, the space's frame and the space, the process, its place in the
+        // container, and the thread.
+        assert_eq!(places, 0b1_1111_1111, "a launch has failed at these places");
+        all.give_back(self.at);
+        round_done()
+    }
+    /// If it fails, says at which place: how much the launch had got by then.
+    fn launch_or_fail(&mut self) -> Option<u64> {
+        let stacks = left(Count::StackOut, Count::StackBack);
+        let got = || total(Count::PieceOut) + total(Count::FrameOut);
+        let before = got();
+        let does = Does::End(StartError::BadProgram).words();
+        let Ok(payload) = Bytes::new(self.at, bytes_of(&does)) else {
+            return Some(0);
+        };
+        let what = Launch {
+            personality: ROW,
+            payload,
+            stdio: [None, None, None],
+        };
+        match self.kernel.launch(self.at, what) {
+            Ok(process) => {
+                self.end_of(&process);
+                self.wait_for_stacks(stacks);
+                None
+            }
+            Err(why) => {
+                assert_eq!(why, StartError::NoMemory);
+                Some(got() - before)
+            }
+        }
+    }
+    /// Each step takes note, and the slow ones wait a little before that. So if anybody could see the process
+    /// closed too early, we do: the other CPU has woken us by then.
+    fn a_process_ends_in_order(&mut self) {
+        for _ in 0..rounds() {
+            let process = self.launch(Does::EndInOrder);
+            self.end_of(&process);
+            let steps = ENDED.swap(0, Acquire);
+            assert_eq!(steps, 1234, "it was closed after these steps");
+            round_done()
+        }
+    }
+    /// A program sleeps, and goes on elsewhere. The CPU where it slept only runs us meanwhile, and we have
+    /// no space. So when it has nothing to do, it still has the program's.
+    fn an_idle_cpu_keeps_no_space(&mut self) {
+        loop {
+            shared().out[1].fetch_add(1, Relaxed);
+            let process = self.launch(Does::SleepOnce);
+            self.wait_for_turn(FIRST);
+            // Then it has left this CPU.
+            let slept_here = SLEPT_ON.load(Relaxed) == Cpu::cpu().id.0;
+            turn().with(self.at, |turn, _| turn.0 = 0);
+            if slept_here {
+                self.wait_for_stacks(OURS);
+                return round_done();
+            }
+            self.end_of(&process);
+        }
+    }
+    /// Nothing else is going on, so only the CPU's own alarm can wake anybody.
+    fn a_wait_ends_in_time_on_an_idle_cpu(&mut self) {
+        let bell = self.bell(true);
+        let mut latest = 0;
+        for n in 0..u64::from(rounds()) {
+            // Up to 0.2 ms, and sometimes over before it begins.
+            let deadline = || Ticks(Cpu::now().0 + record().counter_hz / 5_000 * (n % 16) / 15);
+            // Once the thread itself waits for a time, and once an object does.
+            let one = deadline();
+            self.sleep_until(one);
+            latest = latest.max(late(one));
+
+            let other = deadline();
+            ring_at(self.at, &bell, Machine::clock(), other);
+            self.wait_for_turn(FIRST);
+            turn().with(self.at, |turn, _| turn.0 = 0);
+            latest = latest.max(late(other));
+            round_done();
+        }
+        shared().out[1].store(latest * 1_000_000 / record().counter_hz, Relaxed);
+    }
+    /// Our CPU has slept, with its alarm set for later. Then we wait there for an earlier time.
+    fn an_earlier_time_moves_the_alarm(&mut self) {
+        let bell = self.bell(false);
+        // It keeps the other CPU, and wakes us only when ours has long been asleep.
+        AIM.store(20_000, Relaxed);
+        let other = self.launch(Does::PassAwake(1, rounds()));
+        let ms = record().counter_hz / 1_000;
+        let (mut far, mut in_time, mut quickest) = (10 * ms, 0, u64::MAX);
+        for _ in 0..rounds() {
+            let now = Cpu::now().0;
+            let (half, later) = (Ticks(now + far / 2), Ticks(now + far));
+            // This CPU's. In the first round we may change ours.
+            let clock = Machine::clock();
+            ring_at(self.at, &bell, clock, later);
+            turn().with(self.at, |turn, _| turn.0 = 1);
+            self.wait_for_turn(0);
+            let soon = Ticks(Cpu::now().0 + ms / 10);
+            self.sleep_until(soon);
+            quickest = quickest.min(late(soon));
+            let is_in_time = Cpu::now() < half;
+            in_time += u32::from(is_in_time);
+            // Or its alarm could still be set in the next round, and wake us there.
+            self.sleep_until(later);
+            clock.withdraw(self.at, &bell.node);
+            // The host may hold a CPU up, and nobody knows for how long. So after a round in which we came too late the
+            // later time is twice as far away, and a bit less after each other one. If nobody moves the alarm, we come
+            // too late each time.
+            far = if is_in_time {
+                (far - far / 8).max(10 * ms)
+            } else {
+                far * 2
+            };
+            assert!(
+                far < 1_000 * ms,
+                "an earlier time waited for the later alarm: only {in_time} were in time"
+            );
+        }
+        self.end_of(&other);
+        shared().out[1].store(in_time.into(), Relaxed);
+        shared().out[4].store(quickest * 1_000 / ms, Relaxed);
+        // All that time would also hide an alarm that is always late. But no host holds us up each time.
+        assert!(
+            quickest < 5 * ms,
+            "each alarm was late, the quickest by {} us",
+            quickest * 1_000 / ms
+        );
+    }
+    /// All other CPUs open a lock and want it again at once, all the while. We need it now and then.
+    ///
+    /// At first they only take it and open it. Later they keep it for 5 us, which is longer than anybody looks before
+    /// getting in line. So when it opens, all who want it have waited for long.
+    ///
+    /// Every CPU counts its own waits. Only one that is further away from the others than they are from each other can
+    /// be shut out, and nobody knows which one that is.
+    fn a_busy_lock_is_left_to_whoever_waits(&mut self) {
+        let lock = Machine::memory().keep(self.at, SpinLock::new());
+        let lock: &'static SpinLock<Machine> = lock.expect("room for a lock");
+        BUSY.store(ptr::from_ref(lock).cast_mut(), Release);
+        // One for each of the other CPUs, because none of them ever sleeps.
+        let others = [(); 3].map(|()| Cell::new(None));
+        let others = &others[..record().cpus as usize - 1];
+        for other in others {
+            other.set(Some(self.launch(Does::KeepsALockBusy)))
+        }
+        while BUSY_CPUS.load(Relaxed) as usize != others.len() {
+            spin_loop()
+        }
+        for round in 0..rounds() {
+            let long = round >= rounds() / 2;
+            BUSY_FOR.store(u64::from(long) * record().counter_hz / 200_000, Relaxed);
+            let next = Cpu::now().0 + record().counter_hz / 20_000;
+            while Cpu::now().0 < next {
+                spin_loop()
+            }
+            takes_a_busy_lock(lock);
+            round_done();
+        }
+        BUSY.store(null_mut(), Relaxed);
+        for other in others {
+            self.end_of(&other.take().expect("we have launched it"));
+        }
+        let most = MOST_TURNS.each_ref().map(|most| most.load(Relaxed));
+        shared().out[1].store(most[0], Relaxed);
+        shared().out[4].store(most[1], Relaxed);
+        // A CPU is in line after 50 looks. Until then, others may have an empty lock at each of them, and one that they
+        // keep ten times at most, if a look takes less than 1 us. Then each of the other three goes first once.
+        let fair = most[0] <= 100 && most[1] <= 15;
+        assert!(
+            fair,
+            "a CPU waits for a lock, and others have had it again {most:?} times"
+        );
+    }
+}

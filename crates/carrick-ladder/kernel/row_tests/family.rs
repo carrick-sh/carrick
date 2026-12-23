@@ -1,10 +1,14 @@
-//! The rows of slice 2's processes, with a personality of their own. As in `row_tests.rs`, the machine's first thread
-//! runs each.
+//! The rows of slice 2's processes, with a personality of their own. As in the files beside this one, the machine's first
+//! thread runs each.
 use super::*;
 use carrick_kernel::ForkReady;
-use carrick_ladder::toy::{EXIT, PASS, ToyRegs};
+use carrick_ladder::{
+    hoard::{ENOUGH, Hoard, SIZES},
+    toy::{EXIT, PASS, ToyRegs},
+};
 use carrick_mem::NoFork;
 use carrick_sync::{FamilyL, Killed};
+use core::mem;
 
 pub const KIN: PersonalityName = PersonalityName::of(b"kin");
 
