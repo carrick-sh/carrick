@@ -124,11 +124,20 @@ fn every_number_is_linuxs() {
             assert_eq!(high63, 0);
             assert_eq!(bit31, -i64::from(libc::ENOSYS));
             assert_eq!(fd_high32, 0);
-            for (at, want) in [
-                (x86_64::USER_END, 0),
-                (x86_64::USER_END + 1, -i64::from(libc::EFAULT)),
-            ] {
-                assert_eq!(raw_syscall(u64::from(x86_64::SYS_WRITE), 1, at), want);
+            let paging = detect_x86_paging(&release);
+            let user_end = expected_x86_user_end(paging.mode);
+            eprintln!(
+                "x86_64 paging={} expected_user_end={user_end:#x}",
+                paging.describe()
+            );
+            for (at, want) in [(user_end, 0), (user_end + 1, -i64::from(libc::EFAULT))] {
+                let got = raw_syscall(u64::from(x86_64::SYS_WRITE), 1, at);
+                assert_eq!(
+                    got,
+                    want,
+                    "write(1, {at:#x}, 0) differed (paging={}; kernel={release})",
+                    paging.describe()
+                );
             }
         }
 
@@ -218,4 +227,157 @@ fn every_number_is_linuxs() {
             );
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum X86PagingMode {
+    FourLevel,
+    FiveLevel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MmapProbe {
+    Mapped,
+    AlreadyExists,
+    OutOfRange,
+    UnexpectedErrno(i32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct X86PagingInfo {
+    mode: X86PagingMode,
+    cpu_la57: bool,
+    address_sizes: String,
+}
+
+impl X86PagingInfo {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn describe(&self) -> String {
+        let kind = match self.mode {
+            X86PagingMode::FourLevel => "4-level (2^47)",
+            X86PagingMode::FiveLevel => "5-level (la57, 2^56)",
+        };
+        format!(
+            "{kind}; cpu la57={}; address sizes: {}",
+            self.cpu_la57, self.address_sizes
+        )
+    }
+}
+
+/// Expected highest zero-length `write` address (`TASK_SIZE_MAX`) for each x86-64 paging mode.
+/// 4-level stays equal to `x86_64::USER_END` (`2^47 - 4096`); 5-level is `2^56 - 4096` per
+/// `docs.kernel.org` x86_64 5-level paging layout.
+fn expected_x86_user_end(mode: X86PagingMode) -> u64 {
+    match mode {
+        X86PagingMode::FourLevel => x86_64::USER_END,
+        X86PagingMode::FiveLevel => 0x00ff_ffff_ffff_f000,
+    }
+}
+
+fn parse_cpuinfo_and_classify(cpuinfo: &str, probe: MmapProbe) -> Result<X86PagingInfo, String> {
+    let mut cpu_la57 = None;
+    let mut address_sizes = None;
+    for line in cpuinfo.lines() {
+        if line.trim().is_empty() && (cpu_la57.is_some() || address_sizes.is_some()) {
+            break;
+        }
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        match key.trim() {
+            "flags" => cpu_la57 = Some(val.split_whitespace().any(|flag| flag == "la57")),
+            "address sizes" => address_sizes = Some(val.trim().to_owned()),
+            _ => {}
+        }
+    }
+    let cpu_la57 = cpu_la57.ok_or_else(|| "missing `flags` line in /proc/cpuinfo".to_owned())?;
+    let address_sizes = address_sizes.unwrap_or_else(|| "unknown".to_owned());
+    let mode = match (cpu_la57, probe) {
+        (_, MmapProbe::OutOfRange) => X86PagingMode::FourLevel,
+        (true, MmapProbe::Mapped | MmapProbe::AlreadyExists) => X86PagingMode::FiveLevel,
+        (false, MmapProbe::Mapped | MmapProbe::AlreadyExists) => {
+            return Err(format!(
+                "kernel allowed mmap at 1<<48 ({probe:?}) even though /proc/cpuinfo lacks `la57` (address sizes: {address_sizes})"
+            ));
+        }
+        (_, MmapProbe::UnexpectedErrno(errno)) => {
+            return Err(format!(
+                "unexpected errno {errno} from mmap(1<<48, MAP_FIXED_NOREPLACE); cpu la57={cpu_la57}, address sizes: {address_sizes}"
+            ));
+        }
+    };
+    Ok(X86PagingInfo {
+        mode,
+        cpu_la57,
+        address_sizes,
+    })
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn detect_x86_paging(kernel: &str) -> X86PagingInfo {
+    const PROBE_ADDR: u64 = 1 << 48;
+    const PAGE_SIZE: usize = 4096;
+
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo")
+        .unwrap_or_else(|e| panic!("read /proc/cpuinfo failed on kernel={kernel}: {e}"));
+    // SAFETY: `MAP_FIXED_NOREPLACE` cannot replace any existing mapping and `PROT_NONE` touches no memory.
+    let ptr = unsafe {
+        libc::mmap(
+            PROBE_ADDR as *mut libc::c_void,
+            PAGE_SIZE,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+            -1,
+            0,
+        )
+    };
+    let probe = if ptr == libc::MAP_FAILED {
+        // SAFETY: `__errno_location` returns this thread's valid errno slot after `MAP_FAILED`.
+        let errno = unsafe { *libc::__errno_location() };
+        match errno {
+            libc::ENOMEM => MmapProbe::OutOfRange,
+            libc::EEXIST => MmapProbe::AlreadyExists,
+            other => MmapProbe::UnexpectedErrno(other),
+        }
+    } else {
+        assert_eq!(
+            ptr as u64, PROBE_ADDR,
+            "MAP_FIXED_NOREPLACE returned unexpected address {ptr:p}"
+        );
+        // SAFETY: unmaps the single PROT_NONE page created immediately above.
+        assert_eq!(unsafe { libc::munmap(ptr, PAGE_SIZE) }, 0);
+        MmapProbe::Mapped
+    };
+    parse_cpuinfo_and_classify(&cpuinfo, probe).unwrap_or_else(|e| {
+        panic!("failed to determine x86-64 paging mode on kernel={kernel}: {e}")
+    })
+}
+
+#[test]
+fn x86_user_end_depends_on_kernel_paging_mode() {
+    let no_la57 = "processor\t: 0\nflags\t\t: fpu sse lm\naddress sizes\t: 48 bits physical, 48 bits virtual\n";
+    let with_la57 = "processor\t: 0\nflags\t\t: fpu la57 lm\naddress sizes\t: 52 bits physical, 57 bits virtual\n";
+
+    let four = parse_cpuinfo_and_classify(no_la57, MmapProbe::OutOfRange).unwrap();
+    assert_eq!(four.mode, X86PagingMode::FourLevel);
+    assert_eq!(expected_x86_user_end(four.mode), x86_64::USER_END);
+    assert_eq!(expected_x86_user_end(four.mode), 0x0000_7fff_ffff_f000);
+
+    let no5lvl = parse_cpuinfo_and_classify(with_la57, MmapProbe::OutOfRange).unwrap();
+    assert_eq!(no5lvl.mode, X86PagingMode::FourLevel);
+    assert!(no5lvl.cpu_la57);
+    assert_eq!(expected_x86_user_end(no5lvl.mode), x86_64::USER_END);
+
+    let five = parse_cpuinfo_and_classify(with_la57, MmapProbe::Mapped).unwrap();
+    assert_eq!(five.mode, X86PagingMode::FiveLevel);
+    assert_eq!(expected_x86_user_end(five.mode), (1u64 << 56) - 4096);
+
+    assert_eq!(
+        parse_cpuinfo_and_classify(with_la57, MmapProbe::AlreadyExists)
+            .unwrap()
+            .mode,
+        X86PagingMode::FiveLevel
+    );
+    assert!(parse_cpuinfo_and_classify(no_la57, MmapProbe::Mapped).is_err());
+    assert!(parse_cpuinfo_and_classify(with_la57, MmapProbe::UnexpectedErrno(22)).is_err());
 }

@@ -48,6 +48,8 @@ pub struct RunDigest {
     pub status: RecordStatus,
     pub stdout_bytes: u64,
     pub stdout_sha256: String,
+    /// Raw stdout bytes when `stdout_bytes <= MAX_INLINE_OUTPUT`, even if not valid UTF-8.
+    pub stdout_raw: Option<Vec<u8>>,
     pub stdout: Option<String>,
     pub stderr_bytes: u64,
     pub stderr_sha256: String,
@@ -258,8 +260,8 @@ pub fn run_once_with_timeout(executable: &Path, timeout: Duration) -> io::Result
         .ok_or_else(|| io::Error::other("missing stderr pipe"))?;
 
     enum Done {
-        Stdout(io::Result<(u64, String, Option<String>)>),
-        Stderr(io::Result<(u64, String, Option<String>)>),
+        Stdout(io::Result<StreamOutput>),
+        Stderr(io::Result<StreamOutput>),
         Exit(io::Result<std::process::ExitStatus>),
     }
 
@@ -333,12 +335,13 @@ pub fn run_once_with_timeout(executable: &Path, timeout: Duration) -> io::Result
 
     Ok(RunDigest {
         status,
-        stdout_bytes: out.0,
-        stdout_sha256: out.1,
-        stdout: out.2,
-        stderr_bytes: err.0,
-        stderr_sha256: err.1,
-        stderr: err.2,
+        stdout_bytes: out.bytes,
+        stdout_sha256: out.sha256,
+        stdout_raw: out.raw,
+        stdout: out.text,
+        stderr_bytes: err.bytes,
+        stderr_sha256: err.sha256,
+        stderr: err.text,
     })
 }
 
@@ -379,7 +382,14 @@ impl Write for StreamDigest {
     }
 }
 
-fn hash_stream(mut reader: impl io::Read) -> io::Result<(u64, String, Option<String>)> {
+struct StreamOutput {
+    bytes: u64,
+    sha256: String,
+    raw: Option<Vec<u8>>,
+    text: Option<String>,
+}
+
+fn hash_stream(mut reader: impl io::Read) -> io::Result<StreamOutput> {
     let mut sink = StreamDigest {
         hasher: Sha256::new(),
         total: 0,
@@ -392,10 +402,16 @@ fn hash_stream(mut reader: impl io::Read) -> io::Result<(u64, String, Option<Str
     for b in digest {
         let _ = write!(&mut hex, "{b:02x}");
     }
-    let text = if sink.keep_inline {
-        String::from_utf8(sink.inline).ok()
+    let (raw, text) = if sink.keep_inline {
+        let text = std::str::from_utf8(&sink.inline).ok().map(str::to_owned);
+        (Some(sink.inline), text)
     } else {
-        None
+        (None, None)
     };
-    Ok((sink.total, hex, text))
+    Ok(StreamOutput {
+        bytes: sink.total,
+        sha256: hex,
+        raw,
+        text,
+    })
 }
