@@ -221,7 +221,8 @@ fn ram_and_images_stay_within_reach() {
     ] {
         let most = most_ram(reach);
         assert_eq!(BASE + most + BLOCK, last, "up to {reach:#x}");
-        assert_eq!(Images::after(most, reach).unwrap().room(), BLOCK);
+        let room = Images::after(most, reach).unwrap().room();
+        assert_eq!(room, BLOCK, "room up to {reach:#x}");
         let Err(CreateError::TooMuch { most: says }) = Images::after(most + BLOCK, reach) else {
             panic!("one more was accepted up to {reach:#x}")
         };

@@ -75,6 +75,7 @@ global_asm!(
     "stc", // the only flag that is set
     "mov eax, 1",
     "out 0x14, eax",
+    "ud2", // nothing here handles that, nor the faults that come of it
     //
     "spin:",
     "inc qword ptr [rdi + rsi * 8]",
@@ -449,6 +450,30 @@ fn a_dead_cpu_shows_its_registers() {
          CR2=0x2222 CR3={ROOT:#x} CR4=0x20 EFER=0x500 FS_BASE=0xf5000 GS_BASE=0x65000"
     );
     assert_eq!(wreck.to_string(), want);
+}
+
+/// It dies of a fault that nobody handles. That is the one death that leaves no crash record, so whoever reads the
+/// wreck looks at these numbers.
+#[test]
+fn a_cpu_that_shuts_down_shows_its_own_registers_or_none() {
+    let m = Machine::new(1);
+    let (mut cpu, all) = m.bind(at!(fill_registers));
+    let stop = cpu.run(&all);
+    assert!(matches!(stop, Stop::Halted(HaltCode(1))), "{stop:?}");
+    // The faults change these three.
+    let without = |RegisterFile(all): RegisterFile| -> Vec<_> {
+        let changes = ["RIP", "RFLAGS", "CR2"];
+        (all.into_iter().filter(|(name, _)| !changes.contains(name))).collect()
+    };
+    let filled = without(cpu.registers().unwrap());
+    let why = match cpu.run(&all) {
+        Stop::Broken(BackendFault(why)) => why,
+        other => panic!("{other:?}"),
+    };
+    match cpu.registers() {
+        Ok(now) => assert_eq!((&why[..], without(now)), ("Shutdown", filled)),
+        Err(CpuError(lost)) => assert_eq!(why, format!("Shutdown, and {lost}")),
+    }
 }
 
 #[test]
@@ -866,21 +891,27 @@ fn a_kick_signal_that_is_in_use_is_refused() {
     let why = create(&config(1), used).err();
     assert!(
         matches!(why, Some(CreateError::SignalInUse(signal)) if signal == used),
-        "{why:?}"
+        "somebody handles it: {why:?}"
     );
 
-    // Linux ignores it unless somebody says otherwise: signal(7).
-    let ignored = libc::SIGURG;
-    assert_eq!(has(ignored), libc::SIG_DFL);
-    let m = Machine::with_signal(1, ignored);
-    m.while_running(at!(spin), |run| {
-        for round in 1..=2000 {
-            pause(round * 4);
-            let before = run.stops[0].load(SeqCst);
-            m.kvm.kick(CpuId(0));
-            run.wait("a kick was lost", || run.stops[0].load(SeqCst) > before);
-        }
-    });
+    // Linux ignores the first one unless somebody says otherwise: signal(7). And Rust ignores the second.
+    for (signal, how) in [
+        (libc::SIGURG, libc::SIG_DFL),
+        (libc::SIGPIPE, libc::SIG_IGN),
+    ] {
+        assert_eq!(has(signal), how);
+        let why = create(&config(1), signal).err();
+        assert!(why.is_none(), "nobody handles it: {why:?}");
+        let m = Machine::with_signal(1, signal);
+        m.while_running(at!(spin), |run| {
+            for round in 1..=2000 {
+                pause(round * 4);
+                let before = run.stops[0].load(SeqCst);
+                m.kvm.kick(CpuId(0));
+                run.wait("a kick was lost", || run.stops[0].load(SeqCst) > before);
+            }
+        });
+    }
 }
 
 #[test]

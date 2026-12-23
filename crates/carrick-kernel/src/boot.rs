@@ -209,7 +209,7 @@ impl<A: Arch> Home<A> {
         // Every CPU looks there, and only the first one makes sure that it is RAM.
         let end = record.ram_base + record.ram_len;
         check(
-            record.free_base + KERNEL_NEEDS <= end,
+            record.free_base + KERNEL_NEEDS <= end || wrong!(NobodyLooksForRoom),
             "too little memory for the kernel",
         );
         seen::<A>(record.free_base).cast()

@@ -7,8 +7,9 @@
 //!
 //! The order on the CPU's side matters. The other way round, a kick between the two steps loses its
 //! signal and waits in `wanted` until the next one: 41 of 104 were lost like that in #4400.
-use crate::{ioctl, request};
+use crate::calls::{ioctl, request};
 use carrick_machine::CreateError;
+use carrick_wire::wrong;
 use kvm_ioctls::VcpuFd;
 use std::{
     io,
@@ -105,7 +106,8 @@ fn has_handler(signal: i32) -> io::Result<bool> {
     }
     // SAFETY: filled in just now.
     let action = unsafe { now.assume_init() }.sa_sigaction;
-    Ok(![libc::SIG_DFL, libc::SIG_IGN].contains(&action))
+    let free = action == libc::SIG_DFL || action == libc::SIG_IGN && !wrong!(IgnoredIsInUse);
+    Ok(!free && !wrong!(HandlerNotSeen))
 }
 fn only(signal: i32) -> io::Result<libc::sigset_t> {
     // SAFETY: a set of plain bits, for which zero is empty.

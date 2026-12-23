@@ -125,7 +125,9 @@ impl KernelFile {
         let seed = places.next::<Seed>(1)?;
         let own = places.next::<u8>(start.own)?;
         let free = places.next::<u8>(0)?;
-        places.next::<u8>(KERNEL_NEEDS)?;
+        if !wrong!(KernelNeedsForgotten) {
+            places.next::<u8>(KERNEL_NEEDS)?;
+        }
         let least = places.ram().filter(|&least| least <= most_ram(REACH));
         let least = least.ok_or(BadKernel::TooBig)?;
         if least > ram.len() {

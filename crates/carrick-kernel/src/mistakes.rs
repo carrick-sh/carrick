@@ -123,4 +123,7 @@ carrick_wire::mistakes! {
     /// Every 64 random bytes of one request are the same.
     EveryBlockIsTheFirst => ["carrick-kernel random::tests::a_long_request_gets_one_block_after_the_other"
         says "of 65 bytes"];
+    /// A CPU doesn't look whether there is memory where the kernel wants to begin. The loader sees to that too, so only
+    /// a boot record that somebody has changed shows it.
+    NobodyLooksForRoom => ["carrick-ladder a_kernel_without_room" says "too little memory, and"];
 }

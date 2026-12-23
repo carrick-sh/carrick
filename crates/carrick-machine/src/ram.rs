@@ -1,6 +1,6 @@
 //! Guest memory, and the image files beside it.
 use crate::{CreateError, Gpa, MapError};
-use carrick_wire::{REACH, Racy};
+use carrick_wire::{REACH, Racy, wrong};
 use std::{
     fs::File,
     io,
@@ -20,7 +20,12 @@ pub const RAM_BASE: Gpa = Gpa(4 << 30);
 /// The most RAM that leaves an address for one image. For `reach`, see [`Images::after`].
 pub fn most_ram(reach: u64) -> u64 {
     const IMAGE: u64 = BLOCK as u64;
-    let most = reach.min(REACH).saturating_sub(RAM_BASE.0 + IMAGE);
+    let reach = if wrong!(MemoryOutOfReach) {
+        reach
+    } else {
+        reach.min(REACH)
+    };
+    let most = reach.saturating_sub(RAM_BASE.0 + IMAGE);
     most.saturating_sub(most % IMAGE)
 }
 
@@ -259,7 +264,12 @@ impl Images {
     /// hardware can't form. A Mac may stop at 36 bits. Nothing goes behind [`REACH`].
     pub fn after(ram: u64, reach: u64) -> Result<Images, CreateError> {
         let base = RAM_BASE.0.saturating_add(ram);
-        let left = reach.min(REACH).saturating_sub(base).min(Images::MOST);
+        let end = if wrong!(ImagesOutOfReach) {
+            reach
+        } else {
+            reach.min(REACH)
+        };
+        let left = end.saturating_sub(base).min(Images::MOST);
         const STEP: u64 = BLOCK as u64;
         let room = left.saturating_sub(left % STEP);
         if room == 0 {

@@ -317,7 +317,12 @@ fn ram_too_small_for_the_tables_is_refused() {
         let least = LEN + more.next_multiple_of(BLOCK);
         Some(LoadError::TooLittleMemory { least })
     };
-    assert_eq!(load(PAGE + left + 1, own).err(), too_little(1));
+    let short = load(PAGE + left + 1, own).err();
+    assert_eq!(
+        short,
+        too_little(1),
+        "a kernel without room for its own needs"
+    );
 
     // Now each of them is the one that doesn't fit, from the last to the first.
     for (at, len) in places(&small, own).into_iter().rev() {

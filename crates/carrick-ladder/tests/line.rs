@@ -337,7 +337,7 @@ fn a_machine_has_enough_memory_or_is_refused() {
         const RAM: u64 = 64 << 20;
         const BLOCK: u64 = 2 << 20;
         const PAGE: u64 = 4096;
-        for cpus in [1, 2, 7] {
+        for cpus in [1, 2, 64] {
             let start = |kernel, memory| {
                 let machine = Machine::builder(System::from_kernel_file(kernel));
                 machine.cpus(cpus).memory(memory).start(LIMIT)
