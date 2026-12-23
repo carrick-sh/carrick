@@ -68,8 +68,8 @@ arguments! {
         rights: Undecided,
     }
 }
-/// mprotect(2). An address inside a page and bad rights (EINVAL) come before a hole (ENOMEM). The address is looked at even if
-/// the length is 0, which is no error.
+/// mprotect(2). Linux's order: an address inside a page (EINVAL), a length of 0, which is no error whatever the rights are,
+/// one that goes beyond the last address (ENOMEM), bad rights (EINVAL), and then a hole (ENOMEM).
 pub(crate) fn mprotect<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,

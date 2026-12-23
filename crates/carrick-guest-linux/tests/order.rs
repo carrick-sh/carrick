@@ -175,6 +175,20 @@ fn linux_finds_mistakes_in_this_order() {
     child();
     row("wait4: status", wait4(MINUS, BAD, 0), -EFAULT);
     row("wait4: and the child is gone", wait4(MINUS, 0, 0), -ECHILD);
+    child();
+    let mut status = [MINUS];
+    let bad_usage = [MINUS, into(&mut status), 0, BAD];
+    row("wait4: usage", ask(host::SYS_WAIT4, bad_usage), -EFAULT);
+    row(
+        "wait4: the status is there",
+        (status[0] & 0xffff_ffff) as i64,
+        0,
+    );
+    row(
+        "wait4: and this child is gone too",
+        wait4(MINUS, 0, 0),
+        -ECHILD,
+    );
     let waitid = |kind, news, options| ask(host::SYS_WAITID, [kind, 0, news, options, 0]);
     let exited = WEXITED as u64;
     row("waitid: news, options", waitid(0, BAD, 0), -EFAULT);
@@ -200,6 +214,17 @@ fn linux_finds_mistakes_in_this_order() {
     row("waitid: news", waitid(0, BAD, exited), -EFAULT);
     row(
         "waitid: and the child is gone",
+        waitid(0, 0, exited),
+        -ECHILD,
+    );
+
+    child();
+    let mut news = [MINUS; 16];
+    let bad_usage = [0, 0, into(&mut news), exited, BAD];
+    row("waitid: usage", ask(host::SYS_WAITID, bad_usage), -EFAULT);
+    row("waitid: no news then", i64::from(news == [MINUS; 16]), 1);
+    row(
+        "waitid: and this child is gone too",
         waitid(0, 0, exited),
         -ECHILD,
     );
@@ -315,6 +340,20 @@ fn linux_finds_mistakes_in_this_order() {
     }
     let robust = |who| ask(host::SYS_GET_ROBUST_LIST, [who, BAD, BAD]);
     row("get_robust_list: who, places", robust(NOBODY), -ESRCH);
+    let robust = |head, len| ask(host::SYS_GET_ROBUST_LIST, [0, head, len]);
+    let (mut head, mut len) = (MINUS, MINUS);
+    row(
+        "get_robust_list: len",
+        robust(into(&mut head), BAD),
+        -EFAULT,
+    );
+    row("get_robust_list: no head then", i64::from(head == MINUS), 1);
+    row(
+        "get_robust_list: head",
+        robust(BAD, into(&mut len)),
+        -EFAULT,
+    );
+    row("get_robust_list: the length is there", len as i64, 24);
 
     let limits = |who, what, new, old| ask(host::SYS_PRLIMIT64, [who, what, new, old]);
     let core = u64::from(RLIMIT_CORE);
@@ -377,6 +416,12 @@ fn linux_finds_mistakes_in_this_order() {
         mprotect(0, 4096, 1 << 20),
         -EINVAL,
     );
+    row(
+        "mprotect: too long, rights",
+        mprotect(4096, MINUS, 1 << 20),
+        -ENOMEM,
+    );
+    row("mprotect: no length, rights", mprotect(4096, 0, 1 << 20), 0);
     row("mprotect: nothing there", mprotect(0, 4096, 0), -ENOMEM);
 
     // As clone(2) has them on x86-64: flags, stack, parent_tid, child_tid, tls.
@@ -395,6 +440,17 @@ fn linux_finds_mistakes_in_this_order() {
         i64::from(wait4(MINUS, 0, 0) == pid),
         1,
     );
+
+    // The descriptor goes where `parent_tid` would, and there a bad place is an error.
+    let flags = (CLONE_PIDFD | SIGCHLD) as u64;
+    let (_, registers) = host::call(host::SYS_CLONE.into(), [flags, 0, BAD, 0, 0, 0]);
+    let pid = ask(host::SYS_CLONE, registers);
+    if pid == 0 {
+        // SAFETY: it only ends.
+        unsafe { _exit(0) }
+    }
+    row("clone: nowhere for the pidfd", pid, -EFAULT);
+    row("clone: and no child", wait4(MINUS, 0, 0), -ECHILD);
 
     assert!(
         wrong.is_empty(),

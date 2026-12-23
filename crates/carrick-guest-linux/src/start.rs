@@ -63,7 +63,8 @@ arguments! {
     }
 }
 /// get_robust_list(2). An `Option<Tid>` says whose, and `None` is the caller. Nobody there (ESRCH) comes before the places
-/// (EFAULT).
+/// (EFAULT). The length goes first: if that place is bad, there is no `head` either, and if only `head` is, the length is
+/// there.
 pub(crate) fn get_robust_list<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,

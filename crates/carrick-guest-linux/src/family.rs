@@ -30,6 +30,9 @@ arguments! {
 ///
 /// Bad places for the numbers are no error at all: the child is there, and nobody hears of it. So forget what `put` says.
 /// The child writes `child_tid` itself, in its own memory.
+///
+/// With `CLONE_PIDFD` a descriptor goes where `parent_tid` would. There a bad place is EFAULT, and there is no child. This
+/// declaration has no room for that descriptor yet.
 pub(crate) fn clone<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
@@ -52,7 +55,8 @@ arguments! {
 /// wait4(2). `None` if children are there, and none has ended yet.
 ///
 /// Linux's order: the options (EINVAL), whom (ESRCH), then whether there are children (ECHILD). If the place for the
-/// status is bad, it's EFAULT, and the child has been waited for all the same.
+/// status is bad, it's EFAULT, and the child has been waited for all the same. The usage comes after the status, so if only
+/// that place is bad, the status is there.
 pub(crate) fn wait4<S: Sys>(
     _: &mut Cx<'_, S>,
     _: &LinuxThread<S>,
@@ -73,7 +77,8 @@ arguments! {
 ///
 /// Linux writes the news last, and even if there are none: without children it's ECHILD, and the news are zeros. So a bad
 /// place is EFAULT whatever else is wrong, and by then a child has been waited for. Otherwise it's bad options or whom
-/// (EINVAL), then no children (ECHILD).
+/// (EINVAL), then no children (ECHILD). The usage comes before the news: with a bad place for it nobody writes them, and the
+/// child is gone all the same.
 ///
 /// It writes two parts of a `SigInfo` and leaves the bytes between them alone, so `Place::put` is no use here. A way to put
 /// the parts comes with the call.
