@@ -16,6 +16,8 @@ pub use programs::FakeRegs;
 use crate::one_each::{Errands, OwnSeat, errands};
 use carrick_arch::*;
 use carrick_machine::{GuestRam, RAM_BASE};
+#[cfg(carrick_planted)]
+use carrick_sync::DrainList;
 use carrick_sync::{At, Current, Top, Word};
 use carrick_wire::{MAX_CPUS, wrong};
 use std::{
@@ -62,6 +64,9 @@ struct Power {
 
 static MACHINE: OnceLock<Machine> = OnceLock::new();
 std::thread_local!(static HERE: Cell<Option<CpuId>> = const { Cell::new(None) });
+
+#[cfg(carrick_planted)]
+std::thread_local!(pub(crate) static OF_THIS_THREAD: DrainList = const { DrainList::new() });
 
 fn machine() -> &'static Machine {
     MACHINE.get().expect("this process has no machine yet")
@@ -330,7 +335,11 @@ unsafe impl Arch for FakeCpu {
         machine().now()
     }
     fn alarm(at: Option<Ticks>) {
-        machine().power().alarms[here().0 as usize] = at;
+        let alarm = &mut machine().power().alarms[here().0 as usize];
+        if wrong!(TheOldAlarmStays) && alarm.is_some() {
+            return;
+        }
+        *alarm = at;
         machine().clock.notify_one()
     }
     fn idle() {

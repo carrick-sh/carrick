@@ -153,6 +153,10 @@ unsafe impl Platform for OneEach {
         Cpu::wake(CpuId(seat.cpu.load(Relaxed)))
     }
     unsafe fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R {
+        #[cfg(all(carrick_planted, not(target_os = "none")))]
+        if carrick_wire::wrong!(TheListIsTheThreads) {
+            return crate::fake_cpu::OF_THIS_THREAD.with(f);
+        }
         f(&here().list)
     }
     fn clock() -> &'static Timers<OneEach> {

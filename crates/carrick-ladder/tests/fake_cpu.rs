@@ -103,7 +103,7 @@ impl State for Open {
 /// `queue` lets the thread run, and it may end before `queue` returns. Then something else is where its seat
 /// was. CPU 2 wakes the thread's CPU all the time, so that the thread needn't wait for `queue` to do it.
 ///
-/// Miri also sees a look that finds nothing wrong:
+/// Miri also sees a late look whose answer nobody uses:
 /// `cargo +nightly miri test -p carrick-ladder --test fake_cpu a_seat_may_go`.
 #[test]
 fn a_seat_may_go_before_queue_returns() {
@@ -141,13 +141,21 @@ fn a_seat_may_go_before_queue_returns() {
     })
 }
 
-/// The clock reaches a CPU whether it sleeps or not, and not before its time.
+/// The clock reaches a CPU whether it sleeps or not. Not before its time, not twice, and not for an alarm
+/// that another has replaced.
 #[test]
 fn an_alarm_comes_in_time_and_once() {
     alone("an_alarm_comes_in_time_and_once", || {
         Fake::run(setup(1), |_, _, _| {
             let pending = &FakeCpu::cpu().pending;
             let soon = || Ticks(FakeCpu::now().0 + 1_000_000);
+            let nothing_comes = |what: &str| {
+                let end = FakeCpu::now().0 + 5_000_000;
+                while FakeCpu::now().0 < end {
+                    thread::yield_now()
+                }
+                assert_eq!(pending.load(SeqCst), 0, "{what}");
+            };
             for sleeps in [true, false] {
                 let at = soon();
                 FakeCpu::alarm(Some(at));
@@ -159,19 +167,16 @@ fn an_alarm_comes_in_time_and_once() {
                 }
                 assert!(FakeCpu::now() >= at, "it came too early");
                 assert_eq!(pending.swap(0, SeqCst), CpuHead::ALARM);
+                nothing_comes("it came twice");
             }
-            // The new one takes the old one's place.
-            let first = soon();
-            FakeCpu::alarm(Some(first));
-            FakeCpu::alarm(Some(Ticks(first.0 + 20_000_000)));
-            FakeCpu::idle();
-            assert!(
-                FakeCpu::now().0 >= first.0 + 20_000_000,
-                "the old alarm came"
-            );
-            pending.swap(0, SeqCst);
-            FakeCpu::alarm(Some(soon()));
-            FakeCpu::alarm(None);
+            let in_an_hour = Ticks(FakeCpu::now().0 + 3_600_000_000_000);
+            for new in [Some(in_an_hour), None] {
+                FakeCpu::alarm(Some(soon()));
+                FakeCpu::alarm(new);
+                // On a busy machine the old one may have come before the new one took its place.
+                pending.swap(0, SeqCst);
+                nothing_comes("the old alarm came");
+            }
         });
     })
 }
