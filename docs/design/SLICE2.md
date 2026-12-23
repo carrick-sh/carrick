@@ -121,7 +121,7 @@ DOOR says that an unwritten *call* answers ENOSYS and is counted. In this slice 
 
 *Done when* every program has a record from both CPUs, and those marked in 3.4 have been decided.
 
-**What Linux said** to the questions marked *(record)* below. x86-64 ran Linux 6.12.115 and arm64 ran 7.0.0. Where the table names no CPU, both say the same. The names are those of the records in `native/`, which have every single answer.
+**What Linux said** to the questions marked *(record)* below. x86-64 ran Linux 6.12.115 and arm64 ran 7.0.0. For `descriptors`, both ran 7.0.0. Where the table names no CPU, both say the same. The names are those of the records in `native/`, which have every single answer.
 
 | Question | Answer | Record |
 |---|---|---|
@@ -135,6 +135,9 @@ DOOR says that an unwritten *call* answers ENOSYS and is counted. In this slice 
 | `clone` that can't write down the child's number | The child lives, and nobody hears of it | `clones` |
 | A child whose end sends another signal than SIGCHLD | A plain `wait4` doesn't see it (ECHILD). With `__WALL` it does. The number of the signal is never checked | `clones` |
 | `fstat` of descriptor 0 | A device for characters, 1:3, mode 666, one link, size 0, blocks of 4096, and root owns it. Its flags are O_LARGEFILE, which has another number on each CPU | `null` |
+| `fstat` of an output | A pipe with mode 600 and one link, root's, size 0, blocks of 4096. Its two outputs are two files | `descriptors` |
+| Descriptors with two mistakes | EBADF comes before EMFILE, before a wrong command of `fcntl`, and before a bad address. Only `dup3` looks at its flags first, and then whether both numbers are the same | `descriptors` |
+| `ppoll` with two mistakes | The time, then the mask and its length, then the count, and the list last | `descriptors` |
 | Process 1 and signals from inside | SIGKILL, SIGTERM, its own SIGPIPE and SIGABRT do nothing. A fault of its own ends it with SIGSEGV | `kills` and its cases |
 | Process 1 ends | The run ends with its code, and its children go too | `init` |
 | Where numbers end | Every number is below 4,194,304 on both machines. That is a setting of the machine, `pid_max` in proc(5). After the last one, x86-64 goes on at 300. Nobody asked arm64 | `surroundings`. The 300 is in no record: I asked by hand, in a namespace of its own |
