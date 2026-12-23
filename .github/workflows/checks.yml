@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -27,8 +27,9 @@ jobs:
           end=$((SECONDS + 600)); n=0; bad=0
           while [ $SECONDS -lt $end ]; do
             n=$((n + 1))
-            cargo test -q --locked -p carrick-kvm --test kvm -- no_kick_is_lost an_interrupt --nocapture > k.txt 2>&1 || { bad=$((bad + 1)); grep -E 'panicked|stopped' -A2 k.txt | head -8; }
-            cargo test -q --locked -p carrick-bare --test kvm -- x86_flush_storm flush_never_late user_registers kernel_switch --nocapture > b.txt 2>&1 || { bad=$((bad + 1)); grep -E 'panicked|stopped' -A2 b.txt | head -8; }
+            # Everything, as in the real job: many machines come and go at once.
+            cargo test -q --locked -p carrick-kvm --test kvm -- --nocapture > k.txt 2>&1 || { bad=$((bad + 1)); grep -E 'panicked|stopped' -A2 k.txt | head -8; }
+            cargo test -q --locked -p carrick-bare --test kvm -- --nocapture > b.txt 2>&1 || { bad=$((bad + 1)); grep -E 'panicked|stopped' -A2 b.txt | head -8; }
             cat k.txt b.txt | grep -E 'REFUSED|WENT ON' || true
           done
           echo "SUMMARY rounds=$n bad=$bad"
