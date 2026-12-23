@@ -1495,7 +1495,7 @@ T6's `the_first_line` stays as the smallest row. **One machine at a time in a pr
 | `a_token_beside_hello` | the same while 100 `hello`s or more come and go |
 | `hello_makes_exactly_these_requests` | 10: two `NextCommand`, two `Open`, two `Send`, two `Close`, `Loaded` and `Ended`. At most that many doorbells, and on one CPU exactly 6. A CPU leaves the guest for each doorbell, and each CPU once more, to halt: nothing else takes it out |
 | `a_write_to_an_idle_stream_is_one_trip` | what a line costs with `Stdio::Captured`: one request and one trip, and never more |
-| `a_call_that_does_nothing_costs_nothing` | ten million calls, and every count but that of the calls is as in the same file when its first instructions end the program |
+| `a_call_that_does_nothing_costs_nothing` | 25 million calls, and every count but that of the calls is as in the same file when its first instructions end the program |
 | `nothing_is_left_after_two_thousand_programs` | CLEAN: a machine that ran 1,000 `hello`s and one that ran 2,000 have nothing out when they halt: `FrameOut` less `FrameBack`, and the same for pieces of the heap and stacks. The machine is the smallest that starts, so what a program keeps for ever runs it out of memory |
 | `nothing_a_program_passes_stops_the_kernel` | 10,000 calls with random numbers, from a printed seed. `CARRICK_SEED` runs one again |
 | `two_machines_at_once` (KVM) | two in one process |
@@ -1517,6 +1517,15 @@ T6's `the_first_line` stays as the smallest row. **One machine at a time in a pr
 | `calls` | 2.42 to 2.50 s | 2.94 to 3.37 s | 0.66 s |
 | `lines`, a pipe | 5.4 to 7.1 s | 2.67 to 3.24 s | 1.03 to 1.09 s |
 | `lines`, `Captured` | 40.8 s | | 6.0 s |
+
+**Early times on an M4,** with `against-docker` itself, by turns, at `26f7253364` (#4617, not on `next` then). They don't close the slice. Medians of 10 turns; a second run gave the same ratios:
+
+| | Docker | carrick | carrick / Docker |
+|---|---|---|---|
+| `calls`, when it still made ten million | 0.885 s | 0.636 s | 0.72 |
+| `lines`, a pipe | 1.183 s | 0.526 s | 0.44 |
+
+Docker's Linux ran in Colima's VM, with 2 CPUs and 2 GiB. `calls` took less than a second there, which is no measure, so it makes 25 million now.
 
 ## 1.7 The x86-64 soft engine (D)
 

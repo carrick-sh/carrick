@@ -796,7 +796,7 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 
 | Slice | Exact counts | Timed |
 |---|---|---|
-| **1** | A call that does nothing: no request, switch or flush. A `write` to an idle stream: 1 request, 1 doorbell. All of `hello`: 10 requests | `calls`: ten million calls that do nothing. `lines`: short lines into a pipe that the host reads |
+| **1** | A call that does nothing: no request, switch or flush. A `write` to an idle stream: 1 request, 1 doorbell. All of `hello`: 10 requests | `calls`: 25 million calls that do nothing. `lines`: short lines into a pipe that the host reads |
 | **2** | A fork: 1 flush, and 1 new frame for each page written afterwards. A byte through a pipe and back: 2 wakes, no request | Fork, exit and wait. A byte to and fro between two processes. #4394's 64 MiB program |
 | **3** | Opening and reading an image's file: no request. An exec: a fixed number of flushes, and no frame for a page that is only read | A short pipeline, again and again. Starting a dynamically linked program |
 | **4** | A lock nobody wants: no call. A futex wake: 1 wake. Unmapping what was never touched: no flush | `sort --parallel=4`. A contended lock. Go's allocator |
