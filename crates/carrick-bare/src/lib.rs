@@ -8,6 +8,7 @@ use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 mod host;
 mod meeting;
 pub mod peer;
+pub mod switch_cost;
 #[cfg(not(target_os = "none"))]
 pub use host::*;
 pub use meeting::{AtLeast, Comes, Meeting, Stays};
@@ -214,5 +215,9 @@ pub const TESTS: &[TestSpec] = &[
     TestSpec {
         name: "control_a_stack_too_full",
         rule: TestRule::Fatal,
+    },
+    TestSpec {
+        name: "what_a_switch_costs",
+        rule: TestRule::Done(CountRule::EachCpu),
     },
 ];

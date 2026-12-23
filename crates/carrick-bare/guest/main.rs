@@ -28,6 +28,8 @@ mod support;
 #[cfg(target_os = "none")]
 mod switch;
 #[cfg(target_os = "none")]
+mod switch_cost;
+#[cfg(target_os = "none")]
 mod x86_probes;
 
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
@@ -116,6 +118,7 @@ const TESTS: &[Test] = &[
     ),
     ("a_leafs_own_stacks_are_measured", stacks::are_measured),
     ("control_a_stack_too_full", stacks::control_too_full),
+    ("what_a_switch_costs", switch_cost::measure),
 ];
 
 #[cfg(target_os = "none")]

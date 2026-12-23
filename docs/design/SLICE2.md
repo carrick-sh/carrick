@@ -559,7 +559,7 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 
 - **UMIP** is shown to programs and switched on where the host has it. Today it is in neither the table nor `CR4` *(code)*.
 - **A page that another CPU has just mapped:** a row in which one CPU maps and another touches at once, a million times on the m4. The answer is F2's.
-- **Address-space ids: not yet.** Every switch drops the whole space today, on both CPUs *(code)*. That is right for any number of processes. D7 lists the ids as part of this slice, but they only make it faster. Section 4, item 4.
+- **Address-space ids: not yet.** Every switch drops the whole space today, on both CPUs *(code)*. That is right for any number of processes. D7 lists the ids as part of this slice, but they only make it faster. Section 4, item 4. `carrick-bare`'s row `what_a_switch_costs` measures the most that they could save, on a machine that does nothing else: `CARRICK_SWITCH_ROUNDS=1000 cargo test --locked -p carrick-bare what_a_switch_costs -- --nocapture`. #4644 has the rule for reading it.
 
 *Tests:* `a_program_cant_read_the_tables_places` (x86-64), `a_page_mapped_just_now` (arm64). *Planted:* `UmipStaysOff`, `StaleRefusalIsAFault`.
 
