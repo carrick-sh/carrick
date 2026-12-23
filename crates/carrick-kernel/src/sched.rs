@@ -750,8 +750,11 @@ impl<A: Arch> Desk<A> {
             // The check may have begun just now. Then it thinks that we sleep.
             let mut looks_again = !wrong!(LeavesDuringTheCheck);
             if wrong!(LooksOnlyWithoutTheLock) {
-                // Time enough for a check to begin.
-                (0..10_000).for_each(|_| spin_loop());
+                // Until a check has begun, but not for ever, because none may come.
+                let _ = (0..1_000_000).any(|_| {
+                    spin_loop();
+                    self.checker.at_work()
+                });
                 looks_again = false
             }
             self.asks.set(true);

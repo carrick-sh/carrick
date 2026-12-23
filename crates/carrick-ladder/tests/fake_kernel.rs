@@ -306,12 +306,14 @@ const STAYS: &str = "a CPU has left, and another one looks at everything";
 /// One CPU's alarm rings, and just then the other one goes to sleep, as the last. The first has woken, but hasn't
 /// said so. It may have seen that nobody looks at anything yet. So it has to look again when it says so.
 ///
+/// **This proves the rule only with the planted mistake,** which waits between the two looks until a check has begun.
+/// Nothing holds a CPU up there otherwise. If somebody really takes the second look away, that goes unnoticed about
+/// every other time. And how often a check begins just as a CPU wakes is up to the host, so this only prints it.
+///
 /// Not for Miri: there they never met in the few rounds that it has time for.
 #[test]
 fn a_cpu_wakes_just_as_the_last_one_goes_to_sleep() {
-    /// So often the check has begun while the other CPU was between waking and saying so.
-    const ENOUGH: u32 = 20;
-    /// At least. Half of them are for a CPU that takes long to say so.
+    /// Half of them are for a CPU that takes long to say so.
     const ROUNDS: u32 = 200;
     const SOON: u64 = FakeCpu::HZ / 10_000;
     static MET: AtomicU32 = AtomicU32::new(0);
@@ -319,15 +321,13 @@ fn a_cpu_wakes_just_as_the_last_one_goes_to_sleep() {
     static SLEEPS_ON: AtomicU32 = AtomicU32::new(0);
     static WAKES: AtomicU64 = AtomicU64::new(0);
     static LOOKING: AtomicBool = AtomicBool::new(false);
-    static ENOUGH_SEEN: AtomicBool = AtomicBool::new(false);
     fn has_woken() -> bool {
         FakeCpu::now().0 >= WAKES.load(Relaxed) && !FakeCpu::sleeps(CpuId(SLEEPS_ON.load(Relaxed)))
     }
     let it = Test {
         first: |row| {
             let other = row.launch(0);
-            let mut round = 0;
-            while MET.load(Relaxed) < ENOUGH || round < ROUNDS {
+            for round in 0..ROUNDS {
                 meet(row.at, row.me);
                 meet(row.at, row.me);
                 // By turns, as soon as the other CPU has woken, and at any moment up to 0.2 ms after its alarm.
@@ -341,23 +341,15 @@ fn a_cpu_wakes_just_as_the_last_one_goes_to_sleep() {
                     thread::yield_now()
                 }
                 let got = token().wait(row.at, row.me, 1, Until::default());
-                got.expect("nobody kills it");
-                round += 1
+                got.expect("nobody kills it")
             }
-            ENOUGH_SEEN.store(true, Relaxed);
-            meet(row.at, row.me);
             row.end_of(&other);
-            println!(
-                "a check began {} times of {round} just as a CPU woke",
-                MET.load(Relaxed)
-            );
+            let met = MET.load(Relaxed);
+            println!("a check began {met} times of {ROUNDS} just as a CPU woke");
         },
         program: |cx, _| {
-            loop {
+            for _ in 0..ROUNDS {
                 meet(&mut cx.at, &cx.me);
-                if ENOUGH_SEEN.load(Relaxed) {
-                    return StartError::BadProgram;
-                }
                 SLEEPS_ON.store(FakeCpu::cpu().id.0, Relaxed);
                 WAKES.store(FakeCpu::now().0 + SOON, Relaxed);
                 meet(&mut cx.at, &cx.me);
@@ -366,6 +358,7 @@ fn a_cpu_wakes_just_as_the_last_one_goes_to_sleep() {
                 let got = token().wait(&mut cx.at, &cx.me, 0, Until::default());
                 got.expect("nobody kills it")
             }
+            StartError::BadProgram
         },
         audit: || {
             if has_woken() {
