@@ -3,6 +3,7 @@ use crate::{CpuCount, GuestRam, HostFacts, Machine, OutsideRam, RegisterValue};
 use carrick_elf::{BadElf, Elf, SegmentKind};
 use carrick_wire::{
     BootRecord, CrashRecord, Cursor, Gpa, KernelNote, PROTOCOL, SlotTable, TraceRing, bytes_of,
+    planted, wrong,
 };
 
 /// Whatever both sides use starts on a page of its own.
@@ -102,14 +103,15 @@ impl KernelFile {
         let at = places.next::<BootRecord>(1)?;
         let crash = places.next::<CrashRecord>(cpus.into())?;
         let slots = places.next::<SlotTable>(1)?;
-        let trace = places.next::<TraceRing>(cpus.into())?;
+        let rings = if wrong!(RingsForOneCpu) { 1 } else { cpus };
+        let trace = places.next::<TraceRing>(rings.into())?;
         let own = places.next::<u8>(start.own)?;
         let free = places.next::<u8>(0)?;
         let record = BootRecord {
             protocol: PROTOCOL,
             bytes: u32::try_from(size_of::<BootRecord>()).expect("the record is small"),
+            planted: planted(),
             cpus,
-            _pad: 0,
             ram_base: ram.base().0,
             ram_len: ram.len(),
             free_base: free.0,

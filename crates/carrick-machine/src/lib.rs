@@ -7,6 +7,8 @@
 
 mod kick;
 mod loader;
+#[cfg(carrick_planted)]
+pub mod mistakes;
 mod ram;
 mod roster;
 mod wreck;

@@ -15,29 +15,37 @@ guest="$all -W clippy::panic -W clippy::expect_used -W clippy::unreachable -W cl
 # Here every number may have come from a program or from the guest, or the embedder's profile lets a sum wrap.
 door="-W clippy::arithmetic_side_effects"
 
+# Everything twice: as it is, and with the planted mistakes, which nobody compiles otherwise. A hook
+# without a line in its crate's list doesn't build then. `scripts/mistakes.sh` uses the same directory.
+lint() {
+    cargo clippy --locked "$@"
+    RUSTFLAGS="--cfg carrick_planted" CARGO_TARGET_DIR=target/planted cargo clippy --locked "$@"
+}
+
 # Every line names its target, or `carrick-kvm` would go unseen on a Mac.
 # Not here: `carrick-ladder/programs`, because `rustc` builds them without Cargo.
-cargo clippy --locked --workspace --all-targets --target x86_64-unknown-linux-gnu -- $tests
-cargo clippy --locked --workspace --lib --bins --target x86_64-unknown-linux-gnu \
+lint --workspace --all-targets --target x86_64-unknown-linux-gnu -- $tests
+lint --workspace --lib --bins --target x86_64-unknown-linux-gnu \
     --exclude carrick-ladder --exclude carrick-bare --exclude carrick-cpu-x86 --exclude carrick-cpu-arm64 -- $all
 # What an embedder builds with their own profile, where a sum that is too big may wrap without a word.
-cargo clippy --locked --no-deps --target x86_64-unknown-linux-gnu \
+lint --no-deps --target x86_64-unknown-linux-gnu \
     -p carrick-machine -p carrick-kvm -p carrick-elf -p carrick-cpu-model -- $all $door
 # The Mac's adapter is empty anywhere else, and so are its tests.
-cargo clippy --locked --workspace --all-targets --target aarch64-apple-darwin -- $tests
-cargo clippy --locked --no-deps --target aarch64-apple-darwin -p carrick-hvf -p carrick-machine -- $all $door
+lint --workspace --all-targets --target aarch64-apple-darwin -- $tests
+lint --no-deps --target aarch64-apple-darwin -p carrick-hvf -p carrick-machine -- $all $door
 # Some tests ask the Linux that they run on, each on its own CPU.
-cargo clippy --locked --workspace --all-targets --target aarch64-unknown-linux-gnu -- $tests
+lint --workspace --all-targets --target aarch64-unknown-linux-gnu -- $tests
 for cpu in "x86_64-unknown-none carrick-cpu-x86" "aarch64-unknown-none-softfloat carrick-cpu-arm64"; do
     set -- $cpu
     # Without `--no-deps`, because only this one switches on the leaves' `programs`.
-    cargo clippy --locked --target "$1" -p carrick-bare -- $tests
-    cargo clippy --locked --no-deps --target "$1" -p carrick-wire -p carrick-elf -p carrick-sync -p carrick-arch -- $guest
+    lint --target "$1" -p carrick-bare -- $tests
+    lint --no-deps --target "$1" -p carrick-wire -p carrick-elf -p carrick-sync -p carrick-arch \
+        -p carrick-mem -p carrick-kernel -- $guest
     # A CPU's own tables are indexed by what the CPU says.
-    cargo clippy --locked --no-deps --target "$1" -p "$2" -- $guest -A clippy::indexing_slicing
-    # T3a adds:  -p carrick-mem -- $guest -W clippy::disallowed_types     and T4a adds carrick-kernel to it.
+    lint --no-deps --target "$1" -p "$2" -- $guest -A clippy::indexing_slicing
+    # T3a moves carrick-mem to:  -- $guest -W clippy::disallowed_types     and T4a does it with carrick-kernel.
     # T3a also adds  -p carrick-ladder  beside carrick-bare, above.
-    cargo clippy --locked --no-deps --target "$1" -p carrick-linux-abi -- $guest $door -W clippy::disallowed_types
+    lint --no-deps --target "$1" -p carrick-linux-abi -- $guest $door -W clippy::disallowed_types
     # 1.5b adds carrick-guest-linux to that line.
 done
 # T2 adds -p carrick-wire to the third line, what an embedder builds.
