@@ -1,6 +1,6 @@
 [package]
 name = "carrick-linux-abi"
-description = "Linux's numbers and exit status"
+description = "Linux's numbers, which programs it runs, and what it is handed for one"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,6 +13,8 @@ linted = ["host", "personality"]
 workspace = true
 
 [dependencies]
+carrick-arch.workspace = true
+carrick-elf.workspace = true
 carrick-wire.workspace = true
 
 [dev-dependencies]

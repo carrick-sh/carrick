@@ -37,6 +37,7 @@ carrick-wire.workspace = true
 carrick-cpu-arm64.workspace = true
 carrick-cpu-x86.workspace = true
 carrick.workspace = true
+carrick-linux-abi.workspace = true
 carrick-machine.workspace = true
 libc = "0.2"
 loom.workspace = true
