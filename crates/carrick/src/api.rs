@@ -204,7 +204,7 @@ impl Builder {
         let ram = self.memory;
         let (cfg, bell) = (VmConfig { cpus, ram }, bell(link.clone()));
         // Apple's library starts a thread of its own for this.
-        let made = threads::deaf(|| backend::create(&cfg, self.kick_signal, bell));
+        let made = io::Result::Ok(backend::create(&cfg, self.kick_signal, bell));
         let (vm, facts) = made.map_err(Error::Host)??;
         let first = Start {
             cpus,
