@@ -734,7 +734,7 @@ The counts beyond slice 1 are my predictions. The builder who first measures one
 
 **Slice 2. Children.**
 - *Built:* faults, copy-on-write, `duplicate`, fork's commit, families, `wait4`, pipes, collections that can fail, address-space rollover, "not yet" injection.
-- *For ordinary static programs:* the x86-64 ones are position-independent (`static-pie`), so the loader picks their place. The first stack tells them where their program headers are (`AT_PHDR`, `AT_PHENT`, `AT_PHNUM`), or they crash before `main`. They have about 440 KB, so the control thread's buffer grows from 64 KiB to 2 MiB, the longest run of frames.
+- *For ordinary static programs:* the x86-64 ones are position-independent (`static-pie`), so the loader picks their place. The first stack tells them where their program headers are (`AT_PHDR`, `AT_PHENT`, `AT_PHNUM`), or they crash before `main`. They have about 440 KB, so the control thread's buffer grows from 64 KiB to 2 MiB, the longest run of frames. Slice 2 gives programs a descriptor 0, because Rust's startup opens `/dev/null` when descriptor 0 is closed, and `open` is slice 3.
 - *Faked:* the program still arrives in the launch, and a signal can only kill.
 - *Must pass:* its programs from #4438; rows 2 to 6, the pipe programs of row 7, `exitfork` and `subshell`, S1, N6; 1,000 live processes on the Mac; memory running out at every allocation in turn; #4394's program, a 64 MiB process that forks and rewrites all of itself, six times.
 - *Parallel:* `mem`; `kernel`; Linux processes; Linux pipes; CPU leaves.

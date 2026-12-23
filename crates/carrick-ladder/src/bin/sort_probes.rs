@@ -84,25 +84,39 @@ mod linux {
     struct ProbeRow {
         name: String,
         build_ok: bool,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         build_err: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         calls: BTreeMap<String, u64>,
-        extra_calls: Vec<String>,
         slice: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         slice_reasons: Vec<String>,
         repeatable: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         exit_codes: Vec<i32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         diff_lines: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         dynamic_run: Option<DynamicResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid1_rc: Option<i32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pid1_diff: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         needs: Vec<String>,
         action: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         reason: String,
-        #[serde(default, skip_serializing_if = "String::is_empty")]
+        #[serde(skip)]
         category: String,
-        #[serde(default, skip_serializing_if = "String::is_empty")]
+        #[serde(skip)]
         note: String,
+        #[serde(default)]
         arm_only: bool,
+        #[serde(default)]
         has_arm_code: bool,
         lines: usize,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         output_digest: String,
     }
 
@@ -129,6 +143,11 @@ mod linux {
         socket_domains: Vec<String>,
         fcntl_cmds: Vec<String>,
         ioctl_cmds: Vec<String>,
+        has_mmap_shared: bool,
+        poll_waits: bool,
+        sigsegv_handlers: u64,
+        sigbus_handlers: u64,
+        other_signal_handler: bool,
         open_writes: bool,
         needs_proc: bool,
         needs_sys: bool,
@@ -148,6 +167,11 @@ mod linux {
                 socket_domains: Vec::new(),
                 fcntl_cmds: Vec::new(),
                 ioctl_cmds: Vec::new(),
+                has_mmap_shared: false,
+                poll_waits: false,
+                sigsegv_handlers: 0,
+                sigbus_handlers: 0,
+                other_signal_handler: false,
                 open_writes: false,
                 needs_proc: false,
                 needs_sys: false,
@@ -159,6 +183,12 @@ mod linux {
         }
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum PidMode {
+        Regular,
+        Pid1,
+    }
+
     #[derive(Clone, Debug)]
     struct RunOut {
         code: i32,
@@ -168,6 +198,7 @@ mod linux {
 
     struct Args {
         probes_dir: PathBuf,
+        work_dir: PathBuf,
         data_path: PathBuf,
         notes_path: PathBuf,
         markdown_path: PathBuf,
@@ -190,6 +221,9 @@ mod linux {
     fn parse_args() -> Args {
         let (def_target, def_dyn) = default_targets();
         let mut probes_dir = PathBuf::from("conformance-probes");
+        let mut work_dir = env::current_dir()
+            .expect("current dir")
+            .join("target/sort-probes-tmp");
         let mut data_path = PathBuf::from("crates/carrick-ladder/native/linux-tests.json");
         let mut notes_path = PathBuf::from("crates/carrick-ladder/native/linux-tests-notes.json");
         let mut markdown_path = PathBuf::from("docs/design/linux-tests.md");
@@ -204,6 +238,7 @@ mod linux {
         while let Some(arg) = it.next() {
             match arg.as_str() {
                 "--probes" => probes_dir = PathBuf::from(it.next().expect("--probes value")),
+                "--work-dir" => work_dir = PathBuf::from(it.next().expect("--work-dir value")),
                 "--data" => data_path = PathBuf::from(it.next().expect("--data value")),
                 "--notes" => notes_path = PathBuf::from(it.next().expect("--notes value")),
                 "--markdown" => markdown_path = PathBuf::from(it.next().expect("--markdown value")),
@@ -227,6 +262,7 @@ mod linux {
         }
         Args {
             probes_dir,
+            work_dir,
             data_path,
             notes_path,
             markdown_path,
@@ -237,6 +273,46 @@ mod linux {
             render_only,
             reapply_notes,
         }
+    }
+
+    fn assert_outside_tmp(path: &Path, label: &str) {
+        let check = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        assert!(
+            !check.starts_with("/tmp"),
+            "{label} ({}) must not live under /tmp because the mount namespace replaces /tmp with an empty tmpfs",
+            check.display()
+        );
+    }
+
+    fn write_report_json(report: &Report, path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create data parent dir");
+        }
+        let mut out = String::new();
+        out.push_str("{\n");
+        out.push_str(&format!(
+            "  \"arch\": {},\n  \"kernel\": {},\n  \"paging\": {},\n  \"target\": {},\n  \"dynamic_target\": {},\n  \"runs_per_probe\": {},\n  \"baseline_calls\": {},\n  \"probes\": [\n",
+            serde_json::to_string(&report.arch).expect("arch"),
+            serde_json::to_string(&report.kernel).expect("kernel"),
+            serde_json::to_string(&report.paging).expect("paging"),
+            serde_json::to_string(&report.target).expect("target"),
+            serde_json::to_string(&report.dynamic_target).expect("dynamic_target"),
+            report.runs_per_probe,
+            serde_json::to_string(&report.baseline_calls).expect("baseline_calls"),
+        ));
+        for (i, p) in report.probes.iter().enumerate() {
+            let comma = if i + 1 == report.probes.len() {
+                ""
+            } else {
+                ","
+            };
+            out.push_str("    ");
+            out.push_str(&serde_json::to_string(p).expect("probe row"));
+            out.push_str(comma);
+            out.push('\n');
+        }
+        out.push_str("  ]\n}\n");
+        fs::write(path, out).expect("write data JSON");
     }
 
     fn load_notes(path: &Path) -> BTreeMap<String, ProbeNote> {
@@ -328,13 +404,16 @@ mod linux {
             let mut report: Report = serde_json::from_str(&text).expect("parse data JSON");
             apply_notes(&mut report.probes, &notes, true);
             if args.reapply_notes {
-                let json = serde_json::to_string_pretty(&report).expect("serialize report");
-                fs::write(&args.data_path, format!("{json}\n")).expect("write data JSON");
+                write_report_json(&report, &args.data_path);
             }
             render_markdown(&report, &args.markdown_path);
             print_summary(&report);
             return;
         }
+
+        assert_outside_tmp(&args.probes_dir, "probes directory");
+        assert_outside_tmp(&args.work_dir, "work directory");
+        fs::create_dir_all(&args.work_dir).expect("create work directory");
 
         let bin_src_dir = args.probes_dir.join("src/bin");
         let mut names: Vec<String> = fs::read_dir(&bin_src_dir)
@@ -395,12 +474,14 @@ mod linux {
         let total = names.len();
         let mut rows = Vec::with_capacity(total);
         let names_arc = Arc::new(names);
-        let workers = 4.min(total.max(1));
+        let workers = 8.min(total.max(1));
         let next_idx = Arc::new(AtomicU64::new(0));
+        let work_dir_arc = Arc::new(args.work_dir.clone());
         let mut handles = Vec::new();
         for _ in 0..workers {
             let names = names_arc.clone();
             let next_idx = next_idx.clone();
+            let work_dir = work_dir_arc.clone();
             let musl_bin_dir = musl_bin_dir.clone();
             let dyn_bin_dir = dyn_bin_dir.clone();
             let bin_src_dir = bin_src_dir.clone();
@@ -418,6 +499,7 @@ mod linux {
                     let name = &names[i];
                     let row = evaluate_probe(
                         name,
+                        &work_dir,
                         &bin_src_dir,
                         &musl_bin_dir,
                         &dyn_bin_dir,
@@ -460,13 +542,10 @@ mod linux {
             baseline_calls: BASELINE_CALLS.iter().map(|s| (*s).to_owned()).collect(),
             probes: rows,
         };
-        if let Some(parent) = args.data_path.parent() {
-            fs::create_dir_all(parent).expect("create data parent dir");
-        }
-        let json = serde_json::to_string_pretty(&report).expect("serialize report");
-        fs::write(&args.data_path, format!("{json}\n")).expect("write data JSON");
+        write_report_json(&report, &args.data_path);
         render_markdown(&report, &args.markdown_path);
         print_summary(&report);
+        let _ = fs::remove_dir_all(&args.work_dir);
     }
 
     fn build_all(probes_dir: &Path, target: &str, names: &[String]) -> BTreeMap<String, String> {
@@ -504,12 +583,13 @@ mod linux {
         errs
     }
 
-    fn unique_cwd(tag: &str) -> PathBuf {
+    fn unique_cwd(work_dir: &Path, tag: &str) -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("carrick-sort-{tag}-{}-{id}", std::process::id()));
+        let dir = work_dir.join(format!("carrick-sort-{tag}-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp cwd");
+        assert_outside_tmp(&dir, "scratch cwd");
         dir
     }
 
@@ -680,10 +760,21 @@ mod linux {
 
     /// Runs `exe` inside its own user, mount (fresh `/tmp` and `/dev/shm`), and network (`lo` up)
     /// namespace so probes never collide over temp paths or TCP/UDP ports.
-    fn isolated_cmd(cwd: &Path, exe: &Path, trace_file: Option<&Path>) -> Command {
+    fn isolated_cmd(
+        cwd: &Path,
+        exe: &Path,
+        trace_file: Option<&Path>,
+        pid_mode: PidMode,
+    ) -> Command {
+        assert_outside_tmp(exe, "probe binary");
         let mut cmd = Command::new("unshare");
-        cmd.args(["--user", "--map-root-user", "--mount", "--net", "sh", "-c"]);
+        cmd.args(["--user", "--map-root-user", "--mount", "--net"]);
+        if pid_mode == PidMode::Pid1 {
+            cmd.args(["--pid", "--fork", "--mount-proc"]);
+        }
+        cmd.args(["sh", "-c"]);
         if let Some(tf) = trace_file {
+            assert_outside_tmp(tf, "trace file");
             cmd.arg(
                 "mount -t tmpfs tmpfs /tmp && mount -t tmpfs tmpfs /dev/shm && ip link set lo up && exec strace -f -qq -s 64 -e trace=all -o \"$1\" \"$2\"",
             );
@@ -698,6 +789,122 @@ mod linux {
         cmd
     }
 
+    fn strip_pid_prefix(line: &str) -> &str {
+        if let Some(after) = line.strip_prefix("[pid ")
+            && let Some((_, rest)) = after.split_once(']')
+        {
+            return rest.trim_start();
+        }
+        if let Some((head, tail)) = line.split_once(char::is_whitespace)
+            && head.chars().all(|c| c.is_ascii_digit())
+        {
+            return tail.trim_start();
+        }
+        line
+    }
+
+    fn validate_trace(text: &str) -> Result<(), &'static str> {
+        if text.trim().is_empty() {
+            return Err("strace produced an empty trace");
+        }
+        let mut saw_first = false;
+        let mut first_is_execve = false;
+        let mut execve_ok = false;
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with("---") || line.starts_with("+++") {
+                continue;
+            }
+            let rest = strip_pid_prefix(line);
+            if rest.starts_with("---") || rest.starts_with("+++") {
+                continue;
+            }
+            if !saw_first && !rest.starts_with('<') {
+                saw_first = true;
+                first_is_execve = rest.starts_with("execve(");
+            }
+            let is_execve_line =
+                rest.starts_with("execve(") || rest.starts_with("<... execve resumed>)");
+            if is_execve_line
+                && !rest.contains("<unfinished ...")
+                && rest.rsplit_once('=').map(|(_, rc)| rc.trim()) == Some("0")
+            {
+                execve_ok = true;
+            }
+        }
+        if !first_is_execve {
+            return Err("trace does not start with execve");
+        }
+        if !execve_ok {
+            return Err("trace has no successful execve (= 0)");
+        }
+        Ok(())
+    }
+
+    fn call_args(after: &str) -> &str {
+        let mut depth = 1usize;
+        let mut in_str = false;
+        let mut esc = false;
+        for (i, ch) in after.char_indices() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_str = true,
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &after[..i];
+                    }
+                }
+                _ => {}
+            }
+        }
+        after
+    }
+
+    fn top_level_args(args: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut esc = false;
+        for (i, ch) in args.char_indices() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_str = true,
+                '[' | '{' | '(' => depth += 1,
+                ']' | '}' | ')' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    out.push(args[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        if start <= args.len() {
+            out.push(args[start..].trim());
+        }
+        out
+    }
+
     fn parse_strace(text: &str, timed_out: bool) -> TraceInfo {
         let mut info = TraceInfo::empty();
         info.timed_out = timed_out;
@@ -710,15 +917,7 @@ mod linux {
             {
                 continue;
             }
-            let rest = if let Some((head, tail)) = line.split_once(char::is_whitespace) {
-                if head.chars().all(|c| c.is_ascii_digit()) {
-                    tail.trim_start()
-                } else {
-                    line
-                }
-            } else {
-                continue;
-            };
+            let rest = strip_pid_prefix(line);
             if rest.starts_with("---") || rest.starts_with("+++") || rest.starts_with('<') {
                 continue;
             }
@@ -729,8 +928,41 @@ mod linux {
                 continue;
             }
             *info.counts.entry(name.to_owned()).or_insert(0) += 1;
-            let args = after.rsplit_once(')').map_or(after, |(a, _)| a);
+            let unfinished = after.contains("<unfinished ...>");
+            let args = call_args(after);
             match name {
+                "mmap" => {
+                    if args.contains("MAP_SHARED") {
+                        info.has_mmap_shared = true;
+                    }
+                }
+                "poll" => {
+                    let parts = top_level_args(args);
+                    if unfinished || parts.get(2).copied() != Some("0") {
+                        info.poll_waits = true;
+                    }
+                }
+                "ppoll" => {
+                    let parts = top_level_args(args);
+                    if unfinished || parts.get(2).copied() != Some("{tv_sec=0, tv_nsec=0}") {
+                        info.poll_waits = true;
+                    }
+                }
+                "rt_sigaction" => {
+                    let parts = top_level_args(args);
+                    let sig = parts.first().copied().unwrap_or("");
+                    let act = parts.get(1).copied().unwrap_or("");
+                    let installs_fn = act.contains("sa_handler=")
+                        && !act.contains("sa_handler=SIG_DFL")
+                        && !act.contains("sa_handler=SIG_IGN");
+                    if installs_fn {
+                        match sig {
+                            "SIGSEGV" => info.sigsegv_handlers += 1,
+                            "SIGBUS" => info.sigbus_handlers += 1,
+                            _ => info.other_signal_handler = true,
+                        }
+                    }
+                }
                 "clone" | "clone3" => info.clone_flags.push(args.to_owned()),
                 "kill" | "tgkill" | "tkill" => info.kill_sigs.push(args.to_owned()),
                 "prctl" => info.prctl_ops.push(args.to_owned()),
@@ -782,14 +1014,38 @@ mod linux {
         info
     }
 
-    fn run_many(exe: &Path, runs: usize) -> (bool, Vec<i32>, Vec<String>, usize, String, String) {
+    fn diff_stdout(reference: &str, actual: &str) -> Vec<String> {
+        let ref_lines: Vec<&str> = reference.lines().collect();
+        let cur: Vec<&str> = actual.lines().collect();
+        let mut diff = BTreeSet::new();
+        if cur.len() != ref_lines.len() {
+            diff.insert("<line-count>".to_owned());
+        }
+        for (i, (a, b)) in ref_lines.iter().zip(cur.iter()).enumerate() {
+            if a != b {
+                let key = a.split('=').next().unwrap_or("");
+                if !key.is_empty() && a.contains('=') {
+                    diff.insert(key.to_owned());
+                } else {
+                    diff.insert(format!("line{}", i + 1));
+                }
+            }
+        }
+        diff.into_iter().collect()
+    }
+
+    fn run_many(
+        work_dir: &Path,
+        exe: &Path,
+        runs: usize,
+    ) -> (bool, Vec<i32>, Vec<String>, usize, String, String, String) {
         let seq = runs / 2;
         let par = runs - seq;
         let mut outs = Vec::with_capacity(runs);
         let mut timeouts = 0usize;
         for _ in 0..seq {
-            let cwd = unique_cwd("seq");
-            let r = run_with_timeout(isolated_cmd(&cwd, exe, None), RUN_TIMEOUT);
+            let cwd = unique_cwd(work_dir, "seq");
+            let r = run_with_timeout(isolated_cmd(&cwd, exe, None, PidMode::Regular), RUN_TIMEOUT);
             let _ = fs::remove_dir_all(&cwd);
             if r.code == -999 {
                 timeouts += 1;
@@ -803,9 +1059,13 @@ mod linux {
             let mut hs = Vec::new();
             for _ in 0..par {
                 let exe = exe.to_path_buf();
+                let work_dir = work_dir.to_path_buf();
                 hs.push(thread::spawn(move || {
-                    let cwd = unique_cwd("par");
-                    let r = run_with_timeout(isolated_cmd(&cwd, &exe, None), RUN_TIMEOUT);
+                    let cwd = unique_cwd(&work_dir, "par");
+                    let r = run_with_timeout(
+                        isolated_cmd(&cwd, &exe, None, PidMode::Regular),
+                        RUN_TIMEOUT,
+                    );
                     let _ = fs::remove_dir_all(&cwd);
                     r
                 }));
@@ -817,22 +1077,10 @@ mod linux {
         let mut codes: Vec<i32> = outs.iter().map(|o| o.code).collect();
         codes.sort_unstable();
         codes.dedup();
-        let ref_lines: Vec<&str> = outs[0].stdout.lines().collect();
         let mut diff = BTreeSet::new();
         for o in &outs[1..] {
-            let cur: Vec<&str> = o.stdout.lines().collect();
-            if cur.len() != ref_lines.len() {
-                diff.insert("<line-count>".to_owned());
-            }
-            for (i, (a, b)) in ref_lines.iter().zip(cur.iter()).enumerate() {
-                if a != b {
-                    let key = a.split('=').next().unwrap_or("");
-                    if !key.is_empty() && a.contains('=') {
-                        diff.insert(key.to_owned());
-                    } else {
-                        diff.insert(format!("line{}", i + 1));
-                    }
-                }
+            for k in diff_stdout(&outs[0].stdout, &o.stdout) {
+                diff.insert(k);
             }
         }
         let repeatable = diff.is_empty() && codes.len() == 1;
@@ -841,14 +1089,17 @@ mod linux {
             .find(|o| o.code != 0)
             .map(|o| o.stderr.lines().next().unwrap_or("").trim().to_owned())
             .unwrap_or_default();
+        let lines = outs[0].stdout.lines().count();
         let digest = carrick_ladder::native::sha256_hex(outs[0].stdout.as_bytes());
+        let ref_stdout = outs.swap_remove(0).stdout;
         (
             repeatable,
             codes,
             diff.into_iter().collect(),
-            ref_lines.len(),
+            lines,
             sample_err,
             digest,
+            ref_stdout,
         )
     }
 
@@ -885,6 +1136,7 @@ mod linux {
         let mut slice = "2";
         let mut reasons = Vec::new();
 
+        let execve_count = info.counts.get("execve").copied().unwrap_or(1);
         for (call, &count) in &info.counts {
             match call.as_str() {
                 "execve" => {
@@ -892,18 +1144,26 @@ mod linux {
                         bump(&mut slice, &mut reasons, "3", format!("execve x{count}"));
                     }
                 }
+                "mmap" => {
+                    if info.has_mmap_shared {
+                        bump(&mut slice, &mut reasons, "3", "mmap(MAP_SHARED)".to_owned());
+                    }
+                }
                 "poll" | "ppoll" => {
-                    if count > 1 {
-                        bump(&mut slice, &mut reasons, "5", format!("{call} x{count}"));
+                    if info.poll_waits {
+                        bump(&mut slice, &mut reasons, "5", format!("{call} (waits)"));
                     }
                 }
                 "rt_sigaction" => {
-                    if count > 5 {
+                    if info.other_signal_handler
+                        || info.sigsegv_handlers > execve_count
+                        || info.sigbus_handlers > execve_count
+                    {
                         bump(
                             &mut slice,
                             &mut reasons,
                             "5",
-                            format!("rt_sigaction x{count}"),
+                            "rt_sigaction (handler)".to_owned(),
                         );
                     }
                 }
@@ -1279,6 +1539,7 @@ mod linux {
     )]
     fn evaluate_probe(
         name: &str,
+        work_dir: &Path,
         bin_src_dir: &Path,
         musl_bin_dir: &Path,
         dyn_bin_dir: &Path,
@@ -1297,13 +1558,14 @@ mod linux {
                 build_ok: false,
                 build_err: err.to_owned(),
                 calls: BTreeMap::new(),
-                extra_calls: Vec::new(),
                 slice: "check by hand".to_owned(),
                 slice_reasons: vec!["build failed".to_owned()],
                 repeatable: false,
                 exit_codes: Vec::new(),
                 diff_lines: Vec::new(),
                 dynamic_run: None,
+                pid1_rc: None,
+                pid1_diff: Vec::new(),
                 needs: if arm_only {
                     vec!["aarch64".to_owned()]
                 } else {
@@ -1325,23 +1587,29 @@ mod linux {
         }
 
         let exe = musl_bin_dir.join(name);
-        let trace_cwd = unique_cwd("trace");
+        let trace_cwd = unique_cwd(work_dir, "trace");
         let trace_file = trace_cwd.join("trace.log");
         let tr = run_with_timeout(
-            isolated_cmd(&trace_cwd, &exe, Some(&trace_file)),
+            isolated_cmd(&trace_cwd, &exe, Some(&trace_file), PidMode::Regular),
             STRACE_TIMEOUT,
         );
-        let trace_text = fs::read_to_string(&trace_file).unwrap_or_default();
+        let trace_text = fs::read_to_string(&trace_file).unwrap_or_else(|e| {
+            panic!(
+                "{name}: failed to read trace {} (exit={}, stderr={:?}): {e}",
+                trace_file.display(),
+                tr.code,
+                tr.stderr.trim()
+            )
+        });
         let _ = fs::remove_dir_all(&trace_cwd);
+        validate_trace(&trace_text).unwrap_or_else(|e| {
+            panic!(
+                "{name}: invalid trace (exit={}, stderr={:?}): {e}",
+                tr.code,
+                tr.stderr.trim()
+            )
+        });
         let info = parse_strace(&trace_text, tr.code == -999);
-
-        let baseline: BTreeSet<&str> = BASELINE_CALLS.iter().copied().collect();
-        let extra_calls: Vec<String> = info
-            .counts
-            .keys()
-            .filter(|c| !baseline.contains(c.as_str()))
-            .cloned()
-            .collect();
 
         let (mut slice, mut slice_reasons) = classify_slice(&info);
         if info.timed_out {
@@ -1349,7 +1617,25 @@ mod linux {
             slice_reasons.push("strace timed out".to_owned());
         }
 
-        let (repeatable, exit_codes, diff_lines, lines, sample_err, digest) = run_many(&exe, runs);
+        let (repeatable, exit_codes, diff_lines, lines, sample_err, digest, ref_stdout) =
+            run_many(work_dir, &exe, runs);
+
+        let (pid1_rc, pid1_diff) = if exit_codes != [-999] {
+            let p1_cwd = unique_cwd(work_dir, "pid1");
+            let p1 = run_with_timeout(
+                isolated_cmd(&p1_cwd, &exe, None, PidMode::Pid1),
+                RUN_TIMEOUT,
+            );
+            let _ = fs::remove_dir_all(&p1_cwd);
+            let p1_diff = diff_stdout(&ref_stdout, &p1.stdout);
+            if p1.code != exit_codes[0] || exit_codes.len() != 1 || !p1_diff.is_empty() {
+                (Some(p1.code), p1_diff)
+            } else {
+                (None, Vec::new())
+            }
+        } else {
+            (None, Vec::new())
+        };
 
         let dynamic_run = if is_vdso {
             if let Some(err) = dyn_err {
@@ -1362,7 +1648,7 @@ mod linux {
                 })
             } else {
                 let dexe = dyn_bin_dir.join(name);
-                let (drep, dcodes, ddiff, dlines, derr, _) = run_many(&dexe, runs);
+                let (drep, dcodes, ddiff, dlines, derr, _, _) = run_many(work_dir, &dexe, runs);
                 Some(DynamicResult {
                     exit_codes: dcodes,
                     repeatable: drep,
@@ -1435,13 +1721,14 @@ mod linux {
             build_ok: true,
             build_err: String::new(),
             calls: info.counts,
-            extra_calls,
             slice,
             slice_reasons,
             repeatable,
             exit_codes,
             diff_lines,
             dynamic_run,
+            pid1_rc,
+            pid1_diff,
             needs,
             action: action.to_owned(),
             reason,
@@ -1474,10 +1761,20 @@ mod linux {
     }
 
     fn render_markdown(report: &Report, path: &Path) {
+        let out = render_markdown_string(report);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create markdown parent dir");
+        }
+        let mut f = fs::File::create(path).expect("create markdown");
+        f.write_all(out.as_bytes()).expect("write markdown");
+    }
+
+    fn render_markdown_string(report: &Report) -> String {
+        let baseline: BTreeSet<&str> = report.baseline_calls.iter().map(String::as_str).collect();
         let mut out = String::new();
         out.push_str("# Linux test programs (from `origin/main:conformance-probes/`)\n\n");
         out.push_str(&format!(
-            "Generated by `cargo run -p carrick-ladder --bin sort_probes` on `{}` (kernel `{}`, paging `{}`), target `{}` (dynamic vDSO fallback `{}`), **{} runs per probe** ({} sequential + {} parallel, each in its own user/mount/network namespace with a fresh `/tmp`, fresh `/dev/shm`, and `lo` up).\n\n",
+            "Generated by `cargo run -p carrick-ladder --bin sort_probes` on `{}` (kernel `{}`, paging `{}`), target `{}` (dynamic vDSO fallback `{}`), **{} runs per probe** ({} sequential + {} parallel, each in its own user/mount/network namespace with a fresh `/tmp`, fresh `/dev/shm`, and `lo` up), plus one PID-1 check (`--pid --fork --mount-proc`).\n\n",
             report.arch,
             if report.kernel.is_empty() {
                 "unknown"
@@ -1516,7 +1813,7 @@ mod linux {
             *by_action.entry(p.action.as_str()).or_insert(0) += 1;
         }
         out.push_str("## Summary\n\n");
-        out.push_str("Slice 1 answers only `write` and `exit_group` (`DESIGN.md` 7), so none of these programs fit there: the 24 making only static-musl startup calls land in slice 2. Every former `check by hand` row is resolved by `crates/carrick-ladder/native/linux-tests-notes.json`.\n\n");
+        out.push_str("Slice 1 answers only `write` and `exit_group` (`DESIGN.md` 7), so none of these programs fit there: programs making only static-musl startup calls start at slice 2. Every former `check by hand` row is resolved by `crates/carrick-ladder/native/linux-tests-notes.json`.\n\n");
         out.push_str("| Slice | Count |\n|---|---:|\n");
         for s in ["1", "2", "3", "4", "5", "6", "7", "8", "later"] {
             out.push_str(&format!(
@@ -1582,6 +1879,36 @@ mod linux {
             ));
         }
 
+        let pid1_rows: Vec<&ProbeRow> = report
+            .probes
+            .iter()
+            .filter(|p| p.pid1_rc.is_some())
+            .collect();
+        out.push_str(&format!(
+            "\n## Differs when run as PID 1 (`--pid --fork --mount-proc`, {} programs)\n\n",
+            pid1_rows.len()
+        ));
+        if pid1_rows.is_empty() {
+            out.push_str("*(none)*\n");
+        } else {
+            out.push_str("| Program | Slice | Non-PID-1 exit | PID-1 exit | Diff keys |\n|---|---|---|---|---|\n");
+            for p in pid1_rows {
+                let diff = if p.pid1_diff.is_empty() {
+                    "—".to_owned()
+                } else {
+                    p.pid1_diff.join(", ")
+                };
+                out.push_str(&format!(
+                    "| `{}` | {} | `{:?}` | `{}` | {} |\n",
+                    p.name,
+                    p.slice,
+                    p.exit_codes,
+                    p.pid1_rc.unwrap_or_default(),
+                    diff
+                ));
+            }
+        }
+
         for sl in ["2", "3"] {
             let list: Vec<&str> = report
                 .probes
@@ -1608,13 +1935,19 @@ mod linux {
         }
 
         out.push_str("\n## All programs\n\n");
-        out.push_str("| Program | Extra calls | Slice | Repeatable | Dynamic (vDSO) | Needs | Action | Reason |\n");
-        out.push_str("|---|---|---|---|---|---|---|---|\n");
+        out.push_str("| Program | Extra calls | Slice | Repeatable | Dynamic (vDSO) | PID 1 | Needs | Action | Reason |\n");
+        out.push_str("|---|---|---|---|---|---|---|---|---|\n");
         for p in &report.probes {
-            let calls = if p.extra_calls.is_empty() {
+            let extra: Vec<&str> = p
+                .calls
+                .keys()
+                .map(String::as_str)
+                .filter(|c| !baseline.contains(c))
+                .collect();
+            let calls = if extra.is_empty() {
                 "*(baseline)*".to_owned()
             } else {
-                p.extra_calls
+                extra
                     .iter()
                     .map(|c| format!("`{c}`"))
                     .collect::<Vec<_>>()
@@ -1641,6 +1974,12 @@ mod linux {
                     d.diff_lines.join(", ")
                 ),
             };
+            let pid1_s = match p.pid1_rc {
+                None if !p.build_ok || p.exit_codes == [-999] => "—".to_owned(),
+                None => "same".to_owned(),
+                Some(rc) if p.pid1_diff.is_empty() => format!("rc={rc}"),
+                Some(rc) => format!("rc={rc}; diff: {}", p.pid1_diff.join(", ")),
+            };
             let needs = if p.needs.is_empty() {
                 "—".to_owned()
             } else {
@@ -1656,16 +1995,11 @@ mod linux {
                 "—".to_owned()
             };
             out.push_str(&format!(
-                "| `{}` | {} | {} | {} | {} | {} | {} | {} |\n",
-                p.name, calls, p.slice, rep, dyn_s, needs, p.action, reason
+                "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                p.name, calls, p.slice, rep, dyn_s, pid1_s, needs, p.action, reason
             ));
         }
-
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("create markdown parent dir");
-        }
-        let mut f = fs::File::create(path).expect("create markdown");
-        f.write_all(out.as_bytes()).expect("write markdown");
+        out
     }
 
     fn print_summary(report: &Report) {
@@ -1681,18 +2015,66 @@ mod linux {
     }
 
     #[test]
-    fn checked_in_report_and_notes_leave_no_slice1_or_check_by_hand_rows() {
-        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("native");
-        let text = fs::read_to_string(base.join("linux-tests.json")).expect("read data JSON");
-        let mut report: Report = serde_json::from_str(&text).expect("parse data JSON");
+    fn empty_or_unexeced_trace_is_rejected() {
+        assert!(validate_trace("").is_err());
+        assert!(validate_trace("   \n").is_err());
+        assert!(validate_trace("write(1, \"hi\", 2) = 2\n").is_err());
+        assert!(validate_trace("execve(\"/bin/missing\", [\"x\"], 0) = -1 ENOENT\n").is_err());
+        assert!(validate_trace("execve(\"/bin/ok\", [\"x\"], 0) = 0\nexit_group(0) = ?\n").is_ok());
+        assert!(
+            validate_trace(
+                "execve(\"/bin/ok\", [\"x\"], 0 <unfinished ...>\n[pid 2] <... execve resumed>) = 0\n"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn parse_strace_reads_mmap_poll_and_sigaction_arguments() {
+        let base = concat!(
+            "execve(\"/p\", [\"/p\"], 0) = 0\n",
+            "poll([{fd=0, events=0}], 1, 0) = 0 (Timeout)\n",
+            "rt_sigaction(SIGPIPE, {sa_handler=SIG_IGN, sa_mask=[]}, NULL, 8) = 0\n",
+            "rt_sigaction(SIGSEGV, {sa_handler=0x1000, sa_mask=[]}, NULL, 8) = 0\n",
+            "rt_sigaction(SIGBUS, {sa_handler=0x1000, sa_mask=[]}, NULL, 8) = 0\n",
+            "execve(\"/p\", [\"/p\", \"2\"], 0) = 0\n",
+            "poll([{fd=0, events=0}], 1, 0) = 0 (Timeout)\n",
+            "rt_sigaction(SIGSEGV, {sa_handler=0x2000, sa_mask=[]}, NULL, 8) = 0\n",
+            "rt_sigaction(SIGBUS, {sa_handler=0x2000, sa_mask=[]}, NULL, 8) = 0\n",
+        );
+        let (sl, _) = classify_slice(&parse_strace(base, false));
         assert_eq!(
-            report.probes.iter().filter(|p| p.slice == "1").count(),
+            sl, "3",
+            "two execves with startup poll/sigaction stay in slice 3"
+        );
+
+        let shared = format!(
+            "{base}mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS, -1, 0) = 0x1000\n"
+        );
+        assert!(parse_strace(&shared, false).has_mmap_shared);
+
+        let waits = format!("{base}poll([{{fd=3, events=POLLIN}}], 1, -1) = 1\n");
+        assert_eq!(classify_slice(&parse_strace(&waits, false)).0, "5");
+
+        let handler = format!(
+            "{base}rt_sigaction(SIGUSR1, {{sa_handler=0x3000, sa_mask=[]}}, NULL, 8) = 0\n"
+        );
+        assert_eq!(classify_slice(&parse_strace(&handler, false)).0, "5");
+    }
+
+    #[test]
+    fn checked_in_report_notes_and_page_hold_together() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let base = manifest.join("native");
+        let text = fs::read_to_string(base.join("linux-tests.json")).expect("read data JSON");
+        let raw: Report = serde_json::from_str(&text).expect("parse data JSON");
+        assert_eq!(
+            raw.probes.iter().filter(|p| p.slice == "1").count(),
             0,
             "checked-in linux-tests.json must have no slice 1 rows"
         );
         assert_eq!(
-            report
-                .probes
+            raw.probes
                 .iter()
                 .filter(|p| p.slice == "check by hand")
                 .count(),
@@ -1700,7 +2082,84 @@ mod linux {
             "checked-in linux-tests.json must have no check by hand rows"
         );
         let notes = load_notes(&base.join("linux-tests-notes.json"));
-        apply_notes(&mut report.probes, &notes, true);
+        let before: Vec<_> = raw
+            .probes
+            .iter()
+            .map(|p| {
+                (
+                    p.name.as_str(),
+                    p.slice.as_str(),
+                    p.action.as_str(),
+                    p.needs.clone(),
+                )
+            })
+            .collect();
+        let mut applied = raw.clone();
+        apply_notes(&mut applied.probes, &notes, true);
+        let after: Vec<_> = applied
+            .probes
+            .iter()
+            .map(|p| {
+                (
+                    p.name.as_str(),
+                    p.slice.as_str(),
+                    p.action.as_str(),
+                    p.needs.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            before, after,
+            "linux-tests.json disagrees with linux-tests-notes.json; re-run sort_probes --reapply-notes"
+        );
+        for p in &applied.probes {
+            let overridden = notes.get(&p.name).is_some_and(|n| n.slice.is_some());
+            if !overridden && !p.slice_reasons.is_empty() {
+                let max_reason = p
+                    .slice_reasons
+                    .iter()
+                    .filter_map(|r| r.split_once(':').map(|(s, _)| slice_rank(s.trim())))
+                    .max()
+                    .unwrap_or(2);
+                assert_eq!(
+                    slice_rank(&p.slice),
+                    max_reason,
+                    "{}: slice {:?} disagrees with slice_reasons {:?}",
+                    p.name,
+                    p.slice,
+                    p.slice_reasons
+                );
+            }
+            if matches!(p.slice.as_str(), "2" | "3") && p.action != "leave" {
+                assert!(p.build_ok, "query row {} did not build", p.name);
+                assert_eq!(
+                    p.exit_codes,
+                    vec![0],
+                    "query row {} exited {:?}",
+                    p.name,
+                    p.exit_codes
+                );
+                assert!(
+                    !p.name.contains("vdso") && !p.needs.iter().any(|n| n.contains("vDSO")),
+                    "query row {} depends on vDSO",
+                    p.name
+                );
+                if p.has_arm_code {
+                    assert!(
+                        !p.note.is_empty(),
+                        "query row {} has arm64 code without a note confirming it was read",
+                        p.name
+                    );
+                }
+            }
+        }
+        let page_path = manifest.join("../../docs/design/linux-tests.md");
+        let page = fs::read_to_string(&page_path).expect("read linux-tests.md");
+        let rendered = render_markdown_string(&applied);
+        assert_eq!(
+            page, rendered,
+            "docs/design/linux-tests.md is out of sync with data and notes; re-run sort_probes --render-only"
+        );
     }
 
     #[test]

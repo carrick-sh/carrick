@@ -3,6 +3,9 @@
     "slice": "7",
     "note": "Calls accept(2) on an O_PATH fd with no socket call; accept enters in slice 7."
   },
+  "accessx": {
+    "note": "Reads host /etc and /usr ownership: answers EACCES under mapped user-namespace root instead of 0/EROFS on a read-only root-owned image."
+  },
   "bridge_compose_client": {
     "slice": "later",
     "needs": [
@@ -104,13 +107,26 @@
     "category": "peer",
     "note": "Aborts (-6) standalone because it needs a non-loopback bridge eth0 IPv4 address."
   },
+  "brkbeyondbreak": {
+    "slice": "5",
+    "needs": [
+      "aarch64"
+    ],
+    "note": "Arm64 code read: on x86-64 prints requires aarch64; on arm64 catches SIGSEGV in a handler and returns, sleeps, and execves itself (slice 5)."
+  },
   "clockcoarsevdso": {
+    "slice": "later",
     "category": "linux",
-    "note": "Exits 1 under both static musl and dynamic glibc on x86-64 because it looks up arm64 vDSO names (__kernel_clock_gettime and __kernel_clock_getres)."
+    "note": "Deferred to later because no slice in DESIGN.md 7 builds a vDSO; exits 1 on x86-64 under musl and glibc because it looks up arm64 vDSO names (__kernel_clock_gettime and __kernel_clock_getres)."
   },
   "clockcoherence": {
+    "slice": "later",
     "category": "linux",
-    "note": "Exits 1 under both static musl and dynamic glibc on x86-64 because it looks up the arm64 vDSO name __kernel_clock_gettime."
+    "note": "Deferred to later because no slice in DESIGN.md 7 builds a vDSO; exits 1 on x86-64 under musl and glibc because it looks up the arm64 vDSO name __kernel_clock_gettime."
+  },
+  "closedstdio": {
+    "slice": "3",
+    "note": "Calls ioctl(0, TIOCGWINSZ) only on a closed fd (EBADF) and opens /dev/null (slice 3)."
   },
   "container_gate": {
     "slice": "later",
@@ -146,6 +162,13 @@
     "slice": "later",
     "note": "Requires fcntl(F_NOTIFY/F_SETSIG) directory notification, which is outside slices 2-7 (alongside inotify in later)."
   },
+  "dsrconstantpool": {
+    "slice": "2",
+    "needs": [
+      "aarch64"
+    ],
+    "note": "Arm64 code read: places an svc #0 word as read-only literal data behind a branch in .text; no extra syscalls beyond startup (slice 2)."
+  },
   "fanotifyondir": {
     "category": "linux",
     "note": "Calls fanotify_init(2), which requires global CAP_SYS_ADMIN rather than mapped user-namespace root, so it fails with EPERM (errno 1) and aborts (-6)."
@@ -171,7 +194,26 @@
     "needs": [
       "aarch64"
     ],
-    "note": "AArch64-only raw clone (svc #0) checking V0-V31/FPSR/FPCR across fork (slice 2); build fails on x86-64."
+    "note": "Arm64 code read: raw clone (svc #0) checking V0-V31/FPSR/FPCR across fork (slice 2); build fails on x86-64."
+  },
+  "forkserial": {
+    "slice": "3",
+    "note": "Reads the clock through vDSO (hidden vDSO makes 35 clock_gettime calls), so it belongs in slice 3."
+  },
+  "fsmeta": {
+    "note": "Machine-dependent: prints the size of the host's /etc/passwd."
+  },
+  "getrandomvdso": {
+    "slice": "later",
+    "note": "No slice in DESIGN.md 7 builds a vDSO; on x86-64 looks for an arm64 name and reports absent."
+  },
+  "getrandomvdsofork": {
+    "slice": "later",
+    "note": "No slice in DESIGN.md 7 builds a vDSO; on x86-64 looks for an arm64 name and reports absent."
+  },
+  "getrandomvdsoloop": {
+    "slice": "later",
+    "note": "No slice in DESIGN.md 7 builds a vDSO; on x86-64 looks for an arm64 name and reports absent."
   },
   "host_gateway_client": {
     "slice": "later",
@@ -206,9 +248,32 @@
     "slice": "later",
     "note": "Uses ptrace (already later) alongside prctl(PR_SET_NAME/PR_SET_PDEATHSIG) and obsolete query_module."
   },
+  "linuxsysinfo": {
+    "slice": "3",
+    "note": "Arm64 references are comments only; portable sysinfo(2) layout check (slice 3)."
+  },
+  "mailboxregs": {
+    "slice": "2",
+    "needs": [
+      "aarch64"
+    ],
+    "note": "Arm64 code read: no-op on x86-64 (skipped_non_aarch64=true); on arm64 checks x19-x28 across raw getppid svc #0 (slice 2)."
+  },
+  "mapfixed": {
+    "slice": "3",
+    "note": "Calls mmap(MAP_SHARED|MAP_ANONYMOUS); Mapped::Shared enters in slice 3 (SLICES.md)."
+  },
+  "mapfixedfork": {
+    "slice": "3",
+    "note": "Calls mmap(MAP_SHARED|MAP_ANONYMOUS); Mapped::Shared enters in slice 3 (SLICES.md)."
+  },
   "memfdsealmatrix": {
     "slice": "6",
     "note": "Uses fcntl(F_ADD_SEALS/F_GET_SEALS) for memfd sealing, matching memfd_create in slice 6."
+  },
+  "mmapdevzero": {
+    "slice": "6",
+    "note": "Opens /dev/zero; in slice 3, /dev/null is the only device (DESIGN.md 7)."
   },
   "mmapv8align": {
     "slice": "3",
@@ -248,6 +313,13 @@
     "category": "peer",
     "note": "Times out listening on wildcard TCP waiting for a multi_network_client peer across bridge attachments."
   },
+  "nativebrk": {
+    "slice": "5",
+    "needs": [
+      "aarch64"
+    ],
+    "note": "Arm64 code read: on x86-64 prints requires aarch64; on arm64 catches SIGTRAP in a handler and returns (slice 5)."
+  },
   "nativeetexecfork": {
     "slice": "2",
     "action": "leave",
@@ -255,6 +327,26 @@
       "aarch64"
     ],
     "note": "Old carrick internal (biased DSR low-address ET_EXEC across fork, AArch64 adr inline asm); build fails on x86-64."
+  },
+  "nativex18": {
+    "slice": "2",
+    "needs": [
+      "aarch64"
+    ],
+    "note": "Arm64 code read: no-op on x86-64 (aarch64_x18_not_applicable=true); on arm64 uses MAP_PRIVATE mmap and mprotect to check x18 (slice 2)."
+  },
+  "nofiledefault": {
+    "needs": [
+      "fixed RLIMIT_NOFILE"
+    ],
+    "note": "Machine-dependent: prints the host's initial RLIMIT_NOFILE soft and hard limits."
+  },
+  "nxwritableimage": {
+    "slice": "5",
+    "needs": [
+      "aarch64"
+    ],
+    "note": "Arm64 code read: on x86-64 prints requires aarch64; on arm64 catches SIGSEGV in a handler and returns, sleeps, and execves itself (slice 5)."
   },
   "nativeprefixwrite": {
     "category": "linux",
@@ -378,6 +470,13 @@
     "slice": "later",
     "note": "Tests prctl(PR_SET_NO_NEW_PRIVS), which is already later."
   },
+  "syscallregpreserve": {
+    "slice": "2",
+    "needs": [
+      "aarch64"
+    ],
+    "note": "Arm64 code read: checks GPR preservation across raw getpid svc #0 (slice 2); no-op/non-test on x86-64."
+  },
   "sysinfo": {
     "slice": "7",
     "note": "Highest calls are capget and getpriority (slice 7); prctl(PR_SET_NAME/PR_GET_NAME) is slice 3 and getcpu is slice 4."
@@ -420,8 +519,12 @@
     "note": "Times out waiting for UDP datagrams from an external udp_published_client peer."
   },
   "vdsogtod": {
-    "slice": "3",
-    "note": "Only calls gettimeofday (x86-64 __vdso_gettimeofday and __vdso_time), pairing with clock_gettime in slice 3."
+    "slice": "later",
+    "note": "No slice in DESIGN.md 7 builds a vDSO; without one it reports gettimeofday_resolved=false."
+  },
+  "vdsosymbols": {
+    "slice": "later",
+    "note": "No slice in DESIGN.md 7 builds a vDSO; checks whether a vDSO is present and what symbols it exports."
   },
   "windowcoherence": {
     "slice": "5",
