@@ -1,16 +1,18 @@
 //! Starts the bare guest on any backend, and says how a test ended.
-use crate::{CountRule, Shared, TestRule, TestSpec};
+use crate::{CountRule, Shared, TRAP_STACK, TestRule, TestSpec};
+use carrick_arch::StackUse;
 use carrick_machine::{
     Backend, Bell, CpuCount, CpuId, Crash, GuestRam, HaltCode, KernelFile, Loaded, Next, Roster,
     Start, Stop, VmConfig, crashes, run_cpu, said,
 };
-use carrick_wire::{BootRecord, wrong};
+use carrick_wire::{Atomics, BootRecord, Gpa, wrong};
 use std::{
     any::Any,
     fmt,
     panic::resume_unwind,
     path::{Path, PathBuf},
     process::Command,
+    ptr::NonNull,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering::*},
@@ -120,6 +122,8 @@ pub struct End {
     pub rings: u64,
     /// How many times the host refused to enter a guest and the backend entered again.
     pub entry_refusals: u64,
+    /// How deep a CPU was on its trap stack when it crashed, if the test says [where that is](Shared::trap_stack).
+    pub trap_stack: Option<StackUse>,
 }
 impl End {
     fn details(&self) -> Details<'_> {
@@ -663,7 +667,23 @@ fn read_end(
         out: shared.out.each_ref().map(|word| word.load(Relaxed)),
         rings,
         entry_refusals,
+        trap_stack: trap_stack(ram, shared),
     }
+}
+fn trap_stack(ram: &GuestRam, shared: &Shared) -> Option<StackUse> {
+    #[repr(transparent)]
+    struct TrapStack([AtomicU64; TRAP_STACK / 8]);
+    // SAFETY: words, and nothing between them.
+    unsafe impl Atomics for TrapStack {}
+
+    let at = match shared.trap_stack.load(Relaxed) {
+        0 => return None,
+        at => Gpa(at),
+    };
+    let bytes = ram.bytes(at, TRAP_STACK as u64).expect("in RAM");
+    let TrapStack(words) = bytes.view(0).expect("whole words");
+    // SAFETY: these are they, and the CPU that filled them has stopped.
+    Some(unsafe { StackUse::of(NonNull::from(words).cast(), TRAP_STACK) })
 }
 
 fn panic_message(err: Box<dyn Any + Send>) -> String {

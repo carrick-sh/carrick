@@ -798,14 +798,16 @@ done
 ```rust
 // carrick-arch
 pub struct StackUse { pub deepest: usize, pub len: usize }
-fn own_stack_use() -> StackUse;               // in `Arch`: the fullest of this CPU's own stacks
+fn own_stack_use(cpu: CpuId) -> StackUse;     // in `Arch`: the fuller one of that CPU's own two stacks
 ```
 
-The leaves fill their start and trap stacks with `UNUSED` at boot. x86-64's trap stack has 8 KiB and must keep 2 of them.
+The leaves fill their start and trap stacks with `UNUSED` at boot. A trap stack has 8 KiB and must keep 2 of them. A CPU stands on its start stack while it fills it, so the loop reads `sp` itself and stops there. Any CPU may ask about any other, so the last one that is awake can ask about them all (1.2a). In `carrick-bare` the first CPU does that after every row, so each row is a test of it.
 
-**`XSave` moves to `carrick-wire/src/x86.rs`,** as a `record!`. #4422 typed it, in the x86-64 leaf. The soft engine needs the same one, and a guest's crate isn't the place for it.
+A crash goes deepest on the trap stack, and that CPU halts, so nobody in the guest can look afterwards. `stack_overflow_is_caught` says where that stack is in RAM, and the runner measures it there.
 
-*Test:* `a_leafs_own_stacks_are_measured` (a new row of `carrick-bare`, on both CPUs). *Planted:* `StackNotFilled`.
+**`XSave` moves to `carrick-wire/src/x86.rs`,** as a `record!`. #4422 typed it, in the x86-64 leaf. The soft engine needs the same one, and a guest's crate isn't the place for it. The layout stays as it is: `an_xsave_area_is_as_the_cpu_writes_it`.
+
+*Tests:* `a_leafs_own_stacks_are_measured`, and `control_a_stack_too_full`, whose last CPU uses 13 of 16 KiB and must not get away with it (new rows of `carrick-bare`, on both CPUs). *Planted:* `StackNotFilled`.
 
 ### 1.0e Planted mistakes (C)
 
@@ -875,7 +877,7 @@ It takes the place of `crates/carrick-ladder/src/fake_cpu.rs`, whose bodies are 
 | Piece | Files | Brings | Tests |
 |---|---|---|---|
 | **1.1a** (D) | `alone.rs`, `fake_cpu/mod.rs` | The process for each test, the machine and its RAM, `Fake`, which is T3a's `OneEach` on this CPU, `cpu`, `window`, `now`, `idle`, `wake`, `alarm`, `map_stack`, `stack_at` | `the_drain_list_follows_the_cpu`, `idle_returns_for_a_wake_that_came_first`, `a_seat_may_go_before_queue_returns` (under Miri too), `a_stop_fails_its_own_test_only` |
-| **1.1c** (D) | `fake_cpu/{memory,programs}.rs` | Page tables, translations, flushes, user copies, `Step` and `enter_user` | `a_stale_translation_is_used_until_the_flush`, `a_copy_stops_at_a_hole`, `a_write_needs_the_right_to_write`, `a_page_that_may_not_run_faults` |
+| **1.1c** (D) | `fake_cpu/{memory,programs}.rs` | Page tables, translations, flushes, user copies, `Step` and `enter_user` | `a_stale_translation_is_used_until_the_flush`, `a_flush_is_for_what_changed_before_it`, `a_cpu_may_look_before_a_page_is_used`, `nobody_is_left_in_an_old_page`, `a_copy_stops_at_a_hole`, `a_write_needs_the_right_to_write`, `a_page_that_may_not_run_faults` |
 | **1.1d** (D) | `fake_cpu/threads.rs` | `switch`, `prepare_stack`, `FakeCpu::boot`, `halt` | `two_cpus_switch_threads`, `a_stack_lives_twice` |
 
 ```rust
@@ -911,10 +913,10 @@ pub struct FakeRegs { pub pc: u64, pub sp: u64, pub call: [u64; 3], pub turns: u
 | `queue` | Reads the seat's CPU *first*, then sets `queued`, then wakes that CPU. After that it doesn't touch the seat | The kernel's |
 
 - **RAM is a `GuestRam`,** 2 MiB blocks from 4 GiB on. So a test's host side uses the same code as the real one. `window` is a sum. Page tables are real four-level ones in there: bit 0 says that there is something, bit 1 a table, bit 2 may write, bit 3 may run, and the frame's number starts at bit 12.
-- **A CPU has a cache of translations,** which only a flush that was waited for empties. Without that, a missing flush would never show.
+- **A CPU finds the oldest entry that it may still have.** A real one may look at any entry at any time, and keep it. So there is a copy of the tables beside RAM, with what CPUs find. A new entry gets there when somebody publishes it. One that has changed gets there after a flush, as it was *when the flush began*. So a flush that is missing, that begins before the entries change, or that nobody waits for, always shows. Before a new entry is published, every second one that a CPU meets is there already.
 - **A kernel stack is a host thread that never ends.** `switch` gives the CPU to the other one and parks this one. When `prepare_stack` gets a stack for the second time, its host thread is still parked in its last `switch`, and starts the new life from there. So its host stack grows a little with each life. Give it 64 MiB of address space, and stop with a clear word before it runs out.
 - **`map_stack`** gives 16 KiB from an area beside RAM. The host thread doesn't run on it, so nothing wears the pattern off but the test that wants to.
-- **A user program is a list of `Step`s** of three words each. A first word below 2⁶³ is a system call, and the numbers above are the CPU's own. `enter_user` looks at `pending` first. Then it reads the next step through the tables, from a page that must be executable, else it's a `PageFault` or `OutOfReach`. `Load` and `Store` fault as an instruction would. A step that isn't one is `Undefined`.
+- **A user program is a list of `Step`s** of three words each. A first word below 2⁶³ is a system call, and the numbers above are the CPU's own. Every other time, `enter_user` comes back with `Pending` for nothing, as x86-64 does after a flush interrupt. Otherwise it looks at `pending` first. Then it reads the next step through the tables, from a page that must be executable, else it's a `PageFault` or `OutOfReach`. `Load` and `Store` fault as an instruction would. A step that isn't one is `Undefined`.
 - **`write_user` and `user_u32`** need `Rights::write` to write, and stop at the first byte that is refused.
 
 ### 1.1b and 1.1e `carrick-mem`
@@ -1492,7 +1494,7 @@ The `#![expect]` goes, but for the casts and `indexing_slicing`: an instruction'
 | Late alarms on a Mac | **Slice 4.** Nothing here has a deadline |
 | Nothing shows that a thread's saved registers reach the next CPU | Loom does, with the real `Word` (`ParkRelaxed`). The whole kernel can't, not even under Miri, because its one lock carries them over: 1.2 has the reasons |
 | No M1, no macOS 15 | **Decided:** the promise stays, and D11 says that nobody has tried it |
-| `stacks_2` read relaxed, `affinity` without a barrier | #4414, which has landed. 1.0d looks at both again when it fills the leaves' stacks |
+| `stacks_2` read relaxed, `affinity` without a barrier | **Done:** 1.0d looked at both again, after #4414. `stacks_2` is written with `AcqRel` and read with `Acquire`. `affinity` is `SeqCst`, and there is a `dsb sy; isb` before the interrupt goes out |
 
 **Found while writing this, and on neither list:** the fake CPU had no owner and no bodies (1.1a). Nor had `collections` (1.1b). A `Stream` could never end (1.3b). Nothing turned a program's end into a report (1.3c). The control thread needed a `Cx` that it can't have, and there was no place for the kernel itself (T4a). `carrick-sync` and `carrick-arch` each had a type for the same clock (1.0b).
 

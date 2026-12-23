@@ -63,11 +63,15 @@ pub unsafe trait Arch: Sized + 'static {
     /// The lowest byte of the stack that `map_stack` mapped at `place`. Only a sum, so it may be
     /// asked for a stack that another thread is using.
     fn stack_at(place: usize) -> NonNull<u8>;
+    /// How much `cpu` has ever used of the stacks that are its own and no thread's: the one that it starts on,
+    /// and the one for traps. Of the two, the fuller one. Any CPU may ask, once that one is in the kernel.
+    fn own_stack_use(cpu: CpuId) -> StackUse;
 
     /// Turns a frame into the root of a new space, with the kernel's own part filled in.
     ///
     /// # Safety
-    /// `table` is zeroed, nobody else uses it, and it lives as long as the root.
+    /// `table` is zeroed, and nobody else uses it. It lives as long as the root, and so does every table that it
+    /// comes to name.
     unsafe fn new_root(table: Frame) -> Self::Root;
     /// Only `carrick-mem` calls it, and notes in [`CpuHead::space`] what is active.
     ///
@@ -80,7 +84,8 @@ pub unsafe trait Arch: Sized + 'static {
     /// After writing entries that were absent. Every CPU's next look at a page table finds what this
     /// CPU wrote there before. A flush does this too.
     fn publish_entries();
-    /// Starts to drop every CPU's cached translations of `range`.
+    /// Starts to drop every CPU's cached translations of `range`. **Change the entries first:** a CPU may look
+    /// at them again at once, and then keep what it finds, whatever is written there afterwards.
     fn flush(root: &Self::Root, range: VaRange) -> Self::Flush;
     /// Call it before a frame is first mapped executable.
     fn publish_code(frame: Frame);
@@ -92,12 +97,13 @@ pub unsafe trait Arch: Sized + 'static {
     /// how many were *not* copied. It never sleeps and never repairs a page.
     ///
     /// # Safety
-    /// All `len` bytes from `from` on are in the user half. `to` is kernel memory, valid for as many.
+    /// All `len` bytes from `from` on are in the user half. `to` is kernel memory of that length, as
+    /// [`Racy::new`](carrick_wire::Racy::new) wants it.
     unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize;
     /// The same, to the program.
     ///
     /// # Safety
-    /// All `len` bytes from `to` on are in the user half. `from` is kernel memory, valid for as many.
+    /// The same, with the two sides the other way round.
     unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usize;
     /// Returns what was there.
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused>;
@@ -317,6 +323,59 @@ impl KernelStack {
     }
     pub const fn lowest(&self) -> NonNull<u8> {
         self.lowest
+    }
+}
+/// How much of a stack was ever used, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StackUse {
+    pub deepest: usize,
+    pub len: usize,
+}
+impl StackUse {
+    /// Fills a stack that nobody is on yet, so that [`of`](StackUse::of) can see how deep it is used.
+    ///
+    /// # Safety
+    /// The `len` bytes from `lowest` are whole words, mapped, writable, and nobody's.
+    pub unsafe fn start(lowest: NonNull<u8>, len: usize) {
+        for i in (0..len).step_by(8) {
+            // SAFETY: the caller's promise.
+            unsafe { lowest.add(i).cast().write(KernelStack::UNUSED) }
+        }
+    }
+    /// Whatever lies above the lowest word that has changed was used, or may have been.
+    ///
+    /// # Safety
+    /// The `len` bytes from `lowest` are whole words, and stay mapped. They were all
+    /// [`KernelStack::UNUSED`] before the first use. Somebody may be on that stack now.
+    pub unsafe fn of(lowest: NonNull<u8>, len: usize) -> StackUse {
+        let unused = |&i: &usize| {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "it looks for what somebody else wrote"
+            )]
+            // SAFETY: the caller's promise.
+            let word = unsafe { lowest.add(i).cast::<u64>().read_volatile() };
+            word == KernelStack::UNUSED
+        };
+        let untouched = (0..len).step_by(8).take_while(unused).count() * 8;
+        StackUse {
+            deepest: len - untouched,
+            len,
+        }
+    }
+    /// The one with less room left, for its size.
+    pub fn fuller(self, other: StackUse) -> StackUse {
+        if self.deepest * other.len >= other.deepest * self.len {
+            self
+        } else {
+            other
+        }
+    }
+    /// STACK: a quarter is never used. That is 4 of a thread's 16 KiB. The measure can be too low by less than
+    /// one frame, if its lowest part was never written to. The lint keeps frames to 2 KiB, and no stack's quarter
+    /// is less.
+    pub fn leaves_a_quarter(self) -> bool {
+        self.deepest <= self.len / 4 * 3
     }
 }
 // SAFETY: it is plain memory, with one owner.
