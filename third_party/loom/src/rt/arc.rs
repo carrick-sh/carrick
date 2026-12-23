@@ -136,6 +136,10 @@ impl Arc {
             assert!(state.ref_cnt > 0, "Arc is already released");
 
             // std's is a relaxed load.
+            if wrong!(CountAcquires) {
+                let state = &mut state.synchronize;
+                state.sync_load(&mut execution.threads, Acquire);
+            }
             state.ref_cnt
         })
     }

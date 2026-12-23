@@ -276,6 +276,10 @@ pub fn raised_flags(regs: &Regs) -> u64 {
 pub fn set_pc(regs: &mut Regs, pc: u64) {
     regs.pc = pc;
 }
+/// How many times `Arch::flush` skipped a CPU that the host had parked. The hardware tells every CPU here.
+pub fn skipped_parked() -> u64 {
+    0
+}
 /// Sets the first argument register.
 pub fn set_arg0(regs: &mut Regs, value: u64) {
     regs.general[0] = value;

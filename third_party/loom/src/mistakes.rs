@@ -29,6 +29,8 @@ carrick_wire::mistakes! {
     /// One that succeeds takes only the newest value. 0.7.3 had this one.
     ReadModifyWriteTakesTheNewest => ["loom a_read_modify_write_may_take_an_old_value"
         says "load, swap: the model doesn't reach [[0, 10, 1]]"];
+    /// After a yield it may take an old value that its thread has seen before, again and again.
+    SwapStaysBehind => ["loom a_spin_lock_with_swap_ends" says "Model leaves outcomes out"];
     /// One that isn't a release itself ends what a release before it began.
     ReadModifyWriteEndsARelease => ["loom a_read_modify_write_goes_on_with_a_release"
         says "it sees 2 without the message: {"];
@@ -52,6 +54,9 @@ carrick_wire::mistakes! {
     UnparkEndsAJoin => ["loom a_token_ends_a_park_and_nothing_else" says "assertion failed: state.notified"];
     /// Counting the owners of an `Arc` doesn't depend on who has let go of it.
     CountIgnoresDrops => ["loom a_count_can_come_before_or_after_a_drop" says "strong_count: only {"];
+    /// Whoever counts the owners also learns what the others did before they let go. 0.7.3 had this one.
+    CountAcquires => ["loom a_count_brings_nothing_with_it"
+        says "nobody saw the race behind the count"];
     /// Nobody asks which of two lets go of an `Arc` last.
     DropsIgnoreDrops => ["loom either_of_two_can_be_the_last_to_drop"
         says "the last to drop is main: only {"];

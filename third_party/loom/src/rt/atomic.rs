@@ -715,8 +715,9 @@ impl State {
     /// comes before every later store.
     fn match_rmw_to_stores(&self, threads: &thread::Set, dst: &mut [u8]) -> usize {
         self.matching(dst, |i| {
-            let stale =
-                !self.order.is_newest(i) && self.stores[i].first_seen.is_seen_before_yield(threads);
+            let stale = !self.order.is_newest(i)
+                && self.stores[i].first_seen.is_seen_before_yield(threads)
+                && !wrong!(SwapStaysBehind);
             let gone = self.order.is_taken(i)
                 || wrong!(ReadModifyWriteTakesTheNewest) && !self.order.is_newest(i);
             !stale && !gone && self.is_readable(threads, i)
