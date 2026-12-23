@@ -288,7 +288,6 @@ impl Wire {
             self.rings(cpu).replies.push(slot)
         };
         if wrong!(SlotGivenBackLate) {
-            let_the_kernel_look();
             give_back()
         }
         if asleep && !wrong!(ReplyDoesntInterrupt) {
@@ -439,11 +438,7 @@ mod tests {
     use carrick_machine::RAM_BASE;
     use std::{
         array,
-        sync::{
-            Barrier,
-            atomic::{AtomicU32, Ordering::SeqCst},
-            mpsc::{self, TryRecvError},
-        },
+        sync::{Barrier, atomic::Ordering::SeqCst},
         thread,
     };
 
@@ -530,62 +525,36 @@ mod tests {
         );
     }
 
-    /// Whoever waits here mostly waits for less than it takes to fall asleep and wake again.
-    fn until<R>(mut there: impl FnMut() -> Option<R>) -> R {
-        for turn in 1_u32.. {
-            if let Some(there) = there() {
-                return there;
-            }
-            hint::spin_loop();
-            // On a busy machine, the one that this waits for might not run.
-            if turn.is_multiple_of(1_000) {
-                thread::yield_now()
-            }
-        }
-        unreachable!()
-    }
-    /// A quick kernel sends a slot again as soon as it has the answer's number. Then the thread that answers isn't
-    /// done with it yet, and that has to happen 1,000 times.
+    /// A quick kernel sends a slot again as soon as it has the answer's number. So the slot has to be back before
+    /// the number goes. It goes under its CPU's lock, and here the test has that.
     #[test]
     fn a_slot_may_come_again_at_once() {
-        const TIMES: u32 = 1_000;
-        /// Far longer than it takes.
-        const LIMIT: Duration = Duration::from_secs(20);
-        carrick_bare::alone(LIMIT, || {
-            let (wire, cpu, slot) = (wire(), CpuId(0), SlotId(0));
-            wire.is_out(slot).store(false, SeqCst);
-            let ask = || wire.take(cpu, slot).map_err(|bad| bad.why).unwrap();
-            let (asked, to_answer) = mpsc::channel::<ReplyTo>();
-            let done = &AtomicU32::new(0);
-            thread::scope(|all| {
-                all.spawn(move || {
-                    let next = || match to_answer.try_recv() {
-                        Err(TryRecvError::Empty) => None,
-                        next => Some(next.ok()),
-                    };
-                    for n in 1.. {
-                        let Some(reply) = until(next) else { return };
-                        reply.send(Reply {
-                            count: 1,
-                            error: None,
-                        });
-                        done.store(n, SeqCst)
-                    }
-                });
-                // If this panics, the other one hears that nobody asks any more.
-                let asked = asked;
-                asked.send(ask()).unwrap();
-                let mut quick = 0;
-                for n in 1.. {
-                    until(|| wire.rings(cpu).replies.pop().unwrap());
-                    let again = ask();
-                    quick += u32::from(done.load(SeqCst) < n);
-                    if quick == TIMES {
-                        break;
-                    }
-                    asked.send(again).unwrap()
-                }
-            })
+        /// The other thread only has to run.
+        const LIMIT: Duration = Duration::from_secs(10);
+        let (wire, cpu, slot) = (wire(), CpuId(0), SlotId(0));
+        wire.is_out(slot).store(false, SeqCst);
+        let ask = || wire.take(cpu, slot).map_err(|bad| bad.why).unwrap();
+        let next = || wire.rings(cpu).replies.pop().unwrap();
+        let reply = ask();
+        let ours = lock(wire.sender(cpu));
+        thread::scope(|all| {
+            let answers = all.spawn(|| {
+                reply.send(Reply {
+                    count: 1,
+                    error: None,
+                })
+            });
+            let start = Instant::now();
+            while wire.is_out(slot).load(SeqCst) {
+                let late = start.elapsed() > LIMIT;
+                assert!(!late, "the number goes next, and the slot isn't back yet");
+                thread::yield_now()
+            }
+            assert_eq!(next(), None, "the number went without the lock");
+            drop(ours);
+            answers.join().unwrap();
+            assert_eq!(next(), Some(slot));
+            ask();
         })
     }
 }

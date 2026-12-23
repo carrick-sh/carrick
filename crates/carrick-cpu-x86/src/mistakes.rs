@@ -19,6 +19,11 @@ carrick_wire::mistakes! {
         "carrick-bare x86_flush_waits_out_masked_section"
             says "Flush::wait returned early while reader had IF=0"
     ] only_on "x86_64";
+    /// It waits for the last one that it has asked. Whoever has waited for that one has often waited for all.
+    AFlushWaitsForTheLast => ["carrick-cpu-x86 a_flush_waits_for_every_reader"
+        says "it went on before all had answered"];
+    /// It looks at the first 20 CPUs, and the rows about flushes have no more.
+    AFlushAsks20 => ["carrick-cpu-x86 a_flush_waits_for_every_reader" says "it didn't ask every CPU"];
     /// One write reaches 16 CPUs, and there are only two for up to 64.
     AFlushReaches32 => ["carrick-bare x86_a_flush_reaches_every_cpu"
         says "nobody told this CPU to flush"] only_on "x86_64";

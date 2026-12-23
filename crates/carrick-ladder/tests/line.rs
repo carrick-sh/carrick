@@ -13,7 +13,15 @@ use carrick_ladder::{
 };
 use carrick_machine::{CpuCount, GuestRam, HostFacts, KernelFile, RAM_BASE, Start};
 use carrick_wire::{Count, End, How, KERNEL_NEEDS, PersonalityName, bytes_of, index};
-use std::{num::NonZeroU64, sync::LazyLock, thread, time::Duration};
+use std::{
+    num::NonZeroU64,
+    sync::{
+        LazyLock,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
+    thread,
+    time::Duration,
+};
 
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
 
@@ -337,27 +345,39 @@ fn share_cpus(most: usize) {
     let _ = most;
 }
 /// Programs that print, fault, start others and lose their reader, from six threads at once, and the host has
-/// fewer CPUs for them than the machine. So any CPU may be off its core at any moment, for long.
+/// fewer CPUs for them than the machine. So any CPU may be off its core at any moment, for long. And there are more
+/// than 16, because both of our CPUs are told to wake in groups of that many.
 #[test]
 fn a_storm_on_more_cpus_than_the_host_has() {
     alone(|| {
         share_cpus(4);
-        let kernel = System::from_kernel_file(KERNEL.clone());
-        let machine = Machine::builder(kernel).cpus(16).memory(64 << 20);
-        let machine = machine.start(LIMIT).expect("a machine");
+        let host = thread::available_parallelism().expect("a number").get() as u32;
+        let machine = with_cpus(20.max(host + 1));
+        let ended = [const { AtomicU32::new(0) }; 4];
         thread::scope(|all| {
             for thread in 0..6 {
-                let machine = &machine;
-                all.spawn(move || (0..60).for_each(|n| in_a_storm(machine, n * 7 + thread, n)));
+                let (machine, ended) = (&machine, &ended);
+                all.spawn(move || {
+                    for n in 0..60 {
+                        let which = (n * 7 + thread) % 4;
+                        if in_a_storm(machine, which, n) {
+                            ended[which].fetch_add(1, Relaxed);
+                        }
+                    }
+                });
             }
         });
+        // Without memory, a launch may say so at any time, and that alone would be no storm.
+        let ended = ended.map(AtomicU32::into_inner);
+        assert!(!ended.contains(&0), "none of one kind has run: {ended:?}");
         // Whoever has lost its reader may still run.
         let counts = machine.shutdown_counted(LIMIT).expect("every CPU halts");
         assert_eq!(left(&counts), NOTHING);
     })
 }
-fn in_a_storm(machine: &Machine, which: usize, n: usize) {
-    let program = match which % 4 {
+/// Whether it has run, and somebody has seen how it ended.
+fn in_a_storm(machine: &Machine, which: usize, n: usize) -> bool {
+    let program = match which {
         0 => program("toy_hello"),
         1 => program("toy_pages"),
         2 => LaunchSpec::new(TOY, CHAIN.to_vec()),
@@ -370,20 +390,22 @@ fn in_a_storm(machine: &Machine, which: usize, n: usize) {
     });
     let running = running.expect("a launch");
     if n.is_multiple_of(5) {
-        return drop(running);
+        drop(running);
+        return false;
     }
     let output = match running.wait_with_output() {
         // The chains take all there is.
-        Err(Error::NotStarted(StartError::NoMemory)) => return,
+        Err(Error::NotStarted(StartError::NoMemory)) => return false,
         output => output.expect("it ends"),
     };
     let (end, bytes) = (output.end, output.stdout.bytes);
-    match which % 4 {
+    match which {
         0 => assert_eq!((end, &bytes[..]), (EXITED, &b"hello from toy\n"[..])),
         1 => assert!(output.stdout.cut && bytes.len() == 3000, "{end:?}"),
         2 => assert_eq!((end.how, bytes.len()), (How::Exited, 0)),
         _ => assert_eq!((end.how, bytes.len()), (How::Faulted, 0)),
     }
+    true
 }
 /// This kernel, but it takes `more` bytes of RAM behind everything else that it has.
 fn longer(more: u64) -> Vec<u8> {

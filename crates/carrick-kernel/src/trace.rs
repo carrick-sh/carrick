@@ -32,6 +32,11 @@ fn ring<S: Sys>(cpu: &ThisCpu<S>) -> &'static TraceRing {
     } else {
         cpu.id().0 as usize
     };
+    let mine = if wrong!(TraceIntoTheNextRing) {
+        mine ^ 1
+    } else {
+        mine
+    };
     // SAFETY: the loader made one for each CPU, one after the other, and all their uses are atomic.
     unsafe { cpu.ground.rings.add(mine).as_ref() }
 }

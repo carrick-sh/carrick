@@ -10,7 +10,7 @@ fn main() -> ExitCode {
 
 #[cfg(carrick_planted)]
 fn main() -> ExitCode {
-    use carrick_ladder::plant::{How, Ran, check, forgotten, watch};
+    use carrick_ladder::plant::{Ran, check, forgotten, left_to_nobody, watch};
     use carrick_wire::Planted;
     use std::{collections::BTreeSet, env, fs, path::Path, process::Command, time::Duration};
 
@@ -38,7 +38,14 @@ fn main() -> ExitCode {
     .concat();
 
     // Only what shows nowhere else, or it would take hours.
-    let miri = env::args().nth(1).is_some_and(|only| only == "miri");
+    let miri = match env::args().nth(1).as_deref() {
+        None => false,
+        Some("miri") => true,
+        Some(other) => {
+            eprintln!("mistakes.sh knows `miri`, or nothing at all, and not {other:?}");
+            return ExitCode::FAILURE;
+        }
+    };
     let (on, all): (_, Vec<_>) = if miri {
         let only = |mistake: &Planted| mistake.only_on == Some("miri");
         ("miri", all.into_iter().filter(only).collect())
@@ -63,12 +70,8 @@ fn main() -> ExitCode {
             Some(name) => cargo.env("CARRICK_PLANTED", name),
             None => cargo.env_remove("CARRICK_PLANTED"),
         };
-        let mut ran = watch(cargo, LIMIT);
-        // It ends the whole process there.
-        if miri && ran.how == How::NoVerdict && ran.said.contains("error: Undefined Behavior: ") {
-            ran.how = How::Failed
-        }
-        ran
+        let ran = watch(cargo, LIMIT);
+        if miri { ran.under_miri() } else { ran }
     };
     let mut report = check(&all, on, &run);
 
@@ -82,18 +85,15 @@ fn main() -> ExitCode {
         .collect();
     if !miri {
         report.errors.append(&mut forgotten(&have_a_list, &all));
+        let steps = fs::read_to_string(root.join(".github/workflows/checks.yml"));
+        let steps = steps.expect("what CI does");
+        report.errors.extend(left_to_nobody(&all, &steps));
     }
 
     for error in &report.errors {
         eprintln!("\n{error}");
     }
-    println!(
-        "\n{} of {} mistakes noticed, {} left out, {} errors",
-        report.noticed.len(),
-        all.len(),
-        report.left_out.len(),
-        report.errors.len()
-    );
+    println!("\nOf {}: {report}", all.len());
     if report.errors.is_empty() {
         ExitCode::SUCCESS
     } else {

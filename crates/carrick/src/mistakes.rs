@@ -13,7 +13,8 @@ carrick_wire::mistakes! {
     TwoSendersNoLock => ["carrick link::tests::each_answer_comes_once_and_whole"
         says "not every answer comes once and whole"];
     /// The kernel has a slot back and sends it again, and the host still has it down as out.
-    SlotGivenBackLate => ["carrick link::tests::a_slot_may_come_again_at_once" says "which is out already"];
+    SlotGivenBackLate => ["carrick link::tests::a_slot_may_come_again_at_once"
+        says "the slot isn't back yet"];
     /// A slot that makes no sense gets an error for an answer, and the machine goes on.
     SlotNotChecked => ["carrick a_malformed_slot_stops_the_machine" says "the machine went on"];
     /// The kernel sends a slot whose answer is still to come, and it is taken once more.

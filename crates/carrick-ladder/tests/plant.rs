@@ -1,7 +1,14 @@
 //! The runner that plants mistakes must notice what is wrong with a mistake, or with its test.
-use carrick_ladder::plant::{How, Ran, Report, check, forgotten, watch};
+use carrick_ladder::plant::{How, Ran, Report, check, forgotten, left_to_nobody, watch};
 use carrick_wire::{Planted, Witness, mistake_number};
-use std::{collections::BTreeSet, env, process::Command, thread, time::Duration};
+use std::{
+    collections::BTreeSet,
+    env,
+    io::{self, Write},
+    process::Command,
+    thread,
+    time::Duration,
+};
 
 /// What a stand-in says when it notices.
 const SAYS: &str = "there is a mistake";
@@ -34,6 +41,15 @@ mod stand_in {
     #[ignore = "a stand-in, for the tests below"]
     fn dies_if_planted() {
         if env::var_os("CARRICK_PLANTED").is_some() {
+            std::process::abort();
+        }
+    }
+    #[test]
+    #[ignore = "a stand-in, for the tests below"]
+    fn is_stopped_by_miri_if_planted() {
+        if env::var_os("CARRICK_PLANTED").is_some() {
+            // As Miri does, past what keeps the words of a test that passes.
+            writeln!(io::stderr(), "error: Undefined Behavior: {SAYS}").expect("our own stderr");
             std::process::abort();
         }
     }
@@ -163,6 +179,27 @@ fn a_process_that_dies_has_noticed_nothing() {
     );
 }
 
+/// Miri ends the process too. But it says why, and that counts.
+#[test]
+fn what_miri_stops_has_been_noticed() {
+    let run = |test: &str, plant: Option<&str>| run_with(LONG)(test, plant).under_miri();
+    let tries = |tests| check(&[planted("a::B", tests)], "miri", &run);
+    let report = tries(&[Witness {
+        test: "carrick-ladder stand_in::is_stopped_by_miri_if_planted",
+        says: SAYS,
+    }]);
+    assert_eq!((report.noticed, report.errors), (vec!["a::B"], vec![]));
+    // Whatever else ends it is no verdict there either.
+    let report = tries(&[Witness {
+        test: "carrick-ladder stand_in::dies_if_planted",
+        says: SAYS,
+    }]);
+    assert_eq!(
+        only_error(&report),
+        "a::B: with it planted, `carrick-ladder stand_in::dies_if_planted` ends without a verdict"
+    );
+}
+
 #[test]
 fn a_test_that_hangs_is_killed_and_has_noticed_nothing() {
     let run = |test: &str, plant: Option<&str>| {
@@ -217,7 +254,9 @@ fn a_mistake_for_another_cpu_is_left_out() {
         )
     };
     let on_x86 = check(&[mistake], "x86_64", &|test, _| panic!("ran {test}"));
-    assert_eq!((on_x86.left_out, on_x86.errors), (vec!["a::B"], vec![]));
+    assert_eq!(on_x86.left_out, [("a::B", "aarch64")]);
+    let sum = "0 mistakes noticed, 1 left out, 1 of them only for aarch64, 0 errors";
+    assert_eq!(on_x86.to_string(), sum);
     let on_arm64 = check(&[mistake], "aarch64", &run_with(LONG));
     assert_eq!((on_arm64.noticed, on_arm64.errors), (vec!["a::B"], vec![]));
 }
@@ -230,6 +269,29 @@ fn a_list_that_nobody_reads_is_reported() {
         forgotten(&BTreeSet::from(crates), &all),
         ["nobody tries the mistakes of carrick-one-more"]
     );
+}
+
+#[test]
+fn an_empty_list_is_reported() {
+    let report = check(&[], "miri", &|test, _| panic!("ran {test}"));
+    assert_eq!(only_error(&report), "there is nothing to plant");
+}
+
+#[test]
+fn what_no_step_of_ci_tries_is_reported() {
+    let miri = [Planted {
+        only_on: Some("miri"),
+        ..planted("a::B", &[])
+    }];
+    let there = "steps:\n      - run: scripts/mistakes.sh\n      - run: scripts/mistakes.sh miri\n";
+    assert_eq!(left_to_nobody(&miri, there), None);
+    let gone = there.replace(
+        "- run: scripts/mistakes.sh miri",
+        "# - run: scripts/mistakes.sh miri",
+    );
+    let error = left_to_nobody(&miri, &gone).expect("nobody runs it");
+    assert!(error.contains("no step"), "{error}");
+    assert_eq!(left_to_nobody(&[planted("a::B", &[])], &gone), None);
 }
 
 #[test]
