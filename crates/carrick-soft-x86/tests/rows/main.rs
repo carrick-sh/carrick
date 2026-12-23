@@ -261,3 +261,40 @@ fn kick_before_entry() {
     let (blocks, moved) = Machine::new(ram).enter_kicked(at!(mp_0));
     assert_eq!((blocks, moved), (0, false), "it ran a block after a kick");
 }
+
+/// For #4624, and only until it is answered: what a lock costs this host itself, without the engine.
+#[test]
+fn what_a_lock_costs_the_host() {
+    #[repr(C, align(64))]
+    struct Lines([u8; 128]);
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut lines = Lines([0; 128]);
+    let mut add = |at: usize| {
+        let to = lines.0[at..at + 8].as_mut_ptr();
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            // SAFETY: `to` has 8 bytes that nobody else uses.
+            unsafe { std::arch::asm!("lock inc qword ptr [{}]", in(reg) to) };
+        }
+        start.elapsed()
+    };
+    let read = |path| std::fs::read_to_string(path).unwrap_or_else(|e| format!("({e})"));
+    let cpu = read("/proc/cpuinfo");
+    let line = |name| cpu.lines().find(|l| l.starts_with(name)).unwrap_or("?");
+    let flags = line("flags").split(' ');
+    let flags: Vec<_> = flags
+        .filter(|f| f.contains("split") || *f == "hypervisor")
+        .collect();
+    let mut say = format!(
+        "LOCKS ON THE HOST: {}, {flags:?}, split_lock_mitigate {}\n",
+        line("model name"),
+        read("/proc/sys/kernel/split_lock_mitigate").trim(),
+    );
+    for _ in 0..5 {
+        let (one, two) = (add(0), add(60));
+        say +=
+            &format!("LOCKS ON THE HOST: 100 in one line {one:?}, 100 across two lines {two:?}\n");
+    }
+    // Past the test harness, which keeps what a green test says.
+    std::io::stderr().write_all(say.as_bytes()).unwrap();
+}
