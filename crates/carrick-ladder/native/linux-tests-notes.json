@@ -10,7 +10,7 @@
       "compose DNS"
     ],
     "category": "peer",
-    "note": "Aborts (-6) standalone because it needs bridge eth0, compose DNS, and a peer bridge_compose_server container."
+    "note": "Aborts (-11 as PID 1) standalone because it needs bridge eth0, compose DNS, and a peer bridge_compose_server container."
   },
   "bridge_compose_server": {
     "slice": "later",
@@ -19,7 +19,7 @@
       "peer container (bridge_compose_client)"
     ],
     "category": "peer",
-    "note": "Aborts (-6) standalone because it needs a non-loopback bridge eth0 IPv4 address and a bridge_compose_client peer."
+    "note": "Aborts (-11 as PID 1) standalone because it needs a non-loopback bridge eth0 IPv4 address and a bridge_compose_client peer."
   },
   "bridge_dns_epoll_wake": {
     "slice": "later",
@@ -36,7 +36,7 @@
       "bridge eth0 IPv4"
     ],
     "category": "peer",
-    "note": "Aborts (-6) standalone because it needs a non-loopback bridge eth0 IPv4 address to test loopback isolation."
+    "note": "Aborts (-11 as PID 1) standalone because it needs a non-loopback bridge eth0 IPv4 address to test loopback isolation."
   },
   "bridge_net_identity": {
     "slice": "later",
@@ -45,7 +45,7 @@
       "rtnetlink"
     ],
     "category": "peer",
-    "note": "Aborts (-6) standalone because it needs a bridge eth0 IPv4 address, rtnetlink state, and runtime-managed /etc/hosts and resolv.conf."
+    "note": "Aborts (-11 as PID 1) standalone because it needs a bridge eth0 IPv4 address, rtnetlink state, and runtime-managed /etc/hosts and resolv.conf."
   },
   "bridge_publish_tcp": {
     "slice": "later",
@@ -62,7 +62,7 @@
       "bridge eth0 IPv4"
     ],
     "category": "peer",
-    "note": "Aborts (-6) standalone because it needs a non-loopback bridge eth0 IPv4 address."
+    "note": "Aborts (-11 as PID 1) standalone because it needs a non-loopback bridge eth0 IPv4 address."
   },
   "bridge_tcp_nonblocking_refused": {
     "slice": "later",
@@ -70,7 +70,7 @@
       "bridge eth0 IPv4"
     ],
     "category": "peer",
-    "note": "Aborts (-6) standalone because it needs a non-loopback bridge eth0 IPv4 address."
+    "note": "Aborts (-11 as PID 1) standalone because it needs a non-loopback bridge eth0 IPv4 address."
   },
   "bridge_tcp_peer": {
     "slice": "later",
@@ -78,7 +78,7 @@
       "bridge eth0 IPv4"
     ],
     "category": "peer",
-    "note": "Aborts (-6) standalone because it needs a non-loopback bridge eth0 IPv4 address to connect back to itself."
+    "note": "Aborts (-11 as PID 1) standalone because it needs a non-loopback bridge eth0 IPv4 address to connect back to itself."
   },
   "bridge_udp_connected_unreachable": {
     "slice": "later",
@@ -86,7 +86,7 @@
       "bridge eth0 IPv4"
     ],
     "category": "peer",
-    "note": "Aborts (-6) standalone because it needs a non-loopback bridge eth0 IPv4 address."
+    "note": "Aborts (-11 as PID 1) standalone because it needs a non-loopback bridge eth0 IPv4 address."
   },
   "bridge_udp_peer": {
     "slice": "later",
@@ -94,7 +94,7 @@
       "bridge eth0 IPv4"
     ],
     "category": "peer",
-    "note": "Aborts (-6) standalone because it needs a non-loopback bridge eth0 IPv4 address to send a datagram back to itself."
+    "note": "Aborts (-11 as PID 1) standalone because it needs a non-loopback bridge eth0 IPv4 address to send a datagram back to itself."
   },
   "bridge_udp_sendto_unreachable": {
     "slice": "later",
@@ -102,7 +102,7 @@
       "bridge eth0 IPv4"
     ],
     "category": "peer",
-    "note": "Aborts (-6) standalone because it needs a non-loopback bridge eth0 IPv4 address."
+    "note": "Aborts (-11 as PID 1) standalone because it needs a non-loopback bridge eth0 IPv4 address."
   },
   "brkbeyondbreak": {
     "slice": "5",
@@ -130,7 +130,7 @@
       "peer container"
     ],
     "category": "peer",
-    "note": "Exits 7 (alpha) with varying PIDs standalone because it expects PID 1 in its own PID namespace, a shared /gate bind mount, distinct hostname, role/mode arguments, and a peer container."
+    "note": "Exits 7 (alpha) repeatably as PID 1 standalone (getpid=1, hostname=carrick), but fails checks because it expects a shared /gate bind mount, distinct hostname, role/mode arguments, and a peer container."
   },
   "coredumpbit": {
     "slice": "6",
@@ -152,16 +152,18 @@
     "note": "Arm64 code read: places an svc #0 word as literal data behind a branch in .text on both arm64 and x86-64; calls only getpid beyond startup (slice 2)."
   },
   "dentrycache": {
+    "slice": "6",
     "category": "linux",
-    "note": "Passes earlier checks, then calls File::create(\"/usr/lib/carrick_probe_file\") expecting a writable /usr/lib overlay and aborts (-6) with PermissionDenied (errno 13) on real Linux."
+    "note": "Panics on File::create(\"/usr/lib/carrick_probe_file\") with ReadOnlyFilesystem (errno 30) on the read-only rootfs; as PID 1, panic=abort suppresses SIGABRT, falls through to SIGSEGV (-11), and loops under strace until the 20 s limit."
   },
   "dnotify": {
     "slice": "later",
     "note": "Requires fcntl(F_NOTIFY/F_SETSIG) directory notification, which is outside slices 2-7 (alongside inotify in later)."
   },
   "fanotifyondir": {
+    "slice": "later",
     "category": "linux",
-    "note": "Calls fanotify_init(2), which requires global CAP_SYS_ADMIN rather than mapped user-namespace root, so it fails with EPERM (errno 1) and aborts (-6)."
+    "note": "Calls fanotify_init(2), which requires global CAP_SYS_ADMIN rather than mapped user-namespace root, failing with EPERM (errno 1); as PID 1, panic=abort suppresses SIGABRT, falls through to SIGSEGV (-11), and loops under strace until the 20 s limit."
   },
   "fcntllease": {
     "slice": "later",
@@ -209,7 +211,7 @@
       "host harness"
     ],
     "category": "peer",
-    "note": "Aborts (-6) standalone because it needs the runtime's bridge host-gateway DNS/route and a host-side listener."
+    "note": "Aborts (-11 as PID 1) standalone because it needs the runtime's bridge host-gateway DNS/route and a host-side listener."
   },
   "inzonetcp": {
     "slice": "8",
@@ -228,12 +230,21 @@
     "note": "Tests ioprio_set/ioprio_get (no I/O scheduler in slices 1-8), so deferred to later."
   },
   "kernelidentity": {
-    "category": "linux",
-    "note": "Expects to run as PID 1 in its own PID namespace where default SIGTERM is suppressed; without PID-namespace isolation, its child's kill(parent_pid, SIGTERM) terminates it (-15)."
+    "slice": "7",
+    "note": "Signals its own process group (child calls kill(0, SIGTERM) and kill(0, SIGTSTP)), so it must run with setsid; runs cleanly as PID 1, PGID 1, SID 1 (64 lines, rc=[0]); highest call is setuid (slice 7) alongside prctl(PR_SET_NAME) (slice 3)."
+  },
+  "killgroup": {
+    "slice": "5",
+    "note": "Signals its own process group (kill(0, SIGUSR1) to reach a forked child in pause()), so it must run in its own session (setsid)."
+  },
+  "killtarget": {
+    "slice": "5",
+    "note": "Calls kill(-pgid, SIGUSR1) and kill(0, SIGUSR1) on its own process group, so it must run with setsid; as PID 1/SID 1, pgid is 1, so kill(-1, SIGUSR1) is broadcast (not -pgid) and returns ESRCH."
   },
   "lifecycleflagmatrix": {
     "slice": "later",
-    "note": "Uses ptrace (already later) alongside prctl(PR_SET_NAME/PR_SET_PDEATHSIG) and obsolete query_module."
+    "category": "linux",
+    "note": "Uses ptrace (already later) alongside prctl(PR_SET_NAME/PR_SET_PDEATHSIG) and obsolete query_module; as PID 1 it times out (rc=[-999]) after printing pidfd_open_reaped_esrch=true."
   },
   "linuxsysinfo": {
     "slice": "3",
@@ -269,6 +280,11 @@
     ],
     "note": "Arm64 code read: raw svc #0 probe for mmap alignment and MADV_DONTFORK (madvise enters in slice 3); build fails on x86-64."
   },
+  "mqueueworkerprogress": {
+    "slice": "later",
+    "category": "linux",
+    "note": "Uses POSIX message queues (later); returns rc=[0, 1] across 20 runs without a private IPC namespace."
+  },
   "mtidlesleep": {
     "slice": "4",
     "category": "linux",
@@ -281,7 +297,7 @@
       "multi-network compose harness"
     ],
     "category": "peer",
-    "note": "Aborts (-6) standalone because it needs multi-network Compose attachments and a peer multi_network_server container."
+    "note": "Aborts (-11 as PID 1) standalone because it needs multi-network Compose attachments and a peer multi_network_server container."
   },
   "multi_network_dns_client": {
     "slice": "later",
@@ -289,7 +305,7 @@
       "embedded bridge DNS (172.31.0.1:53)"
     ],
     "category": "peer",
-    "note": "Aborts (-6) standalone because it sends raw UDP queries to the embedded bridge DNS responder."
+    "note": "Aborts (-11 as PID 1) standalone because it sends raw UDP queries to the embedded bridge DNS responder."
   },
   "multi_network_server": {
     "slice": "later",
@@ -346,8 +362,13 @@
     "note": "Opens AF_PACKET (already later) alongside SIOCGIFINDEX interface query."
   },
   "pathflagmatrix": {
+    "slice": "6",
     "category": "linux",
-    "note": "Prints all 64 checks (ending with utimensat_dangling_symlink_follow_enoent=true), closes fds 3 and 4, then dies with SIGSEGV (si_addr=NULL, exit -11) in teardown; its Statx struct is 240 bytes (_rest: [u8; 256 - 144]), 16 bytes short of Linux's 256-byte struct statx."
+    "note": "Prints all 64 checks (ending with utimensat_dangling_symlink_follow_enoent=true), closes fds 3 and 4, then dies with SIGSEGV (si_addr=NULL, exit -11) in teardown (its Statx struct is 240 bytes, 16 bytes short of Linux's 256-byte struct statx); strace hits the 20 s limit on the repeated SIGSEGV as PID 1."
+  },
+  "pidnsinitreap": {
+    "slice": "4",
+    "note": "Calls libc::nanosleep (slice 4) in its poll loop while waiting for getppid()==1 whenever the grandchild runs before its parent exits; skipped only when the parent exits first."
   },
   "perf_dsr_gateway": {
     "slice": "2",
@@ -357,12 +378,31 @@
     "slice": "later",
     "note": "Benchmark (leave); uses inotify_init1/add_watch/rm_watch, which are in later."
   },
+  "perf_namespace_scale": {
+    "slice": "later",
+    "note": "Benchmark (leave); expects 3 CLI arguments (assert_eq!(args.len(), 4)), panics as PID 1 (-11 after SIGABRT suppression), and loops under strace until the 20 s limit."
+  },
+  "perf_net_xclient": {
+    "slice": "later",
+    "needs": [
+      "peer server (perf_net_xserver)"
+    ],
+    "note": "Benchmark (leave); TCP echo client expecting perf_net_xserver, panics as PID 1 (-11) when no server listens and loops under strace until the 20 s limit."
+  },
   "perf_net_xserver": {
     "slice": "later",
     "needs": [
       "peer client (perf_net_xclient)"
     ],
     "note": "Benchmark (leave); TCP echo server that times out waiting for perf_net_xclient."
+  },
+  "perf_trap_floor": {
+    "slice": "3",
+    "note": "Benchmark (leave); calls getpid, gettid, clock_gettime, and lseek (slice 3), and strace hit the 20 s limit tracing its tight syscall loop."
+  },
+  "pipemass": {
+    "slice": "8",
+    "note": "Highest call is AF_INET socket (slice 8); strace hit the 20 s limit tracing the bulk pipe and socket run."
   },
   "ppollwaitset": {
     "slice": "8",
@@ -423,7 +463,7 @@
       "shared network namespace"
     ],
     "category": "peer",
-    "note": "Aborts (-6) standalone because it expects to share a loopback network namespace with a running sidecar_loopback_server container."
+    "note": "Aborts (-11 as PID 1) standalone because it expects to share a loopback network namespace with a running sidecar_loopback_server container."
   },
   "sidecar_loopback_isolated_client": {
     "slice": "later",
@@ -470,6 +510,10 @@
     "slice": "5",
     "note": "Reads /proc (slice 5); clone thread/futex is slice 4 and prctl(PR_SET_NAME) is slice 3."
   },
+  "timeschildren": {
+    "slice": "5",
+    "note": "Highest call is times (slice 5) alongside getrusage (slice 4) and fork/wait4 (slice 2); strace hit the 20 s limit tracing its child CPU loop."
+  },
   "tlsswitch": {
     "slice": "4",
     "needs": [
@@ -488,7 +532,7 @@
       "published UDP port"
     ],
     "category": "peer",
-    "note": "Aborts (-6) standalone because it needs a udp_published_server peer and a published bridge UDP port."
+    "note": "Aborts (-11 as PID 1) standalone because it needs a udp_published_server peer and a published bridge UDP port."
   },
   "udp_published_server": {
     "slice": "later",
