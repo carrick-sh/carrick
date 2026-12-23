@@ -470,7 +470,7 @@ Two locks of one level are held together only by `requeue` and wait-for-all, whi
 > **Whoever has waited longest goes first. If they don't take an open lock within 50 looks, it's anybody's, once.**
 
 - **A CPU that has looked 50 times gets in line.** It takes a number, one higher than the last, and says it at the lock if it's the lowest there. When the lock opens, it is left to that number. Whoever gets in takes the number down, and the others say theirs again at their next look.
-- **Whoever has just been in is new,** and holds back. To go first again it has to look 50 times and take a new number, which is higher than that of everybody who has waited meanwhile.
+- **Whoever has just been in is new.** It holds back from a lock that is left to somebody. To go first there, it has to look 50 times and take a new number, which is higher than that of everybody who has waited meanwhile.
 - **Nobody holds back for ever.** The host may have stopped the one who is next. Then 50 looks are lost, once: whoever gets in takes the number down, and it's only said again by somebody who runs.
 
 **What follows, for N CPUs, holds of length H, and a wait in which the host stops nobody:**
@@ -481,11 +481,11 @@ Two locks of one level are held together only by `requeue` and wait-for-all, whi
 | In line | each of the other N − 1 at most once, because after that its number is higher |
 | All in all | about 50 looks and N holds. If a hold is longer than 50 looks, that's N turns |
 
-**A few turns more are possible.** Between the moment when somebody in line gets in and the next look of those who wait, the lock knows no number. If it opens just then, it's anybody's. So that takes holds shorter than a look, some 10 to 50 ns.
+**A few turns more are possible.** Between the moment when somebody in line gets in and the next look of those who wait, the lock knows no number. If it opens just then, it's anybody's, and that may be whoever has just been in. So that takes holds shorter than a look, some 10 to 50 ns.
 
 **What doesn't follow:**
 
-- **No bound in time.** If the host stops whoever holds the lock, everybody waits until it's back. If it stops one who waits, the others go on.
+- **No bound in time.** If the host stops whoever holds the lock, everybody waits until it's back. If it stops one who waits, the others go on. On a host with too few cores that happens again and again: with a load of 18 on 8 cores, a CPU waited for up to 7 ms, and the other one had the lock up to 171 times meanwhile.
 - **No order among those who have looked less than 50 times.** Whoever comes to an open lock takes it.
 - **No short wait if the kernel holds the lock for long.** A CPU may wait for N such holds.
 
