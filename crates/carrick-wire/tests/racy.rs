@@ -4,8 +4,12 @@ use std::{
     cell::UnsafeCell,
     panic::catch_unwind,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
+    sync::atomic::{
+        AtomicBool, AtomicU32,
+        Ordering::{Relaxed, SeqCst},
+    },
     thread,
+    time::{Duration, Instant},
 };
 
 /// Aligned like a word, so that an offset is also a misalignment.
@@ -81,53 +85,56 @@ fn a_word_is_aligned_and_inside() {
     assert_eq!(bytes.0[..10], [0, 0, 0, 0, 255, 255, 255, 255, 0, 0]);
 }
 
+/// One thread writes a buffer, another copies it on, and this one reads both. They go on until each buffer
+/// has changed so often under the reader's eyes. A fixed number of rounds would prove nothing if one of the
+/// threads were done before another had started. The reader never yields, because a word can be in pieces
+/// only if the others get on in the middle of its copy.
 #[test]
 fn an_aligned_word_never_arrives_in_pieces() {
-    const ROUNDS: u32 = if cfg!(miri) { 40 } else { 400_000 };
-    const CHANGES: u32 = if cfg!(miri) { 1 } else { 100 };
-    /// The other threads go on until this one has seen enough, or fails.
-    struct Done<'a>(&'a AtomicBool);
-    impl Drop for Done<'_> {
-        fn drop(&mut self) {
-            self.0.store(true, SeqCst);
-        }
-    }
+    const CHANGES: u32 = if cfg!(miri) { 5 } else { 40 };
     let (one, two) = (Shared::new(), Shared::new());
-    let done = AtomicBool::new(false);
-    thread::scope(|s| {
-        let _done = Done(&done);
+    let over = AtomicBool::new(false);
+    let limit = Instant::now() + Duration::from_secs(60);
+    let goes_on = || !over.load(Relaxed);
+    let (torn, seen) = thread::scope(|s| {
         s.spawn(|| {
             // One byte past a word, as a buffer on the stack may well be.
             let bytes =
                 [Aligned([0; 64]), Aligned([0xff; 64])].map(|a| [[0; 1].as_slice(), &a.0].concat());
-            for bytes in bytes.iter().cycle() {
+            for bytes in bytes.iter().cycle().take_while(|_| goes_on()) {
                 one.racy().copy_from(&bytes[1..]);
-                if done.load(SeqCst) {
-                    break;
-                }
             }
         });
         s.spawn(|| {
-            while !done.load(SeqCst) {
-                one.racy().move_to(&two.racy());
+            while goes_on() {
+                one.racy().move_to(&two.racy())
             }
         });
-        let mut copies = [[0; 65]; 2];
-        // On a busy machine the others may not run at first, and then there is nothing to see.
-        let (mut rounds, mut changes) = (0, 0);
-        while rounds < ROUNDS || changes < CHANGES {
-            let which = rounds as usize % 2;
-            let copy = &mut copies[which];
-            let before = copy[1];
-            [&one, &two][which].racy().copy_to(&mut copy[1..]);
-            rounds += 1;
-            changes += u32::from(copy[1] != before);
-            for word in copy[1..].chunks_exact(8) {
-                let whole = word.iter().all(|b| *b == word[0]);
-                assert!(whole, "a word in pieces: {word:x?}");
+        let mut copy = [0; 65];
+        let mut seen = [(0, 0); 2];
+        let torn = 'all: loop {
+            for (from, (last, changes)) in [&one, &two].into_iter().zip(&mut seen) {
+                from.racy().copy_to(&mut copy[1..]);
+                let mut words = copy[1..].chunks_exact(8);
+                if let Some(word) = words.find(|word| word.iter().any(|b| *b != word[0])) {
+                    break 'all Some(word.to_vec());
+                }
+                *changes += u32::from(copy[1] != *last);
+                *last = copy[1];
             }
-        }
+            if seen.iter().all(|(_, changes)| *changes >= CHANGES) || Instant::now() > limit {
+                break None;
+            }
+        };
+        over.store(true, Relaxed);
+        (torn, seen.map(|(_, changes)| changes))
     });
+    assert_eq!(torn, None, "a word in pieces");
+    let enough = seen.iter().all(|changes| *changes >= CHANGES);
+    assert!(
+        enough,
+        "after a minute the buffers had changed only {seen:?} times"
+    );
 }
 
 record! {
