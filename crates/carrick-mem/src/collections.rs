@@ -12,7 +12,7 @@ use crate::{
 };
 use carrick_arch::PAGE;
 use carrick_sync::{At, MaySleep};
-use carrick_wire::{Count, check, must, stop};
+use carrick_wire::{Count, check, must, stop, wrong};
 use core::{
     alloc::Layout,
     cmp::Ordering,
@@ -59,7 +59,11 @@ impl<T, S: Sys> Array<T, S> {
         unsafe { first.copy_from_nonoverlapping(self.first, self.len) };
         count::<S>(&memory, Count::FrameOut);
         self.first = first;
-        self.room = memory.bytes() / size_of::<T>().max(1);
+        // Any number of values that have no size.
+        self.room = memory
+            .bytes()
+            .checked_div(size_of::<T>())
+            .unwrap_or(usize::MAX);
         self.give_back();
         self.memory = Some(memory);
         Ok(())
@@ -358,14 +362,15 @@ fn level<K, V, S: Sys>(mut entry: Owned<K, V, S>) -> Owned<K, V, S> {
     const HIGH: &str = "the higher side has an entry";
     let (left, right) = (height(&entry.left), height(&entry.right));
     entry.height = left.max(right) + 1;
-    if left > right + 1 {
+    let most = if wrong!(MapNotLevel) { 2 } else { 1 };
+    if left > right + most {
         let mut up = must(entry.left.take(), HIGH);
         if height(&up.right) > height(&up.left) {
             up = turn_left(up);
         }
         entry.left = Some(up);
         turn_right(entry)
-    } else if right > left + 1 {
+    } else if right > left + most {
         let mut up = must(entry.right.take(), HIGH);
         if height(&up.left) > height(&up.right) {
             up = turn_right(up);

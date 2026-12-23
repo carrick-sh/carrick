@@ -23,11 +23,11 @@ impl<S: Sys> Tables<S> {
     }
     /// Absent to present, or more rights for the same page. Never from one page to another.
     pub(crate) fn fill(&mut self, va: UserVa, page: &PageRef<S>, to: Rights) {
-        todo!()
+        todo!("T3b: page tables")
     }
     /// Lowers or removes entries. What leaves goes into `out`.
     pub(crate) fn restrict(&mut self, r: VaRange, to: Option<Rights>, out: &mut Shootdown<S>) {
-        todo!()
+        todo!("T3b: page tables")
     }
 }
 impl<S: Sys> Law for Tables<S> {
@@ -46,6 +46,6 @@ impl<S: Sys> Shootdown<S> {
     /// Flushes, waits for every CPU, and then lets go of the pages. Nobody waits for that while
     /// holding a spinlock.
     pub fn release<H: MaySleep>(self, at: &mut At<'_, H>) {
-        todo!()
+        todo!("T3b: page tables")
     }
 }

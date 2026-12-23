@@ -73,7 +73,7 @@ impl<S: Sys> Space<S> {
         me: &Current<'_, S>,
         m: NewMapping<S>,
     ) -> Result<UserVa, MapError> {
-        todo!()
+        todo!("T3b: mappings")
     }
     pub fn unmap(
         &self,
@@ -81,7 +81,7 @@ impl<S: Sys> Space<S> {
         me: &Current<'_, S>,
         range: VaRange,
     ) -> Result<(), MapError> {
-        todo!()
+        todo!("1.1e: unmapping")
     }
     /// `None` takes away every right.
     pub fn protect(
@@ -91,7 +91,7 @@ impl<S: Sys> Space<S> {
         range: VaRange,
         to: Option<Rights>,
     ) -> Result<(), MapError> {
-        todo!()
+        todo!("T3b: mappings")
     }
     /// A copy for a new process. Its page tables are empty.
     pub fn duplicate(
@@ -99,7 +99,7 @@ impl<S: Sys> Space<S> {
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
     ) -> Result<Ref<Space<S>>, NoFork> {
-        todo!()
+        todo!("slice 2: fork")
     }
     /// Makes a page present, waiting for it if need be. `Fault` is the program's own mistake.
     pub fn resolve<H: MayWaitForever>(
@@ -109,7 +109,7 @@ impl<S: Sys> Space<S> {
         va: UserVa,
         k: Access,
     ) -> Result<(), AccessError> {
-        todo!()
+        todo!("T3b: mappings")
     }
 }
 
@@ -159,7 +159,7 @@ pub struct MemObject<S: Sys> {
 }
 impl<S: Sys> Pooled for MemObject<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
-        todo!()
+        todo!("slice 3: objects")
     }
 }
 /// What an absent page of the object holds.
@@ -178,9 +178,9 @@ impl<S: Sys> State for PageMap<S> {
     type Got = Option<PageRef<S>>;
     const NAME: &'static str = "a page";
     fn ready(&self, page: &u64) -> bool {
-        todo!()
+        todo!("slice 3: objects")
     }
     fn take(&mut self, page: &u64) -> Option<PageRef<S>> {
-        todo!()
+        todo!("slice 3: objects")
     }
 }

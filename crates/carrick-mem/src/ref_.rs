@@ -48,6 +48,8 @@ unsafe impl<T: ?Sized + Send + Sync> Send for Ref<T> {}
 unsafe impl<T: ?Sized + Send + Sync> Sync for Ref<T> {}
 
 impl<T: Pooled> Ref<T> {
+    /// Without memory, `v` is dropped here and now. Nobody calls its [`last`](Pooled::last), because it
+    /// never was an object. So whatever only `last` can undo is done after this.
     pub fn new<H: MaySleep>(
         at: &mut At<'_, H>,
         pool: &'static Pool<T>,

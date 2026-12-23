@@ -13,13 +13,13 @@ mod heap;
 pub mod mistakes;
 #[deny(clippy::todo)]
 mod ref_;
-#[expect(dead_code, unused_variables, reason = "the bodies are still `todo!()`")]
+#[expect(dead_code, unused_variables, reason = "T3b writes the bodies")]
 mod space;
 #[deny(clippy::todo)]
 mod stacks;
-#[expect(dead_code, unused_variables, reason = "the bodies are still `todo!()`")]
+#[expect(dead_code, unused_variables, reason = "T3b writes the bodies")]
 mod tables;
-#[expect(dead_code, unused_variables, reason = "the bodies are still `todo!()`")]
+#[expect(dead_code, unused_variables, reason = "T3b writes the bodies")]
 mod transfer;
 
 pub use collections::*;

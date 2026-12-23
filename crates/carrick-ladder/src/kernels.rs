@@ -14,6 +14,18 @@ pub const MEMORY: &[TestSpec] = &[
         name: "control_written_after_it_was_freed",
         rule: TestRule::Fatal,
     },
+    TestSpec {
+        name: "control_link_written_after_it_was_freed",
+        rule: TestRule::Fatal,
+    },
+    TestSpec {
+        name: "control_piece_written_after_it_was_freed",
+        rule: TestRule::Fatal,
+    },
+    TestSpec {
+        name: "control_frame_given_back_twice",
+        rule: TestRule::Fatal,
+    },
     each_cpu("a_frame_that_claims_to_be_free"),
     each_cpu("stacks_are_reused"),
     each_cpu("neighbouring_frames_or_no_memory"),

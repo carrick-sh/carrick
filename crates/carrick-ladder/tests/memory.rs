@@ -72,19 +72,33 @@ fn passes(test: &str, rounds: u32) -> End {
 fn freed_frames_are_never_read() {
     passes("freed_frames_are_never_read", 20_000);
 }
-#[test]
-fn control_written_after_it_was_freed() {
-    let test = "control_written_after_it_was_freed";
+/// The allocator itself stops the machine, and says why.
+fn stops(test: &str, why: &str) {
     let end = alone(|| run_on::<Machine>(&KERNEL, OPTIONS, test, 1, 1));
     assert_eq!(end.halt, HaltCode::FATAL, "{end}");
     let [crash] = &end.crashes[..] else {
         panic!("one CPU stops: {end}")
     };
-    assert!(
-        crash
-            .why
-            .contains("wrote to memory after it was given back"),
-        "{end}"
+    assert!(crash.why.contains(why), "{end}");
+}
+const WRITTEN: &str = "wrote to memory after it was given back";
+#[test]
+fn control_written_after_it_was_freed() {
+    stops("control_written_after_it_was_freed", WRITTEN);
+}
+#[test]
+fn control_link_written_after_it_was_freed() {
+    stops("control_link_written_after_it_was_freed", WRITTEN);
+}
+#[test]
+fn control_piece_written_after_it_was_freed() {
+    stops("control_piece_written_after_it_was_freed", WRITTEN);
+}
+#[test]
+fn control_frame_given_back_twice() {
+    stops(
+        "control_frame_given_back_twice",
+        "came back that wasn't out",
     );
 }
 #[test]
