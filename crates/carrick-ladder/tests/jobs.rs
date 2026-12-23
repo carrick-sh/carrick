@@ -1333,7 +1333,7 @@ where
         if what.payload.is_empty() {
             let _shared = self.1.with(&mut cx.at, |shared, _| shared.0.take());
             let mut all = Hoard::<S>::new(&mut cx.at, LITTLE);
-            all.leave(&mut cx.at, 0, None, None);
+            all.leave(&mut cx.at, Free::Apart(0), None, None);
             return self.0.load(cx, what);
         }
         self.0.load(cx, what)?;
