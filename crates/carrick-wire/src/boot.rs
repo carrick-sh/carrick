@@ -1,4 +1,5 @@
 //! What each side tells the other before the first instruction runs.
+use crate::record;
 
 /// Compared for equality: the kernel and the monitor ship together. Raise it with any layout here.
 pub const PROTOCOL: u32 = 1;
@@ -26,34 +27,34 @@ impl HaltCode {
     pub const FATAL: HaltCode = HaltCode(1);
 }
 
-/// Written by the monitor into RAM before any CPU runs. Its address is each CPU's first argument,
-/// and the CPU's number is the second.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct BootRecord {
-    pub protocol: u32,
-    pub bytes: u32,
-    pub cpus: u32,
-    /// The number of the [`Planted`](crate::Planted) mistake that is on. The loader fills it in, and it
-    /// is 0 in every build but one with `--cfg carrick_planted`.
-    pub planted: u32,
-    pub ram_base: u64,
-    pub ram_len: u64,
-    /// The first byte that the loader didn't use.
-    pub free_base: u64,
-    /// Guest addresses kept for mapped images.
-    pub images_base: u64,
-    pub images_len: u64,
-    pub counter_hz: u64,
-    /// Where the [`SlotTable`](crate::SlotTable) is.
-    pub slots: u64,
-    /// The first of the [`TraceRing`](crate::TraceRing)s, one for each CPU.
-    pub trace: u64,
-    /// The first of the [`CrashRecord`](crate::CrashRecord)s, one for each CPU.
-    pub crash: u64,
-    /// From the backend to the CPU leaf, such as the interrupt controller's addresses.
-    pub platform: [u64; 4],
-    pub seed: [u8; 32],
+record! {
+    /// Written by the monitor into RAM before any CPU runs. Its address is each CPU's first argument,
+    /// and the CPU's number is the second.
+    pub struct BootRecord {
+        pub protocol: u32,
+        pub bytes: u32,
+        pub cpus: u32,
+        /// The number of the [`Planted`](crate::Planted) mistake that is on. The loader fills it in, and it
+        /// is 0 in every build but one with `--cfg carrick_planted`.
+        pub planted: u32,
+        pub ram_base: u64,
+        pub ram_len: u64,
+        /// The first byte that the loader didn't use.
+        pub free_base: u64,
+        /// Guest addresses kept for mapped images.
+        pub images_base: u64,
+        pub images_len: u64,
+        pub counter_hz: u64,
+        /// Where the [`SlotTable`](crate::SlotTable) is.
+        pub slots: u64,
+        /// The first of the [`TraceRing`](crate::TraceRing)s, one for each CPU.
+        pub trace: u64,
+        /// The first of the [`CrashRecord`](crate::CrashRecord)s, one for each CPU.
+        pub crash: u64,
+        /// From the backend to the CPU leaf, such as the interrupt controller's addresses.
+        pub platform: [u64; 4],
+        pub seed: [u8; 32],
+    }
 }
 const _: () = {
     use core::mem::offset_of;
@@ -69,17 +70,17 @@ const _: () = {
     assert!(offset_of!(BootRecord, platform) == 88 && offset_of!(BootRecord, seed) == 120);
 };
 
-/// An ELF note in the kernel file, with owner "carrick". The leaf writes it, the loader reads it.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct KernelNote {
-    pub protocol: u32,
-    /// The ELF machine number, checked again.
-    pub machine: u32,
-    /// Unused places have an empty name.
-    pub personalities: [PersonalityName; 4],
-    /// What the first instruction expects to find.
-    pub registers: [RegisterValue; 12],
+record! {
+    /// An ELF note in the kernel file, with owner "carrick". The leaf writes it, the loader reads it.
+    pub struct KernelNote {
+        pub protocol: u32,
+        /// The ELF machine number, checked again.
+        pub machine: u32,
+        /// Unused places have an empty name.
+        pub personalities: [PersonalityName; 4],
+        /// What the first instruction expects to find.
+        pub registers: [RegisterValue; 12],
+    }
 }
 const _: () = {
     use core::mem::offset_of;
@@ -89,15 +90,17 @@ const _: () = {
     assert!(offset_of!(RegisterValue, register) == 0 && offset_of!(RegisterValue, value) == 8);
 };
 
-/// The note with the header that an ELF file wants before it. A kernel file has one, in the section
-/// `.note.carrick`.
-#[repr(C, packed(4))]
-pub struct ElfNote {
-    owner_len: u32,
-    len: u32,
-    kind: u32,
-    owner: [u8; 8],
-    note: KernelNote,
+record! {
+    /// The note with the header that an ELF file wants before it. A kernel file has one, in the section
+    /// `.note.carrick`.
+    #[repr(packed(4))]
+    pub struct ElfNote {
+        owner_len: u32,
+        len: u32,
+        kind: u32,
+        owner: [u8; 8],
+        note: KernelNote,
+    }
 }
 impl ElfNote {
     pub const fn new(note: KernelNote) -> ElfNote {
@@ -114,20 +117,20 @@ const NOTE_LEN: u32 = 264;
 const _: () = assert!(size_of::<KernelNote>() == NOTE_LEN as usize);
 const _: () = assert!(size_of::<ElfNote>() == 20 + 264 && PROTOCOL == 1);
 
-/// A register's number means something only to a leaf and to the adapters for the same CPU.
-/// Zero is an unused place.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct RegisterValue {
-    pub register: u32,
-    pub _pad: u32,
-    pub value: u64,
+record! {
+    /// A register's number means something only to a leaf and to the adapters for the same CPU.
+    /// Zero is an unused place.
+    pub struct RegisterValue {
+        pub register: u32,
+        pub _pad: u32,
+        pub value: u64,
+    }
 }
 
-/// What a launch asks for, and what a kernel file says it has. Up to 16 bytes, padded with zeros.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PersonalityName([u8; 16]);
+record! {
+    /// What a launch asks for, and what a kernel file says it has. Up to 16 bytes, padded with zeros.
+    pub struct PersonalityName([u8; 16]);
+}
 impl PersonalityName {
     /// For constants: a name that doesn't fit fails to build.
     pub const fn new(name: &str) -> PersonalityName {

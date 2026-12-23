@@ -4,20 +4,20 @@
 //! The control thread keeps one [`NextCommand`](crate::ControlOp::NextCommand) out, with a buffer.
 //! The host answers it with a [`Command`] at the start of that buffer, and its payload right after.
 //! What became of a job goes the other way, in the `args` of a [`Report`](crate::ControlOp::Report).
-use crate::PersonalityName;
+use crate::{PersonalityName, record};
 use core::mem::offset_of;
 
-/// A program that the host started. The host picks the number, and never uses one twice. It is all
-/// that the host knows about the program (OWNER).
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct JobId(pub u32);
+record! {
+    /// A program that the host started. The host picks the number, and never uses one twice. It is all
+    /// that the host knows about the program (OWNER).
+    pub struct JobId(pub u32);
+}
 
-/// A stream that the host holds ready for a program it starts. The kernel gives it a
-/// [`StreamId`](crate::StreamId) when it opens it. 0 is none.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Offer(pub u32);
+record! {
+    /// A stream that the host holds ready for a program it starts. The kernel gives it a
+    /// [`StreamId`](crate::StreamId) when it opens it. 0 is none.
+    pub struct Offer(pub u32);
+}
 impl Offer {
     pub const NONE: Offer = Offer(0);
 }
@@ -34,22 +34,22 @@ pub enum Verb {
     Stop,
 }
 
-/// The start of the buffer. Everything after `job` is for a launch, and zero otherwise. `Stop` has
-/// no job either.
-///
-/// The host mustn't send what doesn't fit into the buffer: it tells the embedder instead.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct Command {
-    /// A [`Verb`].
-    pub verb: u32,
-    pub job: JobId,
-    pub personality: PersonalityName,
-    /// Standard input, output and error. The same number twice is one stream, so that what goes to
-    /// both keeps its order.
-    pub stdio: [Offer; 3],
-    /// How many bytes follow. Only the personality reads them.
-    pub payload: u32,
+record! {
+    /// The start of the buffer. Everything after `job` is for a launch, and zero otherwise. `Stop` has
+    /// no job either.
+    ///
+    /// The host mustn't send what doesn't fit into the buffer: it tells the embedder instead.
+    pub struct Command {
+        /// A [`Verb`].
+        pub verb: u32,
+        pub job: JobId,
+        pub personality: PersonalityName,
+        /// Standard input, output and error. The same number twice is one stream, so that what goes to
+        /// both keeps its order.
+        pub stdio: [Offer; 3],
+        /// How many bytes follow. Only the personality reads them.
+        pub payload: u32,
+    }
 }
 const _: () = {
     assert!(size_of::<Command>() == 40);
