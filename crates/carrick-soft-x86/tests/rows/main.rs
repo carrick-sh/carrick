@@ -156,6 +156,12 @@ impl Row {
                 get(shared::BADF),
                 end.note,
             );
+            // Whoever reads "an update was lost" looks for a lost update.
+            let says = if end.too_slow {
+                "too slow, and nothing was wrong"
+            } else {
+                says
+            };
             if let Some(why) = end.why {
                 panic!("{name}: {says}: {why}; {report}");
             }
@@ -228,6 +234,8 @@ rows! {
     lock_neighbour: [lock_neighbour_0 lock_neighbour_1], 0, N, BeRight, "a lock damaged what is beside it";
     lock_two_words: [lock_two_words_0 lock_two_words_1], 0, N, BeRight, "a lock damaged what is beside it";
     lock_cross_line: [lock_cross_line_0 lock_cross_line_1], 0, N, BeRight, "an update across two lines was lost";
+    line_vs_lock: [line_vs_lock_0 line_vs_lock_1], 0, N / 4, BeRight, "an update across two lines was lost";
+    line_vs_store: [line_vs_store_0 line_vs_store_1], 0, N / 4, BeRight, "an update across two lines was lost";
     split_vs_split: [split_vs_split_0 split_vs_split_1], 0, N / 4, BeRight, "an update across two pages was lost";
     split_vs_lock: [split_vs_lock_0 split_vs_lock_1], 0, N / 4, BeRight, "an update across two pages was lost";
     split_vs_store: [split_vs_store_0 split_vs_store_1], 0, N / 4, BeRight, "an update across two pages was lost";

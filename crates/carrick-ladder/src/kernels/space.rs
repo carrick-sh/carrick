@@ -1,0 +1,21 @@
+//! The rows of `kernel/space_tests.rs`.
+use super::{each_cpu, fatal};
+use carrick_bare::TestSpec;
+
+pub(super) const ROWS: &[TestSpec] = &[
+    each_cpu("a_right_goes_everywhere"),
+    each_cpu("a_change_costs_one_flush"),
+    each_cpu("a_right_that_is_added_works_at_once"),
+    each_cpu("a_space_gives_back_every_frame"),
+    each_cpu("a_transfer_stops_at_a_hole"),
+    each_cpu("a_copy_carries_on_where_it_stopped"),
+    fatal("control_copy_into_another_space"),
+    each_cpu("what_a_space_refuses"),
+    each_cpu("an_unmapped_page_is_gone_everywhere"),
+    each_cpu("a_mapping_is_cut_anywhere"),
+    each_cpu("every_cpu_cuts_one_space"),
+    each_cpu("unmap_beside_a_copy"),
+    each_cpu("a_mapping_takes_anothers_place"),
+    each_cpu("more_than_64_pages_go_in_turns"),
+    each_cpu("ids_are_reused_safely"),
+];

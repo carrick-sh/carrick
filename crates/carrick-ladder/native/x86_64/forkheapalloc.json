@@ -1,0 +1,16 @@
+{
+  "program": "forkheapalloc",
+  "arch": "x86_64",
+  "program_sha256": "59238ed6a497d9345af3fe0a4f51b329894b0a2c971006e5ec81ed4aff434352",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 57,
+  "stdout_sha256": "d53ef86b6b9b3ebe97db72a2dcf51cc0e78daf3ba678ced7d871f100dc6ac574",
+  "stdout": "seed_ok=true\nchild_reaped=true\npost_fork_heap_alloc=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

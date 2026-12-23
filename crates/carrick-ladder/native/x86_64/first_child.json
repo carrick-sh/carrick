@@ -1,0 +1,16 @@
+{
+  "program": "first_child",
+  "arch": "x86_64",
+  "program_sha256": "697ec998a6c2f4232b4595e88f7d5373802e6909205605ce767c63be917c1dc2",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 76,
+  "stdout_sha256": "99f3911260fe44bf6070a7108697b3617ae37eab4c512a1dfcacea617993dbad",
+  "stdout": "child: the page has 2\nparent: the page has 1\nparent: the child ended with 7\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

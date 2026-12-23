@@ -26,11 +26,27 @@ use core::{
 };
 
 pub struct OneEach;
+/// A place in the middle of something, where this machine can stop and let a test do something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// Where this is counted.
+    Counts(Count),
+    /// Somebody else has what this CPU wants. It looks again, or goes to sleep.
+    HasToWait,
+}
 /// What a CPU does at a drain point. [`own_errands`] will do without a kernel.
 pub type Errands = fn(&mut At<'_, Drain>);
 
+struct Then {
+    place: Place,
+    /// A closure, and how to call it.
+    what: *mut (),
+    call: unsafe fn(*mut ()),
+}
 struct OneCpu {
     list: DrainList,
+    /// What a test wants done on this CPU, and where. [`during`](OneEach::during) puts it here.
+    then: UnsafeCell<Option<Then>>,
     clock: UnsafeCell<MaybeUninit<Timers<OneEach>>>,
     counts: [AtomicU64; Count::ALL],
 }
@@ -41,7 +57,7 @@ struct All {
     drain: UnsafeCell<Errands>,
     cpus: [OneCpu; MAX_CPUS],
 }
-// SAFETY: CPU 0 writes `memory` and `drain` before `ready`. Each CPU's list and clock are its own.
+// SAFETY: CPU 0 writes `memory` and `drain` before `ready`. Each CPU's list, clock and `then` are its own.
 unsafe impl Sync for All {}
 static ALL: All = All {
     ready: AtomicBool::new(false),
@@ -50,6 +66,7 @@ static ALL: All = All {
     cpus: [const {
         OneCpu {
             list: DrainList::new(),
+            then: UnsafeCell::new(None),
             clock: UnsafeCell::new(MaybeUninit::uninit()),
             counts: [const { AtomicU64::new(0) }; Count::ALL],
         }
@@ -77,6 +94,42 @@ impl OneEach {
                 spin_loop()
             }
             At::enter()
+        }
+    }
+    /// Does `body`, and `then` in the middle of it: the first time that this CPU comes to `place`.
+    pub fn during<F: FnMut(), R>(place: Place, mut then: F, body: impl FnOnce() -> R) -> R {
+        /// # Safety
+        /// `what` is an `F` that nobody else uses meanwhile.
+        unsafe fn call<F: FnMut()>(what: *mut ()) {
+            // SAFETY: the caller's.
+            unsafe { (*what.cast::<F>())() }
+        }
+        /// Also when `body` panics.
+        struct Over;
+        impl Drop for Over {
+            fn drop(&mut self) {
+                // SAFETY: only this CPU, and it's not in the middle of `here_is`.
+                unsafe { *here().then.get() = None }
+            }
+        }
+        let then = Then {
+            place,
+            what: (&raw mut then).cast(),
+            call: call::<F>,
+        };
+        // SAFETY: only this CPU.
+        let before = unsafe { (*here().then.get()).replace(then) };
+        assert!(before.is_none(), "one inside another");
+        let _over = Over;
+        body()
+    }
+    /// This CPU has come to `place`.
+    fn here_is(place: Place) {
+        // SAFETY: only this CPU. And it's out of there before anything else runs.
+        let then = unsafe { (*here().then.get()).take_if(|then| then.place == place) };
+        if let Some(Then { what, call, .. }) = then {
+            // SAFETY: `during` takes it away before the closure goes, and nobody else calls it.
+            unsafe { call(what) }
         }
     }
     /// Over all CPUs. Exact once they have finished.
@@ -109,6 +162,7 @@ impl Sys for OneEach {
     }
     fn count(what: Count) {
         here().counts[what as usize].fetch_add(1, Relaxed);
+        OneEach::here_is(Place::Counts(what))
     }
     #[cfg(not(target_os = "none"))]
     fn may_allocate() -> bool {
@@ -127,6 +181,7 @@ unsafe impl Platform for OneEach {
         at: &mut At<'_, H>,
         park: impl FnOnce() -> bool,
     ) {
+        OneEach::here_is(Place::HasToWait);
         errands(&mut at.lend());
         seat.cpu.store(Cpu::cpu().id.0, Relaxed);
         if park() {
@@ -171,6 +226,7 @@ unsafe impl Platform for OneEach {
         unreachable!("nobody waits for a time here, and nobody would set the alarm")
     }
     fn try_again(tries: u32) -> bool {
+        OneEach::here_is(Place::HasToWait);
         spin_loop();
         tries < 100
     }

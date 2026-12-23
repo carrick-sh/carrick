@@ -1,0 +1,19 @@
+{
+  "program": "kills",
+  "arch": "aarch64",
+  "program_sha256": "a66158f26fb33c451453c4bda22ce014e398e24b59853c1a85d5fc5a00b2e00e",
+  "args": [
+    "sigpipe"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 5
+  },
+  "stdout_bytes": 145,
+  "stdout_sha256": "8510d6548e56e156816f5ee7ceeefbde483ad278f2e414d6544b39024fc8d04c",
+  "stdout": "a child does it to itself, signal 13\n  it was ended by signal 13\nprocess 1 does it to itself, signal 13\n  write answers -32\nprocess 1 goes on: 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

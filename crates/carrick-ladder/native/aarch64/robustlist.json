@@ -1,0 +1,16 @@
+{
+  "program": "robustlist",
+  "arch": "aarch64",
+  "program_sha256": "0c033fab2cd5ab58e333289e6c2639f4565f1ed2cd95e46179b814932486cf92",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 197,
+  "stdout_sha256": "23ac0d801e2dd7aebc3ec6591707cc9487cb8f684e25a01a2ab5e07232fdd614",
+  "stdout": "set_robust_list_badlen_einval=true\nset_robust_list_ok=true\nget_robust_list_null_len_efault=true\nget_robust_list_null_head_efault=true\nget_robust_list_unused_esrch=true\nget_robust_list_self_ok=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
