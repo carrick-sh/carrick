@@ -11,7 +11,7 @@ use carrick_wire::Racy;
 use std::{
     mem,
     sync::{
-        Barrier, OnceLock,
+        Barrier, Mutex, OnceLock,
         atomic::{AtomicU32, AtomicU64, Ordering::SeqCst},
     },
 };
@@ -437,20 +437,19 @@ fn a_space_in_use_may_not_go() {
         || {
             let both = Barrier::new(2);
             Fake::run(setup(2), |cpu, at, _| {
-                static SPACE: OnceLock<Space> = OnceLock::new();
+                static SPACE: Mutex<Option<Space>> = Mutex::new(None);
+                let shared = || SPACE.lock().expect("a panic ends the process");
+                let space = Space::new(at);
+                space.activate();
                 if cpu == CpuId(1) {
-                    SPACE.get_or_init(|| Space::new(at)).activate();
+                    *shared() = Some(space);
                     both.wait();
                 } else {
-                    // One that nobody uses, and one that this CPU has left.
-                    let space = Space::new(at);
-                    space.activate();
+                    // Nobody uses this one any more.
                     FakeCpu::activate_kernel();
                     drop(space);
                     both.wait();
-                    let space = SPACE.get().expect("CPU 1 made it");
-                    // SAFETY: none. That's the mistake.
-                    drop(unsafe { std::ptr::read(&raw const space.root) })
+                    drop(shared().take())
                 }
             });
         },
