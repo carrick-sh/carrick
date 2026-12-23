@@ -6,7 +6,10 @@
 extern crate alloc;
 extern crate std;
 
-use core::time::Duration;
+use core::{
+    net::{Ipv4Addr, Ipv6Addr},
+    time::Duration,
+};
 
 pub enum Shape {
     Dot,
@@ -46,11 +49,23 @@ pub fn overflows(sent: u64) -> u64 {
 pub fn index(bytes: &[u8], at: usize) -> u8 {
     bytes[at] //~ indexing_slicing
 }
-/// Called, called through a reference, and handed on by name.
-pub fn a_number_from_bytes(bytes: [u8; 4]) -> u32 {
-    u32::from_le_bytes(bytes) //~ disallowed_methods
+/// `clippy.toml` doesn't list this type.
+pub fn a_number_from_bytes(bytes: [u8; 4]) -> [f32; 3] {
+    [
+        f32::from_le_bytes(bytes), //~ little_endian_bytes
+        f32::from_be_bytes(bytes), //~ big_endian_bytes
+        f32::from_ne_bytes(bytes), //~ host_endian_bytes
+    ]
 }
-pub fn bytes_from_a_number(n: &u32) -> [u8; 4] {
+pub fn bytes_from_a_number(n: f32) -> [[u8; 4]; 3] {
+    [
+        n.to_le_bytes(), //~ little_endian_bytes
+        n.to_be_bytes(), //~ big_endian_bytes
+        n.to_ne_bytes(), //~ host_endian_bytes
+    ]
+}
+/// Those three don't see this one, nor a function that is handed on by name.
+pub fn bytes_through_a_reference(n: &u32) -> [u8; 4] {
     n.to_le_bytes() //~ disallowed_methods
 }
 pub fn every_number() {
@@ -125,8 +140,23 @@ pub unsafe fn bytes_through_a_pointer(from: *const u32, to: *mut u32, bytes: &mu
         let _it = core::slice::from_raw_parts_mut(to, 1); //~ disallowed_methods
         let _it = bytes.align_to::<u32>(); //~ disallowed_methods
         let _it = bytes.align_to_mut::<u32>(); //~ disallowed_methods
+        let _it = core::ptr::slice_from_raw_parts(from, 1); //~ disallowed_methods
+        let _it = core::ptr::slice_from_raw_parts_mut(to, 1); //~ disallowed_methods
+        let _it = core::ptr::NonNull::slice_from_raw_parts(there, 1); //~ disallowed_methods
+        // `Vec`, `String` and `AtomicU32`. Under their own names, two lints would find these lines.
+        let _it = H::from_raw_parts(to.cast(), 1, 1); //~ disallowed_methods
+        let _it = F::from_raw_parts(to.cast(), 1, 1); //~ disallowed_methods
+        let _it = M::from_ptr(to); //~ disallowed_methods
         let _it = core::mem::transmute::<u32, Spent>(1); //~ disallowed_methods
         let _it = core::mem::transmute_copy::<u32, Spent>(&1); //~ disallowed_methods
+        let _it = core::ptr::read(from); //~ disallowed_methods
+        let _it = from.read(); //~ disallowed_methods
+        let _it = to.read(); //~ disallowed_methods
+        let _it = there.read(); //~ disallowed_methods
+        let _it = core::ptr::read_volatile(from); //~ disallowed_methods
+        let _it = from.read_volatile(); //~ disallowed_methods
+        let _it = to.read_volatile(); //~ disallowed_methods
+        let _it = there.read_volatile(); //~ disallowed_methods
         let _it = core::ptr::read_unaligned(from); //~ disallowed_methods
         let _it = from.read_unaligned(); //~ disallowed_methods
         let _it = to.read_unaligned(); //~ disallowed_methods
@@ -134,7 +164,26 @@ pub unsafe fn bytes_through_a_pointer(from: *const u32, to: *mut u32, bytes: &mu
         core::ptr::write_unaligned(to, 1); //~ disallowed_methods
         to.write_unaligned(1); //~ disallowed_methods
         there.write_unaligned(1); //~ disallowed_methods
+        core::ptr::copy(from, to, 1); //~ disallowed_methods
+        from.copy_to(to, 1); //~ disallowed_methods
+        to.copy_to(to, 1); //~ disallowed_methods
+        to.copy_from(from, 1); //~ disallowed_methods
+        there.copy_to(there, 1); //~ disallowed_methods
+        there.copy_from(there, 1); //~ disallowed_methods
+        core::ptr::copy_nonoverlapping(from, to, 1); //~ disallowed_methods
+        from.copy_to_nonoverlapping(to, 1); //~ disallowed_methods
+        to.copy_to_nonoverlapping(to, 1); //~ disallowed_methods
+        to.copy_from_nonoverlapping(from, 1); //~ disallowed_methods
+        there.copy_to_nonoverlapping(there, 1); //~ disallowed_methods
+        there.copy_from_nonoverlapping(there, 1); //~ disallowed_methods
     }
+}
+/// An address can be a number too.
+pub fn a_number_from_an_address(old: Ipv4Addr, new: Ipv6Addr) {
+    let _it = old.octets(); //~ disallowed_methods
+    let _it = old.to_bits(); //~ disallowed_methods
+    let _it = new.octets(); //~ disallowed_methods
+    let _it = new.to_bits(); //~ disallowed_methods
 }
 
 // ---- stops, cases and results -------------------------------------------------------------------
@@ -153,6 +202,15 @@ pub fn stops_as_if_it_never_did() {
 }
 pub fn stops_until_somebody_writes_it() {
     unimplemented!("not here") //~ unimplemented
+}
+pub fn stops_without_a_law(n: u32) {
+    assert!(n > 1); //~ disallowed_macros
+}
+pub fn stops_unless_they_are_equal(n: u32) {
+    assert_eq!(n, 1); //~ disallowed_macros
+}
+pub fn stops_if_they_are_equal(n: u32) {
+    assert_ne!(n, 1); //~ disallowed_macros
 }
 pub fn swallows_a_case(shape: &Shape) -> u32 {
     match shape {

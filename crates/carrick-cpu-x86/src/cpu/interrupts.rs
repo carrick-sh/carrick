@@ -30,8 +30,9 @@ pub(super) fn init() {
     here().head.pending.fetch_or(CpuHead::HOST, SeqCst);
 }
 
-/// On every interrupt, with interrupts masked. It only says what came, and never waits.
-pub(super) fn on_interrupt(cause: u64) {
+/// On every interrupt, with interrupts masked. It only says what came, and never waits. `at` is what it
+/// interrupted: `[pc, sp, frame]`.
+pub(super) fn on_interrupt(cause: u64, at: [u64; 3]) {
     let what = match cause {
         HOST => CpuHead::HOST,
         WAKE => 0, // whoever sent it has set the bit
@@ -43,7 +44,8 @@ pub(super) fn on_interrupt(cause: u64) {
         SPURIOUS => return,
         _ => {
             // Not `stop`, which has no place for the number.
-            let site = [0, 0, 0, cause, 0];
+            let [pc, sp, frame] = at;
+            let site = [pc, sp, frame, cause << 32, 0];
             crash::write(here().head.id, site, "nobody sends this interrupt");
             X86::halt(HaltCode::FATAL)
         }

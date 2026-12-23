@@ -34,6 +34,7 @@ const GUEST_ONLY: &[&str] = &[
     "expect_used",
     "unreachable",
     "unimplemented",
+    "disallowed_macros",
     "large_stack_frames",
 ];
 const DOOR_ONLY: &[&str] = &["arithmetic_side_effects", "disallowed_types"];

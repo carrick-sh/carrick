@@ -1,5 +1,5 @@
 //! What each side tells the other before the first instruction runs.
-use crate::record;
+use crate::{laid_out, record};
 
 /// Compared for equality: the kernel and the monitor ship together. Raise it with any layout here.
 pub const PROTOCOL: u32 = 1;
@@ -56,16 +56,16 @@ record! {
 }
 const _: () = {
     use core::mem::offset_of;
-    assert!(size_of::<BootRecord>() == 152 && PROTOCOL == 1);
-    assert!(offset_of!(BootRecord, protocol) == 0 && offset_of!(BootRecord, bytes) == 4);
-    assert!(offset_of!(BootRecord, cpus) == 8);
-    assert!(offset_of!(BootRecord, ram_base) == 16 && offset_of!(BootRecord, ram_len) == 24);
-    assert!(offset_of!(BootRecord, free_base) == 32);
-    assert!(offset_of!(BootRecord, images_base) == 40);
-    assert!(offset_of!(BootRecord, images_len) == 48);
-    assert!(offset_of!(BootRecord, counter_hz) == 56 && offset_of!(BootRecord, slots) == 64);
-    assert!(offset_of!(BootRecord, trace) == 72 && offset_of!(BootRecord, crash) == 80);
-    assert!(offset_of!(BootRecord, platform) == 88 && offset_of!(BootRecord, seed) == 120);
+    laid_out(size_of::<BootRecord>() == 152 && PROTOCOL == 1);
+    laid_out(offset_of!(BootRecord, protocol) == 0 && offset_of!(BootRecord, bytes) == 4);
+    laid_out(offset_of!(BootRecord, cpus) == 8);
+    laid_out(offset_of!(BootRecord, ram_base) == 16 && offset_of!(BootRecord, ram_len) == 24);
+    laid_out(offset_of!(BootRecord, free_base) == 32);
+    laid_out(offset_of!(BootRecord, images_base) == 40);
+    laid_out(offset_of!(BootRecord, images_len) == 48);
+    laid_out(offset_of!(BootRecord, counter_hz) == 56 && offset_of!(BootRecord, slots) == 64);
+    laid_out(offset_of!(BootRecord, trace) == 72 && offset_of!(BootRecord, crash) == 80);
+    laid_out(offset_of!(BootRecord, platform) == 88 && offset_of!(BootRecord, seed) == 120);
 };
 
 record! {
@@ -82,10 +82,10 @@ record! {
 }
 const _: () = {
     use core::mem::offset_of;
-    assert!(size_of::<KernelNote>() == 264 && PROTOCOL == 1);
-    assert!(offset_of!(KernelNote, protocol) == 0 && offset_of!(KernelNote, machine) == 4);
-    assert!(offset_of!(KernelNote, personalities) == 8 && offset_of!(KernelNote, registers) == 72);
-    assert!(offset_of!(RegisterValue, register) == 0 && offset_of!(RegisterValue, value) == 8);
+    laid_out(size_of::<KernelNote>() == 264 && PROTOCOL == 1);
+    laid_out(offset_of!(KernelNote, protocol) == 0 && offset_of!(KernelNote, machine) == 4);
+    laid_out(offset_of!(KernelNote, personalities) == 8 && offset_of!(KernelNote, registers) == 72);
+    laid_out(offset_of!(RegisterValue, register) == 0 && offset_of!(RegisterValue, value) == 8);
 };
 
 record! {
@@ -112,8 +112,8 @@ impl ElfNote {
     }
 }
 const NOTE_LEN: u32 = 264;
-const _: () = assert!(size_of::<KernelNote>() == NOTE_LEN as usize);
-const _: () = assert!(size_of::<ElfNote>() == 20 + 264 && PROTOCOL == 1);
+const _: () = laid_out(size_of::<KernelNote>() == NOTE_LEN as usize);
+const _: () = laid_out(size_of::<ElfNote>() == 20 + 264 && PROTOCOL == 1);
 
 record! {
     /// A register's number means something only to a leaf and to the adapters for the same CPU.

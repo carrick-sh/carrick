@@ -191,7 +191,8 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
                     }
                     #[cfg(test)]
                     Stage::Granted(count, got) if wrong!(ObjectRunsTwice) => {
-                        // SAFETY: none. That's the mistake.
+                        #[expect(clippy::disallowed_methods, reason = "that's the mistake")]
+                        // SAFETY: none, for the same reason.
                         let copy = unsafe { ptr::read(&got) };
                         (Stage::Granted(count, got), None, Some(copy), false)
                     }

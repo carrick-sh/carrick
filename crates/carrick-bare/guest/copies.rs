@@ -84,7 +84,9 @@ pub fn stop_at_a_hole(cx: &mut Cx) {
                     } else {
                         old
                     };
-                    assert_eq!(to.read(), want, "{what:x?} byte {i:#x}");
+                    #[expect(clippy::disallowed_methods, reason = "one byte, which assembly wrote")]
+                    let is = to.read();
+                    assert_eq!(is, want, "{what:x?} byte {i:#x}");
                 }
             }
         }
