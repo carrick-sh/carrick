@@ -445,23 +445,31 @@ fn with_page<H: MayWaitForever, R>(&self, at: &mut At<'_, H>, me: &Current<'_, S
 
 ### 2.3 Descriptors, the null device, and a `poll` that only looks (A)
 
-*Files:* `carrick-guest-linux/src/{files,write}.rs`.
+*Files:* `carrick-guest-linux/src/{descriptors,files,write}.rs`. The plan with Linux's order of errors is in #4643.
 
 ```rust
 /// What a descriptor stands for. `dup` and `fork` share it, with its flags. When the last `Ref` goes, it is closed.
-pub(crate) struct OpenFile<S: Sys> { what: What<S>, flags: Locked<FileFlags, ObjectL, S> }
-pub(crate) enum What<S: Sys> { Null, Stream(Ref<Stream<S>>), ReadEnd(Ref<ReadEnd<S>>), WriteEnd(Ref<WriteEnd<S>>) }
+pub(crate) struct OpenFile<S: Sys> { what: What<S>, access: Access, flags: Locked<FileFlags, ObjectL, S> }
+pub(crate) enum What<S: Sys> { Null, Stream(Ref<Stream<S>>) }      // 2.5 adds `ReadEnd` and `WriteEnd`
 /// Close-on-exec belongs to the descriptor, and not to the file.
-pub(crate) struct Files<S: Sys> { open: Locked<Map<Fd, (Ref<OpenFile<S>>, CloseOnExec), S>, ObjectL, S> }
+pub(crate) struct Files<S: Sys> { table: Locked<Table<S>, ObjectL, S> }
 impl<S: Sys> Files<S> {
-    pub fn get(&self, at: &mut At<'_, Top>, fd: Fd) -> Result<Ref<OpenFile<S>>, Errno>;     // one look, and the number isn't used again
-    pub fn lowest_free(..);  pub fn put(..);  pub fn close(..);  pub fn copy_for_a_child(..) -> Result<Files<S>, NoMemory>;
+    pub fn get(&self, at, fd: Fd) -> Result<Ref<OpenFile<S>>, Errno>;                     // one look, and the number isn't used again
+    pub fn open(&self, at, file: Ref<OpenFile<S>>, numbers: Numbers, closes: CloseOnExec) -> Result<Fd, Errno>;  // the lowest free one of these
+    pub fn dup(&self, at, old: Fd, numbers: Numbers, closes: CloseOnExec) -> Result<Fd, Errno>;
+    pub fn dup_over(&self, at, old: Fd, new: Fd, below: Limit, closes: CloseOnExec) -> Result<Fd, Errno>;        // dup2 and dup3
+    pub fn close(&self, at, fd: Fd) -> Result<(), Errno>;
+    pub fn copy_for_a_child(&self, at: &mut At<'_, Top>) -> Result<Files<S>, NoMemory>;   // F4, before the commit. To give it up, drop it
+    pub fn close_for_exec<H: Level>(&self, at: &mut At<'_, H>);                           // F5, after the commit. It can't fail
+    pub fn close_all<H: Level>(&self, at: &mut At<'_, H>);                                // F4, for a last thread. It can't fail
 }
 ```
 
+**Each change is one hold of the lock, and its memory is there before.** The first plan had `lowest_free` and `put`, and between those two another CPU could take the same number. And `dup2` in two steps could make two crosswise calls swap their files, which Linux never did.
+
 *It has* `read`, `write`, `writev`, `close`, `dup`, `dup2`, `dup3`, `fcntl` (duplicate, descriptor flags, file flags), `fstat`, and `poll` and `ppoll`, which look once. A `poll` with a time to wait that finds nothing is an unwritten case until slice 5. Descriptor 0 is the null device (D7). What `fstat` says about it is in 2.0's table *(record)*.
 
-*Tests:* `a_descriptor_outlives_its_number`, `the_lowest_free_number`, `a_copy_shares_the_flags`, `close_on_exec_belongs_to_the_number`, `no_memory_for_a_descriptor`. *Planted:* `DupCopiesTheFlags`, `NumberFromTheTop`, `CloseLeavesTheFile`.
+*Tests:* `a_descriptor_outlives_its_number`, `the_lowest_free_number`, `a_file_over_another_number`, `a_copy_shares_the_flags`, `close_on_exec_belongs_to_the_number`, `an_exec_closes_only_what_asked`, `no_memory_for_a_descriptor`. Where two CPUs meet: `two_never_get_one_number`, `a_close_beside_a_dup`, `two_that_dup_crosswise`, `a_copy_is_of_one_moment`, `two_cpus_with_one_table`. *Planted:* `NumberFromTheTop`, `NumberBeforeItsRoom`, `CloseLeavesTheFile`, `DupOverInTwoSteps`, `NoRoomClosesTheOld`, `DupKeepsCloseOnExec`, `CopyForgetsTheNewest`, `ExecClosesNothing`. The first plan's `DupCopiesTheFlags` doesn't build, because nobody can clone an `OpenFile`.
 
 *Yardstick:* `fcntlstdio`. *Done when* it passes with 2.4, and our own `descriptors` before that.
 

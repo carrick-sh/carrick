@@ -8,6 +8,11 @@
 #![warn(unreachable_pub)]
 #![deny(clippy::todo)]
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the calls that use it come next: #4643")
+)]
+mod descriptors;
 mod door;
 mod family;
 mod files;
