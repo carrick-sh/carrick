@@ -1,0 +1,474 @@
+//! `carrick-mem` on the fake CPU: first the rows that real CPUs run too, from the same source, and then what
+//! only a fake one can force.
+#[path = "../kernel/cx.rs"]
+mod cx;
+#[path = "../kernel/memory_tests.rs"]
+mod memory_tests;
+
+use carrick_arch::{Arch, KernelStack, PAGE};
+use carrick_bare::Shared;
+use carrick_ladder::{
+    alone::{alone, stops},
+    fake_cpu::{Fake, FakeCpu, Refuse, Setup},
+    one_each::{OwnSeat, own_errands},
+};
+use carrick_mem::{Array, Bytes, Counted, Map, Memory, NoMemory, Pool, Pooled, Ref, Sys, Vacant};
+use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
+use carrick_wire::Count;
+use cx::Cx;
+use memory_tests::{free_frames, out};
+use std::{
+    array,
+    collections::BTreeSet,
+    sync::{
+        LazyLock,
+        atomic::{
+            AtomicU32,
+            Ordering::{Relaxed, SeqCst},
+        },
+    },
+};
+
+fn memory() -> &'static Memory<Fake> {
+    Fake::memory()
+}
+/// Every CPU does `test` once.
+fn on(cpus: u32, ram: u64, rounds: u32, test: impl Fn(&mut Cx) + Sync) {
+    static SHARED: LazyLock<Shared> = LazyLock::new(|| Shared {
+        test: AtomicU32::new(0),
+        rounds: AtomicU32::new(0),
+        out: Default::default(),
+        done: array::from_fn(|_| 0.into()),
+        words_len: AtomicU32::new(0),
+        words: array::from_fn(|_| 0.into()),
+    });
+    SHARED.rounds.store(rounds, Relaxed);
+    let setup = Setup {
+        cpus,
+        ram,
+        drain: own_errands,
+    };
+    let free = setup.free();
+    Fake::run(setup, |cpu, _, _| {
+        let word = Box::leak(Box::new(Word::new(OwnSeat::default())));
+        // SAFETY: this thread's own, which nobody else has. It uses neither the token nor the word that it
+        // was given.
+        let (at, me) = unsafe { (At::enter(), Current::new(word)) };
+        let mut cx = Cx::new(at, me, cpu, cpus, &SHARED, free.clone());
+        cx.meet();
+        test(&mut cx);
+    });
+    for cpu in 0..cpus as usize {
+        let done = SHARED.done[cpu].load(Relaxed);
+        assert!(done >= rounds, "CPU {cpu} did {done} rounds of {rounds}");
+    }
+}
+
+/// The rows of `kernel/memory.rs` that need no space.
+mod rows {
+    use super::*;
+
+    const RAM: u64 = 64 << 20;
+    fn row(cx: &mut Cx, name: &str) {
+        assert!(memory_tests::row(cx, name), "{name} isn't in that file");
+        memory_tests::check(cx)
+    }
+    macro_rules! rows { ($($name:ident: $rounds:expr;)*) => { $(
+        #[test]
+        fn $name() {
+            alone(concat!("rows::", stringify!($name)), || {
+                on(2, RAM, $rounds, |cx| row(cx, stringify!($name)))
+            })
+        }
+    )* } }
+    rows! {
+        freed_frames_are_never_read: 5_000;
+        a_frame_that_claims_to_be_free: 50;
+        stacks_are_reused: 500;
+        neighbouring_frames_or_no_memory: 300;
+        the_last_ref_ends_at_a_drain_point: 1_000;
+        collections_keep_what_they_hold: 3;
+    }
+    /// Those that the allocator must stop.
+    macro_rules! controls { ($($name:ident: $why:expr;)*) => { $(
+        #[test]
+        fn $name() {
+            stops(concat!("rows::", stringify!($name)), $why, || {
+                on(1, RAM, 1, |cx| row(cx, stringify!($name)))
+            })
+        }
+    )* } }
+    const WRITTEN: &str = "wrote to memory after it was given back";
+    controls! {
+        control_written_after_it_was_freed: WRITTEN;
+        control_link_written_after_it_was_freed: WRITTEN;
+        control_piece_written_after_it_was_freed: WRITTEN;
+        control_frame_given_back_twice: "came back that wasn't out";
+    }
+}
+
+const SMALL: u64 = 4 << 20;
+/// One CPU does `test` once.
+fn once(ram: u64, test: impl Fn(&mut Cx) + Sync) {
+    on(1, ram, 0, test)
+}
+fn finding(cx: &mut Cx) -> Result<(), &'static str> {
+    cx.drain();
+    memory().check(&mut cx.at.lend())
+}
+
+struct Shelf {
+    ended: u32,
+}
+impl Law for Shelf {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+static SHELF: LazyLock<Locked<Shelf, ObjectL, Fake>> =
+    LazyLock::new(|| Locked::new(Shelf { ended: 0 }));
+/// It has something of each kind.
+struct Whole {
+    _frame: Counted<Fake>,
+    _bytes: Bytes<Fake>,
+    _child: Option<Ref<Whole>>,
+}
+impl Pooled for Whole {
+    fn last(&mut self, _: &mut At<'_, Drain>) {
+        ENDED.fetch_add(1, SeqCst);
+    }
+}
+static ENDED: AtomicU32 = AtomicU32::new(0);
+static POOL: LazyLock<Pool<Whole>> = LazyLock::new(Pool::new::<Fake>);
+
+/// What a kernel does with memory. Each makes something, checks it and lets go of it, or it says that there
+/// is no memory, and leaves nothing behind.
+type Make = fn(&mut At<'_, Top>) -> Result<(), NoMemory>;
+const MAKERS: [(&str, Make); 5] = [
+    ("objects", |at| {
+        let whole = |at: &mut At<'_, Top>, child| {
+            let whole = Whole {
+                _frame: memory().frames.take(at)?,
+                _bytes: Bytes::new(at, &[7; 300])?,
+                _child: child,
+            };
+            Ref::new(at, &POOL, whole)
+        };
+        let child = whole(at, None)?;
+        whole(at, Some(child)).map(drop)
+    }),
+    ("an array that grows", |at| {
+        let mut array = Array::<u64, Fake>::new();
+        for n in 0..3_000 {
+            if array.push(n).is_err() {
+                let more = array.reserve(at, 1);
+                assert!(array.iter().copied().eq(0..n), "it keeps what it has");
+                more?;
+                array.push(n).expect("`reserve` made room")
+            }
+        }
+        Ok(())
+    }),
+    ("a map", |at| {
+        let mut map = Map::<u64, [u64; 20], Fake>::new();
+        (0..40).try_for_each(|key| {
+            let room = Vacant::new(at)?;
+            map.insert(room, key * 7 % 40, [key; 20]);
+            Ok(())
+        })
+    }),
+    ("a stack", |at| {
+        let stack = memory().stacks.take(at)?;
+        memory().stacks.give(&mut at.lend(), stack);
+        Ok(())
+    }),
+    ("neighbouring frames", |at| {
+        Bytes::<Fake>::new(at, &[1; 5 * PAGE]).map(drop)
+    }),
+];
+/// Nobody has anything now.
+fn nothing_is_out(cx: &mut Cx, after: &str) {
+    assert_eq!(finding(cx), Ok(()), "{after}");
+    let left = [
+        out(Count::FrameOut, Count::FrameBack),
+        out(Count::ObjectMade, Count::ObjectEnded),
+        out(Count::StackOut, Count::StackBack),
+    ];
+    assert_eq!(left, [0; 3], "something stayed behind after {after}");
+}
+
+/// Each allocation is refused once, alone, and once with all that come after it. At first the heap is empty,
+/// so a small thing needs a frame. Later everything has been there before, and then not even a frame may be
+/// missing.
+#[test]
+fn memory_runs_out_at_each_allocation() {
+    alone("memory_runs_out_at_each_allocation", || {
+        once(SMALL, |cx| {
+            for (what, make) in MAKERS {
+                let mut places = [0u32; 2];
+                for (round, places) in places.iter_mut().enumerate() {
+                    let before = (round == 1).then(|| free_frames(cx));
+                    for kind in [Refuse::Only, Refuse::From] {
+                        for n in 0.. {
+                            let refuse = kind(n);
+                            let (made, refused) = refuse.during(|| make(&mut cx.at));
+                            nothing_is_out(cx, &format!("{what}, {refuse:?}"));
+                            if !refused {
+                                assert_eq!(made, Ok(()), "{what}, and nothing was refused");
+                                break;
+                            }
+                            assert_eq!(made, Err(NoMemory), "{what}, {refuse:?}");
+                            *places = (n + 1).max(*places);
+                        }
+                    }
+                    if let Some(before) = before {
+                        assert_eq!(free_frames(cx), before, "{what}: frames got lost");
+                    }
+                }
+                let [cold, warm] = places;
+                println!("{what}: {cold} allocations, and {warm} once it has all been there");
+                assert!(warm > 0, "{what} takes no memory");
+            }
+        })
+    })
+}
+
+/// There are frames enough, and every place for a stack has one.
+#[test]
+fn no_place_for_a_stack_is_no_memory() {
+    alone("no_place_for_a_stack_is_no_memory", || {
+        once(32 << 20, |cx| {
+            let mut all = Array::<KernelStack, Fake>::new();
+            all.reserve(&mut cx.at, FakeCpu::STACKS).expect("room");
+            for _ in 0..FakeCpu::STACKS {
+                let stack = memory().stacks.take(&mut cx.at);
+                all.push(stack.expect("a place")).expect("room")
+            }
+            let before = free_frames(cx);
+            assert!(
+                before > 100,
+                "only {before} frames are left, so that proves nothing"
+            );
+            for _ in 0..3 {
+                assert!(
+                    memory().stacks.take(&mut cx.at).is_err(),
+                    "there is no place"
+                );
+                assert_eq!(free_frames(cx), before, "frames got lost");
+            }
+            let one = all.pop().expect("a stack");
+            let place = one.lowest();
+            memory().stacks.give(&mut cx.at.lend(), one);
+            let again = memory()
+                .stacks
+                .take(&mut cx.at)
+                .expect("the one that came back");
+            assert_eq!(again.lowest(), place);
+            all.push(again).expect("room");
+            while let Some(stack) = all.pop() {
+                memory().stacks.give(&mut cx.at.lend(), stack)
+            }
+            drop(all);
+            nothing_is_out(cx, "every stack")
+        })
+    })
+}
+
+/// As if a thread had been so deep.
+fn use_stack(stack: &KernelStack, bytes: usize) {
+    for i in (KernelStack::LEN - bytes..KernelStack::LEN).step_by(8) {
+        // SAFETY: the test has the stack, and nothing runs on it.
+        unsafe { stack.lowest().add(i).cast::<u64>().write(0) }
+    }
+}
+const DEEP: Result<(), &str> = Err("STACK: a thread used more than 12 KiB of its stack");
+/// The mark stays, whoever has the stack next.
+#[test]
+fn a_deep_stack_is_named() {
+    alone("a_deep_stack_is_named", || {
+        once(SMALL, |cx| {
+            let take = |cx: &mut Cx| memory().stacks.take(&mut cx.at).expect("a stack");
+            let stacks = [take(cx), take(cx), take(cx)];
+            stacks.iter().for_each(|stack| use_stack(stack, 12 << 10));
+            for stack in stacks {
+                memory().stacks.give(&mut cx.at.lend(), stack)
+            }
+            assert_eq!(finding(cx), Ok(()), "12 KiB are allowed");
+            let stack = take(cx);
+            use_stack(&stack, (12 << 10) + 8);
+            memory().stacks.give(&mut cx.at.lend(), stack);
+            assert_eq!(finding(cx), DEEP, "nobody noticed");
+        })
+    })
+}
+#[test]
+fn a_stack_in_use_is_measured_too() {
+    alone("a_stack_in_use_is_measured_too", || {
+        once(SMALL, |cx| {
+            let stacks: [_; 3] = array::from_fn(|_| memory().stacks.take(&mut cx.at));
+            let stacks = stacks.map(|stack| stack.expect("a stack"));
+            assert_eq!(finding(cx), Ok(()));
+            // Even the last one that was made, and only at its very end.
+            let lowest = stacks[2].lowest().cast::<u64>();
+            // SAFETY: as in `use_stack`.
+            unsafe { lowest.write(0) };
+            assert_eq!(finding(cx), DEEP, "nobody noticed");
+        })
+    })
+}
+
+/// Somebody writes to what is free, and nobody allocates afterwards. So only the check can find it.
+#[test]
+fn a_heap_that_doesnt_add_up_is_named() {
+    const WRITTEN: Result<(), &str> = Err("PAGE: somebody wrote to memory after it was given back");
+    alone("a_heap_that_doesnt_add_up_is_named", || {
+        once(SMALL, |cx| {
+            // A piece of each size but the largest, and a frame.
+            let mut places: Vec<*mut u64> = (6..12)
+                .map(|n| {
+                    let piece = Bytes::<Fake>::new(&mut cx.at, &vec![1; 1 << n]).expect("room");
+                    piece.as_ptr().cast::<u64>().cast_mut()
+                })
+                .collect();
+            let frame = memory().frames.take(&mut cx.at).expect("a frame");
+            places.push(FakeCpu::window(frame.frame()).cast().as_ptr());
+            drop(frame);
+            assert_eq!(finding(cx), Ok(()));
+            for place in places {
+                // Each word of its link: the next one, the one before, and the seal.
+                for word in 0..3 {
+                    // SAFETY: none. That's the mistake. It is undone at once.
+                    unsafe {
+                        let word = place.add(word);
+                        *word ^= 64;
+                        assert_eq!(finding(cx), WRITTEN, "nobody noticed");
+                        *word ^= 64;
+                    }
+                    assert_eq!(finding(cx), Ok(()));
+                }
+            }
+        })
+    })
+}
+
+/// Its end needs the lock that it is dropped under.
+#[test]
+fn a_ref_dropped_under_a_lock() {
+    struct Late;
+    impl Pooled for Late {
+        fn last(&mut self, at: &mut At<'_, Drain>) {
+            ENDED.fetch_add(1, SeqCst);
+            assert_eq!(IN_THE_LOCK.load(SeqCst), 0, "it ended under the lock");
+            SHELF.with(at, |shelf, _| shelf.ended += 1)
+        }
+    }
+    static IN_THE_LOCK: AtomicU32 = AtomicU32::new(0);
+    static LATE: LazyLock<Pool<Late>> = LazyLock::new(Pool::new::<Fake>);
+    alone("a_ref_dropped_under_a_lock", || {
+        once(SMALL, |cx| {
+            let late = Ref::new(&mut cx.at, &LATE, Late).expect("room");
+            SHELF.with(&mut cx.at, |_, _| {
+                IN_THE_LOCK.store(1, SeqCst);
+                drop(late);
+                IN_THE_LOCK.store(0, SeqCst);
+            });
+            assert_eq!(
+                (ENDED.load(SeqCst), LATE.live()),
+                (0, 1),
+                "it ended too early"
+            );
+            cx.drain();
+            let ended = SHELF.with(&mut cx.at, |shelf, _| shelf.ended);
+            assert_eq!((ended, LATE.live()), (1, 0));
+            nothing_is_out(cx, "it")
+        })
+    })
+}
+
+/// Every order in which seven keys can come, and seven ways in which they go. After each step the map has
+/// just what it should, and knows every key's neighbours.
+#[test]
+fn a_map_keeps_its_order() {
+    const KEYS: usize = 7;
+    /// Each order of the numbers below `KEYS`.
+    fn orders(done: &mut Vec<usize>, each: &mut impl FnMut(&[usize])) {
+        if done.len() == KEYS {
+            return each(done);
+        }
+        for key in 0..KEYS {
+            if !done.contains(&key) {
+                done.push(key);
+                orders(done, each);
+                done.pop();
+            }
+        }
+    }
+    fn agree(map: &Map<usize, usize, Fake>, there: &BTreeSet<usize>) {
+        for key in 0..KEYS {
+            let below = there.range(..=key).next_back().map(|k| (*k, k * 3));
+            let above = there.range(key..).next().map(|k| (*k, k * 3));
+            let near = [map.up_to(&key), map.starting_at(&key)].map(|e| e.map(|(k, v)| (*k, *v)));
+            let value = there.contains(&key).then_some(key * 3);
+            let right = near == [below, above] && map.get(&key).copied() == value;
+            assert!(right, "a map isn't what it should be");
+        }
+    }
+    alone("a_map_keeps_its_order", || {
+        once(SMALL, |cx| {
+            let mut n = 0;
+            orders(&mut Vec::new(), &mut |order| {
+                n += 1;
+                let (mut map, mut there) = (Map::new(), BTreeSet::new());
+                for &key in order {
+                    let room = Vacant::new(&mut cx.at).expect("room");
+                    assert_eq!(map.insert(room, key, key * 3), None);
+                    there.insert(key);
+                    agree(&map, &there);
+                }
+                // Another way for each of them.
+                for i in 0..KEYS {
+                    let key = (order[0] + i * (1 + n % (KEYS - 1))) % KEYS;
+                    assert_eq!(map.remove(&key), Some(key * 3));
+                    there.remove(&key);
+                    agree(&map, &there);
+                }
+                drop(map);
+                cx.drain();
+            });
+            nothing_is_out(cx, "all orders")
+        })
+    })
+}
+
+/// Whatever is done once more costs nothing more.
+#[test]
+fn as_many_frames_after_2n_rounds() {
+    const N: u32 = 200;
+    alone("as_many_frames_after_2n_rounds", || {
+        on(2, 16 << 20, 2 * N, |cx| {
+            let mut after_n = 0;
+            for round in 1..=2 * N {
+                for (what, make) in MAKERS {
+                    make(&mut cx.at).unwrap_or_else(|_| panic!("no room for {what}"));
+                    if cx.below(2) == 0 {
+                        cx.drain()
+                    }
+                }
+                cx.round_done();
+                if round % N > 0 {
+                    continue;
+                }
+                cx.drain();
+                cx.meet();
+                if cx.cpu.0 == 0 {
+                    nothing_is_out(cx, "so many rounds");
+                    let free = free_frames(cx);
+                    if round == N {
+                        after_n = free
+                    } else {
+                        assert_eq!(free, after_n, "memory got lost")
+                    }
+                }
+                cx.meet()
+            }
+        })
+    })
+}

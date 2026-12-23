@@ -26,6 +26,7 @@ use carrick_sync::{At, Current, Top, Word};
 use carrick_wire::{MAX_CPUS, wrong};
 use std::{
     cell::Cell,
+    ops::Range,
     panic, process,
     ptr::NonNull,
     sync::{
@@ -45,6 +46,12 @@ pub struct Setup {
     pub ram: u64,
     /// What a CPU does at a drain point.
     pub drain: Errands,
+}
+impl Setup {
+    /// What the kernel gets: all but the last frames, so that the end isn't a round number.
+    pub fn free(&self) -> Range<Gpa> {
+        RAM_BASE..Gpa(RAM_BASE.0 + self.ram - 212 * PAGE as u64)
+    }
 }
 
 pub struct Machine {
@@ -300,13 +307,13 @@ impl Fake {
         cpu: impl Fn(CpuId, &mut At<'_, Top>, &Current<'_, Fake>) + Sync,
     ) -> &'static Machine {
         let machine = Machine::new(&setup);
-        let end = Gpa(RAM_BASE.0 + setup.ram);
         let body = Lent::new(&cpu);
         for id in (0..setup.cpus).map(CpuId) {
+            let free = setup.free();
             let run = move || {
                 HERE.set(Some(id));
                 // SAFETY: the first thing that each CPU does, and nobody has used the RAM.
-                let mut at = unsafe { Fake::enter(id, RAM_BASE..end, setup.drain) };
+                let mut at = unsafe { Fake::enter(id, free, setup.drain) };
                 let word = Word::new(OwnSeat::default());
                 // SAFETY: it's this thread's, which never ends.
                 let me = unsafe { Current::new(&word) };
@@ -332,6 +339,39 @@ impl Fake {
         #[cfg(carrick_planted)]
         machine.returned.store(true, SeqCst);
         machine
+    }
+}
+
+/// Which of a thread's next allocations have to fail.
+#[derive(Clone, Copy, Debug)]
+pub enum Refuse {
+    /// Only this one, counted from 0. So whoever tries again gets it.
+    Only(u32),
+    /// This one and all after it, as when memory has really run out.
+    From(u32),
+}
+std::thread_local! {
+    /// And how many it has asked for since.
+    static REFUSE: Cell<Option<(Refuse, u32)>> = const { Cell::new(None) };
+}
+impl Refuse {
+    /// Does `f` on this thread, and says too whether it came to an allocation that was refused.
+    pub fn during<R>(self, f: impl FnOnce() -> R) -> (R, bool) {
+        REFUSE.set(Some((self, 0)));
+        let done = f();
+        let asked = REFUSE.take().map_or(0, |(_, asked)| asked);
+        let (Refuse::Only(first) | Refuse::From(first)) = self;
+        (done, asked > first)
+    }
+}
+pub(crate) fn may_allocate() -> bool {
+    let Some((refuse, n)) = REFUSE.get() else {
+        return true;
+    };
+    REFUSE.set(Some((refuse, n + 1)));
+    match refuse {
+        Refuse::Only(which) => n != which,
+        Refuse::From(first) => n < first,
     }
 }
 

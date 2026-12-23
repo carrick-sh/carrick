@@ -110,6 +110,10 @@ impl Sys for OneEach {
     fn count(what: Count) {
         here().counts[what as usize].fetch_add(1, Relaxed);
     }
+    #[cfg(not(target_os = "none"))]
+    fn may_allocate() -> bool {
+        crate::fake_cpu::may_allocate()
+    }
 }
 // SAFETY: each lock is a real spinlock, and a thread never leaves its CPU.
 unsafe impl Platform for OneEach {
