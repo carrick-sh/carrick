@@ -1,4 +1,7 @@
 //! AArch64 ordinary-syscall register-preservation witness for the HVF mailbox.
+//!
+//! It calls `getppid`. For its record in `native/` the program is process 1, which has
+//! no parent. So the answer is 0, and `return_positive=false` is right.
 
 core::arch::global_asm!(
     r#"

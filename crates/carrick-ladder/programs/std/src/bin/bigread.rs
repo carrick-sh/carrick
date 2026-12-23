@@ -3,17 +3,18 @@
 //! net.rs:2323, proc.rs:1488, fs.rs:3148). A single read with a huge count
 //! makes carrick attempt a terabyte-scale host allocation; the allocator's
 //! failure path is handle_alloc_error -> abort(), tearing down the whole
-//! runtime. Linux caps the transfer at MAX_RW_COUNT and returns a short count.
+//! runtime. Linux never makes such an allocation. It has two right answers: see
+//! `read_huge_from_pipe`.
 //!
 //! Crash-class: the read runs in a forked child so the parent can observe how
-//! the child terminated (clean short read vs killed). The pipe has 4 bytes, so
-//! Linux returns 4 regardless of the absurd count.
+//! the child terminated (clean short read vs killed).
 
 use conformance_probes::{errno, reap, report};
 
-// Returns (rc, errno). Linux EFAULTs (the 1<<46 count overflows the user
-// address-space range that read's access_ok checks); fixed carrick short-reads
-// the 4 available bytes. The INVARIANT is that the runtime SURVIVES either way —
+// Returns (rc, errno). Linux says EFAULT if the buffer with all of its 1<<46 bytes
+// would go past the last address that a program can have. Where a program has more
+// addresses it doesn't, and the answer is the 4 bytes that are in the pipe. That
+// is our reading of read(2): we have seen only EFAULT.
 // pre-fix carrick aborted on the eager vec![0u8; 1<<46].
 unsafe fn read_huge_from_pipe() -> (i64, i32) {
     let mut fds = [0i32; 2];
@@ -35,9 +36,8 @@ fn main() {
         let pid = libc::fork();
         if pid == 0 {
             let (r, e) = read_huge_from_pipe();
-            // A short read (>=0) or EFAULT both mean the runtime handled it
-            // without aborting. pre-fix carrick is killed before reaching here.
-            let handled = r >= 0 || e == libc::EFAULT;
+            // pre-fix carrick is killed before reaching here.
+            let handled = r == 4 || (r == -1 && e == libc::EFAULT);
             libc::_exit(if handled { 0 } else { 2 });
         }
         let (_, status) = reap(pid);

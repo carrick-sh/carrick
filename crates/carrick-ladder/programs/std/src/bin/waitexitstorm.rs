@@ -31,12 +31,13 @@ fn main() {
 
             let mut status = 0i32;
             let ret = libc::waitpid(pid, &mut status, 0);
-            if ret != pid {
+            if ret != pid || status != 0 {
                 report!(
                     reaped_ok = false,
                     iter = i,
                     expected = pid,
                     ret = ret,
+                    status = status,
                     err = errno(),
                 );
                 return;

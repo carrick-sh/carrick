@@ -1,7 +1,8 @@
 //! Verifies the committed ladder programs against their source and real Linux output.
 
 use carrick_ladder::native::{
-    NativeRecord, RecordError, RecordStatus, compare_run, parse_and_verify_program, sha256_hex,
+    NativeRecord, RecordError, RecordStatus, compare_run, first_diff_line,
+    parse_and_verify_program, sha256_hex,
 };
 use std::collections::BTreeMap;
 
@@ -147,6 +148,22 @@ fn every_record_is_for_the_program_beside_it() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+/// A program that drops out of the lists leaves its record behind, and nobody would run it any more.
+#[test]
+fn every_record_has_its_case() {
+    use carrick_ladder::{native::record_path, programs::TargetArch};
+    use std::{collections::BTreeSet, fs};
+    for arch in TargetArch::ALL {
+        let ours: BTreeSet<_> = recorded(arch)
+            .map(|case| record_path(case.name, arch))
+            .collect();
+        let folder = record_path("any", arch);
+        let files = fs::read_dir(folder.parent().expect("a folder")).expect("the records");
+        let files: BTreeSet<_> = files.map(|file| file.expect("a file").path()).collect();
+        let lonely: Vec<_> = files.difference(&ours).collect();
+        assert!(lonely.is_empty(), "no list has a case for {lonely:?}");
+    }
 }
 /// Linux says the same on both CPUs, but for these two. `O_LARGEFILE` has another number on each, and only arm64
 /// looks away from an address's top byte.
@@ -511,6 +528,19 @@ fn a_record_for_another_program_is_refused() {
     };
     assert!(compare_run(&record, "7.0.0-1020-azure", &run).is_ok());
 
+    // Another answer is refused, and the error names its line.
+    let long = "one\ntwo\nthree\n";
+    let more = RunDigest::of(RecordStatus::Exited(7), long.as_bytes(), b"");
+    let less = NativeRecord {
+        stdout_bytes: 12,
+        stdout_sha256: sha256_hex(b"one\n2\nthree\n"),
+        stdout: Some("one\n2\nthree\n".to_owned()),
+        ..record.clone()
+    };
+    let why = compare_run(&less, "6.8.0", &more).expect_err("its second line is another");
+    let why = format!("{why:?}");
+    assert!(why.contains("stdout: line 2: want"), "{why}");
+
     // Inline text that disagrees with its own digest is refused on load.
     let mut bad_text = record.clone();
     bad_text.stdout = Some("tampered".to_owned());
@@ -647,21 +677,6 @@ fn expected_x86_limits(five_level: bool) -> String {
         out.push_str(&format!("{name} {want}\n"));
     }
     out
-}
-
-fn first_diff_line(got: &str, want: &str) -> String {
-    let got_lines: Vec<&str> = got.lines().collect();
-    let want_lines: Vec<&str> = want.lines().collect();
-    for (idx, (g, w)) in got_lines.iter().zip(want_lines.iter()).enumerate() {
-        if g != w {
-            return format!("line {}: want {w:?}, got {g:?}", idx + 1);
-        }
-    }
-    format!(
-        "line count differed: want {} lines, got {}",
-        want_lines.len(),
-        got_lines.len()
-    )
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

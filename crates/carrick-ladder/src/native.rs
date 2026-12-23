@@ -268,39 +268,62 @@ pub fn compare_run(
     if carrick_wire::wrong!(OnlyTheEndIsCompared) {
         return Ok(());
     }
-    if record.stdout_bytes != run.stdout_bytes || record.stdout_sha256 != run.stdout_sha256 {
-        return Err(RecordError::OutputMismatch {
-            detail: format!(
-                "stdout expected {} bytes ({}), got {} bytes ({})",
-                record.stdout_bytes, record.stdout_sha256, run.stdout_bytes, run.stdout_sha256
-            ),
-        });
+    let of = |bytes, sha256, text| Output {
+        bytes,
+        sha256,
+        text,
+    };
+    same_output(
+        "stdout",
+        of(record.stdout_bytes, &record.stdout_sha256, &record.stdout),
+        of(run.stdout_bytes, &run.stdout_sha256, &run.stdout),
+    )?;
+    same_output(
+        "stderr",
+        of(record.stderr_bytes, &record.stderr_sha256, &record.stderr),
+        of(run.stderr_bytes, &run.stderr_sha256, &run.stderr),
+    )
+}
+
+/// Where two texts differ first.
+pub fn first_diff_line(got: &str, want: &str) -> String {
+    let got_lines: Vec<&str> = got.lines().collect();
+    let want_lines: Vec<&str> = want.lines().collect();
+    for (idx, (g, w)) in got_lines.iter().zip(want_lines.iter()).enumerate() {
+        if g != w {
+            return format!("line {}: want {w:?}, got {g:?}", idx + 1);
+        }
     }
-    if record.stdout.is_some() && record.stdout != run.stdout {
-        return Err(RecordError::OutputMismatch {
-            detail: format!(
-                "stdout text expected {:?}, got {:?}",
-                record.stdout, run.stdout
-            ),
-        });
+    format!(
+        "line count differed: want {} lines, got {}",
+        want_lines.len(),
+        got_lines.len()
+    )
+}
+
+/// What a program wrote to one stream. It has the text only if that is short.
+struct Output<'a> {
+    bytes: u64,
+    sha256: &'a str,
+    text: &'a Option<String>,
+}
+
+/// An error names the first line that differs, if both texts are here.
+fn same_output(stream: &str, want: Output, got: Output) -> Result<(), RecordError> {
+    let same = want.bytes == got.bytes && want.sha256 == got.sha256;
+    if same && (want.text.is_none() || want.text == got.text) {
+        return Ok(());
     }
-    if record.stderr_bytes != run.stderr_bytes || record.stderr_sha256 != run.stderr_sha256 {
-        return Err(RecordError::OutputMismatch {
-            detail: format!(
-                "stderr expected {} bytes ({}), got {} bytes ({})",
-                record.stderr_bytes, record.stderr_sha256, run.stderr_bytes, run.stderr_sha256
-            ),
-        });
-    }
-    if record.stderr.is_some() && record.stderr != run.stderr {
-        return Err(RecordError::OutputMismatch {
-            detail: format!(
-                "stderr text expected {:?}, got {:?}",
-                record.stderr, run.stderr
-            ),
-        });
-    }
-    Ok(())
+    let line = match (want.text, got.text) {
+        (Some(want), Some(got)) => first_diff_line(got, want),
+        _ => "too long to have its text here".to_owned(),
+    };
+    Err(RecordError::OutputMismatch {
+        detail: format!(
+            "{stream}: {line}; want {} bytes ({}), got {} bytes ({})",
+            want.bytes, want.sha256, got.bytes, got.sha256
+        ),
+    })
 }
 
 /// Every limit that Docker can set, so that none depends on the machine. `as` it can't, and there is none.

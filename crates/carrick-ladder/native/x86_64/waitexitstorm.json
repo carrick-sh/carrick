@@ -1,7 +1,7 @@
 {
   "program": "waitexitstorm",
   "arch": "x86_64",
-  "program_sha256": "ed4d0b8c0556b0c13462f930e85e1ec1fc7a6c6de71bd8eeba64c571bca104c2",
+  "program_sha256": "518e67aa003aff444df270bee2bf9eba2414a98ca14c89b7e0e86c2c7384b43e",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

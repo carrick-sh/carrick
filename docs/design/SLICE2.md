@@ -137,7 +137,7 @@ DOOR says that an unwritten *call* answers ENOSYS and is counted. In this slice 
 | `fstat` of descriptor 0 | A device for characters, 1:3, mode 666, one link, size 0, blocks of 4096, and root owns it. Its flags are O_LARGEFILE, which has another number on each CPU | `null` |
 | Process 1 and signals from inside | SIGKILL, SIGTERM, its own SIGPIPE and SIGABRT do nothing. A fault of its own ends it with SIGSEGV | `kills` and its cases |
 | Process 1 ends | The run ends with its code, and its children go too | `init` |
-| Where numbers end | Every number is below 4,194,304 on both machines. After the last one, x86-64 goes on at 300. I asked that by hand, in a namespace of its own | `surroundings` |
+| Where numbers end | Every number is below 4,194,304 on both machines. That is a setting of the machine, `pid_max` in proc(5). After the last one, x86-64 goes on at 300. Nobody asked arm64 | `surroundings`. The 300 is in no record: I asked by hand, in a namespace of its own |
 | A writer blocked in a full pipe, as the last reader goes | It hears how much it has written, not EPIPE. SIGPIPE comes all the same | `pipes` |
 
 ### F0 The shared signatures (C)
@@ -527,7 +527,7 @@ pub(crate) struct WriteEnd<S: Sys>(Ref<Pipe<S>>);
 - **A fork looks for a signal to the whole group,** in the closure that `commit` runs first. F4 left it empty.
 - **A handler is remembered, and doesn't run until slice 5.** What then happens is section 4, item 8.
 - **Every wait of a Linux call accepts the alert.** One constant says so, and one function turns `Ended` into what the call does.
-- **Process 1** hears nothing from inside its container unless it has a handler, SIGKILL included (pid_namespaces(7)). That also goes for its own SIGPIPE, and for `abort` *(record)*. A fault of its own ends it *(record)*.
+- **Process 1** hears nothing from inside its container unless it has a handler, SIGKILL included (pid_namespaces(7)). That also goes for its own SIGPIPE, and for SIGABRT sent with `kill` or `tkill` *(record)*. A fault of its own ends it *(record)*. So a C library's `abort()` does end process 1: when the signal does nothing, it goes on to a fault. Every panic of the 36 programs ends that way.
 - **`kill` with every kind of target,** `tkill`, SIGPIPE for a pipe and for a stream, and a fault's own signal: SIGSEGV, SIGBUS, SIGILL, SIGFPE or SIGTRAP.
 
 *Tests:* `a_status_says_which_signal`, `a_signal_at_each_moment_of_a_read`, `a_blocked_signal_waits`, `a_signal_to_a_zombie_is_fine`, `a_signal_to_a_group_misses_no_child`, `process_1_hears_nothing`. *Planted:* `AWaitThatHearsNothing`, `UnblockDoesntLook`, `GroupMissesTheNewChild`, `ChildInheritsWhatWaits`.
@@ -590,7 +590,8 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 | `ctrel0`, `forkfpregs` | They built only for arm64 | `forkfpregs` asks on both. `ctrel0` is about arm64's own registers and stays |
 | `syscallregpreserve`, `mailboxregs`, `nativex18` | On x86-64 they printed "not applicable" and proved nothing | They are for arm64 only, and there is no x86-64 build |
 | `forkaltstack` | It repeated `wait4` for as long as that failed. With a wrong `wait4` it would hang, and not fail | It asks once, and says how the child ended. So do `forkhighva` and `forkfpregs`, which did the same |
-| `forkcow` | It never checked that the child had ended well | It says so |
+| `forkcow`, `waitexitstorm` | They never checked that a child had ended well | They do |
+| `bigread` | It took any answer of `read` but an error, so also 0 bytes | It takes the two that Linux can give: the 4 bytes that are there, or EFAULT |
 
 ## 4. What must be decided or measured first
 
@@ -695,7 +696,7 @@ All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL
 5. **`families` as a model.** I haven't checked how many orders three processes have, or whether that ends within a pull request's time limit.
 6. **Memory in `exitfork`.** The parent never waits, so many children can be alive at once. I estimate some 200 KiB for each at 64 MiB *(inferred)*. With 1 GiB that should do. If not, `fork` answers ENOMEM and the program tries again.
 7. **#4466 is still being corrected.** Its pull request's text still says 25 programs for slice 2, and its page says 36. I used the page.
-8. **What Linux does with process 1** had the most open points: its own SIGPIPE, `abort`, a fault, and whether Docker waits for its children. 2.0's table has the answers.
+8. **What Linux does with process 1** had the most open points: its own SIGPIPE, SIGABRT, a fault, and whether Docker waits for its children. 2.0's table has the answers.
 9. **I read slice 1's open branches, not what will land.** 1.1e has no branch yet, and F0, F2 and 2.1 all rest on it.
 
 ## 7. The end of slice 2

@@ -8,7 +8,8 @@
 //!
 //! pid_namespaces(7) says that process 1 gets only signals that it has a handler for, from inside its namespace. That goes for
 //! SIGKILL too. With an argument, process 1 does to itself what that page doesn't speak of: `sigpipe` writes to a pipe that nobody
-//! reads, `abort` sends itself SIGABRT, and `fault` reads where nothing is.
+//! reads, `abort` sends itself SIGABRT, and `fault` reads where nothing is. A C library's `abort()` does more: when the signal does
+//! nothing, it goes on to a fault, and that ends process 1.
 
 use core::{arch::asm, ffi::CStr, panic::PanicInfo};
 

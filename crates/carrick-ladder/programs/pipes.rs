@@ -3,6 +3,9 @@
 
 //! What a pipe does at its edges: pipe(7). It is full, and a writer waits. Four processes write at once, and no small write is torn. The
 //! data ends. The reader goes, before a write or while a writer waits.
+//!
+//! How much a pipe holds is Linux's default, 16 pages. Linux gives a user less who already has very many pipes and no privilege
+//! (pipe(7), `pipe-user-pages-soft`), and in a container root is such a user.
 
 use core::{arch::asm, panic::PanicInfo};
 
