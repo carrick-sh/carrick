@@ -4,6 +4,7 @@ use crate::{
     Alerts, At, Current, Drain, Ended, Level, Locked, MaySleep, MayWaitForever, Node, Observer,
     Platform, Spin, Ticks, TimerL, Top, Waits, Word, check,
     list::{Place, Queue, Who},
+    must, stop,
     word::{Source, say},
 };
 use core::{
@@ -280,7 +281,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             let Some(want) = pick(&want) else { continue };
             let Who::Thread(word, _) = who else {
                 // It would have to be withdrawn from a gate that it never joined.
-                panic!("an object can't be moved to another gate")
+                stop("an object can't be moved to another gate")
             };
             // SAFETY: we hold both locks. A place stays valid until its thread leaves, under the
             // lock of the gate that it calls home.
@@ -432,7 +433,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
             Alerts::NONE
         };
         let Ok(r) = self.wait_for(at, me, want, None, accept, |_, _| Ok::<_, Infallible>(()));
-        r.unwrap_or_else(|_| panic!("I8: a prompt wait ended without its result"))
+        must(r.ok(), "I8: a prompt wait ended without its result")
     }
 
     fn wait_for<H: MaySleep, E>(
@@ -771,7 +772,7 @@ fn end<P: Platform, R>(
         "I3: the result doesn't match the winner",
     );
     match won {
-        Source::Gate => Ok(got.expect("checked just now")),
+        Source::Gate => Ok(must(got, "checked just now")),
         Source::Clock => {
             check(deadline.is_some(), "I3: timed out without a deadline");
             Err(Ended::TimedOut)

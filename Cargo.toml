@@ -34,7 +34,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(carrick_planted)"] }
 todo = "warn"
 # `clippy.toml` lists the types. `scripts/lint.sh` turns it on for the crates that may not use them.
 disallowed_types = "allow"
-# Bytes.
+# Bytes. `clippy.toml` has the functions.
 indexing_slicing = "warn"
 # Numbers.
 cast_possible_truncation = "warn"

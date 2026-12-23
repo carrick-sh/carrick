@@ -29,7 +29,13 @@ const TESTS_MAY: &[&str] = &[
     "cast_sign_loss",
     "fn_params_excessive_bools",
 ];
-const GUEST_ONLY: &[&str] = &["large_stack_frames"];
+const GUEST_ONLY: &[&str] = &[
+    "panic",
+    "expect_used",
+    "unreachable",
+    "unimplemented",
+    "large_stack_frames",
+];
 const DOOR_ONLY: &[&str] = &["arithmetic_side_effects", "disallowed_types"];
 
 /// Where each crate is linted, and as whom. The columns are [`TARGETS`]. `t` has the rules for tests,
@@ -41,6 +47,7 @@ carrick-bare       T   T   T   t*  t*
 carrick-cpu-arm64  T   T   T   -   L
 carrick-cpu-model  TH  T   T   -   -
 carrick-cpu-x86    T   T   T   L   -
+carrick-elf        TH  T   T   G   G
 carrick-hvf        TH  TH  T   -   -
 carrick-kernel     TH  T   T   -   -
 carrick-kvm        TH  T   T   -   -

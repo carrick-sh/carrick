@@ -22,6 +22,10 @@ macro_rules! program {
             ".popsection",
         );
         $(#[$doc])*
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "only the assembler knows how long the program is"
+        )]
         pub fn $name() -> &'static [u8] {
             unsafe extern "C" {
                 #[link_name = concat!("program_", stringify!($name))]
