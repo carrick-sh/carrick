@@ -56,6 +56,9 @@ macro_rules! toy {
     };
 }
 
+#[path = "family_tests.rs"]
+mod family_tests;
+
 static RECORD: AtomicPtr<BootRecord> = AtomicPtr::new(null_mut());
 fn record() -> &'static BootRecord {
     // SAFETY: `kernel_main` stored it first of all, and nobody writes to it.
@@ -76,6 +79,7 @@ fn add(kinds: &mut Kinds<Machine>, at: &mut At<'_, Top>) -> Result<(), NoMemory>
     let bells = Machine::memory().keep(at, bells)?;
     BELLS.store(ptr::from_ref(bells).cast_mut(), Relaxed);
     kinds.add(at, Rows::new())?;
+    kinds.add(at, family_tests::Kin::new())?;
     kinds.add(at, Toy::new(passed))
 }
 /// Programs take turns through this, and the first thread too.
@@ -101,7 +105,7 @@ fn panic(info: &PanicInfo<'_>) -> ! {
 }
 #[used]
 #[unsafe(link_section = ".note.carrick")]
-static NOTE: ElfNote = note([ROW, TOY, NOBODY, NOBODY]);
+static NOTE: ElfNote = note([ROW, family_tests::KIN, TOY, NOBODY]);
 const ROW: PersonalityName = PersonalityName::of(b"row");
 const NOBODY: PersonalityName = PersonalityName::of(b"");
 
@@ -182,7 +186,10 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
         }
         "nobody_leaves_idle_during_the_check" => row.nobody_leaves_idle_during_the_check(),
         "a_late_nudge_waits_for_the_check" => row.a_late_nudge_waits_for_the_check(),
-        other => panic!("{other} isn't in this kernel file"),
+        other => assert!(
+            family_tests::row(&mut row, other),
+            "{other} isn't in this kernel file"
+        ),
     }
     OVER.store(true, Release);
 }

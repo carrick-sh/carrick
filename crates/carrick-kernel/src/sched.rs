@@ -546,8 +546,9 @@ impl Left {
     }
 }
 
-/// If others wait for a CPU, the running thread goes behind them. It must be on its way back to its program, so
-/// that whoever waits for something in the kernel never waits for a program too.
+/// If others wait for a CPU, the running thread goes behind them. It's on its way back to its program, or has nothing
+/// that others wait for (see [`Cx::give_way`](crate::Cx::give_way)). So whoever waits for something in the kernel
+/// never waits for a program too.
 ///
 /// There is one queue for all CPUs. So whoever this CPU has just made ready is in it, and if a CPU sleeps, that
 /// one has been woken for it. Then both look there, and each finds a thread.

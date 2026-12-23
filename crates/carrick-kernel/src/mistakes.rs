@@ -227,8 +227,23 @@ carrick_wire::mistakes! {
     KilledWriterKeepsTheRoom => ["carrick-ladder a_killed_writer_leaves_its_room"
         says "the child never got its turn"];
     /// A thread waits for a CPU, and the program that an interrupt has stopped goes on.
-    ProgramKeepsItsCpu => ["carrick-ladder a_command_gets_a_cpu"
-        says "the kernel sleeps, and wants no command"];
+    ProgramKeepsItsCpu => [
+        "carrick-ladder a_command_gets_a_cpu"
+            says "the kernel sleeps, and wants no command",
+        "carrick-ladder who_gives_way_goes_last"
+            says "they ran in this order"];
+    /// A long loop in the kernel never lets anybody else have its CPU.
+    LongLoopKeepsItsCpu => ["carrick-ladder a_long_loop_breathes"
+        says "nobody else has had this CPU"];
+    /// What it drops stays on this CPU's list until it's over.
+    LongLoopKeepsErrands => ["carrick-ladder a_long_loop_breathes"
+        says "what the loop has dropped is still there"];
+    /// It goes on although its program has been killed.
+    LongLoopIsDeaf => ["carrick-ladder a_long_loop_breathes"
+        says "the loop of a killed program goes on"];
+    /// A personality changes its program's thread pointer, and the CPU never hears of it.
+    ExtraIsOnlyLookedAt => ["carrick-ladder a_personality_changes_a_thread_pointer"
+        says "how the program with another thread pointer left"];
     /// An interrupt comes for a CPU, and a thread that didn't sleep after all goes on there. Nobody remembers the
     /// interrupt.
     WhoGoesOnForgetsTheOthers => ["carrick-ladder a_command_comes_as_a_wait_ends"

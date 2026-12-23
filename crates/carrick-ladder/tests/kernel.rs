@@ -114,6 +114,18 @@ fn a_deadline_passes_while_a_program_runs() {
     );
 }
 #[test]
+fn who_gives_way_goes_last() {
+    passes("who_gives_way_goes_last", 200);
+}
+#[test]
+fn a_long_loop_breathes() {
+    passes("a_long_loop_breathes", 200);
+}
+#[test]
+fn a_personality_changes_a_thread_pointer() {
+    passes("a_personality_changes_a_thread_pointer", 200);
+}
+#[test]
 fn a_kill_ends_a_program() {
     passes("a_kill_ends_a_program", 1_000);
 }
