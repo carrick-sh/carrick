@@ -395,6 +395,13 @@ pte_flip_1:
   je 1b
   finish
 
+# Waits until the other CPU has looked once more.
+.macro until_looked
+  mov CHECKS(%rdi), %ecx
+78: pause
+  cmp %ecx, CHECKS(%rdi)
+  je 78b
+.endm
 # GEN % 4 is 1 while the page is gone and flushed, and 3 while it is there.
 .globl unmap_0
 unmap_0:
@@ -408,17 +415,11 @@ unmap_0:
   kick_peer
   wait_ack
   incl GEN(%rdi)
-  mov $16, %ecx
-2: pause
-  dec %ecx
-  jnz 2b
+  until_looked
   incl GEN(%rdi)
   movq $D0 + 3, PTE_DATA
   incl GEN(%rdi)
-  mov $16, %ecx
-3: pause
-  dec %ecx
-  jnz 3b
+  until_looked
   next_round 1b
 .globl unmap_1
 unmap_1:
@@ -433,12 +434,14 @@ unmap_1:
   and $3, %r12d
   cmp $1, %r12d
   jne 3f
+  incl CHECKS(%rdi)
   test %r15d, %r15d             # it was gone, so the access had to fault
   jnz 4f
   lock incl FAIL_A(%rdi)
   jmp 4f
 3: cmp $3, %r12d
   jne 4f
+  incl CHECKS(%rdi)
   test %r15d, %r15d             # it was there, so the access had to work
   jz 4f
   lock incl FAIL_B(%rdi)

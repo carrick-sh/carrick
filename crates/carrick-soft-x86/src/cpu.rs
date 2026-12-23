@@ -1077,7 +1077,8 @@ impl SoftCpu {
             let mut too_early = true;
             if wrong!(CounterBeforeTheWalk) {
                 too_early = unchanged(&self.ctx);
-                carrick_soft::linger();
+                // Long enough for two stores to code, each of which waits as well.
+                (0..4).for_each(|_| carrick_soft::linger());
             }
             let mut found =
                 |page| crate::mmu::code_page_tlb_matches_running(&mut self.ctx, mem, page);

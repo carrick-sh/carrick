@@ -6,7 +6,7 @@ use std::mem::offset_of;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use carrick_wire::CpuId;
+use carrick_wire::{CpuId, wrong};
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
 use carrick_soft::arena::JitCodeBuffer;
@@ -1652,6 +1652,9 @@ extern "sysv64" fn softcpu_mem_slow_path(
         return match place {
             Place::Ram(at, code) => {
                 if let Some(frame) = code {
+                    if wrong!(CounterBeforeTheWalk) {
+                        carrick_soft::linger();
+                    }
                     ctx.changing = Some(ctx.seat.code().change([Some(frame), None]));
                 }
                 // SAFETY: the CPU has found it for this access, and stays in until translated code has done it.
