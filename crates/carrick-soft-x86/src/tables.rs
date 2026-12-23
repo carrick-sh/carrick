@@ -707,7 +707,7 @@ impl SoftWalker {
         self.walk_and_fill_inner(memory, tlb, root, va, access, mode, true)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "it came so: 1.7c")]
     fn walk_and_fill_inner<M: SoftMmuMemory>(
         &mut self,
         memory: &mut M,
@@ -863,7 +863,7 @@ impl SoftWalker {
     }
 
     /// Fast-path TLB probe followed by slow-path [`Self::walk_and_fill`] for a single-page access.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "it came so: 1.7c")]
     pub fn probe_or_walk_outcome<M: SoftMmuMemory>(
         &mut self,
         memory: &mut M,
@@ -885,7 +885,7 @@ impl SoftWalker {
     }
 
     /// Resolve a potentially page-crossing guest memory operand of length `1..=4096` bytes.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "it came so: 1.7c")]
     pub fn resolve_span<M: SoftMmuMemory>(
         &mut self,
         memory: &mut M,
@@ -962,7 +962,7 @@ impl SoftWalker {
 
     /// [`Self::probe_or_walk_outcome`] for a CPU that may be parked. It enters `memory`'s inventory for
     /// the lookup, and serves first what it owes. A foreign or terminal inventory refuses it.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "it came so: 1.7c")]
     pub fn probe_or_walk_seated<M: SoftMmuMemory>(
         &mut self,
         memory: &mut M,

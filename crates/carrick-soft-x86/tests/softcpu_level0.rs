@@ -1,7 +1,12 @@
 //! Comprehensive Level 0 test suite for `carrick-soft-x86`.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![expect(
+    clippy::disallowed_methods,
+    clippy::little_endian_bytes,
+    clippy::wildcard_enum_match_arm,
+    reason = "imported from main at 0dca8939e7: 1.7c"
+)]
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1339,6 +1344,7 @@ fn differential_property_tests_match_native_host_x86_64_cpu() {
         }
 
         let native_exec = native_jit.publish(&native_code).unwrap();
+        // SAFETY: `native_code` is such a function, and `native_jit` keeps it. It touches only the state.
         unsafe {
             let run_fn: unsafe extern "sysv64" fn(*mut NativeDiffState) =
                 std::mem::transmute(native_exec as usize);
@@ -1730,7 +1736,9 @@ fn legacy_save_image_matches_native_x87_formats() {
     let mut jit = JitCodeBuffer::new(4096).unwrap();
     let entry = jit.publish(&code).unwrap();
     let execute: unsafe extern "sysv64" fn(*mut NativeX87) =
+        // SAFETY: `code` is such a function, and `jit` keeps it.
         unsafe { std::mem::transmute(entry as usize) };
+    // SAFETY: it touches only `run`.
     unsafe {
         execute(&mut run);
     }
@@ -2843,6 +2851,7 @@ fn native_avx_oracle(bytes: &[u8], image: [u8; 832], memory: bool) -> AvxOracle 
     // native exceptions, and restores host xstate before returning to Rust.
     let execute: unsafe extern "sysv64" fn(*mut AvxOracle) =
         unsafe { std::mem::transmute(address as usize) };
+    // SAFETY: as above.
     unsafe {
         execute(&mut run);
     }
@@ -3724,6 +3733,7 @@ fn native_scalar_oracle(bytes: &[u8], xmm: u128, gprs: [u64; 3]) -> ScalarOracle
     // xstate, balances the stack and keeps RDI as the record pointer.
     let execute: unsafe extern "sysv64" fn(*mut ScalarOracle) =
         unsafe { std::mem::transmute(address as usize) };
+    // SAFETY: as above.
     unsafe { execute(&mut run) };
     run
 }
@@ -4720,6 +4730,7 @@ fn cmpxchg16b_locked_updates_are_atomic_against_native_peer() {
             while !stop_ref.load(std::sync::atomic::Ordering::Acquire)
                 && std::time::Instant::now() < deadline
             {
+                // SAFETY: as above.
                 unsafe {
                     let run: unsafe extern "sysv64" fn(usize, u64) = std::mem::transmute(entry);
                     run(ptr, 1024);
@@ -5307,7 +5318,7 @@ fn advertised_bit_allowlist_executes_through_step_block() {
                     ));
                     continue;
                 };
-                let (mut cpu, mut mem, va) = setup_snippet(&[*bytes, &[0xeb, 0]].concat());
+                let (mut cpu, mut mem, _) = setup_snippet(&[*bytes, &[0xeb, 0]].concat());
                 // Delegate to exactly the selected authority, without substituting
                 // host CPUID or silently dropping any advertised feature.
                 struct Snapshot(Vec<(u32, u32, carrick_soft_x86::CpuidRegs)>);
@@ -5435,21 +5446,6 @@ fn unchanged_loop_walks_once_at_three_scales() {
         );
     }
 }
-/// Timing fixture only: no structural assertions or native/Docker ratio claim.
-#[test]
-#[ignore = "run explicitly in release mode for paired base/candidate measurement"]
-fn translation_cache_loop_timing() {
-    let (mut cpu, mut mem, va) = setup_snippet(&[0x48, 0xff, 0xc0, 0xeb, 0xfb]);
-    let start = std::time::Instant::now();
-    for _ in 0..20_000 {
-        std::hint::black_box(cpu.step_block(&mut mem).unwrap());
-    }
-    let elapsed = start.elapsed();
-    assert_eq!(cpu.context().gpr[reg::RAX], 20_000);
-    assert_eq!(cpu.context().rip, va);
-    println!("loop_ns={}", elapsed.as_nanos());
-}
-
 #[test]
 fn unchanged_loop_translates_once_at_three_scales() {
     // `jmp $`, then a sixteen-instruction block on one page (#3644): the
@@ -5895,24 +5891,6 @@ fn setup_hot_set(count: usize) -> (SoftCpu, TestSoftMmuMemory, u64) {
         assert!(mem.write_direct(here, &code));
     }
     (cpu, mem, va)
-}
-
-#[test]
-#[ignore = "run explicitly in release mode for paired cache-thrash measurement"]
-fn translation_cache_hot_set_timing() {
-    let (mut cpu, mut mem, va) = setup_hot_set(201);
-    let start = std::time::Instant::now();
-    for index in 0..20_100 {
-        assert_eq!(
-            std::hint::black_box(cpu.step_block(&mut mem).unwrap()),
-            SoftCpuExit::Continue {
-                next_rip: va + ((index + 1) % 201) * 16
-            }
-        );
-    }
-    let elapsed = start.elapsed();
-    assert_eq!(cpu.context().rip, va);
-    println!("hot_set_ns={}", elapsed.as_nanos());
 }
 
 /// A language runtime's working set stays resident (#3863). One CPython
@@ -7222,7 +7200,7 @@ fn inline_push_pop_fault_before_moving_rsp_or_the_register() {
     assert_eq!(cpu.complex_step_count(), 0);
 }
 
-#[allow(deprecated)]
+#[expect(deprecated, reason = "assembly would do no more")]
 fn host_mxcsr() -> u32 {
     // SAFETY: SSE is mandatory on x86_64 and `_mm_getcsr` reads MXCSR directly.
     unsafe { core::arch::x86_64::_mm_getcsr() }
@@ -7277,7 +7255,7 @@ fn simd_block_switches_every_xmm_and_mxcsr_and_leaves_x87_alone() {
     let fcw_before = cpu.context().fxsave.0[..2].to_vec();
     // SAFETY: SSE is mandatory on x86_64; the value sets only DAZ over the
     // thread's own MXCSR, and the default is put back before any assertion.
-    #[allow(deprecated)]
+    #[expect(deprecated, reason = "assembly would do no more")]
     let (exit, host_after) = unsafe {
         core::arch::x86_64::_mm_setcsr(host_before);
         let exit = cpu.step_block(&mut mem);

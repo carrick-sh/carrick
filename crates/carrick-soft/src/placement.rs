@@ -510,8 +510,9 @@ mod tests {
             PlacementSegment::new(0x3000, 2 * PAGE_SIZE_4K, 0x30_0000),
         ];
         // SAFETY: overlapping segments are refused before construction.
+        let refused = unsafe { LinearPlacement::with_segments(&segments, MmioHoles::empty()) };
         assert_eq!(
-            unsafe { LinearPlacement::with_segments(&segments, MmioHoles::empty()) },
+            refused,
             Err(PlacementError::OverlappingSegment { gpa: 0x4000 })
         );
     }

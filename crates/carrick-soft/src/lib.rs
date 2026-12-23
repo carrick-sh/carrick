@@ -10,6 +10,19 @@
 //! The engines run on Linux, on the guest's own kind of CPU. Anywhere else this crate is empty.
 //!
 //! It came from the old carrick, `main` at 0dca8939e7.
+#![cfg_attr(
+    all(target_os = "linux", target_arch = "x86_64"),
+    expect(
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss,
+        clippy::fn_params_excessive_bools,
+        clippy::let_underscore_must_use,
+        clippy::disallowed_methods,
+        reason = "imported from main at 0dca8939e7: 1.7c"
+    )
+)]
 
 extern crate alloc;
 

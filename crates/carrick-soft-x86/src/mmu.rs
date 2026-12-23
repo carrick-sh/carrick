@@ -1,6 +1,6 @@
 //! Soft-MMU binding and frame-keyed code-page invalidation for `carrick-soft-x86`.
 //!
-//! `carrick-soft-x86` consumes [`carrick_soft::SoftMmuMemory`], [`carrick_soft::SoftWalker`],
+//! `carrick-soft-x86` consumes [`carrick_soft::SoftMmuMemory`], [`SoftWalker`],
 //! and [`carrick_soft::SoftTlb`] directly (one memory trait, one TLB, no test double in the lib).
 //!
 //! Host memory requires an explicit unsafe commitment, including through these re-exports.

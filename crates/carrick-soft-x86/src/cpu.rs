@@ -874,6 +874,7 @@ impl SoftCpu {
         mem: &mut M,
         fuel: u64,
     ) -> Result<SoftCpuExit, EmitError> {
+        // SAFETY: the caller's promise.
         unsafe { self.step_block_in_run_inner(mem, false, fuel) }
     }
 
@@ -887,6 +888,7 @@ impl SoftCpu {
         &mut self,
         mem: &mut M,
     ) -> Result<SoftCpuExit, EmitError> {
+        // SAFETY: the caller's promise.
         unsafe { self.step_block_in_run_inner(mem, true, 1) }
     }
 
@@ -2022,7 +2024,6 @@ fn emulate_legacy_x87<M: SoftMmuMemory>(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod cpuid_admission_tests {
     use super::*;
 

@@ -778,7 +778,7 @@ fn deliver_exception_with_escalation<M: SoftMmuMemory>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "it came so: 1.7c")]
 fn deliver_idt_vector<M: SoftMmuMemory>(
     ctx: &mut SoftCpuContext,
     mem: &mut M,

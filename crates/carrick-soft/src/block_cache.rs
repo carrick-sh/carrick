@@ -2070,6 +2070,10 @@ impl ChainFuel {
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "a test stops at anything else"
+    )]
     use super::*;
 
     enum TestTargetBrand {}

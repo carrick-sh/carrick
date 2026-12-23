@@ -1,6 +1,5 @@
 //! VM-free witnesses for the softmmu physical-retirement venue
 //! (`softmmu.x86.physical-retirement`, #681 slice 2, #607).
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
 use crate::domains::{Access, CpuAccessMode, FrameGpa, GuestVa, OwnerGeneration};
@@ -1391,6 +1390,7 @@ fn code_epoch_bumps_on_write_clear_and_extent_removal() {
     let mut table = ExtentTable::new();
     let domain = table.domain_handle();
     let mut tlb = SoftTlb::new();
+    // SAFETY: `tlb` and `seat` stay paired for this test.
     let seat = unsafe { table.register_vcpu_unguarded(&mut tlb) }.unwrap();
     assert!(domain.is_member(&seat));
     let frame = AuthenticatedGpa::from_authenticated_raw(0x5000);

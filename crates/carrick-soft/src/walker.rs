@@ -1148,7 +1148,7 @@ pub enum HostWriteError {
     GenerationExhausted,
 }
 
-/// Trait representing the guest-physical memory and extent inventory seen by [`SoftWalker`].
+/// Trait representing the guest-physical memory and extent inventory seen by `SoftWalker`.
 ///
 /// # Safety
 ///
@@ -1323,7 +1323,7 @@ pub type LeafResolution<W> = Result<
 /// `root`'s generation-authenticated descriptor words, screen the output
 /// against the placement's MMIO holes, authenticate the leaf's whole span
 /// against the extent inventory and convert the authenticated frame to its
-/// host page. Each ISA binding (x86 [`SoftWalker::walk_and_fill`], the
+/// host page. Each ISA binding (x86 `SoftWalker::walk_and_fill`, the
 /// AArch64 soft CPU) calls this with its own walker and context, by static
 /// dispatch.
 pub fn resolve_leaf<W: Stage1Walker, M: SoftMmuMemory>(
@@ -1373,7 +1373,6 @@ pub fn resolve_leaf<W: Stage1Walker, M: SoftMmuMemory>(
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
     #[test]

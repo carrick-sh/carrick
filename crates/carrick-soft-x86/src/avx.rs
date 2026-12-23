@@ -901,7 +901,6 @@ fn step_gather(ctx: &mut SoftCpuContext, insn: &Instruction, ip: u64) -> Result<
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 

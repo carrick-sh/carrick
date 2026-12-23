@@ -1,7 +1,11 @@
 //! VM-free SDM privileged-instruction and CPL0 `SoftMachine` boot witnesses (`carrick-sh/carrick#668`).
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![expect(
+    clippy::disallowed_methods,
+    clippy::little_endian_bytes,
+    reason = "imported from main at 0dca8939e7: 1.7c"
+)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

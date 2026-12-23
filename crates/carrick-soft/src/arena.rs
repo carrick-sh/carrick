@@ -70,7 +70,7 @@ pub enum ArenaError {
     /// this host, or it is out of memory or address space).
     Allocate,
     /// The bytes could not be written, or this host has no instruction
-    /// publication ([`PublishError::UnsupportedHost`]).
+    /// publication (`PublishError::UnsupportedHost`).
     Publish,
 }
 
@@ -489,7 +489,10 @@ mod backing {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    #![expect(
+        clippy::little_endian_bytes,
+        reason = "machine code, as the assembler writes it"
+    )]
     use super::*;
 
     /// A host function returning `value`: the arena's blocks are run, not
@@ -533,10 +536,8 @@ mod tests {
                 // SAFETY: an all-zero `stat` is a valid value to overwrite.
                 let mut stat: libc::stat = unsafe { std::mem::zeroed() };
                 // SAFETY: a live descriptor and a writable `stat`.
-                assert_eq!(
-                    unsafe { libc::fstat(region.backing.as_raw_fd(), &mut stat) },
-                    0
-                );
+                let said = unsafe { libc::fstat(region.backing.as_raw_fd(), &mut stat) };
+                assert_eq!(said, 0);
                 stat.st_ino
             })
             .collect()

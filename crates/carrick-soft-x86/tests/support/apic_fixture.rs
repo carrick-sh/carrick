@@ -280,6 +280,7 @@ pub(super) fn run_two_vcpu_fixture_on_softmachine() -> TwoVcpuFixtureOutcome {
     }
     // SAFETY: allocation retained until both joins below.
     let shared_mem0 = unsafe { SharedTwoVcpuSoftMemory::new(base, Arc::clone(&backing)) };
+    // SAFETY: as above.
     let shared_mem1 = unsafe { SharedTwoVcpuSoftMemory::new(base, Arc::clone(&backing)) };
     let cluster = Arc::new(ApicCluster::new());
 

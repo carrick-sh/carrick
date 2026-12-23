@@ -1,7 +1,12 @@
 //! VM-free 64-bit IDT exception delivery tests (`#669`, slice 1).
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![expect(
+    clippy::disallowed_methods,
+    clippy::little_endian_bytes,
+    clippy::wildcard_enum_match_arm,
+    reason = "imported from main at 0dca8939e7: 1.7c"
+)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -402,7 +407,7 @@ impl IdtTestRig {
         leaf & PTE_ADDR_MASK
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "it came so: 1.7c")]
     fn set_gate(&mut self, vec: u8, handler_va: u64, cs: u16, ist: u8, typ: u8, dpl: u8, p: bool) {
         let gate = encode_idt_gate(handler_va, cs, ist, typ, dpl, p);
         self.machine

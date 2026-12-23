@@ -2,7 +2,12 @@
 //! `IA32_TSC_DEADLINE` timer, and two-vCPU wake/IPI equivalence tests (`carrick-sh/carrick#670`).
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![expect(
+    clippy::disallowed_methods,
+    clippy::little_endian_bytes,
+    clippy::wildcard_enum_match_arm,
+    reason = "imported from main at 0dca8939e7: 1.7c"
+)]
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -69,7 +74,7 @@ impl Perms {
 }
 
 enum Backing {
-    Vec(#[allow(dead_code)] Vec<std::sync::atomic::AtomicU64>),
+    Vec(#[expect(dead_code, reason = "it owns the memory")] Vec<std::sync::atomic::AtomicU64>),
     Mmap { ptr: *mut libc::c_void, len: usize },
 }
 
@@ -1466,6 +1471,7 @@ struct CountingExtentsMemory {
     extents_reads: std::sync::atomic::AtomicU64,
 }
 
+// SAFETY: all of it is `inner`'s.
 unsafe impl SoftMmuMemory for CountingExtentsMemory {
     fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R {
         self.inner.with_placement(f)
@@ -1562,7 +1568,7 @@ fn hotpath_integer_block_skips_simd_while_sse_block_preserves_xmm() {
 }
 
 /// The calling thread's host MXCSR.
-#[allow(deprecated)]
+#[expect(deprecated, reason = "assembly would do no more")]
 fn host_mxcsr() -> u32 {
     // SAFETY: SSE is mandatory on x86_64 and `_mm_getcsr` reads MXCSR directly.
     unsafe { core::arch::x86_64::_mm_getcsr() }
@@ -1580,7 +1586,7 @@ impl HostMxcsr {
     /// Control bits only: the six sticky exception flags are not compared.
     const CONTROL: u32 = 0xffc0;
 
-    #[allow(deprecated)]
+    #[expect(deprecated, reason = "assembly would do no more")]
     fn set(value: u32) -> Self {
         // SAFETY: every value used here masks all SSE exceptions; the test
         // body between `set` and drop performs no host float arithmetic.
@@ -1590,7 +1596,7 @@ impl HostMxcsr {
 }
 
 impl Drop for HostMxcsr {
-    #[allow(deprecated)]
+    #[expect(deprecated, reason = "assembly would do no more")]
     fn drop(&mut self) {
         // SAFETY: restores the ABI default control word.
         unsafe { core::arch::x86_64::_mm_setcsr(Self::DEFAULT) };
@@ -3115,75 +3121,6 @@ fn timer_poll_publishes_to_a_clock_that_cannot_count_unpublished_blocks() {
         1,
         "the timer did not fire at its tenth block: the poll read a clock that \
          had not been given the vCPU's blocks"
-    );
-}
-
-/// #3703 measurement: blocks per second on one shared block-floor clock.
-/// `CARRICK_BLOCK_CLOCK_BENCH="<vcpus> <millis> [<launch budget>]"`; every vCPU spins one-jump
-/// blocks with a TSC-deadline timer armed far out, as the production tick is.
-#[test]
-#[ignore = "measurement: prints blocks per second"]
-fn block_clock_throughput_report() {
-    let spec = std::env::var("CARRICK_BLOCK_CLOCK_BENCH").unwrap_or_else(|_| "1 1000".into());
-    let mut parts = spec.split_whitespace().map(|p| p.parse::<u64>().unwrap());
-    let (vcpus, millis) = (parts.next().unwrap(), parts.next().unwrap());
-    // Blocks per launch: the production quantum unless a third field says
-    // otherwise (1 is the unchained launch a step observer gets).
-    let budget = parts.next().unwrap_or(CHAIN_QUANTUM);
-    // Keep the historical 100 ns floor so throughput remains comparable with
-    // the #3703 measurements; production now uses one tick per block.
-    let clock = Arc::new(carrick_soft_x86::MonotonicTscClock::with_block_floor(
-        0, 200,
-    ));
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let start = Arc::new(std::sync::Barrier::new(usize::try_from(vcpus).unwrap() + 1));
-    let handles: Vec<_> = (0..vcpus)
-        .map(|id| {
-            let (clock, stop, start) = (Arc::clone(&clock), Arc::clone(&stop), Arc::clone(&start));
-            thread::spawn(move || {
-                let (mut machine, _, _) =
-                    setup_apic_machine(u8::try_from(id).unwrap(), &[0xeb, 0xfe]);
-                machine.set_shared_block_tsc_clock(clock);
-                let ctx = machine.context_mut();
-                ctx.lapic_mmio_write(LAPIC_SVR_OFFSET, &0x1ffu32.to_le_bytes());
-                ctx.lapic_mmio_write(
-                    LAPIC_LVT_TIMER_OFFSET,
-                    &(LAPIC_LVT_TIMER_MODE_TSC_DEADLINE | 0xef).to_le_bytes(),
-                );
-                let caps = carrick_soft_x86::MsrCapabilities::from_cpuid(
-                    &GuestCpuidView::default().with_tsc_hz(2_000_000_000),
-                );
-                ctx.write_msr(MSR_IA32_TSC_DEADLINE, u64::MAX / 2, caps)
-                    .unwrap();
-                let mut session = machine.running();
-                start.wait();
-                let mut blocks = 0u64;
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    let mut left = 1024u64;
-                    while left != 0 {
-                        let launch = session
-                            .run_chain(budget.min(left), &|| false, |_, _| {})
-                            .unwrap();
-                        assert_eq!(launch.exit, None);
-                        left -= launch.blocks;
-                    }
-                    blocks += 1024;
-                }
-                blocks
-            })
-        })
-        .collect();
-    start.wait();
-    let began = std::time::Instant::now();
-    thread::sleep(Duration::from_millis(millis));
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let per_vcpu: Vec<u64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    let secs = began.elapsed().as_secs_f64();
-    let total: u64 = per_vcpu.iter().sum();
-    println!(
-        "block-clock-bench vcpus={vcpus} budget={budget} blocks_per_sec_per_vcpu={:.0} ns_per_block={:.1} total_blocks={total}",
-        total as f64 / secs / vcpus as f64,
-        secs * 1e9 * vcpus as f64 / total as f64,
     );
 }
 

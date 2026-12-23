@@ -46,8 +46,8 @@ impl JitCodeBuffer {
         let cap = capacity.max(4096).checked_add(4095)? & !4095;
         let prot = libc::PROT_READ | libc::PROT_WRITE;
         let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
-        // SAFETY: anonymous private host allocation for translated block bytes only.
         let calls = sys::Counter::default();
+        // SAFETY: anonymous private host allocation for translated block bytes only.
         let ptr = unsafe { sys::mmap(&calls, cap, prot, flags, -1) }?;
         Some(Self {
             ptr,
@@ -73,7 +73,7 @@ impl JitCodeBuffer {
     /// The owner must ensure no previously published code is executing while
     /// this exclusive publication changes the mapping back to RW. Returns
     /// `None` on a host without instruction publication
-    /// ([`PublishError::UnsupportedHost`]): no address is ever handed out for
+    /// (`PublishError::UnsupportedHost`): no address is ever handed out for
     /// bytes this host has not made visible to instruction fetch.
     pub fn publish(&mut self, bytes: &[u8]) -> Option<u64> {
         if bytes.is_empty() || bytes.len() > self.capacity {
@@ -99,6 +99,8 @@ impl JitCodeBuffer {
         }
         // SAFETY: `self.cursor + bytes.len() <= self.capacity`.
         let dst = unsafe { self.ptr.as_ptr().add(self.cursor) };
+        // SAFETY: as above, and the mapping is writable now. `bytes` isn't in it, because nobody has a
+        // reference into it.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
         publish_instructions(dst, bytes.len()).ok()?;
         if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
@@ -132,7 +134,6 @@ impl Drop for JitCodeBuffer {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
     /// The publication cfg witness, Linux side: both Linux hosts this crate

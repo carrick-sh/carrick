@@ -1,6 +1,11 @@
 //! x86-64-v3 instruction witnesses through the production block entry (#1439).
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![expect(
+    clippy::disallowed_methods,
+    clippy::little_endian_bytes,
+    clippy::wildcard_enum_match_arm,
+    reason = "imported from main at 0dca8939e7: 1.7c"
+)]
 use carrick_soft_x86::{
     ExtentRecord, ExtentTable, FrameGpa, LinearPlacement, MmioHoles, OwnerGeneration, RootGpa,
     SoftCpu, SoftCpuExit, SoftMmuMemory, reg,

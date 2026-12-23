@@ -1187,29 +1187,6 @@ impl SoftTlb {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn fill_plane(
-        &mut self,
-        access: Access,
-        va: GuestVa,
-        mode: CpuAccessMode,
-        host_page: HostVa,
-    ) -> SoftTlbEntry {
-        self.fill_plane_with_leaf_info(access, va, mode, host_page, PAGE_SIZE_4K, false)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn fill_plane_with_leaf_size(
-        &mut self,
-        access: Access,
-        va: GuestVa,
-        mode: CpuAccessMode,
-        host_page: HostVa,
-        leaf_size_bytes: u64,
-    ) -> SoftTlbEntry {
-        self.fill_plane_with_leaf_info(access, va, mode, host_page, leaf_size_bytes, false)
-    }
-
     pub fn fill_plane_with_leaf_info(
         &mut self,
         access: Access,
@@ -1686,7 +1663,6 @@ impl Default for SoftTlb {
 
 #[cfg(test)]
 mod layout_pin_tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
     /// Mode bits of `SoftTlb::mode_tag_bits`, indexed by

@@ -7,6 +7,18 @@
 //!
 //! It came from the old carrick, `main` at 0dca8939e7. On any other machine this crate is empty.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![expect(
+    clippy::indexing_slicing,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::little_endian_bytes,
+    clippy::disallowed_methods,
+    clippy::wildcard_enum_match_arm,
+    clippy::fn_params_excessive_bools,
+    clippy::let_underscore_must_use,
+    reason = "imported from main at 0dca8939e7: 1.7c"
+)]
 
 pub mod apic;
 mod avx;

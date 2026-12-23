@@ -5,7 +5,7 @@
 //! Native publication exists on x86_64 and on Linux arm64 only. macOS arm64
 //! needs MAP_JIT and `pthread_jit_write_protect_np` rather than raw cache
 //! maintenance on an ordinary mapping; that path belongs to the HVF lane, so
-//! every host other than those two gets [`PublishError::UnsupportedHost`].
+//! every host other than those two gets `PublishError::UnsupportedHost`.
 
 /// Why written bytes could not be made visible to instruction fetch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

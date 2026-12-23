@@ -67,6 +67,7 @@ unsafe fn mem_op_for_mem<M: SoftMmuMemory>(ctx: &mut SoftCpuContext, op: ActiveM
     let Some(mem_ptr) = ctx.active_mem_ptr else {
         return;
     };
+    // SAFETY: `execute` has put an `M` there, borrows it alone, and takes the pointer back before it ends.
     let mem = unsafe { mem_ptr.cast::<M>().as_mut() };
     match op {
         ActiveMemOp::CodePageWrite(frame) => {
@@ -94,6 +95,7 @@ unsafe fn translate_for_mem<M: SoftMmuMemory>(
         }
     }
     let mem_ptr = ctx.active_mem_ptr.ok_or(SoftPageFault::new(va, 0))?;
+    // SAFETY: `execute` has put an `M` there, borrows it alone, and takes the pointer back before it ends.
     let mem = unsafe { mem_ptr.cast::<M>().as_mut() };
     let (target, code_frame) = crate::mmu::translate_target_va_with_code_frame(ctx, mem, va, kind)?;
     if let Some(frame) = code_frame {
@@ -3268,7 +3270,6 @@ fn gw_restore_guest(code: &mut Vec<u8>) {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -3348,7 +3349,9 @@ mod tests {
         let mut wrapper_jit = JitCodeBuffer::new(4096).unwrap();
         let entry = wrapper_jit.publish(&wrapper).unwrap();
         let run: unsafe extern "sysv64" fn(*mut SoftCpuContext, *mut u8) -> u64 =
+            // SAFETY: `wrapper` is such a function, and `wrapper_jit` keeps it.
             unsafe { std::mem::transmute(entry as usize) };
+        // SAFETY: the context enters `code`, which leaves at once. `snapshots` has the 16 bytes.
         let flags = unsafe { run(&mut ctx, snapshots.as_mut_ptr()) };
         assert_eq!(
             &snapshots[..6],

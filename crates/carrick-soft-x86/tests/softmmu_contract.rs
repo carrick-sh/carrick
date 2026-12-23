@@ -1,7 +1,11 @@
 //! The walk through the guest's page tables, the cache of its results, and who may use them.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![expect(
+    clippy::disallowed_methods,
+    clippy::wildcard_enum_match_arm,
+    reason = "imported from main at 0dca8939e7: 1.7c"
+)]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
@@ -187,7 +191,7 @@ impl VecGuestMemory {
     fn map_4k_flags_a(&self, root: RootGpa, va: GuestVa, f0: u64, f1: u64, f2: u64, leaf: u64) {
         self.map_4k_chain(root, va, PDPT_A_GPA, PD_A_GPA, PT_A_GPA, f0, f1, f2, leaf);
     }
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "it came so: 1.7c")]
     fn map_4k_chain(
         &self,
         root: RootGpa,
@@ -208,8 +212,6 @@ impl VecGuestMemory {
     }
 }
 
-// SAFETY: Owns the full aligned, initialized backing via Arc; it never resizes
-// or relocates, and clones share only AtomicU64 descriptor accesses.
 impl VecGuestMemory {
     fn extents(&self) -> &ExtentTable {
         &self.extents
@@ -219,6 +221,8 @@ impl VecGuestMemory {
     }
 }
 
+// SAFETY: Owns the full aligned, initialized backing via Arc; it never resizes
+// or relocates, and clones share only AtomicU64 descriptor accesses.
 unsafe impl SoftMmuMemory for VecGuestMemory {
     fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R {
         f(&self.placement)
@@ -394,10 +398,8 @@ fn linear_placement_enforces_alignment_bounds_and_mmio_holes() -> Result<(), Pla
         span_bytes: 0,
     };
     // SAFETY: a zero span is rejected before a placement is constructed.
-    assert_eq!(
-        unsafe { LinearPlacement::with_x86_defaults(base_k, 0) },
-        Err(err_zero)
-    );
+    let refused = unsafe { LinearPlacement::with_x86_defaults(base_k, 0) };
+    assert_eq!(refused, Err(err_zero));
     let err_hole = PlacementError::UnalignedHole {
         base_gpa: 0x1001,
         size_bytes: PAGE_SIZE_4K,
@@ -522,14 +524,16 @@ fn segmented_placement_maps_each_slot_and_refuses_gaps_and_boundaries() -> Resul
         PlacementSegment::new(PAGE_SIZE_4K, PAGE_SIZE_4K, high_host),
     ];
     // SAFETY: overlapping segments are refused before construction.
+    let refused = unsafe { LinearPlacement::with_segments(&overlapping, MmioHoles::empty()) };
     assert_eq!(
-        unsafe { LinearPlacement::with_segments(&overlapping, MmioHoles::empty()) },
+        refused,
         Err(PlacementError::OverlappingSegment { gpa: PAGE_SIZE_4K })
     );
     let unaligned = [PlacementSegment::new(0x800, PAGE_SIZE_4K, low_host)];
     // SAFETY: an unaligned segment is refused before construction.
+    let refused = unsafe { LinearPlacement::with_segments(&unaligned, MmioHoles::empty()) };
     assert!(matches!(
-        unsafe { LinearPlacement::with_segments(&unaligned, MmioHoles::empty()) },
+        refused,
         Err(PlacementError::UnalignedPlacement { .. })
     ));
     drop((low, high));
