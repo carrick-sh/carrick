@@ -32,6 +32,14 @@ impl Cx {
     pub fn bump_done(&self) {
         self.shared.done[self.cpu.0 as usize].fetch_add(1, Release);
     }
+    /// For a CPU without rounds of its own: it's still there in the first CPU's round. It writes only when
+    /// that is a new one, because all CPUs share the line.
+    pub fn follow_first(&self) {
+        let now = self.shared.done[0].load(Relaxed);
+        if self.shared.done[self.cpu.0 as usize].load(Relaxed) != now {
+            self.record_done(now);
+        }
+    }
     /// Does nothing for a while, up to `most` turns of a loop.
     pub fn spin(&mut self, most: u64) {
         for _ in 0..self.chance.below(most) {

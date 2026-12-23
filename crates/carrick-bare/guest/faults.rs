@@ -46,7 +46,8 @@ fn hear_an_interrupt() {
 /// their faults before anyone may take the lock, so the first flush always finds all others there.
 ///
 /// A hypervisor hides that deadlock: once it takes a waiting CPU off its core, nobody waits for its
-/// answer. Then every round only takes long. So each CPU also sees for itself that interrupts reach it.
+/// answer. Then every round only takes long. So each CPU also sees for itself that interrupts reach it, and
+/// flushes until somebody has answered. That takes a host that runs two of our CPUs at once.
 pub fn path_answers_a_flush(cx: &mut Cx) {
     assert!(cx.cpus >= 2, "nobody else is there to answer");
     if cx.cpu == FIRST {
@@ -77,8 +78,9 @@ pub fn path_answers_a_flush(cx: &mut Cx) {
     let shared = entry.load(Acquire);
     let copy = new_frame();
     let own = Pte::encode(Entry::Page(copy, RW));
-    // The caller has the lock.
+    // The caller has the lock, so nobody else flushes. Says whether anybody answered.
     let replace = |new: u64| {
+        let before = programs::skipped_parked();
         entry.store(Pte::encode(Entry::Absent), SeqCst);
         let range = VaRange {
             start: user(at),
@@ -86,6 +88,7 @@ pub fn path_answers_a_flush(cx: &mut Cx) {
         };
         A::flush(space.root(), range).wait();
         entry.store(new, Release);
+        programs::skipped_parked() - before < u64::from(cx.cpus) - 1
     };
     for round in 1..=u64::from(cx.rounds()) {
         let mut regs = Regs::start(user(CODE), user(SP));
@@ -103,7 +106,7 @@ pub fn path_answers_a_flush(cx: &mut Cx) {
                     }
                     lock();
                     first_word(copy).store(BEFORE, Relaxed);
-                    replace(own);
+                    while !replace(own) {}
                     unlock();
                     repaired = true;
                 }
