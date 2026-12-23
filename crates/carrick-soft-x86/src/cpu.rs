@@ -1884,6 +1884,14 @@ fn emulate_xstate<M: SoftMmuMemory>(
     Ok(())
 }
 
+/// The state gets a new top of the stack, from the upper byte of a status word. The registers themselves stay where they
+/// are, but the image counts them from the top on.
+fn turn_x87_registers(state: &mut crate::context::FxsaveArea, status: u8) {
+    let top = |status: u8| usize::from(status >> 3 & 7);
+    let by = (top(status) + 8 - top(state.0[3])) % 8;
+    state.0[32..160].rotate_left(by * 16);
+}
+
 // SDM Vol. 1 ch. 8: environment restores derive ES/B from exception
 // flags and masks, rather than trusting those summary bits in the image.
 fn normalize_x87_exception_summary(state: &mut crate::context::FxsaveArea) {
@@ -2011,10 +2019,10 @@ fn emulate_legacy_x87<M: SoftMmuMemory>(
         }
         write_guest_bytes(ctx, mem, ea, &image[..size]).map_err(fault)?;
         if full {
-            // FNSAVE initializes x87 only; SSE state is unaffected.
+            // FNSAVE initializes x87 only; SSE state is unaffected. The registers are empty now, but keep their bits.
             let initial = crate::context::FxsaveArea::default();
+            turn_x87_registers(&mut ctx.fxsave, initial.0[3]);
             ctx.fxsave.0[..24].copy_from_slice(&initial.0[..24]);
-            ctx.fxsave.0[32..160].copy_from_slice(&initial.0[32..160]);
             ctx.x87_code_selector = 0;
             ctx.x87_data_selector = 0;
         } else {
@@ -2027,7 +2035,10 @@ fn emulate_legacy_x87<M: SoftMmuMemory>(
     } else {
         read_guest_bytes(ctx, mem, ea, &mut image[..size], SoftAccessKind::Read).map_err(fault)?;
         let mut restored = ctx.fxsave.clone();
-        restored.0[..2].copy_from_slice(&image[cw..cw + 2]);
+        // In the control word, bit 6 is always 1. Bit 7 and the last three are always 0.
+        restored.0[0] = image[cw] & 0x7f | 0x40;
+        restored.0[1] = image[cw + 1] & 0x1f;
+        turn_x87_registers(&mut restored, image[sw + 1]);
         restored.0[2..4].copy_from_slice(&image[sw..sw + 2]);
         normalize_x87_exception_summary(&mut restored);
         let tags = u16::from_le_bytes([image[tag], image[tag + 1]]);

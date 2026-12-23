@@ -603,6 +603,8 @@ pub(crate) fn supported_body(insn: &Instruction) -> bool {
         return true;
     }
     if insn.mnemonic() == Mnemonic::Cmpsd && !insn.is_string_instruction() { return false; }
+    // With `66`, `ENTER` saves 16 bits. Intel's manual then sets all of RBP, and AMD's only its lower 16 bits.
+    if insn.code() == Code::Enterw_imm16_imm8 { return false; }
     // `0F 18` to `0F 1F` are reserved for hints, and do nothing where nobody knows the hint. `0F 0D` is `PREFETCHW`'s.
     if insn.mnemonic() == Mnemonic::Reservednop {
         return !matches!(insn.code(),

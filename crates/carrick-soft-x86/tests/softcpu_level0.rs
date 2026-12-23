@@ -5196,11 +5196,11 @@ const LACKING_MMX: &str = "
     Psignb_mm_mmm64 Psignw_mm_mmm64 Psignd_mm_mmm64 Pmulhrsw_mm_mmm64 Pabsb_mm_mmm64 Pabsw_mm_mmm64 Pabsd_mm_mmm64
     Palignr_mm_mmm64_imm8
 ";
-/// String I/O, far calls and returns, everything with FS and GS, `PREFETCHW`'s neighbours, and four leftovers of the
+/// String I/O, far calls and returns, `ENTER` with 16 bits, everything with FS and GS, `PREFETCHW`'s neighbours, and four leftovers of the
 /// first coprocessors.
 const LACKING: &str = "
     Insb_m8_DX Insw_m16_DX Insd_m32_DX Outsb_DX_m8 Outsw_DX_m16 Outsd_DX_m32 Retfw_imm16 Retfd_imm16 Retfq_imm16
-    Retfw Retfd Retfq Fstpnce_sti Fneni Fndisi Fnsetpm Call_m1616 Call_m1632 Call_m1664 Jmp_m1616 Jmp_m1632 Jmp_m1664
+    Retfw Retfd Retfq Enterw_imm16_imm8 Fstpnce_sti Fneni Fndisi Fnsetpm Call_m1616 Call_m1632 Call_m1664 Jmp_m1616 Jmp_m1632 Jmp_m1664
     Reservednop_rm16_r16_0F0D Reservednop_rm32_r32_0F0D Reservednop_rm64_r64_0F0D Pushw_FS Pushq_FS Popw_FS Popq_FS
     Pushw_GS Pushq_GS Popw_GS Popq_GS Rdfsbase_r32 Rdfsbase_r64 Rdgsbase_r32 Rdgsbase_r64 Wrfsbase_r32 Wrfsbase_r64
     Wrgsbase_r32 Wrgsbase_r64 Lss_r16_m1616 Lss_r32_m1632 Lss_r64_m1664 Lfs_r16_m1616 Lfs_r32_m1632 Lfs_r64_m1664
@@ -7476,8 +7476,7 @@ fn inline_leave_reads_a_straddling_slot_and_leaves_leavew_to_the_helper() {
     assert_eq!(cpu.context().gpr[reg::RBP], SAVED_RBP);
     assert_eq!(cpu.complex_step_count(), 0);
 
-    // Only where it runs is checked here: the helper's 16-bit LEAVE
-    // semantics are tracked separately.
+    // Only where it runs is checked here. `real_cpu` compares what it does.
     let (mut cpu, mut mem, va) = setup_snippet(&[0x66, 0xc9, 0xeb, 0xfe]);
     let rbp = stack_va + 0x100;
     cpu.context_mut().gpr[reg::RBP] = rbp;
@@ -7487,4 +7486,18 @@ fn inline_leave_reads_a_straddling_slot_and_leaves_leavew_to_the_helper() {
         SoftCpuExit::Continue { next_rip: va + 2 },
     );
     assert_eq!(cpu.complex_step_count(), 1, "LEAVEW stays with the helper");
+}
+
+/// `ENTER` stores nothing below the frame that it makes, but it faults if nobody could. Then no register has moved.
+#[test]
+fn enter_faults_if_the_new_top_cannot_be_written() {
+    let stack_va = 0x0080_0000u64;
+    let (mut cpu, mut mem, va) = setup_snippet(&[0xc8, 0x00, 0x10, 0, 0x0f, 0x05]);
+    let rsp = stack_va + 0x800;
+    cpu.context_mut().gpr[reg::RSP] = rsp;
+    cpu.context_mut().gpr[reg::RBP] = 0x1234;
+    let top = rsp - 8 - 0x1000;
+    step_ok(&mut cpu, &mut mem, pf(va, PF_ERR_WRITE | PF_ERR_USER, top));
+    let ctx = cpu.context();
+    assert_eq!((ctx.gpr[reg::RSP], ctx.gpr[reg::RBP]), (rsp, 0x1234));
 }

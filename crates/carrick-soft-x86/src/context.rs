@@ -7,7 +7,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use carrick_wire::{CpuId, wrong};
-use iced_x86::{Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
 
 use carrick_soft::arena::JitCodeBuffer;
 use carrick_soft::code::Changing;
@@ -1925,9 +1925,16 @@ fn step_complex_inner(
             Ok(())
         }
         Mnemonic::Leave => {
+            // With `66` it takes only 16 bits off the stack, and the rest of RBP stays.
+            let saved = if insn.code() == Code::Leavew {
+                Register::BP
+            } else {
+                Register::RBP
+            };
             let rbp = ctx.gpr[reg::RBP];
-            ctx.gpr[reg::RBP] = read_int(ctx, rbp, 8, insn_va)?;
-            ctx.gpr[reg::RSP] = rbp.wrapping_add(8);
+            let value = read_int(ctx, rbp, saved.size(), insn_va)?;
+            write_reg_sized(ctx, saved, value);
+            ctx.gpr[reg::RSP] = rbp.wrapping_add(saved.size() as u64);
             Ok(())
         }
         Mnemonic::Enter => {
@@ -1946,8 +1953,11 @@ fn step_complex_inner(
                 rsp = rsp.wrapping_sub(8);
                 write_int(ctx, rsp, frame_temp, 8, insn_va)?;
             }
+            // It stores nothing at the new top, but faults if nothing could be stored there.
+            let top = rsp.wrapping_sub(alloc);
+            operand(ctx, top, 8, SoftAccessKind::Write, insn_va, false)?;
             ctx.gpr[reg::RBP] = frame_temp;
-            ctx.gpr[reg::RSP] = rsp.wrapping_sub(alloc);
+            ctx.gpr[reg::RSP] = top;
             Ok(())
         }
         Mnemonic::Maskmovdqu => step_maskmov(ctx, insn, insn_va),

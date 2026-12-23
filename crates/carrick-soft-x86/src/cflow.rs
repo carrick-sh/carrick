@@ -203,7 +203,8 @@ fn eval_conditional_branch(insn: &Instruction, ctx: &SoftCpuContext) -> (bool, O
             );
             let (rcx, nz) = if is_32 {
                 let ecx = (rcx_in as u32).wrapping_sub(1);
-                ((rcx_in & !0xffff_ffff) | u64::from(ecx), ecx != 0)
+                // Whatever writes a register's lower 32 bits clears the others.
+                (u64::from(ecx), ecx != 0)
             } else {
                 let r = rcx_in.wrapping_sub(1);
                 (r, r != 0)
