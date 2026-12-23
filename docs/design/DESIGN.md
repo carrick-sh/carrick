@@ -515,7 +515,7 @@ impl<A: Arch> HostPort<A> {  // one per CPU; no interrupt handler touches it
 pub(crate) struct ReplyTo { /* slot, CPU, link */ }  // dropped unanswered, it answers with an error
 ```
 
-*(`Request` as one enum, and `Channel`, are slice 1. The code has an `Op`, four bare numbers and three spans, and a `Stream` that waits at its own gate. Such an object never ends by itself, so its owner has to be told that the last user has gone.)*
+*(`Channel` is slice 1. The code has a `Stream` that waits at its own gate. Such an object never ends by itself, so its owner has to be told that the last user has gone.)*
 
 **Slots have fixed owners.** The control thread has slots 0 and 1. Stream *n* has 2+3n, 3+3n and 4+3n, for receiving, sending and control. So nothing ever waits for a slot, nobody hands them out, and a machine can have 5,460 streams. Slice 9 takes its slots from the top, 64 for each folder, so that one dead folder can't stop another.
 

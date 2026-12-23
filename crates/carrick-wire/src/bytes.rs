@@ -113,7 +113,8 @@ pub mod for_record {
     /// A field that begins at `at`, which must be where the one before it ended.
     pub const fn field<T: super::Record>(at: usize, end: &mut usize) -> T {
         super::check(at == *end, "a gap before this field");
-        *end += size_of::<T>();
+        // Both lie in one struct, so it can't wrap.
+        *end = end.wrapping_add(size_of::<T>());
         // SAFETY: any bytes are a value, and so are zeros.
         unsafe { super::mem::zeroed() }
     }
@@ -174,7 +175,7 @@ impl<'a> Cursor<'a> {
     pub fn bytes(&mut self, n: usize) -> Option<&'a [u8]> {
         let (piece, rest) = self.rest.split_at_checked(n)?;
         // It can't wrap: together they are the length of a slice.
-        (self.rest, self.at) = (rest, self.at + n);
+        (self.rest, self.at) = (rest, self.at.wrapping_add(n));
         Some(piece)
     }
     /// Up to the next zero, and past it. `None` if there's no zero.
@@ -188,7 +189,7 @@ impl<'a> Cursor<'a> {
     /// [`starting`](Cursor::starting). `None` if that's past the end, or `n` is 0.
     #[must_use]
     pub fn align(&mut self, n: usize) -> Option<()> {
-        let skip = self.at.checked_next_multiple_of(n)? - self.at;
+        let skip = (self.at.checked_next_multiple_of(n)?).checked_sub(self.at)?;
         self.bytes(skip).map(drop)
     }
     pub fn is_empty(&self) -> bool {
