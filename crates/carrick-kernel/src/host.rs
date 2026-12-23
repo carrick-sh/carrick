@@ -333,7 +333,7 @@ impl<S: Sys> HostPort<S> {
                 commands.with(at, |it, _| *it = Commands::Come(slot, reply.count))
             }
             InFlight::Report => {
-                moved_nothing(&reply);
+                only_done(&reply);
                 let reports = &self.requests.reports;
                 reports.with(at, |it, _| it.0 = Some(slot))
             }
@@ -346,6 +346,15 @@ pub(crate) fn moved_nothing(reply: &Reply) {
     check(
         reply.count == 0,
         "SLOT: the host moved bytes that nobody asked for",
+    )
+}
+/// The answer to a report, or to a `Close`. The host can't refuse those: somebody would wait for ever, and
+/// nobody would know why.
+pub(crate) fn only_done(reply: &Reply) {
+    moved_nothing(reply);
+    check(
+        reply.error.is_none(),
+        "SLOT: the host refused what it can't refuse",
     )
 }
 

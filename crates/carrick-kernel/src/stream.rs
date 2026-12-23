@@ -1,7 +1,11 @@
 //! The guest end of a host byte stream. The host moves the bytes; whether there are any to read is
 //! known here.
 #![deny(clippy::todo)]
-use crate::{Half, InFlight, OwnedSlot, Requests, ThisCpu, host::moved_nothing, seen};
+use crate::{
+    Half, InFlight, OwnedSlot, Requests, ThisCpu,
+    host::{moved_nothing, only_done},
+    seen,
+};
 use carrick_arch::PAGE;
 use carrick_mem::{AccessError, Counted, NoMemory, Pooled, Ref, Sys, Transfer};
 use carrick_sync::{
@@ -295,7 +299,7 @@ impl<S: Sys> Outgoing<S> {
             self.control = Some(slot);
         }
         if self.host != HostEnd::Asked {
-            return moved_nothing(&reply);
+            return only_done(&reply);
         }
         moved_nothing(&reply);
         match reply.error {
