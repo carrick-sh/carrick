@@ -143,7 +143,7 @@ fn the_idle_check_counts_no_object_twice() {
 #[test]
 fn the_idle_check_asks_each_process() {
     let crash = machine::stops(&KERNEL, "the_idle_check_asks_each_process", 2);
-    let says = "a law of this process's own doesn't hold:  (in a process of the rows')";
+    let says = "a law of this process's own doesn't hold: (in a process of the rows')";
     assert!(crash.why.contains(says), "{crash:?}");
 }
 /// The machine's first thread has number 1. It launches this program after the two that show that every CPU

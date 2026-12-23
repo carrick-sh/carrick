@@ -76,7 +76,8 @@ pub(crate) fn audit<S: Sys>(idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
     idle.each(&kernel.processes, |process, idle| {
         idle.report.clear();
         process.role().audit(idle).inspect_err(|_| {
-            idle.report.say(format_args!(" (in "));
+            let gap = if idle.report.len == 0 { "" } else { " " };
+            idle.report.say(format_args!("{gap}(in "));
             process.role().describe(&mut idle.report);
             idle.report.say(format_args!(")"))
         })
