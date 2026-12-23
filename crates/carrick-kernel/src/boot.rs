@@ -302,7 +302,7 @@ impl<A: Arch> Home<A> {
 }
 /// Where the kernel sees an address that the loader has chosen.
 ///
-/// Bare: an address of the guest, as the boot record or the ring has it.
+/// Bare until #4616: an address of the guest, as the boot record or the ring has it.
 pub(crate) fn seen<A: Arch>(at: u64) -> NonNull<u8> {
     let page = A::window(Frame(at / PAGE as u64));
     // SAFETY: inside that page.

@@ -691,6 +691,8 @@ struct PageMap<S: Sys> {
 #[expect(clippy::todo, reason = "slice 3: objects")]
 impl<S: Sys> State for PageMap<S> {
     /// This page has settled: it is present, or it is certain that it can't be.
+    ///
+    /// Bare until #4616: which page of the object.
     type Want = u64;
     type Got = Option<PageRef<S>>;
     const NAME: &'static str = "a page";

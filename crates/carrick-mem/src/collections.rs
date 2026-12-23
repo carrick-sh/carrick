@@ -551,6 +551,7 @@ impl<S: Sys> Bytes<S> {
     }
 }
 impl<S: Sys> Deref for Bytes<S> {
+    /// Bare: bytes that mean something only to whoever wanted them kept.
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         &self.bytes

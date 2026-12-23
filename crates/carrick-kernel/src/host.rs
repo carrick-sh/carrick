@@ -161,6 +161,8 @@ pub(crate) enum Commands {
 impl State for Commands {
     type Want = ();
     /// How many bytes the host has written.
+    ///
+    /// Bare: a count of bytes, as the host has sent it.
     type Got = u64;
     const NAME: &'static str = "the embedder's next command";
     fn ready(&self, (): &()) -> bool {

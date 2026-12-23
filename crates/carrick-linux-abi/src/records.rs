@@ -71,6 +71,8 @@ impl Word {
     pub const ZERO: Word = Word(0);
 }
 /// Any number is one.
+///
+/// Bare: a register or a program's word, and this makes the type of it.
 impl From<u64> for Word {
     fn from(raw: u64) -> Word {
         Word(raw)

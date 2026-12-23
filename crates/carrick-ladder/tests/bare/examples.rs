@@ -59,6 +59,49 @@ macro_rules! makes {
 }
 makes!(made_by_a_macro); //~ made_by_a_macro
 
+pub fn from_another_crate(n: core::ffi::c_int) {} //~ from_another_crate
+pub fn never_zero(n: core::num::NonZeroU32) {} //~ never_zero
+pub struct Kept {
+    pub long: core::ffi::c_ulong, //~ long
+    pub fd: Fd,
+}
+/// What an implementation chooses itself.
+pub trait Takes<T> {
+    type Out;
+    fn take(self, n: T) -> Self::Out;
+}
+impl Takes<u64> for Fd { //~ Takes
+    type Out = Fd;
+    fn take(self, n: u64) -> Fd {
+        self
+    }
+}
+impl Takes<Fd> for Fd {
+    type Out = u16; //~ Out
+    fn take(self, n: Fd) -> u16 {
+        0
+    }
+}
+impl From<Fd> for u32 { //~ From
+    fn from(fd: Fd) -> u32 {
+        fd.0
+    }
+}
+
+impl TryFrom<Fd> for Name {
+    /// Bare: what didn't fit.
+    type Error = u32;
+    fn try_from(fd: Fd) -> Result<Name, u32> {
+        Err(fd.0)
+    }
+}
+/// Bare: nothing here either.
+impl PartialEq<Name> for Fd { //~ PartialEq
+    fn eq(&self, _: &Name) -> bool {
+        false
+    }
+}
+
 /// Bare:
 pub fn gives_no_reason(n: u32) {} //~ gives_no_reason
 /// Bare until: a set of CPUs.
@@ -110,6 +153,15 @@ pub fn text(name: &str) {}
 pub fn points(at: *const u8, to: NonNull<u64>) {}
 impl Dictates for Fd {
     fn dictated(&self, n: u64) {}
+}
+/// A trait of ours for numbers takes nothing out of a type, and puts nothing in.
+pub trait Plain {}
+impl Plain for u64 {}
+/// Bare: makes the type.
+impl From<u32> for Fd {
+    fn from(raw: u32) -> Fd {
+        Fd(raw)
+    }
 }
 pub struct Shared {
     pub count: AtomicU64,

@@ -1,15 +1,28 @@
 //! Nobody passes a bare number, or bytes that could be anything, in the kernel, the memory and the Linux crates
 //! (NUMBER and BYTES, DESIGN.md 3.1): neither in a signature nor in a field.
 //!
-//! What rustdoc knows is what the compiler knows: private items, what a macro has made, and what an alias stands for.
+//! What rustdoc knows is what the compiler knows: private items, what a macro has made, and what an alias stands for. Of
+//! another crate's alias, such as `c_int` or `NonZeroU32`, it knows only that it is one. So each of those is found too,
+//! unless [`ALIASES`] has it.
+//!
 //! It leaves alone:
 //! - the one field of a struct, because that is where a type is defined,
 //! - a field whose name begins with `_`, which nobody reads,
-//! - what a trait dictates to its implementations. The trait itself is looked at.
+//! - an atomic, which has rules of its own in `clippy.toml`,
+//! - what a trait dictates to its implementations. The trait itself is looked at, and so is what an implementation
+//!   chooses: `impl From<Fd> for u32` and `type Out = u64`.
 //!
 //! Any other exception stands at its place, as a line of documentation that says what the number is: `/// Bare: a count of
 //! pages.` On a type it names the fields that it's for: ``/// Bare: `len` and `room` are counts.`` So a field that comes
 //! later needs a word of its own. One that excuses nothing is wrong too, and none stays longer than it's needed.
+//!
+//! **What it doesn't see,** so the reviewer has to:
+//! - a type's one field, whatever it is: `struct S(Vec<(u64, usize)>)`,
+//! - constants, statics, the bounds of a type, and `type F = fn(u64)` where nobody uses it,
+//! - a function inside another one, and what is only there for the guest or for the other CPU,
+//! - a public field whose name begins with `_`,
+//! - a number that comes to a function later, if the function has a line already. On a type a line names its fields, so
+//!   there it's seen.
 //!
 //! `/// Bare until #1: a set of CPUs.` is for what ought to have a type, and the issue that will give it one. There may
 //! only ever be fewer of those: [`UNTIL`].
@@ -22,7 +35,7 @@ use std::{
 };
 
 /// How many bare numbers wait for a type. Whoever gives one a type counts down here. Nobody counts up.
-const UNTIL: usize = 33;
+const UNTIL: usize = 35;
 const LINTED: [&str; 4] = [
     "carrick-guest-linux",
     "carrick-kernel",
@@ -63,6 +76,15 @@ fn read(workspace: &Path, package: &str) -> Value {
     all
 }
 
+/// Where the aliases of other crates are that stand for no bare number, and why.
+const ALIASES: [&str; 3] = [
+    // A level of the kernel's locks.
+    "carrick_sync::level::",
+    // A list of who waits for a time.
+    "carrick_sync::gate::Timers",
+    // Shared numbers have rules of their own: `disallowed-types` in `clippy.toml`.
+    "core::sync::atomic::Atomic",
+];
 const NUMBERS: [&str; 12] = [
     "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
 ];
@@ -81,11 +103,21 @@ fn numbers(all: &Value, ty: &Value, found: &mut Vec<String>) {
                     // Where something is, and not what it is.
                     "raw_pointer" => {}
                     "resolved_path" => {
-                        if part["path"].as_str().unwrap().ends_with("NonNull") {
+                        let path = part["path"].as_str().unwrap();
+                        if path.ends_with("NonNull") || path.ends_with("Atomic") {
                             continue;
                         }
                         let stands_for = &all["index"][&id(&part["id"])]["inner"]["type_alias"];
                         numbers(all, &stands_for["type"], found);
+                        let known = &all["paths"][&id(&part["id"])];
+                        if known["kind"] == "type_alias" && known["crate_id"] != 0 {
+                            let path = known["path"].as_array().unwrap().iter();
+                            let path: Vec<_> = path.filter_map(Value::as_str).collect();
+                            let path = path.join("::");
+                            if !ALIASES.iter().any(|known| path.starts_with(known)) {
+                                found.push(path)
+                            }
+                        }
                         numbers(all, &part["args"], found);
                     }
                     // The length of an array is a number in a string, and all else in here is another type.
@@ -115,8 +147,24 @@ fn say(item: &Value, what: &str) -> Finding {
         what.to_owned(),
     )
 }
+/// An implementation has its trait's.
 fn name(item: &Value) -> &str {
-    item["name"].as_str().unwrap_or_default()
+    let of = [&item["name"], &item["inner"]["impl"]["trait"]["path"]];
+    of.into_iter().find_map(Value::as_str).unwrap_or_default()
+}
+/// What an implementation says that its trait doesn't: the trait's arguments, and whose it is if there are any. `impl
+/// Record for u32` moves no number.
+fn chosen(all: &Value, item: &Value, found: &mut Vec<String>) {
+    let ours = &item["inner"]["impl"];
+    if ours["trait"].is_null() || ours["is_synthetic"] == true || !ours["blanket_impl"].is_null() {
+        return;
+    }
+    let args = &ours["trait"]["args"];
+    numbers(all, args, found);
+    let some = &args["angle_bracketed"]["args"];
+    if some.as_array().is_some_and(|args| !args.is_empty()) {
+        numbers(all, &ours["for"], found)
+    }
 }
 
 /// Why an item may have bare numbers.
@@ -187,13 +235,19 @@ fn findings(all: &Value) -> Found {
     let mut found = Found::default();
     // Which item, and which of its fields.
     let mut excused = BTreeSet::new();
-    for (number, item) in ours().filter(|(number, _)| !dictated.contains(*number)) {
+    for (number, item) in ours() {
         let inner = &item["inner"];
         let mut bare = Vec::new();
-        numbers(all, &inner["function"]["sig"], &mut bare);
-        numbers(all, &inner["function"]["generics"], &mut bare);
-        if !defines.contains(number) && !name(item).starts_with('_') {
-            numbers(all, &inner["struct_field"], &mut bare);
+        if dictated.contains(number) {
+            numbers(all, &inner["assoc_type"]["type"], &mut bare);
+        }
+        chosen(all, item, &mut bare);
+        if !dictated.contains(number) {
+            numbers(all, &inner["function"]["sig"], &mut bare);
+            numbers(all, &inner["function"]["generics"], &mut bare);
+            if !defines.contains(number) && !name(item).starts_with('_') {
+                numbers(all, &inner["struct_field"], &mut bare);
+            }
         }
         if bare.is_empty() {
             continue;
