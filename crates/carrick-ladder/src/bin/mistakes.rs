@@ -11,7 +11,7 @@ fn main() -> ExitCode {
 #[cfg(carrick_planted)]
 fn main() -> ExitCode {
     use carrick_ladder::plant::{
-        Ran, Schedule, Signer, Took, build_tests, check, check_scheduled, forgotten,
+        Ran, Schedule, Signer, Took, WAITS, build_tests, check, check_scheduled, forgotten,
         left_to_nobody, run_built, test_uses_vm, watch,
     };
     use carrick_wire::Planted;
@@ -32,7 +32,8 @@ fn main() -> ExitCode {
 
     /// Planted VM runs that genuinely wait until their test's timeout and cannot detect the mistake
     /// sooner without weakening the test, paired with the host CPU cores measured while waiting.
-    /// They wait together after all healthy and non-waiting VM runs finish alone.
+    /// They wait together once all others have run alone, and so do their tests before that, with nothing planted.
+    /// One that isn't here runs alone. If it takes long, the runner names it at its end.
     const VM_WAITS: &[(&str, usize)] = &[
         // Measured on x86_64 KVM: 0.00 cores (blocked / halted).
         ("carrick_kernel::LooksThenClears", 0),
@@ -132,7 +133,10 @@ fn main() -> ExitCode {
     #[cfg(not(target_os = "macos"))]
     let sign: Option<Signer<'_>> = None;
 
-    let (binaries, prep) = match build_tests(&root, &packages, &cargo, LIST_LIMIT, sign) {
+    // A package has had this long to build and run a test since there is a runner. All of them build in one go.
+    let build_limit = LIMIT * packages.len() as u32;
+    let built = build_tests(&root, &packages, &cargo, build_limit, LIST_LIMIT, sign);
+    let (binaries, prep) = match built {
         Ok(built) => built,
         Err(why) => {
             eprintln!("{why}");
@@ -250,14 +254,16 @@ fn main() -> ExitCode {
         );
     }
     println!(
-        "\nPhases ({workers} workers): prep {:.2}s  non-VM parallel {:.2}s ({} runs)  VM serial {:.2}s ({} runs)  VM waits {:.2}s ({} runs)",
+        "\nPhases ({workers} workers): prep {:.2}s  non-VM parallel {:.2}s ({} runs)  VM serial {:.2}s ({} runs)  VM waits: healthy {:.2}s ({} runs), planted {:.2}s ({} runs)",
         (prep.build + prep.sign + prep.list).as_secs_f64(),
         report.phases.non_vm_parallel.as_secs_f64(),
         report.phases.non_vm_runs,
         report.phases.vm_serial.as_secs_f64(),
         report.phases.vm_serial_runs,
-        report.phases.vm_waits.as_secs_f64(),
-        report.phases.vm_wait_runs,
+        report.phases.vm_waits_healthy.as_secs_f64(),
+        report.phases.vm_waits_healthy_runs,
+        report.phases.vm_waits_planted.as_secs_f64(),
+        report.phases.vm_waits_planted_runs,
     );
     println!(
         "Totals ({} runs): wall {:.2}s  sum {:.2}s  healthy {:.2}s  planted {:.2}s  test {:.2}s  outside {:.2}s  cargo {:.2}s  build {:.2}s",
@@ -272,6 +278,16 @@ fn main() -> ExitCode {
         total.build.as_secs_f64(),
     );
 
+    for (name, took) in &report.slow_alone {
+        println!(
+            "\nSLOW      {name} took {took:.1?} alone. If it only waits, VM_WAITS is the place for it."
+        );
+    }
+    for (name, took) in &report.hardly_waited {
+        println!(
+            "\nQUICK     {name} is in VM_WAITS, and ended after {took:.1?}, not {WAITS:?} or more."
+        );
+    }
     outcome(all.len(), &report)
 }
 

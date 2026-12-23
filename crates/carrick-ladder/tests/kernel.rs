@@ -4,25 +4,29 @@
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 mod machine;
+#[path = "plant/stub.rs"]
+mod stub;
 
 use carrick_bare::{End, TestKernel};
 use carrick_ladder::kernels::ROWS;
 use carrick_wire::{BootRecord, KERNEL_NEEDS, MAX_CPUS, REACH};
-use std::sync::LazyLock;
+use std::{sync::LazyLock, time::Duration};
 
 static KERNEL: LazyLock<TestKernel> = LazyLock::new(|| machine::kernel("rows", ROWS));
 fn passes(test: &str, rounds: u32) -> End {
     machine::passes(&KERNEL, test, rounds)
 }
 
+/// The runner of the planted mistakes has to know that, or it would start these machines side by side.
 #[test]
 fn this_binary_links_a_hypervisor() {
     let exe = std::env::current_exe().expect("this program");
-    assert!(
-        carrick_ladder::plant::uses_vm(&exe).expect("nm succeeds"),
-        "{} must be recognized as linking a hypervisor",
-        exe.display()
-    );
+    let limit = Duration::from_secs(60);
+    let built = stub::built("kernel-has-a-machine", &exe, None, limit, None);
+    let (twice, sums) = built.expect("a list of these tests");
+    let known = twice.iter().map(|program| program.uses_vm);
+    assert_eq!(known.collect::<Vec<_>>(), [true; 2], "{}", exe.display());
+    assert_eq!(sums.vm_binaries, 2);
 }
 #[test]
 fn each_cpu_ran_a_thread() {
