@@ -294,10 +294,11 @@ fn lowest(place: usize) -> NonNull<u8> {
     must(there, "the stacks are at zero")
 }
 
-/// This CPU's own two stacks, by their lowest byte and their length: the one that it starts on, and the one for
+/// A CPU's own two stacks, by their lowest byte and their length: the one that it starts on, and the one for
 /// traps.
 fn own_stacks(cpu: CpuId) -> [(NonNull<u8>, usize); 2] {
     let place = cpu.0 as usize;
+    check(place < MAX_CPUS, "no such CPU has stacks");
     let trap = NonNull::new((STACKS + place * SLOT + TRAP_STACK) as *mut u8);
     [
         (lowest(place), KernelStack::LEN),
@@ -495,10 +496,10 @@ unsafe impl Arch for X86 {
         };
         lowest(place + before)
     }
-    fn own_stack_use() -> StackUse {
+    fn own_stack_use(cpu: CpuId) -> StackUse {
         // SAFETY: `map.s` maps both for good, and `boot` has filled them.
         let used = |(lowest, len)| unsafe { StackUse::of(lowest, len) };
-        let [start, trap] = own_stacks(here().head.id).map(used);
+        let [start, trap] = own_stacks(cpu).map(used);
         start.fuller(trap)
     }
 

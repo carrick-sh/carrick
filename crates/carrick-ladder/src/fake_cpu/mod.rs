@@ -441,7 +441,7 @@ unsafe impl Arch for FakeCpu {
         }
     }
     /// It has none. It runs on its host thread's stack, and that one is the host's to watch.
-    fn own_stack_use() -> StackUse {
+    fn own_stack_use(_: CpuId) -> StackUse {
         StackUse {
             deepest: 0,
             len: KernelStack::LEN,

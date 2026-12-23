@@ -262,7 +262,7 @@ pub unsafe trait Arch: Sized + 'static {  // the kernel's memory depends on its 
     fn prepare_stack(s: &mut KernelStack, entry: extern "C" fn(usize) -> !, arg: usize) -> SavedSp;
     const STACKS: usize;  // how many kernel stacks there is room to map
     unsafe fn map_stack(place: usize, pages: [Frame; KernelStack::PAGES], table: Frame) -> (KernelStack, Option<Frame>);
-    fn stack_at(place: usize) -> NonNull<u8>;  fn own_stack_use() -> StackUse;  // slice 1, for STACK
+    fn stack_at(place: usize) -> NonNull<u8>;  fn own_stack_use(cpu: CpuId) -> StackUse;  // slice 1, for STACK
     unsafe fn new_root(table: Frame) -> Self::Root;  // `table` is zeroed; fills in the kernel's part
     unsafe fn activate(root: &Self::Root);  fn activate_kernel();  // only `Space::activate` and `deactivate` call these
     fn flush(root: &Self::Root, range: VaRange) -> Self::Flush;

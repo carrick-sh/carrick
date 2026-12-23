@@ -111,6 +111,7 @@ const TESTS: &[Test] = &[
         faults::path_answers_a_flush,
     ),
     ("a_leafs_own_stacks_are_measured", stacks::are_measured),
+    ("control_a_stack_too_full", stacks::control_too_full),
 ];
 
 #[cfg(target_os = "none")]

@@ -119,11 +119,16 @@ fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
         shared,
         chance: Chance::new(cpu.0 as u64),
     });
-    let used = A::own_stack_use();
-    assert!(used.leaves_a_quarter(), "STACK: too full: {used:?}");
     if cpu == FIRST {
         while FINISHED.load(Acquire) < record.cpus - 1 {
             core::hint::spin_loop();
+        }
+        for id in 0..record.cpus {
+            let used = A::own_stack_use(CpuId(id));
+            assert!(
+                used.leaves_a_quarter(),
+                "STACK: cpu {id} is too deep: {used:?}"
+            );
         }
         A::halt(HaltCode::DONE)
     }
@@ -164,6 +169,28 @@ pub fn new_stack(place: usize) -> KernelStack {
 fn entries(table: Frame) -> &'static [AtomicU64; PAGE / 8] {
     // SAFETY: a table is a frame of entries, and all their uses are atomic.
     unsafe { A::window(table).cast().as_ref() }
+}
+
+/// The frame behind a page of the kernel's.
+pub fn frame_behind(at: usize) -> Frame {
+    unsafe extern "C" {
+        /// Every CPU layer's assembler calls it that.
+        static kernel_root: [AtomicU64; PAGE / 8];
+    }
+    let next = |table: &[AtomicU64; PAGE / 8], level: u32| {
+        let entry = table[at >> (12 + 9 * level) & (PAGE / 8 - 1)].load(Acquire);
+        // The kernel's own pages may lack the bit by which `decode` tells them from tables.
+        match Pte::decode(entry) {
+            Entry::Table(next) | Entry::Page(next, _) => next,
+            Entry::Absent => panic!("the kernel has nothing at {at:#x}"),
+        }
+    };
+    // SAFETY: it lives for ever, and all its uses are atomic.
+    let mut table = unsafe { &kernel_root };
+    for level in [3, 2, 1] {
+        table = entries(next(table, level));
+    }
+    next(table, 0)
 }
 
 const CODE: Rights = Rights {

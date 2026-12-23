@@ -101,6 +101,11 @@ fn stack_overflow_is_caught() {
         addr < lowest && lowest - addr <= 4096,
         "fault address {addr:#x} not in guard page below {lowest:#x}: {end}"
     );
+    let used = end.trap_stack.expect("the test says where it is");
+    assert!(
+        used.deepest > 0 && used.leaves_a_quarter(),
+        "STACK: {used:?}: {end}"
+    );
 }
 
 #[test]
@@ -191,6 +196,17 @@ fn a_leafs_own_stacks_are_measured() {
             cpus,
             200,
         );
+    }
+}
+
+#[test]
+fn control_a_stack_too_full() {
+    let kernel = guest();
+    for cpus in [1, 2, 4] {
+        let end = run::<Kvm>(&kernel, opts(), "control_a_stack_too_full", cpus, 1);
+        assert_eq!(end.halt, HaltCode::FATAL, "{end}");
+        let words = format!("STACK: cpu {} is too deep", cpus - 1);
+        assert!(end.words.contains(&words), "{cpus} CPUs: {end}");
     }
 }
 

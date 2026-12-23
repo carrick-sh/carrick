@@ -774,14 +774,16 @@ done
 ```rust
 // carrick-arch
 pub struct StackUse { pub deepest: usize, pub len: usize }
-fn own_stack_use() -> StackUse;               // in `Arch`: the fullest of this CPU's own stacks
+fn own_stack_use(cpu: CpuId) -> StackUse;     // in `Arch`: the fuller one of that CPU's own two stacks
 ```
 
-The leaves fill their start and trap stacks with `UNUSED` at boot. x86-64's trap stack has 8 KiB and must keep 2 of them. A CPU stands on its start stack while it fills it, so the loop reads `sp` itself and stops there. The guest's loop looks at the measure after every row, so each row is a test of it.
+The leaves fill their start and trap stacks with `UNUSED` at boot. A trap stack has 8 KiB and must keep 2 of them. A CPU stands on its start stack while it fills it, so the loop reads `sp` itself and stops there. Any CPU may ask about any other, so the last one that is awake can ask about them all (1.2a). In `carrick-bare` the first CPU does that after every row, so each row is a test of it.
+
+A crash goes deepest on the trap stack, and that CPU halts, so nobody in the guest can look afterwards. `stack_overflow_is_caught` says where that stack is in RAM, and the runner measures it there.
 
 **`XSave` moves to `carrick-wire/src/x86.rs`,** as a `record!`. #4422 typed it, in the x86-64 leaf. The soft engine needs the same one, and a guest's crate isn't the place for it. The layout stays as it is: `an_xsave_area_is_as_the_cpu_writes_it`.
 
-*Test:* `a_leafs_own_stacks_are_measured` (a new row of `carrick-bare`, on both CPUs). *Planted:* `StackNotFilled`.
+*Tests:* `a_leafs_own_stacks_are_measured`, and `control_a_stack_too_full`, whose last CPU uses 13 of 16 KiB and must not get away with it (new rows of `carrick-bare`, on both CPUs). *Planted:* `StackNotFilled`.
 
 ### 1.0e Planted mistakes (C)
 

@@ -139,6 +139,11 @@ fn stack_overflow_is_caught() {
             (lowest - 4 * 4096..lowest).contains(&far),
             "{cpus} CPUs: fault address {far:#x} not in guard below {lowest:#x}: {end}"
         );
+        let used = end.trap_stack.expect("the test says where it is");
+        assert!(
+            used.deepest > 0 && used.leaves_a_quarter(),
+            "{cpus} CPUs: STACK: {used:?}: {end}"
+        );
     }
 }
 
@@ -211,6 +216,16 @@ fn control_flush_without_flush() {
 fn a_leafs_own_stacks_are_measured() {
     for cpus in [1, 2, 4] {
         run("a_leafs_own_stacks_are_measured", cpus, 200);
+    }
+}
+
+#[test]
+fn control_a_stack_too_full() {
+    for cpus in [1, 2, 4] {
+        let end = run_expecting_fatal("control_a_stack_too_full", cpus, 1);
+        assert_eq!(end.halt, HaltCode::FATAL, "{end}");
+        let words = format!("STACK: cpu {} is too deep", cpus - 1);
+        assert!(end.words.contains(&words), "{cpus} CPUs: {end}");
     }
 }
 

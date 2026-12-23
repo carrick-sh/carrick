@@ -63,9 +63,9 @@ pub unsafe trait Arch: Sized + 'static {
     /// The lowest byte of the stack that `map_stack` mapped at `place`. Only a sum, so it may be
     /// asked for a stack that another thread is using.
     fn stack_at(place: usize) -> NonNull<u8>;
-    /// How much this CPU has ever used of the stacks that are its own and no thread's: the one that it starts
-    /// on, and the one for traps. Of the two, the fuller one.
-    fn own_stack_use() -> StackUse;
+    /// How much `cpu` has ever used of the stacks that are its own and no thread's: the one that it starts on,
+    /// and the one for traps. Of the two, the fuller one. Any CPU may ask, once that one is in the kernel.
+    fn own_stack_use(cpu: CpuId) -> StackUse;
 
     /// Turns a frame into the root of a new space, with the kernel's own part filled in.
     ///
@@ -351,7 +351,9 @@ impl StackUse {
             other
         }
     }
-    /// STACK: a quarter is never used. That is 4 of a thread's 16 KiB.
+    /// STACK: a quarter is never used. That is 4 of a thread's 16 KiB. The measure can be too low by less than
+    /// one frame, if its lowest part was never written to. The lint keeps frames to 2 KiB, and no stack's quarter
+    /// is less.
     pub fn leaves_a_quarter(self) -> bool {
         self.deepest <= self.len / 4 * 3
     }
