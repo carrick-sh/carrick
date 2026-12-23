@@ -137,6 +137,24 @@ impl<S: Sys> Stream<S> {
             Ok(()) => Ok(n),
         }
     }
+    /// What a write would find now. It waits for nothing, and a moment later it may be otherwise.
+    pub fn look<H: Level>(&self, at: &mut At<'_, H>) -> Look {
+        self.channel.out.with(at, |out, _| {
+            let enough = if wrong!(AByteLooksLikeRoom) {
+                1
+            } else {
+                WHOLE as u64
+            };
+            Look {
+                room: out.free() >= enough,
+                broken: out.error().is_some() && !wrong!(LooksUnbroken),
+            }
+        })
+    }
+    /// No other stream has this number as long as this one is open. A later one may get it.
+    pub fn id(&self) -> StreamId {
+        self.channel.id
+    }
     /// Waits for bytes. 0 is the end of the stream.
     #[expect(clippy::todo, reason = "slice 3: standard input")]
     pub fn read<H: MayWaitForever>(
@@ -150,6 +168,15 @@ impl<S: Sys> Stream<S> {
     }
 }
 const ANOTHER: &str = "a wait for a stream got what it hadn't asked for";
+
+/// What [`Stream::look`] finds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Look {
+    /// [`WHOLE`] bytes would go in at once. For fewer there may be room even if this is false.
+    pub room: bool,
+    /// The host takes no more, so every write fails. What was queued is gone, and there is room.
+    pub broken: bool,
+}
 
 /// Why a stream call moved nothing.
 #[derive(Debug)]
@@ -247,6 +274,9 @@ impl<S: Sys> Channel<S> {
 /// 2ⁿ frames for each stream, which is 64 KiB. A pipe of Linux holds as much: pipe(7). With one page, a program that
 /// wrote a million short lines slept about 20 times as often (#4570).
 const FRAMES: u8 = 4;
+/// A pipe of Linux is writable for poll(2) if a write of so many bytes wouldn't wait: `PIPE_BUF` in pipe(7). Every stream
+/// has at least so much room when it's empty.
+const WHOLE: usize = PAGE;
 pub(crate) struct Outgoing<S: Sys> {
     /// A ring, as long as the run of frames that it got.
     buffer: Buffer<S>,

@@ -113,6 +113,54 @@ fn in_the_middle<R>(
     }
 }
 
+/// The numbers are Linux's: the records `null` and `descriptors` in `carrick-ladder/native`.
+#[test]
+fn what_a_file_is() {
+    let null = the_null_device();
+    let [out, error] = [3, 4].map(|n| an_output(StreamId(n)));
+    let numbers = |file: &FileInfo| {
+        let owner = (file.user.0, file.group.0);
+        (
+            file.mode.0,
+            file.links.0,
+            owner,
+            file.is.0,
+            file.size,
+            file.at_once,
+            file.blocks.0,
+        )
+    };
+    assert_eq!(numbers(&null), (8630, 1, (0, 0), 259, 0, 4096, 0));
+    assert_eq!(numbers(&out), (4480, 1, (0, 0), 0, 0, 4096, 0));
+    let which = |file: &FileInfo| (file.device, file.inode);
+    assert_ne!(which(&out), which(&error), "two outputs");
+    assert_eq!(
+        which(&out),
+        which(&an_output(StreamId(3))),
+        "the same twice"
+    );
+    for id in 0..2 {
+        assert_ne!(which(&null), which(&an_output(StreamId(id))));
+    }
+}
+#[test]
+fn what_a_look_finds() {
+    alone("descriptors::tests::what_a_look_finds", || {
+        on(1, |_, at| {
+            let both = PollEvent::OUT.with(PollEvent::WRNORM);
+            let null = null(at);
+            assert_eq!(null.info(), the_null_device());
+            assert_eq!(
+                null.found(at),
+                both.with(PollEvent::IN).with(PollEvent::RDNORM)
+            );
+            let output = |room, broken| found_at(Look { room, broken });
+            assert_eq!(output(true, false), both);
+            assert_eq!(output(false, false), PollEvents::NONE);
+            assert_eq!(output(true, true), both.with(PollEvent::ERR));
+        })
+    })
+}
 #[test]
 fn a_descriptor_outlives_its_number() {
     alone(

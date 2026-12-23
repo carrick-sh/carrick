@@ -228,6 +228,11 @@ carrick_wire::mistakes! {
     /// Two writers copy into the same room.
     NoTurnForWriters => ["carrick-ladder two_writers_keep_their_lines_whole"
         says "two writers got in each other's way"];
+    /// `poll` calls a stream writable as long as one more byte goes in. A pipe of Linux needs room for 4096.
+    AByteLooksLikeRoom => ["carrick-ladder a_look_at_a_stream"
+        says "a look with 4095 bytes free"];
+    /// The host has refused a stream, and `poll` doesn't say so.
+    LooksUnbroken => ["carrick-ladder a_look_at_a_broken_stream" says "a look at it"];
     /// A write faults halfway, and nobody hears what had gone before.
     PartialCopyLost => ["carrick-ladder a_write_that_faults_halfway"
         says "the program didn't hear that its bytes are gone"];

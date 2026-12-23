@@ -39,6 +39,9 @@ carrick_wire::mistakes! {
     /// Half of a program's 16 random bytes are always zero.
     HalfOfThemAreZero => ["carrick-ladder on_carrick::every_program_gets_random_bytes_of_its_own"
         says "in every program"];
+    /// `fstat` says that a program's output and its errors are the same file.
+    EveryOutputIsOneFile => ["carrick-guest-linux descriptors::tests::what_a_file_is"
+        says "two outputs"];
     /// A new descriptor gets a number above all others, and not the lowest free one.
     NumberFromTheTop => ["carrick-guest-linux descriptors::tests::the_lowest_free_number"
         says "from 2 on"];

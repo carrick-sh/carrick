@@ -3,12 +3,15 @@
 //! Each change of a table is one hold of its lock, from looking up the old number to putting in the new one. Memory for
 //! it is there before. So two CPUs never find the same number free, and `dup2` never sees half of another one.
 use carrick_arch::PAGE;
-use carrick_kernel::Stream;
-use carrick_linux_abi::{Access, CloseOnExec, Errno, Fd, Limit};
+use carrick_kernel::{Look, Stream};
+use carrick_linux_abi::{
+    Access, Blocks, CloseOnExec, Device, Errno, Fd, FileInfo, Gid, Inode, Limit, Links, Mode,
+    PollEvent, PollEvents, Uid,
+};
 use carrick_mem::{Array, Map, NoMemory, Pooled, Ref, Sys, Vacant};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, Top};
-use carrick_wire::{check, must, wrong};
-use core::iter;
+use carrick_wire::{StreamId, check, must, wrong};
+use core::{iter, time::Duration};
 
 /// What a descriptor stands for. `dup` and a fork share it with its flags, and whoever is in the middle of a call has it
 /// too. It's closed when the last [`Ref`] goes.
@@ -67,6 +70,74 @@ impl<S: Sys> OpenFile<S> {
         change: impl FnOnce(&mut FileFlags),
     ) {
         self.flags.with(at, |flags, _| change(flags))
+    }
+}
+
+impl<S: Sys> OpenFile<S> {
+    /// For fstat(2).
+    pub(crate) fn info(&self) -> FileInfo {
+        match &self.what {
+            What::Null => the_null_device(),
+            What::Stream(stream) => an_output(stream.id()),
+        }
+    }
+    /// What poll(2) finds now, whether or not anybody has asked for it.
+    pub(crate) fn found<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
+        match &self.what {
+            What::Null => PollEvent::IN
+                .with(PollEvent::RDNORM)
+                .with(PollEvent::OUT)
+                .with(PollEvent::WRNORM),
+            What::Stream(stream) => found_at(stream.look(at)),
+        }
+    }
+}
+/// Like a pipe's writing end. Without a reader, a full pipe of Linux isn't writable, and this one says that it is. Both say
+/// ERR, and no write waits.
+fn found_at(Look { room, broken }: Look) -> PollEvents {
+    let mut found = PollEvents::NONE;
+    if room {
+        found = PollEvent::OUT.with(PollEvent::WRNORM)
+    }
+    if broken {
+        found = found.with(PollEvent::ERR)
+    }
+    found
+}
+/// 1:3 in null(4), and everybody may read and write it.
+fn the_null_device() -> FileInfo {
+    FileInfo {
+        device: Device(5),
+        inode: Inode(1),
+        mode: Mode(0o020_666),
+        is: Device(0x103),
+        ..an_output(StreamId(0))
+    }
+}
+/// A pipe, as an output is under Docker: pipe(7). It is root's, and only root may use it. There's no clock yet for its
+/// times, so they are all 1970.
+fn an_output(id: StreamId) -> FileInfo {
+    let never = Duration::ZERO.into();
+    let id = if wrong!(EveryOutputIsOneFile) {
+        0
+    } else {
+        id.0
+    };
+    FileInfo {
+        device: Device(6),
+        // Programs take 0 for no file at all.
+        inode: Inode(u64::from(id).saturating_add(1)),
+        mode: Mode(0o010_600),
+        links: Links(1),
+        user: Uid(0),
+        group: Gid(0),
+        is: Device(0),
+        size: 0,
+        at_once: 4096,
+        blocks: Blocks(0),
+        accessed: never,
+        modified: never,
+        changed: never,
     }
 }
 
