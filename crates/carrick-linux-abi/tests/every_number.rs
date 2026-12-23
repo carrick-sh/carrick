@@ -91,7 +91,7 @@ mod libcs {
             SYS_EXIT_GROUP SYS_exit_group, SYS_WAITID SYS_waitid, SYS_PPOLL SYS_ppoll,
             SYS_SET_ROBUST_LIST SYS_set_robust_list, SYS_GET_ROBUST_LIST SYS_get_robust_list,
             SYS_DUP3 SYS_dup3, SYS_PIPE2 SYS_pipe2, SYS_PRLIMIT64 SYS_prlimit64,
-            SYS_GETRANDOM SYS_getrandom, SYS_RSEQ SYS_rseq,
+            SYS_GETRANDOM SYS_getrandom, SYS_RSEQ SYS_rseq, SYS_CLOSE_RANGE SYS_close_range,
         };
         // On arm64 the crate hasn't got these either.
         #[cfg(target_arch = "aarch64")]

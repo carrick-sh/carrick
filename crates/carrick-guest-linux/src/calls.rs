@@ -1,0 +1,384 @@
+//! Whole programs on the fake CPU, for what depends on the host's taking nothing for a while, or on what it hears first. Each
+//! call's other answers are compared with real Linux: `descriptors` and `tests/linux.rs` in `carrick-ladder`.
+extern crate std;
+
+use crate::{Arg, Linux, LinuxRegs};
+use carrick_arch::Arch;
+use carrick_elf::*;
+use carrick_kernel::*;
+use carrick_ladder::{
+    alone::alone,
+    fake_cpu::{FakeCpu, FakeRegs, Host, Step},
+    hosted::{ROOM, Slow, boot_with, code, launch_as, refused, stop},
+};
+use carrick_linux_abi::{Answer, Call, Errno, Iovec, LINUX, Payload, Word, X86_64, x86_64::*};
+use carrick_mem::{Ref, Sys};
+use carrick_sync::{At, Top};
+use carrick_wire::{
+    Count, End, HostError, How, News, PersonalityName, Request, StartError, Writer, bytes_of,
+};
+use core::{
+    ffi::CStr,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+};
+use std::{sync::Mutex, vec, vec::Vec};
+
+/// Every answer, in order. Each test has a process of its own, and its programs run one after the other.
+static ANSWERS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+
+/// A step has room for two numbers, and a call has up to five arguments. So each number is two of them, and the fifth is
+/// how long a set of signals is, which only `ppoll` looks at.
+impl LinuxRegs for FakeRegs {
+    type Cpu = X86_64;
+    const MACHINE: Machine = Machine::X86_64;
+    const PLATFORM: &'static CStr = c"fake";
+    fn call(&self) -> (Call, [Arg; 6]) {
+        let [n, one, two] = self.call;
+        let half = |n: u64| n & 0xffff_ffff;
+        let args = [half(one), one >> 32, half(two), two >> 32, 8, 0];
+        carrick_linux_abi::x86_64::call(n, args.map(Arg::new))
+    }
+    fn answer(&mut self, a: Answer) {
+        self.call[0] = a.register();
+        ANSWERS.lock().unwrap().push(a.register().cast_signed())
+    }
+}
+fn call<const N: usize>(n: u32, args: [u32; N]) -> Step {
+    let arg = |which: usize| args.get(which).copied().map_or(0, u64::from);
+    let two = |low: usize| arg(low) | arg(low + 1) << 32;
+    Step::Call([n.into(), two(0), two(2)])
+}
+
+const CODE: u32 = 0x40_0000;
+/// The program can write here.
+const DATA: u32 = 0x50_0000;
+const PAGE: usize = 4096;
+/// A file with these steps, and with a page of data. Then it ends with 0.
+fn program(steps: &[Step], data: &[u8]) -> Vec<u8> {
+    let code = code(&[steps, &[call(SYS_EXIT_GROUP, [0])]].concat());
+    assert!(code.len() <= PAGE && data.len() <= PAGE);
+    let segment = |at: u32, flags, offset, len: usize| Segment {
+        kind: SegmentKind::LOAD,
+        flags: SegmentFlags(flags),
+        offset: FileOffset(offset),
+        address: Address(at.into()),
+        physical: Address(at.into()),
+        file_len: len as u64,
+        memory_len: PAGE as u64,
+        align: PAGE as u64,
+    };
+    let header = FileHeader {
+        ident: Ident::ELF64,
+        kind: FileKind::FIXED,
+        machine: Machine::X86_64,
+        version: 1,
+        entry: Address(CODE.into()),
+        segments: FileOffset(size_of::<FileHeader>() as u64),
+        sections: FileOffset(0),
+        flags: 0,
+        own_len: size_of::<FileHeader>() as u16,
+        segment_len: size_of::<Segment>() as u16,
+        segment_count: 2,
+        section_len: 0,
+        section_count: 0,
+        section_names: 0,
+    };
+    let mut file = vec![0; 3 * PAGE];
+    let mut to = Writer::new(&mut file);
+    to.put(&header).unwrap();
+    let segments = [
+        segment(CODE, 5, PAGE as u64, code.len()),
+        segment(DATA, 6, 2 * PAGE as u64, data.len()),
+    ];
+    to.put(&segments).unwrap();
+    file[PAGE..][..code.len()].copy_from_slice(&code);
+    file[2 * PAGE..][..data.len()].copy_from_slice(data);
+    let mut payload = vec![0; Payload::len(&[c"it"], &[], &file).unwrap()];
+    Payload::write(&[c"it"], &[], &file, &mut payload).unwrap();
+    payload
+}
+fn boot() -> Host {
+    boot_with(2, 64 << 20, |record, cpu| {
+        run::<FakeCpu>(record, cpu, |kinds, at| {
+            let (linux, last) = (Linux::default(), Mutex::new(None));
+            kinds.add(at, Watched { linux, last })
+        })
+    })
+}
+/// Whether somebody keeps each process until the next one begins.
+static KEEPS: AtomicBool = AtomicBool::new(false);
+/// Linux, and somebody who may still have the process that began last. A parent that hasn't waited for its child has it
+/// too.
+struct Watched<S: Sys> {
+    linux: Linux<S>,
+    last: Mutex<Option<Ref<dyn ProcessRole<S>>>>,
+}
+impl<S: Sys> Personality<S> for Watched<S>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    fn name(&self) -> PersonalityName {
+        LINUX
+    }
+    fn admit(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<S>,
+    ) -> Result<Roles<S>, StartError> {
+        let roles = self.linux.admit(at, what)?;
+        let kept = KEEPS.load(Relaxed).then(|| roles.process.clone());
+        *self.last.lock().unwrap() = kept;
+        Ok(roles)
+    }
+    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+        self.linux.load(cx, what)
+    }
+    fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        self.linux.audit(idle)
+    }
+}
+const ENDED: News = News::Ended(End {
+    how: How::Exited,
+    code: 0,
+});
+fn no(why: Errno) -> i64 {
+    Answer::from(why).register().cast_signed()
+}
+/// Its standard output is a stream. The host takes nothing before the kernel sleeps, and then as much as there is.
+/// Returns what came out, and all answers.
+fn runs(host: &mut Host, job: u32, payload: &[u8]) -> (Vec<u8>, Vec<i64>) {
+    let mut slow = Slow::new(ROOM);
+    launch_as(host, LINUX, job, [0, 1, 0], payload);
+    // The host hasn't opened it yet, so it gets no bytes.
+    let open = slow.keep_the_open(host);
+    slow.serve(host, |_, _| ());
+    slow.take(host, open);
+    slow.serve(host, |_, _| ());
+    assert_eq!(slow.news.last(), Some(&(job, ENDED)));
+    let answers = core::mem::take(&mut *ANSWERS.lock().unwrap());
+    (slow.closed.remove(0), answers)
+}
+
+const F_SETFL: u32 = 4;
+const O_NONBLOCK: u32 = 0o4000;
+
+/// 16 pages fill the stream but for what the first write leaves free. Nobody takes anything meanwhile, so a write that
+/// waits would wait for ever.
+#[test]
+fn a_nonblocking_write_doesnt_wait() {
+    alone("calls::a_nonblocking_write_doesnt_wait", || {
+        let mut host = boot();
+        let page = PAGE as u32;
+        let write = |len| call(SYS_WRITE, [1, DATA, len]);
+        // Two pieces of 100 bytes, and between them one without any.
+        let piece = |base: u32, len: u64| Iovec {
+            base: Word::from(u64::from(base)),
+            len: Word::from(len),
+        };
+        let pieces = [piece(DATA + 100, 100), piece(0, 0), piece(DATA + 300, 100)];
+        let mut data = bytes_of(&pieces).to_vec();
+        data.resize(PAGE, 0);
+        for (n, byte) in data.iter_mut().enumerate().skip(48) {
+            *byte = (n / 100) as u8
+        }
+        let writev = call(SYS_WRITEV, [1, DATA, 3]);
+        let steps = [
+            call(SYS_FCNTL, [1, F_SETFL, O_NONBLOCK]),
+            write(page),
+            Step::Repeat { back: 1, times: 14 },
+            write(page - 150),
+            // Either of its pieces would fit alone, but both are one write.
+            writev,
+            write(151),
+            write(150),
+            write(1),
+            write(0),
+            call(SYS_WRITE, [1, 8, 1]),
+        ];
+        let (out, answers) = runs(&mut host, 1, &program(&steps, &data));
+        let again = no(Errno::EAGAIN);
+        let (all, few) = (i64::from(page), i64::from(page) - 150);
+        let mut want = vec![0];
+        want.extend([all; 15]);
+        want.extend([few, again, again, 150, again, 0, again]);
+        assert_eq!(answers, want, "with a full stream");
+        assert_eq!(out.len(), ROOM);
+
+        // With room, and more than a piece: as much of it as fits.
+        let steps = [writev, call(SYS_FCNTL, [1, F_SETFL, O_NONBLOCK]), writev];
+        let (out, answers) = runs(&mut host, 2, &program(&steps, &data));
+        assert_eq!(answers, [200, 0, 200]);
+        let one = [&data[100..200], &data[300..400]].concat();
+        assert_eq!(out, one.repeat(2), "one piece behind the other");
+        stop(host)
+    })
+}
+
+/// Nobody will ever take what is in the stream, so there is no sense in trying it again.
+#[test]
+fn a_full_output_that_nobody_reads() {
+    alone("calls::a_full_output_that_nobody_reads", || {
+        let mut host = boot();
+        let page = PAGE as u32;
+        // Descriptor 1, and it asks for nothing. What is wrong with it comes all the same.
+        let data = [1u64];
+        let full = [
+            call(SYS_FCNTL, [1, F_SETFL, O_NONBLOCK]),
+            call(SYS_WRITE, [1, DATA, page]),
+            Step::Repeat { back: 1, times: 15 },
+            call(SYS_WRITE, [1, DATA, 1]),
+        ];
+        let broken = [
+            call(SYS_POLL, [DATA, 1, 0]),
+            Step::Until { back: 1, n: 1 },
+            call(SYS_WRITE, [1, DATA, 1]),
+        ];
+        let steps = [&full[..], &broken].concat();
+        let mut slow = Slow::new(ROOM);
+        let payload = program(&steps, bytes_of(&data));
+        launch_as(&mut host, LINUX, 1, [0, 1, 0], &payload);
+        let open = slow.keep_the_open(&mut host);
+        let again = no(Errno::EAGAIN);
+        while !ANSWERS.lock().unwrap().contains(&again) {
+            std::thread::yield_now()
+        }
+        host.answer(open, refused(HostError::Closed));
+        slow.serve(&mut host, |_, _| ());
+        let answers = core::mem::take(&mut *ANSWERS.lock().unwrap());
+        assert_eq!(answers[17], again, "a full one");
+        let last = [1, no(Errno::EPIPE)];
+        assert!(answers.ends_with(&last), "nobody reads: {answers:?}");
+        stop(host)
+    })
+}
+
+/// The host hears that an output is closed as soon as nobody has it any more: when the program closes it, or else when the
+/// program ends, and before it hears of that. Its parent may not have waited for it yet: see `Watched`.
+#[test]
+fn an_output_closes_with_its_last_descriptor() {
+    alone("calls::an_output_closes_with_its_last_descriptor", || {
+        let mut host = boot();
+        KEEPS.store(true, Relaxed);
+        let closes = |n| call(SYS_CLOSE, [n]);
+        let dup = call(SYS_DUP, [1]);
+        let write = |to| call(SYS_WRITE, [to, DATA, 1]);
+        for (job, steps, want) in [
+            (1, vec![write(1)], vec![1]),
+            (2, vec![closes(1), write(1)], vec![0, no(Errno::EBADF)]),
+            (3, vec![dup, closes(1), write(3)], vec![3, 0, 1]),
+        ] {
+            let mut slow = Slow::new(ROOM);
+            launch_as(&mut host, LINUX, job, [0, 1, 0], &program(&steps, b"x"));
+            let mut heard = Vec::new();
+            slow.serve(&mut host, |_, request| {
+                if let Request::Close { .. } = request {
+                    heard.push("closed")
+                } else if let Request::Report { news: ENDED, .. } = request {
+                    heard.push("ended")
+                }
+            });
+            assert_eq!(heard, ["closed", "ended"], "what the host hears");
+            let written = usize::from(want.ends_with(&[1]));
+            assert_eq!(slow.closed, [vec![b'x'; written]]);
+            let answers = core::mem::take(&mut *ANSWERS.lock().unwrap());
+            assert_eq!(answers, want);
+        }
+        // The next one lets go of the last one.
+        KEEPS.store(false, Relaxed);
+        runs(&mut host, 4, &program(&[], &[]));
+        stop(host)
+    })
+}
+
+/// Linux does something there, and we don't yet. So these answer ENOSYS, and the kernel counts them.
+#[test]
+fn an_unwritten_case_is_counted() {
+    alone("calls::an_unwritten_case_is_counted", || {
+        let mut host = boot();
+        // It wants to read from descriptor 1, and that is never ready. Then 5 seconds.
+        let data = [1u64 | 1 << 32, 5, 0];
+        let (list, time) = (DATA, DATA + 8);
+        const O_DIRECT: u32 = 0o40000;
+        const O_ASYNC: u32 = 0o20000;
+        const O_NOATIME: u32 = 0o1000000;
+        const F_GETLK: u32 = 5;
+        let set = |fd, flags| call(SYS_FCNTL, [fd, F_SETFL, flags]);
+        let unwritten = [
+            call(SYS_POLL, [list, 1, 5]),
+            call(SYS_POLL, [list, 1, u32::MAX]),
+            call(SYS_PPOLL, [list, 1, time]),
+            call(SYS_PPOLL, [list, 1, 0]),
+            call(SYS_POLL, [list, 0, 5]),
+            call(SYS_FCNTL, [0, F_GETLK, DATA]),
+            set(0, O_NOATIME),
+            set(1, O_DIRECT),
+            set(1, O_ASYNC),
+            set(1, O_NOATIME),
+        ];
+        let written = [
+            (call(SYS_POLL, [list, 1, 0]), 0),
+            (set(0, O_DIRECT), no(Errno::EINVAL)),
+            (set(0, O_ASYNC), 0),
+        ];
+        let steps: Vec<_> = unwritten
+            .into_iter()
+            .chain(written.map(|(step, _)| step))
+            .collect();
+        let (_, answers) = runs(&mut host, 1, &program(&steps, bytes_of(&data)));
+        let mut want = vec![no(Errno::ENOSYS); unwritten.len()];
+        want.extend(written.map(|(_, answer)| answer));
+        assert_eq!(answers, want, "what isn't written");
+        let counted = host.counts()[Count::UnknownCall as usize];
+        assert_eq!(counted, unwritten.len() as u64);
+        stop(host)
+    })
+}
+
+/// The same as on Linux. `descriptors` in `carrick-ladder` asks it.
+#[test]
+fn the_first_mistake_counts() {
+    alone("calls::the_first_mistake_counts", || {
+        let mut host = boot();
+        const MISSING: u32 = 99;
+        const LIMIT: u32 = 1024;
+        const F_DUPFD: u32 = 0;
+        const NOWHERE: u32 = 0;
+        let rows = [
+            (call(SYS_WRITE, [0, DATA, 1]), Err(Errno::EBADF)),
+            (call(SYS_WRITEV, [0, 8, 1025]), Err(Errno::EBADF)),
+            (call(SYS_WRITEV, [1, 8, 1025]), Err(Errno::EINVAL)),
+            (call(SYS_WRITEV, [1, 8, 1]), Err(Errno::EFAULT)),
+            (call(SYS_READ, [1, DATA, 1]), Err(Errno::EBADF)),
+            (call(SYS_READ, [0, DATA, 1]), Ok(0)),
+            (call(SYS_FSTAT, [MISSING, NOWHERE]), Err(Errno::EBADF)),
+            (call(SYS_FSTAT, [1, NOWHERE]), Err(Errno::EFAULT)),
+            (call(SYS_DUP3, [MISSING, MISSING, 1]), Err(Errno::EINVAL)),
+            (call(SYS_DUP3, [u32::MAX, LIMIT, 1]), Err(Errno::EINVAL)),
+            (call(SYS_DUP3, [1, LIMIT, 0]), Err(Errno::EBADF)),
+            (call(SYS_DUP2, [1, 1]), Ok(1)),
+            (call(SYS_DUP2, [MISSING, MISSING]), Err(Errno::EBADF)),
+            (call(SYS_FCNTL, [MISSING, 999]), Err(Errno::EBADF)),
+            (call(SYS_FCNTL, [0, 999]), Err(Errno::EINVAL)),
+            (
+                call(SYS_FCNTL, [MISSING, F_DUPFD, LIMIT]),
+                Err(Errno::EBADF),
+            ),
+            (call(SYS_FCNTL, [0, F_DUPFD, LIMIT]), Err(Errno::EINVAL)),
+            (call(SYS_FCNTL, [0, F_DUPFD, LIMIT - 1]), Ok(1023)),
+            (call(SYS_FCNTL, [0, F_DUPFD, LIMIT - 1]), Err(Errno::EMFILE)),
+            (call(SYS_CLOSE_RANGE, [3, u32::MAX, 0]), Ok(0)),
+            (call(SYS_CLOSE, [1023]), Err(Errno::EBADF)),
+            (call(SYS_POLL, [8, LIMIT + 1, 0]), Err(Errno::EINVAL)),
+            (call(SYS_POLL, [8, 1, 0]), Err(Errno::EFAULT)),
+            (call(SYS_PPOLL, [8, LIMIT + 1, 8]), Err(Errno::EFAULT)),
+        ];
+        let steps: Vec<_> = rows.iter().map(|(step, _)| *step).collect();
+        let (_, answers) = runs(&mut host, 1, &program(&steps, &[]));
+        let want: Vec<_> = rows
+            .iter()
+            .map(|(_, want)| want.unwrap_or_else(no))
+            .collect();
+        assert_eq!(answers, want, "Linux's order");
+        stop(host)
+    })
+}

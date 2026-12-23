@@ -46,4 +46,6 @@ carrick_wire::mistakes! {
     ACodeLooksLikeASignal => ["carrick-linux-abi a_parent_hears_how_its_child_ended" says "after code"];
     /// An address keeps only its low half. Every test program that is small enough goes on working.
     HalfOfAnAddress => ["carrick-guest-linux an_address_is_in_the_user_half" says "0x7fff00001000"];
+    /// `close_range` from 9 to 8 answers 0, as if it had closed something.
+    NothingIsARange => ["carrick-linux-abi a_range_of_descriptors" says "9 to 8"];
 }

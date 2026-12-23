@@ -251,6 +251,8 @@ carrick_wire::mistakes! {
         says "a look with 4095 bytes free"];
     /// The host has refused a stream, and `poll` doesn't say so.
     LooksUnbroken => ["carrick-ladder a_look_at_a_broken_stream" says "a look at it"];
+    /// The host takes no more, and a write that mustn't wait hears that there is no room yet. So it tries for ever.
+    BrokenLooksFull => ["carrick-guest-linux calls::a_full_output_that_nobody_reads" says "nobody reads"];
     /// A long write faults halfway, and nobody hears what had gone before.
     PartialCopyLost => ["carrick-ladder a_write_that_faults_halfway"
         says "the program didn't hear that its bytes are gone"];

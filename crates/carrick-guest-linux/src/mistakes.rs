@@ -78,6 +78,32 @@ carrick_wire::mistakes! {
     /// The same, but it has got all its memory before it looks at the first one.
     CopyInManyHolds => ["carrick-guest-linux descriptors::tests::a_file_on_the_move_is_in_every_copy"
         says "a child has lost a file"];
+    /// `close_range` goes on behind its last number.
+    RangeHasNoEnd => ["carrick-guest-linux descriptors::tests::a_range_is_closed_or_marked"
+        says "on exec"];
+    /// `close_range` closes at once what should only close on exec.
+    CloseRangeAlwaysCloses => ["carrick-guest-linux descriptors::tests::a_range_is_closed_or_marked"
+        says "on exec"];
+    /// A process has ended, and its parent hears of that while the outputs are still open.
+    AnEndLeavesFilesOpen => ["carrick-guest-linux calls::an_output_closes_with_its_last_descriptor"
+        says "what the host hears"];
+    /// Each piece of `writev`'s is a write of its own, so others' bytes may come in between.
+    EachPieceIsAWrite => ["carrick-guest-linux calls::a_nonblocking_write_doesnt_wait"
+        says "with a full stream"];
+    /// Nobody asks whether a write may wait.
+    NonblockingWaits => ["carrick-guest-linux calls::a_nonblocking_write_doesnt_wait"
+        says "with a full stream"];
+    /// A program can write to what it has opened only for reading.
+    AnyFileIsWritten => ["carrick-guest-linux calls::the_first_mistake_counts" says "Linux's order"];
+    /// `dup3` finds that a descriptor is bad before it looks at the flags.
+    DescriptorsBeforeTheFlags => ["carrick-guest-linux calls::the_first_mistake_counts"
+        says "Linux's order"];
+    /// `F_DUPFD` from the limit on answers EMFILE, as if a number there might be free later.
+    NoSuchNumberIsNoneFree => ["carrick-guest-linux calls::the_first_mistake_counts"
+        says "Linux's order"];
+    /// A `poll` that would have to wait says that nothing is ready, as if its time were up.
+    PollNeverWaits => ["carrick-guest-linux calls::an_unwritten_case_is_counted"
+        says "what isn't written"];
     /// What has close-on-exec stays open.
     ExecClosesNothing => ["carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked"
         says "open after an exec"];

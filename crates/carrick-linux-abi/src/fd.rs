@@ -12,6 +12,8 @@ impl Fd {
     pub const STDIN: Fd = Fd(0);
     pub const STDOUT: Fd = Fd(1);
     pub const STDERR: Fd = Fd(2);
+    /// No limit lets a process have one as high.
+    const LAST: Fd = Fd(i32::MAX as u32);
 
     /// Converts a raw syscall argument into an [`Fd`].
     ///
@@ -35,6 +37,25 @@ impl OnlyHere for Fd {}
 impl FromArg for Fd {
     fn from_arg(raw: u64) -> Option<Fd> {
         Fd::new(raw)
+    }
+}
+
+/// Two descriptors and all between them, open or not: close_range(2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FdRange {
+    pub first: Fd,
+    pub last: Fd,
+}
+impl FdRange {
+    /// Linux reads both as an `unsigned int`, so a program can say "and all above" with `~0U`. `None` if the first one is
+    /// behind the last. That is EINVAL.
+    ///
+    /// Bare: two registers, and this makes the type of them.
+    pub fn new(first: u64, last: u64) -> Option<FdRange> {
+        let (first, last) = (low_half(first), low_half(last));
+        let fd = |n: u32| Fd(n.min(Fd::LAST.0));
+        let (some, first, last) = (first <= last, fd(first), fd(last));
+        (some || wrong!(NothingIsARange)).then_some(FdRange { first, last })
     }
 }
 
@@ -108,6 +129,9 @@ impl<C: Cpu> OpenFlag<C> {
     pub const DIRECT: Self = Self::bit(C::O_DIRECT);
     /// Linux sets it whenever a 64-bit program opens a file, and `F_GETFL` shows it. A pipe hasn't got it.
     pub const LARGEFILE: Self = Self::bit(C::O_LARGEFILE);
+    /// Signals when the file is ready.
+    pub const ASYNC: Self = Self::bit(0o20000);
+    pub const NOATIME: Self = Self::bit(0o1000000);
     pub const CLOEXEC: Self = Self::bit(0o2000000);
 
     /// Builds with exactly one bit, and outside the [`Access`]. Whether a flag of no bits is set, or one of several, has
@@ -225,6 +249,58 @@ impl FromArg for Dup3Flags {
         let flags = OpenFlags::<X86_64>::from_any_arg(raw);
         let known = flags.is_only(&[OpenFlag::CLOEXEC]) || wrong!(Dup3TakesAnyFlag);
         known.then_some(Dup3Flags(CloseOnExec(flags.has(OpenFlag::CLOEXEC))))
+    }
+}
+/// What close_range(2) takes. Any other flag is EINVAL.
+///
+/// `CLOSE_RANGE_UNSHARE` isn't in here, because it changes nothing: no thread shares its table with another process yet.
+/// Whoever brings `CLONE_FILES` has to ask for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CloseRangeFlags {
+    /// `CLOSE_RANGE_CLOEXEC`: they stay open until the process starts another program.
+    pub only_on_exec: bool,
+}
+impl OnlyHere for CloseRangeFlags {}
+impl FromArg for CloseRangeFlags {
+    fn from_arg(raw: u64) -> Option<Self> {
+        const UNSHARE: u32 = 2;
+        const CLOEXEC: u32 = 4;
+        let flags = low_half(raw);
+        (flags & !(UNSHARE | CLOEXEC) == 0).then_some(CloseRangeFlags {
+            only_on_exec: flags & CLOEXEC != 0,
+        })
+    }
+}
+
+/// What fcntl(2) can be asked. Any other number is EINVAL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileCommand {
+    /// `F_DUPFD`, and `F_DUPFD_CLOEXEC`
+    Dup(CloseOnExec),
+    /// `F_GETFD`
+    CloseOnExec,
+    /// `F_SETFD`
+    SetCloseOnExec,
+    /// `F_GETFL`
+    Flags,
+    /// `F_SETFL`
+    SetFlags,
+    /// Linux knows it, and we don't yet: locks, leases, whom to signal, how long a pipe is, and more.
+    Another,
+}
+impl OnlyHere for FileCommand {}
+impl FromArg for FileCommand {
+    fn from_arg(raw: u64) -> Option<Self> {
+        Some(match low_half(raw) {
+            0 => FileCommand::Dup(CloseOnExec(false)),
+            1030 => FileCommand::Dup(CloseOnExec(true)),
+            1 => FileCommand::CloseOnExec,
+            2 => FileCommand::SetCloseOnExec,
+            3 => FileCommand::Flags,
+            4 => FileCommand::SetFlags,
+            5..=17 | 36..=38 | 1024..=1040 => FileCommand::Another,
+            _ => return None,
+        })
     }
 }
 /// `F_GETFL`.

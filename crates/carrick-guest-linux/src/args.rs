@@ -16,15 +16,16 @@
 //!     Ok(())
 //! }
 //! ```
+use crate::linux::Early;
 use carrick_arch::UserVa;
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
-    ByteCount, Errno, ExitCode, Fd, FromAnyArg, FromArg, Iovec, Many, PollFd, Refusal, Rlimit,
-    WaitKind, WaitsFor, Word,
+    ByteCount, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, Iovec, Many, PollFd, Refusal,
+    Rlimit, WaitKind, WaitsFor, Word,
 };
-use carrick_mem::{AccessError, Sys, Transfer, UserRange};
-use carrick_wire::{Cursor, Record, bytes_of, index, low_half, must, received, sent, wrong};
-use core::marker::PhantomData;
+use carrick_mem::{AccessError, Array, Sys, Transfer, UserRange};
+use carrick_wire::{Cursor, Record, bytes_of, check, index, low_half, must, received, sent, wrong};
+use core::{marker::PhantomData, mem::offset_of};
 
 /// What a call's arguments are. [`arguments!`](crate::arguments!) makes one.
 pub trait Arguments {
@@ -200,6 +201,13 @@ impl Argument<2> for Dup3Fds {
         Ok(Dup3Fds { old, new })
     }
 }
+/// `close_range`'s two. EINVAL if the first one is behind the last.
+impl Argument<2> for FdRange {
+    type Read = Result<FdRange, Errno>;
+    fn read([first, last]: [Arg; 2]) -> Self::Read {
+        FdRange::new(first.0, last.0).ok_or(Errno::EINVAL)
+    }
+}
 /// `waitid`'s first two. EINVAL if they mean nobody.
 impl Argument<2> for WaitsFor {
     type Read = Result<WaitsFor, Errno>;
@@ -263,7 +271,7 @@ impl<T: Record> Place<T> {
             copy().map(|_: T| ())?
         }
         let done = copy();
-        Self::copied(cx, done)
+        copied(cx, done)
     }
     /// The record, and where the changed one goes: back to the same place, which nobody can read any more.
     pub fn get_to_change<S: Sys>(
@@ -278,18 +286,58 @@ impl<T: Record> Place<T> {
         let range = self.range.ok_or(Self::NOWHERE)?;
         let mut to = Transfer::new(&cx.space, range);
         let done = sent(record, |from| to.put(&mut cx.at, &cx.me, from));
-        Self::copied(cx, done)
+        copied(cx, done)
     }
-    /// A page of the program itself that has no memory ends it, even if the call forgets what this says.
-    fn copied<S: Sys, R>(
-        cx: &mut Cx<'_, S>,
-        done: Result<R, AccessError>,
-    ) -> Result<R, AccessError> {
-        if let Err(AccessError::NoMemory) = done {
-            cx.process().end(&mut cx.at, Kill::OutOfMemory)
-        }
-        done
+}
+/// A page of the program itself that has no memory ends it, even if the call forgets what this says.
+fn copied<S: Sys, R>(cx: &mut Cx<'_, S>, done: Result<R, AccessError>) -> Result<R, AccessError> {
+    if let Err(AccessError::NoMemory) = done {
+        cx.process().end(&mut cx.at, Kill::OutOfMemory)
     }
+    done
+}
+/// All that is in `range`, one record behind the other. So whoever checks them checks the copy. ENOMEM if there's no room
+/// for it.
+///
+/// An [`Array`] ends at 2 MiB, and needs frames side by side if it's longer than a page.
+pub(crate) fn list<S: Sys, T: Record>(
+    cx: &mut Cx<'_, S>,
+    range: UserRange,
+) -> Result<Array<T, S>, Early> {
+    let count = must(
+        range.len().checked_div(size_of::<T>()),
+        "a record has a size",
+    );
+    let mut all = Array::new();
+    let room = all.reserve(&mut cx.at, count);
+    room.or(Err(Errno::ENOMEM))?;
+    let mut from = Transfer::new(&cx.space, range);
+    let done = (0..count).try_for_each(|_| {
+        let one = received(|to| from.get(&mut cx.at, &cx.me, to))?;
+        check(all.push(one).is_ok(), "there is room for all of them");
+        Ok(())
+    });
+    copied(cx, done)?;
+    Ok(all)
+}
+/// What poll(2) has found, for each of the [`PollFd`]s in `range`. Nothing else there changes, because it's the program's.
+pub(crate) fn tell_what_poll_found<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    range: UserRange,
+    all: &[PollFd],
+) -> Result<(), Early> {
+    const AT: usize = offset_of!(PollFd, revents);
+    const SHORT: &str = "the list is as long as it was";
+    let mut rest = range;
+    for one in all {
+        let (this, later) = must(rest.split_at(size_of::<PollFd>()), SHORT);
+        let (_, found) = must(this.split_at(AT), SHORT);
+        let mut to = Transfer::new(&cx.space, found);
+        let done = sent(one.revents, |from| to.put(&mut cx.at, &cx.me, from));
+        copied(cx, done)?;
+        rest = later
+    }
+    Ok(())
 }
 /// Where a record has come from, and where it goes once the call has changed it. It can't be read, because it has been.
 pub struct PlaceToPut<T>(Place<T>);

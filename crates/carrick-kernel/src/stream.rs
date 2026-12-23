@@ -7,7 +7,7 @@ use crate::{
     seen,
 };
 use carrick_arch::PAGE;
-use carrick_mem::{AccessError, Buffer, NoMemory, Pooled, Ref, Sys, Transfer};
+use carrick_mem::{AccessError, Buffer, NoMemory, Pooled, Ref, Sys, Transfer, UserRange};
 use carrick_sync::{
     At, Current, Drain, Ended, Gate, Level, MayWaitForever, Node, ObjectL, Observer, State, Top,
     Until,
@@ -90,12 +90,44 @@ impl<S: Sys> Stream<S> {
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
-        from: &mut Transfer<'_, S>,
+        from: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
         until: Until,
+    ) -> Result<usize, StreamEnd> {
+        let room = self.turn(at, me, from.left(), until)?;
+        self.put(at, me, from, room)
+    }
+    /// The same, but if it would have to wait it does nothing: `None`.
+    ///
+    /// Bare: a count of bytes.
+    pub fn write_at_once<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        from: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
+    ) -> Result<Option<usize>, StreamEnd> {
+        let at_once = at_once(from.left());
+        let got = self.channel.out.with(at, |out, _| {
+            let may = !out.turn && out.free() >= at_once;
+            may.then(|| out.room())
+        });
+        match got {
+            None => Ok(None),
+            Some(OutGot::Broken(_)) if wrong!(BrokenLooksFull) => Ok(None),
+            Some(got) => self.put(at, me, from, room(got)?).map(Some),
+        }
+    }
+    /// Whoever has the turn copies what it has into the room, and gives the turn back.
+    ///
+    /// Bare: a count of bytes.
+    fn put<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        from: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
+        room: [Span; 2],
     ) -> Result<usize, StreamEnd> {
         let out = &self.channel.out;
         let before = from.left();
-        let room = self.turn(at, me, before, until)?;
         let mut copied = Ok(());
         for span in room {
             let len = from.left().min(index(span.len.into()));
@@ -157,8 +189,7 @@ impl<S: Sys> Stream<S> {
         until: Until,
     ) -> Result<[Span; 2], StreamEnd> {
         let out = &self.channel.out;
-        let whole = (1..=WHOLE).contains(&bytes) && !wrong!(AByteIsRoomEnough);
-        let at_once = if whole { bytes as u64 } else { 1 };
+        let at_once = at_once(bytes);
         let mut got = out.wait(at, me, OutWant::Turn { at_once }, until)?;
         if let OutGot::Turn = got {
             got = out
@@ -169,11 +200,7 @@ impl<S: Sys> Stream<S> {
                     }
                 })?
         }
-        match got {
-            OutGot::Room(room) => Ok(room),
-            OutGot::Broken(why) => Err(StreamEnd::Host(why)),
-            OutGot::Turn | OutGot::ToSend(..) | OutGot::Over(_) | OutGot::Taken => stop(ANOTHER),
-        }
+        room(got)
     }
     /// What a write would find now. It waits for nothing, and a moment later it may be otherwise.
     pub fn look<H: Level>(&self, at: &mut At<'_, H>) -> Look {
@@ -205,6 +232,20 @@ impl<S: Sys> Stream<S> {
         until: Until,
     ) -> Result<usize, StreamEnd> {
         todo!("slice 3: standard input")
+    }
+}
+/// How much room a write of so many bytes wants before it begins.
+///
+/// Bare: counts of bytes.
+fn at_once(bytes: usize) -> u64 {
+    let whole = (1..=WHOLE).contains(&bytes) && !wrong!(AByteIsRoomEnough);
+    if whole { bytes as u64 } else { 1 }
+}
+fn room(got: OutGot) -> Result<[Span; 2], StreamEnd> {
+    match got {
+        OutGot::Room(room) => Ok(room),
+        OutGot::Broken(why) => Err(StreamEnd::Host(why)),
+        OutGot::Turn | OutGot::ToSend(..) | OutGot::Over(_) | OutGot::Taken => stop(ANOTHER),
     }
 }
 const ANOTHER: &str = "a wait for a stream got what it hadn't asked for";
@@ -315,8 +356,8 @@ impl<S: Sys> Channel<S> {
 /// wrote a million short lines slept about 20 times as often (#4570).
 const FRAMES: u8 = 4;
 /// Bytes of one write that lie side by side in the stream, whoever else writes. Linux promises that for as many into a
-/// pipe: `PIPE_BUF` in pipe(7). Every stream has at least so much room when
-/// it is empty. And from so much on, a pipe is writable for poll(2).
+/// pipe: `PIPE_BUF` in pipe(7). Every stream has at least so much room when it is empty. And from so much on, a pipe is
+/// writable for poll(2).
 pub const WHOLE: usize = PAGE;
 pub(crate) struct Outgoing<S: Sys> {
     /// A ring, as long as the run of frames that it got.
