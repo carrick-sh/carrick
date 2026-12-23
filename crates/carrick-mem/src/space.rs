@@ -5,6 +5,7 @@ use carrick_sync::{
     At, Current, Drain, Gate, Killed, LayoutL, Locked, MayWaitForever, PagesL, RwMutex, State,
     TablesL, Top,
 };
+use carrick_wire::check;
 use core::{marker::PhantomData, ptr::null};
 
 pub struct Space<S: Sys> {
@@ -18,13 +19,30 @@ struct Layout<S: Sys> {
 }
 
 impl<S: Sys> Pooled for Space<S> {
-    fn last(&mut self, at: &mut At<'_, Drain>) {
-        todo!()
+    /// Its tables go with its fields.
+    fn last(&mut self, _: &mut At<'_, Drain>) {
+        check(
+            !self.is_active(),
+            "PAGE: a space ended on a CPU that uses it",
+        );
     }
 }
 impl<S: Sys> Space<S> {
+    /// An empty one.
     pub fn new(at: &mut At<'_, Top>) -> Result<Ref<Space<S>>, NoMemory> {
-        todo!()
+        let memory = S::memory();
+        let table = memory.frames.take(at)?;
+        // SAFETY: it's zeroed and new, and the space keeps it for as long as the root.
+        let root = unsafe { S::A::new_root(table.frame()) };
+        let layout = Layout {
+            mappings: PhantomData,
+        };
+        let space = Space {
+            layout: RwMutex::new(layout),
+            tables: Locked::new(Tables::new(table)),
+            root,
+        };
+        Ref::new(at, &memory.spaces, space)
     }
     /// From now on this CPU's user addresses mean this space. It notes that in
     /// [`CpuHead::space`](carrick_arch::CpuHead::space), where a [`Transfer`](crate::Transfer) looks

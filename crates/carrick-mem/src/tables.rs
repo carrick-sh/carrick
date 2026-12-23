@@ -5,10 +5,18 @@ use carrick_sync::{At, Law, Level, MaySleep};
 use core::marker::PhantomData;
 
 pub(crate) struct Tables<S: Sys> {
-    /// Every table under the root. They are freed only with the space.
+    /// The first table, which the space's root names.
+    first: Counted<S>,
+    /// Every table under it. They are freed only with the space.
     tables: PhantomData<Counted<S>>,
 }
 impl<S: Sys> Tables<S> {
+    pub(crate) fn new(first: Counted<S>) -> Tables<S> {
+        Tables {
+            first,
+            tables: PhantomData,
+        }
+    }
     /// Absent to present, or more rights for the same page. Never from one page to another.
     pub(crate) fn fill(&mut self, va: UserVa, page: &PageRef<S>, to: Rights) {
         todo!()

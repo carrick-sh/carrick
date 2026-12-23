@@ -1,5 +1,5 @@
 //! Starts the bare guest on any backend, and says how a test ended.
-use crate::{CountRule, Shared, TESTS, TestRule};
+use crate::{CountRule, Shared, TESTS, TestRule, TestSpec};
 use carrick_machine::{
     Backend, Bell, CpuCount, CpuId, Gpa, GuestRam, HaltCode, KernelFile, Next, Roster, Stop,
     VmConfig, run_cpu,
@@ -119,10 +119,27 @@ pub fn passes_with<B: Backend>(
     end
 }
 
+/// Like [`passes`], for another kernel file with a list of its own.
+pub fn passes_of<B: Backend>(
+    tests: &[TestSpec],
+    kernel: &[u8],
+    own: B::Options,
+    test: &str,
+    cpus: u32,
+    rounds: u32,
+) -> End {
+    let end = run_of::<B>(tests, kernel, own, test, cpus, rounds);
+    assert_passed_of(tests, test, cpus, rounds, &end);
+    end
+}
+
 /// Asserts that `end` finished cleanly with no message, no crash record, and satisfied the test's
 /// [`crate::TestSpec`] rule in [`TESTS`].
 pub fn assert_passed(test: &str, cpus: u32, rounds: u32, end: &End) {
-    let spec = TESTS
+    assert_passed_of(TESTS, test, cpus, rounds, end)
+}
+fn assert_passed_of(tests: &[TestSpec], test: &str, cpus: u32, rounds: u32, end: &End) {
+    let spec = tests
         .iter()
         .find(|spec| spec.name == test)
         .unwrap_or_else(|| panic!("unknown test {test:?}"));
@@ -185,6 +202,28 @@ pub fn run<B: Backend>(kernel: &[u8], own: B::Options, test: &str, cpus: u32, ro
     run_with::<B>(kernel, own, test, cpus, rounds, |_| {})
 }
 
+/// Like [`run`], for another kernel file with a list of its own.
+pub fn run_of<B: Backend>(
+    tests: &[TestSpec],
+    kernel: &[u8],
+    own: B::Options,
+    test: &str,
+    cpus: u32,
+    rounds: u32,
+) -> End {
+    run_inner::<B>(
+        tests,
+        kernel,
+        own,
+        test,
+        cpus,
+        rounds,
+        Arc::new(|_| {}),
+        STUCK,
+        JOIN_WAIT,
+    )
+}
+
 /// Like [`run`], but runs `before_bind` on each CPU's thread before it binds to the VM.
 pub fn run_with<B: Backend>(
     kernel: &[u8],
@@ -195,6 +234,7 @@ pub fn run_with<B: Backend>(
     before_bind: impl Fn(CpuId) + Send + Sync + 'static,
 ) -> End {
     run_inner::<B>(
+        TESTS,
         kernel,
         own,
         test,
@@ -244,6 +284,7 @@ impl Drop for AbortOnPanic {
 
 #[expect(clippy::too_many_arguments, reason = "each caller varies its own few")]
 fn run_inner<B: Backend>(
+    tests: &[TestSpec],
     kernel: &[u8],
     own: B::Options,
     test: &str,
@@ -254,7 +295,7 @@ fn run_inner<B: Backend>(
     join_wait: Duration,
 ) -> End {
     assert!(rounds > 0, "{test}: rounds must be at least 1");
-    let number = TESTS.iter().position(|spec| spec.name == test);
+    let number = tests.iter().position(|spec| spec.name == test);
     let number = number.unwrap_or_else(|| panic!("unknown test {test:?}")) as u32;
     let kernel = KernelFile::parse(kernel, B::MACHINE).expect("the guest's own file");
     let cpus = CpuCount::new(cpus).expect("a possible number of CPUs");
