@@ -1118,7 +1118,7 @@ impl<S: Sys> Channel<S> { pub(crate) fn answered(this: &Ref<Self>, at: &mut At<'
 
 *Faked:* the CPU and the host. `fake_cpu/host.rs` has a host that never answers by itself. A test takes each request, keeps it, and answers what it likes. The fake CPU knows when every CPU sleeps and nothing is on its way to one. So "the kernel doesn't do that yet" is a kernel that sleeps, and needs no time limit. A test can also hold whoever comes to an address of its program. That CPU then counts as one that sleeps. So two CPUs meet in the middle of a copy, each time and not by luck.
 
-The host remembers jobs, offers and streams as `carrick`'s own does (`fake_cpu/book.rs`). So every test ends at once if the kernel uses a stream that isn't open or an offer that nobody made, or reports a job that hasn't loaded, or one with an `Open` still unanswered.
+The host remembers jobs, offers and streams as `carrick`'s own does (`fake_cpu/book.rs`). So every test ends at once if the kernel uses a stream that isn't open or an offer that nobody made, or reports a job that hasn't loaded, or one with an `Open` still unanswered. It also ends if the kernel breaks one of three rules of its own, which `carrick` doesn't ask for: one `Send` of a stream at a time, no `Close` beside it, and no other `Send` after an error.
 
 *Tests,* in `carrick-ladder/tests/streams.rs`, with the kernel that ships:
 
