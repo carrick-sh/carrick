@@ -466,8 +466,18 @@ mod linux {
                 Err(io::Error::last_os_error())
             })
         };
-        let Ok(child) = run.spawn() else {
-            return Fails;
+        let child = match run.spawn() {
+            // What Linux says of a file that it won't run, execve(2). The last two are for a file that names an
+            // interpreter behind its own end. Any other error isn't about the file.
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENOEXEC | libc::EIO | libc::EINVAL)
+                ) =>
+            {
+                return Fails;
+            }
+            child => child.expect("Linux starts a process"),
         };
         let ended = follow(child.id() as libc::pid_t);
         assert_ne!(ended.signal(), Some(libc::SIGALRM), "it never ends");
@@ -501,14 +511,16 @@ mod linux {
         assert!(!libc::WIFSTOPPED(next()));
         ExitStatus::from_raw(signal)
     }
-    /// Root may use the addresses that a null pointer points to.
-    fn null_may_be_mapped() -> bool {
-        let how = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED;
-        // SAFETY: nothing is there, or a Rust program wouldn't run. Then it goes away again.
-        unsafe {
-            let at = libc::mmap(ptr::null_mut(), PAGE, libc::PROT_NONE, how, -1, 0);
+    /// What Linux does with a program at an address to which a null pointer may point. Root may use them all,
+    /// and for others the first one is a setting.
+    fn so_low(at: u64) -> Linux {
+        let how = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE;
+        // SAFETY: it takes no place that something has, and goes away again.
+        let may = unsafe {
+            let at = libc::mmap(at as *mut _, PAGE, libc::PROT_NONE, how, -1, 0);
             at != libc::MAP_FAILED && libc::munmap(at, PAGE) == 0
-        }
+        };
+        if may { Runs } else { Fails }
     }
 
     #[test]
@@ -535,12 +547,15 @@ mod linux {
             };
             file(&header, &[good], 1)
         };
+        let named = |offset: u64| Segment {
+            kind: SegmentKind::INTERPRETER,
+            ..load(R, offset, 0, 16, 16)
+        };
         let spoilt = |at: usize, value: u8| {
             let mut file = one(good, AT);
             file[at] = value;
             file
         };
-        let null = if null_may_be_mapped() { Runs } else { Fails };
 
         // What Linux does, whether we take it, and the file. `Varies` is for what depends on Linux's version.
         let table: Vec<(&str, Linux, bool, Vec<u8>)> = vec![
@@ -655,6 +670,18 @@ mod linux {
                 false,
                 with(other(SegmentKind::INTERPRETER)),
             ),
+            (
+                "an interpreter's name behind the end of the file",
+                Fails,
+                false,
+                with(named(4 * P)),
+            ),
+            (
+                "an interpreter's name where no file can have one",
+                Fails,
+                false,
+                with(named(1 << 63)),
+            ),
             ("an object file", Fails, false, kind(FileKind(1))),
             ("a core dump", Fails, false, kind(FileKind(4))),
             (
@@ -708,13 +735,13 @@ mod linux {
             ),
             (
                 "where a null pointer points",
-                null,
+                so_low(0),
                 false,
                 one(load(RX, P, 0, P, P), 0),
             ),
             (
                 "where a null pointer points a little further",
-                null,
+                so_low(P),
                 false,
                 one(load(RX, P, P, P, P), P),
             ),
@@ -828,8 +855,9 @@ mod linux {
                     u128::from(s.offset.0) + u128::from(s.file_len) > end
                 }
                 Err(BadProgram::OutOfReach(s)) => {
-                    let more = cfg!(target_arch = "aarch64") && s.address.0 >> 48 == 0;
-                    s.address.0 < 1 << 16 || more
+                    // Some CPUs have more than 47 bits of them, for both architectures.
+                    let end = s.address.0.saturating_add(s.memory_len);
+                    s.address.0 < 1 << 16 || (UserVa::END + 1..1 << 56).contains(&end)
                 }
                 Err(BadProgram::Overlaps(_) | BadProgram::TooMany | BadProgram::BadEntry(_)) => {
                     true
