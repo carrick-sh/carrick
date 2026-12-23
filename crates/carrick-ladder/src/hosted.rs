@@ -2,7 +2,7 @@
 //! host that does as it's told.
 use crate::{
     fake_cpu::{Asked, FakeCpu, Host, Setup, Step},
-    toy::{EXIT, TOY, Toy, WRITE_LINE},
+    toy::{EXIT, START_BESIDE, TOY, Toy, WRITE_LINE},
 };
 use carrick_arch::CpuId;
 use carrick_kernel::run;
@@ -121,6 +121,45 @@ fn tell(host: &mut Host, verb: Verb, job: u32) {
     assert!(wanted, "the kernel sleeps, and wants no command")
 }
 
+/// What a writer writes again and again. The first writer's bytes are small numbers, and the second one's are big.
+pub fn line(first: u8) -> Vec<u8> {
+    const LINE: u8 = 32;
+    (first..first + LINE).collect()
+}
+pub const FIRST: u8 = 1;
+pub const SECOND: u8 = 200;
+/// A program that writes its line so many times. If `child` isn't 0, it has a child that writes the other line so
+/// many times, into the same stream. It comes to `WAIT` first, and to `OWN_LINE` with its first line.
+pub fn writers(times: u64, child: u64) -> Vec<u8> {
+    let writer = |line_at: usize, line: &[u8], times: u64| {
+        let back = Step::Repeat {
+            back: 1,
+            times: times - 1,
+        };
+        code(&[write(CODE + line_at as u64, line.len()), back, LEAVE])
+    };
+    let steps = |n: usize| n * Step::LEN as usize;
+    if child == 0 {
+        return [writer(steps(3), &line(FIRST), times), line(FIRST)].concat();
+    }
+    let child = [writer(steps(3), &line(SECOND), child), line(SECOND)].concat();
+    let start = [START_BESIDE, CODE + steps(5) as u64, child.len() as u64];
+    let own_line = steps(5) + child.len();
+    assert_eq!(CODE + own_line as u64, OWN_LINE);
+    let own = writer(own_line, &line(FIRST), times);
+    let first = code(&[Step::Load(WAIT), Step::Call(start)]);
+    [first, own, child, line(FIRST)].concat()
+}
+/// Behind eight steps and the child's line. The child's own code and line are shorter than that.
+pub const OWN_LINE: u64 = CODE + 8 * Step::LEN + 32;
+/// What each of the two has written, in the order in which it came. And what each should have written.
+pub fn sorted(all: &[u8], times: u64, child: u64) -> [(Vec<u8>, Vec<u8>); 2] {
+    [(FIRST, times), (SECOND, child)].map(|(first, times)| {
+        let its = |byte: &u8| (*byte >= SECOND) == (first == SECOND);
+        let got = all.iter().copied().filter(its).collect();
+        (got, line(first).repeat(times as usize))
+    })
+}
 /// A host that is as slow as one can be: it takes bytes only when the kernel sleeps, and no more than `most` at
 /// a time. It answers the rest at once.
 pub struct Slow {
@@ -149,14 +188,30 @@ impl Slow {
     }
     /// Until the kernel sleeps and wants nothing more. `see` sees each request before it is answered.
     pub fn serve(&mut self, host: &mut Host, mut see: impl FnMut(&Slow, &Request)) {
+        let kept = self.keep(host, |slow, request| {
+            see(slow, request);
+            false
+        });
+        assert!(kept.is_empty())
+    }
+    /// The same, but it doesn't answer what `keeps` says yes to.
+    pub fn keep(
+        &mut self,
+        host: &mut Host,
+        mut keeps: impl FnMut(&Slow, &Request) -> bool,
+    ) -> Vec<Asked> {
+        let mut kept = Vec::new();
         loop {
             if let Some(asked) = host.next_request() {
-                see(self, &asked.request);
-                self.take(host, asked);
+                if keeps(self, &asked.request) {
+                    kept.push(asked)
+                } else {
+                    self.take(host, asked)
+                }
             } else if !self.sends.is_empty() {
                 self.take_bytes(host)
             } else {
-                return;
+                return kept;
             }
         }
     }
@@ -210,5 +265,17 @@ impl Slow {
         let to = self.open.get_mut(&stream.0);
         to.expect("sends to what isn't open").extend(some);
         host.answer(asked, took(some.len()))
+    }
+}
+
+/// The same numbers each time. Which request comes when is still up to the CPUs.
+pub struct Dice(pub u64);
+impl Dice {
+    /// Less than `n`. This is Marsaglia's xorshift.
+    pub fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
     }
 }
