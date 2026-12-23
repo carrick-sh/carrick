@@ -189,6 +189,7 @@ fn run(cx: &mut Cx, space: &Space, start: Start, says: [&[u8]; 2]) {
     loop {
         let trap = next(&mut regs);
         assert_eq!(trap, Trap::Syscall { imm: 0 }, "at {:#x}", regs.pc());
+        #[expect(clippy::disallowed_methods, reason = "this is the program's door here")]
         let (call, [a, b, c, ..]) = regs.call();
         if call == Call::Write {
             let fd = a.fd().expect("one that may be open");

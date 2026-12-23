@@ -17,6 +17,9 @@ pub trait LinuxRegs: UserRegs {
     /// What Linux calls this CPU, in `AT_PLATFORM` and in uname(2).
     const PLATFORM: &'static CStr;
     /// The arguments are in the same order on both CPUs.
+    ///
+    /// Only for the door, once for each call, and `clippy.toml` sees to that. Each time gives six arguments that nobody
+    /// has read yet.
     fn call(&self) -> (Call, [Arg; 6]);
     fn answer(&mut self, a: Answer);
 }

@@ -43,9 +43,21 @@ fn arm(call: u64, args: [u64; 6]) -> Arm {
     regs.general[8] = call;
     regs
 }
+/// As the door does it.
+#[expect(clippy::disallowed_methods, reason = "this looks at just that")]
+fn call_of(regs: &impl LinuxRegs) -> (Call, [Arg; 6]) {
+    regs.call()
+}
+#[expect(
+    clippy::disallowed_methods,
+    reason = "what the door should make of a program's numbers"
+)]
+fn range_of(at: u64, len: usize) -> Option<UserRange> {
+    UserRange::new(at, len)
+}
 /// The same on both CPUs. `call` has a number for each.
 fn both(call: [u64; 2], args: [u64; 6]) -> [(Call, [Arg; 6]); 2] {
-    [x86(call[0], args).call(), arm(call[1], args).call()]
+    [call_of(&x86(call[0], args)), call_of(&arm(call[1], args))]
 }
 const WRITE: [u64; 2] = [1, 64];
 const EXIT_GROUP: [u64; 2] = [231, 94];
@@ -118,7 +130,7 @@ fn every_call_of_the_slice_has_a_place() {
     // Each argument says its own place, as x86-64 has them.
     let places = |args: [Arg; 6]| args.map(|arg| arg.exit_code().get());
     for (number, want) in x86_64::CALLS {
-        let (call, args) = x86((*number).into(), [1, 2, 3, 4, 5, 6]).call();
+        let (call, args) = call_of(&x86((*number).into(), [1, 2, 3, 4, 5, 6]));
         assert_eq!(call, *want);
         assert_eq!(places(args), [1, 2, 3, 4, 5, 6], "{call:?}'s arguments");
     }
@@ -133,7 +145,7 @@ fn every_call_of_the_slice_has_a_place() {
             if clones { 4 } else { 5 },
             6,
         ];
-        let (call, args) = arm((*number).into(), registers).call();
+        let (call, args) = call_of(&arm((*number).into(), registers));
         assert_eq!(call, *want);
         assert_eq!(places(args), [1, 2, 3, 4, 5, 6], "{call:?}'s arguments");
     }
@@ -252,7 +264,7 @@ fn a_buffer_is_all_in_the_user_half() {
         (1, u64::MAX, false),
     ] {
         for (_, [_, buffer, count, ..]) in both(WRITE, [1, at, len, 0, 0, 0]) {
-            let want = good.then(|| UserRange::new(at, len as usize).unwrap());
+            let want = good.then(|| range_of(at, len as usize).unwrap());
             let want = want.ok_or(Errno::EFAULT);
             assert_eq!(
                 buffer.buffer_of_read_or_write(count),
@@ -291,7 +303,7 @@ fn an_address_is_in_the_user_half() {
 fn a_length_is_read_as_its_call_does() {
     const MOST: u64 = ByteCount::MAX as u64;
     const TOP: u64 = UserVa::END;
-    let at = |from, len| Ok(UserRange::new(from, len as usize).unwrap());
+    let at = |from, len| Ok(range_of(from, len as usize).unwrap());
     let bad = Err(Errno::EFAULT);
     for (from, len, whole, capped) in [
         (4096, 0, at(4096, 0), at(4096, 0)),
@@ -349,7 +361,7 @@ fn writev_looks_at_all_its_pieces_first() {
         };
         let all: Vec<_> = pieces.iter().map(of).collect();
         let got = pieces_of_writev(&all).map(|parts| parts.collect::<Vec<_>>());
-        let range = |&(from, len): &(u64, u64)| UserRange::new(from, len as usize).unwrap();
+        let range = |&(from, len): &(u64, u64)| range_of(from, len as usize).unwrap();
         let want = want.map(|parts| parts.iter().map(range).collect::<Vec<_>>());
         assert_eq!(got, want, "{what}: {pieces:x?}");
     }
@@ -375,7 +387,7 @@ fn a_number_that_means_nothing_is_the_calls_own_error() {
 /// `tests/linux.rs` asks real Linux for all of these. It reads the low half of a count.
 #[test]
 fn each_call_counts_its_records_in_its_own_way() {
-    let at = |from, len| Ok(UserRange::new(from, len).unwrap());
+    let at = |from, len| Ok(range_of(from, len).unwrap());
     const TOP: u64 = UserVa::END;
     const HIGH: u64 = 1 << 32;
     let (bad, many) = (Err(Errno::EFAULT), Err(Errno::EINVAL));

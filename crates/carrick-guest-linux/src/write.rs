@@ -3,13 +3,13 @@
 //! It finds a program's mistakes in Linux's order: first the descriptor, then whether the whole buffer is in the
 //! user half, then whether anybody reads, and only then the bytes.
 use crate::{
-    ReadOrWriteBuffer, arguments,
+    NotCopied, ReadOrWriteBuffer, arguments,
     linux::{Early, LinuxThread},
 };
 use carrick_arch::PAGE;
 use carrick_kernel::{Cx, Kill, Stream, StreamEnd, WHOLE};
 use carrick_linux_abi::{ByteCount, Errno, Fd};
-use carrick_mem::{AccessError, Sys, Transfer, UserRange};
+use carrick_mem::{Sys, Transfer, UserRange};
 use carrick_sync::{Ended, Until};
 use carrick_wire::{HostError, Racy, check, must, stop, wrong};
 
@@ -90,13 +90,11 @@ fn split(all: UserRange, n: usize) -> (UserRange, UserRange) {
     let parts = all.split_at(n.min(all.len()));
     must(parts, "a range is as long as it says")
 }
-/// For a record that the program's memory should have, or take. If there is no memory for the page, its
-/// [`Place`](crate::Place) has ended the process already.
-impl From<AccessError> for Early {
-    fn from(why: AccessError) -> Self {
+impl From<NotCopied> for Early {
+    fn from(why: NotCopied) -> Self {
         match why {
-            AccessError::Fault { .. } => Errno::EFAULT.into(),
-            AccessError::Killed(_) | AccessError::NoMemory => Early::Dying,
+            NotCopied::Fault => Errno::EFAULT.into(),
+            NotCopied::Dying => Early::Dying,
         }
     }
 }
@@ -118,4 +116,21 @@ fn early<S: Sys>(cx: &mut Cx<'_, S>, why: StreamEnd) -> Early {
             HostError::Denied | HostError::Unsupported | HostError::Unanswered | HostError::Failed,
         ) => Errno::EIO.into(),
     }
+}
+
+/// Whoever copies with a [`Transfer`] of its own has to say what a page without memory means: `not_copied` ends the program,
+/// and a new space for `execve` only fails. So `?` alone must not build. If it did, both of these would fit, and the
+/// compiler couldn't tell which one is meant.
+#[cfg(test)]
+mod a_bare_copy_is_no_answer {
+    use super::Early;
+    use carrick_mem::AccessError;
+
+    trait IsNoAnswer<Why> {
+        const YES: () = ();
+    }
+    impl<T> IsNoAnswer<()> for T {}
+    struct FromACopy;
+    impl<T: From<AccessError>> IsNoAnswer<FromACopy> for T {}
+    const _: () = <Early as IsNoAnswer<_>>::YES;
 }

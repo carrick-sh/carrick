@@ -17,6 +17,10 @@ pub(crate) fn enter<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>)
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one time that a call's registers are read"
+    )]
     let (call, all) = cx.regs().call();
     let passed = Passed::new(all);
     let answer = match call {
