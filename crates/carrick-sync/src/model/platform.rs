@@ -243,8 +243,8 @@ unsafe impl<const ONE: bool> Platform for Loom<ONE> {
         let clocks = unsafe { &*CLOCKS.get().cast::<[Timers<Self>; 2]>() };
         &clocks[CPU.with(|c| c.get())]
     }
-    fn time_was_set(_: &Timers<Self>, earlier: bool) {
-        if earlier {
+    fn time_was_set(_: &Timers<Self>, alarm: AlarmIs) {
+        if alarm == AlarmIs::TooLate {
             note!("an earlier time")
         }
     }

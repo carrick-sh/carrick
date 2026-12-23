@@ -10,8 +10,8 @@ use crate::{
 use carrick_arch::{Arch, CpuHead, CpuId, KernelStack, SavedSp, Ticks};
 use carrick_mem::{Memory, Ref, Space, Sys};
 use carrick_sync::{
-    At, Clock, CpuL, Drain, DrainList, Keep, Law, Level, Locked, MaySleep, OnCpu, Platform,
-    RawLock, SpinLock, Timers,
+    AlarmIs, At, Clock, CpuL, Drain, DrainList, Keep, Law, Level, Locked, MaySleep, OnCpu,
+    Platform, RawLock, SpinLock, Timers,
 };
 use carrick_wire::{Count, CrashRecord, Event, check, must, stop, wrong};
 use core::{
@@ -200,12 +200,12 @@ unsafe impl<A: Arch> Platform for Real<A> {
     fn clock() -> &'static Timers<Self> {
         &ThisCpu::<Self>::mine().timers
     }
-    fn time_was_set(clock: &Timers<Self>, earlier: bool) {
+    fn time_was_set(clock: &Timers<Self>, alarm: AlarmIs) {
         check(
-            ptr::eq(clock, Self::clock()) || !earlier && wrong!(LaterTimeOnAnyClock),
+            ptr::eq(clock, Self::clock()) || alarm == AlarmIs::Right && wrong!(LaterTimeOnAnyClock),
             "TIME: somebody waits for a time on another CPU's clock",
         );
-        if earlier && !wrong!(EarlierTimeForgotten) {
+        if alarm == AlarmIs::TooLate && !wrong!(EarlierTimeForgotten) {
             A::cpu().pending.fetch_or(CpuHead::EARLIER, SeqCst);
         }
     }

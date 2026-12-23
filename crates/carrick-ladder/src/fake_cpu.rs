@@ -1,7 +1,7 @@
 //! A CPU made of host threads, so that neutral crates run as ordinary tests.
 use carrick_arch::*;
 use carrick_mem::{Memory, Sys};
-use carrick_sync::{At, Drain, DrainList, MaySleep, Platform, RawLock, SpinLock, Timers};
+use carrick_sync::{AlarmIs, At, Drain, DrainList, MaySleep, Platform, RawLock, SpinLock, Timers};
 use carrick_wire::Count;
 use std::{
     cell::UnsafeCell,
@@ -47,7 +47,7 @@ unsafe impl Platform for Fake {
     fn clock() -> &'static Timers<Fake> {
         todo!()
     }
-    fn time_was_set(clock: &Timers<Fake>, earlier: bool) {
+    fn time_was_set(clock: &Timers<Fake>, alarm: AlarmIs) {
         todo!()
     }
     fn try_again(tries: u32) -> bool {
