@@ -50,7 +50,8 @@ fn hear_an_interrupt() {
 ///
 /// A hypervisor hides that deadlock: once it takes a waiting CPU off its core, nobody waits for its
 /// answer. Then every round only takes long. So each CPU also sees for itself that interrupts reach it, and
-/// wants an answer to its flush. That takes a host that runs two of our CPUs at once.
+/// flushes until another has answered. That takes a host that runs two of our CPUs at once. Whether an answer
+/// is a true one, the CPU layer itself checks.
 pub fn path_answers_a_flush(cx: &mut Cx) {
     assert!(cx.cpus >= 2, "nobody else is there to answer");
     if cx.cpu == FIRST {
@@ -112,12 +113,9 @@ pub fn path_answers_a_flush(cx: &mut Cx) {
                     }
                     lock();
                     first_word(copy).store(BEFORE, Relaxed);
-                    let mut unanswered = 0;
+                    // Until somebody answers. The host may have parked all the others when a flush begins, and
+                    // then nobody has to. It can do that any number of times in a row.
                     while !replace(own) {
-                        // Somebody was running when it began. The host would have to park them all
-                        // within microseconds, each time.
-                        unanswered += 1;
-                        assert!(unanswered < 10, "nobody answers a flush");
                         while others().all(programs::is_parked) {
                             core::hint::spin_loop();
                         }
