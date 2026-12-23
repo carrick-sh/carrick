@@ -455,6 +455,7 @@ impl<T: Law, L: Level> Locked<T, L> {
 | 20 | `LayoutL` | sleeping, prompt | an address space's mappings | per space |
 | 30 | `FamilyL` (Linux) | spin | parents, groups, sessions, pid tables | per Linux family |
 | 40 | `SignalsL` (Linux) | spin | pending signals, handlers, stop state | per process |
+| 45 | `ContainerL` | spin gate | the processes of a container | per container |
 | 50 | `MembersL` | spin gate | threads of a process | per process |
 | 60 | `ObjectL` | spin gate | pipes, sockets, futex buckets, child lists, mutex words | per object |
 | 65 | `ObserverL` | spin gate | epoll ready lists | per epoll |
@@ -464,7 +465,7 @@ impl<T: Law, L: Level> Locked<T, L> {
 | 90 | `CpuL` | spin | run queue and timers | per CPU |
 | 95 | `HeapL` | spin | page allocator, behind per-CPU caches | global |
 
-Ranks 30 to 49 are free for a personality's own locks. Linux and NT locks never nest, because neither module calls the other.
+Ranks 30 to 44 are free for a personality's own locks. Linux and NT locks never nest, because neither module calls the other.
 
 Two locks of one level are held together only by `requeue` and wait-for-all, which sort by address. Moving a dead parent's children takes the two parents' gates one after the other, under `FamilyL`.
 

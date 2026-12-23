@@ -93,7 +93,7 @@ Cite them by name in review. *Type* means it doesn't compile. *Check* means the 
 | **STACK** | No kernel stack uses more than 12 of its 16 KiB. No recursion, and no page-sized locals | Test: the idle check reads how deep every stack has ever been. Lint: large frames |
 | **CLEAN** | Nothing is left behind. After 2N rounds of a workload the kernel has as many frames, pieces of the heap, stacks and slots out as after N | Test: exact, on every workload of the ladder. It counts when the last CPU goes idle: no thread runs then, and every drain list is empty |
 
-**How a release works.** Locks and turns are closures, so `?` can't skip the release. The few values that must be spent (`Shootdown`, `Runnable`, `Loan`, `OldSpace`, `ForkReady`) have a method that takes `at`. Dropping one stops a checked build: one with debug assertions, which hosted tests have, and the ladder's own kernel. In the product a dropped `Shootdown` finishes on the spot, because a flush and a last count need no token. The others carry an errand of their own, which goes on the drain list.
+**How a release works.** Locks and turns are closures, so `?` can't skip the release. The few values that must be spent (`Shootdown`, `Loan`, `OldSpace`) have a method that takes `at`. Dropping one stops a checked build: one with debug assertions, which hosted tests have, and the ladder's own kernel. In the product a dropped `Shootdown` finishes on the spot, because a flush and a last count need no token. The others carry an errand of their own, which goes on the drain list.
 
 **When the kernel contradicts itself, the machine stops.** There's no judging how far the damage went. It stops through one function, `carrick_wire::stop`, which `check` and `must` call, and **only because a law of its own is broken**. A program can't cause that, whatever it passes. Nor can memory that has run out, or a host that says no. An answer from the host that makes no sense can.
 
@@ -413,7 +413,7 @@ impl<S: Sys> Transfer<'_, S> {
     pub fn put<H: MayWaitForever>(&mut self, at: &mut At<H>, me: &Current<S>, from: &Racy<'_>) -> Result<(), AccessError>;
     pub fn get<H: MayWaitForever>(&mut self, at: &mut At<H>, me: &Current<S>, to: &Racy<'_>) -> Result<(), AccessError>;
 }
-pub enum AccessError { Killed(Killed), Fault { done: usize } }
+pub enum AccessError { Killed(Killed), NoMemory, Fault { done: usize } }  // slice 2: `NoMemory`. A page of the program itself has none
 
 // private to the crate, slice 1
 struct Heap<S: Sys> { sizes: [Locked<OneSize, HeapL, S>; 7] }  // 64 to 4,096 bytes. Every pool takes from here
@@ -448,15 +448,23 @@ pub enum Phase { Open, Narrowing(ThreadId), Ending(End), Closed(End) }  // in Ga
 pub enum Kill { Asked, OutOfMemory }  // only its own program can say that it has exited, or made a mistake
 impl<A: Arch> Process<A> {
     pub fn end<H: Level>(&self, at: &mut At<H>, why: Kill);  // anyone who holds a Ref; code is 0
-    pub fn narrow(&self, at: &mut At<Top>, me: &Current) -> Result<Sole, Ended>;  // exec
-    pub fn commit_space(&self, s: &Sole, at: &mut At<Drain>, cpu: &ThisCpu<A>, mine: &mut ActiveSpace<A>, new: Ref<Space<A>>) -> OldSpace<A>;
-    pub fn reopen(&self, s: Sole, at: &mut At<Top>);
     pub fn closed(&self, at: &mut At<Top>, me: &Current, until: Until) -> Result<End, Ended>;
+    pub fn container(&self) -> &Ref<Container<A>>;  // the one that it's in for life
+}
+pub struct Container<A: Arch> { census: Gate<Census<A>, ContainerL> }  // slice 2: all that one launch has started
+impl<A: Arch> Container<A> {
+    pub fn end<H: Level>(&self, at: &mut At<H>, why: Kill);  // everybody in it, in one hold
+    pub fn empty(&self, at: &mut At<Top>, me: &Current, until: Until) -> Result<End, Ended>;  // how the first one ended
 }
 impl<A: Arch> Cx<'_, A> {
     pub fn end_process(&mut self, end: End);  // only a process sets its own code
     pub fn thread(&self) -> &Ref<Thread<A>>;  // for a personality that wants to `post` to it later
+    pub fn fork(&mut self, child: Roles<A>, change: impl FnOnce(&mut A::Regs)) -> Result<ForkReady<A>, NoFork>;  // nobody can see it yet. To give it up, drop it
+    pub fn narrow(&mut self) -> Result<Sole, Killed>;  // exec, like the next two
+    pub fn commit_space(&mut self, s: &Sole, new: Ref<Space<A>>) -> OldSpace<A>;
+    pub fn reopen(&mut self, s: Sole);
 }
+impl<A: Arch> ForkReady<A> { pub fn commit<H: Spin>(self, at: &mut At<H>) -> Result<Forked<A>, Killed>; }  // the child's process and thread, for its family
 impl<A: Arch> Kernel<A> { pub fn launch(&'static self, at: &mut At<Top>, what: Launch) -> Result<Ref<Process<A>>, StartError>; }
 ```
 
@@ -474,7 +482,9 @@ impl<A: Arch> Kernel<A> { pub fn launch(&'static self, at: &mut At<Top>, what: L
 - **How a thread goes:** `ThreadRole::ending`, which may touch user memory; drop its references; `retire`. The last one out lets go of the space together with its CPU, which frees a vfork parent, then runs `ProcessRole::ending`, which closes files and makes the zombie last. `leave` ends it.
 - **Nobody gives back the stack that they stand on.** Each thread holds one count on itself. When it leaves for good, it switches to the CPU's own stack. There the scheduler drops that count, and stack, thread and process go back. So `closed` can return a moment before the last stack is back. *(slice 1)*
 - **An exiting thread always clears its thread-id word.** It may use a small reserve of frames that nothing else can, so it never gives up and never waits for memory that only its own exit would free.
-- **Fork commits** unless the caller is being killed, its container is ending, or a signal was sent to its whole group meanwhile. A group sender marks each member under `FamilyL`. Other signals wait for the fork, as on Linux since 4.20.
+- **Fork commits** unless the caller is being killed, its container is ending, or a signal was sent to its whole group meanwhile. `commit` looks for the kill, and a container that ends has killed everybody in it in one hold, so that is the same look. The personality looks for the signal itself, before the commit and in the same hold, because the core doesn't know what an alert means. A group sender marks each member under `FamilyL`. Other signals wait for the fork, as on Linux since 4.20.
+- **The child runs once the commit's caller has opened its last spinlock,** like a thread that was woken. So its family knows it before it does anything, and nobody can commit a child and forget to start it.
+- **A container ends with its first process,** and a job waits until it is empty. Nobody can fork out of one that ends: the child is in it by then, or the parent has been killed.
 
 ### 4.7 Personalities (`carrick-kernel`)
 
@@ -641,10 +651,10 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 **2. `read(3, buf, 4096)` from an image, `buf` never touched** (slice 3). `sys_read` locks the file position (`PositionL`) → `Node::read` → the page is the image's first frame plus the offset, always present → `Transfer::put`: the CPU's copy is refused → `resolve` takes a zeroed spare, the layout lock (shared), the mapping's private pages and `TablesL`, fills the entry and copies in that hold. *Ranks 8, 20, 70, 80. No exit: if the host has to read its disk, its own kernel does that underneath.*
 
 **3. A dynamically linked program: fork, exec, exit** (slices 2 and 3).
-1. **Fork.** `Space::duplicate`: layout lock held alone → `Tables::change` → `Shootdown::release` → copy the page references. Under `FamilyL`: may it commit (4.6)? → `ForkReady::commit`, which can't fail → `Runnable::place`. The child's tables are empty, so its first instruction faults and `resolve` fills the entry.
+1. **Fork.** `Space::duplicate`: layout lock held alone → `Tables::change` → `Shootdown::release` → copy the page references. Under `FamilyL`: was a signal sent to the whole group (4.6)? → `ForkReady::commit`, which only a kill refuses → the family gets the child's process and thread. The child runs once that lock is open. Its tables are empty, so its first instruction faults and `resolve` fills the entry.
 2. **Exec.** `Dir::lookup` → build a new `Space`: the program and `ld.so` are private mappings over image pages, and the arguments come from the old space. All of that can fail harmlessly. Then `narrow` → `Sole` → `commit_space` → reset handlers, close `CLOEXEC` → `reopen` → `OldSpace::release(at)`, which frees a vfork parent.
 3. **`ld.so` runs.** A code page faults → `resolve` → `publish_code` if it's new → fill. A write to a data page copies it.
-4. **Exit.** `Cx::end_process(End { Exited, 0 })` → the order in 4.6 → the zombie goes into the parent's gate, which grants its `wait4` → `leave` → `Closed`, which grants the exit report's node.
+4. **Exit.** `Cx::end_process(End { Exited, 0 })` → the order in 4.6 → the zombie goes into the parent's gate, which grants its `wait4` → `Closed` → it leaves its container. If it was the last one there, that grants the exit report's node.
 
 **4. A kill reaches a thread waiting for input that never comes** (slice 5). T sleeps in `stream.in.wait(Bytes)`. `sys_kill` → under `FamilyL`, `Process::end(Kill::Asked)` → the `KILL` bit goes into T's word, and T is queued to run. `wait` returns `Err(Killed)`, `?` carries it up, and `leave_kernel` starts the exit. The `Recv` still belongs to the stream, so a late reply harms nobody. *In slice 9, a thread renaming a file on the host waits for the answer instead. If none ever comes, the embedder can call `Folder::abandon()`: every waiting program gets an I/O error, and nobody learns whether the change happened (charter decision 10).*
 
