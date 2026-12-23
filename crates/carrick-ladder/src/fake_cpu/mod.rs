@@ -342,7 +342,7 @@ impl Fake {
     }
 }
 
-/// Which of a thread's next allocations have to fail.
+/// Which of a thread's next requests for frames find none. The heap asks for one when it has no spare piece.
 #[derive(Clone, Copy, Debug)]
 pub enum Refuse {
     /// Only this one, counted from 0. So whoever tries again gets it.
@@ -355,7 +355,7 @@ std::thread_local! {
     static REFUSE: Cell<Option<(Refuse, u32)>> = const { Cell::new(None) };
 }
 impl Refuse {
-    /// Does `f` on this thread, and says too whether it came to an allocation that was refused.
+    /// Does `f` on this thread, and says too whether it came to a request that was refused.
     pub fn during<R>(self, f: impl FnOnce() -> R) -> (R, bool) {
         REFUSE.set(Some((self, 0)));
         let done = f();

@@ -60,9 +60,6 @@ impl<S: Sys> Stacks<S> {
     }
     /// One that was given back, or else a new one, filled with [`KernelStack::UNUSED`].
     pub fn take<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<KernelStack, NoMemory> {
-        if !S::may_allocate() {
-            return Err(NoMemory);
-        }
         let spare = self.free.with(at, |free, _| free.spare.pop());
         let stack = match spare {
             // SAFETY: `give` put it there, whole, and now it's ours.

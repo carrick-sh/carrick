@@ -211,11 +211,12 @@ impl<S: Sys> Frames<S> {
         at: &mut At<'_, H>,
         n: u8,
     ) -> Result<Run<S>, NoMemory> {
-        if n > LARGEST || !S::may_allocate() {
+        if n > LARGEST {
             return Err(NoMemory);
         }
         let found = self.free.with(at, |free, _| {
-            let found = self.find(free, n)?;
+            // All memory comes from here, so this is the one place where it runs out.
+            let found = S::may_allocate().then(|| self.find(free, n)).flatten()?;
             free.out += 1 << n;
             Some(found)
         });

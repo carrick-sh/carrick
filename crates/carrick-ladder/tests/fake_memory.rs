@@ -20,6 +20,7 @@ use memory_tests::{free_frames, out};
 use std::{
     array,
     collections::BTreeSet,
+    iter, mem,
     sync::{
         LazyLock,
         atomic::{
@@ -184,49 +185,109 @@ const MAKERS: [(&str, Make); 5] = [
         Bytes::<Fake>::new(at, &[1; 5 * PAGE]).map(drop)
     }),
 ];
-/// Nobody has anything now.
-fn nothing_is_out(cx: &mut Cx, after: &str) {
-    assert_eq!(finding(cx), Ok(()), "{after}");
-    let left = [
+/// What is out: frames, objects and stacks.
+fn left() -> [u64; 3] {
+    [
         out(Count::FrameOut, Count::FrameBack),
         out(Count::ObjectMade, Count::ObjectEnded),
         out(Count::StackOut, Count::StackBack),
-    ];
-    assert_eq!(left, [0; 3], "something stayed behind after {after}");
+    ]
+}
+/// Nobody has anything now.
+fn nothing_is_out(cx: &mut Cx, after: &str) {
+    assert_eq!(finding(cx), Ok(()), "{after}");
+    assert_eq!(left(), [0; 3], "something stayed behind after {after}");
 }
 
-/// Each allocation is refused once, alone, and once with all that come after it. At first the heap is empty,
-/// so a small thing needs a frame. Later everything has been there before, and then not even a frame may be
-/// missing.
+/// The heap's spare pieces, 64 bytes long, 128, and so on up to a page. Whoever has them says how many are left.
+struct Hoard([Vec<Bytes<Fake>>; 7]);
+impl Hoard {
+    /// More than any of the [`MAKERS`] needs of one size.
+    const ENOUGH: usize = 64;
+    /// Leaves so many of one size, and enough of all others.
+    fn leave(&mut self, at: &mut At<'_, Top>, short: Option<(usize, usize)>) {
+        own_errands(&mut at.lend());
+        for (size, pieces) in self.0.iter_mut().enumerate() {
+            let mut piece = || Bytes::new(at, &[0; PAGE][..64 << size]);
+            while pieces.len() < Hoard::ENOUGH {
+                pieces.push(piece().expect("room"))
+            }
+            // Without a frame, what still comes was spare.
+            Refuse::From(0).during(|| pieces.extend(iter::from_fn(|| piece().ok())));
+            let few = short.filter(|short| short.0 == size);
+            let few = few.map_or(Hoard::ENOUGH, |short| short.1);
+            pieces.truncate(pieces.len() - few)
+        }
+        own_errands(&mut at.lend())
+    }
+    /// All frames that are free, or cut into pieces for the heap. Nobody else has a piece.
+    fn frames(&mut self, cx: &mut Cx) -> usize {
+        self.leave(&mut cx.at, None);
+        let bytes = |(size, all): (usize, &Vec<_>)| (all.len() + Hoard::ENOUGH) * (64 << size);
+        let bytes: usize = self.0.iter().enumerate().map(bytes).sum();
+        assert!(bytes.is_multiple_of(PAGE), "a piece is missing");
+        free_frames(cx) + bytes / PAGE
+    }
+}
+/// Refuses each frame that `make` asks for in turn: once alone, and once with all that come after it. Returns
+/// how many it asks for if it gets them all.
+fn refuse_each(
+    cx: &mut Cx,
+    hoard: &mut Hoard,
+    short: Option<(usize, usize)>,
+    (what, make): (&str, Make),
+) -> u32 {
+    let mut most = 0;
+    for kind in [Refuse::Only, Refuse::From] {
+        for n in 0.. {
+            hoard.leave(&mut cx.at, short);
+            let before = left();
+            let (made, refused) = kind(n).during(|| make(&mut cx.at));
+            let after = format!("{what}, {:?}, pieces {short:?}", kind(n));
+            assert_eq!(finding(cx), Ok(()), "{after}");
+            assert_eq!(left(), before, "something stayed behind after {after}");
+            let want = if refused { Err(NoMemory) } else { Ok(()) };
+            assert_eq!(made, want, "{after}");
+            if !refused {
+                most = most.max(n);
+                break;
+            }
+        }
+    }
+    most
+}
+/// Memory runs out only where no frame is free. So each frame is refused, and each piece of the heap too, by
+/// leaving no spare one there.
 #[test]
 fn memory_runs_out_at_each_allocation() {
     alone("memory_runs_out_at_each_allocation", || {
-        once(SMALL, |cx| {
+        once(8 << 20, |cx| {
+            let mut hoard = Hoard(Default::default());
             for (what, make) in MAKERS {
-                let mut places = [0u32; 2];
-                for (round, places) in places.iter_mut().enumerate() {
-                    let before = (round == 1).then(|| free_frames(cx));
-                    for kind in [Refuse::Only, Refuse::From] {
-                        for n in 0.. {
-                            let refuse = kind(n);
-                            let (made, refused) = refuse.during(|| make(&mut cx.at));
-                            nothing_is_out(cx, &format!("{what}, {refuse:?}"));
-                            if !refused {
-                                assert_eq!(made, Ok(()), "{what}, and nothing was refused");
-                                break;
-                            }
-                            assert_eq!(made, Err(NoMemory), "{what}, {refuse:?}");
-                            *places = (n + 1).max(*places);
-                        }
-                    }
-                    if let Some(before) = before {
-                        assert_eq!(free_frames(cx), before, "{what}: frames got lost");
-                    }
+                // Miri would take minutes for that.
+                let count = !cfg!(miri);
+                let before = count.then(|| hoard.frames(cx));
+                let new = refuse_each(cx, &mut hoard, None, (what, make));
+                // A stack stays for the next one, so from now on none is new.
+                let frames = refuse_each(cx, &mut hoard, None, (what, make));
+                let stays = if new > frames { KernelStack::PAGES } else { 0 };
+                let mut pieces = 0;
+                for size in 0..hoard.0.len() {
+                    // Until it needs no more of them than there are.
+                    let short = |few| Some((size, few));
+                    pieces += (0..)
+                        .take_while(|few| {
+                            refuse_each(cx, &mut hoard, short(*few), (what, make)) > frames
+                        })
+                        .count()
                 }
-                let [cold, warm] = places;
-                println!("{what}: {cold} allocations, and {warm} once it has all been there");
-                assert!(warm > 0, "{what} takes no memory");
+                println!("{what}: {new} frames and {pieces} pieces of the heap, each refused");
+                assert!(new as usize + pieces > 0, "{what} takes no memory");
+                let after = count.then(|| hoard.frames(cx) + stays);
+                assert_eq!(after, before, "{what}: frames got lost");
             }
+            drop(hoard);
+            nothing_is_out(cx, "all that")
         })
     })
 }
@@ -322,10 +383,11 @@ fn a_heap_that_doesnt_add_up_is_named() {
     alone("a_heap_that_doesnt_add_up_is_named", || {
         once(SMALL, |cx| {
             // A piece of each size but the largest, and a frame.
-            let mut places: Vec<*mut u64> = (6..12)
+            let ram = FakeCpu::window(cx.free.start).cast::<u8>().as_ptr();
+            let mut places: Vec<*mut *mut u8> = (6..12)
                 .map(|n| {
                     let piece = Bytes::<Fake>::new(&mut cx.at, &vec![1; 1 << n]).expect("room");
-                    piece.as_ptr().cast::<u64>().cast_mut()
+                    ram.wrapping_add(piece.as_ptr().addr() - ram.addr()).cast()
                 })
                 .collect();
             let frame = memory().frames.take(&mut cx.at).expect("a frame");
@@ -338,9 +400,10 @@ fn a_heap_that_doesnt_add_up_is_named() {
                     // SAFETY: none. That's the mistake. It is undone at once.
                     unsafe {
                         let word = place.add(word);
-                        *word ^= 64;
+                        let old = *word;
+                        word.write(old.wrapping_byte_add(64));
                         assert_eq!(finding(cx), WRITTEN, "nobody noticed");
-                        *word ^= 64;
+                        word.write(old);
                     }
                     assert_eq!(finding(cx), Ok(()));
                 }
@@ -383,11 +446,11 @@ fn a_ref_dropped_under_a_lock() {
     })
 }
 
-/// Every order in which seven keys can come, and seven ways in which they go. After each step the map has
-/// just what it should, and knows every key's neighbours.
+/// Every order in which seven keys can come, each with one in which they go. After each step the map has just
+/// what it should, and knows every key's neighbours.
 #[test]
 fn a_map_keeps_its_order() {
-    const KEYS: usize = 7;
+    const KEYS: usize = if cfg!(miri) { 4 } else { 7 };
     /// Each order of the numbers below `KEYS`.
     fn orders(done: &mut Vec<usize>, each: &mut impl FnMut(&[usize])) {
         if done.len() == KEYS {
@@ -413,9 +476,8 @@ fn a_map_keeps_its_order() {
     }
     alone("a_map_keeps_its_order", || {
         once(SMALL, |cx| {
-            let mut n = 0;
+            let mut last: Vec<usize> = (0..KEYS).rev().collect();
             orders(&mut Vec::new(), &mut |order| {
-                n += 1;
                 let (mut map, mut there) = (Map::new(), BTreeSet::new());
                 for &key in order {
                     let room = Vacant::new(&mut cx.at).expect("room");
@@ -423,9 +485,8 @@ fn a_map_keeps_its_order() {
                     there.insert(key);
                     agree(&map, &there);
                 }
-                // Another way for each of them.
-                for i in 0..KEYS {
-                    let key = (order[0] + i * (1 + n % (KEYS - 1))) % KEYS;
+                // They go in the order that came just before this one, so each is tried here too.
+                for key in mem::replace(&mut last, order.to_vec()) {
                     assert_eq!(map.remove(&key), Some(key * 3));
                     there.remove(&key);
                     agree(&map, &there);
@@ -438,6 +499,23 @@ fn a_map_keeps_its_order() {
     })
 }
 
+/// More pieces of each size, and more stacks, than two CPUs ever have at once in the test below. What comes
+/// back stays with the heap. So from here on it needs no new page, however the CPUs meet.
+fn fill_the_heap(cx: &mut Cx) {
+    let stacks: [_; 4] = array::from_fn(|_| memory().stacks.take(&mut cx.at));
+    for stack in stacks {
+        memory()
+            .stacks
+            .give(&mut cx.at.lend(), stack.expect("a stack"))
+    }
+    for size in (6..=12).map(|n| 1 << n) {
+        let pieces: Vec<_> = (0..256)
+            .map(|_| Bytes::<Fake>::new(&mut cx.at, &vec![0; size]).expect("room"))
+            .collect();
+        drop(pieces);
+        cx.drain()
+    }
+}
 /// Whatever is done once more costs nothing more.
 #[test]
 fn as_many_frames_after_2n_rounds() {
@@ -445,12 +523,17 @@ fn as_many_frames_after_2n_rounds() {
     alone("as_many_frames_after_2n_rounds", || {
         on(2, 16 << 20, 2 * N, |cx| {
             let mut after_n = 0;
+            if cx.cpu.0 == 0 {
+                fill_the_heap(cx)
+            }
+            cx.meet();
             for round in 1..=2 * N {
                 for (what, make) in MAKERS {
                     make(&mut cx.at).unwrap_or_else(|_| panic!("no room for {what}"));
-                    if cx.below(2) == 0 {
-                        cx.drain()
-                    }
+                }
+                // The two never drain at the same time, and each has two rounds' worth at most.
+                if round % 2 == cx.cpu.0 {
+                    cx.drain()
                 }
                 cx.round_done();
                 if round % N > 0 {
