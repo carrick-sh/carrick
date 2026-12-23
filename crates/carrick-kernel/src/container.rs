@@ -44,7 +44,8 @@ impl<S: Sys> Container<S> {
         })
     }
     /// Kills everybody in it, and returns once each has been told. Whoever has ended by itself before keeps its own
-    /// end.
+    /// end. If somebody else has begun with this already, the container has ended for their reason, and so does
+    /// everybody in it.
     ///
     /// There may be thousands, so they go in portions, each in a hold of its own. Nobody can fork out of it
     /// meanwhile, because it's marked first: a child is in it by then and dies too, or
@@ -58,7 +59,12 @@ impl<S: Sys> Container<S> {
                 return;
             }
             next = self.census.with(at, |census, at| {
-                census.ended = census.ended.or(Some(why));
+                let first = *census.ended.get_or_insert(why);
+                let why = if wrong!(EachEndHasItsReason) {
+                    why
+                } else {
+                    first
+                };
                 let mut from = from;
                 for _ in 0..AT_ONCE {
                     let (number, process) = census.all.starting_at(&from)?;

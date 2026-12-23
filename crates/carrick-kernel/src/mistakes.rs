@@ -266,6 +266,9 @@ carrick_wire::mistakes! {
     /// A child begins with its program, and only then looks whether it has been killed.
     ChildSkipsTheLook => ["carrick-ladder a_child_killed_before_its_first_step"
         says "a killed child runs its program"];
+    /// Two end a container at once, and each gives its own reason to those that it comes to first.
+    EachEndHasItsReason => ["carrick-ladder a_container_ends_for_one_reason"
+        says "why everybody has ended"];
     /// A container is being ended, and hasn't come to a process yet that forks.
     JoinsWhileEnding => ["carrick-ladder a_container_ends_as_a_process_forks"
         says "a process joins a container that has ended"];
