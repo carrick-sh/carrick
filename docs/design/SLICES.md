@@ -1318,6 +1318,7 @@ pub struct Program { pub file: Vec<u8>, pub args: Vec<CString>, pub env: Vec<CSt
 ```
 
 - **Two calls,** `write` and `exit_group`. Anything else answers ENOSYS and is counted. A 32-bit call, `int 0x80` on x86-64, is a fault. Linux takes it.
+- **Nobody checks alignment on x86-64 yet.** A program may set the AC flag, and then Linux ends it with SIGBUS as soon as it reads a number from an odd address. Here it reads the number, because `CR0` has no `AM` bit. That comes when a program asks for it.
 - **What a call does with a mistake is Linux's order:** first the descriptor, then whether the whole buffer is in the user half, then whether anybody reads, and only then the bytes. `edges` in 1.6a shows it.
 - **`write` takes a buffer page by page, and each page whole or not at all,** as Linux does with an empty pipe. If the pipe isn't empty, Linux may begin with the odd bytes, so that 4097 are 1 and 4096. That depends on how far the reader is, and no program can rely on it.
 - **An output that nobody wants (`Stdio::Null`, on the wire `Offer::NONE`) is `/dev/null`:** the kernel takes everything, looks at nothing but the buffer's place, and never goes to the host. That goes for every personality, so the toy's `WRITE` does it too. It isn't "there is no output": a program that checks its writes would fail as soon as nobody asks for what it prints. Descriptor 0 can't be written to.
