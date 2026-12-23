@@ -32,8 +32,11 @@ fn first_word(frame: Frame) -> &'static AtomicU32 {
     unsafe { A::window(frame).cast().as_ref() }
 }
 
-/// Returns once an interrupt has reached this CPU. If they are masked, never.
+/// Returns once an interrupt has reached this CPU.
 fn hear_an_interrupt() {
+    // Or it would wait for ever.
+    let on = programs::interrupts_are_on();
+    assert!(on, "interrupts are masked after a fault");
     A::alarm(Some(A::now()));
     while A::cpu().pending.fetch_and(!CpuHead::ALARM, SeqCst) & CpuHead::ALARM == 0 {
         core::hint::spin_loop();
@@ -47,7 +50,7 @@ fn hear_an_interrupt() {
 ///
 /// A hypervisor hides that deadlock: once it takes a waiting CPU off its core, nobody waits for its
 /// answer. Then every round only takes long. So each CPU also sees for itself that interrupts reach it, and
-/// flushes until somebody has answered. That takes a host that runs two of our CPUs at once.
+/// wants an answer to its flush. That takes a host that runs two of our CPUs at once.
 pub fn path_answers_a_flush(cx: &mut Cx) {
     assert!(cx.cpus >= 2, "nobody else is there to answer");
     if cx.cpu == FIRST {
@@ -78,6 +81,8 @@ pub fn path_answers_a_flush(cx: &mut Cx) {
     let shared = entry.load(Acquire);
     let copy = new_frame();
     let own = Pte::encode(Entry::Page(copy, RW));
+    let (me, cpus) = (cx.cpu, cx.cpus);
+    let others = || (0..cpus).map(CpuId).filter(|&cpu| cpu != me);
     // The caller has the lock, so nobody else flushes. Says whether anybody answered.
     let replace = |new: u64| {
         let before = programs::skipped_parked();
@@ -107,7 +112,16 @@ pub fn path_answers_a_flush(cx: &mut Cx) {
                     }
                     lock();
                     first_word(copy).store(BEFORE, Relaxed);
-                    while !replace(own) {}
+                    let mut unanswered = 0;
+                    while !replace(own) {
+                        // Somebody was running when it began. The host would have to park them all
+                        // within microseconds, each time.
+                        unanswered += 1;
+                        assert!(unanswered < 10, "nobody answers a flush");
+                        while others().all(programs::is_parked) {
+                            core::hint::spin_loop();
+                        }
+                    }
                     unlock();
                     repaired = true;
                 }

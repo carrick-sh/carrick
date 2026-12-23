@@ -344,6 +344,9 @@ unsafe impl Arch for Arm64 {
         if cause == INTERRUPTED.cast_unsigned() {
             return Trap::Pending;
         }
+        if wrong!(TrapLeavesInterruptsOff) {
+            arm::mask()
+        }
         trap::from_user(cause, address, regs.sp).unwrap_or_else(|| {
             let site = [regs.pc, regs.sp, regs.general[29], cause, address];
             crash::write(here().head.id, site, "a program broke the machine");

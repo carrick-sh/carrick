@@ -325,7 +325,9 @@ unsafe impl Arch for X86 {
             unmask();
             return Trap::Pending;
         }
-        unmask();
+        if !wrong!(TrapLeavesInterruptsOff) {
+            unmask()
+        }
         trap::from_user(cause, error, address).unwrap_or_else(|| {
             let site = [regs.rip, regs.rsp, regs.rbp, cause << 32 | error, address];
             crash::write(here().head.id, site, "a program broke the machine");
