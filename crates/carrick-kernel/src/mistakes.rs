@@ -60,6 +60,10 @@ carrick_wire::mistakes! {
     /// A job doesn't wait until the host has its program's output. So the embedder hears that the program has
     /// ended, and may ask for its output too early.
     ReportBeforeTheBytes => ["carrick-ladder the_first_line" says "the program's output"];
+    /// A launch fails, and the host hears of that before it hears of the program's streams.
+    FailsBeforeTheOpens => ["carrick-ladder many_programs_that_never_run" says ", which nobody offers"];
+    /// Each way out of the kernel rings for the host, whether there is anything for it or not.
+    RingsForNothing => ["carrick-ladder the_first_line" says "it rings when there is nothing"];
     /// The last program has let go of a stream, and nobody tells the host.
     CloseForgotten => ["carrick-ladder the_first_line" says "SLOT: the machine is over"];
     /// What goes to the host always begins where the buffer does, however much has gone already.

@@ -327,10 +327,8 @@ impl<S: Sys> State for Outgoing<S> {
     fn ready(&self, want: &OutWant) -> bool {
         let answered = self.host != HostEnd::Asked;
         match want {
-            OutWant::Room => {
-                let room = !self.copying && self.queued() < PAGE as u64;
-                room || self.error().is_some()
-            }
+            // Once the host takes no more, nothing is queued.
+            OutWant::Room => !self.copying && self.queued() < PAGE as u64,
             OutWant::ToSend => {
                 // The host takes them too quickly to show that mistake, so they are held back.
                 let bytes = self.queued() > 0 && !wrong!(ReportBeforeTheBytes);

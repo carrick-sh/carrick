@@ -13,7 +13,7 @@ use carrick_mem::{Memory, NoMemory, Pool, Ref, Sys};
 use carrick_sync::{At, Drain, Gate, Keep, Law, Level, Locked, MaySleep, ObjectL, SpinLock, State};
 use carrick_wire::{
     Count, CpuRings, Event, News, Reply, Request, SLOTS, Slot, SlotId, SlotTable, Span, StreamId,
-    TraceRing, check, index, low_half, must, stop,
+    TraceRing, check, index, low_half, must, stop, wrong,
 };
 use core::{
     cell::Cell,
@@ -283,7 +283,7 @@ impl<S: Sys> HostPort<S> {
     }
     /// One doorbell for everything started since the last.
     pub fn ring(&self) {
-        if self.must_ring.take() {
+        if self.must_ring.take() || wrong!(RingsForNothing) {
             count::<S>(Count::Doorbell);
             S::A::doorbell()
         }

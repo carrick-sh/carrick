@@ -13,7 +13,7 @@ use carrick_mem::{Bytes, NoMemory, Ref, Sys};
 use carrick_sync::{At, Current, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
     Command, Gpa, JobId, News, Offer, PersonalityName, Racy, Span, StartError, Verb, bytes_of,
-    check, index, low_half, must,
+    check, index, low_half, must, wrong,
 };
 use core::{ptr::NonNull, sync::atomic::AtomicU64};
 
@@ -116,7 +116,9 @@ fn launch<S: Sys>(
     };
     // The host forgets the offers of a job that is over. So none of them may still be on its way.
     for stream in stdio.iter().flatten() {
-        wait(at, me, &stream.channel().out, OutWant::Taken(0));
+        if !wrong!(FailsBeforeTheOpens) {
+            wait(at, me, &stream.channel().out, OutWant::Taken(0));
+        }
     }
     let slot = wait(at, me, &kernel.requests.reports, News::NotStarted(why));
     report::<S, _>(at, command.job, slot)

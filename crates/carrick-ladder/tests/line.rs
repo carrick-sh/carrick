@@ -91,6 +91,7 @@ fn the_first_line() {
             assert_eq!(count(Count::Request), 7, "the kernel's requests");
             assert_eq!(count(Count::Reply), 7, "the host's replies");
             assert_eq!(count(Count::Doorbell), counts.doorbells);
+            assert!(counts.doorbells <= 7, "it rings when there is nothing");
         }
     })
 }
@@ -105,31 +106,69 @@ fn a_second_program_leaves_no_more_than_the_first() {
         assert_eq!(after(1), after(2), "frames, objects and kernel stacks");
     })
 }
+/// Two launches that fail, each in a part of the kernel of its own. Both programs have two streams.
+fn never_run(machine: &Machine) {
+    let nobodys = LaunchSpec {
+        personality: PersonalityName::of(b"nobody"),
+        ..program("toy_hello")
+    };
+    let too_long = LaunchSpec {
+        payload: vec![0; 257],
+        ..program("toy_hello")
+    };
+    for (spec, wanted) in [
+        (nobodys, StartError::NoPersonality),
+        (too_long, StartError::BadProgram),
+    ] {
+        let stderr = Stdio::Captured { most: 1 };
+        let running = machine.run(LaunchSpec { stderr, ..spec });
+        match running.expect("the kernel takes it").wait() {
+            Err(Error::NotStarted(why)) => assert_eq!(why, wanted),
+            other => panic!("it should have failed with {wanted:?}: {other:?}"),
+        }
+    }
+}
 /// The host hears why, and the machine goes on.
 #[test]
 fn a_program_that_never_runs_is_reported() {
     alone(|| {
         let machine = machine();
-        let nobodys = LaunchSpec {
-            personality: PersonalityName::of(b"nobody"),
-            ..program("toy_hello")
-        };
-        let too_long = LaunchSpec {
-            payload: vec![0; 257],
-            ..program("toy_hello")
-        };
-        for (spec, wanted) in [
-            (nobodys, StartError::NoPersonality),
-            (too_long, StartError::BadProgram),
-        ] {
-            let running = machine.run(spec).expect("the kernel takes it");
-            match running.wait() {
-                Err(Error::NotStarted(why)) => assert_eq!(why, wanted),
-                other => panic!("it should have failed with {wanted:?}: {other:?}"),
-            }
-        }
+        never_run(&machine);
         says_hello(&machine);
         assert_eq!(left(&stop(machine)), NOTHING);
+    })
+}
+/// The host hears of a stream on one CPU, and of the failure perhaps on the other. It would stop the machine
+/// if a stream was opened after that.
+#[test]
+fn many_programs_that_never_run() {
+    alone(|| {
+        let machine = machine();
+        thread::scope(|all| {
+            for _ in 0..8 {
+                all.spawn(|| (0..200).for_each(|_| never_run(&machine)));
+            }
+        });
+        assert_eq!(left(&stop(machine)), NOTHING);
+    })
+}
+/// A program that has both and writes to one.
+#[test]
+fn standard_error_is_a_stream_of_its_own() {
+    alone(|| {
+        let machine = machine();
+        let running = machine.run(LaunchSpec {
+            stderr: Stdio::Captured { most: 100 },
+            ..program("toy_hello")
+        });
+        let output = running.expect("a launch").wait_with_output();
+        let output = output.expect("it ends");
+        is(&output.stdout.bytes, b"hello from toy\n");
+        assert_eq!((output.end, output.stderr), (EXITED, Kept::default()));
+        let counts = stop(machine);
+        // As in the first line, and one more `Open` and `Close`.
+        assert_eq!(counts.kernel[Count::Request as usize], 9);
+        assert_eq!(left(&counts), NOTHING);
     })
 }
 
