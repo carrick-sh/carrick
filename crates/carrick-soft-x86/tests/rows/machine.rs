@@ -167,6 +167,8 @@ pub struct Run<'a> {
 pub struct End {
     /// Why it didn't come to its end, if it didn't.
     pub why: Option<String>,
+    /// That was only the time. Nothing was wrong, and every CPU still got on.
+    pub too_slow: bool,
     pub took: Duration,
     pub note: String,
 }
@@ -299,6 +301,7 @@ impl Machine {
 
         let mut note = String::new();
         let mut why: Option<String> = None;
+        let mut too_slow = false;
         let mut out = vec![true; run.cpus.len()];
         let progress = |id: usize| {
             let at = SH + shared::PROGRESS + 64 * id as u64;
@@ -352,6 +355,7 @@ impl Machine {
                     );
                 }
                 why = Some(story);
+                too_slow = stuck.is_none();
                 give_up = now + STUCK;
                 watch.kick();
             } else if why.is_some() && now > give_up {
@@ -362,6 +366,7 @@ impl Machine {
         }
         End {
             why,
+            too_slow,
             took: start.elapsed(),
             note,
         }

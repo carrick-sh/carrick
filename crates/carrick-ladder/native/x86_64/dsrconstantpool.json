@@ -1,0 +1,16 @@
+{
+  "program": "dsrconstantpool",
+  "arch": "x86_64",
+  "program_sha256": "59129f145d72ffee56480213b0a7c18504c896aa1a7732bdf0ee80318505214e",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 78,
+  "stdout_sha256": "621dff96d1367c025b0f839d5590821b61bd70f21b462670541eb377203984e7",
+  "stdout": "constant_word_match=true\nexecutable_hash_unchanged=true\nsection_executed=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

@@ -1,0 +1,16 @@
+{
+  "program": "mmaprecl",
+  "arch": "aarch64",
+  "program_sha256": "99298407d18ea30e56f9f610dce4dff65019238d815d87d61d020af2e3e2e161",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 30,
+  "stdout_sha256": "0386d54c8d9e08692fa146d6ace771a055470f2f8d00d940cc20ce7238e69820",
+  "stdout": "churn_ok=true\nreuse_zero=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

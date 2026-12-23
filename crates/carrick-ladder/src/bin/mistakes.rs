@@ -12,7 +12,7 @@ fn main() -> ExitCode {
 fn main() -> ExitCode {
     use carrick_ladder::plant::{
         Ran, Schedule, Signer, Took, WAITS, build_tests, check, check_scheduled, forgotten,
-        left_to_nobody, run_built, test_uses_vm, watch,
+        left_to_nobody, listed, run_built, test_uses_vm, watch,
     };
     use carrick_wire::Planted;
     use std::{
@@ -42,8 +42,23 @@ fn main() -> ExitCode {
         ("carrick::ReplyWakesTheFirst", 0),
         ("carrick::StartHasNoEnd", 0),
         ("carrick::CopiesUnderTheLock", 0),
+        ("carrick::FullPipeStopsEverybody", 0),
+        ("carrick::NobodyHurries", 0),
+        ("carrick::TheDeadWaitForAReader", 0),
+        ("carrick::ReadersFindNoEnd", 0),
+        ("carrick::NobodyReadsAndNobodyKnows", 0),
+        ("carrick::WaitsForWhoeverHasGone", 0),
+        ("carrick::AChildHoldsUpTheEnd", 0),
+        ("carrick::CutWaitsForTheWrite", 0),
+        ("carrick::TheEndWaitsForAHang", 0),
+        ("carrick::GivingUpWaitsForTheKernel", 0),
+        ("carrick::NobodyCatchesTheLastStep", 0),
+        ("carrick::PanicsInSilence", 0),
         // Measured on x86_64 KVM: 1.00 core (one spinning guest or host loop).
         ("carrick::SlotGivenBackLate", 1),
+        ("carrick::CloseWaitsForAReader", 1),
+        ("carrick::AnOrphanedLine", 1),
+        ("carrick::WaitsForThePipesEnd", 1),
         ("carrick_kernel::QueueDoesntWake", 1),
         ("carrick_kernel::NudgeWakesNobody", 1),
         ("carrick_kernel::OnlyItsFirstCpuIsKnown", 1),
@@ -78,6 +93,11 @@ fn main() -> ExitCode {
     // Only what shows nowhere else, or it would take hours.
     match env::args().nth(1).as_deref() {
         None => {}
+        // To compare two trees with. So each line says all of it, and it doesn't matter where the list is.
+        Some("list") => {
+            print!("{}", listed(&all));
+            return ExitCode::SUCCESS;
+        }
         Some("miri") => {
             let only = |mistake: &Planted| mistake.only_on == Some("miri");
             let all: Vec<_> = all.into_iter().filter(only).collect();
@@ -98,7 +118,7 @@ fn main() -> ExitCode {
             return outcome(all.len(), &check(&all, "miri", &run));
         }
         Some(other) => {
-            eprintln!("mistakes.sh knows `miri`, or nothing at all, and not {other:?}");
+            eprintln!("mistakes.sh knows `list`, `miri`, or nothing at all, and not {other:?}");
             return ExitCode::FAILURE;
         }
     }

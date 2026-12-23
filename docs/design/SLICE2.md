@@ -4,7 +4,7 @@
 
 **What I looked at.** `next` at `66fec88514`; the first line of output (T6) at `b8f749c88f`; kills (1.2b) at `da7f9ccbfa`; the payload (1.5c) at `1572cb99b7`; the fake CPU's page tables (1.1c) at `e1b898c9b8`; the sorted Linux test programs (#4466) at `2845667135`.
 
-**How far to trust a statement.** *(code)* means that I read it in the code at those commits. *(inferred)* means that I concluded it and nobody has tried it. *(record)* means that I have no source for what Linux does, so real Linux has to be asked before the code is written. Linux behaviour comes from the man page named beside it. **I built nothing, so no signature here has been compiled.** That is what piece F0 is for.
+**How far to trust a statement.** *(code)* means that I read it in the code at those commits. *(inferred)* means that I concluded it and nobody has tried it. *(record)* means that I had no source for what Linux does, so real Linux was asked. 2.0 has the answers. Linux behaviour comes from the man page named beside it. **I built nothing, so no signature here has been compiled.** That is what piece F0 is for.
 
 ## 1. What will work
 
@@ -120,6 +120,25 @@ DOOR says that an unwritten *call* answers ENOSYS and is counted. In this slice 
 *Tests:* `the_programs_are_built_from_their_source`, `native_linux_agrees_with_the_record`, and new: `the_list_is_the_query`: what the ladder runs for slice 2 is exactly what #4466's data says, plus our own. *Planted:* `ListForgetsOne`.
 
 *Done when* every program has a record from both CPUs, and those marked in 3.4 have been decided.
+
+**What Linux said** to the questions marked *(record)* below. x86-64 ran Linux 6.12.115 and arm64 ran 7.0.0. Where the table names no CPU, both say the same. The names are those of the records in `native/`, which have every single answer.
+
+| Question | Answer | Record |
+|---|---|---|
+| `mmap` with two mistakes | It looks at the offset first, then at the descriptor, the length, the place, and at "private or shared" last. So EBADF wins even over a length of 0 | `maps` |
+| `mprotect` over a hole | ENOMEM, but the pages before the hole have changed | `maps` |
+| `brk` that meets a mapping | A page stays free between them. Otherwise nothing changes, and the old end is the answer | `maps` |
+| An address with a mark in its top byte | arm64: `munmap` and `mprotect` look away from it and do their work. `mmap` at that place is ENOMEM, and a call that writes there is EFAULT. x86-64: no call looks away | `maps` |
+| `waitid` with two mistakes | EFAULT, if it can't write down what it has to tell. That goes for every other error too, because it writes zeros then. Next comes EINVAL, then EBADF or ECHILD | `waits` |
+| A child's end that can't be written down | EFAULT from `waitid` and `wait4`, and the child is gone all the same | `waits` |
+| `clone` with two mistakes | EINVAL before EPERM | `clones` |
+| `clone` that can't write down the child's number | The child lives, and nobody hears of it | `clones` |
+| A child whose end sends another signal than SIGCHLD | A plain `wait4` doesn't see it (ECHILD). With `__WALL` it does. The number of the signal is never checked | `clones` |
+| `fstat` of descriptor 0 | A device for characters, 1:3, mode 666, one link, size 0, blocks of 4096, and root owns it. Its flags are O_LARGEFILE, which has another number on each CPU | `null` |
+| Process 1 and signals from inside | SIGKILL, SIGTERM, its own SIGPIPE and SIGABRT do nothing. A fault of its own ends it with SIGSEGV | `kills` and its cases |
+| Process 1 ends | The run ends with its code, and its children go too | `init` |
+| Where numbers end | Every number is below 4,194,304 on both machines. That is a setting of the machine, `pid_max` in proc(5). After the last one, x86-64 goes on at 300. Nobody asked arm64 | `surroundings`. The 300 is in no record: I asked by hand, in a namespace of its own |
+| A writer blocked in a full pipe, as the last reader goes | It hears how much it has written, not EPIPE. SIGPIPE comes all the same | `pipes` |
 
 ### F0 The shared signatures (C)
 
@@ -265,7 +284,7 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 
 ### F3 A second process, and the container that both are in (C)
 
-*Files:* `carrick-kernel/src/{fork,container,process,thread,sched,job}.rs`; `carrick-ladder/kernel/row_tests.rs`; `carrick-sync/src/word.rs`, for a thread that is queued though it never slept. The bodies of F0's signatures.
+*Files:* `carrick-kernel/src/{fork,container,process,thread,sched,job}.rs`; `carrick-ladder/kernel/row_tests/`; `carrick-sync/src/word.rs`, for a thread that is queued though it never slept. The bodies of F0's signatures.
 
 - **A new thread can begin as a copy.** `Begin` has two ways today, the kernel's own and loading *(code)*. It gets a third, with registers and vector state. The vector state has 896 bytes on x86-64 and 544 on arm64 *(measured, `size_of`)*. As a field of `Thread` it would cost every thread that much for life. In an object of its own, which goes once the child has begun, only a fork pays.
 - **`commit` asks two questions and then can't fail:** does the caller's `look` refuse, and has the parent been killed? It runs in the caller's lock hold, so whoever kills the family sees the child, or the parent sees the kill. Then, all under `ContainerL`: the child goes into the census, its thread into its process (and is killed there if somebody has ended the process already), and the thread onto the list of those that this CPU queues when it opens its last spinlock.
@@ -418,7 +437,7 @@ fn with_page<H: MayWaitForever, R>(&self, at: &mut At<'_, H>, me: &Current<'_, S
 
 - **`mmap`, `munmap`, `mprotect`, `brk`.** Private and anonymous only. `MAP_FIXED`, `MAP_NORESERVE` and hints work. `MAP_SHARED` and files are unwritten cases.
 - **`brk` grows one mapping** with `Space::resize`. With a new mapping for each call, a program that asks for a page at a time would get thousands of them.
-- **A file descriptor, a length of 0, an address that isn't a page's:** each has its error in mmap(2). Which of two wins is asked of Linux *(record)*.
+- **A file descriptor, a length of 0, an address that isn't a page's:** each has its error in mmap(2). Which of two wins is in 2.0's table *(record)*.
 
 *Tests:* `what_mmap_refuses`, `the_heap_grows_and_shrinks`, `a_heap_that_meets_a_mapping`. *Planted:* `HeapKeepsOldBytes` (a heap that shrank and grew again shows what was there), `FixedKeepsTheOldPages`.
 
@@ -440,7 +459,7 @@ impl<S: Sys> Files<S> {
 }
 ```
 
-*It has* `read`, `write`, `writev`, `close`, `dup`, `dup2`, `dup3`, `fcntl` (duplicate, descriptor flags, file flags), `fstat`, and `poll` and `ppoll`, which look once. A `poll` with a time to wait that finds nothing is an unwritten case until slice 5. Descriptor 0 is the null device (D7). What `fstat` says about it is asked of Linux *(record)*.
+*It has* `read`, `write`, `writev`, `close`, `dup`, `dup2`, `dup3`, `fcntl` (duplicate, descriptor flags, file flags), `fstat`, and `poll` and `ppoll`, which look once. A `poll` with a time to wait that finds nothing is an unwritten case until slice 5. Descriptor 0 is the null device (D7). What `fstat` says about it is in 2.0's table *(record)*.
 
 *Tests:* `a_descriptor_outlives_its_number`, `the_lowest_free_number`, `a_copy_shares_the_flags`, `close_on_exec_belongs_to_the_number`, `no_memory_for_a_descriptor`. *Planted:* `DupCopiesTheFlags`, `NumberFromTheTop`, `CloseLeavesTheFile`.
 
@@ -508,7 +527,7 @@ pub(crate) struct WriteEnd<S: Sys>(Ref<Pipe<S>>);
 - **A fork looks for a signal to the whole group,** in the closure that `commit` runs first. F4 left it empty.
 - **A handler is remembered, and doesn't run until slice 5.** What then happens is section 4, item 8.
 - **Every wait of a Linux call accepts the alert.** One constant says so, and one function turns `Ended` into what the call does.
-- **Process 1** hears nothing from inside its container unless it has a handler, SIGKILL included (pid_namespaces(7)). Whether that also goes for its own SIGPIPE, and for `abort`, is asked of Linux *(record)*. A fault of its own ends it *(record)*.
+- **Process 1** hears nothing from inside its container unless it has a handler, SIGKILL included (pid_namespaces(7)). That also goes for its own SIGPIPE, and for SIGABRT sent with `kill` or `tkill` *(record)*. A fault of its own ends it *(record)*. So a C library's `abort()` does end process 1: when the signal does nothing, it goes on to a fault. Every panic of the 36 programs ends that way.
 - **`kill` with every kind of target,** `tkill`, SIGPIPE for a pipe and for a stream, and a fault's own signal: SIGSEGV, SIGBUS, SIGILL, SIGFPE or SIGTRAP.
 
 *Tests:* `a_status_says_which_signal`, `a_signal_at_each_moment_of_a_read`, `a_blocked_signal_waits`, `a_signal_to_a_zombie_is_fine`, `a_signal_to_a_group_misses_no_child`, `process_1_hears_nothing`. *Planted:* `AWaitThatHearsNothing`, `UnblockDoesntLook`, `GroupMissesTheNewChild`, `ChildInheritsWhatWaits`.
@@ -560,16 +579,19 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 
 **Timed against Docker:** `forks`, `pingpong`, `rewrite`. At most twice as long, each by itself, on bare-metal KVM and on the m4.
 
-### 3.4 Programs on the list that I doubt
+### 3.4 Programs on the list that I doubted
 
-| Program | Doubt |
-|---|---|
-| `execpermitchurn` | It passes without ever calling `execve`, because that needs an environment variable. Its record proves only fork and wait |
-| `nofiledefault`, `rlimitresource` | They print limits, so they pass only if carrick's fixed limits are those of the record |
-| `ctrel0`, `forkfpregs` | They build only for arm64. Their slice comes from reading the source, and not from a trace |
-| `syscallregpreserve`, `mailboxregs`, `nativex18` | On x86-64 they print "not applicable" and prove nothing there |
-| `forkaltstack` | It repeats `wait4` for as long as that fails. With a wrong `wait4` it hangs, and doesn't fail |
-| `forkcow` | It never checks that the child has ended well |
+2.0 has decided each of them.
+
+| Program | Doubt | Now |
+|---|---|---|
+| `execpermitchurn` | It passed without ever calling `execve`, because that needs an environment variable | It has two cases, with the variable and without |
+| `nofiledefault`, `rlimitresource` | They print limits, so they pass only if carrick's fixed limits are those of the record | They stay. The record has carrick's limits, and `surroundings` checks each of them |
+| `ctrel0`, `forkfpregs` | They built only for arm64 | `forkfpregs` asks on both. `ctrel0` is about arm64's own registers and stays |
+| `syscallregpreserve`, `mailboxregs`, `nativex18` | On x86-64 they printed "not applicable" and proved nothing | They are for arm64 only, and there is no x86-64 build |
+| `forkaltstack` | It repeated `wait4` for as long as that failed. With a wrong `wait4` it would hang, and not fail | It asks once, and says how the child ended. So do `forkhighva` and `forkfpregs`, which did the same |
+| `forkcow`, `waitexitstorm` | They never checked that a child had ended well | They do |
+| `bigread` | It took any answer of `read` but an error, so also 0 bytes | It takes the two that Linux can give: the 4 bytes that are there, or EFAULT |
 
 ## 4. What must be decided or measured first
 
@@ -597,7 +619,7 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 
 **9. The command buffer.** D7 wants 2 MiB. T6 has just made a request for more than 1 MiB malformed, and that stops the machine *(code: `MOST_BYTES`)*. *1 MiB is enough:* the programs have about 440 KB, so even F5's two fit.
 
-**10. Small things for whoever writes the code first:** the CPU time that `wait4` can report (an unwritten case until `getrusage` in slice 4); where numbers start again, which is `pid_max` in proc(5) *(record: its value on both of our Linux machines)*; and the order of errors in `clone` and `waitid` *(record)*.
+**10. Small things for whoever writes the code first:** the CPU time that `wait4` can report (an unwritten case until `getrusage` in slice 4); where numbers start again, and the order of errors in `clone` and `waitid`, both in 2.0's table *(record)*.
 
 ### What the owner decided, 2026-12-23
 
@@ -674,7 +696,7 @@ All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL
 5. **`families` as a model.** I haven't checked how many orders three processes have, or whether that ends within a pull request's time limit.
 6. **Memory in `exitfork`.** The parent never waits, so many children can be alive at once. I estimate some 200 KiB for each at 64 MiB *(inferred)*. With 1 GiB that should do. If not, `fork` answers ENOMEM and the program tries again.
 7. **#4466 is still being corrected.** Its pull request's text still says 25 programs for slice 2, and its page says 36. I used the page.
-8. **What Linux does with process 1** has the most open points: its own SIGPIPE, `abort`, a fault, and whether Docker waits for its children. They come first in 2.0.
+8. **What Linux does with process 1** had the most open points: its own SIGPIPE, SIGABRT, a fault, and whether Docker waits for its children. 2.0's table has the answers.
 9. **I read slice 1's open branches, not what will land.** 1.1e has no branch yet, and F0, F2 and 2.1 all rest on it.
 
 ## 7. The end of slice 2

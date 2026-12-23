@@ -3,21 +3,27 @@
 //! One lock for all of it, and one condition for whoever waits. Nobody does anything slow under it, so what a
 //! program writes has a lock of its own.
 use crate::{
-    Error, Kept, LaunchSpec, Stdio,
+    Error, Kept, LaunchSpec, Lent, Stdio,
     link::{Bad, GuestBuf, ReplyTo},
     lock,
+    question::{Ended, Question},
+    reactor::{Known, Near, Reactor, Wake, Woken, refused},
+    stdio::{Desk, Lenders, are_one},
+    threads::{Alarm, words},
 };
 use carrick_machine::{CpuError, CpuId, Crash, RegisterFile, Wreck};
 use carrick_wire::{
-    Command, End, HostError, JobId, News, Offer, PersonalityName, Reply, StartError, StreamId,
-    Verb, bytes_of, wrong,
+    Command, End, HostError, JobId, News, Offer, Reply, StartError, StreamId, Verb, wrong,
 };
 use std::{
     collections::BTreeMap,
     convert::Infallible,
-    io,
+    fs::File,
+    io::{self, PipeReader},
     mem::{replace, take},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
+    thread::{self, JoinHandle},
     time::Duration,
 };
 
@@ -25,10 +31,12 @@ use std::{
 pub(crate) struct Board {
     now: Mutex<Now>,
     changed: Condvar,
+    /// For each thread of the machine.
+    alarm: Alarm,
 }
 struct Now {
     /// The kernel's [`NextCommand`](carrick_wire::Request::NextCommand). It keeps one out all the time.
-    asking: Option<(GuestBuf, ReplyTo)>,
+    asking: Option<Question>,
     /// How often it has asked.
     asked: u64,
     /// By their number. A program stays until it is over and its [`Running`](crate::Running) has gone.
@@ -39,6 +47,9 @@ struct Now {
     last_offer: u32,
     /// By the number that the kernel gave them.
     streams: BTreeMap<u32, Sink>,
+    /// It is there from the first program on that wants a pipe.
+    reactor: Option<(Arc<Reactor>, JoinHandle<()>)>,
+    lenders: Lenders,
 
     /// Nobody starts a program any more.
     stopping: bool,
@@ -46,7 +57,7 @@ struct Now {
     leaving: bool,
     /// What went wrong first.
     fault: Option<String>,
-    /// The kernel isn't up, and the caller waits no longer. Any other reason is a better one.
+    /// The embedder waits no longer for the kernel. Any other reason is a better one.
     late: Option<String>,
     registers: Vec<(CpuId, RegisterFile)>,
     /// How many CPUs' threads are still there.
@@ -78,6 +89,8 @@ struct Job {
     state: State,
     /// Somebody can still ask what became of it.
     wanted: bool,
+    /// Whoever reads its pipes sleeps there, and not at `changed`. They hear when it's over, or the machine is.
+    reader: Option<Wake>,
 }
 #[derive(Clone, Copy, Debug)]
 enum State {
@@ -94,15 +107,107 @@ impl State {
         }
     }
 }
-/// Whose output, and where it goes. Its other end is the [`Running`](crate::Running), which may have gone.
+/// Whose output, and where it goes.
 struct Sink {
     job: JobId,
-    pipe: Weak<Pipe>,
+    to: To,
     /// How many times the host has taken something for it, and hasn't answered yet.
     sending: u32,
     /// The kernel uses it no more, and wants to hear when all of that has been answered.
     closing: bool,
 }
+enum To {
+    /// Its other end is the [`Running`](crate::Running), which may have gone.
+    Memory(Weak<Pipe>),
+    Thread(Way),
+}
+/// To the thread that writes it.
+#[derive(Clone)]
+pub(crate) enum Way {
+    Pipe(Arc<Reactor>, Arc<Near>),
+    Lent(Arc<Desk>, Arc<File>),
+}
+impl Way {
+    pub fn send(self, from: GuestBuf, reply: ReplyTo) {
+        match self {
+            Way::Pipe(reactor, to) => reactor.send(to, from, reply),
+            Way::Lent(desk, to) => desk.send(to, from, reply),
+        }
+    }
+    pub fn close(self, reply: ReplyTo) {
+        match self {
+            Way::Pipe(reactor, to) => reactor.close(to, reply),
+            Way::Lent(desk, _) => desk.close(reply),
+        }
+    }
+}
+/// What becomes of some bytes.
+pub(crate) enum Sent<'a> {
+    /// They have been taken, or never will be.
+    Here(Reply, Sending<'a>),
+    /// Somebody else answers.
+    There(Way, GuestBuf),
+}
+/// Where one output of a program goes. What is slow about it is done, and nobody has it yet.
+enum Fresh {
+    Nowhere,
+    Memory(usize),
+    Pipe(Near, PipeReader),
+    Lent(Lent, File),
+    /// Where standard output goes.
+    Same,
+}
+impl Fresh {
+    fn both(spec: &LaunchSpec) -> io::Result<[Fresh; 2]> {
+        let one = |how, lent: Lent| -> io::Result<Fresh> {
+            Ok(match how {
+                Stdio::Null => Fresh::Nowhere,
+                Stdio::Captured { most } => Fresh::Memory(most),
+                Stdio::Piped => {
+                    let (ours, theirs) = Near::new()?;
+                    Fresh::Pipe(ours, theirs)
+                }
+                Stdio::Inherit => Fresh::Lent(lent, lent.file()?),
+            })
+        };
+        let all = [
+            one(spec.stdout, Lent::Stdout)?,
+            one(spec.stderr, Lent::Stderr)?,
+        ];
+        Ok(match all {
+            // One stream, so that what goes to either keeps its order.
+            [Fresh::Lent(lent, out), Fresh::Lent(_, err)]
+                if are_one(&out, &err)? && !wrong!(OnePlaceTwoStreams) =>
+            {
+                [Fresh::Lent(lent, out), Fresh::Same]
+            }
+            all => all,
+        })
+    }
+}
+/// The embedder's end of one output.
+pub(crate) enum Theirs {
+    Nothing,
+    Memory(Arc<Pipe>),
+    /// The reader is here until somebody takes it.
+    Pipe(Option<PipeReader>, Arc<Known>),
+}
+
+impl Theirs {
+    pub fn reader(&mut self) -> Option<&mut PipeReader> {
+        match self {
+            Theirs::Pipe(reader, _) => reader.as_mut(),
+            Theirs::Nothing | Theirs::Memory(_) => None,
+        }
+    }
+    pub fn take(&mut self) -> Option<PipeReader> {
+        match self {
+            Theirs::Pipe(reader, _) => reader.take(),
+            Theirs::Nothing | Theirs::Memory(_) => None,
+        }
+    }
+}
+
 /// Bytes that are on their way. Whoever closes the stream waits until this goes.
 pub(crate) struct Sending<'a> {
     board: &'a Board,
@@ -157,19 +262,13 @@ impl Pipe {
     }
 }
 
-const TAKEN: Reply = Reply {
+pub(crate) const TAKEN: Reply = Reply {
     count: 0,
     error: None,
 };
-fn refused(why: HostError) -> Reply {
-    Reply {
-        count: 0,
-        error: Some(why),
-    }
-}
 
 impl Board {
-    pub fn new(cpus: u32) -> Board {
+    pub fn new(cpus: u32, alarm: Alarm) -> Board {
         Board {
             now: Mutex::new(Now {
                 asking: None,
@@ -179,6 +278,8 @@ impl Board {
                 offers: BTreeMap::new(),
                 last_offer: 0,
                 streams: BTreeMap::new(),
+                reactor: None,
+                lenders: Lenders::default(),
                 stopping: false,
                 leaving: false,
                 fault: None,
@@ -189,7 +290,11 @@ impl Board {
                 doorbells: 0,
             }),
             changed: Condvar::new(),
+            alarm,
         }
+    }
+    pub fn alarm(&self) -> &Alarm {
+        &self.alarm
     }
     fn now(&self) -> MutexGuard<'_, Now> {
         lock(&self.now)
@@ -238,27 +343,25 @@ impl Board {
     }
     /// It waits for the kernel to ask, which it does again as soon as it has read a command.
     pub fn launch(&self, spec: &LaunchSpec) -> Result<Launched, Error> {
-        let (launched, command, (into, reply)) = self.wait(|now| {
+        let mut fresh = Some(Fresh::both(spec).map_err(Error::Host)?);
+        let (launched, command, question) = self.wait(|now| {
             if now.stopping {
                 return Some(Err(Error::Stopped));
             }
-            let room = now.asking.as_ref()?.0.len() as usize;
-            let most = room.saturating_sub(size_of::<Command>());
+            let most = now.asking.as_ref()?.room();
             if spec.payload.len() > most {
                 return Some(Err(Error::TooBig { most }));
             }
-            let (launched, command) = match now.launch(spec) {
+            let (launched, command) = match now.launch(spec, fresh.take()?, &self.alarm) {
                 Ok(new) => new,
                 // The kernel goes on asking.
                 Err(why) => return Some(Err(why)),
             };
-            let asked = now.asking.take()?;
-            Some(Ok((launched, command, asked)))
+            let question = now.asking.take()?;
+            Some(Ok((launched, command, question)))
         })??;
-        // Nobody else has to wait for this copy. There is room for it, as we have seen.
-        if let Some(count) = into.fill([bytes_of(&command), &spec.payload]) {
-            reply.send(Reply { count, error: None });
-        }
+        // Nobody else has to wait for this copy.
+        question.launch(&command, &spec.payload);
         Ok(launched)
     }
     pub fn loaded(&self, job: JobId) -> Result<(), Error> {
@@ -283,27 +386,60 @@ impl Board {
                 return Some(Err(Error::Stopped));
             }
             // First of all: there may be no kernel any more that could ask.
-            if now.jobs.get(&job.0)?.state.is_over() && !wrong!(KillsWhatIsOver) {
+            if now.is_over(job) && !wrong!(KillsWhatIsOver) {
                 return Some(Ok(None));
             }
-            let question = now.asking.take()?;
-            Some(Ok(Some((question, now.asked))))
+            Some(Ok(Some(now.asking.take()?)))
         })??;
-        let Some((question, before)) = question else {
+        let Some(question) = question else {
             return Ok(());
         };
-        tell(question, Verb::Kill, job);
-        self.wait(|now| (now.asked != before || wrong!(KillReturnsTooEarly)).then_some(()))
+        let killing = question.kill(job);
+        self.wait(|now| {
+            let ended = killing.done(now.asked)?;
+            if !wrong!(TheDeadWaitForAReader) {
+                now.let_go(&match wrong!(AKillLetsGoOfAll) {
+                    true => Ended::with_the_machine(),
+                    false => ended,
+                });
+            }
+            Some(())
+        })?;
+        if wrong!(AKillCutsWhatWasLent) {
+            self.cut_lent()
+        }
+        Ok(())
     }
-    /// Nobody will ask for this one again.
-    pub fn forget(&self, job: JobId) {
+    /// For whoever reads the program's pipes, and so can't wait here. It is woken when the program is over, or the
+    /// machine. All that the program wrote is in its pipes by then.
+    pub fn when_over(&self, job: JobId) -> io::Result<Woken> {
+        let (wake, woken) = Wake::new()?;
         let mut now = self.now();
+        let machine_over = now.over.is_some();
+        match now.jobs.get_mut(&job.0) {
+            Some(it) if !machine_over && !it.state.is_over() => it.reader = Some(wake),
+            _ => wake.wake(),
+        }
+        Ok(woken)
+    }
+    /// Nobody will ask for this one again, or read the pipes that are still in here. A child that this process has
+    /// forked may have those too, so it isn't enough that ours go.
+    pub fn forget(&self, job: JobId, output: &[Theirs]) {
+        let mut now = self.now();
+        for its in output {
+            if let (Theirs::Pipe(Some(_), known), Some((reactor, _))) = (its, &now.reactor)
+                && !wrong!(WaitsForWhoeverHasGone)
+            {
+                reactor.let_go(known);
+            }
+        }
         if let Some(it) = now.jobs.get_mut(&job.0) {
             it.wanted = false;
             now.clear(job);
         }
     }
-    /// Programs may go on for `grace`. Then the kernel ends them, and halts.
+    /// Programs may go on for `grace`. Then the kernel ends them, and halts. What they wrote to something that
+    /// we were lent has the same time again to go out.
     pub fn stop(&self, grace: Duration) -> Result<(), Error> {
         let mut now = self.now();
         if let Some(over) = &now.over {
@@ -317,14 +453,52 @@ impl Board {
         drop(self.changed.wait_timeout_while(now, grace, |now| {
             now.over.is_none() && now.jobs.values().any(|job| !job.state.is_over())
         }));
-        let asked = self.wait(|now| now.asking.take())?;
-        tell(asked, Verb::Stop, JobId(0));
+        if !wrong!(StopKillsNobody) {
+            self.kill_all()?;
+        }
+        let question = self.wait(|now| now.asking.take())?;
+        if wrong!(NoSecondGrace) {
+            self.cut_lent();
+        }
+        let ended = question.stop();
+        if !wrong!(NobodyHurries) {
+            // What a program has started may go on after it, and still write.
+            self.now().let_go(&ended);
+        }
+        let goes_on = |now: &mut Now| now.over.is_none();
+        drop((self.changed).wait_timeout_while(self.now(), grace, goes_on));
+        // If the kernel has halted by now, nothing is left to cut.
+        self.cut_lent();
         let why = self.over();
         if matches!(why, Error::Stopped) {
             Ok(())
         } else {
             Err(why)
         }
+    }
+    /// One by one, because the kernel says when it has ended one. After a `Stop` it says nothing. Nobody starts
+    /// another one meanwhile.
+    fn kill_all(&self) -> Result<(), Error> {
+        let running = |now: &Now| -> Vec<JobId> {
+            let all = now.jobs.iter().filter(|(_, it)| !it.state.is_over());
+            all.map(|(&job, _)| JobId(job)).collect()
+        };
+        let mut all = running(&self.now());
+        if wrong!(AStopKillsOne) {
+            all.truncate(1);
+        }
+        all.into_iter().try_for_each(|job| self.kill(job))
+    }
+    /// The kernel hears that nobody takes what is still on its way to what we were lent.
+    fn cut_lent(&self) {
+        let desks = self.now().lenders.desks();
+        desks.iter().for_each(|desk| desk.cut());
+    }
+    /// Every CPU has left. The threads that write to what we were lent end, but for those that hang in it. Says
+    /// which.
+    pub fn end_lenders(&self) -> Vec<Lent> {
+        let lenders = take(&mut self.now().lenders);
+        lenders.end()
     }
     /// Without asking the kernel. Whoever calls it kicks the CPUs after that.
     pub fn leave(&self) {
@@ -337,69 +511,100 @@ impl Board {
         self.now().doorbells
     }
 }
-/// A command that is only about a job, or about none.
-fn tell((into, reply): (GuestBuf, ReplyTo), verb: Verb, job: JobId) {
-    let command = Command {
-        verb: verb as u32,
-        job,
-        personality: PersonalityName::of(b""),
-        stdio: [Offer::NONE; 3],
-        payload: 0,
-    };
-    // `wants_command` has made sure that there is room.
-    if let Some(count) = into.fill([bytes_of(&command), &[]]) {
-        reply.send(Reply { count, error: None });
-    }
-}
 /// A program, and where its standard output and error go.
-type Launched = (JobId, [Arc<Pipe>; 2]);
+type Launched = (JobId, [Theirs; 2]);
 impl Now {
     /// The kernel may answer to this command from now on.
-    fn launch(&mut self, spec: &LaunchSpec) -> Result<(Launched, Command), Error> {
+    fn launch(
+        &mut self,
+        spec: &LaunchSpec,
+        fresh: [Fresh; 2],
+        alarm: &Alarm,
+    ) -> Result<(Launched, Command), Error> {
         let next = |last: &mut u32| -> Result<u32, Error> {
             let all_used = || Error::Host(io::Error::other("this machine has started too much"));
             *last = last.checked_add(1).ok_or_else(all_used)?;
             Ok(*last)
         };
         let job = JobId(next(&mut self.last_job)?);
-        let mut offer = |how: &Stdio| -> Result<(Offer, Arc<Pipe>), Error> {
-            Ok(match how {
-                Stdio::Null => (Offer::NONE, Pipe::new(0)),
-                Stdio::Captured { most } => (Offer(next(&mut self.last_offer)?), Pipe::new(*most)),
-            })
-        };
-        let offers = [offer(&spec.stdout)?, offer(&spec.stderr)?];
+        let mut offers = [Offer::NONE; 2];
+        let mut theirs = [Theirs::Nothing, Theirs::Nothing];
+        let mut sinks = Vec::new();
+        let mut before = Offer::NONE;
+        for ((fresh, offer), theirs) in fresh.into_iter().zip(&mut offers).zip(&mut theirs) {
+            let to = match fresh {
+                Fresh::Nowhere => continue,
+                Fresh::Same => {
+                    *offer = before;
+                    continue;
+                }
+                Fresh::Memory(most) => {
+                    let pipe = Pipe::new(most);
+                    let to = To::Memory(Arc::downgrade(&pipe));
+                    *theirs = Theirs::Memory(pipe);
+                    to
+                }
+                Fresh::Pipe(near, reader) => {
+                    *theirs = Theirs::Pipe(Some(reader), near.known.clone());
+                    To::Thread(Way::Pipe(self.reactor(alarm)?, Arc::new(near)))
+                }
+                Fresh::Lent(lent, file) => {
+                    let desk = self.lenders.desk(lent, alarm).map_err(Error::Host)?;
+                    To::Thread(Way::Lent(desk, Arc::new(file)))
+                }
+            };
+            *offer = Offer(next(&mut self.last_offer)?);
+            before = *offer;
+            let sink = Sink {
+                job,
+                to,
+                sending: 0,
+                closing: false,
+            };
+            sinks.push((offer.0, sink));
+        }
+        self.offers.extend(sinks);
         let command = Command {
             verb: Verb::Launch as u32,
             job,
             personality: spec.personality,
             // Nobody can lend a standard input yet.
-            stdio: [Offer::NONE, offers[0].0, offers[1].0],
+            stdio: [Offer::NONE, offers[0], offers[1]],
             // It fits, so it isn't longer than this.
             payload: u32::try_from(spec.payload.len()).unwrap_or(u32::MAX),
         };
         let new = Job {
             state: State::Launched,
             wanted: true,
+            reader: None,
         };
         self.jobs.insert(job.0, new);
-        let pipes = offers.map(|(offer, pipe)| {
-            if offer != Offer::NONE {
-                let its = Arc::downgrade(&pipe);
-                let sink = Sink {
-                    job,
-                    pipe: its,
-                    sending: 0,
-                    closing: false,
-                };
-                self.offers.insert(offer.0, sink);
-            }
-            pipe
-        });
-        Ok(((job, pipes), command))
+        Ok(((job, theirs), command))
+    }
+    fn reactor(&mut self, alarm: &Alarm) -> Result<Arc<Reactor>, Error> {
+        if let Some((reactor, _)) = &self.reactor {
+            return Ok(reactor.clone());
+        }
+        let new = Reactor::start(alarm).map_err(Error::Host)?;
+        Ok(self.reactor.insert(new).0.clone())
     }
     fn has_failed(&self) -> bool {
         self.fault.is_some() || self.late.is_some()
+    }
+    /// Or nobody knows it any more, because nobody needs it.
+    fn is_over(&self, job: JobId) -> bool {
+        let its = self.jobs.get(&job.0);
+        its.is_none_or(|it| it.state.is_over())
+    }
+    /// Nobody waits any more for whoever reads the pipes of these. What fits still goes, the rest is lost, and
+    /// [`Known::has_lost`] says so. The only way to do this for a program, and there is none back.
+    fn let_go(&self, ended: &Ended) {
+        let all = self.offers.values().chain(self.streams.values());
+        for sink in all.filter(|sink| ended.has(sink.job)) {
+            if let To::Thread(Way::Pipe(reactor, near)) = &sink.to {
+                reactor.let_go(&near.known)
+            }
+        }
     }
     /// The stream, if the kernel may use it.
     fn stream(&mut self, id: StreamId) -> Result<&mut Sink, String> {
@@ -422,20 +627,20 @@ impl Now {
 impl Board {
     pub fn wants_command(&self, into: GuestBuf, reply: ReplyTo) -> Result<(), Bad> {
         let mut now = self.now();
-        let why = if now.asking.is_some() {
-            "asks for two commands at once"
-        } else if (into.len() as usize) < size_of::<Command>() {
-            "asks for a command, and has no room for one"
-        } else {
-            now.asking = Some((into, reply));
-            now.asked = now.asked.wrapping_add(1);
-            self.changed.notify_all();
-            return Ok(());
-        };
-        Err(Bad {
-            why: why.into(),
+        if now.asking.is_some() {
+            return Err(Bad {
+                why: "asks for two commands at once".into(),
+                reply: Some(reply),
+            });
+        }
+        now.asked = now.asked.wrapping_add(1);
+        let question = Question::new(into, reply, now.asked).map_err(|reply| Bad {
+            why: "asks for a command, and has no room for one".into(),
             reply: Some(reply),
-        })
+        })?;
+        now.asking = Some(question);
+        self.changed.notify_all();
+        Ok(())
     }
     pub fn open(&self, stream: StreamId, offer: Offer) -> Result<Reply, String> {
         let mut now = self.now();
@@ -448,10 +653,17 @@ impl Board {
         now.streams.insert(stream.0, sink);
         Ok(TAKEN)
     }
-    /// If another CPU's thread still copies for this stream, it waits: for one copy of each at most.
-    pub fn close(&self, stream: StreamId) -> Result<Reply, String> {
+    /// If another CPU's thread still copies for this stream, it waits: for one copy of each at most. Whoever is in
+    /// the way answers instead.
+    pub fn close(&self, stream: StreamId) -> Result<Option<Way>, String> {
         let mut now = self.now();
-        now.stream(stream)?.closing = true;
+        let sink = now.stream(stream)?;
+        if let To::Thread(way) = &sink.to {
+            let way = way.clone();
+            now.streams.remove(&stream.0);
+            return Ok(Some(way));
+        }
+        sink.closing = true;
         let sending = |now: &mut Now| {
             let sink = now.streams.get(&stream.0);
             sink.is_some_and(|sink| sink.sending > 0) && !wrong!(CloseOvertakesSend)
@@ -459,7 +671,7 @@ impl Board {
         let now = self.changed.wait_while(now, sending);
         let mut now = now.unwrap_or_else(PoisonError::into_inner);
         now.streams.remove(&stream.0);
-        Ok(TAKEN)
+        Ok(None)
     }
     /// Nobody can lend a stream that has anything to read yet.
     pub fn recv(&self, stream: StreamId) -> Result<Reply, String> {
@@ -468,18 +680,21 @@ impl Board {
     }
     /// Copies up to [`MOST_BYTES`](carrick_wire::MOST_BYTES), and only a `Close` of this stream has to wait for
     /// that. The answer goes out before the [`Sending`] does.
-    pub fn send(&self, stream: StreamId, from: &GuestBuf) -> Result<(Reply, Sending<'_>), String> {
+    pub fn send(&self, stream: StreamId, from: GuestBuf) -> Result<Sent<'_>, String> {
         let mut now = self.now();
         let sink = now.stream(stream)?;
+        let pipe = match &sink.to {
+            To::Thread(way) => return Ok(Sent::There(way.clone(), from)),
+            To::Memory(pipe) => pipe.upgrade(),
+        };
         sink.sending = sink.sending.saturating_add(1);
-        let pipe = sink.pipe.upgrade();
         let _held = wrong!(CopiesUnderTheLock).then_some(now);
         let sending = Sending {
             board: self,
             stream,
         };
-        let reply = pipe.map_or(refused(HostError::Closed), |pipe| pipe.send(from));
-        Ok((reply, sending))
+        let reply = pipe.map_or(refused(HostError::Closed), |pipe| pipe.send(&from));
+        Ok(Sent::Here(reply, sending))
     }
     pub fn report(&self, job: JobId, news: News) -> Result<Reply, String> {
         let mut now = self.now();
@@ -497,6 +712,12 @@ impl Board {
                 ));
             }
         };
+        if let Some(reader) = &it.reader
+            && it.state.is_over()
+            && !wrong!(ReadersMissTheProgramsEnd)
+        {
+            reader.wake();
+        }
         now.clear(job);
         self.changed.notify_all();
         Ok(TAKEN)
@@ -519,6 +740,21 @@ impl Board {
     /// It has given every number to a program already.
     pub fn use_up_the_numbers(&self) {
         self.now().last_job = u32::MAX;
+    }
+    /// The thread for the pipes panics, or the one for what we lend: these bytes aren't in any RAM.
+    pub fn break_the_thread(&self, of: Option<Lent>) {
+        let way = match of {
+            None => {
+                let (near, _) = Near::new().unwrap();
+                Way::Pipe(self.now().reactor(&self.alarm).unwrap(), Arc::new(near))
+            }
+            Some(lent) => {
+                let desk = self.now().lenders.desk(lent, &self.alarm).unwrap();
+                Way::Lent(desk, Arc::new(lent.file().unwrap()))
+            }
+        };
+        let kernel = crate::link::fake::Kernel::new();
+        way.send(kernel.no_bytes(), kernel.reply_to(1));
     }
     /// Lets go of the kernel's question without a word.
     pub fn drop_the_question(&self) {
@@ -544,7 +780,7 @@ impl Board {
         let now = self.now();
         now.leaving || now.has_failed()
     }
-    /// The kernel had so much time to come up, and hasn't. Whoever calls it kicks the CPUs after that.
+    /// The embedder waits no longer. Whoever calls it kicks the CPUs after that.
     pub fn note_late(&self, why: String) {
         self.now().late = Some(why);
     }
@@ -562,8 +798,45 @@ impl Board {
         now.here = now.here.saturating_sub(1);
         now.here > 0
     }
-    /// All have left. Whoever waits for anything hears of it.
+    /// The last step of the last CPU's thread, which calls [`Board::end`]. If it panics on the way there, everybody
+    /// hears of that, or of what was wrong before. Or they would wait for ever.
+    pub fn end_with(&self, last: impl FnOnce()) {
+        if wrong!(NobodyCatchesTheLastStep) {
+            return last();
+        }
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(last)) {
+            let why = words(panic.as_ref());
+            self.note_fault(format!("the last CPU's thread panicked: {why}"));
+            self.end(None, Vec::new());
+        }
+    }
+    /// All have left. Whoever waits for anything hears of it, and by then the last words of the programs are in
+    /// their pipes.
     pub fn end(&self, no_cpu: Option<(CpuId, CpuError)>, crashes: Vec<Crash>) {
+        let mut now = self.now();
+        // Without this, nothing starts any more. Its answer isn't among the last words: nobody waits for that.
+        let asking = now.asking.take();
+        if !wrong!(TheEndLetsGoOfNobody) {
+            now.let_go(&Ended::with_the_machine());
+        }
+        let reactor = now.reactor.take();
+        let sinks =
+            (!wrong!(ReadersFindNoEnd)).then(|| [take(&mut now.offers), take(&mut now.streams)]);
+        drop(now);
+        let last_words = || {
+            // Nobody else asks the reactor for anything. It writes what fits, closes the pipes, and ends.
+            drop(sinks);
+            if let Some((reactor, thread)) = reactor {
+                drop(reactor);
+                drop(thread.join());
+            }
+        };
+        if wrong!(OverBeforeTheLastWords) {
+            drop(thread::spawn(last_words));
+        } else {
+            last_words();
+        }
+
         let mut now = self.now();
         let registers = take(&mut now.registers);
         let wreck = |why| {
@@ -573,14 +846,19 @@ impl Board {
                 registers,
             }))
         };
-        now.over = Some(match (now.fault.take(), no_cpu, now.late.take()) {
+        // They stay, in case we panic and come again. The thread for the pipes may have panicked just now.
+        let over = match (now.fault.clone(), no_cpu, now.late.clone()) {
             (Some(why), _, _) => wreck(why),
             (None, Some((cpu, CpuError(why))), _) => Over::NoCpu(cpu, why),
             (None, None, Some(late)) => wreck(late),
             (None, None, None) if now.stopping => Over::Stopped,
             (None, None, None) => wreck("every CPU has left, and nobody said why".into()),
-        });
-        let asking = now.asking.take();
+        };
+        now.over.get_or_insert(over);
+        let readers = now.jobs.values().filter_map(|job| job.reader.as_ref());
+        if !wrong!(ReadersMissTheMachinesEnd) {
+            readers.for_each(Wake::wake);
+        }
         drop(now);
         self.changed.notify_all();
         // It answers, and there is nobody left to hear it.
@@ -592,11 +870,12 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::link::tests::question;
+    use crate::{link::fake::Kernel, reactor::dont_block};
     use carrick_machine::{GuestRam, RAM_BASE};
-    use carrick_wire::{How, MOST_BYTES, Span};
+    use carrick_wire::{How, MOST_BYTES, PersonalityName, Span};
     use std::{
         hint::spin_loop,
+        io::Read,
         sync::{
             atomic::{AtomicBool, Ordering::Relaxed},
             mpsc,
@@ -610,13 +889,17 @@ mod tests {
 
     /// With one program in it, that has been launched.
     fn board() -> Arc<Board> {
-        let board = Board::new(1);
-        let job = Job {
+        let board = Board::new(1, crate::threads::no_alarm());
+        launched(&board, JOB);
+        Arc::new(board)
+    }
+    fn launched(board: &Board, job: JobId) {
+        let new = Job {
             state: State::Launched,
             wanted: true,
+            reader: None,
         };
-        board.now().jobs.insert(JOB.0, job);
-        Arc::new(board)
+        board.now().jobs.insert(job.0, new);
     }
     /// What somebody waits for, on a thread of its own.
     struct Waits<T>(mpsc::Receiver<T>);
@@ -629,6 +912,10 @@ mod tests {
         fn hears(self) -> T {
             let news = self.0.recv_timeout(Duration::from_secs(20));
             news.expect("nobody told it")
+        }
+        /// Time enough for a wrong answer. A right one never comes that early.
+        fn hears_early(&self) -> Option<T> {
+            self.0.recv_timeout(Duration::from_millis(200)).ok()
         }
     }
     /// A little longer in each round, from before the others wait until after that.
@@ -661,6 +948,35 @@ mod tests {
         }
     }
 
+    /// Whoever reads the pipes meanwhile hears of it too, once, whichever is over, and if it was before they asked.
+    #[test]
+    fn a_reader_hears_that_it_is_over() {
+        let end = News::Ended(End {
+            how: How::Exited,
+            code: 3,
+        });
+        let not = News::NotStarted(StartError::NoMemory);
+        for (what, news) in [
+            ("the program is over", vec![News::Loaded, end]),
+            ("it never started", vec![not]),
+            ("the machine is over", vec![]),
+        ] {
+            let board = board();
+            let mut early = board.when_over(JOB).unwrap();
+            assert!(!early.empty(), "nothing is over yet");
+            for news in &news {
+                board.report(JOB, *news).unwrap();
+            }
+            if news.is_empty() {
+                board.end(None, Vec::new());
+            }
+            assert!(early.empty(), "nobody says that {what}");
+            assert!(!early.empty(), "it hears that twice");
+            let mut late = board.when_over(JOB).unwrap();
+            assert!(late.empty(), "nobody says later that {what}");
+        }
+    }
+
     /// The kernel doesn't ask for anything, and the program in it goes on.
     #[test]
     fn nothing_starts_once_it_stops() {
@@ -685,9 +1001,9 @@ mod tests {
     #[test]
     fn a_kill_returns_once_it_is_done() {
         for round in 0..ROUNDS {
-            let board = board();
+            let (board, kernel) = (board(), Kernel::new());
             let asks = || {
-                let (into, reply) = question();
+                let (into, reply) = (kernel.bytes(0, &[0; 4096]), kernel.reply_to(0));
                 assert!(board.wants_command(into, reply).is_ok());
             };
             asks();
@@ -697,14 +1013,126 @@ mod tests {
                 board.kill(JOB).unwrap();
                 its.load(Relaxed)
             });
-            while board.now().asking.is_some() {
-                thread::yield_now();
-            }
+            kernel.hears();
             later(round);
             done.store(true, Relaxed);
             asks();
             assert!(kills.hears(), "the kernel hasn't carried it out yet");
         }
+    }
+
+    /// The program waits for whoever reads its pipe, and nobody does. The answer that it waits for goes to slot 2 for the
+    /// first one, and to slot 4 for the second.
+    fn full(board: &Board, kernel: &Kernel, job: JobId) -> (Arc<Known>, PipeReader) {
+        let (first, second) = (2 * job.0 - 1, 2 * job.0);
+        let at = |slot: u32| u64::from(slot) << 20;
+        let (near, reader) = Near::new().unwrap();
+        let known = near.known.clone();
+        let way = Way::Pipe(board.now().reactor(&board.alarm).unwrap(), Arc::new(near));
+        let much = kernel.bytes(at(first), &[b'x'; 1 << 20]);
+        way.clone().send(much, kernel.reply_to(first));
+        assert!(matches!(kernel.hears(), (slot, 1.., None) if slot == first));
+        let more = kernel.bytes(at(second), b"it waits");
+        way.clone().send(more, kernel.reply_to(second));
+        let sink = Sink {
+            job,
+            to: To::Thread(way),
+            sending: 0,
+            closing: false,
+        };
+        board.now().streams.insert(6 + job.0, sink);
+        (known, reader)
+    }
+    const LOST: (u32, u64, Option<HostError>) = (2, 0, Some(HostError::Closed));
+
+    /// If a program heard first that nobody reads any more, it might go by itself.
+    #[test]
+    fn the_kernel_ends_a_program_before_its_pipe_goes() {
+        for stops in [false, true] {
+            let (board, kernel) = (board(), Kernel::new());
+            let (known, _reader) = full(&board, &kernel, JOB);
+            let asks = || {
+                let (into, reply) = (kernel.bytes(0, &[0; 4096]), kernel.reply_to(0));
+                assert!(board.wants_command(into, reply).is_ok());
+            };
+            asks();
+            let ends = Waits::new(&board, move |board| match stops {
+                true => board.stop(Duration::ZERO),
+                false => board.kill(JOB),
+            });
+            assert_eq!(kernel.hears().0, 0, "its pipe goes first");
+            let verb = kernel.command().verb;
+            assert_eq!(
+                verb,
+                Verb::Kill as u32,
+                "only after a kill the kernel says that it's done"
+            );
+            let early = kernel.hears_within(Duration::from_millis(200));
+            assert_eq!(early, None, "the kernel hasn't ended it yet");
+            asks();
+            let mut all = vec![kernel.hears()];
+            if stops {
+                all.push(kernel.hears());
+                assert_eq!(kernel.command().verb, Verb::Stop as u32);
+                board.end(None, Vec::new());
+            }
+            assert!(all.contains(&LOST), "{all:?}");
+            assert!(known.has_lost());
+            ends.hears().unwrap();
+        }
+    }
+    /// Two programs wait for whoever reads their pipes. One is killed, and the other goes on waiting. Then the machine
+    /// stops, and the kernel hears of each of them before it hears that.
+    #[test]
+    fn a_kill_is_for_one_and_a_stop_for_each() {
+        const OTHER: JobId = JobId(2);
+        let (board, kernel) = (board(), Kernel::new());
+        launched(&board, OTHER);
+        let _readers = [JOB, OTHER].map(|job| full(&board, &kernel, job));
+        let asks = || {
+            let (into, reply) = (kernel.bytes(0, &[0; 4096]), kernel.reply_to(0));
+            assert!(board.wants_command(into, reply).is_ok());
+        };
+        asks();
+        let kills = Waits::new(&board, |board| board.kill(JOB));
+        assert_eq!(kernel.hears().0, 0);
+        asks();
+        kills.hears().unwrap();
+        assert_eq!(kernel.hears(), LOST);
+        let early = kernel.hears_within(Duration::from_millis(200));
+        assert_eq!(early, None, "the other one goes on");
+
+        // Nobody has reported their ends.
+        let stops = Waits::new(&board, |board| board.stop(Duration::ZERO));
+        let mut killed = Vec::new();
+        loop {
+            // The answer to the other one's bytes may come in between.
+            while kernel.hears().0 != 0 {}
+            let command = kernel.command();
+            if command.verb == Verb::Stop as u32 {
+                break;
+            }
+            assert_eq!(command.verb, Verb::Kill as u32);
+            killed.push(command.job);
+            asks();
+        }
+        assert_eq!(killed, [JOB, OTHER], "each is killed before the stop");
+        board.end(None, Vec::new());
+        stops.hears().unwrap();
+    }
+    /// Nobody has asked the kernel, or it hasn't done what it was told. Its programs are over all the same.
+    #[test]
+    fn the_end_of_the_machine_lets_go_of_every_pipe() {
+        let (board, kernel) = (board(), Kernel::new());
+        let (known, _reader) = full(&board, &kernel, JOB);
+        let (into, reply) = (kernel.bytes(0, &[0; 4096]), kernel.reply_to(0));
+        assert!(board.wants_command(into, reply).is_ok());
+        let kills = Waits::new(&board, |board| board.kill(JOB));
+        assert_eq!(kernel.hears().0, 0);
+        board.end(None, Vec::new());
+        assert_eq!(kernel.hears(), LOST, "it waits for whoever reads it");
+        assert!(known.has_lost(), "nobody knows that it is lost");
+        kills.hears().unwrap_err();
     }
 
     /// One CPU closes a stream while the thread of another still copies what the program wrote last.
@@ -716,7 +1144,7 @@ mod tests {
         let its = Arc::downgrade(&pipe);
         let sink = Sink {
             job: JOB,
-            pipe: its,
+            to: To::Memory(its),
             sending: 0,
             closing: false,
         };
@@ -729,7 +1157,9 @@ mod tests {
             let ram = GuestRam::new(RAM_BASE, 2 << 20).unwrap();
             let (at, len) = (RAM_BASE, MOST_BYTES);
             let from = GuestBuf::of(Arc::new(ram), Span { at, len });
-            let (reply, _sending) = board.send(stream, &from).unwrap();
+            let Sent::Here(reply, _sending) = board.send(stream, from).unwrap() else {
+                panic!("nobody else writes it")
+            };
             its.store(true, Relaxed);
             reply
         });
@@ -756,6 +1186,36 @@ mod tests {
         assert_eq!(board.now().streams.len(), 0);
     }
 
+    /// The machine goes while the pipes' thread still has something to write. Whoever hears that it's over finds that
+    /// in the pipe, and needn't wait for the pipe's end.
+    #[test]
+    fn the_last_words_come_before_the_end() {
+        let (board, kernel) = (board(), Kernel::new());
+        let (near, mut reader) = Near::new().unwrap();
+        dont_block(&reader).unwrap();
+        let reactor = board.now().reactor(&board.alarm).unwrap();
+        let near = Arc::new(near);
+        // It waits with its first answer, so it comes to the second only after that.
+        let first = kernel.holds_up_answers();
+        for (slot, says) in [(1, b"it "), (2, b"ok?")] {
+            let from = kernel.bytes(u64::from(slot) << 20, says);
+            reactor.send(near.clone(), from, kernel.reply_to(slot));
+        }
+        drop(reactor);
+        let hears = Waits::new(&board, move |board| {
+            board.ended(JOB).unwrap_err();
+            let mut all = Vec::new();
+            reader.read_to_end(&mut all).unwrap_err();
+            all
+        });
+        let ends = Waits::new(&board, |board| board.end(None, Vec::new()));
+        let early = hears.hears_early();
+        assert_eq!(early, None, "it's over before its last words have gone");
+        drop(first);
+        assert_eq!(hears.hears(), b"it ok?");
+        ends.hears();
+    }
+
     /// The caller gave the kernel too little time, but that isn't what was wrong.
     #[test]
     fn a_kernel_that_is_late_may_have_a_reason() {
@@ -772,6 +1232,24 @@ mod tests {
         assert!(ends(None, None).contains("too late"));
         assert!(ends(None, Some("no room")).contains("CPU 3 couldn't be made: no room"));
         assert!(ends(Some("it broke"), None).contains("it broke"));
+    }
+
+    /// The last CPU's thread panics before it has told anybody.
+    #[test]
+    fn a_panic_in_the_last_step_is_heard() {
+        for before in [None, Some("it broke")] {
+            let board = board();
+            let ended = Waits::new(&board, |board| board.ended(JOB));
+            if let Some(why) = before {
+                board.note_fault(why.into());
+            }
+            let last = board.clone();
+            let last = thread::spawn(move || last.end_with(|| panic!("on purpose")));
+            let caught = last.join().is_ok();
+            let why = ended.hears().unwrap_err().to_string();
+            assert!(why.contains(before.unwrap_or("on purpose")), "{why}");
+            assert!(caught);
+        }
     }
 
     #[test]

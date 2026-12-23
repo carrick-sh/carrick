@@ -383,6 +383,13 @@ impl SoftSegment {
 /// The bits that MXCSR has. "Denormals are zero", bit 6, came after the first CPUs with SSE. Whatever has 64-bit mode has it.
 pub const GUEST_MXCSR_MASK: u32 = 0x0000_ffff;
 
+/// A CPU locks a cache line. It has 64 bytes in every CPU of x86-64.
+pub(crate) const LINE: usize = 64;
+/// The copy that translated code works on. It is one line, so a locked instruction locks just that.
+#[derive(Clone, Copy, Debug)]
+#[repr(C, align(64))]
+struct OneLine([u8; LINE]);
+
 /// Aligned 512-byte FXSAVE area (`fxsave64`/`fxrstor64` require 16-byte alignment).
 #[repr(C, align(16))]
 #[derive(Clone, Debug)]
@@ -459,7 +466,7 @@ pub struct SoftCpuContext {
     chain_meter: carrick_soft::block_cache::ChainFuel,
     chain_epoch: u64,
     bounce_active: u64,
-    bounce_buf: [u8; 64],
+    bounce_buf: OneLine,
     pub fxsave: FxsaveArea,
     /// XSAVE component 2, in architectural YMM0..YMM15 order.
     pub ymm_hi128: [u8; 256],
@@ -488,8 +495,9 @@ pub struct SoftCpuContext {
     active_translate_fn: Option<ActiveTranslateFn>,
     /// Translated code is storing into code at this moment.
     changing: Option<Changing>,
-    /// Translated code is in a locked access that crosses a page.
+    /// Translated code is in a locked access that crosses a page or a line.
     alone: Option<Alone>,
+    times_alone: u64,
     active_block_insns_ptr: *const ActiveInsn,
     active_block_insns_len: usize,
     host_fxsave: FxsaveArea,
@@ -648,7 +656,7 @@ impl SoftCpuContext {
             chain_meter: carrick_soft::block_cache::ChainFuel::granted(1),
             chain_epoch: 0,
             bounce_active: 0,
-            bounce_buf: [0; 64],
+            bounce_buf: OneLine([0; LINE]),
             fxsave: FxsaveArea::default(),
             ymm_hi128: [0; 256],
             tlb,
@@ -675,6 +683,7 @@ impl SoftCpuContext {
             active_translate_fn: None,
             changing: None,
             alone: None,
+            times_alone: 0,
             active_block_insns_ptr: core::ptr::null(),
             active_block_insns_len: 0,
             host_fxsave: FxsaveArea::default(),
@@ -1110,6 +1119,13 @@ impl SoftCpuContext {
         self.complex_steps
     }
 
+    /// How often this CPU has stopped all others, for a locked access that crosses a page or a line. A program that does
+    /// that often slows the whole machine down.
+    #[must_use]
+    pub fn times_alone(&self) -> u64 {
+        self.times_alone
+    }
+
     /// Load the launch's fuel: how many blocks translated code may run
     /// before it returns, chained edges included. One means no edge is taken.
     pub(crate) fn arm_chain(&mut self, fuel: u64, code_epoch: u64) {
@@ -1396,6 +1412,7 @@ impl SoftCpuContext {
 
     /// Nobody else runs until [`give_back`](Self::give_back).
     fn stop_everybody(&mut self) {
+        self.times_alone += 1;
         // SAFETY: the seat and the translations are this CPU's.
         self.alone = Some(unsafe { self.seat.stop(&mut self.tlb) });
         self.been_out();
@@ -1423,7 +1440,7 @@ extern "sysv64" fn softcpu_mem_slow_path(
     let insn_va = ctx.block_start_va.wrapping_add(u64::from(insn_offset));
     ctx.bounce_active = 0;
 
-    if size == 0 || size > ctx.bounce_buf.len() {
+    if size == 0 || size > LINE {
         record_exception(ctx, X86Exception::invalid_opcode(insn_va));
         return 0;
     }
@@ -1463,8 +1480,12 @@ extern "sysv64" fn softcpu_mem_slow_path(
         return 0;
     }
 
+    let needs_write = access_code != 0;
     let page_off = (guest_va & SOFT_TLB_OFFSET_MASK) as usize;
-    if page_off + size <= SOFT_TLB_PAGE_SIZE as usize {
+    let two_pages = page_off + size > SOFT_TLB_PAGE_SIZE as usize;
+    let two_lines = page_off % LINE + size > LINE;
+    let split_lock = two_lines && locked && needs_write && !wrong!(HostLocksTwoLines);
+    if !two_pages && !split_lock {
         // An RMW is a write access even when its read phase faults.
         // x86 writable memory is readable; Write checks both PKRU AD/WD.
         let kind = if access_code == 0 {
@@ -1494,25 +1515,24 @@ extern "sysv64" fn softcpu_mem_slow_path(
                 }
                 if access_code != 1 {
                     let bytes = ctx.lapic_mmio_read(offset, size);
-                    ctx.bounce_buf[..size].copy_from_slice(&bytes[..size]);
+                    ctx.bounce_buf.0[..size].copy_from_slice(&bytes[..size]);
                 } else {
-                    ctx.bounce_buf[..size].fill(0);
+                    ctx.bounce_buf.0[..size].fill(0);
                 }
                 if access_code != 0 {
                     ctx.lapic_mmio_offset = offset;
                     ctx.lapic_mmio_size = size as u8;
                     ctx.bounce_active = 2;
                 }
-                ctx.bounce_buf.as_mut_ptr() as u64
+                ctx.bounce_buf.0.as_mut_ptr() as u64
             }
         };
     }
 
-    // It crosses a page, so translated code works on a copy. The host can't lock two pages that lie apart. If the
-    // access is locked, nobody else may run meanwhile. This comes before the addresses are looked up, because the CPU
-    // is out while it waits.
-    let needs_write = access_code != 0;
-    if locked && needs_write {
+    // Translated code works on a copy. The host can't lock two pages that lie apart, and it shouldn't lock two lines: its
+    // CPU stops the whole machine for that, and its kernel may slow us down or end us. So if the access is locked, nobody
+    // else may run meanwhile. This comes before the addresses are looked up, because the CPU is out while it waits.
+    if locked && needs_write && !wrong!(CopyIsntLocked) {
         ctx.stop_everybody();
     }
     let kind = if needs_write {
@@ -1534,30 +1554,30 @@ extern "sysv64" fn softcpu_mem_slow_path(
         return 0;
     };
     let pieces = span.leave();
-    let mut copy = [0; 64];
+    let mut copy = [0; LINE];
     // An instruction that writes only some of the bytes needs the others too.
     // SAFETY: it was found just now.
     unsafe { Span::again(ctx, pieces) }.load(&mut copy[..size]);
-    ctx.bounce_buf[..size].copy_from_slice(&copy[..size]);
+    ctx.bounce_buf.0[..size].copy_from_slice(&copy[..size]);
     if needs_write {
         ctx.bounce = pieces;
         ctx.bounce_active = 1;
     }
-    ctx.bounce_buf.as_mut_ptr() as u64
+    ctx.bounce_buf.0.as_mut_ptr() as u64
 }
 
 /// Commit the per-CPU bounce buffer back to the two pre-validated guest pages or local xAPIC MMIO.
 #[unsafe(no_mangle)]
 extern "sysv64" fn softcpu_commit_bounce(ctx: &mut SoftCpuContext) {
     if ctx.bounce_active == 1 {
-        let (copy, pieces) = (ctx.bounce_buf, ctx.bounce);
+        let (copy, pieces) = (ctx.bounce_buf.0, ctx.bounce);
         // SAFETY: `softcpu_mem_slow_path` found them for this very access, and the CPU hasn't been out since.
         unsafe { Span::again(ctx, pieces) }.store(&copy[..pieces.len()]);
         ctx.bounce_active = 0;
     } else if ctx.bounce_active == 2 {
         let size = usize::from(ctx.lapic_mmio_size).min(8);
         let mut bytes = [0u8; 8];
-        bytes[..size].copy_from_slice(&ctx.bounce_buf[..size]);
+        bytes[..size].copy_from_slice(&ctx.bounce_buf.0[..size]);
         ctx.lapic_mmio_write(ctx.lapic_mmio_offset, &bytes[..size]);
         ctx.bounce_active = 0;
     }
@@ -3185,7 +3205,7 @@ mod tests {
         unsafe {
             std::ptr::write_bytes(host_base.add(0x4ff8), 0x55, 16);
         }
-        ctx.bounce_buf.fill(0xcc);
+        ctx.bounce_buf.0.fill(0xcc);
         ctx.active_mem_ptr = Some(NonNull::from(&mut memory).cast());
         ctx.active_translate_fn = Some(translate_for_mem::<Memory>);
         // SAFETY: the pair belongs together, and the CPU parks when it's dropped.
@@ -3194,8 +3214,8 @@ mod tests {
             softcpu_mem_slow_path(&mut ctx, 0xff8, pack_slow_path_meta(0, 16, 1, false, false)),
             0
         );
-        ctx.bounce_buf[0] = 0xaa;
-        ctx.bounce_buf[15] = 0xaa;
+        ctx.bounce_buf.0[0] = 0xaa;
+        ctx.bounce_buf.0[15] = 0xaa;
         softcpu_commit_bounce(&mut ctx);
         // SAFETY: the same owned data pages remain live; all writes have finished.
         let bytes = unsafe { std::slice::from_raw_parts(host_base.add(0x4ff8), 16) };

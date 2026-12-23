@@ -1,0 +1,19 @@
+{
+  "program": "kills",
+  "arch": "x86_64",
+  "program_sha256": "ab0f417fc06c56a921affba4da5049f81104168dc8411497b8ea0c155bc50b00",
+  "args": [
+    "fault"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "signalled",
+    "code": 11
+  },
+  "stdout_bytes": 104,
+  "stdout_sha256": "5a9f0df8c6e6aa13096bb4f8f286d39999a65168e4ab433e2adf0109b009d4fd",
+  "stdout": "a child does it to itself, signal 11\n  it was ended by signal 11\nprocess 1 does it to itself, signal 11\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

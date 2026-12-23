@@ -519,6 +519,10 @@ beside lock_two_words_0, 0, 100, "movq $0, LINE", "cmpl $100, LINE; jne 5f; cmpl
 beside lock_two_words_1, 1, 100, "", "", lock incl LINE+4
 beside lock_cross_line_0, 0, 100, "movq $0, LINE+60", "cmpq $200, LINE+60", lock incq LINE+60
 beside lock_cross_line_1, 1, 100, "", "", lock incq LINE+60
+beside line_vs_lock_0, 0, 10, "movq $0, LINE+60", "cmpl $10, LINE+60; jne 5f; cmpl $200, LINE+64", lock incq LINE+60
+beside line_vs_lock_1, 1, 200, "", "", lock incl LINE+64
+beside line_vs_store_0, 0, 10, "movq $0, LINE+60", "cmpl $10, LINE+60", lock incq LINE+60
+beside line_vs_store_1, 1, 200, "", "", storer LINE+64
 beside split_vs_split_0, 0, 10, "movq $0, SPLIT-4", "cmpq $20, SPLIT-4", lock incq SPLIT-4
 beside split_vs_split_1, 1, 10, "", "", lock incq SPLIT-4
 beside split_vs_lock_0, 0, 10, "movq $0, SPLIT-4", "cmpl $10, SPLIT-4; jne 5f; cmpl $200, SPLIT", lock incq SPLIT-4
