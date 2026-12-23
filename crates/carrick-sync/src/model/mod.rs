@@ -227,8 +227,8 @@ planted! {
     Barge: fifo_quits, readers_behind_a_writer;
     NextReadLate: wake_all, objects_in_a_row;
     NoNudge: user_mode;
-    NudgeWithoutFence: user_mode, user_mode_on_another_cpu;
-    MovesWithoutFence: user_mode_on_another_cpu;
+    NudgeWithoutFence: user_mode_on_its_first_turn;
+    MovesWithoutFence: user_mode_on_another_cpu, user_mode_on_its_first_turn;
     QueueCarriesNothing: kill, alert_carries, wake_all;
     WokenNeverQueued: threads_queue_after_the_outer_lock;
     TickLooksAtOne: clock_says_what_is_next;
