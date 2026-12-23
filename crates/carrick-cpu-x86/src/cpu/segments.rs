@@ -103,14 +103,16 @@ pub(super) fn load(id: usize, task: &'static TaskState) {
             zero = in(reg) 0u32,
         );
     }
-    hide_tables();
     init_syscall();
 }
 /// Without this, a program can ask where these tables are, and what `CR0` says. `CR4.UMIP` takes `SGDT`, `SIDT`,
 /// `SLDT`, `STR` and `SMSW` away from it, and each is a general-protection fault then (Intel SDM Vol. 3A, 2.5 and
 /// Table 2-3). A CPU that doesn't have it refuses the bit, so it can't be in the kernel file's first registers.
-/// There a program can read them, as on Linux.
-fn hide_tables() {
+/// There a program can read them, as on Linux. On an older Intel host without it, KVM may imitate UMIP and yet be unable
+/// to stop `SMSW`. Nobody has confirmed that, and `a_program_cant_read_the_tables_places` would fail there.
+///
+/// It comes after `wrgsbase`: a fault here finds this CPU's own data then, and the crash record has the right cause.
+pub(super) fn hide_tables() {
     const UMIP: u64 = 1 << 11;
     let has = __cpuid_count(7, 0).ecx & 1 << 2 != 0;
     if !has || wrong!(UmipStaysOff) {
