@@ -129,14 +129,13 @@ fn the_programs_are_built_from_their_source() {
 fn every_record_is_for_the_program_beside_it() {
     use carrick_ladder::{
         native::record_of,
-        programs::{Case, LINUX, SLICE_2, TargetArch},
+        programs::{Case, LINUX, TargetArch, slice_2},
     };
     let first = LINUX.iter().map(|spec| Case::plain(spec.name));
     let first = first.map(|case| (case, TargetArch::Aarch64));
-    let second = SLICE_2
-        .iter()
-        .flat_map(|&case| TargetArch::ALL.map(|arch| (case, arch)))
-        .filter(|(case, arch)| case.spec().is_for(*arch));
+    let second = TargetArch::ALL
+        .into_iter()
+        .flat_map(|arch| slice_2(arch).map(move |&case| (case, arch)));
     let mut wrong = Vec::new();
     for (case, arch) in first.chain(second) {
         if let Err(why) = record_of(&case, arch) {
@@ -153,7 +152,7 @@ fn native_linux_agrees_with_the_record() {
     {
         use carrick_ladder::{
             native::{self, Linux, record_from_run, record_of, record_path},
-            programs::{Case, LINUX, SLICE_2, TargetArch},
+            programs::{Case, LINUX, TargetArch, slice_2},
         };
         use std::sync::Mutex;
 
@@ -163,8 +162,8 @@ fn native_linux_agrees_with_the_record() {
         let linux = Linux::new(arch).expect("a container with our programs");
 
         let first: Vec<_> = LINUX.iter().map(|spec| Case::plain(spec.name)).collect();
-        let second = SLICE_2.iter().filter(|case| case.spec().is_for(arch));
-        let cases: Vec<_> = first.iter().chain(second).collect();
+        let second = slice_2(arch).copied();
+        let cases: Vec<_> = first.iter().copied().chain(second).collect();
         let missing = Mutex::new(Vec::new());
         let check = |case: &Case| {
             let run = linux
@@ -200,7 +199,7 @@ fn native_linux_agrees_with_the_record() {
                 .unwrap_or_else(|e| panic!("native run diverged for {}: {e:?}", case.name));
         };
         // Each has a container of its own.
-        side_by_side(&cases, |case| check(case));
+        side_by_side(&cases, check);
 
         let missing = missing.into_inner().expect("nobody panics with it");
         assert!(
@@ -454,12 +453,12 @@ fn a_record_for_another_program_is_refused() {
 fn a_record_of_another_case_is_refused() {
     use carrick_ladder::{
         native::record_of,
-        programs::{Case, SLICE_2, TargetArch},
+        programs::{Case, TargetArch, slice_2},
     };
-    let case = |name| *SLICE_2.iter().find(|case| case.name == name).expect(name);
-    let first = case("first_child-child");
-    let second = case("first_program");
     for arch in TargetArch::ALL {
+        let case = |name| *slice_2(arch).find(|case| case.name == name).expect(name);
+        let first = case("first_child-child");
+        let second = case("first_program");
         for right in [first, second] {
             assert!(record_of(&right, arch).is_ok(), "{}", right.name);
         }

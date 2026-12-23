@@ -281,8 +281,11 @@ pub fn named(name: &str) -> &'static Spec {
     found.unwrap_or_else(|| panic!("no program is called {name}"))
 }
 
-/// What carrick has to do as real Linux does it, to close slice 2.
-pub const SLICE_2: &[Case] = &[
+/// What carrick has to do on this CPU as real Linux does it, to close slice 2.
+pub fn slice_2(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
+    SLICE_2.iter().filter(move |case| case.spec().is_for(arch))
+}
+const SLICE_2: &[Case] = &[
     Case::plain("first_child"),
     Case {
         name: "first_child-child",
