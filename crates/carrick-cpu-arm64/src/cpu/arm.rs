@@ -1,7 +1,7 @@
 //! The CPU's own registers, its interrupt controller (GICv3), its timer, and its caches.
-use super::{MASKS, here, window};
+use super::{MASKS, crash, here, window};
 use carrick_arch::{CpuHead, CpuId, Frame, Gpa, PAGE};
-use carrick_wire::{BootRecord, arm64, check, wrong};
+use carrick_wire::{BootRecord, arm64, wrong};
 use core::{
     arch::asm,
     sync::atomic::{AtomicBool, Ordering::*},
@@ -149,7 +149,7 @@ pub(super) fn init_interrupts(record: &BootRecord, id: CpuId) -> u64 {
         if kind >> 32 == affinity {
             break;
         }
-        check(kind & 0x10 == 0, "this CPU has no redistributor");
+        crash::holds(kind & 0x10 == 0, "this CPU has no redistributor");
         mine = mine.at(if kind & 2 == 0 { 0x2_0000 } else { 0x4_0000 });
     }
     // SAFETY: `mine` is this CPU's own redistributor (`GICR_WAKER.ProcessorSleep`).
@@ -182,6 +182,11 @@ pub(super) fn init_interrupts(record: &BootRecord, id: CpuId) -> u64 {
 /// Interrupts the CPU that has this address.
 pub(super) fn interrupt(affinity: u64) {
     let [target, one, two, three] = [0, 8, 16, 24].map(|shift| affinity >> shift & 0xff);
+    let one = if wrong!(AWakeStaysInTheFirst16) {
+        0
+    } else {
+        one
+    };
     let cluster = three << 48 | two << 32 | one << 16 | (target / 16) << 44;
     barrier(); // what we want it to see comes first
     write!("s3_0_c12_c11_5", cluster | WAKE << 24 | 1 << (target % 16)); // ICC_SGI1R_EL1

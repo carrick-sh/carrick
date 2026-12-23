@@ -207,43 +207,7 @@ impl FakeCpu {
         setup: Setup,
         main: fn(&'static BootRecord, CpuId) -> !,
     ) -> (HaltCode, &'static BootRecord) {
-        let machine = Machine::new(&setup);
-        let facts = HostFacts {
-            counter_hz: const { NonZeroU64::new(FakeCpu::HZ).unwrap() },
-            max_ram: setup.ram,
-            images_base: Gpa(0),
-            images_len: 0,
-            platform: [0; 4],
-        };
-        let start = Start {
-            cpus: CpuCount::new(setup.cpus).expect("a machine that can be"),
-            facts: &facts,
-            seed: [7; 32],
-            own: 0,
-        };
-        let loaded = KernelFile::none().load(&machine.ram, &start);
-        let at = loaded.expect("more RAM than a kernel begins with").entry;
-        let at = FakeCpu::window(Frame(at.record / PAGE as u64));
-        // SAFETY: the loader wrote it to the start of a page, and nobody writes there again.
-        let record: &'static BootRecord = unsafe { at.cast().as_ref() };
-        for one in &machine.cpus {
-            let id = one.head.id;
-            #[cfg(carrick_planted)]
-            if id != CpuId(0) && wrong!(AnEarlyWakeIsLost) {
-                while one.head.pending.swap(0, Relaxed) == 0 {
-                    thread::yield_now()
-                }
-            }
-            // On x86-64 a CPU looks once before it has been told anything. The CPUs before this one run already,
-            // so one of them may have woken it.
-            one.head.pending.fetch_or(CpuHead::HOST, Relaxed);
-            let run = move || {
-                HERE.set(Some(id));
-                main(record, id)
-            };
-            let new = thread::Builder::new().name(format!("cpu {}", id.0));
-            new.spawn(run).expect("a host thread for each CPU");
-        }
+        let (machine, record) = start(setup, main, false);
         machine.wait_until_over();
         let codes = machine.power();
         let mut codes = codes.halted.iter().map(|(_, code)| *code);
@@ -255,6 +219,55 @@ impl FakeCpu {
         };
         (code.unwrap_or(HaltCode::DONE), record)
     }
+}
+/// The first half of [`FakeCpu::boot`]. The second is the caller's.
+pub(super) fn start(
+    setup: Setup,
+    main: fn(&'static BootRecord, CpuId) -> !,
+    hosted: bool,
+) -> (&'static Machine, &'static BootRecord) {
+    let machine = Machine::new(&setup);
+    let facts = HostFacts {
+        counter_hz: const { NonZeroU64::new(FakeCpu::HZ).unwrap() },
+        max_ram: setup.ram,
+        images_base: Gpa(0),
+        images_len: 0,
+        platform: [0; 4],
+    };
+    let start = Start {
+        cpus: CpuCount::new(setup.cpus).expect("a machine that can be"),
+        facts: &facts,
+        seed: [7; 32],
+        own: 0,
+    };
+    let loaded = KernelFile::none().load(&machine.ram, &start);
+    let at = loaded.expect("more RAM than a kernel begins with").entry;
+    let at = FakeCpu::window(Frame(at.record / PAGE as u64));
+    // SAFETY: the loader wrote it to the start of a page, and nobody writes there again.
+    let record: &'static BootRecord = unsafe { at.cast().as_ref() };
+    if hosted {
+        // Before any CPU can ring.
+        machine.hosted.get_or_init(|| record);
+    }
+    for one in &machine.cpus {
+        let id = one.head.id;
+        #[cfg(carrick_planted)]
+        if id != CpuId(0) && wrong!(AnEarlyWakeIsLost) {
+            while one.head.pending.swap(0, Relaxed) == 0 {
+                thread::yield_now()
+            }
+        }
+        // On x86-64 a CPU looks once before it has been told anything. The CPUs before this one run already,
+        // so one of them may have woken it.
+        one.head.pending.fetch_or(CpuHead::HOST, Relaxed);
+        let run = move || {
+            HERE.set(Some(id));
+            main(record, id)
+        };
+        let new = thread::Builder::new().name(format!("cpu {}", id.0));
+        new.spawn(run).expect("a host thread for each CPU");
+    }
+    (machine, record)
 }
 pub(super) fn halt(code: HaltCode) -> ! {
     let machine = machine();
@@ -270,7 +283,4 @@ pub(super) fn halt(code: HaltCode) -> ! {
     loop {
         thread::park()
     }
-}
-pub(super) fn doorbell() {
-    todo!("T6: a host for the kernel")
 }

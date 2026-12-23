@@ -33,7 +33,7 @@ fn first_word(frame: Frame) -> &'static AtomicU32 {
 }
 
 /// Returns once an interrupt has reached this CPU.
-fn hear_an_interrupt() {
+pub fn hear_an_interrupt() {
     // Or it would wait for ever.
     let on = programs::interrupts_are_on();
     assert!(on, "interrupts are masked after a fault");

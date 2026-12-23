@@ -9,11 +9,14 @@
 //! **It promises no more than a real CPU.** Under Miri, `wake`, `idle` and `alarm` order only what
 //! [`Arch`] says, so Miri finds an order that the kernel forgot. In an ordinary run the lock on `Power`
 //! orders everything that goes through it. There, a wake that got lost stops the machine at once.
+mod book;
+mod host;
 mod memory;
 mod programs;
 mod threads;
 
 pub use crate::one_each::OneEach as Fake;
+pub use host::{Asked, Host};
 pub use memory::{FakeFlush, FakePte, FakeRoot};
 pub use programs::{FakeExtra, FakeRegs, Step};
 
@@ -26,7 +29,7 @@ use carrick_machine::{GuestRam, RAM_BASE};
 #[cfg(carrick_planted)]
 use carrick_sync::DrainList;
 use carrick_sync::{At, Current, Top, Word};
-use carrick_wire::{MAX_CPUS, wrong};
+use carrick_wire::{BootRecord, MAX_CPUS, index, wrong};
 use std::{
     cell::Cell,
     ops::Range,
@@ -61,6 +64,8 @@ pub struct Machine {
     ram: GuestRam,
     /// The kernel's stacks. Only a test runs on one, if it wants to see how deep it went.
     stacks: OnceLock<GuestRam>,
+    /// For each frame, whether [`Arch::map_stack`] has kept it.
+    kept: Vec<AtomicBool>,
     /// For each frame, what was in it when somebody last published it as code.
     code: OnceLock<GuestRam>,
     /// For each frame that is a page table, what CPUs find in it.
@@ -73,9 +78,13 @@ pub struct Machine {
     /// How many have done what [`Fake::run`] gave them.
     finished: AtomicUsize,
     power: Mutex<Power>,
-    /// See [`Machine::is_over`].
+    /// See [`Machine::is_over`]. Or there is something for the [`Host`] to do.
     over: Condvar,
     threads: threads::Threads,
+    /// What the loader wrote for the kernel, if that one has a [`Host`].
+    hosted: OnceLock<&'static BootRecord>,
+    /// The [`Host`] wants CPUs to stop somewhere, and `Power` knows where.
+    holds: AtomicBool,
 }
 struct One {
     head: CpuHead,
@@ -100,11 +109,16 @@ impl One {
         self.alarm.lock().expect("a panic ends the process")
     }
 }
-/// Who sleeps. Under Miri no CPU touches it until it halts.
+/// Who sleeps. Under Miri no CPU touches it until it halts, unless the kernel has a [`Host`].
 struct Power {
     idle: [bool; MAX_CPUS],
+    /// Where the [`Host`] wants CPUs to stop, and who has.
+    holds: Vec<u64>,
+    held: [Option<u64>; MAX_CPUS],
     /// Who has halted, and what it said.
     halted: Vec<(CpuId, HaltCode)>,
+    /// Without a [`Host`], nothing ever comes here.
+    inbox: host::Inbox,
 }
 impl Power {
     fn has_halted(&self, one: &One) -> bool {
@@ -146,6 +160,9 @@ impl Machine {
         let new = Machine {
             ram: GuestRam::new(RAM_BASE, setup.ram).expect("RAM in whole blocks"),
             stacks: OnceLock::new(),
+            kept: (0..setup.ram / PAGE as u64)
+                .map(|_| AtomicBool::new(false))
+                .collect(),
             code: OnceLock::new(),
             found: OnceLock::new(),
             spaces: Mutex::default(),
@@ -168,10 +185,15 @@ impl Machine {
             finished: AtomicUsize::new(0),
             power: Mutex::new(Power {
                 idle: [false; MAX_CPUS],
+                holds: Vec::new(),
+                held: [None; MAX_CPUS],
                 halted: Vec::new(),
+                inbox: host::Inbox::default(),
             }),
             over: Condvar::new(),
             threads: threads::Threads::new(setup.cpus),
+            hosted: OnceLock::new(),
+            holds: AtomicBool::new(false),
         };
         let first = MACHINE.set(new).is_ok();
         assert!(first, "one machine for each process: use `alone`");
@@ -195,6 +217,13 @@ impl Machine {
     /// For a test's host side.
     pub fn ram(&self) -> &GuestRam {
         &self.ram
+    }
+    /// Which of RAM's frames it is, counted from 0.
+    fn number(&self, frame: Frame) -> usize {
+        let first = self.ram.base().0 / PAGE as u64;
+        let number = frame.0.checked_sub(first).map(index);
+        let number = number.filter(|n| *n < self.kept.len());
+        number.unwrap_or_else(|| panic!("{frame:?} is outside RAM"))
     }
     /// Below each stack is a gap as long as itself.
     fn stacks(&self) -> &GuestRam {
@@ -287,7 +316,7 @@ impl Machine {
         // The alarms come first. A clock takes its alarm away and says so in `pending` in one step, so
         // whoever finds no alarm here finds that there.
         let alarm = self.cpus.iter().any(|one| one.alarm().is_some());
-        if self.is_over(power) {
+        if self.is_over(power) || self.hosted.get().is_some() {
             self.over.notify_one()
         } else if self.all_rest(power) {
             assert!(alarm, "every CPU is idle, and nothing will wake one")
@@ -310,40 +339,56 @@ impl Machine {
     fn ends(&self, power: &Power) -> bool {
         self.all_finished() || !power.halted.is_empty()
     }
+    /// Each has halted, or sleeps, or is held. None of them does anything by itself.
     fn all_rest(&self, power: &Power) -> bool {
         if !power.halted.is_empty() && wrong!(TheFirstHaltEndsIt) {
             return true;
         }
-        let sleeps =
-            |one: &One| power.idle[one.head.id.0 as usize] && one.head.pending.load(SeqCst) == 0;
-        let rests = |one: &One| power.has_halted(one) || sleeps(one);
+        let rests = |one: &One| {
+            let me = one.head.id.0 as usize;
+            let sleeps = power.idle[me] && one.head.pending.load(SeqCst) == 0;
+            sleeps || power.held[me].is_some() || power.has_halted(one)
+        };
         self.cpus.iter().all(rests)
+    }
+    /// Every CPU rests, and only a host can change that.
+    fn waits_for_a_host(&self, power: &Power) -> bool {
+        // The alarms come first, as in `look_around`.
+        let alarm = self.cpus.iter().any(|one| one.alarm().is_some());
+        let all_rest = if cfg!(miri) {
+            self.all_asleep(power)
+        } else {
+            self.all_rest(power)
+        };
+        !alarm && all_rest
     }
     fn all_finished(&self) -> bool {
         self.finished.load(Acquire) == self.cpus.len()
     }
     fn wait_until_over(&self) {
+        let over = |power: &Power| {
+            if cfg!(miri) {
+                power.has_failed() || self.ends(power) && self.all_asleep(power)
+            } else {
+                self.is_over(power)
+            }
+        };
+        drop(self.wait_while(|power| !over(power)))
+    }
+    /// For a test's side, which has no CPU. Under Miri nobody says that something has changed, so it looks again
+    /// and again.
+    fn wait_while(&self, goes_on: impl Fn(&Power) -> bool) -> MutexGuard<'_, Power> {
         if cfg!(miri) {
-            // If nobody has moved between two looks, all were asleep at once. An alarm may still be due.
-            let look = |power: &Power| -> Option<Vec<usize>> {
-                let nap = |one: &One| {
-                    let empty = one.head.pending.load(SeqCst) == 0;
-                    let nap = one.naps.load(Acquire);
-                    (empty && nap % 2 == 1).then_some(nap)
-                };
-                let awake = self.cpus.iter().filter(|one| !power.has_halted(one));
-                awake.map(nap).collect()
-            };
-            let over = |power: &Power| {
-                power.has_failed()
-                    || self.ends(power) && look(power).is_some_and(|naps| look(power) == Some(naps))
-            };
-            while !over(&self.power()) {
+            loop {
+                let power = self.power();
+                if !goes_on(&power) {
+                    return power;
+                }
+                drop(power);
                 thread::yield_now()
             }
-            return;
         }
-        let goes_on = |power: &mut Power| !self.is_over(power);
+        let goes_on = |power: &mut Power| goes_on(power);
         let over = self.over.wait_timeout_while(self.power(), LIMIT, goes_on);
         let (power, late) = over.expect("a panic ends the process");
         if late.timed_out() {
@@ -355,6 +400,24 @@ impl Machine {
             let all: Vec<String> = self.cpus.iter().map(what).collect();
             stop(&format!("after {LIMIT:?}, {}", all.join(", ")))
         }
+        power
+    }
+    /// Only for Miri. If nobody has moved between two looks, all were asleep at once. An alarm may still be due.
+    fn all_asleep(&self, power: &Power) -> bool {
+        let rests = |one: &One| {
+            let held = power.held[one.head.id.0 as usize].is_some();
+            held || power.has_halted(one)
+        };
+        let look = || -> Option<Vec<usize>> {
+            let nap = |one: &One| {
+                let empty = one.head.pending.load(SeqCst) == 0;
+                let nap = one.naps.load(Acquire);
+                (empty && nap % 2 == 1).then_some(nap)
+            };
+            let others = self.cpus.iter().filter(|one| !rests(one));
+            others.map(nap).collect()
+        };
+        look().is_some_and(|naps| look() == Some(naps))
     }
     /// Under a mistake, nobody waits for this thread any more. So it never goes on. If it did, the test could
     /// still see what it does next before the process has ended, and then the mistake would go unnoticed.
@@ -565,17 +628,27 @@ unsafe impl Arch for FakeCpu {
         threads::prepare_stack(s, entry, arg)
     }
     const STACKS: usize = 1024;
-    /// A stack is beside RAM, so it needs none of these frames, and no table either.
+    /// A stack is beside RAM. But as on a real CPU, its frames are gone for good, and so is one table for every 64
+    /// places.
     unsafe fn map_stack(
         place: usize,
-        _: [Frame; KernelStack::PAGES],
+        pages: [Frame; KernelStack::PAGES],
         table: Frame,
     ) -> (KernelStack, Option<Frame>) {
+        const PLACES: usize = 64;
         static MAPPED: [AtomicBool; FakeCpu::STACKS] =
             [const { AtomicBool::new(false) }; FakeCpu::STACKS];
+        static TABLES: [AtomicBool; FakeCpu::STACKS / PLACES] =
+            [const { AtomicBool::new(false) }; FakeCpu::STACKS / PLACES];
         let lowest = Self::stack_at(place);
         let again = MAPPED[place].swap(true, Relaxed);
         assert!(!again, "there is a stack at place {place} already");
+        let unused = TABLES[place / PLACES].swap(true, Relaxed) || wrong!(NoStackKeepsATable);
+        for frame in pages.into_iter().chain((!unused).then_some(table)) {
+            let again = machine().kept[machine().number(frame)].swap(true, Relaxed);
+            let fine = !again || wrong!(AFrameIsInTwoStacks);
+            assert!(fine, "{frame:?} belongs to a stack already");
+        }
         // Miri says itself who uses what.
         #[cfg(not(miri))]
         // SAFETY: the gap below this stack, which nobody uses.
@@ -586,7 +659,7 @@ unsafe impl Arch for FakeCpu {
         }
         // SAFETY: nobody had the place before, and nobody ever gives the memory back.
         let stack = unsafe { KernelStack::new(lowest) };
-        (stack, Some(table))
+        (stack, unused.then_some(table))
     }
     fn stack_at(place: usize) -> NonNull<u8> {
         assert!(
@@ -627,13 +700,9 @@ unsafe impl Arch for FakeCpu {
         memory::publish_code(frame)
     }
     fn window(frame: Frame) -> NonNull<u8> {
-        let ram = &machine().ram;
-        let (start, len) = ram.mapping();
-        let at = frame.start().0.checked_sub(ram.base().0);
-        let at = at.filter(|at| *at < len);
-        let at = at.unwrap_or_else(|| panic!("{frame:?} is outside RAM"));
+        let number = machine().number(frame);
         // SAFETY: inside the mapping.
-        unsafe { start.add(at as usize) }
+        unsafe { machine().ram.mapping().0.add(number * PAGE) }
     }
     unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize {
         // SAFETY: the caller's.
@@ -653,6 +722,8 @@ unsafe impl Arch for FakeCpu {
     fn now() -> Ticks {
         machine().now()
     }
+    /// One that is set after the last one was due, and before the CPU has looked at `pending`, is always lost here.
+    /// On arm64 that depends on when the interrupt comes, because it turns the timer off.
     fn alarm(at: Option<Ticks>) {
         let cpu = if wrong!(OneAlarmForAll) {
             CpuId(0)
@@ -664,7 +735,12 @@ unsafe impl Arch for FakeCpu {
         if wrong!(TheOldAlarmStays) && alarm.is_some() {
             return;
         }
-        *alarm = at;
+        let pending = &one.head.pending;
+        if alarm.is_some_and(|old| old <= Self::now()) {
+            pending.fetch_or(CpuHead::ALARM, Relaxed);
+        }
+        let rings = pending.load(Relaxed) & CpuHead::ALARM != 0 && !wrong!(ANewAlarmAlwaysStays);
+        *alarm = at.filter(|_| !rings);
         one.clock.notify_one()
     }
     fn idle() {
@@ -674,7 +750,7 @@ unsafe impl Arch for FakeCpu {
         machine().wake(cpu)
     }
     fn doorbell() {
-        threads::doorbell()
+        host::doorbell()
     }
     fn halt(code: HaltCode) -> ! {
         threads::halt(code)
