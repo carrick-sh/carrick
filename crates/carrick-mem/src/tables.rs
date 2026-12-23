@@ -12,7 +12,7 @@ use carrick_arch::{Arch, Entry, Flush, Frame, PAGE, Pages, PteFormat, Rights, Us
 use carrick_sync::{At, Law, Level, MaySleep};
 use carrick_wire::{Count, check, index, must, stop, wrong};
 use core::{
-    mem::ManuallyDrop,
+    mem::{self, ManuallyDrop},
     sync::atomic::{
         AtomicU64,
         Ordering::{Relaxed, Release},
@@ -208,9 +208,6 @@ impl<'s, S: Sys> Shootdown<'s, S> {
     }
     /// Keeps `page` until every CPU has flushed. Gives it back if there's no room.
     pub(crate) fn add(&mut self, page: PageSlot<S>) -> Result<(), PageSlot<S>> {
-        if wrong!(PagesDontWait) {
-            return Ok(());
-        }
         match self.pages.get_mut(self.used) {
             Some(place) => *place = page,
             None => return Err(page),
@@ -234,9 +231,9 @@ impl<'s, S: Sys> Shootdown<'s, S> {
         let pages = Pages(index((end - start.get()) / PAGE as u64));
         self.range = Some(VaRange { start, pages });
     }
-    /// Flushes, waits for every CPU, and gives back the pages. Nobody waits for that while holding a
-    /// spinlock.
-    pub fn release<H: MaySleep>(mut self, _: &mut At<'_, H>) {
+    /// Flushes, waits for every CPU, and gives back the pages. After that it's empty, and can be used again.
+    /// Nobody waits for a flush while holding a spinlock.
+    pub fn release<H: MaySleep>(&mut self, _: &mut At<'_, H>) {
         if !wrong!(ShootdownIsDropped) {
             self.flush()
         }
@@ -248,10 +245,13 @@ impl<'s, S: Sys> Shootdown<'s, S> {
                 S::A::flush(self.space.root(), range).wait()
             }
         }
+        let used = mem::take(&mut self.used);
+        for page in self.pages.iter_mut().take(used) {
+            *page = PageSlot::empty()
+        }
     }
 }
 impl<S: Sys> Drop for Shootdown<'_, S> {
-    /// The pages go after this, with their fields.
     fn drop(&mut self) {
         if cfg!(debug_assertions) {
             check(self.range.is_none(), "PAGE: nobody released a shootdown");

@@ -195,7 +195,7 @@ impl<S: Sys> Layout<S> {
         if before.0 > 0 {
             self.mappings.insert(rooms.get(), at, all.part(0, before));
         }
-        if after.0 > 0 {
+        if after.0 > 0 && !wrong!(ACutLosesWhatIsBehind) {
             let first = before.0 + inside.0;
             let part = all.part(first, after);
             let at = page_of(
@@ -392,6 +392,9 @@ impl<S: Sys> Space<S> {
                 None => layout.gap(m.pages).ok_or(MapError::NoRoom)?,
                 Some(_) => first,
             };
+            if wrong!(MapTakesOutFirst) {
+                self.take_out(at, layout, range)?
+            }
             // All that can fail comes before anything changes.
             let mut spare = match &mapping.holds {
                 Holds::Nothing => None,
@@ -463,7 +466,7 @@ impl<S: Sys> Space<S> {
             let pages = mapping.pages;
             for (n, part) in in_turns(VaRange { start, pages }) {
                 if old.room() < part.pages.0 {
-                    mem::replace(&mut old, Shootdown::new(self)).release(at)
+                    old.release(at)
                 }
                 front.slots.with(at, |slots, at| {
                     self.tables

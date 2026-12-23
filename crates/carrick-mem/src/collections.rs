@@ -225,7 +225,9 @@ impl<K, V, S: Sys, A: About<K, V>> Entry<K, V, S, A> {
         self.height = height(&self.left).max(height(&self.right)) + 1;
         let about = |tree: &Tree<K, V, S, A>| tree.as_ref().map(|entry| entry.about);
         let (left, right) = (about(&self.left), about(&self.right));
-        self.about = A::new(&self.key, &self.value, left.as_ref(), right.as_ref())
+        if !wrong!(AnEntryForgetsWhatIsBelow) {
+            self.about = A::new(&self.key, &self.value, left.as_ref(), right.as_ref())
+        }
     }
 }
 
@@ -261,10 +263,12 @@ impl Way {
     }
 }
 
+/// It has none of them yet, so it goes to another thread even if they can't.
+type Later<K, V, A> = fn() -> (K, V, A);
 /// An entry with its memory, but not yet in a map.
 pub struct Vacant<K: Ord, V, S: Sys, A: About<K, V> = ()> {
     memory: Piece<S>,
-    entry: PhantomData<fn() -> (K, V, A)>,
+    entry: PhantomData<Later<K, V, A>>,
 }
 impl<K: Ord, V, S: Sys, A: About<K, V>> Vacant<K, V, S, A> {
     pub fn new<H: MaySleep>(at: &mut At<'_, H>) -> Result<Self, NoMemory> {

@@ -71,6 +71,12 @@ pub const MEMORY: &[TestSpec] = &[
         rule: TestRule::Fatal,
     },
     each_cpu("what_a_space_refuses"),
+    each_cpu("an_unmapped_page_is_gone_everywhere"),
+    each_cpu("a_mapping_is_cut_anywhere"),
+    each_cpu("unmap_beside_a_copy"),
+    each_cpu("a_mapping_takes_anothers_place"),
+    each_cpu("more_than_64_pages_go_in_turns"),
+    each_cpu("ids_are_reused_safely"),
     each_cpu("code_runs_once_it_may"),
     each_cpu("code_runs_whichever_way_it_comes"),
 ];

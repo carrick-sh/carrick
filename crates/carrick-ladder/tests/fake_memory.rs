@@ -4,19 +4,25 @@
 mod cx;
 #[path = "../kernel/memory_tests.rs"]
 mod memory_tests;
+#[path = "../kernel/space_tests.rs"]
+mod space_tests;
 
-use carrick_arch::{Arch, KernelStack, PAGE};
+use carrick_arch::{Arch, KernelStack, PAGE, Pages, VaRange};
 use carrick_bare::Shared;
 use carrick_ladder::{
     alone::{alone, stops},
     fake_cpu::{Fake, FakeCpu, Refuse, Setup},
     one_each::{OwnSeat, own_errands},
 };
-use carrick_mem::{Array, Bytes, Counted, Map, Memory, NoMemory, Pool, Pooled, Ref, Sys, Vacant};
+use carrick_mem::{
+    Array, Bytes, Counted, Map, MapError, Mapped, Memory, NewMapping, NoMemory, Pool, Pooled, Ref,
+    Sys, Vacant,
+};
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::Count;
 use cx::Cx;
 use memory_tests::{free_frames, out};
+use space_tests::{Active, Space, WRITE, map, protect, range, unmap, va};
 use std::{
     array,
     collections::BTreeSet,
@@ -28,6 +34,7 @@ use std::{
             Ordering::{Relaxed, SeqCst},
         },
     },
+    time::Instant,
 };
 
 fn memory() -> &'static Memory<Fake> {
@@ -65,13 +72,14 @@ fn on(cpus: u32, ram: u64, rounds: u32, test: impl Fn(&mut Cx) + Sync) {
     }
 }
 
-/// The rows of `kernel/memory.rs` that need no space.
+/// The rows of `kernel/memory.rs`, but for those that are machine code.
 mod rows {
     use super::*;
 
     const RAM: u64 = 64 << 20;
     fn row(cx: &mut Cx, name: &str) {
-        assert!(memory_tests::row(cx, name), "{name} isn't in that file");
+        let known = memory_tests::row(cx, name) || space_tests::row(cx, name);
+        assert!(known, "{name} isn't in these files");
         memory_tests::check(cx)
     }
     macro_rules! rows { ($($name:ident: $rounds:expr;)*) => { $(
@@ -89,6 +97,20 @@ mod rows {
         neighbouring_frames_or_no_memory: 300;
         the_last_ref_ends_at_a_drain_point: 1_000;
         collections_keep_what_they_hold: 3;
+        an_empty_space_gives_back_its_root: 1_000;
+        a_right_goes_everywhere: 1_000;
+        a_change_costs_one_flush: 2;
+        a_right_that_is_added_works_at_once: 1_000;
+        a_space_gives_back_every_frame: 3;
+        a_transfer_stops_at_a_hole: 200;
+        a_copy_carries_on_where_it_stopped: 200;
+        what_a_space_refuses: 10;
+        an_unmapped_page_is_gone_everywhere: 1_000;
+        a_mapping_is_cut_anywhere: 10;
+        unmap_beside_a_copy: 500;
+        a_mapping_takes_anothers_place: 500;
+        more_than_64_pages_go_in_turns: 3;
+        ids_are_reused_safely: 1_000;
     }
     /// Those that the allocator must stop.
     macro_rules! controls { ($($name:ident: $why:expr;)*) => { $(
@@ -105,6 +127,7 @@ mod rows {
         control_link_written_after_it_was_freed: WRITTEN;
         control_piece_written_after_it_was_freed: WRITTEN;
         control_frame_given_back_twice: "came back that wasn't out";
+        control_copy_into_another_space: "slice 2: another program's memory";
     }
 }
 
@@ -550,6 +573,169 @@ fn as_many_frames_after_2n_rounds() {
                 }
                 cx.meet()
             }
+        })
+    })
+}
+
+/// What a page holds: `None` if it may not be read.
+fn byte(cx: &mut Cx, space: &Space, page: u64) -> Option<u8> {
+    let mut byte = [0];
+    let at = SOMEWHERE + page * PAGE as u64;
+    space_tests::get(cx, space, at, &mut byte)
+        .is_ok()
+        .then_some(byte[0])
+}
+const SOMEWHERE: u64 = 1 << 21;
+fn pages(first: u64, n: usize) -> VaRange {
+    range(va(SOMEWHERE + first * PAGE as u64), n)
+}
+/// Ten pages that each hold their number, plus one.
+fn ten_pages(cx: &mut Cx) -> Active {
+    let space = Active::own(cx);
+    map(cx, &space, Some(va(SOMEWHERE)), 10, WRITE).expect("room");
+    for page in 0..10 {
+        let at = SOMEWHERE + page * PAGE as u64;
+        space_tests::put(cx, &space, at, &mut [page as u8 + 1]).expect("it may be written")
+    }
+    space
+}
+/// Which of the ten pages are there. Each still holds what it did.
+fn there(cx: &mut Cx, space: &Space) -> Vec<u64> {
+    let mut there = vec![];
+    for page in 0..10 {
+        if let Some(byte) = byte(cx, space, page) {
+            assert_eq!(u64::from(byte), page + 1, "page {page} is another one");
+            there.push(page)
+        }
+    }
+    there
+}
+/// A program that has run out of memory gives some back. So that needs none, but for a hole in the middle of a
+/// mapping, because then there are two. And a right that comes back needs none either.
+#[test]
+fn giving_back_needs_no_memory() {
+    alone("giving_back_needs_no_memory", || {
+        once(16 << 20, |cx| {
+            let mut hoard = Hoard(Default::default());
+            let mut refused = 0;
+            for size in 0..hoard.0.len() {
+                for (first, n, left) in [
+                    (0, 10, vec![]),
+                    (0, 3, vec![3, 4, 5, 6, 7, 8, 9]),
+                    (7, 3, vec![0, 1, 2, 3, 4, 5, 6]),
+                ] {
+                    let space = ten_pages(cx);
+                    hoard.leave(&mut cx.at, Some((size, 0)));
+                    let none = Refuse::From(0);
+                    let (gone, _) = none.during(|| unmap(cx, &space, pages(first, n)));
+                    assert_eq!(
+                        gone,
+                        Ok(()),
+                        "{n} pages from {first}, no piece of size {size}"
+                    );
+                    assert_eq!(there(cx, &space), left);
+                }
+                let space = ten_pages(cx);
+                for rights in [None, Some(WRITE)] {
+                    hoard.leave(&mut cx.at, Some((size, 0)));
+                    let none = Refuse::From(0);
+                    let (done, _) = none.during(|| protect(cx, &space, pages(0, 10), rights));
+                    assert_eq!(done, Ok(()), "{rights:?}, no piece of size {size}");
+                }
+                let all: Vec<u64> = (0..10).collect();
+                assert_eq!(there(cx, &space), all);
+
+                hoard.leave(&mut cx.at, Some((size, 0)));
+                let (gone, no) = Refuse::From(0).during(|| unmap(cx, &space, pages(4, 2)));
+                let want = if no { Err(MapError::NoMemory) } else { Ok(()) };
+                assert_eq!(gone, want, "a hole, no piece of size {size}");
+                let left = if no {
+                    all
+                } else {
+                    vec![0, 1, 2, 3, 6, 7, 8, 9]
+                };
+                assert_eq!(there(cx, &space), left, "it did half of it");
+                refused += u32::from(no);
+                drop(space);
+                assert_eq!(finding(cx), Ok(()));
+            }
+            assert_eq!(refused, 1, "a place in the list has one size");
+        })
+    })
+}
+/// Wherever memory runs out, what was mapped there before is still whole.
+#[test]
+fn a_map_that_fails_changes_nothing() {
+    alone("a_map_that_fails_changes_nothing", || {
+        once(16 << 20, |cx| {
+            let mut hoard = Hoard(Default::default());
+            let mut refused = 0;
+            for short in iter::once(None).chain((0..7).map(|size| Some((size, 0)))) {
+                for n in 0.. {
+                    let space = ten_pages(cx);
+                    hoard.leave(&mut cx.at, short);
+                    let new = Some(va(SOMEWHERE + 4 * PAGE as u64));
+                    let (made, no) = Refuse::Only(n).during(|| map(cx, &space, new, 2, WRITE));
+                    if !no {
+                        assert!(made.is_ok());
+                        break;
+                    }
+                    assert_eq!(made, Err(MapError::NoMemory));
+                    let all: Vec<u64> = (0..10).collect();
+                    assert_eq!(there(cx, &space), all, "it did half of it, {short:?}, {n}");
+                    drop(space);
+                    assert_eq!(finding(cx), Ok(()));
+                    refused += 1;
+                }
+            }
+            println!("{refused} times there was no memory");
+            assert!(refused > 0);
+        })
+    })
+}
+/// Thousands of others don't make it slow to find a place. It used to go past them all, and that took 5,400
+/// times as long as with a given place.
+#[test]
+fn a_gap_is_found_beside_thousands() {
+    const MANY: u64 = 32_000;
+    alone("a_gap_is_found_beside_thousands", || {
+        once(64 << 20, |cx| {
+            let space = Active::own(cx);
+            // Every second page is free, and that's too little for two.
+            let mut reserve = |at: Option<u64>, pages| {
+                let new = NewMapping {
+                    at: at.map(|page| va(SOMEWHERE + page * PAGE as u64)),
+                    pages: Pages(pages),
+                    rights: WRITE,
+                    what: Mapped::Reserved,
+                };
+                let start = Instant::now();
+                let at = space.map(&mut cx.at, &cx.me, new).expect("room");
+                (at.get(), start.elapsed())
+            };
+            // Below them all.
+            reserve(None, 512 - 16);
+            for n in 0..MANY {
+                reserve(Some(2 * n), 1);
+            }
+            let mut middle = |given: bool| {
+                let mut times: Vec<_> = (0..500)
+                    .map(|n| {
+                        let behind = 2 * MANY + 2 * n + if given { 2_000 } else { 0 };
+                        let (at, time) = reserve(given.then_some(behind), 2);
+                        assert_eq!(
+                            at,
+                            SOMEWHERE + (behind - 1 + u64::from(given)) * PAGE as u64
+                        );
+                        time
+                    })
+                    .collect();
+                times.sort_unstable();
+                times[times.len() / 2]
+            };
+            let (chosen, given) = (middle(false), middle(true));
+            println!("beside {MANY}: {chosen:?} to find a place, {given:?} with a given one");
+            assert!(chosen < 50 * given, "it goes past all the others");
         })
     })
 }
