@@ -457,12 +457,16 @@ fn a_host_that_closes_beside_two_that_wait() {
         host.hold(WAIT);
         launch(&mut host, 1, [0, 1, 0], &[code(&own), child].concat());
         let mut slow = Slow::new(PAGE);
-        let is_send = |_: &Slow, asked: &Request| matches!(asked, Request::Send { .. });
-        let send = slow.keep(&mut host, is_send).pop().expect("a page");
+        // While a CPU is held, it hears no answer. So the stream opens only once both wait.
+        let open = slow.keep_the_open(&mut host);
+        slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, WAIT);
         host.let_go(WAIT);
-        assert!(host.next_request().is_none(), "one request at a time");
+        slow.serve(&mut host, |_, _| ());
         assert_eq!(host.held(), [], "both wait");
+        slow.take(&mut host, open);
+        let is_send = |_: &Slow, asked: &Request| matches!(asked, Request::Send { .. });
+        let send = slow.keep(&mut host, is_send).pop().expect("a page");
         host.answer(send, refused(HostError::Closed));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.sent, 0, "the host takes no more, and gets more");
