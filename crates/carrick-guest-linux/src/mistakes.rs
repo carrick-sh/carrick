@@ -54,6 +54,9 @@ carrick_wire::mistakes! {
     /// `arch_prctl` says that a thread pointer into the kernel's half is set, and it isn't.
     ABadPointerIsForgotten => ["carrick-ladder a_program_sets_its_thread_pointers"
         says "carrick's answers to"] only_on "x86_64";
+    /// The CPU takes each segment base for the other one. A program that reads back what it set doesn't see that.
+    FsAndGsAreSwapped => ["carrick-ladder a_program_sets_its_thread_pointers"
+        says "the first wrong one is"] only_on "x86_64";
     /// A long `getrandom` gives the same bytes again and again.
     EveryPieceIsTheSame => ["carrick-ladder on_carrick::a_buffer_full_of_random_bytes"
         says "the same 16 bytes twice"];

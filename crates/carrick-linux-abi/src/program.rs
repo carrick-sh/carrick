@@ -195,12 +195,14 @@ fn parts<'a>(file: &Placed<'a>) -> impl Iterator<Item = Part<'a>> + use<'a> {
     loaded(&file).filter_map(move |segment| part(&file, &segment).ok())
 }
 /// What has a place in memory, or none that is allowed, with the addresses that the file has. A linker may leave a segment
-/// that is empty. Linux passes over it if its place is in the user half, and otherwise doesn't run the program.
+/// that is empty. Linux passes over it if its place is in the user half and has the alignment that it asks for, and
+/// otherwise doesn't run the program.
 fn loaded<'a>(file: &Placed<'a>) -> impl Iterator<Item = Segment> + use<'a> {
     let file = *file;
-    let empty = |s: &Segment| s.memory_len == 0 && s.file_len == 0;
-    let has_place = move |s: &Segment| file.place(s.address).and_then(UserVa::new).is_some();
-    let harmless = move |s: &Segment| empty(s) && has_place(s);
+    let harmless = move |s: &Segment| {
+        let at = file.place(s.address).and_then(UserVa::new);
+        s.memory_len == 0 && s.file_len == 0 && at.is_some() && file.is_aligned(s)
+    };
     let segments = file.elf.segments();
     segments.filter(move |s| s.kind == SegmentKind::LOAD && !harmless(s))
 }

@@ -62,9 +62,11 @@ impl LinuxRegs for carrick_cpu_x86::Regs {
         self.rax = a.register()
     }
     fn base(extra: &mut Self::Extra, which: SegmentBase) -> Option<Base<'_>> {
+        let swapped = carrick_wire::wrong!(FsAndGsAreSwapped);
         Some(Base(match which {
-            SegmentBase::Fs => &mut extra.fs_base,
-            SegmentBase::Gs => &mut extra.gs_base,
+            SegmentBase::Fs if !swapped => &mut extra.fs_base,
+            SegmentBase::Gs if swapped => &mut extra.fs_base,
+            SegmentBase::Fs | SegmentBase::Gs => &mut extra.gs_base,
         }))
     }
 }

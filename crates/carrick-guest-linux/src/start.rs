@@ -11,7 +11,7 @@ use crate::{
 use carrick_arch::Arch;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{ArchPrctl, ByteCount, Errno, GetrandomFlags, Rlimit, Tid, Utsname, Word};
-use carrick_mem::{AccessError, Sys, Transfer};
+use carrick_mem::{AccessError, Sys, Transfer, UserRange};
 use carrick_wire::{Racy, must, wrong};
 
 #[derive(Default)]
@@ -55,7 +55,7 @@ where
             cx.extra(|extra| now = base(extra, which).map(|base| base.get()));
             Ok(address.place().put(cx, now.ok_or(Errno::EINVAL)?)?)
         }
-        ArchPrctl::Cpuid => Err(Early::Unwritten),
+        ArchPrctl::Cpuid | ArchPrctl::States | ArchPrctl::ShadowStack => Err(Early::Unwritten),
     }
 }
 arguments! {
@@ -157,9 +157,22 @@ pub(crate) fn getrandom<S: Sys>(
 ) -> Result<ByteCount, Early> {
     let GetrandomArgs { to, flags } = args;
     flags.read()?;
-    let mut rest = to.read()?;
-    let mut done = 0usize;
+    let to = to.read()?;
     let mut bytes = [0; PIECE];
+    let done = random_bytes(cx, to, &mut bytes);
+    // The program's keys may be among the last ones. These writes are volatile, or the compiler would leave them out.
+    Racy::of(&mut bytes).copy_from(&[0; PIECE]);
+    done
+}
+/// Through `bytes`, which still has some of them afterwards.
+///
+/// Bare: random bytes, which mean nothing to us.
+fn random_bytes<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    mut rest: UserRange,
+    bytes: &mut [u8; PIECE],
+) -> Result<ByteCount, Early> {
+    let mut done = 0usize;
     while !rest.is_empty() {
         let (piece, later) = split(rest, PIECE);
         rest = later;

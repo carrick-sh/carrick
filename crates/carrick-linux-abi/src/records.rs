@@ -122,14 +122,19 @@ impl FromArg for Many {
     }
 }
 
-/// What arch_prctl(2) is asked for. Any other code is EINVAL, and Linux looks only at the low half. It knows some that the
-/// man page doesn't have, and answers EINVAL to those too if they are switched off.
+/// What arch_prctl(2) is asked for. Any other code is EINVAL, and Linux looks only at the low half. The man page doesn't
+/// have the last two, and an older Linux, or one without them, answers EINVAL to those too. Linux 7.0 has answered 0 to
+/// four of their codes (the review of #4677). We haven't written them, so they are counted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArchPrctl {
     Set(SegmentBase),
     Get(SegmentBase),
     /// Whether the program may use the instruction CPUID.
     Cpuid,
+    /// Which of the CPU's states a program may use.
+    States,
+    /// What the shadow stack is switched to.
+    ShadowStack,
 }
 /// What the CPU adds to every address that names this segment. FS's is the thread pointer of a C library.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +153,8 @@ impl FromArg for ArchPrctl {
             0x1003 => ArchPrctl::Get(fs),
             0x1004 => ArchPrctl::Get(gs),
             0x1011 | 0x1012 => ArchPrctl::Cpuid,
+            0x1021 | 0x1022 | 0x1024 => ArchPrctl::States,
+            0x5005 => ArchPrctl::ShadowStack,
             _ => return None,
         })
     }

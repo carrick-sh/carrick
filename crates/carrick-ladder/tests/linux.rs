@@ -478,16 +478,17 @@ fn random_holes(there: impl IntoIterator<Item = u64>) -> Vec<(Call, i64)> {
     all.map(|(there, len)| (getrandom(*END - there, len, 0), there as i64))
         .collect()
 }
-/// Holes behind an odd number of bytes. There Linux has given all of them on x86-64, and up to 9 fewer on arm64.
-const ODD: [u64; 8] = {
+/// Holes that aren't behind a multiple of 512 bytes. There Linux has given all of them on x86-64, and up to 9 fewer on
+/// arm64: of 16, all if it was asked for 17, and 8 if for more.
+const ODD: [u64; 9] = {
     const P: u64 = PAGE as u64;
-    [1, 8, 33, 511, 513, P - 1, P + 1, 5000]
+    [1, 8, 16, 33, 511, 513, P - 1, P + 1, 5000]
 };
 /// Up to a hole, the program gets the bytes and hears how many. `write` isn't like that.
 #[test]
 fn random_bytes_stop_at_a_hole() {
     const P: u64 = PAGE as u64;
-    let holes = random_holes([16, 512, 1024, P, 2 * P, LEN]);
+    let holes = random_holes([512, 1024, P, 2 * P, LEN]);
     let others = [
         (getrandom(*END, 1, 0), EFAULT),
         (getrandom(0, 1, 0), EFAULT),
@@ -529,7 +530,8 @@ fn random_bytes_of_any_kind() {
     });
     everywhere([Case::into_nothing(&all.collect::<Vec<_>>())]);
 }
-/// arch_prctl(2), which arm64 hasn't got. What a program has set it reads back, and writes it out.
+/// arch_prctl(2), which arm64 hasn't got. What a program has set it reads back, and writes it out. And the CPU goes by it,
+/// each segment by its own.
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn a_program_sets_its_thread_pointers() {
@@ -574,10 +576,21 @@ fn a_program_sets_its_thread_pointers() {
     for get in [GET_FS, GET_GS] {
         calls.extend([0, KERNELS, *END, *END - 4].map(|at| (ask(get, at), EFAULT)));
     }
-    everywhere([Case {
-        out: Out::Bytes(said),
-        ..Case::into_nothing(&calls)
-    }]);
+    let [fs, gs] = [*END - LEN, *END - LEN + 5];
+    let set = |code, to| format!("call:9e,{code:x},{to:x}");
+    let through = [set(SET_FS, fs), set(SET_GS, gs)];
+    let through = through.into_iter().chain(["fs:8".into(), "gs:8".into()]);
+    everywhere([
+        Case {
+            out: Out::Bytes(said),
+            ..Case::into_nothing(&calls)
+        },
+        Case {
+            out: Out::Bytes([fs, gs].map(|base| write(1, base + 8, 8).bytes(8)).concat()),
+            err: "0\n0\n".to_owned(),
+            ..Case::asks(through)
+        },
+    ]);
 }
 /// It asks for so many random bytes in front of others, and then writes all of them out.
 const RANDOM: usize = 5000;
@@ -877,6 +890,17 @@ mod on_carrick {
                 let counted = stop(machine).kernel[Count::UnknownCall as usize];
                 let want = all.len() as u64;
                 assert_eq!(counted, want, "{which}: unknown calls were counted");
+            }
+            // What a call can be asked for, and nobody has written it yet.
+            #[cfg(target_arch = "x86_64")]
+            {
+                let codes = [0x1011, 0x1012, 0x1021, 0x1022, 0x1024, 0x5005];
+                let (n, at, len) = (158, 0, 0);
+                let asked = codes.map(|fd| (Call { n, fd, at, len }, ENOSYS));
+                let machine = machine();
+                runs(&machine, &Case::into_nothing(&asked));
+                let counted = stop(machine).kernel[Count::UnknownCall as usize];
+                assert_eq!(counted, 6, "codes of arch_prctl were counted");
             }
         })
     }

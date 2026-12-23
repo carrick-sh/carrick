@@ -67,7 +67,9 @@ fn rules(file: &[u8], ours: Machine) -> Result<Expected, BadProgram> {
     for s in segments {
         let empty = s.file_len == 0 && s.memory_len == 0;
         let start = u128::from(s.address.0) + u128::from(moved);
-        if s.kind.0 != 1 || empty && start < UserVa::END.into() {
+        // Any other number than a power of two is no alignment, and Linux forgets it.
+        let nowhere = moved > 0 && s.align.is_power_of_two() && moved % s.align != 0;
+        if s.kind.0 != 1 || empty && start < UserVa::END.into() && !nowhere {
             continue;
         }
         let wide = |start: u64, len: u64| u128::from(start)..u128::from(start) + u128::from(len);
@@ -86,8 +88,6 @@ fn rules(file: &[u8], ours: Machine) -> Result<Expected, BadProgram> {
         }
         // It isn't enough to look at the end, because a part may be empty.
         let user = 0x1_0000..(1 << 47) - page;
-        // Any other number than a power of two is no alignment, and Linux forgets it.
-        let nowhere = moved > 0 && s.align.is_power_of_two() && moved % s.align != 0;
         if !user.contains(&to.start) || to.end > user.end || nowhere {
             return Err(BadProgram::OutOfReach(s));
         }
@@ -468,6 +468,17 @@ mod linux {
                 ..load(RX, P, 0, P, P)
             })
         };
+        let empty_part_wants = |align: u64| {
+            let header = FileHeader {
+                kind: FileKind::MOVABLE,
+                ..header(AT, 2)
+            };
+            let empty = Segment {
+                align,
+                ..load(RW, 0, AT + 4 * P, 0, 0)
+            };
+            file(&header, &[good, empty], &code())
+        };
         let named = |offset: u64| Segment {
             kind: SegmentKind::INTERPRETER,
             ..load(R, offset, 0, 16, 16)
@@ -630,6 +641,18 @@ mod linux {
                     let last = load(RW, 0, UserVa::END - P, 0, 0);
                     file(&header, &[good, last], &code())
                 },
+            ),
+            (
+                "it can go anywhere, and an empty part wants alignment 2^46",
+                Runs,
+                true,
+                empty_part_wants(1 << 46),
+            ),
+            (
+                "it can go anywhere, and an empty part wants alignment 2^63",
+                Fails,
+                false,
+                empty_part_wants(1 << 63),
             ),
             // A CPU with more than 47 bits of them may have such a place.
             (
