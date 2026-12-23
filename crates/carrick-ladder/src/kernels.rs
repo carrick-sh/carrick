@@ -13,6 +13,7 @@ pub const ROWS: &[TestSpec] = &[
     in_all("two_threads_pass_a_token"),
     in_all("a_load_that_fails_ends_the_process"),
     in_all("a_launch_without_memory"),
+    in_all("a_process_ends_in_order"),
     TestSpec {
         name: "a_panic_is_recorded",
         rule: TestRule::Fatal,
@@ -21,6 +22,11 @@ pub const ROWS: &[TestSpec] = &[
     in_all("an_idle_cpu_keeps_no_space"),
     in_all("a_wait_ends_in_time_on_an_idle_cpu"),
     in_all("an_earlier_time_moves_the_alarm"),
+    in_all("two_programs_pass_a_token"),
+    in_all("a_fault_ends_only_its_program"),
+    in_all("a_program_keeps_its_registers"),
+    in_all("a_deadline_passes_while_a_program_runs"),
+    in_all("a_call_sets_a_time"),
 ];
 
 const fn each_cpu(name: &'static str) -> TestSpec {
