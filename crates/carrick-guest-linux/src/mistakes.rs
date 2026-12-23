@@ -42,6 +42,9 @@ carrick_wire::mistakes! {
     /// Half of a program's 16 random bytes are always zero.
     HalfOfThemAreZero => ["carrick-ladder on_carrick::every_program_gets_random_bytes_of_its_own"
         says "in every program"];
+    /// There is no memory for a page that a program writes from, and it hears that its address is bad.
+    NoMemoryIsABadPlace => ["carrick-ladder no_memory_for_a_childs_write"
+        says "a child without memory is killed"];
     /// A process without children waits for one, for ever.
     NobodyIsForgotten => ["carrick-ladder a_wait_without_children" says "it is still waiting for the kernel"];
     /// A parent waits for a child that still runs, and hears that it has none.

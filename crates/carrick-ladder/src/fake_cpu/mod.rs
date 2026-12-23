@@ -18,7 +18,7 @@ mod threads;
 pub use crate::one_each::OneEach as Fake;
 pub use host::{Asked, Host};
 pub use memory::{FakeFlush, FakePte, FakeRoot};
-pub use programs::{FakeExtra, FakeRegs, Step};
+pub use programs::{FakeExtra, FakeRegs, Step, with_a_third};
 
 use crate::{
     alone,
