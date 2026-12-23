@@ -11,7 +11,16 @@ use carrick_ladder::{
 };
 use carrick_mem::Pool;
 use carrick_wire::Count;
-use std::{sync::LazyLock, thread::yield_now, vec, vec::Vec};
+use std::{
+    collections::BTreeSet,
+    sync::{
+        LazyLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    thread::yield_now,
+    vec,
+    vec::Vec,
+};
 
 type File = Ref<OpenFile<Fake>>;
 const KEEPS: CloseOnExec = CloseOnExec(false);
@@ -156,6 +165,70 @@ fn the_lowest_free_number() {
         })
     })
 }
+/// Whatever has been opened and closed before, and in a child too.
+#[test]
+fn each_number_is_the_lowest() {
+    const STEPS: u32 = if cfg!(miri) { 200 } else { 20_000 };
+    alone("descriptors::tests::each_number_is_the_lowest", || {
+        on(1, |_, at| {
+            let (mut files, _all) = with_files(at, 1);
+            // The first number stays open, for `dup`.
+            let mut open = BTreeSet::from([0]);
+            let mut seed = 1u32;
+            let mut any = |below: u32| {
+                // From Knuth: a full period, and its high bits are good enough.
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 16) % below
+            };
+            for step in 0..STEPS {
+                let n = any(16);
+                match any(12) {
+                    0..5 => {
+                        let start = if any(2) == 0 { 0 } else { n };
+                        let want = (start..16).find(|n| !open.contains(n));
+                        let got = files.dup(at, fd(0), from(start), CloseOnExec(any(8) == 0));
+                        let got = got.ok().map(Fd::get);
+                        assert_eq!(got, want, "the lowest from {start}, step {step}");
+                        open.extend(want);
+                    }
+                    5..9 if n > 0 => {
+                        assert_eq!(files.close(at, fd(n)).is_ok(), open.remove(&n));
+                    }
+                    9 => {
+                        assert!(files.dup_over(at, fd(0), fd(n), LIMIT, KEEPS).is_ok());
+                        open.insert(n);
+                    }
+                    10 => files = files.copy_for_a_child(at).expect("memory"),
+                    11 => {
+                        open.retain(|n| files.closes_on_exec(at, fd(*n)) == Ok(KEEPS));
+                        files.close_for_exec(at);
+                    }
+                    _ => {}
+                }
+                drain(at);
+            }
+        })
+    })
+}
+/// More than one part of the list of rooms.
+#[test]
+fn a_copy_of_very_many() {
+    const MANY: u32 = 1_300;
+    alone("descriptors::tests::a_copy_of_very_many", || {
+        on(1, |_, at| {
+            let (files, all) = with_files(at, 1);
+            let below = Limit(MANY.into());
+            for n in 1..MANY {
+                let numbers = Numbers { from: fd(0), below };
+                assert_eq!(files.dup(at, fd(0), numbers, KEEPS), Ok(fd(n)));
+            }
+            let child = files.copy_for_a_child(at).expect("memory");
+            files.close_all(at);
+            let want: Vec<_> = (0..MANY).map(|n| (n, 0)).collect();
+            assert_eq!(names(at, &child, &all), want);
+        })
+    })
+}
 #[test]
 fn a_file_over_another_number() {
     alone("descriptors::tests::a_file_over_another_number", || {
@@ -195,7 +268,10 @@ fn a_copy_shares_the_flags() {
                 nonblocking: true,
                 append: false,
             };
-            files.get(at, fd(2)).expect("open").set_flags(at, new);
+            files
+                .get(at, fd(2))
+                .expect("open")
+                .change_flags(at, |flags| *flags = new);
             for (whose, files) in [("the parent's", &files), ("the child's", &child)] {
                 for (n, want) in [(0, new), (1, FileFlags::default()), (2, new)] {
                     let file = files.get(at, fd(n)).expect("open");
@@ -314,7 +390,8 @@ fn two_that_dup_crosswise() {
         })
     })
 }
-/// While a fork gets its memory, a file moves to another number and a new one comes.
+/// While a fork gets its memory, a file moves to another number and a new one comes. A copy that has looked at some of them
+/// by then misses the file.
 #[test]
 fn a_copy_is_of_one_moment() {
     alone("descriptors::tests::a_copy_is_of_one_moment", || {
@@ -342,6 +419,53 @@ fn a_copy_is_of_one_moment() {
             }
         })
     })
+}
+/// One CPU moves a file to and fro between the lowest and the highest number. It always has one of the two, so every child
+/// has it. A right copy can't fail here, however the CPUs meet.
+#[test]
+fn a_file_on_the_move_is_in_every_copy() {
+    const ROUNDS: u32 = if cfg!(miri) { 20 } else { 2_000 };
+    alone(
+        "descriptors::tests::a_file_on_the_move_is_in_every_copy",
+        || {
+            let (shared, meeting) = (LazyLock::new(Files::<Fake>::new), Barrier::new());
+            let over = AtomicBool::new(false);
+            let (low, high) = (fd(0), fd(15));
+            on(2, |cpu, at| {
+                if cpu == 0 {
+                    for _ in 0..12 {
+                        let file = null(at);
+                        assert!(shared.open(at, file, from(1), KEEPS).is_ok());
+                    }
+                    let file = null(at);
+                    assert_eq!(shared.open(at, file, from(0), KEEPS), Ok(low));
+                }
+                come(&meeting);
+                if cpu == 1 {
+                    while !over.load(Relaxed) {
+                        for (old, new) in [(low, high), (high, low)] {
+                            assert_eq!(shared.dup_over(at, old, new, LIMIT, KEEPS), Ok(new));
+                            assert_eq!(shared.close(at, old), Ok(()));
+                        }
+                        drain(at)
+                    }
+                } else {
+                    for round in 0..ROUNDS {
+                        let child = shared.copy_for_a_child(at).expect("memory");
+                        let there = [low, high].map(|fd| child.get(at, fd).is_ok());
+                        assert_ne!(there, [false; 2], "a child has lost a file, round {round}");
+                        drop(child);
+                        drain(at)
+                    }
+                    over.store(true, Relaxed)
+                }
+                come(&meeting);
+                if cpu == 0 {
+                    shared.close_all(at)
+                }
+            })
+        },
+    )
 }
 /// No meeting is arranged here. Both CPUs do all of it at once, and at the end nothing is left.
 #[test]
@@ -421,11 +545,11 @@ fn no_memory_for_a_descriptor() {
                 assert_eq!(full, Err(Errno::EMFILE));
                 assert_eq!(files.dup_over(at, fd(1), fd(1), LIMIT, KEEPS), Ok(fd(1)));
             });
-            // One for each descriptor, and one for the list of them, which is as large.
-            for rooms in 0..=4 {
+            // One for each descriptor, and two for the list of them: its only part, and the list of parts.
+            for rooms in 0..=5 {
                 let copy = with_rooms(at, rooms, |at| files.copy_for_a_child(at).ok());
                 let got = copy.map(|child| names(at, &child, &all));
-                let want = (rooms == 4).then(|| vec![(0, 0), (1, 1), (2, 2)]);
+                let want = (rooms == 5).then(|| vec![(0, 0), (1, 1), (2, 2)]);
                 assert_eq!(got, want, "with {rooms} rooms");
                 drain(at);
                 assert_eq!(pieces(), before, "left behind, with {rooms} rooms");

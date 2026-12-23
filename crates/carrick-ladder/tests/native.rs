@@ -165,8 +165,8 @@ fn every_record_has_its_case() {
         assert!(lonely.is_empty(), "no list has a case for {lonely:?}");
     }
 }
-/// Linux says the same on both CPUs, but for these two. `O_LARGEFILE` has another number on each, and only arm64
-/// looks away from an address's top byte.
+/// Linux says the same on both CPUs, but for these three. `O_LARGEFILE` has another number on each, only arm64 looks away
+/// from an address's top byte, and only x86-64 has `dup2` and `poll`.
 #[test]
 fn both_cpus_say_the_same() {
     use carrick_ladder::{native::record_of, programs::TargetArch};
@@ -180,7 +180,7 @@ fn both_cpus_say_the_same() {
             differ.push(case.name)
         }
     }
-    assert_eq!(differ, ["maps", "null"]);
+    assert_eq!(differ, ["maps", "null", "descriptors"]);
 }
 
 /// Slice 2 has the old carrick's programs that `docs/design/linux-tests.md` gives it, and no other.

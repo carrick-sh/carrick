@@ -42,6 +42,12 @@ carrick_wire::mistakes! {
     /// A new descriptor gets a number above all others, and not the lowest free one.
     NumberFromTheTop => ["carrick-guest-linux descriptors::tests::the_lowest_free_number"
         says "from 2 on"];
+    /// A closed number isn't found again, because the search begins above it.
+    CloseHidesTheNumber => ["carrick-guest-linux descriptors::tests::each_number_is_the_lowest"
+        says "the lowest from"];
+    /// After a search from a higher number, the free ones below it count as taken.
+    GapIsForgotten => ["carrick-guest-linux descriptors::tests::each_number_is_the_lowest"
+        says "the lowest from"];
     /// A new descriptor's number is looked up before its memory is there, so another CPU can take it meanwhile.
     NumberBeforeItsRoom => ["carrick-guest-linux descriptors::tests::two_never_get_one_number"
         says "a free number has no file"];
@@ -59,6 +65,9 @@ carrick_wire::mistakes! {
         says "close on exec"];
     /// A child gets as many descriptors as there were when the fork began, although more have come since.
     CopyForgetsTheNewest => ["carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment"
+        says "the child's"];
+    /// A child's copy looks at one descriptor after the other, and others change the table in between.
+    CopyInSteps => ["carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment"
         says "the child's"];
     /// What has close-on-exec stays open.
     ExecClosesNothing => ["carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked"

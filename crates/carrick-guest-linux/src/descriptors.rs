@@ -2,6 +2,7 @@
 //!
 //! Each change of a table is one hold of its lock, from looking up the old number to putting in the new one. Memory for
 //! it is there before. So two CPUs never find the same number free, and `dup2` never sees half of another one.
+use carrick_arch::PAGE;
 use carrick_kernel::Stream;
 use carrick_linux_abi::{Access, CloseOnExec, Errno, Fd, Limit};
 use carrick_mem::{Array, Map, NoMemory, Pooled, Ref, Sys, Vacant};
@@ -59,8 +60,13 @@ impl<S: Sys> OpenFile<S> {
     pub(crate) fn flags<H: Level>(&self, at: &mut At<'_, H>) -> FileFlags {
         self.flags.with(at, |flags, _| *flags)
     }
-    pub(crate) fn set_flags<H: Level>(&self, at: &mut At<'_, H>, new: FileFlags) {
-        self.flags.with(at, |flags, _| *flags = new)
+    /// In one hold, so that whoever changes only one of them keeps what another thread sets.
+    pub(crate) fn change_flags<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        change: impl FnOnce(&mut FileFlags),
+    ) {
+        self.flags.with(at, |flags, _| change(flags))
     }
 }
 
@@ -72,6 +78,8 @@ struct Descriptor<S: Sys> {
 type Room<S> = Vacant<Fd, Descriptor<S>, S>;
 struct Table<S: Sys> {
     open: Map<Fd, Descriptor<S>, S>,
+    /// Every number below this one is taken. So most searches for a free one begin at its end.
+    taken_below: Fd,
 }
 impl<S: Sys> Law for Table<S> {
     /// Any files may be open, with any numbers.
@@ -100,10 +108,10 @@ pub(crate) struct Files<S: Sys> {
 }
 impl<S: Sys> Files<S> {
     pub(crate) fn new() -> Files<S> {
-        Files::of(Map::new())
+        Files::of(Table::new())
     }
-    fn of(open: Map<Fd, Descriptor<S>, S>) -> Files<S> {
-        let table = Locked::new(Table { open });
+    fn of(table: Table<S>) -> Files<S> {
+        let table = Locked::new(table);
         Files { table }
     }
     /// The file, for the whole of a call. Another thread may close the number meanwhile, or give it to another file. So
@@ -116,6 +124,10 @@ impl<S: Sys> Files<S> {
         self.table.with(at, |table, _| table.file(fd))
     }
     /// The lowest free number for a new file. EMFILE if there is none.
+    ///
+    /// A process's first three don't go by its limit: they are there before the program is, and execve(2) keeps
+    /// descriptors above the limit too. So whoever starts one gives no limit here, and hears of nothing but
+    /// ENOMEM.
     pub(crate) fn open(
         &self,
         at: &mut At<'_, Top>,
@@ -199,7 +211,7 @@ impl<S: Sys> Files<S> {
     }
     /// close(2). Whoever is in the middle of a call with the file goes on with it.
     pub(crate) fn close<H: Level>(&self, at: &mut At<'_, H>, fd: Fd) -> Result<(), Errno> {
-        let gone = self.table.with(at, |table, _| table.open.remove(&fd));
+        let gone = self.table.with(at, |table, _| table.remove(fd));
         let gone = gone.ok_or(Errno::EBADF)?;
         if wrong!(CloseLeavesTheFile) {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
@@ -235,38 +247,48 @@ impl<S: Sys> Files<S> {
     /// For a fork: the same files with the same numbers, as they were at one moment, with close-on-exec too. Take it before
     /// the child is committed, because it needs memory. If there is no child after all, drop it.
     pub(crate) fn copy_for_a_child(&self, at: &mut At<'_, Top>) -> Result<Files<S>, NoMemory> {
-        let mut rooms = Array::new();
+        let (mut torn, mut from) = (Table::new(), Some(Fd::STDIN));
+        while wrong!(CopyInSteps) {
+            let next = self.table.with(at, |table, _| {
+                let (&fd, Descriptor { file, closes }) = table.open.starting_at(&from?)?;
+                let (file, closes) = (file.clone(), *closes);
+                Some((fd, Descriptor { file, closes }))
+            });
+            let Some((fd, descriptor)) = next else {
+                return Ok(Files::of(torn));
+            };
+            drop(torn.open.insert(Room::new(at)?, fd, descriptor));
+            from = after(fd)
+        }
+        let mut rooms = Rooms::new();
         loop {
             // Another thread may have opened more since the last look. Each round has room for more than the one before,
             // and there are never more than the limit allows.
-            let missing = match self.table.with(at, |table, _| table.copy(&mut rooms)) {
+            match self.table.with(at, |table, _| table.copy(&mut rooms)) {
                 Ok(copy) => return Ok(Files::of(copy)),
-                Err(TooFewRooms { missing }) => missing,
-            };
-            rooms.reserve(at, missing)?;
-            for _ in 0..missing {
-                let pushed = rooms.push(Room::new(at)?);
-                check(pushed.is_ok(), "there is a place for each room");
+                Err(TooFewRooms { missing }) => rooms.add(at, missing)?,
             }
         }
     }
-    /// For `execve`, once the new program can't fail any more: closes what has close-on-exec. It needs no memory.
+    /// For `execve`, once the new program can't fail any more: closes what has close-on-exec. It needs no memory. The
+    /// process has one thread by then, so nobody sees it half done, and each descriptor is a hold of its own.
     pub(crate) fn close_for_exec<H: Level>(&self, at: &mut At<'_, H>) {
-        self.table.with(at, |table, _| {
-            let mut from = Some(Fd::STDIN);
-            while let Some((&fd, descriptor)) = from.and_then(|fd| table.open.starting_at(&fd)) {
-                from = after(fd);
+        let mut from = Some(Fd::STDIN);
+        while let Some(start) = from {
+            from = self.table.with(at, |table, _| {
+                let (&fd, descriptor) = table.open.starting_at(&start)?;
                 if descriptor.closes.0 && !wrong!(ExecClosesNothing) {
-                    drop(table.open.remove(&fd))
+                    drop(table.remove(fd))
                 }
-            }
-        })
+                after(fd)
+            })
+        }
     }
     /// For a process's last thread: its files go before its parent hears of its end. It needs no memory.
     pub(crate) fn close_all<H: Level>(&self, at: &mut At<'_, H>) {
         let all = self
             .table
-            .with(at, |table, _| core::mem::take(&mut table.open));
+            .with(at, |table, _| core::mem::replace(table, Table::new()));
         drop(all)
     }
 }
@@ -279,7 +301,63 @@ fn no_memory(NoMemory: NoMemory) -> Errno {
 struct TooFewRooms {
     missing: usize,
 }
+/// Memory for the descriptors of a copy. An [`Array`] ends at 2 MiB, and a process may have more of them than fit there. So
+/// this is a list of short ones.
+struct Rooms<S: Sys> {
+    parts: Array<Array<Room<S>, S>, S>,
+}
+impl<S: Sys> Rooms<S> {
+    /// So that no part needs frames that lie side by side.
+    ///
+    /// Bare: a count of rooms.
+    const PART: usize = PAGE / size_of::<Room<S>>();
+    fn new() -> Rooms<S> {
+        let parts = Array::new();
+        Rooms { parts }
+    }
+    /// Bare: a count of rooms.
+    fn len(&self) -> usize {
+        self.parts.iter().map(|part| part.len()).sum()
+    }
+    /// Bare: a count of rooms.
+    fn add(&mut self, at: &mut At<'_, Top>, mut n: usize) -> Result<(), NoMemory> {
+        const PLACE: &str = "there is a place for it";
+        while n > 0 {
+            let some = n.min(Self::PART);
+            let mut part = Array::new();
+            part.reserve(at, some)?;
+            for _ in 0..some {
+                check(part.push(Room::new(at)?).is_ok(), PLACE);
+            }
+            self.parts.reserve(at, 1)?;
+            check(self.parts.push(part).is_ok(), PLACE);
+            n = n.saturating_sub(some)
+        }
+        Ok(())
+    }
+    fn take(&mut self) -> Option<Room<S>> {
+        loop {
+            if let Some(room) = self.parts.last_mut()?.pop() {
+                return Some(room);
+            }
+            drop(self.parts.pop())
+        }
+    }
+}
 impl<S: Sys> Table<S> {
+    const fn new() -> Table<S> {
+        Table {
+            open: Map::new(),
+            taken_below: Fd::STDIN,
+        }
+    }
+    fn remove(&mut self, fd: Fd) -> Option<Descriptor<S>> {
+        let gone = self.open.remove(&fd)?;
+        if !wrong!(CloseHidesTheNumber) {
+            self.taken_below = self.taken_below.min(fd)
+        }
+        Some(gone)
+    }
     fn file(&self, fd: Fd) -> Result<Ref<OpenFile<S>>, Errno> {
         let descriptor = self.open.get(&fd).ok_or(Errno::EBADF)?;
         Ok(descriptor.file.clone())
@@ -292,13 +370,17 @@ impl<S: Sys> Table<S> {
             Some((fd, descriptor))
         })
     }
-    /// It walks up, one number after the other. With the usual limit, that is at most 1024 of them.
-    fn lowest_free(&self, Numbers { from, below }: Numbers) -> Option<Fd> {
-        let mut next = Some(from);
+    /// It walks up, one number after the other. If it starts where all are taken, it doesn't walk there again next time.
+    fn lowest_free(&mut self, Numbers { from, below }: Numbers) -> Option<Fd> {
+        let all_below = from <= self.taken_below || wrong!(GapIsForgotten);
+        let mut next = Some(from.max(self.taken_below));
         if wrong!(NumberFromTheTop) {
             next = next.max(self.each().last().and_then(|(fd, _)| after(fd)))
         }
         while let Some(fd) = next.filter(|fd| is_below(*fd, below)) {
+            if all_below {
+                self.taken_below = fd
+            }
             if self.open.get(&fd).is_none() {
                 return Some(fd);
             }
@@ -307,26 +389,25 @@ impl<S: Sys> Table<S> {
         None
     }
     /// All of them or none, because half of a table is no copy.
-    fn copy(
-        &self,
-        rooms: &mut Array<Room<S>, S>,
-    ) -> Result<Map<Fd, Descriptor<S>, S>, TooFewRooms> {
+    fn copy(&self, rooms: &mut Rooms<S>) -> Result<Table<S>, TooFewRooms> {
         let missing = self.each().count().saturating_sub(rooms.len());
-        let enough = missing == 0 || wrong!(CopyForgetsTheNewest) && !rooms.is_empty();
+        let enough = missing == 0 || wrong!(CopyForgetsTheNewest) && rooms.len() > 0;
         if !enough {
             return Err(TooFewRooms { missing });
         }
-        let mut copy = Map::new();
+        let mut open = Map::new();
         for (fd, Descriptor { file, closes }) in self.each() {
-            if wrong!(CopyForgetsTheNewest) && rooms.is_empty() {
+            let room = rooms.take();
+            if wrong!(CopyForgetsTheNewest) && room.is_none() {
                 break;
             }
-            let room = must(rooms.pop(), "there is room for each of them");
+            let room = must(room, "there is room for each of them");
             let (file, closes) = (file.clone(), *closes);
-            let before = copy.insert(room, fd, Descriptor { file, closes });
+            let before = open.insert(room, fd, Descriptor { file, closes });
             check(before.is_none(), "each number is there once");
         }
-        Ok(copy)
+        let taken_below = self.taken_below;
+        Ok(Table { open, taken_below })
     }
 }
 
