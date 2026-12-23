@@ -1,0 +1,290 @@
+//! The whole kernel on the fake CPU: its scheduler, its clocks and its idle check, with real threads.
+use carrick_arch::{Arch, CpuId, HaltCode, Ticks};
+use carrick_kernel::{
+    AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kinds, LastOut, Launch, Personality, Process,
+    ProcessRole, Real, Roles, StallReport, ThreadRole, Trouble, run_with,
+};
+use carrick_ladder::{
+    alone::alone,
+    fake_cpu::{FakeCpu, Setup},
+};
+use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, as_dyn};
+use carrick_sync::{Alerts, At, Current, Drain, Ended, Gate, ObjectL, State, Top, Until};
+use carrick_wire::{BootRecord, CrashRecord, End, PersonalityName, StartError};
+use std::{
+    hint::spin_loop,
+    sync::{
+        OnceLock,
+        atomic::{
+            AtomicBool, AtomicU32, AtomicU64,
+            Ordering::{AcqRel, Acquire, Relaxed, Release},
+        },
+    },
+    thread,
+};
+
+type Machine = Real<FakeCpu>;
+const NAME: PersonalityName = PersonalityName::of(b"hosted");
+
+/// What one test has its programs do, and what it looks at while all CPUs are idle.
+struct Test {
+    /// On the machine's first thread.
+    first: fn(&mut Row<'_, '_, '_>),
+    /// On a program's own thread. The payload is its number.
+    program: fn(&mut Cx<'_, Machine>, u8),
+    audit: fn(),
+}
+static TEST: OnceLock<Test> = OnceLock::new();
+fn test() -> &'static Test {
+    TEST.get().expect("each test begins with `runs`")
+}
+/// The first thread has come to its end.
+static OVER: AtomicBool = AtomicBool::new(false);
+
+struct Row<'a, 'b, 'c> {
+    at: &'a mut At<'b, Top>,
+    me: &'a Current<'c, Machine>,
+    kernel: &'static Kernel<Machine>,
+}
+impl Row<'_, '_, '_> {
+    fn launch(&mut self, number: u8) -> Ref<Process<Machine>> {
+        let what = Launch {
+            personality: NAME,
+            payload: Bytes::new(self.at, &[number]).expect("room"),
+            stdio: [None, None, None],
+        };
+        self.kernel.launch(self.at, what).ok().expect("a program")
+    }
+    fn end_of(&mut self, process: &Process<Machine>) {
+        let end = process.closed(self.at, self.me, Until::default());
+        end.ok().expect("nobody kills the first thread");
+    }
+}
+
+/// Runs the kernel with these on two CPUs, until its first thread is done and nobody has anything to do.
+fn runs(name: &str, it: Test) {
+    alone(name, || {
+        assert!(TEST.set(it).is_ok(), "one test in a process");
+        let setup = Setup {
+            cpus: 2,
+            ram: 16 << 20,
+            drain: |_| unreachable!("the kernel has its own"),
+        };
+        let (code, record) = FakeCpu::boot(setup, |record, cpu| {
+            run_with::<FakeCpu>(record, cpu, add, first, quiet)
+        });
+        assert_eq!(code, HaltCode::DONE, "{}", last_words(record));
+    })
+}
+/// What any CPU has left in its crash record.
+fn last_words(record: &BootRecord) -> String {
+    let page = carrick_arch::PAGE as u64;
+    let all = FakeCpu::window(carrick_arch::Frame(record.crash / page)).cast::<CrashRecord>();
+    let mut said = String::new();
+    for cpu in 0..record.cpus as usize {
+        // SAFETY: the loader made one for each CPU, and all their uses are atomic.
+        let one = unsafe { all.add(cpu).as_ref() };
+        let text = one.text.iter().take(one.text_len.load(Acquire) as usize);
+        said.extend(text.map(|byte| char::from(byte.load(Relaxed))))
+    }
+    said
+}
+fn add(kinds: &mut Kinds<Machine>, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
+    kinds.add(
+        at,
+        Hosted {
+            threads: Pool::new::<Machine>(),
+            processes: Pool::new::<Machine>(),
+        },
+    )
+}
+fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kernel<Machine>) {
+    (test().first)(&mut Row { at, me, kernel });
+    OVER.store(true, Release)
+}
+fn quiet(_: &mut AllIdle<'_, Machine>) -> ! {
+    assert!(
+        OVER.load(Acquire),
+        "every thread sleeps, and the test isn't over"
+    );
+    FakeCpu::halt(HaltCode::DONE)
+}
+
+/// Its programs do everything while they load.
+struct Hosted {
+    threads: Pool<Role>,
+    processes: Pool<Role>,
+}
+impl Personality<Machine> for Hosted {
+    fn name(&self) -> PersonalityName {
+        NAME
+    }
+    fn admit(
+        &'static self,
+        at: &mut At<'_, Top>,
+        _: &Launch<Machine>,
+    ) -> Result<Roles<Machine>, StartError> {
+        let process = Ref::new(at, &self.processes, Role)?;
+        let thread = Ref::new(at, &self.threads, Role)?;
+        Ok(Roles {
+            process: as_dyn!(process, dyn ProcessRole<Machine>),
+            thread: as_dyn!(thread, dyn ThreadRole<Machine>),
+        })
+    }
+    fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
+        (test().program)(cx, what.payload[0]);
+        Err(StartError::BadProgram)
+    }
+    fn audit(&self, _: &mut AllIdle<'_, Machine>) -> Result<(), Finding> {
+        (test().audit)();
+        Ok(())
+    }
+}
+struct Role;
+impl Pooled for Role {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl ThreadRole<Machine> for Role {
+    fn syscall(&self, _: &mut Cx<'_, Machine>, _: u16) {
+        unreachable!("no program ever loads")
+    }
+    fn trouble(&self, _: &mut Cx<'_, Machine>, _: Trouble) {
+        unreachable!("no program ever loads")
+    }
+    fn attention(&self, _: &mut Cx<'_, Machine>, _: Alerts) {
+        unreachable!("nobody posts one")
+    }
+    fn ending(&self, _: &mut Exiting<'_, Machine>) {}
+}
+impl ProcessRole<Machine> for Role {
+    fn ending(&self, _: &mut LastOut<'_, Machine>, _: End) {}
+    fn ask(&self, _: &mut At<'_, Top>, _: Ask) {}
+    fn oom_weight(&self) -> u8 {
+        1
+    }
+    fn audit(&self, _: &mut AllIdle<'_, Machine>) -> Result<(), Finding> {
+        Ok(())
+    }
+    fn describe(&self, _: &mut StallReport) {}
+}
+
+struct Never;
+impl State for Never {
+    type Want = ();
+    type Got = ();
+    const NAME: &'static str = "something that never comes";
+    fn ready(&self, _: &()) -> bool {
+        false
+    }
+    fn take(&mut self, _: &()) {}
+}
+fn sleep_until(at: &mut At<'_, Top>, me: &Current<'_, Machine>, when: u64) {
+    let never = Gate::<Never, ObjectL, Machine>::new(Never);
+    let until = Until {
+        deadline: Some(Ticks(when)),
+        accept: Alerts::NONE,
+    };
+    assert!(matches!(
+        never.wait(at, me, (), until),
+        Err(Ended::TimedOut)
+    ));
+}
+
+/// Whose turn it is to pass it on.
+struct Token(u8);
+impl State for Token {
+    type Want = u8;
+    type Got = ();
+    const NAME: &'static str = "the token";
+    fn ready(&self, who: &u8) -> bool {
+        self.0 == *who
+    }
+    fn take(&mut self, who: &u8) {
+        self.0 = 1 - who
+    }
+}
+fn token() -> &'static Gate<Token, ObjectL, Machine> {
+    static TOKEN: OnceLock<Gate<Token, ObjectL, Machine>> = OnceLock::new();
+    TOKEN.get_or_init(|| Gate::new(Token(0)))
+}
+
+/// Two threads take turns, on whichever CPU is free. Under Miri a thread's registers are plain memory, so a CPU
+/// that goes on with one too early is a data race.
+#[test]
+fn a_thread_is_whole_on_the_next_cpu() {
+    const TURNS: usize = if cfg!(miri) { 20 } else { 20_000 };
+    static BEEN_ON: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+    let it = Test {
+        first: |row| {
+            let all = [0, 1].map(|n| row.launch(n));
+            all.iter().for_each(|process| row.end_of(process));
+            let been = BEEN_ON.each_ref().map(|cpus| cpus.load(Relaxed));
+            println!("the threads were on CPUs {been:?}, a bit for each");
+        },
+        program: |cx, who| {
+            for turn in 0..TURNS {
+                let mine = [turn, usize::from(who)];
+                let got = token().wait(&mut cx.at, &cx.me, who, Until::default());
+                got.ok().expect("nobody kills it");
+                assert_eq!(mine, [turn, usize::from(who)], "a thread isn't whole");
+                BEEN_ON[usize::from(who)].fetch_or(1 << FakeCpu::cpu().id.0, Relaxed);
+            }
+        },
+        audit: || {},
+    };
+    runs("a_thread_is_whole_on_the_next_cpu", it)
+}
+
+/// Both CPUs sleep until the same moment, and whichever went to sleep last looks at everything just then.
+#[test]
+fn nobody_leaves_idle_during_the_check() {
+    const ROUNDS: u32 = if cfg!(miri) { 3 } else { 300 };
+    const SOON: u64 = if cfg!(miri) { 20_000_000 } else { 300_000 };
+    static WAKES: AtomicU64 = AtomicU64::new(0);
+    static LOOKING: AtomicBool = AtomicBool::new(false);
+    static MET: AtomicU32 = AtomicU32::new(0);
+    fn sleep_together(at: &mut At<'_, Top>, me: &Current<'_, Machine>) {
+        meet();
+        if FakeCpu::cpu().id == CpuId(0) {
+            WAKES.store(FakeCpu::now().0 + SOON, Relaxed)
+        }
+        meet();
+        sleep_until(at, me, WAKES.load(Relaxed));
+        assert!(
+            !LOOKING.load(Acquire),
+            "a CPU has left, and another one looks at everything"
+        )
+    }
+    let it = Test {
+        first: |row| {
+            let other = row.launch(0);
+            (0..ROUNDS).for_each(|_| sleep_together(row.at, row.me));
+            row.end_of(&other);
+            let met = MET.load(Relaxed);
+            println!("both alarms rang during the check {met} times of {ROUNDS}");
+            assert!(met > ROUNDS / 2, "they met only {met} times");
+        },
+        program: |cx, _| (0..ROUNDS).for_each(|_| sleep_together(&mut cx.at, &cx.me)),
+        audit: || {
+            let wakes = WAKES.load(Relaxed);
+            if FakeCpu::now().0 < wakes {
+                LOOKING.store(true, Release);
+                while FakeCpu::now().0 < wakes + SOON {
+                    thread::yield_now()
+                }
+                MET.fetch_add(1, Relaxed);
+                LOOKING.store(false, Release)
+            }
+        },
+    };
+    runs("nobody_leaves_idle_during_the_check", it)
+}
+/// Both threads are here, so each has a CPU.
+fn meet() {
+    static ARRIVED: AtomicU32 = AtomicU32::new(0);
+    let all = (ARRIVED.fetch_add(1, AcqRel) / 2 + 1) * 2;
+    while ARRIVED.load(Acquire) < all {
+        spin_loop();
+        thread::yield_now()
+    }
+}
