@@ -10,7 +10,10 @@ use carrick_arch::*;
 use carrick_wire::{
     BootRecord, Command, CpuRings, Reply, Request, Slot, SlotId, SlotTable, Span, bytes_of,
 };
-use std::{collections::VecDeque, sync::atomic::Ordering::Release};
+use std::{
+    collections::VecDeque,
+    sync::atomic::Ordering::{Acquire, Release},
+};
 
 /// The test's end of a machine that runs a kernel. There is one, so a ring has one sender.
 pub struct Host {
@@ -19,7 +22,8 @@ pub struct Host {
 /// What the kernel wants, and the right to answer it once.
 #[derive(Debug)]
 pub struct Asked {
-    cpu: CpuId,
+    /// Who asks, and gets the answer.
+    pub cpu: CpuId,
     slot: SlotId,
     pub request: Request,
 }
@@ -37,8 +41,31 @@ impl Host {
         let (machine, _) = threads::start(setup, main, true);
         Host { machine }
     }
+    /// Whoever comes to `at` in its program's memory stops there, before it has read or written anything of that
+    /// page, and goes on after [`let_go`](Host::let_go). So a test can have two CPUs meet in the middle of a copy.
+    pub fn hold(&mut self, at: u64) {
+        self.machine.power().holds.push(at);
+        self.machine.holds.store(true, Release)
+    }
+    /// Who is held now, and where. Once there is no [`next_request`](Host::next_request), nobody else is on the
+    /// way there.
+    pub fn held(&self) -> Vec<(CpuId, u64)> {
+        let held = self.machine.power().held;
+        let one = |(cpu, at): (u32, Option<u64>)| Some((CpuId(cpu), at?));
+        (0..).zip(held).filter_map(one).collect()
+    }
+    /// From here on nobody is held at `at` any more.
+    pub fn let_go(&mut self, at: u64) {
+        let mut power = self.machine.power();
+        power.holds.retain(|hold| *hold != at);
+        for (one, held) in self.machine.cpus.iter().zip(&mut power.held) {
+            if held.take_if(|held| *held == at).is_some() {
+                one.woken.notify_one()
+            }
+        }
+    }
     /// The next request, but for the one that wants a command. `None` if the kernel sleeps, and will until the
-    /// host does something. Or it has halted.
+    /// host does something. A CPU that is held counts as one that sleeps. Or the kernel has halted.
     pub fn next_request(&mut self) -> Option<Asked> {
         self.take(|request| !matches!(request, Request::NextCommand { .. }))
     }
@@ -141,6 +168,23 @@ pub(super) fn doorbell() {
     machine.over.notify_one()
 }
 impl Machine {
+    /// This CPU is about to touch these bytes of its program.
+    pub(super) fn stop_if_held(&self, at: u64, len: usize) {
+        if !self.holds.load(Acquire) {
+            return;
+        }
+        let (one, me) = (self.cpu(here()), here().0 as usize);
+        let mut power = self.power();
+        let hold = |hold: &&u64| (at..at + len as u64).contains(*hold);
+        let Some(hold) = power.holds.iter().find(hold).copied() else {
+            return;
+        };
+        power.held[me] = Some(hold);
+        self.over.notify_one();
+        let held = |power: &mut Power| power.held[me].is_some();
+        let power = one.woken.wait_while(power, held);
+        drop(power.expect("a panic ends the process"))
+    }
     fn table(&self) -> &'static SlotTable {
         let record = self.hosted.get().expect("this kernel has no host");
         let table = FakeCpu::window(Frame(record.slots / PAGE as u64));

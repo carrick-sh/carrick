@@ -71,6 +71,8 @@ pub struct Machine {
     threads: threads::Threads,
     /// What the loader wrote for the kernel, if that one has a [`Host`].
     hosted: OnceLock<&'static BootRecord>,
+    /// The [`Host`] wants CPUs to stop somewhere, and `Power` knows where.
+    holds: AtomicBool,
 }
 struct One {
     head: CpuHead,
@@ -94,6 +96,9 @@ impl One {
 /// Who sleeps. Under Miri no CPU touches it until it halts.
 struct Power {
     idle: [bool; MAX_CPUS],
+    /// Where the [`Host`] wants CPUs to stop, and who has.
+    holds: Vec<u64>,
+    held: [Option<u64>; MAX_CPUS],
     /// What each one said that has halted.
     halted: Vec<HaltCode>,
     /// Without a [`Host`], nothing ever comes here.
@@ -139,6 +144,8 @@ impl Machine {
             finished: AtomicUsize::new(0),
             power: Mutex::new(Power {
                 idle: [false; MAX_CPUS],
+                holds: Vec::new(),
+                held: [None; MAX_CPUS],
                 halted: Vec::new(),
                 inbox: host::Inbox::default(),
             }),
@@ -147,6 +154,7 @@ impl Machine {
             returned: AtomicBool::new(false),
             threads: threads::Threads::new(setup.cpus),
             hosted: OnceLock::new(),
+            holds: AtomicBool::new(false),
         };
         let first = MACHINE.set(new).is_ok();
         assert!(first, "one machine for each process: use `alone`");
@@ -263,11 +271,13 @@ impl Machine {
         self.all_finished() && (!due && self.all_sleep(power) || wrong!(TheLastErrandIsLost))
     }
     fn all_sleep(&self, power: &Power) -> bool {
-        let sleeps =
-            |one: &One| power.idle[one.head.id.0 as usize] && one.head.pending.load(SeqCst) == 0;
+        let sleeps = |one: &One| {
+            let me = one.head.id.0 as usize;
+            power.held[me].is_some() || power.idle[me] && one.head.pending.load(SeqCst) == 0
+        };
         self.cpus.iter().all(sleeps)
     }
-    /// Every CPU sleeps, and only a host can wake one.
+    /// Every CPU sleeps or is held, and only a host can change that.
     fn waits_for_a_host(&self, power: &Power) -> bool {
         // The alarms come first, as in `look_around`.
         let alarm = self.cpus.iter().any(|one| one.alarm().is_some());

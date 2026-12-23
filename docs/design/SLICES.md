@@ -1110,7 +1110,7 @@ impl<S: Sys> Channel<S> { pub(crate) fn answered(this: &Ref<Self>, at: &mut At<'
 - **When the host closes its end,** the queued bytes are dropped, and the next `write` gets the error. Nobody waits for room that won't come.
 - **A stream asks for input only after somebody's first `read`.** So standard output never asks.
 
-*Faked:* the CPU and the host. `fake_cpu/host.rs` has a host that never answers by itself. A test takes each request, keeps it, and answers what it likes. The fake CPU knows when every CPU sleeps and nothing is on its way to one. So "the kernel doesn't do that yet" is a kernel that sleeps, and needs no time limit.
+*Faked:* the CPU and the host. `fake_cpu/host.rs` has a host that never answers by itself. A test takes each request, keeps it, and answers what it likes. The fake CPU knows when every CPU sleeps and nothing is on its way to one. So "the kernel doesn't do that yet" is a kernel that sleeps, and needs no time limit. A test can also hold whoever comes to an address of its program. That CPU then counts as one that sleeps. So two CPUs meet in the middle of a copy, each time and not by luck.
 
 *Tests,* in `carrick-ladder/tests/streams.rs`, with the kernel that ships:
 
@@ -1119,9 +1119,11 @@ impl<S: Sys> Channel<S> { pub(crate) fn answered(this: &Ref<Self>, at: &mut At<'
 | `the_exit_report_follows_the_output` | it takes bytes only when the kernel sleeps, and then a part |
 | `one_doorbell_for_a_batch` | it counts. `==`, on one CPU |
 | `writes_share_a_send` | it opens the stream only when the kernel sleeps |
-| `two_writers_keep_their_lines_whole`, `the_last_end_closes_after_the_bytes` | it is slow, and two programs have one stream |
+| `two_writers_keep_their_lines_whole` | it is slow, and two programs have one stream. The second one comes while the first one copies |
+| `the_last_end_closes_after_the_bytes` | the same, and the first program is over long before the second one |
 | `a_write_that_faults_halfway` | nothing odd. The program's buffer ends where nothing is mapped |
-| `an_open_that_the_host_refuses`, `a_host_that_closes_beside_a_writer` | it wants no more |
+| `an_open_that_the_host_refuses` | it wants nothing |
+| `a_host_that_closes_beside_a_writer` | it wants no more, while a program copies. 100 programs, one after another |
 | `a_reply_that_claims_too_much_stops_the_kernel`, `a_reply_of_nothing_stops_the_kernel`, `a_report_that_is_refused_stops_the_kernel`, `a_close_that_is_refused_stops_the_kernel` | it breaks the rules |
 | `a_host_that_answers_in_any_order` | all of it but the lies, at random: 400 programs, up to 20 side by side, on four CPUs. T6's reviewer wrote the first one |
 | `no_stream_left_is_no_memory` | it forgets no stream, until all 5,460 are out. Then it forgets them, and they can be used again |

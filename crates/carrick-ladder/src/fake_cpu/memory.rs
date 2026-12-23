@@ -155,6 +155,7 @@ pub(super) fn reach<R>(
 ) -> Result<R, Refused> {
     let within = index(at % PAGE as u64);
     check(within + len <= PAGE, "more than one page");
+    machine().stop_if_held(at, len);
     let mut user = lock(machine().cpu(here()));
     let frame = user.find(at, access)?;
     let start = if access == Access::Execute && !wrong!(NewCodeRunsAtOnce) {

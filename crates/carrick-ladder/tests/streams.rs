@@ -3,6 +3,7 @@
 //!
 //! The host answers when a test says so. So "the kernel doesn't do that yet" is a kernel that sleeps, and not
 //! some time in which nothing came.
+use carrick_arch::CpuId;
 use carrick_kernel::run;
 use carrick_ladder::{
     alone::{alone, stops},
@@ -18,6 +19,10 @@ use std::collections::BTreeMap;
 const PAGE: usize = 4096;
 /// Where the toy puts a program. The rest of that page is zeros.
 const CODE: u64 = 0x1_0000;
+/// Three places in those zeros, where a test can hold whoever comes there.
+const HERE: u64 = CODE + 1024;
+const THERE: u64 = CODE + 2048;
+const WAIT: u64 = CODE + 3072;
 const EXITED: News = News::Ended(End {
     how: How::Exited,
     code: 0,
@@ -57,6 +62,13 @@ fn boot(cpus: u32) -> Host {
     Host::boot(setup, |record, cpu| {
         run::<FakeCpu>(record, cpu, |kinds, at| kinds.add(at, Toy::new(|| ())))
     })
+}
+/// Which CPU is held there.
+fn only_one_is_at(host: &Host, at: u64) -> CpuId {
+    match host.held()[..] {
+        [(cpu, there)] if there == at => cpu,
+        ref held => panic!("one CPU should be at {at:#x}, and nobody anywhere else: {held:x?}"),
+    }
 }
 fn write(at: u64, len: usize) -> Step {
     Step::Call([WRITE_LINE, at, len as u64])
@@ -262,13 +274,13 @@ fn writes_share_a_send() {
 }
 /// What a writer writes again and again. The first writer's bytes are small numbers, and the second one's are big.
 fn line(first: u8) -> Vec<u8> {
-    const LINE: u8 = 40;
+    const LINE: u8 = 32;
     (first..first + LINE).collect()
 }
 const FIRST: u8 = 1;
 const SECOND: u8 = 200;
 /// A program that writes its line so many times. If `child` isn't 0, it has a child that writes the other line so
-/// many times, into the same stream.
+/// many times, into the same stream. It comes to `WAIT` first, and to `OWN_LINE` with its first line.
 fn writers(times: u64, child: u64) -> Vec<u8> {
     let writer = |line_at: usize, line: &[u8], times: u64| {
         let back = Step::Repeat {
@@ -282,10 +294,15 @@ fn writers(times: u64, child: u64) -> Vec<u8> {
         return [writer(steps(3), &line(FIRST), times), line(FIRST)].concat();
     }
     let child = [writer(steps(3), &line(SECOND), child), line(SECOND)].concat();
-    let start = [START_BESIDE, CODE + steps(4) as u64, child.len() as u64];
-    let own = writer(steps(4) + child.len(), &line(FIRST), times);
-    [code(&[Step::Call(start)]), own, child, line(FIRST)].concat()
+    let start = [START_BESIDE, CODE + steps(5) as u64, child.len() as u64];
+    let own_line = steps(5) + child.len();
+    assert_eq!(CODE + own_line as u64, OWN_LINE);
+    let own = writer(own_line, &line(FIRST), times);
+    let first = code(&[Step::Load(WAIT), Step::Call(start)]);
+    [first, own, child, line(FIRST)].concat()
 }
+/// Behind eight steps and the child's line. The child's own code and line are shorter than that.
+const OWN_LINE: u64 = CODE + 8 * Step::LEN + 32;
 /// What each of the two has written, in the order in which it came. And what each should have written.
 fn sorted(all: &[u8], times: u64, child: u64) -> [(Vec<u8>, Vec<u8>); 2] {
     [(FIRST, times), (SECOND, child)].map(|(first, times)| {
@@ -295,13 +312,24 @@ fn sorted(all: &[u8], times: u64, child: u64) -> [(Vec<u8>, Vec<u8>); 2] {
     })
 }
 /// A program and its child write into one stream, and the program ends first. Each one's lines are whole and in
-/// order, and the stream closes when the second one is over.
+/// order, and the stream closes when the second one is over. The child comes with its first line while the
+/// program copies its own.
 #[test]
 fn two_writers_keep_their_lines_whole() {
     alone("two_writers_keep_their_lines_whole", || {
         let mut host = boot(2);
-        launch(&mut host, 1, [0, 1, 0], &writers(400, 800));
         let mut slow = Slow::new(1000);
+        host.hold(WAIT);
+        launch(&mut host, 1, [0, 1, 0], &writers(400, 800));
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, WAIT);
+        // Not sooner, because its line is loaded with its code.
+        host.hold(OWN_LINE);
+        host.let_go(WAIT);
+        slow.serve(&mut host, |_, _| ());
+        // The other CPU sleeps, so the child has got as far as it can.
+        only_one_is_at(&host, OWN_LINE);
+        host.let_go(OWN_LINE);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news, [News::Loaded, EXITED]);
         let [all] = &*slow.closed else {
@@ -382,37 +410,64 @@ fn a_write_that_faults_halfway() {
         stop(host)
     })
 }
-/// Two programs write into one stream on two CPUs, and the host closes its end. One of them may be copying just
-/// then. Those bytes will never go, and nobody waits for them.
+/// A program copies its line into a stream, and the host closes its end just then. Those bytes will never go, and
+/// nobody waits for them. Another program has the stream too, and the host answers what that one has sent.
 #[test]
 fn a_host_that_closes_beside_a_writer() {
     alone("a_host_that_closes_beside_a_writer", || {
-        let mut host = boot(2);
+        const LINE: usize = 100;
         let until_it_fails = Step::Until {
             back: 1,
             n: Refusal::NoOutput as u64,
         };
-        let writer = [write(CODE, 1000), until_it_fails, LEAVE];
-        let child = CODE + Step::LEN;
-        let beside = Step::Call([START_BESIDE, child, 3 * Step::LEN]);
-        let code = code(&[&[beside][..], &writer].concat());
-        for job in 1..=300 {
-            launch(&mut host, job, [0, 1, 0], &code);
-            let (mut sends, mut news) = (0, Vec::new());
-            while let Some(asked) = host.next_request() {
-                let mut reply = right(&asked.request);
-                if let Request::Send { .. } = asked.request {
-                    sends += 1;
-                    let last = 1 + job % 8;
-                    assert!(sends <= last, "the host takes no more, and gets more");
-                    reply.error = (sends == last).then_some(HostError::Closed)
-                }
-                if let Request::Report { news: new, .. } = asked.request {
-                    news.push(new)
-                }
-                host.answer(asked, reply)
+        let child = [write(THERE, LINE), until_it_fails, LEAVE];
+        let start = [START_BESIDE, CODE + 6 * Step::LEN, 3 * Step::LEN];
+        let own = [
+            write(HERE, LINE),
+            Step::Call(start),
+            Step::Load(WAIT),
+            write(HERE, LINE),
+            until_it_fails,
+            LEAVE,
+        ];
+        let code = code(&[&own[..], &child].concat());
+        let mut host = boot(2);
+        for job in 1..=100 {
+            for at in [HERE, THERE, WAIT] {
+                host.hold(at)
             }
-            assert_eq!(news, [News::Loaded, EXITED]);
+            launch(&mut host, job, [0, 1, 0], &code);
+            while let Some(asked) = host.next_request() {
+                host.answer(asked, DONE)
+            }
+            // The stream is open, or will be before this CPU does anything else. So the line goes out from here.
+            only_one_is_at(&host, HERE);
+            host.let_go(HERE);
+            let send = host.next_request().expect("the line goes to the host");
+            assert!(matches!(send.request, Request::Send { .. }), "{send:?}");
+            // The program has its CPU until the child has the other one.
+            assert!(host.next_request().is_none(), "one request at a time");
+            host.let_go(WAIT);
+            assert!(host.next_request().is_none(), "one request at a time");
+            let copies = only_one_is_at(&host, THERE);
+            assert_ne!(copies, send.cpu, "nobody else hears what the host says");
+
+            let mut closed = took(LINE);
+            closed.error = Some(HostError::Closed);
+            host.answer(send, closed);
+            assert!(host.next_request().is_none(), "somebody still copies");
+            host.let_go(THERE);
+            let (mut closes, mut over) = (0, 0);
+            while let Some(asked) = host.next_request() {
+                match asked.request {
+                    Request::Close { .. } => closes += 1,
+                    Request::Report { news: EXITED, .. } => over += 1,
+                    Request::Send { .. } => panic!("the host takes no more, and gets more"),
+                    other => panic!("nobody asks for that: {other:?}"),
+                }
+                host.answer(asked, DONE)
+            }
+            assert_eq!((closes, over), (1, 1));
         }
         stop(host)
     })
