@@ -419,7 +419,7 @@ mod linux {
             fd::{AsRawFd, FromRawFd},
             unix::process::{CommandExt, ExitStatusExt},
         },
-        process::Command,
+        process::{Command, ExitStatus},
         ptr,
     };
 
@@ -442,37 +442,64 @@ mod linux {
 
     /// From a file that has no name. It may be run while it is open for writing. One with a name may not,
     /// and then a process that another test starts at that moment would be in the way.
-    ///
-    /// Many of these programs crash. Nobody may read the file, and so Linux makes no core dump, core(5). Where
-    /// it hands them to a program, a thousand of them take minutes.
     fn ask(file: &[u8]) -> Linux {
         // SAFETY: the name ends with a zero, and nobody else has the new descriptor.
         let mut program = unsafe {
             let fd = libc::memfd_create(c"program".as_ptr(), libc::MFD_CLOEXEC);
-            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
-            assert_eq!(libc::fchmod(fd, 0o111), 0);
+            assert!(fd >= 0, "{}", io::Error::last_os_error());
             File::from_raw_fd(fd)
         };
         program.write_all(file).unwrap();
         let path = CString::new(format!("/proc/self/fd/{}", program.as_raw_fd())).unwrap();
         let mut run = Command::new("the file");
-        // SAFETY: both are safe to call between fork and exec, signal-safety(7), and both lists end with a null.
-        // The alarm goes on after the exec, so a program that never ends is noticed. And `Command` itself would
-        // give a file that isn't a program to a shell.
+        // SAFETY: these only ask Linux for something, which is all that a new process may do before it runs
+        // another file. Both lists end with a null. The alarm goes on after the exec, so a program that never
+        // ends is noticed. And `Command` itself would give a file that isn't a program to a shell.
         unsafe {
             run.pre_exec(move || {
                 libc::alarm(60);
+                if libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) != 0 {
+                    libc::_exit(1); // `follow` says so.
+                }
                 let args = [path.as_ptr(), ptr::null()];
                 libc::execve(path.as_ptr(), args.as_ptr(), [ptr::null()].as_ptr());
                 Err(io::Error::last_os_error())
             })
         };
-        let Ok(ended) = run.status() else {
+        let Ok(child) = run.spawn() else {
             return Fails;
         };
+        let ended = follow(child.id() as libc::pid_t);
         assert_ne!(ended.signal(), Some(libc::SIGALRM), "it never ends");
-        assert!(!ended.core_dumped(), "each takes a while");
         if ended.code() == Some(7) { Runs } else { Fails }
+    }
+    /// Many of these programs crash, and a machine may give each core dump to another program. A thousand of
+    /// them take minutes. So we trace them, ptrace(2): a program stops at a signal before it gets it, and there
+    /// we end it. Returns how it ended, or would have.
+    fn follow(program: libc::pid_t) -> ExitStatus {
+        let next = || {
+            let mut status = 0;
+            // SAFETY: it writes only there.
+            assert_eq!(unsafe { libc::waitpid(program, &mut status, 0) }, program);
+            status
+        };
+        let stopped_by = |status| libc::WIFSTOPPED(status).then(|| libc::WSTOPSIG(status));
+        let mut status = next();
+        // It has stopped, or Linux has killed it while it started it.
+        assert!(!libc::WIFEXITED(status), "we can't trace it");
+        // The first signal only says that it has started.
+        if stopped_by(status) == Some(libc::SIGTRAP) {
+            // SAFETY: our own child, which has stopped.
+            unsafe { libc::ptrace(libc::PTRACE_CONT, program, 0, 0) };
+            status = next();
+        }
+        let Some(signal) = stopped_by(status) else {
+            return ExitStatus::from_raw(status);
+        };
+        // SAFETY: as above, and nobody has waited for its end yet.
+        unsafe { libc::kill(program, libc::SIGKILL) };
+        assert!(!libc::WIFSTOPPED(next()));
+        ExitStatus::from_raw(signal)
     }
     /// Root may use the addresses that a null pointer points to.
     fn null_may_be_mapped() -> bool {
