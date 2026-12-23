@@ -122,6 +122,9 @@ carrick_wire::mistakes! {
     /// What goes to the host always begins where the buffer does, however much has gone already.
     SendsFromTheStart => ["carrick-ladder a_full_stream_makes_the_writer_wait"
         says "the program's output is wrong"];
+    /// A stream got fewer frames than it had asked for, and doesn't look how many. It writes behind them.
+    ARingLongerThanItsBuffer => ["carrick-ladder a_stream_in_memory_that_is_all_in_pieces"
+        says "more than its buffer"];
     /// The host takes no more, and the program never hears of it.
     HostErrorForgotten => ["carrick-ladder a_closed_host_end_is_an_error_and_no_hang"
         says "it is still waiting for the kernel"];

@@ -7,7 +7,7 @@ use crate::{
     seen,
 };
 use carrick_arch::PAGE;
-use carrick_mem::{AccessError, Counted, NoMemory, Pooled, Ref, Sys, Transfer};
+use carrick_mem::{AccessError, Buffer, NoMemory, Pooled, Ref, Sys, Transfer};
 use carrick_sync::{
     At, Current, Drain, Ended, Gate, Level, MayWaitForever, Node, ObjectL, Observer, State, Top,
     Until,
@@ -42,7 +42,7 @@ impl<S: Sys> Stream<S> {
         offer: Offer,
     ) -> Result<Ref<Stream<S>>, NoMemory> {
         // All that can fail comes first, so the host hears nothing of a stream that never was.
-        let buffer = S::memory().frames.take(at)?;
+        let buffer = Buffer::new(at, FRAMES)?;
         let (id, [receive, send, control]) = requests.take_stream(at)?;
         let channel = Channel {
             id,
@@ -94,7 +94,7 @@ impl<S: Sys> Stream<S> {
         };
         let before = from.left();
         let len = before.min(index(room.len.into()));
-        // SAFETY: it's in the stream's own frame, which stays as long as the stream. Nobody has a reference
+        // SAFETY: it's in the stream's own frames, which stay as long as the stream. Nobody has a reference
         // to it, and until `wrote`, nobody else writes there.
         let into = unsafe { Racy::new(seen::<S::A>(room.at.0), len) };
         let copied = from.get(at, me, &into);
@@ -199,9 +199,12 @@ impl<S: Sys> Channel<S> {
     }
 }
 
-/// The buffer is a ring of one page.
+/// 2ⁿ frames for each stream, which is 64 KiB. A pipe of Linux holds as much: pipe(7). In a stream of one page a
+/// program that writes short lines waits for the host so often that it needs twice the time (#4570).
+const FRAMES: u8 = 4;
 pub(crate) struct Outgoing<S: Sys> {
-    buffer: Counted<S>,
+    /// A ring, as long as the run of frames that it got.
+    buffer: Buffer<S>,
     /// How many bytes were ever written.
     written: u64,
     /// How many of them the host has, or never will.
@@ -230,7 +233,7 @@ enum HostEnd {
     Gone(HostError),
 }
 impl<S: Sys> Outgoing<S> {
-    fn new(buffer: Counted<S>, slot: OwnedSlot, control: OwnedSlot) -> Self {
+    fn new(buffer: Buffer<S>, slot: OwnedSlot, control: OwnedSlot) -> Self {
         Outgoing {
             buffer,
             written: 0,
@@ -252,12 +255,19 @@ impl<S: Sys> Outgoing<S> {
     fn queued(&self) -> u64 {
         self.written - self.taken
     }
+    /// How many bytes the ring holds.
+    fn size(&self) -> u64 {
+        if wrong!(ARingLongerThanItsBuffer) {
+            return (PAGE as u64) << FRAMES;
+        }
+        self.buffer.bytes() as u64
+    }
     /// Up to `len` bytes that lie in one piece, beginning with number `from`.
     fn piece(&self, from: u64, len: u64) -> Span {
-        let start = from % PAGE as u64;
+        let start = from % self.size();
         Span {
-            at: Gpa(self.buffer.frame().start().0 + start),
-            len: low_half(len.min(PAGE as u64 - start)),
+            at: Gpa(self.buffer.start().0 + start),
+            len: low_half(len.min(self.size() - start)),
         }
     }
     fn error(&self) -> Option<HostError> {
@@ -340,7 +350,7 @@ impl<S: Sys> State for Outgoing<S> {
         let answered = self.host != HostEnd::Asked;
         match want {
             // Once the host takes no more, nothing is queued.
-            OutWant::Room => !self.copying && self.queued() < PAGE as u64,
+            OutWant::Room => !self.copying && self.queued() < self.size(),
             OutWant::ToSend => {
                 // The host takes them too quickly to show that mistake, so they are held back.
                 let bytes = self.queued() > 0 && !wrong!(ReportBeforeTheBytes);
@@ -358,7 +368,7 @@ impl<S: Sys> State for Outgoing<S> {
                 Some(why) => OutGot::Broken(why),
                 None => {
                     self.copying = !wrong!(NoTurnForWriters);
-                    OutGot::Room(self.piece(self.written, PAGE as u64 - self.queued()))
+                    OutGot::Room(self.piece(self.written, self.size() - self.queued()))
                 }
             },
             OutWant::ToSend
@@ -402,7 +412,7 @@ impl<S: Sys> Observer<Outgoing<S>> for Channel<S> {
 struct Incoming<S: Sys> {
     /// Here while no `Recv` is out.
     slot: Option<OwnedSlot>,
-    buffer: PhantomData<Counted<S>>,
+    buffer: PhantomData<Buffer<S>>,
 }
 #[derive(Clone, Copy, Debug)]
 enum InWant {

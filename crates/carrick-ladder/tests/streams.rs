@@ -3,20 +3,23 @@
 //!
 //! The host answers when a test says so. So "the kernel doesn't do that yet" is a kernel that sleeps, and not
 //! some time in which nothing came.
+use carrick_kernel::{Kinds, Real, drain_here, run};
 use carrick_ladder::{
     alone::{alone, stops},
-    fake_cpu::{Asked, Host, Step},
+    fake_cpu::{Asked, FakeCpu, Host, Setup, Step},
     hosted::{
         CODE, DONE, Dice, EXITED, HERE, LEAVE, OWN_LINE, PAGE, Slow, THERE, WAIT, boot, code,
         launch, launch_as, only_one_is_at, page, refused, right, sorted, stop, took, write,
         writers, writers_to,
     },
-    toy::{Refusal, START_BESIDE, WRITE_ERROR, WRITE_LINE},
+    toy::{Refusal, START_BESIDE, Toy, WRITE_ERROR, WRITE_LINE},
 };
+use carrick_mem::{Array, NoMemory, Sys};
+use carrick_sync::{At, Top};
 use carrick_wire::{
     HostError, JobId, News, Offer, PersonalityName, Reply, Request, StartError, StreamId,
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, mem};
 
 /// Whoever hears that a program is over has all of its output, down to the last byte, and from both its outputs.
 /// Its standard input is a stream too, so a job that only looks after its first one also shows.
@@ -152,6 +155,107 @@ fn writes_share_a_send() {
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.sent, 1, "how often ten writes went to the host");
         assert_eq!(slow.closed, [page(&code)[..300].repeat(10)]);
+        stop(host)
+    })
+}
+/// As much as a pipe of Linux holds: pipe(7).
+const ROOM: usize = 16 * PAGE;
+/// The host takes nothing yet, and the program goes on until the stream is full. Then it waits, and all of that goes
+/// in one piece.
+#[test]
+fn a_stream_holds_as_much_as_a_pipe() {
+    alone("a_stream_holds_as_much_as_a_pipe", || {
+        let (mut host, mut slow) = (boot(2), Slow::new(ROOM));
+        host.hold(HERE);
+        host.hold(THERE);
+        // Not the bytes at `HERE`, or it would be held there as it writes them.
+        let until_full = Step::Repeat { back: 1, times: 63 };
+        let code = code(&[
+            write(CODE, ROOM / 64),
+            until_full,
+            Step::Load(HERE),
+            write(CODE, 1),
+            Step::Load(THERE),
+            LEAVE,
+        ]);
+        launch(&mut host, 1, [0, 1, 0], &code);
+        let open = slow.keep_the_open(&mut host);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, HERE);
+        host.let_go(HERE);
+        assert!(host.next_request().is_none(), "the stream isn't open yet");
+        assert_eq!(host.held(), [], "there is no room for one byte more");
+        slow.take(&mut host, open);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, THERE);
+        host.let_go(THERE);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.sent, 2, "a full stream, and one byte");
+        let bytes = &page(&code)[..ROOM / 64];
+        let [all] = &*slow.closed else {
+            panic!("one stream, closed once: {}", slow.closed.len())
+        };
+        let right = all[..] == [&bytes.repeat(64)[..], &bytes[..1]].concat();
+        assert!(right, "it wrote something else");
+        stop(host)
+    })
+}
+/// A kernel on two CPUs in which every second frame is somebody's for ever.
+fn in_pieces<const RAM: usize>() -> Host {
+    type S = Real<FakeCpu>;
+    fn all_in_pieces<const RAM: usize>(
+        kinds: &mut Kinds<S>,
+        at: &mut At<'_, Top>,
+    ) -> Result<(), NoMemory> {
+        let frames = &S::memory().frames;
+        let mut all = Array::<_, S>::new();
+        all.reserve(at, RAM / PAGE)?;
+        while let Ok(frame) = frames.take(at) {
+            all.push(frame).ok().expect("no more than there are")
+        }
+        while let Some(frame) = all.pop() {
+            if frame.frame().0 % 2 == 0 {
+                mem::forget(frame)
+            }
+        }
+        drain_here::<S>(&mut at.lend());
+        kinds.add(at, Toy::new(|| ()))
+    }
+    let setup = Setup {
+        cpus: 2,
+        ram: RAM as u64,
+        drain: |_| unreachable!("the kernel has its own"),
+    };
+    Host::boot(setup, |record, cpu| {
+        run::<FakeCpu>(record, cpu, all_in_pieces::<RAM>)
+    })
+}
+/// A machine that has run for long may have no two free frames side by side. Its programs start all the same, and
+/// write as they always do.
+#[test]
+fn a_stream_in_memory_that_is_all_in_pieces() {
+    alone("a_stream_in_memory_that_is_all_in_pieces", || {
+        // The only neighbours are where the list of all frames was. That is as much as the control thread needs in
+        // one piece, and it comes first.
+        let mut host = in_pieces::<{ 32 << 20 }>();
+        // Less than two pages. If the ring were longer than its buffer, they would end in the frame behind it, which
+        // is nobody's.
+        let again = Step::Repeat { back: 1, times: 7 };
+        let code = code(&[write(CODE, 1000), again, LEAVE]);
+        for job in 1..=3 {
+            let mut slow = Slow::new(ROOM);
+            launch(&mut host, job, [0, 1, 0], &code);
+            let open = slow.keep_the_open(&mut host);
+            slow.serve(&mut host, |_, _| ());
+            slow.take(&mut host, open);
+            slow.serve(&mut host, |_, request| {
+                if let Request::Send { from, .. } = request {
+                    assert!(from.len as usize <= PAGE, "more than its buffer: {from:?}")
+                }
+            });
+            assert_eq!(slow.news, [(job, News::Loaded), (job, EXITED)]);
+            assert_eq!(slow.closed, [page(&code)[..1000].repeat(8)]);
+        }
         stop(host)
     })
 }
@@ -406,7 +510,8 @@ fn no_stream_left_is_no_memory() {
     /// As many as the slots will do for.
     const STREAMS: usize = (carrick_wire::SLOTS - 2) / 3;
     alone("no_stream_left_is_no_memory", || {
-        let mut host = boot(2);
+        // So each stream has one page. With 64 KiB for each, the memory would come to an end first.
+        let mut host = in_pieces::<{ 128 << 20 }>();
         let code = code(&[LEAVE]);
         let mut closes = Vec::new();
         let run = |host: &mut Host, closes: &mut Vec<Asked>| {
