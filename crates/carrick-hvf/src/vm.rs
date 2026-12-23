@@ -95,6 +95,9 @@ impl Backend for Hvf {
         let sent = check(sent);
         debug_assert!(sent.is_ok(), "{sent:?}");
     }
+    fn entry_refusals(&self) -> u64 {
+        0
+    }
 }
 impl Hvf {
     pub(crate) fn kick_of(&self, cpu: CpuId) -> &Kick<hv_vcpu_t> {

@@ -668,6 +668,9 @@ mod tests {
         }
         fn interrupt(&self, _: CpuId) {}
         fn kick(&self, _: CpuId) {}
+        fn entry_refusals(&self) -> u64 {
+            0
+        }
     }
     impl Cpu for StuckCpu {
         fn seat(&self) -> &Seated {
