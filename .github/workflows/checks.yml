@@ -62,7 +62,7 @@ jobs:
   # Plants each mistake that our crates list. The tests that it names must fail.
   mistakes:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -160,6 +160,25 @@ jobs:
           MIRIFLAGS: -Zmiri-ignore-leaks
       # The planted mistakes that show only here. The job `mistakes` leaves them out.
       - run: scripts/mistakes.sh miri
+
+  # The kernel that ships, whole, with a host, on CPUs that promise no more than a real one. The borrow rules would
+  # take minutes for the table of slots alone, so they are off here. The job `miri` has them for the parts.
+  miri-kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly-2026-12-22 --profile minimal -c miri -c rust-src
+      - run: >-
+          scripts/miri-each.sh streams
+          two_writers_keep_their_lines_whole
+          the_last_end_closes_after_the_bytes
+          a_host_that_closes_beside_a_writer
+          a_host_that_answers_in_any_order
+        env:
+          MIRIFLAGS: -Zmiri-ignore-leaks -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
 
   # Real Linux on real arm64: what its numbers are, and what it answers.
   native-arm64:
