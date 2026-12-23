@@ -26,6 +26,7 @@ impl<S: Sys> Random<S> {
     pub(crate) fn begin<H: Level>(&self, at: &mut At<'_, H>, seed: &Seed) {
         self.next.with(at, |next, _| seed.take(&mut next.0))
     }
+    /// Bare: random bytes, which mean nothing until the caller says so.
     pub(crate) fn fill<H: Level>(&self, at: &mut At<'_, H>, into: &mut [u8]) {
         let mut mine = Key([0; 8]);
         self.next.with(at, |next, _| next.another(&mut mine));
@@ -58,6 +59,7 @@ impl Key {
         both.zip(block.0.as_flattened())
             .for_each(|(to, from)| *to = *from);
     }
+    /// Bare: random bytes, which mean nothing until the caller says so.
     fn fill(&self, into: &mut [u8]) {
         let mut left = into.iter_mut();
         for n in 0.. {
@@ -71,6 +73,8 @@ impl Key {
         }
     }
     /// The block function: RFC 8439, 2.3. The nonce is always 0, because no key makes a block twice.
+    ///
+    /// Bare: the cipher's own counter of blocks.
     fn block(&self, counter: u32, to: &mut Block) {
         // "expand 32-byte k"
         const NAME: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
@@ -104,6 +108,7 @@ impl Drop for Block {
         wipe(self.0.as_flattened_mut())
     }
 }
+/// Bare: the cipher's own words, which nobody reads any more.
 fn wipe(words: &mut [u32]) {
     for word in words {
         // SAFETY: it's a word of ours. As nobody reads it again, the compiler would leave out any other write.
@@ -111,12 +116,15 @@ fn wipe(words: &mut [u32]) {
     }
 }
 /// The quarter round of each column: RFC 8439, 2.1.
+///
+/// Bare: the cipher's own words.
 fn quarters(a: &mut Row, b: &mut Row, c: &mut Row, d: &mut Row) {
     step(a, b, d, 16);
     step(c, d, b, 12);
     step(a, b, d, 8);
     step(c, d, b, 7);
 }
+/// Bare: the cipher's own words, and by how many bits they turn.
 fn step(to: &mut Row, from: &Row, turned: &mut Row, by: u32) {
     for ((to, from), turned) in to.iter_mut().zip(from).zip(turned) {
         *to = to.wrapping_add(*from);

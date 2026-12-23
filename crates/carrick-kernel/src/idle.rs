@@ -9,10 +9,14 @@ pub struct AllIdle<'k, S: Sys> {
     pub(crate) kernel: &'k Kernel<S>,
     pub(crate) report: StallReport,
     /// How many objects wait, says the CPUs' own count, and how many of them somebody has shown us.
+    ///
+    /// Bare: a count of objects that wait. One CPU alone may be below 0.
     pub(crate) waiting: isize,
+    /// Bare: a count of objects, to compare with the other.
     pub(crate) shown: isize,
 }
 impl<'k, S: Sys> AllIdle<'k, S> {
+    /// Bare: a count of objects that wait. One CPU alone may be below 0.
     pub(crate) fn new(at: At<'k, Drain>, kernel: &'k Kernel<S>, waiting: isize) -> Self {
         AllIdle {
             at,

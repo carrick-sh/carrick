@@ -47,6 +47,8 @@ const FIRST: usize = 2;
 const EACH: usize = 3;
 const STREAMS: usize = (SLOTS - FIRST) / EACH;
 /// A stream's slots, for receiving, sending and control.
+///
+/// Bare until #4616: a stream's number.
 fn slots_of(stream: usize) -> [SlotId; EACH] {
     let each = if wrong!(StreamsShareASlot) { 2 } else { EACH };
     [0, 1, 2].map(|n| SlotId(low_half((FIRST + each * stream + n) as u64)))
@@ -126,6 +128,7 @@ impl Law for Ids {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl Ids {
+    /// Bare until #4616: a stream's number.
     fn take(&mut self) -> Option<usize> {
         let mut words = self.0.iter_mut().enumerate();
         let (n, word) = words.find(|(_, word)| **word != u64::MAX)?;
@@ -149,7 +152,11 @@ impl Ids {
 pub(crate) enum Commands {
     Unasked(OwnedSlot),
     Asked,
-    Come(OwnedSlot, u64),
+    Come(
+        OwnedSlot,
+        /// Bare: a count of bytes, as the host has sent it.
+        u64,
+    ),
 }
 impl State for Commands {
     type Want = ();
@@ -251,6 +258,8 @@ pub struct HostPort<S: Sys> {
     requests: &'static Requests<S>,
     id: CpuId,
     /// How many replies are still to come. They all come here.
+    ///
+    /// Bare: a count of replies.
     out: Cell<u32>,
     /// The host may have looked for the last time before it saw what was started last.
     must_ring: Cell<bool>,

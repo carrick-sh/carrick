@@ -27,7 +27,9 @@ use core::{
 pub struct Array<T, S: Sys> {
     /// The first `len` are values, and there is room for `room`.
     first: NonNull<T>,
+    /// Bare: a count of values.
     len: usize,
+    /// Bare: a count of values.
     room: usize,
     memory: Option<Room<S>>,
     from: PhantomData<T>,
@@ -47,6 +49,8 @@ impl<T, S: Sys> Array<T, S> {
         }
     }
     /// Room for `n` more, so that the next `n` calls of `push` can't fail.
+    ///
+    /// Bare: a count of values.
     pub fn reserve<H: MaySleep>(&mut self, at: &mut At<'_, H>, n: usize) -> Result<(), NoMemory> {
         let all = self.len.checked_add(n).ok_or(NoMemory)?;
         if all <= self.room {
@@ -201,6 +205,7 @@ impl<K, V> About<K, V> for () {
 pub(crate) struct Entry<K, V, S: Sys, A> {
     pub(crate) key: K,
     pub(crate) value: V,
+    /// Bare: a count of levels.
     height: u32,
     pub(crate) about: A,
     pub(crate) left: Tree<K, V, S, A>,
@@ -237,8 +242,11 @@ impl<K, V, S: Sys, A: About<K, V>> Entry<K, V, S, A> {
 /// The way down from the top of a map, a bit for each turn. No map is 64 high, because it would have
 /// more entries than there are bytes of RAM.
 struct Way {
+    /// Bare: a count of turns.
     turns: u32,
     /// Bit `n` is set if turn `n` goes to the right.
+    ///
+    /// Bare: a bit for each turn.
     right: u64,
 }
 impl Way {
@@ -421,6 +429,8 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
     }
     /// Something came or went where `way` ends, and `changed` turns from the top. So this looks at each
     /// entry above the first, from the lowest up. Above the second it stops at one that is as it was.
+    ///
+    /// Bare: a height, to compare with an entry's own.
     fn level_above(&mut self, mut way: Way, changed: u32) {
         while let Some(turns) = way.turns.checked_sub(1) {
             way.turns = turns;
@@ -436,6 +446,7 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
         }
     }
 }
+/// Bare: a count of levels.
 fn height<K, V, S: Sys, A>(tree: &Tree<K, V, S, A>) -> u32 {
     tree.as_ref().map_or(0, |entry| entry.height)
 }
@@ -516,6 +527,7 @@ pub struct Bytes<S: Sys> {
     bytes: Array<u8, S>,
 }
 impl<S: Sys> Bytes<S> {
+    /// Bare: bytes that mean something only to whoever wants them kept.
     pub fn new<H: MaySleep>(at: &mut At<'_, H>, from: &[u8]) -> Result<Bytes<S>, NoMemory> {
         let mut bytes = Array::new();
         bytes.reserve(at, from.len())?;

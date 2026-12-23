@@ -360,6 +360,8 @@ impl<S: Sys> Exiting<'_, S> {
         self.at.lend()
     }
     /// Uses a reserve of frames that nothing else can. Returns how many bytes were *not* written.
+    ///
+    /// Bare: a count of bytes.
     pub fn put(&mut self, to: UserRange, from: &Racy<'_>) -> usize {
         todo!("slice 4: exit's reserve")
     }

@@ -8,6 +8,8 @@ use core::sync::atomic::Ordering::{Relaxed, Release};
 
 /// Into this CPU's [`TraceRing`]. Takes no lock, and makes no exit. An interrupt handler mustn't call
 /// it.
+///
+/// Bare until #4616: whatever the event is about, such as a thread's number.
 pub(crate) fn trace<S: Sys>(event: Event, a: u64, b: u64) {
     let cpu = ThisCpu::<S>::mine();
     let ring = ring(cpu);

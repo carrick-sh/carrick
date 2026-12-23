@@ -167,6 +167,8 @@ impl<A: Arch> Kernel<Real<A>> {
 }
 impl<S: Sys> Kernel<S> {
     /// Fills it with random bytes that nobody else gets.
+    ///
+    /// Bare: random bytes, which mean nothing until the caller says so.
     pub fn random<H: Level>(&self, at: &mut At<'_, H>, into: &mut [u8]) {
         self.random.fill(at, into)
     }
@@ -299,6 +301,8 @@ impl<A: Arch> Home<A> {
     }
 }
 /// Where the kernel sees an address that the loader has chosen.
+///
+/// Bare: an address of the guest, as the boot record or the ring has it.
 pub(crate) fn seen<A: Arch>(at: u64) -> NonNull<u8> {
     let page = A::window(Frame(at / PAGE as u64));
     // SAFETY: inside that page.

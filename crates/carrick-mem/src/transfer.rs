@@ -8,15 +8,21 @@ use carrick_wire::{Count, Racy, check, must, wrong};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UserRange {
     /// Not a [`UserVa`], because a range that is used up may end at the very top.
+    ///
+    /// Bare: an address that may be just behind the user half.
     start: u64,
+    /// Bare: a count of bytes.
     len: usize,
 }
 impl UserRange {
     /// `None` if any of it is outside the user half.
+    ///
+    /// Bare: an address and a count of bytes, and this makes the type of them.
     pub fn new(start: u64, len: usize) -> Option<UserRange> {
         let end = start.checked_add(len as u64)?;
         (end <= UserVa::END).then_some(UserRange { start, len })
     }
+    /// Bare: a count of bytes.
     pub fn len(self) -> usize {
         self.len
     }
@@ -24,6 +30,8 @@ impl UserRange {
         self.len == 0
     }
     /// The first `n` bytes, and the rest. `None` if there aren't that many.
+    ///
+    /// Bare: a count of bytes.
     pub fn split_at(self, n: usize) -> Option<(UserRange, UserRange)> {
         let rest = UserRange {
             start: self.start.checked_add(n as u64)?,
@@ -39,6 +47,7 @@ impl UserRange {
 pub struct Transfer<'s, S: Sys> {
     space: &'s Space<S>,
     left: UserRange,
+    /// Bare: a count of bytes.
     done: usize,
     /// Taken before any lock, so that nothing inside one can run out of memory.
     #[expect(dead_code, reason = "slice 2: a page that has to be made")]
@@ -53,6 +62,7 @@ impl<'s, S: Sys> Transfer<'s, S> {
             spare: None,
         }
     }
+    /// Bare: a count of bytes.
     pub fn left(&self) -> usize {
         self.left.len
     }
@@ -88,6 +98,8 @@ impl<'s, S: Sys> Transfer<'s, S> {
     ///
     /// The program's address is in the active space, and all of the range is in the user half. Ours is
     /// valid for the length, and nobody has a reference to it.
+    ///
+    /// Bare: counts of bytes, as the CPU's own copy has them.
     fn copy<H: MayWaitForever>(
         &mut self,
         at: &mut At<'_, H>,

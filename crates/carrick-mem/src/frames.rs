@@ -98,6 +98,8 @@ impl<S: Sys> Memory<S> {
         }
     }
     /// The same for what is too big for a stack, up to 2 MiB. It starts as zeros.
+    ///
+    /// Bare: a count of values.
     #[expect(
         clippy::disallowed_methods,
         reason = "an array of its own, not bytes that mean something"
@@ -125,12 +127,19 @@ enum Now {
     /// Nobody has had it yet, or it isn't the first frame of its run. The word is 0.
     Nothing,
     /// A free run of 2ⁿ frames starts here.
-    Free(u8),
+    Free(
+        /// Bare until #4616: how long a run is, as a power of two.
+        u8,
+    ),
     /// Out, and so many share it. A run that is out counts as one.
-    Out(u32),
+    Out(
+        /// Bare: a count of who shares the run.
+        u32,
+    ),
 }
 impl Now {
     const FREE: u32 = 1 << 31;
+    /// Bare: a word of the table, and this makes the type of it.
     const fn read(word: u32) -> Now {
         match word {
             0 => Now::Nothing,
@@ -138,6 +147,7 @@ impl Now {
             n => Now::Out(n),
         }
     }
+    /// Bare: a word of the table.
     const fn word(self) -> u32 {
         match self {
             Now::Nothing => 0,
@@ -153,10 +163,16 @@ const DIFFER: &str = "PAGE: the table and the lists of free frames don't agree";
 #[derive(Default)]
 struct Table {
     /// How many free runs there are of each length.
+    ///
+    /// Bare: a count of runs for each length.
     runs: [usize; LARGEST as usize + 1],
     /// So many frames are in them.
+    ///
+    /// Bare: a count of frames.
     spare: u64,
     /// How many runs are out.
+    ///
+    /// Bare: a count of runs.
     out: u64,
 }
 
@@ -171,10 +187,16 @@ struct FreeFrames {
     /// Runs of 2ⁿ neighbours, each aligned to its own size.
     runs: [FreeList; LARGEST as usize + 1],
     /// Nobody has had this frame yet, nor any after it up to `end`. So they are still zero.
+    ///
+    /// Bare until #4616: a frame's number.
     untouched: u64,
+    /// Bare until #4616: a frame's number.
     end: u64,
     /// How many somebody has, and in how many runs.
+    ///
+    /// Bare: a count of frames.
     out: u64,
+    /// Bare: a count of runs.
     runs_out: u64,
 }
 impl Law for FreeFrames {
@@ -182,6 +204,7 @@ impl Law for FreeFrames {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl FreeFrames {
+    /// Bare until #4616: how long a run is, as a power of two.
     fn runs(&mut self, n: u8) -> &mut FreeList {
         must(self.runs.get_mut(usize::from(n)), "no run is that long")
     }
@@ -231,6 +254,8 @@ impl<S: Sys> Frames<S> {
     }
     /// 2ⁿ neighbours, already zeroed, aligned to their own size. `NoMemory` if there aren't that many
     /// side by side.
+    ///
+    /// Bare until #4616: how long a run is, as a power of two.
     pub(crate) fn take_run<H: MaySleep>(
         &self,
         at: &mut At<'_, H>,
@@ -265,6 +290,8 @@ impl<S: Sys> Frames<S> {
         Ok(run)
     }
     /// The run is out from now on. True if somebody may have had it before.
+    ///
+    /// Bare until #4616: how long a run is, as a power of two.
     fn find(&self, free: &mut FreeFrames, n: u8) -> Option<(Frame, bool)> {
         let size = 1 << n;
         loop {
@@ -304,6 +331,8 @@ impl<S: Sys> Frames<S> {
         }
     }
     /// Joins the run to its other half, as long as that is free too. Then it is free.
+    ///
+    /// Bare until #4616: how long a run is, as a power of two.
     fn give(&self, free: &mut FreeFrames, mut first: Frame, mut n: u8) {
         while n < LARGEST {
             let other = Frame(first.0 ^ 1 << n);
@@ -324,6 +353,7 @@ impl<S: Sys> Frames<S> {
         }
         self.link(free, first, n)
     }
+    /// Bare until #4616: how long a run is, as a power of two.
     fn link(&self, free: &mut FreeFrames, first: Frame, n: u8) {
         self.set(first, Now::Free(n));
         if wrong!(AFreeFrameIsOnNoList) {
@@ -351,6 +381,8 @@ impl<S: Sys> Frames<S> {
         })
     }
     /// What it says about all frames before `untouched`.
+    ///
+    /// Bare until #4616: a frame's number.
     fn look_through(&self, untouched: u64) -> Result<Table, &'static str> {
         let mut table = Table::default();
         let mut next = self.first.0;
@@ -418,6 +450,7 @@ impl<S: Sys> Frames<S> {
 /// 2ⁿ neighbouring frames with one owner. Dropped, it goes back at the next drain point.
 pub(crate) struct Run<S: Sys> {
     first: Frame,
+    /// Bare until #4616: how long a run is, as a power of two.
     n: u8,
     from: PhantomData<fn() -> S>,
 }
@@ -425,9 +458,11 @@ impl<S: Sys> Run<S> {
     pub(crate) fn first(&self) -> Frame {
         self.first
     }
+    /// Bare: a count of frames.
     pub(crate) fn frames(&self) -> usize {
         1 << self.n
     }
+    /// Bare: a count of bytes.
     fn bytes(&self) -> usize {
         self.frames() * PAGE
     }
@@ -458,6 +493,8 @@ impl<S: Sys> Drop for Run<S> {
 ///
 /// # Safety
 /// Nobody uses the run any more: the last count has gone, and with it every page-table entry (PAGE).
+///
+/// Bare until #4616: how long a run is, as a power of two.
 unsafe fn bury<S: Sys>(first: Frame, n: u8) {
     /// What a dead run says about itself, in its own first bytes.
     #[repr(C)]

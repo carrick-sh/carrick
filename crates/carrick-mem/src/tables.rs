@@ -24,6 +24,8 @@ const ENTRIES: usize = PAGE / 8;
 /// So many entries of the first table are the program's. The rest are the kernel's.
 const PROGRAMS: usize = index(number(UserVa::END, 3)) + 1;
 /// Which table's worth of addresses this one is in, counted from 0, or which page if `level` is 0.
+///
+/// Bare until #4616: an address, a level, and which table or page of that level it is in.
 const fn number(va: u64, level: u32) -> u64 {
     va / PAGE as u64 / (ENTRIES as u64).pow(level)
 }
@@ -191,6 +193,7 @@ pub struct Shootdown<'s, S: Sys> {
     range: Option<VaRange>,
     /// Out of the tables and out of their mapping. A CPU may still use them.
     pages: [PageSlot<S>; AT_ONCE],
+    /// Bare: a count of pages.
     used: usize,
 }
 impl<'s, S: Sys> Shootdown<'s, S> {
@@ -203,6 +206,8 @@ impl<'s, S: Sys> Shootdown<'s, S> {
         }
     }
     /// For so many pages more.
+    ///
+    /// Bare: a count of pages.
     pub(crate) fn room(&self) -> usize {
         AT_ONCE - self.used
     }

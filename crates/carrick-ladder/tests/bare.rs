@@ -22,8 +22,13 @@ use std::{
 };
 
 /// How many bare numbers wait for a type. Whoever gives one a type counts down here. Nobody counts up.
-const UNTIL: usize = 0;
-const LINTED: [&str; 2] = ["carrick-guest-linux", "carrick-linux-abi"];
+const UNTIL: usize = 33;
+const LINTED: [&str; 4] = [
+    "carrick-guest-linux",
+    "carrick-kernel",
+    "carrick-linux-abi",
+    "carrick-mem",
+];
 /// rustdoc's JSON isn't stable. If a new compiler has another one, look here whether the lint still understands it. The
 /// examples say so.
 const FORMAT: u64 = 57;
