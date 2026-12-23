@@ -387,7 +387,14 @@ impl Board {
         drop(self.changed.wait_timeout_while(now, grace, |now| {
             now.over.is_none() && now.jobs.values().any(|job| !job.state.is_over())
         }));
-        let (into, reply) = self.wait(|now| now.asking.take())?;
+        let (into, reply) = self.wait(|now| {
+            let asked = now.asking.take()?;
+            // From the moment on in which the kernel hears of it, nobody waits for whoever reads a pipe.
+            if let Some((reactor, _)) = &now.reactor {
+                reactor.hurry();
+            }
+            Some(asked)
+        })?;
         let stop = Command {
             verb: Verb::Stop as u32,
             job: JobId(0),
@@ -400,7 +407,6 @@ impl Board {
             reply.send(Reply { count, error: None });
         }
         let since = Instant::now();
-        self.hurry();
         let goes_on = |now: &mut Now| now.over.is_none();
         drop((self.changed).wait_timeout_while(self.now(), grace, goes_on));
         let left = grace.saturating_sub(since.elapsed());
@@ -413,15 +419,6 @@ impl Board {
             Ok(left)
         } else {
             Err(why)
-        }
-    }
-    /// Nobody waits any more for whoever reads a pipe.
-    fn hurry(&self) {
-        let now = self.now();
-        for sink in now.offers.values().chain(now.streams.values()) {
-            if let To::Thread(Way::Pipe(reactor, near)) = &sink.to {
-                reactor.hurry(near);
-            }
         }
     }
     /// Every CPU has left. The threads that write to what we were lent end, but for those that still hang in it

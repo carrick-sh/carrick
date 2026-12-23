@@ -25,11 +25,7 @@ use std::{
 };
 
 /// Our end of the pipe into which one program's output goes. When it goes, the reader finds the end.
-pub(crate) struct Near {
-    file: PipeWriter,
-    /// Nobody waits for the reader any more. What doesn't fit is lost.
-    hurry: AtomicBool,
-}
+pub(crate) struct Near(PipeWriter);
 impl Near {
     /// And the end that is the embedder's.
     pub fn new() -> io::Result<(Near, PipeReader)> {
@@ -37,8 +33,7 @@ impl Near {
         if !wrong!(FullPipeStopsEverybody) {
             dont_block(&file)?;
         }
-        let hurry = AtomicBool::new(false);
-        Ok((Near { file, hurry }, theirs))
+        Ok((Near(file), theirs))
     }
 }
 
@@ -47,6 +42,8 @@ impl Near {
 pub(crate) struct Reactor {
     asks: Sender<Ask>,
     wake: PipeWriter,
+    /// Nobody waits for a reader any more. What doesn't fit is lost.
+    hurry: Arc<AtomicBool>,
 }
 /// With nothing in it, it's only a reason to look at every pipe again.
 type Ask = Option<(Arc<Near>, Errand)>;
@@ -61,27 +58,27 @@ impl Reactor {
         let (asks, asked) = mpsc::channel();
         let (woken, wake) = io::pipe()?;
         dont_block(&woken)?;
+        let hurry = Arc::default();
         let desk = Desk {
             asked,
             woken,
+            hurry: Arc::clone(&hurry),
             lines: Vec::new(),
         };
         let thread = threads::spawn("carrick pipes".into(), move || desk.run())?;
-        Ok((Arc::new(Reactor { asks, wake }), thread))
+        Ok((Arc::new(Reactor { asks, wake, hurry }), thread))
     }
     pub fn send(&self, to: Arc<Near>, from: GuestBuf, reply: ReplyTo) {
         let from = Some(from);
         self.ask(Some((to, Errand { from, reply })));
     }
-    /// The answer comes after those to all that was sent before, and none of them waits for the reader any more:
-    /// the kernel uses the stream no longer, so nobody could tell us to hurry later.
+    /// The answer comes after those to all that was sent before, and none of them waits for the reader any more.
     pub fn close(&self, to: Arc<Near>, reply: ReplyTo) {
-        to.hurry.store(!wrong!(CloseWaitsForAReader), Relaxed);
         self.ask(Some((to, Errand { from: None, reply })));
     }
-    /// From now on, this pipe takes what fits, and refuses the rest.
-    pub fn hurry(&self, to: &Near) {
-        to.hurry.store(!wrong!(NobodyHurries), Relaxed);
+    /// From now on, each pipe takes what fits, and refuses the rest.
+    pub fn hurry(&self) {
+        self.hurry.store(!wrong!(NobodyHurries), Relaxed);
         self.ask(None);
     }
     fn ask(&self, what: Ask) {
@@ -94,6 +91,7 @@ impl Reactor {
 struct Desk {
     asked: Receiver<Ask>,
     woken: PipeReader,
+    hurry: Arc<AtomicBool>,
     /// Those with something left to do.
     lines: Vec<Line>,
 }
@@ -125,8 +123,8 @@ impl Desk {
                 }
                 self.empty();
             }
-            self.lines.retain_mut(|line| line.go_on(&mut bytes));
-            let full = self.lines.iter().map(|line| line.to.file.as_raw_fd());
+            (self.lines).retain_mut(|line| line.go_on(&self.hurry, &mut bytes));
+            let full = self.lines.iter().map(|line| line.to.0.as_raw_fd());
             until_ready(full, [self.woken.as_raw_fd()]);
         }
     }
@@ -145,16 +143,19 @@ impl Desk {
 }
 impl Line {
     /// As far as there is room. False once nothing is left to do.
-    fn go_on(&mut self, bytes: &mut Vec<u8>) -> bool {
+    fn go_on(&mut self, hurry: &AtomicBool, bytes: &mut Vec<u8>) -> bool {
+        // Nothing comes after a `Close`.
+        let closes = self.errands.back().is_some_and(|last| last.from.is_none());
+        let hurry = hurry.load(Relaxed) || closes && !wrong!(CloseWaitsForAReader);
         while let Some(Errand { from, .. }) = self.errands.front() {
             let done = from.as_ref().map_or(Ok(0), |from| {
                 from.copy_to(bytes)?;
-                (&self.to.file).write(bytes)
+                (&self.to.0).write(bytes)
             });
             let is_full = |why: &io::Error| why.kind() == ErrorKind::WouldBlock;
             let done = if !done.as_ref().is_err_and(is_full) {
                 went(done)
-            } else if self.to.hurry.load(Relaxed) {
+            } else if hurry {
                 refused(HostError::Closed)
             } else {
                 return true;
@@ -292,9 +293,9 @@ mod tests {
     #[test]
     fn nothing_is_left_lying() {
         let pipes = pipes();
-        let ((near, mut reader), (other, _reader)) = (pipe(), pipe());
+        let (near, mut reader) = pipe();
         for round in 0..20_000 {
-            pipes.reactor.hurry(&other);
+            pipes.reactor.hurry();
             let start = Instant::now();
             while start.elapsed() < Duration::from_nanos(100) * (round % 400) {
                 std::hint::spin_loop();
@@ -339,11 +340,10 @@ mod tests {
         // The thread has tried the one before it answers this. So now only a wake can tell it to try again.
         pipes.send(&free, 4, b"");
         assert_eq!(pipes.kernel.hears(), (4, 0, None));
-        pipes.reactor.hurry(&full);
+        pipes.reactor.hurry();
         assert_eq!(pipes.kernel.hears(), (1, 0, CLOSED));
         pipes.send(&full, 2, b"it won't");
         assert_eq!(pipes.kernel.hears(), (2, 0, CLOSED));
-        pipes.reactor.hurry(&free);
         pipes.send(&free, 3, b"it fits");
         assert_eq!(pipes.kernel.hears(), (3, 7, None));
 
