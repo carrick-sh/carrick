@@ -31,6 +31,9 @@ carrick_wire::mistakes! {
     /// Both parts of a mapping that was cut have the pages of the first.
     BothPartsBeginAtTheFirst => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
         says "is another one after step"];
+    /// A part of a mapping may be run. The CPUs are told of the pages at the mapping's old beginning.
+    ACutPublishesOtherPages => ["carrick-ladder a_cut_mappings_code_is_published"
+        says "a CPU doesn't run what is in page"];
     /// A hole is cut into a mapping, and what is behind it is gone too.
     ACutLosesWhatIsBehind => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
         says "what the space says of page"];

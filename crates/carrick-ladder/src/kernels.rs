@@ -73,6 +73,7 @@ pub const MEMORY: &[TestSpec] = &[
     each_cpu("what_a_space_refuses"),
     each_cpu("an_unmapped_page_is_gone_everywhere"),
     each_cpu("a_mapping_is_cut_anywhere"),
+    each_cpu("every_cpu_cuts_one_space"),
     each_cpu("unmap_beside_a_copy"),
     each_cpu("a_mapping_takes_anothers_place"),
     each_cpu("more_than_64_pages_go_in_turns"),

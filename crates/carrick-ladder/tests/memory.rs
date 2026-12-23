@@ -113,6 +113,10 @@ fn a_mapping_is_cut_anywhere() {
     passes("a_mapping_is_cut_anywhere", 300);
 }
 #[test]
+fn every_cpu_cuts_one_space() {
+    passes("every_cpu_cuts_one_space", 300);
+}
+#[test]
 fn unmap_beside_a_copy() {
     passes("unmap_beside_a_copy", 3_000);
 }

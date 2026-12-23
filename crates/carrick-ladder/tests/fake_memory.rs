@@ -7,22 +7,22 @@ mod memory_tests;
 #[path = "../kernel/space_tests.rs"]
 mod space_tests;
 
-use carrick_arch::{Arch, KernelStack, PAGE, Pages, VaRange};
+use carrick_arch::{Access, Arch, KernelStack, PAGE, Pages, Trap, VaRange};
 use carrick_bare::Shared;
 use carrick_ladder::{
     alone::{alone, stops},
-    fake_cpu::{Fake, FakeCpu, Refuse, Setup},
+    fake_cpu::{Fake, FakeCpu, Refuse, Setup, Step},
     one_each::{OwnSeat, own_errands},
 };
 use carrick_mem::{
-    Array, Bytes, Counted, Map, MapError, Mapped, Memory, NewMapping, NoMemory, Pool, Pooled, Ref,
-    Sys, Vacant,
+    About, Array, Bytes, Counted, Map, MapError, Mapped, Memory, NewMapping, NoMemory, Pool,
+    Pooled, Ref, Sys, Vacant,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::Count;
 use cx::Cx;
 use memory_tests::{free_frames, out};
-use space_tests::{Active, Space, WRITE, map, protect, range, unmap, va};
+use space_tests::{Active, READ, RUN, Space, WRITE, map, protect, range, unmap, va};
 use std::{
     array,
     collections::BTreeSet,
@@ -107,6 +107,7 @@ mod rows {
         what_a_space_refuses: 10;
         an_unmapped_page_is_gone_everywhere: 1_000;
         a_mapping_is_cut_anywhere: 10;
+        every_cpu_cuts_one_space: 30;
         unmap_beside_a_copy: 500;
         a_mapping_takes_anothers_place: 500;
         more_than_64_pages_go_in_turns: 3;
@@ -520,6 +521,28 @@ fn a_map_keeps_its_order() {
     })
 }
 
+/// What an entry says of those below it counts its new value.
+#[test]
+fn a_value_written_over_is_counted() {
+    #[derive(Clone, Copy, PartialEq)]
+    struct Sum(u64);
+    impl About<u64, u64> for Sum {
+        fn new(_: &u64, v: &u64, left: Option<&Sum>, right: Option<&Sum>) -> Sum {
+            Sum(v + left.map_or(0, |s| s.0) + right.map_or(0, |s| s.0))
+        }
+    }
+    alone("a_value_written_over_is_counted", || {
+        once(SMALL, |cx| {
+            let mut map = Map::<u64, u64, Fake, Sum>::new();
+            for (key, v) in [(1, 1), (2, 2), (3, 3), (1, 10)] {
+                map.insert(Vacant::new(&mut cx.at).expect("room"), key, v);
+            }
+            // Each way down looks at every entry on it.
+            assert_eq!(map.get_mut(&1), Some(&mut 10));
+        })
+    })
+}
+
 /// More pieces of each size, and more stacks, than two CPUs ever have at once in the test below. What comes
 /// back stays with the heap. So from here on it needs no new page, however the CPUs meet.
 fn fill_the_heap(cx: &mut Cx) {
@@ -690,6 +713,139 @@ fn a_map_that_fails_changes_nothing() {
             }
             println!("{refused} times there was no memory");
             assert!(refused > 0);
+        })
+    })
+}
+/// The same for `protect`, which needs more places in the list than it gives back, wherever it cuts.
+#[test]
+fn a_protect_that_fails_changes_nothing() {
+    alone("a_protect_that_fails_changes_nothing", || {
+        once(16 << 20, |cx| {
+            let mut hoard = Hoard(Default::default());
+            let mut refused = 0;
+            for size in 0..hoard.0.len() {
+                for (first, n) in [(0, 3), (4, 2), (7, 3)] {
+                    let space = ten_pages(cx);
+                    hoard.leave(&mut cx.at, Some((size, 0)));
+                    let none = Refuse::From(0);
+                    let (done, no) =
+                        none.during(|| protect(cx, &space, pages(first, n), Some(READ)));
+                    let want = if no { Err(MapError::NoMemory) } else { Ok(()) };
+                    assert_eq!(done, want);
+                    let all: Vec<u64> = (0..10).collect();
+                    assert_eq!(there(cx, &space), all);
+                    for page in all {
+                        let at = SOMEWHERE + page * PAGE as u64;
+                        let writes = space_tests::put(cx, &space, at, &mut [0]).is_ok();
+                        let changed = (first..first + n as u64).contains(&page) && !no;
+                        assert_eq!(writes, !changed, "it did half of it, in page {page}")
+                    }
+                    refused += u32::from(no);
+                    drop(space);
+                    assert_eq!(finding(cx), Ok(()))
+                }
+            }
+            assert_eq!(refused, 3, "a place in the list has one size");
+        })
+    })
+}
+/// Two mappings lose what lies side by side in them. Each keeps its other end, so the list doesn't get longer.
+#[test]
+fn two_cut_mappings_need_no_memory() {
+    alone("two_cut_mappings_need_no_memory", || {
+        once(16 << 20, |cx| {
+            let mut hoard = Hoard(Default::default());
+            for size in 0..hoard.0.len() {
+                let space = Active::own(cx);
+                for first in [0, 4] {
+                    map(cx, &space, Some(pages(first, 4).start), 4, WRITE).expect("room");
+                }
+                hoard.leave(&mut cx.at, Some((size, 0)));
+                let (gone, _) = Refuse::From(0).during(|| unmap(cx, &space, pages(2, 4)));
+                assert_eq!(gone, Ok(()), "no piece of size {size}");
+                for page in 0..8 {
+                    let left = byte(cx, &space, page).is_some();
+                    assert_eq!(left, !(2..6).contains(&page), "page {page}")
+                }
+            }
+        })
+    })
+}
+/// Nobody may do anything there, whatever rights it was mapped with. A `resolve` that says yes would send the
+/// program back to the same fault for ever.
+#[test]
+fn a_reserved_page_is_nobodys() {
+    alone("a_reserved_page_is_nobodys", || {
+        once(SMALL, |cx| {
+            let space = Active::own(cx);
+            let rights = carrick_arch::Rights {
+                write: true,
+                execute: true,
+            };
+            let new = NewMapping {
+                at: Some(va(SOMEWHERE)),
+                pages: Pages(1),
+                rights,
+                what: Mapped::Reserved,
+            };
+            let at = space.map(&mut cx.at, &cx.me, new).expect("room");
+            let (trap, _) = space_tests::run(at);
+            let access = Access::Execute;
+            assert_eq!(trap, Trap::PageFault { va: at, access });
+            for access in [Access::Read, Access::Write, access] {
+                let may = space.resolve(&mut cx.at, &cx.me, at, access);
+                assert!(may.is_err(), "the space says yes to {access:?}")
+            }
+        })
+    })
+}
+/// Each page has a program of its own. The mapping loses its beginning before the rest may be run, at once or
+/// after every right had gone.
+#[test]
+fn a_cut_mappings_code_is_published() {
+    alone("a_cut_mappings_code_is_published", || {
+        once(SMALL, |cx| {
+            for by_none in [false, true] {
+                let space = Active::own(cx);
+                map(cx, &space, Some(va(SOMEWHERE)), 8, WRITE).expect("room");
+                for page in 0..8 {
+                    let words = Step::Call([page + 1, 0, 0]).words();
+                    let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+                    let at = pages(page, 1).start.get();
+                    space_tests::put(cx, &space, at, &mut code).expect("it may be written")
+                }
+                unmap(cx, &space, pages(0, 1)).expect("room");
+                if by_none {
+                    protect(cx, &space, pages(1, 7), None).expect("it's mapped")
+                }
+                protect(cx, &space, pages(1, 7), Some(RUN)).expect("it's mapped");
+                for page in 1..8 {
+                    let (trap, regs) = space_tests::run(pages(page, 1).start);
+                    assert_eq!(
+                        (trap, regs.call[0]),
+                        (Trap::Syscall { imm: 0 }, page + 1),
+                        "a CPU doesn't run what is in page {page}"
+                    )
+                }
+            }
+        })
+    })
+}
+/// The product does what it can: whoever forgets a `Shootdown` there still flushes, before any page has a new
+/// owner. A checked build stops instead. So this needs one without debug assertions, and with the mistake in it.
+#[test]
+#[cfg_attr(
+    any(debug_assertions, not(carrick_planted)),
+    ignore = "it needs --release and --cfg carrick_planted"
+)]
+fn a_dropped_shootdown_still_flushes() {
+    alone("a_dropped_shootdown_still_flushes", || {
+        #[cfg(carrick_planted)]
+        carrick_wire::plant(carrick_mem::mistakes::Mistake::ShootdownIsDropped.number());
+        on(2, 64 << 20, 1_000, |cx| {
+            let row = "an_unmapped_page_is_gone_everywhere";
+            assert!(space_tests::row(cx, row));
+            memory_tests::check(cx)
         })
     })
 }

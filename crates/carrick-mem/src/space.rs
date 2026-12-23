@@ -25,19 +25,20 @@ struct Layout<S: Sys> {
 type Room<S> = Vacant<UserVa, Mapping<S>, S, Gaps>;
 struct Mapping<S: Sys> {
     pages: Pages,
-    /// `None` if nothing may be done there.
+    /// `None` if nothing may be done there. So it is if there are no pages.
     rights: Option<Rights>,
     holds: Holds<S>,
 }
 enum Holds<S: Sys> {
     /// Addresses only.
     Nothing,
-    /// From page number `first` of these on. The other pages are another mapping's, or gone.
-    Private { front: Ref<Front<S>>, first: usize },
+    /// All but the `first` so many of these. Those are another mapping's, or gone, and so are any that are left
+    /// at the end.
+    Private { front: Ref<Front<S>>, first: Pages },
 }
 impl<S: Sys> Mapping<S> {
-    /// A part of it, from page number `n` on. The pages stay in the one set that both share.
-    fn part(&self, n: usize, pages: Pages) -> Mapping<S> {
+    /// A part of it, behind so many `others`. The pages stay in the one set that both share.
+    fn part(&self, others: Pages, pages: Pages) -> Mapping<S> {
         let holds = match &self.holds {
             Holds::Nothing => Holds::Nothing,
             Holds::Private { front, first } => Holds::Private {
@@ -45,7 +46,7 @@ impl<S: Sys> Mapping<S> {
                 first: if wrong!(BothPartsBeginAtTheFirst) {
                     *first
                 } else {
-                    first + n
+                    Pages(first.0 + others.0)
                 },
             },
         };
@@ -66,6 +67,8 @@ impl<S: Sys> Mapping<S> {
 
 /// Where a part of the list begins and ends, and the most bytes in it that nobody has side by side. What is
 /// below [`LOWEST`] counts as taken.
+///
+/// They are numbers, because a mapping may end where the user half does, and no [`UserVa`] is there.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Gaps {
     start: u64,
@@ -193,21 +196,22 @@ impl<S: Sys> Layout<S> {
         let inside = pages(start.get(), end.min(end_of(range.start, range.pages)));
         let after = Pages(all.pages.0 - before.0 - inside.0);
         if before.0 > 0 {
-            self.mappings.insert(rooms.get(), at, all.part(0, before));
+            self.mappings
+                .insert(rooms.get(), at, all.part(Pages(0), before));
         }
         if after.0 > 0 && !wrong!(ACutLosesWhatIsBehind) {
-            let first = before.0 + inside.0;
-            let part = all.part(first, after);
+            let others = Pages(before.0 + inside.0);
+            let part = all.part(others, after);
             let at = page_of(
                 VaRange {
                     start: at,
                     pages: all.pages,
                 },
-                first,
+                others.0,
             );
             self.mappings.insert(rooms.get(), at, part);
         }
-        Some((start, all.part(before.0, inside)))
+        Some((start, all.part(before, inside)))
     }
 }
 /// Places in the list, taken before anything in it changes.
@@ -282,11 +286,16 @@ impl<S: Sys> Front<S> {
         let slots = Locked::new(Slots { blocks });
         Ref::new(at, &S::memory().fronts, Front { slots })
     }
-    /// Before any of `pages` may be run, from page number `first` on.
-    fn publish_code<H: Level>(&self, at: &mut At<'_, H>, first: usize, pages: Pages) {
+    /// Before any of `pages` may be run, which are behind the `first` so many.
+    fn publish_code<H: Level>(&self, at: &mut At<'_, H>, first: Pages, pages: Pages) {
         if wrong!(CodeNotPublished) {
             return;
         }
+        let first = if wrong!(ACutPublishesOtherPages) {
+            0
+        } else {
+            first.0
+        };
         for n in first..first + pages.0 {
             let frame = self.slots.with(at, |slots, _| slots.slot(n).frame());
             frame.map_or((), S::A::publish_code)
@@ -376,14 +385,14 @@ impl<S: Sys> Space<S> {
             Mapped::Reserved => Holds::Nothing,
             Mapped::Private(None) => Holds::Private {
                 front: Front::new(at, m.pages)?,
-                first: 0,
+                first: Pages(0),
             },
             #[expect(clippy::todo, reason = "slice 3: objects")]
             Mapped::Private(Some(_)) | Mapped::Shared(..) => todo!("slice 3: objects"),
         };
         let mapping = Mapping {
             pages: m.pages,
-            rights: Some(m.rights),
+            rights: matches!(holds, Holds::Private { .. }).then_some(m.rights),
             holds,
         };
         let room = Vacant::new(at)?;
@@ -427,7 +436,7 @@ impl<S: Sys> Space<S> {
             front.slots.with(at, |slots, at| {
                 self.tables.with(at, |tables, _| {
                     for i in 0..part.pages.0 {
-                        let page = slots.slot(first + n + i);
+                        let page = slots.slot(first.0 + n + i);
                         tables.fill(page_of(part, i), page, rights, spare.as_deref_mut())
                     }
                     tables.publish()
@@ -472,7 +481,7 @@ impl<S: Sys> Space<S> {
                     self.tables
                         .with(at, |tables, _| tables.change(part, None, &mut old));
                     for i in 0..part.pages.0 {
-                        let page = mem::replace(slots.slot(first + n + i), PageSlot::empty());
+                        let page = mem::replace(slots.slot(first.0 + n + i), PageSlot::empty());
                         check(old.add(page).is_ok(), "there is room for this part")
                     }
                 })

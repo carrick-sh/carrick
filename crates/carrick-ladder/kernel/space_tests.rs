@@ -32,6 +32,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "what_a_space_refuses" => what_a_space_refuses(cx),
         "an_unmapped_page_is_gone_everywhere" => an_unmapped_page_is_gone_everywhere(cx),
         "a_mapping_is_cut_anywhere" => a_mapping_is_cut_anywhere(cx),
+        "every_cpu_cuts_one_space" => every_cpu_cuts_one_space(cx),
         "unmap_beside_a_copy" => unmap_beside_a_copy(cx),
         "a_mapping_takes_anothers_place" => a_mapping_takes_anothers_place(cx),
         "more_than_64_pages_go_in_turns" => more_than_64_pages_go_in_turns(cx),
@@ -687,6 +688,68 @@ pub fn a_mapping_is_cut_anywhere(cx: &mut Cx) {
         drop(space);
         cx.drain();
         cx.round_done();
+    }
+}
+/// One mapping, whose pages belong to the CPUs in turn. Each does what it likes with its own, all at the same time,
+/// and finds there what it left. So every change cuts what another CPU is just cutting too.
+pub fn every_cpu_cuts_one_space(cx: &mut Cx) {
+    const EACH: usize = 12;
+    let space = Active::shared(cx);
+    let (who, cpus) = (cx.cpu.0 as usize, cx.cpus as usize);
+    let all = range(va(1 << 21), EACH * cpus);
+    let place = |mine: usize| va(all.start.get() + ((mine * cpus + who) * PAGE) as u64);
+    for _ in 0..cx.rounds() {
+        if who == 0 {
+            map(cx, &space, Some(all.start), all.pages.0, WRITE).expect("room");
+        }
+        cx.meet();
+        // May it be written, and what was.
+        let mut want = [Some((true, 0)); EACH];
+        for step in 1..=60_u8 {
+            let mine = cx.below(EACH);
+            let here = range(place(mine), 1);
+            let writes = cx.below(2) == 0;
+            let rights = if writes { WRITE } else { READ };
+            match cx.below(3) {
+                0 => {
+                    unmap(cx, &space, here).expect("room");
+                    want[mine] = None
+                }
+                1 => {
+                    let at = map(cx, &space, Some(here.start), 1, rights);
+                    assert_eq!(at, Ok(here.start));
+                    want[mine] = Some((writes, 0))
+                }
+                _ => {
+                    let done = protect(cx, &space, here, Some(rights));
+                    assert_eq!(done.is_ok(), want[mine].is_some());
+                    want[mine] = want[mine].map(|(_, byte)| (writes, byte))
+                }
+            }
+            for (mine, want) in want.iter_mut().enumerate() {
+                let at = place(mine).get();
+                let mut was = [0];
+                let there = get(cx, &space, at, &mut was).is_ok().then_some(was[0]);
+                assert_eq!(
+                    there,
+                    want.map(|(_, byte)| byte),
+                    "a page after step {step}"
+                );
+                let wrote = put(cx, &space, at, &mut [step]).is_ok();
+                let may = want.is_some_and(|(writes, _)| writes);
+                assert_eq!(wrote, may, "a right after step {step}");
+                if wrote {
+                    *want = Some((true, step))
+                }
+            }
+        }
+        cx.meet();
+        if who == 0 {
+            unmap(cx, &space, all).expect("whole mappings")
+        }
+        cx.drain();
+        cx.meet();
+        cx.round_done()
     }
 }
 /// Set by the first CPU when it's done.
