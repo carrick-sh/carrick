@@ -12,6 +12,14 @@ carrick_wire::mistakes! {
     /// A stack that is prepared again goes on with whoever was there before.
     TheOldLifeGoesOn => ["carrick-ladder a_stack_lives_twice"
         says "somebody came back from the dead"];
+    /// A machine is over at the first halt, whatever the other CPUs still do.
+    TheFirstHaltEndsIt => ["carrick-ladder a_crash_after_a_halt_counts" says "passes, and should stop"];
+    /// One CPU says that all is well, and nobody looks at what the others said.
+    OneDoneIsEnough => ["carrick-ladder whatever_isnt_done_is_the_result"
+        says "one CPU hid what another said"];
+    /// A program never finds what the last one left in the CPU's registers.
+    EveryProgramStartsClean => ["carrick-ladder a_register_stays_until_the_kernel_loads_another"
+        says "is gone by itself"];
     /// A flush for this CPU only.
     FlushForgetsTheOthers => ["carrick-ladder a_stale_translation_is_used_until_the_flush"
         says "CPU 1 still has the old page"];

@@ -2,7 +2,7 @@
 use carrick_arch::*;
 use carrick_ladder::{
     alone::{alone, stops},
-    fake_cpu::{Fake, FakeCpu, FakePte, FakeRegs, FakeRoot, Setup, Step},
+    fake_cpu::{Fake, FakeCpu, FakeExtra, FakePte, FakeRegs, FakeRoot, Setup, Step},
     one_each::own_errands,
 };
 use carrick_mem::Sys;
@@ -628,6 +628,46 @@ fn a_program_may_come_back_for_nothing() {
     })
 }
 
+/// Each CPU has its own, and whoever runs there next finds what the last program left.
+#[test]
+fn a_register_stays_until_the_kernel_loads_another() {
+    alone("a_register_stays_until_the_kernel_loads_another", || {
+        let both = Barrier::new(2);
+        Fake::run(setup(2), |cpu, at, _| {
+            let mine = 7 + u64::from(cpu.0);
+            let (keeps, reads) = (va(0x1000), va(0x1000 + 2 * Step::LEN));
+            let program = frame(at);
+            let space = Space::new(at);
+            space.show(at, keeps, Entry::Page(program, RUN));
+            let steps = [Step::Keep(mine), Step::Call([1, 0, 0]), Step::Kept];
+            write_steps(program, &steps);
+            space.activate();
+            // It ends where there is no step any more, and a fault leaves the answer where it is.
+            let read = || {
+                let mut regs = FakeRegs::start(reads, va(0));
+                assert_eq!(enter(&mut regs), Trap::Fault(UserFault::Undefined));
+                regs.call[0]
+            };
+            assert_eq!(
+                read(),
+                FakeExtra::LEFT_OVER,
+                "what was there at the start is gone by itself"
+            );
+            let why = enter(&mut FakeRegs::start(keeps, va(0)));
+            assert_eq!(why, Trap::Syscall { imm: 0 });
+            both.wait();
+            assert_eq!(read(), mine, "what a program left is gone by itself");
+            let mut saved = FakeExtra::default();
+            FakeCpu::save_extra(&mut saved);
+            for (load, there) in [(FakeExtra::default(), 0), (saved, mine)] {
+                FakeCpu::load_extra(&load);
+                assert_eq!(read(), there)
+            }
+            FakeCpu::activate_kernel()
+        });
+    })
+}
+
 /// And looks at `pending` between any two of them.
 #[test]
 fn a_program_does_its_steps() {
@@ -684,7 +724,7 @@ fn a_program_does_its_steps() {
             FakeCpu::cpu().pending.swap(0, SeqCst);
 
             let load = 1 << 63;
-            for wrong in [[0; 3], [load, DATA, 1], [load + 4, 0, 0], [u64::MAX; 3]] {
+            for wrong in [[0; 3], [load, DATA, 1], [load + 6, 0, 0], [u64::MAX; 3]] {
                 assert_eq!(Step::read(wrong), None);
                 write_words(program, &[wrong]);
                 FakeCpu::publish_code(program);
@@ -692,7 +732,7 @@ fn a_program_does_its_steps() {
                 assert_eq!(enter(&mut regs), undefined);
                 assert_eq!(regs.pc, code.get())
             }
-            for step in steps {
+            for step in steps.into_iter().chain([Step::Keep(5), Step::Kept]) {
                 assert_eq!(Step::read(step.words()), Some(step))
             }
             FakeCpu::activate_kernel();

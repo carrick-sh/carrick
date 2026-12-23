@@ -50,6 +50,9 @@ const NOBODY: u32 = u32::MAX;
 
 /// Address space for a host thread. Each life leaves something there, because nothing ever returns.
 const ROOM: usize = 64 << 20;
+/// How many words a real CPU leaves at the end of a new thread's stack, for its first registers. That's arm64,
+/// which leaves more.
+const REGISTERS: usize = 12;
 /// A thread that starts must have so much left.
 const ENOUGH: usize = 2 << 20;
 
@@ -160,10 +163,22 @@ pub(super) fn prepare_stack(
     let number = (s.lowest().addr().get() - first) / (2 * KernelStack::LEN);
     let one = &machine().threads.0[number];
     let turns = one.turns.load(Relaxed);
+    let nobody = turns == 0 || turns % 2 == 1;
+    // As if a CPU had come. So from here on nobody else can, wherever the last thread was left.
+    let come = || {
+        let exchange = (turns | 1) + 1;
+        one.turns
+            .compare_exchange(turns, exchange, Relaxed, Relaxed)
+    };
     assert!(
-        turns == 0 || turns % 2 == 1,
+        nobody && come().is_ok(),
         "somebody is still on the stack that a new thread gets"
     );
+    // SAFETY: the end of the stack, which is the caller's.
+    unsafe {
+        let end = s.lowest().add(KernelStack::LEN).cast::<[u64; REGISTERS]>();
+        end.sub(1).write([!KernelStack::UNUSED; REGISTERS])
+    }
     one.host.get_or_init(|| {
         let run = move || {
             ME.set(Some(number));
@@ -183,16 +198,17 @@ pub(super) fn prepare_stack(
 
 impl FakeCpu {
     /// Starts a machine as the loader and a CPU leaf do. Every CPU calls `main` at once, on a host thread of
-    /// its own, and the record is in RAM with everything that it names. Returns when the first CPU halts.
-    /// The others aren't stopped, so whoever looks at what they did waits for them first.
+    /// its own, and the record is in RAM with everything that it names.
+    ///
+    /// Returns when at least one CPU has halted, and each of the others has too, or sleeps and has nothing left
+    /// to do. So a CPU that stops later isn't missed. **Whatever isn't `DONE` is the result,** whoever said it.
     pub fn boot(
         setup: Setup,
         main: fn(&'static BootRecord, CpuId) -> !,
     ) -> (HaltCode, &'static BootRecord) {
         let machine = Machine::new(&setup);
         let facts = HostFacts {
-            // `now` counts nanoseconds.
-            counter_hz: const { NonZeroU64::new(1_000_000_000).unwrap() },
+            counter_hz: const { NonZeroU64::new(FakeCpu::HZ).unwrap() },
             max_ram: setup.ram,
             images_base: Gpa(0),
             images_len: 0,
@@ -209,7 +225,10 @@ impl FakeCpu {
         let at = FakeCpu::window(Frame(at.record / PAGE as u64));
         // SAFETY: the loader wrote it to the start of a page, and nobody writes there again.
         let record: &'static BootRecord = unsafe { at.cast().as_ref() };
-        for id in (0..setup.cpus).map(CpuId) {
+        for one in &machine.cpus {
+            // On x86-64 a CPU looks once before it has been told anything.
+            one.head.pending.store(CpuHead::HOST, Relaxed);
+            let id = one.head.id;
             let run = move || {
                 HERE.set(Some(id));
                 main(record, id)
@@ -217,17 +236,29 @@ impl FakeCpu {
             let new = thread::Builder::new().name(format!("cpu {}", id.0));
             new.spawn(run).expect("a host thread for each CPU");
         }
-        let power = machine
-            .over
-            .wait_while(machine.power(), |power| power.halted.is_none());
-        let halted = power.expect("a panic ends the process").halted;
-        (halted.expect("we have just waited for it"), record)
+        machine.wait_until_over();
+        let codes = machine.power();
+        let mut codes = codes.halted.iter().map(|(_, code)| *code);
+        let done = |code: &HaltCode| *code == HaltCode::DONE;
+        let code = if wrong!(OneDoneIsEnough) {
+            codes.find(done)
+        } else {
+            codes.find(|code| !done(code))
+        };
+        (code.unwrap_or(HaltCode::DONE), record)
     }
 }
 pub(super) fn halt(code: HaltCode) -> ! {
     let machine = machine();
-    machine.power().halted.get_or_insert(code);
-    machine.over.notify_one();
+    // Nobody is left who could hear it, so the machine doesn't wait for it.
+    FakeCpu::alarm(None);
+    let mut power = machine.power();
+    power.halted.push((here(), code));
+    // Under Miri, whoever waits for the end looks by itself.
+    if !cfg!(miri) {
+        machine.look_around(&power)
+    }
+    drop(power);
     loop {
         thread::park()
     }
