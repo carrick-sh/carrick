@@ -129,12 +129,18 @@ impl Program<'_, '_> {
         }
         runs
     }
-    /// None of its pages has got lost: it takes as many as a new one.
+    /// Nothing is in it, nobody has a turn, and none of its pages has got lost.
     fn is_whole(&mut self, [reading, writing]: &[File; 2]) {
         assert_eq!(self.drain_pipe(reading), [], "the pipe should be empty");
-        let all = self.write(writing, &vec![b'.'; FULL + PAGE], NEVER_WAITS);
-        assert_eq!(all, Bytes(FULL), "the pipe has lost a page");
-        assert_eq!(self.drain_pipe(reading), [(b'.', FULL)]);
+        let What::Writing(Writing(pipe)) = writing.what() else {
+            panic!("not a writing end")
+        };
+        let (left, turn) = pipe
+            .filled
+            .with(self.at, |filled, _| (filled.pages.len, filled.reading));
+        assert_eq!((left, turn), (0, false), "the pipe isn't at rest");
+        let free = pipe.free.with(self.at, |free, _| free.pages.0);
+        assert_eq!(free, PAGES, "the pipe has lost a page");
     }
     fn is_whole_after_reading(&mut self, reading: &File, writing: &File) {
         self.drain_pipe(reading);
@@ -804,7 +810,7 @@ fn three_write(writes: impl Fn(&mut Program, &File) + Sync, look: impl Fn(Vec<u8
             program.drain();
             let (mut all, mut dice) = (vec![], Dice(9));
             loop {
-                let most = 1 + dice.below(3 * PAGE);
+                let most = 1 + dice.below(if cfg!(miri) { 200 } else { 3 * PAGE });
                 let some = program.read(&reading, most, WAITS).unwrap();
                 // As at the end of a call. Until then its frames are nobody's.
                 program.drain();
@@ -833,7 +839,7 @@ fn small_writes_stay_whole() {
                 let mut dice = Dice(who.into());
                 for n in 0..EACH {
                     let len = 5 + match dice.below(3) {
-                        0 => dice.below(PAGE - 4),
+                        0 if !cfg!(miri) => dice.below(PAGE - 4),
                         _ => dice.below(100),
                     };
                     let mut line = vec![who; len];

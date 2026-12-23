@@ -104,7 +104,7 @@ carrick_wire::mistakes! {
     /// A writer runs into a hole, and the pages that it hasn't filled are nobody's.
     FaultKeepsThePages => ["carrick-guest-linux pipe::tests::a_copy_that_faults_loses_nothing" says "the pipe has lost a page"];
     /// A write into the last page fails, and the page still says that somebody writes there.
-    FaultLeavesThePageGrowing => ["carrick-guest-linux pipe::tests::a_copy_that_faults_loses_nothing" says "the pipe has lost a page"];
+    FaultLeavesThePageGrowing => ["carrick-guest-linux pipe::tests::a_copy_that_faults_loses_nothing" says "the pipe isn't at rest"];
     /// A write into the last page fails, and readers get what it should have written.
     HalfAWriteShows => ["carrick-guest-linux pipe::tests::a_copy_that_faults_loses_nothing" says "in the pipe after"];
     /// A reader has read all of a page, and frees it although a writer is copying into it.
