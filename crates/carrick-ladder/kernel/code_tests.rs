@@ -220,18 +220,19 @@ fn a_big_space_is_written_again(cx: &mut Cx) {
 }
 
 /// A program that waits until the byte at one address is the one in its register, and at once reads the byte at
-/// another. There is no barrier between the two, and the kernel has no part in it. Then it calls the kernel.
+/// another. There is no barrier between the two, and the kernel has no part in it. Then it calls the kernel. It counts
+/// how often it has looked at the first one.
 #[cfg(target_arch = "x86_64")]
 const READS_WHEN_TOLD: [u64; 3] = [
-    0x050f_078a_fc75_0638, // l: cmp [rsi], al; jne l; mov al, [rdi]; syscall
-    0,
+    0x078a_fa75_0638_c2ff, // l: inc edx; cmp [rsi], al; jne l; mov al, [rdi]
+    0x050f,                // syscall
     0,
 ];
 #[cfg(target_arch = "aarch64")]
 const READS_WHEN_TOLD: [u64; 3] = [
-    0x6b00_007f_3940_0043, // l: ldrb w3, [x2]; cmp w3, w0
-    0x3940_0020_54ff_ffc1, // b.ne l; ldrb w0, [x1]
-    0xd400_0001,           // svc 0
+    0x3940_0043_9100_0484, // l: add x4, x4, 1; ldrb w3, [x2]
+    0x54ff_ffa1_6b00_007f, // cmp w3, w0; b.ne l
+    0xd400_0001_3940_0020, // ldrb w0, [x1]; svc 0
 ];
 /// The register that such a program compares, and later reads into.
 fn byte_of(regs: &mut <Cpu as Arch>::Regs) -> &mut u64 {
@@ -240,13 +241,24 @@ fn byte_of(regs: &mut <Cpu as Arch>::Regs) -> &mut u64 {
     #[cfg(target_arch = "aarch64")]
     return &mut regs.general[0];
 }
+/// How often it has looked.
+fn looks_of(regs: &<Cpu as Arch>::Regs) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    return regs.rdx;
+    #[cfg(target_arch = "aarch64")]
+    return regs.general[4];
+}
 /// One CPU maps a page, and another one's program touches it. That CPU may refuse although the page is there by now. Then
 /// the kernel changes nothing, and the program reads the page at its second try.
 ///
 /// Each round has it twice. First the refusal is out of date for certain: the page comes after it, and before the
 /// kernel looks. Then the program itself hears of the page, from the other CPU's plain write, and reads it with its
-/// very next instruction. An Arm CPU without FEAT_ETS2 may refuse that (DESIGN.md D7), and `out[0]` says how often it
-/// did.
+/// very next instruction. An Arm CPU may refuse that, and `out[0]` says how often it did. That says nothing about
+/// FEAT_ETS2 (DESIGN.md D7): a branch doesn't order the two reads, so a CPU that has it may look for the page too early
+/// as well. A program that must be sure reads the byte with `ldarb`.
+///
+/// The second case is one only if the program is waiting already when the byte comes. Otherwise the way into it is the
+/// barrier that shall be missing. `out[1]` says in how many rounds it had looked in vain before.
 fn a_page_mapped_just_now(cx: &mut Cx) {
     static REFUSED: Meeting = Meeting::new("a page comes when a CPU has just refused it");
     assert_eq!(cx.cpus, 2, "each has a part of its own");
@@ -285,10 +297,10 @@ fn a_page_mapped_just_now(cx: &mut Cx) {
         return;
     }
     let mut refused = REFUSED.stays(cx.rounds());
-    let mut late = 0;
+    let (mut late, mut waited) = (0, 0);
     for round in 1..=cx.rounds() {
         cx.meet();
-        let faults = reads_when_told(cx, &space, [code, at, told], word(round - 1), || {
+        let (faults, _) = reads_when_told(cx, &space, [code, at, told], word(round - 1), || {
             refused.stay();
             fence(Acquire)
         });
@@ -297,21 +309,24 @@ fn a_page_mapped_just_now(cx: &mut Cx) {
         cx.meet();
         assert_eq!(glances(at), None, "the page has gone");
         cx.meet();
-        late += reads_when_told(cx, &space, [code, at, told], word(round), || {});
+        let (faults, looks) = reads_when_told(cx, &space, [code, at, told], word(round), || {});
+        late += faults;
+        waited += u64::from(looks > 1);
         cx.shared.out[0].store(late, Relaxed);
+        cx.shared.out[1].store(waited, Relaxed);
         cx.meet();
         cx.round_done()
     }
 }
-/// Runs that program until it has read the page, and returns how often the CPU refused: never twice. `refused` comes
-/// before the kernel looks at a refusal. By then the page is there.
+/// Runs that program until it has read the page, and returns how often the CPU refused, never twice, and how often the
+/// program looked at the byte. `refused` comes before the kernel looks at a refusal. By then the page is there.
 fn reads_when_told(
     cx: &mut Cx,
     space: &Space,
     [code, at, told]: [UserVa; 3],
     word: u8,
     mut refused: impl FnMut(),
-) -> u64 {
+) -> (u64, u64) {
     let mut regs = regs(code, at, told.get());
     *byte_of(&mut regs) = u64::from(word);
     let mut faults = 0;
@@ -339,5 +354,5 @@ fn reads_when_told(
     }
     let read = *byte_of(&mut regs) as u8;
     assert_eq!(read, 0, "a new page is empty");
-    faults
+    (faults, looks_of(&regs))
 }
