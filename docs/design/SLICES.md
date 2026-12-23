@@ -1218,8 +1218,8 @@ struct Start { pc: UserVa, sp: UserVa }
 struct FirstStack<'a>;  impl FirstStack { fn len(&self) -> usize;  fn write<E>(&self, sp: UserVa, to: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E>; }
 ```
 
-- **The first stack is what real Linux gives a static program,** and a test compares the two on both CPUs: the arguments, the environment, and each entry of the auxiliary vector. `stack.rs` names the source of each part and what we leave out. `AT_HWCAP` comes when a program looks for it.
-- **`random` is an argument,** because so far nobody in the kernel hands out random bytes. 1.5b says where they come from.
+- **The first stack is what real Linux gives a static program,** and a test compares the two on both CPUs: the arguments, the environment, and each entry of the auxiliary vector. `stack.rs` names the source of each part. The test names each entry that we leave out, and fails if Linux has another. `AT_HWCAP` comes when a program looks for it.
+- **`random` is an argument,** because so far nobody in the kernel hands out random bytes. In 1.5b they come from one generator in the kernel: ChaCha20 (RFC 8439), seeded once from `BootRecord::seed`. A program never sees the seed itself, and two launches in one machine get different bytes. `getrandom` needs the same in slice 2, so it goes where both can use it.
 - **The stack is as high as it can be without meeting the program,** with 128 KiB below what is there at the start, and then a hole. A program may put its own parts at the very top, so the place isn't fixed.
 - **It can run only if the file says so** (`PT_GNU_STACK`).
 
