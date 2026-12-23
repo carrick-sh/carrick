@@ -66,22 +66,43 @@ impl Display for StallReport {
 }
 
 /// Should anybody have gone on, does the memory add up, and is any stack nearly full? The first thing that it
-/// finds is in the report.
+/// finds is in the report. What it can't see is in `core.md` 3.8.
 pub(crate) fn audit<S: Sys>(
     idle: &mut AllIdle<'_, S>,
     mut cpus: impl Iterator<Item = CpuId>,
 ) -> Result<(), Finding> {
     let kernel = idle.kernel;
+    // Nobody sleeps between taking a stack and giving it to a thread, or on the way back.
+    let mut have_one = 0;
     idle.each(&kernel.threads, |thread, idle| {
         let AllIdle { at, report, .. } = idle;
+        let has_stack = (kernel.has_stack)(thread.seat());
+        have_one += usize::from(has_stack);
         report.about(format_args!("thread {} waits for ", thread.id().0));
         // SAFETY: that's what an `AllIdle` says, and the run queue's lock has carried over what each CPU did.
         match unsafe { thread.word().check(at, report) } {
+            // It is new, or has been woken, and no CPU has it. One that has left its stack for good is only a record.
+            Waits::No if has_stack => {
+                report.about(format_args!("thread {}", thread.id().0));
+                Err(Finding("a thread could run, and nobody has queued it"))
+            }
             Waits::No | Waits::Rightly => Ok(()),
             Waits::Overlooked => Err(Finding("a thread sleeps that should have gone on")),
         }
     })?;
+    let out = S::memory().stacks.out(&mut idle.at());
+    if out != have_one {
+        let what = format_args!("{out} are out, and {have_one} threads have one");
+        idle.report.about(what);
+        return Err(Finding(
+            "STACK: the threads don't have the stacks that are out",
+        ));
+    }
     idle.each(&kernel.processes, |process, idle| {
+        if let Some(thread) = process.not_told(&mut idle.at()) {
+            idle.report.about(format_args!("thread {}", thread.0));
+            return Err(Finding("a process ends, and its thread hasn't heard of it"));
+        }
         idle.report.clear();
         process.role().audit(idle).inspect_err(|_| {
             let gap = if idle.report.is_empty() { "" } else { " " };

@@ -7,6 +7,7 @@ use carrick_kernel::{
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{FakeCpu, Setup},
+    meeting::Meeting,
 };
 use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, as_dyn};
 use carrick_sync::{Alerts, At, Current, Drain, Ended, Gate, ObjectL, State, Top, Until};
@@ -19,7 +20,7 @@ use std::{
         OnceLock,
         atomic::{
             AtomicBool, AtomicU32, AtomicU64,
-            Ordering::{AcqRel, Acquire, Relaxed, Release},
+            Ordering::{Acquire, Relaxed, Release},
         },
     },
     thread,
@@ -264,29 +265,26 @@ fn a_cpu_that_wakes_waits_for_the_one_that_looks() {
     static WAKES: AtomicU64 = AtomicU64::new(0);
     static LOOKING: AtomicBool = AtomicBool::new(false);
     static MET: AtomicU32 = AtomicU32::new(0);
-    fn sleep_together(at: &mut At<'_, Top>, me: &Current<'_, Machine>) {
-        meet();
-        if FakeCpu::cpu().id == CpuId(0) {
+    fn sleep_together(at: &mut At<'_, Top>, me: &Current<'_, Machine>, sets_the_time: bool) {
+        meet(at, me);
+        if sets_the_time {
             WAKES.store(FakeCpu::now().0 + SOON, Relaxed)
         }
-        meet();
+        meet(at, me);
         sleep_until(at, me, WAKES.load(Relaxed));
-        assert!(
-            !LOOKING.load(Acquire),
-            "a CPU has left, and another one looks at everything"
-        )
+        assert!(!LOOKING.load(Acquire), "{STAYS}")
     }
     let it = Test {
         first: |row| {
             let other = row.launch(0);
-            (0..ROUNDS).for_each(|_| sleep_together(row.at, row.me));
+            (0..ROUNDS).for_each(|_| sleep_together(row.at, row.me, true));
             row.end_of(&other);
             let met = MET.load(Relaxed);
             println!("both alarms rang during the check {met} times of {ROUNDS}");
             assert!(met > ROUNDS / 2, "they met only {met} times");
         },
         program: |cx, _| {
-            (0..ROUNDS).for_each(|_| sleep_together(&mut cx.at, &cx.me));
+            (0..ROUNDS).for_each(|_| sleep_together(&mut cx.at, &cx.me, false));
             StartError::BadProgram
         },
         audit: || {
@@ -303,11 +301,93 @@ fn a_cpu_that_wakes_waits_for_the_one_that_looks() {
     };
     runs("a_cpu_that_wakes_waits_for_the_one_that_looks", it)
 }
+const STAYS: &str = "a CPU has left, and another one looks at everything";
+
+/// One CPU's alarm rings, and just then the other one goes to sleep, as the last. The first has woken, but hasn't
+/// said so. It may have seen that nobody looks at anything yet. So it has to look again when it says so.
+#[test]
+fn a_cpu_wakes_just_as_the_last_one_goes_to_sleep() {
+    /// So often the check has begun while the other CPU was between waking and saying so.
+    const ENOUGH: u32 = if cfg!(miri) { 0 } else { 20 };
+    /// At least. Half of them are for a CPU that takes long to say so.
+    const ROUNDS: u32 = if cfg!(miri) { 4 } else { 200 };
+    const SOON: u64 = if cfg!(miri) { 2_000_000 } else { 2_400 };
+    static MET: AtomicU32 = AtomicU32::new(0);
+    /// Which CPU the program sleeps on, and until when.
+    static SLEEPS_ON: AtomicU32 = AtomicU32::new(0);
+    static WAKES: AtomicU64 = AtomicU64::new(0);
+    static LOOKING: AtomicBool = AtomicBool::new(false);
+    static ENOUGH_SEEN: AtomicBool = AtomicBool::new(false);
+    fn has_woken() -> bool {
+        FakeCpu::now().0 >= WAKES.load(Relaxed) && !FakeCpu::sleeps(CpuId(SLEEPS_ON.load(Relaxed)))
+    }
+    let it = Test {
+        first: |row| {
+            let other = row.launch(0);
+            let mut round = 0;
+            while MET.load(Relaxed) < ENOUGH || round < ROUNDS {
+                meet(row.at, row.me);
+                meet(row.at, row.me);
+                // By turns, as soon as the other CPU has woken, and at any moment up to 0.2 ms after its alarm.
+                let sleeps_at =
+                    WAKES.load(Relaxed) + u64::from(round / 2 % 100) * FakeCpu::HZ / 500_000;
+                while if round % 2 == 0 {
+                    !has_woken()
+                } else {
+                    FakeCpu::now().0 < sleeps_at
+                } {
+                    thread::yield_now()
+                }
+                let got = token().wait(row.at, row.me, 1, Until::default());
+                got.expect("nobody kills it");
+                round += 1
+            }
+            ENOUGH_SEEN.store(true, Relaxed);
+            meet(row.at, row.me);
+            row.end_of(&other);
+            println!(
+                "a check began {} times of {round} just as a CPU woke",
+                MET.load(Relaxed)
+            );
+        },
+        program: |cx, _| {
+            loop {
+                meet(&mut cx.at, &cx.me);
+                if ENOUGH_SEEN.load(Relaxed) {
+                    return StartError::BadProgram;
+                }
+                SLEEPS_ON.store(FakeCpu::cpu().id.0, Relaxed);
+                WAKES.store(FakeCpu::now().0 + SOON, Relaxed);
+                meet(&mut cx.at, &cx.me);
+                sleep_until(&mut cx.at, &cx.me, WAKES.load(Relaxed));
+                assert!(!LOOKING.load(Acquire), "{STAYS}");
+                let got = token().wait(&mut cx.at, &cx.me, 0, Until::default());
+                got.expect("nobody kills it")
+            }
+        },
+        audit: || {
+            if has_woken() {
+                LOOKING.store(true, Release);
+                MET.fetch_add(1, Relaxed);
+                // Long enough for the other CPU to go on.
+                let ends = FakeCpu::now().0 + FakeCpu::HZ / 2_000;
+                while FakeCpu::now().0 < ends {
+                    thread::yield_now()
+                }
+                LOOKING.store(false, Release)
+            }
+        },
+    };
+    runs("a_cpu_wakes_just_as_the_last_one_goes_to_sleep", it)
+}
+
 /// A thread kills a program that is just about to end by itself. Whoever comes first, it ends once, and `quiet`
 /// sees that nothing is left of it.
+///
+/// By turns, the kill comes first, then the program's own end, and then nobody knows.
 #[test]
 fn a_kill_meets_a_programs_own_end() {
-    const ROUNDS: u32 = if cfg!(miri) { 6 } else { 2_000 };
+    const ROUNDS: u32 = if cfg!(miri) { 6 } else { 3_000 };
     const KILLED: End = End {
         how: How::Killed,
         code: 0,
@@ -316,39 +396,54 @@ fn a_kill_meets_a_programs_own_end() {
         how: How::OutOfMemory,
         code: 0,
     };
+    /// Which round the program is in, and up to which one it has been killed.
+    static ROUND: AtomicU32 = AtomicU32::new(0);
+    static KILLED_IN: AtomicU32 = AtomicU32::new(0);
     /// Each side is late by turns, by less and less.
     static LATE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
-    fn come(who: usize) {
-        meet();
+    fn late(who: usize) {
         (0..LATE[who].load(Relaxed)).for_each(|_| spin_loop())
     }
     let it = Test {
         first: |row| {
             let mut ends = [0, 0];
-            for n in 0..ROUNDS {
-                let late = (ROUNDS - n) * 3_000 / ROUNDS;
-                LATE[n as usize % 2].store(late, Relaxed);
+            for n in 1..=ROUNDS {
+                ROUND.store(n, Relaxed);
+                let less = (ROUNDS - n) * 3_000 / ROUNDS;
+                LATE[n as usize % 2].store(less, Relaxed);
                 LATE[1 - n as usize % 2].store(0, Relaxed);
                 let process = row.launch(0);
-                come(0);
-                process.end(row.at, Kill::Asked);
-                let end = row.end_of(&process);
-                match end {
-                    KILLED => ends[0] += 1,
-                    ITS_OWN => ends[1] += 1,
-                    _ => panic!("nobody ends it like that: {end:?}"),
+                if n % 3 == 1 {
+                    assert_eq!(row.end_of(&process), ITS_OWN)
+                } else {
+                    meet(row.at, row.me);
+                    late(0)
                 }
                 process.end(row.at, Kill::Asked);
-                assert_eq!(row.end_of(&process), end, "it has ended twice");
+                KILLED_IN.store(n, Release);
+                let end = row.end_of(&process);
+                match n % 3 {
+                    0 => assert_eq!(end, KILLED, "the first one to end it hasn't won"),
+                    1 => assert_eq!(end, ITS_OWN, "it has ended twice"),
+                    _ if end == KILLED => ends[0] += 1,
+                    _ if end == ITS_OWN => ends[1] += 1,
+                    _ => panic!("nobody ends it like that: {end:?}"),
+                }
             }
             println!(
-                "the kill came first {} times, and last {}",
+                "when nobody knew, the kill came first {} times, and last {}",
                 ends[0], ends[1]
             );
-            assert!(!ends.contains(&0), "one of them is always first: {ends:?}")
         },
-        program: |_, _| {
-            come(1);
+        program: |cx, _| {
+            let n = ROUND.load(Relaxed);
+            if n % 3 != 1 {
+                meet(&mut cx.at, &cx.me);
+                late(1)
+            }
+            while n % 3 == 0 && KILLED_IN.load(Acquire) != n {
+                thread::yield_now()
+            }
             StartError::NoMemory
         },
         audit: || {},
@@ -356,12 +451,20 @@ fn a_kill_meets_a_programs_own_end() {
     runs("a_kill_meets_a_programs_own_end", it)
 }
 
-/// Both threads are here, so each has a CPU.
-fn meet() {
-    static ARRIVED: AtomicU32 = AtomicU32::new(0);
-    let all = (ARRIVED.fetch_add(1, AcqRel) / 2 + 1) * 2;
-    while ARRIVED.load(Acquire) < all {
-        spin_loop();
-        thread::yield_now()
+/// Returns when both threads are here, so each has a CPU.
+fn meet(at: &mut At<'_, Top>, me: &Current<'_, Machine>) {
+    static HERE: Meeting = Meeting::new();
+    /// 0.1 ms.
+    const MOMENT: u64 = FakeCpu::HZ / 10_000;
+    loop {
+        let leaves = FakeCpu::now().0 + MOMENT;
+        let stays = || {
+            thread::yield_now();
+            FakeCpu::now().0 < leaves
+        };
+        if HERE.come(2, stays) {
+            return;
+        }
+        sleep_until(at, me, FakeCpu::now().0 + MOMENT)
     }
 }

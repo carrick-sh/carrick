@@ -98,10 +98,12 @@ pub struct Kernel<S: Sys> {
     pub(crate) channels: Pool<Channel<S>>,
     pub(crate) requests: &'static Requests<S>,
     last: Locked<LastId, ObjectL, S>,
-    /// These two are the scheduler's. A personality doesn't know which machine it runs on, and it launches
+    /// These three are the scheduler's. A personality doesn't know which machine it runs on, and it launches
     /// programs too.
     seat: fn() -> S::Seat,
     start: fn(&mut At<'_, Drain>, Ref<Thread<S>>, KernelStack),
+    /// For the idle check.
+    pub(crate) has_stack: fn(&S::Seat) -> bool,
 }
 struct LastId(u64);
 impl Law for LastId {
@@ -122,6 +124,7 @@ impl<A: Arch> Kernel<Real<A>> {
             last: Locked::new(LastId(0)),
             seat: Seat::new,
             start: start::<A>,
+            has_stack: Seat::has_stack,
         };
         Real::<A>::memory().keep(at, kernel)
     }

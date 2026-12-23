@@ -34,6 +34,10 @@ impl<S: Sys> Stacks<S> {
             }),
         }
     }
+    /// How many somebody has.
+    pub fn out(&self, at: &mut At<'_, Drain>) -> usize {
+        self.free.with(at, |free, _| free.out)
+    }
     /// Each is spare or somebody has it, and no thread has ever used more than [`MOST`] of its stack. That goes
     /// for those in use too: what it reads is far below where a thread may be.
     ///

@@ -12,14 +12,17 @@ carrick_wire::mistakes! {
     /// A thread that ends keeps its stack.
     StackNotGivenBack => [
         "carrick-ladder nothing_is_left_after_a_program"
-            says "kernel stacks never came back",
+            says "STACK: the threads don't have the stacks that are out",
         "carrick-ladder a_thread_is_whole_on_the_next_cpu"
-            says "kernel stacks never came back"];
+            says "STACK: the threads don't have the stacks that are out"];
     /// An idle CPU sleeps, and doesn't know that somebody waits for a time.
     IdleForgetsTheAlarm => ["carrick-ladder a_wait_ends_in_time_on_an_idle_cpu"
         says "every thread sleeps, and the row isn't over"];
     /// An idle CPU's alarm is set, and somebody there waits for an earlier time.
     KeepsTheLaterAlarm => ["carrick-ladder an_earlier_time_moves_the_alarm"
+        says "TIME: a CPU goes to sleep, and its alarm comes too late"];
+    /// The same, but the kernel thinks that it has moved the alarm. Only a clock shows that.
+    AnEarlierAlarmIsOnlyNoted => ["carrick-ladder an_earlier_time_moves_the_alarm"
         says "an earlier time waited for the later alarm"];
     /// The clock has let an object go, and the CPU sleeps before it has told it.
     IdleSleepsOnErrands => ["carrick-ladder a_wait_ends_in_time_on_an_idle_cpu"
@@ -28,7 +31,10 @@ carrick_wire::mistakes! {
     IdleKeepsItsSpace => ["carrick-ladder an_idle_cpu_keeps_no_space" says "never came back"];
     /// There is no memory for a thread, and the stack that was for it is lost.
     LaunchLosesItsStack => ["carrick-ladder a_launch_without_memory"
-        says "kernel stacks never came back"];
+        says "STACK: the threads don't have the stacks that are out"];
+    /// A thread is made, and never comes into the run queue.
+    NewThreadIsntQueued => ["carrick-ladder a_thread_is_whole_on_the_next_cpu"
+        says "a thread could run, and nobody has queued it"];
     /// What a thread's role has dropped is still there when its process's role ends.
     ThreadsErrandsWait => ["carrick-ladder a_process_ends_in_order" says "left: 1324"];
     /// A process is over, and its space isn't.
@@ -70,7 +76,7 @@ carrick_wire::mistakes! {
         says "whoever is to end it still sleeps"];
     /// A process is killed, and its thread never hears of it.
     KillTellsNobody => ["carrick-ladder a_kill_ends_a_program"
-        says "every thread sleeps, and the row isn't over"];
+        says "a process ends, and its thread hasn't heard of it"];
     /// A thread is told something while its program computes, and nobody interrupts its CPU.
     NudgeWakesNobody => ["carrick-ladder a_kill_ends_a_program"
         says "a program computes that should have ended"];
@@ -84,8 +90,11 @@ carrick_wire::mistakes! {
     EarlierTimeEndsTheTries => ["carrick-ladder a_call_sets_a_time"
         says "whoever has set a time doesn't try for a lock"];
     /// Two want to end a process, and the second one says how it has ended.
-    TheSecondEndWins => ["carrick-ladder the_first_to_end_a_process_wins"
-        says "the first one to end it hasn't won"];
+    TheSecondEndWins => [
+        "carrick-ladder the_first_to_end_a_process_wins"
+            says "the first one to end it hasn't won",
+        "carrick-ladder a_kill_meets_a_programs_own_end"
+            says "the first one to end it hasn't won"];
     /// A thread sees to an alert, and is killed meanwhile. Then it goes back to its program.
     EntersWithoutLookingAgain => ["carrick-ladder an_alert_reaches_a_program"
         says "a killed program goes on"];
@@ -105,11 +114,24 @@ carrick_wire::mistakes! {
             says "a CPU goes on while another one looks at everything",
         "carrick-ladder a_cpu_that_wakes_waits_for_the_one_that_looks"
             says "a CPU goes on while another one looks at everything"];
+    /// A CPU that wakes sees to its alarm first, and only then asks whether another one is looking at everything.
+    WorksBeforeItAsks => ["carrick-ladder a_cpu_that_wakes_waits_for_the_one_that_looks"
+        says "a CPU goes on while another one looks at everything"];
+    /// A CPU that wakes looks for a check before it has the lock, and not again once it has it. One may have begun
+    /// in between.
+    LooksOnlyWithoutTheLock => ["carrick-ladder a_cpu_wakes_just_as_the_last_one_goes_to_sleep"
+        says "a CPU goes on while another one looks at everything"];
     /// An idle CPU sleeps, and doesn't know that the host owes it a reply. So the machine looks over.
     IdleForgetsTheHost => ["carrick-ladder the_first_line" says "SLOT: the machine is over"];
     /// A job doesn't wait until the host has its program's output. So the embedder hears that the program has
     /// ended, and may ask for its output too early.
     ReportBeforeTheBytes => ["carrick-ladder the_first_line" says "the program's output"];
+    /// A job has reported that its program runs, and doesn't wait until it ends.
+    JobForgetsItsNextStep => ["carrick-ladder the_first_line"
+        says "a job went before the host knew how its program ended"];
+    /// A stream sends the first bytes, and nobody waits for the next ones.
+    StreamSendsOnce => ["carrick-ladder a_full_stream_makes_the_writer_wait"
+        says "nobody sends what a stream may have"];
     /// A launch fails, and the host hears of that before it hears of the program's streams.
     FailsBeforeTheOpens => ["carrick-ladder many_programs_that_never_run" says ", which nobody offers"];
     /// Each way out of the kernel rings for the host, whether there is anything for it or not.

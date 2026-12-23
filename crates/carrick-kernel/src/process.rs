@@ -76,6 +76,14 @@ impl<S: Sys> Process<S> {
     pub(crate) fn role(&self) -> &dyn ProcessRole<S> {
         &*self.role
     }
+    /// For the idle check: a thread that doesn't know that its process ends.
+    pub(crate) fn not_told(&self, at: &mut At<'_, Drain>) -> Option<ThreadId> {
+        self.members.with(at, |members, _| {
+            let ends = matches!(members.phase, Phase::Ending(_));
+            let thread = members.thread.as_ref().filter(|_| ends)?;
+            thread.word().alive().is_ok().then(|| thread.id())
+        })
+    }
     pub(crate) fn current_space(&self, at: &mut At<'_, Top>) -> Ref<Space<S>> {
         let space = self.space.with(at, |space, _| space.0.clone());
         must(space, "a process whose thread runs has a space")
