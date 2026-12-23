@@ -113,6 +113,7 @@ DOOR says that an unwritten *call* answers ENOSYS and is counted. In this slice 
 | `kills` | a deadly signal to a child that computes, reads, waits, has ended, or has blocked it. The same to process 1 | new |
 | `init` | process 1 ends while its children run | new |
 | `thousand` | 1,000 children alive at once, each blocked in a `read` | D7 |
+| `pages`, `sleepers` | how a pipe keeps its bytes, and what others see of a writer that sleeps | 2.5, for #4662 |
 | `storm`, `forks`, `pingpong` | the demonstration, and two timed programs | D7 |
 
 - **Where the programs are kept.** The 36 use Rust's standard library and are about 440 KB each. *I'd commit one compressed archive for each CPU.* They all contain the same library, so it should shrink well *(inferred)*. Every machine then runs the same bytes, and a test on Linux builds them again and compares, as for `hello`.
@@ -502,26 +503,52 @@ impl<S: Sys> Files<S> {
 
 *Files:* `carrick-guest-linux/src/pipe.rs`.
 
-```rust
-/// 64 KiB in single frames, which come when they are needed.
-struct Flow<S: Sys> { frames: [Option<Counted<S>>; 16], read: u64, written: u64, readers_gone: bool, writers_gone: bool,
-                      copying_in: bool, copying_out: bool, room: Pages }
-enum Want { Bytes, Room { at_once: usize } }               // all of a write up to 4,096 bytes at once (pipe(7), PIPE_BUF)
-pub(crate) struct ReadEnd<S: Sys>(Ref<Pipe<S>>);           // `Pooled::last` tells the other side, as `Stream` does
-pub(crate) struct WriteEnd<S: Sys>(Ref<Pipe<S>>);
-```
+**The first plan had one ring of 64 KiB, and a writer had its turn before it waited for room.** Linux does otherwise, and a program can see that. So #4662's question went to real Linux first.
 
-- **Bytes leave the pipe only after they have been copied out.** So a page that has to be repaired, or a kill in the middle, loses none. It is the pattern of T6's `Outgoing` *(code)*, in both directions.
-- **Nobody holds a spinlock while bytes move.** `copying_in` and `copying_out` keep others out, and every way out clears them.
-- **A writer has its turn before it waits for room,** as in a stream (`Stream::turn`, #4623). A gate lets anyone go who finds what they want. So short writes could go past one of 4,096 bytes for ever. *One thing differs, seen on Linux 7.0:* a write of 5 bytes goes past one of 4,096 that sleeps, if the pipe's last page has room for them. With a turn it waits until somebody reads.
-- **A write of up to 4,096 bytes goes in whole or not at all,** also if it runs into a hole: EFAULT, and nothing is in the pipe *(seen on Linux 7.0, also if the pipe wasn't empty)*. With `O_NONBLOCK` it is EAGAIN if there isn't room for all of it, or if somebody else has the turn: `Gate::try_now`, and never a turn without room.
-- **A pipe that nobody reads** answers EPIPE. The signal that goes with it comes with 2.7.
-- **`pipe2` needs two numbers before it can fail or succeed:** with one free, it says EMFILE and that one stays free, and with a bad address both are free again. To undo it with `close` is right only while the program has one thread. #4653 is for a number that is reserved first.
-- `O_NONBLOCK`, `F_GETPIPE_SZ` and `F_SETPIPE_SZ` as in pipe(7).
+**What pipe(7) promises** (man-pages 6.9.1): "POSIX.1 says that writes of less than `PIPE_BUF` bytes must be atomic: the output data is written to the pipe as a contiguous sequence. Writes of more than `PIPE_BUF` bytes may be nonatomic: the kernel may interleave the data with data written by other processes." And with `O_NONBLOCK` off, a short write "may block if there is not room for *n* bytes to be written immediately". It doesn't say what room is, nor who goes first.
 
-*Tests:* `small_writes_stay_whole`, `a_large_write_waits_for_its_reader`, `the_end_comes_after_the_bytes`, `the_last_writer_goes_as_the_reader_falls_asleep`, `a_reader_killed_in_the_middle`, `a_copy_that_faults_loses_nothing`, `an_empty_pipe_keeps_no_frames`. *Planted:* `BytesGoBeforeTheCopy`, `SmallWritesSplit`, `HangUpTellsNobody`, `KilledReaderKeepsItsPlace`, `EndBeforeTheBytes`.
+**What Linux does.** I asked 7.0.14 on x86-64. Two programs of the ladder ask again, on GitHub's Linux and on both CPUs: `pages` is one process that never waits, and `sleepers` has writers that do.
 
-*Yardstick:* `bigread`, `dupclosestdin`, `pipeszcrossend`, `ppid`, `pidnsroot`, `forksnapshot`, `forkaltstack`, `forkfpregs` (arm64), and our `pipes`. *Exact:* a byte there and back is 2 wakes and no request.
+| Question | Answer | Program |
+|---|---|---|
+| How much fits? | 16 pages, and not 65,536 bytes. 16 writes of 3,000 fill it. After a read of 4,095 there is still no room for one byte | `pages` |
+| When does `poll` call it writable? | When a whole page is free. A last page with room for some more isn't enough | `pages` |
+| May a short write pass a long one that sleeps? | Yes, if it fits into the last page. If not, it sleeps too. So a program whose only reader writes first goes on in the first case, and sleeps for ever in the second | `sleepers` |
+| What do others see of a writer that sleeps in the middle? | The pages that it has written. A new writer may come in between, a page at a time | `sleepers` |
+| And if it's killed there? | What it has written stays, and the next writer goes on | `sleepers` |
+| How do long writers mix? | In whole pages | `sleepers` |
+| Where does a write of 5,000 split? | 904 bytes go into the last page if they fit there, and then come whole pages. If they don't fit, the pages count from the buffer's start | `pages` |
+| What does a copy leave behind that runs into a hole? | Each piece of a page goes in whole or not at all, and comes out so. With 4,999 good bytes of 5,000 that is 4,096, or 904 behind 10 others, and with 903 it is EFAULT and nothing | `pages` |
+| Who goes first among sleepers? | Whoever has slept longest, one for each page that is read | by hand only |
+| A page comes free. Does the sleeper get it, or somebody who comes before that one is awake? | Whoever is first. The reader itself, writing at once, got it 300 times of 300 | by hand only |
+| And a stopped writer? | It holds up nobody, neither before nor in the middle of its write | by hand only |
+
+**So a pipe is 16 pages, and nobody has a turn while it sleeps:**
+
+- **A short write goes into the last page if it fits there,** whoever else waits. That is Linux's order, and the first answer to #4662. It can't starve a longer write, because less than a page ever goes past.
+- **All else needs a free page.** Whoever frees one gives it to whoever has slept longest, in the same lock hold. A page that somebody has been given isn't free for `poll`, nor for a write with `O_NONBLOCK`.
+- **Two gates, both first come first served:** one for bytes and one for free pages. So a lock hold wakes at most one writer for each page that it frees, and never looks at all who wait. News for everybody goes from one to the next.
+- **A long write fills its pages before anybody sees them,** and puts them into the pipe one by one. So writers don't wait for each other's copies, and each one's bytes stay in its order.
+- **A write into the last page has a turn,** only while it copies. The page says meanwhile that it grows. A reader that has read all of it leaves it there, and sees none of the new bytes before they have all come. If the copy fails, none ever come. Pages that others write in the meantime go before one that is empty and grows, because their writes are over first.
+- **Bytes leave the pipe only after they have been copied out.** So a page that has to be repaired, or a kill in the middle, loses none.
+- **A pipe that nobody reads** answers EPIPE before anybody looks at the bytes. The signal that goes with it comes with 2.7. That one also has to come when the answer is a count: a writer in the middle hears how much it has written.
+- **No memory for a page of the pipe** is ENOMEM, or a count if something has gone in already.
+
+**Nothing that a writer has been given gets lost.** From the grant on there is no way out of `write` that doesn't give back the pages it hasn't filled: not a kill, nor a fault, nor the end of memory. If it's killed before the grant, the page goes to the next one.
+
+**Where that differs from Linux, and why no program hangs by it that couldn't hang there.** On Linux a newcomer can take the free page before the sleeper is awake. Here it can't. What the newcomer sees here is what it sees on Linux if the sleeper wakes up at once: a full pipe. A program that needs the page for itself depends on being faster than another CPU, and on Linux it sleeps for ever too if it isn't. I tried that as well: once the sleeper has had time to fill the page, the reader's own write finds no room *(record: `sleepers`, "now a write would wait")*. That holds as long as the sleeper does wake up. So:
+
+- **For slice 5: a writer that is stopped must give back a page that it has been given and hasn't filled,** as when it's killed. Otherwise a stopped program holds up others, which it doesn't do on Linux. That is the rest of #4662.
+
+**One more thing differs.** While one reader copies, another one with `O_NONBLOCK` hears EAGAIN, although bytes may be left behind those. `poll` still says that there are some, so a program that asks again gets them. Before `epoll` tells of changes only, this has to be looked at again.
+
+- **`pipe2` needs two numbers before it can fail or succeed:** the flags come first (EINVAL), then the numbers (EMFILE), then the place (EFAULT). With one free, that one stays free, and with a bad address both are free again *(record: `pages`)*. To undo it with `close` is right only while the program has one thread. #4653 is for a number that is reserved first.
+- `F_GETPIPE_SZ` and `F_SETPIPE_SZ` as in pipe(7) *(record: `pages`)*. They come with the calls. Until then every pipe has 16 pages.
+- `O_DIRECT` is an unwritten case.
+
+*Tests:* `it_holds_pages_and_not_bytes`, `a_short_write_goes_in_whole_or_not_at_all`, `a_copy_that_faults_loses_nothing`, `the_end_comes_after_the_bytes`, `an_empty_pipe_keeps_no_frames`, `no_memory_for_a_page`. Where CPUs meet: `a_short_write_goes_past_a_sleeper`, `a_page_that_is_promised_isnt_free`, `a_writer_killed_with_a_page_loses_none`, `a_page_goes_to_the_next_one_alive`, `a_reader_beside_a_page_that_grows`, `a_reader_killed_in_the_middle`, `the_last_writer_goes_as_the_readers_fall_asleep`, `the_last_reader_goes_as_the_writers_fall_asleep`, `small_writes_stay_whole`, `long_writes_mix_in_whole_pages`. *Planted:* `SmallWritesSplit`, `NobodyGoesPast`, `APromisedPageIsFree`, `KilledWriterKeepsThePages`, `FaultKeepsThePages`, `FaultLeavesThePageGrowing`, `HalfAWriteShows`, `ReaderFreesAPageThatGrows`, `BytesGoBeforeTheCopy`, `KilledReaderKeepsItsTurn`, `EndBeforeTheBytes`, `HangUpTellsNoReader`, `HangUpTellsNoWriter`.
+
+*Yardstick:* `bigread`, `dupclosestdin`, `pipeszcrossend`, `ppid`, `pidnsroot`, `forksnapshot`, `forkaltstack`, `forkfpregs` (arm64), and our `pipes`, `pages` and `sleepers`. *Exact:* a byte there and back is 2 wakes and no request.
 
 *Done when* they pass, and the count holds a million times.
 
