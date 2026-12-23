@@ -67,6 +67,19 @@ mod linux {
         sample_err: String,
     }
 
+    #[derive(Clone, Debug, Default, Deserialize)]
+    struct ProbeNote {
+        #[serde(default)]
+        slice: Option<String>,
+        #[serde(default)]
+        action: Option<String>,
+        #[serde(default)]
+        needs: Vec<String>,
+        #[serde(default)]
+        category: Option<String>,
+        note: String,
+    }
+
     #[derive(Clone, Debug, Serialize, Deserialize)]
     struct ProbeRow {
         name: String,
@@ -83,6 +96,10 @@ mod linux {
         needs: Vec<String>,
         action: String,
         reason: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        category: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        note: String,
         arm_only: bool,
         has_arm_code: bool,
         lines: usize,
@@ -152,12 +169,14 @@ mod linux {
     struct Args {
         probes_dir: PathBuf,
         data_path: PathBuf,
+        notes_path: PathBuf,
         markdown_path: PathBuf,
         target: String,
         dynamic_target: String,
         only: Option<BTreeSet<String>>,
         runs: usize,
         render_only: bool,
+        reapply_notes: bool,
     }
 
     fn default_targets() -> (&'static str, &'static str) {
@@ -172,18 +191,21 @@ mod linux {
         let (def_target, def_dyn) = default_targets();
         let mut probes_dir = PathBuf::from("conformance-probes");
         let mut data_path = PathBuf::from("crates/carrick-ladder/native/linux-tests.json");
+        let mut notes_path = PathBuf::from("crates/carrick-ladder/native/linux-tests-notes.json");
         let mut markdown_path = PathBuf::from("docs/design/linux-tests.md");
         let mut target = def_target.to_owned();
         let mut dynamic_target = def_dyn.to_owned();
         let mut only = None;
         let mut runs = 20usize;
         let mut render_only = false;
+        let mut reapply_notes = false;
 
         let mut it = env::args().skip(1);
         while let Some(arg) = it.next() {
             match arg.as_str() {
                 "--probes" => probes_dir = PathBuf::from(it.next().expect("--probes value")),
                 "--data" => data_path = PathBuf::from(it.next().expect("--data value")),
+                "--notes" => notes_path = PathBuf::from(it.next().expect("--notes value")),
                 "--markdown" => markdown_path = PathBuf::from(it.next().expect("--markdown value")),
                 "--target" => target = it.next().expect("--target value"),
                 "--dynamic-target" => dynamic_target = it.next().expect("--dynamic-target value"),
@@ -199,26 +221,116 @@ mod linux {
                         .expect("usize runs")
                 }
                 "--render-only" => render_only = true,
+                "--reapply-notes" => reapply_notes = true,
                 other => panic!("unknown arg: {other}"),
             }
         }
         Args {
             probes_dir,
             data_path,
+            notes_path,
             markdown_path,
             target,
             dynamic_target,
             only,
             runs,
             render_only,
+            reapply_notes,
+        }
+    }
+
+    fn load_notes(path: &Path) -> BTreeMap<String, ProbeNote> {
+        let text = fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("read notes {}: {e}", path.display()));
+        serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("parse notes {}: {e}", path.display()))
+    }
+
+    fn apply_notes(rows: &mut [ProbeRow], notes: &BTreeMap<String, ProbeNote>, strict: bool) {
+        let mut seen = BTreeSet::new();
+        for row in rows.iter_mut() {
+            if row.slice == "1" {
+                row.slice = "2".to_owned();
+                if row.slice_reasons.is_empty() {
+                    row.slice_reasons
+                        .push("2: startup calls (DESIGN.md §7)".to_owned());
+                }
+            }
+            if let Some(n) = notes.get(&row.name) {
+                seen.insert(row.name.as_str());
+                if let Some(sl) = &n.slice {
+                    row.slice = sl.clone();
+                }
+                if let Some(act) = &n.action {
+                    row.action = act.clone();
+                }
+                for need in &n.needs {
+                    if !row.needs.contains(need) {
+                        row.needs.push(need.clone());
+                    }
+                }
+                if let Some(cat) = &n.category {
+                    row.category = cat.clone();
+                }
+                row.note = n.note.clone();
+            }
+        }
+        if strict {
+            let unknown: Vec<&str> = notes
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !seen.contains(k))
+                .collect();
+            assert!(
+                unknown.is_empty(),
+                "linux-tests-notes.json names unknown probes: {unknown:?}"
+            );
+            let slice1: Vec<&str> = rows
+                .iter()
+                .filter(|r| r.slice == "1")
+                .map(|r| r.name.as_str())
+                .collect();
+            assert!(
+                slice1.is_empty(),
+                "no probe belongs in slice 1 (startup calls are slice 2): {slice1:?}"
+            );
+            let open: Vec<&str> = rows
+                .iter()
+                .filter(|r| r.slice == "check by hand")
+                .map(|r| r.name.as_str())
+                .collect();
+            assert!(
+                open.is_empty(),
+                "unresolved check-by-hand probes remain: {open:?}"
+            );
+            let uncategorized: Vec<&str> = rows
+                .iter()
+                .filter(|r| {
+                    r.build_ok
+                        && r.action != "leave"
+                        && r.exit_codes != [0]
+                        && r.category.is_empty()
+                })
+                .map(|r| r.name.as_str())
+                .collect();
+            assert!(
+                uncategorized.is_empty(),
+                "non-zero/timeout probes missing category (peer|linux) in notes: {uncategorized:?}"
+            );
         }
     }
 
     pub fn main() {
         let args = parse_args();
-        if args.render_only {
+        let notes = load_notes(&args.notes_path);
+        if args.render_only || args.reapply_notes {
             let text = fs::read_to_string(&args.data_path).expect("read data JSON");
-            let report: Report = serde_json::from_str(&text).expect("parse data JSON");
+            let mut report: Report = serde_json::from_str(&text).expect("parse data JSON");
+            apply_notes(&mut report.probes, &notes, true);
+            if args.reapply_notes {
+                let json = serde_json::to_string_pretty(&report).expect("serialize report");
+                fs::write(&args.data_path, format!("{json}\n")).expect("write data JSON");
+            }
             render_markdown(&report, &args.markdown_path);
             print_summary(&report);
             return;
@@ -333,6 +445,7 @@ mod linux {
         }
         rows.sort_by(|a, b| a.name.cmp(&b.name));
         mark_exact_source_duplicates(&args.probes_dir.join("src/bin"), &mut rows);
+        apply_notes(&mut rows, &notes, args.only.is_none());
 
         let kernel = carrick_ladder::native::linux_kernel_release()
             .unwrap_or_else(|e| format!("unknown ({e})"));
@@ -768,7 +881,8 @@ mod linux {
     /// `DESIGN.md §7` and `SLICES.md`. Ambiguous staged calls become `check by hand`.
     fn classify_slice(info: &TraceInfo) -> (String, Vec<String>) {
         let baseline: BTreeSet<&str> = BASELINE_CALLS.iter().copied().collect();
-        let mut slice = "1";
+        // Slice 1 answers only `write` and `exit_group` (DESIGN.md §7); startup calls belong to slice 2.
+        let mut slice = "2";
         let mut reasons = Vec::new();
 
         for (call, &count) in &info.counts {
@@ -1151,6 +1265,9 @@ mod linux {
                 }
             }
         }
+        if reasons.is_empty() {
+            reasons.push("2: startup calls (DESIGN.md §7)".to_owned());
+        }
         reasons.sort();
         reasons.dedup();
         (slice.to_owned(), reasons)
@@ -1198,6 +1315,8 @@ mod linux {
                     "change".to_owned()
                 },
                 reason: format!("build failed: {err}"),
+                category: String::new(),
+                note: String::new(),
                 arm_only,
                 has_arm_code,
                 lines: 0,
@@ -1326,6 +1445,8 @@ mod linux {
             needs,
             action: action.to_owned(),
             reason,
+            category: String::new(),
+            note: String::new(),
             arm_only,
             has_arm_code,
             lines,
@@ -1374,7 +1495,7 @@ mod linux {
             report.runs_per_probe / 2,
             report.runs_per_probe - report.runs_per_probe / 2
         ));
-        out.push_str("Machine-readable data lives in `crates/carrick-ladder/native/linux-tests.json`; re-render with `--render-only`.\n\n");
+        out.push_str("Machine-readable data lives in `crates/carrick-ladder/native/linux-tests.json`; manual slice decisions and notes live in `crates/carrick-ladder/native/linux-tests-notes.json`; re-render with `--render-only`.\n\n");
         out.push_str(
             "Startup calls from static musl + Rust `std` (omitted from each row's `Extra calls`): ",
         );
@@ -1394,28 +1515,70 @@ mod linux {
             *by_slice.entry(p.slice.as_str()).or_insert(0) += 1;
             *by_action.entry(p.action.as_str()).or_insert(0) += 1;
         }
-        out.push_str("## Summary\n\n| Slice | Count |\n|---|---:|\n");
-        for s in [
-            "1",
-            "2",
-            "3",
-            "4",
-            "5",
-            "6",
-            "7",
-            "8",
-            "later",
-            "check by hand",
-        ] {
-            if let Some(&c) = by_slice.get(s) {
-                out.push_str(&format!("| {s} | {c} |\n"));
-            }
+        out.push_str("## Summary\n\n");
+        out.push_str("Slice 1 answers only `write` and `exit_group` (`DESIGN.md` 7), so none of these programs fit there: the 24 making only static-musl startup calls land in slice 2. Every former `check by hand` row is resolved by `crates/carrick-ladder/native/linux-tests-notes.json`.\n\n");
+        out.push_str("| Slice | Count |\n|---|---:|\n");
+        for s in ["1", "2", "3", "4", "5", "6", "7", "8", "later"] {
+            out.push_str(&format!(
+                "| {s} | {} |\n",
+                by_slice.get(s).copied().unwrap_or(0)
+            ));
+        }
+        if let Some(&c) = by_slice.get("check by hand") {
+            out.push_str(&format!("| check by hand | {c} |\n"));
         }
         out.push_str("\n| Action | Count |\n|---|---:|\n");
         for a in ["keep", "change", "leave"] {
             out.push_str(&format!(
                 "| {a} | {} |\n",
                 by_action.get(a).copied().unwrap_or(0)
+            ));
+        }
+
+        let peer_rows: Vec<&ProbeRow> = report
+            .probes
+            .iter()
+            .filter(|p| p.category == "peer")
+            .collect();
+        out.push_str(&format!(
+            "\n## Needs a peer, second container, or harness ({} programs, moved to `later`)\n\n",
+            peer_rows.len()
+        ));
+        out.push_str("| Program | Exit | Needs | Note |\n|---|---|---|---|\n");
+        for p in peer_rows {
+            let needs = if p.needs.is_empty() {
+                "—".to_owned()
+            } else {
+                p.needs.join(", ")
+            };
+            out.push_str(&format!(
+                "| `{}` | `{:?}` | {} | {} |\n",
+                p.name,
+                p.exit_codes,
+                needs,
+                p.note.replace('|', "\\|")
+            ));
+        }
+
+        let linux_rows: Vec<&ProbeRow> = report
+            .probes
+            .iter()
+            .filter(|p| p.category == "linux")
+            .collect();
+        out.push_str(&format!(
+            "\n## Other non-zero exits and timeouts on real Linux ({} programs)\n\n",
+            linux_rows.len()
+        ));
+        out.push_str(
+            "| Program | Slice | Exit | What it does on real Linux |\n|---|---|---|---|\n",
+        );
+        for p in linux_rows {
+            out.push_str(&format!(
+                "| `{}` | {} | `{:?}` | {} |\n",
+                p.name,
+                p.slice,
+                p.exit_codes,
+                p.note.replace('|', "\\|")
             ));
         }
 
@@ -1483,14 +1646,14 @@ mod linux {
             } else {
                 p.needs.join(", ")
             };
-            let reason = if p.reason.is_empty() {
-                if !p.slice_reasons.is_empty() && p.slice == "check by hand" {
-                    p.slice_reasons.join("; ")
-                } else {
-                    "—".to_owned()
-                }
-            } else {
+            let reason = if !p.note.is_empty() {
+                p.note.replace('|', "\\|")
+            } else if !p.reason.is_empty() {
                 p.reason.replace('|', "\\|")
+            } else if !p.slice_reasons.is_empty() && p.slice == "check by hand" {
+                p.slice_reasons.join("; ")
+            } else {
+                "—".to_owned()
             };
             out.push_str(&format!(
                 "| `{}` | {} | {} | {} | {} | {} | {} | {} |\n",
@@ -1515,6 +1678,29 @@ mod linux {
         eprintln!("TOTAL={}", report.probes.len());
         eprintln!("SLICES={by_slice:?}");
         eprintln!("ACTIONS={by_action:?}");
+    }
+
+    #[test]
+    fn checked_in_report_and_notes_leave_no_slice1_or_check_by_hand_rows() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("native");
+        let text = fs::read_to_string(base.join("linux-tests.json")).expect("read data JSON");
+        let mut report: Report = serde_json::from_str(&text).expect("parse data JSON");
+        assert_eq!(
+            report.probes.iter().filter(|p| p.slice == "1").count(),
+            0,
+            "checked-in linux-tests.json must have no slice 1 rows"
+        );
+        assert_eq!(
+            report
+                .probes
+                .iter()
+                .filter(|p| p.slice == "check by hand")
+                .count(),
+            0,
+            "checked-in linux-tests.json must have no check by hand rows"
+        );
+        let notes = load_notes(&base.join("linux-tests-notes.json"));
+        apply_notes(&mut report.probes, &notes, true);
     }
 
     #[test]

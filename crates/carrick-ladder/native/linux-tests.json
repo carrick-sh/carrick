@@ -111,7 +111,7 @@
         "open",
         "unlink"
       ],
-      "slice": "check by hand",
+      "slice": "7",
       "slice_reasons": [
         "2: close",
         "6: mkdir",
@@ -128,6 +128,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Calls accept(2) on an O_PATH fd with no socket call; accept enters in slice 7.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 1,
@@ -600,8 +601,10 @@
         "write": 2
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": true,
       "exit_codes": [
         0
@@ -816,7 +819,7 @@
         "socket",
         "tkill"
       ],
-      "slice": "8",
+      "slice": "later",
       "slice_reasons": [
         "2: close",
         "2: fcntl(fd/pipe)",
@@ -837,10 +840,14 @@
       "diff_lines": [],
       "dynamic_run": null,
       "needs": [
-        "network"
+        "network",
+        "peer container (bridge_compose_server)",
+        "compose DNS"
       ],
       "action": "change",
       "reason": "exits [-6] under isolated static musl",
+      "category": "peer",
+      "note": "Aborts (-6) standalone because it needs bridge eth0, compose DNS, and a peer bridge_compose_server container.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -894,9 +901,14 @@
       ],
       "diff_lines": [],
       "dynamic_run": null,
-      "needs": [],
+      "needs": [
+        "bridge eth0 IPv4",
+        "peer container (bridge_compose_client)"
+      ],
       "action": "change",
       "reason": "exits [-6] under isolated static musl",
+      "category": "peer",
+      "note": "Aborts (-6) standalone because it needs a non-loopback bridge eth0 IPv4 address and a bridge_compose_client peer.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -954,7 +966,7 @@
         "sendto",
         "socket"
       ],
-      "slice": "8",
+      "slice": "later",
       "slice_reasons": [
         "2: close",
         "2: fcntl(fd/pipe)",
@@ -980,10 +992,13 @@
       "dynamic_run": null,
       "needs": [
         "network",
-        "multi-thread"
+        "multi-thread",
+        "embedded bridge DNS (172.31.0.1:53)"
       ],
-      "action": "keep",
+      "action": "change",
       "reason": "",
+      "category": "peer",
+      "note": "Exits 0 standalone but reports false on four readiness/reply checks because it needs the embedded DNS gateway at 172.31.0.1:53.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 8,
@@ -1064,10 +1079,13 @@
       "dynamic_run": null,
       "needs": [
         "network",
-        "multi-thread"
+        "multi-thread",
+        "bridge eth0 IPv4"
       ],
       "action": "change",
       "reason": "exits [-6] under isolated static musl",
+      "category": "peer",
+      "note": "Aborts (-6) standalone because it needs a non-loopback bridge eth0 IPv4 address to test loopback isolation.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -1121,9 +1139,14 @@
       ],
       "diff_lines": [],
       "dynamic_run": null,
-      "needs": [],
+      "needs": [
+        "bridge eth0 IPv4",
+        "rtnetlink"
+      ],
       "action": "change",
       "reason": "exits [-6] under isolated static musl",
+      "category": "peer",
+      "note": "Aborts (-6) standalone because it needs a bridge eth0 IPv4 address, rtnetlink state, and runtime-managed /etc/hosts and resolv.conf.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -1158,7 +1181,7 @@
         "setsockopt",
         "socket"
       ],
-      "slice": "check by hand",
+      "slice": "later",
       "slice_reasons": [
         "8: accept4",
         "8: bind",
@@ -1174,10 +1197,14 @@
       "diff_lines": [],
       "dynamic_run": null,
       "needs": [
-        "network"
+        "network",
+        "host harness",
+        "published TCP port (8080)"
       ],
       "action": "change",
       "reason": "exits [-999] under isolated static musl",
+      "category": "peer",
+      "note": "Times out waiting on 0.0.0.0:8080 for the host-side harness to connect through a published TCP port.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -1231,9 +1258,13 @@
       ],
       "diff_lines": [],
       "dynamic_run": null,
-      "needs": [],
+      "needs": [
+        "bridge eth0 IPv4"
+      ],
       "action": "change",
       "reason": "exits [-6] under isolated static musl",
+      "category": "peer",
+      "note": "Aborts (-6) standalone because it needs a non-loopback bridge eth0 IPv4 address.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -1287,9 +1318,13 @@
       ],
       "diff_lines": [],
       "dynamic_run": null,
-      "needs": [],
+      "needs": [
+        "bridge eth0 IPv4"
+      ],
       "action": "change",
       "reason": "exits [-6] under isolated static musl",
+      "category": "peer",
+      "note": "Aborts (-6) standalone because it needs a non-loopback bridge eth0 IPv4 address.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -1363,10 +1398,13 @@
       "dynamic_run": null,
       "needs": [
         "network",
-        "multi-thread"
+        "multi-thread",
+        "bridge eth0 IPv4"
       ],
       "action": "change",
       "reason": "exits [-6] under isolated static musl",
+      "category": "peer",
+      "note": "Aborts (-6) standalone because it needs a non-loopback bridge eth0 IPv4 address to connect back to itself.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -1420,9 +1458,13 @@
       ],
       "diff_lines": [],
       "dynamic_run": null,
-      "needs": [],
+      "needs": [
+        "bridge eth0 IPv4"
+      ],
       "action": "change",
       "reason": "exits [-6] under isolated static musl",
+      "category": "peer",
+      "note": "Aborts (-6) standalone because it needs a non-loopback bridge eth0 IPv4 address.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -1476,9 +1518,13 @@
       ],
       "diff_lines": [],
       "dynamic_run": null,
-      "needs": [],
+      "needs": [
+        "bridge eth0 IPv4"
+      ],
       "action": "change",
       "reason": "exits [-6] under isolated static musl",
+      "category": "peer",
+      "note": "Aborts (-6) standalone because it needs a non-loopback bridge eth0 IPv4 address to send a datagram back to itself.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -1532,9 +1578,13 @@
       ],
       "diff_lines": [],
       "dynamic_run": null,
-      "needs": [],
+      "needs": [
+        "bridge eth0 IPv4"
+      ],
       "action": "change",
       "reason": "exits [-6] under isolated static musl",
+      "category": "peer",
+      "note": "Aborts (-6) standalone because it needs a non-loopback bridge eth0 IPv4 address.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -1560,8 +1610,10 @@
         "write": 1
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": true,
       "exit_codes": [
         0
@@ -1597,8 +1649,10 @@
         "write": 17
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": true,
       "exit_codes": [
         0
@@ -1876,8 +1930,10 @@
         "write": 1
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": true,
       "exit_codes": [
         0
@@ -2149,8 +2205,10 @@
         "write": 2
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": true,
       "exit_codes": [
         1
@@ -2170,6 +2228,8 @@
       ],
       "action": "change",
       "reason": "exits [1] under isolated static musl",
+      "category": "linux",
+      "note": "Exits 1 under both static musl and dynamic glibc on x86-64 because it looks up arm64 vDSO names (__kernel_clock_gettime and __kernel_clock_getres).",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 2,
@@ -2195,8 +2255,10 @@
         "write": 3
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": true,
       "exit_codes": [
         1
@@ -2216,6 +2278,8 @@
       ],
       "action": "change",
       "reason": "exits [1] under isolated static musl",
+      "category": "linux",
+      "note": "Exits 1 under both static musl and dynamic glibc on x86-64 because it looks up the arm64 vDSO name __kernel_clock_gettime.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 3,
@@ -3230,7 +3294,7 @@
         "uname",
         "wait4"
       ],
-      "slice": "check by hand",
+      "slice": "later",
       "slice_reasons": [
         "2: close",
         "2: fcntl(fd/pipe)",
@@ -3260,10 +3324,16 @@
       ],
       "dynamic_run": null,
       "needs": [
-        "/proc"
+        "/proc",
+        "PID 1",
+        "/gate bind mount",
+        "CLI args (<role> <mode>)",
+        "peer container"
       ],
       "action": "change",
       "reason": "output varies across 20 isolated runs: [\"getpid\", \"getpid_again\", \"proc_status_pid\"]",
+      "category": "peer",
+      "note": "Exits 7 (alpha) with varying PIDs standalone because it expects PID 1 in its own PID namespace, a shared /gate bind mount, distinct hostname, role/mode arguments, and a peer container.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 12,
@@ -3395,7 +3465,7 @@
         "unlinkat",
         "wait4"
       ],
-      "slice": "check by hand",
+      "slice": "6",
       "slice_reasons": [
         "2: close",
         "2: fcntl(fd/pipe)",
@@ -3428,6 +3498,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Highest calls are mkdir and unlinkat (slice 6); prctl(PR_SET_DUMPABLE) enters with prctl in slice 3.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 21,
@@ -3553,7 +3624,7 @@
         "sched_getaffinity",
         "sched_setaffinity"
       ],
-      "slice": "check by hand",
+      "slice": "5",
       "slice_reasons": [
         "2: close",
         "2: fcntl(fd/pipe)",
@@ -3576,6 +3647,7 @@
       ],
       "action": "keep",
       "reason": "",
+      "note": "Opens /proc or /sys (slice 5); getcpu pairs with sched_getaffinity/sched_setaffinity in slice 4.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 11,
@@ -3637,7 +3709,7 @@
       "build_err": "error: invalid instruction mnemonic 'mrs'",
       "calls": {},
       "extra_calls": [],
-      "slice": "check by hand",
+      "slice": "2",
       "slice_reasons": [
         "build failed"
       ],
@@ -3645,9 +3717,12 @@
       "exit_codes": [],
       "diff_lines": [],
       "dynamic_run": null,
-      "needs": [],
+      "needs": [
+        "aarch64"
+      ],
       "action": "change",
       "reason": "build failed: error: invalid instruction mnemonic 'mrs'",
+      "note": "AArch64-only (reads CTR_EL0/DCZID_EL0 via mrs, no extra syscalls beyond startup); build fails on x86-64.",
       "arm_only": false,
       "has_arm_code": true,
       "lines": 0,
@@ -3761,6 +3836,8 @@
       "needs": [],
       "action": "change",
       "reason": "exits [-6] under isolated static musl",
+      "category": "linux",
+      "note": "Passes earlier checks, then calls File::create(\"/usr/lib/carrick_probe_file\") expecting a writable /usr/lib overlay and aborts (-6) with PermissionDenied (errno 13) on real Linux.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 50,
@@ -4103,7 +4180,7 @@
         "rt_sigtimedwait",
         "wait4"
       ],
-      "slice": "check by hand",
+      "slice": "later",
       "slice_reasons": [
         "2: close",
         "2: fork",
@@ -4150,6 +4227,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Requires fcntl(F_NOTIFY/F_SETSIG) directory notification, which is outside slices 2-7 (alongside inotify in later).",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 18,
@@ -7081,6 +7159,8 @@
       "needs": [],
       "action": "change",
       "reason": "exits [-6] under isolated static musl",
+      "category": "linux",
+      "note": "Calls fanotify_init(2), which requires global CAP_SYS_ADMIN rather than mapped user-namespace root, so it fails with EPERM (errno 1) and aborts (-6).",
       "arm_only": false,
       "has_arm_code": true,
       "lines": 0,
@@ -7256,7 +7336,7 @@
         "fcntl",
         "open"
       ],
-      "slice": "check by hand",
+      "slice": "later",
       "slice_reasons": [
         "2: close",
         "6: open(write/create)",
@@ -7276,6 +7356,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Requires fcntl(F_SETLEASE/F_GETLEASE) file leases, which are outside slices 2-7's fd/pipe and record-lock scope.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 6,
@@ -7432,7 +7513,7 @@
         "getpid",
         "pipe"
       ],
-      "slice": "check by hand",
+      "slice": "later",
       "slice_reasons": [
         "2: getpid",
         "2: pipe",
@@ -7452,6 +7533,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Requires fcntl(F_SETOWN/F_GETOWN/F_SETOWN_EX/F_GETOWN_EX/F_SETSIG/F_GETSIG) async signal ownership, outside slices 2-7.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 7,
@@ -7488,7 +7570,7 @@
         "pipe",
         "setuid"
       ],
-      "slice": "check by hand",
+      "slice": "later",
       "slice_reasons": [
         "2: close",
         "2: fcntl(fd/pipe)",
@@ -7507,6 +7589,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Tests pipe sizes (slice 2) and setuid (slice 7), but also requires fcntl(F_NOTIFY) directory notification, which is later.",
       "arm_only": false,
       "has_arm_code": true,
       "lines": 8,
@@ -7779,7 +7862,7 @@
         "wait4",
         "waitid"
       ],
-      "slice": "check by hand",
+      "slice": "6",
       "slice_reasons": [
         "2: close",
         "2: fcntl(fd/pipe)",
@@ -7822,6 +7905,7 @@
       ],
       "action": "keep",
       "reason": "",
+      "note": "Uses fcntl(F_ADD_SEALS/F_GET_SEALS) for memfd sealing, which pairs with memfd_create in slice 6.",
       "arm_only": false,
       "has_arm_code": true,
       "lines": 17,
@@ -9101,7 +9185,7 @@
       "build_err": "error: invalid register `x0`: unknown register",
       "calls": {},
       "extra_calls": [],
-      "slice": "check by hand",
+      "slice": "2",
       "slice_reasons": [
         "build failed"
       ],
@@ -9109,9 +9193,12 @@
       "exit_codes": [],
       "diff_lines": [],
       "dynamic_run": null,
-      "needs": [],
+      "needs": [
+        "aarch64"
+      ],
       "action": "change",
       "reason": "build failed: error: invalid register `x0`: unknown register",
+      "note": "AArch64-only raw clone (svc #0) checking V0-V31/FPSR/FPCR across fork (slice 2); build fails on x86-64.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -11119,8 +11206,10 @@
         "write": 1
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": true,
       "exit_codes": [
         0
@@ -11165,8 +11254,10 @@
         "write": 1
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": true,
       "exit_codes": [
         0
@@ -11211,8 +11302,10 @@
         "write": 1
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": true,
       "exit_codes": [
         0
@@ -11317,7 +11410,7 @@
         "gettid",
         "tkill"
       ],
-      "slice": "5",
+      "slice": "later",
       "slice_reasons": [
         "2: gettid",
         "5: rt_sigprocmask x3",
@@ -11329,9 +11422,14 @@
       ],
       "diff_lines": [],
       "dynamic_run": null,
-      "needs": [],
+      "needs": [
+        "host gateway DNS/route",
+        "host harness"
+      ],
       "action": "change",
       "reason": "exits [-6] under isolated static musl",
+      "category": "peer",
+      "note": "Aborts (-6) standalone because it needs the runtime's bridge host-gateway DNS/route and a host-side listener.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -11812,7 +11910,7 @@
       "build_err": "error[E0793]: reference to field of packed struct is unaligned",
       "calls": {},
       "extra_calls": [],
-      "slice": "check by hand",
+      "slice": "8",
       "slice_reasons": [
         "build failed"
       ],
@@ -11823,6 +11921,7 @@
       "needs": [],
       "action": "change",
       "reason": "build failed: error[E0793]: reference to field of packed struct is unaligned",
+      "note": "AF_INET TCP and epoll probe (slice 8); fails to compile on x86-64 musl due to E0793 unaligned ref into packed epoll_event.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -11952,7 +12051,7 @@
         "setsockopt",
         "socket"
       ],
-      "slice": "check by hand",
+      "slice": "8",
       "slice_reasons": [
         "2: close",
         "2: fcntl(fd/pipe)",
@@ -11981,6 +12080,7 @@
       ],
       "action": "keep",
       "reason": "",
+      "note": "Uses AF_INET TCP plus ioctl(SIOCATMARK) urgent-data mark, which belongs with AF_INET sockets in slice 8.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 313,
@@ -12015,7 +12115,7 @@
         "open",
         "read"
       ],
-      "slice": "check by hand",
+      "slice": "7",
       "slice_reasons": [
         "2: close",
         "2: read",
@@ -12036,6 +12136,7 @@
       ],
       "action": "keep",
       "reason": "",
+      "note": "Highest call is tty/pty ioctl (slice 7); FICLONE only checks EBADF and EXDEV error returns.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 10,
@@ -12066,7 +12167,7 @@
         "ioprio_get",
         "ioprio_set"
       ],
-      "slice": "check by hand",
+      "slice": "later",
       "slice_reasons": [
         "check by hand: unclassified syscall ioprio_get",
         "check by hand: unclassified syscall ioprio_set"
@@ -12080,6 +12181,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Tests ioprio_set/ioprio_get (no I/O scheduler in slices 1-8), so deferred to later.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 5,
@@ -12605,6 +12707,8 @@
       ],
       "action": "change",
       "reason": "exits [-15] under isolated static musl",
+      "category": "linux",
+      "note": "Expects to run as PID 1 in its own PID namespace where default SIGTERM is suppressed; without PID-namespace isolation, its child's kill(parent_pid, SIGTERM) terminates it (-15).",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -13382,7 +13486,7 @@
         "wait4",
         "waitid"
       ],
-      "slice": "check by hand",
+      "slice": "later",
       "slice_reasons": [
         "2: clone (fork-like)",
         "2: clone3 (fork-like)",
@@ -13439,6 +13543,7 @@
       ],
       "action": "keep",
       "reason": "",
+      "note": "Uses ptrace (already later) alongside prctl(PR_SET_NAME/PR_SET_PDEATHSIG) and obsolete query_module.",
       "arm_only": false,
       "has_arm_code": true,
       "lines": 139,
@@ -13956,8 +14061,10 @@
         "write": 1
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": true,
       "exit_codes": [
         0
@@ -14376,7 +14483,7 @@
         "pwrite64",
         "setitimer"
       ],
-      "slice": "check by hand",
+      "slice": "6",
       "slice_reasons": [
         "2: close",
         "2: dup",
@@ -14429,6 +14536,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Uses fcntl(F_ADD_SEALS/F_GET_SEALS) for memfd sealing, matching memfd_create in slice 6.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 52,
@@ -14921,8 +15029,10 @@
         "write": 1
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": true,
       "exit_codes": [
         0
@@ -14957,8 +15067,10 @@
         "write": 6
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": true,
       "exit_codes": [
         0
@@ -15513,8 +15625,10 @@
         "write": 2
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": true,
       "exit_codes": [
         0
@@ -15548,8 +15662,10 @@
         "write": 1
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": true,
       "exit_codes": [
         0
@@ -15617,7 +15733,7 @@
       "build_err": "error: invalid register `x0`: unknown register",
       "calls": {},
       "extra_calls": [],
-      "slice": "check by hand",
+      "slice": "3",
       "slice_reasons": [
         "build failed"
       ],
@@ -15625,9 +15741,12 @@
       "exit_codes": [],
       "diff_lines": [],
       "dynamic_run": null,
-      "needs": [],
+      "needs": [
+        "aarch64"
+      ],
       "action": "change",
       "reason": "build failed: error: invalid register `x0`: unknown register",
+      "note": "AArch64-only raw svc #0 probe for mmap alignment and MADV_DONTFORK (madvise enters in slice 3); build fails on x86-64.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -15653,8 +15772,10 @@
         "write": 3
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": true,
       "exit_codes": [
         0
@@ -16557,7 +16678,7 @@
         "gettid",
         "nanosleep"
       ],
-      "slice": "check by hand",
+      "slice": "4",
       "slice_reasons": [
         "2: gettid",
         "4: clone (thread/vfork)",
@@ -16575,6 +16696,8 @@
       ],
       "action": "change",
       "reason": "exits [-999] under isolated static musl",
+      "category": "linux",
+      "note": "Uses dual-thread nanosleep (slice 4) for 20 s to witness old-carrick HVF MT VM lease rebuilds, exceeding the 10 s runner timeout.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -16667,7 +16790,7 @@
         "gettid",
         "tkill"
       ],
-      "slice": "5",
+      "slice": "later",
       "slice_reasons": [
         "2: gettid",
         "5: rt_sigprocmask x3",
@@ -16679,9 +16802,14 @@
       ],
       "diff_lines": [],
       "dynamic_run": null,
-      "needs": [],
+      "needs": [
+        "peer container (multi_network_server)",
+        "multi-network compose harness"
+      ],
       "action": "change",
       "reason": "exits [-6] under isolated static musl",
+      "category": "peer",
+      "note": "Aborts (-6) standalone because it needs multi-network Compose attachments and a peer multi_network_server container.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -16710,7 +16838,7 @@
         "gettid",
         "tkill"
       ],
-      "slice": "5",
+      "slice": "later",
       "slice_reasons": [
         "2: gettid",
         "5: rt_sigprocmask x3",
@@ -16722,9 +16850,13 @@
       ],
       "diff_lines": [],
       "dynamic_run": null,
-      "needs": [],
+      "needs": [
+        "embedded bridge DNS (172.31.0.1:53)"
+      ],
       "action": "change",
       "reason": "exits [-6] under isolated static musl",
+      "category": "peer",
+      "note": "Aborts (-6) standalone because it sends raw UDP queries to the embedded bridge DNS responder.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -16765,7 +16897,7 @@
         "setsockopt",
         "socket"
       ],
-      "slice": "check by hand",
+      "slice": "later",
       "slice_reasons": [
         "2: gettid",
         "4: clone (thread/vfork)",
@@ -16785,10 +16917,14 @@
       "dynamic_run": null,
       "needs": [
         "network",
-        "multi-thread"
+        "multi-thread",
+        "peer container (multi_network_client)",
+        "multi-network compose harness"
       ],
       "action": "change",
       "reason": "exits [-999] under isolated static musl",
+      "category": "peer",
+      "note": "Times out listening on wildcard TCP waiting for a multi_network_client peer across bridge attachments.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -16924,8 +17060,10 @@
         "write": 1
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": true,
       "exit_codes": [
         0
@@ -16948,7 +17086,7 @@
       "build_err": "error: unknown token in expression",
       "calls": {},
       "extra_calls": [],
-      "slice": "check by hand",
+      "slice": "2",
       "slice_reasons": [
         "build failed"
       ],
@@ -16956,9 +17094,12 @@
       "exit_codes": [],
       "diff_lines": [],
       "dynamic_run": null,
-      "needs": [],
-      "action": "change",
+      "needs": [
+        "aarch64"
+      ],
+      "action": "leave",
       "reason": "build failed: error: unknown token in expression",
+      "note": "Old carrick internal (biased DSR low-address ET_EXEC across fork, AArch64 adr inline asm); build fails on x86-64.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -17000,6 +17141,8 @@
       "needs": [],
       "action": "change",
       "reason": "exits [1] under isolated static musl",
+      "category": "linux",
+      "note": "Opens four destination files under /out/ expecting a harness bind mount; without /out, open returns ENOENT (errno 2) and it exits 1.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 1,
@@ -17025,8 +17168,10 @@
         "write": 1
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": true,
       "exit_codes": [
         0
@@ -17272,7 +17417,7 @@
         "sendto",
         "socket"
       ],
-      "slice": "check by hand",
+      "slice": "later",
       "slice_reasons": [
         "2: close",
         "2: fcntl(fd/pipe)",
@@ -17297,6 +17442,7 @@
       ],
       "action": "keep",
       "reason": "",
+      "note": "Opens AF_NETLINK (already later) alongside SIOCGIFINDEX and SIOCGIFNAME interface queries.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 4,
@@ -17641,7 +17787,7 @@
         "readlink",
         "wait4"
       ],
-      "slice": "check by hand",
+      "slice": "later",
       "slice_reasons": [
         "2: close",
         "2: fork",
@@ -17677,6 +17823,7 @@
       ],
       "action": "keep",
       "reason": "",
+      "note": "Uses NS_GET_* ioctls on /proc/self/ns/*; namespace calls (unshare/setns) are in later.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 48,
@@ -17702,8 +17849,10 @@
         "write": 1
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": true,
       "exit_codes": [
         0
@@ -18477,7 +18626,7 @@
         "setsockopt",
         "socket"
       ],
-      "slice": "check by hand",
+      "slice": "later",
       "slice_reasons": [
         "2: close",
         "2: dup",
@@ -18499,6 +18648,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Opens AF_PACKET (already later) alongside SIOCGIFINDEX interface query.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 33,
@@ -18524,8 +18674,10 @@
         "write": 5
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": true,
       "exit_codes": [
         0
@@ -18670,6 +18822,8 @@
       "needs": [],
       "action": "change",
       "reason": "exits [-11] under isolated static musl",
+      "category": "linux",
+      "note": "Prints all 64 checks (ending with utimensat_dangling_symlink_follow_enoent=true), closes fds 3 and 4, then dies with SIGSEGV (si_addr=NULL, exit -11) in teardown; its Statx struct is 240 bytes (_rest: [u8; 256 - 144]), 16 bytes short of Linux's 256-byte struct statx.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 64,
@@ -18941,8 +19095,10 @@
         "write": 5
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": false,
       "exit_codes": [
         0
@@ -19195,7 +19351,7 @@
       "extra_calls": [
         "getpid"
       ],
-      "slice": "check by hand",
+      "slice": "2",
       "slice_reasons": [
         "2: getpid",
         "strace timed out"
@@ -19216,6 +19372,7 @@
       "needs": [],
       "action": "leave",
       "reason": "benchmark (perf_*)",
+      "note": "Benchmark (leave); only calls getpid (slice 2), and strace timed out running 20,000 batches.",
       "arm_only": false,
       "has_arm_code": true,
       "lines": 9,
@@ -19241,8 +19398,10 @@
         "write": 1
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": true,
       "exit_codes": [
         0
@@ -19675,8 +19834,10 @@
         "write": 1
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": true,
       "exit_codes": [
         1
@@ -19812,7 +19973,7 @@
         "open",
         "setitimer"
       ],
-      "slice": "check by hand",
+      "slice": "later",
       "slice_reasons": [
         "2: getpid",
         "2: gettid",
@@ -19837,6 +19998,7 @@
       ],
       "action": "leave",
       "reason": "benchmark (perf_*)",
+      "note": "Benchmark (leave); uses inotify_init1/add_watch/rm_watch, which are in later.",
       "arm_only": false,
       "has_arm_code": true,
       "lines": 0,
@@ -20339,7 +20501,7 @@
         "setsockopt",
         "socket"
       ],
-      "slice": "check by hand",
+      "slice": "later",
       "slice_reasons": [
         "8: accept4",
         "8: bind",
@@ -20355,10 +20517,12 @@
       "diff_lines": [],
       "dynamic_run": null,
       "needs": [
-        "network"
+        "network",
+        "peer client (perf_net_xclient)"
       ],
       "action": "leave",
       "reason": "benchmark (perf_*)",
+      "note": "Benchmark (leave); TCP echo server that times out waiting for perf_net_xclient.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -22112,7 +22276,7 @@
         "socketpair",
         "timerfd_create"
       ],
-      "slice": "check by hand",
+      "slice": "8",
       "slice_reasons": [
         "2: close",
         "2: getpid",
@@ -22146,6 +22310,8 @@
       ],
       "action": "change",
       "reason": "exits [-999] under isolated static musl",
+      "category": "linux",
+      "note": "Highest call is AF_INET socket (slice 8); times out under the 10 s limit because case (b) runs 50 x 200 ms sleeps, case (d) waits 4 s, and case (g) joins a 2.5 s watchdog.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -22174,7 +22340,7 @@
       "extra_calls": [
         "prctl"
       ],
-      "slice": "check by hand",
+      "slice": "3",
       "slice_reasons": [
         "check by hand: prctl(PR_GET_DUMPABLE)           = 0 (SUID_DUMP_DISABLE)",
         "check by hand: prctl(PR_GET_DUMPABLE)           = 1 (SUID_DUMP_USER)",
@@ -22192,6 +22358,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Only calls prctl(PR_SET_DUMPABLE/PR_GET_DUMPABLE); prctl enters in slice 3.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 10,
@@ -22224,7 +22391,7 @@
         "capset",
         "prctl"
       ],
-      "slice": "check by hand",
+      "slice": "later",
       "slice_reasons": [
         "7: capget",
         "7: capset",
@@ -22250,6 +22417,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Tests prctl(PR_SET_SECCOMP/PR_CAPBSET_DROP/PR_CAP_AMBIENT), which are already later.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 11,
@@ -22278,7 +22446,7 @@
       "extra_calls": [
         "prctl"
       ],
-      "slice": "check by hand",
+      "slice": "later",
       "slice_reasons": [
         "2: prctl(subreaper)",
         "check by hand: prctl(PR_GET_KEEPCAPS)",
@@ -22300,6 +22468,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Tests prctl(PR_SET_NO_NEW_PRIVS), which is already later.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 16,
@@ -22848,7 +23017,7 @@
         "umask",
         "uname"
       ],
-      "slice": "check by hand",
+      "slice": "7",
       "slice_reasons": [
         "2: getpid",
         "2: getppid",
@@ -22875,6 +23044,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Highest calls are getgroups and getpriority (slice 7); prctl(PR_GET_DUMPABLE) enters in slice 3.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 16,
@@ -23407,7 +23577,7 @@
         "read",
         "wait4"
       ],
-      "slice": "check by hand",
+      "slice": "5",
       "slice_reasons": [
         "2: close",
         "2: fcntl(fd/pipe)",
@@ -23435,6 +23605,7 @@
       ],
       "action": "keep",
       "reason": "",
+      "note": "Reads /proc (slice 5); prctl(PR_SET_NAME/PR_GET_TIMERSLACK) enters in slice 3.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 6,
@@ -24210,7 +24381,7 @@
         "ptrace",
         "wait4"
       ],
-      "slice": "check by hand",
+      "slice": "later",
       "slice_reasons": [
         "2: fork",
         "2: getpid",
@@ -24224,9 +24395,13 @@
       ],
       "diff_lines": [],
       "dynamic_run": null,
-      "needs": [],
+      "needs": [
+        "non-root (no CAP_SYS_PTRACE)"
+      ],
       "action": "change",
       "reason": "exits [-999] under isolated static musl",
+      "category": "linux",
+      "note": "Uses ptrace (already later); passes as non-root (attach_nondumpable_eperm=true, rc=0), but times out under --user --map-root-user because mapped root holds CAP_SYS_PTRACE and stops the parent.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -24348,7 +24523,7 @@
       "build_err": "error: linking with `cc` failed: exit status: 1",
       "calls": {},
       "extra_calls": [],
-      "slice": "check by hand",
+      "slice": "later",
       "slice_reasons": [
         "build failed"
       ],
@@ -24356,9 +24531,12 @@
       "exit_codes": [],
       "diff_lines": [],
       "dynamic_run": null,
-      "needs": [],
+      "needs": [
+        "aarch64"
+      ],
       "action": "change",
       "reason": "build failed: error: linking with `cc` failed: exit status: 1",
+      "note": "Uses ptrace (later) and fails to link on x86-64 because carrick_ptrace_text_target is only defined under #[cfg(target_arch = \"aarch64\")].",
       "arm_only": false,
       "has_arm_code": true,
       "lines": 0,
@@ -25564,7 +25742,7 @@
         "times",
         "wait4"
       ],
-      "slice": "check by hand",
+      "slice": "5",
       "slice_reasons": [
         "2: fork",
         "2: wait4",
@@ -25593,6 +25771,7 @@
       ],
       "action": "keep",
       "reason": "",
+      "note": "Highest calls are setitimer and times (slice 5); gettimeofday pairs with clock_gettime in slice 3.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 25,
@@ -25846,7 +26025,7 @@
         "get_robust_list",
         "set_robust_list"
       ],
-      "slice": "check by hand",
+      "slice": "2",
       "slice_reasons": [
         "2: set_robust_list",
         "check by hand: unclassified syscall get_robust_list"
@@ -25860,6 +26039,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Pairs get_robust_list with set_robust_list, which enters in slice 2.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 6,
@@ -26685,7 +26865,7 @@
         "read",
         "wait4"
       ],
-      "slice": "check by hand",
+      "slice": "later",
       "slice_reasons": [
         "2: close",
         "2: fork",
@@ -26709,6 +26889,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Tests prctl(PR_SET_SECCOMP) and PR_SET_NO_NEW_PRIVS, which are already later.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 3,
@@ -27757,7 +27938,7 @@
         "socket",
         "tkill"
       ],
-      "slice": "8",
+      "slice": "later",
       "slice_reasons": [
         "2: close",
         "2: gettid",
@@ -27774,10 +27955,14 @@
       "diff_lines": [],
       "dynamic_run": null,
       "needs": [
-        "network"
+        "network",
+        "peer container (sidecar_loopback_server)",
+        "shared network namespace"
       ],
       "action": "change",
       "reason": "exits [-6] under isolated static musl",
+      "category": "peer",
+      "note": "Aborts (-6) standalone because it expects to share a loopback network namespace with a running sidecar_loopback_server container.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -27814,7 +27999,7 @@
         "ioctl",
         "socket"
       ],
-      "slice": "8",
+      "slice": "later",
       "slice_reasons": [
         "2: close",
         "2: ioctl(FIONBIO/FIONREAD)",
@@ -27830,10 +28015,13 @@
       "diff_lines": [],
       "dynamic_run": null,
       "needs": [
-        "network"
+        "network",
+        "peer container (sidecar_loopback_server)"
       ],
-      "action": "keep",
+      "action": "change",
       "reason": "",
+      "category": "peer",
+      "note": "Exits 0 standalone only because no peer sidecar_loopback_server exists; it is the negative half of the shared-loopback pair.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 1,
@@ -27868,7 +28056,7 @@
         "setsockopt",
         "socket"
       ],
-      "slice": "check by hand",
+      "slice": "later",
       "slice_reasons": [
         "8: accept4",
         "8: bind",
@@ -27884,10 +28072,13 @@
       "diff_lines": [],
       "dynamic_run": null,
       "needs": [
-        "network"
+        "network",
+        "peer container (sidecar_loopback_client)"
       ],
       "action": "change",
       "reason": "exits [-999] under isolated static musl",
+      "category": "peer",
+      "note": "Times out listening on 127.0.0.1:5432 waiting for a sidecar_loopback_client peer.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -29411,6 +29602,8 @@
       ],
       "action": "change",
       "reason": "exits [-999] under isolated static musl",
+      "category": "linux",
+      "note": "Passes on real Linux (rc=0, all three booleans true) in 14.17 s, exceeding the 10 s runner timeout while sending 1 MiB in 16 KiB MSG_MORE chunks over a 4 KiB-SO_SNDBUF loopback socket.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -29592,7 +29785,7 @@
         "wait4",
         "waitid"
       ],
-      "slice": "check by hand",
+      "slice": "later",
       "slice_reasons": [
         "2: close",
         "2: dup",
@@ -29642,6 +29835,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Tests prctl(PR_SET_NO_NEW_PRIVS), which is already later.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 37,
@@ -30538,8 +30732,10 @@
         "write": 1
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": true,
       "exit_codes": [
         0
@@ -30601,7 +30797,7 @@
         "umask",
         "uname"
       ],
-      "slice": "check by hand",
+      "slice": "7",
       "slice_reasons": [
         "2: getpid",
         "2: getrandom",
@@ -30627,6 +30823,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Highest calls are capget and getpriority (slice 7); prctl(PR_SET_NAME/PR_GET_NAME) is slice 3 and getcpu is slice 4.",
       "arm_only": false,
       "has_arm_code": true,
       "lines": 24,
@@ -31078,7 +31275,7 @@
         "shmget",
         "wait4"
       ],
-      "slice": "check by hand",
+      "slice": "later",
       "slice_reasons": [
         "2: fork",
         "2: wait4",
@@ -31099,6 +31296,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Uses shmget/shmat/shmdt/shmctl (already later) alongside remap_file_pages.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 14,
@@ -31412,7 +31610,7 @@
         "prctl",
         "read"
       ],
-      "slice": "check by hand",
+      "slice": "5",
       "slice_reasons": [
         "2: close",
         "2: fcntl(fd/pipe)",
@@ -31439,6 +31637,7 @@
       ],
       "action": "keep",
       "reason": "",
+      "note": "Reads /proc (slice 5); clone thread/futex is slice 4 and prctl(PR_SET_NAME) is slice 3.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 1,
@@ -31957,7 +32156,7 @@
       "build_err": "error: invalid instruction mnemonic 'mrs'",
       "calls": {},
       "extra_calls": [],
-      "slice": "check by hand",
+      "slice": "4",
       "slice_reasons": [
         "build failed"
       ],
@@ -31965,9 +32164,12 @@
       "exit_codes": [],
       "diff_lines": [],
       "dynamic_run": null,
-      "needs": [],
+      "needs": [
+        "aarch64"
+      ],
       "action": "change",
       "reason": "build failed: error: invalid instruction mnemonic 'mrs'",
+      "note": "AArch64-only probe spawning threads (slice 4) and reading TPIDR_EL0 via mrs; build fails on x86-64.",
       "arm_only": false,
       "has_arm_code": true,
       "lines": 0,
@@ -32207,7 +32409,7 @@
         "ioctl",
         "open"
       ],
-      "slice": "check by hand",
+      "slice": "7",
       "slice_reasons": [
         "2: dup",
         "6: open(write/create)",
@@ -32223,6 +32425,7 @@
       "needs": [],
       "action": "keep",
       "reason": "",
+      "note": "Highest call is tty/pty ioctl (slice 7); ioctl(-1, 0xbeef1ead, 0) only checks EBADF.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 26,
@@ -32303,7 +32506,7 @@
         "gettid",
         "tkill"
       ],
-      "slice": "5",
+      "slice": "later",
       "slice_reasons": [
         "2: gettid",
         "5: rt_sigprocmask x3",
@@ -32315,9 +32518,14 @@
       ],
       "diff_lines": [],
       "dynamic_run": null,
-      "needs": [],
+      "needs": [
+        "peer container (udp_published_server)",
+        "published UDP port"
+      ],
       "action": "change",
       "reason": "exits [-6] under isolated static musl",
+      "category": "peer",
+      "note": "Aborts (-6) standalone because it needs a udp_published_server peer and a published bridge UDP port.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -32354,7 +32562,7 @@
         "socket",
         "tkill"
       ],
-      "slice": "8",
+      "slice": "later",
       "slice_reasons": [
         "2: gettid",
         "5: rt_sigprocmask x3",
@@ -32371,10 +32579,14 @@
       "diff_lines": [],
       "dynamic_run": null,
       "needs": [
-        "network"
+        "network",
+        "peer container (udp_published_client)",
+        "published UDP port"
       ],
       "action": "change",
       "reason": "exits [-999] under isolated static musl",
+      "category": "peer",
+      "note": "Times out waiting for UDP datagrams from an external udp_published_client peer.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
@@ -32904,7 +33116,7 @@
       "extra_calls": [
         "gettimeofday"
       ],
-      "slice": "check by hand",
+      "slice": "3",
       "slice_reasons": [
         "check by hand: unclassified syscall gettimeofday"
       ],
@@ -32927,6 +33139,7 @@
       ],
       "action": "keep",
       "reason": "",
+      "note": "Only calls gettimeofday (x86-64 __vdso_gettimeofday and __vdso_time), pairing with clock_gettime in slice 3.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 6,
@@ -32952,8 +33165,10 @@
         "write": 6
       },
       "extra_calls": [],
-      "slice": "1",
-      "slice_reasons": [],
+      "slice": "2",
+      "slice_reasons": [
+        "2: startup calls (DESIGN.md §7)"
+      ],
       "repeatable": true,
       "exit_codes": [
         0
@@ -33629,7 +33844,7 @@
       "build_err": "error[E0609]: no field `pc` on type `mcontext_t`",
       "calls": {},
       "extra_calls": [],
-      "slice": "check by hand",
+      "slice": "5",
       "slice_reasons": [
         "build failed"
       ],
@@ -33640,6 +33855,7 @@
       "needs": [],
       "action": "change",
       "reason": "build failed: error[E0609]: no field `pc` on type `mcontext_t`",
+      "note": "Installs SIGSEGV/SIGBUS sigaction handlers alongside pthread_create and madvise (slice 5); fails to compile on x86-64 due to mcontext_t.pc.",
       "arm_only": false,
       "has_arm_code": false,
       "lines": 0,
