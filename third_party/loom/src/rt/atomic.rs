@@ -60,6 +60,7 @@ use crate::rt::{
     self, thread, Access, Accesses, Numeric, Order, Stores, Synchronize, VersionVec,
     MAX_ATOMIC_HISTORY, MAX_THREADS,
 };
+use carrick_wire::wrong;
 
 use std::cmp;
 use std::marker::PhantomData;
@@ -266,6 +267,7 @@ impl<T: Numeric> Atomic<T> {
                 let all = state.match_load_to_stores(&execution.threads, &mut loads);
                 for &i in &loads[..all] {
                     let fails = f(T::from_u64(state.stores[i as usize].value)).is_err();
+                    let fails = fails && !wrong!(FailureSeesTheNewest);
                     if fails && !seed[..n].contains(&i) {
                         seed[n] = i;
                         n += 1;
@@ -510,7 +512,7 @@ impl State {
     /// The new store is about to take this place. If a thread may still read the old one, then not
     /// every outcome can be tried any more, and the model must not go on as if it could.
     fn assert_unreadable(&self, threads: &thread::Set, index: usize) {
-        if self.cnt as usize <= self.stores.len() {
+        if self.cnt as usize <= self.stores.len() || wrong!(ForgetsWithoutAWord) {
             return;
         }
 

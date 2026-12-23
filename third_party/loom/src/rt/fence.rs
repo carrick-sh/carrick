@@ -1,4 +1,5 @@
 use crate::rt::{self, atomic, Access, Execution, Location, VersionVec};
+use carrick_wire::wrong;
 
 use std::sync::atomic::Ordering;
 
@@ -12,7 +13,7 @@ pub(super) struct State {
 
 /// Implements atomic fence behavior
 pub(crate) fn fence(ordering: Ordering, location: Location) {
-    if ordering == Ordering::SeqCst {
+    if ordering == Ordering::SeqCst && !wrong!(FenceIsNoStep) {
         let all = rt::execution(|execution| {
             let objects = &mut execution.objects;
             *execution

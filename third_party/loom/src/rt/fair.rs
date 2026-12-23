@@ -1,4 +1,5 @@
 use crate::rt::{thread, MAX_THREADS};
+use carrick_wire::wrong;
 
 /// A set of threads: bit `i` is thread `i`.
 type Threads = u8;
@@ -83,7 +84,7 @@ impl Fair {
     }
 
     pub(super) fn must_wait(&self, id: thread::Id) -> bool {
-        self.of[id.as_usize()].waits_for & self.enabled != 0
+        self.of[id.as_usize()].waits_for & self.enabled != 0 && !wrong!(NobodyIsFair)
     }
 }
 

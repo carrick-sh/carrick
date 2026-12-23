@@ -25,6 +25,9 @@ So a thread that yields five times waits for whoever could have run all that tim
 is the fair scheduler of Musuvathi and Qadeer, *Fair stateless model checking*, PLDI 2008
 (`rt/fair.rs`).
 
+A thread's stack is used again in the next order (`rt/scheduler.rs`). That changes no order, and a model
+takes about a quarter of the time.
+
 `Builder::every_order` is new. It switches the search for short cuts off, so that a test can compare.
 
 ## What it still doesn't try
@@ -48,4 +51,5 @@ can show something that a `SeqCst` load forbids. That is a false alarm, never a 
   allows, which `standard.rs` works out without loom, and with really trying every order.
   `RANDOM_PROGRAMS=5000` tries more.
 
-Whoever changes something here plants the old fault again, and sees one of them fail.
+`src/mistakes.rs` lists faults that CI plants again, one at a time, and which of these tests must notice.
+Whoever finds another adds it there. That is the only thing here that needs a crate of ours.

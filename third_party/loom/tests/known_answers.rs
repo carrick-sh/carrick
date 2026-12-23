@@ -349,8 +349,9 @@ fn a_fence_is_a_step() {
     });
     // The second one has overwritten what the first wrote before its fence, and the third saw that.
     // It may still miss `x`, if its own fence came first.
-    assert!(got.contains(&vec![0, 1, both(2, 0), 1]), "{got:?}");
-    assert!(got.contains(&vec![0, 1, both(2, 1), 1]), "{got:?}");
+    let has = |x| got.contains(&vec![0, 1, both(2, x), 1]);
+    assert!(has(1), "no fence came last: {got:?}");
+    assert!(has(0), "no fence came first: {got:?}");
 }
 
 /// The limit counts how often a thread loses its CPU. When a thread can't go on, somebody else runs,
@@ -466,24 +467,46 @@ fn whoever_only_looks_for_a_message_can_find_one_or_none() {
         all.lock().unwrap().insert(rx.try_recv().ok());
         sender.join().unwrap();
     });
-    assert_eq!(*seen.lock().unwrap(), BTreeSet::from([None, Some(1)]));
+    let seen = seen.lock().unwrap();
+    let both = BTreeSet::from([None, Some(1)]);
+    assert!(*seen == both, "try_recv: only {seen:?}");
 }
 
-/// The other thread drops its own before or after we count.
+/// One thread drops its own before or after the other counts, whichever of them is ahead.
 #[test]
 fn a_count_can_come_before_or_after_a_drop() {
-    let seen = Arc::new(StdMutex::new(BTreeSet::new()));
-    let all = seen.clone();
-    loom::model(move || {
-        let ours = loom::sync::Arc::new(());
-        let theirs = ours.clone();
-        let other = thread::spawn(move || drop(theirs));
-        all.lock()
-            .unwrap()
-            .insert(loom::sync::Arc::strong_count(&ours));
-        other.join().unwrap();
-    });
-    assert_eq!(*seen.lock().unwrap(), BTreeSet::from([1, 2]));
+    use loom::sync::Arc as Counted;
+    for we_count in [true, false] {
+        let seen = Arc::new(StdMutex::new(BTreeSet::new()));
+        let all = seen.clone();
+        loom::model(move || {
+            let one = Counted::new(());
+            // Dropped at the end. If the thread that counts dropped it, that would be a step as well, and
+            // enough of a reason to try the other order.
+            let kept = Arc::new(one.clone());
+            let count = {
+                let (kept, all) = (kept.clone(), all.clone());
+                move || {
+                    all.lock().unwrap().insert(Counted::strong_count(&kept));
+                }
+            };
+            if we_count {
+                let other = thread::spawn(move || drop(one));
+                count();
+                other.join().unwrap();
+            } else {
+                let other = thread::spawn(count);
+                drop(one);
+                other.join().unwrap();
+            }
+            drop(kept);
+        });
+        let seen = seen.lock().unwrap();
+        assert!(
+            *seen == BTreeSet::from([1, 2]),
+            "strong_count: only {seen:?}"
+        );
+    }
 }
 
 /// The token brings with it what came before it. And a token doesn't end a `join`.

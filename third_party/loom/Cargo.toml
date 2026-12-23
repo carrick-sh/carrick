@@ -19,6 +19,8 @@ checkpoint = ["serde", "serde_json"]
 futures = []
 
 [dependencies]
+# For the faults that we plant again: `src/mistakes.rs`.
+carrick-wire.workspace = true
 cfg-if = "1.0.0"
 scoped-tls = "1.0.0"
 
@@ -34,6 +36,19 @@ tracing-subscriber = { version = "0.3.8", features = ["env-filter"] }
 
 [dev-dependencies]
 futures-util = "0.3.0"
+
+# Not the workspace's lints, because this is others' code. What clippy finds without being asked holds here
+# too, except where their code would have to change for it.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(carrick_planted)"] }
+[lints.clippy]
+disallowed_types = "allow"
+disallowed_methods = "allow"
+arc_with_non_send_sync = "allow"
+enum_variant_names = "allow"
+manual_next_back = "allow"
+needless_maybe_sized = "allow"
+non_canonical_clone_impl = "allow"
 
 [package.metadata.docs.rs]
 all-features = true

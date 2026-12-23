@@ -1,4 +1,5 @@
 use crate::rt::{execution, object, thread, MAX_ATOMIC_HISTORY, MAX_THREADS};
+use carrick_wire::wrong;
 
 #[cfg(feature = "checkpoint")]
 use serde::{Deserialize, Serialize};
@@ -379,7 +380,8 @@ impl Path {
                 let schedule = at.get_mut(&mut self.branches);
                 schedule.backtrack(thread, bound);
 
-                if schedule.threads[thread.as_usize()] == Thread::Yield {
+                let yielded = schedule.threads[thread.as_usize()] == Thread::Yield;
+                if yielded && !wrong!(YieldStaysBehind) {
                     // It had just yielded, and mustn't go on before somebody else has made a step.
                     // So the yield has to come before an earlier step of somebody else.
                     let theirs = |s: &Schedule| s.active_thread_index() != me;
@@ -521,7 +523,8 @@ impl Schedule {
 
             // Only taking the CPU away from a thread that could go on counts. If it can't, any other
             // may run.
-            if self.preemptions == bound && self.initial_active.is_some() {
+            let counts = self.initial_active.is_some() || wrong!(EverySwitchCounts);
+            if self.preemptions == bound && counts {
                 return;
             }
         }

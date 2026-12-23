@@ -57,6 +57,7 @@ carrick-machine    TH  TH  T   -   -
 carrick-mem        TH  T   T   G   G
 carrick-sync       TH  T   T   G   G
 carrick-wire       TH  T   T   G   G
+loom               T   T   T   -   -
 ";
 const TARGETS: [&str; 5] = [
     "x86_64-unknown-linux-gnu",
@@ -237,8 +238,9 @@ fn linted((what, who): &(String, char), krate: &str, target: &str) -> Option<Str
 /// A crate that is left out of a line gets none of its lints, and looks clean.
 #[test]
 fn every_crate_is_linted_where_its_code_is() {
-    let mut crates: Vec<_> = fs::read_dir(root().join("crates"))
-        .unwrap()
+    let mut crates: Vec<_> = ["crates", "third_party"]
+        .iter()
+        .flat_map(|dir| fs::read_dir(root().join(dir)).unwrap())
         .map(|krate| krate.unwrap().file_name().into_string().unwrap())
         .collect();
     crates.sort();
@@ -272,7 +274,8 @@ fn every_line_can_fail() {
     }
 }
 
-/// A crate that doesn't ask for the workspace's lints gets none of them, and looks clean.
+/// A crate that doesn't ask for the workspace's lints gets none of them, and looks clean. What others
+/// wrote, in `third_party`, has a list of its own in its `Cargo.toml`.
 #[test]
 fn every_crate_takes_the_lints() {
     for krate in fs::read_dir(root().join("crates")).unwrap() {

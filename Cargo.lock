@@ -140,6 +140,7 @@ dependencies = [
  "carrick-sync",
  "carrick-wire",
  "libc",
+ "loom",
  "serde",
  "serde_json",
  "sha2",
@@ -324,6 +325,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 name = "loom"
 version = "0.7.3"
 dependencies = [
+ "carrick-wire",
  "cfg-if",
  "futures-util",
  "generator",

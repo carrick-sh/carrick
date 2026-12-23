@@ -1,4 +1,5 @@
 use crate::rt::MAX_ATOMIC_HISTORY;
+use carrick_wire::wrong;
 
 /// A set of stores: bit `i` is the one at `State::stores[i]`.
 pub(super) type Stores = u32;
@@ -44,7 +45,9 @@ impl Order {
 
     /// `rmw` took its value from `store`.
     pub(super) fn follows_at_once(&mut self, store: usize, rmw: usize) {
-        self.next[store] = Some(rmw as u8);
+        if !wrong!(StoreGetsLost) {
+            self.next[store] = Some(rmw as u8);
+        }
         self.later[store] |= 1 << rmw;
         self.complete();
     }

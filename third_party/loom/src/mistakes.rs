@@ -1,0 +1,43 @@
+//! Faults that loom 0.7.3 had, and others that nobody would notice in a model that passes. Each can be
+//! planted again, and these tests must notice.
+#![allow(missing_docs)] // What the macro makes.
+carrick_wire::mistakes! {
+    /// Of all that threads did to an atomic, only the last access counts. 0.7.3 had this one.
+    OneLastAccess => ["loom a_thread_that_reads_before_it_writes_hides_nobody"
+        says "load, store: the model doesn't reach [["];
+    /// A limit also counts the switches away from a thread that can't go on. 0.7.3 had this one.
+    EverySwitchCounts => ["loom a_limit_does_not_count_a_switch_from_a_thread_that_waits"
+        says "limit 0: the model doesn't reach [["];
+    /// A thread that has just yielded isn't tried at an earlier point. 0.7.3 had this one.
+    YieldStaysBehind => ["loom a_thread_that_has_yielded_can_still_come_before_a_later_step"
+        says "yield, fetch_add: the model doesn't reach [["];
+    /// With a limit, nobody tries to run a thread until it has to wait for a lock.
+    WaitingIsNoStep => ["loom a_thread_can_run_until_it_needs_a_lock_that_is_held"
+        says "limit 1: the model doesn't reach [["];
+    /// Whoever tries a lock comes after its unlock, and never before. 0.7.3 had this one.
+    TryLockIgnoresUnlocks => ["loom whoever_only_tries_a_lock_can_fail"
+        says "try_lock: the model doesn't reach [["];
+    /// Whoever takes a lock blocks those who only try it. 0.7.3 had this one.
+    WhoeverTriesIsBlocked => ["loom whoever_only_tries_a_lock_can_fail"
+        says "try_lock: the model doesn't reach [["];
+    /// Nobody asks whether looking for a message could come before it was sent. 0.7.3 had this one.
+    LookingIsNoStep => ["loom whoever_only_looks_for_a_message_can_find_one_or_none"
+        says "try_recv: only {"];
+    /// A `compare_exchange` that fails sees only the newest value. 0.7.3 had this one.
+    FailureSeesTheNewest => ["loom a_compare_exchange_that_fails_may_see_an_old_value"
+        says "compare_exchange: the model doesn't reach [["];
+    /// Another store may come between a value and the read-modify-write that took it. 0.7.3 had this one.
+    StoreGetsLost => ["loom a_store_beside_a_read_modify_write_is_not_lost"
+        says "store, fetch_add: the model doesn't reach [], and reaches [["];
+    /// An old value goes, although a thread may still read it, and nobody says so. 0.7.3 had this one.
+    ForgetsWithoutAWord => ["loom a_model_with_too_many_values_stops"
+        says "test did not panic as expected"];
+    /// Nothing can come just before a full fence. 0.7.3 had this one.
+    FenceIsNoStep => ["loom a_fence_is_a_step" says "no fence came first: {"];
+    /// An `unpark` ends whatever its thread waits for. 0.7.3 had this one.
+    UnparkEndsAJoin => ["loom a_token_ends_a_park_and_nothing_else" says "assertion failed: state.notified"];
+    /// Counting the owners of an `Arc` doesn't depend on who has let go of it.
+    CountIgnoresDrops => ["loom a_count_can_come_before_or_after_a_drop" says "strong_count: only {"];
+    /// Two threads that spin take turns for ever.
+    NobodyIsFair => ["loom acq_rel" says "Model exceeded maximum number of branches"];
+}

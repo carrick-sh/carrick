@@ -1,4 +1,5 @@
 use crate::rt::{thread, VersionVec, MAX_THREADS};
+use carrick_wire::wrong;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Access {
@@ -38,6 +39,9 @@ impl Access {
 
 impl Accesses {
     pub(crate) fn set(&mut self, thread: thread::Id, path_id: usize, version: &VersionVec) {
+        if wrong!(OneLastAccess) {
+            self.0 = Default::default();
+        }
         self.0[thread.as_usize()] = Some(Access::new(path_id, version));
     }
 

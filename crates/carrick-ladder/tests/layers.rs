@@ -56,7 +56,7 @@ const TABLE: &[Row] = &[
     ("carrick-bare", &["carrick-arch", "carrick-cpu-x86", "carrick-cpu-arm64", "carrick-machine",
         "carrick-kvm", "carrick-hvf", "carrick-wire"], NONE),
     // Our copy of somebody else's crate. Only tests use it.
-    ("loom", &[], &["cfg-if", "generator", "scoped-tls", "serde", "serde_json", "tracing",
+    ("loom", &["carrick-wire"], &["cfg-if", "generator", "scoped-tls", "serde", "serde_json", "tracing",
         "tracing-subscriber"]),
 ];
 /// The runner may use anything.

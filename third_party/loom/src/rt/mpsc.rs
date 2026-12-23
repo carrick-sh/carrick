@@ -1,4 +1,5 @@
 use crate::rt::{object, Access, Location, Synchronize, VersionVec};
+use carrick_wire::wrong;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering::{Acquire, Release};
 
@@ -180,6 +181,7 @@ impl State {
         limited: bool,
     ) -> impl Iterator<Item = &Access> {
         let (one, two) = match action {
+            Action::MsgSend if wrong!(LookingIsNoStep) => (&self.last_send_access, &None),
             Action::MsgSend => (&self.last_send_access, &self.last_try_access),
             // Waiting for a message can't come before it was sent. See `rt::mutex` for the limit.
             Action::MsgRecv if !limited => (&self.last_recv_access, &None),

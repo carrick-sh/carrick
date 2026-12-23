@@ -2,6 +2,7 @@
 //! which comes first. Two `unpark`s before a `park` leave one token. With a `park` between them, there
 //! are two.
 use crate::rt::{self, object, thread, Access, Accesses, Location, VersionVec};
+use carrick_wire::wrong;
 
 /// One thread's token.
 #[derive(Debug, Default)]
@@ -56,7 +57,7 @@ pub(crate) fn unpark(thread: thread::Id, location: Location) {
 
         let thread = &mut execution.threads[thread];
         let waits = thread.operation.as_ref().map(|o| o.object()) == Some(state.erase());
-        if waits && thread.is_blocked() {
+        if (waits || wrong!(UnparkEndsAJoin)) && thread.is_blocked() {
             thread.set_runnable();
         }
     })

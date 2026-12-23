@@ -1,5 +1,6 @@
 use crate::rt::object;
 use crate::rt::{thread, Access, Accesses, Location, Synchronize, VersionVec};
+use carrick_wire::wrong;
 
 use std::sync::atomic::Ordering::{Acquire, Release};
 
@@ -140,8 +141,9 @@ impl Mutex {
                 }
 
                 if let Some(operation) = thread.operation.as_ref() {
+                    let waits = operation.action() == object::Action::Mutex(Action::Lock);
                     if operation.object() == self.state.erase()
-                        && operation.action() == object::Action::Mutex(Action::Lock)
+                        && (waits || wrong!(WhoeverTriesIsBlocked))
                     {
                         let location = operation.location();
                         trace!(state = ?self.state, thread = ?id,
@@ -177,7 +179,10 @@ impl State {
         action: Action,
         limited: bool,
     ) -> impl Iterator<Item = &Access> {
-        let unlocks = limited || action == Action::TryLock;
+        let unlocks = match action {
+            Action::TryLock => !wrong!(TryLockIgnoresUnlocks),
+            _ => limited && !wrong!(WaitingIsNoStep),
+        };
         self.last_access
             .iter()
             .chain(self.unlocks.iter().filter(move |_| unlocks))

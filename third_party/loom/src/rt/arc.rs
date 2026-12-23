@@ -1,5 +1,6 @@
 use crate::rt::object;
 use crate::rt::{self, thread, Access, Accesses, Location, Synchronize, VersionVec};
+use carrick_wire::wrong;
 
 use std::sync::atomic::Ordering::{Acquire, Release, SeqCst};
 
@@ -172,6 +173,7 @@ impl State {
         let (some, others) = match action {
             Action::RefInc => (&self.inspections, None),
             Action::RefDec => (&self.decs, Some(&self.inspections)),
+            Action::Inspect if wrong!(CountIgnoresDrops) => (&self.incs, None),
             Action::Inspect => (&self.decs, Some(&self.incs)),
         };
         some.iter()

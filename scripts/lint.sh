@@ -26,7 +26,8 @@ lint() {
 # Not here: `carrick-ladder/programs`, because `rustc` builds them without Cargo.
 lint --workspace --all-targets --target x86_64-unknown-linux-gnu -- $tests
 lint --workspace --lib --bins --target x86_64-unknown-linux-gnu \
-    --exclude carrick-ladder --exclude carrick-bare --exclude carrick-cpu-x86 --exclude carrick-cpu-arm64 -- $all
+    --exclude carrick-ladder --exclude carrick-bare --exclude carrick-cpu-x86 --exclude carrick-cpu-arm64 \
+    --exclude loom -- $all
 # The Mac's adapter is empty anywhere else, and so are its tests.
 lint --workspace --all-targets --target aarch64-apple-darwin -- $tests
 lint --no-deps --target aarch64-apple-darwin -p carrick-hvf -p carrick-machine -- $all
