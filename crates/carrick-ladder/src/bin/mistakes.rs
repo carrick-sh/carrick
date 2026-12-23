@@ -17,6 +17,7 @@ fn main() -> ExitCode {
     const LIMIT: Duration = Duration::from_secs(300);
 
     let all = [
+        carrick_bare::mistakes::MISTAKES,
         carrick_cpu_arm64::mistakes::MISTAKES,
         carrick_cpu_x86::mistakes::MISTAKES,
         carrick_machine::mistakes::MISTAKES,
