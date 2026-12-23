@@ -1197,6 +1197,8 @@ A job is an object, not a thread. Every step is a grant:
 
 **Only the CPU that has asked for a command hears it,** and a CPU that a test holds hears nothing. So a test that holds a program and then sends a kill must know that they are on two CPUs. `apart` in `jobs.rs` arranges it: it also holds the control thread, just after it has asked.
 
+*Under Miri,* as in 1.3b: `a_killed_writer_leaves_its_room`, `two_programs_that_end_at_once_are_both_reported`, `stop_ends_everything_and_halts`, `a_stop_beside_a_launch` and `kills_at_any_time`, that one with 4 programs.
+
 *On real CPUs,* in `line.rs`: `a_kill_ends_any_program` and `a_stop_ends_every_program`, with one that sleeps, one that prints for ever and one on each CPU that computes; `a_kill_for_a_program_that_is_over` (`KillsWhatIsOver`); `a_kill_ends_the_grace` (`NoKillInTheGrace`).
 
 ## 1.4 `carrick`, the host library (A)

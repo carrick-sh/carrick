@@ -680,7 +680,7 @@ impl Crowd {
 /// answers in any order. In the end it stops the machine while they run.
 #[test]
 fn kills_at_any_time() {
-    const JOBS: usize = 400;
+    const JOBS: usize = if cfg!(miri) { 4 } else { 400 };
     alone("kills_at_any_time", || {
         let mut all = Crowd {
             host: boot(4),
