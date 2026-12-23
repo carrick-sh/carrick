@@ -261,7 +261,9 @@ pub struct Seat {
     /// Whose seat this is: a [`Thread`], and the thread's one count on itself. Null until it [`may_run`].
     thread: Cell<*const ()>,
     state: Cell<SeatState>,
-    /// The next one in the run queue.
+    /// Its neighbours in the run queue, which only change under that one's lock. The first one there has nobody
+    /// before it, and neither has one that isn't there.
+    before: Cell<Option<NonNull<Seat>>>,
     next: Cell<Option<NonNull<Seat>>>,
     cpu: OnCpu<AtomicU32>,
 }
@@ -287,6 +289,7 @@ impl Seat {
             stack: Cell::new(None),
             thread: Cell::new(ptr::null()),
             state: Cell::new(SeatState::Away),
+            before: Cell::new(None),
             next: Cell::new(None),
             cpu: OnCpu::new(AtomicU32::new(0)),
         }
@@ -406,18 +409,8 @@ impl RunQueue {
             "a thread was queued before it was saved",
         );
         match joins {
-            Joins::AtTheFront => {
-                this.next.set(self.first.replace(seat));
-                self.last = self.last.or(Some(seat))
-            }
-            Joins::AtTheEnd => {
-                this.next.set(None);
-                match self.last.replace(seat) {
-                    // SAFETY: it is in the queue.
-                    Some(last) => unsafe { last.as_ref() }.next.set(Some(seat)),
-                    None => self.first = Some(seat),
-                }
-            }
+            Joins::AtTheFront => self.join(None, seat, self.first),
+            Joins::AtTheEnd => self.join(self.last, seat, None),
         }
         let best = this.cpu.last();
         let cpu = if self.asleep & bit(best) != 0 {
@@ -437,35 +430,52 @@ impl RunQueue {
         }
         // SAFETY: it is in the queue.
         let this = unsafe { seat.as_ref() };
-        self.first = this.next.take();
-        if self.first.is_none() {
-            self.last = None;
-        }
+        self.link(None, this.next.take());
         this.state.set(SeatState::Saved);
         Some(seat)
     }
-    /// It is the next to run, if it's here at all. Says whether a CPU has to look here for it that has a thread.
-    fn hurry(&mut self, seat: NonNull<Seat>) -> bool {
-        let mut before: Option<NonNull<Seat>> = None;
-        let mut next = self.first;
-        while let Some(this) = next {
-            // SAFETY: both are in the queue.
-            let (at, before_it) = unsafe { (this.as_ref(), before.map(|before| before.as_ref())) };
-            next = at.next.get();
-            if this != seat {
-                before = Some(this);
-                continue;
-            }
-            if let Some(before_it) = before_it {
-                before_it.next.set(next);
-                if next.is_none() {
-                    self.last = before
-                }
-                at.next.set(self.first.replace(this))
-            }
-            return self.nobody_comes();
+    /// These two are neighbours from now on. Without a `before`, `next` is the first of all, and without a `next`,
+    /// `before` is the last.
+    fn link(&mut self, before: Option<NonNull<Seat>>, next: Option<NonNull<Seat>>) {
+        match before {
+            // SAFETY: it is in the queue.
+            Some(before) => unsafe { before.as_ref() }.next.set(next),
+            None => self.first = next,
         }
-        false
+        match next {
+            // SAFETY: as above.
+            Some(next) => unsafe { next.as_ref() }.before.set(before),
+            None => self.last = before,
+        }
+    }
+    /// Between these two, which are neighbours, or at one end.
+    fn join(
+        &mut self,
+        before: Option<NonNull<Seat>>,
+        seat: NonNull<Seat>,
+        next: Option<NonNull<Seat>>,
+    ) {
+        self.link(before, Some(seat));
+        self.link(Some(seat), next)
+    }
+    /// It is the next to run, if it's here at all. Says whether a CPU has to look here for it that has a thread.
+    ///
+    /// Whoever ends a container calls this for each process in it, under the lock that every CPU wants. So it
+    /// doesn't look through the queue.
+    ///
+    /// # Safety
+    /// `seat` is that of a thread, which stays until this returns.
+    unsafe fn hurry(&mut self, seat: NonNull<Seat>) -> bool {
+        if self.first != Some(seat) {
+            // SAFETY: the caller's. Its CPU may change the rest of it just now, and these two are the queue's.
+            let this = unsafe { seat.as_ref() };
+            let Some(before) = this.before.get() else {
+                return false;
+            };
+            self.link(Some(before), this.next.get());
+            self.join(None, seat, self.first)
+        }
+        self.nobody_comes()
     }
     /// Then each CPU may have a program that never calls, and the first thread here would wait for that.
     fn nobody_comes(&self) -> bool {
@@ -651,9 +661,9 @@ unsafe fn ready<A: Arch>(seat: NonNull<Seat>, at: &mut At<'_, Drain>) {
 pub(crate) fn hurry<A: Arch>(seat: &Seat, at: &mut At<'_, MembersL>) {
     if !wrong!(KilledWaitsItsTurn) {
         let desk = Desk::<A>::here();
-        let looks = desk
-            .queue
-            .with(at, |queue, _| queue.hurry(NonNull::from(seat)));
+        let seat = NonNull::from(seat);
+        // SAFETY: we have it from the caller.
+        let looks = desk.queue.with(at, |queue, _| unsafe { queue.hurry(seat) });
         if looks && !wrong!(KillerForgetsWhoWaits) {
             desk.cpu.came.set(true)
         }
@@ -1048,27 +1058,31 @@ mod tests {
             all.iter().position(|one| next == NonNull::from(one))
         })
     }
-    /// From each place in a queue, and when it isn't there. Whoever comes after that is still the last.
+    /// Two of them, one after the other, from each place in a queue, and when one isn't there. Whoever comes after
+    /// that is still the last.
     #[test]
     fn a_killed_thread_is_the_next_to_run() {
-        for (killed, wanted) in [
-            (0, [0, 1, 2, 3]),
-            (1, [1, 0, 2, 3]),
-            (2, [2, 0, 1, 3]),
-            (3, [0, 1, 2, 3]),
-        ] {
+        for (one, other) in (0..4).flat_map(|one| (0..4).map(move |other| (one, other))) {
             let mut queue = RunQueue::new(1);
             let all = [CpuId(0); 4].map(seat);
             for one in &all[..3] {
                 put(&mut queue, one);
             }
-            let looks = queue.hurry(NonNull::from(&all[killed]));
-            assert_eq!(looks, killed < 3, "{killed} is in the queue");
+            let mut wanted = [0, 1, 2, 3];
+            for killed in [one, other] {
+                // SAFETY: as in `put`.
+                let looks = unsafe { queue.hurry(NonNull::from(&all[killed])) };
+                assert_eq!(looks, killed < 3, "{killed} is in the queue");
+                if killed < 3 {
+                    let place = wanted.iter().position(|n| *n == killed).unwrap();
+                    wanted[..=place].rotate_right(1)
+                }
+            }
             put(&mut queue, &all[3]);
             assert_eq!(
                 order(&mut queue, &all),
                 wanted.map(Some),
-                "{killed} was killed"
+                "{one} was killed, then {other}"
             );
         }
     }
