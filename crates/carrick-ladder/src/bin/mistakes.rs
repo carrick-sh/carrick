@@ -10,11 +10,14 @@ fn main() -> ExitCode {
 
 #[cfg(carrick_planted)]
 fn main() -> ExitCode {
-    use carrick_ladder::plant::{Ran, check, forgotten, watch};
+    use carrick_ladder::plant::{How, Ran, check, forgotten, watch};
+    use carrick_wire::Planted;
     use std::{collections::BTreeSet, env, fs, path::Path, process::Command, time::Duration};
 
     /// Far longer than any test takes. Each has a limit of its own, and says what it waited for.
     const LIMIT: Duration = Duration::from_secs(300);
+    /// The compiler that has Miri. `checks.yml` installs it.
+    const NIGHTLY: &str = "+nightly-2026-12-22";
 
     let all = [
         carrick::mistakes::MISTAKES,
@@ -31,19 +34,40 @@ fn main() -> ExitCode {
     ]
     .concat();
 
+    // Only what shows nowhere else, or it would take hours.
+    let miri = env::args().nth(1).is_some_and(|only| only == "miri");
+    let (on, all): (_, Vec<_>) = if miri {
+        let only = |mistake: &Planted| mistake.only_on == Some("miri");
+        ("miri", all.into_iter().filter(only).collect())
+    } else {
+        (env::consts::ARCH, all)
+    };
+
     // As CI runs it, but for its name.
     let run = |test: &str, plant: Option<&str>| -> Ran {
         let (package, path) = test.split_once(' ').expect("`package test::path`");
-        let mut cargo = Command::new(env!("CARGO"));
+        let mut cargo = if miri {
+            let mut cargo = Command::new("cargo");
+            let flags = "-Zmiri-ignore-leaks -Zmiri-env-forward=CARRICK_PLANTED";
+            cargo.env("MIRIFLAGS", flags).args([NIGHTLY, "miri"]);
+            cargo
+        } else {
+            Command::new(env!("CARGO"))
+        };
         cargo.args(["test", "--locked", "--no-fail-fast", "--tests", "-p"]);
         cargo.args([package, "--", "--exact", path]);
         match plant {
             Some(name) => cargo.env("CARRICK_PLANTED", name),
             None => cargo.env_remove("CARRICK_PLANTED"),
         };
-        watch(cargo, LIMIT)
+        let mut ran = watch(cargo, LIMIT);
+        // It ends the whole process there.
+        if miri && ran.how == How::NoVerdict && ran.said.contains("error: Undefined Behavior: ") {
+            ran.how = How::Failed
+        }
+        ran
     };
-    let mut report = check(&all, env::consts::ARCH, &run);
+    let mut report = check(&all, on, &run);
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let have_a_list: BTreeSet<String> = ["crates", "third_party"]
@@ -53,7 +77,9 @@ fn main() -> ExitCode {
         .filter(|krate| krate.path().join("src/mistakes.rs").exists())
         .map(|krate| krate.file_name().into_string().expect("a crate's name"))
         .collect();
-    report.errors.append(&mut forgotten(&have_a_list, &all));
+    if !miri {
+        report.errors.append(&mut forgotten(&have_a_list, &all));
+    }
 
     for error in &report.errors {
         eprintln!("\n{error}");

@@ -11,7 +11,7 @@ use crate::{
 use carrick_arch::{Arch, Frame, PAGE};
 use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MaySleep};
 use carrick_wire::{
-    Atomics, Count, Gpa, StartError, check, index, laid_out, low_byte, must, wrong,
+    Atomics, Count, Gpa, StartError, check, index, laid_out, low_byte, must, order, wrong,
 };
 use core::{
     alloc::Layout,
@@ -299,12 +299,14 @@ impl<S: Sys> Frames<S> {
     }
     /// One less has it. True if that was the last one.
     fn let_go(&self, frame: Frame) -> bool {
-        let old = self.count_of(frame).fetch_sub(1, Release);
+        // As for a `Ref`: the next owner's writes come after all of ours.
+        let order = order!(Release, AFrameGoesInSilence);
+        let old = self.count_of(frame).fetch_sub(1, order);
         check(
             matches!(Now::read(old), Now::Out(_)),
             "PAGE: a frame came back that wasn't out",
         );
-        if old == 1 {
+        if old == 1 && !wrong!(TheLastOnAFrameLooksAtNothing) {
             fence(Acquire);
         }
         old == 1
