@@ -5,6 +5,10 @@ use carrick_wire::Ends;
 use std::{cell::Cell, sync::atomic::AtomicU32, thread};
 
 const PLACES: usize = 4;
+/// The only one that is sent. A place that nobody has written to has it too, so whoever reads a place too early
+/// still gets the right number. What is wrong then is the slot, whichever side was faster.
+const NUMBER: u32 = 0;
+
 /// Its tail, its head, and its places.
 #[derive(Default)]
 struct Ring([AtomicU32; 2 + PLACES]);
@@ -13,49 +17,44 @@ impl Ring {
         let [tail, head, places @ ..] = &self.0;
         Ends { tail, head, places }
     }
-    fn send(&self, number: u32) {
-        let _nobody_sleeps = self.ends().push(number);
+    fn send(&self) {
+        let _nobody_sleeps = self.ends().push(NUMBER);
     }
-    fn next(&self) -> u32 {
-        loop {
-            if let Some(number) = self.ends().pop().expect("a number that was sent") {
-                return number;
-            }
+    fn receive(&self) {
+        while self.ends().pop() != Ok(Some(NUMBER)) {
             thread::yield_now()
         }
     }
 }
-/// A plain number that belongs to each number in the ring.
-struct Slots([Cell<u32>; PLACES]);
-// SAFETY: a number is on one side at a time, and only that side uses what belongs to it.
-unsafe impl Sync for Slots {}
-impl Slots {
-    fn of(&self, number: u32) -> &Cell<u32> {
-        &self.0[number as usize]
-    }
-}
+/// Plain memory. Whoever has the number uses it.
+struct Slot(Cell<u32>);
+// SAFETY: the number is on one side at a time.
+unsafe impl Sync for Slot {}
 
-/// What the other side wrote before it sent the number.
+/// Whoever receives the number sees what the other side wrote before it sent it.
 #[test]
 fn what_belongs_to_a_number_comes_with_it() {
+    /// Each place has its turn three times.
     const ROUNDS: u32 = 3 * PLACES as u32;
-    let (there, back) = (Ring::default(), Ring::default());
-    let slots = &Slots(Default::default());
+    let (there, back) = (&Ring::default(), &Ring::default());
+    let slot = &Slot(Cell::new(0));
+    let mut found = Vec::new();
     thread::scope(|s| {
-        s.spawn(|| {
+        s.spawn(move || {
             for _ in 0..ROUNDS {
-                let number = there.next();
-                let slot = slots.of(number);
-                slot.set(slot.get() + 1);
-                back.send(number)
+                there.receive();
+                slot.0.set(slot.0.get() + 1);
+                back.send()
             }
         });
         for round in 0..ROUNDS {
-            let number = round % PLACES as u32;
-            slots.of(number).set(round);
-            there.send(number);
-            assert_eq!(back.next(), number);
-            assert_eq!(slots.of(number).get(), round + 1);
+            slot.0.set(10 * round);
+            there.send();
+            back.receive();
+            found.push(slot.0.get())
         }
     });
+    // Only now, because neither side can go on without the other.
+    let want: Vec<_> = (0..ROUNDS).map(|round| 10 * round + 1).collect();
+    assert_eq!(found, want);
 }
