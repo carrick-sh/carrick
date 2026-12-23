@@ -152,10 +152,7 @@ impl<'a> FirstStack<'a> {
         for (key, value) in self.about(Word(random_at), Word(platform_at)) {
             to(bytes_of(&Aux { key, value }))?;
         }
-        to(must(
-            [0; 16].get(..self.zeros),
-            "they only fill up 16 bytes",
-        ))?;
+        to(zeros(self.zeros))?;
         to(&self.random)?;
         to(platform)?;
         strings_of(self.payload).try_for_each(|text| to(text.to_bytes_with_nul()))
@@ -212,4 +209,10 @@ fn args<'a>(payload: &Payload<'a>) -> impl Iterator<Item = &'a CStr> + use<'a> {
 }
 fn strings_of<'a>(payload: &Payload<'a>) -> impl Iterator<Item = &'a CStr> + use<'a> {
     args(payload).chain(payload.env())
+}
+/// Fills up to a whole 16 bytes.
+///
+/// Bare: a count of bytes, and as many zeros.
+fn zeros(len: usize) -> &'static [u8] {
+    must([0; 16].get(..len), "they only fill up 16 bytes")
 }
