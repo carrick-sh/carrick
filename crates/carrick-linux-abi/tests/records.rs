@@ -45,6 +45,10 @@ fn at<T>(place: &T) -> u64 {
 fn place<T>(there: &mut T) -> u64 {
     (&raw mut *there).expose_provenance() as u64
 }
+/// As a program writes it. On arm64 this test's own addresses are above those that a `UserVa` may have.
+fn word(number: u64) -> Word {
+    Cursor::new(bytes_of(&number)).take().unwrap()
+}
 /// Lets Linux write somewhere, twice, over different bytes. Returns what it wrote, and which bytes those were.
 fn writes(mut ask: impl FnMut(u64) -> Result<u64, i32>) -> ([u8; 512], Vec<Range<usize>>) {
     let [first, second] = [0xaa, 0x55].map(|before| {
@@ -144,7 +148,7 @@ fn each_field_is_where_the_libc_crate_has_it() {
         st_size = 8, st_blksize = 9, st_blocks = 10, st_atime = 11, st_atime_nsec = 12,
         st_mtime = 13, st_mtime_nsec = 14, st_ctime = 15, st_ctime_nsec = 16,
     });
-    let [one, two, three] = [1, 2, 3].map(|n| Word::from(carrick_arch::UserVa::new(n).unwrap()));
+    let [one, two, three] = [1, 2, 3].map(word);
     places!(libc::timespec, TimeSpec::from(Duration::new(1, 2)), { tv_sec = 1, tv_nsec = 2, });
     places!(libc::rlimit64, Rlimit { soft: Limit(1), hard: Limit(2) }, { rlim_cur = 1, rlim_max = 2, });
     places!(libc::iovec, Iovec { base: one, len: two }, { iov_base = 1, iov_len = 2, });
@@ -267,11 +271,9 @@ fn a_pipe_takes_pieces_and_says_when_it_is_ready() {
     let open = Flags::RDWR.with(Flags::APPEND).with(Flags::LARGEFILE);
     assert_eq!(how(null.as_raw_fd() as u32), Ok(bits(open)));
 
-    let word = |from: &'static [u8]| (from.as_ptr().addr() as u64, from.len() as u64);
-    let piece = |from| {
-        let (base, len) = word(from);
-        let [base, len] = [base, len].map(|n| carrick_arch::UserVa::new(n).unwrap().into());
-        Iovec { base, len }
+    let piece = |from: &'static [u8]| Iovec {
+        base: word(from.as_ptr().expose_provenance() as u64),
+        len: word(from.len() as u64),
     };
     let ready = |fd: u32| {
         let word = |fd| Cursor::new(bytes_of(&fd)).take::<FdWord>().unwrap();
@@ -334,7 +336,6 @@ fn a_pipe_that_nobody_reads_says_so() {
 fn an_action_is_the_kernels_own_record() {
     let signal = Signal::SIGUSR2;
     let number = u64::from(signal.get());
-    let word = |n| Word::from(carrick_arch::UserVa::new(n).unwrap());
     let flags = SigActionFlags::RESTART.with(SigActionFlags::RESTORER);
     let ours = SigAction {
         handler: word(0x1111),
@@ -410,7 +411,6 @@ fn a_set_is_8_bytes_long() {
 fn another_stack_has_a_place_and_a_length() {
     std::thread::spawn(|| {
         let room = vec![0u8; 1 << 16];
-        let word = |n| Word::from(carrick_arch::UserVa::new(n).unwrap());
         let [base, len] = [room.as_ptr().addr() as u64, 1 << 16].map(word);
         let ask = |new: &SigStack| ask(host::SYS_SIGALTSTACK, [at(new), 0]);
         let now = || whole::<SigStack>(|to| self::ask(host::SYS_SIGALTSTACK, [0, to]));
