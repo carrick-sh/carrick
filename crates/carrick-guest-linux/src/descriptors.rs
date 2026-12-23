@@ -376,8 +376,6 @@ fn no_memory(NoMemory: NoMemory) -> Errno {
     Errno::ENOMEM
 }
 /// So many more are needed.
-///
-/// Bare: a count of descriptors.
 struct TooFewRooms {
     missing: usize,
 }
@@ -389,8 +387,6 @@ struct Rooms<S: Sys> {
 impl<S: Sys> Rooms<S> {
     /// So that no part needs frames that lie side by side. The list of parts does, from 21,761 rooms on: 32 of them for
     /// 524,288. Without those, a fork says ENOMEM although there may be enough memory in small pieces.
-    ///
-    /// Bare: a count of rooms.
     const PART: usize = PAGE / size_of::<Room<S>>();
     fn new() -> Rooms<S> {
         let parts = Array::new();

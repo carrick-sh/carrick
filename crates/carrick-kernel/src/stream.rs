@@ -147,6 +147,8 @@ impl<S: Sys> Stream<S> {
         }
     }
     /// Waits until nobody else writes, and then until there is room for these bytes. Whoever gets it calls `wrote`.
+    ///
+    /// Bare: a count of bytes.
     fn turn<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
@@ -469,9 +471,15 @@ impl<S: Sys> Outgoing<S> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum OutWant {
     /// A writer: nobody else has the turn. If so many bytes fit, it gets the room with it.
-    Turn { at_once: u64 },
+    Turn {
+        /// Bare: a count of bytes.
+        at_once: u64,
+    },
     /// The one that has the turn: so many bytes fit.
-    Room { at_once: u64 },
+    Room {
+        /// Bare: a count of bytes.
+        at_once: u64,
+    },
     /// The channel itself: there are bytes, and the slot is here.
     ToSend,
     /// A job: the host has the first `n` bytes, or never will.
