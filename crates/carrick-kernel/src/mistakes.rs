@@ -213,6 +213,12 @@ carrick_wire::mistakes! {
     /// A kill comes for a job that is over, and the kernel stops.
     FinishedJobIsAMistake => ["carrick-ladder a_kill_for_a_finished_job_is_no_mistake"
         says "a kill for a job that isn't there"];
+    /// The host has written less than its command says, and the rest is from an earlier one.
+    AnotherLengthPasses => ["carrick-ladder a_command_of_another_length_stops_the_kernel"
+        says "passes, and should stop"];
+    /// A command names something that its verb has no use for, and the kernel doesn't look at it.
+    SaysTooMuchAndPasses => ["carrick-ladder a_command_that_says_too_much_stops_the_kernel"
+        says "passes, and should stop"];
     /// A job has news while another one's are on their way, and nobody hears of it.
     SecondReportIsLost => ["carrick-ladder two_programs_that_end_at_once_are_both_reported"
         says "of two, one after the other"];

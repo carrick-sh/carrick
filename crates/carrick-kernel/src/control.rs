@@ -100,7 +100,7 @@ fn read<S: Sys>(
     let payload = buffer.part(size_of::<Command>(), index(command.payload.into()));
     let payload = must(payload, SENSELESS);
     check(
-        len == (size_of::<Command>() + payload.len()) as u64,
+        len == (size_of::<Command>() + payload.len()) as u64 || wrong!(AnotherLengthPasses),
         SENSELESS,
     );
     // Each says only what it needs.
@@ -116,7 +116,8 @@ fn read<S: Sys>(
         stdio: [Offer::NONE; 3],
         payload: 0,
     };
-    check(bytes_of(&command) == bytes_of(&needed), SENSELESS);
+    let says_more = bytes_of(&command) != bytes_of(&needed);
+    check(!says_more || wrong!(SaysTooMuchAndPasses), SENSELESS);
     (verb, command, Bytes::new(at, &[]))
 }
 

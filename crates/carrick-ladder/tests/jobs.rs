@@ -6,20 +6,21 @@
 use carrick_arch::{Arch, Ticks};
 use carrick_kernel::{Cx, Launch, Personality, Roles, run};
 use carrick_ladder::{
-    alone::alone,
+    alone::{alone, stops},
     fake_cpu::{Asked, FakeCpu, Host, Step},
     hoard::{ENOUGH, Hoard, SIZES},
     hosted::{
         CODE, DONE, Dice, EXITED, HERE, LEAVE, PAGE, Slow, THERE, WAIT, boot, boot_with, code,
-        kill, kill_without_interrupt, launch, launch_as, only_one_is_at, page, refused, sorted,
-        stop, stop_beside, took, write, writers,
+        kill, kill_without_interrupt, launch, launch_as, only_one_is_at, page, refused, short,
+        sorted, stop, stop_beside, took, write, writers,
     },
     toy::{PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
 };
 use carrick_mem::{Bytes, Sys};
 use carrick_sync::{At, Ended, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
-    Count, Cursor, End, HostError, How, News, Offer, PersonalityName, Request, StartError, bytes_of,
+    Command, Count, Cursor, End, HostError, How, News, Offer, PersonalityName, Request, StartError,
+    Verb, bytes_of,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -571,6 +572,34 @@ fn a_kill_for_a_finished_job_is_no_mistake() {
         assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)]);
         stop(host)
     })
+}
+/// Only a broken host sends this.
+fn senseless(command: &Command, payload: &[u8]) {
+    let mut host = boot(1);
+    let wanted = host.command(command, payload);
+    assert!(wanted, "it has just begun");
+    serve(&mut host, &mut Slow::new(PAGE))
+}
+const SENSELESS: &str = "the host sent a command that makes no sense";
+/// It says that a byte more has come. Whatever is there is from an earlier command.
+#[test]
+fn a_command_of_another_length_stops_the_kernel() {
+    let name = "a_command_of_another_length_stops_the_kernel";
+    stops(name, SENSELESS, || {
+        let code = code(&[LEAVE]);
+        let command = Command {
+            personality: TOY,
+            payload: code.len() as u32 + 1,
+            ..short(Verb::Launch, 1)
+        };
+        senseless(&command, &code)
+    })
+}
+/// It names a job, and wants the whole machine to stop. Nobody knows which of the two it means.
+#[test]
+fn a_command_that_says_too_much_stops_the_kernel() {
+    let name = "a_command_that_says_too_much_stops_the_kernel";
+    stops(name, SENSELESS, || senseless(&short(Verb::Stop, 1), &[]))
 }
 /// Two programs wait for the host at once, and then both end. There is one slot to say so, and the host doesn't
 /// answer the first report until the kernel has nothing else to do.

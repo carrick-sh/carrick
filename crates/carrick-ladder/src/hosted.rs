@@ -130,7 +130,7 @@ fn tell(host: &mut Host, verb: Verb, job: u32) {
 }
 const NOT_WANTED: &str = "the kernel sleeps, and wants no command";
 /// It has nothing but a verb and a job.
-fn short(verb: Verb, job: u32) -> Command {
+pub fn short(verb: Verb, job: u32) -> Command {
     Command {
         verb: verb as u32,
         job: JobId(job),

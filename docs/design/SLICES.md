@@ -1197,6 +1197,8 @@ A job is an object, not a thread. Every step is a grant:
 | `an_interrupt_for_nobody_is_no_switch`, and `a_switch_for_three_passes` of the toy's token. `==`, on one CPU | `GivesWayToNobody`, `GivesWayForNothing` |
 | `a_kill_is_done_once_the_kernel_asks_again` | `AsksBeforeTheKill` |
 | `a_kill_for_a_finished_job_is_no_mistake`, at three moments | `FinishedJobIsAMistake` |
+| `a_command_of_another_length_stops_the_kernel`: the host says that a byte more has come | `AnotherLengthPasses` |
+| `a_command_that_says_too_much_stops_the_kernel`: a `Stop` that names a job | `SaysTooMuchAndPasses` |
 | `two_programs_that_end_at_once_are_both_reported` | `SecondReportIsLost` |
 | `the_same_offer_twice_is_one_stream` | `SameOfferOpensTwice` |
 | `a_child_that_keeps_stdout_doesnt_hold_the_report` | `WaitsForTheLastEnd` |
