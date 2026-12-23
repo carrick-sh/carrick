@@ -89,26 +89,25 @@ fn a_reader_that_goes_is_an_error_of_that_program() {
     });
 }
 
-/// Otherwise the two would wait for each other.
+/// More than fits into either pipe, one after the other. Whoever read only one of them would wait for ever.
 #[test]
-fn whoever_waits_for_the_output_reads_no_pipe() {
+fn whoever_waits_for_the_output_gets_all_of_it() {
     alone(|| {
-        let all = script().loaded(1).open(2, 1);
-        let all = all.step(Step::WRITE, 5, &slot(send(2, 4096)));
-        // Until there's an error, which has to come before the thousandth.
-        let all = all.step(Step::REPEAT, 5, &[]).close(2).ended(1);
-        let machine = machine();
-        let program = machine.run(piped(all)).unwrap();
-        let output = program.wait_with_output().unwrap();
-        let none = Kept::default();
-        let (stdout, stderr) = (none.clone(), none);
-        let end = DONE;
-        let wanted = Output {
-            end,
-            stdout,
-            stderr,
+        let speaks = || script().put(0, b"it says").loaded(1).open(2, 1).open(3, 2);
+        let much = |all: Script, stream| {
+            let all = all.step(Step::WRITE, 20, &slot(send(stream, 1000)));
+            (0..200).fold(all, |all, _| {
+                all.push(20).ring().wait(1).expect(20, 1000, None)
+            })
         };
-        assert_eq!(output, wanted);
+        let all = much(much(speaks(), 2), 3).close(2).close(3).ended(1);
+        let machine = machine();
+        let output = machine.run(piped(all)).unwrap().wait_with_output().unwrap();
+        assert_eq!(output.end, DONE);
+        for Kept { bytes, cut } in [output.stdout, output.stderr] {
+            assert_eq!((bytes.len(), cut), (200_000, false));
+            assert!(bytes.chunks(1000).all(|part| part.starts_with(b"it says")));
+        }
         machine.shutdown(Duration::ZERO).unwrap();
     });
 }

@@ -223,11 +223,13 @@ fn a_slow_lent_descriptor_stops_nothing_else() {
             let (grace, start) = (Duration::from_millis(100), Instant::now());
             let why = machine.shutdown(grace);
             let why = why.expect_err("nobody hears that a thread hangs");
+            #[cfg(target_os = "linux")]
+            no_guest_memory_is_left();
             // The program has had it, and then whoever reads.
             assert!(start.elapsed() >= 2 * grace, "{:?}", start.elapsed());
             assert_eq!(
                 why.to_string(),
-                "the machine has stopped, but nobody reads our [Stdout]"
+                "the machine has stopped, but nobody has read our [Stdout] in time"
             );
             assert!(matches!(first.unwrap().wait(), Err(Error::Stopped)));
             nothing_is_left("while a thread hangs");
@@ -238,6 +240,143 @@ fn a_slow_lent_descriptor_stops_nothing_else() {
     go_on(&mut child);
     went_well(child);
     drop(stdout);
+}
+
+#[cfg(target_os = "linux")]
+fn no_guest_memory_is_left() {
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let len = |line: &str| {
+        let (from, to) = line.split(' ').next()?.split_once('-')?;
+        let at = |hex| u64::from_str_radix(hex, 16).ok();
+        at(to)?.checked_sub(at(from)?)
+    };
+    let left: Vec<_> = (maps.lines())
+        .filter(|line| len(line).unwrap() >= RAM)
+        .collect();
+    assert!(left.is_empty(), "guest memory is still there: {left:?}");
+}
+
+/// Our standard output never blocks, and nobody reads it. The program's own pipe is full too.
+#[test]
+fn whoever_waits_for_a_reader_sleeps() {
+    let Some(mut child) = again("whoever_waits_for_a_reader_sleeps") else {
+        here(|| {
+            let all = script().loaded(1).open(2, 1).open(3, 2);
+            let all = all.ask(20, send(2, MUCH)).ask(21, send(3, MUCH));
+            // The pipe has room for some of it, and standard output too.
+            let all = all.ring().wait(2).ask(20, send(2, 5)).ask(21, send(3, 5));
+            let all = all.ask(10, next_command()).ring().wait(3);
+            let all = all.step(Step::HALT, HaltCode::DONE.0, &[]);
+            wait_for_the_other();
+            let flags = libc::O_WRONLY | libc::O_NONBLOCK;
+            // SAFETY: it sets a flag of a file that is open.
+            assert_eq!(unsafe { libc::fcntl(1, libc::F_SETFL, flags) }, 0);
+            let machine = builder(KERNEL.clone()).cpus(1).start(LIMIT).unwrap();
+            let program = machine.run(LaunchSpec {
+                stdout: Stdio::Inherit,
+                ..piped(all)
+            });
+            let (start, before) = (Instant::now(), cpu_time());
+            machine
+                .shutdown(Duration::from_millis(200))
+                .expect_err("nobody reads");
+            let (took, used) = (start.elapsed(), cpu_time() - before);
+            assert!(used < took / 4, "{used:?} of a CPU's time in {took:?}");
+            drop(program);
+        })
+    };
+    let mut child = child.spawn().unwrap();
+    let stdout = until_it_waits(&mut child);
+    go_on(&mut child);
+    went_well(child);
+    drop(stdout);
+}
+/// Of this process, the machine's CPUs included.
+fn cpu_time() -> Duration {
+    let mut now = MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: it fills it in.
+    let now = unsafe {
+        assert_eq!(libc::getrusage(libc::RUSAGE_SELF, now.as_mut_ptr()), 0);
+        now.assume_init()
+    };
+    let one = |time: libc::timeval| {
+        Duration::from_secs(time.tv_sec as u64) + Duration::from_micros(time.tv_usec as u64)
+    };
+    one(now.ru_utime) + one(now.ru_stime)
+}
+
+/// Nobody reads until the machine should stop. What has been written still goes, because there is time.
+#[test]
+fn a_late_reader_gets_all_of_it() {
+    let Some(mut child) = again("a_late_reader_gets_all_of_it") else {
+        here(|| {
+            let all = script().put(0, b"stops").loaded(1).open(2, 1).open(3, 2);
+            let all = all.ask(20, send(2, MUCH)).ring();
+            // Its program is over, so that nobody waits for that. The next command is to stop.
+            let all = all.ended(1).ask(10, next_command()).ring().wait(1);
+            let all = all.call(send(3, 5), 5, None);
+            let all = all.wait(1).expect(20, MUCH.into(), None);
+            let all = all.step(Step::HALT, HaltCode::DONE.0, &[]);
+            wait_for_the_other();
+            let machine = builder(KERNEL.clone()).cpus(1).start(LIMIT).unwrap();
+            let program = machine.run(inherits(all)).unwrap();
+            assert_eq!(program.wait().unwrap(), DONE);
+            machine.shutdown(LIMIT).unwrap();
+        })
+    };
+    let mut child = child.spawn().unwrap();
+    let mut stdout = until_it_waits(&mut child);
+    go_on(&mut child);
+    let mut word = [0; 5];
+    let stderr = child.stderr.as_mut().unwrap();
+    stderr.read_exact(&mut word).unwrap();
+    if &word != b"stops" {
+        // It has something else to say.
+        went_well(child);
+        panic!("it says {word:?}");
+    }
+    let mut all = Vec::new();
+    stdout.read_to_end(&mut all).unwrap();
+    went_well(child);
+    assert_eq!(all.len(), MUCH as usize);
+}
+
+/// This process has forked, and the child still has all of our descriptors. Nobody waits for it.
+#[test]
+fn a_forked_child_holds_up_nobody() {
+    let Some(mut child) = again("a_forked_child_holds_up_nobody") else {
+        here(|| {
+            let ends: [fn(Machine); 3] = [
+                |machine| machine.shutdown(Duration::ZERO).unwrap(),
+                |machine| drop(machine.give_up()),
+                drop,
+            ];
+            for end in ends {
+                let machine = machine();
+                let program = machine.run(piped(good())).unwrap();
+                assert_eq!(program.wait().unwrap(), DONE);
+                let (stays, goes) = io::pipe().unwrap();
+                // SAFETY: the child only makes system calls. It lives until we close our end.
+                let child = unsafe {
+                    let child = libc::fork();
+                    if child == 0 {
+                        libc::close(goes.as_raw_fd());
+                        let mut byte = 0u8;
+                        libc::read(stays.as_raw_fd(), (&raw mut byte).cast(), 1);
+                        libc::_exit(0);
+                    }
+                    child
+                };
+                assert!(child > 0, "{}", io::Error::last_os_error());
+                end(machine);
+                drop(goes);
+                // SAFETY: our own child.
+                let gone = unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) };
+                assert_eq!(gone, child);
+            }
+        })
+    };
+    went_well(child.stdout(To::null()).spawn().unwrap());
 }
 
 /// The embedder doesn't read a program's pipe. Its process does with the signal what every C program does.
@@ -508,6 +647,14 @@ fn the_library_changes_nothing() {
                 let others = ["carrick Stderr", "carrick Stdout", "carrick pipes"];
                 assert_eq!(ours, [&cpus[..], &others].concat());
             }
+            // While a program has both kinds. It ends once there is another.
+            let both = script().loaded(7).ask(10, next_command()).ring().wait(1);
+            let both = machine.run(LaunchSpec {
+                stdout: Stdio::Inherit,
+                stderr: Stdio::Piped,
+                ..both.loaded(8).ended(8).ended(7).end()
+            });
+            both.as_ref().unwrap().loaded().unwrap();
             let mut now = descriptors();
             for (fd, was) in &open {
                 assert_eq!(now.remove(fd).as_ref(), Some(was), "descriptor {fd}");
@@ -516,6 +663,9 @@ fn the_library_changes_nothing() {
             let stays: Vec<_> = now.iter().filter(|(_, (.., goes))| !goes).collect();
             assert!(stays.is_empty(), "another program would get {stays:?}");
 
+            assert_eq!(machine.run(second()).unwrap().wait().unwrap(), DONE);
+            assert_eq!(both.unwrap().wait().unwrap(), DONE);
+
             // Others are started while pipes come and go. A Mac can't make a pipe that goes away with `exec`
             // from the start, so there nothing else happens meanwhile.
             let others = thread::spawn(move || {
@@ -523,7 +673,7 @@ fn the_library_changes_nothing() {
                     assert_eq!(left_to_others(), to_others, "child {n}");
                 }
             });
-            for n in 6.. {
+            for n in 8.. {
                 if others.is_finished() {
                     break;
                 }

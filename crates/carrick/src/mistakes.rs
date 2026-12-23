@@ -41,11 +41,23 @@ carrick_wire::mistakes! {
     /// Whoever reads a pipe waits for ever once the machine has gone.
     ReadersFindNoEnd => ["carrick output::a_reader_hears_that_the_machine_has_gone"
         says "it is still waiting for the kernel"];
-    /// Nobody has taken the program's pipe, and we wait for its end all the same.
-    NobodyReadsAndNobodyKnows => ["carrick output::whoever_waits_for_the_output_reads_no_pipe"
+    /// Nobody has taken the program's pipe, and we wait for its end before we read it.
+    NobodyReadsAndNobodyKnows => ["carrick output::whoever_waits_for_the_output_gets_all_of_it"
         says "it is still waiting for the kernel"];
+    /// The thread for the pipes ends only once nobody has the other end of what wakes it. A child that was forked may
+    /// have that for as long as it lives.
+    AChildHoldsUpTheEnd => ["carrick process::a_forked_child_holds_up_nobody" says "it is still waiting"];
+    /// What the kernel sent just before it broke is thrown away, though there is room for it.
+    LastWordsAreLost => ["carrick reactor::tests::the_last_words_still_go" says "are lost"];
     /// A write to this process's own output hangs, and the kernel waits for it though the machine should stop.
     CutWaitsForTheWrite => ["carrick process::a_slow_lent_descriptor_stops_nothing_else" says "it is still waiting"];
+    /// The machine has gone, and all of its memory stays for as long as a write hangs.
+    AHangKeepsTheMemory => ["carrick process::a_slow_lent_descriptor_stops_nothing_else" says "guest memory is still there",
+        "carrick stdio::tests::a_write_that_hangs_can_be_cut" says "guest memory is still there"];
+    /// A write is cut before its bytes are copied. The kernel uses their place again, and we write what is there now.
+    WritesWhatWasCut => ["carrick stdio::tests::a_cut_just_before_the_copy" says "somebody else's bytes"];
+    /// Who reads our own output has no time any more once the machine is to stop.
+    NoSecondGrace => ["carrick process::a_late_reader_gets_all_of_it" says "a reply too many"];
     /// The kernel hears that it can't close a stream, because the machine is about to stop. It gives up then.
     CutRefusesAClose => ["carrick stdio::tests::a_write_that_hangs_can_be_cut" says "a close always works"];
     /// Standard output and error go to one place in two streams, and overtake each other there.

@@ -27,8 +27,9 @@ mod process;
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-bare", "peer"));
 const RAM: u64 = 64 << 20;
 const RAM_END: u64 = carrick_machine::RAM_BASE.0 + RAM;
-/// Far longer than any test takes.
-const LIMIT: Duration = Duration::from_secs(20);
+/// Far longer than any test takes, on a slow and busy host too. A planted mistake may make a test wait for ever, so
+/// there it's shorter.
+const LIMIT: Duration = Duration::from_secs(if cfg!(carrick_planted) { 20 } else { 60 });
 
 fn alone(test: impl FnOnce() + Send + 'static) {
     // A build that waits for another one isn't what the test is timed for.

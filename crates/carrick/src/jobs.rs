@@ -22,7 +22,7 @@ use std::{
     mem::{replace, take},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
     thread::JoinHandle,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// Everything that has been asked for, and what became of it.
@@ -373,8 +373,8 @@ impl Board {
         }
     }
     /// Programs may go on for `grace`. Then the kernel ends them, and halts. What they wrote to something that
-    /// we were lent has the same time again to go out. Says how much is left of that.
-    pub fn stop(&self, grace: Duration) -> Result<Duration, Error> {
+    /// we were lent has the same time again to go out.
+    pub fn stop(&self, grace: Duration) -> Result<(), Error> {
         let mut now = self.now();
         if let Some(over) = &now.over {
             return Err(over.error());
@@ -402,30 +402,34 @@ impl Board {
             stdio: [Offer::NONE; 3],
             payload: 0,
         };
+        if wrong!(NoSecondGrace) {
+            self.cut_lent();
+        }
         // `wants_command` has made sure that there is room.
         if let Some(count) = into.fill([bytes_of(&stop), &[]]) {
             reply.send(Reply { count, error: None });
         }
-        let since = Instant::now();
         let goes_on = |now: &mut Now| now.over.is_none();
         drop((self.changed).wait_timeout_while(self.now(), grace, goes_on));
-        let left = grace.saturating_sub(since.elapsed());
-        if left.is_zero() {
-            let desks = self.now().lenders.desks();
-            desks.iter().for_each(|desk| desk.cut());
-        }
+        // If the kernel has halted by now, nothing is left to cut.
+        self.cut_lent();
         let why = self.over();
         if matches!(why, Error::Stopped) {
-            Ok(left)
+            Ok(())
         } else {
             Err(why)
         }
     }
-    /// Every CPU has left. The threads that write to what we were lent end, but for those that still hang in it
-    /// after `within`. Says which.
-    pub fn end_lenders(&self, within: Duration) -> Vec<Lent> {
+    /// The kernel hears that nobody takes what is still on its way to what we were lent.
+    fn cut_lent(&self) {
+        let desks = self.now().lenders.desks();
+        desks.iter().for_each(|desk| desk.cut());
+    }
+    /// Every CPU has left. The threads that write to what we were lent end, but for those that hang in it. Says
+    /// which.
+    pub fn end_lenders(&self) -> Vec<Lent> {
         let lenders = take(&mut self.now().lenders);
-        lenders.end(within)
+        lenders.end()
     }
     /// Without asking the kernel. Whoever calls it kicks the CPUs after that.
     pub fn leave(&self) {

@@ -4,6 +4,7 @@ use crate::{
     jobs::{Board, Theirs},
     link::Link,
     lock,
+    reactor::read_all,
     stdio::Lent,
     threads,
 };
@@ -33,9 +34,11 @@ impl System {
 }
 
 /// A running machine. The last clone to go stops it, whatever its programs are doing, and waits until its
-/// threads have ended. So keep one for as long as a program should run.
+/// threads have ended, but for one that hangs in a write to what we were lent. So keep a clone for as long as a
+/// program should run.
 ///
-/// After a `fork`, the child has none of its threads. All that the child may do is become another program.
+/// After a `fork`, the child has none of its threads. All that the child may do is become another program. Until
+/// then it has our end of each [`Stdio::Piped`], so a reader finds the end only after that.
 #[derive(Clone)]
 pub struct Machine(Arc<Up>);
 struct Up {
@@ -77,9 +80,9 @@ impl Machine {
     pub fn memory(&self) -> Option<Vec<u8>> {
         self.0.link.memory()
     }
-    /// Programs may go on for `grace`. Then the kernel ends them, and the machine stops. When this returns,
-    /// nothing is left of it but the memory that other clones keep. They answer [`Error::Stopped`] from
-    /// now on.
+    /// Programs may go on for `grace`. Then the kernel ends them, and what they wrote to [`Stdio::Inherit`] has the
+    /// same time again to go out. When this returns, nothing is left of the machine but the memory that other clones
+    /// keep. They answer [`Error::Stopped`] from now on.
     ///
     /// It waits for the kernel, for as long as that takes. [`Machine::give_up`] ends that.
     pub fn shutdown(self, grace: Duration) -> Result<(), ShutdownError> {
@@ -98,8 +101,8 @@ impl Machine {
     #[doc(hidden)]
     pub fn shutdown_counted(self, grace: Duration) -> Result<Counts, ShutdownError> {
         let up = &self.0;
-        let left = up.board.stop(grace).map_err(ShutdownError::Failed)?;
-        let hang = up.join(left);
+        up.board.stop(grace).map_err(ShutdownError::Failed)?;
+        let hang = up.join();
         if !hang.is_empty() && !wrong!(StuckInSilence) {
             return Err(ShutdownError::Stuck(hang));
         }
@@ -119,12 +122,11 @@ impl Up {
             self.link.kick_all();
         }
         let why = self.board.over();
-        self.join(Duration::ZERO);
+        self.join();
         why
     }
-    /// Every CPU leaves, or has left. A thread that writes to what we were lent has so much time to end. Says which
-    /// of them hang.
-    fn join(&self, left: Duration) -> Vec<Lent> {
+    /// Every CPU leaves, or has left. Says which threads hang in a write to what we were lent.
+    fn join(&self) -> Vec<Lent> {
         // Whoever comes second waits for the first, so that nothing is left for either.
         let mut threads = lock(&self.threads);
         let all = take(&mut *threads);
@@ -137,14 +139,14 @@ impl Up {
             let good = thread.join().is_ok() || thread::panicking();
             debug_assert!(good, "a CPU's thread panicked on its way out");
         }
-        self.board.end_lenders(left)
+        self.board.end_lenders()
     }
 }
 impl Drop for Up {
     fn drop(&mut self) {
         self.board.leave();
         self.link.kick_all();
-        self.join(Duration::ZERO);
+        self.join();
     }
 }
 
@@ -173,7 +175,9 @@ impl Builder {
         self
     }
     /// KVM needs a signal to stop a CPU, and no handler for it ever runs. It must be a standard one, from 1 to
-    /// 31, that nobody else here uses. Without this it is `SIGSTKFLT`. On a Mac no signal is needed.
+    /// 31, that nobody else here uses, not with `sigwait` or `signalfd` either. Without this it is `SIGSTKFLT`. If
+    /// it is to be ignored, that has to be so before the machine starts: whoever begins with it later can lose a
+    /// kick, and then the machine doesn't stop. On a Mac no signal is needed.
     pub fn kick_signal(mut self, signal: i32) -> Builder {
         self.kick_signal = Some(signal);
         self
@@ -283,18 +287,22 @@ pub enum Stdio {
     /// program goes on, it finds that nobody reads any more, as from a pipe that was closed.
     Captured { most: usize },
     /// Into a pipe, for [`Running::take_stdout`] and [`Running::take_stderr`]. While it is full, the program waits
-    /// for whoever reads it. So read it before you [`wait`](Running::wait) for the program.
+    /// for whoever reads it. So read it before you [`wait`](Running::wait) for the program, or let
+    /// [`Running::wait_with_output`] do both.
     ///
-    /// A Mac can't make a pipe that is closed on `exec` from the start. If you start another process at that very
-    /// moment, that one keeps it, and the reader finds its end only once that process is over.
+    /// Each takes two descriptors. A Mac gives a process no more than 256 unless it asks for them. Nor can it make a
+    /// pipe that is closed on `exec` from the start: if you start another process at that very moment, that one
+    /// keeps it, and the reader finds its end only once that process is over.
     Piped,
     /// Where this process's own goes, as it is when the program is launched. If standard output and error go to the
-    /// same place, what the program writes to both keeps its order.
+    /// same place, what the program writes to both keeps its order (but not on a Mac, if that is a TCP connection). All programs share one thread for each of the
+    /// two. So while a write hangs in what was your standard output once, nothing goes to the new one.
     ///
     /// If nobody reads it any more, the program hears of that. On a Mac your process does too, as after a write of
     /// its own: `SIGPIPE` goes to the whole process there, and ends it unless you ignore the signal or handle it. A
-    /// program in Rust ignores it from the start, and one in C has to ask for that. Or take [`Stdio::Piped`] and
-    /// write the bytes yourself: our own pipes never send it.
+    /// program in Rust ignores it from the start, and one in C has to ask for that. The same goes for `SIGXFSZ`, if
+    /// this is a file that has grown to your limit, and that one Rust doesn't ignore. Or take [`Stdio::Piped`] and
+    /// write the bytes yourself: our own pipes never send a signal.
     Inherit,
 }
 
@@ -330,20 +338,25 @@ impl Running {
         let [_, stderr] = &mut self.output;
         stderr.take()
     }
-    /// If nobody has taken a pipe by now, nobody will, so it is closed first.
+    /// With all that it wrote, as far as it is [`Stdio::Captured`] or [`Stdio::Piped`]. This reads each pipe that
+    /// nobody has taken to its end, however much that is, and only then waits.
     pub fn wait_with_output(mut self) -> Result<Output, Error> {
-        let nobodys = [self.take_stdout(), self.take_stderr()];
-        let _kept = wrong!(NobodyReadsAndNobodyKnows).then_some(nobodys);
+        let pipes = [self.take_stdout(), self.take_stderr()];
+        if wrong!(NobodyReadsAndNobodyKnows) {
+            self.wait()?;
+        }
+        let read = read_all(pipes).map_err(Error::Host);
         let end = self.wait()?;
-        let written = |its: &Theirs| match its {
+        let [out, err] = &self.output;
+        let written = |its: &Theirs, bytes| match its {
             Theirs::Memory(pipe) => take(&mut *lock(&pipe.kept)),
-            Theirs::Nothing | Theirs::Pipe(_) => Kept::default(),
+            Theirs::Nothing | Theirs::Pipe(_) => Kept { bytes, cut: false },
         };
-        let [stdout, stderr] = self.output.each_ref().map(written);
+        let [stdout, stderr] = read?;
         Ok(Output {
             end,
-            stdout,
-            stderr,
+            stdout: written(out, stdout),
+            stderr: written(err, stderr),
         })
     }
 }
@@ -352,7 +365,8 @@ impl Drop for Running {
         self.board.forget(self.job);
     }
 }
-/// How a program ended, and what it wrote. Both are empty unless they were [`Stdio::Captured`].
+/// How a program ended, and what it wrote. What was neither [`Stdio::Captured`] nor in a pipe that we have read is
+/// empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Output {
     pub end: End,
@@ -486,8 +500,9 @@ impl std::error::Error for Error {
 /// This clone of the machine is gone all the same.
 #[derive(Debug)]
 pub enum ShutdownError {
-    /// The machine has stopped, and its memory is free. But a thread still hangs in a write to what this process
-    /// has lent, because nobody takes it. The thread ends as soon as somebody does.
+    /// The machine has stopped, and its memory is free. But a thread is still in a write to what this process has
+    /// lent, because nobody has taken it in time. The thread ends as soon as somebody does. Without any `grace` this
+    /// may only mean that the write isn't over yet.
     Stuck(Vec<Lent>),
     /// It didn't stop because it was asked to: it was stopped before, or broke down.
     Failed(Error),
@@ -496,7 +511,10 @@ impl fmt::Display for ShutdownError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ShutdownError::Stuck(all) => {
-                write!(f, "the machine has stopped, but nobody reads our {all:?}")
+                write!(
+                    f,
+                    "the machine has stopped, but nobody has read our {all:?} in time"
+                )
             }
             ShutdownError::Failed(why) => {
                 write!(f, "the machine didn't stop as it was asked to: {why}")

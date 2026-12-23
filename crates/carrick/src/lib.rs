@@ -5,7 +5,7 @@
 //!
 //! Your process stays as it was: its signal handlers and masks, its limits, its working directory, its
 //! environment, and every descriptor that isn't ours. A machine has a few threads of its own, and they take none of
-//! your signals. On Linux one signal has to be free for them ([`Builder::kick_signal`]). If you lend a program your
+//! your signals, but for the six that a thread gets for a mistake of its own, such as `SIGSEGV`. On Linux one signal has to be free for them ([`Builder::kick_signal`]). If you lend a program your
 //! own output on a Mac, read about `SIGPIPE` at [`Stdio::Inherit`].
 //!
 //! ```no_run

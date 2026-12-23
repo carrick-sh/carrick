@@ -37,16 +37,21 @@ impl Near {
     }
 }
 
-/// How anybody asks this thread for something. When the last of these goes, the thread ends: its `poll` hears that
-/// nobody has the other end of `wake` any more.
+/// How anybody asks this thread for something. When the last of these goes, it says so, and the thread ends. The end
+/// of `wake` wouldn't do for that: a child that this process has forked may still have it.
 pub(crate) struct Reactor {
     asks: Sender<Ask>,
     wake: PipeWriter,
     /// Nobody waits for a reader any more. What doesn't fit is lost.
     hurry: Arc<AtomicBool>,
 }
-/// With nothing in it, it's only a reason to look at every pipe again.
-type Ask = Option<(Arc<Near>, Errand)>;
+enum Ask {
+    Do(Arc<Near>, Errand),
+    /// At every pipe again.
+    Look,
+    /// Nothing comes after this. What fits still goes.
+    End,
+}
 /// Something that the kernel wants to hear of.
 struct Errand {
     /// Without bytes, the kernel uses this stream no more.
@@ -70,22 +75,29 @@ impl Reactor {
     }
     pub fn send(&self, to: Arc<Near>, from: GuestBuf, reply: ReplyTo) {
         let from = Some(from);
-        self.ask(Some((to, Errand { from, reply })));
+        self.ask(Ask::Do(to, Errand { from, reply }));
     }
     /// The answer comes after those to all that was sent before, and none of them waits for the reader any more.
     pub fn close(&self, to: Arc<Near>, reply: ReplyTo) {
-        self.ask(Some((to, Errand { from: None, reply })));
+        self.ask(Ask::Do(to, Errand { from: None, reply }));
     }
     /// From now on, each pipe takes what fits, and refuses the rest.
     pub fn hurry(&self) {
         self.hurry.store(!wrong!(NobodyHurries), Relaxed);
-        self.ask(None);
+        self.ask(Ask::Look);
     }
     fn ask(&self, what: Ask) {
         // The thread is there for as long as this is. If it weren't, the reply would come from its drop.
         drop(self.asks.send(what));
         // There is always room: the thread never waits for anybody but here.
         drop((&self.wake).write(&[0]));
+    }
+}
+impl Drop for Reactor {
+    fn drop(&mut self) {
+        if !wrong!(AChildHoldsUpTheEnd) {
+            self.ask(Ask::End);
+        }
     }
 }
 struct Desk {
@@ -106,13 +118,18 @@ impl Desk {
             if !wrong!(LooksBeforeItEmpties) {
                 self.empty();
             }
-            loop {
+            let over = loop {
                 match self.asked.try_recv() {
-                    Ok(Some((to, errand))) => self.take(to, errand),
-                    Ok(None) => {}
-                    Err(TryRecvError::Empty) => break,
-                    // The machine is over. Every reader finds the end, and nobody needs an answer.
-                    Err(TryRecvError::Disconnected) => return,
+                    Ok(Ask::Do(to, errand)) => self.take(to, errand),
+                    Ok(Ask::Look) => {}
+                    Err(TryRecvError::Empty) => break false,
+                    Ok(Ask::End) | Err(TryRecvError::Disconnected) => break true,
+                }
+            };
+            if over {
+                self.hurry.store(true, Relaxed);
+                if wrong!(LastWordsAreLost) {
+                    return;
                 }
             }
             if wrong!(LooksBeforeItEmpties) {
@@ -124,6 +141,10 @@ impl Desk {
                 self.empty();
             }
             (self.lines).retain_mut(|line| line.go_on(&self.hurry, &mut bytes));
+            if over {
+                // Every reader finds the end now.
+                return;
+            }
             let full = self.lines.iter().map(|line| line.to.0.as_raw_fd());
             until_ready(full, [self.woken.as_raw_fd()]);
         }
@@ -150,7 +171,7 @@ impl Line {
         while let Some(Errand { from, .. }) = self.errands.front() {
             let done = from.as_ref().map_or(Ok(0), |from| {
                 from.copy_to(bytes)?;
-                (&self.to.0).write(bytes)
+                write_some(&self.to.0, bytes)
             });
             let is_full = |why: &io::Error| why.kind() == ErrorKind::WouldBlock;
             let done = if !done.as_ref().is_err_and(is_full) {
@@ -168,6 +189,40 @@ impl Line {
     }
 }
 
+/// None at all are an error, if there are any: no kernel would know what to do with that.
+pub(crate) fn write_some(mut to: impl Write, bytes: &[u8]) -> io::Result<usize> {
+    loop {
+        match to.write(bytes) {
+            Err(why) if why.kind() == ErrorKind::Interrupted => {}
+            Ok(0) if !bytes.is_empty() => return Err(ErrorKind::WriteZero.into()),
+            done => return done,
+        }
+    }
+}
+/// Both to their ends, whichever brings something. Nobody else has these.
+pub(crate) fn read_all(pipes: [Option<PipeReader>; 2]) -> io::Result<[Vec<u8>; 2]> {
+    let mut all = pipes.map(|pipe| (pipe, Vec::new()));
+    for pipe in all.iter().filter_map(|(pipe, _)| pipe.as_ref()) {
+        dont_block(pipe)?;
+    }
+    loop {
+        for (pipe, bytes) in &mut all {
+            let Some(from) = pipe else { continue };
+            // What has come before an error is in there.
+            match from.read_to_end(bytes) {
+                Ok(_) => *pipe = None,
+                Err(why) if why.kind() == ErrorKind::WouldBlock => {}
+                Err(why) => return Err(why),
+            }
+        }
+        let open = all.iter().filter_map(|(pipe, _)| pipe.as_ref());
+        let open: Vec<_> = open.map(AsRawFd::as_raw_fd).collect();
+        if open.is_empty() {
+            return Ok(all.map(|(_, bytes)| bytes));
+        }
+        until_ready([], open);
+    }
+}
 /// What the kernel hears about a write.
 pub(crate) fn went(done: io::Result<usize>) -> Reply {
     match done {
@@ -210,9 +265,9 @@ pub(crate) fn dont_block(file: &impl AsRawFd) -> io::Result<()> {
     Ok(())
 }
 /// Until one of these has room, or one of those has something to read. Or its other end has gone.
-pub(crate) fn until_ready<const N: usize>(
+pub(crate) fn until_ready(
     room: impl IntoIterator<Item = RawFd>,
-    bytes: [RawFd; N],
+    bytes: impl IntoIterator<Item = RawFd>,
 ) {
     let on = |events| {
         move |fd| libc::pollfd {
@@ -377,6 +432,43 @@ mod tests {
         let mut all = Vec::new();
         reader.read_to_end(&mut all).unwrap();
         assert_eq!(all.len(), there);
-        assert_eq!(pipes.kernel.hears(), (1, 0, Some(HostError::Unanswered)));
+        assert_eq!(pipes.kernel.hears(), (1, 0, CLOSED));
+    }
+    /// They may say why it broke. The thread sleeps when they come, and the end comes right behind them.
+    #[test]
+    fn the_last_words_still_go() {
+        for round in 0..200 {
+            let pipes = pipes();
+            let (near, mut reader) = pipe();
+            pipes.send(&near, 1, b"it broke");
+            drop((near, pipes.reactor));
+            let mut all = Vec::new();
+            reader.read_to_end(&mut all).unwrap();
+            assert_eq!(all, b"it broke", "the last words of round {round} are lost");
+            pipes.thread.join().unwrap();
+        }
+    }
+    #[test]
+    fn a_write_that_moves_nothing_is_an_error() {
+        /// Is interrupted so many times, and then takes so much.
+        struct Takes(u32, usize);
+        impl Write for Takes {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                match self.0.checked_sub(1) {
+                    Some(left) => {
+                        self.0 = left;
+                        Err(ErrorKind::Interrupted.into())
+                    }
+                    None => Ok(self.1),
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        assert_eq!(write_some(Takes(2, 3), b"four").unwrap(), 3);
+        assert_eq!(write_some(Takes(0, 0), b"").unwrap(), 0);
+        let nothing = went(write_some(Takes(0, 0), b"four"));
+        assert_eq!((nothing.count, nothing.error), (0, Some(HostError::Failed)));
     }
 }

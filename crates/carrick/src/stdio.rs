@@ -11,14 +11,14 @@
 use crate::{
     link::{GuestBuf, ReplyTo},
     lock,
-    reactor::{refused, until_ready, went},
+    reactor::{refused, until_ready, went, write_some},
     threads,
 };
 use carrick_wire::{HostError, wrong};
 use std::{
     collections::VecDeque,
     fs::File,
-    io::{self, ErrorKind, Write, stderr, stdout},
+    io::{self, ErrorKind, stderr, stdout},
     mem::take,
     os::{
         fd::{AsFd, AsRawFd},
@@ -26,7 +26,6 @@ use std::{
     },
     sync::{Arc, Condvar, Mutex, PoisonError},
     thread::JoinHandle,
-    time::{Duration, Instant},
 };
 
 /// Something of this process that its programs may use.
@@ -45,10 +44,11 @@ impl Lent {
         own.map(File::from)
     }
 }
-/// Both lead to the same terminal, pipe or file.
+/// Both lead to the same terminal, pipe or file. On a Mac each TCP socket has the number 0, so nobody can say it of
+/// two of those.
 pub(crate) fn are_one(one: &File, other: &File) -> io::Result<bool> {
     let (one, other) = (one.metadata()?, other.metadata()?);
-    Ok((one.dev(), one.ino()) == (other.dev(), other.ino()))
+    Ok((one.dev(), one.ino()) == (other.dev(), other.ino()) && one.ino() != 0)
 }
 
 /// One for each, from the first program on that borrows it.
@@ -72,17 +72,14 @@ impl Lenders {
         let there = [&self.stdout, &self.stderr].into_iter().flatten();
         there.map(|lender| lender.desk.clone()).collect()
     }
-    /// The machine is over. These still hang in a write after `within`, and go as soon as that lets go of them.
-    pub fn end(self, within: Duration) -> Vec<Lent> {
-        let since = Instant::now();
-        let mut hang = Vec::new();
-        for (which, lender) in [(Lent::Stdout, self.stdout), (Lent::Stderr, self.stderr)] {
-            let left = within.saturating_sub(since.elapsed());
-            if lender.is_some_and(|lender| !lender.end(left)) {
-                hang.push(which);
-            }
-        }
-        hang
+    /// The machine is over. These are still in a write, and go as soon as that lets go of them.
+    pub fn end(self) -> Vec<Lent> {
+        let all = [(Lent::Stdout, self.stdout), (Lent::Stderr, self.stderr)];
+        let hangs = |lender: Option<Lender>| lender.is_some_and(|lender| !lender.end());
+        let hang = all
+            .into_iter()
+            .filter_map(|(which, lender)| hangs(lender).then_some(which));
+        hang.collect()
     }
 }
 /// The thread for one of them.
@@ -149,21 +146,25 @@ impl Desk {
     fn run(&self) {
         let mut bytes = Vec::new();
         while let Some((to, from)) = self.next() {
-            let done = from.copy_to(&mut bytes);
-            // If it was cut before that, these may be somebody else's bytes.
-            let done = match done {
-                Ok(()) if lock(&self.now).writing.is_none() => Ok(0),
-                Ok(()) => write(&to, &bytes),
-                Err(why) => Err(why),
-            };
-            let mut now = lock(&self.now);
-            now.busy = false;
-            let reply = now.writing.take();
-            drop(now);
-            self.changed.notify_all();
-            if let Some(reply) = reply {
-                reply.send(went(done));
-            }
+            self.write(&to, from, &mut bytes);
+        }
+    }
+    fn write(&self, to: &File, from: GuestBuf, bytes: &mut Vec<u8>) {
+        let copied = from.copy_to(bytes);
+        // It has all of the guest's memory with it, and the write may hang for ever.
+        let _kept = wrong!(AHangKeepsTheMemory).then_some(from);
+        let done = match copied {
+            // If it was cut before the copy, these may be somebody else's bytes.
+            Ok(()) if lock(&self.now).writing.is_none() && !wrong!(WritesWhatWasCut) => Ok(0),
+            Ok(()) => write(to, bytes),
+            Err(why) => Err(why),
+        };
+        let mut now = lock(&self.now);
+        now.busy = false;
+        let reply = now.writing.take();
+        drop(now);
+        if let Some(reply) = reply {
+            reply.send(went(done));
         }
     }
     /// What to write. None once the machine is over.
@@ -197,9 +198,9 @@ impl Errand {
     }
 }
 /// However long it takes.
-fn write(mut to: &File, bytes: &[u8]) -> io::Result<usize> {
+fn write(to: &File, bytes: &[u8]) -> io::Result<usize> {
     loop {
-        match to.write(bytes) {
+        match write_some(to, bytes) {
             // Somebody has made it so, and we leave it like that.
             Err(why) if why.kind() == ErrorKind::WouldBlock => until_ready([to.as_raw_fd()], []),
             done => return done,
@@ -213,15 +214,12 @@ impl Lender {
         let thread = threads::spawn(format!("carrick {which:?}"), move || its.run())?;
         Ok(Lender { desk, thread })
     }
-    /// False if the thread still hangs.
-    fn end(self, within: Duration) -> bool {
+    /// False if the thread is in a write. Then nobody waits for it.
+    fn end(self) -> bool {
         self.desk.cut();
         let mut now = lock(&self.desk.now);
         now.over = true;
         self.desk.changed.notify_all();
-        let changed = &self.desk.changed;
-        let now = changed.wait_timeout_while(now, within, |now| now.busy);
-        let (now, _) = now.unwrap_or_else(PoisonError::into_inner);
         let hangs = now.busy;
         drop(now);
         !hangs && self.thread.join().is_ok()
@@ -234,8 +232,9 @@ mod tests {
     use crate::link::fake::Kernel;
     use std::{
         io::{PipeReader, Read, pipe},
+        net::{TcpListener, TcpStream},
         os::fd::OwnedFd,
-        thread,
+        time::Duration,
     };
 
     const CLOSED: Option<HostError> = Some(HostError::Closed);
@@ -286,7 +285,7 @@ mod tests {
         assert_eq!(lending.kernel.hears(), (1, 4, None));
         assert_eq!(lending.kernel.hears(), (2, 3, None));
         assert_eq!(lending.kernel.hears(), (3, 0, None));
-        assert!(lending.lender.end(Duration::ZERO), "it has nothing to do");
+        assert!(lending.lender.end(), "it has nothing to do");
         drop((file, other));
         assert_eq!(reader.read_to_end(&mut all).unwrap(), 0);
         its.read_exact(&mut all[..3]).unwrap();
@@ -311,23 +310,49 @@ mod tests {
         assert_eq!(lending.kernel.hears(), (3, 0, CLOSED));
         assert_eq!(lending.kernel.hears(), (4, 0, None));
 
-        assert!(!lending.lender.end(Duration::ZERO), "it hangs");
+        // Our copy of the kernel is the last to have it.
+        let ram = lending.kernel.ram();
+        drop(lending.kernel);
+        assert!(ram.upgrade().is_none(), "guest memory is still there");
+        assert!(!lending.lender.end(), "it hangs");
         // The thread has the last one. It goes once somebody reads.
         drop(file);
         let mut all = Vec::new();
         reader.read_to_end(&mut all).unwrap();
         assert_eq!(all, [b'x'; MUCH - 1], "and nothing that was cut");
     }
-    /// It has so much time to end, and needs less.
+    /// The machine was given up, so nobody has cut anything before.
     #[test]
-    fn a_late_reader_is_in_time() {
+    fn the_end_cuts_what_still_waits() {
         let lending = Lending::new();
         let (file, mut reader) = lent();
         lending.hang(&file, &mut reader);
+        lending.send(&file, 1, b"behind it");
         drop(file);
-        let reads = thread::spawn(move || reader.read_to_end(&mut Vec::new()).unwrap());
-        assert!(lending.lender.end(Duration::MAX), "it doesn't wait");
-        assert_eq!(reads.join().unwrap(), MUCH - 1);
+        assert!(!lending.lender.end(), "it hangs");
+        let early = lending.kernel.hears_within(Duration::ZERO);
+        assert_eq!(early, Some((0, 0, CLOSED)), "the write goes on for nobody");
+        assert_eq!(lending.kernel.hears(), (1, 0, CLOSED));
+        let mut all = Vec::new();
+        reader.read_to_end(&mut all).unwrap();
+        assert_eq!(all, [b'x'; MUCH - 1], "and nothing that was cut");
+    }
+    /// Once the kernel has heard that nobody takes them, it may use their place for others.
+    #[test]
+    fn a_cut_just_before_the_copy() {
+        let kernel = Kernel::new();
+        let desk = Desk::default();
+        let (file, mut reader) = lent();
+        desk.send(file, kernel.bytes(0, b"mine"), kernel.reply_to(1));
+        let (to, from) = desk.next().unwrap();
+        desk.cut();
+        assert_eq!(kernel.hears(), (1, 0, CLOSED));
+        kernel.bytes(0, b"your");
+        desk.write(&to, from, &mut Vec::new());
+        drop(to);
+        let mut all = String::new();
+        reader.read_to_string(&mut all).unwrap();
+        assert_eq!(all, "", "somebody else's bytes");
     }
     /// Whoever shares it has made it so, and still has it so after that.
     #[test]
@@ -373,5 +398,11 @@ mod tests {
         let ((one, _), (other, _)) = (lent(), lent());
         assert!(are_one(&one, &one.try_clone().unwrap()).unwrap());
         assert!(!are_one(&one, &other).unwrap());
+
+        let listens = TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = listens.local_addr().unwrap();
+        let [one, other] = [(); 2].map(|()| TcpStream::connect(to).unwrap());
+        let [one, other] = [one, other].map(|it| File::from(OwnedFd::from(it)));
+        assert!(!are_one(&one, &other).unwrap(), "two connections");
     }
 }

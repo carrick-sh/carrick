@@ -502,6 +502,9 @@ pub(crate) mod fake {
             there.fill([bytes, &[]]).unwrap();
             there
         }
+        pub fn ram(&self) -> std::sync::Weak<GuestRam> {
+            Arc::downgrade(&self.0.ram)
+        }
         /// The next answer: to which slot, how many bytes, and what was wrong.
         pub fn hears(&self) -> (u32, u64, Option<HostError>) {
             let next = self.hears_within(Duration::from_secs(20));

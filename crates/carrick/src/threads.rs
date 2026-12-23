@@ -37,13 +37,19 @@ pub(crate) fn deaf<T>(starts: impl FnOnce() -> T) -> io::Result<T> {
         most.assume_init()
     };
     // A thread is born with the mask of whoever makes it.
-    let mine = mask(&most)?;
+    let mine = Mine(mask(&most)?);
     if wrong!(OurThreadsTakeSignals) {
-        mask(&mine)?;
+        mask(&mine.0)?;
     }
-    let done = starts();
-    mask(&mine)?;
-    Ok(done)
+    Ok(starts())
+}
+/// The caller's own, which comes back however this ends.
+struct Mine(libc::sigset_t);
+impl Drop for Mine {
+    fn drop(&mut self) {
+        // It was good before.
+        drop(mask(&self.0));
+    }
 }
 /// This thread's mask from now on. Says what it was before.
 fn mask(set: &libc::sigset_t) -> io::Result<libc::sigset_t> {
@@ -98,5 +104,7 @@ mod tests {
         wanted.sort();
         assert_eq!(open, wanted);
         assert_eq!(blocked(), before, "whoever starts it");
+        std::panic::catch_unwind(|| deaf(|| panic!("on purpose"))).unwrap_err();
+        assert_eq!(blocked(), before, "whoever is on the way out of a panic");
     }
 }
