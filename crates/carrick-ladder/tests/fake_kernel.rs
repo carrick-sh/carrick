@@ -437,12 +437,18 @@ fn a_kill_meets_a_programs_own_end() {
         },
         program: |cx, _| {
             let n = ROUND.load(Relaxed);
-            if n % 3 != 1 {
-                meet(&mut cx.at, &cx.me);
-                late(1)
-            }
-            while n % 3 == 0 && KILLED_IN.load(Acquire) != n {
-                thread::yield_now()
+            match n % 3 {
+                0 => {
+                    meet(&mut cx.at, &cx.me);
+                    while KILLED_IN.load(Acquire) != n {
+                        thread::yield_now()
+                    }
+                }
+                1 => {}
+                _ => {
+                    meet(&mut cx.at, &cx.me);
+                    late(1)
+                }
             }
             StartError::NoMemory
         },
