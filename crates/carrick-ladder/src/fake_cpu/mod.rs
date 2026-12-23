@@ -156,12 +156,13 @@ impl Machine {
         assert!(first, "one machine for each process: use `alone`");
         let say = panic::take_hook();
         panic::set_hook(Box::new(move |why| {
+            let a_cpu = HERE.get().is_some();
+            if a_cpu && wrong!(TheFirstHaltEndsIt) {
+                // As if the process had ended before.
+                return;
+            }
             say(why);
-            if HERE.get().is_some() {
-                if wrong!(TheFirstHaltEndsIt) {
-                    // As if the process had ended before the CPU got here.
-                    return;
-                }
+            if a_cpu {
                 process::exit(101)
             }
         }));
