@@ -239,19 +239,25 @@ impl From<BadKernel> for LoadError {
         LoadError::BadKernel(why)
     }
 }
+/// Why a file is no kernel for this machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BadKernel {
     /// We can't read it. If it's for another machine, that is `Machine`.
     Elf(BadElf),
     /// There's no note of ours, or it has another size than the protocol says.
     NoNote,
+    /// The kernel was built with another version of carrick than this library.
     Protocol {
+        /// What this library speaks.
         ours: u32,
+        /// What the file says.
         theirs: u32,
     },
-    /// In the file's header, or in the note.
+    /// It is for another CPU. So says the file's header, or the note.
     Machine {
+        /// This host's CPU, in the ELF header's numbers.
         ours: u32,
+        /// The file's.
         theirs: u32,
     },
     /// It isn't all in the file, has more there than in memory, or shares it with others so often

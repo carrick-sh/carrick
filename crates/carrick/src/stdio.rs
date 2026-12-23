@@ -31,7 +31,9 @@ use std::{
 /// Something of this process that its programs may use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lent {
+    /// Its standard output, as it was when the first program borrowed it.
     Stdout,
+    /// Its standard error, likewise.
     Stderr,
 }
 impl Lent {

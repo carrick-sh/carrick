@@ -176,6 +176,7 @@ impl core::fmt::Display for NameTooLong {
 }
 impl core::error::Error for NameTooLong {}
 impl PersonalityName {
+    /// For a name that is known only when the program runs. For one in the source, take [`PersonalityName::of`].
     pub fn new(name: &str) -> Result<PersonalityName, NameTooLong> {
         let mut bytes = [0; 16];
         let place = bytes.get_mut(..name.len()).ok_or(NameTooLong)?;

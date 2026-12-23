@@ -129,12 +129,14 @@ macro_rules! mistakes {
         pub enum Mistake { $($(#[$about])* $name),+ }
         #[cfg(carrick_planted)]
         impl Mistake {
+            /// What `scripts/mistakes.sh` switches it on by.
             pub const fn number(self) -> u32 {
                 match self {
                     $(Mistake::$name => const { $crate::mistake_number($crate::mistakes!(@name $name)) },)+
                 }
             }
         }
+        /// All of them, with the tests that notice each.
         #[cfg(carrick_planted)]
         pub const MISTAKES: &[$crate::Planted] = &[$($crate::Planted {
             name: $crate::mistakes!(@name $name),
