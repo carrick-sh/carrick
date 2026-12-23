@@ -1,8 +1,8 @@
 {
   "program": "calls",
-  "arch": "x86_64",
-  "program_sha256": "3ddeb768f0e5c3e2a52ccac6f99d9651be82339e92527bae548c81f9cce50fc7",
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "arch": "aarch64",
+  "program_sha256": "18c81546e0345579474de09ce346dc97f85e085ad44bd3061c4fd9af50369ca6",
+  "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
     "code": 0

@@ -1504,6 +1504,15 @@ T6's `the_first_line` stays as the smallest row. **One machine at a time in a pr
 | `lines`, a pipe | 5.4 to 7.1 s | 2.67 to 3.24 s | 1.03 to 1.09 s |
 | `lines`, `Captured` | 40.8 s | | 6.0 s |
 
+**Early times on an M4,** with `against-docker` itself, by turns, at `26f7253364` (#4617, not on `next` then). They don't close the slice. Medians of 10 turns; a second run gave the same ratios:
+
+| | Docker | carrick | carrick / Docker |
+|---|---|---|---|
+| `calls`, when it still made ten million | 0.885 s | 0.636 s | 0.72 |
+| `lines`, a pipe | 1.183 s | 0.526 s | 0.44 |
+
+Docker's Linux ran in Colima's VM, with 2 CPUs and 2 GiB. `calls` took less than a second there, which is no measure, so it makes 25 million now.
+
 ## 1.7 The x86-64 soft engine (D)
 
 *Crates:* `carrick-soft`, for what both engines share, and `carrick-soft-x86`. No kernel runs on them in this slice. Three pull requests, one after the other. Both crates are empty but on x86-64 Linux, like `carrick-kvm`, so the Mac has nothing to build or test here.
