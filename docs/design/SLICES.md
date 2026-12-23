@@ -876,7 +876,7 @@ It takes the place of `crates/carrick-ladder/src/fake_cpu.rs`, whose bodies are 
 
 | Piece | Files | Brings | Tests |
 |---|---|---|---|
-| **1.1a** (D) | `alone.rs`, `fake_cpu/mod.rs` | The process for each test, the machine and its RAM, `Fake`, which is T3a's `OneEach` on this CPU, `cpu`, `window`, `now`, `idle`, `wake`, `alarm`, `map_stack`, `stack_at` | `the_drain_list_follows_the_cpu`, `idle_returns_for_a_wake_that_came_first`, `a_seat_may_go_before_queue_returns` (under Miri too), `a_stop_fails_its_own_test_only` |
+| **1.1a** (D) | `alone.rs`, `fake_cpu/mod.rs` | The process for each test, the machine and its RAM, `Fake`, which is T3a's `OneEach` on this CPU, `cpu`, `window`, `now`, `idle`, `wake`, `alarm`, `map_stack`, `stack_at` | `the_drain_list_follows_the_cpu`, `idle_returns_for_a_wake_that_came_first`, `a_seat_may_go_before_queue_returns` (under Miri too), `a_stop_fails_its_own_test_only`, `an_alarm_that_rings_takes_the_next_one_along`, `one_table_is_for_64_stacks`, `a_frame_is_in_one_stack` |
 | **1.1c** (D) | `fake_cpu/{memory,programs}.rs` | Page tables, translations, flushes, user copies, `Step` and `enter_user` | `a_stale_translation_is_used_until_the_flush`, `a_flush_is_for_what_changed_before_it`, `a_cpu_may_look_before_a_page_is_used`, `nobody_is_left_in_an_old_page`, `a_copy_stops_at_a_hole`, `a_copy_may_have_parts_of_two_pages`, `a_write_needs_the_right_to_write`, `a_page_that_may_not_run_faults` |
 | **1.1d** (D) | `fake_cpu/threads.rs` | `switch`, `prepare_stack`, `FakeCpu::boot`, `halt`, and the register that `Extra` is | `two_cpus_switch_threads`, `a_stack_lives_twice`, `a_crash_after_a_halt_counts`, `whatever_isnt_done_is_the_result`, `a_register_stays_until_the_kernel_loads_another` |
 
@@ -1095,6 +1095,8 @@ Four more were in code of the model's own until somebody used the ring. T6 has t
 
 It runs on 1.0g's copy of loom, whose known answers cover the shape of this ring: a load, then a store to the same number. The full fence does what the C++ standard says, and `SeqCst` loads and stores count as acquire and release. It doesn't try load buffering, nor what a `yield_now` hides (`third_party/loom/WHAT_WE_CHANGED.md`). Say so in the result.
 
+**The model has numbers of its own,** so it doesn't show that the real ones get the same orders. `what_belongs_to_a_number_comes_with_it` in `tests/ring.rs` does, under Miri: an x86-64 CPU keeps those orders anyway.
+
 *More tests:* T2's `every_malformed_slot_is_refused` tries each operation and each spare word. *1.3e's,* on both hosts: `more_than_the_window_is_refused`, and `a_dead_cpu_shows_its_registers`, where every register has a value of its own and the wreck has it under its name; `a_kick_signal_that_is_in_use_is_refused` (KVM); `a_law_that_breaks_before_the_kernel` and `a_kernel_without_room`, with a boot record that can't be true. *And through the library:* `a_machine_has_enough_memory_or_is_refused`, to the page; `a_machine_can_have_so_much_memory_and_no_more`, `a_signal_with_a_handler_is_refused_by_name` (Linux), `a_second_machine_is_refused_by_name` (Mac).
 
 ### 1.3b Requests and streams (B)
@@ -1122,24 +1124,34 @@ impl<S: Sys> Channel<S> { pub(crate) fn answered(this: &Ref<Self>, at: &mut At<'
 - **A stream asks for input only after somebody's first `read`.** So standard output never asks.
 - **A stream counts bytes, and Linux counts pages.** A write that runs into a hole leaves here what was good. A pipe on Linux takes each page of the buffer whole or not at all, so 8 good bytes before a hole are EFAULT. That is Linux's own rule and not the stream's: `carrick-guest-linux/src/write.rs` looks at each page before it hands it on. Leave the stream as it is.
 
-*Faked:* the host is a thread in the test that uses `carrick-wire`'s host side.
+*Faked:* the CPU and the host. `fake_cpu/host.rs` has a host that never answers by itself. A test takes each request, keeps it, and answers what it likes. The fake CPU knows when every CPU sleeps and nothing is on its way to one. So "the kernel doesn't do that yet" is a kernel that sleeps, and needs no time limit. A test can also hold whoever comes to an address of its program. That CPU then counts as one that sleeps. So two CPUs meet in the middle of a copy, each time and not by luck.
 
-*Tests:* `the_exit_report_follows_the_output` (P1 of T6's review: with a host that is slow on purpose), `one_doorbell_for_a_batch`, `a_reply_before_the_sleep_is_kept`, `an_object_runs_before_its_cpu_idles`, `two_writers_keep_their_lines_whole`, `writes_share_a_send`, `the_last_end_closes_after_the_bytes`, `an_open_that_the_host_refuses`, `a_reply_that_claims_too_much_stops_the_kernel`, `ids_and_slots_come_back`, `no_stream_left_is_no_memory`. T6 has the first two that need no slow host: `a_full_stream_makes_the_writer_wait` and `a_closed_host_end_is_an_error_and_no_hang`.
+The host remembers jobs, offers and streams as `carrick`'s own does (`fake_cpu/book.rs`). So every test ends at once if the kernel uses a stream that isn't open or an offer that nobody made, or reports a job that hasn't loaded, or one with an `Open` still unanswered.
 
-*Planted. T6 tried these, and no test of its own noticed them:*
+*Tests,* in `carrick-ladder/tests/streams.rs`, with the kernel that ships:
 
-| Mistake | What it needs |
+| Test | What the host does |
 |---|---|
-| `TakenDoesntCount`: a job reports its end before the host has the bytes | a slow host |
-| `TakenNotCounted`: the host takes a part, and all of it counts as gone | a host that takes parts |
-| `CloseUnknown`: a `Close` for a stream whose `Open` was refused | a host that refuses |
-| `WroteAfterBroken`: the host closes its end while a writer copies, and the bytes stay queued | a host that closes in between |
-| `RefusedReportPasses`: an error for a `Report` or a `Close` is thrown away | a host that breaks the rules |
-| `NoTurnForWriters`: two writers copy into the same room | two programs with one stream |
-| `PartialCopyLost`: a write faults halfway, and what had come is forgotten | a buffer that ends where nothing is mapped |
-| `EmptyOneOnly`: a job waits for its first stream only | bytes on standard error |
+| `the_exit_report_follows_the_output` | it takes bytes only when the kernel sleeps, and then a part. The very last byte comes alone, once on standard output and once on standard error |
+| `a_report_waits_for_the_open` | it hasn't opened the stream of a program that writes nothing and is over |
+| `a_launch_that_fails_beside_a_slow_host` | the same for a program that never was, with two streams |
+| `a_host_that_takes_nothing` | it wants no more, and takes none of what is there. The library answers so when nobody keeps the output |
+| `one_doorbell_for_a_batch` | it counts. `==`, on one CPU |
+| `writes_share_a_send` | it opens the stream only when the kernel sleeps |
+| `two_writers_keep_their_lines_whole` | it is slow, and two programs have one stream. The second one comes while the first one copies |
+| `the_last_end_closes_after_the_bytes` | the same, and the first program is over long before the second one |
+| `a_write_that_faults_halfway` | nothing odd. The program's buffer ends where nothing is mapped |
+| `an_open_that_the_host_refuses` | it wants nothing |
+| `a_host_that_closes_beside_a_writer` | it wants no more, while a program copies. 100 programs, one after another |
+| `a_reply_that_claims_too_much_stops_the_kernel`, `a_reply_of_nothing_stops_the_kernel`, `an_open_that_moves_bytes_stops_the_kernel`, `a_report_that_moves_bytes_stops_the_kernel`, `a_report_that_is_refused_stops_the_kernel`, `a_close_that_is_refused_stops_the_kernel` | it breaks the rules |
+| `a_host_that_answers_in_any_order` | all of it but the lies, at random: 400 programs, up to 20 side by side, on four CPUs. They write to one output or to both, and some never start. T6's reviewer wrote the first one |
+| `no_stream_left_is_no_memory` | it forgets no stream, until all 5,460 are out. Then it forgets them, and they can be used again |
 
-*To begin with:* `spike/hosted-line` (84116ac5ea). T6's reviewer ran the unchanged kernel on host threads there, against such a host.
+At the end of each that doesn't stop the kernel, the kernel looks whether every slot and number is back. Two more were planned, and others do their work. `LooksThenClears` loses a reply before the sleep, and `a_host_that_closes_beside_a_writer` notices that too. An object that must run before its CPU idles is in `a_wait_ends_in_time_on_an_idle_cpu`, on real CPUs.
+
+*Planted:* the eight that T6 tried and that no test of its own noticed, and `ClosesBeforeTheBytes`. The review added the plain slips beside them: `OneByteLess`, `StderrIsForgotten`, `ReportBeforeTheOpen`, `ClosedTakesSomething` and `BytesForNothingPass`. They are in `carrick-kernel/src/mistakes.rs`.
+
+*Under Miri:* four of these where two CPUs or two programs meet, with fewer lines and jobs. An x86 machine keeps most orders of memory by itself, and Miri doesn't. So a reply, or the command that came with it, can be there too early. **What that finds is luck:** with `TailRelaxed` or `LookRelaxed` planted in the ring, `the_last_end_closes_after_the_bytes` failed with one seed of four, and in another run with `TailRelaxed` with one of sixteen. The ring's own model is what holds those two. Miri's borrow rules are off, because they take minutes for the table of 16,384 slots. So nobody knows yet whether the whole kernel keeps them.
 
 *Later:* `Stream::read` and `Incoming`: slice 3, the first program that reads standard input. `Accept`, options, half-close: slice 8.
 
@@ -1168,6 +1180,7 @@ A job is an object, not a thread. Every step is a grant:
 - **A child may keep the stream open.** The job doesn't wait for that. It waits only for bytes written before the program ended.
 - **`Stop`** ends every program, waits for every report, and halts with `DONE`.
 - **A command that makes no sense stops the kernel,** because only a broken host sends one. A `Kill` for a job that has ended is no mistake.
+- **Nobody has seen that check fail yet** (#4533). Without the one for a command's length, or the one for bytes that mean nothing to its verb, every test passes. 1.3b's host in `tests/streams.rs` can lie, so 1.3c has two more tests, and a planted mistake for each: `a_command_of_another_length_stops_the_kernel` and `a_command_that_says_too_much_stops_the_kernel`.
 
 *Planted. T6 tried these two, and no test of its own noticed them:* `IdLeaksOnFailure`, a launch without memory loses its stream's number; `AsksOnlyAfter`, the control thread asks for the next command only once a launch is done, so a stuck one can't be killed.
 

@@ -18,4 +18,7 @@ carrick_wire::mistakes! {
         says "nobody has filled this CPU's stacks"] only_on "aarch64";
     /// The CPU layer finds a boot record that can't be, and stops without saying what is wrong with it.
     LawBreaksInSilence => ["carrick-ladder a_law_that_breaks_before_the_kernel" says "nobody says why"] only_on "aarch64";
+    /// One wake reaches a group of 16 CPUs, and the one for CPU 16 goes to CPU 0.
+    AWakeStaysInTheFirst16 => ["carrick-ladder a_storm_on_more_cpus_than_the_host_has"
+        says "it is still waiting for the kernel"] only_on "aarch64";
 }

@@ -2,6 +2,17 @@
 carrick_wire::mistakes! {
     /// A frame that was used before is given out with what somebody wrote there.
     FrameNotZeroed => ["carrick-ladder freed_frames_are_never_read" says "a frame wasn't zeroed"];
+    /// Whoever lets go of an object doesn't say what it did there, or the one that ends it doesn't look. The
+    /// next two are the same for a frame. x86-64 has no such order to lose, and on arm64 it goes wrong only now
+    /// and then.
+    ARefGoesInSilence => ["carrick-ladder the_last_ref_sees_what_the_others_did"
+        says "Data race detected"] only_on "miri";
+    TheLastRefLooksAtNothing => ["carrick-ladder the_last_ref_sees_what_the_others_did"
+        says "Data race detected"] only_on "miri";
+    AFrameGoesInSilence => ["carrick-ladder the_last_count_on_a_frame_sees_what_the_others_did"
+        says "Data race detected"] only_on "miri";
+    TheLastOnAFrameLooksAtNothing => ["carrick-ladder the_last_count_on_a_frame_sees_what_the_others_did"
+        says "Data race detected"] only_on "miri";
     /// Neighbouring frames begin anywhere, and not at a multiple of their size.
     RunNotAligned => ["carrick-ladder neighbouring_frames_or_no_memory" says "aren't aligned"];
     /// One side of a map may be two higher than the other.

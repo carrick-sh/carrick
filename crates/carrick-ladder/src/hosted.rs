@@ -1,0 +1,265 @@
+//! What the tests of a whole kernel on the fake CPU share: how it boots, what the toy's programs are there, and a
+//! host that does as it's told.
+use crate::{
+    fake_cpu::{Asked, FakeCpu, Host, Setup, Step},
+    toy::{EXIT, START_BESIDE, TOY, Toy, WRITE_LINE},
+};
+use carrick_arch::CpuId;
+use carrick_kernel::run;
+use carrick_wire::{
+    Command, End, HostError, How, JobId, News, Offer, PersonalityName, Reply, Request, Span,
+    StreamId, Verb, bytes_of,
+};
+use std::collections::BTreeMap;
+
+pub const PAGE: usize = 4096;
+/// Where the toy puts a program. The rest of that page is zeros.
+pub const CODE: u64 = 0x1_0000;
+/// Three places in those zeros, where a test can hold whoever comes there.
+pub const HERE: u64 = CODE + 1024;
+pub const THERE: u64 = CODE + 2048;
+pub const WAIT: u64 = CODE + 3072;
+pub const EXITED: News = News::Ended(End {
+    how: How::Exited,
+    code: 0,
+});
+pub const DONE: Reply = Reply {
+    count: 0,
+    error: None,
+};
+pub fn refused(why: HostError) -> Reply {
+    Reply {
+        count: 0,
+        error: Some(why),
+    }
+}
+pub fn took(bytes: usize) -> Reply {
+    Reply {
+        count: bytes as u64,
+        error: None,
+    }
+}
+
+/// What a host answers that does as it's told.
+pub fn right(request: &Request) -> Reply {
+    if let Request::Send { from, .. } = request {
+        took(from.len as usize)
+    } else {
+        DONE
+    }
+}
+
+pub fn boot(cpus: u32) -> Host {
+    let setup = Setup {
+        cpus,
+        ram: 64 << 20,
+        drain: |_| unreachable!("the kernel has its own"),
+    };
+    Host::boot(setup, |record, cpu| {
+        run::<FakeCpu>(record, cpu, |kinds, at| kinds.add(at, Toy::new(|| ())))
+    })
+}
+/// Which CPU is held there.
+pub fn only_one_is_at(host: &Host, at: u64) -> CpuId {
+    match host.held()[..] {
+        [(cpu, there)] if there == at => cpu,
+        ref held => panic!("one CPU should be at {at:#x}, and nobody anywhere else: {held:x?}"),
+    }
+}
+pub fn write(at: u64, len: usize) -> Step {
+    Step::Call([WRITE_LINE, at, len as u64])
+}
+pub const LEAVE: Step = Step::Call([EXIT, 0, 0]);
+pub fn code(steps: &[Step]) -> Vec<u8> {
+    let words = steps.iter().map(|step| step.words());
+    words.flat_map(|words| bytes_of(&words).to_vec()).collect()
+}
+/// The page that a program finds itself in.
+pub fn page(code: &[u8]) -> Vec<u8> {
+    let mut page = code.to_vec();
+    page.resize(PAGE, 0);
+    page
+}
+/// The numbers of its offers for standard input, output and error. 0 is none.
+pub fn launch(host: &mut Host, job: u32, stdio: [u32; 3], code: &[u8]) {
+    launch_as(host, TOY, job, stdio, code)
+}
+/// For another personality than the toy's.
+pub fn launch_as(
+    host: &mut Host,
+    personality: PersonalityName,
+    job: u32,
+    stdio: [u32; 3],
+    code: &[u8],
+) {
+    let command = Command {
+        verb: Verb::Launch as u32,
+        job: JobId(job),
+        personality,
+        stdio: stdio.map(Offer),
+        payload: code.len() as u32,
+    };
+    let wanted = host.command(&command, code);
+    assert!(wanted, "the kernel sleeps, and wants no command")
+}
+/// The kernel says itself whether every slot and every stream's number is back.
+pub fn stop(mut host: Host) {
+    let command = Command {
+        verb: Verb::Stop as u32,
+        job: JobId(0),
+        personality: PersonalityName::of(b""),
+        stdio: [Offer::NONE; 3],
+        payload: 0,
+    };
+    let wanted = host.command(&command, &[]);
+    assert!(wanted, "the kernel sleeps, and wants no command");
+    host.wait_for_the_end()
+}
+
+/// What a writer writes again and again. The first writer's bytes are small numbers, and the second one's are big.
+pub fn line(first: u8) -> Vec<u8> {
+    const LINE: u8 = 32;
+    (first..first + LINE).collect()
+}
+pub const FIRST: u8 = 1;
+pub const SECOND: u8 = 200;
+/// A program that writes its line so many times. If `child` isn't 0, it has a child that writes the other line so
+/// many times, into the same stream. It comes to `WAIT` first, and to `OWN_LINE` with its first line.
+pub fn writers(times: u64, child: u64) -> Vec<u8> {
+    writers_to([WRITE_LINE; 2], times, child)
+}
+/// The same, and each has its own call to write with.
+pub fn writers_to(calls: [u64; 2], times: u64, child: u64) -> Vec<u8> {
+    let writer = |call: u64, line_at: usize, line: &[u8], times: u64| {
+        let back = Step::Repeat {
+            back: 1,
+            times: times - 1,
+        };
+        let write = Step::Call([call, CODE + line_at as u64, line.len() as u64]);
+        code(&[write, back, LEAVE])
+    };
+    let steps = |n: usize| n * Step::LEN as usize;
+    if child == 0 {
+        return [writer(calls[0], steps(3), &line(FIRST), times), line(FIRST)].concat();
+    }
+    let child = writer(calls[1], steps(3), &line(SECOND), child);
+    let child = [child, line(SECOND)].concat();
+    let start = [START_BESIDE, CODE + steps(5) as u64, child.len() as u64];
+    let own_line = steps(5) + child.len();
+    assert_eq!(CODE + own_line as u64, OWN_LINE);
+    let own = writer(calls[0], own_line, &line(FIRST), times);
+    let first = code(&[Step::Load(WAIT), Step::Call(start)]);
+    [first, own, child, line(FIRST)].concat()
+}
+/// Behind eight steps and the child's line. The child's own code and line are shorter than that.
+pub const OWN_LINE: u64 = CODE + 8 * Step::LEN + 32;
+/// What each of the two has written, in the order in which it came. And what each should have written.
+pub fn sorted(all: &[u8], times: u64, child: u64) -> [(Vec<u8>, Vec<u8>); 2] {
+    [(FIRST, times), (SECOND, child)].map(|(first, times)| {
+        let its = |byte: &u8| (*byte >= SECOND) == (first == SECOND);
+        let got = all.iter().copied().filter(its).collect();
+        (got, line(first).repeat(times as usize))
+    })
+}
+/// A host that is as slow as one can be: it takes bytes only when the kernel sleeps, and no more than `most` at
+/// a time. It answers the rest at once.
+pub struct Slow {
+    most: usize,
+    /// What it has got from each stream that is open.
+    pub open: BTreeMap<u32, Vec<u8>>,
+    /// From those that are closed, in the order in which that happened.
+    pub closed: Vec<Vec<u8>>,
+    /// Of which job.
+    pub news: Vec<(u32, News)>,
+    /// What it hasn't answered.
+    sends: Vec<(StreamId, Span, Asked)>,
+    /// How many there ever were.
+    pub sent: usize,
+}
+impl Slow {
+    pub fn new(most: usize) -> Slow {
+        Slow {
+            most,
+            open: BTreeMap::new(),
+            closed: Vec::new(),
+            news: Vec::new(),
+            sends: Vec::new(),
+            sent: 0,
+        }
+    }
+    /// Until the kernel sleeps and wants nothing more. `see` sees each request before it is answered.
+    pub fn serve(&mut self, host: &mut Host, mut see: impl FnMut(&Slow, &Request)) {
+        let kept = self.keep(host, |slow, request| {
+            see(slow, request);
+            false
+        });
+        assert!(kept.is_empty())
+    }
+    /// The same, but it doesn't answer what `keeps` says yes to.
+    pub fn keep(
+        &mut self,
+        host: &mut Host,
+        mut keeps: impl FnMut(&Slow, &Request) -> bool,
+    ) -> Vec<Asked> {
+        let mut kept = Vec::new();
+        loop {
+            if let Some(asked) = host.next_request() {
+                if keeps(self, &asked.request) {
+                    kept.push(asked)
+                } else {
+                    self.take(host, asked)
+                }
+            } else if !self.sends.is_empty() {
+                self.take_bytes(host)
+            } else {
+                return kept;
+            }
+        }
+    }
+    /// Without an answer. Another CPU may have sent its report before that.
+    pub fn keep_the_open(&mut self, host: &mut Host) -> Asked {
+        loop {
+            let asked = host.next_request().expect("the kernel opens the stream");
+            if let Request::Open { .. } = asked.request {
+                return asked;
+            }
+            self.take(host, asked)
+        }
+    }
+    pub fn take(&mut self, host: &mut Host, asked: Asked) {
+        match asked.request {
+            Request::Open { stream, .. } => {
+                self.open.insert(stream.0, Vec::new());
+            }
+            Request::Close { stream } => self.closed.extend(self.open.remove(&stream.0)),
+            Request::Send { stream, from } => {
+                self.sent += 1;
+                return self.sends.push((stream, from, asked));
+            }
+            Request::Report { job, news } => self.news.push((job.0, news)),
+            Request::Recv { .. } | Request::NextCommand { .. } => unreachable!("nobody reads"),
+        }
+        host.answer(asked, DONE)
+    }
+    /// The oldest one's.
+    pub fn take_bytes(&mut self, host: &mut Host) {
+        let (stream, from, asked) = self.sends.remove(0);
+        let bytes = host.bytes(from);
+        let some = &bytes[..bytes.len().min(self.most)];
+        let to = self.open.get_mut(&stream.0);
+        to.expect("sends to what isn't open").extend(some);
+        host.answer(asked, took(some.len()))
+    }
+}
+
+/// The same numbers each time. Which request comes when is still up to the CPUs.
+pub struct Dice(pub u64);
+impl Dice {
+    /// Less than `n`. This is Marsaglia's xorshift.
+    pub fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}

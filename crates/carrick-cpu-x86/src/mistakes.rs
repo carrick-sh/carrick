@@ -13,6 +13,20 @@ carrick_wire::mistakes! {
     /// still sees the page being replaced (#4457).
     FlushReturnsEarly => ["carrick-bare x86_flush_waits_out_masked_section"
         says "Flush::wait returned early while reader had IF=0"] only_on "x86_64";
+    /// It waits for the first CPU that it has asked, and forgets the others.
+    AFlushWaitsForOne => [
+        "carrick-cpu-x86 a_flush_waits_for_every_reader" says "it went on before all had answered",
+        "carrick-bare x86_flush_waits_out_masked_section"
+            says "Flush::wait returned early while reader had IF=0"
+    ] only_on "x86_64";
+    /// It waits for the last one that it has asked. Whoever has waited for that one has often waited for all.
+    AFlushWaitsForTheLast => ["carrick-cpu-x86 a_flush_waits_for_every_reader"
+        says "it went on before all had answered"];
+    /// It looks at the first 20 CPUs, and the rows about flushes have no more.
+    AFlushAsks20 => ["carrick-cpu-x86 a_flush_waits_for_every_reader" says "it didn't ask every CPU"];
+    /// One write reaches 16 CPUs, and there are only two for up to 64.
+    AFlushReaches32 => ["carrick-bare x86_a_flush_reaches_every_cpu"
+        says "nobody told this CPU to flush"] only_on "x86_64";
     /// A CPU hears another's request to flush, and doesn't do it. KVM hides that from the other: it ends the
     /// wait once it takes the CPU off its core.
     NobodyAnswersAFlush => ["carrick-bare the_fault_path_answers_a_flush"
