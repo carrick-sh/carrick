@@ -306,6 +306,13 @@ enum Wakes {
 fn bit(cpu: CpuId) -> u64 {
     1 << cpu.0
 }
+/// Where a thread joins the queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Joins {
+    AtTheEnd,
+    /// It is [prompt](Thread::is_prompt).
+    AtTheFront,
+}
 #[derive(Debug, PartialEq, Eq)]
 enum Life {
     Goes,
@@ -341,7 +348,7 @@ impl RunQueue {
     ///
     /// # Safety
     /// `seat` is that of a thread that no CPU is on, and nobody else is about to run it.
-    unsafe fn put(&mut self, seat: NonNull<Seat>, prompt: bool) -> Option<CpuId> {
+    unsafe fn put(&mut self, seat: NonNull<Seat>, joins: Joins) -> Option<CpuId> {
         // SAFETY: the caller's. It stays until somebody takes it, which needs this lock.
         let this = unsafe { seat.as_ref() };
         let was = this.state.replace(SeatState::Queued);
@@ -353,15 +360,18 @@ impl RunQueue {
             was == SeatState::Saved,
             "a thread was queued before it was saved",
         );
-        if prompt {
-            this.next.set(self.first.replace(seat));
-            self.last = self.last.or(Some(seat))
-        } else {
-            this.next.set(None);
-            match self.last.replace(seat) {
-                // SAFETY: it is in the queue.
-                Some(last) => unsafe { last.as_ref() }.next.set(Some(seat)),
-                None => self.first = Some(seat),
+        match joins {
+            Joins::AtTheFront => {
+                this.next.set(self.first.replace(seat));
+                self.last = self.last.or(Some(seat))
+            }
+            Joins::AtTheEnd => {
+                this.next.set(None);
+                match self.last.replace(seat) {
+                    // SAFETY: it is in the queue.
+                    Some(last) => unsafe { last.as_ref() }.next.set(Some(seat)),
+                    None => self.first = Some(seat),
+                }
             }
         }
         let best = this.cpu.last();
@@ -465,8 +475,9 @@ impl Left {
 /// one has been woken for it. Then both look there, and each finds a thread.
 pub(crate) fn give_way<A: Arch>(at: &mut At<'_, Top>) {
     let desk = Desk::<A>::here();
-    let alone = desk.queue.with(at, |queue, _| queue.first.is_none());
-    if alone && !wrong!(GivesWayToNobody) || wrong!(ProgramKeepsItsCpu) {
+    let somebody_waits = desk.queue.with(at, |queue, _| queue.first.is_some());
+    let gives_way = somebody_waits || wrong!(GivesWayToNobody);
+    if !gives_way || wrong!(ProgramKeepsItsCpu) {
         return;
     }
     let seat = must(desk.seat.get(), "nobody runs here");
@@ -518,8 +529,12 @@ unsafe fn ready<A: Arch>(seat: NonNull<Seat>, at: &mut At<'_, Drain>) {
     // SAFETY: the caller's.
     let cpu = queue.with(at, |queue, _| unsafe {
         // In here, because whoever ends its process looks here after that. So one of the two sees the other.
-        let prompt = seat.as_ref().thread::<A>().as_ref().is_prompt();
-        queue.put(seat, prompt)
+        let joins = if seat.as_ref().thread::<A>().as_ref().is_prompt() {
+            Joins::AtTheFront
+        } else {
+            Joins::AtTheEnd
+        };
+        queue.put(seat, joins)
     });
     if let Some(cpu) = cpu
         && !wrong!(QueueDoesntWake)
@@ -769,7 +784,7 @@ mod tests {
     }
     fn put(queue: &mut RunQueue, seat: &Seat) -> Option<CpuId> {
         // SAFETY: there are no threads and no CPUs here, and the test keeps the seat.
-        unsafe { queue.put(NonNull::from(seat), false) }
+        unsafe { queue.put(NonNull::from(seat), Joins::AtTheEnd) }
     }
 
     #[test]
@@ -858,8 +873,9 @@ mod tests {
     fn a_prompt_thread_goes_first() {
         let mut queue = RunQueue::new(1);
         let all = [CpuId(0); 4].map(seat);
+        let seat = NonNull::from(&all[2]);
         // SAFETY: as in `put`.
-        let prompt = |queue: &mut RunQueue| unsafe { queue.put(NonNull::from(&all[2]), true) };
+        let prompt = |queue: &mut RunQueue| unsafe { queue.put(seat, Joins::AtTheFront) };
         prompt(&mut queue);
         put(&mut queue, &all[3]);
         assert_eq!(order(&mut queue, &all), [Some(2), Some(3), None, None]);

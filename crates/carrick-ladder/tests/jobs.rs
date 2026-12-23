@@ -18,7 +18,9 @@ use carrick_ladder::{
 };
 use carrick_mem::{Bytes, Sys};
 use carrick_sync::{At, Top};
-use carrick_wire::{Count, End, How, News, Offer, PersonalityName, Request, StartError, bytes_of};
+use carrick_wire::{
+    Count, Cursor, End, How, News, Offer, PersonalityName, Request, StartError, bytes_of,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     mem::{replace, take},
@@ -232,10 +234,10 @@ impl Busy {
         self.answer();
         self.last = self.host.next_request();
         assert!(self.last.is_none() || self.host.next_request().is_none());
-        match self.last.as_ref()?.request {
-            Request::Report { job, news } => Some((job.0, news)),
-            other => panic!("they have no streams: {other:?}"),
-        }
+        let Request::Report { job, news } = self.last.as_ref()?.request else {
+            panic!("they have no streams: {:?}", self.last)
+        };
+        Some((job.0, news))
     }
     fn answer(&mut self) {
         if let Some(asked) = self.last.take() {
@@ -587,10 +589,10 @@ impl Crowd {
                 known.over = news != News::Loaded;
                 let right = match news {
                     News::Loaded => !replace(&mut known.loaded, true),
-                    EXITED => known.loaded,
-                    KILLED => known.loaded && known.killed,
-                    other => other == NEVER_RAN && !known.loaded && known.killed,
+                    News::Ended(_) => known.loaded && (news == EXITED || known.killed),
+                    News::NotStarted(_) => !known.loaded && known.killed,
                 };
+                let right = right && [News::Loaded, EXITED, KILLED, NEVER_RAN].contains(&news);
                 assert!(right, "{job:?} is {news:?}");
                 let its = self.open.values().find(|(its, _)| *its == job.0);
                 if let Some((_, all)) = its
@@ -672,11 +674,9 @@ where
     }
     /// Its payload says what it leaves to others.
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        let mut words = what.payload.chunks(8).map(|word| {
-            let word = word.try_into().expect("whole words");
-            u64::from_ne_bytes(word) as usize
-        });
-        let [frames, stacks, size, few] = [(); 4].map(|()| words.next().expect("four numbers"));
+        let numbers = Cursor::new(&what.payload).take::<[u64; 4]>();
+        let numbers = numbers.expect("four numbers");
+        let [frames, stacks, size, few] = numbers.map(|n| n as usize);
         let stuck = Launch {
             personality: TOY,
             payload: Bytes::new(&mut cx.at, STUCK)?,

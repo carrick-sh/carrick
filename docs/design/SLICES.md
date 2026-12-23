@@ -519,7 +519,6 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 | `a_full_stream_makes_the_writer_wait`. Each call writes twice what a stream holds, and begins somewhere else in its buffer | `SendsFromTheStart` |
 | `a_closed_host_end_is_an_error_and_no_hang` | `HostErrorForgotten` |
 | `a_program_that_prints_for_ever`. The host keeps so much and closes its end, and the machine goes on | – |
-| `a_stop_beside_a_program_that_sleeps`: a crash that says so, until 1.3c | – |
 | `many_programs_side_by_side`, 800 of them | `LooksThenClears` |
 | In the host library's `link.rs`: `each_answer_comes_once_and_whole`. Eight threads answer every slot of one CPU | `AnswerAfterPush`, `TwoSendersNoLock` |
 | In the kernel's own `host.rs`, without a machine: `every_stream_has_slots_of_its_own` | `StreamsShareASlot` |
@@ -1136,13 +1135,17 @@ At the end of each that doesn't stop the kernel, the kernel looks whether every 
 
 ### 1.3c The control thread and jobs (B)
 
-T6 has `NextCommand`, `Launch`, `Stop` when nothing runs, and all four states of a job. The rest is 1.3c's.
+T6 has `NextCommand`, `Launch`, `Stop` when nothing runs, and all four states of a job. The rest is 1.3c's: `Kill`, `Stop` beside programs, and `Running::kill` in the host library.
 
-*Files in `carrick-kernel`:* `control`, and a new `job`.
+*Files in `carrick-kernel`:* `control`, `job`, and what a kill needs of `process`, `sched` and `thread`. In `carrick`: `jobs`, `api`.
 
 ```rust
 pub(crate) fn control<A: Arch>(at: &mut At<'_, Top>, me: &Current<'_, Real<A>>, kernel: &'static Kernel<Real<A>>);   // a `First<A>`. No `Cx`: it has no program. It returns after `Stop`
-struct Job<S: Sys> { id: JobId, process: Ref<Process<S>>, streams: [Option<Ref<Channel<S>>>; 3], /* its nodes */ }
+struct Job<S: Sys> { id: JobId, now: Locked<Now<S>, ObjectL, S>, /* its nodes */ }   // `Now`: its streams, its process until that is over, and the news
+impl<S: Sys> Kernel<S> { pub(crate) fn end_all(&self, at: &mut At<'_, Top>); }       // `Stop`
+pub(crate) fn give_way<A: Arch>(at: &mut At<'_, Top>);                               // D4.6
+// in `carrick`
+impl Running { pub fn kill(&self) -> Result<(), Error>; }                            // returns once the kernel has been told
 ```
 
 The control thread takes commands, and never waits for a file or a program. Its buffer has 64 KiB, from `keep_zeroed`. It copies the payload out and asks for the next command before it acts on this one. A program loads itself on its own first thread.
@@ -1157,12 +1160,34 @@ A job is an object, not a thread. Every step is a grant:
 | Reporting | the one report slot, first come, first served | `Report Ended` |
 
 - **A child may keep the stream open.** The job doesn't wait for that. It waits only for bytes written before the program ended.
-- **`Stop`** ends every program, waits for every report, and halts with `DONE`.
+- **A launch that fails is the job's business too.** The host has to know each stream before it hears of the failure. The job waits for that, and the control thread goes on. Only if there's no memory for the job itself does the control thread send the report.
+- **`Kill`** ends the job's own program, and not its children. In slice 2 a container ends with its first process, and then they go too. If the program still loads, the host hears `NotStarted(Killed)`, whatever the personality has made of its broken load.
+- **`Stop`** ends every program, waits for every report, and halts with `DONE`. First it closes the counter that gives each new thread its number, so nothing starts any more. Then it walks the list of all processes. A process that is there and has no thread yet can't get one: `join` refuses. A program may hear that its child was `Killed` a moment before it is ended itself.
 - **A command that makes no sense stops the kernel,** because only a broken host sends one. A `Kill` for a job that has ended is no mistake.
+- **A busy machine still takes commands:** D4.6, `give_way`.
 
-*Planted. T6 tried these two, and no test of its own noticed them:* `IdLeaksOnFailure`, a launch without memory loses its stream's number; `AsksOnlyAfter`, the control thread asks for the next command only once a launch is done, so a stuck one can't be killed.
+*Tests,* in `carrick-ladder/tests/jobs.rs`, on the fake CPU with 1.3b's host. At the end the kernel looks itself whether every program, job, slot and stream's number is back, and the host whether every frame, object and kernel stack is:
 
-*Tests:* `a_stuck_load_can_be_killed`, `the_same_offer_twice_is_one_stream`, `two_programs_that_end_at_once_are_both_reported`, `a_kill_for_a_finished_job_is_no_mistake`, `no_memory_for_a_launch_is_reported`, `stop_ends_everything_and_halts`, `a_child_that_keeps_stdout_doesnt_hold_the_report`.
+| Test | Planted |
+|---|---|
+| `a_stuck_load_can_be_killed` | `AsksOnlyAfter`, `LoadHidesTheKill` |
+| `a_kill_doesnt_wait_for_the_host`. The program goes at once, and the report waits for its bytes | – |
+| `a_killed_writer_leaves_its_room`: killed in the middle of a copy, and its child waits for the same stream | `KilledWriterKeepsTheRoom` |
+| `a_command_gets_a_cpu`. One CPU, and programs that only compute. A kill for one that runs, one that is ready and one that sleeps | `ProgramKeepsItsCpu`, `CommandsWaitTheirTurn`, `KilledWaitsItsTurn`, `KilledSleeperWaitsItsTurn` |
+| `an_interrupt_for_nobody_is_no_switch`, and `a_switch_for_three_passes` of the toy's token. `==`, on one CPU | `GivesWayToNobody` |
+| `a_kill_for_a_finished_job_is_no_mistake`, at three moments | `FinishedJobIsAMistake` |
+| `two_programs_that_end_at_once_are_both_reported` | `SecondReportIsLost` |
+| `the_same_offer_twice_is_one_stream` | `SameOfferOpensTwice` |
+| `a_child_that_keeps_stdout_doesnt_hold_the_report` | `WaitsForTheLastEnd` |
+| `a_failed_launch_holds_up_nobody` | `WaitsForTheOpens` |
+| `no_memory_for_a_launch_is_reported`, at each of its allocations in turn | `IdLeaksOnFailure` |
+| `stop_ends_everything_and_halts`, children too | `StopEndsOneProgram` |
+| `a_stop_beside_a_launch`, `a_stop_before_a_child_has_a_thread` | `StartsBesideTheStop`, `JoinsWhatHasEnded` |
+| `kills_at_any_time`: 400 programs on four CPUs, killed at random, and a `Stop` in the middle | – |
+
+**Only the CPU that has asked for a command hears it,** and a CPU that a test holds hears nothing. So a test that holds a program and then sends a kill must know that they are on two CPUs. `apart` in `jobs.rs` arranges it: it also holds the control thread, just after it has asked.
+
+*On real CPUs,* in `line.rs`: `a_kill_ends_any_program` and `a_stop_ends_every_program`, with one that sleeps, one that prints for ever and one on each CPU that computes; `a_kill_for_a_program_that_is_over` (`KillsWhatIsOver`); `a_kill_ends_the_grace` (`NoKillInTheGrace`).
 
 ## 1.4 `carrick`, the host library (A)
 
