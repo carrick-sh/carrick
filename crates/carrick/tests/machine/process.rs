@@ -341,42 +341,111 @@ fn a_late_reader_gets_all_of_it() {
     assert_eq!(all.len(), MUCH as usize);
 }
 
-/// This process has forked, and the child still has all of our descriptors. Nobody waits for it.
+/// This process has forked, and the child still has all of our descriptors: both ends of each pipe. Nobody waits
+/// for it.
 #[test]
 fn a_forked_child_holds_up_nobody() {
     let Some(mut child) = again("a_forked_child_holds_up_nobody") else {
         here(|| {
-            let ends: [fn(Machine); 3] = [
-                |machine| machine.shutdown(Duration::ZERO).unwrap(),
-                |machine| drop(machine.give_up()),
-                drop,
+            type Ends = fn(Machine);
+            let ends: [(&str, Ends); 3] = [
+                ("shutdown", |machine| {
+                    machine.shutdown(Duration::ZERO).unwrap()
+                }),
+                ("give_up", |machine| drop(machine.give_up())),
+                ("the last drop", drop),
             ];
-            for end in ends {
+            // If one of these hangs, this says which.
+            let next = |what: &str| eprintln!("{what}, beside a child:");
+            let says = || script().put(0, b"hello").loaded(1).open(2, 1);
+            let says = || says().call(send(2, 5), 5, None);
+            let asks = |all: Script| all.ask(10, next_command()).ring().wait(1);
+
+            for (what, end) in ends {
+                next(what);
                 let machine = machine();
                 let program = machine.run(piped(good())).unwrap();
                 assert_eq!(program.wait().unwrap(), DONE);
-                let (stays, goes) = io::pipe().unwrap();
-                // SAFETY: the child only makes system calls. It lives until we close our end.
-                let child = unsafe {
-                    let child = libc::fork();
-                    if child == 0 {
-                        libc::close(goes.as_raw_fd());
-                        let mut byte = 0u8;
-                        libc::read(stays.as_raw_fd(), (&raw mut byte).cast(), 1);
-                        libc::_exit(0);
-                    }
-                    child
-                };
-                assert!(child > 0, "{}", io::Error::last_os_error());
-                end(machine);
-                drop(goes);
-                // SAFETY: our own child.
-                let gone = unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) };
-                assert_eq!(gone, child);
+                beside_a_child(|| end(machine));
             }
+
+            // The child is there before the program ends, so it has our end of the pipe.
+            let ends_later = || asks(says()).loaded(2).close(2).ended(1).ended(2);
+            next("the output of a program that is over");
+            let machine = machine();
+            let program = machine.run(piped(ends_later())).unwrap();
+            beside_a_child(|| {
+                assert_eq!(machine.run(second()).unwrap().wait().unwrap(), DONE);
+                assert_eq!(program.wait().unwrap(), DONE);
+                let output = program.wait_with_output().unwrap();
+                assert_eq!(output.stdout, all_of(*b"hello"));
+            });
+            drop(machine);
+
+            next("the output of a program that ends meanwhile");
+            let machine = one_cpu();
+            let program = machine.run(piped(ends_later())).unwrap();
+            beside_a_child(|| {
+                let waits = thread::spawn(|| program.wait_with_output().unwrap());
+                assert_eq!(machine.run(second()).unwrap().wait().unwrap(), DONE);
+                assert_eq!(waits.join().unwrap().stdout, all_of(*b"hello"));
+            });
+            drop(machine);
+
+            for (what, end) in ends {
+                next(&format!(
+                    "the output of a program that never ends, and {what}"
+                ));
+                let machine = one_cpu();
+                let all = asks(says()).step(Step::HALT, HaltCode::DONE.0, &[]);
+                let program = machine.run(piped(all)).unwrap();
+                program.loaded().unwrap();
+                beside_a_child(|| {
+                    let waits = thread::spawn(|| program.wait_with_output());
+                    end(machine);
+                    waits.join().unwrap().unwrap_err();
+                });
+            }
+
+            next("a program whose reader goes");
+            let machine = one_cpu();
+            let all = script().loaded(1).open(2, 1).ask(20, send(2, MUCH));
+            let all = all.ring().wait(1).ask(21, send(2, 5));
+            let all = all.ask(10, next_command()).ring().wait(2);
+            let all = all.expect(21, 0, CLOSED).loaded(2).ended(2);
+            let program = machine.run(piped(all)).unwrap();
+            beside_a_child(|| {
+                drop(program);
+                assert_eq!(machine.run(second()).unwrap().wait().unwrap(), DONE);
+            });
         })
     };
     went_well(child.stdout(To::null()).spawn().unwrap());
+}
+fn one_cpu() -> Machine {
+    builder(KERNEL.clone()).cpus(1).start(LIMIT).unwrap()
+}
+/// It has forked before this, and the child lives until this is over.
+fn beside_a_child<T>(test: impl FnOnce() -> T) -> T {
+    let (stays, goes) = io::pipe().unwrap();
+    // SAFETY: the child only makes system calls. It lives until we close our end.
+    let child = unsafe {
+        let child = libc::fork();
+        if child == 0 {
+            libc::close(goes.as_raw_fd());
+            let mut byte = 0u8;
+            libc::read(stays.as_raw_fd(), (&raw mut byte).cast(), 1);
+            libc::_exit(0);
+        }
+        child
+    };
+    assert!(child > 0, "{}", io::Error::last_os_error());
+    let done = test();
+    drop(goes);
+    // SAFETY: our own child.
+    let gone = unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) };
+    assert_eq!(gone, child);
+    done
 }
 
 /// The embedder doesn't read a program's pipe. Its process does with the signal what every C program does.

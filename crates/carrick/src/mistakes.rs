@@ -44,6 +44,24 @@ carrick_wire::mistakes! {
     /// Nobody has taken the program's pipe, and we wait for its end before we read it.
     NobodyReadsAndNobodyKnows => ["carrick output::whoever_waits_for_the_output_gets_all_of_it"
         says "it is still waiting for the kernel"];
+    /// Whoever waits for the output wants to see the end of the pipe too, though the program is over. A child that was
+    /// forked may have that pipe for as long as it lives.
+    WaitsForThePipesEnd => ["carrick process::a_forked_child_holds_up_nobody" says "it is still waiting"];
+    /// They hear of the machine's end, and not of the program's.
+    ReadersMissTheProgramsEnd => ["carrick jobs::tests::a_reader_hears_that_it_is_over"
+        says "nobody says that the program is over"];
+    /// They hear of the program's end, and not of the machine's.
+    ReadersMissTheMachinesEnd => ["carrick jobs::tests::a_reader_hears_that_it_is_over"
+        says "nobody says that the machine is over"];
+    /// They look into the pipe first, and then whether it's over. So what came in between stays there.
+    OverAfterTheLastLook => ["carrick reactor::tests::whatever_came_before_the_end_is_read" says "stay there"];
+    /// The machine is over, and the last words of its programs aren't in their pipes yet.
+    OverBeforeTheLastWords => ["carrick jobs::tests::the_last_words_come_before_the_end"
+        says "it's over before its last words have gone"];
+    /// Nobody will ever read a pipe, and its program waits for that all the same, because a forked child has it too.
+    WaitsForWhoeverHasGone => ["carrick process::a_forked_child_holds_up_nobody" says "it is still waiting"];
+    /// The kernel hears that nobody takes the rest of a program's output, and whoever reads it doesn't.
+    LostInSilence => ["carrick output::a_stop_cuts_no_output_in_silence" says "nobody says that it is cut"];
     /// The thread for the pipes ends only once nobody has the other end of what wakes it. A child that was forked may
     /// have that for as long as it lives.
     AChildHoldsUpTheEnd => ["carrick process::a_forked_child_holds_up_nobody" says "it is still waiting"];

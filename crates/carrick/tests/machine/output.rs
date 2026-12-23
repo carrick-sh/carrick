@@ -112,6 +112,45 @@ fn whoever_waits_for_the_output_gets_all_of_it() {
     });
 }
 
+/// What the program has started still has its output, and writes for ever. Nobody waits for that, and it hears that
+/// nobody reads any more.
+#[test]
+fn whoever_waits_for_the_output_waits_only_for_the_program() {
+    alone(|| {
+        let all = script().put(0, b"hello").loaded(1).open(2, 1);
+        let all = all.call(send(2, 5), 5, None).ended(1);
+        let all = all.step(Step::WRITE, 5, &slot(send(2, 1000)));
+        let all = all.step(Step::REPEAT, 5, &[]).expect(5, 0, CLOSED);
+        let machine = machine();
+        let program = machine.run(piped(all.close(2))).unwrap();
+        let output = program.wait_with_output().unwrap();
+        assert!(output.stdout.bytes.starts_with(b"hello"), "{output:?}");
+        assert_eq!(output.end, DONE);
+        let next = machine.run(script().loaded(2).ended(2).end()).unwrap();
+        assert_eq!(next.wait().unwrap(), DONE);
+        machine.shutdown(Duration::ZERO).unwrap();
+    });
+}
+
+/// The machine stops while a pipe is full, and what doesn't fit is lost. Whoever reads the rest hears of that.
+#[test]
+fn a_stop_cuts_no_output_in_silence() {
+    alone(|| {
+        let all = script().loaded(1).open(2, 1).open(3, 2).fill(2);
+        let all = all.call(send(3, 5), 5, None).ask(21, send(2, 5)).ring();
+        let all = all.ask(10, next_command()).ring().wait(2);
+        let all = all.expect(21, 0, CLOSED).ended(1);
+        let all = all.step(Step::HALT, HaltCode::DONE.0, &[]);
+        let machine = builder(KERNEL.clone()).cpus(1).start(LIMIT).unwrap();
+        let program = machine.run(piped(all)).unwrap();
+        machine.shutdown(Duration::ZERO).unwrap();
+        let output = program.wait_with_output().unwrap();
+        assert!(output.stdout.cut, "nobody says that it is cut");
+        assert_eq!(output.stderr, all_of([0; 5]));
+        assert_eq!(output.end, DONE);
+    });
+}
+
 /// The kernel ends its programs only once the host has all that they wrote. What is in the pipe stays there.
 #[test]
 fn a_stop_waits_for_no_reader() {

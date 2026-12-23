@@ -4,7 +4,7 @@ use crate::{
     jobs::{Board, Theirs},
     link::Link,
     lock,
-    reactor::read_all,
+    reactor::read_until,
     stdio::Lent,
     threads,
 };
@@ -38,7 +38,9 @@ impl System {
 /// program should run.
 ///
 /// After a `fork`, the child has none of its threads. All that the child may do is become another program. Until
-/// then it has our end of each [`Stdio::Piped`], so a reader finds the end only after that.
+/// then it has both ends of each [`Stdio::Piped`]. So somebody who has taken one finds its end only after that, and
+/// if they drop it, the program hears of that only after that. Nothing else waits for the child. Once
+/// [`Running::wait`] has returned, all that will ever come from the program is in the pipe.
 #[derive(Clone)]
 pub struct Machine(Arc<Up>);
 struct Up {
@@ -292,7 +294,8 @@ pub enum Stdio {
     ///
     /// Each takes two descriptors. A Mac gives a process no more than 256 unless it asks for them. Nor can it make a
     /// pipe that is closed on `exec` from the start: if you start another process at that very moment, that one
-    /// keeps it, and the reader finds its end only once that process is over.
+    /// keeps it, and whoever has taken it finds its end only once that process is over. As after a `fork`, nothing
+    /// else waits for that ([`Machine`]).
     Piped,
     /// Where this process's own goes, as it is when the program is launched. If standard output and error go to the
     /// same place, what the program writes to both keeps its order (but not on a Mac, if that is a TCP connection). All programs share one thread for each of the
@@ -323,12 +326,12 @@ impl Running {
         self.board.loaded(self.job)
     }
     /// Waits until the program has ended, and all of its output has arrived: in this process's memory, in the pipe,
-    /// or where this process's own goes.
+    /// or where this process's own goes. What it has started may go on, and still write.
     pub fn wait(&self) -> Result<End, Error> {
         self.board.ended(self.job)
     }
-    /// The program's standard output, if it is [`Stdio::Piped`] and nobody has it yet. It ends with the program, or
-    /// with the machine.
+    /// The program's standard output, if it is [`Stdio::Piped`] and nobody has it yet. It ends once the program has
+    /// let go of it, and all that it has started, or with the machine.
     pub fn take_stdout(&mut self) -> Option<PipeReader> {
         let [stdout, _] = &mut self.output;
         stdout.take()
@@ -338,21 +341,32 @@ impl Running {
         let [_, stderr] = &mut self.output;
         stderr.take()
     }
-    /// With all that it wrote, as far as it is [`Stdio::Captured`] or [`Stdio::Piped`]. This reads each pipe that
-    /// nobody has taken to its end, however much that is, and only then waits.
+    /// With all that it wrote until its end, as far as it is [`Stdio::Captured`], or [`Stdio::Piped`] and nobody has
+    /// taken the pipe. This reads both pipes meanwhile, however much that is.
+    ///
+    /// It returns once the program is over, or the machine. If something that the program has started still has its
+    /// output, nobody waits for that, and what it writes from then on is refused.
     pub fn wait_with_output(mut self) -> Result<Output, Error> {
-        let pipes = [self.take_stdout(), self.take_stderr()];
         if wrong!(NobodyReadsAndNobodyKnows) {
             self.wait()?;
         }
-        let read = read_all(pipes).map_err(Error::Host);
+        let pipes = self.output.each_mut().map(Theirs::reader);
+        let [stdout, stderr] = if pipes.iter().any(Option::is_some) {
+            let over = self.board.when_over(self.job).map_err(Error::Host)?;
+            read_until(over, pipes).map_err(Error::Host)?
+        } else {
+            Default::default()
+        };
         let end = self.wait()?;
         let [out, err] = &self.output;
         let written = |its: &Theirs, bytes| match its {
             Theirs::Memory(pipe) => take(&mut *lock(&pipe.kept)),
-            Theirs::Nothing | Theirs::Pipe(_) => Kept { bytes, cut: false },
+            Theirs::Pipe(Some(_), known) => Kept {
+                bytes,
+                cut: known.has_lost(),
+            },
+            Theirs::Nothing | Theirs::Pipe(None, _) => Kept::default(),
         };
-        let [stdout, stderr] = read?;
         Ok(Output {
             end,
             stdout: written(out, stdout),
@@ -362,7 +376,7 @@ impl Running {
 }
 impl Drop for Running {
     fn drop(&mut self) {
-        self.board.forget(self.job);
+        self.board.forget(self.job, &self.output);
     }
 }
 /// How a program ended, and what it wrote. What was neither [`Stdio::Captured`] nor in a pipe that we have read is
@@ -378,7 +392,7 @@ pub struct Output {
 pub struct Kept {
     pub bytes: Vec<u8>,
     /// It wrote more than that, and the rest is lost: it was more than [`Stdio::Captured`] allows, or this
-    /// process had no memory left.
+    /// process had no memory left, or the machine was stopped while a [`Stdio::Piped`] was full.
     pub cut: bool,
 }
 /// What happened in a machine's life. Exact, because it has stopped.
@@ -722,7 +736,7 @@ mod tests {
     fn memory(program: &Running) -> &Arc<Pipe> {
         match &program.output[0] {
             Theirs::Memory(pipe) => pipe,
-            Theirs::Nothing | Theirs::Pipe(_) => panic!("nobody keeps it"),
+            Theirs::Nothing | Theirs::Pipe(..) => panic!("nobody keeps it"),
         }
     }
     /// While a CPU's thread copies, the others and the embedder go on.

@@ -6,6 +6,11 @@
 //! ```
 //! In this order nothing is left lying. Whatever comes after the look at `asks` has its byte in `wake`, so
 //! `poll` returns at once.
+//!
+//! **Nobody here waits for a pipe to end.** We never know who else has its ends: a child that this process has
+//! forked has both, on a Mac so may any process that was started while we made it, and what a program has started
+//! keeps its output open. So whoever sleeps in `poll` is woken by a byte ([`Wake`]), and what one end has to know of
+//! the other it learns from [`Known`].
 use crate::{
     link::{GuestBuf, ReplyTo},
     threads,
@@ -24,8 +29,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Our end of the pipe into which one program's output goes. When it goes, the reader finds the end.
-pub(crate) struct Near(PipeWriter);
+/// Our end of the pipe into which one program's output goes. When it goes, the reader finds the end, unless
+/// somebody else has it too.
+pub(crate) struct Near {
+    file: PipeWriter,
+    pub known: Arc<Known>,
+}
 impl Near {
     /// And the end that is the embedder's.
     pub fn new() -> io::Result<(Near, PipeReader)> {
@@ -33,15 +42,55 @@ impl Near {
         if !wrong!(FullPipeStopsEverybody) {
             dont_block(&file)?;
         }
-        Ok((Near(file), theirs))
+        let known = Arc::default();
+        Ok((Near { file, known }, theirs))
+    }
+}
+/// What the ends of such a pipe know of each other.
+#[derive(Default)]
+pub(crate) struct Known {
+    /// Nobody waits for its reader any more. What doesn't fit is lost.
+    let_go: AtomicBool,
+    /// The kernel has heard of some bytes that nobody takes them.
+    lost: AtomicBool,
+}
+impl Known {
+    /// Of all that the program wrote before its end, once that has been reported.
+    pub fn has_lost(&self) -> bool {
+        self.lost.load(Relaxed)
     }
 }
 
-/// How anybody asks this thread for something. When the last of these goes, it says so, and the thread ends. The end
-/// of `wake` wouldn't do for that: a child that this process has forked may still have it.
+/// Wakes the one that has the other end of it, and sleeps in `poll`. It takes a byte, because the end of this may
+/// never come.
+pub(crate) struct Wake(PipeWriter);
+pub(crate) struct Woken(PipeReader);
+impl Wake {
+    pub fn new() -> io::Result<(Wake, Woken)> {
+        let (woken, wake) = new_pipe()?;
+        dont_block(&woken)?;
+        Ok((Wake(wake), Woken(woken)))
+    }
+    pub fn wake(&self) {
+        // There is always room: whoever sleeps empties it before it does anything else.
+        drop((&self.0).write(&[0]));
+    }
+}
+impl Woken {
+    /// Whether anybody has woken us since the last look.
+    pub fn empty(&mut self) -> bool {
+        let mut woken = false;
+        while matches!(self.0.read(&mut [0; 64]), Ok(1..)) {
+            woken = true;
+        }
+        woken
+    }
+}
+
+/// How anybody asks this thread for something. When the last of these goes, it says so, and the thread ends.
 pub(crate) struct Reactor {
     asks: Sender<Ask>,
-    wake: PipeWriter,
+    wake: Wake,
     /// Nobody waits for a reader any more. What doesn't fit is lost.
     hurry: Arc<AtomicBool>,
 }
@@ -61,8 +110,7 @@ struct Errand {
 impl Reactor {
     pub fn start() -> io::Result<(Arc<Reactor>, JoinHandle<()>)> {
         let (asks, asked) = mpsc::channel();
-        let (woken, wake) = new_pipe()?;
-        dont_block(&woken)?;
+        let (wake, woken) = Wake::new()?;
         let hurry = Arc::default();
         let desk = Desk {
             asked,
@@ -86,11 +134,15 @@ impl Reactor {
         self.hurry.store(!wrong!(NobodyHurries), Relaxed);
         self.ask(Ask::Look);
     }
+    /// The same for one of them.
+    pub fn let_go(&self, of: &Known) {
+        of.let_go.store(true, Relaxed);
+        self.ask(Ask::Look);
+    }
     fn ask(&self, what: Ask) {
         // The thread is there for as long as this is. If it weren't, the reply would come from its drop.
         drop(self.asks.send(what));
-        // There is always room: the thread never waits for anybody but here.
-        drop((&self.wake).write(&[0]));
+        self.wake.wake();
     }
 }
 impl Drop for Reactor {
@@ -102,7 +154,7 @@ impl Drop for Reactor {
 }
 struct Desk {
     asked: Receiver<Ask>,
-    woken: PipeReader,
+    woken: Woken,
     hurry: Arc<AtomicBool>,
     /// Those with something left to do.
     lines: Vec<Line>,
@@ -116,7 +168,7 @@ impl Desk {
         let mut bytes = Vec::new();
         loop {
             if !wrong!(LooksBeforeItEmpties) {
-                self.empty();
+                self.woken.empty();
             }
             let over = loop {
                 match self.asked.try_recv() {
@@ -133,24 +185,17 @@ impl Desk {
                 }
             }
             if wrong!(LooksBeforeItEmpties) {
-                // Time enough for somebody to ask, even if they have to share a CPU with us.
-                let start = Instant::now();
-                while start.elapsed() < Duration::from_micros(50) {
-                    thread::yield_now();
-                }
-                self.empty();
+                let_others_run();
+                self.woken.empty();
             }
             (self.lines).retain_mut(|line| line.go_on(&self.hurry, &mut bytes));
             if over {
                 // Every reader finds the end now.
                 return;
             }
-            let full = self.lines.iter().map(|line| line.to.0.as_raw_fd());
-            until_ready(full, [self.woken.as_raw_fd()]);
+            let full = self.lines.iter().map(|line| line.to.file.as_raw_fd());
+            until_ready(full, [self.woken.0.as_raw_fd()]);
         }
-    }
-    fn empty(&mut self) {
-        while matches!(self.woken.read(&mut [0; 64]), Ok(1..)) {}
     }
     fn take(&mut self, to: Arc<Near>, errand: Errand) {
         let is_this = |line: &&mut Line| Arc::ptr_eq(&line.to, &to);
@@ -167,11 +212,14 @@ impl Line {
     fn go_on(&mut self, hurry: &AtomicBool, bytes: &mut Vec<u8>) -> bool {
         // Nothing comes after a `Close`.
         let closes = self.errands.back().is_some_and(|last| last.from.is_none());
-        let hurry = hurry.load(Relaxed) || closes && !wrong!(CloseWaitsForAReader);
+        let known = &self.to.known;
+        let hurry = hurry.load(Relaxed)
+            || known.let_go.load(Relaxed)
+            || closes && !wrong!(CloseWaitsForAReader);
         while let Some(Errand { from, .. }) = self.errands.front() {
             let done = from.as_ref().map_or(Ok(0), |from| {
                 from.copy_to(bytes)?;
-                write_some(&self.to.0, bytes)
+                write_some(&self.to.file, bytes)
             });
             let is_full = |why: &io::Error| why.kind() == ErrorKind::WouldBlock;
             let done = if !done.as_ref().is_err_and(is_full) {
@@ -181,6 +229,10 @@ impl Line {
             } else {
                 return true;
             };
+            if done.error.is_some() && !wrong!(LostInSilence) {
+                // Before the kernel hears of it, and can say that the program is over.
+                known.lost.store(true, Relaxed);
+            }
             if let Some(Errand { reply, .. }) = self.errands.pop_front() {
                 reply.send(done);
             }
@@ -199,13 +251,19 @@ pub(crate) fn write_some(mut to: impl Write, bytes: &[u8]) -> io::Result<usize> 
         }
     }
 }
-/// Both to their ends, whichever brings something. Nobody else has these.
-pub(crate) fn read_all(pipes: [Option<PipeReader>; 2]) -> io::Result<[Vec<u8>; 2]> {
-    let mut all = pipes.map(|pipe| (pipe, Vec::new()));
-    for pipe in all.iter().filter_map(|(pipe, _)| pipe.as_ref()) {
-        dont_block(pipe)?;
+/// What comes into these until `over`, whichever brings something. Whoever wakes us then has seen to it that all of
+/// it is in there, so nobody needs their ends. Nobody else reads them.
+pub(crate) fn read_until(
+    mut over: Woken,
+    pipes: [Option<&mut PipeReader>; 2],
+) -> io::Result<[Vec<u8>; 2]> {
+    for pipe in pipes.iter().flatten() {
+        dont_block(*pipe)?;
     }
+    let mut all = pipes.map(|pipe| (pipe, Vec::new()));
     loop {
+        // Before the last look, or what comes in between would stay there.
+        let mut is_over = !wrong!(OverAfterTheLastLook) && over.empty();
         for (pipe, bytes) in &mut all {
             let Some(from) = pipe else { continue };
             // What has come before an error is in there.
@@ -215,12 +273,24 @@ pub(crate) fn read_all(pipes: [Option<PipeReader>; 2]) -> io::Result<[Vec<u8>; 2
                 Err(why) => return Err(why),
             }
         }
+        if wrong!(OverAfterTheLastLook) {
+            let_others_run();
+            is_over = over.empty();
+        }
         let open = all.iter().filter_map(|(pipe, _)| pipe.as_ref());
-        let open: Vec<_> = open.map(AsRawFd::as_raw_fd).collect();
-        if open.is_empty() {
+        let open: Vec<_> = open.map(|pipe| pipe.as_raw_fd()).collect();
+        if open.is_empty() || is_over && !wrong!(WaitsForThePipesEnd) {
             return Ok(all.map(|(_, bytes)| bytes));
         }
-        until_ready([], open);
+        until_ready([], open.into_iter().chain([over.0.as_raw_fd()]));
+    }
+}
+/// Time enough for them to do something, even if they have to share a CPU with us. For a mistake that lasts only a
+/// moment.
+fn let_others_run() {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_micros(50) {
+        thread::yield_now();
     }
 }
 /// What the kernel hears about a write.
@@ -446,6 +516,25 @@ mod tests {
             reader.read_to_end(&mut all).unwrap();
             assert_eq!(all, b"it broke", "the last words of round {round} are lost");
             pipes.thread.join().unwrap();
+        }
+    }
+    /// The last bytes come right before the word that it's over. In each round this is a little later. We still have
+    /// our end of the pipe, so it never ends.
+    #[test]
+    fn whatever_came_before_the_end_is_read() {
+        for round in 0..2_000 {
+            let (near, mut reader) = Near::new().unwrap();
+            let (wake, woken) = Wake::new().unwrap();
+            let reads = thread::spawn(move || read_until(woken, [None, Some(&mut reader)]));
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_nanos(200) * (round % 400) {
+                std::hint::spin_loop();
+            }
+            assert_eq!(write_some(&near.file, b"last").unwrap(), 4);
+            wake.wake();
+            let [none, all] = reads.join().unwrap().unwrap();
+            assert_eq!(none, b"");
+            assert_eq!(all, b"last", "the last bytes of round {round} stay there");
         }
     }
     #[test]

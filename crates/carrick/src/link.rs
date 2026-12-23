@@ -502,6 +502,10 @@ pub(crate) mod fake {
             there.fill([bytes, &[]]).unwrap();
             there
         }
+        /// Until this goes, whoever answers waits.
+        pub fn holds_up_answers(&self) -> std::sync::MutexGuard<'_, ()> {
+            lock(self.0.sender(CpuId(0)))
+        }
         pub fn ram(&self) -> std::sync::Weak<GuestRam> {
             Arc::downgrade(&self.0.ram)
         }
