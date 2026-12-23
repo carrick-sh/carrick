@@ -995,7 +995,7 @@ impl SoftCpu {
         // Re-authenticate execute permission and physical identity through the live
         // TLB. Retirement/shootdown invalidates that TLB; writes/clears bump the
         // domain's code_epoch. No guest pointer or mapping authority is cached here.
-        let domain_code_epoch = self.ctx.seat.code_epoch();
+        let domain_code_epoch = self.ctx.seat.code().epoch();
         let tlb_global_generation = self.ctx.tlb.global_flush_generation();
         // Multi-regime in-JIT link lifecycle state machine (#3863, #4036, #4038).
         let chaining_enabled = self.jit_chaining && domain_code_epoch != 0;
@@ -1061,14 +1061,10 @@ impl SoftCpu {
         let cached = found.map(|(_, b)| b).filter(|b| {
             let epoch_fresh =
                 domain_code_epoch != 0 && b.validated_epoch.get() == domain_code_epoch;
-            let extents_ok = epoch_fresh
-                || mem.with_extents(|extents| {
-                    b.plan
-                        .code_pages
-                        .iter()
-                        .all(|page| extents.code_page_matches(page.frame, page.generation))
-                });
-            if !extents_ok {
+            let code = self.ctx.seat.code();
+            let unchanged = epoch_fresh
+                || (b.plan.code_pages.iter()).all(|p| code.is_still(p.frame, p.version));
+            if !unchanged {
                 return false;
             }
             let tlb_ok =

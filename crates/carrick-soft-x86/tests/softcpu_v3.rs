@@ -81,7 +81,8 @@ impl Memory {
     }
     fn write(&mut self, offset: usize, data: &[u8]) {
         assert!(offset + data.len() <= 4096);
-        self.write_host_bytes(
+        carrick_soft::write_host_bytes(
+            self,
             FrameGpa::new(0x4000 + offset as u64),
             OwnerGeneration::FIRST,
             data,
@@ -114,6 +115,9 @@ unsafe impl SoftMmuMemory for Memory {
     }
     fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
         f(&mut self.extents)
+    }
+    fn is_seat_member(&self, seat: &carrick_soft_x86::SoftVcpuSeat) -> bool {
+        self.extents.is_member(seat)
     }
 }
 fn fixture() -> (SoftCpu, Memory) {

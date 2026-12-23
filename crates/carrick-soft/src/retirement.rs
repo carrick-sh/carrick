@@ -34,19 +34,22 @@ use core::convert::Infallible;
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use crate::domains::RootGpa;
+use crate::code::{Changing, Code};
+use crate::domains::{AuthenticatedGpa, RootGpa};
+use crate::everyone::{Alone, Everyone};
 use crate::invalidation::{
     DomainCompletion, DomainNonce, InvalidationGeneration, InvalidationKind, InvalidationScope,
     InvalidationVenue, MemberSeat, PendingInvalidation, ReclaimTag, SeatError, ServedTable,
     ServedWord, TableHandle,
 };
-use carrick_wire::CpuId;
+use carrick_wire::{CpuId, wrong};
 
 use crate::tlb::SoftTlb;
 
 /// Soft vCPUs one physical inventory can seat: the neutral table's
 /// counted-mask width.
 pub const SOFT_VCPU_MEMBERS: usize = crate::invalidation::SERVED_TABLE_MAX_MEMBERS;
+const _: () = assert!(SOFT_VCPU_MEMBERS <= crate::everyone::MOST_CPUS);
 
 /// One member's exit flag and runner token, alone on its coherence granule
 /// so a kick never bounces another member's line.
@@ -82,13 +85,6 @@ pub(crate) fn current_thread_token() -> usize {
 #[derive(Debug)]
 struct TerminalLine(AtomicBool);
 
-/// Monotonic code-invalidation epoch on its own cache line: read per cached
-/// block entry and bumped only when a code page is written, cleared or retired.
-/// `0` is reserved for overflow (forces full `ExtentTable` re-authentication).
-#[repr(C, align(128))]
-#[derive(Debug)]
-struct CodeEpochLine(AtomicU64);
-
 /// The invalidation domain of one physical inventory: the neutral served
 /// table, one slot per member, the terminal flag and the kick count.
 #[derive(Debug)]
@@ -98,8 +94,10 @@ pub(crate) struct SoftDomain<W: ServedWord = AtomicU64> {
     /// Set once, when a retirement could not be published: every member
     /// refuses to translate from then on.
     terminal: TerminalLine,
-    /// Bumped on any code-page write, clear or extent removal.
-    code_epoch: CodeEpochLine,
+    /// Which frames hold code.
+    code: Code,
+    /// Which CPUs may use an address, and who waits.
+    everyone: Everyone,
     /// Kicks issued by retirements (a retirement-path RMW, never per block).
     kicks: AtomicU64,
 }
@@ -139,7 +137,8 @@ impl<W: ServedWord> SoftDomainHandle<W> {
                 table: ServedTable::with_domain(unsafe { DomainNonce::from_issued(nonce) }),
                 slots: [const { MemberSlot::new() }; SOFT_VCPU_MEMBERS],
                 terminal: TerminalLine(AtomicBool::new(false)),
-                code_epoch: CodeEpochLine(AtomicU64::new(initial)),
+                code: Code::new(initial),
+                everyone: Everyone::default(),
                 kicks: AtomicU64::new(0),
             });
         // SAFETY: it was written just now.
@@ -182,22 +181,12 @@ impl<W: ServedWord> SoftDomainHandle<W> {
         seat.belongs_to(self)
     }
 
-    pub(crate) fn code_epoch(&self) -> u64 {
-        self.0.code_epoch.0.load(Ordering::Acquire)
+    pub(crate) fn code(&self) -> &Code {
+        &self.0.code
     }
 
-    pub(crate) fn bump_code_epoch(&self) {
-        let _ = self
-            .0
-            .code_epoch
-            .0
-            .fetch_update(Ordering::Release, Ordering::Relaxed, |cur| {
-                if cur == 0 || cur == u64::MAX {
-                    Some(0)
-                } else {
-                    Some(cur + 1)
-                }
-            });
+    pub(crate) fn everyone(&self) -> &Everyone {
+        &self.0.everyone
     }
 
     #[cfg(test)]
@@ -382,13 +371,23 @@ impl<W: ServedWord> SoftVcpuSeat<W> {
         self.enters
     }
 
-    /// Current code-invalidation epoch of this seat's domain (`0` means
-    /// exhausted/unvalidated and requires full `ExtentTable` authentication).
-    pub fn code_epoch(&self) -> u64 {
-        self.domain.code_epoch()
+    /// Which frames hold code. All CPUs share it.
+    pub fn code(&self) -> &Code {
+        self.domain.code()
     }
 
+    /// The code is as it should be again, after a store.
+    pub fn changed(&self, changing: Changing) {
+        self.domain.code().changed(changing, self.domain.everyone());
+    }
+
+    fn index(&self) -> usize {
+        self.seat.cpu().0 as usize
+    }
+
+    /// If another CPU is alone, this waits. What the CPU owes, it serves before it looks anything up.
     fn enter(&mut self, tlb: &mut SoftTlb) {
+        self.domain.everyone().come_in(self.index());
         // Clear any advisory exit flag left from before this CPU parked,
         // before `seat.enter` sets `running = 1` and serves `owed`: a kick
         // from a concurrent request only fires after observing `running = 1`,
@@ -399,6 +398,10 @@ impl<W: ServedWord> SoftVcpuSeat<W> {
             .store(current_thread_token(), Ordering::Relaxed);
         let mut venue = self.domain.venue(Some(tlb), no_relax as NoRelax);
         let Ok(()) = self.seat.enter(&mut venue);
+        // For a moment it was in and hadn't served. Whoever waits for that may have looked just then.
+        if !wrong!(ServesAndTellsNobody) {
+            self.domain.everyone().wake();
+        }
         self.running = true;
         self.enters = self.enters.saturating_add(1);
     }
@@ -424,6 +427,9 @@ impl<W: ServedWord> SoftVcpuSeat<W> {
             self.park();
             return Err(InventoryTerminal);
         }
+        if self.domain.everyone().somebody_else_is_alone(self.index()) {
+            self.park();
+        }
         if !self.running {
             let owed = self.seat.has_debt();
             self.enter(tlb);
@@ -435,6 +441,7 @@ impl<W: ServedWord> SoftVcpuSeat<W> {
             self.slot().exit.store(false, Ordering::SeqCst);
             let mut venue = self.domain.venue(Some(tlb), no_relax as NoRelax);
             let Ok(()) = self.seat.serve(&mut venue);
+            self.domain.everyone().wake();
             return Ok(true);
         }
         Ok(false)
@@ -447,6 +454,7 @@ impl<W: ServedWord> SoftVcpuSeat<W> {
             self.seat.stop();
             self.slot().runner.store(0, Ordering::Relaxed);
             self.running = false;
+            self.domain.everyone().go_out(self.index());
         }
     }
 
@@ -487,6 +495,76 @@ impl<W: ServedWord> SoftVcpuSeat<W> {
     /// Whether a retirement asked this CPU to reach block entry.
     pub fn exit_requested(&self) -> bool {
         self.slot().exit.load(Ordering::Acquire)
+    }
+}
+
+/// What a CPU waits for in the middle of a block. It is out meanwhile, so afterwards it looks up every address again.
+/// That is why these take its translations: whoever still holds a [`Checked`](crate::Checked) can't call them.
+///
+/// # Safety
+/// For each of them, `tlb` is the exact [`SoftTlb`] that the seat was claimed with.
+impl SoftVcpuSeat {
+    /// Every other CPU leaves translated code, until [`go`](Self::go).
+    ///
+    /// # Safety
+    /// See above.
+    pub unsafe fn stop(&mut self, tlb: &mut SoftTlb) -> Alone {
+        self.park();
+        let alone = self.domain.everyone().stop(self.index());
+        self.enter(tlb);
+        alone
+    }
+
+    pub fn go(&self, alone: Alone) {
+        self.domain.everyone().go(alone);
+    }
+
+    /// Waits until the stores to `frame` that somebody is in the middle of are done.
+    ///
+    /// # Safety
+    /// See above.
+    pub unsafe fn wait_for_store(&mut self, tlb: &mut SoftTlb, frame: AuthenticatedGpa) {
+        self.park();
+        let domain = &self.domain;
+        (domain.everyone()).wait_until(|| !domain.code().is_changing(frame));
+        self.enter(tlb);
+    }
+
+    /// Makes `frame` into code: when this returns, no CPU can store there without asking. `since` is from
+    /// [`Open::Becoming`](crate::code::Open::Becoming).
+    ///
+    /// # Safety
+    /// See above.
+    pub unsafe fn make_code(
+        &mut self,
+        tlb: &mut SoftTlb,
+        frame: AuthenticatedGpa,
+        since: u64,
+    ) -> Result<(), InventoryTerminal> {
+        let domain = self.domain.clone();
+        tlb.flush_write_plane();
+        let own = SoftRequester {
+            seat: &mut *self,
+            tlb: &mut *tlb,
+        };
+        let Ok(pending) = commit_domain(&domain, InvalidationKind::RevokeWrite, Some(own)) else {
+            domain.make_terminal();
+            self.park();
+            return Err(InventoryTerminal);
+        };
+        self.park();
+        let mut pending = Some(pending);
+        domain.everyone().wait_until(|| {
+            let Some(still) = pending.take() else {
+                return true;
+            };
+            pending = still.try_complete().err();
+            pending.is_none()
+        });
+        domain.code().became(frame, since);
+        domain.everyone().wake();
+        self.enter(tlb);
+        Ok(())
     }
 }
 
@@ -849,17 +927,19 @@ impl PendingRetirement {
                 let exit = &domain.0.slots[seat.cpu().0 as usize].exit;
                 exit.store(false, Ordering::SeqCst);
                 let mut venue = domain.venue(Some(tlb), || {
+                    // It serves others while it waits.
+                    domain.everyone().wake();
                     let res = relax();
                     if res.is_ok() {
                         exit.store(false, Ordering::SeqCst);
                     }
                     res
                 });
-                self.pending
-                    .wait(Some(&mut seat.seat), &mut venue)
-                    .map_err(|(pending, error)| {
-                        (Self { pending }, RetirementWaitError::Relax(error))
-                    })
+                let done = self.pending.wait(Some(&mut seat.seat), &mut venue);
+                domain.everyone().wake();
+                done.map_err(|(pending, error)| {
+                    (Self { pending }, RetirementWaitError::Relax(error))
+                })
             }
             None => {
                 if self.waits_on_current_thread(&domain, None) {
@@ -907,7 +987,10 @@ pub(crate) fn commit_domain(
         Some(SoftRequester { seat, tlb }) => {
             seat.slot().exit.store(false, Ordering::SeqCst);
             let mut venue = domain.venue(Some(tlb), no_relax as NoRelax);
-            staged.commit(Some(&mut seat.seat), &mut venue)
+            let done = staged.commit(Some(&mut seat.seat), &mut venue);
+            // It has served what it owed to others, too.
+            domain.everyone().wake();
+            done
         }
         None => {
             let mut venue = domain.venue(None, no_relax as NoRelax);

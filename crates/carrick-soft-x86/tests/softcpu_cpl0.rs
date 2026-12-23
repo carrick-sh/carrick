@@ -63,7 +63,6 @@ struct Cpl0TestMemory {
     _backing: Vec<AtomicU64>,
     placement: LinearPlacement,
     extents: ExtentTable,
-    code_frames: Vec<carrick_soft_x86::AuthenticatedGpa>,
     next_gpa: u64,
 }
 
@@ -91,7 +90,6 @@ impl Cpl0TestMemory {
             _backing: backing,
             placement,
             extents,
-            code_frames: Vec::new(),
             next_gpa: SOFT_TLB_PAGE_SIZE,
         }
     }
@@ -115,12 +113,11 @@ impl Cpl0TestMemory {
     }
 
     fn write_gpa(&mut self, gpa: u64, src: &[u8]) {
-        // Host fixture writes participate in the same frame-generation protocol
-        // as guest writes; direct backing mutation cannot retain translations.
-        for &frame in &self.code_frames {
-            self.extents.on_code_page_write(frame, &mut []).unwrap();
+        // Both CPUs are parked, so it doesn't matter that this comes before the bytes.
+        let last = gpa + (src.len() as u64).max(1) - 1;
+        for page in (gpa & SOFT_TLB_PAGE_MASK..=last).step_by(4096) {
+            let _ = (self.extents).invalidate_host_written_page(FrameGpa::new(page), Self::GEN);
         }
-
         assert!((gpa as usize) + src.len() <= Self::POOL_BYTES as usize);
         let dst = (self.placement.base_host_addr() + gpa as usize) as *mut u8;
         // SAFETY: `[gpa, gpa + src.len())` lies inside `[0, POOL_BYTES)`.
@@ -183,28 +180,11 @@ unsafe impl SoftMmuMemory for Cpl0TestMemory {
     fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R {
         f(&self.extents)
     }
-    fn mark_code_page_for(
-        &mut self,
-        frame: carrick_soft_x86::AuthenticatedGpa,
-        requester: Option<carrick_soft::SoftRequester<'_>>,
-        tlbs: &mut [&mut carrick_soft_x86::SoftTlb],
-    ) -> u64 {
-        if !self.code_frames.contains(&frame) {
-            self.code_frames.push(frame);
-        }
-        let (code_gen, pending) = self.extents.start_code_page(frame, requester, tlbs);
-        if let Some(mut pending) = pending {
-            loop {
-                match pending.try_complete() {
-                    Ok(_) => break,
-                    Err(next) => pending = next,
-                }
-            }
-        }
-        code_gen
-    }
     fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
         f(&mut self.extents)
+    }
+    fn is_seat_member(&self, seat: &carrick_soft_x86::SoftVcpuSeat) -> bool {
+        self.extents.is_member(seat)
     }
 }
 

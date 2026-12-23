@@ -130,7 +130,6 @@ struct Vm {
     place: LinearPlacement,
     extents: RwLock<ExtentTable>,
     domain: SoftDomainHandle,
-    split_lock: AtomicBool,
 }
 #[derive(Clone)]
 struct Memory(Arc<Vm>);
@@ -153,14 +152,6 @@ unsafe impl SoftMmuMemory for Memory {
     }
     fn is_seat_member(&self, seat: &SoftVcpuSeat) -> bool {
         self.0.domain.is_member(seat)
-    }
-    fn acquire_split_lock(&self) {
-        while self.0.split_lock.swap(true, SeqCst) {
-            thread::yield_now();
-        }
-    }
-    fn release_split_lock(&self) {
-        self.0.split_lock.store(false, SeqCst);
     }
 }
 
@@ -207,7 +198,6 @@ impl Machine {
             place: place.unwrap(),
             extents: RwLock::new(extents),
             domain,
-            split_lock: AtomicBool::new(false),
         }));
         Machine { memory }
     }

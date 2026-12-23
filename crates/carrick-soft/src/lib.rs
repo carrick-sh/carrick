@@ -31,11 +31,19 @@ pub mod arena;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod block_cache;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod code;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod domains;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod everyone;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod invalidation;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod memory;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod model;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod placement;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -44,6 +52,8 @@ pub mod retirement;
 pub mod served;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod slow_path;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod sync;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod tables;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -55,6 +65,8 @@ pub mod walker;
 pub use domains::*;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use invalidation::{DomainCompletion, GenerationExhausted, InvalidationGeneration};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use memory::{Checked, Way, Word};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use placement::*;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -69,3 +81,11 @@ pub use tables::*;
 pub use tlb::*;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use walker::*;
+
+/// Long enough for another CPU to answer. Only a planted mistake takes its time.
+#[doc(hidden)]
+pub fn linger() {
+    for _ in 0..100 {
+        std::hint::spin_loop();
+    }
+}

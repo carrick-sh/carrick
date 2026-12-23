@@ -2,7 +2,7 @@
 //!
 //! What the bits mean is in Intel's Software Developer's Manual, volume 3A, "Paging".
 
-use crate::mmu::SoftMmuMemory;
+use crate::mmu::{AuthenticatedDescriptorWords, SoftMmuMemory};
 use carrick_soft::{
     Access, AuthenticatedGpa, CpuAccessMode, DescriptorRefusal, FrameGpa, GuestVa, HostVa,
     LeafResolveError, LeafSpan, LiveDescriptorWords, OwnerGeneration, PAGE_SIZE_4K, PlacementError,
@@ -141,11 +141,6 @@ pub enum HardwareFaultClass {
     Smep,
     /// Supervisor data access hit an effective-user page when `CR4.SMAP == 1 && RFLAGS.AC == 0` (`#PF` with `P = 1`).
     Smap,
-    /// Atomic `ACCESSED`/`DIRTY` `compare_exchange` exceeded [`MAX_AD_CAS_RETRIES`] failed CAS attempts.
-    AdCasRetryExhausted {
-        /// Number of failed `A`/`D` CAS attempts (`MAX_AD_CAS_RETRIES`).
-        retries: usize,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,16 +154,10 @@ pub struct TranslatedLeaf {
     pub size: u64,
 }
 
-/// Total livelock/contention bound on failed `ACCESSED`/`DIRTY` `compare_exchange` attempts per walk.
+/// Sets the accessed and dirty bits on its way, one entry after the other.
 ///
-/// When a failed CAS reloads a word whose `PRESENT`, output address, and permission/structural bits
-/// (`WRITE | USER | HUGE | NX`) are unchanged (e.g., a peer toggling software-available bits `8..=11`
-/// or `52..=62`), the walker retries the CAS in place on that word without restarting the 4-level
-/// walk; when a material bit changed, it restarts from the root. Every failed CAS counts against
-/// `MAX_AD_CAS_RETRIES` so an adversarial concurrent writer flipping software-available bits cannot
-/// spin a soft-vCPU walk forever.
-pub const MAX_AD_CAS_RETRIES: usize = 64;
-
+/// Another CPU may change an entry meanwhile. If it did, but not what the walk depends on, this sets the bit in the
+/// new one. Otherwise the walk begins again. There is no limit on that: each time, somebody else got on.
 fn walk_leaf_inner<W: LiveDescriptorWords + ?Sized>(
     words: &W,
     root: RootGpa,
@@ -184,7 +173,6 @@ fn walk_leaf_inner<W: LiveDescriptorWords + ?Sized>(
         return Err(HardwareFaultClass::Reserved);
     }
 
-    let mut retries = 0usize;
     'walk: loop {
         let mut table = root.address().raw();
         let mut executable = true;
@@ -254,10 +242,6 @@ fn walk_leaf_inner<W: LiveDescriptorWords + ?Sized>(
                                 cur |= needed;
                                 break;
                             }
-                            if retries >= MAX_AD_CAS_RETRIES {
-                                return Err(HardwareFaultClass::AdCasRetryExhausted { retries });
-                            }
-                            retries += 1;
                             let next =
                                 words.load(pa).map_err(HardwareFaultClass::DescriptorLoad)?;
                             if (next & MATERIAL_AD_MASK) != (cur & MATERIAL_AD_MASK) {
@@ -495,10 +479,6 @@ pub enum SoftTranslationError {
         va: GuestVa,
         refusal: DescriptorRefusal,
     },
-    AdCasRetryExhausted {
-        va: GuestVa,
-        retries: usize,
-    },
     UnauthenticatedExtent {
         va: GuestVa,
         stage1_gpa: Stage1Gpa,
@@ -509,12 +489,6 @@ pub enum SoftTranslationError {
         va: GuestVa,
         frame_gpa: AuthenticatedGpa,
         error: PlacementError,
-    },
-    /// A write to a code page could not advance the frame's code generation
-    /// (exhausted); the write is refused rather than saturating.
-    CodeGenerationExhausted {
-        va: GuestVa,
-        frame_gpa: AuthenticatedGpa,
     },
     /// The soft vCPU was refused admission to the memory's inventory (foreign
     /// domain or terminal inventory).
@@ -547,8 +521,8 @@ pub struct ResolvedAccess {
     pub frame_gpa: AuthenticatedGpa,
     pub leaf: TranslatedLeaf,
     pub is_user_page: bool,
-    pub code_generation: u64,
-    pub invalidated_code_page: bool,
+    /// Its translations go before anybody stores there.
+    pub is_code: bool,
 }
 
 /// Non-fault outcome of resolving a single-page guest memory access via [`SoftWalker::walk_and_fill`].
@@ -595,9 +569,9 @@ pub struct SoftWalkerStats {
     pub page_faults: u64,
     pub cpu_exceptions: u64,
     pub descriptor_load_errors: u64,
-    pub ad_cas_retries_exhausted: u64,
     pub mmio_exits: u64,
-    pub code_page_invalidations: u64,
+    /// Entries of page tables that it has read.
+    pub descriptor_loads: u64,
     pub page_crossing_accesses: u64,
 }
 
@@ -641,9 +615,8 @@ impl SoftWalker {
                 page_faults: 0,
                 cpu_exceptions: 0,
                 descriptor_load_errors: 0,
-                ad_cas_retries_exhausted: 0,
                 mmio_exits: 0,
-                code_page_invalidations: 0,
+                descriptor_loads: 0,
                 page_crossing_accesses: 0,
             },
         }
@@ -692,32 +665,6 @@ impl SoftWalker {
         access: Access,
         mode: CpuAccessMode,
     ) -> Result<WalkOutcome, SoftTranslationError> {
-        self.walk_and_fill_inner(memory, tlb, root, va, access, mode, false)
-    }
-
-    pub fn walk_and_fill_deferred<M: SoftMmuMemory>(
-        &mut self,
-        memory: &mut M,
-        tlb: &mut SoftTlb,
-        root: RootGpa,
-        va: GuestVa,
-        access: Access,
-        mode: CpuAccessMode,
-    ) -> Result<WalkOutcome, SoftTranslationError> {
-        self.walk_and_fill_inner(memory, tlb, root, va, access, mode, true)
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "it came so: 1.7c")]
-    fn walk_and_fill_inner<M: SoftMmuMemory>(
-        &mut self,
-        memory: &mut M,
-        tlb: &mut SoftTlb,
-        root: RootGpa,
-        va: GuestVa,
-        access: Access,
-        mode: CpuAccessMode,
-        defer_code_invalidation: bool,
-    ) -> Result<WalkOutcome, SoftTranslationError> {
         self.stats.walks += 1;
         if access == Access::Execute {
             self.stats.code_walks += 1;
@@ -739,70 +686,65 @@ impl SoftWalker {
             user: effective_mode.cpl.is_user(),
             config: hw_config,
         };
-        let (leaf, frame_gpa, host_page) =
-            match resolve_leaf(&HardwareWalker, memory, root, &context, va, access) {
-                Ok(ResolvedLeaf::Ram {
-                    leaf,
-                    frame_gpa,
-                    host_page,
-                }) => (leaf, frame_gpa, host_page),
-                Ok(ResolvedLeaf::Mmio { gpa, leaf }) => {
-                    self.stats.mmio_exits += 1;
-                    return Ok(WalkOutcome::Mmio { gpa, leaf });
-                }
-                Err(LeafResolveError::Walk(WalkError::Fault(HardwareFaultClass::NonCanonical))) => {
-                    return Err(self.non_canonical_exception(va, access, effective_mode));
-                }
-                Err(LeafResolveError::Walk(WalkError::Refusal(refusal))) => {
-                    self.stats.descriptor_load_errors += 1;
-                    return Err(SoftTranslationError::DescriptorLoad { va, refusal });
-                }
-                Err(LeafResolveError::Walk(WalkError::Fault(
-                    HardwareFaultClass::AdCasRetryExhausted { retries },
-                ))) => {
-                    self.stats.ad_cas_retries_exhausted += 1;
-                    return Err(SoftTranslationError::AdCasRetryExhausted { va, retries });
-                }
-                Err(LeafResolveError::Walk(WalkError::Fault(hw_fault))) => {
-                    let pf_class = match hw_fault {
-                        HardwareFaultClass::NotPresent => PageFaultClass::NotPresent,
-                        HardwareFaultClass::Reserved => PageFaultClass::ReservedBit,
-                        HardwareFaultClass::Protection => PageFaultClass::Protection,
-                        HardwareFaultClass::Nx => PageFaultClass::NxProtection,
-                        HardwareFaultClass::Smep => PageFaultClass::SmepProtection,
-                        HardwareFaultClass::Smap => PageFaultClass::SmapProtection,
-                        _ => unreachable!(),
-                    };
-                    self.stats.page_faults += 1;
-                    self.stats.cpu_exceptions += 1;
-                    let pf = PageFaultInfo::new(va, access, effective_mode, pf_class, None);
-                    return Err(SoftTranslationError::CpuException(
-                        SoftCpuException::PageFault(pf),
-                    ));
-                }
-                Err(LeafResolveError::UnauthenticatedExtent {
+        let words = AuthenticatedDescriptorWords::new(memory, root);
+        let resolved = resolve_leaf(&HardwareWalker, &words, &context, va, access);
+        self.stats.descriptor_loads += words.loads();
+        let (leaf, frame_gpa, host_page) = match resolved {
+            Ok(ResolvedLeaf::Ram {
+                leaf,
+                frame_gpa,
+                host_page,
+            }) => (leaf, frame_gpa, host_page),
+            Ok(ResolvedLeaf::Mmio { gpa, leaf }) => {
+                self.stats.mmio_exits += 1;
+                return Ok(WalkOutcome::Mmio { gpa, leaf });
+            }
+            Err(LeafResolveError::Walk(WalkError::Fault(HardwareFaultClass::NonCanonical))) => {
+                return Err(self.non_canonical_exception(va, access, effective_mode));
+            }
+            Err(LeafResolveError::Walk(WalkError::Refusal(refusal))) => {
+                self.stats.descriptor_load_errors += 1;
+                return Err(SoftTranslationError::DescriptorLoad { va, refusal });
+            }
+            Err(LeafResolveError::Walk(WalkError::Fault(hw_fault))) => {
+                let pf_class = match hw_fault {
+                    HardwareFaultClass::NotPresent => PageFaultClass::NotPresent,
+                    HardwareFaultClass::Reserved => PageFaultClass::ReservedBit,
+                    HardwareFaultClass::Protection => PageFaultClass::Protection,
+                    HardwareFaultClass::Nx => PageFaultClass::NxProtection,
+                    HardwareFaultClass::Smep => PageFaultClass::SmepProtection,
+                    HardwareFaultClass::Smap => PageFaultClass::SmapProtection,
+                    _ => unreachable!(),
+                };
+                self.stats.page_faults += 1;
+                self.stats.cpu_exceptions += 1;
+                let pf = PageFaultInfo::new(va, access, effective_mode, pf_class, None);
+                return Err(SoftTranslationError::CpuException(
+                    SoftCpuException::PageFault(pf),
+                ));
+            }
+            Err(LeafResolveError::UnauthenticatedExtent {
+                stage1_gpa,
+                expected_generation,
+                leaf,
+            }) => {
+                return Err(SoftTranslationError::UnauthenticatedExtent {
+                    va,
                     stage1_gpa,
                     expected_generation,
                     leaf,
-                }) => {
-                    return Err(SoftTranslationError::UnauthenticatedExtent {
-                        va,
-                        stage1_gpa,
-                        expected_generation,
-                        leaf,
-                    });
-                }
-                Err(LeafResolveError::Placement { frame_gpa, error }) => {
-                    return Err(SoftTranslationError::Placement {
-                        va,
-                        frame_gpa,
-                        error,
-                    });
-                }
-            };
+                });
+            }
+            Err(LeafResolveError::Placement { frame_gpa, error }) => {
+                return Err(SoftTranslationError::Placement {
+                    va,
+                    frame_gpa,
+                    error,
+                });
+            }
+        };
 
-        let was_code_page = memory.is_code_page(frame_gpa);
-        let mut invalidated_code_page = false;
+        let is_code = memory.with_extents(|e| e.code().is_code(frame_gpa));
         // Intel SDM Vol. 3A §4.5 / Table 4-14..19: bit 8 is `G` (Global).
         let is_global = (leaf.descriptor & (1u64 << 8)) != 0;
         let fill = |tlb: &mut SoftTlb, plane: Access| {
@@ -823,29 +765,13 @@ impl SoftWalker {
             Access::Write => {
                 fill(tlb, Access::Read);
                 self.stats.tlb_fills += 1;
-                if was_code_page {
-                    tlb.flush_write_plane();
-                    if !defer_code_invalidation {
-                        memory
-                            .with_extents_mut(|extents| {
-                                extents.on_code_page_write(frame_gpa, &mut [])
-                            })
-                            .ok_or(SoftTranslationError::CodeGenerationExhausted {
-                                va,
-                                frame_gpa,
-                            })?;
-                    }
-                    invalidated_code_page = true;
-                    self.stats.code_page_invalidations += 1;
-                } else {
+                // Whoever stores into code comes here each time.
+                if !is_code {
                     fill(tlb, Access::Write);
                     self.stats.tlb_fills += 1;
                 }
             }
             Access::Execute => {
-                if was_code_page {
-                    let _ = tlb.evict_write_va(va);
-                }
                 fill(tlb, Access::Execute);
                 self.stats.tlb_fills += 1;
             }
@@ -857,8 +783,7 @@ impl SoftWalker {
             frame_gpa,
             leaf,
             is_user_page: leaf.effective_user,
-            code_generation: memory.code_generation(frame_gpa),
-            invalidated_code_page,
+            is_code,
         }))
     }
 

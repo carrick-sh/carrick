@@ -1,13 +1,13 @@
 //! Variable-length x86_64 basic-block planner for `carrick-soft-x86`.
 
-use carrick_soft::X86HostPage4K;
+use carrick_soft::{Checked, code::Open};
 use iced_x86::{Decoder, DecoderError, DecoderOptions, Instruction};
 
 use crate::context::SoftCpuContext;
 use crate::decode::{CflowKind, DecodedInsn, InsnClass, SensitiveOp, classify};
 use crate::mmu::{
-    SOFT_TLB_OFFSET_MASK, SOFT_TLB_PAGE_MASK, SOFT_TLB_PAGE_SIZE, SoftAccessKind, SoftMmuMemory,
-    SoftPageFault, is_canonical_va, translate_with_frame_and_shift,
+    InventoryTerminal, SOFT_TLB_OFFSET_MASK, SOFT_TLB_PAGE_MASK, SOFT_TLB_PAGE_SIZE,
+    SoftAccessKind, SoftMmuMemory, SoftPageFault, is_canonical_va, translate_with_frame_and_shift,
 };
 
 /// Architectural x86_64 instruction maximum length in bytes.
@@ -63,7 +63,8 @@ pub enum BlockFetchFault {
 pub(crate) struct CodePage {
     pub va: crate::mmu::GuestVa,
     pub frame: crate::mmu::AuthenticatedGpa,
-    pub generation: u64,
+    /// The frame's version when its bytes were read.
+    pub version: u64,
     pub host_page: crate::mmu::HostVa,
     pub leaf_shift: u8,
 }
@@ -79,89 +80,98 @@ pub struct PlannedBlock {
     pub exit: BlockExit,
 }
 
-/// Fetch one instruction at `va` through `mem`, reading into the next 4 KiB page
-/// ONLY if the instruction encoding actually straddles the page boundary.
+/// Why there are no bytes.
+enum NoBytes {
+    Fault(BlockFetchFault),
+    /// This CPU has just made the page into code. It was out while it waited, so everything that the block has may be
+    /// somewhere else by now. Nothing of it has run, so the block begins again. That happens once for each page.
+    Again,
+    /// Somebody stores there, or has done so since this block read from the page. What the block has already may be
+    /// older than what comes now. So it ends here, or begins again if it has nothing yet. It must not begin again if
+    /// it has something: who knows how long they go on.
+    Moved,
+}
+
+/// Reads code from one page, for a block that has read from `pages` already. The CPU is in.
+///
+/// Each page's version is remembered. All that a block has from a page is of one version, or nobody could tell later
+/// that a part of it is old.
 fn fetch_code_chunk<M: SoftMmuMemory>(
     ctx: &mut SoftCpuContext,
     mem: &mut M,
-    page_va: u64,
     fetch_va: u64,
     fault_rip: u64,
     dst: &mut [u8],
     pages: &mut Vec<CodePage>,
-) -> Result<(), BlockFetchFault> {
+) -> Result<(), NoBytes> {
+    let page_va = crate::mmu::GuestVa::new(fetch_va & SOFT_TLB_PAGE_MASK);
     let page_off = (fetch_va & SOFT_TLB_OFFSET_MASK) as usize;
-    // A page this plan already fetched from needs no second walk (#3644).
-    // Its first fetch translated it for execute, marked its frame as code and
-    // flushed this CPU's write plane; this CPU has run nothing since, and the
-    // mapping cannot change while the plan holds `&mut M`. Only a peer's
-    // write can have moved the bytes, and that moves the frame's generation,
-    // which is compared after the copy exactly as the first fetch does. A
-    // moved generation falls through to the full fetch.
-    if let Some(known) = pages.iter().find(|p| p.va.raw() == page_va) {
-        let (frame, generation, known_host) = (known.frame, known.generation, known.host_page);
-        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        let copied = mem.with_placement(|placement| {
-            let host_page = placement.host(frame).ok()?;
-            if host_page.page_base() != known_host.raw() {
-                return None;
-            }
-            let ptr = (host_page.page_base() + page_off) as *const u8;
-            // SAFETY: as in the full fetch below: the placement read guard is
-            // held across the copy and `placement.host(frame)` says the
-            // extent is still live.
-            unsafe { std::ptr::copy_nonoverlapping(ptr, dst.as_mut_ptr(), dst.len()) };
-            Some(())
-        });
-        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        if copied.is_some() && mem.code_generation(frame) == generation {
-            return Ok(());
-        }
+    let read = |ctx: &SoftCpuContext, page: &CodePage, dst: &mut [u8]| {
+        let at = (page.host_page.raw() + page_off) as *mut u8;
+        // SAFETY: the CPU has found the page to run it, and has been in since. `dst` ends with the page.
+        unsafe { Checked::new(&ctx.tlb, at, dst.len()) }.load(dst);
+        // This comes after the bytes. A store counts the version up before its bytes can be seen.
+        ctx.seat.code().is_still(page.frame, page.version)
+    };
+    // It hasn't been out since it found this page, so the page is still there (#3644).
+    if let Some(page) = pages.iter().find(|page| page.va == page_va) {
+        return if read(ctx, page, dst) {
+            Ok(())
+        } else {
+            Err(NoBytes::Moved)
+        };
     }
-    let (generation, frame, host_page, leaf_shift) = loop {
-        let (_, initial_frame, leaf_shift) =
+    loop {
+        let (at, frame, leaf_shift) =
             translate_with_frame_and_shift(ctx, mem, fetch_va, SoftAccessKind::Execute).map_err(
-                |fault| BlockFetchFault::PageFault {
-                    rip: fault_rip,
-                    fault,
+                |fault| {
+                    NoBytes::Fault(BlockFetchFault::PageFault {
+                        rip: fault_rip,
+                        fault,
+                    })
                 },
             )?;
-        let gen_before = {
-            let requester = ctx.requester();
-            mem.mark_code_page_for(initial_frame, Some(requester), &mut [])
-        };
-        ctx.tlb.flush_write_plane();
-        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        let host_page_resolved = mem.with_placement(|placement| {
-            let host_page = placement.host(initial_frame).ok()?;
-            let ptr = (host_page.page_base() + page_off) as *const u8;
-            // SAFETY: `with_placement` holds the placement read guard across the copy,
-            // and `placement.host(initial_frame)` guarantees the extent is still live.
-            unsafe { std::ptr::copy_nonoverlapping(ptr, dst.as_mut_ptr(), dst.len()) };
-            Some(crate::mmu::HostVa::new(host_page.page_base()))
-        });
-        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        if let Some(host_page) = host_page_resolved
-            && mem.code_generation(initial_frame) == gen_before
-        {
-            break (gen_before, initial_frame, host_page, leaf_shift);
+        match ctx.seat.code().open(frame) {
+            Open::Code(version) => {
+                let page = CodePage {
+                    va: page_va,
+                    frame,
+                    version,
+                    host_page: crate::mmu::HostVa::new(at as usize - page_off),
+                    leaf_shift,
+                };
+                if read(ctx, &page, dst) {
+                    pages.push(page);
+                    return Ok(());
+                }
+                // Somebody has stored there just now, but it has kept nothing, so it can read again.
+            }
+            Open::Becoming(since) => {
+                // SAFETY: the seat and the translations are this CPU's.
+                unsafe { ctx.seat.make_code(&mut ctx.tlb, frame, since) }.map_err(
+                    |InventoryTerminal| {
+                        NoBytes::Fault(BlockFetchFault::PageFault {
+                            rip: fault_rip,
+                            fault: SoftPageFault::new(fetch_va, 0),
+                        })
+                    },
+                )?;
+                ctx.been_out();
+                return Err(NoBytes::Again);
+            }
+            Open::Changing => {
+                // SAFETY: the seat and the translations are this CPU's.
+                unsafe { ctx.seat.wait_for_store(&mut ctx.tlb, frame) };
+                ctx.been_out();
+                return Err(NoBytes::Moved);
+            }
         }
-    };
-    if let Some(existing) = pages.iter_mut().find(|p| p.va.raw() == page_va) {
-        existing.generation = generation;
-        existing.frame = frame;
-        existing.host_page = host_page;
-        existing.leaf_shift = leaf_shift;
-    } else {
-        pages.push(CodePage {
-            va: crate::mmu::GuestVa::new(page_va),
-            frame,
-            generation,
-            host_page,
-            leaf_shift,
-        });
     }
-    Ok(())
+}
+
+/// Nothing can run at this address.
+fn outside(rip: u64) -> NoBytes {
+    NoBytes::Fault(BlockFetchFault::GeneralProtection { rip, error_code: 0 })
 }
 
 fn fetch_one_insn<M: SoftMmuMemory>(
@@ -169,26 +179,15 @@ fn fetch_one_insn<M: SoftMmuMemory>(
     ctx: &mut SoftCpuContext,
     mem: &mut M,
     pages: &mut Vec<CodePage>,
-) -> Result<(DecodedInsn, [u8; MAX_INSN_BYTES]), BlockFetchFault> {
+) -> Result<(DecodedInsn, [u8; MAX_INSN_BYTES]), NoBytes> {
     if !is_canonical_va(va) {
-        return Err(BlockFetchFault::GeneralProtection {
-            rip: va,
-            error_code: 0,
-        });
+        return Err(outside(va));
     }
 
     let page_off = (va & SOFT_TLB_OFFSET_MASK) as usize;
     let first_chunk = (SOFT_TLB_PAGE_SIZE as usize - page_off).min(MAX_INSN_BYTES);
     let mut buf = [0u8; MAX_INSN_BYTES];
-    fetch_code_chunk(
-        ctx,
-        mem,
-        va & SOFT_TLB_PAGE_MASK,
-        va,
-        va,
-        &mut buf[..first_chunk],
-        pages,
-    )?;
+    fetch_code_chunk(ctx, mem, va, va, &mut buf[..first_chunk], pages)?;
 
     let mut total_fetched = first_chunk;
     if first_chunk < MAX_INSN_BYTES {
@@ -197,20 +196,9 @@ fn fetch_one_insn<M: SoftMmuMemory>(
         if probe_dec.last_error() == DecoderError::NoMoreBytes {
             let next_page_va = (va & SOFT_TLB_PAGE_MASK).wrapping_add(SOFT_TLB_PAGE_SIZE);
             if !is_canonical_va(next_page_va) {
-                return Err(BlockFetchFault::GeneralProtection {
-                    rip: va,
-                    error_code: 0,
-                });
+                return Err(outside(va));
             }
-            fetch_code_chunk(
-                ctx,
-                mem,
-                next_page_va,
-                next_page_va,
-                va,
-                &mut buf[first_chunk..],
-                pages,
-            )?;
+            fetch_code_chunk(ctx, mem, next_page_va, va, &mut buf[first_chunk..], pages)?;
             total_fetched = MAX_INSN_BYTES;
         }
     }
@@ -229,10 +217,8 @@ fn fetch_one_insn<M: SoftMmuMemory>(
 
 /// Plan one basic block starting at `entry_va` over `ctx` and `mem`.
 ///
-/// Instruction bytes are fetched through [`crate::mmu::translate_with_frame`],
-/// so a CPU not seated in `mem`'s inventory fetches nothing, and the
-/// translations it uses are valid only while this call's `&mut M` borrow
-/// lasts (every retirement needs `mem.extents_mut()`).
+/// A CPU not seated in `mem`'s inventory fetches nothing. A CPU that is out comes in for this. It may have to wait
+/// for others, and is out while it does.
 pub fn plan_block_from_memory<M: SoftMmuMemory>(
     entry_va: u64,
     max_insns: usize,
@@ -252,6 +238,13 @@ pub fn plan_block_from_memory<M: SoftMmuMemory>(
         max_insns.max(1)
     };
     let max_span = max_span.max(MAX_INSN_BYTES);
+    let mut access = mem
+        .with_extents(|extents| ctx.admit_host_access(extents))
+        .map_err(|_| BlockFetchFault::PageFault {
+            rip: entry_va,
+            fault: SoftPageFault::new(entry_va, 0),
+        })?;
+    let ctx = access.context_mut();
     let (mut insns, mut insn_bytes, mut cursor) = (Vec::new(), Vec::new(), entry_va);
 
     let mut code_pages = Vec::new();
@@ -259,10 +252,26 @@ pub fn plan_block_from_memory<M: SoftMmuMemory>(
         if insns.len() >= max_insns {
             break BlockExit::Continue { target: cursor };
         }
+        let had = code_pages.len();
         let (decoded, raw_bytes) = match fetch_one_insn(cursor, ctx, mem, &mut code_pages) {
             Ok(pair) => pair,
-            Err(fault) if insns.is_empty() => return Err(fault),
-            Err(_) => break BlockExit::Continue { target: cursor },
+            Err(NoBytes::Fault(fault)) if insns.is_empty() => return Err(fault),
+            Err(NoBytes::Again) => {
+                insns.clear();
+                insn_bytes.clear();
+                code_pages.clear();
+                cursor = entry_va;
+                continue;
+            }
+            Err(NoBytes::Moved) if insns.is_empty() => {
+                code_pages.clear();
+                continue;
+            }
+            Err(NoBytes::Fault(_) | NoBytes::Moved) => {
+                // The page that it couldn't read is none of the block's.
+                code_pages.truncate(had);
+                break BlockExit::Continue { target: cursor };
+            }
         };
         let next_va = cursor.wrapping_add(decoded.len as u64);
         if !insns.is_empty() && (next_va.wrapping_sub(entry_va) as usize) > max_span {

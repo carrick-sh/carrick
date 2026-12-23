@@ -265,6 +265,9 @@ unsafe impl SoftMmuMemory for SharedTwoVcpuSoftMemory {
     fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
         f(&mut self.extents)
     }
+    fn is_seat_member(&self, seat: &carrick_soft_x86::SoftVcpuSeat) -> bool {
+        self.extents.is_member(seat)
+    }
 }
 
 pub(super) fn run_two_vcpu_fixture_on_softmachine() -> TwoVcpuFixtureOutcome {

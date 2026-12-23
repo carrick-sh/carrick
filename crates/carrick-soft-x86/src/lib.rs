@@ -33,6 +33,7 @@ pub mod machine;
 pub mod mmu;
 pub mod msr;
 pub mod privileged;
+mod span;
 pub mod tables;
 
 pub use apic::{

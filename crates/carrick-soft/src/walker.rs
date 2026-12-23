@@ -2,13 +2,16 @@
 //! guest's page tables reaches it ([`resolve_leaf`]).
 
 use alloc::collections::BTreeMap;
+use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::code::Code;
 use crate::domains::{
     Access, AuthenticatedGpa, FrameGpa, GuestVa, HostVa, OwnerGeneration, PAGE_BASE_MASK_4K,
     PAGE_OFFSET_MASK_4K, PAGE_SIZE_4K, RootGpa, Stage1Gpa, X86Page4K,
 };
 use crate::invalidation::{DomainCompletion, InvalidationKind, ReclaimQueue, ReclaimTag};
+use crate::memory::{Checked, Word};
 use crate::placement::{LinearPlacement, PlacementError, X86HostPage4K};
 use crate::retirement::{
     CommitRefused, PendingRetirement, SoftDomainHandle, SoftRequester, SoftSeatError, SoftVcpu,
@@ -289,13 +292,11 @@ impl ExtentViewCursor {
 pub struct ExtentTable {
     by_base: BTreeMap<u64, ExtentRecord>,
     root_generations: BTreeMap<u64, OwnerGeneration>,
-    code_pages: BTreeMap<u64, (bool, u64)>,
     extents_visited: AtomicU64,
     domain: SoftDomainHandle,
     reclaim: ReclaimQueue<ReclaimItem>,
     placement_epoch: u64,
     retirement_epoch: u64,
-    terminal: bool,
 }
 
 /// Why [`ExtentTable::try_clone`] refused.
@@ -355,13 +356,11 @@ impl ExtentTable {
         Self {
             by_base: BTreeMap::new(),
             root_generations: BTreeMap::new(),
-            code_pages: BTreeMap::new(),
             extents_visited: AtomicU64::new(0),
             domain: SoftDomainHandle::new(),
             reclaim: ReclaimQueue::new(),
             placement_epoch: 0,
             retirement_epoch: 0,
-            terminal: false,
         }
     }
 
@@ -376,13 +375,11 @@ impl ExtentTable {
         Self {
             by_base: BTreeMap::new(),
             root_generations: BTreeMap::new(),
-            code_pages: BTreeMap::new(),
             extents_visited: AtomicU64::new(0),
             domain: SoftDomainHandle::with_code_epoch(u64::MAX - 1),
             reclaim: ReclaimQueue::new(),
             placement_epoch: 0,
             retirement_epoch: 0,
-            terminal: false,
         }
     }
 
@@ -394,10 +391,10 @@ impl ExtentTable {
     /// Current code-invalidation epoch of this inventory's domain (`0` when
     /// terminal or exhausted, failing closed for persistent in-JIT chaining).
     pub fn code_epoch(&self) -> u64 {
-        if self.terminal {
+        if self.is_terminal() {
             0
         } else {
-            self.domain.code_epoch()
+            self.domain.code().epoch()
         }
     }
 
@@ -448,7 +445,7 @@ impl ExtentTable {
     /// pending; soft vCPUs seated here are not members of the copy, so
     /// they refuse to translate through it.
     pub fn try_clone(&self) -> Result<Self, ExtentCloneError> {
-        if self.terminal {
+        if self.is_terminal() {
             return Err(ExtentCloneError::Terminal);
         }
         if !self.reclaim.is_empty() {
@@ -457,13 +454,11 @@ impl ExtentTable {
         Ok(Self {
             by_base: self.by_base.clone(),
             root_generations: self.root_generations.clone(),
-            code_pages: self.code_pages.clone(),
             extents_visited: AtomicU64::new(self.extents_visited.load(Ordering::Relaxed)),
             domain: SoftDomainHandle::new(),
             reclaim: ReclaimQueue::new(),
             placement_epoch: 0,
             retirement_epoch: 0,
-            terminal: false,
         })
     }
 
@@ -510,7 +505,12 @@ impl ExtentTable {
 
     /// Whether an exhausted retirement made this inventory terminal.
     pub fn is_terminal(&self) -> bool {
-        self.terminal
+        self.domain.is_terminal()
+    }
+
+    /// Which of its frames hold code.
+    pub fn code(&self) -> &Code {
+        self.domain.code()
     }
 
     /// Retired identities and deferred replacements still waiting.
@@ -533,7 +533,7 @@ impl ExtentTable {
         for item in self.reclaim.drain_ready(completion) {
             match item {
                 ReclaimItem::Retired(_) => reclaimed.identities += 1,
-                ReclaimItem::Publish(_) if self.terminal => {}
+                ReclaimItem::Publish(_) if self.is_terminal() => {}
                 ReclaimItem::Publish(deferred) => {
                     if let Some(blocking) = self.deferred_blocked_by(deferred) {
                         self.reclaim.push(blocking, ReclaimItem::Publish(deferred));
@@ -625,7 +625,7 @@ impl ExtentTable {
     }
 
     fn admit_edit(&self, requester: Option<&SoftRequester<'_>>) -> Result<(), ExtentEditError> {
-        if self.terminal {
+        if self.is_terminal() {
             return Err(ExtentEditError::Terminal);
         }
         if requester.is_some_and(|requester| !requester.seat.belongs_to(&self.domain)) {
@@ -658,7 +658,6 @@ impl ExtentTable {
     }
 
     fn make_terminal(&mut self) {
-        self.terminal = true;
         self.domain.make_terminal();
     }
 
@@ -677,7 +676,7 @@ impl ExtentTable {
     /// unregistered `root` (`false` if already registered, terminal, or if
     /// the root or generation is still held by a pending retirement).
     pub fn set_root_generation(&mut self, root: RootGpa, generation: OwnerGeneration) -> bool {
-        if self.terminal
+        if self.is_terminal()
             || self.root_generations.contains_key(&root.address().raw())
             || self.root_reserved(root, generation)
         {
@@ -794,29 +793,12 @@ impl ExtentTable {
         true
     }
 
-    fn clear_code_pages_in_span(&mut self, base: u64, end: u64) {
-        let keys: alloc::vec::Vec<u64> =
-            self.code_pages.range(base..end).map(|(&k, _)| k).collect();
-        let mut cleared_any = false;
-        for k in keys {
-            if let Some(entry) = self.code_pages.get_mut(&k)
-                && entry.0
-            {
-                entry.0 = false;
-                cleared_any = true;
-            }
-        }
-        if cleared_any {
-            self.domain.bump_code_epoch();
-        }
-    }
-
     /// Install a new, non-overlapping extent (`false` if unaligned, empty,
     /// terminal, overlapping any live extent, overlapping the span or reusing
     /// the generation of an extent whose retirement is pending, or
     /// overlapping a deferred replacement).
     pub fn install(&mut self, record: ExtentRecord) -> bool {
-        if self.terminal
+        if self.is_terminal()
             || !self.validate_non_overlapping(record, false)
             || self.extent_reserved(record)
         {
@@ -850,7 +832,7 @@ impl ExtentTable {
             self.by_base.insert(record.base.raw(), record);
             return Ok(None);
         };
-        self.clear_code_pages_in_span(old.base.raw(), old.end_gpa());
+        (self.domain.code()).forget(old.base.raw()..old.end_gpa());
         if !self.bump_retirement_epoch() {
             return Err(ExtentEditError::Exhausted);
         }
@@ -882,7 +864,7 @@ impl ExtentTable {
         let Some(old) = self.by_base.remove(&base.raw()) else {
             return Ok(None);
         };
-        self.clear_code_pages_in_span(old.base.raw(), old.end_gpa());
+        (self.domain.code()).forget(old.base.raw()..old.end_gpa());
         if !self.bump_retirement_epoch() {
             return Err(ExtentEditError::Exhausted);
         }
@@ -990,111 +972,24 @@ impl ExtentTable {
             let host = placement
                 .host_range(frame, offset as usize + len)
                 .map_err(|_| HostWriteError::Range)?;
-            if self.is_code_page(frame) && self.code_generation(frame) == u64::MAX {
-                return Err(HostWriteError::GenerationExhausted);
-            }
             pieces.push((frame, host.raw() + offset as usize, len));
             current += len as u64;
         }
         let mut copied = 0;
         for (frame, host, len) in pieces {
-            if self.is_code_page(frame) {
-                self.on_code_page_write(frame, &mut [])
-                    .ok_or(HostWriteError::GenerationExhausted)?;
+            let code = self.domain.code();
+            let changing = code
+                .is_code(frame)
+                .then(|| code.change([Some(frame), None]));
+            // SAFETY: the inventory has it, the placement says that it's there, and nobody else touches it.
+            let place = unsafe { Checked::of_the_host(host as *mut u8, len) };
+            place.store(&bytes[copied..copied + len]);
+            if let Some(changing) = changing {
+                code.changed(changing, self.domain.everyone());
             }
-            // SAFETY: authenticated, placement-bounded span; the caller guarantees
-            // exclusive backing access and a disjoint source slice.
-            unsafe {
-                core::ptr::copy_nonoverlapping(bytes[copied..].as_ptr(), host as *mut u8, len)
-            };
             copied += len;
         }
         Ok(())
-    }
-
-    /// Mark a new code incarnation and flush write planes only on activation.
-    /// Returns zero (and leaves it inactive) if generation space is exhausted.
-    pub fn mark_code_page(
-        &mut self,
-        frame_gpa: AuthenticatedGpa,
-        tlbs: &mut [&mut SoftTlb],
-    ) -> u64 {
-        let (code_gen, _pending) = self.start_code_page(frame_gpa, None, tlbs);
-        code_gen
-    }
-
-    /// Mark a new code incarnation, flush the caller's write planes, and
-    /// return `(generation, pending)` so the caller can wait for every running
-    /// peer to revoke its write plane outside the extents lock.
-    pub fn start_code_page(
-        &mut self,
-        frame_gpa: AuthenticatedGpa,
-        requester: Option<crate::retirement::SoftRequester<'_>>,
-        tlbs: &mut [&mut SoftTlb],
-    ) -> (u64, Option<PendingRetirement>) {
-        let entry = self.code_pages.entry(frame_gpa.raw()).or_insert((false, 0));
-        let changed = !entry.0;
-        if changed {
-            // Reactivation after retirement/clear is a new code incarnation.
-            // Refuse caching on exhaustion rather than resurrect an old key.
-            let Some(next) = entry.1.checked_add(1) else {
-                return (0, None);
-            };
-            entry.1 = next;
-            entry.0 = true;
-        }
-        let code_gen = entry.1;
-        if changed {
-            // Activation revokes writes in every seated CPU, including parked
-            // peers whose write TLB predates the first code fetch. The local
-            // caller is inside a block and must revoke immediately; every peer
-            // serves the published debt before its next access/block entry.
-            // No retired storage is held here, so the completion need not be
-            // retained. Dropping it does not cancel the domain's debt.
-            let Ok(pending) = commit_domain(&self.domain, InvalidationKind::RevokeWrite, requester)
-            else {
-                self.terminal = true;
-                self.domain.make_terminal();
-                self.clear_code_page(frame_gpa);
-                return (0, None);
-            };
-            for tlb in tlbs {
-                tlb.flush_write_plane();
-            }
-            return (code_gen, Some(pending));
-        }
-        (code_gen, None)
-    }
-    pub fn clear_code_page(&mut self, frame_gpa: AuthenticatedGpa) {
-        if let Some(entry) = self.code_pages.get_mut(&frame_gpa.raw())
-            && entry.0
-        {
-            entry.0 = false;
-            self.domain.bump_code_epoch();
-        }
-    }
-    pub fn is_code_page(&self, frame_gpa: AuthenticatedGpa) -> bool {
-        self.code_pages
-            .get(&frame_gpa.raw())
-            .is_some_and(|&(active, _)| active)
-    }
-    pub fn code_generation(&self, frame_gpa: AuthenticatedGpa) -> u64 {
-        self.code_pages
-            .get(&frame_gpa.raw())
-            .map_or(0, |&(_, generation)| generation)
-    }
-    /// Single-lookup active code generation: `Some(generation)` iff
-    /// `frame_gpa` is currently an active code page.
-    pub fn active_code_generation(&self, frame_gpa: AuthenticatedGpa) -> Option<u64> {
-        self.code_pages
-            .get(&frame_gpa.raw())
-            .and_then(|&(active, generation)| active.then_some(generation))
-    }
-    /// Single-lookup check that `frame_gpa` is an active code page at `generation`.
-    pub fn code_page_matches(&self, frame_gpa: AuthenticatedGpa, generation: u64) -> bool {
-        self.code_pages
-            .get(&frame_gpa.raw())
-            .is_some_and(|&(active, current)| active && current == generation)
     }
 
     /// Invalidate translated code for a page already written through stopped
@@ -1110,32 +1005,11 @@ impl ExtentTable {
         let frame = self
             .authenticate(Stage1Gpa::new(page.raw()), PAGE_SIZE_4K, owner)
             .ok_or(HostWriteError::Owner)?;
-        if self.is_code_page(frame) && self.on_code_page_write(frame, &mut []).is_none() {
-            self.make_terminal();
-            return Err(HostWriteError::GenerationExhausted);
+        let code = self.domain.code();
+        if code.is_code(frame) {
+            code.changed(code.change([Some(frame), None]), self.domain.everyone());
         }
         Ok(())
-    }
-    /// Bump `frame_gpa`'s code generation on guest write and flush `write`
-    /// planes across `peer_tlbs`. `None` once the frame's generation is
-    /// exhausted: the bump is refused (never saturated, which would let a
-    /// stale translated block match a rewritten page) and nothing changes.
-    pub fn on_code_page_write(
-        &mut self,
-        frame_gpa: AuthenticatedGpa,
-        peer_tlbs: &mut [&mut SoftTlb],
-    ) -> Option<u64> {
-        let current = self
-            .code_pages
-            .get(&frame_gpa.raw())
-            .map_or(0, |&(_, generation)| generation);
-        let code_gen = current.checked_add(1)?;
-        self.code_pages.insert(frame_gpa.raw(), (true, code_gen));
-        self.domain.bump_code_epoch();
-        for tlb in peer_tlbs {
-            tlb.flush_write_plane();
-        }
-        Some(code_gen)
     }
 }
 
@@ -1145,7 +1019,6 @@ pub enum HostWriteError {
     Terminal,
     Range,
     Owner,
-    GenerationExhausted,
 }
 
 /// Trait representing the guest-physical memory and extent inventory seen by `SoftWalker`.
@@ -1163,70 +1036,30 @@ pub enum HostWriteError {
 /// access must not introduce conflicting Rust references or data races; in
 /// particular, page-table atomics must not race with non-atomic guest accesses.
 /// A borrowed placement alone does not keep its backing alive.
-/// Host mutations use [`Self::write_host_bytes`], which authenticates physical
+/// Host mutations use [`write_host_bytes`], which authenticates physical
 /// ownership and advances code generations. Raw backing writes are only valid
 /// before publication or while no translations can exist.
 pub unsafe trait SoftMmuMemory {
     fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R;
     fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R;
     fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R;
-    /// Whether `seat` belongs to this memory's invalidation domain. Backends
-    /// with a fixed `ExtentTable` behind a lock may override this via a cached
-    /// [`SoftDomainHandle::is_member`] to avoid locking on every block entry.
-    fn is_seat_member(&self, seat: &SoftVcpuSeat) -> bool {
-        self.with_extents(|extents| extents.is_member(seat))
-    }
-    /// Authenticated physical host copy through the inventory's generation
-    /// authority; the exclusive memory borrow retains and protects its backing.
-    fn write_host_bytes(
-        &mut self,
-        start: FrameGpa,
-        owner: OwnerGeneration,
-        bytes: &[u8],
-    ) -> Result<(), HostWriteError> {
-        let placement = self.with_placement(|p| p.clone());
-        // SAFETY: SoftMmuMemory owns the live placement and its inventory;
-        // this exclusive borrow excludes competing accesses to the destination.
-        unsafe {
-            self.with_extents_mut(|extents| {
-                extents.write_host_bytes(&placement, start, owner, bytes)
-            })
-        }
-    }
-    fn on_descriptor_load(&self) {}
-    fn before_descriptor_cas(&self, _pa: u64, _slot: &AtomicU64, _current: u64, _new: u64) {}
-    fn acquire_split_lock(&self) {}
-    fn release_split_lock(&self) {}
-    fn mark_code_page(&mut self, frame_gpa: AuthenticatedGpa, tlbs: &mut [&mut SoftTlb]) -> u64 {
-        self.mark_code_page_for(frame_gpa, None, tlbs)
-    }
-    fn mark_code_page_for(
-        &mut self,
-        frame_gpa: AuthenticatedGpa,
-        requester: Option<crate::retirement::SoftRequester<'_>>,
-        tlbs: &mut [&mut SoftTlb],
-    ) -> u64 {
-        let (code_gen, pending) =
-            self.with_extents_mut(|extents| extents.start_code_page(frame_gpa, requester, tlbs));
-        if let Some(mut pending) = pending {
-            loop {
-                match pending.try_complete() {
-                    Ok(_) => break,
-                    Err(next) => {
-                        pending = next;
-                        core::hint::spin_loop();
-                    }
-                }
-            }
-        }
-        code_gen
-    }
-    fn is_code_page(&self, frame_gpa: AuthenticatedGpa) -> bool {
-        self.with_extents(|extents| extents.is_code_page(frame_gpa))
-    }
-    fn code_generation(&self, frame_gpa: AuthenticatedGpa) -> u64 {
-        self.with_extents(|extents| extents.code_generation(frame_gpa))
-    }
+    /// Whether `seat` belongs to this memory's invalidation domain. It is asked before every block, so whoever has
+    /// a lock around the table answers with a [`SoftDomainHandle`] of its own.
+    fn is_seat_member(&self, seat: &SoftVcpuSeat) -> bool;
+}
+
+/// The host stores into the guest's memory, as [`ExtentTable::write_host_bytes`] says. Nobody else has `memory`
+/// meanwhile.
+pub fn write_host_bytes<M: SoftMmuMemory>(
+    memory: &mut M,
+    start: FrameGpa,
+    owner: OwnerGeneration,
+    bytes: &[u8],
+) -> Result<(), HostWriteError> {
+    let placement = memory.with_placement(|p| p.clone());
+    // SAFETY: `SoftMmuMemory` promises that the placement and the table belong together and live. Nobody else
+    // has `memory`.
+    unsafe { memory.with_extents_mut(|e| e.write_host_bytes(&placement, start, owner, bytes)) }
 }
 
 /// Crate-owned [`LiveDescriptorWords`] adapter that authenticates every page-table frame load
@@ -1235,13 +1068,22 @@ pub unsafe trait SoftMmuMemory {
 pub struct AuthenticatedDescriptorWords<'a, M: SoftMmuMemory> {
     memory: &'a M,
     root: RootGpa,
+    loads: Cell<u64>,
 }
 
 impl<'a, M: SoftMmuMemory> AuthenticatedDescriptorWords<'a, M> {
     pub const fn new(memory: &'a M, root: RootGpa) -> Self {
-        Self { memory, root }
+        Self {
+            memory,
+            root,
+            loads: Cell::new(0),
+        }
     }
-    fn word_slot(&self, pa: u64) -> Result<&AtomicU64, DescriptorRefusal> {
+    /// How many entries the walk has read.
+    pub fn loads(&self) -> u64 {
+        self.loads.get()
+    }
+    fn word(&self, pa: u64) -> Result<Word<'_>, DescriptorRefusal> {
         if (pa & 0x7) != 0 {
             return Err(DescriptorRefusal::BadRange);
         }
@@ -1258,25 +1100,19 @@ impl<'a, M: SoftMmuMemory> AuthenticatedDescriptorWords<'a, M> {
             .with_placement(|p| p.host(table_frame))
             .map_err(|_| DescriptorRefusal::MissingTable)?;
         let word_addr = host_page.page_base() + ((pa & PAGE_OFFSET_MASK_4K) as usize);
-        // SAFETY: SoftMmuMemory guarantees live, initialized backing and atomic
-        // access compatibility. Authentication and placement bounds cover this
-        // table page, and the checked 8-byte offset keeps the word aligned and in-page.
-        Ok(unsafe { &*(word_addr as *const AtomicU64) })
+        // SAFETY: the frame is the guest's, `SoftMmuMemory` keeps it there, and `pa` is aligned.
+        Ok(unsafe { Word::new(HostVa::new(word_addr)) })
     }
 }
 
 impl<M: SoftMmuMemory> LiveDescriptorWords for AuthenticatedDescriptorWords<'_, M> {
     fn load(&self, pa: u64) -> Result<u64, DescriptorRefusal> {
-        let slot = self.word_slot(pa)?;
-        self.memory.on_descriptor_load();
-        Ok(slot.load(Ordering::Acquire))
+        let word = self.word(pa)?;
+        self.loads.update(|n| n + 1);
+        Ok(word.load())
     }
     fn compare_exchange(&self, pa: u64, current: u64, new: u64) -> Result<bool, DescriptorRefusal> {
-        let slot = self.word_slot(pa)?;
-        self.memory.before_descriptor_cas(pa, slot, current, new);
-        Ok(slot
-            .compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok())
+        Ok(self.word(pa)?.swap(current, new))
     }
 }
 
@@ -1328,18 +1164,15 @@ pub type LeafResolution<W> = Result<
 /// dispatch.
 pub fn resolve_leaf<W: Stage1Walker, M: SoftMmuMemory>(
     walker: &W,
-    memory: &M,
-    root: RootGpa,
+    words: &AuthenticatedDescriptorWords<'_, M>,
     context: &W::Context,
     va: GuestVa,
     access: Access,
 ) -> LeafResolution<W> {
-    let leaf = {
-        let checked = AuthenticatedDescriptorWords::new(memory, root);
-        walker
-            .walk(&checked, context, va, access)
-            .map_err(LeafResolveError::Walk)?
-    };
+    let (memory, root) = (words.memory, words.root);
+    let leaf = walker
+        .walk(words, context, va, access)
+        .map_err(LeafResolveError::Walk)?;
     let page_stage1 = Stage1Gpa::from_leaf_page(&leaf);
     let byte_gpa = leaf.output().raw();
     if memory.with_placement(|p| p.is_mmio_hole(page_stage1.raw()) || p.is_mmio_hole(byte_gpa)) {
@@ -1368,55 +1201,5 @@ pub fn resolve_leaf<W: Stage1Walker, M: SoftMmuMemory>(
             leaf,
         }),
         Err(error) => Err(LeafResolveError::Placement { frame_gpa, error }),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn repeated_code_mark_flushes_only_on_state_change() {
-        let mut table = ExtentTable::new();
-        let frame = AuthenticatedGpa::from_authenticated_raw(0x5000);
-        let mut tlb = SoftTlb::new();
-        assert_eq!(table.mark_code_page(frame, &mut [&mut tlb]), 1);
-        assert_eq!(table.mark_code_page(frame, &mut [&mut tlb]), 1);
-        assert_eq!(tlb.stats().write_evictions, 1);
-        table.clear_code_page(frame);
-        assert_eq!(table.mark_code_page(frame, &mut [&mut tlb]), 2);
-        assert_eq!(tlb.stats().write_evictions, 2);
-    }
-
-    #[test]
-    fn code_generation_refuses_exhaustion_instead_of_saturating() {
-        let mut table = ExtentTable::new();
-        let frame = AuthenticatedGpa::from_authenticated_raw(0x5000);
-        assert_eq!(table.mark_code_page(frame, &mut []), 1);
-        assert_eq!(table.on_code_page_write(frame, &mut []), Some(2));
-        table.code_pages.insert(frame.raw(), (true, u64::MAX));
-        assert_eq!(table.on_code_page_write(frame, &mut []), None);
-        assert_eq!(table.code_generation(frame), u64::MAX, "nothing changed");
-        table.clear_code_page(frame);
-        assert_eq!(table.mark_code_page(frame, &mut []), 0);
-        assert!(
-            !table.is_code_page(frame),
-            "an exhausted identity stays inactive"
-        );
-    }
-
-    #[test]
-    fn active_code_generation_tracks_mark_write_and_clear() {
-        let mut table = ExtentTable::new();
-        let frame = AuthenticatedGpa::from_authenticated_raw(0x6000);
-        assert_eq!(table.active_code_generation(frame), None);
-        assert_eq!(table.mark_code_page(frame, &mut []), 1);
-        assert_eq!(table.active_code_generation(frame), Some(1));
-        assert_eq!(table.on_code_page_write(frame, &mut []), Some(2));
-        assert_eq!(table.active_code_generation(frame), Some(2));
-        table.clear_code_page(frame);
-        assert_eq!(table.active_code_generation(frame), None);
-        assert_eq!(table.mark_code_page(frame, &mut []), 3);
-        assert_eq!(table.active_code_generation(frame), Some(3));
     }
 }

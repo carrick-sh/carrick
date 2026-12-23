@@ -10,6 +10,9 @@ use carrick_wire::CpuId;
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
 use carrick_soft::arena::JitCodeBuffer;
+use carrick_soft::code::Changing;
+use carrick_soft::everyone::Alone;
+use carrick_soft::{Checked, Way};
 
 use crate::apic::{ApicCluster, ApicNode, LocalApic, TscClock};
 use crate::cflow::compute_effective_va;
@@ -19,8 +22,9 @@ use crate::emit::{EmitError, JitStage};
 use crate::mmu::{
     Cpl, CpuAccessMode, ExtentTable, FrameGpa, RootGpa, SOFT_TLB_OFFSET_MASK, SOFT_TLB_PAGE_MASK,
     SOFT_TLB_PAGE_SIZE, SoftAccessKind, SoftMmuMemory, SoftPageFault, SoftSeatError, SoftTlb,
-    SoftTlbStats, SoftVcpuSeat, SoftWalker, TranslatedTarget, is_canonical_va,
+    SoftTlbStats, SoftVcpuSeat, SoftWalker, is_canonical_va,
 };
+use crate::span::{Pieces, Place, Source, Span};
 
 #[derive(Clone, Copy)]
 pub(crate) struct ActiveInsn {
@@ -51,57 +55,23 @@ pub(crate) struct PreparedBlock {
     pub(crate) uses_native_simd: bool,
 }
 
-/// Monomorphized translation callback for active [`SoftMmuMemory`] during block execution.
+/// [`find_place`](crate::mmu::find_place) for the memory that `execute` has at the moment.
 type ActiveTranslateFn =
-    unsafe fn(&mut SoftCpuContext, u64, SoftAccessKind) -> Result<TranslatedTarget, SoftPageFault>;
+    unsafe fn(&mut SoftCpuContext, u64, SoftAccessKind) -> Result<Place, SoftPageFault>;
 
-enum ActiveMemOp {
-    CodePageWrite(carrick_soft::AuthenticatedGpa),
-    AcquireSplitLock,
-    ReleaseSplitLock,
-}
-
-type ActiveMemOpFn = unsafe fn(&mut SoftCpuContext, ActiveMemOp);
-
-unsafe fn mem_op_for_mem<M: SoftMmuMemory>(ctx: &mut SoftCpuContext, op: ActiveMemOp) {
-    let Some(mem_ptr) = ctx.active_mem_ptr else {
-        return;
-    };
-    // SAFETY: `execute` has put an `M` there, borrows it alone, and takes the pointer back before it ends.
-    let mem = unsafe { mem_ptr.cast::<M>().as_mut() };
-    match op {
-        ActiveMemOp::CodePageWrite(frame) => {
-            let _ = mem.with_extents_mut(|extents| extents.on_code_page_write(frame, &mut []));
-        }
-        ActiveMemOp::AcquireSplitLock => mem.acquire_split_lock(),
-        ActiveMemOp::ReleaseSplitLock => mem.release_split_lock(),
-    }
-}
-
-/// Monomorphized [`ActiveTranslateFn`] adapter for any `M: SoftMmuMemory`.
-///
 /// # Safety
 ///
-/// `ctx.active_mem_ptr` must point to a valid, exclusively borrowed `M` for the call duration.
+/// `ctx.active_mem_ptr` is an `M` that nobody else has during this call.
 unsafe fn translate_for_mem<M: SoftMmuMemory>(
     ctx: &mut SoftCpuContext,
     va: u64,
     kind: SoftAccessKind,
-) -> Result<TranslatedTarget, SoftPageFault> {
-    if ctx.seat.is_running() {
-        let mode = ctx.access_mode();
-        if let Some(host_addr) = ctx.tlb.probe(carrick_soft::GuestVa::new(va), 1, kind, mode) {
-            return Ok(TranslatedTarget::Ram(host_addr as *mut u8));
-        }
-    }
+) -> Result<Place, SoftPageFault> {
     let mem_ptr = ctx.active_mem_ptr.ok_or(SoftPageFault::new(va, 0))?;
     // SAFETY: `execute` has put an `M` there, borrows it alone, and takes the pointer back before it ends.
     let mem = unsafe { mem_ptr.cast::<M>().as_mut() };
-    let (target, code_frame) = crate::mmu::translate_target_va_with_code_frame(ctx, mem, va, kind)?;
-    if let Some(frame) = code_frame {
-        ctx.record_pending_code_write(frame);
-    }
-    Ok(target)
+    let mode = ctx.access_mode();
+    crate::mmu::find_place(ctx, mem, va, kind, mode)
 }
 
 /// Architectural x86_64 general-purpose register indices in [`SoftCpuContext::gpr`].
@@ -410,15 +380,6 @@ impl SoftSegment {
     }
 }
 
-/// Bounce-buffer writeback descriptors populated when a writable operand straddles two 4 KiB pages.
-#[derive(Clone, Copy, Debug, Default)]
-struct BounceWriteback {
-    pub host_ptr0: *mut u8,
-    pub len0: usize,
-    pub host_ptr1: *mut u8,
-    pub len1: usize,
-}
-
 /// Fixed architectural MXCSR mask: DAZ is optional on x86_64 and is not exposed.
 pub const GUEST_MXCSR_MASK: u32 = 0x0000_ffbf;
 
@@ -520,12 +481,14 @@ pub struct SoftCpuContext {
     pub cr4: u64,
     pub block_start_va: u64,
     pub pending_exception: Option<X86Exception>,
-    bounce_writeback: BounceWriteback,
+    /// Where the bounce buffer goes when translated code has finished with it.
+    bounce: Pieces,
     active_mem_ptr: Option<NonNull<()>>,
     active_translate_fn: Option<ActiveTranslateFn>,
-    active_mem_op_fn: Option<ActiveMemOpFn>,
-    pending_code_write_frames: [Option<carrick_soft::AuthenticatedGpa>; 2],
-    split_lock_held: bool,
+    /// Translated code is storing into code at this moment.
+    changing: Option<Changing>,
+    /// Translated code is in a locked access that crosses a page.
+    alone: Option<Alone>,
     active_block_insns_ptr: *const ActiveInsn,
     active_block_insns_len: usize,
     fp_leaves: HashMap<Vec<u8>, FpLeaf>,
@@ -717,12 +680,11 @@ impl SoftCpuContext {
             cr4: 0x0034_06f0,
             block_start_va: 0,
             pending_exception: None,
-            bounce_writeback: BounceWriteback::default(),
+            bounce: Pieces::default(),
             active_mem_ptr: None,
             active_translate_fn: None,
-            active_mem_op_fn: None,
-            pending_code_write_frames: [None, None],
-            split_lock_held: false,
+            changing: None,
+            alone: None,
             active_block_insns_ptr: core::ptr::null(),
             active_block_insns_len: 0,
             fp_leaves: HashMap::new(),
@@ -789,7 +751,7 @@ impl SoftCpuContext {
     /// Current invalidation-domain code epoch (read-only diagnostic).
     #[must_use]
     pub fn code_epoch(&self) -> u64 {
-        self.seat.code_epoch()
+        self.seat.code().epoch()
     }
 
     /// Which CPU this is. Links between blocks are for its translations only.
@@ -1353,7 +1315,7 @@ impl SoftCpuContext {
     /// Cut the chain if code was written anywhere in the domain since the
     /// launch started. Called by the helpers that can write guest memory.
     fn cut_chain_on_code_write(&mut self) {
-        if self.seat.code_epoch() != self.chain_epoch {
+        if self.seat.code().epoch() != self.chain_epoch {
             self.cut_chain();
         }
     }
@@ -1386,20 +1348,14 @@ impl SoftCpuContext {
         planned: &crate::block::PlannedBlock,
         prepared: &PreparedBlock,
     ) -> Result<u64, EmitError> {
-        // Every exit from translated code converges here. A helper that
-        // stored and then faulted (ENTER's push before its frame copy, any
-        // multi-store instruction) leaves its authenticated code frames
-        // pending; publish them before the memory binding goes away so no
-        // exit path can keep a stale block or chain link. Publishing a frame
-        // whose store never landed only costs a retranslation.
+        // Every exit from translated code converges here. If the instruction faulted between its two calls, this
+        // gives back what the first one took.
         struct Guard<'a>(&'a mut SoftCpuContext);
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
-                self.0.release_split_lock_if_held();
-                self.0.flush_pending_code_writes();
+                self.0.give_back();
                 self.0.active_mem_ptr = None;
                 self.0.active_translate_fn = None;
-                self.0.active_mem_op_fn = None;
                 self.0.active_block_insns_ptr = core::ptr::null();
                 self.0.active_block_insns_len = 0;
                 self.0.block_uses_simd = 1;
@@ -1411,11 +1367,8 @@ impl SoftCpuContext {
         self.exit_reason = 0;
         self.chain_site = 0;
         self.pending_exception = None;
-        self.pending_code_write_frames = [None, None];
-        self.split_lock_held = false;
         self.active_mem_ptr = Some(NonNull::from(mem).cast());
         self.active_translate_fn = Some(translate_for_mem::<M>);
-        self.active_mem_op_fn = Some(mem_op_for_mem::<M>);
         self.active_block_insns_ptr = prepared.insns.as_ptr();
         self.active_block_insns_len = prepared.insns.len();
         self.block_uses_simd = u8::from(prepared.uses_native_simd);
@@ -1579,18 +1532,18 @@ fn translate_active(
     ctx: &mut SoftCpuContext,
     va: u64,
     kind: SoftAccessKind,
-) -> Result<TranslatedTarget, SoftPageFault> {
+) -> Result<Place, SoftPageFault> {
     let translate_fn = ctx.active_translate_fn.ok_or(SoftPageFault::new(va, 0))?;
     // SAFETY: `active_mem_ptr` and `active_translate_fn` are paired by `SoftCpu::execute_planned_block`.
     unsafe { translate_fn(ctx, va, kind) }
 }
 
-fn translate_or_record_target(
+fn place_or_record(
     ctx: &mut SoftCpuContext,
     va: u64,
     kind: SoftAccessKind,
     insn_va: u64,
-) -> Option<TranslatedTarget> {
+) -> Option<Place> {
     match translate_active(ctx, va, kind) {
         Ok(target) => Some(target),
         Err(pf) => {
@@ -1605,73 +1558,31 @@ fn translate_or_record_target(
 }
 
 impl SoftCpuContext {
-    fn record_pending_code_write(&mut self, frame: carrick_soft::AuthenticatedGpa) {
-        for slot in &mut self.pending_code_write_frames {
-            if *slot == Some(frame) {
-                return;
-            }
-            if slot.is_none() {
-                *slot = Some(frame);
-                return;
-            }
+    /// The instruction that is running in translated code has finished its access.
+    fn give_back(&mut self) {
+        if let Some(changing) = self.changing.take() {
+            self.seat.changed(changing);
+        }
+        if let Some(alone) = self.alone.take() {
+            self.seat.go(alone);
         }
     }
 
-    fn acquire_split_lock(&mut self) {
-        if !self.split_lock_held
-            && let Some(op) = self.active_mem_op_fn
-        {
-            // SAFETY: active_mem_ptr is valid for the active execute() call.
-            unsafe { op(self, ActiveMemOp::AcquireSplitLock) };
-            self.split_lock_held = true;
-        }
+    /// Nobody else runs until [`give_back`](Self::give_back).
+    fn stop_everybody(&mut self) {
+        // SAFETY: the seat and the translations are this CPU's.
+        self.alone = Some(unsafe { self.seat.stop(&mut self.tlb) });
+        self.been_out();
+        self.cut_chain();
     }
 
-    fn release_split_lock_if_held(&mut self) {
-        if self.split_lock_held {
-            self.split_lock_held = false;
-            if let Some(op) = self.active_mem_op_fn {
-                // SAFETY: active_mem_ptr is valid for the active execute() call.
-                unsafe { op(self, ActiveMemOp::ReleaseSplitLock) };
-            }
+    /// The CPU was out, so it may have dropped its translations, and with them the address space that they were for.
+    pub(crate) fn been_out(&mut self) {
+        let regime = self.current_regime_key();
+        if self.tlb.active_regime_key() != Some(regime) {
+            let _ = self.tlb.select_regime(regime, true, false);
         }
-    }
-
-    fn flush_pending_code_writes(&mut self) {
-        let frames = self.pending_code_write_frames;
-        self.pending_code_write_frames = [None, None];
-        if frames.iter().any(Option::is_some) {
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            if let Some(op) = self.active_mem_op_fn {
-                for frame in frames.into_iter().flatten() {
-                    // SAFETY: active_mem_ptr is valid for the active execute() call.
-                    unsafe { op(self, ActiveMemOp::CodePageWrite(frame)) };
-                }
-            }
-        }
-    }
-
-    /// Publish every code frame authenticated for the guest writes that just
-    /// committed, then stop this launch before it can follow a stale link.
-    /// All translated and helper store paths converge here.
-    fn commit_guest_write(&mut self) {
-        self.flush_pending_code_writes();
-        self.cut_chain_on_code_write();
-    }
-}
-
-fn translate_or_record_ram(
-    ctx: &mut SoftCpuContext,
-    va: u64,
-    kind: SoftAccessKind,
-    insn_va: u64,
-) -> Option<*mut u8> {
-    match translate_or_record_target(ctx, va, kind, insn_va)? {
-        TranslatedTarget::Ram(ptr) => Some(ptr),
-        TranslatedTarget::LapicMmio { .. } => {
-            record_exception(ctx, X86Exception::general_protection(insn_va, 0));
-            None
-        }
+        self.sync_tlb_tag_bits();
     }
 }
 
@@ -1685,8 +1596,6 @@ extern "sysv64" fn softcpu_mem_slow_path(
     let (insn_offset, size, access_code, align16, locked) = unpack_slow_path_meta(meta);
     let insn_va = ctx.block_start_va.wrapping_add(u64::from(insn_offset));
     ctx.bounce_active = 0;
-    ctx.pending_code_write_frames = [None, None];
-    ctx.release_split_lock_if_held();
 
     if size == 0 || size > ctx.bounce_buf.len() {
         record_exception(ctx, X86Exception::invalid_opcode(insn_va));
@@ -1720,7 +1629,7 @@ extern "sysv64" fn softcpu_mem_slow_path(
                 last_va & SOFT_TLB_PAGE_MASK
             },
         ] {
-            if translate_or_record_target(ctx, addr, kind, insn_va).is_none() {
+            if place_or_record(ctx, addr, kind, insn_va).is_none() {
                 return 0;
             }
         }
@@ -1730,19 +1639,26 @@ extern "sysv64" fn softcpu_mem_slow_path(
 
     let page_off = (guest_va & SOFT_TLB_OFFSET_MASK) as usize;
     if page_off + size <= SOFT_TLB_PAGE_SIZE as usize {
-        let target = match access_code {
-            0 => translate_or_record_target(ctx, guest_va, SoftAccessKind::Read, insn_va),
-            1 => translate_or_record_target(ctx, guest_va, SoftAccessKind::Write, insn_va),
-            // An RMW is a write access even when its read phase faults.
-            // x86 writable memory is readable; Write checks both PKRU AD/WD.
-            _ => translate_or_record_target(ctx, guest_va, SoftAccessKind::Write, insn_va),
+        // An RMW is a write access even when its read phase faults.
+        // x86 writable memory is readable; Write checks both PKRU AD/WD.
+        let kind = if access_code == 0 {
+            SoftAccessKind::Read
+        } else {
+            SoftAccessKind::Write
         };
-        let Some(target) = target else {
+        let Some(place) = place_or_record(ctx, guest_va, kind, insn_va) else {
             return 0;
         };
-        return match target {
-            TranslatedTarget::Ram(ptr) => ptr as u64,
-            TranslatedTarget::LapicMmio { offset } => {
+        return match place {
+            Place::Ram(at, code) => {
+                if let Some(frame) = code {
+                    ctx.changing = Some(ctx.seat.code().change([Some(frame), None]));
+                }
+                // SAFETY: the CPU has found it for this access, and stays in until translated code has done it.
+                let place = unsafe { Checked::new(&ctx.tlb, at, size) };
+                place.for_translated_code() as u64
+            }
+            Place::Apic(offset) => {
                 if size > 8 {
                     record_exception(ctx, X86Exception::general_protection(insn_va, 0));
                     return 0;
@@ -1763,59 +1679,40 @@ extern "sysv64" fn softcpu_mem_slow_path(
         };
     }
 
-    let (len0, len1) = (
-        (SOFT_TLB_PAGE_SIZE as usize) - page_off,
-        size - ((SOFT_TLB_PAGE_SIZE as usize) - page_off),
-    );
-    let page1_va = (guest_va & SOFT_TLB_PAGE_MASK).wrapping_add(SOFT_TLB_PAGE_SIZE);
-    let (needs_read, needs_write) = (access_code != 1, access_code != 0);
-
-    let mut read_ptrs = (std::ptr::null_mut(), std::ptr::null_mut());
-    if needs_read {
-        let kind = if needs_write {
-            SoftAccessKind::Write
-        } else {
-            SoftAccessKind::Read
-        };
-        let Some(p0) = translate_or_record_ram(ctx, guest_va, kind, insn_va) else {
-            return 0;
-        };
-        let Some(p1) = translate_or_record_ram(ctx, page1_va, kind, insn_va) else {
-            return 0;
-        };
-        read_ptrs = (p0, p1);
+    // It crosses a page, so translated code works on a copy. The host can't lock two pages that lie apart. If the
+    // access is locked, nobody else may run meanwhile. This comes before the addresses are looked up, because the CPU
+    // is out while it waits.
+    let needs_write = access_code != 0;
+    if locked && needs_write {
+        ctx.stop_everybody();
     }
-
+    let kind = if needs_write {
+        SoftAccessKind::Write
+    } else {
+        SoftAccessKind::Read
+    };
+    let found = Span::find(ctx, guest_va, size, |ctx, va| {
+        match place_or_record(ctx, va, kind, insn_va) {
+            Some(place @ Place::Ram(..)) => Ok(place),
+            Some(Place::Apic(_)) => {
+                record_exception(ctx, X86Exception::general_protection(insn_va, 0));
+                Err(())
+            }
+            None => Err(()),
+        }
+    });
+    let Ok(span) = found else {
+        return 0;
+    };
+    let pieces = span.leave();
+    let mut copy = [0; 64];
+    // An instruction that writes only some of the bytes needs the others too.
+    // SAFETY: it was found just now.
+    unsafe { Span::again(ctx, pieces) }.load(&mut copy[..size]);
+    ctx.bounce_buf[..size].copy_from_slice(&copy[..size]);
     if needs_write {
-        let Some(w0) = translate_or_record_ram(ctx, guest_va, SoftAccessKind::Write, insn_va)
-        else {
-            return 0;
-        };
-        let Some(w1) = translate_or_record_ram(ctx, page1_va, SoftAccessKind::Write, insn_va)
-        else {
-            return 0;
-        };
-        ctx.bounce_writeback = BounceWriteback {
-            host_ptr0: w0,
-            len0,
-            host_ptr1: w1,
-            len1,
-        };
+        ctx.bounce = pieces;
         ctx.bounce_active = 1;
-        if !needs_read {
-            read_ptrs = (w0, w1);
-        }
-    }
-
-    if locked && ctx.bounce_active == 1 {
-        ctx.acquire_split_lock();
-    }
-    {
-        // SAFETY: `read_ptrs.0` has `len0` valid bytes and `read_ptrs.1` has `len1` valid bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(read_ptrs.0, ctx.bounce_buf.as_mut_ptr(), len0);
-            std::ptr::copy_nonoverlapping(read_ptrs.1, ctx.bounce_buf.as_mut_ptr().add(len0), len1);
-        }
     }
     ctx.bounce_buf.as_mut_ptr() as u64
 }
@@ -1824,19 +1721,10 @@ extern "sysv64" fn softcpu_mem_slow_path(
 #[unsafe(no_mangle)]
 extern "sysv64" fn softcpu_commit_bounce(ctx: &mut SoftCpuContext) {
     if ctx.bounce_active == 1 {
-        let wb = ctx.bounce_writeback;
-        // SAFETY: `wb.host_ptr0` and `wb.host_ptr1` were validated by `softcpu_mem_slow_path`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(ctx.bounce_buf.as_ptr(), wb.host_ptr0, wb.len0);
-            std::ptr::copy_nonoverlapping(
-                ctx.bounce_buf.as_ptr().add(wb.len0),
-                wb.host_ptr1,
-                wb.len1,
-            );
-        }
+        let (copy, pieces) = (ctx.bounce_buf, ctx.bounce);
+        // SAFETY: `softcpu_mem_slow_path` found them for this very access, and the CPU hasn't been out since.
+        unsafe { Span::again(ctx, pieces) }.store(&copy[..pieces.len()]);
         ctx.bounce_active = 0;
-        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        ctx.release_split_lock_if_held();
     } else if ctx.bounce_active == 2 {
         let size = usize::from(ctx.lapic_mmio_size).min(8);
         let mut bytes = [0u8; 8];
@@ -1844,7 +1732,8 @@ extern "sysv64" fn softcpu_commit_bounce(ctx: &mut SoftCpuContext) {
         ctx.lapic_mmio_write(ctx.lapic_mmio_offset, &bytes[..size]);
         ctx.bounce_active = 0;
     }
-    ctx.commit_guest_write();
+    ctx.give_back();
+    ctx.cut_chain_on_code_write();
 }
 
 fn record_exception(ctx: &mut SoftCpuContext, exc: X86Exception) {
@@ -1889,12 +1778,10 @@ extern "sysv64" fn softcpu_step_complex(ctx: &mut SoftCpuContext, insn_idx: u64)
     } {
         Ok(()) => {
             // A string store, a push or an FP store may have written code.
-            ctx.commit_guest_write();
+            ctx.cut_chain_on_code_write();
             u64::from(ctx.exit_reason != EXIT_REASON_RESTART)
         }
         Err(exc) => {
-            // Stores that committed before the fault stay pending; the
-            // execute guard publishes them as the block exits.
             // REP comparison faults restore the pre-instruction flags (SDM
             // REPE/REPNE). Completed index/count progress remains restartable.
             if insn.is_string_instruction()
@@ -1932,23 +1819,8 @@ fn step_complex_inner(
     match insn.mnemonic() {
         Mnemonic::Clflush => {
             let va = compute_effective_va(insn, ctx);
-            walk_active_span_aligned(
-                ctx,
-                va,
-                1,
-                SoftAccessKind::Read,
-                insn_va,
-                false,
-                |_, _, target, _| {
-                    if let TranslatedTarget::Ram(ptr) = target {
-                        // SAFETY: the walker authenticated a readable guest byte.
-                        // CLFLUSH uses only that byte's containing cache line.
-                        unsafe {
-                            core::arch::x86_64::_mm_clflush(ptr.cast_const());
-                        }
-                    }
-                },
-            )
+            operand(ctx, va, 1, SoftAccessKind::Read, insn_va, false)?.flush_line();
+            Ok(())
         }
         _ if crate::decode::is_fp_arithmetic(insn) => {
             let entry = fp_leaf.ok_or_else(|| X86Exception::invalid_opcode(insn_va))?;
@@ -2197,45 +2069,14 @@ fn step_x87(
             | Mnemonic::Fnstsw
     ) || (mmx && insn.op0_kind() == OpKind::Memory);
     let ea = compute_effective_va(insn, ctx);
-    // At most ten bytes, hence at most two page spans. Retain authenticated
-    // destinations until publication, without a second fallible translation.
-    let mut destinations = [None; 2];
-    let mut count = 0;
-    if memory {
-        walk_active_span(
-            ctx,
-            ea,
-            insn.memory_size().size(),
-            if store {
-                SoftAccessKind::Write
-            } else {
-                SoftAccessKind::Read
-            },
-            ip,
-            |ctx, off, target, n| {
-                if store {
-                    destinations[count] = Some((off, target, n));
-                    count += 1;
-                } else {
-                    match target {
-                        TranslatedTarget::Ram(ptr) => {
-                            // SAFETY: the walk authenticated this span; the admitted operand is <=10 bytes.
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    ptr,
-                                    run.operand[off..].as_mut_ptr(),
-                                    n,
-                                );
-                            }
-                        }
-                        TranslatedTarget::LapicMmio { offset } => {
-                            let bytes = ctx.lapic_mmio_read(offset, n);
-                            run.operand[off..off + n].copy_from_slice(&bytes[..n]);
-                        }
-                    }
-                }
-            },
-        )?;
+    let len = insn.memory_size().size();
+    // The destination is looked up first, because the instruction pops only if it can store.
+    let mut destination = None;
+    if memory && store {
+        let span = operand(ctx, ea, len, SoftAccessKind::Write, ip, true)?;
+        destination = Some(span.leave());
+    } else if memory {
+        operand(ctx, ea, len, SoftAccessKind::Read, ip, true)?.load(&mut run.operand[..len]);
     }
     // SAFETY: the cached leaf executes exactly one admitted instruction on
     // private aligned storage. Pending exceptions were checked above; its
@@ -2247,20 +2088,11 @@ fn step_x87(
     // An unmasked precision exception is post-completion: the rounded
     // memory result is written (SDM FST/FIST). The other exception classes
     // suppress the store; native execution already supplies the correct pop.
-    if no_wait || status & !cw & 0x1f == 0 {
-        for (off, target, n) in destinations.into_iter().flatten() {
-            match target {
-                TranslatedTarget::Ram(ptr) => {
-                    // SAFETY: write permission for all destination spans was established before execution.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(run.operand[off..].as_ptr(), ptr, n);
-                    }
-                }
-                TranslatedTarget::LapicMmio { offset } => {
-                    ctx.lapic_mmio_write(offset, &run.operand[off..off + n])
-                }
-            }
-        }
+    if (no_wait || status & !cw & 0x1f == 0)
+        && let Some(pieces) = destination
+    {
+        // SAFETY: it was found above, and the leaf doesn't know the CPU.
+        unsafe { Span::again(ctx, pieces) }.store(&run.operand[..len]);
     }
     // Never publish a native leaf IP or its private operand address. Control
     // instructions preserve the prior virtual pointers; FNINIT clears them.
@@ -2322,25 +2154,7 @@ fn step_fp(
         if size == 16 && va & 15 != 0 {
             return Err(X86Exception::general_protection(ip, 0));
         }
-        walk_active_span(
-            ctx,
-            va,
-            size,
-            SoftAccessKind::Read,
-            ip,
-            |ctx, off, target, n| match target {
-                TranslatedTarget::Ram(ptr) => {
-                    // SAFETY: the walker authenticated this readable span; operand fits 16 bytes.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(ptr, run.operand[off..].as_mut_ptr(), n);
-                    }
-                }
-                TranslatedTarget::LapicMmio { offset } => {
-                    let bytes = ctx.lapic_mmio_read(offset, n);
-                    run.operand[off..off + n].copy_from_slice(&bytes[..n]);
-                }
-            },
-        )?;
+        operand(ctx, va, size, SoftAccessKind::Read, ip, true)?.load(&mut run.operand[..size]);
     }
     // SAFETY: prepare_block admitted and published this immutable leaf for this
     // exact instruction; it touches only aligned FpRun storage and restores host FP state.
@@ -2426,88 +2240,44 @@ pub(crate) fn step_maskmov(
         Register::GS => ctx.gs_base(),
         _ => 0,
     });
-    let mut destinations: [Option<TranslatedTarget>; 16] = [None; 16];
-    for i in 0..width {
-        if mask[i] & 0x80 != 0 {
+    // First it looks up every byte that the mask selects. Then it stores them, one by one.
+    for commit in [false, true] {
+        for i in (0..width).filter(|&i| mask[i] & 0x80 != 0) {
             let va = addr.wrapping_add(i as u64);
-            if !is_canonical_va(va) {
-                return Err(X86Exception::general_protection(ip, 0));
-            }
-            destinations[i] = Some(
-                translate_active(ctx, va, SoftAccessKind::Write)
-                    .map_err(|pf| X86Exception::page_fault(ip, pf.error_code, pf.cr2))?,
-            );
-        }
-    }
-    for i in 0..width {
-        if let Some(target) = destinations[i] {
-            match target {
-                TranslatedTarget::Ram(ptr) => {
-                    // SAFETY: each selected byte was authenticated for writing above.
-                    unsafe {
-                        ptr.write(data[i]);
-                    }
-                }
-                TranslatedTarget::LapicMmio { offset } => {
-                    ctx.lapic_mmio_write(offset, &[data[i]]);
-                }
+            let span = operand(ctx, va, 1, SoftAccessKind::Write, ip, false)?;
+            if commit {
+                span.store(&data[i..=i]);
             }
         }
     }
     Ok(())
 }
 
-pub(crate) fn walk_active_span(
-    ctx: &mut SoftCpuContext,
-    va: u64,
-    len: usize,
-    kind: SoftAccessKind,
-    insn_va: u64,
-    commit: impl FnMut(&mut SoftCpuContext, usize, TranslatedTarget, usize),
-) -> Result<(), X86Exception> {
-    walk_active_span_aligned(ctx, va, len, kind, insn_va, true, commit)
-}
-
-pub(crate) fn walk_active_span_aligned(
+/// Looks up an operand of the instruction that is running, all of it. If that is possible but the address isn't aligned,
+/// and the guest wants to know that, it says so.
+pub(crate) fn operand(
     ctx: &mut SoftCpuContext,
     va: u64,
     len: usize,
     kind: SoftAccessKind,
     insn_va: u64,
     alignment_check: bool,
-    mut commit: impl FnMut(&mut SoftCpuContext, usize, TranslatedTarget, usize),
-) -> Result<(), X86Exception> {
-    if len == 0 {
-        return Ok(());
-    }
-    if !is_canonical_va(va)
-        || !is_canonical_va(va.wrapping_add((len - 1) as u64))
-        || ctx.active_mem_ptr.is_none()
-        || ctx.active_translate_fn.is_none()
-    {
+) -> Result<Span<'_>, X86Exception> {
+    let last = va.wrapping_add(len.saturating_sub(1) as u64);
+    if !is_canonical_va(va) || !is_canonical_va(last) || ctx.active_translate_fn.is_none() {
         return Err(X86Exception::general_protection(insn_va, 0));
     }
-    for pass in [false, true] {
-        if pass && alignment_check {
-            ctx.check_alignment(va, len.min(8), insn_va)?;
-        }
-        let (mut cur, mut off) = (va, 0usize);
-        while off < len {
-            let chunk =
-                (len - off).min((SOFT_TLB_PAGE_SIZE - (cur & SOFT_TLB_OFFSET_MASK)) as usize);
-            let target = translate_active(ctx, cur, kind)
-                .map_err(|pf| X86Exception::page_fault(insn_va, pf.error_code, pf.cr2))?;
-            if matches!(target, TranslatedTarget::LapicMmio { .. }) && len > 8 {
-                return Err(X86Exception::general_protection(insn_va, 0));
-            }
-            if pass {
-                commit(ctx, off, target, chunk);
-            }
-            cur = cur.wrapping_add(chunk as u64);
-            off += chunk;
-        }
+    let aligned = !alignment_check || ctx.check_alignment(va, len.min(8), insn_va).is_ok();
+    let span = Span::find(ctx, va, len, |ctx, va| translate_active(ctx, va, kind))
+        .map_err(|pf| X86Exception::page_fault(insn_va, pf.error_code, pf.cr2))?;
+    // No register of the interrupt controller is that wide.
+    if len > 8 && span.has_apic() {
+        return Err(X86Exception::general_protection(insn_va, 0));
     }
-    Ok(())
+    if !aligned {
+        return Err(X86Exception::alignment_check(insn_va));
+    }
+    Ok(span)
 }
 
 fn read_int(
@@ -2517,23 +2287,7 @@ fn read_int(
     insn_va: u64,
 ) -> Result<u64, X86Exception> {
     let mut buf = [0u8; 8];
-    walk_active_span(
-        ctx,
-        va,
-        w,
-        SoftAccessKind::Read,
-        insn_va,
-        |ctx, off, target, n| match target {
-            TranslatedTarget::Ram(ptr) => {
-                // SAFETY: `ptr` has at least `n` readable bytes within its 4 KiB page.
-                unsafe { std::ptr::copy_nonoverlapping(ptr, buf[off..].as_mut_ptr(), n) };
-            }
-            TranslatedTarget::LapicMmio { offset } => {
-                let bytes = ctx.lapic_mmio_read(offset, n);
-                buf[off..off + n].copy_from_slice(&bytes[..n]);
-            }
-        },
-    )?;
+    operand(ctx, va, w, SoftAccessKind::Read, insn_va, true)?.load(&mut buf[..w]);
     Ok(u64::from_le_bytes(buf))
 }
 
@@ -2544,23 +2298,8 @@ fn write_int(
     w: usize,
     insn_va: u64,
 ) -> Result<(), X86Exception> {
-    let bytes = val.to_le_bytes();
-    walk_active_span(
-        ctx,
-        va,
-        w,
-        SoftAccessKind::Write,
-        insn_va,
-        |ctx, off, target, n| match target {
-            TranslatedTarget::Ram(ptr) => {
-                // SAFETY: `ptr` has at least `n` writable bytes within its 4 KiB page.
-                unsafe { std::ptr::copy_nonoverlapping(bytes[off..].as_ptr(), ptr, n) };
-            }
-            TranslatedTarget::LapicMmio { offset } => {
-                ctx.lapic_mmio_write(offset, &bytes[off..off + n]);
-            }
-        },
-    )
+    operand(ctx, va, w, SoftAccessKind::Write, insn_va, true)?.store(&val.to_le_bytes()[..w]);
+    Ok(())
 }
 
 pub(crate) fn read_reg_sized(ctx: &SoftCpuContext, r: Register) -> (u64, usize) {
@@ -2878,11 +2617,6 @@ fn string_copy_chunk(
     limit: u64,
     rip: u64,
 ) -> Result<u64, X86Exception> {
-    // A previous page-sized string chunk has committed. Publish it before
-    // authenticating another page so the two-frame inline-store buffer can
-    // never discard an earlier code write. The helper epilogue publishes the
-    // last chunk, including when it stops at the REP budget.
-    ctx.commit_guest_write();
     let (src, dst) = (ctx.gpr[reg::RSI], ctx.gpr[reg::RDI]);
     let reverse = delta >> 63 != 0;
     let page_elements = |va: u64| {
@@ -2916,56 +2650,32 @@ fn string_copy_chunk(
         }
     };
     let (src_low, dst_low) = (low(src), low(dst));
+    let accumulator = ctx.gpr[reg::RAX];
     for va in [dst_low, dst_low.wrapping_add(bytes as u64 - 1)] {
         if !is_canonical_va(va) {
             return Err(X86Exception::general_protection(rip, 0));
         }
     }
-    let source = if kind == 0 {
+    let mut look_up = |va, low, kind| {
+        let fault = |pf: SoftPageFault| X86Exception::page_fault(rip, pf.error_code, pf.cr2);
+        // The first element is what faults. The others lie on the same page.
+        Ok(match translate_active(ctx, va, kind).map_err(fault)? {
+            Place::Ram(at, code) => Place::Ram(at.wrapping_sub((va - low) as usize), code),
+            apic @ Place::Apic(_) => apic,
+        })
+    };
+    let from = if kind == 0 {
         if !is_canonical_va(src_low) || !is_canonical_va(src_low.wrapping_add(bytes as u64 - 1)) {
             return Err(X86Exception::general_protection(rip, 0));
         }
-        let TranslatedTarget::Ram(ptr) = translate_active(ctx, src, SoftAccessKind::Read)
-            .map_err(|pf| X86Exception::page_fault(rip, pf.error_code, pf.cr2))?
-        else {
-            return Ok(0);
-        };
-        // SAFETY: src_low and src are in the same authenticated page.
-        Some(ptr.wrapping_sub(src.wrapping_sub(src_low) as usize))
+        Source::Memory(look_up(src, src_low, SoftAccessKind::Read)?)
     } else {
-        None
+        Source::Register(accumulator)
     };
-    let TranslatedTarget::Ram(dest_ptr) = translate_active(ctx, dst, SoftAccessKind::Write)
-        .map_err(|pf| X86Exception::page_fault(rip, pf.error_code, pf.cr2))?
-    else {
+    let to = look_up(dst, dst_low, SoftAccessKind::Write)?;
+    let way = if reverse { Way::Down } else { Way::Up };
+    if !crate::span::string(ctx, to, from, bytes, width, way) {
         return Ok(0);
-    };
-    let destination = dest_ptr.wrapping_sub(dst.wrapping_sub(dst_low) as usize);
-    let accumulator = ctx.gpr[reg::RAX].to_le_bytes();
-    // SAFETY: both complete spans are authenticated within their respective
-    // pages. Physical aliases require architectural element-order copying,
-    // not memcpy/memmove, which would lose overlapping REP propagation.
-    unsafe {
-        if let Some(source) = source.filter(|source| {
-            let a = *source as usize;
-            let b = destination as usize;
-            a + bytes <= b || b + bytes <= a
-        }) {
-            std::ptr::copy_nonoverlapping(source, destination, bytes);
-        } else {
-            for i in 0..count as usize {
-                let offset = if reverse {
-                    bytes - (i + 1) * width
-                } else {
-                    i * width
-                };
-                let mut element = accumulator;
-                if let Some(source) = source {
-                    std::ptr::copy_nonoverlapping(source.add(offset), element.as_mut_ptr(), width);
-                }
-                std::ptr::copy_nonoverlapping(element.as_ptr(), destination.add(offset), width);
-            }
-        }
     }
     if kind == 0 {
         ctx.gpr[reg::RSI] = src.wrapping_add(delta.wrapping_mul(count));
@@ -3381,6 +3091,9 @@ mod tests {
             fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
                 f(&mut self.1)
             }
+            fn is_seat_member(&self, seat: &SoftVcpuSeat) -> bool {
+                self.1.is_member(seat)
+            }
         }
         #[repr(align(4096))]
         struct Pages([u64; 3072]);
@@ -3409,7 +3122,8 @@ mod tests {
         ctx.bounce_buf.fill(0xcc);
         ctx.active_mem_ptr = Some(NonNull::from(&mut memory).cast());
         ctx.active_translate_fn = Some(translate_for_mem::<Memory>);
-        ctx.active_mem_op_fn = Some(mem_op_for_mem::<Memory>);
+        // SAFETY: the pair belongs together, and the CPU parks when it's dropped.
+        unsafe { ctx.seat.block_entry_unguarded(&mut ctx.tlb) }.unwrap();
         assert_ne!(
             softcpu_mem_slow_path(&mut ctx, 0xff8, pack_slow_path_meta(0, 16, 1, false, false)),
             0
@@ -3472,6 +3186,9 @@ mod tests {
         }
         fn with_extents_mut<R>(&mut self, _: impl FnOnce(&mut crate::mmu::ExtentTable) -> R) -> R {
             panic!("register-only fixture touched memory")
+        }
+        fn is_seat_member(&self, _: &SoftVcpuSeat) -> bool {
+            true
         }
     }
 

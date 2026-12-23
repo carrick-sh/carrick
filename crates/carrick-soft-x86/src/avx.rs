@@ -8,10 +8,8 @@ use iced_x86::{
     Mnemonic, OpAccess, OpKind, Register,
 };
 
-use crate::context::{
-    FxsaveArea, SoftCpuContext, X86Exception, X86ExceptionVector, walk_active_span_aligned,
-};
-use crate::mmu::{SoftAccessKind, TranslatedTarget};
+use crate::context::{FxsaveArea, SoftCpuContext, X86Exception, X86ExceptionVector, operand};
+use crate::mmu::SoftAccessKind;
 
 // Baseline families missing from the original copy-through allowlist. Keep
 // them in the checked executor: conversions and comparisons can raise #XM.
@@ -747,42 +745,18 @@ fn transfer(
     ip: u64,
     alignment_check: bool,
 ) -> Result<(), X86Exception> {
-    walk_active_span_aligned(
-        ctx,
-        va,
-        bytes.len(),
-        if write {
-            SoftAccessKind::Write
-        } else {
-            SoftAccessKind::Read
-        },
-        ip,
-        alignment_check,
-        |ctx, off, target, n| {
-            if write && !commit {
-                return;
-            }
-            match target {
-                TranslatedTarget::Ram(ptr) => {
-                    // SAFETY: walk_active_span authenticated the entire operand before this pass.
-                    unsafe {
-                        if write {
-                            std::ptr::copy_nonoverlapping(bytes[off..].as_ptr(), ptr, n);
-                        } else {
-                            std::ptr::copy_nonoverlapping(ptr, bytes[off..].as_mut_ptr(), n);
-                        }
-                    }
-                }
-                TranslatedTarget::LapicMmio { offset } => {
-                    if write {
-                        ctx.lapic_mmio_write(offset, &bytes[off..off + n]);
-                    } else {
-                        bytes[off..off + n].copy_from_slice(&ctx.lapic_mmio_read(offset, n)[..n]);
-                    }
-                }
-            }
-        },
-    )
+    let kind = if write {
+        SoftAccessKind::Write
+    } else {
+        SoftAccessKind::Read
+    };
+    let span = operand(ctx, va, bytes.len(), kind, ip, alignment_check)?;
+    match (write, commit) {
+        (true, true) => span.store(bytes),
+        (true, false) => {}
+        (false, _) => span.load(bytes),
+    }
+    Ok(())
 }
 
 fn step_masked(ctx: &mut SoftCpuContext, insn: &Instruction, ip: u64) -> Result<(), X86Exception> {

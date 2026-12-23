@@ -1384,8 +1384,8 @@ fn requeued_deferred_root_and_extent_reserve_their_targets_until_published() {
 }
 
 #[test]
-fn code_epoch_bumps_on_write_clear_and_extent_removal() {
-    use crate::domains::AuthenticatedGpa;
+fn code_epoch_bumps_on_write_and_extent_removal() {
+    use crate::{code::Open, domains::AuthenticatedGpa};
 
     let mut table = ExtentTable::new();
     let domain = table.domain_handle();
@@ -1394,19 +1394,21 @@ fn code_epoch_bumps_on_write_clear_and_extent_removal() {
     let seat = unsafe { table.register_vcpu_unguarded(&mut tlb) }.unwrap();
     assert!(domain.is_member(&seat));
     let frame = AuthenticatedGpa::from_authenticated_raw(0x5000);
-    let e0 = seat.code_epoch();
+    let e0 = seat.code().epoch();
     assert_ne!(e0, 0);
-    assert_eq!(table.mark_code_page(frame, &mut []), 1);
-    assert!(table.code_page_matches(frame, 1));
-    assert!(!table.code_page_matches(frame, 2));
-    assert_eq!(table.on_code_page_write(frame, &mut []), Some(2));
-    let e1 = seat.code_epoch();
-    assert!(e1 > e0, "on_code_page_write must bump code_epoch");
-    assert!(table.code_page_matches(frame, 2));
-    table.clear_code_page(frame);
-    let e2 = seat.code_epoch();
-    assert!(e2 > e1, "clear_code_page must bump code_epoch");
-    assert!(!table.code_page_matches(frame, 2));
+    let into_code = |table: &ExtentTable, frame| {
+        let Open::Becoming(since) = table.code().open(frame) else {
+            panic!("it was code already");
+        };
+        table.code().became(frame, since);
+        assert!(table.code().is_still(frame, since));
+        since
+    };
+    assert_eq!(into_code(&table, frame), 1);
+    assert!(!table.code().is_still(frame, 2));
+    seat.changed(table.code().change([Some(frame), None]));
+    assert!(seat.code().epoch() > e0, "a store must bump the epoch");
+    assert!(table.code().is_still(frame, 2));
 
     // Extent removal and replacement clear the code pages in the span.
     for replace in [false, true] {
@@ -1414,9 +1416,9 @@ fn code_epoch_bumps_on_write_clear_and_extent_removal() {
         let record = ExtentRecord::new(base, 0x2000, OwnerGeneration::FIRST);
         assert!(table.install(record));
         let inside = AuthenticatedGpa::from_authenticated_raw(base.raw() + 0x1000);
-        let generation = table.mark_code_page(inside, &mut []);
-        assert!(table.code_page_matches(inside, generation));
-        let before = seat.code_epoch();
+        let generation = into_code(&table, inside);
+        assert!(table.code().is_still(inside, generation));
+        let before = seat.code().epoch();
         let retirement = if replace {
             let next =
                 ExtentRecord::new(base, 0x2000, OwnerGeneration::FIRST.checked_next().unwrap());
@@ -1425,18 +1427,18 @@ fn code_epoch_bumps_on_write_clear_and_extent_removal() {
             table.remove(base, None).unwrap().unwrap()
         };
         assert!(
-            seat.code_epoch() > before,
+            seat.code().epoch() > before,
             "retiring an extent (replace={replace}) must bump code_epoch"
         );
-        assert!(!table.code_page_matches(inside, generation));
+        assert!(!table.code().is_still(inside, generation));
         let completion = retirement.pending.try_complete().expect("parked seat");
         table.reclaim(&completion);
         // A span with no active code page leaves the epoch alone.
         if !replace {
             assert!(table.install(record));
-            let quiet = seat.code_epoch();
+            let quiet = seat.code().epoch();
             let again = table.remove(base, None).unwrap().unwrap();
-            assert_eq!(seat.code_epoch(), quiet);
+            assert_eq!(seat.code().epoch(), quiet);
             let completion = again.pending.try_complete().expect("parked seat");
             table.reclaim(&completion);
         }

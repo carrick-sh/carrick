@@ -14,4 +14,46 @@ carrick_wire::mistakes! {
         "carrick-soft invalidation::loom_models::holds::a_cpu_comes_beside_a_request_to_all" says "neither counted nor flushed"];
     OweWithoutFence => ["carrick-soft invalidation::loom_models::holds::a_cpu_enters_beside_a_request"
         says "entered stale without a kick"];
+
+    // Stopping everybody, and waiting for them.
+    ComeInWithoutFence => ["carrick-soft model::holds::a_cpu_comes_in_as_another_stops_it" says "Causality violation"];
+    StopWithoutFence => ["carrick-soft model::holds::a_cpu_comes_in_as_another_stops_it" says "Causality violation"];
+    SleepWithoutFence => ["carrick-soft model::holds::a_cpu_comes_in_as_another_stops_it" says "a thread sleeps for ever"];
+    WakeWithoutFence => ["carrick-soft model::holds::a_cpu_comes_in_as_another_stops_it" says "a thread sleeps for ever"];
+    /// A locked access across two pages keeps out only other ones like it (bug 5 of #4397).
+    LockStopsNobody => [
+        "carrick-soft model::holds::a_cpu_comes_in_as_another_stops_it" says "Causality violation",
+        "carrick-soft-x86 split_vs_lock" says "an update across two pages was lost",
+        "carrick-soft-x86 split_vs_store" says "an update across two pages was lost"];
+
+    /// A CPU that comes in serves what it owes, and doesn't wake who waits for that.
+    ServesAndTellsNobody => ["carrick-soft-x86 first_run" says "got no further"];
+
+    // Storing.
+    /// A helper stores the same bytes twice, as C's `memcpy` does with a short piece (bug 6).
+    StoresTwice => [
+        "carrick-soft-x86 turns_stos" says "a second store wiped out the answer",
+        "carrick-soft-x86 turns_pop" says "a second store wiped out the answer",
+        "carrick-soft-x86 turns_avx" says "a second store wiped out the answer",
+        "carrick-soft-x86 turns_x87" says "a second store wiped out the answer",
+        "carrick-soft-x86 turns_frame" says "a second store wiped out the answer",
+        "carrick-soft-x86 turns_split" says "a second store wiped out the answer"];
+    /// Sixteen aligned bytes go in two pieces, though a CPU with AVX promises one.
+    StoreInHalves => ["carrick-soft-x86 tear_16" says "it saw half of a 16-byte store"];
+
+    // Code that changes.
+    /// A CPU that finds a page half way to code doesn't wait (bug 2).
+    OnlyTheFirstWaits => [
+        "carrick-soft code::tests::whoever_finds_a_page_half_way_waits_too" says "only the first one waits",
+        "carrick-soft-x86 second_run" says "it ran a page that somebody could still write"];
+    /// A store to a page of code can be seen while its old translation still runs (bug 3).
+    StoreSeenFirst => ["carrick-soft-x86 smc_self" says "it saw the new bytes, and ran the old ones"];
+    /// The engine doesn't know that the page holds code.
+    BlindCode => [
+        "carrick-soft-x86 smc_flag" says "it ran the old code",
+        "carrick-soft-x86 smc_self" says "it saw the new bytes, and ran the old ones",
+        "carrick-soft-x86 smc_rep" says "it ran the old code of one of three pages",
+        "carrick-soft-x86 code_remap" says "it ran a page that had moved"];
+    /// The host uses a frame again without waiting for the CPUs that may still store there.
+    NoWait => ["carrick-soft-x86 retire" says "it stored into a frame that the host had taken"];
 }

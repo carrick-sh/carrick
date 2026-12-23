@@ -193,13 +193,13 @@ impl TestSoftMmuMemory {
             };
             let offset = current & SOFT_TLB_OFFSET_MASK;
             let len = (data.len() - copied).min((SOFT_TLB_PAGE_SIZE - offset) as usize);
-            if self
-                .write_host_bytes(
-                    FrameGpa::new(frame.raw() + offset),
-                    Self::GEN,
-                    &data[copied..copied + len],
-                )
-                .is_err()
+            if carrick_soft::write_host_bytes(
+                self,
+                FrameGpa::new(frame.raw() + offset),
+                Self::GEN,
+                &data[copied..copied + len],
+            )
+            .is_err()
             {
                 return false;
             }
@@ -231,6 +231,9 @@ unsafe impl SoftMmuMemory for TestSoftMmuMemory {
     }
     fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
         f(&mut self.extents)
+    }
+    fn is_seat_member(&self, seat: &carrick_soft_x86::SoftVcpuSeat) -> bool {
+        self.extents.is_member(seat)
     }
 }
 
@@ -1169,17 +1172,17 @@ fn alias_writes_advance_code_frame_generation() {
     cpu.context_mut().gpr[reg::RDI] = alias_va + 0x100;
     cpu.context_mut().gpr[reg::RAX] = 11;
     step_ok(&mut cpu, &mut mem, sys(code_va + 3, code_va + 5));
-    assert_eq!(mem.extents().code_generation(auth_frame), 0);
+    assert_eq!(mem.extents().code().version(auth_frame), 0);
 
     cpu.context_mut().rip = code2_va;
     step_ok(&mut cpu, &mut mem, sys(code2_va + 1, code2_va + 3));
-    assert_eq!(mem.extents().code_generation(auth_frame), 1);
+    assert_eq!(mem.extents().code().version(auth_frame), 1);
 
     cpu.context_mut().rip = code_va;
     cpu.context_mut().gpr[reg::RDI] = alias_va + 0x100;
     cpu.context_mut().gpr[reg::RAX] = 22;
     step_ok(&mut cpu, &mut mem, sys(code_va + 3, code_va + 5));
-    assert_eq!(mem.extents().code_generation(auth_frame), 2);
+    assert_eq!(mem.extents().code().version(auth_frame), 2);
 }
 
 #[repr(C)]
@@ -5439,9 +5442,10 @@ fn unchanged_loop_walks_once_at_three_scales() {
                 SoftCpuExit::Continue { next_rip: va }
             );
         }
+        // Once to find the page, and once more after it became code.
         assert_eq!(
             cpu.context().walker.stats().walks,
-            1,
+            2,
             "{blocks} executed blocks"
         );
     }
@@ -5469,7 +5473,7 @@ fn unchanged_loop_translates_once_at_three_scales() {
         }
         assert_eq!(cpu.translation_count(), 1, "{blocks} executed blocks");
         assert_eq!(cpu.emission_count(), 1);
-        assert_eq!(cpu.code_walk_count(), 1, "{} code bytes", snippet.len());
+        assert_eq!(cpu.code_walk_count(), 2, "{} code bytes", snippet.len());
         assert_eq!(cpu.context().tlb_stats().write_evictions, 3); // mode, local activation, domain debt
         if snippet.len() > 2 {
             assert_eq!(cpu.context().gpr[reg::RAX], 15 * blocks as u64);
@@ -5480,60 +5484,23 @@ fn unchanged_loop_translates_once_at_three_scales() {
     }
 }
 
-/// A test memory whose `n`th `code_generation` answer is one too high, as if
-/// a peer had written the frame between two fetches of one plan.
-struct MovedGeneration {
-    inner: TestSoftMmuMemory,
-    calls: std::cell::Cell<u32>,
-    moved_at: u32,
-}
-
-// SAFETY: every access is delegated to `TestSoftMmuMemory`, which upholds
-// the trait's placement and extent contract.
-unsafe impl SoftMmuMemory for MovedGeneration {
-    fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R {
-        self.inner.with_placement(f)
-    }
-    fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R {
-        self.inner.with_extents(f)
-    }
-    fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
-        self.inner.with_extents_mut(f)
-    }
-    fn code_generation(&self, frame_gpa: carrick_soft_x86::AuthenticatedGpa) -> u64 {
-        self.calls.set(self.calls.get() + 1);
-        let generation = self.inner.code_generation(frame_gpa);
-        generation + u64::from(self.calls.get() == self.moved_at)
-    }
-}
-
-/// Negative witness for the same-page fetch (#3644): it trusts the page's
-/// first admission only while the frame's code generation has not moved. A
-/// generation that moved between two fetches of one plan sends that fetch
-/// back through the full path (a second walk), and the block still runs.
+/// The rest of a page needs no second walk (#3644). `tests/rows` has the CPU that stores there meanwhile.
 #[test]
-fn a_same_page_fetch_refuses_a_moved_code_generation() {
+fn a_block_walks_once_for_each_page() {
     let code = [
         0x48, 0xff, 0xc0, 0x48, 0xff, 0xc0, 0x48, 0xff, 0xc0, 0xeb, 0xf5,
     ];
-    for (moved_at, walks) in [(0, 1), (2, 2), (4, 2)] {
-        let (mut cpu, inner, va) = setup_snippet(&code);
-        let mut mem = MovedGeneration {
-            inner,
-            calls: std::cell::Cell::new(0),
-            moved_at,
-        };
+    let (mut cpu, mut mem, va) = setup_snippet(&code);
+    // The first walk makes the page into code, and the CPU is out while it waits. So it walks again.
+    for walks in [2, 0] {
+        let before = cpu.code_walk_count();
         assert_eq!(
             cpu.step_block(&mut mem).unwrap(),
             SoftCpuExit::Continue { next_rip: va }
         );
-        assert_eq!(cpu.context().gpr[reg::RAX], 3);
-        assert_eq!(
-            cpu.code_walk_count(),
-            walks,
-            "generation moved at answer {moved_at}"
-        );
+        assert_eq!(cpu.code_walk_count() - before, walks);
     }
+    assert_eq!(cpu.context().gpr[reg::RAX], 6);
 }
 
 #[test]
@@ -5604,8 +5571,18 @@ fn peer_reactivation_cannot_resurrect_an_old_translation() {
     cpu.step_block(&mut mem).unwrap();
     let (ptr, frame) =
         translate_with_frame(cpu.context_mut(), &mut mem, va, SoftAccessKind::Execute).unwrap();
-    mem.extents_mut().clear_code_page(frame);
-    // An inactive code frame may be initialized before another CPU marks it.
+    // The embedder takes all memory away, and gives it back.
+    let whole = ExtentRecord::new(
+        FrameGpa::new(0),
+        TestSoftMmuMemory::POOL_BYTES,
+        TestSoftMmuMemory::GEN,
+    );
+    let gone = mem.extents_mut().remove(whole.base, None).unwrap().unwrap();
+    let done = gone.pending.try_complete().expect("both CPUs are parked");
+    mem.extents_mut().reclaim(&done);
+    assert!(mem.extents_mut().install(whole));
+    assert!(!mem.extents().code().is_code(frame));
+    // It holds no code, so its bytes can be put there.
     // SAFETY: this fixture owns the live backing, and both CPUs are parked.
     unsafe { std::ptr::copy_nonoverlapping([0x0f_u8, 0x05].as_ptr(), ptr, 2) };
     peer.context_mut().rip = va;
@@ -5726,87 +5703,87 @@ fn extent_removal_and_reinstall_cannot_resurrect_cached_translations_on_two_cpus
     }
 }
 
-/// A [`SoftMmuMemory`] that lets a real peer CPU write a code page at one
-/// exact point of another CPU's block planning: right after the planner
-/// activated `trigger` as a code page (so after it fetched the bytes of the
-/// page before it).
+/// The peer stores one byte of code while another CPU plans a block. `left` says when: before that many more looks at
+/// the table of extents.
 struct PeerWriteWhilePlanning {
-    inner: TestSoftMmuMemory,
-    peer: SoftCpu,
-    trigger: carrick_soft_x86::AuthenticatedGpa,
-    write_va: u64,
-    bytes: [u8; 1],
-    fired: bool,
+    inner: std::cell::RefCell<TestSoftMmuMemory>,
+    peer: std::cell::RefCell<SoftCpu>,
+    at: u64,
+    byte: u8,
+    left: std::cell::Cell<Option<u32>>,
 }
 
 // SAFETY: delegates every access to the inner fixture, which owns the backing.
 unsafe impl SoftMmuMemory for PeerWriteWhilePlanning {
     fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R {
-        self.inner.with_placement(f)
+        self.inner.borrow().with_placement(f)
     }
     fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R {
-        self.inner.with_extents(f)
+        match self.left.get() {
+            Some(0) => {
+                self.left.set(None);
+                let (mut peer, mut mem) = (self.peer.borrow_mut(), self.inner.borrow_mut());
+                write_guest_bytes(peer.context_mut(), &mut *mem, self.at, &[self.byte])
+                    .expect("peer code write");
+            }
+            left => self.left.set(left.map(|n| n - 1)),
+        }
+        self.inner.borrow().with_extents(f)
     }
     fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
-        let result = self.inner.with_extents_mut(f);
-        if !self.fired && self.inner.extents().is_code_page(self.trigger) {
-            self.fired = true;
-            write_guest_bytes(
-                self.peer.context_mut(),
-                &mut self.inner,
-                self.write_va,
-                &self.bytes,
-            )
-            .expect("peer code write");
-        }
-        result
+        self.inner.get_mut().with_extents_mut(f)
+    }
+    fn is_seat_member(&self, seat: &carrick_soft_x86::SoftVcpuSeat) -> bool {
+        self.inner.borrow().is_seat_member(seat)
     }
 }
 
-/// A peer's code write that lands while this CPU is still planning a block
-/// (after it fetched the written page, before the block is cached) may be
-/// missed by that one execution, as on hardware. It must not be missed
-/// forever: the cached block may only be stamped with the code epoch read
-/// before planning started, so the next entry re-checks the generation.
+/// A CPU may run the old byte if it's stored while the CPU plans the block. It must not keep it: every later entry
+/// sees the new one, whenever it came.
 #[test]
 fn peer_code_write_during_planning_cannot_stamp_the_stale_block_fresh() {
-    let (cpu, mut mem, va) = setup_snippet(&[0x90]);
-    mem.map_range(va + 4096, 4096, PagePerms::USER_RX);
-    // `nop` on the first page's last byte, `syscall` on the second page.
-    mem.write_direct(va + 4095, &[0x90, 0x0f, 0x05]);
-    let alias = 0x5000_0000;
-    mem.map_alias(alias, mem.frame_for_va(va).unwrap(), PagePerms::USER_RW);
-    let mut peer = SoftCpu::new(mem.extents()).unwrap();
-    let (_, trigger) = translate_with_frame(
-        peer.context_mut(),
-        &mut mem,
-        va + 4096,
-        SoftAccessKind::Read,
-    )
-    .unwrap();
-    assert!(!mem.extents().is_code_page(trigger));
-    let mut cpu = cpu;
-    let mut mem = PeerWriteWhilePlanning {
-        inner: mem,
-        peer,
-        trigger,
-        write_va: alias + 4095,
-        bytes: [0xf4], // hlt (#GP at CPL3) replaces the nop
-        fired: false,
-    };
-    cpu.context_mut().rip = va + 4095;
-    // The racing execution may run the bytes it fetched.
-    assert_eq!(cpu.step_block(&mut mem).unwrap(), sys(va + 4096, va + 4098));
-    assert!(mem.fired, "the peer write landed inside planning");
-    assert_eq!(cpu.translation_count(), 1);
-    // Every later entry must see the peer's write.
-    cpu.context_mut().rip = va + 4095;
-    assert_eq!(
-        cpu.step_block(&mut mem).unwrap(),
-        gp(va + 4095),
-        "the block planned before the peer's write was re-entered as current"
-    );
-    assert_eq!(cpu.translation_count(), 2);
+    let mut old = 0;
+    for when in 0.. {
+        let (mut cpu, mut mem, va) = setup_snippet(&[0x90]);
+        mem.map_range(va + 4096, 4096, PagePerms::USER_RX);
+        // `nop` on the first page's last byte, `syscall` on the second page.
+        mem.write_direct(va + 4095, &[0x90, 0x0f, 0x05]);
+        let alias = 0x5000_0000;
+        mem.map_alias(alias, mem.frame_for_va(va).unwrap(), PagePerms::USER_RW);
+        let peer = SoftCpu::new(mem.extents()).unwrap();
+        let mut mem = PeerWriteWhilePlanning {
+            inner: mem.into(),
+            peer: peer.into(),
+            at: alias + 4095,
+            byte: 0xf4, // hlt (#GP at CPL3) replaces the nop
+            left: Some(when).into(),
+        };
+        let mut enter = |mem: &mut PeerWriteWhilePlanning| {
+            cpu.context_mut().rip = va + 4095;
+            loop {
+                match cpu.step_block(mem).unwrap() {
+                    // The first time, the block ends with its page, because the CPU has waited.
+                    SoftCpuExit::Continue { next_rip } => assert_eq!(next_rip, va + 4096),
+                    exit => break exit,
+                }
+            }
+        };
+        let first = enter(&mut mem);
+        if mem.left.get().is_some() {
+            assert!(when > 4 && old > 0, "the peer never wrote in the middle");
+            return;
+        }
+        if first == sys(va + 4096, va + 4098) {
+            old += 1;
+        } else {
+            assert_eq!(first, gp(va + 4095), "{when}");
+        }
+        assert_eq!(
+            enter(&mut mem),
+            gp(va + 4095),
+            "{when}: it kept the old byte"
+        );
+    }
 }
 
 #[test]
@@ -5820,7 +5797,8 @@ fn hot_set_over_128_blocks_translates_once_per_key() {
             ));
         }
         assert_eq!(cpu.context().rip, va);
-        at_most(&cpu, count as u64, count as u64);
+        // One walk for each block, and one more for each page when it becomes code.
+        at_most(&cpu, count as u64, (count + count.div_ceil(256)) as u64);
         assert_eq!(cpu.translation_count(), count as u64, "{count} hot blocks");
         assert_eq!(cpu.emission_count(), count as u64);
     }
@@ -5872,10 +5850,9 @@ fn typed_host_write_invalidates_cached_code_and_rejects_wrong_owner() {
     cpu.step_block(&mut mem).unwrap();
     let frame = mem.frame_for_va(va).unwrap();
     let other = OwnerGeneration::FIRST.checked_next().unwrap();
-    assert!(mem.write_host_bytes(frame, other, &[0x0f, 0x05]).is_err());
+    assert!(carrick_soft::write_host_bytes(&mut mem, frame, other, &[0x0f, 0x05]).is_err());
     assert_eq!(mem.read_direct(va, 2).unwrap(), [0xeb, 0xfe]);
-    mem.write_host_bytes(frame, TestSoftMmuMemory::GEN, &[0x0f, 0x05])
-        .unwrap();
+    carrick_soft::write_host_bytes(&mut mem, frame, TestSoftMmuMemory::GEN, &[0x0f, 0x05]).unwrap();
     assert_eq!(cpu.step_block(&mut mem).unwrap(), sys(va, va + 2));
     assert_eq!(cpu.translation_count(), 2);
 }
@@ -5955,16 +5932,16 @@ fn typed_host_write_preflights_the_entire_physical_span() {
     let (mut cpu, mut mem, va) = setup_snippet(&[]);
     let frame = FrameGpa::new(TestSoftMmuMemory::POOL_BYTES - SOFT_TLB_PAGE_SIZE);
     mem.map_alias(va, frame, PagePerms::USER_RX);
-    mem.write_host_bytes(frame, TestSoftMmuMemory::GEN, &[0xeb, 0xfe])
-        .unwrap();
+    carrick_soft::write_host_bytes(&mut mem, frame, TestSoftMmuMemory::GEN, &[0xeb, 0xfe]).unwrap();
     cpu.step_block(&mut mem).unwrap();
     // The first byte is valid but the second falls outside the inventory.
     // Neither bytes nor the first frame's generation may change on refusal.
     let (_, authenticated) =
         translate_with_frame(cpu.context_mut(), &mut mem, va, SoftAccessKind::Execute).unwrap();
-    let generation = mem.code_generation(authenticated);
+    let version = mem.extents().code().version(authenticated);
     assert!(
-        mem.write_host_bytes(
+        carrick_soft::write_host_bytes(
+            &mut mem,
             FrameGpa::new(TestSoftMmuMemory::POOL_BYTES - 1),
             TestSoftMmuMemory::GEN,
             &[0xcc, 0xcc]
@@ -5972,7 +5949,7 @@ fn typed_host_write_preflights_the_entire_physical_span() {
         .is_err()
     );
     assert_eq!(mem.read_direct(va + 4095, 1).unwrap(), [0]);
-    assert_eq!(mem.code_generation(authenticated), generation);
+    assert_eq!(mem.extents().code().version(authenticated), version);
     assert_eq!(
         cpu.step_block(&mut mem).unwrap(),
         SoftCpuExit::Continue { next_rip: va }
@@ -5988,7 +5965,7 @@ fn typed_host_write_preflights_the_entire_physical_span() {
         SoftAccessKind::Read,
     )
     .unwrap();
-    assert_eq!(cpu.code_walk_count(), 2); // cold plan + explicit execute walk above
+    assert_eq!(cpu.code_walk_count(), 3); // two for the cold plan + explicit execute walk above
 }
 
 #[test]

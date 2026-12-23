@@ -124,6 +124,7 @@ impl SoftMemoryFault {
 }
 
 use crate::context::{HostAccess, SoftCpuContext};
+use crate::span::{Place, Span};
 
 /// Admit `ctx` for a host-side access through `mem`, failing closed (a
 /// fault with no TLB use) when the CPU is not seated in `mem`'s inventory
@@ -135,14 +136,6 @@ fn admit<'c, M: SoftMmuMemory>(
 ) -> Result<HostAccess<'c>, SoftPageFault> {
     mem.with_extents(|extents| ctx.admit_host_access(extents))
         .map_err(|_| SoftPageFault::new(va, 0))
-}
-
-/// Resolved target of a guest virtual address translation (either host-backed RAM or the local
-/// xAPIC MMIO page at `IA32_APIC_BASE[35:12]`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TranslatedTarget {
-    Ram(*mut u8),
-    LapicMmio { offset: u16 },
 }
 
 fn is_lapic_mmio_gpa(ctx: &SoftCpuContext, gpa: u64, kind: SoftAccessKind) -> Option<u16> {
@@ -220,92 +213,63 @@ fn walk_with_frame_mode<M: SoftMmuMemory>(
         Err(SoftTranslationError::CpuException(SoftCpuException::PageFault(info))) => {
             Err(SoftPageFault::from_info(info))
         }
-        Ok(WalkOutcome::Mmio { .. }) | Err(_) => {
-            let mut bits = if mode.cpl == Cpl::Ring3 {
-                PF_ERR_USER
-            } else {
-                0
-            };
-            if kind == SoftAccessKind::Write {
-                bits |= PF_ERR_WRITE;
-            } else if kind == SoftAccessKind::Execute {
-                bits |= PF_ERR_INSTR;
-            }
-            Err(SoftPageFault::new(va, bits))
-        }
+        Ok(WalkOutcome::Mmio { .. }) | Err(_) => Err(nothing_there(va, kind, mode)),
     }
 }
 
-fn walk_target_mode<M: SoftMmuMemory>(
-    access: &mut HostAccess<'_>,
+/// Nothing that the guest may use is there.
+fn nothing_there(va: u64, kind: SoftAccessKind, mode: CpuAccessMode) -> SoftPageFault {
+    let user = if mode.cpl == Cpl::Ring3 {
+        PF_ERR_USER
+    } else {
+        0
+    };
+    let access = match kind {
+        SoftAccessKind::Read => 0,
+        SoftAccessKind::Write => PF_ERR_WRITE,
+        SoftAccessKind::Execute => PF_ERR_INSTR,
+    };
+    SoftPageFault::new(va, user | access)
+}
+
+/// Looks `va` up for one access, in the CPU's own translations first. The CPU must be in, and what this finds is
+/// right until it goes out.
+#[inline]
+pub(crate) fn find_place<M: SoftMmuMemory>(
+    ctx: &mut SoftCpuContext,
     mem: &mut M,
     va: u64,
     kind: SoftAccessKind,
     mode: CpuAccessMode,
-) -> Result<(TranslatedTarget, Option<carrick_soft::AuthenticatedGpa>), SoftPageFault> {
-    let ctx = access.context_mut();
+) -> Result<Place, SoftPageFault> {
+    debug_assert!(
+        ctx.seat.is_running(),
+        "it looks something up while it's out"
+    );
+    // A page of code is never among the writable ones.
+    if let Some(at) = ctx.tlb.probe(GuestVa::new(va), 1, kind, mode) {
+        return Ok(Place::Ram(at as *mut u8, None));
+    }
     let root = ctx.root_gpa().ok_or(SoftPageFault::new(va, 0))?;
+    let apic = |ctx: &SoftCpuContext, gpa| {
+        (is_lapic_mmio_gpa(ctx, gpa, kind).map(Place::Apic)).ok_or(nothing_there(va, kind, mode))
+    };
     match ctx
         .walker
-        .walk_and_fill_deferred(mem, &mut ctx.tlb, root, GuestVa::new(va), kind, mode)
+        .walk_and_fill(mem, &mut ctx.tlb, root, GuestVa::new(va), kind, mode)
     {
-        Ok(WalkOutcome::Ram(resolved)) => {
-            let code_frame = (kind == SoftAccessKind::Write
-                && mem.is_code_page(resolved.frame_gpa))
-            .then_some(resolved.frame_gpa);
-            Ok((
-                TranslatedTarget::Ram(resolved.host_addr as *mut u8),
-                code_frame,
-            ))
+        Ok(WalkOutcome::Ram(found)) => {
+            let code = (kind == SoftAccessKind::Write && found.is_code).then_some(found.frame_gpa);
+            Ok(Place::Ram(found.host_addr as *mut u8, code))
         }
-        Ok(WalkOutcome::Mmio { gpa, .. }) => {
-            if let Some(offset) = is_lapic_mmio_gpa(ctx, gpa, kind) {
-                return Ok((TranslatedTarget::LapicMmio { offset }, None));
-            }
-            let mut bits = if mode.cpl == Cpl::Ring3 {
-                PF_ERR_USER
-            } else {
-                0
-            };
-            if kind == SoftAccessKind::Write {
-                bits |= PF_ERR_WRITE;
-            } else if kind == SoftAccessKind::Execute {
-                bits |= PF_ERR_INSTR;
-            }
-            Err(SoftPageFault::new(va, bits))
-        }
+        Ok(WalkOutcome::Mmio { gpa, .. }) => apic(ctx, gpa),
         Err(SoftTranslationError::UnauthenticatedExtent { leaf, .. }) => {
-            if let Some(offset) = is_lapic_mmio_gpa(ctx, leaf.output.raw(), kind) {
-                return Ok((TranslatedTarget::LapicMmio { offset }, None));
-            }
-            let mut bits = if mode.cpl == Cpl::Ring3 {
-                PF_ERR_USER
-            } else {
-                0
-            };
-            if kind == SoftAccessKind::Write {
-                bits |= PF_ERR_WRITE;
-            } else if kind == SoftAccessKind::Execute {
-                bits |= PF_ERR_INSTR;
-            }
-            Err(SoftPageFault::new(va, bits))
+            apic(ctx, leaf.output.raw())
         }
         Err(SoftTranslationError::CpuException(SoftCpuException::PageFault(info))) => {
             Err(SoftPageFault::from_info(info))
         }
-        Err(_) => {
-            let mut bits = if mode.cpl == Cpl::Ring3 {
-                PF_ERR_USER
-            } else {
-                0
-            };
-            if kind == SoftAccessKind::Write {
-                bits |= PF_ERR_WRITE;
-            } else if kind == SoftAccessKind::Execute {
-                bits |= PF_ERR_INSTR;
-            }
-            Err(SoftPageFault::new(va, bits))
-        }
+        Err(_) => Err(nothing_there(va, kind, mode)),
     }
 }
 
@@ -325,26 +289,6 @@ pub fn translate_va<M: SoftMmuMemory>(
     probe_or_walk_mode(&mut access, mem, va, kind, mode)
 }
 
-pub(crate) fn translate_target_va<M: SoftMmuMemory>(
-    ctx: &mut SoftCpuContext,
-    mem: &mut M,
-    va: u64,
-    kind: SoftAccessKind,
-) -> Result<TranslatedTarget, SoftPageFault> {
-    translate_target_va_with_code_frame(ctx, mem, va, kind).map(|(target, _)| target)
-}
-
-pub(crate) fn translate_target_va_with_code_frame<M: SoftMmuMemory>(
-    ctx: &mut SoftCpuContext,
-    mem: &mut M,
-    va: u64,
-    kind: SoftAccessKind,
-) -> Result<(TranslatedTarget, Option<carrick_soft::AuthenticatedGpa>), SoftPageFault> {
-    let mut access = admit(ctx, mem, va)?;
-    let mode = access.access_mode();
-    probe_or_walk_target_mode_with_code_frame(&mut access, mem, va, kind, mode)
-}
-
 fn probe_or_walk_mode<M: SoftMmuMemory>(
     access: &mut HostAccess<'_>,
     mem: &mut M,
@@ -362,33 +306,6 @@ fn probe_or_walk_mode<M: SoftMmuMemory>(
     walk_with_frame_mode(access, mem, va, kind, mode).map(|(ptr, _, _)| ptr)
 }
 
-fn probe_or_walk_target_mode<M: SoftMmuMemory>(
-    access: &mut HostAccess<'_>,
-    mem: &mut M,
-    va: u64,
-    kind: SoftAccessKind,
-    mode: CpuAccessMode,
-) -> Result<TranslatedTarget, SoftPageFault> {
-    probe_or_walk_target_mode_with_code_frame(access, mem, va, kind, mode).map(|(target, _)| target)
-}
-
-fn probe_or_walk_target_mode_with_code_frame<M: SoftMmuMemory>(
-    access: &mut HostAccess<'_>,
-    mem: &mut M,
-    va: u64,
-    kind: SoftAccessKind,
-    mode: CpuAccessMode,
-) -> Result<(TranslatedTarget, Option<carrick_soft::AuthenticatedGpa>), SoftPageFault> {
-    if let Some(host_addr) = access
-        .context_mut()
-        .tlb
-        .probe(GuestVa::new(va), 1, kind, mode)
-    {
-        return Ok((TranslatedTarget::Ram(host_addr as *mut u8), None));
-    }
-    walk_target_mode(access, mem, va, kind, mode)
-}
-
 /// Read `dst.len()` bytes starting at guest `va`, pre-validating all spanned pages.
 pub fn read_guest_bytes<M: SoftMmuMemory>(
     ctx: &mut SoftCpuContext,
@@ -398,26 +315,9 @@ pub fn read_guest_bytes<M: SoftMmuMemory>(
     kind: SoftAccessKind,
 ) -> Result<(), SoftMemoryFault> {
     let mode = ctx.access_mode();
-    walk_span_mode(
-        ctx,
-        mem,
-        va,
-        dst.len(),
-        kind,
-        mode,
-        |ctx, off, target, chunk| {
-            match target {
-                TranslatedTarget::Ram(ptr) => {
-                    // SAFETY: `ptr` has at least `chunk` valid bytes within its 4 KiB page.
-                    unsafe { std::ptr::copy_nonoverlapping(ptr, dst[off..].as_mut_ptr(), chunk) };
-                }
-                TranslatedTarget::LapicMmio { offset } => {
-                    let bytes = ctx.lapic_mmio_read(offset, chunk);
-                    dst[off..off + chunk].copy_from_slice(&bytes[..chunk]);
-                }
-            }
-        },
-    )
+    access_mode(ctx, mem, va, dst.len(), kind, mode, |span, part| {
+        span.load(&mut dst[part]);
+    })
 }
 
 /// Write `src` to guest `va`, pre-validating all spanned pages before writing any byte.
@@ -428,26 +328,7 @@ pub fn write_guest_bytes<M: SoftMmuMemory>(
     src: &[u8],
 ) -> Result<(), SoftMemoryFault> {
     let mode = ctx.access_mode();
-    let w = SoftAccessKind::Write;
-    walk_span_mode(
-        ctx,
-        mem,
-        va,
-        src.len(),
-        w,
-        mode,
-        |ctx, off, target, chunk| {
-            match target {
-                TranslatedTarget::Ram(ptr) => {
-                    // SAFETY: `ptr` has at least `chunk` writable bytes within its 4 KiB page.
-                    unsafe { std::ptr::copy_nonoverlapping(src[off..].as_ptr(), ptr, chunk) };
-                }
-                TranslatedTarget::LapicMmio { offset } => {
-                    ctx.lapic_mmio_write(offset, &src[off..off + chunk]);
-                }
-            }
-        },
-    )
+    write_mode(ctx, mem, va, src, mode)
 }
 
 /// Read `dst.len()` bytes using implicit supervisor system-table access rights
@@ -459,24 +340,10 @@ pub fn read_system_bytes<M: SoftMmuMemory>(
     dst: &mut [u8],
 ) -> Result<(), SoftMemoryFault> {
     let mode = ctx.system_access_mode();
-    walk_span_mode(
-        ctx,
-        mem,
-        va,
-        dst.len(),
-        SoftAccessKind::Read,
-        mode,
-        |ctx, off, target, chunk| match target {
-            TranslatedTarget::Ram(ptr) => {
-                // SAFETY: `ptr` has at least `chunk` valid bytes within its 4 KiB page.
-                unsafe { std::ptr::copy_nonoverlapping(ptr, dst[off..].as_mut_ptr(), chunk) };
-            }
-            TranslatedTarget::LapicMmio { offset } => {
-                let bytes = ctx.lapic_mmio_read(offset, chunk);
-                dst[off..off + chunk].copy_from_slice(&bytes[..chunk]);
-            }
-        },
-    )
+    let kind = SoftAccessKind::Read;
+    access_mode(ctx, mem, va, dst.len(), kind, mode, |span, part| {
+        span.load(&mut dst[part]);
+    })
 }
 
 /// Write `src` using implicit supervisor system-table access rights (`Cpl::Ring0`, `AC=false`).
@@ -487,23 +354,7 @@ pub fn write_system_bytes<M: SoftMmuMemory>(
     src: &[u8],
 ) -> Result<(), SoftMemoryFault> {
     let mode = ctx.system_access_mode();
-    walk_span_mode(
-        ctx,
-        mem,
-        va,
-        src.len(),
-        SoftAccessKind::Write,
-        mode,
-        |ctx, off, target, chunk| match target {
-            TranslatedTarget::Ram(ptr) => {
-                // SAFETY: `ptr` has at least `chunk` writable bytes within its 4 KiB page.
-                unsafe { std::ptr::copy_nonoverlapping(src[off..].as_ptr(), ptr, chunk) };
-            }
-            TranslatedTarget::LapicMmio { offset } => {
-                ctx.lapic_mmio_write(offset, &src[off..off + chunk]);
-            }
-        },
-    )
+    write_mode(ctx, mem, va, src, mode)
 }
 
 /// Pre-validate an implicit supervisor system-table write of `len` bytes without modifying memory.
@@ -514,15 +365,7 @@ pub(crate) fn check_system_write<M: SoftMmuMemory>(
     len: usize,
 ) -> Result<(), SoftMemoryFault> {
     let mode = ctx.system_access_mode();
-    walk_span_mode(
-        ctx,
-        mem,
-        va,
-        len,
-        SoftAccessKind::Write,
-        mode,
-        |_, _, _, _| {},
-    )
+    access_mode(ctx, mem, va, len, SoftAccessKind::Write, mode, |_, _| {})
 }
 
 /// Write an IA-32e IDT exception/interrupt stack frame at `va` using `target_cpl`'s paging rights
@@ -536,78 +379,61 @@ pub(crate) fn write_idt_stack_frame<M: SoftMmuMemory>(
     src: &[u8],
 ) -> Result<(), SoftMemoryFault> {
     let mode = ctx.stack_push_access_mode(target_cpl);
-    walk_span_mode(
-        ctx,
-        mem,
-        va,
-        src.len(),
-        SoftAccessKind::Write,
-        mode,
-        |ctx, off, target, chunk| match target {
-            TranslatedTarget::Ram(ptr) => {
-                // SAFETY: `ptr` has at least `chunk` writable bytes within its 4 KiB page.
-                unsafe { std::ptr::copy_nonoverlapping(src[off..].as_ptr(), ptr, chunk) };
-            }
-            TranslatedTarget::LapicMmio { offset } => {
-                ctx.lapic_mmio_write(offset, &src[off..off + chunk]);
-            }
-        },
-    )
+    write_mode(ctx, mem, va, src, mode)
 }
 
-/// Validate then copy a span. One admission covers both passes and every
-/// copy, so no pointer outlives the CPU's admission.
-fn walk_span_mode<M: SoftMmuMemory>(
+fn write_mode<M: SoftMmuMemory>(
+    ctx: &mut SoftCpuContext,
+    mem: &mut M,
+    va: u64,
+    src: &[u8],
+    mode: CpuAccessMode,
+) -> Result<(), SoftMemoryFault> {
+    let kind = SoftAccessKind::Write;
+    access_mode(ctx, mem, va, src.len(), kind, mode, |span, part| {
+        span.store(&src[part]);
+    })
+}
+
+/// Looks up all of it, and then does `each` part. An instruction has one part. Only the embedder copies more than a
+/// page.
+fn access_mode<M: SoftMmuMemory>(
     ctx: &mut SoftCpuContext,
     mem: &mut M,
     va: u64,
     len: usize,
     kind: SoftAccessKind,
     mode: CpuAccessMode,
-    mut commit: impl FnMut(&mut SoftCpuContext, usize, TranslatedTarget, usize),
+    mut each: impl FnMut(Span<'_>, core::ops::Range<usize>),
 ) -> Result<(), SoftMemoryFault> {
     if len == 0 {
         return Ok(());
     }
     let mut access = admit(ctx, mem, va)?;
-    for pass in [false, true] {
-        let (mut cur, mut off) = (va, 0usize);
+    let ctx = access.context_mut();
+    let mut part = |ctx: &mut SoftCpuContext, off: usize, n: usize, commit: bool| {
+        let va = va.wrapping_add(off as u64);
+        let span = Span::find(ctx, va, n, |ctx, va| find_place(ctx, mem, va, kind, mode))?;
+        // No register of the interrupt controller is that wide.
+        if len > 8 && span.has_apic() {
+            return Err(SoftMemoryFault::GeneralProtection);
+        }
+        if commit {
+            each(span, off..off + n);
+        }
+        Ok(())
+    };
+    let page = SOFT_TLB_PAGE_SIZE as usize;
+    if len <= page {
+        return part(ctx, 0, len, true);
+    }
+    for commit in [false, true] {
+        let mut off = 0;
         while off < len {
-            let chunk =
-                (len - off).min((SOFT_TLB_PAGE_SIZE - (cur & SOFT_TLB_OFFSET_MASK)) as usize);
-            let code_frame = if pass
-                && kind == SoftAccessKind::Write
-                && access
-                    .context_mut()
-                    .tlb
-                    .probe(GuestVa::new(cur), 1, SoftAccessKind::Write, mode)
-                    .is_none()
-            {
-                walk_with_frame_mode(&mut access, mem, cur, kind, mode)
-                    .ok()
-                    .map(|(_, frame, _)| frame)
-            } else {
-                None
-            };
-            let target = probe_or_walk_target_mode(&mut access, mem, cur, kind, mode)?;
-            // Validate the complete operand before any copy or device side effect.
-            // A page boundary must not split an unsupported wide operand into valid chunks.
-            if matches!(target, TranslatedTarget::LapicMmio { .. }) && len > 8 {
-                return Err(SoftMemoryFault::GeneralProtection);
-            }
-            if pass {
-                commit(access.context_mut(), off, target, chunk);
-                if let Some(frame) = code_frame
-                    && matches!(target, TranslatedTarget::Ram(_))
-                    && mem.is_code_page(frame)
-                {
-                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-                    let _ =
-                        mem.with_extents_mut(|extents| extents.on_code_page_write(frame, &mut []));
-                }
-            }
-            cur = cur.wrapping_add(chunk as u64);
-            off += chunk;
+            let left = page - (va.wrapping_add(off as u64) & SOFT_TLB_OFFSET_MASK) as usize;
+            let n = left.min(len - off);
+            part(ctx, off, n, commit)?;
+            off += n;
         }
     }
     Ok(())
@@ -628,14 +454,8 @@ pub(crate) fn check_guest_alignment<M: SoftMmuMemory>(
     let Err(exc) = ctx.check_alignment(va, alignment, rip) else {
         return Ok(());
     };
-    let mut offset = 0;
-    while offset < len {
-        let current = va.wrapping_add(offset as u64);
-        translate_target_va(ctx, mem, current, kind)
-            .map_err(|pf| crate::context::X86Exception::page_fault(rip, pf.error_code, pf.cr2))?;
-        offset +=
-            (len - offset).min((SOFT_TLB_PAGE_SIZE - (current & SOFT_TLB_OFFSET_MASK)) as usize);
-    }
+    let mode = ctx.access_mode();
+    access_mode(ctx, mem, va, len, kind, mode, |_, _| {}).map_err(|fault| fault.exception(rip))?;
     Err(exc)
 }
 

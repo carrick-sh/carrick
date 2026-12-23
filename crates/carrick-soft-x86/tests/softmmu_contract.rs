@@ -3,23 +3,24 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #![expect(
     clippy::disallowed_methods,
-    clippy::wildcard_enum_match_arm,
     reason = "imported from main at 0dca8939e7: 1.7c"
 )]
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 
 use carrick_soft::{
-    Access, Cpl, CpuAccessMode, DescriptorRefusal, ExtentEditError, ExtentRecord, ExtentTable,
-    FrameGpa, GuestVa, LAPIC_MMIO_BASE_GPA, LAPIC_MMIO_SIZE_BYTES, LinearPlacement,
-    LiveDescriptorWords, MmioHole, MmioHoles, OwnerGeneration, PAGE_OFFSET_MASK_4K, PAGE_SIZE_4K,
-    PlacementError, PlacementSegment, Retirement, RootGpa, SOFT_TLB_ENTRIES, SoftMmuMemory,
-    SoftTlb, SoftTlbEntry, SoftTlbPlane, TLB_TAG_AC_BIT, TLB_TAG_CPL3_BIT, TLB_TAG_NXE_OFF_BIT,
-    TLB_TAG_SMAP_OFF_BIT, TLB_TAG_SMEP_OFF_BIT, TLB_TAG_WP_OFF_BIT, X86HostPage4K,
+    Access, AuthenticatedDescriptorWords, Cpl, CpuAccessMode, DescriptorRefusal, ExtentEditError,
+    ExtentRecord, ExtentTable, FrameGpa, GuestVa, LAPIC_MMIO_BASE_GPA, LAPIC_MMIO_SIZE_BYTES,
+    LinearPlacement, LiveDescriptorWords, MmioHole, MmioHoles, OwnerGeneration,
+    PAGE_OFFSET_MASK_4K, PAGE_SIZE_4K, PlacementError, PlacementSegment, Retirement, RootGpa,
+    SOFT_TLB_ENTRIES, SoftMmuMemory, SoftTlb, SoftTlbEntry, SoftTlbPlane, TLB_TAG_AC_BIT,
+    TLB_TAG_CPL3_BIT, TLB_TAG_NXE_OFF_BIT, TLB_TAG_SMAP_OFF_BIT, TLB_TAG_SMEP_OFF_BIT,
+    TLB_TAG_WP_OFF_BIT, X86HostPage4K, code::Open,
 };
 use carrick_soft_x86::tables::{
-    ACCESSED, AccessOutcome, DIRTY, HUGE, HardwareWalkConfig, MAX_AD_CAS_RETRIES, NX, PRESENT,
+    ACCESSED, AccessOutcome, DIRTY, HUGE, HardwareFaultClass, HardwareWalkConfig, NX, PRESENT,
     PageFaultClass, PageFaultErrorCode, PageFaultInfo, ResolvedAccess, ResolvedSpan,
     SoftCpuException, SoftTranslationError, SoftWalker, USER, WRITE, WalkOutcome,
     translate_leaf_hardware,
@@ -106,7 +107,6 @@ struct VecGuestMemory {
     aligned_word_offset: usize,
     placement: LinearPlacement,
     extents: ExtentTable,
-    descriptor_loads: Arc<AtomicU64>,
 }
 
 /// Copies share the backing; each gets an independent record copy in its
@@ -118,7 +118,6 @@ impl Clone for VecGuestMemory {
             aligned_word_offset: self.aligned_word_offset,
             placement: self.placement.clone(),
             extents: self.extents.try_clone().expect("no retirement pending"),
-            descriptor_loads: Arc::clone(&self.descriptor_loads),
         }
     }
 }
@@ -149,7 +148,6 @@ impl VecGuestMemory {
             aligned_word_offset,
             placement,
             extents: ExtentTable::new(),
-            descriptor_loads: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -169,12 +167,6 @@ impl VecGuestMemory {
 
     fn host_of(&self, raw_gpa: u64) -> usize {
         self.placement.base_host_addr() + usize::try_from(raw_gpa).unwrap()
-    }
-    fn loads(&self) -> u64 {
-        self.descriptor_loads.load(Ordering::Relaxed)
-    }
-    fn reset_loads(&self) {
-        self.descriptor_loads.store(0, Ordering::Relaxed);
     }
     fn set(&self, table_gpa: u64, i: usize, word: u64) {
         let word_idx = usize::try_from(table_gpa / 8).unwrap() + i;
@@ -233,8 +225,8 @@ unsafe impl SoftMmuMemory for VecGuestMemory {
     fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
         f(&mut self.extents)
     }
-    fn on_descriptor_load(&self) {
-        self.descriptor_loads.fetch_add(1, Ordering::Relaxed);
+    fn is_seat_member(&self, seat: &carrick_soft::SoftVcpuSeat) -> bool {
+        self.extents.is_member(seat)
     }
 }
 
@@ -843,94 +835,44 @@ fn fault_classes_non_canonical_gp_ss_mmio_non_fault_and_descriptor_load()
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum CasFaultKind {
-    ClearPresentOnce,
-    ToggleIgnoredBit { max_toggles: u64 },
-    FlipOutputAddressAlways,
+/// The guest's tables, and somebody who changes the entry at `at` just before the walk's compare-and-swap.
+struct RacingWords<'m> {
+    mem: &'m VecGuestMemory,
+    at: u64,
+    change: fn(u64) -> u64,
+    /// How often they are first.
+    races: Cell<u64>,
+    loads: Cell<u64>,
 }
-
-struct CasFaultMemory {
-    inner: VecGuestMemory,
-    target_pa: u64,
-    kind: CasFaultKind,
-    cas_attempts: AtomicU64,
+impl RacingWords<'_> {
+    fn slot(pa: u64) -> (u64, usize) {
+        (pa & !0xfff, ((pa & 0xfff) / 8) as usize)
+    }
 }
-
-// SAFETY: Delegates placement and extents to the owned VecGuestMemory; the
-// fault hook modifies live descriptor words only through AtomicU64.
-unsafe impl SoftMmuMemory for CasFaultMemory {
-    fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R {
-        self.inner.with_placement(f)
+impl LiveDescriptorWords for RacingWords<'_> {
+    fn load(&self, pa: u64) -> Result<u64, DescriptorRefusal> {
+        self.loads.update(|n| n + 1);
+        let (table, i) = Self::slot(pa);
+        Ok(self.mem.get(table, i))
     }
-    fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R {
-        self.inner.with_extents(f)
-    }
-    fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
-        self.inner.with_extents_mut(f)
-    }
-    fn on_descriptor_load(&self) {
-        self.inner.on_descriptor_load();
-    }
-    fn before_descriptor_cas(&self, pa: u64, slot: &AtomicU64, current: u64, _new: u64) {
-        if pa != self.target_pa {
-            return;
+    fn compare_exchange(&self, pa: u64, current: u64, new: u64) -> Result<bool, DescriptorRefusal> {
+        let (table, i) = Self::slot(pa);
+        if pa == self.at && self.races.get() != 0 {
+            self.races.update(|n| n - 1);
+            self.mem
+                .set(table, i, (self.change)(self.mem.get(table, i)));
         }
-        let attempt = self.cas_attempts.fetch_add(1, Ordering::Relaxed);
-        match self.kind {
-            CasFaultKind::ClearPresentOnce if attempt == 0 => {
-                slot.store(0, Ordering::Release);
-            }
-            CasFaultKind::ToggleIgnoredBit { max_toggles } if attempt < max_toggles => {
-                slot.store(current ^ (1u64 << 52), Ordering::Release);
-            }
-            CasFaultKind::FlipOutputAddressAlways => {
-                slot.store(current ^ PAGE_SIZE_4K, Ordering::Release);
-            }
-            _ => {}
+        let same = self.mem.get(table, i) == current;
+        if same {
+            self.mem.set(table, i, new);
         }
+        Ok(same)
     }
 }
 
-#[derive(Clone)]
-struct ConcurrentImmaterialWriterMemory {
-    inner: VecGuestMemory,
-    target_pa: u64,
-    cas_attempts: Arc<AtomicU64>,
-    step_req: Arc<AtomicU64>,
-    step_ack: Arc<AtomicU64>,
-    lockstep_limit: u64,
-}
-
-// SAFETY: Retains the inner Arc-backed placement and extents; the peer writer
-// uses AtomicU64 operations on the same live descriptor backing.
-unsafe impl SoftMmuMemory for ConcurrentImmaterialWriterMemory {
-    fn with_placement<R>(&self, f: impl FnOnce(&LinearPlacement) -> R) -> R {
-        self.inner.with_placement(f)
-    }
-    fn with_extents<R>(&self, f: impl FnOnce(&ExtentTable) -> R) -> R {
-        self.inner.with_extents(f)
-    }
-    fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
-        self.inner.with_extents_mut(f)
-    }
-    fn before_descriptor_cas(&self, pa: u64, _slot: &AtomicU64, _current: u64, _new: u64) {
-        if pa != self.target_pa {
-            return;
-        }
-        let n = self.cas_attempts.fetch_add(1, Ordering::AcqRel) + 1;
-        if n <= self.lockstep_limit {
-            self.step_req.store(n, Ordering::Release);
-            while self.step_ack.load(Ordering::Acquire) < n {
-                std::hint::spin_loop();
-            }
-        }
-    }
-}
-
-/// Review item 7, Round 3 item 3, Round 4 F4 & Round 5: Hardware `A`/`D` updates via CAS, same-word retry
-/// under benign contention, walk restart on `P`-clear, and bounded termination under an adversarial
-/// concurrent writer flipping only software-available bits `9..=11`.
+/// The walk sets the accessed and dirty bits as the CPU does, whatever others do to the entry meanwhile.
+///
+/// It had a limit: after 64 failures, the guest got a page fault that never happened. The CPU just goes on.
 #[test]
 fn hardware_accessed_and_dirty_bits_updated_via_cas() -> Result<(), PlacementError> {
     let mut rig = Rig::new()?;
@@ -966,132 +908,56 @@ fn hardware_accessed_and_dirty_bits_updated_via_cas() -> Result<(), PlacementErr
     let pt_idx = idx(va_race, 3);
     let race_pte_pa = PT_A_GPA + (pt_idx as u64) * 8;
     rig.mem.set(PT_A_GPA, pt_idx, fresh_leaf);
-    let toggles = 5u64;
-    let mut peer_mem = CasFaultMemory {
-        inner: rig.mem.clone(),
-        target_pa: race_pte_pa,
-        kind: CasFaultKind::ToggleIgnoredBit {
-            max_toggles: toggles,
-        },
-        cas_attempts: AtomicU64::new(0),
+    let walk = |mem: &VecGuestMemory, races, change| {
+        let words = RacingWords {
+            mem,
+            at: race_pte_pa,
+            change,
+            races: Cell::new(races),
+            loads: Cell::new(0),
+        };
+        let config = HardwareWalkConfig::new();
+        let read = Access::Read;
+        let leaf = translate_leaf_hardware(&words, rig.root, va_race, read, true, &config);
+        assert_eq!(words.races.get(), 0);
+        (leaf, words.loads.get())
     };
-    peer_mem.inner.reset_loads();
-    let WalkOutcome::Ram(peer_ram) = rig
-        .walk_mem(&mut peer_mem, va_race, Access::Read, mode)
-        .unwrap()
-    else {
-        panic!("expected Ram");
-    };
-    assert_eq!(peer_mem.cas_attempts.load(Ordering::Relaxed), toggles + 1);
-    assert_eq!(peer_mem.inner.loads(), 4 + toggles);
-    assert_eq!(rig.walker.stats().ad_cas_retries_exhausted, 0);
-    assert_eq!(
-        peer_ram.leaf.descriptor & (ACCESSED | (1u64 << 52)),
-        ACCESSED | (1u64 << 52)
-    );
-
+    // A bit that the walk doesn't look at. It reads this entry again, but not the tables above it.
+    for races in [5, 1000] {
+        rig.mem.set(PT_A_GPA, pt_idx, fresh_leaf);
+        let (leaf, loads) = walk(&rig.mem, races, |entry| entry ^ (1 << 52));
+        let bits = fresh_leaf | ACCESSED | (races % 2) << 52;
+        assert_eq!(leaf.unwrap().descriptor, bits);
+        assert_eq!(rig.mem.get(PT_A_GPA, pt_idx), bits);
+        assert_eq!(loads, 4 + races);
+    }
+    // The page moves each time, so the walk begins again each time.
     rig.mem.set(PT_A_GPA, pt_idx, fresh_leaf);
-    let mut p_clear_mem = CasFaultMemory {
-        inner: rig.mem.clone(),
-        target_pa: race_pte_pa,
-        kind: CasFaultKind::ClearPresentOnce,
-        cas_attempts: AtomicU64::new(0),
-    };
-    let p_err = rig
-        .walk_mem(&mut p_clear_mem, va_race, Access::Read, mode)
-        .unwrap_err();
-    assert_eq!(p_clear_mem.cas_attempts.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        p_err.as_page_fault().unwrap().class,
-        PageFaultClass::NotPresent
-    );
-
+    let (leaf, loads) = walk(&rig.mem, 1000, |entry| entry ^ PAGE_SIZE_4K);
+    assert_eq!(leaf.unwrap().descriptor, fresh_leaf | ACCESSED);
+    assert_eq!(loads, 4 + 1000 * 5);
+    // The page is gone.
     rig.mem.set(PT_A_GPA, pt_idx, fresh_leaf);
-    let mut cap_mem = CasFaultMemory {
-        inner: rig.mem.clone(),
-        target_pa: race_pte_pa,
-        kind: CasFaultKind::FlipOutputAddressAlways,
-        cas_attempts: AtomicU64::new(0),
-    };
-    let cap_err = rig
-        .walk_mem(&mut cap_mem, va_race, Access::Read, mode)
-        .unwrap_err();
-    let expected_cap = SoftTranslationError::AdCasRetryExhausted {
-        va: va_race,
-        retries: MAX_AD_CAS_RETRIES,
-    };
-    assert_eq!(cap_err, expected_cap);
-    assert_eq!(rig.walker.stats().ad_cas_retries_exhausted, 1);
-    assert_eq!(
-        cap_mem.cas_attempts.load(Ordering::Relaxed),
-        (MAX_AD_CAS_RETRIES as u64) + 1
-    );
+    let (leaf, _) = walk(&rig.mem, 1, |_| 0);
+    assert_eq!(leaf, Err(HardwareFaultClass::NotPresent));
 
-    rig.mem.set(PT_A_GPA, pt_idx, fresh_leaf);
-    let lockstep_limit = (MAX_AD_CAS_RETRIES as u64) * 4;
-    let mut writer_mem = ConcurrentImmaterialWriterMemory {
-        inner: rig.mem.clone(),
-        target_pa: race_pte_pa,
-        cas_attempts: Arc::new(AtomicU64::new(0)),
-        step_req: Arc::new(AtomicU64::new(0)),
-        step_ack: Arc::new(AtomicU64::new(0)),
-        lockstep_limit,
-    };
-    let stop_writer = AtomicBool::new(false);
+    // And with another thread, which stops only when the walks are done.
+    let stop = AtomicBool::new(false);
     std::thread::scope(|s| {
-        let w_mem = writer_mem.inner.clone();
-        let req = Arc::clone(&writer_mem.step_req);
-        let ack = Arc::clone(&writer_mem.step_ack);
-        let stop = &stop_writer;
-        let writer = s.spawn(move || {
-            let mut handled = 0u64;
+        let peer = rig.mem.clone();
+        let stop = &stop;
+        s.spawn(move || {
             while !stop.load(Ordering::Acquire) {
-                let target = req.load(Ordering::Acquire);
-                if target > handled {
-                    let cur = w_mem.get(PT_A_GPA, pt_idx);
-                    w_mem.set(PT_A_GPA, pt_idx, cur ^ (0b111u64 << 9));
-                    handled = target;
-                    ack.store(handled, Ordering::Release);
-                } else {
-                    std::hint::spin_loop();
-                }
+                let entry = peer.get(PT_A_GPA, pt_idx);
+                peer.set(PT_A_GPA, pt_idx, entry ^ (0b111 << 9));
             }
         });
-        let adv_res = rig.walk_mem(&mut writer_mem, va_race, Access::Read, mode);
-        assert_eq!(adv_res, Err(expected_cap));
-        assert_eq!(
-            writer_mem.cas_attempts.load(Ordering::Acquire),
-            (MAX_AD_CAS_RETRIES as u64) + 1
-        );
-        assert_eq!(rig.walker.stats().ad_cas_retries_exhausted, 2);
-
-        writer_mem.lockstep_limit = 0;
-        let free_mem = writer_mem.inner.clone();
-        let free_stop = &stop_writer;
-        let free_writer = s.spawn(move || {
-            let mut mask = 1u64 << 9;
-            while !free_stop.load(Ordering::Acquire) {
-                let cur = free_mem.get(PT_A_GPA, pt_idx);
-                free_mem.set(PT_A_GPA, pt_idx, (cur & !(0b111u64 << 9)) | mask);
-                mask = if mask == (0b111u64 << 9) {
-                    1u64 << 9
-                } else {
-                    mask + (1u64 << 9)
-                };
-            }
-        });
-        for _ in 0..16 {
-            writer_mem.inner.set(PT_A_GPA, pt_idx, fresh_leaf);
-            writer_mem.cas_attempts.store(0, Ordering::Release);
-            let res = rig.walk_mem(&mut writer_mem, va_race, Access::Read, mode);
-            assert!(matches!(res, Ok(WalkOutcome::Ram(_))) || res == Err(expected_cap));
-            assert!(
-                writer_mem.cas_attempts.load(Ordering::Acquire) <= (MAX_AD_CAS_RETRIES as u64) + 1
-            );
+        for _ in 0..1000 {
+            rig.mem.set(PT_A_GPA, pt_idx, fresh_leaf);
+            let found = rig.walk_ram(va_race, Access::Read, mode);
+            assert_eq!(found.frame_gpa.raw(), F1_GPA);
         }
-        stop_writer.store(true, Ordering::Release);
-        assert!(writer.join().is_ok());
-        assert!(free_writer.join().is_ok());
+        stop.store(true, Ordering::Release);
     });
     Ok(())
 }
@@ -1132,9 +998,12 @@ unsafe impl SoftMmuMemory for DisagreeingRawPaMemory {
     fn with_extents_mut<R>(&mut self, f: impl FnOnce(&mut ExtentTable) -> R) -> R {
         self.inner.with_extents_mut(f)
     }
+    fn is_seat_member(&self, seat: &carrick_soft::SoftVcpuSeat) -> bool {
+        self.inner.is_seat_member(seat)
+    }
 }
 
-/// Review items 8 & 9 + Round 3 items 2 & 4 + Round 4 F2/F3: Frame-keyed `mark_code_page`, unregistered-root refusal,
+/// Review items 8 & 9 + Round 3 items 2 & 4 + Round 4 F2/F3: frames that become code, unregistered-root refusal,
 /// `LinearPlacement`-backed descriptor access vs raw-PA disagreement, and `remove` / `remove_root_generation` TLB shootdowns.
 #[test]
 fn frame_keyed_code_page_alias_invalidation_and_retired_table_frame_refusal()
@@ -1217,30 +1086,41 @@ fn frame_keyed_code_page_alias_invalidation_and_retired_table_frame_refusal()
     let rx_walk = rig.walk_ram(va_rx, Access::Execute, mode);
     assert_eq!(rx_walk.frame_gpa.raw(), F2_GPA);
 
-    let gen1 = rig
-        .mem
-        .mark_code_page(rx_walk.frame_gpa, &mut [&mut rig.tlb, &mut tlb_cpu1]);
-    let evictions = rig.tlb.stats().write_evictions;
-    rig.mem
-        .mark_code_page(rx_walk.frame_gpa, &mut [&mut rig.tlb]);
-    assert_eq!(
-        rig.tlb.stats().write_evictions,
-        evictions,
-        "already marked code does not evict the write plane"
-    );
-    assert_eq!(gen1, 1);
+    // One CPU makes the frame into code. Neither keeps it among its writable pages.
+    let frame = rx_walk.frame_gpa;
+    let mut tlbs = [&mut rig.tlb, &mut tlb_cpu1];
+    // SAFETY: each seat goes with its own translations, until both are dropped below.
+    let mut seats = tlbs.each_mut().map(|tlb| unsafe {
+        let mut seat = rig.mem.extents().register_vcpu_unguarded(tlb).unwrap();
+        seat.block_entry_unguarded(tlb).unwrap();
+        seat
+    });
+    for tlb in &mut tlbs {
+        rig.walker
+            .walk_and_fill(&mut rig.mem, tlb, rig.root, va_rw, Access::Write, mode)
+            .unwrap();
+        assert!(tlb.probe(va_rw, 8, Access::Write, mode).is_some());
+    }
+    assert_eq!(rig.mem.extents().code().open(frame), Open::Becoming(1));
+    let [seat0, seat1] = &mut seats;
+    std::thread::scope(|s| {
+        let [tlb0, tlb1] = &mut tlbs;
+        // SAFETY: as above.
+        s.spawn(|| unsafe { seat0.make_code(tlb0, frame, 1) }.unwrap());
+        // The other CPU goes on, and comes to a new block now and then.
+        while rig.mem.extents().code().open(frame) != Open::Code(1) {
+            // SAFETY: as above.
+            unsafe { seat1.block_entry_unguarded(tlb1) }.unwrap();
+            std::thread::yield_now();
+        }
+    });
+    drop(seats);
     assert_eq!(rig.tlb.probe(va_rw, 8, Access::Write, mode), None);
     assert_eq!(tlb_cpu1.probe(va_rw, 8, Access::Write, mode), None);
 
+    // Whoever stores there through another address hears that it's code, each time.
     let alias_w = rig.walk_ram(va_rw, Access::Write, mode);
-    assert!(alias_w.invalidated_code_page);
-    assert_eq!(
-        (
-            alias_w.code_generation,
-            rig.mem.code_generation(rx_walk.frame_gpa)
-        ),
-        (2, 2)
-    );
+    assert!(alias_w.is_code);
     assert_eq!(rig.tlb.probe(va_rw, 8, Access::Write, mode), None);
     assert!(
         rig.tlb
@@ -1638,27 +1518,30 @@ fn concurrent_pte_writer_snapshot_consistency_and_structural_budgets() -> Result
         let mut rig = Rig::from_mem(b_mem, root);
         let mode = CpuAccessMode::ring3();
 
-        rig.mem.reset_loads();
+        rig.walker.reset_stats();
         rig.mem.extents().reset_extents_visited();
         let _ = rig.probe_ram(va_4k, Access::Read, mode);
-        let loads_4k = rig.mem.loads();
+        let loads_4k = rig.walker.stats().descriptor_loads;
         assert_eq!(loads_4k, 4);
 
-        rig.mem.reset_loads();
+        rig.walker.reset_stats();
         rig.mem.extents().reset_extents_visited();
         let _ = rig.probe_ram(va_4k, Access::Read, mode);
         assert_eq!(
-            (rig.mem.loads(), rig.mem.extents().extents_visited()),
+            (
+                rig.walker.stats().descriptor_loads,
+                rig.mem.extents().extents_visited()
+            ),
             (0, 0)
         );
 
-        rig.mem.reset_loads();
+        rig.walker.reset_stats();
         let _ = rig.probe_ram(va_2m, Access::Read, mode);
-        assert_eq!(rig.mem.loads(), 3);
+        assert_eq!(rig.walker.stats().descriptor_loads, 3);
 
-        rig.mem.reset_loads();
+        rig.walker.reset_stats();
         let _ = rig.probe_ram(va_1g, Access::Read, mode);
-        assert_eq!(rig.mem.loads(), 2);
+        assert_eq!(rig.walker.stats().descriptor_loads, 2);
     }
     Ok(())
 }
@@ -1822,9 +1705,9 @@ fn x86_hardware_walker_resolves_through_the_shared_softmmu_seam() -> Result<(), 
     let va = GuestVa::new(0x0000_0000_4020_3123);
     rig.map_a(va, pte(F1_GPA, true, true, false, false));
     let user = x86_context(rig.root, true);
+    let words = AuthenticatedDescriptorWords::new(&rig.mem, rig.root);
     let resolved =
-        carrick_soft::resolve_leaf(&HardwareWalker, &rig.mem, rig.root, &user, va, Access::Read)
-            .unwrap();
+        carrick_soft::resolve_leaf(&HardwareWalker, &words, &user, va, Access::Read).unwrap();
     let ResolvedLeaf::Ram {
         leaf,
         frame_gpa,
@@ -1848,8 +1731,7 @@ fn x86_hardware_walker_resolves_through_the_shared_softmmu_seam() -> Result<(), 
     assert_eq!(
         carrick_soft::resolve_leaf(
             &HardwareWalker,
-            &rig.mem,
-            rig.root,
+            &AuthenticatedDescriptorWords::new(&rig.mem, rig.root),
             &supervisor,
             va,
             Access::Execute,
