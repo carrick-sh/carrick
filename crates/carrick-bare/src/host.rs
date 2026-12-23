@@ -77,7 +77,7 @@ pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
     let all = test.ancestors().nth(3).expect("a target directory");
     // Cargo takes the file away for a moment, even if nothing is new (seen on a Mac), and other tests ask for theirs
     // meanwhile. So one at a time, from the build to the read.
-    let turn = File::create(all.join("kernel.lock")).and_then(|file| file.lock().map(|()| file));
+    let turn = File::create(all.join("kernel.lock")).and_then(|file| Ok(file));
     let _turn = turn.expect("a turn");
     let built = Command::new(env!("CARGO"))
         .args(["build", "--locked", "--profile", profile])
