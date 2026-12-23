@@ -81,7 +81,7 @@ crates/carrick-machine/src/  lib ram roster loader
 crates/carrick-ladder/src/   lib fake_cpu toy        tests/ layers.rs interface.rs fits.rs
 ```
 
-- Rust 1.96.0, edition 2024, targets `x86_64-unknown-none` and `aarch64-unknown-none-softfloat`.
+- Rust 1.96.0, edition 2024, targets `x86_64-unknown-none` and `aarch64-unknown-none-softfloat`. The second one is built with `+lse`, so that an atomic operation is one instruction. `.cargo/config.toml` says so, and `carrick-cpu-arm64` doesn't build without it.
 - **Every module is declared now,** so nobody edits a `lib.rs` later.
 - Bodies are `todo!()`. The lint `clippy::todo` warns, and each crate turns it into an error when its piece lands.
 - `clippy.toml` disallows `alloc`'s `Vec`, `Box`, `String` and maps. `carrick-files`, `-net` and `-guest-linux` will turn that lint on.
@@ -444,6 +444,7 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 | `an_idle_cpu_keeps_no_space`. A program sleeps on a CPU, and goes on elsewhere | `IdleKeepsItsSpace` |
 | `a_wait_ends_in_time_on_an_idle_cpu`, a thread's and an object's | `IdleForgetsTheAlarm`, `IdleSleepsOnErrands` |
 | `an_earlier_time_moves_the_alarm`. The CPU has slept with its alarm set for later | `KeepsTheLaterAlarm` |
+| `a_busy_lock_is_left_to_whoever_waits`, on real CPUs. It counts how often the other one has had the lock again between two of our looks, because the host may stop either for any time (#4521) | `carrick-sync`'s own `NobodyAsks` and `NobodyHoldsBack` are noticed in `tests/spin.rs`, where nothing is left to chance |
 
 *Hosted:* the run queue by itself. *Planted:* `SleepsBesideAThread`. *It checks itself:* a thread parks only once its CPU is off its stack. It is on the run queue once, and has been saved.
 

@@ -2,3 +2,8 @@
 # signed first. `cargo test -p carrick-hvf` needs nothing else.
 [target.aarch64-apple-darwin]
 runner = "scripts/run-signed.sh"
+
+# The kernel needs an ARMv8.1 CPU, so an atomic operation is one instruction. Without this, each is a loop of
+# two, and a CPU can be shut out of it. `RUSTFLAGS` in the environment replaces this line: say it there too.
+[target.aarch64-unknown-none-softfloat]
+rustflags = ["-C", "target-feature=+lse"]

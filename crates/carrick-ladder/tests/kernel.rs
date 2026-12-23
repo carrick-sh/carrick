@@ -61,6 +61,11 @@ fn an_earlier_time_moves_the_alarm() {
     println!("{} of 200 times", end.out[1]);
 }
 #[test]
+fn a_busy_lock_is_left_to_whoever_waits() {
+    let end = passes("a_busy_lock_is_left_to_whoever_waits", 5_000);
+    println!("another CPU has had it again at most {} times", end.out[1]);
+}
+#[test]
 fn two_programs_pass_a_token() {
     passes("two_programs_pass_a_token", 1_000_000);
 }

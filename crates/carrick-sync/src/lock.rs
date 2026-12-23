@@ -288,27 +288,98 @@ impl Turn {
 }
 impl Prompt for Turn {}
 
-/// Test and set. In a queued lock, the host could stop the CPU that is next in line.
-pub struct SpinLock<P: Platform>(P::U64);
+/// Nobody is inside.
+const OPEN: u64 = 0;
+/// Somebody is.
+const HELD: u64 = 1;
+/// Nobody is inside, and whoever has asked goes first.
+const LEFT: u64 = 2;
+
+/// Test and set, but whoever has to wait says so. The lock is then left to them, and whoever comes later holds
+/// back for a moment. Otherwise a CPU that opens the lock and wants it again at once is always the first to see
+/// it open, and the others may wait for milliseconds.
+///
+/// It isn't a queue, because the host could stop the CPU that is next in line. So nobody holds back for long, and
+/// among those who have asked, anybody may be first.
+///
+/// | From | To | Who |
+/// |---|---|---|
+/// | `OPEN` | `HELD` | anybody |
+/// | `HELD` | `OPEN` | whoever holds it, if nobody has asked |
+/// | `HELD` | `LEFT` | whoever holds it, if somebody has |
+/// | `LEFT` | `HELD` | whoever has asked, or has held back long enough |
+pub struct SpinLock<P: Platform> {
+    state: P::U64,
+    /// Somebody has looked in vain. Only a hint, so it guards nothing. It has a word of its own, or whoever opens
+    /// the lock would have to look and write in one step, and pay for that each time. In two steps, what others
+    /// have written between them would be lost.
+    asked: P::U64,
+}
 impl<P: Platform> SpinLock<P> {
+    /// How many looks at a lock that is `LEFT` somebody new leaves to the others. A running CPU that has asked
+    /// needs one look of its own, and the cache line has to go there and back: less than a microsecond, even
+    /// between two sockets. A look is a pause of 7 to 50 ns. More does little harm: if the host has stopped the
+    /// one who has asked, this is lost once and not each time, because whoever takes the lock takes that back.
+    pub const PATIENCE: u32 = if cfg!(test) { 1 } else { 50 };
+
     pub fn new() -> Self {
-        SpinLock(P::U64::new(0))
+        SpinLock {
+            state: P::U64::new(OPEN),
+            asked: P::U64::new(0),
+        }
     }
     /// `relax` is told how long it has been spinning.
     ///
     /// # Safety
     /// As for [`RawLock::hold`].
     pub unsafe fn hold_with<R>(&self, relax: impl Fn(u32), f: impl FnOnce() -> R) -> R {
-        let mut n = 0;
-        while self.0.cas(0, 1, Acquire, Relaxed).is_err() {
-            while self.0.load(Relaxed) != 0 {
-                relax(n);
-                n = n.saturating_add(1);
-            }
+        if self.state.cas(OPEN, HELD, Acquire, Relaxed).is_err() {
+            self.wait(relax)
         }
         let r = f();
-        self.0.store(0, order!(Release, UnlockRelaxed));
+        if self.asked.load(Relaxed) == 0 {
+            self.state.store(OPEN, order!(Release, UnlockRelaxed))
+        } else {
+            self.leave_it()
+        }
         r
+    }
+    /// A function of its own keeps this a branch, so that nobody else waits for what the look says.
+    #[cold]
+    fn leave_it(&self) {
+        self.state.store(LEFT, order!(Release, UnlockRelaxed))
+    }
+    /// Returns with the lock held.
+    #[cold]
+    fn wait(&self, relax: impl Fn(u32)) {
+        let (mut has_asked, mut held_back) = (false, 0);
+        let mut n: u32 = 0;
+        loop {
+            let now = self.state.load(Relaxed);
+            let may_take = match now {
+                OPEN => true,
+                LEFT if has_asked || held_back == Self::PATIENCE || wrong!(NobodyHoldsBack) => true,
+                LEFT => {
+                    held_back += 1;
+                    false
+                }
+                _ => {
+                    // Each time, because whoever gets in takes it back, for all of us.
+                    if self.asked.load(Relaxed) == 0 && !wrong!(NobodyAsks) {
+                        has_asked |= self.asked.cas(0, 1, Relaxed, Relaxed).is_ok()
+                    }
+                    false
+                }
+            };
+            if may_take && self.state.cas(now, HELD, Acquire, Relaxed).is_ok() {
+                break;
+            }
+            relax(n);
+            n = n.saturating_add(1);
+        }
+        if self.asked.load(Relaxed) != 0 {
+            _ = self.asked.cas(1, 0, Relaxed, Relaxed)
+        }
     }
 }
 impl<P: Platform> Default for SpinLock<P> {
