@@ -42,6 +42,8 @@ mod threads;
 pub use api::*;
 pub use carrick_machine::{BadKernel, Crash, RegisterFile, Wreck};
 pub use carrick_wire::{End, How, NameTooLong, PersonalityName, StartError};
+/// Only for the spike.
+pub use link::LOOKS;
 pub use stdio::Lent;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};

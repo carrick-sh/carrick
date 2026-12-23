@@ -280,6 +280,10 @@ impl Slot {
     pub fn waiting(&self, ring: Span, from: u64) -> Result<Span, BadSlot> {
         Written(&self.written).waiting(ring, from)
     }
+    /// Only for the spike.
+    pub fn spike_waiting(&self, from: u64) -> u64 {
+        self.written.load(Relaxed).wrapping_sub(from)
+    }
     /// Host side.
     pub fn answer(&self, reply: Reply) {
         self.count.store(reply.count, Relaxed);
