@@ -13,4 +13,5 @@ workspace = true
 carrick-wire.workspace = true
 
 [dev-dependencies]
+carrick-model.workspace = true
 loom.workspace = true

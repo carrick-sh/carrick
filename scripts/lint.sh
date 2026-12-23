@@ -27,7 +27,7 @@ lint() {
 lint --workspace --all-targets --target x86_64-unknown-linux-gnu -- $tests
 lint --workspace --lib --bins --target x86_64-unknown-linux-gnu \
     --exclude carrick-ladder --exclude carrick-bare --exclude carrick-cpu-x86 --exclude carrick-cpu-arm64 \
-    --exclude loom -- $all
+    --exclude carrick-model --exclude loom -- $all
 # What an embedder builds with their own profile, where a sum that is too big may wrap without a word.
 lint --no-deps --target x86_64-unknown-linux-gnu \
     -p carrick-machine -p carrick-kvm -p carrick-elf -p carrick-cpu-model -- $all $door
@@ -52,4 +52,3 @@ done
 # T2 adds -p carrick-wire to the third line, what an embedder builds.
 # T5 adds:  -p carrick -- $all $door -W clippy::expect_used -W clippy::panic -W clippy::exit
 #           -W clippy::print_stdout -W clippy::print_stderr
-# 1.3a adds:  --exclude carrick-model     to the second line, because it is a test's harness.

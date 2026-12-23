@@ -21,6 +21,7 @@ carrick-kvm = { path = "crates/carrick-kvm" }
 carrick-linux-abi = { path = "crates/carrick-linux-abi" }
 carrick-machine = { path = "crates/carrick-machine" }
 carrick-mem = { path = "crates/carrick-mem" }
+carrick-model = { path = "crates/carrick-model" }
 carrick-sync = { path = "crates/carrick-sync" }
 carrick-wire = { path = "crates/carrick-wire" }
 # A model checker for tests. Ours, because the published one skips orders. MIT

@@ -259,7 +259,13 @@ pub fn set_tries(n: u32) {
 }
 
 /// Before and after each run.
-pub fn begin() {
+/// One order of a scenario, on a machine of its own.
+pub fn whole(scenario: impl FnOnce()) {
+    begin();
+    scenario();
+    finish()
+}
+fn begin() {
     for (at, layout) in GRAVES.take() {
         // SAFETY: a box's memory, whose value is gone.
         unsafe { dealloc(at, layout) }
@@ -268,7 +274,7 @@ pub fn begin() {
     ENROLLED.set(0);
     TRIES.set(0);
 }
-pub fn finish() {
+fn finish() {
     cpu(|| ());
     assert_eq!(LIVE.get(), 0, "O2: objects were never let go");
     assert_eq!(

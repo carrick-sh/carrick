@@ -58,6 +58,7 @@ carrick-ladder     T   T   T   -   -
 carrick-linux-abi  TH  T   T   N   N
 carrick-machine    THE TE  T   -   -
 carrick-mem        TH  T   T   G   G
+carrick-model      T   T   T   -   -
 carrick-sync       TH  T   T   G   G
 carrick-wire       TH  T   T   G   G
 loom               T   T   T   -   -
