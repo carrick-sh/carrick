@@ -404,6 +404,9 @@ impl Row<'_, '_, '_> {
     }
     /// All other CPUs open a lock and want it again at once, all the while. We need it now and then.
     ///
+    /// At first they only take it and open it. Later they keep it for 2 us, which is longer than anybody looks before
+    /// getting in line. So when it opens, all who want it have waited for long.
+    ///
     /// The host may stop any CPU at any time, so no wait can have a limit in time. So we count how often the
     /// others have had the lock again since our last look. However long we are stopped, that's once.
     fn a_busy_lock_is_left_to_whoever_waits(&mut self) {
@@ -419,8 +422,10 @@ impl Row<'_, '_, '_> {
         while BUSY_CPUS.load(Relaxed) as usize != others.len() {
             spin_loop()
         }
-        let mut longest = 0;
-        for _ in 0..rounds() {
+        let mut most = [0; 2];
+        for round in 0..rounds() {
+            let long = usize::from(round >= rounds() / 2);
+            BUSY_FOR.store(record().counter_hz / 500_000 * long as u64, Relaxed);
             let next = Cpu::now().0 + record().counter_hz / 20_000;
             while Cpu::now().0 < next {
                 spin_loop()
@@ -433,17 +438,26 @@ impl Row<'_, '_, '_> {
             };
             // SAFETY: we hold no other lock, and don't sleep with this one.
             unsafe { lock.hold_with(look, || ()) };
-            longest = longest.max(again.get());
+            most[long] = most[long].max(again.get());
             round_done();
         }
         BUSY.store(null_mut(), Relaxed);
         for other in others {
             self.end_of(&other.take().expect("we have launched it"));
         }
-        shared().out[1].store(longest, Relaxed);
+        shared().out[1].store(most[0], Relaxed);
+        shared().out[4].store(most[1], Relaxed);
+        // As often as it fits into 50 looks, and once for each of the others. The rest is for what the host does.
         assert!(
-            longest <= 1_000,
-            "a CPU waits for a lock, and others have had it again {longest} times"
+            most[0] <= 1_000,
+            "a CPU waits for a lock, and others have had it again {} times",
+            most[0]
+        );
+        // Once for each of the others.
+        assert!(
+            most[1] <= 100,
+            "a CPU waits for a lock, and others have had it again {} times, for long",
+            most[1]
         );
     }
     fn sleep_until(&mut self, deadline: Ticks) {
@@ -731,6 +745,8 @@ const NOWHERE: u32 = u32::MAX;
 /// For [`Does::KeepsALockBusy`], how many do that, and how often they have had it.
 static BUSY: AtomicPtr<SpinLock<Machine>> = AtomicPtr::new(null_mut());
 static BUSY_CPUS: AtomicU32 = AtomicU32::new(0);
+/// How long they keep it, on the CPUs' clock.
+static BUSY_FOR: AtomicU64 = AtomicU64::new(0);
 static TAKEN: AtomicU64 = AtomicU64::new(0);
 
 /// The steps of a program's end so far, a digit for each: its thread's role ends (1), then what that has dropped
@@ -854,7 +870,15 @@ impl Personality<Machine> for Rows {
                 BUSY_CPUS.fetch_add(1, Relaxed);
                 // SAFETY: the first thread has made it, and it stays.
                 while let Some(lock) = unsafe { BUSY.load(Acquire).as_ref() } {
-                    let take = || TAKEN.store(TAKEN.load(Relaxed) + 1, Relaxed);
+                    let take = || {
+                        TAKEN.store(TAKEN.load(Relaxed) + 1, Relaxed);
+                        let opens = match BUSY_FOR.load(Relaxed) {
+                            0 => return,
+                            long => Cpu::now().0 + long,
+                        };
+                        // Without a pause, because no real hold has one.
+                        while Cpu::now().0 < opens {}
+                    };
                     // SAFETY: we hold no other lock, and don't sleep with this one.
                     unsafe { lock.hold_with(|_| spin_loop(), take) }
                 }
