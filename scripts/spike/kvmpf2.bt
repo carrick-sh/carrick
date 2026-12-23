@@ -1,0 +1,2 @@
+tracepoint:kvm:kvm_page_fault { if (@n < 6000) { @n++; printf("%llu %d %llx %llx\n", nsecs/1000, tid, args->fault_address >> 12, args->error_code); } }
+interval:s:9 { exit(); }

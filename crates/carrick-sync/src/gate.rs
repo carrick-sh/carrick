@@ -330,6 +330,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         }))
     }
     /// Takes the lock for `f`, and then restores the law.
+    #[track_caller]
     pub(crate) fn hold<H: Level, R>(
         &self,
         at: &mut At<'_, H>,
@@ -344,6 +345,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     /// The same, but `f` calls `settle` itself, and only if it can have let somebody go. A test build
     /// looks whether that was right. Everybody who changes something takes the lock through here,
     /// except for a requeue, which takes two.
+    #[track_caller]
     pub(crate) fn hold_raw<H: Level, R>(
         &self,
         at: &mut At<'_, H>,
@@ -357,6 +359,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     }
 
     /// Looks at or changes the state. Waiters it satisfies are granted before the lock opens.
+    #[track_caller]
     pub fn with<H: Level, R>(
         &self,
         at: &mut At<'_, H>,
@@ -377,6 +380,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         r
     }
     /// For calls that may not block. `None` means "not there", and nothing else.
+    #[track_caller]
     pub fn try_now<H: Level>(&self, at: &mut At<'_, H>, want: &T::Want) -> Option<T::Got> {
         self.hold_raw(at, |w, at| {
             let got = w.may_go(want).then(|| w.state.take(want));
@@ -388,6 +392,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     }
     /// For a lock whose holders are mostly quick, before the caller queues for it. Gives up at once
     /// if somebody else has queued, because nobody may overtake them.
+    #[track_caller]
     pub(crate) fn try_briefly<H: MaySleep>(
         &self,
         at: &mut At<'_, H>,

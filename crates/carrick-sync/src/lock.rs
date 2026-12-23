@@ -33,6 +33,7 @@ unsafe impl<T: Send, L: Spin, P: Platform> Send for Locked<T, L, P> {}
 unsafe impl<T: Send, L: Spin, P: Platform> Sync for Locked<T, L, P> {}
 
 impl<T: Law, L: Spin, P: Platform> Locked<T, L, P> {
+    #[track_caller]
     pub fn with<H: Level, R>(
         &self,
         at: &mut At<'_, H>,
@@ -56,6 +57,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         }
     }
     /// `with`, for this crate's own values, which keep their law themselves.
+    #[track_caller]
     pub(crate) fn hold<H: Level, R>(
         &self,
         at: &mut At<'_, H>,
@@ -69,6 +71,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
     ///
     /// # Safety
     /// `this` is valid until the lock opens.
+    #[track_caller]
     pub(crate) unsafe fn hold_and_part<H: Level, R>(
         this: *const Self,
         at: &mut At<'_, H>,
@@ -77,7 +80,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         let mut inner = at.take::<L>();
         // SAFETY: the caller's. All of both is in cells, and nobody uses them once the lock is open.
         let (raw, value) = unsafe { (&(*this).raw, &(*this).value) };
-        let r = shut::<H, P, R>(raw, || {
+        let r = shut::<H, P, R>(raw, core::panic::Location::caller(), || {
             // SAFETY: we hold `raw`.
             value.with(|v| f(unsafe { &mut *v }, &mut inner))
         });
@@ -91,6 +94,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
     /// a scenario to make the same choices, and addresses can shift between replays while other
     /// tests allocate beside them. Shipping code keeps ordering by address, where a gate cannot
     /// move while its lock is held.
+    #[track_caller]
     pub(crate) fn hold_pair<H: Level, R>(
         &self,
         other: &Self,
@@ -111,8 +115,8 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         } else {
             (other, self)
         };
-        let r = shut::<H, P, R>(&first.raw, || {
-            shut::<L, P, R>(&second.raw, || {
+        let r = shut::<H, P, R>(&first.raw, core::panic::Location::caller(), || {
+            shut::<L, P, R>(&second.raw, core::panic::Location::caller(), || {
                 self.value.with(|a| {
                     other.value.with(|b| {
                         // SAFETY: we hold both locks, and they guard two different values.
@@ -144,13 +148,17 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
 }
 /// Runs `f` with the lock held. If all spinlocks are one, and `H` says that we hold one, then we hold
 /// this one already.
-fn shut<H: Level, P: Platform, R>(raw: &P::Lock, f: impl FnOnce() -> R) -> R {
+fn shut<H: Level, P: Platform, R>(
+    raw: &P::Lock,
+    by: &'static core::panic::Location<'static>,
+    f: impl FnOnce() -> R,
+) -> R {
     if P::Lock::ONE && spins::<H>() && !wrong!(LocksTheOneLockTwice) {
         f()
     } else {
         // SAFETY: the callers' tokens allow this lock. All that `f` has is a token at `L`, which can't
         // sleep, or take an earlier lock.
-        unsafe { raw.hold(f) }
+        unsafe { raw.hold_at(by, f) }
     }
 }
 

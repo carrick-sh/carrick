@@ -65,7 +65,7 @@ pub fn build_kernel(package: &str, program: &str) -> Vec<u8> {
     } else {
         "aarch64-unknown-none-softfloat"
     };
-    let profile = "checked";
+    let profile = &*std::env::var("HOLDPROF").unwrap_or("checked".into());
     // A test's own program is in `<all of it>/<profile>/deps`.
     let test = std::env::current_exe().expect("this program");
     let all = test.ancestors().nth(3).expect("a target directory");

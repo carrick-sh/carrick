@@ -26,6 +26,7 @@ pub mod mistakes;
 mod node;
 mod on_cpu;
 mod platform;
+pub mod probe;
 mod word;
 
 pub use drain::*;

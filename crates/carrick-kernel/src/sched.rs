@@ -197,7 +197,7 @@ unsafe impl<A: Arch> Platform for Real<A> {
         let cpu = seat.cpu.to_interrupt();
         // On our own CPU no program runs just now. Whoever goes on to one here looks at its word first.
         if cpu != A::cpu().id && !wrong!(NudgeWakesNobody) {
-            A::wake(cpu)
+            carrick_sync::probe::measured(core::panic::Location::caller(), || A::wake(cpu))
         }
     }
     unsafe fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R {
@@ -233,6 +233,13 @@ impl<A: Arch> RawLock for KernelLock<A> {
     const ONE: bool = true;
     fn new() -> Self {
         KernelLock(PhantomData)
+    }
+    unsafe fn hold_at<R>(
+        &self,
+        by: &'static core::panic::Location<'static>,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        unsafe { self.hold(|| carrick_sync::probe::measured(by, f)) }
     }
     unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
         let lock: &SpinLock<Real<A>> = ThisCpu::<Real<A>>::mine().ground.lock;
@@ -468,7 +475,7 @@ unsafe fn ready<A: Arch>(seat: NonNull<Seat>, at: &mut At<'_, Drain>) {
     {
         count::<Real<A>>(Count::Wake);
         trace::<Real<A>>(Event::Wake, cpu.0.into(), 0);
-        A::wake(cpu)
+        carrick_sync::probe::measured(core::panic::Location::caller(), || A::wake(cpu))
     }
 }
 
@@ -564,6 +571,9 @@ impl<A: Arch> Desk<A> {
             let Some(seat) = self.next(&mut at.lend(), again) else {
                 let mut idle = AllIdle::new(at, kernel);
                 quiet(&mut idle);
+                if true {
+                    panic!("HOLDS {}", carrick_sync::probe::Top)
+                }
                 self.halt_all(&mut idle.at())
             };
             // SAFETY: it came out of the run queue, or has just been here and doesn't sleep.

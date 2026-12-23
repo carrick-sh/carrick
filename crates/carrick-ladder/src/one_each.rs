@@ -196,6 +196,13 @@ impl RawLock for OwnLock {
     fn new() -> Self {
         OwnLock(SpinLock::new())
     }
+    unsafe fn hold_at<R>(
+        &self,
+        by: &'static core::panic::Location<'static>,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        unsafe { self.hold(|| carrick_sync::probe::measured(by, f)) }
+    }
     unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
         // SAFETY: the caller's.
         unsafe { self.0.hold_with(|_| spin_loop(), f) }

@@ -51,7 +51,7 @@ fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
     assert!(known, "{test} isn't in this kernel file");
     memory_tests::check(&mut cx);
     if cpu == CpuId(0) {
-        Cpu::halt(HaltCode::DONE)
+        panic!("HOLDS {}", carrick_sync::probe::Top)
     }
     loop {
         Cpu::cpu().pending.swap(0, SeqCst);
