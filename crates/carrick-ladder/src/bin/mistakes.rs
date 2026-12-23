@@ -12,7 +12,7 @@ fn main() -> ExitCode {
 fn main() -> ExitCode {
     use carrick_ladder::plant::{
         Ran, Schedule, Signer, Took, WAITS, build_tests, check, check_scheduled, forgotten,
-        left_to_nobody, run_built, test_uses_vm, watch,
+        left_to_nobody, listed, run_built, test_uses_vm, watch,
     };
     use carrick_wire::Planted;
     use std::{
@@ -78,6 +78,11 @@ fn main() -> ExitCode {
     // Only what shows nowhere else, or it would take hours.
     match env::args().nth(1).as_deref() {
         None => {}
+        // To compare two trees with. So each line says all of it, and it doesn't matter where the list is.
+        Some("list") => {
+            print!("{}", listed(&all));
+            return ExitCode::SUCCESS;
+        }
         Some("miri") => {
             let only = |mistake: &Planted| mistake.only_on == Some("miri");
             let all: Vec<_> = all.into_iter().filter(only).collect();
@@ -98,7 +103,7 @@ fn main() -> ExitCode {
             return outcome(all.len(), &check(&all, "miri", &run));
         }
         Some(other) => {
-            eprintln!("mistakes.sh knows `miri`, or nothing at all, and not {other:?}");
+            eprintln!("mistakes.sh knows `list`, `miri`, or nothing at all, and not {other:?}");
             return ExitCode::FAILURE;
         }
     }
