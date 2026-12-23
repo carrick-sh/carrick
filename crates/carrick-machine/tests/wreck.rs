@@ -7,6 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering::*},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 const CPUS: u32 = 3;
@@ -92,7 +93,9 @@ impl Cpu for ToyCpu {
             die(&self.vm.ram, id, b"a fault in the kernel");
             return Stop::Halted(HaltCode::FATAL);
         }
+        let end = Instant::now() + Duration::from_secs(10);
         while !self.vm.kicked[id.0 as usize].load(SeqCst) {
+            assert!(Instant::now() < end, "nobody kicked {id:?} after the halt");
             thread::yield_now();
         }
         Stop::Kicked

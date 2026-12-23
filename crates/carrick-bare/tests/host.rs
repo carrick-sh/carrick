@@ -1,5 +1,7 @@
 //! Tests `carrick_bare::run` and `passes` over a test `Backend`.
-use carrick_bare::{Shared, TESTS, TestKernel, passes, passes_with, run, run_with};
+use carrick_bare::{
+    CountRule, Shared, TESTS, TestKernel, TestRule, TestSpec, passes, passes_with, run, run_with,
+};
 use carrick_elf::*;
 use carrick_machine::{
     Backend, Bell, Cpu, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HaltCode,
@@ -52,6 +54,7 @@ enum Action {
     DoneWithWords,
     DoneWithCrash,
     DoneCounts { done: [u32; 2], out0: u64 },
+    FatalWithoutAWord,
     PeerPanics,
 }
 
@@ -281,6 +284,10 @@ impl Cpu for FakeCpu {
                     }
                     Stop::Kicked
                 }
+            }
+            Action::FatalWithoutAWord => {
+                shared.done[id.0 as usize].store(1, Release);
+                Stop::Halted(HaltCode::FATAL)
             }
             Action::PeerPanics => {
                 if id == CpuId(1) {
@@ -587,6 +594,50 @@ fn passes_enforces_every_test_rule() {
     ] {
         fail(counts([1, 1], 1), fatal, 1, "expects FATAL");
     }
+}
+
+/// Its first test has a name of ours, and the second is at a place where we have another.
+#[test]
+fn a_kernel_brings_its_own_list() {
+    const OWN: &[TestSpec] = &[
+        TestSpec {
+            name: TESTS[1].name,
+            rule: TestRule::Fatal,
+        },
+        TestSpec {
+            name: "only_here",
+            rule: TestRule::Done(CountRule::TotalInOut0),
+        },
+    ];
+    let kernel = TestKernel {
+        tests: OWN,
+        ..fake_kernel()
+    };
+    let pass = |test, action| passes::<FakeVm>(&kernel, (script(action, None), None), test, 2, 42);
+    // Its CPU sees to it that it is asked for the second.
+    let end = pass("only_here", Action::PassAfterKickAndRing);
+    assert_eq!(end.done, [20, 22]);
+    for (test, why) in [
+        (TESTS[1].name, "expects FATAL"),
+        (TESTS[0].name, "unknown test"),
+    ] {
+        let msg = panic_text(catch_unwind(AssertUnwindSafe(|| {
+            let done = [42, 42];
+            pass(test, Action::DoneCounts { done, out0: 42 });
+        })));
+        assert!(msg.contains(why), "{test}: {msg}");
+    }
+}
+
+/// Every count is right, and nobody left a word.
+#[test]
+fn a_fatal_halt_alone_fails_a_test() {
+    let kernel = fake_kernel();
+    let own = (script(Action::FatalWithoutAWord, None), None);
+    let msg = panic_text(catch_unwind(AssertUnwindSafe(|| {
+        passes::<FakeVm>(&kernel, own, TESTS[0].name, 2, 1);
+    })));
+    assert!(msg.contains("halt 1"), "{msg}");
 }
 
 #[test]
