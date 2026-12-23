@@ -324,7 +324,10 @@ const LINE: &[u8; 8] = b"forever\n";
 const _: () = assert!(4096 % LINE.len() == 0);
 /// It prints for ever, or at least more than a pipe and a stream hold. Nobody reads that, and it has filled the pipe. How
 /// much a pipe holds is for the host to say, so this looks how much is in there. Once another program has printed far more
-/// than that, and nothing has come in meanwhile, it's full.
+/// than that, and nothing has come in meanwhile, it takes the pipe for full.
+///
+/// That's likely, and nobody has said so. Only whoever writes to the pipe can know, and that is the host library, which
+/// tells nobody. If this was wrong, `kill_then_wait_with_unread_output` could find that nothing was cut.
 fn full(machine: &Machine, name: &str) -> (Running, PipeReader) {
     let running = machine.run(LaunchSpec {
         stdout: Stdio::Piped,
