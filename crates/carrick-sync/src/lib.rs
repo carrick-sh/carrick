@@ -15,6 +15,7 @@ mod gate;
 mod level;
 mod list;
 mod lock;
+#[cfg(carrick_planted)]
 pub mod mistakes;
 mod node;
 mod platform;
