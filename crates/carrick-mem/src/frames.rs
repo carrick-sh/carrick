@@ -236,14 +236,31 @@ impl<S: Sys> Frames<S> {
         if n > LARGEST {
             return Err(NoMemory);
         }
+        let mut gap = 0..0;
         let found = self.free.with(at, |free, _| {
             // All memory comes from here, so this is the one place where it runs out.
-            let found = S::may_allocate().then(|| self.find(free, n)).flatten()?;
+            let found = S::may_allocate()
+                .then(|| self.find(free, n, &mut gap))
+                .flatten()?;
             free.out += 1 << n;
             free.runs_out += 1;
             Some(found)
         });
         let (first, used) = found.ok_or(NoMemory)?;
+        while gap.start < gap.end {
+            let from = gap.start;
+            let mut m = LARGEST;
+            while !from.is_multiple_of(1 << m) || from + (1 << m) > gap.end {
+                m -= 1
+            }
+            gap.start += 1 << m;
+            unsafe {
+                S::A::window(Frame(from)).write_volatile(0);
+                poison(S::A::window(Frame(from)), PAGE << m)
+            };
+            self.free
+                .with(at, |free, _| self.give(free, Frame(from), m));
+        }
         let run = Run {
             first,
             n,
@@ -258,11 +275,16 @@ impl<S: Sys> Frames<S> {
                     place.write_bytes(0, run.bytes())
                 }
             }
+        } else {
+            let place = S::A::window(first);
+            for page in 0..1usize << n {
+                unsafe { place.add(page * PAGE).write_volatile(0) }
+            }
         }
         Ok(run)
     }
     /// The run is out from now on. True if somebody may have had it before.
-    fn find(&self, free: &mut FreeFrames, n: u8) -> Option<(Frame, bool)> {
+    fn find(&self, free: &mut FreeFrames, n: u8, gap: &mut Range<u64>) -> Option<(Frame, bool)> {
         let size = 1 << n;
         loop {
             let longer = |m| free.runs(m).pop().map(|run| (run, m));
@@ -286,12 +308,20 @@ impl<S: Sys> Frames<S> {
             if !fits && free.untouched == free.end {
                 return None;
             }
+            if fits {
+                *gap = free.untouched..until;
+                free.untouched = until
+            }
             while free.untouched < until {
-                let frame = Frame(free.untouched);
-                free.untouched += 1;
+                let from = free.untouched;
+                let mut n = LARGEST;
+                while !from.is_multiple_of(1 << n) || from + (1 << n) > until {
+                    n -= 1
+                }
+                free.untouched += 1 << n;
                 // SAFETY: nobody has had it.
-                unsafe { poison(S::A::window(frame), PAGE) };
-                self.give(free, frame, 0);
+                unsafe { poison(S::A::window(Frame(from)), PAGE << n) };
+                self.give(free, Frame(from), n);
             }
             if fits {
                 free.untouched = first + size;
