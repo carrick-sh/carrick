@@ -42,6 +42,12 @@ carrick_wire::mistakes! {
     /// It goes on although its program has been killed.
     LongLoopIsDeaf => ["carrick-ladder a_long_loop_breathes"
         says "the loop of a killed program goes on"];
+    /// The vector registers and the thread pointer of a copy are those that the last program here has left.
+    ChildSeesOldVectors => ["carrick-ladder a_copy_goes_on_where_it_was"
+        says "how the copy left"];
+    /// A child begins with its program, and only then looks whether it has been killed.
+    ChildSkipsTheLook => ["carrick-ladder a_child_killed_before_its_first_step"
+        says "a killed child runs its program"];
     /// A personality changes its program's thread pointer, and the CPU never hears of it.
     ExtraIsOnlyLookedAt => ["carrick-ladder a_personality_changes_a_thread_pointer"
         says "how the program with another thread pointer left"];

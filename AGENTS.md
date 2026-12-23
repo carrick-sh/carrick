@@ -9,8 +9,11 @@ commit messages and the dated documents in `docs/design` still say it that way.
 
 - **Clean room.** Never read GPL, LGPL or other copyleft source (Linux, glibc,
   QEMU, Wine). Check a licence before reading outside code.
-- **`old` is evidence, not a base.** Read its code, tests and issues for what
-  they teach. Copy code only for the leaf parts the charter names, through a
+- **`old` is evidence, not a base.** You may always look up how it did something:
+  its code, tests and issues know many details of Linux and of the hosts
+  (`git grep PATTERN origin/old`). Its design and architecture don't bind you,
+  and reusing them is no goal. What it says about Linux is a claim: real Linux
+  decides. Copy code only for the leaf parts the charter names, through a
   reviewed import that says where it came from.
 - **One owner for every piece of state, and one waker for every wait.** "Not
   ready yet" is always a wait, never an error and never fatal.

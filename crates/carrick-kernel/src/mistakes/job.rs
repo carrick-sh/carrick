@@ -18,6 +18,9 @@ carrick_wire::mistakes! {
     /// A job is reported while the host still has to take the very last byte.
     OneByteLess => ["carrick-ladder the_exit_report_follows_the_output"
         says "the program is over, and its output isn't here"];
+    /// The host hears that a job is over as soon as its first process has gone.
+    JobWaitsForTheFirst => ["carrick-ladder the_job_ends_with_its_last_process"
+        says "a child still runs, and the job is over"];
     /// A kill comes for a job that is over, and the kernel stops.
     FinishedJobIsAMistake => ["carrick-ladder a_kill_for_a_finished_job_is_no_mistake"
         says "a kill for a job that isn't there"];
