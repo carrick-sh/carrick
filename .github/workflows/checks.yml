@@ -74,6 +74,13 @@ jobs:
           sudo udevadm trigger --name-match=kvm
       - run: rustup toolchain install --no-self-update
       - run: scripts/mistakes.sh
+      # The product doesn't check whether a Shootdown was dropped. It flushes then. The test is ignored in any
+      # other build, so look that it ran.
+      - run: >-
+          cargo test --locked --release -p carrick-ladder --test fake_memory a_dropped_shootdown_still_flushes
+          | tee /dev/stderr | grep 'test result: ok. 1 passed'
+        env:
+          RUSTFLAGS: --cfg carrick_planted
 
   # Undefined behaviour that no ordinary run can see, in both of Miri's models of who may use what.
   miri:
@@ -144,6 +151,15 @@ jobs:
           whatever_isnt_done_is_the_result
         env:
           MIRIFLAGS: -Zmiri-ignore-leaks -Zmiri-many-seeds=0..4
+      # Whoever drops the last reference has to see what the others did, and no x86-64 CPU shows it if not.
+      - run: >-
+          scripts/miri-each.sh last_count
+          the_last_ref_sees_what_the_others_did
+          the_last_count_on_a_frame_sees_what_the_others_did
+        env:
+          MIRIFLAGS: -Zmiri-ignore-leaks
+      # The planted mistakes that show only here. The job `mistakes` leaves them out.
+      - run: scripts/mistakes.sh miri
 
   # Real Linux on real arm64: what its numbers are, and what it answers.
   native-arm64:
