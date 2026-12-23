@@ -116,6 +116,10 @@ pub const TOY: &[Spec] = &[
         name: "toy_passes",
         kind: ProgramKind::Toy,
     },
+    Spec {
+        name: "toy_computes",
+        kind: ProgramKind::Toy,
+    },
 ];
 
 /// Every committed program (`LINUX` followed by `TOY`).

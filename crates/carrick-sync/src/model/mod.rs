@@ -211,6 +211,7 @@ planted! {
     FifoSkipsFirst: first_in_line_is_served_first;
     TryBriefIgnoresQueue: readers_behind_a_writer;
     ClockGoesBack: clock_never_goes_back;
+    OnlyTheFirstTimeTells: clock_says_that_there_is_an_earlier_time;
     ParkStores: wake_one, timeout, kill;
     CheckThenEnrol: wake_one, futex;
     TimerClaimsLate: next_wait;

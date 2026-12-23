@@ -99,6 +99,10 @@ fn the_first_to_end_a_process_wins() {
 fn an_alert_reaches_a_program() {
     passes("an_alert_reaches_a_program", 1_000);
 }
+#[test]
+fn a_call_sets_a_time() {
+    passes("a_call_sets_a_time", 20);
+}
 /// The machine's first thread has number 1. It launches this program after the two that show that every CPU
 /// runs one.
 #[test]

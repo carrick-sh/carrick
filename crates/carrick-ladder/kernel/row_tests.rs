@@ -131,6 +131,7 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
         "a_kill_finds_a_thread_that_moves" => row.a_kill_finds_a_thread_that_moves(),
         "the_first_to_end_a_process_wins" => row.the_first_to_end_a_process_wins(),
         "an_alert_reaches_a_program" => row.an_alert_reaches_a_program(),
+        "a_call_sets_a_time" => row.a_call_sets_a_time(),
         other => panic!("{other} isn't in this kernel file"),
     }
     OVER.store(true, Release);
@@ -451,7 +452,7 @@ impl Row<'_, '_, '_> {
         }
     }
     /// We sleep until some time, and our CPU takes a program meanwhile, which goes on until we're back. So
-    /// nobody but that program's own thread could hear the alarm.
+    /// nobody but that program's own thread could hear the alarm. And that rings too early at first.
     fn a_deadline_passes_while_a_program_runs(&mut self) {
         let mut latest = 0;
         for _ in 0..rounds() {
@@ -575,6 +576,16 @@ impl Row<'_, '_, '_> {
     fn give_turn_to(&mut self, who: u32) {
         turn().with(self.at, |turn, _| turn.0 = who)
     }
+    /// A program's first call has an object wait for a time, and the program computes until long after that.
+    fn a_call_sets_a_time(&mut self) {
+        for n in 0..rounds() {
+            RANG.store(false, Relaxed);
+            HAS_SET.store(false, Relaxed);
+            let process = self.launch(Does::SetsATime(n % 3));
+            assert_eq!(self.end_of(&process), WELL);
+            round_done();
+        }
+    }
 }
 /// Its role takes note.
 const RING: Alert = Alert::new(1);
@@ -604,6 +615,9 @@ fn late(deadline: Ticks) -> u64 {
     assert!(now >= deadline, "too early");
     now.0 - deadline.0
 }
+/// Whether a program of [`Does::SetsATime`] has made its first call, and whether its bell has rung.
+static HAS_SET: AtomicBool = AtomicBool::new(false);
+static RANG: AtomicBool = AtomicBool::new(false);
 /// An object that waits for a time. Then it may give the first thread its turn.
 struct Bell {
     node: Node<Clock, TimerL, Machine>,
@@ -612,6 +626,7 @@ struct Bell {
 impl Observer<Clock> for Bell {
     type Ref = Ref<Bell>;
     fn granted(bell: &Ref<Bell>, at: &mut At<'_, Drain>, (): ()) {
+        RANG.store(true, Relaxed);
         if bell.gives_turn {
             turn().with(at, |turn, _| turn.0 = FIRST)
         }
@@ -709,6 +724,9 @@ enum Does {
     /// Leaves its thread beside the [`Turn`], for alerts. Then it loads a program that never ends, and either
     /// makes calls or doesn't.
     Listen(bool),
+    /// Loads a program that computes for a long time between two calls. The first has an object wait for a
+    /// time: half a millisecond from now (2), now (1), or one so long ago that only an errand is left (0).
+    SetsATime(u32),
 }
 impl Does {
     fn words(self) -> [u32; 3] {
@@ -722,6 +740,7 @@ impl Does {
             Does::Calls => [6, 0, 0],
             Does::EndInOrder => [7, 0, 0],
             Does::Listen(calls) => [8, calls.into(), 0],
+            Does::SetsATime(when) => [9, when, 0],
         }
     }
     fn read(payload: &[u8]) -> Does {
@@ -740,6 +759,7 @@ impl Does {
             Some([6, ..]) => Does::Calls,
             Some([7, ..]) => Does::EndInOrder,
             Some([8, calls, _]) => Does::Listen(calls == 1),
+            Some([9, when, _]) => Does::SetsATime(when),
             what => panic!("no row launches {what:?}"),
         }
     }
@@ -808,6 +828,7 @@ struct Rows {
     threads: Pool<Role>,
     processes: Pool<Role>,
     marks: Pool<Mark>,
+    bells: Pool<Bell>,
 }
 impl Rows {
     fn new() -> Rows {
@@ -816,12 +837,21 @@ impl Rows {
             threads: Pool::new::<Machine>(),
             processes: Pool::new::<Machine>(),
             marks: Pool::new::<Machine>(),
+            bells: Pool::new::<Machine>(),
         }
     }
     fn role(&'static self, at: &mut At<'_, Top>, does: Does, step: u32) -> Result<Role, NoMemory> {
         let marked = matches!(does, Does::EndInOrder);
         let mark = marked.then(|| Ref::new(at, &self.marks, Mark(step)));
-        Ok(Role(Locked::new(Keeps(mark.transpose()?))))
+        let bell = if let Does::SetsATime(when) = does {
+            let (node, gives_turn) = (Node::new(), false);
+            let bell = Ref::new(at, &self.bells, Bell { node, gives_turn })?;
+            Some((bell, when))
+        } else {
+            None
+        };
+        let keeps = Locked::new(Keeps(mark.transpose()?));
+        Ok(Role { keeps, bell })
     }
     fn meet(&self) {
         let n = self.met.fetch_add(1, AcqRel);
@@ -907,12 +937,17 @@ impl Personality<Machine> for Rows {
                 };
                 return load_code(cx, code);
             }
+            Does::SetsATime(_) => return load_code(cx, toy!("toy_computes")),
         }
         Err(StartError::BadProgram)
     }
 }
 /// Nobody asks it anything.
-struct Role(Locked<Keeps, ObjectL, Machine>);
+struct Role {
+    keeps: Locked<Keeps, ObjectL, Machine>,
+    /// For [`Does::SetsATime`].
+    bell: Option<(Ref<Bell>, u32)>,
+}
 struct Keeps(Option<Ref<Mark>>);
 impl Law for Keeps {
     /// Nothing waits for it.
@@ -920,17 +955,40 @@ impl Law for Keeps {
 }
 impl Role {
     fn mark(&self, at: &mut At<'_, Drain>) -> Option<Ref<Mark>> {
-        self.0.with(at, |keeps, _| keeps.0.take())
+        self.keeps.with(at, |keeps, _| keeps.0.take())
+    }
+}
+impl Role {
+    fn set_a_time(&self, cx: &mut Cx<'_, Machine>, bell: &Ref<Bell>, when: u32) {
+        if HAS_SET.swap(true, Relaxed) {
+            // It has computed for far longer than that.
+            assert!(
+                RANG.load(Relaxed),
+                "a call's time has long passed, and nobody has heard it: {when}"
+            );
+            return cx.end_process(WELL);
+        }
+        let due = match when {
+            0 => 0,
+            1 => Cpu::now().0,
+            _ => Cpu::now().0 + record().counter_hz / 2_000,
+        };
+        Machine::clock().enrol(&mut cx.at, bell, |bell: &Bell| &bell.node, Ticks(due));
     }
 }
 impl Pooled for Role {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl ThreadRole<Machine> for Role {
-    /// Only [`Does::Calls`] and [`Does::Listen`] ever make one.
+    /// Only [`Does::Calls`], [`Does::Listen`] and [`Does::SetsATime`] ever make one.
     fn syscall(&self, cx: &mut Cx<'_, Machine>, _: u16) {
+        if let Some((bell, when)) = &self.bell {
+            return self.set_a_time(cx, bell, *when);
+        }
         assert!(GOES_ON.load(Relaxed), "a killed program goes on");
-        RUNS_ON.store(Cpu::cpu().id.0, Relaxed);
+        if RUNS_ON.swap(Cpu::cpu().id.0, Relaxed) == NOWHERE {
+            Cpu::alarm(Some(Cpu::now()))
+        }
         if turn().try_now(&mut cx.at, &0).is_some() {
             cx.end_process(SEVEN)
         }

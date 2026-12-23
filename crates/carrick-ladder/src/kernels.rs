@@ -30,6 +30,7 @@ pub const ROWS: &[TestSpec] = &[
     in_all("a_kill_finds_a_thread_that_moves"),
     in_all("the_first_to_end_a_process_wins"),
     in_all("an_alert_reaches_a_program"),
+    in_all("a_call_sets_a_time"),
 ];
 
 const fn each_cpu(name: &'static str) -> TestSpec {

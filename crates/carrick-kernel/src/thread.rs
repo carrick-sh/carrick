@@ -226,7 +226,11 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// the thread something after that look ends the program's turn before it begins.
     fn may_go_on(&mut self) -> bool {
         loop {
-            drain_here::<S>(&mut self.at.lend());
+            // A call or a fault may have let an object go. If it has set a time, `enter_user` is back at
+            // once, and `catch_up` sees to that.
+            if !wrong!(CallsErrandsWait) {
+                drain_here::<S>(&mut self.at.lend())
+            }
             let word = self.me.word();
             if word.alive().is_err() {
                 return false;

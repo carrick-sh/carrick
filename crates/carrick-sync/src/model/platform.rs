@@ -243,6 +243,9 @@ unsafe impl<const ONE: bool> Platform for Loom<ONE> {
         let clocks = unsafe { &*CLOCKS.get().cast::<[Timers<Self>; 2]>() };
         &clocks[CPU.with(|c| c.get())]
     }
+    fn earlier(_: &Timers<Self>) {
+        note!("an earlier time")
+    }
     fn try_again(tries: u32) -> bool {
         note!("retries");
         yield_now();

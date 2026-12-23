@@ -90,6 +90,8 @@ mod for_tests {
         DisarmRelaxed,
         /// `Word::arm` returns alerts from a `Relaxed` load when it refuses a wait.
         ArmRefusesRelaxed,
+        /// A clock says that there is an earlier time only if nobody waited there before.
+        OnlyTheFirstTimeTells,
         /// `Timers::tick` lets the clock move backwards.
         ClockGoesBack,
         PromptTakesKill,
