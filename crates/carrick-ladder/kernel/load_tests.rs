@@ -57,7 +57,7 @@ fn start(
     let payload = Payload::read(&buffer[..len]).expect("we wrote it");
     let start = place(&space, &mut cx.at, &cx.me, &payload, RANDOM);
     if let Ok(start) = &start {
-        let program = Program::parse(file, Regs::MACHINE).ok().expect("it runs");
+        let program = Program::parse(file, Regs::MACHINE).expect("it runs");
         check_parts(cx, &space, &program);
         let stack = FirstStack::new(&payload, &program, Regs::PLATFORM, RANDOM).expect("short");
         check_stack(cx, &space, &stack, start.sp);
@@ -171,7 +171,7 @@ fn run(cx: &mut Cx, space: &Space, start: Start, says: [&[u8]; 2]) {
 /// Both of our `hello`s have their code in the middle of a page. What the file has comes there and nowhere
 /// else, and the program runs.
 pub fn a_segment_that_starts_inside_a_page(cx: &mut Cx) {
-    let hello = Program::parse(HELLO, Regs::MACHINE).ok().expect("it runs");
+    let hello = Program::parse(HELLO, Regs::MACHINE).expect("it runs");
     let inside = |at: UserVa| !at.get().is_multiple_of(PAGE as u64);
     assert!(hello.parts().any(|part| inside(part.at)));
     let texts = [c"hello", c"", LONG, c"A=1", c"PATH=/usr/bin:/bin"];
