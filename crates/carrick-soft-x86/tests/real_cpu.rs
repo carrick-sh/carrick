@@ -638,6 +638,26 @@ fn x87_state(random: &mut Random) -> [u16; 2] {
     [control, status | if waits { 0x8080 } else { 0 }]
 }
 
+/// Makes a number that is no address on any host. With page tables of four levels an address has 48 bits, and with five it has
+/// 57. All bits above are like its highest one. `WRFSBASE` asks for as many as the host's kernel uses (volume 3A, 4.5.3).
+fn no_address(number: u64) -> u64 {
+    (number | 1 << 63) & !(1 << 62)
+}
+#[test]
+fn no_address_is_one_on_no_host() {
+    let is_address = |va: u64, bits: u32| {
+        let above = 64 - bits;
+        (va.cast_signed() << above >> above).cast_unsigned() == va
+    };
+    // The last one came up in `every_size`, and a Xeon 8370C took it (#4681).
+    for number in [0, u64::MAX, 1 << 62, u64::MAX >> 1, 0xffcd_2dd1_310a_6850] {
+        let made = no_address(number);
+        for bits in [48, 57] {
+            assert!(!is_address(made, bits), "{made:x} is one with {bits} bits");
+        }
+    }
+}
+
 /// What both begin with. `None` if this instruction would reach out of the data and the two pages beside it, or if its
 /// address is canonical only with FS or GS.
 fn start(case: &Case, random: &mut Random) -> Option<(Regs, Box<Data>)> {
@@ -735,14 +755,13 @@ fn start(case: &Case, random: &mut Random) -> Option<(Regs, Box<Data>)> {
             regs.gpr[r] = regs.gpr[r] & 0xffff_ffff | random.next() << 32;
         }
     }
-    if matches!(insn.mnemonic(), Mnemonic::Wrfsbase | Mnemonic::Wrgsbase) {
-        // An address, or one that is none with 57 bits either.
-        if let Some(from) = of(insn.op0_register()) {
-            regs.gpr[from] = match random.below(4) {
-                0 => regs.gpr[from] | 1 << 63 & !(1 << 62),
-                _ => canonical(random),
-            };
-        }
+    if matches!(insn.mnemonic(), Mnemonic::Wrfsbase | Mnemonic::Wrgsbase)
+        && let Some(from) = of(insn.op0_register())
+    {
+        regs.gpr[from] = match random.below(4) {
+            0 => no_address(regs.gpr[from]),
+            _ => canonical(random),
+        };
     }
     if matches!(insn.mnemonic(), Mnemonic::Popf | Mnemonic::Popfq) {
         // Not those that stop the program: TF, NT and AC.
