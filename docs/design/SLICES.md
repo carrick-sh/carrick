@@ -509,7 +509,8 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 
 | Test, in `line.rs` unless it says otherwise | Planted |
 |---|---|
-| `the_first_line`. It also counts the doorbells: no more than requests | `ReportBeforeTheBytes`, `CloseForgotten`, `IdleForgetsTheHost`, `RingsForNothing` |
+| `the_first_line`. It also counts the doorbells: no more than requests | `ReportBeforeTheBytes`, `CloseForgotten`, `ControlSlotLost`, `IdleForgetsTheHost`, `RingsForNothing`, `NobodyRings` |
+| `the_trips_of_one_line`: exactly 5 doorbells for the 7 requests, on one CPU, where nothing depends on who is faster | `EachRequestRings` |
 | `a_second_program_leaves_no_more_than_the_first` | – |
 | `a_program_that_never_runs_is_reported`: nobody's personality, and code that is no program | – |
 | `many_programs_that_never_run`, 3,200 of them, side by side. The host must hear of a stream before it hears of the failure | `FailsBeforeTheOpens` |
@@ -517,13 +518,17 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 | `a_full_stream_makes_the_writer_wait`. Each call writes twice what a stream holds, and begins somewhere else in its buffer | `SendsFromTheStart` |
 | `a_closed_host_end_is_an_error_and_no_hang` | `HostErrorForgotten` |
 | `a_program_that_prints_for_ever`. The host keeps so much and closes its end, and the machine goes on | – |
-| `many_programs_side_by_side`, 800 of them | – |
+| `a_stop_beside_a_program_that_sleeps`: a crash that says so, until 1.3c | – |
+| `many_programs_side_by_side`, 800 of them | `LooksThenClears` |
+| In the host library's `link.rs`: `each_answer_comes_once_and_whole`. Eight threads answer every slot of one CPU | `AnswerAfterPush`, `TwoSendersNoLock` |
 | In the kernel's own `host.rs`, without a machine: `every_stream_has_slots_of_its_own` | `StreamsShareASlot` |
 
 - **A CPU that is owed a reply doesn't count as asleep for ever.** A reply comes to the CPU that asked. So each CPU knows how many are still to come, and says so when it goes to sleep, as it does with its alarm.
 - **The control thread always has a request out, until it is told to stop.** So `run`'s `Quiet` is only reached after that. It looks whether every slot is back, and returns. Then each CPU halts for itself, because the host library wants to hear it from every one.
 - **The queue and the control slot belong to one gate.** A stream sends when its slot is here and its `Open` has been answered. It closes when no program has it any more and nothing is queued. An `Open` that the host refused gets no `Close`: the host never knew that stream.
-- **`ReportBeforeTheBytes` also holds the bytes back,** and gives the embedder time to look. Today's host takes bytes before the program runs on, so it can't show that mistake by itself.
+- **`ReportBeforeTheBytes` also holds the bytes back,** and gives the embedder time to look. Today's host takes bytes before the program runs on, so it can't show that mistake by itself. The plain mistake is 1.3b's, `TakenDoesntCount`.
+- **The ring's users have their mistakes where they would make them.** The model (1.3a) had four hooks in code of its own, because nobody used the ring yet. T6 has moved them into the kernel and the host library.
+- **An error for a `Report` or a `Close` stops the kernel.** Nobody would ever hear how the program ended.
 
 ### What widening will change
 
@@ -1048,16 +1053,14 @@ pub fn drain_here<S: Sys>(at: &mut At<'_, Drain>);                   // the whol
 
 | Planted mistake, in `carrick-wire`'s list | Caught by |
 |---|---|
-| `PushDecidesFirst`: reads the head before it publishes the tail | `a_push_beside_the_last_look` |
-| `PushWithoutFence`, `PopWithoutFence` | the same |
-| `PopNeverLooksAgain`: says `None` without the second look | the same |
-| `TailBeforePlace`: publishes the number before the slot is in its place | `two_pushes_beside_the_last_look` |
-| `TailRelaxed`, `LookRelaxed` | `a_request_is_whole` |
-| `AnswerAfterPush` | `a_reply_is_whole` |
-| `TwoSendersNoLock` | `two_host_threads_answer_one_cpu` |
+| `PushDecidesFirst`: reads the head before it publishes the tail | `a_push_beside_the_last_look`, `a_cpu_clears_its_interrupt_as_a_reply_comes` |
+| `PushWithoutFence`, `PopWithoutFence` | `a_push_beside_the_last_look`, `two_host_threads_answer_one_cpu`, `a_cpu_goes_to_sleep_as_a_reply_comes` |
+| `PopNeverLooksAgain`: says `None` without the second look | `a_push_beside_the_last_look` |
+| `TailBeforePlace`: publishes the number before the slot is in its place | `two_pushes_beside_the_last_look`, `a_slot_goes_round_twice` |
+| `TailRelaxed`, `LookRelaxed` | `a_request_is_whole`, `a_reply_is_whole` |
 | `CountersStopAtTheTable` | `the_counters_wrap` |
-| `TrueIsIgnored`: nobody interrupts | `a_cpu_goes_to_sleep_as_a_reply_comes` |
-| `LooksThenClears`: drains, then clears `HOST` | `a_cpu_clears_its_interrupt_as_a_reply_comes` |
+
+Four more were in code of the model's own until somebody used the ring. T6 has them now, where they'd be made: `AnswerAfterPush` and `TwoSendersNoLock` in the host library, `LooksThenClears` in the kernel, and nobody who interrupts or rings as `ReplyDoesntInterrupt` and `NobodyRings`.
 
 It runs on 1.0g's copy of loom, whose known answers cover the shape of this ring: a load, then a store to the same number. The full fence does what the C++ standard says, and `SeqCst` loads and stores count as acquire and release. It doesn't try load buffering, nor what a `yield_now` hides (`third_party/loom/WHAT_WE_CHANGED.md`). Say so in the result.
 
@@ -1089,7 +1092,22 @@ impl<S: Sys> Channel<S> { pub(crate) fn answered(this: &Ref<Self>, at: &mut At<'
 
 *Faked:* the host is a thread in the test that uses `carrick-wire`'s host side.
 
-*Tests:* `one_doorbell_for_a_batch`, `a_reply_before_the_sleep_is_kept`, `an_object_runs_before_its_cpu_idles`, `two_writers_keep_their_lines_whole`, `writes_share_a_send`, `the_last_end_closes_after_the_bytes`, `an_open_that_the_host_refuses`, `a_reply_that_claims_too_much_stops_the_kernel`, `ids_and_slots_come_back`, `no_stream_left_is_no_memory`. T6 has the first two that need no slow host: `a_full_stream_makes_the_writer_wait` and `a_closed_host_end_is_an_error_and_no_hang`.
+*Tests:* `the_exit_report_follows_the_output` (P1 of T6's review: with a host that is slow on purpose), `one_doorbell_for_a_batch`, `a_reply_before_the_sleep_is_kept`, `an_object_runs_before_its_cpu_idles`, `two_writers_keep_their_lines_whole`, `writes_share_a_send`, `the_last_end_closes_after_the_bytes`, `an_open_that_the_host_refuses`, `a_reply_that_claims_too_much_stops_the_kernel`, `ids_and_slots_come_back`, `no_stream_left_is_no_memory`. T6 has the first two that need no slow host: `a_full_stream_makes_the_writer_wait` and `a_closed_host_end_is_an_error_and_no_hang`.
+
+*Planted. T6 tried these, and no test of its own noticed them:*
+
+| Mistake | What it needs |
+|---|---|
+| `TakenDoesntCount`: a job reports its end before the host has the bytes | a slow host |
+| `TakenNotCounted`: the host takes a part, and all of it counts as gone | a host that takes parts |
+| `CloseUnknown`: a `Close` for a stream whose `Open` was refused | a host that refuses |
+| `WroteAfterBroken`: the host closes its end while a writer copies, and the bytes stay queued | a host that closes in between |
+| `RefusedReportPasses`: an error for a `Report` or a `Close` is thrown away | a host that breaks the rules |
+| `NoTurnForWriters`: two writers copy into the same room | two programs with one stream |
+| `PartialCopyLost`: a write faults halfway, and what had come is forgotten | a buffer that ends where nothing is mapped |
+| `EmptyOneOnly`: a job waits for its first stream only | bytes on standard error |
+
+*To begin with:* `spike/hosted-line` (84116ac5ea). T6's reviewer ran the unchanged kernel on host threads there, against such a host.
 
 *Later:* `Stream::read` and `Incoming`: slice 3, the first program that reads standard input. `Accept`, options, half-close: slice 8.
 
@@ -1119,7 +1137,9 @@ A job is an object, not a thread. Every step is a grant:
 - **`Stop`** ends every program, waits for every report, and halts with `DONE`.
 - **A command that makes no sense stops the kernel,** because only a broken host sends one. A `Kill` for a job that has ended is no mistake.
 
-*Tests:* `the_exit_report_follows_the_output`, `a_stuck_load_can_be_killed`, `the_same_offer_twice_is_one_stream`, `two_programs_that_end_at_once_are_both_reported`, `a_kill_for_a_finished_job_is_no_mistake`, `no_memory_for_a_launch_is_reported`, `stop_ends_everything_and_halts`, `a_child_that_keeps_stdout_doesnt_hold_the_report`.
+*Planted. T6 tried these two, and no test of its own noticed them:* `IdLeaksOnFailure`, a launch without memory loses its stream's number; `AsksOnlyAfter`, the control thread asks for the next command only once a launch is done, so a stuck one can't be killed.
+
+*Tests:* `a_stuck_load_can_be_killed`, `the_same_offer_twice_is_one_stream`, `two_programs_that_end_at_once_are_both_reported`, `a_kill_for_a_finished_job_is_no_mistake`, `no_memory_for_a_launch_is_reported`, `stop_ends_everything_and_halts`, `a_child_that_keeps_stdout_doesnt_hold_the_report`.
 
 ## 1.4 `carrick`, the host library (A)
 
