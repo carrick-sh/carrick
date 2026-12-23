@@ -1,13 +1,25 @@
 //! Counted pointers, frames, address spaces, and the only way to touch user memory.
 #![no_std]
-#![expect(dead_code, unused_variables, reason = "the bodies are still `todo!()`")]
 
+#[deny(clippy::todo)]
 mod collections;
+#[deny(clippy::todo)]
 mod frames;
+#[deny(clippy::todo)]
+mod free_list;
+#[deny(clippy::todo)]
+mod heap;
+#[cfg(carrick_planted)]
+pub mod mistakes;
+#[deny(clippy::todo)]
 mod ref_;
+#[expect(dead_code, unused_variables, reason = "T3b writes the bodies")]
 mod space;
+#[deny(clippy::todo)]
 mod stacks;
+#[expect(dead_code, unused_variables, reason = "T3b writes the bodies")]
 mod tables;
+#[expect(dead_code, unused_variables, reason = "T3b writes the bodies")]
 mod transfer;
 
 pub use collections::*;

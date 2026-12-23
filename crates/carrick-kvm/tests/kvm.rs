@@ -184,6 +184,14 @@ struct Machine {
     rings: Arc<Rings>,
     cpus: CpuCount,
 }
+impl Drop for Machine {
+    fn drop(&mut self) {
+        let refusals = self.kvm.entry_refusals();
+        if refusals > 0 {
+            println!("kvm test machine: host refused entry {refusals} time(s)");
+        }
+    }
+}
 fn config(cpus: u32) -> VmConfig {
     let cpus = CpuCount::new(cpus).unwrap();
     VmConfig { cpus, ram: RAM }

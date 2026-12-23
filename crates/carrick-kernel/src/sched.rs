@@ -73,7 +73,7 @@ unsafe impl<A: Arch> Platform for Real<A> {
     ) {
         todo!()
     }
-    unsafe fn queue(seat: &Seat, at: &mut At<'_, Drain>) {
+    unsafe fn queue(seat: *const Seat, at: &mut At<'_, Drain>) {
         todo!()
     }
     fn nudge(seat: &Seat) {
