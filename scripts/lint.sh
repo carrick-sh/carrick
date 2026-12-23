@@ -33,6 +33,13 @@ for cpu in "x86_64-unknown-none carrick-cpu-x86" "aarch64-unknown-none-softfloat
     cargo clippy --locked --no-deps --target "$1" -p carrick-linux-abi -- $guest $door -W clippy::disallowed_types
     # 1.5b adds carrick-guest-linux to that line.
 done
+# Once more with the planted mistakes, which nobody compiles above. `scripts/mistakes.sh` builds there too.
+planted() {
+    RUSTFLAGS="--cfg carrick_planted" CARGO_TARGET_DIR=target/planted cargo clippy --locked "$@"
+}
+planted --workspace --all-targets -- $tests
+planted --target x86_64-unknown-none -p carrick-bare -- $tests
+planted --target aarch64-unknown-none-softfloat -p carrick-bare -- $tests
 # T5 adds:  -p carrick -- $all $door -W clippy::expect_used -W clippy::panic -W clippy::exit
 #           -W clippy::print_stdout -W clippy::print_stderr
 # 1.3a adds:  --exclude carrick-model     to the second line, because it is a test's harness.
