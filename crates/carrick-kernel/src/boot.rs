@@ -8,6 +8,7 @@ use crate::{
     ThreadId,
     control::control,
     job::Job,
+    random::Random,
     sched::{Desk, Real, RunQueue, start},
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE};
@@ -75,7 +76,7 @@ pub fn run_with<A: Arch>(
     let mut at = unsafe { At::enter() };
     if cpu == CpuId(0) {
         let kernel = must(
-            Kernel::<Real<A>>::new(&mut at, kinds).ok(),
+            Kernel::<Real<A>>::new(&mut at, kinds, record.seed).ok(),
             "no memory for the kernel",
         );
         // SAFETY: nobody reads it before `ready`.
@@ -97,6 +98,7 @@ pub struct Kernel<S: Sys> {
     pub(crate) jobs: Pool<Job<S>>,
     pub(crate) requests: &'static Requests<S>,
     last: Locked<LastId, ObjectL, S>,
+    random: Random<S>,
     /// These two are the scheduler's. A personality doesn't know which machine it runs on, and it launches
     /// programs too.
     seat: fn() -> S::Seat,
@@ -108,7 +110,11 @@ impl Law for LastId {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<A: Arch> Kernel<Real<A>> {
-    fn new(at: &mut At<'_, Top>, kinds: Add<Real<A>>) -> Result<&'static Self, NoMemory> {
+    fn new(
+        at: &mut At<'_, Top>,
+        kinds: Add<Real<A>>,
+        seed: [u8; 32],
+    ) -> Result<&'static Self, NoMemory> {
         let mut all = Kinds::new();
         kinds(&mut all, at)?;
         let kernel = Kernel {
@@ -118,6 +124,7 @@ impl<A: Arch> Kernel<Real<A>> {
             jobs: Pool::new::<Real<A>>(),
             requests: ThisCpu::here(at).0.ground.requests,
             last: Locked::new(LastId(0)),
+            random: Random::new(seed),
             seat: Seat::new,
             start: start::<A>,
         };
@@ -125,6 +132,10 @@ impl<A: Arch> Kernel<Real<A>> {
     }
 }
 impl<S: Sys> Kernel<S> {
+    /// Fills it with random bytes that nobody else gets.
+    pub fn random<H: Level>(&self, at: &mut At<'_, H>, into: &mut [u8]) {
+        self.random.fill(at, into)
+    }
     /// A new thread, which any CPU may run from now on. All that can fail comes first.
     pub(crate) fn start(
         &'static self,
