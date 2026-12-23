@@ -117,6 +117,7 @@ mod linux {
         needs_sys: bool,
         needs_dev_pty: bool,
         needs_net_inet: bool,
+        needs_net_later: bool,
         timed_out: bool,
     }
 
@@ -135,6 +136,7 @@ mod linux {
                 needs_sys: false,
                 needs_dev_pty: false,
                 needs_net_inet: false,
+                needs_net_later: false,
                 timed_out: false,
             }
         }
@@ -330,7 +332,7 @@ mod linux {
             rows.extend(h.join().expect("worker panicked"));
         }
         rows.sort_by(|a, b| a.name.cmp(&b.name));
-        mark_duplicates(&mut rows);
+        mark_exact_source_duplicates(&args.probes_dir.join("src/bin"), &mut rows);
 
         let kernel = carrick_ladder::native::linux_kernel_release()
             .unwrap_or_else(|e| format!("unknown ({e})"));
@@ -444,7 +446,11 @@ mod linux {
                 match (-ret) as i32 {
                     12 => "4-level (2^47)",
                     17 if cpu_la57 => "5-level (la57, 2^56)",
-                    other => return format!("unknown (mmap errno {other}; cpu la57={cpu_la57}; address sizes: {addr_sizes})"),
+                    other => {
+                        return format!(
+                            "unknown (mmap errno {other}; cpu la57={cpu_la57}; address sizes: {addr_sizes})"
+                        );
+                    }
                 }
             } else {
                 // SAFETY: unmaps the single PROT_NONE page created immediately above.
@@ -546,7 +552,9 @@ mod linux {
             -999
         } else {
             match exit {
-                Some(Ok(status)) => status.code().unwrap_or_else(|| -status.signal().unwrap_or(99)),
+                Some(Ok(status)) => status
+                    .code()
+                    .unwrap_or_else(|| -status.signal().unwrap_or(99)),
                 _ => -997,
             }
         };
@@ -557,18 +565,20 @@ mod linux {
         }
     }
 
-    /// Runs `exe` inside its own user, mount (fresh `/tmp`), and network (`lo` up) namespace so
-    /// probes never collide over `/tmp` paths or TCP/UDP ports.
+    /// Runs `exe` inside its own user, mount (fresh `/tmp` and `/dev/shm`), and network (`lo` up)
+    /// namespace so probes never collide over temp paths or TCP/UDP ports.
     fn isolated_cmd(cwd: &Path, exe: &Path, trace_file: Option<&Path>) -> Command {
         let mut cmd = Command::new("unshare");
         cmd.args(["--user", "--map-root-user", "--mount", "--net", "sh", "-c"]);
         if let Some(tf) = trace_file {
             cmd.arg(
-                "mount -t tmpfs tmpfs /tmp && ip link set lo up && exec strace -f -qq -s 64 -e trace=all -o \"$1\" \"$2\"",
+                "mount -t tmpfs tmpfs /tmp && mount -t tmpfs tmpfs /dev/shm && ip link set lo up && exec strace -f -qq -s 64 -e trace=all -o \"$1\" \"$2\"",
             );
             cmd.arg("sh").arg(tf).arg(exe);
         } else {
-            cmd.arg("mount -t tmpfs tmpfs /tmp && ip link set lo up && exec \"$1\"");
+            cmd.arg(
+                "mount -t tmpfs tmpfs /tmp && mount -t tmpfs tmpfs /dev/shm && ip link set lo up && exec \"$1\"",
+            );
             cmd.arg("sh").arg(exe);
         }
         cmd.current_dir(cwd);
@@ -615,6 +625,12 @@ mod linux {
                     info.socket_domains.push(args.to_owned());
                     if args.contains("AF_INET") || args.contains("AF_INET6") {
                         info.needs_net_inet = true;
+                    } else if args.contains("AF_NETLINK")
+                        || args.contains("AF_PACKET")
+                        || args.contains("AF_VSOCK")
+                        || args.contains("AF_ALG")
+                    {
+                        info.needs_net_later = true;
                     }
                 }
                 "fcntl" => info.fcntl_cmds.push(args.to_owned()),
@@ -913,6 +929,8 @@ mod linux {
                         .any(|a| a.contains("AF_UNIX") || a.contains("AF_LOCAL"))
                     {
                         bump(&mut slice, &mut reasons, "7", call.clone());
+                    } else if info.needs_net_later {
+                        bump(&mut slice, &mut reasons, "later", call.clone());
                     } else {
                         bump(
                             &mut slice,
@@ -965,20 +983,23 @@ mod linux {
                     }
                 }
                 c if baseline.contains(c) => {}
-                "fork" | "wait4" | "waitpid" | "pipe" | "pipe2" | "read" | "getpid" | "getppid"
-                | "dup" | "dup2" | "dup3" | "close" => {
+                // Exact table from `docs/design/DESIGN.md` section 7 (plus musl x86-64 synonyms).
+                "fork" | "wait4" | "waitid" | "waitpid" | "pipe" | "pipe2" | "read" | "getpid"
+                | "getppid" | "gettid" | "dup" | "dup2" | "dup3" | "close" | "fstat" | "writev"
+                | "set_robust_list" | "rseq" | "prlimit64" | "getrandom" | "uname"
+                | "sched_yield" | "umask" => {
                     bump(&mut slice, &mut reasons, "2", call.clone());
                 }
-                "execveat" | "stat" | "lstat" | "fstat" | "newfstatat" | "access" | "faccessat"
+                "execveat" | "stat" | "lstat" | "newfstatat" | "access" | "faccessat"
                 | "faccessat2" | "readlink" | "readlinkat" | "lseek" | "pread64" | "getdents"
-                | "getdents64" | "getcwd" | "chdir" | "fchdir" | "statx" | "readv" | "writev"
-                | "preadv" | "pwritev" => {
+                | "getdents64" | "getcwd" | "chdir" | "statx" | "readv" | "preadv"
+                | "close_range" | "getuid" | "geteuid" | "getgid" | "getegid" | "sysinfo"
+                | "clock_gettime" | "fadvise64" | "madvise" | "mremap" => {
                     bump(&mut slice, &mut reasons, "3", call.clone());
                 }
-                "vfork" | "futex" | "futex_waitv" | "gettid" | "set_robust_list"
-                | "clock_gettime" | "clock_getres" | "clock_nanosleep" | "nanosleep"
-                | "sched_yield" | "sched_getaffinity" | "sched_setaffinity" | "madvise"
-                | "rseq" | "membarrier" | "mremap" => {
+                "vfork" | "futex" | "futex_waitv" | "clock_getres" | "clock_nanosleep"
+                | "nanosleep" | "sched_getaffinity" | "sched_setaffinity" | "getrusage"
+                | "restart_syscall" | "membarrier" => {
                     bump(&mut slice, &mut reasons, "4", call.clone());
                 }
                 "rt_sigreturn" | "rt_sigsuspend" | "rt_sigtimedwait" | "rt_sigpending"
@@ -986,13 +1007,9 @@ mod linux {
                 | "timerfd_create" | "timerfd_settime" | "timerfd_gettime" | "epoll_create"
                 | "epoll_create1" | "epoll_ctl" | "epoll_wait" | "epoll_pwait" | "epoll_pwait2"
                 | "select" | "pselect6" | "eventfd" | "eventfd2" | "signalfd" | "signalfd4"
-                | "getrusage" | "prlimit64" | "getrlimit" | "setrlimit" | "uname" | "sysinfo"
-                | "getuid" | "geteuid" | "getgid" | "getegid" | "getgroups" | "setgroups"
-                | "getpriority" | "setpriority" | "umask" | "getpgid" | "setpgid" | "getpgrp"
-                | "getsid" | "setsid" | "waitid" | "pidfd_open" | "pidfd_send_signal"
-                | "pidfd_getfd" | "times" | "pause" | "restart_syscall" | "getrandom"
-                | "setuid" | "setgid" | "setreuid" | "setregid" | "setresuid" | "setresgid"
-                | "getresuid" | "getresgid" | "setfsuid" | "setfsgid" => {
+                | "getrlimit" | "setrlimit" | "getpgid" | "setpgid" | "getpgrp" | "getsid"
+                | "setsid" | "pidfd_open" | "pidfd_send_signal" | "pidfd_getfd" | "times"
+                | "pause" => {
                     bump(&mut slice, &mut reasons, "5", call.clone());
                 }
                 "mkdir" | "mkdirat" | "rmdir" | "unlink" | "unlinkat" | "rename" | "renameat"
@@ -1004,12 +1021,14 @@ mod linux {
                 | "vmsplice" | "tee" | "sendfile" | "memfd_create" | "setxattr" | "lsetxattr"
                 | "fsetxattr" | "getxattr" | "lgetxattr" | "fgetxattr" | "listxattr"
                 | "llistxattr" | "flistxattr" | "removexattr" | "lremovexattr" | "fremovexattr"
-                | "pwrite64" | "pwritev2" | "preadv2" | "creat" | "msync" | "mincore" | "mlock"
-                | "munlock" | "mlockall" | "munlockall" | "mlock2" | "sync_file_range"
-                | "chroot" | "fadvise64" => {
+                | "pwrite64" | "pwritev" | "pwritev2" | "preadv2" | "creat" | "msync"
+                | "mincore" | "mlock" | "munlock" | "mlockall" | "munlockall" | "mlock2"
+                | "sync_file_range" | "chroot" | "fchdir" | "flock" => {
                     bump(&mut slice, &mut reasons, "6", call.clone());
                 }
-                "flock" => {
+                "getpriority" | "setpriority" | "setuid" | "setgid" | "setreuid" | "setregid"
+                | "setresuid" | "setresgid" | "getresuid" | "getresgid" | "getgroups"
+                | "setgroups" | "capget" | "capset" | "setfsuid" | "setfsgid" => {
                     bump(&mut slice, &mut reasons, "7", call.clone());
                 }
                 "adjtimex"
@@ -1069,8 +1088,6 @@ mod linux {
                 | "landlock_create_ruleset"
                 | "landlock_add_rule"
                 | "landlock_restrict_self"
-                | "capget"
-                | "capset"
                 | "reboot"
                 | "syslog"
                 | "settimeofday"
@@ -1108,7 +1125,6 @@ mod linux {
                 | "mount_setattr"
                 | "statmount"
                 | "listmount"
-                | "close_range"
                 | "io_cancel"
                 | "io_setup"
                 | "io_submit"
@@ -1140,7 +1156,10 @@ mod linux {
         (slice.to_owned(), reasons)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "passes precomputed paths and build errors per worker"
+    )]
     fn evaluate_probe(
         name: &str,
         bin_src_dir: &Path,
@@ -1314,18 +1333,21 @@ mod linux {
         }
     }
 
-    fn mark_duplicates(rows: &mut [ProbeRow]) {
-        let mut first_seen: BTreeMap<(Vec<String>, String), String> = BTreeMap::new();
+    fn mark_exact_source_duplicates(bin_src_dir: &Path, rows: &mut [ProbeRow]) {
+        let mut first_seen: BTreeMap<String, String> = BTreeMap::new();
         for row in rows.iter_mut() {
-            if !row.build_ok || !row.repeatable || row.lines == 0 || row.action == "leave" {
+            if row.action == "leave" {
                 continue;
             }
-            let key = (row.extra_calls.clone(), row.output_digest.clone());
-            if let Some(orig) = first_seen.get(&key) {
+            let Ok(bytes) = fs::read(bin_src_dir.join(format!("{}.rs", row.name))) else {
+                continue;
+            };
+            let sha = carrick_ladder::native::sha256_hex(&bytes);
+            if let Some(orig) = first_seen.get(&sha) {
                 row.action = "leave".to_owned();
-                row.reason = format!("duplicate of {orig}");
+                row.reason = format!("exact source duplicate of {orig}");
             } else {
-                first_seen.insert(key, row.name.clone());
+                first_seen.insert(sha, row.name.clone());
             }
         }
     }
@@ -1334,7 +1356,7 @@ mod linux {
         let mut out = String::new();
         out.push_str("# Linux test programs (from `origin/main:conformance-probes/`)\n\n");
         out.push_str(&format!(
-            "Generated by `cargo run -p carrick-ladder --bin sort_probes` on `{}` (kernel `{}`, paging `{}`), target `{}` (dynamic vDSO fallback `{}`), **{} runs per probe** ({} sequential + {} parallel, each in its own user/mount/network namespace with a fresh `/tmp` and `lo` up).\n\n",
+            "Generated by `cargo run -p carrick-ladder --bin sort_probes` on `{}` (kernel `{}`, paging `{}`), target `{}` (dynamic vDSO fallback `{}`), **{} runs per probe** ({} sequential + {} parallel, each in its own user/mount/network namespace with a fresh `/tmp`, fresh `/dev/shm`, and `lo` up).\n\n",
             report.arch,
             if report.kernel.is_empty() {
                 "unknown"
