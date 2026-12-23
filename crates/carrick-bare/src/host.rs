@@ -431,9 +431,10 @@ fn run_inner<B: Backend>(
     let Loaded { entry, record, own } = loaded;
     let mut told = record;
     change(&mut told);
-    let at = Gpa(entry.record);
-    let place = ram.bytes(at, size_of_val(&told) as u64);
-    place.expect("inside RAM").copy_from(bytes_of(&told));
+    let (at, len) = (Gpa(entry.record), size_of_val(&told) as u64);
+    let place = ram.bytes(at, len).expect("inside RAM");
+    place.copy_from(bytes_of(&told));
+    ram.wrote(at, len);
     let shared = ram
         .bytes(own, start.own)
         .expect("inside RAM")
