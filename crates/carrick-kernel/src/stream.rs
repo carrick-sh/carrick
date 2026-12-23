@@ -83,6 +83,8 @@ impl<S: Sys> Stream<S> {
     /// Waits for room, and returns once some bytes are in the stream's own buffer. The host may
     /// not have them yet. A stream that is closed says so before anybody looks at the bytes, so wrong ones
     /// don't matter there. No bytes at all are allowed: they wait for room like others, and nothing is sent.
+    ///
+    /// Bare: a count of bytes.
     pub fn write<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
@@ -138,6 +140,8 @@ impl<S: Sys> Stream<S> {
         }
     }
     /// Waits for bytes. 0 is the end of the stream.
+    ///
+    /// Bare: a count of bytes.
     #[expect(clippy::todo, reason = "slice 3: standard input")]
     pub fn read<H: MayWaitForever>(
         &self,
@@ -251,8 +255,12 @@ pub(crate) struct Outgoing<S: Sys> {
     /// A ring, as long as the run of frames that it got.
     buffer: Buffer<S>,
     /// How many bytes were ever written.
+    ///
+    /// Bare until #4616: a position in the stream, in bytes.
     written: u64,
     /// How many of them the host has, or never will. While it has a `Send`, it may have taken more.
+    ///
+    /// Bare until #4616: a position in the stream, in bytes.
     taken: u64,
     /// Somebody copies into what is free.
     copying: bool,
@@ -291,12 +299,14 @@ impl<S: Sys> Outgoing<S> {
             control: Some(control),
         }
     }
+    /// Bare until #4616: a position in the stream, in bytes.
     pub(crate) fn written(&self) -> u64 {
         self.written
     }
     fn has_its_slots(&self) -> bool {
         self.slot.is_some() && self.control.is_some()
     }
+    /// Bare until #4616: how far two positions in the stream are apart, in bytes.
     fn queued(&self) -> u64 {
         self.written - self.taken
     }
@@ -314,6 +324,8 @@ impl<S: Sys> Outgoing<S> {
         }
     }
     /// How many bytes the ring has room for.
+    ///
+    /// Bare: a count of bytes.
     fn free(&self) -> u64 {
         u64::from(self.ring().len) - self.queued()
     }
@@ -328,6 +340,7 @@ impl<S: Sys> Outgoing<S> {
         self.host = host;
         self.taken = self.written;
     }
+    /// Bare until #4616: how far the position in the stream goes on, in bytes.
     fn wrote(&mut self, n: usize) {
         self.copying = false;
         self.written += n as u64;
@@ -377,14 +390,22 @@ pub(crate) enum OutWant {
     /// The channel itself: there are bytes, and the slot is here.
     ToSend,
     /// A job: the host has the first `n` bytes, or never will.
-    Taken(u64),
+    Taken(
+        /// Bare until #4616: a position in the stream, in bytes.
+        u64,
+    ),
 }
 pub(crate) enum OutGot {
     Room(Span),
     /// The host takes no more.
     Broken(HostError),
     /// The ring, and the first byte that the host hasn't taken.
-    ToSend(OwnedSlot, Span, u64),
+    ToSend(
+        OwnedSlot,
+        Span,
+        /// Bare until #4616: a position in the stream, in bytes.
+        u64,
+    ),
     /// No program has the stream, and every byte has gone. The slot is for telling the host, if it knows
     /// the stream at all.
     Over(Option<OwnedSlot>),

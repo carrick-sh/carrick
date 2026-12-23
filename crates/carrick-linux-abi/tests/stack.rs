@@ -2,7 +2,7 @@
 //! Linux gives to the same program.
 use carrick_arch::{PAGE, UserVa};
 use carrick_elf::*;
-use carrick_linux_abi::{Aux, AuxKey, FirstStack, Payload, Program};
+use carrick_linux_abi::{AuxKey, FirstStack, Payload, Program};
 use carrick_wire::Cursor;
 use std::{
     collections::BTreeMap,
@@ -64,7 +64,8 @@ impl Stack {
         assert_eq!(args.len() as u64, count);
         let mut aux = BTreeMap::new();
         loop {
-            let Aux { key, value } = at.take().unwrap();
+            // An `Aux`, but nobody else ever wants to know its number.
+            let (key, value): (AuxKey, u64) = (at.take().unwrap(), at.take().unwrap());
             if key == AuxKey::NULL {
                 return Found { args, env, aux };
             }

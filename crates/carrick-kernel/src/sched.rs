@@ -38,6 +38,8 @@ pub struct ThisCpu<S: Sys> {
     space: Cell<Option<Ref<Space<S>>>>,
     pub(crate) ground: Ground<S>,
     /// The number of the thread that runs here, for the trace. 0 is none.
+    ///
+    /// Bare until #4616: a thread's number, for the trace.
     pub(crate) thread: Cell<u64>,
     /// An interrupt, an answer of the host or a time has come here since this CPU last looked for a thread, and may
     /// have made one ready. Or somebody here has put a [prompt](Thread::is_prompt) thread first in the queue, and no
@@ -319,17 +321,27 @@ pub(crate) struct RunQueue {
     first: Option<NonNull<Seat>>,
     last: Option<NonNull<Seat>>,
     /// All of the machine's CPUs, a bit for each. So are the next three.
+    ///
+    /// Bare until #4616: a set of CPUs, a bit for each.
     all: u64,
     /// These found nothing to run and sleep, and nobody has woken them since.
+    ///
+    /// Bare until #4616: a set of CPUs, a bit for each.
     asleep: u64,
     /// These have been woken, and have neither taken a thread yet nor gone to sleep again. Each takes the first one
     /// that it finds, and the next one after that. So no [prompt](Thread::is_prompt) thread needs another CPU.
+    ///
+    /// Bare until #4616: a set of CPUs, a bit for each.
     coming: u64,
     /// These of them will wake by themselves: they have set their alarm, or the host owes them a reply.
+    ///
+    /// Bare until #4616: a set of CPUs, a bit for each.
     expecting: u64,
     life: Life,
     /// How many objects wait. A CPU adds what is new on its side only as it goes to sleep, so this is right when
     /// all of them do.
+    ///
+    /// Bare: a count of objects that wait. One CPU alone may be below 0.
     waiting: isize,
 }
 // SAFETY: a seat in the queue belongs to the queue.
@@ -343,6 +355,7 @@ enum Wakes {
     ByItself,
     IfAnotherWants,
 }
+/// Bare until #4616: a set of CPUs, a bit for each.
 fn bit(cpu: CpuId) -> u64 {
     1 << cpu.0
 }
@@ -353,6 +366,7 @@ enum Joins {
     /// It is [prompt](Thread::is_prompt).
     AtTheFront,
 }
+/// Bare until #4616: a set of CPUs, a bit for each.
 fn each(cpus: u64) -> impl Iterator<Item = CpuId> {
     let all = (0..u64::BITS).map(CpuId);
     all.filter(move |cpu| cpus & bit(*cpu) != 0)
@@ -372,13 +386,20 @@ enum Rest {
     No,
     Sleep,
     /// As the last of all. That many objects wait. Only a checked build wants to know.
-    Last(isize),
+    Last(
+        /// Bare: a count of objects that wait.
+        isize,
+    ),
     /// The same, and nothing is coming that could wake a CPU. Only one CPU ever hears this.
-    ForEver(isize),
+    ForEver(
+        /// Bare: a count of objects that wait.
+        isize,
+    ),
     /// That has been seen to.
     Halt,
 }
 impl RunQueue {
+    /// Bare: a count of CPUs.
     pub(crate) fn new(cpus: u32) -> RunQueue {
         RunQueue {
             first: None,
@@ -486,6 +507,8 @@ impl RunQueue {
     }
     /// `more` is how many objects have enrolled on this CPU since it last slept, less those that it has granted or
     /// taken back.
+    ///
+    /// Bare: a count of objects that wait. One CPU alone may be below 0.
     fn sleep(&mut self, cpu: CpuId, wakes: Wakes, more: isize) -> Rest {
         if self.first.is_some() && !wrong!(SleepsBesideAThread) {
             return Rest::No;
@@ -695,6 +718,8 @@ pub(crate) fn may_run<A: Arch>(thread: Ref<Thread<Real<A>>>) {
 }
 
 /// The first thing on a new stack. The thread finds itself through this CPU.
+///
+/// Bare: what `switch` hands to every new stack. Nobody looks at it.
 extern "C" fn begin<A: Arch>(_: usize) -> ! {
     let seat = must(Desk::<A>::here().seat.get(), "nobody runs here");
     // SAFETY: the thread's count on itself keeps both, until this CPU has left the stack. The count stays in the
@@ -718,6 +743,8 @@ pub(crate) struct Desk<A: Arch> {
     /// It has woken, and takes the lock only to ask whether it may go on. Nobody else may have it during a check.
     asks: Cell<bool>,
     /// What this CPU's [`DrainList::enrolled`] was when the run queue last heard of it.
+    ///
+    /// Bare: a count of objects that wait. One CPU alone may be below 0.
     told: Cell<isize>,
     crash: &'static CrashRecord,
     /// Who runs here, unless this CPU is on its own stack.
@@ -819,6 +846,8 @@ impl<A: Arch> Desk<A> {
     }
     /// Returns once there is a thread to run: `again`, or the first in the queue. If there will never be one, it
     /// says how many objects wait, and no other CPU goes on. Only one CPU ever hears that.
+    ///
+    /// Bare: a count of objects that wait.
     fn next(
         &self,
         at: &mut At<'_, Drain>,
@@ -920,6 +949,8 @@ impl<A: Arch> Desk<A> {
     }
     /// All CPUs are idle, and none of the others goes on before [`Checker::end`]. This gives up if anybody should
     /// have gone on. In a checked build only, because it takes time for each thread.
+    ///
+    /// Bare: a count of objects that wait.
     fn look_at_everything(
         &self,
         at: &mut At<'_, Drain>,
@@ -965,6 +996,8 @@ impl<A: Arch> Desk<A> {
         self.name(0);
     }
     /// Who runs here, for the trace, and for whoever reads the wreckage.
+    ///
+    /// Bare until #4616: a thread's number, for the trace.
     fn name(&self, thread: u64) {
         self.cpu.thread.set(thread);
         if !wrong!(PanicHasNoThread) {

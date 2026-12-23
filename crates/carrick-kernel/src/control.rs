@@ -89,6 +89,8 @@ fn wait<S: Sys, T: State>(
 }
 
 /// Only a broken host sends what makes no sense, and then nothing that it says is worth anything.
+///
+/// Bare: a count of bytes, as the host has sent it.
 fn read<S: Sys>(
     at: &mut At<'_, Top>,
     buffer: &Racy<'_>,

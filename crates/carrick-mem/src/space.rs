@@ -77,8 +77,11 @@ fn may(rights: Rights, access: Access) -> bool {
 /// They are numbers, because a mapping may end where the user half does, and no [`UserVa`] is there.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Gaps {
+    /// Bare: an address that may be just behind the user half.
     start: u64,
+    /// Bare: an address that may be just behind the user half.
     end: u64,
+    /// Bare: a count of bytes.
     widest: u64,
 }
 impl<S: Sys> About<UserVa, Mapping<S>> for Gaps {
@@ -95,6 +98,8 @@ impl<S: Sys> About<UserVa, Mapping<S>> for Gaps {
     }
 }
 /// The first address behind them, which may be the end of the user half.
+///
+/// Bare: an address that may be just behind the user half.
 fn end_of(at: UserVa, pages: Pages) -> u64 {
     at.get() + (pages.0 * PAGE) as u64
 }
@@ -110,11 +115,15 @@ fn whole(start: UserVa, pages: Pages) -> Option<VaRange> {
     fits.then_some(VaRange { start, pages })
 }
 /// Page number `n` of a range that has it.
+///
+/// Bare: how many pages of the range come before it.
 pub(crate) fn page_of(range: VaRange, n: usize) -> UserVa {
     let va = UserVa::new(range.start.get() + (n * PAGE) as u64);
     must(va, "a range is in the user half")
 }
 /// Pieces of a range, each short enough for one hold of the lock. With the number of the first page.
+///
+/// Bare: how many pages of the range come before the piece.
 fn in_turns(range: VaRange) -> impl Iterator<Item = (usize, VaRange)> {
     (0..range.pages.0).step_by(AT_ONCE).map(move |first| {
         let pages = Pages((range.pages.0 - first).min(AT_ONCE));
@@ -279,6 +288,7 @@ type Sets<'l, S> = Map<*const Front<S>, (&'l Front<S>, Ref<Front<S>>), S>;
 /// Places in the list, taken before anything in it changes.
 struct Rooms<S: Sys>([Option<Room<S>>; 3]);
 impl<S: Sys> Rooms<S> {
+    /// Bare: a count of pages.
     fn new<H: MaySleep>(at: &mut At<'_, H>, n: usize) -> Result<Rooms<S>, NoMemory> {
         let mut rooms = Rooms([const { None }; 3]);
         for place in rooms.0.iter_mut().take(n) {
@@ -437,6 +447,7 @@ impl<S: Sys> Front<S> {
 #[derive(Clone, Copy)]
 struct Nth(usize);
 impl<S: Sys> Slots<S> {
+    /// Bare: a count of blocks.
     fn empty<H: MaySleep>(at: &mut At<'_, H>, blocks: usize) -> Result<Slots<S>, NoMemory> {
         let mut all = Array::new();
         all.reserve(at, blocks)?;
@@ -972,6 +983,7 @@ pub enum AccessError {
     NoMemory,
     /// `done` bytes were copied before it.
     Fault {
+        /// Bare: a count of bytes.
         done: usize,
     },
 }
@@ -1022,8 +1034,15 @@ pub enum Mapped<S: Sys> {
     /// Takes up addresses, and nothing else.
     Reserved,
     /// Private pages over an object, or over zeros.
-    Private(Option<(Ref<MemObject<S>>, u64)>),
-    Shared(Ref<MemObject<S>>, u64),
+    Private(
+        /// Bare until #4616: an offset in the object, in pages.
+        Option<(Ref<MemObject<S>>, u64)>,
+    ),
+    Shared(
+        Ref<MemObject<S>>,
+        /// Bare until #4616: an offset in the object, in pages.
+        u64,
+    ),
 }
 
 /// Pages that spaces can map: a file's, or shared memory.
@@ -1051,6 +1070,8 @@ struct PageMap<S: Sys> {
 #[expect(clippy::todo, reason = "slice 3: objects")]
 impl<S: Sys> State for PageMap<S> {
     /// This page has settled: it is present, or it is certain that it can't be.
+    ///
+    /// Bare until #4616: which page of the object.
     type Want = u64;
     type Got = Option<PageRef<S>>;
     const NAME: &'static str = "a page";

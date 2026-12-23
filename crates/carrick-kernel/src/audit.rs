@@ -12,7 +12,9 @@ pub struct Finding(pub &'static str);
 
 /// Text for whoever has to explain why nothing moves. What doesn't fit is left out.
 pub struct StallReport {
+    /// Bare: room for the report's text.
     text: [u8; StallReport::LEN],
+    /// Bare: how many bytes of it are text.
     len: usize,
 }
 impl StallReport {

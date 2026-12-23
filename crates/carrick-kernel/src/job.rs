@@ -42,6 +42,8 @@ struct Now<S: Sys> {
     /// How it was, from then on, until the host has been told.
     news: Option<News>,
     /// How many of its streams are empty.
+    ///
+    /// Bare: a count of streams.
     empty: usize,
 }
 impl<S: Sys> Law for Now<S> {
