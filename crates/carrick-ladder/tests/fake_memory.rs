@@ -10,10 +10,10 @@ mod shared_tests;
 mod space_tests;
 
 use carrick_arch::{Access, Arch, KernelStack, PAGE, Pages, Trap, VaRange};
-use carrick_bare::Shared;
+use carrick_bare::{Meeting, Shared};
 use carrick_ladder::{
     alone::{alone, stops},
-    fake_cpu::{Fake, FakeCpu, Refuse, Setup, Step},
+    fake_cpu::{Fake, FakeCpu, Refuse, Setup, Step, at_look},
     one_each::{OwnSeat, own_errands},
 };
 use carrick_mem::{
@@ -27,13 +27,16 @@ use memory_tests::{free_frames, out};
 use space_tests::{Active, READ, RUN, Space, WRITE, map, protect, range, unmap, va};
 use std::{
     array,
+    cell::{Cell, RefCell},
     collections::BTreeSet,
     iter, mem,
+    ptr::null_mut,
+    rc::Rc,
     sync::{
         LazyLock,
         atomic::{
-            AtomicU32,
-            Ordering::{Relaxed, SeqCst},
+            AtomicPtr, AtomicU32,
+            Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
     },
     time::Instant,
@@ -917,6 +920,94 @@ fn a_fork_without_memory_leaves_the_parent() {
                 pieces > 1,
                 "the space and its mappings are pieces of the heap"
             )
+        })
+    })
+}
+/// Another CPU kills a thread while it forks a big space, at sixty places from the first page to the last. The fork ends
+/// within one turn, which is 64 pages. Nothing is left of the child, and no page counts it any more.
+#[test]
+fn a_kill_ends_a_fork_within_a_turn() {
+    static KILL: Meeting = Meeting::new("a kill comes in the middle of a fork");
+    static WHO: AtomicPtr<Word<Fake>> = AtomicPtr::new(null_mut());
+    const KILLS: u32 = if cfg!(miri) { 3 } else { 60 };
+    /// For each page four page tables, and its place in the set.
+    const TURN: u32 = 64 * 5;
+    alone("a_kill_ends_a_fork_within_a_turn", || {
+        on(2, 16 << 20, 0, |cx| {
+            if cx.cpu.0 == 1 {
+                let mut kill = KILL.comes(KILLS);
+                for _ in 0..KILLS {
+                    kill.wait();
+                    // SAFETY: a leaked one, stored before the other CPU came there.
+                    let who = unsafe { &*WHO.load(Acquire) };
+                    who.kill(&mut cx.at);
+                    kill.come()
+                }
+                return;
+            }
+            // Two long mappings, some that are shorter than a turn, and many without a page.
+            let parent = |cx: &mut Cx| {
+                let space = Active::own(cx);
+                let short = (0..40).map(|n| (1000 + 2 * n, 1));
+                for (first, len) in [(0, 300), (512, 300)].into_iter().chain(short) {
+                    map(cx, &space, Some(pages(first, 1).start), len, WRITE).expect("room");
+                }
+                for n in 0..500 {
+                    let reserved = NewMapping {
+                        at: Some(pages(2000 + 2 * n, 1).start),
+                        pages: Pages(1),
+                        rights: READ,
+                        what: Mapped::Reserved,
+                    };
+                    space.map(&mut cx.at, &cx.me, reserved).expect("room");
+                }
+                space
+            };
+            let space = parent(cx);
+            let (child, looks) = at_look(u32::MAX, || (), || shared_tests::fork(cx, &space));
+            drop((child, space));
+            cx.drain();
+
+            let kill = Rc::new(RefCell::new(KILL.stays(KILLS)));
+            let pieces = || Fake::counts()[Count::PieceOut as usize];
+            let by_then = Rc::new(Cell::new(0));
+            let mut most = 0;
+            for n in 0..KILLS {
+                let space = parent(cx);
+                let word = Box::leak(Box::new(Word::new(OwnSeat::default())));
+                WHO.store(word, Release);
+                // SAFETY: this thread's own. The one before is never used again.
+                cx.me = unsafe { Current::new(word) };
+                let (at, kill, then) = (looks / KILLS * n, kill.clone(), by_then.clone());
+                let stay = move || {
+                    then.set(pieces());
+                    kill.borrow_mut().stay()
+                };
+                let (new, all) = at_look(at, stay, || space.duplicate(&mut cx.at, &cx.me));
+                let more = all - at;
+                assert!(
+                    more <= TURN && matches!(new, Err(NoFork::Killed(_))),
+                    "a fork went on for {more} looks, after a kill at {at} of {looks}: {:?}",
+                    new.err()
+                );
+                most = most.max(more);
+                // Each mapping of the child is a piece of the heap.
+                let more = pieces() - by_then.get();
+                assert!(more <= 64, "a fork went on for {more} pieces of the heap");
+                // As a kernel does it before it goes back.
+                cx.drain();
+                let copies = Fake::counts()[Count::PageCopied as usize];
+                for page in [0, 299, 512, 811, 1000, 1078] {
+                    let at = pages(page, 1).start;
+                    shared_tests::write(cx, &space, at, 1).expect("it may be written");
+                }
+                let more = Fake::counts()[Count::PageCopied as usize] - copies;
+                assert_eq!(more, 0, "a page still counts a child that never was");
+                drop(space);
+                cx.drain();
+                nothing_is_out(cx, &format!("a kill at {at} of {looks}"))
+            }
+            println!("at most {most} looks of {looks} after a kill")
         })
     })
 }

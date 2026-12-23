@@ -405,7 +405,7 @@ impl<S: Sys> Space<S> {
     pub fn map(&self, at: &mut At<Top>, me: &Current<S>, m: NewMapping<S>) -> Result<UserVa, MapError>;  // if one of the three fails, nothing has changed
     pub fn unmap(&self, at: &mut At<Top>, me: &Current<S>, range: VaRange) -> Result<(), MapError>;
     pub fn protect(&self, at: &mut At<Top>, me: &Current<S>, range: VaRange, to: Option<Rights>) -> Result<(), MapError>;
-    pub fn duplicate(&self, at: &mut At<Top>, me: &Current<S>) -> Result<Ref<Space<S>>, NoFork>;  // child tables empty. If it fails, nothing has changed
+    pub fn duplicate(&self, at: &mut At<Top>, me: &Current<S>) -> Result<Ref<Space<S>>, NoFork>;  // child tables empty. If it fails, no program sees a difference
     pub fn resolve<H: MayWaitForever>(&self, at: &mut At<H>, me: &Current<S>, va: UserVa, k: Access) -> Result<(), AccessError>;
 }
 /// The only way kernel code touches user memory.

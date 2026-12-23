@@ -118,6 +118,8 @@ carrick_wire::mistakes! {
     /// Nobody may write to any page any more, and only then there is no memory for the new space.
     ForkLowersFirst => ["carrick-ladder a_fork_without_memory_leaves_the_parent"
         says "the parent lost a right"];
+    /// Somebody is killed while it forks, and goes on to the last page.
+    AForkIsDeaf => ["carrick-ladder a_kill_ends_a_fork_within_a_turn" says "a fork went on"];
     /// The old page's entry has gone, and only then there is no memory for the new page.
     BreakTakesOutFirst => ["carrick-ladder a_repair_without_memory_changes_nothing" says "a page went"];
     /// The CPUs still have the old code of the frame that a copied page gets.
