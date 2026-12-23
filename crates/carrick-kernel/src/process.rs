@@ -1,7 +1,7 @@
 //! Processes: who is in one, and how it ends (LEAVE).
 use crate::{
-    Begin, Container, Cx, Kernel, Launch, NoMoreStarts, ProcessRole, Program, Roles, Thread,
-    ThreadId,
+    Begin, Container, Cx, Kernel, Launch, NoMoreStarts, ProcessRole, Program, Roles, ThisCpu,
+    Thread, ThreadId,
     drain::{drain_here, drain_quietly},
 };
 use carrick_mem::{Pooled, Ref, Space, Sys, Vacant};
@@ -169,6 +169,9 @@ impl<S: Sys> Process<S> {
         }
         if wrong!(ItsOutputsRingAlone) {
             drain_here::<S>(&mut at.lend())
+        }
+        if wrong!(NobodyRingsForWhoLeaves) {
+            ThisCpu::<S>::here(&mut at).0.host.must_ring.set(false)
         }
         if !wrong!(ClosedBeforeItsRoleEnds) {
             drop(self.members.with(&mut at, |members, _| members.close()))

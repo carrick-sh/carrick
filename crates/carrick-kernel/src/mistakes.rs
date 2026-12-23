@@ -163,6 +163,11 @@ carrick_wire::mistakes! {
         "carrick-ladder hello_makes_exactly_these_requests" says "trips to the host"];
     /// The host hears that a program's outputs are closed, and in a second trip that it has ended.
     ItsOutputsRingAlone => ["carrick-ladder hello_makes_exactly_these_requests" says "trips to the host"];
+    /// A thread on its way out leaves the bell to the next one, and that one doesn't know. So the host hears of a closed
+    /// output whenever somebody rings for something else.
+    NobodyRingsForWhoLeaves => [
+        "carrick-guest-linux calls::a_closed_output_is_heard_beside_a_busy_program" says "nobody rings",
+        "carrick-guest-linux calls::a_closed_output_is_heard_before_the_cpu_sleeps" says "nobody rings"];
     /// The host may have stopped looking, and nobody tells it that there is more.
     NobodyRings => ["carrick-ladder the_first_line" says "the kernel wasn't up in"];
     /// A CPU takes the replies, and only then clears the note that brought it there.

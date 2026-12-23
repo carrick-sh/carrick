@@ -9,7 +9,7 @@ use carrick_kernel::*;
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{FakeCpu, FakeRegs, Host, Step},
-    hosted::{ROOM, Slow, boot_with, code, launch_as, refused, stop},
+    hosted::{ROOM, Slow, boot_with, code, launch_as, only_one_is_at, refused, stop},
 };
 use carrick_linux_abi::{Answer, Call, Errno, Iovec, LINUX, Payload, Word, X86_64, x86_64::*};
 use carrick_mem::{Ref, Sys};
@@ -98,7 +98,10 @@ fn program(steps: &[Step], data: &[u8]) -> Vec<u8> {
     payload
 }
 fn boot() -> Host {
-    boot_with(2, 64 << 20, |record, cpu| {
+    boot_on(2)
+}
+fn boot_on(cpus: u32) -> Host {
+    boot_with(cpus, 64 << 20, |record, cpu| {
         run::<FakeCpu>(record, cpu, |kinds, at| {
             let (linux, last) = (Linux::default(), Mutex::new(None));
             kinds.add(at, Watched { linux, last })
@@ -288,6 +291,69 @@ fn an_output_closes_with_its_last_descriptor() {
         runs(&mut host, 4, &program(&[], &[]));
         stop(host)
     })
+}
+
+/// There's one CPU, and its next program computes for ever.
+#[test]
+fn a_closed_output_is_heard_beside_a_busy_program() {
+    alone(
+        "calls::a_closed_output_is_heard_beside_a_busy_program",
+        || an_output_closes_and_nothing_follows(true),
+    )
+}
+/// Or it has nothing else to do.
+#[test]
+fn a_closed_output_is_heard_before_the_cpu_sleeps() {
+    alone(
+        "calls::a_closed_output_is_heard_before_the_cpu_sleeps",
+        || an_output_closes_and_nothing_follows(false),
+    )
+}
+/// The host hasn't answered an earlier report, so the program's end can't be told yet. What closes its output has to ring
+/// for that alone, as it must if the program's container goes on. (With two processes in one container, once there is a fork.)
+fn an_output_closes_and_nothing_follows(beside_a_busy_program: bool) {
+    let mut host = boot_on(1);
+    let here = u64::from(DATA);
+    let there = here + 1024;
+    let close_none = call(SYS_CLOSE, [9]);
+    host.hold(here);
+    let first = program(&[Step::Load(here), close_none], &[]);
+    launch_as(&mut host, LINUX, 1, [0, 1, 0], &first);
+    let mut slow = Slow::new(ROOM);
+    let open = slow.keep_the_open(&mut host);
+    let loaded = slow.keep(&mut host, |_, asked| {
+        matches!(asked, Request::Report { .. })
+    });
+    assert_eq!(loaded.len(), 1, "the first program has loaded");
+    only_one_is_at(&host, here);
+
+    slow.take(&mut host, open);
+    if beside_a_busy_program {
+        // It waits behind the first one, and then has the CPU for as long as the test wants.
+        host.hold(there);
+        let busy = program(&[Step::Load(there)], &[]);
+        launch_as(&mut host, LINUX, 2, [0; 3], &busy);
+    }
+    host.let_go(here);
+    let next = host.next_request().map(|asked| {
+        let what = asked.request;
+        slow.take(&mut host, asked);
+        what
+    });
+    let closed = matches!(next, Some(Request::Close { .. }));
+    assert!(closed, "an output is closed, and nobody rings: {next:?}");
+    let more = host.next_request();
+    assert!(more.is_none(), "nothing follows it: {more:?}");
+    if beside_a_busy_program {
+        only_one_is_at(&host, there);
+        host.let_go(there)
+    }
+    for asked in loaded {
+        slow.take(&mut host, asked)
+    }
+    slow.serve(&mut host, |_, _| ());
+    assert!(slow.news.contains(&(1, ENDED)), "{:?}", slow.news);
+    stop(host)
 }
 
 /// Linux does something there, and we don't yet. So these answer ENOSYS, and the kernel counts them.

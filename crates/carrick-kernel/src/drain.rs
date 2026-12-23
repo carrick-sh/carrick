@@ -12,8 +12,21 @@ pub fn drain_here<S: Sys>(at: &mut At<'_, Drain>) {
     drain_quietly::<S>(at);
     ThisCpu::<S>::here(at).0.host.ring()
 }
-/// The same without the doorbell, for a thread on its way out: one more drain follows before its CPU does anything else.
-/// So the host hears in one trip that a program's outputs are closed, and that it has ended.
+/// The same without the doorbell, for a thread on its way out. So the host hears in one trip that a program's outputs are
+/// closed, and that it has ended.
+///
+/// **Who rings then?** The same CPU, whatever comes next. A thread that leaves doesn't sleep any more, and nothing takes
+/// its CPU away in the kernel. So it goes to [`Desk::turn`](crate::sched::Desk::turn), and that one begins with
+/// `catch_up`, which ends with a [`drain_here`], before it looks who is next:
+///
+/// | What comes next | The bell comes before |
+/// |---|---|
+/// | the program has ended with it | its report, or with it if that can go at once |
+/// | its container goes on, because another process still runs | anything else. Nobody has a report to send, and nobody needs one |
+/// | this CPU runs another thread, which may compute for ever | that one's first step |
+/// | this CPU goes idle | it sleeps |
+///
+/// Nobody else may use this, unless as much is true of it.
 pub(crate) fn drain_quietly<S: Sys>(at: &mut At<'_, Drain>) {
     loop {
         // SAFETY: an errand gets a token that can't sleep.
