@@ -123,6 +123,8 @@ unsafe impl<const ONE: bool> Platform for Os<ONE> {
         // SAFETY: `on_a_cpu` set it to clocks of this type, which outlive the thread.
         unsafe { &(*clocks.cast::<[Timers<Self>; 2]>())[cpu] }
     }
+    /// Somebody ticks every clock all the time.
+    fn earlier(_: &Timers<Self>) {}
     fn try_again(tries: u32) -> bool {
         std::hint::spin_loop();
         tries < 50

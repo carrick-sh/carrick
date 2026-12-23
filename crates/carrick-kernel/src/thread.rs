@@ -1,12 +1,20 @@
 //! Threads, and what kernel code running on one can reach.
-use crate::{First, Kernel, Launch, Personality, Process, ThisCpu, ThreadRole, drain_here};
-use carrick_arch::{Arch, UserRegs, UserVa};
-use carrick_mem::{Pooled, Ref, Space, Sys, UserRange};
+use crate::{
+    First, Kernel, Launch, Personality, Process, ThisCpu, ThreadRole, Trouble, drain_here,
+    trace::{count, trace},
+};
+use carrick_arch::{Arch, Trap, UserRegs, UserVa};
+use carrick_mem::{AccessError, Pooled, Ref, Space, Sys, UserRange};
 use carrick_sync::{
     Alert, At, AtomPtr, Current, Drain, Keep, Killed, Law, Level, Locked, ObjectL, Top, Word,
 };
-use carrick_wire::{End, Racy, check, must};
-use core::{marker::PhantomData, ops::Deref, ptr::null_mut, sync::atomic::Ordering::Relaxed};
+use carrick_wire::{Count, End, Event, Racy, check, must, wrong};
+use core::{
+    marker::PhantomData,
+    ops::Deref,
+    ptr::null_mut,
+    sync::atomic::Ordering::{Relaxed, SeqCst},
+};
 
 /// The core's own number for a thread. A program never sees it. The first is 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,12 +118,13 @@ impl<S: Sys> Thread<S> {
             thread: self,
             program,
             regs: &mut regs,
+            over: false,
         };
         let loaded = kind.load(&mut cx, &what);
         drop(what);
         program.process.has_loaded(&mut cx.at, loaded);
         if loaded.is_ok() {
-            todo!("T4b: user mode")
+            cx.run()
         }
         cx.leave()
     }
@@ -147,7 +156,9 @@ impl<S: Sys> ActiveSpace<S> {
     fn leave(self, thread: &Thread<S>, at: &mut At<'_, Top>) {
         thread.space.store(null_mut(), Relaxed);
         let (cpu, _) = ThisCpu::<S>::here(at);
-        cpu.leave_space();
+        if !wrong!(CpuKeepsADeadSpace) {
+            cpu.leave_space();
+        }
     }
 }
 impl<S: Sys> Deref for ActiveSpace<S> {
@@ -167,6 +178,8 @@ pub struct Cx<'a, S: Sys> {
     thread: &'a Thread<S>,
     program: &'a Program<S>,
     regs: &'a mut <S::A as Arch>::Regs,
+    /// The program runs no further.
+    over: bool,
 }
 impl<'a, S: Sys> Cx<'a, S> {
     pub fn kernel(&self) -> &'static Kernel<S> {
@@ -180,11 +193,62 @@ impl<'a, S: Sys> Cx<'a, S> {
     }
     /// Only a process sets its own code. The thread ends when it next leaves the kernel.
     pub fn end_process(&mut self, end: End) {
-        todo!("T4b: user mode")
+        self.program.process.ends_itself(&mut self.at, end);
+        self.over = true
     }
     /// For long loops. A drain point, and lets another thread run if one should.
     pub fn breathe(&mut self) -> Result<(), Killed> {
         todo!("slice 2: long loops")
+    }
+    /// The program runs, and whatever stops it is seen to, until it is over.
+    fn run(&mut self) {
+        if !wrong!(NewProgramSeesOldVectors) {
+            S::A::load_extra(&Default::default())
+        }
+        while !self.over {
+            // A call or a fault may have let an object go. If it has set a time, `enter_user` is back at
+            // once, and `catch_up` sees to that.
+            if !wrong!(CallsErrandsWait) {
+                drain_here::<S>(&mut self.at.lend())
+            }
+            check(
+                self.space.is_active(),
+                "a CPU runs a program, and has another space than the program's",
+            );
+            trace::<S>(Event::EnterUser, self.regs.pc(), 0);
+            let trap = S::A::enter_user(self.regs);
+            trace::<S>(Event::LeaveUser, self.regs.pc(), 0);
+            self.see_to(trap)
+        }
+    }
+    fn see_to(&mut self, trap: Trap) {
+        let role = &self.program.role;
+        match trap {
+            Trap::Syscall { imm } => {
+                count::<S>(Count::Call);
+                role.syscall(self, imm)
+            }
+            Trap::PageFault { va, access } => {
+                count::<S>(Count::Fault);
+                match self.space.resolve(&mut self.at, &self.me, va, access) {
+                    Ok(()) => {}
+                    Err(AccessError::Fault { .. }) => {
+                        if !wrong!(FaultEndsNobody) {
+                            role.trouble(self, Trouble::Memory { va, access })
+                        }
+                    }
+                    Err(AccessError::Killed(_)) => todo!("1.2b: kills"),
+                }
+            }
+            Trap::Fault(fault) => role.trouble(self, Trouble::Cpu(fault)),
+            Trap::Pending if wrong!(ProgramHidesTheClock) => {
+                S::A::cpu().pending.swap(0, SeqCst);
+            }
+            Trap::Pending => {
+                let (cpu, mut at) = ThisCpu::<S>::here(&mut self.at);
+                cpu.catch_up(&mut at);
+            }
+        }
     }
     /// How a thread goes (LEAVE). In slice 1 every thread is its process's last.
     fn leave(self) {
@@ -199,8 +263,10 @@ impl<'a, S: Sys> Cx<'a, S> {
         let mut exiting = Exiting { at, me, thread };
         program.role.ending(&mut exiting);
         let Exiting { mut at, .. } = exiting;
-        // What it has dropped ends now. So a pipe's last writer goes before anybody sees the process end.
-        drain_here::<S>(&mut at.lend());
+        // What it has dropped ends now. So a pipe's last writer goes before the process's role ends.
+        if !wrong!(ThreadsErrandsWait) {
+            drain_here::<S>(&mut at.lend())
+        }
         space.leave(thread, &mut at);
         program.process.last_out(at);
     }
