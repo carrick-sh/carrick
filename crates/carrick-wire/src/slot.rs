@@ -2,10 +2,15 @@
 //!
 //! Nothing in a slot says when it is ready. Its number goes through a [`Ring`] after it has been written,
 //! and whoever takes the number out sees all of it.
-use crate::{Atomics, Gpa, JobId, MAX_CPUS, News, Offer, Ring, laid_out, low_half, numbered};
+use crate::{
+    Atomics, Gpa, JobId, MAX_CPUS, News, Offer, Ring, Shared, laid_out, low_half, numbered, order,
+};
 use core::{
     mem::offset_of,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
+    sync::atomic::{
+        AtomicU32, AtomicU64,
+        Ordering::{Acquire, Relaxed, Release},
+    },
 };
 
 /// How many requests a machine can have out at once.
@@ -29,6 +34,39 @@ pub const MOST_BYTES: u32 = 1 << 20;
 pub struct Span {
     pub at: Gpa,
     pub len: u32,
+}
+impl Span {
+    /// This is a ring, and byte `n` of a stream lies at `n` modulo its length. Up to `len` bytes from number `from`
+    /// on, as far as they lie in one piece.
+    pub fn piece(self, from: u64, len: u64) -> Span {
+        let size = self.len.into();
+        let start = from.checked_rem(size).unwrap_or(0);
+        Span {
+            at: Gpa(self.at.0.wrapping_add(start)),
+            len: low_half(len.min(size.wrapping_sub(start))),
+        }
+    }
+}
+
+/// How many bytes a stream has had in all, wherever that number lies. The kernel raises it as the program writes, also
+/// while the host takes what came before.
+///
+/// `model.rs` tries that in every order, with this same `wrote` and `waiting`.
+pub struct Written<'a, A>(pub &'a A);
+impl<A: Shared<u64>> Written<'_, A> {
+    /// See [`Slot::wrote`].
+    pub fn wrote(&self, n: u64) {
+        self.0.store(n, order!(Release, WrittenIsRelaxed));
+    }
+    /// See [`Slot::waiting`].
+    pub fn waiting(&self, ring: Span, from: u64) -> Result<Span, BadSlot> {
+        let written = self.0.load(order!(Acquire, WaitingIsRelaxed));
+        let waiting = written.wrapping_sub(from);
+        if waiting > ring.len.into() && !crate::wrong!(MoreThanARingPasses) {
+            return Err(BadSlot);
+        }
+        Ok(ring.piece(from, waiting))
+    }
 }
 
 /// What the guest wants. Each says only what it needs, so a slot that says more is malformed. Slice 8 adds
@@ -164,6 +202,8 @@ numbered! {
 
 /// One request and its reply, in RAM. Everything up to `data` is the request. The reply that lies behind it
 /// is still the last one while the next request is out, and nobody reads the padding.
+///
+/// `written` belongs to neither. It changes while a `Send` is out.
 #[repr(C, align(128))]
 pub struct Slot {
     op: AtomicU32,
@@ -172,7 +212,9 @@ pub struct Slot {
     data: [[AtomicU64; 2]; 3],
     count: AtomicU64,
     error: AtomicU32,
-    _pad: [AtomicU32; 7],
+    _pad: AtomicU32,
+    written: AtomicU64,
+    _pad2: [AtomicU32; 4],
 }
 
 /// A slot, or the number of one, that makes no sense. No correct kernel writes such a request, and no
@@ -212,6 +254,18 @@ impl Slot {
         } else {
             Err(BadSlot)
         }
+    }
+    /// Guest side, for the slot that a stream sends with. All bytes of the stream before number `n` lie in its ring, or
+    /// have been there, and whoever reads this number sees them.
+    pub fn wrote(&self, n: u64) {
+        Written(&self.written).wrote(n);
+    }
+    /// Host side, until it answers a `Send`. What the ring has from byte `from` on, as far as it lies in one piece. That
+    /// may be nothing.
+    ///
+    /// It fails if the kernel claims to have written more than its ring holds, or less than the host has taken.
+    pub fn waiting(&self, ring: Span, from: u64) -> Result<Span, BadSlot> {
+        Written(&self.written).waiting(ring, from)
     }
     /// Host side.
     pub fn answer(&self, reply: Reply) {
@@ -254,6 +308,7 @@ const _: () = {
     laid_out(offset_of!(Slot, op) == 0 && offset_of!(Slot, stream) == 4);
     laid_out(offset_of!(Slot, args) == 8 && offset_of!(Slot, data) == 40);
     laid_out(offset_of!(Slot, count) == 88 && offset_of!(Slot, error) == 96);
+    laid_out(offset_of!(Slot, written) == 104);
     laid_out(offset_of!(CpuRings, outbox) == 0);
     laid_out(offset_of!(CpuRings, replies) == size_of::<Ring>());
     laid_out(size_of::<CpuRings>() == size_of::<[Ring; 2]>());

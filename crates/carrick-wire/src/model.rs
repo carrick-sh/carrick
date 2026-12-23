@@ -9,15 +9,17 @@
 //! - What only a CPU does that finishes a store before an earlier load (load buffering).
 //! - What a `yield_now` hides, in the two scenarios that wait: `a_slot_goes_round_twice` and
 //!   `the_counters_wrap`. `third_party/loom/WHAT_WE_CHANGED.md` says what that is.
-//! - `impl Shared for AtomicU32` in `ring.rs`, because loom has numbers of its own. `tests/slots.rs` runs
-//!   that one on real CPUs. But x86-64 orders every load, so there nobody notices one that forgets to.
+//! - `impl Shared` for the real numbers in `ring.rs`, because loom has its own. `tests/slots.rs` runs those on real
+//!   CPUs. But x86-64 orders every load, so there nobody notices one that forgets to.
+//! - That the host answers a `Send` after half a ring at the latest. That is so that others get their turn, and no
+//!   order of anything depends on it.
 extern crate std;
-use crate::{BadSlot, Ends, Shared};
+use crate::{BadSlot, Ends, Gpa, Shared, Span, Written, index, wrong};
 use loom::{
     sync::{
         Arc, Condvar, Mutex,
         atomic::{
-            AtomicU32,
+            AtomicU32, AtomicU64,
             Ordering::{self, Acquire, Relaxed, Release, SeqCst},
             fence,
         },
@@ -37,6 +39,10 @@ mod holds {
         the_counters_wrap = super::the_counters_wrap, Some(4);
         a_cpu_goes_to_sleep_as_a_reply_comes = super::a_cpu_goes_to_sleep_as_a_reply_comes, None;
         a_cpu_clears_its_interrupt_as_a_reply_comes = super::a_cpu_clears_its_interrupt_as_a_reply_comes, None;
+        a_line_beside_the_last_look = super::a_line_beside_the_last_look, None;
+        room_comes_with_the_answer = super::room_comes_with_the_answer, Some(4);
+        a_line_that_has_gone_waits_for_no_reader = super::a_line_that_has_gone_waits_for_no_reader, None;
+        a_kill_at_any_point = super::a_kill_at_any_point, Some(3);
     }
 }
 
@@ -45,6 +51,17 @@ impl Shared for AtomicU32 {
         self.load(o)
     }
     fn store(&self, v: u32, o: Ordering) {
+        self.store(v, o)
+    }
+    fn fence() {
+        fence(SeqCst)
+    }
+}
+impl Shared<u64> for AtomicU64 {
+    fn load(&self, o: Ordering) -> u64 {
+        self.load(o)
+    }
+    fn store(&self, v: u64, o: Ordering) {
         self.store(v, o)
     }
     fn fence() {
@@ -271,6 +288,17 @@ impl Cpu {
             pending = self.interrupt.wait(pending).unwrap()
         }
     }
+    /// Sleeps until there is one. Nobody sends another before it has been dealt with.
+    fn next(&self) -> u32 {
+        loop {
+            self.until_interrupted();
+            match self.drain()[..] {
+                [] => {}
+                [one] => return one,
+                ref many => panic!("one at a time: {many:?}"),
+            }
+        }
+    }
 }
 /// The CPU takes the only reply, finds no other, and goes to sleep.
 fn a_cpu_goes_to_sleep_as_a_reply_comes() {
@@ -300,6 +328,226 @@ fn a_cpu_clears_its_interrupt_as_a_reply_comes() {
     }
     assert_eq!(got, [0, 1]);
     host.join().unwrap();
+}
+
+/// A program's output on its way to a pipe, two bytes at a time. A byte is a number of its own here, so that an old one
+/// is noticed.
+struct Stream {
+    places: [AtomicU32; 2],
+    written: AtomicU64,
+    /// What a `Send` says: its first byte.
+    first: AtomicU64,
+    /// What its answer says: how many went, and whether nobody takes any more.
+    count: AtomicU64,
+    closed: AtomicU32,
+    host: Arc<Cpu>,
+    kernel: Arc<Cpu>,
+    /// The program has been ended, so nobody waits for the reader any more.
+    let_go: Mutex<bool>,
+    changed: Condvar,
+}
+const RING: Span = Span { at: Gpa(0), len: 2 };
+/// The slots that the stream sends and closes with.
+const SEND: u32 = 0;
+const CLOSE: u32 = 1;
+/// Whoever gets the memory next writes this.
+const ANOTHERS: u32 = 77;
+impl Stream {
+    /// Nothing has been written yet.
+    fn new() -> Arc<Stream> {
+        let stream = Stream {
+            places: [NOTHING, NOTHING].map(AtomicU32::new),
+            written: AtomicU64::new(0),
+            first: AtomicU64::new(0),
+            count: AtomicU64::new(0),
+            closed: AtomicU32::new(0),
+            host: Cpu::new(),
+            kernel: Cpu::new(),
+            let_go: Mutex::new(false),
+            changed: Condvar::new(),
+        };
+        Arc::new(stream)
+    }
+    fn place(&self, at: Gpa) -> &AtomicU32 {
+        &self.places[index(at.0)]
+    }
+    fn let_go(&self) {
+        *self.let_go.lock().unwrap() = true;
+        self.changed.notify_one()
+    }
+    fn until_let_go(&self) {
+        let mut let_go = self.let_go.lock().unwrap();
+        while !*let_go {
+            let_go = self.changed.wait(let_go).unwrap()
+        }
+    }
+    /// What the host's thread for the pipes does, until the stream closes. Nobody reads this pipe, and it has room for
+    /// so many bytes.
+    fn serve(&self, mut room: usize) -> Vec<u32> {
+        let mut pipe = vec![];
+        while self.host.next() == SEND {
+            let first = self.first.load(Relaxed);
+            let (mut taken, mut closed) = (0, false);
+            loop {
+                let waiting = Written(&self.written).waiting(RING, first + taken);
+                let piece = waiting.expect("no more than a ring holds");
+                let has_an_answer = taken > 0 && !wrong!(AnAnswerWaitsForAReader);
+                if piece.len == 0 || room == 0 && has_an_answer {
+                    break;
+                }
+                if room == 0 {
+                    self.until_let_go();
+                    closed = true;
+                    break;
+                }
+                // One at a time, as if the pipe had room for no more.
+                pipe.push(self.place(piece.at).load(Relaxed));
+                room -= 1;
+                taken += 1;
+            }
+            self.count.store(taken, Relaxed);
+            self.closed.store(closed.into(), Relaxed);
+            self.kernel.reply(SEND)
+        }
+        self.kernel.reply(CLOSE);
+        pipe
+    }
+}
+/// The kernel's end, which has a lock around it. So it is only ever one thread.
+struct Outgoing<'a> {
+    stream: &'a Stream,
+    written: u64,
+    taken: u64,
+    /// A `Send` is out.
+    asked: bool,
+    closed: bool,
+}
+impl Outgoing<'_> {
+    fn new(stream: &Stream) -> Outgoing<'_> {
+        Outgoing {
+            stream,
+            written: 0,
+            taken: 0,
+            asked: false,
+            closed: false,
+        }
+    }
+    /// If there is room.
+    fn write(&mut self, byte: u32) {
+        let place = RING.piece(self.written, 1).at;
+        self.stream.place(place).store(byte, Relaxed);
+        self.written += 1;
+        Written(&self.stream.written).wrote(self.written);
+        if self.closed {
+            self.taken = self.written
+        }
+        self.ask()
+    }
+    fn is_full(&self) -> bool {
+        self.written - self.taken == RING.len.into()
+    }
+    fn ask(&mut self) {
+        if !self.asked && self.taken < self.written {
+            self.asked = true;
+            self.stream.first.store(self.taken, Relaxed);
+            self.stream.host.reply(SEND)
+        }
+    }
+    /// Sleeps until the host has answered, and asks for what came meanwhile.
+    fn hear(&mut self) {
+        assert_eq!(self.stream.kernel.next(), SEND);
+        self.asked = false;
+        self.taken += self.stream.count.load(Relaxed);
+        assert!(self.taken <= self.written, "more than there was");
+        if self.stream.closed.load(Relaxed) == 1 {
+            self.closed = true;
+            self.taken = self.written
+        }
+        self.ask()
+    }
+    /// As soon as everything has gone. Then the memory is somebody else's.
+    fn close(mut self) {
+        while self.taken < self.written {
+            self.hear()
+        }
+        self.stream.host.reply(CLOSE);
+        assert_eq!(self.stream.kernel.next(), CLOSE);
+        for place in &self.stream.places {
+            place.store(ANOTHERS, Relaxed)
+        }
+    }
+}
+fn is_what_was_written(pipe: &[u32]) -> bool {
+    [1, 2, 3].starts_with(pipe)
+}
+/// The host has taken the first line and looks once more, and the program writes its second one. The host finds it, or
+/// the kernel asks again. Then the program is over.
+fn a_line_beside_the_last_look() {
+    let stream = Stream::new();
+    let mut out = Outgoing::new(&stream);
+    out.write(1);
+    let host = beside(&stream, |stream| stream.serve(9));
+    out.write(2);
+    out.close();
+    let pipe = host.join().unwrap();
+    assert!(
+        is_what_was_written(&pipe),
+        "not what the program wrote: {pipe:?}"
+    );
+    assert_eq!(pipe.len(), 2, "a line is lost");
+}
+/// Three go through two places. The third takes the place of the first, once the kernel knows that the host has that.
+/// Meanwhile the host may be at the second.
+fn room_comes_with_the_answer() {
+    let stream = Stream::new();
+    let mut out = Outgoing::new(&stream);
+    out.write(1);
+    let host = beside(&stream, |stream| stream.serve(9));
+    out.write(2);
+    while out.is_full() {
+        out.hear()
+    }
+    out.write(3);
+    out.close();
+    let pipe = host.join().unwrap();
+    assert!(
+        is_what_was_written(&pipe),
+        "not what the program wrote: {pipe:?}"
+    );
+    assert_eq!(pipe.len(), 3, "a line is lost");
+}
+/// The pipe has room for one line, and nobody reads it. A program's last line has gone, and another one writes to the
+/// same stream. The kernel must hear of the first line, or nobody ever hears that its program is over.
+fn a_line_that_has_gone_waits_for_no_reader() {
+    let stream = Stream::new();
+    let mut out = Outgoing::new(&stream);
+    out.write(1);
+    let host = beside(&stream, |stream| stream.serve(1));
+    out.write(2);
+    while out.taken == 0 {
+        out.hear()
+    }
+    // Only now the embedder ends the other program too.
+    stream.let_go();
+    out.close();
+    assert_eq!(host.join().unwrap(), [1]);
+}
+/// The same, and the embedder ends them all at any point.
+fn a_kill_at_any_point() {
+    let stream = Stream::new();
+    let mut out = Outgoing::new(&stream);
+    out.write(1);
+    let host = beside(&stream, |stream| stream.serve(1));
+    let embedder = beside(&stream, Stream::let_go);
+    out.write(2);
+    out.close();
+    embedder.join().unwrap();
+    let pipe = host.join().unwrap();
+    assert!(
+        is_what_was_written(&pipe),
+        "not what the program wrote: {pipe:?}"
+    );
+    assert_eq!(pipe.len(), 1, "there was room for one");
 }
 
 /// The real numbers aren't loom's, and one thread is enough to break them.

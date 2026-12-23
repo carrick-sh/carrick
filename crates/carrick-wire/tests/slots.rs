@@ -294,6 +294,38 @@ fn a_slot_that_changes_while_it_is_read() {
     });
 }
 
+/// Byte by byte, once around a stream's ring and on.
+#[test]
+fn a_look_finds_what_was_written() {
+    let mut memory = Memory::new();
+    let racy = memory.racy();
+    let slot = &table(&racy).slots[0];
+    let at = Gpa(0x1_0000_2000);
+    let ring = Span { at, len: 8 };
+    let first = (1 << 32) - 3;
+    let request = Request::Send {
+        stream: StreamId(7),
+        from: ring,
+    };
+    for taken in 0..20 {
+        for more in 0..=8 {
+            slot.wrote(first + taken + more);
+            slot.ask(&request);
+            assert_eq!(slot.asked(), Ok(request), "that is no part of the request");
+            let start = (5 + taken) % 8;
+            let piece = Span {
+                at: Gpa(at.0 + start),
+                len: more.min(8 - start) as u32,
+            };
+            assert_eq!(slot.waiting(ring, first + taken), Ok(piece));
+        }
+        for wrong in [9, 1 << 32, u64::MAX] {
+            slot.wrote((first + taken).wrapping_add(wrong));
+            assert_eq!(slot.waiting(ring, first + taken), Err(BadSlot), "{wrong}");
+        }
+    }
+}
+
 #[test]
 fn a_ring_keeps_its_order_and_says_who_must_be_told() {
     let mut memory = Memory::new();

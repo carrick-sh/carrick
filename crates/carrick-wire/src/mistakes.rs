@@ -44,12 +44,29 @@ crate::mistakes! {
         "carrick-wire model::holds::a_request_is_whole" says "a request in pieces",
         "carrick-wire model::holds::a_reply_is_whole" says "a reply that isn't there yet"];
     /// The model's numbers get their orders, and the CPU's own don't. An x86-64 CPU keeps them anyway.
-    RealLoadsAreRelaxed => ["carrick-wire what_belongs_to_a_number_comes_with_it"
-        says "Data race detected"] only_on "miri";
-    RealStoresAreRelaxed => ["carrick-wire what_belongs_to_a_number_comes_with_it"
-        says "Data race detected"] only_on "miri";
+    RealLoadsAreRelaxed => [
+        "carrick-wire what_belongs_to_a_number_comes_with_it" says "Data race detected",
+        "carrick-wire what_was_written_comes_with_its_number" says "Data race detected"] only_on "miri";
+    RealStoresAreRelaxed => [
+        "carrick-wire what_belongs_to_a_number_comes_with_it" says "Data race detected",
+        "carrick-wire what_was_written_comes_with_its_number" says "Data race detected"] only_on "miri";
     /// The counts wrap at the number of places. So a full ring looks empty. And the model starts just below
     /// 2³², where the tail then seems to be further ahead than there are places.
     CountersStopAtTheTable => ["carrick-wire model::holds::the_counters_wrap"
         says "nobody sent this"];
+
+    // A stream's bytes, while the host takes them.
+    /// The host hears how much a program wrote, and doesn't see all of it yet.
+    WrittenIsRelaxed => [
+        "carrick-wire model::holds::a_line_beside_the_last_look" says "not what the program wrote",
+        "carrick-wire model::holds::room_comes_with_the_answer" says "not what the program wrote"];
+    WaitingIsRelaxed => [
+        "carrick-wire model::holds::a_line_beside_the_last_look" says "not what the program wrote",
+        "carrick-wire model::holds::room_comes_with_the_answer" says "not what the program wrote"];
+    /// The host waits for a pipe's reader, and the kernel doesn't hear of what has gone already. It is in the model's
+    /// host until the real one looks more than once.
+    AnAnswerWaitsForAReader => [
+        "carrick-wire model::holds::a_line_that_has_gone_waits_for_no_reader" says "a thread sleeps for ever"];
+    /// The kernel claims to have written more than its ring holds, or less than the host has taken.
+    MoreThanARingPasses => ["carrick-wire a_look_finds_what_was_written" says "Err(BadSlot)"];
 }

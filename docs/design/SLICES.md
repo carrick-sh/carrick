@@ -1092,6 +1092,10 @@ pub fn drain_here<S: Sys>(at: &mut At<'_, Drain>);                   // the whol
 | `a_cpu_goes_to_sleep_as_a_reply_comes` | The whole path: push, interrupt, `pending`, sleep. A lost wake is a deadlock |
 | `a_cpu_clears_its_interrupt_as_a_reply_comes` | The same, with a program running |
 | `a_tail_too_far_ahead_is_refused` | `BadSlot`, and no more than a table's worth of work first |
+| `a_line_beside_the_last_look` (#4570, like the next three) | A program writes on while the host takes its bytes. The host finds the new ones, or the kernel asks for them after the answer |
+| `room_comes_with_the_answer` | The kernel writes over a byte only once the host has answered for it |
+| `a_line_that_has_gone_waits_for_no_reader` | The pipe is full, and nobody reads it. The kernel hears at once of what has gone |
+| `a_kill_at_any_point` | The host refuses the rest, and every request still gets its one answer |
 
 | Planted mistake, in `carrick-wire`'s list | Caught by |
 |---|---|
@@ -1101,12 +1105,14 @@ pub fn drain_here<S: Sys>(at: &mut At<'_, Drain>);                   // the whol
 | `TailBeforePlace`: publishes the number before the slot is in its place | `two_pushes_beside_the_last_look`, `a_slot_goes_round_twice` |
 | `TailRelaxed`, `LookRelaxed` | `a_request_is_whole`, `a_reply_is_whole` |
 | `CountersStopAtTheTable` | `the_counters_wrap` |
+| `WrittenIsRelaxed`, `WaitingIsRelaxed` | `a_line_beside_the_last_look`, `room_comes_with_the_answer` |
+| `AnAnswerWaitsForAReader`: waits for the reader, though something has gone | `a_line_that_has_gone_waits_for_no_reader` |
 
 Four more were in code of the model's own until somebody used the ring. T6 has them now, where they'd be made: `AnswerAfterPush` and `TwoSendersNoLock` in the host library, `LooksThenClears` in the kernel, and nobody who interrupts or rings as `ReplyDoesntInterrupt` and `NobodyRings`.
 
 It runs on 1.0g's copy of loom, whose known answers cover the shape of this ring: a load, then a store to the same number. The full fence does what the C++ standard says, and `SeqCst` loads and stores count as acquire and release. It doesn't try load buffering, nor what a `yield_now` hides (`third_party/loom/WHAT_WE_CHANGED.md`). Say so in the result.
 
-**The model has numbers of its own,** so it doesn't show that the real ones get the same orders. `what_belongs_to_a_number_comes_with_it` in `tests/ring.rs` does, under Miri: an x86-64 CPU keeps those orders anyway.
+**The model has numbers of its own,** so it doesn't show that the real ones get the same orders. `what_belongs_to_a_number_comes_with_it` and `what_was_written_comes_with_its_number` in `tests/ring.rs` do, under Miri: an x86-64 CPU keeps those orders anyway.
 
 *More tests:* T2's `every_malformed_slot_is_refused` tries each operation and each spare word. *1.3e's,* on both hosts: `more_than_the_window_is_refused`, and `a_dead_cpu_shows_its_registers`, where every register has a value of its own and the wreck has it under its name; `a_kick_signal_that_is_in_use_is_refused` (KVM); `a_law_that_breaks_before_the_kernel` and `a_kernel_without_room`, with a boot record that can't be true. *And through the library:* `a_machine_has_enough_memory_or_is_refused`, to the page; `a_machine_can_have_so_much_memory_and_no_more`, `a_signal_with_a_handler_is_refused_by_name` (Linux), `a_second_machine_is_refused_by_name` (Mac).
 
