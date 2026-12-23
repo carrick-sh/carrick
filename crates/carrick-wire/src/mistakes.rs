@@ -4,4 +4,37 @@ crate::mistakes! {
     SpareWordPasses => ["carrick-wire every_malformed_slot_is_refused" says "a spare word passes"];
     /// An aligned word is copied out byte by byte, so half of it can be new and half old.
     WordsInPieces => ["carrick-wire an_aligned_word_never_arrives_in_pieces" says "a word in pieces"];
+
+    // The ring.
+    /// The sender reads the head before it publishes the tail.
+    PushDecidesFirst => ["carrick-wire model::holds::a_push_beside_the_last_look"
+        says "neither found nor told"];
+    PushWithoutFence => ["carrick-wire model::holds::a_push_beside_the_last_look"
+        says "neither found nor told"];
+    PopWithoutFence => ["carrick-wire model::holds::a_push_beside_the_last_look"
+        says "neither found nor told"];
+    /// It says that there is nothing after a single look.
+    PopNeverLooksAgain => ["carrick-wire model::holds::a_push_beside_the_last_look"
+        says "neither found nor told"];
+    /// The count goes up before the number is in its place.
+    TailBeforePlace => ["carrick-wire model::holds::two_pushes_beside_the_last_look"
+        says "nobody sent this"];
+    TailRelaxed => ["carrick-wire model::holds::a_request_is_whole" says "a request in pieces"];
+    LookRelaxed => ["carrick-wire model::holds::a_request_is_whole" says "a request in pieces"];
+    /// The counts wrap at the number of places, so a full ring looks empty.
+    CountersStopAtTheTable => ["carrick-wire model::holds::the_counters_wrap"
+        says "nobody sent this"];
+    // Whoever uses the ring. That isn't written yet, so the hooks are in the model.
+    /// The host says that there is a reply before it has written it.
+    AnswerAfterPush => ["carrick-wire model::holds::a_reply_is_whole"
+        says "a reply that isn't there yet"];
+    /// Two host threads push to one CPU at once.
+    TwoSendersNoLock => ["carrick-wire model::holds::two_host_threads_answer_one_cpu"
+        says "each arrives once"];
+    /// `push` says that the CPU must be told, and nobody interrupts it.
+    TrueIsIgnored => ["carrick-wire model::holds::a_cpu_goes_to_sleep_as_a_reply_comes"
+        says "a thread sleeps for ever"];
+    /// The CPU takes the replies, and only then clears the note that brought it there.
+    LooksThenClears => ["carrick-wire model::holds::a_cpu_clears_its_interrupt_as_a_reply_comes"
+        says "a thread sleeps for ever"];
 }
