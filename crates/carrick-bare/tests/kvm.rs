@@ -276,6 +276,26 @@ fn x86_flush_waits_out_masked_section() {
     );
 }
 
+/// The record says which interrupt it was, and what it interrupted.
+#[test]
+fn x86_unknown_interrupt() {
+    let elf = guest();
+    for test in [
+        "x86_unknown_interrupt",
+        "x86_unknown_interrupt_in_a_program",
+    ] {
+        let end = run::<Kvm>(&elf, opts(), test, 1, 1);
+        assert_eq!(end.halt, HaltCode::FATAL, "{test}: {end}");
+        assert!(end.words.is_empty(), "{test}: {end}");
+        assert_eq!(end.crashes.len(), 1, "{test}: {end}");
+        let crash = &end.crashes[0];
+        assert_eq!(crash.why, "nobody sends this interrupt", "{test}: {end}");
+        let [_, pc, sp, frame, ..] = end.out;
+        assert_ne!(pc, 0, "{test}: {end}");
+        assert_eq!(crash.site, [pc, sp, frame, 0x44 << 32, 0], "{test}: {end}");
+    }
+}
+
 fn pin(core: usize) {
     // SAFETY: plain bit set passed to Linux sched_setaffinity for the calling thread.
     unsafe {

@@ -92,6 +92,11 @@ const TESTS: &[Test] = &[
         "x86_flush_waits_out_masked_section",
         x86_probes::flush_waits_out_masked_section,
     ),
+    ("x86_unknown_interrupt", x86_probes::unknown_interrupt),
+    (
+        "x86_unknown_interrupt_in_a_program",
+        x86_probes::unknown_interrupt_in_a_program,
+    ),
     ("a_cpu_flushes_its_own_range", smp::flushes_own_range),
     (
         "control_own_range_not_flushed",

@@ -1,6 +1,7 @@
 //! What the x86-64 CPU leaf and its adapters agree on.
 //!
 //! No other code names these. Neither side may use the other, so the numbers are here.
+use crate::laid_out;
 use core::{
     mem::offset_of,
     sync::atomic::{AtomicU8, AtomicU32, AtomicU64},
@@ -72,7 +73,7 @@ pub struct StealTime {
     pub parked: AtomicU8,
     _pad: [u8; 47],
 }
-const _: () = assert!(size_of::<StealTime>() == 64 && offset_of!(StealTime, parked) == 16);
+const _: () = laid_out(size_of::<StealTime>() == 64 && offset_of!(StealTime, parked) == 16);
 impl StealTime {
     /// Before KVM has written to it.
     pub const fn zeroed() -> StealTime {

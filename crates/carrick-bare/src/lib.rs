@@ -163,6 +163,14 @@ pub const TESTS: &[TestSpec] = &[
         rule: TestRule::Done(CountRule::EachCpu),
     },
     TestSpec {
+        name: "x86_unknown_interrupt",
+        rule: TestRule::Fatal,
+    },
+    TestSpec {
+        name: "x86_unknown_interrupt_in_a_program",
+        rule: TestRule::Fatal,
+    },
+    TestSpec {
         name: "a_cpu_flushes_its_own_range",
         rule: TestRule::Done(CountRule::EachCpu),
     },

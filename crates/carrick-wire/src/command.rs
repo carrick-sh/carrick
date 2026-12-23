@@ -4,7 +4,7 @@
 //! The control thread keeps one [`NextCommand`](crate::ControlOp::NextCommand) out, with a buffer.
 //! The host answers it with a [`Command`] at the start of that buffer, and its payload right after.
 //! What became of a job goes the other way, in the `args` of a [`Report`](crate::ControlOp::Report).
-use crate::{PersonalityName, record};
+use crate::{PersonalityName, laid_out, record};
 use core::mem::offset_of;
 
 record! {
@@ -52,10 +52,10 @@ record! {
     }
 }
 const _: () = {
-    assert!(size_of::<Command>() == 40);
-    assert!(offset_of!(Command, verb) == 0 && offset_of!(Command, job) == 4);
-    assert!(offset_of!(Command, personality) == 8);
-    assert!(offset_of!(Command, stdio) == 24 && offset_of!(Command, payload) == 36);
+    laid_out(size_of::<Command>() == 40);
+    laid_out(offset_of!(Command, verb) == 0 && offset_of!(Command, job) == 4);
+    laid_out(offset_of!(Command, personality) == 8);
+    laid_out(offset_of!(Command, stdio) == 24 && offset_of!(Command, payload) == 36);
 };
 
 /// What became of a job. `args[0]` of the `Report` is the [`JobId`], and `args[1]` is one of these.
