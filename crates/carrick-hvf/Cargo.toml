@@ -14,3 +14,6 @@ applevisor-sys = { version = "1.0.0", default-features = false, features = ["mac
 carrick-machine.workspace = true
 carrick-wire.workspace = true
 libc = "0.2"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
+carrick-elf.workspace = true
