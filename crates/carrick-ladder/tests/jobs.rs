@@ -104,18 +104,15 @@ fn a_kill_doesnt_wait_for_the_host() {
 fn a_killed_writer_leaves_its_room() {
     alone("a_killed_writer_leaves_its_room", || {
         let child = code(&[Step::Load(WAIT), write(CODE, 100), LEAVE]);
-        let start = [START_BESIDE, CODE + 4 * Step::LEN, child.len() as u64];
-        let own = [Step::Call(start), write(HERE, 50), Step::Load(THERE), LEAVE];
-        let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
+        let start = [START_BESIDE, CODE + 6 * Step::LEN, child.len() as u64];
+        let [first, second] = APART;
+        let copies = [write(HERE, 50), Step::Load(THERE), LEAVE];
+        let own = [&[first, second, Step::Call(start)][..], &copies].concat();
+        let (mut host, mut slow) = apart(&[code(&own), child.clone()].concat());
         for at in [WAIT, HERE, THERE] {
             host.hold(at)
         }
-        launch(
-            &mut host,
-            1,
-            [0, 1, 0],
-            &[code(&own), child.clone()].concat(),
-        );
+        host.let_go(NEXT);
         serve(&mut host, &mut slow);
         assert_eq!(
             host.held().len(),
@@ -126,16 +123,47 @@ fn a_killed_writer_leaves_its_room() {
         serve(&mut host, &mut slow);
         only_one_is_at(&host, HERE);
         kill(&mut host, 1);
+        kill(&mut host, BESIDE);
         serve(&mut host, &mut slow);
+        let heard = [(1, News::Loaded), (BESIDE, NEVER_RAN)];
+        assert_eq!(slow.news, heard, "the kills come while it copies");
         assert_eq!(slow.sent, 0, "the child waits until the program has copied");
         host.let_go(HERE);
         serve(&mut host, &mut slow);
         assert_eq!(host.held(), [], "a killed program goes on");
-        assert_eq!(slow.news, [(1, News::Loaded), (1, KILLED)]);
+        assert_eq!(slow.news[2..], [(1, KILLED)]);
         let all = [&[0; 50][..], &page(&child)[..100]].concat();
         assert_eq!(slow.closed, [all], "the child never got its turn");
         stop(host)
     })
+}
+/// How a program begins that is to be [`apart`].
+const APART: [Step; 2] = [Step::Load(WAIT), Step::Load(NEXT)];
+const NEXT: u64 = WAIT + 8;
+/// A job whose load is stuck.
+const BESIDE: u32 = 9;
+/// Two CPUs. Job 1 is held at `NEXT` on one of them, and the other one hears the next command. Only the CPU that
+/// has asked for a command hears it, and while it is held it hears nothing.
+///
+/// So the control thread is held too, on its way to start another job. It has asked just before that, on the CPU
+/// where it is. Then the program is on the other one.
+fn apart(program: &[u8]) -> (Host, Slow) {
+    let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
+    host.hold(WAIT);
+    launch(&mut host, 1, [0, 1, 0], program);
+    serve(&mut host, &mut slow);
+    only_one_is_at(&host, WAIT);
+    host.hold(Host::NEW_STACK);
+    host.hold(NEXT);
+    launch(&mut host, BESIDE, [0; 3], STUCK);
+    host.let_go(WAIT);
+    serve(&mut host, &mut slow);
+    let places: BTreeSet<_> = host.held().into_iter().map(|(_, at)| at).collect();
+    assert_eq!(places, [NEXT, Host::NEW_STACK].into(), "one CPU at each");
+    host.let_go(Host::NEW_STACK);
+    serve(&mut host, &mut slow);
+    only_one_is_at(&host, NEXT);
+    (host, slow)
 }
 /// One CPU, and programs that only compute. Each command is carried out all the same, for the program that runs,
 /// for one that sleeps and for one that waits for the CPU. Nothing else is fair about it: whoever waits has to
@@ -238,32 +266,31 @@ fn a_kill_for_a_finished_job_is_no_mistake() {
         stop(host)
     })
 }
-/// Two programs end on two CPUs, and there is one slot to say so. The host doesn't answer the first report until
-/// the kernel has nothing else to do.
+/// Two programs wait for the host at once, and then both end. There is one slot to say so, and the host doesn't
+/// answer the first report until the kernel has nothing else to do.
 #[test]
 fn two_programs_that_end_at_once_are_both_reported() {
     alone("two_programs_that_end_at_once_are_both_reported", || {
         let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
-        host.hold(WAIT);
+        let again = Step::Repeat { back: 1, times: 9 };
+        let mut sends = Vec::new();
         for job in [1, 2] {
-            launch(
-                &mut host,
-                job,
-                [0, job, 0],
-                &code(&[Step::Load(WAIT), LEAVE]),
-            );
-            serve(&mut host, &mut slow);
+            let code = code(&[write(CODE, PAGE), again, LEAVE]);
+            launch(&mut host, job, [0, job, 0], &code);
+            sends.extend(slow.keep(&mut host, |_, asked| matches!(asked, Request::Send { .. })));
         }
-        assert_eq!(host.held().len(), 2, "each has a CPU");
-        host.let_go(WAIT);
+        let loaded = [1, 2].map(|job| (job, News::Loaded));
+        assert_eq!(slow.news, loaded, "each waits for room");
+        for send in sends {
+            slow.take(&mut host, send)
+        }
         for n in [1, 2] {
             let mut reports = slow.keep(&mut host, is_ended);
             assert_eq!(reports.len(), 1, "report {n} of two, one after the other");
             slow.take(&mut host, reports.remove(0))
         }
-        slow.news.sort_by_key(|(job, _)| *job);
-        let both = [1, 2].map(|job| [(job, News::Loaded), (job, EXITED)]);
-        assert_eq!(slow.news, both.concat());
+        slow.news[2..].sort_by_key(|(job, _)| *job);
+        assert_eq!(slow.news[2..], [1, 2].map(|job| (job, EXITED)));
         stop(host)
     })
 }
@@ -376,34 +403,33 @@ fn stop_ends_everything_and_halts() {
 #[test]
 fn a_stop_beside_a_launch() {
     alone("a_stop_beside_a_launch", || {
-        const CHILD: u64 = CODE + 3 * Step::LEN;
+        const CHILD: u64 = CODE + 4 * Step::LEN;
         let start = Step::Call([START_BESIDE, CHILD, Step::LEN]);
-        starts_beside_a_stop(&[Step::Load(WAIT), start, LEAVE, SLEEP], CHILD)
+        starts_beside_a_stop(&[start, LEAVE, SLEEP], CHILD)
     })
 }
 /// The child is there, and has no thread yet. `Stop` finds it, and has nobody to tell.
 #[test]
 fn a_stop_before_a_child_has_a_thread() {
     alone("a_stop_before_a_child_has_a_thread", || {
-        starts_beside_a_stop(&[Step::Load(WAIT), STUCK_CHILD, LEAVE], Host::NEW_STACK)
+        starts_beside_a_stop(&[STUCK_CHILD, LEAVE], Host::NEW_STACK)
     })
 }
 /// `there` is where the program is held while it starts its child. It comes there earlier too, before `WAIT`.
 fn starts_beside_a_stop(steps: &[Step], there: u64) {
-    let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
-    host.hold(WAIT);
-    launch(&mut host, 1, [0, 1, 0], &code(steps));
-    serve(&mut host, &mut slow);
-    only_one_is_at(&host, WAIT);
+    let (mut host, mut slow) = apart(&code(&[&APART, steps].concat()));
     host.hold(there);
-    host.let_go(WAIT);
+    host.let_go(NEXT);
     serve(&mut host, &mut slow);
     only_one_is_at(&host, there);
     stop_beside(&mut host);
-    assert!(host.next_request().is_none(), "the program hasn't left yet");
+    serve(&mut host, &mut slow);
+    let heard = [(1, News::Loaded), (BESIDE, NEVER_RAN)];
+    assert_eq!(slow.news, heard, "the stop comes while it starts its child");
+    only_one_is_at(&host, there);
     host.let_go(there);
     serve(&mut host, &mut slow);
-    assert_eq!(slow.news, [(1, News::Loaded), (1, KILLED)]);
+    assert_eq!(slow.news[2..], [(1, KILLED)]);
     host.wait_for_the_end()
 }
 
