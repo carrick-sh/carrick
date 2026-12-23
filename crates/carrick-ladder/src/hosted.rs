@@ -10,7 +10,7 @@ use carrick_mem::{Array, NoMemory, Sys};
 use carrick_sync::{At, Top};
 use carrick_wire::{
     BootRecord, Command, Count, End, HostError, How, JobId, News, Offer, PersonalityName, Reply,
-    Request, Span, StreamId, Verb, bytes_of,
+    Request, StreamId, Verb, bytes_of,
 };
 use std::{collections::BTreeMap, mem};
 
@@ -43,9 +43,9 @@ pub fn took(bytes: usize) -> Reply {
 }
 
 /// What a host answers that does as it's told.
-pub fn right(request: &Request) -> Reply {
-    if let Request::Send { from, .. } = request {
-        took(from.len as usize)
+pub fn right(host: &Host, asked: &Asked) -> Reply {
+    if let Request::Send { .. } = asked.request {
+        took(host.waiting(asked, 0).len())
     } else {
         DONE
     }
@@ -243,9 +243,11 @@ pub struct Slow {
     /// Of which job.
     pub news: Vec<(u32, News)>,
     /// What it hasn't answered.
-    sends: Vec<(StreamId, Span, Asked)>,
+    sends: Vec<(StreamId, Asked)>,
     /// How many there ever were.
     pub sent: usize,
+    /// The most that it found for one of them.
+    pub longest: usize,
 }
 impl Slow {
     pub fn new(most: usize) -> Slow {
@@ -256,6 +258,7 @@ impl Slow {
             news: Vec::new(),
             sends: Vec::new(),
             sent: 0,
+            longest: 0,
         }
     }
     /// Until the kernel sleeps and wants nothing more. `see` sees each request before it is answered.
@@ -314,9 +317,9 @@ impl Slow {
                 self.open.insert(stream.0, Vec::new());
             }
             Request::Close { stream } => self.closed.extend(self.open.remove(&stream.0)),
-            Request::Send { stream, from } => {
+            Request::Send { stream, .. } => {
                 self.sent += 1;
-                return self.sends.push((stream, from, asked));
+                return self.sends.push((stream, asked));
             }
             Request::Report { job, news } => self.news.push((job.0, news)),
             Request::Recv { .. } | Request::NextCommand { .. } => unreachable!("nobody reads"),
@@ -325,8 +328,9 @@ impl Slow {
     }
     /// The oldest one's.
     pub fn take_bytes(&mut self, host: &mut Host) {
-        let (stream, from, asked) = self.sends.remove(0);
-        let bytes = host.bytes(from);
+        let (stream, asked) = self.sends.remove(0);
+        let bytes = host.waiting(&asked, 0);
+        self.longest = self.longest.max(bytes.len());
         let some = &bytes[..bytes.len().min(self.most)];
         let to = self.open.get_mut(&stream.0);
         to.expect("sends to what isn't open").extend(some);

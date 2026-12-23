@@ -5,9 +5,10 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 /// Compared for equality: the kernel and the monitor ship together. Raise it with any layout, and, once
 /// a kernel file sends slots, with any number that changes its meaning.
 ///
-/// It was 2 once the seed had a place of its own, and `Offer::NONE` was an output that takes everything (1.5b). It is
-/// 3 because counters 11 and 12 count pieces of the heap, and no longer whole objects (1.2a).
-pub const PROTOCOL: u32 = 3;
+/// It was 2 once the seed had a place of its own, and `Offer::NONE` was an output that takes everything (1.5b). It was
+/// 3 once counters 11 and 12 counted pieces of the heap, and no longer whole objects (1.2a). It is 4 because a `Send`
+/// names its stream's whole ring, and a word of the slot says how much the stream has had (#4570).
+pub const PROTOCOL: u32 = 4;
 /// The most CPUs a machine can have.
 pub const MAX_CPUS: usize = 64;
 /// So many personalities may be in one kernel file.
@@ -72,7 +73,7 @@ record! {
 }
 const _: () = {
     use core::mem::offset_of;
-    laid_out(size_of::<BootRecord>() == 128 && PROTOCOL == 3);
+    laid_out(size_of::<BootRecord>() == 128 && PROTOCOL == 4);
     laid_out(offset_of!(BootRecord, protocol) == 0 && offset_of!(BootRecord, bytes) == 4);
     laid_out(offset_of!(BootRecord, cpus) == 8);
     laid_out(offset_of!(BootRecord, ram_base) == 16 && offset_of!(BootRecord, ram_len) == 24);
@@ -88,7 +89,7 @@ const _: () = {
 /// it for as long as the machine runs, and whoever knows the seed knows every random number.
 #[repr(transparent)]
 pub struct Seed([AtomicU32; 8]);
-const _: () = laid_out(size_of::<Seed>() == 32 && PROTOCOL == 3);
+const _: () = laid_out(size_of::<Seed>() == 32 && PROTOCOL == 4);
 // SAFETY: every field is an atomic, and nothing is between them.
 unsafe impl Atomics for Seed {}
 impl Seed {
@@ -118,7 +119,7 @@ record! {
 }
 const _: () = {
     use core::mem::offset_of;
-    laid_out(size_of::<KernelNote>() == 264 && PROTOCOL == 3);
+    laid_out(size_of::<KernelNote>() == 264 && PROTOCOL == 4);
     laid_out(offset_of!(KernelNote, protocol) == 0 && offset_of!(KernelNote, machine) == 4);
     laid_out(offset_of!(KernelNote, personalities) == 8 && offset_of!(KernelNote, registers) == 72);
     laid_out(offset_of!(RegisterValue, register) == 0 && offset_of!(RegisterValue, value) == 8);
@@ -149,7 +150,7 @@ impl ElfNote {
 }
 const NOTE_LEN: u32 = 264;
 const _: () = laid_out(size_of::<KernelNote>() == NOTE_LEN as usize);
-const _: () = laid_out(size_of::<ElfNote>() == 20 + 264 && PROTOCOL == 3);
+const _: () = laid_out(size_of::<ElfNote>() == 20 + 264 && PROTOCOL == 4);
 
 record! {
     /// A register's number means something only to a leaf and to the adapters for the same CPU.

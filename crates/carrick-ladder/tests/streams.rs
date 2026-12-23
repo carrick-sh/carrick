@@ -155,6 +155,94 @@ fn writes_share_a_send() {
         stop(host)
     })
 }
+/// The host has the first line and hasn't answered yet, and the program writes another one. The host finds that one
+/// too, so the kernel doesn't ask for it again.
+#[test]
+fn what_comes_meanwhile_needs_no_request() {
+    alone("what_comes_meanwhile_needs_no_request", || {
+        let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
+        let code = code(&[
+            Step::Load(WAIT),
+            write(CODE, 100),
+            Step::Load(HERE),
+            write(CODE, 50),
+            Step::Load(THERE),
+            LEAVE,
+        ]);
+        host.hold(WAIT);
+        launch(&mut host, 1, [0, 1, 0], &code);
+        slow.serve(&mut host, |_, _| ());
+        // On its way to its first line, the program's CPU hears that the stream is open.
+        host.hold(HERE);
+        host.hold(THERE);
+        host.let_go(WAIT);
+        let is_send = |_: &Slow, asked: &Request| matches!(asked, Request::Send { .. });
+        let mut sends = slow.keep(&mut host, is_send);
+        let send = sends.pop().expect("the first line");
+        only_one_is_at(&host, HERE);
+        let mut all = host.waiting(&send, 0);
+        assert!(
+            host.waiting(&send, 100).is_empty(),
+            "there is only one line yet"
+        );
+        host.let_go(HERE);
+        assert!(host.next_request().is_none(), "one request at a time");
+        only_one_is_at(&host, THERE);
+        all.extend(host.waiting(&send, 100));
+        let page = page(&code);
+        let both = [&page[..100], &page[..50]].concat();
+        assert!(all == both, "it doesn't find the second line");
+
+        host.answer(send, took(150));
+        host.let_go(THERE);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.sent, 0, "it asks for what the host has");
+        assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)]);
+        stop(host)
+    })
+}
+/// A program is held in the middle of its line, and its child waits with its own for the same stream. Then both write, one
+/// right after the other. Whoever is second says the higher number, and nobody may put a lower one there after that: the
+/// host may have taken all of it already.
+#[test]
+fn the_count_never_goes_back() {
+    alone("the_count_never_goes_back", || {
+        let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
+        let child = code(&[Step::Load(THERE), write(CODE, 50), LEAVE]);
+        let start = [START_BESIDE, CODE + 5 * Step::LEN, child.len() as u64];
+        let own = code(&[
+            Step::Load(WAIT),
+            write(CODE, 10),
+            Step::Call(start),
+            write(HERE, 100),
+            LEAVE,
+        ]);
+        host.hold(WAIT);
+        launch(&mut host, 1, [0, 1, 0], &[&own[..], &child].concat());
+        slow.serve(&mut host, |_, _| ());
+        host.hold(HERE);
+        host.hold(THERE);
+        host.let_go(WAIT);
+        let is_send = |_: &Slow, asked: &Request| matches!(asked, Request::Send { .. });
+        let send = slow.keep(&mut host, is_send).pop();
+        let send = send.expect("the first line");
+        assert_eq!(host.held().len(), 2, "one copies, and one is on its way");
+        host.let_go(THERE);
+        assert!(host.next_request().is_none(), "one request at a time");
+        only_one_is_at(&host, HERE);
+        host.let_go(HERE);
+        assert!(host.next_request().is_none(), "one request at a time");
+
+        let all = host.waiting(&send, 0);
+        assert_eq!(all.len(), 160, "somebody has put a lower number there");
+        let lines = [&own[..10], &[0; 100], &child[..50]].concat();
+        assert!(all == lines, "the lines are wrong");
+        host.answer(send, took(160));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)]);
+        stop(host)
+    })
+}
 /// The host takes nothing yet, and the program goes on until the stream is full. Then it waits, and all of that goes
 /// in one piece.
 #[test]
@@ -222,15 +310,13 @@ fn as_long_as<const RUN: usize>() {
         slow.serve(&mut host, |_, _| ());
         // The program sleeps, because the stream is full.
         slow.take(&mut host, open);
-        let mut most = 0;
         slow.serve(&mut host, |_, request| {
-            if let Request::Send { from, .. } = request {
-                let len = from.len as usize;
-                assert!(len <= RUN * PAGE, "more than its buffer: {from:?}");
-                most = most.max(len)
+            if let Request::Send { ring, .. } = request {
+                let len = ring.len as usize;
+                assert!(len <= RUN * PAGE, "more than its buffer: {ring:?}")
             }
         });
-        assert_eq!(most, RUN * PAGE, "all that was in the stream");
+        assert_eq!(slow.longest, RUN * PAGE, "all that was in the stream");
         assert_eq!(slow.news, [(job, News::Loaded), (job, EXITED)]);
         assert_eq!(slow.closed, [page(&code)[..1000].repeat(lines)]);
     }
@@ -434,7 +520,7 @@ fn lie(which: fn(&Request) -> bool, answer: Reply) {
     launch(&mut host, 1, [0, 1, 0], &code(&[write(CODE, 100), LEAVE]));
     while let Some(asked) = host.next_request() {
         let lies = which(&asked.request);
-        let reply = if lies { answer } else { right(&asked.request) };
+        let reply = if lies { answer } else { right(&host, &asked) };
         host.answer(asked, reply)
     }
 }
@@ -661,7 +747,7 @@ fn in_any_order(mut host: Host) {
             continue;
         }
         let asked = kept.swap_remove(dice.below(kept.len()));
-        let mut reply = right(&asked.request);
+        let mut reply = DONE;
         match asked.request {
             Request::Open { stream, offer } => {
                 if dice.below(6) == 0 {
@@ -676,15 +762,25 @@ fn in_any_order(mut host: Host) {
                     open.insert(stream.0, new);
                 }
             }
-            Request::Send { stream, from } => {
+            Request::Send { stream, .. } => {
                 let out = open.get_mut(&stream.0).expect("it's open");
-                out.closed = dice.below(20) == 0;
-                let mut bytes = host.bytes(from);
-                let (least, all) = (usize::from(!out.closed), bytes.len());
-                let some = least + dice.below(all + 1 - least);
-                bytes.truncate([least, some, least.max(all - 1), all][dice.below(4)]);
-                out.bytes.extend(&bytes);
-                reply = took(bytes.len());
+                let mut taken = 0;
+                // Often it looks again, and there may be more.
+                loop {
+                    let mut bytes = host.waiting(&asked, taken);
+                    let all = bytes.len();
+                    out.closed = dice.below(20) == 0;
+                    let least = usize::from(!out.closed && taken == 0);
+                    let some = least + dice.below(all + 1 - least);
+                    let most = all.saturating_sub(1).max(least);
+                    bytes.truncate([least, some, most, all][dice.below(4)]);
+                    out.bytes.extend(&bytes);
+                    taken += bytes.len();
+                    if out.closed || dice.below(2) == 0 {
+                        break;
+                    }
+                }
+                reply = took(taken);
                 reply.error = out.closed.then_some(HostError::Closed)
             }
             Request::Close { stream } => {

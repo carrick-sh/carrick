@@ -172,7 +172,7 @@ carrick_wire::mistakes! {
         says "SLOT: a stream went while a request was out for it"];
     /// What goes to the host always begins where the buffer does, however much has gone already.
     SendsFromTheStart => ["carrick-ladder a_full_stream_makes_the_writer_wait"
-        says "the program's output is wrong"];
+        says "has less than nothing in a ring of 65536 bytes, or more than fits"];
     /// A stream got fewer frames than it had asked for, and doesn't look how many. It writes behind them.
     ARingLongerThanItsBuffer => ["carrick-ladder a_stream_in_memory_that_is_all_in_pieces"
         says "more than its buffer"];
@@ -181,6 +181,13 @@ carrick_wire::mistakes! {
         says "more than its buffer"];
     /// A program's file is never given back. The machine is a small one, so there is soon no memory left.
     APayloadIsKept => ["carrick-ladder nothing_is_left_after_two_thousand_programs" says "NoMemory"];
+    /// The host has a request, and doesn't hear that more has come since.
+    WritesInSilence => ["carrick-ladder what_comes_meanwhile_needs_no_request"
+        says "it doesn't find the second line"];
+    /// A writer says how much there is once it has let go of the lock. Another one may have come and gone meanwhile, and
+    /// has said more.
+    CountsOutsideTheLock => ["carrick-ladder the_count_never_goes_back"
+        says "somebody has put a lower number there"];
     /// The host takes no more, and the program never hears of it.
     HostErrorForgotten => ["carrick-ladder a_closed_host_end_is_an_error_and_no_hang"
         says "it is still waiting for the kernel"];
