@@ -265,7 +265,7 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 
 ### F3 A second process, and the container that both are in (C)
 
-*Files:* `carrick-kernel/src/{fork,container,process,thread,sched,job}.rs`; `carrick-ladder/kernel/row_tests.rs`; `carrick-sync/src/word.rs`, for a thread that is queued though it never slept. The bodies of F0's signatures.
+*Files:* `carrick-kernel/src/{fork,container,process,thread,sched,job}.rs`; `carrick-ladder/kernel/row_tests/`; `carrick-sync/src/word.rs`, for a thread that is queued though it never slept. The bodies of F0's signatures.
 
 - **A new thread can begin as a copy.** `Begin` has two ways today, the kernel's own and loading *(code)*. It gets a third, with registers and vector state. The vector state has 896 bytes on x86-64 and 544 on arm64 *(measured, `size_of`)*. As a field of `Thread` it would cost every thread that much for life. In an object of its own, which goes once the child has begun, only a fork pays.
 - **`commit` asks two questions and then can't fail:** does the caller's `look` refuse, and has the parent been killed? It runs in the caller's lock hold, so whoever kills the family sees the child, or the parent sees the kill. Then, all under `ContainerL`: the child goes into the census, its thread into its process (and is killed there if somebody has ended the process already), and the thread onto the list of those that this CPU queues when it opens its last spinlock.
