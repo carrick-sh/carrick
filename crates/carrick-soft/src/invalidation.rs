@@ -350,6 +350,10 @@ where
         if !wrong!(EnterWithoutFence) {
             W::fence(Ordering::SeqCst);
         }
+        // The moment in which it is in and hasn't served. It must last until a sleeper has been woken and looks.
+        if wrong!(ServesAndTellsNobody) {
+            (0..20).for_each(|_| crate::linger());
+        }
         self.serve(venue)
     }
 
