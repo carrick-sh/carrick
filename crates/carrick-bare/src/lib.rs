@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 
 #[cfg(not(target_os = "none"))]
 mod host;
+pub mod peer;
 #[cfg(not(target_os = "none"))]
 pub use host::*;
 #[cfg(all(carrick_planted, not(target_os = "none")))]

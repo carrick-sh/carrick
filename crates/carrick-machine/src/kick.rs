@@ -5,6 +5,10 @@
 //! CPU:    take the signal (if any), then read `wanted`
 //! ```
 //!
+//! Several kicks may merge into one stop, and whoever gets it sees what each kicker did before. So all of
+//! them must belong to one chain: `wanted` is only ever swapped. A plain store would cut off the kick that
+//! came before it.
+//!
 //! Keeping the target behind an `Arc` and clearing it from a thread-local `Drop` guard ensures
 //! that even if a CPU handle is leaked (`std::mem::forget`), a later kick cannot reach a recycled
 //! thread id or CPU handle.
@@ -12,7 +16,7 @@ use std::{
     cell::RefCell,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering::SeqCst},
+        atomic::{AtomicBool, Ordering::SeqCst, fence},
     },
 };
 
@@ -69,8 +73,10 @@ impl<T: Copy + Send + 'static> Kick<T> {
     /// Marks this CPU kicked and, if a thread is listening, calls `interrupt` while holding the
     /// entry lock so the target cannot finish exiting mid-call.
     pub fn send(&self, interrupt: impl FnOnce(T)) {
-        self.wanted.store(true, SeqCst);
+        self.wanted.swap(true, SeqCst);
         if let Some(target) = *self.entry() {
+            // The CPU may stop because of this call, so `wanted` has to be there before it.
+            fence(SeqCst);
             interrupt(target);
         }
     }
