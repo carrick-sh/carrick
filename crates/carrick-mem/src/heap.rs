@@ -7,7 +7,7 @@ use crate::{
 };
 use carrick_arch::{Arch, PAGE};
 use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MaySleep};
-use carrick_wire::{check, must};
+use carrick_wire::{check, must, wrong};
 use core::{
     alloc::Layout, array, cell::Cell, marker::PhantomData, mem::ManuallyDrop, ptr::NonNull,
 };
@@ -20,7 +20,13 @@ const SIZES: usize = 7;
 pub(crate) struct Heap<S: Sys> {
     spare: [Locked<Spare, HeapL, S>; SIZES],
 }
-struct Spare(FreeList);
+struct Spare {
+    pieces: FreeList,
+    /// How many pages were cut.
+    pages: usize,
+    /// How many of their pieces somebody has.
+    out: usize,
+}
 impl Law for Spare {
     /// Nothing waits for memory here.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
@@ -49,8 +55,28 @@ impl Size {
 impl<S: Sys> Heap<S> {
     pub(crate) fn new() -> Heap<S> {
         Heap {
-            spare: array::from_fn(|_| Locked::new(Spare(FreeList::new()))),
+            spare: array::from_fn(|_| {
+                Locked::new(Spare {
+                    pieces: FreeList::new(),
+                    pages: 0,
+                    out: 0,
+                })
+            }),
         }
+    }
+    /// Of each size, as many are out or spare as were ever made.
+    pub(crate) fn check(&self, at: &mut At<'_, Drain>) -> Result<(), &'static str> {
+        for (size, spare) in self.spare.iter().enumerate() {
+            let each = PAGE / (SMALLEST << size);
+            let (all, made) = spare.with(at, |spare, _| {
+                let n = spare.pieces.walk(|_| Ok(()));
+                (n.map(|n| n + spare.out), spare.pages * each)
+            });
+            if all? != made {
+                return Err("PAGE: a piece of the heap got lost");
+            }
+        }
+        Ok(())
     }
     /// It holds anything, because whoever had it last didn't clean up.
     pub(crate) fn take<H: MaySleep>(
@@ -59,7 +85,11 @@ impl<S: Sys> Heap<S> {
         from: &Frames<S>,
         size: Size,
     ) -> Result<Piece<S>, NoMemory> {
-        let spare = self.spare(size).with(at, |spare, _| spare.0.pop());
+        let spare = self.spare(size).with(at, |spare, _| {
+            let piece = spare.pieces.pop()?;
+            spare.out += 1;
+            Some(piece)
+        });
         let piece = match spare {
             Some(piece) => piece,
             None => self.cut(at, from, size)?,
@@ -82,10 +112,17 @@ impl<S: Sys> Heap<S> {
         let page = S::A::window(from.take_run(at, 0)?.into_first());
         // SAFETY: a new page, and nobody else's.
         unsafe { poison(page, PAGE) };
+        let end = if wrong!(CutLosesAPiece) {
+            PAGE - size.bytes()
+        } else {
+            PAGE
+        };
         self.spare(size).with(at, |spare, _| {
-            for i in (size.bytes()..PAGE).step_by(size.bytes()) {
+            spare.pages += 1;
+            spare.out += 1;
+            for i in (size.bytes()..end).step_by(size.bytes()) {
                 // SAFETY: as above.
-                unsafe { spare.0.push(page.add(i)) }
+                unsafe { spare.pieces.push(page.add(i)) }
             }
         });
         Ok(page)
@@ -97,7 +134,9 @@ impl<S: Sys> Heap<S> {
         unsafe { poison(piece, size.bytes()) };
         self.spare(size).with(at, |spare, _| {
             // SAFETY: the caller's.
-            unsafe { spare.0.push(piece) }
+            unsafe { spare.pieces.push(piece) }
+            let out = spare.out.checked_sub(1);
+            spare.out = must(out, "PAGE: a piece came back that wasn't out")
         })
     }
     fn spare(&self, size: Size) -> &Locked<Spare, HeapL, S> {

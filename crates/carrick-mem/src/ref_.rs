@@ -11,7 +11,7 @@ use core::{
     alloc::Layout,
     cell::Cell,
     marker::PhantomData,
-    mem::{ManuallyDrop, offset_of},
+    mem::{self, ManuallyDrop, offset_of},
     ops::Deref,
     ptr::NonNull,
     sync::atomic::{
@@ -56,7 +56,16 @@ impl<T: Pooled> Ref<T> {
         v: T,
     ) -> Result<Ref<T>, NoMemory> {
         let pool = &pool.common;
-        let place = (pool.take)(&mut at.lend())?.cast::<Inner<T>>();
+        let place = match (pool.take)(&mut at.lend()) {
+            Ok(place) => place.cast::<Inner<T>>(),
+            Err(why) => {
+                if wrong!(WhatHasNoRoomIsForgotten) {
+                    #[expect(clippy::mem_forget, reason = "that's the mistake")]
+                    mem::forget(v);
+                }
+                return Err(why);
+            }
+        };
         let inner = Inner {
             errand: Errand {
                 next: Cell::new(None),
@@ -196,6 +205,13 @@ impl<T: Pooled> Pool<T> {
                     unsafe { S::memory().heap.give(at, piece, Self::SIZE) }
                 },
                 bury: |errand| {
+                    if wrong!(ADropEndsItAtOnce) {
+                        // SAFETY: none. That's the mistake.
+                        unsafe {
+                            let run = errand.as_ref().run;
+                            return run(errand, &mut At::enter().lend());
+                        }
+                    }
                     // SAFETY: `push` doesn't sleep. The object is on no list, because it was still
                     // in use, and it stays until its errand has run.
                     unsafe { S::drain_list(|list| list.push(errand)) }

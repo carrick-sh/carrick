@@ -107,6 +107,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "carrick-guest-linux"
+version = "0.0.0"
+dependencies = [
+ "carrick-arch",
+ "carrick-cpu-arm64",
+ "carrick-cpu-x86",
+ "carrick-elf",
+ "carrick-linux-abi",
+ "carrick-mem",
+ "carrick-sync",
+ "carrick-wire",
+ "libc",
+]
+
+[[package]]
 name = "carrick-hvf"
 version = "0.0.0"
 dependencies = [
@@ -148,9 +163,12 @@ dependencies = [
  "carrick-bare",
  "carrick-cpu-arm64",
  "carrick-cpu-x86",
+ "carrick-elf",
+ "carrick-guest-linux",
  "carrick-hvf",
  "carrick-kernel",
  "carrick-kvm",
+ "carrick-linux-abi",
  "carrick-machine",
  "carrick-mem",
  "carrick-sync",
@@ -166,6 +184,8 @@ dependencies = [
 name = "carrick-linux-abi"
 version = "0.0.0"
 dependencies = [
+ "carrick-arch",
+ "carrick-elf",
  "carrick-wire",
  "libc",
 ]
@@ -189,9 +209,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "carrick-model"
+version = "0.0.0"
+dependencies = [
+ "loom",
+]
+
+[[package]]
 name = "carrick-sync"
 version = "0.0.0"
 dependencies = [
+ "carrick-model",
  "carrick-wire",
  "loom",
 ]
@@ -199,6 +227,10 @@ dependencies = [
 [[package]]
 name = "carrick-wire"
 version = "0.0.0"
+dependencies = [
+ "carrick-model",
+ "loom",
+]
 
 [[package]]
 name = "cfg-if"

@@ -5,9 +5,9 @@
 //! them sees the other: the receiver finds the number, or the sender learns that nobody may be looking
 //! any more, and that it must tell the other side.
 //!
-//! That is an argument, and the tests here only run it on real CPUs. The model that tries every order is
-//! `SLICES.md` 1.3a. No kernel depends on this ring before that has landed.
-use crate::{BadSlot, SLOTS, SlotId, check, index, laid_out, must};
+//! `model.rs` tries that in every order, with this same `push` and `pop`. `tests/slots.rs` runs the ring on
+//! real CPUs.
+use crate::{BadSlot, SLOTS, SlotId, check, index, laid_out, must, order, wrong};
 use core::{
     mem::offset_of,
     sync::atomic::{
@@ -57,20 +57,35 @@ impl<A: Shared> Ends<'_, A> {
     pub fn push(&self, number: u32) -> bool {
         // Only we write it. The other side could, but whatever is there leads to one of the places.
         let tail = self.tail.load(Relaxed);
+        let too_soon = wrong!(PushDecidesFirst) && self.head.load(Relaxed) == tail;
+        if wrong!(TailBeforePlace) {
+            self.tail.store(self.after(tail), Release);
+        }
         self.place(tail).store(number, Relaxed);
-        self.tail.store(tail.wrapping_add(1), Release);
-        A::fence();
+        self.tail
+            .store(self.after(tail), order!(Release, TailRelaxed));
+        if wrong!(PushDecidesFirst) {
+            return too_soon;
+        }
+        if !wrong!(PushWithoutFence) {
+            A::fence();
+        }
         // If it had taken all that came before this one, that may have been its last look.
         self.head.load(Relaxed) == tail
     }
     /// See [`Ring::pop`].
     pub fn pop(&self) -> Result<Option<u32>, BadSlot> {
         let head = self.head.load(Relaxed);
-        let waiting = || self.tail.load(Acquire).wrapping_sub(head);
+        let waiting = || {
+            let tail = self.tail.load(order!(Acquire, LookRelaxed));
+            tail.wrapping_sub(head)
+        };
         let mut n = waiting();
-        if n == 0 {
+        if n == 0 && !wrong!(PopNeverLooksAgain) {
             // The head was written when the last one was taken. A sender who missed that is seen now.
-            A::fence();
+            if !wrong!(PopWithoutFence) {
+                A::fence();
+            }
             n = waiting();
         }
         if n == 0 {
@@ -82,12 +97,21 @@ impl<A: Shared> Ends<'_, A> {
         let number = self.place(head).load(Relaxed);
         // It says that we have looked, and not that the place is free. Nobody writes there before this
         // number has come back through the other ring, and that is what orders the two.
-        self.head.store(head.wrapping_add(1), Relaxed);
+        self.head.store(self.after(head), Relaxed);
         if index(number.into()) < self.places.len() || crate::wrong!(NoSuchSlotPasses) {
             Ok(Some(number))
         } else {
             Err(BadSlot)
         }
+    }
+    /// The count after this one.
+    fn after(&self, count: u32) -> u32 {
+        let next = count.wrapping_add(1);
+        if wrong!(CountersStopAtTheTable) {
+            let places = u32::try_from(self.places.len()).unwrap_or(0);
+            return next & places.wrapping_sub(1);
+        }
+        next
     }
     fn place(&self, count: u32) -> &A {
         let places = self.places.len();

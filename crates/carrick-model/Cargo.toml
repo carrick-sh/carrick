@@ -1,0 +1,16 @@
+[package]
+name = "carrick-model"
+description = "Runs a protocol in every order of its threads, for tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.carrick]
+linted = ["tests"]
+
+[lints]
+workspace = true
+
+[dependencies]
+loom.workspace = true

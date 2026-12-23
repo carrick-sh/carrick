@@ -1,8 +1,9 @@
 //! Linux's numbers for the guest personality and host builder.
 //!
+//! And what both of them know about a launch: how a [`Payload`] is written, which files are a [`Program`],
+//! and what that finds on its [`FirstStack`].
+//!
 //! No allocation, no unsafe code, and no way to invent an [`Errno`] from a bare integer (NUMBER).
-//! `elf` and `payload` moved to piece 1.5c (`slice1/1.5c-payload`) to build on `carrick-elf` and
-//! `carrick_wire::bytes` (1.0a, BYTES).
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(unreachable_pub)]
@@ -22,9 +23,17 @@
 mod call;
 mod errno;
 mod fd;
+#[cfg(carrick_planted)]
+pub mod mistakes;
+mod payload;
+mod program;
+mod stack;
 mod status;
 
 pub use call::{Answer, Call, WriteCount, aarch64, x86_64};
 pub use errno::Errno;
 pub use fd::Fd;
+pub use payload::Payload;
+pub use program::{BadProgram, Part, Program};
+pub use stack::{Aux, AuxKey, FirstStack};
 pub use status::{BadEnd, ExitCode, Signal, Status};

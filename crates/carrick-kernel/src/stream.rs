@@ -1,25 +1,76 @@
 //! The guest end of a host byte stream. The host moves the bytes; whether there are any to read is
 //! known here.
-use crate::OwnedSlot;
-use carrick_mem::{AccessError, Counted, Pooled, Ref, Sys, Transfer};
-use carrick_sync::{
-    At, Current, Drain, Ended, Gate, MayWaitForever, Node, ObjectL, Observer, State, Until,
+#![deny(clippy::todo)]
+use crate::{
+    Half, InFlight, OwnedSlot, Requests, ThisCpu,
+    host::{moved_nothing, only_done},
+    seen,
 };
-use carrick_wire::{HostError, Span, StreamId};
+use carrick_arch::PAGE;
+use carrick_mem::{AccessError, Counted, NoMemory, Pooled, Ref, Sys, Transfer};
+use carrick_sync::{
+    At, Current, Drain, Ended, Gate, Level, MayWaitForever, Node, ObjectL, Observer, State, Top,
+    Until,
+};
+use carrick_wire::{
+    Gpa, HostError, Offer, Racy, Reply, Request, Span, StreamId, check, index, low_half, must,
+    stop, wrong,
+};
 use core::marker::PhantomData;
 
-/// It waits, as an object, for bytes to send and for room to receive into.
+/// A program's end. When the last one goes, the channel sends what is queued, and closes.
+///
+/// An object that waits at its own gate keeps itself alive. So whoever counts the programs can't be the one
+/// that waits.
 pub struct Stream<S: Sys> {
-    id: StreamId,
-    out: Gate<Outgoing<S>, ObjectL, S>,
-    incoming: Gate<Incoming<S>, ObjectL, S>,
-    sending: Node<Outgoing<S>, ObjectL, S>,
-    receiving: Node<Incoming<S>, ObjectL, S>,
+    channel: Ref<Channel<S>>,
 }
 impl<S: Sys> Pooled for Stream<S> {
     /// The host closes its end once it has taken what is queued.
     fn last(&mut self, at: &mut At<'_, Drain>) {
-        todo!()
+        if !wrong!(CloseForgotten) {
+            self.channel.out.with(at, |out, _| out.hung_up = true)
+        }
+    }
+}
+impl<S: Sys> Stream<S> {
+    /// Takes up the host's offer. Bytes may be written at once, but the host doesn't get them before it has
+    /// answered.
+    pub(crate) fn open(
+        at: &mut At<'_, Top>,
+        requests: &'static Requests<S>,
+        offer: Offer,
+    ) -> Result<Ref<Stream<S>>, NoMemory> {
+        // All that can fail comes first, so the host hears nothing of a stream that never was.
+        let buffer = S::memory().frames.take(at)?;
+        let (id, [receive, send, control]) = requests.take_stream(at)?;
+        let channel = Channel {
+            id,
+            requests,
+            out: Gate::new(Outgoing::new(buffer, send, control)),
+            incoming: Gate::new(Incoming {
+                slot: Some(receive),
+                buffer: PhantomData,
+            }),
+            sending: Node::new(),
+            receiving: Node::new(),
+        };
+        let channel = Ref::new(at, &requests.channels, channel)
+            .inspect_err(|_| requests.give_stream(at, id))?;
+        let stream = Stream {
+            channel: channel.clone(),
+        };
+        let stream = Ref::new(at, &requests.streams, stream)?;
+        let slot = channel.out.with(at, |out, _| out.control.take());
+        let slot = must(slot, "a new stream has all its slots");
+        let open = Request::Open { stream: id, offer };
+        Channel::start(&channel, at, Half::Control, slot, open);
+        Channel::wait_to_send(&channel, at);
+        Ok(stream)
+    }
+    /// For a job, which mustn't keep the stream open.
+    pub(crate) fn channel(&self) -> &Ref<Channel<S>> {
+        &self.channel
     }
 }
 /// A copy borrows the thread's space from its [`Cx`](crate::Cx), so these take the token and the
@@ -34,9 +85,29 @@ impl<S: Sys> Stream<S> {
         from: &mut Transfer<'_, S>,
         until: Until,
     ) -> Result<usize, StreamEnd> {
-        todo!()
+        let out = &self.channel.out;
+        let room = match out.wait(at, me, OutWant::Room, until)? {
+            OutGot::Room(room) => room,
+            OutGot::Broken(why) => return Err(StreamEnd::Host(why)),
+            OutGot::ToSend(..) | OutGot::Over(_) | OutGot::Taken => stop(ANOTHER),
+        };
+        let before = from.left();
+        let len = before.min(index(room.len.into()));
+        // SAFETY: it's in the stream's own frame, which stays as long as the stream. Nobody has a reference
+        // to it, and until `wrote`, nobody else writes there.
+        let into = unsafe { Racy::new(seen::<S::A>(room.at.0), len) };
+        let copied = from.get(at, me, &into);
+        let n = before - from.left();
+        out.with(at, |out, _| out.wrote(n));
+        match copied {
+            // Whoever asks for the rest hears of it.
+            Err(_) if n > 0 => Ok(n),
+            Err(why) => Err(why.into()),
+            Ok(()) => Ok(n),
+        }
     }
     /// Waits for bytes. 0 is the end of the stream.
+    #[expect(clippy::todo, reason = "slice 3: standard input")]
     pub fn read<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
@@ -44,9 +115,10 @@ impl<S: Sys> Stream<S> {
         to: &mut Transfer<'_, S>,
         until: Until,
     ) -> Result<usize, StreamEnd> {
-        todo!()
+        todo!("slice 3: standard input")
     }
 }
+const ANOTHER: &str = "a wait for a stream got what it hadn't asked for";
 
 /// Why a stream call moved nothing.
 #[derive(Debug)]
@@ -70,37 +142,250 @@ impl From<AccessError> for StreamEnd {
     }
 }
 
-struct Outgoing<S: Sys> {
+/// The bytes on their way, and all that is out for them. It waits, as an object, for bytes to send and for
+/// room to receive into. It ends once the host has forgotten the stream.
+pub(crate) struct Channel<S: Sys> {
+    id: StreamId,
+    requests: &'static Requests<S>,
+    pub(crate) out: Gate<Outgoing<S>, ObjectL, S>,
+    incoming: Gate<Incoming<S>, ObjectL, S>,
+    sending: Node<Outgoing<S>, ObjectL, S>,
+    receiving: Node<Incoming<S>, ObjectL, S>,
+}
+impl<S: Sys> Pooled for Channel<S> {
+    fn last(&mut self, at: &mut At<'_, Drain>) {
+        let back = self.out.with(at, |out, _| out.has_its_slots())
+            && self
+                .incoming
+                .with(at, |incoming, _| incoming.slot.is_some());
+        check(back, "SLOT: a stream went while a request was out for it");
+        self.requests.give_stream(at, self.id);
+    }
+}
+impl<S: Sys> Channel<S> {
+    fn start<H: Level>(
+        this: &Ref<Self>,
+        at: &mut At<'_, H>,
+        half: Half,
+        slot: OwnedSlot,
+        request: Request,
+    ) {
+        let owner = InFlight::Channel {
+            channel: this.clone(),
+            half,
+        };
+        let (cpu, _) = ThisCpu::<S>::here(at);
+        cpu.host.start(slot, request, owner)
+    }
+    fn wait_to_send<H: Level>(this: &Ref<Self>, at: &mut At<'_, H>) {
+        this.out
+            .enrol(at, this, |channel: &Self| &channel.sending, OutWant::ToSend)
+    }
+    /// From [`HostPort::drain`](crate::HostPort).
+    #[expect(clippy::todo, reason = "slice 3: standard input")]
+    pub(crate) fn answered(
+        this: &Ref<Self>,
+        at: &mut At<'_, Drain>,
+        half: Half,
+        slot: OwnedSlot,
+        reply: Reply,
+    ) {
+        this.out.with(at, |out, _| match half {
+            Half::Send => out.sent(slot, reply),
+            Half::Control => out.opened_or_closed(slot, reply),
+            Half::Receive => todo!("slice 3: standard input"),
+        })
+    }
+}
+
+/// The buffer is a ring of one page.
+pub(crate) struct Outgoing<S: Sys> {
+    buffer: Counted<S>,
+    /// How many bytes were ever written.
+    written: u64,
+    /// How many of them the host has, or never will.
+    taken: u64,
+    /// How many the request asks it to take that is out.
+    asked: u32,
+    /// Somebody copies into what is free.
+    copying: bool,
+    /// No program has the stream any more.
+    hung_up: bool,
+    host: HostEnd,
     /// Here while no `Send` is out.
     slot: Option<OwnedSlot>,
-    buffer: PhantomData<Counted<S>>,
+    /// Here while neither `Open` nor `Close` is out.
+    control: Option<OwnedSlot>,
+}
+/// What we know of the host's end.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostEnd {
+    /// It hasn't said yet whether it opens the stream.
+    Asked,
+    Open,
+    /// It never opened it, so it knows no such stream.
+    Refused(HostError),
+    /// It takes no more, but it hasn't forgotten the stream.
+    Gone(HostError),
+}
+impl<S: Sys> Outgoing<S> {
+    fn new(buffer: Counted<S>, slot: OwnedSlot, control: OwnedSlot) -> Self {
+        Outgoing {
+            buffer,
+            written: 0,
+            taken: 0,
+            asked: 0,
+            copying: false,
+            hung_up: false,
+            host: HostEnd::Asked,
+            slot: Some(slot),
+            control: Some(control),
+        }
+    }
+    pub(crate) fn written(&self) -> u64 {
+        self.written
+    }
+    fn has_its_slots(&self) -> bool {
+        self.slot.is_some() && self.control.is_some()
+    }
+    fn queued(&self) -> u64 {
+        self.written - self.taken
+    }
+    /// Up to `len` bytes that lie in one piece, beginning with number `from`.
+    fn piece(&self, from: u64, len: u64) -> Span {
+        let start = from % PAGE as u64;
+        Span {
+            at: Gpa(self.buffer.frame().start().0 + start),
+            len: low_half(len.min(PAGE as u64 - start)),
+        }
+    }
+    fn error(&self) -> Option<HostError> {
+        match self.host {
+            HostEnd::Asked | HostEnd::Open => None,
+            HostEnd::Refused(why) | HostEnd::Gone(why) => Some(why),
+        }
+    }
+    /// What is queued will never go anywhere, so nobody waits for it, or for its room.
+    fn give_up(&mut self, host: HostEnd) {
+        self.host = host;
+        self.taken = self.written;
+    }
+    fn wrote(&mut self, n: usize) {
+        self.copying = false;
+        self.written += n as u64;
+        if self.error().is_some() {
+            self.taken = self.written
+        }
+    }
+    fn sent(&mut self, slot: OwnedSlot, reply: Reply) {
+        check(
+            reply.count <= self.asked.into(),
+            "SLOT: the host took more bytes than there were",
+        );
+        check(
+            reply.count > 0 || reply.error.is_some(),
+            "SLOT: the host took no bytes, and doesn't say why",
+        );
+        self.slot = Some(slot);
+        self.taken += reply.count;
+        if let Some(why) = reply.error
+            && !wrong!(HostErrorForgotten)
+        {
+            self.give_up(HostEnd::Gone(why))
+        }
+    }
+    fn opened_or_closed(&mut self, slot: OwnedSlot, reply: Reply) {
+        if !wrong!(ControlSlotLost) {
+            self.control = Some(slot);
+        }
+        if self.host != HostEnd::Asked {
+            return only_done(&reply);
+        }
+        moved_nothing(&reply);
+        match reply.error {
+            None => self.host = HostEnd::Open,
+            Some(why) => self.give_up(HostEnd::Refused(why)),
+        }
+    }
 }
 #[derive(Clone, Copy, Debug)]
-enum OutWant {
+pub(crate) enum OutWant {
     /// A writer, and nobody else is copying in.
     Room,
-    /// The stream itself: there are bytes, and the slot is here.
+    /// The channel itself: there are bytes, and the slot is here.
     ToSend,
+    /// A job: the host has the first `n` bytes, or never will.
+    Taken(u64),
 }
-enum OutGot {
+pub(crate) enum OutGot {
     Room(Span),
+    /// The host takes no more.
+    Broken(HostError),
     ToSend(OwnedSlot, Span),
+    /// No program has the stream, and every byte has gone. The slot is for telling the host, if it knows
+    /// the stream at all.
+    Over(Option<OwnedSlot>),
+    Taken,
 }
 impl<S: Sys> State for Outgoing<S> {
     type Want = OutWant;
     type Got = OutGot;
     const NAME: &'static str = "a stream's output";
     fn ready(&self, want: &OutWant) -> bool {
-        todo!()
+        let answered = self.host != HostEnd::Asked;
+        match want {
+            // Once the host takes no more, nothing is queued.
+            OutWant::Room => !self.copying && self.queued() < PAGE as u64,
+            OutWant::ToSend => {
+                // The host takes them too quickly to show that mistake, so they are held back.
+                let bytes = self.queued() > 0 && !wrong!(ReportBeforeTheBytes);
+                answered && self.slot.is_some() && (bytes || self.hung_up)
+            }
+            OutWant::Taken(n) => answered && self.taken >= *n,
+        }
     }
     fn take(&mut self, want: &OutWant) -> OutGot {
-        todo!()
+        match want {
+            OutWant::Room => match self.error() {
+                Some(why) => OutGot::Broken(why),
+                None => {
+                    self.copying = true;
+                    OutGot::Room(self.piece(self.written, PAGE as u64 - self.queued()))
+                }
+            },
+            OutWant::ToSend if self.queued() > 0 => {
+                let from = if wrong!(SendsFromTheStart) {
+                    0
+                } else {
+                    self.taken
+                };
+                let bytes = self.piece(from, self.queued());
+                self.asked = bytes.len;
+                OutGot::ToSend(must(self.slot.take(), "`ready` said so"), bytes)
+            }
+            OutWant::ToSend => {
+                let unknown = matches!(self.host, HostEnd::Refused(_));
+                OutGot::Over(self.control.take_if(|_| !unknown))
+            }
+            OutWant::Taken(_) => OutGot::Taken,
+        }
     }
 }
-impl<S: Sys> Observer<Outgoing<S>> for Stream<S> {
+impl<S: Sys> Observer<Outgoing<S>> for Channel<S> {
     type Ref = Ref<Self>;
     fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, got: OutGot) {
-        todo!()
+        let stream = this.id;
+        match got {
+            OutGot::ToSend(slot, from) => {
+                Channel::start(this, at, Half::Send, slot, Request::Send { stream, from });
+                Channel::wait_to_send(this, at)
+            }
+            OutGot::Over(Some(slot)) => {
+                Channel::start(this, at, Half::Control, slot, Request::Close { stream })
+            }
+            OutGot::Over(None) => {}
+            OutGot::Room(_) | OutGot::Broken(_) | OutGot::Taken => stop(ANOTHER),
+        }
     }
 }
 
@@ -113,27 +398,29 @@ struct Incoming<S: Sys> {
 enum InWant {
     /// A reader, and nobody else is copying out.
     Bytes,
-    /// The stream itself: there is room, and the slot is here.
+    /// The channel itself: there is room, and the slot is here.
     ToReceive,
 }
 enum InGot {
     Bytes(Span),
     ToReceive(OwnedSlot, Span),
 }
+#[expect(clippy::todo, reason = "slice 3: standard input")]
 impl<S: Sys> State for Incoming<S> {
     type Want = InWant;
     type Got = InGot;
     const NAME: &'static str = "a stream's input";
     fn ready(&self, want: &InWant) -> bool {
-        todo!()
+        todo!("slice 3: standard input")
     }
     fn take(&mut self, want: &InWant) -> InGot {
-        todo!()
+        todo!("slice 3: standard input")
     }
 }
-impl<S: Sys> Observer<Incoming<S>> for Stream<S> {
+#[expect(clippy::todo, reason = "slice 3: standard input")]
+impl<S: Sys> Observer<Incoming<S>> for Channel<S> {
     type Ref = Ref<Self>;
     fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, got: InGot) {
-        todo!()
+        todo!("slice 3: standard input")
     }
 }

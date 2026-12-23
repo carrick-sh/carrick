@@ -1,5 +1,5 @@
 //! Free memory, linked through itself, and the poison in the rest of it.
-use carrick_wire::check;
+use carrick_wire::{check, wrong};
 use core::ptr::NonNull;
 
 /// The first bytes of a free piece.
@@ -12,6 +12,9 @@ impl Link {
     fn seal(&self) -> usize {
         let at = |link: Option<NonNull<Link>>| link.map_or(0, |link| link.addr().get());
         at(self.next) ^ at(self.before).rotate_left(32) ^ POISON
+    }
+    fn is_whole(&self) -> bool {
+        self.seal == self.seal()
     }
 }
 
@@ -36,8 +39,9 @@ impl FreeList {
         unsafe { write(piece, self.first, None) };
         if let Some(second) = self.first.replace(piece) {
             let next = read(second).next;
+            let before = (!wrong!(ANewPieceIsUnknownToTheNext)).then_some(piece);
             // SAFETY: it is on the list.
-            unsafe { write(second, next, Some(piece)) }
+            unsafe { write(second, next, before) }
         }
     }
     pub(crate) fn pop(&mut self) -> Option<NonNull<u8>> {
@@ -62,15 +66,37 @@ impl FreeList {
             poison(piece, Self::LINK)
         }
     }
+    /// Shows `each` all that are on the list, and says how many there are. Unlike the others, this doesn't
+    /// stop at a broken link.
+    pub(crate) fn walk(
+        &self,
+        mut each: impl FnMut(NonNull<u8>) -> Result<(), &'static str>,
+    ) -> Result<usize, &'static str> {
+        let (mut before, mut next, mut n) = (None, self.first, 0);
+        while let Some(piece) = next {
+            let link = look(piece);
+            // Each names the one before it, so the way never leads back to where it has been.
+            if !link.is_whole() || link.before != before {
+                return Err(WRITTEN);
+            }
+            each(piece.cast())?;
+            (before, next) = (Some(piece), link.next);
+            n += 1;
+        }
+        Ok(n)
+    }
 }
 #[expect(
     clippy::disallowed_methods,
     reason = "what `write` wrote there, or somebody who mustn't"
 )]
-fn read(piece: NonNull<Link>) -> Link {
+fn look(piece: NonNull<Link>) -> Link {
     // SAFETY: only for pieces on a list. A link stays there until the piece is off it.
-    let link = unsafe { piece.read_volatile() };
-    check(link.seal == link.seal(), WRITTEN);
+    unsafe { piece.read_volatile() }
+}
+fn read(piece: NonNull<Link>) -> Link {
+    let link = look(piece);
+    check(link.is_whole(), WRITTEN);
     link
 }
 /// # Safety

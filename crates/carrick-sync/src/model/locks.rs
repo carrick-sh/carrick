@@ -4,7 +4,7 @@ use super::{
     scenarios,
     threads::{Event, FOREVER, Tokens, add},
 };
-use crate::{story, *};
+use crate::*;
 use std::sync::Arc;
 
 scenarios! {
@@ -149,7 +149,7 @@ fn readers_behind_a_writer<const ONE: bool>() {
         let v = m.read(&mut top(), &w.me(2), |v, _| *v);
         done.store(true, loom::sync::atomic::Ordering::SeqCst);
         assert!(
-            !story::did("retries"),
+            !carrick_model::did("retries"),
             "try_briefly spun while a writer was queued"
         );
         v
@@ -181,7 +181,7 @@ fn mutex_kill_meets_handover<const ONE: bool>() {
 }
 fn parked(n: usize) -> bool {
     let me = std::format!("ThreadId({n})");
-    story::story()
+    carrick_model::story()
         .iter()
         .any(|(who, did)| *did == "parks" && *who == me)
 }

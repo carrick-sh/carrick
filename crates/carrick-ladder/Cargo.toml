@@ -20,6 +20,11 @@ path = "kernel/memory.rs"
 test = false
 
 [[bin]]
+name = "kernel-test"
+path = "kernel/main.rs"
+test = false
+
+[[bin]]
 name = "rows"
 path = "kernel/rows.rs"
 test = false
@@ -27,7 +32,10 @@ test = false
 [dependencies]
 carrick-arch.workspace = true
 carrick-bare.workspace = true
+carrick-elf.workspace = true
+carrick-guest-linux.workspace = true
 carrick-kernel.workspace = true
+carrick-linux-abi.workspace = true
 carrick-mem.workspace = true
 carrick-sync.workspace = true
 carrick-wire.workspace = true

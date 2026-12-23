@@ -58,14 +58,66 @@ carrick_wire::mistakes! {
             says "nobody has heard it: 1"];
     /// Somebody waits for an earlier time than the CPU's alarm, and the CPU goes back to its program.
     EarlierTimeForgotten => ["carrick-ladder a_call_sets_a_time" says "nobody has heard it: 1"];
+    /// Somebody waits for a time on another CPU's clock. Nobody minds, because it isn't the first one there.
+    LaterTimeOnAnyClock => ["carrick-ladder a_time_on_another_cpus_clock"
+        says "failed: halt 0 (done="];
     /// A call has let an object go, and the program runs on before the object has heard it.
     CallsErrandsWait => ["carrick-ladder a_call_sets_a_time" says "nobody has heard it: 0"];
     /// The alarm has rung too early, and its CPU thinks that it is still set.
     RungAlarmStaysSet => ["carrick-ladder a_deadline_passes_while_a_program_runs"
         says "on 2 CPUs: stuck: "];
+    /// A process is killed, and its thread never hears of it.
+    KillTellsNobody => ["carrick-ladder a_kill_ends_a_program"
+        says "every thread sleeps, and the row isn't over"];
+    /// A thread is told something while its program computes, and nobody interrupts its CPU.
+    NudgeWakesNobody => ["carrick-ladder a_kill_ends_a_program" says "on 2 CPUs: stuck: "];
+    /// A thread has slept and goes on at another CPU, and nobody hears of it. Its next alert goes to the old one.
+    OnlyItsFirstCpuIsKnown => ["carrick-ladder a_kill_finds_a_program_at_its_new_cpu"
+        says "on 2 CPUs: stuck: "];
+    /// A thread looks whether it has been killed, and only then does what its call has left to do.
+    LooksBeforeItDrains => ["carrick-ladder a_call_ends_its_own_program"
+        says "a killed program goes on"];
+    /// Whoever has just set a time for its CPU goes to sleep at once if a lock is taken.
+    EarlierTimeEndsTheTries => ["carrick-ladder a_call_sets_a_time"
+        says "whoever has set a time doesn't try for a lock"];
+    /// Two want to end a process, and the second one says how it has ended.
+    TheSecondEndWins => ["carrick-ladder the_first_to_end_a_process_wins"
+        says "the first one to end it hasn't won"];
+    /// A thread sees to an alert, and is killed meanwhile. Then it goes back to its program.
+    EntersWithoutLookingAgain => ["carrick-ladder an_alert_reaches_a_program"
+        says "a killed program goes on"];
     /// The crash record doesn't say which thread ran.
     PanicHasNoThread => ["carrick-ladder a_panic_is_recorded" says "thread: 0, why: "];
     /// A load fails, and its process doesn't end.
     FailedLoadStaysOpen => ["carrick-ladder a_load_that_fails_ends_the_process"
         says "LEAVE: the last thread left a process that hadn't ended"];
+    /// An idle CPU sleeps, and doesn't know that the host owes it a reply. So the machine looks over.
+    IdleForgetsTheHost => ["carrick-ladder the_first_line" says "SLOT: the machine is over"];
+    /// A job doesn't wait until the host has its program's output. So the embedder hears that the program has
+    /// ended, and may ask for its output too early.
+    ReportBeforeTheBytes => ["carrick-ladder the_first_line" says "the program's output"];
+    /// A launch fails, and the host hears of that before it hears of the program's streams.
+    FailsBeforeTheOpens => ["carrick-ladder many_programs_that_never_run" says ", which nobody offers"];
+    /// Each way out of the kernel rings for the host, whether there is anything for it or not.
+    RingsForNothing => ["carrick-ladder the_first_line" says "it rings when there is nothing"];
+    /// Each request rings for itself, though more of them come at once.
+    EachRequestRings => ["carrick-ladder the_trips_of_one_line" says "trips to the host"];
+    /// The host may have stopped looking, and nobody tells it that there is more.
+    NobodyRings => ["carrick-ladder the_first_line" says "it is still waiting for the kernel"];
+    /// A CPU takes the replies, and only then clears the note that brought it there.
+    LooksThenClears => ["carrick-ladder many_programs_side_by_side" says "it is still waiting for the kernel"];
+    /// The last program has let go of a stream, and nobody tells the host.
+    CloseForgotten => ["carrick-ladder the_first_line" says "SLOT: the machine is over"];
+    /// A stream's last slot is the next one's first.
+    StreamsShareASlot => ["carrick-kernel host::tests::every_stream_has_slots_of_its_own"
+        says "has two owners, and one is 1"];
+    /// `Open` or `Close` has been answered, and its slot isn't back.
+    ControlSlotLost => ["carrick-ladder the_first_line"
+        says "SLOT: a stream went while a request was out for it"];
+    /// What goes to the host always begins where the buffer does, however much has gone already.
+    SendsFromTheStart => ["carrick-ladder a_full_stream_makes_the_writer_wait"
+        says "the program's output is wrong"];
+    /// The host takes no more, and the program never hears of it.
+    HostErrorForgotten => ["carrick-ladder a_closed_host_end_is_an_error_and_no_hang"
+        says "it is still waiting for the kernel"];
 }

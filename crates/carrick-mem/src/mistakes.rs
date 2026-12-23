@@ -17,6 +17,44 @@ carrick_wire::mistakes! {
     RunNotAligned => ["carrick-ladder neighbouring_frames_or_no_memory" says "aren't aligned"];
     /// One side of a map may be two higher than the other.
     MapNotLevel => ["carrick-ladder collections_keep_what_they_hold" says "a map isn't level"];
+    /// What was between an entry and the one that goes on top of it is lost.
+    ATurnLosesASide => ["carrick-ladder a_map_keeps_its_order" says "a map isn't what it should be"];
+    /// A page is cut into pieces for the heap, and the last one is forgotten.
+    CutLosesAPiece => ["carrick-ladder as_many_frames_after_2n_rounds"
+        says "PAGE: a piece of the heap got lost"];
+    /// A long run of frames is split, and nobody has the half that was too much.
+    SplitLosesAHalf => ["carrick-ladder as_many_frames_after_2n_rounds" says "PAGE: a frame got lost"];
+    /// The last count on a frame goes, and nobody gives the frame back.
+    TheLastCountForgetsTheFrame => ["carrick-ladder frames_that_come_back_are_all_there"
+        says "PAGE: a frame got lost"];
+    /// A frame is marked as free, but nobody can find it.
+    AFreeFrameIsOnNoList => ["carrick-ladder frames_that_come_back_are_all_there"
+        says "PAGE: the table and the lists of free frames don't agree"];
+    /// Two halves are joined, and the second is still marked as a free run of its own.
+    AHalfStaysFree => ["carrick-ladder frames_that_come_back_are_all_there"
+        says "PAGE: a free run has a frame that isn't"];
+    /// Two halves are joined, and the run begins where the second does.
+    AJoinedRunBeginsInTheMiddle => ["carrick-ladder frames_that_come_back_are_all_there"
+        says "PAGE: a free run is where none can be"];
+    /// A piece goes in front of another on a list, and that one doesn't learn of it.
+    ANewPieceIsUnknownToTheNext => ["carrick-ladder frames_that_come_back_are_all_there"
+        says "PAGE: somebody wrote to memory after it was given back"];
+    /// A stack that somebody had is filled again for the next one. So nobody sees any more how deep it was used.
+    ASpareStackIsFilledAgain => ["carrick-ladder a_deep_stack_is_named" says "the next one hides it"];
+    /// A thread is gone, and nobody can find its stack.
+    AStackThatCameBackIsLost => ["carrick-ladder a_deep_stack_is_named" says "STACK: a stack got lost"];
+    /// Nobody looks how deep a thread went on its stack.
+    NobodyMeasuresStacks => [
+        "carrick-ladder a_deep_stack_is_named" says "nobody noticed",
+        "carrick-ladder a_stack_in_use_is_measured_too" says "nobody noticed"];
+    /// There is no place left for a stack, and the frames that were for it are lost.
+    NoPlaceKeepsTheFrames => ["carrick-ladder no_place_for_a_stack_is_no_memory"
+        says "frames got lost"];
+    /// There is no memory for an object, and what should have been in it is never dropped.
+    WhatHasNoRoomIsForgotten => ["carrick-ladder memory_runs_out_at_each_allocation"
+        says "something stayed behind"];
+    /// An object ends where its last `Ref` is dropped, whatever lock is held there.
+    ADropEndsItAtOnce => ["carrick-ladder a_ref_dropped_under_a_lock" says "it ended under the lock"];
     /// A space keeps a count on its first page table, so the frame never comes back.
     RootStaysOut => ["carrick-ladder an_empty_space_gives_back_its_root"
         says "the tables of old spaces came back"];
