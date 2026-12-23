@@ -14,8 +14,8 @@ pub struct Start {
     pub sp: UserVa,
 }
 
-/// What a program may use of its stack, beside what it finds there. All of it is there from the start, so it
-/// is less than the 8 MiB that a program has on Linux. Slice 2 makes pages when they are touched.
+/// What a program may use of its stack, beside what it finds there. On Linux that's 8 MiB. It was less here because all
+/// of it had to be there from the start. Its pages come with the first touch now, so it can grow (#4669).
 const ROOM: usize = 32 * PAGE;
 /// So much crosses the kernel's own stack at once. That is small, and a [`Transfer`] takes only bytes that
 /// nobody else looks at.
@@ -68,6 +68,13 @@ fn put_part<S: Sys>(
     me: &Current<'_, S>,
     part: &Part<'_>,
 ) -> Result<(), StartError> {
+    // A writable part that could never be there all at once isn't begun, as on Linux. What is smaller may start, and may
+    // find no memory later.
+    let writes = part.rights.is_some_and(|rights| rights.write);
+    let too_big = part.pages.pages.0 > S::memory().frames.all().0;
+    if writes && too_big && !wrong!(StartsWhatNeverFits) {
+        return Err(StartError::NoMemory);
+    }
     map(space, at, me, part.pages)?;
     let to = UserRange::new(part.at.get(), part.bytes.len()).ok_or(StartError::BadProgram)?;
     put(&mut Transfer::new(space, to), at, me, part.bytes)?;

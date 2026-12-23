@@ -25,8 +25,8 @@ fn a_stack_ends_at_a_hole() {
     passes("a_stack_ends_at_a_hole", 2_000);
 }
 #[test]
-fn a_program_starts_if_its_own_bytes_fit() {
-    let end = passes("a_program_starts_if_its_own_bytes_fit", 1);
+fn a_program_too_big_for_memory_is_not_started() {
+    let end = passes("a_program_too_big_for_memory_is_not_started", 1);
     println!("{} times it ran out on the way", end.out[3]);
 }
 #[test]

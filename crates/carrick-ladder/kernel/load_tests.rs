@@ -5,7 +5,7 @@ use crate::{
     memory_tests::{free_frames, out},
     space_tests::{Active, Space, get, put},
 };
-use carrick_arch::{Access, Arch, PAGE, Rights, Trap, UserFault, UserRegs, UserVa, VaRange};
+use carrick_arch::{Access, Arch, PAGE, Pages, Rights, Trap, UserFault, UserRegs, UserVa, VaRange};
 use carrick_elf::*;
 use carrick_guest_linux::{LinuxRegs, Start, place};
 use carrick_ladder::one_each::{Cpu, OneEach};
@@ -22,7 +22,9 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
     match test {
         "a_segment_that_starts_inside_a_page" => a_segment_that_starts_inside_a_page(cx),
         "a_stack_ends_at_a_hole" => a_stack_ends_at_a_hole(cx),
-        "a_program_starts_if_its_own_bytes_fit" => a_program_starts_if_its_own_bytes_fit(cx),
+        "a_program_too_big_for_memory_is_not_started" => {
+            a_program_too_big_for_memory_is_not_started(cx)
+        }
         "a_file_that_is_no_program_is_refused" => a_file_that_is_no_program_is_refused(cx),
         _ => return false,
     }
@@ -351,8 +353,14 @@ fn a_stack_ends_at_a_hole(cx: &mut Cx) {
         let (space, start) = start(cx, &[c"p"], &[], made.file());
         let start = start.expect("there is room");
         let mut regs = Regs::start(start.pc, start.sp);
-        let Trap::PageFault { va, access } = next(&mut regs) else {
-            panic!("it goes on without a stack")
+        // Its own pages come as it gets there.
+        let (va, access) = loop {
+            let Trap::PageFault { va, access } = next(&mut regs) else {
+                panic!("it goes on without a stack")
+            };
+            if space.resolve(&mut cx.at, &cx.me, va, access).is_err() {
+                break (va, access);
+            }
         };
         assert_eq!(access, Access::Write);
         // It may also be too high, and that isn't an overflow of ours.
@@ -370,7 +378,7 @@ fn a_stack_ends_at_a_hole(cx: &mut Cx) {
 }
 
 /// Wherever the memory runs out, the answer is the same, and everything comes back.
-fn a_program_starts_if_its_own_bytes_fit(cx: &mut Cx) {
+fn a_program_too_big_for_memory_is_not_started(cx: &mut Cx) {
     for _ in 0..cx.rounds() {
         if cx.cpu.0 == 0 {
             run_out(cx)
@@ -378,8 +386,8 @@ fn a_program_starts_if_its_own_bytes_fit(cx: &mut Cx) {
         cx.round_done();
     }
 }
-/// Zeros that aren't in the file are only addresses, however many there are, and come when they are touched. What the
-/// loader writes needs memory at once. So that is all that can keep a program from starting.
+/// A program that can write to more zeros than the machine has memory isn't begun, as on Linux. With fewer it is, because
+/// they are only addresses, and come when they are touched. What the loader writes needs memory at once.
 fn run_out(cx: &mut Cx) {
     const FAR: u64 = 1 << 32;
     let sized = |pages: usize| Made::new(CODE_AT, PUSHES, &[memory(FAR, (pages * PAGE) as u64)]);
@@ -391,12 +399,25 @@ fn run_out(cx: &mut Cx) {
         place(space, &mut cx.at, &cx.me, &payload, RANDOM).map(drop)
     };
     let all = (UserVa::END - FAR) as usize / PAGE;
+    let Pages(most) = OneEach::memory().frames.all();
     // The heap keeps its own pages, so it gets them before anything is counted.
     let space = Active::own(cx);
-    assert_eq!(load(cx, &space, all), Ok(()));
+    assert_eq!(load(cx, &space, most), Ok(()));
     drop(space);
     let free = free_frames(cx);
-    for pages in [all, all / 2, 1 << 30, 1 << 25, 1 << 20, 1 << 17] {
+    for pages in [all, all / 2, 1 << 30, 1 << 25, most + 1] {
+        let space = Active::own(cx);
+        let no = Err(StartError::NoMemory);
+        assert_eq!(
+            load(cx, &space, pages),
+            no,
+            "{pages} are more than there is"
+        );
+        drop(space);
+        cx.drain();
+        assert_eq!(free_frames(cx), free, "it kept something");
+    }
+    for pages in [most, most / 2] {
         let space = Active::own(cx);
         assert_eq!(load(cx, &space, pages), Ok(()), "{pages}");
         for page in [0, pages / 2, pages - 1] {

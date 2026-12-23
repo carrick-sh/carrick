@@ -428,8 +428,9 @@ fn with_page<H: MayWaitForever, R>(&self, at: &mut At<'_, H>, me: &Current<'_, S
 
 - **The same path reaches a space that isn't active.** `control_copy_into_another_space`, which expected the kernel to stop there, is now the ordinary test `a_copy_into_another_space`.
 - **No memory for a page ends the program** that needed it, with `How::OutOfMemory` (section 4, item 6).
+- **What could never be there all at once isn't begun.** One writable private mapping that is larger than all of the machine's memory is refused, as `NoMemory`. Real Linux 7.0 does so: it refuses to start a program with 4,000 GB of zeros on a machine with less, and starts one with 1 GB *(record)*. The loader has this rule, and not `Space::map`, because it's Linux's. A smaller program may start, and may end later as `OutOfMemory`. (Decided on 2026-12-23, in the review of #4679.)
 
-*Tests:* `a_page_comes_at_the_first_touch` (counted), `a_large_mapping_costs_nothing`, `a_copy_into_an_untouched_page`, `a_copy_beside_a_fork`, `a_copy_beside_an_unmap`, `a_copy_into_another_space`, `memory_runs_out_at_a_touch`. *Planted:* `TouchTakesTwoFrames`, `RepairForgetsTheRest`. Two of the plan's names were there already: `FreshPageNotZeroed` is `FrameNotZeroed`, because only `Frames` zeroes, and `HeldCopyLetsGo` (the lock opens between the repair and the bytes) is F2's `RepairLetsGoBeforeTheBytes`.
+*Tests:* `a_page_comes_at_the_first_touch` (counted), `a_large_mapping_costs_nothing`, `a_copy_into_an_untouched_page`, `a_copy_beside_a_fork`, `a_copy_beside_an_unmap`, `a_copy_into_another_space`, `memory_runs_out_at_a_touch`. *Planted:* `TouchTakesTwoFrames`, `ZerosNotPublished`, `StartsWhatNeverFits`, `RepairForgetsTheRest`. Two of the plan's names were there already: `FreshPageNotZeroed` is `FrameNotZeroed`, because only `Frames` zeroes, and `HeldCopyLetsGo` (the lock opens between the repair and the bytes) is F2's `RepairLetsGoBeforeTheBytes`.
 
 *Yardstick, together with 2.2 and 2.4:* `mmapzerofill`, `mmapreuse`, `mmapanonreuse`, `mmaprecl`, `mmapcage`, `pagetablegrow`, `bigallocfree`, and our `untouched`.
 
@@ -439,6 +440,7 @@ fn with_page<H: MayWaitForever, R>(&self, at: &mut At<'_, H>, me: &Current<'_, S
 
 *Files:* `carrick-guest-linux/src/memory.rs`, and in `carrick-mem/src/space.rs` one function, `resize`.
 
+- **`mmap` refuses what could never be there all at once,** by 2.1's rule for the loader. `MAP_NORESERVE` and `PROT_NONE` are exempt. The exact limits are asked of Linux here *(record)*.
 - **`mmap`, `munmap`, `mprotect`, `brk`.** Private and anonymous only. `MAP_FIXED`, `MAP_NORESERVE` and hints work. `MAP_SHARED` and files are unwritten cases.
 - **`brk` grows one mapping** with `Space::resize`. With a new mapping for each call, a program that asks for a page at a time would get thousands of them.
 - **A file descriptor, a length of 0, an address that isn't a page's:** each has its error in mmap(2). Which of two wins is in 2.0's table *(record)*.
