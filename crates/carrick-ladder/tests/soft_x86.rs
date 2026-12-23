@@ -176,13 +176,8 @@ fn what_it_refuses_of_our_kernel() {
         ("Mov_Sreg_r32m16", Stops),
         ("Mov_Sreg_rm16", Stops),
         ("Mov_r32m16_Sreg", Stops),
-        // It finds its own CPU with these (N7).
-        ("Rdfsbase_r64", Lacks),
-        ("Rdgsbase_r64", Lacks),
         // This one is there to be undefined.
         ("Ud2", Undefined),
-        ("Wrfsbase_r64", Lacks),
-        ("Wrgsbase_r64", Lacks),
     ];
     assert_eq!(
         refused, known,

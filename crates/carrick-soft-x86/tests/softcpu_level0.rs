@@ -5202,8 +5202,7 @@ const LACKING: &str = "
     Insb_m8_DX Insw_m16_DX Insd_m32_DX Outsb_DX_m8 Outsw_DX_m16 Outsd_DX_m32 Retfw_imm16 Retfd_imm16 Retfq_imm16
     Retfw Retfd Retfq Enterw_imm16_imm8 Fstpnce_sti Fneni Fndisi Fnsetpm Call_m1616 Call_m1632 Call_m1664 Jmp_m1616 Jmp_m1632 Jmp_m1664
     Reservednop_rm16_r16_0F0D Reservednop_rm32_r32_0F0D Reservednop_rm64_r64_0F0D Pushw_FS Pushq_FS Popw_FS Popq_FS
-    Pushw_GS Pushq_GS Popw_GS Popq_GS Rdfsbase_r32 Rdfsbase_r64 Rdgsbase_r32 Rdgsbase_r64 Wrfsbase_r32 Wrfsbase_r64
-    Wrgsbase_r32 Wrgsbase_r64 Lss_r16_m1616 Lss_r32_m1632 Lss_r64_m1664 Lfs_r16_m1616 Lfs_r32_m1632 Lfs_r64_m1664
+    Pushw_GS Pushq_GS Popw_GS Popq_GS Lss_r16_m1616 Lss_r32_m1632 Lss_r64_m1664 Lfs_r16_m1616 Lfs_r32_m1632 Lfs_r64_m1664
     Lgs_r16_m1616 Lgs_r32_m1632 Lgs_r64_m1664
 ";
 

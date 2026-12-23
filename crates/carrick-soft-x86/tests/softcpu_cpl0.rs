@@ -1400,3 +1400,84 @@ fn a_program_may_take_small_numbers_for_zero() {
     cpu.context_mut().rip = CODE_VA;
     step_exc(&mut cpu, &mut mem, gp(CODE_VA, 0));
 }
+
+const FSGSBASE: u64 = 1 << 16;
+
+/// Runs one instruction at `rip`, in the kernel or in a program. The code page is the same.
+fn step_at(cpu: &mut SoftCpu, mem: &mut Cpl0TestMemory, cpl: u8, rip: u64) -> SoftCpuExit {
+    let ctx = cpu.context_mut();
+    if cpl == 0 {
+        enter_cpl0(ctx, rip);
+    } else {
+        enter_cpl3(ctx, rip);
+    }
+    cpu.step_block(mem).unwrap()
+}
+
+/// Our kernel finds its own CPU with `RDGSBASE`, and a program keeps its thread in FS.
+#[test]
+fn fs_and_gs_have_bases_that_instructions_read_and_write() {
+    let code = [
+        b"\xf3\x48\x0f\xae\xd8".as_slice(), // 0: wrgsbase rax
+        b"\x65\x48\x8b\x0c\x25\0\0\0\0",    // 5: mov rcx, gs:[0]
+        b"\xf3\x48\x0f\xae\xca",            // 14: rdgsbase rdx
+        b"\xf3\x0f\xae\xce",                // 19: rdgsbase esi
+        b"\xf3\x0f\xae\xd0",                // 23: wrfsbase eax
+        b"\xf3\x48\x0f\xae\xc3",            // 27: rdfsbase rbx
+        b"\xf3\x49\x0f\xae\xd1",            // 32: wrfsbase r9
+        b"\xf3\x41\x0f\xae\xc2",            // 37: rdfsbase r10d
+        b"\xf4",                            // 42: hlt
+    ]
+    .concat();
+    let (mut cpu, mut mem, data) = setup_cpl0_cpu(&code, Box::new(GuestCpuidView::default()));
+    let user = mem.map_page(USER_CODE_VA, Perms::USER_RX);
+    mem.write_gpa(user.raw(), &code);
+    mem.write_gpa(data.raw(), &0x1122_3344_5566_7788u64.to_le_bytes());
+    // The kernel must allow it.
+    for (cpl, at) in [(0, CODE_VA), (3, USER_CODE_VA)] {
+        for off in [0, 14, 19, 23, 27, 32, 37] {
+            let exit = step_at(&mut cpu, &mut mem, cpl, at + off);
+            assert_eq!(exit, SoftCpuExit::Exception(ud(at + off)), "without CR4");
+        }
+    }
+    cpu.context_mut().cr4 |= FSGSBASE;
+    let ctx = cpu.context_mut();
+    ctx.gpr[reg::RAX] = DATA_VA;
+    ctx.gpr[reg::R9] = u64::MAX;
+    (ctx.gpr[reg::RSI], ctx.gpr[reg::R10]) = (u64::MAX, u64::MAX);
+    ctx.rflags = 0x8d7;
+    // One block, so the load finds the base that the instruction before it has written.
+    let exit = step_at(&mut cpu, &mut mem, 0, CODE_VA);
+    let hlt = CODE_VA + 42;
+    assert_eq!(
+        exit,
+        SoftCpuExit::Hlt {
+            rip: hlt,
+            next_rip: hlt + 1
+        }
+    );
+    let ctx = cpu.context();
+    assert_eq!(ctx.gpr[reg::RCX], 0x1122_3344_5566_7788, "gs:[0]");
+    assert_eq!(ctx.gpr[reg::RDX], DATA_VA, "RDGSBASE");
+    assert_eq!(
+        ctx.gpr[reg::RSI],
+        DATA_VA & 0xffff_ffff,
+        "RDGSBASE, 32 bits"
+    );
+    assert_eq!(
+        ctx.gpr[reg::RBX],
+        DATA_VA & 0xffff_ffff,
+        "WRFSBASE, 32 bits"
+    );
+    assert_eq!(ctx.gpr[reg::R10], 0xffff_ffff, "WRFSBASE, 64 bits");
+    assert_eq!((ctx.fs_base(), ctx.fs.base), (u64::MAX, u64::MAX));
+    assert_eq!((ctx.gs_base(), ctx.gs.base), (DATA_VA, DATA_VA));
+    assert_eq!(ctx.rflags, 0x8d7, "no flag changes");
+    // A program may do the same, and an address that can't be one changes nothing.
+    cpu.context_mut().gpr[reg::RAX] = NON_CANON;
+    for (cpl, at) in [(0, CODE_VA), (3, USER_CODE_VA)] {
+        let exit = step_at(&mut cpu, &mut mem, cpl, at);
+        assert_eq!(exit, SoftCpuExit::Exception(gp(at, 0)));
+        assert_eq!(cpu.context().gs_base(), DATA_VA);
+    }
+}

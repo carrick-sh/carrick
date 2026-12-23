@@ -1638,6 +1638,33 @@ extern "sysv64" fn softcpu_step_complex(ctx: &mut SoftCpuContext, insn_idx: u64)
     }
 }
 
+/// The kernel must have allowed these in CR4. With 32 bits, the others are 0.
+fn step_segment_base(
+    ctx: &mut SoftCpuContext,
+    insn: &Instruction,
+    insn_va: u64,
+) -> Result<(), X86Exception> {
+    if ctx.cr4 & (1 << 16) == 0 {
+        return Err(X86Exception::invalid_opcode(insn_va));
+    }
+    let register = insn.op0_register();
+    let new = read_reg_sized(ctx, register).0;
+    let written = match insn.mnemonic() {
+        Mnemonic::Wrfsbase => ctx.set_fs_base(new),
+        Mnemonic::Wrgsbase => ctx.set_gs_base(new),
+        read => {
+            let base = if read == Mnemonic::Rdfsbase {
+                ctx.fs_base()
+            } else {
+                ctx.gs_base()
+            };
+            write_reg_sized(ctx, register, base);
+            Ok(())
+        }
+    };
+    written.map_err(|_| X86Exception::general_protection(insn_va, 0))
+}
+
 fn step_complex_inner(
     ctx: &mut SoftCpuContext,
     insn: &Instruction,
@@ -1706,6 +1733,9 @@ fn step_complex_inner(
         _ if crate::decode::is_x87(insn) || crate::decode::is_mmx(insn) => {
             let entry = fp_leaf.ok_or_else(|| X86Exception::invalid_opcode(insn_va))?;
             step_x87(ctx, insn, insn_va, entry, x87_opcode)
+        }
+        Mnemonic::Rdfsbase | Mnemonic::Rdgsbase | Mnemonic::Wrfsbase | Mnemonic::Wrgsbase => {
+            step_segment_base(ctx, insn, insn_va)
         }
         Mnemonic::Div => step_div(ctx, insn, insn_va, false),
         Mnemonic::Idiv => step_div(ctx, insn, insn_va, true),
