@@ -8,7 +8,7 @@ use carrick_ladder::one_each::{Cpu, OneEach};
 use carrick_mem::{
     AccessError, MapError, Mapped, NewMapping, Ref, Space as AnySpace, Transfer, UserRange,
 };
-use carrick_wire::{Count, Cursor, Racy, bytes_of};
+use carrick_wire::{Count, Racy, bytes_of};
 use core::{
     ops::Deref,
     ptr::{from_ref, null_mut},
@@ -793,40 +793,59 @@ pub fn unmap_beside_a_copy(cx: &mut Cx) {
     }
     OVER.store(1, SeqCst)
 }
-/// Goes up with `n`, and no byte of it is 0. Two CPUs' copies don't wait for each other, so whoever reads it from
-/// a new page may find that only some of its bytes are there yet.
-fn whole_if_no_byte_is_0(n: u32) -> u32 {
-    let seven_bits = |byte: u32| (n >> (7 * byte) & 0x7f | 0x80) << (8 * byte);
-    seven_bits(0) | seven_bits(1) | seven_bits(2) | seven_bits(3)
-}
+/// The number of the last page that the first CPU has begun to map.
+static BEGUN: AtomicU32 = AtomicU32::new(0);
+/// The number of the last one that has its bytes.
+static WRITTEN: AtomicU32 = AtomicU32::new(0);
+/// The number of the last one that another CPU has surely looked at.
+static LOOKED: AtomicU32 = AtomicU32::new(0);
 /// A copy never finds that a page is missing while another mapping takes its place. It finds what is there now,
-/// and nothing older than what it has seen.
+/// and nothing older than what was there when it began.
+///
+/// Nothing makes a CPU read these four bytes at once, so one copy may have some of them from the old page and some
+/// from the new one. An Apple M4 does that. So each byte is judged alone.
 pub fn a_mapping_takes_anothers_place(cx: &mut Cx) {
     let space = Active::shared(cx);
     let here = va(1 << 21);
+    // Never 0, which is what a new page has at first.
+    let mark = |page: u32| (page % 255) as u8 + 1;
+    let replace = |cx: &mut Cx, page: u32| {
+        BEGUN.store(page, SeqCst);
+        let at = map(cx, &space, Some(here), 1 + page as usize % 2, WRITE);
+        assert_eq!(at, Ok(here));
+        put(cx, &space, here.get(), &mut [mark(page); 4]).expect("it may be written");
+        WRITTEN.store(page, SeqCst)
+    };
     if cx.cpu.0 == 0 {
-        map(cx, &space, Some(here), 2, WRITE).expect("room");
+        replace(cx, 0)
     }
     cx.meet();
     if cx.cpu.0 != 0 {
-        let mut last = 0;
         return until_over(cx, |cx| {
+            let first = WRITTEN.load(SeqCst);
             let mut was = [0; 4];
             let all = get(cx, &space, here.get(), &mut was);
             assert_eq!(all, Ok(()), "there was always a page here");
-            if !was.contains(&0) {
-                let was = Cursor::new(&was).take::<u32>().expect("four bytes");
-                assert!(was >= last, "a page of before: {was:#x} after {last:#x}");
-                last = was;
+            // Without it an arm64 CPU may look here before it has all the bytes.
+            fence(SeqCst);
+            let last = BEGUN.load(SeqCst);
+            for byte in was {
+                let new = byte == 0 && first < last;
+                assert!(
+                    new || (first..=last).any(|page| mark(page) == byte),
+                    "a page of before: {was:?}, and page {first} has {}, and {last} was the last",
+                    mark(first)
+                )
             }
-            COPIED.fetch_add(1, SeqCst);
+            LOOKED.fetch_max(first, SeqCst);
         });
     }
-    for round in 1..=cx.rounds() {
-        let at = map(cx, &space, Some(here), 1 + round as usize % 2, WRITE);
-        assert_eq!(at, Ok(here));
-        let mut now = bytes(whole_if_no_byte_is_0(round));
-        put(cx, &space, here.get(), &mut now).expect("it may be written");
+    for page in 1..=cx.rounds() {
+        replace(cx, page);
+        // So another CPU remembers this page when the next one takes its place.
+        while LOOKED.load(SeqCst) != page {
+            core::hint::spin_loop()
+        }
         cx.drain();
         cx.round_done();
     }
