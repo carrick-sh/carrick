@@ -201,6 +201,48 @@ fn what_comes_meanwhile_needs_no_request() {
         stop(host)
     })
 }
+/// A program is held in the middle of its line, and its child waits with its own for the same stream. Then both write, one
+/// right after the other. Whoever is second says the higher number, and nobody may put a lower one there after that: the
+/// host may have taken all of it already.
+#[test]
+fn the_count_never_goes_back() {
+    alone("the_count_never_goes_back", || {
+        let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
+        let child = code(&[Step::Load(THERE), write(CODE, 50), LEAVE]);
+        let start = [START_BESIDE, CODE + 5 * Step::LEN, child.len() as u64];
+        let own = code(&[
+            Step::Load(WAIT),
+            write(CODE, 10),
+            Step::Call(start),
+            write(HERE, 100),
+            LEAVE,
+        ]);
+        host.hold(WAIT);
+        launch(&mut host, 1, [0, 1, 0], &[&own[..], &child].concat());
+        slow.serve(&mut host, |_, _| ());
+        host.hold(HERE);
+        host.hold(THERE);
+        host.let_go(WAIT);
+        let is_send = |_: &Slow, asked: &Request| matches!(asked, Request::Send { .. });
+        let send = slow.keep(&mut host, is_send).pop();
+        let send = send.expect("the first line");
+        assert_eq!(host.held().len(), 2, "one copies, and one is on its way");
+        host.let_go(THERE);
+        assert!(host.next_request().is_none(), "one request at a time");
+        only_one_is_at(&host, HERE);
+        host.let_go(HERE);
+        assert!(host.next_request().is_none(), "one request at a time");
+
+        let all = host.waiting(&send, 0);
+        assert_eq!(all.len(), 160, "somebody has put a lower number there");
+        let lines = [&own[..10], &[0; 100], &child[..50]].concat();
+        assert!(all == lines, "the lines are wrong");
+        host.answer(send, took(160));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news, [(1, News::Loaded), (1, EXITED)]);
+        stop(host)
+    })
+}
 /// The host takes nothing yet, and the program goes on until the stream is full. Then it waits, and all of that goes
 /// in one piece.
 #[test]

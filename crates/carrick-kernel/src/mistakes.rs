@@ -182,6 +182,10 @@ carrick_wire::mistakes! {
     /// The host has a request, and doesn't hear that more has come since.
     WritesInSilence => ["carrick-ladder what_comes_meanwhile_needs_no_request"
         says "it doesn't find the second line"];
+    /// A writer says how much there is once it has let go of the lock. Another one may have come and gone meanwhile, and
+    /// has said more.
+    CountsOutsideTheLock => ["carrick-ladder the_count_never_goes_back"
+        says "somebody has put a lower number there"];
     /// The host takes no more, and the program never hears of it.
     HostErrorForgotten => ["carrick-ladder a_closed_host_end_is_an_error_and_no_hang"
         says "it is still waiting for the kernel"];

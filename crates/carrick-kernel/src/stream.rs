@@ -16,7 +16,7 @@ use carrick_wire::{
     Gpa, HostError, Offer, Racy, Reply, Request, Span, StreamId, check, index, low_half, must,
     stop, wrong,
 };
-use core::marker::PhantomData;
+use core::{hint::spin_loop, marker::PhantomData};
 
 /// A program's end. When the last one goes, the channel sends what is queued, and closes.
 ///
@@ -107,13 +107,29 @@ impl<S: Sys> Stream<S> {
         }
         let n = before - from.left();
         let Channel { requests, id, .. } = &*self.channel;
-        out.with(at, |out, _| {
+        let late = out.with(at, |out, _| {
             out.wrote(n);
-            // In here, so whoever hears that the host has taken these knows of them.
+            if wrong!(CountsOutsideTheLock) {
+                return Some(out.written);
+            }
+            // In here, so whoever hears that the host has taken these knows of them. And so that the number never goes
+            // back: the next writer's is higher, and the host may have taken all of that before a lower one came.
             if out.slot.is_some() || !wrong!(WritesInSilence) {
                 requests.wrote(*id, out.written)
             }
+            None
         });
+        if let Some(written) = late {
+            // Whoever has waited for this one goes first.
+            let mut others = false;
+            while out.with(at, |out, _| out.copying) {
+                others = true
+            }
+            if others {
+                (0..100_000).for_each(|_| spin_loop())
+            }
+            requests.wrote(*id, written)
+        }
         match copied {
             // Whoever asks for the rest hears of it.
             Err(_) if n > 0 && !wrong!(PartialCopyLost) => Ok(n),
