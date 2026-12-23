@@ -195,7 +195,9 @@ impl Builder {
         if up.board.is_up(within.saturating_sub(start.elapsed()))? {
             return Ok(Machine(Arc::new(up)));
         }
-        up.link.fail(format!("the kernel wasn't up in {within:?}"));
+        let why = format!("the kernel wasn't up in {within:?}");
+        up.board.note_late(why);
+        up.link.kick_all();
         Err(up.board.over())
     }
 }

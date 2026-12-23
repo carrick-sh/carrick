@@ -20,6 +20,8 @@ carrick_wire::mistakes! {
     FloodGoesOn => ["carrick api::tests::a_flood_ends_with_the_machine" says "so many bytes came after the end"];
     /// One long copy holds up everybody who wants something from the machine.
     CopiesUnderTheLock => ["carrick api::tests::a_long_copy_holds_up_nobody" says "it is still waiting for the kernel"];
+    /// A stream is closed while its last bytes are still being copied, and the kernel hears of that first.
+    CloseOvertakesSend => ["carrick jobs::tests::a_close_waits_for_the_bytes" says "it was closed before its bytes came"];
     /// A kernel that never asks for a program keeps the embedder for ever.
     StartHasNoEnd => ["carrick api::tests::a_machine_has_until_then_to_start" says "it is still waiting for the kernel"];
 }

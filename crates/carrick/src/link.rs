@@ -138,7 +138,13 @@ impl Link {
             Request::Close { stream } => board.close(stream),
             Request::Recv { stream, into } => wire.bytes(into).and_then(|_| board.recv(stream)),
             Request::Send { stream, from } => {
-                (wire.bytes(from)).and_then(|from| board.send(stream, &from))
+                match (wire.bytes(from)).and_then(|from| board.send(stream, &from)) {
+                    Ok((done, _sending)) => {
+                        reply.send(done);
+                        return Ok(());
+                    }
+                    Err(why) => Err(why),
+                }
             }
             Request::Report { job, news } => board.report(job, news),
         };
@@ -343,6 +349,13 @@ impl Drop for ReplyTo {
     }
 }
 
+#[cfg(test)]
+impl GuestBuf {
+    /// Without a machine around it.
+    pub fn of(ram: Arc<GuestRam>, span: Span) -> GuestBuf {
+        GuestBuf { ram, span }
+    }
+}
 /// The bytes of a request. They are in RAM, which stays for as long as this does.
 pub(crate) struct GuestBuf {
     ram: Arc<GuestRam>,
