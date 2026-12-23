@@ -22,7 +22,7 @@ const WINDOW_LEN: u64 = 512 << 30;
 fn window(at: Gpa) -> NonNull<u8> {
     debug_assert!(at.0 < WINDOW_LEN, "outside the window");
     let there = NonNull::new((DIRECT + at.0) as *mut u8);
-    must(there, "the window isn't at zero")
+    must(there, "the window is at zero")
 }
 
 /// What this CPU's exception handlers and other CPUs need to find.
@@ -253,7 +253,7 @@ fn die(frame: u64, sp: u64) -> ! {
 /// The lowest byte of a stack. The CPUs' own come first.
 fn lowest(place: usize) -> NonNull<u8> {
     let there = NonNull::new((STACKS + place * SLOT + (SLOT - STACK)) as *mut u8);
-    must(there, "the area isn't at zero")
+    must(there, "the stacks are at zero")
 }
 
 impl Arm64 {
@@ -302,7 +302,7 @@ unsafe impl Arch for Arm64 {
             Err(existing) => match Pte::decode(existing) {
                 Entry::Table(there) => (there, Some(table)),
                 Entry::Absent | Entry::Page(..) => {
-                    stop("the stacks have something else for a table")
+                    stop("the stacks' second level holds more than tables")
                 }
             },
         };

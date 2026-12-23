@@ -135,7 +135,7 @@ impl<'a> Racy<'a> {
         Some(unsafe { there.as_ref() })
     }
     fn byte(&self, at: usize) -> &'a AtomicU8 {
-        must(self.view(at), "inside, and a byte is always aligned")
+        must(self.view(at), "a byte lies outside the memory it is in")
     }
 }
 

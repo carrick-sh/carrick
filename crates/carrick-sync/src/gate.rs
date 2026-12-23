@@ -772,7 +772,7 @@ fn end<P: Platform, R>(
         "I3: the result doesn't match the winner",
     );
     match won {
-        Source::Gate => Ok(must(got, "checked just now")),
+        Source::Gate => Ok(must(got, "I3: a gate won, but left no result")),
         Source::Clock => {
             check(deadline.is_some(), "I3: timed out without a deadline");
             Err(Ended::TimedOut)

@@ -80,7 +80,7 @@ impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
     pub unsafe fn waiter(&self) -> (Who<T, L, P>, T::Want) {
         // SAFETY: the caller's.
         let waiter = unsafe { self.inner(|i| i.waiter) };
-        must(waiter, "a place in a queue has a waiter")
+        must(waiter, "a place in a queue has no waiter")
     }
     pub fn home(&self) -> *const Gate<T, L, P> {
         self.home.load(Relaxed)

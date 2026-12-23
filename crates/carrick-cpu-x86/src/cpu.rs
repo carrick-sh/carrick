@@ -29,7 +29,7 @@ const DIRECT: u64 = 0xffff_8000_0000_0000;
 fn window(at: Gpa) -> NonNull<u8> {
     debug_assert!(at.0 < 512 << 30, "outside the window");
     let there = NonNull::new((DIRECT + at.0) as *mut u8);
-    must(there, "the window isn't at zero")
+    must(there, "the window is at zero")
 }
 
 /// What this CPU's entry code and other CPUs need to find. GS is its address.
@@ -285,7 +285,7 @@ fn fault_address() -> u64 {
 /// The lowest byte of a stack. The CPUs' own come first.
 fn lowest(place: usize) -> NonNull<u8> {
     let there = NonNull::new((STACKS + place * SLOT + (SLOT - KernelStack::LEN)) as *mut u8);
-    must(there, "the area isn't at zero")
+    must(there, "the stacks are at zero")
 }
 
 // SAFETY: `here` is this CPU's own entry, the window is one fixed distance, and `spaces` has the
