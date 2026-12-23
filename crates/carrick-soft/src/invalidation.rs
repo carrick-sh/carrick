@@ -35,7 +35,7 @@ use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::domains::RootGpa;
-use carrick_wire::CpuId;
+use carrick_wire::{CpuId, wrong};
 
 pub use crate::served::{
     DomainNonce, GenerationCounter, GenerationExhausted, INVALIDATION_KINDS,
@@ -262,7 +262,9 @@ where
             index,
             word: PhantomData,
         };
-        W::fence(Ordering::SeqCst);
+        if !wrong!(ClaimWithoutFence) {
+            W::fence(Ordering::SeqCst);
+        }
         let latest = seat.handle.table().counter().latest(Ordering::Acquire);
         for kind in InvalidationKind::ALL {
             // On error the seat drops: the member stops and is released.
@@ -326,7 +328,9 @@ where
             .revision
             .store(revision.wrapping_add(2), Ordering::Release);
         // Install Dekker: publication before reading the issue counter.
-        W::fence(Ordering::SeqCst);
+        if !wrong!(InstallWithoutFence) {
+            W::fence(Ordering::SeqCst);
+        }
         let latest = self.handle.table().counter().latest(Ordering::Acquire);
         if let Some(latest) = latest {
             for kind in InvalidationKind::ALL {
@@ -343,7 +347,9 @@ where
     pub fn enter<V: InvalidationVenue>(&mut self, venue: &mut V) -> Result<(), V::Error> {
         self.words().running.store(1, Ordering::Relaxed);
         // Entry Dekker: `running` before reading `owed`.
-        W::fence(Ordering::SeqCst);
+        if !wrong!(EnterWithoutFence) {
+            W::fence(Ordering::SeqCst);
+        }
         self.serve(venue)
     }
 
@@ -505,7 +511,9 @@ where
             .issue()
             .map_err(|GenerationExhausted| CommitError::Exhausted)?;
         // Install (and seat) Dekker: issue before reading member contexts.
-        W::fence(Ordering::SeqCst);
+        if !wrong!(IssueWithoutFence) {
+            W::fence(Ordering::SeqCst);
+        }
         let mut counted = 0u64;
         for (index, member) in table.members().iter().enumerate() {
             let words = words(member);
@@ -519,7 +527,9 @@ where
             }
         }
         // Entry Dekker: `owed` before reading `running`.
-        W::fence(Ordering::SeqCst);
+        if !wrong!(OweWithoutFence) {
+            W::fence(Ordering::SeqCst);
+        }
         let requester_index = requester.as_ref().map(|seat| seat.index);
         for (index, member) in table.members().iter().enumerate() {
             if counted & (1 << index) != 0

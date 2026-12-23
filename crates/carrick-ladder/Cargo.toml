@@ -46,6 +46,7 @@ carrick-cpu-arm64.workspace = true
 carrick-cpu-x86.workspace = true
 carrick.workspace = true
 carrick-machine.workspace = true
+carrick-soft.workspace = true
 libc = "0.2"
 loom.workspace = true
 serde = { version = "1", features = ["derive"] }

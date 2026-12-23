@@ -34,6 +34,8 @@ pub mod block_cache;
 pub mod domains;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod invalidation;
+#[cfg(carrick_planted)]
+pub mod mistakes;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod placement;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

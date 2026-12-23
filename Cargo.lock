@@ -171,6 +171,7 @@ dependencies = [
  "carrick-linux-abi",
  "carrick-machine",
  "carrick-mem",
+ "carrick-soft",
  "carrick-sync",
  "carrick-wire",
  "libc",

@@ -1,5 +1,18 @@
-//! Models of the two Dekker pairs.
+//! The protocol in every order of its threads. `carrick-model` says how, and `src/mistakes.rs` which full
+//! fence each scenario misses.
 use super::*;
+
+mod holds {
+    use super::*;
+    carrick_model::scenarios! {
+        a_context_comes_beside_a_request = install_races_request, None;
+        a_cpu_enters_beside_a_request = entry_races_request, None;
+        a_cpu_stops_and_enters_beside_a_request = requester_member_completer, None;
+        two_ask_at_once = two_concurrent_requesters, None;
+        a_cpu_comes_beside_a_request = claim_races_request, None;
+        a_cpu_comes_beside_a_request_to_all = claim_races_domain_request, None;
+    }
+}
 
 #[derive(Debug, Default)]
 struct LoomWord(loom::sync::atomic::AtomicU64);
@@ -84,17 +97,6 @@ unsafe impl InvalidationVenue for LoomVenue {
 
 type Table = ServedTable<2, LoomWord>;
 
-/// Bound 3: each Dekker pair is broken by one preemption between a store
-/// and its fence-separated load; the stop/enter ABA needs a second between
-/// the stop and the enter, and a third lets the completer's reads land inside
-/// either window. Removing any one protocol fence fails a model at this
-/// bound (recorded in the commit); bound 4 adds no new interleaving class.
-fn model(body: impl Fn() + Sync + Send + 'static) {
-    let mut builder = loom::model::Builder::new();
-    builder.preemption_bound = Some(3);
-    builder.check(body);
-}
-
 /// A table that outlives every model thread, so seats can move into them.
 fn leaked_table() -> &'static Table {
     let domain = NonZeroU64::MIN;
@@ -140,74 +142,68 @@ fn assert_verdict_safe(
 
 /// A member installing A concurrently with a request for A: the request
 /// counts the member, or the member's install serves the generation.
-#[test]
-fn loom_models_install_races_request_serves_or_counts() {
-    model(|| {
-        let table = leaked_table();
-        let mut member_seat = seat(table, 1);
+fn install_races_request() {
+    let table = leaked_table();
+    let mut member_seat = seat(table, 1);
+    member_seat
+        .install(context(0x2000, 2), &mut LoomVenue::default())
+        .expect("install B");
+    let member = loom::thread::spawn(move || {
         member_seat
-            .install(context(0x2000, 2), &mut LoomVenue::default())
-            .expect("install B");
-        let member = loom::thread::spawn(move || {
-            member_seat
-                .install(context(0x1000, 1), &mut LoomVenue::default())
-                .expect("install A");
-            member_seat
-        });
-        let pending = commit(table, &mut LoomVenue::default());
-        let counted = pending.counts(CpuId(1));
-        let generation = pending.generation();
-        let member_seat = member.join().expect("member");
-        let served = table.members()[1].served(InvalidationKind::Unmap);
-        assert!(
-            counted || generation.served_by(served),
-            "member neither counted nor served"
-        );
-        if counted {
-            assert!(
-                table.members()[1]
-                    .owed(InvalidationKind::Unmap)
-                    .is_some_and(|o| o.value() >= generation.value())
-            );
-        }
-        assert_verdict_safe(table, pending);
-        drop(member_seat);
+            .install(context(0x1000, 1), &mut LoomVenue::default())
+            .expect("install A");
+        member_seat
     });
+    let pending = commit(table, &mut LoomVenue::default());
+    let counted = pending.counts(CpuId(1));
+    let generation = pending.generation();
+    let member_seat = member.join().expect("member");
+    let served = table.members()[1].served(InvalidationKind::Unmap);
+    assert!(
+        counted || generation.served_by(served),
+        "member neither counted nor served"
+    );
+    if counted {
+        assert!(
+            table.members()[1]
+                .owed(InvalidationKind::Unmap)
+                .is_some_and(|o| o.value() >= generation.value())
+        );
+    }
+    assert_verdict_safe(table, pending);
+    drop(member_seat);
 }
 
 /// A stopped member entering concurrently with a request for its context:
 /// the request kicks it (it was running), or it serves before executing.
-#[test]
-fn loom_models_entry_races_request_kicks_or_serves() {
-    model(|| {
-        let table = leaked_table();
-        let mut member_seat = seat(table, 1);
-        member_seat
-            .install(context(0x1000, 1), &mut LoomVenue::default())
-            .expect("install A");
-        let member = loom::thread::spawn(move || {
-            member_seat.enter(&mut LoomVenue::default()).expect("enter");
-            // The first instruction after entry: served at that point.
-            let served = table.members()[1].served(InvalidationKind::Unmap);
-            (member_seat, served)
-        });
-        let mut venue = LoomVenue::default();
-        let pending = commit(table, &mut venue);
-        let generation = pending.generation();
-        let kicked = venue.kicked.get();
-        let (member_seat, served_at_entry) = member.join().expect("member");
-        assert!(pending.counts(CpuId(1)));
-        assert!(
-            kicked || generation.served_by(served_at_entry),
-            "member entered stale without a kick"
-        );
-        let completed = pending.try_complete().is_ok();
-        assert!(
-            !completed || generation.served_by(served_at_entry),
-            "completed while the running member is stale"
-        );
-        drop(member_seat);
+fn entry_races_request() {
+    let table = leaked_table();
+    let mut member_seat = seat(table, 1);
+    member_seat
+        .install(context(0x1000, 1), &mut LoomVenue::default())
+        .expect("install A");
+    let member = loom::thread::spawn(move || {
+        member_seat.enter(&mut LoomVenue::default()).expect("enter");
+        // The first instruction after entry: served at that point.
+        let served = table.members()[1].served(InvalidationKind::Unmap);
+        (member_seat, served)
     });
+    let mut venue = LoomVenue::default();
+    let pending = commit(table, &mut venue);
+    let generation = pending.generation();
+    let kicked = venue.kicked.get();
+    let (member_seat, served_at_entry) = member.join().expect("member");
+    assert!(pending.counts(CpuId(1)));
+    assert!(
+        kicked || generation.served_by(served_at_entry),
+        "member entered stale without a kick"
+    );
+    let completed = pending.try_complete().is_ok();
+    assert!(
+        !completed || generation.served_by(served_at_entry),
+        "completed while the running member is stale"
+    );
+    drop(member_seat);
 }
 
 /// Requester, member and completer on three threads. The member was running
@@ -215,131 +211,119 @@ fn loom_models_entry_races_request_kicks_or_serves() {
 /// the completer receives the request from the requester and decides with
 /// no fence of its own. A completion is never granted while the member can
 /// execute (after its enter) without having served the generation.
-#[test]
-fn loom_models_requester_member_completer_with_stop_enter_aba() {
-    model(|| {
-        let table = leaked_table();
-        let mut member_seat = seat(table, 1);
-        member_seat
-            .install(context(0x1000, 1), &mut LoomVenue::default())
-            .expect("install A");
+fn requester_member_completer() {
+    let table = leaked_table();
+    let mut member_seat = seat(table, 1);
+    member_seat
+        .install(context(0x1000, 1), &mut LoomVenue::default())
+        .expect("install A");
+    member_seat.enter(&mut LoomVenue::default()).expect("enter");
+    let member = loom::thread::spawn(move || {
+        member_seat.stop();
         member_seat.enter(&mut LoomVenue::default()).expect("enter");
-        let member = loom::thread::spawn(move || {
-            member_seat.stop();
-            member_seat.enter(&mut LoomVenue::default()).expect("enter");
-            let served = table.members()[1].served(InvalidationKind::Unmap);
-            (member_seat, served)
-        });
-        let requester = loom::thread::spawn(move || commit(table, &mut LoomVenue::default()));
-        let pending = requester.join().expect("requester");
-        let generation = pending.generation();
-        let completed = pending.try_complete().is_ok();
-        let (member_seat, served_after_enter) = member.join().expect("member");
-        assert!(
-            !completed || generation.served_by(served_after_enter),
-            "completed, then the member executed stale after its enter"
-        );
-        drop(member_seat);
+        let served = table.members()[1].served(InvalidationKind::Unmap);
+        (member_seat, served)
     });
+    let requester = loom::thread::spawn(move || commit(table, &mut LoomVenue::default()));
+    let pending = requester.join().expect("requester");
+    let generation = pending.generation();
+    let completed = pending.try_complete().is_ok();
+    let (member_seat, served_after_enter) = member.join().expect("member");
+    assert!(
+        !completed || generation.served_by(served_after_enter),
+        "completed, then the member executed stale after its enter"
+    );
+    drop(member_seat);
 }
 
 /// Two concurrent requesters for the same context: both generations are
 /// issued, both count the running member, and the member's owed debt
 /// reflects both generations without either overwriting the other.
-#[test]
-fn loom_models_two_concurrent_requesters() {
-    model(|| {
-        let table = leaked_table();
-        let mut member_seat = seat(table, 1);
-        member_seat
-            .install(context(0x1000, 1), &mut LoomVenue::default())
-            .expect("install A");
-        member_seat.enter(&mut LoomVenue::default()).expect("enter");
+fn two_concurrent_requesters() {
+    let table = leaked_table();
+    let mut member_seat = seat(table, 1);
+    member_seat
+        .install(context(0x1000, 1), &mut LoomVenue::default())
+        .expect("install A");
+    member_seat.enter(&mut LoomVenue::default()).expect("enter");
 
-        let req1 = loom::thread::spawn(move || commit(table, &mut LoomVenue::default()));
-        let req2 = loom::thread::spawn(move || commit(table, &mut LoomVenue::default()));
+    let req1 = loom::thread::spawn(move || commit(table, &mut LoomVenue::default()));
+    let req2 = loom::thread::spawn(move || commit(table, &mut LoomVenue::default()));
 
-        let pending1 = req1.join().expect("req1");
-        let pending2 = req2.join().expect("req2");
+    let pending1 = req1.join().expect("req1");
+    let pending2 = req2.join().expect("req2");
 
-        let gen1 = pending1.generation();
-        let gen2 = pending2.generation();
+    let gen1 = pending1.generation();
+    let gen2 = pending2.generation();
 
-        assert_ne!(gen1, gen2, "distinct requests have distinct generations");
-        assert!(pending1.counts(CpuId(1)));
-        assert!(pending2.counts(CpuId(1)));
+    assert_ne!(gen1, gen2, "distinct requests have distinct generations");
+    assert!(pending1.counts(CpuId(1)));
+    assert!(pending2.counts(CpuId(1)));
 
-        let owed = table.members()[1].owed(InvalidationKind::Unmap);
-        assert!(owed.is_some_and(|o| o.value() >= gen1.value() && o.value() >= gen2.value()));
+    let owed = table.members()[1].owed(InvalidationKind::Unmap);
+    assert!(owed.is_some_and(|o| o.value() >= gen1.value() && o.value() >= gen2.value()));
 
-        member_seat.serve(&mut LoomVenue::default()).expect("serve");
-        let served = table.members()[1].served(InvalidationKind::Unmap);
-        assert!(gen1.served_by(served));
-        assert!(gen2.served_by(served));
+    member_seat.serve(&mut LoomVenue::default()).expect("serve");
+    let served = table.members()[1].served(InvalidationKind::Unmap);
+    assert!(gen1.served_by(served));
+    assert!(gen2.served_by(served));
 
-        assert!(pending1.try_complete().is_ok());
-        assert!(pending2.try_complete().is_ok());
+    assert!(pending1.try_complete().is_ok());
+    assert!(pending2.try_complete().is_ok());
 
-        drop(member_seat);
-    });
+    drop(member_seat);
 }
 
 /// A member seat claim racing with a request: either the claim observes the
 /// request and serves it via admission flush, or the request sees the member's
 /// initial unclaimed/uninstalled state and the member's later install serves it.
-#[test]
-fn loom_models_claim_races_request() {
-    model(|| {
-        let table = leaked_table();
-        let claim_thread = loom::thread::spawn(move || {
-            let mut venue = LoomVenue::default();
-            let seat = MemberSeat::claim(table, CpuId(1), &mut venue).expect("claim");
-            (seat, venue)
-        });
+fn claim_races_request() {
+    let table = leaked_table();
+    let claim_thread = loom::thread::spawn(move || {
         let mut venue = LoomVenue::default();
-        let pending = commit(table, &mut venue);
-        let generation = pending.generation();
-        let (mut seat, claim_venue) = claim_thread.join().expect("claim thread");
-        let served = table.members()[1].served(InvalidationKind::Unmap);
-        let served_by_claim = generation.served_by(served);
-
-        if served_by_claim {
-            assert!(claim_venue.flushes.get() >= INVALIDATION_KINDS);
-        } else {
-            // Claim completed its latest read before the request issued;
-            // a subsequent install must owe and serve this generation.
-            seat.install(context(0x1000, 1), &mut LoomVenue::default())
-                .expect("install A");
-            let served_after_install = table.members()[1].served(InvalidationKind::Unmap);
-            assert!(generation.served_by(served_after_install));
-        }
-
-        assert_verdict_safe(table, pending);
-        drop(seat);
+        let seat = MemberSeat::claim(table, CpuId(1), &mut venue).expect("claim");
+        (seat, venue)
     });
+    let mut venue = LoomVenue::default();
+    let pending = commit(table, &mut venue);
+    let generation = pending.generation();
+    let (mut seat, claim_venue) = claim_thread.join().expect("claim thread");
+    let served = table.members()[1].served(InvalidationKind::Unmap);
+    let served_by_claim = generation.served_by(served);
+
+    if served_by_claim {
+        assert!(claim_venue.flushes.get() >= INVALIDATION_KINDS);
+    } else {
+        // Claim completed its latest read before the request issued;
+        // a subsequent install must owe and serve this generation.
+        seat.install(context(0x1000, 1), &mut LoomVenue::default())
+            .expect("install A");
+        let served_after_install = table.members()[1].served(InvalidationKind::Unmap);
+        assert!(generation.served_by(served_after_install));
+    }
+
+    assert_verdict_safe(table, pending);
+    drop(seat);
 }
 
 /// A member claiming its seat concurrently with a domain-wide request (the
 /// seat Dekker pair): the request counts the member, or the claim's
 /// admission flush covers the generation before the member can translate.
-#[test]
-fn loom_models_claim_races_domain_request_counts_or_flushes() {
-    model(|| {
-        let table = leaked_table();
-        let member = loom::thread::spawn(move || seat(table, 1));
-        let pending = stage_domain::<_, 2, LoomWord, Tag>(table, InvalidationKind::Unmap)
-            .commit(None, &mut LoomVenue::default())
-            .map_err(|_| ())
-            .expect("commit");
-        let counted = pending.counts(CpuId(1));
-        let generation = pending.generation();
-        let member_seat = member.join().expect("member");
-        let served = table.members()[1].served(InvalidationKind::Unmap);
-        assert!(
-            counted || generation.served_by(served),
-            "a claimed member was neither counted nor flushed"
-        );
-        assert_verdict_safe(table, pending);
-        drop(member_seat);
-    });
+fn claim_races_domain_request() {
+    let table = leaked_table();
+    let member = loom::thread::spawn(move || seat(table, 1));
+    let pending = stage_domain::<_, 2, LoomWord, Tag>(table, InvalidationKind::Unmap)
+        .commit(None, &mut LoomVenue::default())
+        .map_err(|_| ())
+        .expect("commit");
+    let counted = pending.counts(CpuId(1));
+    let generation = pending.generation();
+    let member_seat = member.join().expect("member");
+    let served = table.members()[1].served(InvalidationKind::Unmap);
+    assert!(
+        counted || generation.served_by(served),
+        "a claimed member was neither counted nor flushed"
+    );
+    assert_verdict_safe(table, pending);
+    drop(member_seat);
 }
