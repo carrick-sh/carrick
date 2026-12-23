@@ -26,6 +26,10 @@ pub const ROWS: &[TestSpec] = &[
     in_all("a_fault_ends_only_its_program"),
     in_all("a_program_keeps_its_registers"),
     in_all("a_deadline_passes_while_a_program_runs"),
+    in_all("a_kill_ends_a_program"),
+    in_all("a_kill_finds_a_thread_that_moves"),
+    in_all("the_first_to_end_a_process_wins"),
+    in_all("an_alert_reaches_a_program"),
 ];
 
 const fn each_cpu(name: &'static str) -> TestSpec {

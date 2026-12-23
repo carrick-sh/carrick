@@ -80,6 +80,25 @@ fn a_deadline_passes_while_a_program_runs() {
         end.out[1], end.out[4]
     );
 }
+#[test]
+fn a_kill_ends_a_program() {
+    passes("a_kill_ends_a_program", 1_000);
+}
+#[test]
+fn a_kill_finds_a_thread_that_moves() {
+    passes("a_kill_finds_a_thread_that_moves", 2_000);
+}
+#[test]
+fn the_first_to_end_a_process_wins() {
+    let end = passes("the_first_to_end_a_process_wins", 2_000);
+    let [_, killed, _, _, left, ..] = end.out;
+    println!("the kill came first {killed} times, and the program's own exit {left} times");
+    assert!(killed.min(left) > 0, "they never met");
+}
+#[test]
+fn an_alert_reaches_a_program() {
+    passes("an_alert_reaches_a_program", 1_000);
+}
 /// The machine's first thread has number 1. It launches this program after the two that show that every CPU
 /// runs one.
 #[test]

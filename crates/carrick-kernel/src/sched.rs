@@ -10,8 +10,8 @@ use crate::{
 use carrick_arch::{Arch, CpuHead, CpuId, KernelStack, SavedSp, Ticks};
 use carrick_mem::{Memory, Ref, Space, Sys};
 use carrick_sync::{
-    At, Clock, CpuL, Drain, DrainList, Keep, Law, Level, Locked, MaySleep, Platform, RawLock,
-    SpinLock, Timers,
+    At, Clock, CpuL, Drain, DrainList, Keep, Law, Level, Locked, MaySleep, OnCpu, Platform,
+    RawLock, SpinLock, Timers,
 };
 use carrick_wire::{Count, CrashRecord, Event, check, must, stop, wrong};
 use core::{
@@ -186,8 +186,12 @@ unsafe impl<A: Arch> Platform for Real<A> {
         // SAFETY: the caller's. `park` said yes, so the thread has been saved.
         unsafe { ready::<A>(must(NonNull::new(seat.cast_mut()), "nobody's seat"), at) }
     }
-    fn nudge(_: &Seat) {
-        todo!("1.2b: attentions")
+    fn nudge(seat: &Seat) {
+        let cpu = CpuId(seat.cpu.to_interrupt());
+        // On our own CPU it can only be the caller, who looks at its word before it leaves the kernel.
+        if cpu != A::cpu().id && !wrong!(NudgeWakesNobody) {
+            A::wake(cpu)
+        }
     }
     unsafe fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R {
         f(&ThisCpu::<Self>::mine().drain_list)
@@ -229,8 +233,7 @@ pub struct Seat {
     state: Cell<SeatState>,
     /// The next one in the run queue.
     next: Cell<Option<NonNull<Seat>>>,
-    /// The CPU that it runs on, or ran on last.
-    cpu: AtomicU32,
+    cpu: OnCpu<AtomicU32>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SeatState {
@@ -255,7 +258,7 @@ impl Seat {
             thread: Cell::new(ptr::null()),
             state: Cell::new(SeatState::Away),
             next: Cell::new(None),
-            cpu: AtomicU32::new(0),
+            cpu: OnCpu::new(AtomicU32::new(0)),
         }
     }
     fn thread<A: Arch>(&self) -> NonNull<Thread<Real<A>>> {
@@ -331,7 +334,7 @@ impl RunQueue {
             Some(last) => unsafe { last.as_ref() }.next.set(Some(seat)),
             None => self.first = Some(seat),
         }
-        let best = CpuId(this.cpu.load(Relaxed));
+        let best = CpuId(this.cpu.last());
         let cpu = if self.asleep & bit(best) != 0 {
             best
         } else if self.asleep != 0 {
@@ -455,9 +458,11 @@ pub(crate) fn start<A: Arch>(
 /// The first thing on a new stack. The thread finds itself through this CPU.
 extern "C" fn begin<A: Arch>(_: usize) -> ! {
     let seat = must(Desk::<A>::here().seat.get(), "nobody runs here");
-    // SAFETY: the thread's count on itself keeps both, until this CPU has left the stack.
+    // SAFETY: the thread's count on itself keeps both, until this CPU has left the stack. The count stays in the
+    // seat.
     unsafe {
-        seat.as_ref().thread::<A>().as_ref().live();
+        let thread = ManuallyDrop::new(Ref::from_raw(seat.as_ref().thread::<A>()));
+        Thread::live(&thread);
         // `live` has returned, so there's no reference left that must stay good until its function ends.
         leave::<A>(seat.as_ptr(), Left::Gone);
     }
@@ -578,7 +583,7 @@ impl<A: Arch> Desk<A> {
             (this, this.thread::<A>().as_ref())
         };
         this.state.set(SeatState::Away);
-        this.cpu.store(self.cpu.id().0, Relaxed);
+        this.cpu.moved_to(self.cpu.id().0);
         self.seat.set(Some(seat));
         self.name(thread.id().0);
         if let Some(space) = NonNull::new(thread.space.load(Relaxed))
@@ -625,7 +630,7 @@ mod tests {
     fn seat(cpu: u32) -> Seat {
         let seat = Seat::new();
         seat.state.set(SeatState::Saved);
-        seat.cpu.store(cpu, Relaxed);
+        seat.cpu.moved_to(cpu);
         seat
     }
     fn put(queue: &mut RunQueue, seat: &Seat) -> Option<CpuId> {

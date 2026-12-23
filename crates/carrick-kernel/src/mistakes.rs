@@ -50,6 +50,17 @@ carrick_wire::mistakes! {
     /// A thread waits for a time, and a program has taken its CPU. The alarm rings, and nobody looks why.
     ProgramHidesTheClock => ["carrick-ladder a_deadline_passes_while_a_program_runs"
         says "on 2 CPUs: stuck: "];
+    /// A process is killed, and its thread never hears of it.
+    KillTellsNobody => ["carrick-ladder a_kill_ends_a_program"
+        says "every thread sleeps, and the row isn't over"];
+    /// A thread is told something while its program computes, and nobody interrupts its CPU.
+    NudgeWakesNobody => ["carrick-ladder a_kill_ends_a_program" says "on 2 CPUs: stuck: "];
+    /// Two want to end a process, and the second one says how it has ended.
+    TheSecondEndWins => ["carrick-ladder the_first_to_end_a_process_wins"
+        says "the first one to end it hasn't won"];
+    /// A thread sees to an alert, and is killed meanwhile. Then it goes back to its program.
+    EntersWithoutLookingAgain => ["carrick-ladder an_alert_reaches_a_program"
+        says "a killed program goes on"];
     /// The crash record doesn't say which thread ran.
     PanicHasNoThread => ["carrick-ladder a_panic_is_recorded" says "thread: 0, why: "];
     /// A load fails, and its process doesn't end.

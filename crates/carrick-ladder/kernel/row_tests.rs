@@ -9,7 +9,8 @@ use carrick_cpu_arm64::note;
 use carrick_cpu_x86::note;
 use carrick_kernel::{
     AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kinds, LastOut, Launch, Personality, Process,
-    ProcessRole, Real, Roles, StallReport, ThreadRole, Trouble, drain_here, panicked, run_with,
+    ProcessRole, Real, Roles, StallReport, Thread, ThreadRole, Trouble, drain_here, panicked,
+    run_with,
 };
 use carrick_ladder::{
     kernels::ROWS,
@@ -18,8 +19,8 @@ use carrick_ladder::{
 };
 use carrick_mem::{Array, Bytes, Counted, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{
-    Alerts, At, Clock, Current, Drain, Ended, Gate, Law, Level, Locked, Node, ObjectL, Observer,
-    Platform, State, Ticks, TimerL, Top, Until,
+    Alert, Alerts, At, Clock, Current, Drain, Ended, Gate, Law, Level, Locked, Node, ObjectL,
+    Observer, Platform, State, Ticks, TimerL, Top, Until,
 };
 use carrick_wire::{
     BootRecord, Count, Cursor, ElfNote, End, How, PersonalityName, StartError, TraceRing, bytes_of,
@@ -61,7 +62,7 @@ fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
     run_with::<Cpu>(record, cpu, add, first, quiet)
 }
 fn add(kinds: &mut Kinds<Machine>, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
-    let turn = Machine::memory().keep(at, Gate::new(Turn(0)))?;
+    let turn = Machine::memory().keep(at, Gate::new(Turn(0, None)))?;
     TURN.store(ptr::from_ref(turn).cast_mut(), Relaxed);
     kinds.add(at, Rows::new())?;
     kinds.add(at, Toy::new(round_done))
@@ -76,6 +77,7 @@ fn turn() -> &'static Gate<Turn, ObjectL, Machine> {
 const OURS: u64 = 1;
 /// The first thread's own number there. Programs are 0 and 1.
 const FIRST: u32 = 2;
+const NOBODYS: u32 = 3;
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     panicked::<Cpu>(record(), info)
@@ -125,6 +127,10 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
         "a_fault_ends_only_its_program" => row.a_fault_ends_only_its_program(),
         "a_program_keeps_its_registers" => row.a_program_keeps_its_registers(),
         "a_deadline_passes_while_a_program_runs" => row.a_deadline_passes_while_a_program_runs(),
+        "a_kill_ends_a_program" => row.a_kill_ends_a_program(),
+        "a_kill_finds_a_thread_that_moves" => row.a_kill_finds_a_thread_that_moves(),
+        "the_first_to_end_a_process_wins" => row.the_first_to_end_a_process_wins(),
+        "an_alert_reaches_a_program" => row.an_alert_reaches_a_program(),
         other => panic!("{other} isn't in this kernel file"),
     }
     OVER.store(true, Release);
@@ -188,14 +194,18 @@ impl Row<'_, '_, '_> {
     }
     /// Launches toy programs, and says how each has ended.
     fn toys<const N: usize>(&mut self, all: [&[u8]; N]) -> [End; N] {
-        let all = all.map(|code| self.try_to_launch(TOY, code).expect("a toy program"));
+        let all = all.map(|code| self.toy(code));
         // One that isn't there never passes the token on, and the others would wait for ever.
-        for process in &all {
-            let loaded = process.loaded(self.at, self.me, Until::default());
-            let loaded = loaded.expect("nobody kills the first thread");
-            loaded.expect("a toy program");
-        }
+        all.iter().for_each(|process| self.has_loaded(process));
         all.map(|process| self.end_of(&process))
+    }
+    fn toy(&mut self, code: &[u8]) -> Ref<Process<Machine>> {
+        self.try_to_launch(TOY, code).expect("a toy program")
+    }
+    fn has_loaded(&mut self, process: &Process<Machine>) {
+        let loaded = process.loaded(self.at, self.me, Until::default());
+        let loaded = loaded.expect("nobody kills the first thread");
+        loaded.expect("a program");
     }
     fn end_of(&mut self, process: &Process<Machine>) -> End {
         let end = process.closed(self.at, self.me, Until::default());
@@ -455,7 +465,7 @@ impl Row<'_, '_, '_> {
                 let late = late(deadline);
                 let there = RUNS_ON.load(Relaxed);
                 turn().with(self.at, |turn, _| turn.0 = 0);
-                assert_eq!(self.end_of(&process), WELL);
+                assert_eq!(self.end_of(&process), SEVEN);
                 turn().with(self.at, |turn, _| turn.0 = FIRST);
                 // Otherwise the other CPU has taken it, and ours was idle.
                 if there == here {
@@ -467,7 +477,111 @@ impl Row<'_, '_, '_> {
         }
         shared().out[4].store(latest * 1_000_000 / record().counter_hz, Relaxed);
     }
+
+    /// Wherever it is when the kill comes.
+    fn a_kill_ends_a_program(&mut self) {
+        for n in 0..rounds() {
+            // It waits for the token, which nobody else will ever pass on.
+            let waits = self.toy(toy!("toy_passes"));
+            self.has_loaded(&waits);
+            self.kill(&waits, n);
+            // It never calls, so only an interrupt gets its CPU back.
+            let computes = self.toy(toy!("toy_spins"));
+            self.has_loaded(&computes);
+            self.kill(&computes, n);
+            // It loads, and waits meanwhile.
+            let loads = self.launch(Does::SleepOnce);
+            self.wait_for_turn(FIRST);
+            self.give_turn_to(NOBODYS);
+            self.kill(&loads, n);
+            let loaded = loads.loaded(self.at, self.me, Until::default());
+            let loaded = loaded.expect("nobody kills the first thread");
+            assert_eq!(loaded, Err(StartError::Killed));
+            // Perhaps it hasn't even begun.
+            let new = self.toy(toy!("toy_spins"));
+            self.kill(&new, n);
+            round_done();
+        }
+    }
+    /// After a while that is different in each round.
+    fn kill(&mut self, process: &Process<Machine>, n: u32) {
+        loiter(n as i32 % 64 * 64);
+        process.end(self.at, How::Killed);
+        assert_eq!(self.end_of(process), KILLED, "how a killed program ended");
+    }
+    /// Three programs on two CPUs pass a token, so they always sleep, wake and change their CPU.
+    fn a_kill_finds_a_thread_that_moves(&mut self) {
+        for n in 0..rounds() {
+            let all = [(); 3].map(|()| self.toy(toy!("toy_passes")));
+            all.iter().for_each(|process| self.has_loaded(process));
+            loiter(n as i32 % 256 * 16);
+            for process in &all {
+                process.end(self.at, How::Killed)
+            }
+            for process in &all {
+                assert_eq!(self.end_of(process), KILLED, "how a killed program ended");
+            }
+            round_done();
+        }
+        // None of them has taken the token along.
+        let ends = self.toys([toy!("toy_keeps"); 2]);
+        assert_eq!(ends, [WELL; 2], "how the programs left");
+    }
+    /// A kill, and its own exit.
+    fn the_first_to_end_a_process_wins(&mut self) {
+        for n in 0..rounds() {
+            let process = self.launch(Does::Calls);
+            self.has_loaded(&process);
+            self.give_turn_to(0);
+            loiter(n as i32 % 256 * 16);
+            process.end(self.at, How::Killed);
+            process.end(self.at, How::OutOfMemory);
+            let end = self.end_of(&process);
+            match end {
+                KILLED => shared().out[1].fetch_add(1, Relaxed),
+                SEVEN => shared().out[4].fetch_add(1, Relaxed),
+                _ => panic!("the first one to end it hasn't won: {end:?}"),
+            };
+            // It's over, and stays so.
+            process.end(self.at, How::OutOfMemory);
+            assert_eq!(self.end_of(&process), end, "it has ended twice");
+            self.give_turn_to(NOBODYS);
+            round_done();
+        }
+    }
+    fn an_alert_reaches_a_program(&mut self) {
+        for n in 0..rounds() {
+            // Its program never calls, so only an interrupt gets it here.
+            let (process, thread) = self.listener(false);
+            thread.post(self.at, RING);
+            self.wait_for_turn(FIRST);
+            self.kill(&process, n);
+            // Its role is still busy with an alert when the kill comes.
+            let (process, thread) = self.listener(true);
+            thread.post(self.at, SLEEP);
+            self.wait_for_turn(FIRST);
+            self.kill(&process, n);
+            round_done();
+        }
+    }
+    fn listener(&mut self, calls: bool) -> (Ref<Process<Machine>>, Ref<Thread<Machine>>) {
+        GOES_ON.store(true, Relaxed);
+        self.give_turn_to(NOBODYS);
+        let process = self.launch(Does::Listen(calls));
+        self.has_loaded(&process);
+        let thread = turn().with(self.at, |turn, _| turn.1.take());
+        (process, thread.expect("it has left itself there"))
+    }
+    fn give_turn_to(&mut self, who: u32) {
+        turn().with(self.at, |turn, _| turn.0 = who)
+    }
 }
+/// Its role takes note.
+const RING: Alert = Alert::new(1);
+/// Its role takes note, and waits for something that never comes.
+const SLEEP: Alert = Alert::new(2);
+/// The program of [`Does::Listen`] may still make calls.
+static GOES_ON: AtomicBool = AtomicBool::new(true);
 const WELL: End = End {
     how: How::Exited,
     code: 0,
@@ -475,6 +589,15 @@ const WELL: End = End {
 const FAULTED: End = End {
     how: How::Faulted,
     code: 0,
+};
+const KILLED: End = End {
+    how: How::Killed,
+    code: 0,
+};
+/// How a program of [`Does::Calls`] ends itself.
+const SEVEN: End = End {
+    how: How::Exited,
+    code: 7,
 };
 fn late(deadline: Ticks) -> u64 {
     let now = Cpu::now();
@@ -583,6 +706,9 @@ enum Does {
     EndInOrder,
     /// Loads a program that makes calls, and nothing else, until it is program 0's turn.
     Calls,
+    /// Leaves its thread beside the [`Turn`], for alerts. Then it loads a program that never ends, and either
+    /// makes calls or doesn't.
+    Listen(bool),
 }
 impl Does {
     fn words(self) -> [u32; 3] {
@@ -595,6 +721,7 @@ impl Does {
             Does::Panic => [5, 0, 0],
             Does::Calls => [6, 0, 0],
             Does::EndInOrder => [7, 0, 0],
+            Does::Listen(calls) => [8, calls.into(), 0],
         }
     }
     fn read(payload: &[u8]) -> Does {
@@ -612,13 +739,14 @@ impl Does {
             Some([5, ..]) => Does::Panic,
             Some([6, ..]) => Does::Calls,
             Some([7, ..]) => Does::EndInOrder,
+            Some([8, calls, _]) => Does::Listen(calls == 1),
             what => panic!("no row launches {what:?}"),
         }
     }
 }
 
-/// Whose turn it is.
-struct Turn(u32);
+/// Whose turn it is, and the thread that listens.
+struct Turn(u32, Option<Ref<Thread<Machine>>>);
 impl State for Turn {
     type Want = u32;
     type Got = ();
@@ -769,6 +897,16 @@ impl Personality<Machine> for Rows {
             Does::Panic => panic!("a program's thread gives up"),
             Does::EndInOrder => {}
             Does::Calls => return load_code(cx, toy!("toy_calls")),
+            Does::Listen(calls) => {
+                let me = cx.thread().clone();
+                turn().with(&mut cx.at, |turn, _| turn.1 = Some(me));
+                let code = if calls {
+                    toy!("toy_calls")
+                } else {
+                    toy!("toy_spins")
+                };
+                return load_code(cx, code);
+            }
         }
         Err(StartError::BadProgram)
     }
@@ -789,18 +927,26 @@ impl Pooled for Role {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl ThreadRole<Machine> for Role {
-    /// Only [`Does::Calls`] ever makes one.
+    /// Only [`Does::Calls`] and [`Does::Listen`] ever make one.
     fn syscall(&self, cx: &mut Cx<'_, Machine>, _: u16) {
+        assert!(GOES_ON.load(Relaxed), "a killed program goes on");
         RUNS_ON.store(Cpu::cpu().id.0, Relaxed);
         if turn().try_now(&mut cx.at, &0).is_some() {
-            cx.end_process(WELL)
+            cx.end_process(SEVEN)
         }
     }
     fn trouble(&self, _: &mut Cx<'_, Machine>, _: Trouble) {
         unreachable!()
     }
-    fn attention(&self, _: &mut Cx<'_, Machine>, _: Alerts) {
-        unreachable!()
+    fn attention(&self, cx: &mut Cx<'_, Machine>, bits: Alerts) {
+        turn().with(&mut cx.at, |turn, _| turn.0 = FIRST);
+        if bits.has(SLEEP) {
+            let end = turn().wait(&mut cx.at, &cx.me, 0, Until::default());
+            assert!(matches!(end, Err(Ended::Killed(_))), "{end:?}");
+            GOES_ON.store(false, Relaxed)
+        } else {
+            assert_eq!(bits, Alerts::NONE.with(RING))
+        }
     }
     fn ending(&self, cx: &mut Exiting<'_, Machine>) {
         if let Some(mark) = self.mark(&mut cx.at()) {

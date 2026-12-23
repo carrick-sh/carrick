@@ -6,7 +6,8 @@ use crate::{
 use carrick_arch::{Arch, Trap, UserRegs, UserVa};
 use carrick_mem::{AccessError, Pooled, Ref, Space, Sys, UserRange};
 use carrick_sync::{
-    Alert, At, AtomPtr, Current, Drain, Keep, Killed, Law, Level, Locked, ObjectL, Top, Word,
+    Alert, Alerts, At, AtomPtr, Current, Drain, Keep, Killed, Law, Level, Locked, ObjectL, Top,
+    Word,
 };
 use carrick_wire::{Count, End, Event, Racy, check, must, wrong};
 use core::{
@@ -26,7 +27,7 @@ pub struct Thread<S: Sys> {
     word: Word<S>,
     kernel: &'static Kernel<S>,
     /// Only a thread that has one can make a [`Cx`].
-    program: Option<Program<S>>,
+    pub(crate) program: Option<Program<S>>,
     begin: Locked<NotYet<S>, ObjectL, S>,
     /// What the CPU's user addresses mean while this thread runs, for the scheduler. Null if it uses none.
     /// It is the thread's own count, from [`Ref::into_raw`](Keep::into_raw), and only the thread changes it.
@@ -85,24 +86,28 @@ impl<S: Sys> Thread<S> {
     pub(crate) fn seat(&self) -> &S::Seat {
         self.word.seat()
     }
+    /// For its process, which has ended.
+    pub(crate) fn kill<H: Level>(&self, at: &mut At<'_, H>) {
+        self.word.kill(at)
+    }
 
     /// All that the thread does, on its own new stack. When this returns, it has nothing left but the
     /// stack.
-    pub(crate) fn live(&self) {
+    pub(crate) fn live(this: &Ref<Self>) {
         // SAFETY: a new stack holds no lock, and has no other token. The scheduler calls this on the thread
         // itself.
-        let (mut at, me) = unsafe { (At::enter(), Current::new(&self.word)) };
-        let begin = self.begin.with(&mut at, |begin, _| begin.0.take());
+        let (mut at, me) = unsafe { (At::enter(), Current::new(&this.word)) };
+        let begin = this.begin.with(&mut at, |begin, _| begin.0.take());
         match must(begin, "a thread began twice") {
-            Begin::Kernel(first) => first(&mut at, &me, self.kernel),
+            Begin::Kernel(first) => first(&mut at, &me, this.kernel),
             Begin::Load(kind, what) => {
-                let program = must(self.program.as_ref(), "a thread loads, and has no process");
-                self.run_program(at, me, program, kind, what);
+                let program = must(this.program.as_ref(), "a thread loads, and has no process");
+                Self::run_program(this, at, me, program, kind, what);
             }
         }
     }
     fn run_program<'a>(
-        &'a self,
+        this: &'a Ref<Self>,
         mut at: At<'a, Top>,
         me: Current<'a, S>,
         program: &'a Program<S>,
@@ -112,13 +117,12 @@ impl<S: Sys> Thread<S> {
         let nowhere = must(UserVa::new(0), "zero is a user address");
         let mut regs = UserRegs::start(nowhere, nowhere);
         let mut cx = Cx {
-            space: ActiveSpace::enter(self, &mut at, &program.process),
+            space: ActiveSpace::enter(this, &mut at, &program.process),
             at,
             me,
-            thread: self,
+            thread: this,
             program,
             regs: &mut regs,
-            over: false,
         };
         let loaded = kind.load(&mut cx, &what);
         drop(what);
@@ -175,11 +179,9 @@ pub struct Cx<'a, S: Sys> {
     pub at: At<'a, Top>,
     pub me: Current<'a, S>,
     pub space: ActiveSpace<S>,
-    thread: &'a Thread<S>,
+    thread: &'a Ref<Thread<S>>,
     program: &'a Program<S>,
     regs: &'a mut <S::A as Arch>::Regs,
-    /// The program runs no further.
-    over: bool,
 }
 impl<'a, S: Sys> Cx<'a, S> {
     pub fn kernel(&self) -> &'static Kernel<S> {
@@ -188,25 +190,28 @@ impl<'a, S: Sys> Cx<'a, S> {
     pub fn process(&self) -> &'a Ref<Process<S>> {
         &self.program.process
     }
+    /// For a personality that wants to [`post`](Thread::post) to it later. If its role keeps a clone, it drops
+    /// that in [`ThreadRole::ending`], or the two keep each other for ever.
+    pub fn thread(&self) -> &'a Ref<Thread<S>> {
+        self.thread
+    }
     pub fn regs(&mut self) -> &mut <S::A as Arch>::Regs {
         self.regs
     }
     /// Only a process sets its own code. The thread ends when it next leaves the kernel.
     pub fn end_process(&mut self, end: End) {
-        self.program.process.ends_itself(&mut self.at, end);
-        self.over = true
+        self.program.process.ends_itself(&mut self.at, end)
     }
     /// For long loops. A drain point, and lets another thread run if one should.
     pub fn breathe(&mut self) -> Result<(), Killed> {
         todo!("slice 2: long loops")
     }
-    /// The program runs, and whatever stops it is seen to, until it is over.
+    /// The program runs, and whatever stops it is seen to, until its process has ended.
     fn run(&mut self) {
         if !wrong!(NewProgramSeesOldVectors) {
             S::A::load_extra(&Default::default())
         }
-        while !self.over {
-            drain_here::<S>(&mut self.at.lend());
+        while self.may_go_on() {
             check(
                 self.space.is_active(),
                 "a CPU runs a program, and has another space than the program's",
@@ -215,6 +220,25 @@ impl<'a, S: Sys> Cx<'a, S> {
             let trap = S::A::enter_user(self.regs);
             trace::<S>(Event::LeaveUser, self.regs.pc(), 0);
             self.see_to(trap)
+        }
+    }
+    /// After the last look at the thread's word, nothing sleeps and nothing clears `pending`. So whoever tells
+    /// the thread something after that look ends the program's turn before it begins.
+    fn may_go_on(&mut self) -> bool {
+        loop {
+            drain_here::<S>(&mut self.at.lend());
+            let word = self.me.word();
+            if word.alive().is_err() {
+                return false;
+            }
+            let alerts = word.take_attention();
+            if alerts == Alerts::NONE {
+                return true;
+            }
+            self.program.role.attention(self, alerts);
+            if wrong!(EntersWithoutLookingAgain) {
+                return true;
+            }
         }
     }
     fn see_to(&mut self, trap: Trap) {
@@ -233,7 +257,7 @@ impl<'a, S: Sys> Cx<'a, S> {
                             role.trouble(self, Trouble::Memory { va, access })
                         }
                     }
-                    Err(AccessError::Killed(_)) => todo!("1.2b: kills"),
+                    Err(AccessError::Killed(_)) => {} // it won't go on
                 }
             }
             Trap::Fault(fault) => role.trouble(self, Trouble::Cpu(fault)),
