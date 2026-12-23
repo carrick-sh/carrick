@@ -846,6 +846,7 @@ pub fn plant(id: u32);                        // for the CPU layers' first lines
 - **A mistake runs in the company in which its test has passed,** so a test that two kinds of mistakes name runs healthy twice. The runner names each mistake that took more than 10 s alone, because it may belong into `VM_WAITS`, and each one from there that ended sooner. Neither is an error: how long something takes depends on the host.
 - **If the runner itself breaks, it ends.** A program that can't be started, for example, ends it as soon as those beside it are done. A mistake whose test never ran is an error.
 - **`mistakes.sh miri`** tries what shows only under Miri, through `cargo miri test`, one after the other. The ordinary run leaves those out and says so.
+- **`mistakes.sh aarch64-linux`** tries what shows only on arm64 Linux, which is the soft arm64 CPU (#4682). A Mac has no such CPU and leaves them out.
 - **`mistakes.sh list`** tries none. It prints a line for each test that has to notice a mistake, with the words and the kind of CPU. The lines are sorted, so whoever moves the lists or their tests can compare two trees.
 - **A test that hangs has caught nothing.** It must end by its own limit, and say what it waited for.
 - **Which of them run, and when,** is in `DESIGN.md` 8. They have a job of their own beside `checks`. The m4 does the same with the tests that it has. What a CPU can't show, such as a missing barrier on x86-64, says `only_on`, and the runner lists what it left out.

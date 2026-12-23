@@ -93,8 +93,14 @@ fn main() -> ExitCode {
     .concat();
 
     // Only what shows nowhere else, or it would take hours.
-    match env::args().nth(1).as_deref() {
-        None => {}
+    let (cpu, tried) = match env::args().nth(1).as_deref() {
+        None => (env::consts::ARCH, all.clone()),
+        // The soft CPU's. A Linux on Arm has KVM only now and then, so the others stay with the Macs.
+        Some("aarch64-linux") => {
+            const HERE: &str = "aarch64-linux";
+            let only = |mistake: &&Planted| mistake.only_on == Some(HERE);
+            (HERE, all.iter().filter(only).copied().collect())
+        }
         // To compare two trees with. So each line says all of it, and it doesn't matter where the list is.
         Some("list") => {
             print!("{}", listed(&all));
@@ -120,15 +126,16 @@ fn main() -> ExitCode {
             return outcome(all.len(), &check(&all, "miri", &run));
         }
         Some(other) => {
-            eprintln!("mistakes.sh knows `list`, `miri`, or nothing at all, and not {other:?}");
+            eprintln!(
+                "mistakes.sh knows `aarch64-linux`, `list`, `miri`, or nothing at all, and not {other:?}"
+            );
             return ExitCode::FAILURE;
         }
-    }
+    };
 
-    let cpu = env::consts::ARCH;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let cargo = env::var("CARGO").unwrap_or_else(|_| env!("CARGO").to_owned());
-    let packages: BTreeSet<&str> = all
+    let packages: BTreeSet<&str> = tried
         .iter()
         .filter(|m| m.only_on.is_none_or(|only| only == cpu))
         .flat_map(|m| m.tests)
@@ -194,7 +201,7 @@ fn main() -> ExitCode {
         run_built(&binaries, test, plant, &cargo, &[], LIMIT)
     };
     let mut report = check_scheduled(
-        &all,
+        &tried,
         &Schedule {
             cpu,
             workers,

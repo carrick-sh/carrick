@@ -1068,16 +1068,25 @@ pub fn forgotten(have_a_list: &BTreeSet<String>, all: &[Planted]) -> Vec<String>
         .collect()
 }
 
-/// What shows only under Miri needs a step of its own in `steps`, which is `checks.yml`. Without one, everybody
-/// leaves it out, and nobody notices.
-pub fn left_to_nobody(all: &[Planted], steps: &str) -> Option<String> {
-    const STEP: &str = "run: scripts/mistakes.sh miri";
-    let needs_it = all.iter().any(|mistake| mistake.only_on == Some("miri"));
-    let mut steps = steps
+/// What `scripts/mistakes.sh` tries only when it's told to, by that name.
+pub const APART: [&str; 2] = ["aarch64-linux", "miri"];
+
+/// What shows only under Miri, or only on arm64 Linux, needs a step of its own in `steps`, which is `checks.yml`.
+/// Without one, everybody leaves it out, and nobody notices.
+pub fn left_to_nobody(all: &[Planted], steps: &str) -> Vec<String> {
+    let steps: BTreeSet<_> = steps
         .lines()
-        .map(|line| line.trim().trim_start_matches("- "));
-    (needs_it && !steps.any(|step| step == STEP))
-        .then(|| format!("checks.yml has no step `{STEP}`, so nobody tries what shows only there"))
+        .map(|line| line.trim().trim_start_matches("- "))
+        .collect();
+    APART
+        .into_iter()
+        .filter(|only| all.iter().any(|mistake| mistake.only_on == Some(only)))
+        .map(|only| format!("run: scripts/mistakes.sh {only}"))
+        .filter(|step| !steps.contains(step.as_str()))
+        .map(|step| {
+            format!("checks.yml has no step `{step}`, so nobody tries what shows only there")
+        })
+        .collect()
 }
 
 /// A line for each test that has to notice a mistake, with all that its crate's list says about the two. The lines
