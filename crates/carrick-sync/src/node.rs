@@ -100,6 +100,7 @@ impl<T: State> Count<T> {
                 }
                 #[cfg(carrick_planted)]
                 if wrong!(CountNeverGivenBack) {
+                    #[expect(clippy::mem_forget, reason = "that's the mistake")]
                     core::mem::forget(this)
                 }
             },
@@ -283,6 +284,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
             if wrong!(ClearsAfterGranted) {
                 count.spend(got.map(|got| (got, &mut *at)));
                 return node.stage.hold(at, |stage, _| {
+                    #[expect(clippy::mem_forget, reason = "the count has been given back already")]
                     core::mem::forget(replace(stage, Stage::Free))
                 });
             }

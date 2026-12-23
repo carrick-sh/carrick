@@ -473,6 +473,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         let first = if wrong!(CheckThenEnrol) && matches!(first, First::Refused(_)) {
             self.hold(at, |w, _| {
                 w.lawless = true;
+                #[expect(clippy::let_underscore_must_use, reason = "that's the mistake")]
                 let _ = me.word().arm(accept);
                 // SAFETY: as above.
                 unsafe { w.queue_up(self, &place, who, want) };

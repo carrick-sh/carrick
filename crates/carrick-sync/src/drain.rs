@@ -54,8 +54,9 @@ impl Errands {
     fn run(&self, at: &mut At<'_, Drain>) -> bool {
         let mut ran = false;
         #[cfg(carrick_planted)]
-        while wrong!(NextReadLate) && !self.is_empty() {
-            let errand = self.first.get().unwrap();
+        while wrong!(NextReadLate)
+            && let Some(errand) = self.first.get()
+        {
             // SAFETY: none. That's the mistake.
             unsafe {
                 (errand.as_ref().run)(errand, at);
