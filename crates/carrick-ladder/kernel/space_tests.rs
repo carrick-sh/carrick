@@ -431,6 +431,11 @@ pub fn a_transfer_stops_at_a_hole(cx: &mut Cx) {
         }
         cx.round_done();
     }
+    // A range that is used up may end where the user half does.
+    let nothing = UserRange::new(UserVa::END, 0).expect("in the user half");
+    let mut transfer = Transfer::new(&*space, nothing);
+    let end = transfer.put(&mut cx.at, &cx.me, &Racy::of(&mut []));
+    assert_eq!(end.map_err(how_far), Ok(()));
 }
 
 /// The hole has a page by the time that the same copy goes on.

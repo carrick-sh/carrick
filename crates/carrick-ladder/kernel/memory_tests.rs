@@ -1,6 +1,6 @@
 //! The tests of `kernel/memory.rs`. Each runs on every CPU at once.
 use crate::{space_tests::*, start::Cx};
-use carrick_arch::{Arch, Frame, KernelStack, PAGE};
+use carrick_arch::{Arch, Frame, KernelStack, PAGE, UserVa};
 use carrick_ladder::{
     kernels::MEMORY,
     one_each::{Cpu, OneEach},
@@ -683,8 +683,11 @@ fn hold_things(cx: &mut Cx) {
 /// Nothing is there, no CPU stays behind in a space that is gone, and its table comes back.
 fn an_empty_space_gives_back_its_root(cx: &mut Cx) {
     let mut byte = 0u8;
-    // SAFETY: into our own byte. The CPU refuses, because nothing is mapped.
-    let mut reads = |at: usize| unsafe { Cpu::copy_user(&raw mut byte, at as *const u8, 1) == 0 };
+    let mut reads = |page: usize| {
+        let at = UserVa::new((page * PAGE) as u64).expect("a program's address");
+        // SAFETY: into our own byte. The CPU refuses, because nothing is mapped.
+        unsafe { Cpu::read_user(&raw mut byte, at, 1) == 0 }
+    };
     // There are never more than a few at once.
     let new = |cx: &mut Cx| {
         let space = Space::<OneEach>::new(&mut cx.at);
@@ -695,10 +698,7 @@ fn an_empty_space_gives_back_its_root(cx: &mut Cx) {
         // SAFETY: `spaces` keeps it until the next one is active.
         unsafe { spaces[0].activate() };
         assert_eq!(Cpu::cpu().space(), ptr::from_ref(&*spaces[0]).cast());
-        assert!(
-            !reads(PAGE * cx.below(1 << 20)),
-            "an empty space has a page"
-        );
+        assert!(!reads(cx.below(1 << 20)), "an empty space has a page");
         if round % 8 == 7 {
             Space::<OneEach>::deactivate();
             assert!(Cpu::cpu().space().is_null());
@@ -710,10 +710,7 @@ fn an_empty_space_gives_back_its_root(cx: &mut Cx) {
         // If a CPU still used the old table, it would now find this in it.
         let mut frame = memory().frames.take(&mut cx.at).expect("a frame");
         words(&mut frame).fill(u64::MAX);
-        assert!(
-            !reads(PAGE * cx.below(1 << 20)),
-            "an old table is still in use"
-        );
+        assert!(!reads(cx.below(1 << 20)), "an old table is still in use");
         spaces.swap(0, 1);
         cx.round_done();
     }

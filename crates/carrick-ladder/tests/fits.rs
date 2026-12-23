@@ -85,7 +85,8 @@ mod x86 {
         fn publish_entries() { todo!("nothing: no CPU remembers an absent entry") }
         fn publish_code(_: Frame) { todo!("nothing: caches are coherent with stores") }
         fn window(_: Frame) -> NonNull<u8> { todo!() }
-        unsafe fn copy_user(_: *mut u8, _: *const u8, _: usize) -> usize { todo!() }
+        unsafe fn read_user(_: *mut u8, _: UserVa, _: usize) -> usize { todo!() }
+        unsafe fn write_user(_: UserVa, _: *const u8, _: usize) -> usize { todo!() }
         fn user_u32(_: UserVa, _: UserOp) -> Result<u32, Refused> { todo!() }
         fn cpu() -> &'static CpuHead { todo!("through GS") }
         fn now() -> Ticks { todo!("RDTSC") }
