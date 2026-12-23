@@ -40,8 +40,8 @@ impl Step {
     pub const ALL: u32 = 11;
     /// The machine's seed goes to [`data`], `n` bytes in.
     pub const SEED: u32 = 12;
-    /// This CPU sends slot `n` in the name of CPU 0, over and over, and does nothing else any more. CPU 0
-    /// goes on.
+    /// This CPU sends slot `n` in the name of CPU 0, over and over, and CPU 0 rings, over and over. Neither
+    /// does anything else any more.
     pub const FLOOD: u32 = 13;
 }
 

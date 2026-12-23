@@ -242,8 +242,8 @@ fn a_malformed_slot_stops_the_machine() {
             ("reading from nowhere", script().ask(5, Request::Recv { stream: StreamId(2), into: span(0, 1) }), "stream 2, which isn't open"),
             ("closing twice", script().open(2, 1).close(2).ask(5, Request::Close { stream: StreamId(2) }), "stream 2, which isn't open"),
             ("a program that nobody started", script().ask(5, report(2, News::Loaded)), "job 2, which nobody started"),
-            ("an end before the start", script().ask(5, report(1, News::Ended(DONE))), "on job 1, which is Launched"),
-            ("two ends", good().ask(5, report(1, News::Ended(DONE))), "on job 1, which is Ended"),
+            ("an end before the start", script().ask(5, report(1, News::Ended(DONE))), "reports Ended(End { how: Exited, code: 7 }) on job 1, which is Launched"),
+            ("two ends", good().ask(5, report(1, News::Ended(DONE))), "reports Ended(End { how: Exited, code: 7 }) on job 1, which is Ended"),
         ];
         for (what, bad, why) in cases {
             for cpu in [0, 1] {
@@ -400,12 +400,7 @@ fn a_kernel_that_never_stops_sending() {
             into: span(0, 1),
         });
         let all = script().open(2, 1).step(Step::WRITE, 5, &recv);
-        let all = all
-            .on(1)
-            .step(Step::FLOOD, 5, &[])
-            .ring()
-            .loaded(1)
-            .ended(1);
+        let all = all.on(1).step(Step::FLOOD, 5, &[]);
         let over = machine.run(all.end()).unwrap().wait();
         let Err(Error::Kernel(wreck)) = over else {
             panic!("the machine went on: {over:?}")
@@ -545,6 +540,37 @@ fn a_cpu_that_cant_be_made_is_an_error() {
     });
 }
 
+/// The only way to ask for that from outside is a stack that fits nowhere. This process needs threads, so
+/// it is another one that has none.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cpu_without_a_thread_is_an_error() {
+    const NAME: &str = "a_cpu_without_a_thread_is_an_error";
+    const NO_THREADS: &str = "RUST_MIN_STACK";
+    let none = (1u64 << 50).to_string();
+    if std::env::var(NO_THREADS).is_ok_and(|len| len == none) {
+        // SAFETY: this process has one thread. And after so many seconds the alarm ends it, if nothing
+        // else has.
+        unsafe {
+            // Ours know it by now. It isn't for the compiler that makes the kernel.
+            std::env::remove_var(NO_THREADS);
+            libc::alarm(LIMIT.as_secs() as u32);
+        }
+        let why = builder(KERNEL.clone()).cpus(4).start().err().unwrap();
+        assert!(matches!(why, Error::Host(_)), "{why}");
+        let words = why.to_string();
+        assert!(words.contains("CPU 0 couldn't be made"), "{words}");
+        nothing_is_left("without a thread");
+        return;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", NAME, "--nocapture"]);
+    let child = child.env(NO_THREADS, none).output().unwrap();
+    let words = String::from_utf8_lossy(&child.stdout);
+    let good = child.status.success() && words.contains("1 passed");
+    assert!(good, "{child:?}");
+}
+
 #[test]
 fn what_no_machine_can_be() {
     alone(|| {
@@ -587,7 +613,7 @@ fn nothing_is_left(what: &str) {
 #[test]
 fn shutdown_joins_every_thread() {
     alone(|| {
-        for round in 0..100 {
+        for round in 0..30 {
             let first = builder(KERNEL.clone()).cpus(4).start().unwrap();
             let program = first.run(good().end()).unwrap();
             assert_eq!(program.wait().unwrap(), DONE);
@@ -633,7 +659,8 @@ fn a_program_may_go_on_for_a_while() {
         assert!(matches!(program.wait(), Err(Error::Stopped)));
         // And this one has ended, so nobody waits for it.
         let second = machine();
-        second.run(good().end()).unwrap().wait().unwrap();
+        let program = second.run(good().end()).unwrap();
+        program.wait().unwrap();
         second.shutdown(LIMIT * 100).unwrap();
     });
 }

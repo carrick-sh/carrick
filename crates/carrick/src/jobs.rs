@@ -233,9 +233,7 @@ impl Board {
     }
     /// Without asking the kernel. Whoever calls it kicks the CPUs after that.
     pub fn leave(&self) {
-        let mut now = self.now();
-        now.stopping = true;
-        self.changed.notify_all();
+        self.now().stopping = true;
     }
     /// How often a CPU rang, and how often one came back from running the guest.
     pub fn doorbells_and_stops(&self) -> (u64, u64) {
@@ -393,6 +391,11 @@ impl Board {
         let now = self.now();
         [now.jobs.len(), now.offers.len(), now.streams.len()]
     }
+    /// Lets go of the kernel's question without a word.
+    pub fn drop_the_question(&self) {
+        let asked = self.now().asking.take();
+        assert!(asked.is_some(), "it hasn't asked");
+    }
 }
 
 /// What the CPUs' threads say.
@@ -448,5 +451,106 @@ impl Board {
         self.changed.notify_all();
         // It answers, and there is nobody left to hear it.
         drop(asking);
+    }
+}
+
+/// Without a machine: who waits, and who tells them.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carrick_wire::How;
+    use std::{hint::spin_loop, sync::mpsc, thread, time::Instant};
+
+    const ROUNDS: u32 = 100;
+    const JOB: JobId = JobId(1);
+
+    /// With one program in it, that has been launched.
+    fn board() -> Arc<Board> {
+        let board = Board::new(1);
+        let job = Job {
+            state: State::Launched,
+            kept: Default::default(),
+            wanted: true,
+        };
+        board.now().jobs.insert(JOB.0, job);
+        Arc::new(board)
+    }
+    /// What somebody waits for, on a thread of its own.
+    struct Waits<T>(mpsc::Receiver<T>);
+    impl<T: Send + 'static> Waits<T> {
+        fn new(board: &Arc<Board>, wait: impl FnOnce(&Board) -> T + Send + 'static) -> Waits<T> {
+            let (board, (tell, news)) = (board.clone(), mpsc::channel());
+            thread::spawn(move || tell.send(wait(&board)));
+            Waits(news)
+        }
+        fn hears(self) -> T {
+            let news = self.0.recv_timeout(Duration::from_secs(20));
+            news.expect("nobody told it")
+        }
+    }
+    /// A little longer in each round, from before the others wait until after that.
+    fn later(round: u32) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_micros(5) * round {
+            spin_loop();
+        }
+    }
+    fn launch(board: &Board) -> Result<JobId, Error> {
+        board.launch(&LaunchSpec {
+            personality: PersonalityName::new("nobody"),
+            payload: Vec::new(),
+            stdout: Stdio::Null,
+            stderr: Stdio::Null,
+        })
+    }
+
+    #[test]
+    fn a_report_is_heard_at_once() {
+        let end = End {
+            how: How::Exited,
+            code: 3,
+        };
+        for round in 0..ROUNDS {
+            let board = board();
+            let loaded = Waits::new(&board, |board| board.loaded(JOB));
+            let ended = Waits::new(&board, |board| board.ended(JOB));
+            later(round);
+            board.report(JOB, News::Loaded).unwrap();
+            loaded.hears().unwrap();
+            board.report(JOB, News::Ended(end)).unwrap();
+            assert_eq!(ended.hears().unwrap(), end);
+        }
+    }
+
+    /// The kernel doesn't ask for anything, and the program in it goes on.
+    #[test]
+    fn nothing_starts_once_it_stops() {
+        for round in 0..ROUNDS {
+            let board = board();
+            let first = Waits::new(&board, launch);
+            later(round);
+            let stop = Waits::new(&board, |board| board.stop(Duration::MAX));
+            assert!(matches!(first.hears(), Err(Error::Stopped)));
+            let next = Waits::new(&board, launch);
+            assert!(matches!(next.hears(), Err(Error::Stopped)));
+            let again = Waits::new(&board, |board| board.stop(Duration::ZERO));
+            assert!(matches!(again.hears(), Err(Error::Stopped)));
+
+            // It hears of the end too, and not only of the program's.
+            board.end(None, Vec::new());
+            assert!(matches!(stop.hears(), Err(Error::Stopped)));
+        }
+    }
+
+    #[test]
+    fn the_first_fault_counts() {
+        let board = board();
+        board.note_fault("the first".into());
+        board.note_fault("what came of it".into());
+        board.end(None, Vec::new());
+        let Err(Error::Kernel(wreck)) = board.ended(JOB) else {
+            panic!("it broke")
+        };
+        assert_eq!(wreck.why, "the first");
     }
 }

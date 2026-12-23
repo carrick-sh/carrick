@@ -132,7 +132,9 @@ mod guest {
                 turn = match step.what {
                     Step::ON => CpuId(step.n),
                     Step::FLOOD if turn == self.cpu => self.flood(step.n),
-                    Step::FLOOD => CpuId(0),
+                    Step::FLOOD if self.cpu == CpuId(0) => loop {
+                        A::doorbell()
+                    },
                     _ => turn,
                 };
             }
@@ -201,16 +203,15 @@ mod guest {
             self.number(256 + place * 4).store(n, Relaxed);
             tail.store(sent.wrapping_add(1), Release);
         }
-        /// The outbox of CPU 0 always has some left, so it never comes to an end.
+        /// The outbox of CPU 0 is full, or nearly.
         fn flood(self, n: u32) -> ! {
-            A::wake(CpuId(0));
             let first = Cx {
                 cpu: CpuId(0),
                 ..self
             };
             let (tail, head) = (first.outbox_tail(), first.number(128));
             loop {
-                if tail.load(Relaxed).wrapping_sub(head.load(Relaxed)) < SLOTS as u32 / 2 {
+                if tail.load(Relaxed).wrapping_sub(head.load(Relaxed)) < SLOTS as u32 {
                     first.send(n);
                 }
             }
