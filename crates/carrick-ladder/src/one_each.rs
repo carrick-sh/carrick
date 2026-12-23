@@ -10,7 +10,7 @@ pub use carrick_cpu_arm64::Arm64 as Cpu;
 pub use carrick_cpu_x86::X86 as Cpu;
 use carrick_mem::{Memory, Sys};
 use carrick_sync::{
-    At, Clock, Drain, DrainList, MaySleep, Platform, RawLock, SpinLock, Timers, Top,
+    AlarmIs, At, Clock, Drain, DrainList, MaySleep, Platform, RawLock, SpinLock, Timers, Top,
 };
 use carrick_wire::{Count, MAX_CPUS};
 use core::{
@@ -110,6 +110,10 @@ impl Sys for OneEach {
     fn count(what: Count) {
         here().counts[what as usize].fetch_add(1, Relaxed);
     }
+    #[cfg(not(target_os = "none"))]
+    fn may_allocate() -> bool {
+        crate::fake_cpu::may_allocate()
+    }
 }
 // SAFETY: each lock is a real spinlock, and a thread never leaves its CPU.
 unsafe impl Platform for OneEach {
@@ -163,7 +167,7 @@ unsafe impl Platform for OneEach {
         // SAFETY: `enter` made it.
         unsafe { (*here().clock.get()).assume_init_ref() }
     }
-    fn earlier(_: &Timers<OneEach>) {
+    fn time_was_set(_: &Timers<OneEach>, _: AlarmIs) {
         unreachable!("nobody waits for a time here, and nobody would set the alarm")
     }
     fn try_again(tries: u32) -> bool {

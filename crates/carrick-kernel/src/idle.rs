@@ -12,6 +12,9 @@ impl<'k, S: Sys> AllIdle<'k, S> {
     pub(crate) fn new(at: At<'k, Top>, kernel: &'k Kernel<S>) -> Self {
         AllIdle { at, kernel }
     }
+    pub(crate) fn kernel(&self) -> &'k Kernel<S> {
+        self.kernel
+    }
     /// Good for any spinlock.
     pub fn at(&mut self) -> At<'_, Drain> {
         self.at.lend()
