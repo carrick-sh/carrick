@@ -77,6 +77,9 @@ pub unsafe trait Arch: Sized + 'static {
     /// No user mappings at all, so nobody needs to interrupt this CPU for a flush. Only
     /// `carrick-mem` calls it, as above.
     fn activate_kernel();
+    /// After writing entries that were absent. Every CPU's next look at a page table finds what this
+    /// CPU wrote there before. A flush does this too.
+    fn publish_entries();
     /// Starts to drop every CPU's cached translations of `range`.
     fn flush(root: &Self::Root, range: VaRange) -> Self::Flush;
     /// Call it before a frame is first mapped executable.
@@ -85,13 +88,17 @@ pub unsafe trait Arch: Sized + 'static {
     /// neighbours there too.
     fn window(frame: Frame) -> NonNull<u8>;
 
-    /// Copies up to the first byte that the CPU refuses, and returns how many were *not* copied.
-    /// It never sleeps and never repairs a page.
+    /// Copies from the program whose space is active, up to the first byte that the CPU refuses. Returns
+    /// how many were *not* copied. It never sleeps and never repairs a page.
     ///
     /// # Safety
-    /// One side is a user address in the active space, inside the user half. The other is kernel
-    /// memory that is valid for `len` bytes.
-    unsafe fn copy_user(to: *mut u8, from: *const u8, len: usize) -> usize;
+    /// All `len` bytes from `from` on are in the user half. `to` is kernel memory, valid for as many.
+    unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize;
+    /// The same, to the program.
+    ///
+    /// # Safety
+    /// All `len` bytes from `to` on are in the user half. `from` is kernel memory, valid for as many.
+    unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usize;
     /// Returns what was there.
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused>;
 

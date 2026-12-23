@@ -5,7 +5,7 @@ use carrick_arch::*;
 /// Marker stored in `CrashRecord.thread` for the null-write crash test.
 const NULL_THREAD_MARK: u64 = 0x0bad_c0de_0000_0001;
 
-/// Before any space is activated, `user_u32` and `copy_user` must refuse guest RAM addresses.
+/// Before any space is activated, `user_u32` and `read_user` must refuse guest RAM addresses.
 pub fn user_access_refused(cx: &mut Cx) {
     let frame = new_frame();
     let ptr = A::window(frame).cast::<AtomicU32>();
@@ -34,8 +34,8 @@ pub fn user_access_refused(cx: &mut Cx) {
             "round {round}: kernel RAM was readable"
         );
         // SAFETY: `buf` is a local buffer and `va` is a user address (must refuse cleanly).
-        let left = unsafe { A::copy_user(buf.as_mut_ptr(), va as *const u8, buf.len()) };
-        assert_eq!(left, buf.len(), "round {round}: copy_user touched RAM");
+        let left = unsafe { A::read_user(buf.as_mut_ptr(), user(va), buf.len()) };
+        assert_eq!(left, buf.len(), "round {round}: read_user touched RAM");
         if cx.cpu == FIRST {
             cx.shared.out[0].store((round + 1) as u64, Relaxed);
         }

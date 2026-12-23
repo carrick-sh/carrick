@@ -2,7 +2,7 @@
 //! needed, and no bodies. Whoever lands the real crate deletes its part.
 #![expect(dead_code, reason = "nothing reads the fields yet")]
 use carrick_arch::*;
-use carrick_kernel::{Kinds, Real, run};
+use carrick_kernel::run;
 use carrick_wire::BootRecord;
 use std::ptr::NonNull;
 
@@ -82,9 +82,11 @@ mod x86 {
         unsafe fn activate(_: &Root) { todo!("CR3") }
         fn activate_kernel() { todo!() }
         fn flush(_: &Root, _: VaRange) -> Flushing { todo!("one interrupt to every CPU that has the space") }
+        fn publish_entries() { todo!("nothing: no CPU remembers an absent entry") }
         fn publish_code(_: Frame) { todo!("nothing: caches are coherent with stores") }
         fn window(_: Frame) -> NonNull<u8> { todo!() }
-        unsafe fn copy_user(_: *mut u8, _: *const u8, _: usize) -> usize { todo!() }
+        unsafe fn read_user(_: *mut u8, _: UserVa, _: usize) -> usize { todo!() }
+        unsafe fn write_user(_: UserVa, _: *const u8, _: usize) -> usize { todo!() }
         fn user_u32(_: UserVa, _: UserOp) -> Result<u32, Refused> { todo!() }
         fn cpu() -> &'static CpuHead { todo!("through GS") }
         fn now() -> Ticks { todo!("RDTSC") }
@@ -98,7 +100,7 @@ mod x86 {
 
 /// What the kernel file's binary supplies, and each leaf calls on every CPU.
 fn kernel_main<A: Arch>(record: &'static BootRecord, cpu: CpuId) -> ! {
-    run::<Real<A>>(record, cpu, |_: &mut Kinds<Real<A>>, _| Ok(()))
+    run::<A>(record, cpu, |_, _| Ok(()))
 }
 
 #[test]

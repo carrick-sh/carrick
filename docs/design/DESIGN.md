@@ -268,7 +268,8 @@ pub unsafe trait Arch: Sized + 'static {  // the kernel's memory depends on its 
     fn flush(root: &Self::Root, range: VaRange) -> Self::Flush;
     fn publish_code(frame: Frame);  fn window(frame: Frame) -> NonNull<u8>;  // where the kernel sees it
     fn publish_entries();  // slice 1: after writing page-table entries that were absent
-    unsafe fn copy_user(to: *mut u8, from: *const u8, len: usize) -> usize;  // bytes not copied; never sleeps
+    unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize;  // slice 1: which side is the program's is a type
+    unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usize;  // both: bytes not copied; never sleeps
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused>;  // load, or compare and swap
     fn cpu() -> &'static CpuHead;  // id, the `pending` word (ALARM | WAKE | HOST), and what the kernel and `mem` keep there
     fn now() -> Ticks;  fn alarm(at: Option<Ticks>);  fn idle();  // returns once `pending` is non-zero
@@ -451,7 +452,7 @@ impl<A: Arch> Kernel<A> { pub fn launch(&'static self, at: &mut At<Top>, what: L
 - **There is ground before there is a kernel.** An allocation finds memory and the lock through this CPU's own record. So those two, and the table of requests, are made first, without allocating: `Ground { memory, lock, requests, rings }`. `rings` is where the trace rings are, for the counts. Then CPU 0's record, then the personalities, then the `Kernel`. Each needs the one before it. *(slice 1)*
 - **`ThisCpu::here(at)` lends this CPU's data** together with an `At<Drain>`. That token can't sleep, so the thread can't move to another CPU while it has the data.
 - **How a thread goes:** `ThreadRole::ending`, which may touch user memory; drop its references; `retire`. The last one out lets go of the space together with its CPU, which frees a vfork parent, then runs `ProcessRole::ending`, which closes files and makes the zombie last. `leave` ends it.
-- **Nobody gives back the stack that they stand on.** Each thread holds one count on itself. When it leaves for good, whoever runs next on that CPU drops that count, and stack, thread and process go back from there. So `closed` can return a moment before the last stack is back. *(slice 1)*
+- **Nobody gives back the stack that they stand on.** Each thread holds one count on itself. When it leaves for good, it switches to the CPU's own stack. There the scheduler drops that count, and stack, thread and process go back. So `closed` can return a moment before the last stack is back. *(slice 1)*
 - **An exiting thread always clears its thread-id word.** It may use a small reserve of frames that nothing else can, so it never gives up and never waits for memory that only its own exit would free.
 - **Fork commits** unless the caller is being killed, its container is ending, or a signal was sent to its whole group meanwhile. A group sender marks each member under `FamilyL`. Other signals wait for the fork, as on Linux since 4.20.
 

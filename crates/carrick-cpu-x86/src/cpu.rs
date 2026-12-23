@@ -150,6 +150,7 @@ unsafe extern "C" {
     fn enter_user_asm(regs: *mut Regs, flags: u64) -> Stopped;
     fn switch_asm(from: *mut SavedSp, to: SavedSp);
     fn thread_start();
+    /// Either side may be the program's.
     fn copy_user_asm(to: *mut u8, from: *const u8, len: usize) -> usize;
     fn user_load_asm(at: u64) -> u64;
     fn user_swap_asm(at: u64, old: u32, new: u32) -> u64;
@@ -174,7 +175,7 @@ fn write_msr(register: u32, value: u64) {
 }
 
 /// Top of the canonical lower half (47 bits). `UserVa::END` stops one page lower, leaving a guard
-/// page that `copy_user` and `user_u32` still recover from if crossed.
+/// page that the copies and `user_u32` still recover from if crossed.
 const USER_HALF_END: u64 = 1 << 47;
 const WINDOW_LEN: u64 = 512 << 30;
 
@@ -325,7 +326,9 @@ unsafe impl Arch for X86 {
             unmask();
             return Trap::Pending;
         }
-        unmask();
+        if !wrong!(TrapLeavesInterruptsOff) {
+            unmask()
+        }
         trap::from_user(cause, error, address).unwrap_or_else(|| {
             let site = [regs.rip, regs.rsp, regs.rbp, cause << 32 | error, address];
             crash::write(here().head.id, site, "a program broke the machine");
@@ -467,6 +470,10 @@ unsafe impl Arch for X86 {
     fn flush(root: &Root, range: VaRange) -> Flushing {
         spaces::flush(root, range)
     }
+    fn publish_entries() {
+        // Nothing to do. The CPU remembers nothing about an absent entry (Intel SDM Vol. 3, 5.10.4.3,
+        // "Optional Invalidation").
+    }
     fn publish_code(_: Frame) {
         // This CPU's caches follow its stores, and so do the other CPUs'.
     }
@@ -474,9 +481,13 @@ unsafe impl Arch for X86 {
         window(frame.start())
     }
 
-    unsafe fn copy_user(to: *mut u8, from: *const u8, len: usize) -> usize {
+    unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize {
         // SAFETY: the caller's promise.
-        unsafe { copy_user_asm(to, from, len) }
+        unsafe { copy_user_asm(to, from.get() as *const u8, len) }
+    }
+    unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usize {
+        // SAFETY: the caller's promise.
+        unsafe { copy_user_asm(to.get() as *mut u8, from, len) }
     }
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused> {
         if at.get() > UserVa::END - 4 {

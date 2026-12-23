@@ -66,6 +66,9 @@ carrick_wire::mistakes! {
     /// Whoever yields twice waits for the others.
     NoPatience => ["loom a_thread_may_yield_four_times_while_another_does_nothing"
         says "four yields: the model doesn't reach [[1, 0, 0, 1]]"];
+    /// Nobody looks for an earlier point for a thread that has to wait for others.
+    WhoeverWaitsIsOut => ["loom whoever_has_to_wait_is_still_in_the_search"
+        says "it doesn't reach [0, 2, 0, 0, 12, 1], only {"];
     /// Two threads that spin take turns for ever.
     NobodyIsFair => ["loom acq_rel" says "Model exceeded maximum number of branches"];
 }

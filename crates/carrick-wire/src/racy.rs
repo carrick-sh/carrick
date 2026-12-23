@@ -58,6 +58,11 @@ impl<'a> Racy<'a> {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+    /// For the CPU's own copy to and from a program. Whoever uses it says why nobody has a reference
+    /// to what is there.
+    pub const fn as_ptr(&self) -> NonNull<u8> {
+        self.at
+    }
     /// The lengths must match, here and below.
     pub fn copy_to(&self, out: &mut [u8]) {
         check(self.len == out.len(), LENGTHS);

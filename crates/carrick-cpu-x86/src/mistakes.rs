@@ -13,4 +13,12 @@ carrick_wire::mistakes! {
     /// still sees the page being replaced (#4457).
     FlushReturnsEarly => ["carrick-bare x86_flush_waits_out_masked_section"
         says "Flush::wait returned early while reader had IF=0"] only_on "x86_64";
+    /// A CPU hears another's request to flush, and doesn't do it. KVM hides that: it ends the wait once it
+    /// takes the CPU off its core.
+    NobodyAnswersAFlush => ["carrick-bare the_fault_path_answers_a_flush"
+        says "nobody answers a flush"] only_on "x86_64";
+    /// Interrupts stay masked after a program's fault. Then a CPU that waits for a lock on its fault path
+    /// doesn't answer a flush.
+    TrapLeavesInterruptsOff => ["carrick-bare the_fault_path_answers_a_flush"
+        says "interrupts are masked after a fault"] only_on "x86_64";
 }

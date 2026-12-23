@@ -132,8 +132,8 @@ unsafe extern "C" {
     fn enter_user_asm(regs: *mut Regs) -> Stopped;
     fn switch_asm(from: *mut SavedSp, to: SavedSp);
     fn thread_start();
-    fn copy_in_asm(to: *mut u8, from: *const u8, len: usize) -> usize;
-    fn copy_out_asm(to: *mut u8, from: *const u8, len: usize) -> usize;
+    fn copy_in_asm(to: *mut u8, from: u64, len: usize) -> usize;
+    fn copy_out_asm(to: u64, from: *const u8, len: usize) -> usize;
     fn user_load_asm(at: u64) -> u64;
     fn user_swap_asm(at: u64, old: u32, new: u32) -> u64;
 }
@@ -339,12 +339,13 @@ unsafe impl Arch for Arm64 {
             arm::unmask();
             return Trap::Pending;
         }
-        // SAFETY: what the kernel wrote to a page table is there before the program looks.
-        unsafe { asm!("dsb ishst") };
         // SAFETY: nothing in `regs` can keep the kernel, and it is ours until this returns.
         let Stopped { cause, address } = unsafe { enter_user_asm(regs) };
         if cause == INTERRUPTED.cast_unsigned() {
             return Trap::Pending;
+        }
+        if wrong!(TrapLeavesInterruptsOff) {
+            arm::mask()
         }
         trap::from_user(cause, address, regs.sp).unwrap_or_else(|| {
             let site = [regs.pc, regs.sp, regs.general[29], cause, address];
@@ -426,6 +427,9 @@ unsafe impl Arch for Arm64 {
         arm::start_flush(ID, range.start.get(), range.pages.0);
         Flushing(())
     }
+    fn publish_entries() {
+        arm::publish_entries()
+    }
     fn publish_code(frame: Frame) {
         arm::publish_code(frame)
     }
@@ -433,15 +437,13 @@ unsafe impl Arch for Arm64 {
         window(frame.start())
     }
 
-    unsafe fn copy_user(to: *mut u8, from: *const u8, len: usize) -> usize {
-        // SAFETY: the caller's promise. The kernel's addresses are in the upper half.
-        unsafe {
-            if (to as u64) < DIRECT {
-                copy_out_asm(to, from, len)
-            } else {
-                copy_in_asm(to, from, len)
-            }
-        }
+    unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize {
+        // SAFETY: the caller's promise.
+        unsafe { copy_in_asm(to, from.get(), len) }
+    }
+    unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usize {
+        // SAFETY: the caller's promise.
+        unsafe { copy_out_asm(to.get(), from, len) }
     }
     fn user_u32(at: UserVa, op: UserOp) -> Result<u32, Refused> {
         if at.get() > UserVa::END - 4 {
