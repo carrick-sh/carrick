@@ -401,6 +401,44 @@ pub fn restricted_probes() -> &'static [Probe] {
     ]
 }
 
+program!(
+    /// Asks its CPU whether it has UMIP: bit 2 of ECX.
+    ask_umip,
+    "mov eax, 7",
+    "xor ecx, ecx",
+    "cpuid",
+    "syscall",
+);
+program!(ask_sgdt, "sgdt [rdi]", "syscall");
+program!(ask_sidt, "sidt [rdi]", "syscall");
+program!(ask_sldt, "sldt word ptr [rdi]", "syscall");
+program!(ask_sldt_register, "sldt eax", "syscall");
+program!(ask_str, "str word ptr [rdi]", "syscall");
+program!(ask_str_register, "str eax", "syscall");
+program!(ask_smsw, "smsw word ptr [rdi]", "syscall");
+program!(ask_smsw_register, "smsw eax", "syscall");
+/// A program that asks for something of the kernel's, and leaves the answer at `[rdi]` or in `eax`.
+pub struct Question {
+    pub name: &'static str,
+    pub code: fn() -> &'static [u8],
+}
+/// All that UMIP forbids (Intel SDM Vol. 3A, 2.5), in every form that the instructions have.
+pub const TABLE_QUESTIONS: [Question; 8] = {
+    const fn ask(name: &'static str, code: fn() -> &'static [u8]) -> Question {
+        Question { name, code }
+    }
+    [
+        ask("sgdt", ask_sgdt),
+        ask("sidt", ask_sidt),
+        ask("sldt", ask_sldt),
+        ask("sldt into a register", ask_sldt_register),
+        ask("str", ask_str),
+        ask("str into a register", ask_str_register),
+        ask("smsw", ask_smsw),
+        ask("smsw into a register", ask_smsw_register),
+    ]
+};
+
 /// Flag bits that do not pre-empt [`privilege_probe`] with a single-step trap (`RFLAGS.TF`).
 pub const PROBE_FLAGS_MASK: u64 = !(1 << 8);
 

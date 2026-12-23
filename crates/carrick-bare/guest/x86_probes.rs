@@ -201,6 +201,56 @@ mod imp {
         cx.shared.out[0].store(u64::from(cx.rounds()), Relaxed);
     }
 
+    /// Five instructions tell a program where the kernel keeps its tables, and what `CR0` says. If the CPU that the
+    /// program is shown has UMIP, each of them faults on every CPU, and nothing comes back, neither in memory nor in
+    /// a register. If it hasn't, they work, as they do on Linux there. `out[0]` says how many CPUs have it.
+    pub fn tables_places(cx: &mut Cx) {
+        const ANSWER: u64 = 0x60_0000;
+        const NOTHING: u64 = 0xaaaa_aaaa_aaaa_aaaa;
+        let page = |n: usize| CODE + (n * PAGE) as u64;
+        let space = make_space(programs::ask_umip());
+        for (n, ask) in programs::TABLE_QUESTIONS.iter().enumerate() {
+            space.map_code(page(n + 1), (ask.code)(), 1);
+        }
+        let answer = new_frame();
+        space.map(ANSWER, answer, RW);
+        // SAFETY: nothing goes back, and all the kernel's uses are atomic.
+        let answer = unsafe { A::window(answer).cast::<[AtomicU64; 2]>().as_ref() };
+
+        // The program asks its CPU itself, as a library would.
+        let mut regs = start();
+        assert_eq!(enter_user(&mut regs), Trap::Syscall { imm: 0 });
+        let has_umip = regs.rcx & 1 << 2 != 0;
+        if has_umip {
+            cx.shared.out[0].fetch_add(1, Relaxed);
+        }
+        for round in 1..=cx.rounds() {
+            for (n, ask) in programs::TABLE_QUESTIONS.iter().enumerate() {
+                answer.iter().for_each(|word| word.store(NOTHING, Relaxed));
+                let mut regs = Regs::start(user(page(n + 1)), user(SP));
+                (regs.rax, regs.rdi) = (NOTHING, ANSWER);
+                let trap = enter_user(&mut regs);
+                let got = [regs.rax, answer[0].load(Relaxed), answer[1].load(Relaxed)];
+                let name = ask.name;
+                if has_umip {
+                    assert_eq!(
+                        (trap, got),
+                        (Trap::Fault(UserFault::GeneralProtection), [NOTHING; 3]),
+                        "a program read what only the kernel may know, with {name}"
+                    );
+                } else {
+                    assert_eq!(
+                        trap,
+                        Trap::Syscall { imm: 0 },
+                        "{name} on a CPU without UMIP"
+                    );
+                    assert_ne!(got, [NOTHING; 3], "{name} says nothing");
+                }
+            }
+            cx.record_done(round);
+        }
+    }
+
     const SPACES: usize = 3;
     const PAGES: u64 = 8;
     const STORM_VA: u64 = 0x54_0000_0000;
@@ -609,6 +659,12 @@ pub fn unknown_interrupt(cx: &mut Cx) {
 pub fn unknown_interrupt_in_a_program(cx: &mut Cx) {
     #[cfg(target_arch = "x86_64")]
     imp::unknown_interrupt_in_a_program(cx);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = cx;
+}
+pub fn tables_places(cx: &mut Cx) {
+    #[cfg(target_arch = "x86_64")]
+    imp::tables_places(cx);
     #[cfg(not(target_arch = "x86_64"))]
     let _ = cx;
 }

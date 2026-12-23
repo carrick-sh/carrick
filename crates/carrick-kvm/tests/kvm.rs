@@ -752,7 +752,14 @@ fn the_guest_sees_the_pinned_cpu() {
     // All but AES and PCLMULQDQ, which not every host has, and OSXSAVE, which is off so far. The
     // bit for "there is a hypervisor" is off.
     assert_eq!(got[1][2] & !(1 << 1 | 1 << 25), 0x35f8_3201 & !(1 << 27));
-    assert_eq!(got[2], [0, 0x0010_01a9, 0, 0]);
+    // And UMIP, exactly if this host's KVM has it to show.
+    let shown = kvm_ioctls::Kvm::new()
+        .and_then(|kvm| kvm.get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES))
+        .unwrap();
+    let mut leaves = shown.as_slice().iter();
+    let leaf = leaves.find(|leaf| (leaf.function, leaf.index) == (7, 0));
+    let umip = leaf.map_or(0, |leaf| leaf.ecx) & 1 << 2;
+    assert_eq!(got[2], [0, 0x0010_01a9, umip, 0]);
     assert_eq!((got[3], got[4]), ([0; 4], [0; 4]));
     assert_eq!(got[5], [0x4000_0001, 0x4b4d_564b, 0x564b_4d56, 0x4d]);
     let flushes = m.facts.platform[0] == FLUSHES_PARKED;
