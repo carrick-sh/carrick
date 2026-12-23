@@ -8,6 +8,7 @@
 //! - One where two parts have the same address, or share a page. There Linux gives the page the rights of
 //!   the last one. The specification wants a single set of rights for each page.
 //! - More than 73 segments, which Linux runs only since some version after 6.12.
+//! - One with addresses above 47 bits, which Linux has on arm64.
 //! - A part that goes on behind the end of the file, or a program that starts in the page of a part and
 //!   not in the part itself.
 //!
@@ -109,12 +110,13 @@ fn parts<'a>(elf: &Elf<'a>) -> impl Iterator<Item = Part<'a>> + use<'a> {
     let elf = *elf;
     loaded(&elf).filter_map(move |segment| part(&elf, &segment).ok())
 }
-/// What has a place in memory. A linker may leave a segment that is empty, and then its address means
-/// nothing.
+/// What has a place in memory, or none that is allowed. A linker may leave a segment that is empty. Linux
+/// passes over it if its address is in the user half, and otherwise doesn't run the program.
 fn loaded<'a>(elf: &Elf<'a>) -> impl Iterator<Item = Segment> + use<'a> {
     let empty = |s: &Segment| s.memory_len == 0 && s.file_len == 0;
+    let harmless = move |s: &Segment| empty(s) && UserVa::new(s.address.0).is_some();
     let segments = elf.segments();
-    segments.filter(move |s| s.kind == SegmentKind::LOAD && !empty(s))
+    segments.filter(move |s| s.kind == SegmentKind::LOAD && !harmless(s))
 }
 fn part<'a>(elf: &Elf<'a>, segment: &Segment) -> Result<Part<'a>, BadProgram> {
     let Segment {

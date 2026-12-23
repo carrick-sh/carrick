@@ -107,7 +107,8 @@ fn rules(file: &[u8], ours: Machine) -> Result<Expected, BadProgram> {
     };
     let mut code = Vec::new();
     for s in segments {
-        if s.kind.0 != 1 || s.file_len == 0 && s.memory_len == 0 {
+        let empty = s.file_len == 0 && s.memory_len == 0;
+        if s.kind.0 != 1 || empty && s.address.0 < UserVa::END {
             continue;
         }
         let wide = |start: u64, len: u64| u128::from(start)..u128::from(start) + u128::from(len);
@@ -123,7 +124,9 @@ fn rules(file: &[u8], ours: Machine) -> Result<Expected, BadProgram> {
         {
             return Err(BadProgram::BadPart(s));
         }
-        if to.start < 0x1_0000 || to.end > (1 << 47) - page {
+        // It isn't enough to look at the end, because a part may be empty.
+        let user = 0x1_0000..(1 << 47) - page;
+        if !user.contains(&to.start) || to.end > user.end {
             return Err(BadProgram::OutOfReach(s));
         }
         let pages = (to.start / page) as u64..to.end.div_ceil(page) as u64;
@@ -563,6 +566,18 @@ mod linux {
             ),
             // What GNU ld writes for a segment of a linker script that got no sections.
             ("an empty part", Runs, true, with(load(RW, 0xb0, 0, 0, 0))),
+            (
+                "an empty part at the last place there is",
+                Runs,
+                true,
+                with(load(RW, 0, UserVa::END - 1, 0, 0)),
+            ),
+            (
+                "an empty part in the kernel's half",
+                Fails,
+                false,
+                with(load(RW, 0, 1 << 63, 0, 0)),
+            ),
             ("alignment 0", Runs, true, one(aligned(0), AT)),
             ("alignment 1", Runs, true, one(aligned(1), AT)),
             ("alignment 3", Runs, true, one(aligned(3), AT)),
@@ -768,7 +783,10 @@ mod linux {
                 Err(BadProgram::BadPart(s)) => {
                     u128::from(s.offset.0) + u128::from(s.file_len) > end
                 }
-                Err(BadProgram::OutOfReach(s)) => s.address.0 < 1 << 16,
+                Err(BadProgram::OutOfReach(s)) => {
+                    let more = cfg!(target_arch = "aarch64") && s.address.0 >> 48 == 0;
+                    s.address.0 < 1 << 16 || more
+                }
                 Err(BadProgram::Overlaps(_) | BadProgram::TooMany | BadProgram::BadEntry(_)) => {
                     true
                 }
