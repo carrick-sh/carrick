@@ -123,26 +123,47 @@ fn the_programs_are_built_from_their_source() {
     }
 }
 
-/// Every case of the lists. Slice 1's have records from arm64 only, because an x86-64 host with KVM runs those
-/// programs itself.
+/// Every case of the lists that has a record.
+fn recorded(
+    arch: carrick_ladder::programs::TargetArch,
+) -> impl Iterator<Item = carrick_ladder::programs::Case> {
+    use carrick_ladder::programs::{Case, LINUX, TargetArch, slice_2};
+    let first = LINUX.iter().map(|spec| Case::plain(spec.name));
+    let depends_on_the_cpu = move |case: &Case| arch == TargetArch::X86_64 && case.name == "limits";
+    let first = first.filter(move |case| !depends_on_the_cpu(case));
+    first.chain(slice_2(arch).copied())
+}
 #[test]
 fn every_record_is_for_the_program_beside_it() {
-    use carrick_ladder::{
-        native::record_of,
-        programs::{Case, LINUX, TargetArch, slice_2},
-    };
-    let first = LINUX.iter().map(|spec| Case::plain(spec.name));
-    let first = first.map(|case| (case, TargetArch::Aarch64));
-    let second = TargetArch::ALL
+    use carrick_ladder::{native::record_of, programs::TargetArch};
+    let all = TargetArch::ALL;
+    let all = all
         .into_iter()
-        .flat_map(|arch| slice_2(arch).map(move |&case| (case, arch)));
+        .flat_map(|arch| recorded(arch).map(move |case| (case, arch)));
     let mut wrong = Vec::new();
-    for (case, arch) in first.chain(second) {
+    for (case, arch) in all {
         if let Err(why) = record_of(&case, arch) {
             wrong.push(format!("{} on {}: {why:?}", case.name, arch.name()))
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+/// Linux says the same on both CPUs, but for these two. `O_LARGEFILE` has another number on each, and only arm64
+/// looks away from an address's top byte.
+#[test]
+fn both_cpus_say_the_same() {
+    use carrick_ladder::{native::record_of, programs::TargetArch};
+    let mut differ = Vec::new();
+    for case in recorded(TargetArch::X86_64) {
+        let [x86, arm] = TargetArch::ALL.map(|arch| {
+            let record = record_of(&case, arch).expect("its record");
+            (record.status, record.stdout_sha256, record.stderr_sha256)
+        });
+        if x86 != arm {
+            differ.push(case.name)
+        }
+    }
+    assert_eq!(differ, ["maps", "null"]);
 }
 
 #[test]
@@ -152,7 +173,7 @@ fn native_linux_agrees_with_the_record() {
     {
         use carrick_ladder::{
             native::{self, Linux, record_from_run, record_of, record_path},
-            programs::{Case, LINUX, TargetArch, slice_2},
+            programs::{Case, TargetArch},
         };
         use std::sync::Mutex;
 
@@ -161,9 +182,10 @@ fn native_linux_agrees_with_the_record() {
         eprintln!("native linux kernel={kernel} arch={}", arch.name());
         let linux = Linux::new(arch).expect("a container with our programs");
 
-        let first: Vec<_> = LINUX.iter().map(|spec| Case::plain(spec.name)).collect();
-        let second = slice_2(arch).copied();
-        let cases: Vec<_> = first.iter().copied().chain(second).collect();
+        let mut cases: Vec<_> = recorded(arch).collect();
+        if arch == TargetArch::X86_64 {
+            cases.push(Case::plain("limits"))
+        }
         let missing = Mutex::new(Vec::new());
         let check = |case: &Case| {
             let run = linux
@@ -179,8 +201,8 @@ fn native_linux_agrees_with_the_record() {
                 run.stderr_sha256
             );
             #[cfg(target_arch = "x86_64")]
-            if first.contains(case) {
-                return as_slice_1_expects(case, &run, &kernel);
+            if case.name == "limits" {
+                return as_its_cpu_says(&run, &kernel);
             }
             let path = record_path(case.name, arch);
             if !path.exists() {
@@ -209,65 +231,24 @@ fn native_linux_agrees_with_the_record() {
     }
 }
 
-/// x86-64 runs natively on KVM hosts, so no x86-64 record of slice 1 is committed. This has what each program does,
-/// and compares `edges` with arm64's record.
+/// `limits` asks where a program's addresses end. On x86-64 that depends on the CPU, so there is no record of it.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn as_slice_1_expects(
-    case: &carrick_ladder::programs::Case,
-    run: &carrick_ladder::native::RunDigest,
-    kernel: &str,
-) {
-    use carrick_ladder::{native::record_of, programs::TargetArch};
-
-    match case.name {
-        "hello" => {
-            assert_eq!(run.status, RecordStatus::Exited(7));
-            assert_eq!(run.stdout.as_deref(), Some("hello from carrick\n"));
-            assert_eq!(run.stderr.as_deref(), Some("hello stderr\n"));
-        }
-        "edges" => {
-            assert_eq!(run.status, RecordStatus::Exited(0));
-            assert_eq!(run.stderr_bytes, 0);
-            let arm = record_of(case, TargetArch::Aarch64).expect("load arm64 edges record");
-            let got = run.stdout.as_deref().expect("x86_64 edges utf-8 stdout");
-            let want = arm.stdout.as_deref().expect("arm64 edges utf-8 stdout");
-            eprintln!("edges stdout:\n{got}");
-            assert_eq!(got, want, "edges diverged from arm64 (kernel={kernel})");
-        }
-        "limits" => {
-            assert_eq!(run.status, RecordStatus::Exited(0));
-            assert_eq!(run.stderr_bytes, 0);
-            let got = run.stdout.as_deref().expect("x86_64 limits utf-8 stdout");
-            eprintln!("limits stdout:\n{got}");
-            let five_level = probe_five_level_paging(kernel);
-            let want = expected_x86_limits(five_level);
-            if got != want {
-                let kind = if five_level {
-                    "5-level (2^56, derived)"
-                } else {
-                    "4-level (2^47)"
-                };
-                let cpu = cpu_model_name();
-                let diff = first_diff_line(got, &want);
-                panic!("limits differed ({kind}; cpu={cpu}; kernel={kernel}): {diff}");
-            }
-        }
-        "fault" => {
-            assert_eq!(run.status, RecordStatus::Signalled(11));
-            assert_eq!(run.stdout_bytes, 0);
-            assert_eq!(run.stderr_bytes, 0);
-        }
-        "calls" => {
-            assert_eq!(run.status, RecordStatus::Exited(0));
-            assert_eq!(run.stdout_bytes, 0);
-            assert_eq!(run.stderr_bytes, 0);
-        }
-        "lines" => {
-            assert_eq!(run.status, RecordStatus::Exited(0));
-            assert_eq!(run.stdout_bytes, 4_000_000 * 23);
-            assert_eq!(run.stderr_bytes, 0);
-        }
-        other => panic!("unexpected program {other}"),
+fn as_its_cpu_says(run: &carrick_ladder::native::RunDigest, kernel: &str) {
+    assert_eq!(run.status, RecordStatus::Exited(0));
+    assert_eq!(run.stderr_bytes, 0);
+    let got = run.stdout.as_deref().expect("x86_64 limits utf-8 stdout");
+    eprintln!("limits stdout:\n{got}");
+    let five_level = probe_five_level_paging(kernel);
+    let want = expected_x86_limits(five_level);
+    if got != want {
+        let kind = if five_level {
+            "5-level (2^56, derived)"
+        } else {
+            "4-level (2^47)"
+        };
+        let cpu = cpu_model_name();
+        let diff = first_diff_line(got, &want);
+        panic!("limits differed ({kind}; cpu={cpu}; kernel={kernel}): {diff}");
     }
 }
 
@@ -368,6 +349,104 @@ fn a_program_finds_what_carrick_would_give_it() {
             .replace("environment 0\n", "environment 1\n");
         let found = run.stdout.expect("text");
         assert!(found == want, "{}", first_diff_line(&found, &want));
+    }
+}
+
+/// Waits for it, and says how long CPUs were busy for it and for all that it has waited for: getrusage(2).
+#[cfg(target_os = "linux")]
+fn busy(child: std::process::Child) -> std::time::Duration {
+    // SAFETY: zeros are a `rusage`.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    let mut status = 0;
+    // SAFETY: it writes to these two, and the child is ours. Nobody else waits for it.
+    let ended = unsafe { libc::wait4(child.id() as i32, &mut status, 0, &mut usage) };
+    assert_eq!((ended, status), (child.id() as i32, 0));
+    [usage.ru_utime, usage.ru_stime]
+        .map(|t| std::time::Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000))
+        .iter()
+        .sum()
+}
+/// `against-docker` believes it. So here it says how a program ended, how much it wrote, how long all of that took,
+/// and how long CPUs were busy for it.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn times_says_what_a_program_did() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            programs::{LINUX, TIMES, TargetArch, committed_path},
+            times::Run,
+        };
+        use std::{
+            io::{Read as _, Write as _},
+            path::Path,
+            process::{Command, Output, Stdio},
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let time = |program: &Path| {
+            let mut times = Command::new(committed_path(&TIMES, arch));
+            times.arg(program);
+            times
+        };
+        let read = |ran: Output| {
+            assert!(ran.status.success(), "{ran:?}");
+            let words = String::from_utf8(ran.stdout).expect("text");
+            Run::read(&words).unwrap_or_else(|| panic!("it says {words:?}"))
+        };
+        for (program, status, bytes) in [
+            ("hello", RecordStatus::Exited(7), 19),
+            ("fault", RecordStatus::Signalled(11), 0),
+        ] {
+            let spec = LINUX.iter().find(|spec| spec.name == program);
+            let program = committed_path(spec.expect(program), arch);
+            let run = read(time(&program).output().expect("Linux runs it"));
+            assert_eq!((run.status, run.bytes), (status, bytes), "{program:?}");
+        }
+        let nothing = time(Path::new("/no/such/program")).output();
+        let status = read(nothing.expect("Linux runs it")).status;
+        assert_eq!(status, RecordStatus::Exited(127));
+
+        // `cat` ends when we want it to. So here we know what the time can't be less than, nor more.
+        let start = Instant::now();
+        let mut cat = time(Path::new("/bin/cat"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("Linux runs it");
+        let mut to_cat = cat.stdin.take().expect("its input");
+        // So much that starting `times` takes no time beside it.
+        let all = vec![b'x'; 256 << 20];
+        // The first part is more than a pipe holds. Once it is written, `cat` runs, and has read some.
+        let (first, rest) = all.split_at(1 << 20);
+        to_cat.write_all(first).expect("it reads");
+        let runs = Instant::now();
+        to_cat.write_all(rest).expect("it reads");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "nobody waits: it makes the time long"
+        )]
+        thread::sleep(Duration::from_millis(100));
+        let least = runs.elapsed();
+        drop(to_cat);
+        let mut words = String::new();
+        let output = cat.stdout.as_mut().expect("its output");
+        output.read_to_string(&mut words).expect("text");
+        let run = Run::read(&words).unwrap_or_else(|| panic!("it says {words:?}"));
+        let busy = busy(cat);
+        let most = start.elapsed();
+        assert_eq!(run.status, RecordStatus::Exited(0));
+        assert_eq!(run.bytes, all.len() as u64);
+        assert!(
+            (least..=most).contains(&run.took),
+            "{run:?} isn't {least:?} to {most:?}"
+        );
+        assert!(
+            (busy / 2..=busy).contains(&run.cpu),
+            "{run:?}, and Linux says {busy:?} for all of `times`"
+        );
     }
 }
 

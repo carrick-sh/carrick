@@ -99,6 +99,10 @@ pub const LINUX: &[Spec] = &[
         name: "lines",
         kind: ProgramKind::Linux,
     },
+    Spec {
+        name: "touches",
+        kind: ProgramKind::Linux,
+    },
 ];
 
 pub const TOY: &[Spec] = &[
@@ -146,6 +150,10 @@ pub const TOY: &[Spec] = &[
         name: "toy_computes",
         kind: ProgramKind::Toy,
     },
+    Spec {
+        name: "toy_meets",
+        kind: ProgramKind::Toy,
+    },
 ];
 
 /// For Linux too, but what it does is for its arguments to say. So there is no record of it.
@@ -158,6 +166,8 @@ pub const ASKS: Spec = Spec {
 pub const START: Spec = linux("start");
 /// Says how real Linux ran it. A test compares that with what we mean to have, and carrick never runs it.
 pub const SURROUNDINGS: Spec = linux("surroundings");
+/// Runs another one on real Linux and says how long that took: for `against-docker`.
+pub const TIMES: Spec = linux("times");
 
 /// Slice 2, children: the programs of our own.
 pub const CHILDREN: &[Spec] = &[
@@ -239,7 +249,7 @@ const fn with_std(name: &'static str) -> Spec {
 
 /// Every committed program.
 pub fn all() -> impl Iterator<Item = &'static Spec> {
-    let others = [&ASKS, &START, &SURROUNDINGS];
+    let others = [&ASKS, &START, &SURROUNDINGS, &TIMES];
     let linux = LINUX.iter().chain(CHILDREN).chain(STD);
     linux.chain(TOY).chain(others)
 }
