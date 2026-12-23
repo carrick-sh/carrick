@@ -219,6 +219,16 @@ carrick_wire::mistakes! {
     /// Two writers copy into the same room.
     NoTurnForWriters => ["carrick-ladder two_writers_keep_their_lines_whole"
         says "two writers got in each other's way"];
+    /// A writer goes on as soon as one byte is free, and the rest of its line comes later.
+    AByteIsRoomEnough => ["carrick-ladder two_writers_keep_their_lines_whole" says "a line is torn"];
+    /// It writes only up to the end of the ring, and gives its turn back there.
+    StopsAtTheEndOfTheRing => ["carrick-ladder two_writers_keep_their_lines_whole" says "a line is torn"];
+    /// Whoever wants less room goes past a writer that waits for more.
+    NobodyWaitsBehindTheFirst => ["carrick-ladder a_page_beside_a_flood_of_lines"
+        says "the page doesn't come right after the child's turn"];
+    /// It is killed while it waits for room, and nobody else ever writes.
+    KilledWriterKeepsItsTurn => ["carrick-ladder a_writer_that_is_killed_in_its_turn"
+        says "the child never got its turn"];
     /// A write faults halfway, and nobody hears what had gone before.
     PartialCopyLost => ["carrick-ladder a_write_that_faults_halfway"
         says "the program didn't hear that its bytes are gone"];

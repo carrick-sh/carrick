@@ -188,9 +188,10 @@ pub fn short(verb: Verb, job: u32) -> Command {
 }
 
 /// What a writer writes again and again. The first writer's bytes are small numbers, and the second one's are big.
+/// Bytes in each writer's line. A stream's size is no multiple of it, so some lines go on where the ring begins.
+pub const LINE: usize = 24;
 pub fn line(first: u8) -> Vec<u8> {
-    const LINE: u8 = 32;
-    (first..first + LINE).collect()
+    (first..first + LINE as u8).collect()
 }
 pub const FIRST: u8 = 1;
 pub const SECOND: u8 = 200;
@@ -223,7 +224,7 @@ pub fn writers_to(calls: [u64; 2], times: u64, child: u64) -> Vec<u8> {
     [first, own, child, line(FIRST)].concat()
 }
 /// Behind eight steps and the child's line. The child's own code and line are shorter than that.
-pub const OWN_LINE: u64 = CODE + 8 * Step::LEN + 32;
+pub const OWN_LINE: u64 = CODE + 8 * Step::LEN + LINE as u64;
 /// What each of the two has written, in the order in which it came. And what each should have written.
 pub fn sorted(all: &[u8], times: u64, child: u64) -> [(Vec<u8>, Vec<u8>); 2] {
     [(FIRST, times), (SECOND, child)].map(|(first, times)| {
@@ -231,6 +232,12 @@ pub fn sorted(all: &[u8], times: u64, child: u64) -> [(Vec<u8>, Vec<u8>); 2] {
         let got = all.iter().copied().filter(its).collect();
         (got, line(first).repeat(times as usize))
     })
+}
+/// Nobody's bytes come in the middle of a line.
+pub fn are_whole(all: &[u8]) -> bool {
+    let lines = [FIRST, SECOND].map(line);
+    all.chunks(LINE)
+        .all(|got| lines.iter().any(|line| got == line))
 }
 /// A host that is as slow as one can be: it takes bytes only when the kernel sleeps, and no more than `most` at
 /// a time. It answers the rest at once.

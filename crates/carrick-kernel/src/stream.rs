@@ -80,9 +80,10 @@ impl<S: Sys> Stream<S> {
 /// A copy borrows the thread's space from its [`Cx`](crate::Cx), so these take the token and the
 /// thread, and never the whole of it. A file's position may be locked meanwhile.
 impl<S: Sys> Stream<S> {
-    /// Waits for room, and returns once some bytes are in the stream's own buffer. The host may
-    /// not have them yet. A stream that is closed says so before anybody looks at the bytes, so wrong ones
-    /// don't matter there. No bytes at all are allowed: they wait for room like others, and nothing is sent.
+    /// Waits for its turn and for room, and returns once some bytes are in the stream's own buffer. The host may
+    /// not have them yet. Up to [`WHOLE`] bytes go in as one, and nobody else's come in between. A stream that is
+    /// closed says so before anybody looks at the bytes, so wrong ones don't matter there. No bytes at all are
+    /// allowed: they wait for room for one, and nothing is sent.
     pub fn write<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
@@ -91,17 +92,19 @@ impl<S: Sys> Stream<S> {
         until: Until,
     ) -> Result<usize, StreamEnd> {
         let out = &self.channel.out;
-        let room = match out.wait(at, me, OutWant::Room, until)? {
-            OutGot::Room(room) => room,
-            OutGot::Broken(why) => return Err(StreamEnd::Host(why)),
-            OutGot::ToSend(..) | OutGot::Over(_) | OutGot::Taken => stop(ANOTHER),
-        };
         let before = from.left();
-        let len = before.min(index(room.len.into()));
-        // SAFETY: it's in the stream's own frames, which stay as long as the stream. Nobody has a reference
-        // to it, and until `wrote`, nobody else writes there.
-        let into = unsafe { Racy::new(seen::<S::A>(room.at.0), len) };
-        let copied = from.get(at, me, &into);
+        let room = self.turn(at, me, before, until)?;
+        let mut copied = Ok(());
+        for span in room {
+            let len = from.left().min(index(span.len.into()));
+            // SAFETY: it's in the stream's own frames, which stay as long as the stream. Nobody has a reference
+            // to it, and until `wrote`, nobody else writes there.
+            let into = unsafe { Racy::new(seen::<S::A>(span.at.0), len) };
+            copied = from.get(at, me, &into);
+            if copied.is_err() || from.left() == 0 || wrong!(StopsAtTheEndOfTheRing) {
+                break;
+            }
+        }
         if wrong!(KilledWriterKeepsTheRoom) {
             me.word().alive().map_err(Ended::Killed)?
         }
@@ -112,6 +115,33 @@ impl<S: Sys> Stream<S> {
             Err(_) if n > 0 && !wrong!(PartialCopyLost) => Ok(n),
             Err(why) => Err(why.into()),
             Ok(()) => Ok(n),
+        }
+    }
+    /// Waits until nobody else writes, and then until there is room for these bytes. Whoever gets it calls `wrote`.
+    fn turn<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        bytes: usize,
+        until: Until,
+    ) -> Result<[Span; 2], StreamEnd> {
+        let out = &self.channel.out;
+        let whole = (1..=WHOLE).contains(&bytes) && !wrong!(AByteIsRoomEnough);
+        let at_once = if whole { bytes as u64 } else { 1 };
+        let mut got = out.wait(at, me, OutWant::Turn { at_once }, until)?;
+        if let OutGot::Turn = got {
+            got = out
+                .wait(at, me, OutWant::Room { at_once }, until)
+                .inspect_err(|_| {
+                    if !wrong!(KilledWriterKeepsItsTurn) {
+                        out.with(at, |out, _| out.wrote(0))
+                    }
+                })?
+        }
+        match got {
+            OutGot::Room(room) => Ok(room),
+            OutGot::Broken(why) => Err(StreamEnd::Host(why)),
+            OutGot::Turn | OutGot::ToSend(..) | OutGot::Over(_) | OutGot::Taken => stop(ANOTHER),
         }
     }
     /// Waits for bytes. 0 is the end of the stream.
@@ -224,6 +254,9 @@ impl<S: Sys> Channel<S> {
 /// 2ⁿ frames for each stream, which is 64 KiB. A pipe of Linux holds as much: pipe(7). With one page, a program that
 /// wrote a million short lines slept about 20 times as often (#4570).
 const FRAMES: u8 = 4;
+/// Bytes of one write that lie side by side in the stream, whoever else writes. Linux promises that for as many into a
+/// pipe: `PIPE_BUF` in pipe(7). Every stream has at least so much room.
+const WHOLE: usize = PAGE;
 pub(crate) struct Outgoing<S: Sys> {
     /// A ring, as long as the run of frames that it got.
     buffer: Buffer<S>,
@@ -233,8 +266,8 @@ pub(crate) struct Outgoing<S: Sys> {
     taken: u64,
     /// How many the request asks it to take that is out.
     asked: u32,
-    /// Somebody copies into what is free.
-    copying: bool,
+    /// Some writer has its turn. It waits for room, or copies into what is free.
+    turn: bool,
     /// No program has the stream any more.
     hung_up: bool,
     /// And every byte has gone. The channel has heard of it, and waits for nothing more to send.
@@ -263,7 +296,7 @@ impl<S: Sys> Outgoing<S> {
             written: 0,
             taken: 0,
             asked: 0,
-            copying: false,
+            turn: false,
             hung_up: false,
             over: false,
             host: HostEnd::Asked,
@@ -305,13 +338,31 @@ impl<S: Sys> Outgoing<S> {
             HostEnd::Refused(why) | HostEnd::Gone(why) => Some(why),
         }
     }
+    fn free(&self) -> u64 {
+        self.size() - self.queued()
+    }
+    /// All that is free, for whoever has the turn. It goes on where the ring begins. Once the host takes no more,
+    /// nobody has the turn any longer.
+    fn room(&mut self) -> OutGot {
+        self.turn = self.error().is_none() && !wrong!(NoTurnForWriters);
+        if let Some(why) = self.error() {
+            return OutGot::Broken(why);
+        }
+        let first = self.piece(self.written, self.free());
+        let rest = Span {
+            at: self.buffer.start(),
+            len: low_half(self.free() - u64::from(first.len)),
+        };
+        OutGot::Room([first, rest])
+    }
     /// What is queued will never go anywhere, so nobody waits for it, or for its room.
     fn give_up(&mut self, host: HostEnd) {
         self.host = host;
         self.taken = self.written;
     }
+    /// The writer gives its turn back.
     fn wrote(&mut self, n: usize) {
-        self.copying = false;
+        self.turn = false;
         self.written += n as u64;
         if self.error().is_some() && !wrong!(WroteAfterBroken) {
             self.taken = self.written
@@ -354,15 +405,19 @@ impl<S: Sys> Outgoing<S> {
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum OutWant {
-    /// A writer, and nobody else is copying in.
-    Room,
+    /// A writer: nobody else has the turn. If so many bytes fit, it gets the room with it.
+    Turn { at_once: u64 },
+    /// The one that has the turn: so many bytes fit.
+    Room { at_once: u64 },
     /// The channel itself: there are bytes, and the slot is here.
     ToSend,
     /// A job: the host has the first `n` bytes, or never will.
     Taken(u64),
 }
 pub(crate) enum OutGot {
-    Room(Span),
+    /// And there is too little room.
+    Turn,
+    Room([Span; 2]),
     /// The host takes no more.
     Broken(HostError),
     ToSend(OwnedSlot, Span),
@@ -378,8 +433,9 @@ impl<S: Sys> State for Outgoing<S> {
     fn ready(&self, want: &OutWant) -> bool {
         let answered = self.host != HostEnd::Asked;
         match want {
+            OutWant::Turn { .. } => !self.turn,
             // Once the host takes no more, nothing is queued.
-            OutWant::Room => !self.copying && self.queued() < self.size(),
+            OutWant::Room { at_once } => self.free() >= *at_once,
             OutWant::ToSend => {
                 // The host takes them too quickly to show that mistake, so they are held back.
                 let bytes = self.queued() > 0 && !wrong!(ReportBeforeTheBytes);
@@ -393,13 +449,11 @@ impl<S: Sys> State for Outgoing<S> {
     }
     fn take(&mut self, want: &OutWant) -> OutGot {
         match want {
-            OutWant::Room => match self.error() {
-                Some(why) => OutGot::Broken(why),
-                None => {
-                    self.copying = !wrong!(NoTurnForWriters);
-                    OutGot::Room(self.piece(self.written, self.size() - self.queued()))
-                }
-            },
+            OutWant::Turn { at_once } if self.free() < *at_once => {
+                self.turn = !wrong!(NobodyWaitsBehindTheFirst);
+                OutGot::Turn
+            }
+            OutWant::Turn { .. } | OutWant::Room { .. } => self.room(),
             OutWant::ToSend
                 if self.queued() > 0 && !(self.hung_up && wrong!(ClosesBeforeTheBytes)) =>
             {
@@ -436,7 +490,7 @@ impl<S: Sys> Observer<Outgoing<S>> for Channel<S> {
                 Channel::start(this, at, Half::Control, slot, Request::Close { stream })
             }
             OutGot::Over(None) => {}
-            OutGot::Room(_) | OutGot::Broken(_) | OutGot::Taken => stop(ANOTHER),
+            OutGot::Turn | OutGot::Room(_) | OutGot::Broken(_) | OutGot::Taken => stop(ANOTHER),
         }
     }
 }

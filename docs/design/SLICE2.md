@@ -476,6 +476,7 @@ pub(crate) struct WriteEnd<S: Sys>(Ref<Pipe<S>>);
 
 - **Bytes leave the pipe only after they have been copied out.** So a page that has to be repaired, or a kill in the middle, loses none. It is the pattern of T6's `Outgoing` *(code)*, in both directions.
 - **Nobody holds a spinlock while bytes move.** `copying_in` and `copying_out` keep others out, and every way out clears them.
+- **A writer has its turn before it waits for room,** as in a stream (`Stream::turn`, #4623). A gate lets anyone go who finds what they want. So short writes could go past one of 4,096 bytes for ever.
 - **A pipe that nobody reads** answers EPIPE. The signal that goes with it comes with 2.7.
 - `O_NONBLOCK`, `F_GETPIPE_SZ` and `F_SETPIPE_SZ` as in pipe(7).
 

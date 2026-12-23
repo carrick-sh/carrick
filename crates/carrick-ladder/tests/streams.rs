@@ -7,9 +7,9 @@ use carrick_ladder::{
     alone::{alone, stops},
     fake_cpu::{Asked, Host, Step},
     hosted::{
-        CODE, DONE, Dice, EXITED, HERE, LEAVE, OWN_LINE, PAGE, ROOM, Slow, THERE, WAIT, boot, code,
-        in_pieces, launch, launch_as, only_one_is_at, page, refused, right, sorted, stop, took,
-        write, writers, writers_to,
+        CODE, DONE, Dice, EXITED, HERE, LEAVE, OWN_LINE, PAGE, ROOM, Slow, THERE, WAIT, are_whole,
+        boot, code, in_pieces, kill, launch, launch_as, only_one_is_at, page, refused, right,
+        sorted, stop, took, write, writers, writers_to,
     },
     toy::{Refusal, START_BESIDE, WRITE_ERROR, WRITE_LINE},
 };
@@ -230,21 +230,20 @@ fn as_long_as<const RUN: usize>() {
                 most = most.max(len)
             }
         });
-        assert_eq!(most, RUN * PAGE, "all that was in the stream");
+        let whole = RUN * PAGE / 1000 * 1000;
+        assert_eq!(most, whole, "as many lines as fit into the stream");
         assert_eq!(slow.news, [(job, News::Loaded), (job, EXITED)]);
         assert_eq!(slow.closed, [page(&code)[..1000].repeat(lines)]);
     }
     stop(host)
 }
-/// A program and its child write into one stream, and the program ends first. None of their bytes is lost, and each
-/// one's come in order. The stream closes when the second one is over. The child comes with its first line while the
-/// program copies its own.
-///
-/// It doesn't look whether a line is whole. Today one that finds too little room is torn: #4623.
+/// A program and its child write into one stream, and the program ends first. Each one's lines are whole and in
+/// order, though the host never takes a whole number of them, and the stream closes when the second one is over. The
+/// child comes with its first line while the program copies its own.
 #[test]
 fn two_writers_keep_their_lines_whole() {
     // More than the one page that a stream holds here.
-    const LINES: u64 = if cfg!(miri) { 50 } else { 400 };
+    const LINES: u64 = if cfg!(miri) { 60 } else { 400 };
     alone("two_writers_keep_their_lines_whole", || {
         let mut host = in_pieces::<{ 12 << 20 }, 1>(2);
         let mut slow = Slow::new(1000);
@@ -267,6 +266,82 @@ fn two_writers_keep_their_lines_whole() {
         for (got, wanted) in sorted(all, LINES, 2 * LINES) {
             assert!(got == wanted, "two writers got in each other's way")
         }
+        assert!(are_whole(all), "a line is torn");
+        stop(host)
+    })
+}
+/// A program writes a whole page, and its child writes short lines all the time. The stream holds one page, so the
+/// program needs all of it. It gets that before the child goes on, though the child would find room far sooner.
+#[test]
+fn a_page_beside_a_flood_of_lines() {
+    const SHORT: usize = 100;
+    const LINES: usize = 200;
+    alone("a_page_beside_a_flood_of_lines", || {
+        let mut host = in_pieces::<{ 12 << 20 }, 1>(2);
+        let times = LINES as u64 - 1;
+        let child = code(&[write(CODE, SHORT), Step::Repeat { back: 1, times }, LEAVE]);
+        let start = [START_BESIDE, CODE + 4 * Step::LEN, child.len() as u64];
+        let own = [
+            Step::Call(start),
+            Step::Load(WAIT),
+            write(CODE, PAGE),
+            LEAVE,
+        ];
+        let program = [code(&own), child.clone()].concat();
+        host.hold(WAIT);
+        launch(&mut host, 1, [0, 1, 0], &program);
+        // The child has filled the stream, and has its next turn. The program comes after it.
+        let mut slow = Slow::new(SHORT);
+        let open = slow.keep_the_open(&mut host);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, WAIT);
+        host.let_go(WAIT);
+        slow.serve(&mut host, |_, _| ());
+        slow.take(&mut host, open);
+        slow.serve(&mut host, |_, _| ());
+        let line = &page(&child)[..SHORT];
+        let before = PAGE / SHORT + 1;
+        let all = [
+            line.repeat(before),
+            page(&program),
+            line.repeat(LINES - before),
+        ]
+        .concat();
+        assert!(
+            slow.closed == [all],
+            "the page doesn't come right after the child's turn"
+        );
+        stop(host)
+    })
+}
+/// A program has its turn, and is killed while it waits for room. Its child stands behind it, and goes on.
+#[test]
+fn a_writer_that_is_killed_in_its_turn() {
+    alone("a_writer_that_is_killed_in_its_turn", || {
+        let mut host = in_pieces::<{ 12 << 20 }, 1>(2);
+        let child = code(&[Step::Load(WAIT), write(CODE, 100), LEAVE]);
+        let start = [START_BESIDE, CODE + 4 * Step::LEN, child.len() as u64];
+        let own = [
+            write(CODE, PAGE),
+            Step::Call(start),
+            write(CODE, PAGE),
+            LEAVE,
+        ];
+        let program = [code(&own), child.clone()].concat();
+        host.hold(WAIT);
+        launch(&mut host, 1, [0, 1, 0], &program);
+        let mut slow = Slow::new(PAGE);
+        let open = slow.keep_the_open(&mut host);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, WAIT);
+        host.let_go(WAIT);
+        slow.serve(&mut host, |_, _| ());
+        kill(&mut host, 1);
+        slow.serve(&mut host, |_, _| ());
+        slow.take(&mut host, open);
+        slow.serve(&mut host, |_, _| ());
+        let all = [&page(&program)[..], &page(&child)[..100]].concat();
+        assert!(slow.closed == [all], "the child never got its turn");
         stop(host)
     })
 }
