@@ -165,9 +165,6 @@ enum First {
 impl<S: Sys> Census<S> {
     /// The process of `thread` is in here from now on, and the thread will run. Whoever ends the container then
     /// finds the process here, and the thread in the process.
-    ///
-    /// Somebody may have ended the process before it had a thread, because the kernel's list has it from the start.
-    /// Nobody was there to be told, and only the first end counts. So the thread is killed here, as it joins.
     pub(crate) fn add(
         &mut self,
         at: &mut At<'_, ContainerL>,

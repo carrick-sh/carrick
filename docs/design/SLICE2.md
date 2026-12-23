@@ -198,7 +198,7 @@ impl<S: Sys> Cx<'_, S> {
 | A child that is committed, and that its family doesn't know | whoever commits. `Forked` is `#[must_use]`, and `carrick-guest-linux` has one place that does both |
 | A signal to the whole group, just before the commit | `commit` demands the look. What the types can't see: an empty look in a personality that has signals, an answer that was read before the hold or is thrown away, a look at another family, and a commit without the family's lock. A review looks for each |
 | Whose `Sole` it is | F5. `commit_space` and `reopen` compare its number with their own thread's, with `check` |
-| A process that was ended before it had a thread | F3, in `Census::add`: the kernel's list has a child before its commit. Its thread is killed as it joins |
+| A process that was ended before it had a thread | nobody can do that yet. The kernel's list has a child before its commit, but only the idle check walks it. A check in `Process::gets` stops whoever ends one from there first, such as slice 5 when memory runs out |
 | `give_way` or `breathe` with a turn that others wait for, such as 2.5's `copying_in` | whoever takes the turn. The others would wait for a program that computes |
 | `AccessError::NoMemory`: which space had none | whoever began the copy. A page of the running program ends it. A page of a space that `execve` is still making only fails the call |
 | A shared page that a CPU may still write through an old entry | F2, in `Space::duplicate`: the flush comes before the child gets the page |
@@ -258,7 +258,7 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 *Files:* `carrick-kernel/src/{fork,container,process,thread,sched,job}.rs`; `carrick-ladder/kernel/family_tests.rs` (new); `carrick-sync/src/word.rs`, for a thread that is queued though it never slept. The bodies of F0's signatures.
 
 - **A new thread can begin as a copy.** `Begin` has two ways today, the kernel's own and loading *(code)*. It gets a third, with registers and vector state. The vector state has 896 bytes on x86-64 and 544 on arm64 *(measured, `size_of`)*. As a field of `Thread` it would cost every thread that much for life. In an object of its own, which goes once the child has begun, only a fork pays.
-- **`commit` asks two questions and then can't fail:** does the caller's `look` refuse, and has the parent been killed? It runs in the caller's lock hold, so whoever kills the family sees the child, or the parent sees the kill. Then, all under `ContainerL`: the child goes into the census, its thread into its process (and is killed there if somebody has ended the process already), and the thread onto the list of those that this CPU queues when it opens its last spinlock.
+- **`commit` asks two questions and then can't fail:** does the caller's `look` refuse, and has the parent been killed? It runs in the caller's lock hold, so whoever kills the family sees the child, or the parent sees the kill. Then, all under `ContainerL`: the child goes into the census, its thread into its process, and the thread onto the list of those that this CPU queues when it opens its last spinlock.
 - **A `ForkReady` can be dropped anywhere.** So the child's thread isn't in its process before the commit, or the two would keep each other. And its stack is in the thread until that is queued. `Kernel::start` can do the same, and then it needs no way back for a stack. The idle check counts that stack too.
 - **The stack is taken last of all.** A bare `KernelStack` doesn't go back by itself, so a `?` between taking it and giving it to the thread loses it. The draft did that once, and `no_memory_for_a_launch_is_reported` found it.
 - **`sched::start` comes apart** into what prepares the stack, which `commit` can do under a lock, and what queues the thread. `Word`'s own errand does the second.
@@ -290,6 +290,7 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 | `a_child_killed_before_its_first_step` | `ChildSkipsTheLook` |
 | `a_container_ends_as_a_process_forks`, with more members than one portion. Somebody ends it, or its first process leaves | `JoinsWhileEnding`, `EndsOnePortion` |
 | `a_container_ends_with_its_first_process`, and is empty once the others have left | `ContainerOutlivesItsFirst`, `EmptyWithTheFirst` |
+| `a_container_ends_for_one_reason`, on the fake CPU: two end it at once, and one overtakes the other between two portions | `EachEndHasItsReason` |
 | `the_job_ends_with_its_last_process` | `JobWaitsForTheFirst` |
 | `who_gives_way_goes_last` | `ProgramKeepsItsCpu` |
 | `a_long_loop_breathes`: it's killed by a thread that needs its CPU | `LongLoopKeepsItsCpu`, `LongLoopKeepsErrands`, `LongLoopIsDeaf` |
