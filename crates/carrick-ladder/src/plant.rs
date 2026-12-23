@@ -1079,3 +1079,28 @@ pub fn left_to_nobody(all: &[Planted], steps: &str) -> Option<String> {
     (needs_it && !steps.any(|step| step == STEP))
         .then(|| format!("checks.yml has no step `{STEP}`, so nobody tries what shows only there"))
 }
+
+/// A line for each test that has to notice a mistake, with all that its crate's list says about the two. The lines
+/// are sorted, so two trees with the same mistakes give the same text, wherever each has its lists.
+pub fn listed(all: &[Planted]) -> String {
+    let mut lines = Vec::new();
+    for &Planted {
+        name,
+        tests,
+        only_on,
+    } in all
+    {
+        let only = only_on.map_or(String::new(), |only| format!(" (only on {only})"));
+        lines.extend(
+            tests
+                .iter()
+                .map(|Witness { test, says }| format!("{name}{only}: {test} says {says:?}\n")),
+        );
+        // The runner calls that an error, and nobody shall think that it isn't there.
+        if tests.is_empty() {
+            lines.push(format!("{name}{only}: no test\n"))
+        }
+    }
+    lines.sort();
+    lines.concat()
+}

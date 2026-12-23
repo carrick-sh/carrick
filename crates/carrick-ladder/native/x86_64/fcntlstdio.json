@@ -1,0 +1,16 @@
+{
+  "program": "fcntlstdio",
+  "arch": "x86_64",
+  "program_sha256": "0308d55640c0a29b25c5272785db6dd26bab401f1270b804add31216293bb768",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 266,
+  "stdout_sha256": "243163b3a858242e1e078a562a11c158683e1de3930ab34baf0b87794f2e6bbc",
+  "stdout": "getfl_fd0_ok=true\nsetfl_nonblock_fd0_ok=true\ngetfd_fd0_ok=true\nsetfd_fd0_ok=true\ngetfl_fd1_ok=true\nsetfl_nonblock_fd1_ok=true\ngetfd_fd1_ok=true\nsetfd_fd1_ok=true\ngetfl_fd2_ok=true\nsetfl_nonblock_fd2_ok=true\ngetfd_fd2_ok=true\nsetfd_fd2_ok=true\nsetfl_badfd_ebadf=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

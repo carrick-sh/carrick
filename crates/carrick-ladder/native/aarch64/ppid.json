@@ -1,0 +1,16 @@
+{
+  "program": "ppid",
+  "arch": "aarch64",
+  "program_sha256": "d9fa385ff8d4af4a0597fd076772ae3a75e541a81b95a554232fa73790b9f75a",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 48,
+  "stdout_sha256": "663a546ef7100254706a004107165915fd2c81015005dcdb57959b5e6d56640c",
+  "stdout": "ppid read_ok=true child_ppid_eq_parent_pid=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

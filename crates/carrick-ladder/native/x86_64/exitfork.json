@@ -1,0 +1,16 @@
+{
+  "program": "exitfork",
+  "arch": "x86_64",
+  "program_sha256": "af4122d23b10db808ce94022e6fa5a9c4651d2dcf6fda02fa178b1a98ff273e3",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 38,
+  "stdout_sha256": "d5d2a29d2a695a2bbec91004e01e2d5cdc34cca0a2d77a1b2544be68cf41c705",
+  "stdout": "forks: 2000\nthe last wait answers -10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

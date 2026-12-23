@@ -1,0 +1,16 @@
+{
+  "program": "bigread",
+  "arch": "x86_64",
+  "program_sha256": "36090e0382f78993ec4e63ad15b4fa416c85b3c471b5162e9d6afee9b2e18e7a",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 81,
+  "stdout_sha256": "f5ae9f34e3e52b490b2c1e26b20eef05db2ff5dd0d40bb4870a9da7209518456",
+  "stdout": "runtime_survived_huge_read=true\nchild_not_killed=true\nchild_handled_cleanly=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
