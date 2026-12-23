@@ -197,6 +197,7 @@ impl<S: Sys> Cx<'_, S> {
 | A signal to the whole group, just before the commit | the same place, in the same hold, in the personality's own state |
 | `AccessError::NoMemory`: which space had none | whoever began the copy. A page of the running program ends it. A page of a space that `execve` is still making only fails the call |
 | A shared page that a CPU may still write through an old entry | F2, in `Space::duplicate`: the flush comes before the child gets the page |
+| A page that is given back before every CPU has flushed | F2, and there the types can say it. Today `take_out` swaps a slot and then hands the old page to the `Shootdown` itself *(code)*. If one function does both, and is the only way to change a slot, nobody can drop the old page early |
 | A shared page that two threads repair | F2, in `Space::resolve`: it holds the layout lock alone (section 4, item 1). The signature stays |
 
 *Checked by* a draft of F3's and F5's bodies, which isn't in the tree. A signature over a `todo!` compiles even if nobody could ever write its body: one of F0's own had to return a `Killed`, which only `carrick-sync` can make. With the draft, everything below still builds. Every launch in it goes through a container, and is queued as the last spinlock opens, and the 30 tests of `fake_kernel` and `jobs` pass. No fork has run, because `Space::duplicate` is F2's.
