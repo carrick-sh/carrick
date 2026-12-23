@@ -6,9 +6,28 @@ carrick_wire::mistakes! {
     /// A CPU that has an alarm keeps it, whatever it is told.
     TheOldAlarmStays => ["carrick-ladder an_alarm_comes_in_time_and_once"
         says "the old alarm came"];
+    /// A thread that another CPU runs next still has the last one's data.
+    AThreadKeepsItsCpu => ["carrick-ladder two_cpus_switch_threads"
+        says "a thread has another CPU than the one that switched to it"];
+    /// A stack that is prepared again goes on with whoever was there before.
+    TheOldLifeGoesOn => ["carrick-ladder a_stack_lives_twice"
+        says "somebody came back from the dead"];
+    /// A machine is over at the first halt, whatever the other CPUs still do.
+    TheFirstHaltEndsIt => ["carrick-ladder a_crash_after_a_halt_counts" says "passes, and should stop"];
+    /// What a CPU was told before it began is wiped out when it begins. That takes a quick waker, so the mistake
+    /// waits there until one has come.
+    AnEarlyWakeIsLost => ["carrick-ladder a_crash_after_a_halt_counts" says "passes, and should stop"];
+    /// One CPU says that all is well, and nobody looks at what the others said.
+    OneDoneIsEnough => ["carrick-ladder whatever_isnt_done_is_the_result"
+        says "one CPU hid what another said"];
+    /// A program never finds what the last one left in the CPU's registers.
+    EveryProgramStartsClean => ["carrick-ladder a_register_stays_until_the_kernel_loads_another"
+        says "is gone by itself"];
     /// A flush for this CPU only.
-    FlushForgetsTheOthers => ["carrick-ladder a_stale_translation_is_used_until_the_flush"
-        says "CPU 1 still has the old page"];
+    FlushForgetsTheOthers => [
+        "carrick-ladder a_stale_translation_is_used_until_the_flush"
+            says "CPU 1 still has the old page",
+        "carrick-ladder rows::a_mapping_takes_anothers_place" says "a page of before"];
     /// What a CPU finds after a flush is what is there when somebody has waited for it. So a flush that begins
     /// before the entries change looks right.
     AFlushLooksWhenItIsOver => ["carrick-ladder a_flush_is_for_what_changed_before_it"
@@ -16,6 +35,9 @@ carrick_wire::mistakes! {
     /// Of two flushes that overlap, whichever ends last says what a CPU finds.
     AnOldFlushBringsItBack => ["carrick-ladder a_flush_is_for_what_changed_before_it"
         says "an old flush brought back an old page"];
+    /// A flush that ends after a new page was published, and began before, says that nothing is there.
+    AFlushTakesAwayANewPage => ["carrick-ladder a_flush_that_began_earlier_leaves_a_new_page"
+        says "a page has gone that is there for everybody"];
     /// A CPU looks at an entry only when a program uses the page.
     NobodyLooksAhead => ["carrick-ladder a_cpu_may_look_before_a_page_is_used"
         says "didn't look before it used the page"];
@@ -46,6 +68,10 @@ carrick_wire::mistakes! {
         says "ran what may not run"];
     ACopyJumpsOverAHole => ["carrick-ladder a_copy_stops_at_a_hole"
         says "went on behind the hole"];
+    /// A CPU that copies all bytes of a page at once. A test that takes four of them for one number passes then,
+    /// and fails on an Apple M4.
+    ACopyIsOnePiece => ["carrick-ladder a_copy_may_have_parts_of_two_pages"
+        says "each copy had one page"];
     /// `queue` looks for the thread's CPU after it has let the thread run.
     QueueLooksAtAGoneSeat => ["carrick-ladder a_seat_may_go_before_queue_returns"
         says "there is no CPU 4294967295"];

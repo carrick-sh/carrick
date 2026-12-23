@@ -66,6 +66,8 @@ scenarios! {
     thread_timer_moves_cpu = thread_timer_moves_cpu(), Some(3);
     any_after_a_requeue = any_after_a_requeue(false), Some(3);
     any_after_a_requeue_reversed = any_after_a_requeue(true), Some(3);
+    any_killed = any_killed(), None;
+    requeue_to_the_same_word = requeue_to_the_same_word(), Some(2);
     idle_check = idle_check(), None;
     thread_joins_behind_a_dead_head = thread_joins_behind_a_dead_head(), Some(4);
     old_result_of_a_watch_that_never_joined = old_result_of_a_watch_that_never_joined(), None;
@@ -520,6 +522,17 @@ fn requeue_same_gate<const ONE: bool>() {
     assert_eq!(woken, join(t), "I9: the wake counts don't add up");
     join(c);
 }
+/// A program may move a word's waiters to that same word, and name more of them than there are. Each moves once.
+fn requeue_to_the_same_word<const ONE: bool>() {
+    let (w, f) = (World::<ONE>::new(), gate(Bucket::default()));
+    let t = [0, 1].map(|i| go!([w, f] f.wait(&mut top(), &w.me(i), 1, FOREVER).unwrap()));
+    until_parked(1);
+    until_parked(2);
+    let moved = requeue(&f, 1, &f, 1, 9);
+    assert_eq!(moved, 2, "I9: a waiter was moved more than once");
+    f.with(&mut top(), |b, _| b.open = true);
+    let _ = t.map(join);
+}
 /// Two sources, each with one token, and a thread that takes one at a time from either.
 fn any<const ONE: bool>() {
     let w = World::<ONE>::new();
@@ -551,6 +564,18 @@ fn any_kill<const ONE: bool>() {
     let got = join(t);
     join(c);
     assert_eq!(got + left(&a), 1, "I4: a token was lost or made up");
+}
+/// Nothing comes, and there is no deadline. So only the kill can end it.
+fn any_killed<const ONE: bool>() {
+    let (w, never) = (World::<ONE>::new(), gate(Event(None)));
+    let t = go!([w, never] {
+        let me = w.me(0);
+        let x = pin!(Watch::new(&**never, &me, ()));
+        let r = wait_any(&mut top(), &me, &[x.as_ref()], FOREVER);
+        assert!(matches!(r, Err(Ended::Killed(_))));
+    });
+    w.kill(0);
+    join(t);
 }
 /// `ppoll` with a ready descriptor and a signal already pending returns the descriptor.
 fn any_ready_and_signalled<const ONE: bool>() {
@@ -762,13 +787,24 @@ impl State for Peeks {
     }
     fn take(&mut self, _: &&'static str) {}
 }
-/// Asks about a thread once it sleeps, and nobody else runs.
+/// Asks about a thread once it sleeps, and nobody else runs. It has waited before, and nobody may look at that
+/// place any more. Of those where it waits now, the check looks at the peek before the tokens.
 fn idle_check<const ONE: bool>() {
     let (w, flag) = (World::<ONE>::new(), Arc::new(Plain::new(0)));
     let (peek, tokens) = (gate(Peeks(flag.clone())), gate(Tokens::<false>(0)));
+    // It joins the first gate. Then the second has something for it, so it never sleeps.
+    let (me, there) = (w.me(0), gate(Event(Some(1))));
+    let (old, now) = (
+        pin!(Watch::new(&**tokens, &me, 3)),
+        pin!(Watch::new(&**there, &me, ())),
+    );
+    assert_eq!(
+        wait_any(&mut top(), &me, &[old.as_ref(), now.as_ref()], FOREVER).unwrap(),
+        1
+    );
     let t = go!([w, peek, tokens] {
         let me = w.me(0);
-        let (x, y) = (pin!(Watch::new(&**peek, &me, "at it")), pin!(Watch::new(&**tokens, &me, 2)));
+        let (x, y) = (pin!(Watch::new(&**tokens, &me, 2)), pin!(Watch::new(&**peek, &me, "at it")));
         let _ = wait_any(&mut top(), &me, &[x.as_ref(), y.as_ref()], SOON);
     });
     while !did_anyone("parks") {
@@ -783,11 +819,16 @@ fn idle_check<const ONE: bool>() {
         let waits = unsafe { w.word[0].check(&mut top().lend(), &mut out) };
         (waits, out)
     };
-    let text = "the clock (Ticks(5)), or tokens (2), or a peek (\"at it\")";
-    assert_eq!(check(), (Waits::Rightly, text.into()));
+    let says = |waits, text: &str| {
+        let (is, said) = check();
+        assert_eq!(said, text, "it doesn't say what the thread waits for");
+        assert_eq!(is, waits, "nobody saw that a wake was lost");
+    };
+    let text = "the clock (Ticks(5)), or a peek (\"at it\"), or tokens (2)";
+    says(Waits::Rightly, text);
     flag.store(1, SeqCst);
-    let text = "the clock (Ticks(5)), or tokens (2), or a peek (\"at it\"), which is there";
-    assert_eq!(check(), (Waits::Overlooked, text.into()));
+    let text = "the clock (Ticks(5)), or a peek (\"at it\"), which is there, or tokens (2)";
+    says(Waits::Overlooked, text);
     flag.store(0, SeqCst);
     // SAFETY: as above.
     let other = unsafe { w.word[1].check(&mut top().lend(), &mut std::string::String::new()) };
