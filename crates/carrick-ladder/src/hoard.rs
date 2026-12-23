@@ -14,7 +14,7 @@ pub struct Hoard<S: Sys> {
 /// How many sizes a piece of the heap can have.
 pub const SIZES: usize = 7;
 /// More pieces than a launch needs of any size.
-pub const ENOUGH: usize = 8;
+pub const ENOUGH: usize = 16;
 impl<S: Sys> Hoard<S> {
     /// Of a machine that has so many bytes.
     pub fn new(at: &mut At<'_, Top>, ram: u64) -> Hoard<S> {
@@ -27,7 +27,7 @@ impl<S: Sys> Hoard<S> {
         all.frames.reserve(at, frames).expect("room for the frames");
         all.stacks.reserve(at, 64).expect("room for the stacks");
         for pieces in &mut all.pieces {
-            pieces.reserve(at, 1_024).expect("room for the pieces")
+            pieces.reserve(at, 8_192).expect("room for the pieces")
         }
         all
     }

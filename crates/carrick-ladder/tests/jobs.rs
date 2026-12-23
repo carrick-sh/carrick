@@ -1070,17 +1070,26 @@ fn no_memory_for_a_launch_is_reported() {
         while !note(launch_with(frames, 0, 0, ENOUGH)) {
             frames += 1
         }
-        // Pieces of the heap, of any size. One that is missing isn't missed if there is a frame to cut. The streams
-        // and the space take three.
-        for frames in 0..=3 {
+        // Pieces of the heap, of any size. One that is missing isn't missed if there is a frame to cut. So this goes
+        // through all of them once for each frame that the launch takes on the way.
+        let mut frames = 0;
+        let all = loop {
+            let (got, ran) = launch_with(frames, 1, 0, ENOUGH);
             for size in 0..SIZES {
                 for few in 0..ENOUGH {
-                    note(launch_with(frames, 1, size, few));
+                    let with_few = launch_with(frames, 1, size, few);
+                    note(with_few);
+                    // As far as with enough of them.
+                    if with_few == (got, ran) {
+                        break;
+                    }
                 }
             }
-        }
-        let (all, ran) = launch_with(frames, 1, 0, ENOUGH);
-        assert!(ran);
+            if ran {
+                break got;
+            }
+            frames += 1
+        };
         let each = (0..all).collect();
         assert_eq!(places, each, "how much it had got each time that it failed");
         stop(host)
