@@ -58,6 +58,7 @@ fn on(cpus: u32, ram: u64, rounds: u32, test: impl Fn(&mut Cx) + Sync) {
     });
     // Miri looks at the order of things, not at luck, and takes up to a minute or two for one round.
     let rounds = if cfg!(miri) { rounds.min(3) } else { rounds };
+    let ram = if cfg!(miri) { ram.min(SMALL) } else { ram };
     SHARED.rounds.store(rounds, Relaxed);
     let setup = Setup {
         cpus,
