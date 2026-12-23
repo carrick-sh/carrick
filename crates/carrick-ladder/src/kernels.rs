@@ -15,6 +15,7 @@ pub const ROWS: &[TestSpec] = &[
     in_all("a_launch_without_memory"),
     in_all("a_process_ends_in_order"),
     fatal("a_panic_is_recorded"),
+    fatal("a_panic_before_the_kernel_exists_is_recorded"),
     in_all("nothing_is_left_after_a_program"),
     in_all("an_idle_cpu_keeps_no_space"),
     in_all("a_wait_ends_in_time_on_an_idle_cpu"),

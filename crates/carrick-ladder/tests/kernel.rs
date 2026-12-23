@@ -176,3 +176,11 @@ fn a_panic_is_recorded() {
     );
     assert_eq!(crash.thread, 4, "{crash:?}");
 }
+/// The panic handler needs nothing but the boot record.
+#[test]
+fn a_panic_before_the_kernel_exists_is_recorded() {
+    let name = "a_panic_before_the_kernel_exists_is_recorded";
+    let crash = machine::stops(&KERNEL, name, 2);
+    assert!(crash.why.contains("nothing is here yet"), "{crash:?}");
+    assert_eq!((crash.cpu.0, crash.thread), (0, 0), "{crash:?}");
+}
