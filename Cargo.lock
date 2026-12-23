@@ -189,9 +189,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "carrick-model"
+version = "0.0.0"
+dependencies = [
+ "loom",
+]
+
+[[package]]
 name = "carrick-sync"
 version = "0.0.0"
 dependencies = [
+ "carrick-model",
  "carrick-wire",
  "loom",
 ]
@@ -199,6 +207,10 @@ dependencies = [
 [[package]]
 name = "carrick-wire"
 version = "0.0.0"
+dependencies = [
+ "carrick-model",
+ "loom",
+]
 
 [[package]]
 name = "cfg-if"

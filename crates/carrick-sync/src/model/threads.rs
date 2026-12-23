@@ -1,6 +1,7 @@
 //! Threads that wait. The first 25 come from the prototype (#4403).
 use super::{platform::*, scenarios, stops};
-use crate::{story::did, *};
+use crate::*;
+use carrick_model::did;
 use loom::sync::atomic::AtomicU32;
 use std::{
     pin::pin,
@@ -764,11 +765,11 @@ fn idle_check<const ONE: bool>() {
     join(t);
 }
 fn did_anyone(what: &str) -> bool {
-    story::story().iter().any(|(_, did)| *did == what)
+    carrick_model::story().iter().any(|(_, did)| *did == what)
 }
 fn until_parked(n: usize) {
     let me = std::format!("ThreadId({n})");
-    while !story::story()
+    while !carrick_model::story()
         .iter()
         .any(|(who, did)| *did == "parks" && *who == me)
     {
