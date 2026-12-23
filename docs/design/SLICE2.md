@@ -183,7 +183,7 @@ impl<S: Sys> Cx<'_, S> {
 | `ForkReady::process` | gone. `commit` returns the process | Nobody can make a child known that may never run |
 | only the child's process | its thread too | A signal is posted to a thread. Without it, a signal between the commit and the child's first step would wait for ever |
 | `commit(.., parent)` | `ForkReady` knows the parent | So nobody can pass another thread |
-| any alert refuses the commit | only a kill does, or the personality's own `look`, which `commit` asks for and runs first | The core doesn't know what an alert means. A caller that forgets the look, or looks too late, doesn't build. D4.6 wants a refusal only for the whole group's signals, and with any alert a busy program might never fork |
+| any alert refuses the commit | only a kill does, or the personality's own `look`, which `commit` asks for and runs first | The core doesn't know what an alert means. A caller that leaves the look out doesn't build, nor does one that only looks after the commit. An empty look, with the real one behind it, still builds. D4.6 wants a refusal only for the whole group's signals, and with any alert a busy program might never fork |
 | `NotNow::ContainerIsEnding` | gone | `Container::end` kills everybody in one hold. So a fork either finds its parent killed, or its child is in there and dies too |
 | `Container::end(.., how: How)` | `why: Kill` | As for `Process::end`: only a program itself can say that it has exited |
 | `Map::take_out` | gone | `Map::take` landed with 1.1e and is the same |
@@ -195,7 +195,7 @@ impl<S: Sys> Cx<'_, S> {
 | | Who |
 |---|---|
 | A child that is committed, and that its family doesn't know | whoever commits. `Forked` is `#[must_use]`, and `carrick-guest-linux` has one place that does both |
-| A signal to the whole group, just before the commit | `commit` demands the look. What the types can't see is an empty look, `\|_\| Ok(())`, in a personality that has signals, and a commit without the family's lock. A review looks for both |
+| A signal to the whole group, just before the commit | `commit` demands the look. What the types can't see: an empty look in a personality that has signals, an answer that was read before the hold or is thrown away, a look at another family, and a commit without the family's lock. A review looks for each |
 | Whose `Sole` it is | F5. `commit_space` and `reopen` compare its number with their own thread's, with `check` |
 | A process that was ended before it had a thread | F3, in `Census::add`: the kernel's list has a child before its commit. Its thread is killed as it joins |
 | `give_way` or `breathe` with a turn that others wait for, such as 2.5's `copying_in` | whoever takes the turn. The others would wait for a program that computes |
@@ -277,7 +277,7 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 - **The order of a last thread's exit:** if this is the first process, end the container, so that nobody can start anything new; then as today, up to `Closed`; then leave the census. `Members::end` can't end the container itself, because it holds `MembersL`.
 - **`Stop` closes one door, and each container has its own.** `end_all` walks the containers and not the processes, because a child without its commit is in the pool and in no container. So a fork may still get a thread's number after the stop, and only a launch is refused there. Whoever forks then is in a container that is about to end, and hears of it as of any other end.
 - **The end of a container kills all its members in one hold of the kernel's lock.** `hurry` walks the run queue for each thread *(code)*, so 2,000 members would walk it 2,000 times. Mark them all, then walk it once.
-- **A condition for F3 (the director, 2026-12-23): measure that hold.** With 2,000 members, on real hardware, as the longest time that another CPU waits for the lock. If that is too long, the end first marks the container, and the members go in portions, each in a hold of its own. A fork can then find its parent alive in a marked container. So `commit` has to look at the mark too: it ends the parent there and then, and its look for a kill finds that. The signature stays.
+- **A condition for F3 (the director, 2026-12-23): measure that hold.** With 2,000 members, on real hardware, as the longest time that another CPU waits for the lock. If that is too long, the end first marks the container, and the members go in portions, each in a hold of its own. A fork can then find its parent alive in a marked container. So `commit` has to look at the mark too: it ends the parent there and then, and its look for a kill finds that. `commit`'s signature stays. `Container::end` may be called under `FamilyL`, and the one kernel lock opens only with the outermost hold, so for such a caller portions would still be one long hold. There `end` only marks, and the members go once that hold is over.
 - **A launch makes a container, but that is no law.** A personality that makes an empty process and adds a thread to it (`DESIGN.md` 4.7) will want one in its maker's container. No launch needs that, and nothing in this slice does, so there is no function for it yet.
 - **`give_way`** is there: 1.3c gave threads a third way to leave a CPU *(code)*. `Cx::give_way` only has to show it to a personality. `Cx::breathe` becomes a drain point, `give_way` and a look for a kill.
 
@@ -318,7 +318,7 @@ enum Got { Child(Pid, WaitStatus), Nobody }                // `Nobody` is ECHILD
 ```
 
 - **All memory is taken before the commit:** the child's place in its parent's map, its place among the numbers, and its descriptors. So the exit never allocates.
-- **The order of a fork:** make everything; `FamilyL`; `commit`, which runs the look for a signal to the whole group before anything else; link; open the lock. The child runs from then on. There are no signals yet, so F4's look is `|_| Ok(())`, with a `// 2.7` beside it.
+- **The order of a fork:** make everything; `FamilyL`; `commit`, which runs the look for a signal to the whole group before anything else; link; open the lock. The child runs from then on. There are no signals yet, so F4's look is `|_| Ok::<_, Killed>(())`, with a `// 2.7` beside it. Without the type, it doesn't build where the result goes through `?`.
 - **The first process makes itself known,** in `load`, because `admit` has neither the process nor the thread yet.
 - **The order of an exit:** let go of the files and run what that leaves behind; then `FamilyL`; then the status goes into the parent's gate, which grants its wait. `LastOut` and `drain_here` allow that already *(code)*.
 - **A number is free again only after the wait that took it has returned under `FamilyL`.** The grant itself holds the later `ObjectL`, so it can't do that.

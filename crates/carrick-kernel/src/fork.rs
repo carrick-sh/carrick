@@ -58,7 +58,7 @@ impl<S: Sys> ForkReady<'_, S> {
     ///
     /// `look` runs first, and may refuse. Is there news for the whole family that this child would miss, because it
     /// was told before the child was there? The core can't know, so it asks. Whoever has no such news passes
-    /// `|_| Ok(())`.
+    /// `|_| Ok::<_, Killed>(())`.
     ///
     /// Otherwise it only fails if the parent has been killed. Either way there never was a child. A container that
     /// ends has killed everybody in it in one hold, so the look at the parent finds that too.
