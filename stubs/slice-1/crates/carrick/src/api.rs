@@ -30,6 +30,11 @@ impl Machine {
     pub fn run(&self, what: impl Into<LaunchSpec>) -> Result<Running, Error> {
         todo!()
     }
+    /// How often this host refused to run the guest, and was asked again. Not 0: the host is having trouble,
+    /// and the programs only lost time.
+    pub fn entry_refusals(&self) -> u64 {
+        todo!()
+    }
     /// Programs may go on for `grace`, and then they are killed. Returns once every thread has been
     /// joined.
     pub fn shutdown(self, grace: Duration) -> Result<(), ShutdownError> {

@@ -51,6 +51,9 @@ pub trait Backend: Sized + Send + Sync + 'static {
     /// # Panics
     /// Panics before touching anything if `cpu` is not a CPU of this machine.
     fn kick(&self, cpu: CpuId);
+    /// How often the host refused to enter the guest, and the adapter entered again (#4436). No guest
+    /// instruction had run, so nothing was lost. 0 on a healthy host.
+    fn entry_refusals(&self) -> u64;
 }
 
 /// One CPU. It is made, run and dropped on one thread.
