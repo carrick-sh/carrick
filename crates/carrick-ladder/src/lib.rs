@@ -445,11 +445,11 @@ pub mod must_not_compile {
 
     /// Each of these takes a lock that comes before `HeapL`. To end a process:
     /// ```compile_fail,E0080
-    /// use carrick_kernel::Process;
+    /// use carrick_kernel::{Kill, Process};
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
     /// fn f(at: &mut At<HeapL>, process: &Process<Fake>) {
-    ///     process.end(at, carrick_wire::How::Killed)
+    ///     process.end(at, Kill::Asked)
     /// }
     /// let _: fn(&mut At<HeapL>, &_) = f;
     /// ```
@@ -474,11 +474,11 @@ pub mod must_not_compile {
     /// ```
     /// Before `HeapL`, or at a drain point:
     /// ```
-    /// use carrick_kernel::{Loan, Process};
+    /// use carrick_kernel::{Kill, Loan, Process};
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
     /// fn f(at: &mut At<SignalsL>, process: &Process<Fake>, loan: Loan<Fake>) {
-    ///     process.end(at, carrick_wire::How::Killed);
+    ///     process.end(at, Kill::Asked);
     ///     loan.release(at);
     ///     Fake::clock().tick(at, Ticks(1));
     /// }

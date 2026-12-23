@@ -1,9 +1,9 @@
 //! The tests of `kernel/memory.rs` about Linux programs: how one gets into its space, and what it finds there.
 //! They need no kernel, so each CPU runs its program itself.
 use crate::{
+    cx::Cx,
     memory_tests::{free_frames, out},
     space_tests::{Active, Space, get, put},
-    start::Cx,
 };
 use carrick_arch::{Access, Arch, PAGE, Rights, Trap, UserFault, UserRegs, UserVa, VaRange};
 use carrick_elf::*;
@@ -16,6 +16,20 @@ use core::{
     ffi::CStr,
     sync::atomic::Ordering::{Relaxed, SeqCst},
 };
+
+/// False if `test` isn't in this file.
+pub fn row(cx: &mut Cx, test: &str) -> bool {
+    match test {
+        "a_segment_that_starts_inside_a_page" => a_segment_that_starts_inside_a_page(cx),
+        "a_stack_ends_at_a_hole" => a_stack_ends_at_a_hole(cx),
+        "a_program_too_big_for_memory_is_not_started" => {
+            a_program_too_big_for_memory_is_not_started(cx)
+        }
+        "a_file_that_is_no_program_is_refused" => a_file_that_is_no_program_is_refused(cx),
+        _ => return false,
+    }
+    true
+}
 
 type Regs = <Cpu as Arch>::Regs;
 const X86: &[u8] = include_bytes!("../programs/hello.x86_64");
@@ -199,7 +213,7 @@ fn run(cx: &mut Cx, space: &Space, start: Start, says: [&[u8]; 2]) {
 
 /// Both of our `hello`s have their code in the middle of a page. What the file has comes there and nowhere
 /// else, and the program runs.
-pub fn a_segment_that_starts_inside_a_page(cx: &mut Cx) {
+fn a_segment_that_starts_inside_a_page(cx: &mut Cx) {
     let hello = Program::parse(HELLO, Regs::MACHINE).expect("it runs");
     let inside = |at: UserVa| !at.get().is_multiple_of(PAGE as u64);
     assert!(hello.parts().any(|part| inside(part.at)));
@@ -296,7 +310,7 @@ const PUSHES: &[u8] = b"\xe0\x0f\x1f\xf8\xff\xff\xff\x17"; // str x0, [sp, -16]!
 
 /// The stack never meets a part, wherever the program has them, and one that grows too long stops the program.
 /// It's as high as it can be. The code itself may be in the last page.
-pub fn a_stack_ends_at_a_hole(cx: &mut Cx) {
+fn a_stack_ends_at_a_hole(cx: &mut Cx) {
     // What is below `sp` and what is there, and the hole.
     const NEEDS: u64 = 32 + 1 + 1;
     let page = |n: u64| UserVa::END - n * PAGE as u64;
@@ -355,7 +369,7 @@ pub fn a_stack_ends_at_a_hole(cx: &mut Cx) {
 }
 
 /// Wherever the memory runs out, the answer is the same, and everything comes back.
-pub fn a_program_too_big_for_memory_is_not_started(cx: &mut Cx) {
+fn a_program_too_big_for_memory_is_not_started(cx: &mut Cx) {
     for _ in 0..cx.rounds() {
         if cx.cpu.0 == 0 {
             run_out(cx)
@@ -415,7 +429,7 @@ fn run_out(cx: &mut Cx) {
 
 /// What isn't a program for this CPU is an answer. If parts of it share a page, that is another one, because
 /// Linux may run it.
-pub fn a_file_that_is_no_program_is_refused(cx: &mut Cx) {
+fn a_file_that_is_no_program_is_refused(cx: &mut Cx) {
     let beside_itself = Made::new(CODE_AT, PUSHES, &[memory(CODE_AT, 1)]);
     for _ in 0..cx.rounds() {
         for (file, why) in [

@@ -3,6 +3,8 @@
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(target_os = "none")]
+mod cx;
+#[cfg(target_os = "none")]
 mod load_tests;
 #[cfg(target_os = "none")]
 mod memory_tests;

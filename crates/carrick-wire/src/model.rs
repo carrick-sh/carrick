@@ -12,7 +12,7 @@
 //! - `impl Shared for AtomicU32` in `ring.rs`, because loom has numbers of its own. `tests/slots.rs` runs
 //!   that one on real CPUs. But x86-64 orders every load, so there nobody notices one that forgets to.
 extern crate std;
-use crate::{BadSlot, Ends, Shared, wrong};
+use crate::{BadSlot, Ends, Shared};
 use loom::{
     sync::{
         Arc, Condvar, Mutex,
@@ -151,13 +151,8 @@ fn a_request_is_whole() {
 }
 /// Writes the answer into the slot, and says so.
 fn answer(slot: &AtomicU32, replies: &Ring, what: u32) {
-    if wrong!(AnswerAfterPush) {
-        replies.push(1);
-        slot.store(what, Relaxed)
-    } else {
-        slot.store(what, Relaxed);
-        replies.push(1);
-    }
+    slot.store(what, Relaxed);
+    replies.push(1);
 }
 fn a_reply_is_whole() {
     let all = Arc::new((Ring::used(1), AtomicU32::new(0)));
@@ -202,7 +197,7 @@ fn two_host_threads_answer_one_cpu() {
     let all = Arc::new((Ring::new(0, 2), Mutex::new(())));
     let threads = [0, 1].map(|id| {
         beside(&all, move |(replies, lock)| {
-            let _held = (!wrong!(TwoSendersNoLock)).then(|| lock.lock().unwrap());
+            let _held = lock.lock().unwrap();
             replies.push(id)
         })
     });
@@ -260,24 +255,15 @@ impl Cpu {
         })
     }
     fn reply(&self, id: u32) {
-        if self.replies.push(id) && !wrong!(TrueIsIgnored) {
+        if self.replies.push(id) {
             *self.pending.lock().unwrap() = true;
             self.interrupt.notify_one()
         }
     }
     /// What the kernel does at a drain point.
     fn drain(&self) -> Vec<u32> {
-        let early = if wrong!(LooksThenClears) {
-            self.replies.drain()
-        } else {
-            vec![]
-        };
         *self.pending.lock().unwrap() = false;
-        if wrong!(LooksThenClears) {
-            early
-        } else {
-            self.replies.drain()
-        }
+        self.replies.drain()
     }
     fn until_interrupted(&self) {
         let mut pending = self.pending.lock().unwrap();

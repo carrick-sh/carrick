@@ -81,8 +81,47 @@ fn a_deadline_passes_while_a_program_runs() {
     );
 }
 #[test]
+fn a_kill_ends_a_program() {
+    passes("a_kill_ends_a_program", 1_000);
+}
+#[test]
+fn a_kill_finds_a_program_at_its_new_cpu() {
+    let end = passes("a_kill_finds_a_program_at_its_new_cpu", 1_000);
+    println!("it took {} programs", end.out[1]);
+}
+#[test]
+fn killed_programs_leave_the_token() {
+    passes("killed_programs_leave_the_token", 2_000);
+}
+#[test]
+fn a_call_ends_its_own_program() {
+    passes("a_call_ends_its_own_program", 1_000);
+}
+#[test]
+fn the_first_to_end_a_process_wins() {
+    let end = passes("the_first_to_end_a_process_wins", 2_000);
+    let [_, killed, _, _, left, ..] = end.out;
+    println!("the kill came first {killed} times, and the program's own exit {left} times");
+    assert!(killed.min(left) > 0, "they never met");
+}
+#[test]
+fn an_alert_reaches_a_program() {
+    passes("an_alert_reaches_a_program", 1_000);
+}
+#[test]
 fn a_call_sets_a_time() {
     passes("a_call_sets_a_time", 20);
+}
+/// No CPU can set another's alarm, so nobody would hear of that time.
+#[test]
+fn a_time_on_another_cpus_clock() {
+    let crash = machine::stops(&KERNEL, "a_time_on_another_cpus_clock", 2);
+    assert!(
+        crash
+            .why
+            .contains("TIME: somebody waits for a time on another CPU's clock"),
+        "{crash:?}"
+    );
 }
 /// The machine's first thread has number 1. It launches this program after the two that show that every CPU
 /// runs one.
