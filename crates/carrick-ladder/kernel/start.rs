@@ -5,16 +5,17 @@ use carrick_bare::Shared;
 use carrick_cpu_arm64::note;
 #[cfg(target_arch = "x86_64")]
 use carrick_cpu_x86::note;
+use carrick_kernel::panicked;
 use carrick_ladder::one_each::{Cpu, OneEach, OwnSeat, own_errands};
 use carrick_sync::{At, Current, Top, Word};
-use carrick_wire::{BootRecord, CrashRecord, ElfNote, PersonalityName};
+use carrick_wire::{BootRecord, ElfNote, PersonalityName};
 use core::{
-    fmt::{self, Write},
     hint::spin_loop,
     ops::Range,
     panic::PanicInfo,
+    ptr::{self, null_mut},
     sync::atomic::{
-        AtomicU32, AtomicU64,
+        AtomicPtr, AtomicU32,
         Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
     },
 };
@@ -60,11 +61,15 @@ impl Cx {
     }
 }
 
-static CRASHES: AtomicU64 = AtomicU64::new(0);
+static RECORD: AtomicPtr<BootRecord> = AtomicPtr::new(null_mut());
+fn record() -> &'static BootRecord {
+    // SAFETY: `kernel_main` stored it first of all, and nobody writes to it.
+    unsafe { &*RECORD.load(Relaxed) }
+}
 
 #[unsafe(no_mangle)]
 fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
-    CRASHES.store(record.crash, Relaxed);
+    RECORD.store(ptr::from_ref(record).cast_mut(), Relaxed);
     let page = Frame(Shared::at(record).0 / PAGE as u64);
     // Without the last ones, so that the end isn't a round number: RAM may have any size.
     let end = record.ram_base + record.ram_len - 212 * PAGE as u64;
@@ -102,28 +107,7 @@ fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
 
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
-    let first = Frame(CRASHES.load(Relaxed) / PAGE as u64);
-    let all = Cpu::window(first).cast::<CrashRecord>();
-    // SAFETY: the runner made one for each CPU, on whole pages, and all their uses are atomic.
-    let mine = unsafe { all.add(Cpu::cpu().id.0 as usize).as_ref() };
-    let mut words = Words(mine, 0);
-    let _ = write!(words, "{info}"); // what doesn't fit is left out
-    mine.text_len.store(words.1 as u32, Release);
-    Cpu::halt(HaltCode::FATAL)
-}
-struct Words(&'static CrashRecord, usize);
-impl Write for Words {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        for byte in s.bytes() {
-            self.0
-                .text
-                .get(self.1)
-                .ok_or(fmt::Error)?
-                .store(byte, Relaxed);
-            self.1 += 1;
-        }
-        Ok(())
-    }
+    panicked::<Cpu>(record(), info)
 }
 
 #[used]

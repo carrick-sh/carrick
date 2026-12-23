@@ -26,7 +26,8 @@ pub fn stops(name: &str, why: &str, test: impl FnOnce()) {
         panic!("Miri can't start a process, and this one stops")
     }
     if let Some(Ran { how, said }) = in_a_child(name, test) {
-        let last_words = said.find("panicked at").map_or("", |at| &said[at..]);
+        // The first panic's own. Another CPU's may follow before the process has ended.
+        let last_words = said.split("panicked at").nth(1).unwrap_or_default();
         assert!(
             matches!(how, How::Failed | How::NoVerdict) && last_words.contains(why),
             "{name} {how}, and should stop with {why:?}:\n{}",

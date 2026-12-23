@@ -1,11 +1,12 @@
 //! The fake CPU itself, and the process that each test gets.
-use carrick_arch::{Arch, CpuHead, CpuId, Frame, KernelStack, PAGE, Ticks};
+use carrick_arch::{Arch, CpuHead, CpuId, Frame, Gpa, KernelStack, PAGE, Ticks};
 use carrick_ladder::{
     alone::{alone, stops},
     fake_cpu::{Fake, FakeCpu, Setup},
     one_each::{OwnSeat, own_errands},
     plant::{How, watch},
 };
+use carrick_machine::RAM_BASE;
 use carrick_mem::{Pool, Pooled, Ref, Sys};
 use carrick_sync::*;
 use std::{
@@ -16,7 +17,7 @@ use std::{
         LazyLock,
         atomic::{
             AtomicBool, AtomicU32,
-            Ordering::{Acquire, Release, SeqCst},
+            Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
     },
     thread,
@@ -89,6 +90,153 @@ fn idle_returns_for_a_wake_that_came_first() {
     })
 }
 
+/// Each of two CPUs sleeps until the other wakes it, over and over. Now and then a wake comes after the last
+/// look at `pending` and before the sleep. If one got lost there, only the alarm would end that sleep.
+#[test]
+fn no_wake_falls_between_the_last_look_and_the_sleep() {
+    const TURNS: u32 = if cfg!(miri) { 30 } else { 100_000 };
+    alone("no_wake_falls_between_the_last_look_and_the_sleep", || {
+        static TURN: AtomicU32 = AtomicU32::new(0);
+        Fake::run(setup(2), |cpu, _, _| {
+            for turn in (0..TURNS).filter(|turn| turn % 2 == cpu.0) {
+                if turn % 64 < 2 {
+                    FakeCpu::alarm(Some(Ticks(FakeCpu::now().0 + 10_000_000_000)))
+                }
+                while TURN.load(SeqCst) != turn {
+                    FakeCpu::idle();
+                    let why = FakeCpu::cpu().pending.swap(0, SeqCst);
+                    assert_eq!(why & CpuHead::ALARM, 0, "a wake got lost");
+                }
+                TURN.store(turn + 1, SeqCst);
+                FakeCpu::wake(CpuId(1 - cpu.0))
+            }
+            FakeCpu::alarm(None)
+        });
+    })
+}
+
+/// A second reason doesn't take the first one's place.
+#[test]
+fn an_alarm_and_a_wake_are_both_there() {
+    alone("an_alarm_and_a_wake_are_both_there", || {
+        static RANG: AtomicBool = AtomicBool::new(false);
+        Fake::run(setup(2), |cpu, _, _| {
+            if cpu == CpuId(1) {
+                wait_for(&RANG);
+                // The seat of a thread on CPU 0.
+                return Fake::nudge(&OwnSeat::default());
+            }
+            let pending = &FakeCpu::cpu().pending;
+            FakeCpu::alarm(Some(FakeCpu::now()));
+            while pending.load(SeqCst) == 0 {
+                thread::yield_now()
+            }
+            RANG.store(true, Release);
+            while pending.load(SeqCst) & CpuHead::WAKE == 0 {
+                thread::yield_now()
+            }
+            let both = CpuHead::ALARM | CpuHead::WAKE;
+            assert_eq!(pending.swap(0, SeqCst), both);
+        });
+    })
+}
+
+/// Miri lets a load return an old value, unless something orders it after the new one. So whoever sees one
+/// here has been told nothing, as on a real CPU. If the machine told more, Miri would miss a kernel that
+/// relies on it.
+///
+/// CPU 1 writes and says so, but not in a way that orders anything. Then it either sets its alarm, and CPU 0
+/// falls asleep for a moment. Or it falls asleep itself, and CPU 0 wakes it.
+#[test]
+#[cfg_attr(not(miri), ignore = "only Miri shows an old value whenever it may")]
+fn a_cpu_is_told_nothing_that_nobody_promised() {
+    const ROUNDS: u32 = 60;
+    static DATA: [AtomicU32; ROUNDS as usize] = [const { AtomicU32::new(0) }; ROUNDS as usize];
+    static WROTE: AtomicU32 = AtomicU32::new(0);
+    static READ: AtomicU32 = AtomicU32::new(0);
+    let wait_until = |what: &AtomicU32, is: u32| {
+        while what.load(Relaxed) != is {
+            thread::yield_now()
+        }
+    };
+    alone("a_cpu_is_told_nothing_that_nobody_promised", || {
+        Fake::run(setup(2), |cpu, _, _| {
+            let mut old = [0; 2];
+            let sleep = || {
+                FakeCpu::idle();
+                FakeCpu::cpu().pending.swap(0, SeqCst);
+            };
+            for round in 0..ROUNDS {
+                let data = &DATA[round as usize];
+                let alarm = round % 2 == 0;
+                if cpu == CpuId(1) {
+                    wait_until(&READ, round);
+                    data.store(1, Relaxed);
+                    if alarm {
+                        FakeCpu::alarm(None)
+                    }
+                    WROTE.store(round + 1, Relaxed);
+                    if !alarm {
+                        sleep()
+                    }
+                } else {
+                    wait_until(&WROTE, round + 1);
+                    if alarm {
+                        FakeCpu::cpu().pending.fetch_or(CpuHead::ALARM, Relaxed);
+                        sleep()
+                    } else {
+                        // It has gone to sleep by then.
+                        (0..50).for_each(|_| thread::yield_now());
+                        FakeCpu::wake(CpuId(1))
+                    }
+                    old[usize::from(alarm)] += 1 - data.load(Relaxed);
+                    READ.store(round + 1, Relaxed)
+                }
+            }
+            if cpu == CpuId(0) {
+                assert_ne!(old[0], 0, "whoever wakes a CPU sees what that one did");
+                assert_ne!(old[1], 0, "whoever sleeps sees what others did before");
+            }
+        });
+    })
+}
+
+/// What a CPU still does for another once all have finished may stop the machine. Then the test has failed.
+#[test]
+fn the_last_errand_counts() {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    static LAST: AtomicBool = AtomicBool::new(false);
+    fn drain(at: &mut At<'_, Drain>) {
+        own_errands(at);
+        if FakeCpu::cpu().id != CpuId(0) {
+            return;
+        }
+        // CPU 0 comes here first when its own work is done.
+        DONE.store(true, Release);
+        if LAST.load(Acquire) {
+            // `run` waits, however long this takes. Whoever doesn't has returned by then.
+            let end = FakeCpu::now().0 + 20_000_000;
+            while FakeCpu::now().0 < end {
+                thread::yield_now()
+            }
+            panic!("the last errand went wrong")
+        }
+    }
+    stops(
+        "the_last_errand_counts",
+        "the last errand went wrong",
+        || {
+            Fake::run(Setup { drain, ..setup(2) }, |cpu, _, _| {
+                if cpu == CpuId(1) {
+                    wait_for(&DONE);
+                    LAST.store(true, Release);
+                    FakeCpu::wake(CpuId(0))
+                }
+            });
+        },
+    )
+}
+
 struct Open(bool);
 impl State for Open {
     type Want = ();
@@ -100,21 +248,49 @@ impl State for Open {
     fn take(&mut self, _: &()) {}
 }
 
+/// Nothing but `queue` wakes the thread.
+#[test]
+fn a_thread_sleeps_until_it_is_queued() {
+    alone("a_thread_sleeps_until_it_is_queued", || {
+        let door = Gate::<Open, ObjectL, Fake>::new(Open(false));
+        Fake::run(setup(2), |cpu, at, me| {
+            if cpu == CpuId(0) {
+                door.wait(at, me, (), Until::default())
+                    .expect("nobody kills it")
+            } else {
+                door.with(at, |door, _| door.0 = true)
+            }
+        });
+    })
+}
+
 /// `queue` lets the thread run, and it may end before `queue` returns. Then something else is where its seat
 /// was. CPU 2 wakes the thread's CPU all the time, so that the thread needn't wait for `queue` to do it.
 ///
-/// Miri also sees a late look whose answer nobody uses:
-/// `cargo +nightly miri test -p carrick-ladder --test fake_cpu a_seat_may_go`.
+/// The door opens only once the thread is asleep, because otherwise nobody would queue it.
+///
+/// Miri also sees a late look whose answer nobody uses. CI asks it.
 #[test]
 fn a_seat_may_go_before_queue_returns() {
     alone("a_seat_may_go_before_queue_returns", || {
         static GONE: AtomicBool = AtomicBool::new(false);
+        static WAITS: AtomicBool = AtomicBool::new(false);
+        static ASLEEP: AtomicBool = AtomicBool::new(false);
+        /// A thread that waits does the CPU's errands once before it has parked, and from then on after.
+        fn drain(at: &mut At<'_, Drain>) {
+            static BEFORE: AtomicBool = AtomicBool::new(false);
+            own_errands(at);
+            if FakeCpu::cpu().id == CpuId(0) && WAITS.load(Relaxed) && BEFORE.swap(true, Relaxed) {
+                ASLEEP.store(true, Release)
+            }
+        }
         let door = Gate::<Open, ObjectL, Fake>::new(Open(false));
-        Fake::run(setup(3), |cpu, at, _| match cpu.0 {
+        Fake::run(Setup { drain, ..setup(3) }, |cpu, at, _| match cpu.0 {
             0 => {
                 let mut place = Box::new(MaybeUninit::<Word<Fake>>::uninit());
                 // SAFETY: this thread's word, and it uses no other meanwhile.
                 let me = unsafe { Current::new(place.write(Word::new(OwnSeat::default()))) };
+                WAITS.store(true, Relaxed);
                 door.wait(at, &me, (), Until::default())
                     .expect("nobody kills it");
                 // SAFETY: the word was there, and the thread doesn't wait with it any more.
@@ -130,7 +306,10 @@ fn a_seat_may_go_before_queue_returns() {
                     Box::leak(place);
                 }
             }
-            1 => door.with(at, |door, _| door.0 = true),
+            1 => {
+                wait_for(&ASLEEP);
+                door.with(at, |door, _| door.0 = true)
+            }
             _ => {
                 while !GONE.load(Acquire) {
                     FakeCpu::wake(CpuId(0));
@@ -181,6 +360,35 @@ fn an_alarm_comes_in_time_and_once() {
     })
 }
 
+/// First only CPU 1 has one. Then both do, over and over, and many go off just as the last CPU falls asleep.
+/// Even then nobody takes that for a wake that got lost.
+#[test]
+fn each_cpu_has_an_alarm_of_its_own() {
+    const ALARMS: u64 = if cfg!(miri) { 5 } else { 10_000 };
+    const ANOTHERS: &str = "it has another's alarm";
+    alone("each_cpu_has_an_alarm_of_its_own", || {
+        Fake::run(setup(2), |cpu, _, _| {
+            let sleep = || {
+                FakeCpu::idle();
+                FakeCpu::cpu().pending.swap(0, SeqCst)
+            };
+            if cpu == CpuId(0) {
+                assert_eq!(sleep(), CpuHead::WAKE, "{ANOTHERS}")
+            } else {
+                FakeCpu::alarm(Some(FakeCpu::now()));
+                assert_eq!(sleep(), CpuHead::ALARM);
+                FakeCpu::wake(CpuId(0))
+            }
+            for n in 0..ALARMS {
+                let mine = FakeCpu::now().0 + n * 7 % 50 * 1_000;
+                FakeCpu::alarm(Some(Ticks(mine)));
+                assert_eq!(sleep(), CpuHead::ALARM);
+                assert!(FakeCpu::now().0 >= mine, "{ANOTHERS}")
+            }
+        });
+    })
+}
+
 /// What a CPU writes through the window is in the RAM that the host side sees. A stack is where `stack_at`
 /// says, beside RAM, and no two are in one place.
 #[test]
@@ -204,12 +412,54 @@ fn memory_is_where_it_should_be() {
                 stack
             });
             let [a, b] = stacks.map(|stack| stack.lowest().addr().get());
-            assert!(b - a >= KernelStack::LEN, "one runs into the other");
+            assert!(b - a >= 2 * KernelStack::LEN, "nothing is between them");
         });
         let at = Frame(WROTE.load(SeqCst).into()).start();
         let mut bytes = [0; 8];
         ram.ram().bytes(at, 8).expect("in RAM").copy_to(&mut bytes);
         assert_eq!(&bytes, b"from CPU");
+    })
+}
+
+#[test]
+fn ram_has_an_end() {
+    stops("ram_has_an_end", "is outside RAM", || {
+        Fake::run(setup(1), |_, _, _| {
+            let end = Gpa(RAM_BASE.0 + setup(1).ram);
+            FakeCpu::window(Frame(end.0 / PAGE as u64));
+        });
+    })
+}
+/// The host ends the process, so there are no last words.
+#[test]
+fn a_stack_that_overflows_is_a_stop() {
+    stops("a_stack_that_overflows_is_a_stop", "", || {
+        Fake::run(setup(1), |_, at, _| {
+            let stack = Fake::memory().stacks.take(at).expect("room for one");
+            // SAFETY: none. That's the mistake.
+            unsafe { stack.lowest().sub(1).write(0) }
+        });
+    })
+}
+#[test]
+fn a_place_has_one_stack() {
+    let why = "there is a stack at place 0 already";
+    stops("a_place_has_one_stack", why, || {
+        Fake::run(setup(1), |_, _, _| {
+            let any = Frame(RAM_BASE.0 / PAGE as u64);
+            // SAFETY: none for the second one. That's the mistake.
+            let map = || unsafe { FakeCpu::map_stack(0, [any; KernelStack::PAGES], any) };
+            let _both = [map(), map()];
+        });
+    })
+}
+#[test]
+fn a_process_has_one_machine() {
+    let why = "one machine for each process";
+    stops("a_process_has_one_machine", why, || {
+        for _ in 0..2 {
+            Fake::run(setup(1), |_, _, _| ());
+        }
     })
 }
 

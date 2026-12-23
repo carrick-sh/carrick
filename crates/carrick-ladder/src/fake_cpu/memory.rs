@@ -191,6 +191,10 @@ pub(super) unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize {
     // SAFETY: the caller's.
     unsafe { copy(from, to, len, Access::Read, read) }
 }
+/// Nothing to do yet: a CPU looks again each time that it finds nothing.
+pub(super) fn publish_entries() {}
+/// Nor here: a CPU runs what is in the frame now.
+pub(super) fn publish_code(_: Frame) {}
 /// # Safety
 /// As [`Arch::write_user`].
 pub(super) unsafe fn write_user(to: UserVa, from: *const u8, len: usize) -> usize {
