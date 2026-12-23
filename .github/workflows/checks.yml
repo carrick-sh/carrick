@@ -186,6 +186,16 @@ jobs:
           a_kill_meets_a_programs_own_end
         env:
           MIRIFLAGS: -Zmiri-ignore-leaks -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
+      - run: >-
+          scripts/miri-each.sh jobs
+          a_killed_writer_leaves_its_room
+          two_programs_that_end_at_once_are_both_reported
+          stop_ends_everything_and_halts
+          a_stop_beside_a_launch
+          kills_at_any_time
+          a_command_comes_as_a_wait_ends
+        env:
+          MIRIFLAGS: -Zmiri-ignore-leaks -Zmiri-disable-stacked-borrows -Zmiri-many-seeds=0..4
 
   # Real Linux on real arm64: what its numbers are, and what it answers.
   native-arm64:
