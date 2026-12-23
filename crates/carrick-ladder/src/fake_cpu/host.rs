@@ -136,11 +136,8 @@ impl Host {
             |power: &mut Power| power.halted.len() < cpus && !self.machine.waits_for_a_host(power);
         let power = self.machine.over.wait_while(self.machine.power(), goes_on);
         let power = power.expect("a panic ends the process");
-        assert_eq!(
-            power.halted,
-            vec![HaltCode::DONE; cpus],
-            "how the CPUs halted"
-        );
+        let codes: Vec<_> = power.halted.iter().map(|(_, code)| *code).collect();
+        assert_eq!(codes, vec![HaltCode::DONE; cpus], "how the CPUs halted");
         assert!(power.inbox.asked.is_empty(), "requests that nobody took")
     }
 }
