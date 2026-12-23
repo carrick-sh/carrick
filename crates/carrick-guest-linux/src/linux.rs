@@ -1,24 +1,93 @@
 //! What the kernel knows of Linux: how a program starts, what its calls do, and how it ends.
-use crate::{LinuxRegs, door, family, files, memory, pipe, place, signal, start};
+use crate::{
+    LinuxRegs, door,
+    family::{Families, Member},
+    files, memory, pipe, place, process, signal, start,
+};
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_kernel::*;
 use carrick_linux_abi::{Errno, LINUX, Payload, Signal, Status};
-use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
-use carrick_wire::{End, PersonalityName, StartError, stop, wrong};
+use carrick_wire::{End, PersonalityName, StartError, must, stop, wrong};
 use core::fmt::Write;
 
-/// For one kernel. Two of its calls do something so far, `write` and `exit_group`.
+/// For one kernel. A program can write, fork, wait for its children and end.
 pub struct Linux<S: Sys> {
+    families: Families<S>,
     threads: Pool<LinuxThread<S>>,
     processes: Pool<LinuxProcess<S>>,
 }
 impl<S: Sys> Default for Linux<S> {
     fn default() -> Self {
         Linux {
+            families: Families::new(),
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
         }
+    }
+}
+impl<S: Sys> Linux<S> {
+    fn roles(
+        &'static self,
+        at: &mut At<'_, Top>,
+        process: Ref<LinuxProcess<S>>,
+        thread: impl FnOnce(Ref<LinuxProcess<S>>) -> LinuxThread<S>,
+    ) -> Result<Roles<S>, NoMemory>
+    where
+        <S::A as Arch>::Regs: LinuxRegs,
+    {
+        let thread = Ref::new(at, &self.threads, thread(process.clone()))?;
+        Ok(Roles {
+            process: as_dyn!(process, dyn ProcessRole<S>),
+            thread: as_dyn!(thread, dyn ThreadRole<S>),
+        })
+    }
+}
+impl<S: Sys> LinuxThread<S> {
+    /// What a child of this process starts with, which `member` will be in its family. Whoever gives a part something that a
+    /// fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or isn't enough.
+    pub(crate) fn copy(
+        &self,
+        at: &mut At<'_, Top>,
+        member: &Ref<Member<S>>,
+    ) -> Result<Roles<S>, NoMemory>
+    where
+        <S::A as Arch>::Regs: LinuxRegs,
+    {
+        let LinuxProcess {
+            linux,
+            out,
+            files,
+            pipe,
+            memory,
+            signal,
+            start,
+            ..
+        } = &*self.process;
+        let process = LinuxProcess {
+            linux,
+            out: out.clone(),
+            family: process::OfProcess {
+                member: member.clone(),
+            },
+            files: files.clone(),
+            pipe: pipe.clone(),
+            memory: memory.clone(),
+            signal: signal.clone(),
+            start: start.clone(),
+        };
+        let thread = |process| LinuxThread {
+            process,
+            family: self.family.clone(),
+            files: self.files.clone(),
+            pipe: self.pipe.clone(),
+            memory: self.memory.clone(),
+            signal: self.signal.clone(),
+            start: self.start.clone(),
+        };
+        let process = Ref::new(at, &linux.processes, process)?;
+        linux.roles(at, process, thread)
     }
 }
 impl<S: Sys> Personality<S> for Linux<S>
@@ -35,7 +104,19 @@ where
     ) -> Result<Roles<S>, StartError> {
         let [_, out, err] = what.stdio.clone();
         let process = LinuxProcess {
+            linux: self,
             out: [out, err],
+            family: process::OfProcess {
+                member: self.families.first(at)?,
+            },
+            files: Default::default(),
+            pipe: Default::default(),
+            memory: Default::default(),
+            signal: Default::default(),
+            start: Default::default(),
+        };
+        let thread = |process| LinuxThread {
+            process,
             family: Default::default(),
             files: Default::default(),
             pipe: Default::default(),
@@ -44,20 +125,9 @@ where
             start: Default::default(),
         };
         let process = Ref::new(at, &self.processes, process)?;
-        let thread = LinuxThread {
-            process: process.clone(),
-            family: Default::default(),
-            files: Default::default(),
-            pipe: Default::default(),
-            memory: Default::default(),
-            signal: Default::default(),
-            start: Default::default(),
-        };
-        let thread = Ref::new(at, &self.threads, thread)?;
-        Ok(Roles {
-            process: as_dyn!(process, dyn ProcessRole<S>),
-            thread: as_dyn!(thread, dyn ThreadRole<S>),
-        })
+        // Only now, because if the launch fails, the process's own last act takes it back.
+        Member::begins(&process.family.member, at);
+        Ok(self.roles(at, process, thread)?)
     }
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
         let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
@@ -92,10 +162,9 @@ impl From<Errno> for Early {
 }
 
 /// Each family of calls has a part of its own, and `OfThread` in its file says what that is.
-#[expect(dead_code, reason = "slice 2: whoever writes a family fills its part")]
 pub(crate) struct LinuxThread<S: Sys> {
     pub(crate) process: Ref<LinuxProcess<S>>,
-    pub(crate) family: family::OfThread,
+    pub(crate) family: process::OfThread,
     pub(crate) files: files::OfThread,
     pub(crate) pipe: pipe::OfThread,
     pub(crate) memory: memory::OfThread,
@@ -138,11 +207,11 @@ fn signal(t: Trouble) -> Signal {
 }
 
 /// Each family of calls has a part of its own, and `OfProcess` in its file says what that is.
-#[expect(dead_code, reason = "slice 2: whoever writes a family fills its part")]
 pub(crate) struct LinuxProcess<S: Sys> {
+    linux: &'static Linux<S>,
     /// Descriptors 1 and 2. `None` is `/dev/null`. Descriptor 0 can only be read.
     pub(crate) out: [Option<Ref<Stream<S>>>; 2],
-    pub(crate) family: family::OfProcess,
+    pub(crate) family: process::OfProcess<S>,
     pub(crate) files: files::OfProcess,
     pub(crate) pipe: pipe::OfProcess,
     pub(crate) memory: memory::OfProcess,
@@ -150,10 +219,18 @@ pub(crate) struct LinuxProcess<S: Sys> {
     pub(crate) start: start::OfProcess,
 }
 impl<S: Sys> Pooled for LinuxProcess<S> {
-    fn last(&mut self, _: &mut At<'_, Drain>) {}
+    fn last(&mut self, at: &mut At<'_, Drain>) {
+        Member::never_ran(&self.family.member, at)
+    }
 }
 impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
-    fn ending(&self, _: &mut LastOut<'_, S>, _: End) {}
+    fn ending(&self, last: &mut LastOut<'_, S>, end: End) {
+        let how = must(
+            Status::try_from(end).ok(),
+            "no Linux process ends like that",
+        );
+        self.family.member.leaves(&mut last.at(), how.into())
+    }
     #[expect(clippy::todo, reason = "slice 5: signals")]
     fn ask(&self, _: &mut At<'_, Top>, _: Ask) {
         todo!("slice 5: SIGINT and SIGTERM")

@@ -5,7 +5,7 @@
 use crate::Arg;
 use carrick_arch::{Arch, UserRegs};
 use carrick_elf::Machine;
-use carrick_linux_abi::{Answer, Call, Cpu};
+use carrick_linux_abi::{Answer, Call, ChildStack, Cpu, Errno};
 use carrick_mem::Sys;
 use core::ffi::CStr;
 
@@ -19,6 +19,9 @@ pub trait LinuxRegs: UserRegs {
     /// The arguments are in the same order on both CPUs.
     fn call(&self) -> (Call, [Arg; 6]);
     fn answer(&mut self, a: Answer);
+    /// The program goes on with its stack there. EINVAL is what `clone` says to a place that this CPU can't have one at:
+    /// clone(2).
+    fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno>;
 }
 /// The one that a program of this machine runs on.
 pub(crate) type CpuOf<S> = <<<S as Sys>::A as Arch>::Regs as LinuxRegs>::Cpu;
@@ -36,6 +39,12 @@ impl LinuxRegs for carrick_cpu_x86::Regs {
     fn answer(&mut self, a: Answer) {
         self.rax = a.register()
     }
+    fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno> {
+        if let Some(top) = stack.top() {
+            self.rsp = top
+        }
+        Ok(())
+    }
 }
 #[cfg(any(target_arch = "aarch64", not(target_os = "none")))]
 impl LinuxRegs for carrick_cpu_arm64::Regs {
@@ -51,5 +60,14 @@ impl LinuxRegs for carrick_cpu_arm64::Regs {
     fn answer(&mut self, a: Answer) {
         let [x0, ..] = &mut self.general;
         *x0 = a.register()
+    }
+    fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno> {
+        if let Some(top) = stack.top() {
+            if !top.is_multiple_of(16) {
+                return Err(Errno::EINVAL);
+            }
+            self.sp = top
+        }
+        Ok(())
     }
 }

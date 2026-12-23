@@ -4,14 +4,15 @@
 use crate::{
     Arg, GetrandomBuffer, Place, PlaceOrNull, Undecided, arguments,
     linux::{Early, LinuxThread},
+    process,
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{ByteCount, Rlimit, Tid, Utsname, Word};
 use carrick_mem::Sys;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct OfProcess {}
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct OfThread {}
 
 arguments! {
@@ -29,17 +30,19 @@ pub(crate) fn arch_prctl<S: Sys>(
     Err(Early::Unwritten)
 }
 arguments! {
-    pub(crate) unwritten struct SetTidAddressArgs {
-        at: Word,
-    }
+    pub(crate) struct SetTidAddressArgs { at: Word }
 }
 /// set_tid_address(2). It answers who the caller is, and it never fails.
+///
+/// The word there becomes 0 when the thread ends, but only if somebody else has the same memory. Nobody has that before
+/// slice 4, so nobody keeps the place yet.
 pub(crate) fn set_tid_address<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: SetTidAddressArgs,
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: SetTidAddressArgs,
 ) -> Result<Tid, Early> {
-    Err(Early::Unwritten)
+    let _: Word = args.at.read();
+    process::gettid(cx, me)
 }
 arguments! {
     pub(crate) unwritten struct SetRobustListArgs {

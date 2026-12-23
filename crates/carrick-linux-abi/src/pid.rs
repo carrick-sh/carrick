@@ -1,5 +1,5 @@
 //! Who is who: processes, threads and groups. credentials(7).
-use crate::{Fd, FromArg, Word, call::only_here::OnlyHere};
+use crate::{Fd, FromAnyArg, FromArg, Signal, Word, call::only_here::OnlyHere};
 use carrick_wire::{low_half, record, wrong};
 
 /// The number of a process. A thread's is a [`Tid`], although Linux takes both from one row.
@@ -188,6 +188,59 @@ impl WaitsFor {
             WaitKind::Pidfd => return Fd::from_arg(id.0).map(WaitsFor::Pidfd),
         };
         children.map(WaitsFor::Children)
+    }
+}
+/// What clone(2) is to make. Nobody reads more of it yet than whether it's what `fork` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CloneFlags(u64);
+impl CloneFlags {
+    /// A process of its own, and SIGCHLD for its parent when it ends.
+    pub fn is_a_fork(self) -> bool {
+        self.0 == u64::from(Signal::SIGCHLD.get())
+    }
+}
+impl OnlyHere for CloneFlags {}
+impl FromAnyArg for CloneFlags {
+    fn from_any_arg(raw: u64) -> CloneFlags {
+        CloneFlags(raw)
+    }
+}
+/// Where the stack of a new process or thread is: clone(2). It grows down from there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChildStack(u64);
+impl ChildStack {
+    /// `None` is a null pointer, and then it's where the parent's is.
+    ///
+    /// Bare: what goes into a register. Nobody has looked whether anything is there.
+    pub const fn top(self) -> Option<u64> {
+        match self.0 {
+            0 => None,
+            top => Some(top),
+        }
+    }
+}
+impl OnlyHere for ChildStack {}
+impl FromAnyArg for ChildStack {
+    fn from_any_arg(raw: u64) -> ChildStack {
+        ChildStack(raw)
+    }
+}
+/// How wait4(2) is to wait. Any flag that isn't on its page is EINVAL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitOptions(u32);
+impl WaitOptions {
+    /// `WNOHANG`, `WUNTRACED`, `WCONTINUED`, `__WNOTHREAD`, `__WALL` and `__WCLONE`
+    const KNOWN: u32 = 1 | 2 | 8 | 0x2000_0000 | 0x4000_0000 | 0x8000_0000;
+    /// Until a child has ended, and nothing else.
+    pub const fn are_none(self) -> bool {
+        self.0 == 0
+    }
+}
+impl OnlyHere for WaitOptions {}
+impl FromArg for WaitOptions {
+    fn from_arg(raw: u64) -> Option<WaitOptions> {
+        let flags = low_half(raw);
+        (flags & !WaitOptions::KNOWN == 0).then_some(WaitOptions(flags))
     }
 }
 /// `tkill` answers EINVAL if it's none.

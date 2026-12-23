@@ -13,9 +13,9 @@ use carrick_linux_abi::{
 };
 use carrick_mem::Sys;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct OfProcess {}
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct OfThread {}
 
 arguments! {
