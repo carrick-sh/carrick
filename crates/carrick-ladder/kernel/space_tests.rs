@@ -141,8 +141,9 @@ pub fn map(
 /// Every page of it is there from now on.
 pub fn touch(cx: &mut Cx, space: &Space, all: VaRange) {
     for page in 0..all.pages.0 {
-        let at = all.start.get() + (page * PAGE) as u64;
-        get(cx, space, at, &mut [0]).expect("it may be read")
+        let at = va(all.start.get() + (page * PAGE) as u64);
+        let done = space.resolve(&mut cx.at, &cx.me, at, Access::Read);
+        done.expect("it may be read")
     }
 }
 pub fn protect(
@@ -507,15 +508,17 @@ pub fn a_large_mapping_costs_nothing(cx: &mut Cx) {
                 put(cx, &space, last, &mut [7]).expect("it may be written")
             }
             let flush = u64::from(touched);
-            for to in [None, Some(WRITE), Some(READ), Some(WRITE)] {
+            for (to, flush) in [
+                (None, flush),
+                // There was no entry, so nobody can remember one.
+                (Some(WRITE), 0),
+                (Some(READ), flush),
+                (Some(WRITE), flush),
+            ] {
                 let had = frames_and_flushes(cx, |cx| {
                     protect(cx, &space, range(at, PAGES), to).expect("it's mapped")
                 });
-                let shown_again = to == Some(WRITE) && had[1] == 0;
-                assert!(
-                    had == [0, flush] || shown_again,
-                    "{had:?} for the rights {to:?}"
-                )
+                assert_eq!(had, [0, flush], "for the rights {to:?}")
             }
             let mut child = None;
             let costs = frames_and_flushes(cx, |cx| {
@@ -1081,6 +1084,7 @@ pub fn a_mapping_takes_anothers_place(cx: &mut Cx) {
         BEGUN.store(page, SeqCst);
         let at = map(cx, &space, Some(here), 1 + page as usize % 2, WRITE);
         assert_eq!(at, Ok(here));
+        touch(cx, &space, range(here, 1));
         put(cx, &space, here.get(), &mut [mark(page); 4]).expect("it may be written");
         WRITTEN.store(page, SeqCst)
     };

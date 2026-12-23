@@ -492,6 +492,7 @@ pub fn a_child_writes_from_a_page_it_never_touched(cx: &mut Cx) {
         )
     };
     let pieces = LEN.div_ceil(marks.len());
+    touch(cx, &parent, range(place(0), 4));
     for n in 0..pieces {
         let (at, len) = piece(n);
         let mut bytes = marks;
@@ -525,6 +526,7 @@ pub fn a_status_goes_into_a_shared_page(cx: &mut Cx) {
         let at = place(1).get() - 4;
         let child = Active::with(cx, &parent, |cx, space| {
             map(cx, space, Some(place(0)), 2, WRITE).expect("room");
+            touch(cx, space, range(place(0), 2));
             put(cx, space, at, &mut [1; 8]).expect("it may be written");
             fork(cx, space)
         });

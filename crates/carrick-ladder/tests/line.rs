@@ -651,8 +651,9 @@ fn in_a_storm(machine: &Machine, which: usize, n: usize) -> bool {
         output => output.expect("it ends"),
     };
     let (end, bytes) = (output.end, output.stdout.bytes);
-    // Or it began, and there was nothing left at the first touch of a page. Then it hasn't run either.
-    if end.how == How::OutOfMemory {
+    // Or it began, and there was nothing left at the first touch of a page. Then it hasn't run either. Only this one
+    // touches new pages once it has loaded.
+    if which == 1 && end.how == How::OutOfMemory {
         return false;
     }
     match which {

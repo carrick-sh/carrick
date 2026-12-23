@@ -1031,7 +1031,11 @@ impl<S: Sys> Space<S> {
                 }
             }
             // Before any entry says that it may run.
-            if rights.execute && !wrong!(NewCodeNotPublished) {
+            let forgets = match found {
+                Found::Shared(_) => wrong!(CopiedCodeNotPublished),
+                Found::NoBlock | Found::Nothing | Found::Own => wrong!(ZerosNotPublished),
+            };
+            if rights.execute && !forgets {
                 S::A::publish_code(new.frame())
             }
         }

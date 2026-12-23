@@ -83,10 +83,11 @@ carrick_wire::mistakes! {
         says "what the space says of page"];
     /// A mapping goes in another's place. The old one is gone before there is memory for the new one.
     MapTakesOutFirst => ["carrick-ladder a_map_that_fails_changes_nothing" says "it did half of it"];
-    /// A copy finds that a page is missing or shared, and takes that for the program's mistake. Every new page is
-    /// missing at first, so each test that copies anything notices it. This has one for each direction.
-    ACopyTriesOnce => ["carrick-ladder rows::a_page_comes_at_the_first_touch" says "it may be read",
-        "carrick-ladder rows::a_status_goes_into_a_shared_page" says "it may be written"];
+    /// A copy finds that a page is missing or shared, and takes that for the program's mistake.
+    ACopyTriesOnce => ["carrick-ladder a_mapping_takes_anothers_place"
+            says "there was always a page here",
+        "carrick-ladder rows::a_child_writes_from_a_page_it_never_touched" says "a page it never touched",
+        "carrick-ladder rows::a_status_goes_into_a_shared_page" says "a shared page"];
     /// A CPU refuses a page that another one has mapped meanwhile, and the kernel takes that for the program's mistake.
     StaleRefusalIsAFault => ["carrick-ladder a_page_mapped_just_now"
         says "a refusal that is out of date isn't the program's mistake"];
@@ -127,9 +128,12 @@ carrick_wire::mistakes! {
     AForkIsDeaf => ["carrick-ladder a_kill_ends_a_fork_within_a_turn" says "a fork went on"];
     /// The old page's entry has gone, and only then there is no memory for the new page.
     BreakTakesOutFirst => ["carrick-ladder a_repair_without_memory_changes_nothing" says "a page went"];
-    /// The CPUs still have the old code of the frame that a new page gets, whether it's a copy or zeros.
-    NewCodeNotPublished => ["carrick-ladder a_copied_page_runs_its_own_code"
+    /// The CPUs still have the old code of the frame that a copied page gets.
+    CopiedCodeNotPublished => ["carrick-ladder a_copied_page_runs_its_own_code"
         says "it runs other code"];
+    /// The same for a page that nobody has touched. A program that runs its zeros runs what was in the frame before.
+    ZerosNotPublished => ["carrick-ladder a_new_page_runs_no_old_code"
+        says "it runs what was in the frame before"];
     /// No CPU hears that it may not write any more, because the page has two owners now.
     ForkDoesntFlush => ["carrick-ladder rows::a_fork_beside_a_writer"
         says "the child sees what came after the fork"];
