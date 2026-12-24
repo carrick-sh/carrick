@@ -48,6 +48,8 @@ enum Ours<'a> {
     /// To the program.
     Put(Racy<'a>),
     /// To the program, from bytes that nobody changes.
+    ///
+    /// Bare: what they mean, only the program knows.
     PutBytes(&'a [u8]),
     /// From the program.
     Get(Racy<'a>),
@@ -163,6 +165,8 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
     }
     /// The same from bytes that nobody changes meanwhile. Nobody has to be allowed to write to them, so they may be an
     /// image's.
+    ///
+    /// Bare: what they mean, only the program knows.
     pub fn put_bytes<H: MayWaitForever>(
         &mut self,
         at: &mut At<'_, H>,

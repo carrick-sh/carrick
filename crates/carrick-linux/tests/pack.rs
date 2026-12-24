@@ -349,13 +349,9 @@ fn packing_twice_gives_the_same_bytes() {
         first.all == pack(&one).all,
         "the same folder gives other bytes"
     );
-    assert!(
-        first.all == pack(&other).all,
-        "the same names give other bytes"
-    );
 
-    // Each host lists a folder as it likes. One that lists both of these alike would hide that we do as it does. So this
-    // looks at the order itself: whoever is first by name also has the first bytes.
+    // Each host lists a folder as it likes, and one may list both of these alike. That would hide that we do as it does. So
+    // this looks at the order itself first: whoever is first by name also has the first bytes.
     let root = first.list(first.folder(NodeNr::ROOT).unwrap()).unwrap();
     let bytes = root
         .iter()
@@ -368,6 +364,10 @@ fn packing_twice_gives_the_same_bytes() {
     assert!(
         bytes.is_sorted(),
         "the bytes lie as the host lists the names"
+    );
+    assert!(
+        first.all == pack(&other).all,
+        "the same names give other bytes"
     );
 }
 fn names_of(folder: &Path) -> Vec<std::ffi::OsString> {
