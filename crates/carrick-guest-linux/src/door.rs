@@ -41,8 +41,9 @@ where
     };
     cx.regs().answer(answer)
 }
-/// To the function of this call. By itself, because Clippy adds up what each arm has on the stack, though only one of them
-/// ever runs.
+/// To the function of this call. If one more arm is too much for `clippy::large_stack_frames`, move a file's calls into a `match`
+/// of their own, and leave the limit in `clippy.toml` alone. The lint adds up what each arm has on the stack, though only one of
+/// them ever runs.
 #[inline]
 fn go<S: Sys>(
     cx: &mut Cx<'_, S>,

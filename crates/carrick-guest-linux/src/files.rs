@@ -8,7 +8,7 @@ use crate::{
     arguments,
     descriptors::{Files, Numbers, OpenFile, What},
     linux::{Early, LinuxThread},
-    pieces_of,
+    pieces_of, pipe,
     write::split,
 };
 use carrick_arch::Arch;
@@ -283,6 +283,8 @@ where
         FileCommand::SetFlags => {
             set_flags(cx, &file, args.with.read().any::<OpenFlags<CpuOf<S>>>())?.into()
         }
+        FileCommand::PipeSize => pipe::size(cx, &file)?.into(),
+        FileCommand::SetPipeSize => pipe::set_size(cx, &file, args.with.read())?.into(),
         // Linux says that of any command that it doesn't know.
         FileCommand::Lock
             if !me.process.features.has(Feature::FileLocks) && !wrong!(LocksStayReachable) =>

@@ -280,6 +280,10 @@ impl Family {
         self.asks([PIPE2, at, flags], ().into());
         self.finds(at, with_a_third(out, into))
     }
+    /// `F_SETPIPE_SZ`
+    fn changes_size(&mut self, fd: u32, size: u32, answer: Answer) {
+        self.asks([FCNTL, with_a_third(fd, size), SET_SIZE.into()], answer)
+    }
     /// Puts a list for `readv` or `writev` there: where each piece is, and how long.
     fn lists(&mut self, at: u64, pieces: &[(u64, u64)]) {
         for (n, &(piece, len)) in (0..).zip(pieces) {
@@ -573,6 +577,84 @@ fn a_writer_hears_how_much_went_in() {
     all.ends();
     alone("a_writer_hears_how_much_went_in", || {
         in_this_order(all, begins, &[FIRST])
+    })
+}
+const GET_SIZE: u64 = 1032;
+const SET_SIZE: u32 = 1031;
+/// A child sleeps in a full pipe, and its parent makes the pipe larger. Then there is room for the rest. Real Linux did the same,
+/// 200 times of 200 (7.0.14, x86-64).
+#[test]
+fn a_pipe_grows_and_its_writer_goes_on() {
+    let mut all = Family::new();
+    let child = all.here();
+    all.lists(PAGES, &[(OWN, PAGE as u64); TOO_MANY]);
+    all.moves(WRITEV, [4, TOO_MANY as u32], PAGES, bytes(FULL + PAGE));
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, 0, [3, 4]);
+    all.forks(child, 2);
+    all.comes_to(FIRST);
+    all.changes_size(3, 1 << 17, bytes(1 << 17));
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("a_pipe_grows_and_its_writer_goes_on", || {
+        in_this_order(all, begins, &[FIRST])
+    })
+}
+/// The rows of `pages` in `programs`, where real Linux says the same. What is in the pipe counts in whole pages, and keeps its
+/// order wherever the first one was.
+#[test]
+fn a_pipe_has_the_size_that_it_is_given() {
+    const NONBLOCK: u64 = 0o4000;
+    const PAGE_LEN: u32 = PAGE as u32;
+    const TO: u64 = OWN + 0x100;
+    let mut all = Family::new();
+    let begins = all.here();
+    all.pipes(OWN, NONBLOCK, [3, 4]);
+    for end in [3, 4] {
+        all.asks([FCNTL, end, GET_SIZE], bytes(FULL));
+    }
+    all.asks([FCNTL, 0, GET_SIZE], Errno::EBADF.into());
+    // Not a pipe, and that comes before the wrong size.
+    all.changes_size(0, u32::MAX, Errno::EBADF.into());
+    all.changes_size(4, u32::MAX, Errno::EINVAL.into());
+    all.changes_size(4, (1 << 20) + 1, Errno::EPERM.into());
+    all.changes_size(4, 3 * PAGE_LEN, bytes(4 * PAGE));
+    // The first page of the ring is in its middle, and there are three in all.
+    let writes = |all: &mut Family, word| {
+        all.0.push(Step::Store(TO, word));
+        all.moves(WRITE, [4, PAGE_LEN - 0x200], TO, bytes(PAGE - 0x200));
+    };
+    let reads = |all: &mut Family, word| {
+        all.moves(READ, [3, PAGE_LEN - 0x200], TO, bytes(PAGE - 0x200));
+        all.finds(TO, word);
+    };
+    (1..=4).for_each(|word| writes(&mut all, word));
+    all.moves(WRITE, [4, PAGE_LEN], OWN, Errno::EAGAIN.into());
+    reads(&mut all, 1);
+    reads(&mut all, 2);
+    writes(&mut all, 5);
+    all.changes_size(4, 2 * PAGE_LEN, Errno::EBUSY.into());
+    // Not a byte of the first page may be left.
+    all.moves(READ, [3, 8], TO, bytes(8));
+    all.finds(TO, 3);
+    all.changes_size(4, 2 * PAGE_LEN, Errno::EBUSY.into());
+    all.moves(READ, [3, PAGE_LEN - 0x208], TO, bytes(PAGE - 0x208));
+    all.changes_size(4, 2 * PAGE_LEN, bytes(2 * PAGE));
+    all.asks([FCNTL, 3, GET_SIZE], bytes(2 * PAGE));
+    all.moves(WRITE, [4, PAGE_LEN], OWN, Errno::EAGAIN.into());
+    reads(&mut all, 4);
+    reads(&mut all, 5);
+    all.changes_size(3, 0, bytes(PAGE));
+    writes(&mut all, 6);
+    all.moves(WRITE, [4, PAGE_LEN], OWN, Errno::EAGAIN.into());
+    all.ends();
+    alone("a_pipe_has_the_size_that_it_is_given", || {
+        does(
+            all,
+            begins,
+            "how a program that changes a pipe's size ended",
+        )
     })
 }
 /// One child sleeps in an empty pipe and one in a full pipe, and their parent sleeps in a wait. Everybody has all four ends, so

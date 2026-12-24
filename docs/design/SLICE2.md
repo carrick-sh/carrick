@@ -593,19 +593,19 @@ There is no "given to a sleeper", no "being filled" and no "growing". Whoever ha
 - **Whoever comes to the front looks,** so of two short sleepers both go, where Linux leaves the second one asleep. And a sleeper that was woken for a page goes behind the bytes of whoever was faster, if it fits there. On Linux it sleeps on. So some programs go on here that would sleep there.
 - **A sleeper that was woken and finds its page gone stays the first in line.** On Linux it usually goes to the back. With a long writer asleep, then a short one, then a newcomer that was faster, and then one more free page, the short one got that page in 1,272 of 1,278 rounds *(by the review of #4697, by hand)*. Here the long one always gets it, and the short one sleeps on. No program can count on Linux's order, because of the other 6.
 - **While the first in line doesn't fit, shorter ones behind it sleep too.** Linux does the same. But whoever comes new looks first, and goes past them all if it fits. So many short writes can starve a long one, here as there.
-- **Each pipe holds up to 16 frames,** and only the number of descriptors limits that. Linux also has a limit for each user: `pipe-user-pages-soft` in pipe(7). We need something like it before we run programs that nobody trusts.
+- **Each pipe holds up to 16 frames,** or 256 if its program asks for 1 MiB, and only the number of descriptors limits that. Linux also has a limit for each user: `pipe-user-pages-soft` in pipe(7). We need something like it before we run programs that nobody trusts.
 - **When the last reader goes, its pages stay until the last writer goes too.** No program can see that.
 
 **A copy that takes long keeps everybody at this pipe waiting,** with `O_NONBLOCK` too, as on Linux.
 
-- **Today it can't take long.** The worst is a page fault for each page that it touches. That needs a frame and a page table. It may wait while another thread of the same program forks or changes its mappings, which no other program and no host can hold up. At most 16 pages are written in one turn, and a reader takes no more than 16.
+- **Today it can't take long.** The worst is a page fault for each page that it touches. That needs a frame and a page table. It may wait while another thread of the same program forks or changes its mappings, which no other program and no host can hold up. At most as many pages are written in one turn as the pipe has, 16 or up to 256, and a reader takes no more.
 - **A kill ends the wait for the turn at once.** So whatever a copy does, everybody who waits for it can be ended.
 - **Slice 9 has to change this,** when a page may come from a folder on the host, and the host may hang. Then a call must have its program's pages before it takes the turn. If one has gone again by the time of the copy, it gives the turn back, brings the page in, and looks again.
 
 **For slice 5: a stop must end the wait in the line,** as a signal does, and the program lines up again when it goes on. Otherwise a stopped program would be the first in line, and hold up those behind it. On Linux it holds up nobody. That is the rest of #4662.
 
 - **`pipe2` needs two numbers before it can fail or succeed:** the flags come first (EINVAL), then the numbers (EMFILE), then the place (EFAULT). With one free, that one stays free, and with a bad address both are free again *(record: `pages`)*. So `pipe2` reserves both numbers first (`Files::open_new`, #4653). They are free again whenever it fails, also if its thread is killed.
-- `F_GETPIPE_SZ` and `F_SETPIPE_SZ` as in pipe(7) *(record: `pages`)*. Not written yet, so they count as an unwritten case, and every pipe has 16 pages. `pages` asks for them.
+- **`F_GETPIPE_SZ` and `F_SETPIPE_SZ`** *(record: `pages`)*. A size is rounded up to a page, or two, or four, and so on. EBADF comes first, for what is no pipe, then EINVAL above 2^31, then EPERM above 1 MiB, and then EBUSY if the pages in the pipe don't fit. A page that has one byte left counts whole. A new size is one turn like any other: its memory is there before, the pages move, and both sides see what is there then. So a writer that sleeps goes on if the pipe grows, as on Linux (200 of 200, by hand). An output of the container is a pipe to a program, but its size is an unwritten case.
 - `O_DIRECT` is an unwritten case.
 - **`readv` belongs to slice 2 as well.** It's `read` with a list, and #4438's `fdio` calls it. The census never saw it. It fills one buffer after the other in one turn, so nobody else gets bytes from in between. It refuses the same lists as `writev`: real Linux answered both alike for 6,216 lists, among them all of up to four pieces from six kinds, with and without a hole in the list itself (7.0.14, by hand). `linux_reads_the_pieces_as_we_do` asks for the most important ones on every machine.
 
@@ -630,10 +630,11 @@ Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_rea
 - `the_last_of_two_children_ends_a_pipe`: one child has written and gone, and the other still has the end.
 - `a_writer_hears_how_much_went_in`: its reader goes while it sleeps in a full pipe. It hears a count, and then EPIPE. Without SIGPIPE, until 2.7.
 - `a_kill_finds_who_sleeps_at_a_pipe`: a parent and two children, all asleep.
+- `a_pipe_has_the_size_that_it_is_given`, and `a_pipe_grows_and_its_writer_goes_on`. `how_much_a_pipe_can_hold`, in `carrick-linux-abi`, asks real Linux too.
 - `one_read_fills_many_buffers`: `readv` and `writev`, and ends that never wait.
 - `a_pipe_that_fails_leaves_no_number`.
 
-*Planted:* `PipeForgetsItsFlags`, and `AReservedNumberIsLost` (2.3). On real machines `programs_that_talk_through_pipes` runs `pingpong` and `thousand`. `pipes` needs SIGPIPE (2.7), `sleepers` needs `kill` too, and `pages` needs 2.2 and the pipe's size.
+*Planted:* `PipeForgetsItsFlags`, `ANewSizeTellsNobody`, `ASmallPipeLosesPages`, and `AReservedNumberIsLost` (2.3). On real machines `programs_that_talk_through_pipes` runs `pingpong` and `thousand`. `pipes` needs SIGPIPE (2.7), `sleepers` needs `kill` too, and `pages` needs 2.2. `pipeszcrossend` waits for the start of an ordinary program.
 
 *Done when* they pass, and the count holds a million times.
 
