@@ -1,0 +1,44 @@
+{
+  "program": "epoll",
+  "arch": "x86_64",
+  "program_sha256": "bd53d34e9352b6477255da6826c625e1258b2d4489b80e21ff4cc788aa6da255",
+  "args": [
+    "old"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 270,
+  "stdout_sha256": "bea9cbb29ae2260a9d93515a5e4e9ec5eb415d75736678166416d30890a742de",
+  "stdout": "epoll_create\n  1 0\n  0 -22\n  -1 -22\n  2^31 - 1 0\n  2^31 -22\n  2^32 -22\n  2^32 + 1 0\nepoll_wait\n  nothing is there 0\n  for 20 milliseconds 0\n  something is there 1\n    for 5\n      events 1\n  room for 0 -22\n  nowhere -14\n  -1 -9\n  a pipe -22\n  a handler hears a signal -4\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      13,
+      14,
+      15,
+      35,
+      39,
+      56,
+      61,
+      62,
+      213,
+      232,
+      233,
+      293
+    ],
+    "unnoticed": []
+  }
+}

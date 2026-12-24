@@ -1,0 +1,40 @@
+{
+  "program": "rt_sigqueueinfo",
+  "arch": "x86_64",
+  "program_sha256": "d5839e744bff4b8c9fd6572e038d6254f79b28a7e2c7f410030ffd9829c80cdf",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2107,
+  "stdout_sha256": "f802b6d70973b6799d7cce76b9f04490b9b330c59623c334516cb17c4653f251",
+  "stdout": "to this process 0\n      signal 10\n      errno 7\n      code -1\n      pid 12345\n      uid 54321\n      the value is right 1\nto this thread 0\n      signal 10\n      errno 7\n      code -1\n      pid 12345\n      uid 54321\n      the value is right 1\nwhich codes may somebody use\n  to this process\n    SI_QUEUE 0\n      and it comes with code -1\n    SI_TIMER 0\n      and it comes with code -2\n    SI_TKILL 0\n      and it comes with code -6\n    -1000 0\n      and it comes with code -1000\n    SI_USER 0\n      and it comes with code 0\n    1000 0\n      and it comes with code 1000\n    SI_KERNEL 0\n      and it comes with code 128\n  to a child\n    SI_QUEUE 0\n    SI_TIMER 0\n    SI_TKILL -1\n    -1000 0\n    SI_USER -1\n    1000 -1\n    SI_KERNEL -1\n  to nobody\n    SI_QUEUE -3\n    SI_TIMER -3\n    SI_TKILL -1\n    -1000 -3\n    SI_USER -1\n    1000 -1\n    SI_KERNEL -1\n  to the first thread of that child\n    SI_QUEUE 0\n    SI_TIMER 0\n    SI_TKILL -1\n    -1000 0\n    SI_USER -1\n    1000 -1\n    SI_KERNEL -1\nno signal, and one that there isn't\n  this process 0\n    65 -22\n    -1 -22\n  a child 0\n    65 -22\n    -1 -22\n  a child, and a code that isn't allowed -1\n    65 -1\n    -1 -1\n  nobody -3\n    65 -3\n    -1 -3\n  0 -3\n    65 -3\n    -1 -3\n  -1 -3\n    65 -3\n    -1 -3\n  a child's group -3\n    65 -3\n    -1 -3\na thread\n  this process, and nobody -3\n    65 -3\n  this process, and a child -3\n    65 -3\n  a child, and this thread -3\n    65 -3\n  nobody, and this thread -3\n    65 -3\n  0, and this thread -22\n    65 -22\n  this process, and 0 -22\n    65 -22\n  this process, and -1 -22\n    65 -22\n  -1, and this thread -22\n    65 -22\nwhat is told is nowhere\n  this process -14\n    in the kernel -14\n    to a thread -14\n  no signal -14\n    in the kernel -14\n    to a thread -14\n  65 -14\n    in the kernel -14\n    to a thread -14\n  nobody -14\n    in the kernel -14\n    to a thread -14\n  0 -14\n    in the kernel -14\n    to a thread -14\nheard since 0\nthe child ends with 0\na second thread tells its own process\n  SI_QUEUE 0\n    to the first thread 0\n  SI_USER -1\n    to the first thread -1\n  the first one has heard 2\n    code -1\n    code -1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      13,
+      14,
+      15,
+      39,
+      56,
+      61,
+      129,
+      186,
+      202,
+      293,
+      297
+    ],
+    "unnoticed": []
+  }
+}

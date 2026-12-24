@@ -227,7 +227,9 @@ fn programs_that_talk_through_pipes() {
 
 /// Cases that ask for something that carrick doesn't have yet, and what that is. It answers ENOSYS there, and `docs/linux.md` says
 /// so. The change that brings it takes the case from here.
-const NOT_YET: [(&str, &str); 8] = [
+const NOT_YET: [(&str, &str); 10] = [
+    ("kill", "`kill`, in 2.7"),
+    ("mprotect", "`mprotect`, in 2.2"),
     ("prlimit64-each", "four limits that nobody holds"),
     ("prlimit64-others", "another process's limits, in 2.7"),
     ("robust_list-others", "another process's list, in 2.7"),

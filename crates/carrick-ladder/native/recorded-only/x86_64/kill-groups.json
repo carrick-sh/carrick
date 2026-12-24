@@ -1,0 +1,40 @@
+{
+  "program": "kill",
+  "arch": "x86_64",
+  "program_sha256": "2604424c541e0f78633de39a26047eccd11d71cb9c483b70808eb4e2350d4f38",
+  "args": [
+    "groups"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 600,
+  "stdout_sha256": "448368f9d58f139cfb8a2cde5ef1fa9fef3ad02e3957968235c4aa79f2524a49",
+  "stdout": "a child leads a group, and has a child there\n  nothing is sent 0\n  a signal that there isn't -22\n  SIGTERM to the group 0\n    both have gone\n    the leader's end 15\nits leader has gone, and somebody has waited for it\n  SIGTERM to the leader 0\n    its end 15\n  the group is still there 0\n  the process isn't -3\n  SIGKILL to the group 0\n    its last one has gone\nnobody in it is alive, and nobody has waited for one\n  nothing is sent 0\n  SIGTERM 0\n  its end 0\n  and then -3\npid 0 is the group of whoever asks\n  SIGUSR1 0\n  its child has heard 1\n      10\n  the one that has sent it has heard 1\n      10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      0,
+      1,
+      3,
+      13,
+      14,
+      15,
+      56,
+      61,
+      62,
+      109,
+      247,
+      293
+    ],
+    "unnoticed": []
+  }
+}

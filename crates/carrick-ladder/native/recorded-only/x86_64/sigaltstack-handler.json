@@ -1,0 +1,38 @@
+{
+  "program": "sigaltstack",
+  "arch": "x86_64",
+  "program_sha256": "c07663340124e17864f3853bf0ae5a51e1601bbc5b44a36e9d042e8a4767e4f0",
+  "args": [
+    "handler"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2636,
+  "stdout_sha256": "17b831f3716fb0e4cfb5beaddbb0919f9e49d5be75eb55ca50b765d0ba8557b5",
+  "stdout": "SA_ONSTACK\n    it runs on 1\n      flags 1\n      at 1\n      size 65536\n    afterwards\n      flags 0\n      at 1\n      size 65536\nwithout SA_ONSTACK\n    it runs on 0\n      flags 0\n      at 1\n      size 65536\n    afterwards\n      flags 0\n      at 1\n      size 65536\nSA_ONSTACK, and there is no such stack\n    it runs on 0\n      flags 2\n      at 0\n      size 0\n    afterwards\n      flags 2\n      at 0\n      size 0\nSS_AUTODISARM\n    it runs on 1\n      flags 2\n      at 0\n      size 0\n    afterwards\n      flags 2147483648\n      at 1\n      size 65536\nSS_AUTODISARM, without SA_ONSTACK\n    it runs on 0\n      flags 2\n      at 0\n      size 0\n    afterwards\n      flags 2147483648\n      at 1\n      size 65536\na handler on that stack tries to change it\n    it runs on 1\n    another one -1\n      flags 1\n      at 1\n      size 65536\n    SS_DISABLE -1\n      flags 1\n      at 1\n      size 65536\n    one that is too small -1\n      flags 1\n      at 1\n      size 65536\n    a wrong flag -1\n      flags 1\n      at 1\n      size 65536\n    the same one -1\n      flags 1\n      at 1\n      size 65536\n    the same one, shorter -1\n      flags 1\n      at 1\n      size 65536\n    afterwards\n      flags 0\n      at 1\n      size 65536\na handler on that stack meets a second signal\n    it runs on 1\n    a second handler\n    it runs on 1\n      flags 1\n      at 1\n      size 65536\n      below the first one's 1\n    and the first one goes on\n    it runs on 1\n      flags 1\n      at 1\n      size 65536\n    afterwards\n      flags 0\n      at 1\n      size 65536\nthe second handler doesn't ask for that stack\n    it runs on 1\n    a second handler\n    it runs on 1\n      flags 1\n      at 1\n      size 65536\n      below the first one's 1\n    and the first one goes on\n    it runs on 1\n      flags 1\n      at 1\n      size 65536\n    afterwards\n      flags 0\n      at 1\n      size 65536\nSS_AUTODISARM, and the handler takes another stack\n    it runs on 1\n      flags 2\n      at 0\n      size 0\n    another one 0\n      flags 0\n      at 2\n      size 65536\n    a second handler\n    it runs on 2\n      flags 1\n      at 2\n      size 65536\n    afterwards\n      flags 2147483648\n      at 1\n      size 65536\na stack that begins at an odd address, and has an odd length\n    it runs on 2\n      its variables are aligned 1\n    the address is still odd 1\n    its size 65534\na child has used up its stack, with SA_ONSTACK\n    it runs on 1\n    it ends with 1792\n  without SA_ONSTACK\n    it ends with 11\n  with SA_ONSTACK, and there is no such stack\n    it ends with 11\n  with SA_ONSTACK, and nothing is there\n    it ends with 11\na handler wants a stack where nothing is\n    the child ends with 11\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      13,
+      14,
+      15,
+      39,
+      56,
+      61,
+      62,
+      131,
+      302
+    ],
+    "unnoticed": []
+  }
+}

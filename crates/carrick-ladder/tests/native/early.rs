@@ -37,16 +37,15 @@ fn the_lists_are_the_page() {
     }
 }
 
-/// A program must pass, or it is only recorded. Never both.
+/// A case must pass, or it is only recorded. Never both. One program can have cases of both kinds.
 #[test]
 fn what_must_pass_isnt_only_recorded() {
-    let must: BTreeSet<&str> = slice_2(TargetArch::Aarch64)
-        .map(|case| case.program)
-        .collect();
-    let both: Vec<_> = early::all()
-        .filter(|spec| must.contains(spec.name))
-        .collect();
-    assert!(both.is_empty(), "{both:?}");
+    for arch in TargetArch::ALL {
+        let must: BTreeSet<&str> = slice_2(arch).map(|case| case.name).collect();
+        let early = SLICES.iter().flat_map(|early| early.cases(arch));
+        let both: Vec<_> = early.filter(|case| must.contains(case.name)).collect();
+        assert!(both.is_empty(), "{both:?}");
+    }
 }
 
 /// Also, no file is left behind by a case that has gone.

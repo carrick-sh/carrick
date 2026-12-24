@@ -1,0 +1,37 @@
+{
+  "program": "select",
+  "arch": "x86_64",
+  "program_sha256": "e4bb72c01d8e8727f19bf27c8360d9d43ab610a2a4cbc2e08d95905ffc25d732",
+  "args": [
+    "signals"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 734,
+  "stdout_sha256": "362f9790f8364fee2bb40407ff6a650c61adb522179fb13cff44911d5b05f85d",
+  "stdout": "SIGUSR1 is blocked, and has come. Meanwhile, no signal is blocked\n  for ever -4\n    heard 1\n      10\n    blocked 1\n      10\n    waiting 0\n  no time -4\n    heard 1\n      10\n    blocked 1\n      10\n    waiting 0\nwrong sets, and no time\n  no set 0\n  no set, and length 0 0\n  no set, and length 4 0\n  length 0 -22\n  length 4 -22\n  length 16 -22\n  length 2^32 + 8 -22\n  nowhere -14\n  nowhere, and length 4 -22\n  the structure itself is nowhere -14\n  in the kernel -14\n  nowhere, and the time too -14\n  a set nowhere, and -1 descriptors -14\n    heard 0\n    blocked 1\n      10\n    waiting 1\n      10\nSIGUSR1 has come, and there is something to read\n  for ever 1\n    it's in the set 1\n    heard 0\n    blocked 1\n      10\n    waiting 1\n      10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      13,
+      14,
+      15,
+      39,
+      62,
+      127,
+      270,
+      293
+    ],
+    "unnoticed": []
+  }
+}

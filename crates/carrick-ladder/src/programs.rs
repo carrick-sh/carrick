@@ -268,8 +268,13 @@ pub const CHILDREN: &[Spec] = &[
 pub const MANUALS: &[Spec] = &[
     linux("getppid"),
     linux("getrandom"),
+    linux("kill"),
+    linux("mprotect"),
     linux("prlimit64"),
     linux("robust_list"),
+    linux("rt_sigaction"),
+    linux("rt_sigprocmask"),
+    linux("sigaltstack"),
     linux("wait4"),
 ];
 
@@ -443,6 +448,8 @@ const SLICE_2: &[Case] = &[
     // What the manuals promise: `MANUALS`.
     Case::plain("getppid"),
     Case::plain("getrandom"),
+    Case::plain("kill"),
+    Case::plain("mprotect"),
     Case::plain("prlimit64"),
     Case {
         name: "prlimit64-each",
@@ -460,6 +467,9 @@ const SLICE_2: &[Case] = &[
         args: &["others"],
         ..Case::plain("robust_list")
     },
+    Case::plain("rt_sigaction"),
+    Case::plain("rt_sigprocmask"),
+    Case::plain("sigaltstack"),
     Case::plain("wait4"),
     Case {
         name: "wait4-clones",

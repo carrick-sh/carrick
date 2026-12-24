@@ -1,0 +1,43 @@
+{
+  "program": "rt_sigaction",
+  "arch": "x86_64",
+  "program_sha256": "80dd32e11cbd5e996993b02af281837507040bc297f778c0cb88e3a3c12be33c",
+  "args": [
+    "handler"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1811,
+  "stdout_sha256": "0344a47ad65f49fef982b2022cdc990e333f8930eaedd6503e1c422c0f568ae1",
+  "stdout": "SIGUSR1, no mask\n  heard 1\n    signal 10\n      blocked meanwhile 2\n      3\n      10\n    blocked afterwards 1\n      3\nSIGUSR1, and SIGTERM in the mask\n  heard 1\n    signal 10\n      blocked meanwhile 3\n      3\n      10\n      15\n    blocked afterwards 1\n      3\nSIGUSR1, and SA_NODEFER\n  heard 1\n    signal 10\n      blocked meanwhile 1\n      3\n    blocked afterwards 1\n      3\nSIGUSR1, SA_NODEFER and SIGTERM\n  heard 1\n    signal 10\n      blocked meanwhile 2\n      3\n      15\n    blocked afterwards 1\n      3\nSIGUSR1, SA_NODEFER and SIGUSR1\n  heard 1\n    signal 10\n      blocked meanwhile 2\n      3\n      10\n    blocked afterwards 1\n      3\nSIGUSR1, and SIGKILL and SIGSTOP in the mask\n  heard 1\n    signal 10\n      blocked meanwhile 2\n      3\n      10\n    blocked afterwards 1\n      3\na handler that sends its own signal, twice\n  heard 3\n      10\n      10\n      10\n  so many at once 1\nwith SA_NODEFER\n  heard 3\n      10\n      10\n      10\n  so many at once 3\nSA_RESETHAND\n    in the handler, it's by default 1\n  heard 1\n    signal 10\n      blocked meanwhile 1\n      10\n    blocked afterwards 0\n  what is left of its flags 1\n  the second one ends the child with 10\na handler that wants only the number\n  gets 12\nSIGUSR1 comes from this process\n    signal 10\n      errno 0\n      code 0\n      from whom it should be 1\n      from the right user 1\na blocked signal waits for its handler\n  heard 1\n      10\nit waits, and then it's ignored\n  heard, with a handler again 0\nit waits, and it's ignored by default\n  heard, with a handler again 0\nit comes while it's blocked and ignored\n  heard, with a handler afterwards 1\n      10\nit comes while it's blocked, and ignored by default\n  heard, with a handler afterwards 1\n      23\na `read` waits, and signals come\n  without SA_RESTART -4\n  with SA_RESTART 8\n    it has read 7\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      13,
+      14,
+      15,
+      24,
+      35,
+      39,
+      56,
+      61,
+      62,
+      102,
+      293
+    ],
+    "unnoticed": []
+  }
+}

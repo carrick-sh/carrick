@@ -1,0 +1,36 @@
+{
+  "program": "rt_sigaction",
+  "arch": "x86_64",
+  "program_sha256": "80dd32e11cbd5e996993b02af281837507040bc297f778c0cb88e3a3c12be33c",
+  "args": [
+    "traps"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2101,
+  "stdout_sha256": "c0f7674c0e30032c7c520f64aa78237a618e029ce1cd2998b9ed8fc459c6a706",
+  "stdout": "an instruction that there isn't\n    signal 4\n      errno 0\n      code 2\n      it tells the right address 1\n      it tells the lower 56 bits of it 1\n      it tells 0 0\n  the child ends with 0\n  the same, and every signal is blocked 4\na breakpoint\n    signal 5\n      errno 0\n      code 128\n      it tells the right address 0\n      it tells the lower 56 bits of it 0\n      it tells 0 1\n  the child ends with 0\n  the same, and every signal is blocked 5\nan instruction that only the kernel may use\n    signal 11\n      errno 0\n      code 128\n      it tells the right address 0\n      it tells the lower 56 bits of it 0\n      it tells 0 1\n  the child ends with 0\n  the same, and every signal is blocked 11\na division by 0\n    signal 8\n      errno 0\n      code 1\n      it tells the right address 1\n      it tells the lower 56 bits of it 1\n      it tells 0 0\n  the child ends with 0\n  the same, and every signal is blocked 8\na read where nothing is, and bit 62 is there too\n    signal 11\n      errno 0\n      code 128\n      it tells the right address 0\n      it tells the lower 56 bits of it 0\n      it tells 0 1\n  the child ends with 0\n  the same, and every signal is blocked 11\na read of the kernel's memory\n    signal 11\n      errno 0\n      code 1\n      it tells the right address 1\n      it tells the lower 56 bits of it 0\n      it tells 0 0\n  the child ends with 0\n  the same, and every signal is blocked 11\na read beyond the end of a file\n    signal 7\n      errno 0\n      code 2\n      it tells the right address 1\n      it tells the lower 56 bits of it 1\n      it tells 0 0\n  the child ends with 0\n  the same, and every signal is blocked 7\nit runs what isn't there\n    signal 11\n      errno 0\n      code 1\n      it tells the right address 1\n      it tells the lower 56 bits of it 1\n      it tells 0 0\n  the child ends with 0\n  the same, and every signal is blocked 11\nit runs a page that isn't for that\n    signal 11\n      errno 0\n      code 2\n      it tells the right address 1\n      it tells the lower 56 bits of it 1\n      it tells 0 0\n  the child ends with 0\n  the same, and every signal is blocked 11\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      8,
+      9,
+      13,
+      14,
+      56,
+      61,
+      257
+    ],
+    "unnoticed": []
+  }
+}
