@@ -686,20 +686,26 @@ impl<S: Sys> Drop for Counted<S> {
 /// What a page map holds for one page. An image's page is never written, counted or freed.
 pub enum PageRef<S: Sys> {
     Ram(Counted<S>),
+    /// A page of an object that has its own. All who have it may write there, and nobody ever copies it.
+    Everybodys(Counted<S>),
     Image(Frame),
 }
 impl<S: Sys> PageRef<S> {
     pub(crate) fn frame(&self) -> Frame {
         match self {
-            PageRef::Ram(page) => page.frame(),
+            PageRef::Ram(page) | PageRef::Everybodys(page) => page.frame(),
             PageRef::Image(frame) => *frame,
         }
     }
 }
+/// Which [`PageRef`] a [`PageSlot`] has, in its lowest two bits.
+const RAM: u64 = 0;
+const IMAGE: u64 = 1;
+const EVERYBODYS: u64 = 2;
 /// An `Option<PageRef>` in 8 bytes, because every fork copies them all.
 #[repr(transparent)]
 pub(crate) struct PageSlot<S: Sys> {
-    /// 0, or twice the frame's number, plus 1 for an image's. Frame 0 is never free memory.
+    /// 0, or four times the frame's number, and which [`PageRef`] it is. Frame 0 is never free memory.
     word: u64,
     from: PhantomData<fn() -> S>,
 }
@@ -712,10 +718,13 @@ impl<S: Sys> PageSlot<S> {
     }
     pub(crate) fn new(page: PageRef<S>) -> PageSlot<S> {
         const { laid_out(size_of::<PageSlot<S>>() == 8) };
-        let word = match page {
-            PageRef::Ram(page) => page.into_frame().0 << 1,
-            PageRef::Image(frame) => frame.0 << 1 | 1,
+        let (frame, kind) = match page {
+            PageRef::Ram(page) => (page.into_frame(), RAM),
+            PageRef::Everybodys(page) if wrong!(ASharedPageIsCopied) => (page.into_frame(), RAM),
+            PageRef::Everybodys(page) => (page.into_frame(), EVERYBODYS),
+            PageRef::Image(frame) => (frame, IMAGE),
         };
+        let word = frame.0 << 2 | kind;
         check(word != 0, "frame 0 isn't free memory");
         PageSlot {
             word,
@@ -723,18 +732,39 @@ impl<S: Sys> PageSlot<S> {
         }
     }
     pub(crate) fn frame(&self) -> Option<Frame> {
-        (self.word != 0).then_some(Frame(self.word >> 1))
+        (self.word != 0).then_some(Frame(self.word >> 2))
     }
     /// Its frame of RAM, which is counted.
     pub(crate) fn counted(&self) -> Option<Frame> {
         self.frame()
-            .filter(|_| self.word & 1 == 0 || wrong!(AnImagePageIsCounted))
+            .filter(|_| self.word & 3 != IMAGE || wrong!(AnImagePageIsCounted))
     }
-    /// Would a write there reach anybody else? An image's page is everybody's.
+    /// Would a write there reach anybody who mustn't see it? An image's page is everybody's to read. A page that is everybody's to
+    /// write isn't meant.
     pub(crate) fn is_shared(&self) -> bool {
+        if self.word & 3 == EVERYBODYS {
+            return false;
+        }
         let shared = |frame| S::memory().frames.is_shared(frame);
         let is_images = self.counted().is_none() && !wrong!(AnImagePageIsWritable);
         self.word != 0 && (is_images || self.counted().is_some_and(shared)) && !wrong!(NobodyCounts)
+    }
+    /// A page that is everybody's, for one more space. `None` if there is none yet.
+    pub(crate) fn for_one_more(&self) -> Option<Counted<S>> {
+        let frame = self.frame()?;
+        S::memory().frames.share(frame);
+        // SAFETY: it was counted for this one just now.
+        Some(unsafe { Counted::from_frame(frame) })
+    }
+    /// This place has the page from now on, and so has whoever gets the answer.
+    pub(crate) fn begins_with(&mut self, page: Counted<S>) -> PageRef<S> {
+        let is_new = self.word == 0 || wrong!(TheSecondBringsItsOwn);
+        check(is_new, "PAGE: an object has two pages for one place");
+        if wrong!(AnObjectKeepsItsPages) {
+            S::memory().frames.share(page.frame())
+        }
+        *self = PageSlot::new(PageRef::Everybodys(page));
+        PageRef::Everybodys(must(self.for_one_more(), "it's there now"))
     }
     /// The same page for one more. From now on nobody may write there. So every CPU has already forgotten that
     /// it could (PAGE).

@@ -1,8 +1,8 @@
 //! Address spaces.
 use crate::{
-    About, Counted, Map, Mapped, NoMemory, PageRef, Pooled, Ref, Sys, Vacant,
+    About, Counted, Map, Mapped, NoMemory, PageNr, PageRef, Pooled, Ref, Sys, Vacant,
     frames::PageSlot,
-    object::{Below, Copied},
+    object::{Below, Brings, Copied},
     tables::{Missing, Shootdown, Spare, Tables},
 };
 use carrick_arch::{Access, Arch, Frame, PAGE, Pages, Rights, UserVa, VaRange};
@@ -427,11 +427,11 @@ struct Front<S: Sys> {
     blocks: Map<BlockNr, Block<S>, S>,
 }
 /// The slots of 2 MiB, in a frame of their own. They are as many as one page table has entries, and for the same pages.
-struct Block<S: Sys>(Counted<S>);
+pub(crate) struct Block<S: Sys>(Counted<S>);
 const SLOTS: usize = PAGE / size_of::<u64>();
 /// Which block, counted from address 0.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct BlockNr(usize);
+pub(crate) struct BlockNr(usize);
 impl BlockNr {
     fn of(va: UserVa) -> BlockNr {
         BlockNr(index(va.get() / PAGE as u64) / SLOTS)
@@ -456,8 +456,16 @@ impl BlockNr {
 fn place(va: UserVa) -> usize {
     index(va.get() / PAGE as u64) % SLOTS
 }
+impl BlockNr {
+    /// For an object, which counts its pages from 0. And which place in the block.
+    ///
+    /// Bare: an index into the block.
+    pub(crate) fn of_page(PageNr(nr): PageNr) -> (BlockNr, usize) {
+        (BlockNr(index(nr) / SLOTS), index(nr) % SLOTS)
+    }
+}
 /// A block without pages, and its place in the list. Both are taken before the lock.
-struct NewBlock<S: Sys>(Vacant<BlockNr, Block<S>, S>, Block<S>);
+pub(crate) struct NewBlock<S: Sys>(Vacant<BlockNr, Block<S>, S>, Block<S>);
 impl<S: Sys> NewBlock<S> {
     fn take<H: MaySleep>(at: &mut At<'_, H>) -> Result<NewBlock<S>, NoMemory> {
         // The frame comes last. So if either is missing, no frame was taken for nothing.
@@ -468,14 +476,20 @@ impl<S: Sys> NewBlock<S> {
         let vacant = Vacant::new(at)?;
         Ok(NewBlock(vacant, Block(S::memory().frames.take(at)?)))
     }
+    /// Nobody has touched a page of it.
+    pub(crate) fn goes_into(self, all: &mut Map<BlockNr, Block<S>, S>, nr: BlockNr) {
+        let NewBlock(room, block) = self;
+        let old = all.insert(room, nr, block);
+        check(old.is_none(), "PAGE: a block takes the place of another")
+    }
 }
 impl<S: Sys> Block<S> {
-    fn slots(&self) -> &[PageSlot<S>; SLOTS] {
+    pub(crate) fn slots(&self) -> &[PageSlot<S>; SLOTS] {
         // SAFETY: the frame is this block's alone. It began as zeros, which are empty slots, and
         // nobody writes there in another way.
         unsafe { S::A::window(self.0.frame()).cast().as_ref() }
     }
-    fn slots_mut(&mut self) -> &mut [PageSlot<S>; SLOTS] {
+    pub(crate) fn slots_mut(&mut self) -> &mut [PageSlot<S>; SLOTS] {
         // SAFETY: as above.
         unsafe { S::A::window(self.0.frame()).cast().as_mut() }
     }
@@ -520,9 +534,8 @@ impl<S: Sys> Front<S> {
     fn block_from(&self, nr: BlockNr) -> Option<BlockNr> {
         self.blocks.starting_at(&nr).map(|(nr, _)| *nr)
     }
-    fn add(&mut self, nr: BlockNr, NewBlock(room, block): NewBlock<S>) {
-        let old = self.blocks.insert(room, nr, block);
-        check(old.is_none(), "PAGE: a block takes the place of another")
+    fn add(&mut self, nr: BlockNr, block: NewBlock<S>) {
+        block.goes_into(&mut self.blocks, nr)
     }
     /// Nothing is in it any more. Says how many page tables nobody needs now that it's gone: its own, and one for each 1 GiB
     /// and each 512 GiB around it in which no other block is.
@@ -1040,7 +1053,7 @@ impl<S: Sys> Space<S> {
         }
         Ok(())
     }
-    /// Nobody may write to any page, once `old` is released. It has to be, also after a kill.
+    /// Nobody may write to any page that a child gets a copy of, once `old` is released. It has to be, also after a kill.
     fn freeze(
         &self,
         at: &mut At<'_, LayoutL>,
@@ -1049,6 +1062,9 @@ impl<S: Sys> Space<S> {
         old: &mut Shootdown<'_, S>,
     ) -> Result<(), Killed> {
         for (start, mapping) in layout.each() {
+            if mapping.what.is_shared() && !wrong!(AForkTakesWriteAway) {
+                continue;
+            }
             let to = mapping.rights.map(|rights| Rights {
                 write: false,
                 ..rights
@@ -1168,7 +1184,6 @@ impl<S: Sys> Space<S> {
         let pages = mapping.pages;
         let n = index((va.get() - start.get()) / PAGE as u64);
         let page = page_of(VaRange { start, pages }, n);
-        let below = mapping.what.below(Pages(n));
         let there = self.tables.with(at, |tables, _| tables.look(page));
         let trusts = wrong!(ATouchLooksOnce) && has.page.is_some();
         if !trusts && there.is_ok_and(|now| now.is_some_and(|now| may(now, access))) {
@@ -1184,30 +1199,38 @@ impl<S: Sys> Space<S> {
             found = Found::Nothing
         }
         let writes = matches!(access, Access::Write);
-        let does = match (&found, below) {
-            (Found::Own, _) => Does::Keep,
-            (Found::Shared(old), _) if writes => Does::Fill(Some(Copied::all_of(*old))),
-            (Found::Shared(_), _) => Does::Keep,
-            (Found::NoBlock | Found::Nothing, Below::Zeros) => Does::Fill(None),
-            (Found::NoBlock | Found::Nothing, Below::Image(old))
-                if writes || wrong!(AReadTakesACopy) =>
-            {
-                Does::Fill(Some(Copied::all_of(old)))
-            }
-            (Found::NoBlock | Found::Nothing, Below::Image(its)) => Does::Show(its),
-            (Found::NoBlock | Found::Nothing, Below::Damaged(its)) => Does::Fill(Some(its)),
-            (Found::NoBlock | Found::Nothing, Below::Nothing) => {
-                if !wrong!(PastTheEndIsZeros) {
-                    return Err(NotYet::Never(TouchError::PastTheEnd));
-                }
-                Does::Fill(None)
-            }
-        };
-        let needs = Needs {
-            page: matches!(does, Does::Fill(_)),
+        let mut needs = Needs {
+            page: false,
             block: matches!(found, Found::NoBlock),
+            their_block: false,
             tables: there.err().unwrap_or(Missing(0)),
         };
+        let does = match &found {
+            Found::Own => Does::Keep,
+            Found::Shared(old) if writes => Does::Fill(Some(Copied::all_of(*old))),
+            Found::Shared(_) => Does::Keep,
+            Found::NoBlock | Found::Nothing => match mapping.what.below(Pages(n)) {
+                Below::Zeros => Does::Fill(None),
+                Below::Image(old) if writes || wrong!(AReadTakesACopy) => {
+                    Does::Fill(Some(Copied::all_of(old)))
+                }
+                Below::Image(its) => Does::Show(PageRef::Image(its)),
+                Below::Damaged(its) => Does::Fill(Some(its)),
+                Below::Nothing if wrong!(PastTheEndIsZeros) => Does::Fill(None),
+                Below::Nothing => return Err(NotYet::Never(TouchError::PastTheEnd)),
+                // Everything else has to be there before, so that nobody brings a page and then can't have it.
+                Below::Everybodys(_) if !has.enough(&needs) => return Err(NotYet::Lacks(needs)),
+                Below::Everybodys(its) => match its.get(at, has.for_everybody()) {
+                    Ok(page) => Does::Show(page),
+                    Err(lacks) => {
+                        needs.page = lacks.page;
+                        needs.their_block = lacks.block;
+                        return Err(NotYet::Lacks(needs));
+                    }
+                },
+            },
+        };
+        needs.page = matches!(does, Does::Fill(_));
         if !has.enough(&needs) {
             if wrong!(BreakTakesOutFirst) && !needs.block {
                 self.replace(at, &mut layout.front, page, None, None, has)
@@ -1223,9 +1246,16 @@ impl<S: Sys> Space<S> {
         if let Some(block) = has.block.take_if(|_| needs.block) {
             layout.front.add(BlockNr::of(page), block)
         }
+        // Before any entry says that it may run.
+        let forgets = match &does {
+            Does::Keep => false,
+            Does::Show(_) => wrong!(ImageCodeNotPublished),
+            Does::Fill(Some(_)) => wrong!(CopiedCodeNotPublished),
+            Does::Fill(None) => wrong!(ZerosNotPublished),
+        };
         let new = match does {
             Does::Keep => None,
-            Does::Show(its) => Some(PageRef::Image(its)),
+            Does::Show(its) => Some(its),
             Does::Fill(old) => {
                 let new = must(has.page.take(), "it has all that it needs");
                 if let Some(old) = old
@@ -1240,13 +1270,6 @@ impl<S: Sys> Space<S> {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
             mem::forget(layout.front.slot_mut(page).share());
         }
-        // Before any entry says that it may run.
-        let forgets = match does {
-            Does::Keep => false,
-            Does::Show(_) => wrong!(ImageCodeNotPublished),
-            Does::Fill(Some(_)) => wrong!(CopiedCodeNotPublished),
-            Does::Fill(None) => wrong!(ZerosNotPublished),
-        };
         if let Some(new) = &new
             && rights.execute
             && !forgets
@@ -1295,12 +1318,11 @@ impl<S: Sys> Space<S> {
 }
 
 /// What becomes of a page's place in the set.
-#[derive(Clone, Copy)]
-enum Does {
+enum Does<S: Sys> {
     /// It stays. Only its entry is missing, or doesn't allow enough.
     Keep,
-    /// The image's own page goes there, and it takes no memory.
-    Show(Frame),
+    /// The object's own page goes there, and it takes no memory of the space's.
+    Show(PageRef<S>),
     /// A page of the space's own goes there: a copy of this, or zeros.
     Fill(Option<Copied>),
 }
@@ -1309,6 +1331,8 @@ struct Needs {
     /// The page itself, or a copy of it.
     page: bool,
     block: bool,
+    /// One of the object's.
+    their_block: bool,
     tables: Missing,
 }
 /// Memory for a repair, taken while nothing is held. What is left over goes back, and is counted.
@@ -1318,6 +1342,7 @@ struct Needs {
 struct Supplies<S: Sys> {
     page: Option<Counted<S>>,
     block: Option<NewBlock<S>>,
+    their_block: Option<NewBlock<S>>,
     tables: Spare<S>,
 }
 impl<S: Sys> Drop for Supplies<S> {
@@ -1325,8 +1350,8 @@ impl<S: Sys> Drop for Supplies<S> {
         if wrong!(UnusedIsntCounted) {
             return;
         }
-        let one = usize::from(self.page.is_some()) + usize::from(self.block.is_some());
-        for _ in 0..one + self.tables.left() {
+        let blocks = self.block.iter().chain(&self.their_block).count();
+        for _ in 0..usize::from(self.page.is_some()) + blocks + self.tables.left() {
             S::count(Count::FrameUnused)
         }
     }
@@ -1336,12 +1361,20 @@ impl<S: Sys> Supplies<S> {
         Supplies {
             page: None,
             block: None,
+            their_block: None,
             tables: Spare::none(),
+        }
+    }
+    fn for_everybody(&mut self) -> Brings<'_, S> {
+        Brings {
+            page: &mut self.page,
+            block: &mut self.their_block,
         }
     }
     fn enough(&self, needs: &Needs) -> bool {
         (self.page.is_some() || !needs.page)
             && (self.block.is_some() || !needs.block)
+            && (self.their_block.is_some() || !needs.their_block)
             && self.tables.covers(needs.tables)
     }
     fn take<H: MaySleep>(&mut self, at: &mut At<'_, H>, needs: Needs) -> Result<(), NoMemory> {
@@ -1359,6 +1392,9 @@ impl<S: Sys> Supplies<S> {
                 mem::forget(self.page.take())
             }
             self.block = Some(block?)
+        }
+        if needs.their_block && self.their_block.is_none() {
+            self.their_block = Some(NewBlock::take(at)?)
         }
         if !self.tables.covers(needs.tables) {
             self.tables.fill(at, needs.tables)?

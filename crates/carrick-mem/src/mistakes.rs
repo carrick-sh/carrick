@@ -352,6 +352,16 @@ carrick_wire::mistakes! {
     StrangersAreJoined => ["carrick-ladder objects::strangers_stay_apart" says "one mapping: a page is left out"];
     /// A program runs an image's page, and the CPUs have never heard that it's code.
     ImageCodeNotPublished => ["carrick-ladder objects::an_images_code_runs" says "it runs other code"];
+    /// After a fork, whoever writes to shared memory gets a page of its own.
+    ASharedPageIsCopied => ["carrick-ladder rows::both_find_the_same_new_page" says "a page of shared memory"];
+    /// Two programs bring the same page of shared memory, and the second one doesn't look again.
+    TheSecondBringsItsOwn => ["carrick-ladder rows::two_bring_one_page_at_once" says "each sees what both wrote"];
+    /// A fork makes shared memory read-only for a while, and the parent faults at each page.
+    AForkTakesWriteAway => ["carrick-ladder rows::a_fork_leaves_shared_memory_open" says "a fork"];
+    /// The last mapping of shared memory goes, and its pages stay behind.
+    AnObjectKeepsItsPages => ["carrick-ladder rows::the_last_one_frees_it" says "shared memory stayed behind"];
+    /// Two pieces of shared memory side by side become one mapping, and the second one shows the first one's object.
+    AllNewMemoryIsOne => ["carrick-ladder rows::what_is_left_shows_the_same_pages" says "two objects side by side"];
     /// Somebody who may only read a shared file gets the right to write to it.
     ProtectGivesMore => ["carrick-ladder objects::protect_cant_give_more" says "later"];
     /// A copy that was stopped goes on, and writes to its beginning once more.

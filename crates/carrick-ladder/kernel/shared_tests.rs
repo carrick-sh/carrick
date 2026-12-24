@@ -59,7 +59,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
     true
 }
 /// Only the first CPU does `test`, once in each round. So whatever is counted meanwhile is of its doing.
-fn alone(cx: &mut Cx, test: fn(&mut Cx)) {
+pub fn alone(cx: &mut Cx, test: fn(&mut Cx)) {
     for _ in 0..cx.rounds() {
         if cx.cpu.0 == 0 {
             test(cx)
@@ -123,8 +123,8 @@ fn see<const N: usize>(cx: &mut Cx, space: &Space, pages: [usize; N]) -> [u8; N]
 }
 
 /// In that order: faults, flushes, copied pages.
-type Cost = [u64; 3];
-fn cost(cx: &mut Cx, step: impl FnOnce(&mut Cx) -> u64) -> Cost {
+pub type Cost = [u64; 3];
+pub fn cost(cx: &mut Cx, step: impl FnOnce(&mut Cx) -> u64) -> Cost {
     let before = OneEach::counts();
     let faults = step(cx);
     let after = OneEach::counts();

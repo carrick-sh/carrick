@@ -1,25 +1,44 @@
 //! What a space can map beside pages of its own: a file's, or memory that several programs share.
-use crate::{ImageBytes, NoMemory, PageNr, Pooled, Ref, Sys};
+use crate::{
+    Counted, ImageBytes, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Sys,
+    space::{Block, BlockNr, NewBlock},
+};
 use carrick_arch::{Frame, PAGE, Pages, Rights};
-use carrick_sync::{At, Drain, MaySleep};
-use carrick_wire::{image::FileBytes, wrong};
-use core::marker::PhantomData;
+use carrick_sync::{At, Drain, Law, Level, Locked, MaySleep, PagesL};
+use carrick_wire::{image::FileBytes, must, wrong};
+use core::ptr;
 
 /// Pages that spaces can map: a file's, or shared memory.
 ///
 /// **Nobody owns a page of an image.** It's there for as long as the machine, nobody in the machine can write to it, and
 /// nobody counts it. So an object over an image only says which pages are meant, and two objects of one file are as good as
 /// one.
+///
+/// **Shared memory has pages of its own.** Each comes with the first touch, whoever does that, and all who map the object find
+/// that one. It stays for as long as the object, and that's until the last mapping of it has gone.
 pub struct MemObject<S: Sys> {
-    back: Back,
-    of: PhantomData<fn() -> S>,
+    back: Back<S>,
 }
 /// Where its pages come from.
-enum Back {
-    Image { image: ImageBytes, file: FileBytes },
+enum Back<S: Sys> {
+    Image {
+        image: ImageBytes,
+        file: FileBytes,
+    },
+    Zeros {
+        len: Pages,
+        touched: Locked<Touched<S>, PagesL, S>,
+    },
+}
+/// The pages of an object that somebody has touched.
+struct Touched<S: Sys>(Map<BlockNr, Block<S>, S>);
+impl<S: Sys> Law for Touched<S> {
+    /// Nobody waits for a page: whoever finds none brings it.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> Pooled for MemObject<S> {
-    /// An image's pages stay where they are.
+    /// An image's pages stay where they are. Its own go with its fields. If a CPU may still know of one, the space that had it
+    /// has counted it too, and lets go only after a flush.
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl<S: Sys> MemObject<S> {
@@ -29,22 +48,40 @@ impl<S: Sys> MemObject<S> {
         image: ImageBytes,
         file: FileBytes,
     ) -> Result<Ref<MemObject<S>>, NoMemory> {
-        let back = Back::Image { image, file };
-        let of = PhantomData;
-        Ref::new(at, &S::memory().objects, MemObject { back, of })
+        MemObject::new(at, Back::Image { image, file })
+    }
+    /// Memory that begins as zeros, for all who will map it.
+    pub fn zeros<H: MaySleep>(
+        at: &mut At<'_, H>,
+        len: Pages,
+    ) -> Result<Ref<MemObject<S>>, NoMemory> {
+        let touched = Locked::new(Touched(Map::new()));
+        MemObject::new(at, Back::Zeros { len, touched })
+    }
+    fn new<H: MaySleep>(at: &mut At<'_, H>, back: Back<S>) -> Result<Ref<MemObject<S>>, NoMemory> {
+        Ref::new(at, &S::memory().objects, MemObject { back })
     }
     fn has_the_pages_of(&self, other: &MemObject<S>) -> bool {
-        let (
-            Back::Image { image, file },
-            Back::Image {
-                image: its,
-                file: of,
-            },
-        ) = (&self.back, &other.back);
-        image.is(its) && file == of
+        match (&self.back, &other.back) {
+            (
+                Back::Image { image, file },
+                Back::Image {
+                    image: its,
+                    file: of,
+                },
+            ) => image.is(its) && file == of,
+            (Back::Zeros { .. }, Back::Zeros { .. }) => {
+                ptr::eq(self, other) || wrong!(AllNewMemoryIsOne)
+            }
+            (Back::Image { .. } | Back::Zeros { .. }, _) => false,
+        }
     }
-    fn page(&self, nr: PageNr) -> Below {
-        let Back::Image { image, file } = &self.back;
+    fn page(&self, nr: PageNr) -> Below<'_, S> {
+        let (image, file) = match &self.back {
+            Back::Image { image, file } => (image, file),
+            Back::Zeros { len, .. } if nr >= PageNr(0).behind(*len) => return Below::Nothing,
+            Back::Zeros { touched, .. } => return Below::Everybodys(Everybodys { touched, nr }),
+        };
         let Some(from) = image.frame(*file, nr) else {
             return Below::Nothing;
         };
@@ -116,8 +153,10 @@ impl Copied {
     }
 }
 /// What a program finds in a page of a mapping, as long as its space has none of its own there.
-pub(crate) enum Below {
+pub(crate) enum Below<'a, S: Sys> {
     Zeros,
+    /// The object's own page, there or not yet.
+    Everybodys(Everybodys<'a, S>),
     /// The image's own page, which nobody may write to.
     Image(Frame),
     /// The same, but only this much of it is the file's.
@@ -125,7 +164,61 @@ pub(crate) enum Below {
     /// The object has no such page.
     Nothing,
 }
+/// A page of shared memory.
+pub(crate) struct Everybodys<'a, S: Sys> {
+    touched: &'a Locked<Touched<S>, PagesL, S>,
+    nr: PageNr,
+}
+/// Memory for one, taken while nothing is held.
+pub(crate) struct Brings<'a, S: Sys> {
+    pub page: &'a mut Option<Counted<S>>,
+    pub block: &'a mut Option<NewBlock<S>>,
+}
+/// What has to be there first.
+pub(crate) struct Lacks {
+    pub page: bool,
+    pub block: bool,
+}
+impl<S: Sys> Everybodys<'_, S> {
+    /// The page, for one more. If nobody has touched it yet, it comes from `brings`. If that isn't enough, nothing has changed.
+    ///
+    /// The look and what follows are one hold of the lock. So of two spaces that bring a page, the second finds the first one's.
+    pub(crate) fn get<H: Level>(
+        self,
+        at: &mut At<'_, H>,
+        brings: Brings<'_, S>,
+    ) -> Result<PageRef<S>, Lacks> {
+        let (block, place) = BlockNr::of_page(self.nr);
+        self.touched.with(at, |Touched(all), _| {
+            let there = all.get(&block);
+            let slot = there.and_then(|block| block.slots().get(place));
+            let page = slot.and_then(|slot| slot.for_one_more());
+            let brings_another = wrong!(TheSecondBringsItsOwn) && brings.page.is_some();
+            if let Some(page) = page.filter(|_| !brings_another) {
+                return Ok(PageRef::Everybodys(page));
+            }
+            let lacks = Lacks {
+                page: brings.page.is_none(),
+                block: there.is_none() && brings.block.is_none(),
+            };
+            if lacks.page || lacks.block {
+                return Err(lacks);
+            }
+            if there.is_none() {
+                must(brings.block.take(), "it's there").goes_into(all, block)
+            }
+            let page = must(brings.page.take(), "it's there");
+            let slot = all.get_mut(&block);
+            let slot = slot.and_then(|block| block.slots_mut().get_mut(place));
+            Ok(must(slot, "a block has a place for it").begins_with(page))
+        })
+    }
+}
 impl<S: Sys> Mapped<S> {
+    /// All who have its pages may write there, if they may write at all. So a fork takes no right away.
+    pub(crate) fn is_shared(&self) -> bool {
+        matches!(self, Mapped::Shared(_))
+    }
     fn source(&self) -> Option<&Source<S>> {
         match self {
             Mapped::Reserved | Mapped::Private(None) => None,
@@ -165,7 +258,7 @@ impl<S: Sys> Mapped<S> {
         }
     }
     /// So many of its pages come before that one.
-    pub(crate) fn below(&self, before: Pages) -> Below {
+    pub(crate) fn below(&self, before: Pages) -> Below<'_, S> {
         self.source().map_or(Below::Zeros, |source| {
             source.object.page(source.first.behind(before))
         })

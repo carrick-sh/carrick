@@ -4,6 +4,8 @@
 mod cx;
 #[path = "../kernel/memory_tests.rs"]
 mod memory_tests;
+#[path = "../kernel/object_tests.rs"]
+mod object_tests;
 mod objects;
 #[path = "../kernel/shared_tests.rs"]
 mod shared_tests;
@@ -90,7 +92,12 @@ mod rows {
 
     const RAM: u64 = 64 << 20;
     fn row(cx: &mut Cx, name: &str) {
-        let rows = [memory_tests::row, space_tests::row, shared_tests::row];
+        let rows = [
+            memory_tests::row,
+            space_tests::row,
+            shared_tests::row,
+            object_tests::row,
+        ];
         let known = rows.iter().any(|row| row(cx, name));
         assert!(known, "{name} isn't in these files");
         memory_tests::check(cx)
@@ -161,6 +168,11 @@ mod rows {
         a_fork_in_the_middle_of_a_touch: 100;
         a_touch_waits_for_a_fork: 100;
         a_touch_comes_between_two_pieces: 30;
+        both_find_the_same_new_page: 5;
+        a_fork_leaves_shared_memory_open: 20;
+        the_last_one_frees_it: 20;
+        what_is_left_shows_the_same_pages: 20;
+        two_bring_one_page_at_once: 100;
     }
     #[test]
     fn an_old_page_goes_after_the_flush() {
@@ -1569,6 +1581,58 @@ fn a_repair_without_memory_changes_nothing() {
             assert_eq!(
                 refused,
                 [[1, 0], [4, 1]],
+                "frames and pieces that were refused"
+            );
+        })
+    })
+}
+/// A child touches shared memory, and something is missing: for itself, or for the object. Then nothing is there that wasn't
+/// before, for nobody. Once there is memory, both have the same page.
+#[test]
+fn shared_memory_that_doesnt_come() {
+    alone("shared_memory_that_doesnt_come", || {
+        once(16 << 20, |cx| {
+            let refused = [false, true].map(|is_there| {
+                each_refused(cx, |cx, refuse, now| {
+                    let at = pages(1, 1).start;
+                    let parent = Active::own(cx).leave();
+                    let child = Active::with(cx, &parent, |cx, space| {
+                        object_tests::share(cx, space, pages(0, 3), WRITE);
+                        let child = shared_tests::fork(cx, space);
+                        if is_there {
+                            shared_tests::write(cx, space, at, 1).expect("it may be written");
+                        }
+                        child
+                    });
+                    now(cx);
+                    let no = Active::with(cx, &child, |cx, space| {
+                        let (wrote, no) = refuse.during(|| shared_tests::write(cx, space, at, 77));
+                        if no {
+                            assert!(matches!(wrote, Err(TouchError::NoMemory)));
+                            assert_eq!(
+                                shared_tests::glances(at),
+                                None,
+                                "it's there without memory"
+                            );
+                            let was =
+                                shared_tests::read(cx, space, at).expect("now there is memory");
+                            assert_eq!(was.0, u8::from(is_there), "what was there before");
+                            shared_tests::write(cx, space, at, 77).expect("it may be written");
+                        }
+                        no
+                    });
+                    let was = Active::with(cx, &parent, |cx, space| {
+                        shared_tests::read(cx, space, at).expect("it may be read").0
+                    });
+                    assert_eq!(was, 77, "the parent has another page");
+                    no
+                })
+            });
+            // A block and three page tables for the child. If nobody has touched the page, a block for the object, and the page
+            // itself. And one piece where they are listed.
+            assert_eq!(
+                refused,
+                [[6, 1], [4, 1]],
                 "frames and pieces that were refused"
             );
         })
