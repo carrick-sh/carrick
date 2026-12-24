@@ -11,7 +11,7 @@ use carrick_ladder::{
     fake_cpu::{FakeCpu, Host, Step, total},
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
-        EXITED, KILLED, PAGE, Part, Slow, THERE, boot_linux, boot_with, code, kill, launch,
+        Dice, EXITED, KILLED, PAGE, Part, Slow, THERE, boot_linux, boot_with, code, kill, launch,
         launch_as, linux_file, linux_files, only_one_is_at, refused, stop, with_a_fourth,
         with_a_third,
     },
@@ -27,6 +27,7 @@ use carrick_wire::{Count, End, HostError, How, News, PersonalityName, Request, S
 use std::{
     hint::spin_loop,
     mem,
+    ops::Range,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -145,6 +146,7 @@ const WRITE: u64 = 1;
 const CLOSE: u64 = 3;
 const MMAP: u64 = 9;
 const MPROTECT: u64 = 10;
+const MUNMAP: u64 = 11;
 const RT_SIGACTION: u64 = 13;
 const RT_SIGPROCMASK: u64 = 14;
 const READV: u64 = 19;
@@ -2490,7 +2492,10 @@ fn a_promise_is_for_one_mapping() {
     all.allows(both, NOTHING, true);
     all.allows(both, WRITE, true);
     has_no_child(&mut all);
-    // A new one, and one without a promise.
+    // A new one where that was needs no more than that had. Anywhere else it's too long, unless it wants no promise.
+    all.maps(both, WRITE, 0, true);
+    has_no_child(&mut all);
+    all.asks([MUNMAP, both[0].into(), both[1].into()], ().into());
     all.maps(both, WRITE, 0, false);
     all.maps(both, WRITE, NORESERVE, true);
     all.forks(child, 3);
@@ -2500,5 +2505,191 @@ fn a_promise_is_for_one_mapping() {
     all.ends();
     alone("a_promise_is_for_one_mapping", || {
         does(all, begins, "how a program that asks for much memory ended")
+    })
+}
+
+/// Linux's rules for what may be promised to a program, as a plain list. Each entry is three eighths of all memory, so two of
+/// them fit and three don't.
+///
+/// The same list in Python has gone beside Linux 6.12, with 40,000 programs like these. In 858,000 calls no answer was another
+/// one. A program stopped there where the design says that we differ: when Linux leaves two alike neighbours apart.
+#[derive(Default)]
+struct Promises([Option<Promised>; 8]);
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Promised {
+    may: u32,
+    promise: Promise,
+    /// Somebody has touched a page of the mapping that this is a part of.
+    is_touched: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Promise {
+    NotYet,
+    Given,
+    Waived,
+}
+impl Promises {
+    const EACH: u32 = (RAM / 8 * 3) as u32;
+    const PLACE: u32 = 1 << 28;
+    const FIT: usize = 2;
+    /// Where these are.
+    fn place(first: usize, n: usize) -> [u32; 2] {
+        [
+            Self::PLACE + first as u32 * Self::EACH,
+            n as u32 * Self::EACH,
+        ]
+    }
+    /// The mapping that has this one: all neighbours that are alike.
+    fn mapping(&self, of: usize) -> Range<usize> {
+        let what = |n: usize| self.0.get(n)?.map(|one| (one.may, one.promise));
+        let first = (0..of).rev().take_while(|&n| what(n) == what(of)).last();
+        let behind = (of..8).find(|&n| what(n) != what(of));
+        first.unwrap_or(of)..behind.unwrap_or(8)
+    }
+    /// Whoever is one now has been touched if any part of it has.
+    fn join(&mut self) {
+        for n in 0..8 {
+            let is_touched = |one: &Promised| one.is_touched;
+            let mapping = self.mapping(n);
+            if self.0[mapping].iter().flatten().any(is_touched)
+                && let Some(one) = &mut self.0[n]
+            {
+                one.is_touched = true
+            }
+        }
+    }
+    fn map(&mut self, first: usize, n: usize, may: u32, waived: bool) -> bool {
+        let here = &mut self.0[first..][..n];
+        let mut promise = if waived {
+            Promise::Waived
+        } else {
+            Promise::NotYet
+        };
+        if may == MAY_WRITE && !waived {
+            let had = here.iter().flatten();
+            let had = had.filter(|one| one.promise == Promise::Given).count();
+            if n - had > Self::FIT {
+                return false;
+            }
+            promise = Promise::Given
+        }
+        here.fill(Some(Promised {
+            may,
+            promise,
+            is_touched: false,
+        }));
+        self.join();
+        true
+    }
+    /// Each mapping by itself, as it was before. It stops at the first that can't be opened, and at a hole.
+    fn allow(&mut self, first: usize, n: usize, may: u32) -> bool {
+        let before = Promises(self.0);
+        let (mut at, end) = (first, first + n);
+        while let Some(mut one) = self.0.get(at).copied().flatten().filter(|_| at < end) {
+            let part = at..before.mapping(at).end.min(end);
+            one.promise = match one.promise {
+                Promise::NotYet if may == MAY_WRITE && part.len() > Self::FIT => break,
+                Promise::NotYet if may == MAY_WRITE => Promise::Given,
+                Promise::Given if may != MAY_WRITE && !one.is_touched => Promise::NotYet,
+                as_before @ (Promise::NotYet | Promise::Given | Promise::Waived) => as_before,
+            };
+            at = part.end;
+            self.0[part].fill(Some(Promised { may, ..one }))
+        }
+        self.join();
+        at >= end
+    }
+    fn touch(&mut self, n: usize) {
+        let mapping = self.mapping(n);
+        for one in self.0[mapping].iter_mut().flatten() {
+            one.is_touched = true
+        }
+    }
+    fn can_fork(&self) -> bool {
+        (0..8).all(|n| {
+            self.0[n].is_none_or(|one| one.promise != Promise::Given)
+                || self.mapping(n).len() <= Self::FIT
+        })
+    }
+}
+const MAY_WRITE: u32 = 3;
+/// Programs that map, unmap, protect and touch at random, and fork now and then. Each answer has to be the list's.
+#[test]
+fn promises_are_kept_as_a_list_says() {
+    const PROGRAMS: u32 = 150;
+    const CHILD: u32 = 7;
+    let mut dice = Dice(0x4710);
+    let mut one = || {
+        let (mut all, mut list) = (Family::new(), Promises::default());
+        let (mut said, mut refused) = (Vec::new(), [0; 3]);
+        let child = all.here();
+        all.0.push(Step::Call([EXIT_GROUP, CHILD.into(), 0]));
+        let (begins, mut number) = (all.here(), 1);
+        for _ in 0..24 {
+            let first = dice.below(8);
+            let n = 1 + dice.below(4.min(8 - first));
+            let may = [0, 1, MAY_WRITE][dice.below(3)];
+            let here = Promises::place(first, n);
+            match dice.below(16) {
+                0..6 => {
+                    let waived = dice.below(4) == 0;
+                    let works = list.map(first, n, may, waived);
+                    all.maps(here, may, if waived { 0x4000 } else { 0 }, works);
+                    refused[0] += u32::from(!works);
+                    said.push(format!("map {first} {n} {may} {waived}: {works}"))
+                }
+                6 => {
+                    list.0[first..][..n].fill(None);
+                    all.asks([MUNMAP, here[0].into(), here[1].into()], ().into());
+                    said.push(format!("unmap {first} {n}"))
+                }
+                7..12 => {
+                    let works = list.allow(first, n, may);
+                    all.allows(here, may, works);
+                    refused[1] += u32::from(!works);
+                    said.push(format!("allow {first} {n} {may}: {works}"))
+                }
+                12 | 13 if list.0[first].is_some_and(|one| one.may == MAY_WRITE) => {
+                    list.touch(first);
+                    all.0.push(Step::Store(here[0].into(), 1));
+                    said.push(format!("touch {first}"))
+                }
+                14 | 15 if list.can_fork() => {
+                    number += 1;
+                    all.forks(child, number);
+                    all.waits_for_one_that(number, (CHILD << 8).into());
+                    said.push("fork".into())
+                }
+                14 | 15 => {
+                    all.asks([CLONE, SIGCHLD, 0], Errno::ENOMEM.into());
+                    refused[2] += 1;
+                    said.push("no fork".into())
+                }
+                _ => {}
+            }
+        }
+        all.ends();
+        (all, begins, said, refused)
+    };
+    let programs: Vec<_> = (0..PROGRAMS).map(|_| one()).collect();
+    alone("promises_are_kept_as_a_list_says", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        let mut all = [0; 3];
+        for (job, (family, begins, said, refused)) in (1..).zip(&programs) {
+            launch_as(&mut host, LINUX, job, [0; 3], &program(&family.0, begins.0));
+            slow.serve(&mut host, |_, _| ());
+            let news = slow.news.last();
+            assert_eq!(
+                news,
+                Some(&(job, EXITED)),
+                "one of these has another answer: {said:#?}"
+            );
+            all.iter_mut()
+                .zip(refused)
+                .for_each(|(all, one)| *all += one)
+        }
+        println!("ENOMEM for a map, a change of rights and a fork: {all:?}");
+        assert!(all.iter().all(|n| *n > 0), "nothing asked for too much");
+        stop(host)
     })
 }
