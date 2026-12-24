@@ -1,6 +1,9 @@
 //! Every file of tests with a machine runs on arm64 Linux too, or a list says why not. Otherwise a new one would be
 //! missing there, and nobody would hear of it.
-use carrick_ladder::soft_arm64::{NO_MACHINE, RUN, TestFile, chosen};
+use carrick_ladder::{
+    programs::{TargetArch, slice_2},
+    soft_arm64::{NO_MACHINE, NOT_YET, Part, RUN, TestFile, chosen, slow_ones},
+};
 use std::{collections::BTreeSet, fs, path::Path};
 
 /// The packages that have such files, those of one CPU's own aside.
@@ -18,10 +21,15 @@ fn files() -> Vec<(TestFile, String)> {
     for package in PACKAGES {
         for entry in fs::read_dir(crates.join(package).join("tests")).expect("its tests") {
             let path = entry.expect("a file").path();
-            if path.extension().is_some_and(|it| it == "rs") {
+            // Cargo takes `name.rs` for a file of tests, and `name/main.rs` too.
+            let folder = path.join("main.rs").exists();
+            if folder || path.extension().is_some_and(|it| it == "rs") {
                 let name = path.file_stem().expect("a name").to_str().expect("UTF-8");
                 let name = name.to_owned().leak();
-                let mut text = fs::read_to_string(&path).expect("text");
+                let mut text = String::new();
+                if !folder {
+                    text += &fs::read_to_string(&path).expect("text");
+                }
                 for module in fs::read_dir(path.with_extension("")).into_iter().flatten() {
                     text += &fs::read_to_string(module.expect("a file").path()).expect("text")
                 }
@@ -46,7 +54,8 @@ fn files() -> Vec<(TestFile, String)> {
 
 #[test]
 fn each_file_is_on_one_list() {
-    let listed = [&runs(None)[..], &NO_MACHINE].concat();
+    let not_yet = NOT_YET.map(|(file, _)| file);
+    let listed = [&runs(None)[..], &not_yet, &NO_MACHINE].concat();
     let once: BTreeSet<TestFile> = listed.iter().copied().collect();
     assert_eq!(once.len(), listed.len(), "one is there twice: {listed:?}");
     let there: BTreeSet<TestFile> = files().into_iter().map(|(file, _)| file).collect();
@@ -59,6 +68,42 @@ fn each_file_is_on_one_list() {
     assert!(gone.is_empty(), "listed, and not there: {gone:?}");
 }
 
+/// Whoever starts a machine takes it from `carrick`, or from the file that all of them share. Such a file runs, or `NOT_YET`
+/// says why not.
+#[test]
+fn no_machine_means_none() {
+    let starts = |text: &str| text.contains("mod machine;") || text.contains("carrick::");
+    let ladder: Vec<_> = files()
+        .into_iter()
+        .filter(|(file, _)| file.package == "carrick-ladder")
+        .collect();
+    let hidden: Vec<_> = (ladder.iter())
+        .filter(|(file, text)| NO_MACHINE.contains(file) && starts(text))
+        .map(|(file, _)| file.name)
+        .collect();
+    assert!(
+        hidden.is_empty(),
+        "it starts a machine, so it isn't one for `NO_MACHINE`: {hidden:?}"
+    );
+    // Or a new way to start one would go unnoticed.
+    let unknown: Vec<_> = (ladder.iter())
+        .filter(|(file, text)| !NO_MACHINE.contains(file) && !starts(text))
+        .map(|(file, _)| file.name)
+        .collect();
+    assert!(
+        unknown.is_empty(),
+        "how does it start its machine? {unknown:?}"
+    );
+}
+
+/// Or the name would do nothing, and nobody would take it away.
+#[test]
+fn whoever_is_too_slow_is_a_case() {
+    let cases: BTreeSet<_> = slice_2(TargetArch::Aarch64).map(|case| case.name).collect();
+    let gone: Vec<_> = slow_ones().filter(|name| !cases.contains(name)).collect();
+    assert!(gone.is_empty(), "no case has these names: {gone:?}");
+}
+
 /// All parts together are all there is, and nothing is in two of them. A number that no part has is an error.
 #[test]
 fn the_parts_run_everything_once() {
@@ -67,6 +112,15 @@ fn the_parts_run_everything_once() {
         .flat_map(|n| chosen(Some(&n)).expect("a part"))
         .collect();
     assert_eq!(parts.len(), RUN.len(), "one number, one part");
+    let idle = |part: &&&_| {
+        let Part { files, libraries } = part;
+        files.is_empty() && libraries.is_empty()
+    };
+    assert_eq!(
+        parts.iter().filter(idle).count(),
+        0,
+        "a part has nothing to do"
+    );
     let mut files: Vec<_> = parts.iter().flat_map(|part| part.files).collect();
     let all = runs(None);
     files.sort();

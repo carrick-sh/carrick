@@ -9,7 +9,7 @@ use carrick_ladder::{
     fake_cpu::{Fake, Refuse, Setup},
     one_each::{Place, own_errands},
 };
-use carrick_mem::Pool;
+use carrick_mem::{Pool, STEPS_IN_ONE_HOLD};
 use carrick_wire::Count;
 use std::{
     cell::Cell,
@@ -1144,9 +1144,7 @@ fn a_child_gets_both_files_or_none() {
 }
 
 /// All of the kernel's spinlocks are one lock for now, so whoever holds one keeps every CPU waiting. However many files are
-/// open, none of these holds takes longer than this. A step is an entry of a map that somebody looks at, and
-/// `how_long_the_lock_is_held` has the times. One is still missing here: the search for a free number. It goes past every
-/// number that is taken, if it begins at another one than 0, or if a low one was free just before.
+/// open, none of these holds takes longer than [`STEPS_IN_ONE_HOLD`]. `how_long_the_lock_is_held` has the times.
 #[test]
 fn no_hold_is_long() {
     const MANY: u32 = if cfg!(miri) { 200 } else { 30_000 };
@@ -1159,21 +1157,73 @@ fn no_hold_is_long() {
         Fake::run(setup, |_, at, _| {
             let (files, _all) = with_files(at, 1);
             let below = Limit(u64::from(MANY) + 2);
-            let any = Numbers { from: fd(0), below };
-            for n in 1..=MANY {
-                assert_eq!(files.dup(at, fd(0), any, KEEPS), Ok(fd(n)));
+            let numbers = |from| Numbers {
+                from: fd(from),
+                below,
+            };
+            for n in 1..MANY {
+                assert_eq!(files.dup(at, fd(0), numbers(n), KEEPS), Ok(fd(n)));
             }
             assert_eq!(files.close(at, fd(1)), Ok(()));
-            short(at, "dup into a gap", |at| {
-                assert_eq!(files.dup(at, fd(0), any, KEEPS), Ok(fd(1)))
+            short(at, "dup behind a gap", |at| {
+                assert_eq!(files.dup(at, fd(0), numbers(2), KEEPS), Ok(fd(MANY)))
             });
+            short(at, "dup into a gap", |at| {
+                assert_eq!(files.dup(at, fd(0), numbers(0), KEEPS), Ok(fd(1)))
+            });
+            // With no gap left, from the lowest on and from another one.
+            assert_eq!(files.close(at, fd(MANY)), Ok(()));
+            for from in [0, 2, MANY / 2] {
+                short(at, "dup at the end", |at| {
+                    assert_eq!(files.dup(at, fd(0), numbers(from), KEEPS), Ok(fd(MANY)))
+                });
+                assert_eq!(files.close(at, fd(MANY)), Ok(()));
+            }
             short(at, "dup2", |at| {
                 let done = files.dup_over(at, fd(0), fd(MANY / 2), below, CLOSES);
                 assert_eq!(done, Ok(fd(MANY / 2)))
             });
-            let child = short(at, "a fork", |at| {
-                files.copy_for_a_child(at).expect("memory")
+            short(at, "a new file", |at| {
+                let new = [Descriptor {
+                    file: null(at),
+                    closes: KEEPS,
+                }];
+                let done = files.open_new(at, |at| at, numbers(2), |_, _| Ok::<_, Errno>(new));
+                assert_eq!(done, Ok(()))
             });
+            let (child, asked) = Refuse::nothing(|| {
+                short(at, "a fork", |at| {
+                    files.copy_for_a_child(at).expect("memory")
+                })
+            });
+            // A copy that isn't whole goes too, after most of the work.
+            let (_, refused) = Refuse::From(asked * 5 / 6).during(|| {
+                short(at, "a fork without enough memory", |at| {
+                    assert!(files.copy_for_a_child(at).is_err())
+                })
+            });
+            assert!(refused, "all {asked} frames of a fork were there");
+            let numbers = Numbers {
+                from: fd(MANY + 1),
+                below,
+            };
+            let undone = files.open_new(
+                at,
+                |at| at,
+                numbers,
+                |at, [new]| {
+                    let child = short(at, "a fork beside a reserved number", |at| {
+                        files.copy_for_a_child(at).expect("memory")
+                    });
+                    assert_eq!(
+                        child.reserve(at, numbers),
+                        Ok(new),
+                        "it's free in the child"
+                    );
+                    Err::<[Descriptor<Fake>; 1], _>(Errno::EIO)
+                },
+            );
+            assert_eq!(undone, Err(Errno::EIO));
             short(at, "an exec", |at| child.close_for_exec(at));
             assert!(child.get(at, fd(MANY / 2)).is_err() && files.get(at, fd(MANY / 2)).is_ok());
             short(at, "close_range", |at| {
@@ -1193,14 +1243,16 @@ fn no_hold_is_long() {
     })
 }
 fn short<R>(at: &mut At<'_, Top>, what: &str, does: impl FnOnce(&mut At<'_, Top>) -> R) -> R {
-    const MOST: u64 = 20_000;
     let (done, steps) = Fake::longest_hold(|| {
         let done = does(at);
         drain(at);
         done
     });
     println!("{what}: {steps} steps");
-    assert!(steps <= MOST, "too many steps in one hold: {what}, {steps}");
+    assert!(
+        steps <= STEPS_IN_ONE_HOLD.into(),
+        "too many steps in one hold: {what}, {steps}"
+    );
     done
 }
 /// How long the lock of a table is held. It prints numbers, and proves nothing:

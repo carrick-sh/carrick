@@ -109,9 +109,27 @@ carrick_wire::mistakes! {
     ADueAlarmIsLost => ["carrick-ladder an_alarm_that_is_due_counts" says "passes, and should stop"];
     /// A program of slice 2 isn't on our list, so nobody ever runs it.
     ListForgetsOne => ["carrick-ladder the_list_is_the_query" says "ours, and the page's"];
+    /// Whoever asks for a program in a child gets it as process 1, and most of them say the same there.
+    EverybodyIsProcess1 => ["carrick-ladder every_form_of_every_program::as_a_child"
+        says "grandchildren that process 1 inherited"];
+    /// A case lacks nothing any more, and still stands on the list of those that nobody compares.
+    AFinishedOneStaysListed => ["carrick-ladder no_unwritten_case" says "have all that they ask for"];
+    /// A name on that list has no case. No test could ever take it off, so the slice would never close.
+    ANameWithoutACase => ["carrick-ladder programs::tests::whoever_is_unfinished_is_a_case" says "no case has these names"];
+    /// A case that lacks something in one form counts as unfinished in the other one too.
+    OnePlaceIsEverywhere => ["carrick-ladder programs::tests::a_case_may_lack_something_in_one_place"
+        says "assertion `left == right` failed"];
+    /// A case that is too slow for our own arm64 CPU is gone, and its name still stands there.
+    ASlowOneIsNoCase => ["carrick-ladder whoever_is_too_slow_is_a_case" says "no case has these names"];
+    /// One program hangs, and a later one does something else than on Linux. The first one doesn't hide the second.
+    OneNeverEnds => ["carrick-ladder every_form_of_every_program::as_process_1"
+        says "descriptors: OutputMismatch"] only_waits 2;
     /// A program of a later slice is on none of our lists, so its slice begins without a record of it.
     EarlyListForgetsOne => ["carrick-ladder early::the_lists_are_the_page"
         says "ours, and the page's"];
+    /// A case waits for a later slice, and keeps its own slice early for as long. So nobody ever has to run the others.
+    ACaseForLaterCounts => ["carrick-ladder early::a_case_for_later_keeps_no_slice_early"
+        says "`openempty` is for later"];
     /// A program prints its record although Linux refused it a call, and nobody asks why.
     NobodyNeedsItsCalls => ["carrick-ladder early::a_program_without_its_calls_says_so"
         says "recursionguard didn't notice"];
@@ -140,4 +158,10 @@ carrick_wire::mistakes! {
     /// The image or the container has changed, and the old records of the early programs still count.
     AnotherRunnerIsTheSame => ["carrick-ladder early::a_record_of_another_runner_is_refused"
         says "nobody asks Linux again"];
+    /// Linux says something else than the record that is here, and the new one takes its place without a word.
+    AChangedAnswerIsTaken => ["carrick-ladder take::tests::an_answer_that_changed_is_no_new_record"
+        says "nobody saw that the answer changed"];
+    /// A record is only a digest, and nobody can read what the program wrote.
+    NobodyMissesTheText => ["carrick-ladder take::tests::a_record_that_doesnt_fit_itself_is_refused"
+        says "something is wrong"];
 }

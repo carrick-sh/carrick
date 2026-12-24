@@ -7,8 +7,9 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 ///
 /// It was 2 once the seed had a place of its own, and `Offer::NONE` was an output that takes everything (1.5b). It was
 /// 3 once counters 11 and 12 counted pieces of the heap, and no longer whole objects (1.2a). It is 4 because a `Send`
-/// names its stream's whole ring, and a word of the slot says how much the stream has had (#4570).
-pub const PROTOCOL: u32 = 4;
+/// names its stream's whole ring, and a word of the slot says how much the stream has had (#4570). It is 5 because the
+/// boot record says where a test and the kernel find each other (#4752).
+pub const PROTOCOL: u32 = 5;
 /// The most CPUs a machine can have.
 pub const MAX_CPUS: usize = 64;
 /// So many personalities may be in one kernel file.
@@ -69,11 +70,13 @@ record! {
         pub platform: [u64; 4],
         /// Where the [`Seed`] is.
         pub seed: u64,
+        /// Where a [`Stumbling`](crate::Stumbling) is. It is 0 in every build but one with `--cfg carrick_planted`.
+        pub stumbling: u64,
     }
 }
 const _: () = {
     use core::mem::offset_of;
-    laid_out(size_of::<BootRecord>() == 128 && PROTOCOL == 4);
+    laid_out(size_of::<BootRecord>() == 136 && PROTOCOL == 5);
     laid_out(offset_of!(BootRecord, protocol) == 0 && offset_of!(BootRecord, bytes) == 4);
     laid_out(offset_of!(BootRecord, cpus) == 8);
     laid_out(offset_of!(BootRecord, ram_base) == 16 && offset_of!(BootRecord, ram_len) == 24);
@@ -83,13 +86,14 @@ const _: () = {
     laid_out(offset_of!(BootRecord, counter_hz) == 56 && offset_of!(BootRecord, slots) == 64);
     laid_out(offset_of!(BootRecord, trace) == 72 && offset_of!(BootRecord, crash) == 80);
     laid_out(offset_of!(BootRecord, platform) == 88 && offset_of!(BootRecord, seed) == 120);
+    laid_out(offset_of!(BootRecord, stumbling) == 128);
 };
 
 /// All of the machine's chance comes from these 32 bytes. The boot record can't have them, because everybody reads
 /// it for as long as the machine runs, and whoever knows the seed knows every random number.
 #[repr(transparent)]
 pub struct Seed([AtomicU32; 8]);
-const _: () = laid_out(size_of::<Seed>() == 32 && PROTOCOL == 4);
+const _: () = laid_out(size_of::<Seed>() == 32 && PROTOCOL == 5);
 // SAFETY: every field is an atomic, and nothing is between them.
 unsafe impl Atomics for Seed {}
 impl Seed {
@@ -119,7 +123,7 @@ record! {
 }
 const _: () = {
     use core::mem::offset_of;
-    laid_out(size_of::<KernelNote>() == 264 && PROTOCOL == 4);
+    laid_out(size_of::<KernelNote>() == 264 && PROTOCOL == 5);
     laid_out(offset_of!(KernelNote, protocol) == 0 && offset_of!(KernelNote, machine) == 4);
     laid_out(offset_of!(KernelNote, personalities) == 8 && offset_of!(KernelNote, registers) == 72);
     laid_out(offset_of!(RegisterValue, register) == 0 && offset_of!(RegisterValue, value) == 8);
@@ -150,7 +154,7 @@ impl ElfNote {
 }
 const NOTE_LEN: u32 = 264;
 const _: () = laid_out(size_of::<KernelNote>() == NOTE_LEN as usize);
-const _: () = laid_out(size_of::<ElfNote>() == 20 + 264 && PROTOCOL == 4);
+const _: () = laid_out(size_of::<ElfNote>() == 20 + 264 && PROTOCOL == 5);
 
 record! {
     /// A register's number means something only to a leaf and to the adapters for the same CPU.

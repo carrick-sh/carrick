@@ -26,7 +26,7 @@ pub use transfer::*;
 
 use carrick_arch::Arch;
 use carrick_sync::Platform;
-use carrick_wire::Count;
+use carrick_wire::{Count, Doing, Noted};
 
 /// The one parameter of everything above `carrick-sync`: the machine underneath.
 pub trait Sys: Platform {
@@ -36,11 +36,21 @@ pub trait Sys: Platform {
     fn memory() -> &'static Memory<Self>;
     /// One more of these on this CPU. For tests that want exact numbers, so it's one addition.
     fn count(what: Count);
-    /// Asked whenever somebody wants frames. If not, it's as if none were free. Only a test ever says no.
+    /// Asked whenever somebody wants frames. If not, it's as if none were free. Only a test without a machine ever says
+    /// no. On a machine, [`stumbles`](Platform::stumbles) does.
     fn may_allocate() -> bool {
         true
     }
-    /// Called for each entry of a [`Map`] that somebody looks at. Only a test's machine counts them, to see how long a lock
-    /// is held.
+    /// What the running thread is about from now on, for tests that try each place of that:
+    /// [`stumbles`](Platform::stumbles).
+    fn is_about(_: Doing) {}
+    /// For the same tests: this has happened to the running thread.
+    fn notes(_: Noted) {}
+    /// Called for each entry of a [`Map`] that somebody looks at. A checked kernel counts them, and so does a test's
+    /// machine, to see how long a lock is held.
     fn step() {}
 }
+/// So many steps ([`Sys::step`]) at most while somebody holds a spinlock. For now all of the kernel's are one lock, so
+/// every other CPU may be waiting meanwhile. On a machine of today it's about 15 us. The most that we know of is 4,885: a
+/// fork copies 64 of 524,288 descriptors.
+pub const STEPS_IN_ONE_HOLD: u32 = 6_000;

@@ -74,6 +74,8 @@ tar --create --xz --file ../std.x86_64.tar.xz --format=ustar --mtime=@0 --owner=
     --directory /tmp/std/x86_64-unknown-linux-musl/release bigread ...
 ```
 
+A new program has no record yet, so its pull request is red at first: GitHub's machines ask Linux and print the record into the log. `scripts/take-records.sh RUN` takes it from there. Then look at it, and commit it.
+
 ## What is inside them, and its licence
 
 Nothing is under the GPL or the LGPL. Each program is linked with these, all from the pinned Rust:

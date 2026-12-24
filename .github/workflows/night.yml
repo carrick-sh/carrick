@@ -1,0 +1,30 @@
+# What takes too long for a pull request. It runs on `main` each night, and whenever somebody starts it.
+name: night
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  # Memory runs out at one place after another, and every wait takes a while (docs/design/SLICE2.md, 2.8): 20 times the
+  # work of a pull request. If it's red, the log has the seed, the program and the place. To see it again:
+  # CARRICK_SEED=... CARRICK_ONLY=... CARRICK_STUMBLES=20 with the same command.
+  stumble:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Hosted runners have KVM, but only root may open it.
+      - run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - run: rustup toolchain install --no-self-update
+      - run: cargo test --locked -p carrick-ladder --test stumble
+        env:
+          RUSTFLAGS: --cfg carrick_planted
+          CARGO_TARGET_DIR: target/planted
+          CARRICK_STUMBLES: 20

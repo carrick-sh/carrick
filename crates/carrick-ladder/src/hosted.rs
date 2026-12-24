@@ -70,6 +70,9 @@ impl LinuxRegs for FakeRegs {
     fn call(&self) -> (Call, [Arg; 6]) {
         LinuxRegs::call(&as_on_x86(self))
     }
+    fn number(&self) -> u32 {
+        as_on_x86(self).number()
+    }
     fn feature(&self) -> Option<Feature> {
         as_on_x86(self).feature()
     }

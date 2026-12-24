@@ -1,0 +1,16 @@
+{
+  "program": "regroup",
+  "arch": "aarch64",
+  "program_sha256": "407db615402a305f51f0aa57613b69c0f1d4c6adf301bf819889ec4eca8eaaad",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 2
+  },
+  "stdout_bytes": 25,
+  "stdout_sha256": "bda8a0dabb860d38284adb20afa8217973e1fba185e0b8e2cbb75a1fca7f1a9e",
+  "stdout": "this has to be process 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

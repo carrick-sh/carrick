@@ -4,6 +4,14 @@ carrick_wire::mistakes! {
     /// number again.
     FailedForkKeepsTheNumber => ["carrick-ladder a_fork_without_memory_is_refused"
         says "are out after a fork has failed"];
+    /// There is no memory for a child, and whoever wanted it is ended.
+    RefusedForkEndsItsCaller => ["carrick-ladder memory_may_run_out_anywhere" says "not as on Linux"];
+    /// A program hears that there is no memory for a child, and has one all the same.
+    RefusedForkHasAChild => ["carrick-ladder memory_may_run_out_anywhere"
+        says "there was no memory for a child, and here is one"];
+    /// A wait needs memory of its own, and says so if there is none. No program expects that.
+    WaitTakesMemory => ["carrick-ladder memory_may_run_out_anywhere"
+        says "nobody has said that this may come of it"];
     /// A parent's place for the status is bad, and the wait says all the same that it has written it.
     ABadPlaceIsForgotten => [
         "carrick-ladder a_status_without_a_place" says "how the parent ended",
@@ -18,4 +26,12 @@ carrick_wire::mistakes! {
         "carrick-ladder programs_from_the_manuals" says "getppid: not as on Linux"];
     /// A program lets others go first, and none of them does.
     AYieldKeepsTheCpu => ["carrick-ladder a_yield_costs_exactly_this" says "100 rounds of yield on 1 CPUs"];
+    /// `clone` makes a child that sends nothing when it ends. Its parent's plain wait gets it all the same.
+    EveryCloneIsAFork => [
+        "carrick-ladder a_child_that_sends_nothing_is_as_on_linux" says "what carrick says",
+        "carrick-ladder a_wait_sleeps_on_when_a_child_leaves_its_group" says "regroup: not as on Linux"];
+    /// `setpgid` for somebody who is no child of the caller says EPERM, as if the group were wrong. Linux says ESRCH.
+    AStrangerIsForbidden => ["carrick-ladder groups_and_sessions_as_on_linux" says "groups: not as on Linux"];
+    /// `waitid` finds no child, and leaves the place for its news as it was. Linux writes zeros there.
+    NoNewsNoZeros => ["carrick-ladder waits_say_what_linux_says" says "what the waits say"];
 }

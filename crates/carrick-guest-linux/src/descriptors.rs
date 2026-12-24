@@ -8,9 +8,9 @@ use carrick_linux_abi::{
     Access, Blocks, CloseOnExec, CloseRangeFlags, Device, Errno, Fd, FdRange, FileInfo, Gid, Inode,
     Limit, Links, Mode, PollEvent, PollEvents, Uid,
 };
-use carrick_mem::{Array, Map, NoMemory, Pooled, Ref, Sys, Vacant};
+use carrick_mem::{Array, Map, NoMemory, Pooled, Ref, Row, Sys, Vacant};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, Top, Until};
-use carrick_wire::{StreamId, check, must, stop, wrong};
+use carrick_wire::{InARow, StreamId, check, must, stop, wrong};
 use core::{iter, mem, ops::ControlFlow, time::Duration};
 
 /// What a descriptor stands for. `dup` and a fork share it with its flags, and whoever is in the middle of a call has it
@@ -189,14 +189,12 @@ impl<S: Sys> Clone for Entry<S> {
         }
     }
 }
-type Room<S> = Vacant<Fd, Entry<S>, S>;
-type Taken<S> = Map<Fd, Entry<S>, S>;
+type Room<S> = Vacant<Fd, Entry<S>, S, Row<Fd>>;
+type Taken<S> = Map<Fd, Entry<S>, S, Row<Fd>>;
 /// Whoever changes it does that in [`insert`](Table::insert), [`take_out`](Table::take_out), [`fill`](Table::fill) or
 /// [`marks`](Table::marks). They change the copies too.
 struct Table<S: Sys> {
     all: Taken<S>,
-    /// Every number below this one is taken. So most searches for a free one begin at its end.
-    taken_below: Fd,
     /// How many of them are only reserved.
     ///
     /// Bare: a count of numbers.
@@ -242,9 +240,6 @@ impl Numbers {
 }
 fn is_below(fd: Fd, limit: Limit) -> bool {
     u64::from(fd.get()) < limit.0
-}
-fn after(fd: Fd) -> Option<Fd> {
-    Fd::new(u64::from(fd.get()).saturating_add(1))
 }
 
 /// A process's descriptors.
@@ -527,7 +522,7 @@ impl<S: Sys> Files<S> {
         while let Some(start) = from {
             from = self.table.with(at, |table, _| {
                 let (&fd, _) = table.all.starting_at(&start)?;
-                each(table, fd).is_continue().then(|| after(fd))?
+                each(table, fd).is_continue().then(|| fd.after())?
             })
         }
     }
@@ -630,6 +625,10 @@ impl<S: Sys> Rooms<S> {
     }
 }
 /// A fork that copies a table, in as many holds of the lock as that needs.
+///
+/// Nothing stops it in the middle but a lack of memory, because it never gives its CPU away. Once it does, a kill can end it
+/// there, and then it has to take its copy out of the table. Otherwise every later change goes into that copy too, and needs
+/// memory for it.
 struct Copying<'a, S: Sys> {
     from: &'a Files<S>,
     nth: Nth,
@@ -660,7 +659,11 @@ impl<'a, S: Sys> Copying<'a, S> {
             if wrong!(AFailedForkLeavesItsCopy) {
                 return Err(none);
             }
-            let half = table.with(at, |table, _| table.copies.remove(&self.nth));
+            let half = table.with(at, |table, _| {
+                let half = table.copies.remove(&self.nth);
+                // Its entries go outside the lock.
+                half.filter(|_| !wrong!(AFailedCopyGoesUnderTheLock))
+            });
             drop(half);
             return Err(none);
         }
@@ -681,12 +684,15 @@ impl<S: Sys> Table<S> {
     const fn new() -> Table<S> {
         Table {
             all: Map::new(),
-            taken_below: Fd::STDIN,
             reserved: 0,
             copies: Map::new(),
         }
     }
     /// Each copy that has this number if this table has it.
+    ///
+    /// There are never more copies than CPUs, because a fork keeps its CPU until it has its copy. Each one makes a change of the
+    /// table longer: the review of #4783 counted 70 steps for a `dup` beside none, 308 beside 8, and 2,934 beside 64. So once a fork gives way
+    /// between two pieces, something has to limit how many there are (SLICES.md, "The builders' gap list").
     fn each_copy(&mut self, fd: Fd, mut with: impl FnMut(&mut Taken<S>)) {
         if wrong!(CopyInSteps) {
             return;
@@ -757,9 +763,6 @@ impl<S: Sys> Table<S> {
         if let Entry::Reserved(_) = gone {
             self.reserved = self.reserved.saturating_sub(1)
         }
-        if !wrong!(CloseHidesTheNumber) {
-            self.taken_below = self.taken_below.min(fd)
-        }
         Some(gone)
     }
     fn file(&self, fd: Fd) -> Result<Ref<OpenFile<S>>, Errno> {
@@ -783,27 +786,19 @@ impl<S: Sys> Table<S> {
         let mut from = Some(from);
         iter::from_fn(move || {
             let (&fd, entry) = self.all.starting_at(&from?)?;
-            from = after(fd);
+            from = fd.after();
             Some((fd, entry))
         })
     }
-    /// It walks up, one number after the other. If it starts where all are taken, it doesn't walk there again next time.
-    fn lowest_free(&mut self, Numbers { from, below }: Numbers) -> Option<Fd> {
-        let all_below = from <= self.taken_below || wrong!(GapIsForgotten);
-        let mut next = Some(from.max(self.taken_below));
-        if wrong!(NumberFromTheTop) {
-            next = next.max(self.each().last().and_then(|(fd, _)| after(fd)))
-        }
-        while let Some(fd) = next.filter(|fd| is_below(*fd, below)) {
-            if all_below {
-                self.taken_below = fd
-            }
-            if self.all.get(&fd).is_none() {
-                return Some(fd);
-            }
-            next = after(fd)
-        }
-        None
+    /// It goes one way down, however many are taken.
+    fn lowest_free(&self, Numbers { from, below }: Numbers) -> Option<Fd> {
+        let from = if wrong!(NumberFromTheTop) {
+            let last = self.each().last();
+            last.and_then(|(fd, _)| fd.after()).max(Some(from))?
+        } else {
+            from
+        };
+        self.all.lowest_free(from).filter(|fd| is_below(*fd, below))
     }
     /// How many are copied in the next hold, if that begins here.
     ///
@@ -812,7 +807,7 @@ impl<S: Sys> Table<S> {
         let at_most = if wrong!(CopyInOneHold) {
             usize::MAX
         } else {
-            AT_ONCE
+            AT_ONCE.saturating_mul(if wrong!(CopyInLongPieces) { 3 } else { 1 })
         };
         self.entries_from(from).take(at_most).count()
     }
@@ -842,7 +837,7 @@ impl<S: Sys> Table<S> {
                 let missing = self.next_piece(fd);
                 return Err(TooFewRooms { missing });
             };
-            from = after(fd);
+            from = fd.after();
             if wrong!(ACopyPassesOverWhatIsReserved) && matches!(entry, Entry::Reserved(_)) {
                 continue;
             }
@@ -850,12 +845,15 @@ impl<S: Sys> Table<S> {
             check(before.is_none(), "each number is there once")
         }
         let whole = must(self.copies.remove(&nth), "a fork has lost its copy");
-        Ok(Table {
+        let mut copy = Table {
             all: whole.all,
-            taken_below: self.taken_below,
             reserved: self.reserved,
             copies: Map::new(),
-        })
+        };
+        if wrong!(ReservedNumbersGoUnderTheLock) {
+            copy.forget_reserved()
+        }
+        Ok(copy)
     }
     /// In a child nobody will ever give them a file.
     fn forget_reserved(&mut self) {
@@ -866,7 +864,7 @@ impl<S: Sys> Table<S> {
             if let Entry::Reserved(_) = entry {
                 drop(self.take_out(fd))
             }
-            from = after(fd)
+            from = fd.after()
         }
     }
 }

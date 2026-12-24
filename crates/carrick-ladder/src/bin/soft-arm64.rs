@@ -1,6 +1,6 @@
 //! Runs the tests with a machine that pass on our own arm64 CPU, one file after the other, also after a red one.
 //! `soft_arm64.rs` says which. GitHub's Arm machines call it, each with the number of its part. Without one it runs all.
-use carrick_ladder::soft_arm64::{Part, RUN, TestFile, chosen};
+use carrick_ladder::soft_arm64::{NOT_YET, Part, RUN, TestFile, chosen};
 use std::{
     env,
     io::{BufRead, BufReader},
@@ -35,6 +35,13 @@ fn main() -> ExitCode {
         good &= end.is_ok();
         lines.push(format!("{package} {name}: {said}, {:.1?}", start.elapsed()));
     }
+    if lines.is_empty() {
+        good = false;
+        lines.push("RED: this part has nothing to do".to_owned());
+    }
+    for (TestFile { package, name }, why) in NOT_YET {
+        lines.push(format!("{package} {name}: not yet, {why}"));
+    }
     println!("\nWith building:\n{}", lines.join("\n"));
     if good {
         ExitCode::SUCCESS
@@ -43,23 +50,30 @@ fn main() -> ExitCode {
     }
 }
 
-/// How many tests have passed. A file that has none for this CPU would be green too, and would say nothing.
+/// How many tests have passed. A file that has none for this CPU would be green too, and would say nothing. So would a test
+/// that is ignored.
 fn passes(package: &str, which: &[&str]) -> Result<u32, String> {
     let mut cargo = Command::new("cargo");
     cargo.args(["test", "--locked", "-p", package]).args(which);
     let mut child =
         (cargo.stdout(Stdio::piped()).spawn()).map_err(|why| format!("cargo: {why}"))?;
-    let mut passed = 0;
+    let (mut passed, mut ignored) = (0, 0);
     for line in BufReader::new(child.stdout.take().expect("a pipe")).lines() {
         let line = line.map_err(|why| format!("its output: {why}"))?;
         println!("{line}");
-        let sum = line.strip_prefix("test result: ok. ");
-        let sum = sum.and_then(|rest| rest.split_once(" passed"));
-        passed += sum.map_or(0, |(count, _)| count.parse().expect("a number"));
+        // `12 passed; 0 failed; 1 ignored; ...`
+        for sum in
+            (line.strip_prefix("test result: ok. ").into_iter()).flat_map(|all| all.split("; "))
+        {
+            let number = |what| Some(sum.strip_suffix(what)?.parse::<u32>().expect("a number"));
+            passed += number(" passed").unwrap_or(0);
+            ignored += number(" ignored").unwrap_or(0);
+        }
     }
     let end = child.wait().map_err(|why| format!("cargo: {why}"))?;
     match (end.success(), passed) {
         (false, _) => Err(end.to_string()),
+        (true, _) if ignored > 0 => Err(format!("it ignores {ignored} tests")),
         (true, 0) => Err("it has no tests for this CPU".to_owned()),
         (true, passed) => Ok(passed),
     }

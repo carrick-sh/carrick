@@ -1,0 +1,16 @@
+{
+  "program": "groups",
+  "arch": "x86_64",
+  "program_sha256": "01d093151184330991c832fec555fec1fc0b5fe40efdac5d3903a7a432cbac7f",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2093,
+  "stdout_sha256": "404368d03577dc83e57638f5033c52399b227014c3bf8b980cc1f28c6234d827",
+  "stdout": "its group 1\nits group, the old way 1\nits session 1\ngroup of 1 1\nsession of 1 1\ngroup of 1, with something above it 1\ngroup of nobody -3\nsession of nobody -3\ngroup of -1 -3\nsession of -1 -3\na leader to its own group -1\na leader to the group it's in -1\na leader to nobody's group -1\na leader to group -1 -22\nnobody to its own group -3\nnobody to nobody's group -3\nnobody to group -1 -22\n-1 to its own group -22\n-1 to group 1 -3\na leader begins a session -1\ngroup of a child 1\nsession of a child 1\nto nobody's group -1\nto a sibling's group, which isn't there -1\nto group -1 -22\nto its own group 0\n  its group is its own 1\n  again 0\na sibling joins 0\nanother one joins 0\n  again, with something above the numbers 0\n  its group is the sibling's 1\n  its session is still 1\nwait for its own group -10\nwait for nobody's group -10\nwait for their group, the first 1\n  to group 1, now that it has gone -3\n  its group -3\n  its session -3\nwait for whoever made the group 1\n  its group -3\na new child joins the group 0\nwait for their group 1\nthe new child goes back 0\n  and to the group, which has gone -1\nwait for the group, which has gone -10\nwait for its own group 1\na child begins a session 1\n  its group is its own 1\n  its session is its own 1\n  again -1\n  to group 1 -1\n  session of its parent 1\n  its parent to its own group -3\na child in there, its group 1\n  its session 1\n  to group 1 -1\n  to its own group 0\n  back 0\nfrom outside, its session 1\n  to its own group -1\n  to group 1 -1\nwait for it 1\nits orphan's group 1\n  its session 1\n  to group 1 -1\n  to its own group -1\ngroup of whoever has gone -3\nto a group in another session -1\nwait for the orphan by its group 1\nwait for the other one 1\na sibling to its own group -3\n  its group 1\na child to its own group 0\n  begins a session -1\n  goes back to group 1 0\n  its child stays 1\n  begins a session -1\n  waits for its own group -10\n  waits for its child's 1\n  begins a session 1\nwait for the child 1\nwait for the sibling 1\na child that lives to its own group 0\nwait for its old group -10\nwait for its new group 1\n  status 1280\nnobody is left -10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

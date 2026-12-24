@@ -12,7 +12,7 @@ use carrick_machine::{
     Backend, BadKernel, Bell, CpuCount, CpuError, CreateError, KernelFile, LoadError, Noted,
     Roster, Start, VmConfig, Wreck,
 };
-use carrick_wire::{Count, End, JobId, PersonalityName, StartError, wrong};
+use carrick_wire::{Count, End, JobId, PersonalityName, StartError, Stumbling, wrong};
 use std::{
     fmt,
     io::{self, PipeReader},
@@ -81,6 +81,12 @@ impl Machine {
     pub fn entry_refusals(&self) -> u64 {
         self.0.link.entry_refusals()
     }
+    /// How often this has happened so far. For a test that has to know it while a program still runs, and may never end.
+    #[doc(hidden)]
+    pub fn count_so_far(&self, what: Count) -> u64 {
+        let all = self.0.link.counts();
+        all.get(what as usize).copied().unwrap_or_default()
+    }
     /// What each CPU has noted last, for a test that has to know what they did at the same moment.
     #[doc(hidden)]
     pub fn trace(&self) -> Vec<Vec<Noted>> {
@@ -90,6 +96,18 @@ impl Machine {
     #[doc(hidden)]
     pub fn memory(&self) -> Option<Vec<u8>> {
         self.0.link.memory()
+    }
+    /// How often the kernel has done each [`Count`] until now. Exact once every CPU sleeps, as when
+    /// [`Stumbling::is_quiet_after`] says so.
+    #[doc(hidden)]
+    pub fn counts(&self) -> [u64; Count::ALL] {
+        self.0.link.counts()
+    }
+    /// For a test that has something happen in the kernel that hardly ever does. `None` in every build but one with
+    /// `--cfg carrick_planted`.
+    #[doc(hidden)]
+    pub fn stumbling(&self) -> Option<&Stumbling> {
+        self.0.link.stumbling()
     }
     /// Programs may go on for `grace`. Then the kernel ends them, as [`Running::kill`] does, and what they wrote to
     /// [`Stdio::Inherit`] has the same time again to go out. When this returns, nothing is left of the machine but the
