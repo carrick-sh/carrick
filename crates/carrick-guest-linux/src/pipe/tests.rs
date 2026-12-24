@@ -50,14 +50,17 @@ enum Said {
     No(Errno),
     /// Nobody hears it.
     Killed,
+    /// Nor this: a page of the program itself has no memory, so the program ends.
+    OutOfMemory,
 }
-use Said::{Bytes, Killed, No};
+use Said::{Bytes, Killed, No, OutOfMemory};
 fn said(answer: Result<usize, PipeEnd>) -> Said {
     match answer {
         Ok(n) => Bytes(n),
         Err(PipeEnd::Refused(why)) => No(why),
         Err(PipeEnd::Ended(StreamEnd::Fault)) => No(Errno::EFAULT),
         Err(PipeEnd::Ended(StreamEnd::Ended(Ended::Killed(_)))) => Killed,
+        Err(PipeEnd::Ended(StreamEnd::NoMemory)) => OutOfMemory,
         Err(why) => panic!("{why:?}"),
     }
 }
@@ -118,7 +121,7 @@ impl Program<'_, '_> {
                 get.unwrap();
                 Ok(own)
             }
-            why @ (No(_) | Killed) => Err(why),
+            why @ (No(_) | Killed | OutOfMemory) => Err(why),
         }
     }
     /// All that is in the pipe now, as runs of one letter.
@@ -503,6 +506,27 @@ fn no_memory_for_a_page() {
             let (one, _) = Refuse::From(0).during(|| program.write_from(writing, range, WAITS));
             assert_eq!(one, Bytes(1));
             program.is_whole_after_reading(reading, writing);
+        })
+    })
+}
+/// The pages of a buffer come when they're touched, so memory can run out in the middle of a copy. That ends the program, as
+/// it does beside a stream. A count would let it go on.
+#[test]
+fn no_memory_for_a_page_of_the_program() {
+    alone("pipe::tests::no_memory_for_a_page_of_the_program", || {
+        on(1, |program| {
+            let [reading, writing] = &program.pipe();
+            // Its first page is there now, and the second one isn't.
+            for _ in 0..2 {
+                assert_eq!(program.write(writing, &[b'a'; PAGE], WAITS), Bytes(PAGE));
+            }
+            let two = program.range(0, 2 * PAGE);
+            let (end, asked) = Refuse::From(0).during(|| program.read_to(reading, two, WAITS));
+            assert!(asked, "nobody needed memory");
+            assert_eq!(end, OutOfMemory);
+            // What the program didn't get is still there for others.
+            assert_eq!(program.drain_pipe(reading), [(b'a', PAGE)]);
+            program.is_whole(&[reading.clone(), writing.clone()])
         })
     })
 }

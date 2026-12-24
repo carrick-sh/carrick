@@ -368,11 +368,19 @@ impl From<NoMemory> for PipeEnd {
         Errno::ENOMEM.into()
     }
 }
-/// Whoever asks for the rest hears why there wasn't more.
+/// Whoever asks for the rest hears why there wasn't more. But a program that has to end hears no count, or it would go on.
 ///
 /// Bare: a count of bytes.
 fn so_far(done: usize, all: Result<(), PipeEnd>) -> Result<usize, PipeEnd> {
-    if done > 0 { Ok(done) } else { all.map(|()| 0) }
+    match all {
+        Err(PipeEnd::Ended(StreamEnd::NoMemory | StreamEnd::Ended(Ended::Killed(_))))
+            if !wrong!(ACountHidesTheEnd) =>
+        {
+            all.map(|()| done)
+        }
+        Ok(()) | Err(_) if done > 0 => Ok(done),
+        Ok(()) | Err(_) => all.map(|()| 0),
+    }
 }
 
 /// The reading end.
