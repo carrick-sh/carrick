@@ -894,7 +894,13 @@ On four CPUs, one storm begins after the other until two exits, two forks, a for
 | too slow | 1 | carrick's fastest turn *alone* took more than twice as long as Docker's slowest |
 | no measure | 2 | anything else, and the cases below |
 
-*Alone* is a turn's time without all the CPU time that others took from it. Something that runs beside all turns can slow one side more than the other: Linux shares its CPUs out among groups, and Docker's containers have one of their own. Then the turns agree with each other on a wrong answer. So Linux's own counts are read right before and right after each program, inside the container for Docker's side. Whatever the two CPUs did, and wasn't for the program or for carrick, was taken from it, and so was what the host of a virtual machine kept for itself. A turn can't have waited longer than that for a CPU. So there is no limit for the load that somebody would have to guess: carrick is good only if it still is when Docker gets back all that it lost, and too slow only if it still is when carrick does. What this doesn't see: others that make a cache cold or a core slower, a host that keeps time for itself and doesn't say so, and whatever takes time from carrick on a Mac, where nobody counts it for us. There, whoever takes the number notes the load by hand, and the tool says so.
+*Alone* is a turn's time without all the CPU time that others took from it. Something that runs beside all turns can slow one side more than the other: Linux shares its CPUs out among groups, and Docker's containers have one of their own. Then the turns agree with each other on a wrong answer. So Linux's own counts are read right before and right after each program, inside the container for Docker's side. Whatever the two CPUs did, and wasn't for the program or for carrick, was taken from it, and so was what the host of a virtual machine kept for itself. A turn can't have waited longer than that for a CPU. So there is no limit for the load that somebody would have to guess: carrick is good only if it still is when Docker gets back all that it lost, and too slow only if it still is when carrick does. It doesn't see
+
+- others that make a cache cold or a core slower, and where Linux puts the processes. On real Linux `pingpong` took up to 1.5 times as long as its fastest turn although hardly anything was taken. That favours no side for long, and the turns show it;
+- a host that keeps time for itself and doesn't say so;
+- what a Mac takes from the virtual machine that Docker is in, and from carrick. The first can make a slow carrick good, and the second a good one too slow. So there whoever takes the number notes the load by hand, and the tool says so.
+
+The rule can be too strict, because it also counts what others had on a CPU that the program didn't want. That costs answers and makes none wrong.
 
 *Why the turns and not only the medians:* good and too slow each say the same as the medians would, and every single turn agrees. In between, the next run could say the other thing. If Docker takes 1.0 s once and 1.5 s nine times, and carrick 3.0 s, then the ratio of the medians is 2.00, and that isn't good. A limit for how much the turns may differ isn't needed: far from 2 no noise matters, and near 2 a little is too much.
 
@@ -912,7 +918,7 @@ If carrick doesn't write what the program writes in Docker, byte for byte, or do
 
 The output begins with the date, carrick's commit, what in the tree has changed since then, and how much memory each side has: carrick's machine 1 GiB, and a container all that Docker's Linux has.
 
-*Planted:* `AnUnevenRunCounts`, `TheSidesAreSwapped`, `OneGoodOneIsEnough`, `TwoMayTimeAtOnce`, `NobodySaysWhatChanged`, `CarrickRunsAnywhere`, `NobodyMissesWhatWasTaken`, `NobodyElseWasBusy`, `ANarrowOneIsntTied`.
+*Planted:* `AnUnevenRunCounts`, `TheSidesAreSwapped`, `OneGoodOneIsEnough`, `TwoMayTimeAtOnce`, `NobodySaysWhatChanged`, `CarrickRunsAnywhere`, `NobodyMissesWhatWasTaken`, `NobodyElseWasBusy`, `StolenTimeIsNobodys`, `ANarrowOneIsntTied`.
 
 ### 3.4 Programs on the list that I doubted
 

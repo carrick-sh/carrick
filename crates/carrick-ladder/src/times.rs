@@ -320,7 +320,7 @@ pub struct Judged {
 ///
 /// *Alone* is the time that a turn took without all that others took from it. If something runs beside all turns, it may slow
 /// one side more than the other, and all turns agree on a wrong answer: Linux shares the CPUs out among groups, and Docker's
-/// containers are in one of their own. A turn can't have lost more than what others had. So whoever gains by that has to do
+/// containers are in one of their own. A turn can't have waited longer for a CPU than others had one. So whoever gains by that has to do
 /// without all of it.
 ///
 /// So the noise may be as large as it likes if carrick is far from the limit, and has to be small if it is near. A limit for the
@@ -368,6 +368,10 @@ fn compare(
     if carrick.fastest().is_zero() {
         return (Answer::NoMeasure, "no time went by on carrick".into());
     }
+    if docker_alone.is_zero() {
+        let why = "others had the CPUs for as long as a whole turn in Docker";
+        return (Answer::NoMeasure, why.into());
+    }
     let times = |carrick: Duration, docker: Duration| carrick.as_secs_f64() / docker.as_secs_f64();
     let least = times(*carrick_alone, docker.slowest());
     let most = times(carrick.slowest(), *docker_alone);
@@ -399,11 +403,16 @@ impl fmt::Display for Judged {
         writeln!(f, "  {ratio:.2} times Docker's median")?;
         writeln!(f, "  CPU time in Docker:  {}", docker.cpu)?;
         writeln!(f, "  CPU time on carrick: {}", carrick.cpu)?;
-        for (side, name) in [(docker, "Docker"), (carrick, "carrick")] {
-            match &side.taken {
-                Some(taken) => writeln!(f, "  CPU time that {name} didn't get: {taken}")?,
-                None => writeln!(f, "  Nobody has measured what others took from {name}")?,
+        match (&docker.taken, &carrick.taken) {
+            (Some(docker), Some(carrick)) => {
+                writeln!(f, "  CPU time that Docker didn't get: {docker}")?;
+                writeln!(f, "  CPU time that carrick didn't get: {carrick}")?
             }
+            // On a Mac. Docker's Linux knows only what happens in its own virtual machine.
+            _ => writeln!(
+                f,
+                "  Nobody has measured what this host took from Docker or from carrick"
+            )?,
         }
         write!(f, "  {}: {}", self.answer, self.why)
     }
@@ -470,7 +479,7 @@ pub fn commit_of(root: &Path) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::folder::Folder;
+    use crate::{alone::alone, folder::Folder};
 
     fn times(millis: [u64; TURNS]) -> Times {
         Times::new(millis.map(Duration::from_millis))
@@ -566,8 +575,25 @@ mod tests {
         assert_eq!(answer(run(1000), slowed), Answer::NoMeasure);
         assert_eq!(answer(run(1000), disturbed(3000, 999)), Answer::TooSlow);
         assert_eq!(answer(run(1500), slowed), Answer::Good);
+        // The host of a virtual machine had it, and nobody in there.
+        let stolen = Run {
+            taken: Some(Taken {
+                others: Duration::ZERO,
+                stolen: Duration::from_millis(500),
+            }),
+            ..run(1500)
+        };
+        assert_eq!(
+            answer(stolen, run(2900)),
+            Answer::NoMeasure,
+            "it was stolen"
+        );
+        assert_eq!(answer(stolen, run(2000)), Answer::Good);
         // More than there was, because there are two CPUs.
-        assert_eq!(answer(disturbed(1000, 1900), run(10)), Answer::NoMeasure);
+        let all = Side::new([disturbed(1000, 1900); TURNS]);
+        let why = "others had the CPUs for as long as a whole turn in Docker";
+        let (answer, says) = compare(&all, &side([10; TURNS]), None);
+        assert_eq!((answer, says.as_str()), (Answer::NoMeasure, why));
     }
     #[test]
     fn a_turn_says_what_was_taken() {
@@ -592,7 +618,7 @@ mod tests {
         assert_eq!(turn.to_string(), more);
         let says = judge(&[turn; TURNS], None).to_string();
         assert!(
-            says.contains("Nobody has measured what others took from carrick"),
+            says.contains("Nobody has measured what this host took from Docker or from carrick"),
             "{says}"
         );
     }
@@ -656,8 +682,13 @@ mod tests {
         assert_eq!(code(&[NoMeasure, TooSlow, Good]), 1);
         assert_eq!(code(&[]), 2);
     }
+    /// In a process of its own. If another test starts a program just when the lock is given back, that has the open file too,
+    /// until it becomes the program.
     #[test]
     fn only_one_times_at_once() {
+        alone("times::tests::only_one_times_at_once", one_after_the_other)
+    }
+    fn one_after_the_other() {
         let folder = Folder::new("one-times").expect("a folder");
         let place = folder.join("lock");
         let first = Alone::new(&place).expect("nobody has it");
@@ -792,7 +823,7 @@ cpu  650 0 0 0 0 0 0 7 0 0\ncpu0 500 0 0 0 0 0 0 7 0 0\ncpu1 150 0 0 0 0 0 0 0 0
                 status,
                 bytes,
                 taken: Some(Taken {
-                    others: Duration::from_nanos(499_999_999),
+                    others: Duration::from_nanos(569_999_999),
                     stolen: Duration::from_millis(70),
                 }),
             })

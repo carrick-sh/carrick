@@ -186,6 +186,9 @@ carrick_wire::mistakes! {
     /// Whatever the two CPUs did was for the program that is timed, so nobody ever took anything from it.
     NobodyElseWasBusy => ["carrick-ladder cpus::tests::whatever_isnt_ours_was_taken"
         says "others were busy too"];
+    /// The host of a virtual machine has the CPUs, nobody in there sees who, and nobody says so.
+    StolenTimeIsNobodys => ["carrick-ladder times::tests::a_steady_load_makes_nobody_good"
+        says "it was stolen"];
     /// The host refuses to run a CPU, its thread goes to the other one for a moment, and the tool stops for a wrong reason.
     ANarrowOneIsntTied => ["carrick-ladder cpus::tests::a_thread_that_leaves_a_cpu_is_still_tied"
         says "it is on one of the two"];

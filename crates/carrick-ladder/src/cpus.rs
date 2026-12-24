@@ -99,18 +99,21 @@ impl TwoCpus {
         !threads.is_empty() && threads.iter().all(is_ours)
     }
     /// What was taken from somebody who had a CPU for `own` between these two looks. `None` if Linux didn't count one of the
-    /// two CPUs.
+    /// two CPUs, or if the second look came before the first.
+    ///
+    /// Some kernels count what was stolen from a program as its own time too. We don't know which one this is, so all of it
+    /// goes off again. If that's wrong, it makes the others' time too long, and never too short.
     pub fn taken(&self, before: &[Counted], after: &[Counted], own: Duration) -> Option<Taken> {
         let (mut busy, mut stolen) = (Duration::ZERO, Duration::ZERO);
         for number in self.numbers {
             let find = |all: &[Counted]| all.iter().copied().find(|cpu| cpu.number == number);
             let (before, after) = (find(before)?, find(after)?);
-            busy += after.busy.saturating_sub(before.busy);
-            stolen += after.stolen.saturating_sub(before.stolen);
+            busy += after.busy.checked_sub(before.busy)?;
+            stolen += after.stolen.checked_sub(before.stolen)?;
         }
         let own = if wrong!(NobodyElseWasBusy) { busy } else { own };
         Some(Taken {
-            others: busy.saturating_sub(own),
+            others: busy.saturating_sub(own.saturating_sub(stolen)),
             stolen,
         })
     }
@@ -162,13 +165,17 @@ pub struct Taken {
     pub stolen: Duration,
 }
 impl Taken {
-    /// Nobody was slowed down by more than that because others had the CPUs, even if each bit of it was waited for.
+    /// Nobody waited longer than that for a CPU that others had, even if each bit of it was waited for.
     pub fn all(&self) -> Duration {
+        if wrong!(StolenTimeIsNobodys) {
+            return self.others;
+        }
         self.others + self.stolen
     }
 }
 
-/// Where each thread of this process may run: proc_pid_status(5), `Cpus_allowed_list`. For each such list once.
+/// Where each thread of this process may run: proc_pid_status(5), `Cpus_allowed_list`. For each such list once. If a thread ends
+/// meanwhile, Linux may leave out others that are still there.
 pub fn of_our_threads() -> io::Result<Vec<Vec<CpuNumber>>> {
     let mut all = Vec::new();
     for thread in fs::read_dir("/proc/self/task")? {
@@ -280,9 +287,12 @@ cpu2 280 20 40 3005 10 1 2 8 270 0
             let taken = taken.expect("both are there");
             (taken.others.as_millis(), taken.stolen.as_millis())
         };
-        assert_eq!(taken(1100), (300, 50), "others were busy too");
+        // The 50 may be among the 1100.
+        assert_eq!(taken(1100), (350, 50), "others were busy too");
         // Ticks aren't exact.
-        assert_eq!(taken(1410), (0, 50));
+        assert_eq!(taken(1460), (0, 50));
+        let backwards = two([0, 2]).taken(&after, &before, Duration::ZERO);
+        assert_eq!(backwards, None, "the looks are swapped");
         assert_eq!(two([0, 3]).taken(&before, &after, Duration::ZERO), None);
         for wrong in [
             "cpu0 1 2 3\n",
@@ -344,9 +354,16 @@ cpu2 280 20 40 3005 10 1 2 8 270 0
         assert_eq!(two_of(&[("0", "0")]), None)
     }
     /// carrick's machine starts its threads from the one that is tied.
+    ///
+    /// In a process of its own. If threads of other tests end while Linux lists all of them, the list may lack one that is there.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_tied_thread_ties_those_that_it_starts() {
+        let name = "cpus::tests::a_tied_thread_ties_those_that_it_starts";
+        crate::alone::alone(name, tied_and_started)
+    }
+    #[cfg(target_os = "linux")]
+    fn tied_and_started() {
         use std::thread;
         let may = || {
             let status = fs::read_to_string("/proc/thread-self/status").expect("Linux says");

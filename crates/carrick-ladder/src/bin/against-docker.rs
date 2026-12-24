@@ -100,7 +100,8 @@ fn times_them() -> Result<Answer, String> {
     );
     if two.known == Known::Virtual {
         println!(
-            "Nobody measures here what else took time from carrick. So note the load yourself, before and after."
+            "Nobody measures what this host takes from the virtual machine that Docker is in, nor from carrick. The first can make
+a slow carrick GOOD, and the second a good one TOO SLOW. So note the load yourself, before and after."
         )
     }
     println!(
