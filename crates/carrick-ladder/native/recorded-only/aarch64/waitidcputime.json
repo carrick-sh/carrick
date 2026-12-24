@@ -1,0 +1,41 @@
+{
+  "program": "waitidcputime",
+  "arch": "aarch64",
+  "program_sha256": "e4abbbc980006d8249e2033b2bfd51becb49f6fa52c7cdcf5107bed01543a737",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 152,
+  "stdout_sha256": "2e06b9a0015318cd98364fef28f8332df043821c086989fcb3430ee4e4093640",
+  "stdout": "wait4_reap_ok=true\nwait4_child_added_cpu=true\nwaitid_reap_ok=true\nwaitid_child_added_cpu=true\nno_children_rc_neg_one=true\nno_children_errno_echild=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      64,
+      73,
+      95,
+      134,
+      165,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

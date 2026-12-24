@@ -10,7 +10,7 @@
 //! well below every threshold. Raw syscalls throughout; no sizes, addresses or
 //! pids are printed.
 
-use conformance_probes::errno;
+use conformance_probes::{errno, must};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -51,8 +51,8 @@ fn map(len: u64, prot: i32, flags: i32) -> Result<u64, i32> {
     if r == -1 { Err(errno()) } else { Ok(r as u64) }
 }
 
-fn unmap(addr: u64, len: u64) -> bool {
-    unsafe { libc::syscall(libc::SYS_munmap, addr, len) == 0 }
+fn unmap(addr: u64, len: u64) {
+    must(unsafe { libc::syscall(libc::SYS_munmap, addr, len) });
 }
 
 /// Raw mremap(MREMAP_MAYMOVE): Ok(new_addr) or Err(errno).
@@ -131,6 +131,6 @@ fn main() {
     );
 
     if let Ok(addr) = within {
-        let _ = unmap(addr, 96 * MIB);
+        unmap(addr, 96 * MIB);
     }
 }

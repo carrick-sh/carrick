@@ -1,7 +1,7 @@
 {
   "program": "init",
   "arch": "aarch64",
-  "program_sha256": "2ec2fc31c512ffdb51c64dfd86d8f0f0f822f76216c51fd6da8312705876a738",
+  "program_sha256": "44a87acc3bf0a7ce9745b595a1275dce7c100e9e6d3f43e583abc3229152fc42",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
@@ -12,5 +12,17 @@
   "stdout": "process 1 ends, and its children don't: 3\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
 }
