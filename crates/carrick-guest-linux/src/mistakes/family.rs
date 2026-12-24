@@ -24,6 +24,9 @@ carrick_wire::mistakes! {
     /// A parent ends before its child, and nobody ever waits for that one. Process 1 should.
     OrphansAreNobodys => ["carrick-ladder programs_that_only_need_children"
         says "subshell: not as on Linux"];
+    /// A parent ends before its child, and that one goes to the parent's own parent. If that is process 1, nobody can tell.
+    OrphansGoToTheirGrandparent => ["carrick-ladder every_form_of_every_program::as_a_child"
+        says "and then found each of its children: 1000"];
     /// A process ends while the first one sleeps in a wait. Its children move to that one, one of them is over, and that ends the
     /// wait, although their parent hasn't gone yet and stands before them.
     OrphansComeBeforeTheirParentGoes => [

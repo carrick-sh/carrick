@@ -259,7 +259,13 @@ impl<'a, S: Sys> Leaving<'a, S> {
         let who = self.who;
         let is_first = who.pid == Pid::FIRST || wrong!(OrphansAreNobodys);
         // It may have gone since the last hold.
-        let first = (!is_first).then_some(Pid::FIRST);
+        let first = (!is_first).then_some(match known.people.get(&who.pid) {
+            Some(Person::Lives {
+                parent: Some(parent),
+                ..
+            }) if wrong!(OrphansGoToTheirGrandparent) => *parent,
+            _ => Pid::FIRST,
+        });
         let first = first.and_then(|first| known.living(first).cloned());
         for _ in 0..AT_ONCE {
             let Some((pid, place, child)) = who.children.with(at, |all, _| all.loses_one()) else {
