@@ -36,7 +36,7 @@ const fn both(x86_64: u32, aarch64: u32) -> Number {
 pub const NEVER_RETURN: &[Number] = &[both(60, 93), both(231, 94)];
 
 /// The cases that make no other calls than those, or only ones that Linux doesn't have either.
-pub const NEED_NOTHING: &[&str] = &["calls", "fault", "mailboxregs"];
+pub const NEED_NOTHING: &[&str] = &["calls", "fault"];
 
 /// The cases that make millions of calls, too many for `refuses` to hear them all. Their source is one loop with one call, so
 /// what it does hear is all there is.
