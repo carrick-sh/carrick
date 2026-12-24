@@ -1017,12 +1017,16 @@ impl<S: Sys> Space<S> {
     ) -> Result<R, AccessError> {
         let mut has = Supplies::none();
         loop {
-            if wrong!(BreaksBesideAnother) {
+            if wrong!(BreaksBesideAnother) && matches!(access, Access::Write) {
+                // It has its frame before the first look. Otherwise it would have to wait for the list alone to hear that it
+                // needs one, and would come back when the other's copy is there.
+                let new = S::memory().frames.take(at)?;
                 self.layout.read(at, me, |layout, _| {
-                    if let (Found::Shared(old), Some(new)) = (layout.front.find(va), &has.page) {
-                        copy_page(old, new)
+                    if let Found::Shared(old) = layout.front.find(va) {
+                        copy_page(old, &new)
                     }
-                })
+                });
+                has.page = Some(new)
             }
             let done = self.layout.write(at, me, |layout, at| {
                 let frame = self.repair(at, layout, va, access, &mut has)?;
