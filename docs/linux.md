@@ -81,7 +81,7 @@ These work:
 | `dup3` | both | All of it |
 | `fcntl` | both | It duplicates, and reads and sets close-on-exec and the flags. `F_GETPIPE_SZ` and `F_SETPIPE_SZ` read and set the size of a pipe, from 4 KiB to 1 MiB. ENOSYS for the size of an output that is a pipe, for `O_NOATIME`, for `O_ASYNC` and `O_DIRECT` on any pipe, for locks, and for the other commands that Linux knows |
 | `fstat` | both | An output is a pipe that belongs to root, or the null device if nobody wants it. All times are 1970 |
-| `poll` | x86-64 | Only a look: if nothing is ready and it would have to wait, it answers ENOSYS |
+| `poll` | x86-64 | Only a look: if nothing is ready and it would have to wait, it answers ENOSYS. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most |
 | `ppoll` | both | The same. The signal mask changes nothing yet |
 | `brk` | both | All of it |
 | `mmap` | both | Private memory of the program's own (`MAP_PRIVATE` with `MAP_ANONYMOUS`), at any place or a fixed one. ENOSYS for files, for shared memory, and with `MAP_DROPPABLE`, `MAP_GROWSDOWN` or `MAP_32BIT`. There are no large pages, so `MAP_HUGETLB` answers ENOMEM |
