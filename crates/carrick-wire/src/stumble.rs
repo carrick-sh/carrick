@@ -3,11 +3,15 @@
 //! A program that has a machine to itself hardly ever meets either, so nobody would ever try what the kernel does then. A
 //! test has it happen: it launches a program again and again, and each time at another place.
 //!
-//! A long program comes to the same places again and again. So each has a [`Kind`]: who comes there, what about, and how
-//! far that has come. The kernel makes a list of them, and nobody has to think of one.
+//! Each [`Place`] has a name, and no number: who comes there, with which of its [errands](Errand), and how far that had
+//! come. A thread's own errands come one after another, so a name means the same in each run, whatever the other CPUs and
+//! the host do meanwhile. A long program has hundreds of thousands of places, and many are alike. So each also has a
+//! [`Kind`]. The kernel makes a list of both, and nobody has to think of one.
+//!
+//! The kernel also says what came of it: [`Note`].
 //!
 //! Like the planted mistakes, this is only in a build with `--cfg carrick_planted`. In every other one an [`Errand`] is
-//! empty and stumbles nowhere, [`note`] does nothing, and the loader keeps no room for [`Stumbling`].
+//! empty and stumbles nowhere, and the loader keeps no room for [`Stumbling`].
 use crate::{Atomics, PROTOCOL, laid_out, low_half};
 use core::{
     fmt,
@@ -43,25 +47,117 @@ impl Stumble {
 #[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Noted {
-    /// A program needed a page of its own, and there was no memory for it. No call can answer that.
-    NoPage = 0,
-    /// A process was ended because there was no memory.
+    /// It has happened to this thread, here.
+    Stumbled = 0,
+    /// This thread's program needed a page of its own, and there was no memory for it. No call can answer that.
+    NoPage,
+    /// This thread's process was ended because there was no memory.
     Ended,
-    /// A call has answered that there is no memory.
+    /// This thread's call has answered that there is no memory.
     Refused,
-    /// A thread has queued for what was there.
+    /// This thread has queued for what was there. That is only counted, and never a [`Note`].
     Queued,
 }
 impl Noted {
     pub const ALL: usize = Noted::Queued as usize + 1;
+    /// Bare: a part of a [`Note`]'s word.
+    fn of(word: u32) -> Option<Noted> {
+        let all = [Noted::Stumbled, Noted::NoPage, Noted::Ended, Noted::Refused];
+        all.into_iter().find(|noted| noted.word() == word)
+    }
+    /// Bare: a part of a [`Note`]'s word, and never 0.
+    const fn word(self) -> u32 {
+        match self {
+            Noted::Stumbled => 1,
+            Noted::NoPage => 2,
+            Noted::Ended => 3,
+            Noted::Refused => 4,
+            Noted::Queued => 5,
+        }
+    }
+}
+/// Something that the kernel has noted, and about whom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub what: Noted,
+    /// Bare: a count of threads, as in a [`Place`].
+    pub who: u32,
+    /// What that thread was about. It needn't be what it was ended for.
+    pub doing: Doing,
+}
+impl Note {
+    /// Never 0.
+    ///
+    /// Bare: a word of [`Stumbling`], and this makes it.
+    #[cfg(carrick_planted)]
+    fn word(self) -> u64 {
+        let who = u64::from(self.who.min(Place::MOST));
+        (u64::from(self.what.word()) << 56) | (who << 32) | u64::from(self.doing.word())
+    }
+    /// Bare: a word of [`Stumbling`].
+    fn of(word: u64) -> Option<Note> {
+        Some(Note {
+            what: Noted::of(low_half(word >> 56))?,
+            who: low_half(word >> 32) & Place::MOST,
+            doing: Doing::of(low_half(word)),
+        })
+    }
+}
+impl fmt::Display for Note {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Note { what, who, doing } = self;
+        write!(f, "{what:?} (thread {who}, {doing:?})")
+    }
 }
 
-/// The so many-eth place where a [`Stumble`] can be, since the test [began](Stumbling::begin). The first is 0.
+/// Where a [`Stumble`] can be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Place(
+pub struct Place {
+    /// The so many-eth thread since the launch. The control thread is 0.
+    ///
+    /// Bare: a count of threads.
+    pub who: u32,
+    /// The so many-eth thing that this thread is about, since it began. A launch is always 0.
+    ///
+    /// Bare: a count of errands.
+    pub errand: u32,
+    /// So many places of this sort came before, since it's about that.
+    ///
     /// Bare: a count of places.
-    pub u64,
-);
+    pub step: u32,
+}
+impl Place {
+    /// Bare: more threads than any program has.
+    const MOST: u32 = (1 << 20) - 1;
+    /// Bare: more places than any errand has.
+    const FAR: u32 = (1 << 12) - 1;
+    /// Bare: a word of [`Stumbling`], and this makes it.
+    fn word(self) -> u64 {
+        let who = u64::from(self.who.min(Self::MOST));
+        let step = u64::from(self.step.min(Self::FAR));
+        (who << 44) | (step << 32) | u64::from(self.errand)
+    }
+    /// Bare: a word of [`Stumbling`].
+    fn of(word: u64) -> Place {
+        Place {
+            who: low_half(word >> 44) & Self::MOST,
+            errand: low_half(word),
+            step: low_half(word >> 32) & Self::FAR,
+        }
+    }
+}
+impl Place {
+    /// Is it on the way to a program that will run? Each launch gets there.
+    pub const fn is_of_a_launch(self) -> bool {
+        self.who <= 1 && self.errand == 0
+    }
+}
+impl fmt::Display for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Place { who, errand, step } = self;
+        write!(f, "thread {who}, errand {errand}, step {step}")
+    }
+}
 
 /// What a thread is about as it comes to a place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +178,7 @@ pub enum Doing {
 }
 impl Doing {
     /// Bare: a part of a [`Kind`]'s word.
+    #[cfg(carrick_planted)]
     const fn word(self) -> u32 {
         match self {
             Doing::Begins => 0,
@@ -102,15 +199,15 @@ impl Doing {
         }
     }
 }
-/// Places that are alike. On several CPUs too, where the same one has another number in each run.
+/// Places that are alike.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Kind {
-    /// The so many-eth thread since the launch. The control thread is 0. [`LATE`](Kind::LATE) is every one from there on.
+    /// As in a [`Place`], but [`LATE`](Kind::LATE) is every one from there on.
     ///
     /// Bare: a count of threads.
     pub who: u32,
     pub doing: Doing,
-    /// So many places of this sort came before, since it's about that. [`FAR`](Kind::FAR) is every one from there on.
+    /// As in a [`Place`], but [`FAR`](Kind::FAR) is every one from there on.
     ///
     /// Bare: a count of places.
     pub step: u32,
@@ -123,17 +220,16 @@ impl Kind {
     /// Never 0.
     ///
     /// Bare: a word of [`Stumbling`], and this makes it.
-    fn word(self, what: Stumble) -> u64 {
+    #[cfg(carrick_planted)]
+    fn word(self) -> u64 {
         let who = u64::from(self.who.min(Self::LATE));
         let step = u64::from(self.step.min(Self::FAR));
-        (u64::from(what.word()) << 48) | (who << 40) | (step << 32) | u64::from(self.doing.word())
+        (1 << 48) | (who << 40) | (step << 32) | u64::from(self.doing.word())
     }
-    /// `None` if it's about something else, or nothing.
-    ///
     /// Bare: a word of [`Stumbling`].
-    fn of(word: u64, what: Stumble) -> Option<Kind> {
+    fn of(word: u64) -> Option<Kind> {
         let part = |from: u32| low_half(word >> from) & 0xff;
-        (part(48) == what.word()).then(|| Kind {
+        (word != 0).then(|| Kind {
             who: part(40),
             doing: Doing::of(low_half(word)),
             step: part(32),
@@ -152,16 +248,24 @@ pub struct Turns {
     pub kind: Kind,
     /// Bare: a count of places.
     pub all: u64,
+    /// The first of them.
     pub first: Place,
-    pub last: Place,
+    /// Any of them, by chance.
+    pub any: Place,
 }
 
 /// Where a thread stumbles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Where {
+    /// Nowhere. The test only looks where it could be. The same seed gives the same [`Turns::any`].
+    Nowhere {
+        /// Bare: any number.
+        seed: u64,
+    },
+    /// There, once.
     At(Place),
-    /// At the first place of that kind.
-    First(Kind),
+    /// There, and at every place that anybody comes to after that.
+    From(Place),
     /// At one place of so many, by chance. If it's of 1, at every place. The same seed gives the same places.
     Often {
         /// Bare: a count of places.
@@ -171,22 +275,33 @@ pub enum Where {
     },
 }
 impl Where {
+    /// Bare: a word of [`Stumbling`], for each of these. From [`OFTEN`](Where::OFTEN) on it's one place of so many.
+    const NOWHERE: u32 = 0;
+    /// Bare: as above.
+    const AT: u32 = 1;
+    /// Bare: as above.
+    const FROM: u32 = 2;
+    /// Bare: as above.
+    const OFTEN: u32 = 2;
     /// Two words of [`Stumbling`].
     ///
     /// Bare: this makes them.
-    fn words(self, what: Stumble) -> (u32, u64) {
+    fn words(self) -> (u32, u64) {
         match self {
-            Where::At(Place(place)) => (0, place),
-            Where::First(kind) => (1, kind.word(what)),
-            Where::Often { one_in, seed } => (one_in.saturating_add(1), seed),
+            Where::Nowhere { seed } => (Self::NOWHERE, seed),
+            Where::At(place) => (Self::AT, place.word()),
+            Where::From(place) => (Self::FROM, place.word()),
+            Where::Often { one_in, seed } => (Self::OFTEN.saturating_add(one_in), seed),
         }
     }
 }
 
 /// What a test and the kernel tell each other about it. In a build with planted mistakes, the loader has room for it.
+///
+/// It is about one [`Stumble`] at a time, and nobody counts the places of the other.
 #[repr(C)]
 pub struct Stumbling {
-    /// The [word](Stumble::word) of what happens, or 0.
+    /// The [word](Stumble::word) of what this is about.
     what: AtomicU32,
     /// The [`Where`], and `at` is about it.
     how: AtomicU32,
@@ -199,71 +314,93 @@ pub struct Stumbling {
     quiet: AtomicU32,
     /// So many places had no room in `kinds`.
     lost: AtomicU32,
-    /// How many places there were, of each sort.
-    places: [AtomicU64; Stumble::ALL],
+    /// How many places there were.
+    places: AtomicU64,
+    /// How many [`Note`]s there were.
+    notes: AtomicU64,
     noted: [AtomicU64; Noted::ALL],
+    /// The first of these.
+    log: [AtomicU64; LOG],
+    /// The first of these places, as they came.
+    list: [AtomicU64; Stumbling::LIST],
     /// In no order. Each is as near as possible to where its word says.
     kinds: [Row; KINDS],
 }
+/// More than ever come of one stumble.
+const LOG: usize = 64;
 /// Far more than any program has.
 const KINDS: usize = 1 << KIND_BITS;
 const KIND_BITS: u32 = 11;
 /// Makes neighbours far from each other. Any odd number without a pattern will do.
 #[cfg(carrick_planted)]
 const SPREADS: u64 = 0x9e37_79b9_7f4a_7c15;
+/// One of so many, and the same one for the same numbers.
+///
+/// Bare: any numbers.
+#[cfg(carrick_planted)]
+const fn is_one_of(all: u64, number: u64, seed: u64) -> bool {
+    let mixed = (number ^ seed).wrapping_mul(SPREADS);
+    let mixed = (mixed ^ (mixed >> 29)).wrapping_mul(SPREADS);
+    (mixed >> 32).is_multiple_of(all)
+}
 #[repr(C)]
 struct Row {
     /// The [`Kind`]'s word, or 0.
     kind: AtomicU64,
     all: AtomicU64,
+    /// Two [`Place`]s' words.
     first: AtomicU64,
-    last: AtomicU64,
+    any: AtomicU64,
 }
 const _: () = laid_out(size_of::<Row>() == 32 && PROTOCOL == 5);
-const _: () = laid_out(size_of::<Stumbling>() == 80 + 32 * KINDS && PROTOCOL == 5);
+const _: () = laid_out(
+    size_of::<Stumbling>() == 88 + 8 * (LOG + Stumbling::LIST) + 32 * KINDS && PROTOCOL == 5,
+);
 // SAFETY: every field is an atomic, and nothing is between them.
 unsafe impl Atomics for Stumbling {}
 
 /// For the test.
 impl Stumbling {
-    /// From now on all counts begin at 0, and this happens there, if a program gets there. Nothing may run meanwhile.
-    pub fn begin(&self, what: Option<(Stumble, Where)>) {
-        let (word, (how, at)) = what.map_or((0, (0, 0)), |(what, place)| {
-            (what.word(), place.words(what))
-        });
-        self.what.store(word, Relaxed);
+    /// How many places there are with their names, in the order in which they came.
+    ///
+    /// Bare: a count of places.
+    pub const LIST: usize = 4096;
+    /// From now on this is about `what`, all counts begin at 0, and it happens there, if a program gets there. Nothing may
+    /// run meanwhile.
+    pub fn begin(&self, what: Stumble, place: Where) {
+        let (how, at) = place.words();
+        self.what.store(what.word(), Relaxed);
         self.how.store(how, Relaxed);
         self.at.store(at, Relaxed);
         self.lost.store(0, Relaxed);
-        for count in self.places.iter().chain(&self.noted) {
-            count.store(0, Relaxed)
+        let counts = [&self.places, &self.notes].into_iter().chain(&self.noted);
+        for word in counts.chain(&self.log).chain(&self.list) {
+            word.store(0, Relaxed)
         }
-        for Row {
-            kind,
-            all,
-            first,
-            last,
-        } in &self.kinds
-        {
-            kind.store(0, Relaxed);
-            all.store(0, Relaxed);
-            first.store(u64::MAX, Relaxed);
-            last.store(0, Relaxed)
+        for row in &self.kinds {
+            row.kind.store(0, Relaxed);
+            row.all.store(0, Relaxed)
         }
     }
-    /// How many places a program had. The one after the last, if they are counted from 0.
-    pub fn places(&self, what: Stumble) -> Place {
-        let places = self.places.get(what as usize);
-        Place(places.map_or(0, |n| n.load(Relaxed)))
+    /// Bare: how many places a program had.
+    pub fn places(&self) -> u64 {
+        self.places.load(Relaxed)
     }
-    /// All kinds of places that a program had, in no order. `None` if there were too many for the list.
-    pub fn kinds(&self, what: Stumble) -> Option<impl Iterator<Item = Turns>> {
-        let turns = move |row: &Row| {
+    /// All places that a program had, in the order in which it came there. `None` if they are more than
+    /// [`LIST`](Stumbling::LIST).
+    pub fn list(&self) -> Option<impl Iterator<Item = Place>> {
+        let all = usize::try_from(self.places()).ok()?;
+        let these = self.list.get(..all)?;
+        Some(these.iter().map(|word| Place::of(word.load(Relaxed))))
+    }
+    /// All kinds of places that a program had, in no order. `None` if there were too many.
+    pub fn kinds(&self) -> Option<impl Iterator<Item = Turns>> {
+        let turns = |row: &Row| {
             Some(Turns {
-                kind: Kind::of(row.kind.load(Relaxed), what)?,
+                kind: Kind::of(row.kind.load(Relaxed))?,
                 all: row.all.load(Relaxed),
-                first: Place(row.first.load(Relaxed)),
-                last: Place(row.last.load(Relaxed)),
+                first: Place::of(row.first.load(Relaxed)),
+                any: Place::of(row.any.load(Relaxed)),
             })
         };
         (self.lost.load(Relaxed) == 0).then(|| self.kinds.iter().filter_map(turns))
@@ -271,6 +408,11 @@ impl Stumbling {
     /// Bare: how often that has happened.
     pub fn noted(&self, what: Noted) -> u64 {
         self.noted.get(what as usize).map_or(0, |n| n.load(Relaxed))
+    }
+    /// What has happened, one after another. Only the first few dozen.
+    pub fn notes(&self) -> impl Iterator<Item = Note> {
+        let words = self.log.iter().map(|word| word.load(Acquire));
+        words.map_while(Note::of)
     }
     /// Is every program over that was ever launched, and all that belonged to it gone?
     ///
@@ -281,30 +423,43 @@ impl Stumbling {
 }
 /// For the kernel.
 impl Stumbling {
-    /// Somebody has come to a place. Counts it, and says whether it happens here.
+    /// Somebody has come to a place. Notes that, and says whether it happens here.
     #[cfg(carrick_planted)]
-    fn stumbles(&self, what: Stumble, kind: Kind) -> bool {
-        let places = self.places.get(what as usize);
-        let place = places.map_or(0, |n| n.fetch_add(1, Relaxed));
-        let word = kind.word(what);
-        let turn = self.row(word).map(|row| {
-            row.first.fetch_min(place, Relaxed);
-            row.last.fetch_max(place, Relaxed);
-            row.all.fetch_add(1, Relaxed)
-        });
-        if turn.is_none() {
+    fn stumbles(&self, place: Place, kind: Kind) -> bool {
+        let (word, at) = (place.word(), self.at.load(Relaxed));
+        let before = self.places.fetch_add(1, Relaxed);
+        if let Some(mine) = usize::try_from(before).ok().and_then(|n| self.list.get(n)) {
+            mine.store(word, Relaxed)
+        }
+        if let Some(row) = self.row(kind.word()) {
+            let turn = row.all.fetch_add(1, Relaxed);
+            if turn == 0 {
+                row.first.store(word, Relaxed)
+            }
+            // So each has the same chance to stay.
+            if is_one_of(turn.saturating_add(1), word, at) {
+                row.any.store(word, Relaxed)
+            }
+        } else {
             self.lost.fetch_add(1, Relaxed);
         }
-        let at = self.at.load(Relaxed);
-        self.what.load(Relaxed) == what.word()
-            && match self.how.load(Relaxed) {
-                0 => place == at,
-                1 => word == at && turn == Some(0),
-                more => {
-                    let one_in = u64::from(more.saturating_sub(1));
-                    ((place ^ at).wrapping_mul(SPREADS) >> 32).is_multiple_of(one_in)
-                }
+        match self.how.load(Relaxed) {
+            Where::NOWHERE => false,
+            // The control thread comes there again, for its next command.
+            Where::AT => word == at && self.now_it_is(Where::AT, Where::NOWHERE),
+            Where::FROM => {
+                word == at && self.now_it_is(Where::FROM, Where::OFTEN.saturating_add(1))
             }
+            often => is_one_of(often.saturating_sub(Where::OFTEN).into(), word, at),
+        }
+    }
+    /// False if it was another CPU.
+    ///
+    /// Bare: two [words](Where::words).
+    #[cfg(carrick_planted)]
+    fn now_it_is(&self, was: u32, is: u32) -> bool {
+        let done = self.how.compare_exchange(was, is, Relaxed, Relaxed);
+        done.is_ok()
     }
     /// The one of this kind, or a new one. `None` if all are taken.
     #[cfg(carrick_planted)]
@@ -318,9 +473,16 @@ impl Stumbling {
         })
     }
     #[cfg(carrick_planted)]
-    fn note(&self, what: Noted) {
-        if let Some(n) = self.noted.get(what as usize) {
+    fn note(&self, note: Note) {
+        if let Some(n) = self.noted.get(note.what as usize) {
             n.fetch_add(1, Relaxed);
+        }
+        if note.what == Noted::Queued {
+            return;
+        }
+        let before = self.notes.fetch_add(1, Relaxed);
+        if let Some(mine) = usize::try_from(before).ok().and_then(|n| self.log.get(n)) {
+            mine.store(note.word(), Release)
         }
     }
     /// The control thread has been told to launch a program.
@@ -350,9 +512,8 @@ mod build {
         pub const fn stumbles(&self, _: Stumble) -> bool {
             false
         }
+        pub const fn note(&self, _: Noted) {}
     }
-    /// Nobody asks in this build.
-    pub const fn note(_: Noted) {}
     /// There is none in this build.
     pub const fn stumbling() -> Option<&'static Stumbling> {
         None
@@ -360,7 +521,7 @@ mod build {
 }
 #[cfg(carrick_planted)]
 mod build {
-    use super::{Doing, Kind, Noted, Stumble, Stumbling};
+    use super::{Doing, Kind, Note, Noted, Place, Stumble, Stumbling};
     use crate::wrong;
     use core::{
         ptr,
@@ -378,6 +539,8 @@ mod build {
         who: u32,
         /// The [word](Doing::word).
         doing: AtomicU32,
+        /// So many it had before this one.
+        before: AtomicU32,
         /// So many places it has come to since, of each sort.
         steps: [AtomicU32; Stumble::ALL],
     }
@@ -389,35 +552,51 @@ mod build {
             Errand {
                 who: before.saturating_add(1),
                 doing: AtomicU32::new(Doing::Begins.word()),
+                before: AtomicU32::new(0),
                 steps: [const { AtomicU32::new(0) }; Stumble::ALL],
             }
         }
         /// It's about something new.
         pub fn is(&self, doing: Doing) {
+            // Every launch is the control thread's first errand, so they all have the same names.
+            if doing != Doing::Command {
+                self.before.fetch_add(1, Relaxed);
+            }
             self.doing.store(doing.word(), Relaxed);
             for steps in &self.steps {
                 steps.store(0, Relaxed)
             }
+        }
+        /// The control thread was made before any program, and has no turn among theirs.
+        fn who(&self, doing: Doing) -> u32 {
+            if doing == Doing::Command { 0 } else { self.who }
         }
         /// Does this happen here? Goes where it can: each call is one place, and counts.
         pub fn stumbles(&self, what: Stumble) -> bool {
             let Some(here) = stumbling() else {
                 return false;
             };
+            if wrong!(StumblesNowhere) || here.what.load(Relaxed) != what.word() {
+                return false;
+            }
             let doing = Doing::of(self.doing.load(Relaxed));
+            let who = self.who(doing);
             let steps = self.steps.get(what as usize);
-            let kind = Kind {
-                who: if doing == Doing::Command { 0 } else { self.who },
-                doing,
-                step: steps.map_or(0, |n| n.fetch_add(1, Relaxed)),
-            };
-            !wrong!(StumblesNowhere) && here.stumbles(what, kind)
+            let step = steps.map_or(0, |n| n.fetch_add(1, Relaxed));
+            let errand = self.before.load(Relaxed);
+            let stumbles = here.stumbles(Place { who, errand, step }, Kind { who, doing, step });
+            if stumbles {
+                self.note(Noted::Stumbled)
+            }
+            stumbles
         }
-    }
-    /// This has happened.
-    pub fn note(what: Noted) {
-        if let Some(here) = stumbling() {
-            here.note(what)
+        /// This has happened to its thread.
+        pub fn note(&self, what: Noted) {
+            if let Some(here) = stumbling() {
+                let doing = Doing::of(self.doing.load(Relaxed));
+                let who = self.who(doing);
+                here.note(Note { what, who, doing })
+            }
         }
     }
     /// What the kernel has found.

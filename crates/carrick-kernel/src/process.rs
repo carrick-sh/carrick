@@ -9,7 +9,7 @@ use carrick_sync::{
     At, ContainerL, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, ObjectL, State,
     Top, Until,
 };
-use carrick_wire::{End, How, Noted, StartError, check, must, note, stop, wrong};
+use carrick_wire::{End, How, Noted, StartError, check, must, stop, wrong};
 
 #[cfg(carrick_planted)]
 use core::hint::spin_loop;
@@ -330,16 +330,16 @@ impl<S: Sys> Members<S> {
     /// [as it comes](Process::gets).
     fn end(&mut self, at: &mut At<'_, MembersL>, end: End) {
         let first = self.phase == Phase::Open;
-        if first && end.how == How::OutOfMemory {
-            note(Noted::Ended)
-        }
         if first || wrong!(TheSecondEndWins) && !matches!(self.phase, Phase::Closed(_)) {
             self.phase = Phase::Ending(end)
         }
-        if first
-            && let Some(thread) = &self.thread
-            && !wrong!(KillTellsNobody)
-        {
+        let Some(thread) = self.thread.as_ref().filter(|_| first) else {
+            return;
+        };
+        if end.how == How::OutOfMemory {
+            thread.errand.note(Noted::Ended)
+        }
+        if !wrong!(KillTellsNobody) {
             thread.kill(at)
         }
     }

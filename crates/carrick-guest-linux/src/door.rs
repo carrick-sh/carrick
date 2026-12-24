@@ -13,7 +13,7 @@ use carrick_arch::Arch;
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{Answer, Call, Errno, Feature};
 use carrick_mem::Sys;
-use carrick_wire::{Count, Noted, note, wrong};
+use carrick_wire::{Count, Noted, wrong};
 
 pub(crate) fn enter<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>)
 where
@@ -116,7 +116,7 @@ where
         if wrong!(NoMemoryEndsWhoeverAsks) {
             return cx.process().end(&mut cx.at, Kill::OutOfMemory);
         }
-        note(Noted::Refused)
+        S::notes(Noted::Refused)
     }
     cx.regs().answer(why.into())
 }

@@ -5,18 +5,25 @@
 //! only in a build with planted mistakes:
 //! `RUSTFLAGS="--cfg carrick_planted" CARGO_TARGET_DIR=target/planted cargo test -p carrick-ladder --test stumble`.
 //!
-//! **Which places are tried.** A short program stumbles at every one, until a run never gets to its place. `forks` has
-//! hundreds of thousands, because it does the same thousands of times. Such a program stumbles in three ways, for as long as
-//! its [`Budget`] lasts: at the first place of a [`Kind`], at the last one, and anywhere. The test prints the seed for what it
-//! does by chance.
+//! **Which places are tried.** Each has a name: which thread comes there, what about, and how far that has come. A short
+//! program stumbles at every one. `forks` has hundreds of thousands, because it does the same thousands of times. Such a
+//! program stumbles at the first place of each [`Kind`], again where something has grown and so takes more steps than before,
+//! and then at any others, for as long as its [`Budget`] lasts. The test prints the seed for what it does by chance.
 //!
-//! **Often in one run.** Each program also runs with a wait that takes a while at every place, and at one place of 8, of 64
-//! and of 512. If it has 100,000, the last two are hundreds of waits that have nothing to do with each other, and nobody may
-//! notice one. With memory that is missing so often, nobody can say what the program does. But nothing may be left of it.
+//! On several CPUs the threads come in another order each time, and the host is never as fast as the last time. So it may be
+//! that a run doesn't get to a place, and then it has to do what it does on Linux.
 //!
-//! **On several CPUs** the places come in another order each time, so a number says nothing about one. A kind does: who comes
-//! there, and what about. So there a program stumbles at the first place of each kind that it has, and it may be that a run
-//! never gets there, because another CPU was faster. Then it has to do what it does on Linux.
+//! **What may come of it** follows from the place, and the kernel says itself what it has done and to whom: [`Note`]. A
+//! launch fails and says so. Whoever needs a page of its own is ended, and nobody else. A call says ENOMEM, if it's one that
+//! may, and has done nothing. How the program goes on after that is in [`AFTER`].
+//!
+//! **More than once in one run.** Each program also runs with memory that is missing for good, from one place on. And with
+//! waits that take a while at every place, and at one of 8, of 64 and of 512. Nobody may notice such a wait. With memory that
+//! is missing so often, nobody can say what the program does. But whoever is ended needed a page, and nothing is left.
+//!
+//! **What this doesn't try.** Some things run out and aren't memory: the numbers of threads, streams and requests, and the
+//! addresses for kernel stacks. And if memory is really short, a program's buffer may get fewer pages than it wants, and not
+//! none.
 //!
 //! **Which programs.** All of the slice's that carrick can run. Those that it can't are in [`NOT_YET`], and
 //! `whoever_runs_stumbles_too` fails as soon as one of them does.
@@ -33,14 +40,16 @@ use carrick_ladder::{
 };
 use carrick_linux_abi::{Call, aarch64, x86_64};
 use carrick_wire::{
-    Count, Doing, How, Kind, Noted, Place, StartError, Stumble, Stumbling, Turns, Where,
+    Count, Doing, How, Kind, Note, Noted, Place, StartError, Stumble, Stumbling, Turns, Where,
 };
 use std::{
+    collections::BTreeMap,
     env, fmt,
     ops::Range,
     sync::{
         LazyLock, Mutex,
-        atomic::{AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        mpsc::{RecvTimeoutError, channel},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -52,6 +61,11 @@ static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder
 const LIMIT: Duration = Duration::from_secs(240);
 /// Far longer than a kernel needs to clean up after a program.
 const CLEANS_UP: Duration = Duration::from_secs(10);
+/// Far longer than any run of a program takes.
+const HANGS: Duration = Duration::from_secs(30);
+
+/// Each of these takes so long that one is enough.
+const HANGS_ON: &str = "it still ran after";
 
 fn host() -> TargetArch {
     TargetArch::host().expect("one of our two CPUs")
@@ -76,11 +90,21 @@ const NOT_HERE: [(&str, &str); 3] = [
     ),
     ("limits", "its record is of another CPU"),
 ];
+/// It goes on when a call says ENOMEM and when it loses a child, and makes sure that nothing has come of it. So it does what it
+/// always does, and stumbles at each of its places, however long the others take.
+const AGAIN: &str = "again";
+/// Those that need two CPUs, because one of their processes computes for ever. Without time slices, which come in slice 4, it
+/// would have the only CPU for itself.
+const ON_TWO: &[&str] = &["init"];
+/// If these lose a child, or a call of a child has no memory, they may wait for ever, and on Linux too. So the test ends them
+/// then. `init` and `thousand` wait for a word from each child, and `pingpong` writes to its child until the pipe is full. Each
+/// has the pipe's other end itself, so it never hears that nobody else has it.
+const NEVER_END: &[&str] = &["init", "pingpong", "thousand"];
 /// Those that carrick can't run yet, by what they wait for. Whoever builds that takes them out.
 #[rustfmt::skip]
 const NOT_YET: &[&str] = &[
-    // Pipes.
-    "exitfork", "init", "pages", "pingpong", "pipes", "sleepers", "storm", "thousand",
+    // The rest of the pipes.
+    "exitfork", "pages", "pipes", "sleepers", "storm",
     // `execve`.
     "first_program",
     // Signals and families.
@@ -149,8 +173,12 @@ struct Stumbles {
 /// One run of a program, and what the kernel says about it.
 struct Ran {
     end: Result<Output, StartError>,
-    /// How often a page was missing, a process was ended for want of memory, and a call said that there is none.
-    memory: [u64; 3],
+    /// It would never have ended.
+    was_killed: bool,
+    notes: Vec<Note>,
+    /// How often a page was missing, and a process was ended for want of memory.
+    no_page: u64,
+    ended: u64,
     /// How often a thread queued for what was there.
     queued: u64,
 }
@@ -162,7 +190,8 @@ impl Stumbles {
             had: [0; HAS.len()],
             hello: Program::new(&Case::plain("hello")),
         };
-        new.greets().expect("the first program runs");
+        new.greets(Stumble::NoMemory)
+            .expect("the first program runs");
         new.had = new.has();
         new
     }
@@ -179,27 +208,59 @@ impl Stumbles {
         counts[Count::Call as usize] + counts[Count::Fault as usize]
     }
     /// The next program does what it always does.
-    fn greets(&mut self) -> Result<(), String> {
-        self.test().begin(None);
-        let ran = self.ends(self.hello.runs_in(&self.machine))?;
+    fn greets(&mut self, what: Stumble) -> Result<(), String> {
+        self.test().begin(what, Where::Nowhere { seed: 0 });
+        let ran = self.ends(self.hello.runs_in(&self.machine), false)?;
         ran.is_as_on_linux(&self.hello)
     }
     /// An error is the end of this machine.
     fn run(&mut self, program: &Program, what: Stumble, place: Where) -> Result<Ran, String> {
-        self.test().begin(Some((what, place)));
-        self.ends(program.runs_in(&self.machine))
+        self.test().begin(what, place);
+        let never_ends = NEVER_END.contains(&program.name);
+        self.ends(program.runs_in(&self.machine), never_ends)
+    }
+    /// A process that isn't the first one has lost its life or a call.
+    fn lost_a_child(&self) -> bool {
+        let mut notes = self.test().notes();
+        notes.any(|note| note.who > 1 && matches!(note.what, Noted::Ended | Noted::Refused))
+    }
+    /// Its end, and whether we had to end it.
+    fn waits_for(&self, running: Running, never_ends: bool) -> Result<(Output, bool), String> {
+        let (tell, hear) = channel();
+        let since = Instant::now();
+        let was_killed = thread::scope(|scope| {
+            let running = &running;
+            scope.spawn(move || tell.send(running.wait().map(drop)));
+            let patience = if never_ends {
+                Duration::from_millis(1)
+            } else {
+                HANGS
+            };
+            while let Err(RecvTimeoutError::Timeout) = hear.recv_timeout(patience) {
+                let hangs = since.elapsed() > HANGS;
+                if hangs || self.lost_a_child() {
+                    running.kill().map_err(broken)?;
+                    return if hangs {
+                        Err(format!("{HANGS_ON} {HANGS:?}"))
+                    } else {
+                        Ok(true)
+                    };
+                }
+            }
+            Ok(false)
+        })?;
+        Ok((running.wait_with_output().map_err(broken)?, was_killed))
     }
     /// Returns once nothing of the program is left, and every CPU is idle again.
-    fn ends(&mut self, running: Result<Running, Error>) -> Result<Ran, String> {
+    fn ends(&mut self, running: Result<Running, Error>, never_ends: bool) -> Result<Ran, String> {
         self.launches += 1;
-        let end = match running.and_then(Running::wait_with_output) {
-            Ok(output) => Ok(output),
-            Err(Error::NotStarted(why)) => Err(why),
-            Err(Error::Kernel(wreck)) => {
-                let why = wreck.crashes.iter().map(|crash| crash.why.as_str());
-                return Err(format!("the kernel gives up: {}", why.collect::<String>()));
+        let running = running.map_err(broken)?;
+        let (end, was_killed) = match running.loaded() {
+            Err(Error::NotStarted(why)) => (Err(why), false),
+            _ => {
+                let (output, was_killed) = self.waits_for(running, never_ends)?;
+                (Ok(output), was_killed)
             }
-            Err(why) => return Err(format!("the machine is no good any more: {why:?}")),
         };
         let since = Instant::now();
         // The kernel tells nobody that it has nothing to do. So this looks, until it hasn't.
@@ -212,25 +273,28 @@ impl Stumbles {
             }
             thread::yield_now()
         }
-        let noted = |what| self.test().noted(what);
+        let test = self.test();
         Ok(Ran {
             end,
-            memory: [Noted::NoPage, Noted::Ended, Noted::Refused].map(noted),
-            queued: noted(Noted::Queued),
+            was_killed,
+            notes: test.notes().collect(),
+            no_page: test.noted(Noted::NoPage),
+            ended: test.noted(Noted::Ended),
+            queued: test.noted(Noted::Queued),
         })
     }
     /// The program does what it does on Linux, and nothing is left of it.
-    fn looks_at(&mut self, program: &Program, what: Stumble) -> Result<Places, String> {
+    fn looks_at(&mut self, program: &Program, what: Stumble, seed: u64) -> Result<Places, String> {
         let before = self.work();
-        self.test().begin(None);
-        let ran = self.ends(program.runs_in(&self.machine))?;
+        let ran = self.run(program, what, Where::Nowhere { seed })?;
         ran.is_as_on_linux(program)?;
         self.leaves_nothing()?;
-        let kinds = self.test().kinds(what);
-        let mut kinds: Vec<_> = kinds.expect("the list has room for all").collect();
+        let test = self.test();
+        let mut kinds: Vec<_> = test.kinds().expect("the list has room for all").collect();
         kinds.sort_unstable_by_key(|turns| turns.first);
         Ok(Places {
-            all: self.test().places(what),
+            all: test.places(),
+            list: test.list().map(Iterator::collect),
             kinds,
             work: self.work() - before,
         })
@@ -243,70 +307,207 @@ impl Stumbles {
             .collect();
         more.is_empty().then_some(()).ok_or(more.join(", "))
     }
-    /// It happens there. Says whether the program got there.
+    /// It happens there. Says what has come of it.
     fn stumble(
         &mut self,
         program: &Program,
         what: Stumble,
         place: Where,
         budget: &mut Budget,
-    ) -> Result<bool, String> {
+    ) -> Result<Came, String> {
         let before = self.work();
         let ran = self.run(program, what, place)?;
         budget.spend(self.work() - before);
         self.leaves_nothing()?;
-        let mut kinds = self.test().kinds(what).into_iter().flatten();
-        let got_there = match place {
-            Where::At(place) => self.test().places(what) > place,
-            Where::First(kind) => kinds.any(|its| its.kind == kind),
-            Where::Often { .. } => true,
-        };
-        drop(kinds);
-        match what {
-            Stumble::NoMemory if matches!(place, Where::Often { .. }) => ran.ends_nobody_else()?,
-            Stumble::NoMemory => ran.is_allowed(program, got_there)?,
+        let came = match (what, place) {
+            (Stumble::NoMemory, Where::At(place)) => ran.follows_from(program, place)?,
+            (Stumble::NoMemory, _) => {
+                ran.ends_nobody_else()?;
+                Came::Often
+            }
             // Nobody can tell that a wait took a while.
-            Stumble::WaitOnce => ran.is_as_on_linux(program)?,
-        }
-        if matches!(place, Where::Often { one_in: 1, .. }) && ran.queued == 0 {
-            return Err("nobody has queued for what was there".into());
-        }
-        let next = self.greets();
+            (Stumble::WaitOnce, _) => {
+                ran.is_as_on_linux(program)?;
+                match place {
+                    Where::Often { one_in: 1, .. } if ran.queued == 0 => {
+                        return Err("nobody has queued for what was there".into());
+                    }
+                    Where::Often { .. } | Where::From(_) => Came::Often,
+                    Where::At(_) | Where::Nowhere { .. } if ran.queued == 0 => Came::Missed,
+                    Where::At(_) | Where::Nowhere { .. } => Came::Queued,
+                }
+            }
+        };
+        let next = self.greets(what);
         next.map_err(|why| format!("the next program: {why}"))?;
-        Ok(got_there)
+        Ok(came)
     }
 }
+/// The machine is no good any more.
+fn broken(why: Error) -> String {
+    if let Error::Kernel(wreck) = why {
+        let why = wreck.crashes.iter().map(|crash| crash.why.as_str());
+        format!("the kernel gives up: {}", why.collect::<String>())
+    } else {
+        format!("the machine is no good any more: {why:?}")
+    }
+}
+
+/// What has come of one stumble.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Came {
+    /// The launch has failed, and said so.
+    NotStarted,
+    /// A program needed the page, so it was ended.
+    Ended,
+    /// A call has said ENOMEM.
+    Refused,
+    /// The call did all the same what it should. It had asked for memory in case it needs some.
+    Nothing,
+    /// The call did a part of it and said how much that is.
+    Part,
+    /// A thread has queued, and gone on.
+    Queued,
+    /// The run never got to that place. Or a thread had to wait there anyway, for something that wasn't there yet.
+    Missed,
+    /// It was more than one stumble.
+    Often,
+}
+/// What this call may do if there is no memory for one thing that it wants. If a page of its program is missing, the program
+/// ends, whichever call that is.
+fn without_memory(call: Call) -> &'static [Came] {
+    match call {
+        // ENOMEM is in the manuals: clone(2), dup(2), poll(2). For `fcntl` and `pipe2` they don't have it, but a new number
+        // takes the same memory there as with `dup`.
+        Call::Clone
+        | Call::Fork
+        | Call::Dup
+        | Call::Dup3
+        | Call::Pipe
+        | Call::Pipe2
+        | Call::Poll
+        | Call::Ppoll => &[Came::Refused],
+        // These get the memory first and look then. If the number is bad, or is its own copy, they don't need any.
+        Call::Dup2 | Call::Fcntl => &[Came::Refused, Came::Nothing],
+        // write(2) leaves it open what else can go wrong. A pipe has no page for the bytes, or `writev` no room for its list. If
+        // some bytes are in the pipe already, the answer is how many.
+        Call::Write | Call::Writev => &[Came::Refused, Came::Part],
+        // These want none, or aren't written yet.
+        Call::Wait4
+        | Call::Waitid
+        | Call::Exit
+        | Call::ExitGroup
+        | Call::Getpid
+        | Call::Getppid
+        | Call::Gettid
+        | Call::SchedYield
+        | Call::Read
+        | Call::Readv
+        | Call::Close
+        | Call::CloseRange
+        | Call::Fstat
+        | Call::Umask
+        | Call::Brk
+        | Call::Mmap
+        | Call::Munmap
+        | Call::Mprotect
+        | Call::Kill
+        | Call::Tkill
+        | Call::RtSigaction
+        | Call::RtSigprocmask
+        | Call::Sigaltstack
+        | Call::ArchPrctl
+        | Call::SetTidAddress
+        | Call::SetRobustList
+        | Call::GetRobustList
+        | Call::Rseq
+        | Call::Prlimit64
+        | Call::Getrandom
+        | Call::Uname
+        | Call::Unknown(_) => &[],
+    }
+}
+/// How a program ends once it has lost a child or a call has said ENOMEM: these codes, as its source says. All others end with
+/// 1.
+const AFTER: [(&str, &[u32]); 5] = [
+    // They say what each call has answered, and go on.
+    ("descriptors", &[0, 1]),
+    ("null", &[0]),
+    ("pingpong", &[0, 1]),
+    // Whoever has lost a child or a call here may be a child itself, and then process 1 only counts.
+    ("inherits", &[0, 1]),
+    ("subshell", &[0, 1]),
+];
 impl Ran {
-    /// What may come of missing memory depends on who wanted it. A kernel that ended the program at every place wouldn't
-    /// pass.
-    fn is_allowed(&self, program: &Program, got_there: bool) -> Result<(), String> {
-        let [no_page, ended, refused] = self.memory;
-        let why = match &self.end {
-            // Its launch says so itself. It never had a call that could.
-            Err(StartError::NoMemory) if got_there && refused == 0 => return Ok(()),
-            // It never got there. Or a call could do without, as `dup2` of a number to itself.
-            _ if (no_page, ended, refused) == (0, 0, 0) => return self.is_as_on_linux(program),
-            Err(_) => "it never ran",
-            // A program can't go on without its own page. That is one process, and no other.
-            Ok(_) if (no_page, ended, refused) == (1, 1, 0) => return Ok(()),
-            // Everybody else hears of it, once, and goes on.
-            Ok(output) if (no_page, ended, refused) == (0, 0, 1) => {
-                if output.end.how != How::OutOfMemory {
-                    return Ok(());
-                }
-                "it was ended, and the kernel doesn't know of that"
+    /// There was no memory for one thing. What may come of that follows from who asked for it and what about.
+    fn follows_from(&self, program: &Program, place: Place) -> Result<Came, String> {
+        let Some((first, came)) = self.notes.split_first() else {
+            self.is_as_on_linux(program)?;
+            return if place.is_of_a_launch() {
+                Err("it never got there, and every launch does".into())
+            } else {
+                Ok(Came::Missed)
+            };
+        };
+        let Note { who, doing, .. } = *first;
+        let same = |what| Note { what, ..*first };
+        let is_ended = came == [same(Noted::NoPage), same(Noted::Ended)];
+        let says_so = came == [same(Noted::Refused)];
+        let came = match doing {
+            Doing::Command if came.is_empty() => Came::NotStarted,
+            // The loader writes to pages of the program too.
+            Doing::Begins if who == 1 && (is_ended || came == [same(Noted::Ended)]) => {
+                Came::NotStarted
             }
-            Ok(_) => {
-                self.ends_nobody_else()?;
-                "more than one thing came of it"
+            Doing::Fault | Doing::Call(_) if is_ended => Came::Ended,
+            Doing::Call(number) => {
+                let mut may = without_memory(call(number)).iter().copied();
+                let came = may.find(|may| match may {
+                    Came::Refused => says_so,
+                    Came::Nothing | Came::Part => came.is_empty(),
+                    Came::NotStarted | Came::Ended | Came::Queued | Came::Missed | Came::Often => {
+                        false
+                    }
+                });
+                came.ok_or_else(|| format!("nobody has said that this may come of it: {self}"))?
+            }
+            Doing::Begins | Doing::Command | Doing::Fault | Doing::Leaves => {
+                return Err(format!("nobody has said that this may come of it: {self}"));
             }
         };
-        Err(format!("{why}: {self}"))
+        self.ends_after(program, who, came)
+            .map_err(|why| format!("{why}: {self}"))?;
+        Ok(came)
     }
-    /// Whoever is ended for want of memory needed a page.
+    /// Is this how the program ends after that?
+    fn ends_after(&self, program: &Program, who: u32, came: Came) -> Result<(), String> {
+        let end = match &self.end {
+            Err(StartError::NoMemory) if came == Came::NotStarted => return Ok(()),
+            Err(why) => return Err(format!("it never ran: {why:?}")),
+            Ok(output) => output.end,
+        };
+        let is_right = match came {
+            Came::Ended if who == 1 => end.how == How::OutOfMemory,
+            Came::Nothing => return self.is_as_on_linux(program),
+            _ if program.name == AGAIN => return self.is_as_on_linux(program),
+            Came::Ended | Came::Refused | Came::Part if self.was_killed => end.how == How::Killed,
+            // Process 1 says how its child has ended, and then does what the child did.
+            Came::Ended if program.name == "kills-fault" => end.how == How::Faulted,
+            Came::Ended | Came::Refused | Came::Part => {
+                let its = AFTER.iter().find(|(name, _)| *name == program.name);
+                let codes = its.map_or(&[1][..], |(_, codes)| codes);
+                end.how == How::Exited && codes.contains(&end.code)
+            }
+            Came::NotStarted | Came::Queued | Came::Missed | Came::Often => false,
+        };
+        is_right
+            .then_some(())
+            .ok_or(format!("{came:?}, and then the program ends with {end:?}"))
+    }
+    /// Whoever is ended for want of memory needed a page, or never ran.
     fn ends_nobody_else(&self) -> Result<(), String> {
-        let [no_page, ended, _] = self.memory;
-        if ended <= no_page {
+        let launches = u64::from(self.end.is_err());
+        if self.ended <= self.no_page + launches {
             return Ok(());
         }
         Err(format!(
@@ -320,11 +521,26 @@ impl Ran {
 }
 impl fmt::Display for Ran {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let [no_page, ended, refused] = self.memory;
-        write!(
-            f,
-            "{no_page} pages were missing, {ended} processes were ended, {refused} calls said ENOMEM"
-        )
+        let Ran { no_page, ended, .. } = self;
+        write!(f, "{no_page} pages missing, {ended} processes ended:")?;
+        let mut notes = self.notes.iter();
+        notes.try_for_each(|note| {
+            write!(
+                f,
+                " {:?} (thread {}, {})",
+                note.what,
+                note.who,
+                named(note.doing)
+            )
+        })
+    }
+}
+/// For whoever reads what went wrong.
+fn named(doing: Doing) -> String {
+    if let Doing::Call(number) = doing {
+        format!("{:?}", call(number))
+    } else {
+        format!("{doing:?}")
     }
 }
 
@@ -350,7 +566,8 @@ impl Budget {
         self.0 = self.0.saturating_sub(work + Self::RUN)
     }
 }
-/// Another one each time. To try the same places again, set `CARRICK_SEED` to what the test has printed.
+/// Another one each time. To try the same places again, set `CARRICK_SEED` to what the test has printed. `CARRICK_ONLY` is the
+/// name of a program, and then the others don't run.
 fn seed() -> u64 {
     match env::var("CARRICK_SEED") {
         Ok(seed) => seed.parse().expect("a number"),
@@ -372,11 +589,12 @@ impl Chance {
 }
 /// Where a program can stumble.
 struct Places {
-    /// The one after the last.
-    all: Place,
-    /// In the order in which the program gets there first.
+    /// How many there are.
+    all: u64,
+    /// All of them, in the order in which the program gets there, unless that's too many.
+    list: Option<Vec<Place>>,
     kinds: Vec<Turns>,
-    /// How many calls and faults it has.
+    /// How many calls and faults the program has.
     work: u64,
 }
 /// Those that are tried.
@@ -386,61 +604,88 @@ struct Tried {
     may: Vec<Where>,
 }
 impl Places {
-    fn some(&self, what: Stumble, cpus: u32, budget: &Budget, chance: &mut Chance) -> Tried {
-        let Place(all) = self.all;
-        let each = |place| Where::At(Place(place));
+    fn some(
+        &self,
+        what: Stumble,
+        all_of_them: bool,
+        budget: &Budget,
+        chance: &mut Chance,
+    ) -> Tried {
         let often: &[u32] = match what {
             Stumble::NoMemory => &[512, 4_096],
             Stumble::WaitOnce => &[1, 8, 64, 512],
         };
-        let often = often.iter().filter(|one_in| u64::from(**one_in) <= all);
-        let mut must: Vec<_> = often
-            .map(|&one_in| {
-                let seed = chance.among(0..u64::MAX);
-                Where::Often { one_in, seed }
-            })
-            .collect();
-        let mut may = Vec::new();
-        if cpus == 1 && budget.has_room_for(all + 1, self.work) {
-            must.extend((0..=all).map(each));
-            return Tried { must, may };
+        let often = often
+            .iter()
+            .filter(|one_in| u64::from(**one_in) <= self.all);
+        let must = often.map(|&one_in| {
+            let seed = chance.among(0..u64::MAX);
+            Where::Often { one_in, seed }
+        });
+        let mut must: Vec<_> = must.collect();
+        // Where memory can be missing once, it can be missing for good.
+        let both = |place| [Where::At(place), Where::From(place)];
+        let ways = match what {
+            Stumble::NoMemory => 2,
+            Stumble::WaitOnce => 1,
+        };
+        let each = |place| both(place).into_iter().take(ways);
+        if let Some(list) = &self.list
+            && (all_of_them || budget.has_room_for(self.all * ways as u64, self.work))
+        {
+            must.extend(list.iter().copied().flat_map(each));
+            return Tried {
+                must,
+                may: Vec::new(),
+            };
         }
         // Whatever comes first of all is the same in every program. So each begins somewhere else.
         let mut kinds = self.kinds.clone();
         for i in 1..kinds.len() {
             kinds.swap(i, chance.among(0..i as u64 + 1) as usize)
         }
-        if cpus == 1 {
-            must.extend([all - 1, all].map(each));
-            may.extend(kinds.iter().map(|turns| Where::At(turns.first)));
-            for turns in kinds {
-                let any = each(chance.among(0..all));
-                may.extend([Where::At(turns.last), any])
-            }
-        } else {
-            may.extend(kinds.iter().map(|turns| Where::First(turns.kind)))
+        let first = kinds.iter().map(|turns| turns.first);
+        let any = kinds.iter().map(|turns| turns.any);
+        let places = first.chain(self.after_it_grew()).chain(any);
+        Tried {
+            must,
+            may: places.flat_map(each).collect(),
         }
-        Tried { must, may }
     }
-    /// For whoever reads what went wrong.
-    fn name(&self, place: Where) -> String {
-        let named = |kind: Kind| {
-            let its = if let Doing::Call(number) = kind.doing {
-                format!(": {:?}", call(number))
-            } else {
-                String::new()
+    /// If a call or a fault has more steps than its like had before, something had to grow for it. That may be anywhere among
+    /// them, so these are all of its steps.
+    fn after_it_grew(&self) -> Vec<Place> {
+        let mut grew = BTreeMap::new();
+        for Turns { kind, first, .. } in &self.kinds {
+            let its = |other: &&Turns| {
+                let Kind { who, doing, step } = other.kind;
+                (who, doing, step) == (kind.who, kind.doing, 0)
             };
-            format!("{kind}{its}")
+            let before = self.kinds.iter().find(its).map(|other| other.first);
+            if before.is_some_and(|before| (before.who, before.errand) != (first.who, first.errand))
+            {
+                let steps = grew.entry((first.who, first.errand)).or_insert(0);
+                *steps = first.step.max(*steps)
+            }
+        }
+        let steps = |((who, errand), last): ((u32, u32), u32)| {
+            (0..=last).map(move |step| Place { who, errand, step })
+        };
+        grew.into_iter().flat_map(steps).collect()
+    }
+    fn name(&self, place: Where) -> String {
+        let its = |place: Place| {
+            let kind = self.kinds.iter().find(|turns| turns.first == place);
+            let doing = kind.map_or(String::new(), |turns| {
+                format!(" ({})", named(turns.kind.doing))
+            });
+            format!("{place}{doing}")
         };
         match place {
+            Where::Nowhere { .. } => "no place".into(),
+            Where::At(place) => its(place),
+            Where::From(place) => format!("{}, and at all that come after it", its(place)),
             Where::Often { one_in, seed } => format!("one place of {one_in} (seed {seed})"),
-            Where::First(kind) => format!("the first of {}", named(kind)),
-            Where::At(place) => {
-                let of = |turns: &&Turns| place == turns.first || place == turns.last;
-                let kind = self.kinds.iter().find(of);
-                let kind = kind.map_or(String::new(), |turns| format!(" ({})", named(turns.kind)));
-                format!("{}{kind}", place.0)
-            }
         }
     }
 }
@@ -459,54 +704,56 @@ fn stumbles(
     cpus: u32,
     mut budget: Budget,
     chance: &mut Chance,
+    enough: &AtomicBool,
 ) -> Vec<String> {
-    const TOO_MANY: usize = 40;
+    const TOO_MANY: usize = 10;
     let begin = Instant::now();
     let name = program.name;
     let mut test = Stumbles::new(cpus);
-    let mut look = || match test.looks_at(program, what) {
+    let its = match test.looks_at(program, what, chance.among(0..u64::MAX)) {
         Ok(places) => places,
-        Err(why) => panic!("{name} on {cpus} CPUs, and nothing happens to it: {why}"),
+        Err(why) => {
+            return vec![format!(
+                "{name} on {cpus} CPUs, and nothing happens to it: {why}"
+            )];
+        }
     };
-    let its = look();
     let nowhere = match what {
         Stumble::NoMemory => "has no place where memory may run out",
         Stumble::WaitOnce => "has no place where a wait may take a while",
     };
-    assert!(its.all > Place(0), "{name} {nowhere}");
-    if cpus == 1 {
-        let again = look();
-        assert_eq!(again.all, its.all, "{name} has other places each time")
-    }
-    let Tried { must, may } = its.some(what, cpus, &budget, chance);
+    assert!(its.all > 0, "{name} {nowhere}");
+    let Tried { must, may } = its.some(what, name == AGAIN, &budget, chance);
     let must = must.into_iter().map(|place| (place, true));
     let may = may.into_iter().map(|place| (place, false));
     let mut wrong = Vec::new();
-    let (mut tried, mut missed) = (0, 0);
+    let mut all = BTreeMap::new();
     for (place, must) in must.chain(may) {
-        if wrong.len() == TOO_MANY || !(must || budget.has_room_for(1, 0)) {
+        // Once one program has gone wrong, the others needn't go on.
+        let stop = wrong.is_empty() && enough.load(Relaxed) || wrong.len() == TOO_MANY;
+        if stop || !(must || budget.has_room_for(1, 0)) {
             break;
         }
-        tried += 1;
-        let got_there = match test.stumble(program, what, place, &mut budget) {
-            Ok(got_there) => got_there,
+        match test.stumble(program, what, place, &mut budget) {
+            Ok(came) => *all.entry(came).or_insert(0) += 1,
             Err(why) => {
                 let place = its.name(place);
-                wrong.push(format!("{name} on {cpus} CPUs at {place}: {why}"));
+                let what = format!("{name} on {cpus} CPUs at {place}: {why}");
+                // At once, in case the rest takes too long.
+                println!("{what}");
+                wrong.push(what);
+                enough.store(true, Relaxed);
+                if why.starts_with(HANGS_ON) {
+                    break;
+                }
                 // Whatever is left in there, the next one shouldn't pay for it.
-                test = Stumbles::new(cpus);
-                continue;
+                test = Stumbles::new(cpus)
             }
-        };
-        missed += u32::from(!got_there);
-        if cpus == 1 && got_there == (place == Where::At(its.all)) {
-            let (all, place) = (its.all.0, its.name(place));
-            wrong.push(format!("{name} has {all} places, and {place} is wrong"))
         }
     }
     println!(
-        "{name} on {cpus} CPUs: {} places of {} kinds, {tried} tried, {missed} missed, {:?}",
-        its.all.0,
+        "{name} on {cpus} CPUs: {} places of {} kinds, {all:?}, {:?}",
+        its.all,
         its.kinds.len(),
         begin.elapsed()
     );
@@ -517,41 +764,59 @@ fn everywhere(what: Stumble) {
     carrick_bare::alone(LIMIT, move || {
         let seed = seed();
         println!("CARRICK_SEED={seed}");
-        let programs = Program::all(|name| !NOT_YET.contains(&name));
+        let mut programs = Program::all(|name| !NOT_YET.contains(&name));
+        // This one knows best what is wrong.
+        programs.sort_by_key(|program| program.name != AGAIN);
         let each = programs.iter();
         let all: Vec<_> = each
             .flat_map(|program| [(program, 1), (program, 2)])
+            .filter(|(program, cpus)| *cpus == 2 || !ON_TWO.contains(&program.name))
             .collect();
-        let next = AtomicUsize::new(0);
-        let wrong = Mutex::new(Vec::new());
-        let work = || {
-            while let i = next.fetch_add(1, Relaxed)
-                && let Some(&(program, cpus)) = all.get(i)
-            {
-                // So the seed says it all, whoever comes first.
-                let mut chance = Chance(seed.wrapping_add(i as u64));
-                let budget = Budget::of_one_in(all.len());
-                let new = stumbles(program, what, cpus, budget, &mut chance);
-                wrong.lock().expect("nobody panics with it").extend(new)
+        let enough = AtomicBool::new(false);
+        let only = env::var("CARRICK_ONLY").ok();
+        let wrong = side_by_side(&all, |i, &(program, cpus)| {
+            if only.as_ref().is_some_and(|only| only != program.name) {
+                return Vec::new();
             }
-        };
-        thread::scope(|scope| {
-            for _ in 0..side_by_side() {
-                scope.spawn(work);
-            }
+            // So the seed says it all, whoever comes first.
+            let mut chance = Chance(seed.wrapping_add(i as u64));
+            stumbles(
+                program,
+                what,
+                cpus,
+                Budget::of_one_in(all.len()),
+                &mut chance,
+                &enough,
+            )
         });
-        let wrong = wrong.into_inner().expect("nobody panicked");
+        let wrong = wrong.concat();
         assert!(wrong.is_empty(), "{} places: {wrong:#?}", wrong.len())
     })
 }
-/// So many machines. A Mac's process has one at a time.
-fn side_by_side() -> usize {
+/// Does this for each, on as many machines at once as the host has CPUs for. A Mac's process has one machine at a time.
+fn side_by_side<T: Sync, R: Send>(all: &[T], each: impl Fn(usize, &T) -> R + Sync) -> Vec<R> {
     let cpus = thread::available_parallelism().map_or(1, usize::from);
-    if cfg!(target_os = "macos") {
+    let machines = if cfg!(target_os = "macos") {
         1
     } else {
         cpus.div_ceil(2)
-    }
+    };
+    let next = AtomicUsize::new(0);
+    let done = Mutex::new(Vec::new());
+    let work = || {
+        while let i = next.fetch_add(1, Relaxed)
+            && let Some(one) = all.get(i)
+        {
+            let did = each(i, one);
+            done.lock().expect("nobody panics with it").push(did)
+        }
+    };
+    thread::scope(|scope| {
+        for _ in 0..machines {
+            scope.spawn(work);
+        }
+    });
+    done.into_inner().expect("nobody panicked")
 }
 
 /// Each time there is no memory for one thing that somebody wants, and for the next one there is some again. If a program needed a
@@ -575,21 +840,24 @@ fn every_wait_may_take_a_while() {
     everywhere(Stumble::WaitOnce)
 }
 /// Nobody has to think of these tests when a new program runs.
+///
+/// Some of these wait for ever for what carrick can't do yet, so each has [`CLEANS_UP`] and no more.
 #[test]
 fn whoever_runs_stumbles_too() {
     carrick_bare::alone(LIMIT, || {
-        let runs = |program: &Program| {
-            let ran = program
-                .runs_in(&machine(2))
-                .and_then(Running::wait_with_output);
-            ran.is_ok_and(|output| program.is_as_on_linux(&output).is_ok())
-        };
-        let mut not_yet = Program::all(|name| NOT_YET.contains(&name));
-        not_yet.retain(runs);
-        let names: Vec<_> = not_yet.iter().map(|program| program.name).collect();
+        let programs = Program::all(|name| NOT_YET.contains(&name));
+        let runs = side_by_side(&programs, |_, program| {
+            let machine = machine(2);
+            let running = program.runs_in(&machine).ok()?;
+            machine.shutdown(CLEANS_UP).ok()?;
+            let output = running.wait_with_output().ok()?;
+            program.is_as_on_linux(&output).ok()?;
+            Some(program.name)
+        });
+        let runs: Vec<_> = runs.into_iter().flatten().collect();
         assert!(
-            names.is_empty(),
-            "they run, so take them out of `NOT_YET`: {names:?}"
+            runs.is_empty(),
+            "they run, so take them out of `NOT_YET`: {runs:?}"
         )
     })
 }

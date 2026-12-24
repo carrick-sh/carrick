@@ -383,6 +383,9 @@ impl<'a, S: Sys> Cx<'a, S> {
                     // Whoever needed the page dies of it, until slice 5 picks a better victim.
                     Err(AccessError::NoMemory) => {
                         let process = &self.program.process;
+                        if wrong!(NoMemoryEndsTheContainer) {
+                            return process.container().end(&mut self.at, Kill::OutOfMemory);
+                        }
                         process.end(&mut self.at, Kill::OutOfMemory)
                     }
                 }

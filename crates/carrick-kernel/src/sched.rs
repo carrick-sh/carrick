@@ -14,10 +14,8 @@ use carrick_sync::{
     OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
 };
 use carrick_wire::{
-    Count, CrashRecord, Doing, Errand, Event, Stumble, check, must, stop, stumbling, wrong,
+    Count, CrashRecord, Doing, Errand, Event, Noted, Stumble, check, must, stop, stumbling, wrong,
 };
-#[cfg(carrick_planted)]
-use carrick_wire::{Noted, note};
 use core::{
     cell::{Cell, UnsafeCell},
     hint::spin_loop,
@@ -178,6 +176,13 @@ impl<A: Arch> Sys for Real<A> {
             errand.is(what)
         }
     }
+    fn notes(what: Noted) {
+        if cfg!(carrick_planted)
+            && let Some(errand) = errand::<A>()
+        {
+            errand.note(what)
+        }
+    }
 }
 /// The running thread's. `None` if this CPU is on its own stack.
 fn errand<'a, A: Arch>() -> Option<&'a Errand> {
@@ -258,7 +263,7 @@ unsafe impl<A: Arch> Platform for Real<A> {
     }
     #[cfg(carrick_planted)]
     fn others_run<H: MaySleep>(_: &mut At<'_, H>) {
-        note(Noted::Queued);
+        Self::notes(Noted::Queued);
         let seat = must(Desk::<A>::here().seat.get(), "nobody runs here");
         // SAFETY: it's the running thread's, which may sleep now.
         unsafe { step_aside::<A>(seat.as_ptr(), Left::StepsBack) }

@@ -115,6 +115,7 @@ DOOR says that an unwritten *call* answers ENOSYS and is counted. In this slice 
 | `init` | process 1 ends while its children run | new |
 | `thousand` | 1,000 children alive at once, each blocked in a `read` | D7 |
 | `pages`, `sleepers` | how a pipe keeps its bytes, and what others see of a writer that sleeps | 2.5, for #4662 |
+| `again` | a program that goes on after ENOMEM, and after a child of its has been killed for want of memory. It makes sure that a refused call has done nothing | 2.8 |
 | `storm`, `forks`, `pingpong` | the demonstration, and two timed programs | D7 |
 
 - **Where the programs are kept.** The 36 use Rust's standard library and are about 440 KB each. *I'd commit one compressed archive for each CPU.* They all contain the same library, so it should shrink well *(inferred)*. Every machine then runs the same bytes, and a test on Linux builds them again and compares, as for `hello`.
@@ -703,20 +704,36 @@ Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_rea
 
 ### 2.8 "Not yet" and "no memory", at every place in turn (B)
 
-*Files:* `carrick-wire/src/{mistake,boot}.rs`, one hook each in `carrick-sync/src/gate.rs` and `carrick-mem/src/heap.rs` and `frames.rs`, `carrick-ladder/tests/stumble.rs`.
+*Files:* `carrick-wire/src/stumble.rs`, one hook each in `carrick-sync/src/gate.rs` and in `carrick-mem`: whoever takes frames, a piece of the heap or a stack asks `may_run_out` first. `carrick-ladder/tests/stumble.rs`, `programs/again.rs`.
 
 ```rust
-// Only in the build with planted mistakes, which nobody ships. In every other build it is `false`.
-pub enum Stumble { WaitOnce, NoMemory }
-pub fn stumbles(what: Stumble) -> bool;                     // counts the places since the program started, and says yes at one of them
+// Only in the build with planted mistakes, which nobody ships. In every other build nothing is left of it.
+pub enum Stumble { NoMemory, WaitOnce }
+pub struct Place { who: u32, errand: u32, step: u32 }       // which thread, the how-many-eth thing it is about, and how far that is
+pub enum Where { Nowhere { .. }, At(Place), From(Place), Often { .. } }
 ```
 
-- **One machine runs a program again and again.** Each launch stumbles one place further, until a run never gets to its place.
-- **`WaitOnce`:** the thread joins the queue though it could go on, others run, and then the gate's own rule grants it. The output must be the same as ever.
-- **`NoMemory`:** the program may hear ENOMEM or end as `OutOfMemory`. The kernel must go on, the next program must print the right thing, and nothing may be left.
-- **`try_now` is left out,** though D3 names it. Its "no" is an answer that a program sees, such as `wait4` with `WNOHANG`. So only programs that go on asking can take it, and `exitfork` is one.
+- **One machine runs a program again and again.** Each launch stumbles at another place.
+- **A place has a name, and no number.** An answer of the host can come sooner or later, and then a count of all places says something else. What a thread asks for in its 5th call doesn't depend on that. So a place that a run never reaches is rare, and then the program must do what it does on Linux.
+- **The kernel makes the list.** It notes each place, and each *kind* of place: who, which call or fault, which step. A new program needs no word from anybody.
+- **`WaitOnce`:** the thread joins the queue though it could go on, others run, and then the gate's own rule grants it. The output must be the same as ever. Whoever takes the lock next lets it go on, so nobody else can see the wait.
+- **`NoMemory`:** the kernel notes who stumbled, whose page was missing, who was ended, and which call said ENOMEM. What may come of a place follows from its name:
 
-*Tests:* `every_wait_may_take_a_while`, `memory_may_run_out_anywhere`, over all of the slice's programs. *Planted:* `StumblesNowhere`: the test fails if a program that waits has no place.
+| Who asks | What may come of it |
+|---|---|
+| a launch | `StartError::NoMemory` |
+| a fault, or a call that needs a page of its program | that process ends as `OutOfMemory`, and no other |
+| `clone`, `pipe`, `dup`, `fcntl`, `poll`, a write into a pipe | ENOMEM, or the count of what has gone in already |
+| any other call | nothing that a program could notice. A new call that needs memory fails the test, until somebody has said here and there what it may do |
+
+- **After that** the kernel must go on, the next program must print the right thing, and nothing may be left. Each program ends as its source says.
+- **`again` goes on after ENOMEM,** so it must do at every place exactly what it does on Linux. It sees what the kernel's own notes can't show: a refused fork that has made a child, a turn that nobody gives back.
+- **Memory can be missing for good,** from one place on, or at one place of 512. Then nobody can say what the program does. But whoever is ended needed a page, and nothing is left.
+- **Which places.** `again` and every short program stumble at all of theirs. A long one tries the first of each kind, again where something had to grow, and then any others, for as long as its share of the work lasts. That is counted in calls and faults, so a slow machine tries the same ones. The seed is printed. `CARRICK_STUMBLES=20` does 20 times as much, for the night.
+- **`try_now` is left out,** though D3 names it. Its "no" is an answer that a program sees, such as `wait4` with `WNOHANG`. So only programs that go on asking can take it, and `exitfork` is one. `wait_any` has no hook either. So far only its own tests use it.
+- **What runs out and isn't memory** has no hook: the numbers of threads, streams and requests, and the addresses for stacks.
+
+*Tests:* `every_wait_may_take_a_while`, `memory_may_run_out_anywhere`, over all of the slice's programs that run. `whoever_runs_stumbles_too` fails when a program begins to run and isn't among them. *Planted:* `StumblesNowhere`, `NobodyQueuesLate`, `NoMemoryEndsWhoeverAsks`, `NoMemoryEndsTheContainer`, `NoMemoryKeepsTheTurn`, `RefusedForkEndsItsCaller`, `RefusedForkHasAChild`, `WaitTakesMemory`.
 
 *Done when* both tests pass, on KVM in each pull request and on the m4. If that takes too long, every place runs at night and a sample from a printed seed in the pull request.
 

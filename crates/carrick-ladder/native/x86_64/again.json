@@ -1,0 +1,16 @@
+{
+  "program": "again",
+  "arch": "x86_64",
+  "program_sha256": "d96cc4b300c1dd50b43b750132a15d64ec3909516b64f63538b7a98048c8ee70",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 59,
+  "stdout_sha256": "5f9de70ab72a0828b464a77ffe94138dfc96dc4675c31d93da9fd930a2c4a93e",
+  "stdout": "\u0000rounds: 1\n\u0000rounds: 2\n\u0000rounds: 3\nthe last wait answers -10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

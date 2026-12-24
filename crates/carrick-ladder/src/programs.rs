@@ -242,6 +242,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("descriptors"),
     linux("pages"),
     linux("sleepers"),
+    linux("again"),
 ];
 
 const fn linux(name: &'static str) -> Spec {
@@ -400,6 +401,8 @@ const SLICE_2: &[Case] = &[
     Case::plain("descriptors"),
     Case::plain("pages"),
     Case::plain("sleepers"),
+    // It goes on when there is no memory, for `tests/stumble.rs`.
+    Case::plain("again"),
     // From here on the old carrick's.
     Case::plain("bigallocfree"),
     Case::plain("bigread"),

@@ -26,7 +26,7 @@ pub use transfer::*;
 
 use carrick_arch::Arch;
 use carrick_sync::Platform;
-use carrick_wire::{Count, Doing};
+use carrick_wire::{Count, Doing, Noted};
 
 /// The one parameter of everything above `carrick-sync`: the machine underneath.
 pub trait Sys: Platform {
@@ -44,4 +44,6 @@ pub trait Sys: Platform {
     /// What the running thread is about from now on, for tests that try each place of that:
     /// [`stumbles`](Platform::stumbles).
     fn is_about(_: Doing) {}
+    /// For the same tests: this has happened to the running thread.
+    fn notes(_: Noted) {}
 }

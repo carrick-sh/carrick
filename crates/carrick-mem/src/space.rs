@@ -9,7 +9,7 @@ use carrick_sync::{
     At, Current, Drain, FrontL, Gate, Killed, Law, LayoutL, Level, Locked, MaySleep,
     MayWaitForever, PagesL, RwMutex, State, TablesL, Top,
 };
-use carrick_wire::{Count, Noted, Racy, check, index, must, note, wrong};
+use carrick_wire::{Count, Noted, Racy, check, index, must, wrong};
 use core::{
     iter,
     marker::PhantomData,
@@ -1016,7 +1016,7 @@ impl<S: Sys> Space<S> {
                 Err(NotYet::Never(why)) => return Err(why),
                 Err(NotYet::Lacks(needs)) => {
                     let took = has.take(at, needs);
-                    took.inspect_err(|NoMemory| note(Noted::NoPage))?
+                    took.inspect_err(|NoMemory| S::notes(Noted::NoPage))?
                 }
             }
         }

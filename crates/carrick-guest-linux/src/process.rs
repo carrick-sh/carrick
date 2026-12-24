@@ -113,6 +113,13 @@ where
             if !wrong!(FailedForkKeepsTheNumber) {
                 member.never_comes(&mut cx.at, child)
             }
+            if wrong!(RefusedForkEndsItsCaller) {
+                cx.process().end(&mut cx.at, carrick_kernel::Kill::Asked)
+            }
+            if wrong!(RefusedForkHasAChild) {
+                // There is memory again.
+                return fork(cx, me).and(Err(Errno::ENOMEM.into()));
+            }
             return Err(failed.map_or_else(Early::from, |failed| {
                 failed.map_or_else(Early::from, |_| stop("that is the other arm"))
             }));
@@ -148,6 +155,9 @@ pub(crate) fn wait4<S: Sys>(
     };
     if !options.are_none() || args.usage.read() != Word::ZERO {
         return Err(Early::Unwritten);
+    }
+    if wrong!(WaitTakesMemory) {
+        carrick_mem::Vacant::<Pid, Pid, S>::new(&mut cx.at)?;
     }
     let member = &me.process.family.member;
     match member.waits(&mut cx.at, &cx.me, who) {

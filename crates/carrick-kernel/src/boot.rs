@@ -88,8 +88,15 @@ pub fn run_with<A: Arch>(
     let mut at = unsafe { At::enter() };
     if cpu == CpuId(0) {
         #[cfg(carrick_planted)]
-        // SAFETY: as for the seed below. The loader keeps room for it in this build.
-        carrick_wire::stumble_by(unsafe { seen::<A>(record.stumbling).cast().as_ref() });
+        {
+            let has_room = record.stumbling != 0;
+            check(
+                has_room,
+                "the loader isn't of this build: it kept no room for a test",
+            );
+            // SAFETY: as for the seed below. The loader kept room for it.
+            carrick_wire::stumble_by(unsafe { seen::<A>(record.stumbling).cast().as_ref() })
+        }
         // SAFETY: the loader made it, and all its uses are atomic.
         let seed = unsafe { seen::<A>(record.seed).cast::<Seed>().as_ref() };
         let kernel = must(

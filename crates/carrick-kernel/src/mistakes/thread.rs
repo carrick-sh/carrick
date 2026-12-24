@@ -17,6 +17,9 @@ carrick_wire::mistakes! {
     /// There is no memory for a program's page, and the program hears that it has made a mistake.
     NoMemoryIsAFault => ["carrick-ladder no_memory_for_a_page_ends_the_program"
         says "how: Faulted"];
+    /// There is no memory for a page of one process, and every other in its container ends with it.
+    NoMemoryEndsTheContainer => ["carrick-ladder memory_may_run_out_anywhere"
+        says "nobody has said that this may come of it"];
     /// A thread waits for a time, and a program has taken its CPU. The alarm rings, and nobody looks why.
     ProgramHidesTheClock => [
         "carrick-ladder a_deadline_passes_while_a_program_runs"
