@@ -630,6 +630,10 @@ impl<S: Sys> Rooms<S> {
     }
 }
 /// A fork that copies a table, in as many holds of the lock as that needs.
+///
+/// Nothing stops it in the middle but a lack of memory, because it never gives its CPU away. Once it does, a kill can end it
+/// there, and then it has to take its copy out of the table. Otherwise every later change goes into that copy too, and needs
+/// memory for it.
 struct Copying<'a, S: Sys> {
     from: &'a Files<S>,
     nth: Nth,
@@ -660,7 +664,11 @@ impl<'a, S: Sys> Copying<'a, S> {
             if wrong!(AFailedForkLeavesItsCopy) {
                 return Err(none);
             }
-            let half = table.with(at, |table, _| table.copies.remove(&self.nth));
+            let half = table.with(at, |table, _| {
+                let half = table.copies.remove(&self.nth);
+                // Its entries go outside the lock.
+                half.filter(|_| !wrong!(AFailedCopyGoesUnderTheLock))
+            });
             drop(half);
             return Err(none);
         }
@@ -687,6 +695,10 @@ impl<S: Sys> Table<S> {
         }
     }
     /// Each copy that has this number if this table has it.
+    ///
+    /// There are never more copies than CPUs, because a fork keeps its CPU until it has its copy. Each one makes a change of the
+    /// table longer: the review of #4783 counted 70 steps for a `dup` beside none, 308 beside 8, and 2,934 beside 64. So once a fork gives way
+    /// between two pieces, something has to limit how many there are (SLICES.md, "The builders' gap list").
     fn each_copy(&mut self, fd: Fd, mut with: impl FnMut(&mut Taken<S>)) {
         if wrong!(CopyInSteps) {
             return;
@@ -812,7 +824,7 @@ impl<S: Sys> Table<S> {
         let at_most = if wrong!(CopyInOneHold) {
             usize::MAX
         } else {
-            AT_ONCE
+            AT_ONCE.saturating_mul(if wrong!(CopyInLongPieces) { 3 } else { 1 })
         };
         self.entries_from(from).take(at_most).count()
     }
@@ -850,12 +862,16 @@ impl<S: Sys> Table<S> {
             check(before.is_none(), "each number is there once")
         }
         let whole = must(self.copies.remove(&nth), "a fork has lost its copy");
-        Ok(Table {
+        let mut copy = Table {
             all: whole.all,
             taken_below: self.taken_below,
             reserved: self.reserved,
             copies: Map::new(),
-        })
+        };
+        if wrong!(ReservedNumbersGoUnderTheLock) {
+            copy.forget_reserved()
+        }
+        Ok(copy)
     }
     /// In a child nobody will ever give them a file.
     fn forget_reserved(&mut self) {
