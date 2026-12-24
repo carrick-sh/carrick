@@ -136,10 +136,8 @@ impl Listed {
         if !is_ours {
             // A list of its own, which names the same page.
             // SAFETY: nobody writes while two have it.
-            assert!(
-                self.names_it.with(|names_it| unsafe { *names_it }),
-                "the list was emptied"
-            );
+            let names_it = self.names_it.with(|names_it| unsafe { *names_it });
+            assert!(names_it, "the list was emptied");
             if way == Way::CountsTooLate {
                 self.list_goes(way);
                 self.page.count.fetch_add(1, Relaxed);

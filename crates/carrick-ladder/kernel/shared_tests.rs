@@ -1451,13 +1451,13 @@ pub fn a_fork_finds_each_open_page(cx: &mut Cx) {
         let parent = Active::own(cx);
         // Another mapping in the same 2 MiB, written to each time as well.
         let beside = |n: usize| place(n * 512 + 400);
-        for n in 0..ALL.len() {
+        for (n, since) in ALL.into_iter().enumerate() {
             map(cx, &parent, Some(beside(n)), 1, WRITE).expect("room");
             write(cx, &parent, beside(n), 1).expect("it may be written");
             map(cx, &parent, Some(at(n)), 2, WRITE).expect("room");
             // So the list isn't empty before the first of them.
             write(cx, &parent, va(at(n).get() + PAGE as u64), 1).expect("it may be written");
-            if ALL[n] != FirstTouch {
+            if since != FirstTouch {
                 write(cx, &parent, at(n), 1).expect("it may be written");
             }
         }
@@ -1780,7 +1780,7 @@ fn three_generations_in_any_order(cx: &mut Cx) {
                 }
                 fork(cx, space)
             });
-            let third = Active::with(cx, &second, |cx, space| fork(cx, space));
+            let third = Active::with(cx, &second, fork);
             let mut all = [Some(first), Some(second), Some(third)];
             // The first page is everybody's, and each has one of the other three.
             let mut has = [[1; 4]; 3];

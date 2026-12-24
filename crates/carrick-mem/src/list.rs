@@ -95,10 +95,13 @@ impl<S: Sys> Drop for List<S> {
             let slots: &mut [PageSlot<S>; SLOTS] = unsafe { S::A::window(frame).cast().as_mut() };
             slots.fill_with(PageSlot::empty)
         };
-        if wrong!(TheFirstEmptiesTheList) || (wrong!(LooksIfItsTheLast) && !count.is_shared()) {
+        if wrong!(TheFirstEmptiesTheList) {
             empty(count.frame())
         }
         if wrong!(LooksIfItsTheLast) {
+            if !count.is_shared() {
+                empty(count.frame())
+            }
             dawdle(self)
         }
         count.let_go(|frame| {
