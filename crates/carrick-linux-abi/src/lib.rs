@@ -50,7 +50,7 @@ pub use pid::{
 };
 pub use program::{BadProgram, Part, Program};
 pub use records::*;
-pub use signal::{Signal, SignalSet};
+pub use signal::{MaskChange, Signal, SignalSet};
 pub use stack::{Aux, AuxKey, Ends, FirstStack};
 pub use status::{BadEnd, ExitCode, Status, WaitStatus};
 

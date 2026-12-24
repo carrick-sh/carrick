@@ -4,6 +4,9 @@ carrick_wire::mistakes! {
     TheSetGetsLost => [
         "carrick-ladder a_call_that_is_off_is_no_gap" says "all of them off",
         "carrick-ladder on_carrick::a_program_without_a_feature" says "gaps without everything"];
+    /// A program has a handler for a fault, it doesn't run, and nobody hears of that.
+    AHandlerIsForgotten => ["carrick-ladder on_carrick::a_handler_that_doesnt_run_is_counted"
+        says "handlers were counted"];
     /// A fork gives its child every feature, also those that the parent hasn't got.
     AChildGetsEverything => ["carrick-ladder a_child_has_its_parents_features"
         says "a child's gaps"];

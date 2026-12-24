@@ -10,7 +10,7 @@ use carrick_elf::*;
 use carrick_guest_linux::{Arg, Base, Linux, LinuxRegs};
 use carrick_kernel::{Kinds, Real, drain_here, run};
 use carrick_linux_abi::{
-    Answer, Call, ChildStack, Errno, Feature, Features, File, Payload, SegmentBase, X86_64,
+    Answer, Call, ChildStack, Errno, Feature, Features, File, Payload, SegmentBase, Word, X86_64,
 };
 use carrick_mem::{Array, Counted, NoMemory, Sys};
 use carrick_sync::{At, Top};
@@ -52,13 +52,17 @@ pub fn took(bytes: usize) -> Reply {
     }
 }
 
-/// The fake CPU's programs make Linux's calls as on x86-64. A step has room for two arguments, and the upper half of the
-/// first one is the third: see [`with_a_third`].
+/// The fake CPU's programs make Linux's calls as on x86-64. A step has room for two arguments. The upper half of the first
+/// one is the third, and that of the second one is the fourth: see [`with_a_third`] and [`with_a_fourth`].
 impl LinuxRegs for FakeRegs {
     type Cpu = X86_64;
     type Extra = FakeExtra;
     const MACHINE: Machine = Regs::MACHINE;
     const PLATFORM: &'static CStr = Regs::PLATFORM;
+    /// Nothing that Linux has a name for.
+    fn can() -> Option<Word> {
+        Some(Word::ZERO)
+    }
     #[expect(
         clippy::disallowed_methods,
         reason = "it is how these registers answer the door's one question"
@@ -78,6 +82,9 @@ impl LinuxRegs for FakeRegs {
         }
         Ok(())
     }
+    fn sp(&self) -> Word {
+        Word::from(self.sp)
+    }
     /// It has no segments.
     fn base(_: &mut FakeExtra, _: SegmentBase) -> Option<Base<'_>> {
         None
@@ -87,13 +94,19 @@ impl LinuxRegs for FakeRegs {
 pub const fn with_a_third(first: u32, third: u32) -> u64 {
     (third as u64) << 32 | first as u64
 }
+/// The same for the second argument of one that has four.
+pub const fn with_a_fourth(second: u32, fourth: u32) -> u64 {
+    with_a_third(second, fourth)
+}
 fn as_on_x86(regs: &FakeRegs) -> Regs {
-    let [rax, first, rsi] = regs.call;
+    let [rax, first, second] = regs.call;
+    let low = u64::from(u32::MAX);
     Regs {
         rax,
-        rdi: first & u64::from(u32::MAX),
-        rsi,
+        rdi: first & low,
+        rsi: second & low,
         rdx: first >> 32,
+        r10: second >> 32,
         ..Regs::default()
     }
 }

@@ -136,7 +136,8 @@ fn start(
         Ok(program) => program,
         Err(why) => return (space, Err(why)),
     };
-    let stack = FirstStack::new(payload.told(), PATH, &program, Regs::PLATFORM, RANDOM);
+    let (platform, can) = (Regs::PLATFORM, Regs::can());
+    let stack = FirstStack::new(payload.told(), PATH, &program, platform, can, RANDOM);
     let stack = stack.expect("short");
     let mut strings = Brought(payload.strings());
     let start = place(&space, cx, &stack, &mut strings);
@@ -495,7 +496,8 @@ fn run_out(cx: &mut Cx) {
             env: 0,
             bytes: 2,
         };
-        let stack = FirstStack::new(told, PATH, &program, Regs::PLATFORM, RANDOM).expect("short");
+        let stack =
+            FirstStack::new(told, PATH, &program, Regs::PLATFORM, None, RANDOM).expect("short");
         place(space, cx, &stack, &mut Brought(b"p\0")).map(drop)
     };
     let load = |cx: &mut Cx, space: &Space, pages: usize| load_with(cx, space, zeros(pages));

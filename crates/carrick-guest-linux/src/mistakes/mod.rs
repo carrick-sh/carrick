@@ -10,6 +10,7 @@ mod load;
 mod pipe;
 mod process;
 mod regs;
+mod signal;
 mod start;
 mod write;
 carrick_wire::mistakes_of!(
@@ -24,6 +25,7 @@ carrick_wire::mistakes_of!(
     pipe,
     process,
     regs,
+    signal,
     start,
     write
 );
