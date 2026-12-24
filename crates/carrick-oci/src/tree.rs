@@ -12,9 +12,9 @@ use crate::{
 };
 use carrick_wire::wrong;
 use std::{
-    collections::{BTreeMap, BTreeSet, btree_map},
+    collections::{BTreeMap, BTreeSet, btree_map, btree_set},
     io::{self, BufRead, Read},
-    mem, vec,
+    mem,
 };
 
 /// How much an image may take when somebody unpacks it. It's packed so well that a small one may have no end.
@@ -303,6 +303,13 @@ pub(crate) struct Budget {
 }
 pub(crate) struct TooMany;
 impl Budget {
+    pub(crate) fn new(most: u64) -> Budget {
+        Budget {
+            left: most,
+            most,
+            asked: most,
+        }
+    }
     /// For one thing with so many bytes of text. 512 more are enough for a file or for a name: the largest part of a name is
     /// a node of the map that it's in, and a folder with a single name has one of its own. `tests/broken.rs` measures it.
     pub(crate) fn take(&mut self, text: u64) -> Result<(), TooMany> {
@@ -378,11 +385,7 @@ impl<'image> Tree<'image> {
             layers,
             limits: *limits,
             nodes: Vec::new(),
-            names: Budget {
-                left: limits.names,
-                most: limits.names,
-                asked: limits.names,
-            },
+            names: Budget::new(limits.names),
             #[cfg(carrick_planted)]
             gone: BTreeSet::new(),
         };
@@ -430,24 +433,37 @@ impl<'image> Tree<'image> {
     /// The bytes of every file that still has a name, each file once, in the order in which they lie in the layers. A
     /// file without any bytes doesn't come. `watch` can stop it, also where it goes past a large file that nobody wants.
     pub fn contents<'t>(&'t self, watch: Watch<'t>) -> Contents<'t> {
-        let files = self.walk().filter_map(|entry| match &entry.node.what {
-            Inside::File(place) if place.size > 0 => Some((*place, entry.id)),
-            Inside::Folder(_)
-            | Inside::File(_)
-            | Inside::Link(_)
-            | Inside::Characters(_)
-            | Inside::Blocks(_)
-            | Inside::Pipe => None,
-        });
-        // A file with two names is in here once.
-        let files: BTreeSet<_> = files.collect();
         Contents {
-            layers: self.layers,
+            tree: self,
             allowed: Some(Allowed::new(self.limits.unpacked, watch)),
-            files: files.into_iter().collect::<Vec<_>>().into_iter(),
+            files: None,
             open: None,
             failed: false,
         }
+    }
+    /// All files that have contents and a name, as [`contents`](Tree::contents) wants them.
+    fn files(&self, allowed: &mut Allowed<'_>) -> Result<BTreeSet<(Place, FileId)>, Error> {
+        // A file with two names is in here once.
+        let mut files = BTreeSet::new();
+        for (n, entry) in self.walk().enumerate() {
+            // It takes a moment for so many, and there may be millions.
+            if n % 4096 == 4095
+                && let Some(layer) = self.layers.first()
+                && !wrong!(NobodyAsksForTheList)
+            {
+                allowed.ask(layer.digest(), 0)?;
+            }
+            match &entry.node.what {
+                Inside::File(place) if place.size > 0 => drop(files.insert((*place, entry.id))),
+                Inside::Folder(_)
+                | Inside::File(_)
+                | Inside::Link(_)
+                | Inside::Characters(_)
+                | Inside::Blocks(_)
+                | Inside::Pipe => {}
+            }
+        }
+        Ok(files)
     }
 
     fn takes_extended(&mut self, attributes: &Attributes) -> Result<(), Why> {
@@ -852,10 +868,11 @@ impl<'t> Iterator for Walk<'t> {
 /// Once [`next`](Contents::next) says that there are no more, the digest of every layer that it has read was right.
 #[derive(Debug)]
 pub struct Contents<'t> {
-    layers: &'t [Layer],
+    tree: &'t Tree<'t>,
     /// The layer that is being read has it, if there is one.
     allowed: Option<Allowed<'t>>,
-    files: vec::IntoIter<(Place, FileId)>,
+    /// What is left. Nobody has made the list before the first call.
+    files: Option<btree_set::IntoIter<(Place, FileId)>>,
     /// The layer that is being read, and its number.
     open: Option<(usize, Unpacked<'t>)>,
     failed: bool,
@@ -873,7 +890,14 @@ impl<'t> Contents<'t> {
             return Err(Error::Stopped);
         }
         self.failed = true;
-        let next = self.files.next();
+        let files = match (&mut self.files, &mut self.allowed) {
+            (Some(files), _) => files,
+            (none, allowed) => {
+                let allowed = allowed.as_mut().ok_or(Error::Stopped)?;
+                none.insert(self.tree.files(allowed)?.into_iter())
+            }
+        };
+        let next = files.next();
         // The rest of a layer is read too, or nobody would know its digest.
         if let Some((n, open)) = self.open.take() {
             if next.is_some_and(|(place, _)| place.layer == n) {
@@ -887,7 +911,7 @@ impl<'t> Contents<'t> {
             return Ok(None);
         };
         if self.open.is_none() {
-            let layer = self.layers.get(place.layer).ok_or(Error::Stopped)?;
+            let layer = self.tree.layers.get(place.layer).ok_or(Error::Stopped)?;
             let allowed = self.allowed.take().ok_or(Error::Stopped)?;
             self.open = Some((place.layer, Unpacked::new(layer, allowed)?));
         }

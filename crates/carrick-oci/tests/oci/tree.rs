@@ -687,6 +687,20 @@ fn whoever_waits_is_asked_between_names() {
             let done = image.tree(&limits, &mut watch);
             assert!(matches!(done, Err(Error::Stopped)), "nobody could stop it");
         }
+
+        // No file here has any contents. So all that anybody waits for is the list of them.
+        let mut heard = 0;
+        let mut counts = |_: Step<'_>| {
+            heard += 1;
+            ControlFlow::Continue(())
+        };
+        assert!(tree.contents(&mut counts).next().unwrap().is_none());
+        assert!(heard >= 4, "nobody was asked for the list: {heard}");
+        let mut stops = |_: Step<'_>| ControlFlow::Break(());
+        let mut contents = tree.contents(&mut stops);
+        for _ in 0..2 {
+            assert!(matches!(contents.next(), Err(Error::Stopped)));
+        }
     });
 }
 
@@ -742,13 +756,11 @@ fn too_many_names_are_refused() {
         .into_iter()
         .chain(behind)
         .collect();
-    // Heads for a file that never comes.
-    let only_heads: Vec<_> = (0..200)
-        .flat_map(|_| {
-            let line = line("comment", b"");
-            whole(&head(b"more", b'x', line.len() as u64), &line)
-        })
-        .collect();
+    // Heads for a file that never comes, and heads for all files.
+    let only_heads = |kind| {
+        let line = line("comment", b"");
+        whole(&head(b"more", kind, line.len() as u64), &line).repeat(200)
+    };
     for made in [
         names(200),
         image_with(&[tar(&again)]),
@@ -757,7 +769,8 @@ fn too_many_names_are_refused() {
         image_with(&[tar(&long)]),
         image_with(&[tar(&far)]),
         image_with(&[tar(&behind)]),
-        image_with(&[only_heads]),
+        image_with(&[only_heads(b'x')]),
+        image_with(&[only_heads(b'g')]),
         folders,
         image_with(&[tar(&texts)]),
         image_with(&[tar(&extended)]),
