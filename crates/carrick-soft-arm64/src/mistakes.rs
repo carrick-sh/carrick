@@ -30,6 +30,8 @@ carrick_wire::mistakes! {
     SlowStoreTwice => ["carrick-soft-arm64 turns_simd" says "a second store wiped out the answer"] only_on "aarch64-linux";
     /// The CPUs run one after the other, a block at a time.
     CpusTakeTurns => ["carrick-soft-arm64 sb_plain" says "it has to go wrong, and never did"] only_on "aarch64-linux";
+    /// Translated code runs an `ISB` and doesn't look whether there is new code.
+    IsbSeesNoNewCode => ["carrick-soft-arm64 rewrite_behind_isb" says "it called code that was gone"] only_on "aarch64-linux";
     /// `DMB` does nothing.
     BarrierDropped => ["carrick-soft-arm64 sb_dmb" says "both missed the other's store"] only_on "aarch64-linux";
     /// Translated code doesn't look whether the stack pointer is a multiple of 16.

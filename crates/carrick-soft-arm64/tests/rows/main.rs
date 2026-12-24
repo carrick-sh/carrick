@@ -20,7 +20,12 @@
 mod machine;
 mod native;
 
-use carrick_soft_arm64::{cpu::Cpu, dispatch::Stop, exception::Syndrome};
+use carrick_soft_arm64::{
+    cpu::Cpu,
+    dispatch::Stop,
+    exception::Syndrome,
+    state::{StackSelect, VirtualAddress},
+};
 use machine::{BASE, Machine, NODES, SH};
 use std::{
     hint,
@@ -274,7 +279,7 @@ macro_rules! natively {
 natively! {
     ldxr_ldxr ldxr_lse lse_lse cas_ldxr lock pair long_ldxr long_long full_ldxr full_full
     long_lse store_vs_ldxr store_vs_long stack held
-    rewrite rewrite_beside_store turns_simd turns_odd tear mp_dmb mp_acquire sb_dmb sb_acquire add_plain sb_plain
+    rewrite rewrite_behind_isb rewrite_beside_store turns_simd turns_odd tear mp_dmb mp_acquire sb_dmb sb_acquire add_plain sb_plain
 }
 
 /// Rounds of the rows whose CPUs wait for each other in each one.
@@ -308,6 +313,8 @@ rows! {
 
     // Code that changes. B2.4.4.
     rewrite: [rewrite_page call_latest], N, N, Answers, "it called code that was gone";
+    /// The branch that changes stands directly behind the caller's ISB.
+    rewrite_behind_isb: [rewrite_page call_behind_isb], N, N, Answers, "it called code that was gone";
     rewrite_all: [rewrite_all call_latest], N, N, Answers, "it called code that was gone";
     /// The caller stores beside its own code while the other one changes the page that it calls.
     rewrite_beside_store: [rewrite_page call_and_store], N, N, Answers, "it called code that was gone";
@@ -399,6 +406,39 @@ fn a_loop_in_one_block_counts_its_steps() {
     assert_eq!(steps, 98);
     assert_eq!([read(&cpu, 0), read(&cpu, 1)], [0, 3_000]);
 }
+/// So do the choice of a stack pointer, the other one's value, and masking interrupts.
+#[test]
+fn stacks_change_in_translated_code() {
+    let _one = one();
+    let (cpu, dispatches) = Machine::new().alone(at!(stacks));
+    let read = |number| cpu.read_operand(machine::register(number)).0;
+    assert_eq!([9, 10, 3].map(read), [0x1020, 0x2010, 0x1060]);
+    assert_eq!([cpu.sp_el0.0, cpu.sp_el1.0], [0x1060, 0x2010]);
+    assert_eq!(
+        (cpu.pstate.sp, cpu.pstate.daif.0 & 3),
+        (StackSelect::El1, 3)
+    );
+    assert!(
+        dispatches <= 2,
+        "it left translated code {dispatches} times"
+    );
+}
+#[test]
+fn the_stack_in_use_has_no_name() {
+    let _one = one();
+    let machine = Machine::new();
+    let mut cpu = machine.cpu(at!(own_stack));
+    cpu.state.el1.vbar = VirtualAddress(at!(fault_vectors));
+    let start = cpu.state.pc.0;
+    // As far as the instruction itself, which is undefined.
+    while cpu.state.el1.esr.0 == 0 {
+        assert_eq!(cpu.run(1).1, Stop::Budget);
+    }
+    assert_eq!(
+        (cpu.state.el1.esr.0, cpu.state.el1.elr.0),
+        (1 << 25, start + 4)
+    );
+}
 /// A system register that is only a value stays in translated code, and so does a load of what is beside the code. The kernel
 /// does both dozens of times for each call of a program.
 #[test]
@@ -424,6 +464,19 @@ fn a_mere_value_stays_in_translated_code() {
         [written[5], written[6]]
     );
     // One for the block, and one more after the first load has asked for its page.
+    assert!(
+        dispatches <= 3,
+        "it left translated code {dispatches} times"
+    );
+}
+/// The kernel looks at the clock with each call of a program.
+#[test]
+fn the_clock_is_read_in_translated_code() {
+    let _one = one();
+    let (cpu, dispatches) = Machine::new().alone(at!(clock));
+    let [first, second] = [9, 10].map(|number| cpu.read_operand(machine::register(number)).0);
+    assert!(0 < first && first <= second, "{first} and then {second}");
+    // As in the test above.
     assert!(
         dispatches <= 3,
         "it left translated code {dispatches} times"

@@ -473,6 +473,9 @@ impl GuestMemory for Memory<'_> {
     fn code_epoch(&self) -> u64 {
         self.shared.versions.epoch.load(Acquire)
     }
+    fn code_epoch_place(&self) -> Option<&AtomicU64> {
+        Some(&self.shared.versions.epoch)
+    }
     fn tlb_generation(&self) -> u64 {
         self.shared.flushes.load(Acquire)
     }

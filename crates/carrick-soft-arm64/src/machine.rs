@@ -329,7 +329,7 @@ fn start(id: CpuId, entry: &EntryState, clock: NonZeroU64) -> io::Result<CpuStat
     state.pc = ProgramCounter(entry.pc);
     state.pstate = flags.ok_or_else(|| io::Error::other("no CPU starts like this"))?;
     // The guest's counter is the host's, so all CPUs agree and so does this process.
-    state.counter = CounterSource::provider(ticks, 0);
+    state.counter = CounterSource::host();
     state.named.cntfrq = SystemValue(clock.get());
     state.named.mpidr = SystemValue(affinity(id));
     for wanted in &entry.registers {
@@ -385,7 +385,7 @@ const SPECIAL: [Special; 14] = [
 ];
 
 /// The host's counter, which every CPU of the host shares.
-fn ticks() -> u64 {
+pub(crate) fn ticks() -> u64 {
     let now: u64;
     // SAFETY: Linux lets every program read it. The barrier keeps the read from moving before earlier work.
     unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) now, options(nostack)) };
