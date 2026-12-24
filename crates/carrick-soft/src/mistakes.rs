@@ -41,6 +41,22 @@ carrick_wire::mistakes! {
         "carrick-soft-x86 a_space_flush_is_for_a_programs_data" says "it used a page that was gone",
         "carrick-soft-x86 a_flush_of_everything_is_for_a_programs_data" says "it used a page that was gone"] only_on "x86_64";
 
+    // Pages that are lent to translated code, on arm64. Each has two places.
+    /// Two pages throw each other out.
+    LoansHaveOnePlace => ["carrick-soft-arm64 pages_with_the_same_places_stay" says "translated code asked for them"] only_on "aarch64-linux";
+    /// A flush of one page looks at its first place.
+    PageFlushLeavesSecondLoan => ["carrick-soft-arm64 a_flush_reaches_every_place" says "a flush of a page left some"] only_on "aarch64-linux";
+    /// The others look at every first place.
+    FlushLeavesSecondLoans => [
+        "carrick-soft-arm64 a_flush_reaches_every_place" says "a flush of a space left some",
+        "carrick-soft-arm64 a_flush_reaches_every_place" says "a flush of everything left some"] only_on "aarch64-linux";
+
+    /// The engine looks for a page that it has just lent where the page would be if it had one place. For half of all pages
+    /// that is their second one.
+    LoansAreSoughtInOnePlace => ["carrick-soft-arm64 a_swapped_pair_stays_in_translated_code" says "times for 0x40220000"] only_on "aarch64-linux";
+    /// A piece of a large page counts as a small page once it has moved to its second place.
+    MovedLoansAreSmall => ["carrick-soft tlb::layout_pin_tests::a_lent_page_has_one_of_two_places" says "a piece of a large page is still lent"] only_on "x86_64";
+
     // Storing.
     /// A helper stores the same bytes twice, as C's `memcpy` does with a short piece (bug 6).
     StoresTwice => [

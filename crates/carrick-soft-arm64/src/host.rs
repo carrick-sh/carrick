@@ -333,7 +333,7 @@ impl HostBlockRunner {
         // call. Each entry came from an `InlineRamPage<'ram>`, whose page stays
         // mapped for `'ram`, and a page that may only be read never enters the
         // TLB for writes.
-        // Inline accesses probe those direct-mapped `SoftTlbPlane`s after
+        // Inline accesses probe those `SoftTlbPlane`s after
         // checking natural alignment and page span; invalid slots
         // (`TLB_TAG_INVALID`, bit 0 set) or a null plane exit before
         // transferring bytes. `slot` is the 16-byte aligned last frame of the
