@@ -1,7 +1,7 @@
 {
   "program": "clones",
   "arch": "x86_64",
-  "program_sha256": "86761fc51710d1fd160889a4400947a1205f5b990f28f7a264167f5d291047b9",
+  "program_sha256": "68673e3aaf9194af20fa7f0dbea8eac65824d28043f9d6ae1d7540ab3b8fcbfa",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
