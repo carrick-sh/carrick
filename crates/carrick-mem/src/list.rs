@@ -2,7 +2,7 @@
 use crate::{Counted, Sys, frames::PageSlot};
 use carrick_arch::{Arch, Frame, PAGE, Rights, VaRange};
 use carrick_wire::{Count, check, wrong};
-use core::marker::PhantomData;
+use core::{hint, marker::PhantomData};
 
 /// How many places a list has.
 pub(crate) const SLOTS: usize = PAGE / size_of::<u64>();
@@ -78,6 +78,10 @@ impl<S: Sys> Drop for List<S> {
         };
         if wrong!(TheFirstEmptiesTheList) || (wrong!(LooksIfItsTheLast) && !count.is_shared()) {
             empty(count.frame())
+        }
+        if wrong!(LooksIfItsTheLast) {
+            // The other one has to come in between, and that would be a matter of luck.
+            (0..2_000).for_each(|_| hint::spin_loop())
         }
         count.let_go(|frame| {
             if !wrong!(LooksIfItsTheLast) {
