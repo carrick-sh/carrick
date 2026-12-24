@@ -58,6 +58,8 @@ loom.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+# Writes the archives of our own images: names of 255 bytes and names that are no text, which `tar` the command would spell its own way.
+tar = { version = "0.4", default-features = false }
 
 [target.'cfg(all(target_os = "none", target_arch = "aarch64"))'.dependencies]
 carrick-cpu-arm64.workspace = true

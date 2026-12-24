@@ -29,6 +29,8 @@ pub mod run;
 #[cfg(not(target_os = "none"))]
 pub mod times;
 pub mod toy;
+#[cfg(not(target_os = "none"))]
+pub mod yardstick;
 
 /// The least that a pool can hold, for tests.
 pub struct Thing;

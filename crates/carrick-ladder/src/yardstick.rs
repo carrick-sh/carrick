@@ -1,0 +1,433 @@
+//! One image of our own. It has what can go wrong with files and what a real image seldom has: links in chains and circles, a file
+//! with three names, one that nobody may read, scripts, a folder with several thousand names, names of 255 bytes, and names that are
+//! no text. Slice 3's programs ask about it, on real Linux and later on carrick.
+//!
+//! [`entries`] is the whole image. A folder on the host can't hold all of it: see [`into_folder`]. An [`archive`] can.
+
+use crate::programs::{self, TargetArch};
+use carrick_elf::{
+    Address, FileHeader, FileKind, FileOffset, Ident, Machine, Segment, SegmentFlags, SegmentKind,
+};
+use carrick_linux_abi::{Gid, Mode, Uid};
+use carrick_wire::bytes_of;
+use std::{ffi::OsStr, io, iter, os::unix::ffi::OsStrExt};
+use tar::EntryType;
+
+/// What is at a path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum What {
+    Folder,
+    File(Vec<u8>),
+    /// A symbolic link, and where it leads.
+    Link(Vec<u8>),
+    /// One more name for the file that has this one.
+    Same(Vec<u8>),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// From the root, without a slash before it.
+    pub path: Vec<u8>,
+    pub what: What,
+    /// Its rights. What kind of file it is, `what` says.
+    pub mode: Mode,
+    pub owner: (Uid, Gid),
+}
+/// When everything in it was written: 2001-02-03 04:05:06 UTC.
+pub const WRITTEN: u64 = 981_173_106;
+/// Every program that asks about this image, and the one that its scripts want.
+pub const PROGRAMS: &[&str] = &[];
+
+fn entry(path: impl Into<Vec<u8>>, mode: u32, what: What) -> Entry {
+    Entry {
+        path: path.into(),
+        what,
+        mode: Mode(mode),
+        owner: (Uid(0), Gid(0)),
+    }
+}
+fn folder(path: impl Into<Vec<u8>>) -> Entry {
+    entry(path, 0o755, What::Folder)
+}
+fn file(path: impl Into<Vec<u8>>, bytes: impl Into<Vec<u8>>) -> Entry {
+    entry(path, 0o644, What::File(bytes.into()))
+}
+fn runs(path: impl Into<Vec<u8>>, bytes: impl Into<Vec<u8>>) -> Entry {
+    entry(path, 0o755, What::File(bytes.into()))
+}
+fn link(path: impl Into<Vec<u8>>, target: impl Into<Vec<u8>>) -> Entry {
+    entry(path, 0o777, What::Link(target.into()))
+}
+
+/// Everything in the image but its root. A folder comes before what is in it, and a file before its other names.
+pub fn entries(arch: TargetArch) -> io::Result<Vec<Entry>> {
+    let mut all = Vec::new();
+    for program in PROGRAMS {
+        let bytes = programs::committed_bytes(programs::named(program), arch)?;
+        all.push(runs(*program, bytes));
+    }
+    all.extend(files());
+    all.extend(links());
+    all.extend(a_small_tree());
+    all.extend(names());
+    all.extend(scripts());
+    all.extend(starts_wrongly(arch));
+    Ok(all)
+}
+
+/// A page is 4096 bytes here, as on both CPUs.
+const PAGE: usize = 4096;
+fn files() -> Vec<Entry> {
+    // Each page has a letter of its own, and the last one ends early.
+    let mut pages = Vec::new();
+    for (letter, len) in [(b'a', PAGE), (b'b', PAGE), (b'c', PAGE), (b'd', 100)] {
+        pages.extend(iter::repeat_n(letter, len))
+    }
+    vec![
+        file("greeting", "hello from an image\n"),
+        file("empty", ""),
+        file("page", vec![b'p'; PAGE]),
+        file("pages", pages),
+        entry("private", 0, What::File(b"nobody may read this\n".into())),
+        Entry {
+            owner: (Uid(1000), Gid(100)),
+            ..entry("somebodys", 0o640, What::File(b"mine\n".into()))
+        },
+        entry("runs_as_its_owner", 0o4755, What::File(Vec::new())),
+        // Three names, and one of them is in another folder.
+        folder("same"),
+        folder("same/deeper"),
+        file("same/one", "one file\n"),
+        entry("same/two", 0o644, What::Same(b"same/one".into())),
+        entry("same/deeper/three", 0o644, What::Same(b"same/one".into())),
+    ]
+}
+fn links() -> Vec<Entry> {
+    let mut all = vec![
+        folder("links"),
+        link("links/file", "../greeting"),
+        link("links/file_with_a_slash", "../greeting/"),
+        link("links/folder", "../same"),
+        link("links/folder_with_a_slash", "../same/"),
+        link("links/nothing", "../there is nothing"),
+        link("links/nothing_further", "../there is/nothing"),
+        link("links/itself", "itself"),
+        link("links/round", "and_round"),
+        link("links/and_round", "round"),
+        link("links/here", "."),
+        link("links/up", ".."),
+        link("links/root", "/"),
+        link("links/above", "../../../../.."),
+        link("links/from_the_root", "/greeting"),
+        link("links/from_above", "/../../greeting"),
+        link("links/private", "../private"),
+        // The longest that there is: limits.h(0p), PATH_MAX.
+        link(
+            "links/long",
+            ["./".repeat(2041).as_str(), "../greeting"].concat(),
+        ),
+        folder("links/chain"),
+        link("links/chain/1", "../../greeting"),
+        // The same, but it ends with a folder.
+        folder("links/steps"),
+        link("links/steps/1", "../../same"),
+    ];
+    for step in 2..=41 {
+        for chain in ["chain", "steps"] {
+            let path = format!("links/{chain}/{step}");
+            all.push(link(path, (step - 1).to_string()))
+        }
+    }
+    all
+}
+/// Each of nine names may come after each other one, so a test can try every path of so many parts.
+fn a_small_tree() -> Vec<Entry> {
+    vec![
+        folder("tree"),
+        file("tree/file", "a file\n"),
+        link("tree/to_file", "file"),
+        link("tree/to_folder", "folder"),
+        link("tree/to_nothing", "nothing"),
+        link("tree/to_itself", "to_itself"),
+        link("tree/to_root", "/tree"),
+        folder("tree/folder"),
+        file("tree/folder/file", "another file\n"),
+        link("tree/folder/to_file", "../file"),
+        link("tree/folder/to_folder", "../folder"),
+        link("tree/folder/to_nothing", "../folder/nothing"),
+        link("tree/folder/to_root", ".."),
+        entry("tree/folder/folder", 0, What::Folder),
+        link("tree/folder/folder/to_folder", "../../to_folder/to_root"),
+    ]
+}
+/// How many files there are in `many`.
+pub const MANY: usize = 3000;
+fn names() -> Vec<Entry> {
+    let long = |letter: u8| [&b"names/"[..], &[letter; 255]].concat();
+    // 85 times three bytes.
+    let long_text = ["names/", &"\u{20ac}".repeat(85)].concat();
+    let mut all = vec![
+        folder("names"),
+        file(long(b'x'), "255 bytes\n"),
+        folder(long(b'y')),
+        file([&long(b'y')[..], &long(b'z')[5..]].concat(), "deeper\n"),
+        file(long_text, "85 letters\n"),
+        // These are no text, or none that anybody would print as it is.
+        file(b"names/\xff\xfe", "no text\n"),
+        file(b"names/half a letter \xe2\x82", "no text\n"),
+        file("names/two\nlines", "a newline\n"),
+        file("names/a blank", "a blank\n"),
+        file("names/ ", "only a blank\n"),
+        file("names/...", "three dots\n"),
+        file("names/.hidden", "a dot\n"),
+        file("names/back\\slash", "a backslash\n"),
+        // Two files, for whoever thinks that both are one.
+        file("names/Upper", "upper\n"),
+        file("names/upper", "lower\n"),
+        file("names/\u{e9}", "one letter\n"),
+        file("names/e\u{301}", "two that look like it\n"),
+        folder("many"),
+        folder("nobody_is_here"),
+    ];
+    all.extend((0..MANY).map(|which| file(format!("many/{which:04}"), "")));
+    all
+}
+
+/// What a script asks for, and prints how it was started.
+const INTERPRETER: &str = "/interprets";
+/// So many bytes of a script's first line count: execve(2).
+const LINE: usize = 256;
+fn scripts() -> Vec<Entry> {
+    // Its name ends as the line does: after so many bytes, with the newline.
+    let slashes = |len: usize| {
+        let name = &INTERPRETER[1..];
+        let before = "/".repeat(len - "#!".len() - name.len() - 1);
+        format!("#!{before}{name}\n")
+    };
+    let mut all = vec![
+        folder("first_lines"),
+        folder("first_lines/nested"),
+        entry(
+            "first_lines/not_to_run",
+            0o644,
+            What::File(b"#!/interprets\n".into()),
+        ),
+        link("first_lines/by_link", "plain"),
+        link("links/interprets", INTERPRETER),
+    ];
+    let mut script =
+        |name: &str, bytes: &[u8]| all.push(runs(format!("first_lines/{name}"), bytes));
+    script("plain", b"#!/interprets\n");
+    script("more_lines", b"#!/interprets\nand more\n");
+    script("no_newline", b"#!/interprets");
+    script("blanks", b"#! \t /interprets \t \n");
+    script(
+        "argument",
+        b"#!/interprets one  argument with blanks \t \nmore\n",
+    );
+    script("relative", b"#!interprets\n");
+    script("interpreter_by_link", b"#!/links/interprets\n");
+    script("zero", b"#!/interprets\0 and more\n");
+    script("carriage_return", b"#!/interprets\r\n");
+    script("only_the_marks", b"#!");
+    script("nothing", b"#!\n");
+    script("only_blanks", b"#!  \t \n");
+    script("one_mark", b"#/interprets\n");
+    script("text", b"/interprets\n");
+    script("empty", b"");
+    script("to_nothing", b"#!/there is/nothing\n");
+    script("to_a_folder", b"#!/first_lines\n");
+    script("to_no_program", b"#!/greeting\n");
+    script("to_text", b"#!/first_lines/text\n");
+    script("to_nobodys", b"#!/private\n");
+    script("to_itself", b"#!/first_lines/to_itself\n");
+    for len in [LINE - 1, LINE, LINE + 1, LINE + 2] {
+        script(&format!("name_ends_at_{len}"), slashes(len).as_bytes())
+    }
+    let long = format!("#!/interprets {}\n", "x".repeat(LINE));
+    script("long_argument", long.as_bytes());
+    script("nested/1", b"#!/interprets\n");
+    for more in 2..=7 {
+        let line = format!("#!/first_lines/nested/{} {more}\n", more - 1);
+        script(&format!("nested/{more}"), line.as_bytes())
+    }
+    all
+}
+
+/// A program that does nothing itself, because another one is started in its place: its interpreter, elf(5). This one is started at
+/// an address where our own programs aren't.
+struct Program {
+    /// Its zero included, if it has one.
+    interpreter: Vec<u8>,
+    kind: FileKind,
+    /// How many bytes its last part has in memory. In the file it has [`Program::PART`].
+    memory: u64,
+    flags: SegmentFlags,
+}
+impl Program {
+    const AT: u64 = 0x1000_0000;
+    const PART: usize = 100;
+    fn wants(interpreter: &str) -> Program {
+        Program {
+            interpreter: [interpreter.as_bytes(), b"\0"].concat(),
+            kind: FileKind::FIXED,
+            memory: Self::PART as u64,
+            flags: SegmentFlags::READ,
+        }
+    }
+    /// Its head and the interpreter's path are in the first page of the file, and the last part in the second. A third page follows,
+    /// so that whoever maps too much shows it.
+    fn bytes(&self, arch: TargetArch) -> Vec<u8> {
+        let page = PAGE as u64;
+        let head = size_of::<FileHeader>() as u64;
+        let before = head + 3 * size_of::<Segment>() as u64;
+        let machine = match arch {
+            TargetArch::X86_64 => Machine::X86_64,
+            TargetArch::Aarch64 => Machine::AARCH64,
+        };
+        let header = FileHeader {
+            ident: Ident::ELF64,
+            kind: self.kind,
+            machine,
+            version: 1,
+            entry: Address(Self::AT + 0x123),
+            segments: FileOffset(head),
+            sections: FileOffset(0),
+            flags: 0,
+            own_len: size_of::<FileHeader>() as u16,
+            segment_len: size_of::<Segment>() as u16,
+            segment_count: 3,
+            section_len: 0,
+            section_count: 0,
+            section_names: 0,
+        };
+        let part = |kind, flags, from: u64, file: u64, memory: u64| Segment {
+            kind,
+            flags,
+            offset: FileOffset(from),
+            address: Address(Self::AT + from),
+            physical: Address(Self::AT + from),
+            file_len: file,
+            memory_len: memory,
+            align: page,
+        };
+        let path = self.interpreter.len() as u64;
+        let segments = [
+            part(
+                SegmentKind::INTERPRETER,
+                SegmentFlags::READ,
+                before,
+                path,
+                path,
+            ),
+            part(
+                SegmentKind::LOAD,
+                SegmentFlags::READ,
+                0,
+                before + path,
+                before + path,
+            ),
+            part(
+                SegmentKind::LOAD,
+                self.flags,
+                page,
+                Self::PART as u64,
+                self.memory,
+            ),
+        ];
+        let mut all = bytes_of(&header).to_vec();
+        all.extend(segments.iter().flat_map(bytes_of));
+        all.extend(&self.interpreter);
+        for letter in [b'P', b'Q'] {
+            all.resize(all.len().next_multiple_of(PAGE), 0);
+            all.extend([letter; PAGE])
+        }
+        all
+    }
+}
+fn starts_wrongly(arch: TargetArch) -> Vec<Entry> {
+    let mut all = vec![folder("wants")];
+    let mut add =
+        |name: &str, program: Program| all.push(runs(format!("wants/{name}"), program.bytes(arch)));
+    let wants = Program::wants;
+    add("well", wants(INTERPRETER));
+    add("by_link", wants("/links/interprets"));
+    add("relative", wants("interprets"));
+    add("not_there", wants("/there is/nothing"));
+    add("a_folder", wants("/first_lines"));
+    add("nobody_may_run_it", wants("/greeting"));
+    add("a_script", wants("/first_lines/plain"));
+    add("too_short", wants("/first_lines/text"));
+    add("empty", wants("/first_lines/empty"));
+    add("long_but_no_program", wants("/wants/zeros"));
+    // The interpreter wants one itself, and nobody looks.
+    add("twice", wants("/wants/not_there"));
+    let no_zero = INTERPRETER.as_bytes().to_vec();
+    add(
+        "no_zero",
+        Program {
+            interpreter: no_zero,
+            ..wants("")
+        },
+    );
+    add("no_path", wants(""));
+    let long = Program::PART as u64 + PAGE as u64;
+    add(
+        "rest_to_read",
+        Program {
+            memory: long,
+            ..wants(INTERPRETER)
+        },
+    );
+    let flags = SegmentFlags(SegmentFlags::READ.0 | SegmentFlags::WRITE.0);
+    add(
+        "rest_to_write",
+        Program {
+            memory: long,
+            flags,
+            ..wants(INTERPRETER)
+        },
+    );
+    add(
+        "movable",
+        Program {
+            kind: FileKind::MOVABLE,
+            ..wants(INTERPRETER)
+        },
+    );
+    all.push(runs("wants/zeros", vec![0; PAGE]));
+    all
+}
+
+/// The image as one tar archive: what `docker import` takes, and a layer of an image is.
+pub fn archive(entries: &[Entry]) -> io::Result<Vec<u8>> {
+    let mut out = tar::Builder::new(Vec::new());
+    for entry in entries {
+        let mut head = tar::Header::new_gnu();
+        head.set_mode(entry.mode.0);
+        head.set_uid(entry.owner.0.0.into());
+        head.set_gid(entry.owner.1.0.into());
+        head.set_mtime(WRITTEN);
+        let (kind, leads_to, bytes) = match &entry.what {
+            What::Folder => (EntryType::Directory, None, &[][..]),
+            What::File(bytes) => (EntryType::Regular, None, &bytes[..]),
+            What::Link(target) => (EntryType::Symlink, Some(target), &[][..]),
+            What::Same(first) => (EntryType::Link, Some(first), &[][..]),
+        };
+        head.set_entry_type(kind);
+        head.set_size(bytes.len() as u64);
+        // Not `append_link`: that one tidies up, and a link to `/` would lead to `//`.
+        if let Some(target) = leads_to
+            && head.set_link_name_literal(target).is_err()
+        {
+            // It has no room in the head, so it comes before it, as an entry of its own.
+            let target = [target, &b"\0"[..]].concat();
+            let mut long = tar::Header::new_gnu();
+            long.set_entry_type(EntryType::GNULongLink);
+            long.set_size(target.len() as u64);
+            long.set_cksum();
+            out.append(&long, &target[..])?
+        }
+        out.append_data(&mut head, OsStr::from_bytes(&entry.path), bytes)?
+    }
+    out.into_inner()
+}
