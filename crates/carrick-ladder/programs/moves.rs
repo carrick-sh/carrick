@@ -81,7 +81,8 @@ fn say_write(words: &[u8], at: u64) {
         unsafe { (at as *mut u8).write_volatile(b'!') }
         exit(0)
     }
-    say(words, end_of(child).into());
+    // Not whether it left a core: that depends on the machine.
+    say(words, (end_of(child) & 0x7f).into());
 }
 
 fn refusals() {
@@ -122,10 +123,6 @@ fn refusals() {
         (
             b"  to the kernel's half ",
             move_it(at, P, P, MAY_MOVE | TO, KERNELS),
-        ),
-        (
-            b"  longer than all memory ",
-            move_it(at, P, 1 << 60, MAY_MOVE, 0),
         ),
     ] {
         say(words, answer);

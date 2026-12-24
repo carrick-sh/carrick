@@ -1,0 +1,36 @@
+{
+  "program": "advice",
+  "arch": "aarch64",
+  "program_sha256": "ce4ddef375d0e57ea7898df8dd6aa745f3b35919fa61b8f8cdf5fb62a50ef7dc",
+  "args": [
+    "children"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "5e5c29b14a0faab4620ff191571a4bdde5b2a2b4ed18ef2b57a00a95e2d46c83",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 304,
+  "stdout_sha256": "79c9a9e6670b0438899c4d95447f65a31c166e3c6391be99e1cb7023840a3802",
+  "stdout": "DONTFORK, WIPEONFORK and nothing\n  the answer 0\n  the answer 0\n  a child has -0c\n  its parent abc\n  DOFORK 0\n  KEEPONFORK 0\n  a child has abc\nWIPEONFORK over a hole\n  the answer -12\n  a child has 0-0\n  a child that has written has x-0\n  and its own child 0-0\nWIPEONFORK of shared memory\n  the answer -22\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      57,
+      59,
+      64,
+      215,
+      220,
+      222,
+      233,
+      260
+    ],
+    "unnoticed": []
+  }
+}
