@@ -130,9 +130,8 @@ const NOT_YET: &[&str] = &[
     "mmapanonreuse", "mmapcage", "mmaprecl", "mmapreuse", "mmapzerofill", "nativex18", "nofiledefault",
     "pagetablegrow", "pidnsroot", "pipeszcrossend", "ppid", "rlimitresource", "rlimitroundtrip", "robustlist",
     "syscallregpreserve", "waitexitstorm", "waitpgid",
-    // What no program needs yet: how much CPU time a child has used, one that ends with another signal, a parent that ignores
-    // SIGCHLD, limits that nobody holds, and what belongs to another process.
-    "prlimit64-each", "prlimit64-others", "robust_list-others", "wait4-clones-usr1", "wait4-ignored", "wait4-options",
+    // What no program needs yet: a child that ends with another signal, a parent that ignores SIGCHLD, limits that nobody holds, and what belongs to another process.
+    "prlimit64-each", "prlimit64-others", "robust_list-others", "wait4-clones-usr1", "wait4-ignored",
 ];
 
 /// A program, and all that each run of it needs.

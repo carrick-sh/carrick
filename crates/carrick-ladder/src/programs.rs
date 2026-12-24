@@ -766,7 +766,6 @@ const UNFINISHED: &[(&str, Lacks)] = &[
     ("kill", Lacks::Everywhere),
     ("wait4-clones-usr1", Lacks::Everywhere),
     ("wait4-ignored", Lacks::Everywhere),
-    ("wait4-options", Lacks::Everywhere),
     ("bigallocfree", Lacks::Everywhere),
     ("bigread", Lacks::Everywhere),
     ("brkheapgrow", Lacks::Everywhere),
