@@ -1,0 +1,33 @@
+{
+  "program": "sigaltstack",
+  "arch": "aarch64",
+  "program_sha256": "ab9d3db3d78274ad0e8f435ea17ca25d8b4cd57898b6ecb24c1e542ead5939e6",
+  "args": [
+    "exec"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "5e5c29b14a0faab4620ff191571a4bdde5b2a2b4ed18ef2b57a00a95e2d46c83",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 219,
+  "stdout_sha256": "695e88e1ea684355c8d518b8020a5b695e300694b62dd87eebef475d7f11c331",
+  "stdout": "a child has its parent's\n      flags 2147483648\n      at 1\n      size 65536\nits parent has it still\n      flags 2147483648\n      at 1\n      size 65536\na new program begins\n      flags 2147483650\n      at 0\n      size 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      64,
+      132,
+      220,
+      221,
+      260
+    ],
+    "unnoticed": []
+  }
+}
