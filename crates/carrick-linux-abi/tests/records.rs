@@ -686,3 +686,73 @@ fn a_robust_lists_head_has_linuxs_length() {
     );
     assert_eq!((ask, len), (Ok(0), size_of::<RobustList>() as u64));
 }
+
+/// fork(2) says this of the signals and the limits, umask(2) of the mask. No page says it of the robust list: a child has
+/// none. The first of these that isn't so is the child's code.
+#[test]
+fn a_child_begins_with_what_its_parent_said() {
+    let code = std::thread::spawn(|| {
+        let room = vec![0u8; 1 << 16];
+        let action = SigAction {
+            handler: SigAction::IGNORE,
+            flags: SigActionFlag::RESTART.into(),
+            restorer: Word::ZERO,
+            mask: Signal::SIGINT.into(),
+        };
+        let winch = u64::from(Signal::SIGWINCH.get());
+        let held_back = SignalSet::from(Signal::SIGWINCH);
+        let stack = SigStack::new(
+            Word::from(at(&room[0])),
+            SigStackFlags::NONE,
+            Word::from(1 << 16),
+        );
+        let said = [
+            ask(host::SYS_RT_SIGACTION, [winch, at(&action), 0, SET]),
+            ask(host::SYS_RT_SIGPROCMASK, [0, at(&held_back), 0, SET]),
+            ask(host::SYS_SIGALTSTACK, [at(&stack), 0]),
+            ask(host::SYS_SET_ROBUST_LIST, [0x1234_5678, 24]),
+        ];
+        assert_eq!(said, [Ok(0); 4]);
+        let mut limit = Rlimit {
+            soft: Limit(0),
+            hard: Limit(0),
+        };
+        let core = Resource::Core.number().into();
+        let limit_of = |to| ask(host::SYS_PRLIMIT64, [0, core, 0, to]);
+        limit_of(place(&mut limit)).expect("it's there");
+        let its_code = || {
+            let mut its = (action, SignalSet::EMPTY, SigStack::NONE, limit, [1u64; 2]);
+            its.0.flags = SigActionFlags::NONE;
+            its.3.hard = Limit(1);
+            let asked = [
+                ask(host::SYS_RT_SIGACTION, [winch, 0, place(&mut its.0), SET]),
+                ask(host::SYS_RT_SIGPROCMASK, [0, 0, place(&mut its.1), SET]),
+                ask(host::SYS_SIGALTSTACK, [0, place(&mut its.2)]),
+                limit_of(place(&mut its.3)),
+                ask(
+                    host::SYS_GET_ROBUST_LIST,
+                    [0, place(&mut its.4[0]), place(&mut its.4[1])],
+                ),
+            ];
+            let same = [
+                its.0 == action,
+                its.1.has(Signal::SIGWINCH),
+                its.2 == stack,
+                its.3 == limit,
+                its.4 == [0, 24],
+                asked == [Ok(0); 5],
+            ];
+            let mut said = (1..).zip(same);
+            said.find(|(_, same)| !same).map_or(0, |(n, _)| n)
+        };
+        // Not the C library's `fork`, which gives the child a robust list of its own.
+        match ask(host::SYS_CLONE, [libc::SIGCHLD as u64, 0, 0, 0, 0]) {
+            // SAFETY: it only ends.
+            Ok(0) => unsafe { libc::_exit(its_code()) },
+            pid => code_of(pid.expect("a child") as i32),
+        }
+    })
+    .join()
+    .unwrap();
+    assert_eq!(code, 0);
+}

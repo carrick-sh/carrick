@@ -68,7 +68,7 @@ fn first_limit(of: Resource) -> Rlimit {
     }
 }
 
-/// A new thread begins without one, and so does a child.
+/// A child begins without one.
 pub(crate) struct OfThread<S: Sys> {
     robust: Locked<Robust, ObjectL, S>,
 }
@@ -164,6 +164,9 @@ arguments! {
         signature: Undecided,
     }
 }
+/// It comes in slice 4. Whoever only remembered the area would promise a program what it doesn't do: Linux writes the CPU's
+/// number there each time that the thread moves. ENOSYS is what a program hears from an old Linux, so each knows what to do.
+///
 /// `rseq` has no man page, and nobody has asked Linux yet which of its mistakes comes first.
 pub(crate) fn rseq<S: Sys>(
     _: &mut Cx<'_, S>,
