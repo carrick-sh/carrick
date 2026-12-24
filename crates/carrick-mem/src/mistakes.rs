@@ -239,8 +239,10 @@ carrick_wire::mistakes! {
         "carrick-ladder a_parent_comes_in_at_any_look_of_its_child" says "something stayed behind",
         "carrick-ladder rows::two_that_leave_one_list_at_once" says "frames left"];
     /// The first one that lets go of a list takes the pages with it.
-    TheFirstEmptiesTheList => ["carrick-ladder rows::both_write_and_neither_sees_it"
-        says "one of them sees what the other wrote"];
+    TheFirstEmptiesTheList => [
+        "carrick-ladder rows::both_write_and_neither_sees_it"
+        says "one of them sees what the other wrote",
+        "carrick-ladder a_parent_comes_in_while_its_child_finds_no_memory" says "what the child has, done: false"];
     /// An entry lets a program write, and the next fork doesn't hear of it. So it leaves out that block.
     AnOpenEntryIsForgotten => ["carrick-ladder rows::a_fork_finds_each_open_page"
         says "PAGE: a shared page may still be written"];
