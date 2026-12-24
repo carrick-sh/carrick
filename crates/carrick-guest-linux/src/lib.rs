@@ -17,6 +17,7 @@ mod family;
 mod files;
 mod linux;
 mod load;
+mod long_list;
 mod memory;
 #[cfg(carrick_planted)]
 pub mod mistakes;
