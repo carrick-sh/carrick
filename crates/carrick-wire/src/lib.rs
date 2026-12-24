@@ -9,6 +9,7 @@ mod bytes;
 mod command;
 #[deny(missing_docs, reason = "an embedder sees these through `carrick`")]
 mod end;
+pub mod image;
 mod mistake;
 #[cfg(carrick_planted)]
 pub mod mistakes;
@@ -20,6 +21,7 @@ mod record;
 mod ring;
 mod slot;
 mod stop;
+mod stumble;
 mod ticks;
 pub mod x86;
 
@@ -34,4 +36,5 @@ pub use record::*;
 pub use ring::*;
 pub use slot::*;
 pub use stop::*;
+pub use stumble::*;
 pub use ticks::*;

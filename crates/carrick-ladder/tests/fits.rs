@@ -77,6 +77,8 @@ mod x86 {
         fn prepare_stack(_: &mut KernelStack, _: extern "C" fn(usize) -> !, _: usize) -> SavedSp { todo!() }
         const STACKS: usize = 1 << 16;
         unsafe fn map_stack(_: usize, _: [Frame; KernelStack::PAGES], _: Frame) -> (KernelStack, Option<Frame>) { todo!() }
+        unsafe fn unmap_stack(_: usize) -> [Frame; KernelStack::PAGES] { todo!() }
+        fn flush_stacks(_: &[usize]) -> Flushing { todo!() }
         fn stack_at(_: usize) -> NonNull<u8> { todo!() }
         fn own_stack_use(_: CpuId) -> StackUse { todo!("the fuller one of two") }
         unsafe fn new_root(_: Frame) -> Root { todo!("copy the kernel half of the table") }
@@ -88,6 +90,7 @@ mod x86 {
         fn window(_: Frame) -> NonNull<u8> { todo!() }
         unsafe fn read_user(_: *mut u8, _: UserVa, _: usize) -> usize { todo!() }
         unsafe fn write_user(_: UserVa, _: *const u8, _: usize) -> usize { todo!() }
+        unsafe fn write_user_bytes(_: UserVa, _: &[u8]) -> usize { todo!() }
         fn user_u32(_: UserVa, _: UserOp) -> Result<u32, Refused> { todo!() }
         fn cpu() -> &'static CpuHead { todo!("through GS") }
         fn now() -> Ticks { todo!("RDTSC") }

@@ -1,0 +1,37 @@
+{
+  "program": "rt_sigaction",
+  "arch": "aarch64",
+  "program_sha256": "05b086bf140a29ee9e1e8a21bb379a8b79500acaa3b4c1c521078425497fdb4b",
+  "args": [
+    "exec"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1007,
+  "stdout_sha256": "b8625840b2bedad442e02a858e0003addb55f90caee4856823af5e0c4db800e5",
+  "stdout": "a child has its parent's\n  SIGUSR1\n      0 by default, 1 ignored, 2 the handler: 2\n      flags 268435460\n      mask 62\n      without 9\n      without 19\n  SIGUSR2\n      0 by default, 1 ignored, 2 the handler: 1\n      flags 0\n      mask 0\n  SIGURG\n      0 by default, 1 ignored, 2 the handler: 0\n      flags 0\n      mask 0\nits parent has them still\n  SIGUSR1\n      0 by default, 1 ignored, 2 the handler: 2\n      flags 268435460\n      mask 62\n      without 9\n      without 19\n  SIGUSR2\n      0 by default, 1 ignored, 2 the handler: 1\n      flags 0\n      mask 0\n  SIGURG\n      0 by default, 1 ignored, 2 the handler: 0\n      flags 0\n      mask 0\na new program begins\n  SIGUSR1\n      0 by default, 1 ignored, 2 the handler: 0\n      flags 0\n      mask 0\n  SIGUSR2\n      0 by default, 1 ignored, 2 the handler: 1\n      flags 0\n      mask 0\n  SIGURG\n      0 by default, 1 ignored, 2 the handler: 0\n      flags 0\n      mask 0\nblocked are 2\n      10\n      12\n  a signal that has waited since before comes 1\n      10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      64,
+      129,
+      134,
+      135,
+      172,
+      220,
+      221,
+      260
+    ],
+    "unnoticed": []
+  }
+}

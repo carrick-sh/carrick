@@ -4,6 +4,7 @@ use carrick_ladder::native::{
     NativeRecord, RecordError, RecordStatus, compare_run, first_diff_line,
     parse_and_verify_program, sha256_hex,
 };
+use carrick_ladder::programs::recorded;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "native/early.rs"]
@@ -100,7 +101,7 @@ fn the_programs_are_built_from_their_source() {
                     built1.len(),
                     committed.len()
                 );
-                if spec.kind == ProgramKind::Toy {
+                if matches!(spec.kind, ProgramKind::Toy | ProgramKind::Front) {
                     assert!(
                         committed.len() <= carrick_ladder::toy::MAX_CODE,
                         "{} for {} exceeds MAX_CODE",
@@ -113,16 +114,6 @@ fn the_programs_are_built_from_their_source() {
     }
 }
 
-/// Every case of the lists that has a record.
-fn recorded(
-    arch: carrick_ladder::programs::TargetArch,
-) -> impl Iterator<Item = carrick_ladder::programs::Case> {
-    use carrick_ladder::programs::{Case, LINUX, TargetArch, slice_2};
-    let first = LINUX.iter().map(|spec| Case::plain(spec.name));
-    let depends_on_the_cpu = move |case: &Case| arch == TargetArch::X86_64 && case.name == "limits";
-    let first = first.filter(move |case| !depends_on_the_cpu(case));
-    first.chain(slice_2(arch).copied())
-}
 #[test]
 fn every_record_is_for_the_program_beside_it() {
     use carrick_ladder::{native::record_of, programs::TargetArch};
@@ -197,89 +188,160 @@ fn native_linux_agrees_with_the_record() {
     #[cfg(target_os = "linux")]
     {
         use carrick_ladder::{
-            native::{
-                self, Linux, NewRecords, record_from_run, record_of, record_path, refuses_sha256,
-            },
-            programs::{Case, TargetArch},
-            refused::NOT_ASKED_YET,
+            native::Linux,
+            programs::{Case, Form, TargetArch},
         };
-        use std::sync::Mutex;
 
         let arch = TargetArch::host().expect("supported Linux architecture");
-        let kernel = native::linux_kernel_release().expect("read kernel release");
-        eprintln!("native linux kernel={kernel} arch={}", arch.name());
         let linux = Linux::new(arch).expect("a container with our programs");
-
-        let mut cases: Vec<_> = recorded(arch).collect();
+        let first = |case: &Case| case.form == Form::First;
+        let mut cases: Vec<_> = recorded(arch).filter(first).collect();
         if arch == TargetArch::X86_64 {
             cases.push(Case::plain("limits"))
         }
-        let refuses = refuses_sha256(arch).expect("it is committed");
-        let missing = Mutex::new(Vec::new());
-        // Refuses it each of its calls too, and prints what the record has to be.
-        let time = NewRecords::begin();
-        let new_record = |case: &Case, observed: NativeRecord| {
-            let path = record_path(case.name, arch).display().to_string();
-            if time.time_is_up() {
-                let later = format!("{path}: only in the next run, once those above are committed");
-                return missing.lock().expect("nobody panics with it").push(later);
-            }
-            native::say_now(&format!("a new record of {} begins", case.name));
-            let refused = linux
-                .refuse_each(case, arch, &observed)
-                .unwrap_or_else(|e| panic!("{} without one of its calls: {e:?}", case.name));
-            let refused = Some(refused);
-            let json = serde_json::to_string(&NativeRecord {
-                refused,
-                ..observed
-            });
-            let json = json.expect("serialize record");
-            // One line, because other tests write to the same log.
-            native::say_now(&format!("MISSING RECORD {path} {json}"));
-            missing.lock().expect("nobody panics with it").push(path);
+        agrees(&linux, &cases)
+    }
+}
+/// The same for each case of slice 2 in a child of process 1. Most say what they say in process 1, and for those there is only
+/// that record. If one that has its own says the same, it needs none.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn a_child_does_what_process_1_does() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            native::{Linux, record_of},
+            programs::{Case, TargetArch, otherwise_in_a_child, slice_2},
         };
-        let check = |case: &Case| {
-            let run = linux
-                .run_three_times(case)
-                .unwrap_or_else(|e| panic!("{} failed stability check: {e:?}", case.name));
-            eprintln!(
-                "case={} status={:?} stdout_bytes={} stdout_sha256={} stderr_bytes={} stderr_sha256={}",
-                case.name,
-                run.status,
-                run.stdout_bytes,
-                run.stdout_sha256,
-                run.stderr_bytes,
-                run.stderr_sha256
-            );
-            #[cfg(target_arch = "x86_64")]
-            if case.name == "limits" {
-                return as_its_cpu_says(&run, &kernel);
-            }
-            let path = record_path(case.name, arch);
-            if !path.exists() {
-                let observed = record_from_run(case, arch, kernel.clone(), &run);
-                let observed = observed.expect("its programs are committed");
-                return new_record(case, observed);
-            }
-            let record = record_of(case, arch)
-                .unwrap_or_else(|e| panic!("record check failed for {}: {e:?}", case.name));
-            compare_run(&record, &kernel, &run)
-                .unwrap_or_else(|e| panic!("native run diverged for {}: {e:?}", case.name));
-            let refused = record.refused.as_ref();
-            let later = refused.is_none() && NOT_ASKED_YET.contains(&case.name);
-            if !later && refused.is_none_or(|refused| refused.by_sha256 != refuses) {
-                new_record(case, record)
-            }
-        };
-        // Each has a container of its own.
-        side_by_side(&cases, check);
 
-        let missing = missing.into_inner().expect("nobody panics with it");
-        assert!(
-            missing.is_empty(),
-            "missing real native records (printed above): {missing:?}"
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::with_children(arch).expect("a container with our programs");
+        let cases: Vec<_> = slice_2(arch).map(|case| case.in_a_child()).collect();
+        agrees(&linux, &cases);
+        let mut own = 0;
+        for plain in slice_2(arch) {
+            let child = plain.in_a_child().recorded_as();
+            if child == *plain {
+                continue;
+            }
+            own += 1;
+            let says = |case: &Case| {
+                let record = record_of(case, arch).expect("its record");
+                (record.status, record.stdout_sha256, record.stderr_sha256)
+            };
+            assert_ne!(
+                says(plain),
+                says(&child),
+                "{} has a record for nothing",
+                child.name
+            );
+        }
+        assert_eq!(
+            own,
+            otherwise_in_a_child(arch).count(),
+            "one of them isn't for a case of slice 2"
         );
     }
+}
+/// Runs them all, and compares each with its record. A program that runs as process 1 is refused each of its calls too, unless its
+/// record says already what it does then, or it is on `NOT_ASKED_YET`.
+///
+/// In a child nobody is refused anything. It's the same program with the same calls. And what comes before it, `in_a_child`, needs
+/// `fork` and `wait4` itself: without them it stops there, so its answer would be about that and not about the program.
+#[cfg(target_os = "linux")]
+fn agrees(linux: &carrick_ladder::native::Linux, cases: &[carrick_ladder::programs::Case]) {
+    use carrick_ladder::{
+        native::{self, NewRecords, record_from_run, record_of, record_path, refuses_sha256},
+        programs::{Case, Form, TargetArch},
+        refused::NOT_ASKED_YET,
+        take,
+    };
+    use std::sync::Mutex;
+
+    let arch = TargetArch::host().expect("supported Linux architecture");
+    let kernel = native::linux_kernel_release().expect("read kernel release");
+    eprintln!("native linux kernel={kernel} arch={}", arch.name());
+    let refuses = refuses_sha256(arch).expect("it is committed");
+    let missing = Mutex::new(Vec::new());
+    let says = |case: &Case, record: &NativeRecord| {
+        // One line, because other tests write to the same log.
+        native::say_now(&take::line(case.name, record));
+        let path = record_path(case.name, arch).display().to_string();
+        missing.lock().expect("nobody panics with it").push(path);
+    };
+    // Refuses it each of its calls too, and prints what the record has to be.
+    let time = NewRecords::begin();
+    let new_record = |case: &Case, observed: NativeRecord| {
+        let path = record_path(case.name, arch).display().to_string();
+        if time.time_is_up() {
+            let later = format!("{path}: only in the next run, once those above are committed");
+            return missing.lock().expect("nobody panics with it").push(later);
+        }
+        native::say_now(&format!("a new record of {} begins", case.name));
+        let refused = linux
+            .refuse_each(case, arch, &observed)
+            .unwrap_or_else(|e| panic!("{} without one of its calls: {e:?}", case.name));
+        let refused = Some(refused);
+        says(
+            case,
+            &NativeRecord {
+                refused,
+                ..observed
+            },
+        )
+    };
+    let check = |case: &Case| {
+        let run = linux
+            .run_three_times(case)
+            .unwrap_or_else(|e| panic!("{} failed stability check: {e:?}", case.name));
+        eprintln!(
+            "case={} status={:?} stdout_bytes={} stdout_sha256={} stderr_bytes={} stderr_sha256={}",
+            case.name,
+            run.status,
+            run.stdout_bytes,
+            run.stdout_sha256,
+            run.stderr_bytes,
+            run.stderr_sha256
+        );
+        #[cfg(target_arch = "x86_64")]
+        if case.name == "limits" {
+            return as_its_cpu_says(&run, &kernel);
+        }
+        let (form, case) = (case.form, &case.recorded_as());
+        let path = record_path(case.name, arch);
+        if !path.exists() && form != case.form {
+            // It may say something else than its case does as process 1. So this is no record of that.
+            let mut missing = missing.lock().expect("nobody panics with it");
+            missing.push(format!("{}, for {form:?}", path.display()));
+            return;
+        }
+        if !path.exists() {
+            let observed = record_from_run(case, arch, kernel.clone(), &run);
+            let observed = observed.expect("its programs are committed");
+            if form == Form::First && !NOT_ASKED_YET.contains(&case.name) {
+                return new_record(case, observed);
+            }
+            return says(case, &observed);
+        }
+        let record = record_of(case, arch)
+            .unwrap_or_else(|e| panic!("record check failed for {}: {e:?}", case.name));
+        compare_run(&record, &kernel, &run)
+            .unwrap_or_else(|e| panic!("native run diverged for {}: {e:?}", case.name));
+        let refused = record.refused.as_ref();
+        let later = refused.is_none() && NOT_ASKED_YET.contains(&case.name);
+        let asked = refused.is_some_and(|refused| refused.by_sha256 == refuses);
+        if form == Form::First && !later && !asked {
+            new_record(case, record)
+        }
+    };
+    // Each has a container of its own.
+    side_by_side(cases, check);
+
+    let missing = missing.into_inner().expect("nobody panics with it");
+    assert!(
+        missing.is_empty(),
+        "missing real native records (printed above): {missing:?}"
+    );
 }
 
 /// `limits` asks where a program's addresses end. On x86-64 that depends on the CPU, so there is no record of it.
@@ -425,7 +487,8 @@ fn times_says_what_a_program_did() {
     #[cfg(target_os = "linux")]
     {
         use carrick_ladder::{
-            programs::{LINUX, TIMES, TargetArch, committed_path},
+            cpus::{CpuNumber, Known, TwoCpus},
+            programs::{self, TIMES, TargetArch, committed_path},
             times::Run,
         };
         use std::{
@@ -437,6 +500,11 @@ fn times_says_what_a_program_did() {
         };
 
         let arch = TargetArch::host().expect("supported Linux architecture");
+        // Nobody is tied here. It only has to find two that Linux counts for.
+        let two = TwoCpus {
+            numbers: [0, 1].map(CpuNumber),
+            known: Known::ShareNothing,
+        };
         let time = |program: &Path| {
             let mut times = Command::new(committed_path(&TIMES, arch));
             times.arg(program);
@@ -445,15 +513,18 @@ fn times_says_what_a_program_did() {
         let read = |ran: Output| {
             assert!(ran.status.success(), "{ran:?}");
             let words = String::from_utf8(ran.stdout).expect("text");
-            Run::read(&words).unwrap_or_else(|| panic!("it says {words:?}"))
+            Run::read(&words, &two).unwrap_or_else(|| panic!("it says {words:?}"))
         };
-        for (program, status, bytes) in [
-            ("hello", RecordStatus::Exited(7), 19),
-            ("fault", RecordStatus::Signalled(11), 0),
+        // `forks` wants a number, and says it. Without one it ends with 2.
+        let said = "children that came and went: 3\n".len() as u64;
+        for (program, args, status, bytes) in [
+            ("hello", &[][..], RecordStatus::Exited(7), 19),
+            ("fault", &[], RecordStatus::Signalled(11), 0),
+            ("forks", &["3"], RecordStatus::Exited(0), said),
+            ("forks", &[], RecordStatus::Exited(2), 0),
         ] {
-            let spec = LINUX.iter().find(|spec| spec.name == program);
-            let program = committed_path(spec.expect(program), arch);
-            let run = read(time(&program).output().expect("Linux runs it"));
+            let program = committed_path(programs::named(program), arch);
+            let run = read(time(&program).args(args).output().expect("Linux runs it"));
             assert_eq!((run.status, run.bytes), (status, bytes), "{program:?}");
         }
         let nothing = time(Path::new("/no/such/program")).output();
@@ -485,7 +556,7 @@ fn times_says_what_a_program_did() {
         let mut words = String::new();
         let output = cat.stdout.as_mut().expect("its output");
         output.read_to_string(&mut words).expect("text");
-        let run = Run::read(&words).unwrap_or_else(|| panic!("it says {words:?}"));
+        let run = Run::read(&words, &two).unwrap_or_else(|| panic!("it says {words:?}"));
         let busy = busy(cat);
         let most = start.elapsed();
         assert_eq!(run.status, RecordStatus::Exited(0));
@@ -591,19 +662,6 @@ fn a_record_for_another_program_is_refused() {
         parse_and_verify_program("{not json", "hello", "aarch64", real),
         Err(RecordError::Json(_))
     ));
-}
-
-/// A case that isn't as on Linux may wait for a call that carrick doesn't have yet. Without such a call it has found a mistake.
-#[test]
-fn a_case_waits_only_for_what_is_missing() {
-    use carrick_ladder::native::may_wait;
-    let differs = || Err("another line".to_owned());
-    assert_eq!(may_wait(differs(), true), Ok(()));
-    let mistake = may_wait(differs(), false).expect_err("a wrong answer has to wait for nothing");
-    assert!(mistake.ends_with("another line"), "{mistake}");
-    for in_vain in [false, true] {
-        may_wait(Ok(()), in_vain).expect_err("it's as on Linux, and has to wait for nothing");
-    }
 }
 
 /// Every case has the arguments, the environment and the second program that its record was taken with.

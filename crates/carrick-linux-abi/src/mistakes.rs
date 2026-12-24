@@ -14,6 +14,8 @@ carrick_wire::mistakes! {
         says "the rules say Err(OutOfReach"];
     /// `AT_PHDR` says where a program's headers would be if it hadn't been moved.
     HeadersStayBehind => ["carrick-linux-abi a_moved_program_hears_where_it_is" says "its headers"];
+    /// A program that only its group may run, or only everybody else, can be run by nobody.
+    OnlyItsOwnerRunsIt => ["carrick-linux whoever_may_run_it_counts" says "mode 1 runs: false"];
     /// `clone`'s last two arguments come as on x86-64, on arm64 too. So the kernel takes a thread's own memory for
     /// the place where its number goes, and the other way round.
     ArmsArgumentsAsOnX86 => [
@@ -22,6 +24,8 @@ carrick_wire::mistakes! {
     ];
     /// `clone` for a fork, with something in the upper half of the register, is taken for another kind of `clone`.
     UpperHalfOfTheFlags => ["carrick-linux-abi what_a_fork_asks_of_clone" says "0x100000011"];
+    /// `waitid` with `WNOHANG` alone asks for nothing at all, and doesn't hear EINVAL.
+    AWaitForNothing => ["carrick-linux-abi how_a_wait_goes" says "0x0 for waitid"];
     /// `kill(-1)` and `wait4(-1)` are for group 1 alone.
     EverybodyIsGroupOne => ["carrick-linux-abi whom_a_number_means" says "-1 is Some(Everybody)"];
     /// Bit 0 of a set is for signal 0, which doesn't exist, and signal 64 has no bit of its own.
@@ -55,6 +59,8 @@ carrick_wire::mistakes! {
     DisabledAndOnIt => ["carrick-linux-abi a_stack_is_wanted_or_not" says "flags 0x3"];
     /// `waitid` for child 0 is taken for the caller's own group, as with `wait4`.
     ZeroIsAChild => ["carrick-linux-abi whom_waitid_means" says "1 and 0x0"];
+    /// `setpgid(-1, 0)` says that there is no such process. Linux looks at the group first, and that is -1 too.
+    NobodysOwnGroup => ["carrick-linux-abi whom_setpgid_means" says "-1 to 0"];
     /// A parent that asks how its child ended hears that signal 7 killed it, and not that its code was 7.
     ACodeLooksLikeASignal => ["carrick-linux-abi a_parent_hears_how_its_child_ended" says "after code"];
     /// An address keeps only its low half. Every test program that is small enough goes on working.
