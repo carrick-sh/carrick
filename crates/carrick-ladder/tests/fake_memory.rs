@@ -143,6 +143,7 @@ mod rows {
         two_cpus_break_one_page: 100;
         a_reader_never_sees_the_old_page: 100;
         parent_and_child_write_at_once: 100;
+        whoever_writes_first_copies: 100;
         a_copy_finds_what_another_cpu_has_mapped: 100;
         a_child_touches_what_its_parent_never_had: 20;
         parent_and_child_touch_a_new_page_at_once: 100;
@@ -1043,9 +1044,17 @@ fn a_repair_without_memory_changes_nothing() {
                     let no = Active::with(cx, writes, |cx, space| {
                         let there = shared_tests::glances(at);
                         assert_eq!(there.is_none(), in_child);
+                        let count = |what: Count| Fake::counts()[what as usize];
+                        let before = [Count::FrameOut, Count::FrameUnused].map(count);
                         let wrote = refuse.during(|| shared_tests::write(cx, space, at, 77));
                         let (wrote, no) = wrote;
+                        let after = [Count::FrameOut, Count::FrameUnused].map(count);
                         if no {
+                            assert_eq!(
+                                after[0] - before[0],
+                                after[1] - before[1],
+                                "all that was taken for it is unused"
+                            );
                             assert!(matches!(wrote, Err(AccessError::NoMemory)));
                             assert_eq!(shared_tests::glances(at), there, "a page went");
                             assert_eq!(self::there(cx, space).len(), 10);
@@ -1065,6 +1074,42 @@ fn a_repair_without_memory_changes_nothing() {
                 [[1, 0], [4, 1]],
                 "frames and pieces that were refused"
             );
+        })
+    })
+}
+/// Nobody has touched this page, nor any near it. So its first touch takes a page, a block of slots and three page tables, and
+/// a piece of the heap for the block's place. Whatever is missing, all that came is unused, and goes back.
+#[test]
+fn a_first_touch_without_memory_changes_nothing() {
+    alone("a_first_touch_without_memory_changes_nothing", || {
+        once(16 << 20, |cx| {
+            let refused = each_refused(cx, |cx, refuse, now| {
+                let at = pages(3, 1).start;
+                let space = Active::own(cx);
+                map(cx, &space, Some(at), 1, WRITE).expect("room");
+                now(cx);
+                let all = [Count::FrameOut, Count::FrameUnused, Count::FrameBack];
+                let count = |what: Count| Fake::counts()[what as usize];
+                let before = all.map(count);
+                let (wrote, no) = refuse.during(|| shared_tests::write(cx, &space, at, 77));
+                cx.drain();
+                let after = all.map(count);
+                let [out, unused, back] = [0, 1, 2].map(|n| after[n] - before[n]);
+                if no {
+                    assert!(matches!(wrote, Err(AccessError::NoMemory)));
+                    assert_eq!(
+                        [unused, back],
+                        [out; 2],
+                        "all that was taken for it is unused"
+                    );
+                    shared_tests::write(cx, &space, at, 77).expect("now there is memory");
+                } else {
+                    assert_eq!([out, unused, back], [5, 0, 0], "a touch with enough memory")
+                }
+                assert_eq!(shared_tests::glances(at), Some(77));
+                no
+            });
+            assert_eq!(refused, [5, 1], "frames and pieces that were refused");
         })
     })
 }
