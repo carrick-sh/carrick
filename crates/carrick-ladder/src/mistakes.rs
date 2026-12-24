@@ -167,6 +167,9 @@ carrick_wire::mistakes! {
     /// The image or the container has changed, and the old records of the early programs still count.
     AnotherRunnerIsTheSame => ["carrick-ladder early::a_record_of_another_runner_is_refused"
         says "nobody asks Linux again"];
+    /// Whoever takes records out of a log believes that all of them were made in one image.
+    ARecordFitsAnyImage => ["carrick-ladder take::tests::a_record_belongs_to_its_image"
+        says "it is of this image"];
     /// Linux says something else than the record that is here, and the new one takes its place without a word.
     AChangedAnswerIsTaken => ["carrick-ladder take::tests::an_answer_that_changed_is_no_new_record"
         says "nobody saw that the answer changed"];

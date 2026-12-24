@@ -5,7 +5,7 @@
 //! pass what the tests want of a committed one, and only our own lists say which files there can be.
 
 use crate::{
-    early::{Early, SLICES},
+    early::{Early, Image, SLICES},
     native::{
         Linux, NativeRecord, early_record_in, early_record_path, first_diff_line, record_in,
         record_path, records_dir,
@@ -118,7 +118,12 @@ fn from_line(line: &str) -> Result<Option<(PathBuf, NativeRecord)>, String> {
         // Each slice says in which image its cases run.
         let has = |early: &&Early| early.cases(arch).any(|one| one.name == case.name);
         let early = SLICES.iter().find(has).ok_or("no slice has it")?;
-        let now = Linux::taken(arch, early.image).map_err(|why| why.to_string())?;
+        let image = if wrong!(ARecordFitsAnyImage) {
+            Image::Small
+        } else {
+            early.image
+        };
+        let now = Linux::taken(arch, image).map_err(|why| why.to_string())?;
         let record = early_record_in(&json, &case, arch, &now);
         (early_record_path(case.name, arch), record)
     } else {
@@ -261,7 +266,6 @@ pub fn shown(why: &str) -> String {
 mod tests {
     use super::*;
     use crate::{
-        early::Image,
         folder::Folder,
         native::{early_record_of, record_of, sha256_hex},
     };
@@ -343,7 +347,7 @@ mod tests {
             let its = committed.next().expect("it has a record");
             let (case, record) = its.expect("it is as the tests want it");
             let line = early_line(case.name, &record);
-            assert_eq!(take(&line, &folder).expect("it is whole").len(), 1);
+            assert_eq!(take(&line, &folder).expect("it is of this image").len(), 1);
             for other in SLICES.iter().filter(|other| other.image != early.image) {
                 let mut record = record.clone();
                 record.taken = Some(taken(other.image));
