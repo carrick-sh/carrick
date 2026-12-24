@@ -57,6 +57,8 @@ carrick_wire::mistakes! {
         "carrick-soft-x86 smc_flag" says "it ran the old code",
         "carrick-soft-x86 smc_self" says "it saw the new bytes, and ran the old ones",
         "carrick-soft-x86 smc_rep" says "it ran the old code of one of three pages"] only_on "x86_64";
+    /// The budget holds for code alone, and not for what a block has besides (#4592).
+    DataCountsNothing => ["carrick-soft-x86 translated_code_stays_within_its_budget" says "the host has given"] only_on "x86_64";
     /// The host uses a frame again without waiting for the CPUs that may still store there.
     NoWait => ["carrick-soft-x86 retire" says "it stored into a frame that the host had taken"] only_on "x86_64";
 }

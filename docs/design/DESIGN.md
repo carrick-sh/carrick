@@ -785,7 +785,7 @@ Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which t
 | `event-fds` | Counters, signals and timers that are descriptors |  | `timerfd_create`, `timerfd_settime`, `timerfd_gettime`, `signalfd4`, `eventfd2`, `signalfd`, `eventfd` |  |  |
 | `pidfds` | Processes as descriptors |  | `pidfd_send_signal`, `pidfd_open`, `pidfd_getfd` | `CLONE_PIDFD` in `clone`: open; `CLONE_PIDFD` in `clone3`: open; `P_PIDFD` in `waitid`: open; `P_PIDFD` in `io_uring_enter`: open |  |
 | `inotify` | News of changed files |  | `inotify_add_watch`, `inotify_rm_watch`, `inotify_init1`, `inotify_init` |  | `/proc/sys/fs/inotify` |
-| `file-locks` | Locks on files, whole or in part |  | `flock` | `F_GETLK`, `F_SETLK`, `F_SETLKW` in `fcntl`: open | `/proc/locks` |
+| `file-locks` | Locks on files, whole or in part |  | `flock` | `F_GETLK`, `F_SETLK`, `F_SETLKW`, `F_OFD_GETLK`, `F_OFD_SETLK`, `F_OFD_SETLKW` in `fcntl`: EINVAL | `/proc/locks` |
 | `file-handles` | Files by a handle instead of a name |  | `name_to_handle_at`, `open_by_handle_at` |  |  |
 | `ptrace` | Looking into another process and steering it, as a debugger does |  | `ptrace`, `process_vm_readv`, `process_vm_writev` | `CLONE_PTRACE` in `clone`: open; `CLONE_PTRACE` in `clone3`: open | `/proc/<pid>/mem` |
 | `seccomp` | Filters for a program's own calls |  | `seccomp` | `PR_SET_SECCOMP` in `prctl`: EINVAL; `PR_GET_SECCOMP` in `prctl`: open | `/proc/sys/kernel/seccomp` |
