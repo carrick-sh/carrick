@@ -6,6 +6,7 @@
 # To try one by hand, set these two variables and CARRICK_PLANTED=crate_name::Name for `cargo test`.
 # `mistakes.sh miri` tries those that show only under Miri, one after the other, and no others.
 # `mistakes.sh list` tries none, and prints a line for each test that has to notice one.
+# `mistakes.sh LANE` tries what a change in that lane can lose, as `core`, `soft` or `files`. That is never a whole run.
 set -eu
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="$PWD/target/planted"

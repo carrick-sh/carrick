@@ -307,6 +307,10 @@ impl Seat {
         self.stack.set(stack);
         has
     }
+    /// It [may run](may_run), or has. As exact as `has_stack`.
+    pub(crate) fn is_started(&self) -> bool {
+        !self.thread.get().is_null()
+    }
     fn thread<A: Arch>(&self) -> NonNull<Thread<Real<A>>> {
         must(
             NonNull::new(self.thread.get().cast_mut().cast()),

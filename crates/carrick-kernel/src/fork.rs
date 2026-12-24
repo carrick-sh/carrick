@@ -7,19 +7,18 @@
 //! | may it be there at all? | [`ForkReady::commit`] asks the personality, which holds its family's lock | as above |
 //! | it is in the container, and will run | the same call, and so in the same hold | this step sees it, or the child is there and hears it too |
 //! | its family knows it | the personality, in the same hold | it finds both |
-use crate::{Cx, Process, Roles, Thread, ThreadId};
+use crate::{Begin, Copied, Cx, Process, Program, Roles, Thread, ThreadId};
 use carrick_arch::Arch;
 use carrick_mem::{NoFork, Ref, Sys, Vacant};
 use carrick_sync::{At, Killed, Spin};
-use carrick_wire::must;
+use carrick_wire::{must, wrong};
 
 /// A whole second process that nobody can see, and all the memory that its commit needs.
 ///
 /// To give it up, drop it, under any lock. No container and no family knows it. But the kernel's own lists have its
 /// process and its thread, as they have every other one. So whoever walks those may find a process that has no thread
-/// yet, and may even end it. Its stack is in the
-/// thread until that is queued, and goes back with it. So does all that its roles hold, in their
-/// [`Pooled::last`](carrick_mem::Pooled::last).
+/// yet, and must not end it. Its stack is in the thread until that is queued, and goes back with it. So does all that
+/// its roles hold, in their [`Pooled::last`](carrick_mem::Pooled::last).
 ///
 /// It doesn't lend its process or its thread. So a family can't know a child that may never run.
 #[must_use = "a child that nobody commits never was"]
@@ -49,7 +48,26 @@ impl<'a, S: Sys> Cx<'a, S> {
         child: Roles<S>,
         change: impl FnOnce(&mut <S::A as Arch>::Regs),
     ) -> Result<ForkReady<'a, S>, NoFork> {
-        todo!("slice 2, F3")
+        let kernel = self.kernel();
+        let copied = Copied::new(&mut self.at, kernel)?;
+        let space = self.space.duplicate(&mut self.at, &self.me)?;
+        let container = self.process().container().clone();
+        let process = Process::new(child.process, space, container, Some(Ok(())));
+        let program = Program {
+            process: Ref::new(&mut self.at, kernel.processes, process)?,
+            role: child.thread,
+        };
+        let mut regs = self.regs().clone();
+        change(&mut regs);
+        let place = Vacant::new(&mut self.at)?;
+        let id = kernel.next_id(&mut self.at);
+        let begin = Begin::Copy(regs, copied);
+        let child = kernel.new_thread(&mut self.at, id, Some(program), begin)?;
+        Ok(ForkReady {
+            parent: self.thread(),
+            child,
+            place,
+        })
     }
 }
 impl<S: Sys> ForkReady<'_, S> {
@@ -81,8 +99,12 @@ impl<S: Sys> ForkReady<'_, S> {
         let program = must(child.program.as_ref(), "a copy of a program is one");
         let process = program.process.clone();
         process.container().census.with(at, |census, at| {
-            census.tell(at, parent);
-            parent.word().alive()?;
+            if !wrong!(JoinsWhileEnding) {
+                census.tell(at, parent)
+            }
+            if !wrong!(CommitsBesideAKill) {
+                parent.word().alive()?
+            }
             census.add(at, place, &child);
             Ok(())
         })?;
