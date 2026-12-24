@@ -129,10 +129,13 @@ fn wait(for_whom: i64) -> Option<(u32, u32)> {
 }
 /// Until this child has ended. It can still be waited for.
 fn has_ended(child: u64) {
+    must(has_ended_says(child));
+}
+fn has_ended_says(child: u64) -> i64 {
     const P_PID: u64 = 1;
     const WEXITED: u64 = 4;
     const WNOWAIT: u64 = 1 << 24;
-    must(call(WAITID, [P_PID, child, 0, WEXITED | WNOWAIT]));
+    call(WAITID, [P_PID, child, 0, WEXITED | WNOWAIT])
 }
 fn close(end: u64) {
     must(call(CLOSE, [end]));
@@ -147,6 +150,16 @@ fn pipe() -> [u64; 2] {
 fn take(from: u64) -> i64 {
     let mut byte = 0u8;
     call(READ, [from, &raw mut byte as u64, 1])
+}
+/// What the children need, process 1 has tried before there are any. If one of them ended for want of it, process 1 would wait for
+/// what that one had to say.
+fn try_a_pipe() {
+    let [from, to] = pipe();
+    if call(WRITE, [to, b".".as_ptr() as u64, 1]) != 1 || take(from) != 1 {
+        exit(92)
+    }
+    close(from);
+    close(to)
 }
 /// Until nobody can write to it any more. Nobody writes.
 fn stays_until_closed(from: u64) {
@@ -319,7 +332,9 @@ fn crowd() -> ! {
         }
     }
     for _ in 0..CROWD {
-        take(ready[0]);
+        if take(ready[0]) != 1 {
+            exit(92)
+        }
     }
     say(
         b"process 1 ends, and so many children go on forking: ",
@@ -329,9 +344,17 @@ fn crowd() -> ! {
 }
 
 extern "C" fn main(stack: *const u64) -> ! {
+    try_a_pipe();
+    // Nobody is there yet: wait(2).
+    if wait(-1).is_some() {
+        exit(91)
+    }
     // SAFETY: the kernel starts a program with a count of its arguments.
     if unsafe { *stack } > 1 {
         crowd()
+    }
+    if has_ended_says(1) != ECHILD {
+        exit(91)
     }
     let heard: usize = (0..ROUNDS).map(round).sum();
     say(

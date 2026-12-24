@@ -304,7 +304,10 @@ fn one_that_lives() {
         while getpgid(0) == 1 {}
         exit(5)
     }
-    say(b"a child that lives to its own group ", setpgid(child, 0));
+    let moved = setpgid(child, 0);
+    say(b"a child that lives to its own group ", moved);
+    // The child would never see it. It goes when this process does.
+    must(moved);
     say(b"wait for its old group ", wait4(0, WNOHANG));
     let mut status = 0u32;
     let wait = call(WAIT4, [minus(child), &raw mut status as u64]);

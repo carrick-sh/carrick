@@ -209,6 +209,36 @@ const COMES: u8 = b'c';
 /// It begins a session.
 const BEGINS: u8 = b's';
 
+const EPERM: i64 = -1;
+const ESRCH: i64 = -3;
+const ECHILD: i64 = -10;
+/// What only the others do later, process 1 has done before there are any. If one of them ended for want of it, everybody else would
+/// wait for that one.
+fn try_what_the_others_need() {
+    let pipe = pipe();
+    pipe.put(b'.');
+    pipe.take();
+    pipe.close();
+    // It leads its session: setsid(2).
+    if call(SETSID, []) != EPERM {
+        exit(1)
+    }
+    // Nobody else is there, or `refuses` listens to our calls. That one is a "clone" child in this group, and never ends. So a wait
+    // for the group would go on where it should find nobody.
+    let first = 2;
+    if !matches!(call(SETPGID, [first, first]), 0 | ESRCH) {
+        exit(1)
+    }
+}
+
+/// Until this one has ended. Maybe process 1 has waited for it already, or nothing is left of it.
+fn waits_for(child: u64) {
+    let said = call(WAIT4, [child, 0, WALL]);
+    if said != child as i64 && said != ECHILD {
+        exit(1)
+    }
+}
+
 /// Up to four processes below process 1, called A to D, each with a letter for what it is:
 ///
 /// - `i` is a child in process 1's group.
@@ -301,7 +331,15 @@ impl Row {
                 self.tells(which, ENDS)
             }
         }
-        while call(WAIT4, [ANYBODY, 0, WALL]) > 0 {}
+        // Each by its number, for whoever has started this program may have left it a "clone" child. `p` comes before `q`, which is
+        // process 1's child only once `p` has ended.
+        self.numbers
+            .into_iter()
+            .take(kinds.len())
+            .for_each(waits_for);
+        if call(WAIT4, [ANYBODY, 0, WNOHANG]) != ECHILD {
+            exit(1)
+        }
         self.orders
             .into_iter()
             .chain([self.answers])
@@ -316,20 +354,27 @@ enum Wait {
     Waitid,
 }
 /// What the child has ended with, or else what the call says.
-fn waits(wait: Wait) -> i64 {
+///
+/// It makes no other call before that one: `until` can't tell which one process 1 sleeps in.
+fn waits(wait: Wait, group: u64) -> i64 {
     let mut news = [0u32; 32];
     let at = news.as_mut_ptr() as u64;
     let (said, how) = match wait {
         Wait::Wait4(options) => (call(WAIT4, [OWN_GROUP, at, options]), news[0] >> 8),
-        Wait::Waitid => {
-            let group = must(call(GETPGID, []));
-            (call(WAITID, [PGID, group, at, WEXITED]), news[6])
-        }
+        Wait::Waitid => (call(WAITID, [PGID, group, at, WEXITED]), news[6]),
     };
     if how > 0 && said >= 0 {
         how.into()
     } else {
         said
+    }
+}
+
+fn says(words: &[u8], heard: i64) {
+    say(words, heard);
+    if heard < 0 && heard != ECHILD {
+        // It hasn't waited, so the others aren't where it takes them to be.
+        exit(1)
     }
 }
 
@@ -348,7 +393,9 @@ fn asleep(words: &[u8], kinds: &[u8], script: &[u8], wait: Wait, ignored: bool) 
     }
     must(call(SETPGID, [teller, teller]));
     news.put(b'.');
-    say(words, waits(wait));
+    says(words, waits(wait, row.group));
+    // From here on process 1 says what to do, so the teller has to be done.
+    waits_for(teller);
     row.is_over(kinds, script);
     news.close()
 }
@@ -356,11 +403,12 @@ fn asleep(words: &[u8], kinds: &[u8], script: &[u8], wait: Wait, ignored: bool) 
 fn awake(words: &[u8], kinds: &[u8], script: &[u8], wait: Wait) {
     let row = Row::new(kinds, false);
     row.plays(script);
-    say(words, waits(wait));
+    says(words, waits(wait, row.group));
     row.is_over(kinds, script)
 }
 
 extern "C" fn main(stack: *const u64) -> ! {
+    try_what_the_others_need();
     // SAFETY: how many arguments there are is the first word on the stack: execve(2).
     let arguments = unsafe { *stack };
     if arguments > 1 {
