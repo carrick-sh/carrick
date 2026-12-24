@@ -230,12 +230,54 @@ const SLICE_3: Early = Early {
 };
 const SLICE_4: Early = Early {
     slice: 4,
-    programs: &[linux("rt_sigprocmask"), linux("wait4")],
+    programs: &[
+        linux("getrusage"),
+        linux("rt_sigprocmask"),
+        linux("sched_getaffinity"),
+        linux("wait4"),
+    ],
     cases: &[
+        Case::plain("getrusage"),
+        Case {
+            name: "getrusage-children",
+            args: &["children"],
+            ..Case::plain("getrusage")
+        },
+        Case {
+            name: "getrusage-exec",
+            args: &["exec"],
+            ..Case::plain("getrusage")
+        },
+        Case {
+            name: "getrusage-threads",
+            args: &["threads"],
+            ..Case::plain("getrusage")
+        },
+        Case {
+            name: "getrusage-times",
+            args: &["times"],
+            ..Case::plain("getrusage")
+        },
         Case {
             name: "rt_sigprocmask-threads",
             args: &["threads"],
             ..Case::plain("rt_sigprocmask")
+        },
+        Case::plain("sched_getaffinity"),
+        Case {
+            name: "sched_getaffinity-exec",
+            args: &["exec"],
+            ..Case::plain("sched_getaffinity")
+        },
+        Case {
+            name: "sched_getaffinity-others",
+            args: &["others"],
+            ..Case::plain("sched_getaffinity")
+        },
+        Case {
+            name: "sched_getaffinity-threads",
+            args: &["threads"],
+            ..Case::plain("sched_getaffinity")
         },
         // Together with `getrusage`.
         Case {
