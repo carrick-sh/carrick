@@ -543,14 +543,16 @@ impl GuestBuf {
     }
     /// One behind the other from the start, and how many bytes that were. `None` if they don't fit.
     pub fn fill(&self, parts: [&[u8]; 2]) -> Option<u64> {
-        let all = self.all();
-        let mut end = 0usize;
-        for part in parts {
-            all.part(end, part.len())?.copy_from(part);
-            end = end.checked_add(part.len())?;
+        let len = parts[0].len().checked_add(parts[1].len())?;
+        let place = self.all().part(0, len)?;
+        if wrong!(FillTellsNobody) {
+            place.part(0, parts[0].len())?.copy_from(parts[0]);
+            place
+                .part(parts[0].len(), parts[1].len())?
+                .copy_from(parts[1]);
+            return Some(len as u64);
         }
-        self.ram.wrote(self.span.at, end as u64);
-        Some(end as u64)
+        self.ram.write(self.span.at, &parts).ok()
     }
 }
 
@@ -808,5 +810,36 @@ mod tests {
             assert_eq!(next(), Some(slot));
             ask();
         })
+    }
+
+    /// The kernel may have had code there. A soft CPU has to hear of all of it, or of nothing if nothing was written.
+    #[test]
+    fn whoever_listens_hears_what_is_filled() {
+        let wire = wire();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let (told, ram) = (heard.clone(), Arc::downgrade(&wire.ram));
+        wire.ram.listen(move |at, len| {
+            let mut bytes = vec![0; len as usize];
+            let ram = ram.upgrade().unwrap();
+            ram.bytes(at, len).unwrap().copy_to(&mut bytes);
+            lock(&told).push((at, bytes));
+        });
+        let len = 3 * 4096;
+        let at = Gpa(wire.ram.base().0 + wire.ram.len() - u64::from(len));
+        let there = wire.bytes(Span { at, len }).unwrap();
+        let both = [vec![1; 5000], vec![2; 5001]];
+        assert_eq!(there.fill([&both[0], &both[1]]), Some(10_001));
+        let all = both.concat();
+        let news = std::mem::take(&mut *lock(&heard));
+        assert_eq!(news.len(), 1, "it is filled, and nobody hears of it");
+        assert!(news == [(at, all.clone())], "it isn't there yet");
+
+        // The first part would fit by itself.
+        let (first, second) = (vec![3; 5000], vec![4; len as usize - 4999]);
+        assert_eq!(there.fill([&first, &second]), None);
+        let mut now = Vec::new();
+        there.copy_to(&mut now).unwrap();
+        assert!(now.starts_with(&all), "half of it is there");
+        assert_eq!(lock(&heard).len(), 0, "nothing was written");
     }
 }
