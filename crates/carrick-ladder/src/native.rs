@@ -452,6 +452,10 @@ fn put(root: &Path, path: &str, spec: &Spec, arch: TargetArch) -> io::Result<()>
     write(root, path, true, &programs::committed_bytes(spec, arch)?)
 }
 /// Everybody may read it, and run it if it `runs`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "it goes into an image, and nobody runs it from here"
+)]
 fn write(root: &Path, path: &str, runs: bool, bytes: &[u8]) -> io::Result<()> {
     let path = root.join(path);
     fs::write(&path, bytes)?;

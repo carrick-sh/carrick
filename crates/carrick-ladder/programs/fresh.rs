@@ -135,7 +135,7 @@ fn clean_others(found: &Others) -> bool {
 fn call(n: u64, [first, second, third]: [u64; 3]) -> i64 {
     let answer;
     #[cfg(target_arch = "x86_64")]
-    // SAFETY: none of these calls changes this program's memory.
+    // SAFETY: only one of these calls changes this program's memory, and its caller gives it a place.
     unsafe {
         asm!("syscall", inlateout("rax") n => answer, in("rdi") first, in("rsi") second, in("rdx") third,
             lateout("rcx") _, lateout("r11") _)
@@ -151,8 +151,44 @@ fn exit(code: u64) -> ! {
     call(EXIT_GROUP, [code, 0, 0]);
     loop {}
 }
+/// The thread pointer of x86-64 and its twin: arch_prctl(2). On arm64 `_start` has read the only one.
+#[cfg(target_arch = "x86_64")]
+mod bases {
+    use super::{call, exit};
+    const ARCH_PRCTL: u64 = 158;
+    const SET_GS: u64 = 0x1001;
+    const SET_FS: u64 = 0x1002;
+    const GET_FS: u64 = 0x1003;
+    const GET_GS: u64 = 0x1004;
+    pub fn are_clear() -> bool {
+        [GET_FS, GET_GS].iter().all(|get| {
+            let mut base = 1u64;
+            let at = &raw mut base;
+            if call(ARCH_PRCTL, [*get, at as u64, 0]) != 0 {
+                exit(5)
+            }
+            // SAFETY: it's ours. The kernel has just written there.
+            unsafe { at.read_volatile() == 0 }
+        })
+    }
+    pub fn fill() {
+        for (set, to) in [(SET_FS, 0x1234_5000), (SET_GS, 0x6789_a000)] {
+            if call(ARCH_PRCTL, [set, to, 0]) != 0 {
+                exit(6)
+            }
+        }
+    }
+}
+#[cfg(target_arch = "aarch64")]
+mod bases {
+    pub fn are_clear() -> bool {
+        true
+    }
+    pub fn fill() {}
+}
 /// It becomes this program again, from the start. All registers and flags that the call doesn't need are full of ones.
 fn again(args: *const u64, env: *const u64) -> ! {
+    bases::fill();
     let path = c"/fresh".as_ptr();
     #[cfg(target_arch = "x86_64")]
     // SAFETY: nothing comes back from it.
@@ -423,7 +459,8 @@ extern "C" fn main(general: &General, others: &Others) -> ! {
         stack as usize % 16 == 0,
     );
     tell("all general registers are 0", clean_general(general));
-    tell("everything else is as at a start", clean_others(others));
+    let others = clean_others(others) && bases::are_clear();
+    tell("everything else is as at a start", others);
     const F_DUPFD: u64 = 0;
     const F_GETFD: u64 = 1;
     const F_DUPFD_CLOEXEC: u64 = 1030;
