@@ -17,4 +17,17 @@ carrick_wire::mistakes! {
     MemoryOutOfReach => ["carrick-machine ram_and_images_stay_within_reach" says "up to 0x1000000000000"];
     /// Its images may lie where the kernel can't reach them.
     ImagesOutOfReach => ["carrick-machine ram_and_images_stay_within_reach" says "room up to 0x1000000000000"];
+    /// The host writes over code, and no soft CPU hears of it.
+    WroteTellsNobody => [
+        "carrick-machine a_write_is_heard" says "a write isn't heard as it was made",
+        "carrick-machine wrote_returns_once_nobody_runs_the_old_code" says "nobody told a CPU at",
+        "carrick-machine a_cpu_never_runs_what_was_replaced" says "not each was heard"];
+    /// A kernel is loaded where a soft CPU ran something else before, and it doesn't hear of that.
+    LoaderTellsNobody => ["carrick-machine the_loader_tells_of_all_that_it_writes"
+        says "the loader doesn't tell what it writes"];
+    /// Somebody listens already. A second one comes, is told that all is well, and never hears anything.
+    ASecondOneHearsNothing => ["carrick-machine only_one_may_listen"
+        says "a second one isn't told that nobody calls it"];
+    /// A soft CPU finds only what lies in the first image.
+    OnlyTheFirstImage => ["carrick-machine a_soft_cpu_looks_into_the_images" says "in the second image"];
 }

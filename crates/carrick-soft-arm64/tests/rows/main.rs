@@ -395,6 +395,25 @@ fn a_space_flush_is_for_a_programs_code() {
     let answers = Machine::new().a_program_calls_its_own();
     assert_eq!(answers, [1, 2], "it called a page that was gone");
 }
+/// Its data has two places where a CPU remembers it: its translations, and the pages that translated code uses by itself. This is
+/// what keeps one program's pages from the next.
+#[test]
+fn a_space_flush_is_for_a_programs_data() {
+    let _one = one();
+    let answers = Machine::new().a_program_reads_its_own();
+    assert_eq!(answers, [[1, 2]; 2], "it used a page that was gone");
+}
+/// The one that it waits for may have no core, if there are more CPUs than those.
+#[test]
+fn whoever_waits_gives_its_core_away() {
+    let _one = one();
+    let times = Machine::new().gives_way(10_000);
+    // The first few turns are before their block is translated.
+    assert!(
+        (9..=10).contains(&times),
+        "it gave its core away {times} times in 10,000 turns"
+    );
+}
 /// A flush of one page names a space. If the page is global, all of them have it, and so it goes from all of them.
 #[test]
 fn a_global_page_goes_from_every_space() {
