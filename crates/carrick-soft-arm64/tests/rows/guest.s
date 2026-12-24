@@ -783,6 +783,24 @@ kernel_calls:
 program_calls:
         blr     x3
         svc     #0
+// A program reads from the window's page and writes to it, three times. The CPU has to look for it once, and then its code
+// does so by itself. Then it calls the kernel, and does the same again.
+        .globl  program_reads
+program_reads:
+        .rept   3
+        ldr     x15, [x3]
+        str     x15, [x3, #8]
+        b       . + 4
+        .endr
+        svc     #0
+        b       program_reads
+// X0 turns of a loop that waits for somebody.
+        .globl  wait_loop
+wait_loop:
+        isb
+        sub     x0, x0, #1
+        cbnz    x0, wait_loop
+        hvc     #2
 // A load that is fine, and gets the page. Then one that isn't aligned if x11 is odd.
         .globl  odd_look
 odd_look:
@@ -834,7 +852,10 @@ fault_vectors:
         .skip   0x1fc
         hvc     #3
         .skip   0x3fc
-// In the only page that EL1 may run when all the others are a program's: a flush of the space, and one of the page in x10.
+// Another table of vectors, which only has an entry for a program's call. The page is the only one that EL1 may run when all the
+// others are a program's, so these are here too: a flush of the space, and one of the page in x10.
+        .globl  next_page_vectors
+next_page_vectors:
         .globl  flush_the_space
 flush_the_space:
         tlbi    aside1, xzr
@@ -847,6 +868,19 @@ flush_the_page:
         dsb     nsh
         isb
         hvc     #2
+// At the program's first call, which has X14 = 0, the kernel puts X11 into the table at X12 and flushes the space. X13 is what
+// the program had read.
+        .balign 1024
+        cbnz    x14, 1f
+        mov     x14, #1
+        mov     x13, x15
+        str     x11, [x12]
+        dsb     ishst
+        tlbi    aside1, xzr
+        dsb     nsh
+        isb
+        eret
+1:      hvc     #2
         .balign 4096
         .globl  guest_end
 guest_end:

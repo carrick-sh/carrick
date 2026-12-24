@@ -749,7 +749,10 @@ pub mod frame {
     /// Where the count of changes to code is, or 0, and what it was before the CPU looked for this block.
     pub const CODE_EPOCH: u32 = 0x200;
     pub const CODE_SEEN: u32 = 0x208;
-    pub const SLOTS: usize = 66;
+    /// How many `ISB`s have run since the CPU last gave its core away.
+    pub const SPINS: u32 = 0x210;
+    /// One more than are used, because the vectors behind them need a multiple of 16 bytes.
+    pub const SLOTS: usize = 68;
 
     /// How many places a table of links has, as a power of two. Each block has the number in its code, so a CPU never
     /// changes it.
@@ -865,6 +868,7 @@ impl BlockFrame {
         self.slots[slot(frame::STACKS) + 1] = cpu.sp_el1.0;
         self.slots[slot(frame::DAIF)] = cpu.pstate.daif.0.into();
         self.slots[slot(frame::HOST_CLOCK)] = cpu.counter.is_the_hosts().into();
+        self.slots[slot(frame::SPINS)] = cpu.spins;
         self.slots[slot(frame::GUEST_SP)] = cpu.sp().0;
         self.slots[slot(frame::NZCV)] = u64::from(cpu.pstate.nzcv & 15) << 28;
     }
@@ -903,6 +907,7 @@ impl BlockFrame {
             cpu.sp_el1 = StackPointer(self.slots[slot(frame::STACKS) + 1]);
             cpu.pstate.daif = InterruptMasks((self.slots[slot(frame::DAIF)] & 15) as u8);
         }
+        cpu.spins = self.slots[slot(frame::SPINS)];
         cpu.set_sp(StackPointer(self.slots[slot(frame::GUEST_SP)]));
         cpu.pstate.nzcv = ((self.slots[slot(frame::NZCV)] >> 28) & 15) as u8;
     }
@@ -1429,7 +1434,7 @@ impl Emitter {
     }
 
     fn synchronize(&mut self, i: &GuestInstruction) {
-        use encode::{DMB_ISHLD, ISB, b, cbz, eor, ldp, ldr, stp};
+        use encode::{DMB_ISHLD, ISB, add_imm, b, cbz, eor, ldp, ldr, stp, str};
         let words = &mut self.words;
         // What the guest loaded before, such as a flag that says "the code is new", comes before the look at the count.
         words.extend([
@@ -1445,7 +1450,15 @@ impl Emitter {
             eor(16, 16, 17),
         ]);
         let changed = words.len();
-        words.extend([0, ldp(16, 17, SP, frame::SCRATCH as i32), ISB]);
+        words.extend([
+            0,
+            // Whoever waits for another CPU in a loop runs one each time (see `PATIENCE`).
+            ldr(16, SP, frame::SPINS),
+            add_imm(16, 16, 1),
+            str(16, SP, frame::SPINS),
+            ldp(16, 17, SP, frame::SCRATCH as i32),
+            ISB,
+        ]);
         let done = words.len();
         words.push(0);
         words[unknown] = cbz(16, false, words.len() - unknown);

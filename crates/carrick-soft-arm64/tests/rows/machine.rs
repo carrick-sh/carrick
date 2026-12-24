@@ -305,8 +305,8 @@ impl Machine {
     /// A program calls the window's code, the kernel gives that page its other frame and flushes the space, and the program
     /// calls again. The answers.
     pub fn a_program_calls_its_own(&self) -> [u64; 2] {
-        self.give_pages_to_programs();
         self.two_answers();
+        self.give_pages_to_programs();
         let mut cpu = self.cpu(at!(program_calls));
         cpu.state.el1.vbar = VirtualAddress(at!(fault_vectors));
         let mut answers = FRAMES.map(|_| 0);
@@ -317,6 +317,29 @@ impl Machine {
             *answer = value(&cpu.state, 15);
         }
         answers
+    }
+    /// What a program reads in a page of its own, before and after the kernel gives that page another frame, and what each
+    /// frame then has from the program. The CPU never stops between them, because it may forget everything when it does.
+    pub fn a_program_reads_its_own(&self) -> [[u64; 2]; 2] {
+        for (number, frame) in (1..).zip(FRAMES) {
+            self.put(frame, number);
+        }
+        self.give_pages_to_programs();
+        let [first, second] = FRAMES.map(|frame| leaf(frame) | FOR_PROGRAMS | NOT_GLOBAL);
+        let entry = entry_of(WINDOW);
+        self.put(entry, first);
+        // The kernel writes there, and may not touch a program's page.
+        let table = entry & !(PAGE - 1);
+        self.put(entry_of(table), leaf(table));
+        let mut cpu = self.cpu(at!(program_reads));
+        cpu.state.el1.vbar = VirtualAddress(at!(next_page_vectors));
+        for (number, with) in [(11, second), (12, entry), (14, 0)] {
+            cpu.state
+                .write_operand(register(number), RegisterValue(with));
+        }
+        go(&mut cpu, at!(program_reads), ExceptionLevel::El0);
+        let read = [13, 15].map(|number| value(&cpu.state, number));
+        [read, FRAMES.map(|frame| self.get(frame + 8))]
     }
     /// The kernel calls the window's global code in two spaces, gives that page its other frame, and flushes it in the second
     /// one. What do both of them hear before and after?
@@ -356,6 +379,13 @@ impl Machine {
         (cpu.state).write_operand(register(0), RegisterValue(flushes));
         assert!(matches!(cpu.run(PART).1, Stop::Event { .. }));
         cpu.work.dispatches
+    }
+    /// How often a CPU gives its core away in so many turns of a loop that waits.
+    pub fn gives_way(&self, turns: u64) -> u64 {
+        let mut cpu = self.cpu(at!(wait_loop));
+        (cpu.state).write_operand(register(0), RegisterValue(turns));
+        assert!(matches!(cpu.run(2 * turns).1, Stop::Event { .. }));
+        cpu.work.gave_way
     }
     /// How often a CPU walks the tables while it flushes another page so many times.
     pub fn walks_beside_flushes(&self, flushes: u64) -> u64 {
@@ -463,6 +493,7 @@ fn run_cpu(cpu: &mut Cpu, place: &[AtomicU64; 2]) -> Result<Said, String> {
             other @ (Stop::Reschedule
             | Stop::SgiSent
             | Stop::GoOut
+            | Stop::GiveWay
             | Stop::Fetch(_)
             | Stop::Tables(_)
             | Stop::Event { .. }

@@ -95,13 +95,49 @@ impl GuestRam {
         // its bytes.
         Ok(unsafe { Racy::new(self.host.add(skip), len) })
     }
-    /// `listener` hears of every write of the host from now on. A soft CPU keeps translations of the guest's code, so
-    /// it has to know. Only one can listen.
+    /// `listener` hears from now on where the host has written: on the thread that wrote, once the bytes are there. A
+    /// soft CPU keeps translations of the guest's code, so it has to know. On hardware nobody listens. It doesn't hear
+    /// of the slot table and the rings, because no code is ever there.
+    ///
+    /// - Call it before anybody writes, or it misses something.
+    /// - Once the listener is back, a guest that does what its architecture asks for new code runs the new bytes. x86-64
+    ///   asks for nothing. So there no CPU finds an old translation any more, and each that was running one has left it.
+    ///   arm64 asks for `IC IVAU`, `DSB` and `ISB`, and until then a CPU may go on with old instructions, as a real one
+    ///   may. Our kernel does that for each page before a program may run it. So the listener has to know which pages have
+    ///   code, and for x86-64 what each CPU does. [`write`](GuestRam::write) returns then, and whoever waits for the
+    ///   bytes goes on.
+    /// - A CPU that rings the doorbell counts as out until [`Bell::ring`](crate::Bell::ring) is back. That runs on the
+    ///   CPU's own thread, so whoever waits for this CPU there waits for ever.
+    /// - Two may write at once, and then it runs on both threads.
+    /// - It must not own this RAM. The RAM owns it, so neither would ever be freed.
+    ///
+    /// # Panics
+    /// Panics if somebody listens already.
     pub fn listen(&self, listener: impl Fn(Gpa, u64) + Send + Sync + 'static) {
         let first = self.listener.set(Box::new(listener)).is_ok();
+        let first = first || wrong!(ASecondOneHearsNothing);
         assert!(first, "somebody listens to this RAM already");
     }
-    /// Call it after every write, for [`GuestRam::listen`].
+    /// Puts these bytes there, one part behind the other, and does what [`wrote`](GuestRam::wrote) does. Says how many
+    /// they were. If there isn't room for all of them, it writes none.
+    pub fn write(&self, at: Gpa, parts: &[&[u8]]) -> Result<u64, OutsideRam> {
+        let mut parts_len = parts.iter().map(|part| part.len());
+        let len = parts_len.try_fold(0usize, |sum, len| sum.checked_add(len));
+        let len = len.ok_or(OutsideRam)?;
+        let place = self.bytes(at, len as u64)?;
+        let mut end = 0usize;
+        for part in parts {
+            let there = place.part(end, part.len()).ok_or(OutsideRam)?;
+            there.copy_from(part);
+            end = end.checked_add(part.len()).ok_or(OutsideRam)?;
+        }
+        self.wrote(at, len as u64);
+        Ok(len as u64)
+    }
+    /// For bytes that came in without [`write`](GuestRam::write). Call it before you tell anybody of them. When it
+    /// returns, a soft CPU counts what was there before as old: see [`listen`](GuestRam::listen).
+    ///
+    /// Hold no lock that a CPU's thread may want, here or at `write`. The listener waits for the CPUs.
     pub fn wrote(&self, at: Gpa, len: u64) {
         debug_assert!(
             self.bytes(at, len).is_ok(),
@@ -109,7 +145,9 @@ impl GuestRam {
             self.base,
             self.len
         );
-        if let Some(listener) = self.listener.get() {
+        if let Some(listener) = self.listener.get()
+            && !wrong!(WroteTellsNobody)
+        {
             listener(at, len);
         }
     }
@@ -327,7 +365,12 @@ impl Images {
     pub fn bytes(&self, at: Gpa, len: u64) -> Option<&[u8]> {
         let mapped = (self.mapped.read()).expect("a hypervisor call doesn't panic");
         let mut skip = at.0.checked_sub(self.base.0)?;
-        for image in mapped.iter() {
+        let first = if wrong!(OnlyTheFirstImage) {
+            1
+        } else {
+            mapped.len()
+        };
+        for image in mapped.iter().take(first) {
             let size = image.len as u64;
             if skip < size {
                 let len = usize::try_from(len).ok()?;

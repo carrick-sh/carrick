@@ -106,6 +106,10 @@ impl Cpu {
             memory.pay();
             match report.stop {
                 Stop::GoOut => {}
+                Stop::GiveWay => {
+                    work.gave_way += 1;
+                    std::thread::yield_now()
+                }
                 Stop::Event {
                     event: Event::NotAlone,
                     ..
