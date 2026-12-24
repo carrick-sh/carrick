@@ -256,8 +256,6 @@ extern "C" fn main(_: *const u64) -> ! {
     refused();
     telling(b"a child that tells nobody ", 0);
     telling(b"a child that tells it with SIGTERM's number ", 15);
-    telling(b"a child that tells it with 65 ", 65);
-    telling(b"a child that tells it with 255 ", 255);
     numbers();
     exit(0)
 }

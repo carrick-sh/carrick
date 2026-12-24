@@ -551,6 +551,11 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("wait4")
     },
     Case {
+        name: "wait4-clones-usr1",
+        args: &["clones-usr1"],
+        ..Case::plain("wait4")
+    },
+    Case {
         name: "wait4-groups",
         args: &["groups"],
         ..Case::plain("wait4")
@@ -561,13 +566,13 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("wait4")
     },
     Case {
-        name: "wait4-options",
-        args: &["options"],
+        name: "wait4-last-signals",
+        args: &["last-signals"],
         ..Case::plain("wait4")
     },
     Case {
-        name: "wait4-usage",
-        args: &["usage"],
+        name: "wait4-options",
+        args: &["options"],
         ..Case::plain("wait4")
     },
     // From here on the old carrick's.
