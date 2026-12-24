@@ -20,7 +20,11 @@ carrick_wire::mistakes! {
         "carrick-ladder a_promise_is_for_one_mapping" says "how a program that asks for much memory ended"];
     /// A mapping that nobody has written to counts for ever, and a program that has closed it can't fork.
     APromiseStays => ["carrick-ladder a_promise_is_for_one_mapping"
-        says "how a program that asks for much memory ended"];
+        says "how a program that asks for much memory ended",
+        "carrick-ladder promises_are_kept_as_a_list_says" says "one of these has another answer"];
+    /// A new mapping needs all its memory at once, also where the one before it had some.
+    WhatGoesIsPromisedToo => ["carrick-ladder promises_are_kept_as_a_list_says"
+        says "one of these has another answer"];
     /// A child gets a copy of a mapping that is longer than all memory.
     AForkPromisesNothing => ["carrick-ladder a_promise_is_for_one_mapping"
         says "how a program that asks for much memory ended"];

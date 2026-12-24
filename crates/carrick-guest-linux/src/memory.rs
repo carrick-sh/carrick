@@ -310,7 +310,8 @@ where
             Promise::NotYet
         };
         if rights.is_some_and(|rights| rights.write) {
-            promise = promise.opens::<S>(pages).ok_or(Errno::ENOMEM)?
+            let more = not_yet_promised(all, at, who, range);
+            promise = promise.opens::<S>(more).ok_or(Errno::ENOMEM)?
         }
         let new = NewMapping {
             rights,
@@ -320,6 +321,28 @@ where
         all.map(at, who, range, new).map_err(refused)?;
         Ok(range.start)
     })
+}
+/// How much more there has to be for a new mapping here. What it takes the place of has been promised already *(asked on Linux
+/// 6.12)*. Nobody needs to know unless all of it is too much.
+fn not_yet_promised<S: Sys>(
+    all: &Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    me: &Current<'_, S>,
+    range: VaRange,
+) -> Pages {
+    let mut more = range.pages;
+    if !is_too_much::<S>(more) || wrong!(WhatGoesIsPromisedToo) {
+        return more;
+    }
+    all.find(at, me, |part| {
+        if Kept::of(part).promise == Promise::Given && part.range.meets(range) {
+            let start = part.range.start.max(range.start);
+            let had = VaRange::up_to(start, part.range.end().min(range.end()));
+            more.0 = more.0.saturating_sub(had.pages.0)
+        }
+        false
+    });
+    more
 }
 /// setrlimit(2), `RLIMIT_MEMLOCK`: how much a program without privileges may lock. Here each call is looked at by itself.
 fn may_lock(pages: Pages, most: Limit) -> Result<(), Errno> {
