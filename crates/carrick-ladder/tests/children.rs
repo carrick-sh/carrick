@@ -201,6 +201,34 @@ fn programs_that_only_need_children() {
         }
     })
 }
+/// `orphans`: two parents end at the same moment, each with eighty children, and process 1 hears of all of them, 60 times.
+///
+/// A parent leaves process 1 at most 16 children in one hold of the family's lock, so it needs five or more. **The two meet if the
+/// other one comes in between,** and `TwoLeaveAtOnce` is noticed only then. In 60 runs with 60 rounds each it was noticed 60 times on 2
+/// CPUs, 60 times on 3, and 59 times on 4 (KVM, x86-64). So all three are here.
+#[test]
+fn two_parents_end_at_the_same_moment() {
+    alone(|| {
+        for cpus in 1..=4 {
+            as_on_linux(cpus, case("orphans"));
+        }
+    })
+}
+/// Process 1 ends, and everybody else has to go: children that fork without a pause, one that computes, one that sleeps in a `read`,
+/// and one that waits for a child of its own. The run ends with process 1's code.
+///
+/// Whoever computes in `init` keeps its CPU for ever, because there are no time slices before slice 4. So that one needs two.
+#[test]
+fn a_run_ends_with_its_first_process() {
+    alone(|| {
+        for cpus in [1, 2, 4] {
+            as_on_linux(cpus, case("orphans-crowd"));
+        }
+        for cpus in [2, 4] {
+            as_on_linux(cpus, case("init"));
+        }
+    })
+}
 /// Process groups and sessions, with every error of `setpgid` and `setsid`: 88 lines, each with an answer.
 #[test]
 fn groups_and_sessions_as_on_linux() {

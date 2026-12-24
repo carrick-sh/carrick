@@ -39,12 +39,14 @@ carrick_wire::mistakes! {
         says "what its parent hears"];
     /// Two processes end at one moment, and the second begins to leave its children to process 1 before the first is done.
     TwoLeaveAtOnce => [
+        "carrick-ladder two_parents_end_at_the_same_moment" says "two children have one turn",
         "carrick-guest-linux family::tests::leaving_is_one_step" says "two children have one turn",
         "carrick-kernel model::exits::many::a_wait_beside_two_parents" says "two children have one turn",
         "carrick-kernel model::exits::one::a_wait_beside_two_parents" says "two children have one turn"];
     /// A process leaves while nobody would wait for its dead children, because process 1 has gone or is just going. They keep their
     /// numbers for ever.
     TheDeadStayBehind => [
+        "carrick-ladder a_run_ends_with_its_first_process" says "a number is still taken",
         "carrick-kernel model::exits::many::process_1_ends_beside_a_parent"
             says "a number is still taken",
         "carrick-kernel model::exits::one::process_1_ends_beside_a_parent"
@@ -59,8 +61,9 @@ carrick_wire::mistakes! {
             says "a fork before the parent's end, and a wait gets [2, 3, 4]"];
     /// While any parent leaves process 1 its children, no wait of that one finds anybody. If one parent ends after the other, it never
     /// gets its own child (#4722).
-    WaitsStandStillMeanwhile => ["carrick-guest-linux family::tests::leaving_is_one_step"
-        says "what process 1 sees"];
+    WaitsStandStillMeanwhile => [
+        "carrick-guest-linux family::tests::leaving_is_one_step" says "what process 1 sees",
+        "carrick-ladder two_parents_end_at_the_same_moment" says "nobody is there"];
     /// A parent has waited for its child, and nobody gets the child's number again.
     NumberStaysTaken => [
         "carrick-ladder the_first_child" says "a number is still taken",
