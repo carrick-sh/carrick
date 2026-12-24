@@ -234,6 +234,11 @@ impl Stumbles {
         let counts = self.machine.counts();
         counts[Count::Call as usize] + counts[Count::Fault as usize]
     }
+    /// All that this kernel has ever taken: how many frames, pieces of the heap and stacks.
+    fn taken(&self) -> u64 {
+        let counts = self.machine.counts();
+        HAS.map(|(_, out, _)| counts[out as usize]).iter().sum()
+    }
     fn unused(&self) -> u64 {
         self.machine.counts()[Count::FrameUnused as usize]
     }
@@ -975,6 +980,47 @@ fn side_by_side<T: Sync, R: Send>(all: &[T], each: impl Fn(usize, &T) -> R + Syn
 )]
 fn memory_may_run_out_anywhere() {
     everywhere(Stumble::NoMemory)
+}
+/// Whatever the kernel takes, it has asked for at some place. Otherwise the test above would never try what happens without it.
+///
+/// A launch has buffers of several pages, and each of them is one place. So this compares twice as many rounds with so many, and
+/// what every launch takes isn't in it.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn whatever_is_taken_has_a_place() {
+    carrick_bare::alone(LIMIT, || {
+        let mut test = Stumbles::new(1);
+        let costs = slice_2(host()).filter(|case| case.program == "costs");
+        for case in costs {
+            let [what, rounds, pages @ ..] = case.args else {
+                panic!("`costs` wants to know what, and how often")
+            };
+            let rounds: u64 = rounds.parse().expect("a number");
+            let [some, twice] = [rounds, 2 * rounds].map(|rounds| {
+                let rounds = rounds.to_string();
+                let args: Vec<_> = [*what, &rounds]
+                    .into_iter()
+                    .chain(pages.iter().copied())
+                    .collect();
+                let program = Program {
+                    launch: launch(case.spec(), &args),
+                    ..Program::new(case)
+                };
+                let before = test.taken();
+                let its = test.looks_at(&program, Stumble::NoMemory, 0);
+                [its.expect("it is as on Linux").all, test.taken() - before]
+            });
+            let [places, taken] = [0, 1].map(|n| twice[n] - some[n]);
+            println!("{rounds} rounds more of {what}: {places} places, and {taken} things");
+            assert_eq!(
+                places, taken,
+                "{what}: something was taken, and nobody had asked"
+            );
+        }
+    })
 }
 /// Each time a thread queues for what is there, and goes on only once others have run. No program can tell.
 #[test]

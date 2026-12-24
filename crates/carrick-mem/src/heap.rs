@@ -90,7 +90,9 @@ impl<S: Sys> Heap<S> {
         from: &Frames<S>,
         size: Size,
     ) -> Result<Piece<S>, NoMemory> {
-        may_run_out::<S>()?;
+        if !wrong!(APieceComesUnasked) {
+            may_run_out::<S>()?
+        }
         let spare = self.spare(size).with(at, |spare, _| {
             let piece = spare.pieces.pop()?;
             spare.out += 1;
