@@ -785,3 +785,17 @@ pub fn poll(descriptor: u64) -> i64 {
 pub const SIGNALFD4: u64 = number(289, 74);
 pub const O_NONBLOCK: u64 = 0x800;
 pub const O_CLOEXEC: u64 = 0x8_0000;
+
+/// For a call that arm64 doesn't have. Whoever is on x86-64 goes on.
+pub fn only_on_x86() {
+    if !cfg!(target_arch = "x86_64") {
+        title(b"this CPU's Linux has no such call");
+        exit(0)
+    }
+}
+impl Writer {
+    /// For a call that is asked about the end of a pipe.
+    pub fn descriptor(&self) -> u64 {
+        self.0
+    }
+}
