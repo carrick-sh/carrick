@@ -443,6 +443,11 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::ExitGroup
         | Call::Getpid
         | Call::Getppid
+        | Call::Setpgid
+        | Call::Getpgid
+        | Call::Getpgrp
+        | Call::Setsid
+        | Call::Getsid
         | Call::Gettid
         | Call::SchedYield
         | Call::Read
@@ -481,9 +486,10 @@ const fn faults(signal: u32) -> End {
 }
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others exit with 1. If
 /// one has a library, nobody can say how it ends, because the library makes calls of its own.
-const AFTER: [(&str, &[End]); 13] = [
+const AFTER: [(&str, &[End]); 14] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
+    ("groups", &[exits(0), exits(1)]),
     ("maps", &[exits(0), exits(1)]),
     ("null", &[exits(0)]),
     ("pages", &[exits(0), exits(1)]),

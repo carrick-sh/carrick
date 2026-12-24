@@ -53,8 +53,8 @@ pub use mapping::{
 };
 pub use payload::Payload;
 pub use pid::{
-    ChildStack, ChildTid, CloneFlags, Group, ParentTid, Pid, Tid, WaitKind, WaitOptions, WaitsFor,
-    Whom,
+    ChildStack, ChildTid, CloneFlags, Group, ParentTid, Pid, Sees, Session, Tid, ToGroup, WaitKind,
+    WaitOptions, WaitidOptions, WaitsFor, Whom,
 };
 pub use program::{BadProgram, MOST_SEGMENTS, Part, Program};
 pub use records::*;

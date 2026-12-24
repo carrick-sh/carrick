@@ -60,4 +60,54 @@ carrick_wire::mistakes! {
     /// again.
     KilledForkKeepsTheNumber => ["carrick-ladder a_kill_beside_a_fork"
         says "a number is still taken"];
+    /// `kill` says ESRCH for a process that has ended and that nobody has waited for. Linux still finds it.
+    WhoeverIsOverIsNobody => ["carrick-guest-linux family::tests::whom_a_call_means" says "one by its number"];
+    /// `kill(-1)` reaches process 1, and with SIGKILL from outside that would end the container.
+    EverybodyIsTheFirstToo => ["carrick-guest-linux family::tests::whom_a_call_means" says "everybody"];
+    /// `kill(-1)` reaches whoever has called it.
+    EverybodyIsMeToo => ["carrick-guest-linux family::tests::whom_a_call_means" says "everybody"];
+    /// A process is in a group of its own, and waits for its group, or kills it. It gets the first process's group.
+    EverybodyIsInTheFirstGroup => ["carrick-guest-linux family::tests::groups_and_sessions" says "who is in group"];
+    /// A child moves to another group, and its parent waits for that one and hears that nobody is in it.
+    AParentKnowsTheOldGroup => ["carrick-guest-linux family::tests::groups_and_sessions" says "has a child in group"];
+    /// A child moves to another group and stands at the end there, although it came to this parent before the others.
+    WhoeverMovesComesLast => ["carrick-guest-linux family::tests::what_each_wait_hears" says "whom it gets"];
+    /// Whoever made a group has ended, and a new process gets its number while others are still in that group.
+    AGroupLosesItsNumber => ["carrick-guest-linux family::tests::groups_and_sessions" says "whose number is taken"];
+    /// The same with a session.
+    ASessionLosesItsNumber => ["carrick-guest-linux family::tests::groups_and_sessions" says "whose number is taken"];
+    /// `setpgid` moves a process that isn't a child of the caller.
+    AnybodyMovesAnybody => ["carrick-guest-linux family::tests::groups_and_sessions"
+        says "a child moves that isn't its parent's"];
+    /// A child has begun a session, and its parent still moves it.
+    AChildIsFetchedFromItsSession => ["carrick-guest-linux family::tests::groups_and_sessions" says "what setpgid says"];
+    /// Whoever leads a session goes to another group.
+    ALeaderLeavesItsGroup => ["carrick-guest-linux family::tests::groups_and_sessions" says "what setpgid says"];
+    /// `setpgid` puts somebody into a group of another session.
+    AGroupOfAnySessionWillDo => ["carrick-guest-linux family::tests::groups_and_sessions" says "what setpgid says"];
+    /// Whoever leads a group begins a session, and the rest of the group is in another one.
+    ALeaderBeginsASession => ["carrick-guest-linux family::tests::groups_and_sessions" says "what setsid says"];
+    /// `kill` with a group that nobody is in reaches all processes.
+    AnyGroupIsOurs => ["carrick-guest-linux family::tests::whom_a_call_means" says "a group that nobody is in"];
+    /// A process that ignores SIGCHLD still has a child that has ended, and so its number is never free again: nobody waits.
+    IgnoredChildStays => ["carrick-guest-linux family::tests::ignored_children_leave_nothing" says "a number after an ignored end"];
+    /// Process 1 ignores SIGCHLD and gets an orphan that has ended already. Nobody waits for that one either.
+    IgnoredOrphanStays => ["carrick-guest-linux family::tests::ignored_children_leave_nothing" says "an orphan that had ended"];
+    /// SIGCHLD is ignored, and a child leaves nothing behind that sends another signal or none.
+    AnySignalIsIgnored => ["carrick-guest-linux family::tests::ignored_children_leave_nothing" says "one that sends no SIGCHLD"];
+    /// A process ignores SIGCHLD and forks. Its child keeps its own children after their end.
+    AChildIgnoresNothing => ["carrick-guest-linux family::tests::ignored_children_leave_nothing" says "what a child has of its parent"];
+    /// A process has made a child with `clone` that sends no signal, and ends. Process 1's plain wait never sees that child.
+    AnOrphanKeepsItsSignal => ["carrick-guest-linux family::tests::an_orphan_is_an_ordinary_child" says "nobody is there"];
+    /// `WNOHANG` waits until a child ends.
+    AtOnceWaits => ["carrick-guest-linux family::tests::what_each_wait_hears" says "it goes on waiting"];
+    /// A process has left some of its children to process 1 and not yet all. There a wait with `WNOHANG` hears "not yet", or that
+    /// nobody is there.
+    NotYetInTheMiddle => ["carrick-guest-linux family::tests::a_fork_beside_many_orphans" says "whoever doesn't want to wait"];
+    /// After a wait with `WNOWAIT` nobody can wait for that child any more.
+    ALookTakes => ["carrick-guest-linux family::tests::what_each_wait_hears" says "a child has ended, and it doesn't hear of that"];
+    /// `__WCLONE` also finds children that send SIGCHLD.
+    ClonesAreAll => ["carrick-guest-linux family::tests::what_each_wait_hears" says "it goes on waiting"];
+    /// `waitid` waits for a child that stops, and gets one that has ended.
+    AnEndIsAStop => ["carrick-guest-linux family::tests::what_each_wait_hears" says "it gets"];
 }

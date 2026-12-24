@@ -3,7 +3,7 @@
 //! What Linux does differently on its two CPUs is in this crate, and nobody outside it knows of any other
 //! difference: the numbers, the order of `clone`'s arguments, `struct stat`, a few flags of an open file, and how long a
 //! stack for signals has to be.
-use crate::{Errno, Fd, FileInfo, Pid, StatArm, StatX86, Tid};
+use crate::{Errno, Fd, FileInfo, Group, Pid, Session, StatArm, StatX86, Tid};
 use carrick_arch::UserVa;
 use carrick_wire::{Record, low_half, wrong};
 use core::fmt::Debug;
@@ -22,6 +22,12 @@ pub enum Call {
     Getpid,
     Getppid,
     Gettid,
+    Setpgid,
+    Getpgid,
+    /// Only x86-64 has it.
+    Getpgrp,
+    Setsid,
+    Getsid,
     SchedYield,
     // Descriptors.
     Read,
@@ -118,7 +124,12 @@ pub mod x86_64 {
         SYS_UNAME = 63 => Uname,
         SYS_FCNTL = 72 => Fcntl,
         SYS_UMASK = 95 => Umask,
+        SYS_SETPGID = 109 => Setpgid,
         SYS_GETPPID = 110 => Getppid,
+        SYS_GETPGRP = 111 => Getpgrp,
+        SYS_SETSID = 112 => Setsid,
+        SYS_GETPGID = 121 => Getpgid,
+        SYS_GETSID = 124 => Getsid,
         SYS_SIGALTSTACK = 131 => Sigaltstack,
         SYS_ARCH_PRCTL = 158 => ArchPrctl,
         SYS_GETTID = 186 => Gettid,
@@ -191,6 +202,10 @@ pub mod aarch64 {
         SYS_SIGALTSTACK = 132 => Sigaltstack,
         SYS_RT_SIGACTION = 134 => RtSigaction,
         SYS_RT_SIGPROCMASK = 135 => RtSigprocmask,
+        SYS_SETPGID = 154 => Setpgid,
+        SYS_GETPGID = 155 => Getpgid,
+        SYS_GETSID = 156 => Getsid,
+        SYS_SETSID = 157 => Setsid,
         SYS_UNAME = 160 => Uname,
         SYS_UMASK = 166 => Umask,
         SYS_GETPID = 172 => Getpid,
@@ -444,6 +459,16 @@ impl From<Pid> for Answer {
 impl From<Tid> for Answer {
     fn from(who: Tid) -> Self {
         Answer::number(who.get())
+    }
+}
+impl From<Group> for Answer {
+    fn from(group: Group) -> Self {
+        group.maker().into()
+    }
+}
+impl From<Session> for Answer {
+    fn from(session: Session) -> Self {
+        session.maker().into()
     }
 }
 /// 0 is nobody: a parent outside the container (getppid(2)), or no child that has ended (`WNOHANG` in wait(2)).
