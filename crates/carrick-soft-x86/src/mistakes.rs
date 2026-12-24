@@ -29,4 +29,8 @@ carrick_wire::mistakes! {
     /// A new block gets its exits only after others have gone to make room. So it may get those of the block that has just run,
     /// and the link that this one waits for leads the new block to itself.
     ExitsComeAfterTheRoom => ["carrick-soft-x86 a_block_may_go_while_the_next_one_comes" says "it went another way"] only_on "x86_64";
+    /// The table of links has only as many places as there may be blocks. A new block is there before an old one goes, so the one
+    /// that comes when all places are taken gets none, and is never linked.
+    NoPlaceForTheNewBlock => ["carrick-soft-x86 a_block_is_linked_when_all_places_are_taken"
+        says "nothing leads to block 4096"] only_on "x86_64";
 }
