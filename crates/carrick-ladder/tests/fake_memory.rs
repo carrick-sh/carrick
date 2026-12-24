@@ -14,7 +14,10 @@ use carrick_arch::{Access, Arch, KernelStack, PAGE, Trap, VaRange};
 use carrick_bare::{Meeting, Shared, Stays};
 use carrick_ladder::{
     alone::{alone, stops},
-    fake_cpu::{Fake, FakeCpu, Refuse, Setup, Step, at_look, at_stack_flush, frame_at},
+    fake_cpu::{
+        Fake, FakeCpu, Refuse, Setup, Step, at_a_roots_end, at_look, at_stack_flush, frame_at,
+        page_among_tables,
+    },
     one_each::{OneEach, OwnSeat, Place, own_errands},
 };
 use carrick_mem::{
@@ -1352,8 +1355,9 @@ impl Victim {
 fn a_kill_ends_a_fork_within_a_turn() {
     static KILLER: Killer = Killer::new("a kill comes in the middle of a fork");
     const KILLS: u32 = if cfg!(miri) { 3 } else { 60 };
-    /// For each page four page tables, and its place in the set.
-    const TURN: u32 = 64 * 5;
+    /// The way down to the last page table, that itself, and the turn's pages in the set. Then the child goes, which has three
+    /// blocks and its first page table so far.
+    const TURN: u32 = 5 + 4 * 3;
     alone("a_kill_ends_a_fork_within_a_turn", || {
         on(2, 16 << 20, 0, |cx| {
             if cx.cpu.0 == 1 {
@@ -1365,6 +1369,8 @@ fn a_kill_ends_a_fork_within_a_turn() {
                 let short = (0..40).map(|n| (1000 + 2 * n, 1));
                 for (first, len) in [(0, 300), (512, 300)].into_iter().chain(short) {
                     map(cx, &space, Some(pages(first, 1).start), len, WRITE).expect("room");
+                    // Or there would be nothing that a fork has to go over.
+                    touch(cx, &space, pages(first, len))
                 }
                 for n in 0..500 {
                     let at = pages(2000 + 2 * n, 1).start;
@@ -1383,18 +1389,21 @@ fn a_kill_ends_a_fork_within_a_turn() {
             let mut most = 0;
             for n in 0..KILLS {
                 let space = parent(cx);
-                let (at, then) = (looks / KILLS * n, by_then.clone());
+                let (at, then) = (looks * n / KILLS, by_then.clone());
                 let (new, more) = victim.dies(
                     cx,
                     at,
                     move || then.set(pieces()),
                     |cx| space.duplicate(&mut cx.at, &cx.me),
                 );
+                // In its last turn it's as good as done.
+                let killed = matches!(new, Err(NoFork::Killed(_)));
                 assert!(
-                    more <= TURN && matches!(new, Err(NoFork::Killed(_))),
+                    more <= TURN && (killed || (new.is_ok() && looks - at <= TURN)),
                     "a fork went on for {more} looks, after a kill at {at} of {looks}: {:?}",
                     new.err()
                 );
+                drop(new);
                 most = most.max(more);
                 // Each mapping of the child is a piece of the heap.
                 let more = pieces() - by_then.get();
@@ -1412,7 +1421,102 @@ fn a_kill_ends_a_fork_within_a_turn() {
                 cx.drain();
                 nothing_is_out(cx, &format!("a kill at {at} of {looks}"))
             }
-            println!("at most {most} looks of {looks} after a kill")
+            println!("at most {most} looks of {looks} after a kill");
+            assert!(
+                looks > KILLS,
+                "a fork of {looks} looks, and {KILLS} places in it"
+            )
+        })
+    })
+}
+/// A page is where the name of a page table should be. Whoever comes there stops the kernel, and doesn't take it for "no table
+/// here": a fork would leave the right to write in what lies below, and its own check wouldn't see that either.
+fn stops_at_a_page(name: &str, comes_by: impl Fn(&mut Cx, Active, VaRange) + Sync) {
+    stops(name, "PAGE: a page is where a table should be", || {
+        once(SMALL, |cx| {
+            let space = Active::own(cx);
+            let page = range(va(1 << 30), 1);
+            map(cx, &space, Some(page.start), 1, WRITE).expect("room");
+            touch(cx, &space, page);
+            comes_by(cx, space, page);
+            panic!("the kernel went past a page that is where a table should be")
+        })
+    })
+}
+#[test]
+fn a_change_of_rights_stops_at_a_page_among_tables() {
+    let name = "a_change_of_rights_stops_at_a_page_among_tables";
+    stops_at_a_page(name, |cx, space, page| {
+        page_among_tables(page.start)();
+        protect(cx, &space, page, Some(READ)).expect("it's there");
+        mem::forget(space)
+    })
+}
+/// The page comes when the fork has changed every entry and looks at them all once more.
+#[test]
+fn a_forks_own_check_stops_at_a_page_among_tables() {
+    /// The way down to the last page table, and that itself. A fork ends with that, as it has a single page to look at.
+    const DOWN: u32 = 3 + 1;
+    let name = "a_forks_own_check_stops_at_a_page_among_tables";
+    stops_at_a_page(name, |cx, space, page| {
+        let (child, looks) = at_look(u32::MAX, || (), || shared_tests::fork(cx, &space));
+        drop(child);
+        cx.drain();
+        let comes = page_among_tables(page.start);
+        let (child, _) = at_look(looks - DOWN, comes, || shared_tests::fork(cx, &space));
+        mem::forget((child, space))
+    })
+}
+#[test]
+fn a_touch_stops_at_a_page_among_tables() {
+    stops_at_a_page("a_touch_stops_at_a_page_among_tables", |cx, space, page| {
+        page_among_tables(page.start)();
+        touch(cx, &space, page);
+        mem::forget(space)
+    })
+}
+/// The page comes when the space has given up its root. The fake CPU looks at all tables until then, and would stop by itself.
+#[test]
+fn the_end_of_a_space_stops_at_a_page_among_tables() {
+    let name = "the_end_of_a_space_stops_at_a_page_among_tables";
+    stops_at_a_page(name, |cx, space, page| {
+        at_a_roots_end(page_among_tables(page.start));
+        drop(space);
+        cx.drain()
+    })
+}
+/// What a fork has to do for each 2 MiB that its program has. The fake CPU counts each look at a frame. So this is exact on any
+/// machine, however fast that is.
+#[test]
+fn a_fork_goes_down_once_for_a_turn() {
+    /// A turn has 64 pages.
+    const TURNS: u32 = 512 / 64;
+    /// Three tables that name the next one, the last table, and the pages in the set.
+    const EACH: u32 = 3 + 1 + 1;
+    /// What else a block costs: the child's own frame and its place in the list, and all pages of both once.
+    const OTHERS: u32 = 10;
+    alone("a_fork_goes_down_once_for_a_turn", || {
+        once(32 << 20, |cx| {
+            let mut looks = |blocks: usize| {
+                let space = Active::own(cx);
+                let all = range(va(1 << 30), blocks * 512);
+                map(cx, &space, Some(all.start), all.pages.0, WRITE).expect("room");
+                touch(cx, &space, all);
+                let (child, looks) = at_look(u32::MAX, || (), || shared_tests::fork(cx, &space));
+                drop((child, space));
+                cx.drain();
+                looks
+            };
+            // So the allocator has frames that were used before, each time.
+            looks(5);
+            let more = looks(5) - looks(4);
+            // Once to take away the right to write, and once because a test build looks whether that is so.
+            let most = 2 * TURNS * EACH + OTHERS;
+            println!("{more} looks at frames for 2 MiB more, and {most} at most");
+            assert!(
+                more <= most,
+                "{more} looks at frames for 2 MiB more, and not {most}"
+            )
         })
     })
 }

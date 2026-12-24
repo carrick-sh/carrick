@@ -280,6 +280,11 @@ impl ExecThread {
         self.exec(cx, |_, _| {}).expect("nobody kills it");
         round_done();
         if n + 1 == 100 {
+            // The other CPU may still be at clearing away the program that every row begins with there, or the first
+            // thread at launching us. Whatever they give back later would be in our first count, and in no other. Once
+            // that CPU is idle, both are over.
+            let other = 1 - Cpu::cpu().id.0;
+            spin_until(|| last_event(other) == Event::Idle as u32);
             EARLIER
                 .iter()
                 .zip(out(cx))

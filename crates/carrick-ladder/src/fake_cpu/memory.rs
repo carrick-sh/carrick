@@ -24,6 +24,7 @@ use carrick_arch::*;
 use carrick_machine::GuestRam;
 use carrick_wire::{Racy, check, index, wrong};
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     ops::Range,
     ptr::NonNull,
@@ -122,7 +123,18 @@ impl Drop for FakeRoot {
             user.nothing.retain(|(space, _)| *space != self.space);
             user.looked.retain(|(space, _)| *space != self.space);
         }
+        if let Some(then) = AT_A_ROOTS_END.take() {
+            then()
+        }
     }
+}
+thread_local! {
+    static AT_A_ROOTS_END: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+}
+/// Does `then` as soon as a space gives up its root on this thread. All its tables are still there, and have just been looked at
+/// for the last time here. From now on only the kernel looks at them, to give them back.
+pub fn at_a_roots_end(then: impl FnOnce() + 'static) {
+    AT_A_ROOTS_END.set(Some(Box::new(then)))
 }
 
 /// All spaces that there are. Whoever changes what CPUs find in their tables has this lock. Whoever only looks
@@ -522,6 +534,27 @@ pub(super) fn publish_entries() {
 pub fn frame_at(at: UserVa) -> Option<Frame> {
     let (first, _) = lock(machine().cpu(here())).active?;
     look_up(first, Page::of(at.get()), in_ram).map(|(frame, _)| frame)
+}
+/// The program that runs here has a last page table for `at`. Once this is called, a page is where the name of that table was, and
+/// no kernel should ever write one there. For a test that wants to see the kernel stop, also when that program runs no more.
+pub fn page_among_tables(at: UserVa) -> impl FnOnce() + 'static {
+    let active = lock(machine().cpu(here())).active;
+    let (first, _) = active.expect("a program runs here");
+    let next = |table: Frame, level| {
+        let name = &in_ram(table)[Page::of(at.get()).place(level)];
+        let Entry::Table(next) = FakePte::decode(name.load(Acquire)) else {
+            panic!("there is no page table for {at:?} yet")
+        };
+        (name, next)
+    };
+    let (_, upper) = next(first, 3);
+    let (_, middle) = next(upper, 2);
+    let (name, last) = next(middle, 1);
+    let rights = Rights {
+        write: true,
+        execute: false,
+    };
+    move || name.store(FakePte::encode(Entry::Page(last, rights)), Release)
 }
 /// Whatever this CPU does from now on, it looks for the entry again.
 pub(super) fn barrier() {

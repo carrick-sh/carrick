@@ -134,7 +134,8 @@ impl<S: Sys> LinuxThread<S> {
             linux: _,
             features: _,
             family: process::OfProcess { member },
-            files,
+            // There may be very many, so `execve` closes them once a kill may come in between.
+            files: _,
             pipe: _,
             // Nor does the folder that it's in: execve(2).
             paths: _,
@@ -142,7 +143,6 @@ impl<S: Sys> LinuxThread<S> {
             // Its limits stay: getrlimit(2).
             start: _,
         } = &**process;
-        files.open.close_for_exec(at);
         member.signals.begin_again(at);
         its_signals.begin_again(at);
         its_start.begin_again(at)

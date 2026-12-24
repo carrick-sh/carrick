@@ -18,7 +18,7 @@ const fn ladder(name: &'static str) -> TestFile {
 }
 
 /// Every test in them passes there.
-pub const RUN: [TestFile; 14] = [
+pub const RUN: [TestFile; 15] = [
     ladder("linux"),
     ladder("embedder"),
     ladder("exec"),
@@ -31,6 +31,7 @@ pub const RUN: [TestFile; 14] = [
     ladder("line"),
     ladder("load"),
     ladder("memory"),
+    ladder("stumble"),
     TestFile {
         package: "carrick",
         name: "machine",
@@ -47,7 +48,7 @@ pub const LIBRARIES: [&str; 1] = ["carrick"];
 /// At least one test in them was still going after 20 s on GitHub's Arm machine, or didn't get to run there, and this says
 /// which. None gave a wrong answer. Until they are done sooner, only a Mac runs these files on arm64. This list may get
 /// shorter, never longer.
-pub const NOT_YET: [(TestFile, &str); 8] = [
+pub const NOT_YET: [(TestFile, &str); 7] = [
     (
         ladder("children"),
         "nobody has tried since its programs became shorter: `forks` had 15,000 children, and `pingpong` sent a byte back and forth 120,000 times",
@@ -75,11 +76,6 @@ pub const NOT_YET: [(TestFile, &str); 8] = [
     (
         ladder("space"),
         "`a_space_gives_back_every_frame` and `more_than_64_pages_go_in_turns` flush all the time",
-    ),
-    // The list got longer by this one, because the file is new: nothing that ran there has stopped.
-    (
-        ladder("stumble"),
-        "it isn't built for arm64 Linux, so no test in it got to run there. Three of them need planted mistakes, and the fourth is `whoever_runs_stumbles_too`",
     ),
 ];
 
