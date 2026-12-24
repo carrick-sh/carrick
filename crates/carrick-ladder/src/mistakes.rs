@@ -127,9 +127,23 @@ carrick_wire::mistakes! {
     /// A program of a later slice is on none of our lists, so its slice begins without a record of it.
     EarlyListForgetsOne => ["carrick-ladder early::the_lists_are_the_page"
         says "ours, and the page's"];
+    /// The parts in which GitHub asks Linux aren't all cases, so nobody asks about some.
+    ThePartsLeaveOneOut => ["carrick-ladder part::tests::the_parts_are_all_cases"
+        says "in 1 parts"];
+    /// A test that asks Linux has another name now, so GitHub's job runs none and says that all is well.
+    ATestThatAsksHasGone => ["carrick-ladder part::tests::a_test_that_has_gone_is_missed"
+        says "renamed"];
+    /// A job on GitHub lets each crash start a program, and the machine runs out of memory.
+    ACrashMayStartAProgram => ["carrick-ladder crash::tests::a_job_stops_it_first" says "nobody stops it"];
     /// A case waits for a later slice, and keeps its own slice early for as long. So nobody ever has to run the others.
     ACaseForLaterCounts => ["carrick-ladder early::a_case_for_later_keeps_no_slice_early"
         says "`openempty` is for later"];
+    /// A program that goes wrong takes the memory of the whole machine, and the ones beside it fail.
+    MemoryHasNoLimit => ["carrick-ladder no_program_takes_all_the_memory"
+        says "it got them all"] only_on "x86_64";
+    /// The memory of a program ran out, Docker says so too late, and the program's end counts as its answer.
+    WhoIsKilledHasAnswered => ["carrick-ladder native::tests::who_is_killed_hasnt_answered"
+        says "somebody killed it"] only_on "x86_64";
     /// A program prints its record although Linux refused it a call, and nobody asks why.
     NobodyNeedsItsCalls => ["carrick-ladder early::a_program_without_its_calls_says_so"
         says "recursionguard didn't notice"];
@@ -141,6 +155,10 @@ carrick_wire::mistakes! {
         says "`done` can stay"];
     /// Nobody heard the last call that a program made, and its record looks like any other.
     ALostCallIsFine => ["carrick-ladder early::a_lost_call_is_seen" says "nobody misses `write`"];
+    /// Whoever listens to a program's calls goes before the program has been ended. Linux refuses it every call from then on, and it goes
+    /// on with that.
+    TheListenerLetsGoFirst => ["carrick-ladder listen::tests::a_filter_stays_until_the_program_has_been_ended"
+        says "the filter went before the program"] only_on "x86_64";
     /// A test's folder is still there when the test is over.
     AFolderStays => ["carrick-ladder folder::tests::nothing_is_left_of_a_folder" says "stays behind"];
     /// A new child has to get its first page before it can go on where its parent has forked. That looks like a fork of its own.
@@ -222,6 +240,23 @@ carrick_wire::mistakes! {
     /// Linux says something else than the record that is here, and the new one takes its place without a word.
     AChangedAnswerIsTaken => ["carrick-ladder take::tests::an_answer_that_changed_is_no_new_record"
         says "nobody saw that the answer changed"];
+    /// A container never came, and only the listener's error is told, not Docker's.
+    TheReasonIsLost => ["carrick-ladder listen::tests::a_container_that_never_comes_says_why"
+        says "no such image"] only_on "x86_64";
+    /// Nobody tells the listener that the container is gone, so it waits until its time is over.
+    NobodyHangsUp => ["carrick-ladder listen::tests::a_container_that_never_comes_says_why"
+        says "hasn't called"] only_on "x86_64";
+    /// The refused calls of `wait4-groups` are taken for those of `wait4-clones`, because it is the same program.
+    ArgumentsDontCount => ["carrick-ladder native::tests::a_list_is_of_one_case" says "it is another case"];
+    /// A program says something else while somebody listens, and its calls are taken for all that it makes.
+    NobodyComparesWhoIsHeard => ["carrick-ladder native::tests::only_who_said_the_same_was_heard"
+        says "it said something else"] only_on "x86_64";
+    /// Any program may still make calls when its time is over, and nobody sees that its list is too short.
+    AnybodyMayGoOn => ["carrick-ladder native::tests::only_who_said_the_same_was_heard"
+        says "it went on"] only_on "x86_64";
+    /// The refused calls of a record are of an older program, and nobody sees it.
+    AnyListWillDo => ["carrick-ladder take::tests::a_record_that_doesnt_fit_itself_is_refused"
+        says "something is wrong"];
     /// A record is only a digest, and nobody can read what the program wrote.
     NobodyMissesTheText => ["carrick-ladder take::tests::a_record_that_doesnt_fit_itself_is_refused"
         says "something is wrong"];

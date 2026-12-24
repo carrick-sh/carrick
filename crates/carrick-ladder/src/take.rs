@@ -7,10 +7,11 @@
 use crate::{
     early::SLICES,
     native::{
-        Linux, NativeRecord, early_record_in, early_record_path, first_diff_line, record_in,
-        record_path, records_dir,
+        Linux, NativeRecord, early_record_in, early_record_path, first_diff_line, is_asked,
+        record_in, record_path, records_dir,
     },
-    programs::{Case, TargetArch, recorded},
+    programs::{Case, Form, TargetArch, recorded},
+    refused::NOT_ASKED_YET,
 };
 use carrick_wire::wrong;
 use serde_json::{Map, Value};
@@ -112,18 +113,26 @@ fn from_line(line: &str) -> Result<Option<(PathBuf, NativeRecord)>, String> {
     };
     let arch = arch_of(arch).ok_or_else(|| format!("no CPU is called {arch:?}"))?;
     let json = format!("{{{}", json.trim_end());
-    let (path, record) = if early {
+    let (path, case, record) = if early {
         let cases = SLICES.iter().flat_map(|early| early.cases(arch)).copied();
         let case = named(name, cases)?;
         let now = Linux::taken(arch).map_err(|why| why.to_string())?;
         let record = early_record_in(&json, &case, arch, &now);
-        (early_record_path(case.name, arch), record)
+        (early_record_path(case.name, arch), case, record)
     } else {
         let case = named(name, recorded(arch))?;
         let record = record_in(&json, &case, arch);
-        (record_path(case.name, arch), record)
+        (record_path(case.name, arch), case, record)
     };
     let record = record.map_err(|why| format!("the record of {name}: {why:?}"))?;
+    // In a child nobody is refused anything, and a few still wait for it: `agrees` in `tests/native.rs`.
+    let not_asked = case.form == Form::Child || NOT_ASKED_YET.contains(&case.name);
+    let nobody = not_asked && record.refused.is_none();
+    if !nobody && !is_asked(&record, arch).map_err(|why| why.to_string())? {
+        return Err(format!(
+            "the record of {name}: its refused calls are another program's, or of another `refuses`"
+        ));
+    }
     let path = path.strip_prefix(records_dir()).expect("they are there");
     Ok(Some((path.to_owned(), record)))
 }
@@ -393,6 +402,15 @@ mod tests {
             let mut new = must.clone();
             change(&mut new);
             refused(&log(&new, &early), &folder, says);
+        }
+        // Its refused calls were another program's, or nobody had asked.
+        let of_another = early.refused.clone();
+        for list in [of_another, None] {
+            let new = NativeRecord {
+                refused: list,
+                ..must.clone()
+            };
+            refused(&log(&new, &early), &folder, "another program's");
         }
         // An early one also says how it was run.
         let mut new = early;

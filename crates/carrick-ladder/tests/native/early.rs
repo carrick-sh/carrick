@@ -3,9 +3,7 @@
 
 use carrick_ladder::{
     early::{self, Early, SLICES},
-    native::{
-        Linux, RecordError, Taken, early_record_of, early_record_path, record_of, refuses_sha256,
-    },
+    native::{Linux, RecordError, Taken, early_record_of, early_record_path, is_asked, record_of},
     programs::{Case, ProgramKind, TargetArch, slice_2},
     refused::{NEED_NOTHING, NOT_ASKED_YET, lost_the_last, needs_no_notice, not_asked_yet},
 };
@@ -164,13 +162,19 @@ fn a_program_without_its_calls_says_so() {
                 cpus.push(arch.name())
             }
         }
-        let refuses = refuses_sha256(arch).expect("it is committed");
         let must = slice_2(arch).map(|case| (case, record_of(case, arch)));
         let early = SLICES.iter().flat_map(|early| early.cases(arch));
         let early = early.map(|case| (case, early_record_of(case, arch, &now)));
         for (case, record) in must.chain(early) {
             let (name, on) = (case.name, arch.name());
             let record = record.expect("its record");
+            if record.refused.is_some() && !is_asked(&record, arch).expect("`refuses` is committed")
+            {
+                wrong.push(format!(
+                    "{name} on {on}: its refused calls are another program's"
+                ));
+                continue;
+            }
             let Some(refused) = record.refused else {
                 if lacking.contains_key(name) {
                     continue;
@@ -178,7 +182,6 @@ fn a_program_without_its_calls_says_so() {
                 wrong.push(format!("nobody has refused {name} anything on {on}"));
                 continue;
             };
-            assert_eq!(refused.by_sha256, refuses, "{name}: `refuses` is another");
             let nothing = refused.noticed.is_empty();
             if nothing != NEED_NOTHING.contains(&name) {
                 wrong.push(format!("{name} on {on} notices {:?}", refused.noticed))
@@ -213,8 +216,7 @@ fn a_program_without_its_calls_says_so() {
     }
 }
 
-/// `refuses` listens in a process of its own, and that one goes when the program ends. It once let each call go first, and
-/// wrote its number afterwards. So a program that ended at once sometimes took its last call with it.
+/// Who listens for `refuses` once let each call go first, and wrote its number afterwards. So a program that ended at once sometimes took its last call with it.
 #[test]
 fn a_lost_call_is_seen() {
     // `threadbarrier` prints once, at its very end. These are its calls on each CPU, without the last.
@@ -302,7 +304,7 @@ fn every_source_is_on_a_list() {
 
 /// Asks real Linux about every case, and compares what it says with the record. If that is missing or old, it asks 20
 /// times, and then once without each call that the program makes. Then it prints the new record and fails.
-/// With `CARRICK_RECORD=all` it does so for all of them.
+/// With `CARRICK_RECORD=all` it does so for all of them. `CARRICK_PART` says which cases are for this run.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn the_records_are_what_linux_says() {
@@ -310,6 +312,7 @@ fn the_records_are_what_linux_says() {
     {
         use carrick_ladder::{
             native::{self, NativeRecord, NewRecords, compare_run, record_from_run},
+            part::Part,
             take,
         };
         use std::{
@@ -320,6 +323,10 @@ fn the_records_are_what_linux_says() {
             time::Duration,
         };
 
+        let part = Part::of_this_run();
+        if part == Part::Elsewhere {
+            return eprintln!("another job asks Linux about these");
+        }
         let arch = TargetArch::host().expect("supported Linux architecture");
         let kernel = native::linux_kernel_release().expect("read kernel release");
         let now = Linux::taken(arch).expect("the runner's files are committed");
@@ -330,11 +337,13 @@ fn the_records_are_what_linux_says() {
         let time = NewRecords::begin();
         let mut cases = 0;
         for early in SLICES {
-            let all: Vec<_> = early.cases(arch).collect();
+            let all = part.of(early.cases(arch));
             cases += all.len();
             let linux = Linux::early(arch, early).expect("a container with its programs");
             super::side_by_side(&all, |case| {
-                let old = early_record_of(case, arch, &now).ok();
+                let asked =
+                    |record: &NativeRecord| is_asked(record, arch).expect("`refuses` is committed");
+                let old = early_record_of(case, arch, &now).ok().filter(asked);
                 if let Some(record) = old.filter(|_| !again) {
                     let run = linux.run(case, Duration::from_secs(120));
                     let same = run
