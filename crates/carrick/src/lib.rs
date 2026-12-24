@@ -40,6 +40,7 @@ pub mod mistakes;
 mod question;
 mod reactor;
 mod stdio;
+mod tap;
 mod threads;
 
 pub use api::*;

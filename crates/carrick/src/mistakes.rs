@@ -163,6 +163,20 @@ carrick_wire::mistakes! {
     TheInputStaysOpen => ["carrick reactor::tests::a_hang_up_cuts_a_recv" says "somebody still has it"];
     /// A program waits for the end of an input that nobody has taken, and `wait` waits for the program.
     NobodyEndsTheInput => ["carrick whoever_waits_ends_the_input" says "it is still waiting for the kernel"] only_waits 0;
+    /// A read of this process's input hangs, and the kernel waits for it though the program has gone.
+    AHangingReadHoldsTheMachine => ["carrick tap::tests::a_read_that_hangs_can_be_cut" says "nobody answers"] only_waits 1;
+    /// It hangs when the machine is over, and `shutdown` says that all is well.
+    AHangingReadInSilence => ["carrick tap::tests::a_read_that_hangs_is_no_secret" says "nobody hears that it hangs"];
+    /// Something was read for a program that has gone meanwhile, and nobody else gets it.
+    AKillTakesTheInput => ["carrick tap::tests::a_read_that_hangs_can_be_cut" says "whose bytes they are"];
+    /// It doesn't fit into the next program's ring, and what is over is thrown away.
+    TheRestIsLost => ["carrick tap::tests::the_rest_comes_in_pieces" says "left:"];
+    /// Somebody types a line when our program is over, and we take it from whoever reads next.
+    TakesWhatNobodyWants => ["carrick tap::tests::a_wait_can_be_cut" says "it's left alone"];
+    /// The kernel hears that an input is closed, and then that it has got bytes.
+    TheCloseOvertakesTheBytes => ["carrick tap::tests::a_close_comes_after_the_bytes" says "left:"];
+    /// The kernel has its bytes and has asked for more, when it closes an input. Nobody answers that, and the machine never stops.
+    ACloseSeesOnlyTheFirst => ["carrick tap::tests::a_close_cuts_whoever_asked_again" says "nobody answers the second one"];
     /// Bytes are read into a program's memory, and a soft CPU doesn't hear of it. It goes on with code that isn't there any more.
     AReadTellsNobody => ["carrick link::tests::whoever_listens_hears_what_is_read" says "who hears of it"];
     /// So does the thread that writes to this process's own output, if that never blocks.

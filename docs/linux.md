@@ -39,8 +39,9 @@ machine. A program isn't started, with `StartError::NoMemory`, if
 Linux starts a program with too large a part, or without room for a stack, and then kills
 it.
 
-Descriptor 0 is its input: the bytes that whoever starts it gives it, and then the end. If
-they give none, it's `/dev/null`. 1 and 2 are its outputs.
+Descriptor 0 is its input. Whoever starts it gives it some bytes, writes into a pipe, or
+lends it their own standard input. If they give none, it's `/dev/null`. 1 and 2 are its
+outputs.
 
 How far a program with a C library gets depends on the library. All of this was seen on
 x86-64:
@@ -256,6 +257,7 @@ any time.
 | **A robust list at one of the last 4,095 addresses** | `get_robust_list` gives it back. Linux 6.12 takes that number for an error of its own | No program can have a list there |
 | **`poll` at the last bytes of an input** | It says `POLLIN`, and `POLLHUP` only once they are read. Linux says both at once if nobody can write any more | Nobody asks the host for more before a program wants it. What nobody wants, somebody else may still read |
 | **An input that breaks** | If the host can't read it any further, `read` answers EIO, each time. On Linux that depends on what the input is | 0 would be the end, and half of a file would look like all of it |
+| **An input is always a pipe** | `fstat` says so also if `Stdin::Inherit` leads to a file or a terminal. After an end there is never more, where a terminal goes on after Ctrl-D | A container's input is one under Docker too, unless it has a terminal of its own. Those come with slice 5 |
 | **An output that somebody wants is a pipe** | `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal. With `Stdio::Null` it's the null device | A container's output is one under Docker too |
 | **Whoever is next at a pipe looks before it sleeps** | Some writes that wait at a full pipe go through where they would sleep on under Linux. And if somebody else has been faster, a waiting program stays the first in line. On Linux it usually goes to the back | Nobody has to pass a wake on to the next one, so none can be lost |
 | **Two alike mappings side by side** | They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM | Linux keeps something of its own for each, and there is nothing like that here |

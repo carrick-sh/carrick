@@ -3,9 +3,13 @@ use crate::{
     link::{ReplyTo, Room},
     lock,
     reactor::{Feed, Reactor},
+    tap::Tap,
 };
 use carrick_wire::Reply;
-use std::sync::{Arc, Mutex};
+use std::{
+    fs::File,
+    sync::{Arc, Mutex},
+};
 
 /// Where the bytes of one input come from.
 pub(crate) enum Source {
@@ -13,6 +17,8 @@ pub(crate) enum Source {
     Bytes(Mutex<Rest>),
     /// The embedder writes them into a pipe, whenever it likes.
     Pipe(Arc<Reactor>, Arc<Feed>),
+    /// They come from wherever this process has its own.
+    Lent(Arc<Tap>, Arc<File>),
 }
 /// What the program hasn't got yet.
 pub(crate) struct Rest {
@@ -34,6 +40,7 @@ impl Source {
                 rest.gone = rest.gone.saturating_add(count)
             }
             Source::Pipe(reactor, from) => reactor.recv(from.clone(), room),
+            Source::Lent(tap, of) => tap.recv(of.clone(), room),
         }
     }
     /// All that the kernel has asked for has gone to [`recv`](Source::recv) before. Whoever has the other end of a pipe finds that
@@ -50,6 +57,7 @@ impl Source {
                 drop(self);
                 reactor.hang_up(from, reply)
             }
+            Source::Lent(tap, of) => tap.hang_up(of, reply),
         }
     }
 }

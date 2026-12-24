@@ -10,7 +10,7 @@ use crate::{
     lock,
     question::{Ended, Question},
     reactor::{Feed, Known, Near, Reactor, Wake, Woken, refused},
-    stdio::{Desk, Lenders, are_one},
+    stdio::{Desk, Lenders, OwnOutput, are_one, own_input},
     threads::{Alarm, words},
 };
 use carrick_machine::{CpuError, CpuId, Crash, RegisterFile, Wreck};
@@ -184,13 +184,13 @@ enum Fresh {
     Nowhere,
     Memory(usize),
     Pipe(Near, PipeReader),
-    Lent(Lent, File),
+    Lent(OwnOutput, File),
     /// Where standard output goes.
     Same,
 }
 impl Fresh {
     fn both(spec: &LaunchSpec) -> io::Result<[Fresh; 2]> {
-        let one = |how, lent: Lent| -> io::Result<Fresh> {
+        let one = |how, lent: OwnOutput| -> io::Result<Fresh> {
             Ok(match how {
                 Stdio::Null => Fresh::Nowhere,
                 Stdio::Captured { most } => Fresh::Memory(most),
@@ -202,8 +202,8 @@ impl Fresh {
             })
         };
         let all = [
-            one(spec.stdout, Lent::Stdout)?,
-            one(spec.stderr, Lent::Stderr)?,
+            one(spec.stdout, OwnOutput::Stdout)?,
+            one(spec.stderr, OwnOutput::Stderr)?,
         ];
         Ok(match all {
             // One stream, so that what goes to either keeps its order.
@@ -221,6 +221,7 @@ enum FreshInput {
     Nowhere,
     Bytes(Vec<u8>),
     Pipe(Feed, PipeWriter),
+    Lent(File),
 }
 impl FreshInput {
     fn new(stdin: Stdin) -> io::Result<FreshInput> {
@@ -231,6 +232,7 @@ impl FreshInput {
                 let (ours, theirs) = Feed::new()?;
                 FreshInput::Pipe(ours, theirs)
             }
+            Stdin::Inherit => FreshInput::Lent(own_input()?),
         })
     }
 }
@@ -602,6 +604,10 @@ impl Now {
                 let from = Source::Pipe(self.reactor(alarm)?, Arc::new(feed));
                 (Some(from), Some(writer))
             }
+            FreshInput::Lent(file) => {
+                let tap = self.lenders.tap(alarm).map_err(Error::Host)?;
+                (Some(Source::Lent(tap, Arc::new(file))), None)
+            }
         };
         let mut reads = Offer::NONE;
         if let Some(from) = from {
@@ -934,7 +940,7 @@ impl Board {
         self.now().last_job = u32::MAX;
     }
     /// The thread for the pipes panics, or the one for what we lend: these bytes aren't in any RAM.
-    pub fn break_the_thread(&self, of: Option<Lent>) {
+    pub fn break_the_thread(&self, of: Option<OwnOutput>) {
         let way = match of {
             None => {
                 let (near, _) = Near::new().unwrap();

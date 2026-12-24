@@ -16,8 +16,11 @@ use carrick_ladder::{
 use carrick_wire::{Count, Cursor, End, How, Out};
 use std::{
     array,
-    io::{ErrorKind, PipeReader, PipeWriter, Read, Write},
-    iter, str,
+    fs::File,
+    io::{self, BufRead, BufReader, ErrorKind, PipeReader, PipeWriter, Read, Write},
+    iter,
+    os::fd::{AsRawFd, FromRawFd},
+    ptr, str,
     sync::{
         LazyLock,
         mpsc::{RecvTimeoutError, channel},
@@ -559,33 +562,56 @@ fn programs_from_the_manuals() {
     })
 }
 
-/// `reads_input` with a pipe that somebody has to write into.
+/// `reads_input`, with another input than its own.
+fn reads(stdin: Stdin) -> LaunchSpec {
+    LaunchSpec {
+        stdin,
+        ..launch_case(case("reads_input"))
+    }
+}
+/// And with a pipe that somebody has to write into.
 fn reads_a_pipe(machine: &Machine) -> (Running, PipeWriter) {
-    let mut running = machine
-        .run(LaunchSpec {
-            stdin: Stdin::Piped,
-            ..launch_case(case("reads_input"))
-        })
-        .expect("a launch");
+    let mut running = machine.run(reads(Stdin::Piped)).expect("a launch");
     let writes = running.take_stdin().expect("nobody has it yet");
     (running, writes)
 }
-/// The program does what it does on Linux, also if its bytes come through a pipe, in pieces of any length.
+/// From now on, this is our own standard input. No other test here uses that, and there is only one at a time.
+fn is_our_input(file: &impl AsRawFd) {
+    // SAFETY: both are open, and nobody here has the old one.
+    let done = unsafe { libc::dup2(file.as_raw_fd(), 0) };
+    assert_eq!(done, 0, "{}", io::Error::last_os_error());
+}
+/// The program does what it does on Linux, also if its bytes come through a pipe, in pieces of any length. That may be a pipe of its
+/// own, or this process's standard input.
 #[test]
 fn an_input_comes_through_a_pipe() {
     alone(|| {
         let case = case("reads_input");
         let all = case.input.bytes().expect("it has some");
         let linux = record_of(case, host()).expect("its record");
-        for (cpus, piece) in [(1, all.len()), (2, all.len()), (2, 100)] {
+        for (cpus, piece, is_ours) in [
+            (1, all.len(), false),
+            (2, all.len(), false),
+            (2, 100, false),
+            (1, all.len(), true),
+            (2, 100, true),
+        ] {
             let machine = machine(cpus, 64 << 20);
-            let (running, mut writes) = reads_a_pipe(&machine);
+            let (running, mut writes) = if is_ours {
+                let (reads_it, writes) = io::pipe().expect("a pipe");
+                is_our_input(&reads_it);
+                (machine.run(reads(Stdin::Inherit)), writes)
+            } else {
+                let (running, writes) = reads_a_pipe(&machine);
+                (Ok(running), writes)
+            };
             let all = all.clone();
             let writer = thread::spawn(move || {
                 all.chunks(piece)
                     .try_for_each(|some| writes.write_all(some))
             });
-            let output = running.wait_with_output().expect("it runs");
+            let output = running.expect("a launch").wait_with_output();
+            let output = output.expect("it runs");
             writer.join().unwrap().expect("it reads all of it");
             let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
             let here = RunDigest::of(status(output.end), out, err);
@@ -593,6 +619,49 @@ fn an_input_comes_through_a_pipe() {
             stop(machine);
         }
     })
+}
+/// This process has a terminal, and nobody types. A program that waits for that can be killed. What somebody types then is for the
+/// next one, and while that waits for more, the machine can stop.
+#[test]
+fn a_terminal_where_nobody_types() {
+    alone(|| {
+        let (mut types, terminal) = terminal();
+        is_our_input(&terminal);
+        let machine = machine(2, 64 << 20);
+        let killed = machine.run(reads(Stdin::Inherit)).expect("a launch");
+        killed.loaded().expect("it starts");
+        killed.kill().expect("the kernel answers");
+        assert_eq!(killed.wait().expect("it runs").how, How::Killed);
+        types.write_all(b"typed\n").expect("a terminal");
+        let mut next = machine
+            .run(LaunchSpec {
+                stdout: Stdio::Piped,
+                ..reads(Stdin::Inherit)
+            })
+            .expect("a launch");
+        let said = BufReader::new(next.take_stdout().expect("a pipe"));
+        let mut lines = said.lines().map(|line| line.expect("text"));
+        let first = lines.find(|line| line.starts_with("ten "));
+        assert_eq!(
+            first.as_deref(),
+            Some("ten 6"),
+            "how much its first read got"
+        );
+        stop(machine);
+        drop(next)
+    })
+}
+/// A new terminal. What is written to the first one is what somebody types at the second.
+fn terminal() -> (File, File) {
+    let mut both = [0; 2];
+    let [first, second] = &mut both;
+    let (name, how, size) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+    // SAFETY: it fills in two numbers. The other three may be missing.
+    let done = unsafe { libc::openpty(first, second, name, how, size) };
+    assert_eq!(done, 0, "{}", io::Error::last_os_error());
+    // SAFETY: they are new, and nobody else has them.
+    let [first, second] = both.map(|fd| unsafe { File::from_raw_fd(fd) });
+    (first, second)
 }
 /// Nobody ever writes what the program waits for. It can be killed all the same, and the machine can stop. Whoever has the other end
 /// finds that nobody reads any more.

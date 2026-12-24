@@ -366,6 +366,14 @@ pub enum Stdin {
     /// It takes two descriptors, and what [`Stdio::Piped`] says of Macs goes for this one too: if another process has got your end,
     /// the program finds the end of its input only once that one is over.
     Piped,
+    /// This process's own standard input, as it is when the program is launched. Each byte goes to whoever is first: this program,
+    /// another one of any machine, or somebody else who reads it.
+    ///
+    /// While no program wants any, it's left alone. But once one does, all that is there goes to it, up to 64 KiB. What it hasn't
+    /// read by its end is lost, unless something that it has started reads on.
+    ///
+    /// If this is a terminal, the program doesn't notice. It sees a pipe, and Ctrl-D is its end for good.
+    Inherit,
 }
 /// Where a program's output goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -693,7 +701,7 @@ impl std::error::Error for Error {
 #[derive(Debug)]
 pub enum ShutdownError {
     /// The machine has stopped, and its memory is free. But a thread is still in a write to what this process has
-    /// lent, because nobody has taken it in time. The thread ends as soon as somebody does. Without any `grace` this
+    /// lent, because nobody has taken it in time, or in a read because somebody else was faster. The thread ends as soon as somebody does. Without any `grace` this
     /// may only mean that the write isn't over yet.
     Stuck(Vec<Lent>),
     /// It didn't stop because it was asked to: it was stopped before, or broke down.
@@ -702,6 +710,12 @@ pub enum ShutdownError {
 impl fmt::Display for ShutdownError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ShutdownError::Stuck(all) if all.contains(&Lent::Stdin) => {
+                write!(
+                    f,
+                    "the machine has stopped, but a thread still hangs in our {all:?}"
+                )
+            }
             ShutdownError::Stuck(all) => {
                 write!(
                     f,
@@ -733,7 +747,7 @@ impl std::error::Error for ShutdownError {
 ))]
 mod tests {
     use super::*;
-    use crate::jobs::Pipe;
+    use crate::{jobs::Pipe, stdio::OwnOutput};
     use carrick_bare::{
         HangLimit,
         peer::{COMMAND_LEN, Step, data},
@@ -867,8 +881,8 @@ mod tests {
         alone(|| {
             for (of, name) in [
                 (None, "carrick pipes"),
-                (Some(Lent::Stdout), "carrick Stdout"),
-                (Some(Lent::Stderr), "carrick Stderr"),
+                (Some(OwnOutput::Stdout), "carrick Stdout"),
+                (Some(OwnOutput::Stderr), "carrick Stderr"),
             ] {
                 eprintln!("{name}:");
                 let machine = machine();

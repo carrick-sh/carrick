@@ -563,6 +563,10 @@ impl Room {
         });
         Ok(Room { pieces, reply })
     }
+    pub fn len(&self) -> usize {
+        let [start, rest] = &self.pieces;
+        (start.len() as usize).saturating_add(rest.len() as usize)
+    }
     /// As many of these as there is room for, and that's the answer. Says how many. None at all are the end of the stream.
     ///
     /// Hold no lock that a CPU's thread may want, or only one that a CPU can want while it calls this: a soft CPU's listener waits

@@ -96,6 +96,11 @@ impl Wake {
         drop((&self.0).write(&[0]));
     }
 }
+impl AsRawFd for Woken {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
 impl Woken {
     /// Whether anybody has woken us since the last look.
     pub fn empty(&mut self) -> bool {
