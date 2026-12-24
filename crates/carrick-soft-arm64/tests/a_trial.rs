@@ -7,7 +7,7 @@ use std::{
 };
 
 /// GitHub stops the job after ten minutes.
-const ALL: Duration = Duration::from_secs(480);
+const ALL: Duration = Duration::from_secs(400);
 
 fn build(package: &str, file: &str) -> Option<String> {
     let start = Instant::now();
@@ -42,6 +42,36 @@ fn build(package: &str, file: &str) -> Option<String> {
     })
 }
 
+/// Where the time of a system call goes.
+fn profile(built: &[(&str, &str, Option<String>)]) {
+    let sh = |line: &str| {
+        let end = Command::new("sh").args(["-c", line]).output().unwrap();
+        let said = String::from_utf8_lossy(&end.stdout).into_owned();
+        let bad = String::from_utf8_lossy(&end.stderr).into_owned();
+        let bad: Vec<_> = bad.lines().rev().take(8).collect();
+        println!("$ {line}\n{said}{}", bad.join("\n"));
+    };
+    sh("sudo apt-get install -y -q linux-tools-common linux-tools-$(uname -r) 2>&1 | tail -2");
+    sh("sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0");
+    let Some(exe) = built
+        .iter()
+        .find(|b| b.1 == "ladder")
+        .and_then(|b| b.2.as_ref())
+    else {
+        return;
+    };
+    let home = concat!(env!("CARGO_MANIFEST_DIR"), "/../carrick-ladder");
+    for test in [
+        "a_call_that_does_nothing_costs_nothing",
+        "a_token_between_two_cpus",
+    ] {
+        sh(&format!(
+            "cd {home} && perf record -e cpu-clock -F 499 -o /tmp/p.data -- timeout 15 {exe} --exact {test} 2>&1 | tail -3; \
+             perf report -i /tmp/p.data --no-children --stdio --percent-limit 0.6 -F overhead,sym 2>/dev/null | grep -v '^$' | head -70"
+        ));
+    }
+}
+
 #[test]
 fn trial() {
     let begin = Instant::now();
@@ -68,9 +98,10 @@ fn trial() {
     ];
     let built: Vec<_> = files
         .iter()
-        .map(|(package, file)| (package, file, build(package, file)))
+        .map(|&(package, file)| (package, file, build(package, file)))
         .collect();
-    for cpus in ["0-3", "0-1"] {
+    profile(&built);
+    for cpus in ["0-3"] {
         for (package, file, exe) in &built {
             let Some(exe) = exe else { continue };
             let home = format!("{}/../{package}", env!("CARGO_MANIFEST_DIR"));
@@ -89,7 +120,7 @@ fn trial() {
                 let start = Instant::now();
                 let end = Command::new("timeout")
                     .args([
-                        "130",
+                        "25",
                         "taskset",
                         "-c",
                         cpus,

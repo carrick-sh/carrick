@@ -5,9 +5,9 @@ carrick_wire::mistakes! {
     /// `IC IVAU` raises no version.
     CodeChangeTellsNobody => ["carrick-soft-arm64 rewrite" says "it called code that was gone"] only_on "aarch64-linux";
     /// The host writes new code, and the CPU runs the old one.
-    HostWritesTellNobody => ["carrick-soft-arm64 hvf::a_freshly_loaded_kernel_runs" says "an old kernel ran"] only_on "aarch64-linux";
+    HostWritesTellNobody => ["carrick-soft-arm64 adapter::a_freshly_loaded_kernel_runs" says "an old kernel ran"] only_on "aarch64-linux";
     /// An interrupt reaches its CPU, and doesn't wake it.
-    WakeWakesNobody => ["carrick-soft-arm64 hvf::an_interrupt_wakes_a_sleeping_cpu" says "an interrupt was lost"] only_on "aarch64-linux";
+    WakeWakesNobody => ["carrick-soft-arm64 adapter::an_interrupt_wakes_a_sleeping_cpu" says "an interrupt was lost"] only_on "aarch64-linux";
     /// If another CPU's `IC` comes while this one stores beside its own code, it takes that for its own.
     OthersCodeCountsAsOwn => ["carrick-soft-arm64 rewrite_beside_store" says "it called code that was gone"] only_on "aarch64-linux";
     /// An atomic instruction looks for its page among those that may be read.
@@ -36,5 +36,7 @@ carrick_wire::mistakes! {
     OddStackIsFast => ["carrick-soft-arm64 faults_are_those_of_a_real_cpu" says "another fault than on the host's CPU"] only_on "aarch64-linux";
     /// A block goes, and a link to it still holds its memory.
     LinksKeepBlocks => ["carrick-soft-arm64 translated_code_stays_within_its_budget" says "NoRoom"] only_on "aarch64-linux";
+    /// The same, for the address spaces that aren't running.
+    LinksKeepBlocksElsewhere => ["carrick-soft-arm64 a_block_goes_from_every_address_space" says "links hold what has gone"] only_on "aarch64-linux";
     KickIsForgotten => ["carrick-soft-arm64 kick_before_entry" says "it ran a block after a kick"] only_on "aarch64-linux";
 }

@@ -134,9 +134,9 @@ const EVERY: [(Kind, u64); 3] = [(Short, 20_000), (Copied, 12_000), (Checked, 1_
 fn translated_code_stays_within_its_budget() {
     let _alone = alone();
     let most = CpuBudget::LEAST.get();
-    let ram = memory();
     {
         // The first blocks bring what a process has once.
+        let ram = memory();
         let shared = shared(&ram, 1, CpuBudget::LEAST).unwrap();
         let mut first = cpu(&shared, 0);
         for kind in [Short, Copied, Checked] {
@@ -184,6 +184,35 @@ fn translated_code_stays_within_its_budget() {
         smallest >= most / 5 * 3,
         "it used only {smallest} bytes, of {most}"
     );
+}
+
+/// A CPU has links for several address spaces at the same time. A block that goes has to go from all of them, and not only
+/// from those of the space that is running. Otherwise the links of the others hold its memory, and there is room for fewer
+/// blocks.
+#[test]
+fn a_block_goes_from_every_address_space() {
+    let _alone = alone();
+    let ram = memory();
+    let shared = shared(&ram, 1, CpuBudget::LEAST).unwrap();
+    let mut cpu = cpu(&shared, 0);
+    let mut alone = None;
+    for turn in 0..3 {
+        for (space, kind) in (1..).zip([Copied, Checked, Copied, Checked]) {
+            // The same tables, with another ASID in bits 48 to 63.
+            cpu.state.named.ttbr0 = SystemValue(space << 48);
+            let (kind, pages) = EVERY[kind as usize];
+            let largest = run(&mut cpu, kind, pages, 1_000);
+            assert!(largest <= CpuBudget::LEAST, "it counted {largest:?}");
+            // As much code as there may be, and here it is as much as the first space had for itself.
+            let code = cpu.code_residency().code_bytes.get();
+            println!("Turn {turn}, space {space}, {kind:?}: {code} bytes of code.");
+            let alone = *alone.get_or_insert(code);
+            assert!(
+                code >= alone / 20 * 19,
+                "links hold what has gone: there was room for {code} bytes, and for {alone} at first"
+            );
+        }
+    }
 }
 
 /// Four CPUs run out of room again and again, at the same moment. Each makes room among its own blocks, so nobody waits for
