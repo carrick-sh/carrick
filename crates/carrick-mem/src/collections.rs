@@ -261,6 +261,7 @@ impl Way {
     ) -> &'a mut Tree<K, V, S, A> {
         let mut place = top;
         for turn in 0..self.turns {
+            S::step();
             let side = if self.right >> turn & 1 == 0 {
                 Side::Left
             } else {
@@ -321,6 +322,7 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
     pub fn get(&self, key: &K) -> Option<&V> {
         let mut place = &self.top;
         while let Some(entry) = place {
+            S::step();
             place = match key.cmp(&entry.key) {
                 Ordering::Less => &entry.left,
                 Ordering::Greater => &entry.right,
@@ -339,6 +341,7 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
     pub fn up_to(&self, key: &K) -> Option<(&K, &V)> {
         let (mut place, mut best) = (&self.top, None);
         while let Some(entry) = place {
+            S::step();
             place = if entry.key <= *key {
                 best = Some((&entry.key, &entry.value));
                 &entry.right
@@ -352,6 +355,7 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
     pub fn starting_at(&self, key: &K) -> Option<(&K, &V)> {
         let (mut place, mut best) = (&self.top, None);
         while let Some(entry) = place {
+            S::step();
             place = if entry.key >= *key {
                 best = Some((&entry.key, &entry.value));
                 &entry.left
@@ -380,6 +384,7 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
             while let Some(entry) = lowest
                 && entry.left.is_some()
             {
+                S::step();
                 way.turn(Side::Left);
                 down.turn(Side::Left);
                 lowest = &entry.left
@@ -405,6 +410,7 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
     fn way_to(&self, key: &K) -> Way {
         let (mut place, mut way) = (&self.top, Way::new());
         while let Some(entry) = place {
+            S::step();
             if cfg!(debug_assertions) {
                 let (left, right) = (height(&entry.left), height(&entry.right));
                 let level = left.abs_diff(right) <= 1 && entry.height == left.max(right) + 1;
@@ -503,6 +509,7 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Drop for Map<K, V, S, A> {
     fn drop(&mut self) {
         let mut tree = self.top.take();
         while let Some(mut entry) = tree {
+            S::step();
             tree = match entry.left.take() {
                 Some(mut left) => {
                     entry.left = left.right.take();

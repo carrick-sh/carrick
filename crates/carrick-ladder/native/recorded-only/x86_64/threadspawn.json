@@ -1,0 +1,40 @@
+{
+  "program": "threadspawn",
+  "arch": "x86_64",
+  "program_sha256": "217acdb0d7dd4ea980c638aff3189799ad2b98f2cd982c77c8f8ad699fa66dc1",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 20,
+  "stdout_sha256": "501445c4071ad4c222d5ec0f5b136e5f659ddccba3769514ffcfdf6e3d50a3e7",
+  "stdout": "spawn peak=14 of 14\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      56,
+      158
+    ],
+    "unnoticed": [
+      11,
+      14,
+      35,
+      131,
+      202,
+      218
+    ]
+  }
+}

@@ -360,7 +360,7 @@ An interrupt handler does three things: acknowledge, set a bit in `pending`, ret
 - Both architectures use four levels of 512 entries over 4 KiB pages, so one neutral walker serves both. The `Pte` trait only encodes and decodes one entry: absent (with spare bits for the kernel), table, or leaf.
 - **One rule replaces an architecture difference:** *a live leaf's frame never changes in place.* It goes through absent: clear, flush, wait, set. arm64 requires this. On x86 a copy-on-write break needs the same flush anyway. A thread that faults in the gap finds the address space's lock held, waits, and retries.
 - The kernel sets "accessed" when it maps, and learns "dirty" from a write fault. HVF can't do either in hardware, so nobody relies on it.
-- **Kernel mappings are fixed after boot:** the image, and a *direct window* where every byte of RAM appears at `DIRECT_BASE + gpa`. Kernel stacks live in a third area with guard pages; slots are added and reused, never unmapped. So there is no such thing as a kernel TLB flush.
+- **Kernel mappings are fixed after boot:** the image, and a *direct window* where every byte of RAM appears at `DIRECT_BASE + gpa`. Kernel stacks live in a third area with guard pages, and only they come and go. So a flush of kernel addresses is for them alone (`DESIGN.md` 3, STACK).
 
 **Caches.** `publish_code` is the only cache maintenance in the kernel. On arm64 it makes new bytes visible to instruction fetch; on x86 it's empty. Host writes need nothing extra, because both sides use ordinary cached memory. arm64 programs that generate code may do their own maintenance, as on Linux.
 
@@ -398,7 +398,7 @@ seen.store(g); active.store(B); next.store(0);
 
 **Why it can't deadlock.** The waiter needs each target to take one interrupt. A target is in user mode, in the kernel, spinning on any lock, asleep, or itself waiting for a flush. In all five, interrupts are on. (`core.md` differs here; see section 12.) The only masked stretches are a few instructions inside the leaf, and none of them waits. Holding a lock across `wait()` is slow but safe. The old design masked interrupts while spinning, so two CPUs could wait for each other until a five-second limit killed the run (#3226; the patch in `carrick-el1/src/lock.rs:7-31`).
 
-An idle CPU first calls `activate_kernel()`, so it is never interrupted for a flush.
+An idle CPU first calls `activate_kernel()`, so no program's flush ever interrupts it. A flush of kernel stacks does, because every CPU may know where they were. It sleeps with interrupts on, so it answers and sleeps again.
 
 ### A context switch
 
@@ -741,7 +741,7 @@ The timer and another CPU's interrupt are known to end `WFI` without an exit (`e
 | K5 | A user copy that faults returns to you. You repair it in thread context and try again. | not stated: **please confirm** |
 | K6 | A space is destroyed only when no CPU has it active | agrees |
 | K7 | Registers for system calls, signal frames and the vDSO live in a personality-and-architecture crate, over `Regs` and `Extra` | fits (M7) |
-| K8 | Kernel mappings are fixed after boot, except for stack slots, which are only added | fits; their stacks also have guard pages |
+| K8 | Kernel mappings are fixed after boot, except for stack slots, which come and go | fits; a slot that goes is flushed on every CPU, and the stacks also have guard pages |
 
 **Host interface: fits**
 
