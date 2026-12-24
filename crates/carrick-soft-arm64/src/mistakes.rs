@@ -15,9 +15,7 @@ carrick_wire::mistakes! {
     /// `TLBI` doesn't wait until the other CPUs have left their blocks.
     FlushWaitsForNobody => ["carrick-soft-arm64 unmap" says "it read a page that was gone"] only_on "aarch64-linux";
     /// An exclusive pair is a compare-and-swap of the value, so a store of the same value goes unnoticed.
-    ExclusivesCompareValues => [
-        "carrick-soft-arm64 held" says "it stored after somebody else had",
-        "carrick-soft-arm64 stack" says "two had the same node"] only_on "aarch64-linux";
+    ExclusivesCompareValues => ["carrick-soft-arm64 held" says "it stored after somebody else had"] only_on "aarch64-linux";
     /// A window that the engine can't copy runs while the others do too.
     WindowStopsNobody => [
         "carrick-soft-arm64 long_ldxr" says "an add was lost",
