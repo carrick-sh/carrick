@@ -3,6 +3,9 @@ carrick_wire::mistakes! {
     /// A thread is ready and a CPU sleeps, and nobody tells it.
     QueueDoesntWake => ["carrick-ladder two_threads_pass_a_token"
         says "one waits, and no CPU takes the other"] only_waits 1;
+    /// A CPU is told twice of each thread that is ready. It comes at the first one, so only the count shows that.
+    EachWakeTwice => ["carrick-ladder a_sleeping_cpu_is_woken_once"
+        says "2 wakes for one thread, and its CPU was asleep"];
     /// A CPU finds nothing to run and goes to sleep, though a thread has come meanwhile.
     SleepsBesideAThread => ["carrick-kernel sched::tests::no_cpu_sleeps_beside_a_thread"
         says "a CPU sleeps beside a thread"];
@@ -134,4 +137,7 @@ carrick_wire::mistakes! {
             says "waits for the one that has killed it: it slept",
         "carrick-ladder a_kill_while_every_cpu_computes"
             says "a killed program waits for programs that compute"];
+    /// Whoever has let go of the kernel's lock still seems to have it. So a call that sleeps meets the next one, which only comes
+    /// after it.
+    TheLastOneStillHasTheLock => ["carrick-ladder storm" says "only one process waits"];
 }

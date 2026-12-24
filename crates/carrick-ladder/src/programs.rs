@@ -4,7 +4,7 @@
 //! alone (no C, no assembler, no linker script). The ones with Rust's standard library are a Cargo package,
 //! `programs/std`.
 
-use crate::{early, toy::MAX_CODE};
+use crate::{early, forms, toy::MAX_CODE};
 use carrick_linux_abi::Call;
 use carrick_wire::wrong;
 use std::{
@@ -44,9 +44,15 @@ pub const WRITTEN: &[Call] = &[
     Call::Clone,
     Call::Fork,
     Call::Wait4,
+    Call::Waitid,
     Call::Getpid,
     Call::Getppid,
     Call::Gettid,
+    Call::Setpgid,
+    Call::Getpgid,
+    Call::Getpgrp,
+    Call::Setsid,
+    Call::Getsid,
     Call::SetTidAddress,
     Call::Exit,
     Call::ExitGroup,
@@ -101,6 +107,8 @@ pub enum ProgramKind {
     Std(Archive),
     /// Flat position-independent machine code for the toy personality (`<= 256` bytes).
     Toy,
+    /// The same, but for Linux and not a program by itself: it goes in front of one.
+    Front,
 }
 
 /// The first part of its file's name.
@@ -219,6 +227,11 @@ pub const REFUSES: Spec = linux("refuses");
 pub const SURROUNDINGS: Spec = linux("surroundings");
 /// Runs another one on real Linux and says how long that took: for `against-docker`.
 pub const TIMES: Spec = linux("times");
+/// Not a program by itself: [`Form::Child`] puts it in front of one.
+const IN_A_CHILD: Spec = Spec {
+    name: "in_a_child",
+    kind: ProgramKind::Front,
+};
 /// Ends with 0. It is `/bin/true` for the programs that are only recorded.
 pub const NOTHING: Spec = linux("nothing");
 
@@ -241,6 +254,8 @@ pub const CHILDREN: &[Spec] = &[
     linux("pingpong"),
     linux("maps"),
     linux("waits"),
+    linux("groups"),
+    linux("regroup"),
     linux("clones"),
     linux("null"),
     linux("descriptors"),
@@ -311,9 +326,26 @@ pub(crate) const fn in_archive(name: &'static str, archive: Archive) -> Spec {
 
 /// Every committed program, but for those of a slice that hasn't begun: [`early`].
 pub fn all() -> impl Iterator<Item = &'static Spec> {
-    let others = [&ASKS, &START, &REFUSES, &SURROUNDINGS, &TIMES, &NOTHING];
+    let others = [
+        &ASKS,
+        &START,
+        &REFUSES,
+        &SURROUNDINGS,
+        &TIMES,
+        &NOTHING,
+        &IN_A_CHILD,
+    ];
     let linux = LINUX.iter().chain(CHILDREN).chain(STD);
     linux.chain(TOY).chain(others)
+}
+
+/// Who runs a program. What it does is the same, but for a few that ask who they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    /// Its container starts with it, so it is process 1.
+    First,
+    /// Process 1 has forked, its child is the program, and process 1 ends as that did. [`forms`] has the file for it.
+    Child,
 }
 
 /// One way to run a Linux program. Of each there is a record from real Linux.
@@ -331,6 +363,7 @@ pub struct Case {
     pub env: &'static [&'static str],
     /// Another program that it runs, so that one has to be there too.
     pub brings: Option<&'static str>,
+    pub form: Form,
 }
 impl Case {
     /// Without arguments or an environment.
@@ -341,6 +374,36 @@ impl Case {
             args: &[],
             env: &[],
             brings: None,
+            form: Form::First,
+        }
+    }
+    /// The same in a child of process 1.
+    pub const fn in_a_child(self) -> Case {
+        Case {
+            form: Form::Child,
+            ..self
+        }
+    }
+    /// The case whose record says what this one does. In a child that is the same as in process 1, but for a few.
+    pub fn recorded_as(&self) -> Case {
+        let how = |case: &Case| (case.program, case.args, case.env, case.form);
+        let own = OTHERWISE_IN_A_CHILD
+            .iter()
+            .find(|own| how(own) == how(self));
+        own.copied().unwrap_or(Case {
+            form: Form::First,
+            ..*self
+        })
+    }
+    /// The file that runs.
+    pub fn file(&self, arch: TargetArch) -> io::Result<Vec<u8>> {
+        let program = committed_bytes(self.spec(), arch)?;
+        match self.form {
+            Form::First => Ok(program),
+            Form::Child => {
+                let front = committed_bytes(&IN_A_CHILD, arch)?;
+                Ok(forms::in_a_child(&program, &front, arch))
+            }
         }
     }
     pub fn spec(&self) -> &'static Spec {
@@ -394,13 +457,29 @@ const SLICE_2: &[Case] = &[
     Case::plain("untouched"),
     Case::plain("pipes"),
     Case::plain("thousand"),
-    Case::plain("storm"),
+    Case {
+        brings: Some("storm"),
+        ..Case::plain("storm")
+    },
+    // Without what still needs `kill` or `execve`.
+    Case {
+        name: "storm-exit-orphan",
+        args: &["exit", "orphan"],
+        ..Case::plain("storm")
+    },
     // The next two are for timing: more than a second each in Docker.
     Case::plain("forks"),
     Case::plain("pingpong"),
     // What the manuals leave open.
     Case::plain("maps"),
     Case::plain("waits"),
+    Case::plain("groups"),
+    Case::plain("regroup"),
+    Case {
+        name: "regroup-ignored",
+        args: &["ignored"],
+        ..Case::plain("regroup")
+    },
     Case::plain("clones"),
     Case::plain("null"),
     Case::plain("descriptors"),
@@ -467,6 +546,136 @@ const SLICE_2: &[Case] = &[
     Case::plain("waitpgid"),
 ];
 
+/// Cases of slice 2 that ask for something that nobody has written, in some form. `no_unwritten_case` in `tests/forms.rs` wants
+/// exactly these. So whoever writes the last call that one of them lacks takes it off here, and then it can't fall back unnoticed.
+/// Slice 2 closes when nothing is left.
+pub fn unfinished(arch: TargetArch) -> impl Iterator<Item = &'static str> {
+    let stays = wrong!(AFinishedOneStaysListed).then_some("forks");
+    let names = slice_2(arch).map(|case| case.name);
+    names.filter(move |name| UNFINISHED.contains(name) || stays == Some(*name))
+}
+const UNFINISHED: &[&str] = &[
+    "regroup",
+    "regroup-ignored",
+    "first_program",
+    "kills",
+    "kills-sigpipe",
+    "kills-abort",
+    "exitfork",
+    "rewrite",
+    "untouched",
+    "pipes",
+    "storm",
+    "maps",
+    "waits",
+    "clones",
+    "pages",
+    "sleepers",
+    "bigallocfree",
+    "bigread",
+    "brkheapgrow",
+    "budget_two_proc",
+    "clonestack",
+    "ctrel0",
+    "dsrconstantpool",
+    "dupclosestdin",
+    "execpermitchurn",
+    "execpermitchurn-execve",
+    "exitstatus127",
+    "fcntlstdio",
+    "forkaltstack",
+    "forkcow",
+    "forkfpregs",
+    "forkheapalloc",
+    "forkhighva",
+    "forksnapshot",
+    "getrandomflags",
+    "mailboxregs",
+    "mmapanonreuse",
+    "mmapcage",
+    "mmaprecl",
+    "mmapreuse",
+    "mmapzerofill",
+    "nativex18",
+    "nofiledefault",
+    "pagetablegrow",
+    "pidnsroot",
+    "pipeszcrossend",
+    "ppid",
+    "rlimitresource",
+    "rlimitroundtrip",
+    "robustlist",
+    "syscallregpreserve",
+    "waitexitstorm",
+    "waitpgid",
+];
+
+/// Cases of slice 2 that say something else in a child of process 1, because they ask for what only process 1 has: signals from
+/// inside its container don't end it, it inherits orphans, it has no parent, and it can't have a sibling. Each has a record of
+/// its own for that.
+pub fn otherwise_in_a_child(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
+    let cases = OTHERWISE_IN_A_CHILD.iter();
+    cases.filter(move |case| case.spec().is_for(arch))
+}
+const OTHERWISE_IN_A_CHILD: &[Case] = &[
+    Case {
+        name: "kills-in-a-child",
+        ..Case::plain("kills").in_a_child()
+    },
+    Case {
+        name: "kills-sigpipe-in-a-child",
+        args: &["sigpipe"],
+        ..Case::plain("kills").in_a_child()
+    },
+    Case {
+        name: "kills-abort-in-a-child",
+        args: &["abort"],
+        ..Case::plain("kills").in_a_child()
+    },
+    Case {
+        name: "groups-in-a-child",
+        ..Case::plain("groups").in_a_child()
+    },
+    Case {
+        name: "regroup-in-a-child",
+        ..Case::plain("regroup").in_a_child()
+    },
+    Case {
+        name: "regroup-ignored-in-a-child",
+        args: &["ignored"],
+        ..Case::plain("regroup").in_a_child()
+    },
+    Case {
+        name: "subshell-in-a-child",
+        ..Case::plain("subshell").in_a_child()
+    },
+    Case {
+        name: "inherits-in-a-child",
+        ..Case::plain("inherits").in_a_child()
+    },
+    Case {
+        name: "storm-in-a-child",
+        ..Case::plain("storm").in_a_child()
+    },
+    Case {
+        name: "storm-exit-orphan-in-a-child",
+        args: &["exit", "orphan"],
+        ..Case::plain("storm").in_a_child()
+    },
+    Case {
+        name: "clones-in-a-child",
+        ..Case::plain("clones").in_a_child()
+    },
+    Case {
+        name: "mailboxregs-in-a-child",
+        ..Case::plain("mailboxregs").in_a_child()
+    },
+    Case {
+        name: "pidnsroot-in-a-child",
+        ..Case::plain("pidnsroot").in_a_child()
+    },
+];
+
 #[derive(Debug)]
 pub enum BuildError {
     Io(io::Error),
@@ -494,7 +703,9 @@ pub fn programs_dir() -> PathBuf {
 
 pub fn source_path(spec: &Spec) -> PathBuf {
     match spec.kind {
-        ProgramKind::Linux | ProgramKind::Toy => programs_dir().join(format!("{}.rs", spec.name)),
+        ProgramKind::Linux | ProgramKind::Toy | ProgramKind::Front => {
+            programs_dir().join(format!("{}.rs", spec.name))
+        }
         ProgramKind::Std(_) => std_dir().join(format!("src/bin/{}.rs", spec.name)),
     }
 }
@@ -508,7 +719,7 @@ pub fn committed_path(spec: &Spec, arch: TargetArch) -> PathBuf {
     let file = match spec.kind {
         ProgramKind::Linux => format!("{}.{}", spec.name, arch.name()),
         ProgramKind::Std(Archive(archive)) => format!("{archive}.{}.tar.xz", arch.name()),
-        ProgramKind::Toy => format!("{}.{}.bin", spec.name, arch.name()),
+        ProgramKind::Toy | ProgramKind::Front => format!("{}.{}.bin", spec.name, arch.name()),
     };
     programs_dir().join(file)
 }
@@ -516,7 +727,7 @@ pub fn committed_path(spec: &Spec, arch: TargetArch) -> PathBuf {
 pub fn committed_bytes(spec: &Spec, arch: TargetArch) -> io::Result<Vec<u8>> {
     let path = committed_path(spec, arch);
     match spec.kind {
-        ProgramKind::Linux | ProgramKind::Toy => fs::read(path),
+        ProgramKind::Linux | ProgramKind::Toy | ProgramKind::Front => fs::read(path),
         ProgramKind::Std(_) => {
             let mut tar = Command::new("tar");
             tar.args(["--extract", "--to-stdout", "--file"]);
@@ -574,7 +785,7 @@ pub fn build(spec: &Spec, arch: TargetArch, work_dir: &Path) -> Result<Vec<u8>, 
                 target.join(arch.musl()).join("release").join(spec.name),
             )?)
         }
-        ProgramKind::Toy => {
+        ProgramKind::Toy | ProgramKind::Front => {
             let file_name = copied()?;
             let at_4m = compile(spec, arch, work_dir, &file_name, "0x400000", true)?;
             if at_4m.len() > MAX_CODE {

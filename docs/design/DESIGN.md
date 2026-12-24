@@ -205,7 +205,7 @@ pub const fn index(n: u64) -> usize;  pub const fn low_half(n: u64) -> u32;  pub
 
 **Where the shared records go.** The loader puts them behind the kernel, each on a page of its own: the boot record, one crash record for each CPU, the slot table, one trace ring for each CPU, the seed. Then comes a place for whoever starts the machine, such as a test's own page, and `free_base` is the page after that. The table is 10 MiB of addresses, and the host finds memory only for what is touched. `load` takes what the kernel file can't know, and returns the record as the guest will read it. So nobody fills in a zero for somebody else to replace, or works the places out again.
 
-**Each CPU counts its own work,** in its trace ring, where the host can read it at any time. `Sys::count` is the one way in. An exact count in a test is how we notice an operation that has become more expensive.
+**Each CPU counts its own work,** in its trace ring, where the host can read it at any time. `Sys::count` is the one way in. An exact count in a test is how we notice an operation that has become more expensive. A checked build also notes there when a CPU finds the kernel's lock taken, and by whom: so a test can know that two CPUs were at it together (SLICE2.md, 2.10).
 
 ### 4.2 The backend (`carrick-machine`)
 
@@ -768,6 +768,8 @@ The sizes help us share out the work. No slice stops or closes because of one.
 | **6** | `pwrite64` `pwritev` `mkdir` `mkdirat` `rmdir` `unlink` `unlinkat` `rename` `renameat` `renameat2` `link` `symlink` `symlinkat` `mknodat` `chmod` `fchmod` `fchmodat` `chown` `fchown` `lchown` `fchownat` `utimensat` `ftruncate` `fallocate` `fsync` `fdatasync` `sync_file_range` `statfs` `fstatfs` `flock` `fchdir` `copy_file_range` `sendfile` `msync` `listxattr` `llistxattr` `flistxattr` `fsetxattr` |
 | **7** | `getresuid` `getresgid` `setuid` `setgid` `setreuid` `setregid` `setresuid` `setresgid` `getgroups` `setgroups` `capget` `capset` `getpriority` `setpriority` `socket` `connect` `bind` `listen` `accept4` `getsockname` `getpeername` `getsockopt` `setsockopt` `sendto` `recvfrom` `sendmsg` `recvmsg` |
 | **later** | `shmget` `shmat` `shmdt` `shmctl` `io_uring_setup` `io_uring_enter` `inotify_init1` `inotify_add_watch` `pkey_alloc` `name_to_handle_at` `seccomp` |
+
+**`setpgid`, `getpgid`, `getpgrp`, `setsid` and `getsid` came earlier,** in slice 2, because a wait and a `kill` can mean a group (`SLICE2.md`, 2.6). #4438 still sorts by the table. The programs that use them are about job control, which is slice 5's.
 
 **The files under `/proc`, `/sys` and `/dev`.** Each comes with the first slice whose job opens it. I traced those jobs on real Linux. The pipeline of slice 3 and the `sort` of slice 4 open none of them. `find`, `tar`, `cp`, `mv` and a build open three. `apt` with `tmux` and `nginx`, in a terminal, opens most of the others, and slice 7 also brings the rest of what the census saw. It never saw `/dev/fd/<n>`, `/dev/stdin`, `/dev/stdout` and `/dev/stderr`, but bash opens them for `<(...)` and `>/dev/stderr`. They are links into `/proc/self/fd`, so they come with it. `sort_probes` sorts #4438's programs by this table, and stops at a file that isn't in it.
 

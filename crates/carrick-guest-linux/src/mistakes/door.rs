@@ -3,6 +3,8 @@ carrick_wire::mistakes! {
     /// A program makes a call that we don't have, and nobody hears of that.
     UnknownCallNotCounted => ["carrick-ladder on_carrick::an_unknown_call_is_counted"
         says "unknown calls were counted"];
+    /// A call that somebody has written is gone again. It's counted, but who looks?
+    ACallGetsLost => ["carrick-ladder no_unwritten_case" says "unwritten calls again"];
     /// A program without `rseq` still gets to that call, and it alone. Every other call of a feature that is off is
     /// refused.
     RseqStaysReachable => [

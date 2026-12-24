@@ -271,6 +271,7 @@ mod carrick {
             "has_stack",
             "is_started",
             "a thread could run, and nobody has queued it",
+            "lets_go_of_it",
         ] {
             assert!(has(&BOTH, name), "{name:?} has another name now");
             assert!(!has(&SHIPS, name), "{name:?} is in the kernel that ships");

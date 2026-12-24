@@ -54,6 +54,9 @@ fn go<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
+    if wrong!(ACallGetsLost) && call == Call::Dup3 {
+        return Err(Early::Unwritten);
+    }
     match call {
         Call::Clone => passed.to(|args| process::clone(cx, me, args)),
         Call::Fork => answer(process::fork(cx, me)),
@@ -63,6 +66,11 @@ where
         Call::Getpid => answer(process::getpid(cx, me)),
         Call::Getppid => answer(process::getppid(cx, me)),
         Call::Gettid => answer(process::gettid(cx, me)),
+        Call::Setpgid => passed.to(|args| process::setpgid(cx, me, args)),
+        Call::Getpgid => passed.to(|args| process::getpgid(cx, me, args)),
+        Call::Getpgrp => answer(process::getpgrp(cx, me)),
+        Call::Setsid => answer(process::setsid(cx, me)),
+        Call::Getsid => passed.to(|args| process::getsid(cx, me, args)),
         Call::SchedYield => answer(process::sched_yield(cx, me)),
 
         Call::Read => passed.to(|args| files::read(cx, me, args)),

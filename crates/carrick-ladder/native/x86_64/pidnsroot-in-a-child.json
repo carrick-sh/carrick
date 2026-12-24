@@ -1,0 +1,16 @@
+{
+  "program": "pidnsroot",
+  "arch": "x86_64",
+  "program_sha256": "f0d84ce9bfeb2b7e0f201fbbd16e372320311b3fad0d2e4efc4cd7e826649730",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 96,
+  "stdout_sha256": "72d547c888bf0220e966c4ac0f5f04c39fe248d20691d66b411be528196143f0",
+  "stdout": "parent_is_init=true\nchild_parent_is_me=true\nwait_returned_child=true\nchild_pid_eq_fork_ret=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
