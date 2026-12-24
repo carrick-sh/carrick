@@ -1,9 +1,9 @@
 //! What the programs from the manual pages need beside their questions. `programs::build` puts this file beside each program, and
 //! `mod shared;` takes it in. Nobody needs all of it.
 //!
-//! **A program always ends, and it says what was wrong,** whatever a kernel answers. So what a question is about is printed as it
-//! came, also if it's an error. A call that the program can't do without goes through [`must`]. And a process that waits for
-//! another one hears if that is gone, because each side of a [`Pipe`] closes the end that it doesn't use.
+//! **A program ends and says what was wrong if a kernel doesn't have one of its calls.** What a question is about is printed as it
+//! came, errors too. What the program can't do without goes through [`must`]. Whoever waits at a [`Pipe`] hears if the other side is
+//! gone, because each closes the end that it doesn't use. Whoever waits for a signal doesn't: if that never comes, only a limit helps.
 #![allow(dead_code)]
 
 use core::{
