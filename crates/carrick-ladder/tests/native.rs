@@ -165,8 +165,9 @@ fn every_record_has_its_case() {
         assert!(lonely.is_empty(), "no list has a case for {lonely:?}");
     }
 }
-/// Linux says the same on both CPUs, but for these three. `O_LARGEFILE` has another number on each, only arm64 looks away
-/// from an address's top byte, and only x86-64 has `dup2` and `poll`.
+/// Linux says the same on both CPUs, but for these four. `O_LARGEFILE` has another number on each, only arm64 looks away
+/// from an address's top byte, and only x86-64 has `dup2` and `poll`. The lowest address that a program may map is 65536 on
+/// x86-64 and 32768 on arm64: `mmap_min_addr` in proc_sys_vm(5), as Debian and Ubuntu build it.
 #[test]
 fn both_cpus_say_the_same() {
     use carrick_ladder::{native::record_of, programs::TargetArch};
@@ -180,7 +181,7 @@ fn both_cpus_say_the_same() {
             differ.push(case.name)
         }
     }
-    assert_eq!(differ, ["maps", "null", "descriptors"]);
+    assert_eq!(differ, ["maps", "mappings", "null", "descriptors"]);
 }
 
 /// Slice 2 has the old carrick's programs that `docs/design/linux-tests.md` gives it, and no other.
