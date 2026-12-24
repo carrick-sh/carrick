@@ -55,7 +55,7 @@ carrick_wire::mistakes! {
     /// that is their second one.
     LoansAreSoughtInOnePlace => ["carrick-soft-arm64 a_swapped_pair_stays_in_translated_code" says "times for 0x40220000"] only_on "aarch64-linux";
     /// A piece of a large page counts as a small page once it has moved to its second place.
-    MovedLoansAreSmall => ["carrick-soft tlb::tests::a_lent_page_has_one_of_two_places" says "a piece of a large page is still lent"] only_on "x86_64";
+    MovedLoansAreSmall => ["carrick-soft tlb::layout_pin_tests::a_lent_page_has_one_of_two_places" says "a piece of a large page is still lent"] only_on "x86_64";
 
     // Storing.
     /// A helper stores the same bytes twice, as C's `memcpy` does with a short piece (bug 6).
