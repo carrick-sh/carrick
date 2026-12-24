@@ -2,7 +2,7 @@
 //!
 //! It knows nothing of registers, of files or of a program's memory: `process.rs` has the calls. So the model `families`
 //! in `carrick-kernel` can run this very file.
-use carrick_kernel::ForkReady;
+use carrick_kernel::{ForkReady, Forked};
 use carrick_linux_abi::{Pid, WaitStatus};
 use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Sys, Vacant};
 use carrick_sync::{
@@ -84,6 +84,8 @@ enum Person<S: Sys> {
         member: Ref<Member<S>>,
         /// `None` for the first process, and for whoever outlives that.
         parent: Option<Pid>,
+        /// To end it, or to tell it something. `None` for the first process until it has a thread, and until then nobody else is there.
+        reach: Option<Forked<S>>,
     },
     /// It has ended, and nobody has waited for it.
     Left,
@@ -117,14 +119,18 @@ impl<S: Sys> Known<S> {
         }
         None
     }
-    fn begins(&mut self, member: Ref<Member<S>>, parent: Option<Pid>) {
+    fn begins(&mut self, member: Ref<Member<S>>, parent: Option<Pid>, reach: Option<Forked<S>>) {
         let person = self.people.get_mut(&member.pid);
         let person = must(person, "a process begins, and nobody has kept its number");
         check(
             matches!(person, Person::Comes),
             "two processes begin with one number",
         );
-        *person = Person::Lives { member, parent }
+        *person = Person::Lives {
+            member,
+            parent,
+            reach,
+        }
     }
     fn living(&self, who: Pid) -> Option<&Ref<Member<S>>> {
         match self.people.get(&who)? {
@@ -134,17 +140,18 @@ impl<S: Sys> Known<S> {
     }
     /// It has ended, and its parent hears of that in this same hold. Drop what comes back once the lock is open.
     #[must_use]
-    fn loses(&mut self, at: &mut At<'_, FamilyL>, pid: Pid, how: WaitStatus) -> Ref<Member<S>> {
+    fn loses(&mut self, at: &mut At<'_, FamilyL>, pid: Pid, how: WaitStatus) -> Person<S> {
         let person = must(self.people.get_mut(&pid), "nobody knows who leaves");
-        let (member, parent) = match mem::replace(person, Person::Left) {
-            Person::Lives { member, parent } => (member, parent),
+        let gone = mem::replace(person, Person::Left);
+        let parent = match &gone {
+            Person::Lives { parent, .. } => *parent,
             Person::Comes | Person::Left => stop("a process leaves that isn't there"),
         };
         match parent.and_then(|parent| self.living(parent)) {
             Some(parent) => parent.children.with(at, |all, _| all.ends(pid, how)),
             None => drop(self.people.remove(&pid)),
         }
-        member
+        gone
     }
 }
 
@@ -174,7 +181,7 @@ impl<'a, S: Sys> Leaving<'a, S> {
         }
     }
     /// Its own parent hears of its end, and then whoever waits may get its children too.
-    fn goes(&mut self, known: &mut Known<S>, at: &mut At<'_, FamilyL>) -> Ref<Member<S>> {
+    fn goes(&mut self, known: &mut Known<S>, at: &mut At<'_, FamilyL>) -> Person<S> {
         let gone = known.loses(at, self.who.pid, self.how);
         if let Some((heir, _)) = self.heir.take() {
             heir.children.with(at, |all, _| all.one_has_left())
@@ -184,11 +191,7 @@ impl<'a, S: Sys> Leaving<'a, S> {
     /// One hold. If no child is left, the process leaves in this same hold, because until then somebody else may leave it one.
     /// Drop what comes back once the lock is open. `None` if there may be more children.
     #[must_use]
-    fn goes_on(
-        &mut self,
-        known: &mut Known<S>,
-        at: &mut At<'_, FamilyL>,
-    ) -> Option<Ref<Member<S>>> {
+    fn goes_on(&mut self, known: &mut Known<S>, at: &mut At<'_, FamilyL>) -> Option<Person<S>> {
         #[cfg(carrick_planted)]
         if self.looked {
             return Some(self.goes(known, at));
@@ -269,6 +272,8 @@ impl From<NoMemory> for NoChild {
         NoChild::NoMemory
     }
 }
+/// No process has the number.
+pub(crate) struct NobodyThere;
 impl<S: Sys> Member<S> {
     pub(crate) fn pid(&self) -> Pid {
         self.pid
@@ -285,7 +290,43 @@ impl<S: Sys> Member<S> {
     /// Before that process has a thread, so its launch can still fail. Then it [`never_ran`](Member::never_ran).
     pub(crate) fn begins(member: &Ref<Member<S>>, at: &mut At<'_, Top>) {
         let known = &member.family.known;
-        known.with(at, |known, _| known.begins(member.clone(), None))
+        known.with(at, |known, _| known.begins(member.clone(), None, None))
+    }
+    /// The first process has a thread from now on. Everybody else gets this in the hold in which it comes.
+    pub(crate) fn has_come(&self, at: &mut At<'_, Top>, it: Forked<S>) {
+        let before = self
+            .family
+            .known
+            .with(at, |known, _| match known.people.get_mut(&self.pid) {
+                Some(Person::Lives { reach, .. }) => reach.replace(it),
+                Some(Person::Comes | Person::Left) | None => {
+                    stop("a process that nobody knows has a thread")
+                }
+            });
+        check(before.is_none(), "a process has two first threads")
+    }
+    /// Tells the process with this number something, under the family's lock. So it can't leave meanwhile, and its number can't
+    /// be somebody else's. Whoever has ended is still there until its parent has waited for it, and doesn't listen any more.
+    pub(crate) fn tells(
+        &self,
+        at: &mut At<'_, Top>,
+        whom: Pid,
+        tell: impl FnOnce(&mut At<'_, FamilyL>, &Forked<S>),
+    ) -> Result<(), NobodyThere> {
+        (self.family.known).with(at, |known, at| match known.people.get(&whom) {
+            Some(Person::Lives { reach, .. }) => {
+                tell(
+                    at,
+                    must(
+                        reach.as_ref(),
+                        "somebody runs before the first process has a thread",
+                    ),
+                );
+                Ok(())
+            }
+            Some(Person::Left) => Ok(()),
+            Some(Person::Comes) | None => Err(NobodyThere),
+        })
     }
     /// The process's object goes. If its thread has left, the family has forgotten it by now, and somebody else may have
     /// its number. If it never had one, that is still to do, or the two would keep each other for ever.
@@ -332,8 +373,8 @@ impl<S: Sys> Member<S> {
             let forked = ready.commit(at, |_| Ok::<_, Killed>(()))?;
             self.children
                 .with(at, |all, _| all.gets(place, pid, Life::Lives));
-            known.begins(member, Some(self.pid));
-            Ok(forked)
+            known.begins(member, Some(self.pid), Some(forked));
+            Ok(())
         });
         if done.is_err() && !wrong!(KilledForkKeepsTheNumber) {
             self.forgets(at, pid)

@@ -1,18 +1,21 @@
 //! Signals: who gets one, and what a program wants done with it.
 //!
-//! Nobody sends one yet: that is 2.7 of slice 2. And nobody can handle one before slice 5. A program can say already what it
-//! wants, and hear what it has said.
+//! A program can say what it wants, and hear what it has said. Nobody can handle a signal before slice 5: here it can only end a
+//! process, wait, or do nothing. That is 2.7 of slice 2, and so far only the first of the three is there.
 //!
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
     CpuOf, LengthOf, LinuxRegs, PlaceOrNull, arguments,
+    family::NobodyThere,
     linux::{Early, LinuxThread},
 };
 use carrick_arch::Arch;
-use carrick_kernel::Cx;
-use carrick_linux_abi::{Errno, MaskChange, SigAction, SigStack, Signal, SignalSet, Tid, Whom};
+use carrick_kernel::{Cx, Forked, Kill};
+use carrick_linux_abi::{
+    Errno, MaskChange, SigAction, SigStack, Signal, SignalSet, Status, Tid, Whom,
+};
 use carrick_mem::{Array, NoMemory, Sys};
-use carrick_sync::{At, Law, Level, Locked, SignalsL, Top};
+use carrick_sync::{At, FamilyL, Law, Level, Locked, SignalsL, Top};
 use carrick_wire::{must, wrong};
 
 /// What a process wants done with each signal. All its threads have the same, and a child begins with a copy: fork(2).
@@ -90,18 +93,41 @@ impl<S: Sys> OfThread<S> {
 }
 
 arguments! {
-    pub(crate) unwritten struct KillArgs {
+    pub(crate) struct KillArgs {
         whom: Whom | ESRCH,
         signal: Option<Signal> | EINVAL,
     }
 }
-/// kill(2). Nobody there (ESRCH) comes before a bad signal (EINVAL).
+/// kill(2). Nobody there (ESRCH) comes before a bad signal (EINVAL). It answers before the other one has ended.
+///
+/// So far it ends one process, with SIGTERM or SIGKILL, and doesn't ask what that one has said about its signals.
 pub(crate) fn kill<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: KillArgs,
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: KillArgs,
 ) -> Result<(), Early> {
-    Err(Early::Unwritten)
+    let Whom::One(whom) = args.whom.read()? else {
+        return Err(Early::Unwritten);
+    };
+    let signal = args.signal.read();
+    let mut done = Ok(());
+    let send = |at: &mut At<'_, FamilyL>, it: &Forked<S>| match signal {
+        Ok(None) => {}
+        Ok(Some(signal @ (Signal::SIGTERM | Signal::SIGKILL))) => {
+            // It counts from now on. Whatever comes later finds that the process has ended: #4698, fact 1.
+            if wrong!(EverySignalIsSigkill) {
+                return it.process.end(at, Kill::Asked);
+            }
+            it.process.end_as(at, Status::Signalled(signal).into())
+        }
+        Ok(Some(_)) => done = Err(Early::Unwritten),
+        Err(_) => {}
+    };
+    let member = &me.process.family.member;
+    let found = member.tells(&mut cx.at, whom, send);
+    found.map_err(|NobodyThere| Errno::ESRCH)?;
+    signal?;
+    done
 }
 arguments! {
     pub(crate) unwritten struct TkillArgs {

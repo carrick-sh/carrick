@@ -197,6 +197,11 @@ impl<S: Sys> ThreadRole<S> for LinuxThread<S>
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
+    fn begins(&self, cx: &mut Cx<'_, S>) {
+        let (process, thread) = (cx.process().clone(), cx.thread().clone());
+        let member = &self.process.family.member;
+        member.has_come(&mut cx.at, Forked { process, thread })
+    }
     /// Linux doesn't look at the number in an arm64 program's `svc`.
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         door::enter(cx, self)

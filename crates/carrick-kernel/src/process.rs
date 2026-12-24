@@ -75,8 +75,13 @@ impl<S: Sys> Process<S> {
             Kill::Asked => How::Killed,
             Kill::OutOfMemory => How::OutOfMemory,
         };
+        self.end_as(at, End { how, code: 0 })
+    }
+    /// For its own personality only, because a code means something in its terms alone: one of its programs ends another.
+    /// The first one wins here too. So whoever comes later doesn't change what the process's parent hears.
+    pub fn end_as<H: Level>(&self, at: &mut At<'_, H>, end: End) {
         self.members.with(at, |members, at| {
-            members.end(at, End { how, code: 0 });
+            members.end(at, end);
             if let Some(thread) = &members.thread {
                 thread.hurry(at)
             }

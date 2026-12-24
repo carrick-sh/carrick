@@ -126,12 +126,14 @@ const WRITE: u64 = 1;
 const CLOSE: u64 = 3;
 const CLONE: u64 = 56;
 const WAIT4: u64 = 61;
+const KILL: u64 = 62;
 const FCNTL: u64 = 72;
 const EXIT_GROUP: u64 = 231;
 const PPOLL: u64 = 271;
 const DUP3: u64 = 292;
 const SIGCHLD: u64 = 17;
 const SIGKILL: u64 = 9;
+const SIGTERM: u64 = 15;
 
 /// A child writes from a page that it has with its parent, and there is no memory for its page tables. That is nobody's
 /// mistake, so it can't be EFAULT: the child is killed, and its parent hears of it.
@@ -255,12 +257,17 @@ impl Family {
     }
     /// It waits for this child, and that has to have ended well.
     fn waits_for_a_good_one(&mut self, number: u32) {
-        self.0.push(Step::Store(OWN, u64::MAX << 32));
+        self.waits_for_an_end(number, 0)
+    }
+    /// It waits for this child, and gets this status: wait(2). A signal is in its lowest bits.
+    fn waits_for_an_end(&mut self, number: u32, status: u64) {
+        const BEFORE: u64 = u64::MAX << 32;
+        self.0.push(Step::Store(OWN, BEFORE));
         self.0.push(Step::Call([WAIT4, number.into(), OWN]));
         self.back(WRONG, number);
         self.0.push(Step::Load(OWN));
         let back = self.here().0 - WRONG.0;
-        let n = u64::MAX << 32;
+        let n = BEFORE | status;
         self.0.push(Step::Until { back, n })
     }
     /// It waits, and has nobody to wait for.
@@ -281,9 +288,18 @@ fn linux() -> Host {
         run::<FakeCpu>(record, cpu, |kinds, at| kinds.add(at, Linux::default()))
     })
 }
-/// This process and its children are the whole container. Lets go of these places one after the other, each time after all
-/// that can happen has happened. Then the first process has to end well.
+/// A wait takes the children in the order in which they came, or the first process doesn't end well.
 fn in_this_order(family: Family, begins: Begin, places: &[u64]) {
+    let news = goes_through(family, begins, places);
+    let well = news.contains(&(1, EXITED));
+    assert!(
+        well,
+        "a wait takes them in the order in which they came: {news:?}"
+    )
+}
+/// This process and its children are the whole container. Lets go of these places one after the other, each time after all
+/// that can happen has happened. Says what the host has heard of the first process.
+fn goes_through(family: Family, begins: Begin, places: &[u64]) -> Vec<(u32, News)> {
     let mut host = linux();
     places.iter().for_each(|&at| host.hold(at));
     let mut slow = Slow::new(PAGE);
@@ -299,12 +315,8 @@ fn in_this_order(family: Family, begins: Begin, places: &[u64]) {
         host.let_go(at);
         slow.serve(&mut host, |_, _| ());
     }
-    assert!(
-        slow.news.contains(&(1, EXITED)),
-        "a wait takes them in the order in which they came: {:?}",
-        slow.news
-    );
-    stop(host)
+    stop(host);
+    slow.news
 }
 /// Two children have ended before their parent waits for any. It gets the one that it made first, though that one ended last:
 /// #4694, fact 1, on real Linux.
@@ -476,6 +488,46 @@ fn a_status_without_a_place() {
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
         stop(host)
+    })
+}
+/// Two signals come to a child before it takes another step, and either would end it. The first one does, also if the second one
+/// is SIGKILL: #4698, fact 1, on real Linux.
+#[test]
+fn the_first_deadly_signal_counts() {
+    let rows: [&[u64]; 4] = [
+        &[SIGTERM],
+        &[SIGKILL],
+        &[SIGTERM, SIGKILL],
+        &[SIGKILL, SIGTERM],
+    ];
+    // Where each child is held while its signals come, and before that its parent.
+    let places = |row: u64| (FIRST + 16 * row, SECOND + 16 * row);
+    let mut all = Family::new();
+    let children = [0, 1, 2, 3].map(|row| {
+        let child = all.here();
+        all.comes_to(places(row).0);
+        all.ends();
+        child
+    });
+    let begins = all.here();
+    let mut order = Vec::new();
+    for (row, (signals, child)) in (0..).zip(rows.iter().zip(children)) {
+        let (childs, parents) = places(row);
+        let number = u32::try_from(row).expect("small") + 2;
+        all.forks(child, number);
+        all.comes_to(parents);
+        for signal in *signals {
+            all.asks([KILL, number.into(), *signal], ().into())
+        }
+        all.waits_for_an_end(number, signals[0]);
+        all.waits_for_nobody();
+        order.extend([parents, childs])
+    }
+    all.ends();
+    alone("the_first_deadly_signal_counts", || {
+        let news = goes_through(all, begins, &order);
+        let well = news.contains(&(1, EXITED));
+        assert!(well, "the first signal that ends it says how: {news:?}")
     })
 }
 /// Somebody kills a process that is in the middle of a fork: it has all but its child's kernel stack. So its commit refuses, and

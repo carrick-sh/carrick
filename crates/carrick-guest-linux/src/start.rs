@@ -38,7 +38,7 @@ impl<S: Sys> Default for OfProcess<S> {
 impl<S: Sys> OfProcess<S> {
     /// For a child, before its fork is committed.
     pub(crate) fn copy<H: Level>(&self, at: &mut At<'_, H>) -> Self {
-        let limits = self.limits.with(at, |all, _| AllLimits(all.0.clone()));
+        let limits = self.limits.with(at, |all, _| AllLimits(all.0));
         let limits = Locked::new(limits);
         OfProcess { limits }
     }

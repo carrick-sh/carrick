@@ -150,7 +150,7 @@ fn has_a_child(at: &mut At<'_, Top>, parent: &Member<Fake>) -> Ref<Member<Fake>>
     let Unborn { member, place } = child;
     parent.family.known.with(at, |known, at| {
         (parent.children).with(at, |all, _| all.gets(place, member.pid, Life::Lives));
-        known.begins(member.clone(), Some(parent.pid))
+        known.begins(member.clone(), Some(parent.pid), None)
     });
     member
 }
