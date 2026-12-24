@@ -6,7 +6,7 @@
 //! trusts the address — mem.rs:81), so a child's "private" write can corrupt
 //! the parent's shared page. Run under `--fs host`. Cross-fork sentinel.
 
-use conformance_probes::{Child, report};
+use conformance_probes::{Child, must, report};
 
 fn main() {
     unsafe {
@@ -48,7 +48,7 @@ fn main() {
             libc::_exit(0);
         }
         let child = Child::of(pid);
-        libc::close(fds[1]);
+        must(libc::close(fds[1]));
         let mut b = [0u8; 1];
         libc::read(fds[0], b.as_mut_ptr() as *mut libc::c_void, 1);
         let child_ended_well = child.ended() == 0;
