@@ -34,18 +34,24 @@ fn whom_a_number_means() {
 fn what_a_fork_asks_of_clone() {
     const SIGCHLD: u64 = 17;
     const VM: u64 = 0x100;
-    for (raw, is_one) in [
-        (SIGCHLD, true),
+    for (raw, is_one, sends) in [
+        (SIGCHLD, true, Some(17)),
         // What is above says nothing.
-        (1 << 32 | SIGCHLD, true),
-        (1 << 63 | SIGCHLD, true),
-        (0, false),
-        (1 << 32, false),
-        (SIGCHLD - 1, false),
-        (SIGCHLD | VM, false),
+        (1 << 32 | SIGCHLD, true, Some(17)),
+        (1 << 63 | SIGCHLD, true, Some(17)),
+        (0, true, None),
+        (1 << 32, true, None),
+        (SIGCHLD - 1, true, Some(16)),
+        (64, true, Some(64)),
+        // Real Linux makes these children too, and they send nothing.
+        (65, true, None),
+        (255, true, None),
+        (SIGCHLD | VM, false, Some(17)),
     ] {
         let flags = CloneFlags::from_any_arg(raw);
         assert_eq!(flags.is_a_fork(), is_one, "{raw:#x}");
+        let sends = sends.and_then(Signal::new);
+        assert_eq!(flags.at_its_end(), sends, "at the end of {raw:#x}");
     }
 }
 #[test]
@@ -123,6 +129,69 @@ fn a_set_has_a_bit_for_each_signal() {
         assert!(!so_far.without(one).has(signal));
     }
     assert_eq!(bytes_of(&so_far), [0xff; 8]);
+}
+
+const WNOHANG: u64 = 1;
+const WSTOPPED: u64 = 2;
+const WEXITED: u64 = 4;
+const WCONTINUED: u64 = 8;
+const WNOWAIT: u64 = 1 << 24;
+const WNOTHREAD: u64 = 1 << 29;
+const WALL: u64 = 1 << 30;
+const WCLONE: u64 = 1 << 31;
+fn of_wait4(flags: u64) -> Option<WaitOptions> {
+    WaitOptions::from_arg(flags)
+}
+fn of_waitid(flags: u64) -> Option<WaitOptions> {
+    WaitidOptions::from_arg(flags).map(|WaitidOptions(how)| how)
+}
+/// wait(2). Linux is asked below which of them it takes.
+#[test]
+fn how_a_wait_goes() {
+    let says = |how: WaitOptions| (how.at_once(), how.only_looks(), how.for_ends(), how.sees());
+    // What `wait4` makes of it, and what `waitid` does.
+    let plain = (false, false, true, Sees::Ordinary);
+    let at_once = (true, false, true, Sees::Ordinary);
+    for (flags, wait4, waitid) in [
+        (0, Some(plain), None),
+        (WNOHANG, Some(at_once), None),
+        (WEXITED, None, Some(plain)),
+        (WEXITED | WNOHANG, None, Some(at_once)),
+        (
+            WEXITED | WNOWAIT,
+            None,
+            Some((false, true, true, Sees::Ordinary)),
+        ),
+        (WNOWAIT, None, None),
+        (
+            WSTOPPED,
+            Some(plain),
+            Some((false, false, false, Sees::Ordinary)),
+        ),
+        (
+            WCONTINUED | WNOHANG,
+            Some(at_once),
+            Some((true, false, false, Sees::Ordinary)),
+        ),
+        (WNOTHREAD, Some(plain), None),
+        (
+            WCLONE | WSTOPPED,
+            Some((false, false, true, Sees::Clones)),
+            Some((false, false, false, Sees::Clones)),
+        ),
+        (
+            WALL | WSTOPPED,
+            Some((false, false, true, Sees::All)),
+            Some((false, false, false, Sees::All)),
+        ),
+        (WALL | WCLONE, Some((false, false, true, Sees::All)), None),
+        (16, None, None),
+    ] {
+        for flags in [flags, 1 << 32 | flags] {
+            assert_eq!(of_wait4(flags).map(says), wait4, "{flags:#x} for wait4");
+            assert_eq!(of_waitid(flags).map(says), waitid, "{flags:#x} for waitid");
+        }
+    }
 }
 
 /// As `waitid` gets them.
@@ -248,6 +317,24 @@ mod linux {
                     unsafe { libc::syscall(host::SYS_WAITID.into(), kind, id, 0, options, 0) };
                 let why = std::io::Error::last_os_error().raw_os_error();
                 assert_eq!((says, why), (-1, Some(want)), "{kind:#x} and {id:#x}");
+            }
+        }
+    }
+    /// Each flag alone, and each two together. This process has no children, so whatever is allowed is ECHILD.
+    #[test]
+    fn linux_takes_the_same_options() {
+        for one in 0..32 {
+            for other in 0..32 {
+                let flags = 1 << one | 1 << other;
+                let wants = |good: Option<WaitOptions>| match good {
+                    Some(_) => libc::ECHILD,
+                    None => libc::EINVAL,
+                };
+                let all = u64::MAX;
+                let says = ask(host::SYS_WAIT4, [all, 0, flags, 0]);
+                assert_eq!(says, wants(of_wait4(flags)), "{flags:#x} for wait4");
+                let says = ask(host::SYS_WAITID, [0, 0, 0, flags]);
+                assert_eq!(says, wants(of_waitid(flags)), "{flags:#x} for waitid");
             }
         }
     }

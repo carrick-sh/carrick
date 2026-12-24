@@ -529,8 +529,8 @@ impl<S: Sys> Files<S> {
 - **A program that can go anywhere** (`static-pie`): the loader picks its place. All 32 listed programs for x86-64 that have a C library are of this kind, and none of those for arm64 is *(their headers)*. The place is 2^46 higher than the file says, in every run. The program sees to the addresses in its own memory itself.
 - **The first stack** gets what getauxval(3) lists and a static program needs: `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_ENTRY`, `AT_BASE`, `AT_PAGESZ`, `AT_RANDOM`, `AT_EXECFN`, `AT_SECURE`, `AT_HWCAP` and the user and group ids. `AT_EXECFN` comes with F5, which keeps the path of the program's file. `AT_HWCAP` is what CPUID says too, and on arm64 it waits for #4711, which decides what a program sees of its CPU there. The stack is one mapping of 8 MiB whose pages come when touched, so it never has to grow.
 - **Calls that a program makes before `main`:** `arch_prctl`, through `Cx::extra`; `set_tid_address`, whose answer is a number of F4's; `set_robust_list`, `get_robust_list`, `sigaltstack`, `rt_sigaction` and `rt_sigprocmask`, which remember; `prlimit64`, `uname`, `getrandom`, `umask`. A fork copies what is remembered, but for pending signals (fork(2)), the robust list, and the place that `set_tid_address` names. Real Linux says so, in `a_child_begins_with_what_its_parent_said` in `carrick-linux-abi` and in `a_child_begins_as_its_parent_is`.
-- **A call about another process is an unwritten case,** also about a parent, a child, or nobody at all: `prlimit64` and `get_robust_list`. The family knows who is called so, but only 2.7 can find the process by its number. A process may name itself.
-- **For SIGCHLD only the default action is written.** A handler for it, ignoring it, and `SA_NOCLDWAIT` are unwritten cases, until 2.7 sends that signal and 2.6 lets such children leave nothing behind. Otherwise a handler would never run, or a wait would find a child that Linux has lost already, and nobody would count that.
+- **A call about another process is an unwritten case,** also about a parent, a child, or nobody at all: `prlimit64` and `get_robust_list`. A process may name itself.
+- **For SIGCHLD every action is written:** see 2.7, and 2.6 for the children of whoever ignores it.
 - **`rseq` stays unwritten,** so it answers ENOSYS, as if its feature were off, and is counted. After a thread has registered, Linux writes the CPU's number into its memory each time it moves, and ends short pieces of code early. A call that only remembered would promise that and not do it. It comes whole in slice 4, with the threads that need it.
 - **A limit that a program sets has to hold.** So `prlimit64` can lower or raise one only if somebody goes by it, or if there is nothing yet that it counts. For CPU time, data, address space and the number of processes, a change is unwritten until somebody counts them. A new stack limit is for the next `execve`: a program's own stack is 8 MiB long whatever the limit says. Every program is one without `CAP_SYS_RESOURCE`, so a hard limit never goes up.
 - **`uname` says that this is carrick:** Linux, `6.12.0-carrick`, `#1 SMP`, on the host `carrick`, without a domain. It's different from every Linux on purpose, and `start.rs` is the only place that has the release.
@@ -540,7 +540,7 @@ impl<S: Sys> Files<S> {
 
 *The first stack:* `the_first_stack_is_linuxs`, on real Linux and on carrick, and `a_program_finds_what_linux_gives_it` in `carrick-linux-abi` for many more. *Planted:* `NoProgramHeaders`, `TheCpuCanDoNothing`.
 
-*Tests of what a child gets,* on real Linux and on carrick: `a_child_begins_as_its_parent_is`, `a_childs_fault_ends_only_the_child`. *On the fake CPU:* `a_child_has_a_copy_of_what_its_parent_said`, `a_childs_handler_that_doesnt_run_is_counted`, `a_call_about_a_relative_is_unwritten`, `what_a_child_would_send_is_counted`. *Planted:* `AChildForgetsTheActions`, `AChildHoldsNothingBack`, `AChildHasTheFirstLimits`, `AChildHasTheUsualMask`, `AChildHasItsParentsRobustList`, `ChildrenEndUnheard`.
+*Tests of what a child gets,* on real Linux and on carrick: `a_child_begins_as_its_parent_is`, `a_childs_fault_ends_only_the_child`. *On the fake CPU:* `a_child_has_a_copy_of_what_its_parent_said`, `a_child_has_every_limit_of_its_parent`, `a_childs_handler_that_doesnt_run_is_counted`, `a_call_about_a_relative_is_unwritten`. *Planted:* `AChildForgetsTheActions`, `AChildForgetsTheLateActions`, `AChildHoldsNothingBack`, `AChildHasNoOtherStack`, `AChildHasTheFirstLimits`, `AChildHasOneFirstLimit`, `AChildHasTheUsualMask`, `AChildHasItsParentsRobustList`.
 
 *Tests of what is remembered,* each on real Linux and on carrick: `an_action_is_remembered`, `a_mask_is_remembered`, `another_stack_is_remembered`, `a_robust_list_is_remembered`, `a_limit_is_remembered`, `a_umask_is_remembered`, `a_program_hears_that_this_is_linux`. *Planted:* `AnySignalCanBeHeldBack`, `ABlockForgetsTheOthers`, `EveryActionFlagIsKept`, `AnyStackIsLongEnough`, `AFullStackIsInUse`, `TheStackInUseCanChange`, `HowIsAlwaysRead`, `SoftAboveHard`, `AnybodyRaisesALimit`, `ALimitThatNobodyHolds`.
 
@@ -585,7 +585,7 @@ impl<S: Sys> Files<S> {
 - **What a sleeper and `poll` see** is whether there are bytes and whether a page is free, as the last turn left it. That is one short lock hold for each side at the end of a turn, and each wakes one at most.
 - **A copy that breaks off** leaves in the pipe what counts, as on Linux. Then its turn ends like any other, so the other side hears of it. The same goes for a kill and for no memory. No memory for a page of the pipe is ENOMEM, or a count if something has gone in already. No memory for a page of the program's own buffer ends the program, as beside a stream, and no count hides that.
 - **Bytes leave the pipe only after they have been copied out.** So no fault and no kill loses any.
-- **A pipe that nobody reads** answers EPIPE before anybody looks at the bytes. The signal that goes with it comes with 2.7. That one also has to come when the answer is a count: a writer in the middle hears how much it has written.
+- **A pipe that nobody reads** answers EPIPE before anybody looks at the bytes. SIGPIPE goes with it, and it also comes when the answer is a count: a writer in the middle hears how much it has written.
 
 **What a page can be, and what each one does with it:**
 
@@ -619,7 +619,7 @@ There is no "given to a sleeper", no "being filled" and no "growing". Whoever ha
 - **`F_GETPIPE_SZ` and `F_SETPIPE_SZ`** *(record: `pages`)*. A size is rounded up to a page, or two, or four, and so on. EBADF comes first, for what is no pipe, then EINVAL above 2^31, then EPERM above 1 MiB, and then EBUSY if the pages in the pipe don't fit. A page that has one byte left counts whole. A new size is one turn like any other: its memory is there before, the pages move, and both sides see what is there then. So a writer that sleeps goes on if the pipe grows, as on Linux (200 of 200, by hand). An output of the container is a pipe to a program, but its size is an unwritten case.
 - **`O_NONBLOCK` that comes while somebody sleeps** *(asked by hand on 7.0.14, x86-64, 60 times each)*. The flag wakes nobody. A writer asks for it again whenever some of its bytes have gone in and there's no more room, and then answers how much went in. So it takes a reader that frees a page. A reader never asks again, also if somebody else has taken the bytes. Here it's the same.
 - **A long write breathes** (`Cx::breathe`) once 1 MiB has gone in, as much as the largest pipe holds. It has neither the turn nor its place in the line then, and afterwards it stands behind the others in line. If it looked first, like a new write, a short sleeper could miss its page and never wake. The model has found that.
-- `O_DIRECT` is an unwritten case, and counted as such. So is each SIGPIPE until 2.7.
+- `O_DIRECT` is an unwritten case, and counted as such.
 - **`readv` belongs to slice 2 as well.** It's `read` with a list, and #4438's `fdio` calls it. The census never saw it. It fills one buffer after the other in one turn, so nobody else gets bytes from in between. It refuses the same lists as `writev`: real Linux answered both alike for 6,216 lists, among them all of up to four pieces from six kinds, with and without a hole in the list itself (7.0.14, by hand). `linux_reads_the_pieces_as_we_do` asks for the most important ones on every machine.
 
 *Tests:* `pipe/model.rs`, and on the fake CPU: `it_holds_pages_and_not_bytes`, `a_short_write_goes_in_whole_or_not_at_all`, `a_copy_that_faults_loses_nothing`, `the_end_comes_after_the_bytes`, `an_empty_pipe_keeps_no_frames`, `no_memory_for_a_page`, `no_memory_for_a_page_of_the_program`. Where CPUs meet:
@@ -641,7 +641,7 @@ Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_rea
 
 - `a_child_reads_what_its_parent_writes`: a parent writes, its child reads and ends, and the parent finds the end.
 - `the_last_of_two_children_ends_a_pipe`: one child has written and gone, and the other still has the end.
-- `a_writer_hears_how_much_went_in`: its reader goes while it sleeps in a full pipe. It hears a count, and then EPIPE. Two missing SIGPIPEs are counted, until 2.7.
+- `a_writer_hears_how_much_went_in`: its reader goes while it sleeps in a full pipe. It hears a count, and then EPIPE, and SIGPIPE comes with both: ignored, held back, and by default, when it never hears the count.
 - `a_sleeping_writer_hears_of_its_flag`, `a_sleeping_reader_doesnt_hear_of_its_flag`, `a_long_write_breathes` and `who_breathes_goes_behind_the_others`, on one CPU, and `a_long_write_goes_on_where_it_was`, which compares each byte of over 2 MiB.
 - `pipe_makes_plain_ends`, and `what_a_pipe_cant_do_is_counted`.
 - `a_kill_finds_who_sleeps_at_a_pipe`: a parent and two children, all asleep.
@@ -649,7 +649,7 @@ Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_rea
 - `one_read_fills_many_buffers`: `readv` and `writev`, and ends that never wait.
 - `a_pipe_that_fails_leaves_no_number`.
 
-*Planted:* `PipeForgetsItsFlags`, `AWriterForgetsItsFlags`, `PipeMarksItsEnds`, `PacketsAreBytes`, `AWriterAsksOnce`, `AReaderAsksAgain`, `AReadEndsWithAPage`, `ALongWriteNeverBreathes`, `ABreathStartsOver`, `ABreathGoesPast`, `NobodyMissesSigpipe`, `ANewSizeTellsNobody`, `ASmallPipeLosesPages`, and `AReservedNumberIsLost` (2.3). On real machines `programs_that_talk_through_pipes` runs `pingpong` and `thousand`. `pipes` needs SIGPIPE (2.7), `sleepers` needs `kill` too, and `pages` needs 2.2. `pipeszcrossend` waits for the start of an ordinary program.
+*Planted:* `PipeForgetsItsFlags`, `AWriterForgetsItsFlags`, `PipeMarksItsEnds`, `PacketsAreBytes`, `AWriterAsksOnce`, `AReaderAsksAgain`, `AReadEndsWithAPage`, `ALongWriteNeverBreathes`, `ABreathStartsOver`, `ABreathGoesPast`, `ANewSizeTellsNobody`, `ASmallPipeLosesPages`, and `AReservedNumberIsLost` (2.3). On real machines `programs_that_talk_through_pipes` runs `pingpong` and `thousand`. `pipes` and `sleepers` need signals too, so `programs_that_end_each_other` runs them (2.7). `pages` needs 2.2. `pipeszcrossend` waits for the start of an ordinary program.
 
 *Done when* they pass, and the count holds a million times.
 
@@ -658,7 +658,7 @@ Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_rea
 *Files:* `carrick-guest-linux/src/family.rs`.
 
 - **Orphans go to process 1** (pid_namespaces(7)). F4 has that. What is new: an orphan becomes an ordinary child, whatever signal its first parent asked for, so `Child` says whether a plain wait sees it. If process 1 ignores SIGCHLD and the orphan has ended already, it goes there and then, in `Leaving`.
-- **A parent that ignores SIGCHLD** has children that leave nothing behind. Until this is written, `rt_sigaction` refuses such an action, and counts it (2.4). What counts is its setting when the child ends, in `Known::loses`, and not at the fork or at the wait. It counts only for a child that ends with SIGCHLD. A wait for one such child is ECHILD when that one ends, and a wait for anybody when the last one has gone.
+- **A parent that ignores SIGCHLD** has children that leave nothing behind, and so has one with `SA_NOCLDWAIT`. What counts is its setting when the child ends, in `Known::loses`, and not at the fork or at the wait. It counts only for a child that ends with SIGCHLD. A wait for one such child is ECHILD when that one ends, and a wait for anybody when the last one has gone.
 - **`WNOHANG` waits for a parent that is just leaving** (`leaving`, F4). "Not yet" would be wrong, because on Linux there is no such moment.
 - **Groups:** everybody is in process 1's, because `setpgid` is slice 5's. But `wait4(0)`, `wait4(-group)` and `kill(-group)` already look at it.
 - **`waitid`,** `WNOHANG`, `WNOWAIT`, `WEXITED`, and refusals as in wait(2). `WUNTRACED` and `WCONTINUED` are accepted, and nothing ever stops in this slice.
@@ -689,17 +689,27 @@ Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_rea
 
 *Files:* `carrick-guest-linux/src/signal.rs`, and one call each in `family.rs` and `pipe.rs`.
 
-- **The target carries it out itself.** `Process::end` can't say which signal it was: its code is always 0, and that means SIGKILL *(code)*. So the sender notes the signal under `SignalsL` and posts an alert, and the target's own thread ends its process with that signal's number. Only SIGKILL uses `Process::end`.
-- **What a signal does here:** nothing, if it's ignored, or ignored by default (signal(7)). It waits, if it's blocked, and unblocking looks again. Otherwise it ends the process.
-- **A fork looks for a signal to the whole group,** in the closure that `commit` runs first. F4 left it empty.
-- **A handler is remembered, and doesn't run until slice 5.** What then happens is section 4, item 8.
-- **Every wait of a Linux call accepts the alert.** One constant says so, and one function turns `Ended` into what the call does.
+*What real Linux says* is in #4698, as numbered facts. Five of them have changed the first plan, and this is the plan now.
+
+- **The first deadly signal counts, and it does so when it's sent** (facts 1 and 2). A parent that ends its child with SIGTERM hears 15, also with SIGKILL right behind. So the sender ends the process itself, with that signal's status: `Process::end_as`, under `FamilyL` and `SignalsL`. Whatever comes later finds that the process has ended.
+- **Signals that may leave a core file count when the target takes them** (signal(7), "Core"). There the sender notes the signal and posts an alert, and the target's own thread ends its process.
+- **What a signal does here:** it waits, if it's held back, and that comes before anything else: also an ignored one waits, because the program may want something else by the time it lets it through. Otherwise it does nothing, if it's ignored, or ignored by default (signal(7)), or it ends the process. Unblocking looks again. An action that ignores a signal throws away one that waits.
+- **Two sets wait:** one for the thread (`tkill`, `tgkill`, SIGPIPE) and one for the process (`kill`, SIGCHLD). The thread takes its own first, in each set those of a mistake first, and then the lowest.
+- **A signal that somebody sends isn't a fault.** A fault ends the program even if it ignores that signal or holds it back, and process 1 too. The same signal from `kill` does nothing or waits.
+- **A fork looks for a signal that waits,** in the closure that `commit` runs first. If one is there, the parent takes it, and there is no child.
+- **A handler is remembered, and doesn't run until slice 5.** Until then the signal does what it would do without one, and counts as an unwritten case at the moment when the handler would run. What then happens is section 4, item 8.
+- **SIGCHLD** comes with each child's end, in the same hold of `FamilyL`, unless the parent ignores it. By default it does nothing, and so it disturbs no wait. A handler for it counts too, but not before the program lets the signal through.
+- **All that a parent learns of an end is one hold of its `SignalsL`:** the signal, whether anything remains, and the status in its gate (`hears_of_a_child`). A parent's `rt_sigpending` and `wait4` don't take `FamilyL`. So with a lock of its own for each of these, a parent could otherwise find SIGCHLD and then hear "not yet" from `wait4`, which real Linux never says there. The same goes for an orphan that had ended before process 1 gets it.
+- **Every wait of a Linux call accepts the alert.** `until_a_signal` says so, and `ended` turns `Ended` into what the call does. A long call that doesn't wait has `signal::breathe`.
 - **Process 1** hears nothing from inside its container unless it has a handler, SIGKILL included (pid_namespaces(7)). That also goes for its own SIGPIPE, and for SIGABRT sent with `kill` or `tkill` *(record)*. A fault of its own ends it *(record)*. So a C library's `abort()` does end process 1: when the signal does nothing, it goes on to a fault. Every panic of the 36 programs ends that way.
-- **`kill` with every kind of target,** `tkill`, SIGPIPE for a pipe and for a stream, and a fault's own signal: SIGSEGV, SIGBUS, SIGILL, SIGFPE or SIGTRAP.
+- **`kill` with every kind of target:** one process, the caller's group, another group, and everybody but process 1 and the caller. `kill(-1)` that finds nobody else is ESRCH. With signal 0 it only says whether somebody is there. Somebody who has ended is there until the parent has waited for it. Nobody there comes before a number that no signal has. `tkill` and `tgkill` find a process by its only thread.
+- **Nobody is refused with EPERM.** Every program is root, and there is no `setuid` before slice 5. So everybody may send a signal to everybody in the container.
+- **SIGPIPE** for a pipe and for a stream, and a fault's own signal: SIGSEGV, SIGBUS, SIGILL, SIGFPE or SIGTRAP.
+- **What isn't written answers ENOSYS or goes on, and counts once:** a handler for a signal, at the moment when it would run, a signal that would stop a process, `rt_sigpending` with a shorter set, `clone` with another signal at its end than SIGCHLD, and a core file. With `RLIMIT_CORE` above 0 Linux writes one and tells the parent so in the status. We do neither.
 
-*Tests:* `a_status_says_which_signal`, `a_signal_at_each_moment_of_a_read`, `a_blocked_signal_waits`, `a_signal_to_a_zombie_is_fine`, `a_signal_to_a_group_misses_no_child`, `process_1_hears_nothing`. *Planted:* `AWaitThatHearsNothing`, `UnblockDoesntLook`, `GroupMissesTheNewChild`, `ChildInheritsWhatWaits`.
+*Tests against real Linux:* `a_signal_at_any_moment` (the program `strikes`: it computes for a while and then sends, so long that whoever is to be hit is as often faster as not; beside an exit, a mask, a wait, forks, a growing row of processes that is hit as a whole, and two that hit each other), `a_signal_reaches_whom_it_means` (`targets`), `random_signals_do_what_linux_says` (`signals`), `an_ignored_sigchld_isnt_kept`, `random_steps_do_what_linux_says` for the table alone. *On the fake CPU:* `the_first_deadly_signal_counts`, `a_signal_ends_a_wait_for_a_child`, `a_signal_comes_just_after_a_wait`, `a_signal_ends_a_long_getrandom`, `a_broken_pipe_ends_its_writer`, `a_signal_ends_a_pipes_wait` (SIGTERM, SIGKILL and SIGQUIT, each in a read, in the middle of a write, and in the line), `a_signal_after_a_breath`, `a_signal_beside_a_fork`, `a_kill_beside_a_fork`, `a_crowd_that_forks_is_killed`, `what_a_child_sends_is_counted`, `a_core_that_nobody_writes_is_counted`, `a_handler_for_a_sent_signal_is_counted`, `a_signal_that_stops_is_unwritten`, `half_a_set_is_unwritten`, `a_child_with_another_last_signal_is_unwritten`, `an_orphan_that_had_ended_is_heard`, `a_child_has_every_action_of_its_parent`. *Planted:* the lists of `signal.rs` and `family.rs`, each with the tests that notice it.
 
-*Yardstick:* our `kills`. No program on the list sends a signal (section 4, item 7). *Done when* it passes on both machines, and `nothing_a_program_passes_stops_the_kernel` has these calls too.
+*Yardstick:* our `kills`, with `sigpipe` and `abort` too, `pipes` and `sleepers`: `programs_that_end_each_other`. With one CPU `kills` and `pipes` need the time slices of slice 4, or `sched_yield`. No other program on the list sends a signal (section 4, item 7). *Done when* it passes on both machines, and `nothing_a_program_passes_stops_the_kernel` has these calls too.
 
 ### 2.8 "Not yet" and "no memory", at every place in turn (B)
 
@@ -883,10 +893,12 @@ One list has every level, and each step below goes down it: `FamilyL` 30, `Signa
 | `FamilyL` | `ObjectL` | a fork | the child's place in its parent's gate |
 | `FamilyL` | `MembersL` | a kill of one, by number | `Process::end` |
 | `FamilyL` | `SignalsL` | a signal, to one or to a group | note it, then `post`, which takes no lock |
+| `SignalsL` | `MembersL` | a signal that ends its target | `Process::end_as`, in the hold that has looked at the target's actions |
 | `ContainerL` | `MembersL` | a container's end | `Process::end` for each. The caller holds nothing: see F3 |
 | `ContainerL` | `MembersL` | a fork, in `commit`, if its container is ending | `Process::end` for the parent, which hears why |
 | `MembersL` | `CpuL` | every kill | `hurry`: whoever was killed gets the next CPU |
-| `FamilyL` | `ObjectL` | an exit | the orphans, out of one gate and into another, one after the other. Then the status goes into the parent's gate |
+| `FamilyL` | `ObjectL` | an exit | the orphans, out of one gate and into another, one after the other |
+| `SignalsL` | `ObjectL` | an exit | the status goes into the parent's gate, and an orphan that has ended into process 1's, in the hold that has looked at what that one wants done with SIGCHLD |
 | `MembersL`, `ContainerL` | `NodeL` | an exit | `Closed` and `Empty` grant whoever waits as an object, such as a job |
 
 All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL`.

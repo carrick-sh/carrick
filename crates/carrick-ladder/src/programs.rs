@@ -35,6 +35,10 @@ pub const WRITTEN: &[Call] = &[
     Call::ArchPrctl,
     Call::RtSigaction,
     Call::RtSigprocmask,
+    Call::RtSigpending,
+    Call::Kill,
+    Call::Tkill,
+    Call::Tgkill,
     Call::Sigaltstack,
     Call::SetRobustList,
     Call::GetRobustList,
@@ -44,6 +48,7 @@ pub const WRITTEN: &[Call] = &[
     Call::Clone,
     Call::Fork,
     Call::Wait4,
+    Call::Waitid,
     Call::Getpid,
     Call::Getppid,
     Call::Gettid,
@@ -228,6 +233,9 @@ pub const CHILDREN: &[Spec] = &[
     linux("first_program"),
     linux("second_program"),
     linux("kills"),
+    linux("signals"),
+    linux("targets"),
+    linux("strikes"),
     linux("init"),
     linux("exitfork"),
     linux("subshell"),
@@ -386,6 +394,9 @@ const SLICE_2: &[Case] = &[
         args: &["fault"],
         ..Case::plain("kills")
     },
+    Case::plain("signals"),
+    Case::plain("targets"),
+    Case::plain("strikes"),
     Case::plain("init"),
     Case::plain("exitfork"),
     Case::plain("subshell"),
@@ -400,8 +411,8 @@ const SLICE_2: &[Case] = &[
     },
     // Without what still needs `kill` or `execve`.
     Case {
-        name: "storm-exit-orphan",
-        args: &["exit", "orphan"],
+        name: "storm-exit-orphan-kill",
+        args: &["exit", "orphan", "kill"],
         ..Case::plain("storm")
     },
     // The next two are for timing: more than a second each in Docker.
@@ -418,6 +429,11 @@ const SLICE_2: &[Case] = &[
     Case {
         name: "ends-exit",
         args: &["exit", "2000"],
+        ..Case::plain("ends")
+    },
+    Case {
+        name: "ends-kill",
+        args: &["kill", "2000"],
         ..Case::plain("ends")
     },
     // What a round of these costs, `tests/children.rs` counts.

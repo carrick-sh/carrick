@@ -1,17 +1,80 @@
 //! What can go wrong in `signal.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// A signal that a process ignores is thrown away although it is held back. Linux keeps it, because the process may want
+    /// something else by the time it lets it through.
+    IgnoredBeforeHeldBack => [
+        "carrick-guest-linux signal::tests::random_steps_do_what_linux_says" says "what waits after",
+        "carrick-ladder random_signals_do_what_linux_says" says "not as on Linux"];
+    /// A process ignores a signal that waits, and later that one still ends it.
+    AnIgnoredOneStillWaits => ["carrick-guest-linux signal::tests::random_steps_do_what_linux_says" says "what waits after"];
+    /// A thread sleeps in a call, and a signal that should end that doesn't wake it.
+    AWaitThatHearsNothing => [
+        "carrick-ladder a_signal_ends_a_wait_for_a_child" says "nobody has come to place",
+        "carrick-ladder a_signal_ends_a_pipes_wait" says "in a read"];
+    /// A call goes on for long without waiting, and never looks whether a signal has come.
+    LongCallIsDeafToSignals => ["carrick-ladder a_signal_ends_a_long_getrandom" says "it went on to the end"];
+    /// A signal waits that its thread no longer holds back, and the thread goes on as if there were none.
+    UnblockDoesntLook => [
+        "carrick-guest-linux signal::tests::random_steps_do_what_linux_says" says "what waits after",
+        "carrick-ladder random_signals_do_what_linux_says" says "a signal has ended a call, and the program goes on"];
+    /// A thread takes what waits for its process before what waits for itself.
+    ProcessBeforeThread => ["carrick-guest-linux signal::tests::random_steps_do_what_linux_says" says "what has ended it"];
+    /// SIGSEGV and SIGHUP wait, and the thread takes SIGHUP first, because its number is lower.
+    TheLowestIsAlwaysFirst => ["carrick-guest-linux signal::tests::random_steps_do_what_linux_says" says "what has ended it"];
+    /// SIGTSTP comes while SIGCONT waits, and then both wait.
+    AStopKeepsTheContinue => ["carrick-guest-linux signal::tests::random_steps_do_what_linux_says" says "what waits after"];
+    /// A signal from inside its container ends process 1.
+    ProcessOneDies => ["carrick-guest-linux signal::tests::random_steps_do_what_linux_says" says "what waits after"];
+    /// What waits for a parent also waits for the child that it makes.
+    ChildInheritsWhatWaits => [
+        "carrick-guest-linux signal::tests::random_steps_do_what_linux_says" says "what waits after",
+        "carrick-ladder random_signals_do_what_linux_says" says "not as on Linux"];
+    /// A process ignores SIGCHLD and holds it back, and finds it waiting after its child's end.
+    IgnoredSigchldWaits => ["carrick-ladder an_ignored_sigchld_isnt_kept" says "carrick's answers to"];
+    /// A signal ends a process, and its parent hears that it was SIGKILL.
+    EverySignalIsSigkill => [
+        "carrick-ladder the_first_deadly_signal_counts" says "nobody has come to place",
+        "carrick-ladder a_signal_reaches_whom_it_means" says "not as on Linux"];
+    /// `kill` of nobody with a number that no signal has says EINVAL. Linux looks for the process first, and says ESRCH.
+    ABadSignalComesFirst => ["carrick-ladder a_signal_reaches_whom_it_means" says "not as on Linux"];
+    /// `tgkill` names a process and a thread of another one, and the signal goes there all the same.
+    AnyProcessHasTheThread => ["carrick-ladder a_signal_reaches_whom_it_means" says "not as on Linux"];
     /// Whoever only asks for the mask hears that it should have said how to change it.
     HowIsAlwaysRead => ["carrick-ladder a_mask_is_remembered" says "carrick's answers to"];
     /// A thread takes its other stack away while it's on it.
     TheStackInUseCanChange => ["carrick-ladder another_stack_is_remembered" says "carrick's answers to"];
-    /// A program has a handler for the end of its children, or wants none of them to stay. Neither happens, and nobody hears of
-    /// that.
-    ChildrenEndUnheard => ["carrick-ladder what_a_child_would_send_is_counted"
-        says "how the parent ended"];
+    /// Somebody writes where nobody reads, and gets EPIPE but no SIGPIPE.
+    NobodyHearsOfABrokenPipe => [
+        "carrick-ladder a_broken_pipe_ends_its_writer" says "how the parent ended",
+        "carrick-ladder a_writer_hears_how_much_went_in" says "by default"];
+    /// A program has a handler for a fault, it doesn't run, and nobody hears of that.
+    AHandlerIsForgotten => ["carrick-ladder on_carrick::a_handler_that_doesnt_run_is_counted"
+        says "handlers were counted"];
+    /// Somebody sends a signal for which the program has a handler. It doesn't run, and nobody hears of that, unless it's SIGCHLD.
+    OnlySigchldsHandlerCounts => ["carrick-ladder a_handler_for_a_sent_signal_is_counted" says "it's sent"];
+    /// A handler for a signal that may leave a core file counts when the signal is sent, and again when it's taken.
+    AHandlerCountsTwice => ["carrick-ladder a_handler_for_a_sent_signal_is_counted" says "it's sent"];
+    /// SIGSTOP comes to a process that isn't process 1. `kill` says that all is well, and the process goes on.
+    AStopDoesNothing => ["carrick-ladder a_signal_that_stops_is_unwritten" says "how the parent ended"];
+    /// A process has held SIGTSTP back and lets it through. It goes on, and nobody hears that it should have stopped.
+    AStopThatWaitedIsForgotten => ["carrick-ladder a_signal_that_stops_is_unwritten" says "stops were counted"];
+    /// A program has room for half a set of signals, and `rt_sigpending` writes a whole one over whatever comes behind.
+    AShortSetIsWhole => ["carrick-ladder half_a_set_is_unwritten" says "how the parent ended"];
+    /// A program has a handler for the end of its children. It never runs, and nobody hears of that.
+    ChildrenEndUnheard => ["carrick-ladder what_a_child_sends_is_counted" says "a handler for SIGCHLD"];
+    /// A process may leave a core file and ends of SIGQUIT. There is none, its parent isn't told of one, and nobody hears of that.
+    NoCoreAndNobodyHears => ["carrick-ladder a_core_that_nobody_writes_is_counted" says "cores were counted"];
     /// A child begins as if its parent had never said what it wants done with a signal.
-    AChildForgetsTheActions => ["carrick-ladder a_child_has_a_copy_of_what_its_parent_said"
+    AChildForgetsTheActions => [
+        "carrick-guest-linux family::tests::ignored_children_leave_nothing" says "what a child has of its parent",
+        "carrick-ladder a_child_has_a_copy_of_what_its_parent_said" says "how the parent ended"];
+    /// A child knows what its parent wants done with the first signals, and nothing of those that signal(7) calls real-time ones.
+    AChildForgetsTheLateActions => ["carrick-ladder a_child_has_every_action_of_its_parent"
         says "how the parent ended"];
-    /// A child holds back no signal and has no other stack, whatever its parent has.
+    /// A child holds back no signal, whatever its parent does.
     AChildHoldsNothingBack => ["carrick-ladder a_child_has_a_copy_of_what_its_parent_said"
+        says "how the parent ended"];
+    /// A child has no other stack for its handlers, although its parent has one, and that one is in the child's memory too.
+    AChildHasNoOtherStack => ["carrick-ladder a_child_has_a_copy_of_what_its_parent_said"
         says "how the parent ended"];
 }

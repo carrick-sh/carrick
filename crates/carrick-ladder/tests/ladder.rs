@@ -510,6 +510,11 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // The child makes the rest of the calls beside its parent, and each still writes its own answers. It ends by itself, so
         // no wait is for ever. With a stack of its own it soon faults, and its parent goes on.
         Call::Clone | Call::Fork => false,
+        // It's process 1, and to that one no signal from inside its container does anything. So it can send any to anybody.
+        Call::Kill | Call::Tkill | Call::Tgkill => false,
+        // The mask and the actions are its own, and it never asks for them.
+        Call::RtSigaction | Call::RtSigprocmask | Call::Sigaltstack => false,
+        Call::RtSigpending => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
         // Nobody has written these.
         Call::Waitid
         | Call::SchedYield
@@ -518,11 +523,6 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Mmap
         | Call::Munmap
         | Call::Mprotect
-        | Call::Kill
-        | Call::Tkill
-        | Call::RtSigaction
-        | Call::RtSigprocmask
-        | Call::Sigaltstack
         | Call::ArchPrctl
         | Call::SetRobustList
         | Call::GetRobustList

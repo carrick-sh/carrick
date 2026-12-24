@@ -20,13 +20,13 @@ use crate::linux::Early;
 use carrick_arch::UserVa;
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
-    ByteCount, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, Iovec, Many, PollFd, Refusal,
-    Rlimit, WaitKind, WaitsFor, Word,
+    ByteCount, ChildNews, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, Iovec, Many, PollFd,
+    Refusal, Rlimit, SigInfo, WaitKind, WaitsFor, Word,
 };
 use carrick_mem::{AccessError, Array, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
 use carrick_wire::{Cursor, Record, bytes_of, check, index, low_half, must, received, sent, wrong};
-use core::{marker::PhantomData, mem::offset_of};
+use core::{cmp::Ordering, marker::PhantomData, mem::offset_of};
 
 /// What a call's arguments are. [`arguments!`](crate::arguments!) makes one.
 pub trait Arguments {
@@ -225,6 +225,25 @@ impl<T: Record> Argument<1> for LengthOf<T> {
         len.length_of::<T>()
     }
 }
+/// How much room the program has for a record, where Linux takes less than all of it too.
+pub struct RoomFor<T>(PhantomData<T>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fits {
+    Whole,
+    /// Only the first bytes of it.
+    Shorter,
+    Longer,
+}
+impl<T: Record> Argument<1> for RoomFor<T> {
+    type Read = Fits;
+    fn read([len]: [Arg; 1]) -> Fits {
+        match len.0.cmp(&(size_of::<T>() as u64)) {
+            Ordering::Less => Fits::Shorter,
+            Ordering::Equal => Fits::Whole,
+            Ordering::Greater => Fits::Longer,
+        }
+    }
+}
 /// What it is depends on another argument, as in fcntl(2). Whoever knows that asks the [`Arg`].
 impl Argument<1> for Arg {
     type Read = Arg;
@@ -280,8 +299,7 @@ impl<T: Record> Place<T> {
             sent(record, |from| to.put(at, me, from))
         })
     }
-    /// Both ways, so that a page without memory ends the program both times. Only `put` can meet one until there is a
-    /// fork: a program's own pages have their tables from the start, and a child's don't.
+    /// Both ways, so that a page without memory ends the program both times.
     fn copy<S: Sys, R>(
         &self,
         cx: &mut Cx<'_, S>,
@@ -289,6 +307,35 @@ impl<T: Record> Place<T> {
     ) -> Result<R, NotCopied> {
         let range = self.range.ok_or(NotCopied::Fault)?;
         let done = copy(Transfer::new(&cx.space, range), &mut cx.at, &cx.me);
+        done.map_err(|why| not_copied(cx, why))
+    }
+}
+impl Place<SigInfo> {
+    /// The two parts that `waitid` writes. The four bytes between them, and all that come behind them, stay as they are.
+    pub(crate) fn put_news<S: Sys>(
+        self,
+        cx: &mut Cx<'_, S>,
+        news: ChildNews,
+    ) -> Result<(), NotCopied> {
+        let ((what_at, what), (child_at, child)) = news.parts();
+        self.put_part(cx, what_at, what)?;
+        self.put_part(cx, child_at, child)
+    }
+    /// One part of it, so many bytes behind its start.
+    ///
+    /// Bare: an offset in bytes, which the record has worked out itself.
+    fn put_part<S: Sys, P: Record>(
+        &self,
+        cx: &mut Cx<'_, S>,
+        at: usize,
+        part: P,
+    ) -> Result<(), NotCopied> {
+        const INSIDE: &str = "a part is inside of its record";
+        let whole = self.range.ok_or(NotCopied::Fault)?;
+        let (_, from_there) = must(whole.split_at(at), INSIDE);
+        let (its, _) = must(from_there.split_at(size_of::<P>()), INSIDE);
+        let mut to = Transfer::new(&cx.space, its);
+        let done = sent(part, |from| to.put(&mut cx.at, &cx.me, from));
         done.map_err(|why| not_copied(cx, why))
     }
 }

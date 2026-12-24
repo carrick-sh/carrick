@@ -191,13 +191,20 @@ impl WaitsFor {
     }
 }
 /// What clone(2) is to make. Linux doesn't look at the upper half of the register: it made a child with bit 32 set, and with bit
-/// 63 (6.12, x86-64). Nobody reads more of it yet than whether it's what `fork` does.
+/// 63 (6.12, x86-64). Nobody reads more of it yet than whether it's a fork, and what the child sends when it ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CloneFlags(u32);
 impl CloneFlags {
-    /// A process of its own, and SIGCHLD for its parent when it ends.
-    pub fn is_a_fork(self) -> bool {
-        self.0 == u32::from(Signal::SIGCHLD.get())
+    /// `CSIGNAL`: the byte with the signal.
+    const SIGNAL: u32 = 0xff;
+    /// A process of its own, and nothing else but [`at_its_end`](CloneFlags::at_its_end).
+    pub const fn is_a_fork(self) -> bool {
+        self.0 & !CloneFlags::SIGNAL == 0
+    }
+    /// What the child sends its parent when it ends. `None` for 0, and for a number that no signal has: real Linux makes that
+    /// child too (`programs/clones.rs`). `fork` asks for SIGCHLD.
+    pub const fn at_its_end(self) -> Option<Signal> {
+        Signal::new(self.0 & CloneFlags::SIGNAL)
     }
 }
 impl OnlyHere for CloneFlags {}
@@ -227,22 +234,81 @@ impl FromAnyArg for ChildStack {
         ChildStack(raw)
     }
 }
-/// How wait4(2) is to wait. Any flag that isn't on its page is EINVAL.
+/// How a wait is to go: wait(2). `wait4` gets one of these, and any flag that isn't its own is EINVAL. `waitid` has others:
+/// [`WaitidOptions`].
+///
+/// `__WNOTHREAD` changes nothing before slice 4, because until then each process has one thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WaitOptions(u32);
 impl WaitOptions {
-    /// `WNOHANG`, `WUNTRACED`, `WCONTINUED`, `__WNOTHREAD`, `__WALL` and `__WCLONE`
-    const KNOWN: u32 = 1 | 2 | 8 | 0x2000_0000 | 0x4000_0000 | 0x8000_0000;
-    /// Until a child has ended, and nothing else.
-    pub const fn are_none(self) -> bool {
-        self.0 == 0
+    const WNOHANG: u32 = 1;
+    const WSTOPPED: u32 = 2;
+    const WEXITED: u32 = 4;
+    const WCONTINUED: u32 = 8;
+    const WNOWAIT: u32 = 0x0100_0000;
+    const WNOTHREAD: u32 = 0x2000_0000;
+    const WALL: u32 = 0x4000_0000;
+    const WCLONE: u32 = 0x8000_0000;
+    const OF_BOTH: u32 = WaitOptions::WNOHANG
+        | WaitOptions::WSTOPPED
+        | WaitOptions::WCONTINUED
+        | WaitOptions::WNOTHREAD
+        | WaitOptions::WALL
+        | WaitOptions::WCLONE;
+    /// Bare: one of the flags above.
+    const fn has(self, flag: u32) -> bool {
+        self.0 & flag != 0
     }
+    /// If nothing is there to tell yet, it says so and doesn't wait.
+    pub const fn at_once(self) -> bool {
+        self.has(WaitOptions::WNOHANG)
+    }
+    /// The child stays, and somebody can wait for it again.
+    pub const fn only_looks(self) -> bool {
+        self.has(WaitOptions::WNOWAIT)
+    }
+    /// For a child that has ended. Without it only a child that lives is meant, which may stop or go on. `wait4` always asks for
+    /// the end too.
+    pub const fn for_ends(self) -> bool {
+        self.has(WaitOptions::WEXITED)
+    }
+    pub const fn sees(self) -> Sees {
+        if self.has(WaitOptions::WALL) {
+            Sees::All
+        } else if self.has(WaitOptions::WCLONE) {
+            Sees::Clones
+        } else {
+            Sees::Ordinary
+        }
+    }
+}
+/// Which children a wait sees at all: wait(2), `__WALL` and `__WCLONE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sees {
+    /// Those that send SIGCHLD when they end.
+    Ordinary,
+    /// The others.
+    Clones,
+    All,
 }
 impl OnlyHere for WaitOptions {}
 impl FromArg for WaitOptions {
     fn from_arg(raw: u64) -> Option<WaitOptions> {
         let flags = low_half(raw);
-        (flags & !WaitOptions::KNOWN == 0).then_some(WaitOptions(flags))
+        (flags & !WaitOptions::OF_BOTH == 0).then_some(WaitOptions(flags | WaitOptions::WEXITED))
+    }
+}
+/// What `waitid` allows. It has to say what it waits for: an end, a stop, or that a child goes on. Otherwise it's EINVAL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitidOptions(pub WaitOptions);
+impl OnlyHere for WaitidOptions {}
+impl FromArg for WaitidOptions {
+    fn from_arg(raw: u64) -> Option<WaitidOptions> {
+        const KNOWN: u32 = WaitOptions::OF_BOTH | WaitOptions::WEXITED | WaitOptions::WNOWAIT;
+        const WHAT: u32 = WaitOptions::WEXITED | WaitOptions::WSTOPPED | WaitOptions::WCONTINUED;
+        let flags = low_half(raw);
+        let good = flags & !KNOWN == 0 && (flags & WHAT != 0 || wrong!(AWaitForNothing));
+        good.then_some(WaitidOptions(WaitOptions(flags)))
     }
 }
 /// `tkill` answers EINVAL if it's none.

@@ -30,7 +30,9 @@ carrick_wire::mistakes! {
         "carrick-ladder the_first_to_end_a_process_wins"
             says "the first one to end it hasn't won",
         "carrick-ladder a_kill_meets_a_programs_own_end"
-            says "the first one to end it hasn't won"];
+            says "the first one to end it hasn't won",
+        "carrick-ladder the_first_deadly_signal_counts"
+            says "nobody has come to place"];
     /// A load fails, and its process doesn't end.
     FailedLoadStaysOpen => [
         "carrick-ladder a_load_that_fails_ends_the_process"

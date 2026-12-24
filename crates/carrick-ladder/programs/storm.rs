@@ -2,7 +2,7 @@
 #![no_main]
 
 //! Process 1 forks 2,000 children while earlier ones are still ending, up to 16 of its own at once. There are four kinds, and they
-//! take turns:
+//! take turns, always two of a kind so that these can meet each other:
 //!
 //! - `exit`: sends a line and ends.
 //! - `orphan`: forks again and ends first, so process 1 inherits what it leaves.
@@ -325,7 +325,8 @@ impl Seen {
 
 fn storm(kinds: &[Kind]) -> ! {
     let mut seen = Seen::default();
-    let mut children = (0..CHILDREN).zip(kinds.iter().cycle()).peekable();
+    let kinds = kinds.iter().flat_map(|kind| [kind; 2]).cycle();
+    let mut children = (0..CHILDREN).zip(kinds).peekable();
     while children.peek().is_some() {
         let lines = pipe();
         for (number, &kind) in children.by_ref().take(UNTIL_DRY) {
