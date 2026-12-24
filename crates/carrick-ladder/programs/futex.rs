@@ -571,7 +571,7 @@ fn signals() {
     let word = Word::new(0);
     // Without these two, the child below ends early, and its parent sleeps for ever.
     must(call(SCHED_YIELD, []));
-    must(call(NANOSLEEP, [&raw const AT_ONCE as u64]));
+    must(call(NANOSLEEP, [time(&AT_ONCE)]));
     block_only(NONE_AT_ALL);
     for (words, does) in [
         (&b"FUTEX_WAIT"[..], WAIT),
