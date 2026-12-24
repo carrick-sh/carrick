@@ -19,6 +19,7 @@ use carrick_mem::{Ref, Sys};
 use carrick_sync::{At, Top};
 use carrick_wire::{
     Count, End, HostError, How, News, PersonalityName, Request, StartError, Writer, bytes_of,
+    low_half,
 };
 use core::{
     ffi::CStr,
@@ -44,6 +45,10 @@ impl LinuxRegs for FakeRegs {
         let half = |n: u64| n & 0xffff_ffff;
         let args = [half(one), one >> 32, half(two), two >> 32, 8, 0];
         carrick_linux_abi::x86_64::call(n, args.map(Arg::new))
+    }
+    fn number(&self) -> u32 {
+        let [n, ..] = self.call;
+        low_half(n)
     }
     fn feature(&self) -> Option<Feature> {
         let [n, ..] = self.call;

@@ -5,7 +5,7 @@ use carrick_machine::{
 };
 use carrick_wire::{
     BootRecord, CrashRecord, Cursor, Gpa, KERNEL_NEEDS, KernelNote, PROTOCOL, PersonalityName,
-    REACH, RegisterValue, Seed, SlotTable, TraceRing, Writer, bytes_of,
+    REACH, RegisterValue, Seed, SlotTable, Stumbling, TraceRing, Writer, bytes_of,
 };
 use std::{
     num::NonZeroU64,
@@ -131,20 +131,26 @@ fn kernel_of(len: u64) -> KernelFile {
     KernelFile::parse(&kernel(&[(RAM, vec![1], len)]), MACHINE).unwrap()
 }
 /// What the loader keeps room for, in order: where each starts, and how long it is.
-fn places(loaded: &Loaded, own: u64) -> [(u64, u64); 7] {
+fn places(loaded: &Loaded, own: u64) -> Vec<(u64, u64)> {
     fn len<T>(n: u32) -> u64 {
         u64::from(n) * size_of::<T>() as u64
     }
     let record = &loaded.record;
-    [
+    // Only a build with planted mistakes has it. In any other, the record says so.
+    let stumbling = (record.stumbling, len::<Stumbling>(1));
+    assert_eq!(stumbling.0 != 0, cfg!(carrick_planted), "{record:#x?}");
+    let last = [(loaded.own.0, own), (record.free_base, 0)];
+    let all = [
         (loaded.entry.record, len::<BootRecord>(1)),
         (record.crash, len::<CrashRecord>(record.cpus)),
         (record.slots, len::<SlotTable>(1)),
         (record.trace, len::<TraceRing>(record.cpus)),
         (record.seed, len::<Seed>(1)),
-        (loaded.own.0, own),
-        (record.free_base, 0),
-    ]
+    ];
+    let all = all.into_iter();
+    all.chain(cfg!(carrick_planted).then_some(stumbling))
+        .chain(last)
+        .collect()
 }
 fn read(ram: &GuestRam, at: u64, len: usize) -> Vec<u8> {
     let mut out = vec![0xee; len];
@@ -174,7 +180,7 @@ fn a_kernel_lands_where_it_says() {
     assert_eq!(entry.record, RAM + 0x5000);
     let want = BootRecord {
         protocol: PROTOCOL,
-        bytes: 128,
+        bytes: 136,
         cpus: 3,
         ram_base: RAM,
         ram_len: LEN,
@@ -185,7 +191,7 @@ fn a_kernel_lands_where_it_says() {
         ..record
     };
     assert_eq!(record, want);
-    assert_eq!(read(&ram, entry.record, 128), bytes_of(&want));
+    assert_eq!(read(&ram, entry.record, 136), bytes_of(&want));
     assert_eq!(read(&ram, record.seed, 32), [5; 32]);
     assert_eq!(own.0, record.free_base, "nobody wanted a place");
     assert_eq!(entry.pc, 0xffff_8000_0000_1000);

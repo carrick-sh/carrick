@@ -138,6 +138,9 @@ impl<S: Sys> Stream<S> {
                 break;
             }
         }
+        if matches!(copied, Err(AccessError::NoMemory)) && wrong!(NoMemoryKeepsTheTurn) {
+            return Err(StreamEnd::NoMemory);
+        }
         if wrong!(KilledWriterKeepsTheRoom) {
             me.word().alive().map_err(Ended::Killed)?
         }
