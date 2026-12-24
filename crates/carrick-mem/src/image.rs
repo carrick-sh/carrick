@@ -3,7 +3,7 @@ use crate::Sys;
 use carrick_arch::{Arch, Frame, PAGE};
 use carrick_wire::{
     Gpa,
-    image::{BLOCK, Piece},
+    image::{BLOCK, FileBytes, Piece},
     index, wrong,
 };
 use core::{ops::Range, slice};
@@ -49,6 +49,18 @@ impl ImageBytes {
         let all = unsafe { slice::from_raw_parts(all, index(len)) };
         Some(ImageBytes { first, all })
     }
+    /// Another one for each image of this machine: the number of its first block of 2 MiB in the area for images, from 1 on.
+    /// So it's at most 8,192, and says nothing about where the area is.
+    ///
+    /// Bare: it only tells images apart.
+    pub fn number<S: Sys>(&self) -> u64 {
+        let first = S::memory().images.start.0 / BLOCK;
+        let own = self.first.0 / (BLOCK / PAGE as u64);
+        if wrong!(AllImagesAreOne) {
+            return 1;
+        }
+        own.saturating_sub(first).saturating_add(1)
+    }
     /// For [`PackedHead::tables`](carrick_wire::image::PackedHead::tables).
     ///
     /// Bare: a count of bytes, as the packed file has it.
@@ -68,15 +80,15 @@ impl ImageBytes {
         self.all.get(index(what.at())..index(end))
     }
     /// A page of a file in the image, for a mapping. `None` behind the file's last page, and if the file isn't in this
-    /// image or doesn't begin with a page.
-    pub fn frame(&self, file: Piece, page: PageNr) -> Option<Frame> {
+    /// image. It takes no other [`Piece`], or a program could get the tables.
+    pub fn frame(&self, file: FileBytes, page: PageNr) -> Option<Frame> {
+        let file = file.piece();
         let pages = file.len().div_ceil(PAGE as u64);
         if page >= PageNr(pages) && !wrong!(AFileGoesOnForEver) {
             return None;
         }
         let at = (page.0.checked_mul(PAGE as u64)?).checked_add(file.at())?;
         let inside = at.checked_add(PAGE as u64)? <= self.file_len();
-        let whole = file.at().is_multiple_of(PAGE as u64);
-        (inside && whole).then(|| Frame(self.first.0 + at / PAGE as u64))
+        inside.then(|| Frame(self.first.0 + at / PAGE as u64))
     }
 }

@@ -5,6 +5,8 @@ carrick_wire::mistakes! {
     /// The host names a place where no image can be, and the kernel reads there. That may be another program's memory.
     AnImageLiesAnywhere => ["carrick-ladder an_image_is_in_its_area" says "an image that is in RAM",
         "carrick-ladder a_launch_with_an_image_in_ram_stops_the_kernel" says "passes, and should stop"];
+    /// Two files of two images have the same numbers, and a program that compares them takes them for one file.
+    AllImagesAreOne => ["carrick-ladder each_image_has_another_number" says "one for each block of 2 MiB"];
     /// A damaged image says that a file is longer than it is, and a program reads what comes after that.
     APieceEndsAnywhere => ["carrick-ladder a_piece_ends_with_its_image" says "the file's bytes"];
     /// A program maps more pages than its file has, and gets those of the next file.
