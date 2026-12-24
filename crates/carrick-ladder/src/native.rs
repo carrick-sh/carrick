@@ -719,7 +719,10 @@ fn docker(command: &mut Command) -> io::Result<String> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || _ = tx.send(child.wait_with_output()));
     let ran = rx.recv_timeout(DOCKER_TIMEOUT);
-    let ran = ran.map_err(|_| io::Error::other(format!("{command:?} doesn't end")))??;
+    let ran = ran.map_err(|_| {
+        let busy = how_busy();
+        io::Error::other(format!("{command:?} doesn't end: {busy}"))
+    })??;
     if !ran.status.success() {
         return Err(io::Error::other(format!("{command:?}: {}", ran.status)));
     }
@@ -739,6 +742,26 @@ fn status(docker: RecordStatus) -> Result<RecordStatus, String> {
         RecordStatus::Exited(code) => Err(format!("`docker start` ended with {code}")),
         RecordStatus::Signalled(signal) => Err(format!("signal {signal} ended `docker start`")),
     }
+}
+
+/// What the machine says about itself, in one line. If something doesn't end, this tells whether the program is slow or everything.
+fn how_busy() -> String {
+    let files = [
+        "/proc/loadavg",
+        "/proc/pressure/cpu",
+        "/proc/pressure/io",
+        "/proc/pressure/memory",
+        "/proc/meminfo",
+    ];
+    let said = files.map(|file| match std::fs::read_to_string(file) {
+        // Of the last one, how much memory there is and how much of it is free.
+        Ok(text) => format!(
+            "{file} {}",
+            text.lines().take(3).collect::<Vec<_>>().join(", ")
+        ),
+        Err(why) => format!("{file} {why}"),
+    });
+    said.join("; ")
 }
 
 /// Runs a command, and reads both of its outputs. It is an error if that isn't over after `most`.
@@ -801,9 +824,10 @@ fn watch(mut command: Command, most: Duration) -> io::Result<RunDigest> {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
-                        "after {} ms there is no {} yet: {command:?}",
+                        "after {} ms there is no {} yet: {command:?}: {}",
                         most.as_millis(),
-                        waiting.join(", ")
+                        waiting.join(", "),
+                        how_busy()
                     ),
                 ));
             }
@@ -895,4 +919,21 @@ fn hash_stream(mut reader: impl io::Read) -> io::Result<(u64, String, Option<Str
         None
     };
     Ok((sink.total, hex, text))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_doesnt_end_says_how_busy_the_machine_is() {
+        let mut command = Command::new("sleep");
+        command.arg("5");
+        let why = watch(command, Duration::from_millis(10)).expect_err("it sleeps for longer");
+        assert_eq!(why.kind(), io::ErrorKind::TimedOut);
+        let why = why.to_string();
+        assert!(why.contains("there is no exit"), "{why}");
+        assert!(why.contains("/proc/loadavg "), "{why}");
+        assert!(why.contains("MemAvailable"), "{why}")
+    }
 }

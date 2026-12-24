@@ -196,6 +196,8 @@ fn passes(rounds: u64) {
         }
         exit(7)
     }
+    // So that it hears if its child goes too early.
+    close(back[1]);
     for _ in 0..rounds {
         if give(there[1]) != 1 || take(back[0]) != 1 {
             exit(1)
