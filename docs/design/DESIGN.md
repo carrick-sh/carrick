@@ -938,7 +938,7 @@ Pull requests install from a recorded copy of the package mirror, so that somebo
 - **The interface has one keeper,** the core lane's owner. It compiles against stubs, hosted and for both bare targets, before anyone builds on it. Reading it isn't enough: seven signatures of slice 1 looked right and couldn't be built.
 - **Models:** loom runs the real `carrick-sync` and the real ring of 4.8, through one harness, `carrick-model`. It is a corrected copy, because loom 0.7.3 skips orders (#4444). A result says how many orders were tried, and up to which limit. The old explorer comes only for the x86 flush, which depends on what the CPU does and not on Rust's atomics.
 - **A checker is checked with cases whose answer we know, before anything rests on it:** a model checker, a lint, a test runner, a script that counts.
-- **An import is two commits,** copy then trim. Whoever writes the Linux part doesn't read the old `kernel/src/dispatch`.
+- **An import is two commits,** copy then trim. Whoever writes the Linux part may look things up in the old `kernel/src/dispatch`, but its shape is no model (owner, 2026-12-23).
 
 **What we refuse to have:** ledgers, receipts and baselines; checks that read source text; retries; tests that assert a gap; environment switches (`CARRICK_PLANTED` exists only in the build above, which nobody ships); stacked pull requests; reports in the repository; worker threads in the kernel beyond the control thread; a second way to wait or exit.
 

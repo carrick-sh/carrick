@@ -208,7 +208,7 @@ fn early<S: Sys>(cx: &mut Cx<'_, S>, why: StreamEnd) -> Early {
 /// compiler couldn't tell which one is meant.
 #[cfg(test)]
 mod a_bare_copy_is_no_answer {
-    use super::Early;
+    use super::{Early, NotCopied};
     use carrick_mem::AccessError;
 
     trait IsNoAnswer<Why> {
@@ -218,4 +218,5 @@ mod a_bare_copy_is_no_answer {
     struct FromACopy;
     impl<T: From<AccessError>> IsNoAnswer<FromACopy> for T {}
     const _: () = <Early as IsNoAnswer<_>>::YES;
+    const _: () = <NotCopied as IsNoAnswer<_>>::YES; // or it would get there in two steps
 }

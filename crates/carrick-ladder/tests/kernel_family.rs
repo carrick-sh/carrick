@@ -27,3 +27,32 @@ fn a_long_loop_breathes() {
 fn a_personality_changes_a_thread_pointer() {
     passes("a_personality_changes_a_thread_pointer", 200);
 }
+#[test]
+fn a_copy_goes_on_where_it_was() {
+    passes("a_copy_goes_on_where_it_was", 200);
+}
+#[test]
+fn a_parent_killed_before_the_commit_has_no_child() {
+    passes("a_parent_killed_before_the_commit_has_no_child", 200);
+}
+#[test]
+fn a_child_killed_before_its_first_step() {
+    passes("a_child_killed_before_its_first_step", 200);
+}
+#[test]
+fn an_abandoned_child_leaves_nothing() {
+    passes("an_abandoned_child_leaves_nothing", 200);
+}
+#[test]
+fn a_fork_without_memory_leaves_nothing() {
+    let end = passes("a_fork_without_memory_leaves_nothing", 1);
+    println!("a fork can fail at {} places", end.out[1]);
+}
+#[test]
+fn a_container_ends_with_its_first_process() {
+    passes("a_container_ends_with_its_first_process", 200);
+}
+#[test]
+fn a_container_ends_as_a_process_forks() {
+    passes("a_container_ends_as_a_process_forks", 200);
+}

@@ -24,6 +24,7 @@ use carrick_linux_abi::{
     Rlimit, WaitKind, WaitsFor, Word,
 };
 use carrick_mem::{AccessError, Array, Sys, Transfer, UserRange};
+use carrick_sync::{At, Current, Top};
 use carrick_wire::{Cursor, Record, bytes_of, check, index, low_half, must, received, sent, wrong};
 use core::{marker::PhantomData, mem::offset_of};
 
@@ -259,16 +260,11 @@ pub struct Place<T> {
 }
 impl<T: Record> Place<T> {
     pub fn get<S: Sys>(self, cx: &mut Cx<'_, S>) -> Result<T, NotCopied> {
-        let range = self.range.ok_or(NotCopied::Fault)?;
-        let mut copy = || {
-            let mut from = Transfer::new(&cx.space, range);
-            received(|to| from.get(&mut cx.at, &cx.me, to))
-        };
+        let mut get = || self.copy(cx, |mut from, at, me| received(|to| from.get(at, me, to)));
         if wrong!(ARecordIsFetchedTwice) {
-            drop(copy().map(|_: T| ()))
+            drop(get().map(|_: T| ()))
         }
-        let done = copy();
-        done.map_err(|why| not_copied(cx, why))
+        get()
     }
     /// The record, and where the changed one goes: back to the same place, which nobody can read any more.
     pub fn get_to_change<S: Sys>(
@@ -280,9 +276,19 @@ impl<T: Record> Place<T> {
         Ok((self.get(cx)?, back))
     }
     pub fn put<S: Sys>(self, cx: &mut Cx<'_, S>, record: T) -> Result<(), NotCopied> {
+        self.copy(cx, |mut to, at, me| {
+            sent(record, |from| to.put(at, me, from))
+        })
+    }
+    /// Both ways, so that a page without memory ends the program both times. Only `put` can meet one until there is a
+    /// fork: a program's own pages have their tables from the start, and a child's don't.
+    fn copy<S: Sys, R>(
+        &self,
+        cx: &mut Cx<'_, S>,
+        copy: impl FnOnce(Transfer<'_, S>, &mut At<'_, Top>, &Current<'_, S>) -> Result<R, AccessError>,
+    ) -> Result<R, NotCopied> {
         let range = self.range.ok_or(NotCopied::Fault)?;
-        let mut to = Transfer::new(&cx.space, range);
-        let done = sent(record, |from| to.put(&mut cx.at, &cx.me, from));
+        let done = copy(Transfer::new(&cx.space, range), &mut cx.at, &cx.me);
         done.map_err(|why| not_copied(cx, why))
     }
 }

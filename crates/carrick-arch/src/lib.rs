@@ -26,7 +26,7 @@ pub unsafe trait Arch: Sized + 'static {
     /// What user code can see, saved at every entry. It can't describe kernel mode.
     type Regs: UserRegs;
     /// Vector state and thread pointers, saved only when the thread changes.
-    type Extra: Default + Send;
+    type Extra: Default + Send + Sync;
     type Pte: PteFormat;
     /// A space's root table, and whatever tag the leaf wants.
     type Root: Send + Sync;

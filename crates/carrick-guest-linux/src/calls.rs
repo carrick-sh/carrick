@@ -436,6 +436,40 @@ fn an_output_closes_and_nothing_follows(beside_a_busy_program: bool) {
     stop(host)
 }
 
+/// The kernel can fork, and Linux's programs can't yet: they hear ENOSYS, and there is no child. So nobody gets a table of
+/// descriptors that is shared or empty.
+///
+/// If this fails, somebody writes `fork` or `clone` (F4). The child's `files::OfProcess` is then a
+/// `Files::copy_for_a_child`, made before the commit. It keeps close-on-exec: `close_on_exec_belongs_to_the_number`.
+#[test]
+fn nobody_forks_yet() {
+    alone("calls::nobody_forks_yet", || {
+        const SIGCHLD: u32 = 17;
+        const VFORK: u32 = 58;
+        const CLONE3: u32 = 435;
+        const F_GETFD: u32 = 1;
+        let mut host = boot();
+        let (forks, marks): (_, [Step; 2]) = (
+            [
+                call(SYS_FORK, []),
+                call(SYS_CLONE, [SIGCHLD]),
+                call(VFORK, []),
+                call(CLONE3, []),
+            ],
+            [0, 3].map(|fd| call(SYS_FCNTL, [fd, F_GETFD])),
+        );
+        let marked = call(SYS_DUP3, [0, 3, 0o2000000]);
+        let steps = [&[marked][..], &forks, &marks].concat();
+        let (_, answers) = runs(&mut host, 1, &program(&steps, &[]));
+        let mut want = vec![3];
+        want.extend([no(Errno::ENOSYS); 4]);
+        want.extend([0, 1]);
+        assert_eq!(answers, want, "a child needs a copy of the descriptors");
+        assert_eq!(host.counts()[Count::UnknownCall as usize], 4);
+        stop(host)
+    })
+}
+
 /// Linux does something there, and we don't yet. So these answer ENOSYS, and the kernel counts them.
 #[test]
 fn an_unwritten_case_is_counted() {

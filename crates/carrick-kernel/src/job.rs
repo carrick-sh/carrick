@@ -161,8 +161,11 @@ impl<S: Sys> Job<S> {
             let streams = now.streams.iter().enumerate();
             let streams = streams.take(if wrong!(StderrIsForgotten) { 2 } else { 3 });
             let mut rest = streams.skip(now.empty);
-            let step = if wrong!(EmptyOneOnly) { 3 } else { 1 };
-            let next = rest.find_map(|(n, stream)| Some((n + step, stream.clone()?)));
+            let next = if wrong!(EmptyOneOnly) && now.empty > 0 {
+                None
+            } else {
+                rest.find_map(|(n, stream)| Some((n + 1, stream.clone()?)))
+            };
             let next = next.map(|(empty, stream)| {
                 now.empty = empty;
                 stream
@@ -208,6 +211,9 @@ impl<S: Sys> Observer<Members<S>> for Job<S> {
         match got {
             Got::Loaded(Ok(())) => Job::report(this, at, News::Loaded),
             Got::Loaded(Err(why)) => Job::over(this, at, News::NotStarted(why)),
+            Got::Closed(end) if wrong!(JobWaitsForTheFirst) => {
+                Job::over(this, at, News::Ended(end))
+            }
             Got::Closed(_) | Got::Sole(_) => stop("a job only waits until its program has loaded"),
         }
     }
@@ -242,7 +248,10 @@ impl<S: Sys> Observer<Reports> for Job<S> {
                 let process = this.now.with(at, |now, _| now.process.clone());
                 let process = must(process, "a job that runs has a process");
                 let census = &process.container().census;
-                if !wrong!(JobForgetsItsNextStep) {
+                if wrong!(JobWaitsForTheFirst) {
+                    let members = &process.members;
+                    members.enrol(at, this, |job: &Self| &job.program, Want::Closed)
+                } else if !wrong!(JobForgetsItsNextStep) {
                     census.enrol(at, this, |job: &Self| &job.everybody, ())
                 }
             }

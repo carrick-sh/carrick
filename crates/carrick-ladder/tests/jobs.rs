@@ -14,7 +14,7 @@ use carrick_ladder::{
         boot_with, code, fill, in_pieces, kill, kill_without_interrupt, launch, launch_as,
         only_one_is_at, page, refused, short, sorted, stop, stop_beside, took, write, writers,
     },
-    toy::{KILL, PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
+    toy::{FORK, KILL, PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
 };
 use carrick_mem::{Bytes, Ref, Space, Sys};
 use carrick_sync::{At, Ended, Gate, Law, Level, Locked, ObjectL, State, Top, Until};
@@ -876,6 +876,45 @@ fn a_child_that_keeps_stdout_doesnt_hold_the_report() {
         serve(&mut host, &mut slow);
         assert_eq!(slow.closed.iter().map(Vec::len).collect::<Vec<_>>(), [10]);
         host.wait_for_the_end()
+    })
+}
+/// The program leaves, and its copy is on another CPU, in the middle of its own steps. The host hears of the end once
+/// that one has gone too.
+#[test]
+fn the_job_ends_with_its_last_process() {
+    alone("the_job_ends_with_its_last_process", || {
+        let (mut host, mut slow) = (boot(2), Slow::new(PAGE));
+        // The copy goes back to the first step.
+        let steps = [
+            Step::Load(THERE),
+            Step::Load(HERE),
+            Step::Call([FORK, 0, 0]),
+            Step::Until { back: 3, n: 1 },
+            Step::Load(WAIT),
+            LEAVE,
+        ];
+        host.hold(HERE);
+        launch(&mut host, 1, [0, 1, 0], &code(&steps));
+        serve(&mut host, &mut slow);
+        only_one_is_at(&host, HERE);
+        host.hold(THERE);
+        host.hold(WAIT);
+        host.let_go(HERE);
+        serve(&mut host, &mut slow);
+        assert_eq!(host.held().len(), 2, "both programs run");
+        host.let_go(WAIT);
+        serve(&mut host, &mut slow);
+        only_one_is_at(&host, THERE);
+        let loaded = (1, News::Loaded);
+        assert_eq!(
+            slow.news,
+            [loaded],
+            "a child still runs, and the job is over"
+        );
+        host.let_go(THERE);
+        serve(&mut host, &mut slow);
+        assert_eq!(slow.news, [loaded, (1, EXITED)]);
+        stop(host)
     })
 }
 /// Nobody has the personality, and the host hasn't said yet whether it opens the streams. So it can't hear of the
