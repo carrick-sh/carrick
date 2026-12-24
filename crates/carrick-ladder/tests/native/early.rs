@@ -192,10 +192,10 @@ fn a_program_without_its_calls_says_so() {
                     "{name} on {on} prints, and nobody heard it: {calls:?}"
                 ))
             }
-            for call in refused.unnoticed {
+            for call in [refused.unnoticed, refused.sometimes].concat() {
                 if !needs_no_notice(case, call, arch).expect("its source") {
                     wrong.push(format!(
-                        "{name} prints its record without call {call} of {on}"
+                        "{name} may print its record without call {call} of {on}"
                     ))
                 }
             }
@@ -243,7 +243,7 @@ fn a_slice_whose_calls_are_here_isnt_early() {
             let missing = early.missing(arch, &ours, |case| {
                 let record = early_record_of(case, arch, &now).expect("its record");
                 let refused = record.refused.expect("nobody has refused it anything");
-                [refused.noticed, refused.unnoticed].concat()
+                refused.calls()
             });
             assert!(
                 !missing.is_empty(),

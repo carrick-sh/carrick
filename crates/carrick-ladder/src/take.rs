@@ -7,8 +7,8 @@
 use crate::{
     early::SLICES,
     native::{
-        Linux, NativeRecord, early_record_in, early_record_path, first_diff_line, is_asked,
-        record_in, record_path, records_dir,
+        Linux, NativeRecord, Refused, early_record_in, early_record_path, first_diff_line,
+        is_asked, record_in, record_path, records_dir,
     },
     programs::{Case, Form, TargetArch, recorded},
     refused::NOT_ASKED_YET,
@@ -44,12 +44,12 @@ fn arch_of(name: &str) -> Option<TargetArch> {
 /// Puts every new record of a log into this folder, as `native` has them, and says which files these are. If one of them
 /// doesn't fit, it writes none.
 pub fn take(log: &str, native: &Path) -> Result<Vec<PathBuf>, String> {
-    let new = from_log(log)?;
+    let mut new = from_log(log)?;
     if new.is_empty() {
         return Err("the log has no new record".into());
     }
     let mut wrong = Vec::new();
-    for (path, record) in &new {
+    for (path, record) in &mut new {
         let at = native.join(path);
         let old = no_link(path, native).and_then(|()| there_is(&at));
         match old {
@@ -63,6 +63,7 @@ pub fn take(log: &str, native: &Path) -> Result<Vec<PathBuf>, String> {
                         changed.join("\n")
                     ))
                 }
+                keep_what_was_heard(&old, record)
             }
             Err(why) => wrong.push(format!("{}: {why}", at.display())),
         }
@@ -84,13 +85,14 @@ type New = BTreeMap<PathBuf, NativeRecord>;
 fn from_log(log: &str) -> Result<New, String> {
     let mut all = New::new();
     for line in log.lines() {
-        let Some((path, record)) = from_line(line)? else {
+        let Some((path, mut record)) = from_line(line)? else {
             continue;
         };
-        if let Some(other) = all.get(&path)
-            && !changes(other, &record).is_empty()
-        {
-            return Err(format!("the log has two answers for {}", path.display()));
+        if let Some(other) = all.get(&path) {
+            if !changes(other, &record).is_empty() {
+                return Err(format!("the log has two answers for {}", path.display()));
+            }
+            keep_what_was_heard(other, &mut record)
         }
         all.insert(path, record);
     }
@@ -145,7 +147,11 @@ fn named(name: &str, mut cases: impl Iterator<Item = Case>) -> Result<Case, Stri
 /// What the new record says otherwise, a line for each field. A field that is new to us counts too.
 fn changes(old: &NativeRecord, new: &NativeRecord) -> Vec<String> {
     let mut all = Vec::new();
-    let (was, mut is) = (what_it_says(old), what_it_says(new));
+    let chance = match (&old.refused, &new.refused) {
+        (Some(old), Some(new)) => by_chance(old, new),
+        _ => Vec::new(),
+    };
+    let (was, mut is) = (what_it_says(old, &chance), what_it_says(new, &chance));
     if old.refused.is_none() {
         // Nobody had asked, so there is no answer that could change.
         is.remove("refused");
@@ -172,8 +178,32 @@ fn changes(old: &NativeRecord, new: &NativeRecord) -> Vec<String> {
     }
     all
 }
-/// All of a record but what may be another in each run: the kernel's version, and what ran the program.
-fn what_it_says(record: &NativeRecord) -> Map<String, Value> {
+/// The calls that came only sometimes, now or before. The other time they may be in any of the lists, or in none. But one that
+/// nobody had heard before is a change, however seldom it comes.
+fn by_chance(old: &Refused, new: &Refused) -> Vec<u32> {
+    let known = old.calls();
+    let now = new.sometimes.iter();
+    let now = now.filter(|call| known.contains(call) || wrong!(ANewCallIsOnlySometimes));
+    old.sometimes.iter().chain(now).copied().collect()
+}
+/// What has come only sometimes stays marked so, or the next record would be another one again by chance.
+fn keep_what_was_heard(old: &NativeRecord, new: &mut NativeRecord) {
+    if let (Some(old), Some(new)) = (&old.refused, &mut new.refused)
+        && old.by_sha256 == new.by_sha256
+    {
+        let mut sometimes = [&old.sometimes[..], &new.sometimes].concat();
+        sometimes.sort_unstable();
+        sometimes.dedup();
+        *new = Refused {
+            sometimes: sometimes.clone(),
+            ..new.without(&sometimes)
+        }
+    }
+}
+/// All of a record but what may be another in each run: the kernel's version, what ran the program, and these calls.
+fn what_it_says(record: &NativeRecord, chance: &[u32]) -> Map<String, Value> {
+    let mut record = record.clone();
+    record.refused = record.refused.map(|refused| refused.without(chance));
     let Value::Object(mut all) = serde_json::to_value(record).expect("a record") else {
         unreachable!("a struct is an object")
     };
@@ -380,6 +410,62 @@ mod tests {
         take(&log(&must, &early), &folder).expect("it is the same answer");
         let now = there_is(&there).expect("it is whole").expect("it is there");
         assert_eq!(now, must);
+    }
+
+    /// In one run a thread gets to its call before the program ends, and in the next one it doesn't.
+    #[test]
+    fn a_call_that_comes_only_sometimes_is_no_change() {
+        const CALL: u32 = 115;
+        let folder = Folder::new("ladder-take").expect("a folder");
+        let there = folder.join("aarch64/wait4.json");
+        fs::create_dir_all(there.parent().expect("a folder")).expect("a folder");
+        let [must, early] = two();
+        // What the program does each time, and with this call: in no list, in each of them.
+        let lists = |which: usize| {
+            let mut record = must.clone();
+            let refused = record.refused.as_mut().expect("it was asked");
+            assert!(!refused.calls().contains(&CALL), "it does make that call");
+            let list = match which {
+                0 => return record,
+                1 => &mut refused.noticed,
+                2 => &mut refused.unnoticed,
+                _ => &mut refused.sometimes,
+            };
+            list.push(CALL);
+            list.sort_unstable();
+            record
+        };
+        let [none, noticed, unnoticed, sometimes] = [0, 1, 2, 3].map(lists);
+        let taken = |old: &NativeRecord, new: &NativeRecord| {
+            fs::write(&there, json(old)).expect("a file");
+            take(&log(new, &early), &folder)?;
+            Ok::<_, String>(there_is(&there)?.expect("it is there"))
+        };
+        // Once it was marked, it may be anywhere, and stays marked. It is also marked if it came each time before.
+        for (old, new) in [
+            (&sometimes, &none),
+            (&sometimes, &noticed),
+            (&sometimes, &unnoticed),
+            (&sometimes, &sometimes),
+            (&noticed, &sometimes),
+            (&unnoticed, &sometimes),
+        ] {
+            assert_eq!(taken(old, new).expect("it is no change"), sometimes);
+        }
+        // Nobody had heard it, or nobody hears it any more although it came each time.
+        for new in [&noticed, &unnoticed, &sometimes] {
+            let why = taken(&none, new).expect_err("nobody saw the new call");
+            assert!(why.contains("refused: it was"), "{why}");
+        }
+        for old in [&noticed, &unnoticed] {
+            let why = taken(old, &none).expect_err("a call is gone");
+            assert!(why.contains("refused: it was"), "{why}");
+        }
+        // Without it the program said something else before, and now it doesn't.
+        assert!(
+            taken(&noticed, &unnoticed).is_err(),
+            "nobody saw the change"
+        );
     }
 
     #[test]

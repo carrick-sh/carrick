@@ -39,15 +39,15 @@ pub const JOBS: [&str; 4] = ["checks", "native-arm64", "mistakes", "records"];
 /// What is wrong with one of [`JOBS`], by its lines without the space before them: it has to stop that before it runs anything of ours.
 pub fn job_lacks(job: &str, lines: &[&str]) -> Option<String> {
     let stops_it = format!("- run: {STOPS_IT}");
-    let runs_ours = |line: &str| {
-        !line.starts_with('#') && (line.contains("cargo ") || line.contains("scripts/"))
-    };
-    let first = lines.iter().position(|line| runs_ours(line));
+    let lines = lines.iter().filter(|line| !line.starts_with('#'));
+    let lines: Vec<&str> = lines.copied().collect();
+    let runs_ours = |line: &&str| line.contains("cargo ") || line.contains("scripts/");
+    let first = lines.iter().position(runs_ours);
     let before = &lines[..first.unwrap_or(lines.len())];
-    // Behind it comes the next step, or a remark. Anything else would belong to this one, as an `if:` or a `continue-on-error:`.
+    // Behind it comes the next step. Anything else would belong to this one, as an `if:` or a `continue-on-error:`.
     let is_there = before.iter().enumerate().any(|(at, line)| {
         let next = lines.get(at + 1).copied().unwrap_or("- ");
-        *line == stops_it && next.starts_with(['-', '#'])
+        *line == stops_it && next.starts_with('-')
     });
     let lacks = !is_there && !wrong!(ACrashMayStartAProgram);
     lacks.then(|| format!("`{job}` needs `{stops_it}` before it runs anything of ours"))
@@ -86,6 +86,7 @@ mod tests {
             &[rust, ours, &stops_it],
             &["- run: scripts/mistakes.sh", &stops_it],
             &[&stops_it, "continue-on-error: true", ours],
+            &[&stops_it, "# a remark", "if: false", ours],
             &["- if: false", &stops_it[2..], ours],
             &[&format!("# {stops_it}"), ours],
         ] {

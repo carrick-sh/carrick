@@ -83,6 +83,29 @@ pub struct Refused {
     pub noticed: Vec<u32>,
     /// Without it the program said the very same. Which may be here is in [`refused::EXCEPTIONS`].
     pub unnoticed: Vec<u32>,
+    /// The program makes these only in some runs: when a thread gets that far before the end, or when it has to wait for a lock.
+    /// Whether it notices one that is missing is chance too, so each of them needs its place in [`refused::EXCEPTIONS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sometimes: Vec<u32>,
+}
+impl Refused {
+    /// All that anybody has heard of the program.
+    pub fn calls(&self) -> Vec<u32> {
+        [&self.noticed[..], &self.unnoticed, &self.sometimes].concat()
+    }
+    /// The same without these.
+    pub fn without(&self, calls: &[u32]) -> Refused {
+        let but = |all: &[u32]| {
+            let all = all.iter().filter(|call| !calls.contains(call));
+            all.copied().collect()
+        };
+        Refused {
+            by_sha256: self.by_sha256.clone(),
+            noticed: but(&self.noticed),
+            unnoticed: but(&self.unnoticed),
+            sometimes: but(&self.sometimes),
+        }
+    }
 }
 
 /// Says when real Linux has to be asked again: if the runner is another one.
@@ -495,7 +518,7 @@ pub fn say_now(line: &str) {
     _ = io::stderr().write_all(format!("{line}\n").as_bytes());
 }
 
-/// What the list of a record's refused calls has to rest on now: `programs/refuses.rs`, the program, its arguments and its
+/// What the list of a record's refused calls has to rest on now: `programs/refuses.rs`, how often somebody listened, the program, its arguments and its
 /// environment, and what it brings.
 fn asks(record: &NativeRecord, arch: TargetArch) -> io::Result<String> {
     let refuses = sha256_hex(&programs::committed_bytes(&REFUSES, arch)?);
@@ -505,7 +528,15 @@ fn asks(record: &NativeRecord, arch: TargetArch) -> io::Result<String> {
         (&record.args, &record.env)
     };
     // As JSON, so that no two of them can look the same.
-    let all = serde_json::to_vec(&(refuses, &record.program_sha256, args, env, &record.brings))?;
+    let all = (
+        refuses,
+        LISTENS,
+        &record.program_sha256,
+        args,
+        env,
+        &record.brings,
+    );
+    let all = serde_json::to_vec(&all)?;
     Ok(sha256_hex(&all))
 }
 /// Has this very program been refused its calls, by the `refuses` that is here? If not, Linux has to be asked again.
@@ -724,24 +755,46 @@ impl Linux {
         let without =
             |call: u32| self.run_by(&[REFUSES.name, &call.to_string()], case, REFUSED_TIMEOUT);
         crash::refuse()?;
+        let begins = Instant::now();
         compare_run(record, &record.kernel, &without(NO_CALL)?)?;
-        let (run, heard) = self.run_heard(case)?;
-        let calls = all_calls(case.name, arch, record, &run, heard)?;
+        let one = begins.elapsed();
+        let times = if refused::MILLIONS.contains(&case.name) {
+            // One loop with one call: that is the same in each run.
+            1
+        } else {
+            LISTENS
+        };
+        let (calls, sometimes) = listened(times, || {
+            let (run, heard) = self.run_heard(case)?;
+            all_calls(case.name, arch, record, &run, heard)
+        })?;
+        let end_without =
+            |call: u32| without(call).map_err(|why| RecordError::HangsWithout { call, why });
         let mut refused = Refused {
             by_sha256: asks(record, arch)?,
             noticed: Vec::new(),
             unnoticed: Vec::new(),
+            sometimes,
         };
         for call in calls {
-            let run = without(call).map_err(|why| RecordError::HangsWithout { call, why })?;
+            let run = end_without(call)?;
             let list = match compare_run(record, &record.kernel, &run) {
                 Ok(()) => &mut refused.unnoticed,
                 Err(_) => &mut refused.noticed,
             };
             list.push(call)
         }
-        refused.noticed.sort_unstable();
-        refused.unnoticed.sort_unstable();
+        for &call in &refused.sometimes {
+            // It has to end. What it says depends on whether it made the call this time.
+            end_without(call)?;
+        }
+        eprintln!(
+            "{}: one run took {:.1} s, and asking about its {} calls {:.1} s",
+            case.name,
+            one.as_secs_f32(),
+            refused.calls().len(),
+            begins.elapsed().as_secs_f32()
+        );
         Ok(refused)
     }
 
@@ -843,6 +896,28 @@ fn killed(case: &Case) -> io::Error {
         "{} was killed: it took more than its {MEMORY} of memory, or somebody else ended it",
         case.name
     ))
+}
+/// So often somebody listens to a program before its list of calls is written down.
+const LISTENS: usize = 5;
+/// The calls that came each time that somebody listened, and those that came only sometimes. Both are in order.
+#[cfg(target_os = "linux")]
+fn listened(
+    times: usize,
+    mut listen: impl FnMut() -> Result<Vec<u32>, RecordError>,
+) -> Result<(Vec<u32>, Vec<u32>), RecordError> {
+    let times = if wrong!(OneRunSaysAllCalls) { 1 } else { times };
+    let mut heard = BTreeMap::new();
+    for _ in 0..times {
+        for call in listen()?
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            *heard.entry(call).or_insert(0) += 1
+        }
+    }
+    let (always, sometimes): (Vec<_>, Vec<_>) = heard.into_iter().partition(|&(_, n)| n == times);
+    let calls = |all: Vec<(u32, usize)>| all.into_iter().map(|(call, _)| call).collect();
+    Ok((calls(always), calls(sometimes)))
 }
 /// The calls that somebody heard, if these are all that the program makes.
 #[cfg(target_os = "linux")]
@@ -1275,6 +1350,34 @@ mod tests {
         let mut same = two[0].clone();
         (same.kernel, same.refused) = ("6.12".into(), None);
         assert_eq!(asks(&same), asks(&two[0]));
+    }
+
+    /// A thread that the end of the program overtakes makes its call only sometimes, and nobody may take that for a change.
+    #[test]
+    fn a_call_that_comes_only_sometimes_is_marked() {
+        let runs = [
+            vec![1, 56],
+            vec![56, 1],
+            vec![1, 56, 202],
+            vec![1, 56],
+            vec![1],
+        ];
+        let mut next = runs.iter().cloned();
+        let heard = listened(LISTENS, || {
+            Ok(next.next().expect("nobody listens more often"))
+        });
+        let heard = heard.expect("nothing went wrong");
+        assert_eq!(heard, (vec![1], vec![56, 202]), "somebody listened once");
+        // What goes wrong in a later run counts too.
+        let mut runs = 0;
+        let why = listened(LISTENS, || {
+            runs += 1;
+            if runs == LISTENS {
+                return Err(RecordError::TooManyCalls);
+            }
+            Ok(vec![1])
+        });
+        assert!(matches!(why, Err(RecordError::TooManyCalls)), "{why:?}");
     }
 
     /// A signal can end the wait for the listener. Then a call says EINTR that never does so otherwise, and the program may go another way.

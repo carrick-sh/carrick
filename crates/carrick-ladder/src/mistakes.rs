@@ -236,6 +236,12 @@ carrick_wire::mistakes! {
     /// A program says something else while somebody listens, and its calls are taken for all that it makes.
     NobodyComparesWhoIsHeard => ["carrick-ladder native::tests::only_who_said_the_same_was_heard"
         says "it said something else"] only_on "x86_64";
+    /// Somebody listens to a program only once, and what a thread did in that run is taken for what it always does.
+    OneRunSaysAllCalls => ["carrick-ladder native::tests::a_call_that_comes_only_sometimes_is_marked"
+        says "somebody listened once"] only_on "x86_64";
+    /// A program makes a call that nobody has heard before, only not each time. Its new record goes into the tree like that.
+    ANewCallIsOnlySometimes => ["carrick-ladder take::tests::a_call_that_comes_only_sometimes_is_no_change"
+        says "nobody saw the new call"];
     /// Any program may still make calls when its time is over, and nobody sees that its list is too short.
     AnybodyMayGoOn => ["carrick-ladder native::tests::only_who_said_the_same_was_heard"
         says "it went on"] only_on "x86_64";
