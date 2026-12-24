@@ -20,7 +20,7 @@ The old carrick has 564 small Linux programs, `conformance-probes` on `old`. `do
 
 They find a few files more than slice 2's: a small `/etc`, `/bin/true`, a name for the machine. All of it is read-only. `src/early.rs` has these too.
 
-Slice 3 has 22 of its 23, in `../std-slice3.x86_64.tar.xz` and `../std-slice3.aarch64.tar.xz`, also from `old` at 0dca8939e7. What we changed:
+Slice 3 has all of its 22, in `../std-slice3.x86_64.tar.xz` and `../std-slice3.aarch64.tar.xz`, also from `old` at 0dca8939e7. What we changed:
 
 - **`mapfixed`, `mapfixedfork`, `recursionguard` and `rosharedbus` say how their child ended.** The first two asked `wait4` again for as long as it failed, and never looked at the answer. The other two took a failed `fork` or `wait4` for a success.
 - **`forkserial` just waits for its children.** It gave each 4 seconds, and asked over and over. It can no longer measure its own time either, which nothing here asked for.
@@ -29,7 +29,6 @@ Slice 3 has 22 of its 23, in `../std-slice3.x86_64.tar.xz` and `../std-slice3.aa
 - **`devnullseek` wants the 0 that `lseek` gives for `/dev/null`.** It took every number that is no error.
 - **`accessx` has the answers of a read-only root in its comments.** Its code is as it was.
 - **`forkserial` has two cases,** and in one the parent writes to its memory between two forks.
-- **`probeinit` stays behind.** It was a helper of the old test runner: it starts `/tmp/p`, and without that it only says that there is none.
 
 Linux is asked again only for a record that is missing, or whose program or container has changed: 20 times, half of them at once. The test `native_linux_is_asked_for_every_new_record` prints the new record and fails until it is committed. `CARRICK_RECORD=all` makes it ask for all of them and compare.
 

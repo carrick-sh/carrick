@@ -414,6 +414,10 @@
     "slice": "later",
     "note": "Tests prctl(PR_SET_NO_NEW_PRIVS), which is already later."
   },
+  "probeinit": {
+    "action": "leave",
+    "note": "A helper of the old carrick's test runner. It starts /tmp/p, and without that it only says that there is none."
+  },
   "procid": {
     "slice": "7",
     "note": "Highest calls are getgroups and getpriority (slice 7); prctl(PR_GET_DUMPABLE) enters in slice 3."

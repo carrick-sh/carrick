@@ -100,10 +100,7 @@ const SLICE_3: Early = Early {
         Case::plain("rosharedbus"),
         Case::plain("selfhostnameresolve"),
     ],
-    not_ready: &[(
-        "probeinit",
-        "a helper of the old carrick's test runner. It starts /tmp/p, and without that it only says that there is none",
-    )],
+    not_ready: &[],
 };
 
 /// The files of the image that these programs run in, beside the programs themselves. Docker adds `/etc/hostname`,
