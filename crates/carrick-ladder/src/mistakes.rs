@@ -116,7 +116,7 @@ carrick_wire::mistakes! {
     AFinishedOneStaysListed => ["carrick-ladder no_unwritten_case" says "have all that they ask for"];
     /// One program hangs, and a later one does something else than on Linux. The first one doesn't hide the second.
     OneNeverEnds => ["carrick-ladder every_form_of_every_program::as_process_1"
-        says "descriptors: OutputMismatch"];
+        says "descriptors: OutputMismatch"] only_waits 2;
     /// A program of a later slice is on none of our lists, so its slice begins without a record of it.
     EarlyListForgetsOne => ["carrick-ladder early::the_lists_are_the_page"
         says "ours, and the page's"];
