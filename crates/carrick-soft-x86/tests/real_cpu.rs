@@ -29,6 +29,9 @@
 //! - [`top_came_first`]: some of Intel's CPUs don't do what the manual says. This one passes only on a CPU of Intel's.
 //!
 //! A third test makes the answers that this CPU doesn't give.
+//!
+//! **One more is only about addresses that are none,** and which of two faults they raise. It also has the jumps, the calls
+//! and some of AVX.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use carrick_machine::GuestRam;
@@ -1304,6 +1307,178 @@ fn every_size_of_every_instruction_is_the_real_cpus() {
         cpu_name(),
         wrong.join("\n")
     );
+}
+
+/// No host has an address there or near it, and it is aligned for every instruction.
+const NOWHERE: u64 = 1 << 63;
+
+/// What `cases` doesn't have: whatever goes elsewhere, loads the x87's state, or is AVX. Each has an address in it.
+const ELSEWHERE_AND_AVX: [&[u8]; 32] = [
+    &[0xff, 0x23],                                  // jmp [rbx]
+    &[0xff, 0x65, 0],                               // jmp [rbp]
+    &[0xff, 0x24, 0x24],                            // jmp [rsp]
+    &[0x64, 0xff, 0x65, 0],                         // jmp fs:[rbp]
+    &[0xff, 0x13],                                  // call [rbx]
+    &[0xff, 0x55, 0],                               // call [rbp]
+    &[0xff, 0xd3],                                  // call rbx
+    &[0xe8, 0, 0, 0, 0],                            // call
+    &[0xc3],                                        // ret
+    &[0xc2, 8, 0],                                  // ret 8
+    &[0x48, 0xcf],                                  // iretq
+    &[0x8e, 0x1b],                                  // mov ds, [rbx]
+    &[0x8e, 0x5d, 0],                               // mov ds, [rbp]
+    &[0x0f, 0xae, 0x0b],                            // fxrstor [rbx]
+    &[0x0f, 0xae, 0x4d, 0],                         // fxrstor [rbp]
+    &[0x0f, 0xae, 0x13],                            // ldmxcsr [rbx]
+    &[0x0f, 0xae, 0x55, 0],                         // ldmxcsr [rbp]
+    &[0x0f, 0xae, 0x65, 0],                         // xsave [rbp]
+    &[0x0f, 0xae, 0x6d, 0],                         // xrstor [rbp]
+    &[0xc5, 0xfc, 0x10, 0x03],                      // vmovups ymm0, [rbx]
+    &[0xc5, 0xfc, 0x10, 0x45, 0],                   // vmovups ymm0, [rbp]
+    &[0xc5, 0xfc, 0x11, 0x45, 0],                   // vmovups [rbp], ymm0
+    &[0xc5, 0xfc, 0x28, 0x45, 0],                   // vmovaps ymm0, [rbp]
+    &[0x64, 0xc5, 0xfc, 0x10, 0x45, 0],             // vmovups ymm0, fs:[rbp]
+    &[0x36, 0xc5, 0xfc, 0x10, 0x03],                // vmovups ymm0, ss:[rbx]
+    &[0xc5, 0xf4, 0x58, 0x45, 0],                   // vaddps ymm0, ymm1, [rbp]
+    &[0xc4, 0xe2, 0x75, 0x2c, 0x45, 0],             // vmaskmovps ymm0, ymm1, [rbp]
+    &[0xc4, 0xe2, 0x75, 0x2e, 0x45, 0],             // vmaskmovps [rbp], ymm1, ymm0
+    &[0xc4, 0xe2, 0x75, 0x92, 0x04, 0x13],          // vgatherdps ymm0, [rbx+ymm2], ymm1
+    &[0xc4, 0xe2, 0x75, 0x92, 0x44, 0x15, 0],       // vgatherdps ymm0, [rbp+ymm2], ymm1
+    &[0x64, 0xc4, 0xe2, 0x75, 0x92, 0x44, 0x15, 0], // vgatherdps ymm0, fs:[rbp+ymm2], ymm1
+    &[0x36, 0xc4, 0xe2, 0x75, 0x92, 0x04, 0x13],    // vgatherdps ymm0, ss:[rbx+ymm2], ymm1
+];
+
+/// The same with RBP where it has RBX, if that's where its operand is. With R11 it becomes R13.
+fn with_rbp(case: &Case) -> Option<Vec<u8>> {
+    let front = case.bytes.len() - opcode(&case.bytes).len();
+    let operand = match &case.bytes[front..] {
+        [0x0f, 0x38 | 0x3a, ..] => 3,
+        [0x0f, ..] => 2,
+        _ => 1,
+    };
+    let (head, tail) = case.bytes.split_at_checked(front + operand)?;
+    let bytes = match tail {
+        // RBP alone needs a distance behind it.
+        [modrm, tail @ ..] if modrm & 0xc7 == 3 => [head, &[modrm | 0x46, 0], tail].concat(),
+        [modrm, 0x13, tail @ ..] if modrm & 0xc7 == 0x44 => [head, &[*modrm, 0x15], tail].concat(),
+        _ => return None,
+    };
+    let insn = Decoder::with_ip(64, &bytes, case.at, DecoderOptions::NONE).decode();
+    let based = matches!(insn.memory_base(), Register::RBP | Register::R13);
+    (insn.code() == case.insn.code() && insn.len() == bytes.len() && based).then_some(bytes)
+}
+
+/// An address that is none. Is it the stack's fault (`#SS`), or everybody's (`#GP`)? That follows from the segment (#4665),
+/// and not from the prefix alone: SS does nothing in front of `[RBX]`, and FS makes `[RBP]` a place like any other.
+///
+/// Each instruction runs once for each register that one of its addresses begins with, and that register points
+/// [nowhere](NOWHERE).
+#[test]
+fn an_address_that_is_none_is_the_stacks_fault_or_not() {
+    let host = Host::new();
+    let mut guest = Guest::new();
+    // Every second one goes by RBP.
+    let mut all: Vec<_> = (cases().into_iter().enumerate())
+        .map(|(i, case)| match with_rbp(&case) {
+            Some(bytes) if i % 2 == 0 => {
+                let insn = Decoder::with_ip(64, &bytes, case.at, DecoderOptions::NONE).decode();
+                Case {
+                    insn,
+                    bytes,
+                    ..case
+                }
+            }
+            _ => case,
+        })
+        .filter(comparable)
+        .collect();
+    let compared_by_all = all.len();
+    let next = all.last().unwrap().at + SLOT;
+    for (i, bytes) in ELSEWHERE_AND_AVX.into_iter().enumerate() {
+        let at = next + i as u64 * SLOT;
+        let insn = Decoder::with_ip(64, bytes, at, DecoderOptions::NONE).decode();
+        assert_eq!(insn.len(), bytes.len(), "{bytes:02x?}");
+        let bytes = bytes.to_vec();
+        all.push(Case { insn, bytes, at });
+    }
+    load(&all, &host, &guest);
+    let mut cpu = SoftCpu::new(&guest.extents).unwrap();
+    let ctx = cpu.context_mut();
+    (ctx.cr3, ctx.xcr0) = (PML4, 7);
+    ctx.cr4 |= 1 << 16 | 1 << 18; // FSGSBASE and OSXSAVE
+    // An empty stack, and no exception that waits. All MMX registers are in use from the first one on, so that nothing
+    // changes if a CPU sees to that first. Every byte and every lane is wanted.
+    let mut good = Regs {
+        gpr: [DATA + OPERAND as u64; 16],
+        flags: 0x202,
+        fs: 0,
+        gs: 0,
+        unused: 0,
+        fp: [0; 512],
+        high: [0xff; 256],
+    };
+    good.fp[..2].copy_from_slice(bytes_of(&0x37fu16));
+    good.fp[4] = 0xff;
+    good.fp[24..28].copy_from_slice(bytes_of(&0x1f80u32));
+    good.fp[160..416].fill(0xff);
+    let data = Box::new([0u8; DATA_LEN]);
+    let mut factory = InstructionInfoFactory::new();
+    let mut faults = BTreeMap::new();
+    let mut wrong = Vec::new();
+    for (i, case) in all.iter().enumerate() {
+        let mut begins: Vec<_> = (factory.info(&case.insn).used_memory().iter())
+            .filter(|m| m.access() != OpAccess::NoMemAccess)
+            .map(|m| m.base())
+            // What it reaches with 32 bits always has an address.
+            .filter(|base| base.is_gpr64())
+            .collect();
+        begins.dedup();
+        for base in begins {
+            let mut regs = good;
+            if let Some(index) = carrick_soft_x86::gpr_index(case.insn.memory_index()) {
+                // Behind a base it makes up for the distance, so the address stays aligned.
+                regs.gpr[index] = match case.insn.memory_base() {
+                    Register::None => 0,
+                    _ => case.insn.memory_displacement64().wrapping_neg(),
+                };
+            }
+            regs.gpr[carrick_soft_x86::gpr_index(base).unwrap()] = NOWHERE;
+            let (mut soft, mut real) = (regs, regs);
+            let ours = match run(&mut cpu, &mut guest, case, &mut soft) {
+                Ended::Done => None,
+                Ended::Fault(fault) if fault.vector == 6 && i < compared_by_all => break,
+                Ended::Fault(fault) => Some(fault),
+                Ended::Lacks if i < compared_by_all => break,
+                exit @ (Ended::Lacks | Ended::Otherwise(_)) => {
+                    wrong.push(format!("{}: {exit:?}", case.text()));
+                    break;
+                }
+            };
+            let theirs = host.run(case.at, &mut real);
+            *faults.entry(theirs.map(|f| f.vector)).or_insert(0) += 1;
+            let text = if ours == theirs {
+                differences(case, (&soft, &data), (&real, &data))
+            } else {
+                Some(format!("{}: {ours:x?}, not {theirs:x?}", case.text()))
+            };
+            if let Some(text) = text {
+                wrong.push(format!("{text} with {base:?} nowhere"));
+            }
+        }
+    }
+    let told = format!("no address on {}: {faults:?}\n", cpu_name());
+    std::io::Write::write_all(&mut std::io::stderr(), told.as_bytes()).unwrap();
+    assert!(
+        wrong.is_empty(),
+        "{} aren't the fault that they are on {}:\n{}",
+        wrong.len(),
+        cpu_name(),
+        wrong.join("\n")
+    );
+    // Both came up often, so this looked at what it is about.
+    for vector in [12, 13] {
+        assert!(faults[&Some(vector)] > 1000, "{faults:?}");
+    }
 }
 
 /// An x87 and an MMX instruction store where there is no page. The CPU at hand gives one of the answers that pass. The other is
