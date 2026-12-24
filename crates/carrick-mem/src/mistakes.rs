@@ -80,7 +80,7 @@ carrick_wire::mistakes! {
         says "a CPU doesn't run what is in page"];
     /// A hole is cut into a mapping, and what is behind it is gone too.
     ACutLosesWhatIsBehind => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
-        says "what the space says of page"];
+        says "what the space says of"];
     /// A mapping goes in another's place. The old one is gone before there is memory for the new one.
     MapTakesOutFirst => ["carrick-ladder a_map_that_fails_changes_nothing" says "it did half of it"];
     /// A copy finds that a page is missing or shared, and takes that for the program's mistake.
@@ -186,9 +186,9 @@ carrick_wire::mistakes! {
         says "new entries weren't published"];
     /// A right or a page is taken away in the page tables, and the CPUs aren't told.
     ProtectDoesntFlush => [
-        "carrick-ladder a_right_goes_everywhere" says "a right was still there",
-        "carrick-ladder an_unmapped_page_is_gone_everywhere" says "a right was still there",
-        "carrick-ladder a_mapping_takes_anothers_place" says "a page of before"];
+        "carrick-ladder rows::a_right_goes_everywhere" says "a right was still there",
+        "carrick-ladder rows::an_unmapped_page_is_gone_everywhere" says "a right was still there",
+        "carrick-ladder rows::a_mapping_takes_anothers_place" says "a page of before"];
     /// The pages go back first, and the CPUs hear of it after that. Until then a copy writes to somebody else's memory.
     PagesGoBeforeTheFlush => [
         "carrick-ladder unmap_beside_a_copy" says "a copy writes to a page that goes back",
