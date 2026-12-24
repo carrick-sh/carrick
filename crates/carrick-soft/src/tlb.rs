@@ -4,6 +4,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use carrick_wire::wrong;
 use core::marker::PhantomData;
 use core::mem::size_of;
 use core::ptr::NonNull;
@@ -1228,8 +1229,12 @@ impl SoftTlb {
     }
 
     fn flush_planes_only(&mut self) {
-        self.read.flush_all();
-        self.write.flush_all();
+        if !wrong!(SpaceFlushLeavesLoads) {
+            self.read.flush_all();
+        }
+        if !wrong!(SpaceFlushLeavesStores) {
+            self.write.flush_all();
+        }
         self.exec.flush_all();
         self.leaf_shifts = [[0u8; SOFT_TLB_ENTRIES]; 3];
         self.large_page_entries = 0;
@@ -1419,7 +1424,15 @@ impl SoftTlb {
     /// the new `CR3` root.
     pub fn flush_non_global_for_regime(&mut self, new_regime: Option<SoftTlbRegimeKey>) {
         let keep_tag = self.active_regime_tag;
-        for p in 0..3 {
+        let stay = [
+            wrong!(SpaceFlushLeavesLoads),
+            wrong!(SpaceFlushLeavesStores),
+            false,
+        ];
+        for (p, stays) in stay.into_iter().enumerate() {
+            if stays {
+                continue;
+            }
             for idx in 0..SOFT_TLB_ENTRIES {
                 let entry = self.plane_by_index(p).entries[idx];
                 if !entry.is_valid() {
