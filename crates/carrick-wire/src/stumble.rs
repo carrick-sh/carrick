@@ -329,6 +329,8 @@ pub struct Stumbling {
     places: AtomicU64,
     /// How many [`Note`]s there were.
     notes: AtomicU64,
+    /// How often a thread has come to the [`Place`] in `at`, until it happened there. `list` can't say so: it ends at some point.
+    there: AtomicU64,
     noted: [AtomicU64; Noted::ALL],
     /// The first of these.
     log: [AtomicU64; LOG],
@@ -365,7 +367,7 @@ struct Row {
 }
 const _: () = laid_out(size_of::<Row>() == 32 && PROTOCOL == 5);
 const _: () = laid_out(
-    size_of::<Stumbling>() == 96 + 8 * (LOG + Stumbling::LIST) + 32 * KINDS && PROTOCOL == 5,
+    size_of::<Stumbling>() == 104 + 8 * (LOG + Stumbling::LIST) + 32 * KINDS && PROTOCOL == 5,
 );
 // SAFETY: every field is an atomic, and nothing is between them.
 unsafe impl Atomics for Stumbling {}
@@ -384,7 +386,8 @@ impl Stumbling {
         self.how.store(how, Relaxed);
         self.at.store(at, Relaxed);
         self.lost.store(0, Relaxed);
-        let counts = [&self.places, &self.notes].into_iter().chain(&self.noted);
+        let counts = [&self.places, &self.notes, &self.there].into_iter();
+        let counts = counts.chain(&self.noted);
         for word in counts.chain(&self.log).chain(&self.list) {
             word.store(0, Relaxed)
         }
@@ -396,6 +399,10 @@ impl Stumbling {
     /// Bare: how many places a program had.
     pub fn places(&self) -> u64 {
         self.places.load(Relaxed)
+    }
+    /// Has any thread come to the one place that this is about? With [`Spots::Nowhere`] and [`Spots::Often`] there is none.
+    pub fn got_there(&self) -> bool {
+        self.there.load(Relaxed) > 0
     }
     /// All places that a program had, in the order in which it came there. `None` if they are more than
     /// [`LIST`](Stumbling::LIST).
@@ -454,7 +461,11 @@ impl Stumbling {
         } else {
             self.lost.fetch_add(1, Relaxed);
         }
-        match self.how.load(Relaxed) {
+        let how = self.how.load(Relaxed);
+        if word == at && matches!(how, Spots::AT | Spots::FROM) {
+            self.there.fetch_add(1, Relaxed);
+        }
+        match how {
             Spots::NOWHERE => false,
             // The control thread comes there again, for its next command.
             Spots::AT => {
@@ -503,7 +514,9 @@ impl Stumbling {
     /// The control thread has been told to launch a program.
     pub fn launches(&self) {
         self.launches.fetch_add(1, Relaxed);
-        self.threads.store(0, Relaxed)
+        if !crate::wrong!(NamesOfTheFirstLaunch) {
+            self.threads.store(0, Relaxed)
+        }
     }
     /// Every CPU is idle, and nothing is left of any program.
     pub fn is_quiet(&self) {

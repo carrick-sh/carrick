@@ -22,8 +22,12 @@ crate::mistakes! {
         "carrick-ladder every_wait_may_take_a_while" says "has no place where a wait may take a while"];
     /// The kernel never finds the places of a program again. So whoever tries them one after another tries only a launch's.
     OnlyLaunchesStumble => [
-        "carrick-ladder memory_may_run_out_anywhere" says "it never got there, and every run does",
-        "carrick-ladder every_wait_may_take_a_while" says "it never got there, and every run does"];
+        "carrick-ladder memory_may_run_out_anywhere" says "it got there, and nothing has happened",
+        "carrick-ladder every_wait_may_take_a_while" says "it got there, and nothing has happened"];
+    /// A thread has another name in each launch. So whoever tries the places of an earlier one never gets there.
+    NamesOfTheFirstLaunch => [
+        "carrick-ladder memory_may_run_out_anywhere" says "runs of all programs never got to their place",
+        "carrick-ladder every_wait_may_take_a_while" says "runs of all programs never got to their place"];
 
     // The ring. What its users can do wrong is on their own lists: `carrick`'s and `carrick-kernel`'s.
     /// The sender reads the head before it publishes the tail.

@@ -10,8 +10,9 @@
 //! program stumbles at the first place of each [`Kind`], again where something has grown and so takes more steps than before,
 //! and then at any others, for as long as its [`Budget`] lasts. The test prints the seed for what it does by chance.
 //!
-//! On several CPUs the threads come in another order each time, and the host is never as fast as the last time. So it may be
-//! that a run doesn't get to a place, and then it has to do what it does on Linux.
+//! The threads may come in another order each time, because one CPU is faster than the other, or the host than the last time. So
+//! it may be that a run never gets to its place. The kernel says whether it did. If it did, it has to stumble there. If not, it
+//! has to do what it does on Linux, and only a few runs may miss their place: [`Together::ONE_IN`].
 //!
 //! **What may come of it** follows from the place, and the kernel says itself what it has done and to whom: [`Note`]. A
 //! launch fails and says so. Whoever needs a page of its own is ended, and nobody else. A call says ENOMEM, if it's one that
@@ -49,7 +50,7 @@ use std::{
     ops::{ControlFlow, Range},
     sync::{
         LazyLock, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed},
         mpsc::{RecvTimeoutError, channel},
     },
     thread,
@@ -168,7 +169,6 @@ fn machine(cpus: u32) -> Machine {
 
 /// One machine, and what it had when nobody had run in it yet.
 struct Stumbles {
-    cpus: u32,
     machine: Machine,
     launches: u32,
     had: [u64; HAS.len()],
@@ -179,6 +179,8 @@ struct Ran {
     end: Result<Output, StartError>,
     /// It might never have ended, so the test has told the machine to end it.
     was_killed: bool,
+    /// A thread has come to the place where this run should stumble.
+    got_there: bool,
     notes: Vec<Note>,
     /// How often a page was missing, and a process was ended for want of memory.
     no_page: u64,
@@ -191,7 +193,6 @@ struct Ran {
 impl Stumbles {
     fn new(cpus: u32) -> Stumbles {
         let mut new = Stumbles {
-            cpus,
             machine: machine(cpus),
             launches: 0,
             had: [0; HAS.len()],
@@ -312,6 +313,7 @@ impl Stumbles {
         Ok(Ran {
             end,
             was_killed,
+            got_there: test.got_there(),
             notes: test.notes().collect(),
             no_page: test.noted(Noted::NoPage),
             ended: test.noted(Noted::Ended),
@@ -356,12 +358,14 @@ impl Stumbles {
         budget.spend(self.work() - before);
         self.leaves_nothing()?;
         let came = match (what, place) {
-            (_, Spots::At(place)) if ran.notes.is_empty() => {
-                ran.is_as_on_linux(program)?;
-                // With one CPU each run goes like the one before. With two it depends on who is faster.
-                if self.cpus == 1 || place.is_of_a_launch() {
-                    return Err("it never got there, and every run does".into());
+            (_, Spots::At(place) | Spots::From(place)) if ran.notes.is_empty() => {
+                if ran.got_there {
+                    return Err("it got there, and nothing has happened".into());
                 }
+                if place.is_of_a_launch() {
+                    return Err("it never got there, and every launch does".into());
+                }
+                ran.is_as_on_linux(program)?;
                 Came::Missed
             }
             (Stumble::NoMemory, Spots::At(place)) => ran.follows_from(program, place)?,
@@ -769,6 +773,35 @@ fn call(number: u32) -> Call {
     numbers(number.into(), [(); 6]).0
 }
 
+/// What all programs of a test have in common.
+#[derive(Default)]
+struct Together {
+    /// Some program has gone wrong.
+    enough: AtomicBool,
+    /// How many runs should have stumbled at one place of the program itself, and how many of them never got there.
+    tried: AtomicU32,
+    missed: AtomicU32,
+}
+impl Together {
+    /// So many runs say something.
+    const SOME: u32 = 100;
+    /// One in so many may miss its place. If more do, the names of the places are no good, and this test tries nothing.
+    ///
+    /// On KVM about 1 in 100 does with two CPUs, and with one CPU none did. On the fake CPU, with a host that takes up to 200 µs
+    /// for an answer, it was 7 in 100 at most. And if all names are out of date, it's every one (#4759).
+    const ONE_IN: u32 = 4;
+    fn has_tried(&self, came: Came) -> Result<(), String> {
+        let missed = u32::from(came == Came::Missed);
+        let missed = self.missed.fetch_add(missed, Relaxed) + missed;
+        let tried = self.tried.fetch_add(1, Relaxed) + 1;
+        if tried < Self::SOME || missed <= tried / Self::ONE_IN {
+            return Ok(());
+        }
+        Err(format!(
+            ", and {missed} of {tried} runs of all programs never got to their place"
+        ))
+    }
+}
 /// One program, which stumbles at one place after another.
 struct Trial<'a> {
     program: &'a Program,
@@ -779,8 +812,7 @@ struct Trial<'a> {
     chance: Chance,
     all: BTreeMap<Came, u32>,
     wrong: Vec<String>,
-    /// Some program has gone wrong.
-    enough: &'a AtomicBool,
+    together: &'a Together,
 }
 impl Trial<'_> {
     const TOO_MANY: usize = 10;
@@ -837,12 +869,21 @@ impl Trial<'_> {
     }
     fn stumbles(&mut self, its: &Places, place: Spots) -> ControlFlow<()> {
         // Once one program has gone wrong, the others needn't go on.
-        if self.wrong.is_empty() && self.enough.load(Relaxed) {
+        if self.wrong.is_empty() && self.together.enough.load(Relaxed) {
             return ControlFlow::Break(());
         }
         let came = (self.test).stumble(self.program, self.what, place, &mut self.budget);
         match came {
-            Ok(came) => *self.all.entry(came).or_insert(0) += 1,
+            Ok(came) => {
+                *self.all.entry(came).or_insert(0) += 1;
+                if let Spots::At(place) | Spots::From(place) = place
+                    && !place.is_of_a_launch()
+                    && let Err(why) = self.together.has_tried(came)
+                {
+                    self.goes_wrong(why);
+                    return ControlFlow::Break(());
+                }
+            }
             Err(why) => {
                 self.goes_wrong(format!(" at {}: {why}", its.name(place)));
                 if why.starts_with(HANGS_ON) || self.wrong.len() == Self::TOO_MANY {
@@ -859,7 +900,7 @@ impl Trial<'_> {
         // At once, in case the rest takes too long.
         println!("{what}");
         self.wrong.push(what);
-        self.enough.store(true, Relaxed)
+        self.together.enough.store(true, Relaxed)
     }
 }
 /// Says what is wrong with this program, for each place.
@@ -869,7 +910,7 @@ fn stumbles(
     cpus: u32,
     budget: Budget,
     chance: Chance,
-    enough: &AtomicBool,
+    together: &Together,
 ) -> Vec<String> {
     let begin = Instant::now();
     let name = program.name;
@@ -882,7 +923,7 @@ fn stumbles(
         chance,
         all: BTreeMap::new(),
         wrong: Vec::new(),
-        enough,
+        together,
     };
     if let ControlFlow::Continue(its) = trial.looks() {
         let nowhere = match what {
@@ -915,7 +956,7 @@ fn everywhere(what: Stumble) {
             .flat_map(|program| [(program, 1), (program, 2)])
             .filter(|(program, cpus)| *cpus == 2 || !ON_TWO.contains(&program.name))
             .collect();
-        let enough = AtomicBool::new(false);
+        let together = Together::default();
         let only = env::var("CARRICK_ONLY").ok();
         let wrong = side_by_side(&all, |i, &(program, cpus)| {
             if only.as_ref().is_some_and(|only| only != program.name) {
@@ -924,8 +965,10 @@ fn everywhere(what: Stumble) {
             // So the seed says it all, whoever comes first.
             let chance = Chance(seed.wrapping_add(i as u64));
             let budget = Budget::of_one_in(all.len());
-            stumbles(program, what, cpus, budget, chance, &enough)
+            stumbles(program, what, cpus, budget, chance, &together)
         });
+        let [missed, tried] = [&together.missed, &together.tried].map(|n| n.load(Relaxed));
+        println!("{missed} of {tried} runs never got to their place");
         let wrong = wrong.concat();
         assert!(wrong.is_empty(), "{} places: {wrong:#?}", wrong.len())
     })
