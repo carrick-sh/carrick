@@ -59,15 +59,29 @@ fn entry_in<'t, S: Sys>(table: Frame, va: UserVa, Above(level): Above) -> &'t At
     let n = index(va.get() / each_has) % ENTRIES;
     must(entries::<S>(table).get(n), "a table has that many entries")
 }
-fn next_table<S: Sys>(entry: &AtomicU64) -> Option<Frame> {
-    match Pte::<S>::decode(entry.load(Relaxed)) {
-        Entry::Table(next) => Some(next),
-        Entry::Absent | Entry::Page(..) => None,
+/// An entry of a table that names other tables. Nobody can write a page into it, and nobody can pass over one that is there: this
+/// is the only way to read such an entry, and it stops.
+#[derive(Clone, Copy)]
+struct NamesTable<'t>(&'t AtomicU64);
+impl NamesTable<'_> {
+    fn next<S: Sys>(self) -> Option<Frame> {
+        match Pte::<S>::decode(self.0.load(Relaxed)) {
+            Entry::Table(next) => Some(next),
+            Entry::Absent => None,
+            Entry::Page(..) if wrong!(APageAmongTablesIsPassedOver) => None,
+            Entry::Page(..) => stop("PAGE: a page is where a table should be"),
+        }
+    }
+    fn set<S: Sys>(self, next: Option<Frame>) {
+        let entry = next.map_or(Entry::Absent, Entry::Table);
+        self.0.store(Pte::<S>::encode(entry), Release)
     }
 }
 /// The tables that these entries name.
 fn tables_in<S: Sys>(entries: &[AtomicU64]) -> impl Iterator<Item = Frame> {
-    entries.iter().filter_map(next_table::<S>)
+    entries
+        .iter()
+        .filter_map(|entry| NamesTable(entry).next::<S>())
 }
 
 impl<S: Sys> Tables<S> {
@@ -84,21 +98,20 @@ impl<S: Sys> Tables<S> {
     fn entry(&self, va: UserVa, mut spare: Option<&mut Spare<S>>) -> Result<&AtomicU64, Missing> {
         let mut table = self.first.frame();
         for level in Above::TABLES {
-            let entry = entry_in::<S>(table, va, level);
+            let entry = NamesTable(entry_in::<S>(table, va, level));
             let missing = Missing(level.0 as usize);
-            table = match Pte::<S>::decode(entry.load(Relaxed)) {
-                Entry::Table(next) => next,
-                Entry::Absent => {
+            table = match entry.next::<S>() {
+                Some(next) => next,
+                None => {
                     let next = must(
                         spare.as_mut().ok_or(missing)?.0.pop(),
                         "too few tables were taken",
                     );
                     let next = next.into_frame();
                     // After its zeros, so that no CPU finds anything else in it.
-                    entry.store(Pte::<S>::encode(Entry::Table(next)), Release);
+                    entry.set::<S>(Some(next));
                     next
                 }
-                Entry::Page(..) => stop("PAGE: a page is where a table should be"),
             };
         }
         Ok(entry_in::<S>(table, va, Above::PAGES))
@@ -109,19 +122,16 @@ impl<S: Sys> Tables<S> {
             .into_iter()
             .take_while(|above| above.0 > level.0);
         way.try_fold(self.first.frame(), |table, above| {
-            next_table::<S>(entry_in::<S>(table, va, above))
+            NamesTable(entry_in::<S>(table, va, above)).next::<S>()
         })
-    }
-    /// Its entry on that way.
-    fn entry_at(&self, va: UserVa, level: Above) -> Option<&AtomicU64> {
-        Some(entry_in::<S>(self.table_at(va, level)?, va, level))
     }
     /// From now on so many tables are missing on the way to `va`, from the last one up. Nothing is in them any more. But a CPU
     /// may still go through them, so `out` keeps them until all have flushed.
     pub(crate) fn remove(&mut self, va: UserVa, Missing(n): Missing, out: &mut Shootdown<'_, S>) {
         for names_it in Above::TABLES.into_iter().rev().take(n) {
-            let entry = self.entry_at(va, names_it);
-            let table = entry.and_then(|entry| Some((entry, next_table::<S>(entry)?)));
+            let above = self.table_at(va, names_it);
+            let entry = above.map(|above| NamesTable(entry_in::<S>(above, va, names_it)));
+            let table = entry.and_then(|entry| Some((entry, entry.next::<S>()?)));
             // A child has a block for each of its parent's, and a table only where it has touched something.
             let Some((entry, table)) = table else {
                 continue;
@@ -133,7 +143,7 @@ impl<S: Sys> Tables<S> {
                 });
                 check(empty, "PAGE: a page table goes, and something is in it");
             }
-            entry.store(Pte::<S>::encode(Entry::Absent), Release);
+            entry.set::<S>(None);
             // SAFETY: `entry` got it from `into_frame`, and nobody finds it again, because its only name is gone.
             let table = unsafe { Counted::<S>::from_frame(table) };
             if wrong!(ATableGoesBeforeTheFlush) {

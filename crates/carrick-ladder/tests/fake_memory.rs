@@ -14,7 +14,7 @@ use carrick_bare::{Meeting, Shared, Stays};
 use carrick_guest_linux::begin_heap;
 use carrick_ladder::{
     alone::{alone, stops},
-    fake_cpu::{Fake, FakeCpu, Refuse, Setup, Step, at_look, frame_at},
+    fake_cpu::{Fake, FakeCpu, Refuse, Setup, Step, at_look, frame_at, put_page_among_tables},
     one_each::{OneEach, OwnSeat, Place, own_errands},
 };
 use carrick_mem::{
@@ -1294,6 +1294,52 @@ fn a_kill_ends_a_fork_within_a_turn() {
                 "a fork of {looks} looks, and {KILLS} places in it"
             )
         })
+    })
+}
+/// A page is where the name of a page table should be. Whoever comes there stops the kernel, and doesn't take it for "no table
+/// here": a fork would leave the right to write in what lies below, and its own check wouldn't see that either.
+fn stops_at_a_page(name: &str, comes_by: impl Fn(&mut Cx, Active, VaRange) + Sync) {
+    stops(name, "PAGE: a page is where a table should be", || {
+        once(SMALL, |cx| {
+            let space = Active::own(cx);
+            let page = range(va(1 << 30), 1);
+            map(cx, &space, Some(page.start), 1, WRITE).expect("room");
+            touch(cx, &space, page);
+            comes_by(cx, space, page);
+            panic!("the kernel went past a page that is where a table should be")
+        })
+    })
+}
+#[test]
+fn a_change_of_rights_stops_at_a_page_among_tables() {
+    let name = "a_change_of_rights_stops_at_a_page_among_tables";
+    stops_at_a_page(name, |cx, space, page| {
+        put_page_among_tables(page.start);
+        protect(cx, &space, page, Some(READ)).expect("it's there");
+        mem::forget(space)
+    })
+}
+/// The page comes when the fork has changed every entry and looks at them all once more.
+#[test]
+fn a_forks_own_check_stops_at_a_page_among_tables() {
+    /// The way down to the last page table, and that itself. A fork ends with that, as it has a single page to look at.
+    const DOWN: u32 = 3 + 1;
+    let name = "a_forks_own_check_stops_at_a_page_among_tables";
+    stops_at_a_page(name, |cx, space, page| {
+        let (child, looks) = at_look(u32::MAX, || (), || shared_tests::fork(cx, &space));
+        drop(child);
+        cx.drain();
+        let comes = move || put_page_among_tables(page.start);
+        let (child, _) = at_look(looks - DOWN, comes, || shared_tests::fork(cx, &space));
+        mem::forget((child, space))
+    })
+}
+#[test]
+fn a_touch_stops_at_a_page_among_tables() {
+    stops_at_a_page("a_touch_stops_at_a_page_among_tables", |cx, space, page| {
+        put_page_among_tables(page.start);
+        touch(cx, &space, page);
+        mem::forget(space)
     })
 }
 /// What a fork has to do for each 2 MiB that its program has. The fake CPU counts each look at a frame. So this is exact on any
