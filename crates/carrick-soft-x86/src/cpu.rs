@@ -807,7 +807,7 @@ impl SoftCpu {
         loop {
             match take(&self.arena, most) {
                 Ok(taken) => return Ok(taken),
-                Err(ArenaError::Full) if self.blocks.evict_one() => {}
+                Err(ArenaError::Full) if self.blocks.evict_one().is_some() => {}
                 Err(refused) => {
                     return Err(EmitError::EncodeFailed {
                         va,

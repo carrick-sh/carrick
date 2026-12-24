@@ -1,0 +1,349 @@
+//! What a row needs around the engine: memory with the guest in it, a thread for each CPU, and somebody who watches them.
+use crate::{BLOB, at};
+use carrick_machine::GuestRam;
+use carrick_soft::budget::TranslationBudget;
+use carrick_soft_arm64::{
+    Gpr, Immediate16, OperandRegister,
+    cpu::Cpu,
+    dispatch::{RunControl, Stop},
+    handler::Event,
+    memory::Shared,
+    state::{
+        CpuState, ExceptionLevel, ProgramCounter, RegisterValue, Sctlr, StackSelect, SystemValue,
+        VirtualAddress,
+    },
+};
+use carrick_wire::{Gpa, Racy};
+use std::{
+    fmt::Write as _,
+    hint,
+    num::NonZeroUsize,
+    ptr::NonNull,
+    sync::{
+        Barrier,
+        atomic::{
+            AtomicU64,
+            Ordering::{Relaxed, SeqCst},
+        },
+        mpsc::{RecvTimeoutError, channel},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+/// Whoever hasn't finished a round for this long never will. A round takes microseconds, and beside a load some
+/// milliseconds.
+const STUCK: Duration = Duration::from_secs(10);
+/// No row takes nearly as long.
+pub const LIMIT: Duration = Duration::from_secs(120);
+/// So many blocks a CPU runs before it says how far it is.
+const PART: u64 = 4096;
+
+pub const BASE: u64 = 0x4000_0000;
+const RAM: u64 = 4 << 20;
+const PAGE: u64 = 4096;
+const TABLES: u64 = BASE + 3 * PAGE;
+/// The page that everybody shares. The nodes of `stack` are in the next one.
+pub const SH: u64 = BASE + 0x2_0000;
+pub const NODES: u64 = SH + PAGE;
+const CODE: u64 = BASE + 0x3_0000;
+/// The page that comes and goes, and two frames for it. The guest finds the frames where they are, too.
+pub const WINDOW: u64 = BASE + 0x3_4000;
+const FRAMES: [u64; 2] = [BASE + 0x3_5000, BASE + 0x3_6000];
+
+// Arm ARM D13.2: 4 KiB pages, 39 bits of address in each half, 40 bits of physical address, write-back everywhere.
+const TCR: u64 = 0x62_bf10_3f10;
+const MAIR: u64 = 0xff;
+/// MMU, caches, `DC ZVA` and `CTR_EL0` at EL0, and `DC CVAU` at EL0.
+const SCTLR: u64 = 1 | (1 << 2) | (1 << 12) | (1 << 14) | (1 << 15) | (1 << 26);
+
+pub struct Machine {
+    ram: GuestRam,
+}
+
+/// How one CPU ended.
+#[derive(Default)]
+pub struct Said {
+    pub rounds: u64,
+    pub met: u64,
+    pub wrong: u64,
+    /// How often a page changed while the engine made a block from it.
+    pub cut_short: u64,
+}
+
+/// A page that EL1 may write and run, and that every CPU shares.
+fn leaf(at: u64) -> u64 {
+    at | (1 << 10) | (0b11 << 8) | 0b11
+}
+fn entry_of(at: u64) -> u64 {
+    TABLES + 8 * ((at - BASE) / PAGE)
+}
+
+/// Gives this thread its own share of the host's CPUs, so that no two of a machine's CPUs are ever on the same one. If
+/// there are fewer than `shares` it changes nothing.
+///
+/// The scheduler wouldn't see to it: beside a load it may leave both of them on one CPU for minutes. They never meet then.
+fn stay_apart(share: usize, shares: usize) {
+    // SAFETY: it's a list of bits, and none of them need be set.
+    let [mut all, mut mine]: [libc::cpu_set_t; 2] = unsafe { std::mem::zeroed() };
+    // SAFETY: 0 is this thread, and `all` is as long as we say.
+    let got = unsafe { libc::sched_getaffinity(0, size_of_val(&all), &raw mut all) };
+    assert_eq!(got, 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: a set has a bit for each of these.
+    let host = (0..libc::CPU_SETSIZE as usize).filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &all) });
+    let host: Vec<usize> = host.collect();
+    if host.len() < shares {
+        return;
+    }
+    for &cpu in host.iter().skip(share).step_by(shares) {
+        // SAFETY: as above.
+        unsafe { libc::CPU_SET(cpu, &mut mine) };
+    }
+    // SAFETY: as for asking.
+    let set = unsafe { libc::sched_setaffinity(0, size_of_val(&mine), &raw const mine) };
+    assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+}
+
+impl Machine {
+    /// The guest's code, its page tables, and the 64 functions that `rewrite` chooses from.
+    pub fn new() -> Machine {
+        unsafe extern "C" {
+            static guest_start: u8;
+        }
+        let machine = Machine {
+            ram: GuestRam::new(Gpa(BASE), RAM).unwrap(),
+        };
+        let len = at!(guest_end) - BLOB;
+        assert!(len <= SH - BLOB, "the guest runs into what comes after it");
+        // SAFETY: these bytes are the guest's code in this program. Nobody writes there.
+        let code = unsafe { Racy::new(NonNull::from(&guest_start), usize::try_from(len).unwrap()) };
+        code.move_to(&machine.ram.bytes(Gpa(BLOB), len).unwrap());
+
+        machine.put(BASE, (BASE + PAGE) | 3);
+        machine.put(BASE + PAGE + 8 * (BASE >> 30), (BASE + 2 * PAGE) | 3);
+        for big in 0..RAM >> 21 {
+            machine.put(BASE + 2 * PAGE + 8 * big, (TABLES + big * PAGE) | 3);
+        }
+        for page in (BASE..BASE + RAM).step_by(PAGE as usize) {
+            machine.put(entry_of(page), if page == WINDOW { 0 } else { leaf(page) });
+        }
+
+        let mut words = vec![0x1400_0010_u32]; // b .+64
+        words.resize(16, 0);
+        for number in 0..64 {
+            words.extend([0x5280_000f | number << 5, 0xd65f_03c0]); // movz w15, #number; ret
+        }
+        let all = machine
+            .ram
+            .bytes(Gpa(CODE), 4 * words.len() as u64)
+            .unwrap();
+        for (i, word) in words.iter().enumerate() {
+            all.write(4 * i, word).unwrap();
+        }
+        machine
+    }
+    fn word(&self, at: u64) -> &AtomicU64 {
+        self.ram.bytes(Gpa(at), 8).unwrap().view(0).unwrap()
+    }
+    pub fn put(&self, at: u64, value: u64) {
+        self.word(at).store(value, SeqCst);
+    }
+    pub fn get(&self, at: u64) -> u64 {
+        self.word(at).load(SeqCst)
+    }
+
+    /// A CPU as the guest's first instruction finds it.
+    fn start(&self, id: usize, entry: u64, rounds: u64) -> CpuState {
+        let mut cpu = CpuState::default();
+        cpu.pstate.el = ExceptionLevel::El1;
+        cpu.pstate.sp = StackSelect::El1;
+        cpu.pc = ProgramCounter(entry);
+        cpu.el1.vbar = VirtualAddress(BLOB);
+        cpu.el1.mair = SystemValue(MAIR);
+        cpu.el1.tcr = SystemValue(TCR);
+        cpu.el1.sctlr = Sctlr(SCTLR);
+        cpu.named.ttbr0 = SystemValue(BASE);
+        let flag = |id: usize| SH + 256 + 64 * id as u64;
+        let registers = [
+            (0, SH),
+            (1, flag(id)),
+            (2, flag(usize::from(id == 0))),
+            (3, WINDOW),
+            (4, entry_of(WINDOW)),
+            (5, leaf(FRAMES[0])),
+            (6, leaf(FRAMES[1])),
+            (7, FRAMES[0]),
+            (8, CODE),
+            (28, rounds),
+        ];
+        for (number, value) in registers {
+            cpu.write_operand(register(number), RegisterValue(value));
+        }
+        cpu
+    }
+
+    /// What so many CPUs share.
+    fn shared(&self, cpus: usize) -> Shared<'_> {
+        let cpus = NonZeroUsize::new(cpus).unwrap();
+        Shared::new(&self.ram, cpus, TranslationBudget::DEFAULT).unwrap()
+    }
+
+    /// Until every CPU is through, or one doesn't get on. Then it says why.
+    pub fn run(&self, cpus: &[u64], rounds: u64) -> Result<Vec<Said>, String> {
+        let shared = self.shared(cpus.len());
+        let controls: Vec<RunControl> = cpus.iter().map(|_| RunControl::default()).collect();
+        let places: Vec<[AtomicU64; 2]> = cpus.iter().map(|_| Default::default()).collect();
+        let ready = Barrier::new(cpus.len());
+        let (tell, news) = channel();
+        thread::scope(|s| {
+            for (id, &entry) in cpus.iter().enumerate() {
+                let (shared, control, place) = (&shared, &controls[id], &places[id]);
+                let (ready, tell) = (&ready, tell.clone());
+                let start = self.start(id, entry, rounds);
+                s.spawn(move || {
+                    stay_apart(id, cpus.len());
+                    let mut cpu = Cpu::new(shared, id, control, start).unwrap();
+                    ready.wait();
+                    let end = run_cpu(&mut cpu, place);
+                    // Whoever watches may have given up on us.
+                    let _ = tell.send((id, end));
+                });
+            }
+            drop(tell);
+            let kick_all = || controls.iter().for_each(RunControl::kick);
+            watch(cpus, &places, &news, &kick_all)
+        })
+    }
+
+    /// Kicks a CPU and then enters it. How many blocks did it run, and did it move?
+    pub fn enter_kicked(&self, entry: u64) -> (u64, bool) {
+        let (shared, control) = (self.shared(1), RunControl::default());
+        let mut cpu = Cpu::new(&shared, 0, &control, self.start(0, entry, 1000)).unwrap();
+        control.kick();
+        let (blocks, _) = cpu.run(PART);
+        (blocks, cpu.state.pc.0 != entry)
+    }
+
+    /// Kicks a CPU that is in a loop without an end. It has to come back.
+    pub fn kick_a_loop(&self, entry: u64) -> String {
+        let (shared, control) = (self.shared(1), RunControl::default());
+        let rounds = AtomicU64::new(0);
+        thread::scope(|s| {
+            let cpu = s.spawn(|| {
+                let mut cpu = Cpu::new(&shared, 0, &control, self.start(0, entry, 0)).unwrap();
+                let _ = cpu.run(1_000);
+                rounds.store(value(&cpu.state, 19), SeqCst);
+                let (_, stop) = cpu.run(u64::MAX);
+                format!("{stop:?}")
+            });
+            while rounds.load(SeqCst) == 0 && !cpu.is_finished() {
+                hint::spin_loop();
+            }
+            control.kick();
+            cpu.join().unwrap()
+        })
+    }
+}
+
+fn register(number: u8) -> OperandRegister {
+    OperandRegister::Gpr(Gpr::new(number).unwrap())
+}
+fn value(cpu: &CpuState, number: u8) -> u64 {
+    cpu.read_operand(register(number)).0
+}
+
+fn run_cpu(cpu: &mut Cpu<'_>, place: &[AtomicU64; 2]) -> Result<Said, String> {
+    loop {
+        let (_, stop) = cpu.run(PART);
+        place[0].store(value(&cpu.state, 19), Relaxed);
+        place[1].store(cpu.state.pc.0, Relaxed);
+        match stop {
+            Stop::Budget => {}
+            Stop::Kicked => return Err("was kicked".to_owned()),
+            Stop::Event {
+                event: Event::ProviderExit(exit),
+                ..
+            } if exit.immediate == Immediate16::new(2) => {
+                return Ok(Said {
+                    rounds: value(&cpu.state, 19),
+                    met: value(&cpu.state, 20),
+                    wrong: value(&cpu.state, 21),
+                    cut_short: cpu.work.moved_under_a_block,
+                });
+            }
+            other @ (Stop::Reschedule
+            | Stop::SgiSent
+            | Stop::GoOut
+            | Stop::Fetch(_)
+            | Stop::Event { .. }
+            | Stop::Translate(_)
+            | Stop::Execute(_)
+            | Stop::NoRoom(_)
+            | Stop::BadExit(_)) => {
+                let el1 = &cpu.state.el1;
+                return Err(format!(
+                    "left with {other:?}, after {:?} at {:x?}",
+                    el1.esr, el1.elr
+                ));
+            }
+        }
+    }
+}
+
+type News = std::sync::mpsc::Receiver<(usize, Result<Said, String>)>;
+fn watch(
+    cpus: &[u64],
+    places: &[[AtomicU64; 2]],
+    news: &News,
+    kick_all: &dyn Fn(),
+) -> Result<Vec<Said>, String> {
+    let start = Instant::now();
+    let mut said: Vec<Option<Said>> = cpus.iter().map(|_| None).collect();
+    let mut seen = vec![(0, start); cpus.len()];
+    let mut why: Option<String> = None;
+    loop {
+        match news.recv_timeout(Duration::from_millis(50)) {
+            Ok((id, Ok(end))) => said[id] = Some(end),
+            Ok((id, Err(reason))) => {
+                why.get_or_insert(format!("CPU {id} {reason}"));
+                // The others wait for it.
+                kick_all();
+            }
+            // Each has said how it ended, or panicked. The scope passes a panic on.
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        let now = Instant::now();
+        for (id, (rounds, since)) in seen.iter_mut().enumerate() {
+            let is = places[id][0].load(Relaxed);
+            if is != *rounds || said[id].is_some() {
+                (*rounds, *since) = (is, now);
+            }
+        }
+        let stuck = seen.iter().position(|(_, since)| now - *since > STUCK);
+        if why.is_none() && (stuck.is_some() || now - start > LIMIT) {
+            let mut story = match stuck {
+                Some(id) => format!("CPU {id} got no further for {STUCK:?}"),
+                None => format!("it wasn't over after {LIMIT:?}"),
+            };
+            for (id, place) in places.iter().enumerate() {
+                let [rounds, pc] = [0, 1].map(|i| place[i].load(Relaxed));
+                let pc = pc.wrapping_sub(cpus[id]).cast_signed();
+                let _ = write!(
+                    story,
+                    "; CPU {id} is {pc:#x} after its label, in round {rounds}"
+                );
+            }
+            why = Some(story);
+            kick_all();
+        } else if why.is_some() && now - start > LIMIT + 3 * STUCK {
+            // Nobody can end such a thread, and the scope would wait for it.
+            eprintln!("a CPU never came back after a kick: {why:?}");
+            std::process::exit(101);
+        }
+    }
+    match why {
+        Some(why) => Err(why),
+        None => Ok(said.into_iter().flatten().collect()),
+    }
+}
