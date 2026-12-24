@@ -44,6 +44,14 @@ impl UserRegs for Regs {
     }
 }
 
+/// What this CPU can do, as CPUID says it in EDX for function 1. A program may ask that itself, and hears the same.
+///
+/// Bare: each bit is a feature, and Intel's manual names them (volume 2, CPUID).
+#[cfg(target_arch = "x86_64")]
+pub fn features() -> u32 {
+    core::arch::x86_64::__cpuid(1).edx
+}
+
 /// The vector registers, the bases of FS and GS, and the four data segment selectors. Any base or
 /// selector value is safe: `load_extra` canonicalizes bases and replaces disallowed selectors with 0.
 /// A new program starts with the state that its CPU has after a reset.
