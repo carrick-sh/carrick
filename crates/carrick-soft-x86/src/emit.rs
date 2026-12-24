@@ -1016,6 +1016,7 @@ fn end_virt_r14_r15(out: &mut Vec<u8>, state: &VirtSpillState) {
 fn map_reg_width(orig: Register, new_gpr: usize) -> Register {
     let (first, index) = match (orig.size(), new_gpr.checked_sub(4)) {
         (1, None) => (Register::AL, new_gpr),
+        (1, Some(from_spl)) if wrong!(ByteOfAnotherRegister) => (Register::SPL, from_spl ^ 1),
         (1, Some(from_spl)) => (Register::SPL, from_spl),
         (2, _) => (Register::AX, new_gpr),
         (4, _) => (Register::EAX, new_gpr),

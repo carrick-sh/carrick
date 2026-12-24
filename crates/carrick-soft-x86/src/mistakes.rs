@@ -32,6 +32,9 @@ carrick_wire::mistakes! {
     /// `REP MOVS` backwards takes one element too many from a page, and that one lies in the frame below.
     BackwardsLeavesThePage => ["carrick-soft-x86 a_copy_backwards_stays_on_its_pages"
         says "it wrote to a page that isn't the program's"] only_on "x86_64";
+    /// Another register stands in for R14 in translated code. The engine takes the byte of a third one.
+    ByteOfAnotherRegister => ["carrick-soft-x86 a_byte_of_a_register_that_the_engine_needs"
+        says "it isn't what the CPU does"] only_on "x86_64";
     /// `MOVSXD` to 16 bits reads four bytes. Only two of them have been checked.
     MovsxdReadsFour => ["carrick-soft-x86 movsxd_to_16_bits_reads_two_bytes"
         says "it doesn't read two bytes"] only_on "x86_64";

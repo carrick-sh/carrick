@@ -532,7 +532,6 @@ fn segmented_placement_maps_each_slot_and_refuses_gaps_and_boundaries() -> Resul
     Ok(())
 }
 
-/// Review item 1: Huge-page (`2 MiB` and `1 GiB`) authentication at offsets `0`, `0x1000`, and `size - 8`.
 /// A page of 2 MiB or 1 GiB begins at a multiple of its size. The bits below that are reserved in its entry, all but bit 12,
 /// which is about the cache. (SDM volume 3A, 4.5.)
 #[test]
@@ -560,6 +559,7 @@ fn a_large_page_begins_at_a_multiple_of_its_size() -> Result<(), PlacementError>
     Ok(())
 }
 
+/// Review item 1: Huge-page (`2 MiB` and `1 GiB`) authentication at offsets `0`, `0x1000`, and `size - 8`.
 #[test]
 fn huge_page_authentication_2m_and_1g_at_zero_page_and_tail_offsets() -> Result<(), PlacementError>
 {

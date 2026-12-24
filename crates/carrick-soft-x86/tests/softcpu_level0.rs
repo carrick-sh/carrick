@@ -7853,3 +7853,35 @@ fn the_census_sees_more_than_the_code() {
     let each = size_of::<iced_x86::Instruction>();
     assert!(weight(POPCNT, 60) >= weight(POPCNT, 1) + 59 * each);
 }
+
+/// Translated code needs R14 and R15 for itself, and RSP is the host's own. So another register stands in for each of them, and
+/// here that is about its lowest byte.
+#[test]
+fn a_byte_of_a_register_that_the_engine_needs() {
+    for (name, code, to, from) in [
+        ("ADD SPL, AL", [0x40, 0x00, 0xc4], reg::RSP, reg::RAX),
+        ("ADD R14B, AL", [0x41, 0x00, 0xc6], 14, reg::RAX),
+        ("ADD R15B, AL", [0x41, 0x00, 0xc7], 15, reg::RAX),
+        ("ADD AL, SPL", [0x40, 0x00, 0xe0], reg::RAX, reg::RSP),
+        ("ADD AL, R14B", [0x44, 0x00, 0xf0], reg::RAX, 14),
+        ("ADD R15B, R14B", [0x45, 0x00, 0xf7], 15, 14),
+    ] {
+        let (mut cpu, mut mem, va) = setup_snippet(&code);
+        cpu.max_block_insns = 1;
+        let ctx = cpu.context_mut();
+        // Each has a byte of its own, eight times.
+        ctx.gpr = std::array::from_fn(|i| 0x0101_0101_0101_0101 * (0xf0 - 7 * i as u64));
+        let mut wanted = ctx.gpr;
+        let sum = (wanted[to] & 0xff) + (wanted[from] & 0xff);
+        wanted[to] = wanted[to] & !0xff | sum & 0xff;
+        let next_rip = va + code.len() as u64;
+        step_ok(&mut cpu, &mut mem, SoftCpuExit::Continue { next_rip });
+        let ctx = cpu.context();
+        assert_eq!(ctx.gpr, wanted, "it isn't what the CPU does: {name}");
+        assert_eq!(
+            ctx.rflags & 1,
+            sum >> 8,
+            "it isn't what the CPU does: {name}, carry"
+        );
+    }
+}
