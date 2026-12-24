@@ -13,6 +13,13 @@ use core::cmp::Ordering;
 /// Something in the image makes no sense, or leads outside.
 pub(crate) struct Damaged;
 
+/// Nobody else looks into an image: `clippy.toml` says so.
+///
+/// Bare: what they mean, the format says.
+#[expect(clippy::disallowed_methods, reason = "it's for this file")]
+fn piece(image: &ImageBytes, at: Piece) -> Option<&'static [u8]> {
+    image.piece(at)
+}
 /// An image, for as long as one question to it takes.
 ///
 /// [`Tables`] sees whether a record makes sense by itself. What shows only to whoever goes from one to the next is seen here:
@@ -25,7 +32,7 @@ pub(crate) struct Reader {
 impl Reader {
     /// It looks at the head each time, so that a [`Node`](crate::Node) is four words and no more.
     pub fn new(image: ImageBytes) -> Result<Reader, BadImage> {
-        let head = image.piece(Piece::HEAD);
+        let head = piece(&image, Piece::HEAD);
         let head = head.and_then(|head| Cursor::new(head).take::<PackedHead>());
         let head = head.ok_or(BadImage("the length"))?;
         let tables = head.tables(image.file_len())?;
@@ -33,7 +40,7 @@ impl Reader {
     }
     /// Bare: a file's, or a name's that nobody has looked at yet.
     pub fn bytes(&self, at: Option<Piece>) -> Result<&'static [u8], Damaged> {
-        let bytes = at.and_then(|at| self.image.piece(at));
+        let bytes = at.and_then(|at| piece(&self.image, at));
         if wrong!(ANumberIsTrusted) {
             return Ok(must(bytes, "an image has what it says"));
         }

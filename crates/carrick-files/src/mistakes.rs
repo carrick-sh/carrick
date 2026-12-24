@@ -26,4 +26,12 @@ carrick_wire::mistakes! {
     AZeroIsALetter => ["carrick-ladder a_zero_in_a_link_is_damage" says "a zero in the middle"];
     /// A program that opens a folder and reads it hears that it's at the end.
     AFolderReadsAsAnEmptyFile => ["carrick-ladder another_kind_is_an_answer" says "a folder isn't read"];
+    /// A program that asks how long a link's text is makes no room for it.
+    ALinkHasNoSize => ["carrick-ladder attr_says_what_was_packed" says "what link is"];
+    /// A program that copies a tree doesn't see that two names are one file, and copies it twice.
+    EachFileHasOneName => ["carrick-ladder attr_says_what_was_packed" says "what folder is"];
+    /// A text or a folder can be started as a program.
+    AnythingRuns => ["carrick-ladder attr_says_what_was_packed" says "what folder is"];
+    /// When memory runs out, a program hears that its image is broken.
+    NoMemoryIsDamage => ["carrick-ladder without_memory_nothing_is_damaged" says "no memory for a link's way"];
 }

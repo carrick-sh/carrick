@@ -128,6 +128,9 @@ impl From<Damaged> for FileEnd {
 }
 impl From<NoMemory> for FileEnd {
     fn from(_: NoMemory) -> FileEnd {
+        if wrong!(NoMemoryIsDamage) {
+            return FileEnd::Damaged;
+        }
         FileEnd::NoMemory
     }
 }
@@ -198,12 +201,17 @@ impl<S: Sys> Node<S> {
             kind: Kind::of(what),
             size: match what {
                 What::File(bytes) => bytes.piece().len(),
+                What::Link(_) if wrong!(ALinkHasNoSize) => 0,
                 What::Link(way) => way.len(),
                 What::Folder(_) | What::Special => 0,
             },
-            links: facts.links,
+            links: if wrong!(EachFileHasOneName) {
+                1
+            } else {
+                facts.links
+            },
             modified: facts.modified,
-            runnable: facts.runnable,
+            runnable: facts.runnable || wrong!(AnythingRuns),
             owner: facts.owner,
         })
     }
@@ -340,7 +348,8 @@ impl<S: Sys> Node<S> {
         }
         Ok(some.len())
     }
-    /// Where a link leads. All of it: 1 to 4095 bytes without a zero.
+    /// Where a link leads. All of it: at least one byte and at most [`LONGEST_TARGET`](carrick_wire::image::LONGEST_TARGET),
+    /// without a zero.
     pub fn target<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,

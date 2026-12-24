@@ -1,14 +1,15 @@
 //! `carrick-files` over packed images, as the kernel uses it. The machine is the fake CPU's, and its host maps the files.
 use carrick_arch::{PAGE, Pages, Rights, UserVa};
-use carrick_files::{Attr, Called, FileEnd, Kind, Listed, Mark, Name, ReadEnd};
+use carrick_files::{Attr, Called, FileEnd, Kind, Listed, Mark, Name, OwnerBytes, ReadEnd};
 use carrick_ladder::{
     alone::alone,
-    fake_cpu::{Fake, FakeCpu, Setup},
+    fake_cpu::{Fake, FakeCpu, Refuse, Setup},
     one_each::own_errands,
 };
 use carrick_linux::{
     About, Contents, Device, Gid, Image, Mode, Packer, Special, TreePath, Uid, WallTime,
 };
+use carrick_linux_abi::Owner;
 use carrick_mem::{AccessError, ImageBytes, Mapped, NewMapping, Space, Transfer, UserRange};
 use carrick_sync::{At, Current, Top, Until};
 use carrick_wire::{
@@ -834,5 +835,109 @@ fn a_tree_has_its_images_number() {
         );
         let below = cx.go(&second, "a/b/c");
         assert_eq!(tree(&below), tree(&second), "a tree is one tree");
+    })
+}
+
+/// `stat` and `execve` go by this. Each number here was known before anybody packed anything.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn attr_says_what_was_packed() {
+    in_the_kernel("attr_says_what_was_packed", |cx| {
+        let about = |mode, modified| About {
+            mode: Mode(mode),
+            modified: WallTime(modified),
+            ..ABOUT
+        };
+        let image = packed(|packer| {
+            let null = Special::Characters(Device::NULL);
+            let program = at("/folder/program");
+            let all = [
+                packer.folder(&at("/folder"), about(0o751, 1)),
+                packer.folder(&at("/folder/below"), about(0o700, 2)),
+                packer.file(&program, about(0o601, 3), here(b"twelve bytes")),
+                packer.same_file(&at("/again"), &program),
+                packer.file(&at("/text"), about(0o644, -4), here(b"")),
+                packer.link(&at("/link"), about(0o777, 5), b"folder/program"),
+                packer.device(&at("/null"), about(0o666, 6), null),
+            ];
+            for one in all {
+                one.expect("a new name")
+            }
+        });
+        let root = root_of(&image);
+        let program = (Kind::File, 12, 2, true, 3, 0o100_601);
+        let all = [
+            ("folder", (Kind::Folder, 0, 3, false, 1, 0o040_751)),
+            ("folder/below", (Kind::Folder, 0, 2, false, 2, 0o040_700)),
+            ("folder/program", program),
+            ("again", program),
+            ("text", (Kind::File, 0, 1, false, -4, 0o100_644)),
+            ("link", (Kind::Link, 14, 1, false, 5, 0o120_777)),
+            ("null", (Kind::Special, 0, 1, false, 6, 0o020_666)),
+        ];
+        for (path, (kind, size, links, runnable, modified, mode)) in all {
+            let there = cx.go(&root, path);
+            let is = match kind {
+                Kind::Special => Device::NULL,
+                Kind::File | Kind::Folder | Kind::Link => Device::NONE,
+            };
+            let owner = Owner::new(is, ABOUT.user, ABOUT.group, Mode(mode));
+            let want = Attr {
+                id: there.id(),
+                kind,
+                size,
+                links,
+                modified: WallTime(modified),
+                runnable,
+                owner: OwnerBytes::of(&owner),
+            };
+            assert_eq!(cx.attr(&there).expect("it's whole"), want, "what {path} is");
+        }
+    })
+}
+/// Takes one after the other, until there is no memory for the next. Then all of them go back.
+fn takes_all<T>(what: &str, mut one: impl FnMut() -> Result<T, FileEnd>) {
+    let mut all = Vec::new();
+    let (end, refused) = Refuse::From(1).during(|| {
+        loop {
+            match one() {
+                Ok(it) if all.len() < 1000 => all.push(it),
+                end => break end.map(drop),
+            }
+        }
+    });
+    let is_none = refused && matches!(end, Err(FileEnd::NoMemory));
+    assert!(is_none, "no memory for {what}: {end:?}");
+}
+/// Only a link's way and a folder's own name take any. Without it nobody hears of damage, and later they are there again.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn without_memory_nothing_is_damaged() {
+    in_the_kernel("without_memory_nothing_is_damaged", |cx| {
+        let (name, way) = ("n".repeat(255), "w".repeat(4095));
+        let image = packed(|packer| {
+            let folder = packer.folder(&at(&format!("/{name}")), ABOUT);
+            folder.expect("a new name");
+            let link = packer.link(&at("/link"), ABOUT, way.as_bytes());
+            link.expect("a new name")
+        });
+        let root = root_of(&image);
+        let (link, folder) = (cx.go(&root, "link"), cx.go(&root, &name));
+        for _ in 0..3 {
+            takes_all("a link's way", || {
+                link.target(cx.at, cx.me, Until::default())
+            });
+            takes_all("a folder's name", || cx.called(&folder));
+            assert_eq!(cx.target(&link).expect("memory again"), way.as_bytes());
+            let called = cx.called(&folder).expect("memory again");
+            assert_eq!(&*called.expect("it's in the root").name, name.as_bytes());
+        }
+        let (_, asked) = Refuse::nothing(|| {
+            cx.list(&root, Mark::default(), usize::MAX).expect("two");
+            cx.attr(&folder).expect("it's whole");
+            cx.parent(&folder).expect("the root");
+            cx.go(&root, &name)
+        });
+        assert_eq!(asked, 0, "all the others take none");
     })
 }
