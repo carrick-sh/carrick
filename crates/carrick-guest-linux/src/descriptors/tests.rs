@@ -1251,6 +1251,11 @@ fn no_hold_is_long() {
                     CloseRangeFlags { only_on_exec },
                 )
             });
+            // All of the range is closed, and nothing else, however many stretches it took.
+            let half = MANY / 2;
+            let open = |at: &mut At<'_, Top>, n| files.get(at, fd(n)).is_ok();
+            assert_eq!((0..=half).find(|&n| open(at, n)), None, "still open");
+            assert!((half + 1..=MANY).all(|n| open(at, n)), "closed too much");
             short(at, "an end", |at| {
                 files.close_all(at);
                 child.close_all(at)

@@ -499,7 +499,7 @@ impl<S: Sys> Files<S> {
         FdRange { first, last }: FdRange,
         CloseRangeFlags { only_on_exec }: CloseRangeFlags,
     ) -> Option<FdRange> {
-        let next = self.walk(at, first, |table, fd| {
+        let first = self.walk(at, first, |table, fd| {
             if fd > last && !wrong!(RangeHasNoEnd) {
                 return ControlFlow::Break(());
             }
@@ -509,8 +509,11 @@ impl<S: Sys> Files<S> {
                 table.marks(fd, CloseOnExec(true))
             }
             ControlFlow::Continue(())
-        });
-        next.map(|first| FdRange { first, last })
+        })?;
+        if wrong!(ALaterStretchHasNoEnd) {
+            return FdRange::new(first.get().into(), u32::MAX.into());
+        }
+        Some(FdRange { first, last })
     }
     /// So many descriptors are closed in one stretch, in less than 50 µs. A process may have 524,288 of them, and all in one
     /// stretch took more than 130 ms.
@@ -531,6 +534,9 @@ impl<S: Sys> Files<S> {
                 each(table, fd).is_continue().then(|| fd.after())?
             })?;
             done = done.saturating_add(1)
+        }
+        if wrong!(ALaterStretchSkipsOne) {
+            return from.after();
         }
         Some(from)
     }
