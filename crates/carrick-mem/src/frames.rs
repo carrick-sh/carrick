@@ -245,6 +245,11 @@ impl<S: Sys> Frames<S> {
     pub fn all(&self) -> Pages {
         Pages(self.table.len())
     }
+    /// So many nobody has now.
+    pub fn free(&self, at: &mut At<'_, Drain>) -> Pages {
+        let out = self.free.with(at, |free, _| index(free.out));
+        Pages(self.table.len() - out)
+    }
     /// Already zeroed. Handed out densely, so that the host can back them with large pages.
     pub fn take<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<Counted<S>, NoMemory> {
         let frame = self.take_run(at, 0)?.into_first();

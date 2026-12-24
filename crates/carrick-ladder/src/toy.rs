@@ -49,10 +49,20 @@ pub const IS_BROKEN: u32 = 2;
 pub const FORK: u64 = 11;
 /// As `WRITE_LINE`, but it doesn't wait for the host. If there is no room for the line, nothing goes out.
 pub const WRITE_NOW: u64 = 12;
-/// Writes an [`Out`] to the range, and answers 0. It waits until nobody else does anything: every other CPU sleeps, and no
+/// Writes an [`InUse`] to the range, and answers 0. It waits until nobody else does anything: every other CPU sleeps, and no
 /// thread waits for one. So a program that computes for ever makes it wait for ever, and so do two programs that ask at once.
 /// [What it can't see](Cx::out_if_alone).
 pub const COUNT: u64 = 13;
+carrick_wire::record! {
+    /// What [`COUNT`] finds.
+    ///
+    /// Bare: `free` is a count of frames.
+    pub struct InUse {
+        pub out: Out,
+        /// So many frames nobody has. What the kernel keeps for later isn't free.
+        pub free: u64,
+    }
+}
 /// Bytes in a toy program. They cross the kernel's stack, which is small.
 pub const MAX_CODE: usize = 256;
 
@@ -394,10 +404,12 @@ impl<S: Sys> ToyThread<S> {
             spin_loop()
         };
         let mut to = Transfer::new(&cx.space, into);
-        if to.left() != size_of::<Out>() {
+        let free = S::memory().frames.free(&mut cx.at.lend()).0 as u64;
+        if to.left() != size_of::<InUse>() {
             return Err(Refusal::BadAddress.into());
         }
-        sent(out, |from| to.put(&mut cx.at, &cx.me, from)).map_err(StreamEnd::from)?;
+        sent(InUse { out, free }, |from| to.put(&mut cx.at, &cx.me, from))
+            .map_err(StreamEnd::from)?;
         Ok(0)
     }
     fn pass(&self, cx: &mut Cx<'_, S>) -> Result<u64, Early> {
