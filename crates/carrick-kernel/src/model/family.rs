@@ -18,6 +18,14 @@ pub fn leaves<S: Sys>(cx: &mut Cx<'_, S>, _: &Its<S>) {
         code: 0,
     })
 }
+/// Somebody has ended this program's process, and it's still in its call.
+pub fn knows_of_its_end<S: Sys>(cx: &Cx<'_, S>) {
+    let alive = cx.me.word().alive().is_ok();
+    assert!(
+        !alive,
+        "a process was ended, and its thread hasn't heard of it"
+    )
+}
 
 pub struct Family<S: Sys> {
     known: Locked<Known<S>, FamilyL, S>,
