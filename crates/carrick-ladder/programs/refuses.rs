@@ -69,20 +69,12 @@ const ENOSYS: u32 = 38;
 /// From here on: seccomp(2) and seccomp_unotify(2).
 const SECCOMP_SET_MODE_FILTER: u64 = 1;
 const SECCOMP_FILTER_FLAG_NEW_LISTENER: u64 = 1 << 3;
-/// Once the listener has heard of a call, only a signal that kills ends the wait. This one is from the crates `libc` and
-/// `linux-raw-sys`.
-const SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV: u64 = 1 << 5;
 const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
 const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
 const SECCOMP_IOCTL_NOTIF_RECV: u64 = 0xc050_2100;
 const SECCOMP_IOCTL_NOTIF_SEND: u64 = 0xc018_2101;
 const SECCOMP_USER_NOTIF_FLAG_CONTINUE: u64 = 1;
-/// Whoever makes a call sleeps until the listener has answered, so the listener can take over its CPU. That is much faster
-/// for a program with many calls. A Linux before 6.6 refuses, and then it is only slower. The manual page doesn't have these
-/// two. The numbers are from the crates `libc` and `linux-raw-sys`.
-const SECCOMP_IOCTL_NOTIF_SET_FLAGS: u64 = 0x4008_2104;
-const SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP: u64 = 1;
 
 /// Where the second process writes.
 const OUTPUT: u64 = 100;
@@ -203,13 +195,6 @@ fn listen(listener: u64) -> ! {
         let [id, _, asked, ..] = heard;
         if !started {
             started = true;
-            // The listener is there only now.
-            let flags = [
-                listener,
-                SECCOMP_IOCTL_NOTIF_SET_FLAGS,
-                SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP,
-            ];
-            call(IOCTL, flags);
         } else if let Some(seen @ false) = seen.get_mut(asked as u32 as usize) {
             // Before the call may go on: after its last one the program ends, and takes this process with it.
             *seen = true;
@@ -283,7 +268,7 @@ extern "C" fn main(stack: *const u64) -> ! {
         filter(
             None,
             SECCOMP_RET_USER_NOTIF,
-            SECCOMP_FILTER_FLAG_NEW_LISTENER | SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV,
+            SECCOMP_FILTER_FLAG_NEW_LISTENER,
         );
     } else {
         filter(refused, SECCOMP_RET_ERRNO | ENOSYS, 0);
