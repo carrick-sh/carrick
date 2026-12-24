@@ -1,7 +1,7 @@
 {
   "program": "wait4",
   "arch": "aarch64",
-  "program_sha256": "e201fcdecdb9cfefe2874056f339b8555d924e0dc4f0908ac10c1c6decaaf618",
+  "program_sha256": "f10bd47b6022896d9377314d95a6abcb14047c6996c1a1b770a8a4bcb0f11f1b",
   "args": [
     "groups"
   ],
@@ -23,6 +23,7 @@
       59,
       63,
       64,
+      95,
       154,
       220,
       260

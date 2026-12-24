@@ -5,6 +5,7 @@
 //! open `/dev/null` as number 0. So a program that they start would never hear what somebody gives it.
 
 mod shared;
+mod shared_files;
 use shared::*;
 
 const DUP3: u64 = number(292, 24);
@@ -16,6 +17,6 @@ fn main(start: Start) {
         no_such_part()
     };
     // SAFETY: the number of the arguments is there, then this program's path, and then the other one's.
-    let strings = unsafe { start.stack.add(2) };
+    let strings = unsafe { stack().add(2) };
     must(call(EXECVE, [program.as_ptr() as u64, strings as u64, 0]));
 }

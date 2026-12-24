@@ -4,7 +4,9 @@
 //! The first program that reads a file: open(2), read(2) and close(2). It writes `/greeting` to its output, and says nothing else.
 
 mod shared;
+mod shared_files;
 use shared::*;
+use shared_files::*;
 
 fn main(_: Start) {
     let file = must(open(c"/greeting", 0));

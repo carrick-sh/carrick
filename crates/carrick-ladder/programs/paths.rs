@@ -11,8 +11,10 @@
 //! that stand for them there.
 
 mod shared;
+mod shared_files;
 use core::ffi::CStr;
 use shared::*;
+use shared_files::*;
 
 /// The longest path, with its zero at the end: limits.h(0p), `PATH_MAX`.
 const PATH_MAX: usize = 4096;

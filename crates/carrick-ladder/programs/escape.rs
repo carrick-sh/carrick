@@ -7,8 +7,10 @@
 //! `/proc/self/root` and `/proc/self/fd` would be ways too. They come here with `/proc`.
 
 mod shared;
+mod shared_files;
 use core::ffi::CStr;
 use shared::*;
+use shared_files::*;
 
 /// The root, as this program knows it from the beginning.
 struct Root(Stat);

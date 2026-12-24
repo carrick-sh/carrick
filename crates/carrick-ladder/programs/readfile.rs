@@ -5,8 +5,10 @@
 //! comes first. `/pages` has a letter for each of its pages, `aaaa…`, `bbbb…`, `cccc…`, and then 100 times `d`.
 
 mod shared;
+mod shared_files;
 use core::ffi::CStr;
 use shared::*;
+use shared_files::*;
 
 /// How long `/pages` is.
 const SIZE: u64 = 3 * PAGE as u64 + 100;
@@ -98,7 +100,7 @@ fn others() {
     let mut byte = [0u8; 8];
     let to = byte.as_mut_ptr() as u64;
     for (words, file) in [
-        (&b"a pipe"[..], pipe.out),
+        (&b"a pipe"[..], pipe.out()),
         (b"/dev/null", null),
         (b"a folder", folder),
         (b"opened as a place only", place),
@@ -107,7 +109,7 @@ fn others() {
     ] {
         title(words);
         // A pipe's read of a byte would wait.
-        if file != pipe.out {
+        if file != pipe.out() {
             say(b"  read ", call(READ, [file, to, 1]));
             say(b"  lseek ", seek(file, 7, 0));
         }

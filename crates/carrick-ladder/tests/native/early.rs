@@ -7,7 +7,7 @@ use carrick_ladder::{
         Linux, RecordError, Taken, compare_run, early_record_of, early_record_path, record_of,
         refuses_sha256,
     },
-    programs::{Case, ProgramKind, Spec, TargetArch, slice_2},
+    programs::{Case, MANUALS, ProgramKind, Spec, TargetArch, slice_2},
     refused::{NOT_ASKED_YET, lost_the_last, needs_no_notice, needs_nothing, not_asked_yet},
 };
 use std::{
@@ -25,6 +25,9 @@ fn all_cases(arch: TargetArch) -> Vec<(&'static Case, Taken)> {
     cases.collect()
 }
 
+/// Slices of which we only have programs from the manual pages so far. The old carrick's come when somebody has looked through them.
+const ONLY_OURS: [u8; 1] = [5];
+
 /// We have every program of the old carrick that the page gives a slice, or say why not.
 #[test]
 fn the_lists_are_the_page() {
@@ -40,6 +43,13 @@ fn the_lists_are_the_page() {
         let ours: BTreeSet<&str> = cases
             .chain(not_ready.clone().map(|&(name, _)| name))
             .collect();
+        if ONLY_OURS.contains(&slice) {
+            assert!(
+                ours.is_empty(),
+                "slice {slice}: {ours:?}, so it isn't in ONLY_OURS any more"
+            );
+            continue;
+        }
         assert_eq!(ours, query, "slice {slice}: ours, and the page's");
         let built: BTreeSet<&str> = its()
             .flat_map(|early| early.programs)
@@ -51,16 +61,51 @@ fn the_lists_are_the_page() {
     }
 }
 
-/// A program must pass, or it is only recorded. Never both.
+/// The container of a slice has only the programs on its list. A case of another one would end there with 127. An official image has its
+/// own programs, and gets ours from the list of cases.
+#[test]
+fn every_early_case_has_its_program() {
+    let has_a_list = |early: &&Early| !matches!(early.image, Image::Official(_));
+    for early in SLICES.iter().filter(has_a_list) {
+        let its = |case: &&Case| early.programs.iter().any(|spec| spec.name == case.program);
+        let without: Vec<_> = early.cases.iter().filter(|case| !its(case)).collect();
+        assert!(without.is_empty(), "slice {}: {without:?}", early.slice);
+    }
+}
+
+/// A case must pass, or it is only recorded. Never both. One program can have cases of both kinds.
 #[test]
 fn what_must_pass_isnt_only_recorded() {
-    let must: BTreeSet<&str> = slice_2(TargetArch::Aarch64)
-        .map(|case| case.program)
-        .collect();
-    let both: Vec<_> = early::all()
-        .filter(|spec| must.contains(spec.name))
-        .collect();
-    assert!(both.is_empty(), "{both:?}");
+    for arch in TargetArch::ALL {
+        let must: BTreeSet<&str> = slice_2(arch).map(|case| case.name).collect();
+        let early = SLICES.iter().flat_map(|early| early.cases(arch));
+        let both: Vec<_> = early.filter(|case| must.contains(case.name)).collect();
+        assert!(
+            both.is_empty(),
+            "these must pass, and are only recorded: {both:?}"
+        );
+    }
+}
+
+/// A program is on a list of programs, and what it is asked is on a list of cases. Without the second, it's only built.
+#[test]
+fn every_program_of_ours_has_a_case() {
+    let mut without = Vec::new();
+    let mut look = |slice: u8, programs: &[Spec], run: BTreeSet<&str>| {
+        let all = programs.iter().map(|spec| spec.name);
+        without.extend(
+            all.filter(|name| !run.contains(name))
+                .map(|name| (slice, name)),
+        )
+    };
+    for arch in TargetArch::ALL {
+        look(2, MANUALS, slice_2(arch).map(|case| case.program).collect());
+        for early in SLICES {
+            let run = early.cases(arch).map(|case| case.program).collect();
+            look(early.slice, early.programs, run)
+        }
+    }
+    assert!(without.is_empty(), "nobody runs these: {without:?}");
 }
 
 /// Also, no file is left behind by a case that has gone.

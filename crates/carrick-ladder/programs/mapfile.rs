@@ -8,7 +8,9 @@
 //! may only be read later.
 
 mod shared;
+mod shared_files;
 use shared::*;
+use shared_files::*;
 
 const P: u64 = PAGE as u64;
 const NONE: u64 = 0;
@@ -83,7 +85,7 @@ fn refusals(file: u64) {
     let pipe = Pipe::new();
     for (words, which) in [
         (&b"  a folder "[..], folder),
-        (b"  a pipe ", pipe.out),
+        (b"  a pipe ", pipe.out()),
         (b"  the null device ", null),
         (b"  what is open only as a path ", place),
         (b"  not open ", MISSING),

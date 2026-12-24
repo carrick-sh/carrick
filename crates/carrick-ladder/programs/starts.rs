@@ -5,6 +5,7 @@
 //! have ended with 0. That is for timing: whatever a start costs, this costs it so many times and hardly anything else.
 
 mod shared;
+mod shared_files;
 use shared::*;
 
 const EXECVE: u64 = number(59, 221);

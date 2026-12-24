@@ -1,0 +1,40 @@
+{
+  "program": "rt_sigsuspend",
+  "arch": "aarch64",
+  "program_sha256": "556f98c800d204e1102df664e62937c3691af1f4ce66b0bc8c23f13602d761ec",
+  "args": [
+    "sleeps"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 271,
+  "stdout_sha256": "05d24326acffc4881e45f473669b0a64e2b841ce8d9990317020db08dc6f73b7",
+  "stdout": "a handler hears a signal -4\n    blocked afterwards 1\n      12\n  with SA_RESTART -4\n    blocked afterwards 1\n      12\nsignals that are ignored, one that is blocked, and one with a handler -4\n  the handler has run 1\n  waiting 1\n      12\nSIGTERM ends a child that sleeps 15\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      64,
+      101,
+      129,
+      133,
+      134,
+      135,
+      136,
+      172,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

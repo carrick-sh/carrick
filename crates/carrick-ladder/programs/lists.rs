@@ -12,8 +12,10 @@
 //! not to the folder with the same empty file some thousand times.
 
 mod shared;
+mod shared_files;
 use core::ffi::CStr;
 use shared::*;
+use shared_files::*;
 
 /// What Docker adds to an image, or mounts over it: `docker create`, and `docker export` of what it has made. And the folder that this
 /// program is in, if the image is somebody else's.

@@ -136,6 +136,12 @@ carrick_wire::mistakes! {
     /// A program of a later slice is on none of our lists, so its slice begins without a record of it.
     EarlyListForgetsOne => ["carrick-ladder early::the_lists_are_the_page"
         says "ours, and the page's"];
+    /// A program of ours is built and compared with its source, but no case runs it.
+    AProgramHasNoCase => ["carrick-ladder early::every_program_of_ours_has_a_case"
+        says "nobody runs these"];
+    /// A case stands on the list of those that must pass, and on that of a slice that hasn't begun.
+    ACaseIsOnBothLists => ["carrick-ladder early::what_must_pass_isnt_only_recorded"
+        says "these must pass, and are only recorded"];
     /// A case waits for a later slice, and keeps its own slice early for as long. So nobody ever has to run the others.
     ACaseForLaterCounts => ["carrick-ladder early::a_case_for_later_keeps_no_slice_early"
         says "`openempty` is for later"];
@@ -216,6 +222,21 @@ carrick_wire::mistakes! {
     /// Carrick has all that a program asks for, and nobody hears that it should be timed now.
     AFinishedOneIsntTimed => ["carrick-ladder whatever_isnt_timed_yet_lacks_something"
         says "hello lacks nothing"];
+    /// Whoever builds carrick into a program of their own gets a kernel with their flags. `build.rs` of `carrick-linux` makes
+    /// it, and has this mistake and the next five.
+    TheirFlagsGetIn => ["carrick-ladder somebody_elses_crate" says "another kernel than ours"];
+    /// And one with the profile from their Cargo config file, where a number may wrap without a word.
+    TheirProfileGetsIn => ["carrick-ladder somebody_elses_crate" says "another kernel than ours"];
+    /// Their config file has a folder for all builds, and the kernel's goes there too. A `cargo build --release` of theirs would
+    /// then wait for ever for the Cargo that it has started itself.
+    TheKernelIsBuiltInTheirFolder => ["carrick-ladder somebody_elses_crate" says "the kernel was built in their folder"];
+    /// The kernel's sources change, and whoever has built it once keeps the old one.
+    NobodyWatchesTheKernelsFiles => ["carrick-ladder a_changed_kernel_is_built_again" says "an old kernel"];
+    /// Cargo looks for every crate that our tests use before it builds the kernel, which needs none of them.
+    TheKernelNeedsTheInternet => ["carrick-ladder the_kernel_needs_no_internet" says "it needs more than what is here"];
+    /// Somebody's Rust can't build our kernel, and all they get is what Cargo says about that.
+    NobodySaysWhatIsMissing => ["carrick-ladder a_rust_that_lacks_the_target_says_so"
+        says "nobody says what to do"];
     /// Linux says something else than the record that is here, and the new one takes its place without a word.
     AChangedAnswerIsTaken => ["carrick-ladder take::tests::an_answer_that_changed_is_no_new_record"
         says "nobody saw that the answer changed"];

@@ -5,6 +5,7 @@
 //! kernel tells it about the program that it stands for, and it looks at that one's parts in memory.
 
 mod shared;
+mod shared_files;
 use shared::*;
 
 const PRCTL_GET_NAME: u64 = 16;

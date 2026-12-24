@@ -1,11 +1,11 @@
 {
   "program": "advice",
   "arch": "x86_64",
-  "program_sha256": "60109e66a560786140069cb3808fa3e6c9698536765b4dc1d9d95bd647429a37",
+  "program_sha256": "fb54cd1b7b0cb63d0704c65cc931dd30bc23188663a2bbf01871bc40ae60d044",
   "args": [
     "rare"
   ],
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
     "runs": 20

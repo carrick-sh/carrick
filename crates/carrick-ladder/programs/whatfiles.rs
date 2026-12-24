@@ -10,8 +10,10 @@
 //! `whatfiles lists` asks `getdents64`, and `whatfiles others` asks the last three.
 
 mod shared;
+mod shared_files;
 use core::ffi::CStr;
 use shared::*;
+use shared_files::*;
 
 const STATX: u64 = number(332, 291);
 /// statx(2)
@@ -533,7 +535,7 @@ fn others() {
         (&b"  a file "[..], file),
         (b"  a folder ", folder),
         (b"  the null device ", null),
-        (b"  a pipe ", pipe.out),
+        (b"  a pipe ", pipe.out()),
         (b"  not open ", MISSING),
     ];
     for (words, what) in [
@@ -586,8 +588,14 @@ fn others() {
         (&b"  a length below 0 "[..], file, 0, u64::MAX, 0),
         (b"  a place below 0 ", file, u64::MAX, 0, 0),
         (b"  behind the end ", file, 1 << 40, 1 << 40, 0),
-        (b"  an unknown advice for a pipe ", pipe.out, 0, 0, 77),
-        (b"  a length below 0 for a pipe ", pipe.out, 0, u64::MAX, 0),
+        (b"  an unknown advice for a pipe ", pipe.out(), 0, 0, 77),
+        (
+            b"  a length below 0 for a pipe ",
+            pipe.out(),
+            0,
+            u64::MAX,
+            0,
+        ),
         (b"  an unknown advice, and not open ", MISSING, 0, 0, 77),
     ] {
         say(words, call(FADVISE64, [which, from, len, advice]));

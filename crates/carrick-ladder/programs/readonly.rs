@@ -7,8 +7,10 @@
 //! `readonly access` asks `faccessat` and `faccessat2`, and `readonly running` about a program that somebody runs.
 
 mod shared;
+mod shared_files;
 use core::ffi::CStr;
 use shared::*;
+use shared_files::*;
 
 const FACCESSAT2: u64 = 439;
 const O_APPEND: u64 = 0o2000;

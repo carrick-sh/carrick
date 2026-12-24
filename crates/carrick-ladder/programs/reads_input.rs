@@ -11,7 +11,9 @@
 //! If a file is open as number 3, that is its input. `keeps_input` leaves it there on real Linux.
 
 mod shared;
+mod shared_files;
 use shared::*;
+use shared_files::*;
 
 const DUP3: u64 = number(292, 24);
 const FCNTL: u64 = number(72, 25);

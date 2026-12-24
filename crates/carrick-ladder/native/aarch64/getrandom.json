@@ -1,7 +1,7 @@
 {
   "program": "getrandom",
   "arch": "aarch64",
-  "program_sha256": "088db2e2179d7931c447c10ba047eeec588009c6ce21abfd6b45032f2f4be1fd",
+  "program_sha256": "73c10a4c71d1bb5d7c22d869e50a4919a8b3bae001d4a458963fe11354c6ed4e",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",

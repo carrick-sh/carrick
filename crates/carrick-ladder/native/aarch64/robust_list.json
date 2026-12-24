@@ -1,7 +1,7 @@
 {
   "program": "robust_list",
   "arch": "aarch64",
-  "program_sha256": "da09985912d9b2e1689bb055a2510adcd732cf147d68a2399a26cefb41e6ecb5",
+  "program_sha256": "9f8649a45c1613e34d5a751513b7a269b0de9a645b7829e3cac21f5246485720",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
