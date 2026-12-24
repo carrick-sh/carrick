@@ -1,7 +1,7 @@
 {
   "program": "sleepers",
   "arch": "aarch64",
-  "program_sha256": "b5d4c31242c876158f2cb8e1d402d47a954dd4bfd3f7e3315820bd8171a54ad5",
+  "program_sha256": "cd1c5edd6add0b3fbe9675002d44a49fea57bc0129de8728653a565b745aab9d",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",

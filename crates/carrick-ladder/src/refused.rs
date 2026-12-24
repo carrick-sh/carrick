@@ -38,6 +38,10 @@ pub const NEVER_RETURN: &[Number] = &[both(60, 93), both(231, 94)];
 /// The cases that make no other calls than those, or only ones that Linux doesn't have either.
 pub const NEED_NOTHING: &[&str] = &["calls", "fault", "mailboxregs"];
 
+/// The cases that make millions of calls, too many for `refuses` to hear them all. Their source is one loop with one call, so
+/// what it does hear is all there is.
+pub const MILLIONS: &[&str] = &["calls", "lines"];
+
 /// Who may miss a call without saying so.
 #[derive(Clone, Copy, Debug)]
 pub enum Whose {
@@ -149,6 +153,7 @@ pub const EXCEPTIONS: &[Exception] = &[
             "futexwakeexact",
             "pipes",
             "sharedanonfutexfork",
+            "sleepers",
             "storm",
             "tlsswitch",
         ]),

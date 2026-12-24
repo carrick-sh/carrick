@@ -617,8 +617,7 @@ impl Linux {
         let calls = calls.stdout.unwrap_or_default();
         let calls = match calls.strip_suffix("late\n") {
             None => &calls,
-            // It makes millions of the same.
-            Some(calls) if refused::NEED_NOTHING.contains(&case.name) => calls,
+            Some(calls) if refused::MILLIONS.contains(&case.name) => calls,
             Some(_) => return Err(RecordError::TooManyCalls),
         };
         let mut refused = Refused {
