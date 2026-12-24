@@ -87,21 +87,23 @@ fn trial() {
         .args(["-c", "lscpu | head -20; nproc"])
         .status();
     let files = [
-        ("carrick-ladder", "linux_too"),
-        ("carrick-ladder", "kernel_idle_check"),
-        ("carrick-ladder", "kernel"),
-        ("carrick-ladder", "kernel_threads"),
-        ("carrick-ladder", "kernel_programs"),
-        ("carrick-ladder", "ladder"),
-        ("carrick-bare", "arm64"),
-        ("carrick-ladder", "line"),
-        ("carrick-ladder", "memory"),
-        ("carrick-ladder", "space"),
-        ("carrick-ladder", "shared"),
+        ("carrick-soft-arm64", "adapter"),
+        ("carrick-ladder", "children"),
         ("carrick-ladder", "load"),
         ("carrick-ladder", "code"),
         ("carrick", "machine"),
         ("carrick-ladder", "kernel_family"),
+        ("carrick-ladder", "linux_too"),
+        ("carrick-ladder", "kernel"),
+        ("carrick-ladder", "kernel_idle_check"),
+        ("carrick-ladder", "line"),
+        ("carrick-ladder", "memory"),
+        ("carrick-bare", "arm64"),
+        ("carrick-ladder", "kernel_programs"),
+        ("carrick-ladder", "kernel_threads"),
+        ("carrick-ladder", "ladder"),
+        ("carrick-ladder", "space"),
+        ("carrick-ladder", "shared"),
     ];
     let built: Vec<_> = files
         .iter()
@@ -186,6 +188,9 @@ fn trial() {
     });
     for (file, (ok, red, took, out)) in &*sums.lock().unwrap() {
         println!("TRIAL SUM {file}: {ok} ok, {red} red, {took:.1?}, {out} left out");
+    }
+    for line in std::fs::read_to_string("/tmp/together").unwrap_or_default().lines() {
+        println!("TRIAL {line}");
     }
     println!("TRIAL took from {started:.1?} to {:.1?}", begin.elapsed());
 }

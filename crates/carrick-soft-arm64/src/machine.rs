@@ -411,3 +411,13 @@ fn time_of(ticks: u64, clock: NonZeroU64) -> Duration {
     // Rounded up, or the CPU would wake just before the time and go back to sleep for nothing.
     Duration::new(whole, 0) + Duration::from_nanos(rest as u64 + 1)
 }
+
+impl Drop for Soft {
+    fn drop(&mut self) {
+        use std::io::Write;
+        let [all, met] = [0, 1].map(|i| crate::host::TOGETHER[i].load(Relaxed));
+        let who: Vec<_> = std::env::args().collect();
+        let file = std::fs::OpenOptions::new().append(true).create(true).open("/tmp/together");
+        let _ = writeln!(file.unwrap(), "TOGETHER {met} of {all}: {}", who.join(" "));
+    }
+}
