@@ -21,8 +21,13 @@
 //! - The flags after a fault in the middle of `REPE CMPS` and its like. The manual has those from before the instruction,
 //!   and so does the engine. AMD's CPUs give those of the last comparison.
 //!
-//! **Two CPUs may differ,** and both be right. Volume 3A leaves open which of two faults comes first (7.9). So there are two
-//! answers to [`number_came_first`] and to [`top_came_first`]. A third test makes the answer that this CPU doesn't give.
+//! **Two CPUs may differ.** For two kinds of stores where the page is missing there is a second answer that passes. It must be
+//! that answer in full, and the engine must have undone everything and named the right page:
+//!
+//! - [`number_came_first`]: the manual leaves open which of two faults comes first.
+//! - [`top_came_first`]: some of Intel's CPUs don't do what the manual says. This one passes only on a CPU of Intel's.
+//!
+//! A third test makes the answers that this CPU doesn't give.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use carrick_machine::GuestRam;
@@ -873,93 +878,165 @@ struct After {
     regs: Regs,
     data: Box<Data>,
 }
-impl After {
-    fn faults_on_a_page(&self) -> bool {
-        self.fault.is_some_and(|fault| fault.vector == 14)
+
+/// Who made the CPU at hand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Maker {
+    Intel,
+    Other,
+}
+impl Maker {
+    fn of_this_cpu() -> Maker {
+        let name = std::arch::x86_64::__cpuid(0);
+        let name = [name.ebx, name.edx, name.ecx];
+        match bytes_of(&name) == b"GenuineIntel" {
+            true => Maker::Intel,
+            false => Maker::Other,
+        }
     }
 }
 
-/// The x87's status word.
-const STATUS: std::ops::Range<usize> = 2..4;
-/// Which register is ST0. MM0 is always the first one, wherever ST0 is.
+/// The fault that this must end with, if it stores to one of the two pages that nobody may write. It names the first byte
+/// there. One page is gone, and one is only to be read.
+fn refused(case: &Case, before: &Regs) -> Option<Fault> {
+    let mut factory = InstructionInfoFactory::new();
+    let memory = factory.info(&case.insn).used_memory();
+    let written = |m: &&UsedMemory| matches!(m.access(), OpAccess::Write | OpAccess::ReadWrite);
+    let mut bytes = memory.iter().filter(written).flat_map(|m| {
+        let from = m.virtual_address(0, |r, _, _| Some(value(before, r)));
+        from.unwrap()..from.unwrap() + m.memory_size().size() as u64
+    });
+    bytes.find_map(|at| {
+        let error = match at & !(PAGE - 1) {
+            HOLE => 6,
+            FIXED => 7,
+            _ => return None,
+        };
+        Some(Fault {
+            vector: 14,
+            error,
+            cr2: Some(at),
+            rip: case.at,
+        })
+    })
+}
+
+/// Is everything as it was before? `FXSAVE` also writes which bits MXCSR has. That is no state.
+fn is_undone(after: &Regs, before: &Regs) -> bool {
+    let mut after = *after;
+    after.fp[28..32].copy_from_slice(&before.fp[28..32]);
+    after == *before
+}
+
+/// Which of the x87's registers is ST0. MM0 is always the first one, wherever ST0 is.
 fn top(regs: &Regs) -> usize {
     usize::from(regs.fp[3] >> 3 & 7)
 }
-
-/// Does it write to memory at an address of its own?
-fn stores(case: &Case) -> bool {
-    let mut factory = InstructionInfoFactory::new();
-    let memory = factory.info(&case.insn).used_memory();
-    (memory.iter()).any(|m| matches!(m.access(), OpAccess::Write | OpAccess::ReadWrite))
+/// `FXSAVE`'s image begins with the control word, the status word and the tags.
+fn x87_words(regs: &Regs) -> [u16; 3] {
+    Cursor::new(&regs.fp).take().unwrap()
 }
 
-/// An x87 instruction should store a number that doesn't fit, and the program wants to hear of that. So nothing is stored.
-/// And nothing can be, because the page is missing. AMD's CPUs look at the page first, and so does the engine. Intel's
-/// (seen on a Xeon 6975P-C, #4681) look at the number first, and then never ask for the page.
+/// An x87 instruction should store a number that isn't valid there: it's too large, or there is none. The program wants to
+/// hear of that, so nothing is stored. And nothing can be, because of the page. Volume 3A, 7.9, leaves open which of the two
+/// comes first. AMD's CPUs look at the page, and so does the engine. Intel's (seen on a Xeon 6975P-C and an 8370C, #4681)
+/// look at the number, and then never ask for the page.
 ///
-/// Then all is as before, but the exception waits. An inexact number is no reason: that one is stored.
-fn number_came_first(case: &Case, before: (&Regs, &Data), soft: &After, real: &After) -> bool {
-    const INEXACT: u8 = 1 << 5;
-    const WAITS: u8 = 1 << 7;
-    let [control, status] = [real.regs.fp[0], real.regs.fp[2]];
-    let why = status & !control & 0x3f & !INEXACT;
-    let waits = |regs: &Regs| regs.fp[2] & WAITS != 0;
-    let mut undone = real.regs;
-    undone.fp[STATUS].copy_from_slice(&before.0.fp[STATUS]);
-    let x87 = matches!(opcode(&case.bytes), [0xd8..=0xdf, ..]);
-    x87 && stores(case)
-        && soft.faults_on_a_page()
-        && real.fault.is_none()
-        && !waits(before.0)
-        && waits(&real.regs)
-        && why != 0
-        && top(&real.regs) == top(before.0)
-        && differences(case, before, (&undone, &real.data)).is_none()
-}
-
-/// An MMX instruction makes the x87's first register ST0, and says that all of them are in use (volume 3A, 15.2). Where the
-/// page is missing that it wants to store to, an Intel CPU (the same) has done that already. AMD's haven't, and the engine
-/// hasn't either.
-///
-/// If the CPU was that early, this does the same to what the engine left. Both have the same fault.
-fn top_came_first(case: &Case, soft: &mut After, real: &After) -> bool {
-    let mmx = (0..case.insn.op_count()).any(|i| case.insn.op_register(i).is_mm());
-    let from = top(&soft.regs);
-    let early = mmx && stores(case) && soft.faults_on_a_page() && from != 0 && top(&real.regs) == 0;
-    if early {
-        let old = soft.regs.fp;
-        soft.regs.fp[3] &= !(7 << 3);
-        soft.regs.fp[4] = 0xff;
-        for register in 0..8 {
-            let was = 32 + (register + 8 - from) % 8 * 16;
-            soft.regs.fp[32 + register * 16..][..16].copy_from_slice(&old[was..][..16]);
-        }
+/// What they leave behind: all is as before, but the exception waits.
+fn number_came_first(case: &Case, before: (&Regs, &Data)) -> Option<After> {
+    const INVALID: u16 = 1;
+    const NO_REGISTER: u16 = 1 << 6;
+    const ROUNDED_UP: u16 = 1 << 9;
+    const WAITS: u16 = 1 << 15 | 1 << 7;
+    let [control, status, tags] = x87_words(before.0);
+    let stores_a_number = matches!(
+        case.insn.mnemonic(),
+        Mnemonic::Fst
+            | Mnemonic::Fstp
+            | Mnemonic::Fist
+            | Mnemonic::Fistp
+            | Mnemonic::Fisttp
+            | Mnemonic::Fbstp
+    );
+    // If one waits already, that one is heard of first.
+    if !stores_a_number || control & INVALID != 0 || status & WAITS != 0 {
+        return None;
     }
-    early
+    let is_empty = tags >> top(before.0) & 1 == 0;
+    let why = INVALID | if is_empty { NO_REGISTER } else { 0 };
+    let mut regs = *before.0;
+    regs.fp[2..4].copy_from_slice(bytes_of(&(status & !ROUNDED_UP | why | WAITS)));
+    Some(After {
+        fault: None,
+        regs,
+        data: Box::new(*before.1),
+    })
 }
 
-/// Did the CPU give the engine's answer, or another one that is right as well?
+/// An MMX instruction makes the x87's first register ST0, and says that all of them are in use (volume 3A, 15.2). If it ends
+/// with a fault, that must not have happened: the CPU goes back to the state from before (volume 3A, 7.5, and AMD's volume 2,
+/// 8.1.3). AMD's CPUs do that, and the engine does.
+///
+/// **Some of Intel's don't.** Where an MMX register should go to a page that is missing, a Xeon 6975P-C and an 8370C raised the
+/// right fault, but had made the first register ST0 already (#4681). That isn't right, and this is what they leave behind.
+///
+/// Their logs showed `TOP` and the first byte of ST0. That all registers are in use then is from 15.2, and wasn't seen.
+fn top_came_first(case: &Case, before: (&Regs, &Data), fault: Fault, by: Maker) -> Option<After> {
+    let stores_mmx = case.insn.mnemonic() == Mnemonic::Movq && case.insn.op1_register().is_mm();
+    let from = top(before.0);
+    if !stores_mmx || from == 0 || by != Maker::Intel {
+        return None;
+    }
+    let mut regs = *before.0;
+    regs.fp[3] &= !(7 << 3);
+    regs.fp[4] = 0xff;
+    // The registers stay where they are. The image begins with ST0.
+    regs.fp[32..160].rotate_right(16 * from);
+    Some(After {
+        fault: Some(fault),
+        regs,
+        data: Box::new(*before.1),
+    })
+}
+
+/// Did the CPU give the engine's answer, or the other one that passes?
 #[derive(Debug, PartialEq, Eq)]
 enum Alike {
     Yes,
-    BothRight,
+    Otherwise,
 }
 
-/// How the engine and the real CPU differ, if one of them is wrong. Both began with the same.
+/// How the engine and the real CPU differ, if that isn't one of the differences that we know. Both began with the same.
 fn compare(
     case: &Case,
     before: (&Regs, &Data),
-    mut soft: After,
+    soft: After,
     mut real: After,
+    by: Maker,
 ) -> Result<Alike, String> {
     let mnemonic = case.insn.mnemonic();
     let masked = mnemonic == Mnemonic::Maskmovdqu;
     if masked && soft.fault.is_none() && real.fault.is_some() {
         // A CPU may look at a page although the mask leaves it out.
-        return Ok(Alike::BothRight);
+        return Ok(Alike::Otherwise);
     }
-    if number_came_first(case, before, &soft, &real) {
-        return Ok(Alike::BothRight);
+    // If the engine has the right fault and has undone everything, there may be a second answer. Otherwise there is only one.
+    let refused = refused(case, before.0).filter(|&fault| {
+        let undone = is_undone(&soft.regs, before.0) && *soft.data == *before.1;
+        undone && soft.fault == Some(fault)
+    });
+    if let Some(fault) = refused {
+        let others = [
+            number_came_first(case, before),
+            top_came_first(case, before, fault, by),
+        ];
+        let known = others.iter().flatten().any(|other| {
+            let (other_state, state) = ((&other.regs, &*other.data), (&real.regs, &*real.data));
+            other.fault == real.fault && differences(case, other_state, state).is_none()
+        });
+        if known {
+            return Ok(Alike::Otherwise);
+        }
     }
     // Of what is long, the manual doesn't say which byte a fault names. It is in the same page.
     let page = |fault: Fault| Fault {
@@ -993,11 +1070,8 @@ fn compare(
         // those of the last comparison.
         real.regs.flags = soft.regs.flags;
     }
-    let early = top_came_first(case, &mut soft, &real);
     match differences(case, (&soft.regs, &soft.data), (&real.regs, &real.data)) {
-        None if early => Ok(Alike::BothRight),
         None => Ok(Alike::Yes),
-        Some(text) if early => Err(format!("{text} {:x?}, and TOP came first", soft.fault)),
         Some(text) => Err(format!("{text} {:x?}", soft.fault)),
     }
 }
@@ -1021,8 +1095,7 @@ fn differences(case: &Case, soft: (&Regs, &Data), real: (&Regs, &Data)) -> Optio
         write!(text, " the flags are {a:x}, not {b:x};").unwrap();
     }
     // Where the last x87 instruction and its operand were, a CPU may keep or not.
-    let begins = |regs: &Regs| Cursor::new(&regs.fp).take::<[u16; 3]>().unwrap();
-    let (a, b) = (begins(soft.0), begins(real.0));
+    let (a, b) = (x87_words(soft.0), x87_words(real.0));
     if a != b {
         write!(
             text,
@@ -1090,7 +1163,8 @@ fn every_size_of_every_instruction_is_the_real_cpus() {
     let mut cpu = SoftCpu::new(&guest.extents).unwrap();
     cpu.context_mut().cr3 = PML4;
     cpu.context_mut().cr4 |= 1 << 16; // FSGSBASE, as the host's kernel has it
-    let (mut compared, mut lacking, mut undefined, mut open) = (0, 0, 0, 0);
+    let (mut compared, mut lacking, mut undefined, mut otherwise) = (0, 0, 0, 0);
+    let maker = Maker::of_this_cpu();
     let mut faults = BTreeMap::new();
     let mut wrong = Vec::new();
     for case in &all {
@@ -1130,9 +1204,9 @@ fn every_size_of_every_instruction_is_the_real_cpus() {
             host.at(DATA, DATA_LEN).copy_to(&mut *theirs);
             let after = |fault, regs, data| After { fault, regs, data };
             let (ours, theirs) = (after(fault, soft, ours), after(really, real, theirs));
-            match compare(case, (&regs, &data), ours, theirs) {
+            match compare(case, (&regs, &data), ours, theirs, maker) {
                 Ok(Alike::Yes) => {}
-                Ok(Alike::BothRight) => open += 1,
+                Ok(Alike::Otherwise) => otherwise += 1,
                 Err(text) => {
                     wrong.push(text);
                     break;
@@ -1149,7 +1223,7 @@ fn every_size_of_every_instruction_is_the_real_cpus() {
     }
     // Not `println`: a test's output is thrown away if it passes. But the log must say which CPU this was.
     let told = format!(
-        "every_size on {}: {} cases, {compared} runs. {lacking} lacking, {undefined} undefined, {open} open. Faults: \
+        "every_size on {}: {} cases, {compared} runs. {lacking} lacking, {undefined} undefined, {otherwise} otherwise. Faults: \
          {faults:?}\n",
         cpu_name(),
         all.len()
@@ -1164,27 +1238,29 @@ fn every_size_of_every_instruction_is_the_real_cpus() {
     );
 }
 
-/// An x87 and an MMX instruction store where there is no page, and a real CPU may answer in two ways. The one at hand gives
-/// one of them. The other is made here, so that this doesn't need two CPUs. And whatever comes near to it is still wrong.
+/// An x87 and an MMX instruction store where there is no page. The CPU at hand gives one of the answers that pass. The other is
+/// made here, so that this doesn't need two CPUs. Whatever comes near to it is wrong, and so it is if the engine was.
 #[test]
-fn a_real_cpu_may_answer_in_two_ways() {
+fn a_second_answer_passes_only_in_full() {
+    use Maker::{Intel, Other};
     let host = Host::new();
     let mut guest = Guest::new();
-    let case = |n: u64, bytes: &[u8]| {
-        let at = BASE + n * SLOT;
-        let insn = Decoder::with_ip(64, bytes, at, DecoderOptions::NONE).decode();
-        let bytes = bytes.to_vec();
-        Case { insn, bytes, at }
-    };
-    // `FISTP word ptr [RBX]` and `FILD` from there, `MOVQ [RBX], MM3` and `MOVQ MM3, [RBX]`, and `MOV [RBX], EBX`.
+    // `FISTP word ptr [RBX]` and `FILD` from there, `MOVQ [RBX], MM3` and `MOVQ MM3, [RBX]`, and what isn't MMX:
+    // `MOVQ [RBX], XMM3` and `MOV [RBX], EBX`.
     let all = [
         &[0xdf, 0x1b][..],
         &[0xdf, 0x03],
         &[0x0f, 0x7f, 0x1b],
         &[0x0f, 0x6f, 0x1b],
+        &[0x66, 0x0f, 0xd6, 0x1b],
         &[0x89, 0x1b],
     ];
-    let all = [0, 1, 2, 3, 4].map(|n| case(n as u64, all[n]));
+    let all = [0, 1, 2, 3, 4, 5].map(|n| {
+        let at = BASE + n as u64 * SLOT;
+        let insn = Decoder::with_ip(64, all[n], at, DecoderOptions::NONE).decode();
+        let bytes = all[n].to_vec();
+        Case { insn, bytes, at }
+    });
     load(&all, &host, &guest);
     host.protect();
     let mut cpu = SoftCpu::new(&guest.extents).unwrap();
@@ -1192,6 +1268,7 @@ fn a_real_cpu_may_answer_in_two_ways() {
     let data = Box::new([0x5a; DATA_LEN]);
 
     // Eight numbers that are all different, and too large for 16 bits. The first is ST4. An invalid number is to be heard of.
+    let (top, tags) = (4 << 11, 0xf1);
     let mut before = Regs {
         gpr: [HOLE; 16],
         flags: 0x202,
@@ -1201,141 +1278,381 @@ fn a_real_cpu_may_answer_in_two_ways() {
         fp: [0; 512],
         high: [0; 256],
     };
-    before.fp[..6].copy_from_slice(bytes_of(&[0x37eu16, 4 << 11, 0xf1]));
+    // C1 is set, and an inexact number was there earlier.
+    let old = top | 0x220;
+    before.fp[..6].copy_from_slice(bytes_of(&[0x37eu16, old, tags]));
     before.fp[24..28].copy_from_slice(bytes_of(&0x1f80u32));
     for register in 0..8 {
         let number = &mut before.fp[32 + register * 16..][..10];
         number[..8].copy_from_slice(bytes_of(&(1u64 << 63 | register as u64)));
         number[8..].copy_from_slice(bytes_of(&(0x3fffu16 + 40)));
     }
-    let mut both = |case: &Case| -> [After; 2] {
-        let (mut soft, mut real) = (before, before);
+    let set = |regs: &Regs, status: u16, tags: u16| {
+        let mut regs = *regs;
+        regs.fp[2..6].copy_from_slice(bytes_of(&[status, tags]));
+        regs
+    };
+    let maker = Maker::of_this_cpu();
+    let [x87_store, x87_load, mmx_store, mmx_load, sse_store, other] = &all;
+    let mut both = |case: &Case, before: &Regs| -> [After; 2] {
+        let (mut soft, mut real) = (*before, *before);
         guest.at(DATA, DATA_LEN).copy_from(&*data);
         host.at(DATA, DATA_LEN).copy_from(&*data);
-        let Ended::Fault(fault) = run(&mut cpu, &mut guest, case, &mut soft) else {
-            panic!("{} doesn't fault", case.text());
+        let fault = match run(&mut cpu, &mut guest, case, &mut soft) {
+            Ended::Fault(fault) => Some(fault),
+            Ended::Done | Ended::Lacks | Ended::Otherwise(_) => None,
         };
         let really = host.run(case.at, &mut real);
-        [(Some(fault), soft), (really, real)].map(|(fault, regs)| After {
-            fault,
-            regs,
-            data: data.clone(),
-        })
+        let (mut ours, mut theirs) = (data.clone(), data.clone());
+        guest.at(DATA, DATA_LEN).copy_to(&mut *ours);
+        host.at(DATA, DATA_LEN).copy_to(&mut *theirs);
+        let after = |fault, regs, data| After { fault, regs, data };
+        [after(fault, soft, ours), after(really, real, theirs)]
     };
-    let ask = |case: &Case, soft: &After, real: &After| {
-        compare(case, (&before, &data), soft.clone(), real.clone())
+    // The one that stands at `at` wants to store, and the CPU's own answer passes, whoever made it.
+    let mut refuses = |case: &Case, before: &Regs| {
+        let [soft, real] = both(case, before);
+        assert_eq!(soft.fault, refused(case, before), "{}", case.text());
+        assert!(soft.fault.is_some() && is_undone(&soft.regs, before) && soft.data == data);
+        let ours = compare(case, (before, &data), soft.clone(), soft.clone(), maker);
+        assert_eq!(ours, Ok(Alike::Yes));
+        let theirs = compare(case, (before, &data), soft.clone(), real, maker);
+        assert!(theirs.is_ok(), "on {}: {theirs:?}", cpu_name());
+        soft
     };
-    // After the instruction, as it is before it: with this status and these tags.
-    let set = |after: &After, status: u16, tags: u16| {
+    let empty = set(&before, old, tags & !0x10);
+    let x87 = refuses(x87_store, &before);
+    refuses(x87_store, &empty);
+    let mmx = refuses(mmx_store, &before);
+    let sse = refuses(sse_store, &before);
+    let mov = refuses(other, &before);
+    let [loads, _] = both(mmx_load, &before);
+
+    // Where the page is there, every CPU leaves what `number_came_first` says.
+    for regs in [&before, &empty] {
+        let mut there = *regs;
+        there.gpr[reg::RBX] = ABSOLUTE;
+        let expected = number_came_first(x87_store, (&there, &data)).unwrap();
+        for end in both(x87_store, &there) {
+            let state = (&end.regs, &*end.data);
+            let differ = differences(x87_store, (&expected.regs, &expected.data), state);
+            assert_eq!((end.fault, differ), (None, None), "on {}", cpu_name());
+        }
+    }
+
+    let changed = |after: &After, change: &dyn Fn(&mut After)| {
         let mut after = after.clone();
-        after.regs.fp[2..6].copy_from_slice(bytes_of(&[status, tags]));
+        change(&mut after);
         after
     };
-    let with = |after: &After, vector: Option<u8>| After {
-        fault: after
-            .fault
-            .and_then(|f| vector.map(|vector| Fault { vector, ..f })),
+    let status = |after: &After, status: u16, tags: u16| After {
+        regs: set(&after.regs, status, tags),
         ..after.clone()
     };
-    let [x87_store, x87_load, mmx_store, mmx_load, other] = &all;
+    let ask = |case: &Case, before: &Regs, soft: &After, real: &After, by: Maker| {
+        compare(case, (before, &data), soft.clone(), real.clone(), by)
+    };
 
-    let [soft, real] = both(x87_store);
-    assert!(soft.faults_on_a_page());
-    assert_eq!(ask(x87_store, &soft, &soft), Ok(Alike::Yes));
-    assert!(ask(x87_store, &soft, &real).is_ok(), "on {}", cpu_name());
-    // "Invalid", and it waits.
-    let (top, tags) = (4 << 11, 0xf1);
-    let none = with(&soft, None);
-    let number_first = set(&none, 0x8081 | top, tags);
-    assert_eq!(ask(x87_store, &soft, &number_first), Ok(Alike::BothRight));
-    let mut stored = number_first.clone();
-    stored.data[OPERAND] ^= 1;
-    let mut moved = number_first.clone();
-    moved.regs.gpr[reg::RAX] ^= 1;
-    for (what, case, soft, real) in [
-        ("nothing happened", x87_store, &soft, none.clone()),
+    // "Invalid", and it waits. C1 is gone.
+    let none = changed(&x87, &|a| a.fault = None);
+    let number_first = status(&none, 0x80a1 | top, tags);
+    for by in [Intel, Other] {
+        let end = ask(x87_store, &before, &x87, &number_first, by);
+        assert_eq!(end, Ok(Alike::Otherwise));
+    }
+    // The register was empty.
+    let from_empty = After {
+        regs: empty,
+        ..x87.clone()
+    };
+    let emptied = status(&none, 0x80e1 | top, tags & !0x10);
+    let end = ask(x87_store, &empty, &from_empty, &emptied, Other);
+    assert_eq!(end, Ok(Alike::Otherwise));
+    // As the Xeons leave it: MM0 is ST0 now, and was ST4.
+    let turned = |after: &After, status: u16| {
+        let mut after = after.clone();
+        after.regs = set(&after.regs, status, 0xff);
+        after.regs.fp[32..160].rotate_left(64);
+        after
+    };
+    let top_first = turned(&mmx, 0x220);
+    let end = ask(mmx_store, &before, &mmx, &top_first, Intel);
+    assert_eq!(end, Ok(Alike::Otherwise));
+
+    let gp = changed(&mmx, &|a| a.fault.as_mut().unwrap().vector = 13);
+    let mut masked = before;
+    masked.fp[0] |= 1;
+    let waited = set(&before, 0x80a1 | top, tags);
+    let mut there = before;
+    there.gpr[reg::RBX] = ABSOLUTE;
+    let with = |regs: &Regs, after: &After| After {
+        regs: *regs,
+        ..after.clone()
+    };
+    let there_first = number_came_first(x87_store, (&there, &data)).unwrap();
+    let there_mmx = top_came_first(mmx_store, (&there, &data), mmx.fault.unwrap(), Intel).unwrap();
+    let low = set(&before, 0x220, tags);
+    let masked_first = changed(&number_first, &|a| a.regs.fp[0] |= 1);
+    // What the real CPU says is wrong, or this isn't an instruction with two answers.
+    for (what, case, before, soft, real, by) in [
+        (
+            "nothing happened",
+            x87_store,
+            &before,
+            &x87,
+            none.clone(),
+            Intel,
+        ),
         (
             "it doesn't wait",
             x87_store,
-            &soft,
-            set(&none, 1 | top, tags),
+            &before,
+            &x87,
+            status(&none, 0x21 | top, tags),
+            Intel,
         ),
         (
             "it's only inexact",
             x87_store,
-            &soft,
-            set(&none, 0x80a0 | top, tags),
+            &before,
+            &x87,
+            status(&none, 0x80a0 | top, tags),
+            Intel,
+        ),
+        (
+            "it's too large",
+            x87_store,
+            &before,
+            &x87,
+            status(&none, 0x80a8 | top, tags),
+            Intel,
         ),
         (
             "the number is gone",
             x87_store,
-            &soft,
-            set(&none, 0x8081 | 5 << 11, tags),
+            &before,
+            &x87,
+            status(&none, 0x80a1 | 5 << 11, tags),
+            Intel,
         ),
-        ("it stored something", x87_store, &soft, stored),
-        ("another register is new", x87_store, &soft, moved),
+        (
+            "C1 is still there",
+            x87_store,
+            &before,
+            &x87,
+            status(&none, 0x82a1 | top, tags),
+            Intel,
+        ),
+        (
+            "the old exception is gone",
+            x87_store,
+            &before,
+            &x87,
+            status(&none, 0x8081 | top, tags),
+            Intel,
+        ),
+        (
+            "the register wasn't empty",
+            x87_store,
+            &before,
+            &x87,
+            status(&none, 0x80e1 | top, tags),
+            Intel,
+        ),
+        (
+            "the register was empty",
+            x87_store,
+            &empty,
+            &from_empty,
+            status(&none, 0x80a1 | top, tags & !0x10),
+            Intel,
+        ),
+        (
+            "it stored something",
+            x87_store,
+            &before,
+            &x87,
+            changed(&number_first, &|a| a.data[OPERAND] ^= 1),
+            Intel,
+        ),
+        (
+            "RAX is new",
+            x87_store,
+            &before,
+            &x87,
+            changed(&number_first, &|a| a.regs.gpr[reg::RAX] ^= 1),
+            Intel,
+        ),
         (
             "it's a trap",
             x87_store,
-            &soft,
-            with(&set(&soft, 0x8081 | top, tags), Some(16)),
+            &before,
+            &x87,
+            changed(&number_first, &|a| a.fault = gp.fault),
+            Intel,
         ),
-        ("the page is there", x87_store, &none, number_first.clone()),
-        ("it only loads", x87_load, &soft, number_first.clone()),
-        ("it isn't the x87's", mmx_store, &soft, number_first.clone()),
-    ] {
-        assert!(ask(case, soft, &real).is_err(), "{what}");
-    }
-    // An exception that waits already is heard of before anything else.
-    let waited = compare(
-        x87_store,
-        (&number_first.regs, &data),
-        set(&soft, 0x8081 | top, tags),
-        number_first.clone(),
-    );
-    assert!(waited.is_err(), "it has waited before");
-
-    let [soft, real] = both(mmx_store);
-    assert!(soft.faults_on_a_page());
-    assert_eq!(ask(mmx_store, &soft, &soft), Ok(Alike::Yes));
-    assert!(ask(mmx_store, &soft, &real).is_ok(), "on {}", cpu_name());
-    // MM0 is ST0 now, and was ST4.
-    let turned = |after: &After| {
-        let mut after = set(after, 0, 0xff);
-        after.regs.fp[32..160].rotate_left(64);
-        after
-    };
-    let top_first = turned(&soft);
-    assert_eq!(ask(mmx_store, &soft, &top_first), Ok(Alike::BothRight));
-    let gp = with(&soft, Some(13));
-    let low = set(&soft, 0, tags);
-    let ([load, _], [mov, _]) = (both(mmx_load), both(other));
-    for (what, case, soft, real) in [
+        (
+            "nobody wants to hear of it",
+            x87_store,
+            &masked,
+            &with(&masked, &x87),
+            masked_first,
+            Intel,
+        ),
+        (
+            "another one waited before",
+            x87_store,
+            &waited,
+            &with(&waited, &x87),
+            number_first.clone(),
+            Intel,
+        ),
+        (
+            "it only loads",
+            x87_load,
+            &before,
+            &x87,
+            number_first.clone(),
+            Intel,
+        ),
+        (
+            "it isn't the x87's",
+            mmx_store,
+            &before,
+            &mmx,
+            number_first.clone(),
+            Intel,
+        ),
+        (
+            "Intel's alone do that",
+            mmx_store,
+            &before,
+            &mmx,
+            top_first.clone(),
+            Other,
+        ),
         (
             "the registers are as before",
             mmx_store,
-            &soft,
-            set(&soft, 0, 0xff),
+            &before,
+            &mmx,
+            status(&mmx, 0x220, 0xff),
+            Intel,
         ),
         (
             "TOP is another",
             mmx_store,
-            &soft,
-            set(&top_first, 1 << 11, 0xff),
+            &before,
+            &mmx,
+            status(&top_first, 0x220 | 1 << 11, 0xff),
+            Intel,
         ),
-        ("some are empty", mmx_store, &soft, set(&top_first, 0, tags)),
-        ("TOP was 0 before", mmx_store, &low, set(&low, 0, 0xff)),
-        ("the fault is another", mmx_store, &gp, turned(&gp)),
+        (
+            "some are empty",
+            mmx_store,
+            &before,
+            &mmx,
+            status(&top_first, 0x220, tags),
+            Intel,
+        ),
+        (
+            "TOP was 0 before",
+            mmx_store,
+            &low,
+            &with(&low, &mmx),
+            status(&with(&low, &mmx), 0x220, 0xff),
+            Intel,
+        ),
+        (
+            "the real fault is another",
+            mmx_store,
+            &before,
+            &mmx,
+            turned(&gp, 0x220),
+            Intel,
+        ),
         (
             "there is no fault",
             mmx_store,
-            &soft,
-            with(&top_first, None),
+            &before,
+            &mmx,
+            changed(&top_first, &|a| a.fault = None),
+            Intel,
         ),
-        ("it's a load", mmx_load, &load, turned(&load)),
-        ("it isn't MMX", other, &mov, turned(&mov)),
+        (
+            "it only loads",
+            mmx_load,
+            &before,
+            &loads,
+            turned(&loads, 0x220),
+            Intel,
+        ),
+        (
+            "it's SSE",
+            sse_store,
+            &before,
+            &sse,
+            turned(&sse, 0x220),
+            Intel,
+        ),
+        (
+            "it isn't MMX",
+            other,
+            &before,
+            &mov,
+            turned(&mov, 0x220),
+            Intel,
+        ),
     ] {
-        assert!(ask(case, soft, &real).is_err(), "{what}");
+        let end = ask(case, before, soft, &real, by);
+        assert!(end.is_err(), "{what}");
+    }
+    // The CPU gives its second answer, and the engine is wrong.
+    let fault = |after: &After, change: &dyn Fn(&mut Fault)| {
+        changed(after, &|a| change(a.fault.as_mut().unwrap()))
+    };
+    for (what, soft) in [
+        (
+            "it stored something",
+            changed(&x87, &|a| a.data[OPERAND] ^= 1),
+        ),
+        ("RAX is new", changed(&x87, &|a| a.regs.gpr[reg::RAX] ^= 1)),
+        ("a flag is new", changed(&x87, &|a| a.regs.flags ^= 1)),
+        ("the number is gone", status(&x87, old + (1 << 11), tags)),
+        ("the page could be read", fault(&x87, &|f| f.error = 7)),
+        (
+            "the fault names another byte",
+            fault(&x87, &|f| f.cr2 = Some(HOLE + 1)),
+        ),
+        ("the fault is behind it", fault(&x87, &|f| f.rip += 2)),
+        ("there is another fault", fault(&x87, &|f| f.vector = 13)),
+        ("there is no fault", none.clone()),
+    ] {
+        let end = ask(x87_store, &before, &soft, &number_first, Intel);
+        assert!(end.is_err(), "the engine: {what}");
+    }
+    for (what, soft) in [
+        ("the tags are new", status(&mmx, old, 0xff)),
+        ("TOP moved, and the registers with it", {
+            let mut soft = status(&mmx, 0x220 | 3 << 11, tags);
+            soft.regs.fp[32..160].rotate_right(16);
+            soft
+        }),
+        ("the page could be read", fault(&mmx, &|f| f.error = 7)),
+    ] {
+        let end = ask(mmx_store, &before, &soft, &top_first, Intel);
+        assert!(end.is_err(), "the engine: {what}");
+    }
+    // It says that the page is missing, and it's there.
+    for (case, soft, real) in [
+        (x87_store, &x87, &there_first),
+        (mmx_store, &mmx, &there_mmx),
+    ] {
+        for cr2 in [ABSOLUTE, HOLE] {
+            let soft = fault(&with(&there, soft), &|f| f.cr2 = Some(cr2));
+            let end = ask(case, &there, &soft, real, Intel);
+            assert!(end.is_err(), "the page is there: {}", case.text());
+        }
     }
 }
 
