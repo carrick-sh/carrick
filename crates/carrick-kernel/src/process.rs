@@ -9,7 +9,8 @@ use carrick_sync::{
     At, ContainerL, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, ObjectL, State,
     Top, Until,
 };
-use carrick_wire::{End, How, StartError, check, must, stop, wrong};
+use carrick_wire::{End, How, Noted, StartError, check, must, stop, wrong};
+
 #[cfg(carrick_planted)]
 use core::hint::spin_loop;
 use core::{convert::Infallible, mem::ManuallyDrop};
@@ -382,10 +383,13 @@ impl<S: Sys> Members<S> {
         if first || wrong!(TheSecondEndWins) && !matches!(self.phase, Phase::Closed(_)) {
             self.phase = Phase::Ending(end)
         }
-        if first
-            && let Some(thread) = &self.thread
-            && !wrong!(KillTellsNobody)
-        {
+        let Some(thread) = self.thread.as_ref().filter(|_| first) else {
+            return;
+        };
+        if end.how == How::OutOfMemory {
+            thread.errand.note(Noted::Ended)
+        }
+        if !wrong!(KillTellsNobody) {
             thread.kill(at)
         }
     }

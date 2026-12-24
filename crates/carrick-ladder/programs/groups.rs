@@ -313,7 +313,16 @@ fn one_that_lives() {
     say(b"nobody is left ", wait4(minus(1), 0));
 }
 
+/// All of this is about process 1. In a child the numbers would change from run to run, and nobody would do its part.
+fn has_to_be_process_1() {
+    if getpid() != 1 {
+        say(b"this has to be process ", 1);
+        exit(2)
+    }
+}
+
 extern "C" fn main(_: *const u64) -> ! {
+    has_to_be_process_1();
     the_first_process();
     those_that_have_ended();
     a_session_of_its_own();
