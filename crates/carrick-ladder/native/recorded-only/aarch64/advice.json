@@ -1,23 +1,24 @@
 {
   "program": "advice",
   "arch": "aarch64",
-  "program_sha256": "ce4ddef375d0e57ea7898df8dd6aa745f3b35919fa61b8f8cdf5fb62a50ef7dc",
+  "program_sha256": "d2f4375f6542ccb68182c970dba8cd4be130a490207d4b9bd5baac9086c4fac2",
   "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "5e5c29b14a0faab4620ff191571a4bdde5b2a2b4ed18ef2b57a00a95e2d46c83",
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
     "runs": 20
   },
   "status": {
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 1364,
-  "stdout_sha256": "1f9f019a98b5595ddeac8193d4bbecab279a0978a6b954f3745d4f9f0eaf7b59",
-  "stdout": "each advice, for a page\n  of 0\n    0\n  of 1\n    0\n  of 2\n    0\n  of 3\n    0\n  of 4\n    0\n  of 8\n    0\n  of 16\n    0\n  of 17\n    0\n  of 20\n    0\n  of 21\n    0\nadvice that Linux doesn't know\n  of 5\n    -22\n  of 6\n    -22\n  of 7\n    -22\n  of 77\n    -22\n  of 4294967295\n    -22\n  of 4294967373\n    -22\nonly the low half of the number counts 0\nDONTNEED for two pages\n  a length of 0 0\n  inside a page -22\n  longer than there are addresses -22\n  a length that goes round to 0 -22\n  there is ab\n  a length of 1 0\n  there is 0b\n  the kernel's half -12\nunknown advice for two pages\n  a length of 0 -22\n  inside a page -22\nnothing is there\n  a length of 0 0\n  a page -12\n  unknown advice -22\n  unknown advice, and a length of 0 -22\n  WILLNEED -12\nDONTNEED\n  for the second of four pages 0\n  there is a0cd\n  and once somebody has written there axcd\n  one may only read the first one 0\n  nobody has any right to the third 0\n  there is 0x-d\n  and with rights 0x0d\nDONTNEED over a hole\n  the answer -12\n  there is 0-00\nFREE, and then somebody writes to the first of two pages\n  the answer 0\n  there is x\nCOLD, WILLNEED and PAGEOUT change nothing\n  the answer 0\n  the answer 0\n  the answer 0\n  there is abc\nDONTNEED in a parent, and its child has the page too\n  the answer 0\n  the child has ab\n  the parent 0b\nshared memory\n  FREE -22\n  DONTNEED 0\n  there is ab\n  a child has ab\n",
+  "stdout_bytes": 1489,
+  "stdout_sha256": "d596a796d10460eca47fcbbb932778bd0722770b2dfeabec503243b3ed78e67f",
+  "stdout": "each advice, for a page\n  of 0\n    0\n    there is a\n  of 1\n    0\n    there is a\n  of 2\n    0\n    there is a\n  of 3\n    0\n    there is a\n  of 4\n    0\n    there is 0\n  of 8\n    0\n  of 16\n    0\n    there is a\n  of 17\n    0\n    there is a\n  of 20\n    0\n    there is a\n  of 21\n    0\n    there is a\nadvice that Linux doesn't know\n  of 5\n    -22\n  of 6\n    -22\n  of 7\n    -22\n  of 77\n    -22\n  of 4294967295\n    -22\n  of 4294967373\n    -22\nonly the low half of the number counts 0\nDONTNEED for two pages\n  a length of 0 0\n  inside a page -22\n  whole pages, up to an end that goes round -22\n  a length that goes round to 0 -22\n  there is ab\n  a length of 1 0\n  there is 0b\n  the kernel's half -12\nunknown advice for two pages\n  a length of 0 -22\nnothing is there\n  a length of 0 0\n  a page -12\n  unknown advice -22\n  unknown advice, and a length of 0 -22\n  WILLNEED -12\nDONTNEED\n  for the second of four pages 0\n  there is a0cd\n  and once somebody has written there axcd\n  one may only read the first one 0\n  nobody has any right to the third 0\n  there is 0x-d\n  and with rights 0x0d\nDONTNEED over a hole\n  the answer -12\n  there is 0-00\nFREE, and then somebody writes to the first of two pages\n  the answer 0\n  there is x\nCOLD, WILLNEED and PAGEOUT change nothing\n  the answer 0\n  the answer 0\n  the answer 0\n  there is abc\nDONTNEED in a parent, and its child has the page too\n  the answer 0\n  the child has ab\n  the parent 0b\nshared memory\n  FREE -22\n  DONTNEED 0\n  there is ab\n  a child has ab\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
     "noticed": [
       57,
       59,
