@@ -65,7 +65,7 @@ pub fn no_such_part() -> ! {
 }
 
 /// The number of each call on x86-64 and on arm64, as the `libc` crate has them.
-const fn number(x86: u64, arm: u64) -> u64 {
+pub const fn number(x86: u64, arm: u64) -> u64 {
     if cfg!(target_arch = "x86_64") {
         x86
     } else {
@@ -309,4 +309,29 @@ impl Writer {
     pub fn close(self) {
         must(call(CLOSE, [self.0]));
     }
+}
+
+pub const MUNMAP: u64 = number(11, 215);
+/// What is in each of so many pages: the letter that it begins with, `0` for a new one, or `-` if nobody may read there. The kernel
+/// says whether one may, and then this program looks itself.
+#[track_caller]
+pub fn see(words: &[u8], at: u64, pages: u64) {
+    let mut line = [0; LINE];
+    line[..words.len()].copy_from_slice(words);
+    let pipe = Pipe::new();
+    for page in 0..pages {
+        let from = at + page * PAGE as u64;
+        let found = if call(WRITE, [pipe.into, from, 1]) == 1 {
+            // SAFETY: the kernel has just read there, and nobody has changed it since.
+            match unsafe { (from as *const u8).read_volatile() } {
+                0 => b'0',
+                letter => letter,
+            }
+        } else {
+            b'-'
+        };
+        line[words.len() + page as usize] = found;
+    }
+    pipe.close();
+    title(&line[..words.len() + pages as usize]);
 }
