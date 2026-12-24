@@ -101,9 +101,8 @@ const AGAIN: &str = "again";
 /// for a small program, it wants here. What it wants besides for a larger one, `fresh` tries in part, and all of it at night.
 const EVERYWHERE: [&str; 2] = [AGAIN, "becomes"];
 /// Those that need two CPUs, because one of their processes computes for ever. Without time slices, which come in slice 4, it
-/// would have the only CPU for itself. `exitfork` doesn't wait for its 2,000 children, so on one CPU none of them has a turn before
-/// all are there, and they need more memory than [`machine`] has then.
-const ON_TWO: &[&str] = &["exitfork", "init", "kills", "packs", "strikes", "targets"];
+/// would have the only CPU for itself.
+const ON_TWO: &[&str] = &["init", "kills", "packs", "strikes", "targets"];
 /// Those that need one CPU, because carrick has no `/proc` yet. On real Linux they ask there whether another process sleeps. With
 /// one CPU it does as soon as they run, and with two it only nearly always does.
 const ON_ONE: &[&str] = &["regroup", "regroup-ignored"];
@@ -169,7 +168,8 @@ impl Program {
 }
 fn machine(cpus: u32) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
-    // `touches` has 100 MiB of its own. All children of `exitfork` together take 354 MiB, in case one of two CPUs stands still.
+    // `touches` has 100 MiB of its own. `exitfork` doesn't wait for its 2,000 children, so on one CPU none of them has a turn before
+    // all are there. On KVM it needs between 152 and 156 MiB then.
     let memory = u64::from(cpus) * (256 << 20);
     let machine = Machine::builder(kernel).cpus(cpus).memory(memory);
     machine.start(LIMIT.time() / 4).expect("a machine")
