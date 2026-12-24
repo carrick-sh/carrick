@@ -4,7 +4,9 @@ use crate::{
     descriptors::OpenFile,
     door,
     family::{Families, Member},
-    files, memory, pipe, place, process, signal, start,
+    files, memory,
+    pipe::{self, Pipes},
+    place, process, signal, start,
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_kernel::*;
@@ -19,7 +21,8 @@ pub struct Linux<S: Sys> {
     families: Families<S>,
     threads: Pool<LinuxThread<S>>,
     processes: Pool<LinuxProcess<S>>,
-    files: Pool<OpenFile<S>>,
+    pub(crate) files: Pool<OpenFile<S>>,
+    pub(crate) pipes: Pipes<S>,
 }
 impl<S: Sys> Default for Linux<S> {
     fn default() -> Self {
@@ -28,6 +31,7 @@ impl<S: Sys> Default for Linux<S> {
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
             files: Pool::new::<S>(),
+            pipes: Pipes::default(),
         }
     }
 }
@@ -159,7 +163,7 @@ where
         *cx.regs() = UserRegs::start(start.pc, start.sp);
         Ok(())
     }
-    /// Nothing of Linux's own waits yet: neither a pipe nor a timer.
+    /// Only threads wait for a pipe, and the kernel asks each of those by itself. No object of Linux's waits yet.
     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         Ok(())
     }
@@ -237,7 +241,7 @@ fn signal(t: Trouble) -> Signal {
 
 /// Each family of calls has a part of its own, and `OfProcess` in its file says what that is.
 pub(crate) struct LinuxProcess<S: Sys> {
-    linux: &'static Linux<S>,
+    pub(crate) linux: &'static Linux<S>,
     /// What it has of Linux. Nobody changes it: not `execve`, and a child gets the same.
     pub(crate) features: Features,
     pub(crate) family: process::OfProcess<S>,

@@ -71,6 +71,7 @@ where
         Call::SchedYield => answer(process::sched_yield(cx, me)),
 
         Call::Read => passed.to(|args| files::read(cx, me, args)),
+        Call::Readv => passed.to(|args| files::readv(cx, me, args)),
         Call::Writev => passed.to(|args| write::writev(cx, me, args)),
         Call::Close => passed.to(|args| files::close(cx, me, args)),
         Call::CloseRange => passed.to(|args| files::close_range(cx, me, args)),

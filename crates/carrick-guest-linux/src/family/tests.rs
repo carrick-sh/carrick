@@ -5,7 +5,7 @@ extern crate std;
 use super::*;
 use carrick_arch::PAGE;
 use carrick_ladder::{
-    alone::alone,
+    alone::{alone, stops},
     fake_cpu::{Fake, Refuse, Setup},
     one_each::own_errands,
 };
@@ -263,6 +263,56 @@ fn a_fork_beside_many_orphans() {
             assert_eq!(taken(at, first), [])
         })
     })
+}
+
+/// `test` has families of its own, and each has to go with the last one who has it.
+fn families(test: impl Fn(&mut At<'_, Top>, &'static Families<Fake>) + Sync) {
+    static ALL: LazyLock<Families<Fake>> = LazyLock::new(Families::new);
+    let setup = Setup {
+        cpus: 1,
+        ram: 32 << 20,
+        drain: own_errands,
+    };
+    Fake::run(setup, |_, at, _| {
+        test(at, &ALL);
+        own_errands(&mut at.lend());
+        assert_eq!((ALL.members.live(), ALL.families.live()), (0, 0));
+    });
+}
+/// A launch has made its family, and fails before the first process begins (#4758).
+#[test]
+fn a_family_that_never_begins_just_goes() {
+    alone(
+        "family::tests::a_family_that_never_begins_just_goes",
+        || families(|at, all| drop(all.first(at).expect("memory"))),
+    )
+}
+const STILL_TAKEN: &str = "a number is still taken";
+/// The first process lives, and its family goes. The two have each other, so that takes a second family: here the first one's
+/// number belongs to a process of the other.
+#[test]
+fn nobody_goes_before_the_first() {
+    let name = "family::tests::nobody_goes_before_the_first";
+    stops(name, STILL_TAKEN, || {
+        families(|at, all| {
+            let [one, other] = [(); 2].map(|()| all.first(at).expect("memory"));
+            (one.family.known).with(at, |known, _| known.begins(other.clone(), None, None));
+        })
+    })
+}
+/// A family goes, and a number is taken for a child that never came. Whoever forks gives it back.
+#[test]
+fn nobody_goes_before_a_child() {
+    stops(
+        "family::tests::nobody_goes_before_a_child",
+        STILL_TAKEN,
+        || {
+            families(|at, all| {
+                let first = all.first(at).expect("memory");
+                drop(first.expects(at, CHLD))
+            })
+        },
+    )
 }
 
 /// How many sizes a piece of the heap can have: 64 bytes, 128, and so on up to a page.
