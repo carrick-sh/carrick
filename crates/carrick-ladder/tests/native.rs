@@ -581,6 +581,19 @@ fn a_record_for_another_program_is_refused() {
     ));
 }
 
+/// A case that isn't as on Linux may wait for a call that carrick doesn't have yet. Without such a call it has found a mistake.
+#[test]
+fn a_case_waits_only_for_what_is_missing() {
+    use carrick_ladder::native::may_wait;
+    let differs = || Err("another line".to_owned());
+    assert_eq!(may_wait(differs(), true), Ok(()));
+    let mistake = may_wait(differs(), false).expect_err("a wrong answer has to wait for nothing");
+    assert!(mistake.ends_with("another line"), "{mistake}");
+    for in_vain in [false, true] {
+        may_wait(Ok(()), in_vain).expect_err("it's as on Linux, and has to wait for nothing");
+    }
+}
+
 /// Every case has the arguments, the environment and the second program that its record was taken with.
 #[test]
 fn a_record_of_another_case_is_refused() {

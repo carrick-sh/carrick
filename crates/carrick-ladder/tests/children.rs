@@ -8,7 +8,7 @@ use carrick::{Counts, LaunchSpec, Machine, Running, Stdio, System};
 use carrick_bare::build_kernel;
 use carrick_ladder::{
     meetings::{Meetings, Met, Place},
-    native::{RecordStatus, RunDigest, compare_run, record_of},
+    native::{RecordStatus, RunDigest, compare_run, may_wait, record_of},
     programs::{self, Case, MANUALS, TargetArch},
     run::{launch, status},
 };
@@ -373,12 +373,8 @@ fn programs_from_the_manuals() {
         for case in programs::slice_2(host()).filter(ours) {
             if let Some((name, what)) = NOT_YET.iter().find(|(name, _)| *name == case.name) {
                 let (same, counts) = compared_with_linux(1, MEMORY, case);
-                let Err(why) = same else {
-                    panic!("{name} is as on Linux, so NOT_YET is wrong: {what}")
-                };
-                assert!(
-                    counts.kernel[Count::UnknownCall as usize] > 0,
-                    "it has every call that it asks for, so NOT_YET is wrong: {what}. {why}"
+                may_wait(same, counts.kernel[Count::UnknownCall as usize] > 0).unwrap_or_else(
+                    |why| panic!("NOT_YET is wrong, {name} doesn't wait for {what}: {why}"),
                 );
                 not_yet += 1;
                 continue;

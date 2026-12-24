@@ -351,6 +351,18 @@ pub fn compare_run(
     )
 }
 
+/// Whether a case may still wait for something that carrick doesn't have yet. `same` is what [`compare_run`] says of it, and `in_vain` that
+/// it has asked for a call, or a case of one, that nobody has written. If it may not, this says why.
+pub fn may_wait(same: Result<(), String>, in_vain: bool) -> Result<(), String> {
+    match same {
+        Ok(()) => Err("it's as on Linux".to_owned()),
+        Err(why) if !in_vain && !wrong!(AnyDifferenceMayWait) => {
+            Err(format!("it has every call that it asks for. {why}"))
+        }
+        Err(_) => Ok(()),
+    }
+}
+
 /// Where two texts differ first.
 pub fn first_diff_line(got: &str, want: &str) -> String {
     let got_lines: Vec<&str> = got.lines().collect();

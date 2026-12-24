@@ -115,6 +115,9 @@ carrick_wire::mistakes! {
     /// A program of ours is built and compared with its source, but no case runs it.
     AProgramHasNoCase => ["carrick-ladder early::every_program_of_ours_has_a_case"
         says "nobody runs these"];
+    /// A program finds a wrong answer of carrick's, and its case waits as if only a call were missing.
+    AnyDifferenceMayWait => ["carrick-ladder a_case_waits_only_for_what_is_missing"
+        says "a wrong answer has to wait for nothing"];
     /// A case stands on the list of those that must pass, and on that of a slice that hasn't begun.
     ACaseIsOnBothLists => ["carrick-ladder early::what_must_pass_isnt_only_recorded"
         says "these must pass, and are only recorded"];
