@@ -39,7 +39,7 @@ use carrick::{Error, LaunchSpec, Machine, Output, Running, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     native::{NativeRecord, RunDigest, compare_run, record_of},
-    programs::{Case, LINUX, TargetArch, slice_2},
+    programs::{Case, LINUX, ProgramKind, TargetArch, slice_2},
     run::{launch, launch_case, status},
 };
 use carrick_linux_abi::{Call, aarch64, x86_64};
@@ -101,8 +101,9 @@ const AGAIN: &str = "again";
 /// for a small program, it wants here. What it wants besides for a larger one, `fresh` tries in part, and all of it at night.
 const EVERYWHERE: [&str; 2] = [AGAIN, "becomes"];
 /// Those that need two CPUs, because one of their processes computes for ever. Without time slices, which come in slice 4, it
-/// would have the only CPU for itself.
-const ON_TWO: &[&str] = &["init"];
+/// would have the only CPU for itself. `exitfork` doesn't wait for its 2,000 children, so on one CPU none of them has a turn before
+/// all are there, and they need more memory than [`machine`] has then.
+const ON_TWO: &[&str] = &["exitfork", "init", "kills", "packs", "strikes", "targets"];
 /// Those that need one CPU, because carrick has no `/proc` yet. On real Linux they ask there whether another process sleeps. With
 /// one CPU it does as soon as they run, and with two it only nearly always does.
 const ON_ONE: &[&str] = &["regroup", "regroup-ignored"];
@@ -110,36 +111,28 @@ const ON_ONE: &[&str] = &["regroup", "regroup-ignored"];
 /// then. `init` and `thousand` wait for a word from each child, `costs-pipe` waits for a byte from its child, and `pingpong`
 /// writes to its child until the pipe is full. Each has the pipe's other end itself, so it never hears that nobody else has it.
 /// `getppid` wants a word from two orphans in turn. If one is lost on its turn, the other one still has that end. `orphans` and
-/// its crowd want a word from each child too, and `regroup` waits until its child has one of its own.
+/// its crowd want a word from each child too, and `regroup` waits until its child has one of its own. In `packs` and `targets`
+/// process 1 waits until everybody is there, and the last one says so. In `sleepers` process 1 reads what two writers write, and
+/// holds the writing end itself.
 #[rustfmt::skip]
 const NEVER_END: &[&str] = &[
-    "costs-pipe", "getppid", "init", "orphans", "orphans-crowd", "pingpong", "regroup", "thousand",
+    "costs-pipe", "getppid", "init", "orphans", "orphans-crowd", "packs", "pingpong", "regroup", "regroup-ignored",
+    "sleepers", "targets", "thousand",
 ];
 /// Those that carrick can't run yet, by what they wait for. Whoever builds that takes them out.
 #[rustfmt::skip]
 const NOT_YET: &[&str] = &[
-    // The rest of the pipes.
-    "exitfork", "pages", "pipes", "sleepers", "storm",
-    // Signals.
-    "clones", "kills", "kills-abort", "kills-sigpipe", "regroup-ignored", "waits",
-    // Memory calls.
-    "maps", "rewrite", "untouched",
-    // Whatever comes with a C library needs those too.
-    "bigallocfree", "bigread", "brkheapgrow", "budget_two_proc", "clonestack", "ctrel0", "dsrconstantpool",
-    "dupclosestdin", "execpermitchurn", "execpermitchurn-execve", "exitstatus127", "fcntlstdio", "forkaltstack",
-    "forkcow", "forkfpregs", "forkheapalloc", "forkhighva", "forksnapshot", "getrandomflags", "mailboxregs",
-    "mmapanonreuse", "mmapcage", "mmaprecl", "mmapreuse", "mmapzerofill", "nativex18", "nofiledefault",
-    "pagetablegrow", "pidnsroot", "pipeszcrossend", "ppid", "rlimitresource", "rlimitroundtrip", "robustlist",
-    "syscallregpreserve", "waitexitstorm", "waitpgid",
-    // What no program needs yet: how much CPU time a child has used, one that ends with another signal, a parent that ignores
-    // SIGCHLD, limits that nobody holds, and what belongs to another process.
-    "prlimit64-each", "prlimit64-others", "robust_list-others", "wait4-clones", "wait4-ignored", "wait4-options",
-    "wait4-usage",
+    // Threads, and a wait with a signal to its caller.
+    "clones", "waits",
+    // What no program needs yet: how much CPU time a child has used, one that ends with another signal,
+    // limits that nobody holds, and what belongs to another process.
+    "prlimit64-each", "prlimit64-others", "robust_list-others", "wait4-clones", "wait4-options", "wait4-usage",
 ];
 
 /// A program, and all that each run of it needs.
 struct Program {
     name: &'static str,
+    has_a_library: bool,
     launch: LaunchSpec,
     linux: NativeRecord,
 }
@@ -147,6 +140,7 @@ impl Program {
     fn new(case: &Case) -> Program {
         Program {
             name: case.name,
+            has_a_library: matches!(case.spec().kind, ProgramKind::Std(_)),
             launch: launch_case(case),
             linux: record_of(case, host()).expect("its record"),
         }
@@ -177,8 +171,9 @@ impl Program {
 }
 fn machine(cpus: u32) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
-    // `touches` has 100 MiB of its own.
-    let machine = Machine::builder(kernel).cpus(cpus).memory(256 << 20);
+    // `touches` has 100 MiB of its own. All children of `exitfork` together take 354 MiB, in case one of two CPUs stands still.
+    let memory = u64::from(cpus) * (256 << 20);
+    let machine = Machine::builder(kernel).cpus(cpus).memory(memory);
     machine.start(LIMIT.time() / 4).expect("a machine")
 }
 
@@ -453,6 +448,10 @@ fn without_memory(call: Call) -> &'static [Came] {
         // write(2) leaves it open what else can go wrong. A pipe has no page for the bytes, or `writev` no room for its list. If
         // some bytes are in the pipe already, the answer is how many.
         Call::Write | Call::Writev => &[Came::Refused, Came::Part],
+        // mmap(2), munmap(2) and mprotect(2) have it, for a mapping more than there may be.
+        Call::Mmap | Call::Munmap | Call::Mprotect => &[Came::Refused],
+        // brk(2): Linux always answers where the heap ends. Without memory that's where it ended before.
+        Call::Brk => &[Came::Part],
         // These want none, or aren't written yet.
         Call::Wait4
         | Call::Waitid
@@ -473,14 +472,12 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::CloseRange
         | Call::Fstat
         | Call::Umask
-        | Call::Brk
-        | Call::Mmap
-        | Call::Munmap
-        | Call::Mprotect
         | Call::Kill
         | Call::Tkill
+        | Call::Tgkill
         | Call::RtSigaction
         | Call::RtSigprocmask
+        | Call::RtSigpending
         | Call::Sigaltstack
         | Call::ArchPrctl
         | Call::SetTidAddress
@@ -522,8 +519,10 @@ const fn exits(code: u32) -> End {
         code,
     }
 }
-/// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in [`OTHERS`].
-const AFTER: [(&str, &[End]); 21] = [
+/// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
+/// [`WITH_A_LIBRARY`] or [`OTHERS`]. For the memory calls, `strace` has refused one after another of them on real Linux, and the
+/// ends were these.
+const AFTER: [(&str, &[End]); 48] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -534,19 +533,51 @@ const AFTER: [(&str, &[End]); 21] = [
     // These want a word from each child. If one is lost after that, they go on to their end.
     ("init", &[exits(1), exits(5)]),
     ("thousand", &[exits(0), exits(1)]),
-    ("orphans-crowd", &[exits(1), exits(5)]),
+    // Before they have any children, these two try a pipe, and 92 says that it had no room for a byte.
+    ("orphans", &[exits(1), exits(92)]),
+    ("orphans-crowd", &[exits(1), exits(5), exits(92)]),
+    ("deepstack", &[exits(0), exits(1)]),
+    ("exitfork", &[exits(0), exits(1)]),
+    ("maps", &[exits(0), exits(1)]),
+    ("orders", &[exits(0), exits(1)]),
+    ("pages", &[exits(0), exits(1)]),
+    // They also write to what `brk` should have given them.
+    ("mappings", &[exits(0), exits(1), faults(11)]),
+    ("mappings-child", &[exits(0), exits(1), faults(11)]),
+    ("brkheapgrow", &[exits(0), exits(1), faults(11)]),
+    // They have a code of their own for `mmap` and `munmap`.
+    ("mmapanonreuse", &[exits(0), exits(43), ABORTS]),
+    ("mmapreuse", &[exits(0), exits(43), ABORTS]),
+    // They want `munmap` to work, and else they panic.
+    ("forksnapshot", &[exits(0), exits(101), ABORTS]),
+    ("mmaprecl", &[exits(0), exits(101), ABORTS]),
+    ("mmapzerofill", &[exits(0), exits(101), ABORTS]),
     // They ask what `dup` or a child does, and that is one of the answers.
     ("prlimit64", &[exits(0), exits(1)]),
     ("wait4", &[exits(0), exits(1)]),
     ("wait4-groups", &[exits(0), exits(1)]),
+    ("wait4-ignored", &[exits(0), exits(1)]),
     // It counts the children that have ended as they should.
     ("ends-exit", &[exits(0), exits(1)]),
     // Whoever has lost a child or a call here may be a child itself, and then process 1 only counts or says so.
     ("first_program", &[exits(0), exits(1)]),
     ("inherits", &[exits(0), exits(1)]),
     ("regroup", &[exits(0), exits(1)]),
+    ("regroup-ignored", &[exits(0), exits(1)]),
+    ("storm", &[exits(0), exits(1)]),
     ("storm-exit-orphan", &[exits(0), exits(1)]),
     ("subshell", &[exits(0), exits(1)]),
+    // They say how each child has ended, and go on. With an argument the last thing is always 5.
+    ("kills", &[exits(0), exits(1)]),
+    ("carries", &[exits(0), exits(1)]),
+    ("packs", &[exits(0), exits(1)]),
+    ("pipes", &[exits(0), exits(1)]),
+    ("signals", &[exits(0), exits(1)]),
+    ("sleepers", &[exits(0), exits(1)]),
+    ("strikes", &[exits(0), exits(1)]),
+    ("targets", &[exits(0), exits(1)]),
+    ("kills-sigpipe", &[exits(1), exits(5)]),
+    ("kills-abort", &[exits(1), exits(5)]),
     // It says how its child has ended, and then does the same.
     ("kills-fault", &[exits(1), faults(11)]),
     // It goes on without a number for a file. Behind its `execve` is an instruction that no CPU has: signal 4 on x86-64, and 5 on
@@ -556,6 +587,13 @@ const AFTER: [(&str, &[End]); 21] = [
     ("often", &[exits(3), exits(4)]),
 ];
 const OTHERS: &[End] = &[exits(1)];
+/// Those that come with a C library and Rust's. Either one gives up if it gets no memory at its start, and so do these programs if
+/// there is no child. Otherwise they say what a call has answered, and go on.
+const WITH_A_LIBRARY: &[End] = &[exits(0), ABORTS];
+/// abort(3). Here each program is process 1, and SIGABRT from inside its container doesn't end that one. So it goes on to what
+/// comes next in musl's `abort`, and no program may do that. Real Linux ends it with SIGSEGV too, and with SIGABRT only if it
+/// isn't process 1.
+const ABORTS: End = faults(11);
 const fn faults(signal: u32) -> End {
     End {
         how: How::Faulted,
@@ -626,7 +664,12 @@ impl Ran {
             _ if program.name == AGAIN => return self.is_as_on_linux(program),
             Came::Ended | Came::Refused | Came::Part => {
                 let its = AFTER.iter().find(|(name, _)| *name == program.name);
-                let ends = its.map_or(OTHERS, |(_, ends)| ends);
+                let others = if program.has_a_library {
+                    WITH_A_LIBRARY
+                } else {
+                    OTHERS
+                };
+                let ends = its.map_or(others, |(_, ends)| ends);
                 // It may have come to its own end just before we ended it.
                 let is_ours = self.was_killed && end.how == How::Killed;
                 is_ours || ends.contains(&end)

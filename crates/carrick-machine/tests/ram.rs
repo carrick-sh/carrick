@@ -176,37 +176,86 @@ fn an_image_takes_no_write() {
     assert_eq!(why.raw_os_error(), Some(libc::EFAULT));
 }
 
+/// Reads one byte of an image in a child. So if the system ends whoever reads there, that's only the child.
+fn read_in_a_child(host: NonNull<u8>, at: usize) -> libc::c_int {
+    // SAFETY: the child reads one byte and leaves, which is allowed after a fork from a process with several threads.
+    let child = unsafe {
+        match libc::fork() {
+            0 => libc::_exit(byte(host, at).into()),
+            child => child,
+        }
+    };
+    assert!(child > 0, "{}", io::Error::last_os_error());
+    let mut status = 0;
+    // SAFETY: waits for the child just made.
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    status
+}
+
 /// It's why nobody may shorten the file while it's mapped: the next one who reads what has gone is ended, whoever that is.
 /// Deleting it does nothing.
+#[cfg(target_os = "linux")]
 #[test]
 fn whoever_reads_an_image_that_was_cut_short_is_ended() {
-    let all = file_of(7, BLOCK as usize);
+    let all = file(BLOCK as usize);
     let image = ImageFile::open(&all).unwrap();
     let (host, _) = image.mapping();
-    let read = || {
-        // SAFETY: the child reads one byte and leaves, which is allowed after a fork from a process with several threads.
-        let child = unsafe {
-            match libc::fork() {
-                0 => libc::_exit(byte(host, 0).into()),
-                child => child,
-            }
-        };
-        assert!(child > 0, "{}", io::Error::last_os_error());
-        let mut status = 0;
-        // SAFETY: waits for the child just made.
-        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
-        status
-    };
-    let status = read();
+    let status = read_in_a_child(host, 0);
     assert!(libc::WIFEXITED(status), "the file has lost only its name");
     assert_eq!(libc::WEXITSTATUS(status), 7);
     all.set_len(0).unwrap();
-    let status = read();
+    let status = read_in_a_child(host, 0);
     assert!(
         libc::WIFSIGNALED(status),
         "the image was a copy of the file"
     );
     assert_eq!(libc::WTERMSIG(status), libc::SIGBUS);
+}
+
+/// A Mac needn't end the reader. macOS 27.0.1 goes on giving out the old bytes, also of a page that wasn't in its memory when
+/// the file was cut. Nobody promises that, so SIGBUS is right here too, and an embedder can't rely on either. But nobody ever
+/// reads a byte that wasn't in the file.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_image_that_was_cut_short_has_its_old_bytes_or_ends_the_reader() {
+    let size = BLOCK as usize;
+    for (what, all, read_before) in [
+        ("in memory, and read before", file(size), true),
+        ("in memory", file(size), false),
+        ("on the disk", file_on_the_disk(size), false),
+    ] {
+        let image = ImageFile::open(&all).unwrap();
+        let (host, _) = image.mapping();
+        if read_before {
+            let status = read_in_a_child(host, 0);
+            assert!(libc::WIFEXITED(status), "the file has lost only its name");
+            assert_eq!(libc::WEXITSTATUS(status), 7);
+        }
+        all.set_len(0).unwrap();
+        for at in [0, size - 1] {
+            let status = read_in_a_child(host, at);
+            let old = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 7;
+            let ended = libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGBUS;
+            assert!(old || ended, "{what}, byte {at}: status {status:#x}");
+        }
+    }
+}
+/// The same as `file`, but the system is asked to keep nothing of it in memory: `F_NOCACHE` in fcntl(2). Each write is one whole
+/// page, from the beginning of a page here, so that the system needs no copy of its own.
+#[cfg(target_os = "macos")]
+fn file_on_the_disk(len: usize) -> File {
+    const PAGE: usize = 16 << 10;
+    #[repr(align(16384))]
+    struct Page([u8; PAGE]);
+    let mut all = file(0);
+    // SAFETY: changes only how this file is written.
+    let asked = unsafe { libc::fcntl(all.as_raw_fd(), libc::F_NOCACHE, 1) };
+    assert_eq!(asked, 0, "{}", io::Error::last_os_error());
+    let page = Page([7; PAGE]);
+    for _ in 0..len / PAGE {
+        all.write_all(&page.0).unwrap();
+    }
+    all
 }
 
 /// However many machines map an image, the host holds it once.

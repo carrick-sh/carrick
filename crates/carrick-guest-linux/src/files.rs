@@ -105,7 +105,7 @@ pub(crate) fn read<S: Sys>(
 ) -> Result<ByteCount, Early> {
     let file = to_read(cx, me, args.fd.read()?)?;
     let (all, _) = split(args.to.read()?, ByteCount::MAX);
-    take(cx, &file, all.len(), iter::once(all))
+    take(cx, me, &file, all.len(), iter::once(all))
 }
 arguments! {
     pub(crate) struct ReadvArgs { fd: Fd | EBADF, list(at, count): PieceList }
@@ -120,7 +120,7 @@ pub(crate) fn readv<S: Sys>(
     let at = args.list.read()?;
     let all = list_of_pieces(cx, at)?;
     let len = pieces_of(&all)?.map(UserRange::len).sum();
-    take(cx, &file, len, pieces_of(&all)?)
+    take(cx, me, &file, len, pieces_of(&all)?)
 }
 /// EBADF if it isn't open for reading.
 fn to_read<S: Sys>(
@@ -140,6 +140,7 @@ fn to_read<S: Sys>(
 /// Bare: a count of bytes.
 fn take<S: Sys>(
     cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
     file: &OpenFile<S>,
     len: usize,
     buffers: impl Iterator<Item = UserRange>,
@@ -155,7 +156,7 @@ fn take<S: Sys>(
             };
             let mut to = Transfer::of_pieces(&cx.space, buffers, len);
             let got = end.read(&mut cx.at, &cx.me, &mut to, |at| file.waits(at));
-            got.map(ByteCount::capped).map_err(|why| why.early(cx))
+            got.map(ByteCount::capped).map_err(|why| why.early(cx, me))
         }
         What::Input(from) => {
             let mut to = Transfer::of_pieces(&cx.space, buffers, len);
@@ -168,7 +169,7 @@ fn take<S: Sys>(
                 Ok(None) => Err(Errno::EAGAIN.into()),
                 // Whatever the reason is: 0 would be the end, and then half of the input looks like all of it.
                 Err(StreamEnd::Host(_)) if !wrong!(ABrokenInputIsAPipe) => Err(Errno::EIO.into()),
-                Err(why) => Err(write::early(cx, why)),
+                Err(why) => Err(write::early(cx, me, why)),
             }
         }
         // They are never open for reading.
@@ -325,8 +326,8 @@ where
         FileCommand::SetFlags => {
             set_flags(cx, &file, args.with.read().any::<OpenFlags<CpuOf<S>>>())?.into()
         }
-        FileCommand::PipeSize => pipe::size(cx, &file)?.into(),
-        FileCommand::SetPipeSize => pipe::set_size(cx, &file, args.with.read())?.into(),
+        FileCommand::PipeSize => pipe::size(cx, me, &file)?.into(),
+        FileCommand::SetPipeSize => pipe::set_size(cx, me, &file, args.with.read())?.into(),
         // Linux says that of any command that it doesn't know.
         FileCommand::Lock
             if !me.process.features.has(Feature::FileLocks) && !wrong!(LocksStayReachable) =>
