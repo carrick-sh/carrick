@@ -579,7 +579,7 @@ impl<S: Sys> Files<S> {
 /// What a process had open at its end. What is left goes with this.
 pub(crate) struct Closing<S: Sys>(Apart<Fd, Entry<S>, S, Row<Fd>>);
 impl<S: Sys> Closing<S> {
-    /// So many are closed in one stretch, in about 25 us. All of 524,200 take about 90 ms.
+    /// So many are closed in one stretch, in about 25 us. All of 524,200 take about 100 ms.
     const IN_ONE_STRETCH: usize = 128;
     /// Closes one stretch of them. If there may be more, the caller has to [pause](carrick_kernel::LastOut::pauses) before the
     /// next one.
