@@ -21,6 +21,7 @@ mod record;
 mod ring;
 mod slot;
 mod stop;
+mod stumble;
 mod ticks;
 pub mod x86;
 
@@ -35,4 +36,5 @@ pub use record::*;
 pub use ring::*;
 pub use slot::*;
 pub use stop::*;
+pub use stumble::*;
 pub use ticks::*;
