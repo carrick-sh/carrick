@@ -30,7 +30,13 @@ carrick_wire::mistakes! {
     /// A process ignores SIGCHLD and holds it back, and finds it waiting after its child's end.
     IgnoredSigchldWaits => ["carrick-ladder an_ignored_sigchld_isnt_kept" says "carrick's answers to"];
     /// A signal ends a process, and its parent hears that it was SIGKILL.
-    EverySignalIsSigkill => ["carrick-ladder the_first_deadly_signal_counts" says "nobody has come to place"];
+    EverySignalIsSigkill => [
+        "carrick-ladder the_first_deadly_signal_counts" says "nobody has come to place",
+        "carrick-ladder a_signal_reaches_whom_it_means" says "not as on Linux"];
+    /// `kill` of nobody with a number that no signal has says EINVAL. Linux looks for the process first, and says ESRCH.
+    ABadSignalComesFirst => ["carrick-ladder a_signal_reaches_whom_it_means" says "not as on Linux"];
+    /// `tgkill` names a process and a thread of another one, and the signal goes there all the same.
+    AnyProcessHasTheThread => ["carrick-ladder a_signal_reaches_whom_it_means" says "not as on Linux"];
     /// Whoever only asks for the mask hears that it should have said how to change it.
     HowIsAlwaysRead => ["carrick-ladder a_mask_is_remembered" says "carrick's answers to"];
     /// A thread takes its other stack away while it's on it.

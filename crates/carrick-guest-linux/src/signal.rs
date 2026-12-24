@@ -12,8 +12,8 @@ use crate::{
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Kill, Process, Thread};
 use carrick_linux_abi::{
-    Does, Errno, MaskChange, SigAction, SigActionFlag, SigStack, Signal, SignalSet, Status, Tid,
-    Whom,
+    Does, Errno, MaskChange, Pid, SigAction, SigActionFlag, SigStack, Signal, SignalSet, Status,
+    Tid, Whom,
 };
 use carrick_mem::{Array, NoMemory, Sys};
 use carrick_sync::{Alert, Alerts, At, Ended, FamilyL, Law, Level, Locked, SignalsL, Top, Until};
@@ -404,6 +404,9 @@ fn send<S: Sys>(
     signal: Result<Option<Signal>, Errno>,
     to: To,
 ) -> Result<(), Early> {
+    if wrong!(ABadSignalComesFirst) {
+        signal?;
+    }
     let mut sent = Ok(());
     let anybody = me
         .process
@@ -455,7 +458,8 @@ pub(crate) fn tgkill<S: Sys>(
     args: TgkillArgs,
 ) -> Result<(), Early> {
     let (first, thread) = (args.process.read()?, args.thread.read()?);
-    let process = process_of(thread).filter(|process| Tid::first_of(*process) == first);
+    let is_its = |process: &Pid| Tid::first_of(*process) == first || wrong!(AnyProcessHasTheThread);
+    let process = process_of(thread).filter(is_its);
     let process = process.ok_or(Errno::ESRCH)?;
     send(cx, me, Whom::One(process), args.signal.read(), To::Thread)
 }

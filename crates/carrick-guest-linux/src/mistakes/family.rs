@@ -46,13 +46,21 @@ carrick_wire::mistakes! {
     KilledForkKeepsTheNumber => ["carrick-ladder a_kill_beside_a_fork"
         says "a number is still taken"];
     /// `kill` says ESRCH for a process that has ended and that nobody has waited for. Linux still finds it.
-    WhoeverIsOverIsNobody => ["carrick-guest-linux family::tests::whom_a_call_means" says "one by its number"];
+    WhoeverIsOverIsNobody => [
+        "carrick-guest-linux family::tests::whom_a_call_means" says "one by its number",
+        "carrick-ladder a_signal_reaches_whom_it_means" says "not as on Linux"];
     /// `kill(-1)` reaches process 1, and with SIGKILL from outside that would end the container.
-    EverybodyIsTheFirstToo => ["carrick-guest-linux family::tests::whom_a_call_means" says "everybody"];
+    EverybodyIsTheFirstToo => [
+        "carrick-guest-linux family::tests::whom_a_call_means" says "everybody",
+        "carrick-ladder a_signal_reaches_whom_it_means" says "not as on Linux"];
     /// `kill(-1)` reaches whoever has called it.
-    EverybodyIsMeToo => ["carrick-guest-linux family::tests::whom_a_call_means" says "everybody"];
+    EverybodyIsMeToo => [
+        "carrick-guest-linux family::tests::whom_a_call_means" says "everybody",
+        "carrick-ladder a_signal_reaches_whom_it_means" says "not as on Linux"];
     /// `kill` with a group that nobody is in reaches all processes.
-    AnyGroupIsOurs => ["carrick-guest-linux family::tests::whom_a_call_means" says "a group that nobody is in"];
+    AnyGroupIsOurs => [
+        "carrick-guest-linux family::tests::whom_a_call_means" says "a group that nobody is in",
+        "carrick-ladder a_signal_reaches_whom_it_means" says "not as on Linux"];
     /// A process that ignores SIGCHLD still has a child that has ended, and so its number is never free again: nobody waits.
     IgnoredChildStays => ["carrick-guest-linux family::tests::ignored_children_leave_nothing" says "a number after an ignored end"];
     /// Process 1 ignores SIGCHLD and gets an orphan that has ended already. Nobody waits for that one either.

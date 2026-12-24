@@ -158,6 +158,16 @@ fn random_signals_do_what_linux_says() {
         as_on_linux(2, case("signals"));
     })
 }
+/// `kill`, `tkill` and `tgkill` find one process, a group or everybody, whether they compute, sleep, have ended or are process 1.
+/// They answer as on real Linux, and whoever they have reached ends so too.
+#[test]
+fn a_signal_reaches_whom_it_means() {
+    alone(|| {
+        let counts = as_on_linux(2, case("targets"));
+        let unknown = counts.kernel[Count::UnknownCall as usize];
+        assert_eq!(unknown, 0, "somebody has written all of this")
+    })
+}
 /// What `wait4` and `waitid` say when something is wrong with them, and what they have done by then: `waits` says so for 40 cases.
 /// Here is what isn't as on Linux yet. Whoever writes the missing piece takes it out.
 #[test]

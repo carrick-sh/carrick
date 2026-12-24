@@ -255,6 +255,7 @@ impl WaitOptions {
         | WaitOptions::WNOTHREAD
         | WaitOptions::WALL
         | WaitOptions::WCLONE;
+    /// Bare: one of the flags above.
     const fn has(self, flag: u32) -> bool {
         self.0 & flag != 0
     }

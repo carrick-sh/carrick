@@ -1309,6 +1309,7 @@ mod on_carrick {
         Named::Clone,
         Named::Fork,
         Named::Wait4,
+        Named::Waitid,
         Named::Getpid,
         Named::Getppid,
         Named::Gettid,
