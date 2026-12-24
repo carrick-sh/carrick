@@ -1,5 +1,9 @@
 //! Kernel stacks. They are mapped once, and then used again and again.
-use crate::{NoMemory, Sys, frames::Run, free_list::FreeList};
+use crate::{
+    NoMemory, Sys,
+    frames::{Run, may_run_out},
+    free_list::FreeList,
+};
 use carrick_arch::{Arch, KernelStack, StackUse};
 use carrick_sync::{At, Drain, HeapL, Law, Level, Locked, MaySleep};
 use carrick_wire::{Count, must, wrong};
@@ -79,6 +83,7 @@ impl<S: Sys> Stacks<S> {
     }
     /// One that was given back, or else a new one, filled with [`KernelStack::UNUSED`].
     pub fn take<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<KernelStack, NoMemory> {
+        may_run_out()?;
         let spare = self.free.with(at, |free, _| {
             let spare = free.spare.pop()?;
             free.out += 1;

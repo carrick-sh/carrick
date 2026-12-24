@@ -12,7 +12,7 @@ use carrick_machine::{
     Backend, BadKernel, Bell, CpuCount, CpuError, CreateError, KernelFile, LoadError, Roster,
     Start, VmConfig, Wreck,
 };
-use carrick_wire::{Count, End, JobId, PersonalityName, StartError, wrong};
+use carrick_wire::{Count, End, JobId, PersonalityName, StartError, Stumbling, wrong};
 use std::{
     fmt,
     io::{self, PipeReader},
@@ -83,6 +83,18 @@ impl Machine {
     #[doc(hidden)]
     pub fn memory(&self) -> Option<Vec<u8>> {
         self.0.link.memory()
+    }
+    /// How often the kernel has done each [`Count`] until now. Exact once every CPU sleeps, as when
+    /// [`Stumbling::is_quiet_after`] says so.
+    #[doc(hidden)]
+    pub fn counts(&self) -> [u64; Count::ALL] {
+        self.0.link.counts()
+    }
+    /// For a test that has something happen in the kernel that hardly ever does. `None` in every build but one with
+    /// `--cfg carrick_planted`.
+    #[doc(hidden)]
+    pub fn stumbling(&self) -> Option<&Stumbling> {
+        self.0.link.stumbling()
     }
     /// Programs may go on for `grace`. Then the kernel ends them, as [`Running::kill`] does, and what they wrote to
     /// [`Stdio::Inherit`] has the same time again to go out. When this returns, nothing is left of the machine but the

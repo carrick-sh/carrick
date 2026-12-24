@@ -13,7 +13,7 @@ use carrick_sync::{
     AlarmIs, At, Clock, CpuL, Drain, DrainList, Keep, Law, Level, Locked, MaySleep, MembersL,
     OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top,
 };
-use carrick_wire::{Count, CrashRecord, Event, check, must, stop, wrong};
+use carrick_wire::{Count, CrashRecord, Event, check, must, stop, stumbling, wrong};
 use core::{
     cell::{Cell, UnsafeCell},
     hint::spin_loop,
@@ -975,6 +975,11 @@ impl<A: Arch> Desk<A> {
         if let Err(Finding(what)) = audit(&mut idle, each(all)) {
             let gap = if idle.report.is_empty() { "" } else { ": " };
             last_words::<A>(self.crash, format_args!("{what}{gap}{}", idle.report))
+        }
+        if let Some(test) = stumbling()
+            && kernel.is_empty(&mut idle.at())
+        {
+            test.is_quiet()
         }
     }
     /// Returns once the thread has left this CPU again.

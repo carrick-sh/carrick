@@ -13,7 +13,9 @@ use crate::{
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE};
 use carrick_mem::{Memory, NoMemory, Pool, Pooled, Ref, Sys};
-use carrick_sync::{At, CpuL, Current, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top};
+use carrick_sync::{
+    At, CpuL, Current, Drain, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
+};
 use carrick_wire::{
     BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Seed, SlotTable, check, index, must, wrong,
 };
@@ -85,6 +87,9 @@ pub fn run_with<A: Arch>(
     // SAFETY: this stack holds no lock, and has no other token.
     let mut at = unsafe { At::enter() };
     if cpu == CpuId(0) {
+        #[cfg(carrick_planted)]
+        // SAFETY: as for the seed below. The loader keeps room for it in this build.
+        carrick_wire::stumble_by(unsafe { seen::<A>(record.stumbling).cast().as_ref() });
         // SAFETY: the loader made it, and all its uses are atomic.
         let seed = unsafe { seen::<A>(record.seed).cast::<Seed>().as_ref() };
         let kernel = must(
@@ -236,6 +241,13 @@ impl<S: Sys> Kernel<S> {
         };
         (self.sched.prepare)(thread.seat(), stack);
         Ok(thread)
+    }
+    /// Has everything gone that any program ever had? Then the control thread is alone, and waits for its next command.
+    /// For when every CPU is idle.
+    pub(crate) fn is_empty(&self, at: &mut At<'_, Drain>) -> bool {
+        self.processes.live() + self.containers.live() + self.jobs.live() == 0
+            && self.threads.live() == 1
+            && self.requests.only_a_command_is_out(at)
     }
     /// For a new thread. Also after [`start_no_more`](Kernel::start_no_more), because a fork needs one then too: its
     /// container is about to end, and whoever forks hears of it from that.

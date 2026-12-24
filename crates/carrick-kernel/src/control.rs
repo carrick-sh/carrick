@@ -13,7 +13,7 @@ use carrick_mem::{Bytes, NoMemory, Ref, Sys};
 use carrick_sync::{At, Current, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
     Command, JobId, MOST_BYTES, News, Offer, PersonalityName, Racy, Span, StartError, Verb,
-    bytes_of, check, index, low_half, must, wrong,
+    bytes_of, check, index, low_half, must, stumbling, wrong,
 };
 use core::{ptr::NonNull, sync::atomic::AtomicU64};
 
@@ -62,6 +62,9 @@ pub(crate) fn control<S: Sys>(
             requests.ask_for_command(at, into)
         }
         if verb == Verb::Launch {
+            if let Some(test) = stumbling() {
+                test.launches()
+            }
             launch(at, me, kernel, &command, payload)
         }
         if late {

@@ -13,7 +13,7 @@ use carrick_arch::Arch;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{Answer, Call, Errno, Feature};
 use carrick_mem::Sys;
-use carrick_wire::{Count, wrong};
+use carrick_wire::{Count, Noted, note, wrong};
 
 pub(crate) fn enter<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>)
 where
@@ -82,7 +82,7 @@ where
     };
     let answer = match answer {
         Ok(answer) => answer,
-        Err(Early::Refused(why)) => why.into(),
+        Err(Early::Refused(why)) => refusal(why),
         Err(Early::Unwritten) => {
             if !wrong!(UnknownCallNotCounted) {
                 S::count(Count::UnknownCall)
@@ -92,6 +92,13 @@ where
         Err(Early::Dying) => return,
     };
     cx.regs().answer(answer)
+}
+/// What the program hears of it. A test wants to know how often that was for want of memory.
+fn refusal(why: Errno) -> Answer {
+    if why == Errno::ENOMEM {
+        note(Noted::Refused)
+    }
+    why.into()
 }
 #[inline]
 fn is_off<S: Sys>(me: &LinuxThread<S>, feature: Feature) -> bool {

@@ -2,7 +2,7 @@
 //! from the frames, so one place can check it all.
 use crate::{
     Frames, NoMemory, Sys,
-    frames::Run,
+    frames::{Run, may_run_out},
     free_list::{FreeList, check_poison, poison},
 };
 use carrick_arch::{Arch, PAGE};
@@ -90,6 +90,7 @@ impl<S: Sys> Heap<S> {
         from: &Frames<S>,
         size: Size,
     ) -> Result<Piece<S>, NoMemory> {
+        may_run_out()?;
         let spare = self.spare(size).with(at, |spare, _| {
             let piece = spare.pieces.pop()?;
             spare.out += 1;
@@ -222,6 +223,7 @@ impl<S: Sys> Room<S> {
         let frames = what.size().max(what.align()).div_ceil(PAGE);
         let n = frames.next_power_of_two().trailing_zeros();
         let n = u8::try_from(n).map_err(|_| NoMemory)?;
+        may_run_out()?;
         Ok(Room::Run(memory.frames.take_run(at, n)?))
     }
     /// Its owner keeps the memory for as long as the machine lives. So it isn't out.

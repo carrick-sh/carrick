@@ -16,6 +16,8 @@ crate::mistakes! {
     /// The kernel copies the seed, and leaves it where the loader put it.
     SeedStays => ["carrick-ladder on_carrick::no_old_key_is_left"
         says "the seed is still at"];
+    /// Nothing is ever refused where it could be, so whoever tries every place tries none.
+    StumblesNowhere => ["carrick-ladder memory_may_run_out_anywhere" says "has no place where memory may run out"];
 
     // The ring. What its users can do wrong is on their own lists: `carrick`'s and `carrick-kernel`'s.
     /// The sender reads the head before it publishes the tail.
