@@ -15,10 +15,9 @@ const fn ladder(name: &'static str) -> TestFile {
 }
 
 /// Every test in them passes there.
-pub const RUN: [TestFile; 11] = [
+pub const RUN: [TestFile; 10] = [
     ladder("linux"),
     ladder("copies"),
-    ladder("forms"),
     ladder("kernel"),
     ladder("kernel_idle_check"),
     ladder("kernel_threads"),
@@ -41,7 +40,7 @@ pub const LIBRARIES: [&str; 1] = ["carrick"];
 /// At least one test in them was still going after 20 s on GitHub's Arm machine, or didn't get to run there, and this says
 /// which. None gave a wrong answer. Until they are done sooner, only a Mac runs these files on arm64. This list may get
 /// shorter, never longer.
-pub const NOT_YET: [(TestFile, &str); 7] = [
+pub const NOT_YET: [(TestFile, &str); 8] = [
     (
         ladder("children"),
         "its programs have 15,000 children one after the other, or send a byte back and forth 120,000 times",
@@ -49,6 +48,10 @@ pub const NOT_YET: [(TestFile, &str); 7] = [
     (
         ladder("code"),
         "`a_page_mapped_just_now` maps and flushes a million times, and each flush stops every CPU",
+    ),
+    (
+        ladder("forms"),
+        "`forks` has 15,000 children one after the other, `pingpong` sends a byte back and forth 120,000 times, and `getrandom` fills 32 MiB. The other programs that lack nothing do there what they do on Linux, in both forms",
     ),
     (
         ladder("kernel_family"),
