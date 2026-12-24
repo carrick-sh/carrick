@@ -59,9 +59,18 @@ pub(crate) struct Family<S: Sys> {
 }
 impl<S: Sys> Pooled for Family<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
-        let left = (self.known).with(at, |known, _| {
-            known.people.starting_at(&Pid::FIRST).is_some()
+        let (never_began, left) = (self.known).with(at, |known, _| {
+            // Its launch has failed before it could begin, so nobody was there to forget its number.
+            let never_began = match known.people.get(&Pid::FIRST) {
+                Some(Person::Comes) => !wrong!(WhoNeverBeganStays),
+                Some(Person::Lives { .. } | Person::Left) => wrong!(ALivingFirstJustGoes),
+                None => false,
+            };
+            let never_began = never_began.then(|| known.people.remove(&Pid::FIRST));
+            let left = known.people.starting_at(&Pid::FIRST).is_some();
+            (never_began, left && !wrong!(AnyNumberJustGoes))
         });
+        drop(never_began);
         check(
             !left,
             "a number is still taken, and the whole family has gone",
