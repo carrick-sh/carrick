@@ -1,7 +1,7 @@
 {
   "program": "mappings",
   "arch": "x86_64",
-  "program_sha256": "a263a369a23968d957dbbd399c5fedcb199062add2a5d578e12072b31fc64ab1",
+  "program_sha256": "caa80ba7ff04b19eacbd1246e0f636fcbdc2aa65f7d2fb655ae155eb33c7cbfe",
   "args": [
     "child"
   ],
@@ -13,7 +13,7 @@
   "stdout_bytes": 100,
   "stdout_sha256": "92e8117cedbc4be27b7f35cee547fc88798f6191c9b269639385be8a6f06d51f",
   "stdout": "the parent's heap 4096\nthe child's 4096\n  now: p\n  it grows 12288\nthe parent's again 4096\n  now: p-\n",
-  "stderr_bytes": 0,
-  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr_bytes": 2,
+  "stderr_sha256": "d53315bea08cec50d2591fcaf3b32dc5d289cdc6c16b7e8bed8c8e3f7ceaa34e",
+  "stderr": "pp"
 }

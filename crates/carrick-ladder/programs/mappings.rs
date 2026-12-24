@@ -43,10 +43,7 @@ const MMAP: u64 = number(9, 222);
 const MPROTECT: u64 = number(10, 226);
 const MUNMAP: u64 = number(11, 215);
 const BRK: u64 = number(12, 214);
-const UNAME: u64 = number(63, 160);
-const READ_CALL: u64 = number(0, 63);
-const CLOSE: u64 = number(3, 57);
-const PIPE2: u64 = number(293, 59);
+const FSTAT: u64 = number(5, 80);
 const CLONE: u64 = number(56, 220);
 const WAIT4: u64 = number(61, 260);
 const SIGCHLD: u64 = 17;
@@ -159,28 +156,18 @@ fn see(what: &[u8], place: u64, pages: u64) {
     }
     words(b"\n")
 }
-/// The same for one byte. The kernel looks first, and it writes nothing that isn't a letter.
+/// The same for one byte. The kernel looks first: it copies the byte to standard error, or says that it can't.
 fn at(place: u64) {
-    // Through a pipe, because the kernel has to copy the byte there. It says so if it can't.
-    let mut ends = [0_i32; 2];
-    must(call(PIPE2, [ends.as_mut_ptr() as u64, 0]));
-    let [from, to] = ends.map(|end| end as u64);
-    let mut byte = b'-';
-    if call(WRITE, [to, place, 1]) == 1 {
-        must(call(READ_CALL, [from, &raw mut byte as u64, 1]));
-        // SAFETY: the kernel has just written there.
-        byte = unsafe { (&raw const byte).read_volatile() };
-        if byte == 0 {
-            byte = b'0'
-        }
+    if call(WRITE, [2, place, 1]) != 1 {
+        return words(b"-");
     }
-    must(call(CLOSE, [from]));
-    must(call(CLOSE, [to]));
-    words(&[byte])
+    // SAFETY: the kernel could read it.
+    let byte = unsafe { (place as *const u8).read_volatile() };
+    words(&[if byte == 0 { b'0' } else { byte }])
 }
-/// 0 if the kernel can write there, or else its error. `uname` writes less than a page.
+/// 0 if the kernel can write there, or else its error. `fstat` writes less than a page.
 fn write_to(place: u64) -> i64 {
-    call(UNAME, [place])
+    call(FSTAT, [1, place])
 }
 
 /// Each asks for more than there is, and touches nothing of it.
