@@ -36,12 +36,12 @@ use carrick::{Error, LaunchSpec, Machine, Output, Running, System};
 use carrick_bare::build_kernel;
 use carrick_ladder::{
     native::{NativeRecord, RunDigest, compare_run, record_of},
-    programs::{Case, LINUX, TargetArch, slice_2},
+    programs::{Case, LINUX, ProgramKind, TargetArch, slice_2},
     run::{launch, status},
 };
 use carrick_linux_abi::{Call, aarch64, x86_64};
 use carrick_wire::{
-    Count, Doing, How, Kind, Note, Noted, Place, Spots, StartError, Stumble, Stumbling, Turns,
+    Count, Doing, End, How, Kind, Note, Noted, Place, Spots, StartError, Stumble, Stumbling, Turns,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -97,33 +97,54 @@ const AGAIN: &str = "again";
 /// Those that need two CPUs, because one of their processes computes for ever. Without time slices, which come in slice 4, it
 /// would have the only CPU for itself.
 const ON_TWO: &[&str] = &["init"];
-/// If these lose a child, or a call of a child has no memory, they may wait for ever, and on Linux too. So the test ends them
-/// then. `init` and `thousand` wait for a word from each child, `costs-pipe` waits for a byte from its child, and `pingpong`
-/// writes to its child until the pipe is full. Each has the pipe's other end itself, so it never hears that nobody else has it.
-const NEVER_END: &[&str] = &["costs-pipe", "init", "pingpong", "thousand"];
+/// These may wait for ever once they have lost something, and on Linux too. So the test ends them then. Each has all ends of
+/// its pipes itself, so it never hears that nobody else has them.
+const NEVER_END: &[(&str, Lost)] = &[
+    // It waits for a byte from its child.
+    ("costs-pipe", Lost::AChild),
+    // These wait for a word from each child.
+    ("init", Lost::AChild),
+    ("thousand", Lost::AChild),
+    // It writes to its child until the pipe is full.
+    ("pingpong", Lost::AChild),
+    // Two take turns, and nobody looks whether the word for that got through.
+    ("untouched", Lost::Anything),
+];
+/// What was lost for want of memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lost {
+    /// A process that isn't the first one, or a call of it.
+    AChild,
+    /// Or a call of the first one.
+    Anything,
+}
 /// Those that carrick can't run yet, by what they wait for. Whoever builds that takes them out.
 #[rustfmt::skip]
 const NOT_YET: &[&str] = &[
+    // `mmap` finds another mistake first than Linux does.
+    "orders",
     // The rest of the pipes.
-    "exitfork", "pages", "pipes", "sleepers", "storm",
+    "exitfork",  "pipes", "sleepers", "storm",
     // `execve`.
     "first_program",
     // Signals and families.
     "clones", "kills", "kills-abort", "kills-sigpipe", "waits",
     // Memory calls.
-    "maps", "rewrite", "untouched",
+      
     // Whatever comes with a C library needs those too.
-    "bigallocfree", "bigread", "brkheapgrow", "budget_two_proc", "clonestack", "ctrel0", "dsrconstantpool",
-    "dupclosestdin", "execpermitchurn", "execpermitchurn-execve", "exitstatus127", "fcntlstdio", "forkaltstack",
-    "forkcow", "forkfpregs", "forkheapalloc", "forkhighva", "forksnapshot", "getrandomflags", "mailboxregs",
-    "mmapanonreuse", "mmapcage", "mmaprecl", "mmapreuse", "mmapzerofill", "nativex18", "nofiledefault",
-    "pagetablegrow", "pidnsroot", "pipeszcrossend", "ppid", "rlimitresource", "rlimitroundtrip", "robustlist",
-    "syscallregpreserve", "waitexitstorm", "waitpgid",
+         "ctrel0", 
+      "execpermitchurn-execve",   
+          "mailboxregs",
+         "nativex18", 
+        "rlimitresource",  "robustlist",
+    "syscallregpreserve",  
 ];
 
 /// A program, and all that each run of it needs.
 struct Program {
     name: &'static str,
+    /// It comes with Rust's standard library.
+    has_a_library: bool,
     launch: LaunchSpec,
     linux: NativeRecord,
 }
@@ -131,6 +152,7 @@ impl Program {
     fn new(case: &Case) -> Program {
         Program {
             name: case.name,
+            has_a_library: matches!(case.spec().kind, ProgramKind::Std(_)),
             launch: launch(case.spec(), case.args),
             linux: record_of(case, host()).expect("its record"),
         }
@@ -216,48 +238,49 @@ impl Stumbles {
     /// The next program does what it always does.
     fn greets(&mut self, what: Stumble) -> Result<(), String> {
         self.test().begin(what, Spots::Nowhere { seed: 0 });
-        let ran = self.ends(self.hello.runs_in(&self.machine), false)?;
+        let ran = self.ends(self.hello.runs_in(&self.machine), None)?;
         ran.is_as_on_linux(&self.hello)
     }
     /// An error is the end of this machine.
     fn run(&mut self, program: &Program, what: Stumble, place: Spots) -> Result<Ran, String> {
         self.test().begin(what, place);
         let before = self.unused();
-        let never_ends = NEVER_END.contains(&program.name);
+        let its = NEVER_END.iter().find(|(name, _)| *name == program.name);
+        let never_ends = its.map(|(_, once)| *once);
         let ran = self.ends(program.runs_in(&self.machine), never_ends)?;
         Ok(Ran {
             unused: self.unused() - before,
             ..ran
         })
     }
-    /// A process that isn't the first one has lost its life or a call.
-    fn lost_a_child(&self) -> bool {
+    fn has_lost(&self, what: Lost) -> bool {
         let mut notes = self.test().notes();
-        notes.any(|note| note.who > 1 && matches!(note.what, Noted::Ended | Noted::Refused))
+        notes.any(|note| {
+            let counts = what == Lost::Anything || note.who > 1;
+            counts && matches!(note.what, Noted::Ended | Noted::Refused)
+        })
     }
     /// Its end, and whether we had to end it.
-    fn waits_for(&self, running: Running, never_ends: bool) -> Result<(Output, bool), String> {
+    fn waits_for(
+        &self,
+        running: Running,
+        never_ends: Option<Lost>,
+    ) -> Result<(Output, bool), String> {
         let (tell, hear) = channel();
         let since = Instant::now();
         let was_killed = thread::scope(|scope| {
             let running = &running;
             scope.spawn(move || tell.send(running.wait().map(drop)));
-            let patience = if never_ends {
-                Duration::from_millis(1)
-            } else {
-                HANGS
-            };
+            let patience = never_ends.map_or(HANGS, |_| Duration::from_millis(1));
             while let Err(RecvTimeoutError::Timeout) = hear.recv_timeout(patience) {
                 let hangs = since.elapsed() > HANGS;
-                if hangs || self.lost_a_child() {
-                    let lost = if self.lost_a_child() {
-                        ". A child of it is lost. If it waits for ever then on Linux too, `NEVER_END` has to say so"
-                    } else {
-                        ""
-                    };
+                if hangs || never_ends.is_some_and(|once| self.has_lost(once)) {
+                    let notes: Vec<_> = self.test().notes().map(shown).collect();
                     running.kill().map_err(broken)?;
                     return if hangs {
-                        Err(format!("{HANGS_ON} {HANGS:?}{lost}"))
+                        Err(format!(
+                            "{HANGS_ON} {HANGS:?}. If it waits for ever on Linux too after this, `NEVER_END` has to say so: {notes:?}"
+                        ))
                     } else {
                         Ok(true)
                     };
@@ -268,7 +291,11 @@ impl Stumbles {
         Ok((running.wait_with_output().map_err(broken)?, was_killed))
     }
     /// Returns once nothing of the program is left, and every CPU is idle again.
-    fn ends(&mut self, running: Result<Running, Error>, never_ends: bool) -> Result<Ran, String> {
+    fn ends(
+        &mut self,
+        running: Result<Running, Error>,
+        never_ends: Option<Lost>,
+    ) -> Result<Ran, String> {
         self.launches += 1;
         let running = running.map_err(broken)?;
         let (end, was_killed) = match running.loaded() {
@@ -440,22 +467,42 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::Unknown(_) => &[],
     }
 }
-/// How a program ends once it has lost a child or a call has said ENOMEM: these codes, as its source says. All others end with
-/// 1.
-const AFTER: [(&str, &[u32]); 8] = [
+const fn exits(code: u32) -> End {
+    End {
+        how: How::Exited,
+        code,
+    }
+}
+const fn faults(signal: u32) -> End {
+    End {
+        how: How::Faulted,
+        code: signal,
+    }
+}
+/// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others exit with 1. If
+/// one has a library, nobody can say how it ends, because the library makes calls of its own.
+const AFTER: [(&str, &[End]); 13] = [
     // They say what each call has answered, and go on.
-    ("descriptors", &[0, 1]),
-    ("null", &[0]),
-    ("pingpong", &[0, 1]),
+    ("descriptors", &[exits(0), exits(1)]),
+    ("maps", &[exits(0), exits(1)]),
+    ("null", &[exits(0)]),
+    ("pages", &[exits(0), exits(1)]),
+    ("pingpong", &[exits(0), exits(1)]),
     // These want a word from each child. If one is lost after that, they go on to their end.
-    ("init", &[1, 5]),
-    ("thousand", &[0, 1]),
+    ("init", &[exits(1), exits(5)]),
+    ("thousand", &[exits(0), exits(1)]),
     // It counts the children that have ended as they should.
-    ("ends-exit", &[0, 1]),
+    ("ends-exit", &[exits(0), exits(1)]),
     // Whoever has lost a child or a call here may be a child itself, and then process 1 only counts.
-    ("inherits", &[0, 1]),
-    ("subshell", &[0, 1]),
+    ("inherits", &[exits(0), exits(1)]),
+    ("subshell", &[exits(0), exits(1)]),
+    // It says how its child has ended, and then does the same.
+    ("kills-fault", &[exits(1), faults(11)]),
+    // They say what each call has answered, and then use what they wanted to have.
+    ("mappings", &[exits(0), exits(1), faults(11)]),
+    ("mappings-child", &[exits(0), exits(1), faults(11)]),
 ];
+const OTHERS: &[End] = &[exits(1)];
 impl Ran {
     /// There was no memory for one thing. What may come of that follows from who asked for it and what about.
     fn follows_from(&self, program: &Program, place: Place) -> Result<Came, String> {
@@ -516,14 +563,14 @@ impl Ran {
             Came::Ended if who == 1 => end.how == How::OutOfMemory,
             Came::Nothing => return self.is_as_on_linux(program),
             _ if program.name == AGAIN => return self.is_as_on_linux(program),
-            // Process 1 says how its child has ended, and then does what the child did.
-            Came::Ended if program.name == "kills-fault" => end.how == How::Faulted,
             Came::Ended | Came::Refused | Came::Part => {
                 let its = AFTER.iter().find(|(name, _)| *name == program.name);
-                let codes = its.map_or(&[1][..], |(_, codes)| codes);
+                let its = its.map_or(OTHERS, |(_, ends)| ends);
                 // It may have come to its own end just before we ended it.
                 let is_ours = self.was_killed && end.how == How::Killed;
-                is_ours || end.how == How::Exited && codes.contains(&end.code)
+                is_ours
+                    || its.contains(&end)
+                    || program.has_a_library && end.how != How::OutOfMemory
             }
             Came::NotStarted | Came::Queued | Came::Missed | Came::Often => false,
         };
@@ -551,16 +598,11 @@ impl fmt::Display for Ran {
         let Ran { no_page, ended, .. } = self;
         write!(f, "{no_page} pages missing, {ended} processes ended:")?;
         let mut notes = self.notes.iter();
-        notes.try_for_each(|note| {
-            write!(
-                f,
-                " {:?} (thread {}, {})",
-                note.what,
-                note.who,
-                named(note.doing)
-            )
-        })
+        notes.try_for_each(|note| write!(f, " {}", shown(*note)))
     }
+}
+fn shown(Note { what, who, doing }: Note) -> String {
+    format!("{what:?} (thread {who}, {})", named(doing))
 }
 /// For whoever reads what went wrong.
 fn named(doing: Doing) -> String {

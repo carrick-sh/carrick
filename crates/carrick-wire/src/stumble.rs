@@ -598,7 +598,8 @@ mod build {
         }
         /// This has happened to its thread.
         pub fn note(&self, what: Noted) {
-            if what == Noted::Refused && !self.stumbled.load(Relaxed) {
+            let is_another = what == Noted::Refused && !self.stumbled.load(Relaxed);
+            if is_another && !wrong!(EachEnomemIsNoted) {
                 return;
             }
             if let Some(here) = stumbling() {

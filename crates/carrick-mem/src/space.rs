@@ -10,12 +10,7 @@ use carrick_sync::{
     State, TablesL, Top,
 };
 use carrick_wire::{Count, Noted, Racy, check, index, must, wrong};
-use core::{
-    iter,
-    marker::PhantomData,
-    mem,
-    ptr::{from_ref, null},
-};
+use core::{iter, marker::PhantomData, mem, ptr::null};
 
 pub struct Space<S: Sys> {
     layout: RwMutex<Layout<S>, LayoutL, S>,

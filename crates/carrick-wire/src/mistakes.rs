@@ -20,6 +20,9 @@ crate::mistakes! {
     StumblesNowhere => [
         "carrick-ladder memory_may_run_out_anywhere" says "has no place where memory may run out",
         "carrick-ladder every_wait_may_take_a_while" says "has no place where a wait may take a while"];
+    /// A call says ENOMEM about something that isn't memory, and it counts as one that had none.
+    EachEnomemIsNoted => ["carrick-ladder memory_may_run_out_anywhere"
+        says "nobody has said that this may come of it"];
 
     // The ring. What its users can do wrong is on their own lists: `carrick`'s and `carrick-kernel`'s.
     /// The sender reads the head before it publishes the tail.
