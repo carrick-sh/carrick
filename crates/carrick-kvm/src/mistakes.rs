@@ -19,4 +19,7 @@ carrick_wire::mistakes! {
     /// The embedder has moved the thread meanwhile, and we undo it.
     PutsBackAnyway => ["carrick-kvm leave::tests::a_mask_that_somebody_sets_meanwhile_stays"
         says "somebody else's mask is gone"] only_on "x86_64";
+    /// The host doesn't tell the thread its mask, and `leave` returns before the old one is back.
+    AsksAndGivesUp => ["carrick-kvm leave::tests::the_old_mask_comes_back_if_nobody_may_ask_for_it"
+        says "the thread keeps the small mask"] only_on "x86_64";
 }
