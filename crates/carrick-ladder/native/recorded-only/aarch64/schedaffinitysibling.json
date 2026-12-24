@@ -1,0 +1,43 @@
+{
+  "program": "schedaffinitysibling",
+  "arch": "aarch64",
+  "program_sha256": "eee4096e31ac931e4b2c5506fa2b4a692c7c408fc4bb9ef92e0ec58c46793b0f",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "90f89f06ec8eb445ddae631fb18a5c1d4705eaf76fd41f477af46c6e7c460042",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 358,
+  "stdout_sha256": "c3b432be07935c3ff42aff735a748df5f00a2d1921ec53624aa47e6988f1cd94",
+  "stdout": "sibling_affinity_ok=true\ndistinct_masks_exercised=true\ncaller_mask_unchanged=true\nsibling_mask_from_caller=true\nsibling_mask_from_sibling=true\nleader_mask_from_sibling=true\ncaller_get_errno=0\nsibling_get_errno=0\nsame_mask_set_errno=0\nchanged_set_errno=0\ncaller_after_errno=0\nsibling_after_errno=0\nworker_get_errno=0\nworker_initial_errno=0\nleader_get_errno=0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "395c9a8d02743907612b8e1a9d3a1e2409cd4d13ab7a0d931b62126d591be21b",
+    "noticed": [
+      64,
+      73,
+      122,
+      123,
+      134,
+      172,
+      178,
+      220,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      98,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}
