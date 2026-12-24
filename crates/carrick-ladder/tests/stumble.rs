@@ -33,6 +33,7 @@
 //! `whoever_runs_stumbles_too` fails as soon as one of them does.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 use carrick::{Error, LaunchSpec, Machine, Output, Running, System};
@@ -813,10 +814,10 @@ impl Together {
     const SOME: u32 = 100;
     /// One in so many may miss its place. If more do, the names of the places are no good, and this test tries nothing.
     ///
-    /// On KVM about 1 in 100 does with two CPUs, and with one CPU none did. Each run goes the same way there, because this test
-    /// captures what a program writes: the host then answers inside the doorbell, on the CPU's own thread. On the fake CPU, with a
-    /// host that takes up to 200 µs for an answer, it was 7 in 100 at most. And if all names are out of date, it's every one
-    /// (#4759).
+    /// On KVM it was about 1 in 250 in 100 runs of each of the two tests, and never more than 1 in 49 in any of them. With one CPU none
+    /// did. Each run goes the same way there, because this test captures what a program writes: the host then answers inside the
+    /// doorbell, on the CPU's own thread. On the fake CPU, with a host that takes up to 200 µs for an answer, it was 7 in 100 at
+    /// most. And if all names are out of date, it's every one (#4759).
     const ONE_IN: u32 = 4;
     fn has_tried(&self, came: Came) -> Result<(), String> {
         let missed = u32::from(came == Came::Missed);
