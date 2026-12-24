@@ -277,7 +277,7 @@ macro_rules! natively {
     };
 }
 natively! {
-    ldxr_ldxr ldxr_lse lse_lse cas_ldxr lock pair casp_casp casp_pair stray_casp slow_casp long_ldxr long_long full_ldxr full_full
+    ldxr_ldxr ldxr_lse lse_lse cas_ldxr lock pair casp_casp casp_pair stray_casp slow_casp many_casp long_ldxr long_long full_ldxr full_full
     long_lse store_vs_ldxr store_vs_long stack held
     rewrite rewrite_behind_isb rewrite_beside_store turns_simd turns_odd tear mp_dmb mp_acquire sb_dmb sb_acquire add_plain sb_plain
 }
@@ -302,6 +302,8 @@ rows! {
     stray_casp: [stray_then_casp add_casp], MANY, N, Sum, "half of a pair was old";
     /// One of them does it in Rust, with the other CPU stopped.
     slow_casp: [add_casp_slowly add_casp], N, N / 10, Sum, "half of a pair was old";
+    /// Three of them stop all others, each for a window that the engine can't copy.
+    many_casp: [add_casp_slowly add_casp_slowly add_casp_slowly add_casp], N, N / 10, Sum, "half of a pair was old";
     /// The engine can't copy this window, so it stops the other CPU.
     long_ldxr: [add_long add_ldxr], N, N / 10, Sum, "an add was lost";
     long_long: [add_long add_long], N, N / 10, Sum, "an add was lost";

@@ -133,11 +133,13 @@ mod linux {
         let known = SAME.iter().fold(CPUID, |bits, (bit, ..)| bits | 1 << bit);
         let same = in_the_vector(|register| read(register).expect("Linux answers"));
         assert_eq!(vector & known, same, "Linux's vector and its registers");
-        // What isn't in the vector: programs and the kernel are 64-bit, the debugger's registers, and the sizes of pages.
+        // What isn't in the vector, and only the fields that we say something about: programs and the kernel are 64-bit, the first
+        // version of the debugger's registers, and the sizes of pages. Linux shows more, if the CPU has it. One of GitHub's
+        // machines has FEAT_ECV, bits 63 to 60 of `ID_AA64MMFR0_EL1`, and another one hasn't.
         for (register, bits) in [
             (ID_AA64PFR0_EL1, 0xff),
-            (ID_AA64DFR0_EL1, u64::MAX),
-            (ID_AA64MMFR0_EL1, u64::MAX),
+            (ID_AA64DFR0_EL1, 0xf),
+            (ID_AA64MMFR0_EL1, 0xfff_fff0_0000),
         ] {
             let [ours, theirs] = [arm64_id(IdRegister(register)), read(register)];
             let [ours, theirs] = [ours, theirs].map(|value| value.map(|value| value & bits));
