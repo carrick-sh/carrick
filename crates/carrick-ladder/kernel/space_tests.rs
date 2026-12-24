@@ -9,16 +9,17 @@ use carrick_bare::{AtLeast, Meeting};
 use carrick_guest_linux::{begin_heap, move_heap};
 use carrick_ladder::{
     one_each::{Cpu, OneEach, Place},
-    toy::{allow, map_pages},
+    toy::allow,
 };
 use carrick_mem::{
-    AccessError, MapError, Mapped, Mark, NewMapping, Part, Ref, Space as AnySpace, Sys, Transfer,
-    UserRange,
+    AccessError, Allowed, MapError, Mapped, Mark, NewMapping, Part, Ref, Space as AnySpace, Sys,
+    Transfer, UserRange,
 };
 use carrick_wire::{Count, Racy, bytes_of, index};
 use core::{
     array::from_fn,
     hint::spin_loop,
+    iter,
     ops::Deref,
     ptr::{from_ref, null_mut},
     sync::atomic::{
@@ -49,6 +50,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_heap_that_meets_a_mapping" => a_heap_that_meets_a_mapping(cx),
         "a_mapping_is_cut_anywhere" => a_mapping_is_cut_anywhere(cx),
         "alike_neighbours_are_one" => alike_neighbours_are_one(cx),
+        "a_long_change_is_one" => a_long_change_is_one(cx),
         "what_is_gone_costs_nothing" => what_is_gone_costs_nothing(cx),
         "every_cpu_cuts_one_space" => every_cpu_cuts_one_space(cx),
         "unmap_beside_a_copy" => unmap_beside_a_copy(cx),
@@ -143,17 +145,27 @@ pub fn map(
     pages: usize,
     rights: Rights,
 ) -> Result<UserVa, MapError> {
-    let at = at.or_else(|| gap(cx, space, pages)).expect("a gap");
-    map_pages(space, &mut cx.at, &cx.me, range(at, pages), rights).map(|()| at)
+    let new = NewMapping {
+        rights: Some(rights),
+        mark: Mark::default(),
+        what: Mapped::Private(None),
+    };
+    map_at(cx, space, at, pages, new)
 }
-pub fn map_what(
+/// Finds the place and takes it at once, because another CPU may look for one too.
+pub fn map_at(
     cx: &mut Cx,
     space: &Space,
-    range: VaRange,
-    what: NewMapping<OneEach>,
-) -> Result<(), MapError> {
+    to: Option<UserVa>,
+    pages: usize,
+    new: NewMapping<OneEach>,
+) -> Result<UserVa, MapError> {
     let me = &cx.me;
-    space.change(&mut cx.at, me, |all, at| all.map(at, me, range, what))
+    space.change(&mut cx.at, me, |all, at| {
+        let to = to.or_else(|| Some(all.gap(at, me, Pages(pages))?.start));
+        let to = to.expect("a gap");
+        all.map(at, me, range(to, pages), new).map(|()| to)
+    })
 }
 /// The highest place for so many pages.
 fn gap(cx: &mut Cx, space: &Space, pages: usize) -> Option<UserVa> {
@@ -164,7 +176,7 @@ fn gap(cx: &mut Cx, space: &Space, pages: usize) -> Option<UserVa> {
     gap.expect("nobody kills it").map(|gap| gap.start)
 }
 /// The first of what is mapped there.
-fn first_in(cx: &mut Cx, space: &Space, range: VaRange) -> Option<Part> {
+pub fn first_in(cx: &mut Cx, space: &Space, range: VaRange) -> Option<Part> {
     let me = &cx.me;
     let first = space.change(&mut cx.at, me, |all, at| {
         Ok::<_, MapError>(all.first_in(at, me, range))
@@ -183,8 +195,7 @@ pub fn reserve(
         mark: Mark::default(),
         what: Mapped::Reserved,
     };
-    let at = at.or_else(|| gap(cx, space, pages)).expect("a gap");
-    map_what(cx, space, range(at, pages), new).map(|()| at)
+    map_at(cx, space, at, pages, new)
 }
 /// Every page of it is there from now on.
 pub fn touch(cx: &mut Cx, space: &Space, all: VaRange) {
@@ -367,8 +378,9 @@ pub fn a_right_goes_everywhere(cx: &mut Cx) {
 pub fn a_change_costs_one_flush(cx: &mut Cx) {
     for _ in 0..cx.rounds() {
         if cx.cpu.0 == 0 {
-            // x86-64 drops the whole space for the first, and goes page by page for the second.
-            flush_once(cx, MANY);
+            // x86-64 drops the whole space for the first, and goes page by page for the second. The first is longer than one
+            // piece.
+            flush_once(cx, 600);
             flush_once(cx, 20)
         }
         cx.drain();
@@ -1016,84 +1028,94 @@ fn a_hole_in_the_middle(cx: &mut Cx) {
 /// it begins and ends. A page without any rights looks as if it were gone. So if one is lost, the space says so only
 /// when the next change needs a gap, or finds one.
 pub fn a_mapping_is_cut_anywhere(cx: &mut Cx) {
+    for _ in 0..cx.rounds() {
+        a_hole_in_the_middle(cx);
+        for each in [1, 40] {
+            many_cuts(cx, each)
+        }
+        cx.round_done()
+    }
+}
+/// Each page of the list stands for so many, and what goes for the first of them goes for the last. If they are many, a change
+/// goes in pieces.
+fn many_cuts(cx: &mut Cx, each: usize) {
     /// Up to the highest place, so that the space finds its gaps here too. As many below these are free again after each
     /// step, so there is always a gap.
     const PAGES: usize = 24;
     const ALL: usize = 2 * PAGES;
-    for _ in 0..cx.rounds() {
-        a_hole_in_the_middle(cx);
-        let space = Active::own(cx);
-        let place = |page: usize| va(UserVa::END - ((ALL - page) * PAGE) as u64);
-        // The rights, and the byte that was written last.
-        let mut want = [None::<(Option<Rights>, u8)>; ALL];
-        for step in 1..=60_u8 {
-            let first = PAGES + cx.below(PAGES);
-            let pages = 1 + cx.below(ALL - first);
-            let here = range(place(first), pages);
-            let rights = [READ, WRITE][cx.below(2)];
-            let new = Some((Some(rights), 0));
-            let free = |at: &usize| want[*at..][..pages].iter().all(Option::is_none);
-            match cx.below(6) {
-                0 => {
-                    let at = map(cx, &space, Some(here.start), pages, rights);
-                    assert_eq!(at, Ok(here.start));
-                    want[first..][..pages].fill(new)
-                }
-                1 => {
-                    let says = first_in(cx, &space, here).map(|part| {
-                        let pages = first..first + pages;
-                        (part.range.start, part.rights, pages)
-                    });
-                    let these = first..first + pages;
-                    let mut there = these.clone().filter_map(|page| Some((page, want[page]?)));
-                    let there = there.next().map(|(page, (to, _))| (place(page), to, these));
-                    assert_eq!(says, there, "the first of what is there after step {step}")
-                }
-                2 | 3 => {
-                    let there = (0..=ALL - pages).rev().find(free);
-                    let there = there.expect("there is a gap");
-                    assert_eq!(
-                        map(cx, &space, None, pages, rights),
-                        Ok(place(there)),
-                        "what the space says of its highest gap after step {step}"
-                    );
-                    want[there..][..pages].fill(new);
-                    unmap(cx, &space, range(place(0), PAGES)).expect("room");
-                    want[..PAGES].fill(None)
-                }
-                4 => {
-                    unmap(cx, &space, here).expect("room");
-                    want[first..][..pages].fill(None)
-                }
-                _ => {
-                    let to = [None, Some(READ), Some(WRITE)][cx.below(3)];
-                    let these = &mut want[first..][..pages];
-                    // It stops at the first hole.
-                    let hole = these.iter().position(Option::is_none);
-                    assert_eq!(
-                        protect(cx, &space, here, to),
-                        hole.map_or(Ok(()), |_| Err(MapError::Refused)),
-                        "what the space says of a change of rights in step {step}"
-                    );
-                    these[..hole.unwrap_or(pages)]
-                        .iter_mut()
-                        .flatten()
-                        .for_each(|(rights, _)| *rights = to)
-                }
+    let space = Active::own(cx);
+    let place = |page: usize| va(UserVa::END - ((ALL - page) * each * PAGE) as u64);
+    // The rights, and the byte that was written last.
+    let mut want = [None::<(Option<Rights>, u8)>; ALL];
+    for step in 1..=60_u8 {
+        let first = PAGES + cx.below(PAGES);
+        let pages = 1 + cx.below(ALL - first);
+        let here = range(place(first), pages * each);
+        let rights = [READ, WRITE][cx.below(2)];
+        let new = Some((Some(rights), 0));
+        let free = |at: &usize| want[*at..][..pages].iter().all(Option::is_none);
+        match cx.below(6) {
+            0 => {
+                let at = map(cx, &space, Some(here.start), here.pages.0, rights);
+                assert_eq!(at, Ok(here.start));
+                want[first..][..pages].fill(new)
             }
-            for (page, want) in want.iter_mut().enumerate() {
-                let at = place(page).get();
-                let (rights, byte) = want.unwrap_or_default();
-                let may = rights.is_some_and(|rights| rights.write);
-                let says = [Access::Read, Access::Write, Access::Execute].map(|access| {
-                    let says = space.resolve(&mut cx.at, &cx.me, place(page), access);
-                    says.is_ok()
+            1 => {
+                let says = first_in(cx, &space, here).map(|part| {
+                    let pages = first..first + pages;
+                    (part.range.start, part.rights, pages)
                 });
+                let these = first..first + pages;
+                let mut there = these.clone().filter_map(|page| Some((page, want[page]?)));
+                let there = there.next().map(|(page, (to, _))| (place(page), to, these));
+                assert_eq!(says, there, "the first of what is there after step {step}")
+            }
+            2 | 3 => {
+                let there = (0..=ALL - pages).rev().find(free);
+                let there = there.expect("there is a gap");
+                assert_eq!(
+                    map(cx, &space, None, here.pages.0, rights),
+                    Ok(place(there)),
+                    "what the space says of its highest gap after step {step}"
+                );
+                want[there..][..pages].fill(new);
+                unmap(cx, &space, range(place(0), PAGES * each)).expect("room");
+                want[..PAGES].fill(None)
+            }
+            4 => {
+                unmap(cx, &space, here).expect("room");
+                want[first..][..pages].fill(None)
+            }
+            _ => {
+                let to = [None, Some(READ), Some(WRITE)][cx.below(3)];
+                let these = &mut want[first..][..pages];
+                // It stops at the first hole.
+                let hole = these.iter().position(Option::is_none);
+                assert_eq!(
+                    protect(cx, &space, here, to),
+                    hole.map_or(Ok(()), |_| Err(MapError::Refused)),
+                    "what the space says of a change of rights in step {step}"
+                );
+                these[..hole.unwrap_or(pages)]
+                    .iter_mut()
+                    .flatten()
+                    .for_each(|(rights, _)| *rights = to)
+            }
+        }
+        for (page, want) in want.iter_mut().enumerate() {
+            let (rights, byte) = want.unwrap_or_default();
+            let may = rights.is_some_and(|rights| rights.write);
+            let last = (each > 1).then(|| (each - 1) * PAGE);
+            for behind in iter::once(0).chain(last) {
+                let at = va(place(page).get() + behind as u64);
+                let says = [Access::Read, Access::Write, Access::Execute]
+                    .map(|access| space.resolve(&mut cx.at, &cx.me, at, access).is_ok());
                 assert_eq!(
                     says,
                     [rights.is_some(), may, false],
                     "what the space says of page {page} after step {step}"
                 );
+                let at = at.get();
                 let mut was = [0];
                 let reads = get(cx, &space, at, &mut was).is_ok();
                 assert_eq!(reads, rights.is_some(), "page {page} after step {step}");
@@ -1102,15 +1124,14 @@ pub fn a_mapping_is_cut_anywhere(cx: &mut Cx) {
                 }
                 let writes = put(cx, &space, at, &mut [step]).is_ok();
                 assert_eq!(writes, may, "page {page} after step {step}");
-                if writes {
-                    *want = Some((rights, step))
-                }
+            }
+            if may {
+                *want = Some((rights, step))
             }
         }
-        drop(space);
-        cx.drain();
-        cx.round_done();
     }
+    drop(space);
+    cx.drain()
 }
 /// How many pieces of its own memory the kernel has out.
 fn pieces(cx: &mut Cx) -> u64 {
@@ -1190,6 +1211,61 @@ fn pages_that_change_and_change_back(cx: &mut Cx) {
         is(true, inside),
         "a few of its pages"
     );
+}
+/// A change of a long range goes in pieces, and nobody can tell: whoever says what a mapping allows hears of it once, and what
+/// is new is one mapping that has nothing of the old one.
+pub fn a_long_change_is_one(cx: &mut Cx) {
+    alone(cx, pieces_that_nobody_sees)
+}
+fn pieces_that_nobody_sees(cx: &mut Cx) {
+    const PAGES: usize = 700;
+    let place = |page: usize| va((1 << 21) + (page * PAGE) as u64);
+    let pages = |first: usize, behind: usize| range(place(first), behind - first);
+    let space = Active::own(cx);
+    // Two that aren't alike. The second one is as short as a piece.
+    let long = [(pages(0, PAGES), WRITE), (pages(PAGES, PAGES + 64), READ)];
+    for (part, rights) in long {
+        map(cx, &space, Some(part.start), part.pages.0, rights).expect("room");
+        touch(cx, &space, part)
+    }
+    let mut asked = [None; 10];
+    let mut asks = asked.iter_mut();
+    let me = &cx.me;
+    let done = space.change(&mut cx.at, me, |all, at| {
+        all.protect(at, me, pages(10, PAGES + 60), |part| {
+            *asks.next().expect("it asks no ten times") = Some((part.range, part.rights));
+            Some(Allowed {
+                rights: Some(RUN),
+                mark: part.mark,
+            })
+        })
+    });
+    assert_eq!(done, Ok(()));
+    let mut each = [None; 10];
+    each[0] = Some((pages(10, PAGES), Some(WRITE)));
+    each[1] = Some((pages(PAGES, PAGES + 60), Some(READ)));
+    assert_eq!(asked, each, "what was asked about");
+    let all = pages(0, PAGES + 64);
+    let its =
+        |cx: &mut Cx, range| first_in(cx, &space, range).map(|part| (part.range, part.rights));
+    let new = pages(10, PAGES + 60);
+    assert_eq!(its(cx, pages(10, PAGES + 64)), Some((new, Some(RUN))));
+
+    // The same rights as what is there, and nothing else of it.
+    for rights in [WRITE, WRITE] {
+        map(cx, &space, Some(all.start), all.pages.0, rights).expect("room");
+        let new = Some(Part {
+            range: all,
+            rights: Some(rights),
+            mark: Mark::default(),
+            is_touched: false,
+            is_reserved: false,
+        });
+        let is = first_in(cx, &space, all);
+        assert_eq!(is, new, "what is new, and nobody has touched");
+        touch(cx, &space, all)
+    }
+    unmap(cx, &space, all).expect("a whole one")
 }
 /// A program that uses one place after the other, or many at once, has as many frames as before once they are unmapped. And a
 /// fork hears nothing of them.
@@ -1704,7 +1780,7 @@ pub fn a_mapping_takes_anothers_place(cx: &mut Cx) {
         _ => until_over(cx, |cx| _ = look(cx)),
     }
 }
-/// A shootdown has room for 64 pages and the page tables of two blocks. So more go in turns, and fewer go together, whatever
+/// 64 pages and their page tables go in one piece, with one flush. So more go in turns, and fewer go together, whatever
 /// mappings they are of. Here the last three page tables go too, because nothing else is in the space.
 pub fn more_than_64_pages_go_in_turns(cx: &mut Cx) {
     for _ in 0..cx.rounds() {
@@ -1712,8 +1788,8 @@ pub fn more_than_64_pages_go_in_turns(cx: &mut Cx) {
         if cx.cpu.0 == 0 {
             for (mappings, pages, turns) in [
                 (1, 64, 1),
-                (1, 67, 1),
-                (1, 68, 2),
+                (1, 65, 2),
+                (1, 128, 2),
                 (1, 150, 3),
                 (6, 10, 1),
                 (3, 30, 2),

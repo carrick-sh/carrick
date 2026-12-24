@@ -295,17 +295,50 @@ impl<S: Sys> Layout<S> {
             self.mappings.insert(room, start, one);
         }
     }
-    /// How many places in the list it takes to make this of `range`, beside those of the mappings that go.
+    /// The first piece of `range`, which is what goes in one hold of the list. It has up to [`AT_ONCE`] mappings, and as many
+    /// pages in the blocks that are there, because each piece whose pages go has a flush of its own. A change of rights is
+    /// flushed once, so there it's as many as a block has, and it lets go of the list less often. Where nobody has touched
+    /// anything, a piece is as long as that goes on.
+    fn piece(&self, range: VaRange, to: &Becomes<'_>) -> VaRange {
+        let up_to = |end: u64| VaRange::up_to(range.start, end);
+        let mut left = match to {
+            Becomes::Free | Becomes::New(_) => AT_ONCE,
+            Becomes::Other(_) => SLOTS,
+        };
+        let mut end = range.start.get();
+        for _ in 0..AT_ONCE {
+            let rest = UserVa::new(end).map(|start| VaRange::up_to(start, range.end()));
+            let rest = rest.filter(|rest| rest.pages.0 > 0);
+            let Some(part) = rest.and_then(|rest| self.part_in(rest)) else {
+                return range;
+            };
+            let mut turns = Turns(Some(part.range));
+            while let Some(turn) = turns.next(&self.front) {
+                if turn.pages.0 > left {
+                    return up_to(turn.start.get() + (left * PAGE) as u64);
+                }
+                left -= turn.pages.0
+            }
+            end = part.range.end()
+        }
+        up_to(end)
+    }
+    /// How many places in the list it takes to make this of `range`, beside those of the mappings that go. `piece` is the first
+    /// piece of it. All others together need one more, which each gives back when it's joined with the one before.
     ///
     /// Bare: a count of places.
-    fn lacks(&self, range: VaRange, to: &Becomes<'_>) -> usize {
-        let cuts = self.cuts(range);
+    fn lacks(&self, range: VaRange, piece: VaRange, to: &Becomes<'_>) -> usize {
+        let goes_on = piece.end() < range.end() && !wrong!(OnlyTheFirstPieceHasRoom);
         // The place of the one that goes does for one end.
-        let in_the_middle = cuts == [true, true] && self.all_one(range);
+        let in_the_middle = self.cuts(piece) == [true, true] && self.all_one(piece);
         match to {
             Becomes::Free => in_the_middle.into(),
-            Becomes::New(_) => 1 + usize::from(in_the_middle),
-            Becomes::Other(_) => cuts.into_iter().filter(|cut| *cut).count(),
+            Becomes::New(_) => 1 + usize::from(in_the_middle) + usize::from(goes_on),
+            Becomes::Other(..) => {
+                let [first, last] = self.cuts(range);
+                // Until the last piece there is something behind that isn't changed yet.
+                usize::from(first) + usize::from(last || goes_on) + usize::from(goes_on)
+            }
         }
     }
     /// Which ends of `range` are inside a mapping. That one is cut there.
@@ -359,11 +392,11 @@ impl<S: Sys> Layout<S> {
     }
 }
 /// Places in the list, taken before anything in it changes.
-struct Rooms<S: Sys>([Option<Room<S>>; 3]);
+struct Rooms<S: Sys>([Option<Room<S>>; 4]);
 impl<S: Sys> Rooms<S> {
     /// Bare: a count of places.
     fn new<H: MaySleep>(at: &mut At<'_, H>, n: usize) -> Result<Rooms<S>, NoMemory> {
-        let mut rooms = Rooms([const { None }; 3]);
+        let mut rooms = Rooms([const { None }; 4]);
         for place in rooms.0.iter_mut().take(n) {
             *place = Some(Vacant::new(at)?)
         }
@@ -375,7 +408,8 @@ impl<S: Sys> Rooms<S> {
             "a place for each end was taken",
         )
     }
-    /// More than three are never needed at once.
+    /// More than four are never needed at once: for what is before and behind a new mapping, for that itself, and for its next
+    /// piece.
     fn put(&mut self, room: Room<S>) {
         if let Some(place) = self.0.iter_mut().find(|place| place.is_none()) {
             *place = Some(room)
@@ -687,7 +721,10 @@ impl<S: Sys> Space<S> {
             })
         }
     }
-    /// Goes over `range` from its lowest page on. If the first hold finds no memory, nothing has changed.
+    /// Goes over `range` from its lowest page on, a [`piece`](Layout::piece) at a time. In between it lets go of the list. So
+    /// whoever only touches a page waits for one piece at most, and a kill ends it within one. What is done then stays so.
+    ///
+    /// All the memory that it needs comes before anything changes. So without memory nothing has changed.
     fn go_over(
         &self,
         at: &mut At<'_, ChangeL>,
@@ -699,33 +736,108 @@ impl<S: Sys> Space<S> {
         if wrong!(MapTakesOutFirst) && matches!(to, Becomes::New(_)) {
             self.go_over(at, me, range, Becomes::Free)?
         }
-        self.layout.write(at, me, |layout, at| {
-            let mut rooms = Rooms::new(at, layout.lacks(range, &to))?;
-            let mut old = Shootdown::new(self);
-            let done = match &mut to {
-                Becomes::Free => {
-                    self.take_out(at, layout, range, &mut rooms, &mut old);
-                    if !wrong!(BlocksStay) {
-                        self.give_back(at, layout, range, &mut old)
-                    }
-                    Ok(())
-                }
-                Becomes::New(new) => {
-                    self.take_out(at, layout, range, &mut rooms, &mut old);
-                    let pages = range.pages;
-                    layout.put(&mut rooms, range.start, Mapping { pages, ..*new });
-                    layout.join(range.end(), &mut rooms);
-                    Ok(())
-                }
-                Becomes::Other(says) => {
-                    self.set_rights(at, layout, range, says, &mut rooms, &mut old)
-                }
-            };
-            if !wrong!(ShootdownIsDropped) {
-                old.release(at)
+        let mut old = Shootdown::new(self);
+        let done = self.go_on(at, me, range, &mut to, &mut old);
+        // Also if it stopped before the end.
+        if !wrong!(ShootdownIsDropped) {
+            old.release(at)
+        }
+        done
+    }
+    fn go_on(
+        &self,
+        at: &mut At<'_, ChangeL>,
+        me: &Current<'_, S>,
+        range: VaRange,
+        to: &mut Becomes<'_>,
+        old: &mut Shootdown<'_, S>,
+    ) -> Result<(), MapError> {
+        let (mut left, mut rooms) = (Some(range), None);
+        while let Some(range) = left {
+            if !wrong!(AChangeIsDeaf) {
+                me.word().alive()?
             }
-            done
-        })
+            left = self.layout.write(at, me, |layout, at| {
+                let left = self.go_over_piece(at, layout, range, to, &mut rooms, old);
+                #[cfg(carrick_planted)]
+                if wrong!(NobodyComesInBetween) {
+                    let mut left = left?;
+                    while let Some(range) = left {
+                        left = self.go_over_piece(at, layout, range, to, &mut rooms, old)?
+                    }
+                    return Ok(None);
+                }
+                left
+            })?
+        }
+        Ok(())
+    }
+    /// The first piece of `range`. Returns what is behind it.
+    ///
+    /// If pages go, every CPU knows when it returns, because a page table may be needed again as soon as the list is let go. Of
+    /// a right they hear only at the end, once for all pieces. Until then it's as if the change was still to come, and
+    /// whoever wants to use the new right already looks at the list (DESIGN.md D7).
+    fn go_over_piece(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        layout: &mut Layout<S>,
+        range: VaRange,
+        to: &mut Becomes<'_>,
+        rooms: &mut Option<Rooms<S>>,
+        old: &mut Shootdown<'_, S>,
+    ) -> Result<Option<VaRange>, MapError> {
+        let piece = layout.piece(range, to);
+        let left = behind(range, piece.pages);
+        let rooms = match rooms {
+            Some(rooms) => rooms,
+            None => rooms.insert(Rooms::new(at, layout.lacks(range, piece, to))?),
+        };
+        // Where it stops, if it can't go on.
+        let mut stops = None;
+        match to {
+            Becomes::Free => {
+                self.take_out(at, layout, piece, rooms, old);
+                if !wrong!(BlocksStay) {
+                    self.give_back(at, layout, piece, old)
+                }
+            }
+            Becomes::New(new) => {
+                self.take_out(at, layout, piece, rooms, old);
+                let pages = piece.pages;
+                layout.put(rooms, piece.start, Mapping { pages, ..*new })
+            }
+            Becomes::Other(asked) => {
+                let mut next = Some(piece);
+                while let Some(piece) = next {
+                    let start = piece.start;
+                    let Some(new) = asked.about(layout, VaRange::up_to(start, range.end())) else {
+                        stops = Some(start.get());
+                        break;
+                    };
+                    let taken = layout.take_from(piece, rooms);
+                    let (_, mut mapping) = must(taken, "its first page is mapped");
+                    self.change_rights(at, &layout.front, start, &mapping, new.rights, old);
+                    (mapping.rights, mapping.mark) = (new.rights, new.mark);
+                    next = behind(piece, mapping.pages);
+                    layout.put(rooms, start, mapping)
+                }
+            }
+        }
+        // Not between two pieces: a new mapping would become one there with what it takes the place of.
+        if stops.is_some() || left.is_none() || wrong!(EachPieceJoins) {
+            layout.join(stops.unwrap_or(piece.end()), rooms)
+        }
+        let flushes = match to {
+            Becomes::Free | Becomes::New(_) => !wrong!(ShootdownIsDropped),
+            Becomes::Other(_) => wrong!(EachPieceFlushes),
+        };
+        if flushes {
+            old.release(at)
+        }
+        match stops {
+            Some(_) => Err(MapError::Refused),
+            None => Ok(left),
+        }
     }
     /// All that is in `range` goes.
     fn take_out(
@@ -739,9 +851,6 @@ impl<S: Sys> Space<S> {
         while let Some((start, mapping)) = layout.take_from(range, rooms) {
             let mut turns = Turns::of(start, &mapping);
             while let Some(turn) = turns.next(&layout.front) {
-                if old.room() < turn.pages.0 {
-                    old.release(at)
-                }
                 self.tables.with(at, |tables, _| {
                     for va in each_page(turn) {
                         tables.change(va, layout.front.slot(va), None, old);
@@ -778,41 +887,6 @@ impl<S: Sys> Space<S> {
             self.tables
                 .with(at, |all, _| all.remove(nr.start(), tables, old))
         }
-    }
-    /// Each mapping of `range` gets the rights that `says` has for it. It stops at the first page where nothing is, and where
-    /// `says` has none.
-    fn set_rights(
-        &self,
-        at: &mut At<'_, LayoutL>,
-        layout: &mut Layout<S>,
-        range: VaRange,
-        says: &mut Says<'_>,
-        rooms: &mut Rooms<S>,
-        old: &mut Shootdown<'_, S>,
-    ) -> Result<(), MapError> {
-        let (mut next, mut end) = (Some(range), range.start.get());
-        let mut done = Ok(());
-        while let Some(range) = next {
-            let part = layout.part_in(range);
-            let part = part.filter(|part| part.range.start == range.start);
-            let new = part.and_then(|part| {
-                // One without pages has none that anybody could have a right to.
-                says(&part).filter(|new| new.rights.is_none() || !part.is_reserved)
-            });
-            let Some(new) = new else {
-                done = Err(MapError::Refused);
-                break;
-            };
-            let taken = layout.take_from(range, rooms);
-            let (start, mut mapping) = must(taken, "its first page is mapped");
-            self.change_rights(at, &layout.front, start, &mapping, new.rights, old);
-            (mapping.rights, mapping.mark) = (new.rights, new.mark);
-            next = behind(range, mapping.pages);
-            layout.put(rooms, start, mapping);
-            end = end_of(start, mapping.pages)
-        }
-        layout.join(end, rooms);
-        done
     }
     /// From the rights that a mapping has to others.
     fn change_rights(
@@ -863,11 +937,14 @@ impl<S: Sys> Space<S> {
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
     ) -> Result<Ref<Space<S>>, NoFork> {
+        if wrong!(ForksGoTogether) {
+            return self.copy(at, me, None);
+        }
         self.change(at, me, |ours, at| self.copy(at, me, *ours.notes))
     }
-    fn copy(
+    fn copy<H: MaySleep>(
         &self,
-        at: &mut At<'_, ChangeL>,
+        at: &mut At<'_, H>,
         me: &Current<'_, S>,
         notes: Notes,
     ) -> Result<Ref<Space<S>>, NoFork> {
@@ -894,9 +971,9 @@ impl<S: Sys> Space<S> {
     }
     /// As [`share_all`](Space::share_all), but the list is let go while the CPUs flush.
     #[cfg(carrick_planted)]
-    fn share_in_two_holds(
+    fn share_in_two_holds<H: MaySleep>(
         &self,
-        at: &mut At<'_, ChangeL>,
+        at: &mut At<'_, H>,
         me: &Current<'_, S>,
     ) -> Result<Layout<S>, NoFork> {
         let mut old = Shootdown::new(self);
@@ -1309,13 +1386,40 @@ pub struct Allowed {
 }
 /// Asked for each mapping. `None` stops there.
 type Says<'f> = dyn FnMut(&Part) -> Option<Allowed> + 'f;
+/// Who says that, and what it said last.
+struct Asked<'f> {
+    says: &'f mut Says<'f>,
+    /// Good up to this address.
+    ///
+    /// Bare: an address that may be just behind the user half.
+    last: Option<(u64, Allowed)>,
+}
+impl Asked<'_> {
+    /// For the first page of `range`. `None` if nothing is there, too.
+    ///
+    /// It asks once for each mapping, with all that the mapping has in `range`, however many pieces that is.
+    fn about<S: Sys>(&mut self, layout: &Layout<S>, range: VaRange) -> Option<Allowed> {
+        let last = self.last.filter(|(end, _)| range.start.get() < *end);
+        if let Some((_, new)) = last.filter(|_| !wrong!(EachPieceIsAsked)) {
+            return Some(new);
+        }
+        let part = layout.part_in(range)?;
+        if part.range.start != range.start {
+            return None;
+        }
+        // One without pages has none that anybody could have a right to.
+        let new = (self.says)(&part).filter(|new| new.rights.is_none() || !part.is_reserved)?;
+        self.last = Some((part.range.end(), new));
+        Some(new)
+    }
+}
 /// What a range is to be.
 enum Becomes<'f> {
     Free,
     /// One like this, as long as the range.
     New(Mapping),
     /// It keeps its pages.
-    Other(&'f mut Says<'f>),
+    Other(Asked<'f>),
 }
 /// What is mapped in a space, while nobody else changes that. [`Space::change`] lends it.
 pub struct Mappings<'a, S: Sys> {
@@ -1406,7 +1510,11 @@ impl<S: Sys> Mappings<'_, S> {
         range: VaRange,
         mut says: impl FnMut(&Part) -> Option<Allowed>,
     ) -> Result<(), MapError> {
-        self.space.go_over(at, me, range, Becomes::Other(&mut says))
+        let asked = Asked {
+            says: &mut says,
+            last: None,
+        };
+        self.space.go_over(at, me, range, Becomes::Other(asked))
     }
 }
 /// Offsets are in pages.

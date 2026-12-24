@@ -76,7 +76,25 @@ carrick_wire::mistakes! {
     ACutLosesWhatIsBehind => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
         says "what the space says of"];
     /// A mapping goes in another's place. The old one is gone before there is memory for the new one.
-    MapTakesOutFirst => ["carrick-ladder a_map_that_fails_changes_nothing" says "it did half of it"];
+    MapTakesOutFirst => ["carrick-ladder a_map_that_fails_changes_nothing" says "it did half of it",
+        "carrick-ladder rows::a_touch_comes_between_two_pieces"
+            says "a hole where one mapping takes the place of another"];
+    /// Somebody is killed while it changes a long range, and goes on to the last page.
+    AChangeIsDeaf => ["carrick-ladder a_kill_ends_a_change_within_a_turn" says "a change went on"];
+    /// Whoever changes a long range keeps the list from its first page to its last.
+    NobodyComesInBetween => ["carrick-ladder rows::a_touch_comes_between_two_pieces"
+        says "pieces that a touch has to wait for"];
+    /// There is a place in the list for the first piece of a change, and none for what comes behind it.
+    OnlyTheFirstPieceHasRoom => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
+        says "a place for each end was taken"];
+    /// Whoever says what a mapping allows hears of it once for each piece. Each time it's shorter, and there may be memory for
+    /// the last of them.
+    EachPieceIsAsked => ["carrick-ladder rows::a_long_change_is_one" says "what was asked about"];
+    /// Each piece of a new mapping becomes one with what is behind it, which is still the old one. So the new one has been
+    /// touched as soon as it's there.
+    EachPieceJoins => ["carrick-ladder rows::a_long_change_is_one" says "what is new, and nobody has touched"];
+    /// Every CPU is interrupted for each piece of a change of rights, and not once for all of it.
+    EachPieceFlushes => ["carrick-ladder rows::a_change_costs_one_flush" says "flushes, once the rights are"];
     /// What was in a heap before it shrank is there again when it grows.
     HeapKeepsOldBytes => ["carrick-ladder rows::the_heap_grows_and_shrinks" says "of a heap after step"];
     /// A block stays when its last mapping has gone, and so does its page table.

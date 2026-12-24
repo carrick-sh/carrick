@@ -49,8 +49,9 @@ struct Then {
 }
 struct OneCpu {
     list: DrainList,
-    /// What a test wants done on this CPU, and where. [`during`](OneEach::during) puts it here.
-    then: UnsafeCell<Option<Then>>,
+    /// What a test wants done on this CPU, and where. [`during`](OneEach::during) puts it here, and there may be one inside
+    /// another.
+    then: UnsafeCell<[Option<Then>; 2]>,
     clock: UnsafeCell<MaybeUninit<Timers<OneEach>>>,
     counts: [AtomicU64; Count::ALL],
 }
@@ -70,7 +71,7 @@ static ALL: All = All {
     cpus: [const {
         OneCpu {
             list: DrainList::new(),
-            then: UnsafeCell::new(None),
+            then: UnsafeCell::new([None, None]),
             clock: UnsafeCell::new(MaybeUninit::uninit()),
             counts: [const { AtomicU64::new(0) }; Count::ALL],
         }
@@ -100,7 +101,8 @@ impl OneEach {
             At::enter()
         }
     }
-    /// Does `body`, and `then` in the middle of it: the first time that this CPU comes to `place`.
+    /// Does `body`, and `then` in the middle of it: the first time that this CPU comes to `place`. `body` may do the same for
+    /// another place.
     pub fn during<F: FnMut(), R>(place: Place, mut then: F, body: impl FnOnce() -> R) -> R {
         /// # Safety
         /// `what` is an `F` that nobody else uses meanwhile.
@@ -108,12 +110,12 @@ impl OneEach {
             // SAFETY: the caller's.
             unsafe { (*what.cast::<F>())() }
         }
-        /// Also when `body` panics.
-        struct Over;
+        /// Also when `body` panics. It has the number of its own.
+        struct Over(usize);
         impl Drop for Over {
             fn drop(&mut self) {
                 // SAFETY: only this CPU, and it's not in the middle of `here_is`.
-                unsafe { *here().then.get() = None }
+                unsafe { (&mut *here().then.get())[self.0] = None }
             }
         }
         let then = Then {
@@ -121,16 +123,24 @@ impl OneEach {
             what: (&raw mut then).cast(),
             call: call::<F>,
         };
-        // SAFETY: only this CPU.
-        let before = unsafe { (*here().then.get()).replace(then) };
-        assert!(before.is_none(), "one inside another");
-        let _over = Over;
+        let mine = {
+            // SAFETY: only this CPU, and the reference ends here.
+            let all = unsafe { &mut *here().then.get() };
+            let mine = all.iter().position(Option::is_none);
+            let mine = mine.expect("no more than one inside another");
+            all[mine] = Some(then);
+            mine
+        };
+        let _over = Over(mine);
         body()
     }
     /// This CPU has come to `place`.
     fn here_is(place: Place) {
         // SAFETY: only this CPU. And it's out of there before anything else runs.
-        let then = unsafe { (*here().then.get()).take_if(|then| then.place == place) };
+        let then = unsafe {
+            let mut all = (*here().then.get()).iter_mut();
+            all.find_map(|then| then.take_if(|then| then.place == place))
+        };
         if let Some(Then { what, call, .. }) = then {
             // SAFETY: `during` takes it away before the closure goes, and nobody else calls it.
             unsafe { call(what) }
