@@ -21,9 +21,9 @@ Slice 1 only writes and exits, and every one of these programs does more than th
 
 | What we do with it | | Programs |
 |---|---|---:|
-| **keep** | It gives the same answer every time on real Linux, so it can judge carrick as it is | 489 |
+| **keep** | It gives the same answer every time on real Linux, so it can judge carrick as it is | 481 |
 | **change** | It doesn't, or it fails there. Somebody has to change it before it can judge anything | 43 |
-| **leave** | It stays behind: a benchmark, a test of the old carrick's inside, or a copy of another program | 32 |
+| **leave** | It stays behind: a benchmark, a test of the old carrick's inside, a copy of another program, or one that is written anew | 40 |
 
 ## How a program gets its slice
 
@@ -38,13 +38,13 @@ git fetch origin old
 cargo run -p carrick-ladder --bin sort_probes -- --compare-with origin/old
 ```
 
-## Programs that slice 2 must pass (36)
+## Programs that slice 2 must pass (31)
 
-`bigallocfree`, `bigread`, `brkheapgrow`, `budget_two_proc`, `clonestack`, `ctrel0` (arm64 only, change it first), `dsrconstantpool`, `dupclosestdin`, `execpermitchurn`, `exitstatus127`, `fcntlstdio`, `forkaltstack`, `forkcow`, `forkfpregs` (arm64 only, change it first), `forkheapalloc`, `forkhighva`, `forksnapshot`, `getrandomflags`, `mailboxregs` (arm64 only), `mmapanonreuse`, `mmapcage`, `mmaprecl`, `mmapreuse`, `mmapzerofill`, `nativex18` (arm64 only), `nofiledefault`, `pagetablegrow`, `pidnsroot`, `pipeszcrossend`, `ppid`, `rlimitresource`, `rlimitroundtrip`, `robustlist`, `syscallregpreserve` (arm64 only), `waitexitstorm`, `waitpgid`
+`bigallocfree`, `bigread`, `brkheapgrow`, `budget_two_proc`, `clonestack`, `ctrel0` (arm64 only, change it first), `dsrconstantpool`, `dupclosestdin`, `execpermitchurn`, `exitstatus127`, `fcntlstdio`, `forkaltstack`, `forkcow`, `forkfpregs` (arm64 only, change it first), `forkheapalloc`, `forkhighva`, `forksnapshot`, `mailboxregs` (arm64 only), `mmapanonreuse`, `mmapcage`, `mmaprecl`, `mmapreuse`, `mmapzerofill`, `nativex18` (arm64 only), `nofiledefault`, `pagetablegrow`, `pidnsroot`, `pipeszcrossend`, `rlimitroundtrip`, `syscallregpreserve` (arm64 only), `waitexitstorm`
 
-## Programs that slice 3 must pass (22)
+## Programs that slice 3 must pass (19)
 
-`accessx`, `closedstdio`, `devnullseek`, `dirfdnotdir`, `etchostnamefile`, `execfatalstatus`, `execvenonutf8`, `forkserial`, `hugepage`, `linuxsysinfo`, `mapfixed`, `mapfixedfork`, `mmaptrimprotect`, `mmapv8align` (arm64 only, change it first), `mremapgrow`, `openempty`, `prctldumpable`, `recursionguard`, `rlimitasdata`, `rlimitnofile`, `rosharedbus`, `selfhostnameresolve`
+`accessx`, `closedstdio`, `devnullseek`, `etchostnamefile`, `execfatalstatus`, `execvenonutf8`, `forkserial`, `hugepage`, `mapfixed`, `mapfixedfork`, `mmaptrimprotect`, `mmapv8align` (arm64 only, change it first), `mremapgrow`, `openempty`, `recursionguard`, `rlimitasdata`, `rlimitnofile`, `rosharedbus`, `selfhostnameresolve`
 
 ## Programs that slice 4 must pass (36)
 
@@ -205,7 +205,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `dentrycache` | 6 | `chmod`, `close`, `fallocate`, `fchmod`, `fchown`, `fcntl`, `ftruncate`, `getdents64`, `gettid`, `link`, `lseek`, `lstat`, `mkdir`, `open`, `pwrite64`, `readlink`, `rename`, `rmdir`, `stat`, `symlink`, `tkill`, `truncate`, `unlink`, `utimensat`, `writev` | — | yes, exit [-11] | — | — | change | Panics on File::create("/usr/lib/carrick_probe_file") with ReadOnlyFilesystem (errno 30) on the read-only rootfs; as PID 1, panic=abort suppresses SIGABRT, falls through to SIGSEGV (-11), and loops under strace until the 20 s limit. |
 | `devnullseek` | 3 | `close`, `lseek`, `open` | `/dev/null` | yes, exit [0] | — | — | keep | — |
 | `dirdac` | 7 | `chmod`, `mkdir`, `rmdir`, `setuid`, `symlink` | — | yes, exit [0] | — | — | keep | — |
-| `dirfdnotdir` | 3 | `newfstatat` | — | yes, exit [0] | — | — | keep | — |
+| `dirfdnotdir` | 3 | `newfstatat` | — | yes, exit [0] | — | — | leave | Written anew from the manual pages: `newfstatat` in `crates/carrick-ladder/programs`. |
 | `dirops` | 6 | `chdir`, `close`, `fcntl`, `fstat`, `getdents64`, `linkat`, `lstat`, `mkdir`, `open`, `read`, `readlink`, `rename`, `rmdir`, `stat`, `symlink`, `unlink` | — | yes, exit [0] | — | — | keep | — |
 | `dirrenamecache` | 6 | `close`, `mkdir`, `newfstatat`, `open`, `read`, `rename`, `rmdir`, `unlink` | — | yes, exit [0] | — | — | keep | — |
 | `dnotify` | later | `chdir`, `chmod`, `clock_gettime`, `close`, `fcntl`, `fork`, `getpid`, `mkdir`, `open`, `rename`, `rt_sigpending`, `rt_sigreturn`, `rt_sigtimedwait`, `wait4` | — | yes, exit [0] | — | — | keep | Requires fcntl(F_NOTIFY/F_SETSIG) directory notification, which is outside slices 2-7 (alongside inotify in later). |
@@ -317,7 +317,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `futexwaiterstates` | 5 | `clock_gettime`, `clock_nanosleep`, `clone`, `close`, `fcntl`, `fstat`, `futex`, `getpid`, `gettid`, `open`, `read` | `/proc/<pid>/task/<tid>/stat` | yes, exit [0] | — | multi-thread | keep | — |
 | `futexwakecount` | 6 | `clock_gettime`, `clock_nanosleep`, `close`, `fork`, `ftruncate`, `futex`, `getpid`, `mkdir`, `open`, `restart_syscall`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `futexwakeexact` | 4 | `fork`, `futex`, `nanosleep`, `wait4` | — | yes, exit [0] | — | — | keep | — |
-| `getrandomflags` | 2 | `getrandom` | — | yes, exit [0] | — | — | keep | — |
+| `getrandomflags` | 2 | `getrandom` | — | yes, exit [0] | — | — | leave | Written anew from the manual pages: `getrandom` in `crates/carrick-ladder/programs`. |
 | `getrandomvdso` | later | — | — | yes, exit [0] | yes, exit [0] | dynamic libc (vDSO) | keep | No slice in DESIGN.md 7 builds a vDSO; on x86-64 looks for an arm64 name and reports absent. |
 | `getrandomvdsofork` | later | — | — | yes, exit [0] | yes, exit [0] | dynamic libc (vDSO) | keep | No slice in DESIGN.md 7 builds a vDSO; on x86-64 looks for an arm64 name and reports absent. |
 | `getrandomvdsoloop` | later | — | — | yes, exit [0] | yes, exit [0] | dynamic libc (vDSO) | keep | No slice in DESIGN.md 7 builds a vDSO; on x86-64 looks for an arm64 name and reports absent. |
@@ -358,7 +358,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `lifecycleflagmatrix` | later | `clock_gettime`, `clone`, `clone3`, `close`, `fcntl`, `fork`, `futex`, `getpid`, `getppid`, `lseek`, `nanosleep`, `open`, `pidfd_open`, `pidfd_send_signal`, `pipe`, `pselect6`, `query_module`, `read`, `restart_syscall`, `rt_sigpending`, `tkill`, `unlink`, `wait4`, `waitid` | — | yes, exit [-999] | — | multi-thread | change | Uses ptrace (already later) alongside prctl(PR_SET_NAME/PR_SET_PDEATHSIG) and obsolete query_module; as PID 1 it times out (rc=[-999]) after printing pidfd_open_reaped_esrch=true. |
 | `linkatflag` | 6 | `close`, `linkat`, `mkdir`, `open`, `symlinkat`, `unlink` | — | yes, exit [0] | — | — | keep | — |
 | `linkstat` | 7 | `close`, `eventfd2`, `fstat`, `lstat`, `open`, `pipe`, `readlinkat`, `socketpair`, `stat`, `statx`, `symlinkat`, `unlink` | `/proc/<pid>/exe` | yes, exit [0] | — | — | keep | — |
-| `linuxsysinfo` | 3 | `sysinfo` | — | yes, exit [0] | — | — | keep | Arm64 code read: aarch64 references are comments only; portable sysinfo(2) layout check (slice 3). |
+| `linuxsysinfo` | 3 | `sysinfo` | — | yes, exit [0] | — | — | leave | Written anew from the manual pages: `sysinfo` in `crates/carrick-ladder/programs`. |
 | `loopbacksubnet` | 8 | `accept`, `bind`, `close`, `connect`, `getsockname`, `listen`, `recvfrom`, `sendto`, `socket` | — | yes, exit [0] | — | network | keep | — |
 | `ltpcheckpoint` | 6 | `access`, `chmod`, `clock_gettime`, `close`, `fork`, `ftruncate`, `futex`, `getpid`, `open`, `unlink`, `wait4` | `/dev/shm`, `/dev/shm/<name>` | yes, exit [0] | — | — | keep | — |
 | `ltpcheckpointexec` | 6 | `chmod`, `close`, `fork`, `ftruncate`, `futex`, `getpid`, `open`, `unlink`, `wait4` | `/dev/shm/<name>` | yes, exit [0] | — | — | keep | — |
@@ -496,11 +496,11 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `pipeszcrossend` | 2 | `close`, `fcntl`, `pipe` | — | yes, exit [0] | — | — | keep | — |
 | `pollevent` | 5 | `clock_gettime`, `clock_nanosleep`, `clone`, `close`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`, `eventfd2`, `fcntl`, `futex`, `gettid`, `pipe`, `pipe2`, `ppoll`, `pselect6`, `read`, `select`, `timerfd_create`, `timerfd_settime` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `posixtimers` | later | `clock_gettime`, `nanosleep`, `rt_sigreturn`, `timer_create`, `timer_delete`, `timer_getoverrun`, `timer_gettime`, `timer_settime` | — | yes, exit [0] | — | — | keep | — |
-| `ppid` | 2 | `close`, `fork`, `getpid`, `getppid`, `pipe`, `read`, `wait4` | — | yes, exit [0] | — | — | keep | — |
+| `ppid` | 2 | `close`, `fork`, `getpid`, `getppid`, `pipe`, `read`, `wait4` | — | yes, exit [0] | — | — | leave | Written anew from the manual pages: `getppid` in `crates/carrick-ladder/programs`. |
 | `ppollsig` | 7 | `close`, `fork`, `getpid`, `kill`, `nanosleep`, `ppoll`, `rt_sigreturn`, `socketpair`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `ppollunblock` | 5 | `pipe`, `ppoll`, `rt_sigreturn`, `tkill` | — | yes, exit [0] | — | — | keep | — |
 | `ppollwaitset` | 8 | `clock_gettime`, `clock_nanosleep`, `clone`, `close`, `eventfd2`, `futex`, `getpid`, `gettid`, `kill`, `pipe`, `ppoll`, `rt_sigreturn`, `sched_yield`, `setitimer`, `socket`, `socketpair`, `timerfd_create` | — | yes, exit [-999] | — | network, multi-thread | change | Highest call is AF_INET socket (slice 8); times out under the 10 s limit because case (b) runs 50 x 200 ms sleeps, case (d) waits 4 s, and case (g) joins a 2.5 s watchdog. |
-| `prctldumpable` | 3 | `prctl` | — | yes, exit [0] | — | — | keep | Only calls prctl(PR_SET_DUMPABLE/PR_GET_DUMPABLE); prctl enters in slice 3. |
+| `prctldumpable` | 3 | `prctl` | — | yes, exit [0] | — | — | leave | Written anew from the manual pages: `prctl` in `crates/carrick-ladder/programs`. |
 | `prctlerrors` | later | `capget`, `capset`, `prctl` | — | yes, exit [0] | — | — | keep | Tests prctl(PR_SET_SECCOMP/PR_CAPBSET_DROP/PR_CAP_AMBIENT), which are already later. |
 | `prctlnnp` | later | `prctl` | — | yes, exit [0] | — | — | keep | Tests prctl(PR_SET_NO_NEW_PRIVS), which is already later. |
 | `preadspecial` | 6 | `close`, `open`, `pipe`, `pread64`, `readv` | — | yes, exit [0] | — | — | keep | — |
@@ -560,9 +560,9 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `rlimitasdata` | 3 | `fork`, `mremap`, `prlimit64`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `rlimitnofile` | 3 | `close`, `open`, `prlimit64` | `/dev/null` | yes, exit [0] | — | — | keep | — |
 | `rlimitnproc` | 7 | `prlimit64`, `setresuid` | — | no, exit [0]: fork_a_ok, fork_c_after_reap_ok, reap_a_ok, reap_c_ok | — | — | keep | Linux counts a user's processes on the whole machine, so two runs at the same time disturb each other: four at once gave five different answers in 20 runs. By itself it said the same 20 times out of 20. Never run it beside itself. |
-| `rlimitresource` | 2 | `prlimit64` | — | yes, exit [0] | — | — | keep | — |
+| `rlimitresource` | 2 | `prlimit64` | — | yes, exit [0] | — | — | leave | Written anew from the manual pages: `prlimit64` in `crates/carrick-ladder/programs`. |
 | `rlimitroundtrip` | 2 | `prlimit64` | — | yes, exit [0] | — | — | keep | — |
-| `robustlist` | 2 | `get_robust_list`, `set_robust_list` | — | yes, exit [0] | — | — | keep | Pairs get_robust_list with set_robust_list, which enters in slice 2. |
+| `robustlist` | 2 | `get_robust_list`, `set_robust_list` | — | yes, exit [0] | — | — | leave | Written anew from the manual pages: `robust_list` in `crates/carrick-ladder/programs`. |
 | `roprotect` | 5 | `rt_sigreturn` | — | yes, exit [0] | — | — | keep | — |
 | `roreadwrite` | 6 | `open`, `read` | `/dev/zero` | yes, exit [0] | — | — | keep | — |
 | `rosharedbus` | 3 | `close`, `fork`, `open`, `pipe`, `read`, `wait4` | — | yes, exit [0] | — | — | keep | — |
@@ -693,7 +693,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `waitidcputime` | 4 | `clock_nanosleep`, `fork`, `getrusage`, `restart_syscall`, `wait4`, `waitid` | — | yes, exit [0] | — | — | keep | — |
 | `waitidsiuid` | 7 | `clock_gettime`, `close`, `fork`, `geteuid`, `getuid`, `pipe2`, `read`, `setresuid`, `waitid` | — | yes, exit [0] | — | — | keep | — |
 | `waitidspec` | 5 | `fork`, `kill`, `nanosleep`, `pause`, `waitid` | — | yes, exit [0] | — | — | keep | — |
-| `waitpgid` | 2 | `wait4` | — | yes, exit [0] | — | — | keep | — |
+| `waitpgid` | 2 | `wait4` | — | yes, exit [0] | — | — | leave | Written anew from the manual pages: `wait4` in `crates/carrick-ladder/programs`. |
 | `waitrestart` | 5 | `close`, `fork`, `pipe`, `read`, `rt_sigreturn`, `setitimer`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `waitsiblingsigchld` | 5 | `fork`, `nanosleep`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `windowcoherence` | 5 | — | — | doesn't build | — | — | change | Installs SIGSEGV/SIGBUS sigaction handlers alongside pthread_create and madvise (slice 5); fails to compile on x86-64 due to mcontext_t.pc. |

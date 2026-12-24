@@ -1,6 +1,7 @@
 //! Linux programs that have children, on carrick. What each says and how it ends is what real Linux has said and done.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 use carrick::{Counts, LaunchSpec, Machine, Running, Stdio, System};
@@ -8,7 +9,7 @@ use carrick_bare::build_kernel;
 use carrick_ladder::{
     meetings::{Meetings, Met, Place},
     native::{RecordStatus, RunDigest, compare_run, record_of},
-    programs::{self, Case, TargetArch},
+    programs::{self, Case, Form, MANUALS, TargetArch},
     run::{launch, status},
 };
 use carrick_wire::{Count, Cursor, How, Out};
@@ -325,6 +326,23 @@ fn storm() {
     })
 }
 
+/// Each asks one call, or a family of them, what its manual page promises. Those that still lack something are on the list that
+/// `no_unwritten_case` in `tests/forms.rs` looks after, so here nobody has to skip one by hand. `getrandom` has a buffer of 32 MiB.
+#[test]
+fn programs_from_the_manuals() {
+    alone(|| {
+        let unfinished: Vec<_> = programs::unfinished(host(), Form::First).collect();
+        let ours = |case: &&Case| {
+            MANUALS.iter().any(|spec| spec.name == case.program) && !unfinished.contains(&case.name)
+        };
+        for case in programs::slice_2(host()).filter(ours) {
+            for cpus in [1, 2] {
+                has_all_its_calls(&as_on_linux_with(cpus, 128 << 20, case))
+            }
+        }
+    })
+}
+
 /// What the whole kernel has in use, once nobody does anything any more but the program that asks. Its own is in it too.
 fn in_use(machine: &Machine) -> Out {
     let toy = machine.run(launch(programs::named("toy_counts"), &[]));
@@ -583,6 +601,36 @@ fn a_pipe_costs_exactly_this() {
             let name = format!("pipe on {cpus} CPUs");
             rounds.each_cost(&name, &cost);
             rounds.on(cpus, &name, &turns(cpus))
+        }
+    })
+}
+/// `sched_yield` lets another process go on if one is ready. So whoever asks for it again and again until something has happened
+/// doesn't keep its CPU from the one that would do it, and there are no time slices before slice 4 that would take it.
+#[test]
+fn a_yield_costs_exactly_this() {
+    let cost = [
+        // One each.
+        (Count::Call, 2),
+        // All else has been there since the first round.
+        (Count::Copy, 0),
+        (Count::Fault, 0),
+        (Count::Flush, 0),
+        (Count::FrameOut, 0),
+        (Count::FrameBack, 0),
+        (Count::StackOut, 0),
+        (Count::StackBack, 0),
+    ];
+    alone(move || {
+        for cpus in [1, 2] {
+            // The one fork: both write to their stack after it.
+            let rounds = Rounds::of(cpus, "yield", &[], |_| (1, 1));
+            let name = format!("yield on {cpus} CPUs");
+            rounds.each_cost(&name, &cost);
+            rounds.each_cost(&name, &NEVER[..4]);
+            // Here the other one is always ready. With two, each may have a CPU, and nobody knows when.
+            if cpus == 1 {
+                rounds.each_cost(&name, &[(Count::Switch, 2), (Count::Wake, 0)])
+            }
         }
     })
 }

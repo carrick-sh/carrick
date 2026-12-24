@@ -7,7 +7,8 @@ use crate::AtomicRmwOp;
 use crate::exception::{Exception, take_exception};
 use crate::handler::{
     self, AtomicOrdering, AtomicWidth, CodeGeneration, Event, ExclusiveMonitor, ExclusiveRefusal,
-    ExclusiveShape, ExclusiveValue, GuestMemory, MemoryFault, Outcome, RunMemory, TlbiNotice,
+    ExclusiveShape, ExclusiveValue, Flush, GuestMemory, MemoryFault, Outcome, Recorded, RunMemory,
+    TlbiNotice,
 };
 use crate::memory::MachineId;
 use crate::mmu::{
@@ -36,7 +37,7 @@ use carrick_soft::{
 };
 use carrick_wire::{Gpa, wrong};
 use core::fmt;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 /// Sealed, permission-checked direct-mapped inline TLB views, borrowed for one
 /// native block launch inside an active dispatcher run.
@@ -51,14 +52,21 @@ use core::sync::atomic::{AtomicU8, Ordering};
 /// let _ = BlockMemory {
 ///     read_tlb: None,
 ///     write_tlb: None,
+///     code: None,
 /// };
 /// ```
 #[derive(Default)]
 pub struct BlockMemory<'a> {
     read_tlb: Option<ReadTlbView<'a>>,
     write_tlb: Option<WriteTlbView<'a>>,
+    code: Option<CodeSeen<'a>>,
 }
-
+/// How often code had changed before the CPU looked for a block, and where it can see whether that is still so.
+#[derive(Clone, Copy)]
+pub struct CodeSeen<'a> {
+    pub place: &'a AtomicU64,
+    pub count: u64,
+}
 impl<'a> BlockMemory<'a> {
     /// An empty inline memory view (no direct RAM loans).
     #[must_use]
@@ -66,17 +74,24 @@ impl<'a> BlockMemory<'a> {
         Self {
             read_tlb: None,
             write_tlb: None,
+            code: None,
         }
     }
 
     pub(crate) const fn new(
         read_tlb: Option<ReadTlbView<'a>>,
         write_tlb: Option<WriteTlbView<'a>>,
+        code: Option<CodeSeen<'a>>,
     ) -> Self {
         Self {
             read_tlb,
             write_tlb,
+            code,
         }
+    }
+    #[must_use]
+    pub const fn code(&self) -> Option<CodeSeen<'a>> {
+        self.code
     }
 
     /// Read-only direct-mapped inline TLB view for this launch, if active.
@@ -226,6 +241,11 @@ pub trait ExecuteBlock {
         self.unlink(None)
     }
 
+    /// The same, but the links between blocks of EL1 stay.
+    fn unlink_programs(&mut self, slot: usize) -> bool {
+        self.unlink_slot(slot)
+    }
+
     /// The dispatcher admits links only after checking the current execute
     /// translation and code generation. All admitted links share the currently
     /// selected regime slot.
@@ -288,10 +308,14 @@ pub enum Stop<E> {
     SgiSent,
     /// The memory asks for it ([`RunMemory::must_go_out`]). Do what it owes, and go on.
     GoOut,
+    /// The CPU has waited for another one long enough.
+    GiveWay,
     /// The block budget was spent; `cpu.pc` is the next block.
     Budget,
     /// The first word of a block could not be fetched.
     Fetch(VirtualAddress),
+    /// The engine can't walk the guest's page tables for the next instruction.
+    Tables(Stage1Error),
     /// A handler event the dispatcher does not absorb, at the instruction's PC.
     Event {
         instruction: GuestInstruction,
@@ -331,6 +355,8 @@ pub struct RunWork {
     /// returned to the dispatcher for nothing else: no handler, table miss,
     /// request or run budget ended them (#4171).
     pub quantum_exits: u64,
+    /// How often it has given its core away.
+    pub gave_way: u64,
     /// Shared target-table and chaining counters (#3863).
     pub chain: ChainWorkCounters,
 }
@@ -350,6 +376,7 @@ impl RunWork {
             code_flushes,
             tlb_invalidations,
             quantum_exits,
+            gave_way,
             chain,
         } = other;
         self.retired_instructions = self
@@ -365,6 +392,7 @@ impl RunWork {
         self.code_flushes = self.code_flushes.saturating_add(code_flushes);
         self.tlb_invalidations = self.tlb_invalidations.saturating_add(tlb_invalidations);
         self.quantum_exits = self.quantum_exits.saturating_add(quantum_exits);
+        self.gave_way = self.gave_way.saturating_add(gave_way);
         self.chain.accumulate(chain);
     }
 }
@@ -391,9 +419,11 @@ impl<E: fmt::Debug> fmt::Display for Report<E> {
             Stop::Kicked => write!(f, "stops at a host kick"),
             Stop::Reschedule => write!(f, "stops for a scheduler interrupt"),
             Stop::GoOut => write!(f, "stops because another CPU wants to be alone"),
+            Stop::GiveWay => write!(f, "stops because it waits for another CPU"),
             Stop::SgiSent => write!(f, "stops to route an SGI to another PE"),
             Stop::Budget => write!(f, "stops at the block budget"),
             Stop::Fetch(a) => write!(f, "fails at: instruction fetch from {:#x}", a.0),
+            Stop::Tables(refused) => write!(f, "fails at: page tables: {refused:?}"),
             Stop::Event {
                 instruction: i,
                 event: Event::MmuEnable { value },
@@ -449,9 +479,9 @@ fn fetch_address_with_leaf(
     cpu: &CpuState,
     memory: &mut MeasuredMemory<'_, '_, '_>,
     pc: ProgramCounter,
-) -> Result<(Gpa, u8), Stage1Error> {
+) -> Result<(Gpa, u8, bool), Stage1Error> {
     if !mmu::enabled(cpu) {
-        return Ok((Gpa(pc.0), 12));
+        return Ok((Gpa(pc.0), 12, true));
     }
     memory.translate_stage1_with_leaf(
         cpu,
@@ -485,16 +515,24 @@ fn read_word(memory: &mut impl GuestMemory, pa: Gpa) -> Result<u32, MemoryFault>
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct BlockKey {
     pc: u64,
-    registers: Stage1Registers,
+    /// Not the space that maps it: a kernel's code is the same in all of them, and so is that of a program and its child.
+    frame: FrameGpa,
     el1: bool,
+    /// It says which accesses a block may do by itself.
+    sctlr: u64,
 }
 
 impl BlockKey {
-    fn for_cpu(cpu: &CpuState) -> Self {
+    fn for_cpu(cpu: &CpuState, frame: FrameGpa) -> Self {
         Self {
             pc: cpu.pc.0,
-            registers: Stage1Registers::for_cpu(cpu),
+            frame,
             el1: cpu.pstate.el == ExceptionLevel::El1,
+            sctlr: if wrong!(BlocksForAnySctlr) {
+                0
+            } else {
+                cpu.el1.sctlr.0
+            },
         }
     }
 }
@@ -686,91 +724,128 @@ fn unlink_executor_slots<X: ExecuteBlock>(
     removed
 }
 
+/// The links between blocks, and what a flush has to know to cut the right ones.
+struct Linked<'a, X> {
+    executor: &'a mut X,
+    chain_state: &'a mut A64ChainState,
+    own_code: &'a mut [bool; A64_REGIME_SLOTS],
+    chaining: bool,
+}
+
+/// What a `TLBI` names goes: links to blocks, and translations. What is lent to translated code is up to the caller.
+fn drop_translations<X: ExecuteBlock>(
+    flush: Flush,
+    tlb: &mut A64Tlb,
+    linked: &mut Linked<'_, X>,
+    work: &mut RunWork,
+) {
+    let Linked {
+        executor,
+        chain_state,
+        own_code,
+        chaining,
+    } = linked;
+    let links = match flush {
+        Flush::Page { va, asid } => {
+            let _ = tlb.evict_va(va, VaMatch::Low56, |r| {
+                asid.is_none_or(|asid| r.asid() == asid)
+            });
+            // Of every regime that has run code there, because a page of the kernel is in all of them.
+            chain_state.invalidate_va(va, |r| {
+                !wrong!(PageFlushIsForOneSpace) || asid.is_none_or(|asid| r.asid() == asid)
+            })
+        }
+        Flush::Space(asid) => {
+            if !wrong!(SpaceFlushLeavesPages) {
+                let _ = tlb.evict_non_global_where(|r| r.asid() == asid);
+            }
+            // A kernel's code is global, so this flush isn't for its links. It flushes a space each time that it goes to one.
+            let mut kept = [None; A64_REGIME_SLOTS];
+            for (slot, kept) in kept.iter_mut().enumerate() {
+                let regime = chain_state.slot_regime(slot).filter(|r| r.asid() == asid);
+                if regime.is_none() || core::mem::take(&mut own_code[slot]) {
+                    continue;
+                }
+                *kept = regime;
+                if *chaining && !wrong!(ProgramsKeepTheirLinks) && executor.unlink_programs(slot) {
+                    work.chain.record_link_drop(Some(LinkDropCause::Tlb));
+                }
+            }
+            chain_state.invalidate_where(|r| r.asid() == asid && !kept.contains(&Some(*r)))
+        }
+        Flush::All => {
+            tlb.invalidate();
+            chain_state.invalidate_all()
+        }
+    };
+    if *chaining && unlink_executor_slots(*executor, links) {
+        work.chain.record_link_drop(Some(LinkDropCause::Tlb));
+    }
+}
+
+/// Tells the others what this CPU has dropped itself.
 fn record_broadcast_tlbi<X: ExecuteBlock>(
+    flush: Flush,
     memory: &mut MeasuredMemory<'_, '_, '_>,
-    executor: &mut X,
-    chain_state: &mut A64ChainState,
+    linked: &mut Linked<'_, X>,
     tlb_epoch: &mut Option<(MachineId, u64)>,
     persist_domain: Option<MachineId>,
-    chaining: bool,
     work: &mut RunWork,
 ) {
     let prev_tlb_gen = memory.inner.tlb_generation();
-    memory.inner.record_tlbi();
+    let recorded = memory.inner.record_tlbi(flush);
+    if recorded == Recorded::WhenOut {
+        // The count goes up later. When this CPU comes in again, it finds its own flush among the others'.
+        return;
+    }
     let new_tlb_gen = memory.inner.tlb_generation();
     let sole_bump = prev_tlb_gen != 0 && new_tlb_gen == prev_tlb_gen.wrapping_add(1);
     if sole_bump {
-        let _ = chain_state.advance_tlb_generation_checked(prev_tlb_gen, new_tlb_gen);
+        let _ = (linked.chain_state).advance_tlb_generation_checked(prev_tlb_gen, new_tlb_gen);
         *tlb_epoch = persist_domain.map(|d| (d, new_tlb_gen));
     } else {
         // Concurrent sibling TLBI or exhaustion: fail closed.
-        memory.tlb.invalidate();
+        drop_translations(Flush::All, memory.tlb, linked, work);
         memory.flush_inline();
-        let mask = chain_state.invalidate_all();
-        if chaining && unlink_executor_slots(executor, mask) {
-            work.chain.record_link_drop(Some(LinkDropCause::Tlb));
-        }
         *tlb_epoch = persist_domain.and_then(|d| (new_tlb_gen != 0).then_some((d, new_tlb_gen)));
     }
 }
 
-enum TlbiScope {
-    /// Single VA + ASID (`VAE1*`, `VALE1*`).
-    VaAsid {
-        va: GuestVa,
-        asid: u16,
-        broadcast: bool,
-    },
-    /// Single VA across all ASIDs (`VAAE1*`, `VAALE1*`).
-    VaAllAsid { va: GuestVa, broadcast: bool },
-    /// All non-global entries matching ASID (`ASIDE1*`).
-    Asid { asid: u16, broadcast: bool },
-    /// Global / whole-TLB invalidation (`VMALLE1*`, `ALLE1*`, etc.).
-    Global,
-}
+/// After so many `ISB`s in translated code, a CPU gives its core away once. A guest's loop runs one each time that it looks for
+/// what another CPU is to do, and that one may be waiting for a core.
+///
+/// Bare: a count of instructions.
+const PATIENCE: u64 = 1000;
 
-fn classify_tlbi(notice: TlbiNotice, tcr: u64) -> TlbiScope {
+/// What a `TLBI` names, and whether it is for every CPU.
+fn classify_tlbi(notice: TlbiNotice, tcr: u64) -> (Flush, bool) {
     use crate::TlbiOperation as Op;
+    let va = || mmu::decode_tlbi_va(notice.operand);
+    let asid = || mmu::decode_tlbi_asid(notice.operand, tcr);
+    let page = |asid| Flush::Page { va: va(), asid };
     match notice.operation {
-        Op::Vae1 | Op::Vale1 => TlbiScope::VaAsid {
-            va: mmu::decode_tlbi_va(notice.operand),
-            asid: mmu::decode_tlbi_asid(notice.operand, tcr),
-            broadcast: false,
-        },
-        Op::Vae1is | Op::Vae1os | Op::Vale1is | Op::Vale1os => TlbiScope::VaAsid {
-            va: mmu::decode_tlbi_va(notice.operand),
-            asid: mmu::decode_tlbi_asid(notice.operand, tcr),
-            broadcast: true,
-        },
-        Op::Vaae1 | Op::Vaale1 => TlbiScope::VaAllAsid {
-            va: mmu::decode_tlbi_va(notice.operand),
-            broadcast: false,
-        },
-        Op::Vaae1is | Op::Vaae1os | Op::Vaale1is | Op::Vaale1os => TlbiScope::VaAllAsid {
-            va: mmu::decode_tlbi_va(notice.operand),
-            broadcast: true,
-        },
-        Op::Aside1 => TlbiScope::Asid {
-            asid: mmu::decode_tlbi_asid(notice.operand, tcr),
-            broadcast: false,
-        },
-        Op::Aside1is | Op::Aside1os => TlbiScope::Asid {
-            asid: mmu::decode_tlbi_asid(notice.operand, tcr),
-            broadcast: true,
-        },
-        _ => TlbiScope::Global,
+        Op::Vae1 | Op::Vale1 => (page(Some(asid())), false),
+        Op::Vae1is | Op::Vae1os | Op::Vale1is | Op::Vale1os => (page(Some(asid())), true),
+        Op::Vaae1 | Op::Vaale1 => (page(None), false),
+        Op::Vaae1is | Op::Vaae1os | Op::Vaale1is | Op::Vaale1os => (page(None), true),
+        Op::Aside1 => (Flush::Space(asid()), false),
+        Op::Aside1is | Op::Aside1os => (Flush::Space(asid()), true),
+        _ => (Flush::All, true),
     }
 }
 
+type A64Tlb = PhysicalTlb<Stage1Registers, PermissionMode, Stage1MemoryType, A64_REGIME_SLOTS>;
 struct DispatchState<C> {
     context: Option<CacheContext>,
     blocks: BlockCache<BlockKey, Held<ResidentBlock<C>>>,
-    tlb: PhysicalTlb<Stage1Registers, PermissionMode, Stage1MemoryType, A64_REGIME_SLOTS>,
+    tlb: A64Tlb,
     tlb_epoch: Option<(MachineId, u64)>,
     /// Shared multi-regime chain-lifecycle state machine (`carrick-soft`)
     /// governing persistent `TargetTable` links across ASIDs, quanta, and
     /// narrow `TLBI` maintenance (#4036, #4038).
     chain_state: A64ChainState,
+    /// For each of its slots, whether EL1 has run code there that isn't global.
+    own_code: [bool; A64_REGIME_SLOTS],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -833,6 +908,7 @@ impl<C> DispatchCache<C> {
                 tlb: PhysicalTlb::default(),
                 tlb_epoch: None,
                 chain_state: RegimeChainState::new(VaMatch::Low56, budget.pages(A64_REGIME_SLOTS)),
+                own_code: [false; A64_REGIME_SLOTS],
             },
             inline_banks: core::array::from_fn(|_| {
                 [InlineBankStorage::new(), InlineBankStorage::new()]
@@ -902,8 +978,6 @@ struct MeasuredMemory<'a, 'b, 'run> {
     retain_stage1: bool,
     inline_memory: bool,
     tlb: &'a mut PhysicalTlb<Stage1Registers, PermissionMode, Stage1MemoryType, A64_REGIME_SLOTS>,
-    code_writes: Option<Vec<FrameGpa>>,
-    code_write_failed: bool,
 }
 
 impl MeasuredMemory<'_, '_, '_> {
@@ -1000,6 +1074,7 @@ impl MeasuredMemory<'_, '_, '_> {
         cpu: &CpuState,
         allow_write: bool,
         monitor: &ExclusiveMonitor,
+        code_seen: Option<u64>,
     ) -> BlockMemory<'_> {
         if !self.inline_memory || !mmu::enabled(cpu) {
             return BlockMemory::empty();
@@ -1009,6 +1084,9 @@ impl MeasuredMemory<'_, '_, '_> {
         BlockMemory::new(
             Some(bank.read.view()),
             (allow_write && !monitor.is_open() && !monitor.whole_window).then(|| bank.write.view()),
+            code_seen
+                .zip(self.inner.code_epoch_place())
+                .map(|(count, place)| CodeSeen { place, count }),
         )
     }
 
@@ -1018,14 +1096,14 @@ impl MeasuredMemory<'_, '_, '_> {
         va: GuestVa,
         access: LeafAccess,
         class: AccessClass,
-    ) -> Result<(Gpa, Stage1MemoryType, u8), Stage1Error> {
+    ) -> Result<(Gpa, Stage1MemoryType, u8, bool), Stage1Error> {
         let mode = PermissionMode::for_access(cpu, access, class);
-        let (pa, mem_type, leaf_shift) = if self.retain_stage1 {
-            if let Some((pa, mem_type, shift)) =
+        let (pa, mem_type, leaf_shift, global) = if self.retain_stage1 {
+            if let Some(found) =
                 self.tlb
                     .probe_with_leaf(Stage1Registers::for_cpu(cpu), va, access, mode)
             {
-                (pa, mem_type, shift)
+                found
             } else {
                 let leaf = mmu::walk(cpu, self, va.raw(), access, class)?;
                 let pa = Gpa(leaf.output().raw());
@@ -1034,7 +1112,7 @@ impl MeasuredMemory<'_, '_, '_> {
                 let _ =
                     self.tlb
                         .fill_with_leaf(va, access, mode, pa, mem_type, shift, leaf.global());
-                (pa, mem_type, shift)
+                (pa, mem_type, shift, leaf.global())
             }
         } else {
             let leaf = mmu::walk(cpu, self, va.raw(), access, class)?;
@@ -1042,6 +1120,7 @@ impl MeasuredMemory<'_, '_, '_> {
                 Gpa(leaf.output().raw()),
                 Stage1MemoryType::from_mair(cpu.el1.mair.0, leaf.attr_index()),
                 mmu::leaf_shift(leaf.level()),
+                leaf.global(),
             )
         };
         // Normal-only invariant: Device pages (`MAIR` `attr & 0xf0 == 0`) NEVER
@@ -1069,7 +1148,7 @@ impl MeasuredMemory<'_, '_, '_> {
                 LeafAccess::Execute => {}
             }
         }
-        Ok((pa, mem_type, leaf_shift))
+        Ok((pa, mem_type, leaf_shift, global))
     }
 
     fn translate_stage1_with_leaf(
@@ -1078,27 +1157,9 @@ impl MeasuredMemory<'_, '_, '_> {
         va: GuestVa,
         access: LeafAccess,
         class: AccessClass,
-    ) -> Result<(Gpa, u8), Stage1Error> {
+    ) -> Result<(Gpa, u8, bool), Stage1Error> {
         self.translate_stage1_with_leaf_and_type(cpu, va, access, class)
-            .map(|(pa, _, shift)| (pa, shift))
-    }
-
-    fn record_code_write_range(&mut self, address: VirtualAddress, len: usize) {
-        if let Some(frames) = &mut self.code_writes
-            && len > 0
-            && let Some(last) = address.0.checked_add(len as u64 - 1)
-        {
-            // Only tracked pages can have links. Notify after the owner has
-            // handled the write and while no emitted code is running.
-            let first = address.0 & !(CODE_PAGE_BYTES - 1);
-            let last = last & !(CODE_PAGE_BYTES - 1);
-            frames.extend(
-                (first..=last)
-                    .step_by(CODE_PAGE_BYTES as usize)
-                    .map(FrameGpa::new)
-                    .filter(|frame| self.inner.code_generation(*frame).is_some()),
-            );
-        }
+            .map(|(pa, _, shift, global)| (pa, shift, global))
     }
 }
 
@@ -1112,10 +1173,7 @@ impl GuestMemory for MeasuredMemory<'_, '_, '_> {
     }
 
     fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
-        self.record_code_write_range(address, bytes.len());
-        let result = self.inner.write(address, bytes);
-        self.code_write_failed |= result.is_err();
-        result
+        self.inner.write(address, bytes)
     }
 
     fn atomic_load(
@@ -1134,10 +1192,7 @@ impl GuestMemory for MeasuredMemory<'_, '_, '_> {
         value: u64,
         ordering: AtomicOrdering,
     ) -> Result<(), MemoryFault> {
-        self.record_code_write_range(address, width.bytes());
-        let result = self.inner.atomic_store(address, width, value, ordering);
-        self.code_write_failed |= result.is_err();
-        result
+        self.inner.atomic_store(address, width, value, ordering)
     }
 
     fn atomic_compare_exchange_value(
@@ -1149,12 +1204,8 @@ impl GuestMemory for MeasuredMemory<'_, '_, '_> {
         success: AtomicOrdering,
         failure: AtomicOrdering,
     ) -> Result<u64, MemoryFault> {
-        self.record_code_write_range(address, width.bytes());
-        let result = self
-            .inner
-            .atomic_compare_exchange_value(address, width, expected, desired, success, failure);
-        self.code_write_failed |= result.is_err();
-        result
+        self.inner
+            .atomic_compare_exchange_value(address, width, expected, desired, success, failure)
     }
 
     fn atomic_rmw(
@@ -1165,10 +1216,7 @@ impl GuestMemory for MeasuredMemory<'_, '_, '_> {
         operand: u64,
         ordering: AtomicOrdering,
     ) -> Result<u64, MemoryFault> {
-        self.record_code_write_range(address, width.bytes());
-        let result = self.inner.atomic_rmw(address, width, op, operand, ordering);
-        self.code_write_failed |= result.is_err();
-        result
+        self.inner.atomic_rmw(address, width, op, operand, ordering)
     }
 
     fn exclusive_load(
@@ -1187,10 +1235,7 @@ impl GuestMemory for MeasuredMemory<'_, '_, '_> {
         value: ExclusiveValue,
         ordering: AtomicOrdering,
     ) -> Result<bool, MemoryFault> {
-        self.record_code_write_range(address, shape.bytes());
-        let result = self.inner.exclusive_store(address, shape, value, ordering);
-        self.code_write_failed |= result.is_err();
-        result
+        self.inner.exclusive_store(address, shape, value, ordering)
     }
 
     fn code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
@@ -1198,9 +1243,7 @@ impl GuestMemory for MeasuredMemory<'_, '_, '_> {
     }
 
     fn invalidate_code_frame(&mut self, frame: FrameGpa) -> Result<bool, MemoryFault> {
-        let result = self.inner.invalidate_code_frame(frame);
-        self.code_write_failed |= result.is_err();
-        result
+        self.inner.invalidate_code_frame(frame)
     }
 
     fn translate_stage1_with_type(
@@ -1211,7 +1254,7 @@ impl GuestMemory for MeasuredMemory<'_, '_, '_> {
         class: AccessClass,
     ) -> Result<(Gpa, Stage1MemoryType), Stage1Error> {
         self.translate_stage1_with_leaf_and_type(cpu, va, access, class)
-            .map(|(pa, mem_type, _)| (pa, mem_type))
+            .map(|(pa, mem_type, _, _)| (pa, mem_type))
     }
 
     fn record_stage1_walk(&mut self) {
@@ -1298,11 +1341,30 @@ pub fn run<'ram, X: ExecuteBlock>(
     if can_persist {
         let expected_epoch = persist_domain.map(|d| (d, entry_tlb_gen));
         if state.tlb_epoch != expected_epoch {
-            state.tlb.invalidate();
-            for bank in inline_banks.iter_mut().flatten() {
-                bank.flush();
+            // Nothing is lent to translated code yet, so there is nothing to take back.
+            let seen = state
+                .tlb_epoch
+                .filter(|&(domain, _)| Some(domain) == persist_domain)
+                .map(|(_, seen)| seen);
+            let missed = seen.and_then(|seen| memory.flushes_since(seen));
+            for flush in missed.unwrap_or_else(|| alloc::vec![Flush::All]) {
+                drop_translations(
+                    flush,
+                    &mut state.tlb,
+                    &mut Linked {
+                        executor: &mut *executor,
+                        chain_state: &mut state.chain_state,
+                        own_code: &mut state.own_code,
+                        chaining,
+                    },
+                    &mut work,
+                );
             }
-            inline_pool.reset();
+            if let Some(seen) = seen {
+                for count in seen..entry_tlb_gen {
+                    let _ = (state.chain_state).advance_tlb_generation_checked(count, count + 1);
+                }
+            }
             state.tlb_epoch = expected_epoch;
         }
     } else {
@@ -1328,12 +1390,11 @@ pub fn run<'ram, X: ExecuteBlock>(
         retain_stage1,
         inline_memory,
         tlb: &mut state.tlb,
-        code_writes: chaining.then(Vec::new),
-        code_write_failed: false,
     };
     let memory = &mut measured;
     let cache = &mut state.blocks;
     let chain_state = &mut state.chain_state;
+    let own_code = &mut state.own_code;
     let tlb_epoch = &mut state.tlb_epoch;
 
     let stop = loop {
@@ -1342,6 +1403,10 @@ pub fn run<'ram, X: ExecuteBlock>(
         }
         if memory.inner.must_go_out() {
             break Stop::GoOut;
+        }
+        if cpu.spins >= PATIENCE && !wrong!(SpinsForEver) {
+            cpu.spins = 0;
+            break Stop::GiveWay;
         }
         // An SGI to another PE is owed to it now (12.2.21), not when this
         // launch ends: the next block waits until the provider routes it.
@@ -1353,6 +1418,10 @@ pub fn run<'ram, X: ExecuteBlock>(
         }
         if control.take(RunControl::RESCHEDULE) {
             break Stop::Reschedule;
+        }
+        // The timer may have come due since the guest last looked at the clock.
+        if !cpu.pstate.daif.irq_masked() && cpu.virtual_timer_deadline().is_some() {
+            cpu.sample_counter();
         }
         // D1.13.4: an unmasked IRQ is taken at the next instruction
         // boundary, from the provider's line or the GIC CPU interface.
@@ -1370,7 +1439,7 @@ pub fn run<'ram, X: ExecuteBlock>(
         // D5.8: an instruction abort on the block's first word is taken at
         // that PC; later words that fault end the block before them, and
         // fault as the first word of the next block.
-        let (pa, fetch_leaf_shift) = match fetch_address_with_leaf(cpu, memory, cpu.pc) {
+        let (pa, fetch_leaf_shift, global) = match fetch_address_with_leaf(cpu, memory, cpu.pc) {
             Ok(found) => found,
             Err(Stage1Error::Abort(fault)) => match mmu::fault_exception(fault) {
                 Some(exception) => {
@@ -1382,13 +1451,17 @@ pub fn run<'ram, X: ExecuteBlock>(
                 }
                 None => break Stop::Fetch(VirtualAddress(cpu.pc.0)),
             },
-            Err(_) => break Stop::Fetch(VirtualAddress(cpu.pc.0)),
+            Err(refused) => break Stop::Tables(refused),
         };
-        let key = BlockKey::for_cpu(cpu);
+        let frame = FrameGpa::new(pa.0 & !(CODE_PAGE_BYTES - 1));
+        let key = BlockKey::for_cpu(cpu, frame);
         let mut active_handle = None;
+        // Before the look for the block. A later count could hide that the block is out of date.
+        let mut code_seen = None;
         if chaining {
             let (domain, enabled, cur_code_epoch, cur_tlb_gen) = if can_persist {
                 let cur_code_epoch = memory.inner.code_epoch();
+                code_seen = Some(cur_code_epoch);
                 let cur_tlb_gen = memory.inner.tlb_generation();
                 (
                     (persist_domain, inline_memory),
@@ -1402,7 +1475,7 @@ pub fn run<'ram, X: ExecuteBlock>(
             let was_empty = chain_state.occupied_count() == 0;
             let generation = A64ChainGeneration {
                 domain,
-                regime: key.registers,
+                regime: Stage1Registers::for_cpu(cpu),
                 code_epoch: cur_code_epoch,
                 tlb_generation: cur_tlb_gen,
                 limits,
@@ -1436,19 +1509,13 @@ pub fn run<'ram, X: ExecuteBlock>(
                 }
             }
         }
-        let frame = FrameGpa::new(pa.0 & !(CODE_PAGE_BYTES - 1));
-        let code = if retain_blocks {
-            memory
-                .code_generation(frame)
-                .map(|generation| CodeIdentity { frame, generation })
-        } else {
-            None
-        };
+        let identified = |generation| CodeIdentity { frame, generation };
+        let known = memory.inner.known_code_generation(frame).map(identified);
         let uncached;
         let key_hash = block_cache_l1_hash(cpu.pc.0, u64::from(key.el1));
         let cached = cache.get_hashed(&key, key_hash);
         let (resident, (block, executable)) = if let Some(resident) =
-            cached.filter(|r| Some(r.identity) == code)
+            cached.filter(|r| Some(r.identity) == known)
         {
             (Some(resident), resident.prepared())
         } else {
@@ -1458,6 +1525,11 @@ pub fn run<'ram, X: ExecuteBlock>(
                 }
                 executor.forget(stale);
             }
+            let code = if retain_blocks {
+                memory.code_generation(frame).map(identified)
+            } else {
+                None
+            };
             let Ok(first) = read_word(memory, pa) else {
                 break Stop::Fetch(VirtualAddress(cpu.pc.0));
             };
@@ -1498,9 +1570,7 @@ pub fn run<'ram, X: ExecuteBlock>(
             if wrong!(LateVersion) {
                 carrick_soft::linger();
             }
-            let after = memory
-                .code_generation(frame)
-                .map(|generation| CodeIdentity { frame, generation });
+            let after = memory.code_generation(frame).map(identified);
             work.moved_under_a_block += u64::from(after != code);
             let tag = if wrong!(LateVersion) { after } else { code };
             let identity = tag.filter(|_| fetched_whole_block);
@@ -1531,15 +1601,22 @@ pub fn run<'ram, X: ExecuteBlock>(
                 (None, (&uncached.0, &uncached.1))
             }
         };
+        let fetch_leaf_shift = if wrong!(LargeCodeIsSmall) {
+            12
+        } else {
+            fetch_leaf_shift
+        };
         if chaining
             && let Some(handle) = active_handle
             && let Some(resident) = resident
             && chain_state
                 .record_exec_page(handle, GuestVa::new(cpu.pc.0), fetch_leaf_shift)
                 .is_ok()
-            && executor.link_block(resident)
         {
-            work.chain.record_link_written();
+            own_code[handle.slot_index()] |= key.el1 && !global && !wrong!(SpacesOwnNoCode);
+            if executor.link_block(resident) {
+                work.chain.record_link_written();
+            }
         }
         work.dispatches += 1;
         // Every successor inherits these loans. The memory owner refuses
@@ -1551,7 +1628,9 @@ pub fn run<'ram, X: ExecuteBlock>(
         let mut launch_quantum_bound = false;
         let inline_ram =
             if block.inline_memory || (chain_exit && inline_memory && mmu::enabled(cpu)) {
-                memory.inline_ram(cpu, resident.is_some(), monitor)
+                // Changes to a page that has no version aren't counted.
+                let code_seen = code_seen.filter(|_| resident.is_some());
+                memory.inline_ram(cpu, resident.is_some(), monitor, code_seen)
             } else {
                 BlockMemory::default()
             };
@@ -1692,27 +1771,6 @@ pub fn run<'ram, X: ExecuteBlock>(
                         }
                     }
                 }
-                if let Some(frames) = &mut memory.code_writes {
-                    let mut unlinked = false;
-                    for frame in frames.drain(..) {
-                        if executor.unlink(Some(frame)) {
-                            work.chain.record_link_drop(Some(LinkDropCause::Code));
-                            unlinked = true;
-                        }
-                    }
-                    if core::mem::take(&mut memory.code_write_failed) && executor.unlink(None) {
-                        work.chain.record_link_drop(Some(LinkDropCause::Code));
-                        let _ = chain_state.invalidate_all();
-                        unlinked = false;
-                    }
-                    // This CPU has only stored. If the count went up meanwhile, another CPU has new code somewhere, and
-                    // the next block has to find that out.
-                    if unlinked && wrong!(OthersCodeCountsAsOwn) {
-                        let new_code_epoch = memory.inner.code_epoch();
-                        let _ =
-                            chain_state.advance_code_epoch_checked(prev_code_epoch, new_code_epoch);
-                    }
-                }
                 match outcome {
                     Outcome::Continue => {
                         work.retired_instructions += 1;
@@ -1746,97 +1804,29 @@ pub fn run<'ram, X: ExecuteBlock>(
                             }
                             Event::Tlbi(notice) => {
                                 work.tlb_invalidations += 1;
-                                match classify_tlbi(notice, cpu.el1.tcr.0) {
-                                    TlbiScope::VaAsid {
-                                        va,
-                                        asid,
-                                        broadcast,
-                                    } => {
-                                        let _ = memory
-                                            .tlb
-                                            .evict_va(va, VaMatch::Low56, |r| r.asid() == asid);
-                                        memory.evict_inline_va(va);
-                                        if chaining {
-                                            // Invalidate EVERY pooled regime whose executable
-                                            // tracker covers `va` (covering both ASID-local and
-                                            // global `nG=0` code pages; 0 drops on data pages).
-                                            let mask = chain_state.invalidate_va(va, |_| true);
-                                            if unlink_executor_slots(executor, mask) {
-                                                work.chain
-                                                    .record_link_drop(Some(LinkDropCause::Tlb));
-                                            }
-                                        }
-                                        if broadcast {
-                                            record_broadcast_tlbi(
-                                                memory,
-                                                executor,
-                                                chain_state,
-                                                tlb_epoch,
-                                                persist_domain,
-                                                chaining,
-                                                &mut work,
-                                            );
-                                        }
-                                    }
-                                    TlbiScope::VaAllAsid { va, broadcast } => {
-                                        let _ = memory.tlb.evict_va(va, VaMatch::Low56, |_| true);
-                                        memory.evict_inline_va(va);
-                                        if chaining {
-                                            let mask = chain_state.invalidate_va(va, |_| true);
-                                            if unlink_executor_slots(executor, mask) {
-                                                work.chain
-                                                    .record_link_drop(Some(LinkDropCause::Tlb));
-                                            }
-                                        }
-                                        if broadcast {
-                                            record_broadcast_tlbi(
-                                                memory,
-                                                executor,
-                                                chain_state,
-                                                tlb_epoch,
-                                                persist_domain,
-                                                chaining,
-                                                &mut work,
-                                            );
-                                        }
-                                    }
-                                    TlbiScope::Asid { asid, broadcast } => {
-                                        let _ =
-                                            memory.tlb.evict_non_global_where(|r| r.asid() == asid);
-                                        memory.flush_inline_asid(asid);
-                                        if chaining {
-                                            let mask =
-                                                chain_state.invalidate_where(|r| r.asid() == asid);
-                                            if unlink_executor_slots(executor, mask) {
-                                                work.chain
-                                                    .record_link_drop(Some(LinkDropCause::Tlb));
-                                            }
-                                        }
-                                        if broadcast {
-                                            record_broadcast_tlbi(
-                                                memory,
-                                                executor,
-                                                chain_state,
-                                                tlb_epoch,
-                                                persist_domain,
-                                                chaining,
-                                                &mut work,
-                                            );
-                                        }
-                                    }
-                                    TlbiScope::Global => {
-                                        memory.inner.record_tlbi();
-                                        let new_tlb_gen = memory.inner.tlb_generation();
-                                        let _ = chain_state.invalidate_all();
-                                        if chaining && executor.unlink(None) {
-                                            work.chain.record_link_drop(Some(LinkDropCause::Tlb));
-                                        }
-                                        memory.tlb.invalidate();
-                                        memory.flush_inline();
-                                        *tlb_epoch = persist_domain.and_then(|d| {
-                                            (new_tlb_gen != 0).then_some((d, new_tlb_gen))
-                                        });
-                                    }
+                                let (flush, everywhere) = classify_tlbi(notice, cpu.el1.tcr.0);
+                                let mut linked = Linked {
+                                    executor: &mut *executor,
+                                    chain_state: &mut *chain_state,
+                                    own_code: &mut *own_code,
+                                    chaining,
+                                };
+                                drop_translations(flush, memory.tlb, &mut linked, &mut work);
+                                match flush {
+                                    Flush::Page { va, .. } => memory.evict_inline_va(va),
+                                    Flush::Space(_) if wrong!(SpaceFlushLeavesLoans) => {}
+                                    Flush::Space(asid) => memory.flush_inline_asid(asid),
+                                    Flush::All => memory.flush_inline(),
+                                }
+                                if everywhere {
+                                    record_broadcast_tlbi(
+                                        flush,
+                                        memory,
+                                        &mut linked,
+                                        tlb_epoch,
+                                        persist_domain,
+                                        &mut work,
+                                    );
                                 }
                             }
                             _ => {}
@@ -1866,7 +1856,6 @@ pub fn run<'ram, X: ExecuteBlock>(
     work.stage1_walks = measured.walks;
     let end_tlb_gen = measured.inner.tlb_generation();
     let end_code_epoch = measured.inner.code_epoch();
-    drop(measured);
 
     let end_persist = retain_stage1
         && persist_domain.is_some()
@@ -1916,10 +1905,7 @@ mod tests {
     use alloc::sync::Arc;
     use carrick_soft::block_cache::CodeBytes;
     use carrick_soft::budget::TranslationBudget;
-    use core::num::NonZeroUsize;
     use std::collections::BTreeMap;
-
-    const TWO: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
     struct GuestSemantics;
 
@@ -2058,6 +2044,7 @@ mod tests {
         fn read(&mut self, a: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
             for (i, b) in bytes.iter_mut().enumerate() {
                 *b = *self.0.get(&(a.0 + i as u64)).ok_or(MemoryFault {
+                    access: LeafAccess::Read,
                     address: VirtualAddress(a.0 + i as u64),
                 })?;
             }
@@ -2149,6 +2136,7 @@ mod tests {
                 code_flushes: 0,
                 tlb_invalidations: 0,
                 quantum_exits: 0,
+                gave_way: 0,
                 chain: ChainWorkCounters::default(),
             }
         );
@@ -2414,21 +2402,6 @@ mod tests {
     }
 
     #[test]
-    fn isb_retires_and_starts_a_new_dispatch_at_the_next_word() {
-        let mut m = Flat::default();
-        m.code(ENTRY, &[0xd503_3fdf, 0xd400_0002]); // isb; hvc #0
-        let r = go(&mut el1(), &mut m, &mut GuestSemantics, 2);
-        assert_eq!((r.blocks, r.pc), (2, ProgramCounter(ENTRY + 8)));
-        assert!(matches!(
-            r.stop,
-            Stop::Event {
-                event: Event::ProviderExit(_),
-                ..
-            }
-        ));
-    }
-
-    #[test]
     fn tlbi_is_absorbed_and_execution_continues() {
         let mut m = Flat::default();
         // tlbi vmalle1 ; hvc #0
@@ -2618,8 +2591,6 @@ mod tests {
             retain_stage1: true,
             inline_memory: true,
             tlb: &mut tlb,
-            code_writes: None,
-            code_write_failed: false,
         };
         let (slot0, _) = mm.sync_inline_regime(&cpu);
         mm.inline_banks[slot0][1]
@@ -2633,7 +2604,7 @@ mod tests {
 
         let mut monitor = ExclusiveMonitor::default();
         // Closed monitor + code-tracked block: both planes lent.
-        let bm = mm.inline_ram(&cpu, true, &monitor);
+        let bm = mm.inline_ram(&cpu, true, &monitor, None);
         assert!(bm.read_tlb().is_some());
         assert!(bm.write_tlb().is_some());
         assert!(
@@ -2665,12 +2636,12 @@ mod tests {
             Outcome::Continue
         );
         assert!(monitor.is_open());
-        let bm_open = mm.inline_ram(&cpu, true, &monitor);
+        let bm_open = mm.inline_ram(&cpu, true, &monitor, None);
         assert!(bm_open.read_tlb().is_some());
         assert!(bm_open.write_tlb().is_none());
         monitor.clear();
         // Negative witness 2: uncached block (`allow_write == false`) suppresses write plane.
-        let bm_uncached = mm.inline_ram(&cpu, false, &monitor);
+        let bm_uncached = mm.inline_ram(&cpu, false, &monitor, None);
         assert!(bm_uncached.read_tlb().is_some());
         assert!(bm_uncached.write_tlb().is_none());
         let _ = (&data_va, &mut data_buf);
@@ -2773,8 +2744,6 @@ mod tests {
             retain_stage1: true,
             inline_memory: true,
             tlb: &mut tlb,
-            code_writes: None,
-            code_write_failed: false,
         };
 
         let mut cpu = el1();
@@ -2784,7 +2753,7 @@ mod tests {
 
         let assert_el1_both_flushed =
             |mm: &mut MeasuredMemory<'_, '_, '_>, cpu: &CpuState, label: &str| {
-                let bm = mm.inline_ram(cpu, true, &monitor);
+                let bm = mm.inline_ram(cpu, true, &monitor, None);
                 assert_eq!(
                     bm.read_tlb().unwrap().entry(SoftTlb::index_for(ro_va)),
                     SoftTlbEntry::INVALID,
@@ -2831,7 +2800,7 @@ mod tests {
         );
         cpu.pstate.el = ExceptionLevel::El0;
         {
-            let bm_el0 = mm.inline_ram(&cpu, true, &monitor);
+            let bm_el0 = mm.inline_ram(&cpu, true, &monitor, None);
             assert_eq!(
                 bm_el0.read_tlb().unwrap().entry(SoftTlb::index_for(ro_va)),
                 SoftTlbEntry::INVALID,
@@ -2845,7 +2814,7 @@ mod tests {
         }
         cpu.pstate.el = ExceptionLevel::El1;
         {
-            let bm_el1 = mm.inline_ram(&cpu, true, &monitor);
+            let bm_el1 = mm.inline_ram(&cpu, true, &monitor, None);
             assert!(
                 bm_el1
                     .read_tlb()
@@ -2874,7 +2843,7 @@ mod tests {
         );
         cpu.named.ttbr0 = crate::state::SystemValue(0x1000);
         {
-            let bm_back = mm.inline_ram(&cpu, true, &monitor);
+            let bm_back = mm.inline_ram(&cpu, true, &monitor, None);
             assert!(
                 bm_back
                     .read_tlb()
@@ -3399,11 +3368,43 @@ mod tests {
         }
     }
 
+    fn shared(base: u64) -> Shared {
+        let ram = carrick_machine::GuestRam::new(Gpa(base), 2 << 20).unwrap();
+        let images = carrick_machine::Images::after(base + (2 << 20), 1 << 36).unwrap();
+        let two = carrick_machine::CpuCount::new(2).unwrap();
+        Shared::new(Arc::new(ram), images, two, TranslationBudget::DEFAULT).unwrap()
+    }
+
+    /// Nothing stops the host while a CPU has stopped the others. What it stores between the two halves must stay.
+    #[test]
+    fn a_host_write_breaks_an_exclusive_window() {
+        const AT: u64 = 4 << 30;
+        let shared = shared(AT);
+        let shape = ExclusiveShape::Scalar(AtomicWidth::U64);
+        let order = AtomicOrdering::Relaxed;
+        for host_writes in [false, true] {
+            let mut memory = Memory::new(&shared, 0);
+            memory.stop_others();
+            let at = VirtualAddress(AT);
+            let old = memory.exclusive_load(at, shape, order).unwrap();
+            let bytes = shared.ram().bytes(Gpa(AT), 8).unwrap();
+            if host_writes {
+                bytes.write(0, &7_u64).unwrap();
+                shared.ram().wrote(Gpa(AT), 8);
+            }
+            assert_ne!(old, ExclusiveValue::Scalar(7));
+            let new = ExclusiveValue::Scalar(5);
+            let stored = memory.exclusive_store(at, shape, new, order).unwrap();
+            memory.let_others_go();
+            assert_eq!(stored, !host_writes);
+            assert_eq!(bytes.read::<u64>(0).unwrap(), if stored { 5 } else { 7 });
+        }
+    }
+
     /// Whoever runs an `IC` takes one step of the count for its own. So each `IC` has to be one, wherever its page is.
     #[test]
     fn each_ic_counts() {
-        let ram = carrick_machine::GuestRam::new(Gpa(4 << 30), 2 << 20).unwrap();
-        let shared = Shared::new(&ram, TWO, TranslationBudget::DEFAULT).unwrap();
+        let shared = shared(4 << 30);
         let mut memory = Memory::new(&shared, 0);
         for frame in [4 << 30, 1 << 30].map(FrameGpa::new) {
             let before = memory.code_epoch();
@@ -3419,8 +3420,7 @@ mod tests {
         const BASE: u64 = 4 << 30;
         const CODE: u64 = BASE + 0x1000;
         for data in [BASE + 0x800, BASE + 0x2000] {
-            let ram = carrick_machine::GuestRam::new(Gpa(BASE), 2 << 20).unwrap();
-            let shared = Shared::new(&ram, TWO, TranslationBudget::DEFAULT).unwrap();
+            let shared = shared(BASE);
             let mut memory = PublishesMeanwhile {
                 own: Memory::new(&shared, 0),
                 other: Memory::new(&shared, 1),
@@ -3470,6 +3470,10 @@ mod tests {
             );
             assert!(called, "{report}");
             assert_eq!(xreg(&cpu, 5), 2, "it ran old code after an ISB");
+            let beside = memory
+                .own
+                .known_code_generation(FrameGpa::new(BASE + 0x2000));
+            assert_eq!(beside, None, "a store has made its page one with code");
         }
     }
 
@@ -3478,8 +3482,7 @@ mod tests {
     #[test]
     fn no_link_outlives_its_block() {
         const BASE: u64 = 4 << 30;
-        let ram = carrick_machine::GuestRam::new(Gpa(BASE), 2 << 20).unwrap();
-        let shared = Shared::new(&ram, TWO, TranslationBudget::DEFAULT).unwrap();
+        let shared = shared(BASE);
         let mut memory = Memory::new(&shared, 0);
         let budget = CpuBudget::new(CpuBudget::LEAST).unwrap();
         let places = budget.residency().blocks.get();
@@ -3524,8 +3527,7 @@ mod tests {
     #[test]
     fn a_block_runs_only_with_tables_of_its_size() {
         const BASE: u64 = 4 << 30;
-        let ram = carrick_machine::GuestRam::new(Gpa(BASE), 2 << 20).unwrap();
-        let shared = Shared::new(&ram, TWO, TranslationBudget::DEFAULT).unwrap();
+        let shared = shared(BASE);
         let mut memory = Memory::new(&shared, 0);
         // b .
         let jump = 0x1400_0000_u32.to_le_bytes();
@@ -3683,7 +3685,6 @@ mod tests {
     #[test]
     fn measured_memory_refuses_device_inline_loans_and_flushes_on_mair_change() {
         use carrick_soft::{InlineRamPage, InlineReadPage, InlineWritePage, SoftTlb, SoftTlbEntry};
-        use core::sync::atomic::{AtomicU64, Ordering};
 
         const PAGE: u64 = CODE_PAGE_BYTES;
         const TABLES: u64 = 0x10_0000;
@@ -3790,8 +3791,6 @@ mod tests {
                 retain_stage1: true,
                 inline_memory: true,
                 tlb: &mut tlb,
-                code_writes: None,
-                code_write_failed: false,
             };
 
             // 1. Normal page requests inline loans for Read and Write.
@@ -3874,7 +3873,7 @@ mod tests {
             // 3. MSR MAIR_EL1 Normal -> Device invalidates PhysicalTlb AND flushes SoftTlbPlane.
             cpu.el1.mair = crate::state::SystemValue(0x00_00);
             {
-                let bm = mm.inline_ram(&cpu, true, &monitor);
+                let bm = mm.inline_ram(&cpu, true, &monitor, None);
                 assert_eq!(
                     bm.read_tlb()
                         .unwrap()
@@ -3993,8 +3992,9 @@ mod tests {
         fn tlb_generation(&self) -> u64 {
             self.tlb_generation
         }
-        fn record_tlbi(&mut self) {
+        fn record_tlbi(&mut self, _: Flush) -> Recorded {
             self.tlb_generation += self.tlbi_step;
+            Recorded::Now
         }
         fn code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
             Some(CodeGeneration(
@@ -4429,6 +4429,12 @@ mod tests {
             report.work.stage1_walks <= 12,
             "#4038: pooled PhysicalTlb must walk only cold pages across 60 ASID switches (got {} walks)",
             report.work.stage1_walks
+        );
+        // Blocks begin at eight places of the first page, because each `MSR`, `ISB` and `B` ends one, and one in each work
+        // page. Both spaces run the first of them, from the same frame.
+        assert_eq!(
+            report.work.emitted_blocks, 10,
+            "it translated the same code twice"
         );
     }
 

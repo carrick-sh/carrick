@@ -114,6 +114,11 @@ carrick_wire::mistakes! {
         says "grandchildren that process 1 inherited"];
     /// A case lacks nothing any more, and still stands on the list of those that nobody compares.
     AFinishedOneStaysListed => ["carrick-ladder no_unwritten_case" says "have all that they ask for"];
+    /// A name on that list has no case. No test could ever take it off, so the slice would never close.
+    ANameWithoutACase => ["carrick-ladder programs::tests::whoever_is_unfinished_is_a_case" says "no case has these names"];
+    /// A case that lacks something in one form counts as unfinished in the other one too.
+    OnePlaceIsEverywhere => ["carrick-ladder programs::tests::a_case_may_lack_something_in_one_place"
+        says "assertion `left == right` failed"];
     /// One program hangs, and a later one does something else than on Linux. The first one doesn't hide the second.
     OneNeverEnds => ["carrick-ladder every_form_of_every_program::as_process_1"
         says "descriptors: OutputMismatch"] only_waits 2;

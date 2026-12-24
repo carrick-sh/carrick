@@ -4,16 +4,18 @@
 use carrick_ladder::{
     early::{self, SLICES},
     native::{Linux, RecordError, Taken, early_record_of, early_record_path},
-    programs::{TargetArch, slice_2},
+    programs::{ProgramKind, TargetArch, slice_2},
 };
 use std::{collections::BTreeSet, fs};
 
-/// We have every program that the page gives a slice, or say why not.
+/// We have every program of the old carrick that the page gives a slice, or say why not.
 #[test]
 fn the_lists_are_the_page() {
     for early in SLICES {
         let query = super::on_the_page(early.slice);
-        let cases = early.cases(TargetArch::Aarch64).map(|case| case.program);
+        let cases = early.cases(TargetArch::Aarch64);
+        let old = cases.filter(|case| matches!(case.spec().kind, ProgramKind::Std(_)));
+        let cases = old.map(|case| case.program);
         let not_ready = early.not_ready.iter().map(|&(name, _)| name);
         let ours: BTreeSet<&str> = cases.chain(not_ready).collect();
         assert_eq!(ours, query, "slice {}: ours, and the page's", early.slice);
@@ -114,13 +116,12 @@ fn both_cpus_say_the_same_early() {
 fn the_early_programs_are_built_from_their_source() {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        use carrick_ladder::programs::{self, ProgramKind, committed_bytes, source_path};
+        use carrick_ladder::programs::{self, committed_bytes, source_path};
         use std::process::Command;
 
         let dir = super::unique_temp_dir("early");
         let ours: Vec<_> = early::all().collect();
         super::side_by_side(&ours, |spec| {
-            assert!(matches!(spec.kind, ProgramKind::Std(_)), "{spec:?}");
             let source = source_path(spec);
             let mut fmt = Command::new("rustfmt");
             fmt.args(["--edition", "2024", "--check"]).arg(&source);
@@ -204,7 +205,7 @@ fn a_slice_whose_calls_are_here_isnt_early() {
 /// A program that is on no list is never run.
 #[test]
 fn every_source_is_on_a_list() {
-    use carrick_ladder::programs::{ProgramKind, programs_dir};
+    use carrick_ladder::programs::programs_dir;
     let ours = carrick_ladder::programs::all().chain(early::all());
     let ours: BTreeSet<String> = ours
         .filter(|spec| matches!(spec.kind, ProgramKind::Std(_)))

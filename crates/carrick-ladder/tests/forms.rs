@@ -5,6 +5,7 @@
 //! Once somebody writes what they lack, they are compared too. `UNFINISHED` in `src/programs.rs` names them.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 use carrick::{Machine, Running, System};
@@ -139,12 +140,12 @@ mod every_form_of_every_program {
         all_as_on_linux(Form::Child)
     }
 }
-/// The list of those that lack something is exactly right, in both forms. A program that had all that it asks for still has it, and
+/// The list of those that lack something is exactly right, for each form. A program that had all that it asks for still has it, and
 /// one that has it now leaves the list, or nobody would notice if it lost it again.
 #[test]
 fn no_unwritten_case() {
-    let listed: BTreeSet<_> = unfinished(host()).collect();
     for form in [Form::First, Form::Child] {
+        let listed: BTreeSet<_> = unfinished(host(), form).collect();
         let those = |which: fn(&Did) -> bool| -> BTreeSet<_> {
             let all = all_did(form).iter().filter(|(_, did)| which(did));
             all.map(|(name, _)| *name).collect()
@@ -152,7 +153,7 @@ fn no_unwritten_case() {
         let again = &those(|did| matches!(did, Did::Unwritten)) - &listed;
         assert!(
             again.is_empty(),
-            "{form:?}: unwritten calls again: {again:#?}"
+            "{form:?}: unwritten calls, and not on `UNFINISHED`: {again:#?}"
         );
         let finished = &those(|did| matches!(did, Did::TheSame)) & &listed;
         assert!(

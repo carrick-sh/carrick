@@ -7,6 +7,7 @@
 //!   pages the parent writes to while the child lives, how many the child writes to, how many it only reads, and how many the
 //!   parent writes to once the child has gone. Up to 8 each, and no page is among two of them.
 //! - `costs pipe ROUNDS`: a byte goes to a child through one pipe and comes back through another.
+//! - `costs yield ROUNDS`: a child and its parent live at once, and each gives way to the other.
 //!
 //! The parent waits for no more than its child's end, and the child for a byte. So nothing in a round depends on who is faster,
 //! but for one page: both write to their stack as soon as they go on after the fork, and one of them needs a copy.
@@ -46,6 +47,7 @@ const fn number(x86: u64, arm: u64) -> u64 {
 const READ: u64 = number(0, 63);
 const WRITE: u64 = number(1, 64);
 const CLOSE: u64 = number(3, 57);
+const SCHED_YIELD: u64 = number(24, 124);
 const CLONE: u64 = number(56, 220);
 const WAIT4: u64 = number(61, 260);
 const EXIT_GROUP: u64 = number(231, 94);
@@ -206,6 +208,31 @@ fn passes(rounds: u64) {
         exit(1)
     }
 }
+fn yields(rounds: u64) {
+    let there = pipe();
+    let it = fork();
+    if it == 0 {
+        if give(there[1]) != 1 {
+            exit(1)
+        }
+        gives_way(rounds);
+        exit(7)
+    }
+    close(there[1]);
+    // From here on both could go on at any time.
+    if take(there[0]) != 1 {
+        exit(1)
+    }
+    gives_way(rounds);
+    if end_of(it) != 7 << 8 {
+        exit(1)
+    }
+}
+fn gives_way(rounds: u64) {
+    for _ in 0..rounds {
+        must(call(SCHED_YIELD, []));
+    }
+}
 
 /// How many arguments it takes at most, with its own name.
 const ARGS: usize = 7;
@@ -230,6 +257,7 @@ extern "C" fn main(stack: *const u64) -> ! {
     match (what.to_bytes(), count) {
         (b"fork", ARGS) if pages.iter().all(|n| *n <= MOST) => forks(rounds, pages),
         (b"pipe", 3..) => passes(rounds),
+        (b"yield", 3..) => yields(rounds),
         _ => exit(2),
     }
     let words = b"every round went well\n";
