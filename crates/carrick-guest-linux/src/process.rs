@@ -6,6 +6,7 @@ use crate::{
     LinuxRegs, Place, PlaceInTheChild, PlaceOrNull, Undecided, arguments,
     family::{Got, Member, NoChild, Who},
     linux::{Early, LinuxThread},
+    memory,
 };
 use carrick_arch::Arch;
 use carrick_kernel::Cx;
@@ -104,6 +105,7 @@ where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     regs.answer(().into());
+    memory::can_be_promised_twice(cx)?;
     let member = &me.process.family.member;
     let child = member.expects(&mut cx.at)?;
     let roles = me.copy(&mut cx.at, child.member());

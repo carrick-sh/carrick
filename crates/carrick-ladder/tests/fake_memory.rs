@@ -9,7 +9,7 @@ mod shared_tests;
 #[path = "../kernel/space_tests.rs"]
 mod space_tests;
 
-use carrick_arch::{Access, Arch, KernelStack, PAGE, Pages, Trap, VaRange};
+use carrick_arch::{Access, Arch, KernelStack, PAGE, Trap, VaRange};
 use carrick_bare::{Meeting, Shared};
 use carrick_ladder::{
     alone::{alone, stops},
@@ -17,8 +17,8 @@ use carrick_ladder::{
     one_each::{OneEach, OwnSeat, Place, own_errands},
 };
 use carrick_mem::{
-    About, AccessError, Array, Bytes, Counted, Map, MapError, Mapped, Memory, NewMapping, NoFork,
-    NoMemory, Pool, Pooled, Promise, Ref, Sys, Vacant, Where,
+    About, AccessError, Array, Bytes, Counted, Map, MapError, Mapped, Mark, Memory, NewMapping,
+    NoFork, NoMemory, Pool, Pooled, Ref, Sys, Vacant,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::{Count, bytes_of};
@@ -1401,13 +1401,12 @@ fn a_reserved_page_is_nobodys() {
                 execute: true,
             };
             let new = NewMapping {
-                at: Where::Over(va(SOMEWHERE)),
-                pages: Pages(1),
                 rights: Some(rights),
-                promise: Promise::Wanted,
+                mark: Mark::default(),
                 what: Mapped::Reserved,
             };
-            let at = space.map(&mut cx.at, &cx.me, new).expect("room");
+            let at = va(SOMEWHERE);
+            space_tests::map_what(cx, &space, range(at, 1), new).expect("room");
             let (trap, _) = space_tests::run(at);
             let access = Access::Execute;
             assert_eq!(trap, Trap::PageFault { va: at, access });

@@ -1,5 +1,5 @@
 //! Linux programs on the fake CPU, where a test says who comes first, and when the memory runs out.
-use carrick_arch::Arch;
+use carrick_arch::{Arch, UserVa};
 use carrick_elf::SegmentFlags;
 use carrick_guest_linux::Linux;
 use carrick_kernel::{
@@ -136,6 +136,8 @@ fn program_with(far: &[u8], steps: &[Step], begins: u64) -> Vec<u8> {
 const READ: u64 = 0;
 const WRITE: u64 = 1;
 const CLOSE: u64 = 3;
+const MMAP: u64 = 9;
+const MPROTECT: u64 = 10;
 const RT_SIGACTION: u64 = 13;
 const RT_SIGPROCMASK: u64 = 14;
 const READV: u64 = 19;
@@ -317,6 +319,23 @@ impl Family {
     /// It moves so many bytes between the pipe and this place.
     fn moves(&mut self, call: u64, [fd, len]: [u32; 2], at: u64, answer: Answer) {
         self.asks([call, with_a_third(fd, len), at], answer)
+    }
+    /// New pages at this place, and with these flags beside the usual ones.
+    fn maps(&mut self, [at, len]: [u32; 2], may: u32, flags: u32, works: bool) {
+        const PRIVATE_FIXED_ANONYMOUS: u32 = 0x32;
+        let len = with_a_fourth(len, PRIVATE_FIXED_ANONYMOUS | flags);
+        let there = UserVa::new(at.into()).expect("a user address").into();
+        let answer = if works { there } else { Errno::ENOMEM.into() };
+        self.asks([MMAP, with_a_third(at, may), len], answer)
+    }
+    /// It has other rights there from now on.
+    fn allows(&mut self, [at, len]: [u32; 2], may: u32, works: bool) {
+        let answer = if works {
+            ().into()
+        } else {
+            Errno::ENOMEM.into()
+        };
+        self.asks([MPROTECT, with_a_third(at, may), len.into()], answer)
     }
     /// It waits, and has nobody to wait for.
     fn waits_for_nobody(&mut self) {
@@ -1576,5 +1595,59 @@ fn a_fork_without_memory_is_refused() {
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
         stop(host)
+    })
+}
+
+/// A mapping that can be written may be as long as all memory, and no longer. That goes for each by itself, and neighbours that
+/// are alike are one. It's looked at when somebody may write there for the first time, and once more for each child. Linux
+/// 6.12 has said the same to a program that asked for three quarters of its memory each time. That depends on the machine,
+/// so it's no record.
+#[test]
+fn a_promise_is_for_one_mapping() {
+    const NOTHING: u32 = 0;
+    const READ: u32 = 1;
+    const WRITE: u32 = 3;
+    const NORESERVE: u32 = 0x4000;
+    /// Less than all memory. Two are more.
+    const BIG: u32 = (RAM / 4 * 3) as u32;
+    const PLACE: u32 = 1 << 28;
+    /// How each child ends.
+    const CHILD: u32 = 7;
+    let (first, second) = ([PLACE, BIG], [PLACE + BIG, BIG]);
+    let both = [PLACE, 2 * BIG];
+    let mut all = Family::new();
+    // If a fork fails, the program itself comes here.
+    let child = all.here();
+    all.0.push(Step::Call([EXIT_GROUP, CHILD.into(), 0]));
+    let begins = all.here();
+    let has_no_child = |all: &mut Family| all.asks([CLONE, SIGCHLD, 0], Errno::ENOMEM.into());
+    let opens_each = |all: &mut Family| [first, second].map(|one| all.allows(one, WRITE, true));
+
+    all.maps(first, READ, 0, true);
+    all.maps(second, READ, 0, true);
+    all.allows(both, WRITE, false);
+    opens_each(&mut all);
+    has_no_child(&mut all);
+    // Nobody has written there, so the promise is forgotten.
+    all.allows(both, READ, true);
+    all.forks(child, 2);
+    all.waits_for_one_that(2, CHILD << 8);
+    all.allows(both, WRITE, false);
+    // One byte, and it stays.
+    opens_each(&mut all);
+    all.0.push(Step::Store((PLACE + BIG).into(), 1));
+    all.allows(both, NOTHING, true);
+    all.allows(both, WRITE, true);
+    has_no_child(&mut all);
+    // A new one, and one without a promise.
+    all.maps(both, WRITE, 0, false);
+    all.maps(both, WRITE, NORESERVE, true);
+    all.forks(child, 3);
+    all.waits_for_one_that(3, CHILD << 8);
+    all.allows(both, NOTHING, true);
+    all.allows(both, WRITE, true);
+    all.ends();
+    alone("a_promise_is_for_one_mapping", || {
+        does(all, begins, "how a program that asks for much memory ended")
     })
 }

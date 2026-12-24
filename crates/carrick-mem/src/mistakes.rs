@@ -77,19 +77,8 @@ carrick_wire::mistakes! {
         says "what the space says of"];
     /// A mapping goes in another's place. The old one is gone before there is memory for the new one.
     MapTakesOutFirst => ["carrick-ladder a_map_that_fails_changes_nothing" says "it did half of it"];
-    /// Whoever wants a place only if it's free gets it anyway, and what was there is gone.
-    IfFreeGoesOver => ["carrick-ladder rows::a_mapping_is_cut_anywhere" says "a place if it is free"];
-    /// A heap grows up to the next mapping, so a program that runs over its end changes something else.
-    TheHeapTouchesOthers => ["carrick-ladder rows::a_heap_that_meets_a_mapping" says "it touches the other one",
-        "carrick-ladder rows::the_heap_grows_and_shrinks" says "of a heap after step"];
-    /// A heap gives back pages that the program has taken out before, and its end goes down. On Linux it stays.
-    TheHeapGivesBackNothing => ["carrick-ladder rows::the_heap_grows_and_shrinks"
-        says "of a heap after step"];
     /// What was in a heap before it shrank is there again when it grows.
     HeapKeepsOldBytes => ["carrick-ladder rows::the_heap_grows_and_shrinks" says "of a heap after step"];
-    /// A heap ends inside a page now, and what it still has there is gone.
-    TheHeapsLastPageGoesToo => ["carrick-ladder rows::the_heap_grows_and_shrinks"
-        says "of a heap after step"];
     /// A block stays when its last mapping has gone, and so does its page table.
     BlocksStay => ["carrick-ladder rows::what_is_gone_costs_nothing" says "once it's gone"];
     /// A page table goes, and the ones above it stay though nothing is in them.
@@ -108,10 +97,12 @@ carrick_wire::mistakes! {
     NeighboursStayApart => ["carrick-ladder rows::a_heap_that_meets_a_mapping"
         says "a heap takes more for each page it grows by",
         "carrick-ladder rows::alike_neighbours_are_one" says "pieces for pages that are as they were"];
-    /// A child's heap has no beginning and no end.
-    AChildHasNoHeap => ["carrick-ladder rows::a_heap_that_meets_a_mapping" says "it has a heap"];
-    /// A program gets more memory at once than the machine has.
-    PromisesWhatNeverFits => ["carrick-ladder rows::a_heap_that_meets_a_mapping" says "pages more of"];
+    /// What a personality keeps with a space, such as where a heap begins and ends, isn't in its copy.
+    ACopyHasNoNotes => ["carrick-ladder rows::a_heap_that_meets_a_mapping"
+        says "a program's heap begins when the program is loaded"];
+    /// Nobody can say of a mapping whether a page of it has ever been touched.
+    ATouchLeavesNoTrace => ["carrick-ladder rows::alike_neighbours_are_one" says "one that is in use",
+        "carrick-ladder a_promise_is_for_one_mapping" says "how a program that asks for much memory ended"];
     /// A copy finds that a page is missing or shared, and takes that for the program's mistake.
     ACopyTriesOnce => ["carrick-ladder a_mapping_takes_anothers_place"
             says "there was always a page here",

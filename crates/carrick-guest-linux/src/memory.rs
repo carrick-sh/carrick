@@ -7,20 +7,209 @@ use crate::{
     CpuOf, LinuxRegs, arguments,
     linux::{Early, LinuxThread},
 };
-use carrick_arch::{Arch, PAGE, Pages, UserVa, VaRange};
+use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    Cpu, Errno, Fd, Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa, NewRights,
-    Stretch,
+    Cpu, Errno, Fd, Length, Limit, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa,
+    NewRights, PageSize, Stretch,
 };
-use carrick_mem::{MapError, Mapped, NewMapping, Promise, Sys, Where};
-use carrick_wire::{must, stop, wrong};
+use carrick_mem::{Allowed, MapError, Mapped, Mappings, Mark, NewMapping, Part, Space, Sys};
+use carrick_sync::{At, ChangeL, Current, Killed, MayWaitForever};
+use carrick_wire::{must, wrong};
 
 #[derive(Clone, Default)]
 pub(crate) struct OfProcess {}
 #[derive(Clone, Default)]
 pub(crate) struct OfThread {}
 
+/// What we keep with each mapping, as its [`Mark`]. So neighbours become one only if all of it is the same, as on Linux.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Kept {
+    pub promise: Promise,
+    /// The first stack. mprotect(2) takes `PROT_GROWSDOWN` for nothing else.
+    pub grows_down: bool,
+}
+/// Whether there has to be memory for all of a mapping at once: `overcommit_memory` 0 in proc_sys_vm(5). Linux looks at each
+/// mapping by itself, so together they may want more than there is, and then a program can find none at a touch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Promise {
+    /// Nobody could write there yet.
+    NotYet,
+    /// Somebody could, and there was enough for all of it. Whoever may write there again needn't ask.
+    Given,
+    /// `MAP_NORESERVE`: the program knows that it may find none.
+    Waived,
+}
+impl Kept {
+    const GROWS_DOWN: u8 = 4;
+    pub(crate) const fn mark(self) -> Mark {
+        let promise = match self.promise {
+            Promise::NotYet => 0,
+            Promise::Given => 1,
+            Promise::Waived => 2,
+        };
+        Mark(if self.grows_down {
+            promise | Kept::GROWS_DOWN
+        } else {
+            promise
+        })
+    }
+    fn of(part: &Part) -> Kept {
+        let Mark(bits) = part.mark;
+        let promise = match bits & !Kept::GROWS_DOWN {
+            1 => Promise::Given,
+            2 => Promise::Waived,
+            _ => Promise::NotYet,
+        };
+        Kept {
+            promise,
+            grows_down: bits != bits & !Kept::GROWS_DOWN,
+        }
+    }
+}
+impl From<Promise> for Kept {
+    fn from(promise: Promise) -> Kept {
+        Kept {
+            promise,
+            grows_down: false,
+        }
+    }
+}
+impl Promise {
+    /// For so many pages that somebody may write to from now on. `None` is ENOMEM.
+    pub(crate) fn opens<S: Sys>(self, pages: Pages) -> Option<Promise> {
+        match self {
+            Promise::NotYet if is_too_much::<S>(pages) => None,
+            Promise::NotYet => Some(Promise::Given),
+            Promise::Given | Promise::Waived => Some(self),
+        }
+    }
+    /// Nobody may write there from now on. If nobody ever has, Linux forgets that it was promised *(record)*.
+    fn closes(self, part: &Part) -> Promise {
+        match self {
+            Promise::Given if !part.is_touched && !wrong!(APromiseStays) => Promise::NotYet,
+            Promise::NotYet | Promise::Given | Promise::Waived => self,
+        }
+    }
+}
+/// More than all of the machine's memory.
+fn is_too_much<S: Sys>(pages: Pages) -> bool {
+    pages.0 > S::memory().frames.all().0 && !wrong!(PromisesWhatNeverFits)
+}
+/// A fork promises all of it once more, for each mapping by itself. Two of them may have become one since, and then that one can
+/// be too long. Linux says ENOMEM.
+///
+/// Another thread may change something between this and the fork. That does no harm: a child then has what this program had.
+pub(crate) fn can_be_promised_twice<S: Sys>(cx: &mut Cx<'_, S>) -> Result<(), Early> {
+    let me = &cx.me;
+    let too_long = |part: &Part| {
+        Kept::of(part).promise == Promise::Given && is_too_much::<S>(part.range.pages)
+    };
+    let refused = cx.space.change(&mut cx.at, me, |all, at| {
+        Ok::<_, Early>(all.find(at, me, too_long))
+    })?;
+    if refused.is_some() && !wrong!(AForkPromisesNothing) {
+        return Err(Errno::ENOMEM.into());
+    }
+    Ok(())
+}
+fn refused(why: MapError) -> Early {
+    match why {
+        MapError::NoMemory => Errno::ENOMEM.into(),
+        MapError::Refused => Errno::EINVAL.into(),
+        MapError::Killed(why) => why.into(),
+    }
+}
+
+/// What a program may do with its heap.
+const HEAP: Rights = Rights {
+    write: true,
+    execute: false,
+};
+/// The program's heap is here from now on, with nothing in it.
+///
+/// It's two numbers that the space keeps for us, where it begins and where it ends, and no mapping: a program may take a page
+/// out of its heap, or map something else there, and the end stays where it is.
+pub fn begin_heap<S: Sys, H: MayWaitForever>(
+    space: &Space<S>,
+    at: &mut At<'_, H>,
+    me: &Current<'_, S>,
+    start: UserVa,
+) -> Result<(), Killed> {
+    space.change(at, me, |all, _| {
+        *all.notes = Some([start, start]);
+        Ok(())
+    })
+}
+/// Moves the end of the heap, if that can be, and says where it is then. `None` only asks for that.
+///
+/// New pages are zeros and may be written. They need as many free places and one more, so that nobody runs from the heap into
+/// another mapping. Whatever is mapped behind a new end is gone, whoever mapped it. But if nothing is there, the end stays. So it
+/// is on Linux.
+pub fn move_heap<S: Sys, H: MayWaitForever>(
+    space: &Space<S>,
+    at: &mut At<'_, H>,
+    me: &Current<'_, S>,
+    to: Option<UserVa>,
+) -> Result<UserVa, Killed> {
+    space.change(at, me, |all, at| {
+        let [start, end] = must(
+            *all.notes,
+            "a program's heap begins when the program is loaded",
+        );
+        let Some(to) = to.filter(|to| *to >= start) else {
+            return Ok(end);
+        };
+        match fit_heap(all, at, me, end, to) {
+            Ok(()) => {
+                *all.notes = Some([start, to]);
+                Ok(to)
+            }
+            Err(MapError::Killed(why)) => Err(why),
+            Err(MapError::NoMemory | MapError::Refused) => Ok(end),
+        }
+    })
+}
+fn fit_heap<S: Sys>(
+    all: &mut Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    me: &Current<'_, S>,
+    end: UserVa,
+    to: UserVa,
+) -> Result<(), MapError> {
+    // The bytes that the heap still has in its last page stay.
+    let up = |va: UserVa| {
+        let page = PAGE as u64;
+        let up = va.get().next_multiple_of(page);
+        let loses = va < end && up > va.get() && wrong!(TheHeapsLastPageGoesToo);
+        UserVa::new(if loses { up.saturating_sub(page) } else { up }).ok_or(MapError::Refused)
+    };
+    let (old, new) = (up(end)?, up(to)?);
+    let range = VaRange::up_to(old.min(new), old.max(new).get());
+    if new > old {
+        let mut free = range;
+        if !wrong!(TheHeapTouchesOthers) {
+            free.pages.0 = free.pages.0.saturating_add(1)
+        }
+        if free.end() > UserVa::END || all.first_in(at, me, free).is_some() {
+            return Err(MapError::Refused);
+        }
+        let promise = Promise::NotYet.opens::<S>(range.pages);
+        let new = NewMapping {
+            rights: Some(HEAP),
+            mark: Kept::from(promise.ok_or(MapError::NoMemory)?).mark(),
+            what: Mapped::Private(None),
+        };
+        all.map(at, me, range, new)
+    } else if new < old {
+        if all.first_in(at, me, range).is_none() && !wrong!(TheHeapGivesBackNothing) {
+            return Err(MapError::Refused);
+        }
+        all.unmap(at, me, range)
+    } else {
+        Ok(())
+    }
+}
 arguments! {
     pub(crate) struct BrkArgs {
         end: Option<UserVa>,
@@ -32,11 +221,7 @@ pub(crate) fn brk<S: Sys>(
     _: &LinuxThread<S>,
     args: BrkArgs,
 ) -> Result<UserVa, Early> {
-    let end = cx.space.move_heap(&mut cx.at, &cx.me, args.end.read());
-    Ok(must(
-        end,
-        "a program's heap begins when the program is loaded",
-    ))
+    Ok(move_heap(&cx.space, &mut cx.at, &cx.me, args.end.read())?)
 }
 arguments! {
     pub(crate) struct MmapArgs<C: Cpu> {
@@ -50,9 +235,11 @@ arguments! {
 }
 /// mmap(2), for memory of the program's own. Files and shared memory come in slice 3.
 ///
-/// Linux's order: an offset inside a page (EINVAL), the descriptor (EBADF) unless the flags say that there is none, then the
-/// length (EINVAL if it's 0, ENOMEM if it's too long). A fixed place is ENOMEM if it reaches outside, EINVAL inside a page,
-/// and EPERM if it's too low. Then come neither private nor shared (EINVAL), and last whether there is room.
+/// Linux's order *(records of `maps` and `orders`)*: an offset inside a page (EINVAL), the descriptor (EBADF) unless the flags
+/// say that there is none, a large page of an unknown size (EINVAL), then the length (EINVAL if it's 0, ENOMEM if it's too long).
+/// A fixed place is ENOMEM if it reaches outside, EINVAL inside a page, and EPERM if it's too low. Then come whether the place is
+/// taken (EEXIST) or nothing is free (ENOMEM), too much that is locked (EPERM or EAGAIN), neither private nor shared (EINVAL),
+/// and last whether there is memory.
 pub(crate) fn mmap<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -66,70 +253,107 @@ where
     if !flags.is_anonymous() {
         me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
     }
+    let its_pages = match flags.page_size() {
+        PageSize::Ordinary => Pages(1),
+        PageSize::Large(pages) => pages,
+        PageSize::Unknown => return Err(Errno::EINVAL.into()),
+    };
     let len = args.len.read();
     if len.is_none() {
         return Err(Errno::EINVAL.into());
     }
     let pages = len.pages().ok_or(Errno::ENOMEM)?;
-    let at = args.at.read();
-    let at = match flags.place() {
-        MapPlace::Hint => near::<CpuOf<S>>(at, pages),
-        MapPlace::Fixed => Where::Over(fixed::<CpuOf<S>>(at, pages)?),
-        MapPlace::FixedIfFree => Where::IfFree(fixed::<CpuOf<S>>(at, pages)?),
+    let pages = Pages(pages.0.next_multiple_of(its_pages.0));
+    let place = flags.place();
+    let wanted = match place {
+        MapPlace::Hint => near::<CpuOf<S>>(args.at.read(), pages),
+        MapPlace::Fixed | MapPlace::FixedIfFree => {
+            Some(fixed::<CpuOf<S>>(args.at.read(), pages, its_pages)?)
+        }
     };
-    match flags.kind().ok_or(Errno::EINVAL)? {
-        MapKind::Private if flags.is_anonymous() && !flags.is_special() => {}
-        MapKind::Private | MapKind::Shared | MapKind::Droppable => return Err(Early::Unwritten),
-    }
-    if flags.is_from_the_pool() {
-        // Nobody has put any large page there. On Linux that is so too, until an administrator does it.
-        return Err(Errno::ENOMEM.into());
-    }
     let MapRights(rights) = args.rights.read();
-    let new = NewMapping {
-        at,
-        pages,
-        rights,
-        promise: if flags.is_unreserved() {
+    let most = me.process.start.locked_memory(&mut cx.at);
+    let who = &cx.me;
+    cx.space.change(&mut cx.at, who, |all, at| {
+        let range = match wanted {
+            Some(range) if place == MapPlace::Fixed => range,
+            Some(range) if all.first_in(at, who, range).is_none() => range,
+            Some(range) if place == MapPlace::FixedIfFree => {
+                if !wrong!(IfFreeGoesOver) {
+                    return Err(Errno::EEXIST.into());
+                }
+                range
+            }
+            Some(_) | None => all.gap(at, who, pages).ok_or(Errno::ENOMEM)?,
+        };
+        if flags.is_locked() {
+            may_lock(pages, most)?
+        }
+        match flags.kind().ok_or(Errno::EINVAL)? {
+            MapKind::Private if flags.is_anonymous() && !flags.is_special() => {}
+            MapKind::Private | MapKind::Shared | MapKind::Droppable => {
+                return Err(Early::Unwritten);
+            }
+        }
+        if its_pages != Pages(1) {
+            // The pool is empty. On Linux that is so too, until an administrator fills it. Without a promise it's a mapping
+            // all the same, and each touch is a SIGBUS.
+            return Err(if flags.is_unreserved() {
+                Early::Unwritten
+            } else {
+                Errno::ENOMEM.into()
+            });
+        }
+        let mut promise = if flags.is_unreserved() {
             Promise::Waived
         } else {
-            Promise::Wanted
-        },
-        what: Mapped::Private(None),
-    };
-    let got = cx.space.map(&mut cx.at, &cx.me, new);
-    got.map_err(|why| match why {
-        MapError::NoMemory | MapError::NoRoom => Errno::ENOMEM.into(),
-        MapError::Taken => Errno::EEXIST.into(),
-        MapError::Refused => stop("mmap has looked at the place"),
+            Promise::NotYet
+        };
+        if rights.is_some_and(|rights| rights.write) {
+            promise = promise.opens::<S>(pages).ok_or(Errno::ENOMEM)?
+        }
+        let new = NewMapping {
+            rights,
+            mark: Kept::from(promise).mark(),
+            what: Mapped::Private(None),
+        };
+        all.map(at, who, range, new).map_err(refused)?;
+        Ok(range.start)
     })
+}
+/// setrlimit(2), `RLIMIT_MEMLOCK`: how much a program without privileges may lock. Here each call is looked at by itself.
+fn may_lock(pages: Pages, most: Limit) -> Result<(), Errno> {
+    if most == Limit(0) {
+        return Err(Errno::EPERM);
+    }
+    if pages.bytes() > most.0 && !wrong!(LocksWithoutALimit) {
+        return Err(Errno::EAGAIN);
+    }
+    Ok(())
 }
 /// The page that it's in, and not below the lowest that a program may have. If that is outside or doesn't fit, it's as if
 /// there were no hint. Zero is none at all.
-fn near<C: Cpu>(hint: Option<UserVa>, pages: Pages) -> Where {
+fn near<C: Cpu>(hint: Option<UserVa>, pages: Pages) -> Option<VaRange> {
     const ITS_PAGE: u64 = !(PAGE as u64 - 1);
     let page = |at: UserVa| UserVa::new(at.get() & ITS_PAGE);
-    let hint = hint.and_then(page).filter(|at| at.get() > 0);
-    let start = hint.map(|at| at.max(C::LOWEST));
-    let fits = |start: &UserVa| ends_inside(*start, pages);
-    start.filter(fits).map_or(Where::Anywhere, Where::Near)
+    let hint = hint.and_then(page).filter(|at| at.get() > 0)?;
+    let start = hint.max(C::LOWEST);
+    Some(VaRange { start, pages }).filter(is_inside)
 }
-fn fixed<C: Cpu>(at: Option<UserVa>, pages: Pages) -> Result<UserVa, Errno> {
-    let start = at.filter(|start| ends_inside(*start, pages));
-    let start = start.ok_or(Errno::ENOMEM)?;
-    if !is_whole(start) {
+/// It has to begin where one of `its_pages` can.
+fn fixed<C: Cpu>(at: Option<UserVa>, pages: Pages, its_pages: Pages) -> Result<VaRange, Errno> {
+    let range = at.map(|start| VaRange { start, pages });
+    let range = range.filter(is_inside).ok_or(Errno::ENOMEM)?;
+    if !range.start.get().is_multiple_of(its_pages.bytes()) {
         return Err(Errno::EINVAL);
     }
-    if start < C::LOWEST && !wrong!(ANullPointerIsAPlace) {
+    if range.start < C::LOWEST && !wrong!(ANullPointerIsAPlace) {
         return Err(Errno::EPERM);
     }
-    Ok(start)
+    Ok(range)
 }
-fn ends_inside(start: UserVa, pages: Pages) -> bool {
-    VaRange { start, pages }.end() <= UserVa::END
-}
-fn is_whole(at: UserVa) -> bool {
-    at.get().is_multiple_of(PAGE as u64)
+fn is_inside(range: &VaRange) -> bool {
+    range.end() <= UserVa::END
 }
 arguments! {
     pub(crate) struct MunmapArgs<C: Cpu> {
@@ -153,10 +377,9 @@ where
     if len.is_none() || !at.is_whole_page() {
         return Err(Errno::EINVAL.into());
     }
-    let gone = cx.space.unmap(&mut cx.at, &cx.me, range);
-    gone.map_err(|why| match why {
-        MapError::NoMemory => Errno::ENOMEM.into(),
-        MapError::Refused | MapError::NoRoom | MapError::Taken => Errno::EINVAL.into(),
+    let me = &cx.me;
+    cx.space.change(&mut cx.at, me, |all, at| {
+        all.unmap(at, me, range).map_err(refused)
     })
 }
 arguments! {
@@ -186,19 +409,66 @@ where
         return Ok(());
     }
     let stretch = at.stretch(len);
-    let rights = match (stretch, rights) {
-        (Stretch::Wraps, _) => return Err(Errno::ENOMEM.into()),
-        (_, NewRights::These(rights)) => rights,
-        (_, NewRights::Unknown | NewRights::AsItGrows | NewRights::BothWays) => {
-            return Err(Errno::EINVAL.into());
-        }
-    };
+    if stretch == Stretch::Wraps {
+        return Err(Errno::ENOMEM.into());
+    }
+    if rights == NewRights::Unknown {
+        return Err(Errno::EINVAL.into());
+    }
     let (Stretch::Whole(range) | Stretch::CutOff(range)) = stretch else {
         return Err(Errno::ENOMEM.into());
     };
-    let done = cx.space.protect(&mut cx.at, &cx.me, range, rights);
-    if done.is_err() || matches!(stretch, Stretch::CutOff(_)) && !wrong!(TheEndIsNoHole) {
-        return Err(Errno::ENOMEM.into());
+    let me = &cx.me;
+    cx.space.change(&mut cx.at, me, |all, at| {
+        let (range, rights) = match rights {
+            NewRights::These(rights) => (range, rights),
+            NewRights::GrowsDown(rights) => (and_all_below(all, at, me, range)?, rights),
+            NewRights::GrowsUp => {
+                let first = all.first_in(at, me, range);
+                let there = first.is_some_and(|part| part.range.start == range.start);
+                return Err(if there { Errno::EINVAL } else { Errno::ENOMEM }.into());
+            }
+            NewRights::Unknown | NewRights::BothWays => return Err(Errno::EINVAL.into()),
+        };
+        let says = |part: &Part| {
+            let mut kept = Kept::of(part);
+            kept.promise = if rights.is_some_and(|rights| rights.write) {
+                kept.promise.opens::<S>(part.range.pages)?
+            } else {
+                kept.promise.closes(part)
+            };
+            Some(Allowed {
+                rights,
+                mark: kept.mark(),
+            })
+        };
+        match all.protect(at, me, range, says) {
+            Err(MapError::Killed(why)) => return Err(why.into()),
+            Err(MapError::NoMemory | MapError::Refused) => return Err(Errno::ENOMEM.into()),
+            Ok(()) => {}
+        }
+        if matches!(stretch, Stretch::CutOff(_)) && !wrong!(TheEndIsNoHole) {
+            return Err(Errno::ENOMEM.into());
+        }
+        Ok(())
+    })
+}
+/// `PROT_GROWSDOWN`: to the end of `range`, but from the beginning of the mapping that has its first page. Only the first stack
+/// takes that.
+fn and_all_below<S: Sys>(
+    all: &Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    me: &Current<'_, S>,
+    range: VaRange,
+) -> Result<VaRange, Errno> {
+    let first = all.first_in(at, me, range).ok_or(Errno::ENOMEM)?;
+    if !Kept::of(&first).grows_down {
+        return Err(Errno::EINVAL);
     }
-    Ok(())
+    if wrong!(OnlyTheseGrowDown) {
+        return Ok(range);
+    }
+    let its = |part: &Part| part.range.end() > first.range.start.get();
+    let whole = must(all.find(at, me, its), "it was there just now");
+    Ok(VaRange::up_to(whole.range.start, range.end()))
 }

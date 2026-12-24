@@ -1,9 +1,12 @@
 //! How a program gets into its space.
-use crate::LinuxRegs;
+use crate::{
+    LinuxRegs,
+    memory::{Kept, Promise, begin_heap},
+};
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_linux_abi::{BadProgram, FirstStack, Part, Payload, Program, Word};
 use carrick_mem::{
-    AccessError, MapError, Mapped, NewMapping, Promise, Space, Sys, Transfer, UserRange, Where,
+    AccessError, Allowed, MapError, Mapped, NewMapping, Space, Sys, Transfer, UserRange,
 };
 use carrick_sync::{At, Current, Top};
 use carrick_wire::{Racy, StartError, check, must, stop, wrong};
@@ -52,7 +55,7 @@ where
         put_part(space, at, me, &part)?;
     }
     let sp = put_stack(space, at, me, &program, what, random)?;
-    space.begin_heap(at, me, behind(&program));
+    begin_heap(space, at, me, behind(&program)).map_err(|_| StartError::Killed)?;
     let pc = program.entry;
     Ok(Start { pc, sp })
 }
@@ -76,12 +79,21 @@ fn put_part<S: Sys>(
 ) -> Result<(), StartError> {
     // Only we write to a part that the program can't write to, and only what is in its file.
     let writes = part.rights.is_some_and(|rights| rights.write) || wrong!(RefusesWhatIsOnlyRead);
-    let promise = if writes && !wrong!(StartsWhatNeverFits) {
-        Promise::Wanted
-    } else {
-        Promise::Waived
-    };
-    map(space, at, me, part.pages, promise)?;
+    let mut promise = Promise::NotYet;
+    if writes {
+        let fits = promise.opens::<S>(part.pages.pages);
+        promise = fits
+            .or(wrong!(StartsWhatNeverFits).then_some(Promise::Given))
+            .ok_or(StartError::NoMemory)?
+    }
+    map(
+        space,
+        at,
+        me,
+        part.pages,
+        Mapped::Private(None),
+        promise.into(),
+    )?;
     #[expect(
         clippy::disallowed_methods,
         reason = "where a part goes comes from the program's file, and from no call"
@@ -95,7 +107,7 @@ fn put_part<S: Sys>(
     if wrong!(NoRightsIsForgotten) {
         rights = rights.or(Some(WRITE));
     }
-    (space.protect(at, me, part.pages, rights)).map_err(no_map)
+    allow(space, at, me, part.pages, rights)
 }
 /// Returns the program's `sp`.
 ///
@@ -125,7 +137,12 @@ where
         must(range, "there is always room for a stack");
     }
     let range = range.ok_or(StartError::NoMemory)?;
-    map(space, at, me, range, Promise::Wanted)?;
+    let promise = Promise::NotYet.opens::<S>(range.pages);
+    let kept = Kept {
+        promise: promise.ok_or(StartError::NoMemory)?,
+        grows_down: true,
+    };
+    map(space, at, me, range, Mapped::Private(None), kept)?;
     if !wrong!(NoGuardBelow) {
         keep_free(space, at, me, range.start)?
     }
@@ -147,25 +164,43 @@ where
     if wrong!(StackAlwaysRuns) {
         rights.execute = true;
     }
-    (space.protect(at, me, range, Some(rights))).map_err(no_map)?;
+    allow(space, at, me, range, Some(rights))?;
     Ok(sp)
 }
-/// New pages that can be written.
+/// If it has pages, they can be written.
 fn map<S: Sys>(
     space: &Space<S>,
     at: &mut At<'_, Top>,
     me: &Current<'_, S>,
     range: VaRange,
-    promise: Promise,
+    what: Mapped<S>,
+    kept: Kept,
 ) -> Result<(), StartError> {
     let new = NewMapping {
-        at: Where::Over(range.start),
-        pages: range.pages,
         rights: Some(WRITE),
-        promise,
-        what: Mapped::Private(None),
+        mark: kept.mark(),
+        what,
     };
-    space.map(at, me, new).map(drop).map_err(no_map)
+    let done = space.change(at, me, |all, at| all.map(at, me, range, new));
+    done.map_err(no_map)
+}
+/// What the program may do there from now on.
+fn allow<S: Sys>(
+    space: &Space<S>,
+    at: &mut At<'_, Top>,
+    me: &Current<'_, S>,
+    range: VaRange,
+    rights: Option<Rights>,
+) -> Result<(), StartError> {
+    let done = space.change(at, me, |all, at| {
+        all.protect(at, me, range, |part| {
+            Some(Allowed {
+                rights,
+                mark: part.mark,
+            })
+        })
+    });
+    done.map_err(no_map)
 }
 /// [`GUARD`], below `end`. The program has nothing there: [`hole`] has looked.
 fn keep_free<S: Sys>(
@@ -176,14 +211,18 @@ fn keep_free<S: Sys>(
 ) -> Result<(), StartError> {
     let start = end.get().checked_sub((GUARD.0 * PAGE) as u64);
     let start = start.and_then(UserVa::new).ok_or(StartError::NoMemory)?;
-    let new = NewMapping {
-        at: Where::IfFree(start),
+    let range = VaRange {
+        start,
         pages: GUARD,
-        rights: None,
-        promise: Promise::Waived,
-        what: Mapped::Reserved,
     };
-    space.map(at, me, new).map(drop).map_err(no_map)
+    map(
+        space,
+        at,
+        me,
+        range,
+        Mapped::Reserved,
+        Promise::Waived.into(),
+    )
 }
 /// Bare: a part of the file or of the stack, which means something only to the program.
 fn put<S: Sys>(
@@ -210,8 +249,9 @@ fn put<S: Sys>(
 }
 fn no_map(e: MapError) -> StartError {
     match e {
-        MapError::NoMemory | MapError::NoRoom => StartError::NoMemory,
-        MapError::Refused | MapError::Taken => StartError::BadProgram,
+        MapError::NoMemory => StartError::NoMemory,
+        MapError::Refused => StartError::BadProgram,
+        MapError::Killed(_) => StartError::Killed,
     }
 }
 

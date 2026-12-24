@@ -401,18 +401,27 @@ impl<T: Pooled> Pool<T> {
     pub fn after(&self, at: &mut At<Drain>, last: Option<&Ref<T>>) -> Option<Ref<T>>;  // others may come and go meanwhile
 }
 
-pub struct Space<S: Sys> { layout: RwMutex<Layout<S>, LayoutL, S>, tables: Locked<Tables<S>, TablesL, S>, root: <S::A as Arch>::Root }
+pub struct Space<S: Sys> { change: Mutex<Notes, ChangeL, S>, layout: RwMutex<Layout<S>, LayoutL, S>, tables: Locked<Tables<S>, TablesL, S>, root: <S::A as Arch>::Root }
 pub struct MemObject<S: Sys> { pages: Gate<PageMap<S>, PagesL, S>, back: Back }  // the size, and who maps it, are in the map
 pub enum Back { Zero, Image { first: Frame } }  // slice 9 adds a live file
 pub enum PageRef<S: Sys> { Ram(Counted<S>), Image(Frame) }  // an image page is never written, counted or freed
 impl<S: Sys> Space<S> {
     pub fn new(at: &mut At<Top>) -> Result<Ref<Space<S>>, NoMemory>;
     pub unsafe fn activate(&self);  pub fn deactivate();  // on this CPU, which notes what is active
-    pub fn map(&self, at: &mut At<Top>, me: &Current<S>, m: NewMapping<S>) -> Result<UserVa, MapError>;  // if one of the three fails, nothing has changed
-    pub fn unmap(&self, at: &mut At<Top>, me: &Current<S>, range: VaRange) -> Result<(), MapError>;
-    pub fn protect(&self, at: &mut At<Top>, me: &Current<S>, range: VaRange, to: Option<Rights>) -> Result<(), MapError>;
+    /// The personality looks and changes, and nobody else changes anything meanwhile. Only a kill ends the wait for it.
+    pub fn change<H: MayWaitForever, R, E: From<Killed>>(&self, at: &mut At<H>, me: &Current<S>, f: impl FnOnce(&mut Mappings<S>, &mut At<ChangeL>) -> Result<R, E>) -> Result<R, E>;
     pub fn duplicate(&self, at: &mut At<Top>, me: &Current<S>) -> Result<Ref<Space<S>>, NoFork>;  // child tables empty. If it fails, no program sees a difference
     pub fn resolve<H: MayWaitForever>(&self, at: &mut At<H>, me: &Current<S>, va: UserVa, k: Access) -> Result<(), AccessError>;
+}
+/// What `change` lends. Which rules a call has is the personality's business: whether a place may be replaced, how much it may promise.
+pub struct Mappings<'a, S: Sys> { space: &'a Space<S>, pub notes: &'a mut Notes }  // Notes = Option<[UserVa; 2]>. Linux keeps the heap's ends there
+impl<S: Sys> Mappings<'_, S> {
+    pub fn first_in(&self, at: &mut At<ChangeL>, me: &Current<S>, range: VaRange) -> Option<Part>;
+    pub fn find(&self, at: &mut At<ChangeL>, me: &Current<S>, like: impl FnMut(&Part) -> bool) -> Option<Part>;
+    pub fn gap(&self, at: &mut At<ChangeL>, me: &Current<S>, pages: Pages) -> Option<VaRange>;  // the highest
+    pub fn map(&mut self, at: &mut At<ChangeL>, me: &Current<S>, range: VaRange, new: NewMapping<S>) -> Result<(), MapError>;
+    pub fn unmap(&mut self, at: &mut At<ChangeL>, me: &Current<S>, range: VaRange) -> Result<(), MapError>;
+    pub fn protect(&mut self, at: &mut At<ChangeL>, me: &Current<S>, range: VaRange, says: impl FnMut(&Part) -> Option<Allowed>) -> Result<(), MapError>;
 }
 /// The only way kernel code touches user memory.
 pub struct Transfer<'s, S: Sys> { space: &'s Space<S>, left: UserRange, done: usize }
