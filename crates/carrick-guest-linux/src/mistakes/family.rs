@@ -44,7 +44,7 @@ carrick_wire::mistakes! {
     /// Two processes end at one moment, and the second begins to leave its children to process 1 before the first is done.
     TwoLeaveAtOnce => [
         "carrick-ladder two_parents_end_at_the_same_moment" says "two children have one turn",
-        "carrick-guest-linux family::tests::leaving_is_one_step" says "what process 1 sees",
+        "carrick-guest-linux family::tests::leaving_is_one_step" says "two children have one turn",
         "carrick-kernel model::exits::many::a_wait_beside_two_parents" says "two children have one turn",
         "carrick-kernel model::exits::one::a_wait_beside_two_parents" says "two children have one turn"];
     /// A process leaves while nobody would wait for its dead children, because process 1 has gone or is just going. They keep their
