@@ -29,6 +29,8 @@ pub mod mistakes;
 pub mod native;
 pub mod one_each;
 #[cfg(not(target_os = "none"))]
+pub mod part;
+#[cfg(not(target_os = "none"))]
 pub mod plant;
 #[cfg(not(target_os = "none"))]
 pub mod programs;

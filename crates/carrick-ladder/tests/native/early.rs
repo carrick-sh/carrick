@@ -346,7 +346,7 @@ fn every_source_is_on_a_list() {
 
 /// Asks real Linux about every case, and compares what it says with the record. If that is missing or old, it asks 20
 /// times, and then once without each call that the program makes. Then it prints the new record and fails.
-/// With `CARRICK_RECORD=all` it does so for all of them.
+/// With `CARRICK_RECORD=all` it does so for all of them. `CARRICK_PART` says which cases are for this run.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
 fn the_records_are_what_linux_says() {
@@ -354,6 +354,7 @@ fn the_records_are_what_linux_says() {
     {
         use carrick_ladder::{
             native::{self, NativeRecord, NewRecords, compare_run, record_from_run},
+            part::Part,
             take,
         };
         use std::{
@@ -364,6 +365,10 @@ fn the_records_are_what_linux_says() {
             time::Duration,
         };
 
+        let part = Part::of_this_run();
+        if part == Part::Elsewhere {
+            return eprintln!("another job asks Linux about these");
+        }
         let arch = TargetArch::host().expect("supported Linux architecture");
         let kernel = native::linux_kernel_release().expect("read kernel release");
         let now = Linux::taken(arch).expect("the runner's files are committed");
@@ -374,7 +379,7 @@ fn the_records_are_what_linux_says() {
         let time = NewRecords::begin();
         let mut cases = 0;
         for early in SLICES {
-            let all: Vec<_> = early.cases(arch).collect();
+            let all = part.of(early.cases(arch));
             cases += all.len();
             let linux = Linux::early(arch, early).expect("a container with its programs");
             super::side_by_side(&all, |case| {
