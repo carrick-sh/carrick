@@ -2,7 +2,9 @@
 //! that we have is what real Linux says to each, so that a slice finds its yardstick ready.
 //!
 //! When a slice begins, its programs move to `programs::SLICE_N`, the list of what must pass. Their records then move
-//! from `native/recorded-only` to the others. What is [`Early::later`] stays only recorded.
+//! from `native/recorded-only` to the others. What is [`Early::later`] stays only recorded,
+//! and moves to the entry of the next slice. A case that has waited for that one is then one of its own, and the others stay in
+//! its `later`. Their program is on both lists then, so `what_must_pass_isnt_only_recorded` has to compare cases from there on.
 //!
 //! `tests/native/early.rs` runs each once on real Linux in every run of the tests, and compares. It does more only for a
 //! new record, because that takes minutes: Linux is asked 20 times, and once without each call that the program makes. A
@@ -10,7 +12,6 @@
 
 use crate::programs::{Archive, Case, MANUALS, Spec, TargetArch, in_archive, linux, slice_2};
 use carrick_wire::wrong;
-use std::collections::BTreeSet;
 
 /// What we have for one slice.
 #[derive(Debug)]
@@ -21,18 +22,36 @@ pub struct Early {
     pub cases: &'static [Case],
     /// The page gives them to this slice, and they aren't here. Each with the reason.
     pub not_ready: &'static [(&'static str, &'static str)],
-    /// The cases that ask for something that this slice doesn't bring, each with the reason. Its programs can pass without them, and then
-    /// this slice isn't early any more.
-    pub later: &'static [(&'static str, &'static str)],
+    /// The cases that ask for something that this slice doesn't bring. Its programs can pass without them, and then this slice isn't early
+    /// any more.
+    pub later: &'static [Later],
+}
+/// A case that waits longer than its slice.
+#[derive(Debug)]
+pub struct Later {
+    pub case: &'static str,
+    pub until: Until,
+    pub why: &'static str,
+}
+/// Who asks for a case again that waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Until {
+    /// This slice brings what is missing. The case keeps it early, as its own do, and has to pass with them.
+    Slice(u8),
+    /// No slice has its calls yet. Once carrick has all of them, it has to pass.
+    ItsCalls,
+    /// Carrick may do without it until somebody's program asks for it. No check can tell when that is.
+    AProgramNeedsIt,
 }
 
 /// Each slice that has records, and hasn't begun. Once the last one has, this file and its tests go too.
 pub const SLICES: &[Early] = &[SLICE_3, SLICE_4, SLICE_5];
 
-/// The cases to which Linux says something else on arm64 than on x86-64. Four ask for calls that only x86-64 has. In
+/// The cases to which Linux says something else on arm64 than on x86-64. Five ask for calls that only x86-64 has. In
 /// `rt_sigaction-traps` Linux tells what the CPU has found wrong, and each CPU has its own way to say that. On arm64 a division by 0
 /// is no mistake.
 pub const CPUS_DIFFER: &[&str] = &[
+    "clocks-older",
     "epoll-old",
     "getitimer-alarm",
     "rt_sigaction-traps",
@@ -61,19 +80,28 @@ impl Early {
             .filter(move |case| case.spec().is_for(arch))
             .chain(must_pass)
     }
-    /// The calls that keep this slice early: `calls_of` says which ones each case makes, and `ours` which ones carrick has.
-    pub fn missing(
-        &self,
-        arch: TargetArch,
-        ours: &BTreeSet<u32>,
-        calls_of: impl Fn(&Case) -> Vec<u32>,
-    ) -> BTreeSet<u32> {
-        let is_later = |case: &Case| self.later.iter().any(|(name, _)| *name == case.name);
+    /// Its cases that wait, for whom.
+    fn waiting(&self, arch: TargetArch) -> impl Iterator<Item = (&'static Case, Until)> {
+        self.cases(arch).filter_map(|case| {
+            let later = self.later.iter().find(|later| later.case == case.name)?;
+            Some((case, later.until))
+        })
+    }
+    /// What has to pass once this slice is there: its own cases that don't wait, and those in `all` that wait for it.
+    pub fn has_to_pass(&self, all: &[Early], arch: TargetArch) -> Vec<&'static Case> {
+        let is_later = |case: &Case| self.later.iter().any(|later| later.case == case.name);
         let its = self.cases(arch);
-        its.filter(|case| !is_later(case) || wrong!(ACaseForLaterCounts))
-            .flat_map(calls_of)
-            .filter(|call| !ours.contains(call))
-            .collect()
+        let its = its.filter(|case| !is_later(case) || wrong!(ACaseForLaterCounts));
+        let waited = all.iter().flat_map(|early| early.waiting(arch));
+        let waited = waited.filter(|&(_, until)| {
+            until == Until::Slice(self.slice) && !wrong!(NobodyAsksForItAgain)
+        });
+        its.chain(waited.map(|(case, _)| case)).collect()
+    }
+    /// The cases that wait only for their calls.
+    pub fn waits_for_calls(&self, arch: TargetArch) -> impl Iterator<Item = &'static Case> {
+        let waiting = self.waiting(arch);
+        waiting.filter_map(|(case, until)| (until == Until::ItsCalls).then_some(case))
     }
 }
 
@@ -86,12 +114,14 @@ const SLICE_3: Early = Early {
     programs: &[
         three("accessx"),
         linux("advice"),
+        linux("clocks"),
         three("closedstdio"),
         three("devnullseek"),
         three("etchostnamefile"),
         three("execfatalstatus"),
         three("execvenonutf8"),
         three("forkserial"),
+        linux("forks_like_glibc"),
         three("hugepage"),
         three("mapfixed"),
         three("mapfixedfork"),
@@ -125,6 +155,17 @@ const SLICE_3: Early = Early {
             args: &["rare"],
             ..Case::plain("advice")
         },
+        Case::plain("clocks"),
+        Case {
+            name: "clocks-cpu-time",
+            args: &["cpu-time"],
+            ..Case::plain("clocks")
+        },
+        Case {
+            name: "clocks-older",
+            args: &["older"],
+            ..Case::plain("clocks")
+        },
         Case::plain("closedstdio"),
         Case::plain("devnullseek"),
         Case::plain("etchostnamefile"),
@@ -137,6 +178,7 @@ const SLICE_3: Early = Early {
             args: &["dirty"],
             ..Case::plain("forkserial")
         },
+        Case::plain("forks_like_glibc"),
         Case::plain("hugepage"),
         Case::plain("mapfixed"),
         Case::plain("mapfixedfork"),
@@ -187,11 +229,26 @@ const SLICE_3: Early = Early {
     ],
     not_ready: &[],
     later: &[
-        (
-            "advice-children",
-            "asks for `DONTFORK` and `WIPEONFORK`, which carrick gets once a program needs them",
-        ),
-        ("advice-rare", "calls `mlock`, and no slice has that yet"),
+        Later {
+            case: "advice-children",
+            until: Until::AProgramNeedsIt,
+            why: "it asks for `DONTFORK` and `WIPEONFORK`",
+        },
+        Later {
+            case: "advice-rare",
+            until: Until::ItsCalls,
+            why: "it calls `mlock`",
+        },
+        Later {
+            case: "clocks-cpu-time",
+            until: Until::Slice(4),
+            why: "it needs a count of what each thread has worked",
+        },
+        Later {
+            case: "clocks-older",
+            until: Until::ItsCalls,
+            why: "it calls `gettimeofday` and `time`",
+        },
     ],
 };
 
@@ -201,6 +258,13 @@ const fn four(name: &'static str) -> Spec {
 /// `docs/design/core.md`, "I'd refuse to add before the first proof".
 const LOCKS_WITH_AN_OWNER: &str =
     "asks for a `futex` with priority inheritance, and `core.md` has none before the first proof";
+const fn with_an_owner(case: &'static str) -> Later {
+    Later {
+        case,
+        until: Until::AProgramNeedsIt,
+        why: LOCKS_WITH_AN_OWNER,
+    }
+}
 const SLICE_4: Early = Early {
     slice: 4,
     programs: &[
@@ -344,9 +408,9 @@ const SLICE_4: Early = Early {
     ],
     not_ready: &[],
     later: &[
-        ("futex-pi", LOCKS_WITH_AN_OWNER),
-        ("futex-pi-mistakes", LOCKS_WITH_AN_OWNER),
-        ("futex-pi-processes", LOCKS_WITH_AN_OWNER),
+        with_an_owner("futex-pi"),
+        with_an_owner("futex-pi-mistakes"),
+        with_an_owner("futex-pi-processes"),
     ],
 };
 const SLICE_5: Early = Early {
@@ -540,7 +604,7 @@ const SLICE_5: Early = Early {
         },
     ],
     not_ready: &[],
-    later: &[("futex-pi-signals", LOCKS_WITH_AN_OWNER)],
+    later: &[with_an_owner("futex-pi-signals")],
 };
 
 /// The files of the image that these programs run in, beside the programs themselves. Docker adds `/etc/hostname`,
