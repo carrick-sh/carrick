@@ -155,7 +155,6 @@ pub const EXCEPTIONS: &[Exception] = &[
             "pipes",
             "sharedanonfutexfork",
             "sleepers",
-            "storm",
             "tlsswitch",
         ]),
     },

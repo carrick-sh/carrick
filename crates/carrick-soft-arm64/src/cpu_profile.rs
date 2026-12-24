@@ -58,10 +58,18 @@ impl GuestCpuProfile {
                 (u64::from(self.has(Feature::Crc32)) << 16)
                     | (u64::from(self.has(Feature::AtomicsAtEl0)) << 21)
             }
-            (4, 1) | (6, 1 | 2) => 0, // no extensions in PFR1, ISAR1 or ISAR2
-            (0, 0 | 6) if el0 => 0,   // synthetic MIDR and REVIDR
+            // The debugger's registers of the first version, which every CPU has. None of them does anything here.
+            (5, 0) if !el0 => 0x10_1006,
+            // 40 bits of physical address, 16 bits of address-space id, and pages of 4 KiB only.
+            (7, 0) if !el0 => 0x0f00_0022,
+            // PAN, with `AT S1E1RP` and `AT S1E1WP`.
+            (7, 1) if !el0 => 2 << 20,
+            // UAO.
+            (7, 2) if !el0 => 1 << 4,
             (0, 5) if el0 => 1 << 31, // MPIDR's reserved one bit, no topology exposure
-            (2..=7, _) if el0 => 0,
+            (0, 5) => return None,    // each CPU has its own
+            // A synthetic MIDR and REVIDR, and no extension that isn't above. Reserved places read as 0 too.
+            (0, 0 | 6) | (2..=7, _) => 0,
             _ => return None,
         };
         Some(SystemValue(value))
