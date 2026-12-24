@@ -4,7 +4,7 @@ use crate::{
     early::{self, Early, Image},
     folder::Folder,
     images::{self, Official},
-    layers::Store,
+    layers::Unpacks,
     programs::{self, Case, KEEPS_INPUT, ProgramKind, REFUSES, START, Spec, TargetArch},
     refused, yardstick,
 };
@@ -934,17 +934,18 @@ impl Drop for Linux {
 
 /// How long Docker itself may take for one command.
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(120);
-/// Where this machine's Docker keeps its images. Its version doesn't say it: either store can be switched on.
-pub fn store() -> io::Result<Store> {
+/// How this machine's Docker unpacks a layer. That is the kernel's doing, and `docker info` says it.
+pub fn unpacks() -> io::Result<Unpacks> {
     let about = "{{.ServerVersion}} {{.Driver}} {{.DriverStatus}}";
     let about = docker(Command::new("docker").args(["info", "--format", about]))?;
     eprintln!("Docker {about}");
-    if about.contains("io.containerd.snapshotter") {
-        Ok(Store::Containerd)
-    } else if about.contains(" overlay2 ") {
-        Ok(Store::Overlay2)
+    let has = |what| about.contains(" overlay2 ") && about.contains(what);
+    if has("[Native Overlay Diff true]") {
+        Ok(Unpacks::Alone)
+    } else if has("[Native Overlay Diff false]") {
+        Ok(Unpacks::Over)
     } else {
-        let why = format!("nobody has asked a Docker with this store: {about}");
+        let why = format!("nobody has asked a Docker like this one: {about}");
         Err(io::Error::other(why))
     }
 }

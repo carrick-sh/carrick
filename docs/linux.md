@@ -176,23 +176,27 @@ the table above.
 ### The layers of an image
 
 **Images aren't there yet.** When they are, carrick puts their layers together as the OCI
-image specification says. Docker has two stores for images, the older overlay2 and the
-newer one of containerd, and in a few odd layers they differ from it and from each other.
-A test asks whichever is there. A *mark* is the empty file `.wh.NAME`, with which a layer
-removes `NAME`, and `.wh..wh..opq` is a mark for all that the older layers have in a folder.
+image specification says. Docker's store overlay2 has two ways of its own, and in a few odd
+layers they differ from it and from each other. It unpacks each layer *alone*, or *over* the
+older ones. The second is so if the machine's kernel lets overlays rename folders, as
+Ubuntu's does on GitHub: `docker info` says "Native Overlay Diff: false" then. A test asks
+whichever is there. Nobody has asked Docker's other store yet, the one of containerd.
 
-| A layer | Docker with overlay2 | Docker with containerd | carrick |
+A *mark* is the empty file `.wh.NAME`, with which a layer removes `NAME`, and `.wh..wh..opq`
+is a mark for all that the older layers have in a folder.
+
+| A layer | Docker, each layer alone | Docker, over the older ones | carrick |
 |---|---|---|---|
-| **brings a file, and then a mark for the same name** | Refuses the image | Takes it | The new file is there. A mark is only about older layers, wherever it stands |
+| **brings a file, and then a mark for the same name** | Refuses the image | The new file is gone, and the old one too | The new file is there. A mark is only about older layers, wherever it stands |
 | **brings a folder, and then a mark for the same name** | Refuses the image | Refuses the image | The new folder is there, for the same reason |
-| **removes a folder, and brings one of that name** | What the older layers had in it is there again | Only what this layer brings is in it | As containerd |
-| **brings files in new folders, and then `.wh..wh..opq` beside them** | All of them are there | A folder that had the name of an older one is gone, with the new file in it | As overlay2 |
-| **brings a file, and doesn't name the older folder that it's in** | Makes the folder anew, with the rights 755. So a private one is open to everybody | The folder keeps its rights | As containerd |
-| **has a hard link to a file of an older layer** | Refuses the image. The specification allows that too | One more name for that file | As containerd |
+| **removes a folder, and brings one of that name** | What the older layers had in it is there again | Only what this layer brings is in it | As the second |
+| **brings files in new folders, and then `.wh..wh..opq` beside them** | All of them are there | A folder that had the name of an older one is gone, with the new file in it | As the first |
+| **brings a file, and doesn't name the older folder that it's in** | Makes the folder anew, with the rights 755. So a private one is open to everybody | The folder keeps its rights | As the second |
+| **has a hard link to a file of an older layer** | Refuses the image. The specification allows that too | One more name for that file | As the second |
 | **removes a file, and has a hard link to it** | The new name is missing, and nobody hears of it | Refuses the image | Refuses the image: there is no such file |
 | **has a name with `..` in it** | Follows the dots, and drops them at the image's root | The same | Refuses the image. The specification doesn't say what such a name means |
-| **brings a file under a name that is a file in an older layer** | A folder takes that file's place | Refuses the image | As overlay2 |
-| **brings or removes something under a name that is a link in an older layer** | A folder takes the link's place. What the link led to can't be reached by that name any more | Follows the link, inside the image | As overlay2. The specification doesn't say it |
+| **brings a file under a name that is a file in an older layer** | A folder takes that file's place | Refuses the image | As the first |
+| **brings or removes something under a name that is a link in an older layer** | A folder takes the link's place. What the link led to can't be reached by that name any more | Follows the link, inside the image | As the first. The specification doesn't say it |
 
 ## Different for now
 

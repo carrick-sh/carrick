@@ -4,7 +4,7 @@
 use carrick_ladder::{
     early::{Image, SLICES},
     folder::Folder,
-    layers::{BELOW, Docker, ODD, Odd, Store, entries},
+    layers::{BELOW, Docker, ODD, Odd, Unpacks, entries},
     native::{self, Linux},
     programs::{self, TargetArch},
     yardstick,
@@ -18,10 +18,10 @@ fn docker_says_what_the_list_says() {
     #[cfg(target_os = "linux")]
     {
         let arch = TargetArch::host().expect("supported Linux architecture");
-        let store = native::store().expect("Docker says where it keeps its images");
+        let unpacks = native::unpacks().expect("Docker says how it does that");
         let wrong = Mutex::new(Vec::new());
         super::side_by_side(ODD, |odd| {
-            if let Err(why) = asked(odd, store, arch) {
+            if let Err(why) = asked(odd, unpacks, arch) {
                 let mut wrong = wrong.lock().expect("nobody panics with it");
                 wrong.push(format!("{}: {why}", odd.name))
             }
@@ -33,9 +33,9 @@ fn docker_says_what_the_list_says() {
 
 /// An image of [`BELOW`] and this layer, as Docker has it.
 #[cfg(target_os = "linux")]
-fn asked(odd: &Odd, store: Store, arch: TargetArch) -> Result<(), String> {
+fn asked(odd: &Odd, unpacks: Unpacks, arch: TargetArch) -> Result<(), String> {
     let docker = Linux::of_layers(arch, &[entries(BELOW), entries(odd.layer)]);
-    match (docker, odd.docker(store)) {
+    match (docker, odd.docker(unpacks)) {
         (Ok(image), Docker::Shows(want)) => {
             let got = shown(&image).map_err(|why| why.to_string())?;
             if got != want {

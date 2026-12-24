@@ -1,22 +1,26 @@
 //! What Docker makes of layers that change each other in every way that the OCI image specification has, and in some that it leaves open.
 //! Whoever unpacks layers can compare: `tests/native/layers.rs` asks Docker itself.
 //!
-//! **There are two Dockers.** Its older store, overlay2, unpacks each layer into a folder of its own, where the lower ones can't be seen,
-//! and lets the kernel put them together. So it refuses a hard link to a file of a lower layer, for example. The newer one is
-//! containerd's. It unpacks each layer over the lower ones, so some of its answers are others: [`Odd::containerd`].
+//! **Docker's store overlay2 has two ways,** and the kernel decides which one. By itself it unpacks each layer into a folder of its own,
+//! where the lower ones can't be seen, and lets the kernel put them together. So it refuses a hard link to a file of a lower layer, for
+//! example. But if the kernel was built so that overlays may rename folders (`CONFIG_OVERLAY_FS_REDIRECT_DIR`), Docker unpacks each layer
+//! over the lower ones: `Native Overlay Diff` is then false in `docker info`. GitHub's machines are like that. [`Odd::over`] has what
+//! differs there. Nobody has asked Docker's other store yet, the one of containerd.
 //!
-//! **Neither is always right.** Where they contradict the specification, carrick follows that, and `docs/linux.md` has a row for each
-//! difference. [`Odd::strange`] says where overlay2 isn't the one to follow. Everywhere else carrick does as overlay2 does, also where
-//! the folder above a name is a link in a lower layer: a real folder takes the link's place, and nobody follows it.
+//! **Neither way is always right.** Where they contradict the specification, carrick follows that, and `docs/linux.md` has a row for each
+//! difference. [`Odd::strange`] says where the first way isn't the one to follow. Everywhere else carrick does as that one does, also
+//! where the folder above a name is a link in a lower layer: a real folder takes the link's place, and nobody follows it.
 
 use crate::yardstick::{Entry, What};
 use carrick_linux_abi::{Gid, Mode, Uid};
 
-/// Where Docker keeps its images: `native::store` asks it.
+/// How Docker unpacks a layer here: `native::unpacks` asks it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Store {
-    Overlay2,
-    Containerd,
+pub enum Unpacks {
+    /// Into a folder of its own.
+    Alone,
+    /// Over the lower ones.
+    Over,
 }
 /// What Docker says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,35 +52,32 @@ pub struct Odd {
     pub name: &'static str,
     /// In this order.
     pub layer: &'static [(&'static str, Put)],
-    pub overlay2: Docker,
-    pub containerd: Docker,
-    /// Why carrick doesn't do as overlay2 does.
+    pub alone: Docker,
+    pub over: Docker,
+    /// Why carrick doesn't do as [`Unpacks::Alone`] does.
     pub strange: Option<&'static str>,
 }
 impl Odd {
-    pub fn docker(&self, store: Store) -> Docker {
-        match store {
-            Store::Overlay2 => self.overlay2,
-            Store::Containerd => self.containerd,
+    pub fn docker(&self, unpacks: Unpacks) -> Docker {
+        match unpacks {
+            Unpacks::Alone => self.alone,
+            Unpacks::Over => self.over,
         }
     }
 }
-/// Both stores say the same.
+/// The same in both ways.
 const fn odd(name: &'static str, layer: &'static [(&'static str, Put)], docker: Docker) -> Odd {
     Odd {
         name,
         layer,
-        overlay2: docker,
-        containerd: docker,
+        alone: docker,
+        over: docker,
         strange: None,
     }
 }
-/// The newer store says this instead.
-const fn containerd(says: Docker, odd: Odd) -> Odd {
-    Odd {
-        containerd: says,
-        ..odd
-    }
+/// Whoever unpacks over the lower ones says this instead.
+const fn over(says: Docker, odd: Odd) -> Odd {
+    Odd { over: says, ..odd }
 }
 const fn strange(why: &'static str, odd: Odd) -> Odd {
     Odd {
@@ -150,8 +151,8 @@ pub const ODD: &[Odd] = &[
     ),
     strange(
         "the specification says that a mark is only about lower layers, whichever comes first",
-        containerd(
-            Shows("?"),
+        over(
+            Shows("d/ d/deep/(700) d/deep/old=below l>d top=below"),
             odd(
                 "a file comes, and then its mark",
                 &[("d/old", File("new")), ("d/.wh.old", Mark)],
@@ -161,7 +162,7 @@ pub const ODD: &[Odd] = &[
     ),
     strange(
         "the folder of below is gone, so nothing of it can be in the new one",
-        containerd(
+        over(
             Shows("d/ d/new=new l>d top=below"),
             odd(
                 "a folder goes, and comes again",
@@ -172,7 +173,7 @@ pub const ODD: &[Odd] = &[
     ),
     strange(
         "as for a file",
-        containerd(
+        over(
             Refuses("no such file or directory"),
             odd(
                 "a folder comes, and then its mark",
@@ -191,7 +192,7 @@ pub const ODD: &[Odd] = &[
         ],
         Shows("d/ d/new=new l>d top=below"),
     ),
-    containerd(
+    over(
         Shows("d/ d/new=new l>d top=below"),
         odd(
             "new comes, and all else goes",
@@ -212,7 +213,7 @@ pub const ODD: &[Odd] = &[
     // What is above a name.
     strange(
         "only its owner may enter this folder, and now everybody may, though the layer doesn't say so",
-        containerd(
+        over(
             Shows("d/ d/deep/(700) d/deep/new=new d/deep/old=below d/old=below l>d top=below"),
             odd(
                 "nobody names a folder of below",
@@ -226,7 +227,7 @@ pub const ODD: &[Odd] = &[
         &[("a/b/new", File("new"))],
         Shows("a/ a/b/ a/b/new=new d/ d/deep/(700) d/deep/old=below d/old=below l>d top=below"),
     ),
-    containerd(
+    over(
         Refuses("not a directory"),
         odd(
             "the folder above is a file below",
@@ -234,7 +235,7 @@ pub const ODD: &[Odd] = &[
             Shows("d/ d/deep/(700) d/deep/old=below d/old=below l>d top/ top/new=new"),
         ),
     ),
-    containerd(
+    over(
         Shows("d/ d/deep/(700) d/deep/old=below d/new=new d/old=below l>d top=below"),
         odd(
             "the folder above is a link below",
@@ -242,7 +243,7 @@ pub const ODD: &[Odd] = &[
             Shows("d/ d/deep/(700) d/deep/old=below d/old=below l/ l/new=new top=below"),
         ),
     ),
-    containerd(
+    over(
         Shows("d/ d/deep/(700) d/deep/old=below l>d top=below"),
         odd(
             "a file goes, and the folder above is a link below",
@@ -258,8 +259,8 @@ pub const ODD: &[Odd] = &[
     ),
     strange(
         "the specification lets a name be for a file of a lower layer",
-        containerd(
-            Shows("?"),
+        over(
+            Shows("d/ d/deep/(700) d/deep/old=below d/old=below d/same=below l>d top=below"),
             odd(
                 "one more name for a file below",
                 &[("d/same", Same("d/old"))],
@@ -269,7 +270,7 @@ pub const ODD: &[Odd] = &[
     ),
     strange(
         "the new name is for the mark itself, and so it's gone too",
-        containerd(
+        over(
             Refuses("no such file or directory"),
             odd(
                 "a file goes, and gets one more name",
