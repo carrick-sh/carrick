@@ -280,8 +280,7 @@ fn random_signals_do_what_linux_says() {
 fn a_signal_reaches_whom_it_means() {
     alone(|| {
         let counts = as_on_linux(2, case("targets"));
-        let unknown = counts.kernel[Count::UnknownCall as usize];
-        assert_eq!(unknown, 1, "only `prctl` isn't written")
+        assert_eq!(gaps(&counts), [1, 0], "only `prctl` isn't written")
     })
 }
 /// Signals come at any moment: as the one that they mean ends, forks, waits or lets them through. Nobody misses one, and nobody
@@ -466,8 +465,11 @@ fn thousand() {
     })
 }
 fn has_all_its_calls(counts: &Counts) {
-    let unknown = counts.kernel[Count::UnknownCall as usize];
-    assert_eq!(unknown, 0, "it makes a call that nobody has written")
+    assert_eq!(gaps(counts), [0, 0], "it asks for what nobody has written")
+}
+/// Calls that aren't written, and handlers that should have run.
+fn gaps(counts: &Counts) -> [u64; 2] {
+    [Count::UnknownCall, Count::HandlerMissed].map(|what| counts.kernel[what as usize])
 }
 
 /// Where the program has its calls. It says so itself.
@@ -780,8 +782,9 @@ impl Rounds {
 /// How often a CPU calls the host is exactly 0 on one CPU only. As a program starts and ends, two requests may go together, and on
 /// two CPUs that depends on who is faster. There [`tells_nobody_twice`] has the limit: a call needs a request, and no round makes
 /// one.
-const NEVER: [(Count, i64); 4] = [
+const NEVER: [(Count, i64); 5] = [
     (Count::UnknownCall, 0),
+    (Count::HandlerMissed, 0),
     (Count::FrameUnused, 0),
     (Count::Request, 0),
     (Count::Reply, 0),

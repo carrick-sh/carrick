@@ -111,7 +111,10 @@ fn does(case: &Case) -> Result<Did, String> {
     let output = running.wait_with_output().map_err(says)?;
     // Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
     let counts = machine.shutdown_counted(Duration::ZERO).map_err(says)?;
-    if counts.kernel[Count::UnknownCall as usize] > 0 {
+    if UNWRITTEN
+        .iter()
+        .any(|what| counts.kernel[*what as usize] > 0)
+    {
         return Ok(Did::Unwritten);
     }
     let linux = record_of(&case.recorded_as(), host()).map_err(says)?;
@@ -119,6 +122,8 @@ fn does(case: &Case) -> Result<Did, String> {
     compare_run(&linux, &linux.kernel, &did).map_err(says)?;
     Ok(Did::TheSame)
 }
+/// If one of these isn't 0, the program can't do what it does on Linux.
+const UNWRITTEN: [Count; 2] = [Count::UnknownCall, Count::HandlerMissed];
 fn says(why: impl Debug) -> String {
     format!("{why:?}")
 }
@@ -140,7 +145,7 @@ fn watches(machine: &Machine, program: &Running, ended: &Receiver<()>) -> Result
         if now != turns {
             (turns, last) = (now, Instant::now());
         }
-        if !killed && machine.count_so_far(Count::UnknownCall) > 0 {
+        if !killed && UNWRITTEN.iter().any(|what| machine.count_so_far(*what) > 0) {
             program.kill().map_err(says)?;
             killed = true
         }

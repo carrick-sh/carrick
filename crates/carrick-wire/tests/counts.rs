@@ -11,6 +11,7 @@ fn the_host_finds_each_count() {
     const ORDER: [Count; Count::ALL] = [
         Count::Call,
         Count::UnknownCall,
+        Count::HandlerMissed,
         Count::Fault,
         Count::Switch,
         Count::Wake,
