@@ -823,10 +823,8 @@ impl<S: Sys> Table<S> {
     fn next_piece(&self, from: Fd) -> usize {
         let at_most = if wrong!(CopyInOneHold) {
             usize::MAX
-        } else if wrong!(CopyInLongPieces) {
-            200
         } else {
-            AT_ONCE
+            AT_ONCE.saturating_mul(if wrong!(CopyInLongPieces) { 3 } else { 1 })
         };
         self.entries_from(from).take(at_most).count()
     }
