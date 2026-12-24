@@ -14,6 +14,8 @@ carrick_wire::mistakes! {
         says "the rules say Err(OutOfReach"];
     /// `AT_PHDR` says where a program's headers would be if it hadn't been moved.
     HeadersStayBehind => ["carrick-linux-abi a_moved_program_hears_where_it_is" says "its headers"];
+    /// A program that only its group may run, or only everybody else, can be run by nobody.
+    OnlyItsOwnerRunsIt => ["carrick-linux whoever_may_run_it_counts" says "mode 1 runs: false"];
     /// `clone`'s last two arguments come as on x86-64, on arm64 too. So the kernel takes a thread's own memory for
     /// the place where its number goes, and the other way round.
     ArmsArgumentsAsOnX86 => [

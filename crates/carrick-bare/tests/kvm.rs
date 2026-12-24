@@ -164,7 +164,7 @@ fn concurrent_map_stack_loses_no_table() {
 #[test]
 fn a_stack_takes_anothers_place() {
     let kernel = guest();
-    for (cpus, rounds) in [(2, 1000), (4, 1000), (20, 100)] {
+    for (cpus, rounds) in [(1, 1000), (2, 1000), (4, 1000), (20, 100)] {
         passes::<Kvm>(
             &kernel,
             opts(),
@@ -401,6 +401,11 @@ fn x86_a_flush_reaches_every_cpu() {
 }
 
 /// The record says which interrupt it was, and what it interrupted.
+#[test]
+fn x86_stacks_arent_global() {
+    passes::<Kvm>(&guest(), opts(), "x86_stacks_arent_global", 1, 100);
+}
+
 #[test]
 fn x86_unknown_interrupt() {
     let elf = guest();
