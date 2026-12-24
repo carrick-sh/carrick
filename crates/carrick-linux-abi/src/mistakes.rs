@@ -93,8 +93,7 @@ carrick_wire::mistakes! {
     /// A program can hold SIGKILL back, or have it handled.
     AnySignalCanBeHeldBack => [
         "carrick-ladder a_mask_is_remembered" says "carrick's answers to",
-        "carrick-ladder an_action_is_remembered" says "carrick's answers to",
-        "carrick-ladder programs_from_the_manuals" says "rt_sigaction: not as on Linux"];
+        "carrick-ladder an_action_is_remembered" says "carrick's answers to"];
     /// `SIG_BLOCK` forgets which signals were held back before.
     ABlockForgetsTheOthers => [
         "carrick-ladder a_mask_is_remembered" says "carrick's answers to",
