@@ -2210,9 +2210,9 @@ mod tests {
         cpu.pstate.el = ExceptionLevel::El0;
         cpu.pstate.sp = StackSelect::El0;
         let mut memory = Flat::default();
-        // Masked LSE instruction. The EL1 vector executes an unrelated
+        // `ptrue p0.b`: we have no SVE. The EL1 vector executes an unrelated
         // provider exit, which must not affect the EL0 counter.
-        memory.code(ENTRY, &[0xf821_0002]);
+        memory.code(ENTRY, &[0x2518_e3e0]);
         memory.code(VBAR + 0x400, &[0xd400_0002]);
         let first = go(&mut cpu, &mut memory, &mut GuestSemantics, 4);
         assert_eq!(first.undefined_el0_deliveries, 1);

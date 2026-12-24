@@ -1215,7 +1215,6 @@ mod arm64_cpu {
         everywhere([case]);
     }
     /// Here it isn't as on Linux: every host says the same.
-    #[cfg(target_os = "macos")]
     #[test]
     fn every_host_has_the_same_cpu() {
         use carrick_arch::IdRegister;

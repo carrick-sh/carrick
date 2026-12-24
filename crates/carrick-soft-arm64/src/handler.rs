@@ -8,6 +8,7 @@
 //! Data alignment is checked before translation; with SCTLR_EL1.M set every
 //! access uses stage-1 translation (`mmu`) and its faults are
 //! taken as EL1 data aborts.
+use crate::cpu_profile;
 use crate::exception::{
     DataAccess, Exception, ExceptionOutcome, ProviderExit, WaitInstruction, eret, take_exception,
 };
@@ -21,10 +22,10 @@ use crate::state::{
 use crate::translate::{GuestInstruction, STACK_ALIGNMENT};
 use crate::{
     AtomicRmwOp, AtomicTransferKind, Barrier, BarrierKind, Branch, Crc32, CrcPolynomial, Decoded,
-    ExceptionKind, Extend, GUEST_CPU_PROFILE, Hint, IcOperation, Immediate16, Instruction,
-    MemoryAddress, MemoryIndex, MemoryOperation, MemoryRegister, MemorySize, OperandRegister,
-    PstateField, RegisterBranch, StructureLayout, StructureMemory, StructureWriteback,
-    SystemDirection, SystemRegister, TlbiOperation, Width,
+    ExceptionKind, Extend, Hint, IcOperation, Immediate16, Instruction, MemoryAddress, MemoryIndex,
+    MemoryOperation, MemoryRegister, MemorySize, OperandRegister, PstateField, RegisterBranch,
+    StructureLayout, StructureMemory, StructureWriteback, SystemDirection, SystemRegister,
+    TlbiOperation, Width,
 };
 use alloc::vec::Vec;
 use carrick_soft::{FrameGpa, GuestVa, InlineRamPage, LeafAccess, Stage1Leaf};
@@ -600,8 +601,12 @@ fn read_system_register(
     register: SystemRegister,
     rt: OperandRegister,
 ) -> Result<SystemValue, SystemAccessException> {
-    if let Some(value) = GUEST_CPU_PROFILE.read_id(register, cpu.pstate.el) {
-        return Ok(value);
+    if cpu.pstate.el == ExceptionLevel::El1 {
+        if let Some(value) = cpu_profile::read_id(register) {
+            return Ok(value);
+        }
+    } else if cpu_profile::asks_the_kernel(register) {
+        return Err(SystemAccessException::sys64(register, rt, true));
     }
     // D13.8 CNTPCT_EL0 and CNTKCTL_EL1. Without an EL2 counter offset,
     // physical and virtual views read the same provider-owned count.
@@ -655,9 +660,6 @@ pub fn execute(
     i: &GuestInstruction,
 ) -> Outcome {
     debug_assert_eq!(cpu.pc, i.pc());
-    if !GUEST_CPU_PROFILE.admits(i.instruction(), cpu.pstate.el) {
-        return undefined(cpu);
-    }
     match i.instruction() {
         Instruction::Crc32(crc) => {
             execute_crc32(cpu, crc);

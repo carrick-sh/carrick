@@ -14,10 +14,9 @@ use crate::state::{
 };
 use crate::{
     AddressBase, AtomicTransfer, AtomicTransferKind, Barrier, BarrierKind, Branch, Decoded,
-    ExceptionKind, Extend, GUEST_CPU_PROFILE, Hint, Instruction, LogicalOperand, MemoryAddress,
-    MemoryIndex, MemoryOperation, MemoryRegister, MemorySize, NamedSystemRegister, OperandRegister,
-    PairMemory, PstateField, RegisterBranch, ScalarMemory, SystemAccess, SystemDirection,
-    decode_instruction,
+    ExceptionKind, Extend, Hint, Instruction, LogicalOperand, MemoryAddress, MemoryIndex,
+    MemoryOperation, MemoryRegister, MemorySize, NamedSystemRegister, OperandRegister, PairMemory,
+    PstateField, RegisterBranch, ScalarMemory, SystemAccess, SystemDirection, decode_instruction,
 };
 use alloc::vec::Vec;
 use carrick_wire::wrong;
@@ -278,10 +277,7 @@ impl GuestInstruction {
     }
 
     fn decode_at_level(pc: ProgramCounter, word: u32, el: ExceptionLevel) -> Self {
-        let mut instruction = decode_instruction(word);
-        if !GUEST_CPU_PROFILE.admits(instruction, el) {
-            instruction = Instruction::Unallocated;
-        }
+        let instruction = decode_instruction(word);
         Self {
             pc,
             word,

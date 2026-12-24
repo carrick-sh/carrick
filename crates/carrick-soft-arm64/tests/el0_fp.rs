@@ -137,16 +137,8 @@ fn el0_static_census_admits_baseline_families_and_rejects_extensions() {
             Exit(ExitReason::SystemRegister),
         ),
         ("ptrue p0.b", 0x2518_e3e0, Exit(ExitReason::Undefined)),
-        (
-            "ldadd x0, x0, [x1]",
-            0xf820_0020,
-            Exit(ExitReason::Undefined),
-        ),
-        (
-            "casa x0, x1, [x2]",
-            0xc8e0_7c41,
-            Exit(ExitReason::Undefined),
-        ),
+        ("ldadd x0, x0, [x1]", 0xf820_0020, Exit(ExitReason::Memory)),
+        ("casa x0, x1, [x2]", 0xc8e0_7c41, Exit(ExitReason::Memory)),
         (
             "cpyfp [x3]!, [x1]!, x2!",
             0x1901_0443,

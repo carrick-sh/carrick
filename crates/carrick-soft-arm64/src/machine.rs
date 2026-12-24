@@ -52,9 +52,9 @@ impl Backend for Soft {
         _: (),
         bell: Arc<dyn Bell>,
     ) -> Result<(Soft, HostFacts), CreateError> {
-        // The guest's atomic instructions run as they are.
-        if !std::arch::is_aarch64_feature_detected!("lse") {
-            return Err(CreateError::Lacks("atomic instructions (FEAT_LSE)"));
+        // The guest's instructions run as they are.
+        if let Some(what) = host_lacks() {
+            return Err(CreateError::Lacks(what));
         }
         let clock = NonZeroU64::new(clock_hz());
         let clock = clock.ok_or(CreateError::Lacks("a clock whose speed it knows"))?;
@@ -113,6 +113,27 @@ impl Backend for Soft {
     fn exits(&self) -> u64 {
         self.exits.load(Relaxed)
     }
+}
+
+/// Linux answers for the host's CPU, as it does for any program.
+fn host_lacks() -> Option<&'static str> {
+    // SAFETY: always allowed.
+    if unsafe { libc::getauxval(libc::AT_HWCAP) } & libc::HWCAP_CPUID == 0 {
+        return Some("a Linux that shows the ID registers of its CPU");
+    }
+    let read = |register| {
+        let value: u64;
+        // SAFETY: each only reads a register that Linux shows.
+        unsafe {
+            match register {
+                arm64::ID_AA64PFR0_EL1 => asm!("mrs {}, ID_AA64PFR0_EL1", out(reg) value),
+                arm64::ID_AA64ISAR0_EL1 => asm!("mrs {}, ID_AA64ISAR0_EL1", out(reg) value),
+                other => unreachable!("nobody has read {other:#x}"),
+            }
+        }
+        value
+    };
+    arm64::lacks(&arm64::SHOWN, read)
 }
 
 pub struct SoftCpu {

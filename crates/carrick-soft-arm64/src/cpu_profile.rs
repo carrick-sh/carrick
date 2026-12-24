@@ -1,107 +1,63 @@
-//! The guest-visible ISA, independent of any optional extensions on the host.
-use crate::state::{ExceptionLevel, SystemValue};
-use crate::{Instruction, SimdCompute, SystemRegister};
+//! What this CPU says of itself. The host's own CPU has no word in it.
+use crate::SystemRegister;
+use crate::state::SystemValue;
+use carrick_wire::{
+    arm64::{SAYS_WHICH, SHOWN},
+    wrong,
+};
 
-/// An optional part of the architecture that this CPU has.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Feature {
-    Fp,
-    AdvSimd,
-    Crc32,
-    /// `LDADD`, `CAS` and their like (FEAT_LSE). EL1 may always use them.
-    AtomicsAtEl0,
+/// Whether only the kernel may read this register, and the CPU tells it which one a program wanted. They are the ones where
+/// a CPU describes itself: DDI 0601, `ID_AA64MMFR2_EL1.IDS`. A program reads two of them without the kernel, `CTR_EL0` and
+/// `DCZID_EL0`.
+pub(crate) fn asks_the_kernel(r: SystemRegister) -> bool {
+    let describes = r.op0 == 3 && matches!(r.op1, 0 | 1 | 3) && r.crn == 0 && r.crm < 8;
+    describes && !matches!((r.op1, r.crm, r.op2), (3, 0, 1 | 7)) && !wrong!(NobodyAsksTheKernel)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GuestCpuProfile;
-
-pub const GUEST_CPU_PROFILE: GuestCpuProfile = GuestCpuProfile;
-
-impl GuestCpuProfile {
-    pub const fn has(self, feature: Feature) -> bool {
-        match feature {
-            Feature::Fp | Feature::AdvSimd | Feature::Crc32 => true,
-            Feature::AtomicsAtEl0 => false,
-        }
+/// What the kernel reads there. All that a program is told of is in it, because both come from one list. `None` if we don't
+/// have the register, and for `MPIDR_EL1`, where each CPU has its own.
+pub(crate) fn read_id(r: SystemRegister) -> Option<SystemValue> {
+    if (r.op0, r.op1, r.crn) != (3, 0, 0) {
+        return None;
     }
-
-    pub(crate) fn admits(self, instruction: Instruction, el: ExceptionLevel) -> bool {
-        let required = match instruction {
-            Instruction::AtomicRmw(_) | Instruction::AtomicCas(_) if el == ExceptionLevel::El0 => {
-                Feature::AtomicsAtEl0
-            }
-            Instruction::SimdCompute(SimdCompute::FloatingPoint) => Feature::Fp,
-            Instruction::SimdCompute(SimdCompute::AdvancedSimd) | Instruction::SimdCopy(_) => {
-                Feature::AdvSimd
-            }
-            Instruction::Crc32(_) => Feature::Crc32,
-            _ => return true,
-        };
-        self.has(required)
-    }
-
-    /// Architectural ID reads are routed to this Rust-side profile, never
-    /// copied from the host's. EL0 sees less than EL1.
-    pub(crate) fn read_id(self, r: SystemRegister, el: ExceptionLevel) -> Option<SystemValue> {
-        if (r.op0, r.op1, r.crn) != (3, 0, 0) {
-            return None;
-        }
-        let el0 = el == ExceptionLevel::El0;
-        let value = match (r.crm, r.op2) {
-            (4, 0) => {
-                // FEAT_FP and FEAT_AdvSIMD use 0 for baseline, 0xf for absent.
-                let fp = if self.has(Feature::Fp) { 0 } else { 0xf };
-                let simd = if self.has(Feature::AdvSimd) { 0 } else { 0xf };
-                (simd << 20) | (fp << 16) | if el0 { 0 } else { 0x11 }
-            }
-            (6, 0) => {
-                (u64::from(self.has(Feature::Crc32)) << 16)
-                    | (u64::from(self.has(Feature::AtomicsAtEl0)) << 21)
-            }
-            // The debugger's registers of the first version, which every CPU has. None of them does anything here.
-            (5, 0) if !el0 => 0x10_1006,
-            // 40 bits of physical address, 16 bits of address-space id, and pages of 4 KiB only.
-            (7, 0) if !el0 => 0x0f00_0022,
-            // PAN, with `AT S1E1RP` and `AT S1E1WP`.
-            (7, 1) if !el0 => 2 << 20,
-            // UAO.
-            (7, 2) if !el0 => 1 << 4,
-            (0, 5) if el0 => 1 << 31, // MPIDR's reserved one bit, no topology exposure
-            (0, 5) => return None,    // each CPU has its own
-            // A synthetic MIDR and REVIDR, and no extension that isn't above. Reserved places read as 0 too.
-            (0, 0 | 6) | (2..=7, _) => 0,
-            _ => return None,
-        };
-        Some(SystemValue(value))
-    }
+    let own = match (r.crm, r.op2) {
+        // Programs and the kernel are 64-bit.
+        (4, 0) => 0x11,
+        // The debugger's registers of the first version, which every CPU has. None of them does anything here.
+        (5, 0) => 0x10_1006,
+        // 40 bits of physical address, 16 bits of address-space id, and pages of 4 KiB only.
+        (7, 0) => 0x0f00_0022,
+        // PAN, with `AT S1E1RP` and `AT S1E1WP`.
+        (7, 1) => 2 << 20,
+        // UAO.
+        (7, 2) => 1 << 4,
+        // Nobody made it, and nothing else is there. Reserved places read as 0 too.
+        (0, 0 | 6) | (2..=7, _) => 0,
+        _ => return None,
+    };
+    let number = 0xc000 | u32::from(r.crm) << 3 | u32::from(r.op2);
+    let all = SHOWN.iter().chain([&SAYS_WHICH]);
+    let here = all.filter(|feature| feature.field.register == number);
+    let value = here.fold(own, |value, one| value | one.level << one.field.shift);
+    Some(SystemValue(value))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::ProgramCounter;
-    use crate::translate::{ExitReason, GuestInstruction, InstructionClass};
+    use carrick_wire::arm64::lacks;
 
+    /// `mrs x0, REGISTER`, and there only the lowest 15 bits of its number differ.
+    fn numbered(register: u32) -> SystemRegister {
+        SystemRegister::from_word(0xd538_0000 | (register & 0x7fff) << 5)
+    }
+    /// Our own kernel wouldn't start on a CPU that lacks one of them.
     #[test]
-    fn id_registers_and_el0_agree_on_the_features() {
-        let profile = GUEST_CPU_PROFILE;
-        let isar0 = SystemRegister::from_word(0xd538_0603);
-        let pfr0 = SystemRegister::from_word(0xd538_0404);
-        assert_eq!(
-            profile.read_id(isar0, ExceptionLevel::El0),
-            Some(SystemValue(1 << 16))
-        );
-        assert_eq!(
-            profile.read_id(pfr0, ExceptionLevel::El0),
-            Some(SystemValue(0))
-        );
-        assert_eq!(
-            GuestInstruction::decode_el0(ProgramCounter(0), 0xf821_0002).class(),
-            InstructionClass::Exit(ExitReason::Undefined)
-        );
-        assert_eq!(
-            GuestInstruction::decode_el0(ProgramCounter(0), 0x9ac1_4c02).class(),
-            InstructionClass::Exit(ExitReason::RegisterCompute)
-        );
+    fn the_kernel_finds_what_a_program_is_told_of() {
+        let read = |register| read_id(numbered(register)).expect("it's there").0;
+        let needed = SHOWN.iter().chain([&SAYS_WHICH]);
+        assert_eq!(lacks(needed, read), None);
+        assert_eq!(read(0xc030), 0x21_1120, "ID_AA64ISAR0_EL1");
+        assert_eq!(read(0xc020), 0x11, "all ones would say that it has no FP");
     }
 }

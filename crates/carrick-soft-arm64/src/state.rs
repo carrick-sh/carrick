@@ -1,10 +1,10 @@
 //! Virtual EL0/EL1 state. Arm ARM DDI0487G.a D1.6 (PSTATE), C5.2
 //! (special-purpose registers), D13.2 (EL1 registers). No host register access.
+use crate::cpu_profile;
 use crate::exception::Syndrome;
 use crate::gic::{GicCpuInterface, VIRTUAL_TIMER_INTID};
 use crate::{
-    GUEST_CPU_PROFILE, NamedSystemRegister, OperandRegister, SystemDirection, SystemRegister,
-    VectorRegister,
+    NamedSystemRegister, OperandRegister, SystemDirection, SystemRegister, VectorRegister,
 };
 
 macro_rules! domain {
@@ -511,9 +511,8 @@ impl CpuState {
         direction: SystemDirection,
         rt: OperandRegister,
     ) -> bool {
-        let has = GUEST_CPU_PROFILE.read_id(r, ExceptionLevel::El1).is_some()
-            || is_physical_count(r)
-            || Slot::decode(r).is_some();
+        let has =
+            cpu_profile::read_id(r).is_some() || is_physical_count(r) || Slot::decode(r).is_some();
         let value = self.read_operand(rt).0;
         has && (direction == SystemDirection::Read
             || match Slot::decode(r) {

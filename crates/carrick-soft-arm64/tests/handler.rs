@@ -1185,14 +1185,34 @@ fn el0_crc32_and_crc32c_match_standard_check_values() {
     }
 }
 
+/// A program can't read what the CPU says of itself. The kernel hears which register it wanted, and where the answer goes.
 #[test]
-fn el0_reads_virtual_cpu_identity_through_the_instruction_handler() {
+fn a_program_that_reads_an_id_register_asks_the_kernel() {
+    // The syndrome's details: which of the five numbers is where, the program's register, and that it's a read.
+    let details = |op1: u64, crm: u64, op2: u64, rt: u64| {
+        3 << 20 | op2 << 17 | op1 << 14 | rt << 5 | crm << 1 | 1
+    };
+    for (name, word, details) in [
+        ("mrs x3, ID_AA64ISAR0_EL1", 0xd538_0603, details(0, 6, 0, 3)),
+        ("mrs x4, ID_AA64PFR0_EL1", 0xd538_0404, details(0, 4, 0, 4)),
+        ("mrs x5, MPIDR_EL1", 0xd538_00a5, details(0, 0, 5, 5)),
+        ("mrs x6, S3_0_C0_C1_0", 0xd538_0106, details(0, 1, 0, 6)),
+        ("mrs x7, CLIDR_EL1", 0xd539_0027, details(1, 0, 1, 7)),
+    ] {
+        let mut rig = Rig::el0();
+        assert_eq!(rig.run(word), Outcome::Fault, "{name}");
+        assert_eq!(rig.pc(), VBAR + 0x400, "{name}");
+        assert_eq!(rig.cpu.el1.elr, ProgramCounter(PC), "{name}");
+        let want = Syndrome(0x18 << 26 | 1 << 25 | details);
+        assert_eq!(rig.cpu.el1.esr, want, "{name}");
+    }
     let mut rig = Rig::el0();
-    assert_eq!(rig.run(0xd538_0603), Outcome::Continue); // ID_AA64ISAR0_EL1
-    assert_eq!(rig.pc(), PC + 4);
-    assert_eq!(rig.get(3) & (0xff << 16), 1 << 16); // CRC32 present, LSE absent
-    assert_eq!(rig.run(0xd538_0404), Outcome::Continue); // ID_AA64PFR0_EL1
-    assert_eq!(rig.get(4), 0); // scalar FP and Advanced SIMD present
+    assert_eq!(rig.run(0xd518_0603), Outcome::Fault); // msr ID_AA64ISAR0_EL1, x3
+    assert_eq!(rig.cpu.el1.esr, Syndrome(1 << 25), "nobody may write it");
+    // The kernel reads what the program will hear.
+    let mut rig = Rig::el1();
+    assert_eq!(rig.run(0xd538_0603), Outcome::Continue);
+    assert_eq!(rig.get(3), 0x21_1120);
 }
 
 #[test]
@@ -1206,15 +1226,13 @@ fn prefetch_modes_ignore_unmapped_addresses() {
 }
 
 #[test]
-fn el0_ldadd_raises_undefined_before_accessing_memory() {
+fn a_program_adds_with_one_instruction() {
     let mut rig = Rig::el0();
     rig.memory.put(0x10000, 40);
     rig.set(0, 0x10000);
     rig.set(1, 2);
-    assert_eq!(rig.run(0xf821_0002), Outcome::Fault);
-    assert_eq!(rig.cpu.el1.esr, Syndrome(0x0200_0000));
-    assert_eq!(rig.cpu.el1.elr, ProgramCounter(PC));
-    assert_eq!(rig.memory.get(0x10000), 40);
+    assert_eq!(rig.run(0xf821_0002), Outcome::Continue); // ldadd x1, x2, [x0]
+    assert_eq!([rig.get(2), rig.memory.get(0x10000)], [40, 42]);
 }
 
 #[test]
@@ -1233,7 +1251,7 @@ fn el0_physical_counter_obeys_cntkctl_and_uses_the_virtual_clock() {
 }
 
 #[test]
-fn lse_cas_and_rmw_operations_execute_architecturally_and_gate_el0() {
+fn lse_cas_and_rmw_operations_execute_architecturally() {
     let mut r = Rig::el1();
     let addr = 0x10000u64;
     r.set(3, addr);
@@ -1335,24 +1353,13 @@ fn lse_cas_and_rmw_operations_execute_architecturally_and_gate_el0() {
         "CAS on reserved granule must clear local ExclusiveMonitor"
     );
 
-    // 5. EL0 refuses LSE CAS and RMW when ATOMICS is absent from GUEST_CPU_PROFILE.
+    // 5. EL0 has them too.
     let mut el0 = Rig::el0();
     el0.set(3, addr);
-    assert_eq!(el0.run(0xc8e1_fc62), Outcome::Fault); // casal at EL0 traps UNDEF
-    assert_eq!(el0.cpu.pstate.el, ExceptionLevel::El1);
-    assert_eq!(
-        el0.cpu.el1.esr.0 >> 26,
-        0x00,
-        "EL0 CAS without ATOMICS must raise EC=0x00"
-    );
-
-    let mut el0_swp = Rig::el0();
-    el0_swp.set(3, addr);
-    assert_eq!(el0_swp.run(0xf821_8062), Outcome::Fault); // swp at EL0 traps UNDEF
-    assert_eq!(el0_swp.cpu.pstate.el, ExceptionLevel::El1);
-    assert_eq!(
-        el0_swp.cpu.el1.esr.0 >> 26,
-        0x00,
-        "EL0 SWP without ATOMICS must raise EC=0x00"
-    );
+    el0.memory.put(addr, 7);
+    el0.set(1, 7);
+    el0.set(2, 8);
+    assert_eq!(el0.run(0xc8e1_fc62), Outcome::Continue); // casal x1, x2, [x3]
+    assert_eq!(el0.run(0xf821_8062), Outcome::Continue); // swp x1, x2, [x3]
+    assert_eq!([el0.get(1), el0.get(2), el0.memory.get(addr)], [7, 8, 7]);
 }

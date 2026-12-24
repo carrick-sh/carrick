@@ -5,5 +5,5 @@ carrick_wire::mistakes! {
         says "the first wrong one is"] only_on "x86_64";
     /// The kernel knows what an arm64 program asks its CPU, and ends it as if Linux had no answer.
     NoIdRegisterAnswers => ["carrick-ladder arm64_cpu::linux_answers_for_the_cpu"
-        says "carrick's answers to"] only_on "aarch64";
+        says "carrick's answers to"] only_on "aarch64-linux";
 }

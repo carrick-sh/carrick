@@ -71,4 +71,7 @@ carrick_wire::mistakes! {
     /// The same, for the address spaces that aren't running.
     LinksKeepBlocksElsewhere => ["carrick-soft-arm64 a_block_goes_from_every_address_space" says "links hold what has gone"] only_on "aarch64-linux";
     KickIsForgotten => ["carrick-soft-arm64 kick_before_entry" says "it ran a block after a kick"] only_on "aarch64-linux";
+    /// The kernel doesn't hear which ID register a program wanted to read.
+    NobodyAsksTheKernel => [
+        "carrick-soft-arm64 a_program_that_reads_an_id_register_asks_the_kernel" says "mrs x3, ID_AA64ISAR0_EL1"];
 }
