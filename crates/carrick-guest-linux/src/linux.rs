@@ -13,7 +13,7 @@ use carrick_kernel::*;
 use carrick_linux_abi::{Errno, Features, LINUX, Payload, Signal, Status};
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
-use carrick_wire::{End, PersonalityName, StartError, must, stop, wrong};
+use carrick_wire::{Count, End, PersonalityName, StartError, must, stop, wrong};
 use core::fmt::Write;
 
 /// For one kernel. `door` has its calls, and those that nobody has written yet answer ENOSYS.
@@ -91,17 +91,18 @@ impl<S: Sys> LinuxThread<S> {
             },
             pipe: pipe.clone(),
             memory: memory.clone(),
-            signal: signal.clone(),
-            start: start.clone(),
+            signal: signal.copy(at)?,
+            start: start.copy(at),
         };
+        let (signal, start) = (self.signal.copy(at), self.start.for_a_child(at));
         let thread = |process| LinuxThread {
             process,
             family: self.family.clone(),
             files: self.files.clone(),
             pipe: self.pipe.clone(),
             memory: self.memory.clone(),
-            signal: self.signal.clone(),
-            start: self.start.clone(),
+            signal,
+            start,
         };
         let process = Ref::new(at, &linux.processes, process)?;
         linux.roles(at, process, thread)
@@ -134,7 +135,7 @@ where
             files: files::OfProcess::first(at, &self.files, &what.stdio)?,
             pipe: Default::default(),
             memory: Default::default(),
-            signal: Default::default(),
+            signal: signal::OfProcess::new(at)?,
             start: Default::default(),
         };
         let thread = |process| LinuxThread {
@@ -190,8 +191,8 @@ pub(crate) struct LinuxThread<S: Sys> {
     pub(crate) files: files::OfThread,
     pub(crate) pipe: pipe::OfThread,
     pub(crate) memory: memory::OfThread,
-    pub(crate) signal: signal::OfThread,
-    pub(crate) start: start::OfThread,
+    pub(crate) signal: signal::OfThread<S>,
+    pub(crate) start: start::OfThread<S>,
 }
 impl<S: Sys> Pooled for LinuxThread<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -204,10 +205,15 @@ where
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         door::enter(cx, self)
     }
-    /// The program can't handle a signal before slice 5. So each does what it does to a program that has said
-    /// nothing about it, and all of these end it: signal(7).
+    /// Each of these signals ends the program: signal(7). It doesn't help to ignore one that comes from a fault, or to hold
+    /// it back. If the program has a handler, Linux runs that, and nobody has written it before slice 5. So the program ends
+    /// all the same, and it's counted.
     fn trouble(&self, cx: &mut Cx<'_, S>, t: Trouble) {
-        cx.end_process(Status::Signalled(signal(t)).into())
+        let signal = signal(t);
+        if signal::has_handler(cx, self, signal) && !wrong!(AHandlerIsForgotten) {
+            S::count(Count::UnknownCall)
+        }
+        cx.end_process(Status::Signalled(signal).into())
     }
     fn attention(&self, _: &mut Cx<'_, S>, _: Alerts) {
         stop("nobody posts an alert to a Linux thread yet")
@@ -237,8 +243,8 @@ pub(crate) struct LinuxProcess<S: Sys> {
     pub(crate) files: files::OfProcess<S>,
     pub(crate) pipe: pipe::OfProcess,
     pub(crate) memory: memory::OfProcess,
-    pub(crate) signal: signal::OfProcess,
-    pub(crate) start: start::OfProcess,
+    pub(crate) signal: signal::OfProcess<S>,
+    pub(crate) start: start::OfProcess<S>,
 }
 impl<S: Sys> Pooled for LinuxProcess<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {

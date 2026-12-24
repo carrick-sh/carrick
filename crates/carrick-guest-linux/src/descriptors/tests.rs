@@ -12,6 +12,7 @@ use carrick_ladder::{
 use carrick_mem::Pool;
 use carrick_wire::Count;
 use std::{
+    cell::Cell,
     collections::BTreeSet,
     sync::{
         LazyLock,
@@ -708,6 +709,8 @@ fn a_reserved_number_is_nobodys() {
             assert_eq!(over(0, 2), Err(Errno::EBUSY), "dup2 onto a reserved one");
             assert_eq!(over(2, 2).err(), BAD);
             assert_eq!(over(2, 1).err(), BAD);
+            let above = files.dup_over(at, fd(0), fd(2), Limit(2), KEEPS);
+            assert_eq!(above.err(), BAD, "the limit comes first");
 
             let child = files.copy_for_a_child(at).expect("memory");
             let two = [(0, 0), (1, 1), (3, 0)];
@@ -715,18 +718,24 @@ fn a_reserved_number_is_nobodys() {
             let lowest = child.dup(at, fd(1), from(0), KEEPS);
             assert_eq!(lowest, Ok(fd(2)), "it's free in a child");
 
-            // Whoever closes everything leaves it alone.
-            let range = FdRange {
-                first: fd(1),
-                last: fd(9),
-            };
-            let only_on_exec = false;
-            files.close_range(at, range, CloseRangeFlags { only_on_exec });
+            // Whoever closes everything leaves it alone, and whoever marks everything marks it too.
+            for only_on_exec in [true, false] {
+                let (first, last) = (fd(1), fd(9));
+                files.close_range(
+                    at,
+                    FdRange { first, last },
+                    CloseRangeFlags { only_on_exec },
+                );
+                let next = files.closes_on_exec(at, fd(3)).ok();
+                let want = only_on_exec.then_some(CLOSES);
+                assert_eq!(next, want, "what is behind a reserved one");
+            }
             files.close_for_exec(at);
             let file = files.get(at, fd(0)).expect("it's open");
-            fill(at, &files, one, file, CLOSES);
+            fill(at, &files, one, file, KEEPS);
             assert_eq!(names(at, &files, &all), [(0, 0), (2, 0)]);
-            assert_eq!(files.closes_on_exec(at, fd(2)), Ok(CLOSES));
+            let marked = files.closes_on_exec(at, fd(2));
+            assert_eq!(marked, Ok(CLOSES), "marked before its file was there");
         })
     })
 }
@@ -788,6 +797,117 @@ fn an_undone_call_closes_no_strangers_file() {
                     }
                     let file = null(at);
                     assert_eq!(shared.open(at, file, from(0), KEEPS), Ok(fd(2)));
+                    come(&meeting)
+                }
+            })
+        },
+    )
+}
+/// Memory for a number is there once it's reserved. If there's none for the second one, the first is free again.
+#[test]
+fn a_reserved_number_needs_no_more_memory() {
+    alone(
+        "descriptors::tests::a_reserved_number_needs_no_more_memory",
+        || {
+            on(1, |_, at| {
+                let (files, all) = with_files(at, 2);
+                let mut two = |rooms| {
+                    let new = [0, 1].map(|n| Descriptor {
+                        file: all[n].clone(),
+                        closes: KEEPS,
+                    });
+                    let done = with_rooms(at, rooms, |at| {
+                        files.open_new(at, |at| at, from(0), |_, _| Ok(new))
+                    });
+                    (done, names(at, &files, &all))
+                };
+                for rooms in [0, 1, 2] {
+                    let mut want = vec![(0, 0), (1, 1)];
+                    let done = if rooms == 2 {
+                        want.extend([(2, 0), (3, 1)]);
+                        Ok(())
+                    } else {
+                        Err(Errno::ENOMEM)
+                    };
+                    assert_eq!(two(rooms), (done, want), "with {rooms} rooms");
+                }
+            })
+        },
+    )
+}
+/// A lower number becomes free after the first one has been reserved.
+#[test]
+fn the_second_number_is_the_lowest_too() {
+    alone(
+        "descriptors::tests::the_second_number_is_the_lowest_too",
+        || {
+            on(1, |_, at| {
+                let (files, all) = with_files(at, 5);
+                let asked = Cell::new(0);
+                let done = files.open_new(
+                    at,
+                    |at| {
+                        asked.set(asked.get() + 1);
+                        if asked.get() == 2 {
+                            assert_eq!(files.close(at, fd(3)), Ok(()))
+                        }
+                        at
+                    },
+                    from(0),
+                    |_, both| {
+                        assert_eq!(both, [fd(5), fd(3)]);
+                        Ok([0, 1].map(|n| Descriptor {
+                            file: all[n].clone(),
+                            closes: KEEPS,
+                        }))
+                    },
+                );
+                assert_eq!(done, Ok::<_, Errno>(()));
+            })
+        },
+    )
+}
+/// Between the first file and the second, another CPU wants to fork. It has to wait for the lock, so its child has both.
+#[test]
+fn a_child_gets_both_files_or_none() {
+    alone(
+        "descriptors::tests::a_child_gets_both_files_or_none",
+        || {
+            let (shared, meeting) = (LazyLock::new(Files::<Fake>::new), Barrier::new());
+            on(2, |cpu, at| {
+                if cpu == 0 {
+                    let two = [0, 1].map(|_| {
+                        let fd = shared.reserve(at, from(0)).expect("all are free");
+                        let (file, closes) = (null(at), KEEPS);
+                        (fd, Descriptor { file, closes })
+                    });
+                    let between = |(n, _): &(usize, _)| {
+                        if *n == 1 {
+                            come(&meeting);
+                            come(&meeting)
+                        }
+                    };
+                    let two = two.into_iter().enumerate().inspect(between);
+                    shared.fill(at, two.map(|(_, one)| one));
+                    come(&meeting);
+                    shared.close_all(at)
+                } else {
+                    come(&meeting);
+                    let mut waited = false;
+                    let waits = || {
+                        waited = true;
+                        come(&meeting)
+                    };
+                    let copy = || shared.copy_for_a_child(at).expect("memory");
+                    let child = Fake::during(Place::Spins, waits, copy);
+                    if !waited {
+                        come(&meeting)
+                    }
+                    let there = [0, 1].map(|n| child.get(at, fd(n)).is_ok());
+                    assert_eq!(there, [true; 2], "a child has one of two files");
+                    assert!(waited, "nobody met");
+                    drop(child);
+                    drain(at);
                     come(&meeting)
                 }
             })

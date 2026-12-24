@@ -67,4 +67,14 @@ carrick_wire::mistakes! {
     AReservedNumberIsLost => ["carrick-guest-linux descriptors::tests::two_numbers_or_none"
             says "both are free again",
         "carrick-ladder a_pipe_that_fails_leaves_no_number" says "nobody has a number"];
+    /// `close_range` leaves out a number whose file isn't there yet, also if it only marks. So the file stays open over an
+    /// `execve`.
+    NobodyMarksAReservedNumber => ["carrick-guest-linux descriptors::tests::a_reserved_number_is_nobodys"
+        says "marked before its file was there"];
+    /// The files are made, and only then is there memory for their numbers, or not.
+    FillNeedsMemory => ["carrick-guest-linux descriptors::tests::a_reserved_number_needs_no_more_memory"
+        says "there is memory for a file"];
+    /// One end of a pipe is there before the other, and a fork comes in between.
+    FillsOneByOne => ["carrick-guest-linux descriptors::tests::a_child_gets_both_files_or_none"
+        says "a child has one of two files"];
 }

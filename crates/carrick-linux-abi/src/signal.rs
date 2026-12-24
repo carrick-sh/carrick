@@ -55,6 +55,10 @@ impl Signal {
     pub const fn get(self) -> u8 {
         self.0
     }
+    /// All 64, from the first on.
+    pub fn all() -> impl Iterator<Item = Signal> {
+        (1..=64).filter_map(Signal::new)
+    }
 }
 /// What `rt_sigaction` wants. It answers EINVAL to anything else.
 impl OnlyHere for Signal {}
@@ -94,6 +98,15 @@ impl SignalSet {
         SignalSet(self.0 & !others.0)
     }
 }
+impl SignalSet {
+    /// SIGKILL and SIGSTOP. Nobody can hold them back, or say what should be done with them: signal(7).
+    pub fn unstoppable() -> SignalSet {
+        if wrong!(AnySignalCanBeHeldBack) {
+            return SignalSet::EMPTY;
+        }
+        SignalSet::from(Signal::SIGKILL).with(Signal::SIGSTOP.into())
+    }
+}
 impl From<Signal> for SignalSet {
     fn from(one: Signal) -> SignalSet {
         let number = u32::from(one.get());
@@ -103,5 +116,39 @@ impl From<Signal> for SignalSet {
             number.wrapping_sub(1)
         };
         SignalSet(1u64.wrapping_shl(bit))
+    }
+}
+
+/// What a thread wants to do with the signals that it holds back: sigprocmask(2). Linux looks at the low half only, and
+/// answers EINVAL to any other number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaskChange {
+    Block,
+    Unblock,
+    Set,
+}
+impl MaskChange {
+    /// What it holds back from now on, if it's `now` and the program names `these`. Whoever names a signal that is
+    /// [`unstoppable`](SignalSet::unstoppable) hears nothing of it.
+    #[must_use]
+    pub fn of(self, now: SignalSet, these: SignalSet) -> SignalSet {
+        let these = these.without(SignalSet::unstoppable());
+        match self {
+            MaskChange::Block if wrong!(ABlockForgetsTheOthers) => these,
+            MaskChange::Block => now.with(these),
+            MaskChange::Unblock => now.without(these),
+            MaskChange::Set => these,
+        }
+    }
+}
+impl OnlyHere for MaskChange {}
+impl FromArg for MaskChange {
+    fn from_arg(raw: u64) -> Option<MaskChange> {
+        match low_half(raw) {
+            0 => Some(MaskChange::Block),
+            1 => Some(MaskChange::Unblock),
+            2 => Some(MaskChange::Set),
+            _ => None,
+        }
     }
 }

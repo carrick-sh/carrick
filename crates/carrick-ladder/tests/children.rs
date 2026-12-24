@@ -101,6 +101,11 @@ impl Work {
 ///
 /// Each time that costs exactly the same. If a change makes it cost something else, the numbers here change with it, and
 /// whoever reads that change sees it.
+///
+/// Both CPUs do the same work, but each has a file of its own, and that changes the frames. The one for x86-64 has a part
+/// more, its `.got`: a page and a list of pages, and a list more in each child. The one for arm64 has a second page of code,
+/// and is longer than two pages, so its launch is copied into four frames and not into two. With one fork that is three
+/// frames each, and with two it's four and three.
 #[test]
 fn the_first_child() {
     let first = |alone| Work {
@@ -112,7 +117,7 @@ fn the_first_child() {
     let second = |alone| Work {
         calls: 10,
         pages_copied: 3,
-        frames: 77,
+        frames: if cfg!(target_arch = "x86_64") { 77 } else { 76 },
         alone,
     };
     let hosts = |faults, flushes| Alone {
@@ -131,12 +136,7 @@ fn the_first_child() {
             ] {
                 let counts = as_on_linux(cpus, case(name));
                 let did = Work::of(&counts, cpus);
-                if cfg!(target_arch = "x86_64") {
-                    assert_eq!(did, work, "{name} on {cpus} CPUs: {counts:?}")
-                } else if round < 2 {
-                    // Another file, and another number of pages. Nobody has run this on a Mac yet.
-                    eprintln!("{name} on {cpus} CPUs: {did:?}")
-                }
+                assert_eq!(did, work, "{name} on {cpus} CPUs: {counts:?}")
             }
         }
     })

@@ -11,7 +11,7 @@ use carrick_linux_abi::{
 };
 use carrick_mem::{Array, Map, NoMemory, Pooled, Ref, Sys, Vacant};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, Top, Until};
-use carrick_wire::{StreamId, check, must, wrong};
+use carrick_wire::{StreamId, check, must, stop, wrong};
 use core::{iter, ops::ControlFlow, time::Duration};
 
 /// What a descriptor stands for. `dup` and a fork share it with its flags, and whoever is in the middle of a call has it
@@ -172,8 +172,9 @@ pub(crate) struct Descriptor<S: Sys> {
 /// What a number that isn't free stands for.
 enum Entry<S: Sys> {
     Open(Descriptor<S>),
-    /// A call has it, and hasn't got its file yet. A program can't use the number, close it or cover it.
-    Reserved,
+    /// A call has it, and hasn't got its file yet. A program can't use the number, close it or cover it. But
+    /// close_range(2) can mark it for `execve` already, and its file is marked then.
+    Reserved(CloseOnExec),
 }
 type Room<S> = Vacant<Fd, Entry<S>, S>;
 struct Table<S: Sys> {
@@ -286,22 +287,26 @@ impl<S: Sys> Files<S> {
         }
     }
     fn reserve(&self, at: &mut At<'_, Top>, numbers: Numbers) -> Result<Fd, Errno> {
-        self.add(at, numbers, |_| Ok(Entry::Reserved))
+        self.add(at, numbers, |_| Ok(Entry::Reserved(CloseOnExec(false))))
     }
     /// All in one hold, so that no fork comes in between. It needs no memory, so it can't fail any more.
     fn fill(&self, at: &mut At<'_, Top>, all: impl Iterator<Item = (Fd, Descriptor<S>)>) {
-        self.table.with(at, |table, _| {
-            for (fd, descriptor) in all {
-                let entry = must(table.all.get_mut(&fd), "a reserved number stays");
-                check(matches!(entry, Entry::Reserved), "only its owner fills it");
-                *entry = Entry::Open(descriptor)
+        let mut all = all;
+        if wrong!(FillNeedsMemory) {
+            drop(must(Room::<S>::new(at).ok(), "there is memory for a file"))
+        }
+        if wrong!(FillsOneByOne) {
+            for one in all.by_ref() {
+                self.table.with(at, |table, _| table.fill(one))
             }
-        })
+        }
+        self.table
+            .with(at, |table, _| all.for_each(|one| table.fill(one)))
     }
     fn give_back(&self, at: &mut At<'_, Top>, all: impl Iterator<Item = Fd>) {
         self.table.with(at, |table, _| {
             for fd in all {
-                let reserved = matches!(table.take_out(fd), Some(Entry::Reserved));
+                let reserved = matches!(table.take_out(fd), Some(Entry::Reserved(_)));
                 check(reserved, "only its owner gives it back")
             }
         })
@@ -342,7 +347,7 @@ impl<S: Sys> Files<S> {
             let free = early.or_else(|| table.lowest_free(numbers));
             let fd = free.ok_or(Errno::EMFILE)?;
             let room = room.map_err(no_memory)?;
-            if wrong!(AReservationIsALook) && matches!(entry, Entry::Reserved) {
+            if wrong!(AReservationIsALook) && matches!(entry, Entry::Reserved(_)) {
                 return Ok(fd);
             }
             let before = table.all.insert(room, fd, entry);
@@ -377,7 +382,7 @@ impl<S: Sys> Files<S> {
             if !is_below(new, below) {
                 return Err(Errno::EBADF);
             }
-            let reserved = matches!(table.all.get(&new), Some(Entry::Reserved));
+            let reserved = matches!(table.all.get(&new), Some(Entry::Reserved(_)));
             if reserved && !wrong!(DupCoversAReservedNumber) {
                 return Err(Errno::EBUSY);
             }
@@ -434,8 +439,14 @@ impl<S: Sys> Files<S> {
             }
             if !only_on_exec || wrong!(CloseRangeAlwaysCloses) {
                 drop(table.remove(fd))
-            } else if let Some(descriptor) = table.descriptor_mut(fd) {
-                descriptor.closes = CloseOnExec(true)
+            } else {
+                match table.all.get_mut(&fd) {
+                    Some(Entry::Open(Descriptor { closes, .. })) => *closes = CloseOnExec(true),
+                    Some(Entry::Reserved(closes)) if !wrong!(NobodyMarksAReservedNumber) => {
+                        *closes = CloseOnExec(true)
+                    }
+                    Some(Entry::Reserved(_)) | None => {}
+                }
             }
             ControlFlow::Continue(())
         })
@@ -575,6 +586,15 @@ impl<S: Sys> Table<S> {
         }
         self.take_out(fd)
     }
+    fn fill(&mut self, (fd, descriptor): (Fd, Descriptor<S>)) {
+        let entry = must(self.all.get_mut(&fd), "a reserved number stays");
+        let Entry::Reserved(CloseOnExec(marked)) = *entry else {
+            stop("only its owner fills a reserved number")
+        };
+        let Descriptor { file, closes } = descriptor;
+        let closes = CloseOnExec(closes.0 || marked);
+        *entry = Entry::Open(Descriptor { file, closes })
+    }
     fn take_out(&mut self, fd: Fd) -> Option<Entry<S>> {
         let gone = self.all.remove(&fd)?;
         if !wrong!(CloseHidesTheNumber) {
@@ -588,13 +608,13 @@ impl<S: Sys> Table<S> {
     fn descriptor(&self, fd: Fd) -> Result<&Descriptor<S>, Errno> {
         match self.all.get(&fd) {
             Some(Entry::Open(descriptor)) => Ok(descriptor),
-            Some(Entry::Reserved) | None => Err(Errno::EBADF),
+            Some(Entry::Reserved(_)) | None => Err(Errno::EBADF),
         }
     }
     fn descriptor_mut(&mut self, fd: Fd) -> Option<&mut Descriptor<S>> {
         match self.all.get_mut(&fd)? {
             Entry::Open(descriptor) => Some(descriptor),
-            Entry::Reserved => None,
+            Entry::Reserved(_) => None,
         }
     }
     /// Those that are open.
@@ -605,7 +625,7 @@ impl<S: Sys> Table<S> {
         self.entries_from(from)
             .filter_map(|(fd, entry)| match entry {
                 Entry::Open(descriptor) => Some((fd, descriptor)),
-                Entry::Reserved => None,
+                Entry::Reserved(_) => None,
             })
     }
     fn entries_from(&self, mut from: Option<Fd>) -> impl Iterator<Item = (Fd, &Entry<S>)> {

@@ -97,14 +97,14 @@ fn a_call_is_its_features_on_both_cpus() {
     assert_eq!(x86(on_x86, ARGS).feature(), None, "write on x86-64");
     assert_eq!(arm(on_arm, ARGS).feature(), None, "write on arm64");
 }
-/// The first two rows are those of slices 1 and 2 in DESIGN.md, D7. No program asks for a call of the third row there,
-/// but #4438 has all of them.
+/// The first two rows are those of slices 1 and 2 in DESIGN.md, D7. The table hasn't got the first four of the third
+/// row, but #4438 has them. The last has a place because it belongs to a feature: it comes in slice 4.
 const SLICE: [&str; 3] = [
     "write exit_group",
-    "read close brk mmap munmap mprotect arch_prctl set_tid_address set_robust_list rseq prlimit64 getrandom uname \
+    "read close brk mmap munmap mprotect arch_prctl set_tid_address set_robust_list prlimit64 getrandom uname \
      fstat writev clone wait4 waitid exit getpid getppid gettid pipe2 dup dup2 dup3 fcntl rt_sigaction \
      rt_sigprocmask kill sched_yield umask poll ppoll sigaltstack",
-    "fork pipe tkill get_robust_list close_range readv",
+    "fork pipe tkill get_robust_list rseq close_range readv",
 ];
 /// syscalls(2) says of each that arm64 hasn't got it.
 const ONLY_X86: [&str; 5] = ["arch_prctl", "dup2", "fork", "pipe", "poll"];

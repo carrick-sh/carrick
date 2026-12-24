@@ -669,7 +669,7 @@ fn new_pipe<S: Sys>(
     closes: CloseOnExec,
     both: FileFlags,
 ) -> Result<(), Early> {
-    let (linux, numbers) = (me.process.linux, files::from(Fd::STDIN));
+    let (linux, numbers) = (me.process.linux, files::from(cx, me, Fd::STDIN));
     let open = &me.process.files.open;
     open.open_new(
         cx,
