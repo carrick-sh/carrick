@@ -739,6 +739,11 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("wait4")
     },
     Case {
+        name: "wait4-last-signals",
+        args: &["last-signals"],
+        ..Case::plain("wait4")
+    },
+    Case {
         name: "wait4-options",
         args: &["options"],
         ..Case::plain("wait4")
@@ -838,11 +843,14 @@ const UNFINISHED: &[(&str, Lacks)] = &[
     ("regroup", Lacks::As(Form::First)),
     ("regroup-ignored", Lacks::As(Form::First)),
     ("clones", Lacks::Everywhere),
+    // In a child it says that it has to be process 1, and ends.
+    ("wait4-last-signals", Lacks::As(Form::First)),
 ];
 
 /// Cases of slice 2 that say something else in a child of process 1, because they ask for what only process 1 has: signals from
 /// inside its container don't end it, it inherits orphans, it has no parent, and it can't have a sibling. Each has a record of
-/// its own for that. `groups`, `regroup`, `packs`, `strikes` and `targets` do nothing there but say that they have to be process 1.
+/// its own for that. `groups`, `regroup`, `packs`, `strikes`, `targets` and `wait4 last-signals` do nothing there but say that they have
+/// to be process 1.
 pub fn otherwise_in_a_child(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
     let cases = OTHERWISE_IN_A_CHILD.iter();
     cases.filter(move |case| case.spec().is_for(arch))
@@ -915,6 +923,11 @@ const OTHERWISE_IN_A_CHILD: &[Case] = &[
     Case {
         name: "clones-in-a-child",
         ..Case::plain("clones").in_a_child()
+    },
+    Case {
+        name: "wait4-last-signals-in-a-child",
+        args: &["last-signals"],
+        ..Case::plain("wait4").in_a_child()
     },
     Case {
         name: "mailboxregs-in-a-child",
