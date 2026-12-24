@@ -504,12 +504,13 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::CloseRange => (first..=second).contains(&ERROR),
         // Another descriptor may be a duplicate of 2, and then both have the same flags.
         Call::Fcntl => FileCommand::from_arg(second.into()) == Some(FileCommand::SetFlags),
-        Call::Fstat | Call::Poll | Call::Ppoll | Call::Wait4 => {
+        // So there is never a pipe that it could wait for: nothing else of it can take the two numbers.
+        Call::Fstat | Call::Poll | Call::Ppoll | Call::Wait4 | Call::Pipe | Call::Pipe2 => {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
         }
         // They change nothing that the program needs: 0 is the null device, so `read` brings no bytes.
-        Call::Read | Call::Write | Call::Writev | Call::Dup => false,
+        Call::Read | Call::Readv | Call::Write | Call::Writev | Call::Dup => false,
         // It came without a path, so it can't become anything.
         Call::Execve => false,
         Call::Getpid | Call::Getppid | Call::Gettid | Call::SetTidAddress => false,
@@ -520,8 +521,6 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::Waitid
         | Call::SchedYield
         | Call::Umask
-        | Call::Pipe
-        | Call::Pipe2
         | Call::Brk
         | Call::Mmap
         | Call::Munmap

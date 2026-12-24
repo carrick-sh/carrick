@@ -13,12 +13,15 @@ use std::{
     process::Command,
 };
 
-/// Linux's calls that do something. Whoever writes a call puts it here. `tests/linux.rs` asks a running kernel for all the
-/// others, and `docs/linux.md` has a line for each of these.
+/// Linux's calls that do something. Whoever writes a call puts it here. `tests/linux.rs` and `tests/features.rs` ask a running
+/// kernel for all the others, the second one without a real machine, and `docs/linux.md` has a line for each of these.
 pub const WRITTEN: &[Call] = &[
     Call::Write,
     Call::Writev,
     Call::Read,
+    Call::Readv,
+    Call::Pipe,
+    Call::Pipe2,
     Call::Close,
     Call::CloseRange,
     Call::Fstat,

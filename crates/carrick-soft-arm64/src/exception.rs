@@ -81,6 +81,8 @@ pub enum Exception {
     WaitTrap(WaitInstruction),
     IllegalExecutionState,
     PcAlignment,
+    /// An access through a stack pointer that isn't a multiple of 16.
+    StackAlignment,
     SystemAccess(SystemAccessException),
     Irq,
     Fiq,
@@ -134,6 +136,7 @@ pub fn syndrome(exception: Exception, origin: ExceptionLevel) -> Syndrome {
         ),
         Exception::IllegalExecutionState => (0x0e, 0),
         Exception::PcAlignment => (0x22, 0),
+        Exception::StackAlignment => (0x26, 0),
         Exception::SError => (0x2f, 0),
         Exception::Alignment { access, .. } => (
             0x24 + current,

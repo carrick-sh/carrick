@@ -267,7 +267,7 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 - **A copied page that may be executed** is published as code before it is filled in.
 - **The kernel's own copies repair pages too.** After a fork the child's page tables are empty and the parent's pages can't be written, so without that a child couldn't `write` a text that it hasn't touched, and `wait4` couldn't put a status into a page that is still shared. A copy that the CPU refuses repairs the page where it stopped, and copies up to its end in the same hold. No fork gets in between. Only what can't be repaired is an error, and `Fault` still says how much was copied before.
 
-*Tests, on both real machines and on the fake CPU:* `a_child_sees_what_was_there`, `both_write_and_neither_sees_it`, `each_step_costs_what_it_must`, `the_last_one_keeps_the_page`, `a_right_never_opens_a_shared_page`, `a_child_opens_what_it_never_touched`, `a_cut_mapping_forks_its_pages_once`, `a_fork_gives_back_every_frame`, `a_child_writes_from_a_page_it_never_touched`, `a_status_goes_into_a_shared_page`. *With two CPUs or three,* which really meet in every round: `a_fork_beside_a_writer`, `two_forks_of_one_space`, `two_cpus_break_one_page`, `a_reader_never_sees_the_old_page`, `an_old_page_goes_after_the_flush`, `parent_and_child_write_at_once`, `a_fork_beside_a_copy`, `a_copy_finds_what_another_cpu_has_mapped`. *Only on the fake CPU:* `a_fork_without_memory_leaves_the_parent`, `a_kill_ends_a_fork_within_a_turn`, `a_repair_without_memory_changes_nothing`, `a_copied_page_runs_its_own_code`, `a_child_runs_code_that_it_never_touched`, `no_memory_for_a_page_ends_the_program`. *Under Miri:* `the_last_owner_sees_what_the_others_did`. *Two models* check the rule, and not the code: `carrick-mem/tests/shared_page.rs` and `shared_count.rs`.
+*Tests, on both real machines and on the fake CPU:* `a_child_sees_what_was_there`, `both_write_and_neither_sees_it`, `each_step_costs_what_it_must`, `the_last_one_keeps_the_page`, `a_right_never_opens_a_shared_page`, `a_child_opens_what_it_never_touched`, `a_cut_mapping_forks_its_pages_once`, `a_fork_gives_back_every_frame`, `a_child_writes_from_a_page_it_never_touched`, `a_status_goes_into_a_shared_page`. *With two CPUs or three,* which really meet in every round: `a_fork_beside_a_writer`, `two_forks_of_one_space`, `two_cpus_break_one_page`, `a_reader_never_sees_the_old_page`, `an_old_page_goes_after_the_flush`, `parent_and_child_write_at_once`, `whoever_writes_first_copies`, `a_fork_beside_a_copy`, `a_copy_finds_what_another_cpu_has_mapped`. *Only on the fake CPU:* `a_fork_without_memory_leaves_the_parent`, `a_kill_ends_a_fork_within_a_turn`, `a_repair_without_memory_changes_nothing`, `a_copied_page_runs_its_own_code`, `a_child_runs_code_that_it_never_touched`, `no_memory_for_a_page_ends_the_program`. *Under Miri:* `the_last_owner_sees_what_the_others_did`. *Two models* check the rule, and not the code: `carrick-mem/tests/shared_page.rs` and `shared_count.rs`.
 
 *Planted:* `carrick-mem/src/mistakes.rs` has them, from `ACopyTriesOnce` to `ACopyKeepsTheOldPage`. Two of the plan's names are gone. `RefusedReadIsAFault` and `RefusedWriteIsAFault` are one line of code, `ACopyTriesOnce`, with a test for each direction. `SharesBeforeTheFlush` harms nobody as long as the flush comes before `duplicate` returns, because nobody has the child until then. `ForkDoesntFlush` does.
 
@@ -539,7 +539,7 @@ impl<S: Sys> Files<S> {
 
 **The search for the lowest free number** begins where the table is no longer full from 0 on. So a process that opens 524,288 files doesn't look at all of them each time. How long the lock is held with so many, and what may shorten that, is in #4652.
 
-*It has* `read`, `write`, `writev`, `close`, `close_range`, `dup`, `dup2`, `dup3`, `fcntl` (duplicate, descriptor flags, file flags), `fstat`, and `poll` and `ppoll`, which look once. A `poll` with a time to wait that finds nothing is an unwritten case until slice 5. Descriptor 0 is the null device (D7). What `fstat` says about it is in 2.0's table *(record)*. An output is a pipe to `fstat`, as it is under Docker *(record: `descriptors`)*, and its inode is the stream's own number.
+*It has* `read`, `readv`, `write`, `writev`, `close`, `close_range`, `dup`, `dup2`, `dup3`, `fcntl` (duplicate, descriptor flags, file flags), `fstat`, and `poll` and `ppoll`, which look once. A `poll` with a time to wait that finds nothing is an unwritten case until slice 5. Descriptor 0 is the null device (D7). What `fstat` says about it is in 2.0's table *(record)*. An output is a pipe to `fstat`, as it is under Docker *(record: `descriptors`)*, and its inode is the stream's own number.
 
 **A `writev` is one write,** as on Linux: up to 4,096 bytes lie side by side in the pipe, whoever else writes. So a `Transfer` can have several pieces. A write that mustn't wait (`O_NONBLOCK`) asks `Stream::write_at_once`, and answers EAGAIN if there is no room, or how much went in before. For another writer that copies just then it waits, as Linux does.
 
@@ -633,20 +633,23 @@ There is no "given to a sleeper", no "being filled" and no "growing". Whoever ha
 - **Whoever comes to the front looks,** so of two short sleepers both go, where Linux leaves the second one asleep. And a sleeper that was woken for a page goes behind the bytes of whoever was faster, if it fits there. On Linux it sleeps on. So some programs go on here that would sleep there.
 - **A sleeper that was woken and finds its page gone stays the first in line.** On Linux it usually goes to the back. With a long writer asleep, then a short one, then a newcomer that was faster, and then one more free page, the short one got that page in 1,272 of 1,278 rounds *(by the review of #4697, by hand)*. Here the long one always gets it, and the short one sleeps on. No program can count on Linux's order, because of the other 6.
 - **While the first in line doesn't fit, shorter ones behind it sleep too.** Linux does the same. But whoever comes new looks first, and goes past them all if it fits. So many short writes can starve a long one, here as there.
-- **Each pipe holds up to 16 frames,** and only the number of descriptors limits that. Linux also has a limit for each user: `pipe-user-pages-soft` in pipe(7). We need something like it before we run programs that nobody trusts.
+- **Each pipe holds up to 16 frames,** or 256 if its program asks for 1 MiB, and only the number of descriptors limits that. Linux also has a limit for each user: `pipe-user-pages-soft` in pipe(7). We need something like it before we run programs that nobody trusts.
 - **When the last reader goes, its pages stay until the last writer goes too.** No program can see that.
 
 **A copy that takes long keeps everybody at this pipe waiting,** with `O_NONBLOCK` too, as on Linux.
 
-- **Today it can't take long.** The worst is a page fault for each page that it touches. That needs a frame and a page table. It may wait while another thread of the same program forks or changes its mappings, which no other program and no host can hold up. At most 16 pages are written in one turn, and a reader takes no more than 16.
+- **Today it can't take long.** The worst is a page fault for each page that it touches. That needs a frame and a page table. It may wait while another thread of the same program forks or changes its mappings, which no other program and no host can hold up. At most as many pages are written in one turn as the pipe has, 16 or up to 256, and a reader takes no more.
 - **A kill ends the wait for the turn at once.** So whatever a copy does, everybody who waits for it can be ended.
 - **Slice 9 has to change this,** when a page may come from a folder on the host, and the host may hang. Then a call must have its program's pages before it takes the turn. If one has gone again by the time of the copy, it gives the turn back, brings the page in, and looks again.
 
 **For slice 5: a stop must end the wait in the line,** as a signal does, and the program lines up again when it goes on. Otherwise a stopped program would be the first in line, and hold up those behind it. On Linux it holds up nobody. That is the rest of #4662.
 
-- **`pipe2` needs two numbers before it can fail or succeed:** the flags come first (EINVAL), then the numbers (EMFILE), then the place (EFAULT). With one free, that one stays free, and with a bad address both are free again *(record: `pages`)*. To undo it with `close` is right only while the program has one thread. #4653 is for a number that is reserved first.
-- `F_GETPIPE_SZ` and `F_SETPIPE_SZ` as in pipe(7) *(record: `pages`)*. They come with the calls. Until then every pipe has 16 pages.
-- `O_DIRECT` is an unwritten case.
+- **`pipe2` needs two numbers before it can fail or succeed:** the flags come first (EINVAL), then the numbers (EMFILE), then the place (EFAULT). With one free, that one stays free, and with a bad address both are free again *(record: `pages`)*. So `pipe2` reserves both numbers first (`Files::open_new`, #4653). They are free again whenever it fails, also if its thread is killed.
+- **`F_GETPIPE_SZ` and `F_SETPIPE_SZ`** *(record: `pages`)*. A size is rounded up to a page, or two, or four, and so on. EBADF comes first, for what is no pipe, then EINVAL above 2^31, then EPERM above 1 MiB, and then EBUSY if the pages in the pipe don't fit. A page that has one byte left counts whole. A new size is one turn like any other: its memory is there before, the pages move, and both sides see what is there then. So a writer that sleeps goes on if the pipe grows, as on Linux (200 of 200, by hand). An output of the container is a pipe to a program, but its size is an unwritten case.
+- **`O_NONBLOCK` that comes while somebody sleeps** *(asked by hand on 7.0.14, x86-64, 60 times each)*. The flag wakes nobody. A writer asks for it again whenever some of its bytes have gone in and there's no more room, and then answers how much went in. So it takes a reader that frees a page. A reader never asks again, also if somebody else has taken the bytes. Here it's the same.
+- **A long write breathes** (`Cx::breathe`) once 1 MiB has gone in, as much as the largest pipe holds. It has neither the turn nor its place in the line then, and afterwards it stands behind the others in line. If it looked first, like a new write, a short sleeper could miss its page and never wake. The model has found that.
+- `O_DIRECT` is an unwritten case, and counted as such. So is each SIGPIPE until 2.7.
+- **`readv` belongs to slice 2 as well.** It's `read` with a list, and #4438's `fdio` calls it. The census never saw it. It fills one buffer after the other in one turn, so nobody else gets bytes from in between. It refuses the same lists as `writev`: real Linux answered both alike for 6,216 lists, among them all of up to four pieces from six kinds, with and without a hole in the list itself (7.0.14, by hand). `linux_reads_the_pieces_as_we_do` asks for the most important ones on every machine.
 
 *Tests:* `pipe/model.rs`, and on the fake CPU: `it_holds_pages_and_not_bytes`, `a_short_write_goes_in_whole_or_not_at_all`, `a_copy_that_faults_loses_nothing`, `the_end_comes_after_the_bytes`, `an_empty_pipe_keeps_no_frames`, `no_memory_for_a_page`, `no_memory_for_a_page_of_the_program`. Where CPUs meet:
 
@@ -661,7 +664,21 @@ Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_rea
 
 *Yardstick:* `bigread`, `dupclosestdin`, `pipeszcrossend`, `ppid`, `pidnsroot`, `forksnapshot`, `forkaltstack`, `forkfpregs` (arm64), and our `pipes`, `pages` and `sleepers`. *Exact:* a byte there and back is 2 wakes and no request. That has no test yet (#4725), and it's only exact on one CPU. A turn wakes the other side before it's given back, so on several CPUs the woken one may find the turn taken and sleep once more.
 
-`the_last_writer_ends_in_a_child` copies a process's descriptors as a fork does, and ends the copy as an exit does. A whole program that forks with a pipe comes with F4.
+`the_last_writer_ends_in_a_child` copies a process's descriptors as a fork does, and ends the copy as an exit does.
+
+*Tests of the calls,* with whole programs on the fake CPU (`fake_linux.rs` in the ladder):
+
+- `a_child_reads_what_its_parent_writes`: a parent writes, its child reads and ends, and the parent finds the end.
+- `the_last_of_two_children_ends_a_pipe`: one child has written and gone, and the other still has the end.
+- `a_writer_hears_how_much_went_in`: its reader goes while it sleeps in a full pipe. It hears a count, and then EPIPE. Two missing SIGPIPEs are counted, until 2.7.
+- `a_sleeping_writer_hears_of_its_flag`, `a_sleeping_reader_doesnt_hear_of_its_flag`, `a_long_write_breathes` and `who_breathes_goes_behind_the_others`, on one CPU, and `a_long_write_goes_on_where_it_was`, which compares each byte of over 2 MiB.
+- `pipe_makes_plain_ends`, and `what_a_pipe_cant_do_is_counted`.
+- `a_kill_finds_who_sleeps_at_a_pipe`: a parent and two children, all asleep.
+- `a_pipe_has_the_size_that_it_is_given`, and `a_pipe_grows_and_its_writer_goes_on`. `how_much_a_pipe_can_hold`, in `carrick-linux-abi`, asks real Linux too.
+- `one_read_fills_many_buffers`: `readv` and `writev`, and ends that never wait.
+- `a_pipe_that_fails_leaves_no_number`.
+
+*Planted:* `PipeForgetsItsFlags`, `AWriterForgetsItsFlags`, `PipeMarksItsEnds`, `PacketsAreBytes`, `AWriterAsksOnce`, `AReaderAsksAgain`, `AReadEndsWithAPage`, `ALongWriteNeverBreathes`, `ABreathStartsOver`, `ABreathGoesPast`, `NobodyMissesSigpipe`, `ANewSizeTellsNobody`, `ASmallPipeLosesPages`, and `AReservedNumberIsLost` (2.3). On real machines `programs_that_talk_through_pipes` runs `pingpong` and `thousand`. `pipes` needs SIGPIPE (2.7), `sleepers` needs `kill` too, and `pages` needs 2.2. `pipeszcrossend` waits for the start of an ordinary program.
 
 *Done when* they pass, and the count holds a million times.
 

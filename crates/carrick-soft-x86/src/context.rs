@@ -14,15 +14,15 @@ use carrick_soft::code::Changing;
 use carrick_soft::everyone::Alone;
 use carrick_soft::{Checked, Way};
 
+use crate::address::Linear;
 use crate::apic::{ApicCluster, ApicNode, LocalApic, TscClock};
-use crate::cflow::compute_effective_va;
 use crate::cpuid::DEFAULT_TSC_HZ;
 use crate::decode::gpr_index;
 use crate::emit::{EmitError, JitStage};
 use crate::mmu::{
     Cpl, CpuAccessMode, ExtentTable, FrameGpa, RootGpa, SOFT_TLB_OFFSET_MASK, SOFT_TLB_PAGE_MASK,
     SOFT_TLB_PAGE_SIZE, SoftAccessKind, SoftMmuMemory, SoftPageFault, SoftSeatError, SoftTlb,
-    SoftTlbStats, SoftVcpuSeat, SoftWalker, is_canonical_va,
+    SoftTlbStats, SoftVcpuSeat, SoftWalker,
 };
 use crate::segment::{Ring, Selector};
 use crate::span::{Pieces, Place, Source, Span};
@@ -1386,6 +1386,8 @@ const fn unpack_slow_path_meta(meta: u64) -> (u32, usize, u8, bool, bool) {
         ((meta >> 43) & 1) != 0,
     )
 }
+/// And this bit says that the operand lies [on the stack](crate::address::on_stack).
+pub(crate) const META_ON_STACK: u64 = 1 << 44;
 
 fn translate_active(
     ctx: &mut SoftCpuContext,
@@ -1461,16 +1463,23 @@ extern "sysv64" fn softcpu_mem_slow_path(
         record_exception(ctx, X86Exception::invalid_opcode(insn_va));
         return 0;
     }
-    let last_va = guest_va.wrapping_add((size - 1) as u64);
-    if !is_canonical_va(guest_va)
-        || !is_canonical_va(last_va)
-        || (align16 && (guest_va & 0xf) != 0)
+    if (align16 && (guest_va & 0xf) != 0)
         || ctx.active_mem_ptr.is_none()
         || ctx.active_translate_fn.is_none()
     {
         record_exception(ctx, X86Exception::general_protection(insn_va, 0));
         return 0;
     }
+    let at = if meta & META_ON_STACK != 0 {
+        Linear::stack(guest_va)
+    } else {
+        Linear::data(guest_va)
+    };
+    if let Err(exc) = at.checked(size, insn_va) {
+        record_exception(ctx, exc);
+        return 0;
+    }
+    let last_va = guest_va.wrapping_add((size - 1) as u64);
 
     // SDM Vol. 3A §6.15 (Vector 17): 128-bit legacy unaligned SIMD transfers (`MOVUPS`/`MOVUPD`/`MOVDQU`)
     // never generate `#AC`; aligned 128-bit transfers already faulted with `#GP(0)` above.
@@ -1711,8 +1720,8 @@ fn step_complex_inner(
 ) -> Result<(), X86Exception> {
     match insn.mnemonic() {
         Mnemonic::Clflush => {
-            let va = compute_effective_va(insn, ctx);
-            operand(ctx, va, 1, SoftAccessKind::Read, insn_va, false)?.flush_line();
+            let at = Linear::of(insn, ctx);
+            operand(ctx, at, 1, SoftAccessKind::Read, insn_va, false)?.flush_line();
             Ok(())
         }
         _ if crate::decode::is_fp_arithmetic(insn) => {
@@ -1726,7 +1735,7 @@ fn step_complex_inner(
             let value = if insn.op1_kind() == OpKind::Memory {
                 read_int(
                     ctx,
-                    compute_effective_va(insn, ctx),
+                    Linear::of(insn, ctx),
                     insn.memory_size().size(),
                     insn_va,
                 )?
@@ -1755,7 +1764,7 @@ fn step_complex_inner(
             let v = if insn.op1_kind() == OpKind::Memory {
                 read_int(
                     ctx,
-                    compute_effective_va(insn, ctx),
+                    Linear::of(insn, ctx),
                     insn.op0_register().size(),
                     insn_va,
                 )?
@@ -1787,7 +1796,7 @@ fn step_complex_inner(
             let new_rsp = ctx.gpr[reg::RSP].wrapping_sub(width as u64);
             write_int(
                 ctx,
-                new_rsp,
+                Linear::stack(new_rsp),
                 // SDM Vol. 2B PUSHF: the saved image clears RF and VM.
                 (ctx.rflags & 0x0024_7fd5) | 0x2,
                 width,
@@ -1799,7 +1808,7 @@ fn step_complex_inner(
         Mnemonic::Popfq | Mnemonic::Popf => {
             let is_64 = insn.mnemonic() == Mnemonic::Popfq;
             let (width, old_rsp) = (if is_64 { 8 } else { 2 }, ctx.gpr[reg::RSP]);
-            let popped = read_int(ctx, old_rsp, width, insn_va)?;
+            let popped = read_int(ctx, Linear::stack(old_rsp), width, insn_va)?;
             let mut mask: u64 = match (is_64, ctx.cpl == 0) {
                 (true, true) => 0x0025_7fd5,
                 (true, false) => 0x0024_0dd5,
@@ -1825,7 +1834,7 @@ fn step_complex_inner(
                 Register::RBP
             };
             let rbp = ctx.gpr[reg::RBP];
-            let value = read_int(ctx, rbp, saved.size(), insn_va)?;
+            let value = read_int(ctx, Linear::stack(rbp), saved.size(), insn_va)?;
             write_reg_sized(ctx, saved, value);
             ctx.gpr[reg::RSP] = rbp.wrapping_add(saved.size() as u64);
             Ok(())
@@ -1833,22 +1842,34 @@ fn step_complex_inner(
         Mnemonic::Enter => {
             let (alloc, nesting) = (u64::from(insn.immediate16()), insn.immediate8_2nd() & 0x1f);
             let (mut rsp, old_rbp) = (ctx.gpr[reg::RSP].wrapping_sub(8), ctx.gpr[reg::RBP]);
-            write_int(ctx, rsp, old_rbp, 8, insn_va)?;
+            write_int(ctx, Linear::stack(rsp), old_rbp, 8, insn_va)?;
             let frame_temp = rsp;
             if nesting > 0 {
                 let mut rbp_cur = old_rbp;
                 for _ in 1..nesting {
                     rbp_cur = rbp_cur.wrapping_sub(8);
-                    let slot = read_int(ctx, rbp_cur, 8, insn_va)?;
+                    let from = if wrong!(EnterReadsData) {
+                        Linear::data(rbp_cur)
+                    } else {
+                        Linear::stack(rbp_cur)
+                    };
+                    let slot = read_int(ctx, from, 8, insn_va)?;
                     rsp = rsp.wrapping_sub(8);
-                    write_int(ctx, rsp, slot, 8, insn_va)?;
+                    write_int(ctx, Linear::stack(rsp), slot, 8, insn_va)?;
                 }
                 rsp = rsp.wrapping_sub(8);
-                write_int(ctx, rsp, frame_temp, 8, insn_va)?;
+                write_int(ctx, Linear::stack(rsp), frame_temp, 8, insn_va)?;
             }
             // It stores nothing at the new top, but faults if nothing could be stored there.
             let top = rsp.wrapping_sub(alloc);
-            operand(ctx, top, 8, SoftAccessKind::Write, insn_va, false)?;
+            operand(
+                ctx,
+                Linear::stack(top),
+                8,
+                SoftAccessKind::Write,
+                insn_va,
+                false,
+            )?;
             ctx.gpr[reg::RBP] = frame_temp;
             ctx.gpr[reg::RSP] = top;
             Ok(())
@@ -1856,7 +1877,7 @@ fn step_complex_inner(
         Mnemonic::Maskmovdqu => step_maskmov(ctx, insn, insn_va),
         Mnemonic::Xlatb => {
             let addr = ctx.gpr[reg::RBX].wrapping_add(ctx.gpr[reg::RAX] & 0xff);
-            let b = read_int(ctx, addr, 1, insn_va)?;
+            let b = read_int(ctx, Linear::data(addr), 1, insn_va)?;
             ctx.gpr[reg::RAX] = (ctx.gpr[reg::RAX] & !0xff) | (b & 0xff);
             Ok(())
         }
@@ -2002,7 +2023,7 @@ fn step_x87(
             | Mnemonic::Fnstcw
             | Mnemonic::Fnstsw
     ) || (mmx && insn.op0_kind() == OpKind::Memory);
-    let ea = compute_effective_va(insn, ctx);
+    let ea = Linear::of(insn, ctx);
     let len = insn.memory_size().size();
     // The destination is looked up first, because the instruction pops only if it can store.
     let mut destination = None;
@@ -2040,7 +2061,7 @@ fn step_x87(
             run.working.0[8..16].copy_from_slice(&ip.to_le_bytes());
             run.working.0[6..8].copy_from_slice(&opcode.to_le_bytes());
             if memory {
-                run.working.0[16..24].copy_from_slice(&ea.to_le_bytes());
+                run.working.0[16..24].copy_from_slice(&ea.number().to_le_bytes());
             }
         }
     } else {
@@ -2103,12 +2124,12 @@ fn step_fp(
     }
     run.working.0[24..28].copy_from_slice(&masked.to_le_bytes());
     if (0..insn.op_count()).any(|i| insn.op_kind(i) == OpKind::Memory) {
-        let va = compute_effective_va(insn, ctx);
+        let at = Linear::of(insn, ctx);
         let size = insn.memory_size().size();
-        if size == 16 && va & 15 != 0 {
+        if size == 16 && at.number() & 15 != 0 {
             return Err(X86Exception::general_protection(ip, 0));
         }
-        operand(ctx, va, size, SoftAccessKind::Read, ip, true)?.load(&mut run.operand[..size]);
+        operand(ctx, at, size, SoftAccessKind::Read, ip, true)?.load(&mut run.operand[..size]);
     }
     // SAFETY: `prepare_block` made this immutable leaf for this
     // exact instruction; it touches only aligned FpRun storage and restores host FP state.
@@ -2197,8 +2218,8 @@ pub(crate) fn step_maskmov(
     // First it looks up every byte that the mask selects. Then it stores them, one by one.
     for commit in [false, true] {
         for i in (0..width).filter(|&i| mask[i] & 0x80 != 0) {
-            let va = addr.wrapping_add(i as u64);
-            let span = operand(ctx, va, 1, SoftAccessKind::Write, ip, false)?;
+            let at = Linear::data(addr.wrapping_add(i as u64));
+            let span = operand(ctx, at, 1, SoftAccessKind::Write, ip, false)?;
             if commit {
                 span.store(&data[i..=i]);
             }
@@ -2211,14 +2232,14 @@ pub(crate) fn step_maskmov(
 /// and the guest wants to know that, it says so.
 pub(crate) fn operand(
     ctx: &mut SoftCpuContext,
-    va: u64,
+    at: Linear,
     len: usize,
     kind: SoftAccessKind,
     insn_va: u64,
     alignment_check: bool,
 ) -> Result<Span<'_>, X86Exception> {
-    let last = va.wrapping_add(len.saturating_sub(1) as u64);
-    if !is_canonical_va(va) || !is_canonical_va(last) || ctx.active_translate_fn.is_none() {
+    let va = at.checked(len, insn_va)?;
+    if ctx.active_translate_fn.is_none() {
         return Err(X86Exception::general_protection(insn_va, 0));
     }
     let aligned = !alignment_check || ctx.check_alignment(va, len.min(8), insn_va).is_ok();
@@ -2236,23 +2257,23 @@ pub(crate) fn operand(
 
 fn read_int(
     ctx: &mut SoftCpuContext,
-    va: u64,
+    at: Linear,
     w: usize,
     insn_va: u64,
 ) -> Result<u64, X86Exception> {
     let mut buf = [0u8; 8];
-    operand(ctx, va, w, SoftAccessKind::Read, insn_va, true)?.load(&mut buf[..w]);
+    operand(ctx, at, w, SoftAccessKind::Read, insn_va, true)?.load(&mut buf[..w]);
     Ok(u64::from_le_bytes(buf))
 }
 
 fn write_int(
     ctx: &mut SoftCpuContext,
-    va: u64,
+    at: Linear,
     val: u64,
     w: usize,
     insn_va: u64,
 ) -> Result<(), X86Exception> {
-    operand(ctx, va, w, SoftAccessKind::Write, insn_va, true)?.store(&val.to_le_bytes()[..w]);
+    operand(ctx, at, w, SoftAccessKind::Write, insn_va, true)?.store(&val.to_le_bytes()[..w]);
     Ok(())
 }
 
@@ -2295,7 +2316,7 @@ fn read_op0_val(
     match insn.op0_kind() {
         OpKind::Register => Ok(read_reg_sized(ctx, insn.op0_register())),
         OpKind::Memory => {
-            let (ea, w) = (compute_effective_va(insn, ctx), insn.memory_size().size());
+            let (ea, w) = (Linear::of(insn, ctx), insn.memory_size().size());
             Ok((read_int(ctx, ea, w, insn_va)?, w))
         }
         _ => Err(X86Exception::invalid_opcode(insn_va)),
@@ -2311,7 +2332,7 @@ fn step_bit_scan(
 ) -> Result<(), X86Exception> {
     let width = insn.op0_register().size();
     let value = if insn.op1_kind() == OpKind::Memory {
-        read_int(ctx, compute_effective_va(insn, ctx), width, va)?
+        read_int(ctx, Linear::of(insn, ctx), width, va)?
     } else {
         read_reg_sized(ctx, insn.op1_register()).0
     };
@@ -2421,7 +2442,7 @@ fn step_push(
     };
     let width = if width == 2 { 2 } else { 8 };
     let new_rsp = ctx.gpr[reg::RSP].wrapping_sub(width as u64);
-    write_int(ctx, new_rsp, val, width, insn_va)?;
+    write_int(ctx, Linear::stack(new_rsp), val, width, insn_va)?;
     ctx.gpr[reg::RSP] = new_rsp;
     Ok(())
 }
@@ -2437,13 +2458,12 @@ fn step_pop(
         _ => return Err(X86Exception::invalid_opcode(insn_va)),
     };
     let (width, old_rsp) = (if is_16 { 2 } else { 8 }, ctx.gpr[reg::RSP]);
-    let popped = read_int(ctx, old_rsp, width, insn_va)?;
+    let popped = read_int(ctx, Linear::stack(old_rsp), width, insn_va)?;
     ctx.gpr[reg::RSP] = old_rsp.wrapping_add(width as u64);
     match insn.op0_kind() {
         OpKind::Register => write_reg_sized(ctx, insn.op0_register(), popped),
         OpKind::Memory => {
-            if let Err(e) = write_int(ctx, compute_effective_va(insn, ctx), popped, width, insn_va)
-            {
+            if let Err(e) = write_int(ctx, Linear::of(insn, ctx), popped, width, insn_va) {
                 ctx.gpr[reg::RSP] = old_rsp;
                 return Err(e);
             }
@@ -2516,17 +2536,17 @@ fn step_string_op(
         let (rsi, rdi) = (ctx.gpr[reg::RSI], ctx.gpr[reg::RDI]);
         match kind {
             0 => {
-                let v = read_int(ctx, rsi, width, insn_va)?;
-                write_int(ctx, rdi, v, width, insn_va)?;
+                let v = read_int(ctx, Linear::data(rsi), width, insn_va)?;
+                write_int(ctx, Linear::data(rdi), v, width, insn_va)?;
                 ctx.gpr[reg::RSI] = rsi.wrapping_add(delta);
                 ctx.gpr[reg::RDI] = rdi.wrapping_add(delta);
             }
             1 => {
-                write_int(ctx, rdi, ctx.gpr[reg::RAX], width, insn_va)?;
+                write_int(ctx, Linear::data(rdi), ctx.gpr[reg::RAX], width, insn_va)?;
                 ctx.gpr[reg::RDI] = rdi.wrapping_add(delta);
             }
             2 => {
-                let val = read_int(ctx, rsi, width, insn_va)?;
+                let val = read_int(ctx, Linear::data(rsi), width, insn_va)?;
                 let r = match width {
                     1 => Register::AL,
                     2 => Register::AX,
@@ -2538,15 +2558,15 @@ fn step_string_op(
             }
             3 => {
                 let (a, b) = (
-                    read_int(ctx, rsi, width, insn_va)?,
-                    read_int(ctx, rdi, width, insn_va)?,
+                    read_int(ctx, Linear::data(rsi), width, insn_va)?,
+                    read_int(ctx, Linear::data(rdi), width, insn_va)?,
                 );
                 ctx.rflags = sub_flags(ctx.rflags, a, b, width);
                 ctx.gpr[reg::RSI] = rsi.wrapping_add(delta);
                 ctx.gpr[reg::RDI] = rdi.wrapping_add(delta);
             }
             _ => {
-                let b = read_int(ctx, rdi, width, insn_va)?;
+                let b = read_int(ctx, Linear::data(rdi), width, insn_va)?;
                 ctx.rflags = sub_flags(ctx.rflags, ctx.gpr[reg::RAX], b, width);
                 ctx.gpr[reg::RDI] = rdi.wrapping_add(delta);
             }
@@ -2612,11 +2632,7 @@ fn string_copy_chunk(
     };
     let (src_low, dst_low) = (low(src), low(dst));
     let accumulator = ctx.gpr[reg::RAX];
-    for va in [dst_low, dst_low.wrapping_add(bytes as u64 - 1)] {
-        if !is_canonical_va(va) {
-            return Err(X86Exception::general_protection(rip, 0));
-        }
-    }
+    Linear::data(dst_low).checked(bytes, rip)?;
     let mut look_up = |va, low, kind| {
         let fault = |pf: SoftPageFault| X86Exception::page_fault(rip, pf.error_code, pf.cr2);
         // The first element is what faults. The others lie on the same page.
@@ -2626,9 +2642,7 @@ fn string_copy_chunk(
         })
     };
     let from = if kind == 0 {
-        if !is_canonical_va(src_low) || !is_canonical_va(src_low.wrapping_add(bytes as u64 - 1)) {
-            return Err(X86Exception::general_protection(rip, 0));
-        }
+        Linear::data(src_low).checked(bytes, rip)?;
         Source::Memory(look_up(src, src_low, SoftAccessKind::Read)?)
     } else {
         Source::Register(accumulator)

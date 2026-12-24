@@ -421,10 +421,6 @@ pub(crate) fn is_store_exclusive(i: &GuestInstruction) -> bool {
     )
 }
 
-/// The window from `head` (a load-exclusive) to its store-exclusive, when all
-/// of it can run on the host unchanged but for the base register: only
-/// register instructions and conditional branches that leave the window lie
-/// between the two, and the base register survives.
 /// A register that no instruction of a window names. It holds the host's address while the window runs. Without one, the
 /// window takes the slow way.
 fn free_register(window: &[GuestInstruction]) -> Option<u32> {
@@ -436,6 +432,10 @@ fn free_register(window: &[GuestInstruction]) -> Option<u32> {
     (0..29).rev().find(|r| named & (1 << r) == 0)
 }
 
+/// The window from `head` (a load-exclusive) to its store-exclusive, when all
+/// of it can run on the host unchanged but for the base register: only
+/// register instructions and conditional branches that leave the window lie
+/// between the two, and the base register survives.
 fn exclusive_window(
     head: GuestInstruction,
     mut next: impl FnMut(ProgramCounter) -> Option<GuestInstruction>,
@@ -1450,6 +1450,7 @@ impl Emitter {
         let w = &mut self.words;
         w.push(encode::stp(address, temp, SP, frame::SCRATCH as i32));
         w.push(encode::str(entry_ptr, SP, frame::SCRATCH_2));
+        let mut stack_miss = None;
         if let InlineMemory::DataCacheZero(rt_op) = op {
             // Align `Xt` down to `DC_ZVA_BYTES` without modifying `Xt` or NZCV.
             // Because `DC_ZVA_BYTES` divides 4096, the aligned block stays on
@@ -1463,6 +1464,9 @@ impl Emitter {
         } else {
             let base_reg = if rn == SP {
                 w.push(encode::ldr(address, SP, frame::GUEST_SP));
+                if !wrong!(OddStackIsFast) {
+                    stack_miss = Some(odd_stack(w, address, temp));
+                }
                 address
             } else {
                 rn
@@ -1598,7 +1602,10 @@ impl Emitter {
         w[no_tlb] = encode::cbz(entry_ptr, false, slow - no_tlb);
         w[invalid_miss] = encode::tbnz(temp, 0, slow - invalid_miss);
         w[tag_miss] = encode::cbz(temp, true, slow - tag_miss);
-        for site in [alignment_miss, span_miss].into_iter().flatten() {
+        for site in [stack_miss, alignment_miss, span_miss]
+            .into_iter()
+            .flatten()
+        {
             w[site] = encode::cbz(temp, true, slow - site);
         }
         w.push(encode::ldr(entry_ptr, SP, frame::SCRATCH_2));
@@ -1632,11 +1639,13 @@ impl Emitter {
         let w = &mut self.words;
         w.push(encode::stp(address, temp, SP, frame::SCRATCH as i32));
         w.push(encode::str(entry, SP, frame::SCRATCH_2));
-        if rn == SP {
+        let odd_stack = if rn == SP {
             w.push(encode::ldr(address, SP, frame::GUEST_SP));
+            (!wrong!(OddStackWindowIsFast)).then(|| odd_stack(w, address, temp))
         } else {
             w.push(encode::add_imm(address, rn, 0));
-        }
+            None
+        };
         let misaligned = (bytes > 1).then(|| {
             w.push(encode::ubfx(temp, address, 0, bytes.trailing_zeros()));
             w.push(0);
@@ -1691,7 +1700,7 @@ impl Emitter {
         w[no_tlb] = encode::cbz(entry, false, slow - no_tlb);
         w[invalid] = encode::tbnz(temp, 0, slow - invalid);
         w[other_page] = encode::cbz(temp, true, slow - other_page);
-        if let Some(site) = misaligned {
+        for site in [odd_stack, misaligned].into_iter().flatten() {
             w[site] = encode::cbz(temp, true, slow - site);
         }
         w.push(encode::ldr(entry, SP, frame::SCRATCH_2));
@@ -1707,6 +1716,21 @@ impl Emitter {
         self.words[skip] = encode::b(4 * (self.words.len() - skip) as i64);
         Ok(())
     }
+}
+
+/// What the stack pointer has to be a multiple of, for whoever accesses memory through it.
+pub(crate) const STACK_ALIGNMENT: u64 = 16;
+/// Leaves room for a branch to the slow way, taken if `temp` isn't 0: the guest's stack pointer, in `stack`, is odd. The
+/// handler knows whether that is a fault.
+fn odd_stack(words: &mut Vec<u32>, stack: u32, temp: u32) -> usize {
+    words.push(encode::ubfx(
+        temp,
+        stack,
+        0,
+        STACK_ALIGNMENT.trailing_zeros(),
+    ));
+    words.push(0);
+    words.len() - 1
 }
 
 /// Translate a guest block into host words. Pure and deterministic.

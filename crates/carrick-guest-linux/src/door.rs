@@ -28,7 +28,7 @@ where
         reason = "the one time that a call's registers are read"
     )]
     let (call, all) = cx.regs().call();
-    let answer = match goes_to(cx, me, call, &Passed::new(all)) {
+    let answer = match go(cx, me, call, &Passed::new(all)) {
         Ok(answer) => answer,
         Err(Early::Refused(why)) => why.into(),
         Err(Early::Unwritten) => {
@@ -41,7 +41,11 @@ where
     };
     cx.regs().answer(answer)
 }
-fn goes_to<S: Sys>(
+/// To the function of this call. If one more arm is too much for `clippy::large_stack_frames`, move a file's calls into a `match`
+/// of their own, and leave the limit in `clippy.toml` alone. The lint adds up what each arm has on the stack, though only one of
+/// them ever runs.
+#[inline]
+fn go<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     call: Call,
@@ -63,6 +67,7 @@ where
         Call::SchedYield => answer(process::sched_yield(cx, me)),
 
         Call::Read => passed.to(|args| files::read(cx, me, args)),
+        Call::Readv => passed.to(|args| files::readv(cx, me, args)),
         Call::Writev => passed.to(|args| write::writev(cx, me, args)),
         Call::Close => passed.to(|args| files::close(cx, me, args)),
         Call::CloseRange => passed.to(|args| files::close_range(cx, me, args)),
