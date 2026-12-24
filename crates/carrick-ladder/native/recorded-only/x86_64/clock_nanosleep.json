@@ -1,0 +1,32 @@
+{
+  "program": "clock_nanosleep",
+  "arch": "x86_64",
+  "program_sha256": "12720804967bbcda8c924f87a632cd080ddd217f0ae34d29906ba9bf2666c596",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 3978,
+  "stdout_sha256": "24161506f13caaf106b3883f48718a1406d113d7918d15ce135bab2fb4fc2951",
+  "stdout": "2 milliseconds\n  CLOCK_REALTIME 0\n    so much has passed 1\n    it says what is left 0\n  CLOCK_MONOTONIC 0\n    so much has passed 1\n    it says what is left 0\n  CLOCK_BOOTTIME 0\n    so much has passed 1\n    it says what is left 0\n  CLOCK_TAI 0\n    so much has passed 1\n    it says what is left 0\nTIMER_ABSTIME, in 2 milliseconds\n  CLOCK_REALTIME 0\n    it's so late 1\n    it says what is left 0\n  CLOCK_MONOTONIC 0\n    it's so late 1\n    it says what is left 0\n  CLOCK_BOOTTIME 0\n    it's so late 1\n    it says what is left 0\n  CLOCK_TAI 0\n    it's so late 1\n    it says what is left 0\nTIMER_ABSTIME, and it's over\n  CLOCK_REALTIME 0\n    the beginning of this clock 0\n  CLOCK_MONOTONIC 0\n    the beginning of this clock 0\n  CLOCK_BOOTTIME 0\n    the beginning of this clock 0\n  CLOCK_TAI 0\n    the beginning of this clock 0\n  the clock of this process 0\nno time at all\n  CLOCK_REALTIME 0\n  CLOCK_MONOTONIC 0\n  CLOCK_BOOTTIME 0\n  CLOCK_TAI 0\nother clocks, and no time\n  CLOCK_PROCESS_CPUTIME_ID 0\n    a time that there isn't -22\n    a time nowhere -14\n  CLOCK_THREAD_CPUTIME_ID -95\n    a time that there isn't -95\n    a time nowhere -95\n  CLOCK_MONOTONIC_RAW -95\n    a time that there isn't -95\n    a time nowhere -95\n  CLOCK_REALTIME_COARSE -95\n    a time that there isn't -95\n    a time nowhere -95\n  CLOCK_MONOTONIC_COARSE -95\n    a time that there isn't -95\n    a time nowhere -95\n  10 -22\n    a time that there isn't -22\n    a time nowhere -22\n  1000 -22\n    a time that there isn't -22\n    a time nowhere -22\n  2^31 - 1 -22\n    a time that there isn't -22\n    a time nowhere -22\n  2^32 + 1 0\n    a time that there isn't -22\n    a time nowhere -14\nclocks of processes and threads, and no time\n  this process 0\n    a time that there isn't -22\n  process 0, which is this one 0\n    a time that there isn't -22\n  a process that has gone -22\n    a time that there isn't -22\n  this thread -22\n    a time that there isn't -22\n  thread 0, which is this one -22\n    a time that there isn't -22\n  a thread that has gone -22\n    a time that there isn't -22\neach other flag, for a time that is over by the clock, and not from now on\n  bit 1\n    0\n    it's from now on 1\n  bit 2\n    0\n    it's from now on 1\n  bit 3\n    0\n    it's from now on 1\n  bit 4\n    0\n    it's from now on 1\n  bit 5\n    0\n    it's from now on 1\n  bit 6\n    0\n    it's from now on 1\n  bit 7\n    0\n    it's from now on 1\n  bit 8\n    0\n    it's from now on 1\n  bit 9\n    0\n    it's from now on 1\n  bit 10\n    0\n    it's from now on 1\n  bit 11\n    0\n    it's from now on 1\n  bit 12\n    0\n    it's from now on 1\n  bit 13\n    0\n    it's from now on 1\n  bit 14\n    0\n    it's from now on 1\n  bit 15\n    0\n    it's from now on 1\n  bit 16\n    0\n    it's from now on 1\n  bit 17\n    0\n    it's from now on 1\n  bit 18\n    0\n    it's from now on 1\n  bit 19\n    0\n    it's from now on 1\n  bit 20\n    0\n    it's from now on 1\n  bit 21\n    0\n    it's from now on 1\n  bit 22\n    0\n    it's from now on 1\n  bit 23\n    0\n    it's from now on 1\n  bit 24\n    0\n    it's from now on 1\n  bit 25\n    0\n    it's from now on 1\n  bit 26\n    0\n    it's from now on 1\n  bit 27\n    0\n    it's from now on 1\n  bit 28\n    0\n    it's from now on 1\n  bit 29\n    0\n    it's from now on 1\n  bit 30\n    0\n    it's from now on 1\n  bit 31\n    0\n    it's from now on 1\n  bit 32\n    0\n    it's from now on 1\nTIMER_ABSTIME and another one 0\ntimes that there aren't\n  -1 second -22\n    TIMER_ABSTIME -22\n    it says what is left 0\n  the smallest number of seconds -22\n    TIMER_ABSTIME -22\n    it says what is left 0\n  -1 nanosecond -22\n    TIMER_ABSTIME -22\n    it says what is left 0\n  10^9 nanoseconds -22\n    TIMER_ABSTIME -22\n    it says what is left 0\n  the largest number of nanoseconds -22\n    TIMER_ABSTIME -22\n    it says what is left 0\n  -1 second, and 10^9 nanoseconds -22\n    TIMER_ABSTIME -22\n    it says what is left 0\nwrong addresses\n  a time nowhere -14\n  no time -14\n  in the kernel -14\n  what is left goes nowhere, and nobody disturbs it 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      39,
+      56,
+      61,
+      186,
+      228,
+      230
+    ],
+    "unnoticed": []
+  }
+}

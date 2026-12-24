@@ -1,0 +1,40 @@
+{
+  "program": "futex",
+  "arch": "x86_64",
+  "program_sha256": "16c610770351f5bc7c27f475e4d887eba4debb10c65b753fb46bd89f16b74a17",
+  "args": [
+    "signals"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 628,
+  "stdout_sha256": "0a67843c01fcaaf526476632068558f88f3eb95d86428392d94f8bc3687222f2",
+  "stdout": "FUTEX_WAIT\n  a handler hears a signal, again and again -4\n  and there is a long time -4\n  with SA_RESTART, and there is a long time -4\n  with SA_RESTART, and somebody wakes it: 0 or -11 1\nFUTEX_WAIT_BITSET\n  a handler hears a signal, again and again -4\n  and there is a long time -4\n  with SA_RESTART, and there is a long time -4\n  with SA_RESTART, and somebody wakes it: 0 or -11 1\nlocks, and a handler hears signals\n    FUTEX_LOCK_PI 0\n      FUTEX_UNLOCK_PI 0\n    FUTEX_WAIT_REQUEUE_PI 0\n      it has the lock 1\n  with SA_RESTART\n    FUTEX_LOCK_PI 0\n      FUTEX_UNLOCK_PI 0\n    FUTEX_WAIT_REQUEUE_PI 0\n      it has the lock 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      9,
+      13,
+      14,
+      15,
+      24,
+      35,
+      39,
+      56,
+      61,
+      62,
+      202
+    ],
+    "unnoticed": []
+  }
+}

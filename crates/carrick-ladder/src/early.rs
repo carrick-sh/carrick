@@ -23,7 +23,7 @@ pub struct Early {
 }
 
 /// Each slice that has records, and hasn't begun.
-pub const SLICES: &[Early] = &[SLICE_3];
+pub const SLICES: &[Early] = &[SLICE_3, SLICE_4, SLICE_5];
 
 /// The cases to which Linux says something else on arm64 than on x86-64.
 pub const CPUS_DIFFER: &[&str] = &[];
@@ -101,9 +101,16 @@ pub fn needs_no_notice(case: &str, call: u32, arch: TargetArch) -> bool {
         || wrong!(NobodyNeedsItsCalls)
 }
 
-/// Every program that is only recorded.
+/// Every program that is only recorded, once. One can have cases of several slices.
 pub fn all() -> impl Iterator<Item = &'static Spec> {
-    SLICES.iter().flat_map(|early| early.programs)
+    SLICES.iter().enumerate().flat_map(|(at, early)| {
+        let before = SLICES[..at].iter().flat_map(|early| early.programs);
+        let others: Vec<_> = before.map(|spec| spec.name).collect();
+        early
+            .programs
+            .iter()
+            .filter(move |spec| !others.contains(&spec.name))
+    })
 }
 impl Early {
     /// All its cases on this CPU.
@@ -188,6 +195,99 @@ const SLICE_3: Early = Early {
         Case::plain("rosharedbus"),
         Case::plain("selfhostnameresolve"),
         Case::plain("sysinfo"),
+    ],
+    not_ready: &[],
+};
+const SLICE_4: Early = Early {
+    slice: 4,
+    programs: &[
+        linux("clock_nanosleep"),
+        linux("clone"),
+        linux("clone3"),
+        linux("futex"),
+    ],
+    cases: &[
+        Case::plain("clock_nanosleep"),
+        Case {
+            name: "clock_nanosleep-threads",
+            args: &["threads"],
+            ..Case::plain("clock_nanosleep")
+        },
+        Case::plain("clone"),
+        Case {
+            name: "clone-parent",
+            args: &["parent"],
+            ..Case::plain("clone")
+        },
+        Case {
+            name: "clone-shares",
+            args: &["shares"],
+            ..Case::plain("clone")
+        },
+        Case {
+            name: "clone-threads",
+            args: &["threads"],
+            ..Case::plain("clone")
+        },
+        Case {
+            name: "clone-vfork",
+            args: &["vfork"],
+            ..Case::plain("clone")
+        },
+        Case::plain("clone3"),
+        Case::plain("futex"),
+        Case {
+            name: "futex-pi",
+            args: &["pi"],
+            ..Case::plain("futex")
+        },
+        Case {
+            name: "futex-pi-mistakes",
+            args: &["pi-mistakes"],
+            ..Case::plain("futex")
+        },
+        Case {
+            name: "futex-processes",
+            args: &["processes"],
+            ..Case::plain("futex")
+        },
+        Case {
+            name: "futex-robust",
+            args: &["robust"],
+            ..Case::plain("futex")
+        },
+        Case {
+            name: "futex-threads",
+            args: &["threads"],
+            ..Case::plain("futex")
+        },
+    ],
+    not_ready: &[],
+};
+const SLICE_5: Early = Early {
+    slice: 5,
+    programs: &[linux("clock_nanosleep"), linux("clone"), linux("futex")],
+    cases: &[
+        Case {
+            name: "clock_nanosleep-signals",
+            args: &["signals"],
+            ..Case::plain("clock_nanosleep")
+        },
+        Case {
+            name: "clone-pidfd",
+            args: &["pidfd"],
+            ..Case::plain("clone")
+        },
+        Case {
+            name: "clone-signals",
+            args: &["signals"],
+            ..Case::plain("clone")
+        },
+        Case {
+            name: "futex-signals",
+            args: &["signals"],
+            ..Case::plain("futex")
+        },
     ],
     not_ready: &[],
 };

@@ -1,0 +1,35 @@
+{
+  "program": "clock_nanosleep",
+  "arch": "x86_64",
+  "program_sha256": "12720804967bbcda8c924f87a632cd080ddd217f0ae34d29906ba9bf2666c596",
+  "args": [
+    "threads"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 357,
+  "stdout_sha256": "221a0a6e0c4d3d8e14b5ba0906d8527526705c85c23d51c9ad1aafeb4c79d24a",
+  "stdout": "another thread works, and this one sleeps for 5 milliseconds of its process's time\n  0\n    so much has passed 1\n  TIMER_ABSTIME 0\n    it's so late 1\nby the clock of that thread\n  0\n    so much has passed 1\n  TIMER_ABSTIME 0\n    it's so late 1\na child works, and this one sleeps by its clock\n  0\n    so much has passed 1\n  TIMER_ABSTIME 0\n    it's so late 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      9,
+      56,
+      61,
+      202,
+      228,
+      230
+    ],
+    "unnoticed": []
+  }
+}

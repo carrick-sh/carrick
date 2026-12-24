@@ -1,0 +1,35 @@
+{
+  "program": "futex",
+  "arch": "x86_64",
+  "program_sha256": "16c610770351f5bc7c27f475e4d887eba4debb10c65b753fb46bd89f16b74a17",
+  "args": [
+    "pi"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 4108,
+  "stdout_sha256": "1c6aded4bf65b15cf252ab30db4e7f85ad697ec681f6491d7c5d30dda89e7a60",
+  "stdout": "a lock that is free\n  FUTEX_LOCK_PI 0\n    it's this thread's 1\n    it's nobody's 0\n    FUTEX_WAITERS 0\n    once more -35\n    FUTEX_UNLOCK_PI 0\n    it's this thread's 0\n    it's nobody's 1\n    FUTEX_WAITERS 0\n  FUTEX_LOCK_PI2 0\n    it's this thread's 1\n    it's nobody's 0\n    FUTEX_WAITERS 0\n    once more -35\n    FUTEX_UNLOCK_PI 0\n    it's this thread's 0\n    it's nobody's 1\n    FUTEX_WAITERS 0\n  FUTEX_TRYLOCK_PI 0\n    it's this thread's 1\n    it's nobody's 0\n    FUTEX_WAITERS 0\n    once more -35\n    FUTEX_UNLOCK_PI 0\n    it's this thread's 0\n    it's nobody's 1\n    FUTEX_WAITERS 0\n  FUTEX_UNLOCK_PI -1\na second thread has it, and gives it back when this one sleeps\n  FUTEX_TRYLOCK_PI -11\n  FUTEX_UNLOCK_PI -1\n  FUTEX_LOCK_PI 0\n    it's this thread's 1\n  FUTEX_UNLOCK_PI 0\n    it's this thread's 0\n    it's nobody's 1\n    FUTEX_WAITERS 0\nit has an owner that there isn't\n  FUTEX_LOCK_PI -3\n    it's this thread's 0\n    FUTEX_OWNER_DIED 0\n  FUTEX_TRYLOCK_PI -3\n    it's this thread's 0\n    FUTEX_OWNER_DIED 0\nits owner has died, and nobody has it: FUTEX_OWNER_DIED\n  FUTEX_LOCK_PI 0\n    it's this thread's 1\n    FUTEX_OWNER_DIED 1\n    FUTEX_UNLOCK_PI 0\n  FUTEX_TRYLOCK_PI 0\n    it's this thread's 1\n    FUTEX_OWNER_DIED 1\n    FUTEX_UNLOCK_PI 0\nnobody has it, and FUTEX_WAITERS is there\n  FUTEX_LOCK_PI 0\n    it's this thread's 1\n    FUTEX_OWNER_DIED 0\n    FUTEX_UNLOCK_PI 0\n  FUTEX_TRYLOCK_PI 0\n    it's this thread's 1\n    FUTEX_OWNER_DIED 0\n    FUTEX_UNLOCK_PI 0\nits owner ends while this thread sleeps\n  FUTEX_LOCK_PI 0\n    it's this thread's 1\n    FUTEX_OWNER_DIED 1\n    FUTEX_UNLOCK_PI 0\nsomebody sleeps on it with FUTEX_WAIT\n  FUTEX_UNLOCK_PI -22\n    it's this thread's 1\n  FUTEX_WAKE 1\na thread has written its number there itself, and gives it back when this one sleeps\n  FUTEX_TRYLOCK_PI -11\n  FUTEX_LOCK_PI 0\n    it's this thread's 1\nthis thread has it, and two wait\n  FUTEX_UNLOCK_PI 0\n    both had it, and nobody has it now 1\nanother thread has a lock and waits for this one's, and this one wants that lock\n  FUTEX_LOCK_PI -35\n  FUTEX_LOCK_PI2 -35\n  FUTEX_TRYLOCK_PI -11\n  this one gives its lock back 0\n    nobody has them 1\nthe lock is free, and the time is -1 second\n  FUTEX_LOCK_PI -22\n    nobody has it 1\n  FUTEX_LOCK_PI2 -22\n    nobody has it 1\nanother thread has it. FUTEX_LOCK_PI\n  until in a millisecond -110\n    it's so late 1\n  until long ago -110\n  -1 second -22\n  10^9 nanoseconds -22\n  a time nowhere -14\n  FUTEX_WAITERS 1\nFUTEX_LOCK_PI2\n  until in a millisecond -110\n    it's so late 1\n  until long ago -110\n  -1 second -22\n  10^9 nanoseconds -22\n  a time nowhere -14\n  FUTEX_WAITERS 1\nFUTEX_LOCK_PI2 and FUTEX_CLOCK_REALTIME\n  until in a millisecond -110\n    it's so late 1\n  until long ago -110\n  -1 second -22\n  10^9 nanoseconds -22\n  a time nowhere -14\n  FUTEX_WAITERS 1\nFUTEX_LOCK_PI, until in 1000 seconds by CLOCK_MONOTONIC -110\nFUTEX_LOCK_PI and FUTEX_CLOCK_REALTIME -38\nFUTEX_TRYLOCK_PI, and a time nowhere -11\nits owner gives it back. Nobody has it 1\nFUTEX_CMP_REQUEUE_PI, and nobody sleeps\n  0\n  the number is another one -11\n  to wake 0 -22\n  to wake 2 -22\n  from there to there -22\n  to nowhere -14\n  to an address that is no multiple of 4 -22\nFUTEX_WAIT_REQUEUE_PI, and nobody comes\n  its time is over -110\n  the number is another one -11\n  -1 second -22\n  a time nowhere -14\n  until in a millisecond -110\n      it's so late 1\n    by CLOCK_REALTIME -110\n      it's so late 1\n  from there to there -22\n  to nowhere -110\n  to an address that is no multiple of 4 -22\na thread sleeps. The lock is free\n  so many are moved or woken 1\n    the sleeper's answer 0\n      it had the lock 1\na thread sleeps, and this one has the lock\n  so many are moved or woken 1\n    FUTEX_WAITERS 1\n  FUTEX_UNLOCK_PI 0\n    the sleeper's answer 0\n      it had the lock 1\na thread sleeps, and somebody uses FUTEX_WAKE\n  -22\n  it sleeps still. So many are moved or woken 1\n    the sleeper's answer 0\n      it had the lock 1\nthree sleep, and this one has the lock\n  so many are moved or woken 3\n  so many had the lock 0\n  FUTEX_UNLOCK_PI 0\n    so many had the lock 3\n    nobody has it now 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      9,
+      24,
+      56,
+      186,
+      202,
+      228
+    ],
+    "unnoticed": []
+  }
+}
