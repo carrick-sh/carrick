@@ -5,14 +5,50 @@ use carrick_elf::{
     Address, Elf, FileHeader, FileOffset, Machine, Segment, SegmentFlags, SegmentKind,
 };
 use carrick_wire::{Cursor, bytes_of, record};
+use std::mem::offset_of;
 
 record! {
-    /// How `programs/in_a_child.rs` begins.
-    struct Front {
+    /// How `programs/in_a_child.rs` begins on x86-64.
+    struct FrontX86 {
         jump: [u8; 8],
-        /// How far it is from here to where the program begins. It may be backwards, and then it wraps.
-        to_the_program: u64,
+        /// A `jmp` to the program.
+        opcode: u8,
+        /// From the instruction behind it.
+        offset: [u8; 4],
+        rest: [u8; 3],
     }
+    /// The same on arm64.
+    struct FrontArm64 {
+        jump: [u8; 8],
+        /// A `b` to the program. Its last 26 bits say how many instructions that is from here.
+        branch: u32,
+        rest: u32,
+    }
+}
+/// The same `front`, and its branch goes to the `program`.
+fn aimed(front: &[u8], at: Address, program: Address, arch: TargetArch) -> Vec<u8> {
+    let far = |from: usize| program.0.wrapping_sub(at.0 + from as u64) as i64;
+    let mut rest = Cursor::new(front);
+    let mut all = match arch {
+        TargetArch::X86_64 => {
+            let begins: FrontX86 = rest.take().expect("it is longer than its beginning");
+            let offset = far(offset_of!(FrontX86, rest));
+            let offset = i32::try_from(offset).expect("they are in one file");
+            let offset = offset.to_le_bytes();
+            bytes_of(&FrontX86 { offset, ..begins }).to_vec()
+        }
+        TargetArch::Aarch64 => {
+            const BITS: u32 = 26;
+            let begins: FrontArm64 = rest.take().expect("it is longer than its beginning");
+            let offset = far(offset_of!(FrontArm64, branch)) / 4;
+            let reach = 1 << (BITS - 1);
+            assert!((-reach..reach).contains(&offset), "no branch gets that far");
+            let branch = begins.branch | offset as u32 & ((1 << BITS) - 1);
+            bytes_of(&FrontArm64 { branch, ..begins }).to_vec()
+        }
+    };
+    all.extend_from_slice(rest.rest());
+    all
 }
 /// The segment that says where the table of segments is.
 const TABLE: SegmentKind = SegmentKind(6);
@@ -67,12 +103,7 @@ pub fn in_a_child(program: &[u8], front: &[u8], arch: TargetArch) -> Vec<u8> {
 
     let header = *elf.header();
     let entry = Address(address + before_front);
-    let mut rest = Cursor::new(front);
-    let begins: Front = rest.take().expect("it is longer than its beginning");
-    let begins = Front {
-        to_the_program: header.entry.0.wrapping_sub(entry.0),
-        ..begins
-    };
+    let front = aimed(front, entry, header.entry, arch);
     let header = FileHeader {
         entry,
         segments: FileOffset(table),
@@ -88,7 +119,6 @@ pub fn in_a_child(program: &[u8], front: &[u8], arch: TargetArch) -> Vec<u8> {
         .iter()
         .for_each(|one| file.extend_from_slice(bytes_of(one)));
     file.resize((table + before_front) as usize, 0);
-    file.extend_from_slice(bytes_of(&begins));
-    file.extend_from_slice(rest.rest());
+    file.extend_from_slice(&front);
     file
 }

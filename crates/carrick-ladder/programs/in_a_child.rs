@@ -2,11 +2,15 @@
 #![no_main]
 
 //! A few instructions that go in front of a program, so that it runs as somebody's child: `src/forms.rs` puts them into its
-//! file. They fork. The child goes to where the program begins, with the stack and the registers that it would have found
+//! file. Process 1 forks. The child goes to where the program begins, with the stack and the registers that it would have found
 //! there anyway, all of them 0. Its parent waits for it, and ends with the code that it ended with, or with 128 and the
 //! number of the signal that ended it, as a shell says it. If one of its two calls fails it ends with 97.
 //!
-//! The second eight bytes are for whoever puts them into a file: how far it is from here to the program.
+//! Whoever isn't process 1 goes to the program at once. A program that becomes itself is such a one: its file has these
+//! instructions too.
+//!
+//! The second eight bytes are for whoever puts all this into a file: a branch to the program. Its target is in the instruction,
+//! because a register with it would be left over.
 
 use core::panic::PanicInfo;
 
@@ -22,9 +26,15 @@ core::arch::global_asm!(
     "jmp 2f",
     ".balign 8",
     "3:",
-    ".quad 0",
-    // clone(SIGCHLD, 0, 0, 0, 0)
+    ".byte 0xe9",
+    ".zero 7",
+    // getpid
     "2:",
+    "mov eax, 39",
+    "syscall",
+    "cmp rax, 1",
+    "jne 4f",
+    // clone(SIGCHLD, 0, 0, 0, 0)
     "mov eax, 56",
     "mov edi, 17",
     "xor esi, esi",
@@ -58,16 +68,15 @@ core::arch::global_asm!(
     "mov eax, 231",
     "syscall",
     "ud2",
-    // The child. No register is left for the address, so it goes below the stack, where nobody looks.
+    // The program. Its flags are clear too.
     "4:",
-    "lea rax, [rip + _start]",
-    "add rax, [rip + 3b]",
-    "mov [rsp - 8], rax",
     "xor eax, eax",
     "xor ecx, ecx",
     "xor edi, edi",
     "xor r11d, r11d",
-    "jmp [rsp - 8]",
+    "push 2",
+    "popfq",
+    "jmp 3b",
 );
 
 #[cfg(target_arch = "aarch64")]
@@ -77,9 +86,15 @@ core::arch::global_asm!(
     "b 2f",
     ".balign 8",
     "3:",
-    ".quad 0",
-    // clone(SIGCHLD, 0, 0, 0, 0)
+    ".inst 0x14000000",
+    ".zero 4",
+    // getpid
     "2:",
+    "mov x8, #172",
+    "svc #0",
+    "sub x0, x0, #1",
+    "cbnz x0, 4f",
+    // clone(SIGCHLD, 0, 0, 0, 0)
     "mov x8, #220",
     "mov x0, #17",
     "mov x1, xzr",
@@ -111,11 +126,9 @@ core::arch::global_asm!(
     "mov x8, #94",
     "svc #0",
     "brk #0",
-    // The child. A branch needs a register for the address, so this one isn't 0.
+    // The program.
     "4:",
-    "adr x16, _start",
-    "ldr x8, 3b",
-    "add x16, x16, x8",
+    "mov x0, xzr",
     "mov x8, xzr",
-    "br x16",
+    "b 3b",
 );
