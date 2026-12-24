@@ -733,7 +733,7 @@ fn no_program_takes_all_the_memory() {
     #[cfg(target_os = "linux")]
     {
         use carrick_ladder::{
-            native::Linux,
+            native::{Linux, RecordStatus},
             programs::{Case, TargetArch},
         };
         use std::time::Duration;
@@ -749,10 +749,11 @@ fn no_program_takes_all_the_memory() {
             ..Case::plain("asks")
         };
         let why = match linux.run(&takes, Duration::from_secs(60)) {
-            Ok(run) => panic!("it got them all: {run:?}"),
+            Ok(run) if run.status == RecordStatus::Exited(0) => panic!("it got them all: {run:?}"),
+            Ok(run) => panic!("it ended in another way: {run:?}"),
             Err(why) => why.to_string(),
         };
-        assert_eq!(why, "asks takes more than its 1g of memory");
+        assert!(why.starts_with("asks was killed: "), "{why}");
     }
 }
 

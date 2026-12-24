@@ -133,6 +133,9 @@ carrick_wire::mistakes! {
     /// A program that goes wrong takes the memory of the whole machine, and the ones beside it fail.
     MemoryHasNoLimit => ["carrick-ladder no_program_takes_all_the_memory"
         says "it got them all"] only_on "x86_64";
+    /// The memory of a program ran out, Docker says so too late, and the program's end counts as its answer.
+    WhoIsKilledHasAnswered => ["carrick-ladder native::tests::who_is_killed_hasnt_answered"
+        says "somebody killed it"] only_on "x86_64";
     /// A program prints its record although Linux refused it a call, and nobody asks why.
     NobodyNeedsItsCalls => ["carrick-ladder early::a_program_without_its_calls_says_so"
         says "recursionguard didn't notice"];

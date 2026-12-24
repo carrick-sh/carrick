@@ -757,7 +757,7 @@ impl Linux {
         };
         // If it has ended by itself, there is nothing to end.
         let end = || _ = docker(Command::new("docker").args(["kill", &name]));
-        listen::while_it_runs(most, end, |socket| {
+        let (run, heard) = listen::while_it_runs(most, end, |socket| {
             let socket = format!(
                 "type=bind,source={},target={}",
                 socket.display(),
@@ -765,11 +765,19 @@ impl Linux {
             );
             let more = ["--mount", &socket];
             self.run_in(&name, &more, &[REFUSES.name, "calls"], case, RUN_TIMEOUT)
-        })
+        })?;
+        // When the time is over, it is `end` that kills it.
+        let run = if heard.late {
+            run
+        } else {
+            unless_killed(case, run)?
+        };
+        Ok((run, heard))
     }
     /// The same, but process 1 begins as this program with these arguments, and becomes the case's.
     fn run_by(&self, first: &[&str], case: &Case, most: Duration) -> io::Result<RunDigest> {
-        self.run_in(&container(case), &[], first, case, most)
+        let run = self.run_in(&container(case), &[], first, case, most)?;
+        unless_killed(case, run)
     }
     fn run_in(
         &self,
@@ -803,12 +811,7 @@ impl Linux {
         // Memory first: if there was none left, that is why the program didn't end.
         let state = state?;
         let why_not = match state.strip_prefix("true") {
-            Some(_) => {
-                return Err(io::Error::other(format!(
-                    "{} takes more than its {MEMORY} of memory",
-                    case.name
-                )));
-            }
+            Some(_) => return Err(killed(case)),
             None => state.trim_start_matches("false").trim_start(),
         };
         let run = run?;
@@ -823,6 +826,20 @@ impl Linux {
             .map_err(|why| io::Error::other(format!("{}: {why}: {said}", case.name)))?;
         Ok(RunDigest { status, ..run })
     }
+}
+/// Docker may say that the memory ran out only after it has said that the program has ended. But nobody inside of a container can
+/// kill its process 1, and none of our programs in a child is ever killed. So this ending is no answer, whatever Docker says.
+fn unless_killed(case: &Case, run: RunDigest) -> io::Result<RunDigest> {
+    if run.status == RecordStatus::Signalled(9) && !wrong!(WhoIsKilledHasAnswered) {
+        return Err(killed(case));
+    }
+    Ok(run)
+}
+fn killed(case: &Case) -> io::Error {
+    io::Error::other(format!(
+        "{} was killed: it took more than its {MEMORY} of memory, or somebody else ended it",
+        case.name
+    ))
 }
 /// The calls that somebody heard, if these are all that the program makes.
 #[cfg(target_os = "linux")]
@@ -944,16 +961,27 @@ fn who_has_the_memory() -> String {
     let processes = match processes() {
         Ok(all) => {
             let largest = all.iter().take(3);
-            let largest = largest.map(|(size, name)| format!("{name} {size} kB"));
+            let largest =
+                largest.map(|one| format!("{} ({}) {} kB", one.name, one.number, one.kib));
             let largest = largest.collect::<Vec<_>>().join(", ");
-            let docker = DOCKERS.map(|name| {
-                let its = all.iter().filter(|(_, its)| its == name);
-                let sizes: Vec<u64> = its.map(|(size, _)| *size).collect();
-                let sum: u64 = sizes.iter().sum();
-                format!("{} {name} {sum} kB", sizes.len())
-            });
+            // Many small ones take as much as a large one.
+            let mut names = BTreeMap::<&str, (u64, u32)>::new();
+            for one in &all {
+                let (kib, count) = names.entry(&one.name).or_default();
+                *kib += one.kib;
+                *count += 1
+            }
+            let say = |name: &str| {
+                let (kib, count) = names.get(name).copied().unwrap_or_default();
+                format!("{count} {name} {kib} kB")
+            };
+            let mut most: Vec<_> = names.keys().copied().collect();
+            most.sort_unstable_by_key(|&name| std::cmp::Reverse(names[name]));
+            let most: Vec<_> = most.into_iter().take(3).map(say).collect();
+            let docker = DOCKERS.map(say);
             format!(
-                "the largest processes: {largest}; Docker's: {}",
+                "the largest processes: {largest}; together, by name: {}; Docker's: {}",
+                most.join(", "),
                 docker.join(", ")
             )
         }
@@ -963,23 +991,33 @@ fn who_has_the_memory() -> String {
 }
 /// Docker's own processes, and the command. The kernel keeps 15 letters of a name, so the last one is `containerd-shim-runc-v2`.
 const DOCKERS: [&str; 4] = ["dockerd", "docker", "containerd", "containerd-shim"];
-/// Each process of the machine that has memory: how many kB, and its name. The largest comes first.
-fn processes() -> io::Result<Vec<(u64, String)>> {
+struct Process {
+    kib: u64,
+    number: u32,
+    name: String,
+}
+/// Each process of the machine that has memory. The largest comes first.
+fn processes() -> io::Result<Vec<Process>> {
     let mut all = Vec::new();
     for process in std::fs::read_dir("/proc")? {
-        // Whoever has ended meanwhile has no memory, and what isn't a process has no such file.
-        let Ok(status) = std::fs::read_to_string(process?.path().join("status")) else {
+        let process = process?;
+        // What has no number isn't a process, or it's `self`, which has a number of its own as well.
+        let Ok(number) = process.file_name().to_string_lossy().parse() else {
+            continue;
+        };
+        // Whoever has ended meanwhile has no memory.
+        let Ok(status) = std::fs::read_to_string(process.path().join("status")) else {
             continue;
         };
         let value = |key| status.lines().find_map(|line| line.strip_prefix(key));
         let size = value("VmRSS:").and_then(|size| size.trim().strip_suffix(" kB"));
-        let Some(size) = size.and_then(|size| size.parse().ok()) else {
+        let Some(kib) = size.and_then(|size| size.parse().ok()) else {
             continue;
         };
-        all.push((size, value("Name:").unwrap_or_default().trim().to_owned()))
+        let name = value("Name:").unwrap_or_default().trim().to_owned();
+        all.push(Process { kib, number, name })
     }
-    all.sort_unstable();
-    all.reverse();
+    all.sort_unstable_by_key(|process| std::cmp::Reverse(process.kib));
     Ok(all)
 }
 
@@ -1163,14 +1201,33 @@ mod tests {
         let mut has_much = vec![0u8; (MUCH as usize) << 10];
         has_much.fill(1);
         let all = processes().expect("/proc");
-        assert!(all.is_sorted_by(|a, b| a.0 >= b.0), "{all:?}");
-        let me = std::fs::read_to_string("/proc/self/comm").expect("my name");
-        let mine = |(size, name): &(u64, String)| name == me.trim_end() && *size >= MUCH;
-        assert!(all.iter().any(mine), "{all:?}");
+        assert!(all.is_sorted_by(|a, b| a.kib >= b.kib));
+        let me = std::process::id();
+        let mine: Vec<_> = all.iter().filter(|one| one.number == me).collect();
+        assert_eq!(mine.len(), 1, "each process counts once");
+        assert!(mine[0].kib >= MUCH, "{} kB", mine[0].kib);
         drop(has_much);
         let said = who_has_the_memory();
-        for part in ["Shmem: ", "Slab: ", "the largest processes: ", " dockerd "] {
+        for part in [
+            "Shmem: ",
+            "Slab: ",
+            "the largest processes: ",
+            "by name: ",
+            " dockerd ",
+        ] {
             assert!(said.contains(part), "{said}")
+        }
+    }
+
+    /// The memory ran out, and Docker hasn't said so yet.
+    #[test]
+    fn who_is_killed_hasnt_answered() {
+        let case = Case::plain("asks");
+        let ends = |status| unless_killed(&case, RunDigest::of(status, b"", b""));
+        let why = ends(RecordStatus::Signalled(9)).expect_err("somebody killed it");
+        assert_eq!(why.to_string(), killed(&case).to_string());
+        for status in [RecordStatus::Exited(9), RecordStatus::Signalled(11)] {
+            assert_eq!(ends(status).expect("its own end").status, status);
         }
     }
 
