@@ -388,14 +388,13 @@ impl Tables {
                 let inside = end <= self.names.many;
                 let own = (node.own != NameNr::NONE).then_some(node.own);
                 let above = (NodeNr::ROOT..nr).contains(&node.parent)
-                    || is_root && node.parent == NodeNr::ROOT;
+                    || is_root && node.parent == NodeNr::ROOT
+                    || wrong!(AnyFolderIsAbove);
                 let called = match own {
                     None => is_root,
                     Some(own) => !is_root && self.name(own).is_some(),
-                };
-                let belongs =
-                    (above || wrong!(AnyFolderIsAbove)) && (called || wrong!(AFolderNeedsNoName));
-                if !belongs {
+                } || wrong!(AFolderNeedsNoName);
+                if !(above && called) {
                     return None;
                 }
                 What::Folder(Folder {
