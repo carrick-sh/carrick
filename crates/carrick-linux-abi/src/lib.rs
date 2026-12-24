@@ -44,7 +44,10 @@ pub use fd::{
 };
 pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
 pub use payload::Payload;
-pub use pid::{ChildTid, Group, ParentTid, Pid, Tid, WaitKind, WaitsFor, Whom};
+pub use pid::{
+    ChildStack, ChildTid, CloneFlags, Group, ParentTid, Pid, Tid, WaitKind, WaitOptions, WaitsFor,
+    Whom,
+};
 pub use program::{BadProgram, Part, Program};
 pub use records::*;
 pub use signal::{Signal, SignalSet};

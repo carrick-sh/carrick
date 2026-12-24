@@ -88,3 +88,19 @@ fn a_fork_beside_a_copy() {
 fn a_copy_finds_what_another_cpu_has_mapped() {
     passes("a_copy_finds_what_another_cpu_has_mapped", 5_000);
 }
+#[test]
+fn a_child_touches_what_its_parent_never_had() {
+    passes("a_child_touches_what_its_parent_never_had", 1_000);
+}
+#[test]
+fn parent_and_child_touch_a_new_page_at_once() {
+    passes("parent_and_child_touch_a_new_page_at_once", 5_000);
+}
+#[test]
+fn a_fork_in_the_middle_of_a_touch() {
+    passes("a_fork_in_the_middle_of_a_touch", 5_000);
+}
+#[test]
+fn a_touch_waits_for_a_fork() {
+    passes("a_touch_waits_for_a_fork", 5_000);
+}

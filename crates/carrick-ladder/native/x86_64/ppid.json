@@ -1,7 +1,7 @@
 {
   "program": "ppid",
   "arch": "x86_64",
-  "program_sha256": "d8e7d03cff02d193513f9e622792d0cff7cf63a6b25f725500bf89bc7b73e83d",
+  "program_sha256": "f6ae22433945037d6e353b93d32a7d9acffa127b57cf004acbceb88c720391db",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

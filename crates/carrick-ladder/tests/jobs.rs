@@ -10,8 +10,8 @@ use carrick_ladder::{
     fake_cpu::{Asked, FakeCpu, Host, Step},
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
-        CODE, DONE, Dice, EXITED, HERE, LEAVE, PAGE, ROOM, Slow, THERE, WAIT, are_whole, boot,
-        boot_with, code, fill, in_pieces, kill, kill_without_interrupt, launch, launch_as,
+        CODE, DONE, Dice, EXITED, HERE, KILLED, LEAVE, PAGE, ROOM, Slow, THERE, WAIT, are_whole,
+        boot, boot_with, code, fill, in_pieces, kill, kill_without_interrupt, launch, launch_as,
         only_one_is_at, page, refused, short, sorted, stop, stop_beside, took, write, writers,
     },
     toy::{FORK, KILL, PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
@@ -27,10 +27,6 @@ use std::{
     mem::take,
 };
 
-const KILLED: News = News::Ended(End {
-    how: How::Killed,
-    code: 0,
-});
 const NEVER_RAN: News = News::NotStarted(StartError::Killed);
 /// A program without code, whose load is stuck.
 const STUCK: &[u8] = &[];
@@ -1163,7 +1159,7 @@ impl Crowd {
 fn kills_at_any_time() {
     const JOBS: usize = if cfg!(miri) { 4 } else { 400 };
     // Miri takes long to go through it all.
-    const RAM: usize = if cfg!(miri) { 12 << 20 } else { 64 << 20 };
+    const RAM: usize = if cfg!(miri) { 14 << 20 } else { 64 << 20 };
     alone("kills_at_any_time", || {
         let mut all = Crowd {
             // Each stream has one page. In a longer one no writer would wait for room, and be killed there.
@@ -1206,7 +1202,7 @@ fn kills_at_any_time() {
 struct Hoarder<S: Sys>(Toy<S>);
 const HOARDER: PersonalityName = PersonalityName::of(b"hoarder");
 /// Enough for the kernel, and not much for the hoarder to take each time.
-const LITTLE: u64 = 16 << 20;
+const LITTLE: u64 = 18 << 20;
 impl<S: Sys> Personality<S> for Hoarder<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
@@ -1372,12 +1368,18 @@ fn the_streams_of_a_launch_take_theirs_first() {
         assert!(enough(Free::SideBySide(100)));
         let apart = (0..100).find(|n| enough(Free::Apart(*n)));
         let side_by_side = (0..100).find(|n| enough(Free::SideBySide(*n)));
-        let more = 2 * (ROOM / PAGE - 1);
-        assert_eq!(
-            side_by_side,
-            apart.map(|frames| frames + more),
-            "{apart:?} apart"
-        );
+        // One after the other, each takes the longest run that is there.
+        let left = |mut frames: usize| {
+            for _ in 0..2 {
+                let most = frames.min(ROOM / PAGE);
+                frames -= most.checked_ilog2().map_or(0, |n| 1 << n)
+            }
+            frames
+        };
+        let rest = apart.expect("a hundred are enough") - 2;
+        let want = (0..100).find(|n| left(*n) >= rest);
+        assert_eq!(side_by_side, want, "{apart:?} apart");
+        assert!(want > apart, "the streams leave as much as they can");
         stop(tight.host)
     })
 }

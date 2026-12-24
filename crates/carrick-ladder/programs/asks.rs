@@ -9,9 +9,11 @@
 //! | `call:N,A,B,C` | makes call number N, and writes the answer to standard error, as a decimal number and a newline |
 //! | `svc1:N,A,B,C` | the same with `svc #1`, on arm64 |
 //! | `int80:N` | makes a 32-bit call, on x86-64 |
+//! | `children:N,M,W` | forks twice, and the two end at once, with N and M. Waits for the first, or if W isn't 0 for the second. Then for the other one. Says what each status was, or what else the wait has answered |
 //! | `args`, `env` | writes each argument or each string of the environment, and a newline |
 //! | `random` | writes the 16 bytes that `AT_RANDOM` points to |
 //! | `read:X`, `write:X`, `jump:X` | does that with address X |
+//! | `fs:X`, `gs:X` | writes the 8 bytes at X behind where that segment begins, on x86-64 |
 //! | `stack:X` | makes X its stack pointer, and pushes something |
 //! | `undefined`, `breakpoint`, `privileged`, and on x86-64 `divide`, `float`, `step`, `gate` | that fault |
 //!
@@ -45,10 +47,20 @@ core::arch::global_asm!(
 const WRITE: u64 = 1;
 #[cfg(target_arch = "x86_64")]
 const EXIT_GROUP: u64 = 231;
+#[cfg(target_arch = "x86_64")]
+const CLONE: u64 = 56;
+#[cfg(target_arch = "x86_64")]
+const WAIT4: u64 = 61;
 #[cfg(target_arch = "aarch64")]
 const WRITE: u64 = 64;
 #[cfg(target_arch = "aarch64")]
 const EXIT_GROUP: u64 = 94;
+#[cfg(target_arch = "aarch64")]
+const CLONE: u64 = 220;
+#[cfg(target_arch = "aarch64")]
+const WAIT4: u64 = 260;
+/// All that `fork` asks of `clone`: a signal when the child ends.
+const SIGCHLD: u64 = 17;
 
 const AT_RANDOM: u64 = 25;
 const PAGE: usize = 4096;
@@ -58,12 +70,13 @@ const LEN: usize = 20 * PAGE;
 struct Buffer([u8; LEN]);
 static mut BUFFER: Buffer = Buffer([0; LEN]);
 
+/// A fourth argument would be 0.
 #[cfg(target_arch = "x86_64")]
 fn call([n, a, b, c]: [u64; 4]) -> u64 {
     let answer;
     // SAFETY: whoever asks for a call that changes this program's memory has it coming.
     unsafe {
-        asm!("syscall", inlateout("rax") n => answer, in("rdi") a, in("rsi") b, in("rdx") c,
+        asm!("syscall", inlateout("rax") n => answer, in("rdi") a, in("rsi") b, in("rdx") c, in("r10") 0,
             lateout("rcx") _, lateout("r11") _)
     }
     answer
@@ -72,7 +85,9 @@ fn call([n, a, b, c]: [u64; 4]) -> u64 {
 fn call([n, a, b, c]: [u64; 4]) -> u64 {
     let answer;
     // SAFETY: whoever asks for a call that changes this program's memory has it coming.
-    unsafe { asm!("svc #0", in("x8") n, inlateout("x0") a => answer, in("x1") b, in("x2") c) }
+    unsafe {
+        asm!("svc #0", in("x8") n, inlateout("x0") a => answer, in("x1") b, in("x2") c, in("x3") 0)
+    }
     answer
 }
 #[cfg(target_arch = "aarch64")]
@@ -86,6 +101,22 @@ fn svc1([n, a, b, c]: [u64; 4]) -> u64 {
 fn exit(code: u64) -> ! {
     call([EXIT_GROUP, code, 0, 0]);
     loop {}
+}
+fn children([first, second, turned, _]: [u64; 4]) {
+    let fork = |code| match call([CLONE, SIGCHLD, 0, 0]) {
+        0 => exit(code),
+        child => child,
+    };
+    let both = [fork(first), fork(second)];
+    let order = if turned == 0 { [0, 1] } else { [1, 0] };
+    for which in order {
+        let mut status = 0u32;
+        let got = call([WAIT4, both[which], &raw mut status as u64, 0]);
+        if got != both[which] {
+            return say(got);
+        }
+        say(status.into())
+    }
 }
 /// All of it, or the program ends with 1.
 fn write(fd: u64, mut bytes: &[u8]) {
@@ -183,6 +214,7 @@ unsafe fn ask(what: &[u8], args: *const u64, env: *const u64) {
             b"call" => say(call(numbers)),
             #[cfg(target_arch = "aarch64")]
             b"svc1" => say(svc1(numbers)),
+            b"children" => children(numbers),
             b"args" => _ = strings(args, line),
             b"env" => _ = strings(env, line),
             b"random" => {
@@ -198,6 +230,18 @@ unsafe fn ask(what: &[u8], args: *const u64, env: *const u64) {
             b"write" => asm!("mov byte ptr [{}], 1", in(reg) x),
             #[cfg(target_arch = "x86_64")]
             b"jump" => asm!("jmp {}", in(reg) x),
+            #[cfg(target_arch = "x86_64")]
+            b"fs" => {
+                let there: u64;
+                asm!("mov {}, fs:[{}]", out(reg) there, in(reg) x);
+                write(1, &there.to_ne_bytes())
+            }
+            #[cfg(target_arch = "x86_64")]
+            b"gs" => {
+                let there: u64;
+                asm!("mov {}, gs:[{}]", out(reg) there, in(reg) x);
+                write(1, &there.to_ne_bytes())
+            }
             #[cfg(target_arch = "x86_64")]
             b"stack" => asm!("mov rsp, {}", "push rax", "ud2", in(reg) x),
             #[cfg(target_arch = "x86_64")]

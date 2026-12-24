@@ -33,6 +33,8 @@ pub enum Place {
     Counts(Count),
     /// Somebody else has what this CPU wants. It looks again, or goes to sleep.
     HasToWait,
+    /// The same, and it goes to sleep now. It is in its queue already.
+    FallsAsleep,
 }
 /// What a CPU does at a drain point. [`own_errands`] will do without a kernel.
 pub type Errands = fn(&mut At<'_, Drain>);
@@ -182,6 +184,7 @@ unsafe impl Platform for OneEach {
         park: impl FnOnce() -> bool,
     ) {
         OneEach::here_is(Place::HasToWait);
+        OneEach::here_is(Place::FallsAsleep);
         errands(&mut at.lend());
         seat.cpu.store(Cpu::cpu().id.0, Relaxed);
         if park() {

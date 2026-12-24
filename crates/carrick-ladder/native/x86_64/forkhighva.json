@@ -1,7 +1,7 @@
 {
   "program": "forkhighva",
   "arch": "x86_64",
-  "program_sha256": "85c8e5929a2bf1ff7b6f27b9b1e9e9350f6a7aa509f4a0a437c87a9f7bc67f1d",
+  "program_sha256": "96fb7e659df55f0a3cab356456d99b4470cf9fd9b61d7162f07d408da653d9fe",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
