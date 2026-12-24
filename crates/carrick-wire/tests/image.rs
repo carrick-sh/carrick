@@ -175,7 +175,9 @@ fn a_folder_has_its_own_names_only() {
         let node = PackedNode::folder(facts(), nr(first), many, NodeNr::ROOT, Some(nr(1)));
         match tables.what(&node)? {
             What::Folder(folder) => Some(folder),
-            other => panic!("a folder is {other:?}"),
+            other @ (What::File(_) | What::Link(_) | What::Special) => {
+                panic!("a folder is {other:?}")
+            }
         }
     };
     let some = folder(2, 3).unwrap();

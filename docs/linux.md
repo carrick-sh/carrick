@@ -152,6 +152,29 @@ the table above.
 | `cgroups` | Groups of processes with limits, and their files |  |  |
 | `rseq` | Short pieces of code that begin again if another thread gets the CPU |  | `rseq` |
 
+## Files that carrick puts into each image
+
+`carrick-linux` packs a folder of the host, or a tree that you build, into one file, which a machine
+will map. **No program can start from one yet.** Docker mounts some files over each image, and carrick
+has no mounts yet. So it puts these into the packed file, in place of what the image has there:
+
+| Where | What is there | Under Docker |
+|---|---|---|
+| `/dev/null` | The null device. Nothing else is in `/dev`, unless the image has it | More devices, such as `/dev/zero` and `/dev/tty` |
+| `/etc/hostname` | `carrick`, as `uname` says | The container's own name |
+| `/etc/hosts` | `localhost`, and `carrick` with the address 127.0.1.1 | The container's name with its address in Docker's network |
+| `/etc/resolv.conf` | Nothing | The host's name servers |
+| `/dev`, `/etc`, `/proc`, `/sys`, `/tmp` | An empty folder, if the image has nothing there | File systems of their own at `/dev`, `/proc` and `/sys` |
+
+An image whose `/etc` or `/dev` is a link or a file can't be packed. Docker 26.1.5 starts one whose `/etc`
+is a link, and puts a folder in its place that has only these files. So a program doesn't find what the
+image meant to have there, and nobody says so.
+
+If you pack a folder of the host with `Image::pack`, everything in it belongs to root, and files lose the
+bits that run them as their owner or its group. Pipes, sockets and devices in the folder are an error.
+
+A packed image may have 16 GiB, and all images of a machine together have no more than that.
+
 ## Different on purpose
 
 | Where | What a program notices | Why |

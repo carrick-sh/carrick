@@ -123,7 +123,7 @@ fn the_null_device() -> FileInfo {
         device: Device(5),
         inode: Inode(1),
         mode: Mode(0o020_666),
-        is: Device(0x103),
+        is: Device::NULL,
         ..an_output(StreamId(0))
     }
 }

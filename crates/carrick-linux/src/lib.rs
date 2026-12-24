@@ -27,9 +27,17 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::todo)]
 #![deny(missing_docs)]
+mod image;
+#[cfg(carrick_planted)]
+pub mod mistakes;
+mod pack;
+
 use carrick::LaunchSpec;
 use carrick_linux_abi::{self as abi, LINUX, Payload};
-pub use carrick_linux_abi::{Feature, Features, MissingNeed};
+pub use carrick_linux_abi::{Device, Feature, Features, Gid, MissingNeed, Mode, Uid};
+pub use carrick_wire::WallTime;
+pub use image::Image;
+pub use pack::{About, Contents, PackError, Packer, Special, TreePath, WritesIt};
 use std::{
     error::Error,
     ffi::{CStr, CString},

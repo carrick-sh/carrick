@@ -428,13 +428,13 @@ pub struct Payload<'a> {
 
 ### 3.2 The packed file (A)
 
-*Files:* `carrick-wire/src/image.rs` (new); `carrick-linux/src/{pack,image,container}.rs` (new); `carrick-linux-abi/src/owner.rs` (new); `carrick/src/{api,backend}.rs`; the ladder's fake CPU and its `programs.rs`.
+*Files:* `carrick-wire/src/image.rs` (new); `carrick-linux/src/{pack,image}.rs` (new), and later `container.rs`; `carrick-linux-abi/src/owner.rs` (new); `carrick/src/{api,backend}.rs`; the ladder's fake CPU and its `programs.rs`.
 
 **The format.** One head, then tables, then the files' bytes. Everything is little-endian, made of `record!`s, and each table is an array of one record. The version is in the head, and in the name of the file.
 
 | Part | What is in it |
 |---|---|
-| head | a magic, the version, where each table begins and how many records it has, the length of the whole |
+| head | a magic, the version, where each part begins and how much is in it, the length of the whole |
 | nodes | one for each file, folder, link and device: kind, size, where its bytes begin, how many names it has, when it was changed, whether anybody may run it, 24 bytes for the owner. For a folder: where its names begin, how many, its parent, and which name is its own |
 | names in folders | for each: where the name's bytes are, how many, which node. **Sorted by the bytes, within each folder** |
 | text | the bytes of the names, and the targets of the links |
@@ -442,7 +442,10 @@ pub struct Payload<'a> {
 
 The whole is filled up to 2 MiB, because `ImageFile::open` wants whole blocks (`ram.rs:279`).
 
-- **A node's number is its place in the table plus 1,** and the root is 1. This is what programs see as the inode's number. So it's the same in each container and each run, and it's never 0, which readdir's users take for a deleted entry *(inferred)*.
+- **Each part begins where the one before it ends.** The zeros that fill the text up to a page, and the data up to 2 MiB, count as part of them. So every word of the head follows from the others and from the file's length, and a head with one wrong word is refused, without a checksum.
+- **The records' fields are private.** `Tables` compares each number with the tables, and gives back a `Piece`, which is inside the file. `ImageBytes::piece` (3.1) gets its two numbers from one. So 3.3 can't use a number from a damaged file unchecked.
+
+- **A node's number is its place in the table plus 1,** and the root is 1. They go folder by folder, by name: the root, what is in it, what is in the first of its folders, and so on. Who was added first doesn't matter. This is what programs see as the inode's number. So it's the same in each container and each run, and it's never 0, which readdir's users take for a deleted entry *(inferred)*.
 - **The zeros behind the end of a file are part of the format.** A program that maps the file sees them. Linux promises the same (mmap(2)), and showed it *(asked)*.
 - **Each file begins at a page,** because any file can be mapped. The price is small: all 39,651 files under `/usr` of one Debian machine need 2.7% more room in whole pages, and Alpine's small image 3.1% *(asked)*.
 - **What it leaves out:** extended attributes. No call of this slice reads one, and slice 6 has `listxattr`. The version changes then, and images are packed again.
@@ -457,34 +460,37 @@ record! { pub struct Owner { pub is: Device, pub user: Uid, pub group: Gid, pub 
 
 ```rust
 /// Builds a tree in memory, and then writes it into one file. It never touches a host path that comes from an image.
-pub struct Packer { /* private */ }
-impl Packer {
-    pub fn new() -> Packer;
+pub struct Packer<'a> { /* private */ }
+impl<'a> Packer<'a> {
+    pub fn new() -> Packer<'a>;
     pub fn folder(&mut self, at: &TreePath, about: About) -> Result<(), PackError>;
     pub fn file(&mut self, at: &TreePath, about: About, bytes: Contents) -> Result<(), PackError>;
     pub fn link(&mut self, at: &TreePath, about: About, target: &[u8]) -> Result<(), PackError>;
     pub fn same_file(&mut self, at: &TreePath, as_: &TreePath) -> Result<(), PackError>;   // a hard link
-    pub fn device(&mut self, at: &TreePath, about: About, which: Device) -> Result<(), PackError>;
-    pub fn remove(&mut self, at: &TreePath) -> Result<(), PackError>;
-    pub fn write(self, into: &mut File) -> Result<PackedLen, PackError>;
+    pub fn device(&mut self, at: &TreePath, about: About, which: Special) -> Result<(), PackError>;
+    pub fn write(self, into: &mut File) -> Result<(), PackError>;
 }
-/// Where the bytes will come from when they are written.
-pub enum Contents { Here(Vec<u8>), HostFile(PathBuf), From(Box<dyn FnMut(&mut dyn io::Write) -> io::Result<()>>) }
+/// Where the bytes will come from when they are written. They are asked for in the order in which the files were added, so
+/// 3.8 can unpack each layer once.
+pub enum Contents<'a> { Here(Vec<u8>), HostFile(PathBuf), From(Box<dyn FnOnce(&mut dyn io::Write) -> io::Result<()> + 'a>) }
+/// A device's number alone doesn't say which of the two it is.
+pub enum Special { Characters(Device), Blocks(Device) }
 /// An absolute path in the tree: names with a `/` before each. No `.`, no `..`, no empty name, none longer than 255 bytes.
 /// It's bytes, and need not be UTF-8. The folders above it have to be there already.
 pub struct TreePath(Vec<u8>);
-/// What the tables say of a file, but for its bytes and its names.
-pub struct About { pub owner: Owner, pub modified: WallTime }
+/// What the tables say of a file, but for its bytes and its names. The packer adds the kind of the file to the mode.
+pub struct About { pub user: Uid, pub group: Gid, pub mode: Mode, pub modified: WallTime }
 /// Each says which path was meant.
-pub enum PackError { BadPath(..), NoFolder(..), NotAFile(..), TooLarge(..), Io(..) }
+pub enum PackError { BadPath(..), NoFolder(..), AlreadyThere(..), NotAFile(..), BadLink(..), TooLarge(..), Contents { .. }, Unfit(..), Host { .. }, Write(..), BadImage(..) }
 
 #[derive(Clone)] pub struct Image { /* the open packed file, in an `Arc`, and the settings that came with it, if any did */ }
 impl Image {
     /// Packs a folder of the host. All of it belongs to root. Links stay links, and none is followed.
     pub fn pack(folder: impl AsRef<Path>) -> Result<Image, PackError>;
-    pub fn of(packer: Packer) -> Result<Image, PackError>;
+    pub fn of(packer: Packer<'_>) -> Result<Image, PackError>;
     /// One that has been packed already. Its head has to be right. The kernel checks the rest as it reads.
     pub fn open(file: File) -> Result<Image, PackError>;
+    pub fn file(&self) -> &File;
 }
 /// What to run in an image. It takes the place of `Program`.
 #[derive(Clone)] pub struct Container { pub image: Image, pub args: Vec<CString>, pub env: Vec<CString>, pub folder: CString, pub features: Features }
@@ -500,10 +506,10 @@ impl From<Container> for LaunchSpec { /* … */ }
 - **Standard input and outputs** are `LaunchSpec`'s, as now, and not `Container`'s.
 
 - **`Image::pack` writes into a file without a name,** which the system deletes with the last descriptor.
-- **It never follows a link of the host.** It reads the link's text. A socket, a pipe or a device in the folder is an error that names it, because what the embedder means by it isn't clear.
+- **It never follows a link of the host.** It reads the link's text. A socket, a pipe or a device in the folder is an error that names it, because what the embedder means by it isn't clear. Everything belongs to root in the pack, so set-user-ID and set-group-ID bits are dropped, as Linux drops them when a file changes hands.
 - **It refuses more than the machine could map,** and says which file was too much. An image comes from somebody else, so the packer counts what comes out of a compressed layer while it comes.
 
-**What carrick puts over each image,** where Docker mounts something: `/dev/null` (1:3, everybody may read and write it), `/etc/hostname`, `/etc/hosts` and an empty `/etc/resolv.conf` (slice 8 fills it), and empty folders `/dev`, `/proc`, `/sys` and `/tmp` if they aren't there. The packer does that last, so each image has them once.
+**What carrick puts over each image,** where Docker mounts something: `/dev/null` (1:3, everybody may read and write it), `/etc/hostname`, `/etc/hosts` and an empty `/etc/resolv.conf` (slice 8 fills it), and empty folders `/dev`, `/proc`, `/sys` and `/tmp` if they aren't there. The packer does that last, so each image has them once. If `/etc` or `/dev` is a link or a file, packing fails and names it. Docker 26.1.5 puts an empty folder in place of an `/etc` that is a link *(asked)*, and then a program silently misses what the image has there.
 
 - *Why there:* it needs no mounts and nothing for each container. It's right as long as every container has the same name, and today `uname` always says `carrick`. `etchostnamefile` and `selfhostnameresolve` want the file and `uname` to agree, and the name in `/etc/hosts` *(their records)*.
 - *Slice 6 changes it.* Then a container can have its own name, and these files go into its writable layer.

@@ -244,36 +244,38 @@ impl PackedHead {
     /// `len` is how long the file really is. Every word of the head follows from the others and from that, so a head with
     /// one wrong word is never taken.
     pub fn tables(&self, len: u64) -> Result<Tables, BadImage> {
-        let after = |table: Table, one| table.end(one).ok_or(BadImage("a number of entries"));
-        let nodes = after(self.nodes, size_of::<PackedNode>())?;
-        let names = after(self.names, size_of::<PackedName>())?;
-        let head = size_of::<PackedHead>() as u64;
-        let rules = [
-            (self.magic == MAGIC, "the magic number"),
-            (self.version == VERSION, "the version"),
-            (self.spare == 0, "the spare word"),
-            (self.len == len, "the length"),
-            (len.is_multiple_of(BLOCK), "the length"),
-            (self.nodes.at == head, "where the nodes begin"),
-            (self.nodes.many != 0, "the number of nodes"),
-            (self.names.at == nodes, "where the names begin"),
-            (self.text.at == names, "where the text begins"),
-            (
-                self.data.at == after(self.text, 1)? || wrong!(AnyTextIsLongEnough),
-                "where the data begins",
-            ),
-            (self.data.at.is_multiple_of(PAGE), "where the data begins"),
-            (after(self.data, 1)? == len, "how much data there is"),
-        ];
-        match rules.into_iter().find(|(holds, _)| !holds) {
-            Some((_, word)) => Err(BadImage(word)),
-            None => Ok(Tables {
+        let (data, blocks) = (self.data.at, len.is_multiple_of(BLOCK));
+        let follows = Some(data) == self.text.end(1) || wrong!(AnyTextIsLongEnough);
+        // A part that would end behind every number has no end, and nothing begins there.
+        let word = if self.magic != MAGIC {
+            "the magic number"
+        } else if self.version != VERSION {
+            "the version"
+        } else if self.spare != 0 {
+            "the spare word"
+        } else if self.len != len || !blocks {
+            "the length"
+        } else if self.nodes.at != size_of::<PackedHead>() as u64 {
+            "where the nodes begin"
+        } else if self.nodes.many == 0 {
+            "the number of nodes"
+        } else if Some(self.names.at) != self.nodes.end(size_of::<PackedNode>()) {
+            "where the names begin"
+        } else if Some(self.text.at) != self.names.end(size_of::<PackedName>()) {
+            "where the text begins"
+        } else if !follows || !data.is_multiple_of(PAGE) {
+            "where the data begins"
+        } else if self.data.end(1) != Some(len) {
+            "how much data there is"
+        } else {
+            return Ok(Tables {
                 nodes: self.nodes,
                 names: self.names,
                 text: self.text,
                 data: self.data,
-            }),
-        }
+            });
+        };
+        Err(BadImage(word))
     }
 }
 

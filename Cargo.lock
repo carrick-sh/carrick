@@ -227,6 +227,7 @@ version = "0.0.0"
 dependencies = [
  "carrick",
  "carrick-linux-abi",
+ "carrick-wire",
 ]
 
 [[package]]
