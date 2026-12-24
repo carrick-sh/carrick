@@ -12,5 +12,24 @@
   "stdout": "core_set_ok=true\ncore_cur_roundtrips=true\ncore_max_roundtrips=true\nstack_set_ok=true\nstack_soft_roundtrips=true\ncore_unchanged_by_stack=true\ncore_cur_gt_max_einval=true\ncore_raise_hard_eperm=true\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "stderr": ""
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218,
+      302
+    ]
+  }
 }

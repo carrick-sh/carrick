@@ -21,6 +21,7 @@
 //! Deterministic: booleans only. A faulting page kills the process before the
 //! result prints — that absence IS the failure under a broken carrick.
 
+use conformance_probes::must;
 use std::ptr;
 
 const PAGE: usize = 4096;
@@ -110,15 +111,15 @@ fn main() {
         let mut i = 1usize;
         while i < 60 {
             unsafe {
-                libc::mprotect(
+                must(libc::mprotect(
                     (r2 as *mut u8).add(i * PAGE) as *mut libc::c_void,
                     PAGE,
                     libc::PROT_NONE,
-                );
+                ));
             }
             i += 2;
         }
-        unsafe { libc::munmap(r2, r2_len) };
+        must(unsafe { libc::munmap(r2, r2_len) });
     }
 
     // Grow R1 in place into R2's reclaimed range. old_end(R1) == high-water, so

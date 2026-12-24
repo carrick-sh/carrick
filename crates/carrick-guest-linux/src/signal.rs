@@ -47,6 +47,31 @@ impl<S: Sys> OfProcess<S> {
         Ok(OfProcess { actions })
     }
 }
+impl<S: Sys> OfProcess<S> {
+    /// For the next program, which hasn't got the old one's handlers: execve(2). What is ignored stays so, but without its
+    /// flags and its mask. No man page says that, but real Linux does it.
+    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
+        let next = |now: SigAction| {
+            let stays = now.handler == SigAction::IGNORE && !wrong!(NobodyIgnoresAnyMore);
+            let handler = if stays || wrong!(HandlersSurviveAnExec) {
+                now.handler
+            } else {
+                SigAction::DEFAULT
+            };
+            SigAction {
+                handler,
+                ..if wrong!(FlagsSurviveAnExec) {
+                    now
+                } else {
+                    SigAction::NONE
+                }
+            }
+        };
+        self.actions.with(at, |all, _| {
+            all.0.iter_mut().for_each(|one| *one = next(*one))
+        })
+    }
+}
 impl<S: Sys> Actions<S> {
     fn none(at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
         let mut all = Array::new();
@@ -88,6 +113,18 @@ impl<S: Sys> Default for OfThread<S> {
     }
 }
 impl<S: Sys> OfThread<S> {
+    /// For the next program. The other stack was in the memory of the old one, so it goes: sigaltstack(2). Whatever is held
+    /// back stays so: execve(2).
+    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
+        self.said.with(at, |said, _| {
+            if !wrong!(TheOtherStackStays) {
+                said.stack = SigStack::NONE
+            }
+            if wrong!(AnExecHoldsNothingBack) {
+                said.held_back = SignalSet::EMPTY
+            }
+        })
+    }
     /// For the first thread of a child: fork(2), sigaltstack(2). Slice 5: no signal that waits for this one comes with it.
     pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Self {
         if wrong!(AChildHoldsNothingBack) {
