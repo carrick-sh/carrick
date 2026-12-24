@@ -311,10 +311,12 @@ impl Writer {
     }
 }
 
-/// For a program whose children end by a fault: there is no core dump of this process, nor of those that it starts from now on.
+/// prctl(2): whether a process leaves a core dump.
+pub const PR_SET_DUMPABLE: u64 = 4;
+/// For a program whose children end by a fault: there is no core dump of this process, nor of its children from now on. Whoever
+/// becomes another program leaves one again.
 /// Some machines call a program of theirs for each one, and it still works on them when the next ones come: core(5), prctl(2).
 #[track_caller]
 pub fn no_core_dumps() {
-    const PR_SET_DUMPABLE: u64 = 4;
     must(call(PRCTL, [PR_SET_DUMPABLE, 0]));
 }

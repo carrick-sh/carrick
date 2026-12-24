@@ -426,7 +426,6 @@ fn mistakes() {
 }
 
 fn main(_: Start) {
-    no_core_dumps();
     in_its_place();
     elsewhere();
     to_a_place();

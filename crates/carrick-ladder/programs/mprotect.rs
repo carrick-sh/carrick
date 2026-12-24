@@ -347,7 +347,8 @@ fn files(path: &CStr) {
 }
 
 fn main(start: Start) {
-    no_core_dumps();
+    // As `no_core_dumps`, but this program does without. `prctl` comes a slice later than `mprotect`, and it only spares the machine work.
+    call(PRCTL, [PR_SET_DUMPABLE, 0]);
     match start.part {
         b"" => {
             each_right();
