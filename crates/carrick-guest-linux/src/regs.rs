@@ -5,7 +5,7 @@
 use crate::Arg;
 use carrick_arch::{Arch, UserRegs, UserVa};
 use carrick_elf::Machine;
-use carrick_linux_abi::{Answer, Call, Cpu, Feature, SegmentBase, Word};
+use carrick_linux_abi::{Answer, Call, ChildStack, Cpu, Errno, Feature, SegmentBase, Word};
 use carrick_mem::Sys;
 use core::ffi::CStr;
 
@@ -28,6 +28,9 @@ pub trait LinuxRegs: UserRegs {
     fn answer(&mut self, a: Answer);
     /// `None` if this CPU has no such thing. Then it hasn't got arch_prctl(2) either.
     fn base(extra: &mut Self::Extra, which: SegmentBase) -> Option<Base<'_>>;
+    /// The program goes on with its stack there. EINVAL is what `clone` says to a place that this CPU can't have one at:
+    /// clone(2).
+    fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno>;
 }
 /// One of a program's segment bases, in its CPU's own state.
 pub struct Base<'a>(&'a mut u64);
@@ -69,6 +72,12 @@ impl LinuxRegs for carrick_cpu_x86::Regs {
             SegmentBase::Fs | SegmentBase::Gs => &mut extra.gs_base,
         }))
     }
+    fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno> {
+        if let Some(top) = stack.top() {
+            self.rsp = top
+        }
+        Ok(())
+    }
 }
 #[cfg(any(target_arch = "aarch64", not(target_os = "none")))]
 impl LinuxRegs for carrick_cpu_arm64::Regs {
@@ -93,5 +102,14 @@ impl LinuxRegs for carrick_cpu_arm64::Regs {
     }
     fn base(_: &mut Self::Extra, _: SegmentBase) -> Option<Base<'_>> {
         None
+    }
+    fn moves_to(&mut self, stack: ChildStack) -> Result<(), Errno> {
+        if let Some(top) = stack.top() {
+            if !top.is_multiple_of(16) {
+                return Err(Errno::EINVAL);
+            }
+            self.sp = top
+        }
+        Ok(())
     }
 }

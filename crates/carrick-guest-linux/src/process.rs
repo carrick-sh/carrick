@@ -1,0 +1,240 @@
+//! Processes and threads: how they begin, who they are, and how their parents hear of their end.
+//!
+//! `family.rs` has who is whose child, and this what a program sees of it. Each declaration has its call's arguments in the
+//! order of its man page.
+use crate::{
+    LinuxRegs, Place, PlaceInTheChild, PlaceOrNull, Undecided, arguments,
+    family::{Got, Member, NoChild, Who},
+    linux::{Early, LinuxThread},
+};
+use carrick_arch::Arch;
+use carrick_kernel::Cx;
+use carrick_linux_abi::{
+    ChildStack, ChildTid, CloneFlags, Errno, ExitCode, ParentTid, Pid, SigInfo, Status, Tid,
+    WaitOptions, WaitStatus, WaitsFor, Whom, Word,
+};
+use carrick_mem::{NoFork, NoMemory, Ref, Sys};
+use carrick_sync::{Ended, Killed};
+use carrick_wire::{stop, wrong};
+
+pub(crate) struct OfProcess<S: Sys> {
+    pub(crate) member: Ref<Member<S>>,
+}
+#[derive(Clone, Default)]
+pub(crate) struct OfThread {}
+
+impl From<Killed> for Early {
+    fn from(_: Killed) -> Self {
+        Early::Dying
+    }
+}
+impl From<NoMemory> for Early {
+    fn from(_: NoMemory) -> Self {
+        Errno::ENOMEM.into()
+    }
+}
+impl From<NoFork> for Early {
+    fn from(why: NoFork) -> Self {
+        match why {
+            NoFork::NoMemory => NoMemory.into(),
+            NoFork::Killed(why) => why.into(),
+        }
+    }
+}
+/// fork(2)
+impl From<NoChild> for Early {
+    fn from(why: NoChild) -> Self {
+        match why {
+            NoChild::NoMemory => NoMemory.into(),
+            NoChild::NoNumber => Errno::EAGAIN.into(),
+        }
+    }
+}
+
+arguments! {
+    pub(crate) struct CloneArgs {
+        flags: CloneFlags,
+        stack: ChildStack,
+        #[expect(dead_code, reason = "2.4: CLONE_PARENT_SETTID")]
+        parent_tid: Place<ParentTid>,
+        #[expect(dead_code, reason = "2.4: CLONE_CHILD_SETTID and CLONE_CHILD_CLEARTID")]
+        child_tid: PlaceInTheChild<ChildTid>,
+        #[expect(dead_code, reason = "slice 4: CLONE_SETTLS")]
+        tls: Word,
+    }
+}
+/// clone(2), in x86-64's order on both CPUs. The parent hears which thread is new. If that is in a process of its own,
+/// it's [`Tid::first_of`] that. Only what `fork` does is written, with the parent's stack or another.
+///
+/// Bad places for the numbers are no error at all: the child is there, and nobody hears of it. So forget what `put` says.
+/// The child writes `child_tid` itself, in its own memory.
+///
+/// With `CLONE_PIDFD` a descriptor goes where `parent_tid` would. There a bad place is EFAULT, and there is no child. This
+/// declaration has no room for that descriptor yet.
+pub(crate) fn clone<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: CloneArgs,
+) -> Result<Tid, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    if !args.flags.read().is_a_fork() {
+        return Err(Early::Unwritten);
+    }
+    let mut regs = cx.regs().clone();
+    regs.moves_to(args.stack.read())?;
+    new_process(cx, me, regs).map(Tid::first_of)
+}
+/// fork(2)
+pub(crate) fn fork<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Pid, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    let regs = cx.regs().clone();
+    new_process(cx, me, regs)
+}
+/// A copy of this one, which goes on with `regs`, and to which the call answers 0.
+fn new_process<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    mut regs: <S::A as Arch>::Regs,
+) -> Result<Pid, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    regs.answer(().into());
+    let member = &me.process.family.member;
+    let child = member.expects(&mut cx.at)?;
+    let roles = me.copy(&mut cx.at, child.member());
+    let ready = match roles.map(|roles| cx.fork(roles, |copy| *copy = regs)) {
+        Ok(Ok(ready)) => ready,
+        failed => {
+            if !wrong!(FailedForkKeepsTheNumber) {
+                member.never_comes(&mut cx.at, child)
+            }
+            return Err(failed.map_or_else(Early::from, |failed| {
+                failed.map_or_else(Early::from, |_| stop("that is the other arm"))
+            }));
+        }
+    };
+    Ok(member.commit(&mut cx.at, ready, child)?)
+}
+arguments! {
+    pub(crate) struct Wait4Args {
+        whom: Whom | ESRCH,
+        status: PlaceOrNull<WaitStatus>,
+        options: WaitOptions | EINVAL,
+        usage: Word,
+    }
+}
+/// wait4(2). `None` if children are there, and none has ended yet.
+///
+/// Linux's order: the options (EINVAL), whom (ESRCH), then whether there are children (ECHILD). If the place for the
+/// status is bad, it's EFAULT, and the child has been waited for all the same. The usage comes after the status, so if only
+/// that place is bad, the status is there.
+///
+/// So far it waits for one child or for any. 2.6 has groups, the options and the usage.
+pub(crate) fn wait4<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: Wait4Args,
+) -> Result<Option<Pid>, Early> {
+    let options = args.options.read()?;
+    let who = match args.whom.read()? {
+        Whom::One(child) => Who::One(child),
+        Whom::Everybody => Who::Any,
+        Whom::OwnGroup | Whom::Group(_) => return Err(Early::Unwritten),
+    };
+    if !options.are_none() || args.usage.read() != Word::ZERO {
+        return Err(Early::Unwritten);
+    }
+    let member = &me.process.family.member;
+    match member.waits(&mut cx.at, &cx.me, who) {
+        Ok(Got::Child(child, how)) => {
+            if let Some(status) = args.status.read() {
+                let put = status.put(cx, how);
+                if !wrong!(ABadPlaceIsForgotten) {
+                    put?
+                }
+            }
+            Ok(Some(child))
+        }
+        Ok(Got::Nobody) => Err(Errno::ECHILD.into()),
+        Err(Ended::Killed(why)) => Err(why.into()),
+        Err(Ended::Attention(_) | Ended::TimedOut) => {
+            stop("a wait for a child ends early only with its thread")
+        }
+    }
+}
+arguments! {
+    pub(crate) unwritten struct WaitidArgs {
+        whom(kind, id): WaitsFor,
+        news: PlaceOrNull<SigInfo>,
+        options: Undecided,
+        usage: Undecided,
+    }
+}
+/// waitid(2), whose fifth argument only the kernel knows: wait(2), "C library/kernel differences". The first two are a
+/// `WaitKind` and a word, which make a `WaitsFor`, and it writes a `ChildNews`.
+///
+/// Linux writes the news last, and even if there are none: without children it's ECHILD, and the news are zeros. So a bad
+/// place is EFAULT whatever else is wrong, and by then a child has been waited for. Otherwise it's bad options or whom
+/// (EINVAL), then no children (ECHILD). The usage comes before the news: with a bad place for it nobody writes them, and the
+/// child is gone all the same.
+///
+/// It writes two parts of a `SigInfo` and leaves the bytes between them alone, so `Place::put` is no use here. A way to put
+/// the parts comes with the call.
+pub(crate) fn waitid<S: Sys>(
+    _: &mut Cx<'_, S>,
+    _: &LinuxThread<S>,
+    _: WaitidArgs,
+) -> Result<(), Early> {
+    Err(Early::Unwritten)
+}
+arguments! {
+    pub(crate) struct ExitArgs { code: ExitCode }
+}
+/// _exit(2), "C library/kernel differences": only this thread ends. Each process has just one before slice 4, so that is
+/// the whole process. Nobody reads an answer.
+pub(crate) fn exit<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    _: &LinuxThread<S>,
+    args: ExitArgs,
+) -> Result<(), Early> {
+    cx.end_process(Status::Exited(args.code.read()).into());
+    Err(Early::Dying)
+}
+arguments! {
+    pub(crate) struct ExitGroupArgs { code: ExitCode }
+}
+/// _exit(2), which ends the whole process. So nobody reads an answer.
+pub(crate) fn exit_group<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    _: &LinuxThread<S>,
+    args: ExitGroupArgs,
+) -> Result<(), Early> {
+    cx.end_process(Status::Exited(args.code.read()).into());
+    Err(Early::Dying)
+}
+/// getpid(2)
+pub(crate) fn getpid<S: Sys>(_: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Pid, Early> {
+    Ok(me.process.family.member.pid())
+}
+/// getppid(2). `None` if the parent is outside the container.
+pub(crate) fn getppid<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+) -> Result<Option<Pid>, Early> {
+    let parent = me.process.family.member.parent(&mut cx.at);
+    Ok(parent.filter(|_| !wrong!(NobodyHasAParent)))
+}
+/// gettid(2)
+pub(crate) fn gettid<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Tid, Early> {
+    // Each process has only its first thread before slice 4.
+    getpid(cx, me).map(Tid::first_of)
+}
+/// sched_yield(2)
+pub(crate) fn sched_yield<S: Sys>(_: &mut Cx<'_, S>, _: &LinuxThread<S>) -> Result<(), Early> {
+    Err(Early::Unwritten)
+}
