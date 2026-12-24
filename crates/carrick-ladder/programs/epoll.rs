@@ -128,6 +128,15 @@ fn a_new_one() {
         say(b"  bit ", bit);
         say(b"    ", call(EPOLL_CREATE1, [1 << bit]));
     }
+    title(b"a child may have no more descriptors");
+    let child = fork();
+    if child == 0 {
+        limit(RLIMIT_NOFILE, 0);
+        say(b"  no flag ", call(EPOLL_CREATE1, []));
+        say(b"  a wrong flag ", call(EPOLL_CREATE1, [1]));
+        exit(0)
+    }
+    ended(child, 0);
 }
 fn the_list(path: &CStr) {
     let epoll = Epoll::new();

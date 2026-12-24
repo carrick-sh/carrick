@@ -911,3 +911,17 @@ impl Counts {
         }
     }
 }
+
+/// getrlimit(2): no descriptor may get this number, or a higher one. Those that are there stay.
+pub const RLIMIT_NOFILE: u64 = 7;
+/// So many signals of this user may wait, if something is told with them.
+pub const RLIMIT_SIGPENDING: u64 = 11;
+/// This process and its children may have no more than that. The most that one may ask for stays as it is.
+#[track_caller]
+pub fn limit(what: u64, most: u64) {
+    let mut both = [0u64; 2];
+    let at = &raw mut both as u64;
+    must(call(PRLIMIT64, [0, what, 0, at]));
+    both[0] = most;
+    must(call(PRLIMIT64, [0, what, at]));
+}

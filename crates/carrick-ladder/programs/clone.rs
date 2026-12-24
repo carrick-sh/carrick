@@ -286,6 +286,16 @@ fn pidfd() {
         exit(0)
     }
     say(b"  nowhere, and with CLONE_PARENT_SETTID ", child);
+    limit(RLIMIT_NOFILE, 0);
+    let child = clone(CLONE_PIDFD | SIGCHLD, at(&place), 0);
+    if child == 0 {
+        exit(0)
+    }
+    say(b"  this process may have no more descriptors ", child);
+    say(
+        b"    a wait for any child ",
+        call(WAIT4, [u64::MAX, 0, WALL]),
+    );
 }
 fn without_effect() {
     title(b"flags that do nothing here");

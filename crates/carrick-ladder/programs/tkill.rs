@@ -120,8 +120,20 @@ fn one_for_each() {
         must(tkill(my_thread(), SIGUSR1));
     }
     block_only(NONE_AT_ALL);
-    say(b"  heard ", how_many());
-    heard(|info, _| say(b"    code ", info.code.into()));
+    let comes = || {
+        say(b"  heard ", how_many());
+        heard(|info, _| say(b"    code ", info.code.into()));
+    };
+    comes();
+    title(b"no signal may wait with what is told: RLIMIT_SIGPENDING is 0");
+    Action::heard(0).set(40);
+    limit(RLIMIT_SIGPENDING, 0);
+    for signal in [SIGUSR1, 40] {
+        say(b"  signal ", signal as i64);
+        say(b"    tkill ", tkill(my_thread(), signal));
+        say(b"    tgkill ", tgkill(me(), my_thread(), signal));
+        comes();
+    }
 }
 
 /// Which thread hears a signal is told here.

@@ -189,6 +189,19 @@ fn the_call() {
     say(b"    comes ", next(good));
     say(b"  every one ", is(signalfd(good, EVERY_ONE, 0), good));
     say(b"    comes ", next(good));
+    title(b"a child may have no more descriptors");
+    let child = fork();
+    if child == 0 {
+        limit(RLIMIT_NOFILE, 0);
+        say(b"  a new one ", signalfd(NEW, two, 0));
+        say(b"    and a wrong flag ", signalfd(NEW, two, 1));
+        say(
+            b"  another set for one that there is ",
+            is(signalfd(good, two, 0), good),
+        );
+        exit(0)
+    }
+    ended(child, 0);
 }
 
 fn say_told(told: &Told, sender: u64) {
