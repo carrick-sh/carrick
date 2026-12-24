@@ -1,0 +1,37 @@
+{
+  "program": "clocks",
+  "arch": "aarch64",
+  "program_sha256": "e173e9f4b37f2d3c97b52293f71898be802e98b5b42ccc640607971dd39adb91",
+  "args": [
+    "cpu-time"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "5e5c29b14a0faab4620ff191571a4bdde5b2a2b4ed18ef2b57a00a95e2d46c83",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 712,
+  "stdout_sha256": "f0144a8a8d0b12dbbaf6d54e063b3ca274db5075cd8f1424f2c4c05bd5a13fe7",
+  "stdout": "the process's CPU time 0\n  a time 1\n  how fine it is 0\n    seconds 0\n    nanoseconds 1\nthe thread's CPU time 0\n  a time 1\n  how fine it is 0\n    seconds 0\n    nanoseconds 1\nthe CPU time of a process, by its number\n  this one 0\n  0, which is this one too 0\n  this thread 0\n  nobody -22\n  nobody, and nowhere to tell -22\n  a child 0\n  a child's thread, from here -22\n  a child that has gone -22\na device as a clock\n  the input isn't one -22\n  not open -22\n10000 looks at each clock, and how many of them went back\nthe process's CPU time 0\nthe thread's CPU time 0\n  20 ms of work take at least 19 ms 1\n  the thread's clock shows them too 1\n  a child begins without its parent's 1\n  its 100 ms aren't its parent's 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      113,
+      114,
+      172,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}
