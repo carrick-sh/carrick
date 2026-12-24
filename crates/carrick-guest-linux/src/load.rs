@@ -279,7 +279,7 @@ fn map<S: Sys>(
         what: Mapped::Private(None),
     };
     let done = by.with(|at, me| space.change(at, me, |all, at| all.map(at, me, range, new)));
-    done.map_err(no_map)
+    done.map_err(StartError::from)
 }
 /// What the program may do there from now on.
 fn allow<S: Sys>(
@@ -298,7 +298,7 @@ fn allow<S: Sys>(
             })
         })
     });
-    done.map_err(no_map)
+    done.map_err(StartError::from)
 }
 /// [`GUARD`], below `end`. The program has nothing there: [`hole`] has looked.
 fn keep_free<S: Sys>(
@@ -324,7 +324,7 @@ fn keep_free<S: Sys>(
         };
         all.map(at, me, range, new)
     });
-    done.map_err(no_map)
+    done.map_err(StartError::from)
 }
 /// Bare: a part of the file, which means something only to the program.
 fn put<S: Sys>(
@@ -362,14 +362,6 @@ fn no_page(e: AccessError) -> StartError {
         AccessError::Fault { .. } => stop("a new program's own pages are there"),
     }
 }
-fn no_map(e: MapError) -> StartError {
-    match e {
-        MapError::NoMemory => StartError::NoMemory,
-        MapError::Refused => StartError::BadProgram,
-        MapError::Killed(_) => StartError::Killed,
-    }
-}
-
 /// Where its heap begins: behind the highest of its parts, as on Linux. If that has the last page, no address is behind it, and
 /// no heap can ever grow. It can't from the last byte either, so there it begins.
 fn behind(program: &Program<'_>) -> UserVa {

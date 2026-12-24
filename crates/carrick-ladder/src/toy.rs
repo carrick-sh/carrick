@@ -327,7 +327,7 @@ pub fn load_code<S: Sys>(cx: &mut Cx<'_, S>, code: &[u8]) -> Result<(), StartErr
             pages: Pages(1),
         };
         let done = map_pages(space, &mut cx.at, &cx.me, page, rights);
-        done.map(|()| start).map_err(no_map)
+        done.map(|()| start).map_err(StartError::from)
     };
     let (start, stack) = (page(0)?, page(1)?);
 
@@ -350,19 +350,11 @@ pub fn load_code<S: Sys>(cx: &mut Cx<'_, S>, code: &[u8]) -> Result<(), StartErr
         start,
         pages: Pages(1),
     };
-    allow(space, &mut cx.at, &cx.me, page, run).map_err(no_map)?;
+    allow(space, &mut cx.at, &cx.me, page, run)?;
 
     let top = UserVa::new(stack.get() + PAGE as u64).ok_or(StartError::BadProgram)?;
     *cx.regs() = UserRegs::start(start, top);
     Ok(())
-}
-
-fn no_map(e: MapError) -> StartError {
-    match e {
-        MapError::NoMemory => StartError::NoMemory,
-        MapError::Refused => StartError::BadProgram,
-        MapError::Killed(_) => StartError::Killed,
-    }
 }
 
 struct ToyThread<S: Sys> {

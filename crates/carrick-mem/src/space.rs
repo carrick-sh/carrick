@@ -9,7 +9,7 @@ use carrick_sync::{
     At, ChangeL, Current, Drain, Ended, Gate, Killed, LayoutL, Locked, MaySleep, MayWaitForever,
     Mutex, PagesL, RwMutex, State, TablesL, Top, Until,
 };
-use carrick_wire::{Count, Racy, check, index, must, stop, wrong};
+use carrick_wire::{Count, Racy, StartError, check, index, must, stop, wrong};
 use core::{iter, marker::PhantomData, mem, ptr::null};
 
 pub struct Space<S: Sys> {
@@ -1361,6 +1361,16 @@ pub enum MapError {
 impl From<Killed> for MapError {
     fn from(why: Killed) -> Self {
         MapError::Killed(why)
+    }
+}
+/// For whoever maps a program's parts where its file says.
+impl From<MapError> for StartError {
+    fn from(why: MapError) -> Self {
+        match why {
+            MapError::NoMemory => StartError::NoMemory,
+            MapError::Refused => StartError::BadProgram,
+            MapError::Killed(_) => StartError::Killed,
+        }
     }
 }
 impl From<NoMemory> for AccessError {

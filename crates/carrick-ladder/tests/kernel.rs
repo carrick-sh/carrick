@@ -85,12 +85,19 @@ fn a_law_that_breaks_before_the_kernel() {
 }
 /// Every CPU looks at the first free byte, and only CPU 0 lays out the rest. So each has to know by itself that
 /// it's RAM.
+///
+/// The loader leaves more than most kernels need. So one that doesn't look may well begin with a page too little, but never
+/// with only a page.
 #[test]
 fn a_kernel_without_room() {
-    for cpus in [1, 4] {
-        let short = |record: &mut BootRecord| {
-            record.ram_len = record.free_base - record.ram_base + KERNEL_NEEDS - 4096;
-        };
+    fn has<const FREE: u64>(record: &mut BootRecord) {
+        record.ram_len = record.free_base - record.ram_base + FREE;
+    }
+    let short = [has::<4096>, has::<{ KERNEL_NEEDS - 4096 }>];
+    for (cpus, short) in [1, 4]
+        .into_iter()
+        .flat_map(|n| short.map(|short| (n, short)))
+    {
         let said = last_words(cpus, short);
         let right = |said: &String| said.contains("too little memory for the kernel");
         assert!(
