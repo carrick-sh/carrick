@@ -22,4 +22,7 @@ carrick_wire::mistakes! {
     /// The host doesn't tell the thread its mask, and `leave` returns before the old one is back.
     AsksAndGivesUp => ["carrick-kvm leave::tests::the_old_mask_comes_back_if_nobody_may_ask_for_it"
         says "the thread keeps the small mask"] only_on "x86_64";
+    /// Whoever reads a wreck finds no interrupt for the CPU that nobody woke.
+    WaitingInterruptsAreHidden => ["carrick-kvm a_dead_cpu_shows_its_interrupts"
+        says "it never shows"] only_on "x86_64";
 }

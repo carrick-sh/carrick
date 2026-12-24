@@ -10,7 +10,7 @@ use carrick_ladder::{
     meetings::{Meetings, Met, Place},
     native::{RecordStatus, RunDigest, compare_run, record_of},
     programs::{self, Case, Form, MANUALS, TargetArch},
-    run::{launch, status},
+    run::{launch, status, watched},
     toy::InUse,
 };
 use carrick_wire::{Count, Cursor, End, How, Out};
@@ -39,7 +39,7 @@ fn alone(test: impl FnOnce() + Send + 'static) {
 fn machine(cpus: u32, memory: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
     let machine = Machine::builder(kernel).cpus(cpus).memory(memory);
-    machine.start(LIMIT.time() / 2).expect("a machine")
+    watched(machine.start(LIMIT.time() / 2).expect("a machine"))
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 #[track_caller]

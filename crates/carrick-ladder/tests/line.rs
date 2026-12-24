@@ -10,6 +10,7 @@ use carrick_bare::{HangLimit, build_kernel, step};
 use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
     programs::{TOY as PROGRAMS, TargetArch, committed_bytes},
+    run::watched,
     toy::{AGAIN, TOY},
 };
 use carrick_machine::{CpuCount, GuestRam, HostFacts, KernelFile, RAM_BASE, Start};
@@ -49,7 +50,7 @@ fn with_cpus(cpus: u32) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
     let machine = Machine::builder(kernel).cpus(cpus).memory(64 << 20);
     // Less than the whole test has. So a start that hangs always says so itself, and not now one, now the other.
-    machine.start(LIMIT.time() / 2).expect("a machine")
+    watched(machine.start(LIMIT.time() / 2).expect("a machine"))
 }
 fn program(name: &str) -> LaunchSpec {
     let spec = PROGRAMS.iter().find(|spec| spec.name == name);
@@ -469,6 +470,64 @@ fn busy(machine: &Machine) -> [Running; 4] {
         let running = running.expect("a launch");
         running.loaded().expect("it runs");
         running
+    })
+}
+/// A program computes for ever, and the other CPU sleeps. Whoever gives up on the machine hears both, and what the host still owes the
+/// kernel.
+///
+/// All of that comes true a moment after the program runs, and later on a busy host. So each machine has twice as long as the one before.
+#[test]
+fn whoever_gives_up_hears_how_it_stood() {
+    /// Who hears it: a test that never ends, first of all and then from the CPUs, and whoever calls `give_up`.
+    struct Heard {
+        stood: String,
+        cpus: String,
+        wreck: String,
+    }
+    let heard = |time| {
+        let machine = machine();
+        let running = machine.run(program("toy_spins")).expect("a launch");
+        running.loaded().expect("it runs");
+        thread::sleep(time);
+        let mut all = Vec::new();
+        machine.watched().gives_up(|said| all.push(said));
+        let Ok([stood, cpus]) = <[_; 2]>::try_from(all) else {
+            panic!("it says two things")
+        };
+        let wreck = machine.give_up().to_string();
+        Heard { stood, cpus, wreck }
+    };
+    let lacks = |heard: &Heard| -> Option<String> {
+        let nobody = |part: &str, all: &str| {
+            (!all.contains(part)).then(|| format!("nobody says {part:?}: {all}"))
+        };
+        let owes = [
+            "program 1: Loaded",
+            "of program 1, to memory: open, and 0 pieces are being written",
+            "the kernel asks for the next command",
+            "we owe the kernel an answer in slot 0: NextCommand",
+            "cpu 0: 0 requests that we haven't taken, 0 answers that it hasn't taken",
+            "cpu 1: 0 requests that we haven't taken, 0 answers that it hasn't taken",
+            " EnterUser(",
+            " Idle(",
+        ];
+        let mut both = [&heard.stood, &heard.wreck].into_iter();
+        let owes = both.find_map(|all| owes.iter().find_map(|part| nobody(part, all)));
+        // Only KVM knows whether a CPU sleeps.
+        let kvm = cfg!(target_arch = "x86_64");
+        let mut both = [&heard.cpus, &heard.wreck].into_iter().filter(|_| kvm);
+        let states = [" halted=0x0 ", " halted=0x1 "];
+        owes.or_else(|| both.find_map(|all| states.iter().find_map(|part| nobody(part, all))))
+    };
+    alone(move || {
+        let mut last = String::new();
+        for n in 0..9 {
+            match lacks(&heard(Duration::from_millis(1 << n))) {
+                Some(lacks) => last = lacks,
+                None => return,
+            }
+        }
+        panic!("{last}")
     })
 }
 #[test]

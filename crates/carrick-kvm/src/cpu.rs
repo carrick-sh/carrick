@@ -9,16 +9,17 @@ use carrick_machine::{
     Stop,
 };
 use carrick_wire::{
-    Cursor,
-    x86::{DOORBELL_PORT, HALT_PORT, START_CODE, START_DATA, register},
+    Cursor, wrong,
+    x86::{DOORBELL_PORT, HALT_PORT, HOST_VECTOR, START_CODE, START_DATA, register},
 };
 use kvm_bindings::{
-    KVM_CAP_ENFORCE_PV_FEATURE_CPUID, KVM_MP_STATE_RUNNABLE, KVM_VCPU_TSC_CTRL,
-    KVM_VCPU_TSC_OFFSET, kvm_device_attr, kvm_enable_cap, kvm_mp_state, kvm_regs, kvm_segment,
-    kvm_sregs,
+    KVM_CAP_ENFORCE_PV_FEATURE_CPUID, KVM_MP_STATE_HALTED, KVM_MP_STATE_RUNNABLE,
+    KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET, kvm_device_attr, kvm_enable_cap, kvm_mp_state,
+    kvm_regs, kvm_segment, kvm_sregs,
 };
 use kvm_ioctls::{VcpuExit, VcpuFd};
 use std::{
+    arch::x86_64::_rdtsc,
     io,
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
@@ -271,7 +272,38 @@ impl Cpu for KvmCpu {
             return Err(CpuError(io::Error::other(lost)));
         }
         let all = numbered(&mut general, &mut special).map(|(_, name, value)| (name, *value));
-        Ok(RegisterFile(all.into()))
+        let mut all = Vec::from(all);
+        all.extend(self.interrupts().map_err(CpuError)?);
+        Ok(RegisterFile(all))
+    }
+}
+impl KvmCpu {
+    /// Whether the CPU was in a HLT when it left, which interrupts wait for it, which it hasn't finished, and what time it is by the
+    /// counter that the kernel notes everything with. A CPU that sleeps while one waits is one that nobody has woken.
+    ///
+    /// Bare: what each register says, by its name.
+    fn interrupts(&self) -> io::Result<[(&'static str, u64); 4]> {
+        // Intel SDM volume 3A, "Local APIC Register Address Map": 32 interrupts in each, 16 bytes from one to the next. All
+        // of our kernels' interrupts are in this one.
+        const IN_SERVICE: usize = 0x120;
+        const WAITING: usize = 0x220;
+        const _: () = assert!(HOST_VECTOR / 32 == 2);
+        let apic = self.cpu.get_lapic()?;
+        let word = |at: usize| {
+            let bytes = apic.regs.get(at..at + 4).unwrap_or_default();
+            let bytes = bytes.iter().rev();
+            bytes.fold(0, |word, byte| word << 8 | u64::from(*byte as u8))
+        };
+        let state = self.cpu.get_mp_state()?.mp_state;
+        let hidden = wrong!(WaitingInterruptsAreHidden);
+        let waiting = if hidden { 0 } else { word(WAITING) };
+        Ok([
+            ("halted", u64::from(state == KVM_MP_STATE_HALTED)),
+            ("irr_64_to_95", waiting),
+            ("isr_64_to_95", word(IN_SERVICE)),
+            // SAFETY: every x86-64 CPU has it. The guest's counter is the host's.
+            ("TSC", unsafe { _rdtsc() }),
+        ])
     }
 }
 impl Drop for KvmCpu {

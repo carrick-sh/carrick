@@ -8,4 +8,7 @@ carrick_wire::mistakes! {
     /// A test that never ends doesn't say how far it got.
     NobodyCountsSteps => ["carrick-bare host::tests::whoever_never_ends_says_how_far_it_got"
         says "nobody hears how far it got"];
+    /// Nor what its machine was doing.
+    NobodyAsksTheMachine => ["carrick-bare host::tests::whoever_never_ends_says_what_its_machine_does"
+        says "nobody hears what it does"];
 }

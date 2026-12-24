@@ -10,7 +10,7 @@ use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     native::{RunDigest, compare_run, record_of},
     programs::{self, Case, TargetArch},
-    run::{launch_case, status},
+    run::{launch_case, status, watched},
 };
 use carrick_wire::{Count, How};
 use std::{
@@ -35,7 +35,7 @@ fn machine(cpus: u32) -> Machine {
 fn with_memory(cpus: u32, bytes: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
     let machine = Machine::builder(kernel).cpus(cpus).memory(bytes);
-    machine.start(LIMIT.time() / 2).expect("a machine")
+    watched(machine.start(LIMIT.time() / 2).expect("a machine"))
 }
 /// How many frames, pieces of the heap and kernel stacks are still out in the end.
 fn left(counts: &Counts) -> [u64; 3] {

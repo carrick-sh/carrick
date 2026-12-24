@@ -40,7 +40,7 @@ use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     native::{NativeRecord, RunDigest, compare_run, record_of},
     programs::{Case, LINUX, TargetArch, slice_2},
-    run::{launch, launch_case, status},
+    run::{launch, launch_case, status, watched},
 };
 use carrick_linux_abi::{Call, aarch64, x86_64};
 use carrick_wire::{
@@ -177,7 +177,7 @@ fn machine(cpus: u32) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
     // `touches` has 100 MiB of its own.
     let machine = Machine::builder(kernel).cpus(cpus).memory(256 << 20);
-    machine.start(LIMIT.time() / 4).expect("a machine")
+    watched(machine.start(LIMIT.time() / 4).expect("a machine"))
 }
 
 /// One machine, and what it had when nobody had run in it yet.

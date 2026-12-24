@@ -128,6 +128,15 @@ impl Link {
     pub fn exits(&self) -> u64 {
         self.wire.get().map_or(0, |wire| wire.entries().exits)
     }
+    /// What everybody waits for just now, a line for each thing. For people, when somebody gives up: a CPU that goes on may have
+    /// changed all of it already.
+    pub fn stands(&self) -> Vec<String> {
+        let mut all = self.board.stands();
+        if let Some(wire) = self.wire.get() {
+            all.extend(wire.stands())
+        }
+        all
+    }
     /// Exact once every CPU has left.
     pub fn counts(&self) -> [u64; Count::ALL] {
         let wire = self.wire.get();
@@ -344,6 +353,42 @@ impl Wire {
             let_the_kernel_look();
             self.slot(slot).answer(reply);
         }
+    }
+    /// What the kernel has asked for and we haven't answered, what lies in the rings, and what each CPU has noted last.
+    fn stands(&self) -> Vec<String> {
+        /// How many of a CPU's notes tell enough.
+        const NOTES: usize = 12;
+        let table = &self.table().slots;
+        let out = table.iter().zip(&self.out).enumerate();
+        let out = out.filter(|(_, (_, out))| out.load(Relaxed));
+        let mut all: Vec<_> = out
+            .map(|(n, (slot, _))| match slot.asked() {
+                Ok(what) => format!("we owe the kernel an answer in slot {n}: {what:?}"),
+                Err(BadSlot) => format!("we owe the kernel an answer in slot {n}"),
+            })
+            .collect();
+        let notes = trace(&self.ram, &self.record);
+        let latest = notes.iter().flatten().map(|note| note.time).max();
+        let latest = latest.unwrap_or_default();
+        let hz = self.record.counter_hz;
+        all.push(format!(
+            "the last note of all is of {latest:#x}, by a counter that makes {hz} ticks a second"
+        ));
+        for (cpu, notes) in (0..self.record.cpus).zip(&notes) {
+            let rings = self.rings(CpuId(cpu));
+            let (requests, answers) = (rings.outbox.waiting(), rings.replies.waiting());
+            let mut line = format!(
+                "cpu {cpu}: {requests} requests that we haven't taken, {answers} answers that it hasn't taken. Its last notes:"
+            );
+            for note in notes.iter().rev().take(NOTES).rev() {
+                let before = latest.saturating_sub(note.time);
+                let us = u128::from(before) * 1_000_000 / u128::from(hz.max(1));
+                let (event, thread, about) = (note.event, note.thread, note.about);
+                line += &format!(" -{us}us {event:?}(thread {thread}, {about:#x})")
+            }
+            all.push(line)
+        }
+        all
     }
     /// Nothing, once every CPU has left.
     fn with_vm(&self, f: impl FnOnce(&Vm)) {

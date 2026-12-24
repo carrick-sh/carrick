@@ -75,6 +75,8 @@ carrick_wire::mistakes! {
     /// small enough may even go, behind a gap.
     TriesAllThatIsRefused => ["carrick reactor::tests::once_let_go_one_try_is_enough"
         says "copies for a pipe that is full"];
+    /// Somebody gives up on a machine, and nobody knows what everybody waited for.
+    NobodySaysHowItStood => ["carrick-ladder whoever_gives_up_hears_how_it_stood" says "nobody says"];
     /// The machine ends just when somebody has made room in a pipe, and the host doesn't look again.
     TheEndTrustsTheLastTry => ["carrick reactor::tests::the_end_tries_once_more" says "there was room, and it's lost"];
     /// The kernel closes a stream with bytes still on their way, and its answer waits for whoever reads them.

@@ -7,7 +7,7 @@
 ))]
 use carrick::*;
 use carrick_bare::{
-    HangLimit, build_kernel,
+    HangLimit, build_kernel, if_it_hangs,
     peer::{COMMAND_LEN, PERSONALITY, Step, data},
 };
 use carrick_wire::{
@@ -38,9 +38,11 @@ fn alone(test: impl FnOnce() + Send + 'static) {
     carrick_bare::alone(LIMIT, test)
 }
 fn machine() -> Machine {
-    builder(KERNEL.clone())
-        .start(LIMIT.time() / 2)
-        .expect("a machine")
+    let machine = builder(KERNEL.clone()).start(LIMIT.time() / 2);
+    let machine = machine.expect("a machine");
+    let watched = machine.watched();
+    if_it_hangs(move |says| watched.gives_up(says));
+    machine
 }
 fn builder(kernel: Vec<u8>) -> Builder {
     Machine::builder(System::from_kernel_file(kernel)).memory(RAM)
