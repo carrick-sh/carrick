@@ -14,9 +14,9 @@
 use core::ffi::CStr;
 
 mod shared;
-mod signals;
+mod shared_signals;
 use shared::*;
-use signals::*;
+use shared_signals::*;
 
 const PSELECT6: u64 = if cfg!(target_arch = "x86_64") {
     270

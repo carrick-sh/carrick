@@ -18,9 +18,9 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 mod shared;
-mod signals;
+mod shared_signals;
 use shared::*;
-use signals::*;
+use shared_signals::*;
 
 const WAIT: u64 = 0;
 const WAKE: u64 = 1;

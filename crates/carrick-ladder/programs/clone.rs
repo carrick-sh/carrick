@@ -17,9 +17,9 @@ use core::ffi::CStr;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 mod shared;
-mod signals;
+mod shared_signals;
 use shared::*;
-use signals::*;
+use shared_signals::*;
 
 const MUNMAP: u64 = number(11, 215);
 

@@ -12,9 +12,9 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 mod shared;
-mod signals;
+mod shared_signals;
 use shared::*;
-use signals::*;
+use shared_signals::*;
 
 const WEXITED: u64 = 4;
 const WNOWAIT: u64 = 0x100_0000;

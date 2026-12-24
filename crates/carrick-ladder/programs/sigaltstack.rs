@@ -17,9 +17,9 @@ use core::{
 };
 
 mod shared;
-mod signals;
+mod shared_signals;
 use shared::*;
-use signals::*;
+use shared_signals::*;
 
 const SS_ONSTACK: u32 = 1;
 const SS_DISABLE: u32 = 2;

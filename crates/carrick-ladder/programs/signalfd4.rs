@@ -11,9 +11,9 @@
 use core::ffi::CStr;
 
 mod shared;
-mod signals;
+mod shared_signals;
 use shared::*;
-use signals::*;
+use shared_signals::*;
 
 const MUNMAP: u64 = number(11, 215);
 

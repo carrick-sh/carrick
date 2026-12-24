@@ -15,9 +15,9 @@ use core::ffi::CStr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 mod shared;
-mod signals;
+mod shared_signals;
 use shared::*;
-use signals::*;
+use shared_signals::*;
 
 const GETITIMER: u64 = if cfg!(target_arch = "x86_64") {
     36

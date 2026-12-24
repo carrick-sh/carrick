@@ -13,9 +13,9 @@
 //! knows here who that is. Process 1 hears only what it has a handler for, and who that is depends on the container.
 
 mod shared;
-mod signals;
+mod shared_signals;
 use shared::*;
-use signals::*;
+use shared_signals::*;
 
 const SIGINT: u64 = 2;
 const SIGTSTP: u64 = 20;
