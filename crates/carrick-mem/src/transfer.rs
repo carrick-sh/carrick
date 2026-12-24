@@ -48,9 +48,10 @@ enum Ours<'a> {
     /// To the program.
     Put(Racy<'a>),
     /// To the program, from bytes that nobody changes.
-    ///
-    /// Bare: what they mean, only the program knows.
-    PutBytes(&'a [u8]),
+    PutBytes(
+        /// Bare: what they mean, only the program knows.
+        &'a [u8],
+    ),
     /// From the program.
     Get(Racy<'a>),
 }

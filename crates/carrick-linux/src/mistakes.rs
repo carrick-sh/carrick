@@ -18,6 +18,8 @@ carrick_wire::mistakes! {
     ContentsComeByName => ["carrick-linux contents_are_asked_for_in_their_order" says "in another order"];
     /// The host's order of names decides what the image looks like.
     AsTheHostListsThem => ["carrick-linux packing_twice_gives_the_same_bytes" says "as the host lists the names"];
+    /// A file's number depends on what was added before it, so two packs of one tree differ.
+    WhoCameFirstIsFirst => ["carrick-linux who_was_added_first_shows_nowhere" says "somebody sees which folder came first"];
     /// `/etc/hosts` has the name that some machine had when somebody made the image.
     TheImagesOwnFilesStay => ["carrick-linux carrick_has_files_of_its_own" says "the image's own files stay"];
     /// Whoever opens a named pipe of the image gets a device that nobody has.

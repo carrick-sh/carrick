@@ -326,20 +326,24 @@ fn a_folder_comes_back_as_it_was() {
 
 #[test]
 fn packing_twice_gives_the_same_bytes() {
-    let names: Vec<_> = (0..40).map(|i| format!("{:x}", i * 7919 % 4093)).collect();
+    let above = ["", "y/", "x/", "y/z/"];
+    let names = (0..160).map(|i| format!("{}{:x}", above[i % 4], i * 7919 % 4093));
+    let names: Vec<_> = names.collect();
+    let one_file = names[3].clone();
     let folder = |names: &mut dyn Iterator<Item = &String>| {
         let top = Scratch::new();
         for name in names {
-            fs::write(top.join(name), name).unwrap();
+            let path = top.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, name).unwrap();
         }
+        // One file with a name in each of two folders.
+        fs::hard_link(top.join(&one_file), top.join("x/again")).unwrap();
         let when = SystemTime::UNIX_EPOCH + Duration::new(1_000_000_000, 5);
-        for name in names_of(&top) {
-            File::open(top.join(name))
-                .unwrap()
-                .set_modified(when)
-                .unwrap();
+        for path in as_the_host_says(&top).keys() {
+            let path = top.join(std::ffi::OsStr::from_bytes(&path[1..]));
+            File::open(path).unwrap().set_modified(when).unwrap();
         }
-        File::open(&*top).unwrap().set_modified(when).unwrap();
         top
     };
     let (one, other) = (folder(&mut names.iter()), folder(&mut names.iter().rev()));
@@ -360,7 +364,7 @@ fn packing_twice_gives_the_same_bytes() {
             What::Folder(_) | What::Link(_) | What::Special => None,
         });
     let bytes: Vec<_> = bytes.collect();
-    assert_eq!(bytes.len(), names.len());
+    assert_eq!(bytes.len(), names.len() / above.len());
     assert!(
         bytes.is_sorted(),
         "the bytes lie as the host lists the names"
@@ -369,10 +373,6 @@ fn packing_twice_gives_the_same_bytes() {
         first.all == pack(&other).all,
         "the same names give other bytes"
     );
-}
-fn names_of(folder: &Path) -> Vec<std::ffi::OsString> {
-    let all = fs::read_dir(folder).unwrap();
-    all.map(|entry| entry.unwrap().file_name()).collect()
 }
 
 #[test]
@@ -749,6 +749,38 @@ fn one_of_each() -> Packer<'static> {
         packer.device(&at(path), ABOUT, which).unwrap();
     }
     packer
+}
+
+/// Folders, links and devices can come in any order, and the file is the same. If the files do, their bytes lie elsewhere,
+/// and a program sees no difference, not even in a file's number.
+#[test]
+fn who_was_added_first_shows_nowhere() {
+    let add = |others: [usize; 5], files: [usize; 3]| {
+        let mut packer = Packer::new();
+        packer.folder(&at("/"), ABOUT).unwrap();
+        for which in others {
+            match which {
+                0 => packer.folder(&at("/b"), ABOUT),
+                1 => packer.folder(&at("/a"), ABOUT),
+                2 => packer.link(&at("/c"), ABOUT, b"a/one"),
+                3 => packer.device(&at("/d"), ABOUT, Special::Pipe),
+                _ => packer.link(&at("/0"), ABOUT, b"b"),
+            }
+            .unwrap();
+        }
+        for which in files {
+            let path = ["/a/one", "/b/two", "/three"][which];
+            packer.file(&at(path), ABOUT, here(path)).unwrap();
+        }
+        Packed::of(Image::of(packer).unwrap().file())
+    };
+    let first = add([0, 1, 2, 3, 4], [0, 1, 2]);
+    for others in [[4, 3, 2, 1, 0], [2, 1, 4, 0, 3]] {
+        let same = add(others, [0, 1, 2]).all == first.all;
+        assert!(same, "somebody sees which folder came first");
+    }
+    let other = add([0, 1, 2, 3, 4], [2, 0, 1]);
+    assert_eq!(other.tree(), first.tree());
 }
 
 /// Whoever keeps packed images looks for one by its version. If it said nothing about what the packer does, old ones would be
