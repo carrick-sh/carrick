@@ -13,6 +13,7 @@ use carrick_wire::wrong;
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
 use crate::address::{Linear, effective_address};
+use crate::bits::low_bits;
 use crate::context::{DescriptorTablePtr, SoftCpuContext, SoftSegment, X86Exception, reg};
 use crate::cpuid::CpuidAuthority;
 use crate::decode::{SensitiveOp, gpr_index};
@@ -237,11 +238,7 @@ fn emulate_mov_to_cr(
         }
         3 => {
             let max_phy = cpuid.max_phy_addr();
-            let phy_limit = if max_phy >= 64 {
-                u64::MAX
-            } else {
-                (1u64 << max_phy) - 1
-            };
+            let phy_limit = low_bits(max_phy.into());
             ctx.walker.set_max_phy_addr(max_phy);
             let pcide = (ctx.cr4 & CR4_PCIDE) != 0;
             let pge = (ctx.cr4 & CR4_PGE) != 0;
@@ -624,7 +621,7 @@ fn emulate_iret<M: SoftMmuMemory>(
     if (ctx.rflags & RFLAGS_NT) != 0 {
         return Err(X86Exception::general_protection(va, 0));
     }
-    let frame_bytes = slot * 5;
+    let frame_bytes = slot.strict_mul(5);
     let rsp = Linear::stack(ctx.gpr[reg::RSP]).checked(frame_bytes, va)?;
 
     let mut frame = [0u8; 40];
@@ -638,7 +635,7 @@ fn emulate_iret<M: SoftMmuMemory>(
     .map_err(|fault| fault.exception(va))?;
 
     let read_slot = |index: usize| -> u64 {
-        let s = &frame[index * slot..];
+        let s = &frame[index.strict_mul(slot)..];
         match slot {
             8 => u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]),
             4 => u64::from(u32::from_le_bytes([s[0], s[1], s[2], s[3]])),

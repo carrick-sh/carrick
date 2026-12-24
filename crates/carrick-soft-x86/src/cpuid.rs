@@ -158,7 +158,8 @@ impl dyn CpuidAuthority + '_ {
         if self.cpuid(0, 0).eax >= 0x15 {
             let l15 = self.cpuid(0x15, 0);
             if l15.eax != 0 && l15.ebx != 0 && l15.ecx != 0 {
-                let hz = (u128::from(l15.ecx) * u128::from(l15.ebx)) / u128::from(l15.eax);
+                let hz = u128::from(l15.ecx).strict_mul(l15.ebx.into());
+                let hz = hz.strict_div(l15.eax.into());
                 if let Ok(hz64) = u64::try_from(hz)
                     && hz64 != 0
                 {

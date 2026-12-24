@@ -55,14 +55,15 @@ impl<'c> Span<'c> {
         mut look_up: impl FnMut(&mut SoftCpuContext, u64) -> Result<Place, E>,
     ) -> Result<Span<'c>, E> {
         assert!(len as u64 <= SOFT_TLB_PAGE_SIZE, "it needs a third page");
-        let first = len.min((SOFT_TLB_PAGE_SIZE - (va & SOFT_TLB_OFFSET_MASK)) as usize);
+        let on_page = SOFT_TLB_PAGE_SIZE.strict_sub(va & SOFT_TLB_OFFSET_MASK);
+        let first = len.min(on_page as usize);
         let mut pieces = Pieces::default();
         if first != 0 {
             pieces.0[0] = Some((look_up(ctx, va)?, first));
         }
         if first != len {
             let next = va.wrapping_add(first as u64);
-            pieces.0[1] = Some((look_up(ctx, next)?, len - first));
+            pieces.0[1] = Some((look_up(ctx, next)?, len.strict_sub(first)));
         }
         Ok(Span { ctx, pieces })
     }

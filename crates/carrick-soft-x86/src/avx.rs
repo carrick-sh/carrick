@@ -10,6 +10,7 @@ use iced_x86::{
 
 use crate::address::{Linear, effective_address};
 use crate::context::{FxsaveArea, SoftCpuContext, X86Exception, X86ExceptionVector, operand};
+use crate::decode::register;
 use crate::mmu::SoftAccessKind;
 
 // Baseline families missing from the original copy-through allowlist. Keep
@@ -217,7 +218,8 @@ pub(crate) fn check_controls(
     Ok(())
 }
 
-fn native_gpr(insn: &Instruction, operand: u32) -> Register {
+/// The operand is in R8, or in one of those after it. This says in which, counted from `first`, which is R8 or a part of it.
+fn native_gpr(insn: &Instruction, operand: u32, first: Register) -> Register {
     // Keep aliases (notably MULX's two outputs) aliases in the native leaf.
     let original = insn.op_register(operand);
     let index = (0..operand)
@@ -226,7 +228,7 @@ fn native_gpr(insn: &Instruction, operand: u32) -> Register {
                 && insn.op_register(i).full_register() == original.full_register()
         })
         .unwrap_or(operand);
-    Register::R8 + index
+    register(first, index as usize)
 }
 
 fn masked(insn: &Instruction) -> bool {
@@ -253,7 +255,8 @@ pub(crate) struct Run {
 }
 
 /// MXCSR's byte offset in an FXSAVE image (SDM Vol. 1, Table 10-2).
-const MXCSR_OFFSET: usize = 24;
+const HOST_MXCSR: usize = offset_of!(Run, host) + 24;
+const WORKING_MXCSR: usize = offset_of!(Run, working) + 24;
 
 pub(crate) type LeafFn = unsafe extern "sysv64" fn(*mut Run);
 /// Whether the host has this instruction. If it hasn't, the guest's CPUID doesn't promise it either, and it is `#UD`.
@@ -294,6 +297,10 @@ pub(crate) fn host_has(insn: &Instruction) -> bool {
 fn slot(offset: usize) -> MemoryOperand {
     MemoryOperand::with_base_displ(Register::RDI, offset as i64)
 }
+/// The one with number `i` of those that begin at `first` and have `size` bytes each.
+fn one_of(first: usize, size: usize, i: usize) -> MemoryOperand {
+    slot(i.strict_mul(size).strict_add(first))
+}
 
 /// Immutable, per-encoding leaf; no guest register can name the host stack or
 /// the leaf's context pointer. AVX GPR operands are explicit and remapped.
@@ -321,21 +328,15 @@ pub(crate) fn image(insn: &Instruction) -> Result<Vec<u8>, String> {
             slot(offset_of!(Run, working)),
         ))?;
     } else {
-        emit(Instruction::with1(
-            Code::Stmxcsr_m32,
-            slot(offset_of!(Run, host) + MXCSR_OFFSET),
-        ))?;
-        emit(Instruction::with1(
-            Code::Ldmxcsr_m32,
-            slot(offset_of!(Run, working) + MXCSR_OFFSET),
-        ))?;
+        emit(Instruction::with1(Code::Stmxcsr_m32, slot(HOST_MXCSR)))?;
+        emit(Instruction::with1(Code::Ldmxcsr_m32, slot(WORKING_MXCSR)))?;
     }
     if !legacy {
         for i in 0..16 {
             emit(Instruction::with2(
                 Code::VEX_Vmovdqu_ymm_ymmm256,
-                Register::YMM0 + i as u32,
-                slot(offset_of!(Run, vectors) + i * 32),
+                register(Register::YMM0, i),
+                one_of(offset_of!(Run, vectors), 32, i),
             ))?;
         }
     }
@@ -355,21 +356,19 @@ pub(crate) fn image(insn: &Instruction) -> Result<Vec<u8>, String> {
         } else if insn.op_kind(i) == OpKind::Register && insn.op_register(i).is_gpr() {
             emit(Instruction::with2(
                 Code::Mov_r64_rm64,
-                native_gpr(insn, i),
-                slot(offset_of!(Run, gpr) + i as usize * 8),
+                native_gpr(insn, i, Register::R8),
+                one_of(offset_of!(Run, gpr), 8, i as usize),
             ))?;
-            native.set_op_register(
-                i,
-                if insn.op_register(i).is_gpr64() {
-                    native_gpr(insn, i)
-                } else if insn.op_register(i).is_gpr32() {
-                    Register::R8D + (native_gpr(insn, i) as u32 - Register::R8 as u32)
-                } else if insn.op_register(i).is_gpr8() {
-                    Register::R8L + (native_gpr(insn, i) as u32 - Register::R8 as u32)
-                } else {
-                    Register::R8W + (native_gpr(insn, i) as u32 - Register::R8 as u32)
-                },
-            );
+            let part = if insn.op_register(i).is_gpr64() {
+                Register::R8
+            } else if insn.op_register(i).is_gpr32() {
+                Register::R8D
+            } else if insn.op_register(i).is_gpr8() {
+                Register::R8L
+            } else {
+                Register::R8W
+            };
+            native.set_op_register(i, native_gpr(insn, i, part));
         }
     }
     for (i, reg) in [Register::RAX, Register::RCX, Register::RDX]
@@ -379,7 +378,7 @@ pub(crate) fn image(insn: &Instruction) -> Result<Vec<u8>, String> {
         emit(Instruction::with2(
             Code::Mov_r64_rm64,
             reg,
-            slot(offset_of!(Run, implicit_gprs) + i * 8),
+            one_of(offset_of!(Run, implicit_gprs), 8, i),
         ))?;
     }
     emit(Ok(native))?;
@@ -399,7 +398,7 @@ pub(crate) fn image(insn: &Instruction) -> Result<Vec<u8>, String> {
     {
         emit(Instruction::with2(
             Code::Mov_rm64_r64,
-            slot(offset_of!(Run, implicit_gprs) + i * 8),
+            one_of(offset_of!(Run, implicit_gprs), 8, i),
             reg,
         ))?;
     }
@@ -412,8 +411,8 @@ pub(crate) fn image(insn: &Instruction) -> Result<Vec<u8>, String> {
         if insn.op_kind(i) == OpKind::Register && insn.op_register(i).is_gpr() {
             emit(Instruction::with2(
                 Code::Mov_rm64_r64,
-                slot(offset_of!(Run, gpr) + i as usize * 8),
-                native_gpr(insn, i),
+                one_of(offset_of!(Run, gpr), 8, i as usize),
+                native_gpr(insn, i, Register::R8),
             ))?;
         }
     }
@@ -421,8 +420,8 @@ pub(crate) fn image(insn: &Instruction) -> Result<Vec<u8>, String> {
         for i in 0..16 {
             emit(Instruction::with2(
                 Code::VEX_Vmovdqu_ymmm256_ymm,
-                slot(offset_of!(Run, vectors) + i * 32),
-                Register::YMM0 + i as u32,
+                one_of(offset_of!(Run, vectors), 32, i),
+                register(Register::YMM0, i),
             ))?;
         }
     }
@@ -436,14 +435,8 @@ pub(crate) fn image(insn: &Instruction) -> Result<Vec<u8>, String> {
             slot(offset_of!(Run, host)),
         ))?;
     } else {
-        emit(Instruction::with1(
-            Code::Stmxcsr_m32,
-            slot(offset_of!(Run, working) + MXCSR_OFFSET),
-        ))?;
-        emit(Instruction::with1(
-            Code::Ldmxcsr_m32,
-            slot(offset_of!(Run, host) + MXCSR_OFFSET),
-        ))?;
+        emit(Instruction::with1(Code::Stmxcsr_m32, slot(WORKING_MXCSR)))?;
+        emit(Instruction::with1(Code::Ldmxcsr_m32, slot(HOST_MXCSR)))?;
     }
     if !legacy {
         // SysV vector registers are caller-saved. Guest state was captured above;
@@ -457,7 +450,7 @@ pub(crate) fn image(insn: &Instruction) -> Result<Vec<u8>, String> {
 fn vector(ctx: &SoftCpuContext, index: usize) -> [u8; 32] {
     let mut bytes = [0; 32];
     bytes[..16].copy_from_slice(&ctx.read_xmm(index).to_le_bytes());
-    bytes[16..].copy_from_slice(&ctx.ymm_hi128[index * 16..index * 16 + 16]);
+    bytes[16..].copy_from_slice(&ctx.ymm_hi128.as_chunks::<16>().0[index]);
     bytes
 }
 
@@ -465,7 +458,7 @@ fn set_vector(ctx: &mut SoftCpuContext, index: usize, bytes: &[u8; 32]) {
     let mut lo = [0; 16];
     lo.copy_from_slice(&bytes[..16]);
     ctx.write_xmm(index, u128::from_le_bytes(lo));
-    ctx.ymm_hi128[index * 16..index * 16 + 16].copy_from_slice(&bytes[16..]);
+    ctx.ymm_hi128.as_chunks_mut::<16>().0[index].copy_from_slice(&bytes[16..]);
 }
 
 /// What an AVX-step instruction writes, classified once when its block is
@@ -601,7 +594,7 @@ pub(crate) fn step(
                         | Mnemonic::Vmovntpd
                         | Mnemonic::Vmovntdq
                         | Mnemonic::Vmovntdqa
-                ) && va & (size as u64 - 1) != 0
+                ) && !va.is_multiple_of(size as u64)
             {
                 return Err(X86Exception::general_protection(ip, 0));
             }
@@ -679,7 +672,7 @@ pub(crate) fn step(
             continue;
         }
         if insn.encoding() == EncodingKind::Legacy {
-            run.vectors[i][..16].copy_from_slice(&run.working.0[160 + i * 16..176 + i * 16]);
+            run.vectors[i][..16].copy_from_slice(&run.working.xmm()[i]);
         }
         set_vector(ctx, i, &run.vectors[i]);
     }
@@ -741,6 +734,11 @@ fn transfer(
     Ok(())
 }
 
+/// A lane takes part if the top bit of its mask is set.
+fn takes_part(lane: &[u8]) -> bool {
+    lane.last().is_some_and(|top| top & 0x80 != 0)
+}
+
 fn step_masked(ctx: &mut SoftCpuContext, insn: &Instruction, ip: u64) -> Result<(), X86Exception> {
     let store = insn.op0_kind() == OpKind::Memory;
     let data_reg = if store {
@@ -764,17 +762,11 @@ fn step_masked(ctx: &mut SoftCpuContext, insn: &Instruction, ip: u64) -> Result<
     // Validate all selected lanes before a store. Masked-off lanes have no
     // address access, including at noncanonical/unmapped page boundaries.
     for commit in [false, true] {
-        for off in (0..size).step_by(width) {
-            if mask[off + width - 1] & 0x80 != 0 {
-                transfer(
-                    ctx,
-                    base.plus(off as u64),
-                    &mut data[off..off + width],
-                    store,
-                    commit,
-                    ip,
-                    false,
-                )?;
+        let lanes = data[..size].chunks_exact_mut(width);
+        let places = (0u64..).step_by(width);
+        for ((lane, mask), off) in lanes.zip(mask.chunks_exact(width)).zip(places) {
+            if takes_part(mask) {
+                transfer(ctx, base.plus(off), lane, store, commit, ip, false)?;
             }
         }
         if !store {
@@ -793,7 +785,9 @@ fn step_gather(ctx: &mut SoftCpuContext, insn: &Instruction, ip: u64) -> Result<
     let index_reg = insn.memory_index();
     let index_width = if insn.is_vsib64() { 8 } else { 4 };
     let width = insn.memory_size().size();
-    let lanes = (dest.size() / width).min(index_reg.size() / index_width);
+    let indexed = index_reg.size().strict_div(index_width);
+    let lanes = dest.size().strict_div(width).min(indexed);
+    let all = lanes.strict_mul(width);
     let indices = vector(ctx, index_reg.number());
     let mut data = vector(ctx, dest.number());
     let mut mask = vector(ctx, mask_reg.number());
@@ -803,20 +797,21 @@ fn step_gather(ctx: &mut SoftCpuContext, insn: &Instruction, ip: u64) -> Result<
     let base = effective_address(&address, ctx);
     // SDM VGATHER: completed lanes and mask progress survive a later fault.
     // The excess destination and mask lanes are zeroed even on partial completion.
-    data[lanes * width..].fill(0);
-    mask[lanes * width..].fill(0);
-    for lane in mask[..lanes * width].chunks_exact_mut(width) {
-        lane.fill(if lane[width - 1] & 0x80 != 0 { 0xff } else { 0 });
+    data[all..].fill(0);
+    mask[all..].fill(0);
+    for lane in mask[..all].chunks_exact_mut(width) {
+        lane.fill(if takes_part(lane) { 0xff } else { 0 });
     }
     set_vector(ctx, dest.number(), &data);
     set_vector(ctx, mask_reg.number(), &mask);
     for lane in 0..lanes {
-        let off = lane * width;
-        if mask[off + width - 1] & 0x80 == 0 {
+        let off = lane.strict_mul(width);
+        if !takes_part(&mask[off..][..width]) {
             continue;
         }
         let mut raw = [0; 8];
-        raw[..index_width].copy_from_slice(&indices[lane * index_width..(lane + 1) * index_width]);
+        let index = &indices[lane.strict_mul(index_width)..][..index_width];
+        raw[..index_width].copy_from_slice(index);
         let index = if index_width == 4 {
             i64::from(i32::from_le_bytes(
                 raw[..4]
@@ -840,13 +835,13 @@ fn step_gather(ctx: &mut SoftCpuContext, insn: &Instruction, ip: u64) -> Result<
         transfer(
             ctx,
             Linear::of(insn, ctx).at(va),
-            &mut data[off..off + width],
+            &mut data[off..][..width],
             false,
             false,
             ip,
             false,
         )?;
-        mask[off..off + width].fill(0);
+        mask[off..][..width].fill(0);
         set_vector(ctx, dest.number(), &data);
         set_vector(ctx, mask_reg.number(), &mask);
     }

@@ -381,7 +381,7 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
         // mark up, so the vCPU never holds back `BLOCK_TSC_FOLD_BLOCKS` or more.
         let msrs = self.machine.cpu.context().msrs();
         let mut retired_total = msrs.retired_blocks();
-        let mut publish_at = msrs.published_blocks() + BLOCK_TSC_FOLD_BLOCKS;
+        let mut publish_at = (msrs.published_blocks()).strict_add(BLOCK_TSC_FOLD_BLOCKS);
         let (last_rip, exit) = loop {
             let ctx = self.machine.cpu.context();
             let (rip, cpl_before) = (ctx.rip, ctx.cpl);
@@ -403,14 +403,15 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
             // inside translated code, which the CPU already added to the
             // vCPU's retired total (before any counter read of the launch).
             let chained = self.machine.cpu.take_chained_blocks();
-            blocks += 1 + chained;
+            let ran = chained.strict_add(1);
+            blocks = blocks.strict_add(ran);
             let msrs = self.machine.cpu.context().msrs();
-            retired_total = msrs.retired_blocks() + 1;
+            retired_total = msrs.retired_blocks().strict_add(1);
             // Before the successor runs: its counter reads include this block.
             msrs.set_retired_blocks(retired_total);
             if retired_total >= publish_at {
                 msrs.publish_blocks();
-                publish_at = retired_total + BLOCK_TSC_FOLD_BLOCKS;
+                publish_at = retired_total.strict_add(BLOCK_TSC_FOLD_BLOCKS);
             }
             if cpl_before == 3 {
                 // A block ending in a syscall, software interrupt or fault also
@@ -420,7 +421,7 @@ impl<M: SoftMmuMemory> RunningMachine<'_, M> {
                     .cpu
                     .context_mut()
                     .lapic
-                    .account_user_blocks(1 + chained);
+                    .account_user_blocks(ran);
             }
             let exit = exit?;
             let ctx = self.machine.cpu.context();
@@ -873,9 +874,22 @@ fn deliver_idt_vector<M: SoftMmuMemory>(
     let old_rflags = (ctx.rflags & 0x003c_7fd7) | 0x2 | if fault_rf { RFLAGS_RF } else { 0 };
 
     let raw_target_rsp = if ist != 0 {
-        read_tss_stack_ptr(ctx, mem, fault_va, 36 + (u64::from(ist) - 1) * 8, ext)?
+        // `IST1` is at 36, and there is no `IST0`.
+        read_tss_stack_ptr(
+            ctx,
+            mem,
+            fault_va,
+            u64::from(ist).strict_mul(8).strict_add(28),
+            ext,
+        )?
     } else if new_cpl < old_cpl {
-        read_tss_stack_ptr(ctx, mem, fault_va, 4 + u64::from(new_cpl.number()) * 8, ext)?
+        read_tss_stack_ptr(
+            ctx,
+            mem,
+            fault_va,
+            u64::from(new_cpl.number()).strict_mul(8).strict_add(4),
+            ext,
+        )?
     } else {
         old_rsp
     };
@@ -888,21 +902,22 @@ fn deliver_idt_vector<M: SoftMmuMemory>(
         40usize
     };
     let new_rsp = aligned_rsp.wrapping_sub(frame_len as u64);
-    if !is_canonical_va(new_rsp) || !is_canonical_va(new_rsp.wrapping_add((frame_len - 1) as u64)) {
+    if !is_canonical_va(new_rsp) || !is_canonical_va(aligned_rsp.wrapping_sub(1)) {
         return Err(X86Exception::stack_segment_fault(fault_va, ext));
     }
 
     let mut frame_buf = [0u8; 48];
-    let mut cursor = 0usize;
-    if let Some(ec) = error_code {
-        frame_buf[0..8].copy_from_slice(&u64::from(ec).to_le_bytes());
-        cursor = 8;
+    let saved = [
+        saved_rip,
+        old_cs.bits().into(),
+        old_rflags,
+        old_rsp,
+        old_ss.bits().into(),
+    ];
+    let words = error_code.map(u64::from).into_iter().chain(saved);
+    for (place, word) in frame_buf.as_chunks_mut().0.iter_mut().zip(words) {
+        *place = word.to_le_bytes();
     }
-    frame_buf[cursor..cursor + 8].copy_from_slice(&saved_rip.to_le_bytes());
-    frame_buf[cursor + 8..cursor + 16].copy_from_slice(&u64::from(old_cs.bits()).to_le_bytes());
-    frame_buf[cursor + 16..cursor + 24].copy_from_slice(&old_rflags.to_le_bytes());
-    frame_buf[cursor + 24..cursor + 32].copy_from_slice(&old_rsp.to_le_bytes());
-    frame_buf[cursor + 32..cursor + 40].copy_from_slice(&u64::from(old_ss.bits()).to_le_bytes());
 
     cs_loaded.precheck_accessed_write(ctx, mem, fault_va)?;
     write_idt_stack_frame(ctx, mem, new_rsp, new_cpl, &frame_buf[..frame_len])

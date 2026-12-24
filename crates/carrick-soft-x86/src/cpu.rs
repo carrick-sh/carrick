@@ -7,6 +7,7 @@ use carrick_soft::block_cache::{
     ResidencyCensus, SlotMask, block_cache_l1_hash,
 };
 use carrick_soft::budget::{CpuBudget, HostBytes};
+use carrick_soft::count::Tally as _;
 use carrick_soft::slow_path::{ChainWorkCounters, LinkDropCause};
 use carrick_soft::{
     ExtentTable, ExtentTableId, InventoryTerminal, SOFT_TLB_REGIME_SLOTS, SoftRequester,
@@ -251,11 +252,11 @@ struct CflowCounters {
 
 impl CflowCounters {
     fn record(&mut self, kind: crate::decode::CflowKind) {
-        self.resolutions += 1;
+        self.resolutions.up(1);
         match kind {
-            crate::decode::CflowKind::Return { .. } => self.returns += 1,
-            crate::decode::CflowKind::IndirectJump => self.indirect_jumps += 1,
-            crate::decode::CflowKind::IndirectCall { .. } => self.indirect_calls += 1,
+            crate::decode::CflowKind::Return { .. } => self.returns.up(1),
+            crate::decode::CflowKind::IndirectJump => self.indirect_jumps.up(1),
+            crate::decode::CflowKind::IndirectCall { .. } => self.indirect_calls.up(1),
             crate::decode::CflowKind::DirectJump { .. }
             | crate::decode::CflowKind::ConditionalBranch { .. }
             | crate::decode::CflowKind::DirectCall { .. } => {}
@@ -482,7 +483,8 @@ impl SoftCpu {
         let blocks = BlockCache::new(residency);
         // A new block is there before an old one goes. Without a gateway nothing ever runs, so nothing is linked.
         let new_one = usize::from(!wrong!(NoPlaceForTheNewBlock));
-        let linked = u32::try_from(residency.blocks.get() + new_one).unwrap_or(u32::MAX);
+        let linked =
+            u32::try_from(residency.blocks.get().saturating_add(new_one)).unwrap_or(u32::MAX);
         let (linked, exit) = host
             .gateway(0)
             .map_or((0, 0), |at| (linked, at.exit_trampoline));
@@ -943,7 +945,7 @@ impl SoftCpu {
         poll_timer: bool,
         fuel: u64,
     ) -> Result<SoftCpuExit, EmitError> {
-        self.dispatches += 1;
+        self.dispatches.up(1);
         self.chained_blocks = 0;
         let chain_site = self.chain_site.take();
         self.last_exit_plain = false;
@@ -995,11 +997,10 @@ impl SoftCpu {
         if (self.ctx.rflags & (1 << 16)) == 0 && (self.ctx.dr[7] & 0xff) != 0 {
             let dr7 = self.ctx.dr[7];
             let mut matched = 0u64;
-            for i in 0..4 {
-                let enabled = (dr7 & (0x3 << (i * 2))) != 0;
-                let rw = (dr7 >> (16 + i * 4)) & 0x3;
-                let len = (dr7 >> (18 + i * 4)) & 0x3;
-                if enabled && rw == 0 && len == 0 && self.ctx.dr[i] == rip {
+            for (i, &at) in (0u32..).zip(&self.ctx.dr[..4]) {
+                let enabled = dr7 >> i.strict_mul(2) & 0x3 != 0;
+                let rw_and_len = dr7 >> i.strict_mul(4).strict_add(16) & 0xf;
+                if enabled && rw_and_len == 0 && at == rip {
                     matched |= 1 << i;
                 }
             }
@@ -1019,7 +1020,7 @@ impl SoftCpu {
                 || (self.ctx.cr0 & 0xc) != 0,
         );
         if limits.2 {
-            self.stepping_launches += 1;
+            self.stepping_launches.up(1);
         }
         // Drain per-regime invalidations queued by `MOV CR3` with `CR4.PCIDE=1`
         // (`NOFLUSH=0` or LRU eviction) before reconciling the active regime.
@@ -1145,11 +1146,11 @@ impl SoftCpu {
         // count of its own (two atomic pairs a block, #3644).
         let block = match cached {
             Some(block) => {
-                self.linked_entries += u64::from(was_linked);
+                self.linked_entries.up(was_linked.into());
                 block
             }
             None => {
-                self.translations += 1;
+                self.translations.up(1);
                 let plan = match plan_block_from_memory(rip, max_i, max_s, &mut self.ctx, mem) {
                     Ok(plan) => plan,
                     Err(BlockFetchFault::GeneralProtection { rip, error_code }) => {
@@ -1163,7 +1164,7 @@ impl SoftCpu {
                         ));
                     }
                 };
-                self.preparations += 1;
+                self.preparations.up(1);
                 let (mut prepared, helped, leaves) = prepare_block(&plan)?;
                 // This comes before anything looks for room. The block that has just run may go for that, and the exit that it
                 // left through would become an exit of this block: a link to itself.
@@ -1187,7 +1188,7 @@ impl SoftCpu {
                     })
                 });
                 let mut emitted = emit_block_chained(&plan, chain_emit.as_mut())?;
-                self.emissions += 1;
+                self.emissions.up(1);
                 let leaves_from = leaves.append_to(&mut emitted.code);
                 if emitted.code.len() > DEFAULT_JIT_CAPACITY {
                     return Err(EmitError::EncodeFailed {
@@ -1198,16 +1199,15 @@ impl SoftCpu {
                 let code =
                     self.find_room(rip, |arena, most| arena.publish_within(&emitted.code, most))?;
                 let entry = crate::mmu::HostVa::new(code.entry() as usize);
+                let leaves_at = crate::mmu::HostVa::new(entry.raw().strict_add(leaves_from));
                 // SAFETY: the leaves were appended to this code, which lives as long as the block that has both.
-                unsafe {
-                    prepared.bind(&leaves, crate::mmu::HostVa::new(entry.raw() + leaves_from));
-                }
+                unsafe { prepared.bind(&leaves, leaves_at) };
                 let pages =
                     self.find_room(rip, |arena, most| arena.place(&plan.code_pages, most))?;
                 let room = self.find_room(rip, CodeArena::room)?;
                 let code_bytes = CodeBytes::new(code.slot_bytes());
-                let beside = Placed::slot_bytes(&pages)
-                    + prepared.helped.as_ref().map_or(0, Placed::slot_bytes);
+                let beside = prepared.helped.as_ref().map_or(0, Placed::slot_bytes);
+                let beside = beside.strict_add(Placed::slot_bytes(&pages));
                 let block = room.put(CachedBlock {
                     plan: plan.translated(pages),
                     prepared,
@@ -1223,7 +1223,7 @@ impl SoftCpu {
                 });
                 let kept = Kept {
                     code: code_bytes,
-                    beside: beside + Placed::slot_bytes(&block),
+                    beside: beside.strict_add(Placed::slot_bytes(&block)),
                 };
                 this_link = self.blocks.insert_hashed_link(key, key_hash, block, kept);
                 // An insert never evicts the value it inserted. Read it back
@@ -1294,7 +1294,7 @@ impl SoftCpu {
         // Chained blocks are counted before anything reads a counter.
         let (chained, left_through) = engine.ctx.finish_chain();
         self.chained_blocks = chained;
-        self.chained_total += chained;
+        self.chained_total.up(chained);
         let raw_exit = match launched? {
             Launched::Left(raw_exit) => raw_exit,
             Launched::Refused(exit) => return Ok(exit),
@@ -1384,7 +1384,7 @@ impl SoftCpu {
         planned: &PlannedBlock,
         mem: &mut M,
     ) -> Result<SoftCpuExit, EmitError> {
-        self.preparations += 1;
+        self.preparations.up(1);
         let (mut prepared, helped, leaves) = prepare_block(planned)?;
         let arena = CodeArena::new();
         if !helped.is_empty() {
@@ -1857,13 +1857,14 @@ fn emulate_xstate<M: SoftMmuMemory>(
                 area[start..end].copy_from_slice(&legacy.0[start..end]);
             }
             // Validate every touched page before publishing any component.
-            at.plus(start as u64).checked(end - start, ip)?;
+            at.plus(start as u64).checked(end.strict_sub(start), ip)?;
             let mut off = start;
             while off < end {
                 let va = ea.wrapping_add(off as u64);
                 crate::mmu::translate_va(ctx, mem, va, SoftAccessKind::Write)
                     .map_err(|pf| X86Exception::page_fault(ip, pf.error_code, pf.cr2))?;
-                off += (4096 - (va as usize & 4095)).min(end - off);
+                let on_page = 4096usize.strict_sub(va as usize & 4095);
+                off = off.strict_add(on_page).min(end);
             }
         }
         for (start, end) in ranges {
@@ -1872,7 +1873,7 @@ fn emulate_xstate<M: SoftMmuMemory>(
         }
     } else {
         for &(start, end) in &ranges {
-            let va = at.plus(start as u64).checked(end - start, ip)?;
+            let va = at.plus(start as u64).checked(end.strict_sub(start), ip)?;
             read_guest_bytes(ctx, mem, va, &mut area[start..end], SoftAccessKind::Read)
                 .map_err(fault)?;
         }
@@ -1931,8 +1932,8 @@ fn emulate_xstate<M: SoftMmuMemory>(
 /// are, but the image counts them from the top on.
 fn turn_x87_registers(state: &mut crate::context::FxsaveArea, status: u8) {
     let top = |status: u8| usize::from(status >> 3 & 7);
-    let by = (top(status) + 8 - top(state.0[3])) % 8;
-    state.0[32..160].rotate_left(by * 16);
+    let by = top(status).wrapping_sub(top(state.0[3])) & 7;
+    state.x87_mut().rotate_left(by);
 }
 
 // SDM Vol. 1 ch. 8: environment restores derive ES/B from exception
@@ -2017,19 +2018,15 @@ fn emulate_legacy_x87<M: SoftMmuMemory>(
         (0, 2, 4, 6, 8, 10, 12)
     };
     if save {
-        image[cw..cw + 2].copy_from_slice(&ctx.fxsave.0[..2]);
-        image[sw..sw + 2].copy_from_slice(&ctx.fxsave.0[2..4]);
+        image[cw..][..2].copy_from_slice(&ctx.fxsave.0[..2]);
+        image[sw..][..2].copy_from_slice(&ctx.fxsave.0[2..4]);
         let top = (u16::from_le_bytes([ctx.fxsave.0[2], ctx.fxsave.0[3]]) >> 11) as usize & 7;
         let mut tags = 0u16;
-        for physical in 0..8 {
-            let logical = (physical + 8 - top) & 7;
-            let off = 32 + logical * 16;
-            let significand = u64::from_le_bytes(
-                ctx.fxsave.0[off..off + 8]
-                    .try_into()
-                    .map_err(|_| X86Exception::invalid_opcode(ip))?,
-            );
-            let exp = u16::from_le_bytes([ctx.fxsave.0[off + 8], ctx.fxsave.0[off + 9]]) & 0x7fff;
+        for physical in (0..8usize).rev() {
+            let logical = physical.wrapping_sub(top) & 7;
+            let [s0, s1, s2, s3, s4, s5, s6, s7, e0, e1, ..] = ctx.fxsave.x87()[logical];
+            let significand = u64::from_le_bytes([s0, s1, s2, s3, s4, s5, s6, s7]);
+            let exp = u16::from_le_bytes([e0, e1]) & 0x7fff;
             let kind = if ctx.fxsave.0[4] & (1 << physical) == 0 {
                 3
             } else if exp == 0 && significand == 0 {
@@ -2039,22 +2036,23 @@ fn emulate_legacy_x87<M: SoftMmuMemory>(
             } else {
                 0
             };
-            tags |= kind << (physical * 2);
+            // The first register has the lowest two bits.
+            tags = tags << 2 | kind;
             if full {
-                image[env_len + logical * 10..env_len + logical * 10 + 10]
-                    .copy_from_slice(&ctx.fxsave.0[off..off + 10]);
+                image[env_len..].as_chunks_mut::<10>().0[logical]
+                    .copy_from_slice(&ctx.fxsave.x87()[logical][..10]);
             }
         }
-        image[tag..tag + 2].copy_from_slice(&tags.to_le_bytes());
+        image[tag..][..2].copy_from_slice(&tags.to_le_bytes());
         let ptr_width = if env_len == 28 { 4 } else { 2 };
-        image[fip..fip + ptr_width].copy_from_slice(&ctx.fxsave.0[8..8 + ptr_width]);
-        image[fdp..fdp + ptr_width].copy_from_slice(&ctx.fxsave.0[16..16 + ptr_width]);
-        image[fcs..fcs + 2].copy_from_slice(&ctx.x87_code_selector.to_le_bytes());
-        image[fds..fds + 2].copy_from_slice(&ctx.x87_data_selector.to_le_bytes());
+        image[fip..][..ptr_width].copy_from_slice(&ctx.fxsave.0[8..][..ptr_width]);
+        image[fdp..][..ptr_width].copy_from_slice(&ctx.fxsave.0[16..][..ptr_width]);
+        image[fcs..][..2].copy_from_slice(&ctx.x87_code_selector.to_le_bytes());
+        image[fds..][..2].copy_from_slice(&ctx.x87_data_selector.to_le_bytes());
         if env_len == 28 {
             image[18..20].copy_from_slice(&ctx.fxsave.0[6..8]);
             for off in [2, 6, 10, 26] {
-                image[off..off + 2].fill(0xff);
+                image[off..][..2].fill(0xff);
             }
         }
         write_guest_bytes(ctx, mem, ea, &image[..size]).map_err(fault)?;
@@ -2075,35 +2073,34 @@ fn emulate_legacy_x87<M: SoftMmuMemory>(
     } else {
         read_guest_bytes(ctx, mem, ea, &mut image[..size], SoftAccessKind::Read).map_err(fault)?;
         let mut restored = ctx.fxsave.clone();
+        let two = |at: usize| [image[at], image[at.strict_add(1)]];
         // In the control word, bit 6 is always 1. Bit 7 and the last three are always 0.
-        restored.0[0] = image[cw] & 0x7f | 0x40;
-        restored.0[1] = image[cw + 1] & 0x1f;
-        turn_x87_registers(&mut restored, image[sw + 1]);
-        restored.0[2..4].copy_from_slice(&image[sw..sw + 2]);
+        let control = two(cw);
+        restored.0[0] = control[0] & 0x7f | 0x40;
+        restored.0[1] = control[1] & 0x1f;
+        let status = two(sw);
+        turn_x87_registers(&mut restored, status[1]);
+        restored.0[2..4].copy_from_slice(&status);
         normalize_x87_exception_summary(&mut restored);
-        let tags = u16::from_le_bytes([image[tag], image[tag + 1]]);
-        restored.0[4] = (0..8).fold(0u8, |v, i| {
-            v | if (tags >> (i * 2)) & 3 != 3 {
-                1 << i
-            } else {
-                0
-            }
+        let tags = u16::from_le_bytes(two(tag));
+        restored.0[4] = (0..8u32).fold(0u8, |v, i| {
+            v | u8::from(tags >> i.strict_mul(2) & 3 != 3) << i
         });
         let ptr_width = if env_len == 28 { 4 } else { 2 };
         restored.0[8..24].fill(0);
-        restored.0[8..8 + ptr_width].copy_from_slice(&image[fip..fip + ptr_width]);
-        restored.0[16..16 + ptr_width].copy_from_slice(&image[fdp..fdp + ptr_width]);
+        restored.0[8..][..ptr_width].copy_from_slice(&image[fip..][..ptr_width]);
+        restored.0[16..][..ptr_width].copy_from_slice(&image[fdp..][..ptr_width]);
         if env_len == 28 {
             restored.0[6..8].copy_from_slice(&image[18..20]);
         }
         if full {
-            for i in 0..8 {
-                restored.0[32 + i * 16..42 + i * 16]
-                    .copy_from_slice(&image[env_len + i * 10..env_len + i * 10 + 10]);
+            let saved = image[env_len..].as_chunks::<10>().0;
+            for (register, saved) in restored.x87_mut().iter_mut().zip(saved) {
+                register[..10].copy_from_slice(saved);
             }
         }
-        ctx.x87_code_selector = u16::from_le_bytes([image[fcs], image[fcs + 1]]);
-        ctx.x87_data_selector = u16::from_le_bytes([image[fds], image[fds + 1]]);
+        ctx.x87_code_selector = u16::from_le_bytes(two(fcs));
+        ctx.x87_data_selector = u16::from_le_bytes(two(fds));
         restored.0[28..32].copy_from_slice(&GUEST_MXCSR_MASK.to_le_bytes());
         ctx.fxsave = restored;
     }

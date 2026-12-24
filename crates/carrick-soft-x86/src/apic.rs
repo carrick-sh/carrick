@@ -321,8 +321,7 @@ impl TscClock for MonotonicTscClock {
             let hz = tsc_hz.max(1);
             let nanos = u128::from(remaining_ticks)
                 .saturating_mul(1_000_000_000)
-                .saturating_add(u128::from(hz - 1))
-                / u128::from(hz);
+                .div_ceil(u128::from(hz));
             let deadline_dur = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
             deadline_dur.min(max_wait)
         } else {
@@ -584,7 +583,7 @@ impl ApicNode {
             return None;
         }
         let word = usize::from(vector >> 5);
-        let bit = (vector & 31) + if timer { 32 } else { 0 };
+        let bit = (vector & 31) | if timer { 32 } else { 0 };
         let mask = 1u64 << bit;
         let previous = self.irr[word].fetch_or(mask, Ordering::AcqRel);
         self.kick();
@@ -680,7 +679,7 @@ impl ApicNode {
             let fixed = sources as u32;
             let mut pending = fixed | (sources >> 32) as u32;
             while pending != 0 {
-                let bit = 31 - pending.leading_zeros();
+                let bit = pending.ilog2();
                 let mask = 1u32 << bit;
                 let vector = ((idx as u8) << 5) | bit as u8;
                 if vector >= LAPIC_MIN_VALID_VECTOR && (fixed & mask != 0 || timer_eligible(vector))
@@ -1117,8 +1116,7 @@ impl LocalApic {
         for idx in (0..8).rev() {
             let word = self.isr[idx];
             if word != 0 {
-                let bit = 31 - word.leading_zeros();
-                return u8::try_from(idx * 32 + bit as usize).ok();
+                return u8::try_from((idx << 5) | word.ilog2() as usize).ok();
             }
         }
         None
@@ -1327,7 +1325,7 @@ impl LocalApic {
                 }
                 let period = self.timer_period_tsc.max(1);
                 let elapsed_past = now_tsc.saturating_sub(self.timer_target_tsc);
-                let periods = (elapsed_past / period).saturating_add(1);
+                let periods = elapsed_past.strict_div(period).saturating_add(1);
                 self.timer_start_tsc = now_tsc;
                 self.timer_target_tsc = self
                     .timer_target_tsc
@@ -1376,9 +1374,8 @@ impl LocalApic {
         if now_tsc >= self.timer_target_tsc {
             return 0;
         }
-        let remaining_tsc = self.timer_target_tsc - now_tsc;
-        let div = self.timer_divisor();
-        let remaining_counts = remaining_tsc.saturating_add(div - 1) / div;
+        let remaining_tsc = self.timer_target_tsc.strict_sub(now_tsc);
+        let remaining_counts = remaining_tsc.div_ceil(self.timer_divisor());
         u32::try_from(remaining_counts.min(u64::from(self.timer_icr))).unwrap_or(self.timer_icr)
     }
 
@@ -1415,15 +1412,15 @@ impl LocalApic {
             LAPIC_DFR_OFFSET => self.node.dfr.load(Ordering::Acquire),
             LAPIC_SVR_OFFSET => self.svr(),
             offset if (0x100..=0x170).contains(&offset) && (offset & 0x0f) == 0 => {
-                let idx = usize::from((offset - LAPIC_ISR_BASE_OFFSET) >> 4);
+                let idx = usize::from(offset.strict_sub(LAPIC_ISR_BASE_OFFSET) >> 4);
                 self.isr[idx]
             }
             offset if (0x180..=0x1f0).contains(&offset) && (offset & 0x0f) == 0 => {
-                let idx = usize::from((offset - LAPIC_TMR_BASE_OFFSET) >> 4);
+                let idx = usize::from(offset.strict_sub(LAPIC_TMR_BASE_OFFSET) >> 4);
                 self.tmr[idx]
             }
             offset if (0x200..=0x270).contains(&offset) && (offset & 0x0f) == 0 => {
-                let idx = usize::from((offset - LAPIC_IRR_BASE_OFFSET) >> 4);
+                let idx = usize::from(offset.strict_sub(LAPIC_IRR_BASE_OFFSET) >> 4);
                 self.node.irr_word(idx)
             }
             LAPIC_ESR_OFFSET => self.esr | self.esr_write_pending,
@@ -1604,10 +1601,9 @@ impl LocalApic {
             0
         };
         let word_bytes = word.to_le_bytes();
-        for (i, dst) in out.iter_mut().take(clamped_size).enumerate() {
-            if byte_in_word + i < 4 {
-                *dst = word_bytes[byte_in_word + i];
-            }
+        let there = &word_bytes[byte_in_word..];
+        for (dst, &b) in out.iter_mut().take(clamped_size).zip(there) {
+            *dst = b;
         }
         out
     }
@@ -1630,10 +1626,8 @@ impl LocalApic {
         }
         let mut word_bytes = [0u8; 4];
         let byte_in_word = usize::from(offset & 0x3);
-        for (i, &b) in bytes.iter().enumerate() {
-            if byte_in_word + i < 4 {
-                word_bytes[byte_in_word + i] = b;
-            }
+        for (dst, &b) in word_bytes[byte_in_word..].iter_mut().zip(bytes) {
+            *dst = b;
         }
         let value = u32::from_le_bytes(word_bytes);
         self.write_reg32(reg_base, value, now_tsc, tsc_deadline_msr);

@@ -2,7 +2,9 @@
 //!
 //! What the bits mean is in Intel's Software Developer's Manual, volume 3A, "Paging".
 
+use crate::bits::low_bits;
 use crate::mmu::{AuthenticatedDescriptorWords, SoftMmuMemory};
+use carrick_soft::count::Tally as _;
 use carrick_soft::{
     Access, AuthenticatedGpa, CpuAccessMode, DescriptorRefusal, FrameGpa, GuestVa, HostVa,
     LeafResolveError, LeafSpan, LiveDescriptorWords, OwnerGeneration, PAGE_SIZE_4K, PlacementError,
@@ -42,12 +44,7 @@ pub const fn reserved_phyaddr_mask(max_phy_addr: u8) -> u64 {
     } else {
         max_phy_addr
     };
-    if clamped >= MAX_MAX_PHY_ADDR {
-        0
-    } else {
-        let width = (MAX_MAX_PHY_ADDR - clamped) as u32;
-        ((1u64 << width) - 1) << (clamped as u32)
-    }
+    low_bits(MAX_MAX_PHY_ADDR as u32) & !low_bits(clamped as u32)
 }
 
 /// Return `true` if a **present** (`P == 1`) paging-structure entry at `level` (`0 = PML4 .. 3 = PT`)
@@ -72,7 +69,7 @@ pub const fn has_hardware_reserved_bits_when_present(
         return true;
     }
     if (level == 1 || level == 2) && (entry & HUGE) != 0 {
-        let unaligned_mask = (level_bytes(level) - 1) & ADDRESS & !PAT_LARGE;
+        let unaligned_mask = low_bits(level_shift(level)) & ADDRESS & !PAT_LARGE;
         if (entry & unaligned_mask) != 0 {
             return true;
         }
@@ -181,7 +178,8 @@ fn walk_leaf_inner<W: LiveDescriptorWords + ?Sized>(
         let mut walked_slots = [(0u64, 0u64); 4];
 
         for level in 0..4 {
-            let slot_pa = table + ((va.raw() >> (39 - level * 9)) & 511) * 8;
+            let index = va.raw() >> level_shift(level) & 511;
+            let slot_pa = table.strict_add(index.strict_mul(8));
             let mut entry = words
                 .load(slot_pa)
                 .map_err(HardwareFaultClass::DescriptorLoad)?;
@@ -257,7 +255,7 @@ fn walk_leaf_inner<W: LiveDescriptorWords + ?Sized>(
 
                 return Ok(TranslatedLeaf {
                     output: FrameGpa::new(
-                        leaf_output(entry, level) + (va.raw() & (level_bytes(level) - 1)),
+                        leaf_output(entry, level) | (va.raw() & low_bits(level_shift(level))),
                     ),
                     executable,
                     ancestors_writable,
@@ -353,12 +351,16 @@ fn canonical(va: u64) -> bool {
     !((1 << 47)..0xffff_8000_0000_0000).contains(&va)
 }
 
+/// The address's bits from here on choose the entry. Those below are for the next table, or for the page.
+const fn level_shift(level: usize) -> u32 {
+    39u32.strict_sub((level as u32).strict_mul(9))
+}
 const fn level_bytes(level: usize) -> u64 {
-    1u64 << (39 - level * 9)
+    1u64.strict_shl(level_shift(level))
 }
 
 fn leaf_output(entry: u64, level: usize) -> u64 {
-    (entry & ADDRESS) & !(level_bytes(level) - 1)
+    entry & ADDRESS & !low_bits(level_shift(level))
 }
 
 /// Hardware `#PF` error-code bitmask delivered on x86 page faults (Intel SDM Vol. 3A §4.7).
@@ -646,7 +648,7 @@ impl SoftWalker {
         access: Access,
         mode: CpuAccessMode,
     ) -> SoftTranslationError {
-        self.stats.cpu_exceptions += 1;
+        self.stats.cpu_exceptions.up(1);
         let exc = if mode.stack_access {
             SoftCpuException::StackSegment0 { va, access }
         } else {
@@ -665,9 +667,9 @@ impl SoftWalker {
         access: Access,
         mode: CpuAccessMode,
     ) -> Result<WalkOutcome, SoftTranslationError> {
-        self.stats.walks += 1;
+        self.stats.walks.up(1);
         if access == Access::Execute {
-            self.stats.code_walks += 1;
+            self.stats.code_walks.up(1);
         }
         let effective_nxe = self.nxe && mode.efer_nxe;
         let effective_mode = mode.with_efer_nxe(effective_nxe);
@@ -688,7 +690,7 @@ impl SoftWalker {
         };
         let words = AuthenticatedDescriptorWords::new(memory, root);
         let resolved = resolve_leaf(&HardwareWalker, &words, &context, va, access);
-        self.stats.descriptor_loads += words.loads();
+        self.stats.descriptor_loads.up(words.loads());
         let (leaf, frame_gpa, host_page) = match resolved {
             Ok(ResolvedLeaf::Ram {
                 leaf,
@@ -696,14 +698,14 @@ impl SoftWalker {
                 host_page,
             }) => (leaf, frame_gpa, host_page),
             Ok(ResolvedLeaf::Mmio { gpa, leaf }) => {
-                self.stats.mmio_exits += 1;
+                self.stats.mmio_exits.up(1);
                 return Ok(WalkOutcome::Mmio { gpa, leaf });
             }
             Err(LeafResolveError::Walk(WalkError::Fault(HardwareFaultClass::NonCanonical))) => {
                 return Err(self.non_canonical_exception(va, access, effective_mode));
             }
             Err(LeafResolveError::Walk(WalkError::Refusal(refusal))) => {
-                self.stats.descriptor_load_errors += 1;
+                self.stats.descriptor_load_errors.up(1);
                 return Err(SoftTranslationError::DescriptorLoad { va, refusal });
             }
             Err(LeafResolveError::Walk(WalkError::Fault(hw_fault))) => {
@@ -716,8 +718,8 @@ impl SoftWalker {
                     HardwareFaultClass::Smap => PageFaultClass::SmapProtection,
                     _ => unreachable!(),
                 };
-                self.stats.page_faults += 1;
-                self.stats.cpu_exceptions += 1;
+                self.stats.page_faults.up(1);
+                self.stats.cpu_exceptions.up(1);
                 let pf = PageFaultInfo::new(va, access, effective_mode, pf_class, None);
                 return Err(SoftTranslationError::CpuException(
                     SoftCpuException::PageFault(pf),
@@ -760,25 +762,25 @@ impl SoftWalker {
         match access {
             Access::Read => {
                 fill(tlb, Access::Read);
-                self.stats.tlb_fills += 1;
+                self.stats.tlb_fills.up(1);
             }
             Access::Write => {
                 fill(tlb, Access::Read);
-                self.stats.tlb_fills += 1;
+                self.stats.tlb_fills.up(1);
                 // Whoever stores into code comes here each time.
                 if !is_code {
                     fill(tlb, Access::Write);
-                    self.stats.tlb_fills += 1;
+                    self.stats.tlb_fills.up(1);
                 }
             }
             Access::Execute => {
                 fill(tlb, Access::Execute);
-                self.stats.tlb_fills += 1;
+                self.stats.tlb_fills.up(1);
             }
         }
 
         Ok(WalkOutcome::Ram(ResolvedAccess {
-            host_addr: host_page.page_base() + va.page_offset(),
+            host_addr: host_page.page_base().strict_add(va.page_offset()),
             host_page,
             frame_gpa,
             leaf,
@@ -838,12 +840,12 @@ impl SoftWalker {
         }
 
         let _ = tlb.probe(va, len, access, effective_mode);
-        self.stats.page_crossing_accesses += 1;
+        self.stats.page_crossing_accesses.up(1);
         if !va.is_canonical_48bit() {
             return Err(self.non_canonical_exception(va, access, effective_mode));
         }
 
-        let first_len = (PAGE_SIZE_4K as usize) - va.page_offset();
+        let first_len = (PAGE_SIZE_4K as usize).strict_sub(va.page_offset());
         let second_len = len.saturating_sub(first_len);
         let second_va = match va.checked_add(first_len as u64) {
             Some(next) if next.is_canonical_48bit() => next,

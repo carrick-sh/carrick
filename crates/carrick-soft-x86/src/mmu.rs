@@ -421,7 +421,7 @@ fn access_mode<M: SoftMmuMemory>(
             return Err(SoftMemoryFault::GeneralProtection);
         }
         if commit {
-            each(span, off..off + n);
+            each(span, off..off.strict_add(n));
         }
         Ok(())
     };
@@ -430,12 +430,12 @@ fn access_mode<M: SoftMmuMemory>(
         return part(ctx, 0, len, true);
     }
     for commit in [false, true] {
-        let mut off = 0;
+        let mut off = 0usize;
         while off < len {
-            let left = page - (va.wrapping_add(off as u64) & SOFT_TLB_OFFSET_MASK) as usize;
-            let n = left.min(len - off);
+            let on_page = (va.wrapping_add(off as u64) & SOFT_TLB_OFFSET_MASK) as usize;
+            let n = page.strict_sub(on_page).min(len.strict_sub(off));
             part(ctx, off, n, commit)?;
-            off += n;
+            off = off.strict_add(n);
         }
     }
     Ok(())

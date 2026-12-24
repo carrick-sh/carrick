@@ -11,14 +11,16 @@ use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
 
 use carrick_soft::arena::JitCodeBuffer;
 use carrick_soft::code::Changing;
+use carrick_soft::count::Tally as _;
 use carrick_soft::everyone::Alone;
 use carrick_soft::{Checked, Way};
 
 use crate::address::Linear;
 use crate::apic::{ApicCluster, ApicNode, LocalApic, TscClock};
+use crate::bits::{bits, mask};
 use crate::cpuid::DEFAULT_TSC_HZ;
 use crate::decode::gpr_index;
-use crate::emit::{EmitError, JitStage};
+use crate::emit::{EmitError, JitStage, patch_rel32, room_for_rel32};
 use crate::mmu::{
     Cpl, CpuAccessMode, ExtentTable, FrameGpa, RootGpa, SOFT_TLB_OFFSET_MASK, SOFT_TLB_PAGE_MASK,
     SOFT_TLB_PAGE_SIZE, SoftAccessKind, SoftMmuMemory, SoftPageFault, SoftSeatError, SoftTlb,
@@ -400,6 +402,27 @@ impl Default for FxsaveArea {
         Self(bytes)
     }
 }
+
+impl FxsaveArea {
+    /// The x87 registers, from the top of their stack on. Each has ten bytes, and six that mean nothing.
+    pub(crate) fn x87(&self) -> &[[u8; 16]] {
+        self.0[32..160].as_chunks().0
+    }
+    pub(crate) fn x87_mut(&mut self) -> &mut [[u8; 16]] {
+        self.0[32..160].as_chunks_mut().0
+    }
+    pub(crate) fn xmm(&self) -> &[[u8; 16]] {
+        self.0[XMM_AT..XMM_END].as_chunks().0
+    }
+    fn xmm_mut(&mut self) -> &mut [[u8; 16]] {
+        self.0[XMM_AT..XMM_END].as_chunks_mut().0
+    }
+}
+/// Where the image has the vector registers.
+const XMM_AT: usize = 160;
+const XMM_END: usize = XMM_AT + 16 * 16;
+/// And where it has MXCSR.
+const MXCSR_AT: usize = 24;
 
 /// Per-CPU architectural and runtime context pointed to by `%r15` during block execution.
 ///
@@ -1153,8 +1176,7 @@ impl SoftCpuContext {
     pub(crate) fn fold_chain_blocks(&mut self) {
         let taken = self.chain_meter.fold_running(self.chain_fuel);
         if taken != 0 {
-            self.msrs
-                .set_retired_blocks(self.msrs.retired_blocks() + taken);
+            self.msrs.retire_blocks(taken);
         }
     }
 
@@ -1183,8 +1205,7 @@ impl SoftCpuContext {
         self.chain_meter = carrick_soft::block_cache::ChainFuel::granted(1);
         self.chain_fuel = 1;
         if edges.unfolded != 0 {
-            self.msrs
-                .set_retired_blocks(self.msrs.retired_blocks() + edges.unfolded);
+            self.msrs.retire_blocks(edges.unfolded);
         }
         (edges.total, (site != 0).then_some(site as usize))
     }
@@ -1344,18 +1365,13 @@ impl SoftCpuContext {
 
     #[must_use]
     pub fn read_xmm(&self, index: usize) -> u128 {
-        let off = 160 + index.min(15) * 16;
-        if index >= 16 {
-            0
-        } else {
-            u128::from_le_bytes(self.fxsave.0[off..off + 16].try_into().unwrap_or([0; 16]))
-        }
+        let register = self.fxsave.xmm().get(index);
+        register.map_or(0, |&bytes| u128::from_le_bytes(bytes))
     }
 
     pub fn write_xmm(&mut self, index: usize, val: u128) {
-        if index < 16 {
-            let off = 160 + index * 16;
-            self.fxsave.0[off..off + 16].copy_from_slice(&val.to_le_bytes());
+        if let Some(register) = self.fxsave.xmm_mut().get_mut(index) {
+            *register = val.to_le_bytes();
         }
     }
 }
@@ -1431,7 +1447,7 @@ impl SoftCpuContext {
 
     /// Nobody else runs until [`give_back`](Self::give_back).
     fn stop_everybody(&mut self) {
-        self.times_alone += 1;
+        self.times_alone.up(1);
         // SAFETY: the seat and the translations are this CPU's.
         self.alone = Some(unsafe { self.seat.stop(&mut self.tlb) });
         self.been_out();
@@ -1479,7 +1495,7 @@ extern "sysv64" fn softcpu_mem_slow_path(
         record_exception(ctx, exc);
         return 0;
     }
-    let last_va = guest_va.wrapping_add((size - 1) as u64);
+    let last_va = guest_va.wrapping_add(size as u64).wrapping_sub(1);
 
     // SDM Vol. 3A §6.15 (Vector 17): 128-bit legacy unaligned SIMD transfers (`MOVUPS`/`MOVUPD`/`MOVDQU`)
     // never generate `#AC`; aligned 128-bit transfers already faulted with `#GP(0)` above.
@@ -1508,8 +1524,8 @@ extern "sysv64" fn softcpu_mem_slow_path(
 
     let needs_write = access_code != 0;
     let page_off = (guest_va & SOFT_TLB_OFFSET_MASK) as usize;
-    let two_pages = page_off + size > SOFT_TLB_PAGE_SIZE as usize;
-    let two_lines = page_off % LINE + size > LINE;
+    let two_pages = size > (SOFT_TLB_PAGE_SIZE as usize).strict_sub(page_off);
+    let two_lines = size > LINE.strict_sub(page_off % LINE);
     let split_lock = two_lines && locked && needs_write && !wrong!(HostLocksTwoLines);
     if !two_pages && !split_lock {
         // An RMW is a write access even when its read phase faults.
@@ -1621,7 +1637,7 @@ fn record_exception(ctx: &mut SoftCpuContext, exc: X86Exception) {
 /// Execute a complex body instruction (`div`/`idiv`, string ops, `push`/`pop`, etc.).
 #[unsafe(no_mangle)]
 extern "sysv64" fn softcpu_step_complex(ctx: &mut SoftCpuContext, insn_idx: u64) -> u64 {
-    ctx.complex_steps += 1;
+    ctx.complex_steps.up(1);
     let active = if ctx.active_block_insns_ptr.is_null() {
         &[][..]
     } else {
@@ -2171,9 +2187,9 @@ fn tiny_arithmetic_result(insn: &Instruction, state: &FxsaveArea) -> bool {
         Mnemonic::Addpd | Mnemonic::Subpd | Mnemonic::Mulpd | Mnemonic::Divpd => (8, 2),
         _ => return false,
     };
-    let start = 160 + insn.op0_register().number() * 16;
-    state.0[start..start + width * lanes]
+    state.xmm()[insn.op0_register().number()]
         .chunks_exact(width)
+        .take(lanes)
         .any(|lane| {
             let mut bytes = [0; 8];
             bytes[..width].copy_from_slice(lane);
@@ -2286,12 +2302,7 @@ pub(crate) fn read_reg_sized(ctx: &SoftCpuContext, r: Register) -> (u64, usize) 
         return ((val >> 8) & 0xff, 1);
     }
     let w = r.size();
-    let mask = if w >= 8 {
-        u64::MAX
-    } else {
-        (1u64 << (w * 8)) - 1
-    };
-    (val & mask, w)
+    (val & mask(w), w)
 }
 
 pub(crate) fn write_reg_sized(ctx: &mut SoftCpuContext, r: Register, v: u64) {
@@ -2338,14 +2349,17 @@ fn step_bit_scan(
     };
     let leading = insn.mnemonic() == Mnemonic::Lzcnt;
     if if leading { ctx.lzcnt } else { ctx.bmi1 } {
+        // A narrow value has zeros in front of it that aren't its own.
         let count = if value == 0 {
-            (width * 8) as u64
+            bits(width)
         } else if leading {
-            u64::from((value << (64 - width * 8)).leading_zeros())
+            value
+                .leading_zeros()
+                .strict_sub(64u32.strict_sub(bits(width)))
         } else {
-            u64::from(value.trailing_zeros())
+            value.trailing_zeros()
         };
-        write_reg_sized(ctx, insn.op0_register(), count);
+        write_reg_sized(ctx, insn.op0_register(), count.into());
         ctx.rflags = (ctx.rflags & !0x41) | u64::from(value == 0) | (u64::from(count == 0) << 6);
     } else {
         ctx.rflags = (ctx.rflags & !0x40) | (u64::from(value == 0) << 6);
@@ -2354,7 +2368,7 @@ fn step_bit_scan(
                 ctx,
                 insn.op0_register(),
                 if leading {
-                    63 - u64::from(value.leading_zeros())
+                    value.ilog2().into()
                 } else {
                     u64::from(value.trailing_zeros())
                 },
@@ -2379,12 +2393,7 @@ fn step_div(
         });
     }
 
-    let bits = (width * 8) as u32;
-    let mask = if bits == 64 {
-        u128::from(u64::MAX)
-    } else {
-        (1u128 << bits) - 1
-    };
+    let (bits, mask) = (bits(width), u128::from(mask(width)));
     let raw_dividend: u128 = if width == 1 {
         u128::from(ctx.gpr[reg::RAX] & 0xffff)
     } else {
@@ -2393,21 +2402,26 @@ fn step_div(
 
     let (q_u64, r_u64) = if !signed {
         let d = u128::from(divisor) & mask;
-        let (q, r) = (raw_dividend / d, raw_dividend % d);
+        let (Some(q), Some(r)) = (raw_dividend.checked_div(d), raw_dividend.checked_rem(d)) else {
+            return Err(X86Exception::divide_error(insn_va));
+        };
         if q > mask {
             return Err(X86Exception::divide_error(insn_va));
         }
         (q as u64, r as u64)
     } else {
-        let (shift, d_shift) = (128 - bits * 2, 128 - bits);
-        let dividend = ((raw_dividend << shift) as i128) >> shift;
-        let d = (((u128::from(divisor) & mask) << d_shift) as i128) >> d_shift;
-        let (min_q, max_q) = (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1);
-        if dividend == i128::MIN && d == -1 {
+        // The highest of these bits is the sign.
+        let signed = |raw: u128, bits: u32| {
+            let above = 128u32.strict_sub(bits);
+            ((raw << above) as i128) >> above
+        };
+        let dividend = signed(raw_dividend, bits.strict_mul(2));
+        let d = signed(u128::from(divisor), bits);
+        // The smallest number of all has no counterpart, so it can't be divided by -1.
+        let (Some(q), Some(r)) = (dividend.checked_div(d), dividend.checked_rem(d)) else {
             return Err(X86Exception::divide_error(insn_va));
-        }
-        let (q, r) = (dividend / d, dividend % d);
-        if q < min_q || q > max_q {
+        };
+        if q != signed(q as u128, bits) {
             return Err(X86Exception::divide_error(insn_va));
         }
         ((q as u128 & mask) as u64, (r as u128 & mask) as u64)
@@ -2500,7 +2514,7 @@ fn step_string_op(
     } else {
         REP_ITERATION_BUDGET
     };
-    let (mut completed, before) = (0, ctx.rflags);
+    let (mut completed, before) = (0u64, ctx.rflags);
     while !has_rep || ctx.gpr[reg::RCX] != 0 {
         if completed == budget {
             if kind >= 3 && before & (1 << 8) == 0 && !wrong!(BreakShowsInTheFlags) {
@@ -2519,18 +2533,18 @@ fn step_string_op(
                 kind,
                 width,
                 delta,
-                remaining.min(budget - completed),
+                remaining.min(budget.strict_sub(completed)),
                 insn_va,
             )?
         } else {
             0
         };
         if chunk != 0 {
-            completed += chunk;
+            completed = completed.strict_add(chunk);
             if !has_rep {
                 break;
             }
-            ctx.gpr[reg::RCX] -= chunk;
+            ctx.gpr[reg::RCX] = remaining.strict_sub(chunk);
             continue;
         }
         let (rsi, rdi) = (ctx.gpr[reg::RSI], ctx.gpr[reg::RDI]);
@@ -2571,7 +2585,7 @@ fn step_string_op(
                 ctx.gpr[reg::RDI] = rdi.wrapping_add(delta);
             }
         }
-        completed += 1;
+        completed = completed.strict_add(1);
         if !has_rep {
             break;
         }
@@ -2600,15 +2614,17 @@ fn string_copy_chunk(
 ) -> Result<u64, X86Exception> {
     let (src, dst) = (ctx.gpr[reg::RSI], ctx.gpr[reg::RDI]);
     let reverse = delta >> 63 != 0;
+    let size = width as u64;
     let page_elements = |va: u64| {
         let offset = va & SOFT_TLB_OFFSET_MASK;
-        if offset + width as u64 > SOFT_TLB_PAGE_SIZE {
+        let left = SOFT_TLB_PAGE_SIZE.strict_sub(offset);
+        if size > left {
             return 0;
         }
         if reverse {
-            offset / width as u64 + 1
+            offset.strict_div(size).strict_add(1)
         } else {
-            (SOFT_TLB_PAGE_SIZE - offset) / width as u64
+            left.strict_div(size)
         }
     };
     let mut count = limit.min(page_elements(dst));
@@ -2622,10 +2638,10 @@ fn string_copy_chunk(
     {
         return Ok(0);
     }
-    let bytes = count as usize * width;
+    let bytes = (count as usize).strict_mul(width);
     let low = |va: u64| {
         if reverse {
-            va.wrapping_sub((count - 1) * width as u64)
+            va.wrapping_add(size).wrapping_sub(bytes as u64)
         } else {
             va
         }
@@ -2637,7 +2653,7 @@ fn string_copy_chunk(
         let fault = |pf: SoftPageFault| X86Exception::page_fault(rip, pf.error_code, pf.cr2);
         // The first element is what faults. The others lie on the same page.
         Ok(match translate_active(ctx, va, kind).map_err(fault)? {
-            Place::Ram(at, code) => Place::Ram(at.wrapping_sub((va - low) as usize), code),
+            Place::Ram(at, code) => Place::Ram(at.wrapping_sub(va.strict_sub(low) as usize), code),
             apic @ Place::Apic(_) => apic,
         })
     };
@@ -2660,13 +2676,8 @@ fn string_copy_chunk(
 }
 
 fn sub_flags(old_rflags: u64, a: u64, b: u64, width: usize) -> u64 {
-    let bits = (width * 8) as u32;
-    let mask = if bits == 64 {
-        u64::MAX
-    } else {
-        (1u64 << bits) - 1
-    };
-    let (sign_bit, ua, ub) = (1u64 << (bits - 1), a & mask, b & mask);
+    let mask = mask(width);
+    let (sign_bit, ua, ub) = (mask & !(mask >> 1), a & mask, b & mask);
     let res = ua.wrapping_sub(ub) & mask;
     let cf = u64::from(ua < ub);
     let pf = u64::from((res as u8).count_ones().is_multiple_of(2));
@@ -2802,7 +2813,7 @@ impl PreparedBlock {
     pub(crate) unsafe fn bind(&mut self, leaves: &Leaves, at: crate::mmu::HostVa) {
         let helped = self.helped.as_deref_mut().unwrap_or_default();
         for &(insn, offset) in &leaves.at {
-            let leaf = at.raw() + offset;
+            let leaf = at.raw().strict_add(offset);
             let insn = &mut helped[insn];
             // SAFETY: the caller says that the code is there. `prepare_block` made it for this function type: the AVX image
             // for an AVX instruction, and the other one for the rest.
@@ -2848,12 +2859,19 @@ impl Gateway {
         let (image, offsets) = gateway_image();
         let mut buffer = JitCodeBuffer::new(image.len()).ok_or(JitStage::Allocate)?;
         let b = buffer.publish(&image).ok_or(JitStage::Publish)?;
+        let [
+            enter_translated,
+            exit_trampoline,
+            slow_path_shim,
+            bounce_commit_shim,
+            complex_step_shim,
+        ] = offsets.map(|offset| b.strict_add(offset as u64));
         let at = GatewayTrampolines {
-            enter_translated: b + offsets[0] as u64,
-            exit_trampoline: b + offsets[1] as u64,
-            slow_path_shim: b + offsets[2] as u64,
-            bounce_commit_shim: b + offsets[3] as u64,
-            complex_step_shim: b + offsets[4] as u64,
+            enter_translated,
+            exit_trampoline,
+            slow_path_shim,
+            bounce_commit_shim,
+            complex_step_shim,
         };
         Ok(Self {
             _buffer: buffer,
@@ -2888,7 +2906,7 @@ fn gateway_image() -> (Vec<u8>, [usize; 5]) {
     // native body never touches the x87 state, so MXCSR is the only host FP
     // state a SIMD block can change.
     gw_if_simd(&mut code, |code| {
-        gw_mxcsr(code, false, offset_of!(SoftCpuContext, host_fxsave) + 24);
+        gw_mxcsr(code, false, HOST_MXCSR);
     });
     gw_restore_guest(&mut code);
     gw_jump_ctx(&mut code, offset_of!(SoftCpuContext, entry_exec_addr));
@@ -2940,9 +2958,8 @@ fn gateway_image() -> (Vec<u8>, [usize; 5]) {
         code.extend_from_slice(&[0xff, 0xd0]);
         if slot != 3 {
             code.extend_from_slice(&[0x48, 0x85, 0xc0, 0x0f, 0x84]);
-            let patch = code.len();
-            let rel = (host_return as isize - (patch + 4) as isize) as i32;
-            code.extend_from_slice(&rel.to_le_bytes());
+            let patch = room_for_rel32(&mut code);
+            patch_rel32(&mut code, patch, host_return);
         }
         if slot == 2 {
             code.extend_from_slice(&[0x49, 0x89, 0xc6]);
@@ -2951,6 +2968,15 @@ fn gateway_image() -> (Vec<u8>, [usize; 5]) {
         gw_jump_ctx(&mut code, offset_of!(SoftCpuContext, helper_resume));
     }
     (code, offsets)
+}
+
+const HOST_MXCSR: usize = offset_of!(SoftCpuContext, host_fxsave) + MXCSR_AT;
+const GUEST_MXCSR: usize = CTX_FXSAVE_OFF + MXCSR_AT;
+const GUEST_XMM: usize = CTX_FXSAVE_OFF + XMM_AT;
+/// Where the CPU keeps a register of the guest's.
+fn guest_gpr(gpr: usize) -> usize {
+    gpr.strict_mul(8)
+        .strict_add(offset_of!(SoftCpuContext, gpr))
 }
 
 fn gw_store(code: &mut Vec<u8>, gpr: usize, offset: usize) {
@@ -2978,11 +3004,10 @@ fn gw_if_simd(code: &mut Vec<u8>, body: impl FnOnce(&mut Vec<u8>)) {
     code.push(0);
     // jz rel32
     code.extend_from_slice(&[0x0f, 0x84]);
-    let patch = code.len();
-    code.extend_from_slice(&[0, 0, 0, 0]);
+    let patch = room_for_rel32(code);
     body(code);
-    let rel = (code.len() - (patch + 4)) as i32;
-    code[patch..patch + 4].copy_from_slice(&rel.to_le_bytes());
+    let end = code.len();
+    patch_rel32(code, patch, end);
 }
 
 /// `LDMXCSR` (`load`) or `STMXCSR` on `[r15 + offset]`.
@@ -3000,7 +3025,8 @@ fn gw_guest_xmm(code: &mut Vec<u8>, load: bool, xmm: u8) {
         if load { 0x6f } else { 0x7f },
         0x87 | ((xmm & 7) << 3),
     ]);
-    code.extend_from_slice(&((CTX_FXSAVE_OFF + 160 + usize::from(xmm) * 16) as i32).to_le_bytes());
+    let at = usize::from(xmm).strict_mul(16).strict_add(GUEST_XMM);
+    code.extend_from_slice(&(at as i32).to_le_bytes());
 }
 
 fn gw_jump_ctx(code: &mut Vec<u8>, offset: usize) {
@@ -3022,12 +3048,12 @@ fn gw_save_guest(code: &mut Vec<u8>, from_probe: bool, from_lahf: bool) {
         if from_probe && gpr == reg::RBX {
             continue;
         }
-        gw_store(code, gpr, gpr * 8);
+        gw_store(code, gpr, guest_gpr(gpr));
     }
     if from_probe {
         for (gpr, off) in [(0, CTX_PROBE_SPILL0_OFF), (1, CTX_PROBE_SPILL1_OFF)] {
             gw_load(code, 2, off);
-            gw_store(code, 2, gpr * 8);
+            gw_store(code, 2, guest_gpr(gpr));
         }
     }
     if from_lahf {
@@ -3056,7 +3082,7 @@ fn gw_save_guest(code: &mut Vec<u8>, from_probe: bool, from_lahf: bool) {
 fn gw_save_guest_simd(code: &mut Vec<u8>) {
     // Native bodies can modify XMM/MXCSR only. Keep the emulated x87 image,
     // including FIP/FDP, under context ownership across every block/helper.
-    gw_mxcsr(code, false, CTX_FXSAVE_OFF + 24);
+    gw_mxcsr(code, false, GUEST_MXCSR);
     for xmm in 0..16u8 {
         gw_guest_xmm(code, false, xmm);
     }
@@ -3067,7 +3093,7 @@ fn gw_save_guest_simd(code: &mut Vec<u8>) {
 /// `FXSAVE`/`FXRSTOR` pair around it cost three microcoded state switches for
 /// every block that names a vector register (#3863).
 fn gw_restore_guest_simd(code: &mut Vec<u8>) {
-    gw_mxcsr(code, true, CTX_FXSAVE_OFF + 24);
+    gw_mxcsr(code, true, GUEST_MXCSR);
     for xmm in 0..16u8 {
         gw_guest_xmm(code, true, xmm);
     }
@@ -3076,7 +3102,7 @@ fn gw_restore_guest_simd(code: &mut Vec<u8>) {
 fn gw_restore_host(code: &mut Vec<u8>) {
     code.push(0xfc); // CLD before every Rust call and host return
     gw_if_simd(code, |code| {
-        gw_mxcsr(code, true, offset_of!(SoftCpuContext, host_fxsave) + 24);
+        gw_mxcsr(code, true, HOST_MXCSR);
     });
 }
 
@@ -3090,7 +3116,7 @@ fn gw_restore_guest(code: &mut Vec<u8>) {
     code.extend_from_slice(&[0x48, 0x0d, 0x02, 0x02, 0x00, 0x00, 0x50, 0x9d]);
     for gpr in 0..14 {
         if gpr != reg::RSP {
-            gw_load(code, gpr, gpr * 8);
+            gw_load(code, gpr, guest_gpr(gpr));
         }
     }
 }

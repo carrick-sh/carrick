@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::apic::{MonotonicTscClock, TscClock};
+use crate::bits::low_bits;
 use crate::cpuid::{CpuidAuthority, DEFAULT_TSC_HZ};
 use crate::mmu::is_canonical_va;
 
@@ -346,7 +347,8 @@ impl MsrFile {
     /// Blocks this vCPU retired and has not published.
     #[inline]
     fn held_blocks(&self) -> u64 {
-        self.block_count.retired.get() - self.block_count.published.get()
+        let retired = self.block_count.retired.get();
+        retired.strict_sub(self.block_count.published.get())
     }
 
     /// The vCPU's retired-block count, read once per launch by the block loop,
@@ -369,10 +371,15 @@ impl MsrFile {
         self.block_count.retired.set(retired);
     }
 
+    /// So many more blocks have run.
+    pub(crate) fn retire_blocks(&self, more: u64) {
+        self.set_retired_blocks(self.retired_blocks().strict_add(more));
+    }
+
     /// Publish the blocks this vCPU retired and still holds to its clock.
     pub(crate) fn publish_blocks(&self) {
         let retired = self.block_count.retired.get();
-        let held = retired - self.block_count.published.get();
+        let held = self.held_blocks();
         if held != 0 {
             self.block_count.published.set(retired);
             if let Some(clock) = self.clock.as_ref() {
@@ -440,11 +447,7 @@ impl MsrFile {
                 }
             }
             MSR_IA32_APIC_BASE => {
-                let phy_limit = if caps.max_phy_addr >= 64 {
-                    u64::MAX
-                } else {
-                    (1u64 << caps.max_phy_addr) - 1
-                };
+                let phy_limit = low_bits(caps.max_phy_addr.into());
                 // Bits [7:0], bit 9, and bits >= MAXPHYADDR are reserved.
                 if (value & 0x2ff) != 0 || (value & !phy_limit) != 0 {
                     return Err(MsrError::GeneralProtection);

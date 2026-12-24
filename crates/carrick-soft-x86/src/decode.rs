@@ -198,25 +198,21 @@ const fn dr_number(reg: Register) -> Option<u8> {
     }
 }
 
+/// The register with number `index` among those that begin with `first`. If there is none, that is `Register::None`.
+pub(crate) fn register(first: Register, index: usize) -> Register {
+    Register::try_from((first as usize).strict_add(index)).unwrap_or(Register::None)
+}
+
 /// Detect `rdsspd r32` (`F3 0F 1E C8..CF`) and `rdsspq r64` (`F3 48/49 0F 1E C8..CF`).
 fn decode_rdssp(bytes: &[u8]) -> Option<(usize, SensitiveOp)> {
-    if bytes.first().copied() != Some(0xF3) {
-        return None;
-    }
-    let (rex, idx) = match bytes.get(1).copied()? {
-        b if (0x40..=0x4F).contains(&b) => (b, 2usize),
-        _ => (0u8, 1usize),
+    let (len, rex, modrm) = match *bytes {
+        [0xF3, 0x0F, 0x1E, modrm @ 0xC8..=0xCF, ..] => (4, 0, modrm),
+        [0xF3, rex @ 0x40..=0x4F, 0x0F, 0x1E, modrm @ 0xC8..=0xCF, ..] => (5, rex, modrm),
+        _ => return None,
     };
-    if bytes.get(idx).copied()? != 0x0F || bytes.get(idx + 1).copied()? != 0x1E {
-        return None;
-    }
-    let modrm = bytes.get(idx + 2).copied()?;
-    if !(0xC8..=0xCF).contains(&modrm) {
-        return None;
-    }
     let reg = ((modrm & 0x07) as usize) | (if (rex & 0x01) != 0 { 8 } else { 0 });
     Some((
-        idx + 3,
+        len,
         SensitiveOp::Rdssp {
             reg,
             is_64: (rex & 0x08) != 0,

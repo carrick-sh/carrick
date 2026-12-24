@@ -8,6 +8,7 @@ use iced_x86::{
 };
 
 use crate::address::on_stack;
+use crate::bits::bits;
 use crate::block::{BlockExit, PlannedBlock};
 use crate::context::{
     CTX_ACTIVE_INSNS_LEN_OFF, CTX_ACTIVE_INSNS_PTR_OFF, CTX_BLOCK_START_VA_OFF,
@@ -20,7 +21,7 @@ use crate::context::{
     EXIT_REASON_SYSCALL, LINE, META_ON_STACK, pack_slow_path_meta,
 };
 use crate::decode::{
-    CflowKind, gpr_index, is_fp_arithmetic, is_locked, is_memory_kind, supported_body,
+    CflowKind, gpr_index, is_fp_arithmetic, is_locked, is_memory_kind, register, supported_body,
 };
 use crate::mmu::is_canonical_va;
 
@@ -95,14 +96,14 @@ pub(crate) fn emit_block_chained(
     block: &PlannedBlock,
     mut chain: Option<&mut ChainEmit<'_>>,
 ) -> Result<EmittedBlock, EmitError> {
-    let mut code = Vec::with_capacity(block.insns.len() * 64 + 128);
+    let mut code = Vec::with_capacity(block.insns.len().strict_mul(64).strict_add(128));
     if let Some(chain) = chain.as_deref() {
         emit_chained_entry(&mut code, block.start, chain);
     }
     let mut info_factory = InstructionInfoFactory::new();
     let mut cold_paths: Vec<ColdSlowPath> = Vec::new();
 
-    let mut helped = 0;
+    let mut helped = 0u32;
     for (idx, decoded) in block.insns.iter().enumerate() {
         let insn = &decoded.raw;
         if !supported_body(insn) {
@@ -122,7 +123,7 @@ pub(crate) fn emit_block_chained(
         } else if needs_help(insn) {
             // The block keeps only these instructions, in this order.
             emit_complex_call(&mut code, helped);
-            helped += 1;
+            helped = helped.strict_add(1);
         } else if matches!(
             insn.mnemonic(),
             Mnemonic::Nop | Mnemonic::Reservednop | Mnemonic::Endbr64 | Mnemonic::Endbr32
@@ -532,14 +533,14 @@ fn emit_lea(
             8 => emit_movabs(
                 code,
                 0x48 | if reg_idx >= 8 { 1 } else { 0 },
-                0xB8 + (reg_idx & 7),
+                0xB8 | (reg_idx & 7),
                 target,
             ),
             4 => {
                 if reg_idx >= 8 {
                     code.push(0x41);
                 }
-                code.push(0xB8 + (reg_idx & 7));
+                code.push(0xB8 | (reg_idx & 7));
                 code.extend_from_slice(&(target as u32).to_le_bytes());
             }
             2 => {
@@ -547,7 +548,7 @@ fn emit_lea(
                 if reg_idx >= 8 {
                     code.push(0x41);
                 }
-                code.push(0xB8 + (reg_idx & 7));
+                code.push(0xB8 | (reg_idx & 7));
                 code.extend_from_slice(&(target as u16).to_le_bytes());
             }
             _ => {
@@ -671,9 +672,9 @@ fn emit_mem_insn_storing(
         let within = if to_host { 4096 } else { LINE as u32 };
         code.extend_from_slice(&[0x44, 0x89, 0xF1]); // mov ecx, r14d
         code.extend_from_slice(&[0x81, 0xE1]); // and ecx, imm32
-        code.extend_from_slice(&(within - 1).to_le_bytes());
+        code.extend_from_slice(&within.strict_sub(1).to_le_bytes());
         code.extend_from_slice(&[0x81, 0xF9]); // cmp ecx, imm32
-        code.extend_from_slice(&(within - u32::from(size)).to_le_bytes());
+        code.extend_from_slice(&within.strict_sub(u32::from(size)).to_le_bytes());
         branch_patches.push(emit_jcc_rel32(code, 0x87));
     }
 
@@ -693,7 +694,7 @@ fn emit_mem_insn_storing(
     branch_patches.push(emit_jcc_rel32(code, 0x85));
 
     code.extend_from_slice(&[0x4D, 0x03, 0xB4, 0x07]);
-    code.extend_from_slice(&(tlb_off + 8).to_le_bytes());
+    code.extend_from_slice(&tlb_off.strict_add(8).to_le_bytes());
 
     let probe_done_off = code.len();
     emit_restore_flags_and_rax_rcx(code);
@@ -750,7 +751,7 @@ fn emit_rewritten_mem_op(
         emit_save_flags_into_ctx(out);
         emit_load_addr_reg_into_rax(out, insn.op1_register());
         out.push(0x25); // and eax, operand_bits - 1
-        out.extend_from_slice(&((insn.memory_size().size() * 8 - 1) as u32).to_le_bytes());
+        out.extend_from_slice(&(bits(insn.memory_size().size()).strict_sub(1)).to_le_bytes());
         out.extend_from_slice(&[0x48, 0x89, 0xc1]); // mov rcx, rax
         out.extend_from_slice(&[0x41, 0x8b, 0x87]);
         out.extend_from_slice(&(CTX_SAVED_LAHF_OFF as i32).to_le_bytes());
@@ -847,7 +848,7 @@ fn begin_high_byte_stand_in(
             );
     }
     let stand_in = (0..4).find(|&candidate| used & (1 << candidate) == 0)?;
-    let high_code = 4 + gpr_index(high)? as u8;
+    let high_code = 4 | gpr_index(high)? as u8;
     emit_mov_r15_disp32_from_gpr(out, CTX_VIRT_SPILL0_OFF as i32, stand_in);
     // movzx stand_in32, high
     out.extend_from_slice(&[0x0f, 0xb6, 0xc0 | ((stand_in as u8) << 3) | high_code]);
@@ -1007,18 +1008,15 @@ fn end_virt_r14_r15(out: &mut Vec<u8>, state: &VirtSpillState) {
 }
 
 fn map_reg_width(orig: Register, new_gpr: usize) -> Register {
-    let number = match orig.size() {
-        1 if new_gpr < 4 => Register::AL as usize + new_gpr,
-        1 => Register::SPL as usize + new_gpr - 4,
-        2 => Register::AX as usize + new_gpr,
-        4 => Register::EAX as usize + new_gpr,
-        8 => Register::RAX as usize + new_gpr,
+    let (first, index) = match (orig.size(), new_gpr.checked_sub(4)) {
+        (1, None) => (Register::AL, new_gpr),
+        (1, Some(from_spl)) => (Register::SPL, from_spl),
+        (2, _) => (Register::AX, new_gpr),
+        (4, _) => (Register::EAX, new_gpr),
+        (8, _) => (Register::RAX, new_gpr),
         _ => return Register::None,
     };
-    match Register::try_from(number) {
-        Ok(r) => r,
-        Err(_) => Register::None,
-    }
+    register(first, index)
 }
 
 fn emit_effective_address_into_r14(code: &mut Vec<u8>, insn: &Instruction, address32: bool) {
@@ -1254,16 +1252,25 @@ fn emit_jmp_r15_disp32(code: &mut Vec<u8>, disp: i32) {
 }
 
 fn emit_jcc_rel32(code: &mut Vec<u8>, opcode2: u8) -> usize {
-    code.extend_from_slice(&[0x0F, opcode2, 0, 0, 0, 0]);
-    code.len() - 4
+    code.extend_from_slice(&[0x0F, opcode2]);
+    room_for_rel32(code)
 }
 
 fn emit_lea_rcx_rip_rel(code: &mut Vec<u8>) -> usize {
-    code.extend_from_slice(&[0x48, 0x8D, 0x0D, 0, 0, 0, 0]);
-    code.len() - 4
+    code.extend_from_slice(&[0x48, 0x8D, 0x0D]);
+    room_for_rel32(code)
 }
 
-fn patch_rel32(code: &mut [u8], patch_off: usize, target_off: usize) {
-    let rel = (target_off as isize - (patch_off + 4) as isize) as i32;
-    code[patch_off..patch_off + 4].copy_from_slice(&rel.to_le_bytes());
+/// Four bytes that [`patch_rel32`] fills in once somebody knows where the jump goes. This is where they are.
+pub(crate) fn room_for_rel32(code: &mut Vec<u8>) -> usize {
+    let at = code.len();
+    code.extend_from_slice(&[0; 4]);
+    at
+}
+
+pub(crate) fn patch_rel32(code: &mut [u8], patch_off: usize, target_off: usize) {
+    // The CPU counts from the end of the instruction.
+    let next = patch_off.strict_add(4);
+    let rel = (target_off as isize).strict_sub(next as isize) as i32;
+    code[patch_off..next].copy_from_slice(&rel.to_le_bytes());
 }
