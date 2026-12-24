@@ -759,6 +759,8 @@ The sizes help us share out the work. No slice stops or closes because of one.
 | **7** | `getresuid` `getresgid` `setuid` `setgid` `setreuid` `setregid` `setresuid` `setresgid` `getgroups` `setgroups` `capget` `capset` `getpriority` `setpriority` `socket` `connect` `bind` `listen` `accept4` `getsockname` `getpeername` `getsockopt` `setsockopt` `sendto` `recvfrom` `sendmsg` `recvmsg` |
 | **later** | `shmget` `shmat` `shmdt` `shmctl` `io_uring_setup` `io_uring_enter` `inotify_init1` `inotify_add_watch` `pkey_alloc` `name_to_handle_at` `seccomp` |
 
+**`setpgid`, `getpgid`, `getpgrp`, `setsid` and `getsid` came earlier,** in slice 2, because a wait and a `kill` can mean a group (`SLICE2.md`, 2.6). #4438 still sorts by the table. The programs that use them are about job control, which is slice 5's.
+
 **The files under `/proc`, `/sys` and `/dev`.** Each comes with the first slice whose job opens it. I traced those jobs on real Linux. The pipeline of slice 3 and the `sort` of slice 4 open none of them. `find`, `tar`, `cp`, `mv` and a build open three. `apt` with `tmux` and `nginx`, in a terminal, opens most of the others, and slice 7 also brings the rest of what the census saw. It never saw `/dev/fd/<n>`, `/dev/stdin`, `/dev/stdout` and `/dev/stderr`, but bash opens them for `<(...)` and `>/dev/stderr`. They are links into `/proc/self/fd`, so they come with it. `sort_probes` sorts #4438's programs by this table, and stops at a file that isn't in it.
 
 | Slice | |

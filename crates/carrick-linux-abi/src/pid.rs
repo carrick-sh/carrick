@@ -1,5 +1,5 @@
 //! Who is who: processes, threads and groups. credentials(7).
-use crate::{Fd, FromAnyArg, FromArg, Signal, Word, call::only_here::OnlyHere};
+use crate::{Errno, Fd, FromAnyArg, FromArg, Signal, Word, call::only_here::OnlyHere};
 use carrick_wire::{low_half, record, wrong};
 
 /// The number of a process. A thread's is a [`Tid`], although Linux takes both from one row.
@@ -100,6 +100,49 @@ impl Group {
     }
     pub const fn maker(self) -> Pid {
         self.0
+    }
+}
+/// A session: some groups, and usually one terminal. It has the number of the process that made it, even when that one is
+/// gone: setsid(2).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Session(Pid);
+impl Session {
+    pub const fn made_by(process: Pid) -> Session {
+        Session(process)
+    }
+    pub const fn maker(self) -> Pid {
+        self.0
+    }
+}
+/// Whom setpgid(2) moves, and to which group.
+///
+/// Its two arguments are read together, because 0 for the group means the first one's number. So `setpgid(-1, 0)` asks for a group
+/// with a negative number, which is EINVAL, and `setpgid(-1, 1)` for a process that nobody can be, which is ESRCH. A bad group
+/// comes first (Linux 6.12, x86-64).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToGroup {
+    /// `None` is the caller.
+    pub who: Option<Tid>,
+    /// `None` is a group of its own.
+    pub group: Option<Group>,
+}
+impl ToGroup {
+    pub fn new(who: Word, group: Word) -> Result<ToGroup, Errno> {
+        let [who, group] = [who, group].map(|word| low_half(word.0).cast_signed());
+        let asked = if group == 0 && !wrong!(NobodysOwnGroup) {
+            who
+        } else {
+            group
+        };
+        match (who, asked) {
+            (_, ..0) => Err(Errno::EINVAL),
+            (..0, _) => Err(Errno::ESRCH),
+            _ => Ok(ToGroup {
+                who: Tid::new(who.cast_unsigned()),
+                group: Pid::new(group.cast_unsigned()).map(Group::made_by),
+            }),
+        }
     }
 }
 
@@ -318,7 +361,7 @@ impl FromArg for Tid {
         Tid::new(low_half(raw))
     }
 }
-/// 0 is the caller: prlimit(2), get_robust_list(2). Both answer ESRCH to a negative number.
+/// 0 is the caller: prlimit(2), get_robust_list(2), getpgid(2), getsid(2). All answer ESRCH to a negative number.
 impl OnlyHere for Option<Tid> {}
 impl FromArg for Option<Tid> {
     fn from_arg(raw: u64) -> Option<Option<Tid>> {

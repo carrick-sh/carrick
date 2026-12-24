@@ -504,19 +504,20 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::CloseRange => (first..=second).contains(&ERROR),
         // Another descriptor may be a duplicate of 2, and then both have the same flags.
         Call::Fcntl => FileCommand::from_arg(second.into()) == Some(FileCommand::SetFlags),
-        Call::Fstat | Call::Poll | Call::Ppoll | Call::Wait4 => {
+        Call::Fstat | Call::Poll | Call::Ppoll | Call::Wait4 | Call::Waitid => {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
         }
         // They change nothing that the program needs: 0 is the null device, so `read` brings no bytes.
         Call::Read | Call::Write | Call::Writev | Call::Dup => false,
         Call::Getpid | Call::Getppid | Call::Gettid | Call::SetTidAddress => false,
+        // Its own children are in its group too, and it waits for each of them by its number or for all.
+        Call::Setpgid | Call::Getpgid | Call::Getpgrp | Call::Setsid | Call::Getsid => false,
         // The child makes the rest of the calls beside its parent, and each still writes its own answers. It ends by itself, so
         // no wait is for ever. With a stack of its own it soon faults, and its parent goes on.
         Call::Clone | Call::Fork => false,
         // Nobody has written these.
-        Call::Waitid
-        | Call::SchedYield
+        Call::SchedYield
         | Call::Umask
         | Call::Pipe
         | Call::Pipe2

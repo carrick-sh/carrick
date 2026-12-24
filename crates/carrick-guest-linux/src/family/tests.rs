@@ -9,7 +9,7 @@ use carrick_ladder::{
     fake_cpu::{Fake, Refuse, Setup},
     one_each::own_errands,
 };
-use carrick_linux_abi::{ExitCode, FromArg, Group, WaitidOptions};
+use carrick_linux_abi::{ExitCode, FromArg, WaitidOptions};
 use carrick_mem::Bytes;
 use std::{iter, sync::LazyLock, vec::Vec};
 
@@ -64,16 +64,17 @@ fn end_of(pid: Pid) -> Status {
 }
 /// What `fork` asks for.
 const CHLD: Option<Signal> = Some(Signal::SIGCHLD);
-/// As `wait4` asks.
-fn wants(whom: Whom, flags: u64) -> Wants {
+/// As `wait4` asks, for somebody in the first process's group.
+fn wants(whom: Whom, flags: u64) -> Wants<Means> {
     let how = WaitOptions::from_arg(flags).expect("good flags");
+    let whom = Means::new(whom, || Group::made_by(Pid::FIRST));
     Wants { whom, how }
 }
 /// Without any flags.
-fn anybody() -> Wants {
+fn anybody() -> Wants<Means> {
     wants(Whom::Everybody, 0)
 }
-fn just(pid: Pid) -> Wants {
+fn just(pid: Pid) -> Wants<Means> {
     wants(Whom::One(pid), 0)
 }
 /// `first` waits for any child, and gets them all, in this order. Each has ended.
@@ -172,8 +173,8 @@ fn has_a_child_that_sends(
         at_its_end,
     } = child;
     parent.family.known.with(at, |known, at| {
-        (parent.children).with(at, |all, _| all.gets(place, member.pid, at_its_end));
-        known.begins(member.clone(), Some(parent.pid), None)
+        let Belongs { group, .. } = known.begins(member.clone(), Some(parent.pid), None);
+        (parent.children).with(at, |all, _| all.gets(place, member.pid, at_its_end, group))
     });
     member
 }
@@ -316,7 +317,7 @@ fn no_memory_for_a_child() {
                     assert_eq!(taken(at, first), [], "a child that never was has a number");
                 }
             }
-            assert_eq!(failed, 4, "places where a family needs memory");
+            assert_eq!(failed, 5, "places where a family needs memory");
         })
     })
 }
@@ -448,11 +449,13 @@ fn each_way_to_wait() -> impl Iterator<Item = WaitOptions> {
 #[derive(Clone, Copy, Debug)]
 struct Plain {
     pid: Pid,
+    group: Group,
     ordinary: bool,
     over: bool,
 }
-/// Families of up to six children. Some have ended, and some send no signal when they end. Every wait there is hears what wait(2)
-/// says, worked out here by looking at each child in turn. A wait that only looks takes nothing, and the others take one child.
+/// Families of up to six children. Some have ended, some send no signal when they end, and some are in a group of their own or in
+/// that of another one. Every wait there is hears what wait(2) says, worked out here by looking at each child in turn. A wait that
+/// only looks takes nothing, and the others take one child.
 #[test]
 fn what_each_wait_hears() {
     const ROUNDS: usize = if cfg!(miri) { 3 } else { 300 };
@@ -471,22 +474,43 @@ fn what_each_wait_hears() {
                     child,
                     Plain {
                         pid,
+                        group: Group::made_by(Pid::FIRST),
                         ordinary,
                         over,
                     },
                 ))
             }
+            // Somebody moves, not in the order in which they came, and keeps the place in that.
+            let mut move_one = |at: &mut At<'_, Top>, all: &mut [(_, Plain)]| {
+                let [who, group] = [(); 2].map(|_| mixed.below(all.len() as u32) as usize);
+                let to = Group::made_by(all[group].1.pid);
+                // It's there, or it's the child's own. The other cases are in `groups_and_sessions`.
+                if who == group || all.iter().any(|(_, one)| one.group == to) {
+                    let who = &mut all[who].1;
+                    let to = ToGroup {
+                        who: Tid::new(who.pid.get()),
+                        group: Some(to),
+                    };
+                    assert_eq!(first.moves(at, to), Ok(()));
+                    who.group = to.group.expect("just now")
+                }
+            };
+            for _ in 0..all.len() {
+                move_one(at, &mut all)
+            }
             let numbers = (2..9).map(|n| Whom::One(pid(n)));
-            let groups = [1, 2, 9].map(|n| Whom::Group(Group::made_by(pid(n))));
-            let whom: Vec<_> = numbers
+            let groups = [1, 2, 3, 4, 5, 9].map(|n| Whom::Group(Group::made_by(pid(n))));
+            let mut whom: Vec<_> = numbers
                 .chain(groups)
                 .chain([Whom::OwnGroup, Whom::Everybody])
                 .collect();
+            // Whoever is asked for by its number is gone before anybody asks for its group, so another one comes first each time.
+            let turn = round % whom.len();
+            whom.rotate_left(turn);
             for how in each_way_to_wait() {
                 for &whom in &whom {
                     let plain: Vec<_> = all.iter().map(|(_, plain)| *plain).collect();
-                    let wants = Wants { whom, how };
-                    let taken = hears(at, first, wants, &plain);
+                    let taken = hears(at, first, Wants { whom, how }, &plain);
                     if let Some(taken) = taken {
                         all.retain(|(child, _)| child.pid != taken);
                         first.forgets(at, taken);
@@ -496,10 +520,12 @@ fn what_each_wait_hears() {
                         child.leaves(&mut at.lend(), end_of(pid));
                         let plain = Plain {
                             pid,
+                            group: Group::made_by(Pid::FIRST),
                             ordinary: true,
                             over: true,
                         };
-                        all.push((child, plain))
+                        all.push((child, plain));
+                        move_one(at, &mut all)
                     }
                 }
             }
@@ -529,16 +555,19 @@ fn hears(at: &mut At<'_, Top>, first: &Member<Fake>, wants: Wants, all: &[Plain]
         };
         let is_it = match whom {
             Whom::One(pid) => pid == one.pid,
-            Whom::Group(group) => group.maker() == Pid::FIRST,
-            Whom::OwnGroup | Whom::Everybody => true,
+            Whom::Group(group) => group == one.group,
+            Whom::OwnGroup => one.group.maker() == Pid::FIRST,
+            Whom::Everybody => true,
         };
         sees && is_it && (how.for_ends() || !one.over)
     };
     let meant: Vec<_> = all.iter().filter(meant).collect();
     let ended = meant.iter().find(|one| one.over).map(|one| one.pid);
-    let hears =
-        |row: &mut Children<Fake>, _: &mut At<'_, _>| row.ready(&wants).then(|| row.take(&wants));
-    let got = first.children.with(at, hears);
+    let got = first.children.with(at, |row, _| {
+        let whom = Means::new(whom, || Group::made_by(Pid::FIRST));
+        let wants = Wants { whom, how };
+        row.ready(&wants).then(|| row.take(&wants))
+    });
     let what = std::format!("{wants:?} with {all:?}");
     match (ended, got) {
         (Some(one), Some(Got::Child(got, status))) => {
@@ -575,7 +604,7 @@ fn ignored_children_leave_nothing() {
             let ends = |at: &mut At<'_, Top>, child: &Member<Fake>| {
                 child.leaves(&mut at.lend(), end_of(child.pid))
             };
-            let hears = |at: &mut At<'_, Top>, who: &Member<Fake>, wants: Wants| {
+            let hears = |at: &mut At<'_, Top>, who: &Member<Fake>, wants: Wants<Means>| {
                 who.children
                     .with(at, |all, _| all.ready(&wants).then(|| all.take(&wants)))
             };
@@ -661,4 +690,193 @@ fn an_orphan_is_an_ordinary_child() {
             assert_eq!(taken(at, first), []);
         })
     })
+}
+
+/// Somebody in a plain list, which has the rules of setpgid(2) and setsid(2) as real Linux has them (6.12, x86-64). It is so short
+/// that anybody can compare the two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct One {
+    pid: u32,
+    parent: u32,
+    group: u32,
+    session: u32,
+    over: bool,
+}
+#[derive(Default)]
+struct Plainly(Vec<One>);
+impl Plainly {
+    fn get(&self, pid: u32) -> Option<&One> {
+        self.0.iter().find(|one| one.pid == pid)
+    }
+    fn setpgid(&mut self, me: u32, who: u32, group: u32) -> Result<(), Stays> {
+        let session = self.get(me).expect("whoever asks").session;
+        let its = self.get(who).filter(|its| who == me || its.parent == me);
+        let its = *its.ok_or(Stays::NotMine)?;
+        let there = |one: &One| (one.group, one.session) == (group, session);
+        let good = group == who || self.0.iter().any(there);
+        if its.session != session || its.session == who || !good {
+            return Err(Stays::NotAllowed);
+        }
+        let its = self.0.iter_mut().find(|one| one.pid == who);
+        its.expect("it was there").group = group;
+        Ok(())
+    }
+    fn setsid(&mut self, me: u32) -> Result<Session, Stays> {
+        if self.0.iter().any(|one| one.group == me) {
+            return Err(Stays::NotAllowed);
+        }
+        let mine = self.0.iter_mut().find(|one| one.pid == me);
+        let mine = mine.expect("whoever asks");
+        (mine.group, mine.session) = (me, me);
+        Ok(Session::made_by(pid(me)))
+    }
+    /// Those of processes, of groups and of sessions. Not process 1's, because nobody ever gets that again.
+    fn numbers(&self) -> Vec<Pid> {
+        let each = |one: &One| [one.pid, one.group, one.session];
+        let mut all: Vec<_> = self.0.iter().flat_map(each).collect();
+        all.sort();
+        all.dedup();
+        all.retain(|number| *number != 1);
+        all.into_iter().map(pid).collect()
+    }
+}
+/// Processes fork, end, wait for each other, and move themselves and others to any group and to sessions of their own. After each step
+/// everybody is where a plain list has them, and so is every number that nobody else may have.
+#[test]
+fn groups_and_sessions() {
+    const ROUNDS: usize = if cfg!(miri) { 2 } else { 400 };
+    const STEPS: usize = 60;
+    alone("family::tests::groups_and_sessions", || {
+        first_process_of_each(ROUNDS, |round, at, first| {
+            let mut mixed = Mixed(round as u32);
+            let mut plain = Plainly(
+                [(1, 0)]
+                    .map(|(pid, parent)| One {
+                        pid,
+                        parent,
+                        group: 1,
+                        session: 1,
+                        over: false,
+                    })
+                    .to_vec(),
+            );
+            let mut members = [first.clone()].to_vec();
+            for _ in 0..STEPS {
+                let me = members[mixed.below(members.len() as u32) as usize].clone();
+                let my = *plain.get(me.pid.get()).expect("it lives");
+                // Somebody or nobody. Low numbers are given out again and again.
+                let mut any = || 1 + mixed.below(9);
+                let (who, group) = (any(), any());
+                match mixed.below(8) {
+                    0 | 1 if plain.0.len() < 7 => {
+                        first
+                            .family
+                            .known
+                            .with(at, |known, _| known.last = Pid::FIRST);
+                        let child = has_a_child(at, &me);
+                        let taken = plain.numbers();
+                        let free = (2..).find(|n| !taken.contains(&pid(*n)));
+                        assert_eq!(
+                            Some(child.pid.get()),
+                            free,
+                            "the lowest number that is free"
+                        );
+                        let (pid, parent) = (child.pid.get(), my.pid);
+                        plain.0.push(One { pid, parent, ..my });
+                        members.push(child)
+                    }
+                    2 if my.pid != 1 => {
+                        me.leaves(&mut at.lend(), end_of(me.pid));
+                        members.retain(|one| one.pid != me.pid);
+                        for one in &mut plain.0 {
+                            one.over |= one.pid == my.pid;
+                            if one.parent == my.pid {
+                                one.parent = 1
+                            }
+                        }
+                    }
+                    3 => {
+                        let its = |one: &&One| one.parent == my.pid && one.over;
+                        if let Some(gone) = plain.0.iter().find(its).copied() {
+                            let gone = pid(gone.pid);
+                            let got = me.children.with(at, |all, _| all.take(&just(gone)));
+                            assert!(matches!(got, Got::Child(pid, _) if pid == gone));
+                            me.forgets(at, gone);
+                            plain.0.retain(|one| one.pid != gone.get())
+                        }
+                    }
+                    4 => {
+                        let says = me.begins_a_session(at);
+                        assert_eq!(says, plain.setsid(my.pid), "what setsid says to {my:?}")
+                    }
+                    _ => {
+                        let to = ToGroup {
+                            who: Tid::new(who).filter(|_| who != my.pid),
+                            group: Some(Group::made_by(pid(group))).filter(|_| group != who),
+                        };
+                        let before = plain.0.clone();
+                        let says = me.moves(at, to);
+                        let want = plain.setpgid(my.pid, who, group);
+                        assert_eq!(
+                            says, want,
+                            "what setpgid says to {my:?}: {who} to {group}, with {before:?}"
+                        )
+                    }
+                }
+                is_as_plain(at, &members, &plain);
+            }
+            for one in members.iter().skip(1) {
+                one.leaves(&mut at.lend(), end_of(one.pid))
+            }
+            // They have all been left to process 1 meanwhile.
+            while let Some(gone) = plain.0.get(1).map(|one| pid(one.pid)) {
+                let _ = first.children.with(at, |all, _| all.take(&just(gone)));
+                first.forgets(at, gone);
+                plain.0.remove(1);
+                assert_eq!(taken(at, first), plain.numbers(), "whose number is taken")
+            }
+            assert_eq!(taken(at, first), [], "whose number is taken in the end");
+        })
+    })
+}
+/// Whatever anybody can ask is answered as from the plain list.
+fn is_as_plain(at: &mut At<'_, Top>, members: &[Ref<Member<Fake>>], plain: &Plainly) {
+    let all = &plain.0;
+    let group = |number| Group::made_by(pid(number));
+    for number in 1..10 {
+        let want = plain.get(number).map(|one| Belongs {
+            group: group(one.group),
+            session: Session::made_by(pid(one.session)),
+        });
+        let got = members[0].belongs(at, Tid::new(number));
+        assert_eq!(got, want, "where {number} belongs: {all:?}");
+    }
+    let numbers = taken(at, &members[0]);
+    assert_eq!(numbers, plain.numbers(), "whose number is taken: {all:?}");
+    for me in members {
+        let mine = plain.get(me.pid.get()).expect("it lives");
+        for number in 0..10 {
+            // 0 is its own.
+            let (whom, number) = match number {
+                0 => (Whom::OwnGroup, mine.group),
+                _ => (Whom::Group(group(number)), number),
+            };
+            let mut found = Vec::new();
+            let anybody = me.means(at, whom, |_, pid, _| found.push(pid.get()));
+            let mut want: Vec<_> = all.iter().filter(|one| one.group == number).collect();
+            want.sort_by_key(|one| one.pid);
+            let numbers: Vec<_> = want.iter().map(|one| one.pid).collect();
+            assert_eq!(found, numbers, "who is in group {number}: {all:?}");
+            assert_eq!(anybody, !numbers.is_empty());
+            let how = WaitOptions::from_arg(0).expect("no flags");
+            let whom = Means::Group(group(number));
+            let has = |all: &mut Children<Fake>, _: &mut At<'_, _>| all.has(&Wants { whom, how });
+            let has = me.children.with(at, has);
+            let want = want.iter().any(|one| one.parent == mine.pid);
+            assert_eq!(
+                has, want,
+                "whether {mine:?} has a child in group {number}: {all:?}"
+            )
+        }
+    }
 }

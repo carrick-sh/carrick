@@ -1493,6 +1493,11 @@ mod on_carrick {
         Named::Getpid,
         Named::Getppid,
         Named::Gettid,
+        Named::Setpgid,
+        Named::Getpgid,
+        Named::Getpgrp,
+        Named::Setsid,
+        Named::Getsid,
         Named::SetTidAddress,
     ];
 
