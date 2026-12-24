@@ -916,3 +916,26 @@ fn a_programs_own_sendmsg_is_refused() {
         assert!(refused.noticed.contains(&sendmsg), "{refused:?}");
     }
 }
+
+/// `edges` tries four numbers that no call has, and `write`. Linux refuses the four itself, so they say nothing about the program.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn numbers_without_a_call_arent_heard() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            native::Linux,
+            programs::{Case, TargetArch},
+        };
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::new(arch).expect("a container with our programs");
+        let (_, heard) = linux
+            .run_heard(&Case::plain("edges"))
+            .expect("somebody hears it");
+        let write = match arch {
+            TargetArch::X86_64 => 1,
+            TargetArch::Aarch64 => 64,
+        };
+        assert_eq!(heard.calls, [write]);
+    }
+}

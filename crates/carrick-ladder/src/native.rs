@@ -76,7 +76,7 @@ pub struct NativeRecord {
 /// that answers ENOSYS to it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refused {
-    /// Of all that this rests on, so that nobody can put it into the record of another program: [`asks`].
+    /// Of all that this rests on, so that nobody can put it into the record of another program: `asks` makes it.
     pub by_sha256: String,
     /// Without it the program said something else than its record, as it should.
     pub noticed: Vec<u32>,
@@ -741,10 +741,15 @@ impl Linux {
             listen::IN_THE_CONTAINER
         );
         let name = container(case);
+        let most = if refused::MILLIONS.contains(&case.name) {
+            listen::A_WHILE
+        } else {
+            listen::TO_THE_END
+        };
         let (tx, rx) = mpsc::channel();
         let ends = name.clone();
         thread::spawn(move || {
-            _ = tx.send(ear.listen(listen::MOST, || {
+            _ = tx.send(ear.listen(most, || {
                 // If it has ended by itself, there is nothing to end.
                 _ = docker(Command::new("docker").args(["kill", &ends]))
             }))

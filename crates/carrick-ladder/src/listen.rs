@@ -24,8 +24,15 @@ use std::{
 
 /// Where the container has the socket. `programs/refuses.rs` knows it too.
 pub const IN_THE_CONTAINER: &str = "/listener";
-/// So long somebody listens. It is far longer than a program takes, but for those in `refused::MILLIONS`.
-pub const MOST: Duration = Duration::from_secs(40);
+/// So long somebody listens to a program that comes to an end. `pingpong` takes longest: each of its 480,000 calls wakes the listener,
+/// and on one of GitHub's machines 40 s weren't enough. Docker's own limit for a run is a little longer, so the listener says what was
+/// wrong.
+pub const TO_THE_END: Duration = Duration::from_secs(110);
+/// And so long to one of `refused::MILLIONS`. Nobody waits for its end.
+pub const A_WHILE: Duration = Duration::from_secs(40);
+
+/// More than Linux has calls. To any number from here on it says ENOSYS anyway, so nobody has to refuse it that.
+const CALLS: u32 = 1024;
 
 /// The socket of one container.
 #[derive(Debug)]
@@ -33,7 +40,7 @@ pub struct Ear {
     folder: Folder,
     socket: UnixListener,
 }
-/// The numbers of the calls that somebody made.
+/// The numbers of the calls that somebody made, of those that Linux may have.
 #[derive(Debug)]
 pub struct Heard {
     pub calls: Vec<u32>,
@@ -158,8 +165,9 @@ fn hear(filter: &OwnedFd, until: Instant) -> io::Result<Heard> {
         if !tell(filter, libc::SECCOMP_IOCTL_NOTIF_RECV, &mut heard)? {
             continue;
         }
-        if started {
-            calls.insert(heard.data.nr as u32);
+        let call = heard.data.nr as u32;
+        if started && call < CALLS {
+            calls.insert(call);
         }
         started = true;
         let mut answer = libc::seccomp_notif_resp {
