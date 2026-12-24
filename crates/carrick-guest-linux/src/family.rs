@@ -482,6 +482,7 @@ impl<S: Sys> Known<S> {
     /// the next step for that one, and the next, until it's its own turn. All of that needs the family's lock anyway, so it costs
     /// no time that anybody else could have used.
     fn leaves(&mut self, at: &mut At<'_, FamilyL>, who: &Member<S>, how: Status) -> AHold<S> {
+        who.signals.are_over(at);
         let is_its = |leaving: &Leaving<S>| ptr::eq(&raw const *leaving.who, who);
         if !self.leaving.as_ref().is_some_and(is_its) {
             let done = |gone| AHold {
@@ -791,6 +792,10 @@ impl<S: Sys> Member<S> {
             for (pid, person) in known.between(first, last) {
                 let its = person.belongs().map(|its| its.group);
                 let found = match person {
+                    Person::Lives {
+                        parent: Some(Pid::FIRST),
+                        ..
+                    } if known.leaving.is_some() && wrong!(OrphansOnTheirWayAreMissed) => continue,
                     Person::Lives { member, runs, .. } => {
                         let runs = runs.as_ref();
                         Found::Lives { member, runs }

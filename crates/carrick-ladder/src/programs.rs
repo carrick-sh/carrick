@@ -796,8 +796,8 @@ fn lacks(list: &[(&str, Lacks)], name: &str, arch: TargetArch, form: Form) -> bo
     list.iter().any(its)
 }
 const UNFINISHED: &[(&str, Lacks)] = &[
-    // They ask `prctl` that no core file be written, and go on without an answer. `prctl` comes in slice 3. Until then
-    // `tests/children.rs` compares them with Linux.
+    // They ask `prctl` that no core file be written, and go on without an answer. That call comes next, still in slice 2. Until
+    // then `tests/children.rs` compares them with Linux.
     ("signals", Lacks::Everywhere),
     // In a child they say that they have to be process 1, and end.
     ("packs", Lacks::As(Form::First)),

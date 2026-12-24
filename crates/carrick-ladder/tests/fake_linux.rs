@@ -2853,3 +2853,95 @@ fn promises_are_kept_as_a_list_says() {
         stop(host)
     })
 }
+
+/// A signal comes while a child is in the middle of its `execve`: it's held where that reads its path. The new program never runs,
+/// and the parent hears of the signal.
+fn a_signal_during_an_execve(name: &'static str, signal: u64) {
+    const THERE: u64 = SECOND + 8;
+    let mut other = Family::new();
+    let its = other.here();
+    other.comes_to(THERE);
+    other.ends();
+    let other = file(&[], &other.0, its.0);
+
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.asks([EXECVE, FAR, 0], ().into());
+    let begins = all.here();
+    all.forks(child, 2);
+    all.comes_to(SECOND);
+    all.asks([KILL, 2, signal], ().into());
+    all.waits_for_one_that(2, signal);
+    all.ends();
+    let first = file(b"/other\0", &all.0, begins.0);
+    let files = [
+        File::unnamed(&first),
+        File {
+            path: c"/other",
+            ..File::unnamed(&other)
+        },
+    ];
+    let payload = linux_files(Features::default(), &files);
+    alone(name, || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        [FIRST, SECOND, THERE]
+            .into_iter()
+            .for_each(|at| host.hold(at));
+        launch_as(&mut host, LINUX, 1, [0; 3], &payload);
+        slow.serve(&mut host, |_, _| ());
+        // Not before, because the loader comes here too.
+        host.hold(FAR);
+        let at = |host: &Host| {
+            let mut all: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+            all.sort();
+            all
+        };
+        for (goes_on, held, why) in [
+            (FIRST, &[SECOND, FAR][..], "the child is in its `execve`"),
+            (SECOND, &[FAR], "the signal has been sent"),
+            (FAR, &[], "the new program runs"),
+        ] {
+            host.let_go(goes_on);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(at(&host), held, "{why}")
+        }
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
+/// The child's own thread has to take this one: signal(7).
+#[test]
+fn sigquit_during_an_execve() {
+    a_signal_during_an_execve("sigquit_during_an_execve", SIGQUIT)
+}
+/// And this one ends it as it's sent.
+#[test]
+fn sigterm_during_an_execve() {
+    a_signal_during_an_execve("sigterm_during_an_execve", SIGTERM)
+}
+/// A child leads a group with its own child in it, and ends. The grandchild is process 1's now, and still in that group. So a signal
+/// to the group finds it, and afterwards nobody is there any more: ESRCH.
+#[test]
+fn a_group_without_its_leader() {
+    const GROUP_2: u64 = -2_i32 as u32 as u64;
+    let mut all = Family::new();
+    let grandchild = all.here();
+    all.comes_to(FIRST);
+    all.ends();
+    let child = all.here();
+    all.asks([SETPGID, 0, 0], ().into());
+    all.forks(grandchild, 3);
+    all.ends();
+    let begins = all.here();
+    all.forks(child, 2);
+    all.waits_for_a_good_one(2);
+    all.comes_to(SECOND);
+    all.asks([KILL, GROUP_2, SIGTERM], ().into());
+    all.waits_for_one_that(3, SIGTERM);
+    all.asks([KILL, GROUP_2, SIGTERM], Errno::ESRCH.into());
+    all.ends();
+    alone("a_group_without_its_leader", || {
+        in_this_order(all, begins, &[SECOND, FIRST])
+    })
+}

@@ -12,6 +12,7 @@ use carrick_ladder::{
 use carrick_linux_abi::{ExitCode, FromArg, Group, SigAction, SigActionFlag, WaitidOptions};
 use carrick_mem::Bytes;
 use carrick_sync::{Node, Observer};
+use carrick_wire::Count;
 use std::{
     iter,
     sync::{LazyLock, Mutex},
@@ -1218,4 +1219,93 @@ fn is_as_plain(at: &mut At<'_, Top>, members: &[Ref<Member<Fake>>], plain: &Plai
             )
         }
     }
+}
+
+/// A signal to a group finds everybody in it between any two holds of a parent's end, also those that are on their way to process 1.
+/// One of them moves to another group meanwhile, and from then on it's found there.
+#[test]
+fn a_signal_to_a_group_while_a_parent_leaves() {
+    alone("family::tests::a_signal_to_a_group_while_a_parent_leaves", || {
+        first_process(|at, first| {
+            let parent = has_a_child(at, first);
+            // More than go in two holds.
+            let children: Vec<_> = (0..=2 * AT_ONCE).map(|_| has_a_child(at, &parent)).collect();
+            let (moves, stay) = children.split_last().expect("there are some");
+            let known = &first.family.known;
+            let found = |at: &mut At<'_, Top>, group: Pid| {
+                let mut all = Vec::new();
+                let whom = Whom::Group(Group::made_by(group));
+                first.means(at, whom, |_, pid, _| all.push(pid));
+                all
+            };
+            let mut old: Vec<_> = stay.iter().map(|one| one.pid).collect();
+            let mut new = Vec::new();
+            for holds in 1.. {
+                let leaves = |known: &mut Known<Fake>, at: &mut At<'_, _>| {
+                    known.leaves(at, &parent, end_of(parent.pid))
+                };
+                let is_done = known.with(at, leaves).is_done;
+                let mut all = found(at, Pid::FIRST);
+                all.retain(|pid| ![Pid::FIRST, parent.pid].contains(pid));
+                if holds == 1 {
+                    old.push(moves.pid)
+                }
+                assert_eq!(all, old, "who is in the group after {holds} holds");
+                assert_eq!(found(at, moves.pid), new, "who is in the new one after {holds}");
+                if holds == 1 {
+                    let to = ToGroup { who: None, group: None };
+                    assert_eq!(moves.moves(at, to), Ok(()));
+                    new.extend(old.pop())
+                }
+                if is_done {
+                    assert!(holds > 2, "{holds} holds are too few");
+                    break;
+                }
+            }
+            for one in &children {
+                one.leaves(&mut at.lend(), end_of(one.pid))
+            }
+            let mut all = [parent.pid].to_vec();
+            all.extend(children.iter().map(|one| one.pid));
+            gets_all(at, first, &all);
+            assert_eq!(taken(at, first), [])
+        })
+    })
+}
+/// A process has a handler for SIGCHLD. That one would run when its child ends, and nobody has written it, so it's counted. If the
+/// process has ended itself, no handler of it runs any more, and nothing is counted, however long it takes to leave.
+#[test]
+fn whoever_leaves_hears_nothing() {
+    alone("family::tests::whoever_leaves_hears_nothing", || {
+        first_process(|at, first| {
+            let parent = has_a_child(at, first);
+            let handler = SigAction {
+                handler: 0x1000.into(),
+                ..SigAction::NONE
+            };
+            parent.signals.wants(at, Signal::SIGCHLD, handler);
+            let children: Vec<_> = (0..=AT_ONCE + 1).map(|_| has_a_child(at, &parent)).collect();
+            let (before, rest) = children.split_first().expect("there are some");
+            let handlers = || Fake::counts()[Count::UnknownCall as usize];
+            before.leaves(&mut at.lend(), end_of(before.pid));
+            assert_eq!(handlers(), 1, "handlers that would have run while the parent lived");
+            let leaves = |known: &mut Known<Fake>, at: &mut At<'_, _>| {
+                known.leaves(at, &parent, end_of(parent.pid)).is_done
+            };
+            assert!(!first.family.known.with(at, leaves), "one hold is enough");
+            // One that is on its way to process 1, and one that isn't yet.
+            for one in [rest.first(), rest.last()].into_iter().flatten() {
+                one.leaves(&mut at.lend(), end_of(one.pid))
+            }
+            assert_eq!(handlers(), 1, "handlers that would have run");
+            while !first.family.known.with(at, leaves) {}
+            for one in rest.iter().take(rest.len() - 1).skip(1) {
+                one.leaves(&mut at.lend(), end_of(one.pid))
+            }
+            let mut all = [parent.pid].to_vec();
+            all.extend(children.iter().map(|one| one.pid));
+            gets_all(at, first, &all);
+            assert_eq!(taken(at, first), [])
+        })
+    })
 }

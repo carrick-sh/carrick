@@ -111,15 +111,17 @@ const ON_ONE: &[&str] = &["regroup", "regroup-ignored"];
 /// then. `init` and `thousand` wait for a word from each child, `costs-pipe` waits for a byte from its child, and `pingpong`
 /// writes to its child until the pipe is full. Each has the pipe's other end itself, so it never hears that nobody else has it.
 /// `getppid` wants a word from two orphans in turn. If one is lost on its turn, the other one still has that end. `orphans` and
-/// its crowd want a word from each child too, and `regroup` waits until its child has one of its own.
+/// its crowd want a word from each child too, and `regroup` waits until its child has one of its own. In `packs` and `targets`
+/// process 1 waits until everybody is there, and the last one says so. In `sleepers` process 1 reads what two writers write, and
+/// holds the writing end itself.
 #[rustfmt::skip]
 const NEVER_END: &[&str] = &[
-    "costs-pipe", "getppid", "init", "orphans", "orphans-crowd", "pingpong", "regroup", "thousand",
+    "costs-pipe", "getppid", "init", "orphans", "orphans-crowd", "packs", "pingpong", "regroup", "regroup-ignored",
+    "sleepers", "targets", "thousand",
 ];
 /// Those that carrick can't run yet, by what they wait for. Whoever builds that takes them out.
 #[rustfmt::skip]
 const NOT_YET: &[&str] = &[
-    // The rest of the pipes.
     // Threads, and a wait with a signal to its caller.
     "clones", "waits",
     // What no program needs yet: how much CPU time a child has used, one that ends with another signal,
@@ -495,7 +497,7 @@ const fn exits(code: u32) -> End {
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in
 /// [`WITH_A_LIBRARY`] or [`OTHERS`]. For the memory calls, `strace` has refused one after another of them on real Linux, and the
 /// ends were these.
-const AFTER: [(&str, &[End]); 35] = [
+const AFTER: [(&str, &[End]); 48] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -529,14 +531,28 @@ const AFTER: [(&str, &[End]); 35] = [
     ("prlimit64", &[exits(0), exits(1)]),
     ("wait4", &[exits(0), exits(1)]),
     ("wait4-groups", &[exits(0), exits(1)]),
+    ("wait4-ignored", &[exits(0), exits(1)]),
     // It counts the children that have ended as they should.
     ("ends-exit", &[exits(0), exits(1)]),
     // Whoever has lost a child or a call here may be a child itself, and then process 1 only counts or says so.
     ("first_program", &[exits(0), exits(1)]),
     ("inherits", &[exits(0), exits(1)]),
     ("regroup", &[exits(0), exits(1)]),
+    ("regroup-ignored", &[exits(0), exits(1)]),
+    ("storm", &[exits(0), exits(1)]),
     ("storm-exit-orphan", &[exits(0), exits(1)]),
     ("subshell", &[exits(0), exits(1)]),
+    // They say how each child has ended, and go on. With an argument the last thing is always 5.
+    ("kills", &[exits(0), exits(1)]),
+    ("carries", &[exits(0), exits(1)]),
+    ("packs", &[exits(0), exits(1)]),
+    ("pipes", &[exits(0), exits(1)]),
+    ("signals", &[exits(0), exits(1)]),
+    ("sleepers", &[exits(0), exits(1)]),
+    ("strikes", &[exits(0), exits(1)]),
+    ("targets", &[exits(0), exits(1)]),
+    ("kills-sigpipe", &[exits(1), exits(5)]),
+    ("kills-abort", &[exits(1), exits(5)]),
     // It says how its child has ended, and then does the same.
     ("kills-fault", &[exits(1), faults(11)]),
     // It goes on without a number for a file. Behind its `execve` is an instruction that no CPU has: signal 4 on x86-64, and 5 on

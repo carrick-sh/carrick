@@ -28,6 +28,8 @@ struct Signals<S: Sys> {
     /// What waits for any thread of the process.
     for_process: SignalSet,
     sent_to_many: SentToMany,
+    /// The process has ended, and is leaving its family. Nothing that still comes does anything.
+    is_over: bool,
 }
 /// How many signals have come to a process that were sent to many and that it has to take. A fork compares: if one has come since
 /// it began, it was sent to a group that the child isn't in yet, and the child would never hear of it.
@@ -108,6 +110,7 @@ impl<S: Sys> Signals<S> {
             for_thread: SignalSet::EMPTY,
             for_process: SignalSet::EMPTY,
             sent_to_many: SentToMany(0),
+            is_over: false,
         })
     }
     /// What it does to this process once nothing holds it back. A handler doesn't run before slice 5. So the signal does what it
@@ -132,6 +135,9 @@ impl<S: Sys> Signals<S> {
     /// A program in the same container sends it. Whether it's held back comes before whether it does anything: an ignored one
     /// waits too, because by the time it is let through, the process may want something else.
     fn gets(&mut self, signal: Signal, to: To) -> Now {
+        if self.is_over && !wrong!(TheDeadStillHear) {
+            return Now::Nothing;
+        }
         self.takes_back(signal);
         let now = if self.held_back.has(signal) && !wrong!(IgnoredBeforeHeldBack) {
             Now::Nothing
@@ -372,6 +378,10 @@ impl<S: Sys> OfProcess<S> {
             tells();
             entered
         })
+    }
+    /// Its process has ended. A signal can still find it until it has left its family, and no handler would run for that one.
+    pub(crate) fn are_over(&self, at: &mut At<'_, FamilyL>) {
+        self.all.with(at, |all, _| all.is_over = true)
     }
     /// What would remain of a child that ended now and sent SIGCHLD.
     pub(crate) fn what_remains(&self, at: &mut At<'_, FamilyL>) -> Remains {
