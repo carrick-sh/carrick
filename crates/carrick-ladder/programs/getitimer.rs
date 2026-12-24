@@ -256,14 +256,6 @@ fn sleep_50_milliseconds() {
     let some_time = [0u64, 50_000_000];
     must(call(NANOSLEEP, [some_time.as_ptr() as u64]));
 }
-/// In nanoseconds, by CLOCK_MONOTONIC.
-fn now_by_the_clock() -> i64 {
-    const CLOCK_GETTIME: u64 = number(228, 113);
-    const CLOCK_MONOTONIC: u64 = 1;
-    let mut now = [0i64; 2];
-    must(call(CLOCK_GETTIME, [CLOCK_MONOTONIC, &raw mut now as u64]));
-    now[0] * 1_000_000_000 + now[1]
-}
 const SOON: Timer = Timer::new([0, 0], [0, 2000]);
 fn ends() {
     block_only(EVERY_ONE);
@@ -277,12 +269,12 @@ fn ends() {
         now(REAL).which(),
     );
     say_comes(b"  comes ", SIGALRM);
-    let begin = now_by_the_clock();
+    let begin = time_by(MONOTONIC);
     must(set(REAL, address(&SOON), 0));
     say_comes(b"  once more, and nobody asks before it comes ", SIGALRM);
     say(
         b"    so much time has passed ",
-        (now_by_the_clock() - begin >= 2_000_000).into(),
+        (time_by(MONOTONIC) - begin >= 2_000_000).into(),
     );
     title(b"and then every 2 milliseconds");
     Timer::new([0, 2000], [0, 2000]).set(REAL);

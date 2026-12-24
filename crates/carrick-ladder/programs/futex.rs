@@ -51,20 +51,6 @@ fn time(time: &Time) -> u64 {
     &raw const *time as u64
 }
 
-const MONOTONIC: u64 = 1;
-const REALTIME: u64 = 0;
-/// In nanoseconds.
-#[track_caller]
-fn now(clock: u64) -> i64 {
-    const CLOCK_GETTIME: u64 = if cfg!(target_arch = "x86_64") {
-        228
-    } else {
-        113
-    };
-    let mut now = AT_ONCE;
-    must(call(CLOCK_GETTIME, [clock, &raw mut now as u64]));
-    now[0] * 1_000_000_000 + now[1]
-}
 /// The other way round.
 fn moment(at: i64) -> Time {
     [at / 1_000_000_000, at % 1_000_000_000]
@@ -160,14 +146,14 @@ fn waits_alone() {
     say(b"  another number ", no_bit(4, time(&AT_ONCE)));
     say(b"  -1 second ", no_bit(5, time(&bad)));
     title(b"how long a millisecond is");
-    let begin = now(MONOTONIC);
+    let begin = time_by(MONOTONIC);
     say(
         b"  FUTEX_WAIT, from now on ",
         wait(WAIT, 5, time(&MILLISECOND)),
     );
     say(
         b"    so much has passed ",
-        (now(MONOTONIC) - begin >= 1_000_000).into(),
+        (time_by(MONOTONIC) - begin >= 1_000_000).into(),
     );
     for (words, clock, realtime) in [
         (
@@ -181,10 +167,10 @@ fn waits_alone() {
             CLOCK_REALTIME,
         ),
     ] {
-        let end = now(clock) + 1_000_000;
+        let end = time_by(clock) + 1_000_000;
         let until = moment(end);
         say(words, wait(WAIT_BITSET | realtime, 5, time(&until)));
-        say(b"    it's so late ", (now(clock) >= end).into());
+        say(b"    it's so late ", (time_by(clock) >= end).into());
     }
 }
 /// What a call says about an address, for a word that a thread itself has, and for one that others may have too.
@@ -1050,12 +1036,12 @@ fn locks_with_a_time() {
         ),
     ] {
         title(words);
-        let end = now(clock) + 1_000_000;
+        let end = time_by(clock) + 1_000_000;
         say(
             b"  until in a millisecond ",
             locks(does, time(&moment(end))),
         );
-        say(b"    it's so late ", (now(clock) >= end).into());
+        say(b"    it's so late ", (time_by(clock) >= end).into());
         say(b"  until long ago ", locks(does, time(&AT_ONCE)));
         say(b"  -1 second ", locks(does, time(&bad)));
         say(
@@ -1069,7 +1055,7 @@ fn locks_with_a_time() {
         );
     }
     // By CLOCK_REALTIME, that was long ago.
-    let far = moment(now(MONOTONIC) + 1_000_000_000_000);
+    let far = moment(time_by(MONOTONIC) + 1_000_000_000_000);
     say(
         b"FUTEX_LOCK_PI, until in 1000 seconds by CLOCK_MONOTONIC ",
         locks(LOCK_PI, time(&far)),
@@ -1380,14 +1366,14 @@ fn moves_to_a_lock() {
         (&b"  until in a millisecond "[..], MONOTONIC, 0),
         (b"    by CLOCK_REALTIME ", REALTIME, CLOCK_REALTIME),
     ] {
-        let end = now(clock) + 1_000_000;
+        let end = time_by(clock) + 1_000_000;
         let until = moment(end);
         let does = WAIT_REQUEUE_PI | PRIVATE | realtime;
         say(
             words,
             call(FUTEX, [FROM.at(), does, 0, time(&until), GOAL.at()]),
         );
-        say(b"      it's so late ", (now(clock) >= end).into());
+        say(b"      it's so late ", (time_by(clock) >= end).into());
     }
     say(b"  from there to there ", wait(0, time(&over), FROM.at()));
     say(b"  to nowhere ", wait(0, time(&over), NOWHERE));

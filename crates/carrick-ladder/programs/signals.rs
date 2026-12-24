@@ -551,6 +551,16 @@ pub fn poll(descriptor: u64) -> i64 {
     ));
     (one >> 48) as i64
 }
+pub const REALTIME: u64 = 0;
+pub const MONOTONIC: u64 = 1;
+/// What a clock shows, in nanoseconds.
+#[track_caller]
+pub fn time_by(clock: u64) -> i64 {
+    const CLOCK_GETTIME: u64 = number(228, 113);
+    let mut now = [0i64; 2];
+    must(call(CLOCK_GETTIME, [clock, &raw mut now as u64]));
+    now[0] * 1_000_000_000 + now[1]
+}
 pub const SIGNALFD4: u64 = number(289, 74);
 pub const O_NONBLOCK: u64 = 0x800;
 pub const O_CLOEXEC: u64 = 0x8_0000;

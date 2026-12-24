@@ -93,6 +93,7 @@ fn count<const N: usize>(all: [u64; N]) -> u64 {
     all.into_iter().max().map_or(0, |last| last + 1)
 }
 const AT_FDCWD: u64 = -100i64 as u64;
+const F_SETFL: u64 = 4;
 
 fn what_is_ready(which: Which, path: &CStr) {
     let (reader, writer) = Pipe::ends();
@@ -115,11 +116,16 @@ fn what_is_ready(which: Which, path: &CStr) {
     say(b"    the writing end ", set.has(into));
     must(reader.read_to(&mut 0));
     title(b"a pipe that is full can't be written");
-    const F_SETFL: u64 = 4;
     must(call(FCNTL, [into, F_SETFL, O_NONBLOCK]));
     let page = [0u8; PAGE];
     while call(WRITE, [into, page.as_ptr() as u64, PAGE as u64]) > 0 {}
     which.say(b"  ", last, [both; 3]);
+    title(b"somebody has read all of it");
+    must(call(FCNTL, [out, F_SETFL, O_NONBLOCK]));
+    let mut page = [0u8; PAGE];
+    while call(READ, [out, page.as_mut_ptr() as u64, PAGE as u64]) > 0 {}
+    which.say(b"  ", last, [both; 3]);
+    while call(WRITE, [into, page.as_ptr() as u64, PAGE as u64]) > 0 {}
     title(b"one end is closed");
     writer.close();
     let one = Set::of([out]);
@@ -279,13 +285,20 @@ fn times(which: Which) {
     title(b"nothing comes");
     let mut time = [0, second / 50];
     let mut set = Set::of([one]);
+    // The page says that O_NONBLOCK makes no difference.
+    must(call(FCNTL, [one, F_SETFL, O_NONBLOCK]));
+    let begin = time_by(MONOTONIC);
+    let answer = which.raw(
+        last,
+        [set.0.as_mut_ptr() as u64, 0, 0],
+        time.as_mut_ptr() as u64,
+    );
+    let end = time_by(MONOTONIC);
+    must(call(FCNTL, [one, F_SETFL, 0]));
+    say(b"  20 milliseconds ", answer);
     say(
-        b"  20 milliseconds ",
-        which.raw(
-            last,
-            [set.0.as_mut_ptr() as u64, 0, 0],
-            time.as_mut_ptr() as u64,
-        ),
+        b"    so much time has passed ",
+        (end - begin >= 20_000_000).into(),
     );
     say(
         b"    so much is left ",
@@ -333,24 +346,57 @@ fn times(which: Which) {
     say(b"  it's in the set ", set.has(one));
     ended(child, 0);
     must(reader.read_to(&mut 0));
+    title(b"a pipe is full, and a child reads all of it");
+    let into = writer.descriptor();
+    for end in [one, into] {
+        must(call(FCNTL, [end, F_SETFL, O_NONBLOCK]));
+    }
+    let mut page = [0u8; PAGE];
+    while call(WRITE, [into, page.as_ptr() as u64, PAGE as u64]) > 0 {}
+    let child = fork();
+    if child == 0 {
+        while call(READ, [one, page.as_mut_ptr() as u64, PAGE as u64]) > 0 {}
+        exit(0)
+    }
+    let mut set = Set::of([into]);
+    say(
+        b"  for ever ",
+        which.raw(into + 1, [0, set.0.as_mut_ptr() as u64, 0], 0),
+    );
+    ended(child, 0);
     title(b"a handler hears a signal again and again");
     block_only(NONE_AT_ALL);
     const SA_RESTART: u64 = 0x1000_0000;
     for (words, flags) in [
-        (&b"  for ever "[..], 0),
-        (b"  with SA_RESTART ", SA_RESTART),
+        (&b"  without SA_RESTART"[..], 0),
+        (b"  with SA_RESTART", SA_RESTART),
     ] {
         Action {
             handler: nothing as *const () as u64,
             ..Action::heard(flags)
         }
         .set(SIGUSR1);
-        let mut set = Set::of([one]);
-        let caller = Caller::new(SIGUSR1);
-        let answer = which.raw(last, [set.0.as_mut_ptr() as u64, 0, 0], 0);
-        caller.enough();
-        say(words, answer);
-        say(b"    its set is as before ", (set == Set::of([one])).into());
+        title(words);
+        let mut some_time = [1000, 0];
+        for (more, time) in [
+            (&b"    no time "[..], 0),
+            (b"    1,000 seconds ", some_time.as_mut_ptr() as u64),
+        ] {
+            let mut set = Set::of([one]);
+            let caller = Caller::new(SIGUSR1);
+            let answer = which.raw(last, [set.0.as_mut_ptr() as u64, 0, 0], time);
+            caller.enough();
+            say(more, answer);
+            say(
+                b"      its set is as before ",
+                (set == Set::of([one])).into(),
+            );
+        }
+        let left = some_time[0] * second + some_time[1];
+        say(
+            b"      nearly all is left, and not all ",
+            (900 * second..1000 * second).contains(&left).into(),
+        );
     }
 }
 

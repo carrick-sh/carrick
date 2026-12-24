@@ -318,7 +318,14 @@ fn one_in_another() {
 fn what_one_hears() {
     let epoll = Epoll::new();
     epoll.say(b"its list is empty ", 8, AT_ONCE);
-    epoll.say(b"  for 20 milliseconds ", 8, 20);
+    let begin = time_by(MONOTONIC);
+    let answer = epoll.wait_raw([OLD_EVENT; 2].as_mut_ptr() as u64, 2, 20);
+    let end = time_by(MONOTONIC);
+    say(b"  for 20 milliseconds ", answer);
+    say(
+        b"    so much time has passed ",
+        (end - begin >= 20_000_000).into(),
+    );
     let (reader, writer) = Pipe::ends();
     let one = reader.descriptor();
     epoll.add(one, EPOLLIN | EPOLLOUT, u64::MAX - 1);
@@ -348,6 +355,24 @@ fn what_one_hears() {
     );
     must(epoll.control(MOD, one, EPOLLIN, 7));
     epoll.say(b"  now somebody does, and gets other data ", 8, AT_ONCE);
+    title(b"the writing end of a pipe that is full");
+    must(epoll.control(MOD, writer.descriptor(), EPOLLOUT, 5));
+    epoll.say(b"  before that ", 8, AT_ONCE);
+    must(call(FCNTL, [writer.descriptor(), F_SETFL, O_NONBLOCK]));
+    let numbers = [7u64; 512];
+    let mut much = 0;
+    loop {
+        let more = call(WRITE, [writer.descriptor(), numbers.as_ptr() as u64, 4096]);
+        if more <= 0 {
+            break;
+        }
+        much += more as u64 / 8;
+    }
+    epoll.say(b"  now ", 8, AT_ONCE);
+    for _ in 0..much {
+        read(&reader);
+    }
+    epoll.say(b"  somebody has read nearly all ", 8, AT_ONCE);
     title(b"the other end is closed");
     epoll.remove(writer.descriptor());
     writer.close();
@@ -513,6 +538,7 @@ fn mistakes() {
         epoll.say(b"  it's still there ", 8, AT_ONCE);
     }
 }
+const F_SETFL: u64 = 4;
 /// It sleeps until somebody does something.
 fn sleeps() {
     let epoll = Epoll::new();
@@ -598,18 +624,27 @@ fn signals() {
     say_heard(b"  nobody blocks it any more: heard ");
     const SA_RESTART: u64 = 0x1000_0000;
     for (words, flags) in [
-        (&b"SIGUSR1 comes again and again "[..], 0),
-        (b"with SA_RESTART ", SA_RESTART),
+        (&b"SIGUSR1 comes again and again"[..], 0),
+        (b"with SA_RESTART", SA_RESTART),
     ] {
         Action {
             handler: nothing as *const () as u64,
             ..Action::heard(flags)
         }
         .set(SIGUSR1);
-        let caller = Caller::new(SIGUSR1);
-        let answer = wait(FOR_EVER, 0, SET_LEN);
-        caller.enough();
-        say(words, answer);
+        title(words);
+        // The page knows only -1. Linux takes each negative number for that.
+        for (more, time) in [
+            (&b"  -1 "[..], FOR_EVER),
+            (b"  -2 ", -2i64 as u64),
+            (b"  -2^31 ", i32::MIN as u64),
+            (b"  1,000 seconds ", 1_000_000),
+        ] {
+            let caller = Caller::new(SIGUSR1);
+            let answer = wait(time, 0, SET_LEN);
+            caller.enough();
+            say(more, answer);
+        }
     }
 }
 

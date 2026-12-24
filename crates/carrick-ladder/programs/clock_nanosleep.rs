@@ -23,13 +23,6 @@ const CLOCK_NANOSLEEP: u64 = if cfg!(target_arch = "x86_64") {
 } else {
     115
 };
-const CLOCK_GETTIME: u64 = if cfg!(target_arch = "x86_64") {
-    228
-} else {
-    113
-};
-const REALTIME: u64 = 0;
-const MONOTONIC: u64 = 1;
 const PROCESS: u64 = 2;
 const THREAD: u64 = 3;
 const BOOTTIME: u64 = 7;
@@ -62,13 +55,6 @@ fn sleep(clock: u64, flags: u64, time: &Time, left: u64) -> i64 {
         [clock, flags, &raw const *time as u64, left],
     )
 }
-/// In nanoseconds.
-#[track_caller]
-fn now(clock: u64) -> i64 {
-    let mut now = UNKNOWN;
-    must(call(CLOCK_GETTIME, [clock, &raw mut now as u64]));
-    now[0] * SECOND + now[1]
-}
 fn time(nanoseconds: i64) -> Time {
     [nanoseconds / SECOND, nanoseconds % SECOND]
 }
@@ -76,7 +62,7 @@ fn time(nanoseconds: i64) -> Time {
 fn each_clock() {
     title(b"2 milliseconds");
     for (words, clock) in EACH {
-        let begin = now(clock);
+        let begin = time_by(clock);
         let mut left = UNKNOWN;
         say(
             words,
@@ -84,24 +70,24 @@ fn each_clock() {
         );
         say(
             b"    so much has passed ",
-            (now(clock) - begin >= 2 * MILLISECOND).into(),
+            (time_by(clock) - begin >= 2 * MILLISECOND).into(),
         );
         say(b"    it says what is left ", (left != UNKNOWN).into());
     }
     title(b"TIMER_ABSTIME, in 2 milliseconds");
     for (words, clock) in EACH {
-        let end = now(clock) + 2 * MILLISECOND;
+        let end = time_by(clock) + 2 * MILLISECOND;
         let mut left = UNKNOWN;
         say(
             words,
             sleep(clock, ABSOLUTE, &time(end), &raw mut left as u64),
         );
-        say(b"    it's so late ", (now(clock) >= end).into());
+        say(b"    it's so late ", (time_by(clock) >= end).into());
         say(b"    it says what is left ", (left != UNKNOWN).into());
     }
     title(b"TIMER_ABSTIME, and it's over");
     for (words, clock) in EACH {
-        say(words, sleep(clock, ABSOLUTE, &time(now(clock) - 1), 0));
+        say(words, sleep(clock, ABSOLUTE, &time(time_by(clock) - 1), 0));
         say(
             b"    the beginning of this clock ",
             sleep(clock, ABSOLUTE, &[0, 0], 0),
@@ -168,12 +154,12 @@ fn flags() {
     title(b"each other flag, for a time that is over by the clock, and not from now on");
     // Whoever takes it for a time from now on sleeps for a millisecond, and says so.
     for bit in 1..33 {
-        let begin = now(MONOTONIC);
+        let begin = time_by(MONOTONIC);
         say(b"  bit ", bit);
         say(b"    ", sleep(MONOTONIC, 1 << bit, &time(MILLISECOND), 0));
         say(
             b"    it's from now on ",
-            (now(MONOTONIC) - begin >= MILLISECOND).into(),
+            (time_by(MONOTONIC) - begin >= MILLISECOND).into(),
         );
     }
     say(
@@ -216,15 +202,15 @@ fn mistakes() {
 
 /// This thread sleeps for 5 milliseconds of this clock, and then until it's so late by it.
 fn sleeps_by(clock: u64) {
-    let begin = now(clock);
+    let begin = time_by(clock);
     say(b"  ", sleep(clock, 0, &time(5 * MILLISECOND), 0));
     say(
         b"    so much has passed ",
-        (now(clock) - begin >= 5 * MILLISECOND).into(),
+        (time_by(clock) - begin >= 5 * MILLISECOND).into(),
     );
-    let end = now(clock) + 5 * MILLISECOND;
+    let end = time_by(clock) + 5 * MILLISECOND;
     say(b"  TIMER_ABSTIME ", sleep(clock, ABSOLUTE, &time(end), 0));
-    say(b"    it's so late ", (now(clock) >= end).into());
+    say(b"    it's so late ", (time_by(clock) >= end).into());
 }
 /// One thread sleeps, and another one works. Then it's a child that works.
 fn threads() {
@@ -308,7 +294,7 @@ fn signals() {
             say(b"    both times have one place ", answer);
             say(b"      nearly all of it is left ", whole(both));
             let mut left = UNKNOWN;
-            let end = time(now(clock) + 1000 * SECOND);
+            let end = time(time_by(clock) + 1000 * SECOND);
             say(
                 b"    TIMER_ABSTIME ",
                 disturbed(ABSOLUTE, end, &raw mut left as u64),
@@ -319,10 +305,10 @@ fn signals() {
     title(b"signals that nobody has a handler for");
     Action::plain(DEFAULT).set(SIGURG);
     let caller = Caller::new(SIGURG);
-    let begin = now(MONOTONIC);
+    let begin = time_by(MONOTONIC);
     let mut left = UNKNOWN;
     let answer = sleep(MONOTONIC, 0, &time(20 * MILLISECOND), &raw mut left as u64);
-    let end = now(MONOTONIC);
+    let end = time_by(MONOTONIC);
     caller.enough();
     say(b"  SIGURG, 20 milliseconds ", answer);
     say(
@@ -340,11 +326,11 @@ fn stopped() {
     let child = fork();
     if child == 0 {
         let writer = pipe.writer();
-        let begin = now(MONOTONIC);
+        let begin = time_by(MONOTONIC);
         writer.give(1);
         // Linux tells what is left at each stop too, so that is luck, and nobody asks for it.
         let answer = sleep(MONOTONIC, 0, &time(50 * MILLISECOND), 0);
-        let end = now(MONOTONIC);
+        let end = time_by(MONOTONIC);
         say(b"  50 milliseconds ", answer);
         say(
             b"    so much has passed ",
