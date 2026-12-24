@@ -1,0 +1,32 @@
+{
+  "program": "rewrite",
+  "arch": "aarch64",
+  "program_sha256": "e7d80afb6aabe2309f56c35834f31345714e966835c1f755bdc628840878c65d",
+  "args": [
+    "6"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 510,
+  "stdout_sha256": "37fd5d82bd87df62f8153e74de61037dbe1eabf7dae41eacf7e03056e154391f",
+  "stdout": "child: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
