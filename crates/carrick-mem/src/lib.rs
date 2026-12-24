@@ -46,4 +46,7 @@ pub trait Sys: Platform {
     fn is_about(_: Doing) {}
     /// For the same tests: this has happened to the running thread.
     fn notes(_: Noted) {}
+    /// Called for each entry of a [`Map`] that somebody looks at. Only a test's machine counts them, to see how long a lock
+    /// is held.
+    fn step() {}
 }
