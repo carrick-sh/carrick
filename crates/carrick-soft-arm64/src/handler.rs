@@ -16,7 +16,7 @@ use crate::mmu::{self, AccessClass, Stage1Error, Stage1MemoryType};
 use crate::stage1_walk::Aarch64Fault;
 use crate::state::{
     CpuState, DC_ZVA_BYTES, ExceptionLevel, InterruptMasks, ProgramCounter, RegisterValue,
-    StackSelect, SystemAccessException, SystemValue, VirtualAddress,
+    StackSelect, SystemAccessException, SystemValue, VirtualAddress, is_physical_count,
 };
 use crate::translate::GuestInstruction;
 use crate::{
@@ -33,6 +33,7 @@ use carrick_wire::Gpa;
 /// as aborts through `mmu`; this is the provider's boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryFault {
+    pub access: LeafAccess,
     pub address: VirtualAddress,
 }
 
@@ -567,14 +568,7 @@ fn read_system_register(
     }
     // D13.8 CNTPCT_EL0 and CNTKCTL_EL1. Without an EL2 counter offset,
     // physical and virtual views read the same provider-owned count.
-    if (
-        register.op0,
-        register.op1,
-        register.crn,
-        register.crm,
-        register.op2,
-    ) == (3, 3, 14, 0, 1)
-    {
+    if is_physical_count(register) {
         if cpu.pstate.el == ExceptionLevel::El0 && cpu.el1.cntkctl.0 & 1 == 0 {
             return Err(SystemAccessException::sys64(register, rt, true));
         }
@@ -632,6 +626,12 @@ pub fn execute(
             execute_crc32(cpu, crc);
             next(cpu);
             Outcome::Continue
+        }
+        // A kernel that needs a register which we don't have.
+        Instruction::SystemAccess(a)
+            if cpu.pstate.el == ExceptionLevel::El1 && !cpu.can(a.encoding, a.direction, a.rt) =>
+        {
+            Outcome::Event(Event::Unsupported)
         }
         Instruction::SystemAccess(a) => match a.direction {
             SystemDirection::Read => match read_system_register(cpu, a.encoding, a.rt) {

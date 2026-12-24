@@ -6,7 +6,7 @@ use std::{
     io,
     os::fd::AsRawFd,
     ptr::{NonNull, null_mut},
-    sync::Mutex,
+    sync::RwLock,
 };
 
 /// Hosts can back this much with one large page, if it is aligned.
@@ -255,7 +255,7 @@ impl Drop for ImageFile {
 pub struct Images {
     base: Gpa,
     room: u64,
-    mapped: Mutex<Vec<ImageFile>>,
+    mapped: RwLock<Vec<ImageFile>>,
 }
 impl Images {
     /// They never get more room than this.
@@ -279,7 +279,7 @@ impl Images {
         Ok(Images {
             base: Gpa(base),
             room,
-            mapped: Mutex::default(),
+            mapped: RwLock::default(),
         })
     }
     pub fn base(&self) -> Gpa {
@@ -295,7 +295,7 @@ impl Images {
         image: ImageFile,
         map: impl FnOnce(Gpa, &ImageFile, usize) -> io::Result<()>,
     ) -> Result<Gpa, MapError> {
-        let mut mapped = (self.mapped.lock()).expect("a hypervisor call doesn't panic");
+        let mut mapped = (self.mapped.write()).expect("a hypervisor call doesn't panic");
         let mut lens = mapped.iter().map(|image| image.len as u64);
         let used = lens.try_fold(0u64, |sum, len| sum.checked_add(len));
         let used = used.ok_or(MapError::NoRoom)?;
@@ -307,5 +307,29 @@ impl Images {
         map(at, &image, mapped.len()).map_err(MapError::Host)?;
         mapped.push(image);
         Ok(at)
+    }
+    /// For a soft CPU, which has nobody else to look into the images for it. `None` unless all of it is in one image.
+    pub fn bytes(&self, at: Gpa, len: u64) -> Option<&[u8]> {
+        let mapped = (self.mapped.read()).expect("a hypervisor call doesn't panic");
+        let mut skip = at.0.checked_sub(self.base.0)?;
+        for image in mapped.iter() {
+            let size = image.len as u64;
+            if skip < size {
+                let len = usize::try_from(len).ok()?;
+                let skip = usize::try_from(skip).ok()?;
+                let left = image.len.checked_sub(skip)?;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "a file's mapping is bytes, and nothing else says how many"
+                )]
+                // SAFETY: inside the image. It stays mapped as long as `self`, and nobody writes it: this process can't,
+                // and nobody else may (see `ImageFile`).
+                return (len <= left).then(|| unsafe {
+                    std::slice::from_raw_parts(image.host.add(skip).as_ptr(), len)
+                });
+            }
+            skip = skip.checked_sub(size)?;
+        }
+        None
     }
 }

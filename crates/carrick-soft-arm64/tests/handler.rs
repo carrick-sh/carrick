@@ -64,6 +64,7 @@ impl Flat {
     fn unmapped(address: VirtualAddress, len: usize) -> Result<(), MemoryFault> {
         match (address.0..address.0 + len as u64).find(|a| !Self::mapped(*a)) {
             Some(a) => Err(MemoryFault {
+                access: carrick_soft::LeafAccess::Read,
                 address: VirtualAddress(a),
             }),
             None => Ok(()),
@@ -594,6 +595,7 @@ fn unmapped_access_stops_with_no_state_change() {
     assert_eq!(
         r.run(0xf8410c01), // ldr x1, [x0, #16]!
         Outcome::Event(Event::MemoryFault(MemoryFault {
+            access: carrick_soft::LeafAccess::Read,
             address: VirtualAddress(0x9000_0010)
         }))
     );

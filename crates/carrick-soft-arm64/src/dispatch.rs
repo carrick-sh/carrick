@@ -1248,6 +1248,10 @@ pub fn run<'ram, X: ExecuteBlock>(
         if control.take(RunControl::RESCHEDULE) {
             break Stop::Reschedule;
         }
+        // The timer may have come due since the guest last looked at the clock.
+        if !cpu.pstate.daif.irq_masked() && cpu.virtual_timer_deadline().is_some() {
+            cpu.sample_counter();
+        }
         // D1.13.4: an unmasked IRQ is taken at the next instruction
         // boundary, from the provider's line or the GIC CPU interface.
         if !cpu.pstate.daif.irq_masked() && (control.take(RunControl::IRQ) || cpu.irq_pending()) {
@@ -1910,6 +1914,7 @@ mod tests {
         fn read(&mut self, a: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
             for (i, b) in bytes.iter_mut().enumerate() {
                 *b = *self.0.get(&(a.0 + i as u64)).ok_or(MemoryFault {
+                    access: LeafAccess::Read,
                     address: VirtualAddress(a.0 + i as u64),
                 })?;
             }

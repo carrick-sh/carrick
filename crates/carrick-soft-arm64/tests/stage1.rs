@@ -56,6 +56,7 @@ impl Physical {
             .get_mut(&(a & !(PAGE - 1)))
             .map(|p| &mut p.0[(a % PAGE) as usize])
             .ok_or(MemoryFault {
+                access: carrick_soft::LeafAccess::Read,
                 address: VirtualAddress(a),
             })
     }
