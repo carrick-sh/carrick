@@ -79,6 +79,22 @@ carrick_wire::mistakes! {
         "carrick-soft-arm64 translate::inline_pair_tests::a_pair_that_is_swapped_keeps_its_registers" says "it lost a register of a pair"];
     /// A `CASP` that finds its page missing goes the slow way, which gives back every page that translated code has.
     PairsGetNoPage => ["carrick-soft-arm64 a_swapped_pair_stays_in_translated_code" says "it left translated code"] only_on "aarch64-linux";
+    /// The engine takes a step of AES or SHA for no instruction at all, though a program is told that the CPU has them.
+    CiphersAreUnknown => [
+        "carrick-soft-arm64 a_step_of_a_cipher_is_copied" says "aese v1.16b, v2.16b",
+        "carrick-ladder arm64_cpu::what_a_program_is_told_of_works" says "how: Faulted, code: 4"] only_on "aarch64-linux";
+    /// A page counts as lent, though translated code won't find it. So the instruction never comes to its end.
+    LentInVain => [
+        "carrick-soft-arm64 an_exclusive_that_is_left_over_stops_no_atomic" says "a load and CASP: it never finished",
+        "carrick-soft-arm64 atomics_finish_without_the_mmu" says "it never finished"] only_on "aarch64-linux";
+    /// After a store-exclusive without its load, translated code gets no page to write at all.
+    StrayStoresTakeThePages => [
+        "carrick-soft-arm64 an_exclusive_that_is_left_over_stops_no_atomic" says "a stray store and CASP: it left translated code"]
+        only_on "aarch64-linux";
+    /// A load-exclusive that nobody stores behind stays open when its window is over.
+    LoadsStayOpen => [
+        "carrick-soft-arm64 an_exclusive_that_is_left_over_stops_no_atomic" says "a load and CASP: it left translated code"]
+        only_on "aarch64-linux";
     /// The kernel doesn't hear which ID register a program wanted to read.
     NobodyAsksTheKernel => [
         "carrick-soft-arm64 a_program_that_reads_an_id_register_asks_the_kernel" says "mrs x3, ID_AA64ISAR0_EL1"];

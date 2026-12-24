@@ -52,6 +52,7 @@ use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 /// let _ = BlockMemory {
 ///     read_tlb: None,
 ///     write_tlb: None,
+///     window_tlb: None,
 ///     code: None,
 /// };
 /// ```
@@ -59,6 +60,7 @@ use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 pub struct BlockMemory<'a> {
     read_tlb: Option<ReadTlbView<'a>>,
     write_tlb: Option<WriteTlbView<'a>>,
+    window_tlb: Option<WriteTlbView<'a>>,
     code: Option<CodeSeen<'a>>,
 }
 /// How often code had changed before the CPU looked for a block, and where it can see whether that is still so.
@@ -74,6 +76,7 @@ impl<'a> BlockMemory<'a> {
         Self {
             read_tlb: None,
             write_tlb: None,
+            window_tlb: None,
             code: None,
         }
     }
@@ -81,11 +84,13 @@ impl<'a> BlockMemory<'a> {
     pub(crate) const fn new(
         read_tlb: Option<ReadTlbView<'a>>,
         write_tlb: Option<WriteTlbView<'a>>,
+        window_tlb: Option<WriteTlbView<'a>>,
         code: Option<CodeSeen<'a>>,
     ) -> Self {
         Self {
             read_tlb,
             write_tlb,
+            window_tlb,
             code,
         }
     }
@@ -104,6 +109,12 @@ impl<'a> BlockMemory<'a> {
     #[must_use]
     pub const fn write_tlb(&self) -> Option<WriteTlbView<'a>> {
         self.write_tlb
+    }
+
+    /// The same, for a copied exclusive window.
+    #[must_use]
+    pub const fn window_tlb(&self) -> Option<WriteTlbView<'a>> {
+        self.window_tlb
     }
 }
 
@@ -1081,13 +1092,49 @@ impl MeasuredMemory<'_, '_, '_> {
         }
         let (slot, idx) = self.sync_inline_regime(cpu);
         let bank = &self.inline_banks[slot][idx];
+        // The note of an open load has to hear of each store.
+        let writes = (allow_write && !monitor.is_open()).then(|| bank.write.view());
+        let window = writes.filter(|_| !monitor.whole_window);
         BlockMemory::new(
             Some(bank.read.view()),
-            (allow_write && !monitor.is_open() && !monitor.whole_window).then(|| bank.write.view()),
+            if wrong!(StrayStoresTakeThePages) {
+                window
+            } else {
+                writes
+            },
+            window,
             code_seen
                 .zip(self.inner.code_epoch_place())
                 .map(|(count, place)| CodeSeen { place, count }),
         )
+    }
+
+    /// Lends translated code the page at `va` for writing. Does its next run find it there? If not, the instruction that
+    /// wants it has to go to the handler, or it would come back here for ever.
+    fn lend(
+        &mut self,
+        cpu: &CpuState,
+        allow_write: bool,
+        monitor: &ExclusiveMonitor,
+        va: GuestVa,
+        for_window: bool,
+    ) -> bool {
+        let (write, ordinary) = (LeafAccess::Write, AccessClass::Ordinary);
+        let found = self.translate_stage1_with_type(cpu, va, write, ordinary);
+        if wrong!(LentInVain) {
+            return found.is_ok();
+        }
+        let lent = self.inline_ram(cpu, allow_write, monitor, None);
+        let lent = if for_window {
+            lent.window_tlb()
+        } else {
+            lent.write_tlb()
+        };
+        found.is_ok()
+            && lent.is_some_and(|lent| {
+                let entry = lent.entry(carrick_soft::SoftTlb::index_for(va));
+                entry.is_valid() && entry.va_page() == va.raw() & !(CODE_PAGE_BYTES - 1)
+            })
     }
 
     fn translate_stage1_with_leaf_and_type(
@@ -1295,8 +1342,8 @@ pub fn run<'ram, X: ExecuteBlock>(
     let chaining = retain_blocks && retain_stage1 && executor.chain_blocks();
     let inline_memory = retain_stage1 && executor.inline_memory();
     let native_atomics = inline_memory && !wrong!(ExclusivesCompareValues);
-    // The window whose write translation the last exit filled: a second
-    // miss there means the page can't be lent, and takes the handler.
+    // The page that the last exit lent, and to which instruction. If that comes back all the same, the page isn't what
+    // is wrong, and it takes the handler.
     let mut filled: Option<(ProgramCounter, u64)> = None;
     let mut blocks = 0;
     let mut work = RunWork::default();
@@ -1710,9 +1757,7 @@ pub fn run<'ram, X: ExecuteBlock>(
                 let wants_its_page = match i.instruction() {
                     _ if !native_atomics => None,
                     // The store-exclusive of its window writes there.
-                    crate::Instruction::AtomicTransfer(t)
-                        if opens_window && !monitor.whole_window =>
-                    {
+                    crate::Instruction::AtomicTransfer(t) if opens_window => {
                         monitor.clear();
                         Some(t.base)
                     }
@@ -1725,14 +1770,13 @@ pub fn run<'ram, X: ExecuteBlock>(
                     let va = handler::operand(cpu, base);
                     let site = (i.pc(), va & !(CODE_PAGE_BYTES - 1));
                     if filled != Some(site)
-                        && memory
-                            .translate_stage1_with_type(
-                                cpu,
-                                GuestVa::new(va),
-                                LeafAccess::Write,
-                                AccessClass::Ordinary,
-                            )
-                            .is_ok()
+                        && memory.lend(
+                            cpu,
+                            resident.is_some(),
+                            monitor,
+                            GuestVa::new(va),
+                            opens_window,
+                        )
                     {
                         filled = Some(site);
                         cpu.pc = i.pc();
@@ -2614,7 +2658,13 @@ mod tests {
         // Closed monitor + code-tracked block: both planes lent.
         let bm = mm.inline_ram(&cpu, true, &monitor, None);
         assert!(bm.read_tlb().is_some());
-        assert!(bm.write_tlb().is_some());
+        assert!(bm.write_tlb().is_some() && bm.window_tlb().is_some());
+        // Only a copied window hears that it has to run in Rust.
+        monitor.whole_window = true;
+        let stray = mm.inline_ram(&cpu, true, &monitor, None);
+        assert!(stray.write_tlb().is_some() && stray.window_tlb().is_none());
+        monitor.whole_window = false;
+        let bm = mm.inline_ram(&cpu, true, &monitor, None);
         assert!(
             bm.write_tlb()
                 .unwrap()

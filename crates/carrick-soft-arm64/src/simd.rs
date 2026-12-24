@@ -12,7 +12,8 @@ pub(crate) fn decode(word: u32) -> Option<SimdCompute> {
     if scalar_fp(word) {
         return Some(SimdCompute::FloatingPoint);
     }
-    (vector_simd(word) || cipher(word)).then_some(SimdCompute::AdvancedSimd)
+    (vector_simd(word) || cipher(word) && !carrick_wire::wrong!(CiphersAreUnknown))
+        .then_some(SimdCompute::AdvancedSimd)
 }
 
 /// One step of AES, SHA-1 or SHA-256. PMULL of 64 bits is with the other products.

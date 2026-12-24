@@ -167,6 +167,54 @@ add_casp:
         mov     x15, x13
         again   1b
 
+// Exclusives that nobody finishes, in front of the adds: a store with no load before it, the same and then a way out of
+// it, and a load with no store behind it.
+        .globl  stray_then_casp
+stray_then_casp:
+        stxr    w9, x10, [x0]
+        b       add_casp
+        .globl  stray_then_cas
+stray_then_cas:
+        stxr    w9, x10, [x0]
+        b       add_cas
+        .globl  stray_and_back
+stray_and_back:
+        stxr    w9, x10, [x0]
+        clrex
+        adr     x9, add_casp
+        msr     elr_el1, x9
+        mov     x9, #0x3c5
+        msr     spsr_el1, x9
+        eret
+        .globl  open_then_casp
+open_then_casp:
+        ldxr    x9, [x0]
+        b       add_casp
+
+// As `add_casp`, but a load-exclusive of something else is open each time. So the engine runs it in Rust.
+        .globl  add_casp_slowly
+add_casp_slowly:
+        add     x22, x0, #64
+        ldp     x14, x15, [x0]
+1:      mov     x10, x14
+        mov     x11, x15
+        add     x12, x14, #1
+        add     x13, x15, #1
+        ldxr    x9, [x22]
+        casp    x10, x11, x12, x13, [x0]
+        clrex
+        cmp     x10, x14
+        ccmp    x11, x15, #0, eq
+        mov     x14, x10
+        mov     x15, x11
+        b.ne    1b
+        cmp     x10, x11
+        cinc    x21, x21, ne
+        met_if_changed x10, x12
+        mov     x14, x12
+        mov     x15, x13
+        again   1b
+
 // Adds until the other CPU says at 128 that it's through.
         .globl  add_until
 add_until:

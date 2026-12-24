@@ -757,7 +757,10 @@ pub mod frame {
     pub const CODE_SEEN: u32 = 0x208;
     /// How many `ISB`s have run since the CPU last gave its core away.
     pub const SPINS: u32 = 0x210;
-    /// One more than are used, because the vectors behind them need a multiple of 16 bytes.
+    /// The pages that a copied exclusive window may write. They are those of `INLINE_WRITE_TLB`, or 0 if the next window has
+    /// to run in Rust.
+    pub const WINDOW_TLB: u32 = 0x218;
+    /// The vectors behind them need a multiple of 16 bytes.
     pub const SLOTS: usize = 68;
 
     /// How many places a table of links has, as a power of two. Each block has the number in its code, so a CPU never
@@ -1958,7 +1961,7 @@ impl Emitter {
         let tlb = if wrong!(WindowsNeedOnlyRead) {
             frame::INLINE_READ_TLB
         } else {
-            frame::INLINE_WRITE_TLB
+            frame::WINDOW_TLB
         };
         w.push(encode::ldr(entry, SP, tlb));
         let no_tlb = w.len();

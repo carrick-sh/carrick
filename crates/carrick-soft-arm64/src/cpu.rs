@@ -12,7 +12,8 @@ use carrick_wire::wrong;
 use std::sync::{Arc, Mutex};
 
 /// So many blocks may a CPU keep the others stopped after a load-exclusive. The architecture promises nothing to a
-/// guest that does more between the two halves. Then the others run again, and the store-exclusive fails.
+/// guest that does more between the two halves. Then the others run again, the load is forgotten, and the store-exclusive
+/// fails.
 pub const WINDOW_BLOCKS: u64 = 64;
 
 /// See the top of this file.
@@ -100,6 +101,9 @@ impl Cpu {
                 *blocks = blocks.saturating_sub(report.blocks);
                 if *blocks == 0 || (report.blocks != 0 && !monitor.is_open()) {
                     *window = None;
+                    if !wrong!(LoadsStayOpen) {
+                        monitor.clear();
+                    }
                     memory.let_others_go();
                 }
             }
@@ -123,6 +127,7 @@ impl Cpu {
         };
         // Whoever called may take its time.
         *window = None;
+        monitor.clear();
         memory.let_others_go();
         (ran, stop)
     }

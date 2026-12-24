@@ -500,7 +500,8 @@ struct ExclusiveReservation {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ExclusiveMonitor {
     reservation: Option<ExclusiveReservation>,
-    /// The next load-exclusive takes the handler.
+    /// The next window that translated code would copy runs in Rust, from its load-exclusive on. Nothing else changes for
+    /// the guest, so it does no harm if there is no such window.
     pub(crate) whole_window: bool,
 }
 

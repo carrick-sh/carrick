@@ -13,7 +13,9 @@ fn answered() -> BTreeSet<u32> {
         .collect()
 }
 const ID_AA64PFR0_EL1: u32 = 0xc020;
+const ID_AA64DFR0_EL1: u32 = 0xc028;
 const ID_AA64ISAR0_EL1: u32 = 0xc030;
+const ID_AA64MMFR0_EL1: u32 = 0xc038;
 /// Bits of `AT_HWCAP`, and which four bits of which register say the same, from which value on. In the first two, all ones
 /// say that it isn't there.
 const SAME: [(u32, u32, u32, u64); 8] = [
@@ -54,10 +56,10 @@ fn a_program_hears_of_one_cpu() {
         (0xc005, 0x8000_0000),
         // Floating point and vectors are 0 here, and that says that they are there.
         (ID_AA64PFR0_EL1, 0x11),
-        (0xc028, 6),
+        (ID_AA64DFR0_EL1, 6),
         // LSE, CRC32, SHA-256, SHA-1, and AES with PMULL.
         (ID_AA64ISAR0_EL1, 0x21_1120),
-        (0xc038, 0x111_ff00_0000),
+        (ID_AA64MMFR0_EL1, 0x111_ff00_0000),
     ];
     assert_eq!(says, want);
     let CpuCan { first, second } = arm64_can();
@@ -131,5 +133,15 @@ mod linux {
         let known = SAME.iter().fold(CPUID, |bits, (bit, ..)| bits | 1 << bit);
         let same = in_the_vector(|register| read(register).expect("Linux answers"));
         assert_eq!(vector & known, same, "Linux's vector and its registers");
+        // What isn't in the vector: programs and the kernel are 64-bit, the debugger's registers, and the sizes of pages.
+        for (register, bits) in [
+            (ID_AA64PFR0_EL1, 0xff),
+            (ID_AA64DFR0_EL1, u64::MAX),
+            (ID_AA64MMFR0_EL1, u64::MAX),
+        ] {
+            let [ours, theirs] = [arm64_id(IdRegister(register)), read(register)];
+            let [ours, theirs] = [ours, theirs].map(|value| value.map(|value| value & bits));
+            assert_eq!(ours, theirs, "{register:#x} here and on Linux");
+        }
     }
 }

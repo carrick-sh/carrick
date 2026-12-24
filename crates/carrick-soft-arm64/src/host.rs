@@ -317,6 +317,9 @@ impl HostBlockRunner {
         slots[frame::INLINE_WRITE_TLB as usize / 8] = memory
             .write_tlb()
             .map_or(0, |plane| plane.entries_ptr() as u64);
+        slots[frame::WINDOW_TLB as usize / 8] = memory
+            .window_tlb()
+            .map_or(0, |plane| plane.entries_ptr() as u64);
         let seen = memory.code();
         slots[frame::CODE_EPOCH as usize / 8] =
             seen.map_or(0, |seen| core::ptr::from_ref(seen.place) as u64);
@@ -347,6 +350,7 @@ impl HostBlockRunner {
         self.region[top].slots[frame::CODE_EPOCH as usize / 8] = 0;
         self.region[top].slots[frame::INLINE_READ_TLB as usize / 8] = 0;
         self.region[top].slots[frame::INLINE_WRITE_TLB as usize / 8] = 0;
+        self.region[top].slots[frame::WINDOW_TLB as usize / 8] = 0;
         self.region[top].store_to_for(cpu, code.simd);
         let slots = &mut self.region[top].slots;
         if budget.is_some() {
