@@ -1,7 +1,7 @@
 {
   "program": "reads_input",
   "arch": "x86_64",
-  "program_sha256": "b2323b7cba97c26dbd35eb9f3963478a8331a3a3aaef9964cc8b396e7ca9c8cd",
+  "program_sha256": "eddd60c1eaf1e280e8a2049f965514f6438176e4b5f6db5addb2627f51f66c10",
   "input": {
     "Counted": 200000
   },
