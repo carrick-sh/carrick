@@ -51,7 +51,7 @@ pub const NOT_YET: [(TestFile, &str); 7] = [
     ),
     (
         ladder("kernel_family"),
-        "`a_container_ends_as_a_process_forks` has to kill a fork in its commit 16 times. It kills within 0.2 ms, and a fork takes longer than that to get there, so they hardly ever meet",
+        "`a_container_ends_as_a_process_forks` waits until a fork has committed 16 times between two portions of its container's end. The end takes 0.2 ms, and a fork takes longer to get that far, so they hardly ever meet",
     ),
     (
         ladder("kernel_programs"),
@@ -69,4 +69,43 @@ pub const NOT_YET: [(TestFile, &str); 7] = [
         ladder("space"),
         "`a_space_gives_back_every_frame` and `more_than_64_pages_go_in_turns` flush all the time",
     ),
+];
+
+/// These start no machine, on no CPU, or are only for x86-64 or for real Linux. Each file is on this list or on one of the two
+/// above.
+pub const NO_MACHINE: [TestFile; 25] = [
+    TestFile {
+        package: "carrick-bare",
+        name: "host",
+    },
+    TestFile {
+        package: "carrick-bare",
+        name: "kvm",
+    },
+    TestFile {
+        package: "carrick-bare",
+        name: "meeting",
+    },
+    ladder("bare"),
+    ladder("container"),
+    ladder("fake_cpu"),
+    ladder("fake_kernel"),
+    ladder("fake_linux"),
+    ladder("fake_memory"),
+    ladder("fake_programs"),
+    ladder("fake_threads"),
+    ladder("features"),
+    ladder("fits"),
+    ladder("habits"),
+    ladder("interface"),
+    ladder("jobs"),
+    ladder("last_count"),
+    ladder("layers"),
+    ladder("limits"),
+    ladder("long_calls"),
+    ladder("native"),
+    ladder("plant"),
+    ladder("soft_arm64"),
+    ladder("soft_x86"),
+    ladder("streams"),
 ];
