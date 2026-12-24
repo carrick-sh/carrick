@@ -14,6 +14,9 @@ carrick_wire::mistakes! {
             says "a thread could run, and nobody has queued it"];
     /// The CPU that a process has left still has its space.
     CpuKeepsADeadSpace => ["carrick-ladder a_process_ends_in_order" says "left: 12394"];
+    /// A process has another space, and the CPU that runs it still has the old one.
+    OldSpaceStaysActive => ["carrick-ladder a_program_becomes_another"
+        says "a CPU runs a program, and has another space than the program's"];
     /// A new program can read what the last one on its CPU has computed.
     NewProgramSeesOldVectors => ["carrick-ladder a_program_keeps_its_registers"
         says "left: End { how: Exited, code: 3 }"];

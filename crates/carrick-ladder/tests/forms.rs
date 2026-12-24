@@ -1,5 +1,5 @@
-//! Every case of slice 2 on carrick, in every form that a program can have: as process 1, and as a child of it. A case that is
-//! new on the list is here by itself.
+//! Every case of slice 2 on carrick, in every form that a program can have: as process 1, as a child of it, and as a
+//! child that has become the program. A case that is new on the list is here by itself.
 //!
 //! Some of them still ask for something that nobody has written. Those can't do what they do on Linux, so nobody compares them.
 //! Once somebody writes what they lack, they are compared too. `UNFINISHED` in `src/programs.rs` names them.
@@ -48,9 +48,11 @@ enum Did {
 fn all_did(form: Form) -> &'static [(&'static str, Did)] {
     static AS_PROCESS_1: OnceLock<Vec<(&str, Did)>> = OnceLock::new();
     static AS_A_CHILD: OnceLock<Vec<(&str, Did)>> = OnceLock::new();
+    static AFTER_AN_EXEC: OnceLock<Vec<(&str, Did)>> = OnceLock::new();
     let did = match form {
         Form::First => &AS_PROCESS_1,
         Form::Child => &AS_A_CHILD,
+        Form::Execed => &AFTER_AN_EXEC,
     };
     did.get_or_init(|| {
         let (tell, all) = channel();
@@ -138,13 +140,17 @@ mod every_form_of_every_program {
     fn as_a_child() {
         all_as_on_linux(Form::Child)
     }
+    #[test]
+    fn after_an_exec() {
+        all_as_on_linux(Form::Execed)
+    }
 }
-/// The list of those that lack something is exactly right, in both forms. A program that had all that it asks for still has it, and
+/// The list of those that lack something is exactly right, in every form. A program that had all that it asks for still has it, and
 /// one that has it now leaves the list, or nobody would notice if it lost it again.
 #[test]
 fn no_unwritten_case() {
     let listed: BTreeSet<_> = unfinished(host()).collect();
-    for form in [Form::First, Form::Child] {
+    for form in Form::ALL {
         let those = |which: fn(&Did) -> bool| -> BTreeSet<_> {
             let all = all_did(form).iter().filter(|(_, did)| which(did));
             all.map(|(name, _)| *name).collect()

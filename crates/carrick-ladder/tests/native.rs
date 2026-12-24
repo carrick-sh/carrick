@@ -234,16 +234,16 @@ fn a_child_does_what_process_1_does() {
     {
         use carrick_ladder::{
             native::{Linux, record_of},
-            programs::{Case, TargetArch, otherwise_in_a_child, slice_2},
+            programs::{Case, Form, TargetArch, otherwise_in_a_child, slice_2},
         };
 
         let arch = TargetArch::host().expect("supported Linux architecture");
         let linux = Linux::with_children(arch).expect("a container with our programs");
-        let cases: Vec<_> = slice_2(arch).map(|case| case.in_a_child()).collect();
+        let cases: Vec<_> = slice_2(arch).map(|case| case.as_a(Form::Child)).collect();
         agrees(&linux, &cases);
         let mut own = 0;
         for plain in slice_2(arch) {
-            let child = plain.in_a_child().recorded_as();
+            let child = plain.as_a(Form::Child).recorded_as();
             if child == *plain {
                 continue;
             }
@@ -264,6 +264,23 @@ fn a_child_does_what_process_1_does() {
             otherwise_in_a_child(arch).count(),
             "one of them isn't for a case of slice 2"
         );
+    }
+}
+/// Once more, and now the child has become the program. It says what a child says that was the program from its start.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn an_exec_makes_no_difference() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            native::Linux,
+            programs::{Form, TargetArch, slice_2},
+        };
+
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::new(arch).expect("a container with our programs");
+        let cases: Vec<_> = slice_2(arch).map(|case| case.as_a(Form::Execed)).collect();
+        agrees(&linux, &cases)
     }
 }
 /// Runs them all, and compares each with its record.
@@ -655,11 +672,11 @@ fn a_record_of_another_case_is_refused() {
                 ..first
             },
             Case {
-                brings: None,
+                brings: &[],
                 ..second
             },
             Case {
-                brings: Some("hello"),
+                brings: &["hello"],
                 ..second
             },
         ] {

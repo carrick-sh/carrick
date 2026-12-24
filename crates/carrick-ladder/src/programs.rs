@@ -41,6 +41,7 @@ pub const WRITTEN: &[Call] = &[
     Call::Prlimit64,
     Call::Umask,
     Call::Uname,
+    Call::Execve,
     Call::Clone,
     Call::Fork,
     Call::Wait4,
@@ -226,6 +227,8 @@ const IN_A_CHILD: Spec = Spec {
     name: "in_a_child",
     kind: ProgramKind::Front,
 };
+/// Starts another one as its child: for [`Form::Execed`].
+const RUNS_IT: Spec = linux("runs_it");
 /// Ends with 0. It is `/bin/true` for the programs that are only recorded.
 pub const NOTHING: Spec = linux("nothing");
 
@@ -234,6 +237,10 @@ pub const CHILDREN: &[Spec] = &[
     linux("first_child"),
     linux("first_program"),
     linux("second_program"),
+    linux("becomes"),
+    linux("execs"),
+    linux("fresh"),
+    linux("often"),
     linux("kills"),
     linux("init"),
     linux("exitfork"),
@@ -326,6 +333,7 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
         &TIMES,
         &NOTHING,
         &IN_A_CHILD,
+        &RUNS_IT,
     ];
     let linux = LINUX.iter().chain(CHILDREN).chain(STD);
     linux.chain(TOY).chain(others)
@@ -338,6 +346,11 @@ pub enum Form {
     First,
     /// Process 1 has forked, its child is the program, and process 1 ends as that did. [`forms`] has the file for it.
     Child,
+    /// The same, but process 1 is another program, `runs_it`, and its child has become this one. So a shell starts it.
+    Execed,
+}
+impl Form {
+    pub const ALL: [Form; 3] = [Form::First, Form::Child, Form::Execed];
 }
 
 /// One way to run a Linux program. Of each there is a record from real Linux.
@@ -353,8 +366,8 @@ pub struct Case {
     pub args: &'static [&'static str],
     /// Its whole environment, each as `NAME=VALUE`.
     pub env: &'static [&'static str],
-    /// Another program that it runs, so that one has to be there too.
-    pub brings: Option<&'static str>,
+    /// What it runs, or tries to: other programs, and [plain](PLAIN) files. So those have to be there too.
+    pub brings: &'static [&'static str],
     pub form: Form,
 }
 impl Case {
@@ -365,41 +378,81 @@ impl Case {
             program,
             args: &[],
             env: &[],
-            brings: None,
+            brings: &[],
             form: Form::First,
         }
     }
-    /// The same in a child of process 1.
-    pub const fn in_a_child(self) -> Case {
-        Case {
-            form: Form::Child,
-            ..self
-        }
+    /// The same in another form.
+    pub const fn as_a(self, form: Form) -> Case {
+        Case { form, ..self }
     }
-    /// The case whose record says what this one does. In a child that is the same as in process 1, but for a few.
+    /// The case whose record says what this one does. In a child that is the same as in process 1, but for a few. Whether the
+    /// child has become the program makes no difference.
     pub fn recorded_as(&self) -> Case {
-        let how = |case: &Case| (case.program, case.args, case.env, case.form);
-        let own = OTHERWISE_IN_A_CHILD
-            .iter()
-            .find(|own| how(own) == how(self));
-        own.copied().unwrap_or(Case {
-            form: Form::First,
-            ..*self
-        })
+        let how = |case: &Case| (case.program, case.args, case.env);
+        let mut own = OTHERWISE_IN_A_CHILD.iter();
+        let own = own.find(|own| self.form != Form::First && how(own) == how(self));
+        own.copied().unwrap_or(self.as_a(Form::First))
     }
-    /// The file that runs.
+    /// The file of the program that process 1 begins as.
     pub fn file(&self, arch: TargetArch) -> io::Result<Vec<u8>> {
-        let program = committed_bytes(self.spec(), arch)?;
         match self.form {
-            Form::First => Ok(program),
+            Form::First => committed_bytes(self.spec(), arch),
             Form::Child => {
+                let program = committed_bytes(self.spec(), arch)?;
                 let front = committed_bytes(&IN_A_CHILD, arch)?;
                 Ok(forms::in_a_child(&program, &front, arch))
             }
+            Form::Execed => committed_bytes(&RUNS_IT, arch),
         }
+    }
+    /// That one's arguments. The first is its path.
+    pub fn started(&self) -> Vec<String> {
+        let runs_it = match self.form {
+            Form::First | Form::Child => None,
+            Form::Execed => Some(RUNS_IT.name),
+        };
+        let paths = runs_it.into_iter().chain([self.program]);
+        let args = self.args.iter().map(|&arg| arg.to_owned());
+        paths.map(|name| format!("/{name}")).chain(args).collect()
+    }
+    /// What else has to be there.
+    pub fn beside_it(&self) -> impl Iterator<Item = &'static str> {
+        let becomes = (self.form == Form::Execed).then_some(self.program);
+        self.brings.iter().copied().chain(becomes)
     }
     pub fn spec(&self) -> &'static Spec {
         named(self.program)
+    }
+}
+/// A file that isn't one of the programs, for what `execve` refuses. On real Linux it lies beside them.
+#[derive(Clone, Copy, Debug)]
+pub struct Plain {
+    pub name: &'static str,
+    /// May anybody run it?
+    pub runs: bool,
+    pub bytes: &'static [u8],
+}
+pub const PLAIN: &[Plain] = &[
+    Plain {
+        name: "no_program",
+        runs: true,
+        bytes: b"neither a program nor a script\n",
+    },
+    // It is no program either. So whoever says EACCES hasn't looked into it.
+    Plain {
+        name: "not_executable",
+        runs: false,
+        bytes: b"nobody may run this\n",
+    },
+];
+/// What a case [`brings`](Case::brings) by this name: may it be run, and its bytes.
+///
+/// Bare: a whole file.
+pub fn brought(name: &str, arch: TargetArch) -> io::Result<(bool, Vec<u8>)> {
+    match PLAIN.iter().find(|plain| plain.name == name) {
+        Some(plain) => Ok((plain.runs, plain.bytes.to_vec())),
+        None => Ok((true, committed_bytes(named(name), arch)?)),
     }
 }
 /// The committed program with this name.
@@ -422,8 +475,25 @@ const SLICE_2: &[Case] = &[
         ..Case::plain("first_child")
     },
     Case {
-        brings: Some("second_program"),
+        brings: &["second_program"],
         ..Case::plain("first_program")
+    },
+    Case {
+        brings: &["second_program"],
+        ..Case::plain("becomes")
+    },
+    Case {
+        brings: &["no_program", "not_executable"],
+        ..Case::plain("execs")
+    },
+    Case {
+        brings: &["fresh"],
+        ..Case::plain("fresh")
+    },
+    Case {
+        args: &["2000"],
+        brings: &["often"],
+        ..Case::plain("often")
     },
     Case::plain("kills"),
     Case {
@@ -594,41 +664,41 @@ pub fn otherwise_in_a_child(arch: TargetArch) -> impl Iterator<Item = &'static C
 const OTHERWISE_IN_A_CHILD: &[Case] = &[
     Case {
         name: "kills-in-a-child",
-        ..Case::plain("kills").in_a_child()
+        ..Case::plain("kills").as_a(Form::Child)
     },
     Case {
         name: "kills-sigpipe-in-a-child",
         args: &["sigpipe"],
-        ..Case::plain("kills").in_a_child()
+        ..Case::plain("kills").as_a(Form::Child)
     },
     Case {
         name: "kills-abort-in-a-child",
         args: &["abort"],
-        ..Case::plain("kills").in_a_child()
+        ..Case::plain("kills").as_a(Form::Child)
     },
     Case {
         name: "subshell-in-a-child",
-        ..Case::plain("subshell").in_a_child()
+        ..Case::plain("subshell").as_a(Form::Child)
     },
     Case {
         name: "inherits-in-a-child",
-        ..Case::plain("inherits").in_a_child()
+        ..Case::plain("inherits").as_a(Form::Child)
     },
     Case {
         name: "storm-in-a-child",
-        ..Case::plain("storm").in_a_child()
+        ..Case::plain("storm").as_a(Form::Child)
     },
     Case {
         name: "clones-in-a-child",
-        ..Case::plain("clones").in_a_child()
+        ..Case::plain("clones").as_a(Form::Child)
     },
     Case {
         name: "mailboxregs-in-a-child",
-        ..Case::plain("mailboxregs").in_a_child()
+        ..Case::plain("mailboxregs").as_a(Form::Child)
     },
     Case {
         name: "pidnsroot-in-a-child",
-        ..Case::plain("pidnsroot").in_a_child()
+        ..Case::plain("pidnsroot").as_a(Form::Child)
     },
 ];
 

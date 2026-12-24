@@ -10,9 +10,9 @@ use carrick_sync::{
     Top, Until,
 };
 use carrick_wire::{End, How, StartError, check, must, stop, wrong};
-
 #[cfg(carrick_planted)]
 use core::hint::spin_loop;
+use core::{convert::Infallible, mem::ManuallyDrop};
 
 pub struct Process<S: Sys> {
     pub(crate) members: Gate<Members<S>, MembersL, S>,
@@ -95,8 +95,7 @@ impl<S: Sys> Process<S> {
     }
     /// Nobody has ended it.
     pub(crate) fn is_open(&self, at: &mut At<'_, ContainerL>) -> bool {
-        self.members
-            .with(at, |members, _| members.phase == Phase::Open)
+        self.members.with(at, |members, _| members.goes_on())
     }
     /// Its first thread says how the load went, and hears whether the program may run. If somebody has ended
     /// the process meanwhile, that is why it never does, whatever the load has made of it.
@@ -137,7 +136,12 @@ impl<S: Sys> Process<S> {
     }
     pub(crate) fn current_space(&self, at: &mut At<'_, Top>) -> Ref<Space<S>> {
         let space = self.space.with(at, |space, _| space.0.clone());
-        must(space, "a process whose thread runs has a space")
+        must(space, HAS_A_SPACE)
+    }
+    /// Its old one.
+    fn changes_space(&self, at: &mut At<'_, Top>, new: Ref<Space<S>>) -> Ref<Space<S>> {
+        let old = self.space.with(at, |space, _| space.0.replace(new));
+        must(old, HAS_A_SPACE)
     }
     /// For the idle check: its container doesn't know it, though its thread hasn't left.
     pub(crate) fn is_lost(&self, at: &mut At<'_, Drain>) -> Option<ThreadId> {
@@ -213,6 +217,7 @@ impl<S: Sys> Process<S> {
     }
 }
 const ANOTHER: &str = "a wait for a process got what it hadn't asked for";
+const HAS_A_SPACE: &str = "a process whose thread runs has a space";
 
 /// `exec`. All of it is the running thread's, so it can't be done to another process. Another's [`Sole`] would build,
 /// because it says whose it is only by its number. So both that take one [`check`] that it's this thread's.
@@ -221,17 +226,52 @@ impl<S: Sys> Cx<'_, S> {
     /// Ends every other thread of the process, and returns once they have gone. It only fails if the process is
     /// ending.
     pub fn narrow(&mut self) -> Result<Sole, Killed> {
-        todo!("slice 2, F5")
+        let me = self.thread().id();
+        let members = &self.process().members;
+        let until = Until::default();
+        let Ok::<_, Infallible>(got) = members.wait_unless(
+            &mut self.at,
+            &self.me,
+            Want::Sole(me),
+            until,
+            |members, _| {
+                members.narrow(me);
+                Ok(())
+            },
+        );
+        match got {
+            Ok(Got::Sole(sole)) => Ok(sole),
+            Err(Ended::Killed(why)) => Err(why),
+            Ok(Got::Loaded(_) | Got::Closed(_)) => stop(ANOTHER),
+            Err(Ended::Attention(_) | Ended::TimedOut) => {
+                stop("a wait ended for a reason that it hadn't named")
+            }
+        }
     }
     /// The process's space, this CPU's, and this thread's own change together: the one in [`space`](Cx::space), and
     /// the one that the scheduler reads. No drain point and no sleep comes between, so nothing sees one without
     /// the others.
     pub fn commit_space(&mut self, sole: &Sole, new: Ref<Space<S>>) -> OldSpace<S> {
-        todo!("slice 2, F5")
+        self.is_ours(sole);
+        let old = self.process().changes_space(&mut self.at, new);
+        self.enter_new_space();
+        OldSpace {
+            space: Some(old),
+            loan: None,
+        }
     }
     /// The process may have more threads again. A kill that has come since [`narrow`](Cx::narrow) stays.
     pub fn reopen(&mut self, sole: Sole) {
-        todo!("slice 2, F5")
+        self.is_ours(&sole);
+        let members = &self.process().members;
+        members.with(&mut self.at, |members, _| members.reopen(sole.spend()))
+    }
+    fn is_ours(&self, sole: &Sole) {
+        let ours = sole.thread == self.thread().id();
+        check(
+            ours || wrong!(AnyonesSoleWillDo),
+            "LEAVE: this `Sole` is another thread's",
+        )
     }
 }
 /// How a process ended that never became its program. Whoever wants to know why asks [`Process::loaded`].
@@ -327,11 +367,18 @@ pub(crate) struct Members<S: Sys> {
     thread: Option<Ref<Thread<S>>>,
 }
 impl<S: Sys> Members<S> {
-    /// The only way out of [`Phase::Open`], for a kill as for a program's own exit. The first one wins, and
+    /// Nobody has ended the process.
+    fn goes_on(&self) -> bool {
+        match self.phase {
+            Phase::Open | Phase::Narrowing(_) => true,
+            Phase::Ending(_) | Phase::Closed(_) => false,
+        }
+    }
+    /// The only way to an end, for a kill as for a program's own exit. The first one wins, and
     /// tells the thread, which leaves before it would go on with its program. If there is none yet, it hears of it
     /// [as it comes](Process::gets).
     fn end(&mut self, at: &mut At<'_, MembersL>, end: End) {
-        let first = self.phase == Phase::Open;
+        let first = self.goes_on() && !(wrong!(AnExecCantBeKilled) && self.phase != Phase::Open);
         if first || wrong!(TheSecondEndWins) && !matches!(self.phase, Phase::Closed(_)) {
             self.phase = Phase::Ending(end)
         }
@@ -349,6 +396,17 @@ impl<S: Sys> Members<S> {
             Phase::Open | Phase::Narrowing(_) | Phase::Closed(_) => {
                 stop("LEAVE: the last thread left a process that hadn't ended")
             }
+        }
+    }
+    /// `me` is to be the only one. If the process is ending, that stays, and `me` hears of it as it waits.
+    fn narrow(&mut self, me: ThreadId) {
+        if self.phase == Phase::Open {
+            self.phase = Phase::Narrowing(me)
+        }
+    }
+    fn reopen(&mut self, me: ThreadId) {
+        if self.phase == Phase::Narrowing(me) || wrong!(ReopenForgetsAKill) {
+            self.phase = Phase::Open
         }
     }
     #[must_use = "dropped once the lock is open"]
@@ -375,7 +433,8 @@ impl<S: Sys> State for Members<S> {
     fn ready(&self, want: &Want) -> bool {
         match want {
             Want::Loaded => self.load.is_some(),
-            Want::Sole(_) => todo!("slice 2, F5"),
+            // Slice 4: and the others have left. Until then there are none.
+            Want::Sole(me) => self.phase == Phase::Narrowing(*me),
             Want::Closed => matches!(self.phase, Phase::Closed(_)),
         }
     }
@@ -383,8 +442,11 @@ impl<S: Sys> State for Members<S> {
         match (want, self.load, self.phase) {
             (Want::Loaded, Some(how), _) => Got::Loaded(how),
             (Want::Closed, _, Phase::Closed(end)) => Got::Closed(end),
-            (Want::Sole(_), ..) => todo!("slice 2, F5"),
-            (Want::Loaded | Want::Closed, ..) => stop("`ready` said so"),
+            (Want::Sole(me), _, Phase::Narrowing(_)) => Got::Sole(Sole {
+                thread: *me,
+                spent: false,
+            }),
+            (Want::Loaded | Want::Sole(_) | Want::Closed, ..) => stop("`ready` said so"),
         }
     }
 }
@@ -395,21 +457,52 @@ impl<S: Sys> carrick_sync::Law for CurrentSpace<S> {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 
-/// Proof that its thread, the one with this number, is the only one left in its process. Spend it with [`Cx::reopen`].
-#[must_use]
-pub struct Sole(ThreadId);
+/// Proof that its thread, the one with this number, is the only one left in its process. Without
+/// [`reopen`](Cx::reopen) the process could never have another one.
+#[must_use = "a dropped `Sole` stops a test build: call `reopen`"]
+pub struct Sole {
+    thread: ThreadId,
+    spent: bool,
+}
+impl Sole {
+    fn spend(mut self) -> ThreadId {
+        self.spent = true;
+        self.thread
+    }
+}
+impl Drop for Sole {
+    fn drop(&mut self) {
+        if cfg!(debug_assertions) && !wrong!(NobodyMissesAReopen) {
+            check(self.spent, "LEAVE: nobody reopened a process")
+        }
+    }
+}
 
 /// What `exec` or an exit has let go of. A vfork parent may be waiting for it.
 #[must_use = "a dropped `OldSpace` stops a test build: call `release`"]
 pub struct OldSpace<S: Sys> {
-    space: Ref<Space<S>>,
+    /// Until it's released.
+    space: Option<Ref<Space<S>>>,
     loan: Option<Loan<S>>,
 }
 impl<S: Sys> OldSpace<S> {
-    /// The last thread out calls it at a drain point.
-    pub fn release<H: Level>(self, at: &mut At<'_, H>) {
-        if let Some(loan) = self.loan {
+    /// The last thread out calls it at a drain point. The space goes with the last CPU that still has it.
+    pub fn release<H: Level>(mut self, at: &mut At<'_, H>) {
+        let space = self.space.take();
+        if wrong!(AnOldSpaceIsKept) {
+            let _for_ever = ManuallyDrop::new(space);
+        } else {
+            drop(space)
+        }
+        if let Some(loan) = self.loan.take() {
             loan.release(at)
+        }
+    }
+}
+impl<S: Sys> Drop for OldSpace<S> {
+    fn drop(&mut self) {
+        if cfg!(debug_assertions) && !wrong!(NobodyMissesARelease) {
+            check(self.space.is_none(), "LEAVE: nobody released an old space")
         }
     }
 }

@@ -506,6 +506,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         }
         // They change nothing that the program needs: 0 is the null device, so `read` brings no bytes.
         Call::Read | Call::Readv | Call::Write | Call::Writev | Call::Dup => false,
+        // It came without a path, so it can't become anything.
+        Call::Execve => false,
         Call::Getpid | Call::Getppid | Call::Gettid | Call::SetTidAddress => false,
         // The child makes the rest of the calls beside its parent, and each still writes its own answers. It ends by itself, so
         // no wait is for ever. With a stack of its own it soon faults, and its parent goes on.

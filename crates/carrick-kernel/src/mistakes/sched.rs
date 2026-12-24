@@ -3,6 +3,11 @@ carrick_wire::mistakes! {
     /// A thread is ready and a CPU sleeps, and nobody tells it.
     QueueDoesntWake => ["carrick-ladder two_threads_pass_a_token"
         says "one waits, and no CPU takes the other"] only_waits 1;
+    /// A thread of the kernel's own needs no user addresses. So its CPU gives back the space that it has, and goes on
+    /// using it.
+    TheKernelsOwnThreadGivesItBack => [
+        "carrick-ladder an_old_space_waits_for_the_other_cpu" says "a space goes while CPU",
+        "carrick-ladder an_old_space_waits_for_every_cpu" says "the old space went, and a CPU has it"];
     /// A CPU finds nothing to run and goes to sleep, though a thread has come meanwhile.
     SleepsBesideAThread => ["carrick-kernel sched::tests::no_cpu_sleeps_beside_a_thread"
         says "a CPU sleeps beside a thread"];

@@ -66,7 +66,9 @@ pub fn launch<S: Sys>(kernel: &'static Kernel<S>, program: Program<S>) -> Ref<Pr
     assert!(twice.is_ok(), "there is one launch in each order");
     let what = Launch {
         personality: KIN,
-        payload: Bytes::new(at, &[]).expect("there is memory"),
+        payload: Bytes::new(at, &[])
+            .and_then(|payload| payload.share(at))
+            .expect("there is memory"),
         stdio: [None, None, None],
     };
     kernel.launch(at, what).expect("nobody stops it")
