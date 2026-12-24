@@ -116,7 +116,8 @@ carrick_wire::mistakes! {
     /// Once the last writer has gone, readers don't get what it has written.
     EndBeforeTheBytes => ["carrick-guest-linux pipe::tests::the_end_comes_after_the_bytes" says "before the end"];
     /// The last writer goes, and no reader hears of it.
-    HangUpTellsNoReader => ["carrick-guest-linux pipe::tests::the_last_writer_goes_as_the_readers_fall_asleep" says "every CPU is idle"];
+    HangUpTellsNoReader => ["carrick-guest-linux pipe::tests::the_last_writer_goes_as_the_readers_fall_asleep" says "every CPU is idle",
+        "carrick-guest-linux pipe::tests::the_last_writer_ends_in_a_child" says "every CPU is idle"];
     /// The last reader goes, and no writer hears of it.
     HangUpTellsNoWriter => ["carrick-guest-linux pipe::tests::the_last_reader_goes_as_the_writers_fall_asleep" says "every CPU is idle"];
 }

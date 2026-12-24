@@ -7,7 +7,7 @@ extern crate std;
 use super::*;
 use crate::{
     Arg,
-    descriptors::{OpenFile, What},
+    descriptors::{Files, Numbers, OpenFile, What},
 };
 use carrick_ladder::{
     alone::alone,
@@ -15,7 +15,7 @@ use carrick_ladder::{
     fake_cpu::{Fake, Refuse, Setup},
     one_each::{self, own_errands},
 };
-use carrick_linux_abi::Access;
+use carrick_linux_abi::{Access, CloseOnExec, Fd, Limit};
 use carrick_mem::{Space, UserRange};
 use carrick_wire::Count;
 use std::{
@@ -784,6 +784,53 @@ fn the_last_reader_goes_as_the_writers_fall_asleep() {
             )
         },
     )
+}
+
+/// A fork copies both ends. The parent closes its writing end, and reads until the end. That comes only when the child
+/// has ended too, although it never closes anything, and although it has a reading end as well.
+#[test]
+fn the_last_writer_ends_in_a_child() {
+    alone("pipe::tests::the_last_writer_ends_in_a_child", || {
+        let (childs, meeting) = (HostMutex::new(None), Barrier::new());
+        on(2, |program| {
+            if program.cpu == 0 {
+                let parent = Files::new();
+                let numbers = Numbers {
+                    from: Fd::STDIN,
+                    below: Limit(1024),
+                };
+                let [reading, writing] = program.pipe().map(|file| {
+                    let fd = parent.open(program.at, file, numbers, CloseOnExec(false));
+                    fd.unwrap()
+                });
+                let child = parent.copy_for_a_child(program.at).unwrap();
+                *childs.lock().unwrap() = Some((child, writing));
+                parent.close(program.at, writing).unwrap();
+                program.drain();
+                let reading = parent.get(program.at, reading).unwrap();
+                assert_eq!(
+                    program.looks(&reading),
+                    PollEvents::NONE,
+                    "the child still has it"
+                );
+                let reads = |program: &mut Program| program.read(&reading, 99, WAITS);
+                let heard = program.stops_at(ASLEEP, &meeting, 2, reads);
+                assert_eq!(heard.as_deref(), Ok(&b"last words"[..]));
+                let heard = program.read(&reading, 99, WAITS);
+                assert_eq!(heard, Ok(vec![]), "the child has ended");
+                parent.close_all(program.at)
+            } else {
+                program.come(&meeting, 2);
+                let (child, writing) = childs.lock().unwrap().take().unwrap();
+                let writing = child.get(program.at, writing).unwrap();
+                assert_eq!(program.write(&writing, b"last words", WAITS), Bytes(10));
+                drop(writing);
+                child.close_all(program.at);
+                program.drain();
+                program.come(&meeting, 2)
+            }
+        })
+    })
 }
 
 /// Looks random, and is the same in each run. What differs is how the CPUs meet.

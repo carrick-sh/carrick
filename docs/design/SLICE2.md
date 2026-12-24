@@ -552,11 +552,13 @@ impl<S: Sys> Files<S> {
 - `F_GETPIPE_SZ` and `F_SETPIPE_SZ` as in pipe(7) *(record: `pages`)*. They come with the calls. Until then every pipe has 16 pages.
 - `O_DIRECT` is an unwritten case.
 
-*Tests:* `it_holds_pages_and_not_bytes`, `a_short_write_goes_in_whole_or_not_at_all`, `a_copy_that_faults_loses_nothing`, `the_end_comes_after_the_bytes`, `an_empty_pipe_keeps_no_frames`, `no_memory_for_a_page`. Where CPUs meet: `a_short_write_goes_past_a_sleeper`, `a_page_that_is_promised_isnt_free`, `a_writer_killed_with_a_page_loses_none`, `a_page_goes_to_the_next_one_alive`, `a_reader_beside_a_page_that_grows`, `a_reader_killed_in_the_middle`, `the_last_writer_goes_as_the_readers_fall_asleep`, `the_last_reader_goes_as_the_writers_fall_asleep`, `small_writes_stay_whole`, `long_writes_mix_in_whole_pages`. *Planted:* `SmallWritesSplit`, `NobodyGoesPast`, `APromisedPageIsFree`, `KilledWriterKeepsThePages`, `FaultKeepsThePages`, `FaultLeavesThePageGrowing`, `HalfAWriteShows`, `ReaderFreesAPageThatGrows`, `BytesGoBeforeTheCopy`, `KilledReaderKeepsItsTurn`, `EndBeforeTheBytes`, `HangUpTellsNoReader`, `HangUpTellsNoWriter`.
+*Tests:* `it_holds_pages_and_not_bytes`, `a_short_write_goes_in_whole_or_not_at_all`, `a_copy_that_faults_loses_nothing`, `the_end_comes_after_the_bytes`, `an_empty_pipe_keeps_no_frames`, `no_memory_for_a_page`. Where CPUs meet: `a_short_write_goes_past_a_sleeper`, `a_page_that_is_promised_isnt_free`, `a_writer_killed_with_a_page_loses_none`, `a_page_goes_to_the_next_one_alive`, `a_reader_beside_a_page_that_grows`, `a_reader_killed_in_the_middle`, `the_last_writer_goes_as_the_readers_fall_asleep`, `the_last_writer_ends_in_a_child`, `the_last_reader_goes_as_the_writers_fall_asleep`, `small_writes_stay_whole`, `long_writes_mix_in_whole_pages`. *Planted:* `SmallWritesSplit`, `NobodyGoesPast`, `APromisedPageIsFree`, `KilledWriterKeepsThePages`, `FaultKeepsThePages`, `FaultLeavesThePageGrowing`, `HalfAWriteShows`, `ReaderFreesAPageThatGrows`, `BytesGoBeforeTheCopy`, `KilledReaderKeepsItsTurn`, `EndBeforeTheBytes`, `HangUpTellsNoReader`, `HangUpTellsNoWriter`.
 
 Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_reader_beside_a_page_that_grows` and `the_last_writer_goes_as_the_readers_fall_asleep`. The others move too many bytes for it.
 
 *Yardstick:* `bigread`, `dupclosestdin`, `pipeszcrossend`, `ppid`, `pidnsroot`, `forksnapshot`, `forkaltstack`, `forkfpregs` (arm64), and our `pipes`, `pages` and `sleepers`. *Exact:* a byte there and back is 2 wakes and no request.
+
+`the_last_writer_ends_in_a_child` copies a process's descriptors as a fork does, and ends the copy as an exit does. A whole program that forks with a pipe comes with F4.
 
 *Done when* they pass, and the count holds a million times.
 
