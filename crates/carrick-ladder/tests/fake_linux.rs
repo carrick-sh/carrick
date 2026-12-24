@@ -1338,8 +1338,9 @@ fn a_crowd_that_forks_is_killed() {
     })
 }
 
-/// Linux, but somebody else has nearly all the memory while a program's first process forks.
-struct Short {
+/// Linux, but somebody else has nearly all the memory while a program's first process forks, or before that, while it is
+/// launched.
+struct Short<const LAUNCHES: bool> {
     linux: Linux<Real<FakeCpu>>,
     threads: Pool<ShortThread>,
 }
@@ -1354,7 +1355,7 @@ const PLACES: u32 = 36;
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
-impl Personality<Real<FakeCpu>> for Short {
+impl<const LAUNCHES: bool> Personality<Real<FakeCpu>> for Short<LAUNCHES> {
     fn name(&self) -> PersonalityName {
         LINUX
     }
@@ -1363,6 +1364,9 @@ impl Personality<Real<FakeCpu>> for Short {
         at: &mut At<'_, Top>,
         what: &Launch<Real<FakeCpu>>,
     ) -> Result<Roles<Real<FakeCpu>>, StartError> {
+        if LAUNCHES {
+            self.admits_without_memory(at, what)
+        }
         let Roles { process, thread } = self.linux.admit(at, what)?;
         let thread = Ref::new(at, &self.threads, ShortThread(thread))?;
         let thread = as_dyn!(thread, dyn ThreadRole<Real<FakeCpu>>);
@@ -1378,6 +1382,59 @@ impl Personality<Real<FakeCpu>> for Short {
     fn audit(&self, idle: &mut AllIdle<'_, Real<FakeCpu>>) -> Result<(), Finding> {
         self.linux.audit(idle)
     }
+}
+/// So often does Linux need memory for the first process of a launch: three times for its family, six times for its three
+/// descriptors, once for what it wants done with its signals, and twice for what Linux knows of a process and its thread.
+const ADMITS: u32 = 12;
+impl<const LAUNCHES: bool> Short<LAUNCHES> {
+    /// The kernel's own half of the launch hasn't begun by then.
+    fn admits_without_memory(&'static self, at: &mut At<'_, Top>, what: &Launch<Real<FakeCpu>>) {
+        let mut all = Hoard::<Real<FakeCpu>>::new(at, RAM);
+        let places = each_place(|frames, _, short| {
+            all.leave(at, Free::Apart(frames), None, short);
+            let has = || total(Count::PieceOut) - total(Count::PieceBack);
+            let (had, before) = (has(), total(Count::PieceOut));
+            let admitted = self.linux.admit(at, what);
+            let place = total(Count::PieceOut) - before;
+            let why = admitted.err();
+            drain_here::<Real<FakeCpu>>(&mut at.lend());
+            assert_eq!(has(), had, "pieces that are out after place {place}");
+            assert_eq!(why?, StartError::NoMemory);
+            Some(place)
+        });
+        all.give_back(at);
+        drain_here::<Real<FakeCpu>>(&mut at.lend());
+        assert_eq!(
+            places,
+            (1 << ADMITS) - 1,
+            "a launch finds no memory at these places: {places:b}"
+        )
+    }
+}
+/// Tries something with so many frames, so many spare stacks, and so many pieces of one size, again and again, and each time
+/// something else is missing. It says how much it had got by then, or `None` if there was enough. So these are its places, a
+/// bit for each.
+fn each_place(
+    mut fails_at: impl FnMut(usize, usize, Option<(usize, usize)>) -> Option<u64>,
+) -> u64 {
+    // First without frames. There are enough pieces of the heap, and no stack.
+    let mut frames = 0;
+    while fails_at(frames, 0, None).is_some() {
+        frames += 1
+    }
+    // Then without pieces, of any size. One that is missing isn't missed if there is a frame to cut.
+    let mut places = 0;
+    for frames in 0..=frames {
+        for size in 0..SIZES {
+            for few in 0..ENOUGH {
+                let Some(place) = fails_at(frames, 1, Some((size, few))) else {
+                    break;
+                };
+                places |= 1 << place
+            }
+        }
+    }
+    places
 }
 impl ThreadRole<Real<FakeCpu>> for ShortThread {
     /// First comes the program's own fork, with memory enough, and only that one's answer is for the program.
@@ -1401,29 +1458,12 @@ impl ThreadRole<Real<FakeCpu>> for ShortThread {
     }
 }
 impl ShortThread {
-    /// Again and again, and each time something else is missing.
     fn forks_without_memory(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
         let mut all = Hoard::<Real<FakeCpu>>::new(&mut cx.at, RAM);
-        // First without frames. There are enough pieces of the heap, and no stack.
-        let mut frames = 0;
-        all.leave(&mut cx.at, Free::Apart(frames), Some(0), None);
-        while self.fails_at(cx, imm).is_some() {
-            frames += 1;
-            all.leave(&mut cx.at, Free::Apart(frames), Some(0), None)
-        }
-        // Then without pieces, of any size. One that is missing isn't missed if there is a frame to cut.
-        let mut places = 0_u64;
-        for frames in 0..=frames {
-            for size in 0..SIZES {
-                for few in 0..ENOUGH {
-                    all.leave(&mut cx.at, Free::Apart(frames), Some(1), Some((size, few)));
-                    let Some(place) = self.fails_at(cx, imm) else {
-                        break;
-                    };
-                    places |= 1 << place
-                }
-            }
-        }
+        let places = each_place(|frames, stacks, short| {
+            all.leave(&mut cx.at, Free::Apart(frames), Some(stacks), short);
+            self.fails_at(cx, imm)
+        });
         all.give_back(&mut cx.at);
         assert_eq!(
             places,
@@ -1458,6 +1498,29 @@ impl ShortThread {
         place
     }
 }
+/// Boots with one CPU, so nobody else takes or gives anything while something is missing.
+fn short<const LAUNCHES: bool>() -> Host {
+    boot_with(1, RAM, |record, cpu| {
+        run::<FakeCpu>(record, cpu, |kinds, at| {
+            let (linux, threads) = (Linux::default(), Pool::new::<Real<FakeCpu>>());
+            kinds.add(at, Short::<LAUNCHES> { linux, threads })
+        })
+    })
+}
+/// There is no memory for a program's first process, at each place where Linux needs some for it. The launch hears of that each
+/// time, and the machine goes on: in the end there is enough, and the program runs (#4758).
+#[test]
+fn a_launch_without_memory_is_refused() {
+    alone("a_launch_without_memory_is_refused", || {
+        let mut host = short::<true>();
+        let mut slow = Slow::new(PAGE);
+        let ends = [Step::Call([EXIT_GROUP, 0, 0])];
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&ends, 0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
+        stop(host)
+    })
+}
 /// There is no memory for a child, at each place where a fork needs some. `fork` says ENOMEM each time, and the program goes on.
 /// Nothing is left of the child that never was, its number included.
 #[test]
@@ -1471,13 +1534,7 @@ fn a_fork_without_memory_is_refused() {
     all.waits_for_nobody();
     all.ends();
     alone("a_fork_without_memory_is_refused", || {
-        // With one CPU nobody else takes or gives anything during a fork.
-        let mut host = boot_with(1, RAM, |record, cpu| {
-            run::<FakeCpu>(record, cpu, |kinds, at| {
-                let (linux, threads) = (Linux::default(), Pool::new::<Real<FakeCpu>>());
-                kinds.add(at, Short { linux, threads })
-            })
-        });
+        let mut host = short::<false>();
         let mut slow = Slow::new(PAGE);
         launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
