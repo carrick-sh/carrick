@@ -137,8 +137,14 @@ fn behind(range: VaRange, Pages(n): Pages) -> Option<VaRange> {
         pages: Pages(left),
     })
 }
-fn each_page(range: VaRange) -> impl Iterator<Item = UserVa> {
+pub(crate) fn each_page(range: VaRange) -> impl Iterator<Item = UserVa> {
     (0..range.pages.0).map(move |n| page_of(range, n))
+}
+fn one_page(va: UserVa) -> VaRange {
+    VaRange {
+        start: va,
+        pages: Pages(1),
+    }
 }
 /// The pages of a range in turns, each short enough for one hold of the lock. What lies in a block that nobody has
 /// touched is left out, so a mapping costs what is used of it, however long it is.
@@ -560,9 +566,14 @@ impl<S: Sys> Front<S> {
     }
     /// In a block that is there. It's empty if nobody has touched the page.
     fn slot(&self, va: UserVa) -> &PageSlot<S> {
-        let block = self.blocks.get(&BlockNr::of(va));
-        let slot = block.and_then(|block| block.slots().get(place(va)));
-        must(slot, NO_SLOT)
+        must(self.slots(one_page(va)).first(), NO_SLOT)
+    }
+    /// The same for a turn: it lies in one block.
+    fn slots(&self, turn: VaRange) -> &[PageSlot<S>] {
+        let block = self.blocks.get(&BlockNr::of(turn.start));
+        let behind = block.and_then(|block| block.slots().get(place(turn.start)..));
+        let slots = behind.and_then(|slots| slots.get(..turn.pages.0));
+        must(slots, NO_SLOT)
     }
     /// Another page is there from now on. No entry has the old one any more, but a CPU may still use it, so
     /// `out` keeps it until every CPU has flushed. This is the only way to a page's end while its space lives (PAGE).
@@ -858,11 +869,10 @@ impl<S: Sys> Space<S> {
             let mut turns = Turns::of(start, &mapping);
             while let Some(turn) = turns.next(&layout.front) {
                 self.tables.with(at, |tables, _| {
-                    for va in each_page(turn) {
-                        tables.change(va, layout.front.slot(va), None, old);
-                        if !wrong!(HeapKeepsOldBytes) {
-                            layout.front.replace(va, PageSlot::empty(), old)
-                        }
+                    tables.change(turn, layout.front.slots(turn), None, old);
+                    if !wrong!(HeapKeepsOldBytes) {
+                        each_page(turn)
+                            .for_each(|va| layout.front.replace(va, PageSlot::empty(), old))
                     }
                 })
             }
@@ -927,9 +937,12 @@ impl<S: Sys> Space<S> {
         out: &mut Shootdown<'_, S>,
     ) {
         self.tables.with(at, |tables, _| {
-            for va in each_page(turn) {
-                tables.change(va, front.slot(va), to, out)
+            if wrong!(EachPageGoesDownItself) {
+                return each_page(turn)
+                    .map(one_page)
+                    .for_each(|page| tables.change(page, front.slots(page), to, out));
             }
+            tables.change(turn, front.slots(turn), to, out)
         })
     }
     /// A copy for a new process. Its page tables are empty.
@@ -1032,10 +1045,10 @@ impl<S: Sys> Space<S> {
             while let Some(turn) = turns.next(&layout.front) {
                 goes_on(me)?;
                 self.tables.with(at, |tables, _| {
-                    for va in each_page(turn) {
-                        let now = tables.look(va).ok().flatten();
+                    let pages = layout.front.slots(turn);
+                    for (now, page) in tables.look_at(turn).zip(pages) {
                         let writes = now.is_some_and(|now| now.write);
-                        let shared = layout.front.slot(va).is_shared();
+                        let shared = page.is_shared();
                         check(
                             !(writes && shared),
                             "PAGE: a shared page may still be written",
@@ -1252,7 +1265,7 @@ impl<S: Sys> Space<S> {
             None => wrong!(RaisedRightDoesntFlush),
         };
         self.tables.with(at, |tables, _| {
-            tables.change(va, front.slot(va), None, &mut old)
+            tables.change(one_page(va), front.slots(one_page(va)), None, &mut old)
         });
         if let Some(new) = new {
             front.replace(va, PageSlot::new(PageRef::Ram(new)), &mut old)

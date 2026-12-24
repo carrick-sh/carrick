@@ -3,7 +3,11 @@
     clippy::disallowed_types,
     reason = "an entry's partner is the CPU, which reads it at any time"
 )]
-use crate::{Array, Counted, NoMemory, PageRef, Space, Sys, frames::PageSlot, space::AT_ONCE};
+use crate::{
+    Array, Counted, NoMemory, PageRef, Space, Sys,
+    frames::PageSlot,
+    space::{AT_ONCE, each_page},
+};
 use carrick_arch::{Arch, Entry, Flush, Frame, PAGE, Pages, PteFormat, Rights, UserVa, VaRange};
 use carrick_sync::{At, Law, Level, MaySleep};
 use carrick_wire::{Count, check, index, must, stop, wrong};
@@ -99,15 +103,18 @@ impl<S: Sys> Tables<S> {
         }
         Ok(entry_in::<S>(table, va, Above::PAGES))
     }
-    /// The entry on the way to `va` in the table of that level, if it has come so far down.
-    fn entry_at(&self, va: UserVa, level: Above) -> Option<&AtomicU64> {
+    /// The table of that level on the way to `va`, if it has come so far down.
+    fn table_at(&self, va: UserVa, level: Above) -> Option<Frame> {
         let mut way = Above::TABLES
             .into_iter()
             .take_while(|above| above.0 > level.0);
-        let table = way.try_fold(self.first.frame(), |table, above| {
+        way.try_fold(self.first.frame(), |table, above| {
             next_table::<S>(entry_in::<S>(table, va, above))
-        });
-        Some(entry_in::<S>(table?, va, level))
+        })
+    }
+    /// Its entry on that way.
+    fn entry_at(&self, va: UserVa, level: Above) -> Option<&AtomicU64> {
+        Some(entry_in::<S>(self.table_at(va, level)?, va, level))
     }
     /// From now on so many tables are missing on the way to `va`, from the last one up. Nothing is in them any more. But a CPU
     /// may still go through them, so `out` keeps them until all have flushed.
@@ -141,6 +148,27 @@ impl<S: Sys> Tables<S> {
                 out.note(va)
             }
         }
+    }
+    /// The entries for the pages of a turn, if their table is there.
+    ///
+    /// One last table has all of them, as a block has as many pages. So whoever wants them goes down there once, and not for each
+    /// page: a fork does this for all that its program has.
+    fn entries_of(&self, turn: VaRange) -> Option<&[AtomicU64]> {
+        let table = self.table_at(turn.start, Above::PAGES)?;
+        let first = index(turn.start.get() / PAGE as u64) % ENTRIES;
+        let behind = entries::<S>(table).get(first..);
+        let entries = behind.and_then(|entries| entries.get(..turn.pages.0));
+        Some(must(entries, "PAGE: a turn goes on in another table"))
+    }
+    /// What a program may do at each page of a turn as things are. `None` for one that has no entry.
+    pub(crate) fn look_at(&self, turn: VaRange) -> impl Iterator<Item = Option<Rights>> {
+        let entries = self.entries_of(turn).unwrap_or_default();
+        entries
+            .iter()
+            .map(|entry| match Pte::<S>::decode(entry.load(Relaxed)) {
+                Entry::Page(_, rights) => Some(rights),
+                Entry::Absent | Entry::Table(_) => None,
+            })
     }
     /// What a program may do at `va` as things are, if the page is there.
     pub(crate) fn look(&self, va: UserVa) -> Result<Option<Rights>, Missing> {
@@ -189,39 +217,45 @@ impl<S: Sys> Tables<S> {
         S::A::publish_entries();
         self.unpublished = false;
     }
-    /// If the page at `va` is present, it gets other rights, or it goes out. `out` flushes if that changes its
-    /// entry. That goes for a right that is only added, too: a CPU may still have the old entry, and refuse what
-    /// is allowed now (Intel SDM Vol. 3, 5.10.4.3; Arm 101811, section 8).
+    /// The pages of a turn, which lie side by side in one block. Each that is present gets other rights, or it goes out. `out`
+    /// flushes if that changes an entry. That goes for a right that is only added, too: a CPU may still have the old entry, and
+    /// refuse what is allowed now (Intel SDM Vol. 3, 5.10.4.3; Arm 101811, section 8).
     pub(crate) fn change(
         &mut self,
-        va: UserVa,
-        page: &PageSlot<S>,
+        turn: VaRange,
+        pages: &[PageSlot<S>],
         to: Option<Rights>,
         out: &mut Shootdown<'_, S>,
     ) {
-        let Ok(entry) = self.entry(va, None) else {
-            return;
-        };
-        let old = Pte::<S>::decode(entry.load(Relaxed));
-        let Entry::Page(frame, had) = old else {
+        let Some(entries) = self.entries_of(turn) else {
             return;
         };
         check(
-            page.frame() == Some(frame),
-            "PAGE: an entry names another page than the mapping",
+            pages.len() == entries.len(),
+            "PAGE: a turn has as many pages",
         );
-        let to = if wrong!(ProtectOpensSharedPages) {
-            to
-        } else {
-            to.map(|to| rights_now(to, page))
-        };
-        let new = to.map_or(Entry::Absent, |to| Entry::Page(frame, to));
-        if new != old || wrong!(WhatStaysIsFlushed) {
-            entry.store(Pte::<S>::encode(new), Release);
-            if wrong!(AddedRightDoesntFlush) && to.is_some_and(|to| to.write && !had.write) {
-                return;
+        for ((va, page), entry) in each_page(turn).zip(pages).zip(entries) {
+            let old = Pte::<S>::decode(entry.load(Relaxed));
+            let Entry::Page(frame, had) = old else {
+                continue;
+            };
+            check(
+                page.frame() == Some(frame),
+                "PAGE: an entry names another page than the mapping",
+            );
+            let to = if wrong!(ProtectOpensSharedPages) {
+                to
+            } else {
+                to.map(|to| rights_now(to, page))
+            };
+            let new = to.map_or(Entry::Absent, |to| Entry::Page(frame, to));
+            if new != old || wrong!(WhatStaysIsFlushed) {
+                entry.store(Pte::<S>::encode(new), Release);
+                if wrong!(AddedRightDoesntFlush) && to.is_some_and(|to| to.write && !had.write) {
+                    continue;
+                }
+                out.note(va)
             }
-            out.note(va);
         }
     }
 }

@@ -1178,8 +1178,9 @@ impl Victim {
 fn a_kill_ends_a_fork_within_a_turn() {
     static KILLER: Killer = Killer::new("a kill comes in the middle of a fork");
     const KILLS: u32 = if cfg!(miri) { 3 } else { 60 };
-    /// For each page four page tables, and its place in the set.
-    const TURN: u32 = 64 * 5;
+    /// The way down to the last page table, that itself, and the turn's pages in the set. Then the child goes, which has three
+    /// blocks and its first page table so far.
+    const TURN: u32 = 5 + 4 * 3;
     alone("a_kill_ends_a_fork_within_a_turn", || {
         on(2, 16 << 20, 0, |cx| {
             if cx.cpu.0 == 1 {
@@ -1191,6 +1192,8 @@ fn a_kill_ends_a_fork_within_a_turn() {
                 let short = (0..40).map(|n| (1000 + 2 * n, 1));
                 for (first, len) in [(0, 300), (512, 300)].into_iter().chain(short) {
                     map(cx, &space, Some(pages(first, 1).start), len, WRITE).expect("room");
+                    // Or there would be nothing that a fork has to go over.
+                    touch(cx, &space, pages(first, len))
                 }
                 for n in 0..500 {
                     let at = pages(2000 + 2 * n, 1).start;
@@ -1209,18 +1212,21 @@ fn a_kill_ends_a_fork_within_a_turn() {
             let mut most = 0;
             for n in 0..KILLS {
                 let space = parent(cx);
-                let (at, then) = (looks / KILLS * n, by_then.clone());
+                let (at, then) = (looks * n / KILLS, by_then.clone());
                 let (new, more) = victim.dies(
                     cx,
                     at,
                     move || then.set(pieces()),
                     |cx| space.duplicate(&mut cx.at, &cx.me),
                 );
+                // In its last turn it's as good as done.
+                let killed = matches!(new, Err(NoFork::Killed(_)));
                 assert!(
-                    more <= TURN && matches!(new, Err(NoFork::Killed(_))),
+                    more <= TURN && (killed || (new.is_ok() && looks - at <= TURN)),
                     "a fork went on for {more} looks, after a kill at {at} of {looks}: {:?}",
                     new.err()
                 );
+                drop(new);
                 most = most.max(more);
                 // Each mapping of the child is a piece of the heap.
                 let more = pieces() - by_then.get();
@@ -1238,7 +1244,46 @@ fn a_kill_ends_a_fork_within_a_turn() {
                 cx.drain();
                 nothing_is_out(cx, &format!("a kill at {at} of {looks}"))
             }
-            println!("at most {most} looks of {looks} after a kill")
+            println!("at most {most} looks of {looks} after a kill");
+            assert!(
+                looks > KILLS,
+                "a fork of {looks} looks, and {KILLS} places in it"
+            )
+        })
+    })
+}
+/// What a fork has to do for each 2 MiB that its program has. The fake CPU counts each look at a frame. So this is exact on any
+/// machine, however fast that is.
+#[test]
+fn a_fork_goes_down_once_for_a_turn() {
+    /// A turn has 64 pages.
+    const TURNS: u32 = 512 / 64;
+    /// Three tables that name the next one, the last table, and the pages in the set.
+    const EACH: u32 = 3 + 1 + 1;
+    /// What else a block costs: the child's own frame and its place in the list, and all pages of both once.
+    const OTHERS: u32 = 10;
+    alone("a_fork_goes_down_once_for_a_turn", || {
+        once(32 << 20, |cx| {
+            let mut looks = |blocks: usize| {
+                let space = Active::own(cx);
+                let all = range(va(1 << 30), blocks * 512);
+                map(cx, &space, Some(all.start), all.pages.0, WRITE).expect("room");
+                touch(cx, &space, all);
+                let (child, looks) = at_look(u32::MAX, || (), || shared_tests::fork(cx, &space));
+                drop((child, space));
+                cx.drain();
+                looks
+            };
+            // So the allocator has frames that were used before, each time.
+            looks(5);
+            let more = looks(5) - looks(4);
+            // Once to take away the right to write, and once because a test build looks whether that is so.
+            let most = 2 * TURNS * EACH + OTHERS;
+            println!("{more} looks at frames for 2 MiB more, and {most} at most");
+            assert!(
+                more <= most,
+                "{more} looks at frames for 2 MiB more, and not {most}"
+            )
         })
     })
 }
