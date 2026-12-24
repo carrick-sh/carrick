@@ -14,8 +14,8 @@ use carrick_arch::PAGE;
 use carrick_kernel::{Cx, Kill, Stream, StreamEnd, WHOLE};
 use carrick_linux_abi::{ByteCount, Errno, Fd};
 use carrick_mem::{Ref, Sys, Transfer, UserRange};
-use carrick_sync::{Ended, Until};
-use carrick_wire::{HostError, Racy, check, must, stop, wrong};
+use carrick_sync::{At, Ended, Until};
+use carrick_wire::{Count, HostError, Racy, check, must, stop, wrong};
 use core::iter;
 
 /// Linux takes a buffer into an empty pipe in pieces of a page, counted from where the buffer begins, and each
@@ -96,7 +96,7 @@ fn send_all<S: Sys>(
     cx: &mut Cx<'_, S>,
     file: &OpenFile<S>,
     len: usize,
-    mut buffers: impl Iterator<Item = UserRange>,
+    mut buffers: impl Iterator<Item = UserRange> + Clone,
 ) -> Result<ByteCount, Early> {
     let until = file.waits(&mut cx.at);
     let to = match file.what() {
@@ -104,9 +104,18 @@ fn send_all<S: Sys>(
         What::Null => return Ok(ByteCount::capped(len)),
         What::Stream(to) => to,
         What::Writing(end) => {
-            let mut from = Transfer::of_pieces(&cx.space, buffers, len);
-            let sent = end.write(&mut cx.at, &cx.me, &mut from, until);
-            return sent.map(ByteCount::capped).map_err(|why| why.early(cx));
+            let until = |at: &mut At<'_, _>| file.waits(at);
+            let mut done = 0;
+            loop {
+                let rest = behind(buffers.clone(), done);
+                let mut from = Transfer::of_pieces(&cx.space, rest, len.saturating_sub(done));
+                match end.write(&mut cx.at, &cx.me, &mut from, &mut done, until) {
+                    Ok(Some(sent)) => return Ok(ByteCount::capped(sent)),
+                    Ok(None) if wrong!(ALongWriteNeverBreathes) => {}
+                    Ok(None) => cx.breathe().map_err(|_| Early::Dying)?,
+                    Err(why) => return Err(why.early(cx)),
+                }
+            }
         }
         // It's never open for writing.
         What::Reading(_) => return Err(Early::Unwritten),
@@ -174,6 +183,19 @@ fn send<S: Sys>(
         None => to.write_at_once(&mut cx.at, &cx.me, &mut from),
     }
 }
+/// These pieces without their first `n` bytes.
+///
+/// Bare: a count of bytes.
+fn behind(
+    pieces: impl Iterator<Item = UserRange>,
+    mut n: usize,
+) -> impl Iterator<Item = UserRange> {
+    pieces.map(move |piece| {
+        let (before, rest) = split(piece, n);
+        n = n.saturating_sub(before.len());
+        rest
+    })
+}
 /// The first `n` bytes, or as many as there are, and the rest.
 ///
 /// Bare: a count of bytes.
@@ -189,6 +211,12 @@ impl From<NotCopied> for Early {
         }
     }
 }
+/// Linux sends SIGPIPE to whoever writes where nobody reads any more. That is piece 2.7, and until then it counts as unwritten.
+pub(crate) fn no_sigpipe<S: Sys>() {
+    if !wrong!(NobodyMissesSigpipe) {
+        S::count(Count::UnknownCall)
+    }
+}
 pub(crate) fn early<S: Sys>(cx: &mut Cx<'_, S>, why: StreamEnd) -> Early {
     match why {
         StreamEnd::Ended(Ended::Killed(_)) => Early::Dying,
@@ -202,8 +230,10 @@ pub(crate) fn early<S: Sys>(cx: &mut Cx<'_, S>, why: StreamEnd) -> Early {
             cx.process().end(&mut cx.at, Kill::OutOfMemory);
             Early::Dying
         }
-        // Linux sends SIGPIPE too. Slice 5 brings signals.
-        StreamEnd::Host(HostError::Closed) => Errno::EPIPE.into(),
+        StreamEnd::Host(HostError::Closed) => {
+            no_sigpipe::<S>();
+            Errno::EPIPE.into()
+        }
         StreamEnd::Host(
             HostError::Denied | HostError::Unsupported | HostError::Unanswered | HostError::Failed,
         ) => Errno::EIO.into(),

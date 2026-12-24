@@ -606,7 +606,9 @@ There is no "given to a sleeper", no "being filled" and no "growing". Whoever ha
 
 - **`pipe2` needs two numbers before it can fail or succeed:** the flags come first (EINVAL), then the numbers (EMFILE), then the place (EFAULT). With one free, that one stays free, and with a bad address both are free again *(record: `pages`)*. So `pipe2` reserves both numbers first (`Files::open_new`, #4653). They are free again whenever it fails, also if its thread is killed.
 - **`F_GETPIPE_SZ` and `F_SETPIPE_SZ`** *(record: `pages`)*. A size is rounded up to a page, or two, or four, and so on. EBADF comes first, for what is no pipe, then EINVAL above 2^31, then EPERM above 1 MiB, and then EBUSY if the pages in the pipe don't fit. A page that has one byte left counts whole. A new size is one turn like any other: its memory is there before, the pages move, and both sides see what is there then. So a writer that sleeps goes on if the pipe grows, as on Linux (200 of 200, by hand). An output of the container is a pipe to a program, but its size is an unwritten case.
-- `O_DIRECT` is an unwritten case.
+- **`O_NONBLOCK` that comes while somebody sleeps** *(asked by hand on 7.0.14, x86-64, 60 times each)*. The flag wakes nobody. A writer asks for it again whenever some of its bytes have gone in and there's no more room, and then answers how much went in. So it takes a reader that frees a page. A reader never asks again, also if somebody else has taken the bytes. Here it's the same.
+- **A long write breathes** (`Cx::breathe`) once 1 MiB has gone in, as much as the largest pipe holds. It has neither the turn nor its place in the line then, and afterwards it stands behind the others in line. If it looked first, like a new write, a short sleeper could miss its page and never wake. The model has found that.
+- `O_DIRECT` is an unwritten case, and counted as such. So is each SIGPIPE until 2.7.
 - **`readv` belongs to slice 2 as well.** It's `read` with a list, and #4438's `fdio` calls it. The census never saw it. It fills one buffer after the other in one turn, so nobody else gets bytes from in between. It refuses the same lists as `writev`: real Linux answered both alike for 6,216 lists, among them all of up to four pieces from six kinds, with and without a hole in the list itself (7.0.14, by hand). `linux_reads_the_pieces_as_we_do` asks for the most important ones on every machine.
 
 *Tests:* `pipe/model.rs`, and on the fake CPU: `it_holds_pages_and_not_bytes`, `a_short_write_goes_in_whole_or_not_at_all`, `a_copy_that_faults_loses_nothing`, `the_end_comes_after_the_bytes`, `an_empty_pipe_keeps_no_frames`, `no_memory_for_a_page`, `no_memory_for_a_page_of_the_program`. Where CPUs meet:
@@ -628,13 +630,15 @@ Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_rea
 
 - `a_child_reads_what_its_parent_writes`: a parent writes, its child reads and ends, and the parent finds the end.
 - `the_last_of_two_children_ends_a_pipe`: one child has written and gone, and the other still has the end.
-- `a_writer_hears_how_much_went_in`: its reader goes while it sleeps in a full pipe. It hears a count, and then EPIPE. Without SIGPIPE, until 2.7.
+- `a_writer_hears_how_much_went_in`: its reader goes while it sleeps in a full pipe. It hears a count, and then EPIPE. Two missing SIGPIPEs are counted, until 2.7.
+- `a_sleeping_writer_hears_of_its_flag`, `a_sleeping_reader_doesnt_hear_of_its_flag`, and `a_long_write_breathes`, on one CPU.
+- `pipe_makes_plain_ends`, and `what_a_pipe_cant_do_is_counted`.
 - `a_kill_finds_who_sleeps_at_a_pipe`: a parent and two children, all asleep.
 - `a_pipe_has_the_size_that_it_is_given`, and `a_pipe_grows_and_its_writer_goes_on`. `how_much_a_pipe_can_hold`, in `carrick-linux-abi`, asks real Linux too.
 - `one_read_fills_many_buffers`: `readv` and `writev`, and ends that never wait.
 - `a_pipe_that_fails_leaves_no_number`.
 
-*Planted:* `PipeForgetsItsFlags`, `ANewSizeTellsNobody`, `ASmallPipeLosesPages`, and `AReservedNumberIsLost` (2.3). On real machines `programs_that_talk_through_pipes` runs `pingpong` and `thousand`. `pipes` needs SIGPIPE (2.7), `sleepers` needs `kill` too, and `pages` needs 2.2. `pipeszcrossend` waits for the start of an ordinary program.
+*Planted:* `PipeForgetsItsFlags`, `AWriterForgetsItsFlags`, `PipeMarksItsEnds`, `PacketsAreBytes`, `AWriterAsksOnce`, `AReaderAsksAgain`, `AReadEndsWithAPage`, `ALongWriteNeverBreathes`, `NobodyMissesSigpipe`, `ANewSizeTellsNobody`, `ASmallPipeLosesPages`, and `AReservedNumberIsLost` (2.3). On real machines `programs_that_talk_through_pipes` runs `pingpong` and `thousand`. `pipes` needs SIGPIPE (2.7), `sleepers` needs `kill` too, and `pages` needs 2.2. `pipeszcrossend` waits for the start of an ordinary program.
 
 *Done when* they pass, and the count holds a million times.
 

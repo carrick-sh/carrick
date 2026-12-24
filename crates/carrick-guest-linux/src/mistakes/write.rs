@@ -1,5 +1,9 @@
 //! What can go wrong in `write.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// A write into a pipe goes on for as long as somebody reads, and nobody else gets its CPU.
+    ALongWriteNeverBreathes => ["carrick-ladder a_long_write_breathes" says "a wait takes them in the order"];
+    /// A write finds that nobody reads. There is no SIGPIPE yet, and nobody counts that.
+    NobodyMissesSigpipe => ["carrick-ladder a_writer_hears_how_much_went_in" says "a SIGPIPE for each"];
     /// `write` looks for a buffer before it looks at the descriptor.
     AddressBeforeDescriptor => [
         "carrick-ladder a_call_with_two_mistakes_hears_of_the_first" says "carrick's answers to",

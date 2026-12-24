@@ -11,7 +11,7 @@ use crate::{
     pieces_of, pipe,
     write::split,
 };
-use carrick_arch::Arch;
+use carrick_arch::{Arch, PAGE};
 use carrick_kernel::{Cx, Stream};
 use carrick_linux_abi::{
     Access, Answer, ByteCount, CloseOnExec, CloseRangeFlags, Cpu, Dup3Flags, Errno, Fd, FdRange,
@@ -121,13 +121,17 @@ fn take<S: Sys>(
     len: usize,
     buffers: impl Iterator<Item = UserRange>,
 ) -> Result<ByteCount, Early> {
-    let until = file.waits(&mut cx.at);
     match file.what() {
         // Its end, before the first byte. So it never looks at the buffer's bytes.
         What::Null => Ok(ByteCount::capped(0)),
         What::Reading(end) => {
+            let len = if wrong!(AReadEndsWithAPage) {
+                len.min(PAGE)
+            } else {
+                len
+            };
             let mut to = Transfer::of_pieces(&cx.space, buffers, len);
-            let got = end.read(&mut cx.at, &cx.me, &mut to, until);
+            let got = end.read(&mut cx.at, &cx.me, &mut to, |at| file.waits(at));
             got.map(ByteCount::capped).map_err(|why| why.early(cx))
         }
         // Slice 3: standard input. A writing end is never open for reading.

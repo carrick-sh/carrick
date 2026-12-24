@@ -16,6 +16,16 @@ carrick_wire::mistakes! {
     ACountHidesTheEnd => ["carrick-guest-linux pipe::tests::no_memory_for_a_page_of_the_program" says "left: Bytes(4096)"];
     /// `pipe2` hears that its ends mustn't wait, and forgets it.
     PipeForgetsItsFlags => ["carrick-ladder one_read_fills_many_buffers" says "how one process with both ends of a pipe ended"];
+    /// `pipe` marks both ends close-on-exec.
+    PipeMarksItsEnds => ["carrick-ladder pipe_makes_plain_ends" says "how a program with a plain pipe ended"];
+    /// `O_NONBLOCK` goes to the reading end only.
+    AWriterForgetsItsFlags => ["carrick-ladder one_read_fills_many_buffers" says "how one process with both ends of a pipe ended"];
+    /// A program asks for a pipe of packets, gets an ordinary one, and nobody counts it.
+    PacketsAreBytes => ["carrick-ladder what_a_pipe_cant_do_is_counted" says "a pipe of packets"];
+    /// A writer sleeps on in the middle of its bytes although its end has `O_NONBLOCK` by now.
+    AWriterAsksOnce => ["carrick-ladder a_sleeping_writer_hears_of_its_flag" says "a wait takes them in the order"];
+    /// A reader that has waited in vain hears EAGAIN, because its end has `O_NONBLOCK` by now.
+    AReaderAsksAgain => ["carrick-ladder a_sleeping_reader_doesnt_hear_of_its_flag" says "a wait takes them in the order"];
     /// A pipe grows, and a writer that waits for room sleeps on.
     ANewSizeTellsNobody => ["carrick-ladder a_pipe_grows_and_its_writer_goes_on" says "a wait takes them in the order"];
     /// A pipe gets smaller than what is in it, and the last pages are gone.

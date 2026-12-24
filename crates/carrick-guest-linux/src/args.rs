@@ -556,7 +556,7 @@ impl Arg {
 /// 1. A negative length anywhere is EINVAL, whatever is wrong with an address.
 /// 2. Then each piece has to be in the user half with all of its length, or it's EFAULT. That goes for those behind the
 ///    last byte that will move, too. Only a piece without company is cut first, as in `getrandom`.
-pub fn pieces_of(all: &[Iovec]) -> Result<impl Iterator<Item = UserRange>, Errno> {
+pub fn pieces_of(all: &[Iovec]) -> Result<impl Iterator<Item = UserRange> + Clone, Errno> {
     let len_of = |piece: &Iovec| left_in_memory(piece.len).0;
     if all.iter().any(|piece| is_negative(piece.len)) && !wrong!(ANegativePieceIsAFault) {
         return Err(Errno::EINVAL);

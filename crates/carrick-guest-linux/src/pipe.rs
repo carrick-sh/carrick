@@ -159,34 +159,54 @@ impl<S: Sys> Side<S> {
 
 /// How a turn ended.
 enum Turn {
-    Over,
-    /// The call isn't done, and there is nothing more for it.
-    FoundNothing,
+    Ends(Rest),
+    /// The call isn't done, and there is nothing more for it. So long may it wait. `None` is not at all.
+    FoundNothing(Option<Until>),
 }
+/// What is left to do when nobody waits at the pipe any more.
+#[derive(Clone, Copy)]
+enum Rest {
+    Nothing,
+    /// Others should have this CPU for once, and then the call goes on.
+    AfterABreath,
+}
+/// So many bytes go in before a writer breathes. It may never sleep, if somebody reads as fast as it writes. The largest pipe
+/// holds as many.
+const UNTIL_A_BREATH: usize = 256 * PAGE;
 impl<S: Sys> Pipe<S> {
-    /// Takes turns until the call is done, and sleeps in between, first come, first served. Without an `until` it takes
-    /// one, and if that finds nothing it is EAGAIN.
+    /// Takes turns until the call is done, and sleeps in between, first come, first served. If a turn finds nothing and
+    /// mustn't wait, it is EAGAIN.
+    ///
+    /// Whoever comes new looks before it lines up, and may go past those who sleep. With `lines_up` it doesn't: a call that
+    /// goes on after a breath isn't new.
     fn call<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         side: &Side<S>,
-        until: Option<Until>,
+        lines_up: Option<Until>,
         mut turn: impl FnMut(&mut Ring<S>, &mut At<'_, SizeL>) -> Result<Turn, PipeEnd>,
-    ) -> Result<(), PipeEnd> {
-        let looks = !wrong!(NobodyGoesPast) || side.seen.with(at, |seen, _| seen.ready(&Something));
-        if looks && let Turn::Over = self.turn(at, me, &mut turn)? {
-            return Ok(());
-        }
-        let until = until.ok_or(Errno::EAGAIN)?;
+    ) -> Result<Rest, PipeEnd> {
+        let until = match lines_up {
+            Some(until) => until,
+            None => match self.turn(at, me, &mut turn)? {
+                Turn::Ends(rest) => return Ok(rest),
+                Turn::FoundNothing(until) => until.ok_or(Errno::EAGAIN)?,
+            },
+        };
         side.line.with(at, me, until, |(), at| {
             if wrong!(TheNextOneDoesntLook) {
                 side.seen.wait(at, me, Something, until)?
             }
-            while let Turn::FoundNothing = self.turn(at, me, &mut turn)? {
-                side.seen.wait(at, me, Something, until)?
+            loop {
+                match self.turn(at, me, &mut turn)? {
+                    Turn::Ends(rest) => return Ok(rest),
+                    Turn::FoundNothing(until) => {
+                        let until = until.ok_or(Errno::EAGAIN)?;
+                        side.seen.wait(at, me, Something, until)?
+                    }
+                }
             }
-            Ok(())
         })?
     }
     /// One turn. Whatever comes of it, both sides see what it leaves behind.
@@ -354,10 +374,12 @@ impl<S: Sys> Ring<S> {
     ) -> Result<(), PipeEnd> {
         // What is no whole page goes first, if it can go into the last one.
         let odd = from.left() % PAGE;
+        let room = self.has_room();
         if *done == 0
             && odd > 0
             && let Some(page) = self.last()
             && let Some(to) = page.bytes.behind(odd)
+            && (room || !wrong!(NobodyGoesPast))
         {
             let copied = from.get(at, me, &to.of(&page.frame));
             if copied.is_ok() || wrong!(HalfAWriteShows) {
@@ -436,8 +458,11 @@ impl<S: Sys> Reading<S> {
     pub(crate) fn id(&self) -> PipeId {
         self.0.id
     }
-    /// Waits for bytes, and takes all that there are, if there's room for them. 0 is the end. Without an `until` it
-    /// mustn't wait for a writer, and if it would have to, that is EAGAIN.
+    /// Waits for bytes, and takes all that there are, if there's room for them. 0 is the end. Once it finds nothing it
+    /// asks how long it may wait. With `None` it mustn't wait for a writer, and that is EAGAIN.
+    ///
+    /// It asks only once. Linux's reader sleeps on too if `O_NONBLOCK` comes later, also when somebody else has been
+    /// faster (`docs/design/SLICE2.md`, 2.5).
     ///
     /// Bare: a count of bytes.
     pub(crate) fn read<H: MayWaitForever>(
@@ -445,26 +470,28 @@ impl<S: Sys> Reading<S> {
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
-        until: Option<Until>,
+        until: impl Fn(&mut At<'_, SizeL>) -> Option<Until>,
     ) -> Result<usize, PipeEnd> {
-        let (pipe, mut done) = (&*self.0, 0);
+        let (pipe, mut done, mut asked) = (&*self.0, 0, None);
         if to.left() == 0 {
             return Ok(0);
         }
-        let all = pipe.call(at, me, &pipe.readers, until, |ring, at| {
+        let all = pipe.call(at, me, &pipe.readers, None, |ring, at| {
             // Before the look at the bytes: whoever wrote the last ones did so before it went.
             let end = pipe.readers.others_gone(at);
             if wrong!(EndBeforeTheBytes) && end {
-                return Ok(Turn::Over);
+                return Ok(Turn::Ends(Rest::Nothing));
             }
             ring.read(at, me, to, &mut done)?;
-            Ok(if done > 0 || end {
-                Turn::Over
-            } else {
-                Turn::FoundNothing
-            })
+            if done > 0 || end {
+                return Ok(Turn::Ends(Rest::Nothing));
+            }
+            if wrong!(AReaderAsksAgain) {
+                asked = None
+            }
+            Ok(Turn::FoundNothing(*asked.get_or_insert_with(|| until(at))))
         });
-        so_far(done, all)
+        so_far(done, all.map(|_| ()))
     }
     /// What poll(2) finds.
     pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
@@ -487,33 +514,53 @@ impl<S: Sys> Writing<S> {
         self.0.id
     }
     /// Waits until all of it is in the pipe. Up to [`PAGE`] bytes go in as one or not at all, and nobody else's come in
-    /// between. Without an `until` it mustn't wait for a reader. It writes what there is room for, and if there is
-    /// none, that is EAGAIN.
+    /// between. Once it finds no room it asks how long it may wait. With `None` it mustn't wait for a reader, and if
+    /// nothing has gone in, that is EAGAIN.
     ///
-    /// Bare: a count of bytes.
+    /// Whenever some of it has gone in, it asks again. So `O_NONBLOCK` ends a write that sleeps, but only once somebody has
+    /// read a page. Linux's writer does the same (`docs/design/SLICE2.md`, 2.5).
+    ///
+    /// The answer is `None` if the write isn't over yet, and should go on after a [`breathe`](Cx::breathe).
+    ///
+    /// Bare: counts of bytes. `done` is how many have gone in, in all calls for this write.
     pub(crate) fn write<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         from: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
-        until: Option<Until>,
-    ) -> Result<usize, PipeEnd> {
-        let (pipe, mut done) = (&*self.0, 0);
+        done: &mut usize,
+        until: impl Fn(&mut At<'_, SizeL>) -> Option<Until>,
+    ) -> Result<Option<usize>, PipeEnd> {
+        let (pipe, begun, mut asked) = (&*self.0, *done, None);
         if from.left() == 0 {
-            return Ok(0);
+            return Ok(Some(*done));
         }
-        let all = pipe.call(at, me, &pipe.writers, until, |ring, at| {
+        let goes_on = (begun > 0).then(Until::default);
+        let all = pipe.call(at, me, &pipe.writers, goes_on, |ring, at| {
             if pipe.writers.others_gone(at) {
+                write::no_sigpipe::<S>();
                 return Err(Errno::EPIPE.into());
             }
-            ring.write(at, me, from, &mut done)?;
-            Ok(if from.left() == 0 {
-                Turn::Over
+            let before = *done;
+            ring.write(at, me, from, done)?;
+            if from.left() == 0 {
+                return Ok(Turn::Ends(Rest::Nothing));
+            }
+            if *done > before && !wrong!(AWriterAsksOnce) {
+                asked = None
+            }
+            let until = *asked.get_or_insert_with(|| until(at));
+            let long = done.saturating_sub(begun) >= UNTIL_A_BREATH;
+            Ok(if long && until.is_some() {
+                Turn::Ends(Rest::AfterABreath)
             } else {
-                Turn::FoundNothing
+                Turn::FoundNothing(until)
             })
         });
-        so_far(done, all)
+        match all {
+            Ok(Rest::AfterABreath) => Ok(None),
+            Ok(Rest::Nothing) | Err(_) => so_far(*done, all.map(|_| ())).map(Some),
+        }
     }
     /// What poll(2) finds.
     pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
@@ -555,7 +602,7 @@ pub(crate) fn set_size<S: Sys>(
     let ring = Ring::new(&mut cx.at, size)?;
     let turn = pipe.turn(&mut cx.at, &cx.me, |now, _| {
         now.moves_into(ring)?;
-        Ok(Turn::Over)
+        Ok(Turn::Ends(Rest::Nothing))
     });
     turn.map(|_| size).map_err(|why| why.early(cx))
 }
@@ -583,7 +630,7 @@ pub(crate) fn pipe<S: Sys>(
         cx,
         me,
         args.to.read(),
-        CloseOnExec(false),
+        CloseOnExec(wrong!(PipeMarksItsEnds)),
         FileFlags::default(),
     )
 }
@@ -604,7 +651,7 @@ where
 {
     let flags = args.flags.read()?.flags();
     // A pipe of packets.
-    if flags.has(OpenFlag::DIRECT) {
+    if flags.has(OpenFlag::DIRECT) && !wrong!(PacketsAreBytes) {
         return Err(Early::Unwritten);
     }
     let closes = CloseOnExec(flags.has(OpenFlag::CLOEXEC));
@@ -631,6 +678,8 @@ fn new_pipe<S: Sys>(
         |cx, fds| {
             let (reading, writing) = linux.pipes.open(&mut cx.at)?;
             let mut end = |what, access| {
+                let forgets = wrong!(AWriterForgetsItsFlags) && matches!(access, Access::Write);
+                let both = if forgets { FileFlags::default() } else { both };
                 let file = Ref::new(&mut cx.at, &linux.files, OpenFile::new(what, access))?;
                 file.change_flags(&mut cx.at, |flags| *flags = both);
                 Ok::<_, Early>(Descriptor { file, closes })

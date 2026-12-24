@@ -1,5 +1,7 @@
 //! What can go wrong in `files.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// `readv` stops once it has read a page.
+    AReadEndsWithAPage => ["carrick-ladder one_read_fills_many_buffers" says "how one process with both ends of a pipe ended"];
     /// A program without file locks still gets to them through `fcntl`.
     LocksStayReachable => ["carrick-guest-linux calls::locks_go_with_their_feature" says "without file locks"];
     /// `dup3` finds that a descriptor is bad before it looks at the flags.
