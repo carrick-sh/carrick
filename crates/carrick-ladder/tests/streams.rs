@@ -924,6 +924,8 @@ fn a_question_for_a_command_that_is_dropped_stops_the_kernel() {
 fn no_stream_left_is_no_memory() {
     /// As many as the slots will do for.
     const STREAMS: usize = (carrick_wire::SLOTS - 2) / 3;
+    /// Two outputs. A program's end would wait for the `Close` of its input.
+    const EACH: usize = 2;
     /// Each time that the kernel has nothing to do, it looks at every stream there is. With some programs side by side
     /// that comes less often. With many it looks at all of those, too.
     const AT_ONCE: usize = 10;
@@ -933,7 +935,7 @@ fn no_stream_left_is_no_memory() {
         let code = code(&[LEAVE]);
         let mut closes = Vec::new();
         let run = |host: &mut Host, closes: &mut Vec<Asked>, programs: usize| {
-            (1..=programs as u32).for_each(|job| launch(host, job, [1, 2, 3], &code));
+            (1..=programs as u32).for_each(|job| launch(host, job, [0, 1, 2], &code));
             let mut last = BTreeMap::new();
             while let Some(asked) = host.next_request() {
                 if let Request::Report { job, news, .. } = asked.request {
@@ -947,11 +949,11 @@ fn no_stream_left_is_no_memory() {
             }
             last.into_values().collect::<Vec<_>>()
         };
-        const { assert!((STREAMS / 3).is_multiple_of(AT_ONCE)) }
-        for _ in 0..STREAMS / 3 / AT_ONCE {
+        const { assert!((STREAMS / EACH).is_multiple_of(AT_ONCE)) }
+        for _ in 0..STREAMS / EACH / AT_ONCE {
             assert_eq!(run(&mut host, &mut closes, AT_ONCE), [EXITED; AT_ONCE]);
         }
-        assert_eq!(closes.len(), STREAMS / 3 * 3);
+        assert_eq!(closes.len(), STREAMS / EACH * EACH);
         let none = News::NotStarted(StartError::NoMemory);
         assert_eq!(
             run(&mut host, &mut closes, 1),

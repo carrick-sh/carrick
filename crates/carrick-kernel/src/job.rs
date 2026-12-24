@@ -4,15 +4,15 @@
 //! |---|---|---|
 //! | loading | `Loaded` at the process's gate | `Loaded` |
 //! | running | the last process of its container to leave | |
-//! | emptying | `Taken` on each of its streams: every byte that was written | |
+//! | emptying | `LetGo` on its input, and `Taken` on each output: every byte that was written | |
 //! | reporting | the one slot for reports | `Ended`, or why there's no program |
 //!
 //! If there is no program, it's emptying at once. Nothing was written then, but the host has to know each stream
 //! before it hears that the job is over.
 #![deny(clippy::todo)]
 use crate::{
-    AllIdle, Census, Channel, Finding, Flow, FlowGot, FlowWant, InFlight, Kernel, Kill, OutGot,
-    OutWant, OwnedSlot, Process, Requests, Stream, ThisCpu,
+    AllIdle, Census, Channel, Finding, Flow, FlowGot, InFlight, Kernel, Kill, OutGot, OwnedSlot,
+    Process, Requests, Stream, ThisCpu,
     host::Reports,
     process::{Got, Members, Want},
 };
@@ -174,19 +174,8 @@ impl<S: Sys> Job<S> {
         });
         match next {
             Some(stream) => {
-                let all = if wrong!(WaitsForTheLastEnd) {
-                    u64::MAX
-                } else {
-                    stream.gate.with(at, |flow, _| flow.written())
-                };
-                let all = all.saturating_sub(wrong!(OneByteLess).into());
-                let bytes = &stream.gate;
-                bytes.enrol(
-                    at,
-                    this,
-                    |job: &Self| &job.bytes,
-                    FlowWant::Out(OutWant::Taken(all)),
-                )
+                let want = stream.gate.with(at, |flow, _| flow.last_want());
+                (stream.gate).enrol(at, this, |job: &Self| &job.bytes, want)
             }
             None => Job::report(this, at, must(news, "a job is over, and nobody said how")),
         }
@@ -233,7 +222,7 @@ impl<S: Sys> Observer<Flow<S>> for Job<S> {
     type Ref = Ref<Self>;
     fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, got: FlowGot) {
         match got {
-            FlowGot::Out(OutGot::Taken) => Job::empty_the_next(this, at),
+            FlowGot::Out(OutGot::Taken) | FlowGot::LetGo => Job::empty_the_next(this, at),
             FlowGot::Out(_) | FlowGot::ToAsk(_) | FlowGot::In(_) => {
                 stop("a job only waits until its bytes are gone")
             }

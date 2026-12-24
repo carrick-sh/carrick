@@ -229,7 +229,7 @@ impl<S: Sys> Stream<S> {
     ) -> Result<OutGot, Ended> {
         match self.channel.gate.wait(at, me, FlowWant::Out(want), until)? {
             FlowGot::Out(got) => Ok(got),
-            FlowGot::ToAsk(_) | FlowGot::In(_) => stop(ANOTHER),
+            FlowGot::ToAsk(_) | FlowGot::In(_) | FlowGot::LetGo => stop(ANOTHER),
         }
     }
     /// What a write would find now. It waits for nothing, and a moment later it may be otherwise.
@@ -365,7 +365,7 @@ impl<S: Sys> Stream<S> {
     ) -> Result<InGot, Ended> {
         match self.channel.gate.wait(at, me, FlowWant::In(want), until)? {
             FlowGot::In(got) => Ok(got),
-            FlowGot::ToAsk(_) | FlowGot::Out(_) => stop(ANOTHER),
+            FlowGot::ToAsk(_) | FlowGot::Out(_) | FlowGot::LetGo => stop(ANOTHER),
         }
     }
     /// What a read would find now. It waits for nothing. If there is nothing, the host hears that somebody wants bytes, as with
@@ -666,10 +666,27 @@ impl<S: Sys> Flow<S> {
     fn incoming_mut(&mut self) -> &mut Incoming<S> {
         must(self.incoming.as_mut(), ONE_WAY)
     }
+    /// What a job waits for before it says that its program is over.
+    ///
+    /// Of an output, all that was written has to be gone. Of an input, the host mustn't be about to bring anything: whoever hears of
+    /// the end gives the next bytes to somebody else.
+    pub(crate) fn last_want(&self) -> FlowWant {
+        if self.incoming.is_some() && !wrong!(TheEndLeavesARecvOut) {
+            return FlowWant::LetGo;
+        }
+        let all = if wrong!(WaitsForTheLastEnd) {
+            u64::MAX
+        } else {
+            self.written()
+        };
+        FlowWant::Out(OutWant::Taken(
+            all.saturating_sub(wrong!(OneByteLess).into()),
+        ))
+    }
     /// How much has ever been written. Nobody writes to an input.
     ///
     /// Bare until #4616: a position in the stream, in bytes.
-    pub(crate) fn written(&self) -> u64 {
+    fn written(&self) -> u64 {
         self.out.as_ref().map_or(0, |out| out.written)
     }
     /// How many bytes are written and not sent.
@@ -779,11 +796,14 @@ pub(crate) enum FlowWant {
     ToAsk,
     Out(OutWant),
     In(InWant),
+    /// A job: the host has let go of it, too. If some program still has the stream, there is nothing to wait for.
+    LetGo,
 }
 pub(crate) enum FlowGot {
     ToAsk(ToAsk),
     Out(OutGot),
     In(InGot),
+    LetGo,
 }
 /// What the channel does next.
 pub(crate) enum ToAsk {
@@ -869,6 +889,8 @@ impl<S: Sys> State for Flow<S> {
             FlowWant::ToAsk => self.may_send() || self.may_receive() || self.may_close(),
             FlowWant::Out(want) => self.ready_out(want),
             FlowWant::In(want) => self.ready_in(want),
+            // It answers all that it had for the stream before it answers the `Close`.
+            FlowWant::LetGo => !self.hung_up || self.over && self.control.is_some(),
         }
     }
     fn take(&mut self, want: &FlowWant) -> FlowGot {
@@ -876,6 +898,7 @@ impl<S: Sys> State for Flow<S> {
             FlowWant::ToAsk => FlowGot::ToAsk(self.ask()),
             FlowWant::Out(want) => FlowGot::Out(self.take_out(want)),
             FlowWant::In(want) => FlowGot::In(self.take_in(want)),
+            FlowWant::LetGo => FlowGot::LetGo,
         }
     }
 }

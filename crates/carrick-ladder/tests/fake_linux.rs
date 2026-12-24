@@ -8,11 +8,11 @@ use carrick_kernel::{
 };
 use carrick_ladder::{
     alone::alone,
-    fake_cpu::{FakeCpu, Host, Step, total},
+    fake_cpu::{Asked, FakeCpu, Host, Step, total},
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
-        Dice, EXITED, KILLED, PAGE, Part, Slow, THERE, boot_linux, boot_with, code, kill, launch,
-        launch_as, linux_file, linux_files, linux_program, only_one_is_at, refused, stop,
+        DONE, Dice, EXITED, KILLED, PAGE, Part, Slow, THERE, boot_linux, boot_with, code, kill,
+        launch, launch_as, linux_file, linux_files, linux_program, only_one_is_at, refused, stop,
         with_a_fourth, with_a_third,
     },
     toy::{TOY, Toy, ToyRegs, load_code},
@@ -1546,6 +1546,8 @@ fn a_signal_ends_a_read_of_the_input() {
             all.moves(READ, [0, 100], OWN, bytes(100));
             all.ends();
             let begins = all.here();
+            // A CPU that is held hears no answer, so the host's to the `Open` has to come before that.
+            all.moves(READ, [0, 1], OWN, bytes(1));
             all.forks(child, 2);
             all.comes_to(FIRST);
             all.asks([KILL, 2, number], ().into());
@@ -1557,6 +1559,8 @@ fn a_signal_ends_a_read_of_the_input() {
             host.hold(SECOND);
             let program = program(&all.0, begins.0);
             launch_as(&mut host, LINUX, job, [job, 0, 0], &program);
+            let first = slow.keep_the_recv(&mut host);
+            host.brings(first, b"1");
             let recv = slow.keep_the_recv(&mut host);
             only_one_is_at(&host, FIRST);
             host.let_go(FIRST);
@@ -1567,6 +1571,32 @@ fn a_signal_ends_a_read_of_the_input() {
             slow.serve(&mut host, |_, _| ());
             assert_eq!(slow.news.last(), Some(&(job, EXITED)), "signal {number}");
         }
+        stop(host)
+    })
+}
+/// A program is killed while the host looks for its bytes. Whoever hears of its end gives the next ones to somebody else, and this
+/// `Recv` mustn't take them. So the end comes once the host has let go of the input.
+#[test]
+fn an_end_leaves_no_recv_out() {
+    alone("an_end_leaves_no_recv_out", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        let mut all = Family::new();
+        let begins = all.here();
+        all.moves(READ, [0, 100], OWN, bytes(100));
+        all.ends();
+        let program = program(&all.0, begins.0);
+        launch_as(&mut host, LINUX, 1, [1, 0, 0], &program);
+        let recv = slow.keep_the_recv(&mut host);
+        kill(&mut host, 1);
+        let is_close = |_: &Slow, request: &Request| matches!(request, Request::Close { .. });
+        let closes = slow.keep(&mut host, is_close);
+        let [close] = <[Asked; 1]>::try_from(closes).expect("it closes its input");
+        let loaded = (1, News::Loaded);
+        assert_eq!(slow.news, [loaded], "it ends, and its `Recv` is still out");
+        host.answer(recv, refused(HostError::Closed));
+        host.answer(close, DONE);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news, [loaded, (1, KILLED)]);
         stop(host)
     })
 }

@@ -666,15 +666,14 @@ fn terminal() -> (File, File) {
     (first, second)
 }
 /// Nobody ever writes what the program waits for. It can be killed all the same, and the machine can stop. Whoever has the other end
-/// finds that nobody reads any more.
+/// finds at once that nobody reads any more.
 ///
 /// Sometimes the program hasn't got as far as its `read` yet. `a_reader_is_killed_and_the_next_gets_its_bytes` in `tests/inputs.rs`
 /// kills one that surely waits.
 #[test]
 fn an_input_that_never_comes() {
     fn nobody_reads(mut writes: PipeWriter) {
-        // More than any pipe holds. The input may be closed a moment after its program's end is known.
-        let why = writes.write_all(&[7; 1 << 20]);
+        let why = writes.write_all(b"x");
         let why = why.expect_err("somebody reads it");
         assert_eq!(why.kind(), ErrorKind::BrokenPipe);
     }

@@ -132,6 +132,9 @@ carrick_wire::mistakes! {
     /// A `Close` says how many requests came before it, and leaves out those for bytes.
     ACloseForgetsTheRecv => ["carrick-ladder a_close_overtakes_a_recv"
         says "requests about it have come before its `Close`"];
+    /// The host hears that a program is over, and still has its `Recv`. What somebody types then is lost.
+    TheEndLeavesARecvOut => ["carrick-ladder an_end_leaves_no_recv_out"
+        says "it ends, and its `Recv` is still out"];
     /// Nobody closes an input before the host has brought bytes, which may be never.
     ACloseWaitsForTheRecv => ["carrick-ladder a_close_overtakes_a_recv" says "it closes its input"];
     /// `poll` finds nothing in an input, and nobody asks the host for some. So it never finds anything.

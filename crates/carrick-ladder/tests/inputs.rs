@@ -193,15 +193,11 @@ fn a_close_overtakes_a_recv() {
         kill(&mut host, 1);
         let is_close = |_: &Slow, request: &Request| matches!(request, Request::Close { .. });
         let closes = slow.keep(&mut host, is_close);
-        assert_eq!(
-            slow.news,
-            [LOADED, (1, KILLED)],
-            "it waits for the host's bytes"
-        );
         let [close] = <[Asked; 1]>::try_from(closes).expect("it closes its input");
         host.answer(recv, refused(HostError::Closed));
         host.answer(close, DONE);
         slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news, [LOADED, (1, KILLED)]);
         stop(host)
     })
 }
