@@ -40,9 +40,9 @@ use core::{
 ///     // SAFETY: only an example.
 ///     unsafe {
 ///         let place = Checked::new(tlb, at, 8);
-///         let alone = seat.stop(tlb);
+///         let mut alone = None;
+///         seat.stop(tlb, &mut alone);
 ///         place.store(&[0; 8]);
-///         seat.go(alone);
 ///     }
 /// }
 /// ```
