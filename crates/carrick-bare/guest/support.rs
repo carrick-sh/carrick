@@ -171,26 +171,30 @@ fn entries(table: Frame) -> &'static [AtomicU64; PAGE / 8] {
     unsafe { A::window(table).cast().as_ref() }
 }
 
-/// The frame behind a page of the kernel's.
-pub fn frame_behind(at: usize) -> Frame {
+/// The entry for a page of the kernel's.
+pub fn kernel_entry(at: usize) -> &'static AtomicU64 {
     unsafe extern "C" {
         /// Every CPU layer's assembler calls it that.
         static kernel_root: [AtomicU64; PAGE / 8];
     }
-    let next = |table: &[AtomicU64; PAGE / 8], level: u32| {
-        let entry = table[at >> (12 + 9 * level) & (PAGE / 8 - 1)].load(Acquire);
-        // The kernel's own pages may lack the bit by which `decode` tells them from tables.
-        match Pte::decode(entry) {
-            Entry::Table(next) | Entry::Page(next, _) => next,
-            Entry::Absent => panic!("the kernel has nothing at {at:#x}"),
-        }
-    };
+    let index = |level: u32| at >> (12 + 9 * level) & (PAGE / 8 - 1);
     // SAFETY: it lives for ever, and all its uses are atomic.
     let mut table = unsafe { &kernel_root };
     for level in [3, 2, 1] {
-        table = entries(next(table, level));
+        table = entries(behind(&table[index(level)]));
     }
-    next(table, 0)
+    &table[index(0)]
+}
+/// The frame behind a page of the kernel's.
+pub fn frame_behind(at: usize) -> Frame {
+    behind(kernel_entry(at))
+}
+fn behind(entry: &AtomicU64) -> Frame {
+    // The kernel's own pages may lack the bit by which `decode` tells them from tables.
+    match Pte::decode(entry.load(Acquire)) {
+        Entry::Table(next) | Entry::Page(next, _) => next,
+        Entry::Absent => panic!("the kernel has nothing there"),
+    }
 }
 
 const CODE: Rights = Rights {

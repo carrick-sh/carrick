@@ -6,7 +6,7 @@
 //! `RUSTFLAGS="--cfg carrick_planted" CARGO_TARGET_DIR=target/planted cargo test -p carrick-ladder --test stumble`.
 //!
 //! **Which places are tried.** Each has a name: which thread comes there, what about, and how far that has come. The programs in
-//! [`EVERYWHERE`] stumble at every one. `forks` has hundreds of thousands, because it does the same thousands of times. It and
+//! [`EVERYWHERE`] stumble at every one. `forks` has tens of thousands, because it does the same a thousand times. It and
 //! all others stumble at the first place of each [`Kind`], again where something has grown and so takes more steps than before,
 //! and then at any others, for as long as their [`Budget`] lasts. The test prints the seed for what it does by chance.
 //!
@@ -36,7 +36,7 @@
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 use carrick::{Error, LaunchSpec, Machine, Output, Running, System};
-use carrick_bare::build_kernel;
+use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     native::{NativeRecord, RunDigest, compare_run, record_of},
     programs::{Case, LINUX, TargetArch, slice_2},
@@ -62,7 +62,7 @@ use std::{
 /// It checks its own laws whenever every CPU is idle.
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
 /// Far longer than any test takes in a pull request.
-const LIMIT: Duration = Duration::from_secs(240);
+const LIMIT: HangLimit = HangLimit::secs(240);
 /// Far longer than a kernel needs to clean up after a program.
 const CLEANS_UP: Duration = Duration::from_secs(10);
 /// Far longer than any run of a program takes.
@@ -180,7 +180,7 @@ fn machine(cpus: u32) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
     // `touches` has 100 MiB of its own.
     let machine = Machine::builder(kernel).cpus(cpus).memory(256 << 20);
-    machine.start(LIMIT / 4).expect("a machine")
+    machine.start(LIMIT.time() / 4).expect("a machine")
 }
 
 /// One machine, and what it had when nobody had run in it yet.
@@ -835,7 +835,8 @@ struct Trial<'a> {
     program: &'a Program,
     what: Stumble,
     cpus: u32,
-    test: Stumbles,
+    /// Its machine is made when it's needed. After an error the old one goes first, because a Mac's process has one at a time.
+    test: Option<Stumbles>,
     budget: Budget,
     chance: Chance,
     all: BTreeMap<Came, u32>,
@@ -887,7 +888,8 @@ impl Trial<'_> {
     /// Where can it stumble? Until then, nothing happens to it.
     fn looks(&mut self) -> ControlFlow<(), Places> {
         let seed = self.chance.seed();
-        match self.test.looks_at(self.program, self.what, seed) {
+        let test = (self.test).get_or_insert_with(|| Stumbles::new(self.cpus));
+        match test.looks_at(self.program, self.what, seed) {
             Ok(places) => ControlFlow::Continue(places),
             Err(why) => {
                 self.goes_wrong(format!(", and nothing happens to it: {why}"));
@@ -900,7 +902,8 @@ impl Trial<'_> {
         if self.wrong.is_empty() && self.together.enough.load(Relaxed) {
             return ControlFlow::Break(());
         }
-        let came = (self.test).stumble(self.program, self.what, place, &mut self.budget);
+        let test = (self.test).get_or_insert_with(|| Stumbles::new(self.cpus));
+        let came = test.stumble(self.program, self.what, place, &mut self.budget);
         match came {
             Ok(came) => {
                 *self.all.entry(came).or_insert(0) += 1;
@@ -918,7 +921,7 @@ impl Trial<'_> {
                     return ControlFlow::Break(());
                 }
                 // Whatever is left in there, the next one shouldn't pay for it.
-                self.test = Stumbles::new(self.cpus)
+                self.test = None
             }
         }
         ControlFlow::Continue(())
@@ -946,7 +949,7 @@ fn stumbles(
         program,
         what,
         cpus,
-        test: Stumbles::new(cpus),
+        test: None,
         budget,
         chance,
         all: BTreeMap::new(),

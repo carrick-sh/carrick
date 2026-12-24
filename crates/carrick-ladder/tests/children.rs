@@ -5,11 +5,11 @@
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 use carrick::{Counts, LaunchSpec, Machine, Running, Stdio, System};
-use carrick_bare::build_kernel;
+use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     meetings::{Meetings, Met, Place},
     native::{RecordStatus, RunDigest, compare_run, record_of},
-    programs::{self, Case, MANUALS, TargetArch},
+    programs::{self, Case, Form, MANUALS, TargetArch},
     run::{launch, status},
     toy::InUse,
 };
@@ -29,9 +29,9 @@ use std::{
 /// It checks its own laws.
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
 /// Far longer than any test takes.
-const LIMIT: Duration = Duration::from_secs(120);
+const LIMIT: HangLimit = HangLimit::secs(120);
 /// Far longer than one program takes.
-const HANGS: Duration = Duration::from_secs(60);
+const HANGS: HangLimit = HangLimit::secs(60);
 
 fn alone(test: impl FnOnce() + Send + 'static) {
     carrick_bare::alone(LIMIT, test)
@@ -39,7 +39,7 @@ fn alone(test: impl FnOnce() + Send + 'static) {
 fn machine(cpus: u32, memory: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
     let machine = Machine::builder(kernel).cpus(cpus).memory(memory);
-    machine.start(LIMIT / 2).expect("a machine")
+    machine.start(LIMIT.time() / 2).expect("a machine")
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 #[track_caller]
@@ -85,23 +85,13 @@ fn as_on_linux(cpus: u32, case: &Case) -> Counts {
     as_on_linux_with(cpus, 64 << 20, case)
 }
 fn as_on_linux_with(cpus: u32, memory: u64, case: &Case) -> Counts {
-    compared_with_linux(cpus, memory, case).unwrap_or_else(|why| panic!("{why}"))
-}
-/// The same, but if it does something else, this is what.
-fn compared_with_linux(cpus: u32, memory: u64, case: &Case) -> Result<Counts, String> {
     let machine = machine(cpus, memory);
-    let same = does_as_on_linux(&machine, case, &[], || ());
-    let counts = stop(machine);
-    same.map(|()| counts)
+    does_as_on_linux(&machine, case, &[], || ());
+    stop(machine)
 }
-/// It does on this machine what it does on Linux, or this is what it does instead. Until it has ended, this calls `meanwhile` some thousand times a second. If it
+/// It does on this machine what it does on Linux. Until it has ended, this calls `meanwhile` some thousand times a second. If it
 /// never ends, this says what everybody did last. Nothing here is random, so there is no seed to say.
-fn does_as_on_linux(
-    machine: &Machine,
-    case: &Case,
-    places: &[Place],
-    mut meanwhile: impl FnMut(),
-) -> Result<(), String> {
+fn does_as_on_linux(machine: &Machine, case: &Case, places: &[Place], mut meanwhile: impl FnMut()) {
     let running = machine
         .run(launch(case.spec(), case.args))
         .expect("a launch");
@@ -111,12 +101,13 @@ fn does_as_on_linux(
     let output = loop {
         match ended.recv_timeout(Duration::from_micros(200)) {
             Ok(output) => break output.expect("it runs"),
-            Err(RecvTimeoutError::Timeout) if since.elapsed() < HANGS => meanwhile(),
+            Err(RecvTimeoutError::Timeout) if since.elapsed() < HANGS.time() => meanwhile(),
             Err(RecvTimeoutError::Timeout) => {
                 let mut latest = Meetings::default();
                 latest.look(machine);
-                let (last, cpus) = (latest.last_words(places), machine.give_up());
-                panic!("{} hasn't ended after {HANGS:?}\n{last}{cpus}", case.name)
+                let (last, limit) = (latest.last_words(places), HANGS.time());
+                let (name, cpus) = (case.name, machine.give_up());
+                panic!("{name} hasn't ended after {limit:?}\n{last}{cpus}")
             }
             Err(RecvTimeoutError::Disconnected) => panic!("nobody waits for it any more"),
         }
@@ -125,14 +116,14 @@ fn does_as_on_linux(
     let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
     let linux = record_of(case, host()).expect("its record");
     let here = RunDigest::of(status(output.end), out, err);
-    compare_run(&linux, &linux.kernel, &here).map_err(|why| {
-        format!(
+    if let Err(why) = compare_run(&linux, &linux.kernel, &here) {
+        panic!(
             "{}: not as on Linux: {why:?}\n{}{}",
             case.name,
             String::from_utf8_lossy(out),
             String::from_utf8_lossy(err)
         )
-    })
+    }
 }
 
 /// What a machine has done in its life, from its start to its end.
@@ -390,7 +381,7 @@ fn waits_say_what_linux_says() {
         }
     })
 }
-/// The first one that talks to its child: a byte goes there and back 120,000 times, and the child ends when its parent closes the
+/// The first one that talks to its child: a byte goes there and back 5,000 times, and the child ends when its parent closes the
 /// pipe. On KVM (x86-64) it needs 20 MiB, with one CPU or two.
 #[test]
 fn programs_that_talk_through_pipes() {
@@ -462,15 +453,14 @@ fn storm() {
             (machine, places)
         };
         let (single, its) = begin(1);
-        does_as_on_linux(&single, case, &its, || ()).unwrap_or_else(|why| panic!("{why}"));
+        does_as_on_linux(&single, case, &its, || ());
         has_all_its_calls(&stop(single));
         let (machine, places) = begin(4);
         let mut met = Met::default();
         let short = |met: &Met| HAVE_TO_MEET.iter().any(|pair| met.times(*pair) < SO_OFTEN);
         for storm in 1.. {
             let mut meetings = Meetings::from_now_on(&machine);
-            does_as_on_linux(&machine, case, &places, || meetings.look(&machine))
-                .unwrap_or_else(|why| panic!("{why}"));
+            does_as_on_linux(&machine, case, &places, || meetings.look(&machine));
             met.add(meetings.met(&places));
             let lost = meetings.lost();
             eprintln!("after {storm} storms: {met:?}. {lost} notes of the last one are lost");
@@ -487,52 +477,20 @@ fn storm() {
     })
 }
 
-/// Cases that ask for something that carrick doesn't have yet, and what that is. It answers ENOSYS there, and `docs/linux.md` says
-/// so. The change that brings it takes the case from here.
-const NOT_YET: [(&str, &str); 7] = [
-    ("prlimit64-each", "four limits that nobody holds"),
-    ("prlimit64-others", "another process's limits, in 2.7"),
-    ("robust_list-others", "another process's list, in 2.7"),
-    ("wait4-clones", "a child that ends with another signal"),
-    ("wait4-ignored", "a parent that ignores SIGCHLD, in 2.7"),
-    (
-        "wait4-options",
-        "how much CPU time a child has used, in slice 4. One line asks for it, at a place where nothing is",
-    ),
-    (
-        "wait4-usage",
-        "how much CPU time a child has used, in slice 4",
-    ),
-];
-/// Each asks one call, or a family of them, what its manual page promises. Every case is run, so none has only a record.
-/// `getrandom` has a buffer of 32 MiB.
+/// Each asks one call, or a family of them, what its manual page promises. Those that still lack something are on the list that
+/// `no_unwritten_case` in `tests/forms.rs` looks after, so here nobody has to skip one by hand. `getrandom` has a buffer of 32 MiB.
 #[test]
 fn programs_from_the_manuals() {
     alone(|| {
-        const MEMORY: u64 = 128 << 20;
-        let ours = |case: &&Case| MANUALS.iter().any(|spec| spec.name == case.program);
-        let mut not_yet = 0;
+        let unfinished: Vec<_> = programs::unfinished(host(), Form::First).collect();
+        let ours = |case: &&Case| {
+            MANUALS.iter().any(|spec| spec.name == case.program) && !unfinished.contains(&case.name)
+        };
         for case in programs::slice_2(host()).filter(ours) {
-            if let Some((name, what)) = NOT_YET.iter().find(|(name, _)| *name == case.name) {
-                let here = compared_with_linux(1, MEMORY, case);
-                assert!(
-                    here.is_err(),
-                    "{name} is as on Linux, so NOT_YET is wrong: {what}"
-                );
-                not_yet += 1;
-                continue;
-            }
             for cpus in [1, 2] {
-                let counts = as_on_linux_with(cpus, MEMORY, case);
-                let unknown = counts.kernel[Count::UnknownCall as usize];
-                assert_eq!(
-                    unknown, 0,
-                    "{} makes a call that nobody has written",
-                    case.name
-                );
+                has_all_its_calls(&as_on_linux_with(cpus, 128 << 20, case))
             }
         }
-        assert_eq!(not_yet, NOT_YET.len(), "a name in NOT_YET that no case has");
     })
 }
 

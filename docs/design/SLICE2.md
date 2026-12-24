@@ -109,7 +109,7 @@ DOOR says that an unwritten *call* answers ENOSYS and is counted. In this slice 
 | `exitfork`, `subshell` | a parent that ignores SIGCHLD forks while its children exit; a child exits while its own child forks | #4386, rewritten from C. The original retries with `usleep`, which is slice 4's call. Ours retries with `sched_yield` |
 | `inherits` | process 1 sleeps until any child has ended, and then one ends that has up to 20 children itself, 1,000 times | #4694, for F4 |
 | `orphans` | two parents with 80 children each end at the same moment, 60 times; process 1 ends while its children fork without a pause | #4694, for 2.6 |
-| `rewrite` | #4394: 64 MiB, forked and wholly rewritten, six times | #4394, rewritten from C |
+| `rewrite` | #4394: 64 MiB, forked and wholly rewritten, six times. How often is its argument | #4394, rewritten from C |
 | `untouched` | the private cases of `fork_untouched_anon.c`: pages that nobody had touched before the fork | row 5. Its other cases need `MAP_SHARED` or a file |
 | `pipes` | a full pipe with a blocked writer; whole small writes from four writers; the end of the data; a reader that has gone | new, because no program on the list ever fills a pipe |
 | `kills` | a deadly signal to a child that computes, reads, waits, has ended, or has blocked it. The same to process 1 | new |
@@ -117,7 +117,8 @@ DOOR says that an unwritten *call* answers ENOSYS and is counted. In this slice 
 | `thousand` | 1,000 children alive at once, each blocked in a `read` | D7 |
 | `pages`, `sleepers` | how a pipe keeps its bytes, and what others see of a writer that sleeps | 2.5, for #4662 |
 | `again` | a program that goes on after ENOMEM, and after a child of its has been killed for want of memory. It makes sure that a refused call has done nothing | 2.8 |
-| `storm`, `forks`, `pingpong` | the demonstration, and two timed programs | D7 |
+| `storm`, `forks`, `pingpong` | the demonstration, and two timed programs. How often those two do it is their argument: little in a test, much for `against-docker` | D7 |
+| `in_a_child` | no program by itself, but a few instructions that go in front of one. They fork, the child goes on as the program, and its parent waits for it and says how it ended | 2.10 |
 
 - **Where the programs are kept.** The 36 use Rust's standard library and are about 440 KB each. *I'd commit one compressed archive for each CPU.* They all contain the same library, so it should shrink well *(inferred)*. Every machine then runs the same bytes, and a test on Linux builds them again and compares, as for `hello`.
 
@@ -552,13 +553,15 @@ impl<S: Sys> Files<S> {
 | 1,024 | 291 µs, 59,468 steps | 12 µs, at most 4,044 steps | 0.36 ms | 0.30 ms |
 | 524,288 | 404 ms, 63,438,978 steps | 11 µs, at most 8,130 steps | 519 ms | 361 ms |
 
-`no_hold_is_long` keeps that, in steps and not in time: with 30,000 files, none of what a table does holds the lock for more than 20,000, but for the search below.
+`no_hold_is_long` keeps that, in steps and not in time, for all that a table does with 30,000 files.
 
 **A call that makes new files reserves their numbers first** (`open_new`, #4653), as `pipe2` does, and `open` in slice 3. A number in the table is either open or reserved. `make` gets the numbers once all of them are reserved, so EMFILE comes before anything is made. It may copy to the program, wait and fail. Then all of them get their files in one hold, which needs no memory, or all are free again. No call can forget one, because it never has more than the numbers inside `make`.
 
 What others see of a reserved number is what Linux 7.0 on x86-64 says of an `open` of a FIFO that still waits: EBADF for `close`, `fcntl` and `dup`, EBUSY for `dup2` onto it, the next free number is above it, and it is free in a child. `close_range` doesn't close it, but `CLOSE_RANGE_CLOEXEC` marks it, and its file has the mark later. *One thing is stricter than on Linux:* no child ever gets one end of a pipe without the other. On Linux 1 of 204,796 did *(by the review of #4734, by hand)*. `docs/linux.md` has it too.
 
-**The search for the lowest free number** begins where the table is no longer full from 0 on. So a process that opens 524,288 files doesn't look at all of them each time. Two searches still walk over all that are taken, in one hold: one from another number than 0, and the first one after a low number was free and is taken again. With 524,288 that is about 9.4 million steps and 70 to 110 ms. A program can get there today, because it may raise its own limit. #4652 has what shortens it, and it comes next.
+**The search for the lowest free number goes one way down,** from any number on (`Map::lowest_free`). Each entry of the table knows the highest numbers of its part that have no gap between them (`Row`). So the search sees at each entry whether anything is free below it. Before, it went past every number that was taken: with 524,288 open files 9.4 million steps and 69 ms, now 76 steps and 0.9 µs. With 1,024 it was 41 µs, and is 0.5 µs. In return a change at the end of the table has to be told to every entry above it. So a map goes back up the way it came down, and no longer starts at its top for each level (`Down`).
+
+**A checked kernel stops after a hold with more than 6,000 steps** (`STEPS_IN_ONE_HOLD`), whoever has the lock. `a_full_table_holds_nobody_up` asks for that with a whole program.
 
 *It has* `read`, `readv`, `write`, `writev`, `close`, `close_range`, `dup`, `dup2`, `dup3`, `fcntl` (duplicate, descriptor flags, file flags), `fstat`, and `poll` and `ppoll`, which look once. A `poll` with a time to wait that finds nothing is an unwritten case until slice 5. Descriptor 0 is the null device (D7). What `fstat` says about it is in 2.0's table *(record)*. An output is a pipe to `fstat`, as it is under Docker *(record: `descriptors`)*, and its inode is the stream's own number.
 
@@ -572,7 +575,7 @@ What others see of a reserved number is what Linux 7.0 on x86-64 says of an `ope
 
 *Tests of a long list:* `manyfiles`, `no_memory_for_a_long_list`, and `a_kill_ends_a_long_poll_while_it_copies`, `a_kill_ends_a_long_poll_while_it_looks` and `a_kill_ends_a_long_poll_while_it_tells` in `carrick-ladder/tests/long_calls.rs`. *Planted:* `AListEndsAt2MiB`, `ALongListIsCutShort`, `ALongListNeverBreathes`.
 
-*Tests of the table:* `what_a_file_is`, `what_a_look_finds`, `a_descriptor_outlives_its_number`, `the_lowest_free_number`, `each_number_is_the_lowest` (against a plain search, after thousands of steps), `a_file_over_another_number`, `a_copy_shares_the_flags`, `a_copy_of_very_many`, `close_on_exec_belongs_to_the_number`, `an_exec_closes_only_what_asked`, `no_memory_for_a_descriptor`. Where two CPUs meet: `two_never_get_one_number`, `a_close_beside_a_dup`, `two_that_dup_crosswise`, `a_copy_is_of_one_moment`, `two_copies_beside_any_change` (two forks at once, after thousands of steps), `a_file_on_the_move_is_in_every_copy`, `a_file_comes_beside_a_fork` (for a number that was reserved), `each_fork_has_its_own_number`, `two_cpus_with_one_table`. And `no_hold_is_long`. For `close_range`: `a_range_is_closed_or_marked`, with `RangeHasNoEnd` and `CloseRangeAlwaysCloses`. For reserved numbers: `a_reserved_number_is_nobodys`, `two_numbers_or_none`, `a_reserved_number_needs_no_more_memory`, `the_second_number_is_the_lowest_too`, and where two CPUs meet, `an_undone_call_closes_no_strangers_file` and `a_child_gets_both_files_or_none`, with `AReservationIsALook`, `CloseTakesAReservedNumber`, `DupCoversAReservedNumber`, `ACopyHidesWhatWasReserved`, `NobodyMarksAReservedNumber`, `AReservedNumberIsLost`, `NoNumberIsHeardOfLate`, `FillNeedsMemory` and `FillsOneByOne`. *Planted:* `NumberFromTheTop`, `CloseHidesTheNumber`, `GapIsForgotten`, `NumberBeforeItsRoom`, `CloseLeavesTheFile`, `DupOverInTwoSteps`, `NoRoomClosesTheOld`, `DupKeepsCloseOnExec`, `CopyForgetsTheNewest`, `CopyInSteps`, `CopyInOneHold`, `ACopyKeepsWhatWasClosed`, `ACopyMissesTheMark`, `NoCopyHearsOfAnExec`, `ACopyPassesOverWhatIsReserved`, `AFailedForkLeavesItsCopy`, `NoCopysNumberIsFreeAgain`, `ExecClosesNothing`, `EveryOutputIsOneFile`. In the kernel: `a_look_at_a_stream` and `a_look_at_a_broken_stream`, with `AByteLooksLikeRoom` and `LooksUnbroken`. The first plan's `DupCopiesTheFlags` doesn't build, because nobody can clone an `OpenFile`.
+*Tests of the table:* `what_a_file_is`, `what_a_look_finds`, `a_descriptor_outlives_its_number`, `the_lowest_free_number`, `each_number_is_the_lowest` (against a plain search, after thousands of steps), `a_file_over_another_number`, `a_copy_shares_the_flags`, `a_copy_of_very_many`, `close_on_exec_belongs_to_the_number`, `an_exec_closes_only_what_asked`, `no_memory_for_a_descriptor`. Where two CPUs meet: `two_never_get_one_number`, `a_close_beside_a_dup`, `two_that_dup_crosswise`, `a_copy_is_of_one_moment`, `two_copies_beside_any_change` (two forks at once, after thousands of steps), `a_file_on_the_move_is_in_every_copy`, `a_file_comes_beside_a_fork` (for a number that was reserved), `each_fork_has_its_own_number`, `two_cpus_with_one_table`. And `no_hold_is_long`, with `CopyInLongPieces`, `AFailedCopyGoesUnderTheLock` and `ReservedNumbersGoUnderTheLock`. For `close_range`: `a_range_is_closed_or_marked`, with `RangeHasNoEnd` and `CloseRangeAlwaysCloses`. For reserved numbers: `a_reserved_number_is_nobodys`, `two_numbers_or_none`, `a_reserved_number_needs_no_more_memory`, `the_second_number_is_the_lowest_too`, and where two CPUs meet, `an_undone_call_closes_no_strangers_file` and `a_child_gets_both_files_or_none`, with `AReservationIsALook`, `CloseTakesAReservedNumber`, `DupCoversAReservedNumber`, `ACopyHidesWhatWasReserved`, `NobodyMarksAReservedNumber`, `AReservedNumberIsLost`, `NoNumberIsHeardOfLate`, `FillNeedsMemory` and `FillsOneByOne`. *Planted:* `NumberFromTheTop`, and in `carrick-mem` `ARowHidesAGap`, `EachNumberIsLookedAt` and `TheWayUpEndsEarly`, `NumberBeforeItsRoom`, `CloseLeavesTheFile`, `DupOverInTwoSteps`, `NoRoomClosesTheOld`, `DupKeepsCloseOnExec`, `CopyForgetsTheNewest`, `CopyInSteps`, `CopyInOneHold`, `ACopyKeepsWhatWasClosed`, `ACopyMissesTheMark`, `NoCopyHearsOfAnExec`, `ACopyPassesOverWhatIsReserved`, `AFailedForkLeavesItsCopy`, `NoCopysNumberIsFreeAgain`, `ExecClosesNothing`, `EveryOutputIsOneFile`. In the kernel: `a_look_at_a_stream` and `a_look_at_a_broken_stream`, with `AByteLooksLikeRoom` and `LooksUnbroken`. The first plan's `DupCopiesTheFlags` doesn't build, because nobody can clone an `OpenFile`.
 
 *Yardstick:* `fcntlstdio`. *Done when* it passes with 2.4, and our own `descriptors` and `null` before that. That one needs no pipe and no child.
 
@@ -820,7 +823,7 @@ pub enum Spots { Nowhere { .. }, At(Place), From(Place), Often { .. } }
 
 *`sched_yield` came first.* It is `Cx::give_way`. `pipes`, `sleepers` and `exitfork` call it while they wait for something that another process has to do. If it did nothing, they would keep the CPU from that process until slice 4 brings time slices. Two loops like that at once had both CPUs of a small machine for ever (#4794). `a_yield_costs_exactly_this` counts the switches on one CPU. *Planted:* `AYieldKeepsTheCpu`.
 
-*Files:* `carrick-ladder/tests/ladder.rs`, `src/bin/against-docker.rs`.
+*Files:* `carrick-ladder/tests/ladder.rs`, `tests/forms.rs`, `src/forms.rs`, `src/bin/against-docker.rs`.
 
 | Test | What it shows |
 |---|---|
@@ -830,6 +833,16 @@ pub enum Spots { Nowhere { .. }, At(Place), From(Place), Often { .. } }
 | `a_fork_costs_exactly_this`, `a_pipe_costs_exactly_this` | the counts below, on one CPU and on two |
 | `every_form_of_every_program` | as first process, forked child, and exec'd child |
 | `no_unwritten_case` | `UnknownCall` is 0 for each listed program |
+
+**Every form of every program,** in `tests/forms.rs`. Each case of the slice's list runs on a machine of its own with two CPUs, first as process 1 and then as a child of it. For the second, `src/forms.rs` puts `in_a_child` in front of the program, in its file: the code and a longer table of segments come behind everything that was there, so the program finds itself where it always is, with the stack and the registers that a program starts with. Only process 1 forks there. So a program that becomes itself doesn't do that once more. Real Linux runs the same files, in `a_child_does_what_process_1_does`. There 68 of x86-64's 81 cases say in a child what they say as process 1, and need no second record. The other 13, and `mailboxregs` on arm64, ask for what only process 1 has: signals from inside its container don't end it, it inherits orphans, it has no parent, and it can't have a sibling. Each of those has a record of its own, such as `kills-in-a-child`. `groups` and `regroup` are all about process 1, and the numbers that they print would change from run to run in a child. So there they only say that they have to be process 1.
+
+A case that asks for something unwritten can't do what it does on Linux. So the test looks at `UnknownCall`: if that stays 0, the case has to say exactly what its record says, and otherwise it only counts as unfinished. Nobody has to put a new program anywhere but on the slice's list, and once somebody writes the last call that a program lacks, it is compared. What such a program did wrong before it made that call shows only then.
+
+`UNFINISHED` in `src/programs.rs` names those that still lack something, 50 of 81 on x86-64. `no_unwritten_case` wants exactly these, for each form. A case that lacks something in one form only, or on one CPU, says so there. Each name has to be a case, or nothing could ever take it off. So whoever writes the last call that a program lacks has to take it off, and it can't fall back unnoticed after that. **To close the slice, that list has to be empty.** The third form, after an `execve`, joins with F5.
+
+Compared are both outputs, byte for byte, and how the program ended. In which order the two outputs came isn't, nor how long it all took. A program that hasn't ended after 20 seconds is named, with what the CPUs did, and the others go on. All of it runs on two CPUs: `init` and `kills` have a child that computes for ever, so on one CPU they can't end before there are time slices. On our own arm64 CPU `getrandom` takes over 20 seconds, because it fills 32 MiB. `TOO_SLOW` in `src/soft_arm64.rs` names it, and only that CPU leaves it out. Every other case has three times as long there before it counts as hanging, as every test has (`HangLimit` in carrick-bare). How long each form took, and its longest case, stands in the log.
+
+*Planted:* `EverybodyIsProcess1`, `ACallGetsLost`, `AFinishedOneStaysListed`, `ANameWithoutACase`, `OnePlaceIsEverywhere`, `OneNeverEnds`, `ASlowOneIsNoCase`.
 
 **The storm has to be one.** A storm that is too small for two CPUs to do anything at the same moment shows nothing, and passes. So the test counts its meetings. Two calls meet if one of them has the kernel's lock at the moment when the other one wants it. The kernel has one lock under all its spinlocks, so then both have begun, neither is over, and two CPUs of the host really run. That two calls overlap in time isn't enough: on a host with one CPU they do that too, and there the test refuses to run.
 
@@ -871,7 +884,41 @@ On four CPUs, one storm begins after the other until two exits, two forks, a for
 - *On one CPU* both take 2 switches and wake nobody, because the only CPU is awake. *On two,* who sleeps depends on who is faster. For one byte nobody can sleep more than three times: the writer while the reader looks into the pipe, the reader until the byte is there, and the reader once more, because it's woken before the writer is quite done. So a byte there and back takes at most 6 switches and as many wakes, and a fork at most 5. Usually it's about 2 for a byte there and back. All the rest is exact there too.
 - *On any number of CPUs* no machine ever wakes a CPU more often than one takes a thread, and none calls the host more often than it has a request. The host counts those calls too, and both must have the same number. How many wakes there are still depends on who is faster, because a CPU that hasn't gone to sleep yet needs none. So the row `a_sleeping_cpu_is_woken_once` waits until a CPU surely sleeps, and wants exactly one wake for one thread, 10,000 times. *Planted:* `EachWakeTwice`, `ABellIsntCounted`, `RingsForNothing`.
 
-**Timed against Docker:** `forks`, `pingpong`, `rewrite`. At most twice as long, each by itself, on bare-metal KVM and on the m4.
+**Timed against Docker:** `forks` with 45,000 children, `pingpong` with 300,000 bytes, and `rewrite`. At most twice as long, each by itself, on bare-metal KVM and on the m4. A test of the same programs does far less.
+
+`against-docker` has three answers. If there are several programs, the worst one counts, and too slow is worse than no measure:
+
+| Answer | Ends with | When |
+|---|---|---|
+| good | 0 | carrick's slowest turn took at most twice as long as Docker's fastest *alone* |
+| too slow | 1 | carrick's fastest turn *alone* took more than twice as long as Docker's slowest |
+| no measure | 2 | anything else, and the cases below |
+
+*Alone* is a turn's time without all the CPU time that others took from it. Something that runs beside all turns can slow one side more than the other: Linux shares its CPUs out among groups, and Docker's containers have one of their own. Then the turns agree with each other on a wrong answer. So Linux's own counts are read right before and right after each program, inside the container for Docker's side. Whatever the two CPUs did, and wasn't for the program or for carrick, was taken from it, and so was what the host of a virtual machine kept for itself. A turn can't have waited longer than that for a CPU. So there is no limit for the load that somebody would have to guess: carrick is good only if it still is when Docker gets back all that it lost, and too slow only if it still is when carrick does. It doesn't see
+
+- others that make a cache cold or a core slower, and where Linux puts the processes. On real Linux `pingpong` took up to 1.5 times as long as its fastest turn although hardly anything was taken. That favours no side for long, and the turns show it;
+- a host that keeps time for itself and doesn't say so;
+- what a Mac takes from the virtual machine that Docker is in, and from carrick. The first can make a slow carrick good, and the second a good one too slow. So there whoever takes the number notes the load by hand, and the tool says so.
+
+The rule can be too strict, because it also counts what others had on a CPU that the program didn't want. That costs answers and makes none wrong.
+
+*Why the turns and not only the medians:* good and too slow each say the same as the medians would, and every single turn agrees. In between, the next run could say the other thing. If Docker takes 1.0 s once and 1.5 s nine times, and carrick 3.0 s, then the ratio of the medians is 2.00, and that isn't good. A limit for how much the turns may differ isn't needed: far from 2 no noise matters, and near 2 a little is too much.
+
+It's no measure either if
+
+- the program takes less than a second in Docker, because then its start counts for too much. The tool says how many rounds would do. Start it again with that number: `forks=90000`;
+- a program of the slice isn't timed yet, and nobody has named the ones to time;
+- another container runs at the start, or another copy of the tool, which `/tmp/carrick-against-docker.lock` shows;
+- carrick can't start a machine here;
+- on Linux, Docker's kernel isn't the host's, or carrick may not run on the two CPUs.
+
+If carrick doesn't write what the program writes in Docker, byte for byte, or doesn't end with 0, the tool stops with a panic, which is none of the three. `pingpong` with fewer rounds is faster, ends with 0 too, and may write just as many bytes.
+
+*The same two CPUs for both sides.* On Linux that's two cores which share a cache if there are such. Docker gets them with `--cpuset-cpus`, and the tool ties itself to them before it starts a machine, with all of carrick's own threads. So whatever else runs there slows both sides down. `--cpus 2` would only limit Docker's time: Linux then moves each new child to any CPU of the host, and that alone made `forks` up to 1.7 times as slow there. On a Mac nobody can be tied, and macOS moves the CPUs of Docker's machine and of carrick's alike. In each turn the tool looks whether all of carrick's threads are tied. If the host refuses to run one of carrick's CPUs, its thread may have only one of the two for a moment, and the turn says how often that was.
+
+The output begins with the date, carrick's commit, what in the tree has changed since then, and how much memory each side has: carrick's machine 1 GiB, and a container all that Docker's Linux has.
+
+*Planted:* `AnUnevenRunCounts`, `TheSidesAreSwapped`, `OneGoodOneIsEnough`, `TwoMayTimeAtOnce`, `NobodySaysWhatChanged`, `CarrickRunsAnywhere`, `NobodyMissesWhatWasTaken`, `NobodyElseWasBusy`, `StolenTimeIsNobodys`, `ANarrowOneIsntTied`.
 
 ### 3.4 Programs on the list that I doubted
 
@@ -1002,7 +1049,7 @@ All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL
 1. **The layout lock held alone for each broken page.** It is right, I think, but it stops every other fault and refused copy of that process meanwhile. For a large threaded program that forks, that may be too slow. Slice 4 will tell, and the fix stays inside one crate.
 2. **2.4 may be too large.** It has a loader, a first stack and a dozen calls. If it doesn't stay whole and small in review, the calls split from the loading.
 3. **Whether a fork can meet the target of twice Docker's time.** Nothing has been measured. `rewrite` pays a fault, a flush, a copy and four short holds of the kernel lock for each page *(inferred)*.
-4. **No time slices.** A program that computes keeps its CPU until slice 4. With two CPUs, two such children starve everybody else. None of the listed programs does that, but `storm` mustn't either.
+4. **No time slices.** A program that computes keeps its CPU until slice 4. With two CPUs, two such children starve everybody else. `init` and `kills` have one such child, so they need two CPUs until then. `storm` mustn't have any.
 5. **`families` as a model of an exit.** A fork beside a kill or a container's end has a few dozen orders, or some thousands with three CPUs, and all of 9 and 10 takes seconds. A whole exit takes the one kernel lock dozens of times, mostly to give memory back. So two exits side by side, as in 14, have far too many orders to try each. In `exits.rs` the processes do all but their family's part before they meet, and even that needs a limit: one or two forced switches. I tried three once, with a lock for each gate, for all but the one with two parents. All held.
 6. **Memory in `exitfork`.** The parent never waits, so many children can be alive at once. I estimate some 200 KiB for each at 64 MiB *(inferred)*. With 1 GiB that should do. If not, `fork` answers ENOMEM and the program tries again.
 7. **#4466 is still being corrected.** Its pull request's text still says 25 programs for slice 2, and its page says 36. I used the page.

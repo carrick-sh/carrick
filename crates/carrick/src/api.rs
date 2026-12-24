@@ -81,6 +81,12 @@ impl Machine {
     pub fn entry_refusals(&self) -> u64 {
         self.0.link.entry_refusals()
     }
+    /// How often this has happened so far. For a test that has to know it while a program still runs, and may never end.
+    #[doc(hidden)]
+    pub fn count_so_far(&self, what: Count) -> u64 {
+        let all = self.0.link.counts();
+        all.get(what as usize).copied().unwrap_or_default()
+    }
     /// What each CPU has noted last, for a test that has to know what they did at the same moment.
     #[doc(hidden)]
     pub fn trace(&self) -> Vec<Vec<Noted>> {
@@ -633,6 +639,7 @@ impl std::error::Error for ShutdownError {
 mod tests {
     use super::*;
     use crate::jobs::Pipe;
+    use carrick_bare::HangLimit;
     use carrick_bare::peer::{COMMAND_LEN, Step, data};
     use carrick_machine::{CpuId, RAM_BASE};
     use carrick_wire::{MOST_BYTES, Offer, Racy, Request, Slot, Span, StreamId, bytes_of};
@@ -640,7 +647,7 @@ mod tests {
 
     const RAM: u64 = 64 << 20;
     /// Far longer than any test takes.
-    const LIMIT: Duration = Duration::from_secs(20);
+    const LIMIT: HangLimit = HangLimit::secs(20);
 
     static KERNEL: LazyLock<Vec<u8>> =
         LazyLock::new(|| carrick_bare::build_kernel("carrick-bare", "peer"));
@@ -648,7 +655,7 @@ mod tests {
         Machine::builder(System::from_kernel_file(KERNEL.clone())).memory(RAM)
     }
     fn machine() -> Machine {
-        builder().start(LIMIT / 2).expect("a machine")
+        builder().start(LIMIT.time() / 2).expect("a machine")
     }
     /// Whatever the seed is, programs get random bytes that differ. So nobody else notices one that is easy to
     /// guess. That a byte is the same in all of these by chance happens once in 2^72 runs, for one place.
@@ -739,7 +746,9 @@ mod tests {
     fn a_panic_in_the_bell_is_an_error() {
         alone(|| {
             let start = |rings| {
-                builder().start_with(LIMIT, |link| Arc::new(Loose(link, Mutex::new(rings))))
+                builder().start_with(LIMIT.time(), |link| {
+                    Arc::new(Loose(link, Mutex::new(rings)))
+                })
             };
             // Before the kernel is up.
             fell_off(start(0).err().expect("nobody has rung"));
@@ -804,7 +813,7 @@ mod tests {
     #[test]
     fn a_machine_can_have_so_much_memory_and_no_more() {
         alone(|| {
-            let with = |bytes| builder().memory(bytes).start(LIMIT / 2);
+            let with = |bytes| builder().memory(bytes).start(LIMIT.time() / 2);
             let most = |bytes| match with(bytes).err() {
                 Some(Error::TooMuchMemory { most }) => most,
                 other => panic!("{bytes:#x} bytes: {other:?}"),
@@ -831,7 +840,7 @@ mod tests {
         };
         alone(move || {
             handle(nothing as extern "C" fn(i32) as usize);
-            let why = builder().start(LIMIT / 2).err();
+            let why = builder().start(LIMIT.time() / 2).err();
             handle(libc::SIG_DFL);
             assert!(
                 matches!(why, Some(Error::SignalInUse(libc::SIGSTKFLT))),
@@ -846,7 +855,7 @@ mod tests {
     fn a_second_machine_is_refused_by_name() {
         alone(|| {
             let first = machine();
-            let why = builder().start(LIMIT / 2).err();
+            let why = builder().start(LIMIT.time() / 2).err();
             assert!(matches!(why, Some(Error::OneMachinePerProcess)), "{why:?}");
             first.shutdown(Duration::ZERO).expect("it stops");
             machine().shutdown(Duration::ZERO).expect("it stops");

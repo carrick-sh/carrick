@@ -26,15 +26,21 @@ pub const fn low_byte(n: u64) -> u8 {
     n as u8
 }
 
+/// A number of a row in which they are given out, the lowest free one first, as descriptors are.
+pub trait InARow: Copy + Ord {
+    /// The one right after it. `None` after the last that there can be.
+    fn after(self) -> Option<Self>;
+}
+
 /// Cases that cross the wire as numbers. None is 0, which is what a place holds that nobody has written.
 ///
 /// There is one list, so a case that can be sent can also be read.
 macro_rules! numbered {
-    ($(#[$about:meta])* pub enum $name:ident { $($(#[$what:meta])* $case:ident = $number:literal,)+ }) => {
+    ($(#[$about:meta])* $see:vis enum $name:ident { $($(#[$what:meta])* $case:ident = $number:literal,)+ }) => {
         $(#[$about])*
         #[repr(u32)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum $name { $($(#[$what])* $case = $number,)+ }
+        $see enum $name { $($(#[$what])* $case = $number,)+ }
         impl $name {
             /// The case with this number. `None` if there is none.
             pub const fn numbered(number: u32) -> Option<$name> {
