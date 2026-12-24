@@ -305,7 +305,8 @@ fn a_moved_program_hears_where_it_is() {
 mod linux {
     use super::*;
     use std::{
-        fs, io,
+        fs,
+        io::{self, Write},
         os::{fd::AsRawFd, unix::process::ExitStatusExt},
     };
 
@@ -715,6 +716,83 @@ mod linux {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// Five scripts can run each other. Of the sixth Linux still looks for the interpreter, and only then says ELOOP.
+    #[test]
+    fn scripts_can_run_each_other() {
+        let line = |file: &std::fs::File| [b"#!", path_of(file).as_bytes(), b"\n"].concat();
+        let nobodys = |bytes: &[u8]| {
+            let file = nameless(bytes);
+            // SAFETY: our own file.
+            assert_eq!(unsafe { libc::fchmod(file.as_raw_fd(), 0o644) }, 0);
+            file
+        };
+        // The last one of so many scripts has this line.
+        let ends_with = |last: &[u8], scripts: usize| {
+            let mut files = vec![nameless(last)];
+            while files.len() < scripts {
+                files.push(nameless(&line(files.last().unwrap())))
+            }
+            files
+        };
+        let program = nameless(&ends(9));
+        let nobody_runs = nobodys(&ends(9));
+        let nobodys_script = nobodys(b"#!/there is/nothing\n");
+        let text = nameless(&[b'x'; 64]);
+        let itself = nameless(b"");
+        let its_line = line(&itself);
+        (&itself).write_all(&its_line).unwrap();
+        let mut wrong = Vec::new();
+        for (name, last, scripts, linux) in [
+            ("one", line(&program), 1, Ok(9)),
+            ("two", line(&program), 2, Ok(9)),
+            ("five", line(&program), 5, Ok(9)),
+            ("six", line(&program), 6, Err(libc::ELOOP)),
+            ("seven", line(&program), 7, Err(libc::ELOOP)),
+            ("itself", its_line.clone(), 1, Err(libc::ELOOP)),
+            (
+                "six, and then nothing",
+                b"#!/there is/nothing\n".to_vec(),
+                6,
+                Err(libc::ENOENT),
+            ),
+            (
+                "six, and then one that nobody may run",
+                line(&nobody_runs),
+                6,
+                Err(libc::EACCES),
+            ),
+            (
+                "seven, and then nothing",
+                b"#!/there is/nothing\n".to_vec(),
+                7,
+                Err(libc::ELOOP),
+            ),
+            ("a folder", b"#!/proc/self\n".to_vec(), 1, Err(libc::EACCES)),
+            ("a device", b"#!/dev/null\n".to_vec(), 1, Err(libc::EACCES)),
+            ("text", line(&text), 1, Err(libc::ENOEXEC)),
+            (
+                "a script that nobody may run, which wants nothing that is there",
+                line(&nobodys_script),
+                1,
+                Err(libc::EACCES),
+            ),
+        ] {
+            // `run` makes the first one itself.
+            let others = ends_with(&last, scripts);
+            let first = match others.len() {
+                1 => last,
+                _ => line(&others[others.len() - 2]),
+            };
+            let real = run(&first, &[c"p"], &[]);
+            let real = real.map(|(ended, _)| ended.code().unwrap_or(-1));
+            let real = real.map_err(|why| why.raw_os_error().unwrap());
+            if real != linux {
+                wrong.push(format!("{name}: {real:?}"))
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// The strings that a script puts in front count like the others, and what the first argument took is free again. That comes
     /// before anybody looks for the interpreter.
     #[test]
@@ -937,7 +1015,11 @@ mod linux {
         let mut seen = BTreeMap::new();
         for file in all {
             let real = starts(&file, &[c"zero", c"one"], &[]);
-            let real = real.map(|(_, stack)| stack.read());
+            let real = real.map(|(_, stack)| {
+                let found = stack.read();
+                let path = stack.text(found.aux[&AuxKey::EXECFN.0]);
+                (found, path)
+            });
             let real = real.map_err(|why| why.raw_os_error().unwrap());
             let ours = Script::read(&file);
             let shown = file.escape_ascii();
@@ -952,7 +1034,8 @@ mod linux {
             let path = CString::new(script.interpreter).unwrap();
             let slashes = path.as_bytes().strip_suffix(&whoever[..]);
             if slashes.is_some_and(|rest| rest.iter().all(|byte| *byte == b'/')) {
-                let found = real.unwrap_or_else(|why| panic!("{shown}: Linux says {why}"));
+                let (found, started_as) =
+                    real.unwrap_or_else(|why| panic!("{shown}: Linux says {why}"));
                 let itself = found.args.iter().rev().nth(1).expect("the script").clone();
                 let argument = script.argument.map(|arg| CString::new(arg).unwrap());
                 let which = if argument.is_some() {
@@ -972,6 +1055,7 @@ mod linux {
                     "{shown}"
                 );
                 *seen.entry(which).or_insert(0) += 1;
+                assert_eq!(started_as, itself, "{shown}");
                 // Not the interpreter's.
                 let bytes = itself.as_bytes();
                 assert!(

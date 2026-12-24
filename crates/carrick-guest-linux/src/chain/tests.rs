@@ -1,5 +1,5 @@
-//! Scripts, interpreters and the first program of a container, on the fake CPU. What Linux says to the same is in
-//! `carrick-linux-abi`, whose `tests/stack.rs` asks it, and in the record of the program `scripts` in `carrick-ladder`.
+//! Scripts, interpreters and the first program of a container, on the fake CPU. `tests/stack.rs` in `carrick-linux-abi` asks
+//! real Linux the same.
 extern crate std;
 
 use crate::calls::{
@@ -200,8 +200,8 @@ fn becomes(path: &str, args: &[&str], env: &[&str]) -> Vec<u8> {
     file(&[call(SYS_EXECVE, [path, args, env])], &data)
 }
 
-/// The arguments that whoever runs a script gets, as the program `scripts` has them from Linux 6.12: the interpreter, what else is
-/// in the first line, the script, and the caller's without the first. `AT_EXECFN` is the script.
+/// The arguments that whoever runs a script gets: the interpreter, what else is in the first line, the script, and the caller's
+/// without the first. `AT_EXECFN` is the script.
 #[test]
 fn a_script_is_run_by_another_file() {
     alone("chain::tests::a_script_is_run_by_another_file", || {
@@ -266,8 +266,8 @@ fn a_script_is_run_by_another_file() {
 /// What `execve` says to each, and the program that asks goes on. Whoever looks for one of these files needs the right to run
 /// it, and it's the first mistake on the way that counts.
 ///
-/// Linux 6.12 says the same: `an_interpreter_is_named_as_on_linux` and `what_an_interpreter_may_be` ask it in
-/// `carrick-linux-abi`, and the program `scripts` has the scripts.
+/// Linux 6.12 says the same. In `carrick-linux-abi`, `an_interpreter_is_named_as_on_linux`, `what_an_interpreter_may_be`,
+/// `a_first_line_is_read_as_on_linux` and `scripts_can_run_each_other` ask it.
 #[test]
 fn a_mistake_on_the_way_leaves_the_old_program() {
     let good = interpreter(FileKind::MOVABLE, 0, PAGE, &shows(&[]));

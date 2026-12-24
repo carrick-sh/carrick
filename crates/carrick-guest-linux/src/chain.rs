@@ -19,8 +19,8 @@ use carrick_mem::{Array, Space, Sys};
 use carrick_wire::{StartError, must, wrong};
 use core::{ffi::CStr, iter::once};
 
-/// So many scripts can run each other, and with one more it's ELOOP. execve(2) says four, and Linux 6.12 takes five. Our tests
-/// have asked it.
+/// So many scripts can run each other, and with one more it's ELOOP. execve(2) says four, and Linux 6.12 takes five. A test of
+/// `carrick-linux-abi` asks it.
 const MOST_SCRIPTS: usize = 5;
 
 /// Why a file doesn't run.
