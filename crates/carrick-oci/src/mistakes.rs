@@ -97,10 +97,11 @@ carrick_wire::mistakes! {
     ZstdIsATarToo => ["carrick-oci tree::a_layer_in_zstd_is_refused" says "ends in the middle of a head"];
     /// The sum over a tar's head is no matter.
     AnyChecksumWillDo => ["carrick-oci tree::a_damaged_archive_is_refused" says "it should have been refused"];
-    /// A tar's extended head gets all the memory that it asks for.
+    /// A tar's extended head may be as long as all names together. Its lines take many times the memory of their text.
     AnyHeadWillDo => [
         "carrick-oci tree::a_damaged_archive_is_refused" says "an extended head of more than",
-        "carrick-oci no_archive_stops_us_or_takes_too_much" says "it took",
+        "carrick-oci no_archive_stops_us_or_takes_too_much" says "no head was too long",
+        "carrick-oci the_worst_archives_take_what_they_may" says "it took",
     ];
     /// A number that has no room in its field in octal digits isn't read.
     EveryNumberIsOctal => ["carrick-oci tree::a_binary_number_is_a_number" says "a number that is none"];

@@ -140,11 +140,23 @@ fn change(dice: &mut Dice, bytes: &mut Vec<u8>, other: &[u8]) {
 fn no_archive_stops_us_or_takes_too_much() {
     let _alone = counts::alone();
     let rounds = std::env::var("CARRICK_ROUNDS").map_or(6000, |it| it.parse().unwrap());
-    let tars: Vec<_> = rules::rules().into_iter().flat_map(|it| it.tars).collect();
+    let mut tars: Vec<_> = rules::rules().into_iter().flat_map(|it| it.tars).collect();
+    // Extended heads that are too long, one of each kind.
+    tars.extend([b'x', b'g', b'L', b'K'].map(|kind| head(b"more", kind, (1 << 20) + 1)));
     let mut dice = Dice(0x4806);
     let mut said = BTreeMap::<String, usize>::new();
     for how in [Packed::Plain, Packed::Gzip] {
         with_layer(how, &tar(&[]), |image, layer| {
+            let mut look = |packed: &[u8]| {
+                let (why, _) = layer.try_with(image, packed, &LIMITS);
+                // It's for a digest that none of them has, but some change nothing and are the empty one again.
+                let why = why.unwrap_or("nothing".into());
+                let words = why.rsplit(": ").next().unwrap();
+                let kind = words.split("sha256").next().unwrap();
+                *said.entry(kind.to_owned()).or_default() += 1;
+            };
+            // First each as it is. What these reach is no matter of chance.
+            tars.iter().for_each(|tar| look(&pack(how, tar)));
             for _ in 0..rounds / 2 {
                 let mut bytes = tars[dice.roll(tars.len())].clone();
                 let other = &tars[dice.roll(tars.len())];
@@ -164,12 +176,7 @@ fn no_archive_stops_us_or_takes_too_much() {
                 if how == Packed::Gzip && dice.roll(3) == 0 {
                     change(&mut dice, &mut packed, &bytes);
                 }
-                let (why, _) = layer.try_with(image, &packed, &LIMITS);
-                // It's for a digest that none of them has, but some change nothing and are the empty one again.
-                let why = why.unwrap_or("nothing".into());
-                let words = why.rsplit(": ").next().unwrap();
-                let kind = words.split("sha256").next().unwrap();
-                *said.entry(kind.to_owned()).or_default() += 1;
+                look(&packed);
             }
         });
     }
@@ -179,7 +186,7 @@ fn no_archive_stops_us_or_takes_too_much() {
     assert!(said["unpacked it is "] > rounds / 20, "{said:#?}");
     // And some wanted more than they may have.
     let much = "the tar has an extended head of more than 1048576 bytes";
-    assert!(said.contains_key(much), "{said:#?}");
+    assert!(said.contains_key(much), "no head was too long: {said:#?}");
 }
 
 /// The worst that we know of each kind. They fill what they may, or nearly.
@@ -208,19 +215,21 @@ fn the_worst_archives_take_what_they_may() {
         .map(|n| file(&format!("{}/.wh..wh..opq", short(n)), ""))
         .collect();
     let again: Vec<_> = (0..2 * n).map(|_| file("f", "")).collect();
-    let mut line = Vec::new();
-    for n in 0.. {
-        let new = archive::line(&short(n), b"");
-        if line.len() + new.len() > 1 << 20 {
-            break;
+    let lines = |most: usize| {
+        let mut all = Vec::new();
+        for n in 0.. {
+            let new = archive::line(&short(n), b"");
+            if all.len() + new.len() > most {
+                break;
+            }
+            all.extend(new);
         }
-        line.extend(new);
-    }
-    let lines = [
-        whole(&head(b"x", b'x', line.len() as u64), &line),
-        file("f", "").bytes(),
-    ]
-    .concat();
+        let head = whole(&head(b"x", b'x', all.len() as u64), &all);
+        [head, file("f", "").bytes()].concat()
+    };
+    // The names may take that much, but no single head may.
+    let longer = lines(4 << 20);
+    let lines = lines(1 << 20);
     // The first one is of no use any more once the second begins.
     let twice = [&lines[..lines.len() - 512], &lines].concat();
     let mut attributes = file("f", "");
@@ -232,7 +241,7 @@ fn the_worst_archives_take_what_they_may() {
         file("l/f", "x"),
     ];
     let same_file = [vec![file("f", "")], names].concat();
-    let all: [(&str, Vec<u8>, bool); 12] = [
+    let all: [(&str, Vec<u8>, bool); 13] = [
         ("folders in folders", tar(&chains), true),
         ("files", tar(&files), true),
         ("folders with one file", tar(&single), true),
@@ -243,6 +252,7 @@ fn the_worst_archives_take_what_they_may() {
         ("one name again and again", tar(&again), true),
         ("lines in an extended head", lines, false),
         ("two extended heads", twice, false),
+        ("an extended head that is too long", longer, false),
         ("extended attributes", tar(&[attributes]), false),
         ("a link that grows", tar(&grows), false),
     ];
