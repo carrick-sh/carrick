@@ -601,6 +601,7 @@ impl std::error::Error for ShutdownError {
     test,
     any(
         all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
         all(target_os = "macos", target_arch = "aarch64")
     )
 ))]
@@ -790,8 +791,8 @@ mod tests {
         });
     }
 
-    /// Whoever has a handler for a signal finds out which one it is.
-    #[cfg(target_os = "linux")]
+    /// Whoever has a handler for a signal finds out which one it is. Only KVM needs one.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn a_signal_with_a_handler_is_refused_by_name() {
         extern "C" fn nothing(_: i32) {}
