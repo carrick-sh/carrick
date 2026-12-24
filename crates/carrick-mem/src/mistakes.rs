@@ -81,7 +81,7 @@ carrick_wire::mistakes! {
     /// The frames of a stack go back while a CPU may still reach them.
     StacksGoBeforeTheFlush => ["carrick-ladder stacks_go_back_to_the_frames" says "is still a stack's"];
     /// Another stack may have a place while a CPU may still reach the one that was there.
-    PlacesGoBeforeTheFlush => ["carrick-ladder stacks_go_while_others_come" says "there is a stack at place"];
+    PlacesGoBeforeTheFlush => ["carrick-ladder a_place_is_taken_until_the_flush_is_over" says "there is a stack at place"];
     /// A stack goes, and with it what it says about how deep it was used.
     ADeepStackIsForgotten => ["carrick-ladder a_deep_stack_is_named_when_it_has_gone" says "nobody noticed"];
     /// Nobody looks how deep a thread went on its stack.
