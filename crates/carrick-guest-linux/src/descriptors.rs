@@ -11,7 +11,7 @@ use carrick_linux_abi::{
 use carrick_mem::{Array, Map, NoMemory, Pooled, Ref, Sys, Vacant};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, Top, Until};
 use carrick_wire::{StreamId, check, must, stop, wrong};
-use core::{iter, ops::ControlFlow, time::Duration};
+use core::{iter, mem, ops::ControlFlow, time::Duration};
 
 /// What a descriptor stands for. `dup` and a fork share it with its flags, and whoever is in the middle of a call has it
 /// too. It's closed when the last [`Ref`] goes.
@@ -310,13 +310,34 @@ impl<S: Sys> Files<S> {
                 }
             }
         }
-        let made = all.and_then(|()| {
-            let numbers = reserved.map(|fd| must(fd, "each has been reserved"));
-            make(cx, numbers)
-        });
+        let made = match all {
+            Ok(()) => make(cx, reserved.map(|fd| must(fd, "each has been reserved"))),
+            Err(why) if wrong!(NoNumberIsHeardOfLate) => {
+                make(cx, reserved.map(|fd| fd.unwrap_or(Fd::STDIN))).and(Err(why))
+            }
+            Err(why) => Err(why),
+        };
         match made {
-            Ok(files) => {
-                self.fill(at(cx), reserved.into_iter().flatten().zip(files));
+            Ok(mut files) => {
+                let numbers = reserved.into_iter().flatten();
+                if wrong!(AMarkComesAfterItsFile) {
+                    let no = CloseOnExec(false);
+                    let marks = files
+                        .each_mut()
+                        .map(|one| mem::replace(&mut one.closes, no));
+                    self.fill(at(cx), numbers.clone().zip(files));
+                    for (fd, closes) in numbers.zip(marks) {
+                        self.set_closes_on_exec(at(cx), fd, closes)?
+                    }
+                    return Ok(());
+                }
+                let mut all = numbers.zip(files);
+                if wrong!(FillsOneByOne) {
+                    for one in all.by_ref() {
+                        self.fill(at(cx), iter::once(one))
+                    }
+                }
+                self.fill(at(cx), all);
                 Ok(())
             }
             Err(why) => {
@@ -332,14 +353,8 @@ impl<S: Sys> Files<S> {
     }
     /// All in one hold, so that no fork comes in between. It needs no memory, so it can't fail any more.
     fn fill(&self, at: &mut At<'_, Top>, all: impl Iterator<Item = (Fd, Descriptor<S>)>) {
-        let mut all = all;
         if wrong!(FillNeedsMemory) {
             drop(must(Room::<S>::new(at).ok(), "there is memory for a file"))
-        }
-        if wrong!(FillsOneByOne) {
-            for one in all.by_ref() {
-                self.table.with(at, |table, _| table.fill(one))
-            }
         }
         self.table
             .with(at, |table, _| all.for_each(|one| table.fill(one)))
@@ -532,12 +547,19 @@ impl<S: Sys> Files<S> {
     }
     /// For `execve`, once the new program can't fail any more: closes what has close-on-exec. It needs no memory. The
     /// process has one thread by then, so nobody sees it half done, and each descriptor is a hold of its own.
-    #[cfg_attr(not(test), expect(dead_code, reason = "F5: `execve` calls it"))]
+    ///
+    /// So no fork is half way through the table either. If one ever is, it hears of these as of any other close.
     pub(crate) fn close_for_exec<H: Level>(&self, at: &mut At<'_, H>) {
         self.walk(at, Fd::STDIN, |table, fd| {
             let closes = table.descriptor(fd).is_ok_and(|d| d.closes.0);
-            if closes && !wrong!(ExecClosesNothing) {
-                drop(table.remove(fd))
+            if closes && !wrong!(ExecClosesNothing)
+                || wrong!(OnlyThreeSurviveAnExec) && fd > Fd::STDERR
+            {
+                drop(if wrong!(NoCopyHearsOfAnExec) {
+                    table.all.remove(&fd)
+                } else {
+                    table.remove(fd)
+                })
             }
             ControlFlow::Continue(())
         })
@@ -546,7 +568,7 @@ impl<S: Sys> Files<S> {
     pub(crate) fn close_all<H: Level>(&self, at: &mut At<'_, H>) {
         let all = self
             .table
-            .with(at, |table, _| core::mem::replace(table, Table::new()));
+            .with(at, |table, _| mem::replace(table, Table::new()));
         drop(all)
     }
 }

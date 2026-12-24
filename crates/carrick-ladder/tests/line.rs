@@ -2,6 +2,7 @@
 //! way is what ships: `carrick`, `carrick-kernel` and a real CPU.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 use carrick::{Counts, Error, Kept, LaunchSpec, Machine, Running, StartError, Stdio, System};
