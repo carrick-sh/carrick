@@ -586,3 +586,173 @@ fn an_address_comes_last() {
     assert_eq!(ask(host::SYS_WAIT4, [one, bad, 0, 0]), Err(libc::EFAULT));
     assert_eq!(ask(host::SYS_WAIT4, [one, 0, 0, 0]), Err(libc::ECHILD));
 }
+
+/// `sp` may be where the stack ends, but not where it begins, and Linux takes any numbers for both.
+#[test]
+fn a_thread_is_on_its_other_stack() {
+    /// Asks with another `sp`. No signal comes meanwhile that could use it.
+    fn look(sp: u64, to: u64) -> u64 {
+        let answer: u64;
+        // SAFETY: the kernel doesn't look at what is there, and the old `sp` is back before anybody else does.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::asm!("mov {old}, rsp", "mov rsp, {sp}", "syscall", "mov rsp, {old}",
+                old = out(reg) _, sp = in(reg) sp, inlateout("rax") u64::from(host::SYS_SIGALTSTACK) => answer,
+                in("rdi") 0, in("rsi") to, lateout("rcx") _, lateout("r11") _)
+        }
+        // SAFETY: as above.
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            std::arch::asm!("mov {old}, sp", "mov sp, {sp}", "svc #0", "mov sp, {old}",
+                old = out(reg) _, sp = in(reg) sp, in("x8") u64::from(host::SYS_SIGALTSTACK),
+                inlateout("x0") 0u64 => answer, in("x1") to)
+        }
+        answer
+    }
+    std::thread::spawn(|| {
+        const LEN: u64 = 1 << 16;
+        let room = vec![0u8; 2 * LEN as usize];
+        let base = at(&room[0]).next_multiple_of(16);
+        for flags in [SigStackFlags::NONE, SigStackFlag::AUTODISARM.into()] {
+            let ours = SigStack::new(Word::from(base), flags, Word::from(LEN));
+            assert_eq!(ask(host::SYS_SIGALTSTACK, [at(&ours), 0]), Ok(0));
+            for sp in [
+                base - 16,
+                base,
+                base + 16,
+                base + LEN - 16,
+                base + LEN,
+                base + LEN + 16,
+            ] {
+                let mut now = SigStack::NONE;
+                assert_eq!(look(sp, place(&mut now)), 0);
+                let far = sp.wrapping_sub(base).cast_signed();
+                assert_eq!(ours.seen_from(Word::from(sp)), now, "{far} from its base");
+            }
+        }
+        let none = SigStack::NONE;
+        assert_eq!(ask(host::SYS_SIGALTSTACK, [at(&none), 0]), Ok(0));
+        let mut now = none;
+        assert_eq!(look(16, place(&mut now)), 0);
+        assert_eq!(none.seen_from(Word::from(16)), now, "without one");
+    })
+    .join()
+    .unwrap()
+}
+
+/// The `libc` crate has the names. And there are no others: Linux knows no number behind the last.
+#[test]
+fn each_limit_has_linuxs_number() {
+    let theirs = [
+        (Resource::Cpu, libc::RLIMIT_CPU),
+        (Resource::FileSize, libc::RLIMIT_FSIZE),
+        (Resource::Data, libc::RLIMIT_DATA),
+        (Resource::Stack, libc::RLIMIT_STACK),
+        (Resource::Core, libc::RLIMIT_CORE),
+        (Resource::Rss, libc::RLIMIT_RSS),
+        (Resource::Processes, libc::RLIMIT_NPROC),
+        (Resource::OpenFiles, libc::RLIMIT_NOFILE),
+        (Resource::LockedMemory, libc::RLIMIT_MEMLOCK),
+        (Resource::AddressSpace, libc::RLIMIT_AS),
+        (Resource::FileLocks, libc::RLIMIT_LOCKS),
+        (Resource::PendingSignals, libc::RLIMIT_SIGPENDING),
+        (Resource::MessageQueues, libc::RLIMIT_MSGQUEUE),
+        (Resource::Nice, libc::RLIMIT_NICE),
+        (Resource::RealtimePriority, libc::RLIMIT_RTPRIO),
+        (Resource::RealtimeTime, libc::RLIMIT_RTTIME),
+    ];
+    for (n, (ours, theirs)) in theirs.into_iter().enumerate() {
+        assert_eq!((ours.number(), n), (theirs, n), "{ours:?}");
+        assert_eq!(Resource::ALL[n], ours, "in the order of their numbers");
+    }
+    for number in 0..100 {
+        let good = Resource::from_arg(number).is_some();
+        let want = if good { Ok(0) } else { Err(libc::EINVAL) };
+        assert_eq!(
+            ask(host::SYS_PRLIMIT64, [0, number, 0, 0]),
+            want,
+            "{number}"
+        );
+    }
+}
+
+/// How long the head of a list of robust locks is, as Linux says it.
+#[test]
+fn a_robust_lists_head_has_linuxs_length() {
+    let (mut head, mut len) = (0u64, 0u64);
+    let ask = ask(
+        host::SYS_GET_ROBUST_LIST,
+        [0, place(&mut head), place(&mut len)],
+    );
+    assert_eq!((ask, len), (Ok(0), size_of::<RobustList>() as u64));
+}
+
+/// fork(2) says this of the signals and the limits, umask(2) of the mask. No page says it of the robust list: a child has
+/// none. The first of these that isn't so is the child's code.
+#[test]
+fn a_child_begins_with_what_its_parent_said() {
+    let code = std::thread::spawn(|| {
+        let room = vec![0u8; 1 << 16];
+        let action = SigAction {
+            handler: SigAction::IGNORE,
+            flags: SigActionFlag::RESTART.into(),
+            restorer: Word::ZERO,
+            mask: Signal::SIGINT.into(),
+        };
+        let winch = u64::from(Signal::SIGWINCH.get());
+        let held_back = SignalSet::from(Signal::SIGWINCH);
+        let stack = SigStack::new(
+            Word::from(at(&room[0])),
+            SigStackFlags::NONE,
+            Word::from(1 << 16),
+        );
+        let said = [
+            ask(host::SYS_RT_SIGACTION, [winch, at(&action), 0, SET]),
+            ask(host::SYS_RT_SIGPROCMASK, [0, at(&held_back), 0, SET]),
+            ask(host::SYS_SIGALTSTACK, [at(&stack), 0]),
+            ask(host::SYS_SET_ROBUST_LIST, [0x1234_5678, 24]),
+        ];
+        assert_eq!(said, [Ok(0); 4]);
+        let mut limit = Rlimit {
+            soft: Limit(0),
+            hard: Limit(0),
+        };
+        let core = Resource::Core.number().into();
+        let limit_of = |to| ask(host::SYS_PRLIMIT64, [0, core, 0, to]);
+        limit_of(place(&mut limit)).expect("it's there");
+        let its_code = || {
+            let mut its = (action, SignalSet::EMPTY, SigStack::NONE, limit, [1u64; 2]);
+            its.0.flags = SigActionFlags::NONE;
+            its.3.hard = Limit(1);
+            let asked = [
+                ask(host::SYS_RT_SIGACTION, [winch, 0, place(&mut its.0), SET]),
+                ask(host::SYS_RT_SIGPROCMASK, [0, 0, place(&mut its.1), SET]),
+                ask(host::SYS_SIGALTSTACK, [0, place(&mut its.2)]),
+                limit_of(place(&mut its.3)),
+                ask(
+                    host::SYS_GET_ROBUST_LIST,
+                    [0, place(&mut its.4[0]), place(&mut its.4[1])],
+                ),
+            ];
+            let same = [
+                its.0 == action,
+                its.1.has(Signal::SIGWINCH),
+                its.2 == stack,
+                its.3 == limit,
+                its.4 == [0, 24],
+                asked == [Ok(0); 5],
+            ];
+            let mut said = (1..).zip(same);
+            said.find(|(_, same)| !same).map_or(0, |(n, _)| n)
+        };
+        // Not the C library's `fork`, which gives the child a robust list of its own.
+        match ask(host::SYS_CLONE, [libc::SIGCHLD as u64, 0, 0, 0, 0]) {
+            // SAFETY: it only ends.
+            Ok(0) => unsafe { libc::_exit(its_code()) },
+            pid => code_of(pid.expect("a child") as i32),
+        }
+    })
+    .join()
+    .unwrap();
+    assert_eq!(code, 0);
+}
