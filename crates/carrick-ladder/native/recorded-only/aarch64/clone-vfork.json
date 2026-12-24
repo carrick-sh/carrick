@@ -1,0 +1,40 @@
+{
+  "program": "clone",
+  "arch": "aarch64",
+  "program_sha256": "e8c000bd30601c5c33db37b14999fd07f248aff7438f48d20b8b5b4eff78d865",
+  "args": [
+    "vfork"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 284,
+  "stdout_sha256": "21a3d17afe51fd6a474edb12352b6930f94f00f738b5de1bb2d20ae3f3b78bd2",
+  "stdout": "CLONE_VFORK. Its child takes a while\n  its child is through with it 1\n  the same with CLONE_VM 1\n  its child runs another program after a while\n    it's through with this one 1\n    it hasn't ended 0\n  another thread goes on meanwhile. The child waits for it\n    the thread has said 3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      24,
+      57,
+      59,
+      63,
+      64,
+      98,
+      101,
+      220,
+      221,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

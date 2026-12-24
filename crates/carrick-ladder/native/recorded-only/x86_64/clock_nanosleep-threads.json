@@ -1,0 +1,36 @@
+{
+  "program": "clock_nanosleep",
+  "arch": "x86_64",
+  "program_sha256": "c4fbff788624083bbb0d29af5a14999041d37e7e7541c45d2ccba8f279ff1472",
+  "args": [
+    "threads"
+  ],
+  "kernel": "7.0.0-1018-aws",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 357,
+  "stdout_sha256": "221a0a6e0c4d3d8e14b5ba0906d8527526705c85c23d51c9ad1aafeb4c79d24a",
+  "stdout": "another thread works, and this one sleeps for 5 milliseconds of its process's time\n  0\n    so much has passed 1\n  TIMER_ABSTIME 0\n    it's so late 1\nby the clock of that thread\n  0\n    so much has passed 1\n  TIMER_ABSTIME 0\n    it's so late 1\na child works, and this one sleeps by its clock\n  0\n    so much has passed 1\n  TIMER_ABSTIME 0\n    it's so late 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      9,
+      56,
+      61,
+      202,
+      228,
+      230
+    ],
+    "unnoticed": []
+  }
+}
