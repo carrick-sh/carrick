@@ -230,7 +230,14 @@ unsafe fn masks() {
         mask_kill_and_stop = answer(libc::sigprocmask(libc::SIG_BLOCK, &never, null_mut())),
         mask_has_kill = is_blocked(libc::SIGKILL),
         mask_has_stop = is_blocked(libc::SIGSTOP),
-        mask_in_an_unknown_way = answer(libc::sigprocmask(99_999, &never, null_mut())),
+        // The C library would refuse this itself, and never ask.
+        mask_in_an_unknown_way = said(libc::syscall(
+            libc::SYS_rt_sigprocmask,
+            99_999,
+            &never,
+            null_mut::<libc::sigset_t>(),
+            SET
+        )),
         pending_to_nowhere = answer(libc::sigpending(null_mut())),
         suspend_without_a_set = said(libc::syscall(
             libc::SYS_rt_sigsuspend,

@@ -19,6 +19,11 @@ extern "C" fn on_term(_: i32) {
 }
 fn main() {
     unsafe {
+        // Elsewhere that would be somebody else's process 1.
+        if libc::getpid() != 1 {
+            println!("we_are_init=false");
+            return;
+        }
         // (1) Send SIGTERM to pid 1 (the init) with no handler installed there.
         //     Linux drops it (init has no default action in its own ns); the
         //     call itself returns 0 (permitted). The init must NOT die — if it

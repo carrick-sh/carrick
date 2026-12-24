@@ -1,7 +1,7 @@
 //! Two different signals that are pending at the same time both come: signal(7).
 //!
 //! The parent blocks SIGUSR1 and SIGUSR2, and a child sends one of each. A pipe says when both are sent. Then the parent
-//! unblocks them, and both handlers have to run.
+//! unblocks them, and each handler has to run once.
 //!
 //! The old carrick kept only the last signal of another process, so the first one was lost, and whoever waited for it
 //! waited for ever.
@@ -50,7 +50,7 @@ fn main() {
         let pid = must(libc::fork());
         if pid == 0 {
             rd(to_child[0]); // wait until the parent has blocked both signals
-            libc::kill(parent, libc::SIGUSR1);
+            must(libc::kill(parent, libc::SIGUSR1));
             must(libc::kill(parent, libc::SIGUSR2));
             wr(to_parent[1]);
             libc::_exit(0);
@@ -71,17 +71,16 @@ fn main() {
         rd(to_parent[0]); // child has sent both → both are pending+blocked now
 
         // Now both have to come.
-        libc::sigprocmask(libc::SIG_UNBLOCK, &block, std::ptr::null_mut());
+        must(libc::sigprocmask(
+            libc::SIG_UNBLOCK,
+            &block,
+            std::ptr::null_mut(),
+        ));
         // Both came before that call returned.
 
         let g1 = G1.load(Ordering::SeqCst);
         let g2 = G2.load(Ordering::SeqCst);
-        println!(
-            "usr1={} usr2={} both={}",
-            g1.min(1),
-            g2.min(1),
-            ((g1 >= 1) && (g2 >= 1)) as i32
-        );
+        println!("usr1={g1} usr2={g2}");
         println!("child_ended_well={}", Child::of(pid).ended() == 0);
     }
 }

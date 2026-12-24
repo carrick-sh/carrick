@@ -503,6 +503,10 @@
     "category": "peer",
     "note": "Times out listening on 127.0.0.1:5432 waiting for a sidecar_loopback_client peer."
   },
+  "signals": {
+    "called": "signalcalls",
+    "note": "The old carrick calls it `signals`. Slice 2 has a new one with that name."
+  },
   "socketpartialsend": {
     "slice": "8",
     "category": "linux",

@@ -13,7 +13,7 @@
 //! (its pending bit not cleared on entry), the handler loops — visible as >2
 //! bytes in the pipe (or the guest itself spinning to the trap limit).
 
-use slice5::must;
+use slice5::{is_pending, must};
 use std::os::raw::c_void;
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -47,8 +47,10 @@ fn main() {
             libc::_exit(72);
         }
         let (rfd, wfd) = (pfd[0], pfd[1]);
-        let fl = libc::fcntl(wfd, libc::F_GETFL, 0);
-        must(libc::fcntl(wfd, libc::F_SETFL, fl | libc::O_NONBLOCK));
+        for fd in [rfd, wfd] {
+            let fl = must(libc::fcntl(fd, libc::F_GETFL, 0));
+            must(libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK));
+        }
         WFD.store(wfd, Ordering::SeqCst);
 
         // Wakeup-fd-style handlers (do a write syscall on delivery).
@@ -72,6 +74,13 @@ fn main() {
         ));
         must(libc::raise(libc::SIGUSR1));
         must(libc::raise(libc::SIGUSR2));
+        // Both wait, and no handler has run.
+        let mut buf = [0u8; 256];
+        let early = libc::read(rfd, buf.as_mut_ptr() as *mut c_void, buf.len());
+        if early != -1 || !is_pending(libc::SIGUSR1) || !is_pending(libc::SIGUSR2) {
+            emit("sigunblockpending=BAD not-blocked\n");
+            libc::_exit(74);
+        }
         must(libc::sigprocmask(
             libc::SIG_UNBLOCK,
             &set,
@@ -81,7 +90,6 @@ fn main() {
         // Drain the pipe (non-blocking). A correct kernel yields exactly 2 bytes;
         // a re-delivery loop yields many (or the guest already hit the trap limit
         // and never reached here).
-        let mut buf = [0u8; 256];
         let n = libc::read(rfd, buf.as_mut_ptr() as *mut c_void, buf.len());
         let got = if n > 0 { n as usize } else { 0 };
 

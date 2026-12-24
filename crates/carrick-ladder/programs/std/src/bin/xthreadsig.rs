@@ -19,10 +19,8 @@ extern "C" fn handler(_sig: libc::c_int) {
 extern "C" fn thread_b(_arg: *mut libc::c_void) -> *mut libc::c_void {
     unsafe {
         libc::usleep(100_000); // let main reach pthread_join first
-        libc::pthread_kill(
-            MAIN_TH.load(Ordering::SeqCst) as libc::pthread_t,
-            libc::SIGUSR1,
-        );
+        let main = MAIN_TH.load(Ordering::SeqCst) as libc::pthread_t;
+        assert_eq!(libc::pthread_kill(main, libc::SIGUSR1), 0, "pthread_kill");
     }
     std::ptr::null_mut()
 }
@@ -37,8 +35,10 @@ fn main() {
         MAIN_TH.store(libc::pthread_self() as u64, Ordering::SeqCst);
 
         let mut tb: libc::pthread_t = std::mem::zeroed();
-        libc::pthread_create(&mut tb, std::ptr::null(), thread_b, std::ptr::null_mut());
-        libc::pthread_join(tb, std::ptr::null_mut());
+        let made = libc::pthread_create(&mut tb, std::ptr::null(), thread_b, std::ptr::null_mut());
+        assert_eq!(made, 0, "pthread_create");
+        let joined = libc::pthread_join(tb, std::ptr::null_mut());
+        assert_eq!(joined, 0, "pthread_join");
         println!("delivered={}", GOT.load(Ordering::SeqCst));
     }
 }

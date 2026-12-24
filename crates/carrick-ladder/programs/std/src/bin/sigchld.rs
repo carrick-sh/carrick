@@ -28,10 +28,10 @@ fn install_sigchld_handler() {
     }
 }
 
-/// Until the handler has run this often. It never sleeps meanwhile, and if the signal is lost, it lasts for ever.
+/// Until the handler has run this often. It makes no call meanwhile, so the signal has to interrupt the program itself. If the signal is lost, it lasts for ever.
 fn wait_for_handler(target: u32) {
     while HANDLER_RAN.load(Ordering::SeqCst) < target {
-        std::thread::yield_now();
+        std::hint::spin_loop();
     }
 }
 

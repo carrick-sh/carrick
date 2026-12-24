@@ -133,6 +133,9 @@ mod linux {
         needs: Vec<String>,
         #[serde(default)]
         category: Option<String>,
+        /// What it's called here, if a program of ours has its old name already.
+        #[serde(default)]
+        called: Option<String>,
         note: String,
     }
 
@@ -166,6 +169,8 @@ mod linux {
     #[derive(Clone, Debug)]
     struct Sorted<'a> {
         row: &'a ProbeRow,
+        /// Its name here. On `old` it's the row's.
+        name: &'a str,
         slice: &'a str,
         action: &'a str,
         needs: Vec<&'a str>,
@@ -379,9 +384,15 @@ mod linux {
         notes: &'a BTreeMap<String, ProbeNote>,
     ) -> Result<Vec<Sorted<'a>>, String> {
         let names: BTreeSet<&str> = rows.iter().map(|row| row.name.as_str()).collect();
-        for name in notes.keys() {
+        let mut new_names = BTreeSet::new();
+        for (name, note) in notes {
             if !names.contains(name.as_str()) {
                 return Err(format!("{name}: there is a note, and no such program"));
+            }
+            if let Some(called) = &note.called
+                && (names.contains(called.as_str()) || !new_names.insert(called))
+            {
+                return Err(format!("{name}: another one is called {called} too"));
             }
         }
         let sorted = rows.iter().map(|row| sort_row(row, notes.get(&row.name)));
@@ -417,6 +428,7 @@ mod linux {
             .unwrap_or("2");
         let mut sorted = Sorted {
             row,
+            name,
             slice: if asked.contains(&BY_HAND) {
                 BY_HAND
             } else {
@@ -457,6 +469,7 @@ mod linux {
             }
             sorted.category = note.category.as_deref().unwrap_or_default();
             sorted.note = &note.note;
+            sorted.name = note.called.as_deref().unwrap_or(name);
         }
         if sorted.slice == BY_HAND {
             return Err(format!(
@@ -2510,9 +2523,9 @@ mod linux {
                         marks.push("change it first");
                     }
                     if marks.is_empty() {
-                        format!("`{}`", p.row.name)
+                        format!("`{}`", p.name)
                     } else {
-                        format!("`{}` ({})", p.row.name, marks.join(", "))
+                        format!("`{}` ({})", p.name, marks.join(", "))
                     }
                 })
                 .collect();
@@ -2538,7 +2551,7 @@ mod linux {
             for p in rows {
                 say(&format!(
                     "| `{}` | {} | `{:?}` | {} | {} |",
-                    p.row.name,
+                    p.name,
                     p.slice,
                     p.row.exit_codes,
                     cell(&p.needs.join(", ")),
@@ -2555,11 +2568,7 @@ mod linux {
                 && p.action != "leave"
                 && !p.note.contains("Arm64 code read")
         };
-        let unread: Vec<&str> = sorted
-            .iter()
-            .filter(unread)
-            .map(|p| p.row.name.as_str())
-            .collect();
+        let unread: Vec<&str> = sorted.iter().filter(unread).map(|p| p.name).collect();
         say(&format!(
             "- **Nothing here ran on arm64.** These have code of their own for it that nobody has read, so they may need a later slice there: {}.",
             code_list(unread)
@@ -2569,7 +2578,7 @@ mod linux {
             .filter(|p| !p.row.build_ok && p.action != "leave");
         say(&format!(
             "- **These don't build on x86-64,** so they were never traced. Their slices rest on notes alone: {}.\n",
-            code_list(unbuilt.map(|p| p.row.name.as_str()))
+            code_list(unbuilt.map(|p| p.name))
         ));
 
         say("## How they were measured\n");
@@ -2638,7 +2647,7 @@ mod linux {
             };
             say(&format!(
                 "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} |",
-                row.name,
+                p.name,
                 p.slice,
                 cell(&code_list(calls)),
                 cell(&code_list(&row.files)),
@@ -3297,6 +3306,28 @@ mod linux {
             Ok("3"),
             "isatty on a closed fd returns EBADF and stays in slice 3"
         );
+    }
+
+    /// `old` keeps a program's name, and the page has ours. It has to be a new one.
+    #[test]
+    fn a_new_name_is_only_for_one() {
+        let native = Path::new(env!("CARGO_MANIFEST_DIR")).join("native");
+        let text = fs::read_to_string(native.join("linux-tests.json")).expect("read data JSON");
+        let report: Report = serde_json::from_str(&text).expect("parse data JSON");
+        let mut notes = load_notes(&native.join("linux-tests-notes.json"));
+        let sorted = sort(&report.probes, &notes).unwrap_or_else(|why| panic!("{why}"));
+        let ours = sorted.iter().find(|p| p.row.name == "signals");
+        assert_eq!(ours.expect("the old carrick has it").name, "signalcalls");
+        drop(sorted);
+        for taken in ["sigchld", "signals", "signalcalls"] {
+            let note = ProbeNote {
+                called: Some(taken.to_owned()),
+                ..ProbeNote::default()
+            };
+            notes.insert("itimer".to_owned(), note);
+            let why = sort(&report.probes, &notes).expect_err("the name is taken");
+            assert!(why.contains(&format!("is called {taken} too")), "{why}");
+        }
     }
 
     #[test]

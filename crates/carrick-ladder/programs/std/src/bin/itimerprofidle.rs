@@ -72,7 +72,8 @@ fn main() {
     install_prof_handler();
 
     PROF_TICKS.store(0, Ordering::SeqCst);
-    let idle_arm_rc = arm_prof(20_000);
+    // After a tick, the CPU time until the sleep begins has to be shorter than this.
+    let idle_arm_rc = arm_prof(100_000);
     // If the timer never ticks, this lasts for ever.
     while idle_arm_rc == 0 && PROF_TICKS.load(Ordering::SeqCst) == 0 {
         std::hint::spin_loop();

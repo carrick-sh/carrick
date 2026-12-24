@@ -56,6 +56,9 @@ Slice 5 has 118. 40 are left out, to be written anew from the manual pages. The 
 - **`xprocsigign` knows that it is process 1.** For that one, a signal without a handler does nothing. So a child asks, and it shows that the same signal ends a process that doesn't ignore it. `pidnsinitsig` is about process 1, and says whether it is.
 - **`sigchld` wants ECHILD if SIGCHLD is ignored.** It took a child that somebody could still wait for as well.
 - **`sigreenter` has a larger stack for its handler.** Two frames didn't fit on a CPU with AVX-512.
+- **`nanosleeprem` measures the sleep.** What is left and what has passed have to be the whole. It took the time that had passed for the time that is left.
+- **`sigunblockpending`, `saresethand` and `sigreenter` look at more:** that the signals wait while they are blocked, that the action is the default one already when the handler begins, and that the handler runs on the other stack.
+- **`eventfdsignalmatrix` prints each answer,** and `sigpairrace` how often each handler ran. `sigwaitmatrix` asks Linux itself about an unknown way to change the mask, for the C library never passes that on.
 - **`itimerprofidle` says whether it has slept.** Without the sleep it had nothing to show. Afterwards it uses CPU time until the timer rings, so a timer that never does isn't right either.
 - **`sigwaitmatrix` prints each answer by itself.** It compared each with what it expected and printed one verdict, so two mistakes could look like one, and it expected more than the manual pages say.
 - **`procsignalmask` says which thread the handler ran in,** and `rtsigtimedwaitsiginfo` whether the value that was sent arrives.

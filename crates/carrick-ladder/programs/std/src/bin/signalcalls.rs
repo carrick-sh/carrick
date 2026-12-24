@@ -157,12 +157,17 @@ fn main() {
             libc::sigemptyset(&mut set);
             libc::sigaddset(&mut set, libc::SIGUSR1);
         }
-        // Ensure SIGUSR1 is at default disposition so an unintended delivery
-        // would be visible, but it stays blocked while we test pending.
-        let mut dfl: libc::sigaction = unsafe { MaybeUninit::zeroed().assume_init() };
-        dfl.sa_sigaction = libc::SIG_IGN;
-        unsafe { libc::sigemptyset(&mut dfl.sa_mask) };
-        unsafe { must(libc::sigaction(libc::SIGUSR1, &dfl, std::ptr::null_mut())) };
+        // SIGUSR1 is ignored, and blocked too. POSIX leaves open whether it stays pending then. Linux keeps it, says the record.
+        let mut ignored: libc::sigaction = unsafe { MaybeUninit::zeroed().assume_init() };
+        ignored.sa_sigaction = libc::SIG_IGN;
+        unsafe { libc::sigemptyset(&mut ignored.sa_mask) };
+        unsafe {
+            must(libc::sigaction(
+                libc::SIGUSR1,
+                &ignored,
+                std::ptr::null_mut(),
+            ))
+        };
 
         let brc = unsafe { libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) };
         if brc != 0 {

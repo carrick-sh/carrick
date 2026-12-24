@@ -86,16 +86,6 @@ fn main() {
             must(libc::close(sem_efd));
         }
 
-        let sem_decrement_ok = sem_created
-            && sem_r1 == 8
-            && sem_val1 == 1
-            && sem_r2 == 8
-            && sem_val2 == 1
-            && sem_r3 == 8
-            && sem_val3 == 1
-            && sem_r4 == -1
-            && sem_err4 == libc::EAGAIN;
-
         // 3. Ordinary eventfd aggregate-and-reset behavior
         let ord_efd = libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC);
         let ord_created = ord_efd >= 0;
@@ -133,14 +123,6 @@ fn main() {
             ord_err2 = if ord_r2 == -1 { errno() } else { 0 };
             must(libc::close(ord_efd));
         }
-
-        let ord_aggregate_reset_ok = ord_created
-            && ord_w1 == 8
-            && ord_w2 == 8
-            && ord_r1 == 8
-            && ord_val == 12
-            && ord_r2 == -1
-            && ord_err2 == libc::EAGAIN;
 
         // 4. Short 4-byte read/write EINVAL
         let short_efd = libc::eventfd(1, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC);
@@ -219,22 +201,26 @@ fn main() {
             must(libc::close(ovf_efd));
         }
 
-        let write_overflow_eagain = ovf_created
-            && ovf_w1 == 8
-            && ovf_w2 == -1
-            && ovf_err2 == libc::EAGAIN
-            && ovf_r1 == 8
-            && ovf_read_val == (u64::MAX - 1);
-
         report!(
             eventfd_flags_cloexec = efd_flags_cloexec,
             eventfd_flags_nonblock = efd_flags_nonblock,
-            eventfd_sem_decrement_to_eagain = sem_decrement_ok,
-            eventfd_ord_aggregate_and_reset = ord_aggregate_reset_ok,
+            eventfd_sem_created = sem_created,
+            eventfd_sem_reads = format!("{sem_r1} {sem_r2} {sem_r3} {sem_r4}"),
+            eventfd_sem_values = format!("{sem_val1} {sem_val2} {sem_val3}"),
+            eventfd_sem_empty_errno = sem_err4,
+            eventfd_ord_created = ord_created,
+            eventfd_ord_writes = format!("{ord_w1} {ord_w2}"),
+            eventfd_ord_reads = format!("{ord_r1} {ord_r2}"),
+            eventfd_ord_value = ord_val,
+            eventfd_ord_empty_errno = ord_err2,
             eventfd_short_read_einval = short_read_einval,
             eventfd_short_write_einval = short_write_einval,
             eventfd_write_u64_max_einval = write_u64_max_einval,
-            eventfd_write_overflow_eagain = write_overflow_eagain,
+            eventfd_overflow_created = ovf_created,
+            eventfd_overflow_writes = format!("{ovf_w1} {ovf_w2}"),
+            eventfd_overflow_errno = ovf_err2,
+            eventfd_overflow_read = ovf_r1,
+            eventfd_overflow_value_stays = ovf_read_val == u64::MAX - 1,
         );
 
         // =====================================================================
@@ -254,7 +240,9 @@ fn main() {
         let mut sfd_cloexec = false;
         let mut sfd_nonblock = false;
         let mut update_returns_same_fd = false;
-        let mut batch_drain_ok = false;
+        let mut both_raised = false;
+        let mut batch_len = -1;
+        let mut batch_signals = [0; 2];
         let mut empty_signalfd_eagain = false;
         let mut short_signalfd_read_einval = false;
         let mut signals_drained = false;
@@ -304,11 +292,10 @@ fn main() {
                     libc::read(sfd, siginfos.as_mut_ptr() as *mut libc::c_void, batch_sz);
             }
 
-            batch_drain_ok = raised_usr1
-                && raised_usr2
-                && batch_read_n == batch_sz as isize
-                && siginfos[0].ssi_signo as i32 == libc::SIGUSR1
-                && siginfos[1].ssi_signo as i32 == libc::SIGUSR2;
+            both_raised = raised_usr1 && raised_usr2;
+            batch_len = batch_read_n;
+            // Which one comes first is in no manual page. Linux takes the lower number, says the record.
+            batch_signals = siginfos.map(|info| info.ssi_signo as i32);
 
             // 11. Empty signalfd read returns EAGAIN
             let mut empty_si: libc::signalfd_siginfo = MaybeUninit::zeroed().assume_init();
@@ -383,7 +370,9 @@ fn main() {
             signalfd_flags_cloexec = sfd_cloexec,
             signalfd_flags_nonblock = sfd_nonblock,
             signalfd_update_same_fd = update_returns_same_fd,
-            signalfd_batch_drain_records = batch_drain_ok,
+            signalfd_both_raised = both_raised,
+            signalfd_batch_len = batch_len,
+            signalfd_batch_signals = format!("{} {}", batch_signals[0], batch_signals[1]),
             signalfd_empty_eagain = empty_signalfd_eagain,
             signalfd_short_read_einval = short_signalfd_read_einval,
             signalfd_signals_drained = signals_drained,

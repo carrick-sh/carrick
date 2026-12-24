@@ -209,7 +209,6 @@ pub const EXCEPTIONS: &[Exception] = &[
             "forkstackstorm",
             "pipes",
             "sharedanonfutexfork",
-            "sigchld",
             "sleepers",
             "tlsswitch",
         ]),

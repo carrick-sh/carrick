@@ -70,6 +70,8 @@ fn main() {
 
         let sp_outer = SP_OUTER.load(Ordering::SeqCst);
         let sp_inner = SP_INNER.load(Ordering::SeqCst);
+        let ours = stack.as_ptr_range();
+        let on_it = |sp| (ours.start as usize..ours.end as usize).contains(&sp);
 
         report!(
             altstack_ok = altstack_ok,
@@ -80,6 +82,8 @@ fn main() {
             // Nested frame is at a strictly LOWER address than the outer one
             // (pushed down the same alt stack, not reset to the top).
             nested_frame_below_outer = sp_outer != 0 && sp_inner != 0 && sp_inner < sp_outer,
+            // SA_ONSTACK: both ran on the stack that was made for them.
+            both_on_the_alternate_stack = on_it(sp_outer) && on_it(sp_inner),
             // Both handler invocations unwound cleanly back to depth 0.
             unwound_clean = DEPTH.load(Ordering::SeqCst) == 0,
         );
