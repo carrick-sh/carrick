@@ -1,7 +1,7 @@
 {
   "program": "packs",
   "arch": "x86_64",
-  "program_sha256": "e88971c79a2cc8f8c1f23fe3a89a0e3a0e2a990baced846b4191980d0f4e53ff",
+  "program_sha256": "486fb62ef1b6432642b7283dc408c5f634139a28af867823492fd14b07d0d312",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",

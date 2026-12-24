@@ -375,7 +375,16 @@ fn leaves_no_core() {
     call(PRCTL, [PR_SET_DUMPABLE, 0]);
 }
 
+/// The others here are found from process 1, and it is the only one that no signal of ours reaches. A child of it would wait for ever.
+fn has_to_be_process_1() {
+    if call(GETPID, []) != 1 {
+        say(b"this has to be process ", 1);
+        exit(2)
+    }
+}
+
 extern "C" fn main(_: *const u64) -> ! {
+    has_to_be_process_1();
     leaves_no_core();
     for signal in DEADLY {
         beside(b"beside an exit, signal ", signal, || {});

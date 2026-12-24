@@ -736,10 +736,11 @@ fn lacks(list: &[(&str, Lacks)], name: &str, arch: TargetArch, form: Form) -> bo
 const UNFINISHED: &[(&str, Lacks)] = &[
     // They ask `prctl` that no core file be written, and go on without an answer. `prctl` comes in slice 3. Until then
     // `tests/children.rs` compares them with Linux.
-    ("packs", Lacks::Everywhere),
     ("signals", Lacks::Everywhere),
-    ("strikes", Lacks::Everywhere),
-    ("targets", Lacks::Everywhere),
+    // In a child they say that they have to be process 1, and end.
+    ("packs", Lacks::As(Form::First)),
+    ("strikes", Lacks::As(Form::First)),
+    ("targets", Lacks::As(Form::First)),
     ("exitfork", Lacks::Everywhere),
     ("rewrite", Lacks::Everywhere),
     ("untouched", Lacks::Everywhere),
@@ -792,7 +793,7 @@ const UNFINISHED: &[(&str, Lacks)] = &[
 
 /// Cases of slice 2 that say something else in a child of process 1, because they ask for what only process 1 has: signals from
 /// inside its container don't end it, it inherits orphans, it has no parent, and it can't have a sibling. Each has a record of
-/// its own for that. `groups` and `regroup` do nothing there but say that they have to be process 1.
+/// its own for that. `groups`, `regroup`, `packs`, `strikes` and `targets` do nothing there but say that they have to be process 1.
 pub fn otherwise_in_a_child(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
     let cases = OTHERWISE_IN_A_CHILD.iter();
     cases.filter(move |case| case.spec().is_for(arch))
@@ -811,6 +812,22 @@ const OTHERWISE_IN_A_CHILD: &[Case] = &[
         name: "kills-abort-in-a-child",
         args: &["abort"],
         ..Case::plain("kills").in_a_child()
+    },
+    Case {
+        name: "signals-in-a-child",
+        ..Case::plain("signals").in_a_child()
+    },
+    Case {
+        name: "targets-in-a-child",
+        ..Case::plain("targets").in_a_child()
+    },
+    Case {
+        name: "strikes-in-a-child",
+        ..Case::plain("strikes").in_a_child()
+    },
+    Case {
+        name: "packs-in-a-child",
+        ..Case::plain("packs").in_a_child()
     },
     Case {
         name: "groups-in-a-child",

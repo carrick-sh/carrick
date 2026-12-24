@@ -1,7 +1,7 @@
 {
   "program": "targets",
   "arch": "x86_64",
-  "program_sha256": "cdd2253b3f870546e20b95b50aaa43fd9ac6f725123c3fc5935b60243038020c",
+  "program_sha256": "44e84ddbedc304a0ee46572993840ead5d3594954b58b727cbee0fceaa077410",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
