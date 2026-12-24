@@ -489,14 +489,6 @@ impl<S: Sys> Front<S> {
         }
         check(out.add(old).is_ok(), "there is room for this part")
     }
-    /// Where none was.
-    fn put(&mut self, va: UserVa, new: PageSlot<S>) {
-        let old = mem::replace(self.slot_mut(va), new);
-        check(
-            old.frame().is_none(),
-            "PAGE: a page takes the place of another",
-        )
-    }
     fn slot_mut(&mut self, va: UserVa) -> &mut PageSlot<S> {
         let block = self.blocks.get_mut(&BlockNr::of(va));
         let slot = block.and_then(|block| block.slots_mut().get_mut(place(va)));
@@ -521,19 +513,22 @@ impl<S: Sys> Front<S> {
     }
     /// Our pages are those of `new` too from now on, which has only blocks for them yet. Nobody may write to any of
     /// them any more, and every CPU knows.
+    ///
+    /// It goes over places and not over addresses, because the last block has a place behind the user half.
     fn share(&self, me: &Current<'_, S>, new: &mut Front<S>) -> Result<(), Killed> {
         let mut next = BlockNr(0);
-        while let Some(nr) = self.block_from(next) {
-            let mut left = Some(VaRange {
-                start: nr.start(),
-                pages: Pages(SLOTS),
-            });
-            while let Some(range) = left {
+        while let Some((&nr, ours)) = self.blocks.starting_at(&next) {
+            let theirs = must(new.blocks.get_mut(&nr), "PAGE: a child lacks a block");
+            let ours = ours.slots().chunks(AT_ONCE);
+            for (ours, theirs) in ours.zip(theirs.slots_mut().chunks_mut(AT_ONCE)) {
                 goes_on(me)?;
-                for va in each_page(range).take(AT_ONCE) {
-                    new.put(va, self.slot(va).share())
+                for (page, place) in ours.iter().zip(theirs) {
+                    *place = page.share()
                 }
-                left = behind(range, Pages(AT_ONCE))
+            }
+            if wrong!(AForkWalksAddresses) {
+                let (start, pages) = (nr.start(), Pages(SLOTS));
+                each_page(VaRange { start, pages }).for_each(drop)
             }
             next = nr.next();
             if wrong!(AChildMissesABlock) {

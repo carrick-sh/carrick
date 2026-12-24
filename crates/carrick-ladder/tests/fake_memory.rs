@@ -137,6 +137,7 @@ mod rows {
         the_last_one_keeps_the_page: 100;
         a_right_never_opens_a_shared_page: 100;
         a_child_opens_what_it_never_touched: 40;
+        a_child_has_the_highest_pages: 20;
         a_cut_mapping_forks_its_pages_once: 20;
         a_fork_gives_back_every_frame: 50;
         a_child_writes_from_a_page_it_never_touched: 20;

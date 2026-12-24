@@ -153,6 +153,9 @@ carrick_wire::mistakes! {
     /// A fork goes on behind the next block, and not with it.
     AChildMissesABlock => ["carrick-ladder rows::a_child_opens_what_it_never_touched"
         says "in the child"];
+    /// A fork takes a block for 512 addresses of the user half. The last one has only 511.
+    AForkWalksAddresses => ["carrick-ladder rows::a_child_has_the_highest_pages"
+        says "a range is in the user half"];
     /// Somebody is killed while it forks, and goes on to the last page.
     AForkIsDeaf => ["carrick-ladder a_kill_ends_a_fork_within_a_turn" says "a fork went on"];
     /// The old page's entry has gone, and only then there is no memory for the new page.
