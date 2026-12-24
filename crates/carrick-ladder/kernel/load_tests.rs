@@ -16,7 +16,7 @@ use carrick_ladder::{
 };
 use carrick_linux_abi::{
     ByteCount, Call, CpuCan, Ends, Fd, Features, First, FirstStack, Parsed, Part, Payload, Program,
-    Told,
+    Told, Word,
 };
 use carrick_mem::{Array, Counted, ImageBytes, MemObject, Ref, Sys, Transfer};
 use carrick_sync::{At, Current, Killed, Top, Until};
@@ -165,7 +165,7 @@ fn start(
     let stack = FirstStack::new(payload.told(), PATH, what.program, platform, can, RANDOM);
     let stack = stack.expect("short");
     let mut strings = Brought(payload.strings());
-    let start = place(&space, cx, what.object, &stack, &mut strings);
+    let start = place(&space, cx, what.object, None, &stack, &mut strings);
     if let Ok(start) = &start {
         for part in what.program.parts() {
             check_part(cx, &space, &part, what.bytes)
@@ -300,7 +300,7 @@ fn check_stack(cx: &mut Cx, space: &Space, stack: &FirstStack<'_>, strings: &[u8
         strings,
         good: 0,
     };
-    assert_eq!(stack.write(sp, &mut looks), Ok(()));
+    assert_eq!(stack.write(sp, Word::ZERO, &mut looks), Ok(()));
     assert_eq!(looks.good, stack.len(), "it isn't all there");
     let end = sp.get() + stack.len() as u64;
     assert_eq!(end % PAGE as u64, 0, "something is above it");
@@ -578,7 +578,7 @@ fn run_out(cx: &mut Cx) {
             RANDOM,
         )
         .expect("short");
-        place(space, cx, &code, &stack, &mut Brought(b"p\0")).map(drop)
+        place(space, cx, &code, None, &stack, &mut Brought(b"p\0")).map(drop)
     };
     let load = |cx: &mut Cx, space: &Space, pages: usize| load_with(cx, space, &[zeros(pages)]);
     let all = (UserVa::END - FAR) as usize / PAGE;

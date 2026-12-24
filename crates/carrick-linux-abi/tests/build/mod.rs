@@ -83,6 +83,23 @@ pub fn parse(file: &[u8], ours: Machine) -> Result<Program<'_>, BadProgram> {
     }
 }
 
+/// A file without a name, which anybody may run.
+#[cfg(target_os = "linux")]
+pub fn nameless(bytes: &[u8]) -> File {
+    // SAFETY: the name ends with a zero, and nobody else has the new descriptor.
+    let mut file = unsafe {
+        let fd = libc::memfd_create(c"program".as_ptr(), libc::MFD_CLOEXEC);
+        assert!(fd >= 0, "{}", io::Error::last_os_error());
+        File::from_raw_fd(fd)
+    };
+    file.write_all(bytes).unwrap();
+    file
+}
+/// It has a path all the same, for as long as it's open. All of them are of one length.
+#[cfg(target_os = "linux")]
+pub fn path_of(file: &File) -> CString {
+    CString::new(format!("/proc/self/fd{:/>9}", file.as_raw_fd())).unwrap()
+}
 /// Runs a file with exactly these arguments, which may be none at all. Returns how it ended and what it wrote,
 /// or why Linux doesn't start it.
 ///
@@ -90,18 +107,8 @@ pub fn parse(file: &[u8], ours: Machine) -> Result<Program<'_>, BadProgram> {
 /// process that another test starts at that moment would be in the way.
 #[cfg(target_os = "linux")]
 pub fn run(file: &[u8], args: &[&CStr], env: &[&CStr]) -> io::Result<(ExitStatus, Vec<u8>)> {
-    let nameless = |bytes: &[u8]| {
-        // SAFETY: the name ends with a zero, and nobody else has the new descriptor.
-        let mut file = unsafe {
-            let fd = libc::memfd_create(c"program".as_ptr(), libc::MFD_CLOEXEC);
-            assert!(fd >= 0, "{}", io::Error::last_os_error());
-            File::from_raw_fd(fd)
-        };
-        file.write_all(bytes).unwrap();
-        file
-    };
     let (program, mut out) = (nameless(file), nameless(&[]));
-    let path = CString::new(format!("/proc/self/fd/{}", program.as_raw_fd())).unwrap();
+    let path = path_of(&program);
 
     /// Pointers to strings, and then a null.
     struct List(Vec<*const libc::c_char>);

@@ -1,8 +1,10 @@
 //! What a program finds on its first stack. It's read as a program reads it, and compared with what real
-//! Linux gives to the same program.
+//! Linux gives to the same program. So here are scripts and interpreters too: what becomes of the arguments, and who hears what.
 use carrick_arch::{PAGE, UserVa};
 use carrick_elf::*;
 use carrick_linux_abi::{AuxKey, CpuCan, Ends, FirstStack, Told, Word};
+#[cfg(target_os = "linux")]
+use carrick_linux_abi::{Errno, Script, path_of_interpreter};
 use carrick_wire::{Cursor, Racy};
 use std::{
     collections::BTreeMap,
@@ -17,7 +19,7 @@ const PLATFORM: &CStr = if cfg!(target_arch = "aarch64") {
 } else {
     c"x86_64"
 };
-/// Where a program without a stack of its own keeps its `sp`. See [`dumps`].
+/// Where a program without a stack of its own keeps its `sp`, and where it began. See [`dumps`].
 const NOTE: u64 = 0x50_0000;
 
 /// A stack, from `sp` to its end.
@@ -114,6 +116,17 @@ const PATH: &CStr = c"/bin/a path";
 const RANDOM: [u8; 16] = *b"sixteen of these";
 /// The stack that we make for a CPU that `can` do this, if `strings` come where `told` was said.
 fn made(file: &[u8], told: Told, strings: &[u8], pieces: usize, can: CpuCan) -> Stack {
+    made_with(Word::ZERO, file, told, strings, pieces, can)
+}
+/// The same for a program whose interpreter is so far from where its file says.
+fn made_with(
+    base: Word,
+    file: &[u8],
+    told: Told,
+    strings: &[u8],
+    pieces: usize,
+    can: CpuCan,
+) -> Stack {
     let program = parse(file, OURS).ok().unwrap();
     let first = FirstStack::new(told, PATH, &program, PLATFORM, can, RANDOM).unwrap();
     // It ends where a page does.
@@ -124,7 +137,8 @@ fn made(file: &[u8], told: Told, strings: &[u8], pieces: usize, can: CpuCan) -> 
         sp,
         bytes: vec![None; first.len()],
     };
-    assert_eq!(first.write(UserVa::new(sp).unwrap(), &mut memory), Ok(()));
+    let at = UserVa::new(sp).unwrap();
+    assert_eq!(first.write(at, base, &mut memory), Ok(()));
     let bytes: Option<Vec<u8>> = memory.bytes.into_iter().collect();
     let bytes = bytes.expect("some of it is never written");
     Stack { sp, bytes }
@@ -149,25 +163,29 @@ fn ours(file: &[u8], args: &[&CStr], env: &[&CStr], can: CpuCan) -> Stack {
     stack
 }
 
-/// A program that writes its `sp`, and then everything from there on, up to the end of each page, until Linux
-/// finds nothing to write. Asked for more than there can be, Linux writes nothing at all if the stack is close
+/// A program that writes its `sp` and where its first instruction is, and then everything from `sp` on, up to the end of each
+/// page, until Linux finds nothing to write. It runs anywhere, if somebody has the page at [`NOTE`]. Asked for more than there can be, Linux writes nothing at all if the stack is close
 /// to the end of the user half, and one in a thousand is.
 fn dumps() -> Vec<u8> {
     #[cfg(target_arch = "aarch64")]
-    // mov x1, NOTE; mov x2, sp; str x2, [x1]; mov x0, 1; mov x2, 8; mov x8, 64; svc 0; mov x1, sp;
+    // adr x2, .; mov x1, NOTE; str x2, [x1, 8]; mov x2, sp; str x2, [x1]; mov x0, 1; mov x2, 16; mov x8, 64; svc 0;
+    // mov x1, sp;
     // 2: mov x0, 1; orr x2, x1, -4096; neg x2, x2; mov x8, 64; svc 0; add x1, x1, x0; cmp x0, 0; b.gt 2b;
     // mov x0, 0; mov x8, 94; svc 0
-    let code = b"\x01\x0a\xa0\xd2\xe2\x03\x00\x91\x22\x00\x00\xf9\x20\x00\x80\xd2\
-        \x02\x01\x80\xd2\x08\x08\x80\xd2\x01\x00\x00\xd4\xe1\x03\x00\x91\
+    let code = b"\x02\x00\x00\x10\x01\x0a\xa0\xd2\x22\x04\x00\xf9\
+        \xe2\x03\x00\x91\x22\x00\x00\xf9\x20\x00\x80\xd2\
+        \x02\x02\x80\xd2\x08\x08\x80\xd2\x01\x00\x00\xd4\xe1\x03\x00\x91\
         \x20\x00\x80\xd2\x22\xcc\x74\xb2\xe2\x03\x02\xcb\x08\x08\x80\xd2\x01\x00\x00\xd4\
         \x21\x00\x00\x8b\x1f\x00\x00\xf1\x2c\xff\xff\x54\
         \x00\x00\x80\xd2\xc8\x0b\x80\xd2\x01\x00\x00\xd4";
     #[cfg(not(target_arch = "aarch64"))]
-    // mov [NOTE], rsp; mov edi, 1; mov esi, NOTE; mov edx, 8; mov eax, 1; syscall; mov rsi, rsp;
+    // lea rax, [rip - 7]; mov [NOTE + 8], rax; mov [NOTE], rsp; mov edi, 1; mov esi, NOTE; mov edx, 16; mov eax, 1;
+    // syscall; mov rsi, rsp;
     // 2: mov edi, 1; mov edx, esi; or edx, -4096; neg edx; mov eax, 1; syscall; add rsi, rax; test rax, rax;
     // jg 2b; xor edi, edi; mov eax, 231; syscall
-    let code = b"\x48\x89\x24\x25\x00\x00\x50\x00\xbf\x01\x00\x00\x00\xbe\x00\x00\x50\x00\
-        \xba\x08\x00\x00\x00\xb8\x01\x00\x00\x00\x0f\x05\x48\x89\xe6\
+    let code = b"\x48\x8d\x05\xf9\xff\xff\xff\x48\x89\x04\x25\x08\x00\x50\x00\
+        \x48\x89\x24\x25\x00\x00\x50\x00\xbf\x01\x00\x00\x00\xbe\x00\x00\x50\x00\
+        \xba\x10\x00\x00\x00\xb8\x01\x00\x00\x00\x0f\x05\x48\x89\xe6\
         \xbf\x01\x00\x00\x00\x89\xf2\x81\xca\x00\xf0\xff\xff\xf7\xda\xb8\x01\x00\x00\x00\x0f\x05\
         \x48\x01\xc6\x48\x85\xc0\x7f\xe2\
         \x31\xff\xb8\xe7\x00\x00\x00\x0f\x05";
@@ -286,16 +304,23 @@ fn a_moved_program_hears_where_it_is() {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use std::os::unix::process::ExitStatusExt;
+    use std::{
+        fs, io,
+        os::{fd::AsRawFd, unix::process::ExitStatusExt},
+    };
 
     fn on_linux(file: &[u8], args: &[&CStr], env: &[&CStr]) -> Stack {
-        let (ended, wrote) = run(file, args, env).expect("Linux starts it");
+        starts(file, args, env).expect("Linux starts it").1
+    }
+    /// Where the first instruction was, and then the stack.
+    fn starts(file: &[u8], args: &[&CStr], env: &[&CStr]) -> io::Result<(u64, Stack)> {
+        let (ended, wrote) = run(file, args, env)?;
         assert!(ended.success(), "{ended}");
         let mut at = Cursor::new(&wrote);
-        Stack {
-            sp: at.take().expect("it writes its sp first"),
-            bytes: at.rest().to_vec(),
-        }
+        let sp = at.take().expect("it writes its sp first");
+        let began = at.take().expect("and then where it began");
+        let bytes = at.rest().to_vec();
+        Ok((began, Stack { sp, bytes }))
     }
 
     /// Programs whose headers are in memory once, twice, in part or not at all.
@@ -455,5 +480,522 @@ mod linux {
             assert!(program.stack().write);
             assert_eq!(program.stack().execute, runs, "we, with {says:?}");
         }
+    }
+
+    /// A program that wants these interpreters, one behind the other. Each is as long as it is here, with a zero or without.
+    fn wants(interpreters: &[&[u8]]) -> Vec<u8> {
+        let mut file = dumper(0, &wanted(interpreters));
+        interpreters.iter().for_each(|path| file.extend(*path));
+        file
+    }
+    /// [`dumper`] has a page of headers, and its code twice.
+    fn wanted(interpreters: &[&[u8]]) -> Vec<Segment> {
+        let mut at = 3 * P;
+        let mut one = |len: u64| {
+            let from = at;
+            at += len;
+            Segment {
+                kind: SegmentKind::INTERPRETER,
+                ..load(SegmentFlags::READ, from, 0, len, len)
+            }
+        };
+        interpreters
+            .iter()
+            .map(|path| one(path.len() as u64))
+            .collect()
+    }
+    /// A file that ends with this code.
+    fn ends(code: u8) -> Vec<u8> {
+        #[cfg(target_arch = "aarch64")]
+        // mov x0, code; mov x8, 94; svc 0
+        let bytes = [
+            &[code << 5, code >> 3, 0x80, 0xd2][..],
+            b"\xc8\x0b\x80\xd2\x01\x00\x00\xd4",
+        ];
+        #[cfg(not(target_arch = "aarch64"))]
+        // mov edi, code; mov eax, 231; syscall
+        let bytes = [
+            &[0xbf, code][..],
+            b"\x00\x00\x00\xb8\xe7\x00\x00\x00\x0f\x05",
+        ];
+        let mut page = bytes.concat();
+        page.resize(PAGE, 0);
+        let at = 0x60_0000;
+        file(&header(at, 1), &[load(RX, P, at, P, P)], &page)
+    }
+    /// What we say of the interpreter that a file names.
+    fn named(file: &[u8]) -> Result<Vec<u8>, Errno> {
+        let program = parse(file, OURS).ok().unwrap();
+        let there = program.interpreter()?.expect("it names one");
+        let from = there.from().0 as usize;
+        path_of_interpreter(&file[from..][..there.len() as usize]).map(<[u8]>::to_vec)
+    }
+    /// Whoever made an image wrote these, so there may be anything.
+    #[test]
+    fn an_interpreter_is_named_as_on_linux() {
+        let files = [ends(8), ends(9)].map(|bytes| nameless(&bytes));
+        let paths = files.each_ref().map(path_of);
+        let [eight, nine] = paths.each_ref().map(|path| path.as_bytes_with_nul());
+        let no_zero = &nine[..nine.len() - 1];
+        let slashes = |len: usize| [vec![b'/'; len - nine.len()], nine.to_vec()].concat();
+        let anywhere = |offset, len| {
+            let named = Segment {
+                kind: SegmentKind::INTERPRETER,
+                ..load(SegmentFlags::READ, offset, 0, len, len)
+            };
+            dumper(0, &[named])
+        };
+        let mut wrong = Vec::new();
+        for (name, file, linux) in [
+            ("a good one", wants(&[nine]), Ok(9)),
+            ("no zero", wants(&[no_zero]), Err(libc::ENOEXEC)),
+            ("no byte", wants(&[b""]), Err(libc::ENOEXEC)),
+            ("a zero", wants(&[b"\0"]), Err(libc::ENOEXEC)),
+            ("a letter", wants(&[b"x"]), Err(libc::ENOEXEC)),
+            // That is the folder where the caller is.
+            ("two zeros", wants(&[b"\0\0"]), Err(libc::EACCES)),
+            ("a zero in it", wants(&[&[nine, b"x\0"].concat()]), Ok(9)),
+            (
+                "a zero in it, and none behind",
+                wants(&[&[nine, b"x"].concat()]),
+                Err(libc::ENOEXEC),
+            ),
+            ("4096 bytes", wants(&[&slashes(4096)]), Ok(9)),
+            ("4097 bytes", wants(&[&slashes(4097)]), Err(libc::ENOEXEC)),
+            (
+                "it isn't there",
+                wants(&[b"/there is/nothing\0"]),
+                Err(libc::ENOENT),
+            ),
+            ("two", wants(&[nine, eight]), Ok(9)),
+            ("two the other way round", wants(&[eight, nine]), Ok(8)),
+            ("the second has no zero", wants(&[nine, no_zero]), Ok(9)),
+            (
+                "the first has no zero",
+                wants(&[no_zero, nine]),
+                Err(libc::ENOEXEC),
+            ),
+            (
+                "the first isn't there",
+                wants(&[b"/there is/nothing\0", nine]),
+                Err(libc::ENOENT),
+            ),
+            ("behind the end", anywhere(9 * P, 9), Err(libc::EIO)),
+            (
+                "half behind the end",
+                anywhere(3 * P - 4, 9),
+                Err(libc::EIO),
+            ),
+            ("at 2^63", anywhere(1 << 63, 9), Err(libc::EINVAL)),
+            (
+                "around the end of all numbers",
+                anywhere(u64::MAX - 3, 9),
+                Err(libc::EINVAL),
+            ),
+            (
+                "too long, and behind the end",
+                anywhere(9 * P, 2 * P),
+                Err(libc::ENOEXEC),
+            ),
+            (
+                "too long, at 2^63",
+                anywhere(1 << 63, 2 * P),
+                Err(libc::ENOEXEC),
+            ),
+        ] {
+            let real = run(&file, &[c"p"], &[]);
+            let real = real.map(|(ended, _)| ended.code().unwrap_or(-1));
+            let real = real.map_err(|why| why.raw_os_error().unwrap());
+            if real != linux {
+                wrong.push(format!("{name}: Linux says {real:?}"))
+            }
+            let ours = named(&file);
+            let fits = match (&ours, linux) {
+                (Ok(path), Ok(code)) => path.ends_with(no_zero) == (code == 9),
+                (Ok(path), Err(why)) => {
+                    let empty = path.is_empty() && why == libc::EACCES;
+                    empty || path == b"/there is/nothing" && why == libc::ENOENT
+                }
+                (Err(why), Err(libc::ENOEXEC)) => *why == Errno::ENOEXEC,
+                (Err(why), Err(libc::EIO)) => *why == Errno::EIO,
+                (Err(why), Err(libc::EINVAL)) => *why == Errno::EINVAL,
+                (Err(_), _) => false,
+            };
+            if !fits {
+                wrong.push(format!("{name}: we say {ours:?}"))
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Whoever looks for one needs the right to run it. And what isn't a program for this CPU is one of two errors: which, goes
+    /// by whether it is at least as long as an ELF file's header.
+    #[test]
+    fn what_an_interpreter_may_be() {
+        let good = ends(9);
+        let mut other_cpu = good.clone();
+        other_cpu[18] ^= 1;
+        let long_script = [&b"#!/there is/nothing\n"[..], &[b'#'; 100]].concat();
+        let of = |file: &std::fs::File| wants(&[path_of(file).as_bytes_with_nul()]);
+        let nobodys = |bytes: &[u8]| {
+            let file = nameless(bytes);
+            // SAFETY: our own file.
+            assert_eq!(unsafe { libc::fchmod(file.as_raw_fd(), 0o644) }, 0);
+            file
+        };
+        // Its own interpreter isn't there, and nobody looks for that.
+        let dynamic = {
+            let at = 0x60_0000;
+            let name = b"/there is/nothing\0";
+            let mut file = ends(9);
+            file.extend(name);
+            let named = Segment {
+                kind: SegmentKind::INTERPRETER,
+                ..load(
+                    SegmentFlags::READ,
+                    2 * P,
+                    0,
+                    name.len() as u64,
+                    name.len() as u64,
+                )
+            };
+            let mut to = carrick_wire::Writer::new(&mut file);
+            to.put(&header(at, 2)).unwrap();
+            to.put(&load(RX, P, at, P, P)).unwrap();
+            to.put(&named).unwrap();
+            file
+        };
+        let mut wrong = Vec::new();
+        for (name, interpreter, linux) in [
+            ("a good one", nameless(&good), Ok(9)),
+            ("one that wants another", nameless(&dynamic), Ok(9)),
+            ("one that nobody may run", nobodys(&good), Err(libc::EACCES)),
+            (
+                "nothing that nobody may run",
+                nobodys(b""),
+                Err(libc::EACCES),
+            ),
+            ("nothing", nameless(b""), Err(libc::EIO)),
+            ("63 bytes", nameless(&good[..63]), Err(libc::EIO)),
+            (
+                "64 bytes of text",
+                nameless(&[b'x'; 64]),
+                Err(libc::ELIBBAD),
+            ),
+            (
+                "a script",
+                nameless(b"#!/there is/nothing\n"),
+                Err(libc::EIO),
+            ),
+            ("a long script", nameless(&long_script), Err(libc::ELIBBAD)),
+            (
+                "one for another CPU",
+                nameless(&other_cpu),
+                Err(libc::ELIBBAD),
+            ),
+        ] {
+            let real = run(&of(&interpreter), &[c"p"], &[]);
+            let real = real.map(|(ended, _)| ended.code().unwrap_or(-1));
+            let real = real.map_err(|why| why.raw_os_error().unwrap());
+            if real != linux {
+                wrong.push(format!("{name}: {real:?}"))
+            }
+        }
+        // A script and its interpreter are looked for before what that one wants. So the first mistake on the way counts.
+        let missing = wants(&[b"/there is/nothing\0"]);
+        let missing = nobodys(&missing);
+        let script = [b"#!", path_of(&missing).as_bytes(), b"\n"].concat();
+        let real = run(&script, &[c"p"], &[]).map(|(ended, _)| ended);
+        let real = real.map_err(|why| why.raw_os_error().unwrap());
+        assert_eq!(
+            real,
+            Err(libc::EACCES),
+            "nobody may run it, and it wants what isn't there"
+        );
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The strings that a script puts in front count like the others, and what the first argument took is free again. That comes
+    /// before anybody looks for the interpreter.
+    #[test]
+    fn a_scripts_strings_count_too() {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: it writes only there.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut limit) },
+            0
+        );
+        let most = (limit.rlim_cur / 4).clamp(128 << 10, 6 << 20) as usize;
+        let program = nameless(&ends(9));
+        let line = |rest: &[u8]| [b"#!", path_of(&program).as_bytes(), rest, b"\n"].concat();
+        let (plain, argument) = (line(b""), line(b" with an argument"));
+        let mut wrong = Vec::new();
+        for (name, script, fits) in [
+            ("a script", plain, Ok(9)),
+            ("with an argument", argument, Ok(9)),
+            (
+                "whose interpreter isn't there",
+                b"#!/there is/nothing\n".to_vec(),
+                Err(libc::ENOENT),
+            ),
+        ] {
+            let path = path_of(&program).as_bytes_with_nul().len();
+            let line_has = script.len() - "#!\n".len() + 1;
+            let zero = c"zero".count_bytes() + 1;
+            let long = CString::new(vec![b'x'; 100_000]).unwrap();
+            let many = (most - 20_000) / 100_001;
+            let pointers = (many + 2) * size_of::<usize>();
+            let used = path + pointers + zero + many * 100_001 + (path + line_has - zero);
+            for (more, want) in [(0, fits), (1, Err(libc::E2BIG))] {
+                // With its zero it's as long as what is left.
+                let last = CString::new(vec![b'y'; most - used - 1 + more]).unwrap();
+                let mut args = vec![&*long; many + 2];
+                args[0] = c"zero";
+                args[many + 1] = &last;
+                let real = run(&script, &args, &[]);
+                let real = real.map(|(ended, _)| ended.code().unwrap_or(-1));
+                let real = real.map_err(|why| why.raw_os_error().unwrap());
+                if real != want {
+                    wrong.push(format!("{name}, and {more} more: {real:?}"))
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// What an interpreter hears is about the program. Only `AT_BASE` is about itself: how far it is from where its file says.
+    #[test]
+    fn an_interpreter_hears_of_the_program() {
+        // Where the interpreter's parts are in its file, and whether that is where they have to be.
+        let interpreter = |kind, at: u64| {
+            let parts = [
+                load(SegmentFlags::READ, 0, at, P, P),
+                load(RX, P, at + P, P, P),
+            ];
+            file(
+                &FileHeader {
+                    kind,
+                    ..header(at + P, 2)
+                },
+                &parts,
+                &dumps(),
+            )
+        };
+        let anywhere = |file: &mut Vec<u8>| {
+            let header = FileHeader {
+                kind: FileKind::MOVABLE,
+                ..Cursor::new(file).take::<FileHeader>().unwrap()
+            };
+            carrick_wire::Writer::new(file).put(&header).unwrap()
+        };
+        for (name, interpreter, moves) in [
+            (
+                "one that goes anywhere",
+                interpreter(FileKind::MOVABLE, 0),
+                true,
+            ),
+            (
+                "one with a place",
+                interpreter(FileKind::FIXED, 0x70_0000),
+                false,
+            ),
+        ] {
+            let there = nameless(&interpreter);
+            let path = path_of(&there);
+            let program = wants(&[path.as_bytes_with_nul()]);
+            let (began, real) = starts(&program, &[c"p", c"one"], &[c"A=1"]).expect(name);
+            let real = real.read();
+            assert_eq!((real.args.len(), real.env.len()), (2, 1), "{name}");
+            let base = real.aux[&AuxKey::BASE.0];
+            assert_eq!(base != 0, moves, "{name}: Linux says {base:#x}");
+
+            let ours = parse(&interpreter, OURS).ok().unwrap();
+            assert_eq!(ours.room().is_some(), moves, "{name}");
+            let ours = if moves {
+                ours.moved_to(UserVa::new(base).unwrap()).unwrap()
+            } else {
+                ours
+            };
+            assert_eq!(ours.moved(), Word::from(base), "{name}");
+            assert_eq!(ours.entry.get(), began, "{name}: where it begins");
+
+            let told = Told {
+                args: 2,
+                env: 1,
+                bytes: 10,
+            };
+            let stack = made_with(
+                ours.moved(),
+                &program,
+                told,
+                b"p\0one\0A=1\0",
+                100,
+                this_cpu_can(),
+            );
+            let stack = stack.read();
+            for key in [
+                AuxKey::PHDR,
+                AuxKey::PHENT,
+                AuxKey::PHNUM,
+                AuxKey::BASE,
+                AuxKey::ENTRY,
+            ] {
+                assert_eq!(stack.aux[&key.0], real.aux[&key.0], "{name}: {key:?}");
+            }
+            assert_eq!(
+                real.aux[&AuxKey::ENTRY.0],
+                AT + P,
+                "{name}: the program's own"
+            );
+        }
+        // Nobody has to look for the program's own parts if both go anywhere.
+        let there = nameless(&interpreter(FileKind::FIXED, 0x70_0000));
+        let mut program = wants(&[path_of(&there).as_bytes_with_nul()]);
+        let (one, _) = starts(&program, &[c"p"], &[]).expect("it starts");
+        anywhere(&mut program);
+        assert_eq!(one, 0x70_1000);
+    }
+
+    /// Lines that only look alike at first, and some thousands that nobody would write.
+    #[test]
+    fn a_first_line_is_read_as_on_linux() {
+        let whoever = nameless(&dumper(0, &[]));
+        let whoever = path_of(&whoever).into_bytes();
+        let line = |parts: &[&[u8]]| [b"#!", &parts.concat()[..]].concat();
+        // It ends after so many bytes.
+        let long = |len: usize, end: &[u8]| {
+            let slashes = vec![b'/'; len - 2 - whoever.len()];
+            line(&[&slashes, &whoever, end])
+        };
+        let mut all = vec![
+            line(&[&whoever, b"\n"]),
+            line(&[&whoever, b"\nmore\n"]),
+            line(&[&whoever]),
+            line(&[&whoever, b" "]),
+            line(&[&whoever, b" x"]),
+            line(&[&whoever, b" \n"]),
+            line(&[&whoever, b" x \t y \t\n"]),
+            line(&[b" \t", &whoever, b"\tx\n"]),
+            line(&[&whoever, b"\0x\n"]),
+            line(&[&whoever, b" \0x\n"]),
+            line(&[&whoever, b" x\0y\n"]),
+            line(&[&whoever, b"\r\n"]),
+            line(&[&whoever, b" x\r\n"]),
+            line(&[b"\n"]),
+            line(&[b" \n"]),
+            line(&[b" "]),
+            line(&[]),
+            line(&[b"\0", &whoever, b"\n"]),
+            line(&[b" \0", &whoever, b"\n"]),
+            line(&[&[b' '; 300], &whoever, b"\n"]),
+            [b" #!", &whoever[..], b"\n"].concat(),
+            [b"#", &whoever[..], b"\n"].concat(),
+            b"#".to_vec(),
+            b"".to_vec(),
+        ];
+        for len in 252..259 {
+            for end in [
+                &b""[..],
+                b"\n",
+                b" ",
+                b" \n",
+                b" x\n",
+                b"\0",
+                b" xxxxxxxx\n",
+                b"/\n",
+            ] {
+                all.push(long(len, end));
+            }
+            let blanks = vec![b' '; len - 2 - whoever.len()];
+            all.push(line(&[&whoever, &blanks, b"x\n"]));
+            let letters = vec![b'x'; len - 3 - whoever.len()];
+            all.push(line(&[&whoever, b" ", &letters, b"y\n"]));
+        }
+        let mut chance = 1u64;
+        let mut below = |n: usize| {
+            chance ^= chance << 13;
+            chance ^= chance >> 7;
+            chance ^= chance << 17;
+            (chance % n as u64) as usize
+        };
+        for _ in 0..3_000 {
+            let mut one = b"#!".to_vec();
+            for _ in 0..below(9) {
+                let some = [&whoever[..], b" ", b"\t", b"\n", b"\0", b"x", b"/", b"#!"];
+                let some = some[[below(8), 0, 1][below(3)]];
+                let near = 240usize.saturating_sub(one.len());
+                let often = if below(9) == 0 && some.len() == 1 {
+                    near + below(20)
+                } else {
+                    1
+                };
+                (0..often).for_each(|_| one.extend(some));
+            }
+            all.push(one);
+        }
+        let mut seen = BTreeMap::new();
+        for file in all {
+            let real = starts(&file, &[c"zero", c"one"], &[]);
+            let real = real.map(|(_, stack)| stack.read());
+            let real = real.map_err(|why| why.raw_os_error().unwrap());
+            let ours = Script::read(&file);
+            let shown = file.escape_ascii();
+            let Ok(Some(script)) = ours else {
+                assert!(ours.is_ok() || ours == Err(Errno::ENOEXEC), "{shown}");
+                assert_eq!(real, Err(libc::ENOEXEC), "{shown}: we say {ours:?}");
+                *seen
+                    .entry(if ours.is_ok() { "no script" } else { "nobody" })
+                    .or_insert(0) += 1;
+                continue;
+            };
+            let path = CString::new(script.interpreter).unwrap();
+            let slashes = path.as_bytes().strip_suffix(&whoever[..]);
+            if slashes.is_some_and(|rest| rest.iter().all(|byte| *byte == b'/')) {
+                let found = real.unwrap_or_else(|why| panic!("{shown}: Linux says {why}"));
+                let itself = found.args.iter().rev().nth(1).expect("the script").clone();
+                let argument = script.argument.map(|arg| CString::new(arg).unwrap());
+                let which = if argument.is_some() {
+                    "an argument"
+                } else {
+                    "no argument"
+                };
+                let args = [
+                    Some(path),
+                    argument,
+                    Some(itself.clone()),
+                    Some(c"one".into()),
+                ];
+                assert_eq!(
+                    found.args,
+                    args.into_iter().flatten().collect::<Vec<_>>(),
+                    "{shown}"
+                );
+                *seen.entry(which).or_insert(0) += 1;
+                // Not the interpreter's.
+                let bytes = itself.as_bytes();
+                assert!(
+                    bytes.starts_with(b"/proc/self/fd/") && bytes != whoever,
+                    "{shown}"
+                );
+                continue;
+            }
+            // Something else is there, or nothing. An empty path is the folder where the caller is.
+            let why = match fs::metadata(std::path::Path::new(path.to_str().unwrap())) {
+                _ if path.is_empty() => libc::EACCES,
+                Ok(_) => libc::EACCES,
+                Err(why) => why.raw_os_error().unwrap(),
+            };
+            assert_eq!(
+                real.map(|_| "it starts"),
+                Err(why),
+                "{shown}: we say {script:?}"
+            );
+            *seen.entry("somebody else").or_insert(0) += 1;
+        }
+        println!("{seen:?}");
+        assert!(seen.len() == 5 && seen.values().all(|n| *n > 3), "{seen:?}");
     }
 }

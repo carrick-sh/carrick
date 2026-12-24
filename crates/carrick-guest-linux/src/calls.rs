@@ -114,7 +114,7 @@ pub(crate) fn maps(at: u32, len: u32, rights: u32, flags: u32, fd: u32, from: i1
     call(SYS_MMAP, [at, len, rights | fd << 8 | from << 16, flags])
 }
 /// The same as [`call`] with two numbers of up to 47 bits. All addresses are such.
-fn far(n: u32, one: u64, two: u64, args: [u32; 2]) -> Step {
+pub(crate) fn far(n: u32, one: u64, two: u64, args: [u32; 2]) -> Step {
     let Step::Call([number, first, second]) = call(n, [one as u32, two as u32, args[0], args[1]])
     else {
         unreachable!("a call is one")
@@ -190,12 +190,16 @@ pub(crate) fn segment(at: u32, flags: u32, offset: usize, len: usize, in_memory:
 }
 /// A file with these parts, which begins at [`CODE`]. Its head is a page, and then come these.
 pub(crate) fn file_of(segments: &[Segment], pages: &[u8]) -> Vec<u8> {
+    file_as(FileKind::FIXED, CODE, segments, pages)
+}
+/// The same for one that begins somewhere else, or that can go anywhere.
+pub(crate) fn file_as(kind: FileKind, entry: u32, segments: &[Segment], pages: &[u8]) -> Vec<u8> {
     let header = FileHeader {
         ident: Ident::ELF64,
-        kind: FileKind::FIXED,
+        kind,
         machine: Machine::X86_64,
         version: 1,
-        entry: Address(CODE.into()),
+        entry: Address(entry.into()),
         segments: FileOffset(size_of::<FileHeader>() as u64),
         sections: FileOffset(0),
         flags: 0,

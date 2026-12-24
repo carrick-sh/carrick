@@ -11,6 +11,8 @@
 //! | how many strings there are, and how long the path is | E2BIG |
 //! | the strings, from the environment's last back to the first argument | EFAULT, E2BIG |
 //! | what is in the file | ENOEXEC, or EIO if the image is damaged there |
+//! | who runs a script: `chain.rs` | E2BIG, then as for the file itself, and ELOOP |
+//! | who loads the program: `chain.rs` | as for the file itself, but EIO if it's too short, and ELIBBAD if it's no program |
 //! | memory for the new program | ENOMEM |
 //!
 //! **Whose page has no memory?** If the new program's has none, that is ENOMEM, and the old one goes on. But a page of the
@@ -33,34 +35,18 @@ use crate::{
     LinuxRegs, Start, Strings, Text, TextList,
     args::{Texts, not_copied},
     arguments,
+    chain::{Chain, Given, NotRun, look_up},
     linux::{Early, LinuxThread},
-    load::{Loader, Opened, Steps, first_stack, place},
-    paths::{self, Last, There, find, path_of},
+    load::{Loader, Steps},
+    paths::{Path, Place, path_of, walk_end},
 };
 use carrick_arch::{Arch, PAGE, UserRegs};
-use carrick_files::{Kind, Node};
+use carrick_files::Node;
 use carrick_kernel::Cx;
-use carrick_linux_abi::{BEHIND, Errno, Limit, RelativeTo, Resource, Told, Wanted};
+use carrick_linux_abi::{BEHIND, Errno, LONGEST_PATH, Limit, Resource, Told};
 use carrick_mem::{AccessError, Array, Ref, Space, Sys};
 use carrick_wire::{StartError, index, must, stop, wrong};
 use core::{ffi::CStr, ops::Range};
-
-/// What `path` leads to, if it may be run. Whatever isn't a file is EACCES: execve(2).
-fn look_up<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
-    path: &paths::Path<S>,
-) -> Result<Node<S>, Early> {
-    let found = find(cx, me, RelativeTo::WorkingFolder, path, Last::Follow)?;
-    Ok(may_run(found.there()?)?)
-}
-pub(crate) fn may_run<S: Sys>(There { node, attr }: There<S>) -> Result<Node<S>, Errno> {
-    if attr.kind != Kind::File && !wrong!(AFolderIsRun) {
-        return Err(Errno::EACCES);
-    }
-    paths::may(paths::Who::Root, &attr, Wanted::RUN)?;
-    Ok(node)
-}
 
 arguments! {
     pub(crate) struct ExecveArgs {
@@ -122,44 +108,62 @@ where
     if wrong!(ListsBeforeTheFile) {
         lists.measure(&mut by, path.text(), stack)?;
     }
-    let file = look_up(by.cx, me, &path)?;
-    let told = lists.measure(&mut by, path.text(), stack)?;
+    let from = me.process.paths.now(&mut by.cx.at);
+    let file = file_at(&mut by, me, &from, &path)?;
+    let given = lists.measure(&mut by, path.text(), stack)?;
     if wrong!(ClosesTooEarly) {
         me.process.files.open.close_for_exec(&mut by.cx.at)
     }
-    new_program(&mut by, me, &file, path.text(), &lists, told)
+    let mut strings = Again::new(&lists, given.told);
+    new_program(&mut by, me, &from, file, path.text(), given, &mut strings)
+}
+fn file_at<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    me: &LinuxThread<S>,
+    from: &Place<S>,
+    path: &Path<S>,
+) -> Result<Node<S>, Early> {
+    let file = look_up(by, from.clone(), path);
+    file.map_err(|why| walk_end(by.cx, me, why))
 }
 /// All of the new program, in a space that nobody runs in yet.
 fn new_program<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     me: &LinuxThread<S>,
-    file: &Node<S>,
+    from: &Place<S>,
+    file: Node<S>,
     path: &CStr,
-    lists: &Lists,
-    told: Told,
+    mut given: Given,
+    strings: &mut Again<'_>,
 ) -> Result<(Ref<Space<S>>, Start), Early>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let opened = Opened::read(by, file);
-    // It's a file, so it can't be of another kind.
-    let opened = opened.map_err(|why| paths::early(by.cx, me, why, Errno::EACCES))?;
-    let program = opened.program().map_err(not_started)?;
-    let stack = first_stack(by.cx, told, path, &program).map_err(not_started)?;
+    let chain = Chain::of(by, from, file, path, &mut given);
+    let chain = chain.map_err(|why| not_run(by.cx, me, why))?;
+    strings.leaves_out(chain.takes_away());
     let space = Space::new(&mut by.cx.at).or(Err(Errno::ENOMEM))?;
-    let mut strings = Again::new(lists, told);
-    let start = place(&space, by, &opened.object, &stack, &mut strings);
-    let start = start.map_err(|why| match why {
+    let start = chain.enter(&space, by, given.told, path, strings);
+    let start = start.map_err(|why| not_entered(by.cx, why))?;
+    Ok((space, start))
+}
+fn not_run<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: NotRun) -> Early {
+    match why {
+        NotRun::Way(why) => walk_end(cx, me, why),
+        NotRun::Program(why) => not_started(why),
+    }
+}
+fn not_entered<S: Sys>(cx: &mut Cx<'_, S>, why: Failed) -> Early {
+    match why {
         Failed::New(_) if wrong!(TheNewOnesNeedEndsTheOld) => {
-            not_copied(by.cx, AccessError::NoMemory).into()
+            not_copied(cx, AccessError::NoMemory).into()
         }
         Failed::New(why) => not_started(why),
         Failed::Old(AccessError::NoMemory) if wrong!(TheOldOnesNeedIsRefused) => {
             Errno::ENOMEM.into()
         }
-        Failed::Old(why) => not_copied(by.cx, why).into(),
-    })?;
-    Ok((space, start))
+        Failed::Old(why) => not_copied(cx, why).into(),
+    }
 }
 /// Why there is no new program, once its strings have been counted.
 enum Failed {
@@ -179,6 +183,7 @@ fn not_started(why: StartError) -> Early {
         StartError::NoMemory => Errno::ENOMEM.into(),
         StartError::BadProgram | StartError::SharedPage => Errno::ENOEXEC.into(),
         StartError::Killed => Early::Dying,
+        StartError::NotFound => Errno::ENOENT.into(),
         StartError::NoPersonality => stop("a Linux program becomes a Linux program"),
     }
 }
@@ -186,14 +191,12 @@ fn not_started(why: StartError) -> Early {
 /// So much of a string crosses the kernel's own stack at once.
 const PIECE: usize = 512;
 const SHORT: &str = "at most as long as a piece";
-/// `PATH_MAX`: how long a path may be, with its zero.
-pub(crate) const LONGEST_PATH: usize = 4096;
 /// `MAX_ARG_STRLEN`: how long one string may be, with its zero.
 const LONGEST_STRING: usize = 128 << 10;
 
 /// All of a path, and nothing behind its zero.
 ///
-/// Bare: [`paths::Path`] is the type of it.
+/// Bare: [`Path`](crate::paths::Path) is the type of it.
 pub(crate) fn path<S: Sys>(cx: &mut Cx<'_, S>, mut from: Text) -> Result<Array<u8, S>, Early> {
     let mut path = Array::new();
     let mut piece = [0; PIECE];
@@ -225,7 +228,7 @@ impl Lists {
         by: &mut Steps<'_, '_, S>,
         path: &CStr,
         stack: Limit,
-    ) -> Result<Told, Early> {
+    ) -> Result<Given, Early> {
         let args = count(by, &self.args)?;
         let env = count(by, &self.env)?;
         // A program without any argument gets an empty one, and that counts like the others.
@@ -239,20 +242,24 @@ impl Lists {
         let before = room;
         // Of two mistakes Linux finds the one that comes later.
         if wrong!(ArgumentsBeforeTheRest) {
-            Room { ..before }.strings(by, &self.args, args)?
+            Room { ..before }.strings(by, &self.args, args)?;
         }
         room.strings(by, &self.env, env)?;
-        room.strings(by, &self.args, args)?;
+        let first = room.strings(by, &self.args, args)?;
         let bytes = before.all.saturating_sub(room.all);
         if args == 0 && !wrong!(AnEmptyOneIsFree) {
             room.bytes(1)?
         }
-        Ok(Told { args, env, bytes })
+        Ok(Given {
+            told: Told { args, env, bytes },
+            first,
+            room: Some(room),
+        })
     }
 }
 /// How much a new program may still get. All of it goes by the stack limit that the old one has set.
 #[derive(Clone, Copy)]
-struct Room {
+pub(crate) struct Room {
     /// The strings, the path, and 8 bytes for each string: a quarter of the limit, but no less than 128 KiB and no more than
     /// 6 MiB.
     ///
@@ -284,31 +291,39 @@ impl Room {
         take(&mut self.all, strings.saturating_mul(size_of::<u64>()))
     }
     /// Bare: a count of bytes.
-    fn bytes(&mut self, len: usize) -> Result<(), Errno> {
+    pub(crate) fn bytes(&mut self, len: usize) -> Result<(), Errno> {
         if !wrong!(ASmallStackHoldsAll) {
             take(&mut self.behind, len)?
         }
         take(&mut self.all, len)
     }
-    /// The first `n` strings of `list`, from the last of them to the first.
+    /// A string that was counted goes again.
     ///
-    /// Bare: a count of strings.
+    /// Bare: a count of bytes.
+    pub(crate) fn gets_back(&mut self, len: usize) {
+        self.behind = self.behind.saturating_add(len);
+        self.all = self.all.saturating_add(len)
+    }
+    /// The first `n` strings of `list`, from the last of them to the first. Says how long that one is, with its zero.
+    ///
+    /// Bare: a count of strings, and one of bytes.
     fn strings<S: Sys>(
         &mut self,
         by: &mut Steps<'_, '_, S>,
         list: &TextList,
         n: usize,
-    ) -> Result<(), Early> {
-        let mut end = n;
+    ) -> Result<usize, Early> {
+        let (mut end, mut first) = (n, 0);
         while end > 0 {
             let start = end.saturating_sub(Texts::AT_ONCE);
             let some = some_of(by.cx, list, start..end)?;
             for text in some.each().rev() {
-                self.bytes(length(by, text)?)?
+                first = length(by, text)?;
+                self.bytes(first)?
             }
             end = start
         }
-        Ok(())
+        Ok(first)
     }
 }
 /// Bare: two counts of bytes.
@@ -394,6 +409,12 @@ impl<'a> Again<'a> {
             begun: 0,
             now: None,
         }
+    }
+    /// The first so many arguments. A script takes one away.
+    ///
+    /// Bare: a count of strings.
+    fn leaves_out(&mut self, args: usize) {
+        self.begun = args.min(self.told.args)
     }
     /// `None` if there are no more.
     fn begin<S: Sys>(&mut self, cx: &mut Cx<'_, S>) -> Result<Option<Text>, AccessError> {

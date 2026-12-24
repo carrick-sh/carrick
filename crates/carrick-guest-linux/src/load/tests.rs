@@ -5,6 +5,7 @@ use crate::calls::{
     CODE, DATA, ENDED, PAGE, Texts, answers_of, boot_on, call, file, file_of, no, program, runs_in,
     segment,
 };
+use carrick_elf::{FileHeader, FileKind, Segment, SegmentKind};
 use carrick_ladder::{
     alone::alone,
     fake_cpu::Host,
@@ -14,7 +15,7 @@ use carrick_ladder::{
 };
 use carrick_linux::{About, Contents, Gid, Mode, Packer, Special, TreePath, Uid, WallTime};
 use carrick_linux_abi::{Device, Errno, Features, LINUX, x86_64::*};
-use carrick_wire::{Count, News, StartError};
+use carrick_wire::{Count, Cursor, News, StartError, Writer};
 use std::{ffi::CString, vec::Vec};
 
 const R: u32 = 4;
@@ -69,21 +70,34 @@ fn a_part_shows_its_file() {
 /// tables. The new program has one fault, at the first page of its code. That is the image's own.
 #[test]
 fn a_long_program_costs_what_a_short_one_does() {
-    /// So many pages of code, only the first of which it runs, and as many of data that it only reads.
-    fn with_text(pages: usize) -> Vec<u8> {
+    /// So many pages of code, only the first of which it runs, and as many of data that it only reads. It may want whatever is
+    /// at [`LD`].
+    fn with_text(pages: usize, wants_one: bool) -> Vec<u8> {
         let end = code(&[call(SYS_EXIT_GROUP, [0])]);
         let data = CODE + 0x10_0000;
         let mut all = end;
         all.resize(2 * pages * PAGE, 7);
         // And a page that it may write to, of which the file has a part.
-        all.extend([7; 100]);
+        all.extend(LD);
+        all.resize(all.len() + 100 - LD.len(), 7);
+        let last = (1 + 2 * pages) * PAGE;
+        let kind = if wants_one {
+            SegmentKind::INTERPRETER
+        } else {
+            SegmentKind::NOTE
+        };
         let parts = [
+            Segment {
+                kind,
+                ..segment(0, R, last, LD.len(), LD.len())
+            },
             segment(CODE, RX, PAGE, pages * PAGE, pages * PAGE),
             segment(data, R, (1 + pages) * PAGE, pages * PAGE, pages * PAGE),
-            segment(data + 0x10_0000, RW, (1 + 2 * pages) * PAGE, 100, PAGE),
+            segment(data + 0x10_0000, RW, last, 100, PAGE),
         ];
         file_of(&parts, &all)
     }
+    const LD: &[u8] = b"/ld\0";
     const COUNTS: [Count; 5] = [
         Count::Request,
         Count::Flush,
@@ -94,7 +108,7 @@ fn a_long_program_costs_what_a_short_one_does() {
     alone(
         "load::tests::a_long_program_costs_what_a_short_one_does",
         || {
-            let (short, long) = (with_text(20), with_text(200));
+            let (short, long) = (with_text(20, false), with_text(200, false));
             let becomes = |new: &[u8]| {
                 let old = file(&[call(SYS_EXECVE, [DATA, 0, 0])], b"/new\0");
                 let new = File {
@@ -124,6 +138,45 @@ fn a_long_program_costs_what_a_short_one_does() {
                 *all -= launch
             }
             assert_eq!(execve, [0, 0, 11, 1, 1], "the execve alone: {COUNTS:?}");
+
+            // An interpreter costs what it needs itself, whatever the program is, and however long its own text is. It has a
+            // page that it may write to, like the program, and it alone runs. So there is that page, and a block and a table for
+            // each 2 MiB that anybody touches: two more for the interpreter, and one less for the program's own code.
+            let interprets = |pages| {
+                let ld = with_text(pages, false);
+                // Beside the program, which is where its file says.
+                let mut parts = ld.clone();
+                let header = FileHeader {
+                    kind: FileKind::MOVABLE,
+                    ..Cursor::new(&ld).take().expect("a header")
+                };
+                Writer::new(&mut parts).put(&header).expect("room");
+                parts
+            };
+            let mut job = 6;
+            let mut with = |program: &[u8], ld: &[u8]| {
+                let ld = File {
+                    path: c"/ld",
+                    ..File::unnamed(ld)
+                };
+                job += 1;
+                let what = linux_files(Features::default(), &[File::unnamed(program), ld]);
+                cost(job, &what)
+            };
+            let (short, long) = (with_text(20, true), with_text(200, true));
+            let (its_short, its_long) = (interprets(20), interprets(200));
+            let first = with(&short, &its_short);
+            let mut more = first;
+            for (all, launch) in more.iter_mut().zip(launched) {
+                *all -= launch
+            }
+            assert_eq!(with(&long, &its_short), first, "a long program: {COUNTS:?}");
+            assert_eq!(
+                with(&short, &its_long),
+                first,
+                "a long interpreter: {COUNTS:?}"
+            );
+            assert_eq!(more, [0, 0, 3, 1, 0], "an interpreter: {COUNTS:?}");
             stop(host)
         },
     )
@@ -176,11 +229,12 @@ fn image() -> Packer<'static> {
 #[test]
 fn whoever_asks_for_no_program_goes_on() {
     const NO: StartError = StartError::BadProgram;
+    const NOT_FOUND: StartError = StartError::NotFound;
     let rows = [
-        ("/nothing", Errno::ENOENT, NO),
-        ("/to_nothing", Errno::ENOENT, NO),
-        ("/good/file", Errno::ENOTDIR, NO),
-        ("/good/", Errno::ENOTDIR, NO),
+        ("/nothing", Errno::ENOENT, NOT_FOUND),
+        ("/to_nothing", Errno::ENOENT, NOT_FOUND),
+        ("/good/file", Errno::ENOTDIR, NOT_FOUND),
+        ("/good/", Errno::ENOTDIR, NOT_FOUND),
         ("/circle", Errno::ELOOP, NO),
         ("/folder", Errno::EACCES, NO),
         ("/", Errno::EACCES, NO),
@@ -248,7 +302,7 @@ fn without_an_image_nothing_starts() {
     })
 }
 /// Why this job has never started.
-fn refused(host: &mut Host, job: u32, starts: impl FnOnce(&mut Host)) -> StartError {
+pub(crate) fn refused(host: &mut Host, job: u32, starts: impl FnOnce(&mut Host)) -> StartError {
     let mut slow = Slow::new(PAGE);
     starts(host);
     slow.serve(host, |_, _| ());

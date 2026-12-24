@@ -1,12 +1,14 @@
 //! What can go wrong in this crate, and who notices. There is a list for each file that has a hook, with its name.
 mod args;
 mod attributes;
+mod chain;
 mod descriptors;
 mod door;
 mod exec;
 mod family;
 mod files;
 mod folders;
+mod launch;
 mod linux;
 mod load;
 mod memory;
@@ -22,12 +24,14 @@ mod write;
 carrick_wire::mistakes_of!(
     args,
     attributes,
+    chain,
     descriptors,
     door,
     exec,
     family,
     files,
     folders,
+    launch,
     linux,
     load,
     memory,

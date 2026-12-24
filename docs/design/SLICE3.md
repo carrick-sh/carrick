@@ -802,7 +802,7 @@ pub const HEAD: usize = 4096;
 | a long argument | cut |
 | the interpreter isn't there, also because the line ends with `\r` | ENOENT |
 | it's a folder, or nobody may run it | EACCES |
-| a script whose interpreter is a script, and so on | five work, and the sixth is ELOOP. execve(2) says four, so 6.12 has to be asked *(record)* |
+| a script whose interpreter is a script, and so on | five work, and the sixth is ELOOP, once its interpreter has been found. execve(2) says four *(asked)* |
 | text without `#!`, or an empty file | ENOEXEC. The shell then runs it by itself |
 
 - **`AT_EXECFN` stays the script's path,** and so does the name that `prctl` tells *(asked)*.
@@ -812,9 +812,9 @@ pub const HEAD: usize = 4096;
 - **`execve` from a path** uses 3.5's walk. The error of the walk comes before those of the strings, as in F5. `execfatalstatus` and `execvenonutf8` are its yardstick, and `forkserial` with 2.4.
 - **STACK.** F5's deepest path takes about 9,430 bytes on x86-64 and 8,610 on arm64, of the 12 KiB that are allowed (#4743). The walk ends before the loading begins, so the two don't add up. The head and the interpreter's path go into the heap, not on the stack.
 
-**The first cut** has a static program, from the image, for a launch and for `execve`. Its tests, in `carrick-guest-linux/src/load/tests.rs`, are `a_part_shows_its_file` (the same rows as `what_is_around_a_parts_bytes`, which asks Linux), `a_long_program_costs_what_a_short_one_does` and `whoever_asks_for_no_program_goes_on`; and `the_first_child` in the ladder has a whole start in numbers. *Planted:* `TextIsCopied`, `TheRestOfAPageStays`, `AFolderIsRun`. What isn't in it: the interpreter, `#!`, `PATH`, a folder to begin in, `StartError::NotFound`, and Linux's own numbers for a file that is no program (here all of them are ENOEXEC).
+**The first cut** has a static program, from the image, for a launch and for `execve`. Its tests, in `carrick-guest-linux/src/load/tests.rs`, are `a_part_shows_its_file` (the same rows as `what_is_around_a_parts_bytes`, which asks Linux), `a_long_program_costs_what_a_short_one_does` and `whoever_asks_for_no_program_goes_on`; and `the_first_child` in the ladder has a whole start in numbers. *Planted:* `TextIsCopied`, `TheRestOfAPageStays`, `AFolderIsRun`.
 
-*Tests:* on the fake CPU `a_part_shares_the_image`, `the_rest_of_a_part_is_zero`, `an_interpreter_gets_its_base`, `every_mistake_leaves_the_old_program`, `an_exec_is_killed_in_the_middle`, `a_script_of_scripts`. A `parse` of each head with each byte changed ends with an answer. *Planted:* `TextIsCopied`, `TheRestOfAPageStays`, `BaseIsForgotten`, `EntryIsTheInterpreters`, `AScriptKeepsItsFirstArgument`, `ALineIsReadToItsEnd`, `SixScripts`, `TheOldProgramIsGoneTooSoon`, `TheHeapIsBehindTheInterpreter`, `PathIsSearchedBackwards`.
+**The second cut** has the interpreter, `#!`, `PATH`, a folder to begin in and `StartError::NotFound`. `chain.rs` goes from the file that somebody names to the one that runs, for a launch and for `execve`, and `launch.rs` has what only a launch does. Its rules were asked of Linux 6.12 on x86-64, and `carrick-linux-abi/tests/stack.rs` asks again in each run: `an_interpreter_is_named_as_on_linux`, `what_an_interpreter_may_be`, `an_interpreter_hears_of_the_program`, `a_scripts_strings_count_too`, and `a_first_line_is_read_as_on_linux` with some thousands of random lines. On the fake CPU, in `carrick-guest-linux/src/chain/tests.rs`: `a_script_is_run_by_another_file`, `a_mistake_on_the_way_leaves_the_old_program`, `an_interpreter_gets_its_base`, `a_scripts_strings_count_too`, `a_container_begins_where_it_says`, `a_damaged_file_leaves_the_old_program`. `an_exec_that_fails_changes_nothing` and `a_kill_ends_a_long_exec` go through a script and its interpreter too. *Planted:* `AnyInterpreterWillDo`, `AScriptsStringsAreFree`, `SixScripts`, `AScriptKeepsItsFirstArgument`, `ALineIsReadToItsEnd`, `TheLastInterpreterCounts`, `BaseIsForgotten`, `TheHeapIsBehindTheInterpreter`, `ItBeginsInTheRoot`, `PathIsSearchedBackwards`.
 
 *Files that go* with the first cut: `exec::OfProcess`, `look_up`, and `Payload`'s files (3.1).
 

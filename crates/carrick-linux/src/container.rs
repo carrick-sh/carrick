@@ -18,9 +18,10 @@ use std::ffi::{CStr, CString};
 /// # }
 /// ```
 ///
-/// **For now the program is a static ELF file for this CPU,** which may be one that can go anywhere. One that wants an
-/// interpreter, such as `ld.so`, doesn't run yet, and neither does a script. Its path begins with a slash, and it begins in
-/// `/`. A launch that asks for more is refused.
+/// The program is an ELF file for this CPU, or a script whose first line names one. Whatever it needs to run, such as `ld.so`,
+/// is in the image too. If its name has no slash, it's looked for in each folder of `PATH`, as Docker does it. If it isn't
+/// there, or there is no such folder to begin in, the launch ends with
+/// [`StartError::NotFound`](carrick::StartError::NotFound).
 #[derive(Clone, Debug)]
 pub struct Container {
     /// All that the program can see of files.

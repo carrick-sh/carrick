@@ -141,4 +141,8 @@ carrick_wire::mistakes! {
     EveryIdRegisterAnswers => ["carrick-linux-abi a_program_hears_of_one_cpu" says "the registers with an answer"];
     /// The registers of an arm64 CPU say that it has CRC32, and the auxiliary vector says nothing of it.
     TheVectorForgetsOne => ["carrick-linux-abi a_program_hears_of_one_cpu" says "the vector and the registers"];
+    /// A script's first line is cut off after 255 bytes, and what is left of a name runs, if there is such a file.
+    ALineIsReadToItsEnd => ["carrick-linux-abi a_first_line_is_read_as_on_linux" says "xxxxxxxx"];
+    /// A file names two interpreters, and the second one runs it.
+    TheLastInterpreterCounts => ["carrick-linux-abi an_interpreter_is_named_as_on_linux" says "two the other way round: we say Ok"];
 }

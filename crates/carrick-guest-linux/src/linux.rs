@@ -1,23 +1,20 @@
 //! What the kernel knows of Linux: how a program starts, what its calls do, and how it ends.
 use crate::{
-    Brought, LinuxRegs,
+    LinuxRegs,
     descriptors::OpenFile,
-    door, exec,
+    door,
     family::{Families, Member},
-    files,
-    load::{Opened, Start, Steps, first_stack, place},
-    memory,
-    paths::{self, Last, Path, WalkEnd, walk},
+    files, launch, memory, paths,
     pipe::{self, Pipes},
     process,
     regs::Heard,
     signal, start,
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
-use carrick_files::{FileEnd, Node};
+use carrick_files::Node;
 use carrick_kernel::*;
-use carrick_linux_abi::{Errno, Features, First, LINUX, Payload, Program, Signal, Status};
-use carrick_mem::{MemObject, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_linux_abi::{Errno, Features, LINUX, Payload, Signal, Status};
+use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Doing, End, PersonalityName, StartError, must, wrong};
 use core::fmt::Write;
@@ -205,55 +202,6 @@ where
     }
 }
 
-/// Puts a launch's program and its first stack into the space that the thread already has. What describes that stack is
-/// large, so it's in a frame of its own here.
-fn first_program<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    payload: &Payload<'_>,
-    file: &Ref<MemObject<S>>,
-    program: &Program<'_>,
-) -> Result<Start, StartError>
-where
-    <S::A as Arch>::Regs: LinuxRegs,
-{
-    let stack = first_stack(cx, payload.told(), payload.first().path, program)?;
-    let mut strings = Brought(payload.strings());
-    let space = cx.space.share();
-    place(&space, &mut Steps::new(cx), file, &stack, &mut strings)
-}
-/// The first program's file. It's the same walk as an `execve` takes, and whatever that would refuse is no program.
-///
-/// Its path has a slash at the beginning, and it begins in the root. The rest of 3.6 (`docs/design/SLICE3.md`) brings the
-/// others: a folder to begin in, and a name that is looked for in `PATH`.
-fn first_file<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
-    payload: &Payload<'_>,
-) -> Result<Opened<S>, StartError>
-where
-    <S::A as Arch>::Regs: LinuxRegs,
-{
-    let First { path, folder, .. } = payload.first();
-    let path = Path::of_launch(&mut cx.at, path).or(Err(StartError::NoMemory))?;
-    let path = path.filter(|path| path.is_absolute() && folder == c"/");
-    let path = path.ok_or(StartError::BadProgram)?;
-    let from = me.process.paths.now(&mut cx.at);
-    let mut by = Steps::new(cx);
-    let found = walk(&mut by, from, &path, Last::Follow).map_err(no_file)?;
-    let file = found.there().and_then(exec::may_run);
-    let file = file.or(Err(StartError::BadProgram))?;
-    Opened::read(&mut by, &file).map_err(|why| no_file(why.into()))
-}
-fn no_file(why: WalkEnd) -> StartError {
-    match why {
-        WalkEnd::Refused(Errno::ENOMEM) | WalkEnd::File(FileEnd::NoMemory) => StartError::NoMemory,
-        WalkEnd::Killed | WalkEnd::File(FileEnd::Ended(_)) => StartError::Killed,
-        WalkEnd::Refused(_) | WalkEnd::File(FileEnd::Damaged | FileEnd::OtherKind) => {
-            StartError::BadProgram
-        }
-    }
-}
-
 /// Why a call returned early.
 pub(crate) enum Early {
     Refused(Errno),
@@ -293,8 +241,7 @@ where
     }
     fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
         let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
-        let opened = first_file(cx, self, &payload)?;
-        let start = first_program(cx, &payload, &opened.object, &opened.program()?)?;
+        let start = launch::begin(cx, self, &payload)?;
         *cx.regs() = UserRegs::start(start.pc, start.sp);
         Ok(())
     }

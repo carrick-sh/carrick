@@ -68,6 +68,7 @@ errors! {
     ENOSYS = 38,
     ELOOP = 40,
     EOVERFLOW = 75,
+    ELIBBAD = 80,
     EAFNOSUPPORT = 97,
 }
 /// What a call answers to an argument that means nothing. The types in [`or`] are the only ones.

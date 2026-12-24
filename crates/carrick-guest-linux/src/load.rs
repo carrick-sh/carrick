@@ -29,6 +29,8 @@ pub const STACK: usize = 8 << 20;
 /// Nobody gets a place so close below the stack, unless they name it: a program that needs more finds a hole there. Linux
 /// keeps as many pages free.
 const GUARD: Pages = Pages(256);
+/// How many bytes are in a page of a file.
+const IN_A_PAGE: u64 = PAGE as u64;
 const WRITE: Rights = Rights {
     write: true,
     execute: false,
@@ -123,41 +125,112 @@ where
 }
 /// Maps the program's parts and its first stack. `space` is new, and nobody runs in it yet. `file` is where the parts are.
 ///
+/// With an `interpreter`, that one is there too, and begins. The first stack tells it where the program is.
+///
 /// If it fails, or the program that is loaded has been killed meanwhile, some of that may be mapped already. It goes with
 /// the space.
 pub fn place<S: Sys, L: Loader<S>, F: Strings<L>>(
     space: &Space<S>,
     by: &mut L,
     file: &Ref<MemObject<S>>,
+    interpreter: Option<&Opened<S>>,
     stack: &FirstStack<'_>,
     strings: &mut F,
-) -> Result<Start, F::Error> {
+) -> Result<Start, F::Error>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
     let program = stack.program();
+    let its = interpreter.map(Opened::program).transpose()?;
+    // One that goes anywhere is put where there is room, once all others have their places.
+    let stays = its.as_ref().filter(|its| its.room().is_none());
+    if stays.is_some_and(|its| meet(program, its)) {
+        return Err(StartError::SharedPage.into());
+    }
+    put_parts(space, by, file, program)?;
+    let range = make_stack(space, by, stack, stays)?;
+    let its = match interpreter.zip(its) {
+        Some((other, its)) => Some(put_somewhere(space, by, &other.object, its)?),
+        None => None,
+    };
+    let mut start = Start {
+        pc: its.as_ref().unwrap_or(program).entry,
+        sp: range.start,
+    };
+    let base = its.as_ref().filter(|_| !wrong!(BaseIsForgotten));
+    let base = base.map_or(Word::ZERO, Program::moved);
+    start.sp = fill_stack(space, by, range, stack, base, strings)?;
+    if !wrong!(ANewProgramHasNoHeap) {
+        let highest = its.filter(|_| wrong!(TheHeapIsBehindTheInterpreter));
+        let heap = behind(highest.as_ref().unwrap_or(program));
+        by.with(|at, me| begin_heap(space, at, me, heap))
+            .or(Err(StartError::Killed))?
+    }
+    Ok(start)
+}
+fn meet(one: &Program<'_>, other: &Program<'_>) -> bool {
+    let mut parts = one.parts();
+    parts.any(|part| other.parts().any(|its| its.pages.meets(part.pages)))
+}
+/// Maps an interpreter where a program's own `mmap` would put so much, if it gives no address. One that has a place of its own
+/// stays there.
+fn put_somewhere<'a, S: Sys>(
+    space: &Space<S>,
+    by: &mut impl Loader<S>,
+    file: &Ref<MemObject<S>>,
+    mut its: Program<'a>,
+) -> Result<Program<'a>, StartError> {
+    if let Some(room) = its.room() {
+        let gap = by.with(|at, me| {
+            space.change(at, me, |all, at| {
+                all.gap(at, me, room).ok_or(MapError::NoMemory)
+            })
+        })?;
+        its = its.moved_to(gap.start).ok_or(StartError::NoMemory)?
+    }
+    put_parts(space, by, file, &its)?;
+    Ok(its)
+}
+fn put_parts<S: Sys>(
+    space: &Space<S>,
+    by: &mut impl Loader<S>,
+    file: &Ref<MemObject<S>>,
+    program: &Program<'_>,
+) -> Result<(), StartError> {
     for part in program.parts() {
         put_part(space, by, file, &part)?;
     }
-    let sp = put_stack(space, by, stack, strings)?;
-    if !wrong!(ANewProgramHasNoHeap) {
-        by.with(|at, me| begin_heap(space, at, me, behind(program)))
-            .or(Err(StartError::Killed))?
-    }
-    let pc = program.entry;
-    Ok(Start { pc, sp })
+    Ok(())
 }
 /// A file that somebody wants to run, as far as the kernel looks into it itself. The program's own pages stay where they are.
 pub struct Opened<S: Sys> {
-    /// Its beginning, at most [`HEAD`] of it.
+    /// How it begins, and behind that the headers of its segments, if they are elsewhere.
     ///
-    /// Bare: [`Program::parse`] makes the type of it.
-    head: Array<u8, S>,
-    /// The headers of its segments, if they are elsewhere.
+    /// Bare: [`Program::parse`] makes the type of the first, and [`More::parse`](carrick_linux_abi::More::parse) that of the
+    /// second.
+    read: Array<u8, S>,
+    /// So much of that is its beginning. At most [`HEAD`].
     ///
-    /// Bare: [`More::parse`](carrick_linux_abi::More::parse) makes the type of it.
-    headers: Array<u8, S>,
+    /// Bare: a count of bytes.
+    head: usize,
     /// Bare: a count of bytes.
     size: u64,
     /// All of it, for [`place`].
     pub object: Ref<MemObject<S>>,
+}
+impl<S: Sys> Opened<S> {
+    /// How the file begins.
+    ///
+    /// Bare: [`Script`](carrick_linux_abi::Script) makes the type of it, if it is one.
+    pub(crate) fn head(&self) -> &[u8] {
+        self.parts().0
+    }
+    /// How the file begins, and the headers of its segments, if they are elsewhere.
+    ///
+    /// Bare: parts of a file.
+    fn parts(&self) -> (&[u8], &[u8]) {
+        self.read.split_at_checked(self.head).unwrap_or_default()
+    }
 }
 impl<S: Sys> Opened<S>
 where
@@ -167,59 +240,63 @@ where
     pub fn read(by: &mut impl Loader<S>, file: &Node<S>) -> Result<Opened<S>, FileEnd> {
         let object = by.with(|at, _| file.object(at))?;
         let size = by.with(|at, me| file.attr(at, me, Until::default()))?.size;
-        let first = size.min(HEAD as u64);
-        let first = must(
-            FileRange::new(FileOffset(0), first, size),
-            "a file's own bytes",
-        );
-        let head = piece(by, file, first)?;
-        let headers = match Program::parse(&head, size, <S::A as Arch>::Regs::MACHINE) {
-            Ok(Parsed::More(more)) => piece(by, file, more.range())?,
-            Ok(Parsed::Program(_)) | Err(_) => Array::new(),
+        let head = size.min(HEAD as u64);
+        let first = FileRange::new(FileOffset(0), head, size);
+        let mut read = Array::new();
+        piece(by, file, must(first, "a file's own bytes"), &mut read)?;
+        let parsed = Program::parse(&read, size, <S::A as Arch>::Regs::MACHINE);
+        let headers = match parsed {
+            Ok(Parsed::More(more)) => Some(more.range()),
+            Ok(Parsed::Program(_)) | Err(_) => None,
         };
+        if let Some(headers) = headers {
+            piece(by, file, headers, &mut read)?
+        }
         Ok(Opened {
-            head,
-            headers,
+            read,
+            head: index(head),
             size,
             object,
         })
     }
     /// The program in it, if this CPU can run it.
     pub fn program(&self) -> Result<Program<'_>, StartError> {
-        let parsed = Program::parse(&self.head, self.size, <S::A as Arch>::Regs::MACHINE);
+        let (head, headers) = self.parts();
+        let parsed = Program::parse(head, self.size, <S::A as Arch>::Regs::MACHINE);
         let program = parsed.and_then(|parsed| match parsed {
             Parsed::Program(program) => Ok(program),
-            Parsed::More(more) => more.parse(&self.headers),
+            Parsed::More(more) => more.parse(headers),
         });
         program.map_err(refused)
     }
 }
-/// So much of a file, on the heap: a kernel's stack has no room for a page.
+/// So much of a file, on the heap, behind what is there: a kernel's stack has no room for a page.
 ///
 /// Bare: a part of a file that nobody has looked at yet.
-fn piece<S: Sys>(
+pub(crate) fn piece<S: Sys>(
     by: &mut impl Loader<S>,
     file: &Node<S>,
     which: FileRange,
-) -> Result<Array<u8, S>, FileEnd> {
-    let (len, mut all) = (index(which.len()), Array::new());
+    all: &mut Array<u8, S>,
+) -> Result<(), FileEnd> {
+    let (before, len) = (all.len(), index(which.len()));
     by.with(|at, _| all.reserve(at, len))?;
     for _ in 0..len {
         must(all.push(0).ok(), "there is room for it");
     }
+    let into = must(all.get_mut(before..), "it has just grown");
     let from = which.from().0;
-    let done = by.with(|at, me| file.look_at(at, me, from, &mut all, Until::default()))?;
+    let done = by.with(|at, me| file.look_at(at, me, from, into, Until::default()))?;
     if done != len {
         return Err(FileEnd::Damaged);
     }
-    Ok(all)
+    Ok(())
 }
 fn refused(why: BadProgram) -> StartError {
     match why {
         BadProgram::Overlaps(_) => StartError::SharedPage,
         BadProgram::Elf(_)
         | BadProgram::NotAProgram(_)
-        | BadProgram::NotStatic
         | BadProgram::TooMany
         | BadProgram::BadPart(_)
         | BadProgram::OutOfReach(_)
@@ -250,7 +327,7 @@ fn put_part<S: Sys>(
         (shown, zeros) = split(part.pages, end);
         let source = Source {
             object: file.clone(),
-            first: PageNr(from.from().0 / PAGE as u64),
+            first: PageNr(from.from().0 / IN_A_PAGE),
             most: ALL,
         };
         let mapped = Mapped::Private(Some(source));
@@ -355,14 +432,13 @@ fn clear<S: Sys>(
     by.with(|at, me| to.put_bytes(at, me, zeros))
         .map_err(no_page)
 }
-/// Returns the program's `sp`.
-fn put_stack<S: Sys, L: Loader<S>, F: Strings<L>>(
+/// Room for the stack, away from the program and from an interpreter that has a place of its own.
+fn make_stack<S: Sys>(
     space: &Space<S>,
-    by: &mut L,
+    by: &mut impl Loader<S>,
     stack: &FirstStack<'_>,
-    strings: &mut F,
-) -> Result<UserVa, F::Error> {
-    let program = stack.program();
+    interpreter: Option<&Program<'_>>,
+) -> Result<VaRange, StartError> {
     let len = stack.len();
     // `execve` lets its strings have three quarters of that at most, so there is always some left.
     let room = if wrong!(StackHas128KiB) {
@@ -370,7 +446,8 @@ fn put_stack<S: Sys, L: Loader<S>, F: Strings<L>>(
     } else {
         STACK.max(len)
     };
-    let range = hole(program, Pages(room.div_ceil(PAGE)));
+    let programs = [Some(stack.program()), interpreter];
+    let range = hole(&programs, Pages(room.div_ceil(PAGE)));
     if wrong!(AStackAlwaysFits) {
         must(range, "there is always room for a stack");
     }
@@ -396,10 +473,22 @@ fn put_stack<S: Sys, L: Loader<S>, F: Strings<L>>(
     if !wrong!(NoGuardBelow) {
         keep_free(space, by, range.start)?
     }
+    Ok(range)
+}
+/// Returns the program's `sp`.
+fn fill_stack<S: Sys, L: Loader<S>, F: Strings<L>>(
+    space: &Space<S>,
+    by: &mut L,
+    range: VaRange,
+    stack: &FirstStack<'_>,
+    base: Word,
+    strings: &mut F,
+) -> Result<UserVa, F::Error> {
+    let len = stack.len();
     let sp = range.end().checked_sub(len as u64).and_then(UserVa::new);
     let sp = sp.ok_or(StartError::NoMemory)?;
-    stack.write(sp, &mut Moves { space, by, strings })?;
-    let mut rights = program.stack();
+    stack.write(sp, base, &mut Moves { space, by, strings })?;
+    let mut rights = stack.program().stack();
     if wrong!(StackNeverRuns) {
         rights.execute = false;
     }
@@ -513,23 +602,24 @@ fn behind(program: &Program<'_>) -> UserVa {
     let last = last.filter(|_| !wrong!(NoRoomForAHeapIsNoMatter));
     end.or(last).unwrap_or(UserVa::LOWEST)
 }
-/// The highest place for so many pages where the program has nothing, nor in the [`GUARD`] below.
-fn hole(program: &Program<'_>, pages: Pages) -> Option<VaRange> {
+/// The highest place for so many pages where none of these programs has anything, nor in the [`GUARD`] below.
+fn hole(programs: &[Option<&Program<'_>>], pages: Pages) -> Option<VaRange> {
+    let parts = || programs.iter().flatten().flat_map(|one| one.parts());
     let apart = if wrong!(NoHoleBelow) { 0 } else { GUARD.0 };
     let all = Pages(pages.0.checked_add(apart)?);
     let len = all.0.checked_mul(PAGE)? as u64;
     let free = |end: u64| {
         let start = UserVa::new(end.checked_sub(len)?)?;
         let range = VaRange { start, pages: all };
-        let taken = program.parts().any(|part| part.pages.meets(range));
+        let taken = parts().any(|part| part.pages.meets(range));
         (start >= UserVa::LOWEST && !taken).then_some(start)
     };
     // The highest is right below a part, or at the end of the user half.
-    let ends = program.parts().map(|part| part.pages.start.get());
+    let ends = parts().map(|part| part.pages.start.get());
     let below = once(UserVa::END).chain(ends).filter_map(free).max()?;
     let start = UserVa::new(below.get().checked_add(apart.checked_mul(PAGE)? as u64)?)?;
     Some(VaRange { start, pages })
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

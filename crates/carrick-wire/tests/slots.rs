@@ -219,7 +219,8 @@ fn a_number_is_one_case_or_none() {
             "2 NoPersonality",
             "3 BadProgram",
             "4 Killed",
-            "5 SharedPage"
+            "5 SharedPage",
+            "6 NotFound"
         ]
     );
     assert_eq!(

@@ -21,7 +21,13 @@ use carrick_wire::{
     BootRecord, Command, Count, End, Gpa, HostError, How, JobId, MOST_BYTES, News, Offer,
     PersonalityName, Reply, Request, StreamId, Verb, bytes_of, index,
 };
-use std::{collections::BTreeMap, ffi::CStr, mem, ops::Range};
+use std::{
+    collections::BTreeMap,
+    ffi::CStr,
+    io::{Read, Seek, Write},
+    mem,
+    ops::Range,
+};
 
 pub const PAGE: usize = 4096;
 /// Where the toy puts a program. The rest of that page is zeros.
@@ -134,6 +140,7 @@ pub fn linux_program(features: Features, parts: &[Part<'_>], entry: u64) -> Linu
     linux_files(features, &[File::unnamed(&linux_file(parts, entry))])
 }
 /// A file in the image of a launch.
+#[derive(Clone, Copy)]
 pub struct File<'a> {
     pub path: &'a CStr,
     /// May it be run? If not, `execve` says EACCES.
@@ -184,16 +191,49 @@ pub fn linux_path(path: &CStr) -> LinuxLaunch {
     }
 }
 fn told(features: Features, path: &CStr, env: &[&CStr]) -> Vec<u8> {
-    let args = [c"it"];
     let first = First {
         path,
         folder: c"/",
         features,
     };
-    let len = Payload::len(&first, &args, env).expect("not too much");
+    linux_first(&first, &[c"it"], env, &[]).payload
+}
+/// What Linux is launched with, all of it.
+pub fn linux_first(
+    first: &First<'_>,
+    args: &[&CStr],
+    env: &[&CStr],
+    files: &[File<'_>],
+) -> LinuxLaunch {
+    let len = Payload::len(first, args, env).expect("not too much");
     let mut payload = vec![0; len];
-    Payload::write(&first, &args, env, &mut payload).expect("room");
-    payload
+    Payload::write(first, args, env, &mut payload).expect("room");
+    LinuxLaunch {
+        payload,
+        files: files.iter().map(File::in_root).collect(),
+    }
+}
+/// Maps an image in which every file that is `len` bytes long has its bytes somewhere outside.
+pub fn damaged(host: &mut Host, image: Packer<'_>, what: &LinuxLaunch, len: u64) -> Range<Gpa> {
+    let image = packed(image, what.files.clone());
+    let mut bytes = Vec::new();
+    let mut file = image.file();
+    file.rewind().expect("our own file");
+    file.read_to_end(&mut bytes).expect("our own file");
+    // A file's record says how long it is, and right behind that where its bytes are.
+    let (len, outside) = (bytes_of(&len).to_vec(), u64::MAX / 2);
+    let mut found = 0;
+    for at in (0..bytes.len() - 2 * len.len()).step_by(len.len()) {
+        if bytes[at..].starts_with(&len) {
+            bytes[at + len.len()..][..len.len()].copy_from_slice(bytes_of(&outside));
+            found += 1
+        }
+    }
+    assert!(found > 0, "no file is so long");
+    // Nothing else has this file, and nobody has mapped it yet.
+    file.rewind().expect("our own file");
+    file.write_all(&bytes).expect("room for as much as before");
+    host.map_image(file)
 }
 /// With an image that has only what it needs.
 pub fn launch_linux(host: &mut Host, job: u32, stdio: [u32; 3], what: &LinuxLaunch) {

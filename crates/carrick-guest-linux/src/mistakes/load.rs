@@ -50,4 +50,8 @@ carrick_wire::mistakes! {
     /// `AT_HWCAP` says that the CPU can do nothing, and the CPU itself says what it can.
     TheCpuCanDoNothing => ["carrick-ladder the_first_stack_is_linuxs"
         says "what carrick says that the CPU can do"];
+    /// An interpreter isn't told where it is, so it can't mend its own addresses.
+    BaseIsForgotten => ["carrick-guest-linux chain::tests::an_interpreter_gets_its_base" says "one that goes anywhere: 0x0"];
+    /// A program's heap begins behind its interpreter, which is close below the stack. So it can hardly grow.
+    TheHeapIsBehindTheInterpreter => ["carrick-guest-linux chain::tests::an_interpreter_gets_its_base" says ": its heap"];
 }

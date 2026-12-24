@@ -34,12 +34,14 @@ mod args;
 mod attributes;
 #[cfg(test)]
 mod calls;
+mod chain;
 mod descriptors;
 mod door;
 mod exec;
 mod family;
 mod files;
 mod folders;
+mod launch;
 mod linux;
 mod load;
 mod long_list;

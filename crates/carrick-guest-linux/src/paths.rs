@@ -16,7 +16,7 @@ use crate::{
 use carrick_files::{Attr, BadName, Called, FileEnd, Kind, Name, Node};
 use carrick_kernel::{Cx, StreamEnd};
 pub(crate) use carrick_linux_abi::Wanted;
-use carrick_linux_abi::{Errno, FileKind, Mode, RelativeTo};
+use carrick_linux_abi::{Errno, FileKind, LONGEST_PATH, Mode, RelativeTo};
 use carrick_mem::{Array, Bytes, NoMemory, Sys};
 use carrick_sync::{At, Current, Killed, Law, Level, Locked, ObjectL, Top, Until};
 use carrick_wire::{must, stop, wrong};
@@ -25,18 +25,19 @@ use core::ffi::CStr;
 /// The path that a program gave: 1 to 4095 bytes, and then its zero.
 pub(crate) struct Path<S: Sys>(Array<u8, S>);
 impl<S: Sys> Path<S> {
-    /// The one that came with a launch. `None` if it's empty or too long.
-    pub(crate) fn of_launch(
-        at: &mut At<'_, Top>,
-        text: &CStr,
-    ) -> Result<Option<Path<S>>, NoMemory> {
-        let all = text.to_bytes_with_nul();
-        if text.is_empty() || all.len() > exec::LONGEST_PATH {
+    /// One that no program gave: it came with a launch, or it is in a file. `None` if it's empty or too long.
+    ///
+    /// Bare: what it's put together from, one behind the other. None of them has a zero in it.
+    pub(crate) fn of(at: &mut At<'_, Top>, parts: &[&[u8]]) -> Result<Option<Path<S>>, NoMemory> {
+        let len = parts
+            .iter()
+            .fold(1usize, |all, part| all.saturating_add(part.len()));
+        if !(2..=LONGEST_PATH).contains(&len) {
             return Ok(None);
         }
         let mut path = Array::new();
-        path.reserve(at, all.len())?;
-        for byte in all {
+        path.reserve(at, len)?;
+        for byte in parts.iter().copied().flatten().chain(&[0]) {
             must(path.push(*byte).ok(), "there is room for all of it");
         }
         Ok(Some(Path(path)))
@@ -573,7 +574,7 @@ fn puts<S: Sys>(
     part: &[u8],
 ) -> Result<(), WalkEnd> {
     let len = way.len().saturating_add(part.len());
-    if len > exec::LONGEST_PATH && !wrong!(GetcwdLooksAtTheEnd) {
+    if len > LONGEST_PATH && !wrong!(GetcwdLooksAtTheEnd) {
         return Err(Errno::ENAMETOOLONG.into());
     }
     by.with(|at, _| way.reserve(at, part.len()))?;

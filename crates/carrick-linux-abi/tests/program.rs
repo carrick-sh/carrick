@@ -2,7 +2,7 @@
 //! time here, and with what real Linux does with the same file.
 use carrick_arch::{PAGE, Rights, UserVa};
 use carrick_elf::*;
-use carrick_linux_abi::BadProgram;
+use carrick_linux_abi::{BadProgram, Errno};
 use std::ops::Range;
 
 mod build;
@@ -32,6 +32,14 @@ fn program(entry: u64, segments: &[Segment], pages: usize) -> Vec<u8> {
 struct Expected {
     entry: u64,
     parts: Vec<Place>,
+    /// Where the path of its interpreter is. `tests/stack.rs` has what becomes of it.
+    interpreter: Result<Option<Range<usize>>, Errno>,
+}
+impl Expected {
+    /// Without another file.
+    fn runs_alone(&self) -> bool {
+        self.interpreter == Ok(None)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Place {
@@ -55,13 +63,19 @@ fn rules(file: &[u8], ours: Machine) -> Result<Expected, BadProgram> {
     if segments.len() > 73 {
         return Err(BadProgram::TooMany);
     }
-    if segments.iter().any(|s| s.kind.0 == 3) {
-        return Err(BadProgram::NotStatic);
-    }
     let entry = u128::from(header.entry.0) + u128::from(moved);
     let mut found = Expected {
         entry: entry as u64,
         parts: Vec::new(),
+        interpreter: match segments.iter().find(|s| s.kind.0 == 3) {
+            None => Ok(None),
+            Some(s) if s.file_len < 2 || s.file_len > 4096 => Err(Errno::ENOEXEC),
+            Some(s) if s.offset.0 >= 1 << 63 => Err(Errno::EINVAL),
+            Some(s) if s.offset.0 + s.file_len > file.len() as u64 => Err(Errno::EIO),
+            Some(s) => Ok(Some(
+                s.offset.0 as usize..(s.offset.0 + s.file_len) as usize,
+            )),
+        },
     };
     let mut code = Vec::new();
     for s in segments {
@@ -118,6 +132,11 @@ fn rules(file: &[u8], ours: Machine) -> Result<Expected, BadProgram> {
 fn look(file: &[u8], ours: Machine) -> Result<Expected, BadProgram> {
     let got = parse(file, ours).map(|program| Expected {
         entry: program.entry.get(),
+        interpreter: program.interpreter().map(|there| {
+            let there = there?;
+            let start = there.from().0 as usize;
+            Some(start..start + there.len() as usize)
+        }),
         parts: (program.parts())
             .map(|part| {
                 let bytes = part.from.map_or(0..0, |from| {
@@ -166,7 +185,6 @@ struct Seen {
     moved: u32,
     unreadable: u32,
     not_a_program: u32,
-    not_static: u32,
     too_many: u32,
     bad_part: u32,
     out_of_reach: u32,
@@ -180,7 +198,6 @@ impl Seen {
             Ok(program) => &mut self.good[program.parts.len().min(4) - 1],
             Err(BadProgram::Elf(_)) => &mut self.unreadable,
             Err(BadProgram::NotAProgram(_)) => &mut self.not_a_program,
-            Err(BadProgram::NotStatic) => &mut self.not_static,
             Err(BadProgram::TooMany) => &mut self.too_many,
             Err(BadProgram::BadPart(_)) => &mut self.bad_part,
             Err(BadProgram::OutOfReach(_)) => &mut self.out_of_reach,
@@ -193,7 +210,6 @@ impl Seen {
             self.moved,
             self.unreadable,
             self.not_a_program,
-            self.not_static,
             self.too_many,
             self.bad_part,
             self.out_of_reach,
@@ -341,6 +357,7 @@ fn a_damaged_program_is_refused_and_never_panics() {
             look(&file[..len], machine).unwrap_or(Expected {
                 entry: 0,
                 parts: Vec::new(),
+                interpreter: Ok(None),
             });
         }
         for at in 0..front {
@@ -405,12 +422,12 @@ mod linux {
         match run(file, &[c"p"], &[]) {
             Ok((ended, _)) if ended.code() == Some(7) => Runs,
             Ok(_) => Fails,
-            // What Linux says of a file that it won't run, execve(2). The last two are for a file that names an
-            // interpreter behind its own end. Any other error isn't about the file.
+            // What Linux says of a file that it won't run, execve(2). The others are for a file that names an interpreter
+            // behind its own end, or one that isn't there. Any other error isn't about the file.
             Err(e)
                 if matches!(
                     e.raw_os_error(),
-                    Some(libc::ENOEXEC | libc::EIO | libc::EINVAL)
+                    Some(libc::ENOEXEC | libc::EIO | libc::EINVAL | libc::ENOENT)
                 ) =>
             {
                 Fails
@@ -834,7 +851,8 @@ mod linux {
         let mut wrong = Vec::new();
         for (name, linux, ours, file) in &table {
             let got = look(file, OURS);
-            if got.is_ok() != *ours {
+            let runs = got.as_ref().is_ok_and(Expected::runs_alone);
+            if runs != *ours {
                 wrong.push(format!("{name}: we say {got:?}"));
             }
             if ![ask(file), Varies].contains(linux) {
@@ -957,13 +975,11 @@ mod linux {
                 }
                 // It doesn't look whether they are 64-bit and little-endian.
                 Err(BadProgram::Elf(BadElf::NotElf64)) => file.starts_with(b"\x7fELF"),
-                Err(BadProgram::Elf(_) | BadProgram::NotStatic | BadProgram::NotAProgram(_)) => {
-                    false
-                }
-                Ok(_) => false,
+                Err(BadProgram::Elf(_) | BadProgram::NotAProgram(_)) | Ok(_) => false,
             };
             let ends = ours.as_ref().is_ok_and(|program| has_code(program, &file));
-            match (ours.is_ok(), ask(&file)) {
+            let runs = ours.as_ref().is_ok_and(Expected::runs_alone);
+            match (runs, ask(&file)) {
                 (true, Runs) => both += 1,
                 // It runs, and its own code is what fails.
                 (true, Fails) if !ends => {}

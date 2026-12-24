@@ -261,7 +261,7 @@ mod carrick {
     });
     /// Far longer than any test takes.
     const LIMIT: HangLimit = HangLimit::secs(30);
-    const ALL: Stdio = Stdio::Captured { most: 4 << 20 };
+    pub const ALL: Stdio = Stdio::Captured { most: 4 << 20 };
 
     /// What only a test or a check asks for is in the kernel that checks itself, and not in the one that ships. So this looks in
     /// both files for the names of its functions, and for what the idle check says.
@@ -1738,16 +1738,20 @@ mod on_carrick {
     use super::{carrick::*, *};
     use ::carrick::{Error, LaunchSpec, StartError, Stdio};
     use carrick_elf::*;
-    use carrick_ladder::programs::{LINUX as PROGRAMS, TOY, WRITTEN};
+    use carrick_ladder::{
+        programs::{LINUX as PROGRAMS, TOY, WRITTEN},
+        run::{self as runs_from, InRoot, image_of},
+    };
     use carrick_linux::{Feature, Features};
-    use carrick_linux_abi::LINUX;
     #[cfg(target_arch = "aarch64")]
     use carrick_linux_abi::aarch64::CALLS;
     #[cfg(target_arch = "x86_64")]
     use carrick_linux_abi::x86_64::CALLS;
+    use carrick_linux_abi::{First, LINUX};
     use carrick_wire::{Count, How, Writer, bytes_of};
     use std::{
         env,
+        ffi::CString,
         io::{self, Read},
         process::Command,
     };
@@ -2192,10 +2196,9 @@ mod on_carrick {
             stop(machine);
         })
     }
+    const HERE_AS_THERE: &[u8; 14] = b"here as there\n";
     /// Its file says that it begins at 0, where nothing may be. Its code finds its text from where it is itself.
-    #[test]
-    fn a_program_goes_anywhere() {
-        const SAYS: &[u8; 14] = b"here as there\n";
+    fn goes_anywhere() -> Vec<u8> {
         #[cfg(target_arch = "x86_64")]
         // lea rsi, [rip + 29]; mov edi, 1; mov edx, 14; mov eax, 1; syscall; mov edi, 7; mov eax, 231; syscall
         const CODE: &[u8] = b"\x48\x8d\x35\x1d\x00\x00\x00\xbf\x01\x00\x00\x00\xba\x0e\x00\x00\x00\
@@ -2204,7 +2207,7 @@ mod on_carrick {
         // adr x1, .+32; mov x0, 1; mov x2, 14; mov x8, 64; svc 0; mov x0, 7; mov x8, 94; svc 0
         const CODE: &[u8] = b"\x01\x01\x00\x10\x20\x00\x80\xd2\xc2\x01\x80\xd2\x08\x08\x80\xd2\
             \x01\x00\x00\xd4\xe0\x00\x80\xd2\xc8\x0b\x80\xd2\x01\x00\x00\xd4";
-        let code = [CODE, SAYS].concat();
+        let code = [CODE, HERE_AS_THERE].concat();
         let front = size_of::<FileHeader>() + size_of::<Segment>();
         let len = (front + code.len()) as u64;
         let header = FileHeader {
@@ -2222,6 +2225,11 @@ mod on_carrick {
         to.put(&header).expect("room");
         to.put(&whole).expect("room");
         file.extend(code);
+        file
+    }
+    #[test]
+    fn a_program_goes_anywhere() {
+        let file = goes_anywhere();
         alone(move || {
             let machine = machine();
             let case = Case {
@@ -2230,7 +2238,82 @@ mod on_carrick {
             };
             let got = run(&machine, spec(&file, &case)).expect("it runs");
             assert_eq!((got.end.how, got.end.code), (How::Exited, 7));
-            assert_eq!(got.stdout.bytes, SAYS);
+            assert_eq!(got.stdout.bytes, HERE_AS_THERE);
+            stop(machine);
+        })
+    }
+    /// A script that is found by its name alone, and a program that another one loads: one that has its own place, and one that
+    /// goes anywhere. `carrick-linux-abi/tests/stack.rs` asks real Linux what each of them is told.
+    #[test]
+    fn a_file_of_an_image_runs_another_one() {
+        const AT: u64 = 0x7000_0000;
+        // Its own code never runs, and it is where neither of the two others is.
+        let wants = |path: &[u8]| {
+            let header = FileHeader {
+                entry: Address(AT),
+                ..file_header(2)
+            };
+            let mut file = vec![0; PAGE];
+            let mut to = Writer::new(&mut file);
+            to.put(&header).expect("room");
+            to.put(&segment_at(AT)).expect("room");
+            let segment = Segment {
+                kind: SegmentKind::INTERPRETER,
+                offset: FileOffset(PAGE as u64),
+                file_len: path.len() as u64,
+                ..segment_at(AT)
+            };
+            to.put(&segment).expect("room");
+            file.extend(path);
+            file
+        };
+        let files = [
+            ("asks", FILE.to_vec()),
+            ("anywhere", goes_anywhere()),
+            ("bin/script", b"#! /asks args\n".to_vec()),
+            ("bin/wants_asks", wants(b"/asks\0")),
+            ("bin/wants_another", wants(b"/anywhere\0")),
+        ];
+        let image = image_of(
+            files
+                .map(|(name, bytes)| InRoot {
+                    name: name.into(),
+                    runs: true,
+                    bytes,
+                })
+                .into(),
+        );
+        alone(move || {
+            let machine = machine();
+            for (path, args, says) in [
+                (
+                    c"script",
+                    &[c"zero", c"one"][..],
+                    // Then it ends, because it doesn't know what a `/bin/script` is.
+                    &b"/asks\nargs\n/bin/script\none\n"[..],
+                ),
+                (
+                    c"/bin/wants_asks",
+                    &[c"zero", c"args", c"named:1f"],
+                    b"zero\nargs\nnamed:1f\n/bin/wants_asks\n",
+                ),
+                (c"/bin/wants_another", &[c"zero"], HERE_AS_THERE),
+            ] {
+                let first = First {
+                    path,
+                    folder: c"/",
+                    features: Features::default(),
+                };
+                let args: Vec<_> = args.iter().map(|one| CString::from(*one)).collect();
+                let env = [c"PATH=/nowhere:/bin".to_owned()];
+                let spec = LaunchSpec {
+                    stdout: ALL,
+                    ..runs_from::start(image.clone(), &first, &args, &env)
+                };
+                let got = run(&machine, spec).expect("it runs");
+                let said = String::from_utf8_lossy(&got.stdout.bytes);
+                assert_eq!(said, String::from_utf8_lossy(says), "{path:?}");
+            }
             stop(machine);
         })
     }

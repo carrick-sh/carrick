@@ -286,6 +286,7 @@ fn never_ran(why: StartError) -> End {
         StartError::NoMemory => How::OutOfMemory,
         StartError::NoPersonality
         | StartError::BadProgram
+        | StartError::NotFound
         | StartError::SharedPage
         | StartError::Killed => How::Killed,
     };

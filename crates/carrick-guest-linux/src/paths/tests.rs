@@ -56,7 +56,7 @@ pub(crate) fn in_the_kernel(name: &str, test: impl Fn(&mut By<'_, '_, '_>) + Syn
 impl By<'_, '_, '_> {
     pub(crate) fn path(&mut self, text: &str) -> Path<Fake> {
         let text = CString::new(text).expect("no zero");
-        let path = Path::of_launch(self.at, &text).expect("room");
+        let path = Path::of(self.at, &[text.to_bytes()]).expect("room");
         path.expect("one that a program can give")
     }
     fn walk(&mut self, from: &Place<Fake>, path: &str, last: Last) -> Result<Found<Fake>, WalkEnd> {
