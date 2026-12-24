@@ -31,6 +31,10 @@ pub const EXITED: News = News::Ended(End {
     how: How::Exited,
     code: 0,
 });
+pub const KILLED: News = News::Ended(End {
+    how: How::Killed,
+    code: 0,
+});
 pub const DONE: Reply = Reply {
     count: 0,
     error: None,

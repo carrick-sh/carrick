@@ -11,16 +11,21 @@ use carrick_ladder::{
     fake_cpu::{FakeCpu, Host, Step, total},
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
-        EXITED, PAGE, Part, Slow, THERE, boot_with, code, launch, launch_as, linux_program,
-        only_one_is_at, stop, with_a_third,
+        EXITED, KILLED, PAGE, Part, Slow, THERE, boot_with, code, kill, launch, launch_as,
+        linux_program, only_one_is_at, stop, with_a_third,
     },
     toy::{TOY, Toy, ToyRegs, load_code},
 };
 use carrick_linux_abi::{Answer, CloseOnExec, Errno, Fd, Features, LINUX};
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
-use carrick_wire::{Count, End, How, PersonalityName, StartError};
-use std::{mem, sync::Mutex};
+use carrick_wire::{Count, End, How, News, PersonalityName, StartError};
+use std::{
+    hint::spin_loop,
+    mem,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 /// A program whose calls take all the memory that is free, and give it back. It's launched as the toy.
 struct Thief<S: Sys> {
@@ -245,8 +250,7 @@ impl Family {
     /// It makes this call, and has to get that answer.
     fn asks(&mut self, call: [u64; 3], answer: Answer) {
         self.0.push(Step::Call(call));
-        let back = self.here().0 - WRONG.0;
-        let n = answer.register();
+        let (back, n) = (self.here().0 - WRONG.0, answer.register());
         self.0.push(Step::Until { back, n })
     }
     /// It waits for this child, and that has to have ended well.
@@ -448,6 +452,90 @@ fn a_childs_output_closes_beside_its_parent() {
         host.let_go_waker(childs);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
+/// There is nothing at the place for the status, or only its first half is there. The wait answers EFAULT, and the child has been
+/// waited for all the same. `waits` in `programs` asks real Linux.
+#[test]
+fn a_status_without_a_place() {
+    const HALF: u64 = OWN + PAGE as u64 - 2;
+    let mut all = Family::new();
+    let child = all.here();
+    all.ends();
+    let begins = all.here();
+    for (number, at) in [(2, 8), (3, HALF)] {
+        all.forks(child, number);
+        all.asks([WAIT4, number.into(), at], Errno::EFAULT.into());
+        all.waits_for_nobody();
+    }
+    all.ends();
+    alone("a_status_without_a_place", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
+/// Somebody kills a process that is in the middle of a fork: it has all but its child's kernel stack. So its commit refuses, and
+/// there never was a child.
+#[test]
+fn a_kill_beside_a_fork() {
+    let mut all = Family::new();
+    all.comes_to(FIRST);
+    all.forks(WRONG, 2);
+    all.ends();
+    alone("a_kill_beside_a_fork", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        host.hold(FIRST);
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, 1));
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        host.hold(Host::NEW_STACK);
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, Host::NEW_STACK);
+        kill(&mut host, 1);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, Host::NEW_STACK);
+        host.let_go(Host::NEW_STACK);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, KILLED)));
+        stop(host)
+    })
+}
+/// Everybody in a container forks, many end, and nobody waits for them. Meanwhile the host kills all of it, a little later each
+/// time. So many leave at once, with children that have ended and with orphans that are on their way. Whatever of them stays
+/// behind stops the kernel.
+///
+/// `two_that_leave_at_once` in `family.rs` has every order of two of them. Here it is chance who meets whom.
+#[test]
+fn a_crowd_that_forks_is_killed() {
+    const CONTAINERS: u32 = if cfg!(miri) { 3 } else { 300 };
+    // The first process forks for ever. Its child, to which `fork` answers 0, goes on, and so do that one's own.
+    let fork = Step::Call([CLONE, SIGCHLD, 0]);
+    let steps = [
+        fork,
+        Step::Until { back: 1, n: 0 },
+        fork,
+        fork,
+        Step::Call([EXIT_GROUP, 0, 0]),
+    ];
+    alone("a_crowd_that_forks_is_killed", move || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        let payload = program(&steps, 0);
+        for job in 1..=CONTAINERS {
+            launch_as(&mut host, LINUX, job, [0; 3], &payload);
+            slow.serve_until(&mut host, job, News::Loaded);
+            let until = Instant::now() + Duration::from_micros(u64::from(job % 50) * 20);
+            while Instant::now() < until {
+                spin_loop()
+            }
+            kill(&mut host, job);
+            slow.serve_until(&mut host, job, KILLED);
+        }
+        slow.serve(&mut host, |_, _| ());
         stop(host)
     })
 }

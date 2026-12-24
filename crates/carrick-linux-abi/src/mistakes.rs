@@ -13,6 +13,8 @@ carrick_wire::mistakes! {
         "carrick-linux-abi each_cpu_has_its_own_order" says "clone on arm64",
         "carrick-guest-linux every_call_of_the_slice_has_a_place" says "Clone's arguments"
     ];
+    /// `clone` for a fork, with something in the upper half of the register, is taken for another kind of `clone`.
+    UpperHalfOfTheFlags => ["carrick-linux-abi what_a_fork_asks_of_clone" says "0x100000011"];
     /// `kill(-1)` and `wait4(-1)` are for group 1 alone.
     EverybodyIsGroupOne => ["carrick-linux-abi whom_a_number_means" says "-1 is Some(Everybody)"];
     /// Bit 0 of a set is for signal 0, which doesn't exist, and signal 64 has no bit of its own.

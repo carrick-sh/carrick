@@ -153,7 +153,10 @@ pub(crate) fn wait4<S: Sys>(
     match member.waits(&mut cx.at, &cx.me, who) {
         Ok(Got::Child(child, how)) => {
             if let Some(status) = args.status.read() {
-                status.put(cx, how)?
+                let put = status.put(cx, how);
+                if !wrong!(ABadPlaceIsForgotten) {
+                    put?
+                }
             }
             Ok(Some(child))
         }

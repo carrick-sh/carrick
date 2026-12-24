@@ -335,7 +335,7 @@ impl<S: Sys> Member<S> {
             known.begins(member, Some(self.pid));
             Ok(forked)
         });
-        if done.is_err() {
+        if done.is_err() && !wrong!(KilledForkKeepsTheNumber) {
             self.forgets(at, pid)
         }
         done.map(|_| pid)
