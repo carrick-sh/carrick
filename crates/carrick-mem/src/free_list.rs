@@ -144,9 +144,6 @@ pub(crate) unsafe fn check_poison(piece: NonNull<u8>, len: usize) {
         #[expect(clippy::disallowed_methods, reason = "it looks for a wrong write")]
         // SAFETY: the caller's.
         let words = unsafe { slice::from_raw_parts(first.as_ptr(), n) };
-        if !cfg!(miri) {
-            return check(words.iter().all(|word| *word == POISON), WRITTEN);
-        }
         // Each word is as the one before it. Miri compares all of them at once, and takes minutes one by one.
         let whole = match (words.split_first(), words.split_last()) {
             (Some((first, rest)), Some((_, most))) => *first == POISON && rest == most,

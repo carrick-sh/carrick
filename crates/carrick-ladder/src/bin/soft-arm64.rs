@@ -1,9 +1,8 @@
 //! Only in the trial: how long each test of the files that aren't on the list takes, with one stop for each TLBI or each DSB.
 use std::{env, process::Command, time::{Duration, Instant}};
 
-const FIRST: [&str; 5] = ["space", "kernel_programs", "children", "ladder", "code"];
-const SLOW: [&str; 8] = ["more_than_64_pages_go_in_turns", "a_space_gives_back_every_frame", "a_kill_finds_a_program_at_its_new_cpu", "a_deadline_passes_while_a_program_runs", "programs_that_only_need_children", "programs_that_talk_through_pipes", "a_token_between_two_cpus", "a_page_mapped_just_now"];
-const SECOND: [&str; 1] = ["shared"];
+const FIRST: [&str; 2] = ["ladder", "kernel_programs"];
+const SECOND: [&str; 1] = ["space"];
 fn cargo(file: &str) -> Command {
     let mut cargo = Command::new("cargo");
     cargo.args(["test", "--locked", "-p", "carrick-ladder", "--test", file]);
@@ -18,7 +17,7 @@ fn main() {
         let exe = text.lines().filter_map(|l| l.split("\"executable\":\"").nth(1)).filter_map(|l| l.split('"').next()).find(|l| l.contains(&format!("/deps/{file}-")));
         let Some(exe) = exe else { println!("TRIAL {file} not built {}", String::from_utf8_lossy(&build.stderr)); continue };
         let list = Command::new(exe).args(["--list"]).output().unwrap();
-        for test in String::from_utf8_lossy(&list.stdout).lines().filter_map(|l| l.strip_suffix(": test")).filter(|t| *file == "shared" || SLOW.iter().any(|s| t.starts_with(s))) {
+        for test in String::from_utf8_lossy(&list.stdout).lines().filter_map(|l| l.strip_suffix(": test")) {
             for dsb in ["0"] {
                 if begin.elapsed() > Duration::from_secs(480) { println!("TRIAL {file} {test} no turn"); break }
                 let since = Instant::now();
