@@ -47,4 +47,8 @@ carrick_wire::mistakes! {
     /// With RBP it's the stack's fault, although FS or GS is added.
     StackInSpiteOfFs => ["carrick-soft-x86 an_address_that_is_none_is_the_stacks_fault_or_not"
         says "aren't the fault that they are"] only_on "x86_64";
+    /// The table of links has only as many places as there may be blocks. A new block is there before an old one goes, so the one
+    /// that comes when all places are taken gets none, and is never linked.
+    NoPlaceForTheNewBlock => ["carrick-soft-x86 a_block_is_linked_when_all_places_are_taken"
+        says "nothing leads to block 4096"] only_on "x86_64";
 }

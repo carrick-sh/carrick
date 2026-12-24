@@ -225,3 +225,33 @@ fn a_block_may_go_while_the_next_one_comes() {
         new += 5;
     }
 }
+
+/// A new block is there before an old one goes, so the table of links has one place more than there may be blocks. The block that
+/// comes when there are as many as there may be is linked like any other.
+#[test]
+fn a_block_is_linked_when_all_places_are_taken() {
+    let _alone = alone();
+    let mem = Memory::new();
+    let budget = CpuBudget::new(HostBytes::mib(8)).unwrap();
+    let most = budget.residency().blocks.get() as u64;
+    let mut machine = SoftMachine::from_parts(cpu(&mem, budget), mem);
+    machine.context_mut().rip = Short as u64 * PAGES * 4096;
+    // Each block is new, and the one before it has just run and leads there.
+    for block in 0..most + 100 {
+        let launch = machine.running().run_chain(1, &|| false, |_, _| {});
+        assert_eq!(launch.unwrap().exit, None);
+        let cpu = machine.cpu();
+        let census = cpu.code_residency();
+        let (kept, gone) = ((block + 1).min(most), (block + 1).saturating_sub(most));
+        assert_eq!(
+            (census.blocks as u64, census.evictions),
+            (kept, gone),
+            "it wasn't the number of blocks that made one go"
+        );
+        assert_eq!(
+            cpu.links_written_count(),
+            block,
+            "nothing leads to block {block}"
+        );
+    }
+}
