@@ -20,6 +20,7 @@ use crate::{
     decode_instruction,
 };
 use alloc::vec::Vec;
+use carrick_soft::{LOAN_SECOND_PLACE, LOAN_SET_BITS, SoftTlbEntry};
 use carrick_wire::wrong;
 use frame::LinkBits;
 
@@ -791,7 +792,7 @@ pub mod frame {
 
 const _: () = {
     use carrick_soft::block_cache::TargetRecord;
-    use carrick_soft::{SOFT_TLB_BITS, SoftTlbEntry, TLB_TAG_INVALID};
+    use carrick_soft::{LOAN_SECOND_PLACE, SoftTlbEntry, TLB_TAG_INVALID};
     assert!(TargetRecord::SIZE == 16);
     assert!(TargetRecord::ALIGN == 8);
     assert!(TargetRecord::SHIFT == 4);
@@ -801,7 +802,7 @@ const _: () = {
     assert!(frame::LINK_ENTRY as usize == TargetRecord::ENTRY_OFFSET);
     assert!(frame::LINK_SHIFT == TargetRecord::SHIFT);
     assert!((1usize << frame::LINK_SHIFT) == TargetRecord::SIZE);
-    assert!(SOFT_TLB_BITS == 10);
+    assert!(LOAN_SECOND_PLACE == 2 << 12);
     assert!(SoftTlbEntry::SIZE == 16);
     assert!(SoftTlbEntry::TAG_OFFSET == 0);
     assert!(SoftTlbEntry::ADDEND_OFFSET == 8);
@@ -1807,32 +1808,7 @@ impl Emitter {
         } else {
             None
         };
-        // Direct-mapped 1,024-entry `carrick_soft::SoftTlbPlane` probe,
-        // preserving guest NZCV. Valid entries store `tag = va_page` (bit 0
-        // clear) and `addend = host_page - va_page`; invalid entries store
-        // `TLB_TAG_INVALID` (bit 0 set, rejecting even `0xffff_ffff_ffff_fxxx`).
-        w.push(encode::ldr(entry_ptr, SP, tlb_slot));
-        let no_tlb = w.len();
-        w.push(0);
-        w.push(encode::ubfx(temp, address, 12, carrick_soft::SOFT_TLB_BITS));
-        w.push(encode::add_shift(entry_ptr, entry_ptr, temp, 4));
-        w.push(encode::ldr(
-            temp,
-            entry_ptr,
-            carrick_soft::SoftTlbEntry::TAG_OFFSET as u32,
-        ));
-        let invalid_miss = w.len();
-        w.push(0);
-        w.push(encode::eor(temp, address, temp));
-        w.push(encode::ubfx(temp, temp, 12, 52));
-        let tag_miss = w.len();
-        w.push(0);
-        w.push(encode::ldr(
-            temp,
-            entry_ptr,
-            carrick_soft::SoftTlbEntry::ADDEND_OFFSET as u32,
-        ));
-        w.push(encode::add(address, address, temp));
+        let loan = FindLoan::emit(w, address, temp, entry_ptr, tlb_slot);
         // Reuse the admitted opcode with the translated base and immediate
         // zero. Width, Rt and Rt2 (including ZR) remain unchanged.
         // A pair's writeback forms keep their opcode in bits 24:23; the host
@@ -1891,10 +1867,7 @@ impl Emitter {
         w.push(encode::ldp(address, temp, SP, frame::SCRATCH as i32));
         let skip = w.len();
         w.push(0);
-        let slow = w.len();
-        w[no_tlb] = encode::cbz(entry_ptr, false, slow - no_tlb);
-        w[invalid_miss] = encode::tbnz(temp, 0, slow - invalid_miss);
-        w[tag_miss] = encode::cbz(temp, true, slow - tag_miss);
+        let slow = loan.second_place(w);
         for site in [stack_miss, alignment_miss, span_miss]
             .into_iter()
             .flatten()
@@ -1949,28 +1922,7 @@ impl Emitter {
         } else {
             frame::INLINE_WRITE_TLB
         };
-        w.push(encode::ldr(entry, SP, tlb));
-        let no_tlb = w.len();
-        w.push(0);
-        w.push(encode::ubfx(temp, address, 12, carrick_soft::SOFT_TLB_BITS));
-        w.push(encode::add_shift(entry, entry, temp, 4));
-        w.push(encode::ldr(
-            temp,
-            entry,
-            carrick_soft::SoftTlbEntry::TAG_OFFSET as u32,
-        ));
-        let invalid = w.len();
-        w.push(0);
-        w.push(encode::eor(temp, address, temp));
-        w.push(encode::ubfx(temp, temp, 12, 52));
-        let other_page = w.len();
-        w.push(0);
-        w.push(encode::ldr(
-            temp,
-            entry,
-            carrick_soft::SoftTlbEntry::ADDEND_OFFSET as u32,
-        ));
-        w.push(encode::add(address, address, temp));
+        let loan = FindLoan::emit(w, address, temp, entry, tlb);
         w.push(encode::ldr(entry, SP, frame::SCRATCH_2));
         w.push(encode::ldr(temp, SP, frame::SCRATCH + 8));
         let mut side_exits = Vec::new();
@@ -1989,10 +1941,7 @@ impl Emitter {
         w.push(encode::ldr(address, SP, frame::SCRATCH));
         let skip = w.len();
         w.push(0);
-        let slow = w.len();
-        w[no_tlb] = encode::cbz(entry, false, slow - no_tlb);
-        w[invalid] = encode::tbnz(temp, 0, slow - invalid);
-        w[other_page] = encode::cbz(temp, true, slow - other_page);
+        let slow = loan.second_place(w);
         for site in [odd_stack, misaligned].into_iter().flatten() {
             w[site] = encode::cbz(temp, true, slow - site);
         }
@@ -2008,6 +1957,73 @@ impl Emitter {
         }
         self.words[skip] = encode::b(4 * (self.words.len() - skip) as i64);
         Ok(())
+    }
+}
+
+/// Finds the page of `address` among those that are lent to translated code, and turns `address` into the host's. It leaves
+/// the guest's NZCV alone.
+///
+/// A valid entry has the page as its tag, with bit 0 clear, and what to add to an address there. One that isn't valid has bit
+/// 0 set, so not even the last page matches it. A page has two places. The second one's code is out of the way, so
+/// a page in its first place costs no more than if there were only that.
+struct FindLoan {
+    address: u32,
+    temp: u32,
+    entry: u32,
+    /// Where it leaves if nothing is lent at all.
+    nothing_lent: usize,
+    /// Where it leaves if the first place has no page or another one.
+    not_first: [usize; 2],
+    /// Where `entry` has the page.
+    found: usize,
+}
+impl FindLoan {
+    fn emit(w: &mut Vec<u32>, address: u32, temp: u32, entry: u32, table: u32) -> Self {
+        w.push(encode::ldr(entry, SP, table));
+        let nothing_lent = w.len();
+        w.push(0);
+        w.push(encode::ubfx(temp, address, 12, LOAN_SET_BITS));
+        w.push(encode::add_shift(entry, entry, temp, 4));
+        let not_first = Self::compare(w, address, temp, entry);
+        let found = w.len();
+        w.push(encode::ldr(temp, entry, SoftTlbEntry::ADDEND_OFFSET as u32));
+        w.push(encode::add(address, address, temp));
+        Self {
+            address,
+            temp,
+            entry,
+            nothing_lent,
+            not_first,
+            found,
+        }
+    }
+    /// Leaves room for two branches, taken if the page at `entry` is none, and if it's another one.
+    fn compare(w: &mut Vec<u32>, address: u32, temp: u32, entry: u32) -> [usize; 2] {
+        w.push(encode::ldr(temp, entry, SoftTlbEntry::TAG_OFFSET as u32));
+        let none = w.len();
+        w.push(0);
+        w.push(encode::eor(temp, address, temp));
+        w.push(encode::ubfx(temp, temp, 12, 52));
+        w.push(0);
+        [none, w.len() - 1]
+    }
+    /// The look at the second place. Gives where the slow way begins, which is right behind it.
+    fn second_place(self, w: &mut Vec<u32>) -> usize {
+        let Self { temp, entry, .. } = self;
+        let leave = |w: &mut Vec<u32>, [none, other]: [usize; 2], to: usize| {
+            w[none] = encode::tbnz(temp, 0, to - none);
+            w[other] = encode::cbz(temp, true, to - other);
+        };
+        let second = w.len();
+        leave(w, self.not_first, second);
+        // In units of 4 KiB.
+        w.push(encode::add_imm(entry, entry, (LOAN_SECOND_PLACE >> 12) as u32) | (1 << 22));
+        let not_second = Self::compare(w, self.address, temp, entry);
+        w.push(encode::b(4 * (self.found as i64 - w.len() as i64)));
+        let slow = w.len();
+        leave(w, not_second, slow);
+        w[self.nothing_lent] = encode::cbz(entry, false, slow - self.nothing_lent);
+        slow
     }
 }
 
@@ -2551,14 +2567,14 @@ mod inline_pair_tests {
         }
     }
 
-    /// #4078: inline loads and stores probe the shared 1,024-entry direct-mapped
+    /// #4078: inline loads and stores probe the shared 1,024-entry
     /// `carrick_soft::SoftTlbPlane` (`INLINE_READ_TLB` / `INLINE_WRITE_TLB`),
     /// testing `TLB_TAG_INVALID` bit 0 via `TBNZ x10, #0, slow` (pinning both
     /// `b5` bit 31 and `b40` bits 23:19 as 0, and distinguishing the slow-path
     /// handler exit from the successful access path's `skip` branch) and
     /// translating via `addend`.
     #[test]
-    fn direct_mapped_inline_tlb_lookup_probes_soft_tlb_plane() {
+    fn inline_tlb_lookup_probes_both_places() {
         let emit_translated = |word: u32| {
             let b = split_block_for_run(
                 ProgramCounter(0x1000),
@@ -2582,13 +2598,23 @@ mod inline_pair_tests {
                 .unwrap_or_else(|| {
                     panic!("{label}: missing `tbnz x10, #0, slow` (bit-0 selector pinned)")
                 });
-            let imm14 = ((tbnz_word >> 5) & 0x3fff) as i32;
-            let rel = (imm14 << 18) >> 18;
-            let target = usize::try_from(idx as isize + rel as isize)
-                .expect("TBNZ slow-path target must be in bounds");
-            // Both the success path (`slow - 3`) and slow path (`slow`) emit
-            // `ldr SCRATCH_2; ldp SCRATCH`, so pin the immediately preceding
-            // success-path `b done` skip branch AND the following handler-exit
+            let target_of = |idx: usize, tbnz_word: u32| {
+                let imm14 = ((tbnz_word >> 5) & 0x3fff) as i32;
+                let rel = (imm14 << 18) >> 18;
+                usize::try_from(idx as isize + rel as isize)
+                    .expect("TBNZ slow-path target must be in bounds")
+            };
+            let second = target_of(idx, tbnz_word);
+            assert_eq!(
+                words.get(second).copied(),
+                Some(encode::add_imm(11, 11, 2) | (1 << 22)),
+                "{label}: a page that isn't in its first place may be in its second"
+            );
+            let tbnz_word = words.get(second + 2).copied().unwrap();
+            assert_eq!(tbnz_word & 0xfff8_001f, 0x3700_000a, "{label}");
+            let target = target_of(second + 2, tbnz_word);
+            // The word before is the way back from the second place. Both the success path and slow path (`slow`) emit
+            // `ldr SCRATCH_2; ldp SCRATCH`, so pin that branch AND the following handler-exit
             // sequence (`stp x0, x1, [sp, #0]; movz x0, #handler_exit_idx; b common`).
             let skip_branch = words
                 .get(target.checked_sub(1).expect("target > 0"))
@@ -2597,7 +2623,7 @@ mod inline_pair_tests {
             assert_eq!(
                 skip_branch & 0xfc00_0000,
                 0x1400_0000,
-                "{label}: word before TBNZ target must be the success-path unconditional skip branch"
+                "{label}: word before TBNZ target must be the way back from the second place"
             );
             assert_eq!(
                 words.get(target).copied(),
@@ -2638,7 +2664,7 @@ mod inline_pair_tests {
         let read_block = emit_translated(0xc8df_fc00); // ldar x0, [x0]
         let read_words = read_block.words();
         assert!(read_words.contains(&encode::ldr(11, SP, frame::INLINE_READ_TLB)));
-        assert!(read_words.contains(&encode::ubfx(10, 9, 12, carrick_soft::SOFT_TLB_BITS)));
+        assert!(read_words.contains(&encode::ubfx(10, 9, 12, LOAN_SET_BITS)));
         assert!(read_words.contains(&encode::add_shift(11, 11, 10, 4)));
         assert!(read_words.contains(&encode::add(9, 9, 10)));
         assert_tbnz_bit0_targets_slow(&read_block, "read");
@@ -2646,7 +2672,7 @@ mod inline_pair_tests {
         let write_block = emit_translated(0xc89f_fc41); // stlr x1, [x2]
         let write_words = write_block.words();
         assert!(write_words.contains(&encode::ldr(11, SP, frame::INLINE_WRITE_TLB)));
-        assert!(write_words.contains(&encode::ubfx(10, 9, 12, carrick_soft::SOFT_TLB_BITS)));
+        assert!(write_words.contains(&encode::ubfx(10, 9, 12, LOAN_SET_BITS)));
         assert!(write_words.contains(&encode::add_shift(11, 11, 10, 4)));
         assert!(write_words.contains(&encode::add(9, 9, 10)));
         assert_tbnz_bit0_targets_slow(&write_block, "write");
