@@ -42,6 +42,12 @@ carrick_wire::mistakes! {
     /// Programs are shown UMIP, and nobody switches it on. So they can read where the kernel's tables are.
     UmipStaysOff => ["carrick-bare a_program_cant_read_the_tables_places"
         says "a program read what only the kernel may know"] only_on "x86_64";
+    /// The upper half of each AVX register isn't loaded, so a program finds what another one had in there.
+    UpperHalvesStay => ["carrick-ladder what_a_new_program_finds"
+        says "everything else is as at a start: no"] only_on "x86_64";
+    /// The same with DS, which a program can change.
+    ASelectorStays => ["carrick-ladder what_a_new_program_finds"
+        says "everything else is as at a start: no"] only_on "x86_64";
     /// The CPU layer finds a boot record that can't be, and stops without saying what is wrong with it.
     LawBreaksInSilence => ["carrick-ladder a_law_that_breaks_before_the_kernel" says "nobody says why"] only_on "x86_64";
 }

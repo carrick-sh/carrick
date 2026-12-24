@@ -188,7 +188,7 @@ mod bases {
 }
 /// It becomes this program again, from the start. All registers and flags that the call doesn't need are full of ones.
 fn again(args: *const u64, env: *const u64) -> ! {
-    bases::fill();
+    more::fill();
     let path = c"/fresh".as_ptr();
     #[cfg(target_arch = "x86_64")]
     // SAFETY: nothing comes back from it.
@@ -459,7 +459,7 @@ extern "C" fn main(general: &General, others: &Others) -> ! {
         stack as usize % 16 == 0,
     );
     tell("all general registers are 0", clean_general(general));
-    let others = clean_others(others) && bases::are_clear();
+    let others = clean_others(others) && more::are_clear();
     tell("everything else is as at a start", others);
     const F_DUPFD: u64 = 0;
     const F_GETFD: u64 = 1;
@@ -534,3 +534,91 @@ extern "C" fn main(general: &General, others: &Others) -> ! {
         }
     }
 }
+
+/// What neither `fxsave` nor `bases` knows of. On arm64 `_start` has saved everything.
+///
+/// There are the selectors DS and ES. And if the CPU has AVX, each vector has an upper half. The compiler uses no AVX here, so
+/// those halves stay as they are until somebody asks.
+#[cfg(target_arch = "x86_64")]
+mod more {
+    use super::bases;
+    use core::arch::{asm, x86_64::__cpuid};
+    /// The CPU has them, and the kernel keeps them for us: `XGETBV` and register 0.
+    fn has_upper_halves() -> bool {
+        const OSXSAVE_AND_AVX: u32 = 3 << 27;
+        const SSE_AND_AVX: u32 = 3 << 1;
+        if __cpuid(1).ecx & OSXSAVE_AND_AVX != OSXSAVE_AND_AVX {
+            return false;
+        }
+        let kept: u32;
+        // SAFETY: OSXSAVE says that a program may ask.
+        unsafe { asm!("xgetbv", in("ecx") 0, out("eax") kept, out("edx") _) }
+        kept & SSE_AND_AVX == SSE_AND_AVX
+    }
+    pub fn are_clear() -> bool {
+        let mut upper = [[0u64; 2]; 16];
+        if has_upper_halves() {
+            // SAFETY: the CPU has them, and there is room for 16.
+            unsafe {
+                asm!(
+                    "vextractf128 [{0}], ymm0, 1",
+                    "vextractf128 [{0} + 16], ymm1, 1",
+                    "vextractf128 [{0} + 32], ymm2, 1",
+                    "vextractf128 [{0} + 48], ymm3, 1",
+                    "vextractf128 [{0} + 64], ymm4, 1",
+                    "vextractf128 [{0} + 80], ymm5, 1",
+                    "vextractf128 [{0} + 96], ymm6, 1",
+                    "vextractf128 [{0} + 112], ymm7, 1",
+                    "vextractf128 [{0} + 128], ymm8, 1",
+                    "vextractf128 [{0} + 144], ymm9, 1",
+                    "vextractf128 [{0} + 160], ymm10, 1",
+                    "vextractf128 [{0} + 176], ymm11, 1",
+                    "vextractf128 [{0} + 192], ymm12, 1",
+                    "vextractf128 [{0} + 208], ymm13, 1",
+                    "vextractf128 [{0} + 224], ymm14, 1",
+                    "vextractf128 [{0} + 240], ymm15, 1",
+                    in(reg) &raw mut upper,
+                )
+            }
+        }
+        let (ds, es): (u16, u16);
+        // SAFETY: it only reads them.
+        unsafe { asm!("mov {:x}, ds", "mov {:x}, es", out(reg) ds, out(reg) es) }
+        let upper = upper.iter().flatten().all(|one| *one == 0);
+        upper && (ds, es) == (0, 0) && bases::are_clear()
+    }
+    pub fn fill() {
+        bases::fill();
+        // SAFETY: the stack's selector is good for data too, and no address here depends on DS or ES.
+        unsafe { asm!("mov {0:x}, ss", "mov ds, {0:x}", "mov es, {0:x}", out(reg) _) }
+        if has_upper_halves() {
+            // SAFETY: the CPU has them. All bits of each vector are 1 then, and nobody needs the old ones.
+            unsafe {
+                asm!(
+                    "vcmpps ymm0, ymm0, ymm0, 15",
+                    "vcmpps ymm1, ymm0, ymm0, 15",
+                    "vcmpps ymm2, ymm0, ymm0, 15",
+                    "vcmpps ymm3, ymm0, ymm0, 15",
+                    "vcmpps ymm4, ymm0, ymm0, 15",
+                    "vcmpps ymm5, ymm0, ymm0, 15",
+                    "vcmpps ymm6, ymm0, ymm0, 15",
+                    "vcmpps ymm7, ymm0, ymm0, 15",
+                    "vcmpps ymm8, ymm0, ymm0, 15",
+                    "vcmpps ymm9, ymm0, ymm0, 15",
+                    "vcmpps ymm10, ymm0, ymm0, 15",
+                    "vcmpps ymm11, ymm0, ymm0, 15",
+                    "vcmpps ymm12, ymm0, ymm0, 15",
+                    "vcmpps ymm13, ymm0, ymm0, 15",
+                    "vcmpps ymm14, ymm0, ymm0, 15",
+                    "vcmpps ymm15, ymm0, ymm0, 15",
+                    out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _,
+                    out("xmm4") _, out("xmm5") _, out("xmm6") _, out("xmm7") _,
+                    out("xmm8") _, out("xmm9") _, out("xmm10") _, out("xmm11") _,
+                    out("xmm12") _, out("xmm13") _, out("xmm14") _, out("xmm15") _,
+                )
+            }
+        }
+    }
+}
+#[cfg(target_arch = "aarch64")]
+use bases as more;

@@ -413,18 +413,26 @@ unsafe impl Arch for X86 {
             USER_DATA_BASE | USER_CODE_BASE => sel,
             _ => 0,
         };
+        let (mut parts, mut ds) = (Extra::PARTS, safe_sel(from.ds));
+        if wrong!(UpperHalvesStay) {
+            parts = 3
+        }
+        if wrong!(ASelectorStays) {
+            // SAFETY: it only reads it.
+            unsafe { asm!("mov {:x}, ds", out(reg) ds) }
+        }
         // Loading FS or GS resets the segment base (Intel SDM Vol. 2 `MOV`), so write the selector
         // before `wrfsbase`/`wrgsbase`.
         // SAFETY: `Extra` holds only what the CPU can load, and is aligned. No kernel code uses
         // vectors or these selectors, and interrupts are masked across `swapgs`.
         unsafe {
-            asm!("xrstor64 [{}]", in(reg) from, in("eax") Extra::PARTS as u32, in("edx") 0);
+            asm!("xrstor64 [{}]", in(reg) from, in("eax") parts as u32, in("edx") 0);
             asm!(
                 "mov ds, {ds:x}",
                 "mov es, {es:x}",
                 "mov fs, {fs:x}",
                 "wrfsbase {fs_base}",
-                ds = in(reg) u32::from(safe_sel(from.ds)),
+                ds = in(reg) u32::from(ds),
                 es = in(reg) u32::from(safe_sel(from.es)),
                 fs = in(reg) u32::from(safe_sel(from.fs)),
                 fs_base = in(reg) canonical(from.fs_base),
