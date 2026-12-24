@@ -1181,6 +1181,43 @@ fn a_pipe_that_fails_leaves_no_number() {
         does(all, begins, "nobody has a number")
     })
 }
+/// A write into an empty pipe fails, because its buffer goes on where nothing is mapped. Then nothing is in the pipe, `poll` says
+/// so, and a read says so too. Linux 7.0 answers the same. After such a write, `poll` on Linux 6.12 finds that the pipe can be
+/// read, and the read then finds nothing (docs/linux.md). So this question is in no program that has a record.
+#[test]
+fn a_write_that_fails_leaves_an_empty_pipe() {
+    const GOOD: u64 = OWN + PAGE as u64 - 50;
+    const LIST: u64 = OWN + 0x100;
+    const AT_ONCE: u64 = OWN + 0x200;
+    const IN: u64 = 0x41;
+    const OUT: u64 = 0x104;
+    let half = |at: u64| u32::try_from(at).expect("half a register");
+    let mut all = Family::new();
+    let begins = all.here();
+    all.pipes(OWN, NONBLOCK.into(), [3, 4]);
+    // A `struct pollfd` is one word: the descriptor, what is asked, and what is found.
+    let finds = |all: &mut Family, end: u64, asked: u64, found: u64| {
+        let word = end | asked << 32;
+        all.0.push(Step::Store(LIST, word));
+        let ready = u32::from(found != 0);
+        let call = [PPOLL, with_a_third(half(LIST), half(AT_ONCE)), 1];
+        all.0.push(Step::Call(call));
+        all.back(WRONG, ready);
+        all.finds_at(LIST, word | found << 48);
+    };
+    finds(&mut all, 3, IN, 0);
+    all.moves(WRITE, [4, 100], GOOD, Errno::EFAULT.into());
+    finds(&mut all, 3, IN, 0);
+    finds(&mut all, 4, OUT, OUT);
+    all.moves(READ, [3, 8], OWN, Errno::EAGAIN.into());
+    // The same question, once there is something.
+    all.moves(WRITE, [4, 8], OWN, bytes(8));
+    finds(&mut all, 3, IN, IN);
+    all.ends();
+    alone("a_write_that_fails_leaves_an_empty_pipe", || {
+        does(all, begins, "how a program with a failed write ended")
+    })
+}
 /// `writev` writes one piece behind the other, and `readv` fills one buffer after the other. The ends never wait, because
 /// `pipe2` has said so for both, and each can only do one thing.
 #[test]

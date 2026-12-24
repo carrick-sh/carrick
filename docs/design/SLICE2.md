@@ -762,6 +762,10 @@ pub fn stumbles(what: Stumble) -> bool;                     // counts the places
 | `every_form_of_every_program` | as first process, forked child, and exec'd child |
 | `no_unwritten_case` | `UnknownCall` is 0 for each listed program |
 
+**How "nothing is left" is counted.** When a container ends, everything goes with it. So a count at the end can't show what each child leaves with a parent that goes on, such as its number. Our program `ends` has so many children, says so, and then writes until nobody takes any more. So it lives, and has nothing left to do. Then the toy's call `COUNT` waits until every other CPU sleeps and no thread waits for one, and says how many frames, pieces of the heap and stacks are out. A number that is taken, a place in a row and an open file are each a piece of the heap. Three such parents live in one machine, after 0, 1,000 and 2,000 children, and each has to add exactly as much as the first. So what stays once for each parent shows too. So far a child can only exit. Each other kind of end joins with its piece.
+
+`COUNT` doesn't see what the host still has to do. A stream whose `Close` it hasn't answered is still out. So no program with a pipe or a file may end just before a count. Here the parents live until the last one, and the toy's own output stays in the machine's own process, where the answer comes before the CPU sleeps. The kernel that ships has no `COUNT` and nothing that it needs, and a test looks at that file. Whether ends and forks really met is for `storm` to say, not for this test.
+
 **Timed against Docker:** `forks`, `pingpong`, `rewrite`. At most twice as long, each by itself, on bare-metal KVM and on the m4.
 
 ### 3.4 Programs on the list that I doubted
@@ -849,7 +853,7 @@ With one kernel lock, each lock hold is one step. What can go wrong lies between
 | **26** | A new page after a fork that found no memory | It's as if nobody had forked: zeros for one fault, and no flush and no copy. The next fork has it | Fake, at each allocation of a fork: `a_new_page_after_a_fork_without_memory` |
 | **27** | A touch has a frame, a fork comes in, and then there is no memory left | If the frame is enough, the touch goes on with what is right by now, as in row 22. If it needs a list of pages or a table too, it finds none. Then its frame goes back, and neither the parent nor the child has changed | Fake: `a_touch_without_memory_beside_a_fork`, in nine ways |
 
-**One new model, `families`,** covers 9, 10, 14, 16, 20 and 25. It runs the shipped `commit`, `end` and family code over loom's platform, with small numbers: three processes, one fork, one exit, one kill. If the shipped code can't run there because it needs memory, the steps go behind a small trait, as the ring's did.
+**One new model, `families`,** covers 9, 10, 14, 16, 20 and 25. It runs the shipped `commit` and `end` over loom's platform, and later the family code too, with small numbers: three processes, one fork, one exit, one kill. It is `carrick-kernel/src/model/`, and has 9 and 10. The shipped code needed no trait for that: the model gives it a small CPU and a scheduler, and `carrick-mem`'s own memory. *14 needs Linux's family,* which is in a crate that the model can't use, because that one builds on the kernel. Until 14 is there, the model has a small family of its own, `model/family.rs`, and what that notices says nothing about Linux's. With 14 comes the shipped `family.rs`, compiled into the model by its path, as `carrick-sync`'s loom machine is already.
 
 ### 5.1 Which locks are held together
 
@@ -886,7 +890,7 @@ All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL
 2. **2.4 may be too large.** It has a loader, a first stack and a dozen calls. If it doesn't stay whole and small in review, the calls split from the loading.
 3. **Whether a fork can meet the target of twice Docker's time.** Nothing has been measured. `rewrite` pays a fault, a flush, a copy and four short holds of the kernel lock for each page *(inferred)*.
 4. **No time slices.** A program that computes keeps its CPU until slice 4. With two CPUs, two such children starve everybody else. None of the listed programs does that, but `storm` mustn't either.
-5. **`families` as a model.** I haven't checked how many orders three processes have, or whether that ends within a pull request's time limit.
+5. **`families` as a model of an exit.** A fork beside a kill or a container's end has a few dozen orders, or some thousands with three CPUs, and all of 9 and 10 takes seconds. A whole exit takes the one kernel lock dozens of times, mostly to give memory back. So two exits side by side, as in 14, have far too many orders to try each. They need a limit on forced switches, and that should be a small one.
 6. **Memory in `exitfork`.** The parent never waits, so many children can be alive at once. I estimate some 200 KiB for each at 64 MiB *(inferred)*. With 1 GiB that should do. If not, `fork` answers ENOMEM and the program tries again.
 7. **#4466 is still being corrected.** Its pull request's text still says 25 programs for slice 2, and its page says 36. I used the page.
 8. **What Linux does with process 1** had the most open points: its own SIGPIPE, SIGABRT, a fault, and whether Docker waits for its children. 2.0's table has the answers.

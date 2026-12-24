@@ -17,3 +17,7 @@ carrick-arch.workspace = true
 carrick-mem.workspace = true
 carrick-sync.workspace = true
 carrick-wire.workspace = true
+
+[dev-dependencies]
+carrick-model.workspace = true
+loom.workspace = true
