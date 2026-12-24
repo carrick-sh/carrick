@@ -1,0 +1,46 @@
+{
+  "program": "signalfd4",
+  "arch": "aarch64",
+  "program_sha256": "ccacf25489d0d8e3cda87c51027bc7904942c7754b46edddca77ebbf9ca173b0",
+  "args": [
+    "read"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1726,
+  "stdout_sha256": "80c5c42a025bfdfbbc11229e5553a6234615e224d7b365b01345fc043a672fcd",
+  "stdout": "nothing has come\n  read -11\n  poll 0\nSIGUSR1 has come\n  poll 1\n  read 0 bytes -22\n  127 bytes -22\n  128 bytes 128\n    signal 10\n      errno 0\n      code 0\n      from whom it should be 1\n      from the right user 1\n      status 0\n      int 0\n      pointer 0\n      the others are 0 1\n  poll 0\n  once more -11\n  waiting are 0\nwhat a signal brings along\n  read 128\n    signal 40\n      errno 0\n      code -1\n      from whom it should be 1\n      from the right user 1\n      status 0\n      int -2023406815\n      pointer 1311768467139281697\n      the others are 0 1\na child ends with 3\n  its end 768\n  read 128\n    signal 17\n      errno 0\n      code 1\n      from whom it should be 1\n      from the right user 1\n      status 3\n      int 0\n      pointer 0\n      the others are 0 1\nmany at once: 41, 40 twice, 12, 10 twice\n  room for two, and a bit more 256\n    signal 10\n      with 5\n    signal 12\n      with 4\n  room for four 384\n    signal 40\n      with 2\n    signal 40\n      with 3\n    signal 41\n      with 1\n  again -11\na place that can't be written\n  nowhere -14\n    it's still there -11\n  in the kernel -14\n    it's still there 10\ntwo have come, and there is only room for one before a page that isn't there\n  read 128\n    comes -11\nsomebody writes there\n  write -22\nanother way to take it\n  sigtimedwait 10\n  read -11\na second descriptor\n  read from the first 10\n  from the second -11\n  poll 0\na signal that isn't in its set\n  read -11\n  poll 0\n  somebody else takes it 12\nSIGUSR1 isn't blocked, and has a handler\n  heard 1\n      10\n  read -11\nSIGURG is ignored by default\n  read 23\nSIGKILL and SIGSTOP in its set\n  0\n  read -11\na read waits\n  a child sends a signal 10\n  and ends 17\n  a handler hears another signal\n    read -4\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
+    "noticed": [
+      63,
+      64,
+      73,
+      74,
+      101,
+      129,
+      134,
+      135,
+      136,
+      137,
+      138,
+      172,
+      174,
+      215,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

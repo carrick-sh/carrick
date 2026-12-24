@@ -102,7 +102,7 @@ fn here() -> bool {
 
 /// These start no machine, on no CPU, or are only for x86-64 or for real Linux. `kernel_times` measures, and only when a person
 /// asks. Each file is on this list or on one of the two above.
-pub const NO_MACHINE: [TestFile; 26] = [
+pub const NO_MACHINE: [TestFile; 27] = [
     TestFile {
         package: "carrick-bare",
         name: "host",
@@ -126,6 +126,7 @@ pub const NO_MACHINE: [TestFile; 26] = [
     ladder("features"),
     ladder("fits"),
     ladder("habits"),
+    ladder("images"),
     ladder("interface"),
     ladder("jobs"),
     ladder("kernel_times"),

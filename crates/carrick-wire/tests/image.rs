@@ -194,7 +194,7 @@ fn what_isnt_in_the_file_isnt_found() {
             same(link, at, len, there && fits, why);
 
             let file = match tables.what(node_nr(SOME), &PackedNode::file(facts(), at, len)) {
-                Some(What::File(bytes)) => Some(bytes),
+                Some(What::File(bytes)) => Some(bytes.piece()),
                 other => other.map(|other| panic!("a file is {other:?}")),
             };
             let there = inside(at, len, data, end);

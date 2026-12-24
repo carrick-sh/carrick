@@ -9,7 +9,7 @@ use carrick_machine::{
     Backend, Bell, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HostFacts, ImageFile,
     Images, Machine, MapError, RAM_BASE, Seat, VmConfig, most_ram,
 };
-use carrick_wire::{Cursor, MAX_CPUS, x86};
+use carrick_wire::{Cursor, MAX_CPUS, wrong, x86};
 use kvm_bindings::{
     CpuId as Leaves, KVM_API_VERSION, KVM_CAP_SPLIT_IRQCHIP, KVM_CAP_VCPU_ATTRIBUTES,
     KVM_CAP_VM_TSC_CONTROL, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, KVM_MAX_CPUID_ENTRIES,
@@ -167,8 +167,13 @@ impl Backend for Kvm {
             // RAM is in the first.
             let slot = before.saturating_add(1);
             let slot = u32::try_from(slot).map_err(io::Error::other)?;
+            let flags = if wrong!(AnImageIsMemory) {
+                0
+            } else {
+                KVM_MEM_READONLY
+            };
             // SAFETY: `Images` keeps it from now on.
-            unsafe { self.show(slot, KVM_MEM_READONLY, at, image.mapping()) }
+            unsafe { self.show(slot, flags, at, image.mapping()) }
         })
     }
     fn bind(self: &Arc<Self>, seat: Seat, entry: &EntryState) -> Result<KvmCpu, CpuError> {
