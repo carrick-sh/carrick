@@ -14,10 +14,9 @@ use crate::state::{
 };
 use crate::{
     AddressBase, AtomicTransfer, AtomicTransferKind, Barrier, BarrierKind, Branch, Decoded,
-    ExceptionKind, Extend, GUEST_CPU_PROFILE, Hint, Instruction, LogicalOperand, MemoryAddress,
-    MemoryIndex, MemoryOperation, MemoryRegister, MemorySize, NamedSystemRegister, OperandRegister,
-    PairMemory, PstateField, RegisterBranch, ScalarMemory, SystemAccess, SystemDirection,
-    decode_instruction,
+    ExceptionKind, Extend, Hint, Instruction, LogicalOperand, MemoryAddress, MemoryIndex,
+    MemoryOperation, MemoryRegister, MemorySize, NamedSystemRegister, OperandRegister, PairMemory,
+    PstateField, RegisterBranch, ScalarMemory, SystemAccess, SystemDirection, decode_instruction,
 };
 use alloc::vec::Vec;
 use carrick_wire::wrong;
@@ -201,6 +200,7 @@ pub fn classify_instruction(instruction: Instruction) -> InstructionClass {
         | Instruction::AtomicTransfer(_)
         | Instruction::AtomicRmw(_)
         | Instruction::AtomicCas(_)
+        | Instruction::AtomicPairCas(_)
         | Instruction::StructureMemory(_)
         | Instruction::Prefetch => InstructionClass::Exit(ExitReason::Memory),
         Instruction::Crc32(_) => InstructionClass::Exit(ExitReason::RegisterCompute),
@@ -278,10 +278,7 @@ impl GuestInstruction {
     }
 
     fn decode_at_level(pc: ProgramCounter, word: u32, el: ExceptionLevel) -> Self {
-        let mut instruction = decode_instruction(word);
-        if !GUEST_CPU_PROFILE.admits(instruction, el) {
-            instruction = Instruction::Unallocated;
-        }
+        let instruction = decode_instruction(word);
         Self {
             pc,
             word,
@@ -600,6 +597,8 @@ enum InlineMemory {
     Lse {
         base: OperandRegister,
         size: MemorySize,
+        /// `CASP`: Rs and Rt each name the register behind them too.
+        pairs: bool,
     },
 }
 
@@ -679,10 +678,17 @@ fn inline_op(i: &GuestInstruction, policy: InlineAccessPolicy) -> Option<InlineM
         Instruction::AtomicRmw(a) if policy.native_atomics => Some(InlineMemory::Lse {
             base: a.base,
             size: a.size,
+            pairs: false,
         }),
         Instruction::AtomicCas(c) if policy.native_atomics => Some(InlineMemory::Lse {
             base: c.base,
             size: c.size,
+            pairs: false,
+        }),
+        Instruction::AtomicPairCas(c) if policy.native_atomics => Some(InlineMemory::Lse {
+            base: c.base,
+            size: c.size,
+            pairs: true,
         }),
         _ => None,
     }
@@ -751,7 +757,10 @@ pub mod frame {
     pub const CODE_SEEN: u32 = 0x208;
     /// How many `ISB`s have run since the CPU last gave its core away.
     pub const SPINS: u32 = 0x210;
-    /// One more than are used, because the vectors behind them need a multiple of 16 bytes.
+    /// The pages that a copied exclusive window may write. They are those of `INLINE_WRITE_TLB`, or 0 if the next window has
+    /// to run in Rust.
+    pub const WINDOW_TLB: u32 = 0x218;
+    /// The vectors behind them need a multiple of 16 bytes.
     pub const SLOTS: usize = 68;
 
     /// How many places a table of links has, as a power of two. Each block has the number in its code, so a CPU never
@@ -1684,17 +1693,22 @@ impl Emitter {
             }
             InlineMemory::DataCacheZero(rt_op) => (rt_op, 0, 1, 1, None, None, None),
             // Rs (bits 20:16) is named besides Rt and Rn.
-            InlineMemory::Lse { base, size } => {
-                let bytes = size.bytes() as i64;
+            InlineMemory::Lse { base, size, pairs } => {
+                // A pair is aligned as a whole.
+                let bytes = size.bytes() as i64 * if pairs { 2 } else { 1 };
                 let rs = Some((i.word >> 16) & 31);
                 (base, 0, bytes, bytes, rs, None, None)
             }
         };
         let rn = gpr_number(base).unwrap_or(SP);
         let rt = i.word & 31;
-        let mut scratches = [9, 10, 11, 12, 13, 14]
+        // With two pairs and a base, five of them are taken.
+        let pairs =
+            matches!(op, InlineMemory::Lse { pairs: true, .. }) && !wrong!(PairsAreOneRegister);
+        let taken = |r: u32, by: u32| r == by || (pairs && r == by + 1);
+        let mut scratches = [9, 10, 11, 12, 13, 14, 15, 16]
             .into_iter()
-            .filter(|r| *r != rn && *r != rt && Some(*r) != rt2)
+            .filter(|r| *r != rn && !taken(*r, rt) && rt2.is_none_or(|rt2| !taken(*r, rt2)))
             .filter(|r| index.is_none_or(|(rm, _, _)| *r != rm));
         let (Some(address), Some(temp), Some(entry_ptr)) =
             (scratches.next(), scratches.next(), scratches.next())
@@ -1947,7 +1961,7 @@ impl Emitter {
         let tlb = if wrong!(WindowsNeedOnlyRead) {
             frame::INLINE_READ_TLB
         } else {
-            frame::INLINE_WRITE_TLB
+            frame::WINDOW_TLB
         };
         w.push(encode::ldr(entry, SP, tlb));
         let no_tlb = w.len();
@@ -2945,6 +2959,42 @@ mod inline_pair_tests {
                 back,
                 "{last:#x}: it looked for itself"
             );
+        }
+    }
+
+    /// `CASP` names two pairs and a base, and the engine needs three registers more for its address. None may be one of the
+    /// four, whichever they are.
+    #[test]
+    fn a_pair_that_is_swapped_keeps_its_registers() {
+        const POLICY: InlineAccessPolicy = InlineAccessPolicy {
+            native_atomics: true,
+            ..POLICY_UNALIGNED_DZE
+        };
+        for (rs, rt, rn) in (8..=16).step_by(2).flat_map(|rs| {
+            let rest = (8..=16).step_by(2);
+            rest.flat_map(move |rt| (8..=17).map(move |rn| (rs, rt, rn)))
+        }) {
+            // casp x(rs), x(rs + 1), x(rt), x(rt + 1), [x(rn)]
+            let word = 0x4820_7c00 | rs << 16 | rn << 5 | rt;
+            let words = emitted_with(word, POLICY);
+            let find = |what, mask: u32, like: u32| {
+                let found = words.iter().find(|&word| word & mask == like & mask);
+                *found.unwrap_or_else(|| panic!("{word:#x}: {what}"))
+            };
+            let two = find(
+                "saves two",
+                !(31 << 10 | 31),
+                encode::stp(0, 0, SP, frame::SCRATCH as i32),
+            );
+            let one = find("saves a third", !31, encode::str(0, SP, frame::SCRATCH_2));
+            let swap = find("swaps", !(31 << 5), word);
+            let saved = [two & 31, two >> 10 & 31, one & 31];
+            let its = [rs, rs + 1, rt, rt + 1];
+            assert!(
+                !saved.iter().any(|r| its.contains(r)),
+                "{word:#x}: it lost a register of a pair: {saved:?}"
+            );
+            assert_eq!(swap >> 5 & 31, saved[0], "{word:#x}: the page's address");
         }
     }
 
