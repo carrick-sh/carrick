@@ -10,7 +10,8 @@ use carrick_elf::*;
 use carrick_guest_linux::{Arg, Base, Linux, LinuxRegs};
 use carrick_kernel::{Kinds, Real, drain_here, run};
 use carrick_linux_abi::{
-    Answer, Call, ChildStack, Errno, Feature, Features, File, Payload, SegmentBase, Word, X86_64,
+    Answer, Call, ChildStack, Errno, Feature, Features, File, First, Payload, SegmentBase, Word,
+    X86_64,
 };
 use carrick_mem::{Array, Counted, NoMemory, Sys};
 use carrick_sync::{At, Top};
@@ -130,9 +131,10 @@ pub fn linux_program(features: Features, parts: &[Part<'_>], entry: u64) -> Vec<
 /// What Linux is launched with, for the first of these. That one can run them all.
 pub fn linux_files(features: Features, files: &[File<'_>]) -> Vec<u8> {
     let args = [c"it"];
-    let len = Payload::len(&args, &[], files).expect("it's short");
+    let first = First::brought(features);
+    let len = Payload::len(&first, &args, &[], files).expect("it's short");
     let mut payload = vec![0; len];
-    Payload::write(features, &args, &[], files, &mut payload).expect("room");
+    Payload::write(&first, &args, &[], files, &mut payload).expect("room");
     payload
 }
 /// A Linux program's file.

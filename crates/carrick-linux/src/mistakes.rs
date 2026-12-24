@@ -1,5 +1,8 @@
 //! What can go wrong in this crate, and who notices.
 carrick_wire::mistakes! {
+    /// A container's launch doesn't say which image it is for.
+    TheImageStaysAtHome => ["carrick-linux container::tests::a_container_takes_its_image_along"
+        says "the program's image goes along"];
     /// A folder's names come in some other order, and whoever looks for one in the middle doesn't find it.
     NamesAreNotSorted => ["carrick-linux names_are_sorted_by_bytes" says "aren't sorted"];
     /// An archive has a name in some old encoding, and nobody can make an image of it.
