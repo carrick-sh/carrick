@@ -6,7 +6,7 @@ use std::{
     io,
     os::fd::AsRawFd,
     ptr::{NonNull, null_mut},
-    sync::Mutex,
+    sync::{OnceLock, RwLock},
 };
 
 /// Hosts can back this much with one large page, if it is aligned.
@@ -35,7 +35,9 @@ pub struct GuestRam {
     host: NonNull<u8>,
     base: Gpa,
     len: usize,
+    listener: OnceLock<Listener>,
 }
+type Listener = Box<dyn Fn(Gpa, u64) + Send + Sync>;
 // SAFETY: a plain mapping, which it owns. All access goes through `Racy`.
 unsafe impl Send for GuestRam {}
 // SAFETY: as above.
@@ -58,7 +60,12 @@ impl GuestRam {
         }
         let len = usize::try_from(len).map_err(|e| CreateError::Host(io::Error::other(e)))?;
         let host = reserve(len).map_err(CreateError::Host)?;
-        let ram = GuestRam { host, base, len };
+        let ram = GuestRam {
+            host,
+            base,
+            len,
+            listener: OnceLock::new(),
+        };
         keep_from_children(&ram).map_err(CreateError::Host)?;
         Ok(ram)
     }
@@ -88,7 +95,46 @@ impl GuestRam {
         // its bytes.
         Ok(unsafe { Racy::new(self.host.add(skip), len) })
     }
-    /// Call it after every write. The soft engine (1.7) learns what changed.
+    /// `listener` hears from now on where the host has written: on the thread that wrote, once the bytes are there. A
+    /// soft CPU keeps translations of the guest's code, so it has to know. On hardware nobody listens. It doesn't hear
+    /// of the slot table and the rings, because no code is ever there.
+    ///
+    /// - Call it before anybody writes, or it misses something.
+    /// - Before the listener returns, no CPU finds an old translation any more, and each that was running one has left
+    ///   it. So it has to know which pages have code, and what each CPU does. [`write`](GuestRam::write) returns then,
+    ///   and whoever waits for the bytes goes on.
+    /// - A CPU that rings the doorbell counts as out until [`Bell::ring`](crate::Bell::ring) is back. That runs on the
+    ///   CPU's own thread, so whoever waits for this CPU there waits for ever.
+    /// - Two may write at once, and then it runs on both threads.
+    /// - It must not own this RAM. The RAM owns it, so neither would ever be freed.
+    ///
+    /// # Panics
+    /// Panics if somebody listens already.
+    pub fn listen(&self, listener: impl Fn(Gpa, u64) + Send + Sync + 'static) {
+        let first = self.listener.set(Box::new(listener)).is_ok();
+        let first = first || wrong!(ASecondOneHearsNothing);
+        assert!(first, "somebody listens to this RAM already");
+    }
+    /// Puts these bytes there, one part behind the other, and does what [`wrote`](GuestRam::wrote) does. Says how many
+    /// they were. If there isn't room for all of them, it writes none.
+    pub fn write(&self, at: Gpa, parts: &[&[u8]]) -> Result<u64, OutsideRam> {
+        let mut parts_len = parts.iter().map(|part| part.len());
+        let len = parts_len.try_fold(0usize, |sum, len| sum.checked_add(len));
+        let len = len.ok_or(OutsideRam)?;
+        let place = self.bytes(at, len as u64)?;
+        let mut end = 0usize;
+        for part in parts {
+            let there = place.part(end, part.len()).ok_or(OutsideRam)?;
+            there.copy_from(part);
+            end = end.checked_add(part.len()).ok_or(OutsideRam)?;
+        }
+        self.wrote(at, len as u64);
+        Ok(len as u64)
+    }
+    /// For bytes that came in without [`write`](GuestRam::write). Call it before you tell anybody of them. When it
+    /// returns, no soft CPU runs what was there before: see [`listen`](GuestRam::listen).
+    ///
+    /// Hold no lock that a CPU's thread may want, here or at `write`. The listener waits for the CPUs.
     pub fn wrote(&self, at: Gpa, len: u64) {
         debug_assert!(
             self.bytes(at, len).is_ok(),
@@ -96,7 +142,11 @@ impl GuestRam {
             self.base,
             self.len
         );
-        let _ = (at, len);
+        if let Some(listener) = self.listener.get()
+            && !wrong!(WroteTellsNobody)
+        {
+            listener(at, len);
+        }
     }
 }
 impl Drop for GuestRam {
@@ -255,7 +305,7 @@ impl Drop for ImageFile {
 pub struct Images {
     base: Gpa,
     room: u64,
-    mapped: Mutex<Vec<ImageFile>>,
+    mapped: RwLock<Vec<ImageFile>>,
 }
 impl Images {
     /// They never get more room than this.
@@ -279,7 +329,7 @@ impl Images {
         Ok(Images {
             base: Gpa(base),
             room,
-            mapped: Mutex::default(),
+            mapped: RwLock::default(),
         })
     }
     pub fn base(&self) -> Gpa {
@@ -295,7 +345,7 @@ impl Images {
         image: ImageFile,
         map: impl FnOnce(Gpa, &ImageFile, usize) -> io::Result<()>,
     ) -> Result<Gpa, MapError> {
-        let mut mapped = (self.mapped.lock()).expect("a hypervisor call doesn't panic");
+        let mut mapped = (self.mapped.write()).expect("a hypervisor call doesn't panic");
         let mut lens = mapped.iter().map(|image| image.len as u64);
         let used = lens.try_fold(0u64, |sum, len| sum.checked_add(len));
         let used = used.ok_or(MapError::NoRoom)?;
@@ -307,5 +357,34 @@ impl Images {
         map(at, &image, mapped.len()).map_err(MapError::Host)?;
         mapped.push(image);
         Ok(at)
+    }
+    /// For a soft CPU, which has nobody else to look into the images for it. `None` unless all of it is in one image.
+    pub fn bytes(&self, at: Gpa, len: u64) -> Option<&[u8]> {
+        let mapped = (self.mapped.read()).expect("a hypervisor call doesn't panic");
+        let mut skip = at.0.checked_sub(self.base.0)?;
+        let first = if wrong!(OnlyTheFirstImage) {
+            1
+        } else {
+            mapped.len()
+        };
+        for image in mapped.iter().take(first) {
+            let size = image.len as u64;
+            if skip < size {
+                let len = usize::try_from(len).ok()?;
+                let skip = usize::try_from(skip).ok()?;
+                let left = image.len.checked_sub(skip)?;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "a file's mapping is bytes, and nothing else says how many"
+                )]
+                // SAFETY: inside the image. It stays mapped as long as `self`, and nobody writes it: this process can't,
+                // and nobody else may (see `ImageFile`).
+                return (len <= left).then(|| unsafe {
+                    std::slice::from_raw_parts(image.host.add(skip).as_ptr(), len)
+                });
+            }
+            skip = skip.checked_sub(size)?;
+        }
+        None
     }
 }
