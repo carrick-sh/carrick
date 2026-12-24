@@ -2964,7 +2964,7 @@ mod linux {
     #[cfg(test)]
     fn not_on_the_page(page: &str) -> Vec<String> {
         use carrick_arch::UserVa;
-        use carrick_guest_linux::{STACK_ROOM, first_limit};
+        use carrick_guest_linux::{STACK, first_limit};
         use carrick_kernel::{COMMAND_ROOM, WHOLE};
         use carrick_ladder::programs::WRITTEN;
         use carrick_linux_abi::{Call, Feature, MOST_SEGMENTS, Resource, aarch64, x86_64};
@@ -3041,10 +3041,7 @@ mod linux {
                 "File, arguments and environment together, less a few bytes",
                 kib(COMMAND_ROOM as u64),
             ),
-            (
-                "Stack, beside what is on it at the start",
-                kib(STACK_ROOM as u64),
-            ),
+            ("Stack, with what is on it at the start", kib(STACK as u64)),
             ("Open files of a program", files.soft.0.to_string()),
             (
                 "Open files, if it asks for more with `prlimit64`",

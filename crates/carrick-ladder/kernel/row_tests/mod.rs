@@ -60,6 +60,7 @@ mod family;
 mod idle_check;
 mod programs;
 mod threads;
+mod times;
 
 static RECORD: AtomicPtr<BootRecord> = AtomicPtr::new(null_mut());
 fn record() -> &'static BootRecord {
@@ -154,7 +155,13 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
     // The runner wants to see every CPU, and which one gets the next thread is anybody's guess.
     row.each_cpu_runs_one();
     row.each_cpu_wrote_that_down();
-    let rows = [threads::row, programs::row, idle_check::row, family::row];
+    let rows = [
+        threads::row,
+        programs::row,
+        idle_check::row,
+        family::row,
+        times::row,
+    ];
     let known = rows.iter().any(|one| one(&mut row, test));
     assert!(known, "{test} isn't in this kernel file");
     OVER.store(true, Release);
@@ -262,8 +269,10 @@ impl Row<'_, '_, '_> {
     /// Each waits on its CPU until the others are there, so no CPU can have run two of them.
     fn each_cpu_runs_one(&mut self) {
         match record().cpus {
+            1 => self.together([Does::Meet]),
             2 => self.together([(); 2].map(|()| Does::Meet)),
             4 => self.together([(); 4].map(|()| Does::Meet)),
+            8 => self.together([(); 8].map(|()| Does::Meet)),
             n => panic!("no row is for {n} CPUs"),
         }
     }
@@ -419,6 +428,8 @@ enum Does {
     SleepsAsLong(u32),
     /// Keeps its CPU until the other one has rung a bell, and sleeps again.
     OutlastsTheBell,
+    /// Measures how long a copy takes.
+    TimesCopies,
 }
 impl Does {
     fn words(self) -> [u32; 3] {
@@ -440,6 +451,7 @@ impl Does {
             Does::TellsNobody => [13, 0, 0],
             Does::SleepsAsLong(times) => [14, times, 0],
             Does::OutlastsTheBell => [16, 0, 0],
+            Does::TimesCopies => [17, 0, 0],
         }
     }
     fn read(payload: &[u8]) -> Does {
@@ -468,6 +480,7 @@ impl Does {
             Some([13, ..]) => Does::TellsNobody,
             Some([14, times, _]) => Does::SleepsAsLong(times),
             Some([16, ..]) => Does::OutlastsTheBell,
+            Some([17, ..]) => Does::TimesCopies,
             what => panic!("no row launches {what:?}"),
         }
     }
@@ -574,7 +587,7 @@ fn loiter(steps: i32) {
 }
 
 /// The thread that last did [`Does::Meet`] on each CPU.
-static MET_ON: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static MET_ON: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// The CPU where a program last did [`Does::SleepOnce`].
 static SLEPT_ON: AtomicU32 = AtomicU32::new(0);
 /// The CPU where a program of [`Does::Calls`] was last heard of, or where one has loaded that computes.
@@ -783,6 +796,7 @@ impl Personality<Machine> for Rows {
                     takes_a_busy_lock(lock)
                 }
             }
+            Does::TimesCopies => times::times_copies(cx),
             Does::Pass(who, times) => (0..times).try_for_each(|_| self.pass(cx, who))?,
             Does::PassAwake(who, times) => (0..times).for_each(|_| self.pass_awake(cx, who)),
             Does::SleepOnce => self.sleep_once(cx)?,

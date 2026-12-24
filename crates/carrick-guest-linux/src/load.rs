@@ -19,9 +19,9 @@ pub struct Start {
     pub sp: UserVa,
 }
 
-/// What a program may use of its stack, beside what it finds there. On Linux that's 8 MiB. It was less here because all
-/// of it had to be there from the start. Its pages come with the first touch now, so it can grow (#4669).
-pub const ROOM: usize = 32 * PAGE;
+/// How long a program's stack is, with all that it finds there. That's Linux's usual limit, `RLIMIT_STACK` in setrlimit(2),
+/// and the pages come with the first touch. (`programs/deepstack.rs` asks Linux.)
+pub const STACK: usize = 8 << 20;
 /// Nobody gets a place so close below the stack, unless they name it: a program that needs more finds a hole there. Linux
 /// keeps as many pages free.
 const GUARD: Pages = Pages(256);
@@ -124,8 +124,13 @@ where
     let stack = FirstStack::new(what, program, platform, can, random);
     let stack = stack.ok_or(StartError::NoMemory)?;
     let len = stack.len();
-    let pages = len.checked_add(ROOM).map(|all| Pages(all.div_ceil(PAGE)));
-    let range = pages.and_then(|pages| hole(program, pages));
+    // A launch can't be nearly as long as that, because all of its payload is shorter.
+    let room = if wrong!(StackHas128KiB) {
+        len.saturating_add(32 * PAGE)
+    } else {
+        STACK.max(len)
+    };
+    let range = hole(program, Pages(room.div_ceil(PAGE)));
     if wrong!(AStackAlwaysFits) {
         must(range, "there is always room for a stack");
     }

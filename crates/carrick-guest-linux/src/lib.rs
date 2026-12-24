@@ -36,7 +36,7 @@ pub use args::{
 #[doc(hidden)]
 pub use carrick_linux_abi::or;
 pub use linux::Linux;
-pub use load::{ROOM as STACK_ROOM, Start, place};
+pub use load::{STACK, Start, place};
 pub use memory::{begin_heap, move_heap};
 use regs::CpuOf;
 pub use regs::{Base, LinuxRegs};

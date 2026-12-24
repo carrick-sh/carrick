@@ -128,6 +128,8 @@ enum Lost {
 const NOT_YET: &[&str] = &[
     // It ignores SIGCHLD.
     "regroup-ignored",
+    // `AT_EXECFN`, which comes with `execve`.
+    "deepstack",
     // The rest of the pipes.
     "exitfork",  "pipes", "sleepers", "storm",
     // `execve`.

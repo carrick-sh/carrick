@@ -3,7 +3,7 @@
 use crate::{
     cx::Cx,
     memory_tests::{free_frames, out},
-    space_tests::{Active, Space, get, map, put, unmap},
+    space_tests::{Active, Space, get, map, put, unmap, va},
 };
 use carrick_arch::{Access, Arch, PAGE, Pages, Rights, Trap, UserFault, UserRegs, UserVa, VaRange};
 use carrick_elf::*;
@@ -182,6 +182,8 @@ fn runs(at: u64) -> bool {
     assert!(runs || trap == refused, "{trap:?} at {at:?}");
     runs
 }
+/// As on Linux: 8 MiB from the stack's end, with all that the program finds there.
+const STACK: u64 = 8 << 20;
 /// `sp` is where the stack begins, and below there is more room, and then a hole.
 fn check_stack(cx: &mut Cx, space: &Space, stack: &FirstStack<'_>, sp: UserVa, rights: Rights) {
     assert_eq!(sp.get() % 16, 0);
@@ -202,9 +204,13 @@ fn check_stack(cx: &mut Cx, space: &Space, stack: &FirstStack<'_>, sp: UserVa, r
     });
     assert_eq!(same, Ok(()));
     assert_eq!(at % PAGE as u64, 0, "something is above it");
-    let lowest = lowest(stack.len(), sp);
+    let lowest = at - STACK;
     let whole = sp.get() - sp.get() % PAGE as u64;
-    for page in (lowest..whole).step_by(PAGE) {
+    let there = get(cx, space, lowest, &mut [0]);
+    assert_eq!(there, Ok(()), "how far below its end a stack goes");
+    // It's one mapping, so a few pages of it say it all.
+    let some = lowest + (cx.below(((whole - lowest) as usize) / PAGE) * PAGE) as u64;
+    for page in [lowest, some, whole - PAGE as u64] {
         check_rights(cx, space, page, Some(rights));
     }
     assert_eq!(put(cx, space, sp.get() - 4, &mut [0; 4]), Ok(()));
@@ -228,11 +234,6 @@ fn check_stack(cx: &mut Cx, space: &Space, stack: &FirstStack<'_>, sp: UserVa, r
 }
 /// So many pages stay free below a stack, as on Linux.
 const GUARD: u64 = 256;
-/// The first page of a stack that has 128 KiB below `sp`.
-fn lowest(len: usize, sp: UserVa) -> u64 {
-    let end = sp.get() + len as u64;
-    end - (len + 32 * PAGE).next_multiple_of(PAGE) as u64
-}
 
 /// Runs a program up to its next trap.
 fn next(regs: &mut Regs) -> Trap {
@@ -377,8 +378,7 @@ const PUSHES: &[u8] = b"\xe0\x0f\x1f\xf8\xff\xff\xff\x17"; // str x0, [sp, -16]!
 /// The stack never meets a part, wherever the program has them, and one that grows too long stops the program.
 /// It's as high as it can be. The code itself may be in the last page.
 fn a_stack_ends_at_a_hole(cx: &mut Cx) {
-    // What is below `sp` and what is there.
-    const PAGES: u64 = 32 + 1;
+    const PAGES: u64 = STACK / PAGE as u64;
     const NEEDS: u64 = PAGES + GUARD;
     let page = |n: u64| UserVa::END - n * PAGE as u64;
     for _ in 0..cx.rounds() {
@@ -417,24 +417,25 @@ fn a_stack_ends_at_a_hole(cx: &mut Cx) {
         let made = Made::new(if on_top { LAST } else { CODE_AT }, PUSHES, more);
         let (space, start) = start(cx, &[c"p"], &[], made.file());
         let start = start.expect("there is a place for its stack");
-        let mut regs = Regs::start(start.pc, start.sp);
+        // It is nearly there already. Each page would take it a while.
+        let deep = start.sp.get() - start.sp.get() % PAGE as u64 - (PAGES - 4) * PAGE as u64;
+        let mut regs = Regs::start(start.pc, va(deep));
         // Its own pages come as it gets there.
-        let (va, access) = loop {
-            let Trap::PageFault { va, access } = next(&mut regs) else {
+        let (at, access) = loop {
+            let Trap::PageFault { va: at, access } = next(&mut regs) else {
                 panic!("it goes on without a stack")
             };
-            if space.resolve(&mut cx.at, &cx.me, va, access).is_err() {
-                break (va, access);
+            if space.resolve(&mut cx.at, &cx.me, at, access).is_err() {
+                break (at, access);
             }
         };
         assert_eq!(access, Access::Write);
         // It may also be too high, and that isn't an overflow of ours.
-        let used = expected.wrapping_sub(va.get());
-        let all = PAGES * PAGE as u64;
+        let used = expected.wrapping_sub(at.get());
         assert!(
-            (all + 1..=all + 16).contains(&used),
+            (STACK + 1..=STACK + 16).contains(&used),
             "no hole below, or the stack isn't where it should be: from {expected:#x} down to {:#x}",
-            va.get()
+            at.get()
         );
         drop(space);
         cx.drain();

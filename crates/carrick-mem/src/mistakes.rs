@@ -136,6 +136,9 @@ carrick_wire::mistakes! {
     TouchTakesTwoFrames => [
         "carrick-ladder rows::a_page_comes_at_the_first_touch" says "a page, a block and three tables",
         "carrick-ladder a_fork_costs_exactly_this" says "100 rounds of fork [0, 0, 0, 0] on 1 CPUs"];
+    /// A mapping takes a little of the heap for each GB.
+    AMappingPaysForItsLength => ["carrick-ladder rows::a_large_mapping_costs_nothing"
+        says "a terabyte costs more than three pages"];
     /// A child has its parent's mappings, and none of the pages.
     ChildGetsEmptyPages => ["carrick-ladder rows::a_child_sees_what_was_there"
         says "what the child has in page 0"];
@@ -270,6 +273,15 @@ carrick_wire::mistakes! {
     /// A copy over several pieces stops, and says how far it got in the last one alone.
     OnlyTheLastPieceCounts => ["carrick-ladder rows::a_copy_in_pieces_into_another_space"
         says "how far it got in all pieces"];
+    /// A copy finds no memory on its way. What it has copied by then doesn't count.
+    NoMemoryForgetsTheBytes => ["carrick-ladder a_copy_in_pieces_goes_on_after_no_memory"
+        says "after 0 bytes"];
+    /// The kernel looks for a page in another program's space, lets go of the mappings, and moves the bytes after that.
+    TheBytesComeTooLate => ["carrick-ladder rows::a_copy_beside_an_unmap"
+        says "somebody wrote to memory after it was given back"];
+    /// The kernel makes one page ready for a copy, and takes the whole copy for done.
+    RepairForgetsTheRest => ["carrick-ladder rows::a_copy_into_another_space"
+        says "a new page is empty"];
     /// A copy that was stopped goes on, and writes to its beginning once more.
     CopyStartsAgain => ["carrick-ladder a_copy_carries_on_where_it_stopped" says "it went on somewhere else"];
     /// A CPU still has the page's old code when the new code may run.

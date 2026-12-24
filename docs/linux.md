@@ -49,7 +49,7 @@ An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on i
 | What | How much |
 |---|---|
 | File, arguments and environment together, less a few bytes | 1 MiB |
-| Stack, beside what is on it at the start | 128 KiB |
+| Stack, with what is on it at the start | 8 MiB |
 | Open files of a program | 1024 |
 | Open files, if it asks for more with `prlimit64` | 524288 |
 | Segments in the program's file | 73 |

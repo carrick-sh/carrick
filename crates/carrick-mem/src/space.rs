@@ -1097,6 +1097,10 @@ impl<S: Sys> Space<S> {
         if wrong!(AFrameJustInCase) {
             has.page = Some(S::memory().frames.take(at)?)
         }
+        #[cfg(carrick_planted)]
+        if wrong!(TheBytesComeTooLate) && !self.is_active() {
+            return self.with_page_of_before(at, me, va, access, f);
+        }
         loop {
             if wrong!(BreaksBesideAnother) && matches!(access, Access::Write) {
                 // It has its frame before the first look. Otherwise it would have to wait for the list alone to hear that it
@@ -1124,6 +1128,34 @@ impl<S: Sys> Space<S> {
                 }
             }
         }
+    }
+    /// As [`with_page`](Space::with_page), but the list is let go before `f`. Somebody takes the page out as soon as they
+    /// can, and `f` comes when its frame is free.
+    #[cfg(carrick_planted)]
+    fn with_page_of_before<H: MayWaitForever, R>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        va: UserVa,
+        access: Access,
+        f: impl Fn(&Racy<'_>) -> R,
+    ) -> Result<R, AccessError> {
+        let mut has = Supplies::none();
+        let frame = loop {
+            let found = self.layout.write(at, me, |layout, at| {
+                self.repair(at, layout, va, access, &mut has)
+            });
+            match found {
+                Ok(frame) => break frame,
+                Err(NotYet::Never(why)) => return Err(why),
+                Err(NotYet::Lacks(needs)) => has.take(at, needs)?,
+            }
+        };
+        while !S::memory().frames.is_free(frame) {
+            core::hint::spin_loop()
+        }
+        // SAFETY: none. That's the mistake.
+        Ok(f(&unsafe { Racy::new(S::A::window(frame), PAGE) }))
     }
     /// Which frame it is. If it fails, nothing has changed.
     fn repair(
@@ -1486,6 +1518,11 @@ impl<S: Sys> Mappings<'_, S> {
             is_touched: false,
             holds,
         };
+        if wrong!(AMappingPaysForItsLength) {
+            for _ in 0..range.pages.0 >> 18 {
+                drop(Vacant::<UserVa, Mapping, S>::new(at)?)
+            }
+        }
         self.space.go_over(at, me, range, Becomes::New(new))
     }
     /// Whatever is mapped in `range` is gone when it returns, on every CPU too, and so is all memory that was only for that.
