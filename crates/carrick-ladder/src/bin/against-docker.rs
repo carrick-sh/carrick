@@ -10,9 +10,8 @@
 use carrick::{LaunchSpec, Machine, Running, Stdio, System};
 use carrick_bare::build_kernel_as;
 use carrick_ladder::{
-    native::RecordStatus,
-    programs::{LINUX, Spec, TIMES, TargetArch, committed_path, programs_dir},
-    run::{launch, status},
+    programs::{self, Spec, TIMES, TargetArch, committed_path, programs_dir},
+    run::{launch, on_linux, status},
     times::{Run, TURNS, Times, judge},
 };
 use std::{
@@ -23,8 +22,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// And how many bytes each writes. A run that does anything else is no measure.
-const TIMED: [(&str, u64); 2] = [("calls", 0), ("lines", 4_000_000 * 23)];
+/// Two of slice 1, and then those of slice 2 that carrick can run so far.
+const TIMED: [&str; 3] = ["calls", "lines", "forks"];
 /// On each side.
 const CPUS: u32 = 2;
 /// Whoever hasn't come back by then hangs. Far longer than any step takes.
@@ -38,7 +37,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let asked: Vec<String> = env::args().skip(1).collect();
-    let known = |name: &String| TIMED.iter().any(|(timed, _)| timed == name);
+    let known = |name: &String| TIMED.contains(&name.as_str());
     if let Some(name) = asked.iter().find(|name| !known(name)) {
         eprintln!("{name} isn't one of the timed programs: {TIMED:?}");
         return ExitCode::FAILURE;
@@ -48,10 +47,10 @@ fn main() -> ExitCode {
         eprintln!("Another container runs here, and takes time from both sides:\n{others}");
         return ExitCode::FAILURE;
     }
-    let timed = TIMED.map(|(name, bytes)| (listed(name), bytes));
+    let timed = TIMED.map(programs::named);
     let timed = timed
         .iter()
-        .filter(|(spec, _)| asked.is_empty() || asked.iter().any(|name| *name == spec.name));
+        .filter(|spec| asked.is_empty() || asked.iter().any(|name| *name == spec.name));
 
     println!("{}", said(Command::new("uname").arg("-srm")).trim());
     println!("{}", cpu().trim());
@@ -71,7 +70,10 @@ Where that has `seccomp`, and not `unconfined`, Linux looks at each of their cal
     let kernel = System::from_kernel_file(build_kernel_as("release", ships, ships));
     let image = Image::new();
     let mut good = true;
-    for &(spec, bytes) in timed {
+    for &spec in timed {
+        // A run that does anything else is no measure.
+        let linux = on_linux(spec);
+        let right = (linux.status, linux.stdout_bytes);
         println!("\n{}, {TURNS} times each, by turns:", spec.name);
         let turns: [_; TURNS] = array::from_fn(|turn| {
             // Whoever goes second has a warmer CPU, so each does that as often as the other.
@@ -82,7 +84,6 @@ Where that has `seccomp`, and not `unconfined`, Linux looks at each of their cal
                 let carrick = on_carrick(&kernel, spec);
                 [image.run(spec), carrick]
             };
-            let right = (RecordStatus::Exited(0), bytes);
             for run in sides {
                 assert_eq!((run.status, run.bytes), right, "{} went wrong", spec.name);
             }
@@ -107,11 +108,6 @@ Where that has `seccomp`, and not `unconfined`, Linux looks at each of their cal
     } else {
         ExitCode::FAILURE
     }
-}
-
-fn listed(name: &str) -> &'static Spec {
-    let spec = LINUX.iter().find(|spec| spec.name == name);
-    spec.expect("it is on the list")
 }
 
 /// On a machine of its own, so that nothing of ours runs while it is Docker's turn. Starting and stopping that
@@ -155,9 +151,7 @@ fn cpu_time() -> Duration {
 struct Image(String);
 impl Image {
     fn new() -> Image {
-        let programs = [&TIMES]
-            .into_iter()
-            .chain(TIMED.map(|(name, _)| listed(name)));
+        let programs = [&TIMES].into_iter().chain(TIMED.map(programs::named));
         let mut tar = Command::new("tar")
             // Or a Mac puts files of its own beside ours.
             .env("COPYFILE_DISABLE", "1")

@@ -1,15 +1,15 @@
 {
   "program": "rewrite",
   "arch": "x86_64",
-  "program_sha256": "31d8fdc71d1a0a909707523e7595e733c3ee9bc2420435117522f227579a1d36",
+  "program_sha256": "e6e0e819e6668657c37492b24c9002fe69a58a9aa0fb1c287eafc48f79ca5a35",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 510,
-  "stdout_sha256": "37fd5d82bd87df62f8153e74de61037dbe1eabf7dae41eacf7e03056e154391f",
-  "stdout": "child: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\n",
+  "stdout_bytes": 2550,
+  "stdout_sha256": "96168bb76909117759c4944df0362d05e261bb5a9d5b35aaa74692b649cbe5b1",
+  "stdout": "child: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\nchild: pages as they were at the fork: 16384\nparent: pages with what it wrote: 16384\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": ""

@@ -2,7 +2,8 @@
 #![no_main]
 
 //! A process with 64 MiB forks, and writes to all of its pages while the child lives. Then the child looks at each page: it has to
-//! have what was there at the fork. All of that happens six times.
+//! have what was there at the fork. All of that happens 30 times, so that it is long enough to be
+//! timed: more than a second in Docker.
 //!
 //! The old carrick ran out of memory when such a process forked again and again (#4394).
 
@@ -166,7 +167,7 @@ extern "C" fn main(_: *const u64) -> ! {
         (0..PAGES).filter(has).count() as i64
     };
     write_all(0);
-    for round in 1..=6 {
+    for round in 1..=30 {
         let written = pipe();
         let child = fork();
         if child == 0 {

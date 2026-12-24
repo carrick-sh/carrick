@@ -108,7 +108,7 @@ DOOR says that an unwritten *call* answers ENOSYS and is counted. In this slice 
 | `first_child`, `first_program` | section 2 | new |
 | `exitfork`, `subshell` | a parent that ignores SIGCHLD forks while its children exit; a child exits while its own child forks | #4386, rewritten from C. The original retries with `usleep`, which is slice 4's call. Ours retries with `sched_yield` |
 | `inherits` | process 1 sleeps until any child has ended, and then one ends that has up to 20 children itself, 1,000 times | #4694, for F4 |
-| `rewrite` | #4394: 64 MiB, forked and wholly rewritten, six times | #4394, rewritten from C |
+| `rewrite` | #4394: 64 MiB, forked and wholly rewritten, 30 times | #4394, rewritten from C |
 | `untouched` | the private cases of `fork_untouched_anon.c`: pages that nobody had touched before the fork | row 5. Its other cases need `MAP_SHARED` or a file |
 | `pipes` | a full pipe with a blocked writer; whole small writes from four writers; the end of the data; a reader that has gone | new, because no program on the list ever fills a pipe |
 | `kills` | a deadly signal to a child that computes, reads, waits, has ended, or has blocked it. The same to process 1 | new |
