@@ -2,6 +2,7 @@
 #[path = "plant/stub.rs"]
 mod stub;
 
+use carrick_ladder::lanes::{LANES, Lane, misplaced};
 use carrick_ladder::plant::{
     How, Ran, Report, Schedule, TestBinary, WAITS, check, check_scheduled, errors_of, forgotten,
     left_to_nobody, list_tests, listed, parse_artifacts, parse_package_ids, parse_test_list,
@@ -9,7 +10,7 @@ use carrick_ladder::plant::{
 };
 use carrick_wire::{Planted, Witness, mistake_number};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     env, fs,
     io::{self, Write},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -93,8 +94,17 @@ mod stand_in {
 const fn planted(name: &'static str, tests: &'static [Witness]) -> Planted {
     Planted {
         name,
+        list: "",
         tests,
         only_on: None,
+        only_waits: None,
+    }
+}
+/// It only waits, with so many cores busy.
+const fn waiting(cores: usize, mistake: Planted) -> Planted {
+    Planted {
+        only_waits: Some(cores),
+        ..mistake
     }
 }
 /// Two runs meet here. If the runner never has both going at once, the first says so.
@@ -323,6 +333,91 @@ fn a_list_that_nobody_reads_is_reported() {
     );
 }
 
+const ONE_LANE_EACH: &[Lane] = &[
+    Lane {
+        name: "kernel",
+        owns: &["the_kernel", "shared::door"],
+    },
+    Lane {
+        name: "files",
+        owns: &["shared::write", "the_files"],
+    },
+];
+
+/// Nobody would plant it but a landing, and nobody would know that.
+#[test]
+fn a_list_in_no_lane_is_reported() {
+    let at = |list| Planted {
+        list,
+        ..planted("a::B", &[])
+    };
+    let good = [
+        at("the_kernel::mistakes"),
+        at("the_kernel::mistakes::sched"),
+        at("shared::mistakes::door"),
+        at("shared::mistakes::write"),
+    ];
+    assert_eq!(misplaced(ONE_LANE_EACH, &good), [""; 0]);
+    let new = [at("shared::mistakes::poll"), at("the_kernels::mistakes")];
+    assert_eq!(
+        misplaced(ONE_LANE_EACH, &new),
+        [
+            "no lane has the mistakes of shared::poll",
+            "no lane has the mistakes of the_kernels"
+        ]
+    );
+    let twice = [
+        ONE_LANE_EACH[0],
+        Lane {
+            name: "all",
+            owns: &["shared"],
+        },
+    ];
+    assert_eq!(
+        misplaced(&twice, &good[2..3]),
+        ["kernel and all have the mistakes of shared::door"]
+    );
+}
+
+/// What its code can do wrong, and what its tests have to notice, wherever that is.
+#[test]
+fn a_lane_plants_what_it_can_lose() {
+    const OF_THE_KERNEL: &[Witness] = &[Witness {
+        test: "the-kernel a::test",
+        says: SAYS,
+    }];
+    const OF_BOTH: &[Witness] = &[
+        OF_THE_KERNEL[0],
+        Witness {
+            test: "the-files a::test",
+            says: SAYS,
+        },
+    ];
+    let plants = |list, tests| {
+        let mistake = Planted {
+            list,
+            ..planted("a::B", tests)
+        };
+        let lanes = ONE_LANE_EACH.iter().filter(|lane| lane.plants(&mistake));
+        lanes.map(|lane| lane.name).collect::<Vec<_>>()
+    };
+    assert_eq!(plants("the_kernel::mistakes", OF_THE_KERNEL), ["kernel"]);
+    assert_eq!(plants("the_kernel::mistakes", OF_BOTH), ["kernel", "files"]);
+    assert_eq!(
+        plants("shared::mistakes::write", OF_THE_KERNEL),
+        ["kernel", "files"]
+    );
+    assert_eq!(plants("shared::mistakes::write", &[]), ["files"]);
+}
+
+/// Whoever asks for a lane by its name gets that, and not what the runner knows by the same one.
+#[test]
+fn no_two_lanes_share_a_name() {
+    let mut names: Vec<_> = LANES.iter().map(|lane| lane.name).collect();
+    names.extend(["list", "miri"]);
+    assert_eq!(BTreeSet::from_iter(&names).len(), names.len());
+}
+
 #[test]
 fn an_empty_list_is_reported() {
     let report = check(&[], "miri", &|test, _| panic!("ran {test}"));
@@ -395,6 +490,7 @@ fn a_list_says_all_about_each_mistake() {
                 },
             ],
         ),
+        ("it waits", vec![first, waiting(0, second)]),
     ];
     for (what, after) in changes {
         assert_ne!(
@@ -514,11 +610,14 @@ fn run_built_reports_every_failure_mode() {
     ];
     // Side by side with others, alone, and among those that wait.
     for (machine, waits) in [(false, None), (true, None), (true, Some(1))] {
+        let all = all.map(|mistake| Planted {
+            only_waits: waits,
+            ..mistake
+        });
         let schedule = Schedule {
             cpu: "x86_64",
             workers: 4,
             is_vm: &|_| machine,
-            wait_cores: &|_| waits,
         };
         let report = check_scheduled(&all, &schedule, &run_one);
         assert_eq!(report.noticed, ["m::Noticed", "m::EnvOk"]);
@@ -604,9 +703,12 @@ fn a_waiter_without_a_machine_is_reported() {
         cpu: "x86_64",
         workers: 2,
         is_vm: &|_| false,
-        wait_cores: &|_| Some(0),
     };
-    let report = check_scheduled(&[planted("a::B", test)], &schedule, &run_with(LONG));
+    let report = check_scheduled(
+        &[waiting(0, planted("a::B", test))],
+        &schedule,
+        &run_with(LONG),
+    );
     let machine = "should wait beside other machines, and has none";
     let error = format!("a::B: `{}` {machine}", test[0].test);
     assert_eq!(report.errors, [error]);
@@ -646,6 +748,10 @@ fn a_program_that_cant_be_started_ends_the_runner() {
         (true, Some(1), false, 1),
         (true, Some(1), true, 3),
     ] {
+        let all = all.map(|mistake| Planted {
+            only_waits: waits,
+            ..mistake
+        });
         let started = Arc::new(AtomicUsize::new(0));
         let (there, gone, counts) = (there.clone(), gone.clone(), started.clone());
         let (tell, news) = channel();
@@ -663,7 +769,6 @@ fn a_program_that_cant_be_started_ends_the_runner() {
                 cpu: "x86_64",
                 workers: 1,
                 is_vm: &|_| machine,
-                wait_cores: &|_| waits,
             };
             let ends = catch_unwind(AssertUnwindSafe(|| check_scheduled(&all, &schedule, &run)));
             tell.send(ends.map(|report| report.errors))
@@ -890,33 +995,45 @@ fn check_scheduled_runs_non_vm_in_parallel_vm_serially_and_waits_within_budget()
                 says: SAYS,
             }],
         ),
-        planted(
-            "w::SleepA",
-            &[Witness {
-                test: "p wait_0a",
-                says: SAYS,
-            }],
+        waiting(
+            0,
+            planted(
+                "w::SleepA",
+                &[Witness {
+                    test: "p wait_0a",
+                    says: SAYS,
+                }],
+            ),
         ),
-        planted(
-            "w::SleepB",
-            &[Witness {
-                test: "p wait_0b",
-                says: SAYS,
-            }],
+        waiting(
+            0,
+            planted(
+                "w::SleepB",
+                &[Witness {
+                    test: "p wait_0b",
+                    says: SAYS,
+                }],
+            ),
         ),
-        planted(
-            "w::Spin1",
-            &[Witness {
-                test: "p wait_1",
-                says: SAYS,
-            }],
+        waiting(
+            1,
+            planted(
+                "w::Spin1",
+                &[Witness {
+                    test: "p wait_1",
+                    says: SAYS,
+                }],
+            ),
         ),
-        planted(
-            "w::Spin2",
-            &[Witness {
-                test: "p wait_2",
-                says: SAYS,
-            }],
+        waiting(
+            2,
+            planted(
+                "w::Spin2",
+                &[Witness {
+                    test: "p wait_2",
+                    says: SAYS,
+                }],
+            ),
         ),
     ];
     let non_vm = Meeting::default();
@@ -926,12 +1043,6 @@ fn check_scheduled_runs_non_vm_in_parallel_vm_serially_and_waits_within_budget()
     let vm_max = AtomicUsize::new(0);
     let wait_cores_used = AtomicUsize::new(0);
     let wait_cores_max = AtomicUsize::new(0);
-    let weights = BTreeMap::from([
-        ("w::SleepA", 0usize),
-        ("w::SleepB", 0usize),
-        ("w::Spin1", 1usize),
-        ("w::Spin2", 2usize),
-    ]);
     let ok = |plant: Option<&str>| Ran {
         how: if plant.is_some() {
             How::Failed
@@ -986,7 +1097,6 @@ fn check_scheduled_runs_non_vm_in_parallel_vm_serially_and_waits_within_budget()
             cpu: "x86_64",
             workers: 3, // wait core budget = 2
             is_vm: &|test| !test.starts_with("p non_vm_"),
-            wait_cores: &|name| weights.get(name).copied(),
         },
         &run,
     );
@@ -1005,19 +1115,25 @@ fn check_scheduled_runs_non_vm_in_parallel_vm_serially_and_waits_within_budget()
 #[test]
 fn a_test_that_is_too_slow_in_company_is_reported() {
     let all = [
-        planted(
-            "w::A",
-            &[Witness {
-                test: "p a",
-                says: SAYS,
-            }],
+        waiting(
+            0,
+            planted(
+                "w::A",
+                &[Witness {
+                    test: "p a",
+                    says: SAYS,
+                }],
+            ),
         ),
-        planted(
-            "w::B",
-            &[Witness {
-                test: "p b",
-                says: SAYS,
-            }],
+        waiting(
+            0,
+            planted(
+                "w::B",
+                &[Witness {
+                    test: "p b",
+                    says: SAYS,
+                }],
+            ),
         ),
     ];
     let company = Meeting::default();
@@ -1034,7 +1150,6 @@ fn a_test_that_is_too_slow_in_company_is_reported() {
         cpu: "x86_64",
         workers: 2,
         is_vm: &|_| true,
-        wait_cores: &|_| Some(0),
     };
     let report = check_scheduled(&all, &schedule, &run);
     assert_eq!(report.noticed, [""; 0]);
@@ -1050,7 +1165,10 @@ fn a_test_runs_healthy_in_each_company() {
         test: "p a",
         says: SAYS,
     }];
-    let all = [planted("w::Waits", test), planted("v::Doesnt", test)];
+    let all = [
+        waiting(0, planted("w::Waits", test)),
+        planted("v::Doesnt", test),
+    ];
     let seen = Mutex::new(Vec::new());
     let run = |_: &str, plant: Option<&str>| {
         let mut seen = seen.lock().expect("lock");
@@ -1065,7 +1183,6 @@ fn a_test_runs_healthy_in_each_company() {
         cpu: "x86_64",
         workers: 8,
         is_vm: &|_| true,
-        wait_cores: &|name| (name == "w::Waits").then_some(0),
     };
     let report = check_scheduled(&all, &schedule, &run);
     assert_eq!(report.errors, [""; 0]);
@@ -1073,7 +1190,7 @@ fn a_test_runs_healthy_in_each_company() {
     assert_eq!(seen, ["healthy", "v::Doesnt", "healthy", "w::Waits"]);
 }
 
-/// Who waits is a list of names. So a new one that isn't there gets one, and so does one that has no business there.
+/// Who waits is what the lists say. So one that waits and doesn't say so is named, and so is one that says it and doesn't.
 #[test]
 fn a_mistake_in_the_wrong_lane_is_named() {
     let test: &[Witness] = &[Witness {
@@ -1081,7 +1198,10 @@ fn a_mistake_in_the_wrong_lane_is_named() {
         says: SAYS,
     }];
     let names = ["v::Quick", "v::Slow", "w::Quick", "w::Slow"];
-    let all = names.map(|name| planted(name, test));
+    let all = names.map(|name| Planted {
+        only_waits: name.starts_with("w::").then_some(1),
+        ..planted(name, test)
+    });
     let (quick, slow) = (WAITS - Duration::from_millis(1), WAITS * 2);
     let run = |_: &str, plant: Option<&str>| Ran {
         how: plant.map_or(How::Passed, |_| How::Failed),
@@ -1095,7 +1215,6 @@ fn a_mistake_in_the_wrong_lane_is_named() {
         cpu: "x86_64",
         workers: 2,
         is_vm: &|_| true,
-        wait_cores: &|name| name.starts_with("w::").then_some(1),
     };
     let report = check_scheduled(&all, &schedule, &run);
     assert_eq!(report.noticed, names);
@@ -1106,18 +1225,21 @@ fn a_mistake_in_the_wrong_lane_is_named() {
 /// Two tests notice it, and only one of them has to wait for that.
 #[test]
 fn a_mistake_waits_if_one_of_its_tests_does() {
-    let all = [planted(
-        "w::Both",
-        &[
-            Witness {
-                test: "p waits",
-                says: SAYS,
-            },
-            Witness {
-                test: "p sees_it_at_once",
-                says: SAYS,
-            },
-        ],
+    let all = [waiting(
+        1,
+        planted(
+            "w::Both",
+            &[
+                Witness {
+                    test: "p waits",
+                    says: SAYS,
+                },
+                Witness {
+                    test: "p sees_it_at_once",
+                    says: SAYS,
+                },
+            ],
+        ),
     )];
     let run = |test: &str, plant: Option<&str>| Ran {
         how: plant.map_or(How::Passed, |_| How::Failed),
@@ -1132,7 +1254,6 @@ fn a_mistake_waits_if_one_of_its_tests_does() {
         cpu: "x86_64",
         workers: 2,
         is_vm: &|_| true,
-        wait_cores: &|_| Some(1),
     };
     let report = check_scheduled(&all, &schedule, &run);
     assert_eq!(report.noticed, ["w::Both"]);
