@@ -245,11 +245,15 @@ extern "C" fn on_dead(frame: u64, trap_stack: u64) -> ! {
 }
 fn die(frame: u64, sp: u64) -> ! {
     let (cause, address) = (read!("esr_el1"), read!("far_el1"));
-    let place = address.wrapping_sub(STACKS as u64);
-    let why = if trap::class(cause) == 0x25 && place < (Arm64::ALL_PLACES * SLOT) as u64 {
+    let into = address.wrapping_sub(STACKS as u64);
+    let nothing_there = trap::class(cause) == 0x25 && cause >> 2 & 0xf == trap::TRANSLATION;
+    let why = if !nothing_there || into >= (Arm64::ALL_PLACES * SLOT) as u64 {
+        "a fault in the kernel"
+    } else if into % (SLOT as u64) < (SLOT - STACK) as u64 {
+        // The lower half of a place is below its stack, and nothing is ever mapped there but a CPU's trap stack.
         "a kernel stack overflowed"
     } else {
-        "a fault in the kernel"
+        "a kernel stack was used that isn't there"
     };
     crash::write(
         here().head.id,
@@ -369,8 +373,37 @@ unsafe impl Arch for Arm64 {
         // the kernel's lock, so it looks only after all of this.
         arm::finish_flush();
         let lowest = lowest(place);
-        // SAFETY: mapped above with nothing below it, never unmapped, and `place` is unique.
+        // SAFETY: mapped above with nothing below it, and `place` is the caller's.
         (unsafe { KernelStack::new(lowest) }, spare)
+    }
+    unsafe fn unmap_stack(place: usize) -> [Frame; KernelStack::PAGES] {
+        let place = place + MAX_CPUS;
+        // SAFETY: the assembler made it, and all its uses are atomic.
+        let entry = unsafe { &stacks_2[place / PLACES] };
+        let Entry::Table(table) = Pte::decode(entry.load(Acquire)) else {
+            stop("there is no stack in this place")
+        };
+        // SAFETY: a table is one frame of entries, and all its uses are atomic.
+        let entries = unsafe { &*window(table.start()).as_ptr().cast::<[AtomicU64; 512]>() };
+        let first = place % PLACES * (SLOT / PAGE) + (SLOT - STACK) / PAGE;
+        core::array::from_fn(|page| {
+            let old = entries[first + page].swap(0, Relaxed);
+            check(old & pte::VALID != 0, "there is no stack in this place");
+            Frame((old & pte::ADDRESS) / PAGE as u64)
+        })
+    }
+    fn flush_stacks(places: &[usize]) -> Flushing {
+        if !wrong!(StacksAreNotFlushed) {
+            for place in places {
+                // The kernel's entries are for every id.
+                arm::start_flush(
+                    ID,
+                    Self::stack_at(*place).addr().get() as u64,
+                    KernelStack::PAGES,
+                )
+            }
+        }
+        Flushing(())
     }
 
     fn stack_at(place: usize) -> NonNull<u8> {
