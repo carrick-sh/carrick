@@ -1,15 +1,18 @@
 {
   "program": "forks",
   "arch": "x86_64",
-  "program_sha256": "bdb9399d43c0190b05da1a0bd1bcf73dea63ea50f2244eee4a111202b443282d",
+  "program_sha256": "4fbef0731ba5d7f7e1e485a1ba0d2dab8d719ab9b7def8e4f4e3616f3b8a6824",
+  "args": [
+    "1000"
+  ],
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 35,
-  "stdout_sha256": "0ff6005398b8b36a9c6a7b0e0d0e74a7cd6e61e27e41ade9bf9888593824e68f",
-  "stdout": "children that came and went: 15000\n",
+  "stdout_bytes": 34,
+  "stdout_sha256": "4c66b8af22f44e161686fd98e5b456918a579cd76f8e47805489647dda5a7f86",
+  "stdout": "children that came and went: 1000\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": ""

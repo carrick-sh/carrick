@@ -230,7 +230,7 @@ pub const START: Spec = linux("start");
 pub const REFUSES: Spec = linux("refuses");
 /// Says how real Linux ran it. A test compares that with what we mean to have, and carrick never runs it.
 pub const SURROUNDINGS: Spec = linux("surroundings");
-/// Runs another one on real Linux and says how long that took: for `against-docker`.
+/// Runs another one on real Linux, with the arguments that follow, and says how long that took: for `against-docker`.
 pub const TIMES: Spec = linux("times");
 /// Not a program by itself: [`Form::Child`] puts it in front of one.
 const IN_A_CHILD: Spec = Spec {
@@ -478,6 +478,45 @@ pub fn named(name: &str) -> &'static Spec {
     found.unwrap_or_else(|| panic!("no program is called {name}"))
 }
 
+/// How often a timed program does what it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rounds(pub u32);
+/// A program that `against-docker` times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timed {
+    pub program: &'static str,
+    /// Its one argument. A program without one always does the same.
+    pub rounds: Option<Rounds>,
+}
+/// Two of slice 1, and then those of slice 2 that carrick can run so far. In Docker each of them has to take a second at
+/// least, on every machine that we time.
+pub const TIMED: &[Timed] = &[
+    Timed {
+        program: "calls",
+        rounds: None,
+    },
+    Timed {
+        program: "lines",
+        rounds: None,
+    },
+    Timed {
+        program: "forks",
+        rounds: Some(Rounds(45_000)),
+    },
+    Timed {
+        program: "pingpong",
+        rounds: Some(Rounds(300_000)),
+    },
+    Timed {
+        program: "rewrite",
+        rounds: Some(Rounds(100)),
+    },
+    Timed {
+        program: "exitfork",
+        rounds: None,
+    },
+];
+
 /// What carrick has to do on this CPU as real Linux does it, to close slice 2.
 pub fn slice_2(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
     let forgotten = |case: &Case| wrong!(ListForgetsOne) && case.name == "ppid";
@@ -535,7 +574,10 @@ const SLICE_2: &[Case] = &[
     Case::plain("exitfork"),
     Case::plain("subshell"),
     Case::plain("inherits"),
-    Case::plain("rewrite"),
+    Case {
+        args: &["6"],
+        ..Case::plain("rewrite")
+    },
     Case::plain("untouched"),
     Case::plain("pipes"),
     Case::plain("thousand"),
@@ -549,9 +591,15 @@ const SLICE_2: &[Case] = &[
         args: &["exit", "orphan"],
         ..Case::plain("storm")
     },
-    // The next two are for timing: more than a second each in Docker.
-    Case::plain("forks"),
-    Case::plain("pingpong"),
+    // `against-docker` times these two, and `rewrite`. There they do far more: `programs::TIMED`.
+    Case {
+        args: &["1000"],
+        ..Case::plain("forks")
+    },
+    Case {
+        args: &["5000"],
+        ..Case::plain("pingpong")
+    },
     // What the manuals leave open.
     Case::plain("maps"),
     Case::plain("mappings"),
