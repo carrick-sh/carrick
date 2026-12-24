@@ -275,6 +275,8 @@ pub enum Spots {
     },
     /// There, once.
     At(Place),
+    /// There, once. If a page of the program is missing for that, its thread goes on only once somebody else has ended its process.
+    Late(Place),
     /// There, and at every place that anybody comes to after that.
     From(Place),
     /// At one place of so many, by chance. If it's of 1, at every place. The same seed gives the same places.
@@ -293,7 +295,9 @@ impl Spots {
     /// Bare: as above.
     const FROM: u32 = 2;
     /// Bare: as above.
-    const OFTEN: u32 = 2;
+    const LATE: u32 = 3;
+    /// Bare: as above.
+    const OFTEN: u32 = 3;
     /// Two words of [`Stumbling`].
     ///
     /// Bare: this makes them.
@@ -301,6 +305,7 @@ impl Spots {
         match self {
             Spots::Nowhere { seed } => (Self::NOWHERE, seed),
             Spots::At(place) => (Self::AT, place.word()),
+            Spots::Late(place) => (Self::LATE, place.word()),
             Spots::From(place) => (Self::FROM, place.word()),
             Spots::Often { one_in, seed } => (Self::OFTEN.saturating_add(one_in), seed),
         }
@@ -462,7 +467,7 @@ impl Stumbling {
             self.lost.fetch_add(1, Relaxed);
         }
         let how = self.how.load(Relaxed);
-        if word == at && matches!(how, Spots::AT | Spots::FROM) {
+        if word == at && matches!(how, Spots::AT | Spots::LATE | Spots::FROM) {
             self.there.fetch_add(1, Relaxed);
         }
         match how {
@@ -473,6 +478,8 @@ impl Stumbling {
                     word == at && (place.is_of_a_launch() || !crate::wrong!(OnlyLaunchesStumble));
                 its && self.now_it_is(Spots::AT, Spots::NOWHERE)
             }
+            // Only the control thread comes to a place twice.
+            Spots::LATE => word == at,
             Spots::FROM => {
                 word == at && self.now_it_is(Spots::FROM, Spots::OFTEN.saturating_add(1))
             }
@@ -541,6 +548,10 @@ mod build {
             false
         }
         pub const fn note(&self, _: Noted) {}
+        /// Nobody waits for that in this build.
+        pub const fn is_late(&self) -> bool {
+            false
+        }
     }
     /// There is none in this build.
     pub const fn stumbling() -> Option<&'static Stumbling> {
@@ -549,7 +560,7 @@ mod build {
 }
 #[cfg(carrick_planted)]
 mod build {
-    use super::{Doing, Kind, Note, Noted, Place, Stumble, Stumbling};
+    use super::{Doing, Kind, Note, Noted, Place, Spots, Stumble, Stumbling};
     use crate::wrong;
     use core::{
         ptr,
@@ -622,6 +633,11 @@ mod build {
                 self.note(Noted::Stumbled)
             }
             stumbles
+        }
+        /// Its thread lacks something, and is to wait until somebody else has ended its process: [`Spots::Late`].
+        pub fn is_late(&self) -> bool {
+            let is_late = |here: &Stumbling| here.how.load(Relaxed) == Spots::LATE;
+            self.lacked.load(Relaxed) && stumbling().is_some_and(is_late)
         }
         /// This has happened to its thread.
         pub fn note(&self, what: Noted) {

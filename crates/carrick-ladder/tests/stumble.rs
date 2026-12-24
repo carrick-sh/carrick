@@ -366,7 +366,9 @@ impl Stumbles {
         budget.spend(self.work() - before);
         self.leaves_nothing()?;
         let came = match (what, place) {
-            (_, Spots::At(place) | Spots::From(place)) if ran.notes.is_empty() => {
+            (_, Spots::At(place) | Spots::Late(place) | Spots::From(place))
+                if ran.notes.is_empty() =>
+            {
                 if ran.got_there {
                     return Err("it got there, and nothing has happened".into());
                 }
@@ -376,7 +378,9 @@ impl Stumbles {
                 ran.is_as_on_linux(program)?;
                 Came::Missed
             }
-            (Stumble::NoMemory, Spots::At(place)) => ran.follows_from(program, place)?,
+            (Stumble::NoMemory, Spots::At(place) | Spots::Late(place)) => {
+                ran.follows_from(program, place)?
+            }
             (Stumble::NoMemory, _) => {
                 ran.ends_nobody_else()?;
                 Came::Often
@@ -389,8 +393,10 @@ impl Stumbles {
                         return Err("nobody has queued for what was there".into());
                     }
                     Spots::Often { .. } | Spots::From(_) => Came::Often,
-                    Spots::At(_) | Spots::Nowhere { .. } if ran.queued == 0 => Came::Anyway,
-                    Spots::At(_) | Spots::Nowhere { .. } => Came::Queued,
+                    Spots::At(_) | Spots::Late(_) | Spots::Nowhere { .. } if ran.queued == 0 => {
+                        Came::Anyway
+                    }
+                    Spots::At(_) | Spots::Late(_) | Spots::Nowhere { .. } => Came::Queued,
                 }
             }
         };
@@ -823,6 +829,7 @@ impl Places {
         match place {
             Spots::Nowhere { .. } => "no place".into(),
             Spots::At(place) => its(place),
+            Spots::Late(place) => format!("{}, just after somebody has ended it", its(place)),
             Spots::From(place) => format!("{}, and at all that come after it", its(place)),
             Spots::Often { one_in, seed } => format!("one place of {one_in} (seed {seed})"),
         }
@@ -1081,6 +1088,35 @@ fn side_by_side<T: Sync, R: Send>(all: &[T], each: impl Fn(usize, &T) -> R + Syn
 )]
 fn memory_may_run_out_anywhere() {
     everywhere(Stumble::NoMemory)
+}
+/// There is no memory for a page of a child, and before the child can end for that, its parent's signal has ended it. The parent
+/// can't tell. `carries` kills its last 400 children one after another at some moment, so that happens to them by chance too.
+///
+/// Each of these children has a while before its signal comes, but a slow one may never get to its place.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn a_signal_may_come_before_the_end() {
+    carrick_bare::alone(LIMIT, || {
+        let program = Program::new(&Case::plain("carries"));
+        let mut test = Stumbles::new(2);
+        let mut all = BTreeMap::new();
+        // SIGTERM ends the even ones, and SIGKILL the odd ones. The first thing that any of them does is a write to its stack.
+        for who in (300..=409).step_by(9) {
+            let place = Spots::Late(Place {
+                who,
+                errand: 1,
+                step: 0,
+            });
+            let budget = &mut Budget::of_one_in(1);
+            let came = test.stumble(&program, Stumble::NoMemory, place, budget);
+            let came = came.unwrap_or_else(|why| panic!("thread {who}: {why}"));
+            *all.entry((came, who % 2)).or_insert(0) += 1
+        }
+        println!("{all:?}");
+    })
 }
 /// Whatever the kernel takes, it has asked for at some place. Otherwise the test above would never try what happens without it.
 ///
