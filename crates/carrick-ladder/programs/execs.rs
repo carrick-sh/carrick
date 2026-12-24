@@ -40,19 +40,22 @@ const fn number(x86: u64, arm: u64) -> u64 {
 const WRITE: u64 = number(1, 64);
 const EXECVE: u64 = number(59, 221);
 const EXIT_GROUP: u64 = number(231, 94);
+const PRLIMIT64: u64 = number(302, 261);
 
+/// If it has a fourth argument, that is 0.
 fn call(n: u64, [first, second, third]: [u64; 3]) -> i64 {
     let answer;
     #[cfg(target_arch = "x86_64")]
     // SAFETY: none of these calls changes this program's memory.
     unsafe {
         asm!("syscall", inlateout("rax") n => answer, in("rdi") first, in("rsi") second, in("rdx") third,
-            lateout("rcx") _, lateout("r11") _)
+            in("r10") 0u64, lateout("rcx") _, lateout("r11") _)
     }
     #[cfg(target_arch = "aarch64")]
     // SAFETY: none of these calls changes this program's memory.
     unsafe {
-        asm!("svc #0", in("x8") n, inlateout("x0") first => answer, in("x1") second, in("x2") third)
+        asm!("svc #0", in("x8") n, inlateout("x0") first => answer, in("x1") second, in("x2") third,
+            in("x3") 0u64)
     }
     answer
 }
@@ -99,6 +102,15 @@ const PATH: usize = 4096;
 const PAGE: usize = 4096;
 /// A quarter of the stack limit, which is 8 MiB: `programs/surroundings.rs`.
 const ALL: usize = 2 << 20;
+/// Sets the stack limit, and leaves the hard one where it is.
+fn limit_the_stack(soft: u64) {
+    const RLIMIT_STACK: u64 = 3;
+    let new = [soft, u64::MAX];
+    let answer = call(PRLIMIT64, [0, RLIMIT_STACK, new.as_ptr() as u64]);
+    if answer != 0 {
+        exit(2)
+    }
+}
 
 #[repr(C, align(4096))]
 struct Page([u8; PAGE]);
@@ -341,5 +353,42 @@ extern "C" fn main(_: *const u64) -> ! {
         list(env, times(most, NOWHERE)),
     );
 
+    // All of them again, with another stack limit: a quarter of that, but never less than 128 KiB or more than 6 MiB. And the
+    // strings, the path and 8 zeros have to fit into the whole pages of it, where the first one is always there.
+    let exactly = |all: usize| {
+        let left = all - c"/no_program".to_bytes_with_nul().len();
+        let last = left % (STRING + 8) - 8;
+        times(left / (STRING + 8), good(STRING)).chain([good(last)])
+    };
+    for (soft, all) in [
+        (0, PAGE),
+        (2 * PAGE as u64 - 1, PAGE),
+        (2 * PAGE as u64, 2 * PAGE),
+        ((128 << 10) - 1, 31 * PAGE),
+        (128 << 10, 128 << 10),
+        (0x8_0003, 128 << 10),
+        (0x8_0004, (128 << 10) + 1),
+        (1 << 20, 256 << 10),
+        ((24 << 20) - 4, (6 << 20) - 1),
+        (24 << 20, 6 << 20),
+        ((24 << 20) + 4, 6 << 20),
+        (u64::MAX, 6 << 20),
+    ] {
+        limit_the_stack(soft);
+        say("with this stack limit", soft as i64);
+        ask(
+            "as many bytes as there may be",
+            file,
+            list(args, exactly(all)),
+            NULL,
+        );
+        ask("one more", file, list(args, exactly(all + 1)), NULL);
+    }
+    // There the pointers don't count.
+    limit_the_stack(2 * PAGE as u64);
+    let rest = 2 * PAGE - 8 - c"/no_program".to_bytes_with_nul().len() - 100;
+    let many = |more: usize| times(100, good(1)).chain([good(rest + more)]);
+    ask("two pages of many strings", file, list(args, many(0)), NULL);
+    ask("one byte more", file, list(args, many(1)), NULL);
     exit(0)
 }

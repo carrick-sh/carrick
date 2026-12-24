@@ -272,7 +272,7 @@ impl<'a> FirstStack<'a> {
 }
 const ENTRIES: usize = 17;
 /// How many zeros are behind the last string. So the stack ends with them, at the end of a page.
-const BEHIND: usize = 8;
+pub const BEHIND: usize = 8;
 
 /// Goes down from the end. All of it is in the user half, so no difference can be too small. It may be the end of the user
 /// half itself, which no [`UserVa`] is.

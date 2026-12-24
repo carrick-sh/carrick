@@ -27,6 +27,8 @@
 //! - a part that has more bytes in the file than in memory, that lies in the kernel's half or at address 0, or that has
 //!   another place in its page than in the file's;
 //! - no part at all, or an entry where nothing is or nothing may run.
+//!
+//! Others are ENOEXEC here and run on Linux. [`Program`](carrick_linux_abi::Program)'s file lists them.
 use crate::{
     LinuxRegs, Start, Strings, Text, TextList,
     args::{Texts, not_copied},
@@ -34,11 +36,11 @@ use crate::{
     linux::{Early, LinuxThread},
     load::{Loader, Steps, first_stack, parse, place},
 };
-use carrick_arch::{Arch, UserRegs};
+use carrick_arch::{Arch, PAGE, UserRegs};
 use carrick_kernel::Cx;
-use carrick_linux_abi::{Errno, File, Payload, Told};
+use carrick_linux_abi::{BEHIND, Errno, File, Limit, Payload, Resource, Told};
 use carrick_mem::{AccessError, Array, Bytes, Ref, Space, Sys};
-use carrick_wire::{StartError, must, stop, wrong};
+use carrick_wire::{StartError, index, must, stop, wrong};
 use core::{ffi::CStr, ops::Range};
 
 /// The files that came with the launch, which the first program and all its children can run. Slice 3 has a container's
@@ -100,7 +102,7 @@ where
     let sole = cx.narrow().or(Err(Early::Dying))?;
     // Nothing has changed so far, and from here on nothing fails.
     let old = cx.commit_space(&sole, space);
-    me.process.files.open.close_for_exec(&mut cx.at);
+    me.begin_again(&mut cx.at);
     *cx.regs() = UserRegs::start(start.pc, start.sp);
     if !wrong!(OldVectorsStay) {
         cx.extra(|extra| *extra = Default::default())
@@ -128,13 +130,14 @@ where
         args: args.args.read(),
         env: args.env.read(),
     };
-    // There may be 2 MiB of strings, and they take three walks.
+    let stack = me.process.start.limit(&mut cx.at, Resource::Stack).soft;
+    // There may be 6 MiB of strings, and they take three walks.
     let mut by = Steps::new(cx);
     if wrong!(ListsBeforeTheFile) {
-        lists.measure(&mut by, path)?;
+        lists.measure(&mut by, path, stack)?;
     }
     let file = look_up(&files, path)?;
-    let told = lists.measure(&mut by, path)?;
+    let told = lists.measure(&mut by, path, stack)?;
     if wrong!(ClosesTooEarly) {
         me.process.files.open.close_for_exec(&mut by.cx.at)
     }
@@ -195,9 +198,6 @@ const SHORT: &str = "at most as long as a piece";
 const LONGEST_PATH: usize = 4096;
 /// `MAX_ARG_STRLEN`: how long one string may be, with its zero.
 const LONGEST_STRING: usize = 128 << 10;
-/// How long all strings may be, with the path and 8 bytes for each string: a quarter of the stack limit, and that is
-/// 8 MiB for every program until `prlimit64` can set it.
-const LONGEST: usize = 2 << 20;
 
 /// All of a path, and nothing behind its zero.
 ///
@@ -234,7 +234,12 @@ struct Lists {
 }
 impl Lists {
     /// How much there is, if it isn't too much.
-    fn measure<S: Sys>(&self, by: &mut Steps<'_, '_, S>, path: &CStr) -> Result<Told, Early> {
+    fn measure<S: Sys>(
+        &self,
+        by: &mut Steps<'_, '_, S>,
+        path: &CStr,
+        stack: Limit,
+    ) -> Result<Told, Early> {
         let args = count(by, &self.args)?;
         let env = count(by, &self.env)?;
         // A program without any argument gets an empty one, and that counts like the others.
@@ -242,35 +247,67 @@ impl Lists {
         if wrong!(NullsCount) {
             strings = strings.saturating_add(2)
         }
-        let mut all = Total(path.to_bytes_with_nul().len());
-        all.add(strings.saturating_mul(size_of::<u64>()))?;
-        let Total(before) = all;
+        let mut room = Room::under(stack);
+        room.pointers(strings)?;
+        room.bytes(path.to_bytes_with_nul().len())?;
+        let before = room;
         // Of two mistakes Linux finds the one that comes later.
         if wrong!(ArgumentsBeforeTheRest) {
-            Total(before).add_strings(by, &self.args, args)?
+            Room { ..before }.strings(by, &self.args, args)?
         }
-        all.add_strings(by, &self.env, env)?;
-        all.add_strings(by, &self.args, args)?;
-        let bytes = all.0.saturating_sub(before);
+        room.strings(by, &self.env, env)?;
+        room.strings(by, &self.args, args)?;
+        let bytes = before.all.saturating_sub(room.all);
         if args == 0 && !wrong!(AnEmptyOneIsFree) {
-            all.add(1)?
+            room.bytes(1)?
         }
         Ok(Told { args, env, bytes })
     }
 }
-/// How many bytes there are so far, and never more than [`LONGEST`].
-struct Total(usize);
-impl Total {
+/// How much a new program may still get. All of it goes by the stack limit that the old one has set.
+#[derive(Clone, Copy)]
+struct Room {
+    /// The strings, the path, and 8 bytes for each string: a quarter of the limit, but no less than 128 KiB and no more than
+    /// 6 MiB.
+    ///
     /// Bare: a count of bytes.
-    fn add(&mut self, more: usize) -> Result<(), Errno> {
-        self.0 = self.0.saturating_add(more);
-        let fits = self.0 <= LONGEST;
-        fits.then_some(()).ok_or(Errno::E2BIG)
+    all: usize,
+    /// The strings, the path, and the 8 zeros behind them, and here the limit's whole pages count. The first one is always
+    /// there. No man page says so, but real Linux does it. With a limit of 128 KiB or more it's never the first to be full.
+    ///
+    /// Bare: a count of bytes.
+    behind: usize,
+}
+impl Room {
+    const LEAST: u64 = 128 << 10;
+    const MOST: u64 = 6 << 20;
+    fn under(Limit(mut stack): Limit) -> Room {
+        if wrong!(AnExecForgetsTheStackLimit) {
+            stack = 8 << 20
+        }
+        const FIRST: u64 = PAGE as u64;
+        let pages = stack.saturating_sub(stack % FIRST).max(FIRST);
+        let most = |len: u64| index(len.min(Room::MOST));
+        Room {
+            all: most((stack / 4).max(Room::LEAST)),
+            behind: most(pages).saturating_sub(BEHIND),
+        }
+    }
+    /// Bare: a count of strings.
+    fn pointers(&mut self, strings: usize) -> Result<(), Errno> {
+        take(&mut self.all, strings.saturating_mul(size_of::<u64>()))
+    }
+    /// Bare: a count of bytes.
+    fn bytes(&mut self, len: usize) -> Result<(), Errno> {
+        if !wrong!(ASmallStackHoldsAll) {
+            take(&mut self.behind, len)?
+        }
+        take(&mut self.all, len)
     }
     /// The first `n` strings of `list`, from the last of them to the first.
     ///
     /// Bare: a count of strings.
-    fn add_strings<S: Sys>(
+    fn strings<S: Sys>(
         &mut self,
         by: &mut Steps<'_, '_, S>,
         list: &TextList,
@@ -281,12 +318,17 @@ impl Total {
             let start = end.saturating_sub(Texts::AT_ONCE);
             let some = some_of(by.cx, list, start..end)?;
             for text in some.each().rev() {
-                self.add(length(by, text)?)?
+                self.bytes(length(by, text)?)?
             }
             end = start
         }
         Ok(())
     }
+}
+/// Bare: two counts of bytes.
+fn take(from: &mut usize, len: usize) -> Result<(), Errno> {
+    *from = from.checked_sub(len).ok_or(Errno::E2BIG)?;
+    Ok(())
 }
 /// Bare: which of them, counted from the list's first.
 fn some_of<S: Sys>(

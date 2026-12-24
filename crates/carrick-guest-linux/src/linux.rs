@@ -107,6 +107,35 @@ impl<S: Sys> LinuxThread<S> {
         let process = Ref::new(at, &linux.processes, process)?;
         linux.roles(at, process, thread)
     }
+    /// The process becomes another program: execve(2). Nobody else is in it any more. Whoever gives a part something that the
+    /// next program must not find says here what becomes of it.
+    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
+        let LinuxThread {
+            process,
+            family: _,
+            files: _,
+            pipe: _,
+            memory: _,
+            signal: its_signals,
+            start: its_start,
+        } = self;
+        let LinuxProcess {
+            linux: _,
+            features: _,
+            exec: _,
+            family: _,
+            files,
+            pipe: _,
+            memory: _,
+            signal,
+            // Its limits stay: getrlimit(2).
+            start: _,
+        } = &**process;
+        files.open.close_for_exec(at);
+        signal.begin_again(at);
+        its_signals.begin_again(at);
+        its_start.begin_again(at)
+    }
 }
 impl<S: Sys> Personality<S> for Linux<S>
 where

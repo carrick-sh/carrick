@@ -12,6 +12,10 @@ carrick_wire::mistakes! {
     NullsCount => ["carrick-ladder what_an_exec_refuses" says "as many bytes as there may be: -7"];
     /// A program without an argument gets an empty one, and it doesn't count.
     AnEmptyOneIsFree => ["carrick-ladder what_an_exec_refuses" says "one more without any argument: -8"];
+    /// There may always be as many bytes of strings as with a stack limit of 8 MiB.
+    AnExecForgetsTheStackLimit => ["carrick-ladder what_an_exec_refuses" says "one more: -8"];
+    /// However small the stack limit is, 128 KiB of strings fit onto the new stack.
+    ASmallStackHoldsAll => ["carrick-ladder what_an_exec_refuses" says "one more: -8"];
     /// Descriptors with close-on-exec are closed before the new program is there. Then there is none, and they are gone.
     ClosesTooEarly => ["carrick-guest-linux exec::tests::an_exec_that_fails_changes_nothing"
         says "[5, -12, -9"];
