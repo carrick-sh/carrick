@@ -72,7 +72,9 @@ fn each_file_is_on_one_list() {
 /// says why not.
 #[test]
 fn no_machine_means_none() {
-    let starts = |text: &str| text.contains("mod machine;") || text.contains("carrick::");
+    // In pieces, or this file would have them too.
+    let ways = [concat!("mod ", "machine;"), concat!("carrick", "::")];
+    let starts = |text: &str| ways.iter().any(|way| text.contains(way));
     let ladder: Vec<_> = files()
         .into_iter()
         .filter(|(file, _)| file.package == "carrick-ladder")
