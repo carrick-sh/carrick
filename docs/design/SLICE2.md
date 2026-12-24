@@ -371,7 +371,7 @@ enum Got { Child(Pid, WaitStatus), Nobody }                // `Nobody` is ECHILD
   | A process with more than 16 children leaves | Fork, end, wait, and leave process 1 orphans of their own. Process 1 may end | It is there until its last hold, and until then process 1's waits go on. If process 1 goes, the other children belong to nobody. `two_that_leave_at_once` has every order |
 
 - **`clone` looks only at the lower half of its flags,** as Linux does (asked on 6.12 and 7.0).
-- **Only memory limits how many children a container has.** One container can take all of it from the others. `RLIMIT_NPROC` and `pids.max` are among the limits that `DESIGN.md` section 11 leaves for later.
+- **Only memory limits how many children a container has.** One container can take all of it from the others. `RLIMIT_NPROC` comes with slice 4, and a container's own limit with slice 9 or later (`DESIGN.md`, section 11).
 - **A child has its parent's features** (#4606). `LinuxProcess::features` is set where a process is made. `admit` takes it from the payload, and a fork copies the parent's, never the default. `execve` keeps the `LinuxProcess`, so it keeps them too. *Test:* a child of a program without `rseq` hasn't got it either, before and after `execve`. *Planted:* `AChildGetsEverything`.
 - **The order of an exit:** the last thread lets go of the files (`Files::close_all`, 2.3) and runs what that leaves behind; then `FamilyL`; then the status goes into the parent's gate, which grants its wait. `LastOut` and `drain_here` allow that already *(code)*.
 - **A number is free again only after the wait that took it has returned under `FamilyL`.** The grant itself holds the later `ObjectL`, so it can't do that.
