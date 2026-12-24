@@ -183,7 +183,7 @@ pub enum How { Exited, Faulted, Killed, OutOfMemory }
 // record.rs: one of each per CPU, at the boot record's `trace` and `crash`
 #[repr(C)] pub struct Entry { time: AtomicU64, event: AtomicU32, thread: AtomicU32, a: AtomicU64, b: AtomicU64 }
 #[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; 16], _rest: [AtomicU64; 15], entries: [Entry; 2048] }
-pub enum Count { Call, UnknownCall, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack, Copy }
+pub enum Count { Call, UnknownCall, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack, Copy, FrameUnused }
 #[repr(C, align(512))] pub struct CrashRecord {
     text_len: AtomicU32, _pad: AtomicU32, thread: AtomicU64,
     site: [AtomicU64; 5],  // pc, sp, frame, cause, address; all zero for a panic

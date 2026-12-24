@@ -221,6 +221,12 @@ impl<S: Sys> Spare<S> {
     pub(crate) fn covers(&self, Missing(n): Missing) -> bool {
         self.0.len() >= n
     }
+    /// How many aren't used yet.
+    ///
+    /// Bare: a count of frames.
+    pub(crate) fn left(&self) -> usize {
+        self.0.len()
+    }
     pub(crate) fn new<H: MaySleep>(
         at: &mut At<'_, H>,
         Missing(n): Missing,

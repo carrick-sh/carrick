@@ -108,6 +108,12 @@ carrick_wire::mistakes! {
         says "one of them sees what the other wrote"];
     /// The last one that has a page copies it, for nobody.
     LastHolderCopies => ["carrick-ladder rows::the_last_one_keeps_the_page" says "it was the last one's"];
+    /// Every repair takes a frame before anybody has looked whether it needs one, and most give it back.
+    AFrameJustInCase => ["carrick-ladder rows::whoever_writes_first_copies"
+        says "ParentFirst: frames, unused ones, copies"];
+    /// A frame that was taken for nothing looks like one that was needed.
+    UnusedIsntCounted => ["carrick-ladder rows::whoever_writes_first_copies"
+        says "ParentBetween: frames, unused ones, copies"];
     /// Whoever writes to a shared page gets only a part of it.
     ACopyIsHalfAPage => ["carrick-ladder rows::both_write_and_neither_sees_it" says "bytes of page 0 got lost"];
     /// Whoever keeps its page may write to it again, and the CPUs aren't told.

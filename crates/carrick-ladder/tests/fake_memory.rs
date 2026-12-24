@@ -143,6 +143,7 @@ mod rows {
         two_cpus_break_one_page: 100;
         a_reader_never_sees_the_old_page: 100;
         parent_and_child_write_at_once: 100;
+        whoever_writes_first_copies: 100;
         a_copy_finds_what_another_cpu_has_mapped: 100;
         a_child_touches_what_its_parent_never_had: 20;
         parent_and_child_touch_a_new_page_at_once: 100;

@@ -987,6 +987,9 @@ impl<S: Sys> Space<S> {
         f: impl Fn(&Racy<'_>) -> R,
     ) -> Result<R, AccessError> {
         let mut has = Supplies::none();
+        if wrong!(AFrameJustInCase) {
+            has.page = Some(S::memory().frames.take(at)?)
+        }
         loop {
             let early = if wrong!(BreaksBesideAnother) {
                 self.layout.read(at, me, |layout, at| {
@@ -1148,11 +1151,25 @@ struct Needs {
     block: bool,
     tables: Missing,
 }
-/// Memory for a repair, taken while nothing is held. What is left over goes back.
+/// Memory for a repair, taken while nothing is held. What is left over goes back, and is counted.
+///
+/// Something is left over if somebody else was faster: a thread of the same program has repaired the page, or the only
+/// other one who had it has made a copy and let go. Nobody can know that before, because each space has a lock of its own.
 struct Supplies<S: Sys> {
     page: Option<Counted<S>>,
     block: Option<NewBlock<S>>,
     tables: Spare<S>,
+}
+impl<S: Sys> Drop for Supplies<S> {
+    fn drop(&mut self) {
+        if wrong!(UnusedIsntCounted) {
+            return;
+        }
+        let one = usize::from(self.page.is_some()) + usize::from(self.block.is_some());
+        for _ in 0..one + self.tables.left() {
+            S::count(Count::FrameUnused)
+        }
+    }
 }
 impl<S: Sys> Supplies<S> {
     const fn none() -> Supplies<S> {
