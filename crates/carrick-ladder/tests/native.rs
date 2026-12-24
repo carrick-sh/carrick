@@ -131,11 +131,11 @@ fn the_programs_are_built_from_their_source() {
 fn recorded(
     arch: carrick_ladder::programs::TargetArch,
 ) -> impl Iterator<Item = carrick_ladder::programs::Case> {
-    use carrick_ladder::programs::{Case, LINUX, OTHERWISE_IN_A_CHILD, TargetArch, slice_2};
+    use carrick_ladder::programs::{Case, LINUX, TargetArch, otherwise_in_a_child, slice_2};
     let first = LINUX.iter().map(|spec| Case::plain(spec.name));
     let depends_on_the_cpu = move |case: &Case| arch == TargetArch::X86_64 && case.name == "limits";
     let first = first.filter(move |case| !depends_on_the_cpu(case));
-    first.chain(slice_2(arch).chain(OTHERWISE_IN_A_CHILD).copied())
+    first.chain(slice_2(arch).chain(otherwise_in_a_child(arch)).copied())
 }
 #[test]
 fn every_record_is_for_the_program_beside_it() {
@@ -234,7 +234,7 @@ fn a_child_does_what_process_1_does() {
     {
         use carrick_ladder::{
             native::{Linux, record_of},
-            programs::{Case, OTHERWISE_IN_A_CHILD, TargetArch, slice_2},
+            programs::{Case, TargetArch, otherwise_in_a_child, slice_2},
         };
 
         let arch = TargetArch::host().expect("supported Linux architecture");
@@ -261,7 +261,7 @@ fn a_child_does_what_process_1_does() {
         }
         assert_eq!(
             own,
-            OTHERWISE_IN_A_CHILD.len(),
+            otherwise_in_a_child(arch).count(),
             "one of them isn't for a case of slice 2"
         );
     }

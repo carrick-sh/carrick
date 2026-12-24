@@ -169,6 +169,7 @@ Nobody has chosen these for good. Don't rely on them.
 | **No SIGPIPE** | If nobody reads its output or its pipe any more, `write` and `writev` answer EPIPE, and the program goes on. Linux also sends a signal, which ends most programs. Each one that is missing is counted, like a call without code |
 | **How much all pipes hold together** | Only the machine's memory and the number of open files are a limit. A pipe takes memory for what is in it, up to 1 MiB. Linux has a limit for each user, and then makes pipes smaller. So one program can use up the memory of the others |
 | **No memory left** | The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. A `fork` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one |
+| **A program that computes** | It keeps its CPU until it waits for something or ends. If there are as many of those as the machine has CPUs, no other program gets on, not even its own parent. On Linux everybody gets a turn |
 | **A handler for a fault** | It doesn't run, and the program ends as if it had none. Linux runs it |
 | **A child that ends** | Its parent gets no SIGCHLD |
 | **The limit for the stack** | `prlimit64` says 8 MiB, and the program gets what is in the table of limits above |

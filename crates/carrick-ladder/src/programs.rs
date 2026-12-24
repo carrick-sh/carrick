@@ -522,9 +522,76 @@ const SLICE_2: &[Case] = &[
     Case::plain("waitpgid"),
 ];
 
+/// Cases of slice 2 that ask for something that nobody has written, in every form. `no_unwritten_case` in `tests/forms.rs` wants
+/// exactly these. So whoever writes the last call that one of them lacks takes it off here, and then it can't fall back unnoticed.
+/// Slice 2 closes when nothing is left.
+pub fn unfinished(arch: TargetArch) -> impl Iterator<Item = &'static str> {
+    let stays = wrong!(AFinishedOneStaysListed).then_some("forks");
+    let names = slice_2(arch).map(|case| case.name);
+    names.filter(move |name| UNFINISHED.contains(name) || stays == Some(*name))
+}
+const UNFINISHED: &[&str] = &[
+    "first_program",
+    "kills",
+    "kills-sigpipe",
+    "kills-abort",
+    "exitfork",
+    "rewrite",
+    "untouched",
+    "pipes",
+    "storm",
+    "maps",
+    "waits",
+    "clones",
+    "pages",
+    "sleepers",
+    "bigallocfree",
+    "bigread",
+    "brkheapgrow",
+    "budget_two_proc",
+    "clonestack",
+    "ctrel0",
+    "dsrconstantpool",
+    "dupclosestdin",
+    "execpermitchurn",
+    "execpermitchurn-execve",
+    "exitstatus127",
+    "fcntlstdio",
+    "forkaltstack",
+    "forkcow",
+    "forkfpregs",
+    "forkheapalloc",
+    "forkhighva",
+    "forksnapshot",
+    "getrandomflags",
+    "mailboxregs",
+    "mmapanonreuse",
+    "mmapcage",
+    "mmaprecl",
+    "mmapreuse",
+    "mmapzerofill",
+    "nativex18",
+    "nofiledefault",
+    "pagetablegrow",
+    "pidnsroot",
+    "pipeszcrossend",
+    "ppid",
+    "rlimitresource",
+    "rlimitroundtrip",
+    "robustlist",
+    "syscallregpreserve",
+    "waitexitstorm",
+    "waitpgid",
+];
+
 /// Cases of slice 2 that say something else in a child of process 1, because they ask for what only process 1 has: signals from
-/// inside its container don't end it, it inherits orphans, and it can't have a sibling. Each has a record of its own for that.
-pub const OTHERWISE_IN_A_CHILD: &[Case] = &[
+/// inside its container don't end it, it inherits orphans, it has no parent, and it can't have a sibling. Each has a record of
+/// its own for that.
+pub fn otherwise_in_a_child(arch: TargetArch) -> impl Iterator<Item = &'static Case> {
+    let cases = OTHERWISE_IN_A_CHILD.iter();
+    cases.filter(move |case| case.spec().is_for(arch))
+}
+const OTHERWISE_IN_A_CHILD: &[Case] = &[
     Case {
         name: "kills-in-a-child",
         ..Case::plain("kills").in_a_child()
@@ -554,6 +621,10 @@ pub const OTHERWISE_IN_A_CHILD: &[Case] = &[
     Case {
         name: "clones-in-a-child",
         ..Case::plain("clones").in_a_child()
+    },
+    Case {
+        name: "mailboxregs-in-a-child",
+        ..Case::plain("mailboxregs").in_a_child()
     },
     Case {
         name: "pidnsroot-in-a-child",

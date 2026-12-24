@@ -472,7 +472,7 @@ impl Linux {
     pub fn new(arch: TargetArch) -> io::Result<Linux> {
         Linux::with(arch, runnable(), Vec::new(), |_| Ok(()))
     }
-    /// The same, but in the files of slice 2's cases each program forks first, and runs in a child: [`Form::Child`]. What such
+    /// The same, but in the files of slice 2's cases each program forks first, and runs in a child: [`Form::Child`](programs::Form::Child). What such
     /// a program brings is as ever.
     pub fn with_children(arch: TargetArch) -> io::Result<Linux> {
         Linux::with(arch, runnable(), Vec::new(), |root| {

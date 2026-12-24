@@ -1,7 +1,7 @@
-//! One of the ladder's programs on carrick, and what it does on real Linux. [`native`](crate::native) compares the two.
+//! One of the ladder's programs on carrick, and what it does on real Linux. [`native`] compares the two.
 use crate::{
     native::{self, NativeRecord, RecordStatus, RunDigest, record_of},
-    programs::{Case, Form, ProgramKind, Spec, TargetArch, committed_bytes},
+    programs::{Case, Form, ProgramKind, Spec, TargetArch, committed_bytes, named},
     toy::TOY,
 };
 use carrick::{End, Error, LaunchSpec, Machine, Output, Stdio};
@@ -31,10 +31,17 @@ fn launch_with(features: Features, spec: &Spec, args: &[&str]) -> LaunchSpec {
         ProgramKind::Front => panic!("{} isn't a whole program", spec.name),
     }
 }
-/// A case as [`native`](crate::native) runs it on real Linux: the program has `/` and its name for its path, which is its
+/// A case as [`native`] runs it on real Linux: the program has `/` and its name for its path, which is its
 /// first argument too.
 pub fn launch_case(case: &Case) -> LaunchSpec {
     let mut runs = *case;
+    if wrong!(OneNeverEnds) {
+        match case.name {
+            "first_child" => return launch(named("toy_spins"), &[]),
+            "descriptors" => return launch(named("null"), &[]),
+            _ => {}
+        }
+    }
     if wrong!(EverybodyIsProcess1) {
         runs.form = Form::First;
     }

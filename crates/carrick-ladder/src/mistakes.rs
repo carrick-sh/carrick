@@ -112,6 +112,11 @@ carrick_wire::mistakes! {
     /// Whoever asks for a program in a child gets it as process 1, and most of them say the same there.
     EverybodyIsProcess1 => ["carrick-ladder every_form_of_every_program::as_a_child"
         says "grandchildren that process 1 inherited"];
+    /// A case lacks nothing any more, and still stands on the list of those that nobody compares.
+    AFinishedOneStaysListed => ["carrick-ladder no_unwritten_case" says "have all that they ask for"];
+    /// One program hangs, and a later one does something else than on Linux. The first one doesn't hide the second.
+    OneNeverEnds => ["carrick-ladder every_form_of_every_program::as_process_1"
+        says "descriptors: OutputMismatch"];
     /// A program of a later slice is on none of our lists, so its slice begins without a record of it.
     EarlyListForgetsOne => ["carrick-ladder early::the_lists_are_the_page"
         says "ours, and the page's"];
