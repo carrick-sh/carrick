@@ -229,12 +229,17 @@ fn said(words: &[u8], signal: u64) {
     say(b"  rounds ", ROUNDS as i64)
 }
 
+/// So long each child computes first. One that only ends would else be faster than any `kill` of process 1, also one that comes
+/// without a delay.
+const HEAD_START: u64 = 1000;
+
 /// The child does this and ends. The signal ends it before that, or finds that it has ended.
 fn beside(words: &[u8], signal: u64, mut does: impl FnMut()) -> u64 {
     let mut moment = Moment::new();
     for _ in 0..ROUNDS {
         let child = fork();
         if child == 0 {
+            computes(HEAD_START);
             does();
             exit(WELL.into())
         }
@@ -271,6 +276,7 @@ fn never_lost(signal: u64, about: u64) {
     for _ in 0..ROUNDS {
         let child = fork();
         if child == 0 {
+            computes(HEAD_START);
             let its = a_child_that_ends();
             if wait(its) != Some(End::Code(CHILDS)) {
                 exit(98)
