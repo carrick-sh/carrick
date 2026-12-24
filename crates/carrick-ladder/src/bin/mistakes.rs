@@ -30,7 +30,7 @@ fn main() -> ExitCode {
     const LIMIT: HangLimit = HangLimit::secs(300);
     /// The compiler that has Miri. `checks.yml` installs it.
     const NIGHTLY: &str = "+nightly-2026-12-22";
-    /// The soft arm64 CPU's. A Linux on Arm has KVM only now and then, so the others stay with the Macs.
+    /// What the soft arm64 CPU shows. A Linux on Arm has KVM only now and then, so the others stay with the Macs.
     const ARM_LINUX: &str = "aarch64-linux";
     const LIST_LIMIT: Duration = Duration::from_secs(60);
 

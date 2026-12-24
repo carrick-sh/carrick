@@ -642,6 +642,26 @@ fn a_kernel_brings_its_own_list() {
     }
 }
 
+/// A test in the guest runs only if a file here asks for it, and one that nobody asks for any more would be missed by nobody:
+/// not each has a planted mistake that needs it on every CPU.
+#[test]
+fn every_test_of_the_guest_runs_on_each_cpu() {
+    /// They ask for what only KVM on x86-64 has, as do those whose names begin with `x86_`.
+    const NOT_ON_ARM64: [&str; 4] = [
+        "a_parked_cpu_is_flushed",
+        "control_parked_cpu_not_flushed",
+        "control_flush_tell_nobody",
+        "a_program_cant_read_the_tables_places",
+    ];
+    let [kvm, arm64] = [include_str!("kvm.rs"), include_str!("arm64.rs")];
+    for TestSpec { name, .. } in TESTS {
+        let asks = |file: &str| file.contains(&format!("\"{name}\""));
+        assert!(asks(kvm), "tests/kvm.rs doesn't run {name}");
+        let only_x86 = name.starts_with("x86_") || NOT_ON_ARM64.contains(name);
+        assert_eq!(asks(arm64), !only_x86, "does tests/arm64.rs run {name}?");
+    }
+}
+
 /// Every count is right, and nobody left a word.
 #[test]
 fn a_fatal_halt_alone_fails_a_test() {

@@ -14,7 +14,7 @@ pub struct Planted {
     pub tests: &'static [Witness],
     /// The only kind of CPU where it shows, as in [`std::env::consts::ARCH`]. x86-64 makes up for many a
     /// missing barrier, and a CPU layer runs only on its own. `"miri"` is for what no CPU shows every time, and
-    /// `"aarch64-linux"` for what a Mac can't run.
+    /// `"aarch64-linux"` for what our own arm64 CPU shows, and a Mac can't run or doesn't show every time.
     ///
     /// [`std::env::consts::ARCH`]: https://doc.rust-lang.org/std/env/consts/constant.ARCH.html
     pub only_on: Option<&'static str>,
