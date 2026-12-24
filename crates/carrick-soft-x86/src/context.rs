@@ -1982,6 +1982,10 @@ fn step_x87(
     // The destination is looked up first, because the instruction pops only if it can store.
     let mut destination = None;
     if memory && store {
+        if wrong!(PopsBeforeItFaults) {
+            // As after `FNINIT`: no register holds anything.
+            ctx.fxsave.0[4] = 0;
+        }
         let span = operand(ctx, ea, len, SoftAccessKind::Write, ip, true)?;
         destination = Some(span.leave());
     } else if memory {
