@@ -365,13 +365,17 @@ carrick_wire::mistakes! {
     /// Two programs bring the same page of shared memory, and the second one doesn't look again.
     TheSecondBringsItsOwn => ["carrick-ladder rows::two_bring_one_page_at_once" says "each sees what both wrote"];
     /// A fork makes shared memory read-only for a while, and the parent faults at each page.
-    AForkTakesWriteAway => ["carrick-ladder rows::a_fork_leaves_shared_memory_open" says "a fork"];
+    AForkTakesWriteAway => ["carrick-ladder rows::a_fork_leaves_shared_memory_open" says "a fork",
+        "carrick-ladder rows::a_writer_of_shared_memory_goes_on" says "a fault afterwards"];
+    /// Another process maps shared memory, and nobody counts that it has the page too.
+    ASecondHolderIsntCounted => ["carrick-ladder rows::a_writer_of_shared_memory_goes_on" says "a frame came back that wasn't out"];
     /// The last mapping of shared memory goes, and its pages stay behind.
     AnObjectKeepsItsPages => ["carrick-ladder rows::the_last_one_frees_it" says "shared memory stayed behind"];
     /// Two pieces of shared memory side by side become one mapping, and the second one shows the first one's object.
     AllNewMemoryIsOne => ["carrick-ladder rows::what_is_left_shows_the_same_pages" says "two objects side by side"];
     /// Behind a mapping there are more pages of its file, because a page near its end was read.
-    NeighboursGoTooFar => ["carrick-ladder objects::neighbours_stop_at_the_mapping" says "what came with page 5"];
+    NeighboursGoTooFar => ["carrick-ladder objects::neighbours_stop_at_the_mapping" says "what came with page 5",
+        "carrick-ladder objects::neighbours_are_what_is_mapped_by_then" says "what came beside an unmap"];
     /// A program reads a page of a file, and the one beside it, which it has written to, is the file's again.
     NeighboursCoverAnOwnPage => ["carrick-ladder objects::neighbours_stop_at_a_page_of_its_own" says "a page of its own"];
     /// A page comes with its neighbour, and nobody looks whether all of it is the file's.

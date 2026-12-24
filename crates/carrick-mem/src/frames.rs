@@ -752,7 +752,9 @@ impl<S: Sys> PageSlot<S> {
     /// A page that is everybody's, for one more space. `None` if there is none yet.
     pub(crate) fn for_one_more(&self) -> Option<Counted<S>> {
         let frame = self.frame()?;
-        S::memory().frames.share(frame);
+        if !wrong!(ASecondHolderIsntCounted) {
+            S::memory().frames.share(frame)
+        }
         // SAFETY: it was counted for this one just now.
         Some(unsafe { Counted::from_frame(frame) })
     }

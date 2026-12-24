@@ -689,6 +689,51 @@ fn neighbours_stop_at_a_page_of_its_own() {
     })
 }
 
+/// A thread reads a page of a file, and has found nothing there. Meanwhile another one of the same program unmaps the page beside
+/// it. The neighbours that come are those that are still mapped.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn neighbours_are_what_is_mapped_by_then() {
+    static UNMAP: Meeting = Meeting::new("an unmap comes in the middle of a touch");
+    const GONE: usize = 3;
+    alone("objects::neighbours_are_what_is_mapped_by_then", || {
+        on(2, 32 << 20, 100, |cx| {
+            let files = Files::new(&[('a', text('a', 8 * PAGE))]);
+            Fake::brings(Pages(8));
+            let mut touches = (cx.cpu.0 == 0).then(|| UNMAP.stays(cx.rounds()));
+            let mut unmaps = (cx.cpu.0 == 1).then(|| UNMAP.comes(cx.rounds()));
+            for _ in 0..cx.rounds() {
+                let space = Active::shared(cx);
+                if cx.cpu.0 == 0 {
+                    files.map(cx, &space, ('a', 0), pages(0, 6), READ)
+                }
+                cx.meet();
+                if let Some(unmap) = &mut touches {
+                    // Its block and its page tables, and it holds nothing while it takes them.
+                    let has_a_frame = Place::Counts(Count::FrameOut);
+                    let was = OneEach::during(has_a_frame, &mut || unmap.stay(), || {
+                        read(cx, &space, va(place(GONE - 1)))
+                    });
+                    assert_eq!(was.expect("it may be read").0, text_at('a', GONE - 1))
+                } else if let Some(touch) = &mut unmaps {
+                    touch.wait();
+                    unmap(cx, &space, pages(GONE as u64, 1)).expect("nobody kills it");
+                    touch.come()
+                }
+                cx.meet();
+                // The others are the first part's, which ends there.
+                let want: [_; 8] = array::from_fn(|n| (n < GONE).then(|| text_at('a', n)));
+                assert_eq!(there(), want, "what came beside an unmap");
+                cx.meet();
+                drop(space);
+                cx.drain();
+                cx.meet();
+                cx.round_done()
+            }
+        })
+    })
+}
+
 /// The CPU runs what is in the image, also after the program was forked, and when the page could only be read before.
 #[test]
 #[cfg_attr(miri, ignore = "Miri can't map a file")]

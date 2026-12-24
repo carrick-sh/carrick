@@ -173,6 +173,7 @@ mod rows {
         the_last_one_frees_it: 20;
         what_is_left_shows_the_same_pages: 20;
         two_bring_one_page_at_once: 100;
+        a_writer_of_shared_memory_goes_on: 99;
     }
     #[test]
     fn an_old_page_goes_after_the_flush() {

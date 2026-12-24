@@ -2,7 +2,7 @@
 use crate::{
     cx::Cx,
     memory_tests::out,
-    shared_tests::{Cost, alone, cost, fork, read, write},
+    shared_tests::{Cost, alone, cost, dares, fork, read, write},
     space_tests::{
         ALL, Active, READ, Space, WRITE, first_in, from_the_first, map, map_at, protect, put,
         range, unmap, va,
@@ -23,6 +23,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "the_last_one_frees_it" => alone(cx, the_last_one_frees_it),
         "what_is_left_shows_the_same_pages" => alone(cx, what_is_left_shows_the_same_pages),
         "two_bring_one_page_at_once" => two_bring_one_page_at_once(cx),
+        "a_writer_of_shared_memory_goes_on" => a_writer_of_shared_memory_goes_on(cx),
         _ => return false,
     }
     true
@@ -34,7 +35,7 @@ fn place(page: usize) -> UserVa {
     va(HERE + (page * PAGE) as u64)
 }
 /// The byte behind it.
-fn beside(at: UserVa) -> UserVa {
+fn next_to(at: UserVa) -> UserVa {
     va(at.get() + 1)
 }
 /// New shared memory.
@@ -58,7 +59,7 @@ fn show(cx: &mut Cx, space: &Space, to: VaRange, rights: Rights, object: Ref<Mem
 /// The first two bytes of a page, as a program in `space` finds them.
 fn two(cx: &mut Cx, space: &Ref<Space>, page: usize) -> [u8; 2] {
     Active::with(cx, space, |cx, space| {
-        [place(page), beside(place(page))].map(|at| read(cx, space, at).expect("it may be read").0)
+        [place(page), next_to(place(page))].map(|at| read(cx, space, at).expect("it may be read").0)
     })
 }
 
@@ -88,7 +89,7 @@ fn both_find_the_same_new_page(cx: &mut Cx) {
                     }
                     fork(cx, space)
                 });
-                let mut both = [(&parent, 2, place(NEW)), (&child, 3, beside(place(NEW)))];
+                let mut both = [(&parent, 2, place(NEW)), (&child, 3, next_to(place(NEW)))];
                 if child_first {
                     both.reverse()
                 }
@@ -248,7 +249,7 @@ fn what_is_left_shows_the_same_pages(cx: &mut Cx) {
     // The last page is new for both.
     Active::with(cx, &child, |cx, space| {
         for page in 0..PAGES {
-            let at = beside(place(page));
+            let at = next_to(place(page));
             write(cx, space, at, page as u8 + 11).expect("it may be written");
         }
     });
@@ -326,7 +327,7 @@ fn two_bring_one_page_at_once(cx: &mut Cx) {
         } else if let Some(both) = &mut comes {
             both.wait();
             Active::with(cx, &child, |cx, space| {
-                write(cx, space, beside(place(NEW)), 3).expect("it may be written")
+                write(cx, space, next_to(place(NEW)), 3).expect("it may be written")
             });
             both.come()
         }
@@ -340,6 +341,95 @@ fn two_bring_one_page_at_once(cx: &mut Cx) {
         cx.meet();
         drop((space, child));
         cx.drain();
+        cx.meet();
+        cx.round_done()
+    }
+}
+/// Somebody writes to shared memory just when somebody else is about to flush: for a fork, or to unmap it. All who have the page
+/// see that write, also the child that is only being made. The writer goes on without a fault, whether it's a thread of the one
+/// that forks or another process. Only the last one takes the page along.
+fn a_writer_of_shared_memory_goes_on(cx: &mut Cx) {
+    static FLUSH: Meeting =
+        Meeting::new("a CPU writes to shared memory while another is about to flush");
+    #[derive(Clone, Copy, Debug)]
+    enum Beside {
+        AForkOfItsOwn,
+        AForkOfAnother,
+        AnUnmapOfAnother,
+    }
+    const PRIVATE: usize = 1;
+    let mut stays = (cx.cpu.0 == 0).then(|| FLUSH.stays(cx.rounds()));
+    let mut comes = (cx.cpu.0 == 1).then(|| FLUSH.comes(cx.rounds()));
+    let at = place(0);
+    for round in 0..cx.rounds() as usize {
+        let beside = [
+            Beside::AForkOfItsOwn,
+            Beside::AForkOfAnother,
+            Beside::AnUnmapOfAnother,
+        ][round % 3];
+        let parent = Active::shared(cx).leave();
+        let made = (cx.cpu.0 == 0).then(|| {
+            Active::with(cx, &parent, |cx, space| {
+                share(cx, space, range(at, 1), WRITE);
+                map(cx, space, Some(place(PRIVATE)), 1, WRITE).expect("room");
+                write(cx, space, at, 1).expect("it may be written");
+                let other = fork(cx, space);
+                // So there is something to flush for the next fork.
+                write(cx, space, place(PRIVATE), 1).expect("it may be written");
+                other
+            })
+        });
+        let other = from_the_first(cx, made);
+        if let Some(flush) = &mut comes {
+            let writer = match beside {
+                Beside::AForkOfItsOwn => &parent,
+                Beside::AForkOfAnother | Beside::AnUnmapOfAnother => &other,
+            };
+            Active::with(cx, writer, |cx, space| {
+                // So it remembers that it may.
+                write(cx, space, at, 2).expect("it may be written");
+                cx.meet();
+                flush.wait();
+                assert!(dares(at, 3), "a fault meanwhile: {beside:?}");
+                flush.come();
+                cx.meet();
+                assert!(dares(next_to(at), 4), "a fault afterwards: {beside:?}");
+                cx.meet()
+            })
+        } else {
+            cx.meet();
+            let mut child = None;
+            if let Some(flush) = &mut stays {
+                Active::with(cx, &parent, |cx, space| {
+                    let flushes = Place::Counts(Count::Flush);
+                    OneEach::during(flushes, &mut || flush.stay(), || match beside {
+                        Beside::AForkOfItsOwn | Beside::AForkOfAnother => {
+                            child = Some(fork(cx, space))
+                        }
+                        Beside::AnUnmapOfAnother => {
+                            unmap(cx, space, range(at, 1)).expect("nobody kills it")
+                        }
+                    })
+                })
+            }
+            cx.meet();
+            // The writer's last write comes after this.
+            cx.meet();
+            if let Some(child) = child {
+                assert_eq!(two(cx, &child, 0), [3, 4], "the new child: {beside:?}")
+            }
+        }
+        cx.meet();
+        assert_eq!(two(cx, &other, 0), [3, 4], "the other process: {beside:?}");
+        if !matches!(beside, Beside::AnUnmapOfAnother) {
+            assert_eq!(two(cx, &parent, 0), [3, 4], "the parent: {beside:?}")
+        }
+        cx.meet();
+        drop((parent, other));
+        cx.drain();
+        cx.meet();
+        let left = out(Count::FrameOut, Count::FrameBack);
+        assert_eq!(left, 0, "a page of shared memory stayed behind");
         cx.meet();
         cx.round_done()
     }

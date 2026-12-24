@@ -138,3 +138,7 @@ fn what_is_left_shows_the_same_pages() {
 fn two_bring_one_page_at_once() {
     passes("two_bring_one_page_at_once", 5_000);
 }
+#[test]
+fn a_writer_of_shared_memory_goes_on() {
+    passes("a_writer_of_shared_memory_goes_on", 6_000);
+}
