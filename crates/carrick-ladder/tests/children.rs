@@ -352,28 +352,32 @@ fn places(machine: &Machine, program: &str) -> Vec<Place> {
         })
         .collect()
 }
-/// These have to meet, and so often. Only the first process waits, so two waits never can.
-const HAVE_TO_MEET: [[&str; 2]; 12] = [
-    ["exec", "exec"],
-    ["exec", "exit"],
-    ["exec", "fork"],
-    ["exec", "kill"],
-    ["exec", "wait"],
-    ["exit", "kill"],
-    ["fork", "kill"],
-    ["exit", "exit"],
-    ["exit", "fork"],
-    ["exit", "wait"],
-    ["fork", "fork"],
-    ["fork", "wait"],
+/// These have to meet, and so often. Only the first process waits, so two waits never can. It's also the only one that kills, and it
+/// does so 800 times in a storm and not thousands of times. So those two have to meet an end or a fork less often.
+const HAVE_TO_MEET: [([&str; 2], u64); 12] = [
+    (["exec", "exec"], 1_000),
+    (["exec", "exit"], 1_000),
+    (["exec", "fork"], 1_000),
+    (["exec", "kill"], 1_000),
+    (["exec", "wait"], 1_000),
+    (["exit", "exit"], 1_000),
+    (["exit", "fork"], 1_000),
+    (["exit", "kill"], 300),
+    (["exit", "wait"], 1_000),
+    (["fork", "fork"], 1_000),
+    (["fork", "kill"], 300),
+    (["fork", "wait"], 1_000),
 ];
-const SO_OFTEN: u64 = 1_000;
-/// Far more storms than that takes.
-const MOST_STORMS: u32 = 200;
-/// 2,000 children, and half of them leave one of their own to process 1. Each says something, and every end is heard, as on Linux.
+/// Far more rounds than that takes.
+const MOST_ROUNDS: u32 = 100;
+/// 2,000 children, and each comes to its end in one of five ways: `programs/storm.rs` has them. Each says something, and every end is
+/// heard, as on Linux.
 ///
 /// A storm that is too small for two CPUs to do anything at the same moment shows nothing. So this counts the calls of which one
 /// had what the other one wanted at that moment, and begins again until each of these pairs has met so often.
+///
+/// Each second storm has only children that end by themselves. In the whole one so many become other programs that the rest seldom
+/// meet each other.
 #[test]
 fn storm() {
     let cpus = thread::available_parallelism().expect("the host says so");
@@ -382,30 +386,37 @@ fn storm() {
         "this host has one CPU for us, and on that no two calls can meet"
     );
     alone(|| {
-        let case = case("storm");
+        let storms = ["storm", "storm-exit-orphan"].map(case);
         let begin = |cpus| {
             let machine = machine(cpus, 128 << 20);
             let places = places(&machine, "storm");
             (machine, places)
         };
         let (single, its) = begin(1);
-        does_as_on_linux(&single, case, &its, || ());
+        for case in storms {
+            does_as_on_linux(&single, case, &its, || ())
+        }
         has_all_its_calls(&stop(single));
         let (machine, places) = begin(4);
         let mut met = Met::default();
-        let short = |met: &Met| HAVE_TO_MEET.iter().any(|pair| met.times(*pair) < SO_OFTEN);
-        for storm in 1.. {
-            let mut meetings = Meetings::from_now_on(&machine);
-            does_as_on_linux(&machine, case, &places, || meetings.look(&machine));
-            met.add(meetings.met(&places));
-            let lost = meetings.lost();
-            eprintln!("after {storm} storms: {met:?}. {lost} notes of the last one are lost");
+        let short = |met: &Met| {
+            let mut all = HAVE_TO_MEET.iter();
+            all.any(|(pair, so_often)| met.times(*pair) < *so_often)
+        };
+        for round in 1.. {
+            for case in storms {
+                let mut meetings = Meetings::from_now_on(&machine);
+                does_as_on_linux(&machine, case, &places, || meetings.look(&machine));
+                met.add(meetings.met(&places));
+                let (name, lost) = (case.name, meetings.lost());
+                eprintln!("round {round}, after {name}: {met:?}. {lost} notes of it are lost")
+            }
             if !short(&met) {
                 break;
             }
             assert!(
-                storm < MOST_STORMS,
-                "too few have met after {storm} storms: {met:?}"
+                round < MOST_ROUNDS,
+                "too few have met after {round} rounds: {met:?}"
             )
         }
         assert_eq!(met.times(["wait", "wait"]), 0, "only one process waits");

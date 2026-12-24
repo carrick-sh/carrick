@@ -535,6 +535,12 @@ const SLICE_2: &[Case] = &[
         brings: &["storm"],
         ..Case::plain("storm")
     },
+    // Only children that end by themselves.
+    Case {
+        name: "storm-exit-orphan",
+        args: &["exit", "orphan"],
+        ..Case::plain("storm")
+    },
     // The next two are for timing: more than a second each in Docker.
     Case::plain("forks"),
     Case::plain("pingpong"),
@@ -715,6 +721,11 @@ const OTHERWISE_IN_A_CHILD: &[Case] = &[
     },
     Case {
         name: "storm-in-a-child",
+        ..Case::plain("storm").as_a(Form::Child)
+    },
+    Case {
+        name: "storm-exit-orphan-in-a-child",
+        args: &["exit", "orphan"],
         ..Case::plain("storm").as_a(Form::Child)
     },
     Case {
