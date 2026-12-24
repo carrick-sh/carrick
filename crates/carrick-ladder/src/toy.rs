@@ -368,7 +368,8 @@ impl<S: Sys> ToyThread<S> {
     }
     /// Nothing interrupts a thread between its two steps here. So if one is refused while another has done only the
     /// first, that one is on another CPU, and is the next to hand the token on. A gate that looks and queues in two
-    /// holds of its lock would let it in between them.
+    /// holds of its lock would let it in between them. So that this isn't left to chance, we keep the lock until it
+    /// stands in line there.
     fn meet(&self, cx: &mut Cx<'_, S>) -> Result<u64, Early> {
         let Toy { token, coming, .. } = self.toy;
         coming.fetch_add(1, Relaxed);
