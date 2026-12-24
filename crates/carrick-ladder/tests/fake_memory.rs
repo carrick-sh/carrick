@@ -15,7 +15,8 @@ use carrick_guest_linux::begin_heap;
 use carrick_ladder::{
     alone::{alone, stops},
     fake_cpu::{
-        Fake, FakeCpu, Refuse, Setup, Step, at_a_roots_end, at_look, frame_at, page_among_tables,
+        Fake, FakeCpu, Refuse, Setup, Step, at_a_roots_end, at_look, frame_at, looks_so_far,
+        page_among_tables,
     },
     one_each::{OneEach, OwnSeat, Place, own_errands},
 };
@@ -164,6 +165,7 @@ mod rows {
         a_fork_in_the_middle_of_a_touch: 100;
         a_touch_waits_for_a_fork: 100;
         a_touch_comes_between_two_pieces: 30;
+        a_child_sees_one_moment: 50;
         a_fork_finds_each_open_page: 20;
         what_goes_in_one_stays_in_the_other: 1;
         two_that_leave_one_list_at_once: 200;
@@ -1068,7 +1070,7 @@ fn a_fork_without_memory_leaves_the_parent() {
                 unmap(cx, &space, pages(4, 1)).expect("room");
                 now(cx);
                 let flushes = Fake::counts()[Count::Flush as usize];
-                let (new, no) = refuse.during(|| space.duplicate(&mut cx.at, &cx.me));
+                let (new, no) = refuse.during(|| space.duplicate(&mut cx.at, &cx.me, |_| ()));
                 if no {
                     assert!(matches!(new, Err(NoFork::NoMemory)));
                     for page in [0, 1, 2, 3, 5, 6, 7, 8, 9] {
@@ -1107,7 +1109,7 @@ fn a_new_page_after_a_fork_without_memory() {
                     map(cx, &space, Some(old), 3 * 512, WRITE).expect("room");
                     shared_tests::write(cx, &space, old, 1).expect("it may be written");
                     now(cx);
-                    let (child, no) = refuse.during(|| space.duplicate(&mut cx.at, &cx.me));
+                    let (child, no) = refuse.during(|| space.duplicate(&mut cx.at, &cx.me, |_| ()));
                     if !no {
                         assert!(child.is_ok());
                         return false;
@@ -1379,7 +1381,7 @@ fn a_kill_ends_a_fork_within_a_turn() {
                     cx,
                     at,
                     move || then.set(pieces()),
-                    |cx| space.duplicate(&mut cx.at, &cx.me),
+                    |cx| space.duplicate(&mut cx.at, &cx.me, |_| ()),
                 );
                 // In its last turn it's as good as done.
                 let killed = matches!(new, Err(NoFork::Killed(_)));
@@ -1523,6 +1525,74 @@ fn a_fork_goes_down_once_for_a_turn() {
                 more <= most,
                 "{more} looks at frames for 2 MiB more, and not {most}"
             )
+        })
+    })
+}
+/// A fork of very many mappings or pages lets go of the space's list after each 64 steps, so whoever waits for that, or for the CPU,
+/// waits no longer than that. All of it has one flush, however long it is, and a small one is one piece.
+#[test]
+fn a_long_fork_goes_in_pieces() {
+    /// A block's last turn may go beyond a piece, by one block's turns. For each turn a test build looks as often as the change.
+    const MOST: u32 = (64 + 8) * 5;
+    alone("a_long_fork_goes_in_pieces", || {
+        once(64 << 20, |cx| {
+            // How many mappings, how many 2 MiB with a page, whether somebody has written since the last fork, and how many pieces
+            // that is: a step for each mapping and list and the end of a stage, and nine for each block that is written again.
+            // A test build looks at every block once more, which is nine again.
+            for (mappings, blocks, again) in [
+                (1, 1, false),
+                (1, 2, true),
+                (1000, 0, false),
+                (1, 20, true),
+                (1, 20, false),
+                (300, 12, true),
+            ] {
+                let space = Active::own(cx);
+                for n in 0..mappings {
+                    let at = va((1 << 40) + n * 2 * PAGE as u64);
+                    reserve(cx, &space, Some(at), 1).expect("room");
+                }
+                let first = |block: u64| va((1 << 30) + (block << 21));
+                for block in 0..blocks {
+                    map(cx, &space, Some(first(block)), 1, WRITE).expect("room");
+                    shared_tests::write(cx, &space, first(block), 1).expect("it may be written");
+                }
+                let mut steps = 2 * blocks + mappings + 3;
+                if !again {
+                    drop(shared_tests::fork(cx, &space));
+                    steps += blocks
+                } else {
+                    steps += 9 * blocks
+                }
+                if cfg!(debug_assertions) {
+                    steps += 9 * blocks + 1
+                }
+                let flushes = Fake::counts()[Count::Flush as usize];
+                let looks = Rc::new(RefCell::new(vec![]));
+                let mut before = looks_so_far();
+                let mut piece = || {
+                    let now = looks_so_far();
+                    looks.borrow_mut().push(now - before);
+                    before = now
+                };
+                let child = shared_tests::fork_beside(cx, &space, &mut piece);
+                piece();
+                let flushes = Fake::counts()[Count::Flush as usize] - flushes;
+                drop((child, space));
+                cx.drain();
+                let looks = looks.take();
+                let what = format!("{mappings} mappings, {blocks} blocks, {again}: {looks:?}");
+                println!("{what}");
+                let most = looks.iter().max().expect("a piece");
+                assert!(*most <= MOST, "a long piece of a fork: {what}");
+                assert_eq!(flushes, u64::from(again), "flushes for {what}");
+                let least = steps.div_ceil(64 + 8) as usize;
+                let pieces = least..=steps.div_ceil(64) as usize;
+                assert!(
+                    pieces.contains(&looks.len()),
+                    "{pieces:?} pieces for {what}"
+                )
+            }
         })
     })
 }
@@ -2717,7 +2787,7 @@ fn a_parent_comes_in_while_its_child_finds_no_memory() {
                     assert_eq!(done, [true; 2], "a change of all rights cuts nothing");
                     of_write(shared_tests::write(cx, space, first(n), byte))
                 }
-                Forks => match space.duplicate(&mut cx.at, &cx.me) {
+                Forks => match space.duplicate(&mut cx.at, &cx.me, |_| ()) {
                     Ok(_) => true,
                     Err(NoFork::NoMemory) => false,
                     Err(NoFork::Killed(_)) => panic!("nobody kills anybody here"),

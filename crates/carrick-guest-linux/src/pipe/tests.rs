@@ -7,7 +7,7 @@ extern crate std;
 use super::*;
 use crate::{
     Arg,
-    descriptors::{Files, Numbers, OpenFile, What},
+    descriptors::{Copying, Files, Numbers, OpenFile, What},
 };
 use carrick_ladder::{
     alone::alone,
@@ -1122,7 +1122,8 @@ fn the_last_writer_ends_in_a_child() {
                     let fd = parent.open(program.at, file, numbers, CloseOnExec(false));
                     fd.unwrap()
                 });
-                let child = parent.copy_for_a_child(program.at).unwrap();
+                let mut copying = Copying::new(&parent, program.at).unwrap();
+                let child = copying.goes_on(program.at).unwrap().expect("a small table");
                 *childs.lock().unwrap() = Some((child, writing));
                 parent.close(program.at, writing).unwrap();
                 program.drain();

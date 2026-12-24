@@ -6,8 +6,8 @@ use crate::{
 use carrick_arch::{Arch, Trap, UserRegs, UserVa};
 use carrick_mem::{AccessError, NoMemory, Pooled, Ref, Space, Sys, UserRange};
 use carrick_sync::{
-    Alert, Alerts, At, AtomPtr, Current, Drain, Keep, Killed, Law, Level, Locked, MembersL,
-    ObjectL, Top, Word,
+    Alert, Alerts, At, AtomPtr, ChangeL, Current, Drain, Keep, Killed, Law, Level, Locked,
+    MembersL, ObjectL, Top, Word,
 };
 use carrick_wire::{Count, Doing, End, Errand, Event, Out, Racy, check, must, wrong};
 use core::{
@@ -240,6 +240,21 @@ pub struct Cx<'a, S: Sys> {
     program: &'a Program<S>,
     regs: &'a mut <S::A as Arch>::Regs,
 }
+impl<S: Sys> Kernel<S> {
+    /// The running thread is in the middle of something long: a drain point, and then others have a turn.
+    ///
+    /// A fork may do that although it has its space's `change`. Only other threads of its own program can wait for that, and
+    /// no program has two yet. Once it has, one of them may wait there in the middle of a pipe's turn, and then another program
+    /// waits for that one. So with threads (slice 4) come time slices too, or a program that computes would hold up all three.
+    pub(crate) fn pauses(&self, at: &mut At<'_, ChangeL>) {
+        if !wrong!(LongLoopKeepsErrands) {
+            drain_here::<S>(&mut at.lend())
+        }
+        if !wrong!(LongLoopKeepsItsCpu) {
+            (self.sched.give_way)(at)
+        }
+    }
+}
 impl<'a, S: Sys> Cx<'a, S> {
     pub fn kernel(&self) -> &'static Kernel<S> {
         self.thread.kernel
@@ -279,17 +294,12 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// that takes such a turn gets the token and the thread, and no `Cx`, or takes the turn with `cx.at`, which is lent
     /// out until the turn is given back. A stream's and a pipe's do.
     pub fn give_way(&mut self) {
-        (self.kernel().sched.give_way)(&mut self.at)
+        (self.kernel().sched.give_way)(&mut self.at.lend())
     }
     /// For long loops. A drain point, then [`give_way`](Cx::give_way), and then a look for a kill. So it's
     /// also not for anybody who has a turn that others wait for.
     pub fn breathe(&mut self) -> Result<(), Killed> {
-        if !wrong!(LongLoopKeepsErrands) {
-            drain_here::<S>(&mut self.at.lend())
-        }
-        if !wrong!(LongLoopKeepsItsCpu) {
-            self.give_way()
-        }
+        self.kernel().pauses(&mut self.at.lend());
         if wrong!(LongLoopIsDeaf) {
             return Ok(());
         }
@@ -386,7 +396,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             if !ThisCpu::<S>::mine().came.take() {
                 return true;
             }
-            (self.kernel().sched.give_way)(&mut self.at)
+            self.give_way()
         }
     }
     fn see_to(&mut self, trap: Trap) {

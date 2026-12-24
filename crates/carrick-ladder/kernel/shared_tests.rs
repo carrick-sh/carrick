@@ -54,6 +54,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_fork_in_the_middle_of_a_touch" => a_fork_in_the_middle_of_a_touch(cx),
         "a_touch_waits_for_a_fork" => a_touch_waits_for_a_fork(cx),
         "a_touch_comes_between_two_pieces" => a_touch_comes_between_two_pieces(cx),
+        "a_child_sees_one_moment" => a_child_sees_one_moment(cx),
         "a_fork_finds_each_open_page" => a_fork_finds_each_open_page(cx),
         "what_goes_in_one_stays_in_the_other" => alone(cx, what_goes_in_one_stays_in_the_other),
         "two_that_leave_one_list_at_once" => two_that_leave_one_list_at_once(cx),
@@ -85,7 +86,11 @@ fn place(page: usize) -> UserVa {
     va(HERE + (page * PAGE) as u64)
 }
 pub fn fork(cx: &mut Cx, space: &Space) -> Ref<Space> {
-    match space.duplicate(&mut cx.at, &cx.me) {
+    fork_beside(cx, space, || ())
+}
+/// The same, and `in_between` is what happens between any two pieces of it.
+pub fn fork_beside(cx: &mut Cx, space: &Space, mut in_between: impl FnMut()) -> Ref<Space> {
+    match space.duplicate(&mut cx.at, &cx.me, |_| in_between()) {
         Ok(new) => new,
         Err(NoFork::NoMemory) => panic!("there is enough"),
         Err(NoFork::Killed(_)) => panic!("nobody kills anybody here"),
@@ -745,6 +750,91 @@ fn two_forks_of_one_space(cx: &mut Cx) {
         assert_eq!(was, 1, "a child sees what came after the fork");
         assert_eq!(eight(cx, &space)[0], 3, "a write got lost");
         drop(child);
+        cx.drain();
+        cx.meet();
+        cx.round_done()
+    }
+}
+/// A thread forks a program with pages in so many places that it takes several pieces. Between the first two, another thread writes
+/// to the lowest page and to the highest. The fork has come to one of them, and not to the other.
+///
+/// Linux has the child's memory as it was at one moment. So the child never has the second write without the first. Whoever needs
+/// another entry waits until the fork is over, and whoever doesn't goes on.
+///
+/// The kernel's own writes into a space that no CPU has go by the page tables alone, so there it's exact. A program's CPU may still
+/// remember the right that a fork has just taken. Then both writes come before the end of the fork, and the child has both.
+fn a_child_sees_one_moment(cx: &mut Cx) {
+    static MIDDLE: Meeting = Meeting::new("a thread writes twice in the middle of a fork");
+    const LAST: usize = 15 * 512;
+    let mut forks = (cx.cpu.0 == 0).then(|| MIDDLE.stays(cx.rounds()));
+    let mut writes = (cx.cpu.0 == 1).then(|| MIDDLE.comes(cx.rounds()));
+    let space = Active::shared(cx).leave();
+    for round in 0..cx.rounds() {
+        let (up, by_the_kernel) = (round % 2 == 0, round % 4 < 2);
+        let (first, second) = if up { (0, LAST) } else { (LAST, 0) };
+        if forks.is_some() {
+            Active::with(cx, &space, |cx, space| {
+                map(cx, space, Some(place(0)), LAST + 512, WRITE).expect("room");
+                for page in (0..=LAST).step_by(512) {
+                    write(cx, space, place(page), 1).expect("it may be written");
+                }
+            })
+        }
+        cx.meet();
+        if let Some(middle) = &mut forks {
+            let flushes = || OneEach::counts()[Count::Flush as usize];
+            let before = flushes();
+            let mut is_first = true;
+            let child = fork_beside(cx, &space, || {
+                if core::mem::take(&mut is_first) {
+                    middle.stay()
+                }
+            });
+            assert!(!is_first, "a fork of so many pages is one piece");
+            // Before the other one has its page back, which takes one of its own.
+            let flushed = flushes() - before;
+            assert!((1..=2).contains(&flushed), "{flushed} flushes for a fork");
+            let was = Active::with(cx, &child, |cx, space| see(cx, space, [first, second]));
+            assert_ne!(
+                was,
+                [1, 2],
+                "a child sees a write without the one before it"
+            );
+            if by_the_kernel {
+                let want = if up { [1, 1] } else { [2, 1] };
+                assert_eq!(was, want, "what a child sees of two writes")
+            }
+            cx.meet()
+        } else if let Some(middle) = &mut writes {
+            middle.wait();
+            let mut waited = false;
+            let mut come = || {
+                if !core::mem::replace(&mut waited, true) {
+                    middle.come()
+                }
+            };
+            for page in [first, second] {
+                let at = place(page);
+                OneEach::during(Place::FallsAsleep, &mut come, || {
+                    if by_the_kernel {
+                        put(cx, &space, at.get(), &mut [2]).expect("it may be written")
+                    } else {
+                        Active::with(cx, &space, |cx, space| {
+                            write(cx, space, at, 2).expect("it may be written");
+                        })
+                    }
+                })
+            }
+            if !waited {
+                middle.come()
+            }
+            cx.meet()
+        } else {
+            cx.meet()
+        }
+        cx.meet();
+        let was = Active::with(cx, &space, |cx, space| see(cx, space, [first, second]));
+        assert_eq!(was, [2, 2], "a write got lost");
         cx.drain();
         cx.meet();
         cx.round_done()

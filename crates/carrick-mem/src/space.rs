@@ -26,6 +26,9 @@ pub struct Space<S: Sys> {
 struct Layout<S: Sys> {
     mappings: Map<UserVa, Mapping, S, Gaps>,
     front: Front<S>,
+    /// A fork has begun and isn't over, though it lets go of the list now and then. Until then its child gets all that a CPU can
+    /// still write, and nothing here may change. So whoever needs a change waits: see [`with_page`](Space::with_page).
+    is_forking: bool,
 }
 /// Two addresses that a personality keeps with what is mapped, such as where a program's heap begins and ends. They mean
 /// nothing here. A copy of the space has the same.
@@ -175,6 +178,36 @@ impl Turns {
     }
 }
 
+/// So many steps of a fork go in one hold of the list, which takes less than 100 µs.
+const IN_ONE_PIECE: usize = 64;
+/// What a fork does next. It goes over all of the space once in each stage, and each is there for the first of its kind that is
+/// not below this place.
+///
+/// All that needs memory comes before the first entry changes.
+#[derive(Clone, Copy)]
+enum Next {
+    /// The child gets this mapping. `None` is behind the last address.
+    Mapping(Option<UserVa>),
+    /// It gets the list of this block, too.
+    List(BlockNr),
+    /// No entry of this block allows a write any more.
+    Rights(BlockNr),
+    /// A test build looks at each entry once more.
+    Look(BlockNr),
+}
+impl Next {
+    const FIRST: Next = Next::Mapping(UserVa::new(0));
+    /// Where the stage behind this one begins.
+    fn stage_behind(self) -> Option<Next> {
+        let first = BlockNr(0);
+        match self {
+            Next::Mapping(_) => Some(Next::List(first)),
+            Next::List(_) => Some(Next::Rights(first)),
+            Next::Rights(_) => cfg!(debug_assertions).then_some(Next::Look(first)),
+            Next::Look(_) => None,
+        }
+    }
+}
 /// A fork asks this before each of its turns, so a kill never waits for all of a big one.
 fn goes_on<S: Sys>(me: &Current<'_, S>) -> Result<(), Killed> {
     if wrong!(AForkIsDeaf) {
@@ -188,6 +221,7 @@ impl<S: Sys> Layout<S> {
         Layout {
             mappings: Map::new(),
             front: Front::new(),
+            is_forking: false,
         }
     }
     /// All of them, from the lowest on, and where each starts.
@@ -198,32 +232,6 @@ impl<S: Sys> Layout<S> {
             next = UserVa::new(end_of(*at, mapping.pages));
             Some((*at, mapping))
         })
-    }
-    /// The same mappings for another space, and the same lists of pages. Nobody may write to any of those pages from now on, so
-    /// every CPU has to know that before the other space is used.
-    fn like_this(
-        &self,
-        at: &mut At<'_, LayoutL>,
-        me: &Current<'_, S>,
-    ) -> Result<Layout<S>, NoFork> {
-        let mut new = Layout::new();
-        for (start, mapping) in self.each() {
-            goes_on(me)?;
-            new.mappings.insert(Vacant::new(at)?, start, *mapping);
-        }
-        if wrong!(ChildGetsEmptyPages) {
-            return Ok(new);
-        }
-        let mut next = BlockNr(0);
-        while let Some((nr, block)) = self.front.blocks.starting_at(&next) {
-            goes_on(me)?;
-            new.front.add(*nr, Vacant::new(at)?, block.list.share());
-            next = nr.next();
-            if wrong!(AChildMissesABlock) {
-                next = next.next()
-            }
-        }
-        Ok(new)
     }
     /// The mapping that has this page, and where it starts.
     fn at(&self, va: UserVa) -> Option<(UserVa, &Mapping)> {
@@ -1174,88 +1182,161 @@ impl<S: Sys> Space<S> {
     /// through an old entry, and only then does the new space count them. Memory can't run out after the first entry
     /// has changed, so without memory this space stays as it was. A kill can come at any time, and is noticed within
     /// `AT_ONCE` pages. Then some pages have lost the right to write, and get it back at the next write.
+    ///
+    /// Many mappings or pages take several [pieces](Space::copies_on). In between it lets go of the list, and calls
+    /// `gives_way`. The child still sees what was there at one moment, as on Linux: whoever writes meanwhile either still may,
+    /// and then the child sees that too, or waits until the fork is over. So it never sees a write without those that came before.
     pub fn duplicate(
         &self,
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
+        gives_way: impl FnMut(&mut At<'_, ChangeL>),
     ) -> Result<Ref<Space<S>>, NoFork> {
         if wrong!(ForksGoTogether) {
-            return self.copy(at, me, None);
+            return self.copy(&mut at.lend(), me, None, gives_way);
         }
-        self.change(at, me, |ours, at| self.copy(at, me, *ours.notes))
+        self.change(at, me, |ours, at| self.copy(at, me, *ours.notes, gives_way))
     }
-    fn copy<H: MaySleep>(
+    fn copy(
         &self,
-        at: &mut At<'_, H>,
+        at: &mut At<'_, ChangeL>,
         me: &Current<'_, S>,
         notes: Notes,
+        gives_way: impl FnMut(&mut At<'_, ChangeL>),
     ) -> Result<Ref<Space<S>>, NoFork> {
         let notes = notes.filter(|_| !wrong!(ACopyHasNoNotes));
         let new = Space::with_notes(at, notes)?;
-        #[cfg(carrick_planted)]
-        if wrong!(AForkFlushesAlone) || wrong!(ForksGoTogether) {
-            let theirs = self.share_in_two_holds(at, me)?;
-            new.layout.write(at, me, |layout, _| *layout = theirs);
-            return Ok(new);
-        }
-        // Alone, until every CPU has flushed. A second fork would find nothing to flush, and share pages that a CPU may
-        // still write to. And whoever touched a new page in between would bring a block that the child hasn't got.
-        let theirs = self
-            .layout
-            .write(at, me, |layout, at| self.share_all(at, me, layout))?;
+        let theirs = self.share_all(at, me, gives_way)?;
         // Nobody else has it yet.
         new.layout.write(at, me, |layout, _| *layout = theirs);
         Ok(new)
     }
-    /// As [`share_all`](Space::share_all), but the list is let go while the CPUs flush.
-    #[cfg(carrick_planted)]
-    fn share_in_two_holds<H: MaySleep>(
-        &self,
-        at: &mut At<'_, H>,
-        me: &Current<'_, S>,
-    ) -> Result<Layout<S>, NoFork> {
-        let mut old = Shootdown::new(self);
-        let theirs = self.layout.write(at, me, |layout, at| {
-            let theirs = layout.like_this(at, me)?;
-            self.freeze(at, me, &mut layout.front, &mut old)?;
-            Ok::<_, NoFork>(theirs)
-        })?;
-        old.release(at);
-        Ok(theirs)
-    }
     /// The mappings for a new space, which has all our pages too.
     fn share_all(
         &self,
-        at: &mut At<'_, LayoutL>,
+        at: &mut At<'_, ChangeL>,
         me: &Current<'_, S>,
-        layout: &mut Layout<S>,
+        mut gives_way: impl FnMut(&mut At<'_, ChangeL>),
     ) -> Result<Layout<S>, NoFork> {
         let mut old = Shootdown::new(self);
+        let mut theirs = Layout::new();
+        // The list is let go while the CPUs still flush.
+        let flushes_alone = [wrong!(AForkFlushesAlone), wrong!(ForksGoTogether)].contains(&true);
+        #[cfg(carrick_planted)]
         if wrong!(ForkLowersFirst) {
-            let all = self.freeze(at, me, &mut layout.front, &mut old);
-            old.release(at);
-            all?
+            self.lowers_first(at, me, &mut old)?
         }
-        let theirs = layout.like_this(at, me)?;
-        let all = self.freeze(at, me, &mut layout.front, &mut old);
-        if wrong!(ForkDoesntFlush) {
-            old.pretend()
-        } else {
-            old.release(at)
-        }
-        // Only now, because every CPU has to know of the entries that did change.
-        all?;
-        if cfg!(debug_assertions) {
-            let mut next = BlockNr(0);
-            while let Some(nr) = layout.front.block_from(next) {
-                next = nr.next();
-                for turn in nr.turns() {
-                    goes_on(me)?;
-                    self.audit(at, &mut layout.front, turn)
+        let mut next = Some(Next::FIRST);
+        while let Some(now) = next {
+            next = self.layout.write(at, me, |layout, at| {
+                layout.is_forking = true;
+                let next = self.copies_on(at, me, now, layout, &mut theirs, &mut old);
+                if let Ok(Some(_)) = next {
+                    return next;
                 }
+                // It ends here, also after a kill. Not before every CPU knows of the entries that did change. A second fork
+                // would find nothing to flush, and share pages that a CPU may still write to. And whoever touched a new page
+                // would bring a block that the child hasn't got.
+                if wrong!(ForkDoesntFlush) {
+                    old.pretend()
+                } else if !flushes_alone {
+                    old.release(at)
+                }
+                layout.is_forking = next.is_err() && wrong!(AFailedForkIsNeverOver);
+                next
+            })?;
+            if next.is_some() {
+                gives_way(at)
             }
         }
+        if flushes_alone {
+            old.release(at)
+        }
         Ok(theirs)
+    }
+    /// No entry allows a write any more, and nobody has any memory for a child yet.
+    #[cfg(carrick_planted)]
+    fn lowers_first(
+        &self,
+        at: &mut At<'_, ChangeL>,
+        me: &Current<'_, S>,
+        old: &mut Shootdown<'_, S>,
+    ) -> Result<(), Killed> {
+        self.layout.write(at, me, |layout, at| {
+            let mut next = BlockNr(0);
+            while let Some(nr) = layout.front.block_from(next) {
+                self.freeze(at, me, &mut layout.front, nr, old)?;
+                next = nr.next()
+            }
+            old.release(at);
+            Ok(())
+        })
+    }
+    /// One piece of a fork, which goes in one hold of the list. It has [`IN_ONE_PIECE`] steps, and none takes much more than a
+    /// µs: a mapping, a list or a turn of entries. Returns what comes next, if there is anything.
+    ///
+    /// Nobody may write to any page once `old` is released. It has to be, also after a kill.
+    fn copies_on(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        me: &Current<'_, S>,
+        mut next: Next,
+        ours: &mut Layout<S>,
+        theirs: &mut Layout<S>,
+        old: &mut Shootdown<'_, S>,
+    ) -> Result<Option<Next>, NoFork> {
+        let mut steps = 0;
+        while steps < IN_ONE_PIECE || wrong!(AForkIsOnePiece) {
+            goes_on(me)?;
+            steps += 1;
+            let goes_to = match next {
+                Next::Mapping(from) => {
+                    let mapping = from.and_then(|from| ours.mappings.starting_at(&from));
+                    match mapping {
+                        Some((start, mapping)) => {
+                            theirs.mappings.insert(Vacant::new(at)?, *start, *mapping);
+                            let end = end_of(*start, mapping.pages);
+                            Some(Next::Mapping(UserVa::new(end)))
+                        }
+                        None => None,
+                    }
+                }
+                Next::List(from) => match ours.front.blocks.starting_at(&from) {
+                    Some((nr, block)) if !wrong!(ChildGetsEmptyPages) => {
+                        theirs.front.add(*nr, Vacant::new(at)?, block.list.share());
+                        let mut next = nr.next();
+                        if wrong!(AChildMissesABlock) {
+                            next = next.next()
+                        }
+                        Some(Next::List(next))
+                    }
+                    _ => None,
+                },
+                Next::Rights(from) => match ours.front.block_from(from) {
+                    Some(nr) => {
+                        steps += self.freeze(at, me, &mut ours.front, nr, old)?;
+                        Some(Next::Rights(nr.next()))
+                    }
+                    None => None,
+                },
+                Next::Look(from) => match ours.front.block_from(from) {
+                    Some(nr) => {
+                        for turn in nr.turns() {
+                            goes_on(me)?;
+                            steps += 1;
+                            self.audit(at, &mut ours.front, turn)
+                        }
+                        Some(Next::Look(nr.next()))
+                    }
+                    None => None,
+                },
+            };
+            next = match goes_to.or_else(|| next.stage_behind()) {
+                Some(next) => next,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(next))
     }
     /// This space gets a list of its own for the block, and a test build looks at every entry there once more.
     fn own_list(
@@ -1289,41 +1370,40 @@ impl<S: Sys> Space<S> {
             }
         })
     }
-    /// Nobody may write to any page, once `old` is released. It has to be, also after a kill.
+    /// Nobody may write to any page of this block, once `old` is released. Returns how many turns that took.
     ///
-    /// A block that nobody has opened since the last fork is left out: no entry there allows a write, and every CPU has known
+    /// If nobody has opened the block since the last fork, it takes none: no entry there allows a write, and every CPU has known
     /// that since then. It goes over places and not over addresses, because the last block has a place behind the user half.
+    ///
+    /// Bare: a count of turns.
     fn freeze(
         &self,
         at: &mut At<'_, LayoutL>,
         me: &Current<'_, S>,
         front: &mut Front<S>,
+        nr: BlockNr,
         old: &mut Shootdown<'_, S>,
-    ) -> Result<(), Killed> {
-        let mut next = BlockNr(0);
-        while let Some(nr) = front.block_from(next) {
-            next = nr.next();
-            if wrong!(AForkWalksAddresses) {
-                each_page(nr.range()).for_each(drop)
-            }
-            if !front.is_open(nr) {
-                continue;
-            }
-            if wrong!(TheNoteGoesFirst) {
-                front.close(nr)
-            }
-            for turn in nr.turns() {
-                goes_on(me)?;
-                self.change_turn(at, front, turn, To::ReadOnly, old);
-                let has_pages = || front.slots(turn).iter().any(|page| page.frame().is_some());
-                if wrong!(TheNoteGoesWithTheFirstPages) && has_pages() {
-                    break;
-                }
-            }
-            // Only now, with nothing left to look at. If a kill comes before that, the next fork looks again.
+    ) -> Result<usize, Killed> {
+        if wrong!(AForkWalksAddresses) {
+            each_page(nr.range()).for_each(drop)
+        }
+        if !front.is_open(nr) {
+            return Ok(0);
+        }
+        if wrong!(TheNoteGoesFirst) {
             front.close(nr)
         }
-        Ok(())
+        for turn in nr.turns() {
+            goes_on(me)?;
+            self.change_turn(at, front, turn, To::ReadOnly, old);
+            let has_pages = || front.slots(turn).iter().any(|page| page.frame().is_some());
+            if wrong!(TheNoteGoesWithTheFirstPages) && has_pages() {
+                break;
+            }
+        }
+        // Only now, with nothing left to look at. If a kill comes before that, the next fork looks again.
+        front.close(nr);
+        Ok(nr.turns().count())
     }
     /// After a CPU has refused this access: makes it possible, or says why it can't be. `Fault` is the program's
     /// own mistake.
@@ -1345,6 +1425,9 @@ impl<S: Sys> Space<S> {
     ///
     /// No memory is taken meanwhile. If any is missing, the list is let go, and once the memory is there, it all begins
     /// again with a new look. So each round but the first comes after memory that was there.
+    ///
+    /// While somebody [forks](Space::duplicate), a page that has its entry can be used as before, and any other has to wait
+    /// until the fork is over. A kill ends that wait. Then it has the space's `change` itself, so no second fork comes first.
     pub(crate) fn with_page<H: MayWaitForever, R>(
         &self,
         at: &mut At<'_, H>,
@@ -1361,6 +1444,22 @@ impl<S: Sys> Space<S> {
         if wrong!(TheBytesComeTooLate) && !self.is_active() {
             return self.with_page_of_before(at, me, va, access, f);
         }
+        if let Some(done) = self.touch(at, me, va, access, &mut has, &f)? {
+            return Ok(done);
+        }
+        let done = self.change(at, me, |_, at| self.touch(at, me, va, access, &mut has, &f))?;
+        Ok(must(done, "nobody forks a space that somebody else has"))
+    }
+    /// `None` if a fork is under way, and the page needs a change.
+    fn touch<H: MaySleep, R>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        va: UserVa,
+        access: Access,
+        has: &mut Supplies<S>,
+        f: &impl Fn(&Racy<'_>) -> R,
+    ) -> Result<Option<R>, AccessError> {
         loop {
             if wrong!(BreaksBesideAnother) && matches!(access, Access::Write) {
                 // It has its frame before the first look. Otherwise it would have to wait for the list alone to hear that it
@@ -1374,13 +1473,14 @@ impl<S: Sys> Space<S> {
                 has.page = Some(new)
             }
             let done = self.layout.write(at, me, |layout, at| {
-                let frame = self.repair(at, layout, va, access, &mut has)?;
+                let frame = self.repair(at, layout, va, access, has)?;
                 // SAFETY: a page of RAM. The space keeps it as long as the list is held, and all its uses are
                 // atomic, or a program's.
                 Ok(f(&unsafe { Racy::new(S::A::window(frame), PAGE) }))
             });
             match done {
-                Ok(done) => return Ok(done),
+                Ok(done) => return Ok(Some(done)),
+                Err(NotYet::AForkIsOver) => return Ok(None),
                 Err(NotYet::Never(why)) => return Err(why),
                 Err(NotYet::Lacks(needs)) => {
                     let took = has.take(at, needs);
@@ -1407,6 +1507,7 @@ impl<S: Sys> Space<S> {
             });
             match found {
                 Ok(frame) => break frame,
+                Err(NotYet::AForkIsOver) => stop("nobody forks there"),
                 Err(NotYet::Never(why)) => return Err(why),
                 Err(NotYet::Lacks(needs)) => has.take(at, needs)?,
             }
@@ -1442,6 +1543,9 @@ impl<S: Sys> Space<S> {
                 return Err(NO);
             }
             return Ok(layout.front.frame(page));
+        }
+        if layout.is_forking && !wrong!(ATouchGoesOnBesideAFork) {
+            return Err(NotYet::AForkIsOver);
         }
         let mut found = layout.front.find(page);
         if trusts && !matches!(found, Found::NoBlock) {
@@ -1635,6 +1739,8 @@ impl<S: Sys> Supplies<S> {
 enum NotYet {
     /// It can, once this is there.
     Lacks(Needs),
+    /// It can, once that is so.
+    AForkIsOver,
     Never(AccessError),
 }
 
@@ -1680,6 +1786,11 @@ impl From<MapError> for StartError {
 impl From<NoMemory> for AccessError {
     fn from(_: NoMemory) -> Self {
         AccessError::NoMemory
+    }
+}
+impl From<Killed> for AccessError {
+    fn from(why: Killed) -> Self {
+        AccessError::Killed(why)
     }
 }
 impl From<NoMemory> for NoFork {

@@ -59,9 +59,9 @@ impl<S: Sys> LinuxThread<S> {
     /// fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or isn't enough.
     pub(crate) fn copy(
         &self,
-        at: &mut At<'_, Top>,
+        cx: &mut Cx<'_, S>,
         member: &Ref<Member<S>>,
-    ) -> Result<Roles<S>, NoMemory>
+    ) -> Result<Roles<S>, Early>
     where
         <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
     {
@@ -82,10 +82,11 @@ impl<S: Sys> LinuxThread<S> {
             *features
         };
         let files = if wrong!(AChildStartsWithThree) {
-            files::OfProcess::first(at, &linux.files, &[None, None, None])?
+            files::OfProcess::first(&mut cx.at, &linux.files, &[None, None, None])?
         } else {
-            files.copy(at)?
+            files.copy(cx)?
         };
+        let at = &mut cx.at;
         if wrong!(AChildOpensItsOwn) {
             files.opens_its_own_input(at, &linux.files)?
         }
@@ -113,7 +114,7 @@ impl<S: Sys> LinuxThread<S> {
             start,
         };
         let process = Ref::new(at, &linux.processes, process)?;
-        linux.roles(at, process, thread)
+        Ok(linux.roles(at, process, thread)?)
     }
     /// The process becomes another program: execve(2). Nobody else is in it any more. Whoever gives a part something that the
     /// next program must not find says here what becomes of it.

@@ -118,6 +118,10 @@ fn a_touch_comes_between_two_pieces() {
     passes("a_touch_comes_between_two_pieces", 300);
 }
 #[test]
+fn a_child_sees_one_moment() {
+    passes("a_child_sees_one_moment", 1_000);
+}
+#[test]
 fn a_fork_finds_each_open_page() {
     passes("a_fork_finds_each_open_page", 1_000);
 }

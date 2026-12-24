@@ -1124,6 +1124,109 @@ fn a_long_write_breathes() {
         in_this_order_on(linux_with(1), all, begins, &[FIRST]);
     })
 }
+/// What a program has so much of that a fork takes more than one piece.
+#[derive(Clone, Copy, Debug)]
+enum Much {
+    Files,
+    Mappings,
+    /// One in each 2 MiB. A fork goes over all places of such a block.
+    Pages,
+}
+const EACH: [Much; 3] = [Much::Files, Much::Mappings, Much::Pages];
+impl Much {
+    fn comes(self, all: &mut Family) {
+        const AT: u32 = 0x9000_0000;
+        const BLOCK: u32 = 2 << 20;
+        const READ_AND_WRITE: u32 = 3;
+        match self {
+            Much::Files => {
+                all.0.push(Step::Call([DUP, 0, 0]));
+                let last = Fd::new(100).expect("a descriptor");
+                let n = Answer::from(last).register();
+                all.0.push(Step::Until { back: 1, n })
+            }
+            // With a hole between any two, or they would be one.
+            Much::Mappings => {
+                let page = PAGE as u32;
+                (0..66).for_each(|n| {
+                    all.maps([AT + 2 * n * page, page], READ_AND_WRITE, 0, true);
+                    // It would be too long with a look at each answer.
+                    all.0.pop();
+                });
+                let last = u64::from(AT + 2 * 65 * page);
+                all.0.push(Step::Store(last, 1))
+            }
+            Much::Pages => {
+                all.maps([AT, 10 * BLOCK], READ_AND_WRITE, 0, true);
+                let each = (0..10).map(|n| Step::Store((AT + n * BLOCK).into(), 1));
+                all.0.extend(each)
+            }
+        }
+    }
+}
+/// There is one CPU. A program with so much of this has a child that waits for the CPU, and it forks once more. The child writes
+/// a byte into a pipe that nobody ever waits at, and then it comes to a place where a test can hold it. If the fork gives way, the
+/// byte is there right after it.
+fn a_long_fork(much: Much) -> (Family, Begin) {
+    let mut all = Family::new();
+    let child = all.here();
+    all.moves(WRITE, [4, 1], OWN, bytes(1));
+    all.comes_to(SECOND);
+    all.ends();
+    let begins = all.here();
+    all.pipes(OWN, NONBLOCK.into(), [3, 4]);
+    much.comes(&mut all);
+    alone_with_its_cpu(&mut all);
+    all.forks(child, 2);
+    all.forks(child, 3);
+    all.moves(READ, [3, 1], OWN, bytes(1));
+    all.ends();
+    (all, begins)
+}
+/// Forks each of them on a machine with one CPU. `in_the_middle` comes when the first child has got the CPU, if it's held there.
+fn long_forks(
+    host: &mut Host,
+    held: &[u64],
+    end: News,
+    mut in_the_middle: impl FnMut(&mut Host, &mut Slow, u32),
+) {
+    for (job, much) in (1..).zip(EACH) {
+        let (all, begins) = a_long_fork(much);
+        let mut slow = Slow::new(PAGE);
+        held.iter().for_each(|&at| host.hold(at));
+        launch_as(host, LINUX, job, [0; 3], &program(&all.0, begins.0));
+        slow.serve(host, |_, _| ());
+        only_one_is_at(host, FIRST);
+        host.let_go(FIRST);
+        slow.serve(host, |_, _| ());
+        in_the_middle(host, &mut slow, job);
+        let last = slow.news.last();
+        assert_eq!(last, Some(&(job, end)), "a long fork gives way: {much:?}")
+    }
+}
+#[test]
+fn a_long_fork_gives_way() {
+    alone("a_long_fork_gives_way", || {
+        let mut host = linux_with(1);
+        long_forks(&mut host, &[FIRST], EXITED, |_, _, _| ());
+        stop(host)
+    })
+}
+/// The first child has the CPU in the middle of a fork, as the test above shows. There all of them are killed. So the fork
+/// breaks off, and nothing is left of its copy.
+#[test]
+fn a_kill_ends_a_long_fork() {
+    alone("a_kill_ends_a_long_fork", || {
+        let mut host = linux_with(1);
+        long_forks(&mut host, &[FIRST, SECOND], KILLED, |host, slow, job| {
+            only_one_is_at(host, SECOND);
+            kill(host, job);
+            host.let_go(SECOND);
+            slow.serve(host, |_, _| ())
+        });
+        stop(host)
+    })
+}
 /// The same with a page that is all that the brother needs: he sleeps at the front of the line as the child breathes, and their
 /// parent takes one page. The child stands behind him, although it's the first to run. If it took that page, the brother would
 /// find the pipe full, and their parent would wait for him for ever.

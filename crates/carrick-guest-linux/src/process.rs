@@ -118,10 +118,11 @@ where
     memory::can_be_promised_twice(cx)?;
     let member = &me.process.family.member;
     let child = member.expects(&mut cx.at, at_its_end)?;
-    let roles = me.copy(&mut cx.at, child.member());
-    let ready = match roles.map(|roles| cx.fork(roles, |copy| *copy = regs)) {
-        Ok(Ok(ready)) => ready,
-        failed => {
+    let ready = me.copy(cx, child.member());
+    let ready = ready.and_then(|roles| Ok(cx.fork(roles, |copy| *copy = regs)?));
+    let ready = match ready {
+        Ok(ready) => ready,
+        Err(why) => {
             if !wrong!(FailedForkKeepsTheNumber) {
                 member.never_comes(&mut cx.at, child)
             }
@@ -132,9 +133,7 @@ where
                 // There is memory again.
                 return fork(cx, me).and(Err(Errno::ENOMEM.into()));
             }
-            return Err(failed.map_or_else(Early::from, |failed| {
-                failed.map_or_else(Early::from, |_| stop("that is the other arm"))
-            }));
+            return Err(why);
         }
     };
     Ok(member.commit(&mut cx.at, ready, child)?)

@@ -10,7 +10,7 @@
 use crate::{Begin, Copied, Cx, Process, Program, Roles, Thread, ThreadId};
 use carrick_arch::Arch;
 use carrick_mem::{NoFork, Ref, Sys, Vacant};
-use carrick_sync::{At, Killed, Spin};
+use carrick_sync::{At, ChangeL, Killed, Spin};
 use carrick_wire::{must, wrong};
 use core::mem::ManuallyDrop;
 
@@ -51,7 +51,12 @@ impl<'a, S: Sys> Cx<'a, S> {
     ) -> Result<ForkReady<'a, S>, NoFork> {
         let kernel = self.kernel();
         let copied = Copied::new(&mut self.at, kernel)?;
-        let space = self.space.duplicate(&mut self.at, &self.me)?;
+        let gives_way = |at: &mut At<'_, ChangeL>| {
+            if !wrong!(AForkKeepsItsCpu) {
+                kernel.pauses(at)
+            }
+        };
+        let space = self.space.duplicate(&mut self.at, &self.me, gives_way)?;
         let container = self.process().container().clone();
         let loaded = if wrong!(CopyNeverLoads) {
             None

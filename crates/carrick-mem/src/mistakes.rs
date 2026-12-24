@@ -291,6 +291,17 @@ carrick_wire::mistakes! {
     /// A fork takes a block for 512 addresses of the user half. The last one has only 511.
     AForkWalksAddresses => ["carrick-ladder rows::a_child_has_the_highest_pages"
         says "a range is in the user half"];
+    /// A fork keeps the list from its first mapping to its last page, and never gives way.
+    AForkIsOnePiece => [
+        "carrick-ladder a_long_fork_goes_in_pieces" says "a long piece of a fork",
+        "carrick-ladder a_long_fork_gives_way" says "a long fork gives way"];
+    /// Somebody needs a page again that a fork has just taken the right for, and gets a new one before the fork is over.
+    ATouchGoesOnBesideAFork => ["carrick-ladder rows::a_child_sees_one_moment"
+        says "a child sees a write without the one before it"];
+    /// A fork has no memory, or is killed, and still says that it's under way.
+    AFailedForkIsNeverOver => [
+        "carrick-ladder a_new_page_after_a_fork_without_memory" says "nobody forks a space that somebody else has",
+        "carrick-ladder a_kill_ends_a_fork_within_a_turn" says "nobody forks a space that somebody else has"];
     /// Somebody is killed while it forks, and goes on to the last page.
     AForkIsDeaf => ["carrick-ladder a_kill_ends_a_fork_within_a_turn" says "a fork went on"];
     /// A change of rights goes from the first page table down to the last for each page, and not once for 64 neighbours. A fork
