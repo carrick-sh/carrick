@@ -143,8 +143,8 @@ pub fn start<const ONE: bool>(kinds: Add<Loom<ONE>>) {
             unused_stack,
             give_way: |_| unreachable!("nobody here has a turn to give"),
             hurry: hurry::<ONE>,
-            has_stack: |_| unreachable!("the idle check doesn't run here"),
-            is_started: |_| unreachable!("the idle check doesn't run here"),
+            // The idle check doesn't run here. If it did, it would stop for want of these.
+            checks: None,
         }
     };
     let kernel = Kernel::new(&mut top(), kinds, sched, SEED.all());

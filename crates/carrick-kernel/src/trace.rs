@@ -1,9 +1,9 @@
 //! Notes what each CPU did last, for whoever reads the wreckage, and how often.
 #![deny(clippy::todo)]
 use crate::ThisCpu;
-use carrick_arch::Arch;
+use carrick_arch::{Arch, CpuId};
 use carrick_mem::Sys;
-use carrick_wire::{Count, Event, TraceRing, index, low_half, must, wrong};
+use carrick_wire::{Count, Event, Out, TraceRing, index, low_half, must, wrong};
 use core::sync::atomic::Ordering::{Relaxed, Release};
 
 /// Into this CPU's [`TraceRing`]. Takes no lock, and makes no exit. An interrupt handler mustn't call
@@ -27,6 +27,19 @@ pub(crate) fn trace<S: Sys>(event: Event, a: u64, b: u64) {
 pub(crate) fn count<S: Sys>(what: Count) {
     let counts = &ring(ThisCpu::<S>::mine()).counts;
     must(counts.get(what as usize), "nobody counts that").fetch_add(1, Relaxed);
+}
+/// What is out, over all of these CPUs. Only right while none of them takes anything or gives it back.
+pub(crate) fn out<S: Sys>(cpus: impl Iterator<Item = CpuId> + Clone) -> Out {
+    let rings = ThisCpu::<S>::mine().ground.rings;
+    let all = |what: Count| -> u64 {
+        let of = |cpu: CpuId| {
+            // SAFETY: as in `ring`.
+            let ring = unsafe { rings.add(index(cpu.0.into())).as_ref() };
+            must(ring.counts.get(what as usize), "nobody counts that").load(Relaxed)
+        };
+        cpus.clone().map(of).sum()
+    };
+    must(Out::of(all), "more came back than was out")
 }
 fn ring<S: Sys>(cpu: &ThisCpu<S>) -> &'static TraceRing {
     let mine = if wrong!(AllTraceIntoOneRing) {
