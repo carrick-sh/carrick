@@ -42,7 +42,8 @@ impl LargePages {
     }
 
     fn add(&mut self, va: GuestVa, leaf_shift: u8) {
-        if leaf_shift > 12 && !wrong!(ForgetsLargePages) {
+        let largest = if wrong!(ForgetsHugePages) { 21 } else { 30 };
+        if leaf_shift > 12 && leaf_shift <= largest && !wrong!(ForgetsLargePages) {
             let (word, bit) = self.place(va, leaf_shift);
             *word |= bit;
         }
@@ -368,7 +369,7 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
                     {
                         *slot = None;
                         evicted += 1;
-                    } else {
+                    } else if !wrong!(OneFlushForgetsTheOthers) {
                         left.add(entry.guest_page, entry.leaf_shift);
                     }
                 }
@@ -592,6 +593,35 @@ mod tests {
             tlb.probe(1, va_keep, LeafAccess::Read, 0),
             Some(Gpa(0x30_0000))
         );
+    }
+
+    /// The CPU has pieces of two large pages, and each flush is for one of them.
+    #[test]
+    fn a_flush_of_one_large_page_remembers_the_other() {
+        for leaf_shift in [21, 30] {
+            let mut tlb: PhysicalTlb<u16, u8, (), 4> = PhysicalTlb::default();
+            // They have places of their own in the table.
+            let pages = [1, 2].map(|page: u64| GuestVa::new((page << leaf_shift) + page * 0x5000));
+            for va in pages {
+                let _ = tlb.probe(1, va, LeafAccess::Read, 0);
+                assert!(tlb.fill_with_leaf(
+                    va,
+                    LeafAccess::Read,
+                    0,
+                    Gpa(va.raw()),
+                    (),
+                    leaf_shift,
+                    false
+                ));
+            }
+            for va in pages {
+                // Another piece of the same page.
+                let beside = GuestVa::new(va.raw() + 0x3000);
+                let gone = tlb.evict_va(beside, VaMatch::Low56, |_| true);
+                assert_eq!(gone, 1, "it forgot a large page of 1 << {leaf_shift}");
+                assert_eq!(tlb.probe(1, va, LeafAccess::Read, 0), None);
+            }
+        }
     }
 
     #[test]

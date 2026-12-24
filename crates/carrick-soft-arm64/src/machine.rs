@@ -159,11 +159,10 @@ impl SoftCpu {
                 return;
             }
             // Whoever brings something calls `unpark` after it. So if it came after our look, this returns at once.
-            match state.virtual_timer_deadline() {
-                Some(due) => {
-                    let ticks = due.saturating_sub(state.named.cntvct.0);
-                    std::thread::park_timeout(time_of(ticks, self.vm.clock));
-                }
+            // A timer that is due and brings no interrupt is switched off at the interrupt controller. It won't wake us by itself.
+            let now = state.named.cntvct.0;
+            match state.virtual_timer_deadline().filter(|&due| due > now) {
+                Some(due) => std::thread::park_timeout(time_of(due - now, self.vm.clock)),
                 None => std::thread::park(),
             }
         }
@@ -410,14 +409,4 @@ fn time_of(ticks: u64, clock: NonZeroU64) -> Duration {
     let rest = u128::from(ticks % clock) * 1_000_000_000 / u128::from(clock.get());
     // Rounded up, or the CPU would wake just before the time and go back to sleep for nothing.
     Duration::new(whole, 0) + Duration::from_nanos(rest as u64 + 1)
-}
-
-impl Drop for Soft {
-    fn drop(&mut self) {
-        use std::io::Write;
-        let [all, met] = [0, 1].map(|i| crate::host::TOGETHER[i].load(Relaxed));
-        let who: Vec<_> = std::env::args().collect();
-        let file = std::fs::OpenOptions::new().append(true).create(true).open("/tmp/together");
-        let _ = writeln!(file.unwrap(), "TOGETHER {met} of {all}: {}", who.join(" "));
-    }
 }

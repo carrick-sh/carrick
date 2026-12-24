@@ -13,14 +13,6 @@ use std::sync::LazyLock;
 
 static KERNEL: LazyLock<TestKernel> = LazyLock::new(|| machine::kernel("rows", ROWS));
 fn passes(test: &str, rounds: u32) -> End {
-    let few = std::env::var("TRIAL_ROUNDS").ok();
-    let rounds = few.map_or(rounds, |few| few.parse().expect("a number"));
-    let begin = std::time::Instant::now();
-    let end = passes_(test, rounds);
-    println!("ROUNDS {test}: {rounds} rounds, {:?}, out {:?}", begin.elapsed(), &end.out[..6]);
-    end
-}
-fn passes_(test: &str, rounds: u32) -> End {
     machine::passes(&KERNEL, test, rounds)
 }
 

@@ -339,16 +339,11 @@ impl HostBlockRunner {
         // prologue. The immutable bank can only name published entries of the
         // same SIMD mode and pins each mapping for the entire call. The
         // pending byte is loaded with LDARB while the AtomicU8 borrow is live.
-        TOGETHER[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if TOGETHER[2].fetch_add(1, core::sync::atomic::Ordering::SeqCst) > 0 {
-            TOGETHER[1].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        }
         let index = unsafe {
             let block_fn =
                 core::mem::transmute::<usize, extern "C" fn(*mut BlockFrame) -> u64>(code.entry);
             block_fn(slot)
         };
-        TOGETHER[2].fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
         self.region[top].slots[frame::CODE_EPOCH as usize / 8] = 0;
         self.region[top].slots[frame::INLINE_READ_TLB as usize / 8] = 0;
         self.region[top].slots[frame::INLINE_WRITE_TLB as usize / 8] = 0;
@@ -382,6 +377,3 @@ impl HostBlockRunner {
         }
     }
 }
-
-/// In the trial only: launches, those that began while another CPU was in translated code, and who is in now.
-pub static TOGETHER: [core::sync::atomic::AtomicU64; 3] = [const { core::sync::atomic::AtomicU64::new(0) }; 3];

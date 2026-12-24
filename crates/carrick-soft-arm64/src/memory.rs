@@ -261,6 +261,8 @@ impl Shared {
 pub struct Memory<'m> {
     shared: &'m Shared,
     cpu: usize,
+    /// Between [`Self::come_in`] and [`Self::go_out`].
+    inside: bool,
     /// It has run this `TLBI`, and the others haven't heard of it.
     owes_flush: Option<Flush>,
     alone: Option<Alone>,
@@ -277,6 +279,7 @@ impl<'m> Memory<'m> {
         Memory {
             shared,
             cpu,
+            inside: false,
             owes_flush: None,
             alone: None,
             saw: None,
@@ -284,11 +287,13 @@ impl<'m> Memory<'m> {
     }
 
     /// The CPU may use addresses that it looks up from now on.
-    pub fn come_in(&self) {
+    pub fn come_in(&mut self) {
         self.shared.everyone.come_in(self.cpu);
+        self.inside = true;
     }
-    pub fn go_out(&self) {
+    pub fn go_out(&mut self) {
         self.shared.everyone.go_out(self.cpu);
+        self.inside = false;
     }
     /// Tells the other CPUs what this one has changed. The CPU is out.
     pub fn pay(&mut self) {
@@ -338,6 +343,20 @@ impl<'m> Memory<'m> {
             // SAFETY: `part` is so many bytes of RAM, which stays the guest's as long as `shared` borrows it.
             Some(unsafe { Checked::of_the_host(part.as_ptr().as_ptr(), n) })
         }))
+    }
+}
+
+/// If the engine panics in the middle of a block, the others go on until somebody tells them. Without this they would wait for
+/// this CPU, and hear no kick.
+impl Drop for Memory<'_> {
+    fn drop(&mut self) {
+        if wrong!(PanicStaysInside) {
+            return;
+        }
+        if self.inside {
+            self.go_out();
+        }
+        self.let_others_go();
     }
 }
 
@@ -615,5 +634,49 @@ impl<'m> RunMemory<'m> for Memory<'m> {
     }
     fn must_go_out(&self) -> bool {
         self.owes_flush.is_some() || self.shared.everyone.somebody_else_is_alone(self.cpu)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::mpsc::channel,
+        thread,
+        time::Duration,
+    };
+
+    /// One CPU panics while it is in, or while it is alone. Another one must still be able to stop everybody, and to come in.
+    #[test]
+    fn whoever_gives_up_holds_up_nobody() {
+        for alone in [false, true] {
+            let ram = Arc::new(GuestRam::new(Gpa(0x4000_0000), 2 << 20).unwrap());
+            let images = Images::after(0, 1 << 40).unwrap();
+            let cpus = CpuCount::new(2).unwrap();
+            let shared = Shared::new(ram, images, cpus, TranslationBudget::DEFAULT);
+            let shared = Arc::new(shared.unwrap());
+            let end = catch_unwind(AssertUnwindSafe(|| {
+                let mut memory = Memory::new(&shared, 0);
+                if alone {
+                    memory.stop_others();
+                } else {
+                    memory.come_in();
+                }
+                panic!("the engine gives up")
+            }));
+            assert!(end.is_err());
+            let (tell, news) = channel();
+            thread::spawn(move || {
+                let mut memory = Memory::new(&shared, 1);
+                memory.stop_others();
+                memory.let_others_go();
+                memory.come_in();
+                memory.go_out();
+                tell.send(()).unwrap();
+            });
+            let through = news.recv_timeout(Duration::from_secs(10));
+            assert_eq!(through, Ok(()), "it still waits for a CPU that is gone");
+        }
     }
 }

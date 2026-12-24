@@ -77,6 +77,20 @@ pub struct Said {
 fn leaf(at: u64) -> u64 {
     at | (1 << 10) | (0b11 << 8) | 0b11
 }
+/// In a page's entry: EL0 may use it too, and only one space has it.
+const FOR_PROGRAMS: u64 = 1 << 6;
+const NOT_GLOBAL: u64 = 1 << 11;
+/// Runs a CPU from here to its next `hvc`.
+fn go(cpu: &mut Cpu, entry: u64, el: ExceptionLevel) {
+    cpu.state.pc = ProgramCounter(entry);
+    cpu.state.pstate.el = el;
+    cpu.state.pstate.sp = match el {
+        ExceptionLevel::El0 => StackSelect::El0,
+        ExceptionLevel::El1 => StackSelect::El1,
+    };
+    let (_, stop) = cpu.run(PART);
+    assert!(matches!(stop, Stop::Event { .. }), "left with {stop:?}");
+}
 fn entry_of(at: u64) -> u64 {
     TABLES + 8 * ((at - BASE) / PAGE)
 }
@@ -207,15 +221,19 @@ impl Machine {
         let even = self.seen(BASE + RAM / 2);
         [even, even + 8]
     }
-    /// Runs one of the faulting programs at EL0. Which exception ended it, and where?
-    pub fn fault(&self, entry: u64) -> (Syndrome, u64) {
-        // EL0 may use every page but the one with the vectors, and only that one may run at EL1.
+    /// EL0 may use every page but the one with the vectors, and only that one may run at EL1.
+    fn give_pages_to_programs(&self) {
         let vectors = at!(fault_vectors);
         for page in (BASE..BASE + RAM).step_by(PAGE as usize) {
             if page != vectors {
-                self.put(entry_of(page), leaf(page) | 1 << 6);
+                self.put(entry_of(page), leaf(page) | FOR_PROGRAMS);
             }
         }
+    }
+    /// Runs one of the faulting programs at EL0. Which exception ended it, and where?
+    pub fn fault(&self, entry: u64) -> (Syndrome, u64) {
+        self.give_pages_to_programs();
+        let vectors = at!(fault_vectors);
         let mut cpu = self.start(0, entry, 0);
         cpu.pstate.el = ExceptionLevel::El0;
         cpu.pstate.sp = StackSelect::El0;
@@ -273,12 +291,64 @@ impl Machine {
     }
     /// What two calls of the window's code answer, with a new page and a flush of its space between them.
     pub fn calls_its_own(&self) -> [u64; 2] {
+        self.two_answers();
+        let (cpu, _) = self.alone(at!(call_own));
+        [11, 12].map(|number| cpu.read_operand(register(number)).0)
+    }
+    /// Two functions in the frames for the window. They answer 1 and 2.
+    fn two_answers(&self) {
         for (number, frame) in (1..).zip(FRAMES) {
             // movz w15, #number; ret
             self.put(frame, 0xd65f_03c0 << 32 | 0x5280_000f | number << 5);
         }
-        let (cpu, _) = self.alone(at!(call_own));
-        [11, 12].map(|number| cpu.read_operand(register(number)).0)
+    }
+    /// A program calls the window's code, the kernel gives that page its other frame and flushes the space, and the program
+    /// calls again. The answers.
+    pub fn a_program_calls_its_own(&self) -> [u64; 2] {
+        self.give_pages_to_programs();
+        self.two_answers();
+        let mut cpu = self.cpu(at!(program_calls));
+        cpu.state.el1.vbar = VirtualAddress(at!(fault_vectors));
+        let mut answers = FRAMES.map(|_| 0);
+        for (answer, frame) in answers.iter_mut().zip(FRAMES) {
+            self.put(entry_of(WINDOW), leaf(frame) | FOR_PROGRAMS | NOT_GLOBAL);
+            go(&mut cpu, at!(flush_the_space), ExceptionLevel::El1);
+            go(&mut cpu, at!(program_calls), ExceptionLevel::El0);
+            *answer = value(&cpu.state, 15);
+        }
+        answers
+    }
+    /// The kernel calls the window's global code in two spaces, gives that page its other frame, and flushes it in the second
+    /// one. What do both of them hear before and after?
+    pub fn two_spaces_call(&self) -> [[u64; 2]; 2] {
+        self.two_answers();
+        let mut cpu = self.cpu(at!(kernel_calls));
+        let spaces = [0, 1].map(|asid| BASE | asid << 48);
+        let call = |cpu: &mut Cpu| {
+            spaces.map(|space| {
+                cpu.state.named.ttbr0 = SystemValue(space);
+                go(cpu, at!(kernel_calls), ExceptionLevel::El1);
+                value(&cpu.state, 15)
+            })
+        };
+        self.put(entry_of(WINDOW), leaf(FRAMES[0]));
+        let before = call(&mut cpu);
+        self.put(entry_of(WINDOW), leaf(FRAMES[1]));
+        (cpu.state).write_operand(register(10), RegisterValue(1 << 48 | WINDOW >> 12));
+        go(&mut cpu, at!(flush_the_page), ExceptionLevel::El1);
+        [before, call(&mut cpu)]
+    }
+    /// Three loads that aren't aligned: twice with the check for that off, and then with it on. What was the exception of each?
+    pub fn odd_loads(&self) -> [Syndrome; 3] {
+        let mut cpu = self.cpu(at!(odd_look));
+        cpu.state.el1.vbar = VirtualAddress(at!(fault_vectors));
+        (cpu.state).write_operand(register(11), RegisterValue(self.seen(SH) + 1));
+        [0, 0, 1].map(|check| {
+            cpu.state.el1.sctlr = Sctlr(SCTLR | check << 1);
+            cpu.state.el1.esr = Syndrome(0);
+            go(&mut cpu, at!(odd_look), ExceptionLevel::El1);
+            cpu.state.el1.esr
+        })
     }
     /// How often a CPU leaves translated code while it flushes a space so many times.
     pub fn leaves_beside_flushes(&self, flushes: u64) -> u64 {

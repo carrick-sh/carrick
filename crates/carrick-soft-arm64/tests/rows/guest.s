@@ -774,6 +774,21 @@ call_own:
         blr     x3
         mov     x12, x15
         hvc     #2
+// One call of the code at x3, by the kernel and by a program. X15 is the answer.
+        .globl  kernel_calls
+kernel_calls:
+        blr     x3
+        hvc     #2
+        .globl  program_calls
+program_calls:
+        blr     x3
+        svc     #0
+// A load that is fine, and gets the page. Then one that isn't aligned if x11 is odd.
+        .globl  odd_look
+odd_look:
+        ldr     x9, [x0]
+        ldr     x10, [x11]
+        hvc     #2
 // X0 turns of eight blocks, with a flush of the space in each. The code is global.
         .globl  flush_space
 flush_space:
@@ -814,8 +829,24 @@ turns:
         .balign 4096
         .globl  fault_vectors
 fault_vectors:
-        .skip   0x400
+        .skip   0x200
         hvc     #3
+        .skip   0x1fc
+        hvc     #3
+        .skip   0x3fc
+// In the only page that EL1 may run when all the others are a program's: a flush of the space, and one of the page in x10.
+        .globl  flush_the_space
+flush_the_space:
+        tlbi    aside1, xzr
+        dsb     nsh
+        isb
+        hvc     #2
+        .globl  flush_the_page
+flush_the_page:
+        tlbi    vae1, x10
+        dsb     nsh
+        isb
+        hvc     #2
         .balign 4096
         .globl  guest_end
 guest_end:
