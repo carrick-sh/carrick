@@ -7,15 +7,17 @@
 //! pages (LDP/STP C6.2.130/C6.2.277, LDR/STR immediate C6.2.132/C6.2.278,
 //! ADD immediate C6.2.4, MOVZ/MOVK C6.2.193/C6.2.191, B C6.2.26, RET C6.2.219,
 //! MRS/MSR C6.2.194/C6.2.196, B.cond C6.2.25, CBZ C6.2.45, TBZ C6.2.331).
+use crate::exception::Syndrome;
 use crate::state::{
-    CpuState, DC_ZVA_BYTES, ExceptionLevel, FPCR_MASK, FPSR_MASK, ProgramCounter, StackPointer,
-    SystemValue,
+    CpuState, DC_ZVA_BYTES, ExceptionLevel, FPCR_MASK, FPSR_MASK, InterruptMasks, ProgramCounter,
+    SavedPstate, StackPointer, StackSelect, SystemValue, VirtualAddress,
 };
 use crate::{
     AddressBase, AtomicTransfer, AtomicTransferKind, Barrier, BarrierKind, Branch, Decoded,
     ExceptionKind, Extend, GUEST_CPU_PROFILE, Hint, Instruction, LogicalOperand, MemoryAddress,
-    MemoryIndex, MemoryOperation, MemoryRegister, MemorySize, OperandRegister, PairMemory,
-    RegisterBranch, ScalarMemory, decode_instruction,
+    MemoryIndex, MemoryOperation, MemoryRegister, MemorySize, NamedSystemRegister, OperandRegister,
+    PairMemory, PstateField, RegisterBranch, ScalarMemory, SystemAccess, SystemDirection,
+    decode_instruction,
 };
 use alloc::vec::Vec;
 use carrick_wire::wrong;
@@ -32,6 +34,93 @@ pub enum CopyKind {
     StackPointer,
     /// ADR/ADRP: the guest PC is known, so Rd is loaded with an immediate.
     PcRelative,
+    /// MRS and MSR of a register that is only a value. While translated code runs, the frame has it.
+    Value(SystemValueRegister, SystemDirection),
+    /// `MSR SPSel` at EL1. The frame has both stack pointers, and says which one is in use.
+    SelectStack(StackSelect),
+    /// MRS and MSR of `SP_EL0` at EL1. If that one is in use itself, the handler refuses it.
+    OtherStack(SystemDirection),
+    /// `MSR DAIFSet`. Whoever takes interrupts away has nothing to look at, unlike `DAIFClr`.
+    MaskInterrupts(InterruptMasks),
+    /// Reads of `CNTVCT_EL0` at EL1, if the guest's counter is the host's. Otherwise the handler has it.
+    Clock,
+    /// ISB. While no CPU has new code, no block is out of date. If one has, or nobody can say, the handler goes on.
+    Synchronize,
+}
+impl CopyKind {
+    /// What a system instruction does that changes neither translation nor what the CPU has to look at next.
+    fn of_system(instruction: Instruction, el: ExceptionLevel) -> Option<Self> {
+        let el1 = el == ExceptionLevel::El1;
+        match instruction {
+            Instruction::SystemAccess(a) if el1 && a.register == NamedSystemRegister::SpEl0 => {
+                Some(Self::OtherStack(a.direction))
+            }
+            Instruction::SystemAccess(a)
+                if el1
+                    && a.register == NamedSystemRegister::CntvctEl0
+                    && a.direction == SystemDirection::Read =>
+            {
+                Some(Self::Clock)
+            }
+            Instruction::Barrier(Barrier {
+                kind: BarrierKind::Isb,
+                ..
+            }) => Some(Self::Synchronize),
+            Instruction::SystemAccess(a) => {
+                SystemValueRegister::of(a, el).map(|register| Self::Value(register, a.direction))
+            }
+            Instruction::PstateImmediate(p) if el1 => match (p.field, p.immediate) {
+                (PstateField::SpSel, 0) => Some(Self::SelectStack(StackSelect::El0)),
+                (PstateField::SpSel, 1) => Some(Self::SelectStack(StackSelect::El1)),
+                (PstateField::DaifSet, bits) => {
+                    Some(Self::MaskInterrupts(InterruptMasks(bits & 15)))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+/// The system registers that are nothing but a value: neither reading nor writing one has an effect. An exception reads and
+/// writes some of them, but it is taken between two blocks, where the CPU has them back from the frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemValueRegister {
+    TpidrEl0,
+    TpidrroEl0,
+    TpidrEl1,
+    ElrEl1,
+    SpsrEl1,
+    EsrEl1,
+    FarEl1,
+}
+impl SystemValueRegister {
+    /// If `access` always succeeds at `el`, and does no more than move the value.
+    fn of(access: SystemAccess, el: ExceptionLevel) -> Option<Self> {
+        let r = access.encoding;
+        let register = match (r.op0, r.op1, r.crn, r.crm, r.op2) {
+            (3, 3, 13, 0, 2) => return Some(Self::TpidrEl0),
+            (3, 3, 13, 0, 3) if access.direction == SystemDirection::Read => {
+                return Some(Self::TpidrroEl0);
+            }
+            (3, 3, 13, 0, 3) => Self::TpidrroEl0,
+            (3, 0, 13, 0, 4) => Self::TpidrEl1,
+            (3, 0, 4, 0, 1) => Self::ElrEl1,
+            (3, 0, 4, 0, 0) => Self::SpsrEl1,
+            (3, 0, 5, 2, 0) => Self::EsrEl1,
+            (3, 0, 6, 0, 0) => Self::FarEl1,
+            _ => return None,
+        };
+        (el == ExceptionLevel::El1).then_some(register)
+    }
+    /// Its place in the frame.
+    const fn place(self) -> u32 {
+        frame::VALUES + 8 * self as u32
+    }
+    /// Its upper half is always 0.
+    fn is_a_word(self) -> bool {
+        matches!(self, Self::SpsrEl1 | Self::EsrEl1)
+    }
 }
 
 /// Why an instruction leaves native execution for a Rust handler.
@@ -44,7 +133,6 @@ pub enum ExitReason {
     SystemOperation,
     AddressTranslate,
     ClearExclusive,
-    InstructionSynchronization,
     Exception(ExceptionKind),
     Eret,
     Hint(Hint),
@@ -89,10 +177,6 @@ pub fn classify_instruction(instruction: Instruction) -> InstructionClass {
                 InstructionClass::Copy(CopyKind::Verbatim)
             }
         }
-        Instruction::Barrier(Barrier {
-            kind: BarrierKind::Isb,
-            ..
-        }) => InstructionClass::Exit(ExitReason::InstructionSynchronization),
         Instruction::Barrier(_) if wrong!(BarrierDropped) => {
             InstructionClass::Copy(CopyKind::NoOperation)
         }
@@ -202,7 +286,10 @@ impl GuestInstruction {
             pc,
             word,
             instruction,
-            class: classify_instruction(instruction),
+            class: match CopyKind::of_system(instruction, el) {
+                Some(kind) => InstructionClass::Copy(kind),
+                None => classify_instruction(instruction),
+            },
         }
     }
 }
@@ -550,7 +637,9 @@ fn inline_op(i: &GuestInstruction, policy: InlineAccessPolicy) -> Option<InlineM
             } if gpr_number(base).is_none() || gpr_number(base) != gpr_number(rt) => {
                 Some(InlineMemory::Scalar(op))
             }
-            MemoryAddress::Register { .. } => Some(InlineMemory::Scalar(op)),
+            MemoryAddress::Register { .. } | MemoryAddress::Literal(_) => {
+                Some(InlineMemory::Scalar(op))
+            }
             _ => None,
         },
         Instruction::PairMemory(
@@ -647,7 +736,23 @@ pub mod frame {
     pub const FPSR: u32 = 0x188;
     pub const HOST_FPCR: u32 = 0x190;
     pub const HOST_FPSR: u32 = 0x198;
-    pub const SLOTS: usize = 52;
+    /// Each `SystemValueRegister`, in their order.
+    pub const VALUES: u32 = 0x1a0;
+    /// 1 if `SP_EL1` is in use, and 0 if it is `SP_EL0`.
+    pub const STACK: u32 = 0x1d8;
+    /// `SP_EL0` and `SP_EL1`. The one in use is out of date, because `GUEST_SP` has it.
+    pub const STACKS: u32 = 0x1e0;
+    /// `PSTATE.DAIF`, as `DAIFSet` has it.
+    pub const DAIF: u32 = 0x1f0;
+    /// Not 0 if the guest's counter is the host's.
+    pub const HOST_CLOCK: u32 = 0x1f8;
+    /// Where the count of changes to code is, or 0, and what it was before the CPU looked for this block.
+    pub const CODE_EPOCH: u32 = 0x200;
+    pub const CODE_SEEN: u32 = 0x208;
+    /// How many `ISB`s have run since the CPU last gave its core away.
+    pub const SPINS: u32 = 0x210;
+    /// One more than are used, because the vectors behind them need a multiple of 16 bytes.
+    pub const SLOTS: usize = 68;
 
     /// How many places a table of links has, as a power of two. Each block has the number in its code, so a CPU never
     /// changes it.
@@ -748,6 +853,22 @@ impl BlockFrame {
             self.slots[slot(frame::FPCR)] = cpu.named.fpcr.0 & FPCR_MASK;
             self.slots[slot(frame::FPSR)] = cpu.named.fpsr.0 & FPSR_MASK;
         }
+        self.slots[slot(frame::VALUES)..][..7].copy_from_slice(&[
+            cpu.named.tpidrel0.0,
+            cpu.named.tpidrroel0.0,
+            cpu.el1.tpidr.0,
+            cpu.el1.elr.0,
+            cpu.el1.spsr.0,
+            cpu.el1.esr.0,
+            cpu.el1.far.0,
+        ]);
+        let el1_stack = cpu.pstate.el == ExceptionLevel::El1 && cpu.pstate.sp == StackSelect::El1;
+        self.slots[slot(frame::STACK)] = el1_stack.into();
+        self.slots[slot(frame::STACKS)] = cpu.sp_el0.0;
+        self.slots[slot(frame::STACKS) + 1] = cpu.sp_el1.0;
+        self.slots[slot(frame::DAIF)] = cpu.pstate.daif.0.into();
+        self.slots[slot(frame::HOST_CLOCK)] = cpu.counter.is_the_hosts().into();
+        self.slots[slot(frame::SPINS)] = cpu.spins;
         self.slots[slot(frame::GUEST_SP)] = cpu.sp().0;
         self.slots[slot(frame::NZCV)] = u64::from(cpu.pstate.nzcv & 15) << 28;
     }
@@ -768,6 +889,25 @@ impl BlockFrame {
             cpu.named.fpcr = SystemValue(self.slots[slot(frame::FPCR)] & FPCR_MASK);
             cpu.named.fpsr = SystemValue(self.slots[slot(frame::FPSR)] & FPSR_MASK);
         }
+        let value = |register: SystemValueRegister| self.slots[slot(register.place())];
+        cpu.named.tpidrel0 = SystemValue(value(SystemValueRegister::TpidrEl0));
+        cpu.named.tpidrroel0 = SystemValue(value(SystemValueRegister::TpidrroEl0));
+        cpu.el1.tpidr = SystemValue(value(SystemValueRegister::TpidrEl1));
+        cpu.el1.elr = ProgramCounter(value(SystemValueRegister::ElrEl1));
+        cpu.el1.spsr = SavedPstate(value(SystemValueRegister::SpsrEl1));
+        cpu.el1.esr = Syndrome(value(SystemValueRegister::EsrEl1));
+        cpu.el1.far = VirtualAddress(value(SystemValueRegister::FarEl1));
+        // At EL0 nobody can change these, and `SP_EL0` is in use whatever `SPSel` says.
+        if cpu.pstate.el == ExceptionLevel::El1 {
+            cpu.pstate.sp = match self.slots[slot(frame::STACK)] {
+                0 => StackSelect::El0,
+                _ => StackSelect::El1,
+            };
+            cpu.sp_el0 = StackPointer(self.slots[slot(frame::STACKS)]);
+            cpu.sp_el1 = StackPointer(self.slots[slot(frame::STACKS) + 1]);
+            cpu.pstate.daif = InterruptMasks((self.slots[slot(frame::DAIF)] & 15) as u8);
+        }
+        cpu.spins = self.slots[slot(frame::SPINS)];
         cpu.set_sp(StackPointer(self.slots[slot(frame::GUEST_SP)]));
         cpu.pstate.nzcv = ((self.slots[slot(frame::NZCV)] >> 28) & 15) as u8;
     }
@@ -901,6 +1041,20 @@ pub mod encode {
     /// STR Xt, [Xn|SP, #imm] (unsigned offset).
     pub const fn str(rt: u32, rn: u32, offset: u32) -> u32 {
         0xf900_0000 | ((offset / 8) << 10) | (rn << 5) | rt
+    }
+    pub const DMB_ISHLD: u32 = 0xd503_39bf;
+    pub const ISB: u32 = 0xd503_3fdf;
+    /// `MRS Xt, CNTVCT_EL0`.
+    pub const fn mrs_cntvct(rt: u32) -> u32 {
+        0xd53b_e040 | rt
+    }
+    /// ORR Xd, Xn, Xm.
+    pub const fn orr(rd: u32, rn: u32, rm: u32) -> u32 {
+        0xaa00_0000 | (rm << 16) | (rn << 5) | rd
+    }
+    /// STR Wt, [Xn|SP, #imm] (unsigned offset).
+    pub const fn str_w(rt: u32, rn: u32, offset: u32) -> u32 {
+        0xb900_0000 | ((offset / 4) << 10) | (rn << 5) | rt
     }
     /// LDR Xt, [Xn|SP, #imm] (unsigned offset).
     pub const fn ldr(rt: u32, rn: u32, offset: u32) -> u32 {
@@ -1194,6 +1348,10 @@ struct Emitter {
     chain_sites: Vec<usize>,
     /// How many places its table has, if the block is one of a chain.
     links: Option<LinkBits>,
+    /// Where the guest's block starts, and how many instructions it has.
+    guest: (ProgramCounter, u32),
+    /// Where that start is in `words`.
+    body: usize,
 }
 
 impl Emitter {
@@ -1211,10 +1369,129 @@ impl Emitter {
         if self.links.is_none() {
             return self.exit(BlockExit::Continue(pc));
         }
+        if pc == self.guest.0 && !wrong!(LoopsLookForThemselves) {
+            self.back_to_start();
+        }
         let index = self.chain_site(BlockExit::Continue(pc));
         self.words.extend(materialize(0, pc.0));
         self.branch_to_chain(index);
         index
+    }
+
+    /// Puts the stack pointer in use back to its place, and takes the other one.
+    fn select_stack(&mut self, to: StackSelect) {
+        use encode::{add_ext, ldp, ldr, movz, stp, str};
+        /// UXTX: all 64 bits.
+        const ALL: u32 = 0b011;
+        let to = u32::from(to == StackSelect::El1);
+        self.words.extend([
+            stp(16, 17, SP, frame::SCRATCH as i32),
+            ldr(16, SP, frame::STACK),
+            add_ext(17, SP, 16, ALL, 3),
+            ldr(16, SP, frame::GUEST_SP),
+            str(16, 17, frame::STACKS),
+            ldr(16, SP, frame::STACKS + 8 * to),
+            str(16, SP, frame::GUEST_SP),
+            movz(16, to as u16, 0),
+            str(16, SP, frame::STACK),
+            ldp(16, 17, SP, frame::SCRATCH as i32),
+        ]);
+    }
+
+    fn other_stack(&mut self, i: &GuestInstruction, direction: SystemDirection) {
+        use encode::{b, cbz, ldr, str};
+        let (rt, s) = (i.word & 31, scratch_for(i.word));
+        let words = &mut self.words;
+        words.extend([str(s, SP, frame::SCRATCH), ldr(s, SP, frame::STACK)]);
+        let in_use = words.len();
+        words.extend([0, ldr(s, SP, frame::SCRATCH)]);
+        match direction {
+            SystemDirection::Read if rt == 31 => {}
+            SystemDirection::Read => words.push(ldr(rt, SP, frame::STACKS)),
+            SystemDirection::Write => words.push(str(rt, SP, frame::STACKS)),
+        }
+        let done = words.len();
+        words.push(0);
+        words[in_use] = cbz(s, false, words.len() - in_use);
+        words.push(ldr(s, SP, frame::SCRATCH));
+        self.exit(BlockExit::Handler(*i));
+        self.words[done] = b(4 * (self.words.len() - done) as i64);
+    }
+
+    fn clock(&mut self, i: &GuestInstruction) {
+        use encode::{b, cbz, ldr, mrs_cntvct};
+        let rt = i.word & 31;
+        // Whichever way it goes, `rt` gets a new value. As XZR it is always 0 here, and takes the handler.
+        self.words.extend([
+            ldr(rt, SP, frame::HOST_CLOCK),
+            cbz(rt, false, 3),
+            mrs_cntvct(rt),
+        ]);
+        let done = self.words.len();
+        self.words.push(0);
+        self.exit(BlockExit::Handler(*i));
+        self.words[done] = b(4 * (self.words.len() - done) as i64);
+    }
+
+    fn synchronize(&mut self, i: &GuestInstruction) {
+        use encode::{DMB_ISHLD, ISB, add_imm, b, cbz, eor, ldp, ldr, stp, str};
+        let words = &mut self.words;
+        // What the guest loaded before, such as a flag that says "the code is new", comes before the look at the count.
+        words.extend([
+            stp(16, 17, SP, frame::SCRATCH as i32),
+            DMB_ISHLD,
+            ldr(16, SP, frame::CODE_EPOCH),
+        ]);
+        let unknown = words.len();
+        words.extend([
+            0,
+            ldr(16, 16, 0),
+            ldr(17, SP, frame::CODE_SEEN),
+            eor(16, 16, 17),
+        ]);
+        let changed = words.len();
+        words.extend([
+            0,
+            // Whoever waits for another CPU in a loop runs one each time (see `PATIENCE`).
+            ldr(16, SP, frame::SPINS),
+            add_imm(16, 16, 1),
+            str(16, SP, frame::SPINS),
+            ldp(16, 17, SP, frame::SCRATCH as i32),
+            ISB,
+        ]);
+        let done = words.len();
+        words.push(0);
+        words[unknown] = cbz(16, false, words.len() - unknown);
+        words[changed] = if wrong!(IsbSeesNoNewCode) {
+            b(4)
+        } else {
+            cbz(16, true, words.len() - changed)
+        };
+        words.push(ldp(16, 17, SP, frame::SCRATCH as i32));
+        self.exit(BlockExit::Handler(*i));
+        self.words[done] = b(4 * (self.words.len() - done) as i64);
+    }
+
+    /// A loop in one block. Links change only while no block runs, so the block need not look for itself. It only counts, as
+    /// every step of a chain does. After the last step it goes on here, and leaves like any other. A request from outside
+    /// waits until then: that is `CHAIN_QUANTUM` times at most.
+    fn back_to_start(&mut self) {
+        use encode::{add_imm, b, cbz, ldr, str, sub_imm};
+        let words = &mut self.words;
+        words.extend([str(0, SP, 0), ldr(0, SP, frame::CHAIN_REMAINING)]);
+        let no_budget = words.len();
+        words.extend([
+            0,
+            sub_imm(0, 0, 1),
+            str(0, SP, frame::CHAIN_REMAINING),
+            ldr(0, SP, frame::CHAIN_RETIRED),
+            add_imm(0, 0, self.guest.1),
+            str(0, SP, frame::CHAIN_RETIRED),
+            ldr(0, SP, 0),
+        ]);
+        words.push(b(4 * (self.body as i64 - words.len() as i64)));
+        words[no_budget] = cbz(0, false, words.len() - no_budget);
+        words.push(ldr(0, SP, 0));
     }
 
     fn indirect(&mut self, i: &GuestInstruction) -> Result<usize, TranslateError> {
@@ -1333,6 +1610,7 @@ impl Emitter {
         // Base, byte offset from it, element size, and the registers the
         // guest word names besides the base (never a scratch).
         // An extended register offset is `index`: `(Rm, option, amount)`.
+        let mut literal = None;
         let (base, offset, element, span, rt2, writeback, index) = match op {
             InlineMemory::Scalar(op) => {
                 let bytes = op.size.bytes() as i64;
@@ -1376,7 +1654,10 @@ impl Emitter {
                             Some((rm, option, amount)),
                         )
                     }
-                    MemoryAddress::Literal(_) => return Err(TranslateError::Encoding(i.word)),
+                    MemoryAddress::Literal(offset) => {
+                        literal = Some(i.pc.0.wrapping_add_signed(offset.bytes()));
+                        (OperandRegister::Zr, 0, bytes, bytes, None, None, None)
+                    }
                 }
             }
             InlineMemory::Pair(op) => {
@@ -1451,7 +1732,9 @@ impl Emitter {
         w.push(encode::stp(address, temp, SP, frame::SCRATCH as i32));
         w.push(encode::str(entry_ptr, SP, frame::SCRATCH_2));
         let mut stack_miss = None;
-        if let InlineMemory::DataCacheZero(rt_op) = op {
+        if let Some(at) = literal {
+            w.extend(materialize(address, at));
+        } else if let InlineMemory::DataCacheZero(rt_op) = op {
             // Align `Xt` down to `DC_ZVA_BYTES` without modifying `Xt` or NZCV.
             // Because `DC_ZVA_BYTES` divides 4096, the aligned block stays on
             // the same 4 KiB page as `Xt` and cannot straddle a page boundary.
@@ -1563,6 +1846,16 @@ impl Emitter {
                 address: MemoryAddress::Register { .. },
                 ..
             }) => w.push((i.word & !0x003f_ffe0) | (1 << 24) | (address << 5)),
+            // LDR and LDRSW have other opcodes for a literal: `opc` is in bits 31:30.
+            InlineMemory::Scalar(_) if literal.is_some() => {
+                let opcode = match i.word >> 30 {
+                    0 => 0xb940_0000,
+                    1 => 0xf940_0000,
+                    2 => 0xb980_0000,
+                    _ => return Err(TranslateError::Encoding(i.word)),
+                };
+                w.push(opcode | (address << 5) | rt);
+            }
             InlineMemory::Scalar(_) => w.push((i.word & !0x003f_ffe0) | (address << 5)),
             InlineMemory::Pair(_) => {
                 w.push((i.word & !0x01bf_83e0) | (0b10 << 23) | (address << 5))
@@ -1751,14 +2044,17 @@ pub(crate) fn emit_block_for_run(
             Instruction::SimdCopy(_) | Instruction::SimdCompute(_)
         )
     });
+    let words = entry_stub_for(simd);
+    let body = words.len();
     let mut e = Emitter {
-        words: entry_stub_for(simd),
+        words,
+        guest: (guest.start, guest.instructions.len() as u32),
+        body,
         exits: Vec::new(),
         sites: Vec::new(),
         chain_sites: Vec::new(),
         links,
     };
-    let body = e.words.len();
     let mut terminator = None;
     let mut inline_memory = false;
     let mut windows = guest.windows.iter().copied().peekable();
@@ -1794,6 +2090,36 @@ pub(crate) fn emit_block_for_run(
                 }
                 e.words.push(encode::ldr(s, SP, frame::SCRATCH));
             }
+            InstructionClass::Copy(CopyKind::Value(register, direction)) => {
+                let (rt, place) = (i.word & 31, register.place());
+                match direction {
+                    SystemDirection::Read if rt == 31 => {}
+                    SystemDirection::Read => e.words.push(encode::ldr(rt, SP, place)),
+                    SystemDirection::Write => {
+                        // Bits 0 to 31 are at the lower address.
+                        e.words.push(encode::str(rt, SP, place));
+                        if register.is_a_word() {
+                            e.words.push(encode::str_w(31, SP, place + 4));
+                        }
+                    }
+                }
+            }
+            InstructionClass::Copy(CopyKind::SelectStack(to)) => e.select_stack(to),
+            InstructionClass::Copy(CopyKind::OtherStack(direction)) => e.other_stack(i, direction),
+            InstructionClass::Copy(CopyKind::Clock) => e.clock(i),
+            InstructionClass::Copy(CopyKind::Synchronize) => {
+                e.synchronize(i);
+                // So that the frame has the count.
+                inline_memory = true;
+            }
+            InstructionClass::Copy(CopyKind::MaskInterrupts(bits)) => e.words.extend([
+                encode::stp(16, 17, SP, frame::SCRATCH as i32),
+                encode::ldr(16, SP, frame::DAIF),
+                encode::movz(17, bits.0.into(), 0),
+                encode::orr(16, 16, 17),
+                encode::str(16, SP, frame::DAIF),
+                encode::ldp(16, 17, SP, frame::SCRATCH as i32),
+            ]),
             InstructionClass::Copy(CopyKind::PcRelative) => {
                 let Instruction::Address(a) = i.instruction else {
                     return Err(TranslateError::Encoding(i.word));
@@ -2589,6 +2915,39 @@ mod inline_pair_tests {
 
     /// A window runs as it is only if the engine finds a register for the address. Then its load is copied. Otherwise it
     /// leaves for Rust, alone.
+    /// Both ways back: as a branch's own target, and as a jump's. A jump to elsewhere has no such way.
+    #[test]
+    fn a_loop_in_one_block_goes_straight_back() {
+        let start = ProgramCounter(0x4000);
+        // subs x9, x9, #1; then b.ne, b or b to the instruction after it.
+        for (last, back) in [
+            (0x54ff_ffe1, true),
+            (0x17ff_ffff, true),
+            (0x1400_0001, false),
+        ] {
+            let words = [0xf100_0529, last];
+            let guest = split_block(start, BlockLimits::default(), |pc| {
+                words.get((pc.0 - start.0) as usize / 4).copied()
+            });
+            let block = emit_block_for_run(&guest, Some(LinkBits::MOST)).unwrap();
+            let body = entry_stub().len();
+            assert_eq!(block.words[body], words[0]);
+            let to_body =
+                |(at, word): (usize, &u32)| *word == encode::b(4 * (body as i64 - at as i64));
+            // The one at the end is for whoever comes from another block.
+            let from_inside = block
+                .words
+                .iter()
+                .enumerate()
+                .filter(|&(at, word)| to_body((at, word)));
+            assert_eq!(
+                from_inside.count() == 2,
+                back,
+                "{last:#x}: it looked for itself"
+            );
+        }
+    }
+
     #[test]
     fn a_window_without_a_free_register_takes_the_slow_way() {
         const POLICY: InlineAccessPolicy = InlineAccessPolicy {
