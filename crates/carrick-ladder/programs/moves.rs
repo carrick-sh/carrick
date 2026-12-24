@@ -5,7 +5,7 @@
 //! in the old place does. Real Linux has answered that.
 //!
 //! **One question isn't here, because Linux has changed its mind.** With `MREMAP_FIXED` and the same length, 7.0 moves a range of
-//! several mappings, and 6.12 answers EFAULT, as the page says. `docs/linux.md` says what carrick does.
+//! several mappings, and 6.12 answers EFAULT, as the page says. Whoever writes the call has to choose.
 
 mod shared;
 use shared::*;
