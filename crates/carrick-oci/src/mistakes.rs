@@ -82,6 +82,8 @@ carrick_wire::mistakes! {
         "carrick-oci tree::a_layer_is_packed_in_pieces" says "ends in the middle of a file",
         "carrick-oci tree::a_damaged_file_is_refused" says "it should have been refused",
     ];
+    /// If the disk can't read a layer, the layer is called a bad one.
+    TheDiskIsNeverToBlame => ["carrick-oci tree::a_disk_that_fails_says_so" says "nobody can unpack the layer"];
     /// A layer that is packed with zstd is read as if it weren't packed.
     ZstdIsATarToo => ["carrick-oci tree::a_layer_in_zstd_is_refused" says "ends in the middle of a head"];
     /// The sum over a tar's head is no matter.
@@ -89,7 +91,7 @@ carrick_wire::mistakes! {
     /// A tar's extended head gets all the memory that it asks for.
     AnyHeadWillDo => [
         "carrick-oci tree::a_damaged_archive_is_refused" says "an extended head of more than",
-        "carrick-oci no_archive_stops_us_or_takes_too_much" says "memory allocation of",
+        "carrick-oci no_archive_stops_us_or_takes_too_much" says "it took",
     ];
     /// A number that has no room in its field in octal digits isn't read.
     EveryNumberIsOctal => ["carrick-oci tree::a_binary_number_is_a_number" says "a number that is none"];
@@ -98,6 +100,8 @@ carrick_wire::mistakes! {
         "carrick-oci tree::too_many_names_are_refused" says "it should have been refused",
         "carrick-oci the_worst_archives_take_what_they_may" says "it took",
     ];
+    /// A layer may name the same folder as often as its maker likes, and each time somebody goes all the way there.
+    NamesAgainAreFree => ["carrick-oci tree::too_many_names_are_refused" says "it should have been refused"];
     /// A name may lead upwards.
     DotsAreAName => [
         "carrick-oci tree::a_name_with_dots_is_refused" says "it should have been refused",

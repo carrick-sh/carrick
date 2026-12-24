@@ -11,17 +11,11 @@ use std::{
 static NOW: AtomicUsize = AtomicUsize::new(0);
 static MOST: AtomicUsize = AtomicUsize::new(0);
 
-/// Nobody gets more at once. Some systems would promise it and others not, and a test should end in the same way on all.
-const LARGEST: usize = 1 << 30;
-
 struct Counts;
 
-// SAFETY: it hands everything on to the system's allocator, and only counts. No memory is an answer that it may give.
+// SAFETY: it hands everything on to the system's allocator, and only counts.
 unsafe impl GlobalAlloc for Counts {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if layout.size() > LARGEST {
-            return std::ptr::null_mut();
-        }
         let now = NOW.fetch_add(layout.size(), SeqCst) + layout.size();
         MOST.fetch_max(now, SeqCst);
         // SAFETY: as the caller promises.

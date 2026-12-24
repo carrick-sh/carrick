@@ -24,12 +24,14 @@ pub struct TreeLimits {
     pub unpacked: u64,
     /// The most bytes of memory that all names together may take, with what belongs to each file beside its contents. A
     /// file counts for 512 bytes, and each of its names for 512 bytes and its length. Files that a later layer removes
-    /// count too. Beside that, up to 16 MiB are for the layer that is being read.
+    /// count too, and so does everything that a layer says twice. Beside that, up to 16 MiB are for the layer that is
+    /// being read.
     pub names: u64,
 }
 
 impl Default for TreeLimits {
-    /// A Mac can't map more than 64 GiB into a machine. And with a gibibyte there may be about a million files.
+    /// All images of a machine have 16 GiB together. The layers may have more, because later ones replace files. And
+    /// with a gibibyte there may be about a million files.
     fn default() -> TreeLimits {
         TreeLimits {
             unpacked: 64 << 30,
@@ -38,6 +40,8 @@ impl Default for TreeLimits {
     }
 }
 
+// `Mode`, `UserId` and `GroupId` are types of this crate, because it doesn't know `carrick-linux-abi`. Whoever packs a
+// tree for the machine turns them into `Mode`, `Uid` and `Gid` there, in one place, with a test that no value gets lost.
 /// Who may do what with a file: the lowest twelve bits that `stat` shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Mode(u16);
@@ -456,6 +460,7 @@ impl<'image> Tree<'image> {
     ) -> Result<(), Why> {
         let mut way = parts(name)?;
         let Some(last) = way.pop() else {
+            self.takes(&[])?;
             // Docker leaves the root's attributes as they are, whatever an archive says.
             return match what {
                 What::Folder if wrong!(TheRootIsAsItSays) => self.say(ROOT, attributes),
@@ -493,7 +498,13 @@ impl<'image> Tree<'image> {
             What::Folder => {
                 let there = self.folder(folder).and_then(|all| all.get(last)).copied();
                 let id = match there.filter(|&id| self.folder(id).is_some()) {
-                    Some(id) => id,
+                    Some(id) => {
+                        // It takes no memory, but time, and the way there may be long.
+                        if !wrong!(NamesAgainAreFree) {
+                            self.takes(&[])?;
+                        }
+                        id
+                    }
                     None => {
                         let id = self.add_folder()?;
                         self.give(folder, last, id)?;

@@ -180,7 +180,12 @@ impl<'a> Archive<'a> {
             return Err(self.from.bad(None, why));
         }
         let mut left = usize::try_from(size).unwrap_or(usize::MAX);
-        let mut text = Vec::with_capacity(left);
+        let mut text = Vec::with_capacity(if wrong!(AnyHeadWillDo) {
+            // Any host gives so much to somebody who doesn't touch it. With no memory there would be no verdict.
+            left.min(1 << 28)
+        } else {
+            left
+        });
         while left > 0 {
             let some = self.from.some()?;
             let some = some.get(..left).unwrap_or(some);

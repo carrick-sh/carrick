@@ -334,6 +334,24 @@ fn a_damaged_file_is_refused() {
     }
 }
 
+/// Then it isn't the image's fault. A folder opens like a file, and nobody can read it like one.
+#[test]
+fn a_disk_that_fails_says_so() {
+    let layer = tar(&[file("f", "x")]);
+    for how in [Packed::Plain, Packed::Gzip] {
+        let packed = pack(how, &layer);
+        let blob = Digest::of(&packed);
+        with(&image_of(&[(how, packed, &layer)]), |image, folder| {
+            let blob = folder.path().join("blobs").join(blob.hex());
+            fs::remove_file(&blob).unwrap();
+            fs::create_dir(&blob).unwrap();
+            let why = image.tree(&TreeLimits::default()).map(|_| ());
+            let why = why.expect_err("nobody can read it").to_string();
+            assert!(why.contains(blob.to_str().unwrap()), "{why}");
+        });
+    }
+}
+
 /// Every one of these fits its digest, so this is what somebody made.
 #[test]
 fn a_damaged_archive_is_refused() {
@@ -574,8 +592,13 @@ fn too_many_names_are_refused() {
         .collect();
     // Nobody keeps what a layer removes, but it was in memory.
     let marks: Vec<_> = (0..200).map(|n| file(&format!(".wh.f{n}"), "")).collect();
+    // These take no memory, and still nobody wants to read them for ever.
+    let again: Vec<_> = (0..200).map(|_| folder("d")).collect();
+    let roots: Vec<_> = (0..201).map(|_| folder("./")).collect();
     for made in [
         names(200),
+        image_with(&[tar(&again)]),
+        image_with(&[tar(&roots)]),
         folders,
         image_with(&[tar(&texts)]),
         image_with(&[tar(&extended)]),

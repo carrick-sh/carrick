@@ -155,6 +155,7 @@ impl<'a> Unpacked<'a> {
                 Ok(n) => n,
                 Err(why) => {
                     return Err(match self.from.source().failed.take() {
+                        Some(_) if wrong!(TheDiskIsNeverToBlame) => self.bad(None, "it's damaged"),
                         Some(why) => disk("read", self.layer.file())(why),
                         None if why.kind() == ErrorKind::UnexpectedEof => {
                             self.bad(None, "its file ends too early")
