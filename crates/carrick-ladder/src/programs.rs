@@ -247,12 +247,15 @@ pub const CHILDREN: &[Spec] = &[
     linux("pages"),
     linux("sleepers"),
     linux("ends"),
+    linux("costs"),
 ];
 
 /// Written from the manual pages alone: one for each call or family of calls, and named after it. Each asks its call what the page
 /// promises, and what real Linux says where the page leaves something open.
 ///
 /// What they say doesn't depend on who runs them, or where: root or not, in a container or not.
+///
+/// Those for calls of a later slice are in [`early`] until it begins.
 pub const MANUALS: &[Spec] = &[
     linux("getppid"),
     linux("getrandom"),
@@ -261,7 +264,7 @@ pub const MANUALS: &[Spec] = &[
     linux("wait4"),
 ];
 
-const fn linux(name: &'static str) -> Spec {
+pub(crate) const fn linux(name: &'static str) -> Spec {
     Spec {
         name,
         kind: ProgramKind::Linux,
@@ -416,6 +419,17 @@ const SLICE_2: &[Case] = &[
         name: "ends-exit",
         args: &["exit", "2000"],
         ..Case::plain("ends")
+    },
+    // What a round of these costs, `tests/children.rs` counts.
+    Case {
+        name: "costs-fork",
+        args: &["fork", "100", "3", "2", "4", "1"],
+        ..Case::plain("costs")
+    },
+    Case {
+        name: "costs-pipe",
+        args: &["pipe", "100"],
+        ..Case::plain("costs")
     },
     // What the manuals promise: `MANUALS`.
     Case::plain("getppid"),
