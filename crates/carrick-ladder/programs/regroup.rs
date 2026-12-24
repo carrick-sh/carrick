@@ -407,7 +407,16 @@ fn awake(words: &[u8], kinds: &[u8], script: &[u8], wait: Wait) {
     row.is_over(kinds, script)
 }
 
+/// All of this is about process 1. In a child the numbers would change from run to run, and nobody would do its part.
+fn has_to_be_process_1() {
+    if call(GETPID, []) != 1 {
+        say(b"this has to be process ", 1);
+        exit(2)
+    }
+}
+
 extern "C" fn main(stack: *const u64) -> ! {
+    has_to_be_process_1();
     try_what_the_others_need();
     // SAFETY: how many arguments there are is the first word on the stack: execve(2).
     let arguments = unsafe { *stack };
