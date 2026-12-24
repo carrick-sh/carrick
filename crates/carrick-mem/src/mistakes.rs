@@ -73,8 +73,11 @@ carrick_wire::mistakes! {
     AnEntryForgetsWhatIsBelow => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
         says "a map's entry is wrong about what is below it"];
     /// Both parts of a mapping that was cut have the pages of the first.
-    BothPartsBeginAtTheFirst => ["carrick-ladder rows::a_mapping_is_cut_anywhere"
-        says "PAGE: an entry names another page than the mapping"];
+    ///
+    /// So an entry and its set don't agree on a page any more. Two places look at that, `Space::frame_of` and
+    /// `Tables::change`, each with a sentence of its own. The test takes other random steps in each run, and they decide
+    /// which place comes first, also on a single CPU. Both sentences begin like this.
+    BothPartsBeginAtTheFirst => ["carrick-ladder rows::a_mapping_is_cut_anywhere" says "PAGE: an entry "];
     /// A part of a mapping may be run. The CPUs are told of the pages at the mapping's old beginning.
     ACutPublishesOtherPages => ["carrick-ladder a_cut_mappings_code_is_published"
         says "a CPU doesn't run what is in page"];
