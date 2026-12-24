@@ -71,9 +71,26 @@ allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
 ignore_without_reason = "warn"
 
-# A number that wraps stops the program, in the product too.
+# A number that wraps stops the program, in the product too. The other keys say what Cargo does anyway. They are here because
+# `build.rs` of `carrick-linux` says each line again when it builds the kernel for somebody else: their own Cargo config file could
+# change whatever isn't said.
 [profile.release]
 overflow-checks = true
+opt-level = 3
+debug = false
+split-debuginfo = "off"
+strip = "debuginfo"
+debug-assertions = false
+lto = false
+panic = "unwind"
+incremental = false
+codegen-units = 16
+rpath = false
+# That script says all of it for each crate too, and so for this one's own build script. Cargo makes a hash of how that is
+# built, and it is in the names of the kernel's symbols. With these two, the kernel is the same file here as there.
+[profile.release.package.carrick-kernel-linux]
+opt-level = 3
+codegen-units = 16
 
 # The ladder's own kernel: as fast as the product, and it stops when something that must be spent is dropped.
 [profile.checked]
@@ -104,4 +121,10 @@ opt-level = 3
 
 # The exhaustive flush model of `carrick-cpu-x86` explores millions of states; optimise its tests.
 [profile.test.package.carrick-cpu-x86]
+opt-level = 3
+
+# Every byte of a layer goes through these two. Unoptimised, they took most of the time of the tests that unpack.
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.sha2]
 opt-level = 3

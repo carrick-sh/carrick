@@ -15,7 +15,8 @@ use carrick_guest_linux::begin_heap;
 use carrick_ladder::{
     alone::{alone, stops},
     fake_cpu::{
-        Fake, FakeCpu, Refuse, Setup, Step, at_a_roots_end, at_look, frame_at, page_among_tables,
+        Fake, FakeCpu, Refuse, Setup, Step, at_a_roots_end, at_look, at_stack_flush, frame_at,
+        page_among_tables,
     },
     one_each::{OneEach, OwnSeat, Place, own_errands},
 };
@@ -126,6 +127,7 @@ mod rows {
         a_copy_carries_on_where_it_stopped: 200;
         a_copy_into_another_space: 200;
         a_copy_in_pieces_into_another_space: 200;
+        bytes_that_nobody_may_change: 100;
         what_a_space_refuses: 10;
         an_unmapped_page_is_gone_everywhere: 1_000;
         the_heap_grows_and_shrinks: 40;
@@ -547,6 +549,45 @@ fn stacks_go_while_others_come() {
                     cx.drain()
                 }
                 cx.round_done()
+            }
+            cx.meet();
+            if cx.cpu.0 == 0 {
+                nothing_is_out(cx, "all of them")
+            }
+            cx.meet()
+        })
+    })
+}
+/// In the middle of a flush another CPU wants more stacks than are spare. It gets places that nobody has had, because the old
+/// stacks may still be known. The fake CPU stops whoever maps a stack where one is still known.
+#[test]
+fn a_place_is_taken_until_the_flush_is_over() {
+    static FLUSH: Meeting = Meeting::new("a CPU takes stacks in the middle of a flush");
+    alone("a_place_is_taken_until_the_flush_is_over", || {
+        on(2, 16 << 20, 0, |cx| {
+            let take = |cx: &mut Cx| -> Vec<_> {
+                (0..=STACKS_STAY)
+                    .map(|_| memory().stacks.take(&mut cx.at).expect("a stack"))
+                    .collect()
+            };
+            let give = |cx: &mut Cx, all: Vec<KernelStack>| {
+                for stack in all {
+                    memory().stacks.give(&mut cx.at.lend(), stack)
+                }
+                cx.drain()
+            };
+            if cx.cpu.0 == 1 {
+                let mut comes = FLUSH.comes(1);
+                comes.wait();
+                let all = take(cx);
+                comes.come();
+                cx.meet();
+                give(cx, all)
+            } else {
+                let all = take(cx);
+                let mut stays = FLUSH.stays(1);
+                at_stack_flush(move || stays.stay(), || give(cx, all));
+                cx.meet()
             }
             cx.meet();
             if cx.cpu.0 == 0 {
@@ -1990,7 +2031,7 @@ fn a_kill_ends_a_change_within_a_turn() {
     /// For each page four page tables, and three times its place in the set.
     const EACH: u32 = 7;
     /// Before the first page it takes as many places in the list at most. Each is a piece of the heap, which looks once at that
-    /// piece's page.
+    /// piece's page. If no piece were free, the heap would cut a new page, and that's two looks more. Here one always is.
     const ROOMS: u32 = 3;
     #[derive(Clone, Copy, Debug)]
     enum How {

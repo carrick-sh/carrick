@@ -669,7 +669,7 @@ A thread in steps 1 to 3 is a member, and exec waits for it. That is the whole r
 
 ### 7.3 A Linux process, seen by its parent
 
-The parent's `Gate<Children>` holds each child's state. Changes happen under `FamilyL`, then the parent's gate, then `SIGCHLD`, in that order.
+The parent's `Gate<Children>` holds each child's state. Changes happen under `FamilyL`, then the parent's `SignalsL` for `SIGCHLD`, and in that same hold its gate.
 
 | State | Event | Next | Who is woken |
 |---|---|---|---|

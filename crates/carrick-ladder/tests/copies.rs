@@ -222,7 +222,7 @@ fn a_record_is_copied_once() {
 mod on_carrick {
     use carrick::{Machine, System};
     use carrick_arch::PAGE;
-    use carrick_bare::{alone, build_kernel};
+    use carrick_bare::{HangLimit, alone, build_kernel};
     use carrick_elf::Machine as Cpu;
     use carrick_ladder::{
         programs::{ASKS, TargetArch, committed_bytes},
@@ -232,10 +232,13 @@ mod on_carrick {
     use carrick_wire::{Count, How};
     use std::time::Duration;
 
+    /// Far longer than it takes.
+    const LIMIT: HangLimit = HangLimit::secs(30);
+
     /// The stream takes a piece whole or not at all, so nobody has to look at it before.
     #[test]
     fn a_write_copies_each_piece_once() {
-        alone(Duration::from_secs(30), || {
+        alone(LIMIT, || {
             let host = TargetArch::host().expect("one of our two CPUs");
             let file = committed_bytes(&ASKS, host).expect("its file");
             let (cpu, write) = if cfg!(target_arch = "x86_64") {
@@ -251,7 +254,7 @@ mod on_carrick {
             let life = |len: usize| {
                 let machine = Machine::builder(System::from_kernel_file(kernel.clone()));
                 let machine = machine.cpus(1).memory(64 << 20);
-                let machine = machine.start(Duration::from_secs(15)).expect("a machine");
+                let machine = machine.start(LIMIT.time() / 2).expect("a machine");
                 // As long in both, so that the program's stack is the same.
                 let call = format!("call:{write:x},1,{from:x},{len:04x}");
                 let running = machine.run(launch_file(file.clone(), "asks", &[&call]));
