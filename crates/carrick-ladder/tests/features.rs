@@ -69,6 +69,31 @@ fn a_call_that_is_off_is_no_gap() {
         stop(host)
     })
 }
+/// It asks for the same calls as its parent, which waits for it. If it had a feature that its parent hasn't, its calls would
+/// be gaps.
+#[test]
+fn a_child_has_its_parents_features() {
+    /// All that `fork` asks of `clone`: a signal when the child ends.
+    const SIGCHLD: u64 = 17;
+    alone("a_child_has_its_parents_features", || {
+        let mut host = boot_linux(2);
+        let mut steps = asks_for(all_calls());
+        let end = steps.pop().expect("the last one");
+        let wait = Step::Call([x86_64::SYS_WAIT4.into(), u32::MAX.into(), 0]);
+        let all = [
+            &[Step::Call([x86_64::SYS_CLONE.into(), SIGCHLD, 0])],
+            &steps[..],
+            &[wait, end],
+        ]
+        .concat();
+        let none = missing(&mut host, 1, without(Feature::ALL), &all);
+        assert_eq!(none, 0, "a child's gaps, with all of them off");
+        let every = 2 * all_calls().count() as u64;
+        let both = missing(&mut host, 2, Features::default(), &all);
+        assert_eq!(both, every, "two processes' gaps, with all of them on");
+        stop(host)
+    })
+}
 /// No host of ours can write such a payload.
 #[test]
 fn a_senseless_set_starts_nothing() {
