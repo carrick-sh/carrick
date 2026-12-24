@@ -55,8 +55,8 @@ fn a_program_hears_of_one_cpu() {
         // Floating point and vectors are 0 here, and that says that they are there.
         (ID_AA64PFR0_EL1, 0x11),
         (0xc028, 6),
-        // LSE and CRC32.
-        (ID_AA64ISAR0_EL1, 0x21_0000),
+        // LSE, CRC32, SHA-256, SHA-1, and AES with PMULL.
+        (ID_AA64ISAR0_EL1, 0x21_1120),
         (0xc038, 0x111_ff00_0000),
     ];
     assert_eq!(says, want);
@@ -64,7 +64,7 @@ fn a_program_hears_of_one_cpu() {
     let same = in_the_vector(|register| read(register).unwrap());
     assert_eq!(first, Some(same.into()), "the vector and the registers");
     assert_eq!([same, 0].map(|n| Some(Word::from(n))), [first, second]);
-    assert_eq!(same, 0x983);
+    assert_eq!(same, 0x9fb);
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

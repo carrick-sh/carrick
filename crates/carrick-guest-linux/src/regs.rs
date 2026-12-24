@@ -7,6 +7,7 @@ use carrick_arch::{Arch, ReadsId, UserRegs, UserVa};
 use carrick_elf::Machine;
 use carrick_linux_abi::{Answer, Call, ChildStack, Cpu, CpuCan, Errno, Feature, SegmentBase, Word};
 use carrick_mem::Sys;
+use carrick_wire::wrong;
 use core::ffi::CStr;
 
 pub trait LinuxRegs: UserRegs {
@@ -96,7 +97,7 @@ impl LinuxRegs for carrick_cpu_x86::Regs {
         Ok(())
     }
     fn base(extra: &mut Self::Extra, which: SegmentBase) -> Option<Base<'_>> {
-        let swapped = carrick_wire::wrong!(FsAndGsAreSwapped);
+        let swapped = wrong!(FsAndGsAreSwapped);
         Some(Base(match which {
             SegmentBase::Fs if !swapped => &mut extra.fs_base,
             SegmentBase::Gs if swapped => &mut extra.fs_base,
@@ -117,6 +118,9 @@ impl LinuxRegs for carrick_cpu_arm64::Regs {
         carrick_linux_abi::arm64_can()
     }
     fn hears(&mut self, asks: ReadsId) -> Heard {
+        if wrong!(NoIdRegisterAnswers) {
+            return Heard::Nothing;
+        }
         let Some(answer) = carrick_linux_abi::arm64_id(asks.from) else {
             return Heard::Nothing;
         };

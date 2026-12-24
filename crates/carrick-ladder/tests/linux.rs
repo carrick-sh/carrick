@@ -1131,8 +1131,8 @@ fn has_its_first_stack(who: &str, case: &Case, [out, err]: [&[u8]; 2]) {
     let same = if X86 {
         next()
     } else {
-        // The bits that `carrick_linux_abi` knows, and `tests/arm64_cpu.rs` there compares all of them.
-        can &= 0x983;
+        // The bits that `carrick_linux_abi` knows, and its `tests/arm64_cpu.rs` has their names.
+        can &= 0x9fb;
         let [features, instructions] = [next(), next()];
         let has = |register: u64, shift: u32, level| {
             let there = register >> shift & 0xf;
@@ -1141,6 +1141,10 @@ fn has_its_first_stack(who: &str, case: &Case, [out, err]: [&[u8]; 2]) {
         let all = [
             (0, has(features, 16, 0)),
             (1, has(features, 20, 0)),
+            (3, has(instructions, 4, 1)),
+            (4, has(instructions, 4, 2)),
+            (5, has(instructions, 8, 1)),
+            (6, has(instructions, 12, 1)),
             (7, has(instructions, 16, 1)),
             (8, has(instructions, 20, 2)),
             (11, true),
@@ -1235,6 +1239,14 @@ mod arm64_cpu {
                 sum >> 1 ^ if odd { polynomial } else { 0 }
             })
         }
+        /// A product without carries. The low half comes first.
+        fn product(one: u64, other: u64) -> [u64; 2] {
+            let bits = (0..64).filter(|bit| other >> bit & 1 == 1);
+            let all = bits.fold(0, |all, bit| all ^ u128::from(one) << bit);
+            [all as u64, (all >> 64) as u64]
+        }
+        // As the standard writes them, and the program reads them as numbers.
+        let bytes = |one: u64, other: u64| [one, other].map(u64::swap_bytes);
         let there = [0x0123_4567_89ab_cdef_u64, 0xfedc_ba98_7654_3210];
         let given = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888];
         // The two polynomials with their bits reversed: Ethernet's and Castagnoli's.
@@ -1245,6 +1257,15 @@ mod arm64_cpu {
             ("uses:1", [0, 1].map(|n| there[n].wrapping_add(given[n]))),
             ("uses:2", [first, second].map(u64::from)),
             ("uses:3", given),
+            // FIPS 197, appendix B: what is there after the first round's MixColumns.
+            (
+                "uses:4",
+                bytes(0x0466_81e5_e0cb_199a, 0x48f8_d37a_2806_264c),
+            ),
+            ("uses:5", product(there[0], given[0])),
+            // FIPS 180-4's example "abc", for SHA-1 and for SHA-256.
+            ("uses:6", [0xa999_3e36_4706_816a, 0xba3e_2571_7850_c26c]),
+            ("uses:7", [0xba78_16bf_8f01_cfea, 0x4141_40de_5dae_2223]),
         ];
         let case = |(word, both): (&str, [u64; 2])| Case {
             err: both.map(|n| format!("{}\n", n as i64)).concat(),

@@ -12,7 +12,15 @@ pub(crate) fn decode(word: u32) -> Option<SimdCompute> {
     if scalar_fp(word) {
         return Some(SimdCompute::FloatingPoint);
     }
-    vector_simd(word).then_some(SimdCompute::AdvancedSimd)
+    (vector_simd(word) || cipher(word)).then_some(SimdCompute::AdvancedSimd)
+}
+
+/// One step of AES, SHA-1 or SHA-256. PMULL of 64 bits is with the other products.
+fn cipher(word: u32) -> bool {
+    // Cryptographic AES: AESE, AESD, AESMC, AESIMC. Then three-register SHA, and two-register SHA.
+    (word & 0xfffe_0c00 == 0x4e28_0800 && matches!((word >> 12) & 31, 4..=7))
+        || (word & 0xffe0_8c00 == 0x5e00_0000 && (word >> 12) & 7 != 7)
+        || (word & 0xfffe_0c00 == 0x5e28_0800 && (word >> 12) & 31 <= 2)
 }
 
 fn scalar_fp(word: u32) -> bool {
@@ -169,7 +177,7 @@ fn vector_three_same(q: u32, u: u32, size: u32, opcode: u32) -> bool {
 fn vector_three_different(u: u32, size: u32, opcode: u32) -> bool {
     match (u, opcode) {
         (0, 9 | 11 | 13) => matches!(size, 1 | 2),
-        (0, 14) => size == 0, // PMULL of bytes; 64-bit polynomial requires FEAT_PMULL
+        (0, 14) => matches!(size, 0 | 3), // PMULL of bytes, or of 64 bits
         (0, 0..=13) | (1, 0..=8 | 10 | 12) => size < 3,
         _ => false,
     }

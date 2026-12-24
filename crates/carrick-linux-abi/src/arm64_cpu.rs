@@ -32,7 +32,7 @@ pub fn arm64_can() -> CpuCan {
     let is_shown = |field: &Field, level| {
         let value = arm64_id(IdRegister(field.register));
         value.is_some_and(|value| field.has(value, level))
-            || *field == AES && wrong!(TheVectorSaysMore)
+            && !(*field == CRC32 && wrong!(TheVectorForgetsOne))
     };
     let shown = BITS
         .iter()

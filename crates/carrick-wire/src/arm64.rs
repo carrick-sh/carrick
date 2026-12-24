@@ -57,9 +57,12 @@ const fn feature(name: &'static str, field: Field, level: u64) -> Feature {
 /// All that an arm64 program is told of its CPU, on every host. So whoever chooses its code by this chooses the same
 /// everywhere, and a CPU without one of them starts no machine. No field is here twice. `DESIGN.md`, "What a program sees
 /// of its CPU", says why it is these, and why nothing else is.
-pub const SHOWN: [Feature; 4] = [
+pub const SHOWN: [Feature; 7] = [
     feature("floating point (FEAT_FP)", FP, 0),
     feature("vectors (FEAT_AdvSIMD)", ADV_SIMD, 0),
+    feature("AES with PMULL (FEAT_AES and FEAT_PMULL)", AES, 2),
+    feature("SHA-1 (FEAT_SHA1)", SHA1, 1),
+    feature("SHA-256 (FEAT_SHA256)", SHA2, 1),
     feature("checksums (FEAT_CRC32)", CRC32, 1),
     feature("atomic instructions (FEAT_LSE)", ATOMIC, 2),
 ];

@@ -32,6 +32,10 @@ fn a_cpu_that_lacks_something_is_named() {
             "without floating point",
         ),
         (ID_AA64PFR0_EL1, 20, 0xf, "FEAT_AdvSIMD", "without vectors"),
+        (ID_AA64ISAR0_EL1, 4, 0, "FEAT_AES", "without AES"),
+        (ID_AA64ISAR0_EL1, 4, 1, "FEAT_PMULL", "with AES alone"),
+        (ID_AA64ISAR0_EL1, 8, 0, "FEAT_SHA1", "without SHA-1"),
+        (ID_AA64ISAR0_EL1, 12, 0, "FEAT_SHA256", "without SHA-256"),
         (ID_AA64ISAR0_EL1, 16, 0, "FEAT_CRC32", "without checksums"),
         (ID_AA64ISAR0_EL1, 20, 0, "FEAT_LSE", "without atomics"),
         (
