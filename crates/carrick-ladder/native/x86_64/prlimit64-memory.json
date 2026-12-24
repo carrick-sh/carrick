@@ -1,0 +1,19 @@
+{
+  "program": "prlimit64",
+  "arch": "x86_64",
+  "program_sha256": "7f3d8f567ac25a2acd6f59731a800ce24be63218dd285cc458ef546019b8a46f",
+  "args": [
+    "memory"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2121,
+  "stdout_sha256": "db7ed8dbddd8dda62cd433f70a330ba890348e843809e46ce605fed719035568",
+  "stdout": "3 pages to read and write\n    addresses 3\n    data 3\n3 to read\n    addresses 3\n    data 0\n3 for nothing\n    addresses 3\n    data 0\n3 for everything\n    addresses 3\n    data 3\n3 to write, which nobody reserves\n    addresses 3\n    data 3\n2 of those to read can be written now\n    addresses 0\n    data 2\none of them can't any more\n    addresses 0\n    data -1\nnor can the other one, which has been touched\n    addresses 0\n    data -1\none of the first 3 goes\n    addresses -1\n    data -1\none to write takes the place of one for nothing\n    addresses 0\n    data 1\nthe heap is a byte longer\n    addresses 1\n    data 1\nand 3 pages\n    addresses 2\n    data 2\none of them only to read\n    addresses 0\n    data -1\nand it's as short as before\n    addresses -3\n    data -2\nthe stack is 64 pages longer\n    addresses 64\n    data 0\nno address is left\n  a page -12\n  one for nothing -12\n  5 in place of 5 0\n  to read and write again 0\n  where something is -17\n  neither private nor shared -22\n  the heap can grow 0\n3 of the 5 have gone, and 2 are left\n  5 in place of 2, and of 3 holes -12\n  4 in place of 2, and of 2 holes 0\none of them has gone\n  the heap can grow by 2 0\n  by one 1\nit has far more than it may\n  2 in place of 2 -12\n  only to read 0\n  to read and write again 0\n  the heap in its last page 1\n  and back 1\n  a page goes 0\n  it has a child, and that maps a page -12\nno page is left that could be written\n  a page -12\n  one to read 0\n  can be written now -12\n  4 in place of 4 0\n  everything is allowed there 0\n  the heap can grow 0\nwhat gives way counts as if it could be written\n  2 to write in place of 2 to read 0\n  and of one to read and a hole -12\n3 are left\n  5 to write, and one of them can be -12\n    this one can be written 0\n    this one can be written 0\n    this one can be written 0\n    this one can be written -12\n    this one can be written -12\nit has far more than it may\n  4 in place of 4 -12\n  only to read 0\n  to read and write again -12\n  if it has too many addresses, too 0\nno data\n  the heap can grow 0\n  2 pages, up to the hard limit 0\n  one more -12\n  the hard one is 0 too, and it maps a page -12\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

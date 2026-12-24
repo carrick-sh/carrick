@@ -523,3 +523,8 @@ fn a_pipe_costs_exactly_this() {
         }
     })
 }
+
+#[test]
+fn trial_limits() {
+    alone(|| for cpus in [1, 2] { for name in ["prlimit64", "prlimit64-memory"] { as_on_linux(cpus, case(name)); } })
+}
