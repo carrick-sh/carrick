@@ -26,8 +26,8 @@ It gets its arguments, its environment and 16 random bytes, as on Linux. It runs
 root, as process 1 of a container of its own, as with `docker run`. If it ends, all
 others in there are killed. Its stack can grow to 8 MiB.
 
-It can run other programs with `execve`. There are no images yet, so you bring their files
-with the launch, each with a path (`Program::brings`). They come under the same rules.
+It is a file of an image, and so is all that it can see. It can run other programs of that
+image with `execve`, and they come under the same rules.
 
 A page of its memory is there once the program touches it, so it may have more than the
 machine. A program isn't started, with `StartError::NoMemory`, if
@@ -128,7 +128,7 @@ These work:
 | `prlimit64` | both | It reads all of the caller's own limits. A new limit for open files holds. Most others are taken and change nothing: one for the stack is for the next program, and the rest have nothing to count yet. ENOSYS for a change of the CPU time, the data, the address space or the number of processes, because nothing would hold it, and for any process but the caller. A hard limit never goes up (EPERM), not even for root |
 | `umask` | both | It remembers the mask. Nobody can make a file yet that would need it |
 | `uname` | both | All of it. See "Different on purpose" for what it says |
-| `execve` | both | It finds the files that came with the launch, each by exactly its path. Any other path is ENOENT. ENOEXEC for a script with `#!`, for a program that wants an interpreter, and for a file that couldn't be started either. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that. On Linux a child is an ordinary one for its parent from then on. Here it stays what `clone` has made it, so if that asked for no signal, a plain wait doesn't see it |
+| `execve` | both | It goes the same way to a file as `open`. A folder, or a file that nobody may run, is EACCES. ENOEXEC for a script with `#!`, for a program that wants an interpreter, and for a file that couldn't be started either. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that. On Linux a child is an ordinary one for its parent from then on. Here it stays what `clone` has made it, so if that asked for no signal, a plain wait doesn't see it |
 | `clone` | both | Only what `fork` does, also with another stack for the child. The flags are SIGCHLD, or 0 or a number that no signal has, and then the child sends nothing when it ends. ENOSYS for any other signal and for every other flag. So glibc's `fork()` fails, because it calls `clone` with more flags |
 | `fork` | x86-64 | All of it. The child has a copy of the memory, the descriptors, the umask, the limits, and what its parent has said about signals |
 | `wait4` | both | For one child, for a group, or for any, with every option. Nothing ever stops or goes on yet. ENOSYS if the usage is wanted |
@@ -268,7 +268,6 @@ any time.
 | **Addresses are the same in each run** | A program always finds its stack at the same address. One that can go anywhere is always 2^46 above the addresses in its file. On Linux it's somewhere else each time, and that makes a mistake in a program harder to misuse. **That protection is missing here** ([#4714](https://github.com/carrick-sh/carrick/issues/4714)) | A run that fails can be repeated exactly, and that is worth more while carrick is an experiment |
 | **Nothing at the lowest addresses** | A program with a part there doesn't start. On Linux the limit is a setting. Debian has the same number, and root may go below it | A null pointer must find nothing |
 | **Few segments** | A program with more than the limit doesn't start. Linux 6.12 has the same limit, and newer ones take more | Each part is compared with all the others, so a file with very many could keep the kernel busy |
-| **Zeros around the parts of a program** | A part may begin or end inside a page. The rest of that page is zero. Linux often shows what the file has there | A part is mapped as if it were alone. The specification leaves this open |
 | **`execve` looks at the whole file first** | If something in it is wrong, `execve` answers ENOEXEC and the old program goes on. For some mistakes Linux notices only when the old program is gone. Then it ends the process with SIGSEGV | Whoever asked hears what is wrong |
 | **Whoever writes first is served first** | A `write` that waits for room holds up all later ones to the same output. Linux lets a shorter one go past if it fits into the pipe's last page | Otherwise short lines could go past a long one for ever |
 | **A `write` that runs into a bad address** | It counts whole pages from where the buffer begins: with 5,000 good bytes it answers 4,096. Linux does so if the pipe is empty, and may answer something else if it isn't | On Linux it depends on how far the reader is, so no program can rely on it |

@@ -812,6 +812,8 @@ pub const HEAD: usize = 4096;
 - **`execve` from a path** uses 3.5's walk. The error of the walk comes before those of the strings, as in F5. `execfatalstatus` and `execvenonutf8` are its yardstick, and `forkserial` with 2.4.
 - **STACK.** F5's deepest path takes about 9,430 bytes on x86-64 and 8,610 on arm64, of the 12 KiB that are allowed (#4743). The walk ends before the loading begins, so the two don't add up. The head and the interpreter's path go into the heap, not on the stack.
 
+**The first cut** has a static program, from the image, for a launch and for `execve`. Its tests, in `carrick-guest-linux/src/load/tests.rs`, are `a_part_shows_its_file` (the same rows as `what_is_around_a_parts_bytes`, which asks Linux), `a_long_program_costs_what_a_short_one_does` and `whoever_asks_for_no_program_goes_on`; and `the_first_child` in the ladder has a whole start in numbers. *Planted:* `TextIsCopied`, `TheRestOfAPageStays`, `AFolderIsRun`. What isn't in it: the interpreter, `#!`, `PATH`, a folder to begin in, `StartError::NotFound`, and Linux's own numbers for a file that is no program (here all of them are ENOEXEC).
+
 *Tests:* on the fake CPU `a_part_shares_the_image`, `the_rest_of_a_part_is_zero`, `an_interpreter_gets_its_base`, `every_mistake_leaves_the_old_program`, `an_exec_is_killed_in_the_middle`, `a_script_of_scripts`. A `parse` of each head with each byte changed ends with an answer. *Planted:* `TextIsCopied`, `TheRestOfAPageStays`, `BaseIsForgotten`, `EntryIsTheInterpreters`, `AScriptKeepsItsFirstArgument`, `ALineIsReadToItsEnd`, `SixScripts`, `TheOldProgramIsGoneTooSoon`, `TheHeapIsBehindTheInterpreter`, `PathIsSearchedBackwards`.
 
 *Files that go* with the first cut: `exec::OfProcess`, `look_up`, and `Payload`'s files (3.1).
