@@ -1,0 +1,19 @@
+{
+  "program": "sigaltstack",
+  "arch": "x86_64",
+  "program_sha256": "c23fc8d5e77f55fa98028ececbefbd76a92899d15bb18f61df148cad19f25efc",
+  "args": [
+    "handler"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2474,
+  "stdout_sha256": "176bd191cb86773deb9b204ed9c00dd3ed10ac3b3c00e7561b0f4b9c2641e661",
+  "stdout": "SA_ONSTACK\n    it runs on 1\n      flags 1\n      at 1\n      size 65536\n    afterwards\n      flags 0\n      at 1\n      size 65536\nwithout SA_ONSTACK\n    it runs on 0\n      flags 0\n      at 1\n      size 65536\n    afterwards\n      flags 0\n      at 1\n      size 65536\nSA_ONSTACK, and there is no such stack\n    it runs on 0\n      flags 2\n      at 0\n      size 0\n    afterwards\n      flags 2\n      at 0\n      size 0\nSS_AUTODISARM\n    it runs on 1\n      flags 2\n      at 0\n      size 0\n    afterwards\n      flags 2147483648\n      at 1\n      size 65536\nSS_AUTODISARM, without SA_ONSTACK\n    it runs on 0\n      flags 2\n      at 0\n      size 0\n    afterwards\n      flags 2147483648\n      at 1\n      size 65536\na handler on that stack tries to change it\n    it runs on 1\n    another one -1\n      flags 1\n      at 1\n      size 65536\n    SS_DISABLE -1\n      flags 1\n      at 1\n      size 65536\n    one that is too small -1\n      flags 1\n      at 1\n      size 65536\n    a wrong flag -1\n      flags 1\n      at 1\n      size 65536\n    the same one -1\n      flags 1\n      at 1\n      size 65536\n    the same one, shorter -1\n      flags 1\n      at 1\n      size 65536\n    afterwards\n      flags 0\n      at 1\n      size 65536\na handler on that stack meets a second signal\n    it runs on 1\n    a second handler\n    it runs on 1\n      flags 1\n      at 1\n      size 65536\n      below the first one's 1\n    and the first one goes on\n    it runs on 1\n      flags 1\n      at 1\n      size 65536\n    afterwards\n      flags 0\n      at 1\n      size 65536\nthe second handler doesn't ask for that stack\n    it runs on 1\n    a second handler\n    it runs on 1\n      flags 1\n      at 1\n      size 65536\n      below the first one's 1\n    and the first one goes on\n    it runs on 1\n      flags 1\n      at 1\n      size 65536\n    afterwards\n      flags 0\n      at 1\n      size 65536\nSS_AUTODISARM, and the handler takes another stack\n    it runs on 1\n      flags 2\n      at 0\n      size 0\n    another one 0\n      flags 0\n      at 2\n      size 65536\n    a second handler\n    it runs on 2\n      flags 1\n      at 2\n      size 65536\n    afterwards\n      flags 2147483648\n      at 1\n      size 65536\na child has used up its stack, with SA_ONSTACK\n    it runs on 1\n    it ends with 1792\n  without SA_ONSTACK\n    it ends with 11\n  with SA_ONSTACK, and there is no such stack\n    it ends with 11\n  with SA_ONSTACK, and nothing is there\n    it ends with 11\na handler wants a stack where nothing is\n    the child ends with 11\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

@@ -244,6 +244,16 @@ fn how_they_wait() {
     }
     ended(child, 0);
     say_comes(b"  its parent has heard ");
+    // Others of the same user count too, so only 0 says the same everywhere.
+    title(b"no signal may wait with a value: RLIMIT_SIGPENDING is 0");
+    limit(RLIMIT_SIGPENDING, 0);
+    for signal in [SIGUSR1, 40] {
+        say(b"  signal ", signal as i64);
+        say(b"    rt_sigqueueinfo ", queue(me, signal, 9));
+        say_comes(b"    heard ");
+        say(b"    kill ", call(KILL, [me, signal]));
+        say_comes(b"    heard ");
+    }
 }
 /// Lets them come, and says what each has brought along.
 fn say_comes(words: &[u8]) {

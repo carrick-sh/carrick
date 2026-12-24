@@ -128,6 +128,15 @@ fn a_new_one() {
         say(b"  bit ", bit);
         say(b"    ", call(EPOLL_CREATE1, [1 << bit]));
     }
+    title(b"a child may have no more descriptors");
+    let child = fork();
+    if child == 0 {
+        limit(RLIMIT_NOFILE, 0);
+        say(b"  no flag ", call(EPOLL_CREATE1, []));
+        say(b"  a wrong flag ", call(EPOLL_CREATE1, [1]));
+        exit(0)
+    }
+    ended(child, 0);
 }
 fn the_list(path: &CStr) {
     let epoll = Epoll::new();
@@ -485,13 +494,7 @@ fn mistakes() {
             (b"  a closed descriptor ", gone, good, 1),
             (b"  -1 ", -1i64 as u64, good, 1),
             (b"  a pipe ", one, good, 1),
-            (b"  a closed descriptor, and room for 0 ", gone, good, 0),
-            (
-                b"  a closed descriptor, and the events in the kernel ",
-                gone,
-                KERNELS,
-                1,
-            ),
+            // A closed descriptor with a second mistake isn't asked: Linux 7.3 looks at the descriptor first, and 6.12 last.
             (b"  a pipe, and the events in the kernel ", one, KERNELS, 1),
         ] {
             say(words, wait(epoll, events, count));

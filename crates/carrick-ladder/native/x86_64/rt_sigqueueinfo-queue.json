@@ -1,0 +1,19 @@
+{
+  "program": "rt_sigqueueinfo",
+  "arch": "x86_64",
+  "program_sha256": "774355ba180260663651ae830219f184bdf1ff04e337ead63f46a3596bc81804",
+  "args": [
+    "queue"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1389,
+  "stdout_sha256": "444f8ad2d9e8ba5988be1e13a87731b534ce7f466f596c3e0b035a32453b1de6",
+  "stdout": "all are blocked. What comes, in this order\n  signal 41\n    with 1\n    0\n  signal 40\n    with 2\n    0\n  signal 12\n    with 3\n    0\n  signal 41\n    with 4\n    0\n  signal 10\n    with 5\n    0\n  signal 40\n    with 6\n    0\n  signal 12\n    with 7\n    0\n  signal 41\n    with 8\n    0\nwaiting are 4\n      10\n      12\n      40\n      41\n  heard 7\n    signal 10\n      code -1\n      with 5\n    signal 12\n      code -1\n      with 3\n    signal 40\n      code -1\n      with 2\n    signal 40\n      code -1\n      with 6\n    signal 41\n      code -1\n      with 1\n    signal 41\n      code -1\n      with 4\n    signal 41\n      code -1\n      with 8\nsome for the process, and some for its thread\n  heard 6\n    signal 10\n      code -1\n      with 12\n    signal 40\n      code -1\n      with 11\n    signal 41\n      code -1\n      with 13\n    signal 10\n      code -1\n      with 2\n    signal 40\n      code -1\n      with 1\n    signal 41\n      code -1\n      with 3\nkill, and then with a value\n  heard 3\n    signal 10\n      code 0\n    signal 40\n      code 0\n    signal 40\n      code -1\n      with 9\nwith a value, and then kill\n  heard 3\n    signal 10\n      code -1\n      with 9\n    signal 40\n      code -1\n      with 9\n    signal 40\n      code 0\nfour wait, and somebody ignores the signal\n  waiting are 0\n  heard 0\na new process has none of them\n  waiting are 0\n  its parent has heard 1\n    signal 40\n      code -1\n      with 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

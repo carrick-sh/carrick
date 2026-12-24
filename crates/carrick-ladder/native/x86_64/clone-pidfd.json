@@ -1,0 +1,19 @@
+{
+  "program": "clone",
+  "arch": "x86_64",
+  "program_sha256": "a4501638fddc561ae343fac8838e04cade9b0ed3d5e056a871d3dd52194329bd",
+  "args": [
+    "pidfd"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 481,
+  "stdout_sha256": "67a2c601f97ec60d2f94909b9f6678df026af57c23633931f89da6c4dacc440e",
+  "stdout": "CLONE_PIDFD\n  the child sees nothing there 1\n  it has no such descriptor -9\n  it's the first number that is free 1\n  it goes with an `execve` 1\n  while the child runs, one can read there 0\n  a wait for it, and it stays there 0\n    one can read there now 1\n  another wait 0\n    it was this child 1\n  one more -10\n  nowhere -14\n    a wait for any child -10\n  in the kernel -14\n    a wait for any child -10\n  no descriptor has come of it 1\n  nowhere, and with CLONE_PARENT_SETTID -22\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

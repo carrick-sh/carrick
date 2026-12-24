@@ -1,0 +1,19 @@
+{
+  "program": "clone",
+  "arch": "x86_64",
+  "program_sha256": "a4501638fddc561ae343fac8838e04cade9b0ed3d5e056a871d3dd52194329bd",
+  "args": [
+    "shares"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1374,
+  "stdout_sha256": "3186a42e260962f137d1d1c892e19bf0cd8d43be41a3f4e9c5e22b6ff7b6e0cc",
+  "stdout": "CLONE_VM\n  memory that the child has changed 1\n  a page that it has given back -14\n  a descriptor that it has opened is there 0\n  one that it has closed is still there 1\n  the umask that it has set: 63 18\n  what it wants to happen with a signal 0\n  what it blocks 0\nCLONE_VM and CLONE_FILES\n  memory that the child has changed 1\n  a page that it has given back -14\n  a descriptor that it has opened is there 1\n  one that it has closed is still there 0\n  the umask that it has set: 63 18\n  what it wants to happen with a signal 0\n  what it blocks 0\nCLONE_VM and CLONE_FS\n  memory that the child has changed 1\n  a page that it has given back -14\n  a descriptor that it has opened is there 0\n  one that it has closed is still there 1\n  the umask that it has set: 63 63\n  what it wants to happen with a signal 0\n  what it blocks 0\nCLONE_VM and CLONE_SIGHAND\n  memory that the child has changed 1\n  a page that it has given back -14\n  a descriptor that it has opened is there 0\n  one that it has closed is still there 1\n  the umask that it has set: 63 18\n  what it wants to happen with a signal 1\n  what it blocks 0\nnothing\n  memory that the child has changed 0\n  a page that it has given back 0\n  a descriptor that it has opened is there 0\n  one that it has closed is still there 1\n  the umask that it has set: 63 18\n  what it wants to happen with a signal 0\n  what it blocks 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

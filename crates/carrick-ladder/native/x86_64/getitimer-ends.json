@@ -1,0 +1,19 @@
+{
+  "program": "getitimer",
+  "arch": "x86_64",
+  "program_sha256": "5f2b12124db7512595570c25240b5ec78d066910bd1e3e383916d8b6c0d32456",
+  "args": [
+    "ends"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 768,
+  "stdout_sha256": "30289ef02a5d9fc969706d742471d35e67c0af02751c4fe403f6062c7af8a1b8",
+  "stdout": "ITIMER_REAL, 2 milliseconds, once\n  a long time after that, this is left 0\n  comes 14\n    errno 0\n    code 128\n    the rest is 0 1\nand then every 2 milliseconds\n  comes 14\n    errno 0\n    code 128\n    the rest is 0 1\n  comes 14\n    errno 0\n    code 128\n    the rest is 0 1\n  comes 14\n    errno 0\n    code 128\n    the rest is 0 1\n  every so many microseconds 2000\n  what is left of it 0\nITIMER_VIRTUAL, 2 milliseconds that this program works\n  comes 26\n    errno 0\n    code 128\n    the rest is 0 1\n  what is left 0\nITIMER_PROF\n  comes 27\n    errno 0\n    code 128\n    the rest is 0 1\n  what is left 0\n100 seconds of work, and this program sleeps for 50 milliseconds\n  ITIMER_REAL 1\n  ITIMER_VIRTUAL 0\n  ITIMER_PROF 0\na child has no handler, and sleeps\n  it ends with 14\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

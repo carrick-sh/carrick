@@ -1,0 +1,19 @@
+{
+  "program": "getitimer",
+  "arch": "x86_64",
+  "program_sha256": "5f2b12124db7512595570c25240b5ec78d066910bd1e3e383916d8b6c0d32456",
+  "args": [
+    "alarm"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 636,
+  "stdout_sha256": "ae9d163c4573db1c642905267c6683d8a247a07b9a25448403c55b7c663f5405",
+  "stdout": "alarm of 1000 seconds, and there was none 0\n  it's the timer ITIMER_REAL\n    nearly all is left 1\n    and then 0\nanother one says what was left of the first 1\n0 stops it, and says what was left 1\n  the timer is now 0\n0, and there is none 0\na timer that comes again and again: alarm says what was left 1\n  it comes only once now 1\n1.2 seconds are left, and it says 1\nlarge numbers\n  2^31 - 1 0\n    about so much was left 2147483647\n  2^31 0\n    about so much was left 2147483648\n  2^32 - 1 0\n    about so much was left 4294967295\n  2^32 + 1000 0\n    about so much was left 1000\nit comes\n  14\n    errno 0\n    code 128\n    the rest is 0 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

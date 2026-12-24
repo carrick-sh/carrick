@@ -569,6 +569,7 @@ pub const NANOSLEEP: u64 = number(35, 101);
 /// begun to sleep: if a signal has come too early, the next one comes. In between, the parent gets on.
 pub struct Caller {
     child: u64,
+    signal: u64,
     enough: Together,
 }
 impl Caller {
@@ -576,23 +577,33 @@ impl Caller {
     pub fn new(signal: u64) -> Caller {
         let enough = Together::new();
         let parent = must(call(GETPID, []));
-        // Without that, the parent would sleep forever.
+        let millisecond = [0u64, 1_000_000];
+        let sleep = || must(call(NANOSLEEP, [millisecond.as_ptr() as u64]));
+        // Without these two, the parent would sleep forever.
         must(call(KILL, [parent, 0]));
+        sleep();
         let child = fork();
         if child == 0 {
             while enough.get() == 0 {
                 must(call(KILL, [parent, signal]));
-                let millisecond = [0u64, 1_000_000];
-                must(call(NANOSLEEP, [millisecond.as_ptr() as u64]));
+                sleep();
             }
             exit(0)
         }
-        Caller { child, enough }
+        Caller {
+            child,
+            signal,
+            enough,
+        }
     }
+    /// It may send one more until it has gone. That one is blocked, or it would end the wait for the child.
     #[track_caller]
     pub fn enough(self) {
         self.enough.add();
-        ended(self.child, 0)
+        let before = blocked();
+        block_only(before | only(self.signal));
+        ended(self.child, 0);
+        block_only(before)
     }
 }
 /// A handler that does nothing. Its signal only ends a sleep.
@@ -626,8 +637,10 @@ pub struct Thread {
 /// A thread needs so much for its stack.
 const STACK: usize = 4 * PAGE;
 unsafe extern "C" {
-    /// `clone`. The new thread takes its function and an argument for it from its stack.
-    fn new_thread(flags: u64, stack: u64, parent: u64, child: u64) -> i64;
+    /// `clone`. Whoever is new takes its function and an argument for it from its stack.
+    fn new_thread(flags: u64, stack: u64, parent: u64, child: u64, tls: u64) -> i64;
+    /// `clone3`. The stack in its structure ends with the same two.
+    fn new_thread_3(arguments: u64, len: u64) -> i64;
 }
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
@@ -635,6 +648,11 @@ core::arch::global_asm!(
     "new_thread:",
     "mov r10, rcx",
     "mov eax, 56",
+    "jmp 1f",
+    ".globl new_thread_3",
+    "new_thread_3:",
+    "mov eax, 435",
+    "1:",
     "syscall",
     "test rax, rax",
     "jz 2f",
@@ -649,9 +667,15 @@ core::arch::global_asm!(
 core::arch::global_asm!(
     ".globl new_thread",
     "new_thread:",
-    "mov x4, x3",
-    "mov x3, xzr",
+    "mov x9, x3",
+    "mov x3, x4",
+    "mov x4, x9",
     "mov x8, #220",
+    "b 1f",
+    ".globl new_thread_3",
+    "new_thread_3:",
+    "mov x8, #435",
+    "1:",
     "svc #0",
     "cbz x0, 2f",
     "ret",
@@ -660,49 +684,102 @@ core::arch::global_asm!(
     "blr x9",
     "brk #1",
 );
+/// A stack for somebody new who does this, and then ends alone. The answer is where it begins, which is its end. It is never given
+/// back.
+#[track_caller]
+fn a_stack_for(does: extern "C" fn(u64), with: u64) -> u64 {
+    const READ_WRITE: u64 = 3;
+    const PRIVATE_ANONYMOUS: u64 = 0x22;
+    extern "C" fn first(what: *const [u64; 2]) {
+        // SAFETY: that is what is put there below, and the function is a `does`.
+        let (does, with) = unsafe {
+            let [does, with] = *what;
+            (core::mem::transmute::<u64, extern "C" fn(u64)>(does), with)
+        };
+        does(with);
+        call(EXIT, []);
+    }
+    let len = STACK as u64;
+    let args = [0, len, READ_WRITE, PRIVATE_ANONYMOUS, u64::MAX, 0];
+    let top = must(call(MMAP, args)) + len - 32;
+    let what = [
+        first as *const () as u64,
+        top + 16,
+        does as *const () as u64,
+        with,
+    ];
+    // SAFETY: the memory is there, and nobody else has it.
+    unsafe { (top as *mut [u64; 4]).write(what) };
+    top
+}
+/// `clone`, for somebody who does this on a stack of its own, and then ends alone. The answer is what the call says.
+pub fn clone_does(flags: u64, places: [u64; 3], does: extern "C" fn(u64), with: u64) -> i64 {
+    let [parent, child, tls] = places;
+    // SAFETY: it has a stack of its own, and never returns.
+    unsafe { new_thread(flags, a_stack_for(does, with), parent, child, tls) }
+}
+/// The structure of `clone3`, with the names of the page.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CloneArgs {
+    pub flags: u64,
+    pub pidfd: u64,
+    pub child_tid: u64,
+    pub parent_tid: u64,
+    pub exit_signal: u64,
+    pub stack: u64,
+    pub stack_size: u64,
+    pub tls: u64,
+    pub set_tid: u64,
+    pub set_tid_size: u64,
+    pub cgroup: u64,
+}
+impl CloneArgs {
+    pub const FORK: CloneArgs = CloneArgs {
+        flags: 0,
+        pidfd: 0,
+        child_tid: 0,
+        parent_tid: 0,
+        exit_signal: SIGCHLD,
+        stack: 0,
+        stack_size: 0,
+        tls: 0,
+        set_tid: 0,
+        set_tid_size: 0,
+        cgroup: 0,
+    };
+    /// `clone3`, for somebody who does this on a stack of its own, and then ends alone.
+    pub fn does(mut self, does: extern "C" fn(u64), with: u64) -> i64 {
+        let top = a_stack_for(does, with);
+        self.stack_size = STACK as u64 - 32;
+        self.stack = top - self.stack_size;
+        // SAFETY: it has a stack of its own, and never returns.
+        unsafe { new_thread_3(&raw const self as u64, size_of::<CloneArgs>() as u64) }
+    }
+}
+pub const CLONE_VM: u64 = 0x100;
+pub const CLONE_FS: u64 = 0x200;
+pub const CLONE_FILES: u64 = 0x400;
+pub const CLONE_SIGHAND: u64 = 0x800;
+pub const CLONE_THREAD: u64 = 0x1_0000;
+pub const CLONE_PARENT_SETTID: u64 = 0x10_0000;
+pub const CLONE_CHILD_CLEARTID: u64 = 0x20_0000;
+/// What makes a thread of the same process.
+pub const A_THREAD: u64 = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
 impl Thread {
     /// It does this, and then it ends.
     #[track_caller]
     pub fn new(does: extern "C" fn(u64), with: u64) -> Thread {
-        const VM: u64 = 0x100;
-        const FS: u64 = 0x200;
-        const FILES: u64 = 0x400;
-        const SIGHAND: u64 = 0x800;
-        const THREAD: u64 = 0x1_0000;
-        const PARENT_SETTID: u64 = 0x10_0000;
-        const CHILD_CLEARTID: u64 = 0x20_0000;
-        const READ_WRITE: u64 = 3;
-        const PRIVATE_ANONYMOUS: u64 = 0x22;
-        extern "C" fn first(what: *const [u64; 2]) {
-            // SAFETY: `new` has put both there, and the function is a `does`.
-            let (does, with) = unsafe {
-                let [does, with] = *what;
-                (core::mem::transmute::<u64, extern "C" fn(u64)>(does), with)
-            };
-            does(with);
-            call(EXIT, []);
-        }
-        let len = STACK as u64;
-        let args = [0, len, READ_WRITE, PRIVATE_ANONYMOUS, u64::MAX, 0];
-        let stack = must(call(MMAP, args));
-        // The stack begins at its end. Above what the new thread takes first is what it is to do, and then its number.
-        let top = (stack + len - 48) as *mut u64;
-        let what = [
-            first as *const () as u64,
-            top as u64 + 16,
-            does as *const () as u64,
-            with,
-            1,
-        ];
-        // SAFETY: the stack is there, nobody else has it, and it is never given back.
-        let here = unsafe {
-            top.cast::<[u64; 5]>().write(what);
-            &*top.add(4).cast::<AtomicU32>()
-        };
-        let number = &raw const *here as u64;
-        let flags = VM | FS | FILES | SIGHAND | THREAD | PARENT_SETTID | CHILD_CLEARTID;
-        // SAFETY: it has a stack of its own, and `first` never returns.
-        let id = must(unsafe { new_thread(flags, top as u64, number, number) });
+        // A place of its own, which nobody uses again.
+        let here = Together::new();
+        let number = &raw const *here.0 as u64;
+        let flags = A_THREAD | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
+        // Without this call, nobody could wait for the thread. Whether `join` makes it is luck: the thread may have gone.
+        const WAKE: u64 = 1;
+        must(call(FUTEX, [number, WAKE, 1]));
+        let id = must(clone_does(flags, [number, number, 0], does, with));
+        // SAFETY: the page stays there, it has room for this number, and everybody uses it as one.
+        let here = unsafe { &*(number as *const AtomicU32) };
         Thread { id, here }
     }
     /// Waits until it has gone.
@@ -755,12 +832,13 @@ pub fn send(signal: u64) {
     must(call(KILL, [me, signal]));
 }
 /// Sends a process a signal with this value, as sigqueue(3) does.
+#[track_caller]
 pub fn queue(process: u64, signal: u64, value: u64) -> i64 {
     const SI_QUEUE: i32 = -1;
     let info = Info {
         code: SI_QUEUE,
-        pid: call(GETPID, []) as i32,
-        uid: call(GETUID, []) as u32,
+        pid: must(call(GETPID, [])) as i32,
+        uid: must(call(GETUID, [])) as u32,
         value,
         ..Info::EMPTY
     };
@@ -798,4 +876,52 @@ impl Writer {
     pub fn descriptor(&self) -> u64 {
         self.0
     }
+}
+
+/// Counts what a handler hears, for this process and its children.
+#[derive(Clone, Copy)]
+pub struct Counts(Together);
+static COUNTS: AtomicUsize = AtomicUsize::new(0);
+impl Counts {
+    #[track_caller]
+    pub fn new() -> Counts {
+        let counts = Together::new();
+        COUNTS.store(&raw const *counts.0 as usize, Ordering::SeqCst);
+        Counts(counts)
+    }
+    /// The handler that counts.
+    pub fn action(self, flags: u64) -> Action {
+        extern "C" fn count(_: i32) {
+            // SAFETY: `new` has put it there, and its page never goes away.
+            unsafe { &*(COUNTS.load(Ordering::SeqCst) as *const AtomicUsize) }
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        Action {
+            handler: count as *const () as u64,
+            flags: flags | SA_RESTORER,
+            ..Action::heard(0)
+        }
+    }
+    /// Comes back when the handler has run so often since now.
+    #[track_caller]
+    pub fn wait_for_more(self, more: usize) {
+        let enough = self.0.get() + more;
+        while self.0.get() < enough {
+            must(call(SCHED_YIELD, []));
+        }
+    }
+}
+
+/// getrlimit(2): no descriptor may get this number, or a higher one. Those that are there stay.
+pub const RLIMIT_NOFILE: u64 = 7;
+/// So many signals of this user may wait, if something is told with them.
+pub const RLIMIT_SIGPENDING: u64 = 11;
+/// This process and its children may have no more than that. The most that one may ask for stays as it is.
+#[track_caller]
+pub fn limit(what: u64, most: u64) {
+    let mut both = [0u64; 2];
+    let at = &raw mut both as u64;
+    must(call(PRLIMIT64, [0, what, 0, at]));
+    both[0] = most;
+    must(call(PRLIMIT64, [0, what, at]));
 }

@@ -1,0 +1,19 @@
+{
+  "program": "futex",
+  "arch": "x86_64",
+  "program_sha256": "99bb0414b9a854b135bd6b36214417bac7d334c316949fa3e9602d6ed723d18d",
+  "args": [
+    "robust"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 474,
+  "stdout_sha256": "331c0119da9998a0e1276b1b891f41c41ba2874f665fbff49b5a935d19715292",
+  "stdout": "a thread ends, and has locks\n  its lock\n    FUTEX_OWNER_DIED 1\n    FUTEX_WAITERS 0\n    there is an owner 0\n  its lock, and somebody waits for it\n    FUTEX_OWNER_DIED 1\n    FUTEX_WAITERS 1\n    there is an owner 0\n  somebody else's\n    FUTEX_OWNER_DIED 0\n    FUTEX_WAITERS 0\n    there is an owner 1\n  the one that it is about to take\n    FUTEX_OWNER_DIED 1\n    FUTEX_WAITERS 0\n    there is an owner 0\ntwo sleep, and the owner ends\n  so many sleep still 1\n  FUTEX_OWNER_DIED 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

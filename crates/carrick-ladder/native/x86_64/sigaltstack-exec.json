@@ -1,0 +1,19 @@
+{
+  "program": "sigaltstack",
+  "arch": "x86_64",
+  "program_sha256": "c23fc8d5e77f55fa98028ececbefbd76a92899d15bb18f61df148cad19f25efc",
+  "args": [
+    "exec"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 219,
+  "stdout_sha256": "695e88e1ea684355c8d518b8020a5b695e300694b62dd87eebef475d7f11c331",
+  "stdout": "a child has its parent's\n      flags 2147483648\n      at 1\n      size 65536\nits parent has it still\n      flags 2147483648\n      at 1\n      size 65536\na new program begins\n      flags 2147483650\n      at 0\n      size 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

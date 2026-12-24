@@ -1,0 +1,19 @@
+{
+  "program": "epoll",
+  "arch": "x86_64",
+  "program_sha256": "69521395864f7d7d03643e326ef4ee335287a06b9a10185f66c18a1f342dff3f",
+  "args": [
+    "signals"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 701,
+  "stdout_sha256": "ffe846ed41cf8a083cc2597970bb58e175e2088b3147df27a06c93ce835b0d7d",
+  "stdout": "SIGUSR1 is blocked, and has come. Meanwhile, no signal is blocked\n  for ever -4\n    heard 1\n      10\n    blocked 1\n      10\n    waiting 0\n  no time 0\n    heard 0\n    blocked 1\n      10\n    waiting 1\n      10\nwrong sets\n  no set 0\n  no set, and length 0 0\n  no set, and length 4 0\n  length 0 -22\n  length 4 -22\n  length 16 -22\n  length 2^32 + 8 -22\n  nowhere -14\n  nowhere, and length 4 -22\n    heard 0\n    blocked 1\n      10\n    waiting 1\n      10\n  a closed epoll, and a set nowhere -14\nSIGUSR1 has come, and there is an event too\n  for ever 1\n    heard 0\n    blocked 1\n      10\n    waiting 1\n      10\n  nobody blocks it any more: heard 1\n      10\nSIGUSR1 comes again and again -4\nwith SA_RESTART -4\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

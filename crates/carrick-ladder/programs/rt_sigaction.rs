@@ -403,33 +403,19 @@ fn ignored() {
 }
 /// SA_RESTART says whether a `read` that waits goes on after a signal: signal(7).
 fn restart() {
-    let counts = Together::new();
-    static COUNTS: AtomicUsize = AtomicUsize::new(0);
-    COUNTS.store(&raw const counts as usize, Ordering::Relaxed);
-    extern "C" fn count(_: i32) {
-        // SAFETY: `counts` is there as long as this handler is set.
-        unsafe { *(COUNTS.load(Ordering::Relaxed) as *const Together) }.add();
-    }
-    let counting = |flags: u64| Action {
-        handler: count as *const () as u64,
-        flags: flags | SA_RESTORER,
-        ..Action::heard(0)
-    };
+    let counts = Counts::new();
     let mut got = 0;
     title(b"a `read` waits, and signals come");
-    counting(0).set(SIGUSR1);
+    counts.action(0).set(SIGUSR1);
     let caller = Caller::new(SIGUSR1);
     say(b"  without SA_RESTART ", Pipe::silent().read_to(&mut got));
     caller.enough();
-    counting(SA_RESTART).set(SIGUSR1);
+    counts.action(SA_RESTART).set(SIGUSR1);
     let pipe = Pipe::new();
-    let before = counts.get();
     let child = fork();
     if child == 0 {
         // Its parent hears some more first.
-        while counts.get() < before + 20 {
-            must(call(SCHED_YIELD, []));
-        }
+        counts.wait_for_more(20);
         pipe.writer().give(7);
         exit(0)
     }
@@ -500,9 +486,7 @@ fn children() {
         if child == 0 {
             send(SIGSTOP);
             pipe.writer().give(1);
-            loop {
-                call(NANOSLEEP, [[1u64, 0].as_ptr() as u64]);
-            }
+            exit(Pipe::silent().read_to(&mut 0).unsigned_abs())
         }
         // The signal comes first here. A wait may already see what has happened to the child when its signal is still on its way.
         let tells = |words: &[u8], options: u64, comes: bool| {

@@ -1,0 +1,19 @@
+{
+  "program": "rt_sigaction",
+  "arch": "x86_64",
+  "program_sha256": "818368982f973feb182b940ff67c7bcd089a400e1056c482baa726a6f75b5b1e",
+  "args": [
+    "fault"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 738,
+  "stdout_sha256": "1a011f65de2597c153b3f74aac64b3a236ac7582d920992acca81b895414bdc1",
+  "stdout": "a read where nothing is\n  has read 0\n    signal 11\n      errno 0\n      code 1\n      the address is right 1\na write where nothing is\n  has written 7\n    signal 11\n      errno 0\n      code 1\n      the address is right 1\na write where one may only read\n  has written 8\n    signal 11\n      errno 0\n      code 2\n      the address is right 1\na read where one may do nothing\n  has read 0\n    signal 11\n      errno 0\n      code 2\n      the address is right 1\na call with an address there -14\n  heard 0\na read where nothing is\n  by default, a child ends with 11\n  SIGSEGV is ignored 11\n  it's blocked 11\nsomebody sends SIGSEGV\n  it can be ignored\n    signal 11\n      errno 0\n      code 0\n      from whom it should be 1\n      from the right user 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

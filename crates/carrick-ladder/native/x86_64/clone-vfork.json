@@ -1,0 +1,19 @@
+{
+  "program": "clone",
+  "arch": "x86_64",
+  "program_sha256": "a4501638fddc561ae343fac8838e04cade9b0ed3d5e056a871d3dd52194329bd",
+  "args": [
+    "vfork"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 284,
+  "stdout_sha256": "21a3d17afe51fd6a474edb12352b6930f94f00f738b5de1bb2d20ae3f3b78bd2",
+  "stdout": "CLONE_VFORK. Its child takes a while\n  its child is through with it 1\n  the same with CLONE_VM 1\n  its child runs another program after a while\n    it's through with this one 1\n    it hasn't ended 0\n  another thread goes on meanwhile. The child waits for it\n    the thread has said 3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

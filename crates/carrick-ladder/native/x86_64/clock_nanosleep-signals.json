@@ -1,0 +1,19 @@
+{
+  "program": "clock_nanosleep",
+  "arch": "x86_64",
+  "program_sha256": "85de8be341082af4fdeee3d6e4dda52b5db2cc9c76d4879e4f4c2cc2416da049",
+  "args": [
+    "signals"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1841,
+  "stdout_sha256": "553fcaf3ebdfdc7dacaffa2b4214c022c61ed4fe3cc07c2bfc01fa7dd4d3b37f",
+  "stdout": "a handler hears a signal, again and again\n  CLOCK_REALTIME \n    1000 seconds -4\n      nearly all of it is left 1\n    nobody wants to know what is left -4\n    what is left goes nowhere -14\n    TIMER_ABSTIME -4\n      it says what is left 0\n  CLOCK_MONOTONIC \n    1000 seconds -4\n      nearly all of it is left 1\n    nobody wants to know what is left -4\n    what is left goes nowhere -14\n    TIMER_ABSTIME -4\n      it says what is left 0\n  CLOCK_BOOTTIME \n    1000 seconds -4\n      nearly all of it is left 1\n    nobody wants to know what is left -4\n    what is left goes nowhere -14\n    TIMER_ABSTIME -4\n      it says what is left 0\n  CLOCK_TAI \n    1000 seconds -4\n      nearly all of it is left 1\n    nobody wants to know what is left -4\n    what is left goes nowhere -14\n    TIMER_ABSTIME -4\n      it says what is left 0\nwith SA_RESTART\n  CLOCK_REALTIME \n    1000 seconds -4\n      nearly all of it is left 1\n    nobody wants to know what is left -4\n    what is left goes nowhere -14\n    TIMER_ABSTIME -4\n      it says what is left 0\n  CLOCK_MONOTONIC \n    1000 seconds -4\n      nearly all of it is left 1\n    nobody wants to know what is left -4\n    what is left goes nowhere -14\n    TIMER_ABSTIME -4\n      it says what is left 0\n  CLOCK_BOOTTIME \n    1000 seconds -4\n      nearly all of it is left 1\n    nobody wants to know what is left -4\n    what is left goes nowhere -14\n    TIMER_ABSTIME -4\n      it says what is left 0\n  CLOCK_TAI \n    1000 seconds -4\n      nearly all of it is left 1\n    nobody wants to know what is left -4\n    what is left goes nowhere -14\n    TIMER_ABSTIME -4\n      it says what is left 0\nsignals that nobody has a handler for\n  SIGURG, 20 milliseconds 0\n    so much has passed 1\n    it says what is left 0\na child is stopped while it sleeps, and goes on\n  50 milliseconds 0\n    so much has passed 1\n  its end 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

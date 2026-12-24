@@ -536,3 +536,18 @@ fn a_pipe_costs_exactly_this() {
         }
     })
 }
+
+#[test]
+fn trial() {
+    let wanted = std::env::var("TRIAL").unwrap_or_default();
+    alone(move || {
+        for case in programs::slice_2(host()).filter(|case| wanted.split(',').any(|one| one == case.name)) {
+            eprintln!("=== {}", case.name);
+            if let Err(why) = compared_with_linux(2, 128 << 20, case) {
+                eprintln!("{why}");
+            } else {
+                eprintln!("SAME");
+            }
+        }
+    })
+}

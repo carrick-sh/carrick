@@ -1,0 +1,19 @@
+{
+  "program": "rt_sigtimedwait",
+  "arch": "x86_64",
+  "program_sha256": "6b5b18662b434a78986bc6fc0b94280adfabd799dd32cb38aa123018b4c48c12",
+  "args": [
+    "sleeps"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 817,
+  "stdout_sha256": "a3abf8d09d1b8abf6fe744f1abed40580d39f04ebcf390f29fb515e0d6d22e5f",
+  "stdout": "20 milliseconds, and nothing comes -11\n  so much time has passed 1\na child sends a signal with 5, and ends with 6\n  a long time 40\n    signal 40\n      errno 0\n      code -1\n      from whom it should be 1\n      from the right user 1\n      with 5\n  for ever, for SIGCHLD 17\n    signal 17\n      errno 0\n      code 1\n      from whom it should be 1\n      from the right user 1\n      status 6\n  its end 1536\nSIGUSR2 comes again and again, and has a handler. SIGUSR1 doesn't come\n  \nfor ever -4\n  \na long time -4\n  with SA_RESTART \nfor ever -4\n  with SA_RESTART \na long time -4\na second thread waits for SIGUSR1, and both block it\n  kill to the process 0\n    the second thread gets 10\n  tkill to the first thread 0\n    only the first one can take it\n      it's there 10\n  tkill to the second 0\n    the second thread gets 10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

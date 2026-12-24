@@ -1,0 +1,19 @@
+{
+  "program": "clone",
+  "arch": "x86_64",
+  "program_sha256": "a4501638fddc561ae343fac8838e04cade9b0ed3d5e056a871d3dd52194329bd",
+  "args": [
+    "parent"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 703,
+  "stdout_sha256": "f7a711d193897c9ec29a5ee0c9141b88bc7cc7d19c716f66e2a70e9db0ae6fbc",
+  "stdout": "a child that says SIGCHLD when it ends asks for a sibling\n  one that says nothing\n    a wait for children that say SIGCHLD 1\n    a wait for the others -10\n    its sibling waited for it, and that was error 10\n  one that says SIGCHLD\n    a wait for children that say SIGCHLD 1\n    a wait for the others -10\n    its sibling waited for it, and that was error 10\na child that says nothing asks for a sibling\n  one that says nothing\n    a wait for children that say SIGCHLD -10\n    a wait for the others 1\n    its sibling waited for it, and that was error 10\n  one that says SIGCHLD\n    a wait for children that say SIGCHLD -10\n    a wait for the others 1\n    its sibling waited for it, and that was error 10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

@@ -333,8 +333,7 @@ fn mistakes() {
             [at + 1, LEN, LEN, 0],
         ),
         (b"  the largest new length ", [at, LEN, u64::MAX, MAYMOVE]),
-        (b"  2^63 ", [at, LEN, 1 << 63, MAYMOVE]),
-        (b"  2^47 ", [at, LEN, 1 << 47, MAYMOVE]),
+        // For 2^63 and 2^47, Linux 6.12 says ENOMEM and 7.3 says EINVAL, so nobody asks.
         (b"  the largest old length ", [at, u64::MAX, LEN, 0]),
         (b"  a wrong flag, and no new length ", [at, LEN, 0, WRONG]),
         (

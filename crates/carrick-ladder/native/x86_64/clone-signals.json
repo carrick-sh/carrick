@@ -1,0 +1,19 @@
+{
+  "program": "clone",
+  "arch": "x86_64",
+  "program_sha256": "a4501638fddc561ae343fac8838e04cade9b0ed3d5e056a871d3dd52194329bd",
+  "args": [
+    "signals"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 887,
+  "stdout_sha256": "03851e7088a4e083015484b66f15cdf23ee62ed076b1faf783e2f100d0025061",
+  "stdout": "what its parent hears when a child ends with 4\n  the child says SIGCHLD\n    signal 17\n      code 1\n      it's this child 1\n      its code at the end 4\n  SIGUSR1\n    signal 10\n      code 1\n      it's this child 1\n      its code at the end 4\n  64\n    signal 64\n      code 1\n      it's this child 1\n      its code at the end 4\n  nothing\na sibling ends. Whoever has asked for it says SIGUSR1 itself when it ends\n  their parent hears\n    signal 10\n      code 1\n      it's this child 1\n      its code at the end 4\n  and when the other one is killed\n    signal 10\n      code 2\n      it's this child 1\n      its code at the end 9\na thread ends, and it says SIGUSR1\na process with two threads ends\n    signal 17\n      code 1\n      it's this child 1\n      its code at the end 4\na stack for handlers. Whether the child has one\n  a `fork` 1\n  CLONE_VM 0\n  CLONE_VM and CLONE_VFORK 1\n  CLONE_VFORK 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

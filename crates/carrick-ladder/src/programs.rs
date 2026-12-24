@@ -271,6 +271,26 @@ pub const MANUALS: &[Spec] = &[
     linux("prlimit64"),
     linux("robust_list"),
     linux("wait4"),
+    // TRIAL
+    linux("mprotect"),
+    linux("mremap"),
+    linux("kill"),
+    linux("tkill"),
+    linux("rt_sigaction"),
+    linux("rt_sigprocmask"),
+    linux("sigaltstack"),
+    linux("rt_sigqueueinfo"),
+    linux("rt_sigtimedwait"),
+    linux("rt_sigsuspend"),
+    linux("signalfd4"),
+    linux("epoll"),
+    linux("select"),
+    linux("getitimer"),
+    linux("clock_nanosleep"),
+    linux("futex"),
+    linux("clone"),
+    linux("clone3"),
+    // END
 ];
 
 pub(crate) const fn linux(name: &'static str) -> Spec {
@@ -486,6 +506,236 @@ const SLICE_2: &[Case] = &[
         args: &["usage"],
         ..Case::plain("wait4")
     },
+    // TRIAL
+    Case::plain("mprotect"),
+    Case {
+        name: "mprotect-file",
+        args: &["file"],
+        ..Case::plain("mprotect")
+    },
+    Case::plain("mremap"),
+    Case::plain("kill"),
+    Case {
+        name: "kill-default",
+        args: &["default"],
+        ..Case::plain("kill")
+    },
+    Case {
+        name: "kill-groups",
+        args: &["groups"],
+        ..Case::plain("kill")
+    },
+    Case {
+        name: "kill-stopped",
+        args: &["stopped"],
+        ..Case::plain("kill")
+    },
+    Case::plain("tkill"),
+    Case {
+        name: "tkill-threads",
+        args: &["threads"],
+        ..Case::plain("tkill")
+    },
+    Case::plain("rt_sigaction"),
+    Case {
+        name: "rt_sigaction-children",
+        args: &["children"],
+        ..Case::plain("rt_sigaction")
+    },
+    Case {
+        name: "rt_sigaction-exec",
+        args: &["exec"],
+        ..Case::plain("rt_sigaction")
+    },
+    Case {
+        name: "rt_sigaction-fault",
+        args: &["fault"],
+        ..Case::plain("rt_sigaction")
+    },
+    Case {
+        name: "rt_sigaction-handler",
+        args: &["handler"],
+        ..Case::plain("rt_sigaction")
+    },
+    Case::plain("rt_sigprocmask"),
+    Case {
+        name: "rt_sigprocmask-fork",
+        args: &["fork"],
+        ..Case::plain("rt_sigprocmask")
+    },
+    Case {
+        name: "rt_sigprocmask-threads",
+        args: &["threads"],
+        ..Case::plain("rt_sigprocmask")
+    },
+    Case {
+        name: "rt_sigprocmask-waits",
+        args: &["waits"],
+        ..Case::plain("rt_sigprocmask")
+    },
+    Case::plain("sigaltstack"),
+    Case {
+        name: "sigaltstack-exec",
+        args: &["exec"],
+        ..Case::plain("sigaltstack")
+    },
+    Case {
+        name: "sigaltstack-handler",
+        args: &["handler"],
+        ..Case::plain("sigaltstack")
+    },
+    Case::plain("rt_sigqueueinfo"),
+    Case {
+        name: "rt_sigqueueinfo-queue",
+        args: &["queue"],
+        ..Case::plain("rt_sigqueueinfo")
+    },
+    Case::plain("rt_sigtimedwait"),
+    Case {
+        name: "rt_sigtimedwait-sleeps",
+        args: &["sleeps"],
+        ..Case::plain("rt_sigtimedwait")
+    },
+    Case::plain("rt_sigsuspend"),
+    Case {
+        name: "rt_sigsuspend-pause",
+        args: &["pause"],
+        ..Case::plain("rt_sigsuspend")
+    },
+    Case {
+        name: "rt_sigsuspend-sleeps",
+        args: &["sleeps"],
+        ..Case::plain("rt_sigsuspend")
+    },
+    Case::plain("signalfd4"),
+    Case {
+        name: "signalfd4-others",
+        args: &["others"],
+        ..Case::plain("signalfd4")
+    },
+    Case {
+        name: "signalfd4-read",
+        args: &["read"],
+        ..Case::plain("signalfd4")
+    },
+    Case::plain("epoll"),
+    Case {
+        name: "epoll-old",
+        args: &["old"],
+        ..Case::plain("epoll")
+    },
+    Case {
+        name: "epoll-signals",
+        args: &["signals"],
+        ..Case::plain("epoll")
+    },
+    Case {
+        name: "epoll-wait",
+        args: &["wait"],
+        ..Case::plain("epoll")
+    },
+    Case::plain("select"),
+    Case {
+        name: "select-old",
+        args: &["old"],
+        ..Case::plain("select")
+    },
+    Case {
+        name: "select-signals",
+        args: &["signals"],
+        ..Case::plain("select")
+    },
+    Case::plain("getitimer"),
+    Case {
+        name: "getitimer-alarm",
+        args: &["alarm"],
+        ..Case::plain("getitimer")
+    },
+    Case {
+        name: "getitimer-ends",
+        args: &["ends"],
+        ..Case::plain("getitimer")
+    },
+    Case {
+        name: "getitimer-exec",
+        args: &["exec"],
+        ..Case::plain("getitimer")
+    },
+    Case {
+        name: "wait4-signals",
+        args: &["signals"],
+        ..Case::plain("wait4")
+    },
+    Case::plain("clock_nanosleep"),
+    Case {
+        name: "clock_nanosleep-threads",
+        args: &["threads"],
+        ..Case::plain("clock_nanosleep")
+    },
+    Case {
+        name: "clock_nanosleep-signals",
+        args: &["signals"],
+        ..Case::plain("clock_nanosleep")
+    },
+    Case::plain("futex"),
+    Case {
+        name: "futex-threads",
+        args: &["threads"],
+        ..Case::plain("futex")
+    },
+    Case {
+        name: "futex-processes",
+        args: &["processes"],
+        ..Case::plain("futex")
+    },
+    Case {
+        name: "futex-signals",
+        args: &["signals"],
+        ..Case::plain("futex")
+    },
+    Case {
+        name: "futex-robust",
+        args: &["robust"],
+        ..Case::plain("futex")
+    },
+    Case {
+        name: "futex-pi",
+        args: &["pi"],
+        ..Case::plain("futex")
+    },
+    Case::plain("clone"),
+    Case {
+        name: "clone-pidfd",
+        args: &["pidfd"],
+        ..Case::plain("clone")
+    },
+    Case {
+        name: "clone-shares",
+        args: &["shares"],
+        ..Case::plain("clone")
+    },
+    Case {
+        name: "clone-parent",
+        args: &["parent"],
+        ..Case::plain("clone")
+    },
+    Case {
+        name: "clone-vfork",
+        args: &["vfork"],
+        ..Case::plain("clone")
+    },
+    Case {
+        name: "clone-threads",
+        args: &["threads"],
+        ..Case::plain("clone")
+    },
+    Case {
+        name: "clone-signals",
+        args: &["signals"],
+        ..Case::plain("clone")
+    },
+    Case::plain("clone3"),
+    // END
     // From here on the old carrick's.
     Case::plain("bigallocfree"),
     Case::plain("bigread"),

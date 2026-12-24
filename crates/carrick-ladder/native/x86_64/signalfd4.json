@@ -1,0 +1,16 @@
+{
+  "program": "signalfd4",
+  "arch": "x86_64",
+  "program_sha256": "0a07f9dbf985ae00304455afb0a8d397d0883023e92488dd9c906a200b248989",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1474,
+  "stdout_sha256": "ce96a46d70ab2d448ae077848fb8b89e8ae5a1c929895c6a7c44ad0200c452f8",
+  "stdout": "flags\n  none 0\n    it waits 1\n    a new program has it 1\n  SFD_NONBLOCK 0\n    it waits 0\n    a new program has it 1\n  SFD_CLOEXEC 0\n    it waits 1\n    a new program has it 0\n  both 0\n    it waits 0\n    a new program has it 0\neach other bit\n  bit 0\n    -22\n  bit 1\n    -22\n  bit 2\n    -22\n  bit 3\n    -22\n  bit 4\n    -22\n  bit 5\n    -22\n  bit 6\n    -22\n  bit 7\n    -22\n  bit 8\n    -22\n  bit 9\n    -22\n  bit 10\n    -22\n  bit 12\n    -22\n  bit 13\n    -22\n  bit 14\n    -22\n  bit 15\n    -22\n  bit 16\n    -22\n  bit 17\n    -22\n  bit 18\n    -22\n  bit 20\n    -22\n  bit 21\n    -22\n  bit 22\n    -22\n  bit 23\n    -22\n  bit 24\n    -22\n  bit 25\n    -22\n  bit 26\n    -22\n  bit 27\n    -22\n  bit 28\n    -22\n  bit 29\n    -22\n  bit 30\n    -22\n  bit 31\n    -22\nwhich descriptor\n  its own 1\n  2^32 more 1\n  one that is closed -9\n  -2 -9\n  the smallest number -9\n  a pipe's -22\n  other flags for one that there is 1\n    it waits 0\n    a new program has it 1\nwrong sets, for a new one\n  length 0 -22\n  length 4 -22\n  length 16 -22\n  length 2^32 + 8 -22\n  nowhere -14\n  no set -14\n  in the kernel -14\n  nowhere, and length 4 -22\n  nowhere, and a wrong flag -14\n  nowhere, and a closed descriptor -14\n  length 4, and a closed descriptor -22\n  a wrong flag, and a closed descriptor -22\n  a wrong flag, and length 4 -22\nanother set for the same descriptor\n  one that has only 40 1\n    comes 40\n    comes -11\n  no signal at all 1\n    comes -11\n  one nowhere -14\n    comes -11\n  every one 1\n    comes 10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

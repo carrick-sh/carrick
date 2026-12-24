@@ -1,0 +1,19 @@
+{
+  "program": "select",
+  "arch": "x86_64",
+  "program_sha256": "c8f729d29afa4fd075f38f3d0c26c564cd2593aa56302ef164720f649b42baf8",
+  "args": [
+    "old"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2886,
+  "stdout_sha256": "97e8dcd0861d0611ff37a7b9e93c7ab0307f43211f5f2d8bb5e2e9a3d2742f2a",
+  "stdout": "both ends of a pipe, in all three sets\n  nothing is in it 1\n      to read 0\n      to write 1\n      special 0\n  there is a number 2\n      to read 1\n      to write 1\n      special 0\n  only to read: the reading end is there 1\n    the writing end 0\n  only to write: the reading end is there 0\n    the writing end 1\na pipe that is full can't be written\n  1\n      to read 1\n      to write 0\n      special 0\none end is closed\n  the writing end, and the pipe is full 1\n      to read 1\n      to write 0\n      special 0\n  the writing end, and nothing is in it 1\n      to read 1\n      to write 0\n      special 0\n  the reading end 2\n      to read 1\n      to write 1\n      special 0\na file that is open for reading 2\n      to read 1\n      to write 1\n      special 0\none below 64, one from 100 on and one from 130 on\n  all 3\n      to read 3\n      to write 0\n      special 0\n  only the first can be meant 1\n    the first is there afterwards 1\n    the second 1\n    the third 1\n  one below the second 1\n    the first is there afterwards 1\n    the second 0\n    the third 1\n  the second too 2\n    the first is there afterwards 1\n    the second 1\n    the third 1\n  one below the third 2\n    the first is there afterwards 1\n    the second 1\n    the third 0\na bit that nobody asks for\n  a closed one, below the number -9\n    the set is as before 1\n  a closed one, at the number 1\nno descriptor\n  0, and no sets 0\n  0, and a set 0\n    it is as before 1\n  no sets 0\n  three sets with nothing in them 0\n      to read 0\n      to write 0\n      special 0\n  -1 -22\n  2^31 -22\n  2^32 0\n  2^31 - 1, and no sets 0\nwrong addresses\n  the first set nowhere -14\n    the good set is as before 1\n  the second -14\n    the good set is as before 1\n  the third, and the first is good -14\n    the good set is as before 1\n  the first in the kernel -14\n    the good set is as before 1\n  nowhere, and 0 descriptors 0\n    the good set is as before 1\n  nowhere, and -1 -22\n    the good set is as before 1\n  nowhere, and a closed one -14\n    the good set is as before 1\n  a time nowhere -14\n    the good set is as before 1\n  a time nowhere, and -1 -14\n    the good set is as before 1\n  a time that there isn't -22\n    the good set is as before 1\n  and -1 -22\n    the good set is as before 1\n  and a set nowhere -22\n    the good set is as before 1\n  and a closed one -22\n    the good set is as before 1\na set where one may only read -14\n  written there 0\nnothing comes\n  20 milliseconds 0\n    so much is left 0\n    its set is empty 1\n  no descriptor at all 0\nsomething is there\n  a long time 1\n    nearly all is left 1\n  the largest one 1\n  a second too many in its second part 1\n  many 1\n  -1 in its second part -22\n  -1 second -22\n  the smallest number -22\na child writes: for ever 1\n  it's in the set 1\na handler hears a signal again and again\n  for ever -4\n    its set is as before 1\n  with SA_RESTART -4\n    its set is as before 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

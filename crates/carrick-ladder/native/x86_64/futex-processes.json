@@ -1,0 +1,19 @@
+{
+  "program": "futex",
+  "arch": "x86_64",
+  "program_sha256": "99bb0414b9a854b135bd6b36214417bac7d334c316949fa3e9602d6ed723d18d",
+  "args": [
+    "processes"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 273,
+  "stdout_sha256": "6abc107334f55661ba1576d3c701eb809d62a65c881b4b0c9b741d9525513736",
+  "stdout": "a child sleeps on a number that both have\n  its parent wakes it with FUTEX_PRIVATE_FLAG 0\n  and without\n  the child's answer 0\n  so many are awake 1\na child sleeps on a number of its own, at the same address\n  its parent wakes it 0\n  another thread of the child wakes it 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

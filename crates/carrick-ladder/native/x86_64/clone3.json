@@ -1,0 +1,16 @@
+{
+  "program": "clone3",
+  "arch": "x86_64",
+  "program_sha256": "57fec3c6c5114ab06c2b3c98f801441edbee0b0e15944efdf4a7b2056a8b98aa",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2343,
+  "stdout_sha256": "7c11f91e07a10ecf33e30c2bcd7ba75e9b6d08d71edc001d09c8702912924ac5",
+  "stdout": "the length of the structure\n  0 -22\n    and nowhere -22\n  1 -22\n    and nowhere -22\n  63 -22\n    and nowhere -22\n  64, the first there was 1\n    and nowhere -14\n  65 1\n    and nowhere -14\n  80, the second 1\n    and nowhere -14\n  87 1\n    and nowhere -14\n  88 1\n    and nowhere -14\n  4096 1\n    and nowhere -14\n  4097 -7\n    and nowhere -7\n  2^64 - 1 -7\n    and nowhere -7\nthere is something behind it\n  behind the 4096 bytes 1\n  in the last of them -7\n  one gives one byte less 1\nwhat is behind the length doesn't count\n  a wrong number at 72, and the length is 64 1\n    80 -22\na structure that ends where a page ends\n  nobody may use the next one 1\n    and the length is 8 more -14\n  one may only read it 1\nin the kernel -14\nflags\n  none 1\n  1, which is where `clone` has a signal -22\n  SIGCHLD -22\n  CLONE_DETACHED -22\n  2^63 -22\n  CLONE_SIGHAND without CLONE_VM -22\n  CLONE_THREAD alone -22\n  CLONE_CLEAR_SIGHAND 1\n    and CLONE_SIGHAND, and CLONE_VM -22\nthe signal at the end\n  0 1\n  SIGURG 1\n  64, the last 1\n  65 -22\n  255 -22\n  256 -22\n  2^32 more than SIGCHLD -22\n  2^64 - 1 -22\n  SIGCHLD from a thread -22\n  SIGCHLD from a sibling -22\nthe stack\n  a length, and no stack -22\n  a stack without a length -22\n  in the kernel -22\n  its end is behind the last address -22\nnumbers of one's own choice: `set_tid`\n  a list, and no length -22\n  a length, and no list -22\n  1000 of them -22\na wait for any child: none is left\n  -10\nall three numbers at once\n  the child sees its number for its parent 0\n    its own 1\n    the descriptor 0\n  its parent sees its own 1\n    the child's 0\n    the descriptor 1\nthere is no place for them\n  nowhere\n    CLONE_PARENT_SETTID 1\n    CLONE_CHILD_SETTID 1\n    CLONE_PIDFD -14\n  in the kernel\n    CLONE_PARENT_SETTID 1\n    CLONE_CHILD_SETTID 1\n    CLONE_PIDFD -14\nCLONE_VM\n  what the child has written 1\na thread\n  what it has written 2\n  a wait for it -10\nCLONE_CLEAR_SIGHAND\n  with it\n    a signal with a handler has its default in the child 1\n      the flags are still there 0\n      the mask is still there 0\n    a signal that is ignored is ignored 1\n    its parent has its handler still 1\n  without\n    a signal with a handler has its default in the child 0\n      the flags are still there 1\n      the mask is still there 1\n    a signal that is ignored is ignored 1\n    its parent has its handler still 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

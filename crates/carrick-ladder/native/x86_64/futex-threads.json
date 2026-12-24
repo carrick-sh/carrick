@@ -1,0 +1,19 @@
+{
+  "program": "futex",
+  "arch": "x86_64",
+  "program_sha256": "99bb0414b9a854b135bd6b36214417bac7d334c316949fa3e9602d6ed723d18d",
+  "args": [
+    "threads"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1762,
+  "stdout_sha256": "bf4686ef0b4ff295b257dbbc50f9913cb43575a44153ba209630dbfd211226d7",
+  "stdout": "three sleep\n  wake 0 1\n  wake those of another number 0\n  without FUTEX_PRIVATE_FLAG 0\n  wake 1 1\n  wake 5 1\n  wake 5 again 0\n    a sleeper's answer 0\n    a sleeper's answer 0\n    a sleeper's answer 0\ntwo sleep, and nobody says FUTEX_PRIVATE_FLAG\n  wake with it 0\n  wake without it 2\n    a sleeper's answer 0\n    a sleeper's answer 0\nthree sleep, with the bits 1, 2 and 6\n  wake 8 0\n  wake 4 1\n  wake 6 1\n  FUTEX_WAKE 1\n    a sleeper's answer 0\n    a sleeper's answer 0\n    a sleeper's answer 0\nFUTEX_WAIT, and somebody wakes only one bit\n  wake 2^31 1\n    a sleeper's answer 0\nfour sleep. FUTEX_CMP_REQUEUE wakes one of them, and moves two\n  the number is another one -11\n  it's this one 3\n  wake those that have moved 2\n  wake the others 1\n    a sleeper's answer 0\n    a sleeper's answer 0\n    a sleeper's answer 0\n    a sleeper's answer 0\nthree sleep. FUTEX_REQUEUE wakes none, and moves all\n  3\n  wake those that haven't moved 0\n  wake those that have moved 3\n    a sleeper's answer 0\n    a sleeper's answer 0\n    a sleeper's answer 0\nFUTEX_WAKE_OP. Two sleep on the first number, and two on the second, which is 0\n  FUTEX_OP_CMP_EQ 0 2\n    the first number has so many left 1\n    the second 1\n  FUTEX_OP_CMP_NE 0 1\n    the first number has so many left 1\n    the second 2\n  FUTEX_OP_CMP_LT 0 1\n    the first number has so many left 1\n    the second 2\n  FUTEX_OP_CMP_LE 0 2\n    the first number has so many left 1\n    the second 1\n  FUTEX_OP_CMP_GT 0 1\n    the first number has so many left 1\n    the second 2\n  FUTEX_OP_CMP_GE 0 2\n    the first number has so many left 1\n    the second 1\n  FUTEX_OP_CMP_GT 4095 2\n    the first number has so many left 1\n    the second 1\nsomebody sleeps for a millisecond, and nobody wakes them\n    the sleeper's answer -110\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

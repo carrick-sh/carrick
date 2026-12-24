@@ -1,0 +1,19 @@
+{
+  "program": "futex",
+  "arch": "x86_64",
+  "program_sha256": "99bb0414b9a854b135bd6b36214417bac7d334c316949fa3e9602d6ed723d18d",
+  "args": [
+    "signals"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 383,
+  "stdout_sha256": "076358f386cf5d53e487da7102c65236a40fe02dfc6d97b9b62e236ffc5ff76f",
+  "stdout": "FUTEX_WAIT\n  a handler hears a signal, again and again -4\n  and there is a long time -4\n  with SA_RESTART, and there is a long time -4\n  with SA_RESTART, and somebody wakes it: 0 or -11 1\nFUTEX_WAIT_BITSET\n  a handler hears a signal, again and again -4\n  and there is a long time -4\n  with SA_RESTART, and there is a long time -4\n  with SA_RESTART, and somebody wakes it: 0 or -11 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

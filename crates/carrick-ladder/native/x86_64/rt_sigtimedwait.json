@@ -1,0 +1,16 @@
+{
+  "program": "rt_sigtimedwait",
+  "arch": "x86_64",
+  "program_sha256": "6b5b18662b434a78986bc6fc0b94280adfabd799dd32cb38aa123018b4c48c12",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1961,
+  "stdout_sha256": "12c4b515bf57b2b16f20088cba86137f360c6dca718362ac299fd50b64667582",
+  "stdout": "nothing has come\n  two signals, and no time -11\n  none at all -11\n  every one -11\n  a millisecond -11\nSIGUSR1 has come\n  SIGUSR2 -11\n  one of both 10\n    signal 10\n      errno 0\n      code 0\n      from whom it should be 1\n      from the right user 1\n      the rest is 0 1\n    waiting are 0\n  once more -11\nmany have come: 41, 40 twice, 12, 11, 10 twice\n  one of them, and no time 11\n    code -1\n    with 5\n  a long time 10\n    code -1\n    with 6\n  for ever 12\n    code -1\n    with 4\n  again 40\n    code -1\n    with 2\n  again 40\n    code -1\n    with 3\n  again 41\n    code -1\n    with 1\n  again, and no time -11\nSIGURG comes, which is ignored by default\n  it's there 23\n  it's ignored on purpose, and blocked 23\none for the process, and one for its thread\n  the first 41\n  the second 40\nno handler has heard anything 0\ntimes that there aren't\n  -1 seconds -22\n    and there is a signal -22\n    it's still there 10\n  -1 nanoseconds -22\n    and there is a signal -22\n    it's still there 10\n  10^9 nanoseconds -22\n    and there is a signal -22\n    it's still there 10\n  the largest number of nanoseconds -22\n    and there is a signal -22\n    it's still there 10\nwrong lengths and addresses, and there is a signal\n  length 0 -22\n    it's still there 10\n  length 4 -22\n    it's still there 10\n  length 16 -22\n    it's still there 10\n  length 2^32 + 8 -22\n    it's still there 10\n  a set nowhere -14\n    it's still there 10\n  no set -14\n    it's still there 10\n  a set nowhere, and length 4 -22\n    it's still there 10\n  a time nowhere -14\n    it's still there 10\n  a time in the kernel -14\n    it's still there 10\n  a time and what it tells nowhere -14\n    it's still there 10\n  what it tells nowhere -14\n    it's still there -11\n  in the kernel -14\n    it's still there -11\n  where one may only read -14\n    it's still there -11\n  written there 0\nthere is none\n  what it tells nowhere -11\n  bytes that it writes then 0\nthere is one 10\n  bytes behind the first 128 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

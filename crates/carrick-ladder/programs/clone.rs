@@ -1,0 +1,881 @@
+#![no_std]
+#![no_main]
+
+//! clone(2) asks for a child, and says what it shares with whoever has asked. Real Linux says what the page leaves open.
+//!
+//! - `clone` asks for processes with a memory of their own.
+//! - `clone pidfd` asks for a descriptor that stands for the child: CLONE_PIDFD.
+//! - `clone shares` asks what two processes have together, and what they don't.
+//! - `clone parent` asks for a sibling: CLONE_PARENT.
+//! - `clone vfork` asks who has to wait: CLONE_VFORK.
+//! - `clone threads` asks for threads, and how they end.
+//! - `clone signals` asks who hears of the end, and what a child has of a stack for handlers.
+//!
+//! Flags for a new namespace aren't asked. A user who has no rights gets EPERM for them, and in a container of Docker everybody does.
+
+use core::ffi::CStr;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+mod shared;
+use shared::*;
+
+const UMASK: u64 = if cfg!(target_arch = "x86_64") {
+    95
+} else {
+    166
+};
+const CLONE_PIDFD: u64 = 0x1000;
+const CLONE_PTRACE: u64 = 0x2000;
+const CLONE_VFORK: u64 = 0x4000;
+const CLONE_PARENT: u64 = 0x8000;
+const CLONE_SYSVSEM: u64 = 0x4_0000;
+const CLONE_SETTLS: u64 = 0x8_0000;
+const CLONE_DETACHED: u64 = 0x40_0000;
+const CLONE_UNTRACED: u64 = 0x80_0000;
+const CLONE_CHILD_SETTID: u64 = 0x100_0000;
+const CLONE_IO: u64 = 0x8000_0000;
+/// Options of `wait4`: only a child that sends no SIGCHLD, and any child.
+const WCLONE: u64 = 0x8000_0000;
+const WALL: u64 = 0x4000_0000;
+
+/// Without a stack: a child goes on with a copy of this one's.
+fn clone(flags: u64, parent: u64, child: u64) -> i64 {
+    let mut args = [flags, 0, parent, 0, child];
+    if cfg!(target_arch = "x86_64") {
+        args.swap(3, 4);
+    }
+    call(CLONE, args)
+}
+/// The same, and the child does this.
+fn forks(flags: u64, does: impl FnOnce()) -> i64 {
+    let child = clone(flags, 0, 0);
+    if child == 0 {
+        does();
+        exit(0)
+    }
+    child
+}
+/// Waits for this child, which has ended with 0 if all is well.
+fn wait(child: i64, options: u64) -> i64 {
+    let mut status = 0u32;
+    let answer = call(WAIT4, [child as u64, &raw mut status as u64, options]);
+    if answer < 0 {
+        return answer;
+    }
+    must(if status == 0 { 0 } else { -i64::from(status) });
+    is(answer, child as u64)
+}
+/// A child does this. It has no children itself, whatever this program has, so that a wait for any child asks about its own.
+fn without_children(does: fn()) {
+    let child = fork();
+    if child == 0 {
+        does();
+        exit(0)
+    }
+    ended(child, 0)
+}
+fn number() -> AtomicU32 {
+    AtomicU32::new(7)
+}
+fn at(number: &AtomicU32) -> u64 {
+    &raw const *number as u64
+}
+fn get(number: &AtomicU32) -> u64 {
+    number.load(Ordering::SeqCst).into()
+}
+
+fn mistakes() {
+    title(b"flags that don't go together");
+    for (words, flags) in [
+        (&b"  CLONE_SIGHAND without CLONE_VM "[..], CLONE_SIGHAND),
+        (b"  CLONE_THREAD alone ", CLONE_THREAD),
+        (b"  CLONE_THREAD and CLONE_VM ", CLONE_THREAD | CLONE_VM),
+        (
+            b"  CLONE_THREAD and CLONE_SIGHAND ",
+            CLONE_THREAD | CLONE_SIGHAND,
+        ),
+        (
+            b"  CLONE_PIDFD and CLONE_DETACHED ",
+            CLONE_PIDFD | CLONE_DETACHED,
+        ),
+        (
+            b"  CLONE_PIDFD and CLONE_PARENT_SETTID ",
+            CLONE_PIDFD | CLONE_PARENT_SETTID,
+        ),
+    ] {
+        // If there is a child after all, it goes at once.
+        say(words, forks(flags | SIGCHLD, || ()));
+    }
+    title(b"no child has come of it");
+    say(b"  a wait for any ", call(WAIT4, [u64::MAX, 0, WALL]));
+}
+fn signal_at_the_end() {
+    for (words, flags) in [
+        (&b"a child that says SIGCHLD when it ends"[..], SIGCHLD),
+        (b"a child that says nothing", 0),
+        // Nobody listens, and then nothing happens: signal(7).
+        (b"a child that says SIGURG", SIGURG),
+        // Not 65: Linux 6.12 takes any number, and 7.3 only one of a signal.
+        (
+            b"a child that says SIGCHLD, and 2^40 is in the flags",
+            SIGCHLD | 1 << 40,
+        ),
+    ] {
+        title(words);
+        let child = forks(flags, || ());
+        must(child);
+        let own = flags & 0xff == SIGCHLD;
+        say(
+            b"  a wait for the others ",
+            wait(child, if own { WCLONE } else { 0 }),
+        );
+        say(
+            b"  a wait for such ",
+            wait(child, if own { 0 } else { WCLONE }),
+        );
+        let child = forks(flags, || ());
+        say(b"  a wait for all ", wait(child, WALL));
+    }
+}
+fn numbers() {
+    let me = must(call(GETPID, []));
+    title(b"who the child is");
+    let pipe = Pipe::new();
+    let child = forks(SIGCHLD, || {
+        let own = must(call(GETPID, []));
+        say(
+            b"  its thread has the same number ",
+            is(call(GETTID, []), own),
+        );
+        say(b"  its parent is who has asked ", is(call(GETPPID, []), me));
+        pipe.writer().give(own as i64);
+    });
+    must(child);
+    let own = pipe.reader().take();
+    ended(child as u64, 0);
+    say(b"  the answer is its number ", is(child, own as u64));
+    for (words, flags) in [
+        (&b"CLONE_PARENT_SETTID"[..], CLONE_PARENT_SETTID),
+        (b"CLONE_CHILD_SETTID", CLONE_CHILD_SETTID),
+        (b"neither", 0),
+    ] {
+        title(words);
+        let (parent, own) = (self::number(), self::number());
+        let child = clone(flags | SIGCHLD, at(&parent), at(&own));
+        if child == 0 {
+            let me = must(call(GETPID, []));
+            say(
+                b"  the child sees its number where its parent wants it ",
+                (get(&parent) == me).into(),
+            );
+            say(
+                b"    and where it wants it itself ",
+                (get(&own) == me).into(),
+            );
+            exit(0)
+        }
+        must(child);
+        ended(child as u64, 0);
+        say(
+            b"  its parent sees it where it wants it ",
+            (get(&parent) == child as u64).into(),
+        );
+        say(
+            b"    and where the child wants it ",
+            (get(&own) == child as u64).into(),
+        );
+    }
+    title(b"there is no place for it");
+    for (words, flags) in [
+        (&b"  CLONE_PARENT_SETTID"[..], CLONE_PARENT_SETTID),
+        (b"  CLONE_CHILD_SETTID", CLONE_CHILD_SETTID),
+        (b"  CLONE_CHILD_CLEARTID", CLONE_CHILD_CLEARTID),
+    ] {
+        title(words);
+        for (words, place) in [
+            (&b"    nowhere "[..], NOWHERE),
+            (b"    in the kernel ", KERNELS),
+        ] {
+            let child = clone(flags | SIGCHLD, place, place);
+            if child == 0 {
+                exit(0)
+            }
+            say(words, wait(child, 0));
+        }
+    }
+}
+fn pidfd() {
+    const F_GETFD: u64 = 1;
+    title(b"CLONE_PIDFD");
+    let free = || {
+        let free = must(call(DUP, [1]));
+        must(call(CLOSE, [free]));
+        free
+    };
+    let place = number();
+    let (ready, end) = (Pipe::new(), Pipe::new());
+    let next = free();
+    let child = clone(CLONE_PIDFD | SIGCHLD, at(&place), 0);
+    if child == 0 {
+        say(
+            b"  the child sees nothing there ",
+            (get(&place) == 7).into(),
+        );
+        say(
+            b"  it has no such descriptor ",
+            call(FCNTL, [next, F_GETFD]),
+        );
+        ready.writer().give(1);
+        end.reader().take();
+        exit(0)
+    }
+    must(child);
+    ready.reader().take();
+    let pidfd = get(&place);
+    let end = end.writer();
+    say(
+        b"  it's the first number that is free ",
+        (pidfd == next).into(),
+    );
+    say(
+        b"  it goes with an `execve` ",
+        call(FCNTL, [pidfd, F_GETFD]),
+    );
+    say(b"  while the child runs, one can read there ", poll(pidfd));
+    end.give(1);
+    let wait_there = |options: u64| {
+        const P_PIDFD: u64 = 3;
+        const WEXITED: u64 = 4;
+        // `siginfo_t`: signal, 0, code, 0, process, user, status.
+        let mut info = [0u32; 32];
+        let args = [P_PIDFD, pidfd, &raw mut info as u64, WEXITED | options];
+        let answer = call(WAITID, args);
+        (answer, i64::from(info[4]) == child)
+    };
+    const WNOWAIT: u64 = 0x100_0000;
+    say(
+        b"  a wait for it, and it stays there ",
+        wait_there(WNOWAIT).0,
+    );
+    say(b"    one can read there now ", poll(pidfd));
+    let (answer, this) = wait_there(0);
+    say(b"  another wait ", answer);
+    say(b"    it was this child ", this.into());
+    say(b"  one more ", wait_there(0).0);
+    must(call(CLOSE, [pidfd]));
+    let next = free();
+    for (words, place) in [
+        (&b"  nowhere "[..], NOWHERE),
+        (b"  in the kernel ", KERNELS),
+    ] {
+        let child = clone(CLONE_PIDFD | SIGCHLD, place, 0);
+        if child == 0 {
+            exit(0)
+        }
+        say(words, child);
+        say(
+            b"    a wait for any child ",
+            call(WAIT4, [u64::MAX, 0, WALL]),
+        );
+    }
+    say(b"  no descriptor has come of it ", (free() == next).into());
+    // Both are wrong: the flags, and the place.
+    let flags = CLONE_PIDFD | CLONE_PARENT_SETTID | SIGCHLD;
+    let child = clone(flags, NOWHERE, 0);
+    if child == 0 {
+        exit(0)
+    }
+    say(b"  nowhere, and with CLONE_PARENT_SETTID ", child);
+    limit(RLIMIT_NOFILE, 0);
+    let child = clone(CLONE_PIDFD | SIGCHLD, at(&place), 0);
+    if child == 0 {
+        exit(0)
+    }
+    say(b"  this process may have no more descriptors ", child);
+    say(
+        b"    a wait for any child ",
+        call(WAIT4, [u64::MAX, 0, WALL]),
+    );
+}
+fn without_effect() {
+    title(b"flags that do nothing here");
+    for (words, flags) in [
+        (&b"  CLONE_DETACHED "[..], CLONE_DETACHED),
+        (b"  CLONE_PTRACE ", CLONE_PTRACE),
+        (b"  CLONE_UNTRACED ", CLONE_UNTRACED),
+        (b"  CLONE_IO ", CLONE_IO),
+        (b"  CLONE_SYSVSEM ", CLONE_SYSVSEM),
+    ] {
+        say(words, wait(forks(flags | SIGCHLD, || ()), 0));
+    }
+}
+
+/// What a child changes, for whoever has asked for it to look at.
+static CHANGED: AtomicU32 = AtomicU32::new(0);
+/// A page that both have when the child begins.
+static PLACE: AtomicU64 = AtomicU64::new(0);
+/// A descriptor that both have when the child begins.
+static CLOSED: AtomicU32 = AtomicU32::new(0);
+extern "C" fn changes_all(_: u64) {
+    CHANGED.store(1, Ordering::SeqCst);
+    must(call(MUNMAP, [PLACE.load(Ordering::SeqCst), PAGE as u64]));
+    must(call(DUP, [1]));
+    must(call(CLOSE, [get(&CLOSED)]));
+    must(call(UMASK, [0o77]));
+    Action::plain(IGNORE).set(SIGUSR2);
+    block_only(only(SIGUSR2));
+}
+fn shares() {
+    let mut old = Action::UNKNOWN;
+    for (words, flags) in [
+        (&b"CLONE_VM"[..], CLONE_VM),
+        (b"CLONE_VM and CLONE_FILES", CLONE_VM | CLONE_FILES),
+        (b"CLONE_VM and CLONE_FS", CLONE_VM | CLONE_FS),
+        (b"CLONE_VM and CLONE_SIGHAND", CLONE_VM | CLONE_SIGHAND),
+        (b"nothing", 0),
+    ] {
+        title(words);
+        CHANGED.store(0, Ordering::SeqCst);
+        let args = [0, PAGE as u64, 3, 0x22, u64::MAX, 0];
+        PLACE.store(must(call(MMAP, args)), Ordering::SeqCst);
+        CLOSED.store(must(call(DUP, [1])) as u32, Ordering::SeqCst);
+        must(call(UMASK, [0o22]));
+        Action::plain(DEFAULT).set(SIGUSR2);
+        block_only(NONE_AT_ALL);
+        // The next descriptor that anybody opens.
+        let next = must(call(DUP, [1]));
+        must(call(CLOSE, [next]));
+        let child = must(clone_does(flags | SIGCHLD, [0; 3], changes_all, 0));
+        ended(child, 0);
+        say(
+            b"  memory that the child has changed ",
+            CHANGED.load(Ordering::SeqCst).into(),
+        );
+        // F_GETFD: whether the descriptor is there.
+        let there = |number: u64| (call(FCNTL, [number, 1]) >= 0).into();
+        // The call has no use for the page, and can't write there if it has gone.
+        let page = PLACE.load(Ordering::SeqCst);
+        say(
+            b"  a page that it has given back ",
+            call(RT_SIGPENDING, [page, SET_LEN]),
+        );
+        say(b"  a descriptor that it has opened is there ", there(next));
+        say(
+            b"  one that it has closed is still there ",
+            there(get(&CLOSED)),
+        );
+        say(b"  the umask that it has set: 63 ", call(UMASK, [0o22]));
+        must(call(
+            RT_SIGACTION,
+            [SIGUSR2, 0, &raw mut old as u64, SET_LEN],
+        ));
+        say(
+            b"  what it wants to happen with a signal ",
+            (old.handler == IGNORE).into(),
+        );
+        say(b"  what it blocks ", blocked() as i64);
+        call(CLOSE, [next]);
+        call(CLOSE, [get(&CLOSED)]);
+    }
+}
+/// The structure of a `clone` with a thread register: which one that is depends on the CPU.
+fn tls() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        const ARCH_PRCTL: u64 = 158;
+        const ARCH_GET_FS: u64 = 0x1003;
+        let mut fs = 0u64;
+        must(call(ARCH_PRCTL, [ARCH_GET_FS, &raw mut fs as u64]));
+        fs
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let tls;
+        // SAFETY: that only reads the register.
+        unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) tls) };
+        tls
+    }
+}
+
+fn parent() {
+    let me = must(call(GETPID, []));
+    for (words, middle) in [
+        (
+            &b"a child that says SIGCHLD when it ends asks for a sibling"[..],
+            SIGCHLD,
+        ),
+        (b"a child that says nothing asks for a sibling", 0),
+    ] {
+        title(words);
+        for (words, signal) in [
+            (&b"  one that says nothing"[..], 0),
+            (b"  one that says SIGCHLD", SIGCHLD),
+        ] {
+            title(words);
+            let pipe = Pipe::new();
+            // The first process of a container may not do that, so a child does it.
+            let middle = must(forks(middle, || {
+                let sibling = clone(CLONE_PARENT | signal, 0, 0);
+                if sibling == 0 {
+                    exit((call(GETPPID, []) != me as i64).into())
+                }
+                pipe.writer().give(sibling);
+                exit(wait(sibling, WALL).unsigned_abs())
+            }));
+            let sibling = pipe.reader().take();
+            must(sibling);
+            say(
+                b"    a wait for children that say SIGCHLD ",
+                wait(sibling, 0),
+            );
+            say(b"    a wait for the others ", wait(sibling, WCLONE));
+            let mut status = 0u32;
+            must(call(WAIT4, [middle, &raw mut status as u64, WALL]));
+            say(
+                b"    its sibling waited for it, and that was error ",
+                (status >> 8).into(),
+            );
+        }
+    }
+}
+
+/// So long that whoever doesn't wait has gone on.
+fn a_while() {
+    must(call(NANOSLEEP, [[0u64, 20_000_000].as_ptr() as u64]));
+}
+static DONE: AtomicU32 = AtomicU32::new(0);
+fn vfork(path: &CStr) {
+    title(b"CLONE_VFORK. Its child takes a while");
+    let done = Together::new();
+    let child = forks(CLONE_VFORK | SIGCHLD, || {
+        a_while();
+        done.add();
+    });
+    must(child);
+    say(b"  its child is through with it ", done.get() as i64);
+    ended(child as u64, 0);
+    extern "C" fn takes_a_while(_: u64) {
+        a_while();
+        DONE.store(1, Ordering::SeqCst);
+    }
+    let child = must(clone_does(
+        CLONE_VFORK | CLONE_VM | SIGCHLD,
+        [0; 3],
+        takes_a_while,
+        0,
+    ));
+    say(
+        b"  the same with CLONE_VM ",
+        DONE.load(Ordering::SeqCst).into(),
+    );
+    ended(child, 0);
+    title(b"  its child runs another program after a while");
+    let done = Together::new();
+    let (reader, writer) = Pipe::new().ends();
+    let child = forks(CLONE_VFORK | SIGCHLD, || {
+        a_while();
+        done.add();
+        must(call(DUP3, [reader.descriptor(), FOR_LATER, 0]));
+        must(call(CLOSE, [writer.descriptor()]));
+        again(path, c"later")
+    });
+    must(child);
+    say(b"    it's through with this one ", done.get() as i64);
+    say(
+        b"    it hasn't ended ",
+        call(WAIT4, [child as u64, 0, WNOHANG]),
+    );
+    // It ends when nobody can write to it any more.
+    writer.close();
+    ended(child as u64, 0);
+    title(b"  another thread goes on meanwhile. The child waits for it");
+    /// It gives the child what that waits for.
+    extern "C" fn gives(writer: u64) {
+        // SAFETY: the first thread keeps it until this one has gone.
+        let writer = unsafe { &*(writer as *const Writer) };
+        writer.give(3);
+    }
+    let (reader, writer) = Pipe::new().ends();
+    // Only the first thread asks for a child, so the other one begins before.
+    let ready = Pipe::new().ends();
+    struct Both {
+        ready: Reader,
+        writer: Writer,
+    }
+    extern "C" fn waits_and_gives(both: u64) {
+        // SAFETY: the first thread keeps it until this one has gone.
+        let both = unsafe { &*(both as *const Both) };
+        both.ready.take();
+        gives(&raw const both.writer as u64);
+    }
+    let both = Both {
+        ready: ready.0,
+        writer,
+    };
+    let thread = Thread::new(waits_and_gives, &raw const both as u64);
+    let child = forks(CLONE_VFORK | SIGCHLD, || {
+        ready.1.give(1);
+        say(b"    the thread has said ", reader.take());
+    });
+    must(child);
+    ended(child as u64, 0);
+    thread.join();
+}
+/// The end of a pipe, for the program that runs after an `execve`.
+const FOR_LATER: u64 = 100;
+const DUP3: u64 = if cfg!(target_arch = "x86_64") {
+    292
+} else {
+    24
+};
+const WNOHANG: u64 = 1;
+fn later() {
+    let mut nothing = 0;
+    let args = [FOR_LATER, &raw mut nothing as u64, 8];
+    must(call(READ, args));
+}
+
+/// What a thread has seen.
+static PROCESS: AtomicU64 = AtomicU64::new(0);
+static PARENT: AtomicU64 = AtomicU64::new(0);
+static THREAD: AtomicU64 = AtomicU64::new(0);
+static TLS: AtomicU64 = AtomicU64::new(0);
+extern "C" fn looks(_: u64) {
+    PROCESS.store(must(call(GETPID, [])), Ordering::SeqCst);
+    PARENT.store(must(call(GETPPID, [])), Ordering::SeqCst);
+    THREAD.store(must(call(GETTID, [])), Ordering::SeqCst);
+    TLS.store(tls(), Ordering::SeqCst);
+}
+fn threads(path: &CStr) {
+    let me = must(call(GETPID, []));
+    title(b"a thread");
+    let thread = Thread::new(looks, 0);
+    let id = thread.id;
+    thread.join();
+    let get = |number: &AtomicU64| number.load(Ordering::SeqCst);
+    say(b"  its process is this one ", (get(&PROCESS) == me).into());
+    say(
+        b"  its parent is this one's ",
+        is(call(GETPPID, []), get(&PARENT)),
+    );
+    say(b"  the answer is its number ", (get(&THREAD) == id).into());
+    say(
+        b"  the first thread has this number too ",
+        (id == me).into(),
+    );
+    say(
+        b"  its thread register is the same ",
+        (get(&TLS) == tls()).into(),
+    );
+    // The kernel puts a 0 there when the thread has gone.
+    let begin = |flags: u64, tls: u64| {
+        let here = AtomicU32::new(1);
+        let at = &raw const here as u64;
+        let id = clone_does(
+            A_THREAD | CLONE_CHILD_CLEARTID | flags,
+            [at, at, tls],
+            looks,
+            0,
+        );
+        while id > 0 && here.load(Ordering::SeqCst) != 0 {
+            must(call(SCHED_YIELD, []));
+        }
+        id
+    };
+    let place = 0u64;
+    let own = &raw const place as u64;
+    must(begin(CLONE_SETTLS, own));
+    say(
+        b"  with CLONE_SETTLS, it's what one asks for ",
+        (get(&TLS) == own).into(),
+    );
+    say(
+        b"    and this one's is still the old one ",
+        (tls() != own).into(),
+    );
+    let thread = begin(SIGCHLD, 0);
+    say(
+        b"  one that says SIGCHLD has another process ",
+        (get(&PROCESS) != me).into(),
+    );
+    say(b"    a wait for it ", wait(thread, WALL));
+
+    title(b"a thread asks for a child");
+    static CHILD: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn asks(_: u64) {
+        let process = must(call(GETPID, []));
+        let pipe = Pipe::new();
+        let child = fork();
+        if child == 0 {
+            say(
+                b"  the child's parent is the process ",
+                is(call(GETPPID, []), process),
+            );
+            say(
+                b"  it has one thread, and that has its number ",
+                is(call(GETTID, []), must(call(GETPID, []))),
+            );
+            pipe.writer().give(1);
+            exit(0)
+        }
+        pipe.reader().take();
+        CHILD.store(child, Ordering::SeqCst);
+        while CHILD.load(Ordering::SeqCst) != 0 {
+            must(call(SCHED_YIELD, []));
+        }
+    }
+    const WNOTHREAD: u64 = 0x2000_0000;
+    let thread = Thread::new(asks, 0);
+    let child = loop {
+        match get(&CHILD) {
+            0 => must(call(SCHED_YIELD, [])),
+            child => break child as i64,
+        };
+    };
+    say(
+        b"  the first thread waits for its own children only ",
+        wait(child, WNOTHREAD),
+    );
+    say(b"  it waits for this child ", wait(child, 0));
+    CHILD.store(0, Ordering::SeqCst);
+    thread.join();
+
+    let status = |words: &[u8], does: &dyn Fn()| {
+        let child = fork();
+        if child == 0 {
+            does();
+            exit(99)
+        }
+        let status = end_of(child);
+        // Whether there is a picture of its memory depends on the machine.
+        say(words, (status >> 8).into());
+        say(b"    signal ", (status & 0x7f).into());
+    };
+    let sleep = || loop {
+        let word = AtomicU32::new(0);
+        must(call(FUTEX, [&raw const word as u64]));
+    };
+    extern "C" fn sleeps(_: u64) {
+        let word = AtomicU32::new(0);
+        loop {
+            must(call(FUTEX, [&raw const word as u64]));
+        }
+    }
+    title(b"how a process with threads ends, and its code");
+    status(b"  another thread says 7 with `exit_group` ", &|| {
+        extern "C" fn ends(_: u64) {
+            exit(7)
+        }
+        Thread::new(sleeps, 0);
+        Thread::new(ends, 0);
+        sleep()
+    });
+    status(b"  the first one says it, and the others sleep ", &|| {
+        Thread::new(sleeps, 0);
+        Thread::new(sleeps, 0);
+        exit(7)
+    });
+    // `Thread::new` gives it a page in which the kernel puts a 0 when it has gone. The first thread asks for the same.
+    static FIRST: AtomicU32 = AtomicU32::new(1);
+    static PIPES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    const SET_TID_ADDRESS: u64 = if cfg!(target_arch = "x86_64") {
+        218
+    } else {
+        96
+    };
+    /// `exit` ends one thread.
+    fn leave(code: u64) -> ! {
+        call(EXIT, [code]);
+        loop {}
+    }
+    extern "C" fn goes_last(_: u64) {
+        while FIRST.load(Ordering::SeqCst) != 0 {
+            must(call(SCHED_YIELD, []));
+        }
+        let [told, tells] = [0, 1].map(|which| PIPES[which].load(Ordering::SeqCst));
+        let number = 1u64;
+        let at = &raw const number as u64;
+        must(call(WRITE, [tells, at, 8]));
+        must(call(READ, [told, at, 8]));
+        leave(5)
+    }
+    let ((told, tell), (hear, tells)) = (Pipe::new().ends(), Pipe::new().ends());
+    PIPES[0].store(told.descriptor(), Ordering::SeqCst);
+    PIPES[1].store(tells.descriptor(), Ordering::SeqCst);
+    let child = fork();
+    if child == 0 {
+        must(call(CLOSE, [tell.descriptor()]));
+        must(call(SET_TID_ADDRESS, [&raw const FIRST as u64]));
+        Thread::new(goes_last, 0);
+        leave(3)
+    }
+    tells.close();
+    told.close();
+    hear.take();
+    say(
+        b"  the first one has said 3 with `exit`. The process has ended ",
+        call(WAIT4, [child, 0, WNOHANG]),
+    );
+    tell.give(1);
+    let status_of_both = end_of(child);
+    say(
+        b"    the last one says 5, and that is the end. Its code ",
+        (status_of_both >> 8).into(),
+    );
+    say(b"    signal ", (status_of_both & 0x7f).into());
+    status(b"  another one writes nowhere ", &|| {
+        extern "C" fn fails(_: u64) {
+            // SAFETY: it isn't. Nothing is there, and that is what this is for.
+            unsafe { (NOWHERE as *mut u64).write_volatile(0) }
+        }
+        Thread::new(sleeps, 0);
+        Thread::new(fails, 0);
+        sleep()
+    });
+
+    title(b"a thread runs another program");
+    static PATH: AtomicU64 = AtomicU64::new(0);
+    PATH.store(&raw const path as u64, Ordering::SeqCst);
+    extern "C" fn runs(_: u64) {
+        // SAFETY: the first thread has it on its stack, and sleeps for ever.
+        let path = unsafe { *(PATH.load(Ordering::SeqCst) as *const &CStr) };
+        again(path, c"after")
+    }
+    let child = fork();
+    if child == 0 {
+        Thread::new(sleeps, 0);
+        Thread::new(runs, 0);
+        sleep()
+    }
+    ended(child, 0);
+}
+/// After an `execve` by a thread that wasn't the first one. Its parent waits for the process with the old number.
+fn after() {
+    let me = must(call(GETPID, []));
+    say(b"  it's the first thread now ", is(call(GETTID, []), me));
+}
+
+/// `siginfo_t` of a child that has ended. If nothing has come, nobody says anything.
+fn say_end(info: &Info, child: i64) {
+    say(b"    signal ", info.signal.into());
+    say(b"      code ", info.code.into());
+    say(
+        b"      it's this child ",
+        (i64::from(info.pid) == child).into(),
+    );
+    say(b"      its code at the end ", (info.value as u32).into());
+}
+fn signals() {
+    for signal in [SIGCHLD, SIGUSR1, SIGURG, LAST_SIGNAL] {
+        Action::heard(0).set(signal);
+    }
+    // They come when this program has waited, and don't end its wait.
+    block_only(EVERY_ONE);
+    let hears = |child: i64| {
+        block_only(NONE_AT_ALL);
+        block_only(EVERY_ONE);
+        heard(|info, _| say_end(info, child))
+    };
+    title(b"what its parent hears when a child ends with 4");
+    for (words, flags) in [
+        (&b"  the child says SIGCHLD"[..], SIGCHLD),
+        (b"  SIGUSR1", SIGUSR1),
+        (b"  64", LAST_SIGNAL),
+        (b"  nothing", 0),
+    ] {
+        title(words);
+        let child = forks(flags, || exit(4));
+        let mut status = 0u32;
+        must(call(WAIT4, [must(child), &raw mut status as u64, WALL]));
+        // A child tells its parent before the parent can find it: the signal is there already.
+        hears(child);
+    }
+    title(b"a sibling ends. Whoever has asked for it says SIGUSR1 itself when it ends");
+    let (pipe, stay) = (Pipe::new(), Pipe::new());
+    let middle = forks(SIGUSR1, || {
+        let sibling = clone(CLONE_PARENT | SIGURG, 0, 0);
+        if sibling == 0 {
+            exit(4)
+        }
+        pipe.writer().give(sibling);
+        // Its parent ends it when that has heard of the sibling, or by going itself.
+        stay.reader().wait();
+    });
+    must(middle);
+    let stay = stay.writer();
+    let sibling = pipe.reader().take();
+    must(call(WAIT4, [must(sibling), 0, WALL]));
+    title(b"  their parent hears");
+    hears(sibling);
+    must(call(KILL, [middle as u64, SIGKILL]));
+    must(call(WAIT4, [middle as u64, 0, WALL]));
+    stay.close();
+    title(b"  and when the other one is killed");
+    hears(middle);
+    title(b"a thread ends, and it says SIGUSR1");
+    let here = AtomicU32::new(1);
+    let place = &raw const here as u64;
+    extern "C" fn nothing_at_all(_: u64) {}
+    must(clone_does(
+        A_THREAD | CLONE_CHILD_CLEARTID | SIGUSR1,
+        [place; 3],
+        nothing_at_all,
+        0,
+    ));
+    while here.load(Ordering::SeqCst) != 0 {
+        must(call(SCHED_YIELD, []));
+    }
+    hears(0);
+    title(b"a process with two threads ends");
+    let child = forks(SIGCHLD, || {
+        Thread::new(nothing_at_all, 0).join();
+        exit(4)
+    });
+    ended(must(child), 4);
+    hears(child);
+
+    title(b"a stack for handlers. Whether the child has one");
+    static ROOM: Memory<{ 16 * PAGE }> = Memory([0; 16 * PAGE]);
+    const SS_DISABLE: u64 = 2;
+    /// `stack_t`: where it is, flags, how large.
+    type Stack = [u64; 3];
+    let stack: Stack = [&raw const ROOM as u64, 0, 16 * PAGE as u64];
+    must(call(SIGALTSTACK, [&raw const stack as u64]));
+    extern "C" fn has_one(_: u64) {
+        let mut stack: Stack = [0; 3];
+        must(call(SIGALTSTACK, [0, &raw mut stack as u64]));
+        exit((stack[1] != SS_DISABLE && stack[0] != 0).into())
+    }
+    for (words, flags) in [
+        (&b"  a `fork` "[..], 0),
+        (b"  CLONE_VM ", CLONE_VM),
+        (b"  CLONE_VM and CLONE_VFORK ", CLONE_VM | CLONE_VFORK),
+        (b"  CLONE_VFORK ", CLONE_VFORK),
+    ] {
+        let child = must(clone_does(flags, [0; 3], has_one, 0));
+        let mut status = 0u32;
+        must(call(WAIT4, [child, &raw mut status as u64, WALL]));
+        say(words, (status >> 8).into());
+    }
+    must(call(SIGALTSTACK, [0, 0]));
+}
+
+fn main(start: Start) {
+    match start.part {
+        b"" => {
+            without_children(mistakes);
+            signal_at_the_end();
+            numbers();
+            without_effect();
+        }
+        b"pidfd" => without_children(pidfd),
+        b"shares" => shares(),
+        b"parent" => parent(),
+        b"vfork" => vfork(start.path),
+        b"later" => later(),
+        b"threads" => threads(start.path),
+        b"after" => after(),
+        b"signals" => signals(),
+        _ => no_such_part(),
+    }
+}

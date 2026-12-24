@@ -1,0 +1,16 @@
+{
+  "program": "clone",
+  "arch": "x86_64",
+  "program_sha256": "a4501638fddc561ae343fac8838e04cade9b0ed3d5e056a871d3dd52194329bd",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1661,
+  "stdout_sha256": "7bb958dcbcee2123cba54935efe2334cf090bf71986efd3d6f6f84831257da39",
+  "stdout": "flags that don't go together\n  CLONE_SIGHAND without CLONE_VM -22\n  CLONE_THREAD alone -22\n  CLONE_THREAD and CLONE_VM -22\n  CLONE_THREAD and CLONE_SIGHAND -22\n  CLONE_PIDFD and CLONE_DETACHED -22\n  CLONE_PIDFD and CLONE_PARENT_SETTID -22\nno child has come of it\n  a wait for any -10\na child that says SIGCHLD when it ends\n  a wait for the others -10\n  a wait for such 1\n  a wait for all 1\na child that says nothing\n  a wait for the others -10\n  a wait for such 1\n  a wait for all 1\na child that says SIGURG\n  a wait for the others -10\n  a wait for such 1\n  a wait for all 1\na child that says SIGCHLD, and 2^40 is in the flags\n  a wait for the others -10\n  a wait for such 1\n  a wait for all 1\nwho the child is\n  its thread has the same number 1\n  its parent is who has asked 1\n  the answer is its number 1\nCLONE_PARENT_SETTID\n  the child sees its number where its parent wants it 0\n    and where it wants it itself 0\n  its parent sees it where it wants it 1\n    and where the child wants it 0\nCLONE_CHILD_SETTID\n  the child sees its number where its parent wants it 0\n    and where it wants it itself 1\n  its parent sees it where it wants it 0\n    and where the child wants it 0\nneither\n  the child sees its number where its parent wants it 0\n    and where it wants it itself 0\n  its parent sees it where it wants it 0\n    and where the child wants it 0\nthere is no place for it\n  CLONE_PARENT_SETTID\n    nowhere 1\n    in the kernel 1\n  CLONE_CHILD_SETTID\n    nowhere 1\n    in the kernel 1\n  CLONE_CHILD_CLEARTID\n    nowhere 1\n    in the kernel 1\nflags that do nothing here\n  CLONE_DETACHED 1\n  CLONE_PTRACE 1\n  CLONE_UNTRACED 1\n  CLONE_IO 1\n  CLONE_SYSVSEM 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

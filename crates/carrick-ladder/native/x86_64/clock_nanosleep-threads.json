@@ -1,0 +1,19 @@
+{
+  "program": "clock_nanosleep",
+  "arch": "x86_64",
+  "program_sha256": "85de8be341082af4fdeee3d6e4dda52b5db2cc9c76d4879e4f4c2cc2416da049",
+  "args": [
+    "threads"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 149,
+  "stdout_sha256": "0b5e8ef6d9033420a9515dc52e686b0bd5d2d67ffb888af1fee4114b52958eae",
+  "stdout": "another thread works, and this one sleeps for 5 milliseconds of its process's time\n  0\n    so much has passed 1\n  TIMER_ABSTIME 0\n    it's so late 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

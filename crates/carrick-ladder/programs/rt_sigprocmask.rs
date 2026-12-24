@@ -4,9 +4,10 @@
 //! sigprocmask(2): which signals a thread doesn't want now. The page doesn't say what holds after a call that can't write the old set,
 //! nor which of two mistakes wins. Real Linux has answered that.
 //!
-//! `rt_sigprocmask fork`: a child has its parent's set, and none of the signals that wait for its parent (fork(2)).
-//!
-//! `rt_sigprocmask threads`: each thread has a set of its own.
+//! - `rt_sigprocmask` asks about the call itself, and nobody sends a signal.
+//! - `rt_sigprocmask waits` asks what becomes of a signal that is blocked.
+//! - `rt_sigprocmask fork` asks what a child has: its parent's set, and none of the signals that wait for its parent (fork(2)).
+//! - `rt_sigprocmask threads` asks whether each thread has a set of its own.
 
 mod shared;
 use shared::*;
@@ -226,8 +227,8 @@ fn main(start: Start) {
             each_way();
             no_address();
             mistakes();
-            it_waits();
         }
+        b"waits" => it_waits(),
         b"fork" => a_child(),
         b"threads" => a_thread(),
         _ => no_such_part(),

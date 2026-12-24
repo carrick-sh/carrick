@@ -1,0 +1,19 @@
+{
+  "program": "tkill",
+  "arch": "x86_64",
+  "program_sha256": "f5a8ae011c8fc238036cfda4ce3253cdc0cde79e1a78d7924062fe20539ff844",
+  "args": [
+    "threads"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 934,
+  "stdout_sha256": "c348037ca4183e45b4681af42b73441efbf51e5b3de721bdaa3c07c00b26e86a",
+  "stdout": "two threads, and both block SIGUSR1\n  tkill to the second 0\n    the first one unblocks it, and then the second\n    it comes to thread 2\n  tgkill to the first 0\n    the second one unblocks it, and then the first\n    it comes to thread 1\n  kill to the process 0\n    the second one unblocks it, and then the first\n    it comes to thread 2\n  kill to the process 0\n    the first one unblocks it, and then the second\n    it comes to thread 1\nthe second one sleeps and doesn't block it, and the first one does\n  kill to the process 0\n    it comes to thread 2\n  tkill to the second 0\n    it comes to thread 2\nthe first one doesn't block it, and the second one does\n  kill to the process 0\n    it comes to thread 1\nthe number of the second thread, and no signal\n  tkill 0\n  tgkill, with its process 0\n  tgkill, with its own number as the process -3\n  kill 0\nSIGTERM is for one thread of a child, and nobody handles it\n  the child ends with 15\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

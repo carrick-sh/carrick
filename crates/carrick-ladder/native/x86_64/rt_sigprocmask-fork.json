@@ -1,0 +1,19 @@
+{
+  "program": "rt_sigprocmask",
+  "arch": "x86_64",
+  "program_sha256": "81bfad4ba356ca448181b05767070a83bc09aa90cf0b38504a8e98da577533e7",
+  "args": [
+    "fork"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 132,
+  "stdout_sha256": "d8c25ed0a70d55c4dc4a3abb74ad9cc6074e1e06ee7482323e044ba99d54d2c7",
+  "stdout": "a child has its parent's set 1\n  its parent's signal has come to it 0\nits parent's set is as before 1\n  its signal comes 1\n      10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

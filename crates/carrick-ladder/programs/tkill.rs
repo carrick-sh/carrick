@@ -84,11 +84,13 @@ fn the_calls() {
     title(b"another process");
     // It has to be so before there is a child, because the signal may be faster than the child.
     Action::plain(DEFAULT).set(SIGUSR1);
+    let pipe = Pipe::new();
     let child = fork();
     if child == 0 {
-        Pipe::silent().read_to(&mut 0);
-        exit(1)
+        pipe.writer().give(1);
+        exit(Pipe::silent().read_to(&mut 0).unsigned_abs())
     }
+    pipe.reader().take();
     say(b"  its first thread, and no signal ", tkill(child, 0));
     say(b"    with its process ", tgkill(child, child, 0));
     say(b"    with this process ", tgkill(process, child, 0));
@@ -118,8 +120,20 @@ fn one_for_each() {
         must(tkill(my_thread(), SIGUSR1));
     }
     block_only(NONE_AT_ALL);
-    say(b"  heard ", how_many());
-    heard(|info, _| say(b"    code ", info.code.into()));
+    let comes = || {
+        say(b"  heard ", how_many());
+        heard(|info, _| say(b"    code ", info.code.into()));
+    };
+    comes();
+    title(b"no signal may wait with what is told: RLIMIT_SIGPENDING is 0");
+    Action::heard(0).set(40);
+    limit(RLIMIT_SIGPENDING, 0);
+    for signal in [SIGUSR1, 40] {
+        say(b"  signal ", signal as i64);
+        say(b"    tkill ", tkill(my_thread(), signal));
+        say(b"    tgkill ", tgkill(me(), my_thread(), signal));
+        comes();
+    }
 }
 
 /// Which thread hears a signal is told here.
@@ -238,12 +252,11 @@ fn threads() {
     if child == 0 {
         Action::plain(DEFAULT).set(SIGTERM);
         extern "C" fn sleeps(_: u64) {
-            Pipe::silent().read_to(&mut 0);
+            exit(Pipe::silent().read_to(&mut 0).unsigned_abs())
         }
         let thread = Thread::new(sleeps, 0);
         must(tkill(thread.id, SIGTERM));
-        sleeps(0);
-        exit(0)
+        sleeps(0)
     }
     say(b"  the child ends with ", end_of(child).into());
 }
