@@ -51,6 +51,9 @@ fn what_is_there() {
         b"  a millisecond ",
         wait(two, 0, time(&MILLISECOND), SET_LEN),
     );
+    title(b"signals that nobody can wait for");
+    say(b"  SIGKILL ", take(only(SIGKILL)));
+    say(b"  SIGSTOP ", take(only(SIGSTOP)));
     title(b"SIGUSR1 has come");
     send(SIGUSR1);
     say(b"  SIGUSR2 ", take(only(SIGUSR2)));
@@ -253,7 +256,20 @@ fn sleeps() {
             say(more, answer);
         }
     }
+    title(b"SIGUSR1 comes again and again. It isn't blocked, and has a handler");
+    Action {
+        handler: nothing as *const () as u64,
+        ..Action::heard(0)
+    }
+    .set(SIGUSR1);
+    block_only(NONE_AT_ALL);
+    // Whatever comes before it sleeps goes to the handler.
+    let caller = Caller::new(SIGUSR1);
+    let answer = wait(only(SIGUSR1), 0, FOR_EVER, SET_LEN);
+    caller.enough();
+    say(b"  this call gets it ", answer);
     two_threads();
+    either_of_two();
 }
 /// The first thread blocks a signal, and so does the second. But that one waits for it.
 fn two_threads() {
@@ -282,6 +298,33 @@ fn two_threads() {
     say_must(b"  tkill to the second ", call(TKILL, [second.id, SIGUSR1]));
     say(b"    the second thread gets ", reader.take());
     second.join();
+}
+
+/// "Exactly one of the threads will actually receive the signal". Which of them is luck.
+fn either_of_two() {
+    extern "C" fn waits(writer: u64) {
+        // SAFETY: the first thread has put it there, and leaves it.
+        let writer = unsafe { &*(writer as *const Writer) };
+        // When one of them gets it, Linux now and then wakes the other one too, with EINTR, and no handler has run. That is luck, so
+        // it sleeps again.
+        const EINTR: i64 = -4;
+        let gets = loop {
+            match wait(only(SIGUSR1), 0, FOR_EVER, SET_LEN) {
+                EINTR => (),
+                answer => break answer,
+            }
+        };
+        writer.give(gets);
+    }
+    title(b"two threads wait for SIGUSR1, and it comes twice, one after the other");
+    let (reader, writer) = Pipe::ends();
+    let both = [(); 2].map(|()| Thread::new(waits, &raw const writer as u64));
+    for words in [&b"  one of them gets "[..], b"  the other one gets "] {
+        must(call(KILL, [me(), SIGUSR1]));
+        say(words, reader.take());
+    }
+    both.into_iter().for_each(Thread::join);
+    say_set(b"  waiting are ", waiting());
 }
 
 fn main(start: Start) {
