@@ -3,12 +3,13 @@ use carrick_arch::Arch;
 use carrick_elf::SegmentFlags;
 use carrick_guest_linux::Linux;
 use carrick_kernel::{
-    AllIdle, Cx, Exiting, Finding, Launch, Personality, Real, Roles, ThreadRole, Trouble, run,
+    AllIdle, Cx, Exiting, Finding, Launch, Personality, Real, Roles, ThreadRole, Trouble,
+    drain_here, run,
 };
 use carrick_ladder::{
     alone::alone,
-    fake_cpu::{FakeCpu, Host, Step},
-    hoard::{Free, Hoard},
+    fake_cpu::{FakeCpu, Host, Step, total},
+    hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
         EXITED, PAGE, Part, Slow, THERE, boot_with, code, launch, launch_as, linux_program, stop,
         with_a_third,
@@ -18,8 +19,8 @@ use carrick_ladder::{
 use carrick_linux_abi::{Answer, Errno, Features, LINUX};
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
-use carrick_wire::{End, How, PersonalityName, StartError};
-use std::sync::Mutex;
+use carrick_wire::{Count, End, How, PersonalityName, StartError};
+use std::{mem, sync::Mutex};
 
 /// A program whose calls take all the memory that is free, and give it back. It's launched as the toy.
 struct Thief<S: Sys> {
@@ -341,5 +342,153 @@ fn a_sleeper_gets_the_parent_before_its_orphans() {
     all.ends();
     alone("a_sleeper_gets_the_parent_before_its_orphans", || {
         in_this_order(all, begins, &[FIRST])
+    })
+}
+
+/// Linux, but somebody else has nearly all the memory while a program's first process forks.
+struct Short {
+    linux: Linux<Real<FakeCpu>>,
+    threads: Pool<ShortThread>,
+}
+/// The first thread of such a program. Whatever its children do is just Linux.
+struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
+/// Of this machine, because each time somebody takes all of it.
+const LITTLE: u64 = 16 << 20;
+/// So often does a fork of this program need memory: four times for its family, twice for what Linux knows of a process and its
+/// thread, and the rest for the kernel's half. That part grows with the program.
+const PLACES: u32 = 32;
+
+impl Pooled for ShortThread {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl Personality<Real<FakeCpu>> for Short {
+    fn name(&self) -> PersonalityName {
+        LINUX
+    }
+    fn admit(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<Real<FakeCpu>>,
+    ) -> Result<Roles<Real<FakeCpu>>, StartError> {
+        let Roles { process, thread } = self.linux.admit(at, what)?;
+        let thread = Ref::new(at, &self.threads, ShortThread(thread))?;
+        let thread = as_dyn!(thread, dyn ThreadRole<Real<FakeCpu>>);
+        Ok(Roles { process, thread })
+    }
+    fn load(
+        &self,
+        cx: &mut Cx<'_, Real<FakeCpu>>,
+        what: &Launch<Real<FakeCpu>>,
+    ) -> Result<(), StartError> {
+        self.linux.load(cx, what)
+    }
+    fn audit(&self, idle: &mut AllIdle<'_, Real<FakeCpu>>) -> Result<(), Finding> {
+        self.linux.audit(idle)
+    }
+}
+impl ThreadRole<Real<FakeCpu>> for ShortThread {
+    /// First comes the program's own fork, with memory enough, and only that one's answer is for the program.
+    fn syscall(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
+        let before = cx.regs().clone();
+        self.0.syscall(cx, imm);
+        if before.call[0] == CLONE {
+            let after = mem::replace(cx.regs(), before);
+            self.forks_without_memory(cx, imm);
+            *cx.regs() = after
+        }
+    }
+    fn trouble(&self, cx: &mut Cx<'_, Real<FakeCpu>>, trouble: Trouble) {
+        self.0.trouble(cx, trouble)
+    }
+    fn attention(&self, cx: &mut Cx<'_, Real<FakeCpu>>, alerts: Alerts) {
+        self.0.attention(cx, alerts)
+    }
+    fn ending(&self, cx: &mut Exiting<'_, Real<FakeCpu>>) {
+        self.0.ending(cx)
+    }
+}
+impl ShortThread {
+    /// Again and again, and each time something else is missing.
+    fn forks_without_memory(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
+        let mut all = Hoard::<Real<FakeCpu>>::new(&mut cx.at, LITTLE);
+        // First without frames. There are enough pieces of the heap, and no stack.
+        let mut frames = 0;
+        all.leave(&mut cx.at, Free::Apart(frames), Some(0), None);
+        while self.fails_at(cx, imm).is_some() {
+            frames += 1;
+            all.leave(&mut cx.at, Free::Apart(frames), Some(0), None)
+        }
+        // Then without pieces, of any size. One that is missing isn't missed if there is a frame to cut.
+        let mut places = 0_u64;
+        for frames in 0..=frames {
+            for size in 0..SIZES {
+                for few in 0..ENOUGH {
+                    all.leave(&mut cx.at, Free::Apart(frames), Some(1), Some((size, few)));
+                    let Some(place) = self.fails_at(cx, imm) else {
+                        break;
+                    };
+                    places |= 1 << place
+                }
+            }
+        }
+        all.give_back(&mut cx.at);
+        assert_eq!(
+            places,
+            (1 << PLACES) - 1,
+            "a fork finds no memory at these places: {places:b}"
+        )
+    }
+    /// How much the fork had got when there was no more, and by now all of that has come back. `None` if there was enough. Then
+    /// its child runs before the next try, and is killed if it has no memory to run in.
+    fn fails_at(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) -> Option<u64> {
+        let got = || total(Count::PieceOut) + total(Count::FrameOut);
+        let has = || total(Count::PieceOut) - total(Count::PieceBack);
+        let (before, had, asked) = (got(), has(), cx.regs().clone());
+        self.0.syscall(cx, imm);
+        let answer = cx.regs().call[0];
+        let place = got() - before;
+        let place = if answer == Answer::from(Errno::ENOMEM).register() {
+            drain_here::<Real<FakeCpu>>(&mut cx.at.lend());
+            assert_eq!(
+                has(),
+                had,
+                "pieces of the heap that are out after a fork has failed at place {place}"
+            );
+            Some(place)
+        } else {
+            cx.regs().call = [WAIT4, answer, 0];
+            self.0.syscall(cx, imm);
+            assert_eq!(cx.regs().call[0], answer, "the child, once it has ended");
+            None
+        };
+        *cx.regs() = asked;
+        place
+    }
+}
+/// There is no memory for a child, at each place where a fork needs some. `fork` says ENOMEM each time, and the program goes on.
+/// Nothing is left of the child that never was, its number included.
+#[test]
+fn a_fork_without_memory_is_refused() {
+    let mut all = Family::new();
+    let child = all.here();
+    all.ends();
+    let begins = all.here();
+    all.forks(child, 2);
+    all.waits(ANY, 2);
+    all.waits_for_nobody();
+    all.ends();
+    alone("a_fork_without_memory_is_refused", || {
+        // With one CPU nobody else takes or gives anything during a fork.
+        let mut host = boot_with(1, LITTLE, |record, cpu| {
+            run::<FakeCpu>(record, cpu, |kinds, at| {
+                let (linux, threads) = (Linux::default(), Pool::new::<Real<FakeCpu>>());
+                kinds.add(at, Short { linux, threads })
+            })
+        });
+        let mut slow = Slow::new(PAGE);
+        launch_as(&mut host, LINUX, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
     })
 }

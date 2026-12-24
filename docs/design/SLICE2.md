@@ -107,6 +107,7 @@ DOOR says that an unwritten *call* answers ENOSYS and is counted. In this slice 
 |---|---|---|
 | `first_child`, `first_program` | section 2 | new |
 | `exitfork`, `subshell` | a parent that ignores SIGCHLD forks while its children exit; a child exits while its own child forks | #4386, rewritten from C. The original retries with `usleep`, which is slice 4's call. Ours retries with `sched_yield` |
+| `inherits` | process 1 sleeps until any child has ended, and then one ends that has up to 20 children itself, 1,000 times | #4694, for F4 |
 | `rewrite` | #4394: 64 MiB, forked and wholly rewritten, six times | #4394, rewritten from C |
 | `untouched` | the private cases of `fork_untouched_anon.c`: pages that nobody had touched before the fork | row 5. Its other cases need `MAP_SHARED` or a file |
 | `pipes` | a full pipe with a blocked writer; whole small writes from four writers; the end of the data; a reader that has gone | new, because no program on the list ever fills a pipe |
@@ -141,6 +142,8 @@ DOOR says that an unwritten *call* answers ENOSYS and is counted. In this slice 
 | Process 1 and signals from inside | SIGKILL, SIGTERM, its own SIGPIPE and SIGABRT do nothing. A fault of its own ends it with SIGSEGV | `kills` and its cases |
 | Process 1 ends | The run ends with its code, and its children go too | `init` |
 | Where numbers end | Every number is below 4,194,304 on both machines. That is a setting of the machine, `pid_max` in proc(5). After the last one, x86-64 goes on at 300. Nobody asked arm64 | `surroundings`. The 300 is in no record: I asked by hand, in a namespace of its own |
+| Several children have ended. Which one does `wait4(-1)` take? | The one that came to this parent first, even if it ended last. An orphan comes to process 1 when its parent ends, whatever its number is, and orphans keep the order that they had | None. A program without pipes can't know that two have ended before it waits. #4694 has the programs that asked, and I asked again on 6.12, x86-64 |
+| A parent ends, and process 1 sleeps in `wait4(-1)` | Process 1 hears of that one first. By then it can wait for each of its children | `inherits` |
 | A writer blocked in a full pipe, as the last reader goes | It hears how much it has written, not EPIPE. SIGPIPE comes all the same | `pipes` |
 
 ### F0 The shared signatures (C)
@@ -335,28 +338,36 @@ impl<S: Sys> PageSlot<S> { fn is_shared(&self) -> bool; fn share(&self) -> PageS
 ```rust
 /// One PID namespace: who is known by which number. Everything that ties processes together changes under this lock.
 pub(crate) struct Family<S: Sys> { known: Locked<Known<S>, FamilyL, S> }
-struct Known<S: Sys> { people: Map<Pid, Person<S>, S>, last: Pid }
+struct Known<S: Sys> { people: Map<Pid, Person<S>, S>, last: Pid }      // only `is_free` says whether a number may be given out
 enum Person<S: Sys> { Comes, Lives { member: Ref<Member<S>>, parent: Option<Pid> }, Left }   // `Comes`: the number is taken, and the fork can still fail
 /// A process, as its family knows it. `LinuxProcess` has one, and the family has it from its first moment to its last.
 pub(crate) struct Member<S: Sys> { family: Ref<Family<S>>, pid: Pid, children: Gate<Children<S>, ObjectL, S>, .. }
 /// A process's own children, in a gate of its own.
-struct Children<S: Sys> { all: Map<Pid, Child, S> }
-enum Child { Lives, Over(WaitStatus) }                     // 2.6: its own copy of the group too, because `ready` may look at nothing else
+struct Children<S: Sys> { all: Map<Pid, Child, S>, row: Map<Stand, Pid, S>, came: Turn, leaving: u32 }
+struct Child { turn: Turn, life: Life }                    // 2.6: its own copy of the group too, because `ready` may look at nothing else
+enum Life { Lives, Over(WaitStatus) }
+struct Turn(u64);                                          // how many had come to this parent before it
+enum Stand { Over(Turn), Lives(Turn) }                     // in this order, so a wait for anybody takes the first of the row
+struct Place<S: Sys> { .. }                                // room in both maps. It goes with a child to another parent
+struct Leaving<'a, S: Sys> { .. }                          // a process that leaves, in as many holds as its children need
 enum Who { Any, One(Pid) }                                 // 2.6: `In(Group)`, and to look without taking
 enum Got { Child(Pid, WaitStatus), Nobody }                // `Nobody` is ECHILD, and is granted as soon as no child could ever match
 ```
 
-- **All memory is taken before the commit:** the child's place in its parent's map, its place among the numbers, and its descriptors: `Files::copy_for_a_child` (2.3). So the exit never allocates.
+- **All memory is taken before the commit:** the child's two places with its parent, by number and in the row, its place among the numbers, and its descriptors: `Files::copy_for_a_child` (2.3). So the exit never allocates.
 - **The order of a fork:** make everything; `FamilyL`; `commit`, which runs the look for a signal to the whole group before anything else; link; open the lock. The child runs from then on. There are no signals yet, so F4's look is `|_| Ok::<_, Killed>(())`, with a `// 2.7` beside it. Without the type, it doesn't build where the result goes through `?`.
 - **The first process is known from `admit` on,** as soon as its object is there. `load` can't do it, because it can't reach its process's role. A launch can still fail after that, and then the family forgets the process as its object goes.
 - **2.7 needs more of a `Person`:** the process for a kill, and the thread for a signal. Neither is in there yet. `LinuxProcess` can't keep them itself: its process keeps it, so neither would ever go.
 - **A number is taken before the fork,** so that nothing can fail after it. If the fork fails, the number is free again.
-- **Orphans go to process 1 already,** at most 16 in one hold, and without memory. `subshell` shows it, 1,000 times.
+- **A wait takes the child that came to this parent first,** and not the one that ended first (#4694). `row` has them in that order, with those that have ended before the others. So nobody looks at every child under the kernel's lock.
+- **Orphans go to process 1 already,** to the end of its row and in the order that they had, at most 16 in one hold, and without memory. `subshell` shows it, 1,000 times.
+- **On Linux a process and its orphans leave in one step.** Here that can take several holds, and nobody may see the difference. So process 1 keeps a turn for each of them when it gets the first, and until their parent has left, every wait of process 1 goes on, whatever has ended (`leaving`). The process leaves in the hold in which it finds no child any more. With one more hold in between, somebody else could still leave it an orphan, whose number would never come back.
 - **A child has its parent's features** (#4606). `LinuxProcess::features` is set where a process is made. `admit` takes it from the payload, and a fork copies the parent's, never the default. `execve` keeps the `LinuxProcess`, so it keeps them too. *Test:* a child of a program without `rseq` hasn't got it either, before and after `execve`. *Planted:* `AChildGetsEverything`.
 - **The order of an exit:** the last thread lets go of the files (`Files::close_all`, 2.3) and runs what that leaves behind; then `FamilyL`; then the status goes into the parent's gate, which grants its wait. `LastOut` and `drain_here` allow that already *(code)*.
 - **A number is free again only after the wait that took it has returned under `FamilyL`.** The grant itself holds the later `ObjectL`, so it can't do that.
+- **A group will keep its leader's number taken,** also after somebody has waited for that one (#4694, fact 9). Slice 5 adds that in `Known::is_free`, the only place that asks.
 
-*Tests, with real programs:* `the_first_child`, a hundred machines one after another, with exact counts of calls, copied pages and frames, and on one CPU of faults, flushes and trips to the host. `a_child_that_ends_first`, `a_wait_that_comes_first`, `a_wait_without_children`, also on real Linux. `a_process_knows_who_it_is`. `programs_that_only_need_children`: `forks`, `kills-fault` and `subshell`. *On the fake CPU:* `a_child_has_its_parents_features`, and `no_memory_for_a_childs_write`. Only a child has page tables that are still empty, so only there can `write` run out of memory, and then the child is killed. *Planted:* `StatusBeforeTheFiles` (needs 2.3's descriptors, so it isn't there yet), `NobodyIsForgotten` (a wait with no child left sleeps for ever), `NumberStaysTaken`, `LivingIsNobody`, `AnyChildWillDo`, `NobodyHasAParent`, `OrphansAreNobodys`, `AChildGetsEverything`, `NoMemoryIsABadPlace`.
+*Tests, with real programs:* `the_first_child`, a hundred machines one after another, with exact counts of calls, copied pages and frames, and on one CPU of faults, flushes and trips to the host. `a_child_that_ends_first`, `a_wait_that_comes_first`, `a_wait_without_children`, also on real Linux. `a_process_knows_who_it_is`, `a_parent_hears_the_low_byte`. `programs_that_only_need_children`: `forks`, `kills-fault`, `subshell` and `inherits`. *On the fake CPU, where the test says who ends when:* `a_wait_takes_whoever_came_first`, `orphans_come_after_the_others`, `a_sleeper_gets_the_parent_before_its_orphans`. *On `family.rs` alone:* `a_row_keeps_its_order`, `two_that_leave_at_once` in every order of their holds, `a_fork_beside_many_orphans`, `no_memory_for_a_child`, `after_the_highest_number`. *On the fake CPU too:* `a_child_has_its_parents_features`, `a_fork_without_memory_is_refused` at each of the 32 places where one program's fork needs memory, and `no_memory_for_a_childs_write`. Only a child has page tables that are still empty, so only there can `write` run out of memory, and then the child is killed. *Planted:* `StatusBeforeTheFiles` (needs 2.3's descriptors, so it isn't there yet), `NobodyIsForgotten` (a wait with no child left sleeps for ever), `NumberStaysTaken`, `LivingIsNobody`, `AnyChildWillDo`, `NobodyHasAParent`, `OrphansAreNobodys`, `AChildGetsEverything`, `NoMemoryIsABadPlace`, `NoMemoryKeepsTheNumber`, `FailedForkKeepsTheNumber`, `TwoHaveOneNumber`, `WhoeverEndsFirstIsFirst`, `ARowGoesByTheNumbers`, `OrphansComeBeforeTheirParentGoes`, `LeavesAfterItsLastLook`, `OrphansStandApart`.
 
 *Yardstick:* `first_child`, in all the forms that DOOR asks for and that this slice has: as the first process, and in a forked child.
 
@@ -538,13 +549,31 @@ pub(crate) struct WriteEnd<S: Sys>(Ref<Pipe<S>>);
 
 *Files:* `carrick-guest-linux/src/family.rs`.
 
-- **Orphans go to process 1** (pid_namespaces(7)). Under `FamilyL`, the dying parent moves each child's entry into process 1's gate, with `Map::take`, so nothing is allocated. If the child has ended already, that grants process 1's wait.
-- **A parent that ignores SIGCHLD** has children that leave nothing behind, and its wait ends with ECHILD when the last one has gone (wait(2)).
+- **Orphans go to process 1** (pid_namespaces(7)). F4 has that. What is new: an orphan becomes an ordinary child, whatever signal its first parent asked for, so `Child` says whether a plain wait sees it. If process 1 ignores SIGCHLD and the orphan has ended already, it goes there and then, in `Leaving`.
+- **A parent that ignores SIGCHLD** has children that leave nothing behind. What counts is its setting when the child ends, in `Known::loses`, and not at the fork or at the wait. It counts only for a child that ends with SIGCHLD. A wait for one such child is ECHILD when that one ends, and a wait for anybody when the last one has gone.
+- **`WNOHANG` waits for a parent that is just leaving** (`leaving`, F4). "Not yet" would be wrong, because on Linux there is no such moment.
 - **Groups:** everybody is in process 1's, because `setpgid` is slice 5's. But `wait4(0)`, `wait4(-group)` and `kill(-group)` already look at it.
 - **`waitid`,** `WNOHANG`, `WNOWAIT`, `WEXITED`, and refusals as in wait(2). `WUNTRACED` and `WCONTINUED` are accepted, and nothing ever stops in this slice.
 - **When process 1 ends,** the container ends (F3). On Linux a fork in a namespace whose process 1 has gone is ENOMEM (pid_namespaces(7)). Here nobody lives to see that: whoever tries to fork in a container that ends is killed by that, if the end hasn't reached them yet.
 
-*Tests:* `an_orphan_goes_to_process_1`, `a_parent_ends_as_its_child_does`, `a_parent_ends_as_its_child_forks`, `ignored_children_leave_nothing`, `a_wait_without_waiting`, `looking_takes_nothing`, `a_number_comes_back_after_the_wait`. *Planted:* `ParentReadTooEarly` (looked up before `FamilyL`), `OrphanWakesNobody`, `IgnoredChildStays`, `ZombieKeepsItsMemory`. *It checks itself,* when `FamilyL` opens and in `audit`: every child is in exactly one map, and that is its parent's.
+*Tests:* `an_orphan_goes_to_process_1`, `a_parent_ends_as_its_child_does`, `a_parent_ends_as_its_child_forks`, `ignored_children_leave_nothing`, `a_wait_without_waiting`, `looking_takes_nothing`, `a_number_comes_back_after_the_wait`. *Planted:* `ParentReadTooEarly` (looked up before `FamilyL`), `OrphanWakesNobody`, `IgnoredChildStays`, `ZombieKeepsItsMemory`. `IgnoredChildStays` has two cases: the child ends, and process 1 inherits one that has ended. *It checks itself,* when `FamilyL` opens and in `audit`: every child is in exactly one map, and that is its parent's.
+
+**Who has each fact of #4694.** Real Linux was asked all of them. Each becomes a test in the piece that this table names.
+
+| Facts | What about | Who has it |
+|---|---|---|
+| 1, 2 | The order in which a wait takes children, and orphans | F4: `a_wait_takes_whoever_came_first`, `orphans_come_after_the_others`, `a_row_keeps_its_order` |
+| 4 | When a parent's status can be taken, its children are process 1's | F4: `inherits`, `subshell`, `a_sleeper_gets_the_parent_before_its_orphans` |
+| 10 | When a number is free again, and that 300 follows the highest | F4: `after_the_highest_number`, and `NumberStaysTaken` is planted |
+| 19 | An exit code keeps its low 8 bits | F4: `a_parent_hears_the_low_byte`. For `waitid`: 2.6 |
+| 20 | The files are closed, then the status comes | F4, with 2.3's descriptors: `StatusBeforeTheFiles` is planted |
+| 21 | When process 1's end is told, all others have gone | F3: `a_container_ends_with_its_first_process` |
+| 3, 5–8 | An orphan is an ordinary child. When and for whom an ignored SIGCHLD counts | 2.6 |
+| 11, 24 | A wait for a group that nobody is in, and `__WCLONE` | 2.6 |
+| 16–18 | What `waitid` says and writes | 2.6 |
+| 12–15 | SIGCHLD itself: that it stays, that two are one, when it isn't kept, and that it disturbs no wait | 2.7 |
+| 22, 23 | What a fork's child has of its parent's settings. For the blocked signals and what waits: `ChildInheritsWhatWaits` | 2.4, and 2.7 for signals |
+| 9 | A group keeps its leader's number | Slice 5, in `Known::is_free` |
 
 *Yardstick:* `waitpgid`, and our `exitfork`, `subshell` and `init`. *Done when* `exitfork` and `subshell` pass a thousand times on each machine, with 2 and with 4 CPUs.
 
@@ -679,7 +708,7 @@ With one kernel lock, each lock hold is one step. What can go wrong lies between
 | **11** | A child killed before its first instruction | It ends as any other, and gives everything back | Real: F3 |
 | **12** | Exit beside `wait4` | The status arrives once, whichever comes first | The gate's own models cover the wait. Real: F4 |
 | **13** | A child that ends before its parent's `fork` has returned | The parent can wait for it | Real: F4 |
-| **14** | Exit beside a fork, an exit or a wait of a relative | Each child has one parent at every moment, and its status reaches that one | **Model:** three processes under `FamilyL`. Real: `exitfork`, `subshell` |
+| **14** | Exit beside a fork, an exit or a wait of a relative | Each child has one parent at every moment, and its status reaches that one | **Model:** three processes under `FamilyL`. In every order of the holds: `two_that_leave_at_once`. Real: `exitfork`, `subshell`, `inherits` |
 | **15** | A kill beside a wait that takes the child's number | The signal goes to the old process or to nobody, never to a new one with its number | Real: 2.7. `kill` turns the number into a `Ref` once, under `FamilyL` |
 | **16** | Exec beside a kill | Before the commit the old program dies, after it the new one. The kill is never forgotten | **Model:** the phases of `core.md` 7.1. Real: F5 |
 | **17** | Exec beside a CPU that still has the old space | The old pages stay until that CPU has let go | Fake, Real: F5 |

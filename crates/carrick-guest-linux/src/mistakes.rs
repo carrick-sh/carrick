@@ -63,6 +63,9 @@ carrick_wire::mistakes! {
     /// A fork has got its child's number, and then there is no memory. Nobody else gets that number again.
     NoMemoryKeepsTheNumber => ["carrick-guest-linux family::tests::no_memory_for_a_child"
         says "a child that never was has a number"];
+    /// The same, but the child had all that its family needs, and the kernel's half of the fork has failed.
+    FailedForkKeepsTheNumber => ["carrick-ladder a_fork_without_memory_is_refused"
+        says "are out after a fork has failed"];
     /// After the highest number they begin again, and nobody looks whether a number is still taken.
     TwoHaveOneNumber => ["carrick-guest-linux family::tests::after_the_highest_number"
         says "the next ones that are free"];

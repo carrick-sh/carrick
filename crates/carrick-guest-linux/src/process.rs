@@ -110,7 +110,9 @@ where
     let ready = match roles.map(|roles| cx.fork(roles, |copy| *copy = regs)) {
         Ok(Ok(ready)) => ready,
         failed => {
-            member.never_comes(&mut cx.at, child);
+            if !wrong!(FailedForkKeepsTheNumber) {
+                member.never_comes(&mut cx.at, child)
+            }
             return Err(failed.map_or_else(Early::from, |failed| {
                 failed.map_or_else(Early::from, |_| stop("that is the other arm"))
             }));
