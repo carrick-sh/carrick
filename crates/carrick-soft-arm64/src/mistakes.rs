@@ -32,6 +32,8 @@ carrick_wire::mistakes! {
     CpusTakeTurns => ["carrick-soft-arm64 sb_plain" says "it has to go wrong, and never did"] only_on "aarch64-linux";
     /// `DMB` does nothing.
     BarrierDropped => ["carrick-soft-arm64 sb_dmb" says "both missed the other's store"] only_on "aarch64-linux";
+    /// Translated code doesn't look whether the stack pointer is a multiple of 16.
+    OddStackIsFast => ["carrick-soft-arm64 faults_are_those_of_a_real_cpu" says "another fault than on the host's CPU"] only_on "aarch64-linux";
     /// A block goes, and a link to it still holds its memory.
     LinksKeepBlocks => ["carrick-soft-arm64 translated_code_stays_within_its_budget" says "NoRoom"] only_on "aarch64-linux";
     KickIsForgotten => ["carrick-soft-arm64 kick_before_entry" says "it ran a block after a kick"] only_on "aarch64-linux";

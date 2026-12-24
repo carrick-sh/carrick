@@ -95,7 +95,7 @@ impl Backend for Soft {
         SoftCpu::new(self.clone(), seat, entry).map_err(CpuError)
     }
     fn interrupt(&self, cpu: CpuId) {
-        self.shared.interrupts.from_the_host(cpu);
+        self.shared.interrupts.host_raises(cpu);
     }
     fn kick(&self, cpu: CpuId) {
         let door = self.shared.interrupts.door(cpu);
@@ -199,7 +199,7 @@ impl carrick_machine::Cpu for SoftCpu {
                 }
                 Left::SgiSent => {
                     for value in core::mem::take(&mut self.cpu.state.sgi_writes) {
-                        self.vm.shared.interrupts.from_a_cpu(id, value);
+                        self.vm.shared.interrupts.cpu_sends(id, value);
                     }
                 }
                 Left::Event {

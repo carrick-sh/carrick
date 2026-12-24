@@ -6,6 +6,7 @@ use carrick_soft_arm64::{
     Gpr, Immediate16, OperandRegister,
     cpu::Cpu,
     dispatch::Stop,
+    exception::Syndrome,
     handler::Event,
     memory::Shared,
     state::{
@@ -198,6 +199,42 @@ impl Machine {
             cpu.write_operand(register(number), RegisterValue(value));
         }
         cpu
+    }
+
+    /// Two addresses for a program's stack: one is a multiple of 16, and one isn't. Below them there is room.
+    pub fn stacks(&self) -> [u64; 2] {
+        let even = self.seen(BASE + RAM / 2);
+        [even, even + 8]
+    }
+    /// Runs one of the faulting programs at EL0. Which exception ended it, and where?
+    pub fn fault(&self, entry: u64) -> (Syndrome, u64) {
+        // EL0 may use every page but the one with the vectors, and only that one may run at EL1.
+        let vectors = at!(fault_vectors);
+        for page in (BASE..BASE + RAM).step_by(PAGE as usize) {
+            if page != vectors {
+                self.put(entry_of(page), leaf(page) | 1 << 6);
+            }
+        }
+        let mut cpu = self.start(0, entry, 0);
+        cpu.pstate.el = ExceptionLevel::El0;
+        cpu.pstate.sp = StackSelect::El0;
+        cpu.el1.vbar = VirtualAddress(vectors);
+        // Linux has the check of the stack on for its programs.
+        cpu.el1.sctlr = Sctlr(SCTLR | 1 << 4);
+        for (number, stack) in (0..).zip(self.stacks()) {
+            cpu.write_operand(register(number), RegisterValue(stack));
+        }
+        let mut cpu = Cpu::new(self.shared(1), CpuId(0), cpu).unwrap();
+        let (_, stop) = cpu.run(PART);
+        let Stop::Event {
+            event: Event::ProviderExit(exit),
+            ..
+        } = stop
+        else {
+            panic!("left with {stop:?}");
+        };
+        assert_eq!(exit.immediate, Immediate16::new(3));
+        (cpu.state.el1.esr, cpu.state.el1.elr.0 - BASE)
     }
 
     /// What so many CPUs share.

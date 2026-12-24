@@ -93,6 +93,15 @@ impl Sctlr {
         self.0 & (1 << 1) != 0
     }
 
+    /// `SA` and `SA0`: an access through a stack pointer that isn't a multiple of 16 faults.
+    pub(crate) fn stack_check(self, el: ExceptionLevel) -> bool {
+        let bit = match el {
+            ExceptionLevel::El0 => 4,
+            ExceptionLevel::El1 => 3,
+        };
+        self.0 & (1 << bit) != 0
+    }
+
     pub fn span(self) -> bool {
         self.0 & (1 << 23) != 0
     }

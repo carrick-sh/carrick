@@ -188,6 +188,39 @@ fn a_kernel_stops_at_an_instruction_that_we_dont_have() {
     assert_eq!(Rig::el1().run(0), Outcome::Fault);
 }
 
+/// `SCTLR_EL1.SA` (bit 3) is for EL1 and `SA0` (bit 4) for EL0. Without its bit an odd stack pointer is like any address.
+#[test]
+fn an_odd_stack_pointer_faults_where_the_kernel_wants_it() {
+    // ldr x9, [sp]; stp x9, x10, [sp, #-16]!; ldxr x9, [sp]; ldr d0, [sp]; ld1 {v0.16b}, [sp]
+    let words = [
+        0xf940_03e9,
+        0xa9bf_2be9,
+        0xc85f_7fe9,
+        0xfd40_03e0,
+        0x4c40_73e0,
+    ];
+    let prefetch = 0xf980_03e0;
+    for (el, bit) in [(0, 0), (0, 8), (0, 16), (1, 0), (1, 8), (1, 16)] {
+        for word in words.into_iter().chain([prefetch]) {
+            let mut r = if el == 0 { Rig::el0() } else { Rig::el1() };
+            r.cpu
+                .write_operand(OperandRegister::Sp, RegisterValue(0x1_1008));
+            r.cpu.el1.sctlr = Sctlr(bit);
+            let faults = word != prefetch && (el, bit) == (el, if el == 0 { 16 } else { 8 });
+            let want = if faults {
+                Outcome::Fault
+            } else {
+                Outcome::Continue
+            };
+            assert_eq!(r.run(word), want, "{word:#x} at EL{el}, SCTLR_EL1 {bit:#x}");
+            if faults {
+                assert_eq!(r.cpu.el1.esr, Syndrome((0x26 << 26) | (1 << 25)));
+                assert_eq!(r.cpu.el1.elr, ProgramCounter(PC));
+            }
+        }
+    }
+}
+
 #[test]
 fn production_sysreg_roundtrips_obey_register_widths() {
     // MSR encodings for the read/write registers in the typed ELF and vector

@@ -16,7 +16,7 @@ use std::thread::Thread;
 
 /// Where the distributor is.
 pub const DISTRIBUTOR: u64 = 0x0800_0000;
-/// Where the first redistributor is. The next CPU's follows after [`STRIDE`].
+/// Where the first redistributor is. The next CPU's follows 128 KiB later.
 pub const REDISTRIBUTORS: u64 = 0x0a00_0000;
 /// The interrupt that the host raises for CPU 0. The next CPU has the next number.
 pub const HOST_INTERRUPT: u32 = 64;
@@ -210,7 +210,7 @@ impl Interrupts {
     ///
     /// # Panics
     /// If the machine has no such CPU.
-    pub fn from_the_host(&self, cpu: CpuId) {
+    pub fn host_raises(&self, cpu: CpuId) {
         self.door(cpu);
         let interrupt = HOST_INTERRUPT + cpu.0;
         let settings = self.settings();
@@ -225,7 +225,7 @@ impl Interrupts {
         }
     }
     /// `from` has written `value` to `ICC_SGI1R_EL1`. Its own interrupt, if it meant itself too, is there already.
-    pub fn from_a_cpu(&self, from: CpuId, value: u64) {
+    pub fn cpu_sends(&self, from: CpuId, value: u64) {
         for to in (0..).map(CpuId).take(self.doors.len()) {
             let sent = GicCpuInterface::sgi_for(value, affinity(from), affinity(to));
             if let Some(interrupt) = sent.filter(|_| to != from) {
@@ -366,17 +366,17 @@ mod tests {
     #[test]
     fn the_hosts_interrupt_goes_where_the_guest_sends_it() {
         let all = on(20);
-        all.from_the_host(CpuId(17));
+        all.host_raises(CpuId(17));
         assert_eq!((come(&all, 0), come(&all, 17)), (vec![81], vec![]));
         let route = DISTRIBUTOR + 0x6000 + 8 * 81;
         assert_eq!(all.write(route, 8, 1 << 8 | 1), Some(()));
-        all.from_the_host(CpuId(17));
+        all.host_raises(CpuId(17));
         assert!(all.door(CpuId(17)).control.requested());
         assert_eq!((come(&all, 0), come(&all, 17)), (vec![], vec![81]));
         assert_eq!(come(&all, 17), [], "it came once");
         // To nobody.
         assert_eq!(all.write(route, 8, 5 << 8), Some(()));
-        all.from_the_host(CpuId(17));
+        all.host_raises(CpuId(17));
         assert!((0..20).all(|cpu| come(&all, cpu).is_empty()));
     }
     #[test]
@@ -387,18 +387,18 @@ mod tests {
             (DISTRIBUTOR + 0x88, 1),
             (DISTRIBUTOR + 0x108, 1),
         ] {
-            all.from_the_host(CpuId(0));
+            all.host_raises(CpuId(0));
             assert_eq!(come(&all, 0), []);
             write(&all, at, value);
         }
-        all.from_the_host(CpuId(0));
+        all.host_raises(CpuId(0));
         assert_eq!(come(&all, 0), [HOST_INTERRUPT]);
     }
     /// Interrupt 9 to CPUs 16 and 17, which share the second level. One of them sends it.
     #[test]
     fn a_cpu_reaches_the_others_but_not_itself() {
         let all = on(20);
-        all.from_a_cpu(CpuId(16), 9 << 24 | 1 << 16 | 0b11);
+        all.cpu_sends(CpuId(16), 9 << 24 | 1 << 16 | 0b11);
         let who: Vec<u32> = (0..20).filter(|&cpu| come(&all, cpu) == [9]).collect();
         assert_eq!(who, [17]);
     }
