@@ -388,6 +388,30 @@ fn a_space_flush_is_for_its_own_code() {
     let answers = Machine::new().calls_its_own();
     assert_eq!(answers, [1, 2], "it called a page that was gone");
 }
+/// A program's code has links of its own, and the next program may have the same tables and the same addresses.
+#[test]
+fn a_space_flush_is_for_a_programs_code() {
+    let _one = one();
+    let answers = Machine::new().a_program_calls_its_own();
+    assert_eq!(answers, [1, 2], "it called a page that was gone");
+}
+/// A flush of one page names a space. If the page is global, all of them have it, and so it goes from all of them.
+#[test]
+fn a_global_page_goes_from_every_space() {
+    let _one = one();
+    let answers = Machine::new().two_spaces_call();
+    assert_eq!(answers, [[1, 1], [2, 2]], "it called a page that was gone");
+}
+/// A block has the checks that `SCTLR_EL1` asked for when it was made. So it's for no other one.
+#[test]
+fn a_block_is_for_its_sctlr() {
+    let _one = one();
+    let [first, again, checked] = Machine::new().odd_loads();
+    assert_eq!([first, again], [Syndrome(0); 2]);
+    // A data abort at the same level, for the alignment.
+    let what = (checked.0 >> 26, checked.0 & 0x3f);
+    assert_eq!(what, (0x25, 0x21), "an odd load went through");
+}
 /// And not for the global ones, which are the kernel's. It flushes a space each time that it goes to one, and mustn't have
 /// to find its own blocks again.
 #[test]

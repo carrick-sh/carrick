@@ -520,7 +520,11 @@ impl BlockKey {
             pc: cpu.pc.0,
             frame,
             el1: cpu.pstate.el == ExceptionLevel::El1,
-            sctlr: cpu.el1.sctlr.0,
+            sctlr: if wrong!(BlocksForAnySctlr) {
+                0
+            } else {
+                cpu.el1.sctlr.0
+            },
         }
     }
 }
@@ -739,10 +743,14 @@ fn drop_translations<X: ExecuteBlock>(
                 asid.is_none_or(|asid| r.asid() == asid)
             });
             // Of every regime that has run code there, because a page of the kernel is in all of them.
-            chain_state.invalidate_va(va, |_| true)
+            chain_state.invalidate_va(va, |r| {
+                !wrong!(PageFlushIsForOneSpace) || asid.is_none_or(|asid| r.asid() == asid)
+            })
         }
         Flush::Space(asid) => {
-            let _ = tlb.evict_non_global_where(|r| r.asid() == asid);
+            if !wrong!(SpaceFlushLeavesPages) {
+                let _ = tlb.evict_non_global_where(|r| r.asid() == asid);
+            }
             // A kernel's code is global, so this flush isn't for its links. It flushes a space each time that it goes to one.
             let mut kept = [None; A64_REGIME_SLOTS];
             for (slot, kept) in kept.iter_mut().enumerate() {
@@ -751,7 +759,7 @@ fn drop_translations<X: ExecuteBlock>(
                     continue;
                 }
                 *kept = regime;
-                if *chaining && executor.unlink_programs(slot) {
+                if *chaining && !wrong!(ProgramsKeepTheirLinks) && executor.unlink_programs(slot) {
                     work.chain.record_link_drop(Some(LinkDropCause::Tlb));
                 }
             }
@@ -1574,6 +1582,11 @@ pub fn run<'ram, X: ExecuteBlock>(
                 uncached = prepared;
                 (None, (&uncached.0, &uncached.1))
             }
+        };
+        let fetch_leaf_shift = if wrong!(LargeCodeIsSmall) {
+            12
+        } else {
+            fetch_leaf_shift
         };
         if chaining
             && let Some(handle) = active_handle

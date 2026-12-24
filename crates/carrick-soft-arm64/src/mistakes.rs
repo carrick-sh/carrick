@@ -20,6 +20,20 @@ carrick_wire::mistakes! {
     SpacesOwnNoCode => ["carrick-soft-arm64 a_space_flush_is_for_its_own_code" says "it called a page that was gone"] only_on "aarch64-linux";
     /// A flush of one page takes only that page's own entry, though the CPU has others of the same large page.
     ForgetsLargePages => ["carrick-soft-arm64 physical_tlb::tests::narrow_evict_va_handles_global_large_pages_and_low56_tbi_while_preserving_other_pages" says "a piece of a large page is still there"] only_on "x86_64";
+    /// The CPU remembers which pages of 2 MiB it has pieces of, and not which of 1 GiB.
+    ForgetsHugePages => ["carrick-soft-arm64 physical_tlb::tests::a_flush_of_one_large_page_remembers_the_other" says "it forgot a large page of 1 << 30"] only_on "x86_64";
+    /// A flush that finds one large page forgets that the CPU has others.
+    OneFlushForgetsTheOthers => ["carrick-soft-arm64 physical_tlb::tests::a_flush_of_one_large_page_remembers_the_other" says "it forgot a large page"] only_on "x86_64";
+    /// A flush of an address space leaves the links between a program's blocks.
+    ProgramsKeepTheirLinks => ["carrick-soft-arm64 a_space_flush_is_for_a_programs_code" says "it called a page that was gone"] only_on "aarch64-linux";
+    /// A flush of an address space leaves the CPU's translations of its pages.
+    SpaceFlushLeavesPages => ["carrick-soft-arm64 a_space_flush_is_for_a_programs_code" says "it called a page that was gone"] only_on "aarch64-linux";
+    /// A flush of one page names a space, and that a global page is in all of them is forgotten.
+    PageFlushIsForOneSpace => ["carrick-soft-arm64 a_global_page_goes_from_every_space" says "it called a page that was gone"] only_on "aarch64-linux";
+    /// Code on a large page counts as code on one small page of it.
+    LargeCodeIsSmall => ["carrick-soft-arm64 dispatch::tests::narrow_tlbi_vae1_invalidates_1gib_l1_block_code_leaf_from_distant_subpage" says "must drop links"] only_on "x86_64";
+    /// A block runs with another `SCTLR` than it was made for.
+    BlocksForAnySctlr => ["carrick-soft-arm64 a_block_is_for_its_sctlr" says "an odd load went through"] only_on "aarch64-linux";
     /// `TLBI` doesn't wait until the other CPUs have left their blocks.
     FlushWaitsForNobody => ["carrick-soft-arm64 unmap" says "it read a page that was gone"] only_on "aarch64-linux";
     /// An exclusive pair is a compare-and-swap of the value, so a store of the same value goes unnoticed.
