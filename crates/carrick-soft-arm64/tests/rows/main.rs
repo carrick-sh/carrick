@@ -403,16 +403,6 @@ fn a_space_flush_is_for_a_programs_data() {
     let answers = Machine::new().a_program_reads_its_own();
     assert_eq!(answers, [[1, 2]; 2], "it used a page that was gone");
 }
-/// Each stop costs every CPU its turn, and only the `DSB` promises anything.
-#[test]
-fn many_flushes_are_one_stop() {
-    let _one = one();
-    let stops = Machine::new().stops_beside_flushes(100);
-    assert!(
-        (100..=101).contains(&stops),
-        "it stopped the others {stops} times for 100 barriers"
-    );
-}
 /// The one that it waits for may have no core, if there are more CPUs than those.
 #[test]
 fn whoever_waits_gives_its_core_away() {

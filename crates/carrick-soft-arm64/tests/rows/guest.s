@@ -794,16 +794,6 @@ program_reads:
         .endr
         svc     #0
         b       program_reads
-// X0 turns: eight pages are flushed, and one barrier is for them all.
-        .globl  flush_eight
-flush_eight:
-        .rept   8
-        tlbi    vae1is, x10
-        .endr
-        dsb     ish
-        sub     x0, x0, #1
-        cbnz    x0, flush_eight
-        hvc     #2
 // X0 turns of a loop that waits for somebody.
         .globl  wait_loop
 wait_loop:

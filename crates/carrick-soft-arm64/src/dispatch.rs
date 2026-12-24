@@ -3,6 +3,7 @@
 //! arm64 host), map the exit index back to a guest exit, run its handler, and
 //! repeat under a block budget. Resident blocks are reused only after checking
 //! the current execute translation and the memory owner's code generation.
+use crate::AtomicRmwOp;
 use crate::exception::{Exception, take_exception};
 use crate::handler::{
     self, AtomicOrdering, AtomicWidth, CodeGeneration, Event, ExclusiveMonitor, ExclusiveRefusal,
@@ -21,7 +22,6 @@ use crate::translate::{
     InstructionClass, Terminator, TranslateError, TranslatedBlock, emit_block_for_run,
     is_load_exclusive, is_store_exclusive, split_block_for_run,
 };
-use crate::{AtomicRmwOp, Barrier, BarrierKind};
 use alloc::vec::Vec;
 use carrick_soft::arena::{ArenaError, CodeArena, Held, Placed};
 use carrick_soft::block_cache::{
@@ -308,7 +308,7 @@ pub enum Stop<E> {
     SgiSent,
     /// The memory asks for it ([`RunMemory::must_go_out`]). Do what it owes, and go on.
     GoOut,
-    /// The CPU has waited for another one long enough ([`PATIENCE`]).
+    /// The CPU has waited for another one long enough.
     GiveWay,
     /// The block budget was spent; `cpu.pc` is the next block.
     Budget,
@@ -355,9 +355,7 @@ pub struct RunWork {
     /// returned to the dispatcher for nothing else: no handler, table miss,
     /// request or run budget ended them (#4171).
     pub quantum_exits: u64,
-    /// How often the CPU has stopped all others to complete its `TLBI`s.
-    pub flush_stops: u64,
-    /// How often it has given its core away ([`PATIENCE`]).
+    /// How often it has given its core away.
     pub gave_way: u64,
     /// Shared target-table and chaining counters (#3863).
     pub chain: ChainWorkCounters,
@@ -378,7 +376,6 @@ impl RunWork {
             code_flushes,
             tlb_invalidations,
             quantum_exits,
-            flush_stops,
             gave_way,
             chain,
         } = other;
@@ -395,7 +392,6 @@ impl RunWork {
         self.code_flushes = self.code_flushes.saturating_add(code_flushes);
         self.tlb_invalidations = self.tlb_invalidations.saturating_add(tlb_invalidations);
         self.quantum_exits = self.quantum_exits.saturating_add(quantum_exits);
-        self.flush_stops = self.flush_stops.saturating_add(flush_stops);
         self.gave_way = self.gave_way.saturating_add(gave_way);
         self.chain.accumulate(chain);
     }
@@ -1745,14 +1741,6 @@ pub fn run<'ram, X: ExecuteBlock>(
                 cpu.pc = i.pc();
                 let prev_code_epoch = memory.inner.code_epoch();
                 let prev_tlb_gen = memory.inner.tlb_generation();
-                let completes_flushes = cpu.owes_flush
-                    && matches!(
-                        i.instruction(),
-                        crate::Instruction::Barrier(Barrier {
-                            kind: BarrierKind::Dsb,
-                            ..
-                        })
-                    );
                 let outcome = handler::execute(cpu, monitor, memory, &i);
                 if native_atomics {
                     // A store-exclusive the handler met with no reservation
@@ -1786,10 +1774,6 @@ pub fn run<'ram, X: ExecuteBlock>(
                 match outcome {
                     Outcome::Continue => {
                         work.retired_instructions += 1;
-                        if completes_flushes && !wrong!(DsbCompletesNothing) {
-                            cpu.owes_flush = false;
-                            memory.inner.complete_flushes();
-                        }
                         // A flat access bypasses the TLB. Drop the previous
                         // regime now, even if the guest later restores its
                         // exact register values before re-enabling stage 1.
@@ -1835,7 +1819,6 @@ pub fn run<'ram, X: ExecuteBlock>(
                                     Flush::All => memory.flush_inline(),
                                 }
                                 if everywhere {
-                                    cpu.owes_flush = true;
                                     record_broadcast_tlbi(
                                         flush,
                                         memory,
@@ -2153,7 +2136,6 @@ mod tests {
                 code_flushes: 0,
                 tlb_invalidations: 0,
                 quantum_exits: 0,
-                flush_stops: 0,
                 gave_way: 0,
                 chain: ChainWorkCounters::default(),
             }

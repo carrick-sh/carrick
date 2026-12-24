@@ -197,7 +197,9 @@ fn programs_that_only_need_children() {
     alone(|| {
         for name in ["forks", "kills-fault", "subshell", "inherits"] {
             for cpus in [1, 2] {
+                let since = std::time::Instant::now();
                 as_on_linux(cpus, case(name));
+                println!("SPLIT {name} {cpus} {:?}", since.elapsed());
             }
         }
     })
@@ -213,7 +215,9 @@ fn programs_that_talk_through_pipes() {
     alone(|| {
         for name in ["pingpong", "thousand"] {
             for cpus in [1, 2] {
+                let since = std::time::Instant::now();
                 let counts = as_on_linux_with(cpus, 128 << 20, case(name));
+                println!("SPLIT {name} {cpus} {:?}", since.elapsed());
                 let unknown = counts.kernel[Count::UnknownCall as usize];
                 assert_eq!(unknown, 0, "{name} makes a call that nobody has written");
             }

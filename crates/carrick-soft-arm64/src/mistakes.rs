@@ -38,10 +38,6 @@ carrick_wire::mistakes! {
     BlocksForAnySctlr => ["carrick-soft-arm64 a_block_is_for_its_sctlr" says "an odd load went through"] only_on "aarch64-linux";
     /// A CPU that gives up in the middle of its blocks counts as running for ever.
     PanicStaysInside => ["carrick-soft-arm64 memory::tests::whoever_gives_up_holds_up_nobody" says "it still waits for a CPU that is gone"] only_on "x86_64";
-    /// A CPU runs `DSB` after its `TLBI`s, and goes on before the others have heard of them.
-    DsbCompletesNothing => ["carrick-soft-arm64 unmap" says "it read a page that was gone"] only_on "aarch64-linux";
-    /// Each `TLBI` stops all CPUs, not only the `DSB` behind the last one.
-    EachFlushStopsAll => ["carrick-soft-arm64 many_flushes_are_one_stop" says "it stopped the others"] only_on "aarch64-linux";
     /// A CPU that waits for another one keeps its core until the host takes it away.
     SpinsForEver => ["carrick-soft-arm64 whoever_waits_gives_its_core_away" says "it gave its core away"] only_on "aarch64-linux";
     /// A flush of an address space leaves the pages that its translated code reads by itself.

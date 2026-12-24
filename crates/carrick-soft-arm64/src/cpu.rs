@@ -1,6 +1,5 @@
 //! One CPU of a machine. Each runs on a thread of the host, and all of them at the same moment.
 use crate::dispatch::{DispatchCache, ExecuteBlock, RunWork, Stop, run};
-use crate::handler::RunMemory as _;
 use crate::handler::{Event, ExclusiveMonitor};
 use crate::host::{HostBlockRunner, HostCode, HostError};
 use crate::memory::{Memory, Shared};
@@ -104,7 +103,7 @@ impl Cpu {
                     memory.let_others_go();
                 }
             }
-            work.flush_stops += u64::from(memory.pay());
+            memory.pay();
             match report.stop {
                 Stop::GoOut => {}
                 Stop::GiveWay => {
@@ -122,10 +121,7 @@ impl Cpu {
                 stop => break stop,
             }
         };
-        // Whoever called may take its time, and the next `DSB` may come much later.
-        state.owes_flush = false;
-        memory.complete_flushes();
-        work.flush_stops += u64::from(memory.pay());
+        // Whoever called may take its time.
         *window = None;
         memory.let_others_go();
         (ran, stop)

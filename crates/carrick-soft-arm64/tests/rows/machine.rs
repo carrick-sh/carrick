@@ -380,14 +380,6 @@ impl Machine {
         assert!(matches!(cpu.run(PART).1, Stop::Event { .. }));
         cpu.work.dispatches
     }
-    /// How often a CPU stops the others in so many turns of eight flushes.
-    pub fn stops_beside_flushes(&self, turns: u64) -> u64 {
-        let mut cpu = self.cpu(at!(flush_eight));
-        (cpu.state).write_operand(register(0), RegisterValue(turns));
-        (cpu.state).write_operand(register(10), RegisterValue(WINDOW >> 12));
-        assert!(matches!(cpu.run(PART).1, Stop::Event { .. }));
-        cpu.work.flush_stops
-    }
     /// How often a CPU gives its core away in so many turns of a loop that waits.
     pub fn gives_way(&self, turns: u64) -> u64 {
         let mut cpu = self.cpu(at!(wait_loop));

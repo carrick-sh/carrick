@@ -5,7 +5,7 @@
 //!
 //! | A CPU runs | and then |
 //! |---|---|
-//! | `DSB` after `TLBI`s for every CPU | it stops the others once, before its next instruction. They come back without any old translation |
+//! | `TLBI` for every CPU | it stops the others before its next instruction. They come back without any old translation |
 //! | `IC` | the page gets a new version. Whoever runs an `ISB` after it finds that its blocks are old |
 //! | The host writes to a page with code | the page gets a new version. A CPU finds it when it next leaves its blocks |
 //! | a load-exclusive that can't be copied | it stops the others until the store-exclusive, or for a while |
@@ -13,8 +13,8 @@
 //! Beside RAM, a guest's physical addresses lead to the images, which nobody writes, and to the interrupt controller.
 //! Only Rust goes to the controller. Code runs from an image as it does from RAM.
 //!
-//! `TLBI` is only complete at the `DSB` after it, so nobody may rely on it before. `IC` changes nothing for a CPU that hasn't
-//! run an `ISB`, and is early here.
+//! `TLBI` is only complete at the `DSB` after it, and `IC` changes nothing for a CPU that hasn't run an `ISB`. So both
+//! are early here, never late.
 use crate::AtomicRmwOp;
 use crate::handler::{
     AtomicOrdering, AtomicWidth, CodeGeneration, ExclusiveRefusal, ExclusiveShape, ExclusiveValue,
@@ -263,10 +263,8 @@ pub struct Memory<'m> {
     cpu: usize,
     /// Between [`Self::come_in`] and [`Self::go_out`].
     inside: bool,
-    /// It has run these `TLBI`s, and the others haven't heard of them.
-    owes: Vec<Flush>,
-    /// A `DSB` came after them, so the others must hear of them now.
-    is_due: bool,
+    /// It has run this `TLBI`, and the others haven't heard of it.
+    owes_flush: Option<Flush>,
     alone: Option<Alone>,
     /// What the last load-exclusive saw.
     saw: Option<ExclusiveValue>,
@@ -282,8 +280,7 @@ impl<'m> Memory<'m> {
             shared,
             cpu,
             inside: false,
-            owes: Vec::new(),
-            is_due: false,
+            owes_flush: None,
             alone: None,
             saw: None,
         }
@@ -298,29 +295,19 @@ impl<'m> Memory<'m> {
         self.shared.everyone.go_out(self.cpu);
         self.inside = false;
     }
-    /// Tells the other CPUs what this one has changed, if that is due. The CPU is out. Has it stopped them?
-    ///
-    /// One stop is for all the `TLBI`s before a `DSB`. That is early enough: until it has run the `DSB`, no CPU may take a
-    /// `TLBI` for done (DDI 0487, "Completion and ordering of TLB maintenance").
-    pub fn pay(&mut self) -> bool {
-        if !core::mem::take(&mut self.is_due) {
-            return false;
-        }
-        let owes = core::mem::take(&mut self.owes);
-        if wrong!(FlushTellsNobody) {
-            return false;
-        }
+    /// Tells the other CPUs what this one has changed. The CPU is out.
+    pub fn pay(&mut self) {
+        let Some(flush) = self.owes_flush.take().filter(|_| !wrong!(FlushTellsNobody)) else {
+            return;
+        };
         let was_alone = self.alone.is_some();
         if !wrong!(FlushWaitsForNobody) {
             self.stop_others();
         }
-        for flush in owes {
-            self.shared.flushes.add(flush);
-        }
+        self.shared.flushes.add(flush);
         if !was_alone {
             self.let_others_go();
         }
-        true
     }
     /// Until [`Self::let_others_go`], nobody else runs. The CPU is out.
     pub fn stop_others(&mut self) {
@@ -580,14 +567,7 @@ impl GuestMemory for Memory<'_> {
         self.shared.flushes.count.load(Acquire)
     }
     fn record_tlbi(&mut self, flush: Flush) -> Recorded {
-        // More than anybody remembers is everything.
-        if self.owes.len() == KEPT_FLUSHES {
-            self.owes.clear();
-            self.owes.push(Flush::All);
-        }
-        self.owes.push(flush);
-        static DSB: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("TRIAL_DSB").as_deref() != Ok("0"));
-        self.is_due |= !*DSB;
+        self.owes_flush = Some(flush);
         Recorded::WhenOut
     }
     fn flushes_since(&self, seen: u64) -> Option<Vec<Flush>> {
@@ -632,9 +612,6 @@ impl GuestMemory for Memory<'_> {
 }
 
 impl<'m> RunMemory<'m> for Memory<'m> {
-    fn complete_flushes(&mut self) {
-        self.is_due = !self.owes.is_empty();
-    }
     fn inline_ram_page(&self, frame: FrameGpa, writable: bool) -> Option<InlineRamPage<'m>> {
         let (at, len) = (Gpa(frame.raw()), PAGE_SIZE_4K);
         let Ok(page) = self.shared.ram.bytes(at, len) else {
@@ -656,7 +633,7 @@ impl<'m> RunMemory<'m> for Memory<'m> {
         })
     }
     fn must_go_out(&self) -> bool {
-        self.is_due || self.shared.everyone.somebody_else_is_alone(self.cpu)
+        self.owes_flush.is_some() || self.shared.everyone.somebody_else_is_alone(self.cpu)
     }
 }
 
