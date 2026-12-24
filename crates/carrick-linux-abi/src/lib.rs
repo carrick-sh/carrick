@@ -49,12 +49,12 @@ pub use fd::{
 pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
 pub use payload::{File, Payload, Told};
 pub use pid::{
-    ChildStack, ChildTid, CloneFlags, Group, ParentTid, Pid, Tid, WaitKind, WaitOptions, WaitsFor,
-    Whom,
+    ChildStack, ChildTid, CloneFlags, Group, ParentTid, Pid, Sees, Tid, WaitKind, WaitOptions,
+    WaitidOptions, WaitsFor, Whom,
 };
 pub use program::{BadProgram, MOST_SEGMENTS, Part, Program};
 pub use records::*;
-pub use signal::{MaskChange, Signal, SignalSet};
+pub use signal::{Does, MaskChange, Signal, SignalSet};
 pub use stack::{Aux, AuxKey, BEHIND, Ends, FirstStack};
 pub use status::{BadEnd, ExitCode, Status, WaitStatus};
 

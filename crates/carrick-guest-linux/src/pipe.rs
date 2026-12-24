@@ -24,7 +24,7 @@ use crate::{
     descriptors::{Descriptor, FileFlags, OpenFile, What},
     files,
     linux::{Early, LinuxThread},
-    write,
+    signal, write,
 };
 use carrick_arch::{Arch, PAGE};
 use carrick_kernel::{Cx, StreamEnd};
@@ -437,14 +437,15 @@ impl From<NoMemory> for PipeEnd {
 }
 impl PipeEnd {
     /// What the call answers. If the program has no memory for its own buffer, this ends it.
-    pub(crate) fn early<S: Sys>(self, cx: &mut Cx<'_, S>) -> Early {
+    pub(crate) fn early<S: Sys>(self, cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Early {
         match self {
             PipeEnd::Refused(why) => why.into(),
-            PipeEnd::Ended(why) => write::early(cx, why),
+            PipeEnd::Ended(why) => write::early(cx, me, why),
         }
     }
 }
-/// Whoever asks for the rest hears why there wasn't more. But a program that has to end hears no count, or it would go on.
+/// Whoever asks for the rest hears why there wasn't more. But a program that has to end hears no count, or it would go on. A signal
+/// is no such case: the thread takes it before it goes on with its count.
 ///
 /// Bare: a count of bytes.
 fn so_far(done: usize, all: Result<(), PipeEnd>) -> Result<usize, PipeEnd> {
@@ -529,6 +530,8 @@ impl<S: Sys> Writing<S> {
     ///
     /// The answer is `None` if the write isn't over yet, and should go on after a [`breathe`](Cx::breathe).
     ///
+    /// It calls `nobody_reads` when nobody does, and that says what the answer is if nothing has gone in.
+    ///
     /// Bare: counts of bytes. `done` is how many have gone in, in all calls for this write.
     pub(crate) fn write<H: MayWaitForever>(
         &self,
@@ -537,16 +540,21 @@ impl<S: Sys> Writing<S> {
         from: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
         done: &mut usize,
         until: impl Fn(&mut At<'_, SizeL>) -> Option<Until>,
+        nobody_reads: impl Fn(&mut At<'_, SizeL>) -> Errno,
     ) -> Result<Option<usize>, PipeEnd> {
         let (pipe, begun, mut asked) = (&*self.0, *done, None);
         if from.left() == 0 {
             return Ok(Some(*done));
         }
-        let goes_on = (begun > 0 && !wrong!(ABreathGoesPast)).then(Until::default);
+        let goes_on = (begun > 0 && !wrong!(ABreathGoesPast)).then(|| {
+            if wrong!(WhoGoesOnIsDeaf) {
+                return Until::default();
+            }
+            signal::until_a_signal()
+        });
         let all = pipe.call(at, me, &pipe.writers, goes_on, |ring, at| {
             if pipe.writers.others_gone(at) {
-                write::no_sigpipe::<S>();
-                return Err(Errno::EPIPE.into());
+                return Err(nobody_reads(at).into());
             }
             let before = *done;
             ring.write(at, me, from, done)?;
@@ -588,16 +596,21 @@ pub(crate) struct OfProcess {}
 pub(crate) struct OfThread {}
 
 /// `F_GETPIPE_SZ` in fcntl(2). Both ends say the same.
-pub(crate) fn size<S: Sys>(cx: &mut Cx<'_, S>, file: &OpenFile<S>) -> Result<PipeSize, Early> {
+pub(crate) fn size<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    file: &OpenFile<S>,
+) -> Result<PipeSize, Early> {
     let pipe = pipe_of(file)?;
     let size = |ring: &mut Ring<S>, _: &mut At<'_, SizeL>| ring.size;
     let size = pipe.turn.with(&mut cx.at, &cx.me, Until::default(), size);
-    size.map_err(|why| PipeEnd::from(why).early(cx))
+    size.map_err(|why| PipeEnd::from(why).early(cx, me))
 }
 /// `F_SETPIPE_SZ`. Linux 7.0 (x86-64) says EBADF before it looks at the size, and what is in the pipe counts in whole pages. If
 /// the pipe grows, a writer that sleeps goes on.
 pub(crate) fn set_size<S: Sys>(
     cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
     file: &OpenFile<S>,
     asked: Arg,
 ) -> Result<PipeSize, Early> {
@@ -611,7 +624,7 @@ pub(crate) fn set_size<S: Sys>(
         now.moves_into(ring)?;
         Ok(Turn::Ends(Rest::Nothing))
     });
-    turn.map(|_| size).map_err(|why| why.early(cx))
+    turn.map(|_| size).map_err(|why| why.early(cx, me))
 }
 fn pipe_of<S: Sys>(file: &OpenFile<S>) -> Result<&Pipe<S>, Early> {
     match file.what() {

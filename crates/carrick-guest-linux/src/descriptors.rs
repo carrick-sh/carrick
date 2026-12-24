@@ -2,7 +2,10 @@
 //!
 //! Each change of a table is one hold of its lock, from looking up the old number to putting in the new one. Memory for
 //! it is there before. So two CPUs never find the same number free, and `dup2` never sees half of another one.
-use crate::pipe::{PipeId, Reading, Writing};
+use crate::{
+    pipe::{PipeId, Reading, Writing},
+    signal,
+};
 use carrick_arch::PAGE;
 use carrick_kernel::{Look, Stream};
 use carrick_linux_abi::{
@@ -71,7 +74,12 @@ impl<S: Sys> OpenFile<S> {
     /// How long a read or a write of it may wait. `None` is not at all, for `O_NONBLOCK`.
     pub(crate) fn waits<H: Level>(&self, at: &mut At<'_, H>) -> Option<Until> {
         let waits = !self.flags(at).nonblocking || wrong!(NonblockingWaits);
-        waits.then(Until::default)
+        waits.then(|| {
+            if wrong!(ASleeperIsDeaf) {
+                return Until::default();
+            }
+            signal::until_a_signal()
+        })
     }
     /// In one hold, so that whoever changes only one of them keeps what another thread sets.
     pub(crate) fn change_flags<H: Level>(

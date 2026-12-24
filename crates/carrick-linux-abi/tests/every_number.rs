@@ -88,7 +88,7 @@ mod libcs {
             SYS_WAIT4 SYS_wait4,
             SYS_KILL SYS_kill, SYS_UNAME SYS_uname, SYS_FCNTL SYS_fcntl, SYS_UMASK SYS_umask,
             SYS_GETPPID SYS_getppid, SYS_SIGALTSTACK SYS_sigaltstack, SYS_GETTID SYS_gettid,
-            SYS_TKILL SYS_tkill, SYS_SET_TID_ADDRESS SYS_set_tid_address,
+            SYS_TKILL SYS_tkill, SYS_TGKILL SYS_tgkill, SYS_RT_SIGPENDING SYS_rt_sigpending, SYS_SET_TID_ADDRESS SYS_set_tid_address,
             SYS_EXIT_GROUP SYS_exit_group, SYS_WAITID SYS_waitid, SYS_PPOLL SYS_ppoll,
             SYS_SET_ROBUST_LIST SYS_set_robust_list, SYS_GET_ROBUST_LIST SYS_get_robust_list,
             SYS_DUP3 SYS_dup3, SYS_PIPE2 SYS_pipe2, SYS_PRLIMIT64 SYS_prlimit64,

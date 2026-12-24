@@ -12,6 +12,9 @@ carrick_wire::mistakes! {
     /// A child gets the limits of a new program, and not those of its parent.
     AChildHasTheFirstLimits => ["carrick-ladder a_child_has_a_copy_of_what_its_parent_said"
         says "how the parent ended"];
+    /// A child has its parent's limits, but for the one on locked memory, which is a new program's.
+    AChildHasOneFirstLimit => ["carrick-ladder a_child_has_every_limit_of_its_parent"
+        says "how the parent ended"];
     /// A child has its parent's robust list, as if it had set one itself.
     AChildHasItsParentsRobustList => ["carrick-ladder a_child_has_a_copy_of_what_its_parent_said"
         says "how the parent ended"];

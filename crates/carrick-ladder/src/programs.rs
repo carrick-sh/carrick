@@ -35,6 +35,10 @@ pub const WRITTEN: &[Call] = &[
     Call::ArchPrctl,
     Call::RtSigaction,
     Call::RtSigprocmask,
+    Call::RtSigpending,
+    Call::Kill,
+    Call::Tkill,
+    Call::Tgkill,
     Call::Sigaltstack,
     Call::SetRobustList,
     Call::GetRobustList,
@@ -45,6 +49,7 @@ pub const WRITTEN: &[Call] = &[
     Call::Clone,
     Call::Fork,
     Call::Wait4,
+    Call::Waitid,
     Call::Getpid,
     Call::Getppid,
     Call::Gettid,
@@ -242,6 +247,9 @@ pub const CHILDREN: &[Spec] = &[
     linux("fresh"),
     linux("often"),
     linux("kills"),
+    linux("signals"),
+    linux("targets"),
+    linux("strikes"),
     linux("init"),
     linux("exitfork"),
     linux("subshell"),
@@ -512,6 +520,9 @@ const SLICE_2: &[Case] = &[
         args: &["fault"],
         ..Case::plain("kills")
     },
+    Case::plain("signals"),
+    Case::plain("targets"),
+    Case::plain("strikes"),
     Case::plain("init"),
     Case::plain("exitfork"),
     Case::plain("subshell"),
@@ -521,13 +532,6 @@ const SLICE_2: &[Case] = &[
     Case::plain("pipes"),
     Case::plain("thousand"),
     Case {
-        brings: &["storm"],
-        ..Case::plain("storm")
-    },
-    // Without what still needs `kill`.
-    Case {
-        name: "storm-exit-orphan-exec",
-        args: &["exit", "orphan", "exec"],
         brings: &["storm"],
         ..Case::plain("storm")
     },
@@ -635,8 +639,6 @@ const UNFINISHED: &[&str] = &[
     "rewrite",
     "untouched",
     "pipes",
-    "storm",
-    "ends-kill",
     "maps",
     "waits",
     "clones",
@@ -713,12 +715,6 @@ const OTHERWISE_IN_A_CHILD: &[Case] = &[
     },
     Case {
         name: "storm-in-a-child",
-        ..Case::plain("storm").as_a(Form::Child)
-    },
-    Case {
-        name: "storm-exit-orphan-exec-in-a-child",
-        args: &["exit", "orphan", "exec"],
-        brings: &["storm"],
         ..Case::plain("storm").as_a(Form::Child)
     },
     Case {

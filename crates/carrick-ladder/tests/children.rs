@@ -11,7 +11,7 @@ use carrick_ladder::{
     programs::{self, Case, TargetArch},
     run::{launch, launch_case, status},
 };
-use carrick_wire::{Count, Cursor, How, Out};
+use carrick_wire::{Count, Cursor, End, How, Out};
 use std::{
     array,
     io::{PipeReader, Read},
@@ -227,6 +227,89 @@ fn programs_that_only_need_children() {
         }
     })
 }
+/// 400 children do random things to their signals, and then process 1 does: which of them wait, and which one ends it.
+#[test]
+fn random_signals_do_what_linux_says() {
+    alone(|| {
+        as_on_linux(2, case("signals"));
+    })
+}
+/// `kill`, `tkill` and `tgkill` find one process, a group or everybody, whether they compute, sleep, have ended or are process 1.
+/// They answer as on real Linux, and whoever they have reached ends so too.
+#[test]
+fn a_signal_reaches_whom_it_means() {
+    alone(|| {
+        let counts = as_on_linux(2, case("targets"));
+        let unknown = counts.kernel[Count::UnknownCall as usize];
+        assert_eq!(unknown, 1, "only `prctl` isn't written")
+    })
+}
+/// Signals come at any moment: as the one that they mean ends, forks, waits or lets them through. Nobody misses one, and nobody
+/// is left. The program itself sees to it that the two meet.
+#[test]
+fn a_signal_at_any_moment() {
+    alone(|| {
+        for cpus in [2, 4] {
+            as_on_linux(cpus, case("strikes"));
+        }
+    })
+}
+/// Programs that end each other, and themselves, with signals and pipes together. In `kills` a child computes, reads, waits or has
+/// ended. In `pipes` a writer's reader goes, and in `sleepers` somebody is killed at a pipe where others sleep too.
+///
+/// With one CPU nobody takes that from a child that computes, or that asks again and again with `sched_yield` in between: there are no
+/// time slices before slice 4, and nobody has written that call. So `kills` and `pipes` need two.
+#[test]
+fn programs_that_end_each_other() {
+    let rows: [(_, &[u32]); 5] = [
+        ("kills", &[2, 4]),
+        ("kills-sigpipe", &[1, 2, 4]),
+        ("kills-abort", &[1, 2, 4]),
+        ("pipes", &[2, 4]),
+        ("sleepers", &[1, 2, 4]),
+    ];
+    alone(move || {
+        for (name, all) in rows {
+            for &cpus in all {
+                as_on_linux(cpus, case(name));
+            }
+        }
+    })
+}
+/// What `wait4` and `waitid` say when something is wrong with them, and what they have done by then: `waits` says so for 40 cases.
+/// Here is what isn't as on Linux yet. Whoever writes the missing piece takes it out.
+#[test]
+fn waits_say_what_linux_says() {
+    let [usage_of_waitid, usage_of_wait4] = [
+        "waitid, nowhere for its use -14\n  it's still there -10\n",
+        "wait4, nowhere for its use -14\n  status 768\n  it's still there -10\n",
+    ];
+    alone(move || {
+        let case = case("waits");
+        let linux = record_of(case, host()).expect("its record");
+        let linux = linux.stdout.expect("it's short");
+        // Slice 4: how much CPU time a child has used. Until then nothing happens to the child.
+        let linux = linux.replace(
+            usage_of_waitid,
+            "waitid, nowhere for its use -38\n  it's still there 1\n",
+        );
+        let linux = linux.replace(
+            usage_of_wait4,
+            "wait4, nowhere for its use -38\n  status 0\n  it's still there 1\n",
+        );
+        for cpus in [1, 2] {
+            let machine = machine(cpus, 64 << 20);
+            let running = machine.run(launch(case.spec(), case.args));
+            let output = running.expect("a launch").wait_with_output();
+            let output = output.expect("it runs");
+            let here = String::from_utf8_lossy(&output.stdout.bytes);
+            assert_eq!(here, linux, "what the waits say, on {cpus} CPUs");
+            let (how, code) = (How::Exited, 0);
+            assert_eq!(output.end, End { how, code }, "how the waits end");
+            stop(machine);
+        }
+    })
+}
 /// The first one that talks to its child: a byte goes there and back 120,000 times, and the child ends when its parent closes the
 /// pipe. On KVM (x86-64) it needs 20 MiB, with one CPU or two.
 #[test]
@@ -270,11 +353,14 @@ fn places(machine: &Machine, program: &str) -> Vec<Place> {
         .collect()
 }
 /// These have to meet, and so often. Only the first process waits, so two waits never can.
-const HAVE_TO_MEET: [[&str; 2]; 9] = [
+const HAVE_TO_MEET: [[&str; 2]; 12] = [
     ["exec", "exec"],
     ["exec", "exit"],
     ["exec", "fork"],
+    ["exec", "kill"],
     ["exec", "wait"],
+    ["exit", "kill"],
+    ["fork", "kill"],
     ["exit", "exit"],
     ["exit", "fork"],
     ["exit", "wait"],
@@ -296,7 +382,7 @@ fn storm() {
         "this host has one CPU for us, and on that no two calls can meet"
     );
     alone(|| {
-        let case = case("storm-exit-orphan-exec");
+        let case = case("storm");
         let begin = |cpus| {
             let machine = machine(cpus, 128 << 20);
             let places = places(&machine, "storm");
@@ -375,11 +461,12 @@ impl Parent {
         assert_eq!((end.how, end.code, rest), (How::Exited, 0, 256 << 10))
     }
 }
-/// Each way to end, for no children, for some, and for twice as many. A kill joins with the signals.
-const WAYS: [[[&str; 2]; 3]; 3] = [
+/// Each way to end, for no children, for some, and for twice as many.
+const WAYS: [[[&str; 2]; 3]; 4] = [
     [["exit", "0"], ["exit", "1000"], ["exit", "2000"]],
     [["orphan", "0"], ["orphan", "1000"], ["orphan", "2000"]],
     [["exec", "0"], ["exec", "1000"], ["exec", "2000"]],
+    [["kill", "0"], ["kill", "1000"], ["kill", "2000"]],
 ];
 /// Not a frame, not a stack, and no piece of the heap: neither a number that is taken, nor a place in a row, nor an open file. A
 /// process that has had 2,000 children has as much as one that has never had any.

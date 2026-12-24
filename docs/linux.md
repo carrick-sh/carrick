@@ -85,8 +85,12 @@ These work:
 | `ppoll` | both | The same. The signal mask changes nothing yet |
 | `getrandom` | both | All of it |
 | `arch_prctl` | x86-64 | Sets and reads the bases of FS and GS. ENOSYS for switching `CPUID` off, for asking which states of the CPU a program may use, and for the shadow stack's status. Any other code is EINVAL |
-| `rt_sigaction` | both | It remembers what the program wants done with a signal, and gives it back. No handler runs yet. For SIGCHLD only the default is taken: ENOSYS for a handler, for ignoring it, and for `SA_NOCLDWAIT` |
-| `rt_sigprocmask` | both | It remembers the mask, and gives it back. No signal is sent yet that it could hold back |
+| `rt_sigaction` | both | It remembers what the program wants done with a signal, and gives it back. An ignored signal does nothing. No handler runs yet: see "Different for now". With `SIG_IGN` or `SA_NOCLDWAIT` for SIGCHLD, a child that ends leaves nothing to wait for |
+| `rt_sigprocmask` | both | All of it |
+| `rt_sigpending` | both | All of it for a whole set of 8 bytes. ENOSYS for less |
+| `kill` | both | To one process, to the caller's group, to another group, or to everybody. ENOSYS if the signal would stop one of them. Everybody is in the group of process 1, and nobody is refused with EPERM, because every program is root |
+| `tkill` | both | The same, for one thread. A process has only one |
+| `tgkill` | both | The same |
 | `sigaltstack` | both | It remembers the stack, and gives it back. No handler runs on it yet |
 | `set_robust_list` | both | It remembers the list, and nobody looks at it. That needs threads |
 | `get_robust_list` | both | About the caller only. ENOSYS for any other process |
@@ -96,7 +100,8 @@ These work:
 | `execve` | both | It finds the files that came with the launch, each by exactly its path. Any other path is ENOENT. ENOEXEC for a script with `#!`, for a program that wants an interpreter, and for a file that couldn't be started either. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that |
 | `clone` | both | Only what `fork` does, also with another stack for the child. ENOSYS unless the flags are exactly SIGCHLD. So glibc's `fork()` fails, because it calls `clone` with more flags |
 | `fork` | x86-64 | All of it. The child has a copy of the memory, the descriptors, the umask, the limits, and what its parent has said about signals |
-| `wait4` | both | For one child, or for any. ENOSYS with an option, for a group, or if the usage is wanted |
+| `wait4` | both | All of it, but ENOSYS if the usage is wanted. No child ever stops or goes on |
+| `waitid` | both | The same. EBADF for a process by its descriptor, because there are none |
 | `getpid` | both | All of it |
 | `getppid` | both | All of it |
 | `gettid` | both | All of it |
@@ -107,7 +112,7 @@ These work:
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `brk`, `kill`, `mmap`, `mprotect`, `munmap`, `rseq`, `sched_yield`, `tkill`, `waitid`
+- On both CPUs: `brk`, `mmap`, `mprotect`, `munmap`, `rseq`, `sched_yield`
 
 ## Features that you can switch off
 
@@ -171,13 +176,12 @@ Nobody has chosen these for good. Don't rely on them.
 
 | Where | What a program notices |
 |---|---|
-| **No SIGPIPE** | If nobody reads its output or its pipe any more, `write` and `writev` answer EPIPE, and the program goes on. Linux also sends a signal, which ends most programs. Each one that is missing is counted, like a call without code |
 | **How much all pipes hold together** | Only the machine's memory and the number of open files are a limit. A pipe takes memory for what is in it, up to 1 MiB. Linux has a limit for each user, and then makes pipes smaller. So one program can use up the memory of the others |
-| **No memory left** | The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. A `fork` or an `execve` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one |
-| **A program that computes** | It keeps its CPU until it waits for something or ends. If there are as many of those as the machine has CPUs, no other program gets on, not even its own parent. On Linux everybody gets a turn |
-| **A handler for a fault** | It doesn't run, and the program ends as if it had none. Linux runs it |
-| **A child that ends** | Its parent gets no SIGCHLD |
-| **The limit for the stack** | `prlimit64` says 8 MiB, and the program gets what is in the table of limits above. Another limit changes only how many arguments `execve` takes |
+| **No memory left** | The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. A `fork` without memory answers ENOMEM. Linux chooses which process to end, and that may be another one |
+| **A signal with a handler** | The handler doesn't run, and the signal does what it would do without one. So most of them end the program, and SIGCHLD does nothing. Linux runs it |
+| **A signal that stops a process** | `kill` answers ENOSYS for SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, unless whoever would get one ignores it, holds it back or is process 1. Nothing ever stops, so SIGCONT does nothing |
+| **A core file** | There never is one, and the parent isn't told of one. Linux writes one for some signals if the limit for it is above 0. At the start it's 0 |
+| **The limit for the stack** | `prlimit64` says 8 MiB, and the program gets what is in the table of limits above |
 | **How many processes there may be** | Only the machine's memory is a limit, and the 4,194,303 process numbers: `fork` answers EAGAIN when all are taken, also by children that nobody has waited for. So one program that forks without end can use up the memory of the others |
 | **Two parts of a program in one page** | It doesn't start, with `StartError::SharedPage`, and `execve` answers ENOEXEC. Linux runs it, and gives the page the rights of the last part |
 | **Files that say something odd** | A program doesn't start if one of its parts goes on behind the end of the file, if it begins outside its own parts, if its header doesn't say 64-bit and little-endian, or if it can go anywhere and has addresses above 46 bits all the same. You get `StartError::BadProgram`, and from `execve` ENOEXEC. Linux runs some of these. The other way round, Linux on x86-64 (6.12 and 7.0) kills a program that can go anywhere if its first part has nothing in the file, and carrick runs it |
@@ -200,10 +204,10 @@ Nobody has chosen these for good. Don't rely on them.
   `/proc`, `/dev` or `/tmp`.
 - **More memory.** `brk` and `mmap` aren't there, so a program has what its file asks
   for.
-- **Threads.** A program can fork, but not with glibc's `fork()`, and it has only one
-  thread.
-- **Signals.** A program can say what it wants done with them, but it can't catch or send
-  any. A fault ends it, with the signal that Linux would use.
+- **Other programs, and threads.** A program can fork, but not with glibc's `fork()`, and
+  it can't start another program: `execve` isn't there.
+- **Signals.** A program can send them, hold them back and ignore them, but it can't catch
+  any.
 - **Time.** There is no call to ask for the time or to sleep. The CPU's own counter can be
   read.
 - **The network, and terminals.**

@@ -738,6 +738,37 @@ fn a_mask_is_remembered() {
     everywhere([all.case()]);
 }
 
+/// Whoever holds SIGCHLD back finds it waiting after its child's end, also if by default nobody would hear of it. If the program
+/// ignores the signal, nobody sends it at all. With that or with `SA_NOCLDWAIT` the child leaves nothing behind: wait(2).
+#[test]
+fn an_ignored_sigchld_isnt_kept() {
+    const NOCLDWAIT: u64 = 2;
+    const HANDLER: u64 = 0x1111;
+    const IGNORED: u64 = 1;
+    let its_bit = 1 << (Signal::SIGCHLD.get() - 1);
+    let rows = [
+        ([0, 0], 0, its_bit),
+        ([HANDLER, 0], 0, its_bit),
+        ([IGNORED, 0], ECHILD, 0),
+        ([0, NOCLDWAIT], ECHILD, its_bit),
+        ([HANDLER, NOCLDWAIT], ECHILD, its_bit),
+        ([IGNORED, NOCLDWAIT], ECHILD, 0),
+    ];
+    let ends = |([handler, flags], status, waits): ([u64; 2], i64, u64)| {
+        let (new, old) = (*TAKES, *GIVES);
+        let mut all = Steps::default();
+        all.put(new, &[its_bit, handler, flags, 0, 0]);
+        all.call(host::SYS_RT_SIGPROCMASK, [0, new, 0, 8], 0);
+        let number = Signal::SIGCHLD.get().into();
+        all.call(host::SYS_RT_SIGACTION, [number, new + 8, 0, 8], 0);
+        all.child(Steps::default(), status);
+        all.call(host::SYS_RT_SIGPENDING, [old, 8], 0);
+        all.finds(old, &[waits]);
+        all.case()
+    };
+    everywhere(rows.map(ends))
+}
+
 /// sigaltstack(2). The three words are where the stack is, its flags, and how long it is.
 #[test]
 fn another_stack_is_remembered() {
