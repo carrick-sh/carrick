@@ -127,6 +127,12 @@ carrick_wire::mistakes! {
     /// A program of a later slice is on none of our lists, so its slice begins without a record of it.
     EarlyListForgetsOne => ["carrick-ladder early::the_lists_are_the_page"
         says "ours, and the page's"];
+    /// A program of ours is built and compared with its source, but no case runs it.
+    AProgramHasNoCase => ["carrick-ladder early::every_program_of_ours_has_a_case"
+        says "nobody runs these"];
+    /// A case stands on the list of those that must pass, and on that of a slice that hasn't begun.
+    ACaseIsOnBothLists => ["carrick-ladder early::what_must_pass_isnt_only_recorded"
+        says "these must pass, and are only recorded"];
     /// The parts in which GitHub asks Linux aren't all cases, so nobody asks about some.
     ThePartsLeaveOneOut => ["carrick-ladder part::tests::the_parts_are_all_cases"
         says "in 1 parts"];
@@ -144,6 +150,9 @@ carrick_wire::mistakes! {
     /// The memory of a program ran out, Docker says so too late, and the program's end counts as its answer.
     WhoIsKilledHasAnswered => ["carrick-ladder native::tests::who_is_killed_hasnt_answered"
         says "somebody killed it"] only_on "x86_64";
+    /// A case waits for a later slice, and that one never hears of it.
+    NobodyAsksForItAgain => ["carrick-ladder early::a_case_for_later_keeps_no_slice_early"
+        says "`openempty` waited for slice 4"];
     /// A program prints its record although Linux refused it a call, and nobody asks why.
     NobodyNeedsItsCalls => ["carrick-ladder early::a_program_without_its_calls_says_so"
         says "recursionguard didn't notice"];

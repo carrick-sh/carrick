@@ -615,7 +615,8 @@ impl<'m> RunMemory<'m> for Memory<'m> {
     fn inline_ram_page(&self, frame: FrameGpa, writable: bool) -> Option<InlineRamPage<'m>> {
         let (at, len) = (Gpa(frame.raw()), PAGE_SIZE_4K);
         let Ok(page) = self.shared.ram.bytes(at, len) else {
-            let image = self.shared.images.bytes(at, len).filter(|_| !writable)?;
+            let image = self.shared.images.bytes(at, len);
+            let image = image.filter(|_| !writable || wrong!(CodeWritesIntoImages))?;
             // SAFETY: a page of an image, which stays there for as long as `'m`. Nobody writes it.
             return Some(unsafe {
                 InlineRamPage::from_pinned_read_only(NonNull::from(image).cast())
@@ -640,22 +641,61 @@ impl<'m> RunMemory<'m> for Memory<'m> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use carrick_machine::ImageFile;
     use std::{
+        fs::File,
         panic::{AssertUnwindSafe, catch_unwind},
         sync::mpsc::channel,
         thread,
         time::Duration,
     };
 
+    fn shared(images: Images, cpus: u32) -> Arc<Shared> {
+        let ram = Arc::new(GuestRam::new(Gpa(0x4000_0000), 2 << 20).unwrap());
+        let cpus = CpuCount::new(cpus).unwrap();
+        let shared = Shared::new(ram, images, cpus, TranslationBudget::DEFAULT);
+        Arc::new(shared.unwrap())
+    }
+    /// All programs of an image have the same pages. Translated code reads there by itself, and nothing gives it a page
+    /// to write to. Whatever goes the long way is refused too.
+    #[test]
+    fn nobody_writes_into_an_image() {
+        let name = format!("carrick-soft-arm64-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let mut open = File::options();
+        let file = open.read(true).write(true).create_new(true).open(&path);
+        let file = file.unwrap();
+        file.set_len(2 << 20).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let images = Images::after(2 << 20, 1 << 40).unwrap();
+        let image = ImageFile::open(&file).unwrap();
+        let at = images.add(image, |_, _, _| Ok(())).unwrap();
+        let shared = shared(images, 1);
+        let mut memory = Memory::new(&shared, 0);
+        for page in [0, 511] {
+            let at = at.0 + page * PAGE_SIZE_4K;
+            let frame = FrameGpa::new(at);
+            assert!(
+                memory.inline_ram_page(frame, false).is_some(),
+                "page {page}"
+            );
+            let writes = memory.inline_ram_page(frame, true);
+            assert!(
+                writes.is_none(),
+                "code may write to page {page} of an image"
+            );
+            let at = VirtualAddress(at);
+            memory.read(at, &mut [0; 8]).unwrap();
+            let refused = memory.write(at, &[1; 8]).unwrap_err();
+            assert_eq!((refused.access, refused.address), (LeafAccess::Write, at));
+        }
+    }
+
     /// One CPU panics while it is in, or while it is alone. Another one must still be able to stop everybody, and to come in.
     #[test]
     fn whoever_gives_up_holds_up_nobody() {
         for alone in [false, true] {
-            let ram = Arc::new(GuestRam::new(Gpa(0x4000_0000), 2 << 20).unwrap());
-            let images = Images::after(0, 1 << 40).unwrap();
-            let cpus = CpuCount::new(2).unwrap();
-            let shared = Shared::new(ram, images, cpus, TranslationBudget::DEFAULT);
-            let shared = Arc::new(shared.unwrap());
+            let shared = shared(Images::after(0, 1 << 40).unwrap(), 2);
             let end = catch_unwind(AssertUnwindSafe(|| {
                 let mut memory = Memory::new(&shared, 0);
                 if alone {
