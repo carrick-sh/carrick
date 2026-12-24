@@ -13,8 +13,13 @@ use carrick_linux_abi::{ByteCount, Call, Fd, Features, FirstStack, Payload, Prog
 use carrick_mem::{Array, Counted, Sys, Transfer};
 use carrick_wire::{Count, Racy, StartError, Writer};
 use core::{
+    cell::UnsafeCell,
     ffi::CStr,
-    sync::atomic::Ordering::{Relaxed, SeqCst},
+    ops::{Deref, DerefMut},
+    sync::atomic::{
+        AtomicBool,
+        Ordering::{Acquire, Relaxed, Release, SeqCst},
+    },
 };
 
 /// False if `test` isn't in this file.
@@ -55,8 +60,52 @@ const LONG: &CStr = {
     }
 };
 const RANDOM: [u8; 16] = *b"sixteen of these";
-/// Room for a payload with one of the programs here. It lies on the kernel's stack.
-const SMALL: usize = 4096;
+/// Room for a payload with one of the programs here, or for such a program.
+type Small = [u8; 4096];
+/// The kernel's stack has 16 KiB. With these on it, nothing would be left for what the tests call. They aren't from
+/// the heap either, because one test leaves that without a frame.
+struct Room {
+    taken: AtomicBool,
+    bytes: UnsafeCell<Small>,
+}
+// SAFETY: only whoever has taken it gets at the bytes.
+unsafe impl Sync for Room {}
+/// A program and a payload for each of two CPUs.
+static ROOMS: [Room; 4] = [const {
+    Room {
+        taken: AtomicBool::new(false),
+        bytes: UnsafeCell::new([0; _]),
+    }
+}; 4];
+/// Whoever has it is alone in that room, until this goes.
+struct InRoom(&'static Room);
+impl InRoom {
+    /// It's all zeros.
+    fn new() -> InRoom {
+        let free = |room: &&Room| !room.taken.swap(true, Acquire);
+        let mut room = InRoom(ROOMS.iter().find(free).expect("each CPU has only two"));
+        room.fill(0);
+        room
+    }
+}
+impl Deref for InRoom {
+    type Target = Small;
+    fn deref(&self) -> &Small {
+        // SAFETY: this one has taken it.
+        unsafe { &*self.0.bytes.get() }
+    }
+}
+impl DerefMut for InRoom {
+    fn deref_mut(&mut self) -> &mut Small {
+        // SAFETY: this one has taken it.
+        unsafe { &mut *self.0.bytes.get() }
+    }
+}
+impl Drop for InRoom {
+    fn drop(&mut self) {
+        self.0.taken.store(false, Release)
+    }
+}
 
 /// Starts a program in a space of its own.
 fn start(
@@ -66,8 +115,8 @@ fn start(
     file: &[u8],
 ) -> (Active, Result<Start, StartError>) {
     let space = Active::own(cx);
-    let mut buffer = [0; SMALL];
-    let len = Payload::write(Features::default(), args, env, file, &mut buffer).expect("room");
+    let mut buffer = InRoom::new();
+    let len = Payload::write(Features::default(), args, env, file, &mut *buffer).expect("room");
     let payload = Payload::read(&buffer[..len]).expect("we wrote it");
     let start = place(&space, &mut cx.at, &cx.me, &payload, RANDOM);
     if let Ok(start) = &start {
@@ -247,15 +296,15 @@ const LAST: u64 = UserVa::END - PAGE as u64;
 /// A program whose first part begins at `at` and has its headers and `code`, and that has `more` of memory
 /// only.
 struct Made {
-    file: [u8; 1024],
+    file: InRoom,
     len: usize,
 }
 impl Made {
     fn new(at: u64, code: &[u8], more: &[Segment]) -> Made {
-        let mut file = [0; 1024];
+        let mut file = InRoom::new();
         let front = HEADER + (1 + more.len()) * size_of::<Segment>();
         let len = (front.next_multiple_of(16) + code.len()) as u64;
-        let mut to = Writer::new(&mut file);
+        let mut to = Writer::new(&mut *file);
         let header = FileHeader {
             ident: Ident::ELF64,
             kind: FileKind::FIXED,
@@ -397,9 +446,9 @@ fn run_out(cx: &mut Cx) {
         ..part
     };
     let load_with = |cx: &mut Cx, space: &Space, part: Segment| {
-        let mut buffer = [0; SMALL];
+        let mut buffer = InRoom::new();
         let made = Made::new(CODE_AT, PUSHES, &[part]);
-        let len = Payload::write(Features::default(), &[c"p"], &[], made.file(), &mut buffer)
+        let len = Payload::write(Features::default(), &[c"p"], &[], made.file(), &mut *buffer)
             .expect("room");
         let payload = Payload::read(&buffer[..len]).expect("we wrote it");
         place(space, &mut cx.at, &cx.me, &payload, RANDOM).map(drop)
