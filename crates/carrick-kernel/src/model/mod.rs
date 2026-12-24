@@ -11,7 +11,7 @@
 //! | 16, `exec` beside a kill | comes with F5 |
 //! | 20, a signal to a group beside a fork | comes with 2.7, and belongs into `forks.rs` |
 //!
-//! `src/mistakes.rs` says what each scenario must notice.
+//! The lists in `src/mistakes` say what each scenario must notice.
 use carrick_sync as sync;
 use std::sync::atomic::Ordering;
 
