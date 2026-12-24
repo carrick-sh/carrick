@@ -87,6 +87,18 @@ fn open_two(
         },
     )
 }
+/// Every number, its file, and whether an exec closes it.
+fn rows(at: &mut At<'_, Top>, files: &Files<Fake>) -> Vec<(Fd, *const OpenFile<Fake>, bool)> {
+    let row = |(fd, d): (Fd, &Descriptor<Fake>)| (fd, &raw const *d.file, d.closes.0);
+    files
+        .table
+        .with(at, |table, _| table.each().map(row).collect())
+}
+/// One hold of a fork's copy, in which it gets so many descriptors at most.
+fn piece(at: &mut At<'_, Top>, copying: &mut Copying<'_, Fake>, n: usize) -> Option<Files<Fake>> {
+    copying.missing = n;
+    copying.goes_on(at).expect("memory").map(Files::of)
+}
 fn drain(at: &mut At<'_, Top>) {
     own_errands(&mut at.lend())
 }
@@ -308,7 +320,7 @@ fn each_number_is_the_lowest() {
         })
     })
 }
-/// More than one part of the list of rooms.
+/// No hold of the lock copies more than [`AT_ONCE`].
 #[test]
 fn a_copy_of_very_many() {
     const MANY: u32 = 1_300;
@@ -321,9 +333,21 @@ fn a_copy_of_very_many() {
                 assert_eq!(files.dup(at, fd(0), numbers, KEEPS), Ok(fd(n)));
             }
             let child = files.copy_for_a_child(at).expect("memory");
+            let mut copying = Copying::new(&files, at).expect("memory");
+            let mut holds = 1;
+            let same = loop {
+                match copying.goes_on(at).expect("memory") {
+                    Some(copy) => break Files::of(copy),
+                    None => holds += 1,
+                }
+            };
+            let at_least = (MANY as usize).div_ceil(AT_ONCE);
+            assert_eq!(holds, at_least, "too many are copied in one hold");
             files.close_all(at);
             let want: Vec<_> = (0..MANY).map(|n| (n, 0)).collect();
-            assert_eq!(names(at, &child, &all), want);
+            for child in [child, same] {
+                assert_eq!(names(at, &child, &all), want);
+            }
         })
     })
 }
@@ -488,32 +512,160 @@ fn two_that_dup_crosswise() {
         })
     })
 }
-/// While a fork gets its memory, a file moves to another number and a new one comes. A copy that has looked at some of them
-/// by then misses the file.
+/// A fork has copied the first half of a table. Now files move to other numbers, from either half to the other one, some are
+/// closed, and new ones come. The child gets what is there at the end, and nothing else.
 #[test]
 fn a_copy_is_of_one_moment() {
     alone("descriptors::tests::a_copy_is_of_one_moment", || {
-        let (shared, meeting) = (LazyLock::new(Files::<Fake>::new), Barrier::new());
-        on(2, |cpu, at| {
-            let mut all = vec![];
-            if cpu == 0 {
-                all = (0..3).map(|_| null(at)).collect();
-                for file in &all {
-                    assert!(shared.open(at, file.clone(), from(0), KEEPS).is_ok());
-                }
+        on(1, |_, at| {
+            let (files, mut all) = with_files(at, 10);
+            let mut copying = Copying::new(&files, at).expect("memory");
+            let early = piece(at, &mut copying, 5);
+            assert!(early.is_none(), "the child's has only the first ones");
+            let new = null(at);
+            all.push(new.clone());
+            for old in [1, 2, 6, 7] {
+                assert_eq!(files.close(at, fd(old)), Ok(()));
             }
-            let copy = |at: &mut At<'_, Top>| shared.copy_for_a_child(at).expect("memory");
-            let child = in_the_middle(cpu, &meeting, at, copy, |at| {
-                assert_eq!(shared.dup_over(at, fd(2), fd(0), LIMIT, KEEPS), Ok(fd(0)));
-                assert_eq!(shared.close(at, fd(2)), Ok(()));
-                assert_eq!(shared.dup(at, fd(1), from(5), CLOSES), Ok(fd(5)));
-                assert_eq!(shared.dup(at, fd(1), from(9), CLOSES), Ok(fd(9)));
+            assert_eq!(files.open(at, new, from(0), KEEPS), Ok(fd(1)));
+            for (old, to) in [(3, 11), (8, 4), (9, 2), (0, 5)] {
+                assert_eq!(
+                    files.dup_over(at, fd(old), fd(to), LIMIT, KEEPS),
+                    Ok(fd(to))
+                );
+            }
+            for old in [3, 8] {
+                assert_eq!(files.close(at, fd(old)), Ok(()));
+            }
+            for n in [0, 9] {
+                assert_eq!(files.set_closes_on_exec(at, fd(n), CLOSES), Ok(()));
+            }
+            let child = piece(at, &mut copying, 16).expect("all of them");
+            let want = [(0, 0), (1, 10), (2, 9), (4, 8), (5, 0), (9, 9), (11, 3)];
+            assert_eq!(names(at, &files, &all), want);
+            assert_eq!(names(at, &child, &all), want, "the child's");
+            let (ours, childs) = (rows(at, &files), rows(at, &child));
+            assert_eq!(childs, ours, "close on exec, in the child");
+            // From now on each has its own.
+            assert_eq!(files.close(at, fd(0)), Ok(()));
+            assert!(child.get(at, fd(0)).is_ok(), "the child's is its own");
+        })
+    })
+}
+/// Four calls have a number and no file yet, and a fork has gone past three of these. Then two files come, and there is no
+/// memory. The child has both. A number that still waits at the end is free in the child, and so is one that was given back.
+#[test]
+fn a_file_comes_beside_a_fork() {
+    alone("descriptors::tests::a_file_comes_beside_a_fork", || {
+        on(1, |_, at| {
+            let (files, all) = with_files(at, 3);
+            let mut reserve = || files.reserve(at, from(0)).expect("there are more");
+            let [behind, waits, undone, ahead] = [(); 4].map(|()| reserve());
+            assert_eq!([behind, waits, undone, ahead], [3, 4, 5, 6].map(fd));
+            assert_eq!(files.dup(at, fd(0), from(0), KEEPS), Ok(fd(7)));
+            let mut copying = Copying::new(&files, at).expect("memory");
+            let early = piece(at, &mut copying, 6);
+            assert!(early.is_none(), "it has gone past three of them");
+            with_rooms(at, 0, |at| {
+                fill(at, &files, behind, all[1].clone(), CLOSES);
+                fill(at, &files, ahead, all[2].clone(), KEEPS);
+                files.give_back(at, [undone].into_iter())
             });
-            if let Some(child) = child {
-                let want = [(0, 2), (1, 1), (5, 1), (9, 1)];
-                assert_eq!(names(at, &shared, &all), want);
-                assert_eq!(names(at, &child, &all), want, "the child's");
-                shared.close_all(at)
+            let child = piece(at, &mut copying, 16).expect("all of them");
+            let want = [(0, 0), (1, 1), (2, 2), (3, 1), (6, 2), (7, 0)];
+            assert_eq!(names(at, &files, &all), want);
+            assert_eq!(names(at, &child, &all), want, "the child's");
+            assert_eq!(rows(at, &child), rows(at, &files), "the child's marks");
+            for n in [4, 5] {
+                let next = child.dup(at, fd(0), from(0), KEEPS);
+                assert_eq!(next, Ok(fd(n)), "it's free in a child")
+            }
+            let next = files.dup(at, fd(0), from(0), KEEPS);
+            assert_eq!(next, Ok(undone), "only one still waits");
+            files.give_back(at, [waits].into_iter())
+        })
+    })
+}
+/// Two forks copy one table at the same time. Between any two of their holds somebody may change it. Each child gets what was
+/// there in the last hold of its own fork, and its numbers go on from there.
+#[test]
+fn two_copies_beside_any_change() {
+    const STEPS: u32 = if cfg!(miri) { 300 } else { 40_000 };
+    alone("descriptors::tests::two_copies_beside_any_change", || {
+        on(1, |_, at| {
+            let (files, _all) = with_files(at, 1);
+            let mut copies = [None, None];
+            let (mut whole, mut without) = (0, 0);
+            // Taken as well, and in no child.
+            let mut reserved: Vec<Fd> = vec![];
+            let mut seed = 1u32;
+            let mut any = |below: u32| {
+                // As in `each_number_is_the_lowest`.
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 16) % below
+            };
+            for step in 0..STEPS {
+                let (n, start, closes) = (fd(any(15) + 1), any(16), CloseOnExec(any(2) == 0));
+                match any(18) {
+                    0..3 => drop(files.dup(at, fd(0), from(start), closes)),
+                    3 => {
+                        let new = null(at);
+                        assert_ne!(files.open(at, new, from(start), closes), Err(Errno::ENOMEM));
+                    }
+                    4 => drop(files.dup_over(at, fd(0), n, LIMIT, closes)),
+                    5 | 6 => drop(files.close(at, n)),
+                    7 => drop(files.set_closes_on_exec(at, n, closes)),
+                    8 | 9 => reserved.extend(files.reserve(at, from(start))),
+                    10 => {
+                        if let Some(one) = reserved.pop() {
+                            let file = null(at);
+                            fill(at, &files, one, file, closes)
+                        }
+                    }
+                    11 => {
+                        if let Some(one) = reserved.pop() {
+                            files.give_back(at, [one].into_iter())
+                        }
+                    }
+                    12 => {
+                        let (range, marks) = (FdRange { first: n, last: n }, true);
+                        let marks = CloseRangeFlags {
+                            only_on_exec: marks,
+                        };
+                        files.close_range(at, range, marks)
+                    }
+                    _ => {
+                        let mine = &mut copies[any(2) as usize];
+                        if mine.is_none() {
+                            *mine = Some(Copying::new(&files, at).expect("memory"))
+                        } else if let Some(child) = mine
+                            .as_mut()
+                            .and_then(|copying| piece(at, copying, any(4) as usize))
+                        {
+                            *mine = None;
+                            whole += 1;
+                            assert_eq!(
+                                rows(at, &child),
+                                rows(at, &files),
+                                "the child's, step {step}"
+                            );
+                            let open: Vec<_> = rows(at, &child).iter().map(|row| row.0).collect();
+                            let free = (0..16).map(fd).find(|fd| !open.contains(fd));
+                            let next = child.dup(at, fd(0), from(0), KEEPS).ok();
+                            assert_eq!(next, free, "the child's next one, step {step}");
+                            without += u32::from(!reserved.is_empty());
+                        }
+                    }
+                }
+                drain(at)
+            }
+            assert!(whole > STEPS / 100, "only {whole} forks");
+            assert!(
+                without > STEPS / 200,
+                "only {without} beside an unfinished call"
+            );
+            for mut copying in copies.into_iter().flatten() {
+                while piece(at, &mut copying, 4).is_none() {}
             }
         })
     })
@@ -528,12 +680,14 @@ fn a_file_on_the_move_is_in_every_copy() {
         || {
             let (shared, meeting) = (LazyLock::new(Files::<Fake>::new), Barrier::new());
             let over = AtomicBool::new(false);
-            let (low, high) = (fd(0), fd(15));
+            // They are never copied in the same hold.
+            let (low, high, below) = (fd(0), fd(AT_ONCE as u32 + 15), Limit(100));
             on(2, |cpu, at| {
                 if cpu == 0 {
-                    for _ in 0..12 {
-                        let file = null(at);
-                        assert!(shared.open(at, file, from(1), KEEPS).is_ok());
+                    for _ in 0..AT_ONCE + 12 {
+                        let (file, from) = (null(at), fd(1));
+                        let numbers = Numbers { from, below };
+                        assert!(shared.open(at, file, numbers, KEEPS).is_ok());
                     }
                     let file = null(at);
                     assert_eq!(shared.open(at, file, from(0), KEEPS), Ok(low));
@@ -542,7 +696,7 @@ fn a_file_on_the_move_is_in_every_copy() {
                 if cpu == 1 {
                     while !over.load(Relaxed) {
                         for (old, new) in [(low, high), (high, low)] {
-                            assert_eq!(shared.dup_over(at, old, new, LIMIT, KEEPS), Ok(new));
+                            assert_eq!(shared.dup_over(at, old, new, below, KEEPS), Ok(new));
                             assert_eq!(shared.close(at, old), Ok(()));
                         }
                         drain(at)
@@ -643,7 +797,7 @@ fn no_memory_for_a_descriptor() {
                 assert_eq!(full, Err(Errno::EMFILE));
                 assert_eq!(files.dup_over(at, fd(1), fd(1), LIMIT, KEEPS), Ok(fd(1)));
             });
-            // One for each descriptor, and two for the list of them: its only part, and the list of parts.
+            // One for each descriptor, one for the list of them, and one for the copy while it isn't whole.
             for rooms in 0..=5 {
                 let copy = with_rooms(at, rooms, |at| files.copy_for_a_child(at).ok());
                 let got = copy.map(|child| names(at, &child, &all));
@@ -652,6 +806,29 @@ fn no_memory_for_a_descriptor() {
                 drain(at);
                 assert_eq!(pieces(), before, "left behind, with {rooms} rooms");
             }
+            // A fork has copied the first two. So a new file for one of them goes to the child too: two rooms and a list.
+            let mut copying = Copying::new(&files, at).expect("memory");
+            assert!(piece(at, &mut copying, 2).is_none());
+            for rooms in 0..=3 {
+                let over = |at: &mut At<'_, Top>| files.dup_over(at, fd(2), fd(0), LIMIT, KEEPS);
+                let got = with_rooms(at, rooms, over);
+                let (want, first) = if rooms == 3 {
+                    (Ok(fd(0)), 2)
+                } else {
+                    (none, 0)
+                };
+                assert_eq!(got, want, "with {rooms} rooms, beside a fork");
+                assert_eq!(names(at, &files, &all), [(0, first), (1, 1), (2, 2)]);
+            }
+            // Now that one runs out of memory, and nobody has to help it any more.
+            copying.missing = 1;
+            with_rooms(at, 0, |at| assert!(copying.goes_on(at).is_err()));
+            drop(copying);
+            with_rooms(at, 1, |at| {
+                assert_eq!(files.dup_over(at, fd(1), fd(0), LIMIT, KEEPS), Ok(fd(0)));
+            });
+            drain(at);
+            assert_eq!(pieces(), before, "left behind by a fork that failed");
             // It needs none to close.
             with_rooms(at, 0, |at| {
                 assert_eq!(files.set_closes_on_exec(at, fd(0), CLOSES), Ok(()));
@@ -943,19 +1120,19 @@ fn how_long_the_lock_is_held() {
                 assert_eq!(files.close(at, fd(want)), Ok(()));
                 drain(at)
             };
-            row(at, many, "count what a copy needs", |at| {
+            row(at, many, "copy, one hold", |at| {
+                let mut copying = Copying::new(&files, at).expect("memory");
+                copying.rooms.add(at, copying.missing).expect("memory");
                 let start = Instant::now();
-                let n = files.table.with(at, |table, _| table.each().count());
-                assert_eq!(n, many as usize);
-                start.elapsed()
-            });
-            row(at, many, "copy", |at| {
-                let mut rooms = Rooms::new();
-                rooms.add(at, many as usize).expect("memory");
-                let start = Instant::now();
-                let copy = files.table.with(at, |table, _| table.copy(&mut rooms));
+                let more = files.table.with(at, |table, _| {
+                    table.copies_on(copying.nth, &mut copying.rooms)
+                });
                 let took = start.elapsed();
-                assert!(copy.is_ok());
+                assert!(more.is_err(), "there is more to copy");
+                let half = files
+                    .table
+                    .with(at, |table, _| table.copies.remove(&copying.nth));
+                drop(half);
                 took
             });
             row(at, many, "all of a fork's copy", |at| {

@@ -27,15 +27,24 @@ carrick_wire::mistakes! {
     /// A second number for a file is closed on exec because the first one is.
     DupKeepsCloseOnExec => ["carrick-guest-linux descriptors::tests::close_on_exec_belongs_to_the_number"
         says "close on exec"];
-    /// A child gets as many descriptors as there were when the fork began, although more have come since.
+    /// A child gets as many descriptors as there were at the last look, although more have come since.
     CopyForgetsTheNewest => ["carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment"
         says "the child's"];
-    /// A child's copy looks at one descriptor after the other, and others change the table in between.
-    CopyInSteps => ["carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment"
-        says "the child's"];
-    /// The same, but it has got all its memory before it looks at the first one.
-    CopyInManyHolds => ["carrick-guest-linux descriptors::tests::a_file_on_the_move_is_in_every_copy"
+    /// A child's copy looks at some descriptors after the others, and hears nothing of what has changed in between.
+    CopyInSteps => ["carrick-guest-linux descriptors::tests::a_file_on_the_move_is_in_every_copy"
         says "a child has lost a file"];
+    /// While a fork copies the table, somebody closes a descriptor that it already has. The child has it all the same.
+    ACopyKeepsWhatWasClosed => ["carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment"
+        says "the child's"];
+    /// The same, if somebody only changes whether it closes on exec.
+    ACopyMissesTheMark => ["carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment"
+        says "close on exec, in the child"];
+    /// The same again, if a number was only reserved then and has its file by now.
+    ACopyPassesOverWhatIsReserved => ["carrick-guest-linux descriptors::tests::a_file_comes_beside_a_fork"
+        says "a reserved number stays"];
+    /// However many there are, a fork copies all of them in one hold of the lock.
+    CopyInOneHold => ["carrick-guest-linux descriptors::tests::a_copy_of_very_many"
+        says "in one hold"];
     /// What has close-on-exec stays open.
     ExecClosesNothing => ["carrick-guest-linux descriptors::tests::an_exec_closes_only_what_asked"
         says "open after an exec"];
