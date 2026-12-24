@@ -1,0 +1,53 @@
+//! What can go wrong in `memory.rs`, and who notices.
+carrick_wire::mistakes! {
+    /// A program maps something at 0, so its null pointers point to something.
+    ANullPointerIsAPlace => ["carrick-ladder every_listed_program_ran" says "maps: "];
+    /// `mprotect` reaches behind the last page that a program can have, and says that all is well.
+    TheEndIsNoHole => ["carrick-guest-linux calls::a_right_reaches_to_the_last_page" says "at a program's last page"];
+    /// A program says where it would like a mapping, and gets the highest place all the same.
+    AHintIsNoMatter => ["carrick-ladder every_listed_program_ran" says "mappings: "];
+    /// Whoever wants a place only if it's free gets it anyway, and what was there is gone.
+    IfFreeGoesOver => ["carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
+    /// A heap grows up to the next mapping, so a program that runs over its end changes something else.
+    TheHeapTouchesOthers => ["carrick-ladder rows::a_heap_that_meets_a_mapping" says "it touches the other one",
+        "carrick-ladder rows::the_heap_grows_and_shrinks" says "of a heap after step"];
+    /// A heap gives back pages that the program has taken out before, and its end goes down. On Linux it stays.
+    TheHeapGivesBackNothing => ["carrick-ladder rows::the_heap_grows_and_shrinks"
+        says "of a heap after step"];
+    /// A heap ends inside a page now, and what it still has there is gone.
+    TheHeapsLastPageGoesToo => ["carrick-ladder rows::the_heap_grows_and_shrinks"
+        says "of a heap after step"];
+    /// A program gets more memory at once than the machine has.
+    PromisesWhatNeverFits => ["carrick-ladder rows::a_heap_that_meets_a_mapping" says "pages more of",
+        "carrick-ladder a_promise_is_for_one_mapping" says "how a program that asks for much memory ended"];
+    /// A mapping that nobody has written to counts for ever, and a program that has closed it can't fork.
+    APromiseStays => ["carrick-ladder a_promise_is_for_one_mapping"
+        says "how a program that asks for much memory ended",
+        "carrick-ladder promises_are_kept_as_a_list_says" says "one of these has another answer"];
+    /// A new mapping needs all its memory at once, also where the one before it had some.
+    WhatGoesIsPromisedToo => ["carrick-ladder promises_are_kept_as_a_list_says"
+        says "one of these has another answer"];
+    /// A child gets a copy of a mapping that is longer than all memory.
+    AForkPromisesNothing => ["carrick-ladder a_promise_is_for_one_mapping"
+        says "how a program that asks for much memory ended"];
+    /// A program locks more pages than it may.
+    LocksWithoutALimit => ["carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
+    /// A large page may begin inside of one in its file.
+    ALargePageBeginsAnywhere => ["carrick-ladder every_listed_program_ran" says "failed: orders"];
+    /// There is no large page, and what was at that place is still there. On Linux it's gone.
+    LargePagesTakeNothingAway => ["carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
+    /// A program that has a place in the tree and no file maps it all the same.
+    APlaceIsMapped => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs" says "(0, 4096, 1, 2, 5, 0, Errno(9))"];
+    /// A program that has a file open for reading gets a shared mapping to write to.
+    AReaderMapsToWrite => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs"
+        says "(0, 4096, 2, 1, 3, 0, Errno(13))"];
+    /// What is only open for writing can be mapped, and then read.
+    AWriterMapsAFile => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs"
+        says "(0, 4096, 1, 2, 7, 0, Errno(13))"];
+    /// Somebody who may never write to a shared file hears that there is no memory.
+    ADeniedRightIsAHole => ["carrick-guest-linux memory::tests::a_call_uses_a_files_pages" says "step 25: "];
+    /// Nobody may write to a file's private pages any more, and what was promised for them is forgotten.
+    AFilesPromiseGoes => ["carrick-guest-linux memory::tests::a_files_promise_stays" says "0x2"];
+    /// `PROT_GROWSDOWN` changes the pages that a program names, and none below them.
+    OnlyTheseGrowDown => ["carrick-ladder every_listed_program_ran" says "orders: OutputMismatch"];
+}

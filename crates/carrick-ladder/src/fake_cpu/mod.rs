@@ -23,10 +23,11 @@ pub use programs::{FakeExtra, FakeRegs, Step};
 use crate::{
     alone,
     one_each::{Errands, OwnSeat, errands},
+    toy::map_pages,
 };
 use carrick_arch::*;
 use carrick_machine::{GuestRam, ImageFile, Images, RAM_BASE};
-use carrick_mem::{ImageBytes, Mapped, NewMapping, Space};
+use carrick_mem::{ImageBytes, Space};
 #[cfg(carrick_planted)]
 use carrick_sync::DrainList;
 use carrick_sync::{At, Current, Level, Top, Word};
@@ -70,8 +71,8 @@ pub struct Machine {
     stacks: OnceLock<GuestRam>,
     /// For each frame, whether [`Arch::map_stack`] has kept it.
     kept: Vec<AtomicBool>,
-    /// For each frame, what was in it when somebody last published it as code.
-    code: OnceLock<GuestRam>,
+    /// For each frame, what was in it when somebody last published it as code. First RAM's, and then those of the images.
+    code: [OnceLock<GuestRam>; 2],
     /// For each frame that is a page table, what CPUs find in it.
     found: OnceLock<GuestRam>,
     spaces: Mutex<memory::Spaces>,
@@ -172,7 +173,7 @@ impl Machine {
             kept: (0..setup.ram / PAGE as u64)
                 .map(|_| AtomicBool::new(false))
                 .collect(),
-            code: OnceLock::new(),
+            code: [const { OnceLock::new() }; 2],
             found: OnceLock::new(),
             spaces: Mutex::default(),
             dawdles: AtomicBool::new(false),
@@ -256,8 +257,24 @@ impl Machine {
         self.stacks
             .get_or_init(|| GuestRam::new(Gpa(0), len).expect("room for the stacks"))
     }
-    fn code(&self) -> &GuestRam {
-        self.code.get_or_init(|| self.as_long_as_ram())
+    /// Where this CPU's code for a frame is.
+    fn code_of(&self, frame: Frame) -> NonNull<u8> {
+        let [of_ram, of_images] = &self.code;
+        let (all, first) = if self.is_an_images(frame) {
+            let as_long = || GuestRam::new(Gpa(0), self.images.room());
+            let all = of_images.get_or_init(|| as_long().expect("room beside the images"));
+            (all, self.images.base())
+        } else {
+            (
+                of_ram.get_or_init(|| self.as_long_as_ram()),
+                self.ram.base(),
+            )
+        };
+        // SAFETY: it's as long as what the frame is in.
+        unsafe { all.mapping().0.add(index(frame.start().0 - first.0)) }
+    }
+    fn is_an_images(&self, frame: Frame) -> bool {
+        self.image_area().contains(&frame.start())
     }
     fn found(&self) -> &GuestRam {
         self.found.get_or_init(|| self.as_long_as_ram())
@@ -568,16 +585,13 @@ impl Fake {
         f: impl FnOnce(&mut At<'_, Top>, &Space<Fake>, UserVa) -> R,
     ) -> R {
         let space = Space::new(at).expect("memory for a space");
-        let new = NewMapping {
-            at: UserVa::new(1 << 22),
-            pages: Pages(pages),
-            rights: Rights {
-                write: true,
-                execute: false,
-            },
-            what: Mapped::Private(None),
+        let start = UserVa::new(1 << 22).expect("a program's address");
+        let pages = Pages(pages);
+        let rights = Rights {
+            write: true,
+            execute: false,
         };
-        let start = space.map(at, me, new).expect("memory for its pages");
+        map_pages(&space, at, me, VaRange { start, pages }, rights).expect("memory for its list");
         // SAFETY: `space` stays until `deactivate`.
         unsafe { space.activate() };
         let done = f(at, &space, start);
@@ -640,8 +654,14 @@ pub fn at_look<R>(n: u32, then: impl FnOnce() + 'static, f: impl FnOnce() -> R) 
     THEN.set(None);
     (done, looks)
 }
-/// Where a frame is. Only the kernel's own looks count.
+/// Where a frame is. Only the kernel's own looks count. Nobody can write to an image's.
 fn place(frame: Frame) -> NonNull<u8> {
+    if machine().is_an_images(frame) {
+        let there = machine().images.rest(frame.start());
+        let there =
+            there.unwrap_or_else(|| panic!("{frame:?} is outside RAM, and no image is there"));
+        return NonNull::from(there).cast();
+    }
     let number = machine().number(frame);
     // SAFETY: inside the mapping.
     unsafe { machine().ram.mapping().0.add(number * PAGE) }
@@ -880,14 +900,10 @@ unsafe impl Arch for FakeCpu {
     }
     fn window(frame: Frame) -> NonNull<u8> {
         looks();
-        if machine().image_area().contains(&frame.start()) {
-            let there = machine().images.rest(frame.start());
-            let there =
-                there.unwrap_or_else(|| panic!("{frame:?} is outside RAM, and no image is there"));
-            return NonNull::from(there).cast();
+        if !machine().is_an_images(frame) {
+            let kept = &machine().kept[machine().number(frame)];
+            assert!(!kept.load(Relaxed), "{frame:?} is still a stack's");
         }
-        let kept = &machine().kept[machine().number(frame)];
-        assert!(!kept.load(Relaxed), "{frame:?} is still a stack's");
         place(frame)
     }
     unsafe fn read_user(to: *mut u8, from: UserVa, len: usize) -> usize {

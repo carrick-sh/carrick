@@ -2,7 +2,7 @@
 //!
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
-    Arg, GetrandomBuffer, LengthOf, LinuxRegs, Place, PlaceOrNull, Undecided,
+    Arg, GetrandomBuffer, LengthOf, LinuxRegs, Place, PlaceOrNull, STACK, Undecided,
     args::not_copied,
     arguments,
     linux::{Early, LinuxThread},
@@ -43,6 +43,11 @@ impl<S: Sys> OfProcess<S> {
     pub(crate) fn limit(&self, at: &mut At<'_, Top>, of: Resource) -> Rlimit {
         self.limits.with(at, |all, _| all.0.of(of))
     }
+    /// How much of its memory the program may lock.
+    pub(crate) fn locked_memory(&self, at: &mut At<'_, Top>) -> Limit {
+        let limits = self.limits.with(at, |all, _| all.0);
+        limits.of(Resource::LockedMemory).soft
+    }
     /// For a child: getrlimit(2).
     pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Self {
         if wrong!(AChildHasTheFirstLimits) {
@@ -70,7 +75,7 @@ pub fn first_limit(of: Resource) -> Rlimit {
     };
     match of {
         Resource::Stack => Rlimit {
-            soft: Limit(8 << 20),
+            soft: Limit(STACK as u64),
             ..without
         },
         Resource::Core => Rlimit {
@@ -302,8 +307,7 @@ fn nobody_holds_it(what: Resource) -> bool {
         Resource::Cpu | Resource::Data | Resource::Processes | Resource::AddressSpace => {
             !wrong!(ALimitThatNobodyHolds)
         }
-        // For the next program, as on Linux. This one has its stack already. It's 128 KiB long whatever
-        // the limit says, until its pages come when they are touched.
+        // For the next program, as on Linux. This one has its stack already, and that stays as long as it is.
         Resource::Stack => false,
         // `descriptors` goes by it.
         Resource::OpenFiles => false,

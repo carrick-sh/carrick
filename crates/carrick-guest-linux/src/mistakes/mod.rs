@@ -9,6 +9,7 @@ mod files;
 mod folders;
 mod linux;
 mod load;
+mod memory;
 mod open;
 mod paths;
 mod pipe;
@@ -29,6 +30,7 @@ carrick_wire::mistakes_of!(
     folders,
     linux,
     load,
+    memory,
     open,
     paths,
     pipe,

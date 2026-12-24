@@ -54,6 +54,7 @@ errors! {
     EFAULT = 14,
     EBUSY = 16,
     EEXIST = 17,
+    ENODEV = 19,
     ENOTDIR = 20,
     EISDIR = 21,
     EINVAL = 22,
@@ -66,6 +67,7 @@ errors! {
     ENAMETOOLONG = 36,
     ENOSYS = 38,
     ELOOP = 40,
+    EOVERFLOW = 75,
     EAFNOSUPPORT = 97,
 }
 /// What a call answers to an argument that means nothing. The types in [`or`] are the only ones.

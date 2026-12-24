@@ -4,7 +4,7 @@ use crate::{
     trace::{count, trace},
 };
 use carrick_arch::{Arch, Trap, UserRegs, UserVa};
-use carrick_mem::{AccessError, NoMemory, Pooled, Ref, Space, Sys, UserRange};
+use carrick_mem::{NoMemory, Pooled, Ref, Space, Sys, TouchError, UserRange};
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, Current, Drain, Keep, Killed, Law, Level, Locked, MembersL,
     ObjectL, Top, Word,
@@ -401,17 +401,20 @@ impl<'a, S: Sys> Cx<'a, S> {
                 count::<S>(Count::Fault);
                 match self.space.resolve(&mut self.at, &self.me, va, access) {
                     Ok(()) => {}
-                    Err(AccessError::Fault { .. }) => {
+                    Err(TouchError::PastTheEnd) if !wrong!(TheEndIsAFault) => {
+                        role.trouble(self, Trouble::PastTheEnd { va, access })
+                    }
+                    Err(TouchError::Fault | TouchError::PastTheEnd) => {
                         if !wrong!(FaultEndsNobody) {
                             role.trouble(self, Trouble::Memory { va, access })
                         }
                     }
-                    Err(AccessError::Killed(_)) => {} // it won't go on
-                    Err(AccessError::NoMemory) if wrong!(NoMemoryIsAFault) => {
+                    Err(TouchError::Killed(_)) => {} // it won't go on
+                    Err(TouchError::NoMemory) if wrong!(NoMemoryIsAFault) => {
                         role.trouble(self, Trouble::Memory { va, access })
                     }
                     // Whoever needed the page dies of it, until slice 5 picks a better victim.
-                    Err(AccessError::NoMemory) => {
+                    Err(TouchError::NoMemory) => {
                         let process = &self.program.process;
                         if wrong!(NoMemoryEndsTheContainer) {
                             return process.container().end(&mut self.at, Kill::OutOfMemory);

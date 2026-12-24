@@ -41,6 +41,8 @@ pub type PositionL = Rank<8>;
 pub type NameL = Rank<10>;
 /// A file's size.
 pub type SizeL = Rank<12>;
+/// Who may change what is mapped in a space. That may be a lot.
+pub type ChangeL = Rank<15>;
 /// A space's mappings. Its holder is prompt.
 pub type LayoutL = Rank<20>;
 /// No lock: what runs at a drain point may take any spinlock, but can't sleep, wait or allocate.
@@ -56,8 +58,6 @@ pub type ContainerL = Rank<45>;
 pub type MembersL = Rank<50>;
 /// Pipes, streams, futex buckets, child lists, and the words of sleeping locks.
 pub type ObjectL = Rank<60>;
-/// A mapping's private pages.
-pub type FrontL = Rank<70>;
 /// A memory object's pages.
 pub type PagesL = Rank<75>;
 /// A space's page-table entries.
@@ -76,11 +76,13 @@ impl MaySleep for Top {}
 impl MaySleep for PositionL {}
 impl MaySleep for NameL {}
 impl MaySleep for SizeL {}
+impl MaySleep for ChangeL {}
 impl MaySleep for LayoutL {}
 impl MayWaitForever for Top {}
 impl MayWaitForever for PositionL {}
 impl MayWaitForever for NameL {}
 impl MayWaitForever for SizeL {}
+impl MayWaitForever for ChangeL {}
 
 macro_rules! spin {
     ($($level:ty)*) => {$(
@@ -91,7 +93,7 @@ macro_rules! spin {
         );
     )*};
 }
-spin!(FamilyL SignalsL ContainerL MembersL ObjectL FrontL PagesL TablesL TimerL CpuL HeapL NodeL);
+spin!(FamilyL SignalsL ContainerL MembersL ObjectL PagesL TablesL TimerL CpuL HeapL NodeL);
 
 /// "The latest lock I hold is `L`." It stays on its thread, and whoever borrows it to take a lock
 /// can't use it again until that lock opens.

@@ -3,8 +3,7 @@
 extern crate std;
 
 use crate::{Arg, Base, Linux, LinuxRegs};
-use carrick_arch::Arch;
-use carrick_arch::Gpa;
+use carrick_arch::{Arch, Gpa, UserVa};
 use carrick_elf::*;
 use carrick_kernel::*;
 use carrick_ladder::{
@@ -35,9 +34,16 @@ use std::{sync::Mutex, vec, vec::Vec};
 /// Every answer, in order. Each test has a process of its own, and its programs run one after the other.
 pub(crate) static ANSWERS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 
-/// A step has room for two numbers, and a call has up to five arguments. So each number is two of them, and the fifth is in the
-/// upper half of the call's own, where Linux doesn't look. If nothing is there, it's how long a set of signals is, for `ppoll`.
-/// But with [`WHOLE`] there the second number is one argument.
+/// A step has room for two numbers, and a call has up to six arguments. So each number is two of them. The upper half of the
+/// call's own number, where Linux doesn't look, has what is left:
+///
+/// | Its first two bits | The others |
+/// |---|---|
+/// | none | what the first two arguments have above their lower half: see [`far`] |
+/// | [`FIFTH`] | the fifth argument. In all other calls it's how long a set of signals is, which only `ppoll` looks at |
+/// | [`WHOLE`] | nothing. The second number is one argument |
+///
+/// Only `mmap` has six: see [`maps`].
 impl LinuxRegs for FakeRegs {
     type Cpu = X86_64;
     type Extra = FakeExtra;
@@ -49,14 +55,22 @@ impl LinuxRegs for FakeRegs {
     fn call(&self) -> (Call, [Arg; 6]) {
         let [n, one, two] = self.call;
         let half = |n: u64| n & 0xffff_ffff;
-        let args = match n >> 32 {
-            WHOLE => [half(one), two, one >> 32, 0, 0, 0],
-            fifth => {
-                let fifth = if fifth == 0 { 8 } else { fifth };
-                [half(one), one >> 32, half(two), two >> 32, fifth, 0]
-            }
+        let all = n & !(FIFTH | WHOLE);
+        let above = |shift: u32| (all >> shift & 0x7fff) << 32;
+        let mut args = if n & WHOLE != 0 {
+            [half(one), two, one >> 32, 0, 0, 0]
+        } else if n & FIFTH != 0 {
+            [half(one), one >> 32, half(two), two >> 32, all >> 32, 0]
+        } else {
+            let (first, second) = (above(32) | half(one), above(47) | one >> 32);
+            [first, second, half(two), two >> 32, 8, 0]
         };
-        carrick_linux_abi::x86_64::call(n, args.map(Arg::new))
+        if low_half(n) == SYS_MMAP {
+            let pages = i64::from((two >> 16) as i16);
+            args[4] = two >> 8 & 0xff;
+            args[5] = (pages * PAGE as i64).cast_unsigned()
+        }
+        carrick_linux_abi::x86_64::call(half(n), args.map(Arg::new))
     }
     fn number(&self) -> u32 {
         let [n, ..] = self.call;
@@ -64,7 +78,7 @@ impl LinuxRegs for FakeRegs {
     }
     fn feature(&self) -> Option<Feature> {
         let [n, ..] = self.call;
-        carrick_linux_abi::x86_64::feature(n)
+        carrick_linux_abi::x86_64::feature(n & 0xffff_ffff)
     }
     fn answer(&mut self, a: Answer) {
         self.call[0] = a.register();
@@ -81,16 +95,30 @@ impl LinuxRegs for FakeRegs {
         Word::from(self.sp)
     }
 }
-/// No program has a place there, so it's never a fifth argument.
-const WHOLE: u64 = 1;
+const FIFTH: u64 = 1 << 63;
+const WHOLE: u64 = 1 << 62;
 /// lseek(2) from the start, also to where 32 bits don't lead.
 pub(crate) fn seek_far(fd: u32, to: u64) -> Step {
-    Step::Call([u64::from(SYS_LSEEK) | WHOLE << 32, fd.into(), to])
+    Step::Call([u64::from(SYS_LSEEK) | WHOLE, fd.into(), to])
 }
 pub(crate) fn call<const N: usize>(n: u32, args: [u32; N]) -> Step {
     let arg = |which: usize| args.get(which).copied().map_or(0, u64::from);
     let two = |low: usize| arg(low) | arg(low + 1) << 32;
-    Step::Call([u64::from(n) | arg(4) << 32, two(0), two(2)])
+    let fifth = if N > 4 { FIFTH | arg(4) << 32 } else { 0 };
+    Step::Call([u64::from(n) | fifth, two(0), two(2)])
+}
+/// `mmap` of a file, from this page of it on. Linux doesn't look at the upper bits of the rights, so they have the last two.
+pub(crate) fn maps(at: u32, len: u32, rights: u32, flags: u32, fd: u32, from: i16) -> Step {
+    let from = u32::from(from.cast_unsigned());
+    call(SYS_MMAP, [at, len, rights | fd << 8 | from << 16, flags])
+}
+/// The same as [`call`] with two numbers of up to 47 bits. All addresses are such.
+fn far(n: u32, one: u64, two: u64, args: [u32; 2]) -> Step {
+    let Step::Call([number, first, second]) = call(n, [one as u32, two as u32, args[0], args[1]])
+    else {
+        unreachable!("a call is one")
+    };
+    Step::Call([number | one >> 32 << 32 | two >> 32 << 47, first, second])
 }
 
 /// fork(2), and then the parent does something else than the child, which ends after that.
@@ -583,6 +611,32 @@ fn locks_go_with_their_feature() {
         let table = Feature::FileLocks.entry().flags;
         assert_eq!(table.len(), LOCKS.len());
         assert!(table.iter().all(|flag| flag.refusal == Some(Errno::EINVAL)));
+        stop(host)
+    })
+}
+
+/// The last page that a program has. All of it is there, and `mprotect` goes on behind it. That's an error, and the page has its
+/// new rights all the same. The program `orders` in `carrick-ladder` asks Linux.
+#[test]
+fn a_right_reaches_to_the_last_page() {
+    alone("calls::a_right_reaches_to_the_last_page", || {
+        let mut host = boot();
+        const PAGE: u64 = 4096;
+        const LAST: u64 = UserVa::END - PAGE;
+        const READ: u32 = 1;
+        const WRITE: u32 = 2;
+        // Private, of zeros, and only if nothing is there. The stack may be.
+        const NEW: u32 = 0x10_0022;
+        let steps = [
+            far(SYS_MMAP, LAST, PAGE, [READ | WRITE, NEW]),
+            far(SYS_MPROTECT, LAST, PAGE, [READ | WRITE, 0]),
+            far(SYS_FSTAT, 1, LAST, [0, 0]),
+            far(SYS_MPROTECT, LAST, 2 * PAGE, [READ, 0]),
+            far(SYS_FSTAT, 1, LAST, [0, 0]),
+        ];
+        let (_, answers) = runs(&mut host, 1, &program(&steps, &[]));
+        let want = [0, 0, no(Errno::ENOMEM), no(Errno::EFAULT)];
+        assert_eq!(answers[1..], want, "at a program's last page");
         stop(host)
     })
 }
