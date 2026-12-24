@@ -29,7 +29,7 @@ const RAM: u64 = 64 << 20;
 /// How long a test waits for something before it says that it hangs. That has nothing to do with how long anything should
 /// take: a limit that a test is about is a plain [`Duration`].
 ///
-/// It's [the same work](SLOWER) on each CPU, so our own arm64 CPU has longer for it.
+/// It's the same work on each CPU, so our own arm64 CPU has longer for it.
 #[derive(Clone, Copy)]
 pub struct HangLimit(Duration);
 impl HangLimit {
