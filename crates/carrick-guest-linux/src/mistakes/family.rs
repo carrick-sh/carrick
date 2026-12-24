@@ -53,4 +53,25 @@ carrick_wire::mistakes! {
     EverybodyIsMeToo => ["carrick-guest-linux family::tests::whom_a_call_means" says "everybody"];
     /// `kill` with a group that nobody is in reaches all processes.
     AnyGroupIsOurs => ["carrick-guest-linux family::tests::whom_a_call_means" says "a group that nobody is in"];
+    /// A process that ignores SIGCHLD still has a child that has ended, and so its number is never free again: nobody waits.
+    IgnoredChildStays => ["carrick-guest-linux family::tests::ignored_children_leave_nothing" says "a number after an ignored end"];
+    /// Process 1 ignores SIGCHLD and gets an orphan that has ended already. Nobody waits for that one either.
+    IgnoredOrphanStays => ["carrick-guest-linux family::tests::ignored_children_leave_nothing" says "an orphan that had ended"];
+    /// SIGCHLD is ignored, and a child leaves nothing behind that sends another signal or none.
+    AnySignalIsIgnored => ["carrick-guest-linux family::tests::ignored_children_leave_nothing" says "one that sends no SIGCHLD"];
+    /// A process ignores SIGCHLD and forks. Its child keeps its own children after their end.
+    AChildIgnoresNothing => ["carrick-guest-linux family::tests::ignored_children_leave_nothing" says "what a child has of its parent"];
+    /// A process has made a child with `clone` that sends no signal, and ends. Process 1's plain wait never sees that child.
+    AnOrphanKeepsItsSignal => ["carrick-guest-linux family::tests::an_orphan_is_an_ordinary_child" says "nobody is there"];
+    /// `WNOHANG` waits until a child ends.
+    AtOnceWaits => ["carrick-guest-linux family::tests::what_each_wait_hears" says "it goes on waiting"];
+    /// A process has left some of its children to process 1 and not yet all. There a wait with `WNOHANG` hears "not yet", or that
+    /// nobody is there.
+    NotYetInTheMiddle => ["carrick-guest-linux family::tests::a_fork_beside_many_orphans" says "whoever doesn't want to wait"];
+    /// After a wait with `WNOWAIT` nobody can wait for that child any more.
+    ALookTakes => ["carrick-guest-linux family::tests::what_each_wait_hears" says "a child has ended, and it doesn't hear of that"];
+    /// `__WCLONE` also finds children that send SIGCHLD.
+    ClonesAreAll => ["carrick-guest-linux family::tests::what_each_wait_hears" says "it goes on waiting"];
+    /// `waitid` waits for a child that stops, and gets one that has ended.
+    AnEndIsAStop => ["carrick-guest-linux family::tests::what_each_wait_hears" says "it gets"];
 }

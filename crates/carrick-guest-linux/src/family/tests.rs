@@ -9,7 +9,7 @@ use carrick_ladder::{
     fake_cpu::{Fake, Refuse, Setup},
     one_each::own_errands,
 };
-use carrick_linux_abi::{ExitCode, Group, Status};
+use carrick_linux_abi::{ExitCode, FromArg, Group, WaitidOptions};
 use carrick_mem::Bytes;
 use std::{iter, sync::LazyLock, vec::Vec};
 
@@ -59,27 +59,40 @@ fn pid(n: u32) -> Pid {
 }
 
 /// How a child ends that has this number, so that nobody takes another one's end for it.
-fn end_of(pid: Pid) -> WaitStatus {
-    let code = ExitCode::new(pid.get() & 0xff).expect("it's small");
-    Status::Exited(code).into()
+fn end_of(pid: Pid) -> Status {
+    Status::Exited(ExitCode::new(pid.get() & 0xff).expect("it's small"))
+}
+/// What `fork` asks for.
+const CHLD: Option<Signal> = Some(Signal::SIGCHLD);
+/// As `wait4` asks.
+fn wants(whom: Whom, flags: u64) -> Wants {
+    let how = WaitOptions::from_arg(flags).expect("good flags");
+    Wants { whom, how }
+}
+/// Without any flags.
+fn anybody() -> Wants {
+    wants(Whom::Everybody, 0)
+}
+fn just(pid: Pid) -> Wants {
+    wants(Whom::One(pid), 0)
 }
 /// `first` waits for any child, and gets them all, in this order. Each has ended.
 fn gets_all(at: &mut At<'_, Top>, first: &Member<Fake>, row: &[Pid]) {
     for (n, one) in row.iter().enumerate() {
         let look = |all: &mut Children<Fake>, _: &mut At<'_, _>| {
-            assert!(all.ready(&Who::Any) && all.ready(&Who::One(*one)));
-            all.take(&Who::Any)
+            assert!(all.ready(&anybody()) && all.ready(&just(*one)));
+            all.take(&anybody())
         };
         match first.children.with(at, look) {
             Got::Child(got, how) => {
                 assert_eq!(got, *one, "whom a wait takes, number {n} of {row:?}");
                 assert_eq!(how, end_of(got))
             }
-            Got::Nobody => panic!("nobody is there, and it should be {one:?}"),
+            Got::NotYet | Got::Nobody => panic!("nobody is there, and it should be {one:?}"),
         }
         first.forgets(at, *one)
     }
-    let nobody = first.children.with(at, |all, _| all.take(&Who::Any));
+    let nobody = first.children.with(at, |all, _| all.take(&anybody()));
     assert!(matches!(nobody, Got::Nobody), "somebody else is there")
 }
 /// The first process has some children, then another one leaves it more, half of them over, and then it gets some again. When all
@@ -93,12 +106,10 @@ fn a_row_keeps_its_order() {
     const ROUNDS: usize = if cfg!(miri) { 5 } else { 500 };
     alone("family::tests::a_row_keeps_its_order", || {
         first_process_of_each(ROUNDS, |round, at, first| {
-            let mut seed = round as u32;
+            let mut numbers = Mixed(round as u32);
             let mut mixed = |mut all: Vec<Pid>| {
                 for n in 1..all.len() {
-                    // From Knuth: a full period, and its high bits are good enough.
-                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    all.swap(n, (seed >> 16) as usize % (n + 1))
+                    all.swap(n, numbers.below(n as u32 + 1) as usize)
                 }
                 all
             };
@@ -146,10 +157,22 @@ fn a_row_keeps_its_order() {
 }
 /// As after a fork.
 fn has_a_child(at: &mut At<'_, Top>, parent: &Member<Fake>) -> Ref<Member<Fake>> {
-    let child = parent.expects(at).ok().expect("memory");
-    let Unborn { member, place } = child;
+    has_a_child_that_sends(at, parent, CHLD)
+}
+/// As after a `clone` that asks for this signal when the child ends.
+fn has_a_child_that_sends(
+    at: &mut At<'_, Top>,
+    parent: &Member<Fake>,
+    at_its_end: Option<Signal>,
+) -> Ref<Member<Fake>> {
+    let child = parent.expects(at, at_its_end).ok().expect("memory");
+    let Unborn {
+        member,
+        place,
+        at_its_end,
+    } = child;
     parent.family.known.with(at, |known, at| {
-        (parent.children).with(at, |all, _| all.gets(place, member.pid, Life::Lives));
+        (parent.children).with(at, |all, _| all.gets(place, member.pid, at_its_end));
         known.begins(member.clone(), Some(parent.pid))
     });
     member
@@ -225,10 +248,12 @@ fn a_fork_beside_many_orphans() {
             };
             let ready =
                 |at: &mut At<'_, Top>, who| first.children.with(at, |all, _| all.ready(&who));
-            assert!(!one_hold(at) && !ready(at, Who::Any));
+            assert!(!one_hold(at) && !ready(at, anybody()));
             row.push(has_a_child(at, first));
-            assert!(!ready(at, Who::One(row[1].pid)), "an orphan that has moved");
-            assert!(!ready(at, Who::One(pid(4_000))), "nobody");
+            assert!(!ready(at, just(row[1].pid)), "an orphan that has moved");
+            assert!(!ready(at, just(pid(4_000))), "nobody");
+            let at_once = wants(Whom::Everybody, 1);
+            assert!(!ready(at, at_once), "whoever doesn't want to wait");
             while !one_hold(at) {}
             let last = row.last().expect("the one just now");
             last.leaves(&mut at.lend(), end_of(last.pid));
@@ -279,7 +304,7 @@ fn no_memory_for_a_child() {
             let mut failed = 0;
             for size in 0..SIZES {
                 for few in 0..=ENOUGH {
-                    let child = with_few(at, (size, few), |at| first.expects(at));
+                    let child = with_few(at, (size, few), |at| first.expects(at, CHLD));
                     match child {
                         Ok(child) => {
                             first.never_comes(at, child);
@@ -305,7 +330,7 @@ fn after_the_highest_number() {
             let last_was = |at: &mut At<'_, Top>, n: u32| {
                 (first.family.known).with(at, |known, _| known.last = pid(n))
             };
-            let next = |at: &mut At<'_, Top>| first.expects(at).ok().expect("a number");
+            let next = |at: &mut At<'_, Top>| first.expects(at, CHLD).ok().expect("a number");
             let numbers = |all: &[Unborn<Fake>]| -> Vec<u32> {
                 all.iter().map(|child| child.member().pid().get()).collect()
             };
@@ -338,7 +363,7 @@ fn whom_a_call_means() {
             let [parent, over] = [(); 2].map(|_| has_a_child(at, first));
             let child = has_a_child(at, &parent);
             over.leaves(&mut at.lend(), end_of(over.pid));
-            let comes = first.expects(at).ok().expect("a number");
+            let comes = first.expects(at, CHLD).ok().expect("a number");
             let found = |at: &mut At<'_, Top>, me: &Member<Fake>, whom: Whom| {
                 let (mut lives, mut left) = (Vec::new(), Vec::new());
                 let anybody = me.means(at, whom, |_, pid, found| match found {
@@ -386,18 +411,253 @@ fn whom_a_call_means() {
             }
             first.never_comes(at, comes);
             first.forgets(at, over.pid);
-            let _ = first
-                .children
-                .with(at, |all, _| all.take(&Who::One(over.pid)));
+            let _ = first.children.with(at, |all, _| all.take(&just(over.pid)));
             for one in [child, parent] {
                 one.leaves(&mut at.lend(), end_of(one.pid));
             }
             for one in [4, 2] {
-                let _ = first
-                    .children
-                    .with(at, |all, _| all.take(&Who::One(pid(one))));
+                let _ = first.children.with(at, |all, _| all.take(&just(pid(one))));
                 first.forgets(at, pid(one))
             }
+            assert_eq!(taken(at, first), []);
+        })
+    })
+}
+
+/// Numbers that look like chance, and are the same each time.
+struct Mixed(u32);
+impl Mixed {
+    /// Less than `n`.
+    fn below(&mut self, n: u32) -> u32 {
+        // From Knuth: a full period, and its high bits are good enough.
+        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (self.0 >> 16) % n
+    }
+}
+/// `WNOHANG`, `WSTOPPED`, `WEXITED`, `WNOWAIT`, `__WALL` and `__WCLONE`.
+const FLAGS: [u64; 6] = [1, 2, 4, 1 << 24, 1 << 30, 1 << 31];
+/// What `waitid` may ask. Every flag beside every other, but for those that ask for nothing.
+fn each_way_to_wait() -> impl Iterator<Item = WaitOptions> {
+    (0..1 << FLAGS.len()).filter_map(|some: u32| {
+        let flags = (0..).zip(FLAGS).filter(|(n, _)| some >> n & 1 != 0);
+        let flags = flags.map(|(_, flag)| flag).sum();
+        WaitidOptions::from_arg(flags).map(|WaitidOptions(how)| how)
+    })
+}
+/// A child, as a plain list has it.
+#[derive(Clone, Copy, Debug)]
+struct Plain {
+    pid: Pid,
+    ordinary: bool,
+    over: bool,
+}
+/// Families of up to six children. Some have ended, and some send no signal when they end. Every wait there is hears what wait(2)
+/// says, worked out here by looking at each child in turn. A wait that only looks takes nothing, and the others take one child.
+#[test]
+fn what_each_wait_hears() {
+    const ROUNDS: usize = if cfg!(miri) { 3 } else { 300 };
+    alone("family::tests::what_each_wait_hears", || {
+        first_process_of_each(ROUNDS, |round, at, first| {
+            let mut mixed = Mixed(round as u32);
+            let mut all = Vec::new();
+            for _ in 0..mixed.below(7) {
+                let ordinary = mixed.below(3) > 0;
+                let child = has_a_child_that_sends(at, first, CHLD.filter(|_| ordinary));
+                let (pid, over) = (child.pid, mixed.below(2) > 0);
+                if over {
+                    child.leaves(&mut at.lend(), end_of(pid))
+                }
+                all.push((
+                    child,
+                    Plain {
+                        pid,
+                        ordinary,
+                        over,
+                    },
+                ))
+            }
+            let numbers = (2..9).map(|n| Whom::One(pid(n)));
+            let groups = [1, 2, 9].map(|n| Whom::Group(Group::made_by(pid(n))));
+            let whom: Vec<_> = numbers
+                .chain(groups)
+                .chain([Whom::OwnGroup, Whom::Everybody])
+                .collect();
+            for how in each_way_to_wait() {
+                for &whom in &whom {
+                    let plain: Vec<_> = all.iter().map(|(_, plain)| *plain).collect();
+                    let wants = Wants { whom, how };
+                    let taken = hears(at, first, wants, &plain);
+                    if let Some(taken) = taken {
+                        all.retain(|(child, _)| child.pid != taken);
+                        first.forgets(at, taken);
+                        // Another one in its place, so that there is always something to find.
+                        let child = has_a_child(at, first);
+                        let pid = child.pid;
+                        child.leaves(&mut at.lend(), end_of(pid));
+                        let plain = Plain {
+                            pid,
+                            ordinary: true,
+                            over: true,
+                        };
+                        all.push((child, plain))
+                    }
+                }
+            }
+            for (child, plain) in all {
+                if !plain.over {
+                    child.leaves(&mut at.lend(), end_of(child.pid))
+                }
+                let all = wants(Whom::One(child.pid), 1 << 30);
+                assert!(matches!(
+                    first.children.with(at, |row, _| row.take(&all)),
+                    Got::Child(..)
+                ));
+                first.forgets(at, child.pid)
+            }
+            assert_eq!(taken(at, first), []);
+        })
+    })
+}
+/// Checks one wait against the list, which has the children in the order in which they came. Says which child has gone.
+fn hears(at: &mut At<'_, Top>, first: &Member<Fake>, wants: Wants, all: &[Plain]) -> Option<Pid> {
+    let Wants { whom, how } = wants;
+    let meant = |one: &&Plain| {
+        let sees = match how.sees() {
+            Sees::Ordinary => one.ordinary,
+            Sees::Clones => !one.ordinary,
+            Sees::All => true,
+        };
+        let is_it = match whom {
+            Whom::One(pid) => pid == one.pid,
+            Whom::Group(group) => group.maker() == Pid::FIRST,
+            Whom::OwnGroup | Whom::Everybody => true,
+        };
+        sees && is_it && (how.for_ends() || !one.over)
+    };
+    let meant: Vec<_> = all.iter().filter(meant).collect();
+    let ended = meant.iter().find(|one| one.over).map(|one| one.pid);
+    let hears =
+        |row: &mut Children<Fake>, _: &mut At<'_, _>| row.ready(&wants).then(|| row.take(&wants));
+    let got = first.children.with(at, hears);
+    let what = std::format!("{wants:?} with {all:?}");
+    match (ended, got) {
+        (Some(one), Some(Got::Child(got, status))) => {
+            assert_eq!((got, status), (one, end_of(one)), "whom it gets: {what}");
+            (!how.only_looks()).then_some(one)
+        }
+        (None, Some(Got::Nobody)) => {
+            assert!(meant.is_empty(), "it hears that nobody is there: {what}");
+            None
+        }
+        (None, Some(Got::NotYet)) => {
+            assert!(
+                how.at_once() && !meant.is_empty(),
+                "it hears \"not yet\": {what}"
+            );
+            None
+        }
+        (None, None) => {
+            assert!(
+                !how.at_once() && !meant.is_empty(),
+                "it goes on waiting: {what}"
+            );
+            None
+        }
+        (Some(_), _) => panic!("a child has ended, and it doesn't hear of that: {what}"),
+        (None, Some(Got::Child(got, _))) => panic!("it gets {got:?}: {what}"),
+    }
+}
+/// A process 1, and a parent in its middle. What each sees when SIGCHLD is ignored, as #4694 has it from real Linux (facts 5 to 8).
+#[test]
+fn ignored_children_leave_nothing() {
+    alone("family::tests::ignored_children_leave_nothing", || {
+        first_process(|at, first| {
+            let ends = |at: &mut At<'_, Top>, child: &Member<Fake>| {
+                child.leaves(&mut at.lend(), end_of(child.pid))
+            };
+            let hears = |at: &mut At<'_, Top>, who: &Member<Fake>, wants: Wants| {
+                who.children
+                    .with(at, |all, _| all.ready(&wants).then(|| all.take(&wants)))
+            };
+            let is_there =
+                |at: &mut At<'_, Top>, child: &Member<Fake>| taken(at, first).contains(&child.pid);
+            // It counts when the child ends. What has ended before stays.
+            let [early, late, last] = [(); 3].map(|_| has_a_child(at, first));
+            ends(at, &early);
+            first.leaves_behind(at, Remains::Nothing);
+            assert!(hears(at, first, just(late.pid)).is_none(), "one that lives");
+            ends(at, &late);
+            assert!(!is_there(at, &late), "a number after an ignored end");
+            let got = hears(at, first, just(late.pid));
+            assert!(
+                matches!(got, Some(Got::Nobody)),
+                "a wait for one that has gone, while another lives"
+            );
+            let got = hears(at, first, anybody());
+            assert!(
+                matches!(got, Some(Got::Child(pid, _)) if pid == early.pid),
+                "one that ended before"
+            );
+            first.forgets(at, early.pid);
+            assert!(hears(at, first, anybody()).is_none(), "one still lives");
+            // Not when the child is made.
+            first.leaves_behind(at, Remains::Status);
+            ends(at, &last);
+            let got = hears(at, first, anybody());
+            assert!(
+                matches!(got, Some(Got::Child(pid, _)) if pid == last.pid),
+                "no longer ignored"
+            );
+            first.forgets(at, last.pid);
+            // Only for a child that sends SIGCHLD.
+            first.leaves_behind(at, Remains::Nothing);
+            let silent = has_a_child_that_sends(at, first, None);
+            ends(at, &silent);
+            let all = wants(Whom::Everybody, 1 << 30);
+            let got = hears(at, first, all);
+            assert!(
+                matches!(got, Some(Got::Child(pid, _)) if pid == silent.pid),
+                "one that sends no SIGCHLD"
+            );
+            first.forgets(at, silent.pid);
+            // A child has its parent's setting, and an orphan that has ended goes as soon as process 1 would get it.
+            let parent = has_a_child(at, first);
+            assert!(
+                parent.children.with(at, |all, _| all.remains) == Remains::Nothing,
+                "what a child has of its parent"
+            );
+            parent.leaves_behind(at, Remains::Status);
+            let [dead, lives] = [(); 2].map(|_| has_a_child(at, &parent));
+            ends(at, &dead);
+            assert!(is_there(at, &dead));
+            ends(at, &parent);
+            assert!(!is_there(at, &parent), "the parent");
+            assert!(!is_there(at, &dead), "an orphan that had ended");
+            assert!(
+                hears(at, first, anybody()).is_none(),
+                "an orphan that lives"
+            );
+            ends(at, &lives);
+            assert!(matches!(hears(at, first, anybody()), Some(Got::Nobody)));
+            assert_eq!(taken(at, first), []);
+        })
+    })
+}
+/// Its first parent asked for no signal, so that one's own plain wait wouldn't have seen it. Process 1's does, whether it ended
+/// before its parent or after it (#4694, fact 3).
+#[test]
+fn an_orphan_is_an_ordinary_child() {
+    alone("family::tests::an_orphan_is_an_ordinary_child", || {
+        first_process(|at, first| {
+            let parent = has_a_child(at, first);
+            let row = [(); 2].map(|_| has_a_child_that_sends(at, &parent, None));
+            let [before, after] = &row;
+            before.leaves(&mut at.lend(), end_of(before.pid));
+            let own = parent.children.with(at, |all, _| all.take(&anybody()));
+            assert!(matches!(own, Got::Nobody), "its first parent's plain wait");
+            parent.leaves(&mut at.lend(), end_of(parent.pid));
+            after.leaves(&mut at.lend(), end_of(after.pid));
+            gets_all(at, first, &[parent.pid, before.pid, after.pid]);
             assert_eq!(taken(at, first), []);
         })
     })

@@ -10,7 +10,7 @@ use carrick_ladder::{
     programs::{self, Case, TargetArch},
     run::{launch, status},
 };
-use carrick_wire::Count;
+use carrick_wire::{Count, End, How};
 use std::{sync::LazyLock, time::Duration};
 
 /// It checks its own laws.
@@ -148,6 +148,48 @@ fn programs_that_only_need_children() {
             for cpus in [1, 2] {
                 as_on_linux(cpus, case(name));
             }
+        }
+    })
+}
+/// What `wait4` and `waitid` say when something is wrong with them, and what they have done by then: `waits` says so for 40 cases.
+/// Here is what isn't as on Linux yet. Whoever writes the missing piece takes it out.
+#[test]
+fn waits_say_what_linux_says() {
+    let [usage_of_waitid, usage_of_wait4] = [
+        "waitid, nowhere for its use -14\n  it's still there -10\n",
+        "wait4, nowhere for its use -14\n  status 768\n  it's still there -10\n",
+    ];
+    alone(move || {
+        let case = case("waits");
+        let linux = record_of(case, host()).expect("its record");
+        let linux = linux.stdout.expect("it's short");
+        // Slice 4: how much CPU time a child has used. Until then nothing happens to the child.
+        let linux = linux.replace(
+            usage_of_waitid,
+            "waitid, nowhere for its use -38\n  it's still there 1\n",
+        );
+        let linux = linux.replace(
+            usage_of_wait4,
+            "wait4, nowhere for its use -38\n  status 0\n  it's still there 1\n",
+        );
+        // 2.5: the rest needs a pipe, and without one the program ends with 1.
+        let (before_the_pipe, _) = linux.split_once("waitid, not yet 0\n").expect("it's there");
+        for cpus in [1, 2] {
+            let machine = machine(cpus);
+            let running = machine.run(launch(case.spec(), case.args));
+            let output = running.expect("a launch").wait_with_output();
+            let output = output.expect("it runs");
+            assert_eq!(
+                output.end,
+                End {
+                    how: How::Exited,
+                    code: 1
+                },
+                "no pipe"
+            );
+            let here = String::from_utf8_lossy(&output.stdout.bytes);
+            assert_eq!(here, before_the_pipe, "what the waits say, on {cpus} CPUs");
+            stop(machine);
         }
     })
 }
