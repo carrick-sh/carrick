@@ -13,10 +13,9 @@
 //!
 //! | Meeting | Where |
 //! |---|---|
-//! | 9, a fork beside a kill; 10, a fork beside its container's end | `forks.rs` |
+//! | 9, a fork beside a kill; 10, a fork beside its container's end; 20, a signal to everybody beside a fork | `forks.rs` |
 //! | 14, an exit beside a fork, an exit or a wait of a relative | comes with F4, and so does Linux's own family |
 //! | 16, `exec` beside a kill | `execs.rs` |
-//! | 20, a signal to a group beside a fork | comes with 2.7, and belongs into `forks.rs` |
 //!
 //! The lists in `src/mistakes` say what each scenario must notice.
 use carrick_sync as sync;

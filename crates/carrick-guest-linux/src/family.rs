@@ -136,7 +136,8 @@ pub(crate) enum Found<'a, S: Sys> {
     /// It has ended, and nobody has waited for it. `kill` finds it all the same, and a signal does nothing to it: kill(2).
     Over,
 }
-/// So many children change their parent in one hold, because every other CPU may be waiting for the lock.
+/// So many children change their parent in one hold, because every other CPU may be waiting for the lock. [`Member::means`] is the
+/// exception.
 const AT_ONCE: usize = 16;
 /// The highest number: proc_sys_kernel(5), `pid_max`.
 const HIGHEST: u32 = 4_194_303;
@@ -357,6 +358,8 @@ pub(crate) struct Unborn<S: Sys> {
     member: Ref<Member<S>>,
     place: Place<S>,
     at_its_end: Option<Signal>,
+    /// To its parent, by the time when the fork began.
+    sent_to_many: signal::SentToMany,
 }
 impl<S: Sys> Unborn<S> {
     pub(crate) fn member(&self) -> &Ref<Member<S>> {
@@ -370,7 +373,7 @@ pub(crate) fn process_of(thread: Tid) -> Option<Pid> {
 /// Why a fork comes to nothing in its last step.
 pub(crate) enum NotNow {
     Killed(Killed),
-    /// This process has a signal to take first.
+    /// This process has a signal to take first, which was sent to many.
     Signal,
 }
 impl From<Killed> for NotNow {
@@ -383,6 +386,8 @@ pub(crate) enum NoChild {
     NoMemory,
     /// Every number is taken.
     NoNumber,
+    /// This process has a signal to take first.
+    Signal,
 }
 impl From<NoMemory> for NoChild {
     fn from(_: NoMemory) -> Self {
@@ -403,6 +408,9 @@ impl<S: Sys> Member<S> {
     /// Everybody whom this process means by `whom`, as kill(2) has it. All of them are found in one hold of the family's lock, and
     /// `each` is called in that hold. So a process that forks meanwhile does so before it or after it: its child is among them,
     /// or its [`commit`](Member::commit) finds what `each` has left with the parent. Whoever is still to come isn't there yet.
+    ///
+    /// So this hold isn't cut into portions, as others are ([`AT_ONCE`]). With 2,000 processes every other CPU may wait 1.1 ms for it
+    /// (KVM, `SLICE2.md`).
     ///
     /// `Everybody` is neither this process nor the first one: kill(2), "Notes".
     ///
@@ -477,7 +485,7 @@ impl<S: Sys> Member<S> {
         at: &mut At<'_, Top>,
         at_its_end: Option<Signal>,
     ) -> Result<Unborn<S>, NoChild> {
-        let signals = self.signals.copy(at)?;
+        let (signals, sent_to_many) = self.signals.copy(at)?.ok_or(NoChild::Signal)?;
         let place = Place::new(at)?;
         let number = Vacant::new(at)?;
         let pid = (self.family.known).with(at, |known, _| known.takes_a_number(number));
@@ -487,6 +495,7 @@ impl<S: Sys> Member<S> {
                 member,
                 place,
                 at_its_end,
+                sent_to_many,
             }),
             Err(why) => {
                 if !wrong!(NoMemoryKeepsTheNumber) {
@@ -500,11 +509,12 @@ impl<S: Sys> Member<S> {
     pub(crate) fn never_comes(&self, at: &mut At<'_, Top>, child: Unborn<S>) {
         self.forgets(at, child.member.pid)
     }
-    /// The child is there from now on, and the whole family knows it before it runs. If this process has been killed, or has a
-    /// signal to take, there never was one.
+    /// The child is there from now on, and the whole family knows it before it runs. If this process has been killed, there never was
+    /// one. The same goes if a signal has come meanwhile that was sent to many: what it does to this process it should do to the child
+    /// as well, and that wasn't there yet. Whoever sends one later finds both, because all of this is one hold of the family's lock.
     ///
-    /// Somebody may have sent that signal to a whole group. It was sent before this child was there, and what it does to this process
-    /// it should do to the child as well. Whoever sends one later finds both, because all of this is one hold of the family's lock.
+    /// A signal for this process alone doesn't stop a fork, as on real Linux. Otherwise a timer that is faster than a large fork would
+    /// never let it come to its end.
     pub(crate) fn commit(
         &self,
         at: &mut At<'_, Top>,
@@ -515,11 +525,12 @@ impl<S: Sys> Member<S> {
             member,
             place,
             at_its_end,
+            sent_to_many,
         } = child;
         let pid = member.pid;
         let done = self.family.known.with(at, |known, at| {
-            let look = |at: &mut At<'_, _>| match self.signals.has_any(at) {
-                true if !wrong!(GroupMissesTheNewChild) => Err(NotNow::Signal),
+            let look = |at: &mut At<'_, _>| match self.signals.sent_to_many(at) == sent_to_many {
+                false if !wrong!(GroupMissesTheNewChild) => Err(NotNow::Signal),
                 _ => Ok(()),
             };
             let forked = ready.commit(at, look)?;
