@@ -19,4 +19,6 @@ carrick_wire::mistakes! {
     StackNeverRuns => ["carrick-ladder a_stack_ends_at_a_hole" says "run?"];
     /// A stack that grows too long goes on in one of the program's own parts.
     NoHoleBelow => ["carrick-ladder a_stack_ends_at_a_hole" says "no hole below"];
+    /// A stack that grows too long goes on in the first thing that the program has mapped.
+    NoGuardBelow => ["carrick-ladder a_stack_ends_at_a_hole" says "how close a new mapping comes to the stack"];
 }

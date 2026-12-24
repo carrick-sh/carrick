@@ -23,6 +23,7 @@ pub const LANES: &[Lane] = &[
             "carrick_guest_linux::door",
             "carrick_guest_linux::linux",
             "carrick_guest_linux::load",
+            "carrick_guest_linux::memory",
             "carrick_kernel",
             "carrick_kvm",
             "carrick_ladder",

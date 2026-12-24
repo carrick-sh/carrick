@@ -19,6 +19,9 @@ pub struct Start {
 /// What a program may use of its stack, beside what it finds there. On Linux that's 8 MiB. It was less here because all
 /// of it had to be there from the start. Its pages come with the first touch now, so it can grow (#4669).
 const ROOM: usize = 32 * PAGE;
+/// Nobody gets a place so close below the stack, unless they name it: a program that needs more finds a hole there. Linux
+/// keeps as many pages free.
+const GUARD: Pages = Pages(256);
 /// So much crosses the kernel's own stack at once. That is small, and a [`Transfer`] takes only bytes that
 /// nobody else looks at.
 const PIECE: usize = 512;
@@ -118,6 +121,9 @@ where
     }
     let range = range.ok_or(StartError::NoMemory)?;
     map(space, at, me, range, Promise::Wanted)?;
+    if !wrong!(NoGuardBelow) {
+        keep_free(space, at, me, range.start)?
+    }
     let sp = range.end().checked_sub(len as u64);
     let sp = sp.ok_or(StartError::NoMemory)?;
     #[expect(
@@ -153,6 +159,24 @@ fn map<S: Sys>(
         rights: Some(WRITE),
         promise,
         what: Mapped::Private(None),
+    };
+    space.map(at, me, new).map(drop).map_err(no_map)
+}
+/// [`GUARD`], below `end`.
+fn keep_free<S: Sys>(
+    space: &Space<S>,
+    at: &mut At<'_, Top>,
+    me: &Current<'_, S>,
+    end: UserVa,
+) -> Result<(), StartError> {
+    let start = end.get().checked_sub((GUARD.0 * PAGE) as u64);
+    let start = start.and_then(UserVa::new).ok_or(StartError::NoMemory)?;
+    let new = NewMapping {
+        at: Where::Over(start),
+        pages: GUARD,
+        rights: None,
+        promise: Promise::Waived,
+        what: Mapped::Reserved,
     };
     space.map(at, me, new).map(drop).map_err(no_map)
 }
@@ -192,10 +216,9 @@ fn behind(program: &Program<'_>) -> UserVa {
     let ends = program.parts().map(|part| part.pages.end());
     ends.max().and_then(UserVa::new).unwrap_or(UserVa::LOWEST)
 }
-/// The highest place for so many pages where the program has nothing, nor in the page below. There a program
-/// that needs more finds a hole, and not one of its own parts.
+/// The highest place for so many pages where the program has nothing, nor in the [`GUARD`] below.
 fn hole(program: &Program<'_>, pages: Pages) -> Option<VaRange> {
-    let apart = if wrong!(NoHoleBelow) { 0 } else { 1 };
+    let apart = if wrong!(NoHoleBelow) { 0 } else { GUARD.0 };
     let all = Pages(pages.0.checked_add(apart)?);
     let len = all.0.checked_mul(PAGE)? as u64;
     let free = |end: u64| {

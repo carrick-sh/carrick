@@ -5,5 +5,6 @@ mod door;
 mod files;
 mod linux;
 mod load;
+mod memory;
 mod write;
-carrick_wire::mistakes_of!(args, descriptors, door, files, linux, load, write);
+carrick_wire::mistakes_of!(args, descriptors, door, files, linux, load, memory, write);

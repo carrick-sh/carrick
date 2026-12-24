@@ -3,7 +3,7 @@
 use crate::{
     cx::Cx,
     memory_tests::{free_frames, out},
-    space_tests::{Active, Space, get, put},
+    space_tests::{Active, Space, get, map, put, unmap},
 };
 use carrick_arch::{Access, Arch, PAGE, Pages, Rights, Trap, UserFault, UserRegs, UserVa, VaRange};
 use carrick_elf::*;
@@ -164,7 +164,20 @@ fn check_stack(cx: &mut Cx, space: &Space, stack: &FirstStack<'_>, sp: UserVa, r
         Err(0),
         "no hole below"
     );
+    let new = map(cx, space, None, 1, rights).expect("there is room");
+    let close = lowest - GUARD * PAGE as u64..lowest;
+    let new = VaRange {
+        start: new,
+        pages: Pages(1),
+    };
+    assert!(
+        !close.contains(&new.start.get()),
+        "how close a new mapping comes to the stack"
+    );
+    unmap(cx, space, new).expect("it's a whole mapping");
 }
+/// So many pages stay free below a stack, as on Linux.
+const GUARD: u64 = 256;
 /// The first page of a stack that has 128 KiB below `sp`.
 fn lowest(len: usize, sp: UserVa) -> u64 {
     let end = sp.get() + len as u64;
@@ -314,8 +327,9 @@ const PUSHES: &[u8] = b"\xe0\x0f\x1f\xf8\xff\xff\xff\x17"; // str x0, [sp, -16]!
 /// The stack never meets a part, wherever the program has them, and one that grows too long stops the program.
 /// It's as high as it can be. The code itself may be in the last page.
 fn a_stack_ends_at_a_hole(cx: &mut Cx) {
-    // What is below `sp` and what is there, and the hole.
-    const NEEDS: u64 = 32 + 1 + 1;
+    // What is below `sp` and what is there.
+    const PAGES: u64 = 32 + 1;
+    const NEEDS: u64 = PAGES + GUARD;
     let page = |n: u64| UserVa::END - n * PAGE as u64;
     for _ in 0..cx.rounds() {
         // From the top down, with gaps that are just too small or just large enough.
@@ -366,7 +380,7 @@ fn a_stack_ends_at_a_hole(cx: &mut Cx) {
         assert_eq!(access, Access::Write);
         // It may also be too high, and that isn't an overflow of ours.
         let used = expected.wrapping_sub(va.get());
-        let all = (NEEDS - 1) * PAGE as u64;
+        let all = PAGES * PAGE as u64;
         assert!(
             (all + 1..=all + 16).contains(&used),
             "no hole below, or the stack isn't where it should be: from {expected:#x} down to {:#x}",
