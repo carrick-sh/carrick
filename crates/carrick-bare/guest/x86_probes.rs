@@ -562,6 +562,29 @@ mod imp {
         }
     }
 
+    /// A thread's stack isn't global, so a CPU forgets it whenever it loads a table. `a_stack_takes_anothers_place` sees a CPU
+    /// that doesn't forget, but only where nothing else makes it forget: a host may do that too. This reads the entries, so it
+    /// is exact on every machine.
+    pub fn stacks_arent_global(cx: &mut Cx) {
+        /// Of a page's entry (Intel SDM Vol. 3, "Global Pages").
+        const GLOBAL: u64 = 1 << 8;
+        let is_global = |at: usize| kernel_entry(at).load(Acquire) & GLOBAL != 0;
+        // The stack that this runs on is the CPU's own, and never goes.
+        let here = 0u8;
+        assert!(is_global((&raw const here).addr()), "it isn't this bit");
+        for round in 0..cx.rounds() {
+            let lowest = new_stack(round as usize).lowest().addr().get();
+            for page in 0..KernelStack::PAGES {
+                assert!(
+                    !is_global(lowest + page * PAGE),
+                    "page {page} of a thread's stack is global"
+                );
+            }
+            cx.record_done(round + 1);
+        }
+        cx.shared.out[0].store(u64::from(cx.rounds()), Relaxed);
+    }
+
     static REACH_READY: AtomicU32 = AtomicU32::new(0);
     static REACH_HEARD: AtomicU32 = AtomicU32::new(0);
     static REACH_NUMBER: AtomicU64 = AtomicU64::new(0);
@@ -647,6 +670,12 @@ pub fn flush_waits_out_masked_section(cx: &mut Cx) {
 pub fn flush_reaches_every_cpu(cx: &mut Cx) {
     #[cfg(target_arch = "x86_64")]
     imp::flush_reaches_every_cpu(cx);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = cx;
+}
+pub fn stacks_arent_global(cx: &mut Cx) {
+    #[cfg(target_arch = "x86_64")]
+    imp::stacks_arent_global(cx);
     #[cfg(not(target_arch = "x86_64"))]
     let _ = cx;
 }

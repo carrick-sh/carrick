@@ -158,6 +158,52 @@ carrick_wire::mistakes! {
     /// The image or the container has changed, and the old records of the early programs still count.
     AnotherRunnerIsTheSame => ["carrick-ladder early::a_record_of_another_runner_is_refused"
         says "nobody asks Linux again"];
+    /// A program does fewer rounds on carrick than in Docker, writes as many bytes and ends well. Its time counts, and carrick looks
+    /// faster than it is.
+    TheLengthIsEnough => ["carrick-ladder times::tests::fewer_rounds_with_as_many_bytes_arent_the_same"
+        says "assertion `left == right` failed"];
+    /// The turns differ so much that they settle nothing, and the medians decide all the same.
+    AnUnevenRunCounts => ["carrick-ladder times::tests::an_uneven_run_is_no_measure"
+        says "assertion `left == right` failed"];
+    /// Docker's times are taken for carrick's, so a slow carrick is good.
+    TheSidesAreSwapped => ["carrick-ladder times::tests::each_side_is_who_it_is"
+        says "carrick is slower"];
+    /// One program is good, and nobody hears of the one before it that was too slow.
+    OneGoodOneIsEnough => ["carrick-ladder times::tests::the_worst_answer_is_the_tools"
+        says "one is too slow"];
+    /// Two copies of the tool run side by side, and each slows the other down.
+    TwoMayTimeAtOnce => ["carrick-ladder times::tests::only_one_times_at_once"
+        says "two of them time at once"];
+    /// The tree isn't the one that the result names, and the result doesn't say so.
+    NobodySaysWhatChanged => ["carrick-ladder times::tests::a_result_names_its_commit"
+        says "WITH CHANGES"];
+    /// Docker is tied to two CPUs, and carrick runs on whichever is free.
+    CarrickRunsAnywhere => ["carrick-ladder cpus::tests::a_tied_thread_ties_those_that_it_starts"
+        says "nobody is tied"] only_on "x86_64";
+    /// Something runs beside all turns and slows Docker more than carrick, so carrick is good.
+    NobodyMissesWhatWasTaken => ["carrick-ladder times::tests::a_steady_load_makes_nobody_good"
+        says "Docker lost time"];
+    /// Whatever the two CPUs did was for the program that is timed, so nobody ever took anything from it.
+    NobodyElseWasBusy => ["carrick-ladder cpus::tests::whatever_isnt_ours_was_taken"
+        says "others were busy too"];
+    /// The host of a virtual machine has the CPUs, nobody in there sees who, and nobody says so.
+    StolenTimeIsNobodys => ["carrick-ladder times::tests::a_steady_load_makes_nobody_good"
+        says "it was stolen"];
+    /// The host refuses to run a CPU, its thread goes to the other one for a moment, and the tool stops for a wrong reason.
+    ANarrowOneIsntTied => ["carrick-ladder cpus::tests::a_thread_that_leaves_a_cpu_is_still_tied"
+        says "it is on one of the two"];
+    /// Docker gets two CPUs that are the two halves of one core, and is slower there.
+    TwoOnOneCoreWillDo => ["carrick-ladder cpus::tests::two_cores_with_one_cache"
+        says "assertion `left == right` failed"];
+    /// Docker gets two CPUs without a common cache although there are others, and is slower there.
+    AnyTwoCoresWillDo => ["carrick-ladder cpus::tests::two_cores_with_one_cache"
+        says "assertion `left == right` failed"];
+    /// Nobody names a program, one of the slice isn't timed yet, and the slice could close.
+    NobodyMissesAProgram => ["carrick-ladder times::tests::only_all_of_them_close_a_slice"
+        says "assertion `left == right` failed"];
+    /// Carrick has all that a program asks for, and nobody hears that it should be timed now.
+    AFinishedOneIsntTimed => ["carrick-ladder whatever_isnt_timed_yet_lacks_something"
+        says "hello lacks nothing"];
     /// Linux says something else than the record that is here, and the new one takes its place without a word.
     AChangedAnswerIsTaken => ["carrick-ladder take::tests::an_answer_that_changed_is_no_new_record"
         says "nobody saw that the answer changed"];
