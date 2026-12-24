@@ -1274,6 +1274,7 @@ impl<S: Sys> Space<S> {
             Does::Fill(Some(_)) => wrong!(CopiedCodeNotPublished),
             Does::Fill(None) => wrong!(ZerosNotPublished),
         };
+        let is_an_images = matches!(does, Does::Show(PageRef::Image(_)));
         let new = match does {
             Does::Keep => None,
             Does::Show(its) => Some(its),
@@ -1298,7 +1299,62 @@ impl<S: Sys> Space<S> {
             S::A::publish_code(new.frame())
         }
         self.replace(at, &mut layout.front, page, new, Some(rights), has);
+        if is_an_images {
+            self.bring_neighbours(at, layout, page, rights)
+        }
         Ok(layout.front.frame(page))
+    }
+    /// Somebody reads a page of an image for the first time. The pages around it come too, as far as they are the same mapping's
+    /// and the file's, and their places are empty.
+    ///
+    /// It takes no memory: they have their block and their page table together with that page. And nobody flushes, because no CPU
+    /// remembers that there was nothing. Whoever writes brings only that one page: the first write to a page that is there
+    /// already is a flush.
+    fn bring_neighbours(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        layout: &mut Layout<S>,
+        page: UserVa,
+        rights: Rights,
+    ) {
+        let many = S::pages_at_once();
+        check(
+            many.0.is_power_of_two() && many.0 <= SLOTS,
+            "neighbours have one page table",
+        );
+        let Some((start, mapping)) = layout.mappings.up_to(&page) else {
+            return;
+        };
+        let around = page.get() & !(many.bytes() - 1);
+        let end = around + many.bytes();
+        let end = if wrong!(NeighboursGoTooFar) {
+            end
+        } else {
+            end.min(end_of(*start, mapping.pages))
+        };
+        let first = UserVa::new(around).map_or(*start, |around| around.max(*start));
+        for va in each_page(VaRange::up_to(first, end)) {
+            let is_free = matches!(layout.front.find(va), Found::Nothing);
+            if va == page || !is_free && !wrong!(NeighboursCoverAnOwnPage) {
+                continue;
+            }
+            let before = Pages(index((va.get() - start.get()) / PAGE as u64));
+            let its = match mapping.what.below(before) {
+                Below::Image(its) => its,
+                Below::Damaged(its) if wrong!(ANeighbourIsShownWhole) => its.from,
+                Below::Damaged(_) | Below::Nothing | Below::Zeros | Below::Everybodys(_) => {
+                    continue;
+                }
+            };
+            if rights.execute && !wrong!(ANeighboursCodeNotPublished) {
+                S::A::publish_code(its)
+            }
+            *layout.front.slot_mut(va) = PageSlot::new(PageRef::Image(its));
+            self.tables.with(at, |tables, _| {
+                tables.fill(va, layout.front.slot(va), rights, None);
+                tables.publish()
+            })
+        }
     }
     /// Gives the page a new entry with these rights. If there is a `new` one, that takes its place.
     ///

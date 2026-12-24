@@ -370,6 +370,14 @@ carrick_wire::mistakes! {
     AnObjectKeepsItsPages => ["carrick-ladder rows::the_last_one_frees_it" says "shared memory stayed behind"];
     /// Two pieces of shared memory side by side become one mapping, and the second one shows the first one's object.
     AllNewMemoryIsOne => ["carrick-ladder rows::what_is_left_shows_the_same_pages" says "two objects side by side"];
+    /// Behind a mapping there are more pages of its file, because a page near its end was read.
+    NeighboursGoTooFar => ["carrick-ladder objects::neighbours_stop_at_the_mapping" says "what came with page 5"];
+    /// A program reads a page of a file, and the one beside it, which it has written to, is the file's again.
+    NeighboursCoverAnOwnPage => ["carrick-ladder objects::neighbours_stop_at_a_page_of_its_own" says "a page of its own"];
+    /// A page comes with its neighbour, and nobody looks whether all of it is the file's.
+    ANeighbourIsShownWhole => ["carrick-ladder objects::neighbours_stop_at_the_end_of_the_file" says "what came with page 0"];
+    /// A program runs a page that came with its neighbour, and the CPUs have never heard that it's code.
+    ANeighboursCodeNotPublished => ["carrick-ladder objects::an_images_code_runs" says "it runs other code"];
     /// Somebody who may only read a shared file gets the right to write to it.
     ProtectGivesMore => ["carrick-ladder objects::protect_cant_give_more" says "later"];
     /// A copy that was stopped goes on, and writes to its beginning once more.

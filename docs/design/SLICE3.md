@@ -602,7 +602,7 @@ This differs from the fifth trace in `DESIGN.md`, section 5, where a lookup retu
 - **SIGBUS.** `Trouble` gets a second case, `PastTheEnd`. `rosharedbus` wants the signal. When the kernel itself copies there, it's EFAULT as before (mmap(2), and read(2) for the call). So `AccessError` stays as it is, and what a touch can end with is a type of its own, `TouchError`.
 - **The rest of a file's last page.** The packed file promises zeros there. If a damaged one has something else, the page isn't shown: the program gets a copy with the file's own bytes, and zeros behind them.
 
-**Neighbours.** `resolve` may enter pages around the one that was touched, if they belong to the same mapping, come from an image, and their places are empty. It needs no more memory for that, if it stays within one page table: the table, and the block of places, are there for the first page anyway. Nobody flushes, because an absent entry isn't kept. **How many is decided by a count** (section 4, item 1). It is one constant, and 1 means none.
+**Neighbours.** `resolve` may enter pages around the one that was touched, if they belong to the same mapping, come from an image, and their places are empty. It needs no more memory for that, if it stays within one page table: the table, and the block of places, are there for the first page anyway. Nobody flushes, because an absent entry isn't kept. **How many is decided by a count** (section 4, item 1). It is one number in one place, `Sys::pages_at_once`, and 1 means none. *Only a read brings them.* The first write to a page that is there already costs a flush, and to one that isn't it costs none. So a program that writes to its data gets only the page that it writes to. *A damaged last page doesn't come along* either: it's copied when somebody touches it.
 
 **Code on arm64.** `publish_code` has to run before a page is first mapped executable (`crates/carrick-arch/src/lib.rs:90`). For an image's page, that is before its first use by any program of the machine. The page never changes afterwards, so once is enough. *The first cut does it each time that an entry with `execute` is made,* like today. Section 4, item 2 decides whether a bit for each page of the image is worth it.
 
@@ -621,11 +621,11 @@ This differs from the fifth trace in `DESIGN.md`, section 5, where a lookup retu
 
 `MAP_DENYWRITE` is ignored, as mmap(2) says. The loader of glibc sets it *(traced)*. `/dev/null` with ENODEV is what I saw, but not every device is like that.
 
-*Tests,* on the fake CPU: `a_page_that_is_only_read_takes_no_frame`; `a_write_copies_and_the_image_stays`, which compares the whole image afterwards; `a_child_shares_what_it_should`; `both_find_the_same_new_page` (two CPUs, one object); `a_fork_leaves_shared_memory_open`; `the_last_one_frees_it`; `the_rest_of_the_last_page_is_zero`; `behind_the_end_is_sigbus`; `protect_cant_give_more`; `nobody_shares_an_image_to_write`; `neighbours_stop_at_the_mapping`, `…_at_the_end_of_the_file`, `…_at_a_page_of_its_own`. On KVM and a Mac: `different_code_at_one_address`, 100,000 times (section 5, row 2). And `a_cut_shows_the_same_bytes`, `strangers_stay_apart`. *Planted:* `ACutBeginsAnew`, `StrangersAreJoined`, `AnImagePageIsWritable`, `AnImagePageIsCounted`, `ASharedPageIsCopied`, `AForkTakesWriteAway`, `NeighboursGoTooFar`, `NeighboursCoverAnOwnPage`, `ImageCodeNotPublished`, `PastTheEndIsZeros`.
+*Tests,* on the fake CPU: `a_page_that_is_only_read_takes_no_frame`; `a_write_copies_and_the_image_stays`, which compares the whole image afterwards; `a_child_shares_what_it_should`; `both_find_the_same_new_page` (two CPUs, one object); `a_fork_leaves_shared_memory_open`; `the_last_one_frees_it`; `the_rest_of_the_last_page_is_zero`; `behind_the_end_is_sigbus`; `protect_cant_give_more`; `nobody_shares_an_image_to_write`; `a_page_brings_its_neighbours`; `neighbours_stop_at_the_mapping`, `…_at_the_end_of_the_file`, `…_at_a_page_of_its_own`. On KVM and a Mac: `different_code_at_one_address`, 100,000 times (section 5, row 2). And `a_cut_shows_the_same_bytes`, `strangers_stay_apart`, `two_images_stay_apart`, `limits_stay_apart`. *Planted:* `ACutBeginsAnew`, `StrangersAreJoined`, `TwoImagesAreOne`, `LimitsArentCompared`, `AnImagePageIsWritable`, `AnImagePageIsCounted`, `ASharedPageIsCopied`, `AForkTakesWriteAway`, `NeighboursGoTooFar`, `NeighboursCoverAnOwnPage`, `ImageCodeNotPublished`, `PastTheEndIsZeros`.
 
 *Leaves out:* shared mappings of a file that somebody writes (slice 6); System V shared memory; the list of who maps an object, which `DESIGN.md` 6.1 wants, because only a file that gets shorter needs it.
 
-*Done when* `mapfile`, `rosharedbus`, `mapfixed`, `mapfixedfork`, `mmaptrimprotect`, `mmapv8align` and `hugepage` pass.
+*Done when* `mapfile`, `rosharedbus`, `mapfixed` and `mapfixedfork` pass. `mmaptrimprotect`, `mmapv8align` and `hugepage` were on this list too, but each of them calls `madvise`, so they belong to 3.9.
 
 ---
 
@@ -935,7 +935,7 @@ pub enum Leaves { Nothing, Zeros }
 
 *Leaves out:* `msync` (slice 6), `mlock`, `mincore`, huge pages.
 
-*Done when* `moves`, `advice`, `mremapgrow`, `rlimitasdata` and `recursionguard` pass.
+*Done when* `moves`, `advice`, `mremapgrow`, `rlimitasdata` and `recursionguard` pass, and the three that 3.4 leaves here because they call `madvise`: `mmaptrimprotect`, `mmapv8align` and `hugepage`.
 
 ---
 

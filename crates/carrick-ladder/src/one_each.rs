@@ -3,7 +3,7 @@
 //! fake one in a hosted test, where it is called [`Fake`](crate::fake_cpu::Fake).
 #[cfg(not(target_os = "none"))]
 pub use crate::fake_cpu::FakeCpu as Cpu;
-use carrick_arch::{Arch, CpuId, Gpa};
+use carrick_arch::{Arch, CpuId, Gpa, Pages};
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 pub use carrick_cpu_arm64::Arm64 as Cpu;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
@@ -20,7 +20,7 @@ use core::{
     mem::MaybeUninit,
     ops::Range,
     sync::atomic::{
-        AtomicBool, AtomicPtr, AtomicU32, AtomicU64,
+        AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize,
         Ordering::{Acquire, Relaxed, Release, SeqCst},
     },
 };
@@ -204,8 +204,19 @@ pub(crate) fn errands(at: &mut At<'_, Drain>) {
     unsafe { (*ALL.drain.get())(at) }
 }
 
+/// See [`OneEach::brings`].
+static AT_ONCE: AtomicUsize = AtomicUsize::new(1);
+impl OneEach {
+    /// From now on, one fault may bring so many pages of an image.
+    pub fn brings(pages: Pages) {
+        AT_ONCE.store(pages.0, Relaxed)
+    }
+}
 impl Sys for OneEach {
     type A = Cpu;
+    fn pages_at_once() -> Pages {
+        Pages(AT_ONCE.load(Relaxed))
+    }
     fn memory() -> &'static Memory<OneEach> {
         // SAFETY: `enter` returned, so it's there for ever.
         unsafe { (*ALL.memory.get()).assume_init_ref() }
