@@ -302,6 +302,11 @@ impl SoftCpu {
             };
         }
         let (word, kind) = (what.word(), what.instruction());
+        if kind == Instruction::Unallocated {
+            return format!(
+                "the kernel runs {word:#010x} at {at:#x}, which the soft CPU doesn't know"
+            );
+        }
         format!("the soft CPU can't run {word:#010x} at {at:#x}: {kind:?}")
     }
 }

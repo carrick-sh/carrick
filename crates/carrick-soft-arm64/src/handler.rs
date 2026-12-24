@@ -805,6 +805,12 @@ pub fn execute(
             next(cpu);
             Outcome::Event(Event::Hint(h))
         }
+        // The kernel needs an instruction that we don't have. Only `UDF` is there to be undefined.
+        Instruction::Unallocated
+            if cpu.pstate.el == ExceptionLevel::El1 && i.word() > u32::from(u16::MAX) =>
+        {
+            Outcome::Event(Event::Unsupported)
+        }
         Instruction::Unallocated => undefined(cpu),
         Instruction::Branch(Branch::Register { op, rn }) => {
             let target = operand(cpu, rn);

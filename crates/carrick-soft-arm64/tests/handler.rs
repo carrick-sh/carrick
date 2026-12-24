@@ -173,6 +173,21 @@ fn mrs_reads_into_rt_and_advances() {
     assert_eq!((r.get(3), r.pc()), (0x30d0_0800, PC + 4));
 }
 
+/// A kernel that needs more than we have stops there, by name. An exception would say that the kernel is wrong. A program
+/// gets one, because the ID registers don't promise it any of these.
+#[test]
+fn a_kernel_stops_at_an_instruction_that_we_dont_have() {
+    // caspal x0, x1, x2, x3, [x4]; dc cisw, x0; and what no CPU has.
+    for word in [0x4860_fc82, 0xd508_7e40, 0xffff_ffff] {
+        let mut r = Rig::el1();
+        assert_eq!(r.run(word), Outcome::Event(Event::Unsupported), "{word:#x}");
+        assert_eq!(r.pc(), PC);
+        assert_eq!(Rig::el0().run(word), Outcome::Fault, "{word:#x}");
+    }
+    // `udf #0` is there to be undefined.
+    assert_eq!(Rig::el1().run(0), Outcome::Fault);
+}
+
 #[test]
 fn production_sysreg_roundtrips_obey_register_widths() {
     // MSR encodings for the read/write registers in the typed ELF and vector

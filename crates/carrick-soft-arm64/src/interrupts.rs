@@ -336,3 +336,112 @@ fn route(offset: u64) -> Option<usize> {
     let interrupt = usize::try_from(place / 8).ok()?;
     (place.is_multiple_of(8) && (PRIVATE..INTERRUPTS).contains(&interrupt)).then_some(interrupt)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every interrupt of the host is on, and goes to CPU 0.
+    fn on(cpus: u32) -> Interrupts {
+        let all = Interrupts::new(cpus);
+        write(&all, DISTRIBUTOR, ROUTING | GROUP_1);
+        for word in [2, 3] {
+            for register in [0x80, 0x100] {
+                write(&all, DISTRIBUTOR + register + 4 * word, u32::MAX.into());
+            }
+        }
+        all
+    }
+    fn write(all: &Interrupts, at: u64, value: u64) {
+        assert_eq!(all.write(at, 4, value), Some(()), "{at:#x}");
+    }
+    /// What has come for the CPU since the last time.
+    fn come(all: &Interrupts, cpu: u32) -> Vec<u32> {
+        let mut gic = GicCpuInterface::default();
+        all.collect(CpuId(cpu), &mut 0, &mut gic);
+        let come = (0..INTERRUPTS as u32).filter(|&n| gic.is_latched(n));
+        come.collect()
+    }
+
+    #[test]
+    fn the_hosts_interrupt_goes_where_the_guest_sends_it() {
+        let all = on(20);
+        all.from_the_host(CpuId(17));
+        assert_eq!((come(&all, 0), come(&all, 17)), (vec![81], vec![]));
+        let route = DISTRIBUTOR + 0x6000 + 8 * 81;
+        assert_eq!(all.write(route, 8, 1 << 8 | 1), Some(()));
+        all.from_the_host(CpuId(17));
+        assert!(all.door(CpuId(17)).control.requested());
+        assert_eq!((come(&all, 0), come(&all, 17)), (vec![], vec![81]));
+        assert_eq!(come(&all, 17), [], "it came once");
+        // To nobody.
+        assert_eq!(all.write(route, 8, 5 << 8), Some(()));
+        all.from_the_host(CpuId(17));
+        assert!((0..20).all(|cpu| come(&all, cpu).is_empty()));
+    }
+    #[test]
+    fn nothing_comes_that_isnt_on() {
+        let all = Interrupts::new(1);
+        for (at, value) in [
+            (DISTRIBUTOR, ROUTING | GROUP_1),
+            (DISTRIBUTOR + 0x88, 1),
+            (DISTRIBUTOR + 0x108, 1),
+        ] {
+            all.from_the_host(CpuId(0));
+            assert_eq!(come(&all, 0), []);
+            write(&all, at, value);
+        }
+        all.from_the_host(CpuId(0));
+        assert_eq!(come(&all, 0), [HOST_INTERRUPT]);
+    }
+    /// Interrupt 9 to CPUs 16 and 17, which share the second level. One of them sends it.
+    #[test]
+    fn a_cpu_reaches_the_others_but_not_itself() {
+        let all = on(20);
+        all.from_a_cpu(CpuId(16), 9 << 24 | 1 << 16 | 0b11);
+        let who: Vec<u32> = (0..20).filter(|&cpu| come(&all, cpu) == [9]).collect();
+        assert_eq!(who, [17]);
+    }
+    #[test]
+    fn each_cpu_has_its_own_private_registers() {
+        let all = Interrupts::new(2);
+        let frame = |cpu: u64| REDISTRIBUTORS + cpu * STRIDE;
+        let priority = PRIVATE_FRAME + 0x400;
+        write(&all, frame(1) + priority, 0x4433_2211);
+        write(&all, frame(1) + 0x14, 0);
+        let read = |cpu, offset| all.read(frame(cpu) + offset, 4);
+        assert_eq!(
+            (read(0, priority), read(1, priority)),
+            (Some(0), Some(0x4433_2211))
+        );
+        assert_eq!(
+            (read(0, 0x14), read(1, 0x14)),
+            (Some(ASKS_FOR_SLEEP | SLEEPS), Some(0))
+        );
+        // Bit 4 of `GICR_TYPER` ends the guest's search.
+        let last = [0, 1].map(|cpu| all.read(frame(cpu) + 8, 8).unwrap() >> 4 & 1);
+        assert_eq!(last, [0, 1]);
+    }
+    /// The machine stops there, and says where.
+    #[test]
+    fn an_unknown_register_is_refused() {
+        let all = Interrupts::new(1);
+        for (at, len) in [
+            // `GICD_ISPENDR`, half a register, one beside a register, the private part of the distributor, and past all.
+            (DISTRIBUTOR + 0x200, 4),
+            (DISTRIBUTOR + 0x88, 2),
+            (DISTRIBUTOR + 0x8a, 4),
+            (DISTRIBUTOR + 0x80, 4),
+            (DISTRIBUTOR + 0x6000, 8),
+            (REDISTRIBUTORS + PRIVATE_FRAME + 0x84, 4),
+            (REDISTRIBUTORS + STRIDE, 4),
+            (DISTRIBUTOR - 4, 4),
+        ] {
+            assert_eq!(all.read(at, len), None, "{at:#x}");
+            assert_eq!(all.write(at, len, 0), None, "{at:#x}");
+        }
+        // No other way to route, and no other group.
+        assert_eq!(all.write(DISTRIBUTOR, 4, GROUP_1), None);
+        assert_eq!(all.write(DISTRIBUTOR, 4, ROUTING | 1), None);
+    }
+}

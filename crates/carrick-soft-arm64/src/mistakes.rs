@@ -7,7 +7,7 @@ carrick_wire::mistakes! {
     /// The host writes new code, and the CPU runs the old one.
     HostWritesTellNobody => ["carrick-soft-arm64 hvf::a_freshly_loaded_kernel_runs" says "an old kernel ran"] only_on "aarch64-linux";
     /// An interrupt reaches its CPU, and doesn't wake it.
-    WakeWakesNobody => ["carrick-soft-arm64 hvf::an_interrupt_wakes_a_sleeping_cpu" says "waited"] only_on "aarch64-linux";
+    WakeWakesNobody => ["carrick-soft-arm64 hvf::an_interrupt_wakes_a_sleeping_cpu" says "an interrupt was lost"] only_on "aarch64-linux";
     /// If another CPU's `IC` comes while this one stores beside its own code, it takes that for its own.
     OthersCodeCountsAsOwn => ["carrick-soft-arm64 rewrite_beside_store" says "it called code that was gone"] only_on "aarch64-linux";
     /// An atomic instruction looks for its page among those that may be read.
