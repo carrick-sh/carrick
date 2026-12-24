@@ -23,8 +23,14 @@ use std::{
 const THROUGH: u32 = 0xd400_0042;
 /// The signal that stands for a kick.
 const KICK: libc::c_int = libc::SIGUSR1;
-/// How the guest can end: `HVC`, a page that isn't there, and a kick.
-const SIGNALS: [libc::c_int; 4] = [libc::SIGILL, libc::SIGSEGV, libc::SIGBUS, KICK];
+/// How the guest can end: `HVC`, a fault, and a kick.
+const SIGNALS: [libc::c_int; 5] = [
+    libc::SIGILL,
+    libc::SIGSEGV,
+    libc::SIGBUS,
+    libc::SIGTRAP,
+    KICK,
+];
 
 /// Where the guest is while it runs, from its first byte to the one after its last. A signal elsewhere is none of ours.
 static GUEST: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -40,8 +46,8 @@ struct End {
     wrong: u64,
 }
 
-// Loads x0 to x15 and x19 to x28 from the first argument, and goes to the address in its place 17. The guest has no stack,
-// so ours stays where it is. The handler sends the thread to `native_back`, with the signal in x0 and the guest's PC in x1.
+// Loads x0 to x15 and x19 to x28 from the first argument, and goes to the address in its place 17. Our stack stays in
+// x29, which no guest touches. The handler sends the thread to `native_back`, with the signal in x0 and the guest's PC in x1.
 std::arch::global_asm!(
     "
         .text
@@ -70,10 +76,12 @@ native_enter:
         ldp     x25, x26, [x16, #200]
         ldp     x27, x28, [x16, #216]
         mov     x16, #0
+        mov     x29, sp
         isb
         br      x17
         .globl  native_back
 native_back:
+        mov     sp, x29
         ldr     x9, [sp, #96]
         stp     x0, x1, [x9]
         stp     x19, x20, [x9, #16]
@@ -126,8 +134,8 @@ fn listen() {
 }
 
 impl Machine {
-    /// Like `run`, with threads for the CPUs.
-    pub fn run_natively(&self, cpus: &[u64], rounds: u64) -> Result<Vec<Said>, String> {
+    /// The host's CPU may run what is in `ram` now, and whoever faults there comes back.
+    fn let_it_run(&self) {
         listen();
         let (host, len) = self.ram.mapping();
         let len = usize::try_from(len).unwrap();
@@ -142,7 +150,22 @@ impl Machine {
         unsafe { __clear_cache(host.as_ptr(), host.as_ptr().add(len)) };
         GUEST[0].store(range.start as u64, SeqCst);
         GUEST[1].store(range.end as u64, SeqCst);
-
+    }
+    /// Runs one of the faulting programs. Which signal ended it, and where?
+    pub fn fault_natively(&self, entry: u64) -> (libc::c_int, u64) {
+        self.let_it_run();
+        let mut registers = [0; 31];
+        registers[..2].copy_from_slice(&self.stacks());
+        registers[17] = self.seen(entry);
+        let mut end = End::default();
+        // SAFETY: the guest is whole, may run, and comes back through the handler. Its stack is in `ram`, with room for
+        // the handler too.
+        unsafe { native_enter(&raw const registers, &raw mut end) };
+        (end.signal as libc::c_int, end.pc - GUEST[0].load(SeqCst))
+    }
+    /// Like `run`, with threads for the CPUs.
+    pub fn run_natively(&self, cpus: &[u64], rounds: u64) -> Result<Vec<Said>, String> {
+        self.let_it_run();
         // Nobody can look how far a thread is, so each has as long for all its rounds as a soft CPU for one.
         let places: Vec<[AtomicU64; 2]> = cpus.iter().map(|_| Default::default()).collect();
         let threads: Vec<AtomicI32> = cpus.iter().map(|_| AtomicI32::new(0)).collect();

@@ -20,6 +20,7 @@
 mod machine;
 mod native;
 
+use carrick_soft_arm64::exception::Syndrome;
 use machine::{BASE, Machine, NODES, SH};
 use std::{
     hint,
@@ -375,6 +376,69 @@ fn a_page_that_may_only_be_read() {
     let said = Machine::new().run(&[at!(read_only)], 1000).unwrap();
     assert_eq!(said[0].met, 0, "an atomic wrote to it");
     assert_eq!(said[0].wrong, 0, "an exclusive wrote to it");
+}
+
+/// The signal that Linux gives a program for this exception (Arm ARM D13.2.37 for the numbers).
+fn signal_for(exception: Syndrome) -> libc::c_int {
+    let (class, status) = (exception.0 >> 26, exception.0 & 0x3f);
+    match class {
+        // An abort. 0x21 is an alignment fault, and the rest is about pages.
+        0x20 | 0x24 if status == 0x21 => libc::SIGBUS,
+        0x20 | 0x24 => libc::SIGSEGV,
+        // The PC, and the stack.
+        0x22 | 0x26 => libc::SIGBUS,
+        0x3c => libc::SIGTRAP,
+        // Undefined, or a system register that the program may not use.
+        0 | 0x18 => libc::SIGILL,
+        _ => panic!("no program should get {exception:?}"),
+    }
+}
+/// The same programs on the engine and on the host's own CPU: the same instruction faults, for the same reason.
+#[test]
+fn faults_are_those_of_a_real_cpu() {
+    let mut wrong = Vec::new();
+    macro_rules! compare {
+        ($($name:ident: $signal:ident)+) => {$({
+            let (exception, at) = Machine::new().fault(at!($name));
+            let host = Machine::native().fault_natively(at!($name));
+            let all = format!("{}: {exception:x?} at {at:#x}, and the host: {host:x?}", stringify!($name));
+            println!("{all}");
+            if (signal_for(exception), at) != host || host.0 != libc::$signal {
+                wrong.push(all);
+            }
+        })+};
+    }
+    let _one = one();
+    compare! {
+        stack_load: SIGBUS
+        stack_store: SIGBUS
+        stack_byte: SIGBUS
+        stack_pair: SIGBUS
+        stack_vector: SIGBUS
+        stack_vectors: SIGBUS
+        stack_acquire: SIGBUS
+        stack_exclusive: SIGBUS
+        stack_window: SIGBUS
+        odd_acquire: SIGBUS
+        odd_release: SIGBUS
+        odd_exclusive: SIGBUS
+        odd_jump: SIGBUS
+        nothing_there: SIGSEGV
+        breakpoint: SIGTRAP
+        undefined: SIGILL
+        privileged: SIGILL
+    }
+    // These get to their end, which is undefined.
+    compare! {
+        stack_prefetch: SIGILL
+        stack_address: SIGILL
+        even_stack: SIGILL
+        odd_load: SIGILL
+    }
+    assert!(
+        wrong.is_empty(),
+        "another fault than on the host's CPU: {wrong:#?}"
+    );
 }
 
 /// A kick that is there already when somebody enters the CPU.

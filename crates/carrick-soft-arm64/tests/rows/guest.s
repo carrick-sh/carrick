@@ -581,5 +581,78 @@ read_only:
 spin:
         add     x19, x19, #1
         b       spin
+
+// One program for each fault, at EL0. x0 is a multiple of 16, and x1 is 8 more. Nothing is at address 0. A program whose
+// instruction doesn't fault gets to its `hvc`, which is undefined at EL0.
+        .macro  faulting, name
+        .globl  \name
+\name:
+        .endm
+        .macro  on_odd_stack, name, instruction:vararg
+        faulting \name
+        mov     sp, x1
+        \instruction
+        through
+        .endm
+        on_odd_stack stack_load, ldr x9, [sp]
+        on_odd_stack stack_store, str xzr, [sp, #-16]!
+        on_odd_stack stack_byte, ldrb w9, [sp, #8]
+        on_odd_stack stack_pair, ldp x9, x10, [sp], #16
+        on_odd_stack stack_vector, ldr q0, [sp, #8]
+        on_odd_stack stack_vectors, ld1 {v0.16b}, [sp]
+        on_odd_stack stack_acquire, ldar x9, [sp]
+        on_odd_stack stack_exclusive, ldxr x9, [sp]
+        on_odd_stack stack_prefetch, prfm pldl1keep, [sp]
+        on_odd_stack stack_address, add x9, sp, #8
+// The engine copies this one whole.
+        faulting stack_window
+        mov     sp, x1
+1:      ldxr    x9, [sp]
+        stxr    w10, x9, [sp]
+        cbnz    w10, 1b
+        through
+        faulting even_stack
+        mov     sp, x0
+        str     xzr, [sp, #-16]!
+        ldp     x9, x10, [sp], #16
+        through
+        faulting odd_load
+        add     x9, x0, #12
+        ldr     x10, [x9]
+        through
+        faulting odd_acquire
+        add     x9, x0, #12
+        ldar    x10, [x9]
+        through
+        faulting odd_release
+        add     x9, x0, #12
+        stlr    x10, [x9]
+        through
+        faulting odd_exclusive
+        add     x9, x0, #12
+        ldxr    x10, [x9]
+        through
+        faulting odd_jump
+        adr     x9, 1f + 2
+        br      x9
+1:      through
+        faulting nothing_there
+        mov     x9, #0
+        ldr     x10, [x9]
+        through
+        faulting undefined
+        udf     #0
+        faulting breakpoint
+        brk     #0
+        faulting privileged
+        msr     daifset, #15
+
+// What catches them on the engine.
+        .balign 4096
+        .globl  fault_vectors
+fault_vectors:
+        .skip   0x400
+        hvc     #3
+        .balign 4096
         .globl  guest_end
 guest_end:
