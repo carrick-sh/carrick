@@ -168,3 +168,40 @@ fn programs_that_talk_through_pipes() {
         }
     })
 }
+/// A trial that never lands. These always fail, so that the answer is in the log: the least memory with which a program does what it
+/// does on Linux, and how long it takes with 512 MiB.
+fn trial(name: &'static str, cpus: u32) {
+    alone(move || {
+        let works = |mib: u64| {
+            std::panic::catch_unwind(|| as_on_linux_with(cpus, mib << 20, case(name))).is_ok()
+        };
+        let begun = std::time::Instant::now();
+        assert!(works(512), "TRIAL {name} on {cpus} CPUs fails with 512 MiB");
+        let took = begun.elapsed();
+        // It fails with the first, and works with the second.
+        let (mut few, mut enough) = (8, 512);
+        while enough - few > 2 {
+            let mib = ((few + enough) / 2) & !1;
+            if works(mib) { enough = mib } else { few = mib }
+        }
+        panic!(
+            "TRIAL {name} on {cpus} CPUs: {enough} MiB are enough, {few} aren't, {took:?} with 512"
+        )
+    })
+}
+#[test]
+fn trial_pingpong_1() {
+    trial("pingpong", 1)
+}
+#[test]
+fn trial_pingpong_2() {
+    trial("pingpong", 2)
+}
+#[test]
+fn trial_thousand_1() {
+    trial("thousand", 1)
+}
+#[test]
+fn trial_thousand_2() {
+    trial("thousand", 2)
+}
