@@ -1,0 +1,19 @@
+{
+  "program": "fresh",
+  "arch": "x86_64",
+  "program_sha256": "bf893b05dc02993dff6525aa313115804d4d3b6c09f0380f8963d29a3f0c3b28",
+  "brings": {
+    "fresh": "bf893b05dc02993dff6525aa313115804d4d3b6c09f0380f8963d29a3f0c3b28"
+  },
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2509,
+  "stdout_sha256": "2007f23fa8a90fd65e43a35885f080a90fee7fe1253f4f9e7555e5ec4afe013d",
+  "stdout": "arguments: 1\nargument [/fresh], 6 bytes\npath [/fresh], 6 bytes\nthey lie side by side in this order: yes\nbehind them are 8 zeros and a page's end: yes\nthe stack pointer is a multiple of 16: yes\nall general registers are 0: yes\neverything else is as at a start: yes\ndescriptor 2: 0\ndescriptor 5: -9\ndescriptor 6: -9\narguments: 4\nargument [strings], 7 bytes\nargument [], 0 bytes\nargument [two words], 9 bytes\nargument [strings], 7 bytes\nenvironment [A=1], 3 bytes\nenvironment [], 0 bytes\nenvironment [no equals sign], 14 bytes\nenvironment [A=1], 3 bytes\npath [/fresh], 6 bytes\nthey lie side by side in this order: yes\nbehind them are 8 zeros and a page's end: yes\nthe stack pointer is a multiple of 16: yes\nall general registers are 0: yes\neverything else is as at a start: yes\ndescriptor 2: 0\ndescriptor 5: -9\ndescriptor 6: 0\narguments: 1\nargument [], 0 bytes\npath [/fresh], 6 bytes\nthey lie side by side in this order: yes\nbehind them are 8 zeros and a page's end: yes\nthe stack pointer is a multiple of 16: yes\nall general registers are 0: yes\neverything else is as at a start: yes\ndescriptor 2: 0\ndescriptor 5: -9\ndescriptor 6: 0\narguments: 2\nargument [untouched], 9 bytes\nargument [], 0 bytes\npath [/fresh], 6 bytes\nthey lie side by side in this order: yes\nbehind them are 8 zeros and a page's end: yes\nthe stack pointer is a multiple of 16: yes\nall general registers are 0: yes\neverything else is as at a start: yes\ndescriptor 2: 0\ndescriptor 5: -9\ndescriptor 6: 0\narguments: 17\nargument [long], 4 bytes\nargument [aaaaaaaaaaaaaaaa], 131071 bytes\nargument [bbbbbbbbbbbbbbbb], 131071 bytes\nargument [cccccccccccccccc], 131071 bytes\nargument [dddddddddddddddd], 131071 bytes\nargument [eeeeeeeeeeeeeeee], 131071 bytes\nargument [ffffffffffffffff], 131071 bytes\nargument [gggggggggggggggg], 131071 bytes\nargument [hhhhhhhhhhhhhhhh], 131071 bytes\nargument [iiiiiiiiiiiiiiii], 131071 bytes\nargument [jjjjjjjjjjjjjjjj], 131071 bytes\nargument [kkkkkkkkkkkkkkkk], 131071 bytes\nargument [llllllllllllllll], 131071 bytes\nargument [mmmmmmmmmmmmmmmm], 131071 bytes\nargument [nnnnnnnnnnnnnnnn], 131071 bytes\nargument [oooooooooooooooo], 131071 bytes\nargument [zzzzzzzzzzzzzzzz], 130909 bytes\nenvironment [END=1], 5 bytes\npath [/fresh], 6 bytes\nthey lie side by side in this order: yes\nbehind them are 8 zeros and a page's end: yes\nthe stack pointer is a multiple of 16: yes\nall general registers are 0: yes\neverything else is as at a start: yes\ndescriptor 2: 0\ndescriptor 5: -9\ndescriptor 6: 0\neach long one is whole: yes\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

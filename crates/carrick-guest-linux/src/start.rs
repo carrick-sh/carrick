@@ -34,7 +34,10 @@ impl<S: Sys> OfProcess<S> {
         if wrong!(DescriptorsKeepTheFirstLimit) {
             return first_limit(Resource::OpenFiles);
         }
-        self.limits.with(at, |all, _| all.0.of(Resource::OpenFiles))
+        self.limit(at, Resource::OpenFiles)
+    }
+    pub(crate) fn limit(&self, at: &mut At<'_, Top>, of: Resource) -> Rlimit {
+        self.limits.with(at, |all, _| all.0.of(of))
     }
     /// For a child: getrlimit(2).
     pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Self {
@@ -106,6 +109,12 @@ impl<S: Sys> Default for OfThread<S> {
     }
 }
 impl<S: Sys> OfThread<S> {
+    /// For the next program. The list was in the memory of the old one, so it goes: get_robust_list(2).
+    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
+        if !wrong!(ARobustListStays) {
+            self.robust.with(at, |now, _| now.0 = Word::ZERO)
+        }
+    }
     /// For the first thread of a child. It has no robust list, whatever its parent has. No man page says so, but real Linux does.
     pub(crate) fn for_a_child(&self, at: &mut At<'_, Top>) -> Self {
         let mut robust = Robust(Word::ZERO);

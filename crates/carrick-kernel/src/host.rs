@@ -321,7 +321,9 @@ impl<S: Sys> HostPort<S> {
     /// One doorbell for everything started since the last.
     pub fn ring(&self) {
         if self.must_ring.take() || wrong!(RingsForNothing) {
-            count::<S>(Count::Doorbell);
+            if !wrong!(ABellIsntCounted) {
+                count::<S>(Count::Doorbell);
+            }
             S::A::doorbell()
         }
     }

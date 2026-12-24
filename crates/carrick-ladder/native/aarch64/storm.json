@@ -1,15 +1,18 @@
 {
   "program": "storm",
   "arch": "aarch64",
-  "program_sha256": "53f167145f7eaaac39ce2febed7b08df27a32fdd776c70b4604ab7eeacdfe55c",
+  "program_sha256": "494247e8f790461e70cd77a5ab45dc7fcf3d0e08b0cb0c6721c365fd9ace89dc",
+  "brings": {
+    "storm": "494247e8f790461e70cd77a5ab45dc7fcf3d0e08b0cb0c6721c365fd9ace89dc"
+  },
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 281,
-  "stdout_sha256": "144085b5129bb6a761cf79208f94edff4b3ec9027b704a2b21d8e24dc865a2d7",
-  "stdout": "lines of children: 1000\nlines of children that leave one: 500\nlines of the inherited: 500\nlines of those who wait: 500\nother lines: 0\nall their numbers together: 2498500\nended by themselves: 1500\nall their codes together: 74000\ninherited: 500\nkilled: 500\nthe last wait answers -10\n",
+  "stdout_bytes": 319,
+  "stdout_sha256": "ff02d4eb476fb59c7cf9450c57b18e1b05c0fd14acad810645d6fdf8a27365f1",
+  "stdout": "lines of children: 500\nlines of children that leave one: 500\nlines of those that are left over: 500\nlines of those that wait: 500\nlines of new programs: 500\nother lines: 0\nall their numbers together: 2498500\nended by themselves: 1500\nall their codes together: 74000\ninherited: 500\nkilled: 500\nthe last wait answers -10\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": ""

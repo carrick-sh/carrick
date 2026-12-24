@@ -7,7 +7,10 @@ use carrick_wire::{
     BootRecord, CrashRecord, Cursor, Gpa, KERNEL_NEEDS, KernelNote, PROTOCOL, PersonalityName,
     REACH, RegisterValue, Seed, SlotTable, Stumbling, TraceRing, Writer, bytes_of,
 };
-use std::num::NonZeroU64;
+use std::{
+    num::NonZeroU64,
+    sync::{Arc, Mutex},
+};
 
 const RAM: u64 = 4 << 30;
 /// Enough for the tables.
@@ -197,6 +200,47 @@ fn a_kernel_lands_where_it_says() {
 }
 
 /// A linker makes a segment of notes for each alignment, so ours needn't be in the first.
+/// A soft CPU has to hear of each byte, and once it is there. Otherwise it could go on with what was there before.
+#[test]
+fn the_loader_tells_of_all_that_it_writes() {
+    let ram = Arc::new(ram());
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let (told, there) = (heard.clone(), Arc::downgrade(&ram));
+    ram.listen(move |at, len| {
+        let bytes = read(&there.upgrade().unwrap(), at.0, len as usize);
+        told.lock().unwrap().push((at.0, bytes));
+    });
+    let (text, data) = (vec![0xc3; 3 * PAGE as usize + 5], vec![7; 10]);
+    let file = kernel(&[
+        (RAM, text.clone(), text.len() as u64),
+        (RAM + 0x5000, data.clone(), 0x1001),
+    ]);
+    let file = KernelFile::parse(&file, MACHINE).unwrap();
+    let Loaded { entry, record, .. } = file.load(&ram, &start(3, 64)).unwrap();
+    let heard = std::mem::take(&mut *heard.lock().unwrap());
+    let wanted = [
+        (RAM, text),
+        (RAM + 0x5000, data),
+        (entry.record, bytes_of(&record).to_vec()),
+        (record.seed, vec![5; 32]),
+    ];
+    let places = |all: &[(u64, Vec<u8>)]| -> Vec<_> {
+        all.iter().map(|(at, bytes)| (*at, bytes.len())).collect()
+    };
+    let (got, all) = (places(&heard), places(&wanted));
+    assert_eq!(got, all, "the loader doesn't tell what it writes");
+    assert!(heard == wanted, "it tells before the bytes are there");
+    // RAM was empty before. So whatever else is there now, it hasn't told.
+    let mut rest = read(&ram, RAM, LEN as usize);
+    for (at, bytes) in heard {
+        rest[(at - RAM) as usize..][..bytes.len()].fill(0);
+    }
+    assert!(
+        rest == vec![0; rest.len()],
+        "it has written more than it tells"
+    );
+}
+
 #[test]
 fn our_note_is_found_in_any_segment_of_notes() {
     let ours = || note_segment(one_note(b"carrick\0", bytes_of(&note())));

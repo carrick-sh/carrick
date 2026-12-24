@@ -4,7 +4,7 @@
     reason = "whoever drops a count releases, and the last one acquires"
 )]
 use crate::{
-    MemObject, Pool, Space, Stacks, Sys,
+    Bytes, MemObject, Pool, Space, Stacks, Sys,
     free_list::{FreeList, check_poison, poison},
     heap::{Heap, Room},
     space::Front,
@@ -61,6 +61,7 @@ pub struct Memory<S: Sys> {
     pub(crate) heap: Heap<S>,
     pub(crate) spaces: Pool<Space<S>>,
     pub(crate) fronts: Pool<Front<S>>,
+    pub(crate) bytes: Pool<Bytes<S>>,
     #[expect(dead_code, reason = "nothing makes a `MemObject` yet")]
     pub(crate) objects: Pool<MemObject<S>>,
 }
@@ -79,6 +80,7 @@ impl<S: Sys> Memory<S> {
             heap: Heap::new(),
             spaces: Pool::new::<S>(),
             fronts: Pool::new::<S>(),
+            bytes: Pool::new::<S>(),
             objects: Pool::new::<S>(),
         }
     }
