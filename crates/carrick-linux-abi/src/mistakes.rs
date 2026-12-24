@@ -25,7 +25,7 @@ carrick_wire::mistakes! {
     /// `waitid` with `WNOHANG` alone asks for nothing at all, and doesn't hear EINVAL.
     AWaitForNothing => [
         "carrick-linux-abi how_a_wait_goes" says "0x0 for waitid",
-        "carrick-ladder no_unwritten_case" says "waits differs otherwise now"];
+        "carrick-ladder every_form_of_every_program::as_process_1" says "waits: it differs otherwise now"];
     /// `kill(-1)` and `wait4(-1)` are for group 1 alone.
     EverybodyIsGroupOne => ["carrick-linux-abi whom_a_number_means" says "-1 is Some(Everybody)"];
     /// Bit 0 of a set is for signal 0, which doesn't exist, and signal 64 has no bit of its own.

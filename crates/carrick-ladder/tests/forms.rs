@@ -37,10 +37,10 @@ const LIMIT: Duration = Duration::from_secs(3_600);
 enum Did {
     /// The same as on real Linux.
     TheSame,
-    /// Something else, though nothing that it asked for is missing. Or it has broken its machine, or never ended.
+    /// It has asked for something that nobody has written, and has done just what the file with this name says: [`differs`].
+    AsItsFileSays(&'static str),
+    /// Something else. Or it has broken its machine, or never ended.
     Otherwise(String),
-    /// It has asked for something that nobody has written. Here is all that it and real Linux have said: [`differs`].
-    Unwritten(String),
 }
 /// All of them, each once, however many tests ask.
 fn all_did(form: Form) -> &'static [(Case, Did)] {
@@ -81,8 +81,19 @@ fn does(case: &Case) -> Result<Did, String> {
     let linux = record_of(&case.recorded_as(), host()).map_err(says)?;
     let did = digest(case, &output)?;
     if counts.kernel[Count::UnknownCall as usize] > 0 {
-        let both = differs::difference(&linux, &did);
-        return Ok(Did::Unwritten(both.ok_or("it says too much")?));
+        let name = case.recorded_as().name;
+        let both = differs::difference(&linux, &did).ok_or("it says too much")?;
+        return match differs::read(name, host()) {
+            Ok(says) if says == both => Ok(Did::AsItsFileSays(name)),
+            Ok(_) => Err(format!("it differs otherwise now:\n{both}")),
+            Err(why) => {
+                let path = differs::path(name, host());
+                Err(format!(
+                    "unwritten calls, and {}: {why}\n{both}",
+                    path.display()
+                ))
+            }
+        };
     }
     compare_run(&linux, &linux.kernel, &did).map_err(says)?;
     Ok(Did::TheSame)
@@ -108,14 +119,15 @@ fn ends_in_time(machine: &Machine, program: &Running) -> Result<(), String> {
     })
 }
 
-/// Whatever has all that it asks for does what it does on real Linux.
+/// Whatever has all that it asks for does what it does on real Linux. Whatever lacks something does what its file in `differs` says,
+/// to the line. So a program that had all that it asks for still has it, or it would need a file.
 mod every_form_of_every_program {
     use super::*;
 
     fn all_as_on_linux(form: Form) {
         let wrong = all_did(form).iter().filter_map(|(case, did)| match did {
             Did::Otherwise(how) => Some(format!("{}: {how}", case.name)),
-            Did::TheSame | Did::Unwritten(_) => None,
+            Did::TheSame | Did::AsItsFileSays(_) => None,
         });
         let wrong: Vec<_> = wrong.collect();
         assert!(wrong.is_empty(), "not as on Linux:\n{}", wrong.join("\n"))
@@ -133,37 +145,23 @@ mod every_form_of_every_program {
         all_as_on_linux(Form::Execed)
     }
 }
-/// Whatever lacks something has a file in `differs`, and does exactly what is in there, in every form. A program that had all that it
-/// asks for still has it, or it would need a file. And one that has it now leaves its file behind, or nobody would notice if it
-/// lost it again.
+/// A program that has all that it asks for leaves no file behind in `differs`, or nobody would notice if it lost it again.
 #[test]
 fn no_unwritten_case() {
-    let mut files: BTreeSet<_> = differs::all(host())
-        .expect("a folder")
+    let files = differs::all(host()).expect("a folder");
+    let needed: BTreeSet<_> = Form::ALL
         .into_iter()
+        .flat_map(|form| all_did(form).iter())
+        .filter_map(|(_, did)| match did {
+            Did::AsItsFileSays(name) => Some(*name),
+            Did::TheSame | Did::Otherwise(_) => None,
+        })
         .collect();
-    let mut wrong = Vec::new();
-    for form in Form::ALL {
-        for &(case, ref did) in all_did(form) {
-            let name = case.as_a(form).recorded_as().name;
-            let Did::Unwritten(both) = did else { continue };
-            files.remove(name);
-            match differs::read(name, host()) {
-                Ok(says) if says == *both => {}
-                Ok(_) => wrong.push(format!("{form:?}: {name} differs otherwise now:\n{both}")),
-                Err(why) => {
-                    let path = differs::path(name, host());
-                    let path = path.display();
-                    wrong.push(format!(
-                        "{form:?}: unwritten calls, and {path}: {why}\n{both}"
-                    ))
-                }
-            }
-        }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let left: Vec<_> = (files.iter())
+        .filter(|file| !needed.contains(file.as_str()))
+        .collect();
     assert!(
-        files.is_empty(),
-        "these have all that they ask for, so their files in `differs` go: {files:#?}"
+        left.is_empty(),
+        "these have all that they ask for, so their files in `differs` go: {left:#?}"
     )
 }
