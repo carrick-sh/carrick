@@ -3,7 +3,7 @@
 //! All that can't meet anything happens before the second CPU starts: the parent is there, and the child has all that
 //! its commit needs. So it adds no orders. Afterwards everybody runs to their end, and nothing may be left.
 use super::{
-    family::{Family, Its, NoChild, Told, add, launch, leaves},
+    family::{Family, Its, NoChild, Told, add, knows_of_its_end, launch, leaves},
     machine::{
         beside, join_all, kernel, nothing_is_left, reach, run_all, run_the_first, run_the_last,
         start, wait_for,
@@ -19,16 +19,6 @@ use loom::sync::atomic::{
 };
 use std::{cell::Cell, sync::Arc};
 
-/// Runs each with a lock for each gate, and with the one lock that the kernel has.
-macro_rules! scenarios { ($($name:ident = $order:expr, $limit:expr;)*) => {
-    /// One order of each.
-    struct Holds<const ONE: bool>;
-    impl<const ONE: bool> Holds<ONE> {
-        $(fn $name() { whole($order) })*
-    }
-    mod many { carrick_model::scenarios! { $($name = super::Holds::<false>::$name, $limit;)* } }
-    mod one { carrick_model::scenarios! { $($name = super::Holds::<true>::$name, $limit;)* } }
-} }
 scenarios! {
     a_kill_of_the_parent = a_fork_beside::<KillsTheParent, false, ONE>, None;
     a_killed_first_one_goes_before_its_child_begins = a_fork_beside::<KillsTheParent, true, ONE>, None;
@@ -236,14 +226,6 @@ fn a_signal_to_everybody<const ONE: bool>() {
     everybody_has_left(parent, false)
 }
 
-/// Somebody has ended this program's process, and it's still in its call.
-fn knows_of_its_end<const ONE: bool>(cx: &Cx<'_, Loom<ONE>>) {
-    let alive = cx.me.word().alive().is_ok();
-    assert!(
-        !alive,
-        "a process was ended, and its thread hasn't heard of it"
-    )
-}
 /// As a job asks, which waits for that.
 fn is_empty<const ONE: bool>(first: &Parent<ONE>) -> bool {
     let census = &first.container().census;

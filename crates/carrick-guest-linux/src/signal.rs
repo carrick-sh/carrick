@@ -283,6 +283,42 @@ impl<S: Sys> OfProcess<S> {
         let all = Locked::new(Signals::new(at, whose)?);
         Ok(OfProcess { all })
     }
+    /// For the next program, which hasn't got the old one's handlers: execve(2). What is ignored stays so, but without its
+    /// flags and its mask. No man page says that, but real Linux does it. What is held back stays so, and what waits goes on
+    /// waiting.
+    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
+        let next = |now: SigAction| {
+            let stays = now.handler == SigAction::IGNORE && !wrong!(NobodyIgnoresAnyMore);
+            let handler = if stays || wrong!(HandlersSurviveAnExec) {
+                now.handler
+            } else {
+                SigAction::DEFAULT
+            };
+            SigAction {
+                handler,
+                ..if wrong!(FlagsSurviveAnExec) {
+                    now
+                } else {
+                    SigAction::NONE
+                }
+            }
+        };
+        self.all.with(at, |all, _| {
+            for signal in Signal::all() {
+                let action = all.actions.of(signal);
+                *action = next(*action)
+            }
+            if wrong!(AnExecHoldsNothingBack) {
+                all.held_back = SignalSet::EMPTY
+            }
+            if wrong!(AnExecForgetsWhatWaits) {
+                all.for_process = SignalSet::EMPTY
+            }
+            if wrong!(AnExecForgetsWhatWaitsForItsThread) {
+                all.for_thread = SignalSet::EMPTY
+            }
+        })
+    }
     /// For a child, as its fork begins: fork(2). It wants the same and holds back the same, and nothing waits for it. Only this
     /// process's own threads change any of that, and it has one.
     ///
@@ -482,6 +518,14 @@ impl<S: Sys> Default for OfThread<S> {
     }
 }
 impl<S: Sys> OfThread<S> {
+    /// For the next program. The other stack was in the memory of the old one, so it goes: sigaltstack(2).
+    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>) {
+        self.said.with(at, |said, _| {
+            if !wrong!(TheOtherStackStays) {
+                said.stack = SigStack::NONE
+            }
+        })
+    }
     /// For the first thread of a child: fork(2), sigaltstack(2).
     pub(crate) fn copy(&self, at: &mut At<'_, Top>) -> Self {
         if wrong!(AChildHasNoOtherStack) {

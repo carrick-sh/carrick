@@ -104,7 +104,7 @@ const SLICE: [&str; 4] = [
     "write exit_group",
     "read close brk mmap munmap mprotect arch_prctl set_tid_address set_robust_list prlimit64 getrandom uname \
      fstat writev clone wait4 waitid exit getpid getppid gettid pipe2 dup dup2 dup3 fcntl rt_sigaction \
-     rt_sigprocmask kill sched_yield umask poll ppoll sigaltstack",
+     rt_sigprocmask kill sched_yield umask poll ppoll sigaltstack execve",
     "fork pipe tkill get_robust_list rseq close_range readv",
     "tgkill rt_sigpending",
 ];
@@ -127,7 +127,7 @@ fn every_call_of_the_slice_has_a_place() {
         .iter()
         .filter(|name| !ONLY_X86.contains(name))
         .collect();
-    assert_eq!((slice.len(), on_arm.len()), (45, 40));
+    assert_eq!((slice.len(), on_arm.len()), (46, 41));
 
     let sorted = |mut names: Vec<String>| {
         names.sort();

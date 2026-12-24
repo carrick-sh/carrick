@@ -87,4 +87,18 @@ carrick_wire::mistakes! {
     /// A child has no other stack for its handlers, although its parent has one, and that one is in the child's memory too.
     AChildHasNoOtherStack => ["carrick-ladder a_child_has_a_copy_of_what_its_parent_said"
         says "how the parent ended"];
+    /// A new program has a handler that was in the memory of the old one.
+    HandlersSurviveAnExec => ["carrick-ladder a_new_program_keeps_what_linux_lets_it_keep" says "carrick's answers to"];
+    /// A shell starts a program that is to ignore a signal, and that ends it.
+    NobodyIgnoresAnyMore => ["carrick-ladder a_new_program_keeps_what_linux_lets_it_keep" says "carrick's answers to"];
+    /// A signal is ignored, and its action still has the old program's flags, restorer and mask.
+    FlagsSurviveAnExec => ["carrick-ladder a_new_program_keeps_what_linux_lets_it_keep" says "carrick's answers to"];
+    /// A new program has another stack for its handlers, somewhere in the memory of the old one.
+    TheOtherStackStays => ["carrick-ladder a_new_program_keeps_what_linux_lets_it_keep" says "carrick's answers to"];
+    /// A new program holds back no signal, whatever the old one held back.
+    AnExecHoldsNothingBack => ["carrick-ladder a_new_program_keeps_what_linux_lets_it_keep" says "carrick's answers to"];
+    /// A signal waits for a process that holds it back, and a new program never hears of it.
+    AnExecForgetsWhatWaits => ["carrick-ladder a_new_program_has_the_signals_that_wait" says "carries: not as on Linux"];
+    /// The same for a signal that waits for the thread alone.
+    AnExecForgetsWhatWaitsForItsThread => ["carrick-ladder a_new_program_has_the_signals_that_wait" says "carries: not as on Linux"];
 }

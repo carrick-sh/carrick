@@ -18,6 +18,8 @@ carrick_wire::mistakes! {
     /// A child has its parent's robust list, as if it had set one itself.
     AChildHasItsParentsRobustList => ["carrick-ladder a_child_has_a_copy_of_what_its_parent_said"
         says "how the parent ended"];
+    /// A new program has a robust list, where the old one had it.
+    ARobustListStays => ["carrick-ladder a_new_program_keeps_what_linux_lets_it_keep" says "carrick's answers to"];
     /// `arch_prctl` says that a thread pointer into the kernel's half is set, and it isn't.
     ABadPointerIsForgotten => [
         "carrick-ladder a_program_sets_its_thread_pointers" says "carrick's answers to",

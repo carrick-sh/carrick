@@ -513,11 +513,12 @@ impl<S: Sys> Files<S> {
     }
     /// For `execve`, once the new program can't fail any more: closes what has close-on-exec. It needs no memory. The
     /// process has one thread by then, so nobody sees it half done, and each descriptor is a hold of its own.
-    #[cfg_attr(not(test), expect(dead_code, reason = "F5: `execve` calls it"))]
     pub(crate) fn close_for_exec<H: Level>(&self, at: &mut At<'_, H>) {
         self.walk(at, Fd::STDIN, |table, fd| {
             let closes = table.descriptor(fd).is_ok_and(|d| d.closes.0);
-            if closes && !wrong!(ExecClosesNothing) {
+            if closes && !wrong!(ExecClosesNothing)
+                || wrong!(OnlyThreeSurviveAnExec) && fd > Fd::STDERR
+            {
                 drop(table.remove(fd))
             }
             ControlFlow::Continue(())

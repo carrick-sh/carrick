@@ -1,0 +1,19 @@
+{
+  "program": "carries",
+  "arch": "x86_64",
+  "program_sha256": "e93dba580bbb796ce049c8a2ff4d8bddc0ebdccda4cb2fd12bafaccb7bd02fee",
+  "brings": {
+    "carries": "e93dba580bbb796ce049c8a2ff4d8bddc0ebdccda4cb2fd12bafaccb7bd02fee"
+  },
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1000,
+  "stdout_sha256": "e92197a791bafb35b8bbc5a0ec7e17ca15d0118d2c88d3fb404da1a37aeb1050",
+  "stdout": "nothing waits: 0\n  it's ignored: 0\n  it has a handler: 0\n  held back: 18944\n  waits: 0\n  its status: 1792\none waits for the process: 1\n  it's ignored: 0\n  it has a handler: 0\n  held back: 18944\n  waits: 16384\n  its status: 15\none waits for the thread: 2\n  it's ignored: 0\n  it has a handler: 0\n  held back: 18944\n  waits: 16384\n  its status: 15\nthe higher one for the thread: 3\n  it's ignored: 0\n  it has a handler: 0\n  held back: 18944\n  waits: 16896\n  its status: 15\nthe lower one for the thread: 4\n  it's ignored: 0\n  it has a handler: 0\n  held back: 18944\n  waits: 18432\n  its status: 12\na handler for the one that waits: 5\n  it's ignored: 0\n  it has a handler: 0\n  held back: 18944\n  waits: 16384\n  its status: 15\nit's ignored, and waits: 6\n  it's ignored: 1\n  it has a handler: 0\n  held back: 18944\n  waits: 16384\n  its status: 1792\nit's ignored, and comes later: 7\n  it's ignored: 1\n  it has a handler: 0\n  held back: 0\n  waits: 0\n  its status: 1792\nkilled as they became another program: 400\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

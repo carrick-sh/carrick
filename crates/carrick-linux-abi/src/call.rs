@@ -15,6 +15,7 @@ pub enum Call {
     Clone,
     /// Only x86-64 has it.
     Fork,
+    Execve,
     Wait4,
     Waitid,
     Exit,
@@ -114,6 +115,7 @@ pub mod x86_64 {
         SYS_GETPID = 39 => Getpid,
         SYS_CLONE = 56 => Clone,
         SYS_FORK = 57 => Fork,
+        SYS_EXECVE = 59 => Execve,
         SYS_EXIT = 60 => Exit,
         SYS_WAIT4 = 61 => Wait4,
         SYS_KILL = 62 => Kill,
@@ -205,6 +207,7 @@ pub mod aarch64 {
         SYS_BRK = 214 => Brk,
         SYS_MUNMAP = 215 => Munmap,
         SYS_CLONE = 220 => Clone,
+        SYS_EXECVE = 221 => Execve,
         SYS_MMAP = 222 => Mmap,
         SYS_MPROTECT = 226 => Mprotect,
         SYS_WAIT4 = 260 => Wait4,
