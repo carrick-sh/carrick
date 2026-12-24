@@ -412,6 +412,11 @@ fn without_memory(call: Call) -> &'static [Came] {
         | Call::ExitGroup
         | Call::Getpid
         | Call::Getppid
+        | Call::Setpgid
+        | Call::Getpgid
+        | Call::Getpgrp
+        | Call::Setsid
+        | Call::Getsid
         | Call::Gettid
         | Call::SchedYield
         | Call::Read
@@ -442,9 +447,10 @@ fn without_memory(call: Call) -> &'static [Came] {
 }
 /// How a program ends once it has lost a child or a call has said ENOMEM: these codes, as its source says. All others end with
 /// 1.
-const AFTER: [(&str, &[u32]); 8] = [
+const AFTER: [(&str, &[u32]); 9] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[0, 1]),
+    ("groups", &[0, 1]),
     ("null", &[0]),
     ("pingpong", &[0, 1]),
     // These want a word from each child. If one is lost after that, they go on to their end.
