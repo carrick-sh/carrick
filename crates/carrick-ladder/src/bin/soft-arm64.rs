@@ -1,8 +1,8 @@
 //! Only in the trial: how long each test of the files that aren't on the list takes, with one stop for each TLBI or each DSB.
 use std::{env, process::Command, time::{Duration, Instant}};
 
-const FIRST: [&str; 3] = ["children", "space", "shared"];
-const SECOND: [&str; 3] = ["kernel_family", "kernel_programs", "ladder"];
+const FIRST: [&str; 1] = ["space"];
+const SECOND: [&str; 1] = ["shared"];
 fn cargo(file: &str) -> Command {
     let mut cargo = Command::new("cargo");
     cargo.args(["test", "--locked", "-p", "carrick-ladder", "--test", file]);
@@ -17,13 +17,14 @@ fn main() {
         let exe = text.lines().filter_map(|l| l.split("\"executable\":\"").nth(1)).filter_map(|l| l.split('"').next()).find(|l| l.contains(&format!("/deps/{file}-")));
         let Some(exe) = exe else { println!("TRIAL {file} not built {}", String::from_utf8_lossy(&build.stderr)); continue };
         let list = Command::new(exe).args(["--list"]).output().unwrap();
-        for test in String::from_utf8_lossy(&list.stdout).lines().filter_map(|l| l.strip_suffix(": test")) {
+        for test in String::from_utf8_lossy(&list.stdout).lines().filter_map(|l| l.strip_suffix(": test")).filter(|t| *file == "shared" || t.starts_with("more_than")) {
             for dsb in ["0"] {
                 if begin.elapsed() > Duration::from_secs(480) { println!("TRIAL {file} {test} no turn"); break }
                 let since = Instant::now();
                 let end = Command::new("timeout").args(["-k", "5", "45", exe, "--exact", test, "--nocapture"]).current_dir(env!("CARGO_MANIFEST_DIR")).env("TRIAL_DSB", dsb).output().unwrap();
                 let how = match end.status.code() { Some(0) => "ok", Some(124) => "SLOW", _ => "FAILED" };
                 println!("TRIAL {file} {test} dsb={dsb} {how} {:.1}", since.elapsed().as_secs_f64());
+                String::from_utf8_lossy(&end.stdout).lines().filter(|l| l.contains("SPLIT")).for_each(|l| println!("TRIAL {l}"));
                 if how == "FAILED" {
                     let text = String::from_utf8_lossy(&end.stderr).into_owned() + &String::from_utf8_lossy(&end.stdout);
                     text.lines().filter(|l| l.contains("panicked") || l.contains("done=") || l.contains("waiting")).take(3).for_each(|l| println!("  WHY {l}"));

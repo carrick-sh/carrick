@@ -63,15 +63,31 @@ pub fn free_frames(cx: &mut Cx) -> usize {
     let mut all = Array::<Counted<OneEach>, OneEach>::new();
     all.reserve(&mut cx.at, 1 << 15)
         .expect("room for all of them");
+    let clock = || Cpu::now().0;
+    let mut last = clock();
+    let mut add = |n: usize| {
+        let now = clock();
+        cx.shared.out[n].fetch_add(now - last, Relaxed);
+        last = now;
+    };
     while let Ok(mut frame) = memory().frames.take(&mut cx.at) {
+        add(1);
         words(&mut frame).fill(u64::MAX);
-        all.push(frame).ok().expect("there aren't that many")
+        add(2);
+        words(&mut frame).fill(7);
+        add(3);
+        all.push(frame).ok().expect("there aren't that many");
+        add(4);
     }
+    add(5);
     let refused = long(cx, 2).is_err();
     assert!(refused, "every frame was out");
     let n = all.len();
     drop(all);
     cx.drain();
+    let now = Cpu::now().0;
+    cx.shared.out[6].fetch_add(now - last, Relaxed);
+    cx.shared.out[7].fetch_add(n as u64, Relaxed);
     n
 }
 

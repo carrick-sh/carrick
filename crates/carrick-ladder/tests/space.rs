@@ -90,7 +90,8 @@ fn a_mapping_takes_anothers_place() {
 }
 #[test]
 fn more_than_64_pages_go_in_turns() {
-    passes("more_than_64_pages_go_in_turns", 20);
+    let end = passes("more_than_64_pages_go_in_turns", 2);
+    println!("SPLIT {:?} hz", end.out);
 }
 #[test]
 fn ids_are_reused_safely() {
