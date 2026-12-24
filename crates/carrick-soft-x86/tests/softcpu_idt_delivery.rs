@@ -780,7 +780,7 @@ fn idt_ist_rsp0_stack_switch_alignment_and_frame_layout_match_sdm() {
         assert_eq!(ctx.cpl, 0);
         assert_eq!(ctx.gpr[reg::RSP], RSP0_VA + 0xfc8);
         assert!(ctx.ss.is_unusable());
-        assert_eq!(ctx.ss.selector, 0);
+        assert_eq!(ctx.ss.selector.bits(), 0);
     }
     assert_eq!(
         rig.read_frame40(rig.rsp0_frame, 0xfc8),
@@ -810,7 +810,7 @@ fn idt_ist_rsp0_stack_switch_alignment_and_frame_layout_match_sdm() {
         assert_eq!(ctx.cpl, 0);
         assert_eq!(ctx.gpr[reg::RSP], STACK_VA + 0xfc8);
         // Same-privilege IST=0 preserves kernel SS selector 0x10.
-        assert_eq!(ctx.ss.selector, 0x10);
+        assert_eq!(ctx.ss.selector.bits(), 0x10);
         assert!(!ctx.ss.is_unusable());
     }
     assert_eq!(
@@ -846,7 +846,7 @@ fn idt_ist_rsp0_stack_switch_alignment_and_frame_layout_match_sdm() {
         let ctx = rig.machine.context();
         assert_eq!(ctx.gpr[reg::RSP], IST7_VA + 0xfc8);
         assert!(!ctx.ss.is_unusable());
-        assert_eq!(ctx.ss.selector, 0x10);
+        assert_eq!(ctx.ss.selector.bits(), 0x10);
     }
     assert_eq!(
         rig.read_frame40(rig.ist7_frame, 0xfc8).rsp,
@@ -887,8 +887,8 @@ fn idt_ist_rsp0_stack_switch_alignment_and_frame_layout_match_sdm() {
     {
         let ctx = rig.machine.context();
         assert_eq!(ctx.cpl, 1);
-        assert_eq!(ctx.cs.selector, 0x19);
-        assert_eq!(ctx.ss.selector, 1);
+        assert_eq!(ctx.cs.selector.bits(), 0x19);
+        assert_eq!(ctx.ss.selector.bits(), 1);
         assert!(ctx.ss.is_unusable());
         assert_eq!(ctx.gpr[reg::RSP], RSP1_VA + 0xfc8);
     }

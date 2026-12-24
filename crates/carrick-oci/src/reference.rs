@@ -21,12 +21,15 @@ pub struct Reference {
 }
 
 impl Reference {
+    /// `docker.io` if nobody has written one.
     pub fn registry(&self) -> &str {
         &self.registry
     }
+    /// The path of the image there, such as `library/debian`.
     pub fn repository(&self) -> &str {
         &self.repository
     }
+    /// `latest` if there is neither a tag nor a digest.
     pub fn tag(&self) -> Option<&str> {
         self.tag.as_deref()
     }

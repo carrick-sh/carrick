@@ -7,8 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 /// How a layer's tar is packed. The store keeps it as it came.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Packed {
+    /// Not at all: the file is the tar.
     Plain,
+    /// RFC 1952.
     Gzip,
+    /// RFC 8878.
     Zstd,
 }
 

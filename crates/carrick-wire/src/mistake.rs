@@ -136,6 +136,7 @@ macro_rules! mistakes {
             #[expect(non_upper_case_globals, reason = "a mistake is called the same everywhere")]
             pub const $name: u32 = $crate::mistake_number($crate::mistakes!(@name $name));
         )+
+        /// All of them, with the tests that notice each.
         #[cfg(any(carrick_planted, test))]
         pub const MISTAKES: &[&[$crate::Planted]] = &[&[$($crate::Planted {
             name: $crate::mistakes!(@name $name),
@@ -196,6 +197,7 @@ pub const fn not_joined(list: &'static [&'static [Planted]]) -> &'static [Plante
 macro_rules! mistakes_of {
     ($($list:ident),+ $(,)?) => {
         $(#[cfg(carrick_planted)] pub use $list::*;)+
+        /// All of them, with the tests that notice each.
         #[cfg(any(carrick_planted, test))]
         pub const MISTAKES: &[&[$crate::Planted]] = &[$($crate::not_joined($list::MISTAKES)),+];
     };

@@ -7,6 +7,7 @@ pub mod arm64;
 mod boot;
 mod bytes;
 mod command;
+#[deny(missing_docs, reason = "an embedder sees these through `carrick`")]
 mod end;
 mod mistake;
 #[cfg(carrick_planted)]

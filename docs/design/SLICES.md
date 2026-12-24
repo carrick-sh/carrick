@@ -1405,7 +1405,7 @@ struct Start { pc: UserVa, sp: UserVa }
 struct FirstStack<'a>;  impl FirstStack { fn len(&self) -> usize;  fn write<E>(&self, sp: UserVa, to: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E>; }
 ```
 
-- **The first stack is what real Linux gives a static program,** and a test compares the two on both CPUs: the arguments, the environment, and each entry of the auxiliary vector. `stack.rs` names the source of each part. The test names each entry that we leave out, and fails if Linux has another. `AT_HWCAP` comes when a program looks for it.
+- **The first stack is what real Linux gives a static program,** and a test compares the two on both CPUs: the arguments, the environment, and each entry of the auxiliary vector. `stack.rs` names the source of each part. The test names each entry that we leave out, and fails if Linux has another. `AT_HWCAP` came with slice 2, on x86-64 so far.
 - **`random` is an argument,** because so far nobody in the kernel hands out random bytes. In 1.5b they come from one generator in the kernel: ChaCha20 (RFC 8439), seeded once with the machine's `Seed`. A program never sees the seed itself, and two launches in one machine get different bytes. `getrandom` needs the same in slice 2, so it goes where both can use it.
 - **The stack is as high as it can be without meeting the program,** with 128 KiB below what is there at the start, and then a hole. A program may put its own parts at the very top, so the place isn't fixed.
 - **It can run only if the file says so** (`PT_GNU_STACK`).
@@ -1654,6 +1654,12 @@ impl GuestRam { pub fn tell(&self, who: Weak<dyn CodeWatch>); }           // onc
 - **The x2APIC** replaces the memory-mapped one, `apic.rs` and all. The tests in `softcpu_apic_timer` keep what they say about timers and interrupts, and reach the controller through its registers. The bare guest's own x86-64 layer is the first user.
 
 *Done when* every shared row of `carrick-bare` passes on it, with 1, 2 and 4 CPUs, each on a host thread of its own.
+
+**What our table promises and the engine still lacks.** Such an instruction ends as `#UD`, and `SoftCpu::lacking` names it. `softcpu_level0` has the list, and fails if it isn't exact. 142 of the 2,478 kinds that the test tries are missing:
+
+- **99 kinds of MMX** (#4591).
+- **43 others:** string I/O; far calls, jumps and returns; `PUSH`, `POP`, `LFS` and `LGS` for FS and GS; `LSS`; `ENTER` with 16 bits; `PREFETCHW` with a register, which AMD's CPUs refuse too; and four leftovers of the first coprocessors.
+- **String instructions with FS or GS, or with addresses of 32 bits** (N14 in #4561). The list doesn't count these, because the same kinds work without that.
 
 ### 1.7c Clean (needs 1.7b, and comes before a kernel runs on it in slice 2)
 

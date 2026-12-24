@@ -21,7 +21,7 @@
 use crate::{Payload, Program, Word};
 use carrick_arch::{PAGE, UserVa};
 use carrick_elf::Segment;
-use carrick_wire::{bytes_of, must, record};
+use carrick_wire::{bytes_of, must, record, wrong};
 use core::ffi::CStr;
 
 record! {
@@ -53,6 +53,8 @@ impl AuxKey {
     pub const EGID: AuxKey = AuxKey(14);
     /// Where the CPU's name is.
     pub const PLATFORM: AuxKey = AuxKey(15);
+    /// What the CPU can do. What each bit means depends on the CPU.
+    pub const HWCAP: AuxKey = AuxKey(16);
     /// How many of the units of times(2) are a second.
     pub const CLKTCK: AuxKey = AuxKey(17);
     /// Whether the program has rights that its user hasn't.
@@ -66,7 +68,7 @@ const CLOCK_TICKS: Word = Word(100);
 
 /// All of it, for one program. The caller chooses the place.
 ///
-/// Linux also says what the CPU can do (`AT_HWCAP`, `AT_HWCAP2`), which file the program came from
+/// Linux also says more of what the CPU can do (`AT_HWCAP2` and up), which file the program came from
 /// (`AT_EXECFN`), where the vDSO is, how much room a signal needs, and how large the area of `rseq` is. We
 /// don't yet: a program that finds no such entry does without.
 #[derive(Clone, Copy)]
@@ -74,6 +76,7 @@ pub struct FirstStack<'a> {
     payload: &'a Payload<'a>,
     program: &'a Program<'a>,
     platform: &'static CStr,
+    can: Option<Word>,
     /// Bare: bytes that mean nothing to anybody.
     random: [u8; 16],
     /// From `sp` to the end.
@@ -90,13 +93,15 @@ pub struct FirstStack<'a> {
     strings: usize,
 }
 impl<'a> FirstStack<'a> {
-    /// `random` is for this program alone. `None` if it's all longer than a number can say.
+    /// `platform` is the CPU's name, and `can` what it can do: `AT_HWCAP`, which is left out if nobody knows. `random` is
+    /// for this program alone. `None` if it's all longer than a number can say.
     ///
     /// Bare: `random` means nothing to anybody.
     pub fn new(
         payload: &'a Payload<'a>,
         program: &'a Program<'a>,
         platform: &'static CStr,
+        can: Option<Word>,
         random: [u8; 16],
     ) -> Option<FirstStack<'a>> {
         // How many arguments there are, and the two zeros.
@@ -107,7 +112,10 @@ impl<'a> FirstStack<'a> {
         }
         let used = [
             words.checked_mul(size_of::<u64>())?,
-            size_of::<[Aux; ENTRIES]>(),
+            match can {
+                Some(_) => size_of::<[Aux; ENTRIES + 1]>(),
+                None => size_of::<[Aux; ENTRIES]>(),
+            },
             random.len(),
             platform.to_bytes_with_nul().len(),
             strings,
@@ -118,6 +126,7 @@ impl<'a> FirstStack<'a> {
             payload,
             program,
             platform,
+            can,
             random,
             len,
             zeros: len.checked_sub(used)?,
@@ -149,8 +158,12 @@ impl<'a> FirstStack<'a> {
 
         to(bytes_of(&(args(self.payload).count() as u64)))?;
         self.lists(Word(first), &mut to)?;
-        for (key, value) in self.about(Word(random_at), Word(platform_at)) {
-            to(bytes_of(&Aux { key, value }))?;
+        let mut entry = |key, value| to(bytes_of(&Aux { key, value }));
+        if let Some(can) = self.can {
+            entry(AuxKey::HWCAP, can)?;
+        }
+        for (key, value) in &self.about(Word(random_at), Word(platform_at)) {
+            entry(*key, *value)?;
         }
         to(zeros(self.zeros))?;
         to(&self.random)?;
@@ -177,9 +190,12 @@ impl<'a> FirstStack<'a> {
         }
         to(&[0; 8])
     }
-    /// The auxiliary vector.
+    /// The auxiliary vector, but for what the CPU can do.
     fn about(&self, random_at: Word, platform_at: Word) -> [(AuxKey, Word); ENTRIES] {
-        let (headers, count) = self.program.headers();
+        let (mut headers, count) = self.program.headers();
+        if wrong!(NoProgramHeaders) {
+            headers = None;
+        }
         [
             // A program whose headers aren't in memory is told 0.
             (AuxKey::PHDR, headers.map_or(Word::ZERO, Word::from)),

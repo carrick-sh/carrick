@@ -9,51 +9,122 @@ use ureq::http::StatusCode;
 #[non_exhaustive]
 pub enum Error {
     /// This can't be the name of an image.
-    BadName { name: String, why: &'static str },
+    BadName {
+        /// What was asked for.
+        name: String,
+        /// What is wrong with it.
+        why: &'static str,
+    },
     /// This isn't `sha256:` and 64 small digits.
     BadDigest(String),
     /// Nothing in the store has this name or this ID.
     NotThere(String),
     /// The beginning of an ID that several images share. Nothing was removed.
-    SeveralImages { start: String, ids: Vec<Digest> },
+    SeveralImages {
+        /// What was asked for.
+        start: String,
+        /// All that begin like this.
+        ids: Vec<Digest>,
+    },
     /// One image, and it has several names. Nothing was removed.
-    SeveralNames { id: Digest, names: Vec<Name> },
+    SeveralNames {
+        /// The image.
+        id: Digest,
+        /// All that it has. Remove one of these instead.
+        names: Vec<Name>,
+    },
     /// A file in the store isn't what was written there.
-    Damaged { file: PathBuf, why: String },
+    Damaged {
+        /// Where it is.
+        file: PathBuf,
+        /// What is wrong with it.
+        why: String,
+    },
     /// Nobody knows what these images still need. So the clean-up has deleted nothing.
     Unreadable(Vec<Error>),
     /// The disk, or whatever the store is on, said no.
     Disk {
+        /// What we were about to do, as in "couldn't `open`".
         doing: &'static str,
+        /// With which file or folder.
         path: PathBuf,
+        /// What the system said.
         why: io::Error,
     },
     /// The registry can't be reached, or doesn't speak HTTP as it should.
-    Unreachable { host: String, why: String },
+    Unreachable {
+        /// Whom we asked.
+        host: String,
+        /// What went wrong, for people.
+        why: String,
+    },
     /// The registry answered, and it's no.
     Refused {
+        /// Whom we asked.
         host: String,
+        /// The answer. 401, 403 and 404 can all mean that the image isn't public.
         status: StatusCode,
+        /// What we asked for.
         wanted: String,
     },
     /// Nothing came for as long as [`Limits::silence`](crate::Limits::silence) allows.
-    Silent { host: String },
+    Silent {
+        /// Whom we were waiting for.
+        host: String,
+    },
     /// A redirect, or an address of a token server, that nobody should follow.
-    BadAddress { host: String, why: &'static str },
+    BadAddress {
+        /// Who sent us there.
+        host: String,
+        /// What is wrong with the address.
+        why: &'static str,
+    },
     /// The registry wants a login that we can't give.
-    NoToken { host: String, why: String },
+    NoToken {
+        /// Whom we asked for one.
+        host: String,
+        /// What went wrong, for people.
+        why: String,
+    },
     /// The connection ended in the middle, or the registry had less than it said.
-    TooShort { blob: Digest, got: u64, size: u64 },
+    TooShort {
+        /// What we asked for.
+        blob: Digest,
+        /// How many bytes came.
+        got: u64,
+        /// How many it should have.
+        size: u64,
+    },
     /// More bytes came than the manifest says that there are.
-    TooLong { blob: Digest, size: u64 },
+    TooLong {
+        /// What we asked for.
+        blob: Digest,
+        /// How many bytes it should have.
+        size: u64,
+    },
     /// The bytes that came aren't those that were asked for.
-    WrongDigest { wanted: Digest, got: Digest },
+    WrongDigest {
+        /// What we asked for.
+        wanted: Digest,
+        /// What the bytes that came are.
+        got: Digest,
+    },
     /// More than we take of anything of this kind.
-    TooBig { what: &'static str, most: u64 },
+    TooBig {
+        /// What kind of thing it is.
+        what: &'static str,
+        /// The most bytes that we take.
+        most: u64,
+    },
     /// What came is no image that we know how to read.
     NotAnImage(String),
     /// There is such an image, but not for this CPU.
-    NotForThisCpu { wanted: Platform, has: String },
+    NotForThisCpu {
+        /// The CPU that was asked for.
+        wanted: Platform,
+        /// Which ones there are, for people.
+        has: String,
+    },
     /// This CPU lacks the instructions that our TLS needs.
     OldCpu,
     /// This machine knows nobody who could vouch for a registry.

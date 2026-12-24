@@ -24,6 +24,7 @@
 //! ```
 #![forbid(unsafe_code)]
 #![deny(clippy::todo)]
+#![deny(missing_docs)]
 use carrick::LaunchSpec;
 pub use carrick_linux_abi::{Feature, Features, MissingNeed};
 use carrick_linux_abi::{LINUX, Payload};
@@ -70,6 +71,7 @@ pub fn without(off: impl IntoIterator<Item: AsRef<str>>) -> Result<Features, Bad
 pub enum BadFeatures {
     /// Nothing in the list has this name.
     Unknown(String),
+    /// One of them is on, and something that it needs is off.
     Missing(MissingNeed),
 }
 impl fmt::Display for BadFeatures {
