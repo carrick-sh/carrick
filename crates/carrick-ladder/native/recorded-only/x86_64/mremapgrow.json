@@ -2,9 +2,9 @@
   "program": "mremapgrow",
   "arch": "x86_64",
   "program_sha256": "bce2410de56574743e60fb701609970f79bdb8d4de371690c82c3249c0117fe9",
-  "kernel": "7.0.0-1018-aws",
+  "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "7c68819c64ceace8d86680d1b1f5346f3d53802c21f4b3063260a7b894356cf3",
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
     "runs": 20
   },
   "status": {
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "553ad994ef2e4cb4187e8f540f2b7a79edbfdfb0cead5e1c329d7a5779934749",
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
     "noticed": [
       1,
       7,

@@ -1,10 +1,10 @@
 {
   "program": "clonefsumask",
   "arch": "aarch64",
-  "program_sha256": "20b217431295ab3d44e4906a8218749bcceaa2dd85ba589de8a2d5da341b1030",
+  "program_sha256": "c1f0ac13c6cd6b5e0059e31d12dd6727373966a653d107b6b4382cf76a6eda87",
   "kernel": "7.0.0-1020-azure",
   "taken": {
-    "runner_sha256": "8b401fa4cff1c6388d28e9eea8a93e30a80e12d26ace0a4ca817f63feacb88e3",
+    "runner_sha256": "bedbb4944c2b2e92266ada8457130793e2a062615fe285caa82ea9b1d175e887",
     "runs": 20
   },
   "status": {
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "0ca6ac5f120bb71df438dcd491d8f791dd641ff81659e4de81c901c97d53d99a",
+    "by_sha256": "9d03118d14b9ae3df5e4d3100ce9430c99a451dfc09ba6e641c27b9d52513ab5",
     "noticed": [
       64,
       73,
