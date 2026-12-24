@@ -1,0 +1,19 @@
+{
+  "program": "mappings",
+  "arch": "x86_64",
+  "program_sha256": "a263a369a23968d957dbbd399c5fedcb199062add2a5d578e12072b31fc64ab1",
+  "args": [
+    "child"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 100,
+  "stdout_sha256": "92e8117cedbc4be27b7f35cee547fc88798f6191c9b269639385be8a6f06d51f",
+  "stdout": "the parent's heap 4096\nthe child's 4096\n  now: p\n  it grows 12288\nthe parent's again 4096\n  now: p-\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

@@ -187,6 +187,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("forks"),
     linux("pingpong"),
     linux("maps"),
+    linux("mappings"),
     linux("waits"),
     linux("clones"),
     linux("null"),
@@ -339,6 +340,12 @@ const SLICE_2: &[Case] = &[
     Case::plain("pingpong"),
     // What the manuals leave open.
     Case::plain("maps"),
+    Case::plain("mappings"),
+    Case {
+        name: "mappings-child",
+        args: &["child"],
+        ..Case::plain("mappings")
+    },
     Case::plain("waits"),
     Case::plain("clones"),
     Case::plain("null"),
