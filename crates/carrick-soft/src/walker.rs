@@ -6,6 +6,7 @@ use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::code::Code;
+use crate::count::Tally as _;
 use crate::domains::{
     Access, AuthenticatedGpa, FrameGpa, GuestVa, HostVa, OwnerGeneration, PAGE_BASE_MASK_4K,
     PAGE_OFFSET_MASK_4K, PAGE_SIZE_4K, RootGpa, Stage1Gpa, X86Page4K,
@@ -532,7 +533,7 @@ impl ExtentTable {
         let mut reclaimed = Reclaimed::default();
         for item in self.reclaim.drain_ready(completion) {
             match item {
-                ReclaimItem::Retired(_) => reclaimed.identities += 1,
+                ReclaimItem::Retired(_) => reclaimed.identities.up(1),
                 ReclaimItem::Publish(_) if self.is_terminal() => {}
                 ReclaimItem::Publish(deferred) => {
                     if let Some(blocking) = self.deferred_blocked_by(deferred) {
@@ -546,12 +547,12 @@ impl ExtentTable {
                                 continue;
                             }
                             self.by_base.insert(record.base.raw(), record);
-                            reclaimed.published += 1;
+                            reclaimed.published.up(1);
                         }
                         Deferred::RootGeneration(root, generation) => {
                             self.root_generations
                                 .insert(root.address().raw(), generation);
-                            reclaimed.published += 1;
+                            reclaimed.published.up(1);
                         }
                     }
                 }
@@ -968,26 +969,28 @@ impl ExtentTable {
                 .authenticate(Stage1Gpa::new(current), PAGE_SIZE_4K, owner)
                 .ok_or(HostWriteError::Owner)?;
             let offset = current & PAGE_OFFSET_MASK_4K;
-            let len = (end - current).min(PAGE_SIZE_4K - offset) as usize;
+            let in_page = PAGE_SIZE_4K.strict_sub(offset);
+            let len = end.strict_sub(current).min(in_page) as usize;
             let host = placement
-                .host_range(frame, offset as usize + len)
+                .host_range(frame, len.strict_add(offset as usize))
                 .map_err(|_| HostWriteError::Range)?;
-            pieces.push((frame, host.raw() + offset as usize, len));
-            current += len as u64;
+            pieces.push((frame, host.raw().strict_add(offset as usize), len));
+            current = current.strict_add(len as u64);
         }
-        let mut copied = 0;
+        let mut left = bytes;
         for (frame, host, len) in pieces {
+            let (piece, rest) = left.split_at(len);
+            left = rest;
             let code = self.domain.code();
             let changing = code
                 .is_code(frame)
                 .then(|| code.change([Some(frame), None]));
             // SAFETY: the inventory has it, the placement says that it's there, and nobody else touches it.
             let place = unsafe { Checked::of_the_host(host as *mut u8, len) };
-            place.store(&bytes[copied..copied + len]);
+            place.store(piece);
             if let Some(changing) = changing {
                 code.changed(changing, self.domain.everyone());
             }
-            copied += len;
         }
         Ok(())
     }
@@ -1108,7 +1111,7 @@ impl<'a, M: SoftMmuMemory> AuthenticatedDescriptorWords<'a, M> {
             .memory
             .with_placement(|p| p.host(table_frame))
             .map_err(|_| DescriptorRefusal::MissingTable)?;
-        let word_addr = host_page.page_base() + ((pa & PAGE_OFFSET_MASK_4K) as usize);
+        let word_addr = (host_page.page_base()).strict_add((pa & PAGE_OFFSET_MASK_4K) as usize);
         // SAFETY: the frame is the guest's, `SoftMmuMemory` keeps it there, and `pa` is aligned.
         Ok(unsafe { Word::new(HostVa::new(word_addr)) })
     }
@@ -1117,7 +1120,7 @@ impl<'a, M: SoftMmuMemory> AuthenticatedDescriptorWords<'a, M> {
 impl<M: SoftMmuMemory> LiveDescriptorWords for AuthenticatedDescriptorWords<'_, M> {
     fn load(&self, pa: u64) -> Result<u64, DescriptorRefusal> {
         let word = self.word(pa)?;
-        self.loads.update(|n| n + 1);
+        self.loads.update(|n| n.saturating_add(1));
         Ok(word.load())
     }
     fn compare_exchange(&self, pa: u64, current: u64, new: u64) -> Result<bool, DescriptorRefusal> {

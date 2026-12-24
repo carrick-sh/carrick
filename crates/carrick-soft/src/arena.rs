@@ -46,6 +46,7 @@ mod publish;
 mod sys;
 
 use crate::budget::HostBytes;
+use crate::count::Tally as _;
 pub use buffer::{JitCodeBuffer, PublicationWork};
 use carrick_wire::wrong;
 pub use publish::PublishError;
@@ -173,25 +174,27 @@ impl Region {
     }
     /// What a region of `size` bytes takes of the host's memory, with what the arena knows about it.
     const fn bytes(size: usize) -> HostBytes {
-        HostBytes::new(size).plus(HostBytes::piece(Self::words(size) * size_of::<u64>()))
+        HostBytes::new(size).plus(HostBytes::piece(
+            Self::words(size).strict_mul(size_of::<u64>()),
+        ))
     }
 
     /// The first quantum from `from` on that somebody has, or that nobody has. The end, if there is none.
     fn next(&self, from: usize, somebody: bool) -> usize {
         let end = self.size / SLOT_QUANTUM;
-        let mut word = from / 64;
         let mut wanted = u64::MAX << (from % 64);
-        while let Some(&taken) = self.taken.get(word) {
+        for (word, &taken) in self.taken.iter().enumerate().skip(from / 64) {
             wanted &= if somebody { taken } else { !taken };
             if wanted != 0 {
-                return end.min(word * 64 + wanted.trailing_zeros() as usize);
+                let bit = wanted.trailing_zeros() as usize;
+                return end.min(word.strict_mul(64).strict_add(bit));
             }
-            (word, wanted) = (word + 1, u64::MAX);
+            wanted = u64::MAX;
         }
         end
     }
     fn turn(&mut self, first: usize, quanta: usize) {
-        for at in first..first + quanta {
+        for at in (first..).take(quanta) {
             self.taken[at / 64] ^= 1 << (at % 64);
         }
     }
@@ -204,22 +207,27 @@ impl Region {
         loop {
             let first = self.next(from, false);
             let end = self.next(first, true);
-            if end - first >= quanta {
+            let hole = end.strict_sub(first);
+            if hole >= quanta {
                 self.turn(first, quanta);
-                self.live += 1;
-                return Some(first * SLOT_QUANTUM);
+                self.live = self.live.strict_add(1);
+                return Some(first.strict_mul(SLOT_QUANTUM));
             }
             if first == end {
                 self.longest = longest;
                 return None;
             }
-            longest = longest.max(end - first);
+            longest = longest.max(hole);
             from = end;
         }
     }
+    /// Where in the region this is.
+    fn offset(&self, at: NonNull<u8>) -> usize {
+        at.addr().get().strict_sub(self.start.addr().get())
+    }
     fn give_back(&mut self, offset: usize, len: usize) {
         self.turn(offset / SLOT_QUANTUM, len / SLOT_QUANTUM);
-        self.live -= 1;
+        self.live = self.live.strict_sub(1);
         self.longest = self.size / SLOT_QUANTUM;
     }
 }
@@ -258,10 +266,12 @@ impl Inner {
     /// All that the arena takes of the host's memory, with a new region of so many bytes.
     fn bytes(&self, new: Option<usize>) -> HostBytes {
         let another = new.is_some() && self.regions.iter().all(Option::is_some);
-        let places = self.regions.len() + usize::from(another);
+        let places = self.regions.len().strict_add(usize::from(another));
         self.bytes
             .plus(new.map_or(HostBytes::default(), Region::bytes))
-            .plus(HostBytes::piece(places * size_of::<Option<Region>>()))
+            .plus(HostBytes::piece(
+                places.strict_mul(size_of::<Option<Region>>()),
+            ))
     }
 
     /// Takes a slot for so many bytes: the region, and where in it. The arena takes no more than `most` then.
@@ -296,9 +306,10 @@ impl Inner {
         let id = match self.regions.iter().position(Option::is_none) {
             Some(id) => id,
             None => {
+                let id = self.regions.len();
                 self.regions.reserve_exact(1);
                 self.regions.push(None);
-                self.regions.len() - 1
+                id
             }
         };
         self.regions[id] = Some(region);
@@ -308,12 +319,12 @@ impl Inner {
         let census = &mut self.census;
         match kind {
             For::Code => {
-                census.regions += 1;
-                census.regions_created += 1;
-                census.mapped_bytes += size;
+                census.regions = census.regions.strict_add(1);
+                census.regions_created.up(1);
+                census.mapped_bytes = census.mapped_bytes.strict_add(size);
                 census.peak_mapped_bytes = census.peak_mapped_bytes.max(census.mapped_bytes);
             }
-            For::Data => census.data_bytes += size,
+            For::Data => census.data_bytes = census.data_bytes.strict_add(size),
         }
         Ok((id, offset))
     }
@@ -332,7 +343,7 @@ impl Inner {
         let Some(region) = self.region(id) else {
             return;
         };
-        region.give_back(start.addr().get() - region.start.addr().get(), len);
+        region.give_back(region.offset(start), len);
         if region.live > 0 {
             return;
         }
@@ -357,11 +368,11 @@ impl Inner {
             self.bytes = self.bytes.less(Region::bytes(region.size));
             let census = &mut self.census;
             if region.is_for(For::Code) {
-                census.regions -= 1;
-                census.regions_released += 1;
-                census.mapped_bytes -= region.size;
+                census.regions = census.regions.strict_sub(1);
+                census.regions_released.up(1);
+                census.mapped_bytes = census.mapped_bytes.strict_sub(region.size);
             } else {
-                census.data_bytes -= region.size;
+                census.data_bytes = census.data_bytes.strict_sub(region.size);
             }
         }
     }
@@ -402,8 +413,7 @@ impl CodeArena {
             return Err(ArenaError::Publish);
         }
         let written = inner.region(code.region).and_then(|region| {
-            let offset = code.start.addr().get() - region.start.addr().get();
-            backing::put(region.backing.as_ref()?, bytes, offset)?;
+            backing::put(region.backing.as_ref()?, bytes, region.offset(code.start))?;
             publish_instructions(code.start.as_ptr(), bytes.len()).ok()
         });
         drop(inner);
@@ -441,13 +451,15 @@ impl CodeArena {
         if bytes == 0 || bytes > MAX_BLOCK_BYTES {
             return Err(ArenaError::Size);
         }
-        let len = bytes.next_multiple_of(SLOT_QUANTUM);
+        let len = bytes.checked_next_multiple_of(SLOT_QUANTUM);
+        let len = len.ok_or(ArenaError::Size)?;
         let mut inner = bookkeeping(&self.inner);
         let (region, offset) = inner.allocate(kind, len, most)?;
         let start = inner.region(region).ok_or(ArenaError::Allocate)?.start;
         if kind == For::Code {
-            inner.census.live_blocks += 1;
-            inner.census.live_bytes += len;
+            let census = &mut inner.census;
+            census.live_blocks = census.live_blocks.strict_add(1);
+            census.live_bytes = census.live_bytes.strict_add(len);
         }
         Ok(ArenaCode {
             arena: Arc::clone(&self.inner),
@@ -486,7 +498,7 @@ impl CodeArena {
             .filter(|region| region.is_for(For::Code))
             .map(|region| {
                 let start = region.start.as_ptr() as usize;
-                (start, start + region.size)
+                (start, start.strict_add(region.size))
             })
             .collect()
     }
@@ -540,8 +552,9 @@ impl Drop for ArenaCode {
             .region(self.region)
             .is_some_and(|r| r.is_for(For::Code))
         {
-            inner.census.live_blocks -= 1;
-            inner.census.live_bytes -= self.len;
+            let census = &mut inner.census;
+            census.live_blocks = census.live_blocks.strict_sub(1);
+            census.live_bytes = census.live_bytes.strict_sub(self.len);
         }
         inner.release(self.region, self.start, self.len);
     }
@@ -751,14 +764,14 @@ mod backing {
     pub(super) fn put(backing: &OwnedFd, bytes: &[u8], offset: usize) -> Option<()> {
         let mut done = 0;
         while done < bytes.len() {
-            let at = libc::off_t::try_from(offset + done).ok()?;
+            let at = libc::off_t::try_from(offset.checked_add(done)?).ok()?;
             let rest = &bytes[done..];
             // SAFETY: `rest` is a live buffer of `rest.len()` bytes.
             let wrote =
                 unsafe { libc::pwrite(backing.as_raw_fd(), rest.as_ptr().cast(), rest.len(), at) };
             match usize::try_from(wrote) {
                 Ok(0) => return None,
-                Ok(wrote) => done += wrote,
+                Ok(wrote) => done = done.strict_add(wrote),
                 Err(_)
                     if std::io::Error::last_os_error().kind()
                         == std::io::ErrorKind::Interrupted => {}

@@ -60,11 +60,21 @@ impl Drop for Alone {
     }
 }
 
+/// A CPU's bit in `inside`.
+fn bit(cpu: usize) -> u64 {
+    // If the shift wrapped, two CPUs would have the same one.
+    1u64.strict_shl(cpu as u32)
+}
+/// What `alone` says while `cpu` is. 0 is nobody.
+fn name(cpu: usize) -> usize {
+    cpu.strict_add(1)
+}
+
 impl Everyone {
     /// `cpu` may use addresses from now on. If another one is alone, this waits.
     pub fn come_in(&self, cpu: usize) {
         loop {
-            self.inside.fetch_or(1 << cpu, Relaxed);
+            self.inside.fetch_or(bit(cpu), Relaxed);
             if !wrong!(ComeInWithoutFence) {
                 fence(SeqCst);
             }
@@ -77,32 +87,32 @@ impl Everyone {
     }
     /// `cpu` uses no address any more that it has looked up.
     pub fn go_out(&self, cpu: usize) {
-        self.inside.fetch_and(!(1 << cpu), Release);
+        self.inside.fetch_and(!bit(cpu), Release);
         self.wake();
     }
     /// Must `cpu` go out, because another one is alone or wants to be? It asks before each block.
     pub fn somebody_else_is_alone(&self, cpu: usize) -> bool {
         let alone = self.alone.load(Acquire);
-        alone != 0 && alone != cpu + 1
+        alone != 0 && alone != name(cpu)
     }
     /// Waits until every other CPU is out, and keeps them there. The CPU itself must be out. If two want this
     /// at once, one comes after the other.
     pub fn stop(&self, cpu: usize) -> Alone {
-        while (self.alone.compare_exchange(0, cpu + 1, Acquire, Relaxed)).is_err() {
+        while (self.alone.compare_exchange(0, name(cpu), Acquire, Relaxed)).is_err() {
             self.wait_until(|| self.alone.load(Relaxed) == 0);
         }
         if !wrong!(StopWithoutFence) {
             fence(SeqCst);
         }
         if !wrong!(LockStopsNobody) {
-            self.wait_until(|| self.inside.load(Acquire) & !(1 << cpu) == 0);
+            self.wait_until(|| self.inside.load(Acquire) & !bit(cpu) == 0);
         }
         Alone { cpu, spent: false }
     }
     /// Lets the others in again.
     pub fn go(&self, mut alone: Alone) {
         let was = self.alone.swap(0, Release);
-        debug_assert_eq!(was, alone.cpu + 1, "somebody else is alone");
+        debug_assert_eq!(was, name(alone.cpu), "somebody else is alone");
         alone.spent = true;
         self.wake();
     }

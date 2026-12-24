@@ -2,6 +2,7 @@
 //! one instruction. The code is written while the mapping is writable, and runs once it no longer is.
 
 use super::{publish::publish_instructions, sys};
+use crate::count::Tally as _;
 use std::ptr::NonNull;
 
 /// Publication work performed by a JIT buffer over its lifetime.
@@ -20,9 +21,9 @@ impl PublicationWork {
     /// Work between two snapshots of the same buffer.
     pub fn since(self, earlier: Self) -> Self {
         Self {
-            publications: self.publications - earlier.publications,
-            mprotect_calls: self.mprotect_calls - earlier.mprotect_calls,
-            icache_syncs: self.icache_syncs - earlier.icache_syncs,
+            publications: self.publications.strict_sub(earlier.publications),
+            mprotect_calls: self.mprotect_calls.strict_sub(earlier.mprotect_calls),
+            icache_syncs: self.icache_syncs.strict_sub(earlier.icache_syncs),
         }
     }
 }
@@ -79,8 +80,9 @@ impl JitCodeBuffer {
         if bytes.is_empty() || bytes.len() > self.capacity {
             return None;
         }
+        let aligned = bytes.len().checked_next_multiple_of(16)?;
         if self.executable {
-            self.work.mprotect_calls += 1;
+            self.work.mprotect_calls.up(1);
             // SAFETY: the exclusive owner holds the entire live mmap allocation.
             if !unsafe {
                 sys::mprotect(
@@ -104,10 +106,10 @@ impl JitCodeBuffer {
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
         publish_instructions(dst, bytes.len()).ok()?;
         if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
-            self.work.icache_syncs += 1;
+            self.work.icache_syncs.up(1);
         }
-        self.cursor += (bytes.len() + 15) & !15;
-        self.work.mprotect_calls += 1;
+        self.cursor = self.cursor.strict_add(aligned);
+        self.work.mprotect_calls.up(1);
         // SAFETY: publication is complete and no mutable pointer escapes this owner.
         if !unsafe {
             sys::mprotect(
@@ -120,7 +122,7 @@ impl JitCodeBuffer {
             return None;
         }
         self.executable = true;
-        self.work.publications += 1;
+        self.work.publications.up(1);
         Some(dst as u64)
     }
 }

@@ -8,6 +8,7 @@ use core::marker::PhantomData;
 use core::mem::size_of;
 use core::ptr::NonNull;
 
+use crate::count::Tally as _;
 use crate::domains::HostVa;
 use crate::domains::{
     Access, Cpl, CpuAccessMode, GuestVa, PAGE_BASE_MASK_4K, PAGE_SHIFT_4K, PAGE_SIZE_4K, X86Page4K,
@@ -74,7 +75,7 @@ impl VaMatch {
         } else {
             leaf_shift
         };
-        let span_mask = !((1u64 << shift) - 1);
+        let span_mask = u64::MAX.strict_shl(shift as u32);
         let mask = match self {
             Self::Full64 => span_mask,
             Self::Low56 => span_mask & 0x00ff_ffff_ffff_ffff,
@@ -608,10 +609,10 @@ impl InlinePlaneStorage {
         let direct_entry = self.plane.entry(direct);
         if direct_entry.is_valid() && match_kind.covers(direct_entry.va_page(), va.raw(), 12) {
             self.clear_occupied_index(direct);
-            evicted += 1;
+            evicted.up(1);
         }
         if self.large_page_entries > 0 {
-            let mut i = 0;
+            let mut i = 0usize;
             while i < self.occupied.len() {
                 let slot = usize::from(self.occupied[i]);
                 let shift = self.leaf_shifts[slot];
@@ -620,12 +621,12 @@ impl InlinePlaneStorage {
                     if !entry.is_valid() || match_kind.covers(entry.va_page(), va.raw(), shift) {
                         self.clear_occupied_index(slot);
                         if entry.is_valid() {
-                            evicted += 1;
+                            evicted.up(1);
                         }
                         continue;
                     }
                 }
-                i += 1;
+                i = i.strict_add(1);
             }
         }
         evicted
@@ -1179,10 +1180,10 @@ impl SoftTlb {
         mode: CpuAccessMode,
     ) -> Option<usize> {
         if let Some(host_addr) = self.probe_readonly(va, len, access, mode) {
-            self.stats.hits += 1;
+            self.stats.hits.up(1);
             Some(host_addr)
         } else {
-            self.stats.misses += 1;
+            self.stats.misses.up(1);
             None
         }
     }
@@ -1221,21 +1222,8 @@ impl SoftTlb {
             return next;
         }
         // Renormalize on u64 wraparound so LRU ordering stays exact.
-        let mut order = [0usize; SOFT_TLB_REGIME_SLOTS];
-        let mut count = 0usize;
-        for (idx, slot) in self.regime_slots.iter().enumerate() {
-            if slot.is_some() {
-                order[count] = idx;
-                count += 1;
-            }
-        }
-        order[..count].sort_unstable_by_key(|&i| self.regime_slots[i].map_or(0, |s| s.last_used));
-        for (rank, &idx) in order[..count].iter().enumerate() {
-            if let Some(slot) = &mut self.regime_slots[idx] {
-                slot.last_used = (rank as u64) + 1;
-            }
-        }
-        self.regime_lru_clock = (count as u64) + 1;
+        let used = self.regime_slots.iter_mut().flatten();
+        self.regime_lru_clock = crate::count::renumber(used.map(|slot| &mut slot.last_used));
         self.regime_lru_clock
     }
 
@@ -1253,7 +1241,7 @@ impl SoftTlb {
     fn alloc_regime_tag(&mut self, replacing_slot: Option<usize>) -> u8 {
         if self.next_regime_tag <= TLB_MAX_REGIME_TAG {
             let tag = self.next_regime_tag;
-            self.next_regime_tag += 1;
+            self.next_regime_tag = tag.strict_add(1);
             return tag;
         }
         self.flush_planes_only();
@@ -1264,11 +1252,11 @@ impl SoftTlb {
             }
             if let Some(entry) = slot {
                 entry.tag = next;
-                next += 1;
+                next = next.strict_add(1);
             }
         }
         let allocated = next;
-        self.next_regime_tag = allocated + 1;
+        self.next_regime_tag = allocated.strict_add(1);
         allocated
     }
 
@@ -1470,7 +1458,7 @@ impl SoftTlb {
         }
         self.pending_va_len = 0;
         self.pending_va_overflow = false;
-        self.stats.full_flushes += 1;
+        self.stats.full_flushes.up(1);
         self.flush_generation = self.flush_generation.wrapping_add(1);
         self.global_flush_generation = self.global_flush_generation.wrapping_add(1);
     }
@@ -1491,7 +1479,7 @@ impl SoftTlb {
         self.active_regime = None;
         self.pending_va_len = 0;
         self.pending_va_overflow = false;
-        self.stats.full_flushes += 1;
+        self.stats.full_flushes.up(1);
         self.flush_generation = self.flush_generation.wrapping_add(1);
         self.global_flush_generation = self.global_flush_generation.wrapping_add(1);
     }
@@ -1505,7 +1493,7 @@ impl SoftTlb {
             *shift = 0;
         }
         self.write.flush_all();
-        self.stats.write_evictions += 1;
+        self.stats.write_evictions.up(1);
     }
 
     fn clear_slot_in_plane(&mut self, p: usize, idx: usize) {
@@ -1532,7 +1520,7 @@ impl SoftTlb {
                 if shift > 12 {
                     let e = self.plane_by_index(p).entries[slot];
                     if e.is_valid() {
-                        let mask = !((1u64 << shift) - 1);
+                        let mask = u64::MAX.strict_shl(u32::from(shift));
                         if (e.va_page() & mask) == (target_raw & mask) {
                             self.clear_slot_in_plane(p, slot);
                             evicted = true;
@@ -1572,7 +1560,7 @@ impl SoftTlb {
         for p in 0..3 {
             let _ = self.evict_in_plane(p, va);
         }
-        self.stats.va_evictions += 1;
+        self.stats.va_evictions.up(1);
         self.flush_generation = self.flush_generation.wrapping_add(1);
         self.record_pending_va_eviction(va);
     }
@@ -1621,7 +1609,7 @@ impl SoftTlb {
     /// Evict `va`'s 4 KiB page (and any large-page sibling covering `va`) from the `write` plane only.
     pub fn evict_write_va(&mut self, va: GuestVa) -> bool {
         let evicted = self.evict_in_plane(1, va);
-        self.stats.write_evictions += 1;
+        self.stats.write_evictions.up(1);
         evicted
     }
 

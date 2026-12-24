@@ -24,7 +24,7 @@ impl HostBytes {
         HostBytes(bytes)
     }
     pub const fn mib(n: usize) -> HostBytes {
-        HostBytes(n << 20)
+        HostBytes(1 << 20).times(n)
     }
     pub const fn get(self) -> usize {
         self.0
@@ -41,7 +41,7 @@ impl HostBytes {
         HostBytes(match bytes {
             0 => 0,
             1..0x2_0000 => {
-                let all = (bytes + 8).next_multiple_of(16);
+                let all = bytes.strict_add(8).next_multiple_of(16);
                 if all < 32 { 32 } else { all }
             }
             _ => match bytes.saturating_add(16).checked_next_multiple_of(4096) {
@@ -53,7 +53,8 @@ impl HostBytes {
     /// What a map of the standard library takes at most for each entry of `bytes`. A node has 11 places. But for the first one,
     /// at least 5 of them are taken, and at most one node in six has the addresses of 12 others besides.
     pub const fn in_a_map(bytes: usize) -> HostBytes {
-        HostBytes((HostBytes::piece(11 * bytes + 16).0 + 12 * 8 / 6).div_ceil(5))
+        let node = HostBytes::piece(bytes.strict_mul(11).strict_add(16));
+        HostBytes(node.0.strict_add(12 * 8 / 6).div_ceil(5))
     }
     /// What is left of it. Nothing, if `used` is more.
     pub const fn less(self, used: HostBytes) -> HostBytes {
@@ -79,7 +80,7 @@ impl TranslationBudget {
 
     /// The share of each of `cpus`. `None` if a CPU can't run with so little.
     pub const fn share(self, cpus: NonZeroUsize) -> Option<CpuBudget> {
-        let even = self.machine.0 / cpus.get();
+        let even = self.machine.0.strict_div(cpus.get());
         CpuBudget::new(HostBytes(if even < self.cpu.0 { even } else { self.cpu.0 }))
     }
 }
@@ -123,7 +124,7 @@ impl CpuBudget {
     /// How many pages with code each of the `regimes` remembers, so that it need not forget all its links when any page goes.
     /// There is one for each block that there may be, if all regimes are in use.
     pub const fn pages(self, regimes: usize) -> usize {
-        self.residency().blocks.get() / regimes
+        self.residency().blocks.get().strict_div(regimes)
     }
     /// What the regimes take of the host's memory for that.
     pub const fn for_pages(self, regimes: usize) -> HostBytes {

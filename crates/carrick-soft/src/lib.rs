@@ -53,6 +53,11 @@ pub mod code;
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+pub mod count;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub mod domains;
 #[cfg(all(
     target_os = "linux",

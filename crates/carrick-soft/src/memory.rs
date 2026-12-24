@@ -120,8 +120,8 @@ impl<'t> Checked<'t> {
         assert_eq!(from.len, self.len, "a move from another length");
         let apart = self.at.addr().abs_diff(from.at.addr()) >= self.len;
         if apart && way == Way::Up {
-            let mut count = self.len / width;
-            assert_eq!(count * width, self.len, "half an element");
+            assert!(self.len.is_multiple_of(width), "half an element");
+            let mut count = self.len.strict_div(width);
             macro_rules! rep {
                 ($insn:literal) => {
                     // SAFETY: `new` was promised both places. The direction flag is clear, as Rust wants it.
@@ -165,10 +165,14 @@ impl<'t> Checked<'t> {
             matches!(width, 1 | 2 | 4 | 8),
             "no string instruction has such elements"
         );
-        let count = self.len / width;
-        assert_eq!(count * width, self.len, "half an element");
+        assert!(self.len.is_multiple_of(width), "half an element");
+        let count = self.len.strict_div(width);
         for i in 0..count {
-            let off = width * if way == Way::Up { i } else { count - 1 - i };
+            let i = match way {
+                Way::Up => i,
+                Way::Down => count.strict_sub(i).strict_sub(1),
+            };
+            let off = width.strict_mul(i);
             // SAFETY: `off` is less than `len`.
             f(unsafe { self.at.add(off) }, off);
         }
@@ -199,8 +203,8 @@ enum Now {
 unsafe fn pieces(from: *const u8, to: *mut u8, len: usize, guest: *mut u8, now: Now) {
     let mut done = 0;
     while done < len {
-        let left = len - done;
-        let place = guest.addr() + done;
+        let left = len.strict_sub(done);
+        let place = guest.addr().strict_add(done);
         let aligned = place.is_multiple_of(16);
         // SAFETY: `n` is never more than what is left.
         unsafe {
@@ -213,7 +217,7 @@ unsafe fn pieces(from: *const u8, to: *mut u8, len: usize, guest: *mut u8, now: 
                         crate::linger();
                     }
                     one(from.add(8), to.add(8), 8);
-                    done += 16;
+                    done = done.strict_add(16);
                     continue;
                 }
                 16.. if aligned => 16,
@@ -226,7 +230,7 @@ unsafe fn pieces(from: *const u8, to: *mut u8, len: usize, guest: *mut u8, now: 
                 Now::Store => put(from, to, n),
                 Now::Load => one(from, to, n),
             }
-            done += n;
+            done = done.strict_add(n);
         }
     }
 }
