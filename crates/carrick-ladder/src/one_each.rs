@@ -19,6 +19,7 @@ use core::{
     hint::spin_loop,
     mem::MaybeUninit,
     ops::Range,
+    ptr::from_ref,
     sync::atomic::{
         AtomicBool, AtomicPtr, AtomicU32, AtomicU64,
         Ordering::{Acquire, Relaxed, Release, SeqCst},
@@ -54,6 +55,8 @@ struct OneCpu {
     then: UnsafeCell<[Option<Then>; 2]>,
     clock: UnsafeCell<MaybeUninit<Timers<OneEach>>>,
     counts: [AtomicU64; Count::ALL],
+    /// How many of the spinlocks on the machine's memory it holds.
+    has_memory: AtomicU32,
 }
 /// This machine. There is one in a guest, and one in a process.
 struct All {
@@ -73,6 +76,7 @@ static ALL: All = All {
             list: DrainList::new(),
             then: UnsafeCell::new([None, None]),
             clock: UnsafeCell::new(MaybeUninit::uninit()),
+            has_memory: AtomicU32::new(0),
             counts: [const { AtomicU64::new(0) }; Count::ALL],
         }
     }; MAX_CPUS],
@@ -145,6 +149,11 @@ impl OneEach {
             // SAFETY: `during` takes it away before the closure goes, and nobody else calls it.
             unsafe { call(what) }
         }
+    }
+    /// Whether this CPU holds one of the locks on the machine's memory. Then it may not wait for another CPU, because that one may
+    /// want some too.
+    pub fn has_the_memory() -> bool {
+        here().has_memory.load(Relaxed) > 0
     }
     /// Over all CPUs. Exact once they have finished.
     pub fn counts() -> [u64; Count::ALL] {
@@ -268,6 +277,9 @@ impl RawLock for OwnLock {
         OwnLock(SpinLock::new())
     }
     unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+        let memory = ALL.memory.get().cast::<OwnLock>().cast_const();
+        let end = ALL.memory.get().wrapping_add(1).cast::<OwnLock>();
+        let of_memory = u32::from((memory..end.cast_const()).contains(&from_ref(self)));
         // SAFETY: the caller's.
         unsafe {
             self.0.hold_with(
@@ -275,7 +287,13 @@ impl RawLock for OwnLock {
                     OneEach::here_is(Place::Spins);
                     spin_loop()
                 },
-                f,
+                || {
+                    let has_memory = &here().has_memory;
+                    has_memory.fetch_add(of_memory, Relaxed);
+                    let done = f();
+                    has_memory.fetch_sub(of_memory, Relaxed);
+                    done
+                },
             )
         }
     }

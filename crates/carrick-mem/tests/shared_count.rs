@@ -86,6 +86,8 @@ enum Way {
     ARelaxedLook,
     /// It lets go of the list, and doesn't say what it did there.
     ARelaxedGoodbye,
+    /// It looks at the page's count first, and at the list's after that.
+    ThePageFirst,
 }
 impl Listed {
     fn page_goes(&self) {
@@ -128,6 +130,8 @@ impl Listed {
         } else {
             Acquire
         };
+        // Asked before the list. All others ask after that.
+        let too_early = (way == Way::ThePageFirst).then(|| self.page.count.load(Acquire));
         let is_ours = self.list.load(look) == 1;
         if !is_ours {
             // A list of its own, which names the same page.
@@ -144,7 +148,8 @@ impl Listed {
                 self.list_goes(way)
             }
         }
-        if self.page.count.load(Acquire) == 1 {
+        let count = || self.page.count.load(Acquire);
+        if too_early.filter(|_| is_ours).unwrap_or_else(count) == 1 {
             // SAFETY: only our list names it, and nobody else has that.
             let was = self.page.page.with_mut(|page| unsafe {
                 *page += mine;
@@ -205,5 +210,6 @@ carrick_model::stops! {
     control_a_relaxed_look_at_a_list = || both_write_through_one_list(Way::ARelaxedLook), RACE;
     control_a_relaxed_goodbye_to_a_list = || both_write_through_one_list(Way::ARelaxedGoodbye), RACE;
     control_a_page_is_counted_too_late = || both_write_through_one_list(Way::CountsTooLate), "assertion `left == right` failed: one sees what the other wrote";
+    control_the_page_is_asked_first = || both_write_through_one_list(Way::ThePageFirst), RACE;
     control_both_look_who_is_last = || both_write_through_one_list(Way::LooksIfItsTheLast), "assertion `left == right` failed: how often the page went back";
 }

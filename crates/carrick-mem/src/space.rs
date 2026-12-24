@@ -730,8 +730,9 @@ impl<S: Sys> Front<S> {
     /// mapping may reach them ([`Rooms::lists`]).
     fn take_out(&mut self, turn: VaRange, out: &mut Shootdown<'_, S>) {
         let block = must(self.blocks.get_mut(&BlockNr::of(turn.start)), NO_SLOT);
-        let slots = block.list.slots_mut().into_iter().flatten();
-        for slot in slots.skip(place(turn.start)).take(turn.pages.0) {
+        let slots = block.list.slots_mut();
+        let slots = slots.and_then(|slots| slots.get_mut(place(turn.start)..));
+        for slot in slots.into_iter().flatten().take(turn.pages.0) {
             if slot.frame().is_some() {
                 Front::replace(slot, PageSlot::empty(), out)
             }
@@ -1598,7 +1599,7 @@ pub enum AccessError {
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum MapError {
-    /// Not for the list of mappings. For pages nobody takes any here.
+    /// Not for the list of mappings, nor for a list of the space's own pages. For the pages themselves nobody takes any here.
     NoMemory,
     /// The object can't give these rights, or part of the range isn't mapped. Or it isn't whole pages
     /// in the user half.
@@ -1749,7 +1750,8 @@ impl<S: Sys> Mappings<'_, S> {
     /// Whatever was in `range` is gone, and this is there. It takes addresses, and no memory for pages: each comes with its
     /// first touch, and is all zeros.
     ///
-    /// Only a kill can stop it in the middle. Without memory for the list, nothing has changed.
+    /// Only a kill can stop it in the middle. Without memory for the list of mappings, or for a list of its own for pages that
+    /// another space has too, nothing has changed.
     pub fn map(
         &mut self,
         at: &mut At<'_, ChangeL>,
@@ -1781,7 +1783,8 @@ impl<S: Sys> Mappings<'_, S> {
     /// Nothing need be there.
     ///
     /// Only a kill can stop it in the middle. Without memory nothing has changed. It needs some only if a mapping is cut, because
-    /// then the list gets longer.
+    /// then the list gets longer. Pages that another space has too need none: at worst they stay in the list that both have,
+    /// where nobody sees them ([`Rooms::lists`]).
     pub fn unmap(
         &mut self,
         at: &mut At<'_, ChangeL>,

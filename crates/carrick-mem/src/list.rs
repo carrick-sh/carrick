@@ -67,7 +67,7 @@ impl<S: Sys> List<S> {
             frame: self.frame,
             from: PhantomData,
         });
-        dawdle()
+        dawdle(self)
     }
     /// Names the pages that `old` has in these places, and counts each once more. Nothing was there in this one, and no other
     /// space has it.
@@ -99,7 +99,7 @@ impl<S: Sys> Drop for List<S> {
             empty(count.frame())
         }
         if wrong!(LooksIfItsTheLast) {
-            dawdle()
+            dawdle(self)
         }
         count.let_go(|frame| {
             if !wrong!(LooksIfItsTheLast) {
@@ -108,8 +108,10 @@ impl<S: Sys> Drop for List<S> {
         })
     }
 }
-/// For the mistakes: another CPU has to come in between, and without this that would be a matter of luck.
-pub(crate) fn dawdle() {
+/// For the mistakes: another CPU has to come in between. So this one takes its time, and looks at the list once more. A test on
+/// the fake CPU can stop it at any look.
+fn dawdle<S: Sys>(list: &List<S>) {
+    list.slots();
     (0..2_000).for_each(|_| hint::spin_loop())
 }
 
@@ -128,10 +130,11 @@ impl<S: Sys> Others<'_, S> {
     pub(crate) fn have(&self, page: &PageSlot<S>) -> bool {
         if wrong!(ThePageIsAskedFirst) {
             let page = page.is_shared();
-            dawdle();
+            dawdle(self.list);
             return page || self.list.is_shared();
         }
-        self.have_all && !wrong!(OnlyThePageIsAsked) || page.is_shared()
+        let have_all = self.have_all && !wrong!(OnlyThePageIsAsked);
+        have_all || page.is_shared() && !wrong!(OnlyTheListIsAsked)
     }
 }
 

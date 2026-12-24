@@ -1361,7 +1361,7 @@ fn places_that_come_and_go(cx: &mut Cx) {
     let before = frames(cx);
     let child = shared_tests::fork(cx, &space);
     assert_eq!(frames(cx) - before, 1, "frames for a child with one page");
-    // It has touched nothing, so there isn't even a page table. The list that it needed for this goes with its last page.
+    // It has touched nothing, so there isn't even a page table. It gives back its share of the list as a whole, and needs none of its own.
     unmap(cx, &child, range(va(STAYS), 2)).expect("a whole one");
     assert_eq!(frames(cx) - before, 1, "frames for a child with nothing");
     drop(child);
@@ -1395,7 +1395,7 @@ fn places_that_come_and_go(cx: &mut Cx) {
     sees(cx, &space, va(STAYS), 7)
 }
 /// How many bytes the heap has once its end has been asked to be there.
-fn end_of_heap(cx: &mut Cx, space: &Space, start: UserVa, to: UserVa) -> u64 {
+pub fn end_of_heap(cx: &mut Cx, space: &Space, start: UserVa, to: UserVa) -> u64 {
     let end = move_heap(space, &mut cx.at, &cx.me, Some(to));
     end.expect("nobody kills it").get() - start.get()
 }
