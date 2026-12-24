@@ -33,8 +33,8 @@ use std::{
 
 /// It checks its own laws.
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
-/// Far longer than any of them takes. On our own arm64 CPU that was 17 s once, for `inherits`.
-const HANGS: Duration = Duration::from_secs(60);
+/// Longer than any of them takes. `inherits` on our own arm64 CPU comes nearest: 17 s, on GitHub's Arm machine.
+const HANGS: Duration = Duration::from_secs(20);
 /// Longer than if every one of them hung.
 const LIMIT: Duration = Duration::from_secs(3_600);
 /// How often somebody looks whether a program has asked for what isn't there.
