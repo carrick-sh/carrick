@@ -306,74 +306,78 @@ impl ImageBytes {
     /// `None` if any of it is behind the end of this image. A `Piece` doesn't say which image it's from.
     pub fn piece(&self, what: Piece) -> Option<&'static [u8]>;
     /// The page with this number of a file. `None` behind the file's last page.
-    pub fn frame(&self, file: Piece, page: PageNr) -> Option<Frame>;
+    pub fn frame(&self, file: FileBytes, page: PageNr) -> Option<Frame>;
 }
 ```
 
-A `Piece` is a place that has been checked, and only `carrick_wire::image` makes one (3.2). The first is `Piece::HEAD`, for the head. `Tables` gives all others. So no number from the file gets to `ImageBytes` unchecked, and `frame` can't give out a page of the tables or of another file.
+A `Piece` is a place that has been checked, and only `carrick_wire::image` makes one (3.2). The first is `Piece::HEAD`, for the head. `Tables` gives all others. So no number from the file gets to `ImageBytes` unchecked. Only a `What::File` has a `FileBytes`, and `frame` takes nothing else, so it can't give out a page of the tables or of another file.
 
 The safety argument for `piece` is `ImageFile`'s contract (`crates/carrick-machine/src/ram.rs:265`): nobody writes to or shortens the file while it's mapped. Only `carrick-files` calls it. A line in `clippy.toml` forbids it everywhere else, so that `exec` can't use an image's address by accident.
 
-**`carrick-files`,** which 3.3 fills in:
+**`carrick-files`,** which 3.3 brings:
 
 ```rust
 /// The packer and the reader of layers use the same types (3.2).
-pub use carrick_wire::{WallTime, image::{BadImage, BadName, Name}};
+pub use carrick_wire::{WallTime, image::{BadImage, BadName, Name, OwnerBytes}};
 
-/// Everything under one root.
-pub struct Tree<S: Sys> { /* private */ }
-impl<S: Sys> Tree<S> {
-    /// Looks at the head of the packed file, and whether node 1 is a folder. A bad one is a refused launch, with
-    /// `StartError::BadProgram`.
-    pub fn of_image(bytes: ImageBytes) -> Result<Tree<S>, BadImage>;
-    pub fn root(&self) -> Node<S>;
-}
-
-/// One file, folder, link or device. Cheap to clone. It stays usable for as long as somebody has it.
-pub struct Node<S: Sys> { /* private: in this slice, a tree and a number */ }
+/// One file, folder, link or device. A small value, cheap to clone, and usable for as long as somebody has it.
+pub struct Node<S: Sys> { /* private: in this slice, an image and a number */ }
 
 pub struct FileId { pub tree: TreeId, pub nr: u64 }
 pub enum Kind { File, Folder, Link, Special }
 pub struct Attr {
-    pub id: FileId, pub kind: Kind, pub size: u64, pub links: u32, pub modified: WallTime,
+    pub id: FileId,
+    /// This one counts, also if the owner's bytes say something else.
+    pub kind: Kind,
+    pub size: u64, pub links: u32, pub modified: WallTime,
     /// May anybody run it? For a kind of program that has no other rights.
     pub runnable: bool,
     /// What only the kind that wrote it understands.
-    pub owner: [u8; 24],
+    pub owner: OwnerBytes,
 }
-/// A number for each `Tree` of a machine, from a counter, so that two images never look like one.
-pub struct TreeId(u64);
-/// A place in a folder's list. 0 is its beginning, and `n` is behind the `n`th name.
+/// Another one for each image, and the same for all containers of one image: 1 to 8,192, by its place in the area for images
+/// (`ImageBytes::number`). Trees of other kinds count from there.
+pub struct TreeId(/* private */);
+/// Where a list goes on: behind one name, whatever has been added or removed since. 0 is the beginning. That it's a number,
+/// and which one, says nothing.
 pub struct Mark(pub u64);
-/// Why something with a file came to nothing.
-pub enum FileEnd { Ended(Ended), NoMemory, Damaged }
+pub struct Listed<'a> { pub name: Name<'a>, pub nr: u64, pub kind: Kind, pub mark: Mark }
+pub struct Called<S: Sys> { pub above: Node<S>, pub name: Bytes<S> }
+/// Why something with a file came to nothing. `OtherKind`: it isn't of the kind that can do this.
+pub enum FileEnd { Ended(Ended), NoMemory, Damaged, OtherKind }
+pub enum ReadEnd { File(FileEnd), Memory(AccessError) }
 
 impl<S: Sys> Node<S> {
+    /// Looks at the head of the packed file, and whether node 1 is a folder. A bad one is a refused launch, with
+    /// `StartError::BadProgram`.
+    pub fn root_of(image: ImageBytes) -> Result<Node<S>, BadImage>;
     pub fn id(&self) -> FileId;
+    pub fn attr<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, until: Until) -> Result<Attr, FileEnd>;
+    /// What has this name in a folder. It never follows a link.
     pub fn lookup<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, name: Name<'_>, until: Until)
         -> Result<Option<Node<S>>, FileEnd>;
-    /// The root's parent is the root.
+    /// The folder that a folder is in. The root's is the root.
     pub fn parent<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, until: Until) -> Result<Node<S>, FileEnd>;
-    pub fn attr<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, until: Until) -> Result<Attr, FileEnd>;
-    /// To a program. Less than it wants only at the end of the file, or because of the program's own memory.
+    /// The same, and its name there. `None` for the root.
+    pub fn called<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, until: Until)
+        -> Result<Option<Called<S>>, FileEnd>;
+    /// The names in a folder behind `after`, until `each` breaks off. In the order of their bytes, without `.` and `..`.
+    pub fn list<H: MayWaitForever, B>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, after: Mark, until: Until,
+        each: impl FnMut(&mut At<'_, H>, Listed<'_>) -> ControlFlow<B>) -> Result<ControlFlow<B>, FileEnd>;
+    /// To a program: as many bytes as `to` has left. It gives fewer only at the end of the file.
     pub fn read<H: MayWaitForever, L: Iterator<Item = UserRange>>(&self, at: &mut At<'_, H>, me: &Current<'_, S>,
         from: u64, to: &mut Transfer<'_, S, L>, until: Until) -> Result<usize, ReadEnd>;
     /// For the kernel's own eyes: the head of a program, and the first line of a script.
     pub fn look_at<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, from: u64, to: &mut [u8], until: Until)
         -> Result<usize, FileEnd>;
-    /// Where a link leads. All of it, or `FileEnd`.
+    /// Where a link leads. All of it: 1 to 4095 bytes without a zero.
     pub fn target<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, until: Until) -> Result<Bytes<S>, FileEnd>;
-    /// What is in a folder, behind `after`. `each` says whether it wants more. `.` and `..` aren't among them.
-    pub fn list<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, after: Mark, until: Until,
-        each: impl FnMut(&mut At<'_, H>, Listed<'_>) -> bool) -> Result<(), FileEnd>;
-    /// What a folder is called in its parent.
-    pub fn called<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>, until: Until) -> Result<Bytes<S>, FileEnd>;
-    /// For a mapping. Whoever maps the file twice gets pages that agree.
+    /// For a mapping. Whoever maps the file twice gets pages that agree. **3.4 adds this one.**
     pub fn object<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<Ref<MemObject<S>>, FileEnd>;
 }
-pub struct Listed<'a> { pub name: Name<'a>, pub nr: u64, pub kind: Kind, pub mark: Mark }
-pub enum ReadEnd { File(FileEnd), Memory(AccessError) }
 ```
+
+#4845 has the reasons for each, and what Linux answers in the cases that lead here.
 
 **To a program, from bytes that nobody changes.** `Transfer::put` wants memory that somebody may write to, and an image's isn't. So 3.2 brings `Transfer::put_bytes(at, me, from: &[u8])`, and `Node::read` uses that.
 
@@ -450,7 +454,7 @@ The whole is filled up to 2 MiB, because `ImageFile::open` wants whole blocks (`
 - **A node's number is its place in the table plus 1,** and the root is 1. They go folder by folder, by name: the root, what is in it, what is in the first of its folders, and so on. Who was added first doesn't matter. Only where a file's bytes lie depends on the order of the files, because they are written as they come and nobody knows before how many there will be. 3.8 always has the order of the layers. This is what programs see as the inode's number. So it's the same in each container and each run, and it's never 0, which readdir's users take for a deleted entry *(inferred)*.
 - **The zeros behind the end of a file are part of the format.** A program that maps the file sees them. Linux promises the same (mmap(2)), and showed it *(asked)*.
 - **Each file begins at a page,** because any file can be mapped. The price is small: all 39,651 files under `/usr` of one Debian machine need 2.7% more room in whole pages, and Alpine's small image 3.1% *(asked)*.
-- **What it leaves out:** extended attributes. No call of this slice reads one, and slice 6 has `listxattr`. The version changes then, and images are packed again.
+- **What it leaves out:** extended attributes. No call of this slice reads one, and slice 6 has `listxattr`. The version changes then, and images are packed again. `docs/linux.md` says it.
 
 **The owner's 24 bytes** are a record in `carrick-linux-abi`, because only Linux reads them. All four types are there *(code: `records.rs`)*:
 
@@ -537,7 +541,7 @@ pub struct LaunchSpec { /* as it is, and: */ pub image: Option<Arc<File>> }   //
 
 ### 3.3 Names, nodes and reading (C)
 
-*Files:* `crates/carrick-files/src/{lib,name,tree,image,node}.rs`, its `mistakes.rs`.
+*Files:* `crates/carrick-files/src/{lib,image,node}.rs`, its `mistakes.rs`.
 
 **`Node` is a value: which tree, and which number.** There's no object for each open file, no table of nodes, no count and no lock. A walk allocates nothing for a step. *Why:* the packed file already is what a cache of names would be, sorted and in memory. A second copy would need a lock and an owner, and slice 9 forbids one for host folders anyway. So the answer to "who owns the dentry cache" is: **there is none, and the packed file is the directory.**
 
@@ -545,12 +549,12 @@ This differs from the fifth trace in `DESIGN.md`, section 5, where a lookup retu
 
 - **A lookup is a binary search** in the folder's part of the names, by bytes. It's exact: `Makefile` isn't `makefile`.
 - **Whatever is read from the packed file is checked,** each time: numbers against the tables, places against the length. What is wrong is `FileEnd::Damaged`, and a program hears EIO. *Why each time:* the file lies on the host's disk, which can be damaged, and checking all of it at the launch would touch every page of the tables. The kernel never stops for it, because an image comes from outside. This crate can't contain `unsafe` code (`core.md:967`).
-- **A name can lead to a folder that is somewhere else, or above.** Each record is right by itself then, so only whoever goes from one to the next can see it. A lookup that arrives at a folder compares its `parent()` and `own_name()` with the way that it came, and anything else is `Damaged`. So no folder is below itself. In the same way `list` finds names that are out of order. A search by halves among such names ends as always, and may not find one.
+- **A name can lead to a folder that is somewhere else, or above.** Each record is right by itself then, so only whoever goes from one to the next can see it. A lookup that arrives at a folder compares its `parent()` and `own_name()` with the way that it came, and anything else is `Damaged`. So does `list`. So no folder is below itself, and whoever has a folder can go up from it without another look. `list` also finds names that are out of order, also if the list was broken off between the two. A search by halves among such names ends as always, and may not find one.
 - **`read` copies from the image's page straight into the program's,** with `Transfer::put_bytes`. That is one copy (BYTES).
-- **It copies as much as it's asked for, however long that is.** A program can ask for 2 GiB at once, and somebody has to breathe in between. This crate can't, because signals are Linux's. 3.5 has it.
-- **`list` gives names in the order of their bytes.** On Linux the order is arbitrary *(asked, on tmpfs)*, so nobody can count on another one. `Listed::mark` is the place *behind* that name, so a later call that gets it as `after` goes on with the next. `getdents64` adds `.` and `..`, which are Linux's.
+- **It copies as much as it's asked for, however long that is.** A program can ask for 2 GiB at once, and somebody has to breathe in between. This crate can't, because signals are Linux's. 3.5 cuts a long read into stretches. In the same way, whoever lists a large folder breaks off after some hundred names, breathes, and goes on from the mark.
+- **`list` gives names in the order of their bytes.** On Linux the order is arbitrary *(asked, on tmpfs)*, so nobody can count on another one. `Listed::mark` is *behind* that name, so a later call that gets it as `after` goes on with the next. In an image it's the name's place. A folder that can change (slice 6) may take other numbers. `getdents64` adds `.` and `..`, which are Linux's.
 
-*Tests:* on the host, over `Image::pack`: `every_name_is_found_and_no_other`; `a_lookup_never_leaves_its_folder`; `each_word_changed`: one number after another in a small packed file is changed, and every operation ends with an answer; `list_goes_on_where_it_was`. *Planted:* `ASearchMissesTheLastName`, `ANumberIsTrusted`, `TheRootHasNoParent`, `ReadGoesPastTheEnd`.
+*Tests* (`carrick-ladder/tests/files.rs`), over packed images on the fake CPU: `every_name_is_found_and_no_other`; `a_lookup_never_leaves_its_folder`; `each_word_changed`: one number after another in a small packed file is changed, and every operation ends with an answer; `two_wrong_numbers_are_damage` and `any_numbers_get_an_answer`: the same with several at once; `a_folder_says_the_way_to_it`; `the_roots_parent_is_the_root`; `list_goes_on_where_it_was`; `names_out_of_order_are_noticed`; `a_read_ends_with_the_file`; `another_kind_is_an_answer`; `a_zero_in_a_link_is_damage`; `each_image_has_another_number`. *Planted:* `ASearchMissesTheLastName`, `ASearchGoesNextDoor`, `ANumberIsTrusted`, `AnyWayIsRight`, `TheRootHasNoParent`, `AMarkIsTheNameItself`, `AnyOrderWillDo`, `ACallForgetsTheOrder`, `ReadGoesPastTheEnd`, `AFolderReadsAsAnEmptyFile`, `AZeroIsALetter`, `AllImagesAreOne`.
 
 *Leaves out:* writing, scratch, host folders.
 
@@ -558,7 +562,7 @@ This differs from the fifth trace in `DESIGN.md`, section 5, where a lookup retu
 
 *Stop if* this crate needs anything that only Linux wants (`DESIGN.md`, section 7, slice 3, "Stop if"). `..`, links and permissions aren't in it. `runnable` and `parent` are, because every kind of program wants them.
 
-*Done when* the toy personality opens a flat name in the same image, and reads the same bytes as `first_file`.
+*Done when* the toy personality opens a flat name in an image, and reads its bytes (`toy_image`, and `each_program_reads_its_own_image` on the fake CPU).
 
 ---
 

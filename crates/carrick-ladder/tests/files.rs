@@ -1,0 +1,835 @@
+//! `carrick-files` over packed images, as the kernel uses it. The machine is the fake CPU's, and its host maps the files.
+use carrick_arch::{PAGE, Pages, Rights, UserVa};
+use carrick_files::{Attr, Called, FileEnd, Kind, Listed, Mark, Name, ReadEnd};
+use carrick_ladder::{
+    alone::alone,
+    fake_cpu::{Fake, FakeCpu, Setup},
+    one_each::own_errands,
+};
+use carrick_linux::{
+    About, Contents, Device, Gid, Image, Mode, Packer, Special, TreePath, Uid, WallTime,
+};
+use carrick_mem::{AccessError, ImageBytes, Mapped, NewMapping, Space, Transfer, UserRange};
+use carrick_sync::{At, Current, Top, Until};
+use carrick_wire::{
+    Cursor, Gpa, Racy, Record, bytes_of,
+    image::{BLOCK, NodeNr, PackedHead, PackedName, PackedNode, Piece, Tables, What},
+};
+use std::{
+    collections::BTreeSet,
+    env,
+    fs::{self, File},
+    ops::ControlFlow,
+    os::unix::fs::FileExt,
+    process,
+};
+
+type Node = carrick_files::Node<Fake>;
+/// A thread of the kernel.
+struct Cx<'a, 'b, 'c> {
+    at: &'a mut At<'b, Top>,
+    me: &'a Current<'c, Fake>,
+}
+/// Miri can't map a file, so it runs none of these.
+fn in_the_kernel(name: &str, test: impl Fn(&mut Cx<'_, '_, '_>) + Sync) {
+    alone(name, || {
+        let setup = Setup {
+            cpus: 1,
+            ram: 32 << 20,
+            drain: own_errands,
+        };
+        Fake::run(setup, |_, at, me| test(&mut Cx { at, me }));
+    })
+}
+impl Cx<'_, '_, '_> {
+    fn attr(&mut self, of: &Node) -> Result<Attr, FileEnd> {
+        of.attr(self.at, self.me, Until::default())
+    }
+    fn lookup(&mut self, folder: &Node, name: &[u8]) -> Result<Option<Node>, FileEnd> {
+        let name = Name::new(name).expect("a name");
+        folder.lookup(self.at, self.me, name, Until::default())
+    }
+    /// A path from the root, one name after the other.
+    fn go(&mut self, root: &Node, path: &str) -> Node {
+        path.split('/').fold(root.clone(), |here, name| {
+            let there = self
+                .lookup(&here, name.as_bytes())
+                .expect("it isn't damaged");
+            there.unwrap_or_else(|| panic!("{path} isn't there"))
+        })
+    }
+    fn target(&mut self, link: &Node) -> Result<Vec<u8>, FileEnd> {
+        let way = link.target(self.at, self.me, Until::default())?;
+        Ok(way.to_vec())
+    }
+    fn parent(&mut self, folder: &Node) -> Result<Node, FileEnd> {
+        folder.parent(self.at, self.me, Until::default())
+    }
+    fn called(&mut self, folder: &Node) -> Result<Option<Called<Fake>>, FileEnd> {
+        folder.called(self.at, self.me, Until::default())
+    }
+    /// Up to `most` names behind `after`, and where the next call would go on.
+    fn list(
+        &mut self,
+        folder: &Node,
+        after: Mark,
+        most: usize,
+    ) -> Result<(Listing, Mark), FileEnd> {
+        let (mut all, mut mark) = (Vec::new(), after);
+        let each = |_: &mut At<'_, _>, one: Listed<'_>| {
+            all.push((one.name.bytes().to_vec(), one.nr, one.kind));
+            mark = one.mark;
+            match all.len() < most {
+                true => ControlFlow::Continue(()),
+                false => ControlFlow::Break(()),
+            }
+        };
+        let end = folder.list(self.at, self.me, after, Until::default(), each)?;
+        assert_eq!(end.is_break(), all.len() == most, "it says who broke off");
+        Ok((all, mark))
+    }
+    fn look_at(&mut self, file: &Node, from: u64, len: usize) -> Result<Vec<u8>, FileEnd> {
+        let mut to = vec![0; len];
+        let n = file.look_at(self.at, self.me, from, &mut to, Until::default())?;
+        to.truncate(n);
+        Ok(to)
+    }
+}
+/// The name, the number and the kind of each.
+type Listing = Vec<(Vec<u8>, u64, Kind)>;
+
+const ABOUT: About = About {
+    user: Uid(7),
+    group: Gid(8),
+    mode: Mode(0o640),
+    modified: WallTime(-3),
+};
+fn at(path: &str) -> TreePath {
+    TreePath::new(path).expect("a path")
+}
+fn here(text: &[u8]) -> Contents<'static> {
+    Contents::Here(text.into())
+}
+fn packed(fill: impl FnOnce(&mut Packer<'_>)) -> Image {
+    let mut packer = Packer::new();
+    fill(&mut packer);
+    Image::of(packer).expect("room for a small file")
+}
+/// Links that lead to their own names, so whoever has one knows which it is. They take no page each.
+fn folder_of_links(packer: &mut Packer<'_>, path: &str, names: &[String]) {
+    packer.folder(&at(path), ABOUT).expect("a new folder");
+    for name in names {
+        let path = at(&format!("{path}/{name}"));
+        packer
+            .link(&path, ABOUT, name.as_bytes())
+            .expect("a new name")
+    }
+}
+/// The host maps the file, and the kernel hears where.
+fn mapped(file: &File) -> ImageBytes {
+    let there = FakeCpu::map_image(file);
+    let len = there.end.0 - there.start.0;
+    ImageBytes::new::<Fake>(there.start, len).expect("it's in its area")
+}
+fn root_of(image: &Image) -> Node {
+    Node::root_of(mapped(image.file())).expect("a good image")
+}
+
+/// The bytes of a small packed file, to be damaged. What lies behind these is zero.
+struct Whole {
+    all: Vec<u8>,
+    tables: Tables,
+}
+impl Whole {
+    fn of(image: &Image) -> Whole {
+        let len = image.file().metadata().expect("its length").len();
+        let mut all = vec![0; len as usize];
+        image.file().read_exact_at(&mut all, 0).expect("its bytes");
+        let head: PackedHead = Cursor::new(&all).take().expect("a head");
+        let tables = head.tables(len).expect("a good head");
+        assert_eq!(len, BLOCK, "a small one");
+        let last = all.iter().rposition(|byte| *byte != 0);
+        all.truncate(last.expect("a head") + 1);
+        Whole { all, tables }
+    }
+    fn record<T: Record>(&self, at: Option<Piece>) -> (usize, T) {
+        let at = at.expect("it's there").at() as usize;
+        let record = Cursor::new(&self.all[at..]).take();
+        (at, record.expect("it's inside"))
+    }
+    /// Where a node is in the file.
+    fn node(&self, nr: u64) -> usize {
+        self.record::<PackedNode>(self.tables.node(number(nr))).0
+    }
+    /// Where name number `place` of a folder is in the file.
+    fn name(&self, folder: u64, place: u32) -> usize {
+        let (_, node) = self.record(self.tables.node(number(folder)));
+        let Some(What::Folder(folder)) = self.tables.what(number(folder), &node) else {
+            panic!("it's a folder")
+        };
+        let name = self.tables.name(folder.name(place).expect("a name"));
+        self.record::<PackedName>(name).0
+    }
+    fn with(&self, change: impl FnOnce(&mut [u8])) -> Vec<u8> {
+        let mut all = self.all.clone();
+        change(&mut all);
+        all
+    }
+}
+fn number(nr: u64) -> NodeNr {
+    let nr = u32::try_from(nr).expect("a small number");
+    Cursor::new(bytes_of(&nr)).take().expect("as long as one")
+}
+/// Where these are in a [`PackedName`].
+const LENGTH: usize = 8;
+const LEADS_TO: usize = 12;
+/// And in a [`PackedNode`].
+const KIND: usize = 0;
+const PARENT: usize = 12;
+const SIZE: usize = 16;
+const PLACE: usize = 24;
+const OWN: usize = 40;
+
+/// Many images of one block each, one behind the other in one file.
+struct Many {
+    file: File,
+    many: u64,
+}
+impl Many {
+    fn new() -> Many {
+        let path = env::temp_dir().join(format!("carrick-files-{}", process::id()));
+        let mut how = File::options();
+        let file = how.read(true).write(true).create_new(true).open(&path);
+        fs::remove_file(&path).expect("nobody else needs its name");
+        let file = file.expect("a new file");
+        Many { file, many: 0 }
+    }
+    fn add(&mut self, image: &[u8]) {
+        let first = self.many * BLOCK;
+        self.file.write_all_at(image, first).expect("room for it");
+        self.many += 1;
+        self.file.set_len(self.many * BLOCK).expect("room for it");
+    }
+    fn mapped(&self) -> impl Iterator<Item = ImageBytes> {
+        let first = FakeCpu::map_image(&self.file).start.0;
+        (0..self.many).map(move |nr| {
+            let image = ImageBytes::new::<Fake>(Gpa(first + nr * BLOCK), BLOCK);
+            image.expect("it's in its area")
+        })
+    }
+}
+fn damaged(image: Vec<u8>) -> Node {
+    let mut one = Many::new();
+    one.add(&image);
+    let image = one.mapped().next().expect("the only one");
+    Node::root_of(image).expect("the head and the root are as they were")
+}
+
+/// Folders of any size, and beside each name also those that differ from it by a letter.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn every_name_is_found_and_no_other() {
+    in_the_kernel("every_name_is_found_and_no_other", |cx| {
+        let sizes = [0, 1, 2, 3, 3000];
+        let names = |n: u32| (0..n).map(|i| format!("{:x}", i * 7919 % 100_003));
+        let image = packed(|packer| {
+            for n in sizes {
+                folder_of_links(packer, &format!("/{n}"), &names(n).collect::<Vec<_>>())
+            }
+        });
+        let root = root_of(&image);
+        for n in sizes {
+            let there: BTreeSet<Vec<u8>> = names(n).map(String::into_bytes).collect();
+            assert_eq!(there.len(), n as usize, "each name is another one");
+            let folder = cx.go(&root, &n.to_string());
+            let near = there.iter().flat_map(|name| {
+                let (last, rest) = name.split_last().expect("a letter");
+                let other = |last: u8| [rest, &[last]].concat();
+                let longer = [&name[..], b"0"].concat();
+                let all = [other(last - 1), other(last + 1), longer, rest.to_vec()];
+                all.into_iter()
+                    .chain([name.clone(), name.to_ascii_uppercase()])
+            });
+            for name in near.chain([b"a".to_vec(), b"\xff".to_vec()]) {
+                // A zero without its last letter is empty, and the letter before 0 is a slash.
+                if Name::new(&name).is_err() {
+                    continue;
+                }
+                let found = cx.lookup(&folder, &name).expect("it isn't damaged");
+                let found = found.map(|link| cx.target(&link).expect("where it leads"));
+                let should = there.get(&name);
+                let text = name.escape_ascii();
+                assert_eq!(found.as_ref(), should, "{text} is in a folder of {n}");
+            }
+        }
+    })
+}
+/// All names lie in one table, and those of the next folder come right behind a folder's own.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn a_lookup_never_leaves_its_folder() {
+    in_the_kernel("a_lookup_never_leaves_its_folder", |cx| {
+        let folders = [("a", "12"), ("b", "3"), ("c", ""), ("d", "4"), ("e", "56")];
+        let names = |all: &str| all.chars().map(String::from).collect::<Vec<_>>();
+        let image = packed(|packer| {
+            for (folder, all) in folders {
+                folder_of_links(packer, &format!("/{folder}"), &names(all))
+            }
+        });
+        let root = root_of(&image);
+        for (folder, all) in folders {
+            let its = cx.go(&root, folder);
+            for name in names("123456") {
+                let found = cx.lookup(&its, name.as_bytes()).expect("it isn't damaged");
+                let should = all.contains(&name);
+                let what = format!("{name}, asked in {folder}, is in the folder next to it");
+                assert_eq!(found.is_some(), should, "{what}");
+            }
+        }
+    })
+}
+
+/// Two folders in a folder, and one of each kind.
+fn one_of_each(packer: &mut Packer<'_>) {
+    let about = |n| About {
+        modified: WallTime(n),
+        ..ABOUT
+    };
+    packer.folder(&at("/a"), about(1)).expect("new");
+    packer.folder(&at("/a/b"), about(2)).expect("new");
+    packer.folder(&at("/a/b/c"), about(3)).expect("new");
+    packer
+        .file(&at("/a/file"), about(4), here(b"some bytes"))
+        .expect("new");
+    packer.link(&at("/a/link"), about(5), b"b/c").expect("new");
+    let null = Special::Characters(Device::NULL);
+    packer.device(&at("/a/null"), about(6), null).expect("new");
+    packer.folder(&at("/z"), about(7)).expect("new");
+}
+/// All that one can ask about a tree, from the root on. Damage is an answer like others.
+fn everything(cx: &mut Cx<'_, '_, '_>, root: &Node) -> Vec<String> {
+    let (mut says, mut folders) = (Vec::new(), vec![root.clone()]);
+    while let Some(folder) = folders.pop() {
+        assert!(says.len() < 1000, "this tree has no end");
+        let own = cx.attr(&folder);
+        let above = cx.parent(&folder).map(|above| above.id());
+        let called = cx.called(&folder);
+        let called = called.map(|it| it.map(|it| (it.above.id(), it.name.to_vec())));
+        says.push(format!("{own:?} {above:?} {called:?}"));
+        let list = cx.list(&folder, Mark::default(), usize::MAX);
+        says.push(format!("{list:?}"));
+        for (name, nr, kind) in list.map(|(list, _)| list).unwrap_or_default() {
+            let there = cx.lookup(&folder, &name).expect("it was listed");
+            let there = there.expect("it was listed, and a search doesn't find it");
+            assert_eq!(there.id().nr, nr, "one name leads to two places");
+            let attr = cx.attr(&there).expect("it was listed");
+            assert_eq!(attr.kind, kind, "it's of two kinds");
+            let bytes = cx.look_at(&there, 0, 64);
+            let way = cx.target(&there);
+            says.push(format!("{attr:?} {bytes:?} {way:?}"));
+            if kind == Kind::Folder {
+                folders.push(there)
+            }
+        }
+    }
+    says
+}
+/// Each number of a small image is another one, and all that can be asked gets an answer: of this image, or that it's
+/// damaged.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn each_word_changed() {
+    const WORD: usize = 4;
+    in_the_kernel("each_word_changed", |cx| {
+        let image = packed(one_of_each);
+        let whole = Whole::of(&image);
+        let right = everything(cx, &root_of(&image));
+        let nodes = whole.node(1);
+        let kinds: Vec<_> = (1..)
+            .map_while(|nr| {
+                let at = whole.tables.node(number(nr))?;
+                let (_, node) = whole.record(Some(at));
+                whole.tables.what(number(nr), &node)
+            })
+            .map(|what| match what {
+                What::File(_) => "file",
+                What::Folder(_) => "folder",
+                What::Link(_) => "link",
+                What::Special => "special",
+            })
+            .collect();
+        let head: PackedHead = whole.record(Some(Piece::HEAD)).1;
+        let tables = &whole.all[..head.data_at() as usize];
+        let used = tables.iter().rposition(|byte| *byte != 0).expect("a name");
+
+        let (mut changed, mut whose) = (Many::new(), Vec::new());
+        for at in (0..=used).step_by(WORD) {
+            let was: u32 = Cursor::new(&whole.all[at..]).take().expect("a word");
+            let slashes = u32::MAX / 255 * u32::from(b'/');
+            let news = [
+                0,
+                1,
+                2,
+                kinds.len() as u32,
+                was ^ 1,
+                was.wrapping_add(1),
+                was.wrapping_sub(1),
+                1 << 31,
+                u32::MAX,
+                slashes,
+            ];
+            for new in BTreeSet::from(news).into_iter().filter(|new| *new != was) {
+                changed.add(&whole.with(|all| all[at..][..WORD].copy_from_slice(bytes_of(&new))));
+                whose.push(at);
+            }
+        }
+        let (mut refused, mut seen) = (0, BTreeSet::new());
+        for (image, at) in changed.mapped().zip(&whose) {
+            let shows = match Node::root_of(image) {
+                Err(_) => {
+                    refused += 1;
+                    true
+                }
+                // Another image has another number, and nothing else in it differs.
+                Ok(root) => {
+                    let tree = |nr| format!("tree: TreeId({nr})");
+                    let own = tree(root.id().tree.get());
+                    let says = everything(cx, &root).into_iter();
+                    let says: Vec<_> = says.map(|line| line.replace(&own, &tree(1))).collect();
+                    says != right
+                }
+            };
+            if shows {
+                seen.insert(*at);
+            }
+        }
+        assert!(refused > 100, "only {refused} heads were refused");
+        // A word that nobody looks at: only a folder is somewhere and is called something, and a device has no bytes.
+        let unseen = whose.iter().filter(|at| !seen.contains(at)).map(|at| {
+            let at = at - nodes;
+            (
+                kinds[at / size_of::<PackedNode>()],
+                at % size_of::<PackedNode>(),
+            )
+        });
+        let (begins, spare) = ([16, 20, 24, 28], 44);
+        let nobodys = ["file", "link", "special"].map(|kind| [PARENT, OWN].map(|at| (kind, at)));
+        let spares = ["file", "folder", "link", "special"].map(|kind| (kind, spare));
+        let nobodys = nobodys.into_iter().flatten().chain(spares);
+        let nobodys = nobodys.chain(begins.map(|at| ("special", at)));
+        assert_eq!(unseen.collect::<BTreeSet<_>>(), nobodys.collect());
+    })
+}
+
+/// Damage that takes two numbers, so whoever changes one at a time never meets it.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn two_wrong_numbers_are_damage() {
+    in_the_kernel("two_wrong_numbers_are_damage", |cx| {
+        let image = packed(one_of_each);
+        let (root, whole) = (root_of(&image), Whole::of(&image));
+        let paths = ["a", "a/b", "a/b/c", "a/file", "z"];
+        let [a, b, c, file, z] = paths.map(|path| cx.go(&root, path).id().nr);
+        let head: PackedHead = whole.record(Some(Piece::HEAD)).1;
+        let (data, last_page) = (head.data_at(), u64::MAX - PAGE as u64 + 1);
+        // How much node number `nr` has, and where.
+        let has = |nr: u64, size: u64, place: u64| {
+            let node = whole.node(nr);
+            vec![
+                (node + SIZE, bytes_of(&size).to_vec()),
+                (node + PLACE, bytes_of(&place).to_vec()),
+            ]
+        };
+        let as_much = |nr: u64, as_: u64| {
+            let of = |field| {
+                let mut number = Cursor::new(&whole.all[whole.node(as_) + field..]);
+                number.take::<u64>().expect("it's inside")
+            };
+            has(nr, of(SIZE), of(PLACE))
+        };
+        let file_kind = (whole.node(1) + KIND, bytes_of(&1_u32).to_vec());
+        let first_name = whole.name(a, 0);
+        let its_text: u64 = Cursor::new(&whole.all[first_name..])
+            .take()
+            .expect("it's inside");
+        let dots = vec![
+            (its_text as usize, b"..".to_vec()),
+            (first_name + LENGTH, bytes_of(&2_u32).to_vec()),
+        ];
+        let rows = [
+            ("a folder has the names of another one", as_much(z, a)),
+            ("a folder has the root's names", as_much(z, 1)),
+            ("a folder is in itself", as_much(c, b)),
+            ("a folder's names go round 2^64", has(z, 2, u64::MAX)),
+            ("a folder's names begin at 2^32", has(z, 1, 1 << 32)),
+            ("a folder has 2^64 names", has(z, u64::MAX, 0)),
+            ("a file goes round 2^64", has(file, PAGE as u64, last_page)),
+            ("a file is longer than all", has(file, u64::MAX, data)),
+            (
+                "the root is a file",
+                [has(1, 1, data), vec![file_kind]].concat(),
+            ),
+            ("a name is `..`", dots),
+        ];
+        let is_whole = everything(cx, &damaged(whole.all.clone()));
+        let hears_of_damage = |says: &[String]| says.iter().any(|line| line.contains("Damaged"));
+        assert!(!hears_of_damage(&is_whole), "nothing is changed yet");
+        for (what, changes) in rows {
+            let mut changed = Many::new();
+            changed.add(&whole.with(|all| {
+                for (at, new) in changes {
+                    all[at..][..new.len()].copy_from_slice(&new)
+                }
+            }));
+            let image = changed.mapped().next().expect("the only one");
+            let noticed = match Node::root_of(image) {
+                Ok(root) => hears_of_damage(&everything(cx, &root)),
+                Err(_) => true,
+            };
+            assert!(noticed, "{what}, and nobody hears of it");
+        }
+    })
+}
+/// Up to four numbers of a small image are other ones, picked at random but the same in every run. Each question still gets
+/// an answer, and no way through the tree goes on for ever.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn any_numbers_get_an_answer() {
+    const IMAGES: u64 = 3000;
+    in_the_kernel("any_numbers_get_an_answer", |cx| {
+        let whole = Whole::of(&packed(one_of_each));
+        let head: PackedHead = whole.record(Some(Piece::HEAD)).1;
+        let tables = head.data_at();
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut changed = Many::new();
+        for _ in 0..IMAGES {
+            changed.add(&whole.with(|all| {
+                for _ in 0..=below(4) {
+                    // Rarely one of the head, because then nobody gets any further.
+                    let (from, to) = match below(12) {
+                        0 => (0, size_of::<PackedHead>() as u64),
+                        _ => (whole.node(1) as u64, tables),
+                    };
+                    let width = [4, 8][below(2) as usize];
+                    let at = (from + below(to - from - width)) / width * width;
+                    let was: u64 = Cursor::new(&all[at as usize..]).take().expect("a number");
+                    let new = match below(8) {
+                        0 => below(u64::MAX),
+                        1 => 0,
+                        2 => was.wrapping_add(1),
+                        3 => was.wrapping_sub(1),
+                        4 => below(20),
+                        5 => u64::MAX - below(3),
+                        6 => below(3 * PAGE as u64),
+                        _ => was ^ 1 << below(64),
+                    };
+                    let new = &bytes_of(&new)[..width as usize];
+                    all[at as usize..][..new.len()].copy_from_slice(new)
+                }
+            }));
+        }
+        let (mut refused, mut answers) = (0, 0);
+        for image in changed.mapped() {
+            match Node::root_of(image) {
+                Err(_) => refused += 1,
+                Ok(root) => {
+                    let says = everything(cx, &root);
+                    answers += u64::from(says.iter().any(|line| line.contains("Damaged")))
+                }
+            }
+        }
+        let some = IMAGES / 20;
+        assert!(refused > some, "only {refused} were refused");
+        assert!(answers > some, "only {answers} showed their damage later");
+    })
+}
+
+/// A name leads to a folder that is somewhere else, or a folder says that it is.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn a_folder_says_the_way_to_it() {
+    in_the_kernel("a_folder_says_the_way_to_it", |cx| {
+        let image = packed(one_of_each);
+        let (root, whole) = (root_of(&image), Whole::of(&image));
+        let nr = |cx: &mut Cx<'_, '_, '_>, path| cx.go(&root, path).id().nr;
+        let [a, b, c, z] = ["a", "a/b", "a/b/c", "z"].map(|path| nr(cx, path));
+        let put = |at: usize, nr: u64| {
+            whole.with(|all| all[at..][..4].copy_from_slice(bytes_of(&number(nr))))
+        };
+        // `/a/b/c` is the root, or `/a` again, or `/a/b` itself, or `/z`, which would be in two places.
+        for other in [1, a, b, z] {
+            let root = damaged(put(whole.name(b, 0) + LEADS_TO, other));
+            let folder = cx.go(&root, "a/b");
+            let found = cx.lookup(&folder, b"c").map(|it| it.map(|it| it.id().nr));
+            let what = "this isn't the way to it";
+            assert!(matches!(found, Err(FileEnd::Damaged)), "{what}: {found:?}");
+            let list = cx.list(&folder, Mark::default(), 9);
+            assert!(matches!(list, Err(FileEnd::Damaged)), "{what}: {list:?}");
+        }
+        // The name is right, and the folder says that it's in another one, or called something else.
+        let first = 1;
+        let wrong = [
+            ("a/b", "c", whole.node(c) + PARENT, z),
+            ("a", "b", whole.node(b) + PARENT, z),
+            ("a", "b", whole.node(b) + OWN, first),
+        ];
+        for (above, name, at, other) in wrong {
+            let folder = cx.go(&damaged(put(at, other)), above);
+            let found = cx.lookup(&folder, name.as_bytes());
+            let found = found.map(|it| it.map(|it| it.id().nr));
+            let is_noticed = matches!(found, Err(FileEnd::Damaged));
+            assert!(is_noticed, "{above}/{name} is somewhere else: {found:?}");
+        }
+    })
+}
+/// Up to the root, and no further.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn the_roots_parent_is_the_root() {
+    in_the_kernel("the_roots_parent_is_the_root", |cx| {
+        let root = root_of(&packed(one_of_each));
+        let above = cx.parent(&root).map(|above| above.id());
+        let is_itself = matches!(above, Ok(id) if id == root.id());
+        assert!(is_itself, "the root is in itself, and not in {above:?}");
+        assert!(matches!(cx.called(&root), Ok(None)), "the root has no name");
+
+        let (mut folder, mut way) = (cx.go(&root, "a/b/c"), Vec::new());
+        while let Some(Called { above, name }) = cx.called(&folder).expect("it isn't damaged") {
+            assert_eq!(cx.parent(&folder).expect("the same").id(), above.id());
+            way.push(name.to_vec());
+            folder = above;
+        }
+        assert_eq!(way, [b"c", b"b", b"a"], "the way up");
+        assert_eq!(folder.id(), root.id());
+    })
+}
+
+/// In parts of any size, and from each place.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn list_goes_on_where_it_was() {
+    in_the_kernel("list_goes_on_where_it_was", |cx| {
+        let names: Vec<_> = (0..50).map(|i| format!("{i:02}")).collect();
+        let folder = |packer: &mut Packer<'_>| folder_of_links(packer, "/f", &names);
+        let folder = cx.go(&root_of(&packed(folder)), "f");
+        let all = cx
+            .list(&folder, Mark::default(), usize::MAX)
+            .expect("all")
+            .0;
+        let listed = all.iter().map(|(name, ..)| name.clone());
+        let should = names.iter().map(|name| name.clone().into_bytes());
+        assert!(listed.eq(should), "sorted by their bytes");
+        for some in [1, 2, 7, 49, 50, 51] {
+            let (mut mark, mut parts) = (Mark::default(), Vec::new());
+            // One more than there are, so that it ends whatever happens.
+            for _ in 0..=names.len() {
+                let (part, next) = cx.list(&folder, mark, some).expect("a part");
+                parts.extend(part);
+                mark = next;
+            }
+            assert!(parts == all, "{some} at a time, it went on somewhere else");
+        }
+        for behind in [51, u64::from(u32::MAX), 1 << 32, u64::MAX] {
+            let (none, mark) = cx.list(&folder, Mark(behind), 9).expect("the end");
+            assert_eq!((none.len(), mark), (0, Mark(behind)));
+        }
+    })
+}
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn names_out_of_order_are_noticed() {
+    in_the_kernel("names_out_of_order_are_noticed", |cx| {
+        let names = ["1", "2", "3"].map(String::from);
+        let image = packed(|packer| folder_of_links(packer, "/f", &names));
+        let whole = Whole::of(&image);
+        let nr = cx.go(&root_of(&image), "f").id().nr;
+        let (first, second) = (whole.name(nr, 0), whole.name(nr, 1));
+        let len = size_of::<PackedName>();
+        let changed = whole.with(|all| {
+            let (one, two) = all.split_at_mut(second);
+            one[first..].swap_with_slice(&mut two[..len])
+        });
+        let twice = whole.with(|all| all.copy_within(first..first + len, second));
+        for (image, what) in [(changed, "changed"), (twice, "twice")] {
+            let folder = cx.go(&damaged(image), "f");
+            let list = cx.list(&folder, Mark::default(), 9);
+            let is_noticed = matches!(list, Err(FileEnd::Damaged));
+            assert!(is_noticed, "{what}, one after the other: {list:?}");
+            // Whoever broke off has the first one, which is good by itself.
+            let (_, mark) = cx.list(&folder, Mark::default(), 1).expect("the first");
+            let list = cx.list(&folder, mark, 9);
+            let is_noticed = matches!(list, Err(FileEnd::Damaged));
+            assert!(is_noticed, "{what}, in two parts: {list:?}");
+        }
+    })
+}
+
+const WRITE: Rights = Rights {
+    write: true,
+    execute: false,
+};
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test says itself where its bytes are"
+)]
+fn range(at: u64, len: usize) -> UserRange {
+    UserRange::new(at, len).expect("in the user half")
+}
+/// From each place and with each length, also into two pieces, and into memory that ends too early.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn a_read_ends_with_the_file() {
+    const START: u64 = 1 << 21;
+    const ROOM: usize = 4 * PAGE;
+    const LONG: usize = 10_000;
+    in_the_kernel("a_read_ends_with_the_file", |cx| {
+        let text: Vec<u8> = (0..LONG).map(|n| (n % 251) as u8 + 1).collect();
+        let sizes = [0, 1, PAGE, LONG];
+        let root = root_of(&packed(|packer| {
+            for size in sizes {
+                let path = at(&format!("/{size}"));
+                packer.file(&path, ABOUT, here(&text[..size])).expect("new")
+            }
+        }));
+        let space = Space::<Fake>::new(cx.at).expect("room");
+        let new = NewMapping {
+            at: UserVa::new(START),
+            pages: Pages(ROOM / PAGE),
+            rights: WRITE,
+            what: Mapped::Private(None),
+        };
+        space.map(cx.at, cx.me, new).expect("room");
+        for size in sizes {
+            let file = cx.go(&root, &size.to_string());
+            assert_eq!(cx.attr(&file).expect("its size").size, size as u64);
+            let places = [0, 1, PAGE - 1, PAGE, size.saturating_sub(1), size, size + 1];
+            let places = places.into_iter().map(|place| place as u64);
+            for from in places.chain([i64::MAX as u64, u64::MAX]) {
+                let rest = text[..size].get(from as usize..).unwrap_or_default();
+                for len in [0, 1, PAGE, size, size + 10, ROOM] {
+                    let should = &rest[..len.min(rest.len())];
+                    let looked = cx.look_at(&file, from, len).expect("it isn't damaged");
+                    assert_eq!(looked, should, "{len} bytes of {size}, from {from} on");
+
+                    let mut empty = vec![0; ROOM];
+                    let mut all = Transfer::new(&space, range(START, ROOM));
+                    let wiped = all.put(cx.at, cx.me, &Racy::of(&mut empty));
+                    wiped.expect("it may be written");
+                    // A piece of its own for the first byte.
+                    let first = len.min(1);
+                    let pieces = [range(START, first), range(START + 1, len - first)];
+                    let mut to = Transfer::of_pieces(&space, pieces.into_iter(), len);
+                    let got = file.read(cx.at, cx.me, from, &mut to, Until::default());
+                    let got = got.expect("there is room");
+                    assert_eq!(
+                        got,
+                        should.len(),
+                        "how many bytes it got, of {size} from {from} on"
+                    );
+                    let mut there = vec![0; ROOM];
+                    let mut all = Transfer::new(&space, range(START, ROOM));
+                    let read = all.get(cx.at, cx.me, &Racy::of(&mut there));
+                    read.expect("it may be read");
+                    let (its, others) = there.split_at(got);
+                    assert_eq!(its, should, "{len} bytes of {size}, from {from} on");
+                    assert!(others.iter().all(|byte| *byte == 0), "it wrote behind them");
+                }
+            }
+        }
+        // The last page ends where the program's memory does.
+        let (long, room) = (cx.go(&root, &LONG.to_string()), 100);
+        let mut to = Transfer::new(&space, range(START + (ROOM - room) as u64, 200));
+        let end = long.read(cx.at, cx.me, 5, &mut to, Until::default());
+        let fault =
+            matches!(end, Err(ReadEnd::Memory(AccessError::Fault { done })) if done == room);
+        assert!(fault, "it stops at the hole: {end:?}");
+        // At the end of the file, nobody asks whether there is memory.
+        let mut to = Transfer::new(&space, range(START + ROOM as u64, 200));
+        let end = long.read(cx.at, cx.me, LONG as u64, &mut to, Until::default());
+        assert!(matches!(end, Ok(0)), "at the end: {end:?}");
+    })
+}
+
+/// Each question to each kind.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn another_kind_is_an_answer() {
+    in_the_kernel("another_kind_is_an_answer", |cx| {
+        let root = root_of(&packed(one_of_each));
+        let is_other = |end: Option<FileEnd>| matches!(end, Some(FileEnd::OtherKind));
+        let all = [
+            ("a/file", Kind::File),
+            ("a/b", Kind::Folder),
+            ("a/link", Kind::Link),
+            ("a/null", Kind::Special),
+        ];
+        for (path, kind) in all {
+            let node = cx.go(&root, path);
+            assert_eq!(cx.attr(&node).expect("it isn't damaged").kind, kind);
+            let reads = is_other(cx.look_at(&node, 0, 9).err());
+            assert_eq!(reads, kind != Kind::File, "a folder isn't read, nor {path}");
+            let leads = is_other(cx.target(&node).err());
+            assert_eq!(
+                leads,
+                kind != Kind::Link,
+                "only a link leads anywhere: {path}"
+            );
+            let of_a_folder = [
+                cx.lookup(&node, b"c").err(),
+                cx.parent(&node).err(),
+                cx.called(&node).err(),
+                cx.list(&node, Mark::default(), 9).err(),
+            ];
+            for end in of_a_folder.map(is_other) {
+                assert_eq!(end, kind != Kind::Folder, "only a folder has names: {path}");
+            }
+        }
+    })
+}
+/// A path ends at a zero, so no link can have one, and whoever goes on behind it goes somewhere else.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn a_zero_in_a_link_is_damage() {
+    in_the_kernel("a_zero_in_a_link_is_damage", |cx| {
+        let image = packed(one_of_each);
+        let whole = Whole::of(&image);
+        let link = cx.go(&root_of(&image), "a/link");
+        assert_eq!(cx.target(&link).expect("where it leads"), b"b/c");
+        let nr = number(link.id().nr);
+        let (_, node) = whole.record(whole.tables.node(nr));
+        let Some(What::Link(way)) = whole.tables.what(nr, &node) else {
+            panic!("it's a link")
+        };
+        let root = damaged(whole.with(|all| all[way.at() as usize + 1] = 0));
+        let link = cx.go(&root, "a/link");
+        let end = cx.target(&link);
+        let is_noticed = matches!(end, Err(FileEnd::Damaged));
+        assert!(is_noticed, "a zero in the middle: {end:?}");
+    })
+}
+/// Programs compare the numbers of two files' trees to see whether they are one file.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn each_image_has_another_number() {
+    in_the_kernel("each_image_has_another_number", |cx| {
+        let long = vec![1; BLOCK as usize];
+        let first = root_of(&packed(|packer| {
+            packer.file(&at("/long"), ABOUT, here(&long)).expect("new")
+        }));
+        let second = root_of(&packed(one_of_each));
+        let tree = |node: &Node| node.id().tree.get();
+        assert_eq!(
+            (tree(&first), tree(&second)),
+            (1, 3),
+            "one for each block of 2 MiB"
+        );
+        let below = cx.go(&second, "a/b/c");
+        assert_eq!(tree(&below), tree(&second), "a tree is one tree");
+    })
+}

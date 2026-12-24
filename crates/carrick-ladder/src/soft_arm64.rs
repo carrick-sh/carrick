@@ -119,7 +119,7 @@ fn here() -> bool {
 
 /// These start no machine, on no CPU, or are only for x86-64 or for real Linux. Each file is on this list or on one of the two
 /// above.
-pub const NO_MACHINE: [TestFile; 26] = [
+pub const NO_MACHINE: [TestFile; 27] = [
     TestFile {
         package: "carrick-bare",
         name: "host",
@@ -141,6 +141,7 @@ pub const NO_MACHINE: [TestFile; 26] = [
     ladder("fake_programs"),
     ladder("fake_threads"),
     ladder("features"),
+    ladder("files"),
     ladder("fits"),
     ladder("habits"),
     ladder("images"),
