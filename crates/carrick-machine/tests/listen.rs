@@ -300,8 +300,9 @@ fn a_cpu_never_runs_what_was_replaced() {
         let (met, stale) = (&met, &stale);
         let writers = [0, 1].map(|w| {
             s.spawn(move || {
-                let mut n = 0;
+                let (mut n, start) = (0, Instant::now());
                 while met.load(SeqCst) < MEETINGS {
+                    assert!(start.elapsed() < NEVER, "they don't meet any more");
                     toy.waits_for_a_cpu();
                     n += 1;
                     let version = toy.version.load(SeqCst);
