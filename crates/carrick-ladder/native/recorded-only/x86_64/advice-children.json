@@ -1,0 +1,36 @@
+{
+  "program": "advice",
+  "arch": "x86_64",
+  "program_sha256": "dbd6df43660d9abfb3ecf805429768688d176c7e163c6740c25a1b6e74f83405",
+  "args": [
+    "children"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 304,
+  "stdout_sha256": "79c9a9e6670b0438899c4d95447f65a31c166e3c6391be99e1cb7023840a3802",
+  "stdout": "DONTFORK, WIPEONFORK and nothing\n  the answer 0\n  the answer 0\n  a child has -0c\n  its parent abc\n  DOFORK 0\n  KEEPONFORK 0\n  a child has abc\nWIPEONFORK over a hole\n  the answer -12\n  a child has 0-0\n  a child that has written has x-0\n  and its own child 0-0\nWIPEONFORK of shared memory\n  the answer -22\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      1,
+      3,
+      9,
+      11,
+      28,
+      56,
+      61,
+      293
+    ],
+    "unnoticed": []
+  }
+}

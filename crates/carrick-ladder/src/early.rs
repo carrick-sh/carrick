@@ -8,7 +8,7 @@
 //! new record, because that takes minutes: Linux is asked 20 times, and once without each call that the program makes. A
 //! record says which program and which runner it was taken with. If either has changed, the test prints a new one and fails.
 
-use crate::programs::{Archive, Case, Spec, TargetArch, in_archive};
+use crate::programs::{Archive, Case, Spec, TargetArch, in_archive, linux};
 use carrick_wire::wrong;
 
 /// What we have for one slice.
@@ -121,6 +121,7 @@ const SLICE_3: Early = Early {
     slice: 3,
     programs: &[
         three("accessx"),
+        linux("advice"),
         three("closedstdio"),
         three("devnullseek"),
         three("dirfdnotdir"),
@@ -134,6 +135,7 @@ const SLICE_3: Early = Early {
         three("mapfixedfork"),
         three("mmaptrimprotect"),
         three("mmapv8align"),
+        linux("moves"),
         three("mremapgrow"),
         three("openempty"),
         three("prctldumpable"),
@@ -145,6 +147,19 @@ const SLICE_3: Early = Early {
     ],
     cases: &[
         Case::plain("accessx"),
+        Case::plain("advice"),
+        // `DONTFORK` and `WIPEONFORK`. Carrick has them once a program asks.
+        Case {
+            name: "advice-children",
+            args: &["children"],
+            ..Case::plain("advice")
+        },
+        // It needs `mlock`, which is a later slice's.
+        Case {
+            name: "advice-rare",
+            args: &["rare"],
+            ..Case::plain("advice")
+        },
         Case::plain("closedstdio"),
         Case::plain("devnullseek"),
         Case::plain("dirfdnotdir"),
@@ -164,6 +179,7 @@ const SLICE_3: Early = Early {
         Case::plain("mapfixedfork"),
         Case::plain("mmaptrimprotect"),
         Case::plain("mmapv8align"),
+        Case::plain("moves"),
         Case::plain("mremapgrow"),
         Case::plain("openempty"),
         Case::plain("prctldumpable"),

@@ -1,0 +1,35 @@
+{
+  "program": "advice",
+  "arch": "x86_64",
+  "program_sha256": "dbd6df43660d9abfb3ecf805429768688d176c7e163c6740c25a1b6e74f83405",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "05ddc3a29cd9117fd1db9ac0263b9f6377e312b6ca778d5a4a0e2a44e83cca12",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1364,
+  "stdout_sha256": "1f9f019a98b5595ddeac8193d4bbecab279a0978a6b954f3745d4f9f0eaf7b59",
+  "stdout": "each advice, for a page\n  of 0\n    0\n  of 1\n    0\n  of 2\n    0\n  of 3\n    0\n  of 4\n    0\n  of 8\n    0\n  of 16\n    0\n  of 17\n    0\n  of 20\n    0\n  of 21\n    0\nadvice that Linux doesn't know\n  of 5\n    -22\n  of 6\n    -22\n  of 7\n    -22\n  of 77\n    -22\n  of 4294967295\n    -22\n  of 4294967373\n    -22\nonly the low half of the number counts 0\nDONTNEED for two pages\n  a length of 0 0\n  inside a page -22\n  longer than there are addresses -22\n  a length that goes round to 0 -22\n  there is ab\n  a length of 1 0\n  there is 0b\n  the kernel's half -12\nunknown advice for two pages\n  a length of 0 -22\n  inside a page -22\nnothing is there\n  a length of 0 0\n  a page -12\n  unknown advice -22\n  unknown advice, and a length of 0 -22\n  WILLNEED -12\nDONTNEED\n  for the second of four pages 0\n  there is a0cd\n  and once somebody has written there axcd\n  one may only read the first one 0\n  nobody has any right to the third 0\n  there is 0x-d\n  and with rights 0x0d\nDONTNEED over a hole\n  the answer -12\n  there is 0-00\nFREE, and then somebody writes to the first of two pages\n  the answer 0\n  there is x\nCOLD, WILLNEED and PAGEOUT change nothing\n  the answer 0\n  the answer 0\n  the answer 0\n  there is abc\nDONTNEED in a parent, and its child has the page too\n  the answer 0\n  the child has ab\n  the parent 0b\nshared memory\n  FREE -22\n  DONTNEED 0\n  there is ab\n  a child has ab\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      10,
+      11,
+      28,
+      56,
+      61,
+      293
+    ],
+    "unnoticed": []
+  }
+}
