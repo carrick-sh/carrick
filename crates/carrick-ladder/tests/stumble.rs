@@ -498,7 +498,7 @@ const fn exits(code: u32) -> End {
     }
 }
 /// How a program may end once it has lost a child or a call has said ENOMEM, as its source says. All others end as in [`OTHERS`].
-const AFTER: [(&str, &[End]); 21] = [
+const AFTER: [(&str, &[End]); 22] = [
     // They say what each call has answered, and go on.
     ("descriptors", &[exits(0), exits(1)]),
     ("execs", &[exits(0), exits(1)]),
@@ -509,7 +509,9 @@ const AFTER: [(&str, &[End]); 21] = [
     // These want a word from each child. If one is lost after that, they go on to their end.
     ("init", &[exits(1), exits(5)]),
     ("thousand", &[exits(0), exits(1)]),
-    ("orphans-crowd", &[exits(1), exits(5)]),
+    // Before they have any children, these two try a pipe, and 92 says that it had no room for a byte.
+    ("orphans", &[exits(1), exits(92)]),
+    ("orphans-crowd", &[exits(1), exits(5), exits(92)]),
     // They ask what `dup` or a child does, and that is one of the answers.
     ("prlimit64", &[exits(0), exits(1)]),
     ("wait4", &[exits(0), exits(1)]),
