@@ -327,7 +327,7 @@ pub fn load_code<S: Sys>(cx: &mut Cx<'_, S>, code: &[u8]) -> Result<(), StartErr
             pages: Pages(1),
         };
         let done = map_pages(space, &mut cx.at, &cx.me, page, rights);
-        done.map(|()| start).or(Err(StartError::NoMemory))
+        done.map(|()| start).map_err(StartError::from)
     };
     let (start, stack) = (page(0)?, page(1)?);
 
@@ -350,7 +350,7 @@ pub fn load_code<S: Sys>(cx: &mut Cx<'_, S>, code: &[u8]) -> Result<(), StartErr
         start,
         pages: Pages(1),
     };
-    allow(space, &mut cx.at, &cx.me, page, run).or(Err(StartError::NoMemory))?;
+    allow(space, &mut cx.at, &cx.me, page, run)?;
 
     let top = UserVa::new(stack.get() + PAGE as u64).ok_or(StartError::BadProgram)?;
     *cx.regs() = UserRegs::start(start, top);
