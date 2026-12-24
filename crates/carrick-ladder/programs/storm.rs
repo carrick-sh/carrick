@@ -1,13 +1,17 @@
 #![no_std]
 #![no_main]
 
-//! Process 1 forks 2,000 children while earlier ones are still ending, up to 16 of its own at once. There are four kinds, and they
+//! Process 1 forks 2,000 children while earlier ones are still ending, up to 16 of its own at once. There are five kinds, and they
 //! take turns, always two of a kind so that these can meet each other:
 //!
 //! - `exit`: sends a line and ends.
 //! - `orphan`: forks again and ends first, so process 1 inherits what it leaves.
 //! - `kill`: sends a line and sleeps, until process 1 kills it.
 //! - `exec`: becomes another program, which is this one with other arguments. That one sends the line.
+//! - `strike`: sends a line and becomes this program again and again, until process 1 kills it in the middle of that. After 100
+//!   times it sleeps, or on one CPU nobody else would get a turn.
+//!
+//! Process 1 kills each victim only when it needs its place for the next one. So it never waits for one to begin.
 //!
 //! Process 1 collects every end. It knows which child it was by the number that `fork` gave it, and each child ends with a code that
 //! follows from its own number. If the two don't belong together it says so, and ends with 1.
@@ -179,14 +183,59 @@ enum Kind {
     LeavesAnOrphan,
     IsKilled,
     Becomes,
+    IsStruck,
 }
 use Kind::*;
-const ALL: [(Kind, &[u8]); 4] = [
+impl Kind {
+    fn is_a_victim(self) -> bool {
+        matches!(self, IsKilled | IsStruck)
+    }
+}
+const ALL: [(Kind, &[u8]); 5] = [
     (Exits, b"exit"),
     (LeavesAnOrphan, b"orphan"),
     (IsKilled, b"kill"),
     (Becomes, b"exec"),
+    (IsStruck, b"strike"),
 ];
+/// So many victims live at once.
+const VICTIMS: usize = 4;
+/// So often one that is struck becomes this program.
+const AGAIN: u64 = 100;
+
+/// Until somebody kills it.
+fn sleep() -> ! {
+    // Nobody writes here, not even this process, which has the writing end too.
+    let never = pipe();
+    let byte = 0u8;
+    call::<READ>(&[never[0], &raw const byte as u64, 1]);
+    exit(1)
+}
+/// A number of up to four digits, as an argument.
+fn strings(number: u64) -> [u8; 5] {
+    let [a, b, c, d] = digits(number);
+    [a, b, c, d, 0]
+}
+fn text(bytes: &[u8; 5]) -> &CStr {
+    CStr::from_bytes_with_nul(bytes).unwrap_or_default()
+}
+/// This program with these arguments. There are three at most.
+fn become_this(more: &[&CStr]) -> ! {
+    let path = c"/storm".as_ptr() as u64;
+    let mut args = [path, 0, 0, 0, 0];
+    for (arg, more) in args[1..4].iter_mut().zip(more) {
+        *arg = more.as_ptr() as u64
+    }
+    let env = [0u64];
+    call::<EXECVE>(&[path, args.as_ptr() as u64, env.as_ptr() as u64]);
+    exit(1)
+}
+fn again(times: u64) -> ! {
+    match times {
+        0 => sleep(),
+        _ => become_this(&[c"again", text(&strings(times - 1))]),
+    }
+}
 
 fn child(kind: Kind, number: u64, lines: u64) -> ! {
     match kind {
@@ -206,31 +255,16 @@ fn child(kind: Kind, number: u64, lines: u64) -> ! {
             send(lines, b"I leave one   ", number)
         }
         IsKilled => {
-            // Nobody writes here, not even this process, which has the writing end too.
-            let never = pipe();
             send(lines, b"I'm waiting   ", number);
-            let byte = 0u8;
-            call::<READ>(&[never[0], &raw const byte as u64, 1]);
-            exit(1)
+            sleep()
         }
         Becomes => {
             // The number and the pipe are all that the next program needs.
-            let text = |number| {
-                let [a, b, c, d] = digits(number);
-                [a, b, c, d, 0]
-            };
-            let (number, lines) = (text(number), text(lines));
-            let path = c"/storm".as_ptr() as u64;
-            let args = [
-                path,
-                c"becomes".as_ptr() as u64,
-                number.as_ptr() as u64,
-                lines.as_ptr() as u64,
-                0,
-            ];
-            let env = [0u64];
-            call::<EXECVE>(&[path, args.as_ptr() as u64, env.as_ptr() as u64]);
-            exit(1)
+            become_this(&[c"becomes", text(&strings(number)), text(&strings(lines))])
+        }
+        IsStruck => {
+            send(lines, b"I go on and on", number);
+            again(AGAIN)
         }
     }
     exit(code_of(number))
@@ -244,11 +278,18 @@ struct Own {
     kind: Kind,
     number: u64,
 }
+/// One that process 1 is going to kill.
+struct Victim {
+    pid: u64,
+    number: u64,
+    /// A pipe of its own. So if it ends before it has said that it's there, process 1 hears that.
+    says: u64,
+}
 /// What process 1 has seen.
 #[derive(Default)]
 struct Seen {
     own: [Option<Own>; AT_ONCE],
-    lines: [i64; 6],
+    lines: [i64; 7],
     /// All the numbers in them.
     numbers: u64,
     codes: u64,
@@ -282,11 +323,21 @@ impl Seen {
             b"I'm left over ",
             b"I'm waiting   ",
             b"I'm a new one ",
+            b"I go on and on",
         ];
         let which = kinds.iter().position(|words| bytes[..14] == words[..]);
-        self.lines[which.unwrap_or(5)] += 1;
+        self.lines[which.unwrap_or(6)] += 1;
         self.numbers += number;
         Some(number)
+    }
+    /// It has said that it's there, or it says so now. Whatever it does then, it ends.
+    fn strikes(&mut self, victim: Victim) {
+        if self.line(victim.says) != Some(victim.number) {
+            say(b"it ended too early: ", victim.pid as i64);
+            exit(1)
+        }
+        close(victim.says);
+        must(call::<KILL>(&[victim.pid, SIGKILL]));
     }
     /// `None` if there are as many as there may be.
     fn room(&mut self) -> Option<&mut Option<Own>> {
@@ -301,7 +352,7 @@ impl Seen {
             let mut all = self.own.iter_mut();
             let own = all.find(|own| own.is_some_and(|own| own.pid == answer as u64));
             let right = match own.and_then(Option::take) {
-                Some(own) if own.kind == IsKilled => u64::from(end) == SIGKILL,
+                Some(own) if own.kind.is_a_victim() => u64::from(end) == SIGKILL,
                 Some(own) => u64::from(end) == code_of(own.number) << 8,
                 None => u64::from(end) == INHERITED << 8,
             };
@@ -329,15 +380,19 @@ fn storm(kinds: &[Kind]) -> ! {
     let mut children = (0..CHILDREN).zip(kinds).peekable();
     while children.peek().is_some() {
         let lines = pipe();
+        let mut victims = [const { None }; VICTIMS];
+        let mut place = 0;
         for (number, &kind) in children.by_ref().take(UNTIL_DRY) {
+            if kind.is_a_victim() {
+                place = (place + 1) % VICTIMS;
+                if let Some(victim) = victims[place].take() {
+                    seen.strikes(victim)
+                }
+            }
             while seen.room().is_none() {
                 must(seen.end());
             }
-            // Whoever is to be killed has a pipe of its own. So if it ends before it has said that it's there, process 1 hears that.
-            let its = match kind {
-                IsKilled => pipe(),
-                _ => lines,
-            };
+            let its = if kind.is_a_victim() { pipe() } else { lines };
             let pid = fork();
             if pid == 0 {
                 child(kind, number, its[1])
@@ -345,16 +400,14 @@ fn storm(kinds: &[Kind]) -> ! {
             if let Some(room) = seen.room() {
                 *room = Some(Own { pid, kind, number })
             }
-            if kind == IsKilled {
+            if kind.is_a_victim() {
                 close(its[1]);
-                if seen.line(its[0]) != Some(number) {
-                    say(b"it ended too early: ", pid as i64);
-                    exit(1)
-                }
-                close(its[0]);
-                // It sleeps now, or will soon.
-                must(call::<KILL>(&[pid, SIGKILL]));
+                let says = its[0];
+                victims[place] = Some(Victim { pid, number, says })
             }
+        }
+        for victim in victims.into_iter().flatten() {
+            seen.strikes(victim)
         }
         close(lines[1]);
         while seen.end() > 0 {}
@@ -362,12 +415,13 @@ fn storm(kinds: &[Kind]) -> ! {
         close(lines[0]);
     }
     let last = seen.end();
-    let words: [&[u8]; 6] = [
+    let words: [&[u8]; 7] = [
         b"lines of children: ",
         b"lines of children that leave one: ",
         b"lines of those that are left over: ",
         b"lines of those that wait: ",
         b"lines of new programs: ",
+        b"lines of those that go on: ",
         b"other lines: ",
     ];
     for (words, lines) in words.iter().zip(seen.lines) {
@@ -411,7 +465,8 @@ extern "C" fn main(stack: *const u64) -> ! {
             send(number(3), b"I'm a new one ", number(2));
             exit(code_of(number(2)))
         }
-        2..=5 => {
+        3 if arg(1) == b"again" => again(number(2)),
+        2..=6 => {
             let asked = count - 1;
             for (n, kind) in kinds[..asked].iter_mut().enumerate() {
                 match ALL.iter().find(|(_, name)| *name == arg(1 + n)) {
