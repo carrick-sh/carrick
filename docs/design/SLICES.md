@@ -1304,7 +1304,7 @@ pub use carrick_wire::{End, How, NameTooLong, PersonalityName, StartError};     
 // inside: link.rs
 pub(crate) struct Link;                     impl Bell for Link { fn ring(&self, cpu: CpuId); }
 pub(crate) struct ReplyTo;                  impl ReplyTo { pub(crate) fn send(self, reply: Reply); }   // dropped, it answers `Unanswered`
-pub(crate) struct GuestBuf;                 // a request's bytes. It checks once, moves them, and calls `wrote`
+pub(crate) struct GuestBuf;                 // a request's bytes. It checks once, and writes them with `GuestRam::write`
 pub(crate) struct Batch;                    // a `Send` from its first byte to its answer (#4570)
 // inside: question.rs
 pub(crate) struct Question;                 impl Question { fn kill(self, job: JobId) -> Killing;   fn stop(self) -> Ended; }
@@ -1650,6 +1650,7 @@ struct Alone<'m> { everyone: &'m Everyone }                     impl Everyone { 
 
 ```rust
 impl GuestRam { pub fn listen(&self, listener: impl Fn(Gpa, u64) + Send + Sync + 'static); }  // once, from `Backend::create`. It must not own the memory
+impl GuestRam { pub fn write(&self, at: Gpa, parts: &[&[u8]]) -> Result<u64, OutsideRam>; }   // all or nothing, and then the listener hears of it
 impl Images { pub fn bytes(&self, at: Gpa, len: u64) -> Option<&[u8]>; }                      // no hypervisor looks into them for a soft CPU
 ```
 
