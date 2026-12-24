@@ -53,7 +53,9 @@ pub(crate) struct OfProcess<S: Sys> {
 impl<S: Sys> Clone for OfProcess<S> {
     fn clone(&self) -> OfProcess<S> {
         let launch = self.launch.clone();
-        OfProcess { launch }
+        OfProcess {
+            launch: launch.filter(|_| !wrong!(AChildFindsNoFiles)),
+        }
     }
 }
 impl<S: Sys> OfProcess<S> {
@@ -157,6 +159,9 @@ where
             not_copied(by.cx, AccessError::NoMemory).into()
         }
         Failed::New(why) => not_started(why),
+        Failed::Old(AccessError::NoMemory) if wrong!(TheOldOnesNeedIsRefused) => {
+            Errno::ENOMEM.into()
+        }
         Failed::Old(why) => not_copied(by.cx, why).into(),
     })?;
     Ok((space, start))

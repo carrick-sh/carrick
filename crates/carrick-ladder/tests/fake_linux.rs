@@ -12,11 +12,11 @@ use carrick_ladder::{
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
         EXITED, KILLED, PAGE, Part, Slow, THERE, boot_with, code, kill, launch, launch_as,
-        linux_program, only_one_is_at, stop, with_a_third,
+        linux_file, linux_files, only_one_is_at, stop, with_a_third,
     },
     toy::{TOY, Toy, ToyRegs, load_code},
 };
-use carrick_linux_abi::{Answer, CloseOnExec, Errno, Fd, Features, LINUX};
+use carrick_linux_abi::{Answer, CloseOnExec, Errno, Fd, Features, File, LINUX};
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Count, End, How, News, PersonalityName, StartError};
@@ -105,6 +105,11 @@ const SECOND: u64 = FIRST + 8;
 
 /// It begins at this step.
 fn program(steps: &[Step], begins: u64) -> Vec<u8> {
+    let file = file(steps, begins, &[7; PAGE]);
+    linux_files(Features::default(), &[File::unnamed(&file)])
+}
+/// The same as a file, which has these bytes on the far page.
+fn file(steps: &[Step], begins: u64, far: &[u8]) -> Vec<u8> {
     let code = code(steps);
     let part = |at, may, bytes| {
         let len = PAGE;
@@ -118,15 +123,18 @@ fn program(steps: &[Step], begins: u64) -> Vec<u8> {
     let parts = [
         part(AT, SegmentFlags::EXECUTE, &code[..]),
         part(OWN, SegmentFlags::WRITE, &[]),
-        part(FAR, SegmentFlags::WRITE, &[7; PAGE]),
+        part(FAR, SegmentFlags::WRITE, far),
     ];
-    linux_program(Features::default(), &parts, AT + begins * Step::LEN)
+    linux_file(&parts, AT + begins * Step::LEN)
 }
 const WRITE: u64 = 1;
 const CLOSE: u64 = 3;
+const GETPID: u64 = 39;
 const CLONE: u64 = 56;
+const EXECVE: u64 = 59;
 const WAIT4: u64 = 61;
 const FCNTL: u64 = 72;
+const GETPPID: u64 = 110;
 const EXIT_GROUP: u64 = 231;
 const PPOLL: u64 = 271;
 const DUP3: u64 = 292;
@@ -150,6 +158,14 @@ fn no_memory_for_a_childs_record() {
     alone("no_memory_for_a_childs_record", || {
         let time = u32::try_from(FAR).expect("half a register");
         a_child_without_memory([PPOLL, with_a_third(0, time), 0])
+    })
+}
+/// The same for the path of a program that it wants to become. The new program isn't there yet, so this isn't ENOMEM either:
+/// only the old one could hear that, and it's the old one's page that has no memory.
+#[test]
+fn no_memory_for_a_childs_exec() {
+    alone("no_memory_for_a_childs_exec", || {
+        a_child_without_memory([EXECVE, FAR, 0])
     })
 }
 /// It makes this call, which needs something that is on the far page.
@@ -263,6 +279,11 @@ impl Family {
         let back = self.here().0 - WRONG.0;
         let n = u64::MAX << 32;
         self.0.push(Step::Until { back, n })
+    }
+    /// It makes this call, and has to get this number.
+    fn is_told(&mut self, call: u64, number: u32) {
+        self.0.push(Step::Call([call, 0, 0]));
+        self.back(WRONG, number)
     }
     /// It waits, and has nobody to wait for.
     fn waits_for_nobody(&mut self) {
@@ -451,6 +472,82 @@ fn a_childs_output_closes_beside_its_parent() {
             "somebody is about to wake the parent: {held:x?}"
         );
         host.let_go_waker(childs);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        stop(host)
+    })
+}
+/// A child becomes another program while its parent sleeps in a wait for it. It stays the same process: it has its number, its
+/// parent and its own child, which the new program waits for. So its parent goes on sleeping until the new program ends:
+/// execve(2).
+///
+/// It's the last one that has an output, and that has close-on-exec. The host hears that it's closed before the new program does
+/// anything.
+#[test]
+fn a_child_becomes_another_beside_its_parent() {
+    const CLOSES_ON_EXEC: u32 = 0o2_000_000;
+    const GET_MARK: u64 = 1;
+    const THIRD: u64 = SECOND + 8;
+    let new = Fd::new(3).expect("a descriptor");
+    let mut other = Family::new();
+    let begins = other.here();
+    other.comes_to(SECOND);
+    other.asks([FCNTL, 3, GET_MARK], Errno::EBADF.into());
+    other.asks([FCNTL, 0, GET_MARK], CloseOnExec(false).into());
+    other.is_told(GETPID, 2);
+    other.is_told(GETPPID, 1);
+    other.waits_for_a_good_one(3);
+    other.waits_for_nobody();
+    other.ends();
+    let other = file(&other.0, begins.0, &[]);
+
+    let mut all = Family::new();
+    let grandchild = all.here();
+    all.ends();
+    let child = all.here();
+    all.forks(grandchild, 3);
+    all.comes_to(FIRST);
+    all.asks([EXECVE, FAR, 0], ().into());
+    let begins = all.here();
+    all.asks([DUP3, with_a_third(1, CLOSES_ON_EXEC), 3], new.into());
+    all.asks([CLOSE, 1, 0], ().into());
+    all.forks(child, 2);
+    all.asks([CLOSE, 3, 0], ().into());
+    all.waits_for_a_good_one(2);
+    all.comes_to(THIRD);
+    all.waits_for_nobody();
+    all.ends();
+    let first = file(&all.0, begins.0, b"/other\0");
+
+    let files = [
+        File::unnamed(&first),
+        File {
+            path: c"/other",
+            ..File::unnamed(&other)
+        },
+    ];
+    let payload = linux_files(Features::default(), &files);
+    alone("a_child_becomes_another_beside_its_parent", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        [FIRST, SECOND, THIRD]
+            .into_iter()
+            .for_each(|at| host.hold(at));
+        launch_as(&mut host, LINUX, 1, [0, 1, 0], &payload);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        assert_eq!(slow.open.len(), 1, "the child still has the output");
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, SECOND);
+        assert_eq!(
+            slow.closed,
+            [[0; 0]],
+            "the new program can't have the output"
+        );
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, THIRD);
+        host.let_go(THIRD);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
         stop(host)

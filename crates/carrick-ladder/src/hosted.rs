@@ -109,6 +109,18 @@ pub struct Part<'a> {
 }
 /// What Linux is launched with, for a program of these parts that begins at `entry`.
 pub fn linux_program(features: Features, parts: &[Part<'_>], entry: u64) -> Vec<u8> {
+    linux_files(features, &[File::unnamed(&linux_file(parts, entry))])
+}
+/// What Linux is launched with, for the first of these. That one can run them all.
+pub fn linux_files(features: Features, files: &[File<'_>]) -> Vec<u8> {
+    let args = [c"it"];
+    let len = Payload::len(&args, &[], files).expect("it's short");
+    let mut payload = vec![0; len];
+    Payload::write(features, &args, &[], files, &mut payload).expect("room");
+    payload
+}
+/// A Linux program's file.
+pub fn linux_file(parts: &[Part<'_>], entry: u64) -> Vec<u8> {
     let header = FileHeader {
         ident: Ident::ELF64,
         kind: FileKind::FIXED,
@@ -144,11 +156,7 @@ pub fn linux_program(features: Features, parts: &[Part<'_>], entry: u64) -> Vec<
         file.resize(file.len().next_multiple_of(PAGE), 0);
         file.extend(part.bytes)
     }
-    let (args, files) = ([c"it"], [File::unnamed(&file)]);
-    let len = Payload::len(&args, &[], &files).expect("it's short");
-    let mut payload = vec![0; len];
-    Payload::write(features, &args, &[], &files, &mut payload).expect("room");
-    payload
+    file
 }
 
 /// What a host answers that does as it's told.

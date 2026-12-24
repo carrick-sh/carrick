@@ -88,6 +88,20 @@ fn a_program_becomes_another_one() {
         }
     })
 }
+/// A child asks for a program that isn't there, and then becomes one that is. Its parent waits for it meanwhile, and gets what
+/// the new program ends with.
+#[test]
+fn a_child_becomes_another_program() {
+    alone(|| {
+        for cpus in [1, 2] {
+            let machine = machine(cpus);
+            for _ in 0..20 {
+                as_on_linux(&machine, case("first_program"))
+            }
+            stop(machine);
+        }
+    })
+}
 /// Every mistake that a call can make, which of two is found, and how much there may be of everything. None of these calls
 /// changes the program that makes it.
 #[test]

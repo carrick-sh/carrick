@@ -3,24 +3,91 @@ extern crate std;
 
 use crate::{
     Linux,
-    calls::{ANSWERS, DATA, PAGE, call, file, file_with, no, payload},
+    calls::{ANSWERS, DATA, PAGE, call, file, file_with, no},
 };
+use carrick_arch::{Pages, Rights, UserVa, VaRange};
 use carrick_kernel::*;
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{FakeCpu, FakeRegs, Host, Step},
-    hosted::{ROOM, Slow, boot_with, kill, launch_as, only_one_is_at, stop},
+    hosted::{ROOM, Slow, boot_with, kill, launch_as, linux_files, only_one_is_at, stop},
 };
 use carrick_linux_abi::{Errno, Features, File, LINUX, x86_64::*};
-use carrick_mem::{Array, Counted, Pool, Pooled, Ref, Sys, as_dyn};
-use carrick_sync::{Alerts, At, Drain, Top};
+use carrick_mem::{Array, Counted, Mapped, NewMapping, Pool, Pooled, Ref, Space, Sys, as_dyn};
+use carrick_sync::{Alerts, At, Drain, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{End, How, News, PersonalityName, StartError, bytes_of};
 use core::mem;
-use std::{string::String, sync::Mutex, vec, vec::Vec};
+use std::{
+    string::String,
+    sync::{Mutex, OnceLock},
+    vec,
+    vec::Vec,
+};
 
 type Fakes = Real<FakeCpu>;
 /// So many frames are free while the next `execve` runs, and nobody else needs any then.
 static LEFT: Mutex<Option<usize>> = Mutex::new(None);
+
+/// Calls that only programs here have. One gives its space to whoever wants it, and sleeps until somebody does. A thread of the
+/// same process has it anyway, once there are any.
+const LENDS_ITS_SPACE: u32 = 1_000;
+const WANTS_IT: u32 = 1_004;
+/// Another program takes the page at [`FAR`] away in that space.
+const TAKES_THE_PAGE: u32 = 1_001;
+/// It puts a new one there, which nobody has touched, and takes all memory that is free.
+const PUTS_A_NEW_ONE: u32 = 1_002;
+const GIVES_MEMORY_BACK: u32 = 1_003;
+static LENT: Mutex<Option<Ref<Space<Fakes>>>> = Mutex::new(None);
+/// Whether somebody wants it.
+struct Wanted(bool);
+impl State for Wanted {
+    type Want = ();
+    type Got = ();
+    const NAME: &'static str = "somebody who wants a space";
+    fn ready(&self, _: &()) -> bool {
+        self.0
+    }
+    fn take(&mut self, _: &()) {
+        self.0 = false
+    }
+}
+fn wanted() -> &'static Gate<Wanted, ObjectL, Fakes> {
+    static WANTED: OnceLock<Gate<Wanted, ObjectL, Fakes>> = OnceLock::new();
+    WANTED.get_or_init(|| Gate::new(Wanted(false)))
+}
+static TAKEN: Mutex<Option<Frames>> = Mutex::new(None);
+type Frames = Array<Counted<Fakes>, Fakes>;
+/// All that are free but for so many.
+fn takes_all_but(cx: &mut Cx<'_, Fakes>, left: usize) -> Frames {
+    let mut hoard = Frames::new();
+    hoard.reserve(&mut cx.at, RAM / PAGE).expect("room");
+    while let Ok(frame) = Fakes::memory().frames.take(&mut cx.at) {
+        hoard.push(frame).ok().expect("there aren't that many")
+    }
+    (0..left).for_each(|_| drop(hoard.pop()));
+    drain_here::<Fakes>(&mut cx.at.lend());
+    hoard
+}
+fn changes_the_page(cx: &mut Cx<'_, Fakes>, new: bool) {
+    let theirs = LENT.lock().unwrap().take().expect("somebody has lent it");
+    let (at, pages) = (UserVa::new(FAR.into()).unwrap(), Pages(1));
+    let done = if new {
+        let page = NewMapping {
+            at: Some(at),
+            pages,
+            rights: Rights {
+                write: true,
+                execute: false,
+            },
+            what: Mapped::Private(None),
+        };
+        theirs.map(&mut cx.at, &cx.me, page).map(drop)
+    } else {
+        let page = VaRange { start: at, pages };
+        theirs.unmap(&mut cx.at, &cx.me, page)
+    };
+    done.expect("there is memory enough for that")
+}
 
 /// Linux, whose next `execve` finds only so much memory.
 struct Short {
@@ -54,20 +121,27 @@ impl Pooled for ShortThread {
 }
 impl ThreadRole<Fakes> for ShortThread {
     fn syscall(&self, cx: &mut Cx<'_, Fakes>, imm: u16) {
-        let left = match cx.regs().call {
-            [n, ..] if n == u64::from(SYS_EXECVE) => LEFT.lock().unwrap().take(),
+        let [n, ..] = cx.regs().call;
+        let left = match n as u32 {
+            SYS_EXECVE => LEFT.lock().unwrap().take(),
+            LENDS_ITS_SPACE => {
+                *LENT.lock().unwrap() = Some(cx.space.share());
+                let got = wanted().wait(&mut cx.at, &cx.me, (), Until::default());
+                return got.expect("nobody kills it");
+            }
+            WANTS_IT => return wanted().with(&mut cx.at, |wanted, _| wanted.0 = true),
+            TAKES_THE_PAGE => return changes_the_page(cx, false),
+            PUTS_A_NEW_ONE => {
+                changes_the_page(cx, true);
+                return *TAKEN.lock().unwrap() = Some(takes_all_but(cx, 0));
+            }
+            GIVES_MEMORY_BACK => return drop(TAKEN.lock().unwrap().take()),
             _ => None,
         };
         let Some(left) = left else {
             return self.0.syscall(cx, imm);
         };
-        let mut hoard = Array::<Counted<Fakes>, Fakes>::new();
-        hoard.reserve(&mut cx.at, RAM / PAGE).expect("room");
-        while let Ok(frame) = Fakes::memory().frames.take(&mut cx.at) {
-            hoard.push(frame).ok().expect("there aren't that many")
-        }
-        (0..left).for_each(|_| drop(hoard.pop()));
-        drain_here::<Fakes>(&mut cx.at.lend());
+        let hoard = takes_all_but(cx, left);
         let all = |cx: &mut Cx<'_, Fakes>| {
             let mut extra = 0;
             cx.extra(|now| extra = now.0);
@@ -94,7 +168,10 @@ impl ThreadRole<Fakes> for ShortThread {
 }
 const RAM: usize = 16 << 20;
 fn boot() -> Host {
-    boot_with(1, RAM as u64, |record, cpu| {
+    boot_on(1)
+}
+fn boot_on(cpus: u32) -> Host {
+    boot_with(cpus, RAM as u64, |record, cpu| {
         run::<FakeCpu>(record, cpu, |kinds, at| {
             let (linux, threads) = (Linux::default(), Pool::new::<Fakes>());
             kinds.add(at, Short { linux, threads })
@@ -151,7 +228,7 @@ fn both(there: u32) -> Vec<u8> {
         path: c"/other",
         ..File::unnamed(&second)
     };
-    payload(Features::default(), &[File::unnamed(&first), other])
+    linux_files(Features::default(), &[File::unnamed(&first), other])
 }
 /// How it ended, all answers, and what it wrote, if there are so many frames for the first `execve`.
 fn runs(host: &mut Host, job: u32, payload: &[u8], left: usize) -> (End, Vec<i64>, String) {
@@ -236,6 +313,96 @@ fn whose_page_it_is_decides() {
         stop(host)
     })
 }
+/// One CPU at each, the lower one first.
+fn both_are_at(host: &Host, places: [u32; 2]) {
+    let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+    held.sort();
+    assert_eq!(held, places.map(u64::from))
+}
+/// Another CPU changes the old program's memory after its strings have been measured, and before one of them is copied. Before
+/// slice 4 no program can do that, because it needs a second thread. So another program of this test does it.
+///
+/// If the string's page is gone, that is EFAULT, and the old program goes on. If a new page is there that has no memory, the old
+/// program ends. It would be wrong to say ENOMEM: that is for a new program without memory.
+#[test]
+fn an_argument_goes_while_it_is_copied() {
+    /// The other program stops here before it does anything, and here again when it has.
+    const BEFORE: u32 = DATA + 0x800;
+    const AFTER: u32 = BEFORE + 8;
+    const OUT_OF_MEMORY: End = End {
+        how: How::OutOfMemory,
+        code: 0,
+    };
+    let in_memory = (FAR - DATA) as usize + PAGE;
+    let first = [
+        call(LENDS_ITS_SPACE, []),
+        call(SYS_EXECVE, [PATH, ARGS, ENV]),
+    ];
+    let first = file_with(&first, &data(FAR), in_memory);
+    let nothing = file(&[], &[]);
+    let other = File {
+        path: c"/other",
+        ..File::unnamed(&nothing)
+    };
+    let first = linux_files(Features::default(), &[File::unnamed(&first), other]);
+    let beside = |does: u32| {
+        let steps = [
+            call(WANTS_IT, []),
+            Step::Load(BEFORE.into()),
+            call(does, []),
+            Step::Load(AFTER.into()),
+            call(GIVES_MEMORY_BACK, []),
+        ];
+        linux_files(Features::default(), &[File::unnamed(&file(&steps, &[]))])
+    };
+    alone(
+        "exec::tests::an_argument_goes_while_it_is_copied",
+        move || {
+            let mut host = boot_on(2);
+            for (job, (what, does, end, answers)) in (1..).step_by(2).zip([
+                (
+                    "its page is gone",
+                    TAKES_THE_PAGE,
+                    WELL,
+                    &[no(Errno::EFAULT)][..],
+                ),
+                (
+                    "its page is there again, and has no memory",
+                    PUTS_A_NEW_ONE,
+                    OUT_OF_MEMORY,
+                    &[],
+                ),
+            ]) {
+                let mut slow = Slow::new(ROOM);
+                launch_as(&mut host, LINUX, job, [0; 3], &first);
+                slow.serve(&mut host, |_, _| ());
+                // A CPU that is held doesn't hear what the host says. So the host starts nobody any more once one is.
+                [TEXTS, BEFORE, AFTER]
+                    .into_iter()
+                    .for_each(|at| host.hold(at.into()));
+                launch_as(&mut host, LINUX, job + 1, [0; 3], &beside(does));
+                slow.serve(&mut host, |_, _| ());
+                both_are_at(&host, [TEXTS, BEFORE]);
+                // The last string that is measured is the first one that is copied, and the next one is on that page.
+                host.hold(FAR.into());
+                host.let_go(TEXTS.into());
+                slow.serve(&mut host, |_, _| ());
+                both_are_at(&host, [BEFORE, FAR]);
+                host.let_go(BEFORE.into());
+                slow.serve(&mut host, |_, _| ());
+                both_are_at(&host, [AFTER, FAR]);
+                host.let_go(FAR.into());
+                slow.serve(&mut host, |_, _| ());
+                assert_eq!(slow.news.last(), Some(&(job, News::Ended(end))), "{what}");
+                assert_eq!(mem::take(&mut *ANSWERS.lock().unwrap()), answers, "{what}");
+                host.let_go(AFTER.into());
+                slow.serve(&mut host, |_, _| ());
+                assert_eq!(slow.news.last(), Some(&(job + 1, News::Ended(WELL))));
+            }
+            stop(host)
+        },
+    )
+}
 
 /// Launches it and kills it at the last of these places. It comes to each of them in turn. Then it goes on, and must not come
 /// as far as `soon`.
@@ -309,7 +476,7 @@ fn a_kill_ends_a_long_exec() {
         path: c"/other",
         ..File::unnamed(&second)
     };
-    let program = payload(Features::default(), &[File::unnamed(&first), other]);
+    let program = linux_files(Features::default(), &[File::unnamed(&first), other]);
     alone("exec::tests::a_kill_ends_a_long_exec", || {
         let mut host = boot();
         for (job, (what, places, soon)) in (1..).zip([
@@ -330,7 +497,7 @@ fn a_kill_ends_a_long_exec() {
 fn a_kill_ends_a_long_load() {
     const PAGES: usize = 100;
     let large = file(&[], &vec![1; PAGES * PAGE]);
-    let program = payload(Features::default(), &[File::unnamed(&large)]);
+    let program = linux_files(Features::default(), &[File::unnamed(&large)]);
     alone("exec::tests::a_kill_ends_a_long_load", || {
         let mut host = boot();
         let soon = page(1 + SOON * 512 / PAGE);

@@ -1,5 +1,8 @@
 //! What can go wrong in `exec.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// The first program can run the files that came with it, and its children can't.
+    AChildFindsNoFiles => ["carrick-ladder a_child_becomes_another_program"
+        says "child: execve is -2"];
     /// Whoever asks for a file that isn't there hears of its bad list first.
     ListsBeforeTheFile => ["carrick-ladder what_an_exec_refuses" says "no file, and a bad list: -14"];
     /// The arguments are looked at before the environment, so of two bad strings the wrong one is found.
@@ -16,6 +19,9 @@ carrick_wire::mistakes! {
     TheNewOnesNeedEndsTheOld => [
         "carrick-guest-linux exec::tests::an_exec_that_fails_changes_nothing" says "how: OutOfMemory",
         "carrick-guest-linux exec::tests::whose_page_it_is_decides" says "and not with fewer"];
+    /// A page of the old program has no memory while its strings are copied, and it hears ENOMEM, as if the new one had none.
+    TheOldOnesNeedIsRefused => ["carrick-guest-linux exec::tests::an_argument_goes_while_it_is_copied"
+        says "its page is there again, and has no memory"];
     /// The new program finds what the old one had in its vectors, in their control registers and in its thread pointer.
     OldVectorsStay => ["carrick-ladder what_a_new_program_finds" says "everything else is as at a start: no"];
     /// However many strings there are, all of them are counted before anybody else gets a turn or a kill is heard.

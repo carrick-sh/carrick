@@ -9,11 +9,11 @@ use carrick_kernel::*;
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{FakeCpu, FakeExtra, FakeRegs, Host, Step},
-    hosted::{ROOM, Slow, boot_with, code, launch_as, only_one_is_at, refused, stop},
+    hosted::{ROOM, Slow, boot_with, code, launch_as, linux_files, only_one_is_at, refused, stop},
 };
 use carrick_linux_abi::{
-    Answer, Call, ChildStack, Errno, Feature, Features, File, Iovec, LINUX, Payload, SegmentBase,
-    Word, X86_64, x86_64::*,
+    Answer, Call, ChildStack, Errno, Feature, Features, File, Iovec, LINUX, SegmentBase, Word,
+    X86_64, x86_64::*,
 };
 use carrick_mem::{Ref, Sys};
 use carrick_sync::{At, Top};
@@ -73,13 +73,7 @@ fn program(steps: &[Step], data: &[u8]) -> Vec<u8> {
     program_with(Features::default(), steps, data)
 }
 fn program_with(features: Features, steps: &[Step], data: &[u8]) -> Vec<u8> {
-    payload(features, &[File::unnamed(&file(steps, data))])
-}
-/// What a launch brings. The first of `files` starts.
-pub(crate) fn payload(features: Features, files: &[File<'_>]) -> Vec<u8> {
-    let mut payload = vec![0; Payload::len(&[c"it"], &[], files).unwrap()];
-    Payload::write(features, &[c"it"], &[], files, &mut payload).unwrap();
-    payload
+    linux_files(features, &[File::unnamed(&file(steps, data))])
 }
 /// A file with these steps, and with this data and zeros up to a page's end, or with one page of them. Then it ends with 0.
 pub(crate) fn file(steps: &[Step], data: &[u8]) -> Vec<u8> {
