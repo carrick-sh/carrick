@@ -11,8 +11,8 @@
 //! before it hears that the job is over.
 #![deny(clippy::todo)]
 use crate::{
-    AllIdle, Census, Channel, Finding, InFlight, Kernel, Kill, OutGot, OutWant, Outgoing,
-    OwnedSlot, Process, Requests, Stream, ThisCpu,
+    AllIdle, Census, Channel, Finding, Flow, InFlight, Kernel, Kill, OutGot, OutWant, OwnedSlot,
+    Process, Requests, Stream, ThisCpu,
     host::Reports,
     process::{Got, Members, Want},
 };
@@ -29,7 +29,7 @@ pub(crate) struct Job<S: Sys> {
     now: Locked<Now<S>, ObjectL, S>,
     program: Node<Members<S>, MembersL, S>,
     everybody: Node<Census<S>, ContainerL, S>,
-    bytes: Node<Outgoing<S>, ObjectL, S>,
+    bytes: Node<Flow<S>, ObjectL, S>,
     report: Node<Reports, ObjectL, S>,
 }
 /// A program's standard input, output and error.
@@ -138,7 +138,7 @@ impl<S: Sys> Job<S> {
             idle.look(&process.container().census, &self.everybody)?
         }
         if let Some(stream) = last {
-            idle.look(&stream.out, &self.bytes)?
+            idle.look(&stream.gate, &self.bytes)?
         }
         idle.look(&self.requests.reports, &self.report)
     }
@@ -177,10 +177,10 @@ impl<S: Sys> Job<S> {
                 let all = if wrong!(WaitsForTheLastEnd) {
                     u64::MAX
                 } else {
-                    stream.out.with(at, |out, _| out.written())
+                    stream.gate.with(at, |flow, _| flow.written())
                 };
                 let all = all.saturating_sub(wrong!(OneByteLess).into());
-                let bytes = &stream.out;
+                let bytes = &stream.gate;
                 bytes.enrol(at, this, |job: &Self| &job.bytes, OutWant::Taken(all))
             }
             None => Job::report(this, at, must(news, "a job is over, and nobody said how")),
@@ -224,7 +224,7 @@ impl<S: Sys> Observer<Census<S>> for Job<S> {
         Job::over(this, at, News::Ended(end))
     }
 }
-impl<S: Sys> Observer<Outgoing<S>> for Job<S> {
+impl<S: Sys> Observer<Flow<S>> for Job<S> {
     type Ref = Ref<Self>;
     fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, got: OutGot) {
         match got {

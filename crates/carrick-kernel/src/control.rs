@@ -161,7 +161,7 @@ fn launch<S: Sys>(
     }
     if wrong!(WaitsForTheOpens) {
         for stream in stdio.iter().flatten() {
-            wait(at, me, &stream.channel().out, OutWant::Taken(0));
+            wait(at, me, &stream.channel().gate, OutWant::Taken(0));
         }
     }
     Job::follow(&job, at, &stdio, started)
