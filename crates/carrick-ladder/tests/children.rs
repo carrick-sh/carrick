@@ -168,40 +168,34 @@ fn programs_that_talk_through_pipes() {
         }
     })
 }
-/// A trial that never lands. These always fail, so that the answer is in the log: the least memory with which a program does what it
-/// does on Linux, and how long it takes with 512 MiB.
-fn trial(name: &'static str, cpus: u32) {
-    alone(move || {
-        let works = |mib: u64| {
-            std::panic::catch_unwind(|| as_on_linux_with(cpus, mib << 20, case(name))).is_ok()
-        };
-        let begun = std::time::Instant::now();
-        assert!(works(512), "TRIAL {name} on {cpus} CPUs fails with 512 MiB");
-        let took = begun.elapsed();
-        // It fails with the first, and works with the second.
-        let (mut few, mut enough) = (8, 512);
-        while enough - few > 2 {
-            let mib = ((few + enough) / 2) & !1;
-            if works(mib) { enough = mib } else { few = mib }
+/// A trial that never lands. It always fails, so that the answer is in the log. With so little memory `thousand` sometimes sleeps
+/// for ever on one CPU. Is the kernel still well then, and how many calls has everybody made?
+#[test]
+fn trial_thousand_sleeps() {
+    alone(|| {
+        let mut said = String::new();
+        for cpus in [1, 2] {
+            for mib in (56..=100).step_by(4) {
+                let machine = machine(cpus, mib << 20);
+                let case = case("thousand");
+                let running = machine
+                    .run(launch(case.spec(), case.args))
+                    .expect("a launch");
+                let begun = std::time::Instant::now();
+                // Whoever sleeps for ever is ended after three seconds. Whatever its own laws find then stops the kernel.
+                let counts = machine.shutdown_counted(Duration::from_secs(3));
+                let took = begun.elapsed();
+                let output = running.wait_with_output();
+                said += &format!(
+                    "TRIAL {mib} MiB, {cpus} CPUs, {took:?}: {:?}, {:?}, {:?}\n",
+                    output.as_ref().map(|all| all.end),
+                    output
+                        .as_ref()
+                        .map(|all| String::from_utf8_lossy(&all.stdout.bytes).into_owned()),
+                    counts.map(|all| all.kernel)
+                )
+            }
         }
-        panic!(
-            "TRIAL {name} on {cpus} CPUs: {enough} MiB are enough, {few} aren't, {took:?} with 512"
-        )
+        panic!("{said}")
     })
-}
-#[test]
-fn trial_pingpong_1() {
-    trial("pingpong", 1)
-}
-#[test]
-fn trial_pingpong_2() {
-    trial("pingpong", 2)
-}
-#[test]
-fn trial_thousand_1() {
-    trial("thousand", 1)
-}
-#[test]
-fn trial_thousand_2() {
-    trial("thousand", 2)
 }
