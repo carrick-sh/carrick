@@ -129,22 +129,22 @@ impl Work {
 /// after its wait. That is one page for each fork.
 ///
 /// Both CPUs do the same work, but each has a file of its own, and that changes the frames. The one for x86-64 has a part
-/// more, its `.got`: a page and a list of pages, and a list more in each child. The one for arm64 has a second page of code,
-/// and is longer than two pages, so its launch is copied into four frames and not into two. With one fork that is three
-/// frames each, and with two it's four and three.
+/// more, its `.got`, and that is one page. The one for arm64 has a second page of code, and is longer than two pages, so its
+/// launch is copied into four frames and not into two. That makes three. A child needs a block for the program's parts and one
+/// for the stack, however many parts there are.
 #[test]
 fn the_first_child() {
     let first = |alone| Work {
         calls: 7,
         pages_copied: 2,
-        frames: 65,
+        frames: if cfg!(target_arch = "x86_64") { 59 } else { 61 },
         both_write: 1,
         alone,
     };
     let second = |alone| Work {
         calls: 10,
         pages_copied: 3,
-        frames: if cfg!(target_arch = "x86_64") { 77 } else { 76 },
+        frames: if cfg!(target_arch = "x86_64") { 69 } else { 71 },
         both_write: 2,
         alone,
     };
