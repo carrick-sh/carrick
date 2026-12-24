@@ -38,7 +38,6 @@ use carrick_arch::{Arch, UserRegs};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{Errno, File, Payload, Told};
 use carrick_mem::{AccessError, Array, Bytes, Ref, Space, Sys};
-use carrick_sync::{At, Current, Top};
 use carrick_wire::{StartError, must, stop, wrong};
 use core::ffi::CStr;
 
@@ -143,8 +142,7 @@ where
     let program = parse::<S>(file.bytes).map_err(not_started)?;
     let stack = first_stack(cx, told, file.path, &program).map_err(not_started)?;
     let space = Space::new(&mut cx.at).or(Err(Errno::ENOMEM))?;
-    let mut strings = Again::new(&cx.space, lists, told);
-    let start = place(&space, &mut cx.at, &cx.me, &stack, &mut strings);
+    let start = place(&space, cx, &stack, &mut Again::new(lists, told));
     let start = start.map_err(|why| match why {
         Failed::New(_) if wrong!(TheNewOnesNeedEndsTheOld) => {
             not_copied(cx, AccessError::NoMemory).into()
@@ -273,7 +271,9 @@ impl Total {
                 self.add(length(cx, text)?)?
             }
             end = start;
-            cx.breathe().or(Err(Early::Dying))?
+            if end == 0 || !wrong!(MeasuringIsOneStretch) {
+                cx.breathe().or(Err(Early::Dying))?
+            }
         }
         Ok(())
     }
@@ -292,7 +292,9 @@ fn count<S: Sys>(cx: &mut Cx<'_, S>, list: &TextList) -> Result<usize, Early> {
             return Ok(n.saturating_add(more));
         }
         n = end;
-        cx.breathe().or(Err(Early::Dying))?
+        if !wrong!(CountingIsOneStretch) {
+            cx.breathe().or(Err(Early::Dying))?
+        }
     }
 }
 /// How long a string is, with its zero.
@@ -323,8 +325,7 @@ fn with_its_zero(piece: &[u8]) -> Option<usize> {
 }
 
 /// The same strings once more, and now from the first to the last.
-struct Again<'a, S: Sys> {
-    space: &'a Space<S>,
+struct Again<'a> {
     lists: &'a Lists,
     /// How many strings each list has. Whatever is behind those by now, nobody reads.
     told: Told,
@@ -335,10 +336,9 @@ struct Again<'a, S: Sys> {
     /// The one that hasn't ended yet.
     now: Option<Text>,
 }
-impl<'a, S: Sys> Again<'a, S> {
-    fn new(space: &'a Space<S>, lists: &'a Lists, told: Told) -> Again<'a, S> {
+impl<'a> Again<'a> {
+    fn new(lists: &'a Lists, told: Told) -> Again<'a> {
         Again {
-            space,
             lists,
             told,
             begun: 0,
@@ -346,35 +346,28 @@ impl<'a, S: Sys> Again<'a, S> {
         }
     }
     /// `None` if there are no more.
-    fn begin(
-        &mut self,
-        at: &mut At<'_, Top>,
-        me: &Current<'_, S>,
-    ) -> Result<Option<Text>, AccessError> {
+    fn begin<S: Sys>(&mut self, cx: &mut Cx<'_, S>) -> Result<Option<Text>, AccessError> {
         let (list, nth) = match self.begun.checked_sub(self.told.args) {
             None => (&self.lists.args, self.begun),
             Some(nth) if nth < self.told.env => (&self.lists.env, nth),
             Some(_) => return Ok(None),
         };
-        let one = list.some(self.space, at, me, nth..nth.saturating_add(1))?;
+        let which = nth..nth.saturating_add(1);
+        let one = list.some(&cx.space, &mut cx.at, &cx.me, which)?;
         self.begun = self.begun.saturating_add(1);
         Ok(one.each().next())
     }
 }
-impl<S: Sys> Strings<S> for Again<'_, S> {
+impl<S: Sys> Strings<Cx<'_, S>> for Again<'_> {
     type Error = Failed;
-    fn next(
-        &mut self,
-        at: &mut At<'_, Top>,
-        me: &Current<'_, S>,
-        into: &mut [u8],
-    ) -> Result<usize, Failed> {
+    fn next(&mut self, cx: &mut Cx<'_, S>, into: &mut [u8]) -> Result<usize, Failed> {
         let now = match self.now.take() {
             Some(now) => Some(now),
-            None => self.begin(at, me).map_err(Failed::Old)?,
+            None => self.begin(cx).map_err(Failed::Old)?,
         };
         let Some(mut now) = now else { return Ok(0) };
-        let come = now.piece(self.space, at, me, into).map_err(Failed::Old)?;
+        let come = now.piece(&cx.space, &mut cx.at, &cx.me, into);
+        let come = come.map_err(Failed::Old)?;
         Ok(match with_its_zero(come) {
             Some(last) => last,
             None => {

@@ -7,12 +7,13 @@ use crate::{
 };
 use carrick_arch::{Access, Arch, PAGE, Pages, Rights, Trap, UserFault, UserRegs, UserVa, VaRange};
 use carrick_elf::*;
-use carrick_guest_linux::{Brought, LinuxRegs, Start, parse, place};
+use carrick_guest_linux::{Brought, LinuxRegs, Loader, Start, parse, place};
 use carrick_ladder::one_each::{Cpu, OneEach};
 use carrick_linux_abi::{
     ByteCount, Call, Ends, Fd, Features, File, FirstStack, Payload, Program, Told,
 };
 use carrick_mem::{Array, Counted, Sys, Transfer};
+use carrick_sync::{At, Current, Killed, Top};
 use carrick_wire::{Count, Racy, StartError, Writer};
 use core::{
     ffi::CStr,
@@ -57,6 +58,15 @@ const LONG: &CStr = {
     }
 };
 const RANDOM: [u8; 16] = *b"sixteen of these";
+/// These tests are alone, and nobody kills them.
+impl Loader<OneEach> for Cx {
+    fn with<R>(&mut self, what: impl FnOnce(&mut At<'_, Top>, &Current<'_, OneEach>) -> R) -> R {
+        what(&mut self.at, &self.me)
+    }
+    fn breathe(&mut self) -> Result<(), Killed> {
+        Ok(())
+    }
+}
 const PATH: &CStr = c"/bin/it";
 /// Room for a payload with one of the programs here. It lies on the kernel's stack.
 const SMALL: usize = 4096;
@@ -80,7 +90,7 @@ fn start(
     let stack = FirstStack::new(payload.told(), PATH, &program, Regs::PLATFORM, RANDOM);
     let stack = stack.expect("short");
     let mut strings = Brought(payload.strings());
-    let start = place(&space, &mut cx.at, &cx.me, &stack, &mut strings);
+    let start = place(&space, cx, &stack, &mut strings);
     if let Ok(start) = &start {
         check_parts(cx, &space, &program);
         check_stack(cx, &space, &stack, payload.strings(), start.sp);
@@ -437,7 +447,7 @@ fn run_out(cx: &mut Cx) {
             bytes: 2,
         };
         let stack = FirstStack::new(told, PATH, &program, Regs::PLATFORM, RANDOM).expect("short");
-        place(space, &mut cx.at, &cx.me, &stack, &mut Brought(b"p\0")).map(drop)
+        place(space, cx, &stack, &mut Brought(b"p\0")).map(drop)
     };
     let load = |cx: &mut Cx, space: &Space, pages: usize| load_with(cx, space, zeros(pages));
     let all = (UserVa::END - FAR) as usize / PAGE;

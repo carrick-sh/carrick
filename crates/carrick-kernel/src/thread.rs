@@ -205,6 +205,11 @@ impl<S: Sys> ActiveSpace<S> {
             }
         }
     }
+    /// A count of its own on the same space, for a piece of work that goes on while others get turns, such as the load of
+    /// a program. A call doesn't need one.
+    pub fn share(&self) -> Ref<Space<S>> {
+        self.space.clone()
+    }
     /// Neither uses it any more.
     fn leave(self, thread: &Thread<S>, at: &mut At<'_, Top>) {
         thread.space.store(null_mut(), Relaxed);

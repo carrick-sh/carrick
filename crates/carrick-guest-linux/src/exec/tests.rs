@@ -9,7 +9,7 @@ use carrick_kernel::*;
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{FakeCpu, FakeRegs, Host, Step},
-    hosted::{ROOM, Slow, boot_with, launch_as, stop},
+    hosted::{ROOM, Slow, boot_with, kill, launch_as, only_one_is_at, stop},
 };
 use carrick_linux_abi::{Errno, Features, File, LINUX, x86_64::*};
 use carrick_mem::{Array, Counted, Pool, Pooled, Ref, Sys, as_dyn};
@@ -232,6 +232,104 @@ fn whose_page_it_is_decides() {
         }
         assert!(ends > 0, "it never ends");
         assert!(goes_on > 0, "it goes on as it was: {goes_on} times");
+        stop(host)
+    })
+}
+
+/// Launches it and kills it at the last of these places. It comes to each of them in turn. Then it goes on, and must not come
+/// to the `end`.
+fn killed_at(
+    host: &mut Host,
+    job: u32,
+    program: &[u8],
+    places: &[u32],
+    end: u32,
+    what: &str,
+) -> Vec<News> {
+    let mut slow = Slow::new(ROOM);
+    let mut held = None;
+    for &place in places {
+        host.hold(place.into());
+        match held.replace(place) {
+            None => launch_as(host, LINUX, job, [0, 1, 0], program),
+            Some(before) => host.let_go(before.into()),
+        }
+        slow.serve(host, |_, _| ());
+        only_one_is_at(host, place.into());
+    }
+    host.hold(end.into());
+    kill(host, job);
+    host.let_go(held.expect("a place").into());
+    slow.serve(host, |_, _| ());
+    assert_eq!(host.held(), [], "{what}: it went on to the end");
+    host.let_go(end.into());
+    slow.news.into_iter().map(|(_, news)| news).collect()
+}
+const KILLED: End = End {
+    how: How::Killed,
+    code: 0,
+};
+/// A program gives 2,000 strings to a new one, and is killed in the middle: while they are counted, while they are measured
+/// from the last to the first, and while they are copied from the first to the last. There is one CPU, so nobody even hears
+/// of the kill unless the call gives way. It never comes to the end of what it was doing.
+#[test]
+fn a_kill_ends_a_long_exec() {
+    const N: usize = 2_000;
+    /// Where the list is, and where its last page begins. Nothing else is on its pages.
+    const LIST: u32 = DATA + PAGE as u32;
+    const LIST_END: u32 = LIST + (N * 8 / PAGE * PAGE) as u32;
+    /// The first two strings and the last one have a page each, and all the others are one and the same.
+    const FIRST: u32 = LIST_END + PAGE as u32;
+    const SECOND: u32 = FIRST + PAGE as u32;
+    const OTHERS: u32 = SECOND + PAGE as u32;
+    const LAST: u32 = OTHERS + PAGE as u32;
+    /// The program comes here before its `execve`. Its load has been at all the other places too.
+    const LOADED: u32 = LAST + PAGE as u32;
+    let mut data = b"/other\0".to_vec();
+    data.resize(PAGE, 0);
+    for n in 0..N {
+        let place = match n {
+            0 => FIRST,
+            1 => SECOND,
+            _ if n == N - 1 => LAST,
+            _ => OTHERS,
+        };
+        data.extend(bytes_of(&u64::from(place)))
+    }
+    let steps = [Step::Load(LOADED.into()), call(SYS_EXECVE, [DATA, LIST])];
+    let first = file_with(&steps, &data, (LOADED - DATA) as usize + PAGE);
+    let second = file(&[], b"new");
+    let other = File {
+        path: c"/other",
+        ..File::unnamed(&second)
+    };
+    let program = payload(Features::default(), &[File::unnamed(&first), other]);
+    alone("exec::tests::a_kill_ends_a_long_exec", || {
+        let mut host = boot();
+        for (job, (what, places, end)) in (1..).zip([
+            ("counting", &[LOADED, LIST][..], LIST_END),
+            ("measuring", &[LOADED, LAST], FIRST),
+            // At the first one all have been measured, so whoever comes to the second one copies it.
+            ("copying", &[LOADED, FIRST, SECOND], LAST),
+        ]) {
+            let news = killed_at(&mut host, job, &program, places, end, what);
+            assert_eq!(news, [News::Loaded, News::Ended(KILLED)], "{what}");
+        }
+        stop(host)
+    })
+}
+/// The same for the launch of a large program.
+#[test]
+fn a_kill_ends_a_long_load() {
+    const PAGES: usize = 100;
+    const SECOND: u32 = DATA + PAGE as u32;
+    const LAST: u32 = DATA + ((PAGES - 1) * PAGE) as u32;
+    let large = file(&[], &vec![1; PAGES * PAGE]);
+    let program = payload(Features::default(), &[File::unnamed(&large)]);
+    alone("exec::tests::a_kill_ends_a_long_load", || {
+        let mut host = boot();
+        let news = killed_at(&mut host, 1, &program, &[SECOND], LAST, "loading");
+        assert_eq!(news, [News::NotStarted(StartError::Killed)]);
         stop(host)
     })
 }

@@ -4,7 +4,7 @@ use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{BadProgram, Ends, FirstStack, Part, Program, Told};
 use carrick_mem::{AccessError, MapError, Mapped, NewMapping, Space, Sys, Transfer, UserRange};
-use carrick_sync::{At, Current, Top};
+use carrick_sync::{At, Current, Killed, Top};
 use carrick_wire::{Racy, StartError, must, stop, wrong};
 use core::{ffi::CStr, iter::once};
 
@@ -26,31 +26,36 @@ const WRITE: Rights = Rights {
     execute: false,
 };
 
+/// Whoever loads a program: a thread, and its token.
+pub trait Loader<S: Sys> {
+    fn with<R>(&mut self, what: impl FnOnce(&mut At<'_, Top>, &Current<'_, S>) -> R) -> R;
+    /// Others get a turn, and a kill is heard. A load does this for each piece that it copies, because there may be hundreds
+    /// of thousands of them.
+    fn breathe(&mut self) -> Result<(), Killed>;
+}
+impl<S: Sys> Loader<S> for Cx<'_, S> {
+    fn with<R>(&mut self, what: impl FnOnce(&mut At<'_, Top>, &Current<'_, S>) -> R) -> R {
+        what(&mut self.at, &self.me)
+    }
+    fn breathe(&mut self) -> Result<(), Killed> {
+        Cx::breathe(self)
+    }
+}
 /// Where a new program's strings come from: its arguments, and then its environment.
-pub trait Strings<S: Sys> {
+pub trait Strings<L> {
     /// Why no more of them come. What else can fail in [`place`] becomes one too.
     type Error: From<StartError>;
     /// The next bytes, one string behind the other, each with its zero. Says how many it has put there. 0 means that no
     /// more will come.
     ///
     /// Bare: a piece of the strings, and a count of bytes.
-    fn next(
-        &mut self,
-        at: &mut At<'_, Top>,
-        me: &Current<'_, S>,
-        into: &mut [u8],
-    ) -> Result<usize, Self::Error>;
+    fn next(&mut self, by: &mut L, into: &mut [u8]) -> Result<usize, Self::Error>;
 }
 /// Those that came with a launch: what is left of them.
 pub struct Brought<'a>(pub &'a [u8]);
-impl<S: Sys> Strings<S> for Brought<'_> {
+impl<L> Strings<L> for Brought<'_> {
     type Error = StartError;
-    fn next(
-        &mut self,
-        _: &mut At<'_, Top>,
-        _: &Current<'_, S>,
-        into: &mut [u8],
-    ) -> Result<usize, StartError> {
+    fn next(&mut self, _: &mut L, into: &mut [u8]) -> Result<usize, StartError> {
         let n = into.len().min(self.0.len());
         let (now, later) = self.0.split_at_checked(n).unwrap_or((self.0, &[]));
         must(into.get_mut(..n), "at most all of it").copy_from_slice(now);
@@ -80,19 +85,19 @@ where
 }
 /// Maps the program's parts and its first stack. `space` is new, and nobody runs in it yet.
 ///
-/// If it fails, some of that may be mapped already. It goes with the space.
-pub fn place<S: Sys, F: Strings<S>>(
+/// If it fails, or the program that is loaded has been killed meanwhile, some of that may be mapped already. It goes with
+/// the space.
+pub fn place<S: Sys, L: Loader<S>, F: Strings<L>>(
     space: &Space<S>,
-    at: &mut At<'_, Top>,
-    me: &Current<'_, S>,
+    by: &mut L,
     stack: &FirstStack<'_>,
     strings: &mut F,
 ) -> Result<Start, F::Error> {
     let program = stack.program();
     for part in program.parts() {
-        put_part(space, at, me, &part)?;
+        put_part(space, by, &part)?;
     }
-    let sp = put_stack(space, at, me, stack, strings)?;
+    let sp = put_stack(space, by, stack, strings)?;
     let pc = program.entry;
     Ok(Start { pc, sp })
 }
@@ -117,10 +122,12 @@ fn refused(why: BadProgram) -> StartError {
         | BadProgram::BadEntry(_) => StartError::BadProgram,
     }
 }
+fn breathe<S: Sys>(by: &mut impl Loader<S>) -> Result<(), StartError> {
+    by.breathe().or(Err(StartError::Killed))
+}
 fn put_part<S: Sys>(
     space: &Space<S>,
-    at: &mut At<'_, Top>,
-    me: &Current<'_, S>,
+    by: &mut impl Loader<S>,
     part: &Part<'_>,
 ) -> Result<(), StartError> {
     // A writable part that could never be there all at once isn't begun, as on Linux. What is smaller may start, and may
@@ -130,13 +137,13 @@ fn put_part<S: Sys>(
     if writes && too_big && !wrong!(StartsWhatNeverFits) {
         return Err(StartError::NoMemory);
     }
-    map(space, at, me, part.pages)?;
+    map(space, by, part.pages)?;
     #[expect(
         clippy::disallowed_methods,
         reason = "where a part goes comes from the program's file, and from no call"
     )]
     let to = UserRange::new(part.at.get(), part.bytes.len()).ok_or(StartError::BadProgram)?;
-    put(&mut Transfer::new(space, to), at, me, part.bytes)?;
+    put(&mut Transfer::new(space, to), by, part.bytes)?;
     let mut rights = part.rights;
     if wrong!(EveryPartRuns) {
         rights = rights.map(|r| Rights { execute: true, ..r });
@@ -144,13 +151,13 @@ fn put_part<S: Sys>(
     if wrong!(NoRightsIsForgotten) {
         rights = rights.or(Some(WRITE));
     }
-    (space.protect(at, me, part.pages, rights)).map_err(no_map)
+    by.with(|at, me| space.protect(at, me, part.pages, rights))
+        .map_err(no_map)
 }
 /// Returns the program's `sp`.
-fn put_stack<S: Sys, F: Strings<S>>(
+fn put_stack<S: Sys, L: Loader<S>, F: Strings<L>>(
     space: &Space<S>,
-    at: &mut At<'_, Top>,
-    me: &Current<'_, S>,
+    by: &mut L,
     stack: &FirstStack<'_>,
     strings: &mut F,
 ) -> Result<UserVa, F::Error> {
@@ -162,16 +169,10 @@ fn put_stack<S: Sys, F: Strings<S>>(
         must(range, "there is always room for a stack");
     }
     let range = range.ok_or(StartError::NoMemory)?;
-    map(space, at, me, range)?;
+    map(space, by, range)?;
     let sp = range.end().checked_sub(len as u64).and_then(UserVa::new);
     let sp = sp.ok_or(StartError::NoMemory)?;
-    let mut from_there_to_here = Moves {
-        space,
-        at,
-        me,
-        strings,
-    };
-    stack.write(sp, &mut from_there_to_here)?;
+    stack.write(sp, &mut Moves { space, by, strings })?;
     let mut rights = program.stack();
     if wrong!(StackNeverRuns) {
         rights.execute = false;
@@ -179,20 +180,24 @@ fn put_stack<S: Sys, F: Strings<S>>(
     if wrong!(StackAlwaysRuns) {
         rights.execute = true;
     }
-    (space.protect(at, me, range, Some(rights))).map_err(no_map)?;
+    by.with(|at, me| space.protect(at, me, range, Some(rights)))
+        .map_err(no_map)?;
     Ok(sp)
 }
 /// From wherever the strings are into the new space.
-struct Moves<'a, 'b, 'c, S: Sys, F> {
+struct Moves<'a, S: Sys, L, F> {
     space: &'a Space<S>,
-    at: &'a mut At<'b, Top>,
-    me: &'a Current<'c, S>,
+    by: &'a mut L,
     strings: &'a mut F,
 }
-impl<S: Sys, F: Strings<S>> Ends for Moves<'_, '_, '_, S, F> {
+impl<S: Sys, L: Loader<S>, F: Strings<L>> Ends for Moves<'_, S, L, F> {
     type Error = F::Error;
+    /// Each string has a piece of its own at least, however short it is.
     fn next(&mut self, into: &mut [u8]) -> Result<usize, F::Error> {
-        self.strings.next(self.at, self.me, into)
+        if !wrong!(StringsAreOneStretch) {
+            breathe(self.by)?
+        }
+        self.strings.next(self.by, into)
     }
     fn put(&mut self, to: UserVa, piece: &Racy<'_>) -> Result<(), F::Error> {
         #[expect(
@@ -200,15 +205,15 @@ impl<S: Sys, F: Strings<S>> Ends for Moves<'_, '_, '_, S, F> {
             reason = "we have just chosen where the first stack is"
         )]
         let to = UserRange::new(to.get(), piece.len()).ok_or(StartError::NoMemory)?;
-        let done = Transfer::new(self.space, to).put(self.at, self.me, piece);
+        let mut to = Transfer::new(self.space, to);
+        let done = self.by.with(|at, me| to.put(at, me, piece));
         Ok(done.map_err(no_page)?)
     }
 }
 /// New pages that can be written.
 fn map<S: Sys>(
     space: &Space<S>,
-    at: &mut At<'_, Top>,
-    me: &Current<'_, S>,
+    by: &mut impl Loader<S>,
     range: VaRange,
 ) -> Result<(), StartError> {
     let new = NewMapping {
@@ -217,13 +222,13 @@ fn map<S: Sys>(
         rights: WRITE,
         what: Mapped::Private(None),
     };
-    space.map(at, me, new).map(drop).map_err(no_map)
+    let done = by.with(|at, me| space.map(at, me, new).map(drop));
+    done.map_err(no_map)
 }
 /// Bare: a part of the file, which means something only to the program.
 fn put<S: Sys>(
     to: &mut Transfer<'_, S>,
-    at: &mut At<'_, Top>,
-    me: &Current<'_, S>,
+    by: &mut impl Loader<S>,
     bytes: &[u8],
 ) -> Result<(), StartError> {
     let mut copy = [0; PIECE];
@@ -234,7 +239,10 @@ fn put<S: Sys>(
             "a piece is longer than it may be",
         );
         copy.copy_from(piece);
-        to.put(at, me, &copy).map_err(no_page)?;
+        by.with(|at, me| to.put(at, me, &copy)).map_err(no_page)?;
+        if !wrong!(AProgramIsOneStretch) {
+            breathe(by)?
+        }
     }
     Ok(())
 }

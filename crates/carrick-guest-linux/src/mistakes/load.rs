@@ -22,4 +22,9 @@ carrick_wire::mistakes! {
     StackNeverRuns => ["carrick-ladder a_stack_ends_at_a_hole" says "run?"];
     /// A stack that grows too long goes on in one of the program's own parts.
     NoHoleBelow => ["carrick-ladder a_stack_ends_at_a_hole" says "no hole below"];
+    /// However many strings there are, all of them are copied before anybody else gets a turn or a kill is heard.
+    StringsAreOneStretch => ["carrick-guest-linux exec::tests::a_kill_ends_a_long_exec" says "copying: it went on to the end"];
+    /// However large a program is, all of it is copied before anybody else gets a turn or a kill is heard.
+    AProgramIsOneStretch => ["carrick-guest-linux exec::tests::a_kill_ends_a_long_load"
+        says "loading: it went on to the end"];
 }
