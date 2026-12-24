@@ -169,10 +169,17 @@ pub struct End {
     pub why: Option<String>,
     /// That was only the time. Nothing was wrong, every CPU still got on, and all came back.
     pub too_slow: bool,
-    /// How often a page changed while one of the CPUs was in the middle of a block from it.
-    pub cut_short: u32,
+    pub moments: Moments,
     pub took: Duration,
     pub note: String,
+}
+/// What the guest can't see, so the engine counts it.
+#[derive(Clone, Copy, Default)]
+pub struct Moments {
+    /// A page changed while one of the CPUs was in the middle of a block from it.
+    pub cut_short: u32,
+    /// One of the CPUs wanted to translate a page while another one was still making it into code.
+    pub half_way: u32,
 }
 /// What the CPUs' threads share with the watchdog.
 struct Watch {
@@ -282,15 +289,19 @@ impl Machine {
                 let end = run_cpu(&mut cpu, id, &watch, leaves_often);
                 let c = cpu.cpu();
                 let note = format!(
-                    " [CPU {id}: {} blocks made, {} cut short, {} entered, {} by a link]",
+                    " [CPU {id}: {} blocks made, {} cut short, {} pages found half way, {} entered, {} by a link]",
                     c.translation_count(),
                     c.context().moved_under_a_block(),
+                    c.context().found_half_way(),
                     c.dispatch_count(),
                     c.chained_block_count()
                 );
+                let moments = Moments {
+                    cut_short: c.context().moved_under_a_block().try_into().unwrap(),
+                    half_way: c.context().found_half_way().try_into().unwrap(),
+                };
                 // The watchdog may have given up on us.
-                let cut_short = u32::try_from(c.context().moved_under_a_block()).unwrap();
-                let _ = tell.send((id, end, note, cut_short));
+                let _ = tell.send((id, end, note, moments));
             });
         }
         ready.wait();
@@ -306,7 +317,7 @@ impl Machine {
         let mut note = String::new();
         let mut why: Option<String> = None;
         let mut too_slow = false;
-        let mut cut_short = 0;
+        let mut moments = Moments::default();
         let mut out = vec![true; run.cpus.len()];
         let progress = |id: usize| {
             let at = SH + shared::PROGRESS + 64 * id as u64;
@@ -320,9 +331,10 @@ impl Machine {
         let mut late: Option<Vec<u32>> = None;
         while out.contains(&true) {
             match news.recv_timeout(Duration::from_millis(50)) {
-                Ok((id, end, said, cut)) => {
+                Ok((id, end, said, its)) => {
                     out[id] = false;
-                    cut_short += cut;
+                    moments.cut_short += its.cut_short;
+                    moments.half_way += its.half_way;
                     note += &said;
                     if let Err(reason) = end {
                         why.get_or_insert(format!("CPU {id} {reason}"));
@@ -389,7 +401,7 @@ impl Machine {
         End {
             why,
             too_slow,
-            cut_short,
+            moments,
             took: start.elapsed(),
             note,
         }

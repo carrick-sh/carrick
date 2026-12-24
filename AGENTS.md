@@ -28,6 +28,10 @@ commit messages and the dated documents in `docs/design` still say it that way.
   didn't run it, say so.
 - **Types, not bare numbers or byte arrays,** in every signature and field. Data
   is copied once at most (charter, "How it is built").
+- **What Linux does is written down where a test or a user finds it.** A fact about
+  Linux becomes a test with a record from real Linux. A difference on purpose goes
+  into [docs/linux.md](docs/linux.md) in the same change, with its reason. An issue
+  is no place for either to stay.
 - **No speed-up without a measurement that asks for it.**
 - **Be honest about status.** This is an experiment. Never call it complete or
   production-ready.
