@@ -592,7 +592,7 @@ pub struct Report {
     /// Mistakes that kept everybody else waiting for longer than [`WAITS`], and how long. That's no error, but
     /// it mustn't go unnoticed.
     pub slow_alone: Vec<(&'static str, Duration)>,
-    /// Those that `Schedule::wait_cores` knows, and that ended sooner than that.
+    /// Those with [`Planted::only_waits`] that ended sooner than that.
     pub hardly_waited: Vec<(&'static str, Duration)>,
     /// Per-mistake timing for every mistake that ran on this CPU.
     pub took: Vec<Took>,
@@ -620,9 +620,6 @@ pub struct Schedule<'a> {
     pub cpu: &'a str,
     pub workers: usize,
     pub is_vm: &'a (dyn Fn(&'static str) -> bool + Sync),
-    /// Returns `Some(busy_cores)` if a mistake's planted run is known to wait until a limit
-    /// and may wait beside other such mistakes within the core budget.
-    pub wait_cores: &'a (dyn Fn(&'static str) -> Option<usize> + Sync),
 }
 
 struct MistakeState {
@@ -739,7 +736,6 @@ pub fn check(
             cpu,
             workers: 1,
             is_vm: &|_| true,
-            wait_cores: &|_| None,
         },
         run,
     )
@@ -899,7 +895,7 @@ fn side_by_side<J: Send>(
 /// mistake for it, in the same company, and it must pass there:
 /// 1. Tests without a machine run side by side, on `schedule.workers` cores.
 /// 2. Tests with a machine run strictly one at a time.
-/// 3. Mistakes that `schedule.wait_cores` knows only wait for a limit. They do so beside each other, on all cores
+/// 3. Mistakes with [`Planted::only_waits`] only wait for a limit. They do so beside each other, on all cores
 ///    but one: first their tests with nothing planted, and once all of those have passed or failed, the mistakes.
 ///
 /// # Panics
@@ -930,9 +926,8 @@ pub fn check_scheduled(
             report.left_out.push((name, only));
             continue;
         }
-        let waits = (schedule.wait_cores)(name);
         for (witness, Witness { test, .. }) in mistake.tests.iter().enumerate() {
-            let (lane, cores) = match ((schedule.is_vm)(test), waits) {
+            let (lane, cores) = match ((schedule.is_vm)(test), mistake.only_waits) {
                 (false, None) => (&mut without, 1),
                 (true, None) => (&mut alone, 1),
                 (true, Some(cores)) => (&mut waiting, cores),
@@ -1084,21 +1079,27 @@ pub fn left_to_nobody(all: &[Planted], steps: &str) -> Option<String> {
 /// are sorted, so two trees with the same mistakes give the same text, wherever each has its lists.
 pub fn listed(all: &[Planted]) -> String {
     let mut lines = Vec::new();
+    // Not the module, so that a list can move.
     for &Planted {
         name,
+        list: _,
         tests,
         only_on,
+        only_waits,
     } in all
     {
         let only = only_on.map_or(String::new(), |only| format!(" (only on {only})"));
+        let waits = only_waits.map_or(String::new(), |cores| {
+            format!(" (only waits, {cores} busy)")
+        });
         lines.extend(
-            tests
-                .iter()
-                .map(|Witness { test, says }| format!("{name}{only}: {test} says {says:?}\n")),
+            tests.iter().map(|Witness { test, says }| {
+                format!("{name}{only}{waits}: {test} says {says:?}\n")
+            }),
         );
         // The runner calls that an error, and nobody shall think that it isn't there.
         if tests.is_empty() {
-            lines.push(format!("{name}{only}: no test\n"))
+            lines.push(format!("{name}{only}{waits}: no test\n"))
         }
     }
     lines.sort();

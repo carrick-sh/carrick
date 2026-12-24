@@ -1,0 +1,22 @@
+//! What can go wrong in `pipe.rs`, and who notices.
+carrick_wire::mistakes! {
+    /// A short write takes the rest of a pipe's last page, and goes on in the next one.
+    SmallWritesSplit => ["carrick-guest-linux pipe::tests::a_short_write_goes_in_whole_or_not_at_all" says "and a write of 6"];
+    /// A short write waits for a free page, although it fits into the last one.
+    NobodyGoesPast => ["carrick-guest-linux pipe::tests::a_short_write_goes_past_a_sleeper" says "beside a writer that sleeps"];
+    /// Whoever comes to the front of the line sleeps, and doesn't look whether it can go.
+    TheNextOneDoesntLook => ["carrick-guest-linux pipe::tests::whoever_comes_to_the_front_looks" says "every CPU is idle"];
+    /// A write puts some pages into the pipe and then fails, and nobody hears of those pages.
+    AFaultTellsNobody => ["carrick-guest-linux pipe::tests::a_fault_in_the_middle_wakes_the_reader" says "every CPU is idle"];
+    /// A write into the last page fails, and readers get what it should have written.
+    HalfAWriteShows => ["carrick-guest-linux pipe::tests::a_copy_that_faults_loses_nothing" says "in the pipe after"];
+    /// What a reader couldn't take is gone.
+    BytesGoBeforeTheCopy => ["carrick-guest-linux pipe::tests::a_copy_that_faults_loses_nothing" says "bytes that nobody got"];
+    /// Once the last writer has gone, readers don't get what it has written.
+    EndBeforeTheBytes => ["carrick-guest-linux pipe::tests::the_end_comes_after_the_bytes" says "before the end"];
+    /// The last writer goes, and no reader hears of it.
+    HangUpTellsNoReader => ["carrick-guest-linux pipe::tests::the_last_writer_goes_as_the_readers_fall_asleep" says "every CPU is idle",
+        "carrick-guest-linux pipe::tests::the_last_writer_ends_in_a_child" says "every CPU is idle"];
+    /// The last reader goes, and no writer hears of it.
+    HangUpTellsNoWriter => ["carrick-guest-linux pipe::tests::the_last_reader_goes_as_the_writers_fall_asleep" says "every CPU is idle"];
+}
