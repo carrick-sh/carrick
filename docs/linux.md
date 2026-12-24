@@ -24,7 +24,7 @@ A program starts if its file is
 
 It gets its arguments, its environment and 16 random bytes, as on Linux. It runs as
 root, as process 1 of a container of its own, as with `docker run`. If it ends, all
-others in there are killed. Its stack doesn't grow.
+others in there are killed. Its stack can grow to 8 MiB.
 
 It can run other programs with `execve`. There are no images yet, so you bring their files
 with the launch, each with a path (`Program::brings`). They come under the same rules.
@@ -41,15 +41,15 @@ it.
 
 Descriptor 0 is empty, like `/dev/null`. 1 and 2 are its outputs.
 
-How far a program with a C library gets depends on the library, because `mmap` and
-`brk` aren't written yet:
+How far a program with a C library gets depends on the library. All of this was seen on
+x86-64:
 
-- **C with musl:** nobody has run one on carrick. On real Linux, with only 15 of
-  the calls below allowed, one that calls `printf` runs to its end.
-- **C with glibc:** nobody has run one on carrick. On real Linux, with the same 15 calls,
-  it gives up before `main`.
-- **Rust's standard library with musl:** five were run on carrick on x86-64, and each
-  ended with SIGSEGV.
+- **C with musl:** one was run on carrick. It prints, takes 10 MiB of memory, forks, and
+  waits for its child, all as on Linux.
+- **C with glibc:** one was run on carrick. It prints and takes memory, and then `fork()`
+  fails with ENOSYS.
+- **Rust's standard library with musl:** 27 programs of ours say the same on carrick as on
+  real Linux.
 
 An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on it.
 
@@ -58,7 +58,7 @@ An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on i
 | What | How much |
 |---|---|
 | All files of a launch, its arguments and its environment together, less a few bytes | 1 MiB |
-| Stack, beside what is on it at the start | 128 KiB |
+| Stack, with what is on it at the start | 8 MiB |
 | Open files of a program | 1024 |
 | Open files, if it asks for more with `prlimit64` | 524288 |
 | Segments in the program's file | 73 |
@@ -89,6 +89,10 @@ These work:
 | `fstat` | both | An output is a pipe that belongs to root, or the null device if nobody wants it. All times are 1970 |
 | `poll` | x86-64 | Only a look: if nothing is ready and it would have to wait, it answers ENOSYS. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most |
 | `ppoll` | both | The same. The signal mask changes nothing yet |
+| `brk` | both | All of it |
+| `mmap` | both | Private memory of the program's own (`MAP_PRIVATE` with `MAP_ANONYMOUS`), at any place or a fixed one. ENOSYS for files, for shared memory, and with `MAP_DROPPABLE`, `MAP_GROWSDOWN` or `MAP_32BIT`. There are no large pages, so `MAP_HUGETLB` answers ENOMEM, and ENOSYS with `MAP_NORESERVE` |
+| `munmap` | both | All of it |
+| `mprotect` | both | All of it |
 | `getrandom` | both | All of it |
 | `arch_prctl` | x86-64 | Sets and reads the bases of FS and GS. ENOSYS for switching `CPUID` off, for asking which states of the CPU a program may use, and for the shadow stack's status. Any other code is EINVAL |
 | `rt_sigaction` | both | It remembers what the program wants done with a signal, and gives it back. No handler runs yet. For SIGCHLD only the default is taken: ENOSYS for a handler, for ignoring it, and for `SA_NOCLDWAIT` |
@@ -120,7 +124,7 @@ These work:
 **Every other call answers ENOSYS.** For these there is a place in the kernel, but no
 code yet:
 
-- On both CPUs: `brk`, `kill`, `mmap`, `mprotect`, `munmap`, `rseq`, `tkill`
+- On both CPUs: `kill`, `rseq`, `tkill`
 
 ## Container images
 
@@ -236,6 +240,8 @@ A packed image may have 16 GiB, and all images of a machine together have no mor
 | **A robust list at one of the last 4,095 addresses** | `get_robust_list` gives it back. Linux 6.12 takes that number for an error of its own | No program can have a list there |
 | **An output that somebody wants is a pipe** | `fstat` says so even if `Stdio::Inherit` leads to a file or a terminal. With `Stdio::Null` it's the null device | A container's output is one under Docker too |
 | **Whoever is next at a pipe looks before it sleeps** | Some writes that wait at a full pipe go through where they would sleep on under Linux. And if somebody else has been faster, a waiting program stays the first in line. On Linux it usually goes to the back | Nobody has to pass a wake on to the next one, so none can be lost |
+| **Two alike mappings side by side** | They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM | Linux keeps something of its own for each, and there is nothing like that here |
+| **The 1 MiB below the stack** | It counts as mapped, so `mmap` there with `MAP_FIXED_NOREPLACE` answers EEXIST. On Linux that works, and only a place that the kernel picks is never so close | A stack that grows too long must find nothing |
 | **The pipe of an output can be smaller than on Linux** | If the machine's free memory is in small pieces, a program waits for its reader sooner | A program shouldn't fail to start because of that |
 
 ## Different for now
@@ -251,7 +257,9 @@ Nobody has chosen these for good. Don't rely on them.
 | **A handler for a fault** | It doesn't run, and the program ends as if it had none. Linux runs it |
 | **A child that ends** | Its parent gets no SIGCHLD |
 | **A program that asks again and again** | With one CPU, a program that calls `wait4` with `WNOHANG` until its child has ended never stops: nobody takes the CPU from it, so the child never runs. The same goes for any loop that waits for another process and neither sleeps nor calls `sched_yield`. With more CPUs it ends, as long as one is free |
-| **The limit for the stack** | `prlimit64` says 8 MiB, and the program gets what is in the table of limits above. Another limit changes only how many arguments `execve` takes |
+| **Another limit for the stack** | A program can set one with `prlimit64`, and its stack stays 8 MiB long, also that of a program that it starts. Only how many arguments `execve` takes goes by the limit. On Linux the stack does too |
+| **How much a program may lock** | `mmap` with `MAP_LOCKED` answers EAGAIN if one call wants more than `RLIMIT_MEMLOCK`. Linux adds up all calls. No page is ever taken away here, locked or not |
+| **How many mappings a program may have** | Only the machine's memory is a limit. On Linux it's 65,530 unless an administrator says otherwise (`max_map_count`), and `mmap` answers ENOMEM then. So one program that maps without end can use up the memory of the others |
 | **How many processes there may be** | Only the machine's memory is a limit, and the 4,194,303 process numbers: `fork` answers EAGAIN when all are taken, also by children that nobody has waited for. So one program that forks without end can use up the memory of the others |
 | **Two parts of a program in one page** | It doesn't start, with `StartError::SharedPage`, and `execve` answers ENOEXEC. Linux runs it, and gives the page the rights of the last part |
 | **Files that say something odd** | A program doesn't start if one of its parts goes on behind the end of the file, if it begins outside its own parts, if its header doesn't say 64-bit and little-endian, or if it can go anywhere and has addresses above 46 bits all the same. You get `StartError::BadProgram`, and from `execve` ENOEXEC. Linux runs some of these. The other way round, Linux on x86-64 (6.12 and 7.0) kills a program that can go anywhere if its first part has nothing in the file, and carrick runs it |
@@ -272,8 +280,8 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **Input and files.** A program's input is empty, and it can't open anything. There is no
   `/proc`, `/dev` or `/tmp`.
-- **More memory.** `brk` and `mmap` aren't there, so a program has what its file asks
-  for.
+- **Files in memory, and shared memory.** `mmap` only gives a program memory of its own,
+  and a child gets a copy of that.
 - **Threads.** A program can fork, but not with glibc's `fork()`, and it has only one
   thread.
 - **Signals.** A program can say what it wants done with them, but it can't catch or send

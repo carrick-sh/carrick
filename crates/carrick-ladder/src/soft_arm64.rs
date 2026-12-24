@@ -100,9 +100,9 @@ fn here() -> bool {
     cfg!(all(target_os = "linux", target_arch = "aarch64"))
 }
 
-/// These start no machine, on no CPU, or are only for x86-64 or for real Linux. Each file is on this list or on one of the two
-/// above.
-pub const NO_MACHINE: [TestFile; 25] = [
+/// These start no machine, on no CPU, or are only for x86-64 or for real Linux. `kernel_times` measures, and only when a person
+/// asks. Each file is on this list or on one of the two above.
+pub const NO_MACHINE: [TestFile; 26] = [
     TestFile {
         package: "carrick-bare",
         name: "host",
@@ -128,6 +128,7 @@ pub const NO_MACHINE: [TestFile; 25] = [
     ladder("habits"),
     ladder("interface"),
     ladder("jobs"),
+    ladder("kernel_times"),
     ladder("last_count"),
     ladder("layers"),
     ladder("limits"),
