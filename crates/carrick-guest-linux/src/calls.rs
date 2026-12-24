@@ -2,17 +2,18 @@
 //! call's other answers are compared with real Linux: `descriptors` and `tests/linux.rs` in `carrick-ladder`.
 extern crate std;
 
-use crate::{Arg, Linux, LinuxRegs};
+use crate::{Arg, Base, Linux, LinuxRegs};
 use carrick_arch::Arch;
 use carrick_elf::*;
 use carrick_kernel::*;
 use carrick_ladder::{
     alone::alone,
-    fake_cpu::{FakeCpu, FakeRegs, Host, Step},
+    fake_cpu::{FakeCpu, FakeExtra, FakeRegs, Host, Step},
     hosted::{ROOM, Slow, boot_with, code, launch_as, only_one_is_at, refused, stop},
 };
 use carrick_linux_abi::{
-    Answer, Call, Errno, Feature, Features, Iovec, LINUX, Payload, Word, X86_64, x86_64::*,
+    Answer, Call, Errno, Feature, Features, Iovec, LINUX, Payload, SegmentBase, Word, X86_64,
+    x86_64::*,
 };
 use carrick_mem::{Ref, Sys};
 use carrick_sync::{At, Top};
@@ -32,6 +33,7 @@ static ANSWERS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 /// how long a set of signals is, which only `ppoll` looks at.
 impl LinuxRegs for FakeRegs {
     type Cpu = X86_64;
+    type Extra = FakeExtra;
     const MACHINE: Machine = Machine::X86_64;
     const PLATFORM: &'static CStr = c"fake";
     fn call(&self) -> (Call, [Arg; 6]) {
@@ -47,6 +49,10 @@ impl LinuxRegs for FakeRegs {
     fn answer(&mut self, a: Answer) {
         self.call[0] = a.register();
         ANSWERS.lock().unwrap().push(a.register().cast_signed())
+    }
+    /// It has no segments.
+    fn base(_: &mut FakeExtra, _: SegmentBase) -> Option<Base<'_>> {
+        None
     }
 }
 fn call<const N: usize>(n: u32, args: [u32; N]) -> Step {
@@ -127,7 +133,7 @@ struct Watched<S: Sys> {
 }
 impl<S: Sys> Personality<S> for Watched<S>
 where
-    <S::A as Arch>::Regs: LinuxRegs,
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     fn name(&self) -> PersonalityName {
         LINUX

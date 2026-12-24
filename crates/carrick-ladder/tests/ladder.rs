@@ -53,9 +53,9 @@ fn stop(machine: Machine) -> Counts {
     let stopped = machine.shutdown_counted(Duration::ZERO);
     stopped.expect("every CPU halts")
 }
-/// The smallest machine that has room for a program. With 2 MiB less, which is one step, it has none. So less than
-/// that is free.
-const SMALL: u64 = 18 << 20;
+/// The smallest machine that has room for a program. With 2 MiB less, which is one step, the kernel's own 3 MiB don't
+/// fit. One of them is for commands, so less than 4 MiB is free.
+const SMALL: u64 = 20 << 20;
 fn listed(name: &str) -> &'static Spec {
     let spec = LINUX.iter().find(|spec| spec.name == name);
     spec.expect("it is on the list")
@@ -262,7 +262,7 @@ fn only_exit(file: &mut [u8]) {
     file[at..][..code.len()].copy_from_slice(code);
 }
 /// Each has given back all that is counted. The heap's own pages aren't, so the machine is a small one: a page of it for
-/// each program would be four times as much as there is.
+/// each program would be twice as much as there is. Half a page would be all of it, so 2,000 come first.
 #[test]
 fn nothing_is_left_after_two_thousand_programs() {
     alone(|| {
@@ -274,8 +274,8 @@ fn nothing_is_left_after_two_thousand_programs() {
             }
             left(&stop(machine))
         };
-        assert_eq!(after(1_000), [0; 3], "frames, pieces and stacks");
         assert_eq!(after(2_000), [0; 3], "frames, pieces and stacks");
+        assert_eq!(after(1_000), [0; 3], "frames, pieces and stacks");
     })
 }
 /// A short `write` while nothing is on its way costs one request and one trip, and not once more.

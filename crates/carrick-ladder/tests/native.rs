@@ -4,7 +4,10 @@ use carrick_ladder::native::{
     NativeRecord, RecordError, RecordStatus, compare_run, first_diff_line,
     parse_and_verify_program, sha256_hex,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[path = "native/early.rs"]
+mod early;
 
 #[cfg(target_os = "linux")]
 fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
@@ -184,23 +187,23 @@ fn both_cpus_say_the_same() {
     assert_eq!(differ, ["maps", "mappings", "null", "descriptors"]);
 }
 
+/// The old carrick's programs that `docs/design/linux-tests.md` gives a slice.
+fn on_the_page(slice: u8) -> BTreeSet<&'static str> {
+    const PAGE: &str = include_str!("../../../docs/design/linux-tests.md");
+    let title = format!("\n## Programs that slice {slice} must pass");
+    let list = PAGE.split_once(&title).expect("the page has its list").1;
+    let list = list.split("\n## ").next().expect("a first part");
+    list.split('`').skip(1).step_by(2).collect()
+}
 /// Slice 2 has the old carrick's programs that `docs/design/linux-tests.md` gives it, and no other.
 #[test]
 fn the_list_is_the_query() {
     use carrick_ladder::programs::{ProgramKind, TargetArch, slice_2};
-    use std::collections::BTreeSet;
-
-    const PAGE: &str = include_str!("../../../docs/design/linux-tests.md");
-    let title = "\n## Programs that slice 2 must pass";
-    let list = PAGE
-        .split_once(title)
-        .expect("the page has slice 2's list")
-        .1;
-    let list = list.split("\n## ").next().expect("a first part");
-    let query: BTreeSet<&str> = list.split('`').skip(1).step_by(2).collect();
-    let cases = slice_2(TargetArch::Aarch64).filter(|case| case.spec().kind == ProgramKind::Std);
+    let old =
+        |case: &&carrick_ladder::programs::Case| matches!(case.spec().kind, ProgramKind::Std(_));
+    let cases = slice_2(TargetArch::Aarch64).filter(old);
     let ours: BTreeSet<&str> = cases.map(|case| case.program).collect();
-    assert_eq!(ours, query, "ours, and the page's");
+    assert_eq!(ours, on_the_page(2), "ours, and the page's");
 }
 
 #[test]
@@ -501,6 +504,7 @@ fn a_record_for_another_program_is_refused() {
         env: Vec::new(),
         brings: BTreeMap::new(),
         kernel: "6.8.0".to_owned(),
+        taken: None,
         status: RecordStatus::Exited(7),
         stdout_bytes: 0,
         stdout_sha256: sha256_hex(b""),
@@ -508,6 +512,7 @@ fn a_record_for_another_program_is_refused() {
         stderr_bytes: 0,
         stderr_sha256: sha256_hex(b""),
         stderr: Some(String::new()),
+        refused: None,
     };
     let json = serde_json::to_string(&record).expect("serialize");
 

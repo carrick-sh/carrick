@@ -1201,7 +1201,7 @@ pub(crate) fn give_way<A: Arch>(at: &mut At<'_, Top>);                          
 impl Running { pub fn kill(&self) -> Result<(), Error>; }                            // returns once the kernel has done it
 ```
 
-The control thread takes commands, and never waits for a file or a program. Its buffer has 64 KiB, from `keep_zeroed`. It copies the payload out and asks for the next command before it acts on this one. A program loads itself on its own first thread.
+The control thread takes commands, and never waits for a file or a program. Its buffer has 1 MiB, from `keep_zeroed`, as much as a request may name (64 KiB until slice 2). It copies the payload out and asks for the next command before it acts on this one. A program loads itself on its own first thread.
 
 A job is an object, not a thread. Every step is a grant:
 

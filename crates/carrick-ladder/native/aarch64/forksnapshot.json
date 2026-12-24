@@ -1,7 +1,7 @@
 {
   "program": "forksnapshot",
   "arch": "aarch64",
-  "program_sha256": "fe18bc9a929a9ab4e483d05567baac51cdd2d1b6a62d3ce5b712a79cee45a305",
+  "program_sha256": "59edab3270fa07cf3a7ae4fa97d5d8a2f097a5b6707ba631b9bc2cfa2ba0666f",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",

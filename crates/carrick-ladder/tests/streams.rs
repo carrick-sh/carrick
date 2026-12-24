@@ -280,7 +280,7 @@ fn a_write_that_mustnt_wait_beside_one_that_waits() {
     const HALF: usize = PAGE / 2;
     alone("a_write_that_mustnt_wait_beside_one_that_waits", || {
         // The stream holds one page.
-        let mut host = in_pieces::<{ 12 << 20 }, 1>(2);
+        let mut host = in_pieces::<{ 14 << 20 }, 1>(2);
         let mut slow = Slow::new(PAGE);
         let now = Step::Call([WRITE_NOW, CODE, 100]);
         let child = code(&[Step::Load(WAIT), now, Step::Load(WAIT + 8), LEAVE]);
@@ -459,7 +459,7 @@ fn a_stream_as_long_as_the_longest_run() {
 /// The longest run has so many frames.
 fn as_long_as<const RUN: usize>() {
     // The control thread takes the only longer one, before it asks for a command.
-    let mut host = in_pieces::<{ 12 << 20 }, RUN>(2);
+    let mut host = in_pieces::<{ 14 << 20 }, RUN>(2);
     // More than the stream holds, and less than twice that. If the ring were longer than its buffer, they would end in
     // the frames behind it, which are nobody's.
     let lines = 8 * RUN;
@@ -493,7 +493,7 @@ fn two_writers_keep_their_lines_whole() {
     // More than the one page that a stream holds here.
     const LINES: u64 = if cfg!(miri) { 60 } else { 400 };
     alone("two_writers_keep_their_lines_whole", || {
-        let mut host = in_pieces::<{ 12 << 20 }, 1>(2);
+        let mut host = in_pieces::<{ 14 << 20 }, 1>(2);
         let mut slow = Slow::new(1000);
         host.hold(WAIT);
         launch(&mut host, 1, [0, 1, 0], &writers(LINES, 2 * LINES));
@@ -526,7 +526,7 @@ fn a_line_waits_until_all_of_it_fits() {
     // Not all of the page, or the program itself would be held at `WAIT`.
     const HALF: usize = PAGE / 2;
     alone("a_line_waits_until_all_of_it_fits", || {
-        let mut host = in_pieces::<{ 12 << 20 }, 1>(2);
+        let mut host = in_pieces::<{ 14 << 20 }, 1>(2);
         let child = code(&[Step::Load(WAIT), write(CODE, LINE), LEAVE]);
         let start = [START_BESIDE, CODE + 5 * Step::LEN, child.len() as u64];
         for (job, more) in [(1, HALF), (2, HALF - LINE / 2)] {
@@ -562,7 +562,7 @@ fn a_page_beside_a_flood_of_lines() {
     const SHORT: usize = 100;
     const LINES: usize = 200;
     alone("a_page_beside_a_flood_of_lines", || {
-        let mut host = in_pieces::<{ 12 << 20 }, 1>(2);
+        let mut host = in_pieces::<{ 14 << 20 }, 1>(2);
         let times = LINES as u64 - 1;
         let child = code(&[write(CODE, SHORT), Step::Repeat { back: 1, times }, LEAVE]);
         let start = [START_BESIDE, CODE + 4 * Step::LEN, child.len() as u64];
@@ -628,7 +628,7 @@ fn a_turn_that_ends_without_room() {
         (open, program)
     }
     alone("a_turn_that_ends_without_room", || {
-        let mut host = in_pieces::<{ 12 << 20 }, 1>(2);
+        let mut host = in_pieces::<{ 14 << 20 }, 1>(2);
 
         let mut slow = Slow::new(PAGE);
         let child = code(&[Step::Load(WAIT), write(CODE, 100), LEAVE]);
