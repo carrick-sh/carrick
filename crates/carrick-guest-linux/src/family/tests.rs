@@ -9,8 +9,9 @@ use carrick_ladder::{
     fake_cpu::{Fake, Refuse, Setup},
     one_each::own_errands,
 };
+use carrick_linux_abi::{ExitCode, Status};
 use carrick_mem::Bytes;
-use std::{sync::LazyLock, vec::Vec};
+use std::{iter, sync::LazyLock, vec::Vec};
 
 /// The first process of a new family gets this machine for itself. In the end nobody is left.
 fn first_process(test: impl Fn(&mut At<'_, Top>, &Ref<Member<Fake>>) + Sync) {
@@ -46,6 +47,79 @@ fn taken(at: &mut At<'_, Top>, member: &Member<Fake>) -> Vec<Pid> {
 }
 fn pid(n: u32) -> Pid {
     Pid::new(n).expect("a number")
+}
+
+/// How a child ends that has this number, so that nobody takes another one's end for it.
+fn end_of(pid: Pid) -> WaitStatus {
+    let code = ExitCode::new(pid.get() & 0xff).expect("it's small");
+    Status::Exited(code).into()
+}
+/// Two parents' rows beside two plain lists. All that the first one has goes to the second one, some of it over and some not,
+/// and then the second one waits for all.
+///
+/// The first round is what real Linux did with these very numbers (6.12, x86-64): process 1 had 304 and 302, and got the
+/// four of a parent that had made them just when the numbers began again. Then it made 303, and all ended. It got them as
+/// they stand here.
+#[test]
+fn a_row_keeps_its_order() {
+    const ROUNDS: u32 = if cfg!(miri) { 5 } else { 500 };
+    alone("family::tests::a_row_keeps_its_order", || {
+        first_process(|at, _| {
+            let mut seed = 1u32;
+            let mut any = |below: usize| {
+                // From Knuth: a full period, and its high bits are good enough.
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 16) as usize % below
+            };
+            for round in 0..ROUNDS {
+                let mut mixed = |mut all: Vec<Pid>| {
+                    (1..all.len()).for_each(|n| all.swap(n, any(n + 1)));
+                    all
+                };
+                // The heir's own, then the orphans, and then those that the heir gets later.
+                let linuxs = [304, 302, 4_194_302, 4_194_303, 300, 301, 303];
+                let (all, from, to) = if round == 0 {
+                    (linuxs.map(pid).to_vec(), 2, 6)
+                } else {
+                    let all = mixed((2..42).map(pid).collect());
+                    (all, round as usize % 9, 9 + round as usize % 31)
+                };
+                let (mut parent, mut heir) = (Children::<Fake>::new(), Children::<Fake>::new());
+                let mut comes = |to: &mut Children<Fake>, who: &[Pid]| {
+                    for &pid in who {
+                        to.gets(Place::new(at).expect("memory"), pid, Life::Lives)
+                    }
+                };
+                comes(&mut heir, &all[..from]);
+                comes(&mut parent, &all[from..to]);
+                // Half of the orphans are over before they move.
+                let ends = mixed(all[from..to].to_vec());
+                let (early, _) = ends.split_at(ends.len() / 2);
+                early.iter().for_each(|&one| parent.ends(one, end_of(one)));
+                while let Some((pid, place, life)) = parent.loses_one() {
+                    heir.gets(place, pid, life)
+                }
+                assert!(!parent.has(Who::Any), "somebody stays behind");
+                comes(&mut heir, &all[to..]);
+                for one in mixed(all.clone()) {
+                    if !early.contains(&one) {
+                        assert!(heir.has(Who::One(one)) && heir.over(Who::One(one)).is_none());
+                        heir.ends(one, end_of(one))
+                    }
+                }
+                for one in &all {
+                    let (got, how) = heir.over(Who::Any).expect("all have ended");
+                    assert_eq!(got, *one, "whom a wait takes, round {round}: {all:?}");
+                    assert_eq!(how, end_of(got));
+                    assert_eq!(heir.over(Who::One(got)).map(|(pid, _)| pid), Some(got));
+                    assert!(heir.loses(got).is_some());
+                    assert!(!heir.has(Who::One(got)))
+                }
+                assert!(!heir.has(Who::Any));
+                own_errands(&mut at.lend())
+            }
+        })
+    })
 }
 
 /// How many sizes a piece of the heap can have: 64 bytes, 128, and so on up to a page.
@@ -100,7 +174,7 @@ fn no_memory_for_a_child() {
                     assert_eq!(taken(at, first), [], "a child that never was has a number");
                 }
             }
-            assert_eq!(failed, 3, "places where a family needs memory");
+            assert_eq!(failed, 4, "places where a family needs memory");
         })
     })
 }

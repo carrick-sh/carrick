@@ -7,7 +7,7 @@ use carrick_kernel::{
 };
 use carrick_ladder::{
     alone::alone,
-    fake_cpu::{FakeCpu, Step},
+    fake_cpu::{FakeCpu, Host, Step},
     hoard::{Free, Hoard},
     hosted::{
         EXITED, PAGE, Part, Slow, THERE, boot_with, code, launch, launch_as, linux_program, stop,
@@ -15,7 +15,7 @@ use carrick_ladder::{
     },
     toy::{TOY, Toy, ToyRegs, load_code},
 };
-use carrick_linux_abi::{Features, LINUX};
+use carrick_linux_abi::{Answer, Errno, Features, LINUX};
 use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{End, How, PersonalityName, StartError};
@@ -188,5 +188,135 @@ fn no_memory_for_a_childs_write() {
         slow.serve(&mut host, |_, _| ());
         assert!(slow.news.contains(&(2, EXITED)));
         stop(host)
+    })
+}
+
+/// A program with children, each of which has code of its own. If something isn't as the program wants it, it ends with 3.
+///
+/// Everybody's code lies before that of whoever makes them. So a child, to which `clone` answers 0, goes back to its own,
+/// and its parent goes on with the child's number.
+struct Family(Vec<Step>);
+/// Where a child's code begins, as a number of steps.
+#[derive(Clone, Copy)]
+struct Begin(u64);
+const WRONG: Begin = Begin(0);
+/// `wait4` for any child, as its first argument.
+const ANY: u32 = u32::MAX;
+impl Family {
+    fn new() -> Family {
+        Family(vec![Step::Call([EXIT_GROUP, 3, 0])])
+    }
+    fn here(&self) -> Begin {
+        Begin(self.0.len() as u64)
+    }
+    fn back(&mut self, to: Begin, unless: u32) {
+        let (back, n) = (self.here().0 - to.0, unless.into());
+        self.0.push(Step::Until { back, n })
+    }
+    fn forks(&mut self, child: Begin, number: u32) {
+        self.0.push(Step::Call([CLONE, SIGCHLD, 0]));
+        self.back(child, number)
+    }
+    /// It waits for this one, or for [`ANY`], and has to get that number.
+    fn waits(&mut self, whom: u32, number: u32) {
+        self.0.push(Step::Call([WAIT4, whom.into(), 0]));
+        self.back(WRONG, number)
+    }
+    /// It waits, and has nobody to wait for.
+    fn waits_for_nobody(&mut self) {
+        self.0.push(Step::Call([WAIT4, ANY.into(), 0]));
+        let n = Answer::from(Errno::ECHILD).register();
+        let back = self.here().0 - WRONG.0;
+        self.0.push(Step::Until { back, n })
+    }
+    /// A test can hold it there.
+    fn comes_to(&mut self, place: u64) {
+        self.0.push(Step::Load(place))
+    }
+    fn ends(&mut self) {
+        self.0.push(Step::Call([EXIT_GROUP, 0, 0]))
+    }
+}
+/// Four CPUs with nothing but Linux.
+fn linux() -> Host {
+    boot_with(4, RAM, |record, cpu| {
+        run::<FakeCpu>(record, cpu, |kinds, at| kinds.add(at, Linux::default()))
+    })
+}
+/// This process and its children are the whole container. Lets go of these places one after the other, each time after all
+/// that can happen has happened. Then the first process has to end well.
+fn in_this_order(family: Family, begins: Begin, places: &[u64]) {
+    let mut host = linux();
+    places.iter().for_each(|&at| host.hold(at));
+    let mut slow = Slow::new(PAGE);
+    launch_as(&mut host, LINUX, 1, [0; 3], &program(&family.0, begins.0));
+    slow.serve(&mut host, |_, _| ());
+    for (n, &at) in places.iter().enumerate() {
+        let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+        held.sort();
+        assert!(
+            held.contains(&at),
+            "nobody has come to place {n}: {held:x?}"
+        );
+        host.let_go(at);
+        slow.serve(&mut host, |_, _| ());
+    }
+    assert!(
+        slow.news.contains(&(1, EXITED)),
+        "a wait takes them in the order in which they came: {:?}",
+        slow.news
+    );
+    stop(host)
+}
+/// Two children have ended before their parent waits for any. It gets the one that it made first, though that one ended last:
+/// #4694, fact 1, on real Linux.
+///
+/// With a C library a program can do the same on Linux, but only with a pipe or `WNOWAIT`: without them it can't know that two
+/// children have ended before it waits.
+#[test]
+fn a_wait_takes_whoever_came_first() {
+    let mut all = Family::new();
+    let ends_late = all.here();
+    all.comes_to(FIRST);
+    all.ends();
+    let ends_early = all.here();
+    all.ends();
+    let begins = all.here();
+    all.forks(ends_late, 2);
+    all.forks(ends_early, 3);
+    all.comes_to(SECOND);
+    all.waits(ANY, 2);
+    all.waits(ANY, 3);
+    all.waits_for_nobody();
+    all.ends();
+    alone("a_wait_takes_whoever_came_first", || {
+        in_this_order(all, begins, &[FIRST, SECOND])
+    })
+}
+/// The first process gets orphans that were there before its own last child, and have lower numbers. They come after it all the
+/// same, and keep their order: #4694, fact 2, on real Linux. There are more of them than change their parent in one hold.
+#[test]
+fn orphans_come_after_the_others() {
+    const THIRD: u64 = SECOND + 8;
+    let orphans = 3..23;
+    let mut all = Family::new();
+    let child = all.here();
+    all.ends();
+    let parent = all.here();
+    orphans.clone().for_each(|n| all.forks(child, n));
+    all.comes_to(SECOND);
+    all.ends();
+    let begins = all.here();
+    all.forks(parent, 2);
+    all.comes_to(FIRST);
+    all.forks(child, orphans.end);
+    all.comes_to(THIRD);
+    all.waits(2, 2);
+    all.waits(ANY, orphans.end);
+    orphans.for_each(|n| all.waits(ANY, n));
+    all.waits_for_nobody();
+    all.ends();
+    alone("orphans_come_after_the_others", || {
+        in_this_order(all, begins, &[FIRST, SECOND, THIRD])
     })
 }

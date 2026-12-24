@@ -78,6 +78,19 @@ carrick_wire::mistakes! {
     LivingIsNobody => ["carrick-ladder a_wait_that_comes_first" says "carrick's answers to"];
     /// A parent waits for one child, and gets the end of another one that ended first.
     AnyChildWillDo => ["carrick-ladder a_child_that_ends_first" says "carrick's answers to"];
+    /// Several children have ended, and a wait for any of them takes the one that ended first. Linux takes the one that came
+    /// to this parent first.
+    WhoeverEndsFirstIsFirst => [
+        "carrick-guest-linux family::tests::a_row_keeps_its_order" says "whom a wait takes",
+        "carrick-ladder a_wait_takes_whoever_came_first" says "in the order in which they came"];
+    /// Several children have ended, and a wait for any of them takes the one with the lowest number. An orphan with a low
+    /// number may have come last.
+    ARowGoesByTheNumbers => [
+        "carrick-guest-linux family::tests::a_row_keeps_its_order" says "whom a wait takes",
+        "carrick-ladder orphans_come_after_the_others" says "in the order in which they came"];
+    /// A parent's children go to process 1, and those that have ended get there before the others.
+    TheDeadMoveFirst => ["carrick-guest-linux family::tests::a_row_keeps_its_order"
+        says "whom a wait takes"];
     /// A parent has waited for its child, and nobody gets the child's number again.
     NumberStaysTaken => ["carrick-ladder the_first_child" says "a number is still taken"];
     /// `fstat` says that a program's output and its errors are the same file.
