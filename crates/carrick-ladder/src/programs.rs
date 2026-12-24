@@ -632,9 +632,6 @@ pub fn unfinished(arch: TargetArch) -> impl Iterator<Item = &'static str> {
     names.filter(move |name| UNFINISHED.contains(name) || stays == Some(*name))
 }
 const UNFINISHED: &[&str] = &[
-    "kills",
-    "kills-sigpipe",
-    "kills-abort",
     "exitfork",
     "rewrite",
     "untouched",
@@ -644,6 +641,9 @@ const UNFINISHED: &[&str] = &[
     "clones",
     "pages",
     "sleepers",
+    "signals",
+    "strikes",
+    "targets",
     "bigallocfree",
     "bigread",
     "brkheapgrow",
