@@ -248,6 +248,7 @@ pub const CHILDREN: &[Spec] = &[
     linux("sleepers"),
     linux("again"),
     linux("ends"),
+    linux("costs"),
 ];
 
 const fn linux(name: &'static str) -> Spec {
@@ -412,6 +413,17 @@ const SLICE_2: &[Case] = &[
         name: "ends-exit",
         args: &["exit", "2000"],
         ..Case::plain("ends")
+    },
+    // What a round of these costs, `tests/children.rs` counts.
+    Case {
+        name: "costs-fork",
+        args: &["fork", "100", "3", "2", "4", "1"],
+        ..Case::plain("costs")
+    },
+    Case {
+        name: "costs-pipe",
+        args: &["pipe", "100"],
+        ..Case::plain("costs")
     },
     // From here on the old carrick's.
     Case::plain("bigallocfree"),
