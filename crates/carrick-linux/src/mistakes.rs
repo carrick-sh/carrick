@@ -11,6 +11,8 @@ carrick_wire::mistakes! {
     TheLastPageHasMore => ["carrick-linux nothing_lies_between_two_files" says "behind the end of a file"];
     /// So does one if the packed file was longer once.
     WhatWasThereStays => ["carrick-linux nothing_lies_between_two_files" says "behind the end of a file"];
+    /// `echo hello` in a container writes an empty line.
+    OnlyItsNameGoesAlong => ["carrick-linux container::tests::a_container_says_what_to_run" says "what the kernel gets to run"];
     /// Whoever writes to one name of a file doesn't see it under the other.
     AHardLinkIsACopy => ["carrick-linux a_folder_comes_back_as_it_was" says "links: 1"];
     /// The image has a file of the host that isn't in the folder.
