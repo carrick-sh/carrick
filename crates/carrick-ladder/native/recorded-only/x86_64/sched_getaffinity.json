@@ -1,0 +1,30 @@
+{
+  "program": "sched_getaffinity",
+  "arch": "x86_64",
+  "program_sha256": "1972cb5f1c8fad1935fc419923269060c545d7bcd92e133cc0d75e0cc5e45e71",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1490,
+  "stdout_sha256": "6910fca5cc6dc80467b9661949d1a48fbefa4a0b44600ab982a3487bcf70dc96",
+  "stdout": "what it may have\n  something is written 1\n  whole words 0\n  the CPU that runs this is there 1\nonly the lowest one\n  set 0\n  that is what it has now 1\n  and it runs there 1\nall of them again\n  set 0\n  that is what it has now 1\nCPUs that aren't there\n  and one that is 0\n    it has only that one 1\n  and no other -22\n  no CPU at all -22\n  every number that there is 0\n    it has what it had 1\nhow long the place is\n  nothing -22\n  half a word -22\n  not whole words -22\n  half a word too long -22\n  nothing is written 1\n  as long as a page, and it isn't there -14\n  2^32 bytes -22\nhow long the new set is\n  nothing -22\n  only as long as it has to be 0\n    it has that one 1\n  a byte more than words 0\n    it has all 1\n  longer than any kernel's 0\n    it has all 1\nits own\n  all is well\n    read 0\n    set 0\n  no length\n    read -22\n    set -22\n  no length, and nowhere\n    read -22\n    set -22\n  nowhere\n    read -14\n    set -14\n  in the kernel's memory\n    read -14\n    set -14\nnobody's\n  all is well\n    read -3\n    set -3\n  no length\n    read -22\n    set -3\n  no length, and nowhere\n    read -22\n    set -3\n  nowhere\n    read -3\n    set -14\n  in the kernel's memory\n    read -3\n    set -14\na negative number's\n  all is well\n    read -3\n    set -3\n  no length\n    read -22\n    set -3\n  no length, and nowhere\n    read -22\n    set -3\n  nowhere\n    read -3\n    set -14\n  in the kernel's memory\n    read -3\n    set -14\na place where one may only read -14\n  changed there 0\nit has what it had 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      203,
+      204,
+      309
+    ],
+    "unnoticed": []
+  }
+}

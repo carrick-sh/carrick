@@ -1,0 +1,38 @@
+{
+  "program": "sched_getaffinity",
+  "arch": "x86_64",
+  "program_sha256": "1972cb5f1c8fad1935fc419923269060c545d7bcd92e133cc0d75e0cc5e45e71",
+  "args": [
+    "threads"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 265,
+  "stdout_sha256": "16233f6e72740d25beaf51b60c600d2f65505425d8d3df2edab90e76c434c251",
+  "stdout": "a new thread\n  has what the first one has 1\n  has all now, by its number 1\n  the first one has what it had 1\nthe first one\n  has all, by the process's number 1\n  gives the other one less 0\n    it has that 1\n  has what the first one has given it 1\n  still has all 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      9,
+      24,
+      39,
+      56,
+      186,
+      202,
+      203,
+      204
+    ],
+    "unnoticed": []
+  }
+}

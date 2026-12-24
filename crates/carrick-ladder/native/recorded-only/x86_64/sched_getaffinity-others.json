@@ -1,0 +1,38 @@
+{
+  "program": "sched_getaffinity",
+  "arch": "x86_64",
+  "program_sha256": "1972cb5f1c8fad1935fc419923269060c545d7bcd92e133cc0d75e0cc5e45e71",
+  "args": [
+    "others"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 300,
+  "stdout_sha256": "76659b06c394b30e0e0750e7c070b5e04f0f19c3acc1a7f6ec7b018e6391e83b",
+  "stdout": "a child\n  has what its parent has 1\nits parent\n  reads the same for the child 1\n  gives it all 0\n  its own is as before 1\n  and now what its parent has given it 1\nthe child has ended, and nobody has waited for it\n  it still has all 1\n  it can get another set 0\nsomebody has waited\n  read -3\n  set -3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      56,
+      61,
+      203,
+      204,
+      247,
+      293
+    ],
+    "unnoticed": []
+  }
+}

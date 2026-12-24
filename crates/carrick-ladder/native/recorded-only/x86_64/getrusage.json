@@ -1,0 +1,31 @@
+{
+  "program": "getrusage",
+  "arch": "x86_64",
+  "program_sha256": "5992b1d56bd77bc044bc1a96cbc6dd2d0ab95a31fa891ffd97819b0972a3a4e7",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1182,
+  "stdout_sha256": "49618118aaf5b91432c63cfeb68a30bc739fb870e98e09721e22bde115101b64",
+  "stdout": "RUSAGE_SELF 0\n  numbers that have been written 18\n  and nowhere to write them -14\nRUSAGE_CHILDREN 0\n  numbers that have been written 18\n  and nowhere to write them -14\nRUSAGE_THREAD 0\n  numbers that have been written 18\n  and nowhere to write them -14\n2 -22\n  numbers that have been written 0\n  and nowhere to write them -22\n-2 -22\n  numbers that have been written 0\n  and nowhere to write them -22\nthe largest number -22\n  numbers that have been written 0\n  and nowhere to write them -22\n2^32 0\n  numbers that have been written 18\n  and nowhere to write them -14\n2^32 - 1 0\n  numbers that have been written 18\n  and nowhere to write them -14\nright before a hole 0\n  changed before it 0\n  something is written 1\na byte too far -14\nwhere nothing is -14\nno address -14\nin the kernel's memory -14\nwhere one may only read -14\n  changed there 0\nmicroseconds, below a million, as a program 1\n  and in the kernel 1\nit has worked 1\nit has touched memory, and that were faults 1\n  so much was there at once 1\nit sleeps 100 times, and once at least others could go on 1\nLinux doesn't count these\n  ru_ixrss 0\n  ru_idrss 0\n  ru_isrss 0\n  ru_nswap 0\n  ru_msgsnd 0\n  ru_msgrcv 0\n  ru_nsignals 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      9,
+      11,
+      35,
+      98
+    ],
+    "unnoticed": []
+  }
+}

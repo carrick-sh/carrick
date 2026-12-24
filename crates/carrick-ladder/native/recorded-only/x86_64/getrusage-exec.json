@@ -1,0 +1,36 @@
+{
+  "program": "getrusage",
+  "arch": "x86_64",
+  "program_sha256": "5992b1d56bd77bc044bc1a96cbc6dd2d0ab95a31fa891ffd97819b0972a3a4e7",
+  "args": [
+    "exec"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 155,
+  "stdout_sha256": "2c7f1b8e85977a80375084f19f7ac5614ea47d4ddd03650718531817a826c57b",
+  "stdout": "a program has worked, and has become another one\n  its time is still there 1\n  as a thread 1\n  its child's time, too 1\n  and how much memory it once had 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      1,
+      9,
+      11,
+      56,
+      59,
+      61,
+      98
+    ],
+    "unnoticed": []
+  }
+}

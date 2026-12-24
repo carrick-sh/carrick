@@ -1,0 +1,40 @@
+{
+  "program": "getrusage",
+  "arch": "x86_64",
+  "program_sha256": "5992b1d56bd77bc044bc1a96cbc6dd2d0ab95a31fa891ffd97819b0972a3a4e7",
+  "args": [
+    "children"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "0027ecd173567cfadd17536c68df8594f108ec9c0d5e82df3021bcc596a179f9",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 595,
+  "stdout_sha256": "fa8b4c8ed49e49484eb2849dd51aeb0c51ce43b19253bbb564ad7096be3a606c",
+  "stdout": "a new child\n  its children have nothing 0\na new child\n  its children have nothing 0\n  itself has less than its parent 1\nthe child has worked, and has ended\n  nobody has waited, and its parent has what it had 1\n  now its parent has that, too 1\na grandchild works\n  its parent waits for it 1\n  and its parent's parent for that one 1\n  nobody waits for it but process 1 1\nits parent ignores SIGCHLD\n  a wait for it -10\n  no number has changed 1\ntwo children have used memory, one after the other\n  that much is there 1\n    and for both together 0\n  that much is there 1\n    and for both together 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02ace34bcf0b522c20651ddbbd9c819069d83fbfde4877de5cebad2e08457cc8",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      11,
+      13,
+      56,
+      61,
+      98,
+      247,
+      293
+    ],
+    "unnoticed": []
+  }
+}
