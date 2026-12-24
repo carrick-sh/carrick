@@ -372,6 +372,9 @@ impl<S: Sys> Ring<S> {
         from: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
         done: &mut usize,
     ) -> Result<(), PipeEnd> {
+        if wrong!(AWriteTakesASpare) {
+            drop(S::memory().frames.take(at)?)
+        }
         // What is no whole page goes first, if it can go into the last one.
         let odd = from.left() % PAGE;
         let room = self.has_room();
